@@ -573,7 +573,7 @@ def _recommend_agent(
 
     for a in list(status_by_agent):
         facts = owner_facts(a)
-        if is_stale and facts.capacity == credit_lane.CAPACITY_UNKNOWN_STALE:
+        if facts.capacity == credit_lane.CAPACITY_UNKNOWN_STALE:
             # F2: the lane's pace verdict rests on stale evidence only.
             status_by_agent[a] = "unknown"
             warnings.append(f"lane {a}: {facts.capacity_reason}")
@@ -1216,9 +1216,9 @@ def _compute_dispatch_routing_budget(
     unattributed_in_flight = None if pool_flight is None else pool_flight.get(_UNATTRIBUTED_POOL, 0)
     api_accounts = _build_api_accounts_payload(fresh=fresh_codexbar, health_records=health_records)
     codex_api_credit = codex_api_credit_estimate(resolved_tasks_dir, now=current_time)
+    agents: dict[str, Any] = {}
     # Empty config case: unknown statuses, suppressed rec (no confident pick from absent data)
     if not budgets:
-        agents = {}
         for lane in SUBSCRIPTION_LANES:
             lane_health = _lane_health_record(health_records, lane)
             if lane == "claude":
@@ -1347,7 +1347,6 @@ def _compute_dispatch_routing_budget(
     is_stale = ledger_stale
     data_age_s = ledger_age_s
 
-    agents: dict[str, Any] = {}
     missing_cost_records = 0
 
     claude_config = budgets.get("claude") if isinstance(budgets.get("claude"), dict) else {}
@@ -1433,9 +1432,10 @@ def _compute_dispatch_routing_budget(
 
     # Overlay codexbar data as authoritative
     cb_sourced_any = False
-    cb_stale = False
-    cb_max_age_s = None
+    cb_current_ages: list[float] = []
+    cb_ages: dict[str, float] = {}
     cb_freshness: dict[str, str] = {}
+    cb_stale_sources: dict[str, float | None] = {}
     cb_had_any_before_notebook = False
     # ``codex`` refreshes account a (stored with ``codex:a``). ``codex:b`` is the other subscription.
     refreshed_codexbar = refresh_provider_usage_data((*SUBSCRIPTION_LANES, "codex:b")) if fresh_codexbar else {}
@@ -1445,18 +1445,32 @@ def _compute_dispatch_routing_budget(
             cb_data = get_cursor_lane_usage()
         else:
             cb_data = refreshed_codexbar.get(lane) or get_provider_usage_data(lane)
+        source_stale = False
         if isinstance(cb_data, dict):
+            freshness = _probe_freshness_label(cb_data)
+            age = panel_values.number(cb_data.get("age_s"))
+            source_stale = (
+                bool(cb_data.get("stale"))
+                or freshness in {"stale", "stale_last_good"}
+                or (age is not None and age > ROUTING_BUDGET_MAX_AGE_S)
+            )
+            if source_stale:
+                cb_stale_sources[lane] = age
+            if age is not None:
+                cb_ages[lane] = age
+                if age > ROUTING_BUDGET_MAX_AGE_S:
+                    agents[lane]["eligible"] = False
             for field in ("credit_balance", "reset_credits", "fable_weekly", "claude_gpt_windows"):
                 agents[lane][field] = cb_data.get(field)
-            agents[lane]["freshness"] = cb_data.get("freshness", "unavailable")
-            agents[lane]["age_s"] = cb_data.get("age_s")
+            agents[lane]["freshness"] = "stale_last_good" if source_stale else freshness
+            agents[lane]["age_s"] = age
             # Per-product percents are display-only and Grok-only (#10864); the
             # lane record keeps them even when the credit window is absent.
             if lane == "grok" and isinstance(cb_data.get("product_usage"), list):
                 agents[lane]["product_usage"] = cb_data["product_usage"]
             if cb_data.get("error_kind") == "need_login" or cb_data.get("failure_kind") == "need_login":
                 agents[lane]["probe_state"] = "NEED_LOGIN"
-            cb_freshness[lane] = _probe_freshness_label(cb_data)
+            cb_freshness[lane] = agents[lane]["freshness"]
 
         if lane == "cursor" and isinstance(cb_data, dict):
             agents[lane]["login_state"] = cb_data.get("login_state")
@@ -1493,19 +1507,15 @@ def _compute_dispatch_routing_budget(
                 lane=lane,
                 info={**cb_data, "codexbar": cb_data},
                 now=current_time,
-                snapshot_stale=bool(cb_data.get("stale")),
+                snapshot_stale=source_stale,
                 usage_dir=usage_dir,
             )
             agents[lane]["status_source"] = (
                 "cursor_auto" if lane == "cursor" and cb_data.get("status") else "weekly_pace"
             )
 
-            # Check if stale
-            if cb_data.get("stale"):
-                cb_stale = True
-            age = cb_data.get("age_s")
-            if age is not None and (cb_max_age_s is None or age > cb_max_age_s):
-                cb_max_age_s = age
+            if not source_stale and lane in cb_ages:
+                cb_current_ages.append(cb_ages[lane])
 
             # Build codexbar metadata dict (multi-window remaining for Cursor etc.)
             agents[lane]["codexbar"] = {
@@ -1535,8 +1545,8 @@ def _compute_dispatch_routing_budget(
                 "trend": cb_data.get("trend"),
                 "headroom_pct": cb_data.get("headroom_pct"),
                 "deficit": cb_data.get("deficit"),
-                "stale": cb_data.get("stale", False),
-                "freshness": _probe_freshness_label(cb_data),
+                "stale": source_stale,
+                "freshness": cb_freshness[lane],
                 "age_s": cb_data.get("age_s"),
                 "fetched_at": cb_data.get("fetched_at"),
                 "failure_kind": cb_data.get("failure_kind"),
@@ -1617,8 +1627,8 @@ def _compute_dispatch_routing_budget(
                 "weekly_expected_pct": None,
                 "will_last_to_reset": None,
                 "pace_summary": None,
-                "stale": cb_data.get("stale", False) if isinstance(cb_data, dict) else False,
-                "freshness": cb_data.get("freshness", "unavailable") if isinstance(cb_data, dict) else "unavailable",
+                "stale": source_stale,
+                "freshness": cb_freshness.get(lane, "unavailable"),
                 "age_s": cb_data.get("age_s") if isinstance(cb_data, dict) else None,
                 "fetched_at": cb_data.get("fetched_at") if isinstance(cb_data, dict) else None,
                 "status": "unavailable",
@@ -1640,8 +1650,8 @@ def _compute_dispatch_routing_budget(
     )
     if nb_sourced_any:
         cb_sourced_any = True
-        if nb_max_age_s is not None and (cb_max_age_s is None or nb_max_age_s > cb_max_age_s):
-            cb_max_age_s = nb_max_age_s
+        if nb_max_age_s is not None:
+            cb_current_ages.append(nb_max_age_s)
 
     # Hybrid overlay: agent-runtime JSONL burn (rate-limits / outcomes).
     # CodexBar remains authoritative for subscription allotment %; this layer
@@ -1720,8 +1730,10 @@ def _compute_dispatch_routing_budget(
             )
 
     if cb_sourced_any:
-        is_stale = cb_stale
-        data_age_s = cb_max_age_s
+        # A stale provider does not date the whole snapshot. Its peers retain
+        # their own freshness, including independent per-account pool readings.
+        is_stale = bool(cb_stale_sources) and not cb_current_ages
+        data_age_s = min(cb_current_ages) if cb_current_ages else max(cb_ages.values(), default=None)
 
     # Honest availability: the 5-minute reactive window can be quiet while
     # the 7-day runtime usage log has rows.
@@ -1747,7 +1759,7 @@ def _compute_dispatch_routing_budget(
                 lane,
                 agents[lane],
                 now=current_time,
-                snapshot_stale=is_stale,
+                snapshot_stale=is_stale or lane in cb_stale_sources,
                 usage_dir=usage_dir,
             )
             agents[lane]["pace_deficit"] = deficit
@@ -2031,7 +2043,8 @@ def _compute_dispatch_routing_budget(
             "reset_imminent_hours": reset_hours,
             "codexbar_data_available": cb_sourced_any,
             "codexbar_freshness": cb_freshness,
-            "codexbar_max_age_s": cb_max_age_s,
+            "codexbar_max_age_s": max(cb_ages.values(), default=None),
+            **({"codexbar_stale_sources": cb_stale_sources} if cb_stale_sources else {}),
             "fresh_codexbar_requested": (fresh_codexbar if refresh_requested is None else refresh_requested),
             "fresh_codexbar_blocking": fresh_codexbar,
             "runtime_data_available": runtime_data_available,
@@ -2504,12 +2517,11 @@ def _aged_routing_budget(
     *,
     claude_fields: dict[str, Any] | None = None,
 ) -> object:
-    """Publish the real age of a stored routing snapshot without adding keys.
+    """Publish the real ages of a stored routing snapshot and its sources.
 
-    Within the stale threshold the recommendation stays. Past
-    that threshold the snapshot must not authorize a lane. The threshold is
-    compared to source age plus time since compute started. Per-account Claude
-    rows are read live, never from the stored snapshot.
+    The snapshot expires once none of its contributing readings are within
+    the age bound. Individual provider and pool readings can expire sooner.
+    Per-account Claude rows are read live.
     """
     if not isinstance(payload, dict):
         return payload
@@ -2532,11 +2544,69 @@ def _aged_routing_budget(
         diagnostics["data_age_s"] = round(reported_age, 1)
         diagnostics["stale"] = bool(diagnostics.get("stale")) or reported_age > threshold
         served["diagnostics"] = diagnostics
-    _age_pool_view(served, age_s)
+    pool_age = _age_pool_view(served, age_s)
+    if isinstance(diagnostics, dict) and "codexbar_freshness" in diagnostics:
+        _age_codexbar_sources(served, diagnostics, elapsed_s=age_s, threshold=threshold)
+    if isinstance(diagnostics, dict) and diagnostics["stale"] and pool_age is not None and age_s <= threshold:
+        # Account meters can still be current when the generic lane inputs
+        # have expired. Keep the pool view usable to the watcher and exporter.
+        diagnostics["stale"] = False
+        diagnostics["data_age_s"] = round(pool_age, 1)
     served["preferred_claude_account"], served["preferred_claude_account_reason"] = _preferred_claude_account(served)
     if reported_age <= threshold:
         return served
-    return _withdraw_routing_authorization(served)
+    return _withdraw_routing_authorization(
+        served, withdraw_pools=age_s > threshold or not isinstance(served.get("subscriptions"), dict),
+    )
+
+
+def _age_codexbar_sources(
+    served: dict[str, Any], diagnostics: dict[str, Any], *, elapsed_s: float, threshold: float,
+) -> None:
+    """Retire an expired provider reading without withdrawing its peers."""
+    freshness = dict(_as_mapping(diagnostics.get("codexbar_freshness")))
+    stale_sources = dict(_as_mapping(diagnostics.get("codexbar_stale_sources")))
+    agents = _as_mapping(served.get("agents"))
+    merged_grok_cursor = credit_lane.grok_cursor_bindings_verified(agents.get("grok"), agents.get("cursor"))
+    for section in ("agents", "codex_accounts"):
+        rows = dict(_as_mapping(served.get(section)))
+        for lane, value in rows.items():
+            row = _as_mapping(value)
+            native = _as_mapping(row.get("codexbar"))
+            age = panel_values.number(row.get("age_s", native.get("age_s")))
+            source = "codex" if lane == "codex:a" else lane
+            stale = source in stale_sources or bool(native.get("stale")) or row.get("freshness") in {
+                "stale", "stale_last_good",
+            }
+            if age is not None:
+                age += elapsed_s
+                stale = stale or age > threshold
+                age = round(age, 1)
+            if stale:
+                stale_sources[source] = age
+                if source in freshness:
+                    freshness[source] = "stale_last_good"
+                row = {**row, "eligible": False, "freshness": "stale_last_good"}
+                if row.get("status") != "need_login":
+                    row["status"] = "unknown"
+                if isinstance(row.get("interactive"), dict):
+                    row["interactive"] = {**row["interactive"], "status": "unknown"}
+            if native:
+                row = {**row, "age_s": age, "codexbar": {**native, "age_s": age, "stale": stale}}
+            rows[lane] = row
+        if rows:
+            served[section] = rows
+    if stale_sources:
+        diagnostics["codexbar_stale_sources"] = stale_sources
+        diagnostics["codexbar_freshness"] = freshness
+        recommendation = _as_mapping(served.get("recommendation"))
+        primary = recommendation.get("primary_agent_for_code")
+        if (
+            primary in stale_sources
+            or (primary == "agy" and "gemini" in stale_sources)
+            or (primary == "cursor" and merged_grok_cursor and "grok" in stale_sources)
+        ):
+            served["recommendation"] = {**recommendation, "primary_agent_for_code": None}
 
 
 # Why ``preferred_claude_account`` names an account or none (#2216): the unpinned dispatch pick's reason.
@@ -2564,7 +2634,7 @@ def _preferred_claude_account(payload: Mapping[str, Any]) -> tuple[str | None, s
     return chosen, reason
 
 
-def _age_pool_view(served: dict[str, Any], age_s: float) -> None:
+def _age_pool_view(served: dict[str, Any], age_s: float) -> float | None:
     """Re-derive the stored pool view from the stored snapshot aged by ``age_s``.
 
     The re-derivation reads the inputs ``_pool_pace`` computed with: the drain plans, the pace
@@ -2575,11 +2645,12 @@ def _age_pool_view(served: dict[str, Any], age_s: float) -> None:
     A reading that crosses the stale bound while the snapshot is served becomes a stale
     pool row, as the aged ``subscriptions`` copy in the same response says; each routing
     record's ``pool_pace`` copy takes the same ``stale`` flag. In-flight counts are the
-    snapshot's own observation and are kept.
+    snapshot's own observation and are kept. Return the age of the most recent
+    pool reading with a weekly value, when one is still fresh.
     """
     snapshot, pools = served.get("subscriptions"), served.get("pools")
-    if not isinstance(snapshot, dict) or not isinstance(pools, dict) or age_s <= 0:
-        return
+    if not isinstance(snapshot, dict) or not isinstance(pools, dict):
+        return None
     try:
         aged = subscriptions.age_snapshot(snapshot, age_s)
         generated_at = subscriptions._moment(snapshot.get("generated_at") or served.get("generated_at"))
@@ -2591,7 +2662,7 @@ def _age_pool_view(served: dict[str, Any], age_s: float) -> None:
     except Exception as exc:  # a malformed stored snapshot leaves no pool view, never an unaged one
         logging.getLogger("state_router").warning("pool view not aged: %s", type(exc).__name__)
         served["pools"] = _withdrawn_pools(pools)
-        return
+        return None
     flight = {pool: panel_values.mapping(row).get("in_flight") for pool, row in pools.items()}
     served["pools"] = _pool_view({"pools": verdicts, "subscriptions": aged}, flight)
     for section in ("agents", "codex_accounts"):
@@ -2613,6 +2684,12 @@ def _age_pool_view(served: dict[str, Any], age_s: float) -> None:
                 }, [])
                 aged_records[lane] = updated
         served[section] = aged_records
+    ages = (
+        panel_values.number(row["reading"].get("age_s"))
+        for provider in aged["providers"] for row in provider["accounts"]
+        if row["reading"]["status"] == "fresh" and panel_values.mapping(row.get("weekly")).get("status") == "ok"
+    )
+    return min((age for age in ages if age is not None), default=None)
 
 
 def _withdrawn_pools(pools: Mapping[str, Any]) -> dict[str, Any]:
@@ -2625,7 +2702,7 @@ def _withdrawn_pools(pools: Mapping[str, Any]) -> dict[str, Any]:
     }
 
 
-def _withdraw_routing_authorization(payload: dict[str, Any]) -> dict[str, Any]:
+def _withdraw_routing_authorization(payload: dict[str, Any], *, withdraw_pools: bool = True) -> dict[str, Any]:
     """Clear a lane choice on a snapshot that is too old to act on."""
     recommendation = payload.get("recommendation")
     if isinstance(recommendation, dict):
@@ -2659,11 +2736,11 @@ def _withdraw_routing_authorization(payload: dict[str, Any]) -> dict[str, Any]:
         payload["agents"] = rewritten
     if isinstance(payload.get("ranked_by_headroom"), list):
         payload["ranked_by_headroom"] = []
-    if isinstance(payload.get("pools"), dict):
+    if withdraw_pools and isinstance(payload.get("pools"), dict):
         payload["pools"] = _withdrawn_pools(payload["pools"])
-    if payload.get("preferred_claude_account") is not None:
+    if withdraw_pools and payload.get("preferred_claude_account") is not None:
         payload["preferred_claude_account"] = None
-    if "preferred_claude_account_reason" in payload:
+    if withdraw_pools and "preferred_claude_account_reason" in payload:
         payload["preferred_claude_account_reason"] = "budget_stale"
     return payload
 
@@ -2941,10 +3018,6 @@ def _public_routing_budget(
             _public_subscriptions(subscriptions.age_snapshot(snapshot, subscription_age_s))
             if isinstance(snapshot, dict) else None
         )
-        cursor = panel_values.mapping(panel_values.mapping(out.get("agents")).get("cursor"))
-        cursor_age = panel_values.number(cursor.get("age_s"))
-        if cursor_age is not None and cursor_age >= 0:
-            cursor["age_s"] = cursor_age + subscription_age_s
     if "covered_by" in row:
         values = row["covered_by"] if isinstance(row["covered_by"], list) else []
         out["covered_by"] = [value for value in values[:8]
@@ -2961,6 +3034,10 @@ def _public_routing_budget(
         values = panel_values.mapping(row["codexbar_freshness"])
         out["codexbar_freshness"] = {key: panel_values.choice(value, _ROUTING_ENUMS["freshness"], "unknown")
                                     for key, value in values.items() if key in panel_values.AGENTS}
+    if "codexbar_stale_sources" in row:
+        values = panel_values.mapping(row["codexbar_stale_sources"])
+        out["codexbar_stale_sources"] = {key: panel_values.number(value) for key, value in values.items()
+                                         if key in (*SUBSCRIPTION_LANES, "codex:b")}
     if "primary_agent_for_code" in row:
         out["reason_code"] = "capacity_available" if out.get("primary_agent_for_code") else "capacity_unavailable"
     # Free-form explanations are intentionally removed, including warnings,
@@ -3078,6 +3155,7 @@ def _routing_budget_response(payload: dict[str, Any]) -> JSONResponse:
     diagnostics = payload.get("diagnostics", {})
     return JSONResponse(content=payload, headers=panel_values.snapshot_headers(
         diagnostics.get("data_age_s"), diagnostics.get("stale_threshold_s", ROUTING_BUDGET_MAX_AGE_S),
+        stale=diagnostics.get("stale") is True,
     ))
 
 
