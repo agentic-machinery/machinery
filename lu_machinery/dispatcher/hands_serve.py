@@ -824,6 +824,8 @@ class Host:
         A bare name is a command looked up on ``PATH``; an absolute path is placed under the first root that holds
         it, most specific first.
         """
+        if isinstance(filename, os.PathLike):
+            filename = os.fspath(filename)  # Popen keeps a Path cwd or executable as the error's filename
         if isinstance(filename, bytes):
             filename = os.fsdecode(filename)
         if not isinstance(filename, str) or not filename:

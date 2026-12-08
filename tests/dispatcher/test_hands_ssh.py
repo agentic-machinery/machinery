@@ -28,7 +28,7 @@ import pytest
 from lu_machinery import host_context
 from lu_machinery.agent_runtime.sources_read_only import SERVER_RELATIVE_PATH
 from lu_machinery.common.repo_root import PRODUCT_ROOT_ENV, product_root, state_root
-from lu_machinery.dispatcher import environment, worker, write_boundary
+from lu_machinery.dispatcher import environment, ownership, worker, write_boundary
 from lu_machinery.dispatcher import hands_serve as hs
 from lu_machinery.dispatcher import placement as pl
 from lu_machinery.dispatcher.hands_ssh import HELLO_FIELDS, SshHands
@@ -302,22 +302,30 @@ def test_placed_claude_exec_opens_only_product_paths_its_registered_clone_declar
             unit.setenv("LU_PYTHON", str(binding.python))
             unit.setenv("HOME", str(home))
             unit.setenv("PATH", f"{tools}{os.pathsep}{os.environ['PATH']}")
+            # The exec unit's process state, written by Host.exec and run_placed_provider: restored after each pass.
+            for name in (write_boundary.PLACEMENT_HOST_CONTEXT_ENV, ownership.TASK_ID_ENV, "LU_RUNTIME_TMP_BASE_ROOT"):
+                unit.setenv(name, "")
             peer = PeerHost(tmp_path / origin.rsplit("/", 1)[1], unit, origin=origin)
             started = peer.launch(1, inputs=inputs)
             assert started["ok"], started
             unit.setenv("INVOCATION_ID", started["invocation_id"])
             unit.setattr(worker.subprocess, "Popen", popen)
-            if "machinery" in origin:
-                with pytest.raises(_Spawned) as spawned:
-                    peer.host.exec(H, 1)
-                argv = spawned.value.args[0]
-                assert argv[argv.index("--mcp-config") + 1] == '{"mcpServers":{}}'
-                assert not any("mcp__sources__" in arg for arg in argv)
-            else:
-                # The curriculum row declares a Sources server; this clone lacks it.
-                assert peer.host.exec(H, 1) == 2
-                assert ("hands_serve: exec_failed: FileNotFoundError reason=ENOENT path=product_clone"
-                        in capsys.readouterr().err)
+            umask = os.umask(0o077)
+            os.umask(umask)
+            try:
+                if "machinery" in origin:
+                    with pytest.raises(_Spawned) as spawned:
+                        peer.host.exec(H, 1)
+                    argv = spawned.value.args[0]
+                    assert argv[argv.index("--mcp-config") + 1] == '{"mcpServers":{}}'
+                    assert not any("mcp__sources__" in arg for arg in argv)
+                else:
+                    # The curriculum row declares a Sources server; this clone lacks it.
+                    assert peer.host.exec(H, 1) == 2
+                    assert ("hands_serve: exec_failed: FileNotFoundError reason=ENOENT path=product_clone"
+                            in capsys.readouterr().err)
+            finally:
+                os.umask(umask)
 
 
 def test_prepare_fetches_only_missing_commits(peer: PeerHost, monkeypatch: pytest.MonkeyPatch) -> None:
