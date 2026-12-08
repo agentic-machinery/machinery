@@ -205,8 +205,9 @@ hand off, push, open or update the draft PR, and settle per
    "$PY" -I -m lu_machinery.review.record_cf_verdict budget-check --repository "$REPOSITORY" --pr "$PR"
    ```
 
-   Exit 0 admits the round; carry any `repair_round` receipt (its approved and candidate heads,
-   class, failed runs or conflicted paths, and `delta_sha256`) into the delta brief, and ask the
+   Exit 0 admits the round; carry its `rounds_used` and `final_round` (superseded PRs included)
+   and any `repair_round` receipt (its approved and candidate heads, class, failed runs or
+   conflicted paths, and `delta_sha256`) into the delta brief, and ask the
    reviewer to APPROVE only with the line `REPAIR_VERIFIED: <delta_sha256>` once it has verified
    that the complete delta is only that repair. If the recorder returns `REVIEW_OUTCOME_REQUIRED`,
    record the missing outcomes and check admission again. Other exit 1 results follow the stop

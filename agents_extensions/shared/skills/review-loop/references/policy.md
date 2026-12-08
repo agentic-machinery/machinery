@@ -145,11 +145,12 @@ also caps. Keep the earlier decisions and ledgers linked.
 
 Continuing requires explicit CTO authorization, a fresh branch and a replacement PR. The
 replacement brief carries the ledger, predecessor rounds used and cap decision forward. The
-budget belongs to the work item, not to one PR: a PR whose body has a line that starts
-`Supersedes #N` also counts the rounds of every PR it supersedes, followed back through their
-own `Supersedes` lines (each superseded PR's distinct verdict heads). A replacement of a capped
-chain therefore has no round left. `claude-cto` authorizes a replacement by adding the
-`review-cap-continuation` label to it: the authorized replacement starts at round 1 of its own
+budget belongs to the work item, not to one PR: a PR whose body supersedes another
+(`Supersedes #N`, `owner/name#N` or a pull URL of the same repository, outside Markdown code: the
+grammar of the publisher's duplicate-PR guard) also counts the rounds of every PR it supersedes,
+followed back through their own bodies (each superseded PR's verdict heads and the heads its
+review runs charged). A replacement of a capped chain therefore has no round left. `claude-cto`
+authorizes a replacement by adding the `review-cap-continuation` label to it: the authorized replacement starts at round 1 of its own
 configured PR budget, and rounds before it no longer count for its successors. The recorder,
 `budget-check` and the dispatcher apply this. Record earlier rounds as history. The capped PR
 remains capped.

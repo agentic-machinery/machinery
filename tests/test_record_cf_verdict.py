@@ -957,6 +957,8 @@ def test_non_review_heads_on_a_reused_branch_counted_as_review_rounds(monkeypatc
     result = json.loads(capsys.readouterr().out)
     assert status == 0, result
     assert (result["budget"], result["reviewed_heads"], result["unrecorded_rounds"]) == (3, 0, [])
+    # release_cut reads these two receipt fields to number its review round.
+    assert (result["rounds_used"], result["final_round"]) == (0, False)
     assert recorder.dispatch_budget_check(REPOSITORY, number=42, branch=BRANCH, head=SHA, task_root=tasks) is None
 
     write_task(
@@ -964,9 +966,9 @@ def test_non_review_heads_on_a_reused_branch_counted_as_review_rounds(monkeypatc
         review_branch=BRANCH, pinned_head=staging[0], worktree_base_sha=staging[0],
         review_profile="code", review_author_model="claude-opus-5-5", review_risk="high", reply="",
     )
-    assert recorder.budget_check(REPOSITORY, 42, task_root=tasks)["unrecorded_rounds"] == [
-        {"head": staging[0], "tasks": ["branch-review"]},
-    ]
+    charged = recorder.budget_check(REPOSITORY, 42, task_root=tasks)
+    assert charged["unrecorded_rounds"] == [{"head": staging[0], "tasks": ["branch-review"]}]
+    assert (charged["rounds_used"], charged["final_round"]) == (1, False)
 
     for index, head in enumerate(staging[:3]):
         comments.append(recorded_verdict(head, "CHANGES_REQUESTED", task_id=f"review-{index}"))
@@ -1257,22 +1259,28 @@ def test_superseding_pr_inherits_capped_chain_rounds(monkeypatch):
     def verdicts(count):
         return [recorded_verdict("0" * 39 + head, "CHANGES_REQUESTED", task_id=f"review-{head}") for head in "abc"[:count]]
 
-    views = {41: {"number": 41, "body": "Supersedes #40, capped.", "labels": []},
-             40: {"number": 40, "body": "The first try.", "labels": []}}
+    views = {41: {"number": 41, "body": "Supersedes #40, capped.", "labels": [], "headRefName": "b41"},
+             40: {"number": 40, "body": "The first try.", "labels": [], "headRefName": "b40"}}
     rounds = {40: verdicts(3), 41: []}
+    charged = {40: set(), 41: set()}
     monkeypatch.setattr(recorder, "_run_json", lambda args, **_kwargs: views[int(args[3])])
-    successor = {"number": 42, "body": "The fix.\nSupersedes #41 and #40\n", "labels": []}
+    successor = {"number": 42, "body": "The fix.\nSupersedes #41 and https://github.com/owner/repo/pull/40\n",
+                 "labels": []}
 
     def admit(pr):
         chain = lambda: recorder.superseded_rounds(  # noqa: E731
-            pr, repository="owner/repo", login="fleet", budget=3, comments_of=rounds.__getitem__)
+            pr, repository="owner/repo", login="fleet", budget=3, comments_of=rounds.__getitem__,
+            charged_of=lambda number, branch, _comments: charged[number] if branch == f"b{number}" else {"x"})
         return recorder.require_review_round_within_budget([], "e" * 40, "fleet", budget=3, pr=42, superseded=chain)
 
-    with pytest.raises(recorder.RecordError, match=r"PR #42 .* supersedes used 3 round\(s\): #41 0, #40 3;"):
+    with pytest.raises(recorder.RecordError, match=r"PR #42 .* supersedes used 3 round\(s\): #40 3;"):
         admit(successor)
     rounds[40] = verdicts(2)
     assert admit(successor) == {}
-    rounds[40] = verdicts(3)
+    # A head a review run charged without a published verdict counts too.
+    charged[40] = {"0" * 39 + "d"}
+    with pytest.raises(recorder.RecordError, match=r"supersedes used 3 round\(s\): #40 3;"):
+        admit(successor)
     assert admit({**successor, "labels": [{"name": recorder.CAP_CONTINUATION_LABEL}]}) == {}
     # An authorized replacement's own budget started at #41, so the rounds before it count no more.
     views[41]["labels"] = [{"name": recorder.CAP_CONTINUATION_LABEL}]
