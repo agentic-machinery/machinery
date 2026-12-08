@@ -15,7 +15,7 @@
 # Pinned 2026-12-06: product main 1363d516 (product PR #13735 makes the two consumer
 # tests compatible with LU #13731's narrowed cited-fact triggers and decision-record
 # metadata exemptions). Product merge-group CI passed in run 47638303076.
-commit 679dcd241d90018214cf7c9d5fbbc6c017ffbf70
+commit fdbac08a96990bf8a1e40b3fe19fd482fe993c0a
 # Key consumer tests: product tests that run the installed lu-machinery at
 # runtime across the seams collection only imports.
 test tests/api/test_installed_monitor_drill_routes.py
