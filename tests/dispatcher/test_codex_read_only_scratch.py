@@ -1068,7 +1068,14 @@ def test_review_schema_binds_through_a_link_above_the_package_not_inside_it(tmp_
     (inside / "schemas").symlink_to(release / "lu_machinery" / "schemas")
     (tmp_path / "root-link").mkdir()
     (tmp_path / "root-link" / "lu_machinery").symlink_to(release / "lu_machinery")  # the package directory itself
-    for linked in (inside / "schemas" / name, tmp_path / "root-link" / "lu_machinery" / "schemas" / name):
+    dangling = tmp_path / "dangling" / "lu_machinery" / "schemas"
+    dangling.mkdir(parents=True)
+    (dangling / name).symlink_to(tmp_path / "absent.json")
+    (tmp_path / "missing-link").mkdir()
+    (tmp_path / "missing-link" / "lu_machinery").symlink_to(tmp_path / "absent-package")
+    # Present, missing behind a linked package, and a dangling schema link: each is the link refusal (round 3 F2).
+    for linked in (inside / "schemas" / name, tmp_path / "root-link" / "lu_machinery" / "schemas" / name,
+                   tmp_path / "missing-link" / "lu_machinery" / "schemas" / name, dangling / name):
         monkeypatch.setattr(review_contract, "_packaged_review_schema", lambda linked=linked: linked)
         with pytest.raises(ValueError, match="review_output_schema_symlink"):
             output_schema.bind_review_schema(None, tmp_path)

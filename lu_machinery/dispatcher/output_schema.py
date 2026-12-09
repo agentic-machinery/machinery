@@ -148,6 +148,9 @@ def _canonical_packaged(resource: Path) -> Path:
     An unresolvable path raises ``OSError``."""
     candidate = Path(os.path.abspath(resource))
     depth = len(SCHEMA_RELATIVE_PATH.split("/")) + 1  # the package directory and the parts below it
+    # Read the links before resolving, so a linked package with a missing or dangling schema still says so.
+    if _link_at_or_below(candidate.parents[depth - 2], candidate.parts[-(depth - 1):]):
+        raise ValueError(_SYMLINK_REFUSAL)
     resolved = candidate.resolve(strict=True)
     if resolved != candidate.parents[depth - 1].resolve(strict=True).joinpath(*candidate.parts[-depth:]):
         raise ValueError(_SYMLINK_REFUSAL)
