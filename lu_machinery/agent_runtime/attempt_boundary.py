@@ -35,6 +35,7 @@ import yaml
 
 from lu_machinery import state_paths
 from lu_machinery.common import json_depth
+from lu_machinery.common.repo_root import configured_primary_root, machinery_path, machinery_root, main_checkout_root
 
 from .attempt_safe_read import (
     MAX_ATTEMPT_READ_BYTES as MAX_ATTEMPT_READ_BYTES,
@@ -1281,6 +1282,8 @@ def runtime_files(binary: Path) -> list[Path]:
 
 
 class AttemptBoundary:
+    created_interpreter = False
+
     def __init__(
         self, *, agent: str, tool_config: dict[str, Any], consumer_workspace: Path | None = None,
     ):
@@ -1479,6 +1482,41 @@ class AttemptBoundary:
             full_reads, hidden = [], _agy_consumer_hidden_roots(self.workspace)
         else:
             full_reads, hidden = full_review_reads(self.workspace) if self.full else ([], [])
+        shell_mounts: list[str] = []
+        aliases: dict[Path, Path] = {}
+        # Full Claude and Codex seats have a shell, and the review prompt asks
+        # them to run `.venv/bin/python -m scripts.review.validate` from the
+        # checkout. Claude's Bash hooks also name this interpreter and the
+        # installed guards. Supply both read-only, as write workers and AGY do.
+        shell_review = self.full and self.agent in {"claude", "codex"}
+        hooked = shell_review and self.agent == "claude"
+        if shell_review:
+            from lu_machinery.dispatcher.agy_sandbox import _link_interpreter, _venv, _venv_reads
+
+            try:
+                venv = _venv()
+                # Directory links in the interpreter chain (such as a managed
+                # Python's minor-version link) are recreated as aliases.
+                runtime.extend(_venv_reads(aliases=aliases))
+                if hooked:
+                    # Hook commands spell this process's interpreter lexically.
+                    lexical_venv = Path(sys.executable).parent.parent
+                    if lexical_venv != venv:
+                        aliases[lexical_venv] = venv
+                    runtime.extend([machinery_root(), machinery_path("agents_extensions/shared/hooks")])
+                    # The primary-write guard still validates both Git roots. Expose
+                    # the branch identity without mounting a second object store.
+                    product = main_checkout_root(self.workspace)
+                    runtime.append(product / ".git/HEAD")
+                    primary = configured_primary_root(self.env)
+                    if primary is not None and primary != product:
+                        git_dir = primary / ".git"
+                        runtime.append(git_dir / "HEAD")
+                        shell_mounts.extend(["--dir", str(git_dir / "objects"), "--dir", str(git_dir / "refs")])
+                if _link_interpreter(self.workspace):
+                    self.created_interpreter = True
+            except (OSError, RuntimeError, ValueError):
+                raise ReviewIsolationError("full_review_interpreter_unavailable") from None
         self.sandbox = prepare_host_sandbox(
             engine=self.agent,
             snapshot_root=self.workspace,
@@ -1510,8 +1548,12 @@ class AttemptBoundary:
             # A private procfs supports native executable discovery without
             # exposing host processes, descriptors, cwd or environment.
             masks = [argument for path in hidden for argument in ("--tmpfs", str(path), "--remount-ro", str(path))]
+            for alias, target in aliases.items():
+                if not any(alias.is_relative_to(root) for root in self.sandbox.read_roots):
+                    shell_mounts.extend(["--dir", str(alias.parent), "--symlink", str(target), str(alias)])
             wrapped[-len(argv) : -len(argv)] = [
                 *masks,
+                *shell_mounts,
                 "--ro-bind",
                 str(self.passwd),
                 "/etc/passwd",
@@ -1524,7 +1566,9 @@ class AttemptBoundary:
                 "/proc",
                 "--chdir",
                 str(self.workspace),
-                *(("--remount-ro", "/") if self.consumer else ()),
+                # A writable root would let the seat replace the interpreter
+                # aliases or the Git skeleton its own hooks read.
+                *(("--remount-ro", "/") if self.consumer or shell_review else ()),
             ]
         return wrapped, env
 
@@ -1583,7 +1627,11 @@ class AttemptBoundary:
                 if self.connection is not None:
                     self.connection.cleanup()
             finally:
-                self.temp.cleanup()
+                try:
+                    if self.created_interpreter:
+                        (self.workspace / ".venv").unlink(missing_ok=True)
+                finally:
+                    self.temp.cleanup()
         return self.egress_evidence
 
 
