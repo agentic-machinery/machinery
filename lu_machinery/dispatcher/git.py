@@ -1934,18 +1934,28 @@ class PlacedLandingRefused(ValueError):
 
 def land_placed_commits(record: dict, tree: Path, bundle: Path,
                         refuse_paths: Callable[[list[str]], str | None]) -> str:
-    """Land a placed write run's commits on its task branch and push that branch; return the landed commit.
+    """Push a placed write run's commits to its task branch, then fast-forward its worktree; return the commit.
 
     ``bundle`` is the Git bundle the peer made of its commits on the start head. The task's own worktree, still
-    clean at that head, fetches it (objects checked), fast-forwards to its one tip, and pushes the branch to the
-    URL recorded at dispatch through the same privacy scans as an ordinary public push. The push leases the branch
-    at what the remote held at the start (absent, or the start head), so it never overwrites other work. Settlement
-    then checks the pushed branch and owned paths as it does for every write worker. ``refuse_paths`` sees every
-    path the commits change before anything moves or leaves, as the pre-push owned-path check does for a worker
-    that pushes itself; a cause it returns refuses the landing.
+    clean at that head, fetches its objects (checked) and every check runs before anything moves or leaves:
+    - the bundle's one tip descends from the start head;
+    - ``refuse_paths`` sees every path any of its commits touches, merges' own edits included, as settlement and
+      the pre-push owned-path check read them (``ownership.delivered_paths``: a reverted edit still counts);
+    - no such path is an LFS path under the start's or any commit's attributes (the push runs no hooks, so
+      ``git lfs pre-push`` would never upload the objects);
+    - the remote branch still holds what it held at the start (absent, or the start head);
+    - the same privacy scans as an ordinary public push pass.
+    The push leases the branch at that start state, so it never overwrites other work. Only once the remote
+    advertises the tip does the worktree fast-forward to it; a refusal leaves the tree clean at the start head.
+    Settlement then checks the pushed branch and owned paths as it does for every write worker.
     """
+    from lu_machinery.dispatcher import ownership
+
     def refuse(code: str) -> PlacedLandingRefused:
         return PlacedLandingRefused(f"placement_landing_refused:{code}")
+
+    def run(*args: str, strip: bool = True) -> str:
+        return _verification_git(tree, *args, strip=strip, timeout=VERIFICATION_FETCH_TIMEOUT)
 
     # The branch a write worker publishes: the dispatched PR head (``--branch``), else its own task branch.
     branch = record.get("publish_branch") or record.get("worktree_branch")
@@ -1957,28 +1967,26 @@ def land_placed_commits(record: dict, tree: Path, bundle: Path,
         _git(tree, "check-ref-format", ref, isolate=True)
         if verification_origin(tree) != remote:
             raise refuse("origin")
-        if (_verification_git(tree, "rev-parse", "--verify", "HEAD^{commit}") != start
-                or _verification_git(tree, "status", "--porcelain", "--untracked-files=all")):
+        if run("rev-parse", "--verify", "HEAD^{commit}") != start or run("status", "--porcelain", "--untracked-files=all"):
             raise refuse("tree_moved")
-        heads = [line.split() for line in _verification_git(tree, "bundle", "list-heads", str(bundle)).splitlines()]
+        heads = [line.split() for line in run("bundle", "list-heads", str(bundle)).splitlines()]
         if (len(heads) != 1 or len(heads[0]) != 2 or heads[0][1] != "HEAD"
                 or not _OBJECT_NAME.fullmatch(heads[0][0]) or heads[0][0] == start):
             raise refuse("bundle_heads")
         tip = heads[0][0]
-        _verification_git(tree, "-c", "fetch.fsckObjects=true", "fetch", "--quiet", "--no-tags",
-                          "--no-write-fetch-head", str(bundle), "HEAD", timeout=VERIFICATION_FETCH_TIMEOUT)
+        run("-c", "fetch.fsckObjects=true", "fetch", "--quiet", "--no-tags", "--no-write-fetch-head", str(bundle), "HEAD")
         try:
-            _verification_git(tree, "merge-base", "--is-ancestor", start, tip)
+            run("merge-base", "--is-ancestor", start, tip)
         except subprocess.CalledProcessError:
             raise refuse("not_descendant") from None
-        changed = _verification_git(tree, "diff", "--name-only", "-z", "--no-renames", start, tip, strip=False)
-        paths = [path for path in changed.split("\0") if path]
+        try:
+            paths = sorted(set(ownership.delivered_paths(run, tip, start, start, commits_expected=True)) - {""})
+        except ValueError:
+            raise refuse("paths_unverifiable") from None  # an octopus merge, or an empty range
         if refuse_paths(paths):
             raise refuse("outside_owned_paths")
-        if _lfs_paths(tree, tip, paths):
-            # This push runs no hooks, so ``git lfs pre-push`` would never upload the objects behind the pointers.
+        if any(_lfs_paths(tree, commit, paths) for commit in (start, *run("rev-list", tip, "--not", start).split())):
             raise refuse("lfs_paths")
-        _verification_git(tree, "merge", "--quiet", "--ff-only", "--no-stat", tip)
     except PlacedLandingRefused:
         raise
     except (OSError, ValueError, subprocess.SubprocessError) as exc:
@@ -2008,6 +2016,11 @@ def land_placed_commits(record: dict, tree: Path, bundle: Path,
         raise refuse(f"push_{type(exc).__name__}") from None
     if pushed != tip:
         raise refuse("push_failed")
+    try:
+        run("merge", "--quiet", "--ff-only", "--no-stat", tip)
+    except (OSError, ValueError, subprocess.SubprocessError) as exc:
+        # Pushed, but the tree did not follow: settlement reads the tree, finds it behind and refuses the delivery.
+        raise refuse(f"worktree_{type(exc).__name__}") from None
     return tip
 
 

@@ -405,7 +405,7 @@ def test_main_memory_refusal_does_not_replace_an_atomic_peer_worker_limit(world,
     assert world.index.count(PEER) == 1 and not world.hands.provider_execs
 
 
-@pytest.mark.parametrize("case", ["lands", "remote_moved", "outside_owned_paths"])
+@pytest.mark.parametrize("case", ["lands", "remote_moved", "outside_owned_paths", "reverted_outside_owned_paths"])
 def test_placed_write_run_lands_its_peer_commits_only_on_its_own_branch(world, tmp_path, monkeypatch, case):
     """Defect class: a placed workspace-write run had no path to deliver; its commits on the peer must reach the
     task branch through main's landing (one fast-forward and one gated push), and never overwrite other work."""
@@ -415,6 +415,17 @@ def test_placed_write_run_lands_its_peer_commits_only_on_its_own_branch(world, t
     run_git(world.repo, "fetch", "-q", "origin")
     world.metadata.update(github=str(remote), transport="file")
     world.hands.origin = str(remote)
+    # The peer's write launch rebinds the host context and product (``worker._placed_write_start``): pin both, so
+    # this test reads no host binding and restores whatever the process had.
+    from lu_machinery import host_context
+    from lu_machinery.common.repo_root import PRODUCT_ROOT_ENV
+
+    monkeypatch.setattr(host_context, "DEFAULT_PATH", tmp_path / "no-host-binding.json")
+    for name in (host_context.CONTEXT_ENV, PRODUCT_ROOT_ENV):
+        if name in os.environ:
+            monkeypatch.setenv(name, os.environ[name])
+        else:
+            monkeypatch.delenv(name, raising=False)
     monkeypatch.setattr(worker.agy_sandbox, "public_repository", lambda slug: slug == str(remote))
     monkeypatch.setattr(worker.scratch.environment, "TASK_SCRATCH_BASE", tmp_path / "var-tmp")
     monkeypatch.setattr(worker.scratch.environment, "TASK_SCRATCH_PATH_MAX", 4096)  # the test base is longer
@@ -429,6 +440,12 @@ def test_placed_write_run_lands_its_peer_commits_only_on_its_own_branch(world, t
             return real_popen(argv, **kwargs)
         stdin, stdout, cwd = kwargs["stdin"], kwargs["stdout"], kwargs["cwd"]
         assert "--receipt" not in argv and stdin.read()  # an ordinary write launch, not the read-only boundary
+        if case == "reverted_outside_owned_paths":  # a revert commit still counts, as for a worker's own push
+            (cwd / "unowned.txt").write_text("outside the owned paths\n")
+            run_git(cwd, "add", "unowned.txt")
+            run_git(cwd, "-c", "user.name=Peer", "-c", "user.email=peer@example.invalid", "commit", "-q", "-m",
+                    f"Unowned change\n\nX-Agent: codex/{TASK}")
+            run_git(cwd, "rm", "-q", "unowned.txt")
         (cwd / "placed.txt").write_text("written on the peer\n")
         run_git(cwd, "add", "placed.txt")
         run_git(cwd, "-c", "user.name=Peer", "-c", "user.email=peer@example.invalid", "commit", "-q", "-m",
@@ -450,15 +467,18 @@ def test_placed_write_run_lands_its_peer_commits_only_on_its_own_branch(world, t
         run_git(remote, "fetch", "-q", str(world.repo), f"HEAD:refs/heads/{branch}")
     record = world.supervise()
     advertised = run_git(world.repo, "ls-remote", str(remote), f"refs/heads/{branch}").split()
+    if case != "lands":  # every refusal leaves nothing pushed and the task tree clean at its start head
+        assert run_git(Path(record["worktree_path"]), "rev-parse", "HEAD") == start
+        assert not run_git(Path(record["worktree_path"]), "status", "--porcelain") and not gated
     if case == "remote_moved":
         assert (record["status"], record["error"]) == ("failed", "placement_landing_refused:remote_moved")
-        assert advertised[0] == run_git(world.repo, "rev-parse", "HEAD") and not gated
+        assert advertised[0] == run_git(world.repo, "rev-parse", "HEAD")
         return
-    if case == "outside_owned_paths":  # the pre-push owned-path check a worker's own push runs, before anything leaves
+    if case != "lands":  # the pre-push owned-path check a worker's own push runs, before anything leaves
         assert (record["status"], record["error"]) == ("failed", "placement_landing_refused:outside_owned_paths")
-        assert record["placement_landing_refusal"] == "outside_owned_paths: placed.txt"
-        assert advertised == [] and not gated
-        assert run_git(Path(record["worktree_path"]), "rev-parse", "HEAD") == start
+        unowned = "placed.txt" if case == "outside_owned_paths" else "unowned.txt"
+        assert record["placement_landing_refusal"] == f"outside_owned_paths: {unowned}"
+        assert advertised == []
         return
     assert (record["status"], record["returncode"]) == ("done", 0), record.get("error")
     tip = record["placement_landed_commit"]
@@ -467,3 +487,38 @@ def test_placed_write_run_lands_its_peer_commits_only_on_its_own_branch(world, t
     assert record["push_state"] == "pushed" and record["commits_ahead"] == 1
     assert Path(record["result_file"]).read_text() == "Placed write complete."
     assert world.hands.provider_execs == 1 and world.index.count(PEER) == 0
+
+
+def test_placed_write_launch_runs_under_the_full_host_binding(tmp_path, monkeypatch):
+    """Defect class: a placed write run inherited the read-only boundary's state-only binding and the task clone as
+    its product, so the agent deployment (and every hook) refused before the provider started."""
+    from lu_machinery import host_context
+    from lu_machinery.common.repo_root import PRODUCT_ROOT_ENV
+
+    checkout = tmp_path / "checkout"
+    run_git(tmp_path, "init", "-q", "-b", "main", str(checkout))
+    run_git(checkout, "-c", "user.name=Test", "-c", "user.email=test@example.invalid", "commit", "-q",
+            "--allow-empty", "-m", "start")
+    binding = tmp_path / "host.v1.json"
+    binding.write_text("{}")
+    monkeypatch.setenv(host_context.CONTEXT_ENV, str(tmp_path / "launch" / ".host-state-projected.json"))
+    monkeypatch.setenv(write_boundary.PLACEMENT_HOST_CONTEXT_ENV, str(binding))
+    monkeypatch.setenv(PRODUCT_ROOT_ENV, str(tmp_path / "task-clone"))
+    deployed = []
+    monkeypatch.setattr(git, "deploy_agent_extensions", lambda path, commit: deployed.append(
+        (path, commit, os.environ.get(host_context.CONTEXT_ENV), os.environ.get(PRODUCT_ROOT_ENV))))
+    start = worker._placed_write_start(checkout)
+    assert start == run_git(checkout, "rev-parse", "HEAD")
+    assert deployed == [(checkout, start, str(binding), None)]
+    assert os.environ[write_boundary.PLACEMENT_HOST_CONTEXT_ENV] == str(binding)  # still a placed launch: no Sources
+
+
+def test_orchestrator_turn_is_never_placed_on_a_peer(world, monkeypatch):
+    """Defect class: a mode that dispatch normalizes to workspace-write (an orchestrator turn) became placeable,
+    though a turn needs main's Monitor lease and Fleet Comms."""
+    world.enable(("codex:workspace-write",))
+    monkeypatch.setattr(cli, "_orchestrator_entry", lambda *_a, **_k: {"stream": "epic:9"})
+    code, output = world.dispatch("--server", PEER, "--mode", "orchestrator", "--base", "origin/main", "--dry-run",
+                                  task="turn-placed")
+    assert code == 2 and "placement_class_unsupported" in output.err, output.err
+    assert not world.hands.hello_calls and not world.hands.audit

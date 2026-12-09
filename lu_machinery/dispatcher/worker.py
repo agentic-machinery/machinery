@@ -23,6 +23,7 @@ from pathlib import Path
 
 import psutil
 
+from lu_machinery import host_context
 from lu_machinery.agent_runtime import bounded_advisory, model_pause
 from lu_machinery.agent_runtime.codex_accounts import (
     CodexAccountRefused,
@@ -34,6 +35,7 @@ from lu_machinery.agent_runtime.read_only_tmp import create_dispatch_lease, disc
 from lu_machinery.ai_agent_bridge.routing_guard import SAVANT_PROVIDER
 from lu_machinery.common import json_depth, task_scratch
 from lu_machinery.common.repo_root import (
+    PRODUCT_ROOT_ENV,
     configured_primary_root,
     in_tree_source,
     machinery_path,
@@ -2809,7 +2811,18 @@ def run_placed_provider(*, task_id: str, run_nonce: str, launch_number: int, wor
 def _placed_write_start(worktree: Path) -> str:
     """A placed write run's start head. Its checkout gets the product's agent extensions (hooks, settings, rules)
     as main's write worktree does (``git.create_worktree``), so the worker never runs without the product's guards.
+
+    A write worker runs, as on main, under the host's full binding: ``hands_serve.exec`` projects the read-only
+    boundary's state-only binding and names the task's clone as the product, and both are undone here. The full
+    binding's own product stays the product (the hook interpreter and the agent deployment need that binding), and
+    ``PLACEMENT_HOST_CONTEXT_ENV`` stays set, so a provider still sees a placed run (no Sources).
     """
+    source = os.environ.get(write_boundary.PLACEMENT_HOST_CONTEXT_ENV)
+    if source and os.path.lexists(source):
+        os.environ[host_context.CONTEXT_ENV] = source
+    else:  # the host had no binding: hands_serve projected none either
+        os.environ.pop(host_context.CONTEXT_ENV, None)
+    os.environ.pop(PRODUCT_ROOT_ENV, None)
     try:
         start = git._verification_git(worktree, "rev-parse", "--verify", "HEAD^{commit}")
         git.deploy_agent_extensions(worktree, start)

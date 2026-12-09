@@ -912,8 +912,8 @@ def _dispatch(args) -> int:
         if server not in (None, placement.MAIN) and not public:
             raise placement.PlacementError("placement_repo_private_unsupported")
         # A write run is placeable for the agents the peer launches as main does; Ukrainian content needs Sources,
-        # which no peer has.
-        writable = (args.mode == "workspace-write" and agent in placement.PLACED_WRITE_AGENTS
+        # which no peer has, and an orchestrator turn needs main's Monitor and Fleet Comms.
+        writable = (args.mode == "workspace-write" and orchestrator is None and agent in placement.PLACED_WRITE_AGENTS
                     and not providers.is_ukrainian_content_task(vars(args)))
         placeable = (public and (args.mode == "read-only" or writable) and agent in placement.PLACED_AGENTS
                      and not binding and not args.cwd and not is_ukrainian_review(vars(args))
