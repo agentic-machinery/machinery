@@ -110,12 +110,14 @@ The cap rises by one after two cadence intervals of observed headroom while the
 live worker count reaches the cap, up to the ceiling. Headroom requires load at
 or below 70% of its hard admission threshold,
 available memory at least one reserve above its floor, shared pool room for two
-reserves, disk below its alert watermark, and CPU PSI below both recovery
-thresholds above. Samples more than one cadence apart start a fresh recovery
-window. A missing measurement, a sample that took longer than the cadence to
-collect, or values between the two bands holds the cap and clears recovery
-progress. The cadence limits observation gaps and changes during dispatch
-activity. It does not schedule sampling. These are cap adjustments only.
+reserves, disk below its refuse watermark, and CPU PSI below both recovery
+thresholds above. Disk between the alert and refuse watermarks does not hold the
+cap: the alert watermark warns operators and is not a capacity limit.
+Samples are taken only on dispatch attempts, so the recovery window runs from the
+first headroom sample however far apart attempts are. A missing measurement, a
+sample that took longer than the cadence to collect, a settings change, a sample
+below the cap, or values between the two bands holds the cap and clears recovery
+progress. The cadence does not schedule sampling. These are cap adjustments only.
 Existing memory, disk, meter and other admission protections still decide whether
 a dispatch can start. Active workers finish normally if their count exceeds the
 new cap.

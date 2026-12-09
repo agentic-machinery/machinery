@@ -464,7 +464,9 @@ def write_scaler(monkeypatch, tmp_path):
         encoding="ascii",
     )
     monkeypatch.setenv("DISPATCH_ADMISSION_ENV_FILE", str(deploy_env))
-    monkeypatch.delenv("DISPATCH_MAX_LIVE_WRITE_WORKERS", raising=False)
+    for name in ("DISPATCH_MAX_LIVE_WRITE_WORKERS", "DISPATCH_WRITE_SCALER_FLOOR",
+                 "DISPATCH_WRITE_SCALER_CEILING", "DISPATCH_WRITE_SCALER_CADENCE_S"):
+        monkeypatch.delenv(name, raising=False)
     monkeypatch.setenv("DISPATCH_MAX_LOAD_PER_CPU", "1")
     monkeypatch.setenv("DISPATCH_MIN_MEM_AVAILABLE_GIB", "8.5")
     monkeypatch.setenv("DISPATCH_WORKER_MEM_RESERVE_MATRIX_GIB", '{"codex:workspace-write": 2.5}')
@@ -477,30 +479,32 @@ def write_scaler(monkeypatch, tmp_path):
     monkeypatch.setattr(admission, "PROC_ROOT", proc)
     journal = tmp_path / "scaler-journal"
     monkeypatch.setenv("DISPATCH_PSI_SHADOW_DIR", str(journal))
-    inputs = SimpleNamespace(mem_gib=24, load=0.25, avg10=2, pool=pool, scan_delay=0)
+    inputs = SimpleNamespace(mem_gib=24, load=0.25, avg10=2, pool=pool, sample_delay=0)
     epoch = datetime.now(UTC)
     clock = epoch
+    elapsed = 0.0
 
     class Clock(datetime):
         @classmethod
         def now(cls, tz=None):
             return clock.astimezone(tz)
 
-    scan_task_records = admission.scan_task_records
+    def probe_host():
+        # The delay lands inside the sample, after admission starts its collection timer.
+        nonlocal elapsed
+        elapsed += inputs.sample_delay
+        return admission.HostProbe(
+            mem_available_bytes=None if inputs.mem_gib is None else inputs.mem_gib * 1024**3,
+            load1=None if inputs.load is None else inputs.load * 8, cpu_count=8, proc_available=True,
+        )
 
-    def scan_with_delay(*args, **kwargs):
-        nonlocal clock
-        result = scan_task_records(*args, **kwargs)
-        clock += timedelta(seconds=inputs.scan_delay)
-        return result
-
-    monkeypatch.setattr(admission, "datetime", Clock)
-    monkeypatch.setattr(admission, "scan_task_records", scan_with_delay)
-    monkeypatch.setattr(admission, "slice_usage_clause", lambda: None)
-    monkeypatch.setattr(admission, "probe_host", lambda: admission.HostProbe(
-        mem_available_bytes=None if inputs.mem_gib is None else inputs.mem_gib * 1024**3,
-        load1=None if inputs.load is None else inputs.load * 8, cpu_count=8, proc_available=True,
+    real_time = admission.time
+    monkeypatch.setattr(admission, "time", SimpleNamespace(
+        monotonic=lambda: real_time.monotonic() + elapsed, time=real_time.time, sleep=real_time.sleep,
     ))
+    monkeypatch.setattr(admission, "datetime", Clock)
+    monkeypatch.setattr(admission, "slice_usage_clause", lambda: None)
+    monkeypatch.setattr(admission, "probe_host", probe_host)
 
     def at(seconds, *, dry_run=False, mode="workspace-write"):
         nonlocal clock
@@ -604,7 +608,26 @@ def test_write_limit_cannot_oscillate_inside_the_hysteresis_band(write_scaler):
     assert [at(t)["max_live_write_workers"] for t in (330, 360, 390)] == [3, 3, 3]
 
 
-@pytest.mark.parametrize("missing", ["load", "memory", "psi", "pool", "disk", "gap", "clock_regressed", "slow_scan"])
+def test_write_limit_rises_with_disk_in_alert_band_across_sparse_attempts(write_scaler, monkeypatch):
+    """Defect classes: the disk alert watermark blocking scale-up, and a recovery window that
+    restarts whenever dispatch attempts are more than one cadence apart (#2355)."""
+    at = write_scaler.at
+    write_scaler.occupy(3)
+    _full_disk(monkeypatch, 85.0)
+    assert at(0)["write_scaler"]["reason"] == "headroom"
+    write_scaler.inputs.load = 0.8
+    assert at(300)["write_scaler"]["reason"] == "hysteresis"
+    write_scaler.inputs.load = 0.25
+    assert at(600)["max_live_write_workers"] == 1
+    raised = at(1200)
+    assert raised["max_live_write_workers"] == 2
+    assert raised["write_scaler"]["changed"] is True
+    assert raised["write_scaler"]["inputs"]["disk_used_percent"] == 85.0
+    _full_disk(monkeypatch, 90.0)
+    assert at(1201)["write_scaler"]["reason"] == "pressure"
+
+
+@pytest.mark.parametrize("missing", ["load", "memory", "psi", "pool", "disk", "clock_regressed", "slow_sample"])
 def test_write_limit_cannot_rise_with_missing_or_stale_signals(write_scaler, monkeypatch, missing):
     at = write_scaler.at
     write_scaler.occupy(3)
@@ -623,13 +646,11 @@ def test_write_limit_cannot_rise_with_missing_or_stale_signals(write_scaler, mon
         from lu_machinery.orchestration import dispatch_admission as admission
 
         monkeypatch.setattr(admission, "probe_disk", lambda: admission.DiskProbe(skipped="test"))
-    elif missing == "slow_scan":
-        write_scaler.inputs.scan_delay = 120
-    decision = at({"gap": 1000, "clock_regressed": 89}.get(missing, 120))
+    elif missing == "slow_sample":
+        write_scaler.inputs.sample_delay = 120
+    decision = at({"clock_regressed": 89}.get(missing, 120))
     assert decision["max_live_write_workers"] == 2
-    expected = {
-        "gap": "headroom", "slow_scan": "headroom", "clock_regressed": "signal_stale",
-    }.get(missing, "signal_missing")
+    expected = {"slow_sample": "signal_stale", "clock_regressed": "signal_stale"}.get(missing, "signal_missing")
     assert decision["write_scaler"]["reason"] == expected
 
 

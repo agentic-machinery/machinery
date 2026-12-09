@@ -3492,7 +3492,11 @@ def _read_write_scaler_state(path: Path) -> dict[str, Any]:
 def _write_scaler_signals(
     decision: AdmissionDecision, pressure: dict[str, Any], reserve_gib: float,
 ) -> tuple[dict[str, float | None], str]:
-    """Classify a complete sample with distinct pressure and recovery bands."""
+    """Classify a complete sample with distinct pressure and recovery bands.
+
+    Disk enters only as pressure, at the refuse watermark. The alert watermark warns
+    operators; it is not a capacity limit, so disk between the two does not hold the cap.
+    """
     probe, limits, disk = decision.probe, decision.thresholds, decision.disk
     assert probe is not None and limits is not None and disk is not None
     committed, pool_limit = decision.pool_committed_bytes, decision.pool_admission_limit_bytes
@@ -3524,7 +3528,7 @@ def _write_scaler_signals(
             or avg10 > psi["stop_avg10_above"] or avg60 > psi["stop_avg60_above"]):
         return inputs, "pressure"
     if (load <= 0.70 * limits.max_load_per_cpu and mem >= limits.min_mem_available_gib + reserve_gib
-            and pool_free >= 2 * reserve_gib and disk_used < limits.disk_alert_used_percent
+            and pool_free >= 2 * reserve_gib
             and avg10 < psi["resume_avg10_below"] and avg60 < psi["resume_avg60_below"]):
         return inputs, "headroom"
     return inputs, "hysteresis"
@@ -3557,8 +3561,10 @@ def _effective_write_limit(
         condition = "signal_stale"
     elif condition == "headroom" and decision.live_write_workers < limit:
         condition = "capacity_available"
-    continuous = (state.get("settings") == settings and last_sample is not None
-                  and 0 <= sampled_at - last_sample <= scaler.cadence_s)
+    # Samples arrive only with dispatch attempts, so the recovery window runs from the first
+    # headroom sample and only an observed non-headroom sample or a settings change ends it,
+    # however long the gap between attempts.
+    continuous = state.get("settings") == settings and last_sample is not None and sampled_at >= last_sample
     headroom_since = state.get("headroom_since", sampled_at) if continuous else sampled_at
     decreased_at = state.get("decreased_at") if last_sample is not None and last_sample <= sampled_at else None
     reason = condition
