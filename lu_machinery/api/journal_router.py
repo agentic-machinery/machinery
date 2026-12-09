@@ -7,17 +7,26 @@ import os
 import re
 import shutil
 import subprocess
+from collections import OrderedDict
 from datetime import UTC, datetime, timedelta
+from threading import Lock
 from typing import Any, TypeGuard
 from urllib.parse import urlsplit
 
 from fastapi import APIRouter, Query, Request
 from fastapi.responses import JSONResponse
 
-from lu_machinery.api import panel_values
+from lu_machinery.api import panel_values, state_helpers
 from lu_machinery.api.panel_values import isoformat_z as _isoformat_z
 from lu_machinery.api.runtime_router import local_body_read_refusal_response
-from lu_machinery.api.state_helpers import cache_get_or_compute, cache_get_stored, ctx_scoped_ttl_key
+from lu_machinery.api.state_helpers import (
+    cache_get_or_compute,
+    cache_get_or_compute_async,
+    cache_get_stored,
+    cache_get_with_age,
+    cache_retain,
+    ctx_scoped_ttl_key,
+)
 from lu_machinery.common import json_depth
 from lu_machinery.orchestration.fleet_repos import FleetRepo, FleetRepoError, load_fleet_repos
 
@@ -27,6 +36,39 @@ RESPONSE_SCHEMA_VERSION = "journal.v1"
 DRIVER_STATE_CLI_ENV = "LU_DRIVER_STATE_CLI"
 JOURNAL_CLI_TIMEOUT_S = 10.0
 JOURNAL_FRESHNESS_BOUND_S = 60.0
+JOURNAL_HTTP_TTL_S = 15.0
+OWNER_WAITS_HTTP_TTL_S = 15.0
+_JOURNAL_HTTP_CACHE_MAX = 32
+_JOURNAL_HTTP_CACHE: OrderedDict[tuple[Any, ...], tuple[float, dict[str, Any]]] = OrderedDict()
+_JOURNAL_HTTP_CACHE_LOCK = Lock()
+_ORIG_SUBPROCESS_RUN = subprocess.run
+
+
+class _UnstorablePayload(Exception):
+    """Typed non-available payload returned directly without storing in the TTL cache."""
+
+    def __init__(self, payload: dict[str, Any]) -> None:
+        super().__init__("payload unavailable")
+        self.payload = payload
+
+
+def _cli_stamp(cli: str) -> str:
+    """Identity + metadata stamp for a resolved CLI executable so swaps invalidate cached reads."""
+    try:
+        st = os.stat(cli)
+    except OSError:
+        return cli
+    return f"{cli}:{st.st_mtime_ns}:{st.st_size}:{st.st_ino}"
+
+
+def _owner_waits_http_cache_key(request: Request, cli: str) -> tuple[str, str]:
+    ctx = getattr(getattr(request.app, "state", None), "ctx", None)
+    stamp = _cli_stamp(cli)
+    if ctx is not None and hasattr(ctx, "roots"):
+        prefix = ctx_scoped_ttl_key(ctx, "journal", "owner-waits-http")
+    else:
+        prefix = "journal:owner-waits-http"
+    return f"{prefix}:", f"{prefix}:{stamp}"
 _JSON_MAX_DEPTH = 32
 _INT64_MAX = (1 << 63) - 1
 _MAX_OFFSET = 2_147_483_647
@@ -276,6 +318,7 @@ def _build_response(
     filters: dict[str, Any],
     projects: list[dict[str, Any]],
     entries: list[dict[str, Any]],
+    age_s: float | None = 0.0,
 ) -> JSONResponse:
     unavailable = availability != "available"
     if unavailable:
@@ -300,7 +343,7 @@ def _build_response(
         "entries": entries,
     }
     headers = panel_values.snapshot_headers(
-        None if unavailable else 0.0,
+        None if unavailable else age_s,
         JOURNAL_FRESHNESS_BOUND_S,
         unavailable=unavailable,
     )
@@ -397,6 +440,31 @@ def get_journal(
             entries=[],
         )
 
+    cacheable = (
+        subprocess.run is _ORIG_SUBPROCESS_RUN
+        and (since is None or since == "all" or since in _SINCE_WINDOWS)
+        and parsed_after_id is None
+        and parsed_offset == 0
+    )
+    cache_key: tuple[Any, ...] | None = None
+    if cacheable:
+        cache_key = (
+            _cli_stamp(cli),
+            canonical_project,
+            canonical_type,
+            since_filter,
+            parsed_limit,
+            tuple((p["key"], p["label"], p["private"]) for p in projects),
+        )
+        now_mono = state_helpers._ttl_clock()
+        with _JOURNAL_HTTP_CACHE_LOCK:
+            cached = _JOURNAL_HTTP_CACHE.get(cache_key)
+            if cached is not None and (now_mono - cached[0]) < JOURNAL_HTTP_TTL_S:
+                _JOURNAL_HTTP_CACHE.move_to_end(cache_key)
+                age_s = max(0.0, now_mono - cached[0])
+                headers = panel_values.snapshot_headers(age_s, JOURNAL_FRESHNESS_BOUND_S, unavailable=False)
+                return JSONResponse(content=cached[1], headers=headers)
+
     cmd = [cli, "journal", "list", "--json", "--limit", str(parsed_limit), "--offset", str(parsed_offset)]
     if canonical_project is not None:
         cmd.extend(["--project", canonical_project])
@@ -470,7 +538,7 @@ def get_journal(
         )
 
     total, latest_id, entries = parsed_payload
-    return _build_response(
+    response = _build_response(
         availability="available",
         observed_at=observed_at,
         total=total,
@@ -481,6 +549,28 @@ def get_journal(
         projects=projects,
         entries=entries,
     )
+    if cache_key is not None:
+        next_offset = parsed_offset + len(entries) if entries and parsed_offset + len(entries) < total else None
+        cached_payload = {
+            "response_schema_version": RESPONSE_SCHEMA_VERSION,
+            "availability": "available",
+            "observed_at": observed_at,
+            "total": total,
+            "latest_id": latest_id,
+            "limit": parsed_limit,
+            "offset": parsed_offset,
+            "next_offset": next_offset,
+            "filters": filters,
+            "projects": projects,
+            "entries": entries,
+        }
+        now_mono = state_helpers._ttl_clock()
+        with _JOURNAL_HTTP_CACHE_LOCK:
+            _JOURNAL_HTTP_CACHE[cache_key] = (now_mono, cached_payload)
+            _JOURNAL_HTTP_CACHE.move_to_end(cache_key)
+            while len(_JOURNAL_HTTP_CACHE) > _JOURNAL_HTTP_CACHE_MAX:
+                _JOURNAL_HTTP_CACHE.popitem(last=False)
+    return response
 
 
 # ---- Owner waits (#1753): decisions and actions waiting on the owner ----
@@ -585,20 +675,46 @@ def _owner_waits_payload(
 
 
 @owner_waits_router.get("")
-def get_owner_waits(request: Request) -> JSONResponse:
+async def get_owner_waits(request: Request) -> JSONResponse:
     """Read open owner waits on every lane, oldest first, via the configured driver-state CLI."""
     refusal = local_body_read_refusal_response(request)
     if refusal is not None:
         return refusal
-    payload = owner_waits_reading()
-    unavailable = payload["availability"] != "available"
-    headers = panel_values.snapshot_headers(
-        None if unavailable else 0.0, JOURNAL_FRESHNESS_BOUND_S, unavailable=unavailable
-    )
-    return JSONResponse(content=payload, headers=headers)
+    cli = _resolve_cli()
+    if cli is None or subprocess.run is not _ORIG_SUBPROCESS_RUN:
+        payload = owner_waits_reading()
+        unavailable = payload["availability"] != "available"
+        headers = panel_values.snapshot_headers(
+            None if unavailable else 0.0, JOURNAL_FRESHNESS_BOUND_S, unavailable=unavailable
+        )
+        return JSONResponse(content=payload, headers=headers)
+    prefix, cache_key = _owner_waits_http_cache_key(request, cli)
+    cache_retain(prefix, cache_key)
+    cached = cache_get_with_age(cache_key, OWNER_WAITS_HTTP_TTL_S)
+    if cached is not None:
+        cached_payload, age = cached
+        assert isinstance(cached_payload, dict)
+        headers = panel_values.snapshot_headers(age, JOURNAL_FRESHNESS_BOUND_S, unavailable=False)
+        return JSONResponse(content=cached_payload, headers=headers)
+
+    def _compute() -> dict[str, Any]:
+        result = owner_waits_reading()
+        if result["availability"] != "available":
+            raise _UnstorablePayload(result)
+        return result
+
+    try:
+        payload = await cache_get_or_compute_async(cache_key, OWNER_WAITS_HTTP_TTL_S, _compute)
+        stored = cache_get_stored(cache_key)
+        age = 0.0 if stored is None else stored[1]
+        headers = panel_values.snapshot_headers(age, JOURNAL_FRESHNESS_BOUND_S, unavailable=False)
+        return JSONResponse(content=payload, headers=headers)
+    except _UnstorablePayload as failed:
+        headers = panel_values.snapshot_headers(None, JOURNAL_FRESHNESS_BOUND_S, unavailable=True)
+        return JSONResponse(content=failed.payload, headers=headers)
 
 
-# The steering warmer keeps this reading current; the route always reads the CLI itself.
+# The steering warmer keeps this reading current; the HTTP route caches available reads for OWNER_WAITS_HTTP_TTL_S.
 OWNER_WAITS_TTL_S = 30.0
 
 

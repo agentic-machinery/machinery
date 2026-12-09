@@ -1059,3 +1059,58 @@ setImmediate(() => assert.match(mounted.innerHTML, /Not permitted/));
 """
     )
     subprocess.run(["node", "-e", node_code], check=True, timeout=15)
+
+
+def test_owner_waits_and_journal_cache_available_responses_without_caching_failures(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Defect class: repeated CLI subprocess spawn on warm owner-waits and journal reads, or caching unavailable errors / stale CLI swaps."""
+    from lu_machinery.api import state_helpers
+
+    monkeypatch.setattr(journal_router, "load_fleet_repos", lambda: _FIXTURE_REPOS)
+    clock = [5000.0]
+    monkeypatch.setattr(state_helpers, "_ttl_clock", lambda: clock[0])
+    journal_router._JOURNAL_HTTP_CACHE.clear()
+
+    counter_file = tmp_path / "calls.txt"
+    cli_path = tmp_path / "counting-cli"
+    cli_path.write_text(
+        "#!/usr/bin/env python3\n"
+        "import json, pathlib, sys\n"
+        f"p = pathlib.Path({str(counter_file)!r})\n"
+        "p.write_text((p.read_text() if p.exists() else '') + ' '.join(sys.argv[1:3]) + '\\n')\n"
+        "if sys.argv[1:3] == ['owner-wait', 'list']:\n"
+        "    print(json.dumps({'schema': 'owner_wait.v1', 'as_of': '2026-12-09T12:00:00Z', 'items': []}))\n"
+        "else:\n"
+        "    print(json.dumps({'schema': 'journal.v1', 'total': 0, 'latest_id': None, 'entries': []}))\n",
+        encoding="utf-8",
+    )
+    cli_path.chmod(0o755)
+    monkeypatch.setenv("LU_DRIVER_STATE_CLI", str(cli_path))
+
+    with _owner_waits_client() as ow_client, _build_client() as j_client:
+        r1 = ow_client.get("/api/state/owner-waits/v1")
+        clock[0] += 4.0
+        r2 = ow_client.get("/api/state/owner-waits/v1")
+        assert r1.status_code == 200 and r2.status_code == 200
+        assert float(r2.headers["x-snapshot-age-s"]) == pytest.approx(4.0)
+
+        j1 = j_client.get("/api/journal")
+        clock[0] += 3.0
+        j2 = j_client.get("/api/journal")
+        assert j1.status_code == 200 and j2.status_code == 200
+        assert float(j2.headers["x-snapshot-age-s"]) == pytest.approx(3.0)
+
+        assert counter_file.read_text().splitlines() == ["owner-wait list", "journal list"]
+
+        # Advancing past TTL invalidates both routes.
+        clock[0] += max(journal_router.OWNER_WAITS_HTTP_TTL_S, journal_router.JOURNAL_HTTP_TTL_S) + 1.0
+        assert ow_client.get("/api/state/owner-waits/v1").status_code == 200
+        assert j_client.get("/api/journal").status_code == 200
+        assert len(counter_file.read_text().splitlines()) == 4
+
+        # Failures must never be cached; switching to a failing CLI returns db_unavailable immediately.
+        failing_cli = _make_fake_cli(tmp_path, returncode=3, name="failing-db")
+        monkeypatch.setenv("LU_DRIVER_STATE_CLI", str(failing_cli))
+        assert ow_client.get("/api/state/owner-waits/v1").json()["availability"] == "db_unavailable"
+        assert j_client.get("/api/journal").json()["availability"] == "db_unavailable"

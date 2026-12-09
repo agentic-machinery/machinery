@@ -72,12 +72,16 @@ class _WorkersPayloadCacheEntry:
 
 _WORKERS_PAYLOAD_CACHE: dict[str, _WorkersPayloadCacheEntry] = {}
 _WORKERS_PAYLOAD_LOCK = threading.Lock()
+_SETTLED_TASK_STAMPS: dict[str, dict[str, tuple[int, int, int, int, int]]] = {}
+_SETTLED_TASK_STAMPS_LOCK = threading.Lock()
 
 
 def reset_workers_payload_cache() -> None:
     """Clear the in-process workers payload cache (tests / forced refresh)."""
     with _WORKERS_PAYLOAD_LOCK:
         _WORKERS_PAYLOAD_CACHE.clear()
+    with _SETTLED_TASK_STAMPS_LOCK:
+        _SETTLED_TASK_STAMPS.clear()
 
 
 def _workers_payload_cache_key(host_id: str | None) -> str:
@@ -283,20 +287,56 @@ def collect_delegate_workers(
         tasks_root = os.path.realpath(tasks_dir)
     except OSError:
         tasks_root = None
+    prior_settled: dict[str, tuple[int, int, int, int, int]] = {}
+    if tasks_root is not None:
+        with _SETTLED_TASK_STAMPS_LOCK:
+            prior_settled = dict(_SETTLED_TASK_STAMPS.get(tasks_root, ()))
+    settled: dict[str, tuple[int, int, int, int, int]] = {}
     for entry, listed in iter_task_record_stats(tasks_dir, include_archive=False, on_error=on_error):
+        path_str = str(entry)
+        stamp: tuple[int, int, int, int, int] | None = None
         if tasks_root is not None:
             try:
                 info = listed or entry.stat()
                 stamp = (info.st_mtime_ns, info.st_size, info.st_ctime_ns, info.st_dev, info.st_ino)
             except OSError:
+                info = None
                 stamp = None
-            if stamp is not None and not _record_may_name_active_status(entry, tasks_root, stamp):
-                continue
-        task = delegate_router._read_task_state(str(entry), tasks_dir=tasks_dir)
+            if stamp is not None:
+                if prior_settled.get(path_str) == stamp:
+                    settled[path_str] = stamp
+                    continue
+                cached = delegate_router._TASK_STATE_CACHE.get(path_str)
+                if (
+                    info is not None
+                    and cached is not None
+                    and cached[1] is not None
+                    and cached[1].get("status") not in _DELEGATE_ACTIVE_STATUSES
+                    and cached[0] == delegate_router._task_file_fingerprint(entry.name, info)
+                ):
+                    settled[path_str] = stamp
+                    continue
+                if not _record_may_name_active_status(entry, tasks_root, stamp):
+                    settled[path_str] = stamp
+                    continue
+        try:
+            task = delegate_router._read_task_state(
+                path_str, tasks_dir=tasks_dir, raise_read_errors=True, retain=False,
+            )
+        except OSError:
+            continue
+        except ValueError:
+            if stamp is not None:
+                settled[path_str] = stamp
+            continue
         if task is None:
+            if stamp is not None:
+                settled[path_str] = stamp
             continue
         stored = _stored_delegate_status(task.get("status"))
         if stored is None:
+            if stamp is not None:
+                settled[path_str] = stamp
             continue
         alive = _derived_task_status(task)[1]
         mapped = _delegate_state(stored, alive=alive, pid=task.get("pid"))
@@ -332,6 +372,11 @@ def collect_delegate_workers(
                 dispatch_nonce=nonce,
             )
         )
+    if tasks_root is not None:
+        with _SETTLED_TASK_STAMPS_LOCK:
+            for stale_dir in [key for key in _SETTLED_TASK_STAMPS if key != tasks_root and not os.path.isdir(key)]:
+                _SETTLED_TASK_STAMPS.pop(stale_dir, None)
+            _SETTLED_TASK_STAMPS[tasks_root] = settled
     return rows
 
 

@@ -84,7 +84,7 @@ TASK_STATUSES = frozenset({
 _SETTLED_TASK_STATUSES = TASK_STATUSES - ACTIVE_TASK_STATUSES
 # Short enough that a dead pid drops off the active list quickly, long enough
 # that a burst of dashboard polls shares one directory scan.
-DELEGATE_LIST_TTL_S = 2.0
+DELEGATE_LIST_TTL_S = 10.0
 DELEGATE_PAGE_LIMIT = 500
 # Each active refresh stats every hot task record (18k on the host, 2026-12-02),
 # so a 2 s cadence alone held a third of the Monitor's background CPU (#1965).
@@ -578,26 +578,26 @@ def _task_file_fingerprint(name: str, st: os.stat_result) -> _TaskFileFingerprin
     return f"record-v3:{name}", st.st_mtime_ns, st.st_ctime_ns, st.st_size, st.st_ino
 
 
-def task_inventory_token(tasks_dir: Path, newest_mtime_ns: int, *, include_archive: bool = False) -> str:
-    """Fingerprint every JSON entry, including foreign records, without reading bodies."""
-    stamps = []
-    directories = (tasks_dir, tasks_dir / TASK_ARCHIVE_DIR_NAME) if include_archive else (tasks_dir,)
-    for directory in directories:
-        try:
-            entries = os.scandir(directory)
-        except FileNotFoundError:
-            if directory == tasks_dir:
-                raise
-            continue
-        with entries:
-            for entry in entries:
-                if entry.name.endswith(".json"):
-                    file_stat = entry.stat()
-                    stamps.append(_task_file_fingerprint(entry.name, file_stat))
-                    newest_mtime_ns = max(newest_mtime_ns, file_stat.st_mtime_ns)
+def _raise_scan_error(_path: Path, exc: OSError) -> None:
+    raise exc
+
+
+def _format_inventory_token(stamps: list[_TaskFileFingerprint], newest_mtime_ns: int) -> str:
     stamps.sort()
     digest = hashlib.sha256(repr(stamps).encode()).hexdigest()
     return f"{len(stamps)}:{newest_mtime_ns}:{digest}"
+
+
+def task_inventory_token(tasks_dir: Path, newest_mtime_ns: int, *, include_archive: bool = False) -> str:
+    """Fingerprint every candidate task JSON entry, including foreign records, without reading bodies."""
+    stamps: list[_TaskFileFingerprint] = []
+    for path, listed in iter_task_record_stats(
+        tasks_dir, include_archive=include_archive, on_error=_raise_scan_error,
+    ):
+        file_stat = listed or path.stat()
+        stamps.append(_task_file_fingerprint(path.name, file_stat))
+        newest_mtime_ns = max(newest_mtime_ns, file_stat.st_mtime_ns)
+    return _format_inventory_token(stamps, newest_mtime_ns)
 
 
 def _task_summary(path: Path, task: dict[str, Any]) -> dict[str, Any]:
@@ -802,7 +802,7 @@ def _delegate_task_rows_locked(
     # persistent cache without writing either store.
     directory_cache: dict[str, _TaskCacheEntry] | None = None
     if persist_cache:
-        task_cache = _TASK_STATE_CACHE
+        write_cache = _TASK_STATE_CACHE
     else:
         for stale_dir in [key for key in _DIRECTORY_TASK_STATE_CACHE if not os.path.isdir(key)]:
             _DIRECTORY_TASK_STATE_CACHE.pop(stale_dir, None)
@@ -814,8 +814,9 @@ def _delegate_task_rows_locked(
             # A missing or older index leaves the task files as the source.
             if resolved is not None and tasks_dir_str != _LAST_TASKS_DIR_STR:
                 directory_cache.update(_load_task_cache_from_db(tasks_dir_str, resolved, read_only=True))
-        task_cache = _TASK_STATE_CACHE.copy()
-        task_cache.update(directory_cache)
+        # Sparse overlay over _TASK_STATE_CACHE: avoids copying all persisted
+        # summaries on every directory-only scan while keeping SQLite untouched.
+        write_cache = directory_cache
 
     repo_predicate = _normalize_repository_predicate(repository)
 
@@ -833,18 +834,26 @@ def _delegate_task_rows_locked(
     if include_archive:
         scanned_dirs.add(os.path.join(tasks_dir_str, TASK_ARCHIVE_DIR_NAME))
 
-    # Take the same fingerprint the routing reader uses for revalidation,
-    # before reading task bodies. Withhold it if the scan cannot observe a record.
-    generation = None
+    # Compute the same inventory fingerprint in this single scan pass; withhold
+    # it if the directory or any candidate record cannot be observed.
+    gen_stamps: list[_TaskFileFingerprint] = []
+    gen_newest_mtime_ns: int | None = None
     if task_generation is not None:
-        newest_mtime_ns = os.stat(tasks_dir).st_mtime_ns
         with contextlib.suppress(OSError):
-            generation = task_inventory_token(tasks_dir, newest_mtime_ns, include_archive=include_archive)
+            gen_newest_mtime_ns = os.stat(tasks_dir).st_mtime_ns
+
+    def _mark_generation_incomplete(_path: Path, _exc: OSError) -> None:
+        nonlocal gen_newest_mtime_ns
+        gen_newest_mtime_ns = None
 
     dirty_records: list[tuple] = []
     seen_paths: set[str] = set()
 
-    for path, listed in iter_task_record_stats(tasks_dir, include_archive=include_archive):
+    for path, listed in iter_task_record_stats(
+        tasks_dir,
+        include_archive=include_archive,
+        on_error=_mark_generation_incomplete if task_generation is not None else None,
+    ):
         path_str = str(path)
         seen_paths.add(path_str)
 
@@ -852,9 +861,18 @@ def _delegate_task_rows_locked(
             file_stat = listed or os.stat(path_str)
             fingerprint = _task_file_fingerprint(path.name, file_stat)
         except OSError:
-            generation = None
+            gen_newest_mtime_ns = None
             continue
-        cached = task_cache.get(path_str)
+        if gen_newest_mtime_ns is not None:
+            gen_stamps.append(fingerprint)
+            gen_newest_mtime_ns = max(gen_newest_mtime_ns, file_stat.st_mtime_ns)
+
+        if persist_cache:
+            cached = _TASK_STATE_CACHE.get(path_str)
+        else:
+            cached = write_cache.get(path_str)
+            if cached is None:
+                cached = _TASK_STATE_CACHE.get(path_str)
 
         if cached is not None and cached[0] == fingerprint:
             _, summary, derived_status, alive, claimed_repo, pid = cached
@@ -876,7 +894,7 @@ def _delegate_task_rows_locked(
                 # An I/O failure can recover without changing file metadata.
                 # Do not turn it into an indefinitely cached absence, and do
                 # not publish a generation that omits the unread record.
-                generation = None
+                gen_newest_mtime_ns = None
                 continue
             except ValueError:  # a damaged record claim, cached as a miss below
                 task = None
@@ -884,7 +902,7 @@ def _delegate_task_rows_locked(
                 # Foreign or damaged records are misses too. Otherwise every
                 # projection repeats their reads, parsing and retry sleeps while
                 # holding the shared scan lock. A changed fingerprint retries.
-                task_cache[path_str] = (fingerprint, None, "", False, None, None)
+                write_cache[path_str] = (fingerprint, None, "", False, None, None)
                 continue
             derived_status, alive = _derived_task_status(task)
             claimed_repo = _authoritative_task_repository(task)
@@ -901,7 +919,7 @@ def _delegate_task_rows_locked(
                 claimed_repo,
                 pid_int,
             )
-            task_cache[path_str] = cached_tuple
+            write_cache[path_str] = cached_tuple
             subst_str = (
                 json.dumps(subst)
                 if isinstance(subst, dict)
@@ -943,8 +961,8 @@ def _delegate_task_rows_locked(
 
         rows.append((summary, derived_status, alive, file_stat.st_mtime))
 
-    if task_generation is not None and generation is not None:
-        task_generation.append(generation)
+    if task_generation is not None and gen_newest_mtime_ns is not None:
+        task_generation.append(_format_inventory_token(gen_stamps, gen_newest_mtime_ns))
 
     if dirty_records and persist_cache:
         _save_task_cache_entries(tasks_dir_str, dirty_records, resolved)
@@ -952,22 +970,13 @@ def _delegate_task_rows_locked(
     # Only directories this query scanned are judged, so a hot-only query never
     # evicts the archive entries an all-history query cached.
     vanished = [
-        path for path in task_cache if path not in seen_paths and os.path.dirname(path) in scanned_dirs
+        path for path in write_cache if path not in seen_paths and os.path.dirname(path) in scanned_dirs
     ]
     if vanished:
         for path in vanished:
-            del task_cache[path]
+            del write_cache[path]
         if persist_cache:
             _delete_task_cache_entries(tasks_dir_str, vanished, resolved)
-    if directory_cache is not None:
-        directory_cache.clear()
-        directory_cache.update(
-            {
-                path: entry
-                for path, entry in task_cache.items()
-                if os.path.dirname(path) in scanned_dirs
-            }
-        )
 
     return len(rows), _newest_public_rows(rows, row_limit)
 

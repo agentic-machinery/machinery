@@ -264,3 +264,57 @@ def test_workers_snapshot_never_collects_on_requests(tmp_path, monkeypatch):
             assert host["unattributed_burn"] == {
                 "driver": {"state": "unknown", "count": 0, "reason": "session stream store unreadable"},
             }
+
+
+def test_collect_delegate_workers_skips_unchanged_settled_records_and_invalidates_on_rewrite(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """Defect class: repeated recomputation and _record_cache retention bloat on settled Unicode task records, or missing invalidation on in-place rewrite."""
+    import os
+    from collections import OrderedDict
+
+    from lu_machinery.api import delegate_router, fleet_workers_collect
+    from lu_machinery.common import task_store_paths
+
+    monkeypatch.setattr(delegate_router, "_TASK_STATE_CACHE", {})
+    monkeypatch.setattr(task_store_paths, "_record_cache", OrderedDict())
+    monkeypatch.setattr(task_store_paths, "_record_cache_bytes", 0)
+    fleet_workers_collect.reset_workers_payload_cache()
+
+    tasks = tmp_path / "tasks"
+    tasks.mkdir()
+    settled = tasks / "done-unicode.json"
+    settled.write_text(
+        json.dumps({"schema_version": 2, "task_id": "done-unicode", "agent": "codex", "status": "done", "notes": "note \u2014 detail"}, ensure_ascii=True),
+        encoding="utf-8",
+    )
+
+    reads: list[str] = []
+    real_read = delegate_router._read_task_state
+
+    def spy_read(path: str, *args, **kwargs):
+        reads.append(path)
+        return real_read(path, *args, **kwargs)
+
+    monkeypatch.setattr(delegate_router, "_read_task_state", spy_read)
+
+    assert fleet_workers_collect.collect_delegate_workers(tasks) == []
+    assert reads == [str(settled)]
+    assert len(task_store_paths._record_cache) == 0
+    assert task_store_paths._record_cache_bytes == 0
+
+    reads.clear()
+    assert fleet_workers_collect.collect_delegate_workers(tasks) == []
+    assert reads == []
+
+    # In-place rewrite with restored mtime must invalidate the settled-stamp cache immediately.
+    before = settled.stat()
+    settled.write_text(
+        json.dumps({"schema_version": 2, "task_id": "done-unicode", "agent": "codex", "status": "spawning", "notes": "note \u2014 detail"}, ensure_ascii=True),
+        encoding="utf-8",
+    )
+    os.utime(settled, ns=(before.st_atime_ns, before.st_mtime_ns))
+
+    workers = fleet_workers_collect.collect_delegate_workers(tasks)
+    assert [(w.row.id, w.row.state) for w in workers] == [("done-unicode", "starting")]
+    assert reads == [str(settled)]

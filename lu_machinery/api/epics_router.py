@@ -59,6 +59,7 @@ FORCE_RELEASE_REFUSAL = (
     "force release is operator-only: run `session_supervisor release --force` on the Monitor host"
 )
 _EPIC_LIST_TTL_S = 5.0
+_EPIC_HEALTH_TTL_S = 60.0
 GRAPH_SCHEMA = "epics-graph.v1"
 DEFAULT_TTL_SECONDS = 15 * 60
 MAX_DIGEST_LIMIT = 100
@@ -545,19 +546,26 @@ def _claim_values(body: dict[str, Any]) -> tuple[str, str, str, LeaseHolder, int
 
 
 @router.get("/v1/health")
-def remote_health(ctx: MonitorContext = Depends(get_ctx)) -> JSONResponse:
+async def remote_health(ctx: MonitorContext = Depends(get_ctx)) -> JSONResponse:
     try:
         # Read-only: the startup seed initializes the schema, and a health read
-        # never creates or migrates the store.
-        audit = _store(ctx).audit()
+        # never creates or migrates the store. Cache the full integrity/FK audit
+        # by exact DB+WAL generation so unchanged reads skip PRAGMA integrity_check.
+        prefix, cache_key = await run_in_threadpool(_db_generation_key, ctx, "epics-v1-health")
+        cache_retain(f"{prefix}:", cache_key)
+        audit_result = await cache_get_or_compute_async(
+            cache_key,
+            _EPIC_HEALTH_TTL_S,
+            lambda: _store(ctx).audit(),
+        )
     except Exception:
         return _server_error()
     return JSONResponse(
         content={
             "schema": SCHEMA,
-            "ok": audit["integrity_check"] == "ok" and not audit["foreign_key_violations"],
+            "ok": audit_result["integrity_check"] == "ok" and not audit_result["foreign_key_violations"],
             "store_reachable": True,
-            "schema_versions": audit["schema_versions"],
+            "schema_versions": audit_result["schema_versions"],
             "registry": registry_health_snapshot(),
         },
         headers={"Cache-Control": "no-store"},
@@ -615,19 +623,29 @@ def _safe_latest_entry(entry: Any) -> dict[str, Any] | None:
     return _safe_entry(entry_as_dict(entry))
 
 
-def _epic_list_cache_key(ctx: MonitorContext) -> tuple[str, str]:
-    """Use database and WAL metadata to invalidate the listing without reading rows."""
+def _db_generation_key(ctx: MonitorContext, namespace: str) -> tuple[str, str]:
+    """Use database and WAL metadata to invalidate cached store reads without reading rows."""
     path = _store(ctx).database.path
-    prefix = ctx_scoped_ttl_key(ctx, "epics-v1", str(path))
+    prefix = ctx_scoped_ttl_key(ctx, namespace, str(path))
     parts = [prefix]
-    for candidate in (path, Path(str(path) + "-wal")):
+    wal_path = Path(str(path) + "-wal")
+    for candidate in (path, wal_path):
         try:
             st = os.stat(candidate)
         except OSError:
             parts.append("0")
         else:
-            parts.append(f"{st.st_mtime_ns}:{st.st_size}")
+            # A 0-byte WAL has no frames; opening a read snapshot creates one without changing data.
+            if candidate == wal_path and st.st_size == 0:
+                parts.append("0")
+            else:
+                parts.append(f"{st.st_mtime_ns}:{st.st_size}")
     return prefix, ":".join(parts)
+
+
+def _epic_list_cache_key(ctx: MonitorContext) -> tuple[str, str]:
+    """Use database and WAL metadata to invalidate the listing without reading rows."""
+    return _db_generation_key(ctx, "epics-v1")
 
 
 @router.get("/v1")

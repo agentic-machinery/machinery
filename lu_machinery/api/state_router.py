@@ -12,10 +12,12 @@ Endpoints:
 from __future__ import annotations
 
 import asyncio
+import copy
 import logging
 import math
 import os
 import threading
+from collections import OrderedDict
 from collections.abc import Callable, Mapping
 from concurrent.futures import Future
 from contextlib import suppress
@@ -38,7 +40,11 @@ from lu_machinery.agent_runtime.attempt_boundary import (
     ClaudeAccountRefused,
     resolve_dispatch_claude_account,
 )
-from lu_machinery.agent_runtime.usage import summarize_fleet_burn, summarize_lane_runtime
+from lu_machinery.agent_runtime.usage import (
+    _usage_read_names,
+    summarize_fleet_burn,
+    summarize_lane_runtime,
+)
 from lu_machinery.common.repo_root import machinery_path, product_root, state_root
 from lu_machinery.common.task_store_paths import read_cached_task_record
 from lu_machinery.dispatcher import pool_pace as dispatch_pace
@@ -163,6 +169,78 @@ ROUTING_BUDGET_WARMING_RETRY_AFTER_S = 2
 def _ctx_cache_key(ctx: MonitorContext, *parts: object) -> str:
     """Cache key scoped to one MonitorContext root (process-global TTL cache)."""
     return ctx_scoped_ttl_key(ctx, *parts)
+
+
+_ORIG_SUMMARIZE_FLEET_BURN = summarize_fleet_burn
+_FLEET_BURN_CACHE_MAX = 64
+_FLEET_BURN_CACHE_TTL_S = 30.0
+_FLEET_BURN_CACHE: OrderedDict[
+    tuple[str, str], tuple[tuple[tuple[str, int, int, int, int], ...], float, dict[str, Any]]
+] = OrderedDict()
+_FLEET_BURN_CACHE_LOCK = threading.Lock()
+
+
+def _scan_usage_dir_stamps(usage_dir: Path) -> dict[str, tuple[tuple[str, int, int, int, int], ...]] | None:
+    """One directory listing of ``usage_<prefix>-*.jsonl`` stat stamps; None forces an uncached read."""
+    if not usage_dir.exists():
+        return {}
+    if not usage_dir.is_dir() or not os.access(usage_dir, os.R_OK | os.X_OK):
+        return None
+    grouped: dict[str, list[tuple[str, int, int, int, int]]] = {}
+    try:
+        with os.scandir(usage_dir) as entries:
+            for entry in entries:
+                name = entry.name
+                if not name.startswith("usage_") or not name.endswith(".jsonl"):
+                    continue
+                dash = name.find("-", 6)
+                if dash <= 6:
+                    continue
+                prefix = name[6:dash]
+                st = entry.stat(follow_symlinks=True)
+                grouped.setdefault(prefix, []).append((name, st.st_mtime_ns, st.st_size, st.st_dev, st.st_ino))
+    except OSError:
+        return None
+    return {prefix: tuple(sorted(items)) for prefix, items in grouped.items()}
+
+
+def _cached_fleet_burn(
+    lane: str,
+    usage_dir: Path,
+    *,
+    now_ts: float | None = None,
+    explicit_now: bool = False,
+    dir_stamps: dict[str, tuple[tuple[str, int, int, int, int], ...]] | None = None,
+) -> dict[str, Any]:
+    """Stat-validated cache for ``summarize_fleet_burn`` to avoid reparsing all historical JSONL every refresh."""
+    if summarize_fleet_burn is not _ORIG_SUMMARIZE_FLEET_BURN:
+        return summarize_fleet_burn(lane, usage_dir=usage_dir)
+    if dir_stamps is None:
+        dir_stamps = _scan_usage_dir_stamps(usage_dir)
+    if dir_stamps is None:
+        return summarize_fleet_burn(lane, usage_dir=usage_dir)
+    lane_stamps = tuple(
+        item
+        for prefix in _usage_read_names(lane)
+        for item in dir_stamps.get(prefix, ())
+    )
+    cur_ts = state_helpers._ttl_clock() if now_ts is None else now_ts
+    key = (os.fspath(usage_dir), lane)
+    with _FLEET_BURN_CACHE_LOCK:
+        cached = _FLEET_BURN_CACHE.get(key)
+        if cached is not None:
+            cached_stamps, cached_ts, cached_val = cached
+            fresh = (cur_ts == cached_ts) if explicit_now else (abs(cur_ts - cached_ts) < _FLEET_BURN_CACHE_TTL_S)
+            if cached_stamps == lane_stamps and fresh:
+                _FLEET_BURN_CACHE.move_to_end(key)
+                return copy.deepcopy(cached_val)
+    result = summarize_fleet_burn(lane, usage_dir=usage_dir)
+    with _FLEET_BURN_CACHE_LOCK:
+        _FLEET_BURN_CACHE[key] = (lane_stamps, cur_ts, copy.deepcopy(result))
+        _FLEET_BURN_CACHE.move_to_end(key)
+        while len(_FLEET_BURN_CACHE) > _FLEET_BURN_CACHE_MAX:
+            _FLEET_BURN_CACHE.popitem(last=False)
+    return result
 
 
 def _parse_iso_date(value: Any) -> date | None:
@@ -1695,11 +1773,23 @@ def _compute_dispatch_routing_budget(
     # rate-limiting still demotes in ranking and warnings.
     runtime_sourced_any = False
     fleet_burn_any = False
+    usage_dir_stamps = (
+        _scan_usage_dir_stamps(usage_dir)
+        if summarize_fleet_burn is _ORIG_SUMMARIZE_FLEET_BURN
+        else None
+    )
+    burn_now_ts = current_time.timestamp() if now is not None else None
     for lane in SUBSCRIPTION_LANES:
         if lane not in agents:
             continue
         try:
-            fleet_burn = summarize_fleet_burn(lane, usage_dir=usage_dir)
+            fleet_burn = _cached_fleet_burn(
+                lane,
+                usage_dir,
+                now_ts=burn_now_ts,
+                explicit_now=now is not None,
+                dir_stamps=usage_dir_stamps,
+            )
         except Exception as exc:
             logging.getLogger("state_router").debug("fleet burn failed for %s: %s", lane, exc)
             fleet_burn = {"source": "agent_runtime_jsonl", "agent": lane, "windows": {}}
@@ -2237,7 +2327,7 @@ def _task_file_codex_account(tasks_dir: Path, task_id: str) -> object:
     if resolved.parent != root or not resolved.is_file():
         return None
     try:
-        payload = read_cached_task_record(resolved, tasks_dir=tasks_dir)
+        payload = read_cached_task_record(resolved, tasks_dir=tasks_dir, retain=False)
     except (OSError, ValueError):
         return None
     if not isinstance(payload, dict):
