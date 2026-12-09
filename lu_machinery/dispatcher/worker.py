@@ -2814,8 +2814,8 @@ def _placed_write_start(worktree: Path) -> str:
 
     A write worker runs, as on main, under the host's full binding: ``hands_serve.exec`` projects the read-only
     boundary's state-only binding and names the task's clone as the product, and both are undone here. The full
-    binding's own product stays the product (the hook interpreter and the agent deployment need that binding), and
-    ``PLACEMENT_HOST_CONTEXT_ENV`` stays set, so a provider still sees a placed run (no Sources).
+    binding's own product stays the product, as on main: the hook interpreter and the agent deployment need that
+    binding, and the provider takes its Sources configuration from that product.
     """
     source = os.environ.get(write_boundary.PLACEMENT_HOST_CONTEXT_ENV)
     if source and os.path.lexists(source):

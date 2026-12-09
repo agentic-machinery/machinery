@@ -285,9 +285,8 @@ def build(spec: TaskSpec, env: dict[str, str]) -> Invocation:
     # Hosted connectors run on the provider's side, out of the egress proxy's sight (#7181). Sources is the
     # read-only boundary's relay for reviews; only Sources readers are enabled in either mode. A
     # workspace-write run has no boundary config, so the argv also names the server's transport.
-    # A placed write run never has Sources: the peer runs no Sources server and placement gives it no relay.
     placed = bool(os.environ.get(PLACEMENT_HOST_CONTEXT_ENV))
-    if placed and (spec.mode == "workspace-write" or (spec.mode == "read-only" and sources_server_path() is None)):
+    if spec.mode == "read-only" and placed and sources_server_path() is None:
         if is_ukrainian_content_task(spec.options) or b"mcp__sources__" in prompt:
             raise ValueError("codex_sources_undeclared: mcp__sources__ tools are unavailable")
         sources = ["-c", f"mcp_servers.{SOURCES_SERVER}.enabled=false",

@@ -44,7 +44,7 @@ _READ_TOOLS = "Read,Grep,Glob,LS,WebFetch,WebSearch,Bash"
 # server annotates read-only are allowed, so authors, judges and fixers can check their own words; the
 # ones that persist fetched entries (sources_read_only.sources_tool_sets) are denied by name.
 _SOURCES_SERVER = SOURCES_SERVER
-# A placed write run, and a placed read-only run whose product declares no Sources server, load no MCP server.
+# A placed read-only run whose product declares no Sources server loads no MCP server at all.
 _NO_MCP_CONFIG = json.dumps({"mcpServers": {}}, separators=(",", ":"))
 # Deepest JSON this module reads (json_depth): free-form provider output.
 _JSON_MAX_DEPTH = 512
@@ -258,9 +258,7 @@ def build(spec: TaskSpec, env: dict[str, str]) -> Invocation:
     readers: tuple[str, ...] = ()
     writers: tuple[str, ...] = ()
     # A placed run's product is the peer's clone of its origin (#2333); a fleet row may declare no Sources server.
-    # A placed write run never has Sources: the peer runs no Sources server and placement gives it no relay.
-    placed = bool(os.environ.get(PLACEMENT_HOST_CONTEXT_ENV))
-    if placed and (spec.mode == "workspace-write" or (spec.mode == "read-only" and sources_server_path() is None)):
+    if spec.mode == "read-only" and os.environ.get(PLACEMENT_HOST_CONTEXT_ENV) and sources_server_path() is None:
         if is_ukrainian_content_task(spec.options) or b"mcp__sources__" in prompt:
             raise ValueError("claude_sources_undeclared: mcp__sources__ tools are unavailable")
         mcp_config = _NO_MCP_CONFIG

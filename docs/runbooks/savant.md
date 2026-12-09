@@ -41,8 +41,8 @@ launching the provider. If the peer becomes unreachable, inspect the task's plac
 before resubmitting the work. [Dispatch placement issue](https://github.com/agentic-machinery/machinery/issues/2280)
 
 A placed write worker runs on the peer as a write worker runs on main, in a checkout of its
-start head with the product's agent extensions. It has no Sources tools, so Ukrainian content
-is never placed. The worker commits and never pushes: the peer never writes to GitHub. Its
+start head with the product's agent extensions. Ukrainian content is never placed, because the
+peer has no Sources server yet. The worker commits and never pushes: the peer never writes to GitHub. Its
 commits come back as a sealed bundle. Main checks every path any commit touches against the
 owned paths, refuses LFS paths and a remote branch that moved, and pushes the task branch
 through the same privacy scans as any public push. Only then does it update the task's

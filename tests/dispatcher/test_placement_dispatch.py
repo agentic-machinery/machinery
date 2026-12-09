@@ -491,7 +491,8 @@ def test_placed_write_run_lands_its_peer_commits_only_on_its_own_branch(world, t
 
 def test_placed_write_launch_runs_under_the_full_host_binding(tmp_path, monkeypatch):
     """Defect class: a placed write run inherited the read-only boundary's state-only binding and the task clone as
-    its product, so the agent deployment (and every hook) refused before the provider started."""
+    its product, so the agent deployment, every hook and the provider's Sources setup (read from the product)
+    refused or crashed before the provider started."""
     from lu_machinery import host_context
     from lu_machinery.common.repo_root import PRODUCT_ROOT_ENV
 
@@ -510,7 +511,6 @@ def test_placed_write_launch_runs_under_the_full_host_binding(tmp_path, monkeypa
     start = worker._placed_write_start(checkout)
     assert start == run_git(checkout, "rev-parse", "HEAD")
     assert deployed == [(checkout, start, str(binding), None)]
-    assert os.environ[write_boundary.PLACEMENT_HOST_CONTEXT_ENV] == str(binding)  # still a placed launch: no Sources
 
 
 def test_orchestrator_turn_is_never_placed_on_a_peer(world, monkeypatch):

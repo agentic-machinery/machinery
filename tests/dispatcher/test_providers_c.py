@@ -1318,33 +1318,6 @@ def test_grok_read_only_review_invocation_refused_at_setup(tmp_path, monkeypatch
     ]
 
 
-@pytest.mark.usefixtures("configured_roots")
-@pytest.mark.parametrize(("agent", "model"), [("claude", "claude-opus-5-5"), ("codex", "gpt-6.2-sol")])
-def test_placed_write_launch_loads_no_sources_server(tmp_path, monkeypatch, agent, model):
-    """Defect class: a placed write run wires a Sources server the peer does not run, or crashes reading one its
-    product never declared. Every placed write launch loads none and refuses a prompt that needs Sources tools."""
-    from lu_machinery.dispatcher import write_boundary
-    from lu_machinery.dispatcher.providers import claude, codex
-
-    provider = {"claude": claude, "codex": codex}[agent]
-    monkeypatch.setenv(write_boundary.PLACEMENT_HOST_CONTEXT_ENV, str(tmp_path / "host.v1.json"))
-    worktree = tmp_path / "worktree"
-    worktree.mkdir()
-    prompt = tmp_path / "prompt"
-    prompt.write_text("Write code.\n", encoding="utf-8")
-    spec = TaskSpec("placed-write", agent, model, "high", "workspace-write", worktree, prompt, tmp_path / "final")
-    argv = provider.build(spec, {}).argv
-    if agent == "claude":
-        assert argv[argv.index("--mcp-config") + 1] == claude._NO_MCP_CONFIG
-        assert "mcp__sources__" not in argv[argv.index("--allowedTools") + 1]
-    else:
-        assert "mcp_servers.sources.enabled=false" in argv
-        assert not any(arg.startswith(("mcp_servers.sources.url", "mcp_servers.sources.command")) for arg in argv)
-    prompt.write_text("Use mcp__sources__verify_words.\n", encoding="utf-8")
-    with pytest.raises(ValueError, match=f"{agent}_sources_undeclared"):
-        provider.build(spec, {})
-
-
 def test_grok_review_reply_keeps_narration_before_a_tool_call_and_fails_the_receipt_gate():
     """Defect class (#2345): a Grok read-only review that says what it will read, calls a tool, then answers with the
     findings object is refused by the receipt gate, because its reply joins every assistant message instead of only
