@@ -47,6 +47,7 @@ class TaskSpec:
     provider: str | None = None  # explicit upstream such as openrouter; never a fallback
     options: dict[str, str] = field(default_factory=dict)  # provider extras, e.g. {"contributor_mode": "on"}
     codex_account: str | None = None  # "sub" | "api" | "b-sub" | "b-api" for agent codex
+    agy_account: str | None = None  # "a" | "b" for agent agy, only while agy_accounts.json exists
 
 
 @dataclass(frozen=True)

@@ -655,6 +655,7 @@ tests/review/test_review_findings_ledger.py
 tests/review/test_review_lineage_supersession.py
 tests/review/test_review_scope_baseline.py
 tests/review/test_review_target_resolution.py
+tests/dispatcher/test_agy_accounts.py
 tests/dispatcher/test_agy_canary.py
 tests/dispatcher/test_agy_readonly_inputs.py
 tests/dispatcher/test_codex_accounts.py

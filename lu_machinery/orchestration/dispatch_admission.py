@@ -2202,8 +2202,12 @@ def _age_s(started_at: Any, now: datetime) -> float | None:
 
 def subscription_meter(
     agent: object, *, model: object = None, claude_account: object = None, codex_account: object = None,
+    agy_account: object = None,
 ) -> str | None:
-    """The subscription that pays for this route, including pre-account task records."""
+    """The subscription that pays for this route, including pre-account task records.
+
+    An AGY record without ``agy_account`` (every record of a single-account fleet) is account a's.
+    """
     if agent == "claude":
         from lu_machinery.agent_runtime.attempt_boundary import (
             CLAUDE_SUBSCRIPTION_ACCOUNT_LABELS,
@@ -2225,6 +2229,11 @@ def subscription_meter(
             return None
         return {"sub": "codex:a", "b-sub": "codex:b"}.get(label)
     if agent in ("agy", "gemini"):
+        if agy_account == "b":
+            # Account b runs Gemini only; its pool is its own (agy_accounts.AGY_ACCOUNT_POOLS).
+            return None if isinstance(model, str) and model.startswith(("claude-", "gpt-")) else "agy:gemini:b"
+        if agy_account not in (None, "a"):
+            return None
         return "agy:claude_gpt" if isinstance(model, str) and model.startswith(("claude-", "gpt-")) else "agy:gemini"
     if agent in ("grok", "cursor"):
         return "grok+cursor"
@@ -2235,6 +2244,7 @@ def _meter_record(state: Mapping[str, Any]) -> str | None:
     return subscription_meter(
         state.get("agent"), model=state.get("model"),
         claude_account=state.get("claude_account"), codex_account=state.get("codex_account"),
+        agy_account=state.get("agy_account"),
     )
 
 
@@ -2461,6 +2471,10 @@ def _meter_observation(meter: str, budget: Mapping[str, Any]) -> tuple[Mapping[s
             else {}
         )
         return record, (grok_proj, cursor_proj)
+    if meter == "agy:gemini:b":
+        # Account b's own row; while the fleet has one AGY account it is absent and the meter is missing.
+        record = _mapping(_mapping(budget.get("agy_accounts")).get(meter))
+        return record, (record,)
     gemini = _mapping(agents.get("gemini"))
     if meter == "agy:claude_gpt":
         groups = _mapping(gemini.get("claude_gpt_windows")) or _mapping(

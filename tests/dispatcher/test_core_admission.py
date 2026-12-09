@@ -716,8 +716,8 @@ def test_pre_start_checks_do_not_reserve_a_worker(tmp_path, monkeypatch, gate, c
     if gate == "boundary":
         monkeypatch.setattr(agy_sandbox, "native_unavailable", lambda: "fixture boundary is unavailable")
     else:
-        def refused(agent, model, *, codex_account):
-            assert codex_account == "b-sub"
+        def refused(agent, model, *, codex_account, agy_account=None):
+            assert codex_account == "b-sub" and agy_account is None
             raise headroom.RateLimitedError(agent, model, "fixture headroom exhausted")
 
         monkeypatch.setattr(headroom, "check_runtime", refused)
@@ -1508,10 +1508,10 @@ def test_runtime_headroom_gates_each_codex_account_on_its_own_events(tmp_path, m
     real = headroom.check_runtime
     seen = {}
 
-    def spy(agent, model_name, *, codex_account=None):
+    def spy(agent, model_name, *, codex_account=None, agy_account=None):
         seen["codex_account"] = codex_account
         try:
-            real(agent, model_name, codex_account=codex_account)
+            real(agent, model_name, codex_account=codex_account, agy_account=agy_account)
         except RateLimitedError:
             seen["admitted"] = False
             raise

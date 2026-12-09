@@ -142,8 +142,11 @@ def build_parser() -> argparse.ArgumentParser:
         ("codex-account", None, "Codex route: sub or api (account a; also a-sub, a-api), b-sub (also b) or b-api (default: the route furthest behind pace, else sub; every route but sub requires its entry in the private codex_accounts.json)"),
         ("claude-account", None, "Claude account: subscription a or b, or API key kk or szb "
          "(default: the account furthest behind pace, else inherited configuration)"),
-        ("account-reason", None, "Why --claude-account or --codex-account pins the account, recorded with the "
-         "choice (default: none, recorded as unstated)"),
+        ("agy-account", None, "AGY (Gemini) account: a (your own login) or b (the second login bound in the "
+         "private agy_accounts.json; read-only Gemini work only) (default: the account furthest behind pace "
+         "while agy_accounts.json exists, else a, recorded only then)"),
+        ("account-reason", None, "Why --claude-account, --codex-account or --agy-account pins the account, "
+         "recorded with the choice (default: none, recorded as unstated)"),
         ("max-budget-usd", None, "Spend cap in USD for a Claude API-key account, at most its configured amount "
          "(default: that amount)"),
         ("provider", None, "Explicit upstream, e.g. openrouter (default: native)"),
@@ -615,21 +618,28 @@ def _review_ticket(author_task_id: str | None, repo_key: str) -> dict[str, objec
 
 
 def choose_account(args, agent: str) -> dict | None:
-    """The account choice record of a Claude or Codex dispatch; it sets an unpinned dispatch's label.
+    """The account choice record of a Claude, Codex or AGY dispatch; it sets an unpinned dispatch's label.
 
     A pinned label wins and records its ``--account-reason`` (``None`` when unstated). A review
     keeps the default account, the one the reviewer resolver judged the seat on. Any other
     unpinned dispatch takes :func:`pool_pace.choose`: the eligible account furthest behind pace,
     else the default. The record lists every candidate's inputs and goes on the task record; a
-    pace choice is also printed as one stderr line (a kept default is recorded, not printed).
+    pace choice is also printed as one stderr line (a kept default is recorded, not printed). An AGY
+    dispatch has a choice only while the fleet has two AGY accounts (agy_accounts.json exists).
     """
     from lu_machinery.dispatcher import admission, pool_pace, pool_selector
 
-    if agent not in ("claude", "codex"):
+    if agent == "agy":
+        from lu_machinery.agent_runtime.agy_accounts import agy_accounts_configured
+
+        agy_choice = args.agy_account is not None or agy_accounts_configured()
+    else:
+        agy_choice = False
+    if agent not in ("claude", "codex") and not agy_choice:
         if args.account_reason is not None:
-            raise ValueError("--account-reason applies only to a claude or codex dispatch")
+            raise ValueError("--account-reason applies only to a claude, codex or agy dispatch")
         return None
-    explicit = args.claude_account if agent == "claude" else args.codex_account
+    explicit = {"claude": args.claude_account, "codex": args.codex_account, "agy": args.agy_account}[agent]
     base = {"schema": pool_pace.SCHEMA, "agent": agent}
     if explicit is not None:
         if args.account_reason is None:
@@ -637,7 +647,7 @@ def choose_account(args, agent: str) -> dict | None:
                   file=sys.stderr)
         return {**base, "chosen": explicit, "source": "explicit", "reason": args.account_reason}
     if args.account_reason is not None:
-        raise ValueError("--account-reason requires --claude-account or --codex-account")
+        raise ValueError("--account-reason requires --claude-account, --codex-account or --agy-account")
     default, default_source = admission.default_account(agent)
     if admission.review_typed(vars(args)) or args.risk:
         return {**base, "default": default, "default_source": default_source, "chosen": default,
@@ -652,6 +662,8 @@ def choose_account(args, agent: str) -> dict | None:
     if record["source"] == "pace":
         if agent == "claude":
             args.claude_account = record["chosen"]
+        elif agent == "agy":
+            args.agy_account = record["chosen"]
         else:
             args.codex_account = record["chosen"]
         print(pool_pace.summary(record), file=sys.stderr)
@@ -817,6 +829,7 @@ def _dispatch(args) -> int:
         args.claude_account = account_fields.get("claude_account", args.claude_account)
         budget = admission.claude_budget(args.claude_account, args.max_budget_usd)
         account_fields.update(admission.codex_account(agent, args.codex_account))
+        account_fields.update(admission.agy_account(agent, args.agy_account, mode=args.mode, model=args.model))
         if account_choice is not None:
             if account_choice["source"] == "pace" and agent == "claude":
                 account_fields["claude_account_source"] = "pace"
@@ -826,6 +839,7 @@ def _dispatch(args) -> int:
     if budget is None and args.max_budget_usd is not None:
         raise ValueError("--max-budget-usd applies only to a Claude API-key account")
     args.codex_account = account_fields.get("codex_account")
+    args.agy_account = account_fields.get("agy_account")
     if args.print_advisory_binding and (not args.task_id or source == "-"):
         raise ValueError("--print-advisory-binding requires --task-id and a non-stdin prompt")
     repo, info = git.resolve_repo(args.repo)
@@ -1108,7 +1122,8 @@ def _dispatch(args) -> int:
             from lu_machinery.dispatcher.providers.claude import schema_argument
 
             schema_argument(options)
-    fields = {name: getattr(args, name) for name in ("model", "effort", "mode", "claude_account", "provider", "codex_account")}
+    fields = {name: getattr(args, name) for name in (
+        "model", "effort", "mode", "claude_account", "provider", "codex_account", "agy_account")}
     if agent == "opencode":
         from lu_machinery.dispatcher.providers import opencode
 
@@ -1225,6 +1240,12 @@ def _dispatch(args) -> int:
         # The real run re-checks child_env after worktree creation in worker.py.
         argv = None if placed else runtime_context.build(spec, child_env(spec)).argv
         plan = dict(worktree=str(worktree), start_sha=sha, argv=argv, record_path=str(path), **gate_fields)
+        if spec.agy_account is not None:
+            from lu_machinery.agent_runtime.agy_accounts import AGY_ACCOUNT_POOLS, agy_account_home
+
+            # The login home and quota pool this run would use; a location, never the login itself.
+            plan.update(agy_account=spec.agy_account, agy_pool=AGY_ACCOUNT_POOLS[spec.agy_account],
+                        agy_home=str(agy_account_home(spec.agy_account)))
         if spec.options.get("output_schema_path") is not None:
             plan.update(
                 output_schema_path=spec.options["output_schema_path"],
@@ -1247,7 +1268,7 @@ def _dispatch(args) -> int:
         return 0
     with record_refusal(args, agent, StartRefusal.HEADROOM):
         try:
-            headroom.check_runtime(agent, args.model, codex_account=args.codex_account)
+            headroom.check_runtime(agent, args.model, codex_account=args.codex_account, agy_account=args.agy_account)
         except headroom.RateLimitedError as exc:
             raise host_admission.Refused(str(exc), 3) from None
     # A new tree inherits the repository's origin. Refuse known trust failures before creating

@@ -762,7 +762,7 @@ def _time(raw: object) -> datetime | None:
 
 def forecast(snap: MeterSnapshot, rates: Mapping[str, Any], *, now: datetime) -> list[dict[str, Any]]:
     rows = []
-    for pool in subscriptions.POOL_IDS.values():
+    for pool in subscriptions.active_pool_ids().values():
         current, previous = snap.current.get(pool), snap.previous.get(pool)
         weekly = snap.weekly.get(pool, {})
         reset = _time(weekly.get("resets_at"))

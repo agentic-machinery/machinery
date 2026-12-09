@@ -231,6 +231,9 @@ def launcher(spec, agy_argv: list[str]) -> list[str]:
         "--task-id", spec.task_id, "--worktree", str(spec.worktree), "--scratch", str(scratch(spec.task_id)),
         "--receipt", str(receipt_file(spec.final_file)), "--task-artifacts",
     ]
+    if getattr(spec, "agy_account", None) not in (None, "a"):
+        # Account a keeps today's argv; another account's login is copied into the private home instead.
+        argv += ["--agy-account", spec.agy_account]
     for item in _inputs_from_spec(spec):
         argv += ["--input", item["path"], "--input-sha256", item["sha256"]]
     argv += ["--", *agy_argv]
@@ -1445,10 +1448,19 @@ class _Boundary:
         config = home / ".gemini" / "config"
         app.mkdir(mode=0o700, parents=True)
         config.mkdir(mode=0o700)
-        try:
-            token = _real_agy_token().read_bytes()
-        except OSError as exc:
-            raise Refused("the AGY OAuth token is unavailable") from exc
+        account = getattr(self.args, "agy_account", None)  # write_boundary's arguments carry none
+        if account is None:
+            try:
+                token = _real_agy_token().read_bytes()
+            except OSError as exc:
+                raise Refused("the AGY OAuth token is unavailable") from exc
+        else:
+            from lu_machinery.agent_runtime.agy_accounts import AgyAccountRefused, read_agy_account_login
+
+            try:
+                token = read_agy_account_login(account)
+            except AgyAccountRefused as exc:
+                raise Refused(f"the AGY login of account {account} is unavailable ({exc.code})") from None
         _write_private(app / "antigravity-oauth-token", token)  # a regular-file copy: no shared link or inode
         interpreter = Path(sys.executable).resolve(strict=True)
         projected = {name: source.read_bytes() for name, source in _PROJECTED.items()}
@@ -1655,6 +1667,9 @@ class _Boundary:
             # The sandbox holds no Git credentials; a remote asking for them fails instead of prompting.
             "GIT_TERMINAL_PROMPT": "0",
         }
+        if account is not None and any(os.environ.get(name) for name in _AGY_AUTH):
+            # An ambient AGY credential would run this account's work on another login.
+            raise Refused(f"agy_account_ambient_conflict: account {account}")
         env.update(AGY_APP_DATA_DIR=str(app), **{name: os.environ[name] for name in _AGY_AUTH if name in os.environ})
         try:
             # argv comes from wrap_argv_with_sandbox and env["PATH"]'s node_bin is a canonical,
@@ -1817,6 +1832,8 @@ def main(argv: list[str]) -> int:
     parser.add_argument("--receipt", required=True)
     parser.add_argument("--input", action="append", help="Host path of one recorded input")
     parser.add_argument("--input-sha256", action="append", help="SHA-256 recorded for the matching --input")
+    parser.add_argument("--agy-account", choices=("b",),
+                        help="Copy this bound AGY account's login (agy_accounts.json) instead of the user's own")
     parser.add_argument("--task-artifacts", action="store_true",
                         help="Make this task's own <task-id>.artifacts directory writable (created if absent)")
     parser.add_argument("command", nargs=argparse.REMAINDER)

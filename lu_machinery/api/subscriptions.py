@@ -56,6 +56,7 @@ from typing import Any, TypedDict
 import yaml
 from prometheus_client.core import GaugeMetricFamily
 
+from lu_machinery.agent_runtime.agy_accounts import agy_accounts_configured
 from lu_machinery.common import json_depth
 from lu_machinery.fleet import credit_lane
 
@@ -96,6 +97,18 @@ PROVIDERS: tuple[tuple[str, str, tuple[tuple[str, str, str, str], ...]], ...] = 
     ("agy", "AGY", (("AGY Gemini", "agy", "cache", "AGY"), ("AGY Claude/GPT", "agy", "cache", "AGY"))),
     ("grok", "Grok", (("Grok+Cursor", "grok", "cache", "Grok+Cursor"),)),
 )
+# AGY account b's Gemini quota (agy_accounts.py): the Monitor's own ``/usage`` probe of its home. The row
+# exists only while agy_accounts.json does, so a single-account fleet's snapshot and pools are unchanged.
+AGY_B_ACCOUNT = ("AGY b Gemini", "agy_b", "monitor", "gemini:b")
+
+
+def _providers() -> tuple[tuple[str, str, tuple[tuple[str, str, str, str], ...]], ...]:
+    if not agy_accounts_configured():
+        return PROVIDERS
+    return tuple((provider, label, (*accounts, AGY_B_ACCOUNT) if provider == "agy" else accounts)
+                 for provider, label, accounts in PROVIDERS)
+
+
 NO_MONITOR_READING = "no_monitor_reading"
 # A pool with quota groups: each account reads its group's titled "<group> weekly" and "<group> 5-hour" windows.
 _CACHE_GROUPS = {"AGY Gemini": "Gemini", "AGY Claude/GPT": "Claude/GPT"}
@@ -534,7 +547,7 @@ def subscriptions_snapshot(*, now: datetime | None = None, monitor_reader: Monit
     facts = account_logins.plan_facts(now.date())
     monitor: dict[str, Mapping[str, Any] | None] = {}
     providers = []
-    for provider, label, accounts in PROVIDERS:
+    for provider, label, accounts in _providers():
         rows = []
         for account, key, source, source_key in accounts:
             if source != "cache" and source_key not in monitor:
@@ -599,7 +612,17 @@ def age_snapshot(snapshot: dict[str, Any], elapsed_s: float) -> dict[str, Any]:
 POOL_IDS = {
     "Claude a": "claude:a", "Claude b": "claude:b", "Codex a": "codex:a", "Codex b": "codex:b",
     "AGY Gemini": "agy:gemini", "AGY Claude/GPT": "agy:claude_gpt", "Grok+Cursor": "grok",
+    "AGY b Gemini": "agy:gemini:b",
 }
+
+
+def active_pool_ids() -> dict[str, str]:
+    """``POOL_IDS`` of the fleet as configured: AGY account b's pool only while its binding file exists."""
+    if agy_accounts_configured():
+        return dict(POOL_IDS)
+    return {account: pool for account, pool in POOL_IDS.items() if account != AGY_B_ACCOUNT[0]}
+
+
 # A pool with headroom is ``cool`` however fast it burns (owner order, machinery #1936): running out
 # before the reset is a pace fact in ``pace_reason`` and ``runs_out_at``, never a reason to hold spend.
 POOL_STATUSES = ("cool", "near_cap", "unknown")
@@ -1300,10 +1323,14 @@ def pool_statuses(
     now = now or _moment(snapshot.get("generated_at")) or datetime.now(UTC)
     plans = read_drain_plans() if plans is None else plans
     models = (config or {}).get("subscription_pools") or {}
+    pool_ids = active_pool_ids()
+    if AGY_B_ACCOUNT[0] not in pool_ids:
+        # One AGY account: its pools keep their meter reset and carry no route, as before accounts existed.
+        models = {pool: model for pool, model in models.items() if _dict(model.get("route")).get("agent") != "agy"}
     rows = {row.get("account"): row for provider in snapshot.get("providers") or [] for row in provider.get("accounts") or []}
     return {pool: pool_status(_dict(rows.get(account)), pool=pool, plans=plans, now=now, model=models.get(pool),
                               readings=readings)
-            for account, pool in POOL_IDS.items()}
+            for account, pool in pool_ids.items()}
 
 
 class PoolPaceCollector:

@@ -60,6 +60,10 @@ def admit(
         # The runtime boundary stages the named subscription account's own login (_route); an API-billed route
         # has no per-attempt spending cap, so it is refused, never substituted.
         raise ValueError(f"review_attempt_account_unsupported: codex account {args.codex_account!r}")
+    if getattr(args, "agy_account", None) not in (None, "a"):
+        # The attempt boundary stages the user's own AGY login (attempt_boundary); a review keeps account a,
+        # so a bound attempt never runs on another account's login while recording that account.
+        raise ValueError(f"review_attempt_account_unsupported: agy account {args.agy_account!r}")
     if args.prompt_file in (None, "-"):
         raise ValueError("review_attempt_prompt_file_required: a bound attempt's prompt is a rendered --prompt-file")
     try:

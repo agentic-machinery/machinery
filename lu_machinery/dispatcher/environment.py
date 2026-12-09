@@ -268,6 +268,11 @@ def child_env(spec: TaskSpec) -> dict[str, str]:
     if spec.provider == "openrouter" and spec.agent == "opencode":
         names = (*_CONTEXT, "OPENROUTER_API_KEY")
     env = {name: source[name] for name in names if name in source}
+    if spec.agent == "agy" and spec.agy_account not in (None, "a"):
+        # The read-only sandbox reads the same binding file admission checked (agy_accounts.py).
+        from lu_machinery.agent_runtime.agy_accounts import ACCOUNTS_FILE_ENV
+
+        env.update({name: source[name] for name in (ACCOUNTS_FILE_ENV, "XDG_CONFIG_HOME") if name in source})
     if spec.agent == "cursor" and not env.get("CURSOR_API_KEY", "").strip():
         from lu_machinery.agent_runtime.adapters.cursor import _load_cursor_api_key_from_env_file
 

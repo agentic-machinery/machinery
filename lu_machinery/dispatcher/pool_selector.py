@@ -265,6 +265,9 @@ def budget_sources(budget: dict, now: datetime) -> dict[str, Meter]:
     for key, row in budget.get("codex_accounts", {}).items():
         if key in {"codex:a", "codex:b"}:
             agents[key] = row
+    for key, row in budget.get("agy_accounts", {}).items():
+        if key == "agy:gemini:b":  # AGY account b's own meter (agy_accounts.py); absent with one AGY account
+            agents[key] = row
     for key, row in agents.items():
         if key == "claude":
             continue  # account-unattributed Claude capacity is never usable

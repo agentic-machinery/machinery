@@ -123,6 +123,7 @@ def _meter_budget(spec, *, placed=False):
         return None, None, None
     meter = legacy.subscription_meter(
         spec.agent, model=spec.model, claude_account=spec.claude_account, codex_account=spec.codex_account,
+        agy_account=getattr(spec, "agy_account", None),
     )
     if meter is None:
         return None, None, None
@@ -974,6 +975,8 @@ def reserve(task_id, mode, decision, *, agent, disk_guard, force_reason=None, sp
                         hold[TURN_LEASE_KEY] = turn_lease
                     if spec is not None and meter is not None:
                         hold.update(model=spec.model, claude_account=spec.claude_account, codex_account=spec.codex_account)
+                        if getattr(spec, "agy_account", None) is not None:
+                            hold["agy_account"] = spec.agy_account
                     hold["admission"] = current.to_record(force_reason=force_reason)
                     if placement_decision is not None:
                         hold["placement"] = placement_decision.to_record()

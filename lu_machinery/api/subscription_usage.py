@@ -31,6 +31,7 @@ from lu_machinery.agent_runtime.adapters.cursor import (
     probe_cursor_login,
     probe_cursor_provider_windows,
 )
+from lu_machinery.agent_runtime.agy_accounts import AgyAccountRefused, agy_account_env, agy_accounts_configured
 from lu_machinery.agent_runtime.codex_accounts import (
     CODEX_SUBSCRIPTION_ACCOUNTS,
     DEFAULT_CODEX_ACCOUNT,
@@ -140,6 +141,7 @@ PROVIDER_TO_LANE = {
     "gemini": "gemini",
     "antigravity": "gemini",
     "agy": "gemini",
+    "gemini:b": "gemini",
     "grok": "grok",
 }
 
@@ -1066,16 +1068,22 @@ def get_agy_quota_observation() -> dict[str, Any]:
     }
 
 
-def _probe_antigravity_native(*, timeout_s: float) -> dict[str, Any]:
+def _probe_antigravity_native(
+    *, timeout_s: float, env: dict[str, str] | None = None, public_quota: bool = True,
+) -> dict[str, Any]:
     """Gemini/AGY lane uses AGY CLI ``/usage`` — not Google Cloud quota APIs.
 
     Prepaid HTTP API keys are only OpenRouter + DeepSeek. Subscription seats use
     native CLI/OAuth. ``retrieveUserQuotaSummary`` 403'd while ``agy /usage``
     showed healthy Gemini weekly/5h remaining.
+
+    ``env`` runs the CLI on another AGY account's home (:func:`_probe_agy_account_b`); only the
+    default account (``public_quota``) feeds the public AGY quota view.
     """
+    finish = _agy_finish_unparsed if public_quota else _agy_account_unparsed
     agy_bin = _agy_cli_bin()
     if not agy_bin:
-        return _agy_finish_unparsed(
+        return finish(
             _normalize_provider_error(
                 "gemini",
                 {
@@ -1086,22 +1094,25 @@ def _probe_antigravity_native(*, timeout_s: float) -> dict[str, Any]:
             )
         )
     try:
+        # argv is the resolved AGY CLI and fixed words, never shell text; env is the account's own environment.
+        # nosemgrep: python.lang.security.audit.dangerous-subprocess-use-audit
         completed = subprocess.run(
             [agy_bin, "--prompt", "/usage", "--output-format", "json"],  # lock-lint: ok resolved AGY CLI path
+            env=env,
             capture_output=True,
             text=True,
             timeout=max(float(timeout_s), 30.0),
             check=False,
         )
     except subprocess.TimeoutExpired:
-        return _agy_finish_unparsed(
+        return finish(
             _normalize_provider_error(
                 "gemini",
                 {"message": "agy /usage timed out", "kind": "fetch_error", "code": "TIMEOUT"},
             )
         )
     except OSError:
-        return _agy_finish_unparsed(
+        return finish(
             _normalize_provider_error(
                 "gemini",
                 {"message": "agy /usage failed to start", "kind": "fetch_error", "code": "SPAWN_ERROR"},
@@ -1110,7 +1121,7 @@ def _probe_antigravity_native(*, timeout_s: float) -> dict[str, Any]:
     if completed.returncode != 0:
         # Never forward raw stdout/stderr into auth_error (routing-budget JSON);
         # CLI diagnostics can contain credentials or private content.
-        return _agy_finish_unparsed(
+        return finish(
             _normalize_provider_error(
                 "gemini",
                 {
@@ -1123,14 +1134,14 @@ def _probe_antigravity_native(*, timeout_s: float) -> dict[str, Any]:
     try:
         payload = json_depth.loads(completed.stdout or "", max_depth=512)
     except json.JSONDecodeError:
-        return _agy_finish_unparsed(
+        return finish(
             _normalize_provider_error(
                 "gemini",
                 {"message": "agy /usage returned non-JSON", "kind": "fetch_error", "code": "BAD_JSON"},
             )
         )
     if not isinstance(payload, dict):
-        return _agy_finish_unparsed(
+        return finish(
             _normalize_provider_error(
                 "gemini",
                 {"message": "agy /usage JSON root is not an object", "kind": "fetch_error", "code": "BAD_JSON"},
@@ -1139,7 +1150,7 @@ def _probe_antigravity_native(*, timeout_s: float) -> dict[str, Any]:
     command = payload.get("command") if isinstance(payload.get("command"), dict) else {}
     for envelope in (payload, command):
         if "provider" in envelope and envelope["provider"] not in ("agy", "antigravity", "gemini"):
-            return _agy_finish_unparsed(
+            return finish(
                 _normalize_provider_error(
                     "gemini", {"kind": "fetch_error", "code": "PROVIDER_MISMATCH", "message": "AGY provider mismatch"}
                 )
@@ -1152,12 +1163,13 @@ def _probe_antigravity_native(*, timeout_s: float) -> dict[str, Any]:
                 "rate_limit" if status in ("RATE_LIMITED", "rate_limited") else error.get("kind") or "provider",
                 error.get("code") or "PROVIDER_ERROR",
             )
-            return _agy_finish_unparsed(
+            return finish(
                 _normalize_provider_error("gemini", {"kind": kind, "code": code, "message": "AGY usage probe failed"})
             )
     # Public groups come from this same payload. Routing below still requires a
     # Gemini Models window; a sibling Claude/GPT group is not discarded here.
-    _note_agy_quota_parsed(_agy_quota_groups_from_payload(payload))
+    if public_quota:
+        _note_agy_quota_parsed(_agy_quota_groups_from_payload(payload))
     command = payload.get("command") if isinstance(payload.get("command"), dict) else {}
     data = command.get("data") if isinstance(command.get("data"), dict) else {}
     groups = data.get("groups") if isinstance(data.get("groups"), list) else []
@@ -1239,6 +1251,26 @@ def _probe_antigravity_native(*, timeout_s: float) -> dict[str, Any]:
             "usage": {"primary": primary, "secondary": secondary, "claude_gpt_windows": claude_gpt},
         },
     )
+
+
+def _agy_account_unparsed(record: dict[str, Any]) -> dict[str, Any]:
+    """Account b's failed reading: its own row only, never the default account's public quota view."""
+    return record
+
+
+def _probe_agy_account_b(*, timeout_s: float) -> dict[str, Any]:
+    """AGY account b's ``/usage``, run on its own home (agy_accounts.py); a refusal is its typed unavailable row."""
+    try:
+        env = agy_account_env("b", os.environ)
+    except AgyAccountRefused as exc:
+        kind = "need_login" if exc.code == "agy_account_not_logged_in" else "unavailable"
+        result = _normalize_provider_error(
+            "gemini:b", {"message": f"AGY account b unavailable: {exc.code}", "kind": kind, "code": exc.code.upper()},
+        )
+    else:
+        result = _probe_antigravity_native(timeout_s=timeout_s, env=env, public_quota=False)
+    result["agy_account"] = "b"
+    return result
 
 
 def _probe_glm_native(*, timeout_s: float) -> dict[str, Any]:
@@ -1391,6 +1423,8 @@ _NATIVE_PROBES: dict[str, Callable[..., dict[str, Any]]] = {
     "grok": _probe_grok_native,
     "gemini": _probe_antigravity_native,
     "antigravity": _probe_antigravity_native,
+    # AGY account b; probed only while agy_accounts.json exists (subscription_refresh_keys).
+    "gemini:b": _probe_agy_account_b,
     # GLM/Z.AI is not a live subscription lane. Keep _probe_glm_native for
     # manual diagnostics; do not register it here or routing-budget ranks it.
 }
@@ -1426,6 +1460,8 @@ def fetch_provider_usage(provider: str, *, timeout_s: float | None = None) -> di
         )
         if label:
             result["codex_account"] = label
+        if provider == "gemini:b":
+            result["agy_account"] = "b"
         return result
 
 
@@ -2217,7 +2253,7 @@ def _run_all_refreshes() -> None:
         # floor as the explicit fresh-refresh path (see _codexbar_refresh_timeout_s)
         # rather than the prior 2.0s, which never let the claude lane's ~17s CLI
         # probe complete.
-        refresh_provider_usage_data(SUBSCRIPTION_REFRESH_KEYS)
+        refresh_provider_usage_data(subscription_refresh_keys())
         _refresh_cursor_usage_live()
         _refresh_api_accounts_live()
     finally:
@@ -2230,6 +2266,11 @@ SUBSCRIPTION_LANES_WITHOUT_CURSOR: tuple[str, ...] = tuple(p for p in SUBSCRIPTI
 SUBSCRIPTION_REFRESH_KEYS: tuple[str, ...] = tuple(
     dict.fromkeys((*(p for p in SUBSCRIPTION_LANES_WITHOUT_CURSOR if p != "claude"), *CODEX_ACCOUNT_USAGE_KEYS.values()))
 )
+
+
+def subscription_refresh_keys() -> tuple[str, ...]:
+    """``SUBSCRIPTION_REFRESH_KEYS`` plus AGY account b's own key while the fleet has two AGY accounts."""
+    return (*SUBSCRIPTION_REFRESH_KEYS, "gemini:b") if agy_accounts_configured() else SUBSCRIPTION_REFRESH_KEYS
 
 
 def _refresh_claude_accounts_live() -> None:
@@ -2836,6 +2877,8 @@ def get_provider_usage_data(provider: str, *, kick_refresh: bool = True) -> dict
     }
     if provider in _CODEX_LABEL_BY_USAGE_KEY:
         result["codex_account"] = _CODEX_LABEL_BY_USAGE_KEY[provider]
+    if provider == "gemini:b":
+        result["agy_account"] = "b"
     failure = _last_failure_data.get(provider)
     if failure:
         result.update(

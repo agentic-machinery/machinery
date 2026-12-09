@@ -131,6 +131,12 @@ def _record_codex_account(record: dict[str, Any]) -> str | None:
         return None
 
 
+def _agy_account_label(raw: object) -> str:
+    """``raw`` resolved to an AGY label (``None`` is ``a``); refuses an unknown one."""
+    label: str = importlib.import_module("lu_machinery.agent_runtime.agy_accounts").resolve_agy_account_label(raw)
+    return label
+
+
 def _counts_for_account(record_account: str | None, account: str | None) -> bool:
     """Whether a record of ``record_account`` counts for ``account`` (``None`` on either side: it does)."""
     return account is None or record_account is None or record_account == account
@@ -569,6 +575,7 @@ def has_headroom(
     *,
     unreadable: dict[str, int] | None = None,
     codex_account: str | None = None,
+    agy_account: str | None = None,
 ) -> tuple[bool, str]:
     """Check whether (agent, model) has quota headroom for a new call.
 
@@ -585,6 +592,10 @@ def has_headroom(
             Omitted: the account of this process's ``CODEX_HOME``. Another
             account's rate limits never count; unlabelled records, and every
             record when this process's account cannot be attributed, do.
+        agy_account: For ``agy``, the task's AGY account label. Every usage
+            record is written by the agent runtime runner, which only runs on
+            account ``a`` (the user's own home), so an unlabelled record is
+            account a's and never counts for account ``b``.
 
     Returns:
         (True, "")  — no recent rate-limit in the 15-minute window, proceed.
@@ -629,6 +640,9 @@ def has_headroom(
             else _codex_account_label(codex_account)
         )
 
+    # Account b's limits are its own: only records labelled b count for it (none of a's).
+    agy_b = agent == "agy" and _agy_account_label(agy_account) == "b"
+
     for file_path in usage_dir.glob(f"usage_{agent}-*.jsonl"):
         try:
             # Skip files whose modification time is entirely before the cutoff
@@ -651,6 +665,8 @@ def has_headroom(
                 continue
             if agent == _CODEX_AGENT and not _counts_for_account(_record_codex_account(rec), account):
                 continue
+            if agy_b and rec.get("agy_account") != "b":
+                continue
             ts_str = rec.get("ts")
             if not ts_str:
                 continue
@@ -664,7 +680,7 @@ def has_headroom(
     # Cross-check the in-process cache as well — its event may not be on
     # disk yet (writer race) and we'd otherwise undercount.
     cache_key = (agent, model)
-    cached_ts = _RATE_LIMIT_CACHE.get(cache_key)
+    cached_ts = None if agy_b else _RATE_LIMIT_CACHE.get(cache_key)
     if cached_ts is not None:
         if cached_ts >= cutoff and cached_ts not in rate_limit_events:
             rate_limit_events.append(cached_ts)

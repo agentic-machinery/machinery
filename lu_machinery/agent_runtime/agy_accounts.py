@@ -1,0 +1,217 @@
+"""Labelled AGY (Antigravity CLI) homes. Bindings hold one directory location, never a credential.
+
+AGY finds its login only through ``HOME``: ``$HOME/.gemini/antigravity-cli/antigravity-oauth-token``
+(agy 1.5.27 reads neither ``AGY_APP_DATA_DIR`` nor ``ANTIGRAVITY_APP_DATA_DIR`` for it). A second
+Gemini subscription is therefore a second home directory, logged in once by the operator
+(docs/runbooks/agy-accounts.md). Account ``a`` is the user's own home and keeps today's behaviour;
+account ``b`` is bound by the private ``agy_accounts.json``:
+``{"schema_version": 1, "accounts": {"b": {"agy_home": "<absolute private directory>"}}}``.
+``LU_AGY_ACCOUNTS_FILE`` overrides the XDG learn-ukrainian config location (empty means none).
+
+While that file does not exist the fleet has one AGY account and nothing reads or records a label:
+:func:`agy_accounts_configured` is the single switch every reader consults. Account b runs read-only
+dispatches only (the dispatcher's read-only sandbox already gives AGY a private home and copies one
+login into it) and Gemini models only; its own quota pool is :data:`AGY_ACCOUNT_POOLS`.
+"""
+
+from __future__ import annotations
+
+import os
+import stat
+from collections.abc import Mapping
+from pathlib import Path
+
+from lu_machinery.agent_runtime.attempt_boundary import (
+    ClaudeAccountRefused,
+    _read_private_json,
+    _user_config_file,
+)
+
+DEFAULT_AGY_ACCOUNT = "a"
+AGY_BOUND_ACCOUNTS = ("b",)
+AGY_ACCOUNT_LABELS = (DEFAULT_AGY_ACCOUNT, *AGY_BOUND_ACCOUNTS)
+# Routing pool and Monitor usage key of each account's Gemini quota group. Account a keeps the
+# single-account names; account b's own pool exists only while its binding file does.
+AGY_ACCOUNT_POOLS = {"a": "agy:gemini", "b": "agy:gemini:b"}
+AGY_ACCOUNT_USAGE_KEYS = {"a": "gemini", "b": "gemini:b"}
+ACCOUNTS_FILE_ENV = "LU_AGY_ACCOUNTS_FILE"
+ACCOUNTS_FILE_NAME = "agy_accounts.json"
+# The login AGY keeps below a home, as path components (no component may be a symbolic link).
+LOGIN_PARTS = (".gemini", "antigravity-cli", "antigravity-oauth-token")
+_MAX_LOGIN_BYTES = 64 * 1024
+# Credentials AGY could take from the environment instead of the bound home's login.
+AMBIENT_AUTH_ENV = ("AGY_API_KEY", "AGY_TOKEN", "GEMINI_API_KEY", "GOOGLE_API_KEY", "GOOGLE_GENERATIVE_AI_API_KEY")
+# App-data overrides that must not point a bound run back at another home's state.
+_APP_DATA_ENV = ("AGY_APP_DATA_DIR", "ANTIGRAVITY_APP_DATA_DIR")
+
+
+class AgyAccountRefused(ValueError):
+    """Value-free refusal safe for task records and diagnostics."""
+
+    def __init__(self, code: str):
+        self.code = code
+        super().__init__(f"AGY_ACCOUNT_REFUSED: {code}")
+
+
+def resolve_agy_account_label(raw: object) -> str:
+    """``None`` is account ``a``; ``a`` and ``b`` are themselves; anything else refuses."""
+    if raw is None:
+        return DEFAULT_AGY_ACCOUNT
+    if isinstance(raw, str) and raw in AGY_ACCOUNT_LABELS:
+        return raw
+    raise AgyAccountRefused("agy_account_unknown")
+
+
+def accounts_file(environ: Mapping[str, str] | None = None) -> Path | None:
+    return _user_config_file(environ, ACCOUNTS_FILE_ENV, ACCOUNTS_FILE_NAME)
+
+
+def agy_accounts_configured(environ: Mapping[str, str] | None = None) -> bool:
+    """Whether a binding file exists (valid or not). Without one the fleet has exactly one AGY account.
+
+    An invalid file still counts: account b then shows and refuses with its typed reason instead of
+    silently vanishing.
+    """
+    path = accounts_file(environ)
+    return path is not None and os.path.lexists(path)
+
+
+def configured_agy_accounts(environ: Mapping[str, str] | None = None) -> tuple[str, ...]:
+    return AGY_ACCOUNT_LABELS if agy_accounts_configured(environ) else (DEFAULT_AGY_ACCOUNT,)
+
+
+def _load_bindings(environ: Mapping[str, str] | None) -> dict[str, Path]:
+    path = accounts_file(environ)
+    try:
+        data = None if path is None else _read_private_json(path, limit=16384, code="claude_account_binding")
+    except ClaudeAccountRefused as exc:
+        raise AgyAccountRefused(exc.code.replace("claude_account", "agy_account")) from None
+    if data is None:
+        raise AgyAccountRefused("agy_account_binding_missing")
+    bindings: dict[str, Path] = {}
+    try:
+        if (not isinstance(data, dict) or set(data) != {"schema_version", "accounts"}
+                or type(data["schema_version"]) is not int or data["schema_version"] != 1
+                or not isinstance(data["accounts"], dict) or not data["accounts"]
+                or not set(data["accounts"]) <= set(AGY_BOUND_ACCOUNTS)):
+            raise ValueError
+        for label, entry in data["accounts"].items():
+            if not isinstance(entry, dict) or set(entry) != {"agy_home"}:
+                raise ValueError
+            home = entry["agy_home"]
+            if (not isinstance(home, str) or not Path(home).is_absolute()
+                    or any(ord(c) < 32 or ord(c) == 127 for c in home)):
+                raise ValueError
+            bindings[label] = Path(home)
+    except (KeyError, TypeError, ValueError):
+        raise AgyAccountRefused("agy_account_binding_invalid") from None
+    return bindings
+
+
+def default_agy_home(environ: Mapping[str, str] | None = None) -> Path:
+    env = os.environ if environ is None else environ
+    return Path(env.get("HOME") or Path.home())
+
+
+def agy_account_home(label: object, environ: Mapping[str, str] | None = None) -> Path:
+    """The home whose login ``label`` runs on; refuses, never substitutes.
+
+    ``a`` is ``$HOME``. ``b`` is its binding: a real directory of this user, closed to group and
+    others, neither ``$HOME`` itself nor shared with another label. Runs no subprocess.
+    """
+    env = os.environ if environ is None else environ
+    label = resolve_agy_account_label(label)
+    if label == DEFAULT_AGY_ACCOUNT:
+        return default_agy_home(env)
+    bindings = _load_bindings(env)
+    if label not in bindings:
+        raise AgyAccountRefused("agy_account_unbound")
+    directory = bindings[label]
+    try:
+        info = directory.lstat()
+        if (not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid()
+                or stat.S_IMODE(info.st_mode) & 0o077):
+            raise AgyAccountRefused("agy_account_home_not_private")
+        if os.path.realpath(directory) == os.path.realpath(default_agy_home(env)):
+            raise AgyAccountRefused("agy_account_binding_is_default")
+    except OSError:
+        raise AgyAccountRefused("agy_account_home_unavailable") from None
+    return directory
+
+
+def _login_descriptor(home: Path) -> int:
+    """An open descriptor of ``home``'s login file, reached without following any link."""
+    directory = os.open(home, os.O_PATH | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
+    try:
+        for part in LOGIN_PARTS[:-1]:
+            child = os.open(part, os.O_PATH | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=directory)
+            os.close(directory)
+            directory = child
+        login = os.open(LOGIN_PARTS[-1], os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC, dir_fd=directory)
+    finally:
+        os.close(directory)
+    info = os.fstat(login)
+    if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or stat.S_IMODE(info.st_mode) & 0o077
+            or info.st_size > _MAX_LOGIN_BYTES):
+        os.close(login)
+        raise AgyAccountRefused("agy_account_login_not_private")
+    return login
+
+
+def require_agy_account_login(label: object, environ: Mapping[str, str] | None = None) -> None:
+    """Refuse a bound label whose home holds no private login; the login's content is never read."""
+    label = resolve_agy_account_label(label)
+    if label == DEFAULT_AGY_ACCOUNT:
+        return
+    home = agy_account_home(label, environ)
+    try:
+        os.close(_login_descriptor(home))
+    except FileNotFoundError:
+        raise AgyAccountRefused("agy_account_not_logged_in") from None
+    except OSError:
+        raise AgyAccountRefused("agy_account_login_not_private") from None
+
+
+def read_agy_account_login(label: object, environ: Mapping[str, str] | None = None) -> bytes:
+    """The login of a bound label, for the read-only sandbox's private copy (as account a's is copied)."""
+    home = agy_account_home(resolve_agy_account_label(label), environ)
+    try:
+        descriptor = _login_descriptor(home)
+    except FileNotFoundError:
+        raise AgyAccountRefused("agy_account_not_logged_in") from None
+    except OSError:
+        raise AgyAccountRefused("agy_account_login_not_private") from None
+    with os.fdopen(descriptor, "rb") as handle:
+        data = handle.read(_MAX_LOGIN_BYTES + 1)
+    if not data or len(data) > _MAX_LOGIN_BYTES:
+        raise AgyAccountRefused("agy_account_login_not_private")
+    return data
+
+
+def agy_account_env(label: object, environ: Mapping[str, str]) -> dict[str, str]:
+    """``environ`` for an AGY process on ``label``: unchanged for ``a``; ``b`` gets its own ``HOME``.
+
+    An ambient AGY credential or app-data override would silently run on another account, so a bound
+    label refuses it instead of choosing.
+    """
+    label = resolve_agy_account_label(label)
+    if label == DEFAULT_AGY_ACCOUNT:
+        return dict(environ)
+    if any(environ.get(name) for name in AMBIENT_AUTH_ENV):
+        raise AgyAccountRefused("agy_account_ambient_conflict")
+    home = agy_account_home(label, environ)
+    require_agy_account_login(label, environ)
+    env = {name: value for name, value in environ.items() if name not in _APP_DATA_ENV}
+    env["HOME"] = str(home)
+    return env
+
+
+def agy_account_of_record(record: Mapping[str, object]) -> str | None:
+    """A task or usage record's AGY label; ``None`` when it carries none or an unknown one."""
+    raw = record.get("agy_account")
+    if raw is None:
+        return None
+    try:
+        return resolve_agy_account_label(raw)
+    except AgyAccountRefused:
+        return None

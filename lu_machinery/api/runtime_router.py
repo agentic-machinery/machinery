@@ -39,6 +39,7 @@ from lu_machinery.agent_runtime import registry as agent_registry
 from lu_machinery.agent_runtime.accounting import recorded_model_accounting_fields
 from lu_machinery.agent_runtime.adapters.acpx import ACPX_SUPPORTED_PARTICIPANTS
 from lu_machinery.agent_runtime.adapters.gemini import has_gemini_oauth_credentials, resolve_gemini_auth_mode
+from lu_machinery.agent_runtime.agy_accounts import agy_accounts_configured
 from lu_machinery.agent_runtime.attempt_boundary import CLAUDE_ACCOUNT_REFUSAL_CODES
 from lu_machinery.agent_runtime.codex_accounts import (
     DEFAULT_CODEX_ACCOUNT,
@@ -598,7 +599,18 @@ ROUTING_POOLS: tuple[tuple[str, str], ...] = (
     ("agy:claude_gpt", "AGY Claude/GPT"),
     ("grok+cursor", "Grok+Cursor"),
 )
-_ROUTING_POOL_LABELS = dict(ROUTING_POOLS)
+# AGY account b's own pool, listed only while the fleet has two AGY accounts (agy_accounts.py).
+_AGY_B_ROUTING_POOL = ("agy:gemini:b", "AGY b Gemini")
+_ROUTING_POOL_LABELS = dict((*ROUTING_POOLS, _AGY_B_ROUTING_POOL))
+
+
+def routing_pools() -> tuple[tuple[str, str], ...]:
+    if not agy_accounts_configured():
+        return ROUTING_POOLS
+    at = ROUTING_POOLS.index(("agy:claude_gpt", "AGY Claude/GPT")) + 1
+    return (*ROUTING_POOLS[:at], _AGY_B_ROUTING_POOL, *ROUTING_POOLS[at:])
+
+
 # Closed public vocabularies: a value outside them is published as None ("not recorded"), never verbatim.
 _ROUTING_RISKS = frozenset({"low", "medium", "high", "critical"})
 _ROUTING_PROFILES = frozenset({"code", "infra", "ukrainian"})
@@ -669,11 +681,14 @@ def _routing_started(value: object) -> datetime | None:
         return None
 
 
-def _routing_meter(agent: object, model: object, claude_account: object, codex_account: object) -> str | None:
+def _routing_meter(
+    agent: object, model: object, claude_account: object, codex_account: object, agy_account: object = None,
+) -> str | None:
     """Admission's meter for these fields, given only string inputs; anything else has no pool."""
-    texts = [value if isinstance(value, str) else None for value in (agent, model, claude_account, codex_account)]
+    texts = [value if isinstance(value, str) else None
+             for value in (agent, model, claude_account, codex_account, agy_account)]
     meter = dispatch_admission.subscription_meter(
-        texts[0], model=texts[1], claude_account=texts[2], codex_account=texts[3],
+        texts[0], model=texts[1], claude_account=texts[2], codex_account=texts[3], agy_account=texts[4],
     )
     return meter if meter in _ROUTING_POOL_LABELS else None
 
@@ -742,7 +757,7 @@ def _routing_account_by(record: Mapping[str, Any], pool: str | None) -> str | No
     or the only account."""
     agent = record.get("agent")
     choice = record.get("account_choice")
-    if agent in ("claude", "codex") and isinstance(choice, Mapping):
+    if agent in ("claude", "codex", "agy") and isinstance(choice, Mapping):
         # Dispatch records its account choice (lu_machinery.dispatcher.pool_pace) since the pace selector.
         source = choice.get("source")
         if source == "default":
@@ -759,7 +774,10 @@ def _routing_account_by(record: Mapping[str, Any], pool: str | None) -> str | No
         except CodexAccountRefused:
             return None
         return "not_recorded" if label == DEFAULT_CODEX_ACCOUNT else "helper"
-    # AGY and Grok+Cursor each have one subscription: nothing chooses an account there (if the pool is known).
+    if agent == "agy" and record.get("agy_account") is not None:
+        # A labelled AGY run without a choice record was pinned on the command line.
+        return "helper"
+    # One AGY account (no label recorded) and Grok+Cursor have one subscription: nothing chooses an account.
     return "single_account" if pool is not None else None
 
 
@@ -851,7 +869,8 @@ def _routing_pool(record: Mapping[str, Any], refusal: str | None, cli_record: bo
     split = {"agy": model, "gemini": model, "claude": record.get("claude_account"), "codex": record.get("codex_account")}
     if agent in split and not isinstance(split[agent], str):
         return None
-    return _routing_meter(agent, model, record.get("claude_account"), record.get("codex_account"))
+    return _routing_meter(
+        agent, model, record.get("claude_account"), record.get("codex_account"), record.get("agy_account"))
 
 
 def _routing_status(record: Mapping[str, Any], *, now: datetime) -> tuple[str, bool]:
@@ -2788,7 +2807,7 @@ async def runtime_routing(ctx: MonitorContext = Depends(get_ctx)) -> JSONRespons
     # ``isoformat`` (microseconds kept). Nearest rounding is at most 0.0005 s above that elapsed time.
     age = round(max((datetime.now(UTC) - scanned).total_seconds(), 0.0), 3) if scanned is not None else None
     payload = {
-        "pools": [{"pool": meter, "label": label} for meter, label in ROUTING_POOLS],
+        "pools": [{"pool": meter, "label": label} for meter, label in routing_pools()],
         "recent": {**decisions, "age_s": age},
     }
     return JSONResponse(content=payload, headers=panel_values.snapshot_headers(

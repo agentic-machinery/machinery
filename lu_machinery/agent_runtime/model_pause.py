@@ -333,6 +333,16 @@ AGY_CLAUDE_WINDOW_LANE = "agy_claude"
 _AGY_CLAUDE_PROBE_LANE = "gemini"
 _AGY_CLAUDE_WINDOW_KEYS = ("five_hour", "weekly")
 _AGY_CLAUDE_WINDOW_CAP = 100
+# AGY account b's Gemini meter: the routing budget's ``agy_accounts`` row (agy_accounts.AGY_ACCOUNT_POOLS),
+# present only while the fleet has two AGY accounts.
+AGY_B_GEMINI_LANE = "gemini:b"
+_AGY_B_POOL = "agy:gemini:b"
+
+
+def _agy_b_record(view: Mapping[str, Any]) -> Mapping[str, Any]:
+    accounts = view.get("agy_accounts")
+    row = accounts.get(_AGY_B_POOL) if isinstance(accounts, Mapping) else None
+    return row if isinstance(row, Mapping) else {}
 
 
 def _fresh_probe_record(info: Mapping[str, Any] | None) -> Mapping[str, Any] | None:
@@ -506,6 +516,8 @@ def _reading_window_passed(
     elif lane in {"codex:a", "codex:b"}:
         accounts = view.get("codex_accounts")
         info = accounts.get(lane, {}) if isinstance(accounts, Mapping) else {}
+    elif lane == AGY_B_GEMINI_LANE:
+        info = _agy_b_record(view)
     else:
         info = claude_account_lane.other_lane_record(view, lane)
     probe = info.get("codexbar") if isinstance(info, Mapping) else None
@@ -617,6 +629,8 @@ def _used_pct_from_view(
     if lane in {"codex:a", "codex:b"}:
         accounts = view.get("codex_accounts")
         info = accounts.get(lane, {}) if isinstance(accounts, Mapping) else {}
+    elif lane == AGY_B_GEMINI_LANE:
+        info = _agy_b_record(view)
     else:
         info = claude_account_lane.other_lane_record(view, lane)
     probe = _fresh_probe_record(info)
@@ -664,7 +678,7 @@ def account_used_pct(account: ClaudeAccount | None) -> Callable[[str], float | N
 
 def policy_for_seat(
     seat: str, *, review: bool = False, check_headroom: bool = True, plan_metered: bool = True,
-    codex_account: str | None = None
+    codex_account: str | None = None, agy_account: str | None = None,
 ) -> dict[str, Any]:
     """Keep pauses and only the headroom entries that fund this seat.
 
@@ -673,6 +687,7 @@ def policy_for_seat(
     qualification and checks of unselected models omit headroom explicitly.
     ``plan_metered=False`` (a claude seat on an API-key account, which has no
     plan meter) omits the ``claude`` plan entries; its spend cap guards it.
+    An AGY seat on account ``b`` meets every ``gemini`` entry on its own meter (``gemini:b``).
     """
     from lu_machinery.agent_runtime.codex_accounts import resolve_codex_account_label
 
@@ -689,6 +704,12 @@ def policy_for_seat(
              or (codex_lane is not None
                  and ("codex:a" if entry.get("lane") == "codex" else entry.get("lane")) == codex_lane))
     ]
+    if seat == "agy" and agy_account is not None:
+        from lu_machinery.agent_runtime.agy_accounts import resolve_agy_account_label
+
+        if resolve_agy_account_label(agy_account) == "b":
+            headroom = [{**entry, "lane": AGY_B_GEMINI_LANE} if entry.get("lane") == "gemini" else entry
+                        for entry in headroom]
     if check_headroom and seat == "agy":
         headroom.append({
             "lane": AGY_CLAUDE_WINDOW_LANE,

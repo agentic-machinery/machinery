@@ -704,6 +704,7 @@ def _spec(record: dict, options: dict) -> TaskSpec:
         record["provider"],
         merged_options,
         codex_account=record.get("codex_account"),
+        agy_account=record.get("agy_account"),
     )
 
 
@@ -3104,6 +3105,8 @@ def _allowance_pool(record: dict) -> tuple[str, str, claude_account_lane.ClaudeA
         return (lane, lane, None) if lane else None
     if agent == "agy":
         model = record.get("model")
+        if record.get("agy_account") == "b":  # account b runs Gemini only (admission refuses other models)
+            return model_pause.AGY_B_GEMINI_LANE, model_pause.AGY_B_GEMINI_LANE, None
         lane = model_pause.AGY_CLAUDE_WINDOW_LANE if isinstance(model, str) and model.startswith("claude-") else "gemini"
         return lane, lane, None
     if agent == "cursor":
@@ -3258,7 +3261,8 @@ def supervise(path: Path, options: dict | None = None, hard_timeout: float | Non
             return
         try:
             headroom.check_plan(spec.agent, spec.model, record, review=admission.review_typed(record))
-            headroom.check_runtime(spec.agent, spec.model, codex_account=record.get("codex_account"))
+            headroom.check_runtime(spec.agent, spec.model, codex_account=record.get("codex_account"),
+                                   agy_account=record.get("agy_account"))
         except ValueError as exc:
             status, error = "failed", str(exc)
             start_refusal = StartRefusal.ACCOUNT if error.startswith("CLAUDE_ACCOUNT_REFUSED:") else StartRefusal.HEADROOM

@@ -707,15 +707,17 @@ def codex_accounts_ab(tmp_path, monkeypatch):
     return a, b
 
 
-@pytest.mark.parametrize("label,admitted", [
-    (None, True), ("sub", True), ("b-sub", True), ("api", False), ("b-api", False),
+@pytest.mark.parametrize("label,agy_label,admitted", [
+    (None, None, True), ("sub", None, True), ("b-sub", None, True), ("api", None, False), ("b-api", None, False),
+    (None, "a", True), (None, "b", False),
 ])
-def test_bound_attempt_admits_only_subscription_codex_accounts(label, admitted):
-    """Defect class: a bound attempt refuses account b, or runs on an API-billed route with no spending cap."""
+def test_bound_attempt_admits_only_subscription_codex_accounts(label, agy_label, admitted):
+    """Defect class: a bound attempt refuses account b, or runs on an API-billed route with no spending cap,
+    or records AGY account b while the attempt boundary stages account a's login."""
     from lu_machinery.dispatcher import review_attempt
 
     args = SimpleNamespace(review_access=None, full_checkout=False, output_schema=None, codex_account=label,
-                           prompt_file=None)
+                           agy_account=agy_label, prompt_file=None)
     expected = "review_attempt_prompt_file_required" if admitted else "review_attempt_account_unsupported"
     with pytest.raises(ValueError, match=expected):
         review_attempt.admit(args, b"", {}, None, "a" * 40)
