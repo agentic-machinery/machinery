@@ -15,7 +15,8 @@ therefore a second home directory that holds its own login.
 - **Account a** is the user's own home. It keeps today's behaviour, pool `agy:gemini`.
 - **Account b** is bound in the private file `agy_accounts.json` (in the learn-ukrainian
   user config directory; `LU_AGY_ACCOUNTS_FILE` overrides it, empty means none). Its pool
-  is `agy:gemini:b`.
+  is `agy:gemini:b`. The Monitor and the dispatcher each read the binding in their own
+  environment, so keep it at the default location (or set the same override for both).
 
 While `agy_accounts.json` does not exist the fleet has one AGY account and nothing changes:
 no task record carries `agy_account`, no `agy_accounts` routing-budget section, pool row,
