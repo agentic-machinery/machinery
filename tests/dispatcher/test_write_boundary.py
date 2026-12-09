@@ -216,20 +216,28 @@ def test_setup_or_canary_failure_refuses_and_never_starts_the_provider(primary, 
     assert not write_boundary.scratch("wb-test").exists()
 
 
-@pytest.mark.parametrize("disk", ["writable-file", "read-only-files", "read-only-files-and-root"])
+@pytest.mark.parametrize("disk", ["writable-file", "masked-writable-file", "read-only-files",
+                                  "read-only-files-and-root"])
 def test_canary_probes_the_bind_with_a_writable_tracked_file_not_a_read_only_first_one(primary, disk):
     """Defect class: the canary probes the first tracked file even when it is read-only on disk, so the kernel's
     permission check (EACCES) answers before the read-only bind (EROFS) and every reviewer is refused; or it
     refuses every run once the primary write guard has made each tracked file read-only, its intended steady
     state, although the absent-path probes in the owner-writable repository root still prove the bind; or, with
-    neither a tracked file nor the root writable, the canary passes or runs without having tested the bind."""
-    repo, worktree, _ = primary
+    neither a tracked file nor the root writable, the canary passes or runs without having tested the bind; or it
+    probes a writable tracked file the view empties (a checkout's private ``.agent`` state, listed first in a clone
+    without the primary write guard, as on a peer server), which reads ENOENT and refuses every run (#2325)."""
+    repo, _worktree, _ = primary
     first = repo / ".first.txt"  # git ls-files lists it before a.txt
     first.write_text("read-only on disk\n")
     _git(repo, "add", first.name)
+    if disk == "masked-writable-file":
+        masked = repo / ".agent" / "service-endpoints.env.example"  # listed before .first.txt; writable on disk
+        masked.parent.mkdir()
+        masked.write_text("EXAMPLE=1\n")
+        _git(repo, "add", str(masked.relative_to(repo)))
     _git(repo, "commit", "-qm", "read-only first file")
     first.chmod(0o444)
-    if disk != "writable-file":
+    if disk not in ("writable-file", "masked-writable-file"):
         (repo / "a.txt").chmod(0o444)
     marker = repo.parent / "provider-started"
     root_mode = repo.stat().st_mode
@@ -249,7 +257,7 @@ def test_canary_probes_the_bind_with_a_writable_tracked_file_not_a_read_only_fir
                and Path(probe["path"]).parent == repo]
     assert {(probe["op"], probe["path"], probe["outcome"]) for probe in tracked} == (
         {("write_open", str(repo / "a.txt"), "EROFS"), ("chmod", str(repo / "a.txt"), "EROFS")}
-        if disk == "writable-file" else set())
+        if disk in ("writable-file", "masked-writable-file") else set())
     absent = {(probe["op"], probe["outcome"]) for probe in receipt["canary"]["probes"]
               if Path(probe["path"]).parent == repo and Path(probe["path"]).name.startswith(".write-boundary-canary-")}
     assert absent == {(op, "EROFS") for op in ("create", "mkdir", "rename", "unlink")}

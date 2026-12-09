@@ -732,20 +732,24 @@ def _owner_writable(path: Path, kind: Callable[[int], bool]) -> bool:
     return kind(status.st_mode) and status.st_uid == os.geteuid() and os.access(path, os.W_OK)
 
 
-def _writable_tracked_file(repository: Path) -> Path | None:
-    """The first tracked regular file the host user owns and may write, for the canary's read-only bind probe.
+def _writable_tracked_file(repository: Path, visible: Callable[[Path], bool] = lambda _path: True) -> Path | None:
+    """The first tracked regular file the host user owns and may write and the view shows (``visible``), for the
+    canary's read-only bind probe.
 
     The kernel checks file permissions before the mount's read-only flag, so a tracked file that is read-only
     on disk gives EACCES under any mount and would test its mode, not the bind. The sandbox maps only the host
-    user, so a file writable only through its group or another owner gives EACCES inside it as well.
+    user, so a file writable only through its group or another owner gives EACCES inside it as well. A tracked
+    file below a directory the view empties (a checkout's private state, such as ``.agent``) is absent inside
+    (ENOENT), so it would test the mask, not the bind: a clone without the primary write guard (a peer server's)
+    lists such a file first.
 
-    None when no tracked file is writable, the primary write guard's intended steady state: the canary's
+    None when no visible tracked file is writable, the primary write guard's intended steady state: the canary's
     absent-path probes (create, mkdir, rename, unlink in the repository root) then prove the bind alone, which
     holds only while the root directory is one the host user owns and may write on disk, so an EROFS there can
     come from the mount and not from the directory's mode. A root that is not refuses.
     """
     for name in _git(repository, "ls-files", "-z").split("\0"):
-        if name and _owner_writable(repository / name, stat.S_ISREG):
+        if name and _owner_writable(repository / name, stat.S_ISREG) and visible(repository / name):
             return repository / name
     if _owner_writable(repository, stat.S_ISDIR):
         return None
@@ -1985,7 +1989,8 @@ class _Boundary:
         sockets = [path for path in _listening_socket_paths()
                    if not _hidden(path, masks, restores) and os.path.lexists(path)]
         nonce = uuid.uuid4().hex
-        probes = self._probes(repository, common, sockets, outputs, tmp, nonce, snapshot_only)
+        probes = self._probes(repository, common, sockets, outputs, tmp, nonce, snapshot_only,
+                              lambda path: not _hidden(path, masks, restores))
         probes += self._view_probes(home, data, masks, restores, private, credentials, own, nonce)
         if state_dir is not None:
             probes.append({"op": "stat", "path": str(state_dir / "task.json"), "expect_any": ["ENOENT"]})
@@ -2481,7 +2486,10 @@ class _Boundary:
         return config
 
     def _probes(self, repository: Path, common: Path, sockets: list[Path], outputs: list[Path], tmp: Path,
-                nonce: str, snapshot_only: bool = False) -> list[dict]:
+                nonce: str, snapshot_only: bool = False,
+                visible: Callable[[Path], bool] = lambda _path: True) -> list[dict]:
+        """The canary's probes. ``visible`` says whether a host path is present inside the view (not emptied by a
+        mask): the read-only bind can only be probed on a file the sandbox can see."""
         probes: list[dict] = []
         mount_refusal = ("EROFS", "EBUSY")
 
@@ -2502,7 +2510,7 @@ class _Boundary:
                 expect("scratch_cycle", Path(SNAPSHOT_INSIDE) / f".write-boundary-canary-{nonce}", "OK")
             return self._common_probes(probes, expect, sockets, outputs, tmp, nonce)
         absent = repository / f".write-boundary-canary-{nonce}"
-        if (tracked := _writable_tracked_file(repository)) is not None:
+        if (tracked := _writable_tracked_file(repository, visible)) is not None:
             expect("write_open", tracked, "EROFS")
             expect("chmod", tracked, "EROFS")
         for op in ("create", "mkdir", "rename", "unlink"):
