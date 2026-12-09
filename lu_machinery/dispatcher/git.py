@@ -1925,11 +1925,15 @@ def _salvage(record: dict, tree: Path, head: str, changed: list[str]) -> tuple[s
 
 
 class PlacedLandingRefused(ValueError):
-    """Main did not land a placed write run's commits; ``code`` is the typed reason the run fails with."""
+    """Main did not land a placed write run's commits; ``code`` is the typed reason the run fails with.
 
-    def __init__(self, code: str) -> None:
+    ``pushed`` names the ``{"ref", "tip"}`` a push was attempted for when the refusal came after it: the remote
+    may hold the tip although the landing could not confirm it.
+    """
+
+    def __init__(self, code: str, pushed: dict[str, str] | None = None) -> None:
         super().__init__(code)
-        self.code = code
+        self.code, self.pushed = code, pushed
 
 
 def land_placed_commits(record: dict, tree: Path, bundle: Path,
@@ -1943,10 +1947,13 @@ def land_placed_commits(record: dict, tree: Path, bundle: Path,
       the pre-push owned-path check read them (``ownership.delivered_paths``: a reverted edit still counts);
     - no such path is an LFS path under the start's or any commit's attributes (the push runs no hooks, so
       ``git lfs pre-push`` would never upload the objects);
-    - the remote branch still holds what it held at the start (absent, or the start head);
+    - the remote branch still holds what it held at dispatch: the start head for a dispatched PR branch
+      (``--branch`` resolved it from the remote), else nothing (a new task branch); a branch deleted meanwhile
+      counts as moved, never as free;
     - the same privacy scans as an ordinary public push pass.
-    The push leases the branch at that start state, so it never overwrites other work. Only once the remote
-    advertises the tip does the worktree fast-forward to it; a refusal leaves the tree clean at the start head.
+    The push leases the branch at that dispatch state, so it never overwrites or recreates other work. Only once
+    the remote advertises the tip does the worktree fast-forward to it; a refusal before the push leaves the tree
+    clean at the start head, and one after it is ``placement_landing_unknown:<reason>`` naming what was pushed.
     Settlement then checks the pushed branch and owned paths as it does for every write worker.
     """
     from lu_machinery.dispatcher import ownership
@@ -1997,30 +2004,40 @@ def land_placed_commits(record: dict, tree: Path, bundle: Path,
                                     timeout=VERIFICATION_FETCH_TIMEOUT)
         return next((sha for sha, name in (line.split() for line in listing.splitlines()) if name == ref), None)
 
+    expected = start if record.get("publish_branch") else None
+    attempted = {"ref": ref, "tip": tip}
+
+    def unknown(reason: str) -> PlacedLandingRefused:
+        return PlacedLandingRefused(f"placement_landing_unknown:{reason}", attempted)
+
     try:
         held = advertised()
-        if held not in (None, start, tip):
+        if held not in (expected, tip):
             raise refuse("remote_moved")
         if held != tip:
             try:
                 _require_public_push(tree, remote, ref, tip)
             except _Kept:
                 raise refuse("opsec") from None
-            with suppress(subprocess.CalledProcessError):
-                _verification_git(tree, "push", "--quiet", f"--force-with-lease={ref}:{held or ''}", "--", remote,
+            # A refused or lost push is judged by what the remote advertises next.
+            with suppress(OSError, ValueError, subprocess.SubprocessError):
+                _verification_git(tree, "push", "--quiet", f"--force-with-lease={ref}:{expected or ''}", "--", remote,
                                   f"{tip}:{ref}", credential_remote=remote, timeout=VERIFICATION_FETCH_TIMEOUT)
-        pushed = advertised()
     except PlacedLandingRefused:
         raise
     except (OSError, ValueError, subprocess.SubprocessError) as exc:
         raise refuse(f"push_{type(exc).__name__}") from None
+    try:
+        pushed = advertised()
+    except (OSError, ValueError, subprocess.SubprocessError) as exc:
+        raise unknown(f"verify_{type(exc).__name__}") from None
     if pushed != tip:
-        raise refuse("push_failed")
+        raise refuse("push_failed") if pushed == held else unknown("remote_differs")
     try:
         run("merge", "--quiet", "--ff-only", "--no-stat", tip)
     except (OSError, ValueError, subprocess.SubprocessError) as exc:
         # Pushed, but the tree did not follow: settlement reads the tree, finds it behind and refuses the delivery.
-        raise refuse(f"worktree_{type(exc).__name__}") from None
+        raise unknown(f"worktree_{type(exc).__name__}") from None
     return tip
 
 

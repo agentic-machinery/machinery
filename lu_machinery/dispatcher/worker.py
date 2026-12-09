@@ -2817,13 +2817,18 @@ def _placed_write_start(worktree: Path) -> str:
     binding's own product stays the product, as on main: the hook interpreter and the agent deployment need that
     binding, and the provider takes its Sources configuration from that product.
     """
-    source = os.environ.get(write_boundary.PLACEMENT_HOST_CONTEXT_ENV)
-    if source and os.path.lexists(source):
-        os.environ[host_context.CONTEXT_ENV] = source
-    else:  # the host had no binding: hands_serve projected none either
-        os.environ.pop(host_context.CONTEXT_ENV, None)
-    os.environ.pop(PRODUCT_ROOT_ENV, None)
     try:
+        source = os.environ.get(write_boundary.PLACEMENT_HOST_CONTEXT_ENV)
+        if source and os.path.lexists(source):
+            os.environ[host_context.CONTEXT_ENV] = source
+            os.environ.pop(PRODUCT_ROOT_ENV, None)  # the task clone would disagree with the binding's product
+            context = host_context.load_host_context(role="state")
+            if not isinstance(context, host_context.HostContext):
+                raise ValueError("placement_write_binding_partial: the host binding names no product")
+            # The installed runtime has no implicit product: name the binding's own, as the host's environment does.
+            os.environ[PRODUCT_ROOT_ENV] = host_context.hook_environment(context)[PRODUCT_ROOT_ENV]
+        else:  # the host has no binding, so hands_serve projected none: its product stays the task clone
+            os.environ.pop(host_context.CONTEXT_ENV, None)
         start = git._verification_git(worktree, "rev-parse", "--verify", "HEAD^{commit}")
         git.deploy_agent_extensions(worktree, start)
     except (OSError, ValueError, subprocess.SubprocessError) as exc:
@@ -2868,6 +2873,12 @@ def _land_placed_commits(run: placement.PlacementRun, n: int, spec: TaskSpec, re
     bundle = run.imported_output(n, placement.COMMITS_BLOB)
     if bundle is None:
         return "placement_commits_missing"
+    try:
+        # Closes grant admission and reads the exact run's grants under the task lock, so a path granted while the
+        # run worked is owned here as settlement will own it.
+        store.begin_settlement(record)
+    except store.TaskRecordError as exc:
+        return exc.code
 
     def outside(paths: list[str]) -> str | None:
         try:
@@ -2887,6 +2898,8 @@ def _land_placed_commits(run: placement.PlacementRun, n: int, spec: TaskSpec, re
             record["placement_landed_commit"] = git.land_placed_commits(record, spec.worktree, Path(stream.name),
                                                                          outside)
         except git.PlacedLandingRefused as exc:
+            if exc.pushed is not None:
+                record["placement_landing_unconfirmed"] = exc.pushed  # the ref and tip a push may have published
             return exc.code
     return None
 
@@ -2998,11 +3011,13 @@ def _settle_placed_provider(run: placement.PlacementRun, spec: TaskSpec, record:
             refusal = "review_structured_reply_invalid"
         run.fail(refusal)
         return
-    if spec.mode == "workspace-write" and (refusal := _land_placed_commits(run, n, spec, record)):
-        if refusal == "placement_commits_missing":
-            run.abandon("no_deliverable", refusal)
-        else:
-            run.fail(refusal)
+    if spec.mode == "workspace-write":
+        if run.imported_output(n, placement.COMMITS_BLOB) is None:
+            run.abandon("no_deliverable", "placement_commits_missing")
+            return
+        # The landing runs inside the run's durable commit claim: a cancel accepted before it settles the run with
+        # nothing pushed, and one after it is too late, so no cancelled run publishes a branch.
+        run.commit(spec.final_file, response=text.encode(), land=lambda: _land_placed_commits(run, n, spec, record))
         return
     run.commit(spec.final_file, response=text.encode())
 

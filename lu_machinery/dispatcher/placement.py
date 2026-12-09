@@ -1187,12 +1187,17 @@ class PlacementRun:
 
     # -- commit and publish
 
-    def commit(self, final_dest: Path | None, *, response: bytes | None = None) -> str:
+    def commit(self, final_dest: Path | None, *, response: bytes | None = None,
+               land: Callable[[], str | None] | None = None) -> str:
         """The single locked decision for the run's current launch.
 
         Cancellation and the publish deadline are read here. A run that passes them records its commit claim
         durably, then promotes the verified bytes of exactly that launch and opens its one Fleet publication.
         Re-entry observes the claim and never promotes or publishes again. Returns the record status.
+
+        ``land`` (a placed write run's landing of its commits) runs after the claim is durable and outside the lock,
+        so a cancel then answers ``cancel_too_late`` rather than waiting on it; a refusal it returns settles the run
+        ``failed`` with that code, before anything is promoted or published.
         """
         with self._locked() as record:
             if record["status"] in TERMINAL:
@@ -1244,14 +1249,35 @@ class PlacementRun:
                 {"state": "publishing", "key": delivery["key"], "channel": delivery["channel"],
                  "body_sha256": _sha256(delivery["body"].encode())}
                 if delivery else {"state": "none"})
+            if land is not None:
+                record["landing"] = {"state": "landing"}
             _write_json(self.path, record, root=self.path.parent)  # durable before anything is visible
-            if result is not None:
-                assert final_dest is not None
-                _install(staged / result["source"], final_dest, self.result_root)
-                record["result"]["state"] = "promoted"
-            if delivery is None:
-                return self._close(record, "done", None, commit_owner=True)
+            if land is None and (status := self._promote(record, staged, delivery)) is not None:
+                return status
+        if land is not None:
+            try:
+                refusal = land()
+            except Exception:  # the landing's outcome is unknown: the run is failed and its result never promoted
+                refusal = "placement_landing_unknown"
+            with self._locked() as record:
+                record["landing"] = {"state": "landed"} if refusal is None else {"state": "refused", "code": refusal}
+                if refusal is not None:
+                    if delivery is not None:
+                        record["final_delivery"] = {**record["final_delivery"], "state": "abandoned", "reason": "failed"}
+                    return self._close(record, "failed", refusal, commit_owner=True)
+                if (status := self._promote(record, staged, delivery)) is not None:
+                    return status
         return self._publish(delivery)
+
+    def _promote(self, record: dict[str, Any], staged: Path, delivery: Mapping[str, str] | None) -> str | None:
+        """Install the claimed result; settle the run ``done`` when it publishes nothing, else return None."""
+        result = record["result"]
+        if result is not None:
+            _install(staged / result["source"], Path(result["path"]), self.result_root)
+            result["state"] = "promoted"
+        if delivery is None:
+            return self._close(record, "done", None, commit_owner=True)
+        return None  # ``_locked`` writes the promotion before ``_publish``
 
     def _verified_delivery(self, record: Mapping[str, Any], launch: Mapping[str, Any],
                            staged: Path) -> dict[str, str] | None:
