@@ -2014,15 +2014,17 @@ def land_placed_commits(record: dict, tree: Path, bundle: Path,
         held = advertised()
         if held not in (expected, tip):
             raise refuse("remote_moved")
+        rejected = False  # only a push Git reports as failed can be a definite refusal
         if held != tip:
             try:
                 _require_public_push(tree, remote, ref, tip)
             except _Kept:
                 raise refuse("opsec") from None
-            # A refused or lost push is judged by what the remote advertises next.
-            with suppress(OSError, ValueError, subprocess.SubprocessError):
+            try:
                 _verification_git(tree, "push", "--quiet", f"--force-with-lease={ref}:{expected or ''}", "--", remote,
                                   f"{tip}:{ref}", credential_remote=remote, timeout=VERIFICATION_FETCH_TIMEOUT)
+            except (OSError, ValueError, subprocess.SubprocessError):
+                rejected = True  # refused, or lost on the way: judged by what the remote advertises next
     except PlacedLandingRefused:
         raise
     except (OSError, ValueError, subprocess.SubprocessError) as exc:
@@ -2032,7 +2034,9 @@ def land_placed_commits(record: dict, tree: Path, bundle: Path,
     except (OSError, ValueError, subprocess.SubprocessError) as exc:
         raise unknown(f"verify_{type(exc).__name__}") from None
     if pushed != tip:
-        raise refuse("push_failed") if pushed == held else unknown("remote_differs")
+        # A push Git accepted may have published the tip although the remote shows otherwise now (another writer
+        # moved or deleted the branch since): that outcome is unknown, never a refusal.
+        raise refuse("push_failed") if rejected and pushed == held else unknown("remote_differs")
     try:
         run("merge", "--quiet", "--ff-only", "--no-stat", tip)
     except (OSError, ValueError, subprocess.SubprocessError) as exc:

@@ -406,7 +406,8 @@ def test_main_memory_refusal_does_not_replace_an_atomic_peer_worker_limit(world,
 
 
 @pytest.mark.parametrize("case", ["lands", "granted_during_run", "cancel_during_landing", "remote_moved",
-                                  "branch_deleted", "outside_owned_paths", "reverted_outside_owned_paths"])
+                                  "branch_deleted", "outside_owned_paths", "reverted_outside_owned_paths",
+                                  "pushed_then_deleted", "supervisor_dies_landing"])
 def test_placed_write_run_lands_its_peer_commits_only_on_its_own_branch(world, tmp_path, monkeypatch, case):
     """Defect class: a placed workspace-write run had no path to deliver; its commits on the peer must reach the
     task branch through main's landing (one fast-forward and one gated push, inside the run's commit claim, under
@@ -434,12 +435,26 @@ def test_placed_write_run_lands_its_peer_commits_only_on_its_own_branch(world, t
     (tmp_path / "var-tmp").mkdir()
     gated, too_late = [], []
 
+    class SupervisorDied(BaseException):
+        pass
+
     def gate(*args):
         gated.append(args[2:])
         if case == "cancel_during_landing":  # the claim is durable before the push: a cancel now is too late
             too_late.append(worker._open_placed_run(store.record_path(TASK), store.read(TASK)).cancel("c" * 32))
+        if case == "supervisor_dies_landing":
+            raise SupervisorDied
 
     monkeypatch.setattr(git, "_require_public_push", gate)
+    real_git = git._verification_git
+
+    def remote_git(path, *args, **kwargs):  # another writer deletes the branch right after Git accepts the push
+        out = real_git(path, *args, **kwargs)
+        if case == "pushed_then_deleted" and args[:1] == ("push",):
+            run_git(remote, "update-ref", "-d", args[-1].partition(":")[2])
+        return out
+
+    monkeypatch.setattr(git, "_verification_git", remote_git)
 
     real_popen = subprocess.Popen  # the fake replaces Popen for every caller: Git keeps the real one
 
@@ -493,8 +508,23 @@ def test_placed_write_run_lands_its_peer_commits_only_on_its_own_branch(world, t
         run_git(world.repo, "-c", "user.name=Other", "-c", "user.email=other@example.invalid", "commit", "-q",
                 "--allow-empty", "-m", "other work")
         run_git(remote, "fetch", "-q", str(world.repo), f"HEAD:refs/heads/{branch}")
+    if case == "supervisor_dies_landing":  # recovery never promotes a result whose landing is unknown
+        with pytest.raises(SupervisorDied):
+            world.supervise()
+        run = worker._open_placed_run(store.record_path(TASK), store.read(TASK))
+        run.recover_after_supervisor_death()
+        outcome = run.read()
+        assert (outcome["status"], outcome["error"], outcome["landing"]["state"]) == (
+            "crashed", "placement_landing_unknown", "unknown")
+        assert outcome["result"]["state"] == "promoting" and not Path(store.read(TASK)["result_file"]).exists()
+        assert run_git(world.repo, "ls-remote", str(remote), f"refs/heads/{branch}") == ""
+        return
     record = world.supervise()
     advertised = run_git(world.repo, "ls-remote", str(remote), f"refs/heads/{branch}").split()
+    if case == "pushed_then_deleted":  # Git published the tip: never a refusal, and the attempt is named
+        assert (record["status"], record["error"]) == ("failed", "placement_landing_unknown:remote_differs")
+        assert record["placement_landing_unconfirmed"]["ref"] == f"refs/heads/{branch}" and advertised == []
+        return
     landed = case in {"lands", "granted_during_run", "cancel_during_landing"}
     if not landed:  # every refusal leaves nothing pushed and the task tree clean at its start head
         assert run_git(Path(record["worktree_path"]), "rev-parse", "HEAD") == start

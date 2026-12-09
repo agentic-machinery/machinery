@@ -1265,6 +1265,8 @@ class PlacementRun:
                     if delivery is not None:
                         record["final_delivery"] = {**record["final_delivery"], "state": "abandoned", "reason": "failed"}
                     return self._close(record, "failed", refusal, commit_owner=True)
+                # Durable before the result is visible: recovery promotes only a landing recorded as landed.
+                _write_json(self.path, record, root=self.path.parent)
                 if (status := self._promote(record, staged, delivery)) is not None:
                     return status
         assert delivery is not None  # ``_promote`` settles a run that publishes nothing
@@ -1317,6 +1319,16 @@ class PlacementRun:
         """
         self.recover_starting()
         with self._locked() as record:
+            landing = record.get("landing")
+            if (record["committed"] and record["status"] not in TERMINAL and isinstance(landing, dict)
+                    and landing.get("state") != "landed"):
+                # The supervisor died while landing a write run's commits: whether they reached the remote is unknown.
+                # Nothing is promoted or published and the remote is left as it is.
+                record["landing"] = {**landing, "state": "unknown"}
+                delivery = record["final_delivery"]
+                if isinstance(delivery, dict) and delivery.get("state") == "publishing":
+                    record["final_delivery"] = {**delivery, "state": "abandoned", "reason": "crashed"}
+                return self._close(record, "crashed", "placement_landing_unknown", commit_owner=True)
             if record["committed"] and record["status"] not in TERMINAL:
                 result = record["result"]
                 if isinstance(result, dict) and result.get("state") == "promoting":
