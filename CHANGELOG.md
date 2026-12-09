@@ -9,6 +9,19 @@ this file.
 
 ## [Unreleased]
 
+<a id="v0.1.105"></a>
+## [0.1.105] - 2026-12-09
+
+### Added
+
+- Flag reviewer and pool anomalies on the daily report ([#2372](https://github.com/agentic-machinery/machinery/pull/2372))
+- Run claude and codex write workers on the peer and land their commits on main ([#2374](https://github.com/agentic-machinery/machinery/pull/2374))
+
+### Fixed
+
+- Report free-reset inventory and observed early resets ([#2371](https://github.com/agentic-machinery/machinery/pull/2371))
+- Placed formal reviews bind the review schema through a release link; exec failures reach main ([#2375](https://github.com/agentic-machinery/machinery/pull/2375))
+
 <a id="v0.1.104"></a>
 ## [0.1.104] - 2026-12-09
 
@@ -2588,7 +2601,8 @@ First release: the machinery extracted from learn-ukrainian as the installable `
 - Rollover confirms replacement bindings without a self-answered quiz. ([#65](https://github.com/learn-ukrainian/machinery/pull/65))
 - Deploy derives release identity from packaged bytes. ([#145](https://github.com/learn-ukrainian/machinery/pull/145))
 
-[Unreleased]: https://github.com/agentic-machinery/machinery/compare/v0.1.104...HEAD
+[Unreleased]: https://github.com/agentic-machinery/machinery/compare/v0.1.105...HEAD
+[0.1.105]: https://github.com/agentic-machinery/machinery/compare/v0.1.104...v0.1.105
 [0.1.104]: https://github.com/agentic-machinery/machinery/compare/v0.1.103...v0.1.104
 [0.1.103]: https://github.com/agentic-machinery/machinery/compare/v0.1.102...v0.1.103
 [0.1.102]: https://github.com/agentic-machinery/machinery/compare/v0.1.101...v0.1.102
