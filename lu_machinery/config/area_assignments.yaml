@@ -120,12 +120,11 @@ assignments:
       - codex-hramatka
       - gemini-hramatka
   kube-dojo:
-    # kube-dojo lane (#12553, ordered by tracker C-4049 item 2): a Claude Sonnet 5.5
-    # drive-epic driver started by scripts/start-kube-dojo-driver.sh. The work is in the
-    # kube-dojo fleet repository (scripts/config/fleet_repos.yaml); the lease and inbox stay here.
+    # Register the Codex slot so the CTO can dispatch Sol turns on the KubeDojo stream.
     driver_agent_type: infra-orchestrator
     slots:
       - claude-kube-dojo
+      - codex-kube-dojo
 
 # External drain recipients: agents outside the launcher fleet whose Fleet Comms
 # inbox an external bridge drains (the UI QA bot and other external agents).
