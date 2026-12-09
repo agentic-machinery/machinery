@@ -149,3 +149,51 @@ class TestStaticServing:
         r = TestClient(app, raise_server_exceptions=False).get("/artifacts/")
 
         assert r.status_code == 404
+
+    def test_health_caches_git_checkout_sha_until_head_moves(self, tmp_path, monkeypatch):
+        """Defect class: repeated git rev-parse HEAD subprocess on unchanged repo HEAD, or stale SHA after commit."""
+        import subprocess
+
+        from fastapi import FastAPI
+
+        import lu_machinery.api.main as api_main
+
+        repo = tmp_path / "repo"
+        repo.mkdir()
+        subprocess.run(["git", "init", "-q"], cwd=repo, check=True)
+        subprocess.run(["git", "config", "user.email", "test@example.com"], cwd=repo, check=True)
+        subprocess.run(["git", "config", "user.name", "Test"], cwd=repo, check=True)
+        (repo / "a.txt").write_text("one\n", encoding="utf-8")
+        subprocess.run(["git", "add", "a.txt"], cwd=repo, check=True)
+        subprocess.run(["git", "commit", "-q", "-m", "first"], cwd=repo, check=True)
+        sha1 = subprocess.run(["git", "rev-parse", "HEAD"], cwd=repo, capture_output=True, text=True, check=True).stdout.strip()
+
+        ctx = fixture_context(tmp_path).with_roots(live_repo_root=repo)
+        api_main._HEALTH_GIT_SHA_CACHE.clear()
+        git_runs = 0
+        real_subproc = subprocess.run
+
+        def spy_run(args, *a, **kw):
+            nonlocal git_runs
+            if args == ["git", "--no-optional-locks", "rev-parse", "HEAD"]:
+                git_runs += 1
+            return real_subproc(args, *a, **kw)
+
+        monkeypatch.setattr(api_main.subprocess, "run", spy_run)
+        health_app = FastAPI()
+        health_app.state.ctx = ctx
+        health_app.include_router(api_main.core_router)
+
+        with TestClient(health_app, base_url="http://127.0.0.1:8765") as local:
+            assert local.get("/api/health").json()["instance"]["checkout_sha"] == sha1
+            assert local.get("/api/health").json()["instance"]["checkout_sha"] == sha1
+            assert git_runs == 1
+
+            (repo / "a.txt").write_text("two\n", encoding="utf-8")
+            real_subproc(["git", "add", "a.txt"], cwd=repo, check=True)
+            real_subproc(["git", "commit", "-q", "-m", "second"], cwd=repo, check=True)
+            sha2 = real_subproc(["git", "rev-parse", "HEAD"], cwd=repo, capture_output=True, text=True, check=True).stdout.strip()
+            assert sha2 != sha1
+
+            assert local.get("/api/health").json()["instance"]["checkout_sha"] == sha2
+            assert git_runs == 2

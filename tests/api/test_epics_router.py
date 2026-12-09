@@ -759,3 +759,44 @@ def test_epic_listing_ignores_history_on_other_streams(tmp_path: Path) -> None:
     (row,) = after.json()["streams"]
     assert row["stream_id"] == "epic:4707"  # allow-hardcoded-epic: listing fixture, not a live epic
     assert row["last_state"]["body"] == "newer state"
+
+
+def test_epics_health_caches_audit_until_store_changes(tmp_path: Path, monkeypatch) -> None:
+    """Defect class: repeated full-DB PRAGMA integrity_check on unchanged epics store, or missing invalidation on write."""
+    from lu_machinery.session_streams.db import SessionStreamDatabase
+    from lu_machinery.session_streams.model import EntryType, LeaseHolder
+    from lu_machinery.session_streams.store import SessionStreamStore
+
+    store = SessionStreamStore(
+        SessionStreamDatabase(tmp_path / "health.sqlite3"),
+        _process_probe=lambda _process_id: True,
+    )
+    holder = LeaseHolder(
+        agent="codex", harness="codex", instance_id="health-1", process_id=41002, task_id="task-health-1",
+    )
+    epic = store.open_session(
+        stream_id="epic:4707",  # allow-hardcoded-epic: health cache fixture, not a live epic
+        holder=holder, lineage_id="lineage-health", ttl_seconds=60,
+        session_id="session-health", lease_id="lease-health",
+    )
+    audit_calls = 0
+    real_audit = store.audit
+
+    def counting_audit():
+        nonlocal audit_calls
+        audit_calls += 1
+        return real_audit()
+
+    monkeypatch.setattr(store, "audit", counting_audit)
+    app = epics_app_for_store(store, tmp_path / "health-app", live_repo_root=tmp_path)
+    with TestClient(app) as client:
+        r1 = client.get("/api/epics/v1/health")
+        r2 = client.get("/api/epics/v1/health")
+        assert r1.status_code == 200 and r2.status_code == 200
+        assert r1.json()["ok"] is True and r2.json()["ok"] is True
+        assert audit_calls == 1
+
+        store.append_entry(epic, entry_type=EntryType.STATE, body="mutated", idempotency_key="health-mut-1")
+        r3 = client.get("/api/epics/v1/health")
+        assert r3.status_code == 200 and r3.json()["ok"] is True
+        assert audit_calls == 2

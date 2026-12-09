@@ -24,7 +24,7 @@ import os
 import re
 import sqlite3
 import stat
-from collections import Counter, defaultdict
+from collections import Counter, OrderedDict, defaultdict
 from collections.abc import Mapping
 from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
@@ -383,6 +383,23 @@ def _update_outcome_bucket(bucket: dict[str, Any], record: dict[str, Any]) -> No
         bucket["total_duration_s"] = round(bucket["total_duration_s"] + float(duration), 3)
 
 
+_LAST_USED_MODELS_CACHE_MAX = 16
+_LAST_USED_MODELS_CACHE: OrderedDict[
+    tuple[str, int, str],
+    tuple[tuple[tuple[str, int, int, int, int], ...], dict[str, str], dict[str, int]],
+] = OrderedDict()
+_LAST_USED_MODELS_CACHE_LOCK = Lock()
+_ADAPTER_ROSTER_CACHE_MAX = 8
+_ADAPTER_ROSTER_CACHE: OrderedDict[
+    str,
+    tuple[tuple[tuple[str, int, int], ...], tuple[tuple[str, str, Any, tuple[str, ...]], ...]],
+] = OrderedDict()
+_ADAPTER_ROSTER_CACHE_LOCK = Lock()
+_ORIG_USAGE_FILES = _usage_files
+_ORIG_ITER_USAGE_RECORDS = _iter_usage_records
+_ORIG_IMPORT_NAMED_MODULE = import_named_module
+
+
 def _last_used_agent_models(
     *, days: int = 7, ctx: MonitorContext | None = None, unreadable: dict[str, int] | None = None
 ) -> dict[str, str]:
@@ -392,8 +409,33 @@ def _last_used_agent_models(
     way ``lu_machinery.agent_runtime.usage.has_headroom`` exposes them; omitted means the
     counts are computed but not surfaced to the caller.
     """
+    files = _usage_files(days=days, ctx=ctx)
+    use_cache = _usage_files is _ORIG_USAGE_FILES and _iter_usage_records is _ORIG_ITER_USAGE_RECORDS
+    cache_key: tuple[str, int, str] | None = None
+    file_stamps: tuple[tuple[str, int, int, int, int], ...] | None = None
+    if use_cache:
+        stamps: list[tuple[str, int, int, int, int]] = []
+        try:
+            for path in files:
+                st = path.stat()
+                stamps.append((path.name, st.st_mtime_ns, st.st_size, st.st_dev, st.st_ino))
+        except OSError:
+            use_cache = False
+        else:
+            file_stamps = tuple(stamps)
+            cache_key = (os.fspath(_usage_dir(ctx)), int(days), datetime.now(UTC).date().isoformat())
+            with _LAST_USED_MODELS_CACHE_LOCK:
+                cached = _LAST_USED_MODELS_CACHE.get(cache_key)
+                if cached is not None and cached[0] == file_stamps:
+                    _LAST_USED_MODELS_CACHE.move_to_end(cache_key)
+                    if unreadable is not None:
+                        for k, v in cached[2].items():
+                            unreadable[k] = unreadable.get(k, 0) + v
+                    return dict(cached[1])
+
+    local_unreadable = {"files": 0, "lines": 0, "records": 0}
     latest_by_agent: dict[str, tuple[datetime, str]] = {}
-    for record in _iter_usage_records(_usage_files(days=days, ctx=ctx), unreadable):
+    for record in _iter_usage_records(files, local_unreadable):
         agent = record.get("agent")
         model = record.get("model")
         if not isinstance(agent, str) or not isinstance(model, str):
@@ -405,7 +447,17 @@ def _last_used_agent_models(
         current = latest_by_agent.get(agent)
         if current is None or ts >= current[0]:
             latest_by_agent[agent] = (ts, model_str)
-    return {agent: model for agent, (_, model) in latest_by_agent.items()}
+    result = {agent: model for agent, (_, model) in latest_by_agent.items()}
+    if unreadable is not None:
+        for k, v in local_unreadable.items():
+            unreadable[k] = unreadable.get(k, 0) + v
+    if use_cache and cache_key is not None and file_stamps is not None:
+        with _LAST_USED_MODELS_CACHE_LOCK:
+            _LAST_USED_MODELS_CACHE[cache_key] = (file_stamps, dict(result), dict(local_unreadable))
+            _LAST_USED_MODELS_CACHE.move_to_end(cache_key)
+            while len(_LAST_USED_MODELS_CACHE) > _LAST_USED_MODELS_CACHE_MAX:
+                _LAST_USED_MODELS_CACHE.popitem(last=False)
+    return result
 
 
 def _adapters_dir(ctx: MonitorContext) -> Path:
@@ -420,12 +472,30 @@ def _adapters_dir(ctx: MonitorContext) -> Path:
     return machinery_path("agent_runtime/adapters")
 
 
-def list_runtime_agents(ctx: MonitorContext, unreadable: dict[str, int] | None = None) -> list[dict[str, Any]]:
-    _refresh_agent_registry_if_changed()
-    last_used = _last_used_agent_models(ctx=ctx, unreadable=unreadable)
-    adapters_dir = _adapters_dir(ctx)
-    agents: list[dict[str, Any]] = []
-    for path in sorted(adapters_dir.glob("*.py")):
+def _discover_adapter_specs(adapters_dir: Path) -> tuple[tuple[str, str, Any, tuple[str, ...]], ...]:
+    """Inspect adapter modules once per directory file-stamp signature."""
+    py_files = sorted(adapters_dir.glob("*.py")) if adapters_dir.is_dir() else []
+    stamps: list[tuple[str, int, int]] = []
+    for path in py_files:
+        if path.stem in {"__init__", "acpx", "base"} or path.stem.startswith("_"):
+            continue
+        try:
+            st = path.stat()
+        except OSError:
+            continue
+        stamps.append((path.name, st.st_mtime_ns, st.st_size))
+    dir_key = os.fspath(adapters_dir)
+    stamp_key = tuple(stamps)
+    use_cache = import_named_module is _ORIG_IMPORT_NAMED_MODULE
+    if use_cache:
+        with _ADAPTER_ROSTER_CACHE_LOCK:
+            cached = _ADAPTER_ROSTER_CACHE.get(dir_key)
+            if cached is not None and cached[0] == stamp_key:
+                _ADAPTER_ROSTER_CACHE.move_to_end(dir_key)
+                return cached[1]
+
+    specs: list[tuple[str, str, Any, tuple[str, ...]]] = []
+    for path in py_files:
         # Skip non-agent helper modules.
         if path.stem in {"__init__", "acpx", "base"} or path.stem.startswith("_"):
             continue
@@ -464,18 +534,40 @@ def list_runtime_agents(ctx: MonitorContext, unreadable: dict[str, int] | None =
             # Usage history may still mention them; inventory must not.
             if agent_name in RETIRED_AGENT_ALIASES:
                 break
-            registry_default = _registry_models.get(agent_name, getattr(obj, "default_model", None))
-            last_model = last_used.get(agent_name)
-            headroom_model = last_model or registry_default
-            agents.append({
-                "name": agent_name,
-                "binary": binary,
-                "default_model": registry_default,
-                "last_used_model": last_model,
-                "headroom_model": headroom_model,
-                "supported_modes": sorted(str(mode) for mode in getattr(obj, "supported_modes", [])),
-            })
+            specs.append((
+                agent_name,
+                binary,
+                getattr(obj, "default_model", None),
+                tuple(sorted(str(mode) for mode in getattr(obj, "supported_modes", []))),
+            ))
             break
+    frozen = tuple(specs)
+    if use_cache:
+        with _ADAPTER_ROSTER_CACHE_LOCK:
+            _ADAPTER_ROSTER_CACHE[dir_key] = (stamp_key, frozen)
+            _ADAPTER_ROSTER_CACHE.move_to_end(dir_key)
+            while len(_ADAPTER_ROSTER_CACHE) > _ADAPTER_ROSTER_CACHE_MAX:
+                _ADAPTER_ROSTER_CACHE.popitem(last=False)
+    return frozen
+
+
+def list_runtime_agents(ctx: MonitorContext, unreadable: dict[str, int] | None = None) -> list[dict[str, Any]]:
+    _refresh_agent_registry_if_changed()
+    last_used = _last_used_agent_models(ctx=ctx, unreadable=unreadable)
+    adapters_dir = _adapters_dir(ctx)
+    agents: list[dict[str, Any]] = []
+    for agent_name, binary, class_default, supported_modes in _discover_adapter_specs(adapters_dir):
+        registry_default = _registry_models.get(agent_name, class_default)
+        last_model = last_used.get(agent_name)
+        headroom_model = last_model or registry_default
+        agents.append({
+            "name": agent_name,
+            "binary": binary,
+            "default_model": registry_default,
+            "last_used_model": last_model,
+            "headroom_model": headroom_model,
+            "supported_modes": list(supported_modes),
+        })
     return agents
 
 
@@ -1007,7 +1099,7 @@ def routing_decisions(ctx: MonitorContext | None = None) -> dict[str, Any]:
                 continue  # archived or removed since the listing: no longer a hot record
             if written < cutoff:
                 continue
-            record = read_cached_task_record(path, tasks_dir=tasks_dir, display_unknown_schema=True)
+            record = read_cached_task_record(path, tasks_dir=tasks_dir, display_unknown_schema=True, retain=False)
             if record is None:
                 continue  # a foreign file in the store, not a task record
             row = _routing_decision(record, now=now, repos=repos)

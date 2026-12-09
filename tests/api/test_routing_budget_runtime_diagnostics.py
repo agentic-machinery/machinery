@@ -593,3 +593,54 @@ def test_gemini_api_row_counts_literal_ufffd_and_refuses_invalid_bytes(monkeypat
     assert claude["runtime"]["total"] == 0
     assert claude["fleet_burn"]["windows"]["7d"]["counts"]["total"] == 1
     assert claude["fleet_burn"]["unreadable"]["total"] == 0
+
+
+def test_cached_fleet_burn_reuses_unchanged_usage_files_and_invalidates_on_append(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Defect class: repeated full-history api_usage JSONL reparsing on unchanged files, or missing invalidation on append."""
+    from lu_machinery.api import state_helpers, state_router
+
+    usage_dir = tmp_path / "api_usage"
+    usage_dir.mkdir()
+    now_dt = datetime.now(UTC)
+    usage_file = usage_dir / f"usage_codex-dispatch_{now_dt.strftime('%Y-%m-%d')}.jsonl"
+    row = json.dumps({
+        "ts": now_dt.isoformat().replace("+00:00", "Z"),
+        "agent": "codex",
+        "model": "gpt-6.2-sol",
+        "entrypoint": "dispatch",
+        "outcome": "ok",
+        "duration_s": 3600.0,
+    }) + "\n"
+    usage_file.write_text(row, encoding="utf-8")
+
+    state_router._FLEET_BURN_CACHE.clear()
+    clock = [1000.0]
+    monkeypatch.setattr(state_helpers, "_ttl_clock", lambda: clock[0])
+
+    calls = 0
+    real_iter = usage_mod._iter_usage_records
+
+    def spy_iter(file_path, unreadable):
+        nonlocal calls
+        calls += 1
+        return real_iter(file_path, unreadable)
+
+    monkeypatch.setattr(usage_mod, "_iter_usage_records", spy_iter)
+
+    first = state_router._cached_fleet_burn("codex", usage_dir)
+    assert first["windows"]["5h"]["counts"]["total"] == 1
+    assert calls == 1
+
+    clock[0] += 5.0
+    second = state_router._cached_fleet_burn("codex", usage_dir)
+    assert second["windows"]["5h"]["counts"]["total"] == 1
+    assert calls == 1
+
+    # Appending a new record changes file size/mtime and must invalidate immediately.
+    with usage_file.open("a", encoding="utf-8") as fh:
+        fh.write(row)
+    third = state_router._cached_fleet_burn("codex", usage_dir)
+    assert third["windows"]["5h"]["counts"]["total"] == 2
+    assert calls == 2

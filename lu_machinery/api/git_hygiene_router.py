@@ -427,7 +427,7 @@ def _task_run(path: Path, tasks_dir: Path, repos: dict[str, FleetRepo] | None = 
     is the telemetry visibility rule (:func:`emit.record_visibility`) against ``repos``, False without them.
     """
     try:
-        payload = read_cached_task_record(path, tasks_dir=tasks_dir)
+        payload = read_cached_task_record(path, tasks_dir=tasks_dir, retain=False)
     except (OSError, ValueError, RecursionError):
         return None
     if not isinstance(payload, dict):
@@ -1411,7 +1411,7 @@ def _recorded_task_reference(tasks_dir: Path, candidate: object, slugs: frozense
     if path is None:
         return None
     try:
-        record = read_cached_task_record(path, tasks_dir=tasks_dir)
+        record = read_cached_task_record(path, tasks_dir=tasks_dir, retain=False)
     except (OSError, ValueError, RecursionError):
         return None
     if not isinstance(record, dict) or record.get("task_id") != token:
