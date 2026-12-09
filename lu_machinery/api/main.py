@@ -20,6 +20,7 @@ import subprocess
 import threading
 import time
 import uuid
+from collections import OrderedDict
 from collections.abc import Awaitable, Callable, Iterator, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager, nullcontext, suppress
@@ -1464,12 +1465,86 @@ def _collect_session_hints_orient_data(ctx: MonitorContext | None = None) -> lis
 # ==================== SHARED ENDPOINTS ====================
 
 
+_ORIG_RUN_COMMAND = _run_command
+_HEALTH_GIT_SHA_CACHE_MAX = 16
+_HEALTH_GIT_SHA_CACHE: OrderedDict[str, tuple[tuple[object, ...], str | None]] = OrderedDict()
+_HEALTH_GIT_SHA_CACHE_LOCK = threading.Lock()
+
+
+def _stat_token(path: Path) -> tuple[int, int, int] | None:
+    try:
+        st = os.stat(path)
+    except OSError:
+        return None
+    return st.st_mtime_ns, st.st_size, st.st_ino
+
+
+def _git_head_stamp(repo_root: Path) -> tuple[object, ...] | None:
+    """Stat stamp for HEAD + its target ref + packed-refs; None when layout cannot be checked."""
+    dot_git = repo_root / ".git"
+    try:
+        if dot_git.is_dir():
+            git_dir = dot_git
+        elif dot_git.is_file():
+            raw_gitdir = dot_git.read_text(encoding="utf-8", errors="strict").strip()
+            if not raw_gitdir.startswith("gitdir:"):
+                return None
+            target = raw_gitdir[7:].strip()
+            git_dir = Path(target) if os.path.isabs(target) else (repo_root / target)
+        else:
+            return None
+        common_dir = git_dir
+        commondir_file = git_dir / "commondir"
+        if commondir_file.is_file():
+            rel_common = commondir_file.read_text(encoding="utf-8", errors="strict").strip()
+            if rel_common:
+                common_dir = Path(rel_common) if os.path.isabs(rel_common) else (git_dir / rel_common)
+        head_file = git_dir / "HEAD"
+        head_token = _stat_token(head_file)
+        if head_token is None:
+            return None
+        head_text = head_file.read_text(encoding="utf-8", errors="strict").strip()
+        ref_token: tuple[int, int, int] | None = None
+        packed_token: tuple[int, int, int] | None = None
+        if head_text.startswith("ref:"):
+            ref_name = head_text[4:].strip()
+            if not ref_name or ref_name.startswith("/") or ".." in Path(ref_name).parts:
+                return None
+            ref_token = _stat_token(git_dir / ref_name) or _stat_token(common_dir / ref_name)
+            packed_token = _stat_token(common_dir / "packed-refs")
+        return head_text, head_token, ref_token, packed_token
+    except (OSError, UnicodeError):
+        return None
+
+
+def _cached_checkout_sha(ctx: MonitorContext | None) -> str | None:
+    resolved_ctx = resolve_context(ctx)
+    repo_root = resolved_ctx.roots.live_repo_root
+    use_cache = _run_command is _ORIG_RUN_COMMAND
+    stamp = _git_head_stamp(repo_root) if use_cache else None
+    key = os.fspath(repo_root)
+    if use_cache and stamp is not None:
+        with _HEALTH_GIT_SHA_CACHE_LOCK:
+            cached = _HEALTH_GIT_SHA_CACHE.get(key)
+            if cached is not None and cached[0] == stamp:
+                _HEALTH_GIT_SHA_CACHE.move_to_end(key)
+                return cached[1]
+    head_proc = _run_command(["git", "--no-optional-locks", "rev-parse", "HEAD"], ctx=ctx)
+    checkout_sha = head_proc.stdout.strip() if head_proc.returncode == 0 else None
+    if use_cache and stamp is not None and checkout_sha is not None:
+        with _HEALTH_GIT_SHA_CACHE_LOCK:
+            _HEALTH_GIT_SHA_CACHE[key] = (stamp, checkout_sha)
+            _HEALTH_GIT_SHA_CACHE.move_to_end(key)
+            while len(_HEALTH_GIT_SHA_CACHE) > _HEALTH_GIT_SHA_CACHE_MAX:
+                _HEALTH_GIT_SHA_CACHE.popitem(last=False)
+    return checkout_sha
+
+
 def _health_instance_identity(ctx: MonitorContext | None = None) -> dict[str, str | None]:
     """Return loopback-safe opaque host id and serving vs checkout SHAs for /api/health."""
     resolved_ctx = resolve_context(ctx)
     host_label = resolve_launcher_host_id()
-    head_proc = _run_command(["git", "--no-optional-locks", "rev-parse", "HEAD"], ctx=ctx)
-    checkout_sha = head_proc.stdout.strip() if head_proc.returncode == 0 else None
+    checkout_sha = _cached_checkout_sha(ctx)
     project_root = resolved_ctx.roots.project_root.resolve()
     if is_release_root(project_root):
         serving_sha = project_root.name

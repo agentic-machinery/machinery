@@ -214,16 +214,12 @@ def test_a_switched_off_grok_route_is_neither_required_nor_canary_evidence(repo)
 
 def test_the_canary_plan_follows_the_grok_switch(runner_roots, monkeypatch, capsys, request):
     """Defect class (#2133, C-10094): the catalog's formal reviewer routes and the canary plan (which the release
-    cut's allowance preflight reads) disagree, and a run scores green on a route set that is not the reviewer set.
-
-    The Grok switch is off during the #2345 pause (#2356), so the plan has no grok route; switching Grok back on
-    without restoring that route refuses the run.
-    """
-    assert set(canary._RUN_MODELS) == set(canary.required_routes()) == {"agy", "claude", "codex"}
-    request.getfixturevalue("grok_review_on")
+    cut's allowance preflight reads) disagree, and a run scores green on a route set that is not the reviewer set."""
+    assert set(canary._RUN_MODELS) == set(canary.required_routes()) == {"agy", "claude", "codex", "grok"}
+    request.getfixturevalue("grok_review_off")
     monkeypatch.setenv("LEARN_UKRAINIAN_DISPATCH_TASK_ID", "worker-585")
     monkeypatch.setattr(canary, "_invoke", lambda *a, **kw: pytest.fail("a refused run executed a command"))
-    assert "grok" in canary.required_routes() and "grok" not in canary._RUN_MODELS
+    assert "grok" not in canary.required_routes() and "grok" in canary._RUN_MODELS
     assert canary.main(["run", "--head", "a" * 40, "--dry-run"]) == 2
     assert "required routes changed" in capsys.readouterr().err
 
@@ -398,9 +394,9 @@ def test_runner_dry_run_never_mounts_dispatches_or_writes(runner_roots, monkeypa
     candidate = runner_roots / ".lu-contract-canary-DRY-RUN/consumer/bin/python"
     assert f"{candidate} -I -B -m lu_machinery.review.contract_canary check" in output
     assert f"{sys.executable} -I -B -m lu_machinery.review.contract_canary check" not in output
-    assert output.count("systemd-run --user") == len(canary.required_routes()) == 3
-    # Grok formal review is paused (#2345, #2356), so the canary runs no grok route; Cursor never runs in it.
-    assert "--agent grok" not in output and "--agent cursor" not in output
+    assert output.count("systemd-run --user") == len(canary.required_routes()) == 4
+    # The xAI route runs through the native grok CLI (#2133, C-10094); Cursor never runs in the canary.
+    assert "--agent grok --model grok-4.7" in output and "--agent cursor" not in output
     assert list(runner_roots.iterdir()) == []
     assert canary.main(["run", "--head", "a" * 40]) == 2
     assert "outside a dispatched worker" in capsys.readouterr().err

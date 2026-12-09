@@ -139,7 +139,8 @@ ROUTE_CONTRACTS: tuple[RouteContract, ...] = (
         "Remote TTL-fenced epic registry, lease claim, heartbeat, handoff, release, and bounded digest projection.",
         "API-host SessionStreamStore seeded at process start from the release snapshot's "
         f"{_rel('config', 'issue_streams.yaml')}; no PID probe and no GitHub enrichment.",
-        "Registry identity is fresh at the last successful API restart; lease state and bounded digest are read per request.",
+        "Registry identity is fresh at the last successful API restart; lease state and bounded digest are read per request, "
+        "while the epic listing (5 s TTL) and /api/epics/v1/health store audit (60 s TTL) cache by exact SQLite DB+WAL generation.",
         ("remote orchestrators", "launchers", "Monitor"),
         "Complements local session-supervisor hooks; it is the remote authority for v1 epic leases and a snapshot projection for registry identity.",
         "high if callers treat lease: null as never claimed, or treat registry status as live parity rather than last-restart snapshot state",
@@ -383,7 +384,7 @@ ROUTE_CONTRACTS: tuple[RouteContract, ...] = (
         "http",
         "Delegated task list, active task count, and task result detail.",
         "batch_state/tasks/*.json, process liveness, and task result files.",
-        "Recent tasks uses one 30-second background snapshot with a 90-second bound and observation age in headers; a read that wakes it waits at most 0.5 s. /api/delegate/tasks serves the last matching page with its true age in X-Snapshot-Age-S, shares it across limits for the same status, and refreshes it after 2 s. The first read of a status waits for a history scan. Other reads use the task cache and live filesystem/process checks.",
+        "Recent tasks uses one 30-second background snapshot with a 90-second bound and observation age in headers; a read that wakes it waits at most 0.5 s. /api/delegate/tasks serves the last matching page with its true age in X-Snapshot-Age-S, shares it across limits for the same status, and refreshes it after 10 s. The first read of a status waits for a history scan. Other reads use the task cache and live filesystem/process checks.",
         ("fleet.html", "agents"),
         "Complements /api/orient.delegate.",
         "low",
@@ -642,7 +643,7 @@ ROUTE_CONTRACTS: tuple[RouteContract, ...] = (
         "http",
         "Loopback-only project journal: newest-first operator-facing decisions, merges, and operational events per project.",
         "Read-only subprocess seam to the driver-state CLI configured by LU_DRIVER_STATE_CLI (`journal list --json`); never imports control_plane_pg.",
-        "Read live per request with bounded timeout; no route cache (Cache-Control: no-store). Unavailable CLI, DB, or invalid CLI payload returns typed availability with entries [] and total null.",
+        "Bounded 15 s cache of available responses for bucketed offset-0 queries (keyed by CLI metadata stamp and filter tuple, Cache-Control: no-store, age in X-Snapshot-Age-S); arbitrary RFC3339 since, after_id, or non-zero offset reads live with bounded timeout. Unavailable CLI, DB, or invalid CLI payload is never cached and returns typed availability with entries [] and total null.",
         ("journal.html", "operators"),
         "Complements Fleet Comms deliveries and driver-state handoffs with an append-only plain-English project log.",
         "low; uses the shared local body-read guard (loopback listener and peer, exact Host/Origin, Sec-Fetch-Site in {same-origin, none}, no Forwarded/X-Forwarded-* headers), read-only, no-store",
@@ -677,8 +678,9 @@ ROUTE_CONTRACTS: tuple[RouteContract, ...] = (
         "oldest first, with lane, summary, since and blocked items.",
         "Read-only subprocess seam to the driver-state CLI configured by LU_DRIVER_STATE_CLI "
         "(`owner-wait list --json`); never imports control_plane_pg.",
-        "Read live per request with bounded timeout; no route cache (Cache-Control: no-store). Unavailable CLI, DB, "
-        "or invalid CLI payload returns typed availability with items [] and total null, never an empty feed.",
+        "Bounded 15 s cache of available responses (keyed by CLI metadata stamp with single-flight coalescing, "
+        "Cache-Control: no-store, age in X-Snapshot-Age-S). Unavailable CLI, DB, "
+        "or invalid CLI payload is never cached and returns typed availability with items [] and total null, never an empty feed.",
         ("machinery.js", "operators"),
         "First section on every Monitor page through the shared script; driver-state render shows the same items.",
         "low; uses the shared local body-read guard (403 is shown as not permitted), read-only, no-store. The "
@@ -786,7 +788,7 @@ ROUTE_CONTRACTS: tuple[RouteContract, ...] = (
         "http",
         "API process health, uptime, resilience counters, machinery_version (installed lu-machinery release, or null), and loopback instance identity (opaque host id, checkout_sha/git_sha alias, serving_sha, serving_mode).",
         "API process state, LIVE_REPO_ROOT git HEAD, PROJECT_ROOT release layout, and resilience middleware counters.",
-        "Generated per request; no route cache.",
+        "Generated per request with no response cache; checkout_sha caches git rev-parse HEAD by exact git HEAD/ref/packed-refs stat stamps.",
         ("health checks", "tests", "agents"),
         "Related to /api/orient.health.",
         "low",

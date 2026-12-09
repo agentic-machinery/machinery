@@ -1264,12 +1264,6 @@ def assert_frozen_surfaces(actual, *, surfaces):
             # #2356 (operator 2026-12-09): Neon reviews only Ukrainian until the Gemini pool reset
             # (2026-12-12T21:51Z); the restore removes this overlay with the catalog line.
             expected["review_candidates"]["gemini-4-neon-high"]["review_profiles"] = ["ukrainian"]
-            # #2356 (claude-cto 2026-12-09): Grok formal review is paused until #2345 is fixed and its contract
-            # canary passes; the restore removes this overlay with the catalog switch.
-            expected["review_scheduler"]["endpoints"]["grok"].update(
-                formal_review_eligible=False,
-                formal_review_exclusion_reason="native Grok formal review is paused until its setup failure is fixed (#2345)",
-            )
             # Savant's routes (read-only trials, public write drafts #898) leave the formal reviewer receipts intact.
             savant = value["models"].pop("subq-savant-1.4")
             assert hashlib.sha256(encode(savant)).hexdigest() == "0c013acfe25090931cd2207a48c531e8e82da1c9fde0d731a51d23101c939679"

@@ -78,3 +78,62 @@ def test_agents_endpoint_reports_last_used_and_headroom_model(tmp_path: Path, mo
     assert codex_json["default_model"] == CURRENT_SOL
     assert codex_json["last_used_model"] == "gpt-5.6-terra"
     assert codex_json["headroom_model"] == "gpt-5.6-terra"
+
+
+def test_runtime_agents_caches_usage_scan_and_invalidates_on_new_record(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """Defect class: repeated 7-day api_usage scan on unchanged files, or stale last_used_model after append."""
+    from lu_machinery.api import runtime_router
+    from lu_machinery.api.monitor_context import fixture_context
+
+    usage_dir = tmp_path / "batch_state" / "api_usage"
+    usage_dir.mkdir(parents=True)
+    ctx = fixture_context(tmp_path)
+    now = datetime.now(UTC)
+    today_file = usage_dir / f"usage_codex-delegate_{now.strftime('%Y-%m-%d')}.jsonl"
+    _write_usage_record(
+        today_file,
+        [
+            {
+                "ts": (now - timedelta(minutes=10)).isoformat().replace("+00:00", "Z"),
+                "agent": "codex",
+                "entrypoint": "delegate",
+                "model": "gpt-6.2-sol",
+                "outcome": "ok",
+                "duration_s": 5.0,
+            }
+        ],
+    )
+    runtime_router._LAST_USED_MODELS_CACHE.clear()
+    reads = 0
+    real_iter_file = runtime_router._iter_usage_file_records
+
+    def spy_iter_file(path, sink):
+        nonlocal reads
+        reads += 1
+        return real_iter_file(path, sink)
+
+    monkeypatch.setattr(runtime_router, "_iter_usage_file_records", spy_iter_file)
+
+    assert runtime_router._last_used_agent_models(ctx=ctx)["codex"] == "gpt-6.2-sol"
+    assert reads == 1
+    assert runtime_router._last_used_agent_models(ctx=ctx)["codex"] == "gpt-6.2-sol"
+    assert reads == 1
+
+    with today_file.open("a", encoding="utf-8") as fh:
+        fh.write(
+            json.dumps(
+                {
+                    "ts": (now - timedelta(minutes=1)).isoformat().replace("+00:00", "Z"),
+                    "agent": "codex",
+                    "entrypoint": "delegate",
+                    "model": "gpt-6-luna",
+                    "outcome": "ok",
+                    "duration_s": 3.0,
+                }
+            )
+            + "\n"
+        )
+    assert runtime_router._last_used_agent_models(ctx=ctx)["codex"] == "gpt-6-luna"
+    assert reads == 2

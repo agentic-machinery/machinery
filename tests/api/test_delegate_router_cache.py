@@ -361,3 +361,45 @@ def test_db_skipping_scan_does_not_suppress_persistence_or_vanished_row_deletion
         assert db.execute("SELECT task_id, status FROM task_cache ORDER BY task_id").fetchall() == [
             ("added", "done"),
         ]
+
+
+def test_directory_only_scan_computes_generation_in_one_pass_without_copying_persisted_cache(tmp_path, monkeypatch):
+    """Defect class: duplicate task-store scan and full cache duplication on directory-only task_generation reads."""
+    monkeypatch.setattr(delegate_router, "_TASK_STATE_CACHE", {})
+    monkeypatch.setattr(delegate_router, "_DIRECTORY_TASK_STATE_CACHE", {})
+    monkeypatch.setattr(delegate_router, "_LAST_TASKS_DIR_STR", "")
+    ctx = fixture_context(tmp_path)
+    tasks_dir = ctx.roots.batch_state_dir / "tasks"
+    tasks_dir.mkdir(parents=True)
+    done_path = tasks_dir / "settled.json"
+    live_path = tasks_dir / "live.json"
+    done_path.write_text(json.dumps({"schema_version": 2, "task_id": "settled", "agent": "codex", "status": "done"}))
+    live_path.write_text(json.dumps({"schema_version": 2, "task_id": "live", "agent": "codex", "status": "spawning"}))
+    # Populate persisted cache first.
+    assert delegate_router.list_delegate_tasks(ctx=ctx)["total"] == 2
+
+    scan_calls = 0
+    real_iter = delegate_router.iter_task_record_stats
+
+    def counting_iter(*args, **kwargs):
+        nonlocal scan_calls
+        scan_calls += 1
+        return real_iter(*args, **kwargs)
+
+    monkeypatch.setattr(delegate_router, "iter_task_record_stats", counting_iter)
+    generation: list[str] = []
+    counts = state_router._in_flight_by_agent(tasks_dir, task_generation=generation, ctx=ctx)
+    assert counts is not None and counts["codex"] == 1
+    assert scan_calls == 1
+    assert generation == [state_router._tasks_content_token(tasks_dir)]
+    # Directory overlay must stay sparse instead of duplicating every persisted entry.
+    assert delegate_router._DIRECTORY_TASK_STATE_CACHE.get(str(tasks_dir)) == {}
+
+    # In-place rewrite invalidates and updates the sparse overlay without mutating _TASK_STATE_CACHE.
+    live_path.write_text(json.dumps({"schema_version": 2, "task_id": "live", "agent": "codex", "status": "done"}))
+    gen2: list[str] = []
+    counts2 = state_router._in_flight_by_agent(tasks_dir, task_generation=gen2, ctx=ctx)
+    assert counts2 is not None and counts2["codex"] == 0
+    assert gen2 != generation
+    assert gen2 == [state_router._tasks_content_token(tasks_dir)]
+    assert set(delegate_router._DIRECTORY_TASK_STATE_CACHE.get(str(tasks_dir), {})) == {str(live_path)}

@@ -398,9 +398,9 @@ _RUN_MODELS = {
     "codex": ("gpt-6.2-sol", "--codex-account", "sub"),
     "claude": ("claude-sonnet-5-5", "--claude-account", "b"),
     "agy": ("gemini-4-neon-high",),
-    # Joined with review_scheduler.endpoints.grok.formal_review_eligible, which is off during the #2345 pause
-    # (#2356); restore "grok": ("grok-4.7",) with the switch. The release cut's allowance preflight reads this
-    # literal as the routes the canary runs.
+    # Joined with review_scheduler.endpoints.grok.formal_review_eligible (C-10094, #2315). The release cut's
+    # allowance preflight reads this literal as the routes the canary runs.
+    "grok": ("grok-4.7",),
 }
 _CODEX_UNIT_UNSET = ("CODEX_HOME", "OPENAI_API_KEY", "CODEX_API_KEY", "CODEX_ACCESS_TOKEN")
 
