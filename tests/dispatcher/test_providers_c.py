@@ -1314,3 +1314,28 @@ def test_grok_read_only_review_invocation_refused_at_setup(tmp_path, monkeypatch
         ("provider_setup_refused: grok_cli_build_unknown (CliBuildError)", "binary"),
         ("provider_setup_refused: grok_formal_review_off (ValueError)", "switch"),
     ]
+
+
+def test_grok_review_reply_keeps_narration_before_a_tool_call_and_fails_the_receipt_gate():
+    """Defect class (#2345): a Grok read-only review that says what it will read, calls a tool, then answers with the
+    findings object is refused by the receipt gate, because its reply joins every assistant message instead of only
+    the final turn. The recorded stream's framing carries a canonical receipt as its final message."""
+    from lu_machinery.dispatcher import worker
+    from lu_machinery.dispatcher.providers import grok
+
+    receipt = json.dumps({"schema_version": "code-review-findings.v1", "findings": [], "overall": {
+        "correctness": "correct", "explanation": "No defect verified.", "confidence": 0.8, "review_complete": True}})
+    events = [json.loads(line) for line in (GROK_FIXTURES / "streaming-messages-multi.jsonl").read_text(
+        encoding="utf-8").splitlines()]
+    assert [event["type"] for event in events] == ["system", "assistant", "user", "assistant", "result"]
+    assert events[1]["message"]["content"][1] == {"type": "text", "text": "I'll read `note.txt` first."}
+    events[3]["message"]["content"] = [{"type": "text", "text": receipt}]
+    events[4]["result"] = receipt
+    review = {"schema_version": 2, "require_review_verdict": True, "review_profile": "code"}
+
+    parsed = grok.parse("".join(json.dumps(event) + "\n" for event in events), "", 0, None)
+    assert (parsed.error, parsed.text, worker._receipt_failure(review, parsed.text)) == (None, receipt, None)
+    # A tool result the model never answered leaves no reply: narration is never promoted to one.
+    unanswered = grok.parse("".join(json.dumps(event) + "\n" for event in (*events[:3], {**events[4], "result": ""})),
+                            "", 0, None)
+    assert (unanswered.text, unanswered.error) == (None, "grok: missing final text")
