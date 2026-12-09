@@ -124,10 +124,13 @@ than dropping out. The cadence does not schedule sampling.
 
 These conditions hold the cap without changing it: a missing or non-finite
 measurement, a sample that took longer than the cadence to collect, a clock that
-moved backwards since the last sample, live workers below the cap, and values
-between the two bands. A floor or ceiling change clamps the cap at the next read
-(`bounds_changed`), and pressure halves it whatever the live worker count. These
-are cap adjustments only. Existing memory, disk, meter and other admission
+moved backwards since the last sample, a headroom sample while live workers are
+below the cap, and values between the two bands. A floor or ceiling change
+clamps the cap at the next read (`bounds_changed`), and pressure halves it
+whatever the live worker count. A clock that moves backwards before the last
+change restarts the two-cadence spacing from that sample. State saved before
+the spacing stamp existed takes it from its recorded last change. These are cap
+adjustments only. Existing memory, disk, meter and other admission
 protections still decide whether a dispatch can start. Active workers finish
 normally if their count exceeds the new cap.
 

@@ -3500,6 +3500,12 @@ def _read_write_scaler_state(path: Path) -> dict[str, Any]:
     if not isinstance(state, dict) or type(state.get("limit")) is not int or state["limit"] < 1:
         raise ValueError("invalid write scaler limit")
     sampled_at = _finite_time(state, "sampled_at")
+    last_change = state.get("last_change")
+    legacy_change = _finite_time(last_change, "sampled_at") if isinstance(last_change, dict) else None
+    if "changed_at" not in state and legacy_change is not None and sampled_at is not None:
+        # State written before changed_at existed spaces the next rise from its stored last change,
+        # no later than its last sample (an earlier writer kept that change across a backward clock).
+        state["changed_at"] = min(legacy_change, sampled_at)
     for key in ("changed_at", "decreased_at"):
         stamp = _finite_time(state, key)
         if stamp is not None and (sampled_at is None or stamp > sampled_at):
@@ -3585,9 +3591,13 @@ def _effective_write_limit(
         condition = "signal_stale"
     elif condition == "headroom" and decision.live_write_workers < limit:
         condition = "capacity_available"
+    # A backward clock drops the decrease spacing (halving sooner is the safe direction)
+    # and restarts the rise spacing from this sample instead of dropping it.
     ordered = last_sample is not None and last_sample <= sampled_at
     decreased_at = state.get("decreased_at") if ordered else None
-    changed_at = state.get("changed_at") if ordered else None
+    changed_at = state.get("changed_at")
+    if changed_at is not None:
+        changed_at = min(changed_at, sampled_at)
     reason = condition
     if limit != previous:
         reason = "bounds_changed"

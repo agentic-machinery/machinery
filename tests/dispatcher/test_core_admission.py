@@ -562,6 +562,9 @@ def test_write_limit_cannot_rise_without_sustained_headroom(write_scaler):
         for path in write_scaler.journal.glob("*.jsonl")
         for line in path.read_text().splitlines()
     )
+    legacy = json.loads(write_scaler.state.read_text())
+    del legacy["changed_at"]  # A record written before changed_at existed still spaces the next rise.
+    write_scaler.state.write_text(json.dumps(legacy))
     write_scaler.occupy(2)
     assert [at(t)["max_live_write_workers"] for t in (61, 119, 120)] == [2, 2, 3]
     write_scaler.occupy(1)
@@ -657,6 +660,8 @@ def test_write_limit_cannot_rise_with_missing_or_stale_signals(write_scaler, mon
     assert decision["max_live_write_workers"] == 2
     expected = {"slow_sample": "signal_stale", "clock_regressed": "signal_stale"}.get(missing, "signal_missing")
     assert decision["write_scaler"]["reason"] == expected
+    if missing == "clock_regressed":  # The rise spacing survives a regressed sample instead of being dropped.
+        assert at(31)["max_live_write_workers"] == 2
 
 
 @pytest.mark.parametrize("source", ["deployment", "process"])
