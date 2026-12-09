@@ -47,7 +47,7 @@ subscription_pools:
     window_hours: 168
   # The two AGY (Gemini) accounts (lu_machinery/agent_runtime/agy_accounts.py). Both entries apply only
   # while the private agy_accounts.json exists; with one AGY account its pool keeps its meter reset and
-  # no route, exactly as before. Account b runs Gemini work only.
+  # no route, exactly as before. Account b runs read-only Gemini work only.
   "agy:gemini":
     route: {agent: agy, account: a}
     reset_model: rolling

@@ -829,7 +829,9 @@ def _dispatch(args) -> int:
         args.claude_account = account_fields.get("claude_account", args.claude_account)
         budget = admission.claude_budget(args.claude_account, args.max_budget_usd)
         account_fields.update(admission.codex_account(agent, args.codex_account))
-        account_fields.update(admission.agy_account(agent, args.agy_account, mode=args.mode, model=args.model))
+        account_fields.update(admission.agy_account(
+            agent, args.agy_account, mode="orchestrator" if orchestrator_requested else args.mode, model=args.model,
+            review=admission.review_typed(vars(args)) or bool(args.risk)))
         if account_choice is not None:
             if account_choice["source"] == "pace" and agent == "claude":
                 account_fields["claude_account_source"] = "pace"

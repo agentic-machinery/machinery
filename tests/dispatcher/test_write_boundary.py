@@ -1597,41 +1597,28 @@ def test_the_boundary_starts_only_the_native_grok_build_and_records_its_requeste
     assert build["stable"] is False
 
 
-@pytest.mark.parametrize("ambient", [False, True])
-def test_agy_account_b_runs_on_its_own_login_in_the_workers_home(primary, monkeypatch, tmp_path, ambient):
-    """Defect class (#2383): an AGY account-b run starts on account a's login, its token refresh lands in a's
-    login, b's own home is in the worker's view, or an ambient Gemini key silently runs it on another account."""
-    from lu_machinery.agent_runtime.agy_accounts import AMBIENT_AUTH_ENV, LOGIN_PARTS
+@pytest.mark.parametrize("inside_home", [True, False])
+def test_a_bound_agy_accounts_login_is_never_in_a_workers_view(primary, monkeypatch, tmp_path, inside_home):
+    """Defect class (#2383): a native worker in this boundary can read AGY account b's login (the second Gemini
+    subscription), because its binding lies outside the view's masks and the canary only checks masked paths."""
+    from lu_machinery.agent_runtime.agy_accounts import LOGIN_PARTS
 
     home = Path(os.environ["HOME"])
-    login_a, b_home = home.joinpath(*LOGIN_PARTS), home / "agy-b"
+    b_home = home / "agy-b" if inside_home else tmp_path / "agy-b"  # the fixture keeps tmp_path in view
     login_b = b_home.joinpath(*LOGIN_PARTS)
-    for login, content in ((login_a, "fixture-login-a"), (login_b, "fixture-login-b")):
-        login.parent.mkdir(parents=True)
-        login.write_text(content)
-        login.chmod(0o600)
-    b_home.chmod(0o700)
+    login_b.parent.mkdir(parents=True)
+    login_b.write_text("fixture-login-b")
     binding = tmp_path / "agy_accounts.json"
     binding.write_text(json.dumps({"schema_version": 1, "accounts": {"b": {"agy_home": str(b_home)}}}))
-    binding.chmod(0o600)
     monkeypatch.setenv("LU_AGY_ACCOUNTS_FILE", str(binding))
-    for name in AMBIENT_AUTH_ENV:
-        monkeypatch.delenv(name, raising=False)
-    if ambient:
-        monkeypatch.setenv("GEMINI_API_KEY", "fixture-key")
-    target = '"$HOME"/' + "/".join(LOGIN_PARTS)
-    code, receipt = _run(primary, f'test "$(cat {target})" = fixture-login-b && printf refreshed > {target}',
-                         "--agy-account", "b")
-    if ambient:
-        assert code == write_boundary.REFUSED and "agy_account_ambient_conflict" in receipt["reason"], receipt
-        assert login_b.read_text() == "fixture-login-b"
-    else:
+    code, receipt = _run(primary, f"! test -e {login_b}")
+    probe = {"op": "stat", "path": str(login_b), "expect_any": ["ENOENT"]}
+    if inside_home:
         assert code == 0 and receipt["status"] == "ran" and receipt["canary"]["passed"], receipt
-        assert login_b.read_text() == "refreshed"  # the refresh is b's own
-        # b's home is out of view: the canary proved its login path absent inside, where the bind is present.
-        probes = {(probe["op"], probe["path"]): probe["outcome"] for probe in receipt["canary"]["probes"]}
-        assert probes[("stat", str(login_b))] == "ENOENT" and probes[("stat", str(login_a.resolve()))] == "OK"
-    assert login_a.read_text() == "fixture-login-a"
+        assert {**probe, "outcome": "ENOENT"} in receipt["canary"]["probes"]
+    else:  # a binding the masks miss refuses the run; it never starts with that login readable
+        assert code == write_boundary.REFUSED and receipt["status"] != "ran", receipt
+        assert f"stat {login_b} gave OK" in receipt["reason"]
 
 
 def test_the_grok_login_is_projected_as_a_login_directory(tmp_path):

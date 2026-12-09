@@ -9,11 +9,11 @@ account ``b`` is bound by the private ``agy_accounts.json``:
 ``LU_AGY_ACCOUNTS_FILE`` overrides the XDG learn-ukrainian config location (empty means none).
 
 While that file does not exist the fleet has one AGY account and nothing reads or records a label:
-:func:`agy_accounts_configured` is the single switch every reader consults. Account b runs Gemini
-models only, in the dispatcher's two AGY boundaries, which keep the worker's own ``HOME`` (its Git
-identity, gh relay and tool configuration) and change only which login AGY finds there: the read-only
-sandbox copies b's login into its private home, and the write boundary binds b's checked login file
-over the default login path. Its own quota pool is :data:`AGY_ACCOUNT_POOLS`.
+:func:`agy_accounts_configured` is the single switch every reader consults. Account b runs read-only
+Gemini dispatches only: the dispatcher's read-only AGY sandbox gives AGY a private home and copies b's
+login into it instead of a's. A native AGY write runs outside any boundary on the user's own home, so
+it cannot use b (a named next step on #2383). b's home lies inside ``HOME``, so every boundary that
+hides ``HOME`` hides b's login as it hides a's. Its own quota pool is :data:`AGY_ACCOUNT_POOLS`.
 """
 
 from __future__ import annotations
@@ -119,7 +119,8 @@ def agy_account_home(label: object, environ: Mapping[str, str] | None = None) ->
     """The home whose login ``label`` runs on; refuses, never substitutes.
 
     ``a`` is ``$HOME``. ``b`` is its binding: a real directory of this user, closed to group and
-    others, neither ``$HOME`` itself nor shared with another label. Runs no subprocess.
+    others, strictly inside ``$HOME`` (so a boundary that hides ``HOME`` hides its login too) and not
+    ``$HOME`` itself. Runs no subprocess.
     """
     env = os.environ if environ is None else environ
     label = resolve_agy_account_label(label)
@@ -134,8 +135,11 @@ def agy_account_home(label: object, environ: Mapping[str, str] | None = None) ->
         if (not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid()
                 or stat.S_IMODE(info.st_mode) & 0o077):
             raise AgyAccountRefused("agy_account_home_not_private")
-        if os.path.realpath(directory) == os.path.realpath(default_agy_home(env)):
+        resolved, home = Path(os.path.realpath(directory)), Path(os.path.realpath(default_agy_home(env)))
+        if resolved == home:
             raise AgyAccountRefused("agy_account_binding_is_default")
+        if not resolved.is_relative_to(home):
+            raise AgyAccountRefused("agy_account_home_outside_home")
     except OSError:
         raise AgyAccountRefused("agy_account_home_unavailable") from None
     return directory
@@ -184,16 +188,15 @@ def require_agy_account_login(label: object, environ: Mapping[str, str] | None =
 
 
 def bound_login_files(environ: Mapping[str, str] | None = None) -> list[Path]:
-    """Where each bound label's login lives (not opened): paths a boundary proves hidden from its worker."""
+    """Where each bound label's login lives, as bound (neither opened nor validated): paths a boundary's canary
+    proves absent from its worker's view, also when the binding itself would be refused."""
     if not agy_accounts_configured(environ):
         return []
-    files = []
-    for label in AGY_BOUND_ACCOUNTS:
-        try:
-            files.append(agy_account_home(label, environ).joinpath(*LOGIN_PARTS))
-        except AgyAccountRefused:
-            continue
-    return files
+    try:
+        bindings = _load_bindings(environ)
+    except AgyAccountRefused:  # no readable path to check; the binding refuses every b dispatch
+        return []
+    return [bindings[label].joinpath(*LOGIN_PARTS) for label in AGY_BOUND_ACCOUNTS if label in bindings]
 
 
 def read_agy_account_login(label: object, environ: Mapping[str, str] | None = None) -> bytes:

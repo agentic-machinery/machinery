@@ -510,12 +510,7 @@ def launcher(spec, invocation, task_file: Path, draft_fd: int | None = None, *,
         # Every native read-only route (Claude, Codex, Cursor, OpenCode) gets its own task artifacts and final
         # Fleet delivery. Savant has no host broker, which the grant needs.
         argv.append("--task-artifacts")
-    agy_label = getattr(spec, "agy_account", None) if spec.agent == "agy" else None
-    if agy_label not in (None, "a"):
-        # A bound AGY account's login replaces the user's at the default login path (``--agy-account``): the
-        # user's own login is not in this run's view, and HOME stays the worker's.
-        argv += ["--agy-account", agy_label]
-    elif not savant:
+    if not savant:
         for path in credential_files(spec.agent, invocation.env):
             argv += ["--credential", str(path)]
     if spec.agent == "claude":
@@ -912,8 +907,6 @@ def _home_lower(lower: Path, home: Path, argv: list[str]) -> None:
     for index, arg in enumerate(argv):
         if arg in ("--bind", "--ro-bind"):
             target, directory = Path(argv[index + 2]), Path(argv[index + 1]).is_dir()
-        elif arg == "--bind-fd":  # only a bound AGY account's login file (``--agy-account``)
-            target, directory = Path(argv[index + 2]), False
         elif arg in ("--tmpfs", "--dir"):
             target, directory = Path(argv[index + 1]), True
         else:
@@ -1901,24 +1894,6 @@ class _Boundary:
                 _write_private(copy / _LOGIN_FILE, original, 0o600)
                 logins[resolved] = (copy, original)
             credentials.append(resolved)
-        agy_login: tuple[int, Path] | None = None  # a bound AGY account's checked login, bound by descriptor
-        if self.args.agy_account is not None:
-            from lu_machinery.agent_runtime.agy_accounts import (
-                AMBIENT_AUTH_ENV,
-                LOGIN_PARTS,
-                AgyAccountRefused,
-                open_agy_account_login,
-            )
-
-            if any(self.args.provider_env.get(name) for name in AMBIENT_AUTH_ENV):
-                # An ambient AGY credential would run on another account while this run records this one.
-                raise Refused(f"agy_account_ambient_conflict: account {self.args.agy_account}")
-            try:
-                descriptor = open_agy_account_login(self.args.agy_account, self.args.provider_env)
-            except AgyAccountRefused as exc:
-                raise Refused(f"the AGY login of account {self.args.agy_account} is unavailable ({exc.code})") from None
-            agy_login = (descriptor, home.joinpath(*LOGIN_PARTS))
-            credentials.append(agy_login[1])
 
         if _under(_interpreter_root(), _MASKED_ROOTS):
             # Those roots stay writable inside, so a worker could move the installation's parent aside and plant
@@ -2078,11 +2053,6 @@ class _Boundary:
             argv += ["--ro-bind", str(self.worktree), str(self.worktree),
                      "--ro-bind", str(dot_git), str(dot_git)]
         for path in credentials:
-            if agy_login is not None and path == agy_login[1]:
-                # The descriptor checked when opened (owner, mode, a regular file reached without a link) is the
-                # file bound; writable, so a token refresh lands in that account's own login.
-                argv += ["--bind-fd", str(agy_login[0]), str(path)]
-                continue
             # DeepSeek and OpenRouter use static keys. Shell access needs no writable shared login.
             source = logins[path][0] if path in logins else path
             argv += ["--ro-bind" if opencode else "--bind", str(source), str(path)]
@@ -2213,8 +2183,7 @@ class _Boundary:
         try:
             # The argv is the fixed bubblewrap binary and launcher-validated paths; env is the dispatcher's
             # provider environment, passed on deliberately (the provider runs inside with it).
-            fds = (report_write, go_read, *(() if status_write is None else (status_write,)),
-                   *(() if agy_login is None else (agy_login[0],)))
+            fds = (report_write, go_read, *(() if status_write is None else (status_write,)))
             process = subprocess.Popen(argv, env=env, cwd=self.worktree, pass_fds=fds)  # nosemgrep: python.lang.security.audit.dangerous-subprocess-use-audit, python.lang.security.audit.dangerous-subprocess-use-tainted-env-args
             self.process = process
         finally:
@@ -2222,8 +2191,6 @@ class _Boundary:
             os.close(go_read)
             if status_write is not None:
                 os.close(status_write)
-            if agy_login is not None:
-                os.close(agy_login[0])
         init = None
         try:
             outcomes = self._report(report_read)
@@ -2612,10 +2579,13 @@ class _Boundary:
         for agent in ("claude", "codex", "agy", "opencode"):
             with contextlib.suppress(Exception):
                 others += credential_files(agent, dict(os.environ))
-        with contextlib.suppress(Exception):
-            from lu_machinery.agent_runtime.agy_accounts import bound_login_files
+        from lu_machinery.agent_runtime.agy_accounts import bound_login_files
 
-            others += bound_login_files(dict(os.environ))  # a bound AGY account's own login stays out of view
+        # A bound AGY account's login is proved absent whatever the view's masks say: a binding the masks miss
+        # fails the canary instead of leaving that subscription's login readable to this worker.
+        for path in bound_login_files(dict(os.environ)):
+            probes.append({"op": "stat", "path": str(path), "expect_any": ["ENOENT"]})
+            seen.add(path)
         for path in others:
             for name in (path, Path(os.path.realpath(path))):
                 if name not in credentials:
@@ -3004,9 +2974,6 @@ def main(argv: list[str]) -> int:
     parser.add_argument("--credential", action="append", help="A provider credential file, or login directory, a refresh rewrites")
     parser.add_argument("--claude-login", help="The selected Claude login directory; its guard-bound state is "
                         "projected as private copies")
-    parser.add_argument("--agy-account", choices=("b",),
-                        help="Bind this bound AGY account's checked login (agy_accounts.json) over the default AGY "
-                             "login path, writable for a refresh (default: the user's own login via --credential)")
     parser.add_argument("--codex-auth", help="The selected Codex account's auth.json, linked into a task-local "
                         "CODEX_HOME that holds only the Sources server")
     parser.add_argument("--sources-mcp", choices=_SOURCES_MCP_ROUTES,
