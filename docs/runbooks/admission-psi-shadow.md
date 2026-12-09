@@ -12,7 +12,8 @@ Equality remains in the hysteresis band. The previous decision persists within t
 The first decision is unknown unless a stop threshold is exceeded or recovery is observed.
 Missing or malformed CPU PSI resets the candidate to unknown.
 A sample gap above 60 seconds or a backward clock resets continuity to unknown.
-These values are calibration candidates, not enforcement thresholds.
+The shadow decision is diagnostic. The opt-in write-worker scaler uses the
+same numeric bands to adjust the cap.
 
 Memory and I/O `some` and `full` are diagnostic measurements.
 System CPU `full` is excluded because the [kernel PSI interface](https://docs.kernel.org/accounting/psi.html) leaves it undefined.
@@ -27,8 +28,10 @@ A non-waiting lock serializes observations across dispatch processes.
 Contention, write failures, and limits produce explicit unknown persistence diagnostics.
 The observer does not prune journals or start a background sampler.
 
-Each write-capable `precheck` and `evaluate` samples the current load decision,
+The write-capable `precheck` and `evaluate` sample the current load decision,
 candidate PSI decision, PSI windows, phase, and current admission-check decision.
+With scaling enabled, local write workers go directly to the full admission
+check for these measurements.
 An early pass has no admission decision, because the remaining protections have not run.
 Force overrides occur later and their outcome is explicitly unknown to this observer.
 Read-only dispatches remain exempt.
@@ -76,7 +79,72 @@ for a dispatch-only comparison, and retain that limitation when reading older da
 
 The Infra driver owns the live one-day comparison and subsequent calibration judgment.
 Injected calendar-day tests verify the reporter but do not replace that measured trace.
-An enforcement change requires a separate approved delivery.
+## Scale the local write-worker limit
+
+Set all three values in `dispatch-admission.env` or in the dispatch environment
+to enable the scaler.
+
+| Setting | Meaning |
+| --- | --- |
+| `DISPATCH_WRITE_SCALER_FLOOR` | Positive initial and minimum write-worker cap |
+| `DISPATCH_WRITE_SCALER_CEILING` | Maximum write-worker cap, at least the floor |
+| `DISPATCH_WRITE_SCALER_CADENCE_S` | Observation cadence in whole seconds, from 1 through 3600 |
+
+An explicit `DISPATCH_MAX_LIVE_WRITE_WORKERS` in either source selects the fixed
+cap, including `0`. Remove that setting from both sources to enable scaling.
+Leaving all three scaler settings unset selects the existing fixed default.
+
+Real local write dispatches gather a sample in the full admission check under
+the host admission lock. This includes requests refused at the cap and requests
+refused under host pressure. The slot reservation reads the current cap again
+under the same lock. Placed workers and orchestrator turns keep their existing
+capacity checks. Release pauses and release holds suspend scaler updates.
+
+The scaler halves the cap on pressure, down to the floor, up to once per cadence.
+Pressure means load exceeds 85% of its hard admission threshold, available
+memory falls below its floor, shared pool room falls below the largest
+write-worker reserve, disk reaches its refuse watermark, or CPU PSI crosses
+a stop threshold above.
+
+The cap rises by one after two cadence intervals of observed headroom while the
+live worker count reaches the cap, up to the ceiling. Headroom requires load at
+or below 70% of its hard admission threshold,
+available memory at least one reserve above its floor, shared pool room for two
+reserves, disk below its alert watermark, and CPU PSI below both recovery
+thresholds above. Samples more than one cadence apart start a fresh recovery
+window. A missing measurement, a sample that took longer than the cadence to
+collect, or values between the two bands holds the cap and clears recovery
+progress. The cadence limits observation gaps and changes during dispatch
+activity. It does not schedule sampling. These are cap adjustments only.
+Existing memory, disk, meter and other admission protections still decide whether
+a dispatch can start. Active workers finish normally if their count exceeds the
+new cap.
+
+The recovery window and separate thresholds follow the stabilization and tolerance
+mechanisms in [Kubernetes Horizontal Pod Autoscaling](https://kubernetes.io/docs/reference/kubernetes-api/autoscaling/horizontal-pod-autoscaler-v2/).
+The one-slot increase and halving use the control rule described for congestion
+in [RFC 5681](https://www.rfc-editor.org/rfc/rfc5681.html).
+Requiring occupied slots before increasing the cap adapts the experimental TCP
+guidance on growth when the sender uses the current window. [RFC 7661, §4.4](https://www.rfc-editor.org/rfc/rfc7661.html#section-4.4)
+
+For rollout, watch the Routing view for cap refusals. In the admission journal,
+inspect `write_scaler` changes for the previous limit, new limit, reason, bounds
+and measured inputs.
+
+```bash
+jq -c 'select(.write_scaler.changed == true) | .write_scaler' \
+  batch_state/admission-shadow/YYYY-MM-DD.jsonl
+```
+
+The task store's `dispatch-admission-write-scaler.state` records the current
+limit and the inputs for the last change. Admission receipts carry the live
+count and the effective `max_live_write_workers`. A dry run reads the cap
+without advancing it.
+If the state is unreadable, admission uses the floor and reports
+`state_unreadable` until the state is readable again. If a state update cannot
+be saved, the current cap holds and admission reports `state_unwritable`.
+If the journal reports missing samples, account for them when evaluating the
+day's decisions. The deployment owner verifies the one-day trace for #2355.
 
 ## Calibrated `lu.slice` worker memory reserves (#2121, #2219)
 

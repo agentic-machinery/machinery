@@ -215,6 +215,10 @@ DEFAULT_LOCK_TIMEOUT_S = 60.0
 PROC_ROOT = Path("/proc")
 
 ENV_MAX_LIVE_WRITE_WORKERS = "DISPATCH_MAX_LIVE_WRITE_WORKERS"
+ENV_WRITE_SCALER_FLOOR = "DISPATCH_WRITE_SCALER_FLOOR"
+ENV_WRITE_SCALER_CEILING = "DISPATCH_WRITE_SCALER_CEILING"
+ENV_WRITE_SCALER_CADENCE_S = "DISPATCH_WRITE_SCALER_CADENCE_S"
+WRITE_SCALER_STATE_NAME = "dispatch-admission-write-scaler.state"
 ENV_MAX_LIVE_ORCHESTRATORS = "DISPATCH_MAX_LIVE_ORCHESTRATORS"
 ENV_MAX_CHILDREN_PER_TURN = "DISPATCH_MAX_CHILDREN_PER_TURN"
 ENV_MAX_LIVE_WRITE_WORKERS_PER_METER = "DISPATCH_MAX_LIVE_WRITE_WORKERS_PER_METER"
@@ -292,6 +296,9 @@ ENV_ADMISSION_FILE = "DISPATCH_ADMISSION_ENV_FILE"
 ADMISSION_ENV_FILE_NAME = "dispatch-admission.env"
 _THRESHOLD_ENV_NAMES = (
     ENV_MAX_LIVE_WRITE_WORKERS,
+    ENV_WRITE_SCALER_FLOOR,
+    ENV_WRITE_SCALER_CEILING,
+    ENV_WRITE_SCALER_CADENCE_S,
     ENV_MAX_LIVE_ORCHESTRATORS,
     ENV_MAX_CHILDREN_PER_TURN,
     ENV_MAX_LIVE_WRITE_WORKERS_PER_METER,
@@ -351,6 +358,13 @@ def _validate_reserve_matrix(matrix: Iterable[tuple[str, float]]) -> None:
 
 
 @dataclass(frozen=True)
+class WriteScalerConfig:
+    floor: int
+    ceiling: int
+    cadence_s: int
+
+
+@dataclass(frozen=True)
 class Thresholds:
     max_live_write_workers: int
     min_mem_available_gib: float
@@ -372,6 +386,7 @@ class Thresholds:
     release_hold_s: float = _DEFAULT_RELEASE_HOLD_S
     test_slot_mem_gib: float = config.DISPATCH_TEST_SLOT_MEM_GIB
     write_admission_headroom_gib: float = config.DISPATCH_WRITE_ADMISSION_HEADROOM_GIB
+    write_scaler: WriteScalerConfig | None = None
 
     def __post_init__(self) -> None:
         unknown_cap = self.max_live_write_workers_per_meter_unknown
@@ -568,6 +583,7 @@ class AdmissionDecision:
     pool_feasibility_warning: str | None = None
     # The incoming worker's reserve basis: measured class peaks (#2311); ``None`` means the configured matrix.
     pool_reserve_basis: str | None = None
+    write_scaler: dict[str, Any] | None = None
 
     @property
     def live_write_workers(self) -> int:
@@ -825,6 +841,7 @@ class AdmissionDecision:
             "meter_refused": self.meter_refused,
             "swept_crashed": list(self.swept_task_ids),
             "psi_shadow": self.psi_shadow,
+            **({"write_scaler": self.write_scaler} if self.write_scaler is not None else {}),
         }
 
 
@@ -989,6 +1006,22 @@ def read_admission_env_file(path: Path | None) -> dict[str, str]:
     return parse_admission_env(text, _THRESHOLD_ENV_NAMES)
 
 
+def _write_scaler_config(env: Mapping[str, str]) -> WriteScalerConfig | None:
+    settings = (ENV_WRITE_SCALER_FLOOR, ENV_WRITE_SCALER_CEILING, ENV_WRITE_SCALER_CADENCE_S)
+    if env.get(ENV_MAX_LIVE_WRITE_WORKERS, "").strip() or not any(env.get(key, "").strip() for key in settings):
+        return None
+    try:
+        floor, ceiling, cadence_s = (int(env[key]) for key in settings)
+    except (KeyError, ValueError):
+        raise ValueError(f"{', '.join(settings)} must all be whole numbers to enable scaling") from None
+    if not 1 <= floor <= ceiling or not 1 <= cadence_s <= 3600:
+        raise ValueError(
+            f"require 1 <= {ENV_WRITE_SCALER_FLOOR} <= {ENV_WRITE_SCALER_CEILING} "
+            f"and 1 <= {ENV_WRITE_SCALER_CADENCE_S} <= 3600"
+        )
+    return WriteScalerConfig(floor, ceiling, cadence_s)
+
+
 def parse_admission_env(text: str, names: Iterable[str]) -> dict[str, str]:
     """``names`` from the ``NAME=value`` / ``export NAME=value`` lines of a deployment env file."""
     wanted = frozenset(names)
@@ -1088,6 +1121,7 @@ def load_thresholds(environ: Mapping[str, str] | None = None) -> Thresholds:
         write_admission_headroom_gib=_env_number(
             env, ENV_WRITE_ADMISSION_HEADROOM_GIB, defaults.write_admission_headroom_gib, integer=False
         ),
+        write_scaler=_write_scaler_config(env),
     )
     validate_disk_watermarks(limits)
     return limits
@@ -1313,10 +1347,10 @@ def _read_hwm_state_file(state_path: Path) -> tuple[dict[str, int] | None, str |
     return parsed, None, info.st_mtime
 
 
-def _write_hwm_state_atomic(tasks_dir: Path, state_path: Path, data: Mapping[str, int]) -> bool:
+def _write_admission_state_atomic(state_path: Path, data: Mapping[str, Any]) -> bool:
     """Atomically write ``data`` to ``state_path`` via temp file + ``fsync`` + ``os.replace``."""
-    payload = (json.dumps(dict(data), sort_keys=True) + "\n").encode("utf-8")
-    tmp_path = tasks_dir / f".{POOL_HWM_STATE_NAME}.{os.getpid()}.{uuid.uuid4().hex[:8]}.tmp"
+    payload = (json.dumps(dict(data), sort_keys=True, allow_nan=False) + "\n").encode("utf-8")
+    tmp_path = state_path.with_name(f".{state_path.name}.{os.getpid()}.{uuid.uuid4().hex[:8]}.tmp")
     flags = os.O_CREAT | os.O_EXCL | os.O_WRONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
     fd: int | None = None
     try:
@@ -1445,7 +1479,7 @@ def _load_and_update_pool_hwm(
                 peaks[key] = max(peaks.get(key, 0), existing[steady_key])
             if key in peaks:
                 updated[steady_key] = peaks[key]
-        if write and not _write_hwm_state_atomic(tasks_dir, state_path, updated):
+        if write and not _write_admission_state_atomic(state_path, updated):
             _logger.warning("dispatch admission: could not update %s; skipping warm decay", POOL_HWM_STATE_NAME)
             return None
         return None if rebuild else peaks
@@ -1515,7 +1549,7 @@ def _record_class_peaks(tasks_dir: Path, samples: Mapping[str, tuple[str, int]],
             digest = hashlib.sha256(run_key.encode("utf-8")).hexdigest()[:16]
             entry = entry_for_run.setdefault((reserve_class, digest), f"{day}/{reserve_class}/{digest}")
             updated[entry] = max(updated.get(entry, 0), sample)
-        if not _write_hwm_state_atomic(tasks_dir, state_path, updated):
+        if not _write_admission_state_atomic(state_path, updated):
             _logger.warning("dispatch admission: could not update %s; class peaks not recorded", CLASS_PEAKS_STATE_NAME)
     finally:
         with contextlib.suppress(OSError):
@@ -3119,6 +3153,7 @@ def observe_pressure(
     phase: str,
     decision: AdmissionDecision | None = None,
     record: bool = True,
+    pressure: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Shadow the CPU gate using only already collected attribution (#10802).
 
@@ -3162,7 +3197,10 @@ def observe_pressure(
                 "limit": admission_shadow.MAX_ATTRIBUTED,
             },
         }
-        pressure = admission_shadow.read_pressure(PROC_ROOT)
+        if decision is not None and decision.write_scaler is not None:
+            context["write_scaler"] = decision.write_scaler
+        if pressure is None:
+            pressure = admission_shadow.read_pressure(PROC_ROOT)
         directory = os.environ.get(admission_shadow.DIRECTORY_ENV)
         # Match the existing host-probe seam: tests opt into a private store.
         persistence = (
@@ -3427,6 +3465,131 @@ def remove_release_hold(tasks_dir: Path, nonce: str) -> bool:
         return True
 
 
+def _read_write_scaler_state(path: Path) -> dict[str, Any]:
+    """Read only a bounded regular file. A missing file starts at the configured floor."""
+    try:
+        descriptor = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
+    except FileNotFoundError:
+        return {}
+    with os.fdopen(descriptor, "rb") as handle:
+        if not stat.S_ISREG(os.fstat(handle.fileno()).st_mode):
+            raise ValueError("non-regular write scaler state")
+        raw = handle.read(4097)
+    if len(raw) > 4096:
+        raise ValueError("oversized write scaler state")
+    state = json_depth.loads(raw, max_depth=4, parse_constant=_reject_json_constant,
+                            object_pairs_hook=_no_duplicate_object_pairs)
+    if not isinstance(state, dict) or type(state.get("limit")) is not int or state["limit"] < 1:
+        raise ValueError("invalid write scaler limit")
+    sampled_at = _finite_time(state, "sampled_at")
+    for key in ("headroom_since", "decreased_at"):
+        stamp = _finite_time(state, key)
+        if stamp is not None and (sampled_at is None or stamp > sampled_at):
+            raise ValueError("invalid write scaler observation time")
+    return state
+
+
+def _write_scaler_signals(
+    decision: AdmissionDecision, pressure: dict[str, Any], reserve_gib: float,
+) -> tuple[dict[str, float | None], str]:
+    """Classify a complete sample with distinct pressure and recovery bands."""
+    probe, limits, disk = decision.probe, decision.thresholds, decision.disk
+    assert probe is not None and limits is not None and disk is not None
+    committed, pool_limit = decision.pool_committed_bytes, decision.pool_admission_limit_bytes
+    disk_used = probe_disk().used_percent if disk.probe.skipped == DISK_GUARD_REUSE_SKIP else disk.probe.used_percent
+    cpu = pressure.get("cpu.some", {})
+    readings: dict[str, float | None] = {
+        "load_per_cpu": probe.load_per_cpu,
+        "mem_available_gib": probe.mem_available_gib,
+        "pool_committed_gib": committed / _GIB if committed is not None else None,
+        "pool_admission_limit_gib": pool_limit / _GIB if pool_limit is not None else None,
+        "disk_used_percent": disk_used,
+        "cpu_psi_avg10": cpu.get("avg10"),
+        "cpu_psi_avg60": cpu.get("avg60"),
+    }
+    known = {
+        key: value for key, value in readings.items()
+        if value is not None and math.isfinite(value) and (value >= 0 or key == "pool_admission_limit_gib")
+    }
+    inputs = dict.fromkeys(readings) | known
+    if len(known) < len(readings):
+        return inputs, "signal_missing"
+    load, mem = known["load_per_cpu"], known["mem_available_gib"]
+    pool_free = known["pool_admission_limit_gib"] - known["pool_committed_gib"]
+    disk_used = known["disk_used_percent"]
+    avg10, avg60 = known["cpu_psi_avg10"], known["cpu_psi_avg60"]
+    psi = admission_shadow.CANDIDATE
+    if (load > 0.85 * limits.max_load_per_cpu or mem < limits.min_mem_available_gib or pool_free < reserve_gib
+            or disk_used >= limits.disk_refuse_used_percent
+            or avg10 > psi["stop_avg10_above"] or avg60 > psi["stop_avg60_above"]):
+        return inputs, "pressure"
+    if (load <= 0.70 * limits.max_load_per_cpu and mem >= limits.min_mem_available_gib + reserve_gib
+            and pool_free >= 2 * reserve_gib and disk_used < limits.disk_alert_used_percent
+            and avg10 < psi["resume_avg10_below"] and avg60 < psi["resume_avg60_below"]):
+        return inputs, "headroom"
+    return inputs, "hysteresis"
+
+
+def _effective_write_limit(
+    path: Path, decision: AdmissionDecision, *, pressure: dict[str, Any] | None,
+    sampled_at: float, started_at: float,
+) -> tuple[int, dict[str, Any]]:
+    """Read the cap, or advance it when supplied a sample under the host admission lock."""
+    limits = decision.thresholds
+    assert limits is not None and limits.write_scaler is not None
+    scaler = limits.write_scaler
+    settings = {"floor": scaler.floor, "ceiling": scaler.ceiling, "cadence_s": scaler.cadence_s}
+    try:
+        state = _read_write_scaler_state(path)
+    except (OSError, ValueError):
+        return scaler.floor, {**settings, "limit": scaler.floor, "reason": "state_unreadable"}
+    previous = state.get("limit", scaler.floor)
+    current = min(scaler.ceiling, max(scaler.floor, previous))
+    limit = current
+    receipt: dict[str, Any] = {**settings, "previous_limit": previous, "limit": limit, "changed": False}
+    if pressure is None:
+        return limit, {**receipt, "reason": "current_limit"}
+
+    reserve = max_write_class_reserve_gib(limits)
+    inputs, condition = _write_scaler_signals(decision, pressure, reserve)
+    last_sample = state.get("sampled_at")
+    if time.monotonic() - started_at > scaler.cadence_s or (last_sample is not None and sampled_at < last_sample):
+        condition = "signal_stale"
+    elif condition == "headroom" and decision.live_write_workers < limit:
+        condition = "capacity_available"
+    continuous = (state.get("settings") == settings and last_sample is not None
+                  and 0 <= sampled_at - last_sample <= scaler.cadence_s)
+    headroom_since = state.get("headroom_since", sampled_at) if continuous else sampled_at
+    decreased_at = state.get("decreased_at") if last_sample is not None and last_sample <= sampled_at else None
+    reason = condition
+    if limit != previous:
+        reason = "bounds_changed"
+    elif (condition == "pressure" and limit > scaler.floor
+          and (decreased_at is None or sampled_at - decreased_at >= scaler.cadence_s)):
+        limit = max(scaler.floor, limit // 2)
+        decreased_at = sampled_at
+    elif condition == "headroom" and limit < scaler.ceiling and sampled_at - headroom_since >= 2 * scaler.cadence_s:
+        limit += 1
+        headroom_since = sampled_at
+    receipt.update(
+        limit=limit, reason=reason, sampled_at=sampled_at,
+        inputs={**inputs, "reserve_gib": reserve, "live_write_workers": decision.live_write_workers},
+    )
+    updated = {"limit": limit, "settings": settings, "sampled_at": sampled_at}
+    if "last_change" in state:
+        updated["last_change"] = state["last_change"]
+    if condition == "headroom":
+        updated["headroom_since"] = headroom_since
+    if decreased_at is not None:
+        updated["decreased_at"] = decreased_at
+    if limit != previous:
+        receipt["changed"] = True
+        updated["last_change"] = receipt
+    if not _write_admission_state_atomic(path, updated):
+        return current, {**receipt, "limit": current, "changed": False, "reason": "state_unwritable"}
+    return limit, receipt
+
+
 def evaluate(
     mode: str,
     tasks_dir: Path,
@@ -3444,6 +3607,7 @@ def evaluate(
     orchestrator: bool = False,
     agent: str | None = None,
     placed: bool = False,
+    update_write_limit: bool = False,
 ) -> AdmissionDecision:
     """Decide whether a ``mode`` dispatch may start a worker on this host now.
 
@@ -3466,6 +3630,8 @@ def evaluate(
     shared pool check (#2107); its decision carries no host probe. Every mode is held by an
     active release hold (:func:`release_hold_refusal`, #2132) unless its process names the
     hold's nonce in ``LU_RELEASE_HOLD_NONCE``.
+    ``update_write_limit=True`` samples the configured scaler for local write workers.
+    Its caller holds :func:`admission_lock`. Other callers only read the current cap.
     """
     load_product_policy()
     pause_failure = release_pause_refusal(tasks_dir)
@@ -3538,13 +3704,11 @@ def evaluate(
             live_worker_ids=_worker_ids(scan.live_workers),
             **_pool_fields(outcome),
         )
+    sampling_started = time.monotonic()
+    sample_clock = now or datetime.now(UTC)
     probe = probe_host()
     live = len(scan.live_task_ids)
-    if not orchestrator and live >= limits.max_live_write_workers:
-        failures.append(
-            f"live write workers {live}/{limits.max_live_write_workers} reached the cap "
-            f"({ENV_MAX_LIVE_WRITE_WORKERS}={limits.max_live_write_workers})"
-        )
+    cap_failure_index = len(failures)
     orchestrator_cap_refused = False
     if orchestrator:
         try:
@@ -3614,9 +3778,35 @@ def evaluate(
         live_worker_ids=_worker_ids(scan.live_workers),
         **_pool_fields(outcome),
     )
+    pressure = None
+    if not orchestrator and limits.write_scaler is not None:
+        if update_write_limit and record_shadow and not (pause_failure or hold_failure):
+            pressure = admission_shadow.read_pressure(PROC_ROOT)
+        cap, receipt = _effective_write_limit(
+            tasks_dir / WRITE_SCALER_STATE_NAME, decision, pressure=pressure, sampled_at=sample_clock.timestamp(),
+            started_at=sampling_started,
+        )
+        limits = replace(limits, max_live_write_workers=cap)
+        memory = outcome.pool.memory
+        warning = (
+            write_cap_feasibility_warning(limits, memory.limit)
+            if outcome.admission_limit_bytes is not None and memory is not None and memory.limit is not None else None
+        )
+        if warning is not None:
+            _logger.warning("dispatch admission: %s", warning)
+        decision = replace(decision, thresholds=limits, write_scaler=receipt, pool_feasibility_warning=warning)
+    if not orchestrator and live >= limits.max_live_write_workers:
+        setting = ENV_MAX_LIVE_WRITE_WORKERS if limits.write_scaler is None else "write scaler"
+        failures.insert(
+            cap_failure_index,
+            f"live write workers {live}/{limits.max_live_write_workers} reached the cap "
+            f"({setting}={limits.max_live_write_workers})",
+        )
+        decision = replace(decision, admitted=False, failures=tuple(failures))
     return replace(
         decision,
-        psi_shadow=observe_pressure(probe, limits, phase="evaluate", decision=decision, record=record_shadow),
+        psi_shadow=observe_pressure(probe, limits, phase="evaluate", decision=decision, record=record_shadow,
+                                    pressure=pressure),
     )
 
 
@@ -3733,7 +3923,7 @@ def max_write_class_reserve_gib(limits: Thresholds) -> float:
 
 
 def write_cap_feasibility_warning(limits: Thresholds, memory_limit_bytes: int) -> str | None:
-    """Why ``DISPATCH_MAX_LIVE_WRITE_WORKERS`` cannot all start cold under this pool, or ``None``.
+    """Why the effective write cap cannot all start cold under this pool, or ``None``.
 
     Warn-only (admission-reserve-fix): the pool check still decides. A cap this pool cannot hold means new
     write workers are bounded by pool memory, not by the cap, until earlier workers warm and decay.
@@ -3743,8 +3933,9 @@ def write_cap_feasibility_warning(limits: Thresholds, memory_limit_bytes: int) -
     booked = limits.max_live_write_workers * reserve
     if booked * _GIB <= ceiling:
         return None
+    cap_setting = ENV_MAX_LIVE_WRITE_WORKERS if limits.write_scaler is None else "write scaler"
     return (
-        f"config warning: {ENV_MAX_LIVE_WRITE_WORKERS}={limits.max_live_write_workers} write workers x "
+        f"config warning: {cap_setting}={limits.max_live_write_workers} write workers x "
         f"{reserve:g} GiB cold write reserve = {booked:g} GiB exceeds the {max(ceiling, 0) / _GIB:.1f} GiB "
         f"write ceiling ({pool_headroom.POOL_SLICE} memory.high {memory_limit_bytes / _GIB:.1f} GiB less "
         f"{ENV_WRITE_ADMISSION_HEADROOM_GIB}={limits.write_admission_headroom_gib:g}); "
@@ -3804,7 +3995,10 @@ def _pool_check(
     writer = orchestrator or mode in WRITE_CAPABLE_MODES
     headroom = int(limits.write_admission_headroom_gib * _GIB) if writer else 0
     limit = memory.limit - headroom
-    warning = write_cap_feasibility_warning(limits, memory.limit) if writer and not orchestrator else None
+    warning = (
+        write_cap_feasibility_warning(limits, memory.limit)
+        if writer and not orchestrator and limits.write_scaler is None else None
+    )
     if warning is not None:
         _logger.warning("dispatch admission: %s", warning)
     outcome = PoolOutcome(

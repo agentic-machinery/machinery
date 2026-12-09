@@ -145,21 +145,33 @@ def evaluate(
     agent=None,
     placed=False,
     record_shadow=True,
+    update_write_limit=False,
 ):
     """Copy-adapted from delegate._evaluate_dispatch_admission, including v2 liveness.
 
     Disk admission measures, alerts and refuses; it never removes anything. Each task's creator
     removes its own worktree at settlement (worker._reap_settled), so no reaper runs here.
     """
-    return legacy.evaluate(
-        mode, tasks_dir(), pid_alive=legacy.process_alive,
-        record_liveness=lambda record: worker_liveness(record, pid_alive=legacy.process_alive),
-        on_dead=_heal_dead_in_scan if sweep else None, thresholds=thresholds, disk_guard=disk_guard,
-        meter=meter, meter_budget=budget, meter_budget_error=budget_error, orchestrator=orchestrator,
-        agent=agent,
-        placed=placed,
-        record_shadow=record_shadow,
-    )
+    root = tasks_dir()
+    if update_write_limit and mode in legacy.WRITE_CAPABLE_MODES and not (placed or orchestrator):
+        thresholds = thresholds or legacy.load_thresholds()
+        update_write_limit = thresholds.write_scaler is not None
+    else:
+        update_write_limit = False
+    lock = legacy.admission_lock(root) if update_write_limit else contextlib.nullcontext()
+    try:
+        with lock:
+            return legacy.evaluate(
+                mode, root, pid_alive=legacy.process_alive,
+                record_liveness=lambda record: worker_liveness(record, pid_alive=legacy.process_alive),
+                on_dead=_heal_dead_in_scan if sweep else None, thresholds=thresholds, disk_guard=disk_guard,
+                meter=meter, meter_budget=budget, meter_budget_error=budget_error, orchestrator=orchestrator,
+                agent=agent, placed=placed, record_shadow=record_shadow, update_write_limit=update_write_limit,
+            )
+    except legacy.AdmissionLockTimeout as exc:
+        failure = "dispatch admission lock unavailable during write limit update"
+        clause, record = _refusal_admission_record(None, failure=failure)
+        raise Refused(f"❌ {failure} ({clause})", 3, admission_record=record) from exc
 
 
 def allows(decision, force_reason):
@@ -227,11 +239,18 @@ def report(decision, *, force_reason=None):
         )
 
 
-def precheck(mode, *, force_reason=None):
+def precheck(mode, *, force_reason=None, placed=False, orchestrator=False):
     if force_reason is not None:
         return
     try:
-        decision = legacy.precheck(mode)
+        thresholds = None
+        if mode in legacy.WRITE_CAPABLE_MODES and not (placed or orchestrator):
+            thresholds = legacy.load_thresholds()
+            if thresholds.write_scaler is not None:
+                # The locked check samples refused attempts too. It enforces
+                # the same host gates using the inputs it gives the scaler.
+                return
+        decision = legacy.precheck(mode, thresholds=thresholds)
     except ValueError as exc:
         failure = f"invalid dispatch admission threshold: {exc}"
         clause, record = _refusal_admission_record(None, failure=failure)
@@ -251,6 +270,7 @@ def check(mode, *, dry_run, disk_guard, force_reason=None, spec=None, orchestrat
             placed=placed,
             # A dry run is report-only: it records no peaks or shadow state (#2311).
             record_shadow=not dry_run,
+            update_write_limit=not dry_run,
         )
     except ValueError as exc:
         failure = f"invalid dispatch admission threshold: {exc}"
@@ -983,8 +1003,10 @@ def reserve(task_id, mode, decision, *, agent, disk_guard, force_reason=None, sp
         if refusal is not None:
             raise refusal
         if (locked is not None and decision is not None
-                and (locked.admitted, locked.meter_telemetry, locked.meter_effective_cap)
-                != (decision.admitted, decision.meter_telemetry, decision.meter_effective_cap)):
+                and (locked.admitted, locked.meter_telemetry, locked.meter_effective_cap,
+                     locked.thresholds.max_live_write_workers if locked.thresholds is not None else None)
+                != (decision.admitted, decision.meter_telemetry, decision.meter_effective_cap,
+                    decision.thresholds.max_live_write_workers if decision.thresholds is not None else None)):
             report(locked, force_reason=force_reason)
         yield hold
     finally:
