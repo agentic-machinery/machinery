@@ -3519,11 +3519,11 @@ def _write_scaler_signals(
     disk_used = known["disk_used_percent"]
     avg10, avg60 = known["cpu_psi_avg10"], known["cpu_psi_avg60"]
     psi = admission_shadow.CANDIDATE
-    if (load > limits.max_load_per_cpu or mem < limits.min_mem_available_gib or pool_free < reserve_gib
+    if (load > 0.85 * limits.max_load_per_cpu or mem < limits.min_mem_available_gib or pool_free < reserve_gib
             or disk_used >= limits.disk_refuse_used_percent
             or avg10 > psi["stop_avg10_above"] or avg60 > psi["stop_avg60_above"]):
         return inputs, "pressure"
-    if (load <= 0.75 * limits.max_load_per_cpu and mem >= limits.min_mem_available_gib + reserve_gib
+    if (load <= 0.70 * limits.max_load_per_cpu and mem >= limits.min_mem_available_gib + reserve_gib
             and pool_free >= 2 * reserve_gib and disk_used < limits.disk_alert_used_percent
             and avg10 < psi["resume_avg10_below"] and avg60 < psi["resume_avg60_below"]):
         return inputs, "headroom"
@@ -3555,6 +3555,8 @@ def _effective_write_limit(
     last_sample = state.get("sampled_at")
     if time.monotonic() - started_at > scaler.cadence_s or (last_sample is not None and sampled_at < last_sample):
         condition = "signal_stale"
+    elif condition == "headroom" and decision.live_write_workers < limit:
+        condition = "capacity_available"
     continuous = (state.get("settings") == settings and last_sample is not None
                   and 0 <= sampled_at - last_sample <= scaler.cadence_s)
     headroom_since = state.get("headroom_since", sampled_at) if continuous else sampled_at
@@ -3569,7 +3571,10 @@ def _effective_write_limit(
     elif condition == "headroom" and limit < scaler.ceiling and sampled_at - headroom_since >= 2 * scaler.cadence_s:
         limit += 1
         headroom_since = sampled_at
-    receipt.update(limit=limit, reason=reason, sampled_at=sampled_at, inputs={**inputs, "reserve_gib": reserve})
+    receipt.update(
+        limit=limit, reason=reason, sampled_at=sampled_at,
+        inputs={**inputs, "reserve_gib": reserve, "live_write_workers": decision.live_write_workers},
+    )
     updated = {"limit": limit, "settings": settings, "sampled_at": sampled_at}
     if "last_change" in state:
         updated["last_change"] = state["last_change"]
@@ -3700,6 +3705,7 @@ def evaluate(
             **_pool_fields(outcome),
         )
     sampling_started = time.monotonic()
+    sample_clock = now or datetime.now(UTC)
     probe = probe_host()
     live = len(scan.live_task_ids)
     cap_failure_index = len(failures)
@@ -3777,7 +3783,7 @@ def evaluate(
         if update_write_limit and record_shadow and not (pause_failure or hold_failure):
             pressure = admission_shadow.read_pressure(PROC_ROOT)
         cap, receipt = _effective_write_limit(
-            tasks_dir / WRITE_SCALER_STATE_NAME, decision, pressure=pressure, sampled_at=clock.timestamp(),
+            tasks_dir / WRITE_SCALER_STATE_NAME, decision, pressure=pressure, sampled_at=sample_clock.timestamp(),
             started_at=sampling_started,
         )
         limits = replace(limits, max_live_write_workers=cap)

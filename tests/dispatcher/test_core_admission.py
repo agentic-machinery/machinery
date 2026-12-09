@@ -443,7 +443,7 @@ def write_scaler(monkeypatch, tmp_path):
     monkeypatch.setattr(admission, "PROC_ROOT", proc)
     journal = tmp_path / "scaler-journal"
     monkeypatch.setenv("DISPATCH_PSI_SHADOW_DIR", str(journal))
-    inputs = SimpleNamespace(mem_gib=24, load=0.25, avg10=2, pool=pool)
+    inputs = SimpleNamespace(mem_gib=24, load=0.25, avg10=2, pool=pool, scan_delay=0)
     epoch = datetime.now(UTC)
     clock = epoch
 
@@ -452,7 +452,16 @@ def write_scaler(monkeypatch, tmp_path):
         def now(cls, tz=None):
             return clock.astimezone(tz)
 
+    scan_task_records = admission.scan_task_records
+
+    def scan_with_delay(*args, **kwargs):
+        nonlocal clock
+        result = scan_task_records(*args, **kwargs)
+        clock += timedelta(seconds=inputs.scan_delay)
+        return result
+
     monkeypatch.setattr(admission, "datetime", Clock)
+    monkeypatch.setattr(admission, "scan_task_records", scan_with_delay)
     monkeypatch.setattr(admission, "slice_usage_clause", lambda: None)
     monkeypatch.setattr(admission, "probe_host", lambda: admission.HostProbe(
         mem_available_bytes=None if inputs.mem_gib is None else inputs.mem_gib * 1024**3,
@@ -469,8 +478,18 @@ def write_scaler(monkeypatch, tmp_path):
         except host_admission.Refused as exc:
             return exc.admission_record
 
+    def occupy(count):
+        tasks.mkdir(exist_ok=True)
+        for path in tasks.glob("scaler-fixture-writer-*.json"):
+            path.unlink()
+        for index in range(count):
+            store.replace(dict(
+                schema_version=2, task_id=f"scaler-fixture-writer-{index}", agent="codex",
+                status="running", mode="workspace-write", pid=os.getpid(), process_start=worker._identity(os.getpid()),
+            ))
+
     return SimpleNamespace(
-        at=at, inputs=inputs, tasks=tasks, config=deploy_env, journal=journal,
+        at=at, occupy=occupy, inputs=inputs, tasks=tasks, config=deploy_env, journal=journal,
         state=tasks / admission.WRITE_SCALER_STATE_NAME,
     )
 
@@ -500,16 +519,26 @@ def test_write_limit_cannot_rise_without_sustained_headroom(write_scaler):
         for path in write_scaler.journal.glob("*.jsonl")
         for line in path.read_text().splitlines()
     )
-    assert [at(t)["max_live_write_workers"] for t in (90, 120, 150, 180, 210, 240)] == [2, 3, 3, 4, 4, 4]
+    assert [at(t)["max_live_write_workers"] for t in (90, 120, 150)] == [2, 2, 2]
+    write_scaler.occupy(2)
+    assert [at(t)["max_live_write_workers"] for t in (180, 210, 240)] == [2, 2, 3]
+    write_scaler.occupy(3)
+    assert [at(t)["max_live_write_workers"] for t in (270, 300)] == [3, 4]
+    write_scaler.occupy(4)
+    assert [at(t)["max_live_write_workers"] for t in (330, 360)] == [4, 4]
 
 
-@pytest.mark.parametrize("pressure", ["load", "psi", "memory", "pool", "pool_limit", "disk"])
+@pytest.mark.parametrize("pressure", ["load", "soft_load", "psi", "memory", "pool", "pool_limit", "disk"])
 def test_write_limit_drops_on_pressure(write_scaler, monkeypatch, pressure):
     at = write_scaler.at
+    write_scaler.occupy(4)
     for t in range(0, 181, 30):
         at(t)
+    write_scaler.occupy(0)
     if pressure == "load":
         write_scaler.inputs.load = 2
+    elif pressure == "soft_load":
+        write_scaler.inputs.load = 0.9
     elif pressure == "psi":
         write_scaler.inputs.avg10 = 50
     elif pressure == "memory":
@@ -523,23 +552,28 @@ def test_write_limit_drops_on_pressure(write_scaler, monkeypatch, pressure):
     decreased = at(181)
     assert decreased["max_live_write_workers"] == 2
     assert decreased["write_scaler"]["reason"] == "pressure"
-    assert decreased["admitted"] is (pressure == "psi")
+    assert decreased["admitted"] is (pressure in {"psi", "soft_load"})
     assert at(181)["max_live_write_workers"] == 2
     assert at(211)["max_live_write_workers"] == 1
 
 
 def test_write_limit_cannot_oscillate_inside_the_hysteresis_band(write_scaler):
     at = write_scaler.at
+    write_scaler.occupy(3)
     for t in (0, 30, 60, 90, 120):
         at(t)
     for t, psi in ((150, 24), (180, 25), (210, 40), (240, 24), (270, 25), (300, 30)):
         write_scaler.inputs.avg10 = psi
         assert at(t)["max_live_write_workers"] == 3
+    write_scaler.inputs.avg10 = 2
+    write_scaler.inputs.load = 0.8
+    assert [at(t)["max_live_write_workers"] for t in (330, 360, 390)] == [3, 3, 3]
 
 
-@pytest.mark.parametrize("missing", ["load", "memory", "psi", "pool", "disk", "gap", "clock_regressed"])
+@pytest.mark.parametrize("missing", ["load", "memory", "psi", "pool", "disk", "gap", "clock_regressed", "slow_scan"])
 def test_write_limit_cannot_rise_with_missing_or_stale_signals(write_scaler, monkeypatch, missing):
     at = write_scaler.at
+    write_scaler.occupy(3)
     for t in (0, 30, 60, 90):
         at(t)
     if missing == "load":
@@ -555,9 +589,13 @@ def test_write_limit_cannot_rise_with_missing_or_stale_signals(write_scaler, mon
         from lu_machinery.orchestration import dispatch_admission as admission
 
         monkeypatch.setattr(admission, "probe_disk", lambda: admission.DiskProbe(skipped="test"))
+    elif missing == "slow_scan":
+        write_scaler.inputs.scan_delay = 120
     decision = at({"gap": 1000, "clock_regressed": 89}.get(missing, 120))
     assert decision["max_live_write_workers"] == 2
-    expected = {"gap": "headroom", "clock_regressed": "signal_stale"}.get(missing, "signal_missing")
+    expected = {
+        "gap": "headroom", "slow_scan": "headroom", "clock_regressed": "signal_stale",
+    }.get(missing, "signal_missing")
     assert decision["write_scaler"]["reason"] == expected
 
 

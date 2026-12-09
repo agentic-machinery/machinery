@@ -30,6 +30,8 @@ The observer does not prune journals or start a background sampler.
 
 The write-capable `precheck` and `evaluate` sample the current load decision,
 candidate PSI decision, PSI windows, phase, and current admission-check decision.
+With scaling enabled, local write workers go directly to the full admission
+check for these measurements.
 An early pass has no admission decision, because the remaining protections have not run.
 Force overrides occur later and their outcome is explicitly unknown to this observer.
 Read-only dispatches remain exempt.
@@ -99,12 +101,14 @@ under the same lock. Placed workers and orchestrator turns keep their existing
 capacity checks. Release pauses and release holds suspend scaler updates.
 
 The scaler halves the cap on pressure, down to the floor, up to once per cadence.
-Pressure means load or available memory crosses its admission threshold, the
-shared pool has room for less than one largest write-worker reserve, disk usage
-reaches the refuse watermark, or CPU PSI crosses a stop threshold above.
+Pressure means load exceeds 85% of its hard admission threshold, available
+memory falls below its floor, shared pool room falls below the largest
+write-worker reserve, disk reaches its refuse watermark, or CPU PSI crosses
+a stop threshold above.
 
-The cap rises by one after two cadence intervals of observed headroom, up to the
-ceiling. Headroom requires load at or below 75% of its admission threshold,
+The cap rises by one after two cadence intervals of observed headroom while the
+live worker count reaches the cap, up to the ceiling. Headroom requires load at
+or below 70% of its hard admission threshold,
 available memory at least one reserve above its floor, shared pool room for two
 reserves, disk below its alert watermark, and CPU PSI below both recovery
 thresholds above. Samples more than one cadence apart start a fresh recovery
@@ -120,6 +124,8 @@ The recovery window and separate thresholds follow the stabilization and toleran
 mechanisms in [Kubernetes Horizontal Pod Autoscaling](https://kubernetes.io/docs/reference/kubernetes-api/autoscaling/horizontal-pod-autoscaler-v2/).
 The one-slot increase and halving use the control rule described for congestion
 in [RFC 5681](https://www.rfc-editor.org/rfc/rfc5681.html).
+Requiring occupied slots before increasing the cap adapts the experimental TCP
+guidance on growth when the sender uses the current window. [RFC 7661, §4.4](https://www.rfc-editor.org/rfc/rfc7661.html#section-4.4)
 
 For rollout, watch the Routing view for cap refusals. In the admission journal,
 inspect `write_scaler` changes for the previous limit, new limit, reason, bounds
@@ -134,6 +140,9 @@ The task store's `dispatch-admission-write-scaler.state` records the current
 limit and the inputs for the last change. Admission receipts carry the live
 count and the effective `max_live_write_workers`. A dry run reads the cap
 without advancing it.
+If the state is unreadable, admission uses the floor and reports
+`state_unreadable` until the state is readable again. If a state update cannot
+be saved, the current cap holds and admission reports `state_unwritable`.
 If the journal reports missing samples, account for them when evaluating the
 day's decisions. The deployment owner verifies the one-day trace for #2355.
 
