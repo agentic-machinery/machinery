@@ -22,10 +22,12 @@ change existing files and add new ones. None of its tools deletes or renames a f
 needs a deletion or a rename is not a Savant task: give it to a normal write worker. The boundary's
 own draft step handles deletions (it would draft one), but a Savant run cannot make one.
 
-## Placed read-only dispatches
+## Placed dispatches
 
 Use `dispatch --server NAME --mode read-only` for a native worker on an enabled peer and a
-registered public repository. Omit `--server` for routine dispatches. A `manual_only` peer
+registered public repository. Use `--mode workspace-write` for a claude or codex write worker
+there, when the peer's settings list its `<agent>:workspace-write` class. Omit `--server` for
+routine dispatches. A `manual_only` peer
 requires its name explicitly. Use `--server main` to select the main dispatcher host.
 `--dry-run` reports the placement without creating a task or reserving a worker slot.
 Set `LU_PLACEMENT_SETTINGS` to the absolute path of the host's placement settings for
@@ -37,6 +39,16 @@ dispatcher records the result and publishes any deferred final Fleet message aft
 the peer's receipt. The peer checks the unit invocation and the uploaded input digest before
 launching the provider. If the peer becomes unreachable, inspect the task's placement error
 before resubmitting the work. [Dispatch placement issue](https://github.com/agentic-machinery/machinery/issues/2280)
+
+A placed write worker runs on the peer as a write worker runs on main, in a checkout of its
+start head with the product's agent extensions. It has no Sources tools, so Ukrainian content
+is never placed. The worker commits and never pushes: the peer never writes to GitHub. Its
+commits come back as a sealed bundle. Main checks every path any commit touches against the
+owned paths, refuses LFS paths and a remote branch that moved, and pushes the task branch
+through the same privacy scans as any public push. Only then does it update the task's
+worktree. A refusal is `placement_landing_refused:<reason>`, and nothing has left main. The
+task ends `done` with its branch pushed. Review, the PR and merge run on main, in a dispatch
+on that branch (`--branch`).
 
 ## What a write run can touch
 
