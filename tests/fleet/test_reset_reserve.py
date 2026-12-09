@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import json
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 import pytest
@@ -56,6 +56,42 @@ def _assertion(*, confirmed_at: str = "2026-09-23T10:00:00Z", expires_at: str = 
         "confirmed_at": confirmed_at,
         "expires_at": expires_at,
     }
+
+
+@pytest.mark.parametrize(("scheduled", "later_used", "inferred"), [
+    (False, 1, True),
+    (True, 1, False),
+    (False, 15, False),
+])
+def test_used_free_reset_does_not_stay_displayed_as_available(scheduled, later_used, inferred):
+    readings = reset_reserve.ResetObservations()
+    later = NOW + timedelta(minutes=10)
+    reset = (later if scheduled else later + timedelta(days=2)).isoformat()
+    expiry = "2026-09-30T00:00:00Z"
+
+    def observe(at, used, next_reset, expiries):
+        return readings.read(
+            "codex:a", now=at, at=at.isoformat(), used=used, scheduled=next_reset, fresh=True,
+            raw={"available_count": len(expiries), "expires_at": expiries, "fetched_at": at.isoformat()},
+        )
+
+    assert observe(NOW, 70, reset, [expiry])["available_count"] == 1
+    refreshed_reset = (later + timedelta(days=7)).isoformat()
+    after = observe(later, later_used, refreshed_reset, [expiry])
+    if not inferred:
+        assert after["available_count"] == 1
+        assert "last_used_at" not in after
+        return
+    expected = {
+        "status": "stale", "reason_code": "reset_observed", "source": "codex_native",
+        "last_used_at": later.isoformat().replace("+00:00", "Z"),
+    }
+    assert after == expected
+    assert observe(later + timedelta(minutes=1), 2, refreshed_reset, [expiry]) == expected
+    assert observe(NOW, 70, reset, [expiry]) == expected
+    settled = observe(later + timedelta(minutes=2), 3, refreshed_reset, [])
+    assert settled["status"] == "ok" and settled["available_count"] == 0
+    assert settled["last_used_at"] == expected["last_used_at"]
 
 
 def test_missing_and_malformed_assertions_fail_closed(tmp_path):
