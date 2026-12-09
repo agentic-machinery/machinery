@@ -616,11 +616,11 @@ def _save_version_cache(path: Path, entries: Mapping[str, tuple[int, int, int]])
             os.unlink(tmp)
 
 
-def _stat_fingerprint(paths: Sequence[Path]) -> str | None:
-    """Stat-bound fingerprint for immutable toolchain binaries; None if any file is absent or freshly modified."""
+def _stat_fingerprint(paths: Sequence[Path], *, skip_scripts: bool = False) -> str | None:
+    """Stat-bound fingerprint for immutable toolchain binaries; None if absent, freshly modified, or a script shim."""
     cutoff = time.time() - _VERSION_CACHE_SETTLE_S
     parts: list[str] = []
-    for item in paths:
+    for idx, item in enumerate(paths):
         try:
             resolved = item.resolve(strict=True)
             st = os.stat(resolved)
@@ -628,14 +628,21 @@ def _stat_fingerprint(paths: Sequence[Path]) -> str | None:
             return None
         if not stat.S_ISREG(st.st_mode) or st.st_mtime >= cutoff:
             return None
+        if skip_scripts and idx == 0:
+            try:
+                with open(resolved, "rb") as handle:
+                    if handle.read(2) == b"#!":
+                        return None
+            except OSError:
+                return None
         parts.append(f"{resolved}:{st.st_dev}:{st.st_ino}:{st.st_ctime_ns}:{st.st_mtime_ns}:{st.st_size}")
     return "|".join(parts)
 
 
 def _cached_version_probe(
-    binary: Path, *, env: Mapping[str, str], extra_paths: Sequence[Path] = (),
+    binary: Path, *, env: Mapping[str, str], extra_paths: Sequence[Path] = (), skip_scripts: bool = False,
 ) -> tuple[int, int, int] | None:
-    fingerprint = _stat_fingerprint((binary, *extra_paths))
+    fingerprint = _stat_fingerprint((binary, *extra_paths), skip_scripts=skip_scripts)
     cache_path = _version_cache_path() if fingerprint is not None else None
     if fingerprint is not None:
         if cache_path is not None:
@@ -680,13 +687,16 @@ def _probe_npm_semver(npm_bin: Path, bin_dir: Path) -> tuple[int, int, int] | No
         "LANG": "C.UTF-8",
     }
     extra: list[Path] = [bin_dir / "node"]
+    has_package_json = False
     try:
         pkg = npm_bin.resolve(strict=True).parent.parent / "package.json"
         if pkg.is_file():
             extra.append(pkg)
+            has_package_json = True
     except (OSError, RuntimeError):
         pass
-    return _cached_version_probe(npm_bin, env=probe_env, extra_paths=tuple(extra))
+    # Real npm is a JS script pinned to its sibling package.json; skip caching standalone #! shims without one.
+    return _cached_version_probe(npm_bin, env=probe_env, extra_paths=tuple(extra), skip_scripts=not has_package_json)
 
 
 def _resolve_node_binary(
@@ -712,7 +722,7 @@ def _resolve_node_binary(
         seen.add(key)
         if not (resolved.is_file() and os.access(resolved, os.X_OK)):
             continue
-        version = _cached_version_probe(resolved, env=probe_env)
+        version = _cached_version_probe(resolved, env=probe_env, skip_scripts=True)
         if version is None or not matches_version(version):
             continue
         if best is not None and version <= best[2]:
@@ -1108,6 +1118,33 @@ def materialize(repo: Path, site: Path, key: str, *, manifest_data: dict | None 
     return {"state": "installed", "linked": linked, "copied": copied}
 
 
+_PRUNE_CADENCE_S = 3600.0
+_PRUNE_STAMP_NAME = ".last-prune"
+
+
+def _prune_cadence_due(store: Path) -> bool:
+    stamp = store / _PRUNE_STAMP_NAME
+    try:
+        st = os.lstat(stamp)
+    except OSError:
+        return True
+    if not stat.S_ISREG(st.st_mode):
+        return True
+    return (time.time() - st.st_mtime) >= _PRUNE_CADENCE_S
+
+
+def _touch_prune_stamp(store: Path) -> None:
+    stamp = store / _PRUNE_STAMP_NAME
+    try:
+        fd = os.open(stamp, os.O_WRONLY | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
+        try:
+            os.utime(fd, None)
+        finally:
+            os.close(fd)
+    except OSError:
+        pass
+
+
 def ensure(repo: Path, worktree: Path) -> dict:
     """Install the worktree's site dependencies from the store, filling the store first on a miss."""
     repo, worktree = Path(repo), Path(worktree)
@@ -1150,7 +1187,11 @@ def ensure(repo: Path, worktree: Path) -> dict:
                     manifest_data = None
         result = materialize(repo, site, key, manifest_data=manifest_data)
     trees_dir = store / "trees"
-    if populated or (trees_dir.is_dir() and sum(1 for _ in trees_dir.glob("*.json")) > KEEP_TREES):
+    if (
+        populated
+        or (trees_dir.is_dir() and sum(1 for _ in trees_dir.glob("*.json")) > KEEP_TREES)
+        or _prune_cadence_due(store)
+    ):
         prune(repo, keep=KEEP_TREES, blocking=False)
     return {**result, "key": key}
 
@@ -1179,6 +1220,7 @@ def prune(repo: Path, keep: int = KEEP_TREES, *, blocking: bool = True) -> dict:
             if blob.name not in wanted and blob.stat().st_nlink == 1:
                 blob.unlink()
                 removed += 1
+        _touch_prune_stamp(store)
     return {"trees": len(trees[keep:]), "blobs": removed}
 
 

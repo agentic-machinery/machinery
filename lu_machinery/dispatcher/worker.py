@@ -3378,11 +3378,7 @@ def supervise(path: Path, options: dict | None = None, hard_timeout: float | Non
                 except ValueError as exc:
                     status, error, start_refusal = "failed", str(exc), StartRefusal.ACCOUNT
                     return
-                if (
-                    invocation.env.get("CLAUDE_CONFIG_DIR") == pre_env.get("CLAUDE_CONFIG_DIR")
-                    and invocation.env.get("HOME") == pre_env.get("HOME")
-                    and invocation.env.get("PATH") == pre_env.get("PATH")
-                ):
+                if invocation.env == pre_env:
                     refusal = policy_fut.result()
                 else:
                     refusal = providers.read_only_refusal(spec.agent, invocation.env)

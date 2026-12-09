@@ -421,13 +421,53 @@ def test_toolchain_version_cache_skips_reprobe_and_invalidates_on_binary_change(
 
     toolchains = tmp_path / "toolchains"
     toolchains.mkdir()
-    bin_24_new = _write_fake_toolchain(toolchains / "24-new", node_version="v24.22.3", npm_version="11.19.1")
-    bin_24_old = _write_fake_toolchain(toolchains / "24-old", node_version="v24.10.0", npm_version="11.10.0")
     old_ts = time.time() - 120.0
-    for directory in (bin_24_new, bin_24_old):
-        for name in ("node", "npm"):
-            os.utime(directory / name, (old_ts, old_ts))
 
+    # 1. Script shims (#!) for node must NEVER be cached (external config may switch their version).
+    shim_bin = _write_fake_toolchain(toolchains / "shim-24", node_version="v24.22.3", npm_version="11.19.1")
+    for name in ("node", "npm"):
+        os.utime(shim_bin / name, (old_ts, old_ts))
+    wt_shim, site_shim = _make_worktree(tmp_path / "wt-shim", nvmrc="24\n", engines={"node": ">=24.0.0", "npm": ">=11.0.0"})
+    shim_env = {"PATH": str(shim_bin), site_deps.NODE_TOOLCHAIN_DIRS_ENV: str(toolchains / "nonexistent")}
+    shim_probes: list[Path] = []
+    real_probe = site_deps._probe_version
+
+    def counting_shim_probe(binary: Path, *, env):
+        shim_probes.append(binary.resolve())
+        return real_probe(binary, env=env)
+
+    monkeypatch.setattr(site_deps, "_probe_version", counting_shim_probe)
+    assert site_deps.resolve_toolchain_dir(wt_shim, site_shim, env=shim_env) == shim_bin.resolve()
+    shim_probes.clear()
+    assert site_deps.resolve_toolchain_dir(wt_shim, site_shim, env=shim_env) == shim_bin.resolve()
+    assert (shim_bin / "node").resolve() in shim_probes
+
+    # 2. Real non-#! binaries (ELF) + package.json-pinned npm hit the stat-validated cache and invalidate on change.
+    bin_24_new = toolchains / "24-new" / "bin"
+    bin_24_old = toolchains / "24-old" / "bin"
+    for directory, npm_ver in ((bin_24_new, "11.19.1"), (bin_24_old, "11.10.0")):
+        directory.mkdir(parents=True)
+        node_bin = directory / "node"
+        node_bin.write_bytes(b"\x7fELF-fake-node")
+        node_bin.chmod(0o755)
+        os.utime(node_bin, (old_ts, old_ts))
+        npm_pkg = directory.parent / "lib" / "node_modules" / "npm"
+        (npm_pkg / "bin").mkdir(parents=True)
+        npm_cli = npm_pkg / "bin" / "npm-cli.js"
+        npm_cli.write_text("#!/usr/bin/env node\n", encoding="utf-8")
+        npm_cli.chmod(0o755)
+        os.utime(npm_cli, (old_ts, old_ts))
+        pkg_json = npm_pkg / "package.json"
+        pkg_json.write_text(f'{{"name":"npm","version":"{npm_ver}"}}\n', encoding="utf-8")
+        os.utime(pkg_json, (old_ts, old_ts))
+        (directory / "npm").symlink_to(npm_cli)
+
+    versions = {
+        (bin_24_new / "node").resolve(): (24, 22, 3),
+        (bin_24_new / "npm").resolve(): (11, 19, 1),
+        (bin_24_old / "node").resolve(): (24, 10, 0),
+        (bin_24_old / "npm").resolve(): (11, 10, 0),
+    }
     wt, site = _make_worktree(tmp_path / "wt", nvmrc="24\n", engines={"node": ">=24.0.0", "npm": ">=11.0.0"})
     env = {
         "PATH": os.pathsep.join([str(bin_24_new), str(bin_24_old)]),
@@ -435,13 +475,13 @@ def test_toolchain_version_cache_skips_reprobe_and_invalidates_on_binary_change(
     }
 
     probed: list[Path] = []
-    real_probe = site_deps._probe_version
 
-    def counting_probe(binary: Path, *, env):
-        probed.append(binary.resolve())
-        return real_probe(binary, env=env)
+    def counting_elf_probe(binary: Path, *, env):
+        resolved = binary.resolve()
+        probed.append(resolved)
+        return versions.get(resolved)
 
-    monkeypatch.setattr(site_deps, "_probe_version", counting_probe)
+    monkeypatch.setattr(site_deps, "_probe_version", counting_elf_probe)
 
     # First call: probes higher node + its npm, then lower node, and skips lower npm (<= best).
     chosen = site_deps.resolve_toolchain_dir(wt, site, env=env)
@@ -455,12 +495,10 @@ def test_toolchain_version_cache_skips_reprobe_and_invalidates_on_binary_change(
     assert chosen_cached == bin_24_new.resolve()
     assert probed == []
 
-    # Mutate the higher toolchain's npm to an incompatible version: cache must invalidate immediately.
-    (bin_24_new / "npm").write_text(
-        '#!/bin/sh\nif [ "$1" = "--version" ]; then printf "9.0.0\\n"; exit 0; fi\nexit 0\n',
-        encoding="utf-8",
-    )
-    (bin_24_new / "npm").chmod(0o755)
+    # Mutate the higher toolchain's npm package.json to an incompatible version: cache must invalidate immediately.
+    pkg_new = bin_24_new.parent / "lib" / "node_modules" / "npm" / "package.json"
+    pkg_new.write_text('{"name":"npm","version":"9.0.0"}\n', encoding="utf-8")
+    versions[(bin_24_new / "npm").resolve()] = (9, 0, 0)
     chosen_after_upgrade = site_deps.resolve_toolchain_dir(wt, site, env=env)
     assert chosen_after_upgrade == bin_24_old.resolve()
     assert (bin_24_new / "npm").resolve() in probed

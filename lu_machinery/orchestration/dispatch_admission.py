@@ -3042,6 +3042,11 @@ def _encode_terminal_tag(state: Mapping[str, Any]) -> str:
     if not isinstance(status, str) or status not in {"failed", "rate_limited"}:
         return "N"
 
+    raw_finished_at = state.get("finished_at")
+    if raw_finished_at is not None and not isinstance(raw_finished_at, str):
+        # Numeric timestamps are accepted by pool_selector.apply_exhaustion; fall back to disk parse.
+        return "M"
+
     def _str_field(key: str) -> str:
         val = state.get(key)
         return val if isinstance(val, str) else ""
@@ -3052,7 +3057,7 @@ def _encode_terminal_tag(state: Mapping[str, Any]) -> str:
         _str_field("provider"),
         _str_field("claude_account"),
         _str_field("codex_account"),
-        _str_field("finished_at"),
+        raw_finished_at or "",
     )
     if any(bad in value for value in fields for bad in _TERMINAL_CACHE_BAD_CHARS):
         return "M"
@@ -3290,26 +3295,34 @@ def iter_terminal_status_records(
                 listed = directory / name
                 if listed in relocated:
                     continue
+                pre_key = (
+                    (st.st_dev, st.st_ino, st.st_ctime_ns, st.st_mtime_ns, st.st_size)
+                    if (not is_symlink and st is not None)
+                    else None
+                )
                 try:
                     path, raw = task_record_store.read_task_record_bytes(listed, tasks_dir=tasks_dir)
                     if path != listed:
                         relocated.add(path)
                         if not include_archive:
                             continue
-                    fst = os.stat(path) if not is_symlink else None
+                    fst = os.lstat(path) if (not is_symlink and path == listed) else None
                 except OSError:
                     continue
+                f_key = (
+                    (fst.st_dev, fst.st_ino, fst.st_ctime_ns, fst.st_mtime_ns, fst.st_size)
+                    if (fst is not None and stat.S_ISREG(fst.st_mode))
+                    else None
+                )
+                cacheable = (
+                    use_cache
+                    and pre_key is not None
+                    and f_key == pre_key
+                    and fst is not None
+                    and fst.st_mtime < settle_cutoff
+                )
                 if not any(marker in raw for marker in _FAILURE_STATUS_MARKERS):
-                    if (
-                        use_cache
-                        and not is_symlink
-                        and path == listed
-                        and fst is not None
-                        and stat.S_ISREG(fst.st_mode)
-                        and fst.st_mtime < settle_cutoff
-                        and not any(marker in raw for marker in _ACTIVE_STATUS_MARKERS)
-                    ):
-                        f_key = (fst.st_dev, fst.st_ino, fst.st_ctime_ns, fst.st_mtime_ns, fst.st_size)
+                    if cacheable and f_key is not None and not any(marker in raw for marker in _ACTIVE_STATUS_MARKERS):
                         new_entry = (*f_key, "T")
                         if cache.get(cache_key) != new_entry:
                             cache[cache_key] = new_entry
@@ -3322,17 +3335,7 @@ def iter_terminal_status_records(
                 if not isinstance(state, dict) or "task_id" not in state:
                     continue
                 status = state.get("status")
-                if (
-                    use_cache
-                    and isinstance(status, str)
-                    and status not in ACTIVE_STATUSES
-                    and not is_symlink
-                    and path == listed
-                    and fst is not None
-                    and stat.S_ISREG(fst.st_mode)
-                    and fst.st_mtime < settle_cutoff
-                ):
-                    f_key = (fst.st_dev, fst.st_ino, fst.st_ctime_ns, fst.st_mtime_ns, fst.st_size)
+                if cacheable and f_key is not None and isinstance(status, str) and status not in ACTIVE_STATUSES:
                     new_entry = (*f_key, _encode_terminal_tag(state))
                     if cache.get(cache_key) != new_entry:
                         cache[cache_key] = new_entry

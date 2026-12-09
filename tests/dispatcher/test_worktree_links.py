@@ -7,6 +7,7 @@ import shutil
 import signal
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 import pytest
@@ -563,13 +564,24 @@ def test_ensure_skips_prune_on_warm_hit_when_trees_within_limit(tmp_path, monkey
 
     monkeypatch.setattr(site_deps, "prune", counting_prune)
 
-    # Warm hit with 1 tree (<= KEEP_TREES): skips prune and still materializes hard links.
+    # Fresh prune stamp + 1 tree (<= KEEP_TREES): warm hit skips prune and still materializes hard links.
+    (store / site_deps._PRUNE_STAMP_NAME).write_bytes(b"")
     res = site_deps.ensure(primary, wt1)
     assert res == {"state": "installed", "linked": 1, "copied": 0, "key": key}
     assert (wt1 / "site" / "node_modules" / "pkg" / "index.js").read_bytes() == b"module.exports = 1;\n"
     assert prune_calls == 0
 
-    # Exceeding KEEP_TREES triggers prune as before.
+    # Stale prune stamp (> _PRUNE_CADENCE_S): warm hit runs bounded-cadence prune to reclaim orphan blobs.
+    stale_ts = time.time() - site_deps._PRUNE_CADENCE_S - 60.0
+    os.utime(store / site_deps._PRUNE_STAMP_NAME, (stale_ts, stale_ts))
+    wt_cadence = tmp_path / "wt_cadence"
+    (wt_cadence / "site").mkdir(parents=True)
+    (wt_cadence / "site" / "package.json").write_text('{"name":"x"}', encoding="utf-8")
+    (wt_cadence / "site" / "package-lock.json").write_text('{"name":"x","lockfileVersion":3}', encoding="utf-8")
+    site_deps.ensure(primary, wt_cadence)
+    assert prune_calls == 1
+
+    # Exceeding KEEP_TREES triggers prune even with a fresh stamp.
     for idx in range(site_deps.KEEP_TREES):
         (store / "trees" / f"{idx:064d}.json").write_text(json.dumps({"entries": []}), encoding="utf-8")
     wt2 = tmp_path / "wt2"
@@ -577,7 +589,7 @@ def test_ensure_skips_prune_on_warm_hit_when_trees_within_limit(tmp_path, monkey
     (wt2 / "site" / "package.json").write_text('{"name":"x"}', encoding="utf-8")
     (wt2 / "site" / "package-lock.json").write_text('{"name":"x","lockfileVersion":3}', encoding="utf-8")
     site_deps.ensure(primary, wt2)
-    assert prune_calls == 1
+    assert prune_calls == 2
 
 
 pytestmark = pytest.mark.usefixtures("configured_roots")

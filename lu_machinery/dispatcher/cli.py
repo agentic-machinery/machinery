@@ -1030,7 +1030,7 @@ def _dispatch(args) -> int:
         if expected_head is not None
         else contextlib.nullcontext()
     )
-    prefetched_claude_ro: tuple[str | None, str | None, str | None, str | None] | None = None
+    prefetched_claude_ro: tuple[dict[str, str], str | None] | None = None
     overlap_claude_ro = (
         agent == "claude"
         and args.mode == "read-only"
@@ -1076,12 +1076,7 @@ def _dispatch(args) -> int:
                     repo, agent, task_id, start, args.cwd, args.worktree, **exact_start
                 )
                 try:
-                    prefetched_claude_ro = (
-                        probe_ro_env.get("CLAUDE_CONFIG_DIR"),
-                        probe_ro_env.get("HOME"),
-                        probe_ro_env.get("PATH"),
-                        ro_fut.result(),
-                    )
+                    prefetched_claude_ro = (probe_ro_env, ro_fut.result())
                 except Exception:
                     prefetched_claude_ro = None
         else:
@@ -1182,13 +1177,8 @@ def _dispatch(args) -> int:
     with record_refusal(args, agent, StartRefusal.BOUNDARY):
         if args.mode == "read-only" and not placed:
             current_env = _spec_env()
-            if (
-                prefetched_claude_ro is not None
-                and prefetched_claude_ro[0] == current_env.get("CLAUDE_CONFIG_DIR")
-                and prefetched_claude_ro[1] == current_env.get("HOME")
-                and prefetched_claude_ro[2] == current_env.get("PATH")
-            ):
-                refusal = prefetched_claude_ro[3]
+            if prefetched_claude_ro is not None and prefetched_claude_ro[0] == current_env:
+                refusal = prefetched_claude_ro[1]
             else:
                 refusal = providers.read_only_refusal(agent, current_env)
             if refusal:
