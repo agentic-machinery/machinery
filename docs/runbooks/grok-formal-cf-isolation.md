@@ -2,7 +2,7 @@
 
 Grok 4.7 runs through xAI's Grok CLI (operator decision 2026-12-05, #2133).
 For coding, run `dispatch --agent grok --model grok-4.7 --effort high`. Formal Grok
-review is on through `review_scheduler.endpoints.grok.formal_review_eligible` (C-10094). Use the
+review is controlled by `review_scheduler.endpoints.grok.formal_review_eligible` (C-10094). Use the
 reviewer resolver's eligible pick for a review of record. Grok's first 20 formal approvals each get a
 sampled second review; `closeout_cli approval-audit --endpoint grok` lists them.
 
