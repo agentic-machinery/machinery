@@ -1267,6 +1267,7 @@ class PlacementRun:
                     return self._close(record, "failed", refusal, commit_owner=True)
                 if (status := self._promote(record, staged, delivery)) is not None:
                     return status
+        assert delivery is not None  # ``_promote`` settles a run that publishes nothing
         return self._publish(delivery)
 
     def _promote(self, record: dict[str, Any], staged: Path, delivery: Mapping[str, str] | None) -> str | None:
