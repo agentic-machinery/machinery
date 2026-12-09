@@ -9,6 +9,13 @@ this file.
 
 ## [Unreleased]
 
+<a id="v0.1.106"></a>
+## [0.1.106] - 2026-12-09
+
+### Fixed
+
+- Register the Codex KubeDojo slot ([#2378](https://github.com/agentic-machinery/machinery/pull/2378))
+
 <a id="v0.1.105"></a>
 ## [0.1.105] - 2026-12-09
 
@@ -2601,7 +2608,8 @@ First release: the machinery extracted from learn-ukrainian as the installable `
 - Rollover confirms replacement bindings without a self-answered quiz. ([#65](https://github.com/learn-ukrainian/machinery/pull/65))
 - Deploy derives release identity from packaged bytes. ([#145](https://github.com/learn-ukrainian/machinery/pull/145))
 
-[Unreleased]: https://github.com/agentic-machinery/machinery/compare/v0.1.105...HEAD
+[Unreleased]: https://github.com/agentic-machinery/machinery/compare/v0.1.106...HEAD
+[0.1.106]: https://github.com/agentic-machinery/machinery/compare/v0.1.105...v0.1.106
 [0.1.105]: https://github.com/agentic-machinery/machinery/compare/v0.1.104...v0.1.105
 [0.1.104]: https://github.com/agentic-machinery/machinery/compare/v0.1.103...v0.1.104
 [0.1.103]: https://github.com/agentic-machinery/machinery/compare/v0.1.102...v0.1.103
