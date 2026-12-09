@@ -448,10 +448,11 @@ def test_placed_write_run_lands_its_peer_commits_only_on_its_own_branch(world, t
     monkeypatch.setattr(git, "_require_public_push", gate)
     real_git = git._verification_git
 
-    def remote_git(path, *args, **kwargs):  # another writer deletes the branch right after Git accepts the push
+    def remote_git(path, *args, **kwargs):  # the remote takes the push, the acknowledgment is lost, the branch goes
         out = real_git(path, *args, **kwargs)
         if case == "pushed_then_deleted" and args[:1] == ("push",):
             run_git(remote, "update-ref", "-d", args[-1].partition(":")[2])
+            raise subprocess.TimeoutExpired(["git", "push"], 1)
         return out
 
     monkeypatch.setattr(git, "_verification_git", remote_git)
@@ -521,9 +522,11 @@ def test_placed_write_run_lands_its_peer_commits_only_on_its_own_branch(world, t
         return
     record = world.supervise()
     advertised = run_git(world.repo, "ls-remote", str(remote), f"refs/heads/{branch}").split()
-    if case == "pushed_then_deleted":  # Git published the tip: never a refusal, and the attempt is named
+    if case == "pushed_then_deleted":  # the remote took the tip: never a refusal, and the attempt is named
         assert (record["status"], record["error"]) == ("failed", "placement_landing_unknown:remote_differs")
-        assert record["placement_landing_unconfirmed"]["ref"] == f"refs/heads/{branch}" and advertised == []
+        attempted = record["placement_landing_unconfirmed"]
+        assert attempted["ref"] == f"refs/heads/{branch}" and advertised == []
+        assert run_git(remote, "log", "-1", "--format=%P %s", attempted["tip"]) == f"{start} Placed change"
         return
     landed = case in {"lands", "granted_during_run", "cancel_during_landing"}
     if not landed:  # every refusal leaves nothing pushed and the task tree clean at its start head

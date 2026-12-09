@@ -1953,7 +1953,8 @@ def land_placed_commits(record: dict, tree: Path, bundle: Path,
     - the same privacy scans as an ordinary public push pass.
     The push leases the branch at that dispatch state, so it never overwrites or recreates other work. Only once
     the remote advertises the tip does the worktree fast-forward to it; a refusal before the push leaves the tree
-    clean at the start head, and one after it is ``placement_landing_unknown:<reason>`` naming what was pushed.
+    clean at the start head, and one after the push attempt is ``placement_landing_unknown:<reason>`` naming the ref
+    and tip it attempted: only the remote's next advertisement, never Git's exit status, shows what it took.
     Settlement then checks the pushed branch and owned paths as it does for every write worker.
     """
     from lu_machinery.dispatcher import ownership
@@ -2014,17 +2015,16 @@ def land_placed_commits(record: dict, tree: Path, bundle: Path,
         held = advertised()
         if held not in (expected, tip):
             raise refuse("remote_moved")
-        rejected = False  # only a push Git reports as failed can be a definite refusal
         if held != tip:
             try:
                 _require_public_push(tree, remote, ref, tip)
             except _Kept:
                 raise refuse("opsec") from None
-            try:
+            # Whatever Git reports, the remote may or may not have taken the update (an acknowledgment can be lost
+            # after the remote applied it): only what the remote advertises next decides.
+            with suppress(OSError, ValueError, subprocess.SubprocessError):
                 _verification_git(tree, "push", "--quiet", f"--force-with-lease={ref}:{expected or ''}", "--", remote,
                                   f"{tip}:{ref}", credential_remote=remote, timeout=VERIFICATION_FETCH_TIMEOUT)
-            except (OSError, ValueError, subprocess.SubprocessError):
-                rejected = True  # refused, or lost on the way: judged by what the remote advertises next
     except PlacedLandingRefused:
         raise
     except (OSError, ValueError, subprocess.SubprocessError) as exc:
@@ -2034,9 +2034,9 @@ def land_placed_commits(record: dict, tree: Path, bundle: Path,
     except (OSError, ValueError, subprocess.SubprocessError) as exc:
         raise unknown(f"verify_{type(exc).__name__}") from None
     if pushed != tip:
-        # A push Git accepted may have published the tip although the remote shows otherwise now (another writer
-        # moved or deleted the branch since): that outcome is unknown, never a refusal.
-        raise refuse("push_failed") if rejected and pushed == held else unknown("remote_differs")
+        # The push may have published the tip although the remote shows otherwise now (a lost acknowledgment, then
+        # another writer moving or deleting the branch): never a refusal, always the attempted ref and tip.
+        raise unknown("remote_differs")
     try:
         run("merge", "--quiet", "--ff-only", "--no-stat", tip)
     except (OSError, ValueError, subprocess.SubprocessError) as exc:
