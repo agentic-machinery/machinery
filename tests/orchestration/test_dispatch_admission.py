@@ -860,7 +860,7 @@ def test_probe_host_reads_meminfo_and_loadavg(tmp_path):
     assert probe.proc_available
     assert probe.mem_available_bytes == 2621440 * 1024
     assert probe.mem_available_gib == pytest.approx(2.5)
-    assert probe.load1 == 3.25
+    assert (probe.load1, probe.load5) == (3.25, 2.0)
     assert probe.cpu_steal_ticks == 8
     assert probe.cpu_total_ticks == 558
     snapshot = adm.AdmissionDecision(

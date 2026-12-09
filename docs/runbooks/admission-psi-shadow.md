@@ -106,22 +106,42 @@ memory falls below its floor, shared pool room falls below the largest
 write-worker reserve, disk reaches its refuse watermark, or CPU PSI crosses
 a stop threshold above.
 
-The cap rises by one after two cadence intervals of observed headroom while the
-live worker count reaches the cap, up to the ceiling. Headroom requires load at
-or below 70% of its hard admission threshold,
-available memory at least one reserve above its floor, shared pool room for two
-reserves, disk below its alert watermark, and CPU PSI below both recovery
-thresholds above. Samples more than one cadence apart start a fresh recovery
-window. A missing measurement, a sample that took longer than the cadence to
-collect, or values between the two bands holds the cap and clears recovery
-progress. The cadence limits observation gaps and changes during dispatch
-activity. It does not schedule sampling. These are cap adjustments only.
-Existing memory, disk, meter and other admission protections still decide whether
-a dispatch can start. Active workers finish normally if their count exceeds the
-new cap.
+The cap rises by one, up to the ceiling, when a sample shows headroom while the
+live worker count reaches the cap, and at least two cadence intervals have passed
+since the cap last changed. Headroom requires the 1-minute and 5-minute load
+averages at or below 70% of the hard load threshold, available memory at least
+one reserve above its floor, shared pool room for two reserves, CPU PSI avg10
+below its recovery threshold, and CPU PSI avg60 and avg300 below the avg60
+recovery threshold. Disk between the alert and refuse watermarks does not
+prevent a rise: the alert watermark warns operators and is not a capacity limit.
 
-The recovery window and separate thresholds follow the stabilization and tolerance
-mechanisms in [Kubernetes Horizontal Pod Autoscaling](https://kubernetes.io/docs/reference/kubernetes-api/autoscaling/horizontal-pod-autoscaler-v2/).
+Samples are taken only on dispatch attempts, however far apart they are. The
+scaler carries no headroom evidence from one sample to the next. The 5-minute
+load average and PSI avg300 are kept by the kernel whatever the sampling rate,
+so one sample shows whether the last few minutes were calm. Both are
+exponentially decaying averages, not strict windows: an old peak fades rather
+than dropping out. The cadence does not schedule sampling.
+
+These conditions hold the cap without changing it: a missing or non-finite
+measurement, a sample that took longer than the cadence to collect, a clock that
+moved backwards since the last sample, a headroom sample while live workers are
+below the cap, and values between the two bands. A floor or ceiling change
+clamps the cap at the next read (`bounds_changed`), and pressure halves it
+whatever the live worker count. The two-cadence spacing between changes is
+measured on the kernel's monotonic clock, so a wall-clock step cannot shorten
+it and time spent suspended does not count towards it. That clock restarts at
+boot: after a reboot the spacing counts at most the uptime, which never exceeds
+the real time since the last change. A stored stamp above the clock predates the
+boot and is replaced by the boot itself, so the uptime keeps counting after it
+passes the old stamp. A change recorded before that stamp existed waits two cadences from
+the next sample. These are cap adjustments only. Existing memory, disk, meter and other admission
+protections still decide whether a dispatch can start. Active workers finish
+normally if their count exceeds the new cap.
+
+The rate limit between increases and the separate thresholds follow the
+stabilization and tolerance mechanisms in [Kubernetes Horizontal Pod Autoscaling](https://kubernetes.io/docs/reference/kubernetes-api/autoscaling/horizontal-pod-autoscaler-v2/).
+The kernel averages are documented in [PSI](https://docs.kernel.org/accounting/psi.html)
+and in `proc_loadavg(5)` for `/proc/loadavg`.
 The one-slot increase and halving use the control rule described for congestion
 in [RFC 5681](https://www.rfc-editor.org/rfc/rfc5681.html).
 Requiring occupied slots before increasing the cap adapts the experimental TCP
