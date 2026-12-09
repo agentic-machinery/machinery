@@ -1,8 +1,9 @@
 # Gemini Launcher Runbook
 
 > **Gemini may drive epics (2026-10-08 approval)** through `start-gemini-driver.sh`
-> (see `docs/runbooks/epic-orchestrator-roster.md`). Design input and designated approval
-> stay with `gpt-6.2-sol` and `claude-opus-5-5`. Standalone sessions take bounded, fully
+> (see `docs/runbooks/epic-orchestrator-roster.md`). Design input stays
+> with `gpt-6.2-sol` and `claude-opus-5-5`; designated approval is the Opus / Sol / Neon High
+> council (`operator-expectations.md` item 12). Standalone sessions take bounded, fully
 > specified work and Ukrainian content review.
 
 ## Launcher
@@ -65,4 +66,4 @@ Use `lu_machinery.fleet.usage show` to verify credits, quota windows, and availa
 
 ## Advisor Approval Gate
 
-All architecture, file layout, and process decisions require designated approval: the operator, or the designated advisors (**Opus 5.5** `claude-opus-5-5` and **Sol 6.2** `gpt-6.2-sol`) agreeing; when one of them authored the proposal, the other's approval completes it; a proposal by any other agent, Gemini included, needs both; if they disagree, the operator decides. When Gemini is the driver of record, it owns task breakdown and fleet routing for its stream; architecture, layout and process changes still need designated approval.
+All architecture, file layout, and process decisions require designated approval: the operator, or the designated council (**Opus 5.5** `claude-opus-5-5`, **Sol 6.2** `gpt-6.2-sol` and **Neon High** `gemini-4-neon-high`): the member from the author's family is excluded and both remaining members approve, so a Gemini-authored proposal needs Opus and Sol; an author from no member's family needs two members; a split goes to the operator (`operator-expectations.md` item 12). When Gemini is the driver of record, it owns task breakdown and fleet routing for its stream; architecture, layout and process changes still need designated approval.

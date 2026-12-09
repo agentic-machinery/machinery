@@ -110,10 +110,8 @@ Folk content **review** uses the review-loop Ukrainian seats (no DeepSeek, and G
 
 **Recommended against as a driver seat (least-bite — the live `model_catalog.orchestrator_seats` policy is authoritative):**
 - **Fable 5.1** — parked: not routed by default, explicit pin only (`--model claude-fable-5-1`); reintroduction or a successor model is an operator decision. **Opus 5.5 is the orchestrator and complex-coding/deep-review dispatch seat**
-  (`claude-opus-5-5`). Designated approval is given by the operator, or when
-  `claude-opus-5-5` and `gpt-6.2-sol` agree; when one of them authored the proposal, the
-  other's approval completes it; a proposal by any other agent needs both; if they
-  disagree, the operator decides.
+  (`claude-opus-5-5`). Designated approval is given by the operator, or by
+  the council of `claude-opus-5-5`, `gpt-6.2-sol` and `gemini-4-neon-high` (`operator-expectations.md` item 12).
 - **Kimi** — retired (OO-58, #11327). Do not dispatch K2.7, `k3-256k` or K3. **Codex** was
   dropped on 2026-07-22 for its 272K window, then **re-added on 2026-07-23** as the named
   harness / infra / devops alternate: HydrationCapsuleV1's score-from-memory and small capsule
@@ -234,8 +232,8 @@ teaches the message-plane and cross-family review loop.
 A driver escalates instead of deciding solo when it hits: (1) an architecture/layout/process
 change, (2) a contested cross-family verdict, (3) a fragile fix whose right layer is unclear,
 (4) a high-risk route that would trip the `model_catalog.yaml` risk floor, or (5) a repo-wide
-safety interruption of another lane. Advisors for those calls: **Opus 5.5 @ high, Sol 6.2 @ high**; designated approval needs them to
-agree; when one of them authored the proposal, the other's approval completes it; any other author needs both; the operator decides if they disagree.
+safety interruption of another lane. Advisors for those calls: **Opus 5.5 @ high, Sol 6.2 @ high**; designated approval is
+the council of `claude-opus-5-5`, `gpt-6.2-sol` and `gemini-4-neon-high` (`operator-expectations.md` item 12).
 
 Everything else the driver runs to completion and reports past-tense — no "should I?" menus.
 
