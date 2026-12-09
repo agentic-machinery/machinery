@@ -1543,7 +1543,7 @@ class AttemptBoundary:
         for name in list(env):
             if name.lower() in {"http_proxy", "https_proxy", "all_proxy", "no_proxy"}:
                 env.pop(name)
-        wrapped = wrap_argv_with_sandbox(argv, self.sandbox)
+        bwrap_mounts: list[str] = []
         if self.sandbox.mechanism == "linux-bwrap":
             # A private procfs supports native executable discovery without
             # exposing host processes, descriptors, cwd or environment.
@@ -1551,7 +1551,7 @@ class AttemptBoundary:
             for alias, target in aliases.items():
                 if not any(alias.is_relative_to(root) for root in self.sandbox.read_roots):
                     shell_mounts.extend(["--dir", str(alias.parent), "--symlink", str(target), str(alias)])
-            wrapped[-len(argv) : -len(argv)] = [
+            bwrap_mounts = [
                 *masks,
                 *shell_mounts,
                 "--ro-bind",
@@ -1570,7 +1570,9 @@ class AttemptBoundary:
                 # aliases or the Git skeleton its own hooks read.
                 *(("--remount-ro", "/") if self.consumer or shell_review else ()),
             ]
-        return wrapped, env
+        # The wrapper applies these before it seals a state-root stub read-only:
+        # an interpreter alias may live under the state root ($LU_PYTHON).
+        return wrap_argv_with_sandbox(argv, self.sandbox, bwrap_mounts=bwrap_mounts), env
 
     def verify_seat(self, cmd: list[str], env_overrides: dict[str, str]) -> None:
         """Probe CLI compatibility and effective MCP inside the full OS boundary."""
