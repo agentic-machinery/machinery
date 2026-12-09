@@ -843,10 +843,12 @@ def test_hook_bootstrap_uses_the_bound_interpreter(release, product, tmp_path, e
 
 
 def test_review_validator_refused_in_isolated_review_worktree(product, tmp_path, binding):
-    """Defect class: a full review boundary omits the runtime its seat's commands name.
+    """Defect class: a full review boundary omits the runtime its seat's commands name,
+    or adds its mounts after the state root is sealed read-only.
 
-    Claude's guarded Bash and Codex's `.venv/bin/python` validator must start inside
-    the boundary, through a managed Python's directory link, while the guards still refuse.
+    Claude's guarded Bash, dispatched from an interpreter under the state root, and
+    Codex's `.venv/bin/python` validator must start inside the boundary, through a
+    managed Python's directory link, while the guards still refuse.
     """
     base = Path(os.path.realpath(binding.python))
     managed = tmp_path / "managed-python"  # like a managed Python's minor-version link
@@ -874,7 +876,9 @@ def test_review_validator_refused_in_isolated_review_worktree(product, tmp_path,
         {"command": '"$CLAUDE_PROJECT_DIR"/.claude/hooks/enforce-venv.sh', "onFailure": "block"},
         *({"command": f"lu-machinery-hook-v2 {mode}", "onFailure": "block"} for mode in CLAUDE_GUARD_MODES),
     ]}]}}))
-    alias = tmp_path / "runtime-alias"
+    # The fleet interpreter ($LU_PYTHON) lives under the state root, which the
+    # wrapper seals read-only: its alias must be created before that seal.
+    alias = Path(binding.data["state_root"]) / "runtime-alias"
     alias.symlink_to(binding.python.parent.parent, target_is_directory=True)
     result = subprocess.run(
         [str(alias / "bin/python"), "-I", "-B", "-c", """
