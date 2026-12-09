@@ -3,7 +3,11 @@
 from __future__ import annotations
 
 import json
+import logging
 import math
+import threading
+from collections.abc import Mapping
+from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -25,6 +29,25 @@ _ACCOUNT_A_NAMES = frozenset({None, "", "sub", "a-sub", "codex", "codex:a"})
 _ACCOUNT_B_NAMES = frozenset({"b-sub", "b", "codex:b"})
 _RESERVE_KEYS = frozenset({"schema_version", "provider", "remaining_resets", "confirmed_at", "expires_at"})
 
+# Compare weekly readings before the previous scheduled reset, with room for
+# timestamp jitter. Require a drop of at least five points to at most 5% used.
+_RESET_DROP_PCT = 5.0
+_RESET_BOUNDARY_S = 300
+_log = logging.getLogger(__name__)
+RESET_CREDIT_SOURCES = {
+    "claude:a": "codexbar_oauth",
+    "claude:b": "codexbar_oauth",
+    "codex:a": "codex_native",
+    "codex:b": "codex_native",
+    "agy:gemini": "agy_cli_usage",
+    "agy:claude_gpt": "agy_cli_usage",
+    "grok": "grok_native",
+    "cursor": "cursor_native",
+}
+RESET_CREDIT_REASONS = frozenset({
+    "inventory_not_reported", "source_unavailable", "inventory_invalid", "meter_stale", "reset_observed",
+})
+
 
 def utc_datetime(value: object) -> datetime | None:
     """Parse explicit UTC timestamps; naive and non-UTC offsets are rejected by design.
@@ -40,6 +63,111 @@ def utc_datetime(value: object) -> datetime | None:
     if parsed.tzinfo is None or parsed.utcoffset() != UTC.utcoffset(parsed):
         return None
     return parsed.astimezone(UTC)
+
+
+def _iso(moment: datetime) -> str:
+    return moment.isoformat().replace("+00:00", "Z")
+
+
+def _inventory(raw: Mapping[str, Any]) -> tuple[datetime, tuple[str | None, ...]] | None:
+    count, expiries = raw.get("available_count"), raw.get("expires_at")
+    fetched = utc_datetime(raw.get("fetched_at"))
+    if type(count) is not int or not isinstance(expiries, list) or not 0 <= count == len(expiries) <= 64 or fetched is None:
+        return None
+    valid: list[str | None] = []
+    for expiry in expiries:
+        stamp = utc_datetime(expiry)
+        if expiry is not None and stamp is None:
+            return None
+        valid.append(_iso(stamp) if stamp is not None else None)
+    return fetched, tuple(valid)
+
+
+@dataclass(frozen=True)
+class _ResetReading:
+    at: datetime
+    scheduled: datetime
+    used: float
+    inventory: tuple[str | None, ...] | None
+
+
+class ResetObservations:
+    """Keep the last weekly reading and inferred reset for each metered pool."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._previous: dict[str, _ResetReading] = {}
+        self._events: dict[str, tuple[datetime, tuple[str | None, ...] | None]] = {}
+
+    def newer_than(self, pool: str, seen_at: object) -> bool:
+        """Whether a cached budget predates a scheduled probe's reset observation."""
+        with self._lock:
+            event = self._events.get(pool)
+        seen = utc_datetime(seen_at)
+        return event is not None and (seen is None or seen < event[0])
+
+    def read(
+        self, pool: str, *, raw: object = None, fresh: bool = False, stale: bool = False,
+        used: object = None, at: object = None, scheduled: object = None, now: datetime,
+    ) -> dict[str, Any]:
+        """Return a typed inventory and the time a possible early reset was first seen."""
+        source = RESET_CREDIT_SOURCES[pool]
+        inventory = _inventory(raw) if isinstance(raw, Mapping) else None
+        signature = tuple(sorted(inventory[1], key=lambda value: value or "")) if inventory else None
+        stamp, reset = utc_datetime(at), utc_datetime(scheduled)
+        with self._lock:
+            if (
+                fresh and stamp is not None and reset is not None and stamp < reset
+                and 0 <= (now - stamp).total_seconds() <= MAX_PROVIDER_AGE_SECONDS
+                and not isinstance(used, bool) and isinstance(used, (int, float)) and 0 <= used <= 100
+            ):
+                current = _ResetReading(stamp, reset, float(used), signature)
+                self._observe(pool, current)
+            event = self._events.get(pool)
+
+        result: dict[str, Any] = {"source": source}
+        if event is not None:
+            result["last_used_at"] = _iso(event[0])
+        if event is not None and inventory is not None and inventory[1] and (
+            (stamp or inventory[0]) < event[0] or event[1] == signature
+        ):
+            return {**result, "status": "stale", "reason_code": "reset_observed"}
+        if inventory is not None and (stale or (now - inventory[0]).total_seconds() > MAX_PROVIDER_AGE_SECONDS):
+            return {**result, "status": "stale", "reason_code": "meter_stale"}
+        if not fresh:
+            return {**result, "status": "unavailable", "reason_code": "source_unavailable"}
+        if isinstance(raw, Mapping) and raw.get("source") == source:
+            status, reason = raw.get("status"), raw.get("reason_code")
+            if status in ("stale", "unavailable") and isinstance(reason, str) and reason in RESET_CREDIT_REASONS:
+                return {**result, "status": status, "reason_code": reason}
+        if raw is None:
+            reason = "source_unavailable" if source == "codex_native" else "inventory_not_reported"
+            return {**result, "status": "unavailable", "reason_code": reason}
+        if inventory is None or inventory[0] > now:
+            return {**result, "status": "unavailable", "reason_code": "inventory_invalid"}
+        fetched, expiries = inventory
+        live = [expiry for expiry in expiries if expiry is None or (utc_datetime(expiry) or now) > now]
+        return {**result, "status": "ok", "available_count": len(live), "expires_at": live, "fetched_at": _iso(fetched)}
+
+    def _observe(self, pool: str, reading: _ResetReading) -> None:
+        previous = self._previous.get(pool)
+        if previous is not None and reading.at <= previous.at:
+            return
+        if (
+            previous is not None and reading.used <= _RESET_DROP_PCT
+            and previous.used - reading.used >= _RESET_DROP_PCT
+            and (previous.scheduled - reading.at).total_seconds() > _RESET_BOUNDARY_S
+            and (reading.at - previous.at).total_seconds() <= 2 * MAX_PROVIDER_AGE_SECONDS
+        ):
+            # A matching inventory can have a newly fetched timestamp while the
+            # provider catches up. Withhold it until the provider's list changes.
+            signature = previous.inventory if previous.inventory is not None else reading.inventory
+            self._events[pool] = reading.at, signature
+            _log.info("early quota reset observed: pool=%s observed_at=%s", pool, _iso(reading.at))
+        self._previous[pool] = reading
+
+
+RESET_OBSERVATIONS = ResetObservations()
 
 
 def codex_reserve_account(value: object) -> str:

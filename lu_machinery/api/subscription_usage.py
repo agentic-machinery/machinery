@@ -206,7 +206,7 @@ def _failure_metadata(data: dict[str, Any]) -> dict[str, Any]:
     }
 
 
-def _record_probe_result(provider: str, data: dict[str, Any] | None) -> bool:
+def _record_probe_result(provider: str, data: dict[str, Any] | None) -> dict[str, Any] | None:
     """Persist only usable capacity; retain failures as diagnostic metadata.
 
     A CodexBar error is an observation about the failed probe, not a capacity
@@ -219,16 +219,26 @@ def _record_probe_result(provider: str, data: dict[str, Any] | None) -> bool:
             failure = _failure_metadata(data)
             for key in keys:
                 _last_failure_data[key] = failure
-        return False
+        return None
 
     assert data is not None  # narrowed by _is_usable_capacity
     snapshot = dict(data)
+    if provider in _CODEX_LABEL_BY_USAGE_KEY:
+        # Record the early reset on the scheduled probe, even without a budget
+        # reader. The budget uses this same observation when projecting inventory.
+        from lu_machinery.fleet.reset_reserve import RESET_OBSERVATIONS  # noqa: PLC0415  # lazy-ok: import cycle
+
+        pool = CODEX_ACCOUNT_USAGE_KEYS[_CODEX_LABEL_BY_USAGE_KEY[provider]]
+        snapshot["reset_credits"] = RESET_OBSERVATIONS.read(
+            pool, raw=snapshot.get("reset_credits"), fresh=True, used=snapshot.get("weekly_used_pct"),
+            at=snapshot.get("fetched_at"), scheduled=snapshot.get("weekly_resets_at"), now=datetime.now(UTC),
+        )
     observed_at = time.monotonic()
     for key in keys:
         _last_failure_data.pop(key, None)
         cache_set(f"codexbar_usage:{key}", snapshot)
         _last_good_data[key] = (observed_at, snapshot)
-    return True
+    return snapshot
 
 
 def _stored_usage_keys(provider: str) -> tuple[str, ...]:
@@ -400,14 +410,14 @@ def refresh_provider_usage_data(
                         "code": "FETCH_ERROR",
                     },
                 )
-            if _record_probe_result(provider, data):
+            if (snapshot := _record_probe_result(provider, data)) is not None:
                 # The explicit fresh caller may use only a confirmed capacity
                 # sample. Failed probes remain available through
                 # get_provider_usage_data() as diagnostic metadata.
                 for key in _stored_usage_keys(provider):
                     if key in requested:
                         refreshed[key] = _with_observation_metadata(
-                            data,
+                            snapshot,
                             freshness="fresh",
                             age_s=0.0,
                             provider=key,

@@ -101,17 +101,30 @@ function planCell(plan) {
   return text(`${name} · renews ${plan.next_renewal_on} (in ${plan.days_to_renewal} d)`, plan.days_to_renewal <= 3 ? "warn" : "muted");
 }
 
-function bankedCell(banked) {
-  if (!banked || banked.status !== "ok" || typeof banked.count !== "number") return text("not reported", "muted");
-  const items = (Array.isArray(banked.items) ? banked.items : []).filter(item => !item.expired)
-    .map(item => `${item.count}× ${item.kind || "reset"}${item.expires_on ? `, expires ${String(item.expires_on).slice(0, 10)}` : ""}`);
-  return text(`${banked.count}${items.length ? ` (${items.join("; ")})` : ""}`, banked.count ? "ok" : "");
+const RESET_SOURCES = {codexbar_oauth: "CodexBar OAuth", codex_native: "Codex", agy_cli_usage: "AGY /usage",
+  grok_native: "Grok", cursor_native: "Cursor"};
+const RESET_REASONS = {inventory_not_reported: "no reset credit inventory", source_unavailable: "meter unavailable",
+  inventory_invalid: "invalid inventory", meter_stale: "stale inventory", reset_observed: "awaiting updated inventory"};
+
+function resetCreditsCell(inventory, snapshotStale) {
+  const seen = reportedReset(inventory?.last_used_at);
+  const event = seen ? [`early reset seen ${relative(inventory.last_used_at)}`] : [];
+  if (snapshotStale) return text(["stale inventory", ...event].join(" · "), "muted");
+  if (inventory?.status !== "ok" || !Number.isSafeInteger(inventory.available_count)) {
+    const reason = RESET_REASONS[inventory?.reason_code] || "no inventory reading";
+    return text([reason, RESET_SOURCES[inventory?.source], ...event].filter(Boolean).join(" · "), "muted");
+  }
+  const expiries = (inventory.expires_at || []).map(expiry => {
+    const time = reportedReset(expiry);
+    return expiry === null ? "no expiry" : time ? `expires ${time.toISOString().replace(".000Z", "Z")}` : "expiry unknown";
+  });
+  return text([inventory.available_count, ...expiries, ...event].join(" · "), inventory.available_count ? "ok" : "");
 }
 
 const SUBSCRIPTION_HEADERS = ["Account", "Weekly resets", "Weekly left", "Headroom", "5-hour", "Other windows",
   "Credits", "Banked resets", "Plan · renews or ends", "Sign-in", "Reading"];
 
-function subscriptionRows(subs, logins) {
+function subscriptionRows(subs, budget, logins) {
   const staleAfter = subs.stale_after_s;
   const hidden = [];
   const groups = (Array.isArray(subs.providers) ? subs.providers : []).map(provider => {
@@ -132,7 +145,7 @@ function subscriptionRows(subs, logins) {
           sessionCell(usage.session),
           extraCell(usage),
           creditsCell(usage.credits),
-          bankedCell(row.banked_resets?.source === "provider" ? usage.banked_resets : row.banked_resets),
+          resetCreditsCell(budget?.pools?.[POOL_IDS_BY_LABEL[row.account]]?.reset_credits, budget?.diagnostics?.stale),
           planCell(row.plan),
           signInCell(row.account, logins),
           readingCell(row.reading, staleAfter),
@@ -216,6 +229,7 @@ function cursorUsage(budget) {
       ? text(`${pct(remaining)} left`) : text(`Unavailable (${reason})`, "muted");
     return [text(label), reading];
   });
+  rows.push([text("Free resets"), resetCreditsCell(cursor?.reset_credits, budget?.diagnostics?.stale)]);
   return table(["Cursor window", "Remaining"], rows, true);
 }
 
@@ -223,6 +237,7 @@ function cursorUsage(budget) {
 // AGY's Claude/GPT quota as its own pool, with the same verdict the alerts read.
 const POOL_LABELS = {"claude:a": "Claude a", "claude:b": "Claude b", "codex:a": "Codex a", "codex:b": "Codex b",
   "agy:gemini": "AGY Gemini", "agy:claude_gpt": "AGY Claude/GPT", grok: "Grok+Cursor"};
+const POOL_IDS_BY_LABEL = Object.fromEntries(Object.entries(POOL_LABELS).map(([id, label]) => [label, id]));
 const POOL_VERDICTS = {
   weekly_used_up: "EXHAUSTED · weekly window used up",
   session_used_up: "EXHAUSTED · 5-hour window used up",
@@ -263,34 +278,17 @@ function poolSessionCell(session) {
   return text(`${pct(session.used_pct)} used${reset}`, session.used_pct >= 99 ? "bad" : "");
 }
 
-function poolFreeResetsCell(account, staleAfter, snapshotStale) {
-  if (!account) return text("unknown · no account reading", "muted");
-  const banked = account.banked_resets;
-  if (banked?.source !== "provider" || banked.status !== "ok" || !Number.isSafeInteger(banked.count) || banked.count < 0) {
-    return text("unknown · meter has no reset credit inventory", "muted");
-  }
-  const state = readingState(account.reading?.status, account.reading?.age_s, staleAfter);
-  if (snapshotStale || state === "stale") return text("unknown · stale meter reading", "muted");
-  if (state !== "fresh") return text("unknown · meter reading unavailable", "muted");
-  const items = (banked.items || []).map(item => reportedReset(item.expires_on)).filter(Boolean);
-  const expiries = items.map(expiry => `expires ${expiry.toISOString().replace(".000Z", "Z")}`);
-  if (items.length < banked.count) expiries.push("expiry unknown");
-  return text([banked.count, ...expiries].join(" · "), banked.count ? "ok" : "");
-}
-
 const POOL_HEADERS = ["Pool", "Verdict", "Weekly: actual vs target", "Back at", "5-hour", "Free resets", "In flight"];
 
-function burnPlan(budget, subs) {
+function burnPlan(budget) {
   const pools = budget?.pools;
   if (!pools || typeof pools !== "object") return unknown("pool view: the routing budget did not answer");
   // A stale reading or a stale routing snapshot hides its figures, as the account table below does.
   const snapshotStale = budget.diagnostics?.stale === true;
   const hidden = text("hidden (stale reading)", "muted");
-  const accounts = new Map((subs?.providers || []).flatMap(provider => provider.accounts || [])
-    .map(account => [account.account, account]));
   const rows = Object.entries(POOL_LABELS).map(([id, label]) => {
     const pool = pools[id] || {status: "unknown", pace_reason: "no_account_row"};
-    const freeResets = poolFreeResetsCell(accounts.get(label), subs?.stale_after_s, snapshotStale);
+    const freeResets = resetCreditsCell(pool.reset_credits, snapshotStale);
     const flight = snapshotStale ? hidden
       : text(typeof pool.in_flight === "number" ? String(pool.in_flight) : "unknown", typeof pool.in_flight === "number" ? "" : "muted");
     if (snapshotStale || pool.stale === true) {
@@ -311,11 +309,11 @@ function renderUsage(subs, budget, logins) {
   const api = budget ? table(["API account", "Balance / spend", "Reading", ""], apiRows(budget), true)
     : unknown("API account balances: the routing budget did not answer");
   if (!subs) return burnPlan(budget) + unknown("subscription account snapshot unavailable") + cursorUsage(budget) + api;
-  const {groups, hidden} = subscriptionRows(subs, logins);
+  const {groups, hidden} = subscriptionRows(subs, budget, logins);
   const facts = subs.sources?.plan_facts;
   const notes = [];
   if (facts?.reason_code) {
-    notes.push(`Plan facts: ${facts.reason_code === "not_configured" ? "not configured" : facts.reason_code}; renewal, plan and banked resets show unknown.`);
+    notes.push(`Plan facts: ${facts.reason_code === "not_configured" ? "not configured" : facts.reason_code}; renewal and plan show unknown.`);
   }
   const cache = subs.sources?.usage_cache;
   if (cache && cache.status !== "ok") notes.push(`Usage cache: ${cache.status}.`);
@@ -330,7 +328,7 @@ function renderUsage(subs, budget, logins) {
     : '<p class="muted">None.</p>';
   const models = subs.catalog_models;
   const catalog = Array.isArray(models) ? escapeHtml(models.join(", ") || "No current models.") : "Catalog unavailable.";
-  return burnPlan(budget, subs) + subsTable + cursorUsage(budget) + notes.map(note => `<p class="muted">${escapeHtml(note)}</p>`).join("") + api
+  return burnPlan(budget) + subsTable + cursorUsage(budget) + notes.map(note => `<p class="muted">${escapeHtml(note)}</p>`).join("") + api
     + `<p class="muted"><strong>Current catalog models.</strong> ${catalog}</p>`;
 }
 
