@@ -14,10 +14,11 @@ implementation splits into PRs.
 
 1. **Use one host-side operating config with one writer.** The CTO edits a working copy, then runs
    `python -m lu_machinery.ops_config apply --file <copy> --reason <text>`. `apply` validates the
-   copy and installs it atomically as the active snapshot. It keeps every installed version and
-   appends one audit row. Admission, the reviewer resolver, the account chooser and the Monitor
-   read the active snapshot at every decision. Nothing caches it, so a change applies to the next
-   decision with no restart.
+   copy, records it in the audit log and then installs it atomically as the active snapshot. It
+   keeps every installed version. Admission, the reviewer resolver, the account chooser and the
+   Monitor read the active snapshot at every decision. Nothing caches it, so a change applies to
+   the next decision with no restart. When no verified snapshot can be read, they refuse with a
+   typed reason; they never fall back to packaged values on an installed host.
 2. **Delete the sources it replaces in the same PRs** (design charter rule 6). Today the same
    operating choices live in five places:
    - the admission env file;
@@ -42,9 +43,10 @@ implementation splits into PRs.
    - owned paths;
    - the repository's registry role and its declared content paths.
 
-   The census in section 8.3 puts the unknown share at 7.1% of tasks over five days, all of it in
-   the learn-ukrainian monorepo. It also found that orchestrator coordination seats do not appear
-   in the task store at all.
+   A partial-classifier census over five days (section 8.3) leaves 6.8% of attempts unknown, all
+   in the learn-ukrainian monorepo. The full classifier's share is unmeasured until PR 2 runs it.
+   Orchestrator turns are 0.8% of attempts but 11.7% of worker-hours. Launcher seats (the CTO and
+   lane drivers) are outside the task store.
 5. **Report measured quantities only.** For each pool, activity and day the report shows tasks,
    worker-hours and token counts, and next to them the pool's measured drop. It does not allocate
    a pool percentage by priced tokens, because subscription quotas publish no token rate
@@ -55,7 +57,7 @@ implementation splits into PRs.
 
 | Option | Verdict | Evidence |
 | --- | --- | --- |
-| S0. Change nothing: edit the admission env file, the model pause file and the drain file. | Fails | The process environment wins over the env file (`dispatch_admission.py:1012-1023`). The private deployment role exports the same names into every seat's session environment, so editing the file changes nothing for a running seat, and a value exported for one seat beats the file (the card's one-seat raise to 13 while the file said 10). An invalid model pause file means "no pauses" (`model_pause.py:229-234`, docstring "a missing or invalid policy file means no pauses"), so a typo silently lifts every pause, against charter rule 7. Pauses match model patterns only, with no activity scope, so #2356 could not pause Neon reviews without also pausing Neon coding and had to edit the catalog. None of the three files is audited. |
+| S0. Change nothing: edit the admission env file, the model pause file and the drain file. | Fails | The process environment wins over the env file (`dispatch_admission.py:1012-1023`). For example, a seat started with `DISPATCH_MAX_LIVE_WRITE_WORKERS=6` in its environment keeps 6 when the file is edited to 4, while another seat follows the file: one host, two caps. An invalid model pause file means "no pauses" (`model_pause.py:229-234`, docstring "a missing or invalid policy file means no pauses"), so a typo silently lifts every pause, against charter rule 7. Pauses match model patterns only, with no activity scope, so #2356 could not pause Neon reviews without also pausing Neon coding and had to edit the catalog. None of the three files is audited. |
 | S1. Read one file directly at decision time, with an in-memory last-good copy. | Fails | Admission runs in short-lived dispatcher processes, so an in-memory last-good copy does not survive between decisions. Every reader that saw a new hash would have to write the audit row and the last-good copy, which gives several writers and no record of who changed what. |
 | **S2 (chosen). One `apply` writer installs validated snapshots; readers read the active snapshot.** | Chosen | One writer, one validation path and one audit row per change. Readers stay simple: open, check, parse. A rejected change never becomes active, so the last good values stay in force. The `kubectl apply` and Envoy runtime models (section 2) work the same way. |
 | S3. A service with an API, or a feature-flag product. | Rejected | It adds a daemon and its availability becomes a dispatch dependency, for a single-host fleet with one editor. |
@@ -66,8 +68,8 @@ implementation splits into PRs.
 | --- | --- |
 | Kubernetes Horizontal Pod Autoscaler (<https://kubernetes.io/docs/concepts/workloads/autoscaling/horizontal-pod-autoscale/>) | The scaler acts only inside operator bounds: a configured minimum and maximum. The bounds are configuration and the controller owns the current value. Scale-down is stabilized (default window 300 seconds) and scaling policies limit the rate of change. Here, `floor`, `ceiling` and `cadence_s` come from the operating config, and the #2355 scaler keeps its own state. A new bound clamps the current value at the next decision. |
 | RFC 5681 §3.1, TCP congestion control, updated by RFC 9438 (<https://www.rfc-editor.org/rfc/rfc5681>) | The #2355 rule, halve on pressure and add one after headroom, is additive increase and multiplicative decrease. The design keeps it and configures only its bounds and cadence. |
-| OpenFeature flag evaluation and resolution reasons (<https://openfeature.dev/specification/sections/flag-evaluation>, <https://openfeature.dev/specification/types>) | Every evaluation returns a value together with a reason, and an abnormal evaluation returns the default with an error reason. Here, each decision records `ops_config.state` (`active`, `previous`, `defaults`) and the snapshot hash, so a fallback is always visible in the receipt. |
-| Envoy runtime (<https://www.envoyproxy.io/docs/envoy/latest/configuration/operations/runtime>) | "The runtime directory should be immutable and symlink changes should be used to orchestrate updates." Envoy reloads on an atomic swap without a restart. Here, `apply` writes an immutable, content-addressed snapshot and swaps the `active` pointer atomically. |
+| OpenFeature flag evaluation and resolution reasons (<https://openfeature.dev/specification/sections/flag-evaluation>, <https://openfeature.dev/specification/types>) | Detailed evaluation returns the value with evaluation details. On abnormal execution it returns the default with a mandatory error code, and the reason should indicate an error. This design makes a stronger contract of its own: every decision records `ops_config.state` (`active`, `previous`, `unavailable`, `uninitialized`), the snapshot hash and a reason, so no fallback or refusal is invisible. Unlike OpenFeature, it never substitutes a default after installation (section 4.4). |
+| Envoy runtime (<https://www.envoyproxy.io/docs/envoy/latest/configuration/operations/runtime>) | "The runtime directory should be immutable and symlink changes should be used to orchestrate updates." Envoy reloads when the symlink root changes, so values change while it runs. Here, `apply` writes an immutable, content-addressed snapshot and swaps the `active` pointer atomically. |
 | Feature toggles, "Ops toggles" and "Managing the carrying cost" (<https://martinfowler.com/articles/feature-toggles.html>) | Operational toggles control system behaviour, and long-lived toggles carry a cost, so limit the inventory and give toggles expiry dates. Here, every override has a mandatory `until` no more than 14 days ahead, and expired entries are inert. |
 | Google SRE Workbook, ch. 14 "Configuration Design and Best Practices" (<https://sre.google/workbook/configuration-design/>) | Validate configuration semantically "to the maximum extent possible" before it applies. Here, `apply` runs the full schema, range and cross-field validation before install, with typed refusals. |
 | Kubernetes auditing (<https://kubernetes.io/docs/tasks/debug/debug-cluster/audit/>) | Audit is a chronological record of who did what and when. Here, each `apply` appends actor, time, reason, previous and new hash, and changed keys. |
@@ -78,13 +80,13 @@ implementation splits into PRs.
 | Area | Fact |
 | --- | --- |
 | Admission limits | Defaults are constants in `lu_machinery/config.py:13-142`. `dispatch_admission.load_thresholds` (`:1012`) merges the env file (`$XDG_CONFIG_HOME/learn-ukrainian/dispatch-admission.env`, `:977`) under the process environment. It re-reads both on every call with no cache. An invalid value raises `ValueError` and the dispatch fails closed. There is no last-good copy and no audit. `evaluate()` (`:3430`) applies the write cap at `:3543`. `host_admission.reserve` re-runs it under the admission lock with the limits already read (`host_admission.py:935-943`). |
-| #2355 scaler | PR #2357 (open, head `37fd31d9e`) adds `DISPATCH_WRITE_SCALER_FLOOR`, `_CEILING` and `_CADENCE_S` to the same env channel, plus a `WriteScalerConfig` on `Thresholds`. The scaler is off whenever `DISPATCH_MAX_LIVE_WRITE_WORKERS` is set. Its pressure signals are host-only: load, memory, the memory pool, disk and CPU PSI. |
+| #2355 scaler | PR #2357 (open; this design is pinned to its head `84ec0b1d8`) adds `DISPATCH_WRITE_SCALER_FLOOR`, `_CEILING` and `_CADENCE_S` to the same env channel, plus a `WriteScalerConfig` on `Thresholds`. The scaler is off whenever `DISPATCH_MAX_LIVE_WRITE_WORKERS` is set. Its signals are host-only: load, memory, the memory pool, disk and CPU PSI. `_effective_write_limit` already clamps the stored limit to `[floor, ceiling]` on every read. The read-only path returns `reason: current_limit`. A sampled step whose clamp changed the limit records `reason: bounds_changed` in the receipt it stores as `last_change`. Growth by one needs two cadences of headroom with the live write workers at the limit; below the limit the condition is `capacity_available`. Pressure halves the limit at most once per cadence. |
 | Model pauses | `model_pause.py` reads `model-pause.json` (`LU_MODEL_PAUSE_FILE`). Pauses are fnmatch on model ids with an `until` field; headroom stops are keyed on lane usage. Readers: resolver `_hard_exclusion_reason` (`reviewer_resolver.py:1188`), dispatch v2 `headroom.check_plan` (`headroom.py:15`) and `target_admission._refuse_paused` (`:574`). An invalid file means no pauses. |
 | Role policy | `model-roles.json` holds bans and trials. It fails closed when malformed (`model_pause.py:93-104`). It is not an operating toggle: entries carry decision references and review dates (section 4.6). |
 | Drain plans | `subscriptions.read_drain_plans` reads the file named by `CTO_CODEX_DRAIN_FILE` (`subscriptions.py:679`). A plan is per pool: `deadline`, `after`, `conserve`, `cto_reserve_pct`, bound to `window_resets_at`. An invalid entry marks that pool's plan invalid. |
 | Pool pace | `pool_pace.yaml` holds the provider facts (`reset_model`, `window_hours`, `route`) and one operating choice, `deplete_within_hours: 84` for `claude:a` and `claude:b` (an operator order of 2026-12-05). The verdicts come from `subscriptions.pool_status` (`:1151-1285`): `target_verdict` is `behind`, `on_target`, `exhausted` or `unknown`. The served view adds `extra_workers` (`state_router.py:950-961`). `dispatcher/pool_pace.choose` (`:83`) runs unpinned work on the account furthest behind pace and takes a `refusal(label)` callback. |
 | Reviewer resolver | The catalog is loaded once at import (`reviewer_resolver.py:613`, `model_catalog.py:1097`, `lru_cache`), so an override cannot live in catalog data. The rotation is `selection_score=(recent review count, rung, index)` (`:2185`). Fit is `fit_key` (`:2207`). The receipt carries a per-candidate trace with `status` and `reason` (`closeout_cli.py:687-706`). |
-| Usage records | The model-stats rows (`batch_state/model-stats/rows.jsonl`, `model-stats-row.v1`, one row per settled task) carry harness, model, `role` (`write` or `review`), `class` (research family, or review `profile/risk`), repo, tokens (fresh input, cached input, output), `allowance.pool` and duration. Telemetry `task.settled` carries `mode`. There are four pool vocabularies: `subscriptions.POOL_IDS`, the allowance pools, the quota-history slots and the runtime routing pools. |
+| Usage records | The model-stats rows (`batch_state/model-stats/rows.jsonl`, `model-stats-row.v1`, one row per settled task) carry harness, model, `role` (`write` or `review`), `class` (research family, or review `profile/risk`), repo, tokens (fresh input, cached input, output), `allowance.pool` and duration. Telemetry `task.settled` carries `mode`. An orchestrator turn is stored with `mode: workspace-write` (`dispatcher/cli.py:706`) and an `orchestrator` field (`cli.py:1316`). Model-stats reads keep the latest row per `task_id` (`model_stats_rows.read_rows`, `:1983`), although a task id can be reused after a never-spawned run. There are four pool vocabularies: `subscriptions.POOL_IDS`, the allowance pools, the quota-history slots and the runtime routing pools. |
 | Daily delivery | A host timer runs `lu_machinery.telemetry.process_report` at 06:00 UTC and publishes it to `claude-cto` (`docs/runbooks/agent-telemetry.md:227-229`). |
 
 ## 4. The operating config
@@ -96,8 +98,13 @@ implementation splits into PRs.
   - `snapshots/<sha256>.json`: immutable installed versions, mode 0600, named by the SHA-256 of
     their bytes;
   - `active`: a symbolic link to one snapshot, swapped with `rename(2)`;
-  - `audit.jsonl`: append-only, one row per `apply`;
+  - `audit.jsonl`: append-only, one row per `init`, `apply`, `rollback` or `recover`. It is the
+    commit log;
   - `apply.lock`: the `flock` that serializes writers.
+
+  The directory exists only after `init` (below). Readers treat a missing directory as
+  `uninitialized` and refuse (section 4.4). That makes loss of the whole directory fail closed
+  too.
 
   This directory is outside every Git checkout and every release, so a change needs neither.
   `LU_OPS_CONFIG_DIR` names another directory; tests use it.
@@ -106,18 +113,40 @@ implementation splits into PRs.
   comments, so every override carries a `reason` field instead. A structured field is better than
   a comment here because the audit and the Monitor can show it.
 - **Writer:** `python -m lu_machinery.ops_config apply --file <copy> --reason <text> [--dry-run]`.
+  The package has a `__main__.py` for this entry point.
   1. It refuses to run inside a dispatched task (`ops_config_refused: dispatched_worker`, from
      the dispatch task-id environment). Operating decisions belong to the CTO and the operator
      (rules core P6). The fleet's model is cooperative: one OS user, so an accident is prevented
      and a deliberate act is attributed, not blocked.
   2. It validates (section 4.3) and prints the changed keys and the overrides that become active.
-  3. Under `apply.lock`, it writes the snapshot with `O_EXCL`, fsyncs it, swaps `active`, and
-     appends the audit row. A second `apply` waits for the lock and records the first one's hash
-     as its `previous_sha256`.
-  4. `--dry-run` stops after step 2.
+  3. Under `apply.lock` it commits in three steps, in this order:
+     1. **Snapshot.** It writes `snapshots/<sha256>.json` through a temporary file, `fsync` and
+        `rename`. If that name already exists (a retry, or a rollback to an earlier version), it
+        verifies that the existing bytes hash to the name and reuses the file. A mismatch refuses
+        with `ops_config_snapshot_corrupt`.
+     2. **Commit point.** It appends the audit row and `fsync`s it. From here the change is
+        committed.
+     3. **Activate.** It swaps `active` with `rename(2)` and `fsync`s the directory.
 
-  `show` prints the active snapshot, its hash and its state. `history` lists the audit rows.
-  `rollback --to <sha256> --reason <text>` re-applies a previous snapshot through the same path.
+     An interruption before step 2 leaves at most an unreferenced snapshot, and the retry reuses
+     it. An interruption between steps 2 and 3 leaves a committed row whose hash is not yet
+     active. `show` reports this as `pending_activation`, and the next `apply`, `rollback` or
+     `recover` completes the swap first (roll forward). The invariant is that `active` only ever
+     names a snapshot whose audit row is durable. `show` checks this invariant, and the Monitor
+     status reports it.
+  4. `--dry-run` stops after validation (step 2).
+
+  The other writing commands (`rollback`, `init`, `recover`) use the same lock and commit
+  order; `show` and `history` only read:
+  - `show` prints the active snapshot, its hash, its state and the invariant check.
+  - `history` lists the audit rows.
+  - `rollback --to <sha256> --reason <text>` re-applies an earlier snapshot.
+  - `init --file <copy> --reason <text>` creates the directory with its first snapshot and
+    refuses if the directory exists.
+  - `recover --reason <text>` completes a `pending_activation` swap, or re-points `active` at
+    the newest audited snapshot that passes the checks. It never writes new content.
+  - `import-legacy --out <copy>` writes a working copy from today's sources (section 10, the
+    cutover) for the CTO to read and apply.
 - **Who edits:** the CTO. That is the card's outcome, approved by the operator on 2026-12-09.
   New policy still needs approval under rules core P6; the config holds the values that policy
   leaves to the CTO.
@@ -174,9 +203,24 @@ There is deliberately **no per-seat limit**. Admission protects one shared host.
 one seat's dispatches lets two seats see different caps on the same memory and CPU. That
 inconsistency is what this card found, so the schema cannot express it.
 
-### 4.3 Validation (all at `apply`; the same checks at every read)
+### 4.3 Validation
 
-Each check fails with a typed reason (`ops_config_invalid:<code>:<json path>`):
+Each check fails with a typed reason (`ops_config_invalid:<code>:<json path>`). There are two
+sets of checks:
+
+- **Snapshot checks:** integrity, schema, types and ranges. They depend on neither the clock nor
+  the catalog. `apply` runs them and every read runs them again.
+- **Apply-time checks:** these depend on the moment of the change or on the installed catalog,
+  so only `apply` runs them:
+  - the `until` bounds;
+  - target resolution against the catalog and `POOL_IDS`.
+
+At read time an override is in force, expired, or unresolved (section 4.4). None of these
+invalidates a snapshot, its other overrides or its limits.
+
+A release that tightens a snapshot-check range could invalidate the live snapshot. The install
+step of every release therefore runs `show` from the new release first. That command validates
+the live snapshot with the new code, and an invalid result stops the install.
 
 - Size and file:
   - at most 64 KiB;
@@ -201,13 +245,15 @@ Each check fails with a typed reason (`ops_config_invalid:<code>:<json path>`):
 - Overrides:
   - `id` is unique and matches `[a-z0-9][a-z0-9-]{0,47}`;
   - `action` is `pause` or `prefer`;
-  - `target` has exactly one kind (section 6.1) and its value resolves: a pattern must match at
-    least one catalog model, and a seat, route or pool must exist in the catalog or `POOL_IDS`;
+  - `target` has exactly one kind (section 6.1; snapshot check). Its value resolves: a pattern
+    must match at least one catalog model, and a seat, route or pool must exist in the catalog
+    or `POOL_IDS` (apply-time check only);
   - `activities` is a non-empty subset of the vocabulary in section 8.1, or the field is absent,
     which means all activities;
-  - `until` is an explicit-UTC ISO time, later than now at apply, and at most 14 days ahead;
+  - `until` is an explicit-UTC ISO time (snapshot check). It is later than now and at most 14
+    days ahead (apply-time check only);
   - `when` is optional and only on `pause`: `{"pool": <POOL_IDS value>, "used_pct_at_least": 0..100}`
-    (the migrated headroom stop, section 4.6);
+    (the migrated headroom stop, section 4.6). The pool's resolution is checked at apply time;
   - `reason` and `decided_by` are non-empty, and `decided_by` is an issue or decision reference.
 - Cross-field warning, not a refusal: the `apply` output names every review ladder risk and
   every catalog role a pause leaves with no unpaused route. The resolver and admission then fail
@@ -221,33 +267,42 @@ of cost as today's per-decision env-file read.
 
 | Condition | `state` | Values used | Alert |
 | --- | --- | --- | --- |
-| `active` resolves to a snapshot that passes validation | `active` | active | none |
-| `active` is missing, unreadable or invalid (corruption or a hand edit of a snapshot) | `previous` | the first snapshot that validates, walking the audit rows newest first | telemetry `ops_config.fallback` (unique per hash per hour) and Monitor status `degraded` |
-| no snapshot validates, or the directory does not exist (a fresh host) | `defaults` | `config.py` defaults; no overrides; packaged pace targets; no plans | the same event, plus Monitor status `defaults` |
+| `active` resolves to a snapshot that passes the snapshot checks | `active` | active | none |
+| `active` is missing, unreadable or invalid (corruption or a hand edit of a snapshot) | `previous` | the newest audited snapshot that passes the snapshot checks, walking the audit rows newest first. Every one of them was a verified, committed state. | telemetry `ops_config.fallback` (unique per hash per hour) and Monitor status `degraded` |
+| the directory exists but no audited snapshot passes the checks | `unavailable` | none: admission refuses new dispatches with `ops_config_unavailable`, and the resolver and account chooser fail closed with the same code | the same event, plus Monitor status `unavailable` |
+| the directory does not exist (before `init`) | `uninitialized` | none: the same refusals, with `ops_config_uninitialized: run python -m lu_machinery.ops_config init` | Monitor status `uninitialized` |
 
-- **Fail closed, and say why** (charter rule 7). Every fallback is reported in the decision
-  receipt: `ops_config: {sha256, state, reason}`. Nothing falls back silently.
-  - The defaults are the conservative packaged values. For example, the write cap is 2, below any
-    configured value.
-  - The `defaults` row drops overrides, which are narrowing, so losing them widens selection back
-    to the catalog. That widening is bounded by the catalog and policy. It is always visible as
-    `state: defaults`, and it happens only when every installed snapshot is unreadable. `apply`
-    keeps all snapshots, so that needs storage loss.
-  - The alternative is to refuse all dispatch and review while the config is unreadable. That
-    turns a storage fault into a fleet stop, and the CTO's repair does not need a dispatch.
-    Recorded as a decision (section 12, D3).
-- **Expiry is evaluated at read time.** An expired override is inert. The `show` output and the
-  Monitor list overrides that expire within 24 hours. `apply` drops expired overrides from the
-  installed snapshot and reports them, so the inventory does not grow.
+- **Fail closed, and say why** (charter rule 7). Every decision receipt carries
+  `ops_config: {sha256, state, reason}`.
+  - `previous` reuses only a verified state that was committed. It never uses a value no one
+    installed.
+  - When no verified state exists, operating limits and restrictions are unknown. Admission,
+    the resolver and the account chooser then refuse with a typed reason instead of granting
+    permission. Packaged values never replace an installed configuration. Without this rule, a
+    pause or a lowered cap could silently stop applying.
+  - Running workers are not affected. The CTO repairs the state with `rollback`, `apply` or
+    `recover`, none of which needs a dispatch.
+  - A fresh host or a test fixture starts with `init`. The package ships `seed.v1.json`, an
+    empty config with every default and no overrides, for the clean-machine drill and for tests
+    (charter rule 4).
+  - An omitted optional key inside a valid snapshot still takes its documented default from
+    `config.py`. That is an explicit default for omitted input, which charter rule 7 allows.
+- **Expiry and resolution are evaluated at decision time, after the snapshot checks.** An
+  expired override is inert. So is an override whose target no longer exists after a catalog
+  change: the thing it paused is gone under that name. `show` and the Monitor list it as
+  `unresolved_target`. The snapshot keeps its hash, its other overrides and its limits. The `show` output and
+  the Monitor list overrides that expire within 24 hours. The next `apply` drops expired
+  overrides from the snapshot it installs and reports them, so the inventory does not grow.
 - **Consistency within a decision:** the admission check and its locked reserve use the same
   `OpsConfig`, as they share `Thresholds` today. The decision record carries its hash.
 
 ### 4.5 Audit record
 
-`audit.jsonl` holds one row per apply or rollback, schema `ops-config-audit.v1`:
+`audit.jsonl` holds one row per `init`, `apply`, `rollback` or `recover`, schema
+`ops-config-audit.v1`:
 
 - `at`, `actor` (the seat identity the launcher exports, or `operator` when none is set);
-- `action` (`apply` or `rollback`), `previous_sha256`, `sha256`;
+- `action`, `previous_sha256`, `sha256`;
 - `changed`: JSON pointers with old and new values; override bodies are referenced by id;
 - `reason`.
 
@@ -265,7 +320,7 @@ receipts carry only the override `id`, the hash and a public-safe code. This fol
 
 | Source today | Disposition |
 | --- | --- |
-| Admission env file and `DISPATCH_*` threshold variables in the process environment | Replaced by `admission`. `load_thresholds` stops reading the environment and the env file for these names. Tests pass `Thresholds` directly or point `LU_OPS_CONFIG_DIR` at a temporary directory. The private deployment role that writes the env file and the session environment is retired at cutover (section 10, step 6). |
+| Admission env file and `DISPATCH_*` threshold variables in the process environment | Replaced by `admission`. `load_thresholds` stops reading the environment and the env file for these names. Tests pass `Thresholds` directly or point `LU_OPS_CONFIG_DIR` at a temporary directory initialized from the seed. Any deployment tooling that still writes these names is retired at cutover (section 10). |
 | #2357 scaler env variables | Replaced by `admission.write_workers.scaled`. |
 | `model-pause.json` `pauses` | Replaced by `overrides` with `action: pause`. |
 | `model-pause.json` `headroom` | Replaced by `overrides` with `action: pause` and `when: {"pool": <id>, "used_pct_at_least": n}`. The existing rule that unknown or stale usage refuses carries over unchanged. |
@@ -278,20 +333,24 @@ receipts carry only the override `id`, the hash and a public-safe code. This fol
 
 - `load_thresholds()` becomes `thresholds_from(ops_config.read())`. Every key keeps its current
   meaning, range and default.
-- The scaler from #2357 keeps its algorithm and its state file, and reads only its bounds from
-  `admission.write_workers.scaled`. On each decision under the admission lock:
-  - the limit in effect is `clamp(state.limit, floor, ceiling)`, so a lowered ceiling applies at
-    the next decision, as HPA applies a lowered maximum;
-  - a raised floor applies the same way;
-  - the clamp is recorded as `last_change.cause: "bounds"` in the scaler's existing receipt;
+- The scaler from #2357 (pinned head `84ec0b1d8`) keeps its algorithm, its state file and its
+  receipt shape unchanged. PR 1b changes only where `floor`, `ceiling` and `cadence_s` come from:
+  `admission.write_workers.scaled`. The existing code already applies a new bound as HPA applies
+  a new maximum:
+  - every read clamps the stored limit to `[floor, ceiling]`. The read-only path reports
+    `reason: current_limit`;
+  - a sampled step whose clamp changed the limit stores `reason: bounds_changed` in its
+    `last_change` receipt;
   - `cadence_s` is read on each decision, so a new cadence governs the next step.
+  If #2357 changes this contract before it lands, PR 1b follows the landed code and states the
+  difference in its body.
 - **The scaler responds to host pressure only, and pacing does not drive it.** Pool pace decides
   *which* pool work runs on (section 7), not how many workers the host runs. A pool behind its
   target is a reason to steer work to it. If the host has headroom, the scaler already grows to
   `ceiling`. Coupling the host cap to pace would turn a slow pool into idle CPU, or a fast pool
   into a held host, and owner order #1936 forbids holding a pool that has headroom however fast it
   burns (`subscriptions.py:603`).
-- Order: #2357 lands first with its env variables (it is in flight). PR 1 here switches its source
+- Order: #2357 lands first with its env variables (it is in flight). PR 1b switches its source
   to the operating config in the same change that switches every other threshold.
 
 ## 6. Routing overrides
@@ -322,8 +381,22 @@ express this today.
     `dispatcher/checks.py:141`).
   - In dispatch it runs in `headroom.check_plan` and `target_admission._refuse_paused`, which are
     today's model-pause readers.
-  - In account choice it runs as the `refusal(label)` callback of `pool_pace.choose`: a paused
-    pool's account is not chosen for unpinned work.
+  - In account choice it applies to the final label, not only to paced candidates.
+    `pool_pace.choose` keeps the default without calling `refusal(label)` when the budget is
+    unreadable, stale or malformed, has no paced route, has an unknown pace, or has no account
+    behind pace (`pool_pace.py:105-147`). So `dispatcher/cli.choose_account` (`cli.py:616`)
+    checks the chosen label after `choose` returns:
+    1. If the label is not paused, it is kept.
+    2. Otherwise it takes the first label that is unpaused and that `admission.account_refusal`
+       accepts: by largest positive deficit when the record has deficits, then in sorted label
+       order. The record notes `source: "override"` and the override id.
+    3. If no account of the agent qualifies, the dispatch is refused with
+       `OPS_OVERRIDE_PAUSED:<id>` before launch.
+
+    `refusal(label)` also gets the check, so a paced choice never lands on a paused label. A
+    pinned `--claude-account` or `--codex-account` on a paused pool is refused, the same rule
+    as a pinned reviewer. Reviews keep the default account (`review_keeps_default`). For them
+    the resolver's pause decides, because it judges the candidate on that account.
   - The refusal code is `OPS_OVERRIDE_PAUSED:<id>`.
 - **`prefer`** reorders and never admits. In the resolver it adds a leading term to
   `selection_score`: 0 for a preferred candidate, 1 otherwise. It acts only among candidates with
@@ -347,8 +420,13 @@ express this today.
   `ops_override_preferred: <id>` to `selected`.
 - Dispatch: the refusal goes through `admission.record_refusal` (the existing path), with the
   override id.
-- Telemetry: `ops_config.override_applied {override_id, sha256, decision: resolver|admission|account, task_id, outcome}`,
-  through `telemetry.emit.append_event`. The daily report counts these events per override.
+- Telemetry: `ops_config.override_applied {override_id, sha256, decision: resolver|admission|account, task_id, outcome}`
+  and `ops_config.fallback {state, sha256, reason}`, through `telemetry.emit.append_event`. That
+  writer accepts only the event types in its fixed registry (`telemetry/emit.py:189`, checked at
+  `:279`). The producer PR of each event therefore adds the event type, its validation and its
+  scope (public: ids, hashes and codes only) to `telemetry/emit.py`, with tests that the event is
+  emitted and read back. PR 1a adds `ops_config.fallback` and PR 3 adds
+  `ops_config.override_applied`. The daily report counts the override events per override.
 
 ## 7. Pacing
 
@@ -360,6 +438,12 @@ express this today.
 
   The operating config changes no verdict logic. It owns the two operating inputs: the per-pool
   target (`pacing.pools`) and the plans (`pacing.plans`).
+- **Omission keeps today's meaning.** Without `deplete_within_hours`, the pool's target is its
+  reset (`subscriptions._model_target`, `:983`). A configured value keeps today's bound: it must
+  be greater than zero and at most the pool's packaged `window_hours`
+  (`subscriptions.py:861-870`). PR 4 removes the field from `pool_pace.yaml`. Before that, the
+  cutover's `import-legacy` copies today's two values (84 hours for `claude:a` and `claude:b`)
+  into `pacing.pools`, so installing PR 4 changes no target.
 - **Steering, not holding.** Pace acts through routing:
   - unpinned dispatches already go to the account furthest behind (`pool_pace.choose`);
   - a pool that runs out early is handled by a `pause` or `prefer` override for the activities
@@ -368,9 +452,9 @@ express this today.
 - **Decision for the operator (section 12, D1):** `claude:a` and `claude:b` are set to deplete
   within 84 hours of a 168-hour window, by the order of 2026-12-05. This means they run out half
   way by design. That fits "used up close to its reset" only if the 84-hour target exists to catch
-  provider early resets (#1936). If the target is the reset itself, drop the two
-  `deplete_within_hours` entries in the first `apply` after PR 4. The design makes this a
-  one-line operating change either way.
+  provider early resets (#1936). If the target is the reset itself, remove the two
+  `deplete_within_hours` entries with one `apply` after the cutover. Omission means the reset, so
+  this is a one-line operating change either way.
 
 ## 8. Activity classification
 
@@ -392,7 +476,9 @@ One pure function, `classify(record) -> (activity, rule_id)`, in
 `lu_machinery/telemetry/activity.py`, returns the first rule that matches. It reads only existing
 task-record fields:
 
-1. `R-orch`: `mode == "orchestrator"` → `coordination`.
+1. `R-orch`: the record has an `orchestrator` field → `coordination`. Dispatch rewrites an
+   orchestrator turn's mode to `workspace-write` (`dispatcher/cli.py:706`) and stores
+   `orchestrator: {"stream": ...}` (`cli.py:1316`), so the rule reads that field, never `mode`.
 2. `R-review`: the record is review-typed (`REVIEW_TASK_FLAG_FIELDS`,
    `task_record_store.py:49`):
    - `language_lane.is_ukrainian_review(record)` (`review/language_lane.py:14`: the `ukrainian`
@@ -410,64 +496,94 @@ task-record fields:
    - `other`: `readonly-recon`, `recon`, `mechanical-classification`, `classification`, `triage`.
 
    The table is packaged with the module. A family not in the table falls through.
-4. `R-role`: `research_role`, normalized by `model_pause.normalize_role`:
+4. `R-role`: `research_role` after `model_pause.normalize_role` (`model_pause.py:68-75`). The
+   rule matches that function's canonical outputs: it maps `driver` to `driving`,
+   `implementation` to `authoring`, `advisory` to `advice` and `reviewer` to `review`, and passes
+   other values through.
+   - `driving` → `coordination`;
    - `review` (untyped) → as in `R-review`;
+   - `advice`, `recon`, `classification` or `triage` → `other`;
    - `writer` → `writing`;
-   - `implementation` in a write mode → `R-paths`, then `coding`;
-   - `advisory` or `recon` → `other`;
-   - `driver` → `coordination`.
-5. `R-paths`: write mode with `owned_paths`, matched against the repository's declared content
-   globs (`review_scheduler.lesson_content_paths`):
+   - `authoring` or any other value decides nothing and falls through.
+
+   Admission and settlement call the same function on the same record fields, so both see the
+   same activity.
+5. `R-paths`: write mode with `owned_paths` in a repository that declares content globs
+   (`review_scheduler.lesson_content_paths`; after PR 2, kube-dojo and the learn-ukrainian
+   monorepo):
    - all paths inside → `writing`;
    - none inside → `coding`;
-   - mixed → `unknown`.
-6. `R-repo`: the repository declares no content paths and its role is not `public-content`
-   (machinery, infra, labs, hramatka) → `coding` in a write mode, `other` read-only.
-   A `public-content` repository → `writing` in a write mode, `writing_review` read-only. Read-only
-   non-review work there is a check round in the KubeDojo pipeline.
+   - mixed → `unknown`. This precedes `R-repo`, so a kube-dojo write with mixed paths is
+     `unknown`, not `writing`.
+6. `R-repo`, by repository:
+   - a `public-content` repository (kube-dojo) → `writing` in a write mode, `writing_review`
+     read-only. Read-only non-review work there is a check round of the KubeDojo pipeline;
+   - a repository that declares no content globs (machinery, infra, labs, hramatka) → `coding`
+     in a write mode, `other` read-only;
+   - a repository that declares content globs but is not `public-content` (the monorepo) decides
+     nothing.
 7. Otherwise → `unknown`.
 
 The same function runs at admission, where it gives the activity that override scopes match, and
 in the resolver. The resolver builds a review-shaped record from its inputs: repository, review
 profile and language lane.
 
-### 8.3 Census and the expected unknown share
+### 8.3 Census: a partial-classifier observation
 
-The census was measured on this host on 2026-12-09 at about 07:35Z, over the settled tasks that started a
-provider. The data joins telemetry `task.settled` events (for `mode`) with the model-stats rows (for
-role, class, repo and tokens). It covers 2026-12-04 to 2026-12-08, 4,055 tasks. The days before that
-lack `provider_started_at`.
+**Data.** The census was measured on this host on 2026-12-09, against the registry and catalog
+at `origin/main` 219e54af6. It joins two sources on (`task_id`, `run_nonce`):
 
-It applied rules `R-orch`, `R-review`, `R-family` and `R-repo` only. The model-stats rows do not
-carry `research_role` or `owned_paths`, and this task may not read other tasks' records. `R-role`
-and `R-paths` can only move tasks out of `unknown`, so the figures are an upper bound on it.
+- the telemetry `task.settled` events, for `mode` and duration;
+- the model-stats rows, for `role`, `class`, repo and tokens.
 
-| Activity | Tasks | Share | Worker-hours | Share | Output tokens share |
+It covers 2026-12-04 to 2026-12-08: 4,055 attempts that started a provider, all of which
+joined. Earlier days lack `provider_started_at`.
+
+**Rules, and how they differ from section 8.2.** The data carries neither `research_role`,
+`owned_paths` nor the `orchestrator` field. This task may not read other tasks' records.
+
+- `R-orch` used a stand-in for the `orchestrator` field: a task id of the form
+  `turn-<lane>-<n>` with no suffix. Orchestrator turns are named that way, and their children
+  carry suffixes.
+- `R-review`, `R-family` and `R-repo` were applied as written. The monorepo was treated as
+  having its PR 2 content globs, so its tasks without a family stayed `unknown`.
+- `R-role` and `R-paths` were not applied.
+
+**Results.**
+
+| Activity | Attempts | Share | Worker-hours | Share | Output tokens share |
 | --- | ---: | ---: | ---: | ---: | ---: |
 | writing_review | 2,182 | 53.8% | 220.1 | 15.0% | 44.7% |
 | code_review | 745 | 18.4% | 71.7 | 4.9% | 10.2% |
-| writing | 465 | 11.5% | 648.4 | 44.2% | 24.7% |
-| **unknown** | **289** | **7.1%** | **218.1** | **14.9%** | **6.7%** |
+| writing | 448 | 11.0% | 552.6 | 37.7% | 22.7% |
+| **unknown** | **275** | **6.8%** | **142.2** | **9.7%** | **5.8%** |
 | coding | 239 | 5.9% | 295.8 | 20.2% | 11.7% |
 | other | 135 | 3.3% | 11.5 | 0.8% | 2.0% |
-| coordination | 0 | 0% | 0 | 0% | 0% |
+| coordination | 31 | 0.8% | 171.6 | 11.7% | 2.9% |
 
-Per day, the unknown share of tasks was 11.1%, 5.8%, 14.1%, 6.2% and 3.7%. **Every unknown task is
-in the learn-ukrainian monorepo** (`public`). It has no `lesson_content_paths` entry, and most of
-its writes have no research family. Expected after PR 2 adds the monorepo's content globs and
-`R-paths`: below 5% of tasks. PR 2 measures the actual figure on the first full day.
+- Per day, the unknown share of attempts was 10.7%, 5.6%, 13.5%, 5.9% and 3.3%.
+- Every unknown attempt is in the learn-ukrainian monorepo: 172 read-only and 103
+  workspace-write.
+- Without `R-repo`, field-only rules left 58.4% unknown. Almost all of that was KubeDojo pipeline
+  rounds (task ids `turn-kd-*` with suffixes), which carry no family.
 
-Without `R-repo`, field-only rules left 58.4% unknown. Almost all of that was KubeDojo pipeline
-rounds (task ids `turn-kd-*`), which carry no family. `R-repo` is what makes the classification
-usable.
+**What it does not show.** The full classifier's unknown share is **unmeasured**, and the
+figure above is not a bound on it in either direction:
+
+- `R-role` and `R-paths` decide many monorepo tasks;
+- `R-paths` also sends mixed-path kube-dojo writes to `unknown` before `R-repo` can decide them.
+
+PR 2 runs the full classifier on the task records of its first full day and reports the
+measured share in its body. That figure is the baseline for the card's denominator week.
 
 ### 8.4 Known limits (stated, not hidden)
 
-- **Coordination is outside the task store.** No task in the census ran in `orchestrator` mode.
-  The CTO and lane drivers run as launcher seats, and their usage appears in no task record. The
-  report therefore shows coordination from orchestrator tasks plus the **unattributed pool
-  residual**: the pool's measured drop that no task's allowance window covers. The residual
-  includes the seats. Attributing seat sessions directly is residual R1 (section 11).
+- **Launcher seats are outside the task store.** Orchestrator turns are dispatched tasks:
+  31 attempts and 171.6 worker-hours in the census. The CTO and lane drivers run as launcher
+  seats, and their usage appears in no task record. The report therefore shows `coordination`
+  from orchestrator turns, plus an **unattributed pool residual**: the pool's measured drop in
+  hours when no dispatched task ran on it, which includes the seats. Attributing seat sessions
+  directly is residual R1 (section 11).
 - **KubeDojo site-code reviews count as `writing_review`** under `R-review`, because KubeDojo
   reviews use the `code` profile for page PRs too. Bound: it affects only kube-dojo PRs outside the
   content globs. PR 5 counts them from the reviewed PR's paths, recorded by the verdict recorder,
@@ -481,15 +597,32 @@ usable.
 
 ### 9.1 Unit and sources
 
-- The unit is one settled task attempt (`task_id`, `run_nonce`). Reviews and bound formal review
-  attempts are dispatched tasks with their own records (`review-loop`, `dispatcher/review_attempt.py`),
-  so one source covers dispatches and review attempts.
-- The model-stats recorder (`model_stats_rows.record_settled`, its one writer) adds three derived
-  fields when it writes a row: `activity`, `activity_rule` and `pool`. `pool` is the canonical
-  `POOL_IDS` value from `subscription_meter(agent, model, account)`. The recorder already holds
-  the full task record at that point, and task records are pruned later, so deriving there keeps
-  the report independent of record retention. The existing `backfill` path fills old rows. These
-  are derived fields, never inputs: changing a rule re-derives them.
+- **Unit.** The unit is one settled task attempt, keyed by (`task_id`, `run_nonce`). Reviews and
+  bound formal review attempts are dispatched tasks with their own records (`review-loop`,
+  `dispatcher/review_attempt.py`), so one source covers both dispatches and review attempts.
+- **Derived fields.** The model-stats recorder (`model_stats_rows.record_settled`, the rows'
+  only writer) adds four derived fields when it writes a row: `activity`, `activity_rule`,
+  `activity_rules_version` and `pool`. It already holds the full task record at that point.
+  Task records are pruned later, so deriving there keeps the report independent of record
+  retention.
+- **Attempt-keyed reads.** `read_rows` keeps the latest row per `task_id` (`:1983`) and stays
+  as it is for its callers. The report reads through a new `read_attempt_rows`, which keeps the
+  latest row per (`task_id`, `run_nonce`). That keeps an attempt that a reused task id would
+  otherwise hide (a never-spawned run that settles and is relaunched under the same id).
+- **Backfill.** `backfill` keys its refresh on (`task_id`, `run_nonce`) and also rewrites a row
+  whose `activity_rules_version` differs from the module's. A rule change therefore re-derives
+  every retained row. A legacy row without a `run_nonce` is counted once under
+  `attempt_identity: unknown`, and its count is shown.
+- **Pool attribution.** Every attempt lands in exactly one pool bucket, and every bucket stays in
+  the denominator:
+  - a `POOL_IDS` value, when `subscription_meter(agent, model, account)` resolves (with
+    `grok+cursor` normalized to `grok`);
+  - `api:<agent>`, when the record names an API-key account (Claude or Codex API keys and other
+    accounts with no plan meter). `subscription_meter` returns `None` for these
+    (`dispatch_admission.py:2151-2179`). They have no plan meter, so their measured-drop columns
+    are `null`;
+  - `unresolved`, when the agent, model or account cannot be resolved. These are counted and
+    listed, never dropped.
 - The pool's measured drop per day comes from the hourly pool readings (`fleet/quota_history.py`),
   mapped to `POOL_IDS` by one table. That table also retires the allowance-pool and slot spellings
   in readers. The four vocabularies in section 3 shrink to one in the report.
@@ -504,7 +637,8 @@ For each UTC day, each pool and each activity:
 
 For each pool and day:
 
-- `measured_drop_pct_points`, or `null` across a reset;
+- `measured_drop_pct_points`, or `null` across a reset and for the `api:*` and `unresolved`
+  buckets;
 - `unattributed_drop_pct_points`: the measured drop during hours in which no dispatched task ran
   on that pool. It is a lower bound on seat use (section 8.4), because seats also spend during
   busy hours;
@@ -550,65 +684,117 @@ source it replaces in the same change.
 
 | # | PR | Owned paths | Risk | Depends on |
 | --- | --- | --- | --- | --- |
-| 1 | Operating config core plus admission limits and scaler bounds (AC-02) | `lu_machinery/ops_config/` (new: `__init__.py`, `schema.py`, `store.py`, `cli.py`); `lu_machinery/orchestration/dispatch_admission.py`; `lu_machinery/dispatcher/host_admission.py`; `lu_machinery/config.py` (defaults comment); `lu_machinery/state_paths.py`; `docs/runbooks/operating-config.md` (new); `docs/runbooks/admission-psi-shadow.md`; `MANIFEST.in`; `lu_machinery/agent_deploy/release.v1.json`; `tests/ops_config/` (new) and the existing admission tests under `tests/dispatcher/` | critical | #2357 merged |
-| 2 | Activity classifier and model-stats derived fields | `lu_machinery/telemetry/activity.py` (new); `lu_machinery/api/model_stats_rows.py`; `lu_machinery/config/model_catalog.yaml` (`lesson_content_paths` row for the monorepo); `MANIFEST.in`; `lu_machinery/agent_deploy/release.v1.json`; `tests/telemetry/` and `tests/api/` model-stats tests | medium | none |
-| 3 | Routing overrides in resolver, dispatch and account choice; model-pause file retired (AC-03) | `lu_machinery/ops_config/overrides.py` (new); `lu_machinery/review/reviewer_resolver.py`; `lu_machinery/agent_runtime/model_pause.py`; `lu_machinery/dispatcher/headroom.py`; `lu_machinery/agent_runtime/target_admission.py`; `lu_machinery/dispatcher/pool_pace.py`; `lu_machinery/dispatcher/cli.py`; `docs/runbooks/operating-config.md`; `tests/review/`, `tests/agent_runtime/` and `tests/dispatcher/` tests of those modules | critical | 1, 2 |
-| 4 | Pacing inputs: plans and targets move into the config; drain file retired | `lu_machinery/api/subscriptions.py`; `lu_machinery/config/pool_pace.yaml`; `lu_machinery/api/state_router.py` (`ops_config` status key); `docs/runbooks/operating-config.md`; `tests/api/` subscriptions and routing-budget tests | high | 1 |
-| 5 | Usage report, daily section and Monitor panel (AC-04) | `lu_machinery/telemetry/process_report.py`; `lu_machinery/api/model_stats_router.py`; `lu_machinery/api/route_contracts.py`; `lu_machinery/api/dashboards/model-stats.html`; `lu_machinery/fleet/quota_history.py` (pool-id table); `docs/runbooks/model-stats.md`; `tests/telemetry/` and `tests/api/` tests of those modules | medium | 2 |
-| 6 | Cutover (host, not a PR here): `apply` today's values; retire the private deployment role's admission env outputs, the model pause file and the drain file; verify | private deployment repository and host state | operator or infra lane | 1, 3, 4 installed |
+| 1a | Operating config store and CLI, inert: no reader uses it yet | `lu_machinery/ops_config/` (new: `__init__.py`, `__main__.py`, `schema.py`, `store.py`, `cli.py`, `legacy.py`, `seed.v1.json`); `lu_machinery/state_paths.py`; `lu_machinery/telemetry/emit.py` (`ops_config.fallback` event type); `docs/runbooks/operating-config.md` (new); `MANIFEST.in`; `lu_machinery/agent_deploy/release.v1.json`; `tests/ops_config/` (new); `tests/telemetry/` emit tests | high | none |
+| 1b | Admission limits and scaler bounds read from the config; env channel deleted (AC-02) | `lu_machinery/orchestration/dispatch_admission.py`; `lu_machinery/dispatcher/host_admission.py`; `lu_machinery/config.py` (defaults comment); `docs/runbooks/admission-psi-shadow.md`; `docs/runbooks/operating-config.md`; the existing admission tests under `tests/dispatcher/` | critical | 1a installed, #2357 merged |
+| 2 | Activity classifier, attempt-keyed model-stats fields and backfill | `lu_machinery/telemetry/activity.py` (new); `lu_machinery/api/model_stats_rows.py`; `lu_machinery/config/model_catalog.yaml` (`lesson_content_paths` row for the monorepo); `MANIFEST.in`; `lu_machinery/agent_deploy/release.v1.json`; `tests/telemetry/` and `tests/api/` model-stats tests | medium | none |
+| 3 | Routing overrides in resolver, dispatch and account choice; model-pause file reader retired (AC-03) | `lu_machinery/ops_config/overrides.py` (new); `lu_machinery/review/reviewer_resolver.py`; `lu_machinery/agent_runtime/model_pause.py`; `lu_machinery/dispatcher/headroom.py`; `lu_machinery/agent_runtime/target_admission.py`; `lu_machinery/dispatcher/pool_pace.py`; `lu_machinery/dispatcher/cli.py`; `lu_machinery/telemetry/emit.py` (`ops_config.override_applied` event type); `docs/runbooks/operating-config.md`; `MANIFEST.in`; `lu_machinery/agent_deploy/release.v1.json`; `tests/review/`, `tests/agent_runtime/`, `tests/dispatcher/` and `tests/telemetry/` tests of those modules | critical | 1a, 2 |
+| 4 | Pacing inputs: plans and targets read from the config; drain-file reader retired | `lu_machinery/api/subscriptions.py`; `lu_machinery/config/pool_pace.yaml`; `lu_machinery/api/state_router.py` (`ops_config` status key); `docs/runbooks/operating-config.md`; `tests/api/` subscriptions and routing-budget tests | high | 1a |
+| 5 | Usage report, daily section and Monitor panel (AC-04) | `lu_machinery/telemetry/process_report.py`; `lu_machinery/api/model_stats_router.py`; `lu_machinery/api/route_contracts.py`; `lu_machinery/api/dashboards/model-stats.html`; `lu_machinery/fleet/quota_history.py` (pool-id table); `docs/runbooks/model-stats.md`; `tests/telemetry/` and `tests/api/` tests of those modules | medium | 2, 3 |
 
-**Test plans** (each a proposed test, pending CTO approval; existing tests that pin changed
-behaviour are updated in the same PR):
+**Release and cutover order.** This order keeps every decision governed either by the legacy
+sources or by a verified snapshot that holds the same values. There is never a gap.
 
-- **PR 1**
+1. Install a release containing 1a. The CLI exists, and no reader uses it.
+2. Land 1b, 3 and 4. They should ship in one release, so that one import covers every switched
+   section. If they ship in separate releases, repeat steps 3 to 5 for each, for the sections
+   it switches.
+3. Before installing that release, seed the config from the live legacy sources:
+   1. run `import-legacy --out <copy>` and read the result;
+   2. run `init --file <copy>` (or `apply`) and confirm that `show` reports `active` with the
+      invariant intact;
+   3. make no legacy edit between this step and step 4.
+4. Install the release, then verify each reader: the admission receipt carries the snapshot
+   hash; `resolve-reviewer` and an account choice carry it too.
+   - Installing out of order fails visibly. The readers refuse with `ops_config_uninitialized`
+     and name the command to run. They never run on packaged values.
+5. Stop and roll back if a reader refuses, or a value differs from its legacy source.
+   - A config fault is fixed with `apply` or `rollback`.
+   - A code fault means reinstalling the previous release. That is safe because the legacy
+     sources are still in place.
+6. After one verified day, the infra lane retires the legacy sources: any deployment tooling
+   that writes the admission environment names, the model pause file and the drain file.
+
+**Test plans.** Each is a proposed test, pending CTO approval. Existing tests that pin changed
+behaviour are updated in the same PR.
+
+- **PR 1a**
   - Validation refuses each invalid class with its typed code: unknown key, duplicate key, both
-    `write_workers` forms, out-of-range values, wrong type, oversize, symlink, group-writable.
-    Defect class: invalid config accepted.
-  - `read()` falls back `active` → `previous` → `defaults`, and the receipt states which.
-    Defect class: silent fallback.
+    `write_workers` forms, out-of-range values, wrong type, oversize, symlinked or mismatched
+    snapshot, group-writable file. Defect class: invalid config accepted.
+  - An override whose `until` has passed leaves the snapshot valid. Its hash, other overrides
+    and limits are unchanged. Defect class: expiry invalidates config.
+  - The commit order holds under interruption:
+    - a crash before the audit append leaves the old `active` and a reusable snapshot;
+    - a crash after the append reports `pending_activation`, and the next writer rolls it
+      forward;
+    - a rollback to an existing hash reuses the verified file.
+
+    Defect class: an unaudited active config.
+  - `read()` returns `active`, `previous`, `unavailable` and `uninitialized` in their conditions.
+    Packaged values are never used once the directory exists. Defect class: silent fallback.
+  - `apply` refuses inside a dispatched task.
+  - `python -m lu_machinery.ops_config show` runs from the installed wheel. Defect class: a
+    missing entry point.
+  - An `ops_config.fallback` event is emitted and read back with public-only fields.
+  - `import-legacy` reproduces today's values from fixture legacy files.
+- **PR 1b**
   - A changed snapshot changes the next `evaluate()` in the same process with no restart.
     Defect class: stale cache.
   - The process environment no longer overrides the config. Defect class: dual source.
-  - A lowered ceiling clamps the scaler state at the next decision. Defect class: bounds ignored.
-  - `apply` refuses inside a dispatched task.
-  - Proof by running the change: in a temporary state root, call the admission entry point
-    (`host_admission.check`) from a scratch script, `apply` a new `fixed` cap, call it again in the
-    same process, and show the limit and the receipt hash change.
+  - With an uninitialized or unavailable config, admission refuses with the typed code.
+  - New bounds produce the scaler's existing receipts (`current_limit` on read, `bounds_changed`
+    on a sampled clamp). Defect class: bounds ignored.
+  - Proof by running the change:
+    1. in a temporary state root, call `host_admission.check` from a scratch script;
+    2. `apply` a new `fixed` cap;
+    3. call it again in the same process, and show that the limit and the receipt hash changed.
 - **PR 2**
-  - A table-driven test of every rule, with one fixture record per rule id.
-    Defect class: misclassified activity.
-  - Normalized family spellings.
-  - `pool` derivation for every route and account. Defect class: pool vocabulary drift.
-  - Backfill derives the same fields as the live recorder.
-  - Census proof: the first full day's unknown share, reported in the PR.
+  - A table-driven test of every rule, with fixture records produced by the dispatcher's own
+    record writer. It includes an orchestrator turn (`orchestrator` field,
+    `mode: workspace-write`) and each `normalize_role` alias. Defect class: misclassified
+    activity.
+  - Normalized family spellings are handled.
+  - The `pool` bucket is derived for every route and account, including `api:<agent>` and
+    `unresolved`. Defect class: an attempt dropped from the denominator.
+  - A refused run followed by reuse of its task id yields two attempt rows in
+    `read_attempt_rows`. Defect class: attempt lost.
+  - Backfill rewrites rows with an old `activity_rules_version`, and derives the same fields as
+    the live recorder.
+  - Proof: the full classifier's unknown share on the first full day, reported in the PR body.
 - **PR 3**
   - The subset property in section 6.2. Defect class: an override widens eligibility.
-  - A pause scoped to `code_review` leaves the same model eligible for `coding`.
-    Defect class: scope leak.
+  - A pause scoped to `code_review` leaves the same model eligible for `coding`. Defect class:
+    scope leak.
   - `prefer` never crosses `fit_key`. Defect class: quality lowered by preference.
+  - Account choice with the default paused picks the alternate under every `keep_default`
+    reason. With all accounts paused it refuses. A paused pinned account is refused. Defect
+    class: a pause bypassed on a fallback path.
   - An expired override is inert.
-  - The trace and refusal codes carry the override id.
+  - The trace, the refusal codes and an emitted `ops_config.override_applied` event carry the
+    override id.
   - A migrated headroom entry with unknown usage still refuses.
   - Proof: `closeout_cli resolve-reviewer` with the #2356 override returns the next seat, and
-    without it returns Neon (receipt pair).
+    without it returns Neon (a receipt pair).
 - **PR 4**
   - Plans from the config produce the same `pool_status` as the same plans from today's file,
-    using a recorded fixture. Defect class: migration drift.
+    on a recorded fixture. Defect class: migration drift.
   - An invalid plan refuses `apply`.
-  - Without `pacing.pools`, the packaged target holds.
+  - An omitted `deplete_within_hours` targets the reset. A value above `window_hours` refuses.
+  - After `import-legacy`, the targets match today's. Defect class: target change at install.
 - **PR 5**
-  - Every task in a fixture day lands in exactly one activity and one pool, and the shares sum to
-    100%. Defect class: double or missing count.
-  - The unknown share and the residual are always present.
+  - Every attempt in a fixture day lands in exactly one activity and one pool bucket, and the
+    shares sum to 100%. Defect class: a double or missing count.
+  - The unknown share, the `api:*` and `unresolved` buckets, and the residual are always
+    present.
   - The report renders with zero rows.
-  - Proof: the report for 2026-12-08 against this document's census.
+  - Proof: the report for 2026-12-08, set against this document's census.
 
 ## 11. Residuals and owners
 
 | Id | Residual | Owner |
 | --- | --- | --- |
 | R1 | Direct attribution of launcher seat sessions (CTO, drivers) to `coordination`. Today they appear only in the pool residual. Needs a seat usage source, for example per-session usage from the seat transcripts. | claude-cto (new card if wanted) |
-| R2 | Retire the private deployment role's admission env outputs at cutover (PR 6). Until then, stale `DISPATCH_*` values in seats' environments are ignored once PR 1 is installed. | infra lane, via claude-cto |
+| R2 | Retire the legacy sources at cutover step 6: deployment tooling that writes the admission environment names, the model pause file and the drain file. Once 1b is installed, stale `DISPATCH_*` values in a seat's environment are ignored. | infra lane, via claude-cto |
 | R3 | Content globs for the learn-ukrainian monorepo live in the machinery catalog (`lesson_content_paths`), as kube-dojo's already do. Charter rule 3 prefers product-declared paths. When the credits surface map (#2328) lands, the classifier and the resolver both read that map and the catalog row is deleted. | claude-cto |
 | R4 | KubeDojo site-code reviews counted as `writing_review` (section 8.4), measured by PR 5. | PR 5 worker |
 
@@ -618,7 +804,7 @@ behaviour are updated in the same PR):
 | --- | --- | --- |
 | D1 | Keep `deplete_within_hours: 84` for the Claude pools, or target the reset? | Operator call. The design supports both with one `apply`. |
 | D2 | Drop process-environment precedence for admission thresholds (a reversal of today's documented precedence). | Drop it. It is the root cause of the per-seat cap drift. |
-| D3 | When no snapshot is readable: packaged defaults (this design), or refuse all dispatch? | Defaults. They are conservative, visible and bounded by the catalog, and refusing all dispatch would turn a storage fault into a fleet stop. |
+| D3 | When an installed host has no verified snapshot: refuse new dispatch and review decisions (this design), or run on packaged defaults? | Refuse, with a typed reason. Defaults would silently drop installed pauses and lowered caps (charter rule 7). Running workers continue, and the repair (`rollback`, `apply`, `recover`) needs no dispatch. |
 | D4 | Fold `model-pause.json` and the drain file into the config, deleting both readers. | Fold. Two fewer sources, and it fixes the model-pause fail-open. |
 
 New process or policy among these needs approval under rules core P6; claude-cto routes it.
@@ -630,7 +816,7 @@ New process or policy among these needs approval under rules core P6; claude-cto
 | 1. Settings, not constants | Operating limits move from constants and env channels into one host-side config. Code keeps only documented defaults. No host path is named: the location derives from the state root. |
 | 2. Tests own their data | Tests point `LU_OPS_CONFIG_DIR` at `tmp_path` and pass fixtures. Nothing reads the live config. |
 | 3. Clean boundaries | Product content globs stay declared data, never code. R3 records the remaining catalog row. |
-| 4. Runs on a clean machine | A fresh host has no snapshot and runs on visible packaged defaults. The package declares no new dependency (JSON plus `json_depth`). |
+| 4. Runs on a clean machine | A fresh host runs `init` with the packaged seed, and the clean-machine drill does the same. Before that, readers refuse with a typed reason that names the command. The package declares no new dependency (JSON plus `json_depth`). |
 | 5. A failing test is blocking evidence | No sleeps or retries. Readers are synchronous. |
 | 6. Delete before adding | Five sources and #2357's env channel collapse into one file, and each PR deletes its predecessor reader. |
-| 7. Fail closed and say why | Typed refusals at `apply`. Every fallback is stated in the receipt and the Monitor. Unknown or stale usage still refuses under a migrated headroom pause. No override can widen eligibility. |
+| 7. Fail closed and say why | `apply` refuses with typed codes. A fallback uses only a verified, committed snapshot, and is stated in the receipt and on the Monitor. With no verified snapshot, decisions refuse instead of using packaged values. Unknown or stale usage still refuses under a migrated headroom pause. No override can widen eligibility. |
