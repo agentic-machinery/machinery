@@ -842,6 +842,99 @@ def test_hook_bootstrap_uses_the_bound_interpreter(release, product, tmp_path, e
             assert "[missing_interpreter_binding]" in result.stderr
 
 
+def test_review_validator_refused_in_isolated_review_worktree(product, tmp_path, binding):
+    """A full read-only attempt can run its validator through the installed Bash guards."""
+    worktree = tmp_path / "review-worktree"
+    subprocess.run(
+        ["git", "-C", str(product), "worktree", "add", "--detach", str(worktree)],
+        check=True, capture_output=True, env=_git_env(), timeout=10,
+    )
+    (worktree / "review_validator.py").write_text(
+        "import json, sys\n"
+        "from pathlib import Path\n"
+        "checks = json.loads(Path(sys.argv[1]).read_text())['checks']\n"
+        "print(json.dumps({'complete': checks == {'no_filler_prose': 'clean'}}))\n"
+    )
+    settings = product / "agents_extensions/shared/settings.json"
+    settings.parent.mkdir(parents=True)
+    settings.write_text(json.dumps({"hooks": {"PreToolUse": [{"matcher": "Bash", "hooks": [
+        {"command": '"$CLAUDE_PROJECT_DIR"/.claude/hooks/enforce-venv.sh', "onFailure": "block"},
+        *({"command": f"lu-machinery-hook-v2 {mode}", "onFailure": "block"} for mode in CLAUDE_GUARD_MODES),
+    ]}]}}))
+    alias = tmp_path / "runtime-alias"
+    alias.symlink_to(binding.python.parent.parent, target_is_directory=True)
+    result = subprocess.run(
+        [str(alias / "bin/python"), "-I", "-B", "-c", """
+import json
+import os
+import shlex
+import subprocess
+import sys
+from pathlib import Path
+from tempfile import TemporaryDirectory
+
+from lu_machinery.agent_runtime.adapters.claude import _headless_worker_settings
+from lu_machinery.agent_runtime.attempt_boundary import AttemptBoundary
+from lu_machinery.agent_runtime.attempt_network import AttemptEgress
+
+workspace = Path(sys.argv[1])
+boundary = AttemptBoundary.__new__(AttemptBoundary)
+boundary.temp = TemporaryDirectory(dir=workspace.parent)
+boundary.write_root = Path(boundary.temp.name)
+boundary.reject_root = Path(os.environ["LU_PRODUCT_ROOT"])
+boundary.workspace = workspace
+boundary.consumer, boundary.full, boundary.sources_enabled = False, True, False
+boundary.connection = None
+boundary.env = dict(os.environ, HOME=boundary.temp.name, TMPDIR=boundary.temp.name)
+boundary.passwd = boundary.write_root / "passwd"
+boundary.passwd.write_text(f"review:x:{os.getuid()}:{os.getgid()}::/tmp:/bin/bash\\n")
+boundary.group = boundary.write_root / "group"
+boundary.group.write_text(f"review:x:{os.getgid()}:\\n")
+forwarder = Path(sys.modules[AttemptBoundary.__module__].__file__).with_name("attempt_forwarder.py")
+boundary.forwarder = boundary.write_root / "forwarder.py"
+boundary.forwarder.write_bytes(forwarder.read_bytes())
+boundary.egress_endpoint = boundary.write_root / "egress.sock"
+boundary.egress = AttemptEgress(boundary.egress_endpoint)
+
+def guarded(command, hooks):
+    payload = json.dumps({"tool_name": "Bash", "cwd": str(workspace), "tool_input": {"command": command}})
+    guards = [f"printf '%s' {shlex.quote(payload)} | {hook}" for hook in hooks]
+    return "\\n".join([*guards, command])
+
+try:
+    draft = boundary.write_root / "draft.json"
+    draft.write_text(json.dumps({"checks": {"no_filler_prose": "clean"}}))
+    validate = shlex.join([".venv/bin/python", "-m", "review_validator", str(draft)])
+    settings = json.loads(_headless_worker_settings(publish_guard=True))
+    hooks = [hook["command"] for group in settings["hooks"]["PreToolUse"] for hook in group["hooks"]]
+    for seat, script in (("claude", guarded(validate, hooks)), ("codex", validate)):
+        boundary.agent = seat
+        wrapped, env = boundary.wrap(["/bin/bash", "-ec", script], {})
+        result = subprocess.run(wrapped, env=env, capture_output=True, text=True, timeout=30)
+        assert result.returncode == 0, (seat, result.stderr)
+        assert json.loads(result.stdout) == {"complete": True}
+    boundary.agent = "claude"
+    forbidden = boundary.reject_root / "forbidden"
+    write = shlex.join(["touch", str(forbidden)])
+    wrapped, env = boundary.wrap(["/bin/bash", "-ec", guarded(write, hooks)], {})
+    denied = subprocess.run(wrapped, env=env, capture_output=True, text=True, timeout=30)
+    assert denied.returncode == 2, denied.stderr
+    assert "inside a protected primary checkout" in denied.stderr
+    assert not forbidden.exists()
+finally:
+    boundary.cleanup()
+assert not (workspace / ".venv").is_symlink()
+""", str(worktree)],
+        cwd=worktree, env={
+            **binding.env,
+            "PATH": os.environ["PATH"],
+            "LU_PRODUCT_ROOT": str(product),
+            "LU_PRIMARY_REPO_ROOT": binding.data["repos"]["machinery"],
+        }, check=False, capture_output=True, text=True, timeout=75,
+    )
+    assert result.returncode == 0, result.stderr
+
+
 def test_hook_shell_ordinary_session_falls_back_without_temporary_files(release, product, tmp_path, binding):
     """Port PR 13005 S3: an ordinary stop hook allows without driver scratch."""
     env = {**binding.env, "PATH": "/usr/bin:/bin", "HOME": str(tmp_path),
