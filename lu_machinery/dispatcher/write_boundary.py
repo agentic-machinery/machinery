@@ -119,8 +119,11 @@ _HOST_CONTEXT = frozenset({
     "LEARN_UKRAINIAN_PYTHON", "LU_PRODUCT_ROOT", "LU_SCRATCH_ROOT", "LU_RUNTIME_TMP_BASE_ROOT", "LU_TASKS_DIR",
     "FLEET_COMMS_ROOT", "XDG_RUNTIME_DIR", "DBUS_SESSION_BUS_ADDRESS", "XDG_CONFIG_HOME", "XDG_STATE_HOME",
     "XDG_CACHE_HOME", "XDG_DATA_HOME", "GH_CONFIG_DIR", "DELEGATE_MONITOR_API", "LU_DISPATCH_ISOLATION",
-    "LU_OPSEC_NEEDLES_FILE", PLACEMENT_HOST_CONTEXT_ENV,
+    "LU_OPSEC_NEEDLES_FILE", PLACEMENT_HOST_CONTEXT_ENV, "LU_AGY_ACCOUNTS_FILE",
 }) | _TEST_SLOT_SETTINGS
+# Host settings whose empty value is itself the setting: an empty AGY binding override means the fleet has no
+# bound AGY account (agy_accounts.ACCOUNTS_FILE_ENV), so it is passed and applied as empty, never dropped.
+_HOST_EMPTY_IS_SET = frozenset({"LU_AGY_ACCOUNTS_FILE"})
 # A provider may point these at its own private, empty roots (the Savant route does). The launcher's host steps
 # (gh and the masks of its credential stores) always take the dispatcher's values, an empty value meaning unset;
 # the provider keeps its own.
@@ -563,7 +566,9 @@ def launcher(spec, invocation, task_file: Path, draft_fd: int | None = None, *,
     host = {name: host_source.get(name, "") for name in _HOST_CONTEXT
             if (host_source.get(name) and name not in invocation.env)
             or (name in (_HOST_ROOTS | _TEST_SLOT_SETTINGS) and name in invocation.env)
-            or (name in _BOUND_ROOTS and invocation.env.get(name) != host_source.get(name))}
+            or (name in _BOUND_ROOTS and invocation.env.get(name) != host_source.get(name))
+            # The supervisor's AGY binding: the canary proves each bound account's login absent (_view_probes).
+            or (name in _HOST_EMPTY_IS_SET and name in host_source and name not in invocation.env)}
     # The launcher starts with the provider's environment. Its own GitHub reads (the published address ranges, the
     # github-read relay) use the dispatcher's gh login, never gh under a provider's private config root, where it
     # reads anonymously and the client refuses it below the landing reserve. No GH_* variable reaches the provider.
@@ -3042,7 +3047,7 @@ def main(argv: list[str]) -> int:
             _write_receipt(Path(args.receipt), receipt)
             return REFUSED
         # The launcher's own host steps read it; the provider keeps its own environment.
-        if value:
+        if value or name in _HOST_EMPTY_IS_SET:
             os.environ[name] = value
         else:
             os.environ.pop(name, None)

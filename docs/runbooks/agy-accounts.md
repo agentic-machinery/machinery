@@ -35,7 +35,10 @@ applied.
 - b's home must lie inside the user's `HOME`. The read-only AGY sandbox and the write
   boundary show only named toolchain paths of `HOME`, so b's login stays out of every
   bounded worker's view as a's does. The write boundary's canary also proves b's login path
-  absent inside, and refuses the run if it is visible.
+  absent inside (it gets the dispatcher's binding as host context), and refuses the run if
+  it is visible.
+- A pool its bound drain plan closes (`conserve`) holds b's dispatches, pinned ones
+  included: `agy_account_pool_held`.
 
 Refusals are value-free codes (`AGY_ACCOUNT_REFUSED: <code>`) raised before any task record
 or worktree exists: `agy_account_unbound`, `agy_account_binding_invalid`,

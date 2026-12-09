@@ -11,6 +11,7 @@ import os
 import time
 from datetime import UTC, datetime
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -18,7 +19,7 @@ from lu_machinery.agent_runtime import agy_accounts, model_pause
 from lu_machinery.agent_runtime import usage as usage_mod
 from lu_machinery.agent_runtime.agy_accounts import AgyAccountRefused
 from lu_machinery.api import model_stats_rows, planning, runtime_router, state_router, subscription_usage, subscriptions
-from lu_machinery.dispatcher import admission, agy_sandbox, cli, pool_selector, store, worker
+from lu_machinery.dispatcher import admission, agy_sandbox, cli, pool_selector, store, worker, write_boundary
 from lu_machinery.dispatcher.environment import child_env
 from lu_machinery.dispatcher.types import TaskSpec
 from lu_machinery.orchestration import dispatch_admission
@@ -54,6 +55,8 @@ def account_b(tmp_path, monkeypatch):
     monkeypatch.setenv("HOME", str(tmp_path / "home-a"))
     for name in _AUTH:
         monkeypatch.delenv(name, raising=False)
+    # The routing budget is a fixture: no pool is held unless a case says so (never the live Monitor).
+    monkeypatch.setattr(pool_selector, "read_budget", lambda: {"pools": {}})
     return home
 
 
@@ -131,6 +134,7 @@ def test_account_b_is_chosen_recorded_and_launched_on_its_own_login(account_b, t
     ("orchestrator", "agy_account_mode_unsupported"),
     ("review", "agy_account_review_unsupported"),
     ("home_outside_home", "agy_account_home_outside_home"),
+    ("pool_held", "agy_account_pool_held"),
     ("claude_model", "agy_account_model_unsupported"),
     ("other_seat", "agy_account_seat_unsupported"),
     ("ambient_key", "agy_account_ambient_conflict"),
@@ -152,6 +156,9 @@ def test_account_b_refuses_fail_closed(account_b, tmp_path, monkeypatch, change,
         mode = "orchestrator"
     elif change == "review":
         review = True
+    elif change == "pool_held":  # b's bound drain plan closes its pool: a pinned read-only run waits too
+        monkeypatch.setattr(pool_selector, "read_budget", lambda: {"pools": {
+            "agy:gemini": {"conserve": False}, "agy:gemini:b": {"conserve": True}}})
     elif change == "home_outside_home":
         (tmp_path / "home-elsewhere").mkdir()
         monkeypatch.setenv("HOME", str(tmp_path / "home-elsewhere"))
@@ -181,7 +188,7 @@ def test_account_b_refuses_fail_closed(account_b, tmp_path, monkeypatch, change,
             {"schema_version": 1, "accounts": {"b": {"agy_home": str(account_b), "token": "x"}}}))
     with pytest.raises(AgyAccountRefused, match=code):
         admission.agy_account(agent, label, mode=mode, model=model, review=review)
-    if agent == "agy" and change in {"write", "review", "claude_model"}:
+    if agent == "agy" and change in {"write", "review", "claude_model", "pool_held"}:
         # Paced choice applies the same refusal: b is never picked for work it cannot run.
         record = {"mode": mode, "model": model, **({"pr": 1, "risk": "high"} if review else {})}
         assert code in (admission.account_refusal(agent, model, label, record) or "")
@@ -203,7 +210,18 @@ def test_per_account_pool_keys_meters_and_headroom(account_b, tmp_path, monkeypa
     # The settled run's allowance samples keep b's pool in Model Stats, and Planning reads them for b's pool.
     reading = {"pool": worker._allowance_pool({"agent": "agy", "model": GEMINI, "agy_account": "b"})[0]}
     assert model_stats_rows._allowance({"allowance": reading})["pool"] == "gemini:b"
-    assert planning._ALLOWANCE_POOLS["agy:gemini:b"] == "gemini:b"
+    rates = {"gemini": {"tasks": 3, "points_per_hour": 1.0}, "gemini:b": {"tasks": 7, "points_per_hour": 1.0}}
+    rows = {row["pool"]: row for row in planning.forecast(planning.MeterSnapshot({}, {}, {}), rates,
+                                                          now=datetime.now(UTC))}
+    assert rows["agy:gemini:b"]["worker_samples"] == 7 and rows["agy:gemini"]["worker_samples"] == 3
+    # A native worker's boundary gets the supervisor's AGY binding (filtered out of the worker's environment),
+    # so its canary proves b's login absent; an empty override (no bound account) is passed as empty.
+    spec = _spec(tmp_path)
+    for value in (os.environ["LU_AGY_ACCOUNTS_FILE"], ""):
+        monkeypatch.setenv("LU_AGY_ACCOUNTS_FILE", value)
+        argv = write_boundary.launcher(spec, SimpleNamespace(argv=["sh"], env={"PATH": os.defpath}, final_file=None),
+                                       tmp_path / "task.json")
+        assert f"LU_AGY_ACCOUNTS_FILE={value}" in argv and argv[argv.index(f"LU_AGY_ACCOUNTS_FILE={value}") - 1] == "--host-env"
     assert worker._allowance_pool({"agent": "agy", "model": GEMINI, "agy_account": "b"})[:2] == ("gemini:b", "gemini:b")
     assert worker._allowance_pool({"agent": "agy", "model": GEMINI})[:2] == ("gemini", "gemini")
     assert "agy:gemini:b" in pool_selector.budget_sources(

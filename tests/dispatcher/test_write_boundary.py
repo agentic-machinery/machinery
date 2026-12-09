@@ -1611,8 +1611,11 @@ def test_a_bound_agy_accounts_login_is_never_in_a_workers_view(primary, monkeypa
     binding = tmp_path / "agy_accounts.json"
     binding.write_text(json.dumps({"schema_version": 1, "accounts": {"b": {"agy_home": str(b_home)}}}))
     binding.chmod(0o600)  # a private binding, as the runbook writes it (any umask)
-    monkeypatch.setenv("LU_AGY_ACCOUNTS_FILE", str(binding))
-    code, receipt = _run(primary, f"! test -e {login_b}")
+    # The worker's environment carries no binding (environment.child_env); the launcher passes the supervisor's as
+    # host context (test_agy_accounts pins that), which the boundary applies to itself only.
+    monkeypatch.setenv("LU_AGY_ACCOUNTS_FILE", "")
+    monkeypatch.delenv("LU_AGY_ACCOUNTS_FILE")
+    code, receipt = _run(primary, f"! test -e {login_b}", "--host-env", f"LU_AGY_ACCOUNTS_FILE={binding}")
     probe = {"op": "stat", "path": str(login_b), "expect_any": ["ENOENT"]}
     if inside_home:
         assert code == 0 and receipt["status"] == "ran" and receipt["canary"]["passed"], receipt

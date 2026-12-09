@@ -110,7 +110,29 @@ def agy_account(agent: str, explicit: str | None, *, mode: str | None, model: st
         if isinstance(model, str) and model.startswith(("claude-", "gpt-")):
             raise AgyAccountRefused("agy_account_model_unsupported")
         agy_account_env(label, os.environ)
+        if _agy_pool_held(label):
+            raise AgyAccountRefused("agy_account_pool_held")
     return {"agy_account": label}
+
+
+def _agy_pool_held(label: str) -> bool:
+    """Whether the bound drain plan closes this AGY account's pool (``conserve``, #2216), pins included.
+
+    The dispatch meter applies a closure to write-capable runs only (``dispatch_admission._meter_defer``); a
+    bound account runs read-only, so its closure is checked here, the same way. An unreadable budget, like an
+    unreadable meter reading, holds nothing.
+    """
+    from lu_machinery.agent_runtime.agy_accounts import AGY_ACCOUNT_POOLS
+    from lu_machinery.dispatcher import pool_selector
+    from lu_machinery.fleet import credit_lane
+
+    try:
+        budget = pool_selector.read_budget()
+    except Exception:
+        return False
+    pools = budget.get("pools")
+    pool = pools.get(AGY_ACCOUNT_POOLS[label]) if isinstance(pools, dict) else None
+    return credit_lane.plan_closed({"pool_pace": pool if isinstance(pool, dict) else {}})
 
 
 def claude_account(agent: str, explicit: str | None) -> dict:
