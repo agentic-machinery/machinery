@@ -219,10 +219,9 @@ review_scheduler:
       # #2133: the native grok CLI (dispatch --agent grok). It reports the model it ran (modelUsage) but not its
       # effort, so a review receipt binds the requested --effort high with the binary's SHA-256 and banner.
       # The one switch for formal Grok review. Designated approval of that requested-effort attestation:
-      # operator 2026-12-08 (C-10094, #2315). Paused by the CTO on 2026-12-09 (#2356): Grok formal reviews fail
-      # at setup (#2345). Restore true when #2345 is fixed and the grok contract canary passes.
-      formal_review_eligible: false
-      formal_review_exclusion_reason: "native Grok formal review is paused until its setup failure is fixed (#2345)"
+      # operator 2026-12-08 (C-10094, #2315). Re-enabled 2026-12-09 after the #2345 setup fix (owner order
+      # REVIEW-CODING-ROUTING-1208).
+      formal_review_eligible: true
       # C-10094: a sampled second-review audit of Grok's first `sample_size` formal approvals published at or
       # after `since` (closeout_cli approval-audit lists them from the publication ledger).
       approval_audit: {sample_size: 20, since: "2026-12-08T00:00:00Z"}
