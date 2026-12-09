@@ -537,6 +537,7 @@ class HostProbe:
     proc_available: bool
     cpu_steal_ticks: int | None = None
     cpu_total_ticks: int | None = None
+    load5: float | None = None
 
     @property
     def mem_available_gib(self) -> float | None:
@@ -547,6 +548,12 @@ class HostProbe:
         if self.load1 is None or not self.cpu_count:
             return None
         return self.load1 / self.cpu_count
+
+    @property
+    def load5_per_cpu(self) -> float | None:
+        if self.load5 is None or not self.cpu_count:
+            return None
+        return self.load5 / self.cpu_count
 
 
 @dataclass(frozen=True)
@@ -1155,11 +1162,20 @@ def _read_mem_available_bytes(meminfo: Path) -> int | None:
     return None
 
 
-def _read_load1(loadavg: Path) -> float | None:
+def _read_loadavg(loadavg: Path) -> tuple[float | None, float | None]:
+    """The 1- and 5-minute load averages; ``None`` for each value that is unreadable."""
     try:
-        return float(loadavg.read_text(encoding="ascii").split()[0])
-    except (OSError, IndexError, ValueError):
-        return None
+        fields = loadavg.read_text(encoding="ascii").split()
+    except (OSError, UnicodeError):
+        return None, None
+
+    def field(index: int) -> float | None:
+        try:
+            return float(fields[index])
+        except (IndexError, ValueError):
+            return None
+
+    return field(0), field(1)
 
 
 def _read_cpu_ticks(stat: Path) -> tuple[int | None, int | None]:
@@ -1187,13 +1203,15 @@ def read_host(proc_root: Path) -> HostProbe:
     if not proc_root.is_dir():
         return HostProbe(mem_available_bytes=None, load1=None, cpu_count=os.cpu_count(), proc_available=False)
     steal_ticks, total_ticks = _read_cpu_ticks(proc_root / "stat")
+    load1, load5 = _read_loadavg(proc_root / "loadavg")
     return HostProbe(
         mem_available_bytes=_read_mem_available_bytes(proc_root / "meminfo"),
-        load1=_read_load1(proc_root / "loadavg"),
+        load1=load1,
         cpu_count=os.cpu_count(),
         proc_available=True,
         cpu_steal_ticks=steal_ticks,
         cpu_total_ticks=total_ticks,
+        load5=load5,
     )
 
 
@@ -1204,7 +1222,7 @@ def probe_host() -> HostProbe:
         and os.environ.get("LU_TEST_DISPATCH_HEALTHY_HOST") == "1"
         and Path("/proc") == PROC_ROOT
     ):
-        return HostProbe(mem_available_bytes=64 * _GIB, load1=0.0, cpu_count=64, proc_available=True)
+        return HostProbe(mem_available_bytes=64 * _GIB, load1=0.0, cpu_count=64, proc_available=True, load5=0.0)
     return read_host(PROC_ROOT)
 
 
@@ -3482,7 +3500,7 @@ def _read_write_scaler_state(path: Path) -> dict[str, Any]:
     if not isinstance(state, dict) or type(state.get("limit")) is not int or state["limit"] < 1:
         raise ValueError("invalid write scaler limit")
     sampled_at = _finite_time(state, "sampled_at")
-    for key in ("headroom_since", "decreased_at"):
+    for key in ("changed_at", "decreased_at"):
         stamp = _finite_time(state, key)
         if stamp is not None and (sampled_at is None or stamp > sampled_at):
             raise ValueError("invalid write scaler observation time")
@@ -3494,6 +3512,9 @@ def _write_scaler_signals(
 ) -> tuple[dict[str, float | None], str]:
     """Classify a complete sample with distinct pressure and recovery bands.
 
+    Pressure reads the current values. Headroom also needs the kernel's own five-minute
+    averages (load and CPU PSI) in band: the kernel keeps them whatever the sampling rate,
+    so sparse dispatch attempts never have to prove recovery across a gap between samples.
     Disk enters only as pressure, at the refuse watermark. The alert watermark warns
     operators; it is not a capacity limit, so disk between the two does not hold the cap.
     """
@@ -3504,12 +3525,14 @@ def _write_scaler_signals(
     cpu = pressure.get("cpu.some", {})
     readings: dict[str, float | None] = {
         "load_per_cpu": probe.load_per_cpu,
+        "load5_per_cpu": probe.load5_per_cpu,
         "mem_available_gib": probe.mem_available_gib,
         "pool_committed_gib": committed / _GIB if committed is not None else None,
         "pool_admission_limit_gib": pool_limit / _GIB if pool_limit is not None else None,
         "disk_used_percent": disk_used,
         "cpu_psi_avg10": cpu.get("avg10"),
         "cpu_psi_avg60": cpu.get("avg60"),
+        "cpu_psi_avg300": cpu.get("avg300"),
     }
     known = {
         key: value for key, value in readings.items()
@@ -3521,15 +3544,16 @@ def _write_scaler_signals(
     load, mem = known["load_per_cpu"], known["mem_available_gib"]
     pool_free = known["pool_admission_limit_gib"] - known["pool_committed_gib"]
     disk_used = known["disk_used_percent"]
-    avg10, avg60 = known["cpu_psi_avg10"], known["cpu_psi_avg60"]
+    avg10, avg60, avg300 = known["cpu_psi_avg10"], known["cpu_psi_avg60"], known["cpu_psi_avg300"]
     psi = admission_shadow.CANDIDATE
     if (load > 0.85 * limits.max_load_per_cpu or mem < limits.min_mem_available_gib or pool_free < reserve_gib
             or disk_used >= limits.disk_refuse_used_percent
             or avg10 > psi["stop_avg10_above"] or avg60 > psi["stop_avg60_above"]):
         return inputs, "pressure"
-    if (load <= 0.70 * limits.max_load_per_cpu and mem >= limits.min_mem_available_gib + reserve_gib
+    if (max(load, known["load5_per_cpu"]) <= 0.70 * limits.max_load_per_cpu
+            and mem >= limits.min_mem_available_gib + reserve_gib
             and pool_free >= 2 * reserve_gib
-            and avg10 < psi["resume_avg10_below"] and avg60 < psi["resume_avg60_below"]):
+            and avg10 < psi["resume_avg10_below"] and max(avg60, avg300) < psi["resume_avg60_below"]):
         return inputs, "headroom"
     return inputs, "hysteresis"
 
@@ -3561,12 +3585,9 @@ def _effective_write_limit(
         condition = "signal_stale"
     elif condition == "headroom" and decision.live_write_workers < limit:
         condition = "capacity_available"
-    # Samples arrive only with dispatch attempts, so the recovery window runs from the first
-    # headroom sample and only an observed non-headroom sample or a settings change ends it,
-    # however long the gap between attempts.
-    continuous = state.get("settings") == settings and last_sample is not None and sampled_at >= last_sample
-    headroom_since = state.get("headroom_since", sampled_at) if continuous else sampled_at
-    decreased_at = state.get("decreased_at") if last_sample is not None and last_sample <= sampled_at else None
+    ordered = last_sample is not None and last_sample <= sampled_at
+    decreased_at = state.get("decreased_at") if ordered else None
+    changed_at = state.get("changed_at") if ordered else None
     reason = condition
     if limit != previous:
         reason = "bounds_changed"
@@ -3574,23 +3595,24 @@ def _effective_write_limit(
           and (decreased_at is None or sampled_at - decreased_at >= scaler.cadence_s)):
         limit = max(scaler.floor, limit // 2)
         decreased_at = sampled_at
-    elif condition == "headroom" and limit < scaler.ceiling and sampled_at - headroom_since >= 2 * scaler.cadence_s:
+    elif (condition == "headroom" and limit < scaler.ceiling
+          and (changed_at is None or sampled_at - changed_at >= 2 * scaler.cadence_s)):
         limit += 1
-        headroom_since = sampled_at
     receipt.update(
         limit=limit, reason=reason, sampled_at=sampled_at,
         inputs={**inputs, "reserve_gib": reserve, "live_write_workers": decision.live_write_workers},
     )
-    updated = {"limit": limit, "settings": settings, "sampled_at": sampled_at}
+    updated = {"limit": limit, "sampled_at": sampled_at}
     if "last_change" in state:
         updated["last_change"] = state["last_change"]
-    if condition == "headroom":
-        updated["headroom_since"] = headroom_since
     if decreased_at is not None:
         updated["decreased_at"] = decreased_at
     if limit != previous:
+        changed_at = sampled_at
         receipt["changed"] = True
         updated["last_change"] = receipt
+    if changed_at is not None:
+        updated["changed_at"] = changed_at
     if not _write_admission_state_atomic(path, updated):
         return current, {**receipt, "limit": current, "changed": False, "reason": "state_unwritable"}
     return limit, receipt
