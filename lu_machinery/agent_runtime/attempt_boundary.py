@@ -75,9 +75,8 @@ CLAUDE_SUBSCRIPTION_ACCOUNT_LABELS = ("a", "b")
 # only an ``apiKeyHelper``, the run's one credential, billed to that key.
 CLAUDE_API_KEY_ACCOUNT_LABELS = ("kk", "szb")
 CLAUDE_ACCOUNT_LABELS = (*CLAUDE_SUBSCRIPTION_ACCOUNT_LABELS, *CLAUDE_API_KEY_ACCOUNT_LABELS)
-# Per-dispatch spend cap in USD for each API-key label, passed as ``--max-budget-usd``. A
-# dispatch may lower it, never raise it; a label with no entry here refuses (``resolve_claude_budget_usd``).
-CLAUDE_API_KEY_BUDGET_USD = {"kk": 20.0, "szb": 20.0}
+# Legacy API-key bindings without a per-label override keep their original cap.
+_DEFAULT_CLAUDE_API_KEY_BUDGET_USD = 20.0
 ENV_CLAUDE_ACCOUNTS_FILE = "LU_CLAUDE_ACCOUNTS_FILE"
 CLAUDE_ACCOUNTS_FILE_NAME = "claude_accounts.json"
 CLAUDE_ACCOUNTS_SCHEMA_VERSION = 1
@@ -127,7 +126,7 @@ _CLAUDE_WSL_ENV = ("WSL_DISTRO_NAME", "WSL_INTEROP")
 _CLAUDE_PROC_VERSION = Path("/proc/version")
 _CLAUDE_BINDING_KEYS = frozenset({"config_dir", "account_uuid"})
 # An API key has no login account to bind; Claude Code's own status attests the helper.
-_CLAUDE_API_KEY_BINDING_KEYS = frozenset({"config_dir"})
+_CLAUDE_API_KEY_BUDGET_KEY = "max_budget_usd"
 _CLAUDE_API_KEY_SETTINGS_KEYS = frozenset({"apiKeyHelper"})
 _CLAUDE_ACCOUNT_UUID_RE = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$")
 _CLAUDE_BINDING_MAX_BYTES = 65536
@@ -268,6 +267,7 @@ class ClaudeAccountBinding:
     config_dir: Path = field(repr=False)
     account_uuid: str = field(repr=False)
     credential: str = field(default="", repr=False, compare=False)
+    max_budget_usd: float | None = field(default=None, repr=False)
 
     @property
     def api_key(self) -> bool:
@@ -283,26 +283,26 @@ def resolve_claude_account_label(raw: object) -> str:
     raise ClaudeAccountRefused("claude_account_unknown")
 
 
-def resolve_claude_budget_usd(label: str, requested: object = None) -> float | None:
+def resolve_claude_budget_usd(label: str | None, requested: object = None) -> float | None:
     """The ``--max-budget-usd`` amount for a run on ``label``; ``None`` for a subscription label.
 
     An API-key label is billed per token, so its run always has a cap: the label's configured
     amount, or the lower ``requested`` one. A label with no configured amount, or a request that is
     not a positive finite number of whole cents or exceeds the configured amount, refuses.
     """
-    if label not in CLAUDE_API_KEY_ACCOUNT_LABELS:
+    if label is None or label not in CLAUDE_API_KEY_ACCOUNT_LABELS:
         return None
-    cap = CLAUDE_API_KEY_BUDGET_USD.get(label)
-    if not isinstance(cap, (int, float)) or isinstance(cap, bool) or not 0 < cap < float("inf"):
+    cap = load_claude_account_binding(label).max_budget_usd
+    if cap is None:
         raise ClaudeAccountRefused("claude_account_budget_cap_unresolved")
     if requested is None:
-        return float(cap)
+        return cap
     try:
         amount = float(requested)  # type: ignore[arg-type]  # a CLI string or a number
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         raise ClaudeAccountRefused("claude_account_budget_cap_invalid") from None
     # The flag is passed in whole cents, so a finer amount would round, possibly to a zero cap.
-    if not 0 < amount <= cap or round(amount, 2) != amount:
+    if isinstance(requested, bool) or not 0 < amount <= cap or round(amount, 2) != amount:
         raise ClaudeAccountRefused("claude_account_budget_cap_invalid")
     return amount
 
@@ -514,8 +514,9 @@ def load_claude_account_binding(label: str, *, environ: Mapping[str, str] | None
 
     The file is a JSON object ``{"schema_version": 1, "accounts": {"<label>":
     {"config_dir": "<absolute directory>", "account_uuid": "<account UUID>"}}}``;
-    an API-key label's entry holds ``config_dir`` alone. The default label has
-    no binding: it is always the host's own account.
+    an API-key label's entry holds ``config_dir`` and may set ``max_budget_usd``
+    to a positive JSON number in whole cents. Omitting that key keeps the
+    $20 cap. The default subscription label has no binding.
     """
     if resolve_claude_account_label(label) == DEFAULT_CLAUDE_ACCOUNT:
         raise ClaudeAccountRefused("claude_account_default_has_no_binding")
@@ -539,8 +540,11 @@ def load_claude_account_binding(label: str, *, environ: Mapping[str, str] | None
     if entry is None:
         raise ClaudeAccountRefused("claude_account_binding_missing")
     api_key = label in CLAUDE_API_KEY_ACCOUNT_LABELS
-    keys = _CLAUDE_API_KEY_BINDING_KEYS if api_key else _CLAUDE_BINDING_KEYS
-    if not isinstance(entry, dict) or set(entry) != keys:
+    if not isinstance(entry, dict):
+        raise ClaudeAccountRefused("claude_account_binding_invalid")
+    keys = set(entry) - ({_CLAUDE_API_KEY_BUDGET_KEY} if api_key else set())
+    required_keys = {"config_dir"} if api_key else _CLAUDE_BINDING_KEYS
+    if keys != required_keys:
         raise ClaudeAccountRefused("claude_account_binding_invalid")
     config_dir, account_uuid = entry["config_dir"], entry.get("account_uuid", "")
     if (
@@ -552,7 +556,18 @@ def load_claude_account_binding(label: str, *, environ: Mapping[str, str] | None
         or not (api_key or _CLAUDE_ACCOUNT_UUID_RE.fullmatch(account_uuid))
     ):
         raise ClaudeAccountRefused("claude_account_binding_invalid")
-    return ClaudeAccountBinding(label=label, config_dir=Path(config_dir), account_uuid=account_uuid)
+    cap = None
+    if api_key:
+        raw_cap = entry.get(_CLAUDE_API_KEY_BUDGET_KEY, _DEFAULT_CLAUDE_API_KEY_BUDGET_USD)
+        if (
+            not isinstance(raw_cap, (int, float))
+            or isinstance(raw_cap, bool)
+            or not 0 < raw_cap <= sys.float_info.max
+            or round(float(raw_cap), 2) != raw_cap
+        ):
+            raise ClaudeAccountRefused("claude_account_budget_cap_unresolved")
+        cap = float(raw_cap)
+    return ClaudeAccountBinding(label=label, config_dir=Path(config_dir), account_uuid=account_uuid, max_budget_usd=cap)
 
 
 def _claude_config_account_uuid(global_config: Path, *, dir_fd: int | None = None) -> str | None:

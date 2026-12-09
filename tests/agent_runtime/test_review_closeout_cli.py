@@ -21,9 +21,16 @@ CURRENT_SOL = current_sol()
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
 from lu_machinery.common.git_context import sanitized_git_env
+from tests.agent_runtime.attempt_boundary_support import (
+    CLAUDE_AMBIENT_AUTH,
+    _mock_selected_account_runtime,
+    _private_json,
+)
 from tests.helpers.python import project_python
-from tests.review.conftest import grok_review_on  # noqa: F401  (the catalog with its one Grok review switch on)
-from tests.review.conftest import neon_code_review_on  # noqa: F401  (Neon's code/infra review outside the #2356 pause)
+from tests.review.conftest import (
+    grok_review_on,  # noqa: F401  (the catalog with its one Grok review switch on)
+    neon_code_review_on,  # noqa: F401  (Neon's code/infra review outside the #2356 pause)
+)
 
 
 @pytest.fixture(autouse=True)
@@ -371,6 +378,55 @@ def test_resolve_reviewer_cli_help_documents_subject_seat():
     assert "Exit codes:" in help_text
     assert "Related:" in help_text
     assert "refusing to guess" in help_text or "fails closed" in help_text
+
+
+def test_resolve_reviewer_seats_an_explicit_api_key_without_a_plan_meter(tmp_path, monkeypatch):
+    """The review resolver refused a spend-capped label as MODEL_HEADROOM_USAGE_UNKNOWN."""
+    from lu_machinery.agent_runtime import model_pause
+
+    monkeypatch.setenv("HOME", str(tmp_path))
+    for key in (*CLAUDE_AMBIENT_AUTH, "CLAUDE_CONFIG_DIR"):
+        monkeypatch.delenv(key, raising=False)
+    _mock_selected_account_runtime(tmp_path, monkeypatch)
+    config_dir = tmp_path / "claude-config"
+    config_dir.mkdir(mode=0o700)
+    _private_json(config_dir / "settings.json", {"apiKeyHelper": "fixture-helper-command"})
+    binding = tmp_path / "claude_accounts.json"
+    entry = {"config_dir": str(config_dir)}
+    _private_json(binding, {"schema_version": 1, "accounts": {"kk": entry}})
+    monkeypatch.setenv("LU_CLAUDE_ACCOUNTS_FILE", str(binding))
+    policy_path = tmp_path / "model-pause.json"
+    policy = {"headroom": [{"lane": "claude", "pattern": "claude-*", "max_weekly_used_pct": 90}]}
+    _private_json(policy_path, policy)
+    monkeypatch.setenv("LU_MODEL_PAUSE_FILE", str(policy_path))
+    monkeypatch.setattr(model_pause, "routing_budget_used_pct", lambda _lane, *, account: None)
+    snapshot = tmp_path / "routing.json"
+    snapshot.write_text(json.dumps({"claude": "healthy", "agy": "unhealthy", "grok": "unhealthy"}))
+    state_file = tmp_path / "state.json"
+    args = ("resolve-reviewer", "--author-model", CURRENT_SOL, "--review-profile", "infra", "--risk", "critical",
+            "--owned-path", "feature.py", "--routing-snapshot-file", str(snapshot))
+
+    subscription = _run_cli(state_file, *args, "--claude-account", "a")
+    assert subscription.returncode == 1, subscription.stdout
+    claude = next(seat for seat in json.loads(subscription.stdout)["trace"] if seat["route"] == "claude")
+    assert claude["reason"].startswith("MODEL_HEADROOM_USAGE_UNKNOWN")
+
+    api_key = _run_cli(state_file, *args, "--claude-account", "kk")
+    receipt = json.loads(api_key.stdout)
+    claude = next(seat for seat in receipt["trace"] if seat["route"] == "claude")
+    assert api_key.returncode == 0, claude["reason"]
+    assert receipt["selected"]["route"] == "claude"
+    assert receipt["claude_account"] == {"label": "kk", "source": "explicit", "route": "api-key", "meter": None}
+    assert json.loads(state_file.read_text())["resolved_reviewer"] == receipt
+
+    _private_json(policy_path, {**policy, "pauses": [{"pattern": "claude-*", "until": "2999-01-01T00:00:00Z"}]})
+    paused = _run_cli(state_file, *args, "--claude-account", "kk")
+    assert paused.returncode == 1 and "MODEL_PAUSED" in paused.stdout
+
+    _private_json(policy_path, policy)
+    _private_json(binding, {"schema_version": 1, "accounts": {"kk": {**entry, "max_budget_usd": None}}})
+    uncapped = _run_cli(state_file, *args, "--claude-account", "kk")
+    assert uncapped.returncode == 1 and "claude_account_budget_cap_unresolved" in uncapped.stdout
 
 
 def test_resolve_reviewer_cli_rejects_learner_semantic_profile_before_dispatch(tmp_path):

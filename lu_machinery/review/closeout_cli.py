@@ -638,6 +638,8 @@ def _cmd_resolve_reviewer(args: argparse.Namespace) -> int:
     evidence: dict[str, Any] = {"label": account.label, "meter": None}
     if isinstance(routing_snapshot, dict):
         routing_snapshot, evidence = claude_account_lane.select_account(routing_snapshot, account=account)
+    if account.api_key:
+        evidence = {"label": account.label, "meter": None, "route": "api-key"}
     first_reviewer_family = None
     if args.first_seat_model is not None:
         first_reviewer = next(
@@ -2023,8 +2025,8 @@ def _build_parser() -> argparse.ArgumentParser:
         "--claude-account",
         default=None,
         help=(
-            "Claude account whose quota judges Claude review seats: subscription a or b, "
-            "or API key kk or szb. Default: the dispatch default account (the default-account "
+            "Claude account for Claude review seats: metered subscription a or b, "
+            "or spend-capped API key kk or szb. Default: the dispatch default account (the default-account "
             "file, else a), which is the account a claude dispatch without this flag runs as. "
             "Example: --claude-account b. An unknown or unbound label excludes Claude seats "
             "and is named on the receipt; it does not fall back to another account. Another "

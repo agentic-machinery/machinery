@@ -2299,11 +2299,6 @@
     },
     {
       "path": "lu_machinery/dispatcher/admission.py",
-      "code": "arg-type",
-      "message": "Argument 1 to \"resolve_claude_budget_usd\" has incompatible type \"None | str\"; expected \"str\""
-    },
-    {
-      "path": "lu_machinery/dispatcher/admission.py",
       "code": "assignment",
       "message": "Incompatible types in assignment (expression has type \"bool\", target has type \"str\")"
     },
@@ -2668,11 +2663,6 @@
       "message": "Unsupported operand types for >= (\"float\" and \"None\")"
     },
     {
-      "path": "lu_machinery/dispatcher/headroom.py",
-      "code": "arg-type",
-      "message": "Argument 1 to \"resolve_claude_budget_usd\" has incompatible type \"None | str\"; expected \"str\""
-    },
-    {
       "path": "lu_machinery/dispatcher/pool_selector.py",
       "code": "arg-type",
       "message": "Argument 1 to \"append\" of \"list\" has incompatible type \"tuple[Pool, Meter | None]\"; expected \"tuple[Pool, Meter]\""
@@ -2731,11 +2721,6 @@
       "path": "lu_machinery/dispatcher/providers/agy.py",
       "code": "var-annotated",
       "message": "Need type annotation for \"models\" (hint: \"models: set[<type>] = ...\")"
-    },
-    {
-      "path": "lu_machinery/dispatcher/providers/claude.py",
-      "code": "arg-type",
-      "message": "Argument 1 to \"resolve_claude_budget_usd\" has incompatible type \"None | str\"; expected \"str\""
     },
     {
       "path": "lu_machinery/dispatcher/providers/claude.py",
