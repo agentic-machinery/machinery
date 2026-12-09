@@ -1315,7 +1315,8 @@ def test_cursor_explicit_refresh_is_blocking(monkeypatch):
 
     monkeypatch.setattr(mod, "_refresh_cursor_usage_live", refresh)
     monkeypatch.setattr(mod, "get_cursor_lane_usage", lambda: (_ for _ in ()).throw(AssertionError("cache-only")))
-    monkeypatch.setattr(mod, "_record_probe_result", lambda *a: True)
+    monkeypatch.setattr(mod, "_last_good_data", {})
+    monkeypatch.setattr(mod, "_last_failure_data", {})
     result = mod.refresh_provider_usage_data(["cursor"])
     assert calls == ["blocking"]
     assert result["cursor"]["weekly_used_pct"] == 20
@@ -2340,13 +2341,21 @@ def test_home_usage_fresh_reading_shows_left_pace_and_reset(monkeypatch):
     assert 'class="warn">runs out 2030-01-02 00:00Z (in 12h 0m)' in row
     assert '<strong>in 1d 12h</strong>' in row and '2030-01-03 00:00Z' in row
     assert 'fresh, &lt; 1 min old' in row
-    pools = {pool: {'status': 'cool'} for pool in ('codex:a', 'codex:b', 'claude:a')}
+    pools = {
+        'codex:a': {'status': 'cool', 'reset_credits': {'status': 'ok', 'available_count': 2, 'expires_at': [
+            '2030-01-03T08:13:52Z', '2030-01-03T15:43:02Z',
+        ]}},
+        'codex:b': {'status': 'cool', 'reset_credits': {'status': 'ok', 'available_count': 0, 'expires_at': []}},
+        'claude:a': {'status': 'cool', 'reset_credits': {
+            'status': 'unavailable', 'reason_code': 'inventory_not_reported', 'source': 'codexbar_oauth',
+        }},
+    }
     pool_table = _render_home_usage(payload, {'pools': pools}).split('</table>', 1)[0]
     assert '2 · expires 2030-01-03T08:13:52Z · expires 2030-01-03T15:43:02Z' in _home_row(pool_table, 'Codex a')
     assert 'data-label="Free resets">0</td>' in _home_row(pool_table, 'Codex b')
-    assert 'unknown · meter has no reset credit inventory' in _home_row(pool_table, 'Claude a')
+    assert 'no reset credit inventory · CodexBar OAuth' in _home_row(pool_table, 'Claude a')
     stale = _render_home_usage(payload, {'pools': pools, 'diagnostics': {'stale': True}}).split('</table>', 1)[0]
-    assert 'unknown · stale meter reading' in _home_row(stale, 'Codex a') and '08:13:52Z' not in stale
+    assert 'stale inventory' in _home_row(stale, 'Codex a') and '08:13:52Z' not in stale
 
 
 @pytest.mark.parametrize('invalid', [None, 'bad', '', True, [], {}, '42', -1, 101],

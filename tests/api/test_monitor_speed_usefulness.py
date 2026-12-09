@@ -172,7 +172,7 @@ def test_home_hides_stale_subscription_quota_and_api_balances():
         + overview_script
         + "\nglobalThis.renderAlerts = renderAlerts; globalThis.renderChips = renderChips;\n})();\n"
         + r"""
-const row = {account: 'Fixture', reading: {status: 'fresh', age_s: 60, read_at: '2026-11-12T00:00:00Z'},
+const row = {account: 'Codex a', reading: {status: 'fresh', age_s: 60, read_at: '2026-11-12T00:00:00Z'},
   weekly: {status: 'ok', left_pct: 70, resets_at: '2099-01-02T03:04:00Z'},
   pace: {status: 'ok', state: 'reserve', headroom_pct: 18, lasts_to_reset: true},
   session: {status: 'ok', left_pct: 61, resets_at: '2099-01-02T03:04:00Z'},
@@ -180,17 +180,19 @@ const row = {account: 'Fixture', reading: {status: 'fresh', age_s: 60, read_at: 
   credits: {status: 'ok', balance: 37.2}, plan: {name: 'Fixture plan'},
   banked_resets: {status: 'ok', source: 'provider', count: 17,
     items: [{kind: 'reset', count: 17, expires_on: '2099-02-03'}]}};
-const render = reading => subscriptionRows({stale_after_s: 900,
-  providers: [{provider: 'fixture', accounts: [{...row, reading}]}]}, null).groups;
+const render = (reading, reset_credits = {status: 'stale', reason_code: 'reset_observed'}) => subscriptionRows({stale_after_s: 900,
+  providers: [{provider: 'fixture', accounts: [{...row, reading}]}]}, {pools: {'codex:a': {reset_credits}}}, null).groups;
 assert.match(render(row.reading), /70%/);
-assert.match(render(row.reading), /17× reset/);
+assert.match(render(row.reading, {status: 'ok', available_count: 1, expires_at: ['2099-02-04T00:00:00Z']}),
+  /1 · expires 2099-02-04T00:00:00Z/);
 const chips = reading => renderChips({usage: {stale_after_s: 900,
   providers: [{accounts: [{...row, reading}]}]}});
 assert.match(chips(row.reading), /<b>1<\/b> pool unspent headroom/);
 for (const reading of [{...row.reading, age_s: 1800}, {...row.reading, status: 'stale'},
     {...row.reading, status: 'unknown'}, {...row.reading, age_s: null}]) {
   const html = render(reading);
-  assert.equal(/17× reset/.test(html), false);
+  assert.match(html, /awaiting updated inventory/);
+  assert.doesNotMatch(html, /2099-02-03|2099-02-04/);
   assert.doesNotMatch(html, /70%|61%|84%|91 units|37\.2|2099-01-02|18 pp|lasts to reset|unspent headroom/);
   assert.match(html, /plan · renewal unknown/);
   assert.match(chips(reading), /<b>0<\/b> pools unspent headroom \(1 unknown\)/);
@@ -202,13 +204,13 @@ assert.match(noReader, /no sign-in reader/);
 const loginRows = subscriptionRows({providers: [
   {label: 'AGY', accounts: [{...row, account: 'AGY Gemini'}, {...row, account: 'AGY Claude/GPT'}]},
   {label: 'Grok', accounts: [{...row, account: 'Grok+Cursor'}]},
-]}, {state: 'ok', accounts: [{account: 'AGY', logged_in: true}, {account: 'Grok', logged_in: false}]}).groups;
+]}, null, {state: 'ok', accounts: [{account: 'AGY', logged_in: true}, {account: 'Grok', logged_in: false}]}).groups;
 assert.match(loginRows, /AGY Gemini(?:(?!<\/tr>).)*signed in/);
 assert.match(loginRows, /AGY Claude\/GPT(?:(?!<\/tr>).)*signed in/);
 assert.match(loginRows, /Grok\+Cursor(?:(?!<\/tr>).)*Grok · SIGNED OUT/);
 const configured = {...row, reading: {...row.reading, status: 'stale'},
   banked_resets: {...row.banked_resets, source: 'plan_facts'}};
-assert.match(subscriptionRows({providers: [{accounts: [configured]}]}, null).groups, /17× reset/);
+assert.doesNotMatch(subscriptionRows({providers: [{accounts: [configured]}]}, null, null).groups, /2099-02-03/);
 const apiAccountRow = {freshness: 'fresh', age_s: 60, total_balance: 42, currency: 'USD', usage_weekly_usd: 9};
 const api = reading => apiRows({api_accounts: {Fixture: {...apiAccountRow, ...reading}},
   diagnostics: {stale_threshold_s: 900}}).flat().join('');

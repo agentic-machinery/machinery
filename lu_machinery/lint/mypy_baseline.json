@@ -1310,11 +1310,6 @@
     {
       "path": "lu_machinery/api/subscription_usage.py",
       "code": "arg-type",
-      "message": "Argument 1 to \"_with_observation_metadata\" has incompatible type \"None | dict[str, Any]\"; expected \"dict[str, Any]\""
-    },
-    {
-      "path": "lu_machinery/api/subscription_usage.py",
-      "code": "arg-type",
       "message": "Argument 1 to \"_with_observation_metadata\" has incompatible type \"object\"; expected \"dict[str, Any]\""
     },
     {

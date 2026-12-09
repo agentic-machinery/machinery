@@ -294,14 +294,20 @@ def _named_allotments(lane: str, info: dict[str, Any]) -> list[str]:
 
     if lane == "codex" or lane.startswith("codex:"):
         balance = info.get("credit_balance", native.get("credit_balance"))
-        inventory = info.get("reset_credits", native.get("reset_credits")) or {}
-        count = inventory.get("available_count")
-        expirations = inventory.get("expires_at")
         lines.append(f"  credits: balance={balance if _is_number(balance) else 'unknown'}{_credit_state_text(info)}")
-        lines.append(
-            f"  free full resets: available={count if _is_number(count) else 'unknown'} "
-            f"expires={', '.join(_resets_text(value) if value is not None else 'no expiry' for value in expirations) if isinstance(expirations, list) and expirations else 'unknown'}"
+    inventory = _budget_mapping(info.get("reset_credits", native.get("reset_credits")))
+    if "reason_code" in inventory:
+        lines.append(f"  free full resets: {inventory['status']} ({inventory['reason_code']}, {inventory['source']})")
+    elif inventory or lane == "codex" or lane.startswith("codex:"):
+        count = inventory.get("available_count")
+        expiries = inventory.get("expires_at")
+        expiration_text = (
+            ", ".join(_resets_text(value) if value is not None else "no expiry" for value in expiries)
+            if isinstance(expiries, list) and expiries else "none" if count == 0 else "unknown"
         )
+        lines.append(f"  free full resets: available={count if _is_number(count) else 'unknown'} expires={expiration_text}")
+    if inventory.get("last_used_at"):
+        lines.append(f"  early reset seen: {_resets_text(inventory['last_used_at'])}")
     extra = {}
     if lane == "claude":
         extra["Fable only (weekly)"] = info.get("fable_weekly", native.get("fable_weekly"))
