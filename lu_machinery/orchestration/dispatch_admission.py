@@ -3590,13 +3590,16 @@ def _effective_write_limit(
     ordered = last_sample is not None and last_sample <= sampled_at
     decreased_at = state.get("decreased_at") if ordered else None
     # Rises are spaced on the system-wide monotonic clock: wall-clock steps cannot move it and
-    # suspended time does not count. It restarts at boot, so after a reboot both readings below
-    # (the uptime, or the uptime less an older stamp) are lower bounds on the time since the
-    # change. A change recorded before this stamp existed waits from this sample.
+    # suspended time does not count. It restarts at boot. A stamp above the clock predates this
+    # boot, so it is stored as the boot itself (zero) and the spacing counts the uptime, also
+    # once the uptime passes the old stamp. A stamp below the clock gives the uptime less that
+    # stamp. Both are lower bounds on the time since the change. A change recorded before this
+    # stamp existed waits from this sample.
     now_mono = time.monotonic()
     changed_mono = state.get("changed_mono", now_mono if "last_change" in state else None)
-    since_change = None if changed_mono is None else (
-        now_mono - changed_mono if changed_mono <= now_mono else now_mono)
+    if changed_mono is not None and changed_mono > now_mono:
+        changed_mono = 0.0
+    since_change = None if changed_mono is None else now_mono - changed_mono
     reason = condition
     if limit != previous:
         reason = "bounds_changed"

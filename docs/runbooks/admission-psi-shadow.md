@@ -131,7 +131,9 @@ whatever the live worker count. The two-cadence spacing between changes is
 measured on the kernel's monotonic clock, so a wall-clock step cannot shorten
 it and time spent suspended does not count towards it. That clock restarts at
 boot: after a reboot the spacing counts at most the uptime, which never exceeds
-the real time since the last change. A change recorded before that stamp existed waits two cadences from
+the real time since the last change. A stored stamp above the clock predates the
+boot and is replaced by the boot itself, so the uptime keeps counting after it
+passes the old stamp. A change recorded before that stamp existed waits two cadences from
 the next sample. These are cap adjustments only. Existing memory, disk, meter and other admission
 protections still decide whether a dispatch can start. Active workers finish
 normally if their count exceeds the new cap.
