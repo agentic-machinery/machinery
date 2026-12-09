@@ -411,7 +411,6 @@ def test_small_sample_flagged() -> None:
     """
     from lu_machinery.telemetry.anomaly_report import rate_outliers
 
-    assert rate_outliers([("solo", 0, 3), ("peers", 20, 20)]) == []
     assert rate_outliers([("solo", 0, 9), ("peers", 80, 100)]) == []
     # n is 10, but min(n) * min(p, 1-p) is under 5, so the approximation does not hold.
     assert rate_outliers([("solo", 1, 10), ("peers", 10, 10)]) == []

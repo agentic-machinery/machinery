@@ -31,6 +31,8 @@ _ALPHA = 0.05
 _Z_CRITICAL = 1.959963984540054
 _CITATION = "https://www.itl.nist.gov/div898/handbook/prc/section3/prc33.htm"
 _EARLY_REASONS = frozenset({"runs_out_before_reset", "runs_out_before_target"})
+# subscriptions.POOL_STATUSES except ``unknown``. A missing or other status is not a decided pace.
+_DECIDED_PACE_STATUSES = frozenset({"cool", "near_cap"})
 _POOL_PATH = "/api/state/routing-budget"
 _MAX_RESPONSE_BYTES = 4 * 1024 * 1024
 _JSON_MAX_DEPTH = 128
@@ -259,8 +261,14 @@ def read_pool_pace(base_url: str | None = None, timeout: float = 5.0) -> dict[st
 
 
 def _pool_class(row: Mapping[str, Any], known_reasons: frozenset[str]) -> str:
-    """``flag`` only for an early run-out whose timestamps are present and ordered. Stale or unknown pace is not a flag."""
-    if row.get("stale") is True:
+    """``flag`` only for an early run-out whose timestamps are present and ordered.
+
+    The producer (``subscriptions.pool_status``) marks a pace it could not judge with
+    ``status`` ``unknown``, including reasons that also sit in the pace-reason set
+    (``no_account_row``, ``no_reading``, ``provider_error``, and the rest). Those rows
+    are unknown, not known readings. A missing status is unknown too. Stale is unknown.
+    """
+    if row.get("stale") is True or row.get("status") not in _DECIDED_PACE_STATUSES:
         return "unknown"
     reason = row.get("pace_reason")
     if not isinstance(reason, str) or reason not in known_reasons:
