@@ -1077,8 +1077,10 @@ def test_review_schema_binds_through_a_link_above_the_package_not_inside_it(tmp_
     assert output_schema._read_packaged_under(release / "lu_machinery", parts)[1] == payload
     linked_parent = output_schema._read_packaged_under(tmp_path / "venv" / "lu_machinery", parts)
     assert linked_parent == (release / "lu_machinery" / "schemas" / name, payload)
-    with pytest.raises(OSError):
-        output_schema._read_packaged_under(tmp_path / "root-link" / "lu_machinery", parts)
+    for root in (tmp_path / "root-link" / "lu_machinery", inside):
+        monkeypatch.setattr(output_schema, "_shadowed_installed_package_root", lambda root=root: root)
+        with pytest.raises(ValueError, match="review_output_schema_symlink"):
+            output_schema.bind_review_schema(None, tmp_path)
 
 
 def test_review_schema_binds_installed_release_from_primary_checkout(tmp_path):

@@ -133,6 +133,14 @@ def _read_packaged_under(root: Path, relative_parts: tuple[str, ...]) -> tuple[P
     return resolved_root.joinpath(*relative_parts), payload
 
 
+_SYMLINK_REFUSAL = "review_output_schema_symlink: the packaged review schema path has a link at or below the package"
+
+
+def _link_at_or_below(root: Path, parts: tuple[str, ...]) -> bool:
+    """Whether the package directory ``root`` or a directory or file below it on the way to ``parts`` is a link."""
+    return any(root.joinpath(*parts[:depth]).is_symlink() for depth in range(len(parts) + 1))
+
+
 def _canonical_packaged(resource: Path) -> Path:
     """The resolved path of the packaged resource ``resource``: the package directory, then ``SCHEMA_RELATIVE_PATH``.
     A link above the package directory (a release runtime, such as a ``.venv`` that names its release directory, as a
@@ -142,7 +150,7 @@ def _canonical_packaged(resource: Path) -> Path:
     depth = len(SCHEMA_RELATIVE_PATH.split("/")) + 1  # the package directory and the parts below it
     resolved = candidate.resolve(strict=True)
     if resolved != candidate.parents[depth - 1].resolve(strict=True).joinpath(*candidate.parts[-depth:]):
-        raise ValueError("review_output_schema_symlink: the packaged review schema path has a link inside the package")
+        raise ValueError(_SYMLINK_REFUSAL)
     return resolved
 
 
@@ -176,9 +184,13 @@ def _read_installed_review_schema() -> tuple[Path, bytes]:
     """Return ``(canonical_path, bytes)`` of the installed release's packaged review schema."""
     shadowed = _shadowed_installed_package_root()
     if shadowed is not None:
+        parts = tuple(SCHEMA_RELATIVE_PATH.split("/"))
         try:
-            return _read_packaged_under(shadowed, tuple(SCHEMA_RELATIVE_PATH.split("/")))
+            return _read_packaged_under(shadowed, parts)
         except OSError as exc:
+            # The no-follow open refused a link (PR 2370 F2): say so, as the direct reader does.
+            if _link_at_or_below(shadowed, parts):
+                raise ValueError(_SYMLINK_REFUSAL) from exc
             raise ValueError(
                 "review_output_schema_unavailable: installed packaged review schema is not a readable regular file"
             ) from exc
