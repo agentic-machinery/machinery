@@ -407,3 +407,60 @@ def test_unpinned_worktree_returns_none_and_preserves_default_tool_lookup(tmp_pa
     wt, site = _make_worktree(tmp_path / "wt")
     assert site_deps.resolve_toolchain_dir(wt, site) is None
     assert stat.S_ISDIR(wt.stat().st_mode)
+
+
+def test_toolchain_version_cache_skips_reprobe_and_invalidates_on_binary_change(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+):
+    """Defect class: stale toolchain version cache hides binary/package.json upgrades or probes npm for lower Node versions."""
+    import time
+
+    monkeypatch.setenv("LU_TASKS_DIR", str(tmp_path / "tasks"))
+    monkeypatch.setattr(site_deps, "_VERSION_CACHE_MEM", {})
+    monkeypatch.setattr(site_deps, "_VERSION_CACHE_DISK_KEY", None)
+
+    toolchains = tmp_path / "toolchains"
+    toolchains.mkdir()
+    bin_24_new = _write_fake_toolchain(toolchains / "24-new", node_version="v24.22.3", npm_version="11.19.1")
+    bin_24_old = _write_fake_toolchain(toolchains / "24-old", node_version="v24.10.0", npm_version="11.10.0")
+    old_ts = time.time() - 120.0
+    for directory in (bin_24_new, bin_24_old):
+        for name in ("node", "npm"):
+            os.utime(directory / name, (old_ts, old_ts))
+
+    wt, site = _make_worktree(tmp_path / "wt", nvmrc="24\n", engines={"node": ">=24.0.0", "npm": ">=11.0.0"})
+    env = {
+        "PATH": os.pathsep.join([str(bin_24_new), str(bin_24_old)]),
+        site_deps.NODE_TOOLCHAIN_DIRS_ENV: str(toolchains / "nonexistent"),
+    }
+
+    probed: list[Path] = []
+    real_probe = site_deps._probe_version
+
+    def counting_probe(binary: Path, *, env):
+        probed.append(binary.resolve())
+        return real_probe(binary, env=env)
+
+    monkeypatch.setattr(site_deps, "_probe_version", counting_probe)
+
+    # First call: probes higher node + its npm, then lower node, and skips lower npm (<= best).
+    chosen = site_deps.resolve_toolchain_dir(wt, site, env=env)
+    assert chosen == bin_24_new.resolve()
+    assert (bin_24_old / "npm").resolve() not in probed
+    assert (bin_24_new / "npm").resolve() in probed
+
+    # Second call: hits stat-validated cache with zero subprocess probes.
+    probed.clear()
+    chosen_cached = site_deps.resolve_toolchain_dir(wt, site, env=env)
+    assert chosen_cached == bin_24_new.resolve()
+    assert probed == []
+
+    # Mutate the higher toolchain's npm to an incompatible version: cache must invalidate immediately.
+    (bin_24_new / "npm").write_text(
+        '#!/bin/sh\nif [ "$1" = "--version" ]; then printf "9.0.0\\n"; exit 0; fi\nexit 0\n',
+        encoding="utf-8",
+    )
+    (bin_24_new / "npm").chmod(0o755)
+    chosen_after_upgrade = site_deps.resolve_toolchain_dir(wt, site, env=env)
+    assert chosen_after_upgrade == bin_24_old.resolve()
+    assert (bin_24_new / "npm").resolve() in probed

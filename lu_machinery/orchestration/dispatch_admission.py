@@ -330,6 +330,15 @@ ORPHANED_HOLD_REASON = "dispatch_died_after_admission"
 
 _GIB = 1024**3
 _ACTIVE_STATUS_MARKERS = tuple(f'"{status}"'.encode() for status in sorted(ACTIVE_STATUSES))
+_FAILURE_STATUS_MARKERS = (b'"failed"', b'"rate_limited"')
+_TERMINAL_CACHE_HEADER = "# task-scan-v1"
+_TERMINAL_CACHE_DIR_NAME = "dispatcher-cache"
+_TERMINAL_CACHE_SETTLE_S = 2.0
+_TERMINAL_CACHE_MIN_FILES = 64
+_TERMINAL_CACHE_BAD_CHARS = ("\t", "\n", "\r", "|")
+_TerminalCacheEntry = tuple[int, int, int, int, int, str]
+# Process-local memo keyed by cache file path -> (cache_file_stat_key, entries).
+_TERMINAL_CACHE_MEMO: dict[Path, tuple[tuple[int, int, int, int], dict[str, _TerminalCacheEntry]]] = {}
 
 
 class AdmissionLockTimeout(RuntimeError):
@@ -3021,6 +3030,129 @@ def count_turn_children(
     return len(seen_runs)
 
 
+def _terminal_cache_path(tasks_dir: Path) -> Path:
+    """Stat-validated terminal-record index outside ``tasks_dir`` (never a ``*.json`` record)."""
+    digest = hashlib.sha256(str(tasks_dir.resolve()).encode("utf-8")).hexdigest()[:16]
+    return tasks_dir.parent / _TERMINAL_CACHE_DIR_NAME / f"task-scan-v1-{digest}.tsv"
+
+
+def _encode_terminal_tag(state: Mapping[str, Any]) -> str:
+    """Encode a verified non-active record's status and pool-matching fields for the terminal cache."""
+    status = state.get("status")
+    if not isinstance(status, str) or status not in {"failed", "rate_limited"}:
+        return "N"
+
+    def _str_field(key: str) -> str:
+        val = state.get(key)
+        return val if isinstance(val, str) else ""
+
+    fields: tuple[str, ...] = (
+        status,
+        _str_field("agent"),
+        _str_field("provider"),
+        _str_field("claude_account"),
+        _str_field("codex_account"),
+        _str_field("finished_at"),
+    )
+    if any(bad in value for value in fields for bad in _TERMINAL_CACHE_BAD_CHARS):
+        return "M"
+    return "F|" + "|".join(fields)
+
+
+def _decode_failure_tag(tag: str) -> tuple[str, str, str, str, str, str] | None:
+    if not tag.startswith("F|"):
+        return None
+    parts = tag.split("|")
+    if len(parts) != 7:
+        return None
+    return parts[1], parts[2], parts[3], parts[4], parts[5], parts[6]
+
+
+def _load_terminal_cache(path: Path) -> dict[str, _TerminalCacheEntry]:
+    """Load the stat-validated terminal cache; any missing or malformed file falls back to empty."""
+    try:
+        st = os.stat(path)
+        if not stat.S_ISREG(st.st_mode):
+            return {}
+        file_key = (st.st_dev, st.st_ino, st.st_mtime_ns, st.st_size)
+        memo = _TERMINAL_CACHE_MEMO.get(path)
+        if memo is not None and memo[0] == file_key:
+            return dict(memo[1])
+        text = path.read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError):
+        return {}
+    lines = text.splitlines()
+    if not lines or lines[0] != _TERMINAL_CACHE_HEADER:
+        return {}
+    entries: dict[str, _TerminalCacheEntry] = {}
+    for line in lines[1:]:
+        parts = line.split("\t")
+        if len(parts) != 7:
+            return {}
+        name, dev_s, ino_s, ctime_s, mtime_s, size_s, tag = parts
+        try:
+            entries[name] = (int(dev_s), int(ino_s), int(ctime_s), int(mtime_s), int(size_s), tag)
+        except ValueError:
+            return {}
+    _TERMINAL_CACHE_MEMO[path] = (file_key, dict(entries))
+    return entries
+
+
+def _save_terminal_cache(path: Path, entries: Mapping[str, _TerminalCacheEntry]) -> None:
+    """Atomically publish the stat-validated terminal cache; best-effort, never blocks admission."""
+    tmp = path.with_name(f".{path.name}.{os.getpid()}.{uuid.uuid4().hex[:8]}.tmp")
+    try:
+        path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        lines = [_TERMINAL_CACHE_HEADER]
+        lines.extend(
+            f"{name}\t{dev}\t{ino}\t{ctime_ns}\t{mtime_ns}\t{size}\t{tag}"
+            for name, (dev, ino, ctime_ns, mtime_ns, size, tag) in entries.items()
+            if not any(bad in name for bad in _TERMINAL_CACHE_BAD_CHARS[:3])
+        )
+        payload = ("\n".join(lines) + "\n").encode("utf-8")
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
+        try:
+            with os.fdopen(fd, "wb") as stream:
+                stream.write(payload)
+        except BaseException:
+            with contextlib.suppress(OSError):
+                os.unlink(tmp)
+            raise
+        os.replace(tmp, path)
+        st = os.stat(path)
+        _TERMINAL_CACHE_MEMO[path] = ((st.st_dev, st.st_ino, st.st_mtime_ns, st.st_size), dict(entries))
+    except OSError:
+        with contextlib.suppress(OSError):
+            os.unlink(tmp)
+
+
+def _scan_dir_json_entries(directory: Path) -> list[tuple[str, bool, os.stat_result | None]]:
+    """List candidate task JSON entries in sorted order with non-following stat for regular files."""
+    sidecar_suffixes = task_record_store._DISPATCHER_SIDECAR_SUFFIXES
+    found: list[tuple[str, bool, os.stat_result | None]] = []
+    is_reg = stat.S_ISREG
+    is_lnk = stat.S_ISLNK
+    try:
+        with os.scandir(directory) as entries:
+            for entry in entries:
+                name = entry.name
+                if name[-5:] != ".json" or name.endswith(sidecar_suffixes):
+                    continue
+                try:
+                    st = entry.stat(follow_symlinks=False)
+                    mode = st.st_mode
+                    if is_reg(mode):
+                        found.append((name, False, st))
+                    elif is_lnk(mode) and entry.is_file(follow_symlinks=True):
+                        found.append((name, True, None))
+                except OSError:
+                    continue
+    except OSError:
+        return []
+    found.sort(key=lambda item: item[0])
+    return found
+
+
 def iter_active_records(
     tasks_dir: Path, *, recent_since: float | None = None,
 ) -> Iterator[tuple[Path, dict[str, Any]]]:
@@ -3029,26 +3161,198 @@ def iter_active_records(
     Each record file is read once and parsed only when its bytes name an
     active status or it can hold a recent launch. Use the opened file's mtime
     so an atomic replacement cannot pair one record with another's timestamp.
-    Snapshot sidecars are never loaded. Unreadable or malformed records are
-    skipped.
+    Unchanged terminal regular files older than the settle guard are skipped
+    through a stat-validated cache (keyed on ``dev, ino, ctime_ns, mtime_ns,
+    size``); active records, symlinks, recent files and any changed stat tuple
+    are always read fresh from disk. Snapshot sidecars are never loaded.
+    Unreadable or malformed records are skipped.
     """
-    for path in task_record_store.iter_task_records(tasks_dir, include_archive=False):
-        try:
-            with path.open("rb") as stream:
-                raw = stream.read()
-                recent = recent_since is not None and os.fstat(stream.fileno()).st_mtime >= recent_since
-        except OSError:
-            continue
-        if not recent and not any(marker in raw for marker in _ACTIVE_STATUS_MARKERS):
-            continue
-        try:
-            state = task_record_store.parse_task_record(path, raw)
-        except ValueError:
-            continue
-        if isinstance(state, dict) and isinstance(status := state.get("status"), str) and (
-            recent or status in ACTIVE_STATUSES
-        ):
-            yield path, state
+    candidates = _scan_dir_json_entries(tasks_dir)
+    use_cache = len(candidates) >= _TERMINAL_CACHE_MIN_FILES
+    cache_path = _terminal_cache_path(tasks_dir) if use_cache else None
+    cache = _load_terminal_cache(cache_path) if cache_path is not None else {}
+    settle_cutoff = time.time() - _TERMINAL_CACHE_SETTLE_S
+    dirty = False
+    seen_hot: set[str] = set()
+    completed = False
+    try:
+        for name, is_symlink, st in candidates:
+            seen_hot.add(name)
+            if use_cache and not is_symlink and st is not None:
+                stat_key = (st.st_dev, st.st_ino, st.st_ctime_ns, st.st_mtime_ns, st.st_size)
+                cached = cache.get(name)
+                if (
+                    cached is not None
+                    and cached[:5] == stat_key
+                    and st.st_mtime < settle_cutoff
+                    and (recent_since is None or st.st_mtime < recent_since)
+                ):
+                    continue
+            path = tasks_dir / name
+            try:
+                with path.open("rb") as stream:
+                    raw = stream.read()
+                    fst = os.fstat(stream.fileno())
+            except OSError:
+                continue
+            recent = recent_since is not None and fst.st_mtime >= recent_since
+            has_active_marker = any(marker in raw for marker in _ACTIVE_STATUS_MARKERS)
+            if not has_active_marker:
+                if use_cache and not is_symlink and stat.S_ISREG(fst.st_mode) and fst.st_mtime < settle_cutoff:
+                    f_key = (fst.st_dev, fst.st_ino, fst.st_ctime_ns, fst.st_mtime_ns, fst.st_size)
+                    prev = cache.get(name)
+                    if prev is None or prev[:5] != f_key:
+                        tag = "M" if any(m in raw for m in _FAILURE_STATUS_MARKERS) else "T"
+                        cache[name] = (*f_key, tag)
+                        dirty = True
+                if not recent:
+                    continue
+            try:
+                state = task_record_store.parse_task_record(path, raw)
+            except ValueError:
+                continue
+            if isinstance(state, dict) and isinstance(status := state.get("status"), str):
+                if (
+                    use_cache
+                    and status not in ACTIVE_STATUSES
+                    and not is_symlink
+                    and stat.S_ISREG(fst.st_mode)
+                    and fst.st_mtime < settle_cutoff
+                ):
+                    f_key = (fst.st_dev, fst.st_ino, fst.st_ctime_ns, fst.st_mtime_ns, fst.st_size)
+                    new_entry = (*f_key, _encode_terminal_tag(state))
+                    if cache.get(name) != new_entry:
+                        cache[name] = new_entry
+                        dirty = True
+                if recent or status in ACTIVE_STATUSES:
+                    yield path, state
+        completed = True
+    finally:
+        if completed and cache_path is not None:
+            # Prune removed hot entries while keeping archived entries intact.
+            stale = [key for key in cache if "/" not in key and key not in seen_hot]
+            if stale:
+                for key in stale:
+                    del cache[key]
+                dirty = True
+            if dirty:
+                _save_terminal_cache(cache_path, cache)
+
+
+def iter_terminal_status_records(
+    tasks_dir: Path,
+    *,
+    statuses: frozenset[str],
+    include_archive: bool = False,
+    match_metadata: Callable[[str, str, str, str, str, str], bool] | None = None,
+) -> Iterator[tuple[Path, dict[str, Any]]]:
+    """Yield task records matching ``statuses`` (subset of ``failed``, ``rate_limited``) using the stat cache.
+
+    Non-matching unchanged terminal records are skipped without opening or parsing them.
+    Every yielded record is parsed fresh from disk so callers receive the full record body.
+    """
+    hot_entries = _scan_dir_json_entries(tasks_dir)
+    archive_dir = tasks_dir / task_record_store.ARCHIVE_DIR_NAME
+    archive_entries = _scan_dir_json_entries(archive_dir) if include_archive else []
+    total_files = len(hot_entries) + len(archive_entries)
+    use_cache = total_files >= _TERMINAL_CACHE_MIN_FILES
+    cache_path = _terminal_cache_path(tasks_dir) if use_cache else None
+    cache = _load_terminal_cache(cache_path) if cache_path is not None else {}
+    settle_cutoff = time.time() - _TERMINAL_CACHE_SETTLE_S
+    dirty = False
+    seen_hot: set[str] = set()
+    seen_archive: set[str] = set()
+    relocated: set[Path] = set()
+    completed = False
+    try:
+        groups: list[tuple[Path, str, list[tuple[str, bool, os.stat_result | None]], set[str]]] = [
+            (tasks_dir, "", hot_entries, seen_hot),
+        ]
+        if include_archive:
+            groups.append((archive_dir, f"{task_record_store.ARCHIVE_DIR_NAME}/", archive_entries, seen_archive))
+        for directory, prefix, entries, seen in groups:
+            for name, is_symlink, st in entries:
+                cache_key = prefix + name
+                seen.add(cache_key)
+                if use_cache and not is_symlink and st is not None and st.st_mtime < settle_cutoff:
+                    stat_key = (st.st_dev, st.st_ino, st.st_ctime_ns, st.st_mtime_ns, st.st_size)
+                    cached = cache.get(cache_key)
+                    if cached is not None and cached[:5] == stat_key:
+                        tag = cached[5]
+                        if tag in ("T", "N"):
+                            continue
+                        decoded = _decode_failure_tag(tag)
+                        if decoded is not None:
+                            if decoded[0] not in statuses:
+                                continue
+                            if match_metadata is not None and not match_metadata(*decoded):
+                                continue
+                listed = directory / name
+                if listed in relocated:
+                    continue
+                try:
+                    path, raw = task_record_store.read_task_record_bytes(listed, tasks_dir=tasks_dir)
+                    if path != listed:
+                        relocated.add(path)
+                        if not include_archive:
+                            continue
+                    fst = os.stat(path) if not is_symlink else None
+                except OSError:
+                    continue
+                if not any(marker in raw for marker in _FAILURE_STATUS_MARKERS):
+                    if (
+                        use_cache
+                        and not is_symlink
+                        and path == listed
+                        and fst is not None
+                        and stat.S_ISREG(fst.st_mode)
+                        and fst.st_mtime < settle_cutoff
+                        and not any(marker in raw for marker in _ACTIVE_STATUS_MARKERS)
+                    ):
+                        f_key = (fst.st_dev, fst.st_ino, fst.st_ctime_ns, fst.st_mtime_ns, fst.st_size)
+                        new_entry = (*f_key, "T")
+                        if cache.get(cache_key) != new_entry:
+                            cache[cache_key] = new_entry
+                            dirty = True
+                    continue
+                try:
+                    state = task_record_store.parse_task_record(path, raw)
+                except ValueError:
+                    continue
+                if not isinstance(state, dict) or "task_id" not in state:
+                    continue
+                status = state.get("status")
+                if (
+                    use_cache
+                    and isinstance(status, str)
+                    and status not in ACTIVE_STATUSES
+                    and not is_symlink
+                    and path == listed
+                    and fst is not None
+                    and stat.S_ISREG(fst.st_mode)
+                    and fst.st_mtime < settle_cutoff
+                ):
+                    f_key = (fst.st_dev, fst.st_ino, fst.st_ctime_ns, fst.st_mtime_ns, fst.st_size)
+                    new_entry = (*f_key, _encode_terminal_tag(state))
+                    if cache.get(cache_key) != new_entry:
+                        cache[cache_key] = new_entry
+                        dirty = True
+                if isinstance(status, str) and status in statuses:
+                    yield path, state
+        completed = True
+    finally:
+        if completed and cache_path is not None:
+            stale = [
+                key for key in cache
+                if ("/" not in key and key not in seen_hot)
+                or (include_archive and "/" in key and key not in seen_archive)
+            ]
+            if stale:
+                for key in stale:
+                    del cache[key]
+                dirty = True
+            if dirty:
+                _save_terminal_cache(cache_path, cache)
 
 
 def is_placed(state: Mapping[str, Any]) -> bool:

@@ -529,4 +529,55 @@ def test_product_and_release_shims_on_one_path_reach_real_npm(tmp_path):
             assert result.stdout == f"real-{tool}\n"
 
 
+def test_ensure_skips_prune_on_warm_hit_when_trees_within_limit(tmp_path, monkeypatch):
+    """Defect class: site_deps.ensure runs an O(N_blobs) prune scan on every warm worktree hit when trees <= KEEP_TREES."""
+    primary = tmp_path / "primary"
+    (primary / ".git").mkdir(parents=True)
+    store = site_deps.store_root(primary)
+    blob_src = tmp_path / "payload.js"
+    blob_src.write_bytes(b"module.exports = 1;\n")
+    digest = site_deps._sha256(blob_src)
+    blob = store / "blobs" / digest[:2] / digest
+    blob.parent.mkdir(parents=True)
+    shutil.copy2(blob_src, blob)
+    blob.chmod(0o444)
+    key = "a" * 64
+    tree_path = store / "trees" / f"{key}.json"
+    tree_path.parent.mkdir(parents=True)
+    tree_path.write_text(json.dumps({"entries": [["d", "pkg"], ["f", "pkg/index.js", digest]]}), encoding="utf-8")
+
+    wt1 = tmp_path / "wt1"
+    (wt1 / "site").mkdir(parents=True)
+    (wt1 / "site" / "package.json").write_text('{"name":"x"}', encoding="utf-8")
+    (wt1 / "site" / "package-lock.json").write_text('{"name":"x","lockfileVersion":3}', encoding="utf-8")
+
+    monkeypatch.setattr(site_deps, "resolve_toolchain_dir", lambda *_a, **_k: None)
+    monkeypatch.setattr(site_deps, "install_key", lambda *_a, **_k: (key, {}))
+    prune_calls = 0
+    real_prune = site_deps.prune
+
+    def counting_prune(*args, **kwargs):
+        nonlocal prune_calls
+        prune_calls += 1
+        return real_prune(*args, **kwargs)
+
+    monkeypatch.setattr(site_deps, "prune", counting_prune)
+
+    # Warm hit with 1 tree (<= KEEP_TREES): skips prune and still materializes hard links.
+    res = site_deps.ensure(primary, wt1)
+    assert res == {"state": "installed", "linked": 1, "copied": 0, "key": key}
+    assert (wt1 / "site" / "node_modules" / "pkg" / "index.js").read_bytes() == b"module.exports = 1;\n"
+    assert prune_calls == 0
+
+    # Exceeding KEEP_TREES triggers prune as before.
+    for idx in range(site_deps.KEEP_TREES):
+        (store / "trees" / f"{idx:064d}.json").write_text(json.dumps({"entries": []}), encoding="utf-8")
+    wt2 = tmp_path / "wt2"
+    (wt2 / "site").mkdir(parents=True)
+    (wt2 / "site" / "package.json").write_text('{"name":"x"}', encoding="utf-8")
+    (wt2 / "site" / "package-lock.json").write_text('{"name":"x","lockfileVersion":3}', encoding="utf-8")
+    site_deps.ensure(primary, wt2)
+    assert prune_calls == 1
+
+
 pytestmark = pytest.mark.usefixtures("configured_roots")

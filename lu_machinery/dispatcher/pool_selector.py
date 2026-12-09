@@ -416,6 +416,51 @@ def apply_exhaustion(meters: dict[str, Meter], policy: Policy, records: list[dic
     return result
 
 
+def _exhaustion_filter(meters: dict[str, Meter], policy: Policy, now: datetime):
+    """Metadata predicate matching only records that could mark an API pool exhausted."""
+    api_pools = []
+    for pool in policy.pools:
+        if pool.kind != "api":
+            continue
+        if pool.agent in {"claude", "codex"} and pool.account is None:
+            continue
+        meter = meters.get(pool.key)
+        if meter is None:
+            continue
+        api_pools.append((pool, meter, timestamp(pool.cleared_at)))
+
+    def match(
+        status: str, agent: str, provider: str, claude_account: str, codex_account: str, finished_at: str,
+    ) -> bool:
+        if not api_pools or status not in {"failed", "rate_limited"}:
+            return False
+        failed_at = timestamp(finished_at)
+        if failed_at is None or failed_at > now:
+            return False
+        rec_provider = provider or None
+        for pool, meter, cleared in api_pools:
+            refreshed = (
+                meter.status == "ok"
+                and meter.observed_at is not None
+                and meter.observed_at > failed_at
+                and 0 <= (now - meter.observed_at).total_seconds() < policy.max_age_s
+            )
+            if refreshed or (cleared and failed_at <= cleared <= now):
+                continue
+            if (pool.agent, pool.provider) != (agent, rec_provider):
+                continue
+            if pool.account is not None:
+                if pool.agent == "claude" and (claude_account or None) != pool.account:
+                    continue
+                if pool.agent == "codex" and (codex_account or None) != pool.account:
+                    continue
+                # Any other agent with an explicit account falls through to full record read.
+            return True
+        return False
+
+    return match
+
+
 def shadow_decision(record: dict) -> dict:
     """Read and decide under the existing admission lock; never mutate the record."""
     from lu_machinery.common.task_store_paths import tasks_dir
@@ -430,7 +475,12 @@ def shadow_decision(record: dict) -> dict:
         policy = read_policy()
         sources = budget_sources(read_budget(), now)
         meters = pool_meters(policy, sources)
-        meters = apply_exhaustion(meters, policy, list_tasks(include_archive=True), now)
+        candidates = list_tasks(
+            include_archive=True,
+            statuses=frozenset({"failed", "rate_limited"}),
+            match_metadata=_exhaustion_filter(meters, policy, now),
+        )
+        meters = apply_exhaustion(meters, policy, candidates, now)
         with admission_lock(tasks_dir()):
             decision = choose_pool(Route(record["agent"], record["model"], record.get("provider")),
                                    Task(), meters, policy, now)

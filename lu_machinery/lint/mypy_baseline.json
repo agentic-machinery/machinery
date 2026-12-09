@@ -2759,16 +2759,6 @@
     },
     {
       "path": "lu_machinery/dispatcher/site_deps.py",
-      "code": "operator",
-      "message": "Unsupported operand types for + (\"object\" and \"int\")"
-    },
-    {
-      "path": "lu_machinery/dispatcher/site_deps.py",
-      "code": "operator",
-      "message": "Unsupported operand types for + (\"object\" and \"int\")"
-    },
-    {
-      "path": "lu_machinery/dispatcher/site_deps.py",
       "code": "var-annotated",
       "message": "Need type annotation for \"wanted\" (hint: \"wanted: set[<type>] = ...\")"
     },

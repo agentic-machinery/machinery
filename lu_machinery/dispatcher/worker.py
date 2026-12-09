@@ -14,8 +14,10 @@ import stat
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 from collections.abc import Callable, Iterator, Mapping
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from functools import partial
@@ -3144,13 +3146,29 @@ def _allowance(record: dict, side: str) -> dict:
 def supervise(path: Path, options: dict | None = None, hard_timeout: float | None = None) -> None:
     os.umask(0o077)
     record = json_depth.loads(path.read_text(), max_depth=512)
-    load_post_start_code(bool(record.get("review_attempt")))
+    bound_review = bool(record.get("review_attempt"))
+    preload_thread: threading.Thread | None = None
     if record.get("require_review_verdict") is True:
         # The code this supervisor loaded; settlement records it again (#12399).
         record["dispatcher_code_start"] = _dispatcher_code()
     spec = _spec(record, options or {})
     options = spec.options
-    record["allowance"] = _allowance(record, "start")
+    # Start allowance telemetry concurrently with pre-launch checks; collected before first persist/launch.
+    allowance_pool = ThreadPoolExecutor(max_workers=1)
+    allowance_fut = allowance_pool.submit(_allowance, dict(record), "start")
+    allowance_collected = False
+
+    def _collect_allowance() -> None:
+        nonlocal allowance_collected
+        if not allowance_collected:
+            allowance_collected = True
+            try:
+                record["allowance"] = allowance_fut.result()
+            except Exception:
+                record.setdefault("allowance", _allowance(record, "start"))
+            finally:
+                allowance_pool.shutdown(wait=False)
+
     record.setdefault("last_output_at", None)
     hard_timeout, silence_timeout, initial_response_timeout = deadlines({
         **options, **{key: record[key] for key in ("hard_timeout", "silence_timeout", "initial_response_timeout")
@@ -3276,6 +3294,8 @@ def supervise(path: Path, options: dict | None = None, hard_timeout: float | Non
             # prompt's exact bytes: no dispatch context, no task-store grant, no ordinary launch (#12114).
             from lu_machinery.dispatcher import review_attempt
 
+            _collect_allowance()
+            load_post_start_code(bound_review)
             prompt = spec.prompt_file.read_bytes()
             _mark_running(record, runtime_input_sha256=hashlib.sha256(prompt).hexdigest())
             store.replace(record, path, require_existing=True)
@@ -3309,6 +3329,8 @@ def supervise(path: Path, options: dict | None = None, hard_timeout: float | Non
                 start_refusal = StartRefusal.SETUP
                 return
         if placed_server is not None:
+            _collect_allowance()
+            load_post_start_code(bound_review)
             config = placement.PlacementConfiguration.load(record.get("placement_settings_file"))
             placed_run = placement.PlacementRun.create(
                 placement.state_directory(path.parent), task_record=record, task_id=spec.task_id,
@@ -3323,6 +3345,7 @@ def supervise(path: Path, options: dict | None = None, hard_timeout: float | Non
         provider = providers.load(spec.agent)
         if spec.mode == "workspace-write":
             try:
+                _collect_allowance()
                 # The provider's TMPDIR (environment.child_env), made before any launch check runs a provider CLI
                 # with it, and persisted so settlement removes only this directory.
                 scratch.start(record, spec.task_id)
@@ -3349,17 +3372,40 @@ def supervise(path: Path, options: dict | None = None, hard_timeout: float | Non
         locked = None
         continuations = 0
         parsed = None
-        try:
-            invocation = _admit_invocation(spec, invocation, record)
-        except ValueError as exc:
-            status, error, start_refusal = "failed", str(exc), StartRefusal.ACCOUNT
-            return
-        # The launch's own environment can contain a managed policy that appeared after dispatch.
-        if spec.mode == "read-only" and (refusal := providers.read_only_refusal(spec.agent, invocation.env)):
-            status, error, start_refusal = "failed", refusal, StartRefusal.BOUNDARY
-            return
+        if spec.agent == "claude" and spec.mode == "read-only" and spec.claude_account not in (None, "a"):
+            # Overlap ``claude auth status`` and ``claude doctor`` while preserving exact refusal precedence.
+            pre_env = dict(invocation.env)
+            with ThreadPoolExecutor(max_workers=1) as check_pool:
+                policy_fut = check_pool.submit(providers.read_only_refusal, spec.agent, pre_env)
+                try:
+                    invocation = _admit_invocation(spec, invocation, record)
+                except ValueError as exc:
+                    status, error, start_refusal = "failed", str(exc), StartRefusal.ACCOUNT
+                    return
+                if (
+                    invocation.env.get("CLAUDE_CONFIG_DIR") == pre_env.get("CLAUDE_CONFIG_DIR")
+                    and invocation.env.get("HOME") == pre_env.get("HOME")
+                    and invocation.env.get("PATH") == pre_env.get("PATH")
+                ):
+                    refusal = policy_fut.result()
+                else:
+                    refusal = providers.read_only_refusal(spec.agent, invocation.env)
+            if refusal:
+                status, error, start_refusal = "failed", refusal, StartRefusal.BOUNDARY
+                return
+        else:
+            try:
+                invocation = _admit_invocation(spec, invocation, record)
+            except ValueError as exc:
+                status, error, start_refusal = "failed", str(exc), StartRefusal.ACCOUNT
+                return
+            # The launch's own environment can contain a managed policy that appeared after dispatch.
+            if spec.mode == "read-only" and (refusal := providers.read_only_refusal(spec.agent, invocation.env)):
+                status, error, start_refusal = "failed", refusal, StartRefusal.BOUNDARY
+                return
         if spec.agent == "codex" and spec.mode == "read-only":
             try:
+                _collect_allowance()
                 # Persisted before the lease exists, so crash recovery under another scratch root still finds it.
                 _prepare_codex_scratch(spec, record, path)
             except (OSError, ValueError) as exc:
@@ -3459,9 +3505,17 @@ def supervise(path: Path, options: dict | None = None, hard_timeout: float | Non
                     record["log_paths"]["provider"] = (
                         str((spec.worktree / provider_log).absolute()) if provider_log is not None else None
                     )
+                _collect_allowance()
                 record.pop("provider_exited_at", None)  # absent while a provider runs: a relaunch reopens it
                 _mark_running(record, provider_pgid=child.pid)
                 store.replace(record, path, require_existing=True)
+                if preload_thread is None:
+                    # Load post-start settlement modules while the provider is booting so startup never waits for it,
+                    # and join before settlement so mid-run code changes still see the start release (#12634).
+                    preload_thread = threading.Thread(
+                        target=load_post_start_code, args=(bound_review,), name="preload-post-start", daemon=True,
+                    )
+                    preload_thread.start()
                 terminal_observer = getattr(provider, "terminal_result_observer", None)
                 source = getattr(provider, "MODEL_SOURCE", None)
                 observer = getattr(provider, "model_observer", None)
@@ -3699,6 +3753,9 @@ def supervise(path: Path, options: dict | None = None, hard_timeout: float | Non
         # The type says why; the message can carry paths or provider text, so it is not recorded.
         status, error = "crashed", f"supervisor or provider processing failed ({type(exc).__name__})"
     finally:
+        _collect_allowance()
+        if preload_thread is not None:
+            preload_thread.join()
         if cancel_requested and placed_run is None:
             # A cancel or scope RuntimeMaxSec stop requested before settlement decides the run.
             if _check_scope_runtime_timeout():

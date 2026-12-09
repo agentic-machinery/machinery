@@ -5,14 +5,12 @@ import copy
 import json
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
+
 import pytest
+
 from lu_machinery.dispatcher import cli
 from lu_machinery.dispatcher import pool_selector as s
 from tests.helpers.product_tree import configured_roots  # noqa: F401
-
-
-
-
 
 NOW = datetime(2026, 1, 1, tzinfo=UTC)
 SOON = NOW + timedelta(hours=1)
@@ -206,6 +204,44 @@ def test_dispatch_records_shadow_without_changing_account(tmp_path, monkeypatch)
     assert saved["pool_shadow"]["decision"] == "Selected"
     assert saved["pool_shadow"]["pool"] == "shadow-account"
     assert saved["pool_shadow"]["shadow_only"] is True
+
+
+def test_shadow_decision_uses_filtered_failure_scan_not_full_task_parse(monkeypatch):
+    """Defect class: shadow_decision regresses to parsing every terminal task record instead of filtered failure scanning."""
+    from lu_machinery.dispatcher import store
+
+    now = datetime(2026, 12, 9, 12, 0, tzinfo=UTC)
+    policy = s.Policy(
+        "v1",
+        (
+            s.Pool("claude-api:szb", "claude", "api", "claude:api", ("balance",), True, True, account="szb"),
+            s.Pool("claude-sub:a", "claude", "subscription", "claude:a", ("weekly",), True, True, True),
+        ),
+    )
+    meters = {
+        "claude-api:szb": s.Meter(datetime(2026, 12, 1, 0, 0, tzinfo=UTC), (s.Window("balance", 50, None, "USD"),), "unconfirmed"),
+        "claude-sub:a": s.Meter(now, (s.Window("weekly", 80, now + timedelta(days=2)),), "ok"),
+    }
+    predicate = s._exhaustion_filter(meters, policy, now)
+    assert predicate("failed", "claude", "", "szb", "", "2026-12-08T12:00:00+00:00") is True
+    assert predicate("rate_limited", "claude", "", "szb", "", "2026-12-08T12:00:00+00:00") is True
+    assert predicate("done", "claude", "", "szb", "", "2026-12-08T12:00:00+00:00") is False
+    assert predicate("failed", "claude", "", "a", "", "2026-12-08T12:00:00+00:00") is False
+    assert predicate("failed", "agy", "", "", "", "2026-12-08T12:00:00+00:00") is False
+
+    captured: dict = {}
+
+    def fake_list_tasks(*args, **kwargs):
+        captured.update(kwargs)
+        return []
+
+    monkeypatch.setattr(s, "read_policy", lambda: policy)
+    monkeypatch.setattr(s, "read_budget", lambda: {"claude_accounts": {}})
+    monkeypatch.setattr(store, "list_tasks", fake_list_tasks)
+    s.shadow_decision({"agent": "claude", "model": "claude-sonnet-5-5", "provider": None})
+    assert captured.get("include_archive") is True
+    assert captured.get("statuses") == frozenset({"failed", "rate_limited"})
+    assert callable(captured.get("match_metadata"))
 
 
 pytestmark = pytest.mark.usefixtures("configured_roots")

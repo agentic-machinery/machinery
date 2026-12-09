@@ -672,20 +672,15 @@ def _dispatch(args) -> int:
     from lu_machinery.common.git_credentials import active_slug, repository_registry
     from lu_machinery.dispatcher import (
         admission,
-        agy_sandbox,
         checks,
         git,
         headroom,
         host_admission,
         ownership,
         placement,
-        pool_selector,
         providers,
-        review_attempt,
-        runtime_context,
         scope,
         store,
-        worker,
     )
     from lu_machinery.dispatcher.environment import probe_env
     from lu_machinery.dispatcher.types import StartRefusal, TaskSpec
@@ -754,6 +749,8 @@ def _dispatch(args) -> int:
         try:
             seat = rules_core.require_core()
             if agent == "codex":
+                from lu_machinery.dispatcher import runtime_context
+
                 runtime_context.check_codex_core_arg_length(seat)
         except rules_core.RulesCoreMissing as exc:
             raise ValueError(f"dispatch refused: {exc}; the rules core is required.") from None
@@ -1033,6 +1030,17 @@ def _dispatch(args) -> int:
         if expected_head is not None
         else contextlib.nullcontext()
     )
+    prefetched_claude_ro: tuple[str | None, str | None, str | None, str | None] | None = None
+    overlap_claude_ro = (
+        agent == "claude"
+        and args.mode == "read-only"
+        and not placed
+        and not args.cwd
+        and args.worktree is None
+        and not args.branch
+        and not args.pinned_head
+        and args.base in {"origin/main", "refs/remotes/origin/main"}
+    )
     with expected_refusal:
         if args.mode == "workspace-write" and args.branch and not args.pinned_head:
             # A dry-run resolves the same start as the real run: worktree_plan would otherwise
@@ -1046,9 +1054,40 @@ def _dispatch(args) -> int:
             exact = True
         # A published start is created and recorded verbatim, never re-resolved in the shared repository.
         exact_start = {"exact": True} if exact else {}
-        worktree, branch, sha = git.worktree_plan(
-            repo, agent, task_id, start, args.cwd, args.worktree, **exact_start
-        )
+        probe_ro_env: dict[str, str] | None = None
+        if overlap_claude_ro:
+            planned_wt = (repo / ".worktrees" / "dispatch" / agent / task_id).absolute()
+            probe_spec = TaskSpec(
+                task_id, agent, worktree=planned_wt, prompt_file=path.with_suffix(".prompt"),
+                final_file=path.with_suffix(".result"), options=dict(trace),
+                model=args.model, effort=args.effort, mode=args.mode, claude_account=args.claude_account,
+                provider=args.provider, codex_account=args.codex_account,
+            )
+            try:
+                probe_ro_env = child_env(probe_spec)
+            except Exception:
+                probe_ro_env = None
+        if probe_ro_env is not None:
+            from concurrent.futures import ThreadPoolExecutor
+
+            with ThreadPoolExecutor(max_workers=1) as ro_pool:
+                ro_fut = ro_pool.submit(providers.read_only_refusal, agent, probe_ro_env)
+                worktree, branch, sha = git.worktree_plan(
+                    repo, agent, task_id, start, args.cwd, args.worktree, **exact_start
+                )
+                try:
+                    prefetched_claude_ro = (
+                        probe_ro_env.get("CLAUDE_CONFIG_DIR"),
+                        probe_ro_env.get("HOME"),
+                        probe_ro_env.get("PATH"),
+                        ro_fut.result(),
+                    )
+                except Exception:
+                    prefetched_claude_ro = None
+        else:
+            worktree, branch, sha = git.worktree_plan(
+                repo, agent, task_id, start, args.cwd, args.worktree, **exact_start
+            )
         if expected_head is not None:
             if not exact or not isinstance(sha, str) or not re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", sha):
                 raise ValueError(
@@ -1062,6 +1101,8 @@ def _dispatch(args) -> int:
     if args.pinned_head and not re.fullmatch(r"[0-9a-fA-F]{40}", args.pinned_head):
         raise ValueError("pinned head must be a full commit SHA")
     if placed:
+        from lu_machinery.dispatcher import agy_sandbox
+
         with record_refusal(args, agent, StartRefusal.ELIGIBILITY):
             if not agy_sandbox.public_repository(github):
                 raise placement.PlacementError("placement_repo_private_unsupported")
@@ -1130,22 +1171,44 @@ def _dispatch(args) -> int:
             spec.provider, probe_env(spec), effort=spec.effort, worktree=worktree, repo=None if args.cwd else repo, sha=sha,
         )):
             raise ValueError(refusal)
+    spec_env: dict[str, str] | None = None
+
+    def _spec_env() -> dict[str, str]:
+        nonlocal spec_env
+        if spec_env is None:
+            spec_env = child_env(spec)
+        return spec_env
+
     with record_refusal(args, agent, StartRefusal.BOUNDARY):
-        if args.mode == "read-only" and not placed and (refusal := providers.read_only_refusal(agent, child_env(spec))):
+        if args.mode == "read-only" and not placed:
+            current_env = _spec_env()
+            if (
+                prefetched_claude_ro is not None
+                and prefetched_claude_ro[0] == current_env.get("CLAUDE_CONFIG_DIR")
+                and prefetched_claude_ro[1] == current_env.get("HOME")
+                and prefetched_claude_ro[2] == current_env.get("PATH")
+            ):
+                refusal = prefetched_claude_ro[3]
+            else:
+                refusal = providers.read_only_refusal(agent, current_env)
+            if refusal:
+                raise ValueError(refusal)
+        if args.mode == "workspace-write" and (refusal := providers.workspace_sources_refusal(spec, _spec_env())):
             raise ValueError(refusal)
-        if args.mode == "workspace-write" and (refusal := providers.workspace_sources_refusal(spec, child_env(spec))):
-            raise ValueError(refusal)
-        if (args.mode == "read-only" and not placed and not binding and agent not in {"agy", "muse"}
-                and (refusal := agy_sandbox.native_unavailable())):
-            raise ValueError(f"read_only_unenforceable: {refusal}")
+        if args.mode == "read-only" and not placed and not binding and agent not in {"agy", "muse"}:
+            from lu_machinery.dispatcher import agy_sandbox
+
+            if refusal := agy_sandbox.native_unavailable():
+                raise ValueError(f"read_only_unenforceable: {refusal}")
     # A bound attempt is admitted before anything exists: its prompt is the exact render of its manifest
     # with these ids, its tools are granted and its pins are the commit's bytes (#12114).
     with record_refusal(args, agent, StartRefusal.REVIEW_SETUP):
-        review_contract = (
-            review_attempt.admit(args, prompt, binding, repo, sha, manifest_bytes)
-            if binding and not args.dry_run
-            else None
-        )
+        if binding and not args.dry_run:
+            from lu_machinery.dispatcher import review_attempt
+
+            review_contract = review_attempt.admit(args, prompt, binding, repo, sha, manifest_bytes)
+        else:
+            review_contract = None
         low_tier = False
         if review_pr is not None:
             if review_pr.get("headRefOid") != sha or (args.pinned_head and args.pinned_head != sha):
@@ -1223,7 +1286,12 @@ def _dispatch(args) -> int:
                 raise host_admission.Refused(f"❌ {busy}", 3)
     if args.dry_run:
         # The real run re-checks child_env after worktree creation in worker.py.
-        argv = None if placed else runtime_context.build(spec, child_env(spec)).argv
+        if placed:
+            argv = None
+        else:
+            from lu_machinery.dispatcher import runtime_context
+
+            argv = runtime_context.build(spec, _spec_env()).argv
         plan = dict(worktree=str(worktree), start_sha=sha, argv=argv, record_path=str(path), **gate_fields)
         if spec.options.get("output_schema_path") is not None:
             plan.update(
@@ -1259,6 +1327,8 @@ def _dispatch(args) -> int:
             trusted_origin = False
         if not trusted_origin:
             raise ValueError("write task with owned paths refused: origin must match the registered canonical repository URL")
+    from lu_machinery.dispatcher import pool_selector, worker
+
     if previous is not None:
         with record_refusal(args, agent, StartRefusal.SETUP):
             worker.retire_unspawned_run(previous)
@@ -1294,7 +1364,12 @@ def _dispatch(args) -> int:
             # Per-worktree lock failures are RuntimeError. record_refusal records ValueError.
             from lu_machinery.orchestration.worktree_claims import WorktreeLockError
 
+            prefetched_remote: str | None = None
+            prefetched_refs: dict[str, object] | None = None
+            prefetched_shadow: dict | None = None
             if not args.cwd:
+                from concurrent.futures import ThreadPoolExecutor
+
                 # A repository that declares a worktree registry has the tree registered before it exists.
                 registry = git.registry_path(repo, info)
                 registration = None if registry is None else dict(
@@ -1303,15 +1378,44 @@ def _dispatch(args) -> int:
                 # The hold names the reserved path before git fills it, so a dispatcher that dies at any later step
                 # leaves the tree attributed to this task (worktree_claims remove --owner-task-id).
                 attribution = store.worktree_attribution(spec, info, branch, sha)
-                # Creation takes the same per-worktree lock. Re-raise its timeout as ValueError
-                # so the SETUP refusal above records it.
-                try:
-                    git.create_worktree(repo, worktree, branch, sha, full_checkout=args.full_checkout,
-                                        sparse_include=git.SPARSE_EXCLUDE_DEFAULT - set(excluded), registration=registration,
-                                        **exact_start, deploy_agents=args.mode == "workspace-write",
-                                        on_reserved=None if hold is None else lambda: store.attribute_hold(hold, attribution))
-                except WorktreeLockError as exc:
-                    raise ValueError(str(exc)) from exc
+                # Overlap independent setup (shadow funding selection and remote start-refs ls-remote)
+                # with worktree creation. Creation errors always take precedence.
+                if args.mode == "workspace-write":
+                    if publish_remote is not None:
+                        prefetched_remote = publish_remote
+                    else:
+                        try:
+                            origin_url = git.verification_origin(repo)
+                            if origin_url in git.canonical_origins(info):
+                                prefetched_remote = origin_url
+                        except (OSError, ValueError, subprocess.SubprocessError):
+                            prefetched_remote = None
+                shadow_probe = {"agent": agent, "model": args.model, "provider": fields.get("provider")}
+                with ThreadPoolExecutor(max_workers=2) as prep_pool:
+                    shadow_fut = prep_pool.submit(pool_selector.shadow_decision, shadow_probe)
+                    refs_fut = None
+                    if args.mode == "workspace-write" and prefetched_remote is not None:
+                        refs_box: dict[str, object] = {
+                            "task_id": task_id,
+                            "mode": args.mode,
+                            "worktree_remote_url": prefetched_remote,
+                        }
+                        refs_fut = prep_pool.submit(store.capture_task_start_remote_refs, refs_box)
+                    else:
+                        refs_box = {}
+                    # Creation takes the same per-worktree lock. Re-raise its timeout as ValueError
+                    # so the SETUP refusal above records it.
+                    try:
+                        git.create_worktree(repo, worktree, branch, sha, full_checkout=args.full_checkout,
+                                            sparse_include=git.SPARSE_EXCLUDE_DEFAULT - set(excluded), registration=registration,
+                                            **exact_start, deploy_agents=args.mode == "workspace-write",
+                                            on_reserved=None if hold is None else lambda: store.attribute_hold(hold, attribution))
+                    except WorktreeLockError as exc:
+                        raise ValueError(str(exc)) from exc
+                    prefetched_shadow = shadow_fut.result()
+                    if refs_fut is not None:
+                        refs_fut.result()
+                        prefetched_refs = refs_box
             record = store.new_record(spec, info, branch, sha, vars(args), binding=binding, admission_hold=hold)
             if placed:
                 record["placement_prepare"] = prepare_placement
@@ -1329,9 +1433,18 @@ def _dispatch(args) -> int:
             if args.mode != "read-only" and args.owned_path and record["worktree_remote_url"] is None:
                 raise ValueError("write task with owned paths refused: origin must match the registered canonical repository URL")
             # Before the writer exists: settlement credits it only with commits no remote branch held now (#1615).
-            store.capture_task_start_remote_refs(record)
+            if (
+                prefetched_refs is not None
+                and record.get("mode") == "workspace-write"
+                and record.get("worktree_remote_url") == prefetched_remote
+            ):
+                record["task_start_remote_refs"] = prefetched_refs.get("task_start_remote_refs")
+            else:
+                store.capture_task_start_remote_refs(record)
             record.update(advisory_fields, **account_fields, **trial_fields, **gate_fields)
-            record["pool_shadow"] = pool_selector.shadow_decision(record)
+            record["pool_shadow"] = (
+                prefetched_shadow if prefetched_shadow is not None else pool_selector.shadow_decision(record)
+            )
             if agent == "muse":
                 record["requested_contributor_mode"] = args.contributor_mode or "off"
                 record["contributor_mode"] = "off"
