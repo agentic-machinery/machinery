@@ -80,9 +80,10 @@ def agy_account(agent: str, explicit: str | None, *, mode: str | None, model: st
     """The AGY account fields of a dispatch, checked before any task or worktree exists.
 
     While the fleet has one AGY account (no agy_accounts.json) an unlabelled AGY dispatch records no
-    label, so its record is unchanged. Account ``b`` runs read-only Gemini work only: its login is a
-    second home, which only the read-only sandbox's private home can use without moving the worker's
-    own ``HOME`` (agy_accounts.py); its binding, private login and a clean environment are checked here.
+    label, so its record is unchanged. Account ``b`` runs read-only and workspace-write Gemini work: its
+    login is a second home's, which the AGY boundaries project without moving the worker's own ``HOME``
+    (agy_accounts.py); its binding, private login and a clean environment are checked here. Another
+    mode has no AGY boundary that projects b's login and is refused.
     """
     import os
 
@@ -101,8 +102,8 @@ def agy_account(agent: str, explicit: str | None, *, mode: str | None, model: st
         return {}
     label = resolve_agy_account_label(explicit)
     if label != "a":
-        if mode != "read-only":
-            raise AgyAccountRefused("agy_account_write_unsupported")
+        if mode not in ("read-only", "workspace-write"):
+            raise AgyAccountRefused("agy_account_mode_unsupported")
         if isinstance(model, str) and model.startswith(("claude-", "gpt-")):
             raise AgyAccountRefused("agy_account_model_unsupported")
         agy_account_env(label, os.environ)

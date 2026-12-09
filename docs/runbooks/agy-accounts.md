@@ -24,10 +24,16 @@ applied.
 
 ## What account b runs
 
-- Read-only AGY dispatches only. The dispatcher's read-only sandbox already gives AGY a
-  private home and copies one login into it; for account b it copies b's login instead.
-  A workspace-write AGY run would need the worker's own `HOME` moved, so a write dispatch
-  on b refuses with `agy_account_write_unsupported`.
+- Read-only and workspace-write AGY dispatches. Neither moves the worker's `HOME`, so the
+  worker keeps its Git identity, gh relay and tool configuration; only the login AGY finds
+  there changes:
+  - the read-only sandbox gives AGY a private home and copies one login into it; for
+    account b it copies b's login instead;
+  - the write boundary's `HOME` is an overlay that is empty except for the toolchain, with
+    the login file bound writable at its usual path. For account b it binds b's login file
+    there, from the descriptor it checked (`--bind-fd`), so a token refresh lands in b's
+    own login and the user's login is not in the run's view.
+  Another mode (an orchestrator turn) refuses with `agy_account_mode_unsupported`.
 - Gemini models only. A Claude or GPT pin on b refuses with `agy_account_model_unsupported`.
 - Formal reviews keep account a, as Claude and Codex reviews keep their default account.
 
@@ -35,7 +41,8 @@ Refusals are value-free codes (`AGY_ACCOUNT_REFUSED: <code>`) raised before any 
 or worktree exists: `agy_account_unbound`, `agy_account_binding_invalid`,
 `agy_account_home_not_private`, `agy_account_binding_is_default`,
 `agy_account_not_logged_in`, `agy_account_login_not_private`,
-`agy_account_ambient_conflict` (an AGY or Gemini API key in the environment).
+`agy_account_ambient_conflict` (an AGY or Gemini API key in the environment),
+`agy_account_mode_unsupported`, `agy_account_model_unsupported`.
 
 ## Choosing the account
 
@@ -54,7 +61,7 @@ AGY dispatch on a two-account fleet takes the account furthest behind pace
 | Pool view and pace | `pools["agy:gemini"]` | `pools["agy:gemini:b"]` (subscriptions row `AGY b Gemini`) |
 | Plan headroom (`model_pause` `gemini` entries) | lane `gemini` | the same entries on lane `gemini:b` |
 | Runtime headroom | usage records (all written on account a) | only records labelled `agy_account: b` |
-| Dispatch admission meter | `agy:gemini` | `agy:gemini:b` (write runs only; b runs none) |
+| Dispatch admission meter and hold (write runs) | `agy:gemini` | `agy:gemini:b` |
 | Monitor routing page | `AGY Gemini` | `AGY b Gemini` |
 
 ## Adding the second login (host steps, operator or CTO)
@@ -79,6 +86,8 @@ Run these as the fleet user on the host. Never print or copy the login file.
    Confirm `/api/state/routing-budget` has `agy_accounts["agy:gemini:b"]` with a fresh
    reading and `pools["agy:gemini:b"]`.
 7. Canary: `dispatch --agent agy --agy-account b --mode read-only --dry-run ...` shows
-   `agy_pool: agy:gemini:b`; then one real read-only dispatch on b settles `done`.
+   `agy_pool: agy:gemini:b`; then one real read-only dispatch on b settles `done`, and one
+   small workspace-write dispatch on b (`--mode workspace-write`) pushes its branch with the
+   worker's usual Git identity.
 
 To go back to one account, move `agy_accounts.json` away; nothing else needs changing.

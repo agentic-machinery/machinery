@@ -9,9 +9,11 @@ account ``b`` is bound by the private ``agy_accounts.json``:
 ``LU_AGY_ACCOUNTS_FILE`` overrides the XDG learn-ukrainian config location (empty means none).
 
 While that file does not exist the fleet has one AGY account and nothing reads or records a label:
-:func:`agy_accounts_configured` is the single switch every reader consults. Account b runs read-only
-dispatches only (the dispatcher's read-only sandbox already gives AGY a private home and copies one
-login into it) and Gemini models only; its own quota pool is :data:`AGY_ACCOUNT_POOLS`.
+:func:`agy_accounts_configured` is the single switch every reader consults. Account b runs Gemini
+models only, in the dispatcher's two AGY boundaries, which keep the worker's own ``HOME`` (its Git
+identity, gh relay and tool configuration) and change only which login AGY finds there: the read-only
+sandbox copies b's login into its private home, and the write boundary binds b's checked login file
+over the default login path. Its own quota pool is :data:`AGY_ACCOUNT_POOLS`.
 """
 
 from __future__ import annotations
@@ -158,29 +160,45 @@ def _login_descriptor(home: Path) -> int:
     return login
 
 
-def require_agy_account_login(label: object, environ: Mapping[str, str] | None = None) -> None:
-    """Refuse a bound label whose home holds no private login; the login's content is never read."""
+def open_agy_account_login(label: object, environ: Mapping[str, str] | None = None) -> int:
+    """An open descriptor of a bound label's private login, checked as it was opened; its content is not read.
+
+    The write boundary binds this descriptor (``--bind-fd``), so the file it checked is the file it binds.
+    """
     label = resolve_agy_account_label(label)
     if label == DEFAULT_AGY_ACCOUNT:
-        return
+        raise AgyAccountRefused("agy_account_unbound")
     home = agy_account_home(label, environ)
     try:
-        os.close(_login_descriptor(home))
+        return _login_descriptor(home)
     except FileNotFoundError:
         raise AgyAccountRefused("agy_account_not_logged_in") from None
     except OSError:
         raise AgyAccountRefused("agy_account_login_not_private") from None
+
+
+def require_agy_account_login(label: object, environ: Mapping[str, str] | None = None) -> None:
+    """Refuse a bound label whose home holds no private login; the login's content is never read."""
+    if resolve_agy_account_label(label) != DEFAULT_AGY_ACCOUNT:
+        os.close(open_agy_account_login(label, environ))
+
+
+def bound_login_files(environ: Mapping[str, str] | None = None) -> list[Path]:
+    """Where each bound label's login lives (not opened): paths a boundary proves hidden from its worker."""
+    if not agy_accounts_configured(environ):
+        return []
+    files = []
+    for label in AGY_BOUND_ACCOUNTS:
+        try:
+            files.append(agy_account_home(label, environ).joinpath(*LOGIN_PARTS))
+        except AgyAccountRefused:
+            continue
+    return files
 
 
 def read_agy_account_login(label: object, environ: Mapping[str, str] | None = None) -> bytes:
     """The login of a bound label, for the read-only sandbox's private copy (as account a's is copied)."""
-    home = agy_account_home(resolve_agy_account_label(label), environ)
-    try:
-        descriptor = _login_descriptor(home)
-    except FileNotFoundError:
-        raise AgyAccountRefused("agy_account_not_logged_in") from None
-    except OSError:
-        raise AgyAccountRefused("agy_account_login_not_private") from None
+    descriptor = open_agy_account_login(label, environ)
     with os.fdopen(descriptor, "rb") as handle:
         data = handle.read(_MAX_LOGIN_BYTES + 1)
     if not data or len(data) > _MAX_LOGIN_BYTES:

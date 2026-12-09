@@ -11,6 +11,7 @@ import os
 import time
 from datetime import UTC, datetime
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -18,7 +19,7 @@ from lu_machinery.agent_runtime import agy_accounts, model_pause
 from lu_machinery.agent_runtime import usage as usage_mod
 from lu_machinery.agent_runtime.agy_accounts import AgyAccountRefused
 from lu_machinery.api import runtime_router, state_router, subscription_usage, subscriptions
-from lu_machinery.dispatcher import admission, agy_sandbox, cli, pool_selector, store, worker
+from lu_machinery.dispatcher import admission, agy_sandbox, cli, pool_selector, store, worker, write_boundary
 from lu_machinery.dispatcher.environment import child_env
 from lu_machinery.dispatcher.types import TaskSpec
 from lu_machinery.orchestration import dispatch_admission
@@ -63,6 +64,24 @@ def _spec(tmp_path, **changes):
     return dataclasses.replace(spec, **changes)
 
 
+def _login_a(tmp_path, monkeypatch):
+    """Account a's login in a fixture HOME (fixture bytes), so the launcher has a login of a's to pass or omit."""
+    home = tmp_path / "home-a"
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.delenv("AGY_APP_DATA_DIR", raising=False)
+    login = home.joinpath(*agy_accounts.LOGIN_PARTS)
+    login.parent.mkdir(parents=True, exist_ok=True)
+    login.write_bytes(b"fixture-login-a")
+    return login
+
+
+def _write_argv(tmp_path, spec):
+    """The write boundary's launcher argv for an AGY workspace-write run (nothing is started)."""
+    invocation = SimpleNamespace(argv=["sh"], env={"PATH": os.defpath, "HOME": os.environ.get("HOME", "")},
+                                 final_file=None)
+    return write_boundary.launcher(spec, invocation, tmp_path / "task.json")
+
+
 def test_one_account_fleet_is_unchanged(one_account, tmp_path, monkeypatch, configured_roots):  # noqa: F811
     """AC-03: without agy_accounts.json no label is recorded and no pool, route, probe or argv changes."""
     assert not agy_accounts.agy_accounts_configured()
@@ -79,6 +98,11 @@ def test_one_account_fleet_is_unchanged(one_account, tmp_path, monkeypatch, conf
     assert "agy_account" not in record
     assert worker._spec(record, {}).agy_account is None
     assert "--agy-account" not in agy_sandbox.launcher(spec, ["agy"])
+    login_a = _login_a(tmp_path, monkeypatch)
+    write = _write_argv(tmp_path, dataclasses.replace(spec, mode="workspace-write"))
+    assert "--agy-account" not in write and write.count("--credential") == 1
+    assert write[write.index("--credential") + 1] == str(login_a)
+    assert agy_accounts.bound_login_files() == []
     assert "AGY_APP_DATA_DIR" not in child_env(spec) and agy_accounts.ACCOUNTS_FILE_ENV not in child_env(spec)
     assert dispatch_admission.subscription_meter("agy", model=GEMINI) == "agy:gemini"
     assert dispatch_admission.subscription_meter("agy", model="claude-opus-5-5-high") == "agy:claude_gpt"
@@ -101,6 +125,7 @@ def test_account_b_is_chosen_recorded_and_launched_on_its_own_login(account_b, t
     """AC-01: a dispatch names either account; the record and the sandbox use that account's login."""
     assert agy_accounts.configured_agy_accounts() == ("a", "b")
     assert admission.agy_account("agy", "b", mode="read-only", model=GEMINI) == {"agy_account": "b"}
+    assert admission.agy_account("agy", "b", mode="workspace-write", model=GEMINI) == {"agy_account": "b"}
     # With two accounts every AGY dispatch records its label, a included.
     assert admission.agy_account("agy", None, mode="workspace-write", model=GEMINI) == {"agy_account": "a"}
     args = cli.build_parser().parse_args(["dispatch", "--agent", "agy", "--model", GEMINI, "--agy-account", "b"])
@@ -121,10 +146,31 @@ def test_account_b_is_chosen_recorded_and_launched_on_its_own_login(account_b, t
     env = agy_accounts.agy_account_env("b", {**os.environ, "AGY_APP_DATA_DIR": "/elsewhere"})
     assert env["HOME"] == str(account_b) and "AGY_APP_DATA_DIR" not in env
     assert agy_accounts.agy_account_env("a", {"HOME": "/a"}) == {"HOME": "/a"}
+    # Workspace-write keeps the worker's HOME and binds b's checked login over the default login path: the
+    # boundary is told the account, never handed a's login (--credential) or a path to b's.
+    login_a = _login_a(tmp_path, monkeypatch)
+    write = _write_argv(tmp_path, dataclasses.replace(spec, mode="workspace-write"))
+    assert write[write.index("--agy-account") + 1] == "b" and "--credential" not in write
+    assert str(login_a) not in write
+    assert "--credential" in _write_argv(tmp_path, dataclasses.replace(spec, mode="workspace-write", agy_account="a"))
+    assert not any(str(account_b) in arg for arg in write)
+    descriptor = agy_accounts.open_agy_account_login("b")
+    try:
+        assert os.path.samestat(os.fstat(descriptor), (account_b / ".gemini" / "antigravity-cli"
+                                                        / "antigravity-oauth-token").stat())
+    finally:
+        os.close(descriptor)
+    with pytest.raises(AgyAccountRefused, match="agy_account_unbound"):
+        agy_accounts.open_agy_account_login("a")
+    assert agy_accounts.bound_login_files() == [account_b.joinpath(*agy_accounts.LOGIN_PARTS)]
+    # The descriptor bind's target gets its mount point in HOME's read-only lower layer like any other bind.
+    home, lower = tmp_path / "home-a", tmp_path / "lower"
+    write_boundary._home_lower(lower, home, ["--bind-fd", "9", str(home.joinpath(*agy_accounts.LOGIN_PARTS))])
+    assert lower.joinpath(*agy_accounts.LOGIN_PARTS).is_file()
 
 
 @pytest.mark.parametrize(("change", "code"), [
-    ("write", "agy_account_write_unsupported"),
+    ("orchestrator", "agy_account_mode_unsupported"),
     ("claude_model", "agy_account_model_unsupported"),
     ("other_seat", "agy_account_seat_unsupported"),
     ("ambient_key", "agy_account_ambient_conflict"),
@@ -140,8 +186,8 @@ def test_account_b_refuses_fail_closed(account_b, tmp_path, monkeypatch, change,
     """Every unusable binding or request refuses typed before any task exists; nothing falls back to a."""
     login = account_b / ".gemini" / "antigravity-cli" / "antigravity-oauth-token"
     agent, label, mode, model = "agy", "b", "read-only", GEMINI
-    if change == "write":
-        mode = "workspace-write"
+    if change == "orchestrator":
+        mode = "orchestrator"
     elif change == "claude_model":
         model = "claude-opus-5-5-high"
     elif change == "other_seat":

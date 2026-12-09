@@ -269,7 +269,7 @@ def child_env(spec: TaskSpec) -> dict[str, str]:
         names = (*_CONTEXT, "OPENROUTER_API_KEY")
     env = {name: source[name] for name in names if name in source}
     if spec.agent == "agy" and spec.agy_account not in (None, "a"):
-        # The read-only sandbox reads the same binding file admission checked (agy_accounts.py).
+        # Both AGY boundaries read the same binding file admission checked (agy_accounts.py).
         from lu_machinery.agent_runtime.agy_accounts import ACCOUNTS_FILE_ENV
 
         env.update({name: source[name] for name in (ACCOUNTS_FILE_ENV, "XDG_CONFIG_HOME") if name in source})
