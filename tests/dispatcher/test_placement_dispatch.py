@@ -4,6 +4,7 @@ import io
 import ipaddress
 import json
 import os
+import subprocess
 import sys
 import threading
 from pathlib import Path
@@ -47,6 +48,8 @@ class Hands(placement.InProcessHands):
         self.fail_prepare = False
         self.hello_calls = 0
         self.final_text = "Placed review complete."
+        self.origin = ORIGIN
+        self.write = None  # a placed write run's provider: commits in the peer checkout (``write_outputs``)
 
     def hello(self):
         self.hello_calls += 1
@@ -54,7 +57,8 @@ class Hands(placement.InProcessHands):
                 "available_cpu": 4, "ops_slice_memory_bytes": 0, "runner_slice_memory_bytes": 8}
 
     def prepare(self, h, task_id, nonce, spec):
-        assert spec["origin_url"] == ORIGIN
+        assert spec["origin_url"] == self.origin
+        self.prepared = spec
         if self.fail_prepare:
             self.reachable = False
         return super().prepare(h, task_id, nonce, spec)
@@ -74,15 +78,18 @@ class Hands(placement.InProcessHands):
             return placement.FakeProvider({}, linger=True)
         peer_state = self.scratch / "peer-state"
         peer = hands_serve.Host(
-            hands_serve.ServeSettings(PEER, peer_state, WHEEL, repositories={ORIGIN: self.scratch / "repo"}),
+            hands_serve.ServeSettings(PEER, peer_state, WHEEL, repositories={self.origin: self.scratch / "repo"}),
             self.scratch / "peer.json",
         )
         peer_run, launch = peer.run_dir(h), peer.launch_dir(h, n)
         worktree, out = peer_run / "checkout", launch / "out"
-        worktree.mkdir(parents=True)
+        if self.write is None:
+            worktree.mkdir(parents=True)
+        else:  # hands_serve.prepare's checkout: a linked worktree of the peer's clone at the start head
+            run_git(self.scratch / "repo", "worktree", "add", "--detach", str(worktree), self.prepared["head"])
         out.mkdir(parents=True)
         blobs = {name: bytes(item[2]) for name, item in run.puts.items()}
-        placement._write_json(peer_run / "run.json", {"task_id": task, "nonce": nonce, "origin_url": ORIGIN},
+        placement._write_json(peer_run / "run.json", {"task_id": task, "nonce": nonce, "origin_url": self.origin},
                               root=peer_state)
         for name, body in blobs.items():
             assert peer.put(h, name, store.digest(body), len(body), 0, body) == {"committed": len(body)}
@@ -109,9 +116,10 @@ class Hands(placement.InProcessHands):
             monkeypatch.setenv(worker.ownership.TASK_ID_ENV, task)
             monkeypatch.setattr(worker.os, "umask", lambda _: 0o077)
             monkeypatch.setattr(worker, "_build_invocation", lambda spec: Invocation(
-                [sys.executable], spec.prompt_file.read_bytes(), {}, spec.final_file))
+                [sys.executable, *([] if self.write is None else [str(spec.final_file)])],
+                spec.prompt_file.read_bytes(), {}, spec.final_file))
             monkeypatch.setattr(worker.providers, "read_only_refusal", lambda *_: None)
-            monkeypatch.setattr(worker.subprocess, "Popen", fake_boundary)
+            monkeypatch.setattr(worker.subprocess, "Popen", fake_boundary if self.write is None else self.write)
             monkeypatch.setattr(worker, "communicate", lambda *_a, **_kw: False)
             monkeypatch.setattr(hands_serve, "_own_cgroup", lambda: "/fixture-unit")
             monkeypatch.setenv("INVOCATION_ID", "a" * 32)
@@ -131,7 +139,8 @@ class Hands(placement.InProcessHands):
             monkeypatch.setenv("EXIT_STATUS", "0")
             assert peer.seal(h, n) == 0
         files = {path.name: path.read_bytes() for path in out.iterdir() if path.is_file()}
-        assert files.keys() == {*placement.PARSER_INPUTS, placement.RECEIPT_BLOB, placement.DELIVERY_BLOB}
+        assert files.keys() == ({*placement.PARSER_INPUTS, placement.RECEIPT_BLOB, placement.DELIVERY_BLOB}
+                                if self.write is None else {*placement.PARSER_INPUTS, placement.COMMITS_BLOB})
         seal = json.loads((launch / "seal").read_bytes())
         assert (seal["launch_digest"], seal["invocation_id"], seal["exit_status"]) == (digest, "a" * 32, 0)
         assert seal["files"] == {name: {"size": len(body), "sha256": store.digest(body)} for name, body in files.items()}
@@ -199,15 +208,15 @@ def world(tmp_path, monkeypatch, capsys, hermetic_monitor):
     index = placement.ChargeIndex(placement.state_directory(tasks))
     config = tmp_path / "placement.json"
 
-    def enable():
+    def enable(classes=("codex:read-only",)):
         config.write_text(json.dumps({
             "settings": {"enabled": True, "import_free_floor_bytes": 1, "retry_interval_s": 0.02},
             "protocol_version": 1, "wheel_sha256": WHEEL,
             "bind_address": "10.20.30.1", "private_network_subnet_cidr": "10.20.30.0/24",
             "servers": {PEER: {"address": "10.20.30.2", "host_key_alias": "fixture", "identity_file": str(tmp_path / "key"),
                                "known_hosts_file": str(tmp_path / "known_hosts"), "weight": "manual_only", "worker_limit": 1,
-                               "classes": ["codex:read-only"], "runner_reserve_bytes": 16}},
-            "classes": {"codex:read-only": {"memory_bytes": 64, "cpu": 1}},
+                               "classes": list(classes), "runner_reserve_bytes": 16}},
+            "classes": {name: {"memory_bytes": 64, "cpu": 1} for name in classes},
         }))
         monkeypatch.setenv("LU_PLACEMENT_SETTINGS", str(config))
 
@@ -222,7 +231,7 @@ def world(tmp_path, monkeypatch, capsys, hermetic_monitor):
         return worker.wait(task, timeout=1)[0]
 
     return SimpleNamespace(tasks=tasks, hands=hands, enable=enable, dispatch=dispatch, supervise=supervise,
-                           index=index, messages=messages, metadata=metadata)
+                           index=index, messages=messages, metadata=metadata, repo=repo)
 
 
 def test_unreachable_placed_run_never_falls_back_to_main(world, monkeypatch):
@@ -404,3 +413,196 @@ def test_main_memory_refusal_does_not_replace_an_atomic_peer_worker_limit(world,
     code, output = world.dispatch("--server", PEER, task="second-review")
     assert code == 2 and "worker_limit" in output.err
     assert world.index.count(PEER) == 1 and not world.hands.provider_execs
+
+
+@pytest.mark.parametrize("case", ["lands", "granted_during_run", "cancel_during_landing", "remote_moved",
+                                  "branch_deleted", "outside_owned_paths", "reverted_outside_owned_paths",
+                                  "pushed_then_deleted", "supervisor_dies_landing"])
+def test_placed_write_run_lands_its_peer_commits_only_on_its_own_branch(world, tmp_path, monkeypatch, case):
+    """Defect class: a placed workspace-write run had no path to deliver; its commits on the peer must reach the
+    task branch through main's landing (one fast-forward and one gated push, inside the run's commit claim, under
+    the run's current grants), and never overwrite or recreate other work."""
+    remote = tmp_path / "remote.git"
+    run_git(tmp_path, "clone", "-q", "--bare", str(world.repo), str(remote))
+    run_git(world.repo, "remote", "set-url", "origin", str(remote))
+    run_git(world.repo, "fetch", "-q", "origin")
+    world.metadata.update(github=str(remote), transport="file")
+    world.hands.origin = str(remote)
+    # The peer's write launch rebinds the host context and product (``worker._placed_write_start``): pin both, so
+    # this test reads no host binding and restores whatever the process had.
+    from lu_machinery import host_context
+    from lu_machinery.common.repo_root import PRODUCT_ROOT_ENV
+
+    monkeypatch.setattr(host_context, "DEFAULT_PATH", tmp_path / "no-host-binding.json")
+    for name in (host_context.CONTEXT_ENV, PRODUCT_ROOT_ENV):
+        if name in os.environ:
+            monkeypatch.setenv(name, os.environ[name])
+        else:
+            monkeypatch.delenv(name, raising=False)
+    monkeypatch.setattr(worker.agy_sandbox, "public_repository", lambda slug: slug == str(remote))
+    monkeypatch.setattr(worker.scratch.environment, "TASK_SCRATCH_BASE", tmp_path / "var-tmp")
+    monkeypatch.setattr(worker.scratch.environment, "TASK_SCRATCH_PATH_MAX", 4096)  # the test base is longer
+    (tmp_path / "var-tmp").mkdir()
+    gated, too_late = [], []
+
+    class SupervisorDied(BaseException):
+        pass
+
+    def gate(*args):
+        gated.append(args[2:])
+        if case == "cancel_during_landing":  # the claim is durable before the push: a cancel now is too late
+            too_late.append(worker._open_placed_run(store.record_path(TASK), store.read(TASK)).cancel("c" * 32))
+        if case == "supervisor_dies_landing":
+            raise SupervisorDied
+
+    monkeypatch.setattr(git, "_require_public_push", gate)
+    real_git = git._verification_git
+
+    def remote_git(path, *args, **kwargs):  # the remote takes the push, the acknowledgment is lost, the branch goes
+        out = real_git(path, *args, **kwargs)
+        if case == "pushed_then_deleted" and args[:1] == ("push",):
+            run_git(remote, "update-ref", "-d", args[-1].partition(":")[2])
+            raise subprocess.TimeoutExpired(["git", "push"], 1)
+        return out
+
+    monkeypatch.setattr(git, "_verification_git", remote_git)
+
+    real_popen = subprocess.Popen  # the fake replaces Popen for every caller: Git keeps the real one
+
+    def provider(argv, **kwargs):
+        if argv[:1] != [sys.executable]:
+            return real_popen(argv, **kwargs)
+        stdin, stdout, cwd = kwargs["stdin"], kwargs["stdout"], kwargs["cwd"]
+        assert "--receipt" not in argv and stdin.read()  # an ordinary write launch, not the read-only boundary
+        if case == "reverted_outside_owned_paths":  # a revert commit still counts, as for a worker's own push
+            (cwd / "unowned.txt").write_text("outside the owned paths\n")
+            run_git(cwd, "add", "unowned.txt")
+            run_git(cwd, "-c", "user.name=Peer", "-c", "user.email=peer@example.invalid", "commit", "-q", "-m",
+                    f"Unowned change\n\nX-Agent: codex/{TASK}")
+            run_git(cwd, "rm", "-q", "unowned.txt")
+        if case == "granted_during_run":  # committed now; the coordinator grants its path while the run works
+            (cwd / "granted.txt").write_text("granted while the run worked\n")
+            run_git(cwd, "add", "granted.txt")
+        (cwd / "placed.txt").write_text("written on the peer\n")
+        run_git(cwd, "add", "placed.txt")
+        run_git(cwd, "-c", "user.name=Peer", "-c", "user.email=peer@example.invalid", "commit", "-q", "-m",
+                f"Placed change\n\nX-Agent: codex/{TASK}")
+        Path(argv[1]).write_text("Placed write complete.")
+        stdout.write(b'{"type":"turn.completed","usage":{"input_tokens":2,"output_tokens":3}}\n')
+        return SimpleNamespace(returncode=0)
+
+    world.hands.write = provider
+    real_communicate = worker.communicate
+
+    def running(*args, **kwargs):  # main waits on the running unit: the run is live, so grants are admitted
+        if case == "granted_during_run" and not store.read(TASK).get("owned_path_grants"):
+            with pytest.MonkeyPatch.context() as coordinator:
+                coordinator.delenv(worker.ownership.TASK_ID_ENV, raising=False)
+                store.grant_paths(TASK, store.read(TASK)["run_nonce"], ["granted.txt"], "test grant", "test-ref")
+        return real_communicate(*args, **kwargs)
+
+    monkeypatch.setattr(worker, "communicate", running)
+    world.enable(("codex:workspace-write",))
+    owned = "docs/" if case == "outside_owned_paths" else "placed.txt"
+    pr_branch = ()
+    if case == "branch_deleted":  # a dispatched PR branch: the landing leases the head the remote held at dispatch
+        run_git(remote, "branch", "pr-head", "main")
+        pr_branch = ("--branch", "pr-head")
+    code, output = world.dispatch("--server", PEER, "--mode", "workspace-write", "--base", "origin/main",
+                                  "--owned-path", owned, *pr_branch)
+    assert code == 0, output.err
+    dispatched = store.read(TASK)
+    branch, start = dispatched.get("publish_branch") or dispatched["worktree_branch"], dispatched["worktree_start_sha"]
+    if case == "branch_deleted":  # cleanup deleted the PR branch meanwhile: main never recreates it
+        run_git(remote, "branch", "-D", "pr-head")
+    if case == "remote_moved":  # another writer pushed the task branch meanwhile: main never overwrites it
+        run_git(world.repo, "-c", "user.name=Other", "-c", "user.email=other@example.invalid", "commit", "-q",
+                "--allow-empty", "-m", "other work")
+        run_git(remote, "fetch", "-q", str(world.repo), f"HEAD:refs/heads/{branch}")
+    if case == "supervisor_dies_landing":  # recovery never promotes a result whose landing is unknown
+        with pytest.raises(SupervisorDied):
+            world.supervise()
+        run = worker._open_placed_run(store.record_path(TASK), store.read(TASK))
+        run.recover_after_supervisor_death()
+        outcome = run.read()
+        assert (outcome["status"], outcome["error"], outcome["landing"]["state"]) == (
+            "crashed", "placement_landing_unknown", "unknown")
+        assert outcome["result"]["state"] == "promoting" and not Path(store.read(TASK)["result_file"]).exists()
+        assert run_git(world.repo, "ls-remote", str(remote), f"refs/heads/{branch}") == ""
+        return
+    record = world.supervise()
+    advertised = run_git(world.repo, "ls-remote", str(remote), f"refs/heads/{branch}").split()
+    if case == "pushed_then_deleted":  # the remote took the tip: never a refusal, and the attempt is named
+        assert (record["status"], record["error"]) == ("failed", "placement_landing_unknown:remote_differs")
+        attempted = record["placement_landing_unconfirmed"]
+        assert attempted["ref"] == f"refs/heads/{branch}" and advertised == []
+        assert run_git(remote, "log", "-1", "--format=%P %s", attempted["tip"]) == f"{start} Placed change"
+        return
+    landed = case in {"lands", "granted_during_run", "cancel_during_landing"}
+    if not landed:  # every refusal leaves nothing pushed and the task tree clean at its start head
+        assert run_git(Path(record["worktree_path"]), "rev-parse", "HEAD") == start
+        assert not run_git(Path(record["worktree_path"]), "status", "--porcelain") and not gated
+    if case in {"remote_moved", "branch_deleted"}:
+        assert (record["status"], record["error"]) == ("failed", "placement_landing_refused:remote_moved")
+        assert advertised[:1] == ([] if case == "branch_deleted" else [run_git(world.repo, "rev-parse", "HEAD")])
+        return
+    if not landed:  # the pre-push owned-path check a worker's own push runs, before anything leaves
+        assert (record["status"], record["error"]) == ("failed", "placement_landing_refused:outside_owned_paths")
+        unowned = "placed.txt" if case == "outside_owned_paths" else "unowned.txt"
+        assert record["placement_landing_refusal"] == f"outside_owned_paths: {unowned}"
+        assert advertised == []
+        return
+    assert (record["status"], record["returncode"]) == ("done", 0), record.get("error")
+    tip = record["placement_landed_commit"]
+    assert advertised == [tip, f"refs/heads/{branch}"] and gated == [(f"refs/heads/{branch}", tip)]
+    assert run_git(world.repo, "log", "-1", "--format=%P", tip) == start
+    assert record["push_state"] == "pushed" and record["commits_ahead"] == 1
+    assert too_late == (["cancel_too_late"] if case == "cancel_during_landing" else [])
+    if case == "granted_during_run":
+        assert [grant["owned_paths"] for grant in record["owned_path_grants"]] == [["granted.txt"]]
+    assert Path(record["result_file"]).read_text() == "Placed write complete."
+    assert world.hands.provider_execs == 1 and world.index.count(PEER) == 0
+
+
+def test_placed_write_launch_runs_under_the_full_host_binding(tmp_path, monkeypatch):
+    """Defect class: a placed write run inherited the read-only boundary's state-only binding and the task clone as
+    its product, or no product at all, so the agent deployment, every hook and the provider's Sources lookup (read
+    from the product) refused or crashed before the provider started."""
+    from lu_machinery import host_context
+    from lu_machinery.common.repo_root import PRODUCT_ROOT_ENV, product_root
+    from lu_machinery.dispatcher import providers
+    from tests.conftest import HOST_BINDING_ENV_VARS
+    from tests.host_context.conftest import build_host_layout
+
+    binding = build_host_layout(tmp_path / "host")
+    product = Path(binding.data["repos"]["public"])
+    checkout = tmp_path / "checkout"
+    run_git(tmp_path, "init", "-q", "-b", "main", str(checkout))
+    run_git(checkout, "-c", "user.name=Test", "-c", "user.email=test@example.invalid", "commit", "-q",
+            "--allow-empty", "-m", "start")
+    for name in HOST_BINDING_ENV_VARS:
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv("LU_PYTHON", str(binding.python))
+    monkeypatch.setenv(host_context.CONTEXT_ENV, str(tmp_path / "launch" / ".host-state-projected.json"))
+    monkeypatch.setenv(write_boundary.PLACEMENT_HOST_CONTEXT_ENV, str(binding.file))
+    monkeypatch.setenv(PRODUCT_ROOT_ENV, str(tmp_path / "task-clone"))
+    deployed = []
+    monkeypatch.setattr(git, "deploy_agent_extensions", lambda path, commit: deployed.append(
+        (path, commit, os.environ.get(host_context.CONTEXT_ENV), os.environ.get(PRODUCT_ROOT_ENV))))
+    start = worker._placed_write_start(checkout)
+    assert start == run_git(checkout, "rev-parse", "HEAD")
+    assert deployed == [(checkout, start, str(binding.file), str(product))]
+    # The provider's own product lookups resolve the binding's product (the installed runtime has no implicit one).
+    assert product_root() == product
+    assert providers.load_product_sources_server("codex") is None  # this product declares no Sources server
+
+
+def test_orchestrator_turn_is_never_placed_on_a_peer(world, monkeypatch):
+    """Defect class: a mode that dispatch normalizes to workspace-write (an orchestrator turn) became placeable,
+    though a turn needs main's Monitor lease and Fleet Comms."""
+    world.enable(("codex:workspace-write",))
+    monkeypatch.setattr(cli, "_orchestrator_entry", lambda *_a, **_k: {"stream": "epic:9"})
+    code, output = world.dispatch("--server", PEER, "--mode", "orchestrator", "--base", "origin/main", "--dry-run",
+                                  task="turn-placed")
+    assert code == 2 and "placement_class_unsupported" in output.err, output.err
+    assert not world.hands.hello_calls and not world.hands.audit

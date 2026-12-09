@@ -56,6 +56,8 @@ _SHA256 = re.compile(r"[a-f0-9]{64}")
 PARSER_INPUTS = ("stdout", "stderr", "final")
 RECEIPT_BLOB = "receipt"
 DELIVERY_BLOB = "final-delivery"
+# A placed write run's deliverable: a Git bundle of the commits it made on its start head, which main lands.
+COMMITS_BLOB = "commits"
 _JSON_MAX_DEPTH = 64
 _RECORD_TEXT_MAX = 1024  # at most this much of a remote refusal's text enters the record's error
 SETTINGS_ENV = "LU_PLACEMENT_SETTINGS"
@@ -63,6 +65,10 @@ _SETTINGS_MAX_BYTES = 64 * 1024
 _PRIVATE_V4_NETWORKS = tuple(ipaddress.IPv4Network(cidr) for cidr in ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16"))
 _PRIVATE_V6_NETWORK = ipaddress.IPv6Network("fc00::/7")
 PLACED_AGENTS = frozenset({"claude", "codex", "cursor", "grok", "opencode"})
+# Agents whose workspace-write run may be placed: the peer runs them as main runs a write worker, in a checkout of
+# the start head, and main lands their commits (``worker._land_placed_commits``).
+PLACED_WRITE_AGENTS = frozenset({"claude", "codex"})
+PLACED_MODES = ("read-only", "workspace-write")
 PLACED_OPTIONS = frozenset({"data_class", "max_budget_usd", "max_tokens", "pr", "require_review_verdict", "review_profile",
                             "review_mode", "review_author_model", "risk", "placement_github_networks"})
 # Why an uncommitted run's imported delivery was never published, by the status it settled with.
@@ -417,7 +423,9 @@ class PlacementConfiguration:
         classes = {}
         for name, values in row["classes"].items():
             reserve = _fields(values, "memory_bytes cpu")
-            if (not re.fullmatch(r"[a-z][a-z0-9_-]*:read-only", name)
+            agent, _, mode = name.partition(":")
+            if (not re.fullmatch(r"[a-z][a-z0-9_-]*:(?:read-only|workspace-write)", name)
+                    or (mode == "workspace-write" and agent not in PLACED_WRITE_AGENTS)
                     or not _number(reserve["memory_bytes"], minimum=1, integer=True)
                     or not _number(reserve["cpu"], minimum=0) or reserve["cpu"] <= 0):
                 raise PlacementError("placement_settings_invalid", "invalid worker class reserve")
@@ -760,8 +768,9 @@ def validate_request(blobs: Mapping[str, bytes], task_id: str, nonce: str) -> di
                 "codex_account", "recipient", "options", "hard_timeout", "silence_timeout", "initial_response_timeout"}
     if (not isinstance(request, dict) or set(request) != required
             or type(request["version"]) is not int or request["version"] != 1
-            or request["task_id"] != task_id or request["run_nonce"] != nonce or request["mode"] != "read-only"
+            or request["task_id"] != task_id or request["run_nonce"] != nonce or request["mode"] not in PLACED_MODES
             or not isinstance(request["agent"], str) or request["agent"] not in PLACED_AGENTS
+            or (request["mode"] == "workspace-write" and request["agent"] not in PLACED_WRITE_AGENTS)
             or not isinstance(request["model"], str) or not request["model"]
             or any(request[name] is not None and not isinstance(request[name], str)
                    for name in ("effort", "provider", "claude_account", "codex_account", "recipient"))
@@ -1178,12 +1187,17 @@ class PlacementRun:
 
     # -- commit and publish
 
-    def commit(self, final_dest: Path | None, *, response: bytes | None = None) -> str:
+    def commit(self, final_dest: Path | None, *, response: bytes | None = None,
+               land: Callable[[], str | None] | None = None) -> str:
         """The single locked decision for the run's current launch.
 
         Cancellation and the publish deadline are read here. A run that passes them records its commit claim
         durably, then promotes the verified bytes of exactly that launch and opens its one Fleet publication.
         Re-entry observes the claim and never promotes or publishes again. Returns the record status.
+
+        ``land`` (a placed write run's landing of its commits) runs after the claim is durable and outside the lock,
+        so a cancel then answers ``cancel_too_late`` rather than waiting on it; a refusal it returns settles the run
+        ``failed`` with that code, before anything is promoted or published.
         """
         with self._locked() as record:
             if record["status"] in TERMINAL:
@@ -1235,14 +1249,38 @@ class PlacementRun:
                 {"state": "publishing", "key": delivery["key"], "channel": delivery["channel"],
                  "body_sha256": _sha256(delivery["body"].encode())}
                 if delivery else {"state": "none"})
+            if land is not None:
+                record["landing"] = {"state": "landing"}
             _write_json(self.path, record, root=self.path.parent)  # durable before anything is visible
-            if result is not None:
-                assert final_dest is not None
-                _install(staged / result["source"], final_dest, self.result_root)
-                record["result"]["state"] = "promoted"
-            if delivery is None:
-                return self._close(record, "done", None, commit_owner=True)
+            if land is None and (status := self._promote(record, staged, delivery)) is not None:
+                return status
+        if land is not None:
+            try:
+                refusal = land()
+            except Exception:  # the landing's outcome is unknown: the run is failed and its result never promoted
+                refusal = "placement_landing_unknown"
+            with self._locked() as record:
+                record["landing"] = {"state": "landed"} if refusal is None else {"state": "refused", "code": refusal}
+                if refusal is not None:
+                    if delivery is not None:
+                        record["final_delivery"] = {**record["final_delivery"], "state": "abandoned", "reason": "failed"}
+                    return self._close(record, "failed", refusal, commit_owner=True)
+                # Durable before the result is visible: recovery promotes only a landing recorded as landed.
+                _write_json(self.path, record, root=self.path.parent)
+                if (status := self._promote(record, staged, delivery)) is not None:
+                    return status
+        assert delivery is not None  # ``_promote`` settles a run that publishes nothing
         return self._publish(delivery)
+
+    def _promote(self, record: dict[str, Any], staged: Path, delivery: Mapping[str, str] | None) -> str | None:
+        """Install the claimed result; settle the run ``done`` when it publishes nothing, else return None."""
+        result = record["result"]
+        if result is not None:
+            _install(staged / result["source"], Path(result["path"]), self.result_root)
+            result["state"] = "promoted"
+        if delivery is None:
+            return self._close(record, "done", None, commit_owner=True)
+        return None  # ``_locked`` writes the promotion before ``_publish``
 
     def _verified_delivery(self, record: Mapping[str, Any], launch: Mapping[str, Any],
                            staged: Path) -> dict[str, str] | None:
@@ -1281,6 +1319,16 @@ class PlacementRun:
         """
         self.recover_starting()
         with self._locked() as record:
+            landing = record.get("landing")
+            if (record["committed"] and record["status"] not in TERMINAL and isinstance(landing, dict)
+                    and landing.get("state") != "landed"):
+                # The supervisor died while landing a write run's commits: whether they reached the remote is unknown.
+                # Nothing is promoted or published and the remote is left as it is.
+                record["landing"] = {**landing, "state": "unknown"}
+                delivery = record["final_delivery"]
+                if isinstance(delivery, dict) and delivery.get("state") == "publishing":
+                    record["final_delivery"] = {**delivery, "state": "abandoned", "reason": "crashed"}
+                return self._close(record, "crashed", "placement_landing_unknown", commit_owner=True)
             if record["committed"] and record["status"] not in TERMINAL:
                 result = record["result"]
                 if isinstance(result, dict) and result.get("state") == "promoting":
@@ -1335,7 +1383,7 @@ class PlacementRun:
             raise PlacementError("placement_import_io", type(exc).__name__) from exc
 
     def imported_output(self, n: int, name: str) -> bytes | None:
-        if name not in PARSER_INPUTS:
+        if name not in (*PARSER_INPUTS, COMMITS_BLOB):
             raise ValueError(f"not a provider output: {name}")
         launch = self.read()["launches"][str(n)]
         if launch["state"] != "imported":
@@ -1357,9 +1405,14 @@ class PlacementRun:
         files = seal.get("files")
         if not isinstance(files, dict):
             raise PlacementImportRefused("seal_invalid", "no file list")
-        if RECEIPT_BLOB not in files:
+        # A read-only run is trusted through its write-boundary receipt. A write run has no boundary (it runs as
+        # main runs a write worker), so it lists no receipt; main checks its commits itself before landing them.
+        bounded = record["mode"] == "read-only"
+        if bounded and RECEIPT_BLOB not in files:
             # No boundary ran: the peer's exec ended first and wrote why to its sealed stderr (#2325).
             raise PlacementImportRefused(self._no_receipt_reason(h, n, files.get("stderr"), deadline, staged))
+        if not bounded and RECEIPT_BLOB in files:
+            raise PlacementImportRefused("seal_invalid", "a write run lists a receipt")
         if len(files) > self.settings.max_result_files:
             raise PlacementImportRefused("too_many_files")
         total = 0
@@ -1385,28 +1438,7 @@ class PlacementRun:
             raise PlacementImportRefused("seal_invalid", "exit_status")
         for name, entry in sorted(files.items()):
             self._get_all(h, n, name, entry, entry["size"], deadline, staged=staged)
-        # The fetched receipt is checked first, before anything is parsed, corrected or continued. Its identity
-        # is read here, before the broker's verifier compacts anything it lists.
-        bound = _load_json((staged / RECEIPT_BLOB).read_bytes(), "receipt")
-        if (not isinstance(bound, dict) or bound.get("schema") != write_boundary.SCHEMA
-                or bound.get("task_id") != record["task_id"] or bound.get("mode") != record["mode"]):
-            raise PlacementImportRefused("receipt", "the receipt names another run or mode")
-        if bound.get("launch_id") != launch["launch_id"]:
-            raise PlacementImportRefused("receipt", "the receipt names another launch")
-        imported = bound.get("import")
-        if record["mode"] != "workspace-write" and isinstance(imported, dict) and "paths" in imported:
-            # Only a write run drafts files; the verifier would write this list to disk before refusing it.
-            raise PlacementImportRefused("receipt", "a read-only receipt lists draft paths")
-        task_file = staged / "task.json"
-        receipt_path = write_boundary.receipt_file(task_file)
-        os.replace(staged / RECEIPT_BLOB, receipt_path)
-        # The pre-check above already bounded the receipt's depth, so the verifier never meets a deep document.
-        boundary, refusal = write_boundary.verify(task_file, record["task_id"], record["mode"])
-        if refusal is not None:
-            # The boundary's refusal goes into the record, as a local run records it (worker's verify step), so a
-            # placed failure says why. The staging that holds the receipt is removed when the run settles (#2325).
-            raise PlacementImportRefused(f"receipt: {_record_text(refusal)}")
-        os.replace(receipt_path, staged / RECEIPT_BLOB)
+        boundary = self._verify_receipt(record, launch, staged) if bounded else None
         if DELIVERY_BLOB in files:
             validate_final_delivery(_load_json((staged / DELIVERY_BLOB).read_bytes(), "delivery_invalid"),
                                     key=self.delivery_key(record), sender=record["sender"],
@@ -1419,8 +1451,33 @@ class PlacementRun:
             current["launches"][str(n)].update(
                 state="imported", exit_status=exit_status, boundary=boundary,
                 files={name: {"size": entry["size"], "sha256": entry["sha256"]}
-                       for name, entry in files.items() if name in (*PARSER_INPUTS, DELIVERY_BLOB)})
+                       for name, entry in files.items() if name in (*PARSER_INPUTS, DELIVERY_BLOB, COMMITS_BLOB)})
         return exit_status
+
+    def _verify_receipt(self, record: Mapping[str, Any], launch: Mapping[str, Any], staged: Path) -> object:
+        """The fetched read-only receipt, checked before anything is parsed, corrected or continued; its identity
+        is read here, before the broker's verifier compacts anything it lists. Returns the verified boundary."""
+        bound = _load_json((staged / RECEIPT_BLOB).read_bytes(), "receipt")
+        if (not isinstance(bound, dict) or bound.get("schema") != write_boundary.SCHEMA
+                or bound.get("task_id") != record["task_id"] or bound.get("mode") != record["mode"]):
+            raise PlacementImportRefused("receipt", "the receipt names another run or mode")
+        if bound.get("launch_id") != launch["launch_id"]:
+            raise PlacementImportRefused("receipt", "the receipt names another launch")
+        imported = bound.get("import")
+        if isinstance(imported, dict) and "paths" in imported:
+            # Only a write run drafts files; the verifier would write this list to disk before refusing it.
+            raise PlacementImportRefused("receipt", "a read-only receipt lists draft paths")
+        task_file = staged / "task.json"
+        receipt_path = write_boundary.receipt_file(task_file)
+        os.replace(staged / RECEIPT_BLOB, receipt_path)
+        # The pre-check above already bounded the receipt's depth, so the verifier never meets a deep document.
+        boundary, refusal = write_boundary.verify(task_file, record["task_id"], record["mode"])
+        if refusal is not None:
+            # The boundary's refusal goes into the record, as a local run records it (worker's verify step), so a
+            # placed failure says why. The staging that holds the receipt is removed when the run settles (#2325).
+            raise PlacementImportRefused(f"receipt: {_record_text(refusal)}")
+        os.replace(receipt_path, staged / RECEIPT_BLOB)
+        return boundary
 
     def _no_receipt_reason(self, h: str, n: int, entry: object, deadline: float, staged: Path) -> str:
         """``seal_invalid``, with the last line of a sealed ``stderr`` when the seal lists one within the control-document

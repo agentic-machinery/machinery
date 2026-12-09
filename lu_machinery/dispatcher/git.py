@@ -1924,6 +1924,141 @@ def _salvage(record: dict, tree: Path, head: str, changed: list[str]) -> tuple[s
     return commit, snapshot
 
 
+class PlacedLandingRefused(ValueError):
+    """Main did not land a placed write run's commits; ``code`` is the typed reason the run fails with.
+
+    ``pushed`` names the ``{"ref", "tip"}`` a push was attempted for when the refusal came after it: the remote
+    may hold the tip although the landing could not confirm it.
+    """
+
+    def __init__(self, code: str, pushed: dict[str, str] | None = None) -> None:
+        super().__init__(code)
+        self.code, self.pushed = code, pushed
+
+
+def land_placed_commits(record: dict, tree: Path, bundle: Path,
+                        refuse_paths: Callable[[list[str]], str | None]) -> str:
+    """Push a placed write run's commits to its task branch, then fast-forward its worktree; return the commit.
+
+    ``bundle`` is the Git bundle the peer made of its commits on the start head. The task's own worktree, still
+    clean at that head, fetches its objects (checked) and every check runs before anything moves or leaves:
+    - the bundle's one tip descends from the start head;
+    - ``refuse_paths`` sees every path any of its commits touches, merges' own edits included, as settlement and
+      the pre-push owned-path check read them (``ownership.delivered_paths``: a reverted edit still counts);
+    - no such path is an LFS path under the start's or any commit's attributes (the push runs no hooks, so
+      ``git lfs pre-push`` would never upload the objects);
+    - the remote branch still holds what it held at dispatch: the start head for a dispatched PR branch
+      (``--branch`` resolved it from the remote), else nothing (a new task branch); a branch deleted meanwhile
+      counts as moved, never as free;
+    - the same privacy scans as an ordinary public push pass.
+    The push leases the branch at that dispatch state, so it never overwrites or recreates other work. Only once
+    the remote advertises the tip does the worktree fast-forward to it; a refusal before the push leaves the tree
+    clean at the start head, and one after the push attempt is ``placement_landing_unknown:<reason>`` naming the ref
+    and tip it attempted: only the remote's next advertisement, never Git's exit status, shows what it took.
+    Settlement then checks the pushed branch and owned paths as it does for every write worker.
+    """
+    from lu_machinery.dispatcher import ownership
+
+    def refuse(code: str) -> PlacedLandingRefused:
+        return PlacedLandingRefused(f"placement_landing_refused:{code}")
+
+    def run(*args: str, strip: bool = True) -> str:
+        return _verification_git(tree, *args, strip=strip, timeout=VERIFICATION_FETCH_TIMEOUT)
+
+    # The branch a write worker publishes: the dispatched PR head (``--branch``), else its own task branch.
+    branch = record.get("publish_branch") or record.get("worktree_branch")
+    start, remote = record.get("worktree_start_sha"), record.get("worktree_remote_url")
+    if not isinstance(start, str) or not isinstance(branch, str) or not isinstance(remote, str) or not remote:
+        raise refuse("record")
+    ref = f"refs/heads/{branch}"
+    try:
+        _git(tree, "check-ref-format", ref, isolate=True)
+        if verification_origin(tree) != remote:
+            raise refuse("origin")
+        if run("rev-parse", "--verify", "HEAD^{commit}") != start or run("status", "--porcelain", "--untracked-files=all"):
+            raise refuse("tree_moved")
+        heads = [line.split() for line in run("bundle", "list-heads", str(bundle)).splitlines()]
+        if (len(heads) != 1 or len(heads[0]) != 2 or heads[0][1] != "HEAD"
+                or not _OBJECT_NAME.fullmatch(heads[0][0]) or heads[0][0] == start):
+            raise refuse("bundle_heads")
+        tip = heads[0][0]
+        run("-c", "fetch.fsckObjects=true", "fetch", "--quiet", "--no-tags", "--no-write-fetch-head", str(bundle), "HEAD")
+        try:
+            run("merge-base", "--is-ancestor", start, tip)
+        except subprocess.CalledProcessError:
+            raise refuse("not_descendant") from None
+        try:
+            paths = sorted(set(ownership.delivered_paths(run, tip, start, start, commits_expected=True)) - {""})
+        except ValueError:
+            raise refuse("paths_unverifiable") from None  # an octopus merge, or an empty range
+        if refuse_paths(paths):
+            raise refuse("outside_owned_paths")
+        if any(_lfs_paths(tree, commit, paths) for commit in (start, *run("rev-list", tip, "--not", start).split())):
+            raise refuse("lfs_paths")
+    except PlacedLandingRefused:
+        raise
+    except (OSError, ValueError, subprocess.SubprocessError) as exc:
+        raise refuse(f"git_{type(exc).__name__}") from None
+
+    def advertised() -> str | None:
+        listing = _verification_git(tree, "ls-remote", "--", remote, ref, credential_remote=remote,
+                                    timeout=VERIFICATION_FETCH_TIMEOUT)
+        return next((sha for sha, name in (line.split() for line in listing.splitlines()) if name == ref), None)
+
+    expected = start if record.get("publish_branch") else None
+    attempted = {"ref": ref, "tip": tip}
+
+    def unknown(reason: str) -> PlacedLandingRefused:
+        return PlacedLandingRefused(f"placement_landing_unknown:{reason}", attempted)
+
+    try:
+        held = advertised()
+        if held not in (expected, tip):
+            raise refuse("remote_moved")
+        if held != tip:
+            try:
+                _require_public_push(tree, remote, ref, tip)
+            except _Kept:
+                raise refuse("opsec") from None
+            # Whatever Git reports, the remote may or may not have taken the update (an acknowledgment can be lost
+            # after the remote applied it): only what the remote advertises next decides.
+            with suppress(OSError, ValueError, subprocess.SubprocessError):
+                _verification_git(tree, "push", "--quiet", f"--force-with-lease={ref}:{expected or ''}", "--", remote,
+                                  f"{tip}:{ref}", credential_remote=remote, timeout=VERIFICATION_FETCH_TIMEOUT)
+    except PlacedLandingRefused:
+        raise
+    except (OSError, ValueError, subprocess.SubprocessError) as exc:
+        raise refuse(f"push_{type(exc).__name__}") from None
+    try:
+        pushed = advertised()
+    except (OSError, ValueError, subprocess.SubprocessError) as exc:
+        raise unknown(f"verify_{type(exc).__name__}") from None
+    if pushed != tip:
+        # The push may have published the tip although the remote shows otherwise now (a lost acknowledgment, then
+        # another writer moving or deleting the branch): never a refusal, always the attempted ref and tip.
+        raise unknown("remote_differs")
+    try:
+        run("merge", "--quiet", "--ff-only", "--no-stat", tip)
+    except (OSError, ValueError, subprocess.SubprocessError) as exc:
+        # Pushed, but the tree did not follow: settlement reads the tree, finds it behind and refuses the delivery.
+        raise unknown(f"worktree_{type(exc).__name__}") from None
+    return tip
+
+
+def _lfs_paths(tree: Path, commit: str, paths: list[str]) -> bool:
+    """Whether any of ``paths`` is an LFS path by the attributes ``commit`` itself carries."""
+    if not paths:
+        return False
+    output = subprocess.run(  # nosemgrep: python.lang.security.audit.dangerous-subprocess-use-audit
+        [GIT_BINARY or "git", "-C", str(tree), "check-attr", "-z", "--stdin", f"--source={commit}", "filter"],
+        input="\0".join(paths) + "\0", capture_output=True, text=True, check=True, timeout=30,
+        env={**sanitized_git_env(strip_config_injection=True), "GIT_CONFIG_GLOBAL": os.devnull,
+             "GIT_CONFIG_NOSYSTEM": "1"},
+    ).stdout.split("\0")
+    # -z output is path, attribute, value triples.
+    return any(value == "lfs" for value in output[2::3])
+
+
 def _retention_held(record: dict) -> bool:
     """Whether either copy holds the tree; refuse an unreadable or malformed copy.
 

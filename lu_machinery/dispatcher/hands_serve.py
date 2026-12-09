@@ -16,8 +16,9 @@ name and the committed inputs. Its ``ExecStopPost``, which systemd runs after th
 ``$SERVICE_RESULT`` (systemd.exec(5)); it seals nothing while ``$MAINPID`` is set, since systemd unsets it once the
 main process has exited. Main addresses every launch by that unit name and never needs a process ID.
 
-The unit's main process (``exec``) calls the read-only provider launcher after verifying the gate and the
-uploaded inputs. Main publishes the deferred Fleet delivery after import and settlement.
+The unit's main process (``exec``) launches the provider after verifying the gate and the uploaded inputs: a
+read-only run inside the write boundary, or a write run as main launches a write worker, whose commits leave as a
+bundle main lands. Main publishes the deferred Fleet delivery after import and settlement.
 """
 
 from __future__ import annotations
@@ -764,7 +765,8 @@ class Host:
         return 0
 
     def exec(self, h: str, n: int) -> int:
-        """Launch the read-only provider for the run and unit invocation that passed the gate."""
+        """Launch the provider (read-only, or a write run whose commits main lands) for the run and unit invocation
+        that passed the gate."""
         from lu_machinery.dispatcher import worker, write_boundary
 
         try:

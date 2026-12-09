@@ -224,7 +224,8 @@ def build_parser() -> argparse.ArgumentParser:
     )
     dispatch.add_argument("--worktree", nargs="?", const="", help="Dispatch path (default: automatic)")
     dispatch.add_argument("--server", default=argparse.SUPPRESS, metavar="NAME",
-                          help="Place a public read-only task on a configured peer, e.g. --server review-peer. "
+                          help="Place a public read-only task, or a claude or codex workspace-write task whose "
+                               "commits main lands and pushes, on a configured peer, e.g. --server review-peer. "
                                "Use main for local execution (default: placement policy, manual-only peers require a name)")
     dispatch.add_argument("--pr", type=int, help="Reviewed PR number, e.g. 42 (read-only requires --repo; default: none)")
     for flag in ("subject-seat", "subject-family"):
@@ -910,8 +911,12 @@ def _dispatch(args) -> int:
         public = public and not info.get("private")
         if server not in (None, placement.MAIN) and not public:
             raise placement.PlacementError("placement_repo_private_unsupported")
-        placeable = (public and args.mode == "read-only" and agent in placement.PLACED_AGENTS and not binding
-                     and not args.cwd and not is_ukrainian_review(vars(args))
+        # A write run is placeable for the agents the peer launches as main does; Ukrainian content needs Sources,
+        # which no peer has, and an orchestrator turn needs main's Monitor and Fleet Comms.
+        writable = (args.mode == "workspace-write" and orchestrator is None and agent in placement.PLACED_WRITE_AGENTS
+                    and not providers.is_ukrainian_content_task(vars(args)))
+        placeable = (public and (args.mode == "read-only" or writable) and agent in placement.PLACED_AGENTS
+                     and not binding and not args.cwd and not is_ukrainian_review(vars(args))
                      and not str(args.data_class or "").startswith("private-")
                      and not (agent == "opencode" and args.provider == SAVANT_PROVIDER))
         placement_decision, peer_limit = host_admission.plan_placement(
