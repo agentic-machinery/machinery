@@ -9,6 +9,32 @@ this file.
 
 ## [Unreleased]
 
+<a id="v0.1.103"></a>
+## [0.1.103] - 2026-12-08
+
+### Added
+
+- Hourly disk census by category, served per server in the Monitor API and home page ([#2307](https://github.com/agentic-machinery/machinery/pull/2307))
+- One retro-ledger parser with schema v2 and a validate CLI ([#2312](https://github.com/agentic-machinery/machinery/pull/2312))
+- Show AGY and Grok sign-in status in Monitor ([#2310](https://github.com/agentic-machinery/machinery/pull/2310))
+
+### Changed
+
+- Page credits line record, writer and census ([#2335](https://github.com/agentic-machinery/machinery/pull/2335))
+
+### Fixed
+
+- Isolate stale usage in the routing budget ([#2298](https://github.com/agentic-machinery/machinery/pull/2298))
+- Wait on sandbox and scope pipes with poll, not select ([#2306](https://github.com/agentic-machinery/machinery/pull/2306))
+- Poll test pipes and PTYs for readiness ([#2318](https://github.com/agentic-machinery/machinery/pull/2318))
+- Publish scratch readiness markers atomically ([#2323](https://github.com/agentic-machinery/machinery/pull/2323))
+- Size admission class reserves from measured worker peaks ([#2320](https://github.com/agentic-machinery/machinery/pull/2320))
+- Fetch pinned commits during peer prepare ([#2319](https://github.com/agentic-machinery/machinery/pull/2319))
+- Start native Grok runs without the refused --add-dir ([#2331](https://github.com/agentic-machinery/machinery/pull/2331))
+- Stop one foreign entry withholding the whole task-store sweep ([#2330](https://github.com/agentic-machinery/machinery/pull/2330))
+- Bind placed runs to their registered product ([#2333](https://github.com/agentic-machinery/machinery/pull/2333))
+- Close answered owner questions and reject duplicate asks ([#2334](https://github.com/agentic-machinery/machinery/pull/2334))
+
 <a id="v0.1.102"></a>
 ## [0.1.102] - 2026-12-08
 
@@ -2535,7 +2561,8 @@ First release: the machinery extracted from learn-ukrainian as the installable `
 - Rollover confirms replacement bindings without a self-answered quiz. ([#65](https://github.com/learn-ukrainian/machinery/pull/65))
 - Deploy derives release identity from packaged bytes. ([#145](https://github.com/learn-ukrainian/machinery/pull/145))
 
-[Unreleased]: https://github.com/agentic-machinery/machinery/compare/v0.1.102...HEAD
+[Unreleased]: https://github.com/agentic-machinery/machinery/compare/v0.1.103...HEAD
+[0.1.103]: https://github.com/agentic-machinery/machinery/compare/v0.1.102...v0.1.103
 [0.1.102]: https://github.com/agentic-machinery/machinery/compare/v0.1.101...v0.1.102
 [0.1.101]: https://github.com/agentic-machinery/machinery/compare/v0.1.100...v0.1.101
 [0.1.100]: https://github.com/agentic-machinery/machinery/compare/v0.1.99...v0.1.100
