@@ -871,7 +871,7 @@ def owned_path_overlap(owned_paths, task_id: str, repo_key: str) -> tuple[list[s
 
     mine = literal_paths(task_id, owned_paths)
     found = []
-    for record in store.list_tasks():
+    for record in store.list_tasks(active_only=True):
         if (record.get("status") not in store.ACTIVE or record.get("mode") == "read-only"
                 or record.get("task_id") == task_id or record.get("repo") != repo_key):
             continue
