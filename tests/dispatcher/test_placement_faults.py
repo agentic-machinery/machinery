@@ -633,14 +633,18 @@ def test_r8a_get_cut_by_a_supervisor_restart_resumes_from_the_part_file(world: W
     assert (world.run.import_root / "1" / "stdout").read_bytes() == b"provider stdout\n" * 20
 
 
+@pytest.mark.parametrize(("files", "match"), [
+    (outputs(**{f"result-{i}": b"r" * 90 for i in range(4)}), "import_budget"),
+    # A seal without a receipt: its diagnostic stderr is fetched only within the same budget (PR 2370 F1).
+    ({"stderr": b"hands_serve: exec_failed: ValueError\n" * 20}, "seal_invalid$"),
+])
 def test_sol11_5_aggregate_over_main_import_budget_is_refused_before_any_blob_write(
-        tmp_path: Path, clock: FakeClock) -> None:
+        tmp_path: Path, clock: FakeClock, files: dict, match: str) -> None:
     """sol-11.5: individually valid files over main's aggregate budget must be refused before the first byte."""
     tight = pl.PlacementSettings(enabled=True, chunk_bytes=64, import_free_floor_bytes=1,
                                  import_budget_bytes=400, parser_input_bytes=1000)
-    files = outputs(**{f"result-{i}": b"r" * 90 for i in range(4)})
     world = World(tmp_path, clock, tight, pl.FakeProvider(files))
-    with pytest.raises(pl.PlacementImportRefused, match="import_budget"):
+    with pytest.raises(pl.PlacementImportRefused, match=match):
         finish(world)
     written = [path for path in world.run.import_root.rglob("*") if path.is_file()]
     assert written == []  # not one blob byte reached main's disk

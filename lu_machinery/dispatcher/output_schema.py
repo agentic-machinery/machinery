@@ -67,7 +67,9 @@ def _installed_package_root() -> Path | None:
         return None
     for location in spec.submodule_search_locations:
         try:
-            return Path(location).resolve(strict=True)
+            # The parent resolved, the package directory itself not: a linked package root stays a link, which
+            # ``_read_packaged_under`` refuses.
+            return Path(location).parent.resolve(strict=True) / Path(location).name
         except OSError:
             continue
     return None
@@ -105,10 +107,11 @@ def _shadowed_installed_package_root() -> Path | None:
 
 
 def _read_packaged_under(root: Path, relative_parts: tuple[str, ...]) -> tuple[Path, bytes]:
-    """Resolve and read ``root / relative_parts`` without following symlinks (uv hard links allowed)."""
-    resolved_root = root.resolve(strict=True)
+    """Read ``root / relative_parts`` following no symlink from the package root ``root`` down (uv hard links
+    allowed); ``root``'s parents may be links, ``root`` itself may not."""
     dir_flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
     file_flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC | getattr(os, "O_NONBLOCK", 0)
+    resolved_root = root.parent.resolve(strict=True) / root.name
     fd = os.open(resolved_root, dir_flags)
     try:
         for part in relative_parts[:-1]:
@@ -131,12 +134,12 @@ def _read_packaged_under(root: Path, relative_parts: tuple[str, ...]) -> tuple[P
 
 
 def _canonical_packaged(resource: Path) -> Path:
-    """The resolved path of the packaged resource ``resource``, whose last ``SCHEMA_RELATIVE_PATH`` parts lie in the
-    package. A link above the package (a release runtime, such as a ``.venv`` that names its release directory, as a
-    peer server imports it) is the install layout; a link at or below the package root is refused (#2325).
+    """The resolved path of the packaged resource ``resource``: the package directory, then ``SCHEMA_RELATIVE_PATH``.
+    A link above the package directory (a release runtime, such as a ``.venv`` that names its release directory, as a
+    peer server imports it) is the install layout; a link at the package directory or below it is refused (#2325).
     An unresolvable path raises ``OSError``."""
     candidate = Path(os.path.abspath(resource))
-    depth = len(SCHEMA_RELATIVE_PATH.split("/"))
+    depth = len(SCHEMA_RELATIVE_PATH.split("/")) + 1  # the package directory and the parts below it
     resolved = candidate.resolve(strict=True)
     if resolved != candidate.parents[depth - 1].resolve(strict=True).joinpath(*candidate.parts[-depth:]):
         raise ValueError("review_output_schema_symlink: the packaged review schema path has a link inside the package")

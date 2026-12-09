@@ -1423,11 +1423,14 @@ class PlacementRun:
         return exit_status
 
     def _no_receipt_reason(self, h: str, n: int, entry: object, deadline: float, staged: Path) -> str:
-        """``seal_invalid``, with the last line of a sealed ``stderr`` within the control-document limit when the
-        seal lists one. The bytes are checked against the seal's digest; a fetch that fails keeps the bare code."""
+        """``seal_invalid``, with the last line of a sealed ``stderr`` when the seal lists one within the control-document
+        limit, the import budget and the disk reserve. The bytes are checked against the seal's digest; a fetch that
+        fails keeps the bare code."""
         if (not isinstance(entry, dict) or type(entry.get("size")) is not int
-                or not 0 < entry["size"] <= self.settings.control_doc_bytes
-                or not isinstance(entry.get("sha256"), str) or not _SHA256.fullmatch(entry["sha256"])):
+                or not 0 < entry["size"] <= min(self.settings.control_doc_bytes, self.settings.import_budget_bytes)
+                or not isinstance(entry.get("sha256"), str) or not _SHA256.fullmatch(entry["sha256"])
+                # Main's own budget and disk reserve hold for this file as for any import (PR 2370 F1).
+                or shutil.disk_usage(staged).free - entry["size"] < self.settings.import_free_floor_bytes):
             return "seal_invalid"
         try:
             data = self._get_all(h, n, "stderr", entry, entry["size"], deadline, staged=staged)
