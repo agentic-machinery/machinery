@@ -29,7 +29,7 @@ fit, so among them the eligible seat with the fewest recent reviews of record wi
 breaks remaining ties; no seat is ranked first. Sonnet 5.5 is a medium-risk and low-risk fallback
 with lower fit, used only when none of the four is eligible. Critical review requires the
 catalog's `critical_review` role.
-Designated approval remains Opus 5.5 + Sol 6.2. Kimi models are retired (OO-58, #11327).
+Designated approval is the council of Opus 5.5, Sol 6.2 and Neon High (`operator-expectations.md` item 12). Kimi models are retired (OO-58, #11327).
 Operator decision MUSE-RETIRE-1112 (2026-11-12, C-5321) retires `muse-wonder-full-1.0`: lifecycle retired, no transport, and no review-ladder row, so the resolver never selects it. The 2026-11-01 admission of Muse Wonder Full as the low-risk and medium-risk formal reviewer, and operator order MUSE-REVIEW-1110 (2026-11-10) which admitted a healthy Muse lane at low and medium risk, are superseded. `muse-spark-1.3` stays on hold and is not a reviewer. Muse has no high, critical, security-final, Ukrainian, design or driver authority (AC-02).
 Private inputs require contributor mode off (operator order C-2401).
 Gemini 4 Neon High is the native AGY reviewer for code and infra at every risk tier, including
@@ -51,7 +51,7 @@ below confer no routing permission.
 
 The Gemini epic driver uses `start-gemini-driver.sh --epic <lane>` with the sole certified
 pin `gemini-4-hydrogen-medium`. Other providers' drivers refuse Gemini model IDs.
-Design input and designated approval stay with `gpt-6.2-sol` and `claude-opus-5-5` (#9583).
+Design input stays with `gpt-6.2-sol` and `claude-opus-5-5` (#9583); designated approval is the council below.
 
 **Resolver preference:** the review rotation at the top of this file is the order. After hard gates,
 `review_scheduler.profile_risk_role_order` decides fit; health and quota exclusions apply before the
@@ -315,11 +315,12 @@ even if a concrete runtime model is reported (#9951). Require a reviewer outside
 family. Historical concrete Grok pins retain xAI attribution. The Auto allowlist stays empty:
 C-5307 restores the explicit `grok-4.7-high` pin, not Auto. Historical Composer identities retain Moonshot attribution.
 
-**Designated approval (operator decisions 2026-10-03, #9583, #9616):** a new architecture,
-layout, process or policy decision is approved by the operator, or when two frontier families
-agree through `claude-opus-5-5` and `gpt-6.2-sol`: when one of them authored the proposal, the
-other's approval completes it; a proposal by any other agent (Gemini or another seat)
-needs both; if they disagree, the operator decides.
+**Designated approval (operator decisions 2026-10-03, #9583, #9616; council of three, #2391):**
+a new architecture, layout, process or policy decision is approved by the operator, or by the
+council of `claude-opus-5-5`, `gpt-6.2-sol` and `gemini-4-neon-high`: the member from the
+author's family is excluded and both remaining members approve; a proposal by an author from
+no member's family needs two members; a split goes to the operator. Council membership is
+approval authority only: it changes no review ladder, reviewer exclusion or routing row.
 
 **Claude interactive default: Sonnet 5.5 with Opus 5.5 advisor (#10083):**
 
@@ -389,7 +390,7 @@ Operationalizes the Claude seat selection within the 2-Tier Formal Review Routin
 - **Advanced non-linguistic execution** (architecture, hard coding, deep code review, contested architectural implementation):
   **`claude-opus-5-5` (Opus 5.5)**.
 - **Ukrainian-specific linguistic judgment**: no Claude review seat. Seats are the `review-loop` `ukrainian` profile.
-- **Advice and critical review.** Opus 5.5 and Sol 6.2 advise. For designated approval, when one authored the proposal, the other approves. For any other author, both approve. Orchestration alone confers no approval. The resolver selects critical reviewers from the rotation above.
+- **Advice and critical review.** Opus 5.5 and Sol 6.2 advise. Designated approval follows the three-member council rule above. Orchestration alone confers no approval. The resolver selects critical reviewers from the rotation above.
 - **Everyday routine infrastructure and standard non-linguistic coding**:
   Use **`claude-sonnet-5-5` (Sonnet 5.5)** for well-scoped non-security work to preserve
   frontier rate limits and execution speed. Route authoring of security-sensitive code (hooks/guards,
@@ -429,9 +430,9 @@ code and infra profiles, regardless of case.
     never substitute Sonnet. This consultation does not confer designated approval
     authority and does not satisfy the formal cross-family review gate.
 * **Escalatory Advisor / Critical Authority Reviews** (reserved for architecture, security, or design escalation):
-  * **Top advisors**: Opus 5.5 / Sol 6.2 for advice, critiques and design input; they hold
-    designated approval by agreeing; when one authored the proposal, the other's approval
-    completes it, and any other author needs both (#9583, #9616).
+  * **Top advisors**: Opus 5.5 / Sol 6.2 for advice, critiques and design input; with Neon High
+    they form the designated-approval council (`operator-expectations.md` item 12; #9583,
+    #9616, #2391).
   * **Other advisors**: Gemini 4 Neon and SubQ Savant provide hard-problem advice under their
     [Neon](#gemini-4-neon-advisory-routing) and [Savant](#subq-savant-test-routing) routing
     rules, and supplemental review only under the complete `MEASURE:` brief line defined in `review-loop` step 3. Grok 4.7 handles coding and formal review (C-10094). Kimi is retired (OO-58).
@@ -906,7 +907,7 @@ seats rotate — operator wording; the catalog-refresh contract §above owns nam
 | Area | Advisor pool | Evidence anchor |
 | --- | --- | --- |
 | Ukrainian language & pedagogy | Opus · Sol (sanctioned language seats ONLY). Gemini joins only as task-level content reviewer under a fixed brief, never for planning or advice on new design (operator decision 2026-10-03, #9584) | LANGUAGE-LANES RULE binds |
-| Architecture & process design | Sol (designer) · Opus (counter-reader); designated approval needs the non-author's approval when Opus or Sol authored the proposal, both otherwise | fleet topology §above |
+| Architecture & process design | Sol (designer) · Opus (counter-reader); designated approval follows the council rule (`operator-expectations.md` item 12) | fleet topology §above |
 | Code & infrastructure review | Opus 5.5 · GPT-6.2 Sol | Historical Terra review arcs on #5896/#5925/#5926/#5931 (defect-finding record) |
 | Security-sensitive changes | Sol · Opus · Neon and Savant for supplemental review only under the complete `MEASURE:` brief line (`review-loop` step 3) | #5931 review evidence for the authority seats. |
 | Debugging & forensics | Sol · Opus · Neon and Savant for hard-problem advice | Historical: retired Grok found the #5932 root cause (#5950 workaround); GLM: operator statement, #5933 comment 2026-07-28 |
@@ -938,7 +939,7 @@ sign-off on this section approves them):**
    debugging, long-context), the anchor joins as the outside-pool overlay seat per above.
 
 **Standing constraints:** GLM, Pool, Composer and Qwen are retired, not
-subscribed (operator 2026-10-23). Gemma is live for hramatka through OpenCode (operator 2026-11-07, REMOVE-UNNEEDED-1107). Kimi is retired (OO-58). Grok 4.7 codes and reviews through xAI's Grok CLI (C-10094). Designated approval stays with Opus 5.5 and Sol 6.2. Critical and security sign-off follow the code/infra review rotation above.
+subscribed (operator 2026-10-23). Gemma is live for hramatka through OpenCode (operator 2026-11-07, REMOVE-UNNEEDED-1107). Kimi is retired (OO-58). Grok 4.7 codes and reviews through xAI's Grok CLI (C-10094). Designated approval is the Opus 5.5, Sol 6.2 and Neon High council. Critical and security sign-off follow the code/infra review rotation above.
 
 *Operational notes (not #5933 rulings; separate authority cited):* Gemma is not an advisor
 seat (§panels above) · Kimi is retired and is on no panel · on any ask
@@ -1025,7 +1026,7 @@ security paths (NEON-SOLTIER-1120), in the review rotation at the top of this fi
 | Model | AGY selector | Tier | Use |
 | --- | --- | --- | --- |
 | Gemini 4 Hydrogen (Medium) | `gemini-4-hydrogen-medium` | `frontier_practical` | Default AGY work dispatch, interactive launcher, and certified `start-gemini-driver.sh` pin |
-| Gemini 4 Neon | `gemini-4-neon-high`, `gemini-4-neon-medium` | `frontier_practical` | High for hard/security coding, stream driving, formal code/infra review at every risk tier (peer of Opus 5.5 and Sol 6.2, NEON-SOLTIER-1120), Ukrainian review with Sources MCP, fresh-build lesson writing (UK-WRITER-NEON-1121), and ACP consultation. High or Medium for [supplemental review](#gemini-4-neon-advisory-routing) only under the complete `MEASURE:` brief line (`review-loop` step 3). |
+| Gemini 4 Neon | `gemini-4-neon-high`, `gemini-4-neon-medium` | `frontier_practical` | High for hard/security coding, stream driving, formal code/infra review at every risk tier (peer of Opus 5.5 and Sol 6.2, NEON-SOLTIER-1120), Ukrainian review with Sources MCP, fresh-build lesson writing (UK-WRITER-NEON-1121), ACP consultation, and High as a designated-approval council member (#2391). High or Medium for [supplemental review](#gemini-4-neon-advisory-routing) only under the complete `MEASURE:` brief line (`review-loop` step 3). |
 | Gemini 4 Carbon | `gemini-4-carbon-medium` | `frontier_practical` | Retired. Existing receipts retain their Carbon model IDs. |
 | Gemini 3.8 Flash (High) | `gemini-3.8-flash-high` | `frontier_practical` | Explicit pin only until Google retires it. Existing receipts retain the original ID. |
 | Gemini 3.7 Flash (High) | `gemini-3.7-flash-high` | `frontier_practical` | Retired |
@@ -1176,7 +1177,7 @@ non-security code containing Cyrillic and free-form research roles such as diagn
 and investigation. Haiku bounded implementation is `workspace-write` only through either route.
 Security paths and excluded activities remain refused. Haiku routine mechanical work retains its existing typed admission.
 Gemini on AGY (`gemini-4-hydrogen-medium` by default) is a general read-only and workspace-write worker and does not take that envelope (#12291). Current designated advice uses **Opus / Sol**;
-designated approval needs them to agree, and when one authored the proposal the other's approval completes it, and any other author needs both (#9583, #9616). Where #9275 requires an envelope, its advisor is Sol 6.2 alone; an envelope is not an approval.
+designated approval is the Opus / Sol / Neon High council (`operator-expectations.md` item 12; #9583, #9616, #2391). Where #9275 requires an envelope, its advisor is Sol 6.2 alone; an envelope is not an approval.
 Kimi is retired (OO-58, #11327) and is not a coding lane. All GPT-6 models are OpenAI-family and
 cannot independently review OpenAI-authored commits.
 
