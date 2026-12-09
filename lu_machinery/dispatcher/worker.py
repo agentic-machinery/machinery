@@ -2803,8 +2803,7 @@ def run_placed_provider(*, task_id: str, run_nonce: str, launch_number: int, wor
         if record.get("read_only_scratch"):
             _discard_read_only_scratch(record)
         if start is not None:
-            _bundle_placed_commits(worktree, start, run_dir / placement.COMMITS_BLOB)
-            scratch.settle(record, lambda: True)  # the provider's group has ended (communicate, _end_lingering)
+            _finish_placed_write(record, worktree, start, run_dir)
 
 
 def _placed_write_start(worktree: Path) -> str:
@@ -2821,6 +2820,13 @@ def _placed_write_start(worktree: Path) -> str:
         reason = match.group(1) if match is not None and "_" in match.group(1) else type(exc).__name__
         raise placement.PlacementError(f"placement_write_checkout_refused:{reason}") from None
     return start
+
+
+def _finish_placed_write(record: dict, worktree: Path, start: str, run_dir: Path) -> None:
+    """After the provider's process group has ended (``communicate``, ``_end_lingering``): seal its commits for main
+    and remove its scratch."""
+    _bundle_placed_commits(worktree, start, run_dir / placement.COMMITS_BLOB)
+    scratch.settle(record, lambda: True)
 
 
 def _bundle_placed_commits(worktree: Path, start: str, bundle: Path) -> None:

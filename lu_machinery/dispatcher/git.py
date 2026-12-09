@@ -1972,8 +1972,12 @@ def land_placed_commits(record: dict, tree: Path, bundle: Path,
         except subprocess.CalledProcessError:
             raise refuse("not_descendant") from None
         changed = _verification_git(tree, "diff", "--name-only", "-z", "--no-renames", start, tip, strip=False)
-        if refuse_paths([path for path in changed.split("\0") if path]):
+        paths = [path for path in changed.split("\0") if path]
+        if refuse_paths(paths):
             raise refuse("outside_owned_paths")
+        if _lfs_paths(tree, tip, paths):
+            # This push runs no hooks, so ``git lfs pre-push`` would never upload the objects behind the pointers.
+            raise refuse("lfs_paths")
         _verification_git(tree, "merge", "--quiet", "--ff-only", "--no-stat", tip)
     except PlacedLandingRefused:
         raise
@@ -2005,6 +2009,20 @@ def land_placed_commits(record: dict, tree: Path, bundle: Path,
     if pushed != tip:
         raise refuse("push_failed")
     return tip
+
+
+def _lfs_paths(tree: Path, commit: str, paths: list[str]) -> bool:
+    """Whether any of ``paths`` is an LFS path by the attributes ``commit`` itself carries."""
+    if not paths:
+        return False
+    output = subprocess.run(  # nosemgrep: python.lang.security.audit.dangerous-subprocess-use-audit
+        [GIT_BINARY or "git", "-C", str(tree), "check-attr", "-z", "--stdin", f"--source={commit}", "filter"],
+        input="\0".join(paths) + "\0", capture_output=True, text=True, check=True, timeout=30,
+        env={**sanitized_git_env(strip_config_injection=True), "GIT_CONFIG_GLOBAL": os.devnull,
+             "GIT_CONFIG_NOSYSTEM": "1"},
+    ).stdout.split("\0")
+    # -z output is path, attribute, value triples.
+    return any(value == "lfs" for value in output[2::3])
 
 
 def _retention_held(record: dict) -> bool:
