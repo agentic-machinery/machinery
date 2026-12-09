@@ -9,6 +9,33 @@ this file.
 
 ## [Unreleased]
 
+<a id="v0.1.104"></a>
+## [0.1.104] - 2026-12-09
+
+### Added
+
+- Findings block only with a trigger and an origin; the round budget spans the supersede chain ([#2324](https://github.com/agentic-machinery/machinery/pull/2324))
+- Grok formal review on with a sampled approval audit; Sol off Google-authored code ([#2326](https://github.com/agentic-machinery/machinery/pull/2326))
+- Scale the live write-worker cap ([#2357](https://github.com/agentic-machinery/machinery/pull/2357))
+
+### Changed
+
+- KubeDojo harness trial plan with a telemetry baseline ([#2346](https://github.com/agentic-machinery/machinery/pull/2346))
+- Operating config for limits, routing overrides and usage by activity ([#2364](https://github.com/agentic-machinery/machinery/pull/2364))
+
+### Fixed
+
+- Launch placed Claude runs on products without a Sources server ([#2344](https://github.com/agentic-machinery/machinery/pull/2344))
+- Count settled timeouts by kind ([#2347](https://github.com/agentic-machinery/machinery/pull/2347))
+- Name the check that refused a provider setup ([#2349](https://github.com/agentic-machinery/machinery/pull/2349))
+- Run startup checks before advisory probes ([#2348](https://github.com/agentic-machinery/machinery/pull/2348))
+- Attach completion evidence to owner-wait answers ([#2350](https://github.com/agentic-machinery/machinery/pull/2350))
+- Let full review seats run the validator under their hooks ([#2353](https://github.com/agentic-machinery/machinery/pull/2353))
+- Add full-review mounts before the state-root seal ([#2354](https://github.com/agentic-machinery/machinery/pull/2354))
+- Take a Grok reply from its final turn only ([#2363](https://github.com/agentic-machinery/machinery/pull/2363))
+- Pause Neon code/infra review and Grok formal review until their restore conditions ([#2359](https://github.com/agentic-machinery/machinery/pull/2359))
+- Placed learn-ukrainian runs pass the boundary canary; hello reads the nested runner slice ([#2365](https://github.com/agentic-machinery/machinery/pull/2365))
+
 <a id="v0.1.103"></a>
 ## [0.1.103] - 2026-12-08
 
@@ -2561,7 +2588,8 @@ First release: the machinery extracted from learn-ukrainian as the installable `
 - Rollover confirms replacement bindings without a self-answered quiz. ([#65](https://github.com/learn-ukrainian/machinery/pull/65))
 - Deploy derives release identity from packaged bytes. ([#145](https://github.com/learn-ukrainian/machinery/pull/145))
 
-[Unreleased]: https://github.com/agentic-machinery/machinery/compare/v0.1.103...HEAD
+[Unreleased]: https://github.com/agentic-machinery/machinery/compare/v0.1.104...HEAD
+[0.1.104]: https://github.com/agentic-machinery/machinery/compare/v0.1.103...v0.1.104
 [0.1.103]: https://github.com/agentic-machinery/machinery/compare/v0.1.102...v0.1.103
 [0.1.102]: https://github.com/agentic-machinery/machinery/compare/v0.1.101...v0.1.102
 [0.1.101]: https://github.com/agentic-machinery/machinery/compare/v0.1.100...v0.1.101
