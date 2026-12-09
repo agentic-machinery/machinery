@@ -129,8 +129,9 @@ below the cap, and values between the two bands. A floor or ceiling change
 clamps the cap at the next read (`bounds_changed`), and pressure halves it
 whatever the live worker count. The two-cadence spacing between changes is
 measured on the kernel's monotonic clock, so a wall-clock step cannot shorten
-it; after a reboot, the uptime stands in as a lower bound on the time since the
-last change. A change recorded before that stamp existed waits two cadences from
+it and time spent suspended does not count towards it. That clock restarts at
+boot: after a reboot the spacing counts at most the uptime, which never exceeds
+the real time since the last change. A change recorded before that stamp existed waits two cadences from
 the next sample. These are cap adjustments only. Existing memory, disk, meter and other admission
 protections still decide whether a dispatch can start. Active workers finish
 normally if their count exceeds the new cap.

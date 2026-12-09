@@ -665,6 +665,8 @@ def test_write_limit_cannot_rise_with_missing_or_stale_signals(write_scaler, mon
     assert decision["write_scaler"]["reason"] == expected
     if missing == "clock_regressed":  # A wall clock rolled back past the last change and corrected
         assert at(32)["max_live_write_workers"] == 2  # does not shorten the rise spacing.
+        # A reboot restarts the monotonic clock below the stored stamp: the uptime bounds the spacing.
+        assert [at(t, monotonic=m)["max_live_write_workers"] for t, m in ((33, -950), (34, -940))] == [2, 3]
 
 
 @pytest.mark.parametrize("source", ["deployment", "process"])
