@@ -843,7 +843,20 @@ def test_hook_bootstrap_uses_the_bound_interpreter(release, product, tmp_path, e
 
 
 def test_review_validator_refused_in_isolated_review_worktree(product, tmp_path, binding):
-    """A full read-only attempt can run its validator through the installed Bash guards."""
+    """Defect class: a full review boundary omits the runtime its seat's commands name.
+
+    Claude's guarded Bash and Codex's `.venv/bin/python` validator must start inside
+    the boundary, through a managed Python's directory link, while the guards still refuse.
+    """
+    base = Path(os.path.realpath(binding.python))
+    managed = tmp_path / "managed-python"  # like a managed Python's minor-version link
+    managed.symlink_to(base.parent.parent, target_is_directory=True)
+    probe = tmp_path / "probe-venv"
+    subprocess.run(
+        [str(managed / "bin" / base.name), "-I", "-m", "venv", "--without-pip", str(probe)],
+        check=True, capture_output=True, env={"PATH": os.environ["PATH"]}, timeout=60,
+    )
+    assert any(os.readlink(link).startswith(str(managed)) for link in (probe / "bin").iterdir() if link.is_symlink())
     worktree = tmp_path / "review-worktree"
     subprocess.run(
         ["git", "-C", str(product), "worktree", "add", "--detach", str(worktree)],
@@ -907,13 +920,11 @@ try:
     validate = shlex.join([".venv/bin/python", "-m", "review_validator", str(draft)])
     settings = json.loads(_headless_worker_settings(publish_guard=True))
     hooks = [hook["command"] for group in settings["hooks"]["PreToolUse"] for hook in group["hooks"]]
-    for seat, script in (("claude", guarded(validate, hooks)), ("codex", validate)):
-        boundary.agent = seat
-        wrapped, env = boundary.wrap(["/bin/bash", "-ec", script], {})
-        result = subprocess.run(wrapped, env=env, capture_output=True, text=True, timeout=30)
-        assert result.returncode == 0, (seat, result.stderr)
-        assert json.loads(result.stdout) == {"complete": True}
     boundary.agent = "claude"
+    wrapped, env = boundary.wrap(["/bin/bash", "-ec", guarded(validate, hooks)], {})
+    result = subprocess.run(wrapped, env=env, capture_output=True, text=True, timeout=30)
+    assert result.returncode == 0, ("claude", result.stderr)
+    assert json.loads(result.stdout) == {"complete": True}
     forbidden = boundary.reject_root / "forbidden"
     write = shlex.join(["touch", str(forbidden)])
     wrapped, env = boundary.wrap(["/bin/bash", "-ec", guarded(write, hooks)], {})
@@ -921,10 +932,19 @@ try:
     assert denied.returncode == 2, denied.stderr
     assert "inside a protected primary checkout" in denied.stderr
     assert not forbidden.exists()
+    # A Codex seat of a supervisor whose venv reaches Python through a directory link.
+    (workspace / ".venv").unlink()
+    boundary.created_interpreter = False
+    sys.executable = sys.argv[2]
+    boundary.agent = "codex"
+    wrapped, env = boundary.wrap(["/bin/bash", "-ec", validate], {})
+    result = subprocess.run(wrapped, env=env, capture_output=True, text=True, timeout=30)
+    assert result.returncode == 0, ("codex", result.stderr)
+    assert json.loads(result.stdout) == {"complete": True}
 finally:
     boundary.cleanup()
 assert not (workspace / ".venv").is_symlink()
-""", str(worktree)],
+""", str(worktree), str(probe / "bin/python")],
         cwd=worktree, env={
             **binding.env,
             "PATH": os.environ["PATH"],

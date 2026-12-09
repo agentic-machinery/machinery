@@ -1495,7 +1495,9 @@ class AttemptBoundary:
 
             try:
                 venv = _venv()
-                runtime.extend(_venv_reads(aliases=aliases if hooked else None))
+                # Directory links in the interpreter chain (such as a managed
+                # Python's minor-version link) are recreated as aliases.
+                runtime.extend(_venv_reads(aliases=aliases))
                 if hooked:
                     # Hook commands spell this process's interpreter lexically.
                     lexical_venv = Path(sys.executable).parent.parent
@@ -1565,8 +1567,8 @@ class AttemptBoundary:
                 "--chdir",
                 str(self.workspace),
                 # A writable root would let the seat replace the interpreter
-                # alias or Git skeleton its own hooks read.
-                *(("--remount-ro", "/") if self.consumer or hooked else ()),
+                # aliases or the Git skeleton its own hooks read.
+                *(("--remount-ro", "/") if self.consumer or shell_review else ()),
             ]
         return wrapped, env
 
