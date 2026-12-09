@@ -15,7 +15,7 @@
 # Pinned 2026-12-08: product main c89b5095 (product PR #13822 makes the reviewer-resolver
 # consumer tests compatible with machinery #2326: Grok formal review and Sol off
 # Google-authored code). Product merge-group CI passed in run 48104997255.
-commit beb791a87c9ea67b00e32bfa02f7883876cac4ea
+commit d46a4d8f0656a9a8b54eae53575cb38375e0f784
 # Key consumer tests: product tests that run the installed lu-machinery at
 # runtime across the seams collection only imports.
 test tests/api/test_installed_monitor_drill_routes.py
