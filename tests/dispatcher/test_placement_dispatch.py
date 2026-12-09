@@ -27,6 +27,16 @@ WHEEL = "a" * 64
 pytestmark = pytest.mark.usefixtures("configured_roots")
 
 
+
+def _refused_only(out: Path, line: str) -> bool:
+    """A refused exec leaves only its reason in the launch's sealed stderr, for main to record (#2325). This
+    fixture execs one launch directory again; a real unit execs once, so the file is removed for the next pass."""
+    names = sorted(path.name for path in out.iterdir())
+    stderr = out / "stderr"
+    refused = names == ["stderr"] and stderr.read_text(encoding="utf-8").splitlines() == [line]
+    stderr.unlink(missing_ok=True)
+    return refused
+
 class Hands(placement.InProcessHands):
     def __init__(self, scratch):
         super().__init__(PEER, provider=self.outputs)
@@ -107,12 +117,12 @@ class Hands(placement.InProcessHands):
             monkeypatch.setenv("INVOCATION_ID", "a" * 32)
             assert peer.gate(h, n) == 0
             monkeypatch.setenv("INVOCATION_ID", "b" * 32)
-            assert peer.exec(h, n) == 2 and not list(out.iterdir())
+            assert peer.exec(h, n) == 2 and _refused_only(out, "hands_serve: exec_gate_mismatch")
             monkeypatch.setenv("INVOCATION_ID", "a" * 32)
             peer_prompt = peer_run / "inputs" / "data" / "prompt"
             prompt = blobs["prompt"]
             peer_prompt.write_bytes(bytes([prompt[0] ^ 1]) + prompt[1:])
-            assert peer.exec(h, n) == 2 and not list(out.iterdir())
+            assert peer.exec(h, n) == 2 and _refused_only(out, "hands_serve: exec_input_digest_mismatch")
             peer_prompt.write_bytes(prompt)
             assert peer.exec(h, n) == 0
             monkeypatch.delenv("MAINPID", raising=False)

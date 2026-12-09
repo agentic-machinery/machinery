@@ -322,8 +322,10 @@ def test_placed_claude_exec_opens_only_product_paths_its_registered_clone_declar
                 else:
                     # The curriculum row declares a Sources server; this clone lacks it.
                     assert peer.host.exec(H, 1) == 2
-                    assert ("hands_serve: exec_failed: FileNotFoundError reason=ENOENT path=product_clone"
-                            in capsys.readouterr().err)
+                    line = "hands_serve: exec_failed: FileNotFoundError reason=ENOENT path=product_clone"
+                    assert line in capsys.readouterr().err
+                    # Main reads the cause from the seal: the journal is the peer's own (#2325).
+                    assert (peer.host.launch_dir(H, 1) / "out" / "stderr").read_text().splitlines()[-1] == line
             finally:
                 os.umask(umask)
 

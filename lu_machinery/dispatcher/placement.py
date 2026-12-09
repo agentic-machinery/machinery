@@ -1355,8 +1355,11 @@ class PlacementRun:
         if seal.get("invocation_id") != launch["invocation_id"]:
             raise PlacementImportRefused("seal_invocation_mismatch")
         files = seal.get("files")
-        if not isinstance(files, dict) or RECEIPT_BLOB not in files:
-            raise PlacementImportRefused("seal_invalid", "no receipt listed")
+        if not isinstance(files, dict):
+            raise PlacementImportRefused("seal_invalid", "no file list")
+        if RECEIPT_BLOB not in files:
+            # No boundary ran: the peer's exec ended first and wrote why to its sealed stderr (#2325).
+            raise PlacementImportRefused(self._no_receipt_reason(h, n, files.get("stderr"), deadline, staged))
         if len(files) > self.settings.max_result_files:
             raise PlacementImportRefused("too_many_files")
         total = 0
@@ -1418,6 +1421,23 @@ class PlacementRun:
                 files={name: {"size": entry["size"], "sha256": entry["sha256"]}
                        for name, entry in files.items() if name in (*PARSER_INPUTS, DELIVERY_BLOB)})
         return exit_status
+
+    def _no_receipt_reason(self, h: str, n: int, entry: object, deadline: float, staged: Path) -> str:
+        """``seal_invalid``, with the last line of a sealed ``stderr`` when the seal lists one within the control-document
+        limit, the import budget and the disk reserve. The bytes are checked against the seal's digest; a fetch that
+        fails keeps the bare code."""
+        if (not isinstance(entry, dict) or type(entry.get("size")) is not int
+                or not 0 < entry["size"] <= min(self.settings.control_doc_bytes, self.settings.import_budget_bytes)
+                or not isinstance(entry.get("sha256"), str) or not _SHA256.fullmatch(entry["sha256"])
+                # Main's own budget and disk reserve hold for this file as for any import (PR 2370 F1).
+                or shutil.disk_usage(staged).free - entry["size"] < self.settings.import_free_floor_bytes):
+            return "seal_invalid"
+        try:
+            data = self._get_all(h, n, "stderr", entry, entry["size"], deadline, staged=staged)
+        except PlacementImportRefused:
+            return "seal_invalid"
+        lines = [line for line in data.decode("utf-8", "replace").splitlines() if line.strip()]
+        return f"seal_invalid: no receipt; {_record_text(lines[-1].strip())}" if lines else "seal_invalid"
 
     def _get_all(self, h: str, n: int, name: str, entry: Mapping[str, Any] | None, limit: int, deadline: float,
                  *, staged: Path | None = None) -> bytes:
