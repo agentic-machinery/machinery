@@ -483,6 +483,7 @@ def write_scaler(monkeypatch, tmp_path):
     epoch = datetime.now(UTC)
     clock = epoch
     elapsed = 0.0
+    mono = 0.0
 
     class Clock(datetime):
         @classmethod
@@ -501,15 +502,17 @@ def write_scaler(monkeypatch, tmp_path):
 
     real_time = admission.time
     monkeypatch.setattr(admission, "time", SimpleNamespace(
-        monotonic=lambda: real_time.monotonic() + elapsed, time=real_time.time, sleep=real_time.sleep,
+        monotonic=lambda: 1000.0 + mono + elapsed, time=real_time.time, sleep=real_time.sleep,
     ))
     monkeypatch.setattr(admission, "datetime", Clock)
     monkeypatch.setattr(admission, "slice_usage_clause", lambda: None)
     monkeypatch.setattr(admission, "probe_host", probe_host)
 
-    def at(seconds, *, dry_run=False, mode="workspace-write"):
-        nonlocal clock
+    def at(seconds, *, dry_run=False, mode="workspace-write", monotonic=None):
+        # The monotonic clock follows the wall clock unless a test steps the wall clock alone.
+        nonlocal clock, mono
         clock = epoch + timedelta(seconds=seconds)
+        mono = seconds if monotonic is None else monotonic
         cpu = proc / "pressure" / "cpu"
         cpu.write_text(f"some avg10={inputs.avg10} avg60=2 avg300={inputs.avg300} total=1\n", encoding="ascii")
         try:
@@ -563,14 +566,14 @@ def test_write_limit_cannot_rise_without_sustained_headroom(write_scaler):
         for line in path.read_text().splitlines()
     )
     legacy = json.loads(write_scaler.state.read_text())
-    del legacy["changed_at"]  # A record written before changed_at existed still spaces the next rise.
+    del legacy["changed_mono"]  # A change recorded before the stamp existed waits two cadences from now.
     write_scaler.state.write_text(json.dumps(legacy))
     write_scaler.occupy(2)
-    assert [at(t)["max_live_write_workers"] for t in (61, 119, 120)] == [2, 2, 3]
+    assert [at(t)["max_live_write_workers"] for t in (61, 120, 121)] == [2, 2, 3]
     write_scaler.occupy(1)
     assert at(150)["write_scaler"]["reason"] == "capacity_available"
     write_scaler.occupy(3)
-    assert [at(t)["max_live_write_workers"] for t in (151, 179, 180)] == [3, 3, 4]
+    assert [at(t)["max_live_write_workers"] for t in (151, 180, 181)] == [3, 3, 4]
     write_scaler.occupy(4)
     assert [at(t)["max_live_write_workers"] for t in (240, 300)] == [4, 4]
 
@@ -656,12 +659,12 @@ def test_write_limit_cannot_rise_with_missing_or_stale_signals(write_scaler, mon
         monkeypatch.setattr(admission, "probe_disk", lambda: admission.DiskProbe(skipped="test"))
     elif missing == "slow_sample":
         write_scaler.inputs.sample_delay = 120
-    decision = at({"clock_regressed": 29}.get(missing, 120))
+    decision = at(-100, monotonic=31) if missing == "clock_regressed" else at(120)
     assert decision["max_live_write_workers"] == 2
     expected = {"slow_sample": "signal_stale", "clock_regressed": "signal_stale"}.get(missing, "signal_missing")
     assert decision["write_scaler"]["reason"] == expected
-    if missing == "clock_regressed":  # The rise spacing survives a regressed sample instead of being dropped.
-        assert at(31)["max_live_write_workers"] == 2
+    if missing == "clock_regressed":  # A wall clock rolled back past the last change and corrected
+        assert at(32)["max_live_write_workers"] == 2  # does not shorten the rise spacing.
 
 
 @pytest.mark.parametrize("source", ["deployment", "process"])

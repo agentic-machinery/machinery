@@ -3500,16 +3500,12 @@ def _read_write_scaler_state(path: Path) -> dict[str, Any]:
     if not isinstance(state, dict) or type(state.get("limit")) is not int or state["limit"] < 1:
         raise ValueError("invalid write scaler limit")
     sampled_at = _finite_time(state, "sampled_at")
-    last_change = state.get("last_change")
-    legacy_change = _finite_time(last_change, "sampled_at") if isinstance(last_change, dict) else None
-    if "changed_at" not in state and legacy_change is not None and sampled_at is not None:
-        # State written before changed_at existed spaces the next rise from its stored last change,
-        # no later than its last sample (an earlier writer kept that change across a backward clock).
-        state["changed_at"] = min(legacy_change, sampled_at)
-    for key in ("changed_at", "decreased_at"):
-        stamp = _finite_time(state, key)
-        if stamp is not None and (sampled_at is None or stamp > sampled_at):
-            raise ValueError("invalid write scaler observation time")
+    stamp = _finite_time(state, "decreased_at")
+    if stamp is not None and (sampled_at is None or stamp > sampled_at):
+        raise ValueError("invalid write scaler observation time")
+    changed_mono = _finite_time(state, "changed_mono")
+    if changed_mono is not None and changed_mono < 0:
+        raise ValueError("invalid write scaler change time")
     return state
 
 
@@ -3591,13 +3587,15 @@ def _effective_write_limit(
         condition = "signal_stale"
     elif condition == "headroom" and decision.live_write_workers < limit:
         condition = "capacity_available"
-    # A backward clock drops the decrease spacing (halving sooner is the safe direction)
-    # and restarts the rise spacing from this sample instead of dropping it.
     ordered = last_sample is not None and last_sample <= sampled_at
     decreased_at = state.get("decreased_at") if ordered else None
-    changed_at = state.get("changed_at")
-    if changed_at is not None:
-        changed_at = min(changed_at, sampled_at)
+    # Rises are spaced on the system-wide monotonic clock, which wall-clock steps cannot move.
+    # A stamp above the current reading means a reboot: the uptime is then a lower bound on the
+    # time since the change. A change recorded before this stamp existed waits from this sample.
+    now_mono = time.monotonic()
+    changed_mono = state.get("changed_mono", now_mono if "last_change" in state else None)
+    since_change = None if changed_mono is None else (
+        now_mono - changed_mono if changed_mono <= now_mono else now_mono)
     reason = condition
     if limit != previous:
         reason = "bounds_changed"
@@ -3606,7 +3604,7 @@ def _effective_write_limit(
         limit = max(scaler.floor, limit // 2)
         decreased_at = sampled_at
     elif (condition == "headroom" and limit < scaler.ceiling
-          and (changed_at is None or sampled_at - changed_at >= 2 * scaler.cadence_s)):
+          and (since_change is None or since_change >= 2 * scaler.cadence_s)):
         limit += 1
     receipt.update(
         limit=limit, reason=reason, sampled_at=sampled_at,
@@ -3618,11 +3616,11 @@ def _effective_write_limit(
     if decreased_at is not None:
         updated["decreased_at"] = decreased_at
     if limit != previous:
-        changed_at = sampled_at
+        changed_mono = now_mono
         receipt["changed"] = True
         updated["last_change"] = receipt
-    if changed_at is not None:
-        updated["changed_at"] = changed_at
+    if changed_mono is not None:
+        updated["changed_mono"] = changed_mono
     if not _write_admission_state_atomic(path, updated):
         return current, {**receipt, "limit": current, "changed": False, "reason": "state_unwritable"}
     return limit, receipt

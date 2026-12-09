@@ -127,10 +127,11 @@ measurement, a sample that took longer than the cadence to collect, a clock that
 moved backwards since the last sample, a headroom sample while live workers are
 below the cap, and values between the two bands. A floor or ceiling change
 clamps the cap at the next read (`bounds_changed`), and pressure halves it
-whatever the live worker count. A clock that moves backwards before the last
-change restarts the two-cadence spacing from that sample. State saved before
-the spacing stamp existed takes it from its recorded last change. These are cap
-adjustments only. Existing memory, disk, meter and other admission
+whatever the live worker count. The two-cadence spacing between changes is
+measured on the kernel's monotonic clock, so a wall-clock step cannot shorten
+it; after a reboot, the uptime stands in as a lower bound on the time since the
+last change. A change recorded before that stamp existed waits two cadences from
+the next sample. These are cap adjustments only. Existing memory, disk, meter and other admission
 protections still decide whether a dispatch can start. Active workers finish
 normally if their count exceeds the new cap.
 
