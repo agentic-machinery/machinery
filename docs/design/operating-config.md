@@ -34,10 +34,10 @@ implementation splits into PRs.
      an expiry;
    - `prefer` reorders candidates that already have equal fit and are already eligible.
 
-   No action adds eligibility. Every unconditional override must expire within 14 days. A pause
-   gated by a measured condition (`when`, the migrated headroom stop) may stand, and it is listed
-   on the Monitor. Each applied override is written
-   into the decision's existing receipt.
+   No action adds eligibility, and every override must expire within 14 days. Each applied
+   override is written into the decision's existing receipt. Today's plan-headroom stops are
+   standing guards on measured usage, not toggles. They move unchanged into their own `headroom`
+   section (section 4.2), with today's format and today's evaluator.
 4. **Classify activity with one pure function over fields that already exist.** The inputs are:
    - mode;
    - review typing and review profile;
@@ -73,7 +73,7 @@ implementation splits into PRs.
 | RFC 5681 §3.1, TCP congestion control, updated by RFC 9438 (<https://www.rfc-editor.org/rfc/rfc5681>) | The #2355 rule, halve on pressure and add one after headroom, is additive increase and multiplicative decrease. The design keeps it and configures only its bounds and cadence. |
 | OpenFeature flag evaluation and resolution reasons (<https://openfeature.dev/specification/sections/flag-evaluation>, <https://openfeature.dev/specification/types>) | Detailed evaluation returns the value with evaluation details. On abnormal execution it returns the default with a mandatory error code, and the reason should indicate an error. This design makes a stronger contract of its own: every decision records `ops_config.state` (`active`, `previous`, `unavailable`, `uninitialized`), the snapshot hash and a reason, so no fallback or refusal is invisible. Unlike OpenFeature, it never substitutes a default after installation (section 4.4). |
 | Envoy runtime (<https://www.envoyproxy.io/docs/envoy/latest/configuration/operations/runtime>) | "The runtime directory should be immutable and symlink changes should be used to orchestrate updates." Envoy reloads when the symlink root changes, so values change while it runs. Here, `apply` writes an immutable, content-addressed snapshot and swaps the `active` pointer atomically. |
-| Feature toggles, "Ops toggles" and "Managing the carrying cost" (<https://martinfowler.com/articles/feature-toggles.html>) | Operational toggles control system behaviour, and long-lived toggles carry a cost, so limit the inventory and give toggles expiry dates. Here, every unconditional override has a mandatory `until` no more than 14 days ahead, and expired entries are inert. Only a pause gated by a measured condition may stand, and the Monitor lists it. |
+| Feature toggles, "Ops toggles" and "Managing the carrying cost" (<https://martinfowler.com/articles/feature-toggles.html>) | Operational toggles control system behaviour, and long-lived toggles carry a cost, so limit the inventory and give toggles expiry dates. Here, every override has a mandatory `until` no more than 14 days ahead, and expired entries are inert. Plan-headroom stops are standing guards on measured usage, not toggles, so they keep their own section with no expiry, as today. |
 | Google SRE Workbook, ch. 14 "Configuration Design and Best Practices" (<https://sre.google/workbook/configuration-design/>) | Validate configuration semantically "to the maximum extent possible" before it applies. Here, `apply` runs the full schema, range and cross-field validation before install, with typed refusals. |
 | Kubernetes auditing (<https://kubernetes.io/docs/tasks/debug/debug-cluster/audit/>) | Audit is a chronological record of who did what and when. Here, each `apply` appends actor, time, reason, previous and new hash, and changed keys. |
 | FinOps Foundation, Allocation capability (<https://www.finops.org/framework/capabilities/allocation/>) | Allocate by consistent metadata, keep a shared-cost strategy, and "surface the percentage of cost that cannot be categorized". Here, the activity label is the allocation tag and is derived, never typed by hand. The `unknown` activity and the unattributed pool residual are always shown with their share. |
@@ -170,8 +170,8 @@ implementation splits into PRs.
     "write_workers": {"scaled": {"floor": 4, "ceiling": 13, "cadence_s": 300}},
     "max_live_orchestrators": 2,
     "max_children_per_turn": 4,
-    "max_live_per_meter": 8,
-    "max_live_per_meter_unknown": 2,
+    "max_live_write_workers_per_meter": 8,
+    "max_live_write_workers_per_meter_unknown": 2,
     "min_meter_launch_interval_s": 30,
     "min_mem_available_gib": 8.5,
     "max_load_per_cpu": 1.0,
@@ -184,6 +184,9 @@ implementation splits into PRs.
                   "conserve": false}
     }
   },
+  "headroom": [
+    {"lane": "claude", "pattern": "claude-*", "max_weekly_used_pct": 87}
+  ],
   "overrides": [
     {"id": "neon-review-pause", "action": "pause",
      "target": {"model": "gemini-4-neon*"}, "activities": ["code_review"],
@@ -193,8 +196,11 @@ implementation splits into PRs.
 }
 ```
 
-- **`admission`** has one key per threshold that `load_thresholds` reads today, named after
-  today's environment names in snake case.
+- **`admission`** maps every name in `_THRESHOLD_ENV_NAMES` (`dispatch_admission.py:297-321`, 23
+  names today) to one key: the name without its `DISPATCH_` prefix, in snake case. Two groups are
+  nested. The three disk percentages are `disk.{alert_pct, reap_pct, refuse_pct}`. The write cap
+  and the three scaler settings are `write_workers`. The example shows a subset. PR 1a's schema
+  lists every key, and its proposed tests check the mapping against `_THRESHOLD_ENV_NAMES`.
   - `write_workers` takes exactly one of two forms: `{"fixed": n}` or
     `{"scaled": {floor, ceiling, cadence_s}}`. This makes #2357's rule that "the scaler is off when
     a fixed cap is set" structural: both forms at once cannot be written.
@@ -205,6 +211,19 @@ implementation splits into PRs.
   `pool_pace.yaml`. The provider facts stay packaged: `reset_model`, `window_hours` and `route`.
   **`pacing.plans`** replaces the drain-plan file entry for entry, with today's fields and rules
   (`subscriptions._parse_drain_plan`).
+- **`headroom`** replaces the `headroom` list of `model-pause.json` entry for entry, in today's
+  format `{lane, pattern, max_weekly_used_pct}`. Today's evaluator stays as it is
+  (`model_pause.policy_for_seat` and `headroom_stop`, `model_pause.py:665-720`); only the source
+  of the entries changes. It therefore keeps every rule it applies today:
+  - the lane binds an entry to the seat and account that lane funds (`claude` to the account the
+    Claude seat runs as, `codex:a` and `codex:b` to that Codex account);
+  - entries on non-Claude lanes do not apply to reviews;
+  - a Claude seat on an API-key account skips the `claude` lane;
+  - structural checks (`check_headroom=False`) skip headroom and keep pauses;
+  - the built-in AGY Claude-window stop stays in code;
+  - unknown or stale usage refuses.
+
+  Headroom entries have no expiry, as today. The Monitor lists them next to the overrides.
 - **`overrides`** are described in section 6.
 - **Pool ids** are `subscriptions.POOL_IDS` values: `claude:a`, `claude:b`, `codex:a`, `codex:b`,
   `agy:gemini`, `agy:claude_gpt` and `grok`.
@@ -261,13 +280,18 @@ the live snapshot with the new code, and an invalid result stops the install.
   - `activities` is a non-empty subset of the vocabulary in section 8.1, or the field is absent,
     which means all activities;
   - `until` is an explicit-UTC ISO time (snapshot check). It is later than now and at most 14
-    days ahead (apply-time check only). It may be `null` only on a `pause` with `when` (a
-    standing conditional stop, section 4.6);
-  - `when` is optional and only on `pause`: `{"pool": <POOL_IDS value>, "used_pct_at_least": 0..100}`
-    (the migrated headroom stop, section 4.6). The pool's resolution is checked at apply time;
+    days ahead (apply-time check only);
   - `reason` and `decided_by` are non-empty, and `decided_by` is an issue or decision reference.
+- Headroom:
+  - each entry has exactly `lane`, `pattern` and `max_weekly_used_pct`, and the percentage is a
+    number in `0..100` (snapshot check);
+  - `pattern` matches at least one catalog model, and `lane` is `claude` or a lane key that the
+    Monitor routing-budget view serves (apply-time check only);
+  - today a malformed entry is skipped silently (`model_pause.py:711-713`). Here it refuses the
+    apply.
 - Cross-field warning, not a refusal: the `apply` output names every review ladder risk and
-  every catalog role a pause leaves with no unpaused route. The resolver and admission then fail
+  every catalog role a pause leaves with no unpaused route. It uses the PR 1a evaluators
+  (section 10). The resolver and admission then fail
   closed with the override id, which is the intended effect of an emergency pause.
 
 ### 4.4 Reading at decision time, fallback and alerting
@@ -334,7 +358,7 @@ receipts carry only the override `id`, the hash and a public-safe code. This fol
 | Admission env file and `DISPATCH_*` threshold variables in the process environment | Replaced by `admission`. `load_thresholds` stops reading the environment and the env file for these names. Tests pass `Thresholds` directly or point `LU_OPS_CONFIG_DIR` at a temporary directory initialized from the seed. Any deployment tooling that still writes these names is retired at cutover (section 10). |
 | #2357 scaler env variables | Replaced by `admission.write_workers.scaled`. |
 | `model-pause.json` `pauses` | Replaced by `overrides` with `action: pause`. |
-| `model-pause.json` `headroom` | Replaced by `overrides` with `action: pause` and `when: {"pool": <id>, "used_pct_at_least": n}`. An entry with no expiry keeps `until: null` (D5). The existing rule that unknown or stale usage refuses carries over unchanged. |
+| `model-pause.json` `headroom` | Replaced by `headroom`, entry for entry, with today's format and evaluator (section 4.2). The rule that unknown or stale usage refuses carries over unchanged. |
 | `CTO_CODEX_DRAIN_FILE` | Replaced by `pacing.plans`. |
 | `pool_pace.yaml` `deplete_within_hours` | Moves to `pacing.pools`; the provider facts stay packaged. |
 | `model-roles.json` (bans and trials) | **Stays.** It is role policy with decision references and review dates under designated approval, not an operating toggle. Folding it in would let an operating edit change policy. |
@@ -521,7 +545,9 @@ task-record fields:
    `choose_account` (`:814`) and `headroom.check_plan` (`:973`) have run. PR 3 therefore builds
    the classifier input once, before the first scoped check: the record fields plus the
    `orchestrator` payload and the normalized role. It passes that one input to every scoped
-   check. PR 2's tests classify a turn that also carries a research family (for example
+   check. The input also needs the repository and the owned paths, so PR 3 moves
+   `git.resolve_repo` (`:830`) and `scope.with_generated_outputs` (`:834`) ahead of
+   `choose_account`. PR 2's tests classify a turn that also carries a research family (for example
    `code`) at admission and at settlement, and both must give `coordination`. The other
    pre-record pause reader is `target_admission.resolve_and_admit` (`:212`), on the bridge and
    Fleet Comms request path. It calls `_refuse_paused` (`:574`) and builds the input from its own
@@ -650,7 +676,9 @@ measured share in its body. That figure is the baseline for the card's denominat
   enumeration (`_settled_records`, `model_stats_rows.py:2009`) keeps one record per `task_id`
   and suppresses a superseded record with the same id. PR 2 makes it enumerate every settled
   record, including superseded ones, by (`task_id`, `run_nonce`), so that a relaunched task's
-  first attempt gets its row even if its first summary write failed. Refresh rewrites a row whose
+  first attempt gets its row even if its first summary write failed. `read_rows` keeps the
+  last line per `task_id` (`:1983`), so backfill appends one task id's rows in attempt order:
+  superseded records first and the hot record last, by `source_mtime_ns`. Refresh rewrites a row whose
   `activity_rules_version` differs from the module's when its source record still exists.
   A retained row whose record has been pruned keeps its stored fields and is marked
   `activity_source: stored`. If it has no stored activity, it is reported as
@@ -689,8 +717,8 @@ For each pool and day:
 - `unknown_activity_share`;
 - the top 5 unmapped families.
 
-For each active override: its id, its expiry (`standing` for a conditional pause with
-`until: null`) and how many decisions it changed.
+For each active override: its id, expiry and how many decisions it changed. For each headroom
+entry: its lane, pattern and cap.
 
 ### 9.3 No priced allocation in version 1
 
@@ -717,8 +745,8 @@ with held-out days.
 - **Monitor:** `GET /api/fleet/model-stats?view=activity&days=N`, through the existing route and
   its cache contract (`route_contracts.py`), and an "Activity" panel on the existing page
   `lu_machinery/api/dashboards/model-stats.html`. The routing page gets one status line:
-  `ops_config` state, hash and active overrides with their expiries (standing conditional pauses
-  marked `standing`), served from
+  `ops_config` state, hash, active overrides with their expiries, and the headroom entries,
+  served from
   `/api/state/routing-budget` under a new top-level `ops_config` key.
 
 ## 10. Implementation PRs
@@ -730,12 +758,26 @@ source it replaces in the same change.
 
 | # | PR | Owned paths | Risk | Depends on |
 | --- | --- | --- | --- | --- |
-| 1a | Operating config store and CLI, inert: no reader uses it yet | `lu_machinery/ops_config/` (new: `__init__.py`, `__main__.py`, `schema.py`, `store.py`, `cli.py`, `legacy.py`, `seed.v1.json`); `lu_machinery/state_paths.py`; `lu_machinery/telemetry/emit.py` (`ops_config.fallback` event type); `docs/runbooks/operating-config.md` (new); `MANIFEST.in`; `lu_machinery/agent_deploy/release.v1.json`; `tests/ops_config/` (new); `tests/telemetry/` emit tests | high | none |
+| 1a | Operating config store, CLI and pure evaluators, inert: no reader uses them yet | `lu_machinery/ops_config/` (new: `__init__.py`, `__main__.py`, `schema.py`, `store.py`, `cli.py`, `legacy.py`, `evaluate.py`, `seed.v1.json`); `lu_machinery/state_paths.py`; `lu_machinery/telemetry/emit.py` (`ops_config.fallback` event type); `docs/runbooks/operating-config.md` (new); `MANIFEST.in`; `lu_machinery/agent_deploy/release.v1.json`; `tests/ops_config/` (new); `tests/telemetry/` emit tests | high | none |
 | 1b | Admission limits and scaler bounds read from the config; env channel deleted (AC-02) | `lu_machinery/orchestration/dispatch_admission.py`; `lu_machinery/dispatcher/host_admission.py`; `lu_machinery/config.py` (defaults comment); `docs/runbooks/admission-psi-shadow.md`; `docs/runbooks/operating-config.md`; the existing admission tests under `tests/dispatcher/` | critical | 1a installed |
 | 2 | Activity classifier, attempt-keyed model-stats fields and backfill | `lu_machinery/telemetry/activity.py` (new); `lu_machinery/api/model_stats_rows.py`; `lu_machinery/config/model_catalog.yaml` (`lesson_content_paths` row for the monorepo); `MANIFEST.in`; `lu_machinery/agent_deploy/release.v1.json`; `tests/telemetry/` and `tests/api/` model-stats tests | medium | none |
-| 3 | Routing overrides in resolver, dispatch and account choice; model-pause file reader retired (AC-03) | `lu_machinery/ops_config/overrides.py` (new); `lu_machinery/review/reviewer_resolver.py`; `lu_machinery/agent_runtime/model_pause.py`; `lu_machinery/dispatcher/headroom.py`; `lu_machinery/agent_runtime/target_admission.py`; `lu_machinery/dispatcher/pool_pace.py`; `lu_machinery/dispatcher/cli.py`; `lu_machinery/telemetry/emit.py` (`ops_config.override_applied` event type); `docs/runbooks/operating-config.md`; `MANIFEST.in`; `lu_machinery/agent_deploy/release.v1.json`; `tests/review/`, `tests/agent_runtime/`, `tests/dispatcher/` and `tests/telemetry/` tests of those modules | critical | 1a, 2 |
+| 3 | Routing overrides in resolver, dispatch and account choice; model-pause file reader retired (AC-03) | `lu_machinery/review/reviewer_resolver.py`; `lu_machinery/agent_runtime/model_pause.py`; `lu_machinery/dispatcher/headroom.py`; `lu_machinery/agent_runtime/target_admission.py`; `lu_machinery/dispatcher/pool_pace.py`; `lu_machinery/dispatcher/cli.py`; `lu_machinery/telemetry/emit.py` (`ops_config.override_applied` event type); `docs/runbooks/operating-config.md`; `MANIFEST.in`; `lu_machinery/agent_deploy/release.v1.json`; `tests/review/`, `tests/agent_runtime/`, `tests/dispatcher/` and `tests/telemetry/` tests of those modules | critical | 1a, 2 |
 | 4 | Pacing inputs: plans and targets read from the config; drain-file reader retired | `lu_machinery/api/subscriptions.py`; `lu_machinery/config/pool_pace.yaml`; `lu_machinery/api/state_router.py` (`ops_config` status key); `docs/runbooks/operating-config.md`; `tests/api/` subscriptions and routing-budget tests | high | 1a |
 | 5 | Usage report, daily section and Monitor panel (AC-04) | `lu_machinery/telemetry/process_report.py`; `lu_machinery/api/model_stats_router.py`; `lu_machinery/api/route_contracts.py`; `lu_machinery/api/dashboards/model-stats.html`; `lu_machinery/fleet/quota_history.py` (pool-id table); `docs/runbooks/model-stats.md`; `tests/telemetry/` and `tests/api/` tests of those modules | medium | 2, 3 |
+
+**The evaluators ship in PR 1a.** `ops_config/evaluate.py` holds the pure functions that turn a
+snapshot into decisions:
+
+- `thresholds_from`, which gives the `Thresholds` that admission uses;
+- override evaluation for an explicit activity label;
+- the headroom policy in today's `model-pause.json` shape, for `policy_for_seat`;
+- the pacing plans and targets.
+
+PR 1a ships them inert. At cutover step 3, the installed release therefore holds both the legacy
+readers and the exact evaluators that PRs 1b, 3 and 4 wire in. Those PRs wire the call sites and
+delete the legacy readers, and they leave `evaluate.py` unchanged. A needed change to it ships in
+its own release, installed before the cutover, so that the comparison runs against the code that
+will decide.
 
 **Release and cutover order.** This order keeps every decision governed either by the legacy
 sources or by a verified snapshot that holds the same values. There is never a gap.
@@ -745,25 +787,34 @@ sources or by a verified snapshot that holds the same values. There is never a g
    section. If they ship in separate releases, repeat steps 3 to 5 for each, for the sections
    it switches.
 3. Before installing that release, seed the config from the live legacy sources:
-   1. Run `import-legacy --out <copy>`. Besides the copy, it writes a conflict report, and it
-      exits non-zero while any conflict lacks a disposition. Conflicts are the legacy states
-      the new schema cannot reproduce exactly:
+   1. Run `import-legacy --out <copy>`. It reads the drain file that `--drain-file` names.
+      Without the flag, it reads `CTO_CODEX_DRAIN_FILE` from the Monitor service's process
+      environment, because the Monitor reads that file today
+      (`docs/runbooks/claude-account-routing.md:34`). With neither, it reports that no drain
+      file was found. Besides the copy, it writes a conflict report, and it exits non-zero
+      while any conflict lacks a disposition. Headroom entries copy one for one and are never
+      conflicts. Pauses that are already inert today (expired, or with a missing or invalid
+      `until`) are listed and not copied. Conflicts are the legacy states the new schema cannot
+      reproduce exactly:
       - a `DISPATCH_*` value in a running seat's environment that differs from the env file.
         The seats' environments are read from their processes on this host, the same user's
         `/proc/<pid>/environ`. A single host cap must replace per-seat values, so the CTO
         chooses one with `--resolve <name>=<value>`;
-      - a model pause or headroom entry with no expiry, or one further away than 14 days. A
-        `headroom` entry becomes a `pause` with `when`, and conditional entries are allowed
-        `until: null` (they are standing rules, gated by a measured condition and listed on the
-        Monitor). An unconditional pause needs `--resolve` with an expiry, or it is dropped
-        explicitly;
+      - a model pause whose `until` is more than 14 days ahead. It needs `--resolve` with an
+        earlier expiry, or it is dropped explicitly;
+      - a model pause with no decision reference, which `decided_by` requires. The CTO supplies
+        one with `--resolve`. Each copied pause gets an `id` derived from its pattern, and no
+        `activities` field, so it covers every activity, as today;
       - a drain plan the new validation refuses.
    2. Compare effective values before activation. `import-legacy --compare <copy>` evaluates
       each switched reader both ways on the same inputs:
-      - `load_thresholds()` from the legacy sources against the thresholds from the copy;
-      - `refusal_reason` from the legacy pause file against the override evaluation from the
-        copy, for every catalog model and activity;
-      - `read_drain_plans()` against `pacing.plans`.
+      - `load_thresholds()` from the legacy sources against `thresholds_from` on the copy;
+      - `refusal_reason` from the legacy pause file against the override and headroom
+        evaluation of the copy, for every catalog model and activity, on each seat, account
+        kind, review flag and structural flag that `policy_for_seat` distinguishes;
+      - `read_drain_plans()` against the copy's `pacing.plans`;
+      - each pool's target from the packaged `pool_pace.yaml` (`read_pace_config`,
+        `subscriptions.py:893`) against the copy's `pacing.pools`.
 
       It prints every difference, and only differences that carry a recorded disposition pass.
    3. Run `init --file <copy> --reason "<cutover reference>"` (or `apply --file <copy>
@@ -786,7 +837,7 @@ behaviour are updated in the same PR.
 - **PR 1a**
   - Validation refuses each invalid class with its typed code: unknown key, duplicate key, both
     `write_workers` forms, out-of-range values, wrong type, oversize, symlinked or mismatched
-    snapshot, group-writable file, `until: null` without `when`. Defect class: invalid config
+    snapshot, group-writable file, malformed headroom entry. Defect class: invalid config
     accepted.
   - A torn or hash-mismatched last audit row is skipped by every reader and truncated by the next
     writer. Defect class: an uncommitted change treated as committed.
@@ -805,7 +856,9 @@ behaviour are updated in the same PR.
   - `python -m lu_machinery.ops_config show` runs from the installed wheel. Defect class: a
     missing entry point.
   - An `ops_config.fallback` event is emitted and read back with public-only fields.
-  - `import-legacy` reproduces today's values from fixture legacy files.
+  - `import-legacy` reproduces today's values from fixture legacy files, and
+    `import-legacy --compare` reports no difference on them and reports each seeded
+    difference. Defect class: migration drift.
 - **PR 1b**
   - A changed snapshot changes the next `evaluate()` in the same process with no restart.
     Defect class: stale cache.
@@ -850,7 +903,9 @@ behaviour are updated in the same PR.
   - An expired override is inert.
   - The trace, the refusal codes and an emitted `ops_config.override_applied` event carry the
     override id.
-  - A migrated headroom entry with unknown usage still refuses.
+  - Headroom entries from the config give the same refusals as the same entries in today's
+    file, for each seat, account kind, review flag and structural check. Unknown usage still
+    refuses. Defect class: migration drift.
   - Proof: `closeout_cli resolve-reviewer` with the #2356 override returns the next seat, and
     without it returns Neon (a receipt pair).
 - **PR 4**
@@ -884,7 +939,6 @@ behaviour are updated in the same PR.
 | D2 | Drop process-environment precedence for admission thresholds (a reversal of today's documented precedence). | Drop it. It is the root cause of the per-seat cap drift. |
 | D3 | When an installed host has no verified snapshot: refuse new dispatch and review decisions (this design), or run on packaged defaults? | Refuse, with a typed reason. Defaults would silently drop installed pauses and lowered caps (charter rule 7). Running workers continue, and the repair (`rollback`, `apply`, `recover`) needs no dispatch. |
 | D4 | Fold `model-pause.json` and the drain file into the config, deleting both readers. | Fold. Two fewer sources, and it fixes the model-pause fail-open. |
-| D5 | Let a pause gated by a measured condition (`when`, the migrated headroom stop) stand with `until: null`, where AC-03 says overrides carry an expiry. | Allow it. A headroom stop is a guard on measured usage, not a toggle; a forced expiry would let a guard lapse with nobody deciding it. Every unconditional override still expires within 14 days, and the Monitor lists standing pauses. |
 
 New process or policy among these needs approval under rules core P6; claude-cto routes it.
 
@@ -898,4 +952,4 @@ New process or policy among these needs approval under rules core P6; claude-cto
 | 4. Runs on a clean machine | A fresh host runs `init` with the packaged seed, and the clean-machine drill does the same. Before that, readers refuse with a typed reason that names the command. The package declares no new dependency (JSON plus `json_depth`). |
 | 5. A failing test is blocking evidence | No sleeps or retries. Readers are synchronous. |
 | 6. Delete before adding | Five sources and #2357's env channel collapse into one file, and each PR deletes its predecessor reader. |
-| 7. Fail closed and say why | `apply` refuses with typed codes. A fallback uses only a verified, committed snapshot, and is stated in the receipt and on the Monitor. With no verified snapshot, decisions refuse instead of using packaged values. Unknown or stale usage still refuses under a migrated headroom pause. No override can widen eligibility. |
+| 7. Fail closed and say why | `apply` refuses with typed codes. A fallback uses only a verified, committed snapshot, and is stated in the receipt and on the Monitor. With no verified snapshot, decisions refuse instead of using packaged values. Unknown or stale usage still refuses under a headroom entry. No override can widen eligibility. |
