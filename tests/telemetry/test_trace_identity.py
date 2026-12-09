@@ -14,9 +14,10 @@ from types import SimpleNamespace
 
 import pytest
 
+from lu_machinery import host_context
 from lu_machinery.dispatcher import admission, environment, review_attempt, store, worker
 from lu_machinery.dispatcher.types import StartRefusal
-from lu_machinery.orchestration import merge_queue_keeper
+from lu_machinery.orchestration import merge_closeout, merge_queue_keeper
 from lu_machinery.orchestration.fleet_repos import FleetRepo
 from lu_machinery.telemetry import emit
 
@@ -35,12 +36,24 @@ def batch_state(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     state = tmp_path / "state"
     tasks = state / "batch_state" / "tasks"
     tasks.mkdir(parents=True)
+    state.chmod(0o700)
     monkeypatch.setenv("LU_STATE_ROOT", str(state))
     monkeypatch.setenv("LU_TASKS_DIR", str(tasks))
     monkeypatch.setattr(emit, "load_fleet_repos", lambda: REPOS)
     monkeypatch.setattr(emit, "_utcnow", lambda: NOW)
     monkeypatch.setattr(emit, "disk_space", lambda _p: emit.DiskSpace(available=50 * 2**30, total=100 * 2**30))
     return tasks.parent
+
+
+@pytest.fixture
+def service_binding(batch_state: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    binding = tmp_path / "host.json"
+    binding.write_text(json.dumps({
+        "schema": "machinery.sandbox-state.v1", "state_root": str(batch_state.parent), "host_id": "host-beta",
+    }), encoding="utf-8")
+    for name, path in host_context._state_assertions(batch_state.parent).items():
+        monkeypatch.setenv(name, str(path))
+    monkeypatch.setenv(host_context.CONTEXT_ENV, str(binding))
 
 
 def _events(batch_state: Path, scope: str = "public") -> list[dict]:
@@ -202,7 +215,7 @@ def test_rebase_does_not_attach_old_ci_to_the_new_head() -> None:
     assert (stale_owner["ownership"], stale_owner.get("trace_id")) == ("unknown", None)
 
 
-def test_rerun_attempt_two_joins_only_its_own_attempt_jobs(batch_state: Path) -> None:
+def test_rerun_attempt_two_joins_only_its_own_attempt_jobs(batch_state: Path, service_binding: None) -> None:
     """Defect class: a rerun (run_attempt 2) is judged by run-level jobs instead of that attempt's own jobs."""
     rerun = _run(run_attempt=2, conclusion="failure")
     stale = _ci(runs=[rerun], jobs=_jobs(attempt=1), jobs_attempt=1)
@@ -236,6 +249,7 @@ def test_rerun_attempt_two_joins_only_its_own_attempt_jobs(batch_state: Path) ->
     (event,) = _events(batch_state)
     assert (event["event_type"], event["run_attempt"], event["ci_binding"], event["conclusion"],
             event["failed_jobs"]) == ("merge_group.result", 2, "exact", "failure", 1)
+    assert event["host_id"] == "host-beta"
 
 
 def test_multi_pr_merge_group_records_pr_head_receipt_and_span_links() -> None:
@@ -384,7 +398,7 @@ class _PrCiGitHub:
         return "feat: a change\n\nX-Agent: claude/owner-task\n"
 
 
-def test_pr_ci_gate_attempt_emits_exactly_one_ci_result(batch_state: Path) -> None:
+def test_pr_ci_gate_attempt_emits_exactly_one_ci_result(batch_state: Path, service_binding: None) -> None:
     """Defect class: a PR head's CI Gate outcome is missing from telemetry, or one observed attempt is written
     more than once (every keeper pass re-observes it)."""
     store._write(store.record_path("owner-task"), {"task_id": "owner-task", "repo": "pub", **TRACE, "pr": 7,
@@ -403,6 +417,7 @@ def test_pr_ci_gate_attempt_emits_exactly_one_ci_result(batch_state: Path) -> No
             event["run_attempt"]) == ("ci.result", "pub", 7, HEAD, 9001, 1)
     assert (event["ci_binding"], event["conclusion"], event["tested_sha"], event["failed_jobs"]) == (
         "exact", "success", MERGE, 0)
+    assert event["host_id"] == "host-beta"
     assert (event["ownership"], event["trace_id"], event["span_id"]) == ("single", TRACE["trace_id"],
                                                                          TRACE["span_id"])
     # Two writers that both missed the cache still write one line: the log re-checks under its lock.
@@ -425,3 +440,18 @@ def test_pr_ci_gate_attempt_emits_exactly_one_ci_result(batch_state: Path) -> No
     # PR 8 shares the head, so its check list shows PR 7's run: never credited to PR 8.
     assert merge_queue_keeper._emit_ci_result(gh, 8, HEAD, [_gate(check_id=3)], seen) == "skipped"
     assert [(item["pr"], item["run_attempt"]) for item in _events(batch_state)] == [(7, 1), (7, 2)]
+
+
+def test_merge_closeout_landing_names_its_server(
+    batch_state: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, service_binding: None,
+) -> None:
+    """A landing event can lose the emitter's identity even when the binding is readable."""
+    pr = merge_closeout.PullRequestInfo(7, "MERGED", "fixture", HEAD, "example-org/pub")
+    pull = {"number": 7, "merged_at": NOW.isoformat(), "head": {"sha": HEAD}}
+    monkeypatch.setattr(merge_closeout, "_gh_json", lambda _root, path, **_kw: (
+        pull if path == "repos/example-org/pub/pulls/7" else []))
+    monkeypatch.setattr(merge_closeout, "_ci_attempts", lambda *_args: [])
+
+    assert merge_closeout.emit_landing(tmp_path, pr, batch_state=batch_state) == "written"
+    (event,) = _events(batch_state)
+    assert (event["event_type"], event["host_id"]) == ("pr.landed", "host-beta")

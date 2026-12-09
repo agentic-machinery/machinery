@@ -1,10 +1,11 @@
 """Load and validate the single machinery.host.v1 host binding.
 
 The default file is root-owned. LU_HOST_CONTEXT can select a trusted scratch
-file for tests and canaries, or a state-only projection from the sandbox launcher.
-The state role validates only the state directory and requires no Git or private
-mounts. The wheel digest records the intended artifact for the installer. The
-startup probe checks the installed distribution version and its import.
+file for tests and canaries, or a state projection from the sandbox launcher.
+The projection contains the state directory and an optional opaque host ID.
+The state role requires no Git or private mounts. The wheel digest records the
+intended artifact for the installer. The startup probe checks the installed
+distribution version and its import.
 """
 
 from __future__ import annotations
@@ -27,6 +28,7 @@ from types import MappingProxyType
 from typing import Any
 from urllib.parse import urlsplit
 
+from lu_machinery.api.occupancy_sanitize import opaque_host_id
 from lu_machinery.common import json_depth
 from lu_machinery.state_paths import batch_state_dir
 
@@ -95,12 +97,14 @@ class HostContext:
     selector_file: Path
     monitor_url: str
     host: str | None = None
+    host_id: str | None = None
 
 
 @dataclass(frozen=True)
 class SandboxStateContext:
     state_root: Path
     path: Path
+    host_id: str | None = None
 
 
 def _text(value: Any, field: str) -> str:
@@ -171,6 +175,15 @@ def _monitor_url(value: Any) -> str:
     return url
 
 
+def _optional_host_id(row: Mapping[str, Any]) -> str | None:
+    if "host_id" not in row:
+        return None
+    value = row["host_id"]
+    if not isinstance(value, str) or value in {"local", "unknown"} or not opaque_host_id(value):
+        raise HostContextError("invalid_schema", "host_id must be an opaque server ID")
+    return value
+
+
 def _read(source: Path, *, override: bool) -> Any:
     try:
         with os.fdopen(os.open(source, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb") as stream:
@@ -198,11 +211,40 @@ def _read(source: Path, *, override: bool) -> Any:
         raise HostContextError("invalid_schema", "host context must contain valid UTF-8 JSON") from None
 
 
+def _binding_source(env: Mapping[str, str]) -> tuple[Path, bool]:
+    if CONTEXT_ENV in env:
+        return _path(env[CONTEXT_ENV], CONTEXT_ENV), True
+    return DEFAULT_PATH, False
+
+
+def _sandbox_state_row(raw: Any, *, override: bool) -> dict[str, Any]:
+    if not override:
+        raise HostContextError("invalid_role", "a sandbox context requires an explicit state role binding")
+    return _object(raw, "sandbox state context", "schema state_root", optional="host_id")
+
+
+def load_host_id() -> str | None:
+    """Read the emitter identity without consulting state paths or legacy assertions."""
+    source, override = _binding_source(os.environ)
+    try:
+        raw = _read(source, override=override)
+    except HostContextError as exc:
+        if exc.code == "missing_context" and not override:
+            return None
+        raise
+    if isinstance(raw, dict):
+        if raw.get("schema") == SCHEMA:
+            return _optional_host_id(raw)
+        if raw.get("schema") == _SANDBOX_STATE_SCHEMA:
+            return _optional_host_id(_sandbox_state_row(raw, override=override))
+    raise HostContextError("invalid_schema", "unrecognized host context schema")
+
+
 def _parse(raw: Any) -> HostContext:
     data = _object(
         raw, "context",
         "schema state_root runtime repos products default_product private_tools cto selector_file monitor_url",
-        optional="host",
+        optional="host host_id",
     )
     if data["schema"] != SCHEMA:
         raise HostContextError("invalid_schema", f"schema must be {SCHEMA}")
@@ -240,6 +282,7 @@ def _parse(raw: Any) -> HostContext:
         selector_file=_path(data["selector_file"], "selector_file"),
         monitor_url=_monitor_url(data["monitor_url"]),
         host=_text(data["host"], "host") if "host" in data else None,
+        host_id=_optional_host_id(data),
     )
 
 
@@ -484,21 +527,21 @@ def _validate_binding(
 def load_host_context(
     *, role: str = "all", env: Mapping[str, str] | None = None,
 ) -> HostContext | SandboxStateContext:
-    """Read a fresh binding. A state caller may only use the validated state root."""
+    """Read a fresh binding. A projected binding serves only the state role."""
     if role not in {"all", "state"}:
         raise HostContextError("invalid_role", "role must be all or state")
     env = os.environ if env is None else env
-    override = CONTEXT_ENV in env
-    source = _path(env[CONTEXT_ENV], CONTEXT_ENV) if override else DEFAULT_PATH
+    source, override = _binding_source(env)
     raw = _read(source, override=override)
     if isinstance(raw, dict) and raw.get("schema") == _SANDBOX_STATE_SCHEMA:
-        if not override or role != "state":
+        if role != "state":
             raise HostContextError("invalid_role", "a sandbox context requires an explicit state role binding")
-        row = _object(raw, "sandbox state context", "schema state_root")
+        row = _sandbox_state_row(raw, override=override)
+        host_id = _optional_host_id(row)
         root = _path(row["state_root"], "state_root")
         _check_assertions(_state_assertions(root), env)
         _check_state(root)
-        return SandboxStateContext(root, source)
+        return SandboxStateContext(root, source, host_id)
     context, registry = _load_binding(raw, env)
     _check_state(context.state_root)
     if role == "all":
@@ -528,11 +571,14 @@ def project_sandbox_state(
         if exc.code == "missing_context" and CONTEXT_ENV not in env:
             return None
         raise
+    projected = {"schema": _SANDBOX_STATE_SCHEMA, "state_root": str(context.state_root)}
+    if context.host_id is not None:
+        projected["host_id"] = context.host_id
     with tempfile.NamedTemporaryFile(
         mode="w", encoding="utf-8", dir=directory, prefix=".host-state-", suffix=".json", delete=False,
     ) as binding:
-        json.dump({"schema": _SANDBOX_STATE_SCHEMA, "state_root": str(context.state_root)}, binding)
-    return SandboxStateContext(context.state_root, Path(binding.name))
+        json.dump(projected, binding)
+    return SandboxStateContext(context.state_root, Path(binding.name), context.host_id)
 
 
 def invocation_checkout(directory: Path) -> tuple[Path, Path] | None:
@@ -573,8 +619,7 @@ def load_hook_context(
     bound review attempt (#1814): it may run on the runtime or a registered product interpreter.
     """
     env = os.environ
-    override = CONTEXT_ENV in env
-    source = _path(env[CONTEXT_ENV], CONTEXT_ENV) if override else DEFAULT_PATH
+    source, override = _binding_source(env)
     raw = _read(source, override=override)
     running = Path(sys.executable)
     context, registry = _load_binding(raw, env, running_python=None if launcher else running)
