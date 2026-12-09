@@ -14,7 +14,6 @@ import stat
 import subprocess
 import sys
 import tempfile
-import threading
 import time
 from collections.abc import Callable, Iterator, Mapping
 from concurrent.futures import ThreadPoolExecutor
@@ -3146,8 +3145,7 @@ def _allowance(record: dict, side: str) -> dict:
 def supervise(path: Path, options: dict | None = None, hard_timeout: float | None = None) -> None:
     os.umask(0o077)
     record = json_depth.loads(path.read_text(), max_depth=512)
-    bound_review = bool(record.get("review_attempt"))
-    preload_thread: threading.Thread | None = None
+    load_post_start_code(bool(record.get("review_attempt")))
     if record.get("require_review_verdict") is True:
         # The code this supervisor loaded; settlement records it again (#12399).
         record["dispatcher_code_start"] = _dispatcher_code()
@@ -3295,7 +3293,6 @@ def supervise(path: Path, options: dict | None = None, hard_timeout: float | Non
             from lu_machinery.dispatcher import review_attempt
 
             _collect_allowance()
-            load_post_start_code(bound_review)
             prompt = spec.prompt_file.read_bytes()
             _mark_running(record, runtime_input_sha256=hashlib.sha256(prompt).hexdigest())
             store.replace(record, path, require_existing=True)
@@ -3330,7 +3327,6 @@ def supervise(path: Path, options: dict | None = None, hard_timeout: float | Non
                 return
         if placed_server is not None:
             _collect_allowance()
-            load_post_start_code(bound_review)
             config = placement.PlacementConfiguration.load(record.get("placement_settings_file"))
             placed_run = placement.PlacementRun.create(
                 placement.state_directory(path.parent), task_record=record, task_id=spec.task_id,
@@ -3366,12 +3362,6 @@ def supervise(path: Path, options: dict | None = None, hard_timeout: float | Non
             start_refusal = StartRefusal.SETUP
             return
         record["runtime_input_sha256"] = hashlib.sha256(invocation.stdin or b"").hexdigest()
-        # Overlap post-start module preloading with pre-launch admission/boundary checks, then join strictly
-        # before spawning the provider child so mid-run code changes never reach settlement (#12634).
-        preload_thread = threading.Thread(
-            target=load_post_start_code, args=(bound_review,), name="preload-post-start", daemon=True,
-        )
-        preload_thread.start()
         pending_conversation = None
         pending_correction = None
         correction_launches = 0
@@ -3491,9 +3481,6 @@ def supervise(path: Path, options: dict | None = None, hard_timeout: float | Non
                         if child is None:
                             start_refusal = StartRefusal.BOUNDARY
                         return
-                if preload_thread is not None:
-                    preload_thread.join()
-                    preload_thread = None
                 # A fixed argv list from the provider's builder (and the boundary launcher), no shell.
                 child = subprocess.Popen(  # nosemgrep: python.lang.security.audit.dangerous-subprocess-use-audit
                     invocation.argv,
@@ -3756,8 +3743,6 @@ def supervise(path: Path, options: dict | None = None, hard_timeout: float | Non
         status, error = "crashed", f"supervisor or provider processing failed ({type(exc).__name__})"
     finally:
         _collect_allowance()
-        if preload_thread is not None:
-            preload_thread.join()
         if cancel_requested and placed_run is None:
             # A cancel or scope RuntimeMaxSec stop requested before settlement decides the run.
             if _check_scope_runtime_timeout():
