@@ -1187,7 +1187,12 @@ def _hard_exclusion_reason(candidate: ReviewerCandidate, inputs: ResolverInputs)
 
     paused = refusal_reason(
         candidate_dispatch_model(candidate),
-        policy=policy_for_seat(candidate.route, review=True, check_headroom=not inputs.structural),
+        policy=policy_for_seat(
+            candidate.route,
+            review=True,
+            check_headroom=not inputs.structural,
+            plan_metered=not (candidate.route == "claude" and account.api_key),
+        ),
         used_pct=account_used_pct(account),
     )
     if paused:

@@ -14,6 +14,7 @@ import pytest
 
 from lu_machinery.dispatcher import git, providers, store, worker
 from lu_machinery.dispatcher.types import Invocation, TaskSpec
+from tests.agent_runtime.attempt_boundary_support import _private_json
 from tests.helpers import current_sol
 from tests.helpers.product_tree import configured_roots  # noqa: F401
 
@@ -69,17 +70,24 @@ def test_dispatch_records_claude_account_refusal_before_worktree_or_slot(tmp_pat
     assert {path.name for path in tasks.iterdir()} == {f"{refusal['task_id']}.json", f"{refusal['task_id']}.json.lock"}
 
 
-@pytest.mark.parametrize("mode", ["read-only", "workspace-write"])
-def test_claude_argv_caps_an_api_key_run_and_leaves_a_subscription_run_alone(tmp_path, mode):
-    """An uncapped paid run is the defect: only an API-key label carries ``--max-budget-usd``."""
-    from lu_machinery.agent_runtime.attempt_boundary import CLAUDE_API_KEY_BUDGET_USD
+@pytest.fixture
+def api_key_budget_binding(tmp_path, monkeypatch):
+    binding = tmp_path / "claude_accounts.json"
+    entries = {label: {"config_dir": str(tmp_path / label)} for label in ("kk", "szb")}
+    _private_json(binding, {"schema_version": 1, "accounts": entries})
+    monkeypatch.setenv("LU_CLAUDE_ACCOUNTS_FILE", str(binding))
+    return binding
 
+
+@pytest.mark.parametrize("mode", ["read-only", "workspace-write"])
+def test_claude_argv_caps_an_api_key_run_and_leaves_a_subscription_run_alone(tmp_path, mode, api_key_budget_binding):
+    """An uncapped paid run is the defect: only an API-key label carries ``--max-budget-usd``."""
     spec = TaskSpec("cap", "claude", "m", None, mode, tmp_path, tmp_path / "p", tmp_path / "f")
     spec.prompt_file.write_bytes(b"prompt")
     build = providers.load("claude").build
-    for label, amount in CLAUDE_API_KEY_BUDGET_USD.items():
+    for label in ("kk", "szb"):
         invocation = build(dataclasses.replace(spec, claude_account=label), {})
-        assert invocation.argv[invocation.argv.index("--max-budget-usd") + 1] == f"{amount:.2f}"
+        assert invocation.argv[invocation.argv.index("--max-budget-usd") + 1] == "20.00"
         assert invocation.env.get("CLAUDE_CODE_PROMPT_CACHE_TTL") == ("1h" if mode == "workspace-write" else None)
     lowered = dataclasses.replace(spec, claude_account="kk", options={"max_budget_usd": "2.5"})
     assert build(lowered, {}).argv[build(lowered, {}).argv.index("--max-budget-usd") + 1] == "2.50"
@@ -87,6 +95,32 @@ def test_claude_argv_caps_an_api_key_run_and_leaves_a_subscription_run_alone(tmp
         invocation = build(dataclasses.replace(spec, claude_account=label), {})
         assert "--max-budget-usd" not in invocation.argv
         assert "CLAUDE_CODE_PROMPT_CACHE_TTL" not in invocation.env
+
+
+def test_api_key_budget_uses_only_its_label_limit_and_refuses_an_invalid_cap(tmp_path, api_key_budget_binding):
+    """The hardcoded cap refused valid requests above the default, regardless of account policy."""
+    from lu_machinery.dispatcher import admission
+
+    binding = api_key_budget_binding
+    contents = json.loads(binding.read_text())
+    contents["accounts"]["kk"]["max_budget_usd"] = 37.25
+    _private_json(binding, contents)
+    assert admission.claude_budget("kk", "30") == 30
+    assert admission.claude_budget("kk", None) == 37.25
+    assert admission.claude_budget("szb", None) == 20
+    with pytest.raises(ValueError, match="claude_account_budget_cap_invalid"):
+        admission.claude_budget("kk", "37.26")
+    spec = TaskSpec("cap", "claude", "m", None, "read-only", tmp_path, tmp_path / "p", tmp_path / "f",
+                    claude_account="kk")
+    spec.prompt_file.write_bytes(b"prompt")
+    argv = providers.load("claude").build(spec, {}).argv
+    assert argv[argv.index("--max-budget-usd") + 1] == "37.25"
+
+    for invalid_cap in (None, True, 0, -1, "37.25", 0.001, float("nan"), float("inf")):
+        contents["accounts"]["kk"]["max_budget_usd"] = invalid_cap
+        _private_json(binding, contents)
+        with pytest.raises(ValueError, match="claude_account_budget_cap_unresolved"):
+            admission.claude_budget("kk", "1")
 
 
 def _plan_headroom_policy(tmp_path, monkeypatch, used, **extra):
@@ -100,7 +134,7 @@ def _plan_headroom_policy(tmp_path, monkeypatch, used, **extra):
     return headroom
 
 
-def test_check_plan_judges_an_api_key_account_by_its_spend_cap(tmp_path, monkeypatch):
+def test_check_plan_judges_an_api_key_account_by_its_spend_cap(tmp_path, monkeypatch, api_key_budget_binding):
     """Defect (#12356): an API-key account has no plan meter, so the plan cap refused it as unknown usage."""
     headroom = _plan_headroom_policy(tmp_path, monkeypatch, None)
     record = {"claude_account": "kk", "mode": "read-only"}
@@ -136,7 +170,7 @@ def test_check_plan_keeps_subscription_plan_headroom(tmp_path, monkeypatch, used
         ("haiku", "workspace-write", {"advisor": "opus"}, True),
     ],
 )
-def test_claude_advisor_is_attached_only_to_the_approved_runs(tmp_path, model, mode, options, advised):
+def test_claude_advisor_is_attached_only_to_the_approved_runs(tmp_path, model, mode, options, advised, api_key_budget_binding):
     """Advisor spend outside the approved scope is the defect: only the approved runs carry ``--advisor opus``."""
     spec = TaskSpec("adv", "claude", model, None, mode, tmp_path, tmp_path / "p", tmp_path / "f", options=options)
     spec.prompt_file.write_bytes(b"prompt")
