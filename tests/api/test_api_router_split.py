@@ -160,13 +160,15 @@ class TestStaticServing:
 
         repo = tmp_path / "repo"
         repo.mkdir()
-        subprocess.run(["git", "init", "-q"], cwd=repo, check=True)
-        subprocess.run(["git", "config", "user.email", "test@example.com"], cwd=repo, check=True)
-        subprocess.run(["git", "config", "user.name", "Test"], cwd=repo, check=True)
+        subprocess.run(["git", "init", "-q"], cwd=repo, check=True, timeout=30)
+        subprocess.run(["git", "config", "user.email", "test@example.com"], cwd=repo, check=True, timeout=30)
+        subprocess.run(["git", "config", "user.name", "Test"], cwd=repo, check=True, timeout=30)
         (repo / "a.txt").write_text("one\n", encoding="utf-8")
-        subprocess.run(["git", "add", "a.txt"], cwd=repo, check=True)
-        subprocess.run(["git", "commit", "-q", "-m", "first"], cwd=repo, check=True)
-        sha1 = subprocess.run(["git", "rev-parse", "HEAD"], cwd=repo, capture_output=True, text=True, check=True).stdout.strip()
+        subprocess.run(["git", "add", "a.txt"], cwd=repo, check=True, timeout=30)
+        subprocess.run(["git", "-c", "commit.gpgsign=false", "commit", "-q", "-m", "first"], cwd=repo, check=True, timeout=30)
+        sha1 = subprocess.run(
+            ["git", "rev-parse", "HEAD"], cwd=repo, capture_output=True, text=True, check=True, timeout=30
+        ).stdout.strip()
 
         ctx = fixture_context(tmp_path).with_roots(live_repo_root=repo)
         api_main._HEALTH_GIT_SHA_CACHE.clear()
@@ -190,9 +192,11 @@ class TestStaticServing:
             assert git_runs == 1
 
             (repo / "a.txt").write_text("two\n", encoding="utf-8")
-            real_subproc(["git", "add", "a.txt"], cwd=repo, check=True)
-            real_subproc(["git", "commit", "-q", "-m", "second"], cwd=repo, check=True)
-            sha2 = real_subproc(["git", "rev-parse", "HEAD"], cwd=repo, capture_output=True, text=True, check=True).stdout.strip()
+            real_subproc(["git", "add", "a.txt"], cwd=repo, check=True, timeout=30)
+            real_subproc(["git", "-c", "commit.gpgsign=false", "commit", "-q", "-m", "second"], cwd=repo, check=True, timeout=30)
+            sha2 = real_subproc(
+                ["git", "rev-parse", "HEAD"], cwd=repo, capture_output=True, text=True, check=True, timeout=30
+            ).stdout.strip()
             assert sha2 != sha1
 
             assert local.get("/api/health").json()["instance"]["checkout_sha"] == sha2

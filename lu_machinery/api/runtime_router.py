@@ -495,6 +495,7 @@ def _discover_adapter_specs(adapters_dir: Path) -> tuple[tuple[str, str, Any, tu
                 return cached[1]
 
     specs: list[tuple[str, str, Any, tuple[str, ...]]] = []
+    import_failed = False
     for path in py_files:
         # Skip non-agent helper modules.
         if path.stem in {"__init__", "acpx", "base"} or path.stem.startswith("_"):
@@ -502,6 +503,7 @@ def _discover_adapter_specs(adapters_dir: Path) -> tuple[tuple[str, str, Any, tu
         try:
             module = import_named_module(f"lu_machinery.agent_runtime.adapters.{path.stem}")
         except Exception:
+            import_failed = True
             continue
 
         for _, obj in inspect.getmembers(module, inspect.isclass):
@@ -542,7 +544,7 @@ def _discover_adapter_specs(adapters_dir: Path) -> tuple[tuple[str, str, Any, tu
             ))
             break
     frozen = tuple(specs)
-    if use_cache:
+    if use_cache and not import_failed:
         with _ADAPTER_ROSTER_CACHE_LOCK:
             _ADAPTER_ROSTER_CACHE[dir_key] = (stamp_key, frozen)
             _ADAPTER_ROSTER_CACHE.move_to_end(dir_key)

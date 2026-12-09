@@ -714,7 +714,7 @@ async def get_owner_waits(request: Request) -> JSONResponse:
         return JSONResponse(content=failed.payload, headers=headers)
 
 
-# The steering warmer keeps this reading current; the route always reads the CLI itself.
+# The steering warmer keeps this reading current; the HTTP route caches available reads for OWNER_WAITS_HTTP_TTL_S.
 OWNER_WAITS_TTL_S = 30.0
 
 
