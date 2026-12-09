@@ -24,8 +24,13 @@ from typing import Any
 from lu_machinery.api import model_stats_rows as msr
 from lu_machinery.common.task_store_paths import tasks_dir
 from lu_machinery.orchestration.fleet_repos import FleetRepoError
-from lu_machinery.orchestration.integration_sweep import REJECTED
-from lu_machinery.review.findings import outcome_disposition
+from lu_machinery.orchestration.integration_sweep import REJECTED, model_family
+from lu_machinery.review.findings import (
+    DISMISSED_OUTCOME_LABELS,
+    REAL_OUTCOME_LABELS,
+    REFUTED_OUTCOME_LABELS,
+    outcome_disposition,
+)
 
 REPORT_SCHEMA = "first-pass-report.v1"
 LOW_SAMPLE = 10
@@ -129,6 +134,124 @@ def _row_started(row: Mapping[str, Any] | None, pub_at: datetime) -> datetime:
     return msr.timestamp(row.get("started_at")) or msr.timestamp(row.get("finished_at")) or pub_at
 
 
+_FINDING_BUCKETS = ("fixed", "dismissed", "refuted", "contested", "unknown")
+
+
+def _family(model: str, cache: dict[str, str]) -> str:
+    """Catalog family of one model. Unknown, empty and uncatalogued models stay ``unknown``."""
+    if not model or model == "unknown":
+        return "unknown"
+    found = cache.get(model)
+    if found is None:
+        found = model_family(model) or "unknown"
+        cache[model] = found
+    return found
+
+
+def _label_bucket(label: object, *, contested: bool) -> str:
+    if contested:
+        return "contested"
+    if label in REAL_OUTCOME_LABELS:
+        return "fixed"
+    if label in DISMISSED_OUTCOME_LABELS:
+        return "dismissed"
+    if label in REFUTED_OUTCOME_LABELS:
+        return "refuted"
+    return "unknown"
+
+
+def _resolution_bucket(outcome: object) -> str:
+    if outcome == "confirmed":
+        return "fixed"
+    if outcome == "refuted":
+        return "refuted"
+    return "unknown"
+
+
+def _note_finding(
+    reviewer: str, author_family: str, bucket: str,
+    finding_counts: dict[str, Counter[str]], pair_findings: dict[tuple[str, str], Counter[str]],
+    family_cache: dict[str, str],
+) -> None:
+    reviewer = reviewer or "unknown"
+    finding_counts[reviewer][bucket] += 1
+    pair_findings[(author_family, _family(reviewer, family_cache))][bucket] += 1
+
+
+def _author_model(
+    matched: Mapping[str, Any] | None, repo_key: str | None, pr_num: int,
+    write_models: Mapping[tuple[str, int], set[str]],
+) -> str:
+    author = str(matched.get("author_model") or "") if matched is not None else ""
+    if author:
+        return author
+    key_repo = str(matched.get("repo") or "public") if matched is not None else repo_key
+    if key_repo is None:
+        return ""
+    writers = write_models.get((key_repo, pr_num), ())
+    return next(iter(writers)) if len(writers) == 1 else ""
+
+
+def _tally_blocking_findings(
+    entry: Mapping[str, Any],
+    key: tuple[Any, ...],
+    *,
+    run_start: datetime | None,
+    has_label: bool,
+    has_res: bool,
+    until: datetime,
+    inputs: FirstPassInputs,
+    review_rows: Mapping[str, Mapping[str, Any]],
+    write_models: Mapping[tuple[str, int], set[str]],
+    family_cache: dict[str, str],
+    finding_counts: dict[str, Counter[str]],
+    pair_findings: dict[tuple[str, str], Counter[str]],
+) -> None:
+    """Count one blocking verdict's findings without changing the verdict-level outcome counters.
+
+    A tracked verdict with finding ids counts each finding: a label recorded before ``until`` (contested
+    stays contested), else a diff resolution recorded before ``until``, else unknown. A tracked verdict
+    with no finding ids counts its verdict label, or one unknown. An untracked verdict counts one unknown
+    only when it has neither a loose label nor a resolution: a label that cannot be joined to a finding
+    is not guessed.
+    """
+    repository = entry.get("repository")
+    repo_key = inputs.repo_keys.get(repository.lower()) if isinstance(repository, str) and repository.isascii() else None
+    matched = _match_row(entry, review_rows, repo_key)
+    row_reviewer = str(matched.get("model") or "unknown") if matched is not None else "unknown"
+    author_family = _family(_author_model(matched, repo_key, int(entry["pr"]), write_models), family_cache)
+
+    def note(reviewer: str, bucket: str) -> None:
+        _note_finding(reviewer, author_family, bucket, finding_counts, pair_findings, family_cache)
+
+    if run_start is None:
+        if not has_label and not has_res:
+            note(row_reviewer, "unknown")
+        return
+    tracked_key = (*key[:4], run_start)
+    finding_ids = inputs.outcome_requirements[tracked_key]
+    if not finding_ids:
+        label = inputs.verdict_labels.get(tracked_key)
+        bucket = _label_bucket(label[0], contested=False) if label is not None and label[1] < until else "unknown"
+        note(row_reviewer, bucket)
+        return
+    verdict_task, verdict_repo, verdict_pr, verdict_head, _verdict = key
+    for finding_id in finding_ids:
+        finding_key = (verdict_task, verdict_repo, verdict_pr, finding_id, verdict_head, run_start)
+        item = inputs.labels.get(finding_key)
+        if item is not None and item[2] < until:
+            contested_at = inputs.contests.get(finding_key)
+            note(str(item[0] or row_reviewer), _label_bucket(
+                item[1], contested=contested_at is not None and contested_at < until))
+            continue
+        resolution = inputs.resolutions.get(finding_key)
+        recorded = resolution["recorded_at"] if resolution is not None else None
+        if resolution is not None and recorded is not None and recorded < until:
+            note(str(resolution.get("reviewer_model") or row_reviewer), _resolution_bucket(resolution.get("outcome")))
+        else:
+            note(row_reviewer, "unknown")
+
+
 def build_first_pass_report(
     batch_state_dir: Path,
     *,
@@ -147,6 +270,7 @@ def build_first_pass_report(
     labels, contests, resolutions = inputs.labels, inputs.contests, inputs.resolutions
 
     write_families_by_pr: dict[tuple[str, int], set[str]] = defaultdict(set)
+    write_models_by_pr: dict[tuple[str, int], set[str]] = defaultdict(set)
     review_rows_by_task: dict[str, Mapping[str, Any]] = {}
     for raw in raw_rows:
         role = raw.get("role")
@@ -160,7 +284,11 @@ def build_first_pass_report(
             continue
         landing = raw.get("landing")
         if isinstance(landing, Mapping) and isinstance(landing.get("pr"), int):
-            write_families_by_pr[(str(raw.get("repo") or "public"), landing["pr"])].add(task_class)
+            pr_key = (str(raw.get("repo") or "public"), landing["pr"])
+            write_families_by_pr[pr_key].add(task_class)
+            model_name = raw.get("model")
+            if isinstance(model_name, str) and model_name:
+                write_models_by_pr[pr_key].add(model_name)
 
     # Deduplicate publications by key (keeping earliest published_at when duplicates exist) and build each PR's
     # complete publication history before joining task metadata, so missing/superseded/retired task rows never
@@ -213,6 +341,7 @@ def build_first_pass_report(
             "model": model,
             "effort": effort,
             "class": review_class,
+            "author_model": str(matched_row.get("author_model") or "") if matched_row else "",
         })
 
     # First-pass PR outcomes whose first published review of record falls in [since, until).
@@ -221,9 +350,11 @@ def build_first_pass_report(
     unknown_effort_prs = 0
     family_risk_totals: dict[tuple[str, str], list[int]] = defaultdict(lambda: [0, 0])
     family_risk_reviewers: dict[tuple[str, str], dict[str, list[Any]]] = defaultdict(
-        lambda: defaultdict(lambda: [0, 0, set()])
+        lambda: defaultdict(lambda: [0, 0, set(), 0, 0])
     )
     write_family_risk_totals: dict[tuple[str, str], list[int]] = defaultdict(lambda: [0, 0])
+    pair_counts: dict[tuple[str, str], list[int]] = defaultdict(lambda: [0, 0, 0, 0])
+    family_cache: dict[str, str] = {}
 
     for (repo, pr_num), reviews in by_pr.items():
         ordered = sorted(
@@ -246,6 +377,18 @@ def build_first_pass_report(
         rev_cell[0] += int(approved)
         rev_cell[1] += 1
         rev_cell[2].add(first["effort"])
+        extra_rounds = len(ordered) - 1
+        rev_cell[3] += int(extra_rounds > 0)
+        rev_cell[4] += extra_rounds
+        author_model = first["author_model"]
+        if not author_model:
+            writers = write_models_by_pr.get((repo, pr_num), ())
+            author_model = next(iter(writers)) if len(writers) == 1 else ""
+        pair = pair_counts[(_family(author_model, family_cache), _family(first["model"], family_cache))]
+        pair[0] += int(approved)
+        pair[1] += 1
+        pair[2] += int(extra_rounds > 0)
+        pair[3] += extra_rounds
 
         write_fams = write_families_by_pr.get((repo, pr_num), set())
         write_family = next(iter(write_fams)) if len(write_fams) == 1 else ("mixed" if write_fams else "unclassified")
@@ -274,6 +417,8 @@ def build_first_pass_report(
     tracked_without_outcome = 0
     verdict_label_counts: Counter[str] = Counter()
     seen_blocking: set[tuple[str, int | str, int, str, str]] = set()
+    finding_counts: dict[str, Counter[str]] = defaultdict(Counter)
+    pair_findings: dict[tuple[str, str], Counter[str]] = defaultdict(Counter)
     for published_at, entry in blocked_pubs_in_window:
         key = msr.publication_key(entry)
         if key in seen_blocking:
@@ -310,6 +455,11 @@ def build_first_pass_report(
             verdicts_with_resolution += 1
         else:
             verdicts_without_outcome += 1
+        _tally_blocking_findings(
+            entry, key, run_start=run_start, has_label=has_label, has_res=has_res, until=until,
+            inputs=inputs, review_rows=review_rows_by_task, write_models=write_models_by_pr,
+            family_cache=family_cache, finding_counts=finding_counts, pair_findings=pair_findings,
+        )
 
     dispositions: Counter[str] = Counter()
     for finding_key, (_model, raw_label, recorded_at) in labels.items():
@@ -333,9 +483,11 @@ def build_first_pass_report(
             {
                 "reviewer": reviewer,
                 "efforts": sorted(efforts),
+                "extra_round_prs": extra_prs,
+                "extra_rounds": extra_rounds,
                 **_rate_block(r_approved, r_total),
             }
-            for reviewer, (r_approved, r_total, efforts) in sorted(
+            for reviewer, (r_approved, r_total, efforts, extra_prs, extra_rounds) in sorted(
                 family_risk_reviewers[(task_family, risk_tier)].items(),
                 key=lambda item: (-item[1][1], item[0]),
             )
@@ -393,6 +545,22 @@ def build_first_pass_report(
             "unjoined_publications_in_window": unjoined_in_window,
             "unknown_effort_prs": unknown_effort_prs,
         },
+        "reviewer_findings": [
+            {"reviewer": name, **{bucket: counts[bucket] for bucket in _FINDING_BUCKETS}}
+            for name, counts in sorted(finding_counts.items())
+        ],
+        "family_pairs": [
+            {
+                "author_family": author, "reviewer_family": reviewer, "approved": approved, "prs": prs,
+                "extra_round_prs": extra_prs, "extra_rounds": extra_rounds,
+            }
+            for (author, reviewer), (approved, prs, extra_prs, extra_rounds) in sorted(pair_counts.items())
+        ],
+        "family_pair_findings": [
+            {"author_family": author, "reviewer_family": reviewer,
+             **{bucket: counts[bucket] for bucket in _FINDING_BUCKETS}}
+            for (author, reviewer), counts in sorted(pair_findings.items())
+        ],
     }
 
 

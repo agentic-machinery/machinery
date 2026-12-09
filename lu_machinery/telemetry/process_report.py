@@ -20,6 +20,9 @@ whenever the report runs after midnight, so each telemetry week states the share
 the same span of this week), never on unequal coverage. The durable ledgers cover both weeks.
 Model-stats sources are read only for the trusted caller: they mix private repositories, so a public caller gets
 ``None`` with the reason ``trusted_scope_only`` for them.
+The text for a trusted caller with ledger inputs also includes the reviewer and pool anomaly scan
+(``lu_machinery.telemetry.anomaly_report``). A public caller, a host filter, or a caller that did not
+supply ledger inputs gets that section withheld, with a reason, and no pool request is made.
 """
 
 from __future__ import annotations
@@ -408,6 +411,26 @@ def _bottleneck(metrics: Sequence[Mapping[str, Any]], settings: ReportSettings, 
 # --- assembly ------------------------------------------------------------------------------------------------------
 
 
+def _anomaly(read: query._Read, trusted: bool, inputs: FirstPassInputs | None, end: datetime,
+             withheld_reason: str, pool_pace: Callable[[], Mapping[str, Any]] | None) -> dict[str, Any]:
+    """The anomaly section. Pool pace is read only when this caller already loaded the ledgers and asked for it."""
+    from lu_machinery.telemetry.anomaly_report import build_anomaly, withheld  # lazy-ok: trusted callers only
+
+    if not trusted or inputs is None:
+        return withheld(withheld_reason if not trusted else "ledger_inputs_not_supplied")
+    pace = None
+    if pool_pace is not None:
+        try:
+            loaded = pool_pace()
+        except Exception:
+            loaded = {"available": False, "reason": "source_unavailable"}
+        pace = loaded if isinstance(loaded, Mapping) else {"available": False, "reason": "source_unavailable"}
+    from lu_machinery.review.first_pass_report import build_first_pass_report  # lazy-ok: trusted callers only
+
+    scanned = build_first_pass_report(read.batch_state, days=7, now=end, inputs=inputs)
+    return build_anomaly(scanned, pace if pool_pace is not None else None)
+
+
 def _until(value: str | None, now: datetime) -> datetime:
     if value is None:
         return now
@@ -421,6 +444,7 @@ def build(read: query._Read, *, until: str | None = None, junit: Path | None = N
           rows: Callable[[], Rows] | None = None,
           first_pass: Callable[[datetime], dict[str, Any]] | None = None,
           model_stats: Callable[[], FirstPassInputs] | None = None,
+          pool_pace: Callable[[], Mapping[str, Any]] | None = None,
           settings: ReportSettings = DEFAULT_SETTINGS) -> dict[str, Any]:
     """The weekly report for ``read``'s caller. A trusted caller may supply precomputed model-stats inputs."""
     now = query._now()
@@ -486,6 +510,7 @@ def build(read: query._Read, *, until: str | None = None, junit: Path | None = N
         "gaps": dict(GAPS),
         "metrics": metrics,
         "events_by_host": query.event_counts_by_host(report_events),
+        "anomaly": _anomaly(read, trusted, inputs, end, withheld_reason, pool_pace),
     }
     document = read.envelope("process-report", result, window=report_window, considered=len(report_events))
     if inputs is not None:
@@ -573,6 +598,11 @@ def render_text(document: Mapping[str, Any]) -> str:
                      f"(complete splits only): {stages['stage_p50_s']}.")
     lines.append("Gaps (no denominator or no recorded source): "
                  + ", ".join(f"{name} ({reason})" for name, reason in report["gaps"].items()) + ".")
+    anomaly = report.get("anomaly")
+    if isinstance(anomaly, Mapping):
+        from lu_machinery.telemetry.anomaly_report import render_anomaly  # lazy-ok: text only
+
+        lines.extend(render_anomaly(anomaly))
     return "\n".join(lines)
 
 
@@ -608,7 +638,8 @@ def _parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog=".venv/bin/python -m lu_machinery.telemetry.process_report",
         description="Rolling 7-day process report for the daily improvement loop (#1880, #1938): flow metrics this "
-                    "week against last week, each with its denominator and unknown share, and the top bottleneck.",
+                    "week against last week, each with its denominator and unknown share, the top bottleneck, and, "
+                    "for a trusted all-server run, the reviewer and pool anomaly scan.",
         formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog=(
             "Examples:\n"
@@ -645,7 +676,12 @@ def main(argv: list[str] | None = None) -> int:
     try:
         read = query.open_read(batch_state, query.TRUSTED_CALLER if args.scope == "all" else query.PUBLIC_CALLER,
                                host_id=args.host_id)
-        document = build(read, until=args.until)
+        pool_pace = None
+        if args.scope == "all" and args.host_id is None:
+            from lu_machinery.telemetry.anomaly_report import read_pool_pace  # lazy-ok: production delivery only
+
+            pool_pace = read_pool_pace
+        document = build(read, until=args.until, pool_pace=pool_pace)
         if args.prom_out is not None:
             from lu_machinery.cli_health.check import write_atomic_text  # lazy-ok: only --prom-out writes
 
