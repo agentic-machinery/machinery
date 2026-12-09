@@ -522,7 +522,12 @@ task-record fields:
    the classifier input once, before the first scoped check: the record fields plus the
    `orchestrator` payload and the normalized role. It passes that one input to every scoped
    check. PR 2's tests classify a turn that also carries a research family (for example
-   `code`) at admission and at settlement, and both must give `coordination`.
+   `code`) at admission and at settlement, and both must give `coordination`. The other
+   pre-record pause reader is `target_admission.resolve_and_admit` (`:212`), on the bridge and
+   Fleet Comms request path. It calls `_refuse_paused` (`:574`) and builds the input from its own
+   arguments: `mode`, `review_dispatch`, `review_profile`, `task_family`, `task_role` and
+   `review_owned_paths`. Its
+   limit is in section 8.4.
 5. `R-paths`: write mode with `owned_paths` in a repository that declares content globs
    (`review_scheduler.lesson_content_paths`; after PR 2, kube-dojo and the learn-ukrainian
    monorepo):
@@ -613,6 +618,14 @@ measured share in its body. That figure is the baseline for the card's denominat
   content globs. PR 5 counts them from the reviewed PR's paths, recorded by the verdict recorder,
   and reports the count; above 2% of kube-dojo reviews, that PR switches `R-review` to paths for
   kube-dojo.
+- **The request path has no repository.** `resolve_and_admit` receives no repository, so
+  `R-repo` and the repository part of `R-paths` decide nothing there. Work that only those rules
+  decide is `unknown` at that reader, and an `unknown` activity matches only overrides with no
+  `activities` scope, and a KubeDojo review falls to `code_review` instead of `writing_review`.
+  An activity-scoped pause can therefore miss, or wrongly catch, such a request on that path.
+  Dispatch v2 (`dispatcher/cli.py`) has the repository and is not affected. PR 3 writes the
+  admission-time activity and rule into that path's admission receipt, and the daily report
+  counts the request-path decisions that ran without a repository.
 - **Family spellings drift** (`code-review` and `code_review`; `source_verification` and
   `source-verification`). `R-family` normalizes them, and the daily report lists unmapped families
   so the table is extended by reviewed PRs, never by guesswork.
@@ -828,7 +841,8 @@ behaviour are updated in the same PR.
     scope leak.
   - At dispatch, a pause scoped to `coordination` refuses an orchestrator turn that also carries
     a research family, at `choose_account` and at `headroom.check_plan`, before the record
-    exists. Defect class: scope leak at admission.
+    exists. On the request path, a pause scoped to `code_review` refuses a request with
+    `review_profile: code` in `resolve_and_admit`. Defect class: scope leak at admission.
   - `prefer` never crosses `fit_key`. Defect class: quality lowered by preference.
   - Account choice with the default paused picks the alternate under every `keep_default`
     reason. With all accounts paused it refuses. A paused pinned account is refused. Defect
