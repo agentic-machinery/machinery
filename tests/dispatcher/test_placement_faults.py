@@ -536,22 +536,35 @@ def test_sol10_2_terminate_is_a_fenced_stop_by_name_never_a_local_pid(world: Wor
     assert world.hands.count("get") == 0
 
 
-@pytest.mark.parametrize(("files", "match"), [
-    (outputs(receipt=receipt(0)), "another launch"),
-    (outputs(receipt=receipt(1, task="other-task")), "another run"),
-    (outputs(receipt=b'{"schema": 1'), "placement_import_refused:receipt$"),  # r2 F6: refused before verify
+_REFUSED_RECEIPT = receipt(1).replace(b'"status": "ran"', b'"status": "refused", '
+                                     b'"reason": "the canary failed: write_open .agent/x gave ENOENT\\n"')
+
+
+@pytest.mark.parametrize(("files", "match", "error"), [
+    (outputs(receipt=receipt(0)), "another launch", "placement_import_refused:receipt"),
+    (outputs(receipt=receipt(1, task="other-task")), "another run", "placement_import_refused:receipt"),
+    # r2 F6: refused before verify
+    (outputs(receipt=b'{"schema": 1'), "placement_import_refused:receipt$", "placement_import_refused:receipt"),
     # Right run, mode and launch, so only the broker's verifier can refuse it: its refusal must end the import.
-    (outputs(receipt=receipt(1).replace(b'"passed": true', b'"passed": false')), "write_boundary_refused"),
+    (outputs(receipt=receipt(1).replace(b'"passed": true', b'"passed": false')), "write_boundary_refused",
+     "placement_import_refused:receipt: write_boundary_refused: ran"),
+    (outputs(receipt=_REFUSED_RECEIPT), "write_boundary_refused",
+     "placement_import_refused:receipt: write_boundary_refused: the canary failed: write_open .agent/x gave ENOENT?"),
 ])
 def test_r8a_receipt_of_another_launch_or_task_is_refused_before_parse(
-        tmp_path: Path, clock: FakeClock, settings: pl.PlacementSettings, files: dict, match: str) -> None:
-    """sol-9 transport / R8a: a receipt of launch n−1, another task or a truncated one must refuse the import."""
+        tmp_path: Path, clock: FakeClock, settings: pl.PlacementSettings, files: dict, match: str,
+        error: str) -> None:
+    """sol-9 transport / R8a: a receipt of launch n−1, another task or a truncated one must refuse the import.
+
+    Defect class (#2325): the boundary's own refusal is dropped from the placed record, so a peer failure reads
+    only ``placement_import_refused:receipt`` and its cause is lost when the run's staging is removed. A local run
+    records the verifier's refusal; a placed one records it too, as printable text."""
     world = World(tmp_path, clock, settings, pl.FakeProvider(files))
     with pytest.raises(pl.PlacementImportRefused, match=match):
         finish(world)
     record = world.record()
     assert record["launches"]["1"]["state"] == "started"
-    assert (record["status"], record["error"]) == ("failed", "placement_import_refused:receipt")
+    assert (record["status"], record["error"]) == ("failed", error)
     assert world.run.commit(world.final) == "failed"  # no promotion path exists for an unimported launch
     assert not world.final.exists() and world.fleet.messages == []
 

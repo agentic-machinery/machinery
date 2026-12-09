@@ -806,6 +806,27 @@ def test_release_answers_for_its_own_run_whatever_other_leftovers_do(tmp_path: P
         undeletable.chmod(0o700)
 
 
+def test_hello_reads_a_nested_runner_slice_at_its_cgroup_path(tmp_path: Path) -> None:
+    """Defect class (#2313): a dashed slice name is read as one flat cgroup directory. systemd nests
+    ``actions-runners.slice`` under ``actions.slice``, so the flat read finds nothing, ``hello`` reports 0 bytes of
+    runner memory and main deducts the whole runner reserve while the runners are busy. A name with an empty
+    nesting step (doubled, leading or trailing dash) resolves to no slice and is refused when settings load."""
+    cgroups = tmp_path / "cgroup"
+    (cgroups / f"user.slice/user-{os.getuid()}.slice").mkdir(parents=True)
+    (cgroups / f"user.slice/user-{os.getuid()}.slice/memory.current").write_text("4096\n")
+    (cgroups / "actions.slice/actions-runners.slice").mkdir(parents=True)
+    (cgroups / "actions.slice/actions-runners.slice/memory.current").write_text("7340032\n")
+    state = tmp_path / "state"
+    state.mkdir(mode=0o700)
+    settings = hs.ServeSettings(SERVER, state, WHEEL, cgroup_root=cgroups, runner_slice="actions-runners.slice")
+    hello = hs.Host(settings, tmp_path / "settings.json").hello()
+    assert (hello["ops_slice_memory_bytes"], hello["runner_slice_memory_bytes"]) == (4096, 7340032)
+    assert hs.slice_cgroup("a-b-c.slice") == "a.slice/a-b.slice/a-b-c.slice"
+    for name in ("actions--runners.slice", "actions-.slice"):
+        with pytest.raises(ValueError, match="runner_slice must name a slice unit"):
+            dataclasses.replace(settings, runner_slice=name)
+
+
 def test_tombstones_pruned_after_retention(peer: PeerHost, capfd: pytest.CaptureFixture[str]) -> None:
     """Defect class: tombstones never pruned (every released run would leave a file on the peer for ever).
 
