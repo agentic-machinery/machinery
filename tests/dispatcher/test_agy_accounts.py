@@ -145,6 +145,7 @@ def test_account_b_is_chosen_recorded_and_launched_on_its_own_login(account_b, t
     ("home_is_default", "agy_account_binding_is_default"),
     ("unknown_label", "agy_account_unknown"),
     ("extra_key", "agy_account_binding_invalid"),
+    ("relative_override", "agy_account_binding_relative"),
 ])
 def test_account_b_refuses_fail_closed(account_b, tmp_path, monkeypatch, change, code):
     """Every unusable binding or request refuses typed before any task exists; nothing falls back to a."""
@@ -186,6 +187,10 @@ def test_account_b_refuses_fail_closed(account_b, tmp_path, monkeypatch, change,
     elif change == "extra_key":
         Path(os.environ["LU_AGY_ACCOUNTS_FILE"]).write_text(json.dumps(
             {"schema_version": 1, "accounts": {"b": {"agy_home": str(account_b), "token": "x"}}}))
+    elif change == "relative_override":  # resolved from this process's cwd it would be a valid binding
+        monkeypatch.chdir(Path(os.environ["LU_AGY_ACCOUNTS_FILE"]).parent)
+        monkeypatch.setenv("LU_AGY_ACCOUNTS_FILE", Path(os.environ["LU_AGY_ACCOUNTS_FILE"]).name)
+        assert agy_accounts.agy_accounts_configured() and agy_accounts.bound_login_files() == []
     with pytest.raises(AgyAccountRefused, match=code):
         admission.agy_account(agent, label, mode=mode, model=model, review=review)
     if agent == "agy" and change in {"write", "review", "claude_model", "pool_held"}:
@@ -222,6 +227,20 @@ def test_per_account_pool_keys_meters_and_headroom(account_b, tmp_path, monkeypa
         argv = write_boundary.launcher(spec, SimpleNamespace(argv=["sh"], env={"PATH": os.defpath}, final_file=None),
                                        tmp_path / "task.json")
         assert f"LU_AGY_ACCOUNTS_FILE={value}" in argv and argv[argv.index(f"LU_AGY_ACCOUNTS_FILE={value}") - 1] == "--host-env"
+    # A relative override is pinned in the dispatcher's own directory before admission, so a launch from a task
+    # worktree elsewhere still passes (and its canary probes) the file admission read.
+    binding = Path(os.environ.get("LU_AGY_ACCOUNTS_FILE") or tmp_path / "agy_accounts.json")
+    (tmp_path / "task-worktree").mkdir()
+    monkeypatch.chdir(binding.parent)
+    monkeypatch.setenv("LU_AGY_ACCOUNTS_FILE", binding.name)
+    agy_accounts.pin_accounts_override(os.environ)
+    assert os.environ["LU_AGY_ACCOUNTS_FILE"] == str(binding)
+    monkeypatch.chdir(tmp_path / "task-worktree")
+    argv = write_boundary.launcher(spec, SimpleNamespace(argv=["sh"], env={"PATH": os.defpath}, final_file=None),
+                                   tmp_path / "task.json")
+    assert argv[argv.index(f"LU_AGY_ACCOUNTS_FILE={binding}") - 1] == "--host-env"
+    agy_accounts.pin_accounts_override(empty := {"LU_AGY_ACCOUNTS_FILE": ""})
+    assert empty == {"LU_AGY_ACCOUNTS_FILE": ""}
     assert worker._allowance_pool({"agent": "agy", "model": GEMINI, "agy_account": "b"})[:2] == ("gemini:b", "gemini:b")
     assert worker._allowance_pool({"agent": "agy", "model": GEMINI})[:2] == ("gemini", "gemini")
     assert "agy:gemini:b" in pool_selector.budget_sources(

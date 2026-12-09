@@ -6,7 +6,9 @@ Gemini subscription is therefore a second home directory, logged in once by the 
 (docs/runbooks/agy-accounts.md). Account ``a`` is the user's own home and keeps today's behaviour;
 account ``b`` is bound by the private ``agy_accounts.json``:
 ``{"schema_version": 1, "accounts": {"b": {"agy_home": "<absolute private directory>"}}}``.
-``LU_AGY_ACCOUNTS_FILE`` overrides the XDG learn-ukrainian config location (empty means none).
+``LU_AGY_ACCOUNTS_FILE`` overrides the XDG learn-ukrainian config location (empty means none). The
+dispatcher makes a relative override absolute at its entry (:func:`pin_accounts_override`); every reader
+refuses one still relative, which each process would resolve from its own working directory.
 
 While that file does not exist the fleet has one AGY account and nothing reads or records a label:
 :func:`agy_accounts_configured` is the single switch every reader consults. Account b runs read-only
@@ -20,7 +22,7 @@ from __future__ import annotations
 
 import os
 import stat
-from collections.abc import Mapping
+from collections.abc import Mapping, MutableMapping
 from pathlib import Path
 
 from lu_machinery.agent_runtime.attempt_boundary import (
@@ -68,6 +70,17 @@ def accounts_file(environ: Mapping[str, str] | None = None) -> Path | None:
     return _user_config_file(environ, ACCOUNTS_FILE_ENV, ACCOUNTS_FILE_NAME)
 
 
+def pin_accounts_override(environ: MutableMapping[str, str]) -> None:
+    """Make a relative ``LU_AGY_ACCOUNTS_FILE`` absolute in this process's working directory.
+
+    The dispatcher calls it once, before admission, so admission, the AGY sandbox and the write boundary's
+    canary all read the one file admission checked, whatever directory each later runs in.
+    """
+    value = environ.get(ACCOUNTS_FILE_ENV)
+    if value and not os.path.isabs(value):
+        environ[ACCOUNTS_FILE_ENV] = os.path.abspath(value)
+
+
 def agy_accounts_configured(environ: Mapping[str, str] | None = None) -> bool:
     """Whether a binding file exists (valid or not). Without one the fleet has exactly one AGY account.
 
@@ -75,7 +88,8 @@ def agy_accounts_configured(environ: Mapping[str, str] | None = None) -> bool:
     silently vanishing.
     """
     path = accounts_file(environ)
-    return path is not None and os.path.lexists(path)
+    # A relative override counts as configured, so account b shows and refuses instead of vanishing.
+    return path is not None and (not path.is_absolute() or os.path.lexists(path))
 
 
 def configured_agy_accounts(environ: Mapping[str, str] | None = None) -> tuple[str, ...]:
@@ -84,6 +98,8 @@ def configured_agy_accounts(environ: Mapping[str, str] | None = None) -> tuple[s
 
 def _load_bindings(environ: Mapping[str, str] | None) -> dict[str, Path]:
     path = accounts_file(environ)
+    if path is not None and not path.is_absolute():
+        raise AgyAccountRefused("agy_account_binding_relative")
     try:
         data = None if path is None else _read_private_json(path, limit=16384, code="claude_account_binding")
     except ClaudeAccountRefused as exc:

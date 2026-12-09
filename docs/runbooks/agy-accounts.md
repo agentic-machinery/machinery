@@ -16,7 +16,10 @@ therefore a second home directory that holds its own login.
 - **Account b** is bound in the private file `agy_accounts.json` (in the learn-ukrainian
   user config directory; `LU_AGY_ACCOUNTS_FILE` overrides it, empty means none). Its pool
   is `agy:gemini:b`. The Monitor and the dispatcher each read the binding in their own
-  environment, so keep it at the default location (or set the same override for both).
+  environment, so keep it at the default location (or set the same absolute override for
+  both). `dispatch` makes a relative override absolute in its own directory before admission;
+  any other reader refuses a relative one (`agy_account_binding_relative`), and so does the
+  write boundary.
 
 While `agy_accounts.json` does not exist the fleet has one AGY account and nothing changes:
 no task record carries `agy_account`, no `agy_accounts` routing-budget section, pool row,

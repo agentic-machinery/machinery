@@ -1556,6 +1556,10 @@ def main(argv=None, *, initialize_process: bool = False) -> int:
         if args.command == "dispatch":
             if initialize_process:
                 _initialize_process_roots()
+            from lu_machinery.agent_runtime.agy_accounts import pin_accounts_override
+
+            # Before admission: every later reader of the AGY binding gets this process's absolute path.
+            pin_accounts_override(os.environ)
             return _dispatch(args)
         if args.command == "retain-worktree":
             print(json.dumps(_retain_worktree(args.task_id, hold=args.set), indent=2))

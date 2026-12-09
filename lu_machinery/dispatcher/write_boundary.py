@@ -3051,6 +3051,11 @@ def main(argv: list[str]) -> int:
             os.environ[name] = value
         else:
             os.environ.pop(name, None)
+    if not os.path.isabs(os.environ.get("LU_AGY_ACCOUNTS_FILE") or os.sep):
+        # Resolved here it would name another file than the dispatcher admitted, and the canary would miss b's login.
+        receipt["reason"] = "LU_AGY_ACCOUNTS_FILE is relative"
+        _write_receipt(Path(args.receipt), receipt)
+        return REFUSED
     boundary = None
 
     def cancelled(_signum, _frame):
