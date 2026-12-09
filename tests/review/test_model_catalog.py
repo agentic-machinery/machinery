@@ -1214,6 +1214,15 @@ def approved_dispatcher_spelling(value):
 UKRAINIAN_REVIEW_CANDIDATES = ("openai_frontier", "openai_frontier_b", "claude-opus-5-5", "gemini-4-neon-high")
 
 
+def with_neon_review_pause_2356(review_candidates):
+    """#2356 (operator 2026-12-09): Neon reviews only Ukrainian until the Gemini pool reset (2026-12-12T21:51Z).
+
+    Overlaid on the frozen catalog rows; the restore removes this overlay with the catalog line.
+    """
+    review_candidates["gemini-4-neon-high"]["review_profiles"] = ["ukrainian"]
+    return review_candidates
+
+
 def assert_frozen_surfaces(actual, *, surfaces):
     """Compare surviving catalog/resolver results with the literal current fixture."""
     assert set(actual) == set(surfaces)
@@ -1268,6 +1277,7 @@ def assert_frozen_surfaces(actual, *, surfaces):
             }
             for candidate in UKRAINIAN_REVIEW_CANDIDATES:
                 expected["review_candidates"][candidate]["review_profiles"].append("ukrainian")
+            with_neon_review_pause_2356(expected["review_candidates"])
             # Savant's routes (read-only trials, public write drafts #898) leave the formal reviewer receipts intact.
             savant = value["models"].pop("subq-savant-1.4")
             assert hashlib.sha256(encode(savant)).hexdigest() == "0c013acfe25090931cd2207a48c531e8e82da1c9fde0d731a51d23101c939679"

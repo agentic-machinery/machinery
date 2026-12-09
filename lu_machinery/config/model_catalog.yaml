@@ -1682,7 +1682,11 @@ seats:
     routes:
       native:
         legacy_name: gemini-4-neon-high
-        review_profiles: [code, infra, ukrainian]
+        # #2356 (operator 2026-12-09): code and infra review paused to keep the Gemini pool for Neon-only
+        # coding; Ukrainian review and authoring are unchanged. Restore [code, infra, ukrainian] after the
+        # Gemini pool reset at 2026-12-12T21:51Z. The AGY endpoint switch stays on: it also carries
+        # Neon's Ukrainian review and the AGY Opus/Sonnet fallbacks.
+        review_profiles: [ukrainian]
         capabilities: [code_review]
         health_keys: [agy, gemini]
         route: agy

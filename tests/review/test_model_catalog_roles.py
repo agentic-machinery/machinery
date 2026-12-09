@@ -41,6 +41,7 @@ from tests.review.test_model_catalog import (
     observed,
     approved_dispatcher_spelling,
     with_advisory_roles,
+    with_neon_review_pause_2356,
     without_advisory_roles,
 )
 from lu_machinery.common.repo_root import machinery_path
@@ -127,6 +128,7 @@ def test_wire_ids_belong_to_identity_and_transport_and_opus_has_native_and_agy_p
     expected_candidates["grok-4.7-native"] = GROK_REVIEW_CANDIDATE
     for name in UKRAINIAN_REVIEW_CANDIDATES:
         expected_candidates[name]["review_profiles"].append("ukrainian")
+    with_neon_review_pause_2356(expected_candidates)
     assert approved_dispatcher_spelling(expanded_legacy_view(catalog)["review_candidates"]) == expected_candidates
 
 
@@ -439,6 +441,7 @@ def test_catalog_file_path_cli_in_clean_environment(tmp_path, args, expected_sta
         assert result.stderr == ""
 
 
+@pytest.mark.usefixtures("neon_code_review_on")
 @pytest.mark.parametrize("index", range(len(APPROVED_INPUTS["reviewer"])))
 def test_frozen_complete_reviewer_receipts(index, tmp_path, monkeypatch):
     case = deepcopy(APPROVED_INPUTS["reviewer"][index])
@@ -471,7 +474,7 @@ def test_frozen_complete_reviewer_receipts(index, tmp_path, monkeypatch):
     assert res == expected
 
 
-@pytest.mark.usefixtures("grok_review_on")
+@pytest.mark.usefixtures("grok_review_on", "neon_code_review_on")
 def test_review_rotation_grok_1127_equal_peer_group_and_rotation():
     """Defect class: catalog order pinning one reviewer or leaking author/capped/excluded seats."""
     from lu_machinery.review.reviewer_resolver import REVIEW_CANDIDATES, candidate_dispatch_model
