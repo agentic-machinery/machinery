@@ -130,8 +130,21 @@ def _read_packaged_under(root: Path, relative_parts: tuple[str, ...]) -> tuple[P
     return resolved_root.joinpath(*relative_parts), payload
 
 
+def _canonical_packaged(resource: Path) -> Path:
+    """The resolved path of the packaged resource ``resource``, whose last ``SCHEMA_RELATIVE_PATH`` parts lie in the
+    package. A link above the package (a release runtime, such as a ``.venv`` that names its release directory, as a
+    peer server imports it) is the install layout; a link at or below the package root is refused (#2325).
+    An unresolvable path raises ``OSError``."""
+    candidate = Path(os.path.abspath(resource))
+    depth = len(SCHEMA_RELATIVE_PATH.split("/"))
+    resolved = candidate.resolve(strict=True)
+    if resolved != candidate.parents[depth - 1].resolve(strict=True).joinpath(*candidate.parts[-depth:]):
+        raise ValueError("review_output_schema_symlink: the packaged review schema path has a link inside the package")
+    return resolved
+
+
 def _is_installed_review_schema(path: Path) -> bool:
-    """Whether ``path`` is the installed release's packaged findings schema (without symlinks)."""
+    """Whether ``path`` is the installed release's packaged findings schema, by its resolved path."""
     try:
         candidate = Path(os.path.abspath(path))
         resolved = candidate.resolve(strict=True)
@@ -150,11 +163,10 @@ def _is_installed_review_schema(path: Path) -> bool:
     if not isinstance(resource, Path):
         return False
     try:
-        resource_abs = Path(os.path.abspath(resource))
-        resource_resolved = resource_abs.resolve(strict=True)
-    except OSError:
+        resource_resolved = _canonical_packaged(resource)
+    except (OSError, ValueError):
         return False
-    return resource_resolved == resource_abs and resolved == resource_resolved and is_packaged_review_schema(resolved)
+    return resolved == resource_resolved and is_packaged_review_schema(resolved)
 
 
 def _read_installed_review_schema() -> tuple[Path, bytes]:
@@ -171,14 +183,11 @@ def _read_installed_review_schema() -> tuple[Path, bytes]:
     if not isinstance(resource, Path):
         raise ValueError("review_output_schema_unavailable: packaged review schema has no filesystem path")
     try:
-        candidate = Path(os.path.abspath(resource))
-        resolved = candidate.resolve(strict=True)
+        resolved = _canonical_packaged(resource)
     except OSError as exc:
         raise ValueError(
             "review_output_schema_unavailable: installed packaged review schema is not a readable regular file"
         ) from exc
-    if resolved != candidate:
-        raise ValueError("output schema path must not traverse symlinks")
     try:
         payload = packaged_review_schema_bytes()
     except OSError as exc:

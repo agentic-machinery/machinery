@@ -550,15 +550,21 @@ _REFUSED_RECEIPT = receipt(1).replace(b'"status": "ran"', b'"status": "refused",
      "placement_import_refused:receipt: write_boundary_refused: ran"),
     (outputs(receipt=_REFUSED_RECEIPT), "write_boundary_refused",
      "placement_import_refused:receipt: write_boundary_refused: the canary failed: write_open .agent/x gave ENOENT?"),
+    # No boundary ran: the peer's exec failed first and sealed only its stderr line.
+    ({"stderr": b"warning\nhands_serve: exec_failed: ValueError code=review_output_schema_unavailable\n"},
+     "no receipt", "placement_import_refused:seal_invalid: no receipt; "
+                   "hands_serve: exec_failed: ValueError code=review_output_schema_unavailable"),
+    ({}, "seal_invalid", "placement_import_refused:seal_invalid"),
 ])
 def test_r8a_receipt_of_another_launch_or_task_is_refused_before_parse(
         tmp_path: Path, clock: FakeClock, settings: pl.PlacementSettings, files: dict, match: str,
         error: str) -> None:
     """sol-9 transport / R8a: a receipt of launch n−1, another task or a truncated one must refuse the import.
 
-    Defect class (#2325): the boundary's own refusal is dropped from the placed record, so a peer failure reads
-    only ``placement_import_refused:receipt`` and its cause is lost when the run's staging is removed. A local run
-    records the verifier's refusal; a placed one records it too, as printable text."""
+    Defect class (#2325): a placed failure's cause is dropped from the record. The boundary's own refusal read only
+    ``placement_import_refused:receipt``, and an exec that failed before the boundary read only ``seal_invalid``
+    (its line was in the peer's journal). A local run records the verifier's refusal; a placed one records it,
+    and the last line of a sealed stderr when no receipt exists, as printable text."""
     world = World(tmp_path, clock, settings, pl.FakeProvider(files))
     with pytest.raises(pl.PlacementImportRefused, match=match):
         finish(world)
