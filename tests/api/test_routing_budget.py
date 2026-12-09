@@ -704,6 +704,22 @@ def test_plan_keeps_early_exhaustion_and_unknown_meters_visible(
         assert pool not in runout
     if case in {"burning_early", "weekly_used_up"}:
         assert runout[pool] == {"burning_early": 68 * 3600, "weekly_used_up": 0}[case]
+    # A stale binding names both moments, in the row and on the alert's gauges (#2393).
+    plan_reset = {s.labels["pool"]: s.value
+                  for s in families["monitor_subscription_pool_plan_window_resets_timestamp_seconds"]}
+    meter_reset = {s.labels["pool"]: s.value for s in families["monitor_subscription_pool_meter_resets_timestamp_seconds"]}
+    reason = {s.labels["reason"]: s.value for s in families["monitor_subscription_pool_target_reason"]
+              if s.labels["pool"] == pool}
+    assert reason == {name: float(name == target_reason) for name in subscriptions.POOL_TARGET_REASONS}
+    if case in {"no_plan", "malformed", "conflict", "legacy_unbound", "bad_file"}:
+        assert verdict["plan_window_resets_at"] is None and pool not in plan_reset
+    else:
+        assert verdict["plan_window_resets_at"] == reset.strftime("%Y-%m-%dT%H:%M:%SZ")
+        assert plan_reset[pool] == reset.timestamp()
+    if case == "rollover":
+        assert meter_reset[pool] == observed_reset.timestamp() != plan_reset[pool]
+    if case == "missing":
+        assert pool not in meter_reset
 
 
 def _deficit_row(now: datetime, used: float, *, reset_hours: float = 72.0) -> dict[str, object]:

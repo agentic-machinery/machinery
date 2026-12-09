@@ -248,8 +248,24 @@ const POOL_VERDICTS = {
   too_early_in_window: "too early in the window for a pace",
 };
 
+// A drain plan entry that no longer steers its pool names both moments, as its alert does (#2393).
+function planBindingNote(pool) {
+  if (pool.target_reason === "plan_stale") {
+    const plan = reportedReset(pool.plan_window_resets_at) ? utc(pool.plan_window_resets_at) : "an unreadable window";
+    const meter = reportedReset(pool.weekly_resets_at) ? utc(pool.weekly_resets_at) : "not reported";
+    return `drain plan stale: bound to ${plan}, meter resets ${meter}`;
+  }
+  if (pool.target_reason === "plan_invalid") return "drain plan invalid: unreadable or expired entry";
+  return "";
+}
+
 function poolVerdictCell(pool) {
   const reason = POOL_VERDICTS[pool.pace_reason] || String(pool.pace_reason || "no reason given").replaceAll("_", " ");
+  const binding = planBindingNote(pool);
+  if (binding) {
+    const shown = pool.status === "unknown" ? `unknown · ${reason}` : reason;
+    return text(`${shown} · ${binding}`, pool.status === "near_cap" ? "bad" : "warn");
+  }
   if (pool.status === "near_cap") return text(reason, "bad");
   if (pool.status === "hot") {
     const when = pool.runs_out_at ? ` ${utc(pool.runs_out_at)} (${relative(pool.runs_out_at)})` : "";

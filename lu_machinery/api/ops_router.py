@@ -308,6 +308,10 @@ _ALERT_TEXT: dict[str, tuple[str, str, str, str | None]] = {
     "StalePRsIdleOver24h": (
         "Changes idle for over a day", "Open changes in a repository have seen no activity for over 24 hours.",
         "Their owners continue or close them.", None),
+    "SubscriptionPoolDrainPlanStale": (
+        "Pool drain plan no longer applies",
+        "This pool's drain plan entry is bound to a different reset than the meter shows, or it is unreadable or expired, so it does not steer the pool.",
+        "The CTO rebinds the entry to the meter's reset or removes it.", "pool"),
     "SubscriptionPoolMetricsMissing": (
         "Subscription readings missing", "No subscription capacity readings are being published.",
         "The infrastructure lane restores the reader.", None),
