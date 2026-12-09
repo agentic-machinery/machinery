@@ -704,7 +704,7 @@ the system until it returns) is broken by ROLE SPLIT, not by a better single dri
   | codex | true |
   | cursor | false |
   | gemini | false |
-  | grok | false |
+  | grok | true |
   <!-- fleet-roster-projection:end formal_review_eligible -->
 
 * **Advisor = `gpt-6.2-sol` @ `high` (on-demand, NOT a standing worker).** The
