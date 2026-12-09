@@ -371,5 +371,6 @@ def test_bench_health_help_documents_inventory_and_exit_codes(capsys):
     assert "Zero seats always fails" in help_text
 
 
-# The bench counts the xAI seat once its one catalog switch is on (#2133).
-pytestmark = pytest.mark.usefixtures("grok_review_on")
+# The bench counts the xAI seat once its one catalog switch is on (#2133), and Neon with its code and infra
+# profiles outside the #2356 pause.
+pytestmark = pytest.mark.usefixtures("grok_review_on", "neon_code_review_on")

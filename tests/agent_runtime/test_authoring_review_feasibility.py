@@ -26,6 +26,7 @@ from lu_machinery.review.reviewer_resolver import resolve_reviewer
 from tests.claude_route_accounts import HOST_ACCOUNT
 from tests.helpers import current_sol
 from tests.review.conftest import grok_review_on  # noqa: F401  (the catalog with its one Grok review switch on)
+from tests.review.conftest import neon_code_review_on  # noqa: F401  (Neon's code/infra review outside the #2356 pause)
 
 CURRENT_SOL = current_sol()
 
@@ -452,6 +453,7 @@ def test_fresh_branch_with_one_family_has_a_reviewer(repo, tasks):
 
 @pytest.mark.parametrize("order", [(OPUS, SOL), (SOL, OPUS)])
 @pytest.mark.parametrize("writer", [OPUS, SOL])
+@pytest.mark.usefixtures("neon_code_review_on")
 def test_mixed_family_critical_branch_has_no_reviewer_whatever_the_order_or_writer(repo, tasks, order, writer):
     repo.commit(GROK, message="xai commit")
     for index, trailer in enumerate(order):
@@ -464,6 +466,7 @@ def test_mixed_family_critical_branch_has_no_reviewer_whatever_the_order_or_writ
     assert selected(facts(repo, tasks, writer=writer), "critical") is None
 
 
+@pytest.mark.usefixtures("neon_code_review_on")
 def test_mixed_family_at_lower_risk_keeps_a_third_family(repo, tasks, monkeypatch, tmp_path):
     repo.commit(f"{OPUS}\nX-Agent: {SOL}")
     repo.commit(SOL)
@@ -562,6 +565,7 @@ def test_recorder_holds_a_below_critical_reviewer_to_the_recorded_risk(repo, tas
 # --- 3. incoming-family exclusion ----------------------------------------------------------------
 
 
+@pytest.mark.usefixtures("neon_code_review_on")
 def test_incoming_family_joins_the_authors(repo, tasks):
     repo.commit(OPUS)
     repo.commit(GROK)
@@ -572,6 +576,7 @@ def test_incoming_family_joins_the_authors(repo, tasks):
 
 
 @pytest.mark.usefixtures("grok_review_on")
+@pytest.mark.usefixtures("neon_code_review_on")
 def test_cursor_auto_incoming_writer_adds_only_cursor_family(repo, tasks):
     repo.commit(OPUS)
     repo.commit(SOL)
@@ -614,6 +619,7 @@ def test_committed_cursor_authorship_is_unknown_without_runtime_attestation(repo
 # --- 4. protected-scope qualification ------------------------------------------------------------
 
 
+@pytest.mark.usefixtures("neon_code_review_on")
 def test_claude_adapter_raises_risk_and_excludes_every_claude_reviewer(repo, tasks):
     repo.commit(GROK)
     repo.commit(SOL, path=CLAUDE_ADAPTER)
@@ -629,6 +635,7 @@ def test_claude_adapter_raises_risk_and_excludes_every_claude_reviewer(repo, tas
 
 
 @pytest.mark.parametrize("kind", ["earlier-commit", "rename-source", "deletion"])
+@pytest.mark.usefixtures("neon_code_review_on")
 def test_protected_changes_stay_in_scope_beyond_a_narrow_latest_packet(repo, tasks, kind):
     repo.commit(GROK, path="src/app.py")
     if kind == "earlier-commit":
@@ -644,6 +651,7 @@ def test_protected_changes_stay_in_scope_beyond_a_narrow_latest_packet(repo, tas
     assert selected(fact, "low") == "gemini-4-neon-high"
 
 
+@pytest.mark.usefixtures("neon_code_review_on")
 def test_explicit_subjects_and_ambiguous_shared_hooks(repo, tasks, monkeypatch, tmp_path):
     repo.commit(OPUS)
     assert selected(facts(repo, tasks, writer=OPUS, seats=("codex", "grok")), "critical") == "gemini-4-neon-high"

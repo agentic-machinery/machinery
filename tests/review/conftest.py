@@ -36,14 +36,34 @@ def _set_grok_review(monkeypatch: pytest.MonkeyPatch, *, on: bool) -> None:
 
     from lu_machinery.review import reviewer_resolver
 
-    name = "grok-4.7-native"
     reason = "" if on else "native Grok formal review is switched off"
-    seat = replace(reviewer_resolver.REVIEW_CANDIDATES[name], formal_review_eligible=on,
-                   formal_review_exclusion_reason=reason)
-    monkeypatch.setitem(reviewer_resolver.REVIEW_CANDIDATES, name, seat)
+    _replace_review_candidate(monkeypatch, replace(reviewer_resolver.REVIEW_CANDIDATES["grok-4.7-native"],
+                                                   formal_review_eligible=on, formal_review_exclusion_reason=reason))
+
+
+def _replace_review_candidate(monkeypatch: pytest.MonkeyPatch, seat) -> None:
+    """Put ``seat`` in place of its namesake in the resolver's candidates and in every ladder that holds it."""
+    from lu_machinery.review import reviewer_resolver
+
+    monkeypatch.setitem(reviewer_resolver.REVIEW_CANDIDATES, seat.name, seat)
     for risk, ladder in list(reviewer_resolver.REVIEW_LADDERS.items()):
-        patched = tuple(tuple(seat if candidate.name == name else candidate for candidate in rung) for rung in ladder)
+        patched = tuple(tuple(seat if candidate.name == seat.name else candidate for candidate in rung) for rung in ladder)
         monkeypatch.setitem(reviewer_resolver.REVIEW_LADDERS, risk, patched)
+
+
+@pytest.fixture
+def neon_code_review_on(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The resolver with Neon's code and infra review profiles, as the catalog ships them outside the #2356 pause.
+
+    The catalog pauses them until the Gemini pool reset (2026-12-12T21:51Z); pinned, so the frozen receipts and the
+    four-peer rotation tests keep their meaning while the pause is on and after it is lifted.
+    """
+    from dataclasses import replace
+
+    from lu_machinery.review import reviewer_resolver
+
+    neon = reviewer_resolver.REVIEW_CANDIDATES["gemini-4-neon-high"]
+    _replace_review_candidate(monkeypatch, replace(neon, review_profiles=neon.review_profiles | {"code", "infra"}))
 
 
 @pytest.fixture

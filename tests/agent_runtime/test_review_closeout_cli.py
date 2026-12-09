@@ -23,6 +23,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 from lu_machinery.common.git_context import sanitized_git_env
 from tests.helpers.python import project_python
 from tests.review.conftest import grok_review_on  # noqa: F401  (the catalog with its one Grok review switch on)
+from tests.review.conftest import neon_code_review_on  # noqa: F401  (Neon's code/infra review outside the #2356 pause)
 
 
 @pytest.fixture(autouse=True)
@@ -288,6 +289,7 @@ def test_resolve_reviewer_cli_selects_single_reviewer_outside_union_for_cursor_a
 
 
 @pytest.mark.usefixtures("grok_review_on")
+@pytest.mark.usefixtures("neon_code_review_on")
 def test_resolve_reviewer_cli_excludes_fresh_zero_allowance_on_non_claude_lane(tmp_path):
     """A fresh zero allowance on AGY must exclude the seat before reviewer ranking."""
     path = tmp_path / "routing.json"
@@ -787,6 +789,7 @@ def test_target_and_freeze_are_immutable_once_baseline_frozen(tmp_path):
 # --- #9739: a committed target's reviewer is chosen from its complete authorship ------------------
 
 
+@pytest.mark.usefixtures("neon_code_review_on")
 def test_resolve_reviewer_excludes_every_branch_author_and_agrees_with_the_recorder(tmp_path, monkeypatch):
     from lu_machinery.review import record_cf_verdict as recorder
     from tests.agent_runtime.test_authoring_review_feasibility import (
@@ -1028,6 +1031,7 @@ def _point_origin_head(repo) -> None:
     "base_name",
     ["origin/main", "remotes/origin/main", "refs/remotes/origin/main"],
 )
+@pytest.mark.usefixtures("neon_code_review_on")
 def test_resolve_reviewer_attributes_only_the_branch_after_main_is_merged(tmp_path, monkeypatch, base_name):
     """A stale frozen base plus a later main merge must not inherit main's authors (#10009)."""
     from tests.agent_runtime.test_authoring_review_feasibility import (
@@ -1186,6 +1190,7 @@ def test_resolve_reviewer_still_refuses_a_branch_whose_only_commits_came_from_ma
 
 
 @pytest.mark.parametrize("base_name,excluded", [("main", True), ("release", False)])
+@pytest.mark.usefixtures("neon_code_review_on")
 def test_pr_mode_target_keeps_the_base_name_for_authorship_exclusion(tmp_path, monkeypatch, base_name, excluded):
     """A frozen PR target must exclude default-branch authors, and only those."""
     from lu_machinery.review import target_resolution as resolution
@@ -1292,6 +1297,7 @@ def test_pr_mode_target_keeps_the_base_name_for_authorship_exclusion(tmp_path, m
     ],
 )
 @pytest.mark.parametrize("mode", [(), ("--review-mode", "cross_family")])
+@pytest.mark.usefixtures("grok_review_on", "neon_code_review_on")
 def test_default_resolver_output_matches_retirement_golden(tmp_path, author, risk, path, digest, mode):
     import hashlib
 

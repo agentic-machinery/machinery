@@ -87,8 +87,8 @@ endpoints:
     # parent supplies a validated exact-head MCP config. Native and Cursor
     # Grok are code/infra reviewers at every risk with runtime attestation
     # and cross-family eligibility (#9769). Projects the catalog switch
-    # review_scheduler.endpoints.grok.formal_review_eligible (C-10094, #2315).
-    formal_review_eligible: true
+    # review_scheduler.endpoints.grok.formal_review_eligible (C-10094, #2315), off during the #2345 pause (#2356).
+    formal_review_eligible: false
     model_family_resolver: canonical-reviewer-resolver
   - name: cursor
     aliases: [cursor]

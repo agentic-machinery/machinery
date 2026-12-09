@@ -383,6 +383,7 @@ def test_a_requested_role_only_narrows_the_profile_risk_qualified_set(role):
 pytestmark = pytest.mark.usefixtures("configured_roots", "grok_review_on")
 
 
+@pytest.mark.usefixtures("neon_code_review_on")
 @pytest.mark.parametrize("seat, lane, other_rows", [
     (GROK_SEAT, "grok", {}),
     ("gemini-4-neon-high", "gemini", {"agy": {"health": {"healthy": True, "formal_review_healthy": True}}}),
