@@ -25,6 +25,7 @@ from tests.review.record_support import SHA as SHA, setup_record as _setup_recor
 from tests.helpers.product_tree import configured_roots as configured_roots
 from tests.agent_runtime.product_roots import agent_runtime_roots as agent_runtime_roots
 from tests.review.conftest import grok_review_on as grok_review_on  # the catalog with its Grok review switch on (#2133)
+from tests.review.conftest import neon_code_review_on as neon_code_review_on  # Neon's code/infra review outside the #2356 pause
 from tests.helpers import current_sol
 
 CURRENT_SOL = current_sol()
@@ -2748,6 +2749,7 @@ def test_detached_identity_preserves_specific_review_refusals(monkeypatch, tmp_p
 @pytest.mark.parametrize("risk", ["low", "medium"])
 @pytest.mark.parametrize("profile", ["code", "ukrainian"])
 @pytest.mark.usefixtures("agent_runtime_roots")
+@pytest.mark.usefixtures("neon_code_review_on")
 def test_gemini_verdict_records_and_gate_accepts_exact_head(monkeypatch, tmp_path, risk, profile):
     tasks, comments, calls = setup_record(monkeypatch, tmp_path, families={"openai"})
     write_task(tasks, agent="agy", model="gemini-4-neon-high", review_profile=profile,
@@ -2769,6 +2771,7 @@ def test_gemini_verdict_records_and_gate_accepts_exact_head(monkeypatch, tmp_pat
                                       ("low", "scripts/review/reviewer_resolver.py"),
                                       ("medium", ".github/workflows/ci.yml")])
 @pytest.mark.usefixtures("agent_runtime_roots")
+@pytest.mark.usefixtures("neon_code_review_on")
 def test_gemini_code_verdict_refused_before_publication(monkeypatch, tmp_path, risk, path):
     from tests.review.record_support import facts_for
 
@@ -4374,6 +4377,7 @@ def _resolve(facts):
 
 @pytest.mark.usefixtures('configured_roots', 'recorder_matcher')
 @pytest.mark.usefixtures("agent_runtime_roots")
+@pytest.mark.usefixtures("neon_code_review_on")
 def test_three_family_branch_resolves_a_pair_covering_every_commit(tmp_path, monkeypatch):
     """Defect: a branch authored by all three critical-tier families has no eligible reviewer."""
     from dataclasses import replace
@@ -4408,6 +4412,7 @@ def test_three_family_branch_resolves_a_pair_covering_every_commit(tmp_path, mon
 
 @pytest.mark.usefixtures('configured_roots', 'recorder_matcher')
 @pytest.mark.usefixtures("agent_runtime_roots")
+@pytest.mark.usefixtures("neon_code_review_on")
 def test_three_family_head_needs_an_outside_approval_for_every_family(tmp_path, monkeypatch):
     """Defect: a three-family head lands while one family's commits have no outside-family approval."""
     from lu_machinery.publish import github
@@ -4482,7 +4487,7 @@ def test_anthropic_openai_pair_resolves_as_before(tmp_path, monkeypatch):
 
 
 @pytest.mark.usefixtures('configured_roots', 'recorder_matcher')
-@pytest.mark.usefixtures("agent_runtime_roots")
+@pytest.mark.usefixtures("agent_runtime_roots", "grok_review_on")
 def test_single_google_branch_still_excludes_google(tmp_path, monkeypatch):
     """Control: the three-family pair admits a Google seat to a Google-only branch, or pairs Anthropic/Google."""
     from tests.agent_runtime.test_authoring_review_feasibility import OPUS, mini_repo

@@ -59,6 +59,7 @@ DELIVERY_BLOB = "final-delivery"
 # A placed write run's deliverable: a Git bundle of the commits it made on its start head, which main lands.
 COMMITS_BLOB = "commits"
 _JSON_MAX_DEPTH = 64
+_RECORD_TEXT_MAX = 1024  # at most this much of a remote refusal's text enters the record's error
 SETTINGS_ENV = "LU_PLACEMENT_SETTINGS"
 _SETTINGS_MAX_BYTES = 64 * 1024
 _PRIVATE_V4_NETWORKS = tuple(ipaddress.IPv4Network(cidr) for cidr in ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16"))
@@ -917,6 +918,12 @@ def validate_final_delivery(doc: object, *, key: str, sender: str, recipient: st
     return {name: str(value) for name, value in doc.items()}
 
 
+def _record_text(text: str) -> str:
+    """Remote-derived text for a record's error: printable characters only, at most ``_RECORD_TEXT_MAX``."""
+    printable = "".join(character if character.isprintable() else "?" for character in text)
+    return printable if len(printable) <= _RECORD_TEXT_MAX else printable[:_RECORD_TEXT_MAX - 1] + "…"
+
+
 def _load_json(data: bytes, code: str) -> object:
     """Remote bytes to JSON; every decode failure (encoding, syntax, depth) is the typed refusal ``code``."""
     try:
@@ -1422,7 +1429,9 @@ class PlacementRun:
         # The pre-check above already bounded the receipt's depth, so the verifier never meets a deep document.
         boundary, refusal = write_boundary.verify(task_file, record["task_id"], record["mode"])
         if refusal is not None:
-            raise PlacementImportRefused("receipt", refusal)
+            # The boundary's refusal goes into the record, as a local run records it (worker's verify step), so a
+            # placed failure says why. The staging that holds the receipt is removed when the run settles (#2325).
+            raise PlacementImportRefused(f"receipt: {_record_text(refusal)}")
         os.replace(receipt_path, staged / RECEIPT_BLOB)
         return boundary
 

@@ -38,9 +38,8 @@ def test_endpoint_registry_formal_review_eligibility_is_fail_closed() -> None:
     assert by_name["claude"].formal_review_eligible is True
     assert by_name["codex"].formal_review_eligible is True
     assert "glm-local" not in by_name
-    # Native Grok projects the catalog's formal review switch, on since C-10094 (#2315);
-    # Cursor pins no review model (#9488), so it is not formal review.
-    assert by_name["grok"].formal_review_eligible is True
+    # Native Grok projects the catalog's formal review switch (test_fleet_endpoint_eligibility_is_a_projection_of_
+    # model_catalog binds it); Cursor pins no review model (#9488), so it is not formal review.
     assert by_name["cursor"].formal_review_eligible is False
 
     assert "kimi" not in by_name

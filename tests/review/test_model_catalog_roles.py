@@ -19,7 +19,7 @@ from lu_machinery.review.model_catalog import (
     retired_model_refusal,
     validate_catalog,
 )
-from lu_machinery.review.reviewer_resolver import ResolverInputs, resolve_reviewer
+from lu_machinery.review.reviewer_resolver import REVIEW_CANDIDATES, ResolverInputs, evaluate_candidate, resolve_reviewer
 from lu_machinery.review.role_resolution import expanded_legacy_view
 from tests.claude_route_accounts import HOST_ACCOUNT
 from tests.review.test_model_catalog import (
@@ -34,8 +34,6 @@ from tests.review.test_model_catalog import (
 from tests.review.test_model_catalog import (
     CURRENT_CATALOG_REVIEW_DATE,
     FIXED_NOW,
-    GROK_REVIEW_CANDIDATE,
-    UKRAINIAN_REVIEW_CANDIDATES,
     assert_frozen_surfaces,
     encode,
     observed,
@@ -122,12 +120,18 @@ def test_wire_ids_belong_to_identity_and_transport_and_opus_has_native_and_agy_p
         "native_claude": "claude-opus-5-5",
         "agy": "claude-opus-5-5-high",
     }
-    expected_candidates = deepcopy(APPROVED_BASELINE["catalog"]["review_candidates"])
-    expected_candidates.pop("muse", None)
-    expected_candidates["grok-4.7-native"] = GROK_REVIEW_CANDIDATE
-    for name in UKRAINIAN_REVIEW_CANDIDATES:
-        expected_candidates[name]["review_profiles"].append("ukrainian")
-    assert approved_dispatcher_spelling(expanded_legacy_view(catalog)["review_candidates"]) == expected_candidates
+    # #2356: the shipped catalog keeps Neon off formal code and infra review and on Ukrainian review.
+    # (The expanded review_candidates rows are compared in full by assert_frozen_surfaces.)
+    neon = REVIEW_CANDIDATES["gemini-4-neon-high"]
+    for profile in ("code", "infra", "ukrainian"):
+        result = evaluate_candidate(neon, ResolverInputs(
+            author_model=CURRENT_SOL, review_profile=profile, domain=profile, risk="medium",
+            routing_snapshot={}, claude_account=HOST_ACCOUNT,
+        ))
+        if profile == "ukrainian":
+            assert result.status == "eligible", result.reason
+        else:
+            assert result.status == "excluded" and result.reason.startswith("review profile exclusion"), result.reason
 
 
 def test_launch_explicitly_pins_current_review_models():
@@ -439,6 +443,7 @@ def test_catalog_file_path_cli_in_clean_environment(tmp_path, args, expected_sta
         assert result.stderr == ""
 
 
+@pytest.mark.usefixtures("grok_review_on", "neon_code_review_on")
 @pytest.mark.parametrize("index", range(len(APPROVED_INPUTS["reviewer"])))
 def test_frozen_complete_reviewer_receipts(index, tmp_path, monkeypatch):
     case = deepcopy(APPROVED_INPUTS["reviewer"][index])
@@ -471,7 +476,7 @@ def test_frozen_complete_reviewer_receipts(index, tmp_path, monkeypatch):
     assert res == expected
 
 
-@pytest.mark.usefixtures("grok_review_on")
+@pytest.mark.usefixtures("grok_review_on", "neon_code_review_on")
 def test_review_rotation_grok_1127_equal_peer_group_and_rotation():
     """Defect class: catalog order pinning one reviewer or leaking author/capped/excluded seats."""
     from lu_machinery.review.reviewer_resolver import REVIEW_CANDIDATES, candidate_dispatch_model

@@ -23,6 +23,7 @@ from lu_machinery.dispatcher import git as git_module
 from lu_machinery.publish import github as publisher
 from lu_machinery.release_cut import Cut, CutError, main, preflight, record_changelog, release_notes
 from lu_machinery.review import contract_canary
+from tests.review.conftest import neon_code_review_on as neon_code_review_on  # Neon's code/infra review outside #2356
 
 HEAD = "a" * 40
 TAG_COMMIT = "b" * 40
@@ -4145,6 +4146,7 @@ def test_release_review_dispatches_real_resolver_seat_and_refuses_unrecordable_s
         ("post-release", "machinery", "agentic-machinery/machinery", 2199, "release/start-0.1.99", "critical"),
     ],
 )
+@pytest.mark.usefixtures("neon_code_review_on")
 def test_release_review_ignores_unrecordable_completed_tasks_and_reuses_recordable_ones(
     tmp_path, monkeypatch, kind, fleet_key, slug, pr_num, branch, risk,
 ):

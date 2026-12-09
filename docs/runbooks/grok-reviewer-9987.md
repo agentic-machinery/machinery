@@ -1,7 +1,8 @@
 # Native Grok reviewer permission incompatibility (#9987)
 
 This runbook records the historical native `grok` CLI permission probe.
-The current Grok dispatch uses xAI's Grok CLI. Formal Grok review is on (C-10094).
+The current Grok dispatch uses xAI's Grok CLI. Formal Grok review is controlled by
+`review_scheduler.endpoints.grok.formal_review_eligible` (C-10094).
 See [Grok review routing](grok-formal-cf-isolation.md) for the current gate.
 
 The retained native profile used `auto` with unconditional `Bash`, `Write`,

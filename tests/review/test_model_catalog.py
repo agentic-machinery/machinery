@@ -1138,13 +1138,6 @@ CURRENT_BASELINE = approved_need_login_1893_baseline(approved_review_effort_1667
 CURRENT_INPUTS = _V2_BASELINE["inputs"]
 CURRENT_CATALOG_REVIEW_DATE = "2026-11-23"
 
-GROK_REVIEW_CANDIDATE = {
-    "model_id": "grok-4.7", "route": "grok", "transport": "native_grok",
-    "invocation": ".venv/bin/python scripts/dispatch.py dispatch --agent grok --model grok-4.7 --effort high",
-    "review_profiles": ["code", "infra"], "capabilities": ["code_review"],
-    "suitability_roles": ["standard_review", "critical_review"],
-}
-
 MUSE_REVIEW_CANDIDATE = {
     "model_id": "muse-wonder-full-1.0", "route": "muse", "transport": "native_muse",
     "invocation": ".venv/bin/python scripts/dispatch.py dispatch --agent muse --model muse-wonder-full-1.0 --effort high --contributor-mode off",
@@ -1268,6 +1261,15 @@ def assert_frozen_surfaces(actual, *, surfaces):
             }
             for candidate in UKRAINIAN_REVIEW_CANDIDATES:
                 expected["review_candidates"][candidate]["review_profiles"].append("ukrainian")
+            # #2356 (operator 2026-12-09): Neon reviews only Ukrainian until the Gemini pool reset
+            # (2026-12-12T21:51Z); the restore removes this overlay with the catalog line.
+            expected["review_candidates"]["gemini-4-neon-high"]["review_profiles"] = ["ukrainian"]
+            # #2356 (claude-cto 2026-12-09): Grok formal review is paused until #2345 is fixed and its contract
+            # canary passes; the restore removes this overlay with the catalog switch.
+            expected["review_scheduler"]["endpoints"]["grok"].update(
+                formal_review_eligible=False,
+                formal_review_exclusion_reason="native Grok formal review is paused until its setup failure is fixed (#2345)",
+            )
             # Savant's routes (read-only trials, public write drafts #898) leave the formal reviewer receipts intact.
             savant = value["models"].pop("subq-savant-1.4")
             assert hashlib.sha256(encode(savant)).hexdigest() == "0c013acfe25090931cd2207a48c531e8e82da1c9fde0d731a51d23101c939679"

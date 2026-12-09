@@ -14,6 +14,7 @@ from lu_machinery.dispatcher.providers import cursor, load, muse, opencode
 from lu_machinery.dispatcher.types import TaskSpec
 from lu_machinery.review.verdict_parser import recognized_verdicts
 from tests.helpers.product_tree import configured_roots  # noqa: F401
+from tests.review.conftest import grok_review_off, grok_review_on  # noqa: F401  (the catalog's one Grok review switch)
 
 
 
@@ -1208,15 +1209,15 @@ def test_grok_attests_only_the_runtime_reported_model_of_a_finished_turn(tmp_pat
     ("read-only", {"pinned_head": "a" * 40}, "medium", False, None),  # a canary is no review of record
     ("workspace-write", {}, "low", False, None),
 ])
-def test_grok_runs_only_the_native_build_and_reviews_only_at_the_bound_effort(tmp_path, monkeypatch, mode, options,
+def test_grok_runs_only_the_native_build_and_reviews_only_at_the_bound_effort(tmp_path, request, mode, options,
                                                                                effort, switch, refusal):
     """Defect class (#2133): a grok task starts the unified 2.x build or an unknown binary, runs a model the
     native CLI does not admit, or becomes a review of record while the catalog's switch is off or at an effort
     its receipt does not bind."""
     from lu_machinery.dispatcher.providers import grok
 
-    assert grok.formal_review_admitted() is True  # the shipped catalog turns the switch on (C-10094, #2315)
-    monkeypatch.setattr(grok, "formal_review_admitted", lambda: switch)
+    # The catalog's one Grok review switch, set in the resolver candidates the provider's admission reads.
+    request.getfixturevalue("grok_review_on" if switch else "grok_review_off")
 
     prompt = tmp_path / "prompt.txt"
     prompt.write_text("review\n", encoding="utf-8")
@@ -1267,7 +1268,8 @@ def test_grok_launch_argv_has_no_refused_add_dir(tmp_path, monkeypatch, mode):
     assert f'"tasks_dir": "{tasks.resolve()}"' in launch  # the run reads its inputs by absolute path
 
 
-def test_grok_read_only_review_invocation_refused_at_setup(tmp_path, monkeypatch):
+@pytest.mark.usefixtures("grok_review_on")
+def test_grok_read_only_review_invocation_refused_at_setup(tmp_path, monkeypatch, request):
     """Defect class (#2345): a Grok read-only review the resolver assigns is refused at setup and its task record
     names only ``ValueError``, never the check that refused. Every review profile the catalog's formal Grok seat
     takes builds through the dispatcher's own launch path, and each Grok setup refusal records its typed code."""
@@ -1278,7 +1280,7 @@ def test_grok_read_only_review_invocation_refused_at_setup(tmp_path, monkeypatch
     profiles = sorted({profile for candidate in REVIEW_CANDIDATES.values()
                        if candidate.route == "grok" and candidate.formal_review_eligible
                        for profile in candidate.review_profiles})
-    assert profiles  # the shipped catalog admits Grok to formal review (C-10094)
+    assert profiles  # the catalog with its Grok switch on admits Grok to formal review (C-10094)
     monkeypatch.setenv("PATH", str(_cursor_cli(tmp_path / "native", NATIVE_GROK_BANNER, "grok")))
     prompt = tmp_path / "prompt.txt"
     prompt.write_text("review\n", encoding="utf-8")
@@ -1305,7 +1307,7 @@ def test_grok_read_only_review_invocation_refused_at_setup(tmp_path, monkeypatch
     with monkeypatch.context() as missing:
         missing.setenv("PATH", str(tmp_path / "empty"))
         refused.append(refusal("binary"))
-    monkeypatch.setattr(grok, "formal_review_admitted", lambda: False)  # a release whose catalog switch is off
+    request.getfixturevalue("grok_review_off")  # a release whose catalog switch is off
     refused.append(refusal("switch"))
     assert refused == [
         ("provider_setup_refused: grok_review_effort_refused (ValueError)", "effort"),
@@ -1341,3 +1343,28 @@ def test_placed_write_launch_loads_no_sources_server(tmp_path, monkeypatch, agen
     prompt.write_text("Use mcp__sources__verify_words.\n", encoding="utf-8")
     with pytest.raises(ValueError, match=f"{agent}_sources_undeclared"):
         provider.build(spec, {})
+
+
+def test_grok_review_reply_keeps_narration_before_a_tool_call_and_fails_the_receipt_gate():
+    """Defect class (#2345): a Grok read-only review that says what it will read, calls a tool, then answers with the
+    findings object is refused by the receipt gate, because its reply joins every assistant message instead of only
+    the final turn. The recorded stream's framing carries a canonical receipt as its final message."""
+    from lu_machinery.dispatcher import worker
+    from lu_machinery.dispatcher.providers import grok
+
+    receipt = json.dumps({"schema_version": "code-review-findings.v1", "findings": [], "overall": {
+        "correctness": "correct", "explanation": "No defect verified.", "confidence": 0.8, "review_complete": True}})
+    events = [json.loads(line) for line in (GROK_FIXTURES / "streaming-messages-multi.jsonl").read_text(
+        encoding="utf-8").splitlines()]
+    assert [event["type"] for event in events] == ["system", "assistant", "user", "assistant", "result"]
+    assert events[1]["message"]["content"][1] == {"type": "text", "text": "I'll read `note.txt` first."}
+    events[3]["message"]["content"] = [{"type": "text", "text": receipt}]
+    events[4]["result"] = receipt
+    review = {"schema_version": 2, "require_review_verdict": True, "review_profile": "code"}
+
+    parsed = grok.parse("".join(json.dumps(event) + "\n" for event in events), "", 0, None)
+    assert (parsed.error, parsed.text, worker._receipt_failure(review, parsed.text)) == (None, receipt, None)
+    # A tool result the model never answered leaves no reply: narration is never promoted to one.
+    unanswered = grok.parse("".join(json.dumps(event) + "\n" for event in (*events[:3], {**events[4], "result": ""})),
+                            "", 0, None)
+    assert (unanswered.text, unanswered.error) == (None, "grok: missing final text")

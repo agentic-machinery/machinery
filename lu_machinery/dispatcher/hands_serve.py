@@ -126,7 +126,8 @@ class ServeSettings:
             if (not isinstance(url, str) or not _URL.fullmatch(url) or not isinstance(path, Path)
                     or not path.is_absolute()):
                 raise ValueError("repositories maps an origin URL to an absolute checkout path")
-        if not _SLICE.fullmatch(self.runner_slice):
+        if not _SLICE.fullmatch(self.runner_slice) or "" in self.runner_slice.removesuffix(".slice").split("-"):
+            # systemd.unit(5): a dash in a slice name is a nesting step, never doubled, leading or trailing.
             raise ValueError("runner_slice must name a slice unit")
         for name in ("put_quota_bytes", "chunk_bytes", "stop_timeout_s", "lock_timeout_s", "systemd_timeout_s",
                      "git_timeout_s", "tombstone_retention_s"):
@@ -398,7 +399,8 @@ class Host:
         """The C3 contract's ``hello`` (``hands_ssh.HELLO_FIELDS``) and this server's name.
 
         ``available_cpu`` is the CPUs this process may run on less the one-minute load average, never below 0.
-        A missing runner slice reads 0 bytes: main then deducts the whole runner reservation, never less.
+        ``runner_slice`` is read at its nested cgroup path (``slice_cgroup``). A slice with no cgroup is inactive
+        and uses no memory: it reads 0 bytes, and main then deducts the whole runner reservation, never less.
         """
         ops_slice = self._memory_current(f"user.slice/user-{os.getuid()}.slice")
         if ops_slice is None:
@@ -409,7 +411,7 @@ class Host:
             "available_memory_bytes": _meminfo("MemAvailable"),
             "available_cpu": max(0.0, len(os.sched_getaffinity(0)) - os.getloadavg()[0]),
             "ops_slice_memory_bytes": ops_slice,
-            "runner_slice_memory_bytes": self._memory_current(self.settings.runner_slice) or 0,
+            "runner_slice_memory_bytes": self._memory_current(slice_cgroup(self.settings.runner_slice)) or 0,
         }
 
     def _memory_current(self, cgroup: str) -> int | None:
@@ -839,6 +841,13 @@ class Host:
                  *(("product_clone", clone) for clone in self.settings.repositories.values()),
                  ("runtime", Path(sys.prefix)), ("home", Path(os.path.expanduser("~")))]
         return next((name for name, root in roots if root.is_absolute() and path.is_relative_to(root)), "other")
+
+
+def slice_cgroup(name: str) -> str:
+    """The cgroup path of slice unit ``name`` below the cgroup root: each dash is a nesting step, so
+    ``a-b.slice`` is ``a.slice/a-b.slice`` (systemd.slice(5), systemd.unit(5) "Slice units")."""
+    parts = name.removesuffix(".slice").split("-")
+    return "/".join("-".join(parts[:depth]) + ".slice" for depth in range(1, len(parts) + 1))
 
 
 def _main_exit_status(env: Mapping[str, str]) -> int | None:

@@ -327,6 +327,7 @@ def test_explicit_review_risk_selected_agy_cannot_bypass_declaration(monkeypatch
         assert calls == [None, {"agents": {}}]
 
 
+@pytest.mark.usefixtures("neon_code_review_on")
 @pytest.mark.parametrize("risk", ["low", "medium"])
 @pytest.mark.parametrize("path_kind", ["changed", "owned"])
 def test_explicit_review_risk_security_floor_excludes_agy(risk, path_kind):
@@ -455,6 +456,7 @@ def test_the_fallback_guard_detects_a_kimi_destination():
 # --- #9739: runtime review admission excludes every branch author ---------------------------------
 
 
+@pytest.mark.usefixtures("neon_code_review_on")
 def test_review_admission_uses_complete_branch_authorship_like_the_recorder(tmp_path, monkeypatch):
     from lu_machinery.agent_runtime.target_admission import ReviewAdmissionRefused
     from lu_machinery.review import record_cf_verdict as recorder

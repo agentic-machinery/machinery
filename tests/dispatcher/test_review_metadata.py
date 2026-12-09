@@ -16,6 +16,7 @@ from lu_machinery.review import record_cf_verdict as cf
 from lu_machinery.review.subject_seat import classify_owned_path
 from tests.helpers import current_sol
 from tests.helpers.product_tree import configured_roots  # noqa: F401
+from tests.review.conftest import neon_code_review_on  # noqa: F401  (Neon's code/infra review outside the #2356 pause)
 
 CURRENT_SOL = current_sol()
 
@@ -427,6 +428,7 @@ pytestmark = pytest.mark.usefixtures("configured_roots")
     ("agy", "gemini-4-neon-high", ("--pr", "44"), None),
     ("codex", CURRENT_SOL, ("--pr", "44", "--review-author-model", CURRENT_SOL), None),
 ])
+@pytest.mark.usefixtures("neon_code_review_on")
 def test_mislabelled_review_dispatch_cannot_avoid_the_critical_floor(dispatch, monkeypatch, tmp_path, capsys,
                                                                   agent, model, flags, refusal):
     """Defect class: mislabelled review dispatch avoids the critical floor (#58)."""

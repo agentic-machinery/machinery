@@ -1379,6 +1379,7 @@ def test_resolve_reviewer_subject_seat_blocks_codex_for_its_adapter():
         ("agy_hooks/pending_orders_inject.sh", "agy"),
     ],
 )
+@pytest.mark.usefixtures("neon_code_review_on")
 def test_extracted_seat_boundary_paths_preserve_subject_exclusion(path, seat):
     """A legacy path or a missing package file must still identify the governed seat."""
     canonical = f"lu_machinery/{path}"
@@ -1981,6 +1982,7 @@ _HIGH_DENOMINATOR = {
 }
 
 
+@pytest.mark.usefixtures("neon_code_review_on")
 @pytest.mark.usefixtures('configured_roots')
 @pytest.mark.parametrize("key", sorted(_HIGH_DENOMINATOR))
 def test_high_risk_resolves_to_sol_or_opus(key):
@@ -2086,6 +2088,7 @@ def test_security_floor_cannot_be_bypassed_by_pin_custom_ladder_or_direct_evalua
     assert pinned.selected is None and pinned.fail_closed_reason
 
 
+@pytest.mark.usefixtures("neon_code_review_on")
 @pytest.mark.usefixtures("configured_roots")
 @pytest.mark.parametrize("profile", ["code", "infra"])
 def test_critical_ladder_admits_neon_for_non_google_authors_and_excludes_google_authors(profile):
@@ -2167,6 +2170,7 @@ def test_security_qualified_reviewer_unavailable_refuses_without_downgrade(launc
     assert all(entry.reason for entry in result.trace)
 
 
+@pytest.mark.usefixtures("neon_code_review_on")
 @pytest.mark.usefixtures('configured_roots')
 @pytest.mark.parametrize("launcher_path", ["lu_machinery/dispatch.py", "scripts/delegate.py"])
 def test_security_subject_seat_exclusion_still_binds(launcher_path):
@@ -2443,6 +2447,7 @@ def _complete(families, *, risk="medium", author_model="", author_family=None, p
     )
 
 
+@pytest.mark.usefixtures("neon_code_review_on")
 @pytest.mark.usefixtures('configured_roots')
 def test_complete_author_set_excludes_every_member_not_only_the_latest():
     from lu_machinery.review.reviewer_resolver import ResolverInputs
