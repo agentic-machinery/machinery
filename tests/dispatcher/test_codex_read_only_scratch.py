@@ -1042,6 +1042,54 @@ def _installed_review_schema_fixture(tmp_path: Path):
     )
 
 
+def test_review_schema_binds_through_a_link_above_the_package_not_inside_it(tmp_path, monkeypatch):
+    """Defect class (#2325): the packaged review schema is refused when its package is imported through a link
+    above it. A peer server imports its release through ``.venv -> .releases/runtime/<release>``, so every placed
+    formal review (``--require-review-verdict``) failed before launch with a bare ``ValueError``. A link at the
+    package directory or below it is still refused, with a typed reason, by both packaged-schema readers."""
+    from lu_machinery.dispatcher import output_schema
+    from lu_machinery.review import review_contract
+
+    name = "code-review-findings.v1.schema.json"
+    payload = review_contract._packaged_review_schema().read_bytes()
+    release = tmp_path / "releases" / "runtime"
+    (release / "lu_machinery" / "schemas").mkdir(parents=True)
+    (release / "lu_machinery" / "schemas" / name).write_bytes(payload)
+    (tmp_path / "venv").symlink_to(release)
+    monkeypatch.setattr(output_schema, "_shadowed_installed_package_root", lambda: None)
+    monkeypatch.setattr(review_contract, "_packaged_review_schema",
+                        lambda: tmp_path / "venv" / "lu_machinery" / "schemas" / name)
+    options = output_schema.bind_review_schema(None, tmp_path)
+    assert options["output_schema_path"] == str(release / "lu_machinery" / "schemas" / name)
+    assert output_schema.load({**options, "require_review_verdict": "True", "review_profile": "code"})
+
+    inside = tmp_path / "inside" / "lu_machinery"
+    inside.mkdir(parents=True)
+    (inside / "schemas").symlink_to(release / "lu_machinery" / "schemas")
+    (tmp_path / "root-link").mkdir()
+    (tmp_path / "root-link" / "lu_machinery").symlink_to(release / "lu_machinery")  # the package directory itself
+    dangling = tmp_path / "dangling" / "lu_machinery" / "schemas"
+    dangling.mkdir(parents=True)
+    (dangling / name).symlink_to(tmp_path / "absent.json")
+    (tmp_path / "missing-link").mkdir()
+    (tmp_path / "missing-link" / "lu_machinery").symlink_to(tmp_path / "absent-package")
+    # Present, missing behind a linked package, and a dangling schema link: each is the link refusal (round 3 F2).
+    for linked in (inside / "schemas" / name, tmp_path / "root-link" / "lu_machinery" / "schemas" / name,
+                   tmp_path / "missing-link" / "lu_machinery" / "schemas" / name, dangling / name):
+        monkeypatch.setattr(review_contract, "_packaged_review_schema", lambda linked=linked: linked)
+        with pytest.raises(ValueError, match="review_output_schema_symlink"):
+            output_schema.bind_review_schema(None, tmp_path)
+    # The installed copy a checkout run selects (shadowed package) keeps the same boundary.
+    parts = ("schemas", name)
+    assert output_schema._read_packaged_under(release / "lu_machinery", parts)[1] == payload
+    linked_parent = output_schema._read_packaged_under(tmp_path / "venv" / "lu_machinery", parts)
+    assert linked_parent == (release / "lu_machinery" / "schemas" / name, payload)
+    for root in (tmp_path / "root-link" / "lu_machinery", inside):
+        monkeypatch.setattr(output_schema, "_shadowed_installed_package_root", lambda root=root: root)
+        with pytest.raises(ValueError, match="review_output_schema_symlink"):
+            output_schema.bind_review_schema(None, tmp_path)
+
+
 def test_review_schema_binds_installed_release_from_primary_checkout(tmp_path):
     """Denominator case 1 (#1648): primary checkout binds installed review schema and refuses differing --output-schema.
 

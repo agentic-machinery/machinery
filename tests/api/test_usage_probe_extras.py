@@ -91,6 +91,7 @@ def _probe(monkeypatch, payloads, lane, *, error=None):
             return NOW
 
     monkeypatch.setattr(probes, "datetime", Clock)
+    monkeypatch.setattr(state_router, "datetime", Clock)
     monkeypatch.setattr(probes, "_agy_cli_bin", lambda: "fixture-agy")
     outcome = {"outcome": "data", "record": payloads.get(lane)}
     if error:
@@ -187,8 +188,11 @@ def test_codex_credit_edges(monkeypatch, tmp_path, capsys, payloads, case):
     budget, human = _api_cli(monkeypatch, tmp_path, capsys, "codex", result)
     info = budget["agents"]["codex"]
     if case == "missing":
-        assert info["reset_credits"] is None and info["credit_balance"] is None
-        assert "free full resets: available=unknown" in human and "balance=unknown" in human
+        assert info["reset_credits"] == {
+            "status": "unavailable", "reason_code": "source_unavailable", "source": "codex_native",
+        }
+        assert info["credit_balance"] is None
+        assert "free full resets: unavailable (source_unavailable, codex_native)" in human and "balance=unknown" in human
     else:
         assert info["reset_credits"]["available_count"] == 0
         assert "free full resets: available=0" in human

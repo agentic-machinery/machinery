@@ -362,3 +362,66 @@ def test_monitor_route_reads_each_model_stats_input_once_for_both_weeks(
     read_at = body["freshness"]["model_stats_read_at"]
     assert datetime.fromisoformat(read_at).tzinfo is not None
     assert historical.json()["freshness"]["model_stats_read_at"] == read_at
+
+
+def _anomaly_report() -> dict[str, Any]:
+    """One stratum the live medium-risk code cell resembles, with the counts the scan reads and nothing else."""
+    reviewers = [
+        ("gpt-6.2-sol", 15, 80), ("claude-opus-5-5", 88, 103), ("gemini-4-neon", 59, 90), ("grok-4.7", 28, 35),
+    ]
+    return {
+        "window": {"days": 7, "since": "2026-12-02T00:00:00+00:00", "until": "2026-12-09T00:00:00+00:00"},
+        "overall": {"approved": 190, "prs": 308},
+        "coverage": {"publications": {}},
+        "by_task_family_and_risk": [{
+            "task_family": "code", "risk_tier": "medium", "approved": 190, "prs": 308,
+            "by_reviewer": [
+                {"reviewer": name, "approved": approved, "prs": total, "extra_round_prs": 0, "extra_rounds": 0}
+                for name, approved, total in reviewers
+            ],
+        }],
+        "reviewer_findings": [],
+        "family_pairs": [],
+        "family_pair_findings": [],
+    }
+
+
+def test_outlier_not_flagged() -> None:
+    """Defect class: outlier not flagged.
+
+    A reviewer whose approval rate is the unique low extreme against adequate peers must be flagged, and the
+    peers of that extreme must not be flagged with it.
+    """
+    from lu_machinery.telemetry.anomaly_report import build_anomaly, rate_outliers
+
+    groups = [("gpt-6.2-sol", 15, 80), ("claude-opus-5-5", 88, 103), ("gemini-4-neon", 59, 90), ("grok-4.7", 28, 35)]
+    flags = rate_outliers(groups)
+    assert [row["name"] for row in flags] == ["gpt-6.2-sol"]
+    assert flags[0]["direction"] == "lower"
+    anomaly = build_anomaly(_anomaly_report(), None)
+    assert [(row["name"], row["direction"]) for row in anomaly["approval_outliers"]] == [("gpt-6.2-sol", "lower")]
+    assert anomaly["pools"]["reason"] == "pool_pace_not_requested"
+    assert anomaly["finding_outcome_outliers"] == []
+
+
+def test_small_sample_flagged() -> None:
+    """Defect class: small sample flagged.
+
+    An extreme rate on too few reviews, or on a sample the normal approximation does not cover, is not a flag.
+    """
+    from lu_machinery.telemetry.anomaly_report import rate_outliers
+
+    assert rate_outliers([("solo", 0, 9), ("peers", 80, 100)]) == []
+    # n is 10, but min(n) * min(p, 1-p) is under 5, so the approximation does not hold.
+    assert rate_outliers([("solo", 1, 10), ("peers", 10, 10)]) == []
+
+
+def test_balanced_peers_flagged() -> None:
+    """Defect class: balanced peers flagged.
+
+    Peers whose rates sit next to each other, and peers with the same rate, are not outliers.
+    """
+    from lu_machinery.telemetry.anomaly_report import rate_outliers
+
+    assert rate_outliers([("a", 40, 50), ("b", 42, 50), ("c", 38, 50)]) == []
+    assert rate_outliers([("a", 40, 50), ("b", 40, 50)]) == []

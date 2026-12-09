@@ -67,7 +67,9 @@ def _installed_package_root() -> Path | None:
         return None
     for location in spec.submodule_search_locations:
         try:
-            return Path(location).resolve(strict=True)
+            # The parent resolved, the package directory itself not: a linked package root stays a link, which
+            # ``_read_packaged_under`` refuses.
+            return Path(location).parent.resolve(strict=True) / Path(location).name
         except OSError:
             continue
     return None
@@ -105,10 +107,11 @@ def _shadowed_installed_package_root() -> Path | None:
 
 
 def _read_packaged_under(root: Path, relative_parts: tuple[str, ...]) -> tuple[Path, bytes]:
-    """Resolve and read ``root / relative_parts`` without following symlinks (uv hard links allowed)."""
-    resolved_root = root.resolve(strict=True)
+    """Read ``root / relative_parts`` following no symlink from the package root ``root`` down (uv hard links
+    allowed); ``root``'s parents may be links, ``root`` itself may not."""
     dir_flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
     file_flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC | getattr(os, "O_NONBLOCK", 0)
+    resolved_root = root.parent.resolve(strict=True) / root.name
     fd = os.open(resolved_root, dir_flags)
     try:
         for part in relative_parts[:-1]:
@@ -130,8 +133,32 @@ def _read_packaged_under(root: Path, relative_parts: tuple[str, ...]) -> tuple[P
     return resolved_root.joinpath(*relative_parts), payload
 
 
+_SYMLINK_REFUSAL = "review_output_schema_symlink: the packaged review schema path has a link at or below the package"
+
+
+def _link_at_or_below(root: Path, parts: tuple[str, ...]) -> bool:
+    """Whether the package directory ``root`` or a directory or file below it on the way to ``parts`` is a link."""
+    return any(root.joinpath(*parts[:depth]).is_symlink() for depth in range(len(parts) + 1))
+
+
+def _canonical_packaged(resource: Path) -> Path:
+    """The resolved path of the packaged resource ``resource``: the package directory, then ``SCHEMA_RELATIVE_PATH``.
+    A link above the package directory (a release runtime, such as a ``.venv`` that names its release directory, as a
+    peer server imports it) is the install layout; a link at the package directory or below it is refused (#2325).
+    An unresolvable path raises ``OSError``."""
+    candidate = Path(os.path.abspath(resource))
+    depth = len(SCHEMA_RELATIVE_PATH.split("/")) + 1  # the package directory and the parts below it
+    # Read the links before resolving, so a linked package with a missing or dangling schema still says so.
+    if _link_at_or_below(candidate.parents[depth - 2], candidate.parts[-(depth - 1):]):
+        raise ValueError(_SYMLINK_REFUSAL)
+    resolved = candidate.resolve(strict=True)
+    if resolved != candidate.parents[depth - 1].resolve(strict=True).joinpath(*candidate.parts[-depth:]):
+        raise ValueError(_SYMLINK_REFUSAL)
+    return resolved
+
+
 def _is_installed_review_schema(path: Path) -> bool:
-    """Whether ``path`` is the installed release's packaged findings schema (without symlinks)."""
+    """Whether ``path`` is the installed release's packaged findings schema, by its resolved path."""
     try:
         candidate = Path(os.path.abspath(path))
         resolved = candidate.resolve(strict=True)
@@ -150,20 +177,23 @@ def _is_installed_review_schema(path: Path) -> bool:
     if not isinstance(resource, Path):
         return False
     try:
-        resource_abs = Path(os.path.abspath(resource))
-        resource_resolved = resource_abs.resolve(strict=True)
-    except OSError:
+        resource_resolved = _canonical_packaged(resource)
+    except (OSError, ValueError):
         return False
-    return resource_resolved == resource_abs and resolved == resource_resolved and is_packaged_review_schema(resolved)
+    return resolved == resource_resolved and is_packaged_review_schema(resolved)
 
 
 def _read_installed_review_schema() -> tuple[Path, bytes]:
     """Return ``(canonical_path, bytes)`` of the installed release's packaged review schema."""
     shadowed = _shadowed_installed_package_root()
     if shadowed is not None:
+        parts = tuple(SCHEMA_RELATIVE_PATH.split("/"))
         try:
-            return _read_packaged_under(shadowed, tuple(SCHEMA_RELATIVE_PATH.split("/")))
+            return _read_packaged_under(shadowed, parts)
         except OSError as exc:
+            # The no-follow open refused a link (PR 2370 F2): say so, as the direct reader does.
+            if _link_at_or_below(shadowed, parts):
+                raise ValueError(_SYMLINK_REFUSAL) from exc
             raise ValueError(
                 "review_output_schema_unavailable: installed packaged review schema is not a readable regular file"
             ) from exc
@@ -171,14 +201,11 @@ def _read_installed_review_schema() -> tuple[Path, bytes]:
     if not isinstance(resource, Path):
         raise ValueError("review_output_schema_unavailable: packaged review schema has no filesystem path")
     try:
-        candidate = Path(os.path.abspath(resource))
-        resolved = candidate.resolve(strict=True)
+        resolved = _canonical_packaged(resource)
     except OSError as exc:
         raise ValueError(
             "review_output_schema_unavailable: installed packaged review schema is not a readable regular file"
         ) from exc
-    if resolved != candidate:
-        raise ValueError("output schema path must not traverse symlinks")
     try:
         payload = packaged_review_schema_bytes()
     except OSError as exc:

@@ -813,14 +813,36 @@ class Host:
                                               worktree=run / "checkout", run_dir=launch / "out",
                                               peer_state=self.root, blobs=blobs)
         except (Refusal, placement.PlacementError) as exc:
-            print(f"hands_serve: {exc.code}", file=sys.stderr)
+            self._exec_failed(h, n, f"hands_serve: {exc.code}")
         except OSError as exc:
             reason = errno.errorcode.get(exc.errno, "unknown") if isinstance(exc.errno, int) else "unknown"
-            print(f"hands_serve: exec_failed: {type(exc).__name__} reason={reason} "
-                  f"path={self._path_category(h, exc.filename)}", file=sys.stderr)
+            self._exec_failed(h, n, f"hands_serve: exec_failed: {type(exc).__name__} reason={reason} "
+                                    f"path={self._path_category(h, exc.filename)}")
         except ValueError as exc:
-            print(f"hands_serve: exec_failed: {type(exc).__name__}", file=sys.stderr)
+            # Only the leading typed code of the message (worker's provider-setup rule); its detail can name paths.
+            code = worker._MESSAGE_REFUSAL_CODE.match(exc.args[0]) if (
+                len(exc.args) == 1 and type(exc.args[0]) is str) else None
+            suffix = f" code={code.group(1)}" if code is not None and "_" in code.group(1) else ""
+            self._exec_failed(h, n, f"hands_serve: exec_failed: {type(exc).__name__}{suffix}")
         return 2
+
+    def _exec_failed(self, h: str, n: int, line: str) -> None:
+        """Log why exec ended before its provider, to the peer's journal and to the launch's sealed ``stderr``.
+
+        The seal then lists ``stderr`` without a receipt, and main records this line as the run's error instead of
+        a bare ``seal_invalid``. Best effort: a launch directory that is gone or not a plain directory keeps the
+        journal line only.
+        """
+        print(line, file=sys.stderr)
+        with suppress(OSError):
+            out = os.open(self.launch_dir(h, n) / "out", os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
+            try:
+                flags = os.O_WRONLY | os.O_APPEND | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC
+                fd = os.open("stderr", flags, 0o600, dir_fd=out)
+            finally:
+                os.close(out)
+            with os.fdopen(fd, "a", encoding="utf-8") as stream:
+                stream.write(line + "\n")
 
     def _path_category(self, h: str, filename: object) -> str:
         """Which kind of path an exec ``OSError`` names, never the path itself: the journal is the peer's log.

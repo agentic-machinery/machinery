@@ -45,6 +45,9 @@ from lu_machinery.dispatcher import pool_pace as dispatch_pace
 from lu_machinery.fleet import capacity_pick, credit_lane
 from lu_machinery.fleet.prepaid_status import CODEX_API_ESTIMATE_SOURCE, codex_api_credit_estimate
 from lu_machinery.fleet.reset_reserve import (
+    RESET_CREDIT_REASONS,
+    RESET_CREDIT_SOURCES,
+    RESET_OBSERVATIONS,
     codex_is_threatened,
     codex_reset_reserve_eligible,
     load_reset_reserve,
@@ -80,6 +83,7 @@ from .state_helpers import (
     cache_get_or_compute,
     cache_get_or_compute_async,
     cache_get_stored,
+    cache_invalidate,
     ctx_scoped_ttl_key,
     schedule_cache_refresh,
 )
@@ -830,6 +834,18 @@ _LANE_POOLS = {"claude": "claude:a", "claude:a": "claude:a", "claude:b": "claude
 _POOL_SEVERITY = {"cool": 0, "warm": 1, "hot": 2, "near_cap": 3}
 # Statuses a pool verdict may replace: a reading-derived meter state, never a login or availability state.
 _POOL_OVERRIDABLE = frozenset({None, "unknown", "pre_launch", "cool", "warm", "hot"})
+_RESET_POOL_BY_LANE = {"claude": "claude:a", "codex": "codex:a", "gemini": "agy:gemini", "grok": "grok", "cursor": "cursor"}
+
+
+def _lane_reset_credits(pool: str, probe: object, now: datetime) -> dict[str, Any]:
+    row = panel_values.mapping(probe)
+    freshness = _probe_freshness_label(row)
+    return RESET_OBSERVATIONS.read(
+        pool, raw=row.get("reset_credits"), fresh=freshness == "fresh" and not row.get("stale"),
+        stale=freshness in {"stale", "stale_last_good"} or row.get("stale") is True,
+        used=row.get("weekly_used_pct") if pool.startswith("codex:") else None,
+        at=row.get("fetched_at"), scheduled=row.get("weekly_resets_at"), now=now,
+    )
 
 
 def _pool_pace(current_time: datetime) -> dict[str, Any]:
@@ -908,7 +924,10 @@ def _apply_pool_pace(records: Mapping[str, Any], pool_pace: Mapping[str, Any], w
             warnings.append(f"lane {lane}: pool {pool} is used up before its reset{when} — {new}, not {current}")
 
 
-def _pool_view(pool_pace: Mapping[str, Any], in_flight_by_pool: Mapping[str, int | None] | None) -> dict[str, Any]:
+def _pool_view(
+    pool_pace: Mapping[str, Any], in_flight_by_pool: Mapping[str, int | None] | None,
+    *, now: datetime | None = None, codex_accounts: Mapping[str, Any] | None = None,
+) -> dict[str, Any]:
     """Every subscription pool's verdict, actual use against target pace, resets and in-flight count.
 
     One row per ``subscriptions.POOL_IDS`` pool, AGY's Claude/GPT quota included as its own
@@ -922,6 +941,7 @@ def _pool_view(pool_pace: Mapping[str, Any], in_flight_by_pool: Mapping[str, int
     behind, None when the deficit, the burn or the in-flight count is unknown or zero).
     """
     snapshot = panel_values.mapping(pool_pace.get("subscriptions"))
+    current_time = now or datetime.now(UTC)
     rows = {
         row.get("account"): row
         for provider in snapshot.get("providers") or [] if isinstance(provider, dict)
@@ -933,7 +953,16 @@ def _pool_view(pool_pace: Mapping[str, Any], in_flight_by_pool: Mapping[str, int
         row = panel_values.mapping(rows.get(account))
         weekly = panel_values.mapping(row.get("weekly"))
         session = panel_values.mapping(row.get("session"))
-        fresh = panel_values.mapping(row.get("reading")).get("status") == "fresh"
+        reading = panel_values.mapping(row.get("reading"))
+        fresh = reading.get("status") == "fresh"
+        codex_account = panel_values.mapping((codex_accounts or {}).get(pool))
+        credits = codex_account.get("reset_credits")
+        if credits is None:
+            credits = RESET_OBSERVATIONS.read(
+                pool, fresh=fresh, stale=reading.get("status") == "stale",
+                used=weekly.get("used_pct") if weekly.get("status") == "ok" and not pool.startswith("codex:") else None,
+                at=reading.get("read_at"), scheduled=weekly.get("resets_at"), now=current_time,
+            )
         pools[pool] = {
             **(panel_values.mapping(verdicts.get(pool)) or {"status": "unknown", "pace_reason": "no_account_row"}),
             "used_pct": weekly.get("used_pct") if fresh and weekly.get("status") == "ok" else None,
@@ -942,6 +971,7 @@ def _pool_view(pool_pace: Mapping[str, Any], in_flight_by_pool: Mapping[str, int
                 "resets_at": session.get("resets_at") if session.get("status") == "ok" else None,
             },
             "in_flight": None if in_flight_by_pool is None else in_flight_by_pool.get(pool, 0),
+            "reset_credits": credits,
         }
         pools[pool]["extra_workers"] = _extra_workers(pools[pool])
     return pools
@@ -1282,6 +1312,8 @@ def _compute_dispatch_routing_budget(
             current_time=current_time,
             budgets={},
         )
+        for lane, agent in agents.items():
+            agent["reset_credits"] = _lane_reset_credits(_RESET_POOL_BY_LANE[lane], None, current_time)
         _attach_credit_states(agents, current_time=current_time, snapshot_stale=False, usage_dir=usage_dir)
         _attach_routing_facts(agents, current_time=current_time, snapshot_stale=False, usage_dir=usage_dir)
         if nb_sourced_any:
@@ -1315,7 +1347,7 @@ def _compute_dispatch_routing_budget(
             "agents": agents,
             "reset_reserve": load_reset_reserve(now=current_time),
             **({"subscriptions": pool_pace.get("subscriptions")} if include_subscriptions else {}),
-            "pools": _pool_view(pool_pace, pool_flight),
+            "pools": _pool_view(pool_pace, pool_flight, now=current_time),
             "credit_pools": pool_pace.get("credit_pools") or {},
             "unattributed_in_flight": unattributed_in_flight,
             "api_accounts": api_accounts,
@@ -1445,6 +1477,10 @@ def _compute_dispatch_routing_budget(
             cb_data = get_cursor_lane_usage()
         else:
             cb_data = refreshed_codexbar.get(lane) or get_provider_usage_data(lane)
+        credits = _lane_reset_credits(_RESET_POOL_BY_LANE[lane], cb_data, current_time if now else datetime.now(UTC))
+        agents[lane]["reset_credits"] = credits
+        if isinstance(cb_data, dict):
+            cb_data = {**cb_data, "reset_credits": credits}
         source_stale = False
         if isinstance(cb_data, dict):
             freshness = _probe_freshness_label(cb_data)
@@ -1460,7 +1496,7 @@ def _compute_dispatch_routing_budget(
                 cb_ages[lane] = age
                 if age > ROUTING_BUDGET_MAX_AGE_S:
                     agents[lane]["eligible"] = False
-            for field in ("credit_balance", "reset_credits", "fable_weekly", "claude_gpt_windows"):
+            for field in ("credit_balance", "fable_weekly", "claude_gpt_windows"):
                 agents[lane][field] = cb_data.get(field)
             agents[lane]["freshness"] = "stale_last_good" if source_stale else freshness
             agents[lane]["age_s"] = age
@@ -2026,7 +2062,7 @@ def _compute_dispatch_routing_budget(
         "codex_accounts": codex_accounts,
         "reset_reserve": reset_reserve,
         **({"subscriptions": pool_pace.get("subscriptions")} if include_subscriptions else {}),
-        "pools": _pool_view(pool_pace, pool_flight),
+        "pools": _pool_view(pool_pace, pool_flight, now=current_time, codex_accounts=codex_accounts),
         "credit_pools": pool_pace.get("credit_pools") or {},
         "unattributed_in_flight": unattributed_in_flight,
         "api_accounts": api_accounts,
@@ -2253,9 +2289,11 @@ def _codex_account_probe_row(
         "resets_at": resets_at,
         "remaining_pct": (100.0 - burn) if burn is not None else None,
         "in_flight": in_flight,
+        "reset_credits": _lane_reset_credits("codex:b", probe, current_time),
     }
     if not isinstance(probe, dict):
         return row
+    probe = {**probe, "reset_credits": row["reset_credits"]}
     used = _capacity_used_pct(probe)
     if used is not None:
         row["status"] = _status_from_weekly_used(
@@ -2276,8 +2314,7 @@ def _codex_account_probe_row(
     row["freshness"] = probe.get("freshness", "unavailable")
     row["age_s"] = probe.get("age_s")
     row["stale"] = bool(probe.get("stale"))
-    for name in ("credit_balance", "reset_credits"):
-        row[name] = probe.get(name)
+    row["credit_balance"] = probe.get("credit_balance")
     return row
 
 
@@ -2664,7 +2701,10 @@ def _age_pool_view(served: dict[str, Any], age_s: float) -> float | None:
         served["pools"] = _withdrawn_pools(pools)
         return None
     flight = {pool: panel_values.mapping(row).get("in_flight") for pool, row in pools.items()}
-    served["pools"] = _pool_view({"pools": verdicts, "subscriptions": aged}, flight)
+    served["pools"] = _pool_view(
+        {"pools": verdicts, "subscriptions": aged}, flight, now=now or datetime.now(UTC),
+        codex_accounts=panel_values.mapping(served.get("codex_accounts")),
+    )
     for section in ("agents", "codex_accounts"):
         records = served.get(section)
         if not isinstance(records, dict):
@@ -2895,7 +2935,7 @@ _ROUTING_CONTAINERS = frozenset({
     "interactive", "agentic_pool", "health", "runtime", "codexbar", "windows", "provider_windows",
     "primary", "secondary", "tertiary", "weekly", "five_hour", "session5h", "auto", "api", "grok_bot", "total", "session",
     "claude_accounts", "a", "b", "claude:a", "claude:b", "codex:a", "codex:b", "fleet_burn", "counts", "5m", "1h", "24h", "7d",
-    "credit", "routing", "pace_deficit", "pool_pace", "notebook_report", "reset_reserve", "evidence", "reset_advice", "reset_credits", "claude_usage", "claude_gpt_windows", "fable_weekly",
+    "credit", "routing", "pace_deficit", "pool_pace", "notebook_report", "reset_reserve", "evidence", "reset_advice", "claude_usage", "claude_gpt_windows", "fable_weekly",
     "pools", *subscriptions.POOL_IDS.values(),
 })
 _CREDIT_STATES = {
@@ -2996,6 +3036,17 @@ def _public_routing_budget(
             out[key] = _public_routing_budget(row[key], _depth=_depth + 1, _model_name=model_name)
         elif key in row and key in panel_values.AGENTS | {"codex:a", "codex:b"}:
             out[key] = panel_values.number(row[key])
+    if "reset_credits" in row:
+        reset_credits = panel_values.mapping(row["reset_credits"])
+        out["reset_credits"] = {
+            **panel_values.scalars(reset_credits, numbers=("available_count",), times=("fetched_at", "last_used_at")),
+            "status": panel_values.choice(reset_credits.get("status"), {"ok", "stale", "unavailable"}, "unavailable"),
+            "source": panel_values.choice(reset_credits.get("source"), set(RESET_CREDIT_SOURCES.values())),
+        }
+        if "reason_code" in reset_credits:
+            out["reset_credits"]["reason_code"] = panel_values.choice(reset_credits["reason_code"], RESET_CREDIT_REASONS)
+        if isinstance(reset_credits.get("expires_at"), list):
+            out["reset_credits"]["expires_at"] = [panel_values.timestamp(value) for value in reset_credits["expires_at"][:64]]
     if _depth > 0 and "route" in row and "target_model" in row:
         out["route"] = _public_route(row["route"])  # a subscription pool row
     if _depth == 0 and isinstance(row.get("credit_pools"), dict):
@@ -3086,6 +3137,16 @@ async def routing_budget(
     # snapshot is served with its real age and refreshed beside the request.
     # Past the stale threshold it no longer authorizes a lane.
     stored = cache_get_stored(cache_key)
+    if stored is not None:
+        (_, value), _ = cast(tuple[tuple[_RoutingBudgetGeneration, dict[str, Any]], float], stored)
+        codex_accounts = panel_values.mapping(value.get("codex_accounts"))
+        if any(
+            RESET_OBSERVATIONS.newer_than(pool, panel_values.mapping(row.get("reset_credits")).get("last_used_at"))
+            for pool, row in codex_accounts.items() if isinstance(row, dict)
+        ):
+            # A cached pre-reset credit could still change the reserve recommendation.
+            cache_invalidate(cache_key)
+            stored = None
     if stored is not None:
         (observed, value), age_s = cast(tuple[tuple[_RoutingBudgetGeneration, dict[str, Any]], float], stored)
         if observed.directory_token != delegate_api._dir_token(tasks_dir):

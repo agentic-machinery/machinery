@@ -48,6 +48,9 @@ def _isolate_routing_budget_test_state(tmp_path: Path, monkeypatch: pytest.Monke
     monkeypatch.setattr(claude_account_usage, "_inside_git", inside_git)
     # These tests stand in for the Monitor scheduler, the only prober (#12542).
     monkeypatch.setattr(claude_account_usage, "_is_probe_owner", lambda: True)
+    observations = reset_reserve.ResetObservations()
+    monkeypatch.setattr(state_router, "RESET_OBSERVATIONS", observations)
+    monkeypatch.setattr(reset_reserve, "RESET_OBSERVATIONS", observations)
     yield
     state_helpers.cache_invalidate()
     claude_account_usage._reset_for_tests()
@@ -356,6 +359,87 @@ def test_routing_budget_shape_lock(monkeypatch, tmp_path):
         assert row["eligible"] is False
         assert row["codexbar"]["last_failure_at"] is None
         assert row["codexbar"]["failure_kind"] == "unavailable"
+
+
+def test_exposing_pool_does_not_show_null_reset_inventory(monkeypatch, tmp_path):
+    """Both real account slots carry their own inventory through the HTTP projection."""
+    now = datetime.now(UTC).replace(microsecond=0) - timedelta(minutes=5)
+    fetched = now.isoformat().replace("+00:00", "Z")
+    expiry = (now + timedelta(days=14)).isoformat().replace("+00:00", "Z")
+    _configure(monkeypatch, tmp_path, [])
+
+    def probe(expiries):
+        return {
+            "freshness": "fresh", "age_s": 0.0, "weekly_used_pct": 24.0, "fetched_at": fetched,
+            "weekly_resets_at": (now + timedelta(days=2)).isoformat(),
+            "reset_credits": {"available_count": len(expiries), "expires_at": expiries, "fetched_at": fetched},
+        }
+
+    samples = {"codex": probe([expiry]), "codex:b": probe([expiry, None])}
+    monkeypatch.setattr(state_router, "get_provider_usage_data", samples.get)
+    app = FastAPI()
+    app.state.ctx = fixture_context(tmp_path)
+    app.include_router(state_router.router, prefix="/api/state")
+    client = _local_client(app)
+    response = client.get("/api/state/routing-budget")
+    assert response.status_code == 200
+    data = response.json()
+    for pool, expiries in (("codex:a", [expiry]), ("codex:b", [expiry, None])):
+        expected = {
+            "status": "ok", "source": "codex_native",
+            "available_count": len(expiries), "expires_at": expiries, "fetched_at": fetched,
+        }
+        assert data["pools"][pool]["reset_credits"] == expected
+        assert data["codex_accounts"][pool]["reset_credits"] == expected
+
+    next_read = (now + timedelta(minutes=1)).isoformat().replace("+00:00", "Z")
+    samples["codex"] = {
+        **samples["codex"], "weekly_used_pct": 1.0, "fetched_at": next_read,
+        "reset_credits": {**samples["codex"]["reset_credits"], "fetched_at": next_read},
+    }
+    monkeypatch.setattr(subscription_usage_mod, "_last_good_data", {})
+    monkeypatch.setattr(subscription_usage_mod, "_last_failure_data", {})
+    snapshot = subscription_usage_mod._record_probe_result("codex", samples["codex"])
+    assert snapshot is not None
+    samples["codex"] = snapshot
+
+    response = client.get("/api/state/routing-budget")
+    assert response.status_code == 200
+    data = response.json()
+    stale = {
+        "status": "stale", "reason_code": "reset_observed", "source": "codex_native", "last_used_at": next_read,
+    }
+    assert data["pools"]["codex:a"]["reset_credits"] == stale
+    assert data["agents"]["codex"]["codexbar"]["reset_credits"] == stale
+    assert data["codex_accounts"]["codex:a"]["reset_credits"] == stale
+    assert data["pools"]["codex:b"]["reset_credits"]["available_count"] == 2
+
+
+def test_unavailable_reset_source_does_not_read_as_empty(monkeypatch, tmp_path):
+    """Missing inventory and a measured zero are distinct API values."""
+    _configure(monkeypatch, tmp_path, [])
+    monkeypatch.setattr(state_router.subscriptions, "subscriptions_snapshot", lambda **_kwargs: {
+        "providers": [{"accounts": [
+            {"account": name, "reading": {"status": "fresh", "age_s": 0}, "weekly": {}, "session": {}}
+            for name in ("Claude a", "Claude b", "AGY Gemini", "AGY Claude/GPT", "Grok+Cursor")
+        ]}], "sources": {"usage_cache": {"status": "ok"}}, "stale_after_s": 900,
+    })
+    app = FastAPI()
+    app.state.ctx = fixture_context(tmp_path)
+    app.include_router(state_router.router, prefix="/api/state")
+    response = _local_client(app).get("/api/state/routing-budget")
+    assert response.status_code == 200
+    data = response.json()
+    for pool, source in (
+        ("claude:a", "codexbar_oauth"), ("claude:b", "codexbar_oauth"),
+        ("agy:gemini", "agy_cli_usage"), ("agy:claude_gpt", "agy_cli_usage"), ("grok", "grok_native"),
+    ):
+        assert data["pools"][pool]["reset_credits"] == {
+            "status": "unavailable", "reason_code": "inventory_not_reported", "source": source,
+        }
+    assert data["agents"]["cursor"]["reset_credits"] == {
+        "status": "unavailable", "reason_code": "source_unavailable", "source": "cursor_native",
+    }
 
 
 @pytest.mark.parametrize(("tolerance", "reason"), [(None, "plan"), ("3600", "plan_invalid")])
@@ -760,7 +844,14 @@ def test_fresh_refresh_evaluates_reserve_from_response_inventory(
     data = state_router.compute_routing_budget(now, fresh_codexbar=True)
 
     assert before["reset_reserve"] == reset_reserve.unavailable_reserve()
-    assert data["agents"]["codex"]["reset_credits"] == refreshed["reset_credits"]
+    credits = data["agents"]["codex"]["reset_credits"]
+    if provider_overrides or "fetched_at" in inventory_overrides:
+        assert credits == {"status": "stale", "reason_code": "meter_stale", "source": "codex_native"}
+    else:
+        assert credits == {
+            **refreshed["reset_credits"], "fetched_at": "2026-05-13T20:30:00Z",
+            "status": "ok", "source": "codex_native",
+        }
     assert data["agents"]["codex"]["status"] == ("cool" if available else "hot")
     assert data["agents"]["codex"]["pace_deficit"]["uncovered"] is (not available)
     if available:
@@ -1437,6 +1528,7 @@ _LEGACY_CLAUDE_LANE_KEYS = frozenset(
         "interactive",
         "pace_deficit",
         "remaining_pct",
+        "reset_credits",
         "resets_at",
         "routing_facts",
         "runtime",
