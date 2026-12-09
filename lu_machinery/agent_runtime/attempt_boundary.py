@@ -1484,30 +1484,33 @@ class AttemptBoundary:
             full_reads, hidden = full_review_reads(self.workspace) if self.full else ([], [])
         shell_mounts: list[str] = []
         aliases: dict[Path, Path] = {}
+        # Full Claude and Codex seats have a shell, and the review prompt asks
+        # them to run `.venv/bin/python -m scripts.review.validate` from the
+        # checkout. Claude's Bash hooks also name this interpreter and the
+        # installed guards. Supply both read-only, as write workers and AGY do.
         shell_review = self.full and self.agent in {"claude", "codex"}
+        hooked = shell_review and self.agent == "claude"
         if shell_review:
             from lu_machinery.dispatcher.agy_sandbox import _link_interpreter, _venv, _venv_reads
 
-            # The forwarder uses base Python. Native shell hooks and the validator
-            # require the installed environment, including its importable packages.
-            venv = _venv()
-            _venv_reads(aliases=aliases)
-            lexical_venv = Path(sys.executable).parent.parent
-            if lexical_venv != venv:
-                aliases[lexical_venv] = venv
-            runtime.append(venv)
-            if self.agent == "claude":
-                runtime.extend([machinery_root(), machinery_path("agents_extensions/shared/hooks")])
-                # The primary-write guard still validates both Git roots. Expose
-                # the branch identity without mounting a second object store.
-                product = main_checkout_root(self.workspace)
-                runtime.append(product / ".git/HEAD")
-                primary = configured_primary_root(self.env)
-                if primary is not None and primary != product:
-                    git_dir = primary / ".git"
-                    runtime.append(git_dir / "HEAD")
-                    shell_mounts.extend(["--dir", str(git_dir / "objects"), "--dir", str(git_dir / "refs")])
             try:
+                venv = _venv()
+                runtime.extend(_venv_reads(aliases=aliases if hooked else None))
+                if hooked:
+                    # Hook commands spell this process's interpreter lexically.
+                    lexical_venv = Path(sys.executable).parent.parent
+                    if lexical_venv != venv:
+                        aliases[lexical_venv] = venv
+                    runtime.extend([machinery_root(), machinery_path("agents_extensions/shared/hooks")])
+                    # The primary-write guard still validates both Git roots. Expose
+                    # the branch identity without mounting a second object store.
+                    product = main_checkout_root(self.workspace)
+                    runtime.append(product / ".git/HEAD")
+                    primary = configured_primary_root(self.env)
+                    if primary is not None and primary != product:
+                        git_dir = primary / ".git"
+                        runtime.append(git_dir / "HEAD")
+                        shell_mounts.extend(["--dir", str(git_dir / "objects"), "--dir", str(git_dir / "refs")])
                 if _link_interpreter(self.workspace):
                     self.created_interpreter = True
             except (OSError, RuntimeError, ValueError):
@@ -1561,7 +1564,9 @@ class AttemptBoundary:
                 "/proc",
                 "--chdir",
                 str(self.workspace),
-                *(("--remount-ro", "/") if self.consumer or shell_review else ()),
+                # A writable root would let the seat replace the interpreter
+                # alias or Git skeleton its own hooks read.
+                *(("--remount-ro", "/") if self.consumer or hooked else ()),
             ]
         return wrapped, env
 
