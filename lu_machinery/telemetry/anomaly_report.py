@@ -14,6 +14,7 @@ as well. A sample below the minimum, or one that fails the normal approximation,
 from __future__ import annotations
 
 import math
+import urllib.parse
 import urllib.request
 from collections import defaultdict
 from collections.abc import Mapping, Sequence
@@ -211,6 +212,19 @@ def _copied_pool(row: Mapping[str, Any]) -> dict[str, Any]:
     return copied
 
 
+def _pool_url(base_url: str) -> str | None:
+    """An http(s) origin plus the fixed routing-budget path. A userinfo, path, query or fragment is refused."""
+    text = _text(base_url, 200)
+    if text is None:
+        return None
+    parts = urllib.parse.urlsplit(text.rstrip("/"))
+    if parts.scheme not in {"http", "https"} or not parts.hostname or parts.username or parts.password:
+        return None
+    if parts.path not in {"", "/"} or parts.query or parts.fragment:
+        return None
+    return urllib.parse.urlunsplit((parts.scheme, parts.netloc, _POOL_PATH, "", ""))
+
+
 def read_pool_pace(base_url: str | None = None, timeout: float = 5.0) -> dict[str, Any]:
     """The routing-budget subscription pools, allowlisted. Unreachable or unusable: ``source_unavailable``.
 
@@ -221,7 +235,11 @@ def read_pool_pace(base_url: str | None = None, timeout: float = 5.0) -> dict[st
             from lu_machinery.agent_runtime.model_pause import _monitor_base  # lazy-ok: production monitor only
 
             base_url = _monitor_base()
-        with urllib.request.urlopen(base_url.rstrip("/") + _POOL_PATH, timeout=timeout) as response:
+        url = _pool_url(base_url)
+        if url is None:
+            return {"available": False, "reason": "source_unavailable"}
+        # nosemgrep: python.lang.security.audit.dynamic-urllib-use-detected (http(s) origin plus the fixed routing-budget path)
+        with urllib.request.urlopen(url, timeout=timeout) as response:
             raw = response.read(_MAX_RESPONSE_BYTES + 1)
         if len(raw) > _MAX_RESPONSE_BYTES:
             return {"available": False, "reason": "source_unavailable"}
