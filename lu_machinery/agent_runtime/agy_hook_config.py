@@ -110,6 +110,9 @@ _STOP_RELEASES: dict[str, tuple[str, str | None]] = {
 }
 # Stop hooks that never block: their refusal is a non-blocking error exit in every session.
 _NON_BLOCKING_STOP_MODES = frozenset({"codex-goal-driver-stop"})
+_CODEX_GATE_UNAVAILABLE = json.dumps({
+    "event": "codex_session_start_gate_failure", "reason": "unavailable", "returncode": 2,
+})
 # Set together by the launcher for a driver session (launcher_core.sh); the shell entry
 # driver_state_inject.sh tests the same pair.
 DRIVER_SESSION_ENV = ("LU_DRIVER_STATE_FILE", "SESSION_HANDOFF_AGENT")
@@ -135,6 +138,8 @@ def _hook_refusal(mode: str, diagnostic: str, *, driver_session: bool = True) ->
 def _refuse_hook(mode: str, code: str, message: str) -> int:
     diagnostic = f"HOOK-BOOTSTRAP-FAILED: [{code}] {message}"
     print(diagnostic, file=sys.stderr)
+    if mode == "codex-session-setup":
+        print(_CODEX_GATE_UNAVAILABLE, file=sys.stderr)
     answer = _hook_refusal(mode, diagnostic, driver_session=driver_session_active())
     if answer is None:
         return 1 if mode in _NON_BLOCKING_STOP_MODES else 2
@@ -339,6 +344,11 @@ def native_hook_command(mode: str, *, python: Path | None = None) -> str:
     # An interpreter that cannot start cannot format the provider's refusal itself.
     diagnostic = "HOOK-BOOTSTRAP-FAILED: [hook_exec_failed] machinery interpreter could not run the hook"
     refusal = _hook_refusal(mode, diagnostic)
+    if mode == "codex-session-setup":
+        # A shell exec failure never reaches _refuse_hook. Other nonzero
+        # exits have already been handled by the native entry or the hook.
+        report = shlex.join(["printf", "%s\n", _CODEX_GATE_UNAVAILABLE])
+        return f'({command}) || {{ case "$?" in 126|127) {report} >&2 ;; esac; exit 2; }}'
     if refusal is None:
         return f"({command}) || exit {1 if mode in _NON_BLOCKING_STOP_MODES else 2}"
     report = shlex.join(["printf", "%s\n", json.dumps(refusal)])

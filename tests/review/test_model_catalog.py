@@ -1023,7 +1023,7 @@ def test_catalog_authorizes_no_claude_review_through_cursor():
 # the #10262 explicit AGY review-risk refusals in both configurations, and the #10630
 # capture-driver account; see SPEC.md.
 PINNED_DIGESTS = {
-    "v2-baseline.json.gz": "dc0bc1c554559e586b73a43698e88ab6bb8d122580e438d374c185960674f877",
+    "v2-baseline.json.gz": "2eba3d98583572265ddc5442965a521946e1cacf3b6dda47facd7a51a5104eba",
     "routing-10263.json.gz": "3385853a0070ab9a2f77e1fb40d9178ce195e44e7fd6b8c8245702ec529b7d16",
     "SHA256SUMS": "4cba22dff8338f75c8ae96b35119c3da2bea3b3d7d6418c49e466ddc0ddf73a8",
     "SPEC.md": "ed7438340b60df7dcf51271dac1b03952fe96617edd249f14aaed1ecb33a0ede",
@@ -1131,6 +1131,9 @@ _V2_BASELINE = json.loads(gzip.decompress(_V2_BASELINE_PATH.read_bytes()))
 # The 2026-11-28 recapture extends the four-peer rotation to critical and security review.
 # The #2133 recapture (2026-12-05) moves the xAI seat to the native grok route (label grok-4.7-native, also in
 # the inputs) with its formal review switched off; only the catalog rows that change were replaced.
+# The #2315 recapture (2026-12-08, C-10093/C-10094) turns the Grok switch on with its approval audit and excludes
+# Sol from Google-authored code/infra review; every receipt was recaptured, and only the catalog rows that change
+# (the grok endpoint, the Sol rows' exclusion, the Grok and policy notes) were replaced.
 CURRENT_BASELINE = approved_need_login_1893_baseline(approved_review_effort_1667_baseline(_V2_BASELINE["baseline"]))
 CURRENT_INPUTS = _V2_BASELINE["inputs"]
 CURRENT_CATALOG_REVIEW_DATE = "2026-11-23"

@@ -12,9 +12,9 @@
 # advance past a required machinery adoption. The pin change's CI proves
 # collection and execution with the candidate wheel.
 #
-# Pinned 2026-12-06: product main 1363d516 (product PR #13735 makes the two consumer
-# tests compatible with LU #13731's narrowed cited-fact triggers and decision-record
-# metadata exemptions). Product merge-group CI passed in run 47638303076.
+# Pinned 2026-12-08: product main c89b5095 (product PR #13822 makes the reviewer-resolver
+# consumer tests compatible with machinery #2326: Grok formal review and Sol off
+# Google-authored code). Product merge-group CI passed in run 48104997255.
 commit c89b509549367eb6fb9139a0cdc439f1885e89a7
 # Key consumer tests: product tests that run the installed lu-machinery at
 # runtime across the seams collection only imports.

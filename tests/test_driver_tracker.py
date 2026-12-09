@@ -420,11 +420,13 @@ def test_owner_wait_repeated_resolve_keeps_the_first_resolution(tracker_db, caps
 
 @pytest.mark.postgres
 def test_owner_answer_closes_its_ask(tracker_db, capsys):
-    """An answer closes the original ask and follows it into the next handoff."""
+    """An answer supplies completion evidence for an open ask and appears in the handoff."""
 
     def run(*args, code=0):
-        assert tracker.main(list(args)) == code
-        return capsys.readouterr()
+        result = tracker.main(list(args))
+        output = capsys.readouterr()
+        assert result == code, output.err
+        return output
 
     # An unkeyed ask created before this change can still be answered.
     with tracker.connect() as conn:
@@ -443,6 +445,7 @@ def test_owner_answer_closes_its_ask(tracker_db, capsys):
     assert json.loads(run("owner-wait", "list", "--json").out)["items"] == []
     history = json.loads(run("show", ask).out)
     assert history["status"] == "done"
+    assert [(row["command"], row["excerpt"]) for row in history["evidence"]] == [("owner-wait answer", answer)]
     assert [event["to_value"] for event in history["event"] if event["what"] == "owner_answer"] == [answer]
     assert [(event["what"], event["to_value"]) for event in history["event"] if event["what"] == "status"] == [
         ("status", "done"),

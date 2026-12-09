@@ -519,7 +519,12 @@ def main(argv: list[str] | None = None) -> int:
     else:
         result["rollover_detect"] = phase_rollover_detect(args)
 
-    result["stack_drift"] = phase_stack_drift(args)
+    if (args.agent == "codex" or args.agent.startswith("codex-")) and _dispatch_worker_identity(args) is not None:
+        # Host-wide diagnostics belong to the operator session. A worker's
+        # required checks must finish even when the host scan cannot.
+        result["stack_drift"] = {"status": "skipped", "reason": "dispatched Codex worker"}
+    else:
+        result["stack_drift"] = phase_stack_drift(args)
 
     json.dump(result, sys.stdout, ensure_ascii=False)
     return 0

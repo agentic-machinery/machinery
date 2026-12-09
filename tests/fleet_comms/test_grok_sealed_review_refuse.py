@@ -1,4 +1,4 @@
-"""Grok is retired from formal review (GROK-CANCEL-1110); unsupported native isolation stays closed."""
+"""The legacy native Grok isolation helper stays closed; formal Grok review runs through the Grok CLI dispatch."""
 
 from __future__ import annotations
 
@@ -7,14 +7,6 @@ from pathlib import Path
 import pytest
 
 from lu_machinery.review.isolation import ReviewIsolationError, prepare_isolated_review_launch
-
-
-def test_retired_grok_endpoint_is_not_formal_review_eligible() -> None:
-    from lu_machinery.fleet_comms.endpoints import load_endpoint_registry
-
-    registry = load_endpoint_registry()
-    endpoint, _ = registry.resolve("grok")
-    assert endpoint.formal_review_eligible is False
 
 
 def test_grok_isolated_review_refuses_explicitly(tmp_path: Path) -> None:

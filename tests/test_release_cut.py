@@ -3857,6 +3857,19 @@ def _approved_structured_reply(*, security_pass: bool = True) -> str:
     })
 
 
+def _grok_review_off(mp: pytest.MonkeyPatch) -> None:
+    """Turn the catalog's Grok review switch off (it ships on since C-10094, #2315) for one switched-off case."""
+    from dataclasses import replace
+
+    from lu_machinery.review import reviewer_resolver
+
+    name = "grok-4.7-native"
+    mp.setitem(reviewer_resolver.REVIEW_CANDIDATES, name, replace(
+        reviewer_resolver.REVIEW_CANDIDATES[name], formal_review_eligible=False,
+        formal_review_exclusion_reason="native Grok formal review is switched off",
+    ))
+
+
 @pytest.mark.parametrize(
     ("kind", "fleet_key", "slug", "pr_num", "branch", "risk", "paths"),
     [
@@ -4050,7 +4063,7 @@ def test_release_review_dispatches_real_resolver_seat_and_refuses_unrecordable_s
             },
             "resolved_risk": risk, "fail_closed_reason": None,
         }, "RELEASE_REVIEW_SEAT_UNRECORDABLE"),
-        # Native grok while formal_review_eligible is false
+        # Native grok while formal_review_eligible is false (run with the switch off below)
         ({
             "selected": {
                 "concrete_model": "grok-4.7", "family": "xai",
@@ -4104,6 +4117,7 @@ def test_release_review_dispatches_real_resolver_seat_and_refuses_unrecordable_s
 
     for bad_payload, expected_error in bad_selections:
         refused_dispatches: list[list[str]] = []
+        grok_off = "--agent grok " in str(bad_payload["selected"].get("invocation", ""))
 
         def bad_run(argv, *, _payload=bad_payload, _dispatches=refused_dispatches, **kwargs):
             cmd = [str(part) for part in argv]
@@ -4114,7 +4128,9 @@ def test_release_review_dispatches_real_resolver_seat_and_refuses_unrecordable_s
             return fake_run(argv, **kwargs)
 
         cut.run = bad_run
-        with pytest.raises(CutError, match=expected_error):
+        with monkeypatch.context() as mp, pytest.raises(CutError, match=expected_error):
+            if grok_off:
+                _grok_review_off(mp)
             cut.start_release_pr_review(
                 repo_spec=fleet_key, pr_number=pr_num, kind=kind,
                 ownership_path=ownership_path, task_root=tasks,
@@ -4333,10 +4349,13 @@ def test_release_review_ignores_unrecordable_completed_tasks_and_reuses_recordab
 
         cut.run = fake_run
         monkeypatch.setattr(cut, "_pr_head_approved", lambda *_a, **_k: False)
-        outcome = cut.start_release_pr_review(
-            repo_spec=fleet_key, pr_number=pr_num, kind=kind,
-            ownership_path=ownership_path, task_root=case_tasks,
-        )
+        with monkeypatch.context() as mp:
+            if label == "native-grok-done":
+                _grok_review_off(mp)
+            outcome = cut.start_release_pr_review(
+                repo_spec=fleet_key, pr_number=pr_num, kind=kind,
+                ownership_path=ownership_path, task_root=case_tasks,
+            )
         assert outcome.review_status == "dispatched", f"{kind}/{label}: expected fresh dispatch, got {outcome}"
         assert outcome.task_id == f"{stale_tid}-r2"
         assert outcome.reviewer_agent == "agy"

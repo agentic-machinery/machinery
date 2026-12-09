@@ -23,6 +23,7 @@ from pathlib import Path
 from typing import Any
 
 from lu_machinery import state_paths
+from lu_machinery.agent_runtime.failure_codes import PROVIDER_RETRY_DEADLINE_TIMEOUT
 from lu_machinery.api.occupancy_sanitize import opaque_host_id
 from lu_machinery.common import json_depth
 from lu_machinery.common.repo_root import state_root
@@ -204,6 +205,12 @@ _TASK_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,127}\Z")
 _TICKET_REF = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]*/(?!\.{1,2}#)[A-Za-z0-9_.-]+#[1-9][0-9]{0,18}")
 _SETTLE_CAUSE = re.compile(r"[a-z][a-z0-9_]{0,63}")
 ORCHESTRATOR_ORPHANED_CHILDREN = "orchestrator_orphaned_children"
+_WATCHDOG_TIMEOUT_CODES = frozenset({"initial_response_timeout", "stdout_silence_timeout", "scope_runtime_max_timeout"})
+_TIMEOUT_CODES = _WATCHDOG_TIMEOUT_CODES | {
+    "process_deadline_timeout", "placed_provider_deadline_timeout", "admission_lock_timeout", "worktree_lock_timeout",
+    PROVIDER_RETRY_DEADLINE_TIMEOUT, "startup_gate_timeout",
+}
+_WORKTREE_LOCK_WAIT = re.compile(r"worktree lock for .+ still held by another process after [0-9.e+-]+s")
 _RUN_NONCE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,63}\Z")
 _SHA = re.compile(r"[0-9a-f]{40}(?:[0-9a-f]{24})?\Z")
 _UTC_TS = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(?:\.[0-9]{1,6})?\+00:00\Z")
@@ -342,6 +349,8 @@ def _field_ok(name: str, value: object) -> bool:
         return isinstance(value, str) and bool(_TASK_ID.match(value))
     if name == "settle_cause":
         return isinstance(value, str) and bool(_SETTLE_CAUSE.fullmatch(value))
+    if name == "timeout_code":
+        return isinstance(value, str) and value in _TIMEOUT_CODES
     if name == "delegated_children":
         return (isinstance(value, list) and 1 <= len(value) <= MAX_GROUP_LINKS and len(set(value)) == len(value)
                 and all(isinstance(item, str) and _TASK_ID.match(item) for item in value))
@@ -444,7 +453,7 @@ _SETTLEMENT_TIMES = tuple(dict.fromkeys((*STAGE_TIMES, *DISPATCH_START_TIMES)))
 _SETTLEMENT_OPTIONAL = ("never_started_reason", "agent", "model", "effort", "mode", "repo", "duration_s", "pr", "ticket",
                         "pinned_head", "trace_id", "span_id", *_SETTLEMENT_TIMES, "parent_task_id", "parent_run_nonce",
                         "delivery_prs", "opened_prs", "pr_source", "requested_task_id", "delegated_children",
-                        "settle_cause", "review_author_span_id", "invalid_fields")
+                        "settle_cause", "timeout_code", "review_author_span_id", "invalid_fields")
 # Required and optional members of each event type. A required member is present and never null; an optional
 # one may be absent or null.
 _SCHEMAS: dict[str, tuple[tuple[str, ...], tuple[str, ...]]] = {
@@ -579,7 +588,8 @@ def settlement_event(record: Mapping[str, Any], *, now: datetime | None = None,
     is in the record's own repository. ``delegated_children`` are the live children an orchestrator turn left running
     (``orphaned_child_tasks``; any other task's live children are no delegation); in the public scope they are
     cross-task linkage, so they are written only when every one is in ``public_children`` (children whose own records
-    the caller proved public), else null. ``settle_cause`` is ``_settle_cause``.
+    the caller proved public), else null. ``settle_cause`` is ``_settle_cause``. ``timeout_code`` is a closed
+    code derived from the terminal record when it identifies a specific timeout.
     """
     when = now or _utcnow()
     event: dict[str, Any] = {
@@ -609,6 +619,10 @@ def settlement_event(record: Mapping[str, Any], *, now: datetime | None = None,
             value = int(value)
         if name == "settle_cause":
             value = _settle_cause(record)
+        if name == "timeout_code":
+            value = _settlement_timeout_code(record)
+            if value is None:
+                continue
         if name == "review_author_span_id":
             value = (_review_author_span_id(record, event["visibility"])
                      if event["pr_source"] == "dispatched" else None)
@@ -658,6 +672,48 @@ def _settle_cause(record: Mapping[str, Any]) -> object:
     if reason is None:
         return None
     return reason.partition(":")[0] if isinstance(reason, str) else reason
+
+
+def _settlement_timeout_code(record: Mapping[str, Any]) -> str | None:
+    """Use the dispatcher's terminal markers before dropping private diagnostics."""
+    status = record.get("status")
+    error = record.get("error")
+    diagnostic = error if isinstance(error, str) else ""
+    if diagnostic.startswith("orphaned_child_tasks: "):
+        diagnostic = diagnostic.partition("; ")[2]
+    # #2343 owns the startup hook's typed signal. An assistant reply cannot supply it.
+    if record.get("timeout_code") == "startup_gate_timeout" and status in ("failed", "no_deliverable"):
+        return "startup_gate_timeout"
+    if status == "timeout":
+        kill_reason = record.get("kill_reason")
+        if isinstance(kill_reason, str) and kill_reason in _WATCHDOG_TIMEOUT_CODES:
+            return kill_reason
+        if kill_reason == "hard_timeout" or diagnostic == "process deadline exceeded":
+            return "process_deadline_timeout"
+        if diagnostic == "placed provider deadline exceeded":
+            return "placed_provider_deadline_timeout"
+        code = diagnostic.partition(" fired after ")[0]
+        if code in {"initial_response_timeout", "stdout_silence_timeout"}:
+            return code
+        if diagnostic == "scope RuntimeMaxSec exceeded":
+            return "scope_runtime_max_timeout"
+    if status not in ("failed", "no_deliverable"):
+        return None
+    if record.get("agent") == "grok":
+        provider_error = f"grok: {PROVIDER_RETRY_DEADLINE_TIMEOUT}"
+        if (diagnostic in (PROVIDER_RETRY_DEADLINE_TIMEOUT, provider_error)
+                or record.get("provider_terminal_error") == provider_error):
+            return PROVIDER_RETRY_DEADLINE_TIMEOUT
+    reason = record.get("never_started_reason")
+    if reason == "admission_capacity":
+        detail = diagnostic.removeprefix("admission_capacity: ").removeprefix("❌ ")
+        if detail.startswith("dispatch admission lock unavailable: "):
+            return "admission_lock_timeout"
+    if reason == "setup_refusal":
+        detail = diagnostic.removeprefix("setup_refusal: ")
+        if detail == "dispatcher worktree attachment lock busy" or _WORKTREE_LOCK_WAIT.fullmatch(detail):
+            return "worktree_lock_timeout"
+    return None
 
 
 def _delivery_numbers(value: object, repo: object, repos: Mapping[str, Any] | None) -> object:

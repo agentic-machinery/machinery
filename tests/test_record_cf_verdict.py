@@ -1062,8 +1062,8 @@ def test_round_cap_applies_to_preflight_dispatch_and_record(
 
     monkeypatch.setattr(recorder, "_facts_git", unexpected_git)
     tasks, comments, calls = setup_record(monkeypatch, tmp_path)
-    facts = facts_for({"google"}, changed_paths=(path,))
-    facts = replace(facts, commits=tuple(replace(commit, task_id="agy/author") for commit in facts.commits))
+    facts = facts_for({"xai"}, changed_paths=(path,))
+    facts = replace(facts, commits=tuple(replace(commit, task_id="grok/author") for commit in facts.commits))
     monkeypatch.setattr(recorder, "pr_review_facts", lambda *_a, **_k: facts)
     monkeypatch.setattr(
         recorder.GitHubAdapter, "pr_file_rows", lambda *_a: [{"filename": path, "status": "modified"}],
@@ -1192,7 +1192,7 @@ def test_real_refusal_publishes_only_skeleton(scanned_recorder, tmp_path, detail
     body = comments[0]["body"]
     assert body == (
         f"### Cross-family review\nhead: {SHA}\nReviewer family: openai\nVERDICT: {verdict}\n"
-        f"Reviewer model: {CURRENT_SOL}\nReviewer effort: unknown\nReview score: absent\nAuthored by: gemini-3.8-flash-high\n"
+        f"Reviewer model: {CURRENT_SOL}\nReviewer effort: unknown\nReview score: absent\nAuthored by: grok-4.7\n"
         f"Task id: review-one\n\nWithheld findings: {'0' if verdict == 'APPROVED' else 'unknown'}\n"
         "Findings are held privately.\n\n"
         f"<!-- cf-verdict v1 sha={SHA} task=review-one started=2026-09-23T12:00:00.000001+00:00 "
@@ -1223,7 +1223,7 @@ def test_clean_publication_bytes_unchanged(scanned_recorder, tmp_path):
     result = recorder.record("review-one", pr_number=42, task_root=tasks, lock_root=tmp_path / "locks")
     expected = (
         f"### Cross-family review\nhead: {SHA}\nReviewer family: openai\nVERDICT: APPROVED\n"
-        f"Reviewer model: {CURRENT_SOL}\nReviewer effort: unknown\nReview score: 8/10\nAuthored by: gemini-3.8-flash-high\n"
+        f"Reviewer model: {CURRENT_SOL}\nReviewer effort: unknown\nReview score: 8/10\nAuthored by: grok-4.7\n"
         "Task id: review-one\n\n"
         "<details><summary>Reviewer's reply</summary>\n\n"
         + reply + "\n\n</details>\n\n"
@@ -2419,7 +2419,7 @@ def test_critical_approval_needs_one_security_attestation_line(monkeypatch, tmp_
     path = critical.pop("path")
     tasks, comments, calls = setup_record(monkeypatch, tmp_path)
     statuses = _recording_statuses(monkeypatch)
-    monkeypatch.setattr(recorder, "pr_review_facts", lambda *_a, **_k: facts_for({"google"}, changed_paths=(path,)))
+    monkeypatch.setattr(recorder, "pr_review_facts", lambda *_a, **_k: facts_for({"xai"}, changed_paths=(path,)))
     monkeypatch.setattr(recorder.GitHubAdapter, "pr_file_rows", lambda *_a: [{"filename": path, "status": "modified"}])
     # The plan's first placement, a line after SCORE outside the object, never survives the sealing.
     old_placement = approve_envelope(attested_payload(attestation=None)).replace(
@@ -2845,7 +2845,7 @@ def recorder_matcher(synthetic_opsec):
 def test_ukrainian_review_with_sources_calls_accepted(monkeypatch, tmp_path, count, classification):
     from lu_machinery.dispatcher.worker import _receipt_failure
 
-    tasks, comments, calls = setup_record(monkeypatch, tmp_path)
+    tasks, comments, calls = setup_record(monkeypatch, tmp_path, families={"google"})
     statuses = []
     original_status = recorder.post_commit_status
 
@@ -3500,7 +3500,7 @@ def test_recorded_round_stores_score_with_reviewer_and_author_models(scanned_rec
     assert result["score"] == score and result["verdict"] == "CHANGES_REQUESTED"
     assert (
         f"Reviewer family: openai\nVERDICT: CHANGES_REQUESTED\nReviewer model: {CURRENT_SOL}\n"
-        f"Reviewer effort: unknown\nReview score: {f'{score}/10' if score else 'absent'}\nAuthored by: gemini-3.8-flash-high\n"
+        f"Reviewer effort: unknown\nReview score: {f'{score}/10' if score else 'absent'}\nAuthored by: grok-4.7\n"
     ) in body
     marker = sweep.parse_marker(body)
     assert (marker["verdict"], marker["model"], marker["family"]) == ("CHANGES_REQUESTED", CURRENT_SOL, "openai")
@@ -4430,12 +4430,13 @@ def test_three_family_head_needs_an_outside_approval_for_every_family(tmp_path, 
         return subprocess.CompletedProcess([], 0, stdout=json.dumps(value[operation]), stderr="")
 
     monkeypatch.setattr(github, "read", reads)
-    write_task(tasks, worktree_base_sha=head, review_risk="critical", reply=attested_approval())
+    write_task(tasks, agent="agy", model="gemini-4-neon-high", worktree_base_sha=head, review_risk="critical",
+               reply=attested_approval())
     recorder.record("review-one", pr_number=42, task_root=tasks, lock_root=tmp_path / "locks")
     marker = sweep.parse_marker(comments[0]["body"])
     assert marker["review_pair"] == "anthropic_google_openai"
-    assert marker["scope_commits"] == tuple(sorted((anthropic, head)))
-    # The OpenAI seat cannot cover OpenAI's own commit, so the gate stays shut.
+    assert marker["scope_commits"] == tuple(sorted((anthropic, openai)))
+    # Sol never reviews Google-authored code (C-10093); the Google seat cannot cover Google's own commit.
     assert statuses == ["pending"] and sweep.lookup_verdict(comments, head, "fleet").state == sweep.NEEDS_SEAT
     with pytest.raises(github.gate.PublishBlocked):
         github._refuse_incomplete_seats(REPOSITORY, 42, head, None, tmp_path, {})
@@ -4446,13 +4447,13 @@ def test_three_family_head_needs_an_outside_approval_for_every_family(tmp_path, 
     assert sweep.parse_marker(comments[1]["body"])["scope_commits"] == tuple(sorted((openai, head)))
     assert statuses == ["pending", "success"] and sweep.lookup_verdict(comments, head, "fleet").state == "APPROVED"
     github._refuse_incomplete_seats(REPOSITORY, 42, head, None, tmp_path, {})
-    # A second record whose scope drops OpenAI's commit, or a relabelled copy of the OpenAI record,
-    # leaves OpenAI's commit without an outside-family approval.
+    # A second record whose scope drops OpenAI's commit, or a relabelled copy of the Google record,
+    # leaves a family's commit without an outside-family approval.
     forged = [
         {**comments[1], "id": 90, "body": comments[1]["body"].replace(scoped, head)},
-        {**comments[0], "id": 91, "body": comments[0]["body"].replace("family=openai", "family=anthropic")
-         .replace("Reviewer family: openai", "Reviewer family: anthropic")
-         .replace("Scope author family: anthropic,google", "Scope author family: google,openai")},
+        {**comments[0], "id": 91, "body": comments[0]["body"].replace("family=google", "family=anthropic")
+         .replace("Reviewer family: google", "Reviewer family: anthropic")
+         .replace("Scope author family: anthropic,openai", "Scope author family: google,openai")},
     ]
     assert sweep.parse_marker(forged[1]["body"]) is None
     for extra in forged:

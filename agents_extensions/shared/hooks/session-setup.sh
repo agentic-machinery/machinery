@@ -29,13 +29,17 @@ elif [[ "${0:-}" == *"/.codex/"* ]]; then
   HANDOFF_AGENT="codex"
 elif [[ "${0:-}" == *"/.gemini/"* ]]; then
   HANDOFF_AGENT="gemini"
-elif [ -n "${CODEX_THREAD_ID:-}${CODEX_SESSION_ID:-}" ]; then
+elif [ "${LEARN_UKRAINIAN_DISPATCH_AGENT:-}" = codex ] || [ -n "${CODEX_THREAD_ID:-}${CODEX_SESSION_ID:-}" ]; then
   HANDOFF_AGENT="codex"
 else
   HANDOFF_AGENT="claude"
 fi
 _SS_CLAUDE_SEAT=""
+_SS_CODEX_WORKER=0
 case "$HANDOFF_AGENT" in
+  codex|codex-*)
+    [ -n "${LEARN_UKRAINIAN_DISPATCH_TASK_ID:-}" ] && _SS_CODEX_WORKER=1
+    ;;
   claude|claude-*)
     if [ -n "${SESSION_EPIC:-}" ] && [ -z "${LEARN_UKRAINIAN_DISPATCH_TASK_ID:-}" ] \
       && [ -z "${LU_WRITE_BOUNDARY_BROKER:-}" ] && [ -z "${CLAUDE_NON_INTERACTIVE:-}" ] \
@@ -87,10 +91,23 @@ _ss_clamp() {
 # answers for a Claude CTO or lane-driver seat (raw environment), in pure bash.
 _SESSION_START_EMITTED=0
 _SESSION_START_FAIL_REASON=""
+_codex_gate_failure() {
+  local rc="$1" reason=unavailable
+  case "$rc" in
+    124) reason=timeout ;;
+    0) reason=invalid_result ;;
+  esac
+  printf '{"event":"codex_session_start_gate_failure","reason":"%s","returncode":%d}\n' "$reason" "$rc" >&2
+}
+
 # shellcheck disable=SC2329 # Invoked by the EXIT trap below.
 _session_start_on_exit() {
   local rc="$1" reason
-  [ "$rc" -ne 0 ] && [ "$_SESSION_START_EMITTED" = 0 ] && [ -n "$_SS_CLAUDE_SEAT" ] || return 0
+  [ "$rc" -ne 0 ] && [ "$_SESSION_START_EMITTED" = 0 ] || return 0
+  case "$HANDOFF_AGENT" in
+    codex|codex-*) _codex_gate_failure "$rc" ;;
+  esac
+  [ -n "$_SS_CLAUDE_SEAT" ] || return 0
   reason="${_SESSION_START_FAIL_REASON:-early_exit_rc_$rc}"
   printf '{"hookSpecificOutput":{"hookEventName":"SessionStart","additionalContext":"%s\\n%s"}}\n' \
     "ERROR: SESSION GATE DID NOT RUN (reason=$reason, rc=$rc) — stop; lease state UNKNOWN; do NOT force-release." \
@@ -163,10 +180,15 @@ git_common_dir() {
 #    (macOS) and GNU (Homebrew coreutils) without flag-flavor
 #    detection. `stat -f %m` (BSD) and `stat -c %Y` (GNU) have
 #    incompatible meanings — `find -mmin +1` is the same on both.
-PYENV_SHIM_LOCK="${PYENV_ROOT:-$HOME/.pyenv}/shims/.pyenv-shim"
-if [ -f "$PYENV_SHIM_LOCK" ] && \
-   [ -n "$(_hook_deadline 2 find "$PYENV_SHIM_LOCK" -mmin +1 -type f 2>/dev/null)" ]; then
-  echo "WARNING: pyenv rehash lock is older than one minute; inspect it, then remove it explicitly if stale: rm -f \"$PYENV_SHIM_LOCK\"" >&2
+_report_stale_pyenv_lock() {
+  PYENV_SHIM_LOCK="${PYENV_ROOT:-$HOME/.pyenv}/shims/.pyenv-shim"
+  if [ -f "$PYENV_SHIM_LOCK" ] && \
+     [ -n "$(_hook_deadline 2 find "$PYENV_SHIM_LOCK" -mmin +1 -type f 2>/dev/null)" ]; then
+    echo "WARNING: pyenv rehash lock is older than one minute; inspect it, then remove it explicitly if stale: rm -f \"$PYENV_SHIM_LOCK\"" >&2
+  fi
+}
+if [ "$_SS_CODEX_WORKER" = "0" ]; then
+  _report_stale_pyenv_lock
 fi
 
 # Repo-health canary: core.bare MUST be false on this working repo. A stray
@@ -210,11 +232,16 @@ fi
 # CI can't catch it; only a local canary can. Detect the exact absolute
 # self-link here and leave repair to the explicit doctor command. See
 # docs/bug-autopsies/node-modules-eloop-symlink.md.
-for _nm in "$_LU_REPO/node_modules" "$_LU_REPO/site/node_modules"; do
-  if [ -L "$_nm" ] && [ "$(readlink "$_nm" 2>/dev/null)" = "$_nm" ]; then
-    echo "WARNING: self-referential symlink detected at $_nm (npm spawn ELOOP). Inspect it, then run: .venv/bin/python -m lu_machinery.hygiene.check_self_symlinks --fix" >&2
-  fi
-done
+_report_self_linked_node_modules() {
+  for _nm in "$_LU_REPO/node_modules" "$_LU_REPO/site/node_modules"; do
+    if [ -L "$_nm" ] && [ "$(readlink "$_nm" 2>/dev/null)" = "$_nm" ]; then
+      echo "WARNING: self-referential symlink detected at $_nm (npm spawn ELOOP). Inspect it, then run: .venv/bin/python -m lu_machinery.hygiene.check_self_symlinks --fix" >&2
+    fi
+  done
+}
+if [ "$_SS_CODEX_WORKER" = "0" ]; then
+  _report_self_linked_node_modules
+fi
 
 # Skip in non-interactive (headless) mode
 if [ -n "$CLAUDE_NON_INTERACTIVE" ] || [ -n "$LEARN_UKRAINIAN_PIPELINE" ] || [ -n "$GEMINI_SESSION" ]; then
@@ -403,75 +430,76 @@ fi
 # audits are deliberately absent here. They are optional orientation data and
 # belong behind /api/orient, not on the synchronous session-availability path.
 
-# Dispatch-lane self-test (#4879). Build the active lane's normal adapter
-# invocation, then run only its resolved CLI's --version command. This catches
-# a broken local binary or package shim without sending a model request. Keep
-# it bounded and advisory: a failed probe must surface the unavailable lane,
-# never prevent a SessionStart response from reaching the operator.
-LANE_PROBE_SCRIPT="$MACHINERY_DIR/lu_machinery/agent_runtime/lane_probe.py"
-if [ -f "$LANE_PROBE_SCRIPT" ]; then
-  # Resolve provider/lane identities through the runtime registry, preserving
-  # HANDOFF_AGENT for identity, inbox, and rollover operations below (#9580).
-  LANE_PROBE_AGENT="$HANDOFF_AGENT"
-  LANE_PROBE_RC=0
-  # The outer bound is the number in this message. A timeout exits 124 with no
-  # JSON, and jq prints nothing for empty input (it does not use the // default),
-  # which used to leave the SessionStart reason blank (#12725).
-  LANE_PROBE_BOUND=3
-  LANE_PROBE_JSON=$(run_bounded "$LANE_PROBE_BOUND" "${PROJECT_PYTHON_COMMAND[@]}" \
-    -m lu_machinery.agent_runtime.lane_probe --handoff-agent "$HANDOFF_AGENT" --cwd "$PROJECT_DIR" --timeout 2 2>/dev/null) || LANE_PROBE_RC=$?
-  if [ "$LANE_PROBE_RC" -ne 0 ]; then
-    LANE_PROBE_AGENT=$(printf '%s' "$LANE_PROBE_JSON" | _hook_deadline 2 jq -r '.probes[0].agent // empty' 2>/dev/null || true)
-    LANE_PROBE_AGENT="${LANE_PROBE_AGENT:-$HANDOFF_AGENT}"
-    if [ "$LANE_PROBE_RC" -eq 124 ]; then
-      LANE_PROBE_REASON="probe timed out after ${LANE_PROBE_BOUND} s"
-    else
-      LANE_PROBE_REASON=$(printf '%s' "$LANE_PROBE_JSON" | _hook_deadline 2 jq -r '.probes[0].reason // "probe did not return a result"' 2>/dev/null || true)
-      [ -n "$LANE_PROBE_REASON" ] || LANE_PROBE_REASON="probe did not return a result"
+_report_lane_and_root_health() {
+  # Dispatch-lane self-test (#4879). Build the active lane's normal adapter
+  # invocation, then run only its resolved CLI's --version command. This catches
+  # a broken local binary or package shim without sending a model request. Keep
+  # it bounded and advisory: a failed probe must surface the unavailable lane,
+  # never prevent a SessionStart response from reaching the operator.
+  LANE_PROBE_SCRIPT="$MACHINERY_DIR/lu_machinery/agent_runtime/lane_probe.py"
+  if [ -f "$LANE_PROBE_SCRIPT" ]; then
+    # Resolve provider/lane identities through the runtime registry, preserving
+    # HANDOFF_AGENT for identity, inbox, and rollover operations below (#9580).
+    LANE_PROBE_AGENT="$HANDOFF_AGENT"
+    LANE_PROBE_RC=0
+    # The outer bound is the number in this message. A timeout exits 124 with no
+    # JSON, and jq prints nothing for empty input (it does not use the // default),
+    # which used to leave the SessionStart reason blank (#12725).
+    LANE_PROBE_BOUND=3
+    LANE_PROBE_JSON=$(run_bounded "$LANE_PROBE_BOUND" "${PROJECT_PYTHON_COMMAND[@]}" \
+      -m lu_machinery.agent_runtime.lane_probe --handoff-agent "$HANDOFF_AGENT" --cwd "$PROJECT_DIR" --timeout 2 2>/dev/null) || LANE_PROBE_RC=$?
+    if [ "$LANE_PROBE_RC" -ne 0 ]; then
+      LANE_PROBE_AGENT=$(printf '%s' "$LANE_PROBE_JSON" | _hook_deadline 2 jq -r '.probes[0].agent // empty' 2>/dev/null || true)
+      LANE_PROBE_AGENT="${LANE_PROBE_AGENT:-$HANDOFF_AGENT}"
+      if [ "$LANE_PROBE_RC" -eq 124 ]; then
+        LANE_PROBE_REASON="probe timed out after ${LANE_PROBE_BOUND} s"
+      else
+        LANE_PROBE_REASON=$(printf '%s' "$LANE_PROBE_JSON" | _hook_deadline 2 jq -r '.probes[0].reason // "probe did not return a result"' 2>/dev/null || true)
+        [ -n "$LANE_PROBE_REASON" ] || LANE_PROBE_REASON="probe did not return a result"
+      fi
+      # The ordinary Codex context is contracted under 500 bytes (#10952); there
+      # a handoff identity equal to the probed lane repeats it, so it is omitted.
+      if [ "${CODEX_NORMAL_TASK:-0}" = "1" ] && [ "$LANE_PROBE_AGENT" = "$HANDOFF_AGENT" ]; then
+        ISSUES+=("DISPATCH LANE SELF-TEST FAILED for $LANE_PROBE_AGENT: $LANE_PROBE_REASON")
+      else
+        ISSUES+=("DISPATCH LANE SELF-TEST FAILED for $LANE_PROBE_AGENT (handoff identity $HANDOFF_AGENT): $LANE_PROBE_REASON")
+      fi
     fi
-    # The ordinary Codex context is contracted under 500 bytes (#10952); there
-    # a handoff identity equal to the probed lane repeats it, so it is omitted.
-    if [ "${CODEX_NORMAL_TASK:-0}" = "1" ] && [ "$LANE_PROBE_AGENT" = "$HANDOFF_AGENT" ]; then
-      ISSUES+=("DISPATCH LANE SELF-TEST FAILED for $LANE_PROBE_AGENT: $LANE_PROBE_REASON")
-    else
-      ISSUES+=("DISPATCH LANE SELF-TEST FAILED for $LANE_PROBE_AGENT (handoff identity $HANDOFF_AGENT): $LANE_PROBE_REASON")
-    fi
+    unset LANE_PROBE_AGENT LANE_PROBE_RC LANE_PROBE_JSON LANE_PROBE_REASON LANE_PROBE_BOUND
   fi
-  unset LANE_PROBE_AGENT LANE_PROBE_RC LANE_PROBE_JSON LANE_PROBE_REASON LANE_PROBE_BOUND
-fi
-unset LANE_PROBE_SCRIPT
+  unset LANE_PROBE_SCRIPT
 
-# Root-hygiene canary (#6863). A transport/quoting leak once materialized
-# garbage dirs at the primary checkout root — verbatim ACP event-stream JSON
-# lines and word-split tokens of them, including a literal `-rf` — and empty
-# dirs are invisible to git status, so the class sat undetected until one grew
-# a shadow comms DB and swallowed a message. Advisory only: the guard alerts
-# here and NEVER deletes (garbage root entries are forensic evidence).
-ROOT_GUARD_RC=0
-ROOT_GUARD_ROOT="$CANONICAL_ROOT"
-if [ -n "$PRIMARY_CHECKOUT" ]; then
-  ROOT_GUARD_ROOT="$PRIMARY_CHECKOUT"
-fi
-ROOT_GUARD_JSON=$(run_bounded 3 "${PROJECT_PYTHON_COMMAND[@]}" \
-  -m lu_machinery.hygiene.root_entry_guard --repo-root "$ROOT_GUARD_ROOT" --json 2>/dev/null) || ROOT_GUARD_RC=$?
-if [ "$ROOT_GUARD_RC" -eq 0 ] && [ -n "$ROOT_GUARD_JSON" ]; then
-  ROOT_GUARD_COUNT=$(printf '%s' "$ROOT_GUARD_JSON" | _hook_deadline 2 jq -r '.unexpected_count // 0' 2>/dev/null || echo 0)
-  if [[ "$ROOT_GUARD_COUNT" =~ ^[0-9]+$ ]] && [ "$ROOT_GUARD_COUNT" -gt 0 ]; then
-    # Ordinary Codex SessionStart context is contracted under 500 bytes, and
-    # entry names are unbounded attacker-shaped text (#6863: a garbage
-    # directory can be a whole JSON line, terminal escapes included). The
-    # names stay inline only when the whole joined list is printable ASCII
-    # of at most 11 bytes; otherwise stderr gets every name on one
-    # ascii()-escaped line, and the Detail command lists them. The count
-    # shows at most "99+", so the line is fixed-width at worst.
-    ROOT_GUARD_SHOWN="$ROOT_GUARD_COUNT"
-    if [ "$ROOT_GUARD_COUNT" -gt 99 ]; then
-      ROOT_GUARD_SHOWN="99+"
-    fi
-    ROOT_GUARD_NAMES=""
-    ROOT_GUARD_WITHHELD="names unavailable"
-    if [ -x "${BOUNDED_PYTHON:-}" ]; then
-      if ROOT_GUARD_NAMES=$(printf '%s' "$ROOT_GUARD_JSON" | _hook_deadline 2 "$BOUNDED_PYTHON" -I -c '
+  # Root-hygiene canary (#6863). A transport/quoting leak once materialized
+  # garbage dirs at the primary checkout root — verbatim ACP event-stream JSON
+  # lines and word-split tokens of them, including a literal `-rf` — and empty
+  # dirs are invisible to git status, so the class sat undetected until one grew
+  # a shadow comms DB and swallowed a message. Advisory only: the guard alerts
+  # here and NEVER deletes (garbage root entries are forensic evidence).
+  ROOT_GUARD_RC=0
+  ROOT_GUARD_ROOT="$CANONICAL_ROOT"
+  if [ -n "$PRIMARY_CHECKOUT" ]; then
+    ROOT_GUARD_ROOT="$PRIMARY_CHECKOUT"
+  fi
+  ROOT_GUARD_JSON=$(run_bounded 3 "${PROJECT_PYTHON_COMMAND[@]}" \
+    -m lu_machinery.hygiene.root_entry_guard --repo-root "$ROOT_GUARD_ROOT" --json 2>/dev/null) || ROOT_GUARD_RC=$?
+  if [ "$ROOT_GUARD_RC" -eq 0 ] && [ -n "$ROOT_GUARD_JSON" ]; then
+    ROOT_GUARD_COUNT=$(printf '%s' "$ROOT_GUARD_JSON" | _hook_deadline 2 jq -r '.unexpected_count // 0' 2>/dev/null || echo 0)
+    if [[ "$ROOT_GUARD_COUNT" =~ ^[0-9]+$ ]] && [ "$ROOT_GUARD_COUNT" -gt 0 ]; then
+      # Ordinary Codex SessionStart context is contracted under 500 bytes, and
+      # entry names are unbounded attacker-shaped text (#6863: a garbage
+      # directory can be a whole JSON line, terminal escapes included). The
+      # names stay inline only when the whole joined list is printable ASCII
+      # of at most 11 bytes; otherwise stderr gets every name on one
+      # ascii()-escaped line, and the Detail command lists them. The count
+      # shows at most "99+", so the line is fixed-width at worst.
+      ROOT_GUARD_SHOWN="$ROOT_GUARD_COUNT"
+      if [ "$ROOT_GUARD_COUNT" -gt 99 ]; then
+        ROOT_GUARD_SHOWN="99+"
+      fi
+      ROOT_GUARD_NAMES=""
+      ROOT_GUARD_WITHHELD="names unavailable"
+      if [ -x "${BOUNDED_PYTHON:-}" ]; then
+        if ROOT_GUARD_NAMES=$(printf '%s' "$ROOT_GUARD_JSON" | _hook_deadline 2 "$BOUNDED_PYTHON" -I -c '
 import json
 import sys
 names = [str(entry.get("name", "")) for entry in json.load(sys.stdin)["unexpected"]]
@@ -481,59 +509,72 @@ if joined.isascii() and joined.isprintable() and len(joined) <= int(sys.argv[1])
 else:
     sys.stderr.write("ROOT HYGIENE unexpected entries (escaped): " + ascii(names) + "\n")
 ' 11); then
-        ROOT_GUARD_WITHHELD="names on stderr"
+          ROOT_GUARD_WITHHELD="names on stderr"
+        else
+          ROOT_GUARD_NAMES=""
+        fi
+      fi
+      ROOT_GUARD_MODULE=lu_machinery.hygiene.root_entry_guard
+      ROOT_GUARD_DETAIL="Detail: .venv/bin/python -m $ROOT_GUARD_MODULE"
+      if [ -n "$WORKSPACE_PROJECT" ]; then
+        ROOT_GUARD_DETAIL="Detail: \"\$LU_PYTHON\" -I -m $ROOT_GUARD_MODULE --repo-root \"\$LU_PRIMARY_REPO_ROOT\""
+      fi
+      if [ "${CODEX_NORMAL_TASK:-0}" = "1" ]; then
+        # Ordinary Codex context is contracted under 500 bytes (#10952): the
+        # lane self-test and this notice must fit together, so withheld names
+        # are reached through the Detail command instead of a marker.
+        local names_suffix=""
+        if [ -n "$ROOT_GUARD_NAMES" ]; then
+          names_suffix=" ($ROOT_GUARD_NAMES)"
+        fi
+        ISSUES+=("ROOT HYGIENE: $ROOT_GUARD_SHOWN unexpected primary-checkout root entries$names_suffix; manual removal only (#6863). $ROOT_GUARD_DETAIL")
       else
-        ROOT_GUARD_NAMES=""
+        ISSUES+=("ROOT HYGIENE: $ROOT_GUARD_SHOWN unexpected primary-checkout root entries (${ROOT_GUARD_NAMES:-$ROOT_GUARD_WITHHELD}). Remove manually; never auto-deleted (#6863). $ROOT_GUARD_DETAIL")
       fi
     fi
-    ROOT_GUARD_MODULE=lu_machinery.hygiene.root_entry_guard
-    ROOT_GUARD_DETAIL="Detail: .venv/bin/python -m $ROOT_GUARD_MODULE"
-    if [ -n "$WORKSPACE_PROJECT" ]; then
-      ROOT_GUARD_DETAIL="Detail: \"\$LU_PYTHON\" -I -m $ROOT_GUARD_MODULE --repo-root \"\$LU_PRIMARY_REPO_ROOT\""
-    fi
-    if [ "${CODEX_NORMAL_TASK:-0}" = "1" ]; then
-      # Ordinary Codex context is contracted under 500 bytes (#10952): the
-      # lane self-test and this notice must fit together, so withheld names
-      # are reached through the Detail command instead of a marker.
-      ISSUES+=("ROOT HYGIENE: $ROOT_GUARD_SHOWN unexpected primary-checkout root entries${ROOT_GUARD_NAMES:+ ($ROOT_GUARD_NAMES)}; manual removal only (#6863). $ROOT_GUARD_DETAIL")
-    else
-      ISSUES+=("ROOT HYGIENE: $ROOT_GUARD_SHOWN unexpected primary-checkout root entries (${ROOT_GUARD_NAMES:-$ROOT_GUARD_WITHHELD}). Remove manually; never auto-deleted (#6863). $ROOT_GUARD_DETAIL")
-    fi
+    unset ROOT_GUARD_COUNT ROOT_GUARD_SHOWN ROOT_GUARD_NAMES ROOT_GUARD_WITHHELD ROOT_GUARD_DETAIL
+  else
+    # Alert-only means output ONLY on findings: a skipped canary is not a
+    # finding, so it goes to stderr and must not eat the concise-session
+    # context budget (ordinary Codex starts are contracted under 500 bytes).
+    echo "WARNING: root-hygiene canary could not run (rc=$ROOT_GUARD_RC): unexpected repo-root entries would go undetected this session (#6863)." >&2
   fi
-  unset ROOT_GUARD_COUNT ROOT_GUARD_SHOWN ROOT_GUARD_NAMES ROOT_GUARD_WITHHELD ROOT_GUARD_DETAIL
-else
-  # Alert-only means output ONLY on findings: a skipped canary is not a
-  # finding, so it goes to stderr and must not eat the concise-session
-  # context budget (ordinary Codex starts are contracted under 500 bytes).
-  echo "WARNING: root-hygiene canary could not run (rc=$ROOT_GUARD_RC): unexpected repo-root entries would go undetected this session (#6863)." >&2
+  unset ROOT_GUARD_RC ROOT_GUARD_ROOT ROOT_GUARD_JSON
+}
+if [ "$_SS_CODEX_WORKER" = "0" ]; then
+  _report_lane_and_root_health
 fi
-unset ROOT_GUARD_RC ROOT_GUARD_ROOT ROOT_GUARD_JSON
 
-# 6. Check MEMORY.md line count (truncated at 200 lines by system)
-# Claude keys its per-project directory by its project directory's Git root (one
-# for a checkout and its worktrees), or by the directory itself outside every
-# checkout (the CTO workspace), with every character outside [A-Za-z0-9-]
-# replaced by '-', under its configuration directory (CLAUDE_CONFIG_DIR, one per
-# account, else ~/.claude).
-MEMORY_PROJECT="${CLAUDE_PROJECT_DIR:-$PROJECT_DIR}"
-MEMORY_GIT_COMMON=""
-if ! context_outside_checkouts "$MEMORY_PROJECT"; then
-  MEMORY_GIT_COMMON=$(git_common_dir "$MEMORY_PROJECT" || true)
-fi
-if [ -n "$MEMORY_GIT_COMMON" ] && [ "$(basename "$MEMORY_GIT_COMMON")" = ".git" ]; then
-  MEMORY_PROJECT=$(dirname "$MEMORY_GIT_COMMON")
-fi
-CLAUDE_PROJECT_KEY=$(printf '%s' "$MEMORY_PROJECT" | sed 's/[^A-Za-z0-9-]/-/g')
-MEMORY_DIR="${CLAUDE_CONFIG_DIR:-$HOME/.claude}/projects/$CLAUDE_PROJECT_KEY/memory"
-unset MEMORY_PROJECT MEMORY_GIT_COMMON
-MEMORY_FILE="$MEMORY_DIR/MEMORY.md"
-if [ "$IS_CODEX_SESSION" = "0" ] && [ -f "$MEMORY_FILE" ]; then
-  MEMORY_LINES=$(wc -l < "$MEMORY_FILE" | tr -d ' ')
-  if [ "$MEMORY_LINES" -gt 150 ]; then
-    ISSUES+=("MEMORY.md is $MEMORY_LINES lines (limit: 200, budget: 150). Lines after 200 are INVISIBLE. Trim NOW before doing anything else. Move reference data to topic files in memory/.")
-  elif [ "$MEMORY_LINES" -gt 120 ]; then
-    INFO+=("MEMORY.md is $MEMORY_LINES/150 lines — approaching budget. Be selective about new entries.")
+_report_memory_size() {
+  # 6. Check MEMORY.md line count (truncated at 200 lines by system)
+  # Claude keys its per-project directory by its project directory's Git root (one
+  # for a checkout and its worktrees), or by the directory itself outside every
+  # checkout (the CTO workspace), with every character outside [A-Za-z0-9-]
+  # replaced by '-', under its configuration directory (CLAUDE_CONFIG_DIR, one per
+  # account, else ~/.claude).
+  MEMORY_PROJECT="${CLAUDE_PROJECT_DIR:-$PROJECT_DIR}"
+  MEMORY_GIT_COMMON=""
+  if ! context_outside_checkouts "$MEMORY_PROJECT"; then
+    MEMORY_GIT_COMMON=$(git_common_dir "$MEMORY_PROJECT" || true)
   fi
+  if [ -n "$MEMORY_GIT_COMMON" ] && [ "$(basename "$MEMORY_GIT_COMMON")" = ".git" ]; then
+    MEMORY_PROJECT=$(dirname "$MEMORY_GIT_COMMON")
+  fi
+  CLAUDE_PROJECT_KEY=$(printf '%s' "$MEMORY_PROJECT" | sed 's/[^A-Za-z0-9-]/-/g')
+  MEMORY_DIR="${CLAUDE_CONFIG_DIR:-$HOME/.claude}/projects/$CLAUDE_PROJECT_KEY/memory"
+  unset MEMORY_PROJECT MEMORY_GIT_COMMON
+  MEMORY_FILE="$MEMORY_DIR/MEMORY.md"
+  if [ -f "$MEMORY_FILE" ]; then
+    MEMORY_LINES=$(wc -l < "$MEMORY_FILE" | tr -d ' ')
+    if [ "$MEMORY_LINES" -gt 150 ]; then
+      ISSUES+=("MEMORY.md is $MEMORY_LINES lines (limit: 200, budget: 150). Lines after 200 are INVISIBLE. Trim NOW before doing anything else. Move reference data to topic files in memory/.")
+    elif [ "$MEMORY_LINES" -gt 120 ]; then
+      INFO+=("MEMORY.md is $MEMORY_LINES/150 lines — approaching budget. Be selective about new entries.")
+    fi
+  fi
+}
+if [ "$IS_CODEX_SESSION" = "0" ]; then
+  _report_memory_size
 fi
 
 # The deployment this session runs from: the project directory Claude started in
@@ -546,20 +587,25 @@ if [ -n "$WORKSPACE_PROJECT" ]; then
   DEPLOY_CHECK_MODE=(--workspace)
 fi
 
-# 7a. Report the LAUNCH-TIME predeploy verdict. The launcher prints a failure
-# banner, but the agent CLI clears the terminal on start, so that banner never
-# reaches the operator or the session. scripts/lib/deploy_extensions.sh leaves
-# a durable breadcrumb; surface it here or the session boots against a stale
-# .claude/ believing it is current (incident 2026-07-26).
-PREDEPLOY_STATUS="$DEPLOY_TARGET/.agent/last-deploy-status"
-if [ -f "$PREDEPLOY_STATUS" ] && head -1 "$PREDEPLOY_STATUS" 2>/dev/null | grep -q '^FAILED'; then
-  PD_EXIT=$(grep '^exit_code=' "$PREDEPLOY_STATUS" 2>/dev/null | cut -d= -f2)
-  PD_SCRIPT=$(grep '^script=' "$PREDEPLOY_STATUS" 2>/dev/null | cut -d= -f2)
-  PD_REASON=$(grep -m1 -E '^(❌|  ⚠️)' "$DEPLOY_TARGET/.agent/last-deploy-failure.log" 2>/dev/null | sed 's/^[[:space:]]*//')
-  [ -z "$PD_REASON" ] && PD_REASON="see .agent/last-deploy-failure.log"
-  PD_COMMAND="npm run ${PD_SCRIPT:-agents:deploy}"
-  [ "${#DEPLOY_CHECK_MODE[@]}" -eq 0 ] || PD_COMMAND="$WORKSPACE_DEPLOY"
-  ISSUES+=("PREDEPLOY FAILED at launch ($PD_COMMAND, exit ${PD_EXIT:-?}) — deploy targets are STALE, this session may be running outdated hooks/skills/settings. Reason: $PD_REASON")
+_report_predeploy_failure() {
+  # 7a. Report the LAUNCH-TIME predeploy verdict. The launcher prints a failure
+  # banner, but the agent CLI clears the terminal on start, so that banner never
+  # reaches the operator or the session. scripts/lib/deploy_extensions.sh leaves
+  # a durable breadcrumb; surface it here or the session boots against a stale
+  # .claude/ believing it is current (incident 2026-07-26).
+  PREDEPLOY_STATUS="$DEPLOY_TARGET/.agent/last-deploy-status"
+  if [ -f "$PREDEPLOY_STATUS" ] && head -1 "$PREDEPLOY_STATUS" 2>/dev/null | grep -q '^FAILED'; then
+    PD_EXIT=$(grep '^exit_code=' "$PREDEPLOY_STATUS" 2>/dev/null | cut -d= -f2)
+    PD_SCRIPT=$(grep '^script=' "$PREDEPLOY_STATUS" 2>/dev/null | cut -d= -f2)
+    PD_REASON=$(grep -m1 -E '^(❌|  ⚠️)' "$DEPLOY_TARGET/.agent/last-deploy-failure.log" 2>/dev/null | sed 's/^[[:space:]]*//')
+    [ -z "$PD_REASON" ] && PD_REASON="see .agent/last-deploy-failure.log"
+    PD_COMMAND="npm run ${PD_SCRIPT:-agents:deploy}"
+    [ "${#DEPLOY_CHECK_MODE[@]}" -eq 0 ] || PD_COMMAND="$WORKSPACE_DEPLOY"
+    ISSUES+=("PREDEPLOY FAILED at launch ($PD_COMMAND, exit ${PD_EXIT:-?}) — deploy targets are STALE, this session may be running outdated hooks/skills/settings. Reason: $PD_REASON")
+  fi
+}
+if [ "$_SS_CODEX_WORKER" = "0" ]; then
+  _report_predeploy_failure
 fi
 
 # 7. Deployment drift. The installed release's deployer recomposes the release
@@ -925,8 +971,7 @@ if [ -n "$ROLLOVER_BUNDLE_STREAM" ]; then
 fi
 
 GATE_RC=0
-# The gate runs before any optional read and may use the whole remaining
-# budget but 300 ms, which its JSON still needs for parsing afterwards.
+# Reserve 300 ms to parse the gate's result inside the shared deadline.
 _SS_GATE_SAVED_DEADLINE_MS=$_SS_CMD_DEADLINE_MS
 _SS_CMD_DEADLINE_MS=$(( _SS_CMD_DEADLINE_MS - 300 ))
 GATE_JSON=$(run_bounded 9 "${PROJECT_PYTHON_COMMAND[@]}" \
@@ -955,6 +1000,7 @@ GATE_DETECT_CONTEXT=""
 if [ "$GATE_RC" -ne 0 ] || [ ${#GATE_FIELDS[@]} -lt 13 ]; then
   ISSUES+=("SESSION GATE COULD NOT RUN (rc=$GATE_RC): session-record, venv-pin, and primary-on-main checks did not run.")
   case "$HANDOFF_AGENT" in
+    codex|codex-*) _codex_gate_failure "$GATE_RC" ;;
     claude|claude-*)
       if [ -z "$HANDOFF_CONTEXT" ]; then
         # The raw output is bounded; the stop line above it is never cut.
@@ -1043,6 +1089,15 @@ if [ "$GATE_RC" -eq 0 ] && [ -n "$SESSION_MARKER_AGENT" ] && [ -n "$SESSION_ID" 
 fi
 unset SESSION_MARKER_AGENT SESSION_MARKER_PID
 unset GATE_RC
+
+# Advisory work gets the remaining budget after the required gate has returned.
+# A slow diagnostic cannot shrink the time available to the dispatched worker's gate.
+if [ "$_SS_CODEX_WORKER" = "1" ]; then
+  _report_lane_and_root_health
+  _report_stale_pyenv_lock
+  _report_self_linked_node_modules
+  _report_predeploy_failure
+fi
 
 if [ -z "$HANDOFF_CONTEXT" ] && [ "$GATE_DETECT_STATUS" = "none" ]; then
   HANDOFF_FILE="$PROJECT_DIR/docs/session-state/current.md"

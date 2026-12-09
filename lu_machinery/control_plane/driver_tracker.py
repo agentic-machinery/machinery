@@ -720,6 +720,7 @@ def owner_wait_resolve(conn: psycopg.Connection[DictRow], ident: str, reason: st
             record_event(conn, ident, OWNER_ANSWER_EVENT, "", reason)
     if row["status"] not in {"done", "dropped"}:
         if answer:
+            record_evidence(conn, ident, "The owner answered the ask", "owner-wait answer", reason)
             reason = "Owner answer recorded"
         else:
             record_evidence(conn, ident, "The owner resolved the ask", "owner-wait resolve", reason)

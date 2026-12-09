@@ -398,10 +398,10 @@ _RUN_MODELS = {
     "codex": ("gpt-6.2-sol", "--codex-account", "sub"),
     "claude": ("claude-sonnet-5-5", "--claude-account", "b"),
     "agy": ("gemini-4-neon-high",),
+    # Joined with review_scheduler.endpoints.grok.formal_review_eligible (C-10094, #2315). The release cut's
+    # allowance preflight reads this literal as the routes the canary runs.
+    "grok": ("grok-4.7",),
 }
-# The xAI route, grok ("grok-4.7"), joins this map in the change that turns its formal review on
-# (review_scheduler.endpoints.grok.formal_review_eligible, #2133): the release cut's allowance preflight reads this
-# literal as the routes the canary runs.
 _CODEX_UNIT_UNSET = ("CODEX_HOME", "OPENAI_API_KEY", "CODEX_API_KEY", "CODEX_ACCESS_TOKEN")
 
 # Run inside the candidate interpreter, with the existing dispatcher and recorder.
