@@ -4,6 +4,7 @@ import io
 import ipaddress
 import json
 import os
+import subprocess
 import sys
 import threading
 from pathlib import Path
@@ -37,6 +38,8 @@ class Hands(placement.InProcessHands):
         self.fail_prepare = False
         self.hello_calls = 0
         self.final_text = "Placed review complete."
+        self.origin = ORIGIN
+        self.write = None  # a placed write run's provider: commits in the peer checkout (``write_outputs``)
 
     def hello(self):
         self.hello_calls += 1
@@ -44,7 +47,8 @@ class Hands(placement.InProcessHands):
                 "available_cpu": 4, "ops_slice_memory_bytes": 0, "runner_slice_memory_bytes": 8}
 
     def prepare(self, h, task_id, nonce, spec):
-        assert spec["origin_url"] == ORIGIN
+        assert spec["origin_url"] == self.origin
+        self.prepared = spec
         if self.fail_prepare:
             self.reachable = False
         return super().prepare(h, task_id, nonce, spec)
@@ -64,15 +68,18 @@ class Hands(placement.InProcessHands):
             return placement.FakeProvider({}, linger=True)
         peer_state = self.scratch / "peer-state"
         peer = hands_serve.Host(
-            hands_serve.ServeSettings(PEER, peer_state, WHEEL, repositories={ORIGIN: self.scratch / "repo"}),
+            hands_serve.ServeSettings(PEER, peer_state, WHEEL, repositories={self.origin: self.scratch / "repo"}),
             self.scratch / "peer.json",
         )
         peer_run, launch = peer.run_dir(h), peer.launch_dir(h, n)
         worktree, out = peer_run / "checkout", launch / "out"
-        worktree.mkdir(parents=True)
+        if self.write is None:
+            worktree.mkdir(parents=True)
+        else:  # hands_serve.prepare's checkout: a linked worktree of the peer's clone at the start head
+            run_git(self.scratch / "repo", "worktree", "add", "--detach", str(worktree), self.prepared["head"])
         out.mkdir(parents=True)
         blobs = {name: bytes(item[2]) for name, item in run.puts.items()}
-        placement._write_json(peer_run / "run.json", {"task_id": task, "nonce": nonce, "origin_url": ORIGIN},
+        placement._write_json(peer_run / "run.json", {"task_id": task, "nonce": nonce, "origin_url": self.origin},
                               root=peer_state)
         for name, body in blobs.items():
             assert peer.put(h, name, store.digest(body), len(body), 0, body) == {"committed": len(body)}
@@ -99,9 +106,10 @@ class Hands(placement.InProcessHands):
             monkeypatch.setenv(worker.ownership.TASK_ID_ENV, task)
             monkeypatch.setattr(worker.os, "umask", lambda _: 0o077)
             monkeypatch.setattr(worker, "_build_invocation", lambda spec: Invocation(
-                [sys.executable], spec.prompt_file.read_bytes(), {}, spec.final_file))
+                [sys.executable, *([] if self.write is None else [str(spec.final_file)])],
+                spec.prompt_file.read_bytes(), {}, spec.final_file))
             monkeypatch.setattr(worker.providers, "read_only_refusal", lambda *_: None)
-            monkeypatch.setattr(worker.subprocess, "Popen", fake_boundary)
+            monkeypatch.setattr(worker.subprocess, "Popen", fake_boundary if self.write is None else self.write)
             monkeypatch.setattr(worker, "communicate", lambda *_a, **_kw: False)
             monkeypatch.setattr(hands_serve, "_own_cgroup", lambda: "/fixture-unit")
             monkeypatch.setenv("INVOCATION_ID", "a" * 32)
@@ -121,7 +129,8 @@ class Hands(placement.InProcessHands):
             monkeypatch.setenv("EXIT_STATUS", "0")
             assert peer.seal(h, n) == 0
         files = {path.name: path.read_bytes() for path in out.iterdir() if path.is_file()}
-        assert files.keys() == {*placement.PARSER_INPUTS, placement.RECEIPT_BLOB, placement.DELIVERY_BLOB}
+        assert files.keys() == ({*placement.PARSER_INPUTS, placement.RECEIPT_BLOB, placement.DELIVERY_BLOB}
+                                if self.write is None else {*placement.PARSER_INPUTS, placement.COMMITS_BLOB})
         seal = json.loads((launch / "seal").read_bytes())
         assert (seal["launch_digest"], seal["invocation_id"], seal["exit_status"]) == (digest, "a" * 32, 0)
         assert seal["files"] == {name: {"size": len(body), "sha256": store.digest(body)} for name, body in files.items()}
@@ -189,15 +198,15 @@ def world(tmp_path, monkeypatch, capsys, hermetic_monitor):
     index = placement.ChargeIndex(placement.state_directory(tasks))
     config = tmp_path / "placement.json"
 
-    def enable():
+    def enable(classes=("codex:read-only",)):
         config.write_text(json.dumps({
             "settings": {"enabled": True, "import_free_floor_bytes": 1, "retry_interval_s": 0.02},
             "protocol_version": 1, "wheel_sha256": WHEEL,
             "bind_address": "10.20.30.1", "private_network_subnet_cidr": "10.20.30.0/24",
             "servers": {PEER: {"address": "10.20.30.2", "host_key_alias": "fixture", "identity_file": str(tmp_path / "key"),
                                "known_hosts_file": str(tmp_path / "known_hosts"), "weight": "manual_only", "worker_limit": 1,
-                               "classes": ["codex:read-only"], "runner_reserve_bytes": 16}},
-            "classes": {"codex:read-only": {"memory_bytes": 64, "cpu": 1}},
+                               "classes": list(classes), "runner_reserve_bytes": 16}},
+            "classes": {name: {"memory_bytes": 64, "cpu": 1} for name in classes},
         }))
         monkeypatch.setenv("LU_PLACEMENT_SETTINGS", str(config))
 
@@ -212,7 +221,7 @@ def world(tmp_path, monkeypatch, capsys, hermetic_monitor):
         return worker.wait(task, timeout=1)[0]
 
     return SimpleNamespace(tasks=tasks, hands=hands, enable=enable, dispatch=dispatch, supervise=supervise,
-                           index=index, messages=messages, metadata=metadata)
+                           index=index, messages=messages, metadata=metadata, repo=repo)
 
 
 def test_unreachable_placed_run_never_falls_back_to_main(world, monkeypatch):
@@ -394,3 +403,67 @@ def test_main_memory_refusal_does_not_replace_an_atomic_peer_worker_limit(world,
     code, output = world.dispatch("--server", PEER, task="second-review")
     assert code == 2 and "worker_limit" in output.err
     assert world.index.count(PEER) == 1 and not world.hands.provider_execs
+
+
+@pytest.mark.parametrize("case", ["lands", "remote_moved", "outside_owned_paths"])
+def test_placed_write_run_lands_its_peer_commits_only_on_its_own_branch(world, tmp_path, monkeypatch, case):
+    """Defect class: a placed workspace-write run had no path to deliver; its commits on the peer must reach the
+    task branch through main's landing (one fast-forward and one gated push), and never overwrite other work."""
+    remote = tmp_path / "remote.git"
+    run_git(tmp_path, "clone", "-q", "--bare", str(world.repo), str(remote))
+    run_git(world.repo, "remote", "set-url", "origin", str(remote))
+    run_git(world.repo, "fetch", "-q", "origin")
+    world.metadata.update(github=str(remote), transport="file")
+    world.hands.origin = str(remote)
+    monkeypatch.setattr(worker.agy_sandbox, "public_repository", lambda slug: slug == str(remote))
+    monkeypatch.setattr(worker.scratch.environment, "TASK_SCRATCH_BASE", tmp_path / "var-tmp")
+    monkeypatch.setattr(worker.scratch.environment, "TASK_SCRATCH_PATH_MAX", 4096)  # the test base is longer
+    (tmp_path / "var-tmp").mkdir()
+    gated = []
+    monkeypatch.setattr(git, "_require_public_push", lambda *args: gated.append(args[2:]))
+
+    real_popen = subprocess.Popen  # the fake replaces Popen for every caller: Git keeps the real one
+
+    def provider(argv, **kwargs):
+        if argv[:1] != [sys.executable]:
+            return real_popen(argv, **kwargs)
+        stdin, stdout, cwd = kwargs["stdin"], kwargs["stdout"], kwargs["cwd"]
+        assert "--receipt" not in argv and stdin.read()  # an ordinary write launch, not the read-only boundary
+        (cwd / "placed.txt").write_text("written on the peer\n")
+        run_git(cwd, "add", "placed.txt")
+        run_git(cwd, "-c", "user.name=Peer", "-c", "user.email=peer@example.invalid", "commit", "-q", "-m",
+                f"Placed change\n\nX-Agent: codex/{TASK}")
+        Path(argv[1]).write_text("Placed write complete.")
+        stdout.write(b'{"type":"turn.completed","usage":{"input_tokens":2,"output_tokens":3}}\n')
+        return SimpleNamespace(returncode=0)
+
+    world.hands.write = provider
+    world.enable(("codex:workspace-write",))
+    owned = "docs/" if case == "outside_owned_paths" else "placed.txt"
+    code, output = world.dispatch("--server", PEER, "--mode", "workspace-write", "--base", "origin/main",
+                                  "--owned-path", owned)
+    assert code == 0, output.err
+    branch, start = store.read(TASK)["worktree_branch"], store.read(TASK)["worktree_start_sha"]
+    if case == "remote_moved":  # another writer pushed the task branch meanwhile: main never overwrites it
+        run_git(world.repo, "-c", "user.name=Other", "-c", "user.email=other@example.invalid", "commit", "-q",
+                "--allow-empty", "-m", "other work")
+        run_git(remote, "fetch", "-q", str(world.repo), f"HEAD:refs/heads/{branch}")
+    record = world.supervise()
+    advertised = run_git(world.repo, "ls-remote", str(remote), f"refs/heads/{branch}").split()
+    if case == "remote_moved":
+        assert (record["status"], record["error"]) == ("failed", "placement_landing_refused:remote_moved")
+        assert advertised[0] == run_git(world.repo, "rev-parse", "HEAD") and not gated
+        return
+    if case == "outside_owned_paths":  # the pre-push owned-path check a worker's own push runs, before anything leaves
+        assert (record["status"], record["error"]) == ("failed", "placement_landing_refused:outside_owned_paths")
+        assert record["placement_landing_refusal"] == "outside_owned_paths: placed.txt"
+        assert advertised == [] and not gated
+        assert run_git(Path(record["worktree_path"]), "rev-parse", "HEAD") == start
+        return
+    assert (record["status"], record["returncode"]) == ("done", 0), record.get("error")
+    tip = record["placement_landed_commit"]
+    assert advertised == [tip, f"refs/heads/{branch}"] and gated == [(f"refs/heads/{branch}", tip)]
+    assert run_git(world.repo, "log", "-1", "--format=%P", tip) == start
+    assert record["push_state"] == "pushed" and record["commits_ahead"] == 1
+    assert Path(record["result_file"]).read_text() == "Placed write complete."
+    assert world.hands.provider_execs == 1 and world.index.count(PEER) == 0

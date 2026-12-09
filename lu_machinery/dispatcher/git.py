@@ -1924,6 +1924,89 @@ def _salvage(record: dict, tree: Path, head: str, changed: list[str]) -> tuple[s
     return commit, snapshot
 
 
+class PlacedLandingRefused(ValueError):
+    """Main did not land a placed write run's commits; ``code`` is the typed reason the run fails with."""
+
+    def __init__(self, code: str) -> None:
+        super().__init__(code)
+        self.code = code
+
+
+def land_placed_commits(record: dict, tree: Path, bundle: Path,
+                        refuse_paths: Callable[[list[str]], str | None]) -> str:
+    """Land a placed write run's commits on its task branch and push that branch; return the landed commit.
+
+    ``bundle`` is the Git bundle the peer made of its commits on the start head. The task's own worktree, still
+    clean at that head, fetches it (objects checked), fast-forwards to its one tip, and pushes the branch to the
+    URL recorded at dispatch through the same privacy scans as an ordinary public push. The push leases the branch
+    at what the remote held at the start (absent, or the start head), so it never overwrites other work. Settlement
+    then checks the pushed branch and owned paths as it does for every write worker. ``refuse_paths`` sees every
+    path the commits change before anything moves or leaves, as the pre-push owned-path check does for a worker
+    that pushes itself; a cause it returns refuses the landing.
+    """
+    def refuse(code: str) -> PlacedLandingRefused:
+        return PlacedLandingRefused(f"placement_landing_refused:{code}")
+
+    # The branch a write worker publishes: the dispatched PR head (``--branch``), else its own task branch.
+    branch = record.get("publish_branch") or record.get("worktree_branch")
+    start, remote = record.get("worktree_start_sha"), record.get("worktree_remote_url")
+    if not isinstance(start, str) or not isinstance(branch, str) or not isinstance(remote, str) or not remote:
+        raise refuse("record")
+    ref = f"refs/heads/{branch}"
+    try:
+        _git(tree, "check-ref-format", ref, isolate=True)
+        if verification_origin(tree) != remote:
+            raise refuse("origin")
+        if (_verification_git(tree, "rev-parse", "--verify", "HEAD^{commit}") != start
+                or _verification_git(tree, "status", "--porcelain", "--untracked-files=all")):
+            raise refuse("tree_moved")
+        heads = [line.split() for line in _verification_git(tree, "bundle", "list-heads", str(bundle)).splitlines()]
+        if (len(heads) != 1 or len(heads[0]) != 2 or heads[0][1] != "HEAD"
+                or not _OBJECT_NAME.fullmatch(heads[0][0]) or heads[0][0] == start):
+            raise refuse("bundle_heads")
+        tip = heads[0][0]
+        _verification_git(tree, "-c", "fetch.fsckObjects=true", "fetch", "--quiet", "--no-tags",
+                          "--no-write-fetch-head", str(bundle), "HEAD", timeout=VERIFICATION_FETCH_TIMEOUT)
+        try:
+            _verification_git(tree, "merge-base", "--is-ancestor", start, tip)
+        except subprocess.CalledProcessError:
+            raise refuse("not_descendant") from None
+        changed = _verification_git(tree, "diff", "--name-only", "-z", "--no-renames", start, tip, strip=False)
+        if refuse_paths([path for path in changed.split("\0") if path]):
+            raise refuse("outside_owned_paths")
+        _verification_git(tree, "merge", "--quiet", "--ff-only", "--no-stat", tip)
+    except PlacedLandingRefused:
+        raise
+    except (OSError, ValueError, subprocess.SubprocessError) as exc:
+        raise refuse(f"git_{type(exc).__name__}") from None
+
+    def advertised() -> str | None:
+        listing = _verification_git(tree, "ls-remote", "--", remote, ref, credential_remote=remote,
+                                    timeout=VERIFICATION_FETCH_TIMEOUT)
+        return next((sha for sha, name in (line.split() for line in listing.splitlines()) if name == ref), None)
+
+    try:
+        held = advertised()
+        if held not in (None, start, tip):
+            raise refuse("remote_moved")
+        if held != tip:
+            try:
+                _require_public_push(tree, remote, ref, tip)
+            except _Kept:
+                raise refuse("opsec") from None
+            with suppress(subprocess.CalledProcessError):
+                _verification_git(tree, "push", "--quiet", f"--force-with-lease={ref}:{held or ''}", "--", remote,
+                                  f"{tip}:{ref}", credential_remote=remote, timeout=VERIFICATION_FETCH_TIMEOUT)
+        pushed = advertised()
+    except PlacedLandingRefused:
+        raise
+    except (OSError, ValueError, subprocess.SubprocessError) as exc:
+        raise refuse(f"push_{type(exc).__name__}") from None
+    if pushed != tip:
+        raise refuse("push_failed")
+    return tip
+
+
 def _retention_held(record: dict) -> bool:
     """Whether either copy holds the tree; refuse an unreadable or malformed copy.
 

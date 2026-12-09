@@ -2744,7 +2744,7 @@ def run_placed_provider(*, task_id: str, run_nonce: str, launch_number: int, wor
             options.update(output_schema_path=str(schema_path), output_schema_sha256=store.digest(schema))
         output_schema.load(options)
     prompt = blobs["prompt"]
-    checks.check_model_admission(request["agent"], request["model"], "read-only", {
+    checks.check_model_admission(request["agent"], request["model"], request["mode"], {
         **options, "effort": request["effort"], "provider": request["provider"],
     }, prompt)
     path = state_dir / "task.json"
@@ -2755,14 +2755,20 @@ def run_placed_provider(*, task_id: str, run_nonce: str, launch_number: int, wor
     placement._write_json(path, record, root=run_dir, exclusive=True)
     with spec.prompt_file.open("xb") as stream:
         stream.write(prompt)
+    # A write run is launched as main launches a write worker (no boundary, NO-WORKER-SANDBOX-1115), in the run's
+    # checkout of the start head; its commits on that head leave as a bundle main lands (``_land_placed_commits``).
+    start = _placed_write_start(worktree) if spec.mode != "read-only" else None
     try:
+        if start is not None:
+            scratch.start(record, spec.task_id)  # the provider's TMPDIR, before any provider CLI runs with it
         invocation = _admit_invocation(spec, _build_invocation(spec), record)
-        if refusal := providers.read_only_refusal(spec.agent, invocation.env):
-            raise placement.PlacementError("placement_provider_boundary_refused", refusal)
-        if spec.agent == "codex":
-            record["read_only_scratch"] = str(create_dispatch_lease(spec.task_id, spec.worktree))
-        invocation = _boundary_invocation(spec, invocation, path, placement_launch=launch_number,
-                                          placement_networks=github_networks, placement_state=peer_state)
+        if start is None:
+            if refusal := providers.read_only_refusal(spec.agent, invocation.env):
+                raise placement.PlacementError("placement_provider_boundary_refused", refusal)
+            if spec.agent == "codex":
+                record["read_only_scratch"] = str(create_dispatch_lease(spec.task_id, spec.worktree))
+            invocation = _boundary_invocation(spec, invocation, path, placement_launch=launch_number,
+                                              placement_networks=github_networks, placement_state=peer_state)
         stdout_path = run_dir / "stdout"
         with (tempfile.TemporaryFile(dir=ensure_scratch_root()) as stdin, stdout_path.open("xb") as out,
               (run_dir / "stderr").open("xb") as err):
@@ -2796,6 +2802,74 @@ def run_placed_provider(*, task_id: str, run_nonce: str, launch_number: int, wor
                 os.replace(source, run_dir / name)
         if record.get("read_only_scratch"):
             _discard_read_only_scratch(record)
+        if start is not None:
+            _bundle_placed_commits(worktree, start, run_dir / placement.COMMITS_BLOB)
+            scratch.settle(record, lambda: True)  # the provider's group has ended (communicate, _end_lingering)
+
+
+def _placed_write_start(worktree: Path) -> str:
+    """A placed write run's start head. Its checkout gets the product's agent extensions (hooks, settings, rules)
+    as main's write worktree does (``git.create_worktree``), so the worker never runs without the product's guards.
+    """
+    try:
+        start = git._verification_git(worktree, "rev-parse", "--verify", "HEAD^{commit}")
+        git.deploy_agent_extensions(worktree, start)
+    except (OSError, ValueError, subprocess.SubprocessError) as exc:
+        # Only a typed reason token (``agent_deploy_failed``) is kept: the message can carry paths.
+        match = _MESSAGE_REFUSAL_CODE.match(exc.args[0]) if isinstance(exc, ValueError) and exc.args and type(
+            exc.args[0]) is str else None
+        reason = match.group(1) if match is not None and "_" in match.group(1) else type(exc).__name__
+        raise placement.PlacementError(f"placement_write_checkout_refused:{reason}") from None
+    return start
+
+
+def _bundle_placed_commits(worktree: Path, start: str, bundle: Path) -> None:
+    """Bundle a placed write run's commits on its start head, the deliverable main lands. No commit, no bundle.
+
+    The peer's journal names what main cannot see: work left uncommitted, or a bundle that could not be made
+    (main then settles the run without commits).
+    """
+    try:
+        if git._verification_git(worktree, "status", "--porcelain", "--untracked-files=all"):
+            print("placement: the write run left uncommitted changes; only its commits are delivered", file=sys.stderr)
+        if git._verification_git(worktree, "rev-parse", "--verify", "HEAD^{commit}") != start:
+            git._verification_git(worktree, "bundle", "create", "--quiet", str(bundle), "HEAD", f"^{start}",
+                                  timeout=git.VERIFICATION_FETCH_TIMEOUT)
+    except (OSError, ValueError, subprocess.SubprocessError) as exc:
+        bundle.unlink(missing_ok=True)
+        print(f"placement: commits_bundle_failed: {type(exc).__name__}", file=sys.stderr)
+
+
+def _land_placed_commits(run: placement.PlacementRun, n: int, spec: TaskSpec, record: dict) -> str | None:
+    """Land a successful placed write run's commits on the task branch and push it; a refusal code, or None.
+
+    The peer never writes to GitHub: main fetches the sealed bundle into the task's own worktree and pushes the
+    branch (``git.land_placed_commits``). Settlement then checks the branch as it checks every write worker's.
+    """
+    bundle = run.imported_output(n, placement.COMMITS_BLOB)
+    if bundle is None:
+        return "placement_commits_missing"
+
+    def outside(paths: list[str]) -> str | None:
+        try:
+            owned = ownership.effective_scope(record)
+        except (ValueError, TypeError):
+            cause: str | None = "owned_paths_unreadable"
+        else:
+            cause = _outside_cause(paths, owned) if owned else None
+        if cause is not None:
+            record["placement_landing_refusal"] = cause
+        return cause
+
+    with tempfile.NamedTemporaryFile(dir=ensure_scratch_root(), suffix=".bundle") as stream:
+        stream.write(bundle)
+        stream.flush()
+        try:
+            record["placement_landed_commit"] = git.land_placed_commits(record, spec.worktree, Path(stream.name),
+                                                                         outside)
+        except git.PlacedLandingRefused as exc:
+            return exc.code
+    return None
 
 
 def _placed_server(record: Mapping) -> str | None:
@@ -2904,6 +2978,12 @@ def _settle_placed_provider(run: placement.PlacementRun, spec: TaskSpec, record:
             record["schema_rejection_detail"] = refusal
             refusal = "review_structured_reply_invalid"
         run.fail(refusal)
+        return
+    if spec.mode == "workspace-write" and (refusal := _land_placed_commits(run, n, spec, record)):
+        if refusal == "placement_commits_missing":
+            run.abandon("no_deliverable", refusal)
+        else:
+            run.fail(refusal)
         return
     run.commit(spec.final_file, response=text.encode())
 
