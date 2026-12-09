@@ -1302,23 +1302,23 @@ def list_tasks(
         from lu_machinery.orchestration.dispatch_admission import iter_active_records
 
         active_records = []
-        for path, record in iter_active_records(root):
-            if "task_id" not in record:
+        for path, active_record in iter_active_records(root):
+            if "task_id" not in active_record:
                 continue
-            if status is None or record.get("status") == status:
-                record["result_file"] = relocated_result_file(path, record.get("result_file"))
-                active_records.append(record)
+            if status is None or active_record.get("status") == status:
+                active_record["result_file"] = relocated_result_file(path, active_record.get("result_file"))
+                active_records.append(active_record)
         return active_records
     if statuses is not None and not strict and statuses <= {"failed", "rate_limited"}:
         from lu_machinery.orchestration.dispatch_admission import iter_terminal_status_records
 
         matched_records = []
-        for path, record in iter_terminal_status_records(
+        for path, matched_record in iter_terminal_status_records(
             root, statuses=statuses, include_archive=bool(include_archive), match_metadata=match_metadata,
         ):
-            if status is None or record.get("status") == status:
-                record["result_file"] = relocated_result_file(path, record.get("result_file"))
-                matched_records.append(record)
+            if status is None or matched_record.get("status") == status:
+                matched_record["result_file"] = relocated_result_file(path, matched_record.get("result_file"))
+                matched_records.append(matched_record)
         return matched_records
     records = []
     relocated = set()

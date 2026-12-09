@@ -1099,7 +1099,7 @@ def materialize(repo: Path, site: Path, key: str, *, manifest_data: dict | None 
                 except OSError:
                     LOGGER.warning("Cannot hard-link %s into the worktree; copying it", rel)
             shutil.copy2(blob, target)
-            os.chmod(target, 0o755 if blob_name.endswith("x") else 0o644)
+            os.chmod(target, 0o700 if blob_name.endswith("x") else 0o600)
             copied += 1
         os.rename(building, destination)
     except BaseException:

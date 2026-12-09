@@ -3366,6 +3366,12 @@ def supervise(path: Path, options: dict | None = None, hard_timeout: float | Non
             start_refusal = StartRefusal.SETUP
             return
         record["runtime_input_sha256"] = hashlib.sha256(invocation.stdin or b"").hexdigest()
+        # Overlap post-start module preloading with pre-launch admission/boundary checks, then join strictly
+        # before spawning the provider child so mid-run code changes never reach settlement (#12634).
+        preload_thread = threading.Thread(
+            target=load_post_start_code, args=(bound_review,), name="preload-post-start", daemon=True,
+        )
+        preload_thread.start()
         pending_conversation = None
         pending_correction = None
         correction_launches = 0
@@ -3485,6 +3491,9 @@ def supervise(path: Path, options: dict | None = None, hard_timeout: float | Non
                         if child is None:
                             start_refusal = StartRefusal.BOUNDARY
                         return
+                if preload_thread is not None:
+                    preload_thread.join()
+                    preload_thread = None
                 # A fixed argv list from the provider's builder (and the boundary launcher), no shell.
                 child = subprocess.Popen(  # nosemgrep: python.lang.security.audit.dangerous-subprocess-use-audit
                     invocation.argv,
@@ -3509,13 +3518,6 @@ def supervise(path: Path, options: dict | None = None, hard_timeout: float | Non
                 record.pop("provider_exited_at", None)  # absent while a provider runs: a relaunch reopens it
                 _mark_running(record, provider_pgid=child.pid)
                 store.replace(record, path, require_existing=True)
-                if preload_thread is None:
-                    # Load post-start settlement modules while the provider is booting so startup never waits for it,
-                    # and join before settlement so mid-run code changes still see the start release (#12634).
-                    preload_thread = threading.Thread(
-                        target=load_post_start_code, args=(bound_review,), name="preload-post-start", daemon=True,
-                    )
-                    preload_thread.start()
                 terminal_observer = getattr(provider, "terminal_result_observer", None)
                 source = getattr(provider, "MODEL_SOURCE", None)
                 observer = getattr(provider, "model_observer", None)
