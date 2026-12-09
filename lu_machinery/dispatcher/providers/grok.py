@@ -24,10 +24,14 @@ import urllib.request
 from collections.abc import Mapping, Sequence
 
 from lu_machinery.agent_runtime.adapters.grok_build import (
+    _GROK_MESSAGE_STREAM_TYPES,
     _READ_ONLY_DENY_RULES,
     GROK_ALLOWED_MODELS,
     GrokBuildAdapter,
+    _complete_json_objects,
     _grok_stream_envelope,
+    _messages_stream_envelope,
+    _updates_stream_envelope,
     validate_grok_effort,
 )
 from lu_machinery.common import json_depth
@@ -199,18 +203,44 @@ def model_observer(stdout_path):
     return _observe(stdout_path, _reported)
 
 
+# Frames that carry a tool's result back to the model: a ``user`` frame in streaming-messages-json, a tool update in
+# streaming-json. Text before the last of them narrates the work; the reply is the final turn after it.
+_TOOL_RESULT_FRAMES = frozenset({"user", "tool_call", "tool_call_update"})
+
+
+def _final_turn(stdout: str) -> str | None:
+    """The text of the turn after the stream's last tool result, or None when no tool ran.
+
+    The adapter keeps every assistant message (``agent_runtime`` consumers read a verdict line anywhere), but a
+    dispatcher reply is the final turn, as Claude's ``result`` and Cursor's final-turn messages are: a review's
+    receipt must be the one findings object, and narration such as "I'll read the file first." before it is not.
+    """
+    objects = _complete_json_objects(stdout)
+    cut = max((index for index, event in enumerate(objects) if event.get("type") in _TOOL_RESULT_FRAMES), default=-1)
+    if cut < 0:
+        return None
+    messages = any(event.get("type") in _GROK_MESSAGE_STREAM_TYPES for event in objects)
+    tail = objects[cut + 1:]
+    return str((_messages_stream_envelope(tail) if messages else _updates_stream_envelope(tail)).get("text") or "")
+
+
 def parse(stdout: str, stderr: str, returncode: int, final_text: str | None) -> ParsedResult:
-    """The adapter's verdict on the stream: success needs the CLI's ``end_turn`` and a reply."""
+    """The adapter's verdict on the stream: success needs the CLI's ``end_turn`` and a final-turn reply."""
     result = GrokBuildAdapter().parse_response(stdout=stdout, stderr=stderr, returncode=returncode, output_file=None)
     envelope = _grok_stream_envelope(stdout) or {}
     usage = envelope.get("modelUsage")
     model = (result.substitution or {}).get("actual_model")
+    text = result.response or None
+    if text is not None and (final := _final_turn(stdout)) is not None:
+        text = final.strip() or None
     error = None
     if not result.ok:
         error = (f"grok: {result.failure_code}" if result.failure_code
                  else f"grok: exited with status {returncode}" if returncode else "grok: missing final text")
+    elif text is None:
+        error = "grok: missing final text"  # the last tool result was never answered
     return ParsedResult(
-        result.response or None,
+        text,
         usage if isinstance(usage, dict) else None,
         error,
         model if isinstance(model, str) and model else None,
