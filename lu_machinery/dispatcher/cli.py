@@ -960,7 +960,9 @@ def _dispatch(args) -> int:
                 raise ValueError(f"owned_path_overlap_refused: owned paths overlap live write tasks {', '.join(overlap)}")
         gate_fields.update(owned_path_overlap=overlap, owned_path_overlap_not_checked=not_checked)
     with record_refusal(args, agent, StartRefusal.CAPACITY):
-        host_admission.precheck(args.mode, force_reason=args.force_admission)
+        host_admission.precheck(
+            args.mode, force_reason=args.force_admission, placed=placed, orchestrator=orchestrator is not None,
+        )
     role_record = {**vars(args), **account_fields, "prompt_sha256": store.digest(prompt),
                    "repository_id": info.get("github")}
     with record_refusal(args, agent, StartRefusal.ELIGIBILITY):

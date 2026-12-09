@@ -416,6 +416,167 @@ def test_read_only_dispatch_skips_the_write_cap_but_records_the_pool_check(admis
     assert admission["admitted"] is True and admission["live_workers"] == 0
 
 
+@pytest.fixture
+def write_scaler(monkeypatch, tmp_path):
+    from datetime import UTC, datetime, timedelta
+
+    from lu_machinery.dispatcher import host_admission
+    from lu_machinery.orchestration import dispatch_admission as admission
+
+    tasks = tmp_path / "scaler-tasks"
+    deploy_env = tmp_path / "dispatch-admission.env"
+    deploy_env.write_text(
+        "DISPATCH_WRITE_SCALER_FLOOR=1\nDISPATCH_WRITE_SCALER_CEILING=4\nDISPATCH_WRITE_SCALER_CADENCE_S=30\n",
+        encoding="ascii",
+    )
+    monkeypatch.setenv("DISPATCH_ADMISSION_ENV_FILE", str(deploy_env))
+    monkeypatch.delenv("DISPATCH_MAX_LIVE_WRITE_WORKERS", raising=False)
+    monkeypatch.setenv("DISPATCH_MAX_LOAD_PER_CPU", "1")
+    monkeypatch.setenv("DISPATCH_MIN_MEM_AVAILABLE_GIB", "8.5")
+    monkeypatch.setenv("DISPATCH_WORKER_MEM_RESERVE_MATRIX_GIB", '{"codex:workspace-write": 2.5}')
+    monkeypatch.setenv("LU_TASKS_DIR", str(tasks))
+    pool = _fake_pool(tmp_path / "scaler-pool", current=2 * 1024**3, file_cache=0)
+    monkeypatch.setenv("LU_SLICE_CGROUP", str(pool))
+    _full_disk(monkeypatch, 50.0)
+    proc = tmp_path / "scaler-proc"
+    (proc / "pressure").mkdir(parents=True)
+    monkeypatch.setattr(admission, "PROC_ROOT", proc)
+    journal = tmp_path / "scaler-journal"
+    monkeypatch.setenv("DISPATCH_PSI_SHADOW_DIR", str(journal))
+    inputs = SimpleNamespace(mem_gib=24, load=0.25, avg10=2, pool=pool)
+    epoch = datetime.now(UTC)
+    clock = epoch
+
+    class Clock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return clock.astimezone(tz)
+
+    monkeypatch.setattr(admission, "datetime", Clock)
+    monkeypatch.setattr(admission, "slice_usage_clause", lambda: None)
+    monkeypatch.setattr(admission, "probe_host", lambda: admission.HostProbe(
+        mem_available_bytes=None if inputs.mem_gib is None else inputs.mem_gib * 1024**3,
+        load1=None if inputs.load is None else inputs.load * 8, cpu_count=8, proc_available=True,
+    ))
+
+    def at(seconds, *, dry_run=False, mode="workspace-write"):
+        nonlocal clock
+        clock = epoch + timedelta(seconds=seconds)
+        cpu = proc / "pressure" / "cpu"
+        cpu.write_text(f"some avg10={inputs.avg10} avg60=2 avg300=2 total=1\n", encoding="ascii")
+        try:
+            return host_admission.check(mode, dry_run=dry_run, disk_guard=True).to_record()
+        except host_admission.Refused as exc:
+            return exc.admission_record
+
+    return SimpleNamespace(
+        at=at, inputs=inputs, tasks=tasks, config=deploy_env, journal=journal,
+        state=tasks / admission.WRITE_SCALER_STATE_NAME,
+    )
+
+
+def test_write_limit_cannot_rise_without_sustained_headroom(write_scaler):
+    from lu_machinery.dispatcher import host_admission
+
+    at = write_scaler.at
+    assert at(0)["max_live_write_workers"] == 1
+    initial = host_admission.evaluate("workspace-write", sweep=False)
+    with host_admission.reserve("scaler-worker", "workspace-write", initial, agent="codex", disk_guard=lambda: True):
+        for t in (0, 29, 30, 59):
+            refused = at(t)
+            assert not refused["admitted"] and refused["max_live_write_workers"] == 1
+            assert "live write workers 1/1 reached the cap" in refused["failures"][0]
+        assert at(60, dry_run=True)["max_live_write_workers"] == 1
+        decision = at(60)
+        assert decision["admitted"] and decision["live_write_workers"] == 1
+    assert decision["max_live_write_workers"] == 2
+    change = decision["write_scaler"]
+    assert change["previous_limit"] == 1 and change["limit"] == 2
+    assert change["changed"] is True and change["reason"] == "headroom"
+    assert change["inputs"]["pool_committed_gib"] == 4.5
+    assert json.loads(write_scaler.state.read_text())["last_change"] == change
+    assert any(
+        json.loads(line).get("write_scaler") == change
+        for path in write_scaler.journal.glob("*.jsonl")
+        for line in path.read_text().splitlines()
+    )
+    assert [at(t)["max_live_write_workers"] for t in (90, 120, 150, 180, 210, 240)] == [2, 3, 3, 4, 4, 4]
+
+
+@pytest.mark.parametrize("pressure", ["load", "psi", "memory", "pool", "pool_limit", "disk"])
+def test_write_limit_drops_on_pressure(write_scaler, monkeypatch, pressure):
+    at = write_scaler.at
+    for t in range(0, 181, 30):
+        at(t)
+    if pressure == "load":
+        write_scaler.inputs.load = 2
+    elif pressure == "psi":
+        write_scaler.inputs.avg10 = 50
+    elif pressure == "memory":
+        write_scaler.inputs.mem_gib = 1
+    elif pressure == "pool":
+        (write_scaler.inputs.pool / "memory.current").write_text(f"{20 * 1024**3}\n", encoding="ascii")
+    elif pressure == "pool_limit":
+        (write_scaler.inputs.pool / "memory.high").write_text(f"{1024**3}\n", encoding="ascii")
+    else:
+        _full_disk(monkeypatch, 95.0)
+    decreased = at(181)
+    assert decreased["max_live_write_workers"] == 2
+    assert decreased["write_scaler"]["reason"] == "pressure"
+    assert decreased["admitted"] is (pressure == "psi")
+    assert at(181)["max_live_write_workers"] == 2
+    assert at(211)["max_live_write_workers"] == 1
+
+
+def test_write_limit_cannot_oscillate_inside_the_hysteresis_band(write_scaler):
+    at = write_scaler.at
+    for t in (0, 30, 60, 90, 120):
+        at(t)
+    for t, psi in ((150, 24), (180, 25), (210, 40), (240, 24), (270, 25), (300, 30)):
+        write_scaler.inputs.avg10 = psi
+        assert at(t)["max_live_write_workers"] == 3
+
+
+@pytest.mark.parametrize("missing", ["load", "memory", "psi", "pool", "disk", "gap", "clock_regressed"])
+def test_write_limit_cannot_rise_with_missing_or_stale_signals(write_scaler, monkeypatch, missing):
+    at = write_scaler.at
+    for t in (0, 30, 60, 90):
+        at(t)
+    if missing == "load":
+        write_scaler.inputs.load = None
+    elif missing == "memory":
+        write_scaler.inputs.mem_gib = None
+    elif missing == "psi":
+        write_scaler.inputs.avg10 = "nan"
+        write_scaler.inputs.load = 2  # A separate pressure signal cannot override the missing input.
+    elif missing == "pool":
+        (write_scaler.inputs.pool / "memory.current").unlink()
+    elif missing == "disk":
+        from lu_machinery.orchestration import dispatch_admission as admission
+
+        monkeypatch.setattr(admission, "probe_disk", lambda: admission.DiskProbe(skipped="test"))
+    decision = at({"gap": 1000, "clock_regressed": 89}.get(missing, 120))
+    assert decision["max_live_write_workers"] == 2
+    expected = {"gap": "headroom", "clock_regressed": "signal_stale"}.get(missing, "signal_missing")
+    assert decision["write_scaler"]["reason"] == expected
+
+
+@pytest.mark.parametrize("source", ["deployment", "process"])
+def test_fixed_write_limit_override_wins_over_scaler(write_scaler, monkeypatch, source):
+    assert write_scaler.at(0)["max_live_write_workers"] == 1
+    previous = write_scaler.state.read_bytes()
+    if source == "deployment":
+        with write_scaler.config.open("a", encoding="ascii") as config:
+            config.write("DISPATCH_MAX_LIVE_WRITE_WORKERS=0\n")
+    else:
+        monkeypatch.setenv("DISPATCH_MAX_LIVE_WRITE_WORKERS", "0")
+    decision = write_scaler.at(30)
+    assert not decision["admitted"]
+    assert decision["max_live_write_workers"] == 0
+    assert "write_scaler" not in decision
+    assert write_scaler.state.read_bytes() == previous
+
+
 @pytest.mark.parametrize("gate,cause,rc", [
     ("boundary", "boundary_refusal", 2),
     ("headroom", "headroom", 3),
