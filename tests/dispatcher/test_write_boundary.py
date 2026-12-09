@@ -1610,6 +1610,7 @@ def test_a_bound_agy_accounts_login_is_never_in_a_workers_view(primary, monkeypa
     login_b.write_text("fixture-login-b")
     binding = tmp_path / "agy_accounts.json"
     binding.write_text(json.dumps({"schema_version": 1, "accounts": {"b": {"agy_home": str(b_home)}}}))
+    binding.chmod(0o600)  # a private binding, as the runbook writes it (any umask)
     monkeypatch.setenv("LU_AGY_ACCOUNTS_FILE", str(binding))
     code, receipt = _run(primary, f"! test -e {login_b}")
     probe = {"op": "stat", "path": str(login_b), "expect_any": ["ENOENT"]}
