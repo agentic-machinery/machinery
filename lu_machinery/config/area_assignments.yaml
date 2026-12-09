@@ -120,8 +120,7 @@ assignments:
       - codex-hramatka
       - gemini-hramatka
   kube-dojo:
-    # KubeDojo work uses the kube-dojo fleet repository. Both slots use the existing
-    # KubeDojo stream, with a Claude launcher or a CTO-dispatched Codex turn.
+    # Register the Codex slot so the CTO can dispatch Sol turns on the KubeDojo stream.
     driver_agent_type: infra-orchestrator
     slots:
       - claude-kube-dojo
