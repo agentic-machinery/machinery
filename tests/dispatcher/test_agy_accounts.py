@@ -138,7 +138,7 @@ def test_account_b_is_chosen_recorded_and_launched_on_its_own_login(account_b, t
     a_state = Path(os.environ["HOME"], ".gemini", "antigravity-cli")
     a_state.mkdir(parents=True)
     (a_state / "antigravity-oauth-token").write_bytes(b"fixture-login-a")
-    script = ('cat "$HOME/.gemini/antigravity-cli/antigravity-oauth-token"; ls -A "$1"; '
+    script = ('umask 077; cat "$HOME/.gemini/antigravity-cli/antigravity-oauth-token"; ls -A "$1"; '
               'printf refreshed > "$HOME/.gemini/antigravity-cli/next" && '
               'mv "$HOME/.gemini/antigravity-cli/next" "$HOME/.gemini/antigravity-cli/antigravity-oauth-token"')
     write_argv = agy_sandbox.account_write_launcher(spec, ["/bin/sh", "-c", script, "sh", str(account_b)])
@@ -153,22 +153,35 @@ def test_account_b_is_chosen_recorded_and_launched_on_its_own_login(account_b, t
                          text=True, timeout=120, check=False)
     assert run.returncode == agy_sandbox.REFUSED and "agy_account_ambient_conflict" in run.stderr
     assert agy_accounts.read_agy_account_login("b") == b"refreshed"
-    # Inside that projection the user's own AGY path holds b's login: account a's login is never staged there (a
-    # review home, a bound attempt) and an account a dispatch is refused. Outside it, a is not refused; an
+    # Inside that projection the user's own AGY path holds b's login, so no account a AGY launch starts there: not
+    # a's login staged (a review home, a bound attempt), an account a dispatch, a runner session or model check
+    # (AgyAdapter), the bridge (ACP ask-agy, send-agy-ui) or a's /usage reading. Outside it, a is not refused; an
     # unreadable mount table cannot rule a projection out and counts as one.
-    probe = ("import sys; sys.path.insert(0, sys.argv[1]); from lu_machinery.agent_runtime import agy_accounts, "
-             "review_mcp; from lu_machinery.dispatcher import admission\n"
+    probe = ("import sys\nfrom pathlib import Path\nsys.path.insert(0, sys.argv[1])\n"
+             "from lu_machinery.agent_runtime import agy_accounts, review_mcp\n"
+             "from lu_machinery.agent_runtime.adapters.acpx import AcpxAgyShadowAdapter\n"
+             "from lu_machinery.agent_runtime.adapters.agy import AgyAdapter\n"
+             "from lu_machinery.ai_agent_bridge import _ui_agy\n"
+             "from lu_machinery.api import subscription_usage\n"
+             "from lu_machinery.dispatcher import admission\n"
              "print(agy_accounts.default_state_projected())\n"
-             "try: review_mcp.prepare_agy_permission_home(sys.argv[2])\nexcept ValueError as exc: print(exc)\n"
-             "try: admission.agy_account('agy', None, mode='read-only', model=sys.argv[3])\n"
-             "except agy_accounts.AgyAccountRefused as exc: print(exc.code)")
+             "for launch in (lambda: review_mcp.prepare_agy_permission_home(sys.argv[2]),\n"
+             "               lambda: admission.agy_account('agy', None, mode='read-only', model=sys.argv[3]),\n"
+             "               lambda: AgyAdapter().build_invocation(prompt='x', mode='danger', cwd=Path('.'),\n"
+             "                   model=None, task_id=None, session_id=None, tool_config=None),\n"
+             "               lambda: AcpxAgyShadowAdapter()._custom_agent_command(Path('.')),\n"
+             "               lambda: _ui_agy.send(None, 'x')):\n"
+             "    try: launch()\n"
+             "    except ValueError as exc: print(str(exc).rsplit(' ', 1)[-1])\n"
+             "    else: print('launched')\n"
+             "print(subscription_usage._probe_antigravity_native(timeout_s=1)['error_code'])")
     repo = str(Path(agy_sandbox.__file__).resolve().parents[2])
     probe_argv = agy_sandbox.account_write_launcher(
         spec, [sys.executable, "-c", probe, repo, str(tmp_path / "review-home"), GEMINI])
     probe_argv[0] = sys.executable
     run = subprocess.run(probe_argv, env=dict(os.environ), capture_output=True, text=True, timeout=120, check=False)
     assert run.returncode == 0, run.stderr
-    assert run.stdout.split() == ["True", "agy_account_projected_state", "agy_account_projected_state"]
+    assert run.stdout.split() == ["True", *["agy_account_projected_state"] * 5, "AGY_ACCOUNT_PROJECTED_STATE"]
     assert not (tmp_path / "review-home").exists()
     assert agy_accounts.default_state_projected() is False
 

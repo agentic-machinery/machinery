@@ -51,13 +51,20 @@ applied.
     same-user copies elsewhere stay readable to it as to every write worker. Examples are
     the read-only AGY sandboxes' private token copies under the scratch root and other
     providers' logins.
-  - Account a's login is never staged inside the projection. There the user's own AGY path
-    holds b's login, so an account a dispatch started from inside (a review, a bound attempt, a
-    native write) is refused with `agy_account_projected_state`, and so is staging a's login
-    into a review home. The check reads the process's mount table for a mount at the user's
-    AGY state directory; an unreadable table counts as a projection.
-  - Not contained either: an AGY command the write worker runs itself, outside the dispatcher
-    (an `agy` call or the bridge's client), runs on b, the login in its view.
+  - No account a AGY run starts inside the projection. There the user's own AGY path holds b's
+    login, so every launch that would run as a refuses with `agy_account_projected_state`
+    before AGY starts:
+    - an account a dispatch (a review, a bound attempt, a native write);
+    - staging a's login into a review home, a bound attempt or a read-only sandbox;
+    - any runner session or `ab check-model` (the AGY adapter);
+    - the bridge's `ab ask-agy` (the ACP AGY adapter) and `ab send-agy-ui`;
+    - account a's `/usage` reading, which would otherwise record b's usage as a's.
+
+    The check reads the process's mount table for a mount at the user's AGY state directory.
+    An unreadable table counts as a projection.
+  - Not contained either: a bare `agy` command the write worker runs itself runs on b, the
+    login in its view. The Gemini driver launcher is lease-gated and started by the operator,
+    not by a worker.
 - An orchestrator turn on b refuses with `agy_account_mode_unsupported`; the pace choice ranks
   an orchestrator turn under that mode, so it never picks b for one.
 - Any AGY model. A Claude or GPT model on b draws b's own Claude/GPT quota, pool
@@ -66,7 +73,8 @@ applied.
 - Formal reviews keep account a, as Claude and Codex reviews keep their default account: a
   review pinned to b refuses with `agy_account_review_unsupported`.
 - Bound review attempts keep account a too (`review_attempt_account_unsupported`), and the
-  interactive bridge has no account choice: it runs AGY on the user's own login.
+  interactive bridge has no account choice: it runs AGY on the user's own login, and refuses
+  inside b's write projection.
 - b's home must lie inside the user's `HOME`. The read-only AGY sandbox and the write
   boundary show only named toolchain paths of `HOME`, so b's login stays out of every
   bounded worker's view as a's does. The write boundary's canary also proves b's login path

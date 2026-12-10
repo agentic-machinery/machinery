@@ -4152,6 +4152,11 @@ class AcpxAgyShadowAdapter(_AcpxDiscussionAdapter):
 
     def _custom_agent_command(self, cwd: Path) -> tuple[str, dict[str, Any]]:
         _ = cwd
+        from lu_machinery.agent_runtime.agy_accounts import default_state_projected
+
+        if default_state_projected():
+            # Inside AGY account b's write projection the user's AGY login is b's; the bridge stays on account a.
+            raise AcpxShadowRefusalError(f"{type(self).__name__}: agy_account_projected_state")
         command, _binary, version = _build_text_agent_command(
             adapter_label=type(self).__name__,
             provider="agy",

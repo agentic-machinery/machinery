@@ -31,7 +31,12 @@ from lu_machinery.agent_runtime.adapters.cursor import (
     probe_cursor_login,
     probe_cursor_provider_windows,
 )
-from lu_machinery.agent_runtime.agy_accounts import AgyAccountRefused, agy_account_env, agy_accounts_configured
+from lu_machinery.agent_runtime.agy_accounts import (
+    AgyAccountRefused,
+    agy_account_env,
+    agy_accounts_configured,
+    default_state_projected,
+)
 from lu_machinery.agent_runtime.codex_accounts import (
     CODEX_SUBSCRIPTION_ACCOUNTS,
     DEFAULT_CODEX_ACCOUNT,
@@ -1081,6 +1086,11 @@ def _probe_antigravity_native(
     default account (``public_quota``) feeds the public AGY quota view.
     """
     finish = _agy_finish_unparsed if public_quota else _agy_account_unparsed
+    if env is None and default_state_projected():
+        # Inside AGY account b's write projection the user's AGY login is b's: a's reading would be b's usage.
+        return finish(_normalize_provider_error("gemini", {
+            "message": "AGY account a unavailable: agy_account_projected_state", "kind": "unavailable",
+            "code": "AGY_ACCOUNT_PROJECTED_STATE"}))
     agy_bin = _agy_cli_bin()
     if not agy_bin:
         return finish(
