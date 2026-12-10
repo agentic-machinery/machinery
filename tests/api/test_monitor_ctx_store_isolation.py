@@ -127,7 +127,9 @@ def test_slow_derived_factory_never_blocks_another_key() -> None:
     """Defect class: a context-wide lock held across a derived factory, so a slow build of one
     key (a product wiki scan in a refresh thread) stalls every other key's lookup, including the
     event loop entering a router lifespan. Same-key callers must still share one factory call."""
+    import sys
     import threading
+    import time
 
     from lu_machinery.api.monitor_context import MonitorRuntime
 
@@ -145,20 +147,34 @@ def test_slow_derived_factory_never_blocks_another_key() -> None:
     def lookup() -> None:
         results.append(runtime.get_or_create_derived("slow", slow))
 
+    def waiting_on_event(thread: threading.Thread) -> bool:
+        frame = sys._current_frames().get(thread.ident)
+        while frame is not None:
+            if frame.f_code.co_name == "wait" and frame.f_code.co_filename == threading.__file__:
+                return True
+            frame = frame.f_back
+        return False
+
     first, second = threading.Thread(target=lookup), threading.Thread(target=lookup)
-    first.start()
-    assert building.wait(5)
-    second.start()
-    other: list[object] = []
-    reader = threading.Thread(target=lambda: other.append(runtime.get_or_create_derived("other", lambda: "fast")))
     try:
-        reader.start()
-        reader.join(2)
-        assert not reader.is_alive(), "an unrelated key waited for another key's factory"
-        assert other == ["fast"]
+        first.start()
+        assert building.wait(10)
+        # The slow factory is now running and gated: nothing may hold the context lock for it.
+        held_by_factory = not runtime._lock.acquire(blocking=False)
+        if not held_by_factory:
+            runtime._lock.release()
+        assert not held_by_factory, "the context lock is held while another key's factory runs"
+        assert runtime.get_or_create_derived("other", lambda: "fast") == "fast"
+
+        second.start()
+        deadline = time.monotonic() + 10
+        while not waiting_on_event(second):
+            assert time.monotonic() < deadline, "the same-key caller never waited for the build in flight"
+            time.sleep(0.01)
     finally:
         release.set()
-        for thread in (first, second, reader):
-            thread.join(10)
+        for thread in (first, second):
+            if thread.ident is not None:
+                thread.join(10)
     assert results == ["slow-value", "slow-value"]
     assert calls == ["slow"]
