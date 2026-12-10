@@ -9,7 +9,6 @@ from __future__ import annotations
 import math
 from collections.abc import Collection
 from datetime import UTC, date, datetime
-from functools import lru_cache
 from typing import Any, overload
 
 from lu_machinery.review.model_catalog import ModelCatalogError, canonical_model_id, load_model_catalog
@@ -129,9 +128,17 @@ def task_reference(value: object) -> str | None:
     return value
 
 
-@lru_cache(maxsize=1)
-def _catalog() -> dict[str, Any]:
-    return load_model_catalog()
+class _LiveCatalogAccessor:
+    """Stat-validated catalog accessor preserving ``cache_clear()`` compatibility."""
+
+    def __call__(self) -> dict[str, Any]:
+        return load_model_catalog()
+
+    def cache_clear(self) -> None:
+        load_model_catalog.cache_clear()
+
+
+_catalog = _LiveCatalogAccessor()
 
 
 def model(value: object) -> str | None:

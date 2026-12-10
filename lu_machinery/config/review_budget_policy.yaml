@@ -11,6 +11,11 @@
 
 version: 1
 
+# Default review rounds for repositories not listed under `repositories` (bounded 1..5).
+default_review_rounds: 3
+# Trailing review-rotation window in days used by `reviewer_resolver.read_recent_review_counts` (bounded 1..90).
+recent_review_window_days: 7
+
 repositories:
   kube-dojo/kube-dojo.github.io:
     review_rounds: 5

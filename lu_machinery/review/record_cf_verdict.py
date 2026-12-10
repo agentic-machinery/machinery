@@ -12,6 +12,7 @@ import re
 import stat
 import subprocess
 import sys
+import threading
 import time
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from contextlib import ExitStack, contextmanager
@@ -213,6 +214,10 @@ DEFAULT_REVIEW_ROUNDS = 3
 MAX_DECLARED_REVIEW_ROUNDS = 5
 # A target repository whose own review policy sets another automatic budget declares it here (#12584).
 REVIEW_BUDGET_POLICY = machinery_path("config/review_budget_policy.yaml")
+_PACKAGED_REVIEW_BUDGET_POLICY = REVIEW_BUDGET_POLICY
+_BUDGET_POLICY_CACHE_LOCK = threading.Lock()
+_BUDGET_POLICY_CACHE_KEY: tuple[Any, ...] | None = None
+_BUDGET_POLICY_CACHE_VALUE: Mapping[str, Any] | None = None
 
 
 class RecordError(RuntimeError):
@@ -2691,21 +2696,65 @@ class _UniqueKeyLoader(yaml.SafeLoader):
         return super().construct_mapping(node, deep=deep)
 
 
-def _review_budget_policy(policy: Path, repos: Mapping[str, FleetRepo]) -> dict[str, int]:
-    """Every declared budget in ``policy``, keyed by normalized repository; any defect in the file refuses.
+def clear_review_budget_policy_cache() -> None:
+    """Clear the stat-validated in-process cache for ``review_budget_policy.yaml``."""
+    global _BUDGET_POLICY_CACHE_KEY, _BUDGET_POLICY_CACHE_VALUE
+    with _BUDGET_POLICY_CACHE_LOCK:
+        _BUDGET_POLICY_CACHE_KEY = None
+        _BUDGET_POLICY_CACHE_VALUE = None
 
-    The whole file is validated, whichever repository is asked about: an integer ``version`` of 1,
-    no repeated key at any level, every repository a distinct known owner/name, and every
-    ``review_rounds`` an integer from 1 to ``MAX_DECLARED_REVIEW_ROUNDS``.
-    """
+
+def _load_budget_policy_document(policy: Path) -> Mapping[str, Any]:
+    """Load ``review_budget_policy.yaml`` via ``config_layer`` when reading the packaged path."""
+    global _BUDGET_POLICY_CACHE_KEY, _BUDGET_POLICY_CACHE_VALUE
+    if policy == _PACKAGED_REVIEW_BUDGET_POLICY:
+        from lu_machinery.config_layer.loader import ConfigLayerError, config_cache_key, load_config
+
+        try:
+            cache_key = config_cache_key("review_budget_policy.yaml", base_path=policy)
+            with _BUDGET_POLICY_CACHE_LOCK:
+                if cache_key == _BUDGET_POLICY_CACHE_KEY and _BUDGET_POLICY_CACHE_VALUE is not None:
+                    return _BUDGET_POLICY_CACHE_VALUE
+            resolution = load_config("review_budget_policy.yaml", base_path=policy)
+        except ConfigLayerError as exc:
+            raise RecordError(f"review budget unavailable: {exc}") from None
+        except (OSError, ValueError, TypeError, yaml.YAMLError):
+            raise RecordError("review budget unavailable: the review budget policy is unreadable") from None
+        document = resolution.data
+        if not isinstance(document, Mapping):
+            raise RecordError("review budget unavailable: the review budget policy is malformed")
+        with _BUDGET_POLICY_CACHE_LOCK:
+            _BUDGET_POLICY_CACHE_KEY = cache_key
+            _BUDGET_POLICY_CACHE_VALUE = document
+        return document
     try:
         document = yaml.load(policy.read_text(encoding="utf-8"), Loader=_UniqueKeyLoader)
     except (OSError, ValueError, TypeError, yaml.YAMLError):
         raise RecordError("review budget unavailable: the review budget policy is unreadable") from None
-    version = document.get("version") if isinstance(document, Mapping) else None
+    if not isinstance(document, Mapping):
+        raise RecordError("review budget unavailable: the review budget policy is malformed")
+    return document
+
+
+def _review_budget_policy(policy: Path, repos: Mapping[str, FleetRepo]) -> tuple[dict[str, int], int]:
+    """Every declared budget in ``policy`` and its default round cap; any defect in the file refuses.
+
+    The whole file is validated, whichever repository is asked about: an integer ``version`` of 1,
+    no repeated key at any level, optional ``default_review_rounds`` from 1 to
+    ``MAX_DECLARED_REVIEW_ROUNDS``, every repository a distinct known owner/name, and every
+    ``review_rounds`` an integer from 1 to ``MAX_DECLARED_REVIEW_ROUNDS``.
+    """
+    document = _load_budget_policy_document(policy)
+    version = document.get("version")
     listed = document.get("repositories") if type(version) is int and version == 1 else None
     if not isinstance(listed, Mapping):
         raise RecordError("review budget unavailable: the review budget policy is malformed")
+    raw_default = document.get("default_review_rounds", DEFAULT_REVIEW_ROUNDS)
+    if type(raw_default) is not int or not 1 <= raw_default <= MAX_DECLARED_REVIEW_ROUNDS:
+        raise RecordError(
+            "review budget unavailable: default_review_rounds must be an integer "
+            f"from 1 to {MAX_DECLARED_REVIEW_ROUNDS}"
+        )
     budgets: dict[str, int] = {}
     for name, row in listed.items():
         key = _budget_key(name, repos) if isinstance(name, str) else "unknown"
@@ -2716,7 +2765,7 @@ def _review_budget_policy(policy: Path, repos: Mapping[str, FleetRepo]) -> dict[
                 f"review_rounds integer from 1 to {MAX_DECLARED_REVIEW_ROUNDS}"
             )
         budgets[key] = rounds
-    return budgets
+    return budgets, raw_default
 
 
 def _budget_key(repository: str, repos: Mapping[str, FleetRepo]) -> str:
@@ -2730,13 +2779,13 @@ def _budget_key(repository: str, repos: Mapping[str, FleetRepo]) -> str:
 
 
 def repository_review_rounds(repository: str, policy: Path | None = None) -> int:
-    """The repository's override or the default cap. An unreadable or malformed policy file refuses."""
+    """The repository's override or the policy's default cap. An unreadable or malformed policy file refuses."""
     try:
         repos = load_fleet_repos()
     except FleetRepoError:
         raise RecordError("review budget unavailable: the fleet repository registry is unreadable") from None
-    budgets = _review_budget_policy(REVIEW_BUDGET_POLICY if policy is None else policy, repos)
-    return budgets.get(_budget_key(repository, repos), DEFAULT_REVIEW_ROUNDS)
+    budgets, default_rounds = _review_budget_policy(REVIEW_BUDGET_POLICY if policy is None else policy, repos)
+    return budgets.get(_budget_key(repository, repos), default_rounds)
 
 
 def _pr_files_and_tier(
