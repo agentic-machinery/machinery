@@ -223,7 +223,7 @@ teaches the message-plane and cross-family review loop.
   reviewer and post its verdict and findings on the PR at the exact head SHA,
   following the [local-code-review workflow](../../agents_extensions/shared/skills/local-code-review/SKILL.md).
 - Plane, retention, and review-eligibility changes remain infra/harness actions
-  requiring present-tense operator/advisor approval; drivers do not flip them.
+  requiring present-tense operator or council approval; drivers do not flip them.
 
 ---
 

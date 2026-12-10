@@ -64,6 +64,6 @@ The driver of record (Opus 5.5 or Sol 6.2) monitors usage across the fleet using
 
 Use `lu_machinery.fleet.usage show` to verify credits, quota windows, and availability before dispatching. `--fresh` bypasses the cached Monitor snapshot. CodexBar v0.69.0 remains a manual cross-check (`codexbar usage --provider <provider> --format json --no-color`); JSON enables its optional Codex reset inventory. Reset credits are informational and spending one requires an operator decision.
 
-## Advisor Approval Gate
+## Designated Approval Gate
 
 All architecture, file layout, and process decisions require designated approval: the operator, or the designated council (**Opus 5.5** `claude-opus-5-5`, **Sol 6.2** `gpt-6.2-sol` and **Neon High** `gemini-4-neon-high`): the member from the author's family is excluded and both remaining members approve, so a Gemini-authored proposal needs Opus and Sol; an author from no member's family needs two members; a split goes to the operator (`operator-expectations.md` item 12). When Gemini is the driver of record, it owns task breakdown and fleet routing for its stream; architecture, layout and process changes still need designated approval.

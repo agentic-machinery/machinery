@@ -295,4 +295,4 @@ deferred (#6998).
   **advisor→heap default**.
 - Cross-family review remains independent (`model-assignment` + direct `ask-*`);
   shielded formal `review-pr` is retired.
-- Advisor approval gate for architecture still binds (operator-expectations §12).
+- The designated approval gate (operator or council) for architecture still binds (operator-expectations §12).

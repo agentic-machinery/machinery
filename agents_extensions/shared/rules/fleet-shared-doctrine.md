@@ -35,7 +35,7 @@ If a scorecard row conflicts with LANGUAGE-LANES, egress, or review-gate rules �
 | **Egress** | Where prompt/code data may leave (Western lab, China-route, local-only). |
 | **CF review** | Cross-**family** formal review of a change; discussion/panel alone does **not** satisfy the gate. |
 | **Consequential** | Work that can merge to `main`, change learner-facing Atlas/curriculum, alter security/CI gates, or spend non-trivial quota on multi-agent implementation. |
-| **Ceiling model** | Opus 5.5 (`claude-opus-5-5`) / Sol 6.2 (`gpt-6.2-sol`) for hard design/diagnostic/architecture. Future peers require qualification. Historical “Sol” references in older evidence remain historical. Designated approval is given by the operator, or when `claude-opus-5-5` and `gpt-6.2-sol` agree; when one of them authored the proposal, the other's approval completes it; a proposal by any other agent needs both; if they disagree, the operator decides (#9583, #9616). The former Astra seat holds no advisory, approval or review role; `gpt-6-astra` is not routable. |
+| **Ceiling model** | Opus 5.5 (`claude-opus-5-5`) / Sol 6.2 (`gpt-6.2-sol`) for hard design/diagnostic/architecture. Future peers require qualification. Historical “Sol” references in older evidence remain historical. Designated approval is given by the operator, or by the council of `claude-opus-5-5`, `gpt-6.2-sol` and `gemini-4-neon-high` (`operator-expectations.md` item 12; #9583, #9616, #2391). The former Astra seat holds no advisory, approval or review role; `gpt-6-astra` is not routable. |
 | **Provisional / validated / deprecated** | Scorecard assignment confidence (see scorecard § evidence). |
 
 ---
@@ -130,7 +130,7 @@ Sonnet 5.5 effort levels are recalibrated versus Sonnet 5; do not carry settings
 | **`low`** | Avoid for dispatched work: it can skip verification. |
 | **`xhigh` / `max`** | Only after a measured quality gain on the task family. |
 
-At `low` or `medium`, Sonnet 5.5 can check in before finishing. Make completion criteria and verification explicit even when choosing `medium`. Escalate complex, open-ended judgment to Opus 5.5 / Sol 6.2; designated authority decisions still require operator approval or Opus 5.5 and Sol 6.2 agreeing (when one of them authored the proposal, the other's approval completes it; any other author needs both).
+At `low` or `medium`, Sonnet 5.5 can check in before finishing. Make completion criteria and verification explicit even when choosing `medium`. Escalate complex, open-ended judgment to Opus 5.5 / Sol 6.2; designated authority decisions still require operator approval or approval by the Opus 5.5, Sol 6.2 and Neon High council (`operator-expectations.md` item 12).
 
 ---
 
