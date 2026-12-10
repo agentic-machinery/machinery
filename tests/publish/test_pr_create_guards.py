@@ -239,6 +239,48 @@ def test_pr_create_and_edit_refuse_missing_or_invalid_issue_link_on_non_trivial_
     ).returncode == 0
 
 
+@pytest.mark.usefixtures("configured_roots")
+def test_publisher_requires_a_visible_card_to_create_or_edit_an_unlinked_low_pr(tmp_path, monkeypatch):
+    """Defect class: the issue-link gate blocks real Low cards or accepts placeholders and higher-tier cards."""
+    monkeypatch.setattr(gate, "check_texts", lambda *_a, **_kw: None)
+    low = [{"filename": "docs/guide.md", "status": "modified"}]
+    higher = [{"filename": "lu_machinery/example.py", "status": "modified"}]
+    runner, sent = _make_runner(
+        compare_files={"main...feat%2Flow": low, "main...feat%2Fcode": higher},
+        pr_files={70: low, 71: higher},
+    )
+    card = "## Card\n\nCorrect the command example.\n\n- [ ] AC-01: The command runs as documented.\n"
+    for verb, low_fields, higher_fields in (
+        ("pr-create", {"head": "feat/low"}, {"head": "feat/code"}),
+        ("pr-edit", {"number": 70}, {"number": 71}),
+    ):
+        common = {"title": "docs: correct command"}
+        if verb == "pr-create":
+            common["base"] = "main"
+        sent.clear()
+        result = pub.publish(
+            verb, repo="unit/public", body=card, runner=runner, cwd=tmp_path,
+            capture_output=True, text=True, **common, **low_fields,
+        )
+        assert result.returncode == 0
+        assert any(call[:3] == ["gh", "pr", verb.removeprefix("pr-")] for call in sent)
+        assert not any("/issues/" in arg for call in sent for arg in call)
+
+        for fields, body in (
+            (low_fields, "No card"),
+            (low_fields, "## Card\n\n## Verification\n\n- [ ] AC-01: unrelated criterion."),
+            (low_fields, "## Card\n\n### Outcome\n\n### Acceptance criteria"),
+            (low_fields, f"```md\n{card}```"),
+            (low_fields, f"<!--\n{card}-->"),
+            (low_fields, f"Example <kbd>\n\n{card}"),
+            (higher_fields, card),
+        ):
+            sent.clear()
+            with pytest.raises(gate.PublishBlocked, match="PR_ISSUE_LINK_REQUIRED"):
+                pub.publish(verb, repo="unit/public", body=body, runner=runner, cwd=tmp_path, **common, **fields)
+            assert not any(call[:3] == ["gh", "pr", verb.removeprefix("pr-")] for call in sent)
+
+
 def test_pr_create_refuses_duplicate_pr_by_linked_issue_without_supersedes_and_reason(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:

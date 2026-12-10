@@ -2356,6 +2356,59 @@ def _mutate_merged(path, adapter, action):
     )
 
 
+@pytest.mark.parametrize("audit_state", ["unreadable", "stale", "missing", "conflict"])
+def test_merged_closeout_uses_recorded_stream_when_membership_audit_unavailable(
+    merged_mutation, monkeypatch, tmp_path, audit_state,
+):
+    """Defect class: closeout refuses unavailable audits or uses fallback despite a fresh conflict."""
+    from lu_machinery.orchestration import merge_closeout
+
+    path, adapter, case = merged_mutation
+    ledger, observation, *_ = case
+    github = adapter.observation["github"]
+    github["issue"]["parent_epic"] = None
+    github["registered_stream_epics"] = [10, 20]
+    real_adapter = task_closeout.GhGitHubAdapter(tmp_path)
+    monkeypatch.setattr(real_adapter, "read_issue", lambda *_: github["issue"])
+    monkeypatch.setattr(real_adapter, "registered_stream_epics", adapter.registered_stream_epics)
+    monkeypatch.setattr(real_adapter, "_authenticated_login", lambda: None)
+    monkeypatch.setattr(real_adapter, "_read_pr", lambda *_: github["pr"])
+    monkeypatch.setattr(real_adapter, "_changed_paths", lambda *_: observation["local"]["changed_paths"])
+    monkeypatch.setattr(real_adapter, "_comments", lambda *_: github["comments"])
+    monkeypatch.setattr(task_lifecycle, "observe_local_git", lambda *a, **k: observation["local"])
+    monkeypatch.setattr(merge_closeout, "observe_cleanup", lambda *_: {
+        key: observation["local"][key]
+        for key in ("worktree_present", "local_branch_present", "remote_branch_present")
+    })
+
+    def audit(_repository):
+        if audit_state == "unreadable":
+            raise task_lifecycle.LifecycleError("cannot run the issue-stream membership audit")
+        if audit_state == "stale":
+            return {**_body_audit(), "generated_at": 0}
+        if audit_state == "conflict":
+            report = _body_audit()
+            report["effective_membership"]["42"]["epics"] = [20]
+            return report
+        return None
+
+    monkeypatch.setattr(real_adapter, "membership_audit_report", audit)
+    observed = real_adapter.observe(ledger, now=NOW)
+    adapter.observation = observed
+    if audit_state == "conflict":
+        with pytest.raises(task_lifecycle.LifecycleError, match="requires exact unique body evidence"):
+            _mutate_merged(path, adapter, "close-issue")
+        assert adapter.observation["github"]["issue"]["state"] == "OPEN"
+        return
+    assert task_lifecycle.evaluate(ledger, observed)["membership"] == {
+        "valid": True, "method": "dispatch", "epic": ledger["identity"]["stream_epic"],
+        "generated_at": None, "digest": None, "reason": None,
+    }
+    result = _mutate_merged(path, adapter, "close-issue")
+    assert result["mutation_receipt"]["status"] == "complete"
+    assert adapter.observation["github"]["issue"]["state"] == "CLOSED"
+
+
 @pytest.mark.parametrize("action", ["sync-acs", "close-issue"])
 def test_copied_rows_cannot_mutate_merged_issue(merged_mutation, action):
     from tests.orchestration.closeout_fixtures import evidence
