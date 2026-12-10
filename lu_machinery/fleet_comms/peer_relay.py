@@ -74,7 +74,7 @@ _FIELDS = {
 PROVENANCE_FIELDS = ("task_id", "repository", "agent", "model", "resolved_model", "resolved_model_known")
 # What the owned-path check (``ownership._task_record``, ``ownership._pushed_paths``) reads from the task's record,
 # its provenance, and ``prior_authors``: the provenance of every task an X-Agent trailer names on the commits the
-# task's branch already held at dispatch (its ``worktree_base_sha..worktree_start_sha`` range).
+# task's branch already held at dispatch (its start head, not its base branch).
 SCOPE_FIELDS = (*PROVENANCE_FIELDS, "run_nonce", "mode", "owned_paths", "owned_path_grants", "worktree_base_sha",
                 "worktree_start_sha", "worktree_base_ref", "worktree_remote_url", "prior_authors")
 _GRANT_FIELDS = ("grant_id", "task_id", "run_nonce", "owned_paths")  # what ``ownership.effective_scope`` reads
@@ -181,22 +181,28 @@ def _command(request: Mapping[str, Any]) -> list[str]:
 
 
 def _prior_authors(record: Mapping[str, Any]) -> dict[str, dict[str, Any]]:
-    """Main's provenance for the tasks the X-Agent trailers name on ``base..start`` of the task's own worktree.
+    """Main's provenance for the tasks the X-Agent trailers name on the commits the task's branch held at dispatch.
 
-    Only those task ids, and only records of the task's own repository, are served: no other record is reachable
-    through the relay. Anything unreadable yields no entry, so attribution of that commit stays unresolved.
+    Those commits are the ones its start head reaches and its base branch's tracking ref does not (a PR it
+    continues with ``--branch``; none for a new task branch), read in the task's own worktree on main. Only those
+    task ids, and only records of the task's own repository, are served: no other record is reachable through the
+    relay. Anything unreadable yields no entry, so attribution of that commit stays unresolved.
     """
     from pathlib import Path
 
     from lu_machinery.dispatcher import git, store
 
-    base, start, tree = (record.get(name) for name in ("worktree_base_sha", "worktree_start_sha", "worktree_path"))
-    if not (isinstance(base, str) and isinstance(start, str) and isinstance(tree, str) and base and tree) or (
-            base == start):
+    start, tree, base = (record.get(name) for name in ("worktree_start_sha", "worktree_path", "worktree_base_ref"))
+    if not (isinstance(start, str) and isinstance(tree, str) and isinstance(base, str) and start and tree):
+        return {}
+    tracking = base if base.startswith("refs/remotes/origin/") else (
+        f"refs/remotes/{base}" if base.startswith("origin/") else None)
+    if tracking is None:
         return {}
     try:
+        git._verification_git(Path(tree), "check-ref-format", tracking)
         log = git._verification_git(Path(tree), "log", "--format=%(trailers:key=X-Agent,valueonly,separator=%x1f)%x1e",
-                                    f"{base}..{start}", strip=False)
+                                    "--end-of-options", start, f"^{tracking}", strip=False)
     except (OSError, ValueError, subprocess.SubprocessError):
         return {}
     names = {value.strip().partition("/")[2] for entry in log.split("\x1e") for value in entry.split("\x1f")}
