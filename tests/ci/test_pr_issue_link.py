@@ -121,9 +121,9 @@ def test_only_the_no_issue_label_or_verified_dependabot_exempts_an_unlinked_pr(
         assert "no-issue" in reason and "Closes #N" in reason
 
 
-@pytest.mark.parametrize("case", ["low", "high", "truncated", "unreadable", "moved-head", "retargeted"])
+@pytest.mark.parametrize("case", ["low", "high", "truncated", "unreadable", "moved-head", "retargeted", "invisible-card"])
 def test_ci_card_requires_a_complete_low_tier_comparison_at_the_event_head(tmp_path, monkeypatch, capsys, case):
-    """Defect class: the check refuses valid Low cards or trusts another head or partial comparison."""
+    """Defect class: CI accepts invisible cards or unproven Low tiers, or refuses valid Low cards."""
     base, head = "a" * 40, "b" * 40
     target = {"number": 9, "base": {"ref": "main", "sha": base}, "head": {"sha": head}}
     event = tmp_path / "event.json"
@@ -132,6 +132,8 @@ def test_ci_card_requires_a_complete_low_tier_comparison_at_the_event_head(tmp_p
     monkeypatch.setenv("GITHUB_EVENT_PATH", str(event))
     monkeypatch.setenv("GITHUB_REPOSITORY", "owner/repo")
     pull = {**target, "body": "## Card\n\nCorrect the command example.", "labels": [], "user": HUMAN}
+    if case == "invisible-card":
+        pull["body"] = "## Card\n\n\u200b\ufeff\u2800"
     if case == "moved-head":
         pull["head"] = {"sha": "c" * 40}
     if case == "retargeted":
@@ -151,7 +153,7 @@ def test_ci_card_requires_a_complete_low_tier_comparison_at_the_event_head(tmp_p
         return {"files": [{"filename": f"docs/guide-{idx}.md", "status": "modified"} for idx in range(count)]}
 
     assert pr_issue_link.main([], github_get=get) == (0 if case == "low" else 1)
-    if case in {"moved-head", "retargeted"}:
+    if case in {"moved-head", "retargeted", "invisible-card"}:
         assert reads == ["repos/owner/repo/pulls/9"]
     else:
         assert len(reads) == 2

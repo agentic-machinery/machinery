@@ -24,6 +24,7 @@ import os
 import platform
 import re
 import sys
+import unicodedata
 from collections.abc import Callable, Mapping
 from html.parser import HTMLParser
 from pathlib import Path
@@ -198,11 +199,16 @@ def markdown_prose(text: str) -> str:
 
 def has_inline_card(body: str) -> bool:
     """Recognize a top-level `## Card` section with visible content."""
+    from lu_machinery.opsec.prepublish import _is_ignorable_or_format
+
     in_card = False
     for heading, prose in _prose_blocks(body):
         if heading in {"h1", "h2"}:
             in_card = heading == "h2" and prose.strip() == "Card"
-        elif in_card and heading is None and prose.strip(f"{PROSE_GAP} \t\r\n"):
+        elif in_card and heading is None and any(
+            not (char.isspace() or unicodedata.category(char) in {"Cc", "Cs"} or _is_ignorable_or_format(char))
+            for char in prose
+        ):
             return True
     return False
 
