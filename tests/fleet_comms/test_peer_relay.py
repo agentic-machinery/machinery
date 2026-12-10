@@ -206,12 +206,15 @@ def test_peer_review_tooling_attributes_the_placed_workers_commits(plane, tasks,
     subprocess.run([*run, "commit", "-q", "--allow-empty", "-m", "earlier\n\nX-Agent: codex/cto-7923-prior"],
                    check=True)
     start = subprocess.run([*run, "rev-parse", "HEAD"], check=True, capture_output=True, text=True).stdout.strip()
-    subprocess.run([*run, "update-ref", "refs/remotes/origin/main", base], check=True)  # the base branch's tracking ref
+    remote = tmp_path / "remote.git"  # the public remote: its main is the PR's base
+    subprocess.run(["git", "init", "-q", "--bare", str(remote)], check=True)
+    subprocess.run(["git", "-C", str(remote), "fetch", "-q", str(tree), f"{base}:refs/heads/main"], check=True)
     tasks("cto-7923-prior", status="done", server=None, agent="codex", model="gpt-6.2-sol", repository=repository)
     tasks("cto-7923-unrelated", status="done", server=None, agent="codex", model="gpt-6.2-sol", repository=repository)
-    # As the dispatcher writes it: base and start are both the head the task started from (store.worktree_attribution).
+    # As a --branch dispatch writes it: base and start are both the PR head it started from.
     tasks(TASK, agent="claude", model="claude-opus-5-5", repository=repository, worktree_path=str(tree),
-          worktree_base_sha=start, worktree_start_sha=start, worktree_base_ref="origin/main")
+          worktree_base_sha=start, worktree_start_sha=start, worktree_base_ref="origin/main",
+          worktree_remote_url=str(remote), publish_branch="pr-head")
     peer_tasks = tmp_path / "peer-tasks"
     peer_tasks.mkdir()
     monkeypatch.setenv(ownership.TASK_ID_ENV, TASK)

@@ -699,7 +699,8 @@ def test_placed_write_launch_runs_under_the_full_host_binding(tmp_path, monkeypa
 def test_placed_branch_dispatch_serves_the_prs_earlier_authors(world, tmp_path, monkeypatch):
     """Defect class: a placed worker continuing an existing PR (``--branch``) gets no provenance for the PR's earlier
     commits, because the dispatcher records its start head as both base and start, so review on the peer fails
-    with AUTHOR_UNRESOLVED; and no task the PR's commits do not name is served."""
+    with AUTHOR_UNRESOLVED; or it gets the provenance of tasks whose commits are already on the base branch,
+    because main's local tracking ref lags the remote; and no task the PR's commits do not name is served."""
     remote = tmp_path / "remote.git"
     run_git(tmp_path, "clone", "-q", "--bare", str(world.repo), str(remote))
     run_git(world.repo, "remote", "set-url", "origin", str(remote))
@@ -707,22 +708,28 @@ def test_placed_branch_dispatch_serves_the_prs_earlier_authors(world, tmp_path, 
     world.metadata.update(github=str(remote), transport="file")
     world.hands.origin = str(remote)
     monkeypatch.setattr(worker.agy_sandbox, "public_repository", lambda slug: slug == str(remote))
+    # The remote's main moved on (main's local origin/main still names the old tip), and the PR started from there.
+    run_git(world.repo, "checkout", "-q", "-b", "newer-main")
+    run_git(world.repo, "-c", "user.name=Base", "-c", "user.email=base@example.invalid", "commit", "-q",
+            "--allow-empty", "-m", "Already on main\n\nX-Agent: codex/cto-7923-base-only")
     run_git(world.repo, "checkout", "-q", "-b", "pr-head")
     run_git(world.repo, "-c", "user.name=Earlier", "-c", "user.email=earlier@example.invalid", "commit", "-q",
             "--allow-empty", "-m", "Earlier PR commit\n\nX-Agent: codex/cto-7923-earlier")
-    run_git(remote, "fetch", "-q", str(world.repo), "pr-head:refs/heads/pr-head")
+    run_git(remote, "fetch", "-q", str(world.repo), "+newer-main:refs/heads/main", "pr-head:refs/heads/pr-head")
     run_git(world.repo, "checkout", "-q", "main")
+    stale = run_git(world.repo, "rev-parse", "refs/remotes/origin/main")
     world.enable(("codex:workspace-write",))
     code, output = world.dispatch("--server", PEER, "--mode", "workspace-write", "--base", "origin/main",
                                   "--owned-path", "placed.txt", "--branch", "pr-head")
     assert code == 0, output.err
     record = store.read(TASK)
     assert record["worktree_base_sha"] == record["worktree_start_sha"]  # the writer this lookup must not rely on
-    for name in ("cto-7923-earlier", "cto-7923-unnamed"):
+    for name in ("cto-7923-earlier", "cto-7923-unnamed", "cto-7923-base-only"):
         store.record_path(name).write_text(json.dumps({
             "schema_version": 2, "task_id": name, "run_nonce": "n", "status": "done", "agent": "codex",
             "model": "gpt-6.2-sol", "repository": record["repository"]}))
-    prior = peer_relay._scope(record)["prior_authors"]
+    run_git(world.repo, "update-ref", "refs/remotes/origin/main", stale)  # whatever dispatch fetched, it lags
+    prior = peer_relay._prior_authors(record)
     assert list(prior) == ["cto-7923-earlier"]
     assert prior["cto-7923-earlier"]["model"] == "gpt-6.2-sol"
 

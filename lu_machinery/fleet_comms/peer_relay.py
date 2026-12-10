@@ -44,6 +44,7 @@ import sys
 import time
 from collections.abc import Mapping, Sequence
 from contextlib import redirect_stderr, redirect_stdout
+from functools import partial
 from typing import Any, BinaryIO
 
 from lu_machinery.common import json_depth
@@ -74,7 +75,7 @@ _FIELDS = {
 PROVENANCE_FIELDS = ("task_id", "repository", "agent", "model", "resolved_model", "resolved_model_known")
 # What the owned-path check (``ownership._task_record``, ``ownership._pushed_paths``) reads from the task's record,
 # its provenance, and ``prior_authors``: the provenance of every task an X-Agent trailer names on the commits the
-# task's branch already held at dispatch (its start head, not its base branch).
+# task's branch already held at dispatch (its start head, not the base branch's advertised tip).
 SCOPE_FIELDS = (*PROVENANCE_FIELDS, "run_nonce", "mode", "owned_paths", "owned_path_grants", "worktree_base_sha",
                 "worktree_start_sha", "worktree_base_ref", "worktree_remote_url", "prior_authors")
 _GRANT_FIELDS = ("grant_id", "task_id", "run_nonce", "owned_paths")  # what ``ownership.effective_scope`` reads
@@ -183,26 +184,37 @@ def _command(request: Mapping[str, Any]) -> list[str]:
 def _prior_authors(record: Mapping[str, Any]) -> dict[str, dict[str, Any]]:
     """Main's provenance for the tasks the X-Agent trailers name on the commits the task's branch held at dispatch.
 
-    Those commits are the ones its start head reaches and its base branch's tracking ref does not (a PR it
-    continues with ``--branch``; none for a new task branch), read in the task's own worktree on main. Only those
-    task ids, and only records of the task's own repository, are served: no other record is reachable through the
-    relay. Anything unreadable yields no entry, so attribution of that commit stays unresolved.
+    Only a task dispatched on an existing branch (``publish_branch``, ``--branch``) has such commits: the ones its
+    start head reaches and the base branch's tip does not. That tip is the one the remote advertises now, never
+    a local tracking ref that may lag the remote; its commit is fetched into the task's own worktree on main when
+    absent. Only those task ids, and only records of the task's own repository, are served: no other record is
+    reachable through the relay. Anything unreadable yields no entry, so attribution of that commit stays
+    unresolved and review fails closed.
     """
     from pathlib import Path
 
     from lu_machinery.dispatcher import git, store
 
-    start, tree, base = (record.get(name) for name in ("worktree_start_sha", "worktree_path", "worktree_base_ref"))
-    if not (isinstance(start, str) and isinstance(tree, str) and isinstance(base, str) and start and tree):
-        return {}
-    tracking = base if base.startswith("refs/remotes/origin/") else (
-        f"refs/remotes/{base}" if base.startswith("origin/") else None)
-    if tracking is None:
+    start, tree, remote, base = (record.get(name) for name in (
+        "worktree_start_sha", "worktree_path", "worktree_remote_url", "worktree_base_ref"))
+    if not (record.get("publish_branch") and isinstance(start, str) and isinstance(tree, str)
+            and isinstance(remote, str) and isinstance(base, str) and start and tree and remote):
         return {}
     try:
-        git._verification_git(Path(tree), "check-ref-format", tracking)
-        log = git._verification_git(Path(tree), "log", "--format=%(trailers:key=X-Agent,valueonly,separator=%x1f)%x1e",
-                                    "--end-of-options", start, f"^{tracking}", strip=False)
+        ref = "refs/heads/" + git.verifiable_origin_base(base).removeprefix("origin/")
+        run = partial(git._verification_git, Path(tree), timeout=git.VERIFICATION_FETCH_TIMEOUT)
+        run("check-ref-format", ref)
+        advertised = [line.split() for line in run("ls-remote", "--", remote, ref, credential_remote=remote)
+                      .splitlines()]
+        tips = [sha for sha, name in advertised if name == ref]
+        if len(tips) != 1 or not re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", tips[0]):
+            return {}
+        try:
+            run("cat-file", "-e", f"{tips[0]}^{{commit}}")
+        except subprocess.CalledProcessError:
+            run("fetch", "--no-tags", "--no-write-fetch-head", "--", remote, tips[0], credential_remote=remote)
+        log = run("log", "--format=%(trailers:key=X-Agent,valueonly,separator=%x1f)%x1e", "--end-of-options",
+                  start, f"^{tips[0]}", strip=False)
     except (OSError, ValueError, subprocess.SubprocessError):
         return {}
     names = {value.strip().partition("/")[2] for entry in log.split("\x1e") for value in entry.split("\x1f")}
@@ -220,13 +232,13 @@ def _prior_authors(record: Mapping[str, Any]) -> dict[str, dict[str, Any]]:
     return authors
 
 
-def _scope(record: Mapping[str, Any]) -> dict[str, Any]:
+def _scope(record: Mapping[str, Any], prior_authors: dict[str, dict[str, Any]]) -> dict[str, Any]:
     """The ``scope`` reply: the fields the peer's hook and attribution read, grants cut to what the hook uses."""
     scope = {name: record.get(name) for name in SCOPE_FIELDS}
     grants = record.get("owned_path_grants", [])  # a fresh task has none until a coordinator grants a path
     scope["owned_path_grants"] = ([{field: grant.get(field) for field in _GRANT_FIELDS} if isinstance(grant, dict)
                                    else grant for grant in grants] if isinstance(grants, list) else grants)
-    scope["prior_authors"] = _prior_authors(record)
+    scope["prior_authors"] = prior_authors
     return scope
 
 
@@ -269,9 +281,11 @@ def serve(server: str, raw: str | None, stdin: BinaryIO) -> int:
     try:
         request = parse_request(raw)
         body = _read_body(stdin) if request["verb"] == "publish" else ""
-        _placed_record(request["task"], server)  # an unknown task never creates a lock file
+        unlocked = _placed_record(request["task"], server)  # an unknown task never creates a lock file
     except Refused as exc:
         return _refusal(exc.code)
+    # Network reads stay outside the lock settlement waits on; the fields they use never change after dispatch.
+    prior = _prior_authors(unlocked) if request["verb"] == "scope" else {}
     os.environ.pop(RELAY_ENV, None)  # this process is the authority's side: it never forwards again
     # The reply is collected under the lock and sent after it is released: a peer that stops reading must not
     # hold the lock settlement waits on.
@@ -284,7 +298,7 @@ def serve(server: str, raw: str | None, stdin: BinaryIO) -> int:
             code = _refusal(exc.code)
         else:
             if request["verb"] == "scope":
-                sys.stdout.write(json.dumps({"scope": _scope(record), "content_included": False}) + "\n")
+                sys.stdout.write(json.dumps({"scope": _scope(record, prior), "content_included": False}) + "\n")
                 code = 0
             else:
                 sys.stdin = io.StringIO(body)
