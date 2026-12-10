@@ -8,8 +8,8 @@
 # lists no [run] file, or leaves any tracked tests/**/test_*.py unlisted.
 #
 # On pull_request, a planning job uses the base commit's affected-test selector
-# to partition the selection into up to six shards. The first shard also
-# runs the repo_wide invariants. CI Gate requires the narrower run on
+# to partition the selection into up to six shards. A separate call runs the
+# repo_wide invariants while the planner and shards run. CI Gate requires both on
 # pull_request and the full six-shard suite on merge_group.
 #
 # - The job is a matrix of shards. Each shard gives the validated [run] list
@@ -64,11 +64,15 @@
 #   test skipped on the DSN or a Postgres test file has no passing test.
 # - Hosted runner only (ubuntu-26.04). ci-gate.yml calls this workflow as
 #   `pytest` on merge_group, push and workflow_dispatch, and as `pr-affected`
-#   on pull_request. CI Gate fails unless the job for that event succeeds.
+#   and `pr-invariants` on pull_request. CI Gate requires the calls for that event.
 name: Tests
 
 on:
   workflow_call:
+    inputs:
+      invariants-only:
+        type: boolean
+        default: false
 
 permissions: {}
 
@@ -84,7 +88,7 @@ env:
 jobs:
   plan-pr:
     name: Plan PR pytest shards
-    if: github.event_name == 'pull_request'
+    if: github.event_name == 'pull_request' && !inputs.invariants-only
     runs-on: ubuntu-26.04
     timeout-minutes: 10
     permissions:
@@ -236,12 +240,11 @@ jobs:
           PY
 
   pytest:
-    name: ${{ github.event_name != 'pull_request' && format('pytest ({0})', matrix.shard) || (matrix.shard == 1 && 'PR changed tests and guards' || format('PR changed tests and guards ({0})', matrix.shard)) }}
+    name: ${{ inputs.invariants-only && 'Repository invariants' || github.event_name != 'pull_request' && format('pytest ({0})', matrix.shard) || (matrix.shard == 1 && 'PR changed tests and guards' || format('PR changed tests and guards ({0})', matrix.shard)) }}
     needs: [plan-pr]
-    if: ${{ !cancelled() && (github.event_name != 'pull_request' || needs.plan-pr.result == 'success') }}
+    if: ${{ !cancelled() && (inputs.invariants-only || github.event_name != 'pull_request' || needs.plan-pr.result == 'success') }}
     runs-on: ubuntu-26.04
     # About 6 minutes per shard at the measured suite (see the header).
-    # The pull_request shard also collects repository invariants.
     timeout-minutes: ${{ github.event_name == 'pull_request' && 40 || 20 }}
     permissions:
       contents: read
@@ -259,7 +262,7 @@ jobs:
       # Every shard reports, so one failure does not hide another's.
       fail-fast: false
       matrix:
-        shard: ${{ fromJSON(needs.plan-pr.outputs.matrix || '[1, 2, 3, 4, 5, 6]') }}
+        shard: ${{ fromJSON(inputs.invariants-only && '[1]' || needs.plan-pr.outputs.matrix || '[1, 2, 3, 4, 5, 6]') }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -511,6 +514,7 @@ jobs:
           key: ${{ steps.cache-bubblewrap.outputs.cache-primary-key }}
 
       - name: Select this shard's tests
+        if: ${{ !inputs.invariants-only }}
         env:
           EVENT_NAME: ${{ github.event_name }}
           PR_SELECTION: ${{ needs.plan-pr.outputs.selection }}
@@ -584,6 +588,7 @@ jobs:
 
       - name: Identify prepublication scanner tests
         id: scanner-tests
+        if: ${{ !inputs.invariants-only }}
         run: |
           if grep -Fxq 'tests/packaging/test_machinery_prepublication_gate.py' "$RUNNER_TEMP/pytest/run-files"; then
             echo 'required=true' >> "$GITHUB_OUTPUT"
@@ -652,6 +657,7 @@ jobs:
           fi
 
       - name: pytest
+        if: ${{ !inputs.invariants-only }}
         run: |
           set -euo pipefail
           work="$RUNNER_TEMP/pytest"
@@ -928,13 +934,12 @@ jobs:
 
       - name: Repository invariants
         id: repository-invariants
-        if: ${{ !cancelled() && github.event_name == 'pull_request' && matrix.shard == 1 }}
+        if: inputs.invariants-only
         run: |
           set -euo pipefail
           work="$RUNNER_TEMP/pytest"
           venv="$RUNNER_TEMP/test-venv"
-          # The selected-file step removes the checkout package so imports come
-          # from the wheel. Remove it here too when that step stopped first.
+          # Keep the checkout off the import path, as in the selected-file step.
           rm -rf lu_machinery "$RUNNER_TEMP/installed-wheel/src"
           LU_TEST_WHEEL="$(find "$RUNNER_TEMP/installed-wheel/dist" -name '*.whl')"
           toolchain="$work/toolchain"
@@ -1038,27 +1043,22 @@ jobs:
 
       - name: Postgres tests must not skip
         if: ${{ !cancelled() }}
+        env:
+          REPORT: ${{ inputs.invariants-only && 'repo-wide.xml' || 'pytest.xml' }}
         run: |
           set -euo pipefail
-          work="$RUNNER_TEMP/pytest"
-          args=()
-          if [ -f "$work/pytest.xml" ]; then
-            args+=("$work/pytest.xml")
-          fi
-          if [ -f "$work/repo-wide.xml" ]; then
-            args+=("$work/repo-wide.xml")
-          fi
-          if [ "${#args[@]}" -eq 0 ]; then
+          report="$RUNNER_TEMP/pytest/$REPORT"
+          if [ ! -f "$report" ]; then
             echo "::error::no JUnit report to check for Postgres skips"
             exit 1
           fi
-          "$RUNNER_TEMP/test-venv/bin/python" -I -B -m lu_machinery.ci.pg_skip_guard "${args[@]}" \
+          "$RUNNER_TEMP/test-venv/bin/python" -I -B -m lu_machinery.ci.pg_skip_guard "$report" \
             --title pytest | tee -a "$GITHUB_STEP_SUMMARY"
 
       # Input for refreshing lu_machinery/ci/pytest-file-durations.json (see the header).
       # It also runs after a failed test, so a slow failing shard is still measured.
       - name: Per-file seconds
-        if: ${{ !cancelled() }}
+        if: ${{ !cancelled() && !inputs.invariants-only }}
         run: |
           set -euo pipefail
           report="$RUNNER_TEMP/pytest/pytest.xml"

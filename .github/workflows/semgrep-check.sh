@@ -5,13 +5,24 @@ set -euo pipefail
 rules_token=${SEMGREP_RULES_TOKEN:-}
 unset SEMGREP_RULES_TOKEN
 
-if [[ $# -ne 1 ]]; then
-  echo "Usage: $0 BASE (use an empty BASE for a manual CI scan)" >&2
+if [[ $# -lt 1 || $# -gt 2 ]]; then
+  echo "Usage: $0 BASE [full|changed] (use an empty BASE for a manual CI scan)" >&2
   exit 2
 fi
 
 cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../.."
 base=$1
+mode=${2:-full}
+case "$mode" in
+  full) ;;
+  changed)
+    if [[ -z "$base" ]]; then
+      echo "::error::Changed-file Semgrep requires a base commit" >&2
+      exit 1
+    fi
+    ;;
+  *) echo "::error::Unknown Semgrep scan mode" >&2; exit 2 ;;
+esac
 if [[ -n "$base" ]]; then
   if ! base=$(git rev-parse --verify --end-of-options "${base}^{commit}"); then
     echo "::error::Semgrep base commit is not in the checkout; failing closed" >&2
@@ -35,6 +46,44 @@ work="$(mktemp -d "${RUNNER_TEMP:-${TMPDIR:-/tmp}}/semgrep.XXXXXXXX")"
 trap 'rm -rf -- "$work"' EXIT
 venv="$work/venv"
 rules="$work/rules"
+baseline=.github/workflows/semgrep-baseline.json
+checker=.github/workflows/semgrep_baseline.py
+
+: > "$work/changed"
+if [[ -n "$base" ]]; then
+  git diff -z --no-renames --name-only "$base" HEAD > "$work/changed"
+fi
+
+includes=()
+if [[ "$mode" == changed ]]; then
+  # Include filters keep Semgrep's normal target discovery, including its
+  # ignore rules. Root-anchor every path so equal basenames elsewhere stay out.
+  # Fall back to the full scan for configuration changes, unsafe glob literals,
+  # or an include list too large to pass safely as command arguments.
+  include_bytes=0
+  while IFS= read -r -d '' path; do
+    case "$path" in
+      "$pins"|"$baseline"|"$checker"|.github/workflows/semgrep-check.sh|.github/workflows/ci-gate.yml|\
+      .github/actions/uv-python/*|.python-version|pyproject.toml|uv.lock|\
+      .gitignore|*/.gitignore|.semgrepignore|*/.semgrepignore|\
+      .gitattributes|*/.gitattributes|.gitmodules)
+        includes=()
+        break
+        ;;
+    esac
+    include_bytes=$((include_bytes + ${#path} + 12))
+    if [[ ! "$path" =~ ^[a-zA-Z0-9._/-]+$ ]] || ((include_bytes > 65536)); then
+      includes=()
+      break
+    fi
+    includes+=("--include=/$path")
+  done < "$work/changed"
+fi
+if ((${#includes[@]})); then
+  echo "Semgrep scan scope: changed paths (${#includes[@]})."
+else
+  echo "Semgrep scan scope: full repository."
+fi
 
 UV_PROJECT_ENVIRONMENT="$venv" uv sync --locked --no-build --only-group semgrep
 mkdir -p "$venv/home"
@@ -92,7 +141,7 @@ env -i PATH="$venv/bin:/usr/bin:/bin" HOME="$work/home" TMPDIR="$work/tmp" \
   PYTHONSAFEPATH=1 SEMGREP_SEND_METRICS=off SEMGREP_ENABLE_VERSION_CHECK=0 \
   "$venv/bin/semgrep" scan "${args[@]}" \
   --metrics=off --disable-version-check --error --timeout 30 --jobs 2 \
-  --json --output "$results" --quiet . 2> "$diagnostics"
+  --json --output "$results" --quiet "${includes[@]}" . 2> "$diagnostics"
 rc=$?
 set -e
 echo "Semgrep exited ${rc}; $(wc -l < "$diagnostics") stderr line(s) withheld from this log."
@@ -111,7 +160,7 @@ fi
 scanned="$(jq '.paths.scanned | length' "$results")"
 scanned_python="$(jq '[.paths.scanned[] | select(type == "string" and endswith(".py"))] | length' "$results")"
 echo "Semgrep scanned ${scanned} file(s), ${scanned_python} of them Python."
-if [ "$scanned" -eq 0 ] || [ "$scanned_python" -eq 0 ]; then
+if ((${#includes[@]} == 0 && scanned_python == 0)); then
   echo "::error::Semgrep scanned no Python files; failing closed"
   exit 1
 fi
@@ -119,15 +168,9 @@ if [ "$rc" -ne 0 ] && [ "$rc" -ne 1 ]; then
   echo "::error::Semgrep exited ${rc} (scan error); failing closed"
   exit 1
 fi
-baseline=.github/workflows/semgrep-baseline.json
-checker=.github/workflows/semgrep_baseline.py
 if [ ! -f "$baseline" ] || [ ! -f "$checker" ]; then
   echo "::error::The Semgrep baseline or its checker is missing; failing closed"
   exit 1
-fi
-: > "$work/changed"
-if [ -n "$base" ]; then
-  git diff -z --no-renames --name-only "$base" HEAD > "$work/changed"
 fi
 "$venv/bin/python" -I -B "$checker" check --results "$results" --root . --rules-dir "$rules" \
   --baseline "$baseline" --changed "$work/changed" --base "$base" \

@@ -604,6 +604,46 @@ def test_cli_uses_the_same_allowance(setup, capsys):
     assert transport.writes == [["gh", "run", "rerun", "123", "--repo", "unit/public", "--failed"]]
 
 
+@pytest.mark.parametrize(
+    ("event", "reuse", "skipped"),
+    [
+        ("pull_request", "", {"main-proof", "pytest"}),
+        ("push", "", {"pr-affected", "pr-invariants"}),
+        ("merge_group", "", {"main-proof", "pr-affected", "pr-invariants"}),
+        ("workflow_dispatch", "", {"main-proof", "pr-affected", "pr-invariants"}),
+        ("push", "true", None),
+    ],
+)
+def test_machinery_gate_rejects_missing_or_wrong_invariant_result(event, reuse, skipped):
+    """Defect class: the required CI Gate accepts an absent or wrong invariant-job result."""
+    workflow = Path(__file__).resolve().parents[1] / ".github/workflows/ci-gate.yml"
+    gate_job = yaml.load(workflow.read_text(encoding="utf-8"), Loader=yaml.BaseLoader)["jobs"]["ci-gate"]
+    check = next(step["run"] for step in gate_job["steps"] if step["name"] == "Require every job to succeed")
+    if skipped is None:
+        skipped = set(gate_job["needs"]) - {"main-proof", "secret-scan", "verified-trailer"}
+    jobs = {name: {"result": "skipped" if name in skipped else "success"} for name in gate_job["needs"]}
+
+    def run():
+        return subprocess.run(
+            ["bash", "-c", check],
+            env={"PATH": "/usr/bin:/bin", "EVENT_NAME": event, "REUSE": reuse, "NEEDS_JSON": json.dumps(jobs)},
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+
+    result = run()
+    assert result.returncode == 0, result.stdout + result.stderr
+    expected = jobs.pop("pr-invariants")["result"]
+    result = run()
+    assert result.returncode == 1
+    assert "pr-invariants finished with result missing" in result.stdout
+    jobs["pr-invariants"] = {"result": "failure" if expected == "success" else "success"}
+    result = run()
+    assert result.returncode == 1
+    assert "pr-invariants finished with result" in result.stdout
+
+
 def test_machinery_workflow_artifact_authorizes_queue_recovery(setup):
     root, transport = setup
     workflow = Path(__file__).resolve().parents[1] / ".github/workflows/ci-gate.yml"

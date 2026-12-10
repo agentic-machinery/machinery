@@ -34,7 +34,7 @@
 #   the release cut's affected-test rule.
 #   pytest calls tests.yml for the full six-shard suite on
 #   merge_group, unmatched push and workflow_dispatch. pull_request calls that workflow
-#   as pr-affected and does not run the full suite.
+#   as pr-affected and, in parallel, pr-invariants.
 # - The mypy job imports lu_machinery from the checkout: it runs the ratchet
 #   module. The test-wait job does the same for lu_machinery.lint.lint_test_waits.
 #   installed-wheel imports only the installed wheel.
@@ -42,9 +42,9 @@
 #   exit 0 on an empty or missing target. Each job prints what it inspected.
 # - CI Gate needs every other job, runs even when one of them fails, and passes
 #   only when each job reports the result its event requires. On pull_request,
-#   pr-affected must succeed and pytest must be skipped. On merge_group, unmatched push
-#   and workflow_dispatch, pytest (the full suite) must succeed and pr-affected
-#   must be skipped. A matched main push instead requires main-proof and skips
+#   pr-affected and pr-invariants must succeed and pytest must be skipped. On
+#   merge_group, unmatched push and workflow_dispatch, pytest (the full suite)
+#   must succeed and both PR-only jobs must be skipped. A matched main push instead requires main-proof and skips
 #   context-free checks, while push history scans and trailers still run.
 #   A failed, cancelled, skipped or missing required job fails
 #   the gate, because GitHub counts a skipped required check as passing. Each check name is the job
@@ -696,9 +696,10 @@ jobs:
   #   as recorded; a timeout, an error without spans and any span on an added
   #   or modified line fail. A missing or mismatched baseline or rules
   #   checkout, unparsable output, any exit other than 0 or 1, and a scan that
-  #   covered no Python file fail closed. Scan errors in untouched files are
+  #   covered no Python file in full mode fail closed. Scan errors in untouched files are
   #   warnings. --timeout 30 and --jobs 2 are explicit; --strict is not used
-  #   because the checker judges every error.
+  #   because the checker judges every error. PRs restrict target discovery to
+  #   changed paths unless scan inputs changed. Other events retain the full scan.
   # - Exclusions: Semgrep's built-in ignore list applies while the repository
   #   has no .semgrepignore (it skips test/, tests/, vendor/, build/, dist/ and
   #   similar), and files over 1 MB are skipped (Semgrep's default
@@ -740,14 +741,15 @@ jobs:
             echo "::error::Missing token for the Semgrep rules fetch"
             exit 1
           fi
+          mode=full
           case "$EVENT_NAME" in
-            pull_request) base="$PR_BASE" ;;
+            pull_request) base="${PR_BASE:?Missing PR base SHA}"; mode=changed ;;
             merge_group) base="$MQ_BASE" ;;
             push) base="$PUSH_BASE" ;;
             workflow_dispatch) base="" ;;
             *) echo "::error::Unsupported event ${EVENT_NAME}"; exit 1 ;;
           esac
-          bash .github/workflows/semgrep-check.sh "$base"
+          bash .github/workflows/semgrep-check.sh "$base" "$mode"
 
   # Blocking vulnerability audit of the release inputs, as the source
   # repository's dependency-audit job does it (pip-audit, then npm audit at
@@ -1479,7 +1481,7 @@ jobs:
           "$py" -m lu_machinery.ci.check_agent_attribution --verified-mode observe "${mode[@]}" "$BASE_SHA" "$HEAD_SHA"
 
   # Full six-shard suite. Skipped on pull_request; CI Gate then requires that
-  # skip, and requires pr-affected instead. A skip on merge_group fails the gate.
+  # skip, and requires both PR-only jobs. A skip on merge_group fails the gate.
   pytest:
     name: pytest
     needs: [main-proof]
@@ -1488,7 +1490,7 @@ jobs:
       contents: read
     uses: ./.github/workflows/tests.yml # zizmor: ignore[self-repository] -- actionlint 1.7.12 does not support $/ syntax.
 
-  # Changed tests, importers, text readers, guards and repo_wide invariants.
+  # Changed tests, importers, text readers and guards.
   # The workflow run shows this job's time. merge_group does not run it.
   pr-affected:
     name: PR changed tests and guards
@@ -1498,12 +1500,21 @@ jobs:
       contents: read
     uses: ./.github/workflows/tests.yml # zizmor: ignore[self-repository] -- actionlint 1.7.12 does not support $/ syntax.
 
+  pr-invariants:
+    name: PR repository invariants
+    if: github.event_name == 'pull_request'
+    permissions:
+      contents: read
+    uses: ./.github/workflows/tests.yml # zizmor: ignore[self-repository] -- actionlint 1.7.12 does not support $/ syntax.
+    with:
+      invariants-only: true
+
   ci-gate:
     name: CI Gate
     # always(): a job skipped because a dependency failed would otherwise count
     # as a passing required check.
     if: always()
-    needs: [main-proof, ruff, compileall, mypy, test-waits, fleet-security, secret-scan, sast, dependency-audit, installed-wheel, verified-trailer, pytest, pr-affected]
+    needs: [main-proof, ruff, compileall, mypy, test-waits, fleet-security, secret-scan, sast, dependency-audit, installed-wheel, verified-trailer, pytest, pr-affected, pr-invariants]
     runs-on: ubuntu-26.04
     timeout-minutes: 5
     permissions:
@@ -1561,7 +1572,7 @@ jobs:
           set -euo pipefail
           # Keep the two lists together equal to `needs` above. On merge_group,
           # unmatched push and workflow_dispatch, pytest is tests.yml's full six-shard
-          # suite and must succeed; pr-affected must be skipped. On pull_request
+          # suite and must succeed; both PR-only jobs must be skipped. On pull_request
           # the reverse holds. Failed, cancelled, skipped and missing required
           # results all fail this gate. A matched push requires only main-proof,
           # secret-scan and verified-trailer; main-proof has already checked the
@@ -1570,22 +1581,22 @@ jobs:
           common=(compileall dependency-audit fleet-security installed-wheel mypy ruff sast secret-scan test-waits verified-trailer)
           case "$EVENT_NAME" in
             pull_request)
-              must_succeed=(pr-affected "${common[@]}")
+              must_succeed=(pr-affected pr-invariants "${common[@]}")
               must_skip=(pytest main-proof)
               ;;
             push)
               if [ "$REUSE" = true ]; then
                 must_succeed=(main-proof secret-scan verified-trailer)
-                must_skip=(pytest pr-affected compileall dependency-audit fleet-security installed-wheel mypy ruff sast test-waits)
+                must_skip=(pytest pr-affected pr-invariants compileall dependency-audit fleet-security installed-wheel mypy ruff sast test-waits)
               else
                 must_succeed=(pytest "${common[@]}")
-                must_skip=(pr-affected)
+                must_skip=(pr-affected pr-invariants)
                 optional=(main-proof)
               fi
               ;;
             merge_group|workflow_dispatch)
               must_succeed=(pytest "${common[@]}")
-              must_skip=(pr-affected main-proof)
+              must_skip=(pr-affected pr-invariants main-proof)
               ;;
             *)
               echo "::error::Unsupported event ${EVENT_NAME}"
