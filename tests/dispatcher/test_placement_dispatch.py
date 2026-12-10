@@ -12,6 +12,7 @@ from types import SimpleNamespace
 
 import pytest
 
+from lu_machinery import host_context
 from lu_machinery.dispatcher import cli, git, hands_serve, placement, store, worker, write_boundary
 from lu_machinery.dispatcher.types import Invocation
 from lu_machinery.orchestration import dispatch_admission
@@ -170,13 +171,16 @@ class SupervisorInput(io.BytesIO):
 
 @pytest.fixture
 def world(tmp_path, monkeypatch, capsys, hermetic_monitor):
-    tasks = tmp_path / "tasks"
-    tasks.mkdir()
+    state = tmp_path / "state"
+    tasks = state / "batch_state" / "tasks"
+    tasks.mkdir(parents=True)
+    state.chmod(0o700)
     repo = tmp_path / "repo"
     repo.mkdir()
     run_git(repo, "init", "-b", "main")
     run_git(repo, "-c", "user.name=Test", "-c", "user.email=test@example.invalid", "commit", "--allow-empty", "-m", "Initial")
     run_git(repo, "remote", "add", "origin", ORIGIN)
+    monkeypatch.setenv("LU_STATE_ROOT", str(state))
     monkeypatch.setenv("LU_TASKS_DIR", str(tasks))
     monkeypatch.delenv("TRACEPARENT", raising=False)
     monkeypatch.delenv("LU_PLACEMENT_SETTINGS", raising=False)
@@ -206,9 +210,11 @@ def world(tmp_path, monkeypatch, capsys, hermetic_monitor):
     monkeypatch.setattr(placement, "FleetPublisher", Publisher)
     monkeypatch.setattr(placement.PlacementConfiguration, "hands", lambda self, server: hands)
     index = placement.ChargeIndex(placement.state_directory(tasks))
-    config = tmp_path / "placement.json"
+    default_config = state / "placement.json"
+    override_config = tmp_path / "override.json"
 
-    def enable(classes=("codex:read-only",)):
+    def enable(classes=("codex:read-only",), *, use_default=False):
+        config = default_config if use_default else override_config
         config.write_text(json.dumps({
             "settings": {"enabled": True, "import_free_floor_bytes": 1, "retry_interval_s": 0.02},
             "protocol_version": 1, "wheel_sha256": WHEEL,
@@ -218,7 +224,17 @@ def world(tmp_path, monkeypatch, capsys, hermetic_monitor):
                                "classes": list(classes), "runner_reserve_bytes": 16}},
             "classes": {name: {"memory_bytes": 64, "cpu": 1} for name in classes},
         }))
-        monkeypatch.setenv("LU_PLACEMENT_SETTINGS", str(config))
+        if not use_default:
+            monkeypatch.setenv(placement.SETTINGS_ENV, str(config))
+        return config
+
+    def bind_state():
+        binding = tmp_path / "state-binding.json"
+        binding.write_text(json.dumps({"schema": "machinery.sandbox-state.v1", "state_root": str(state)}))
+        for name in host_context._state_assertions(state):
+            if name != "LU_TASKS_DIR":
+                monkeypatch.delenv(name, raising=False)
+        monkeypatch.setenv(host_context.CONTEXT_ENV, str(binding))
 
     def dispatch(*args, task=TASK):
         code = cli.main(["dispatch", "--agent", "codex", "--model", MODEL, "--mode", "read-only", "--repo", "machinery",
@@ -231,7 +247,51 @@ def world(tmp_path, monkeypatch, capsys, hermetic_monitor):
         return worker.wait(task, timeout=1)[0]
 
     return SimpleNamespace(tasks=tasks, hands=hands, enable=enable, dispatch=dispatch, supervise=supervise,
-                           index=index, messages=messages, metadata=metadata, repo=repo)
+                           index=index, messages=messages, metadata=metadata, repo=repo,
+                           default_config=default_config, bind_state=bind_state)
+
+
+@pytest.mark.parametrize("source", ["binding", "state-root", "override"])
+def test_peer_dry_run_resolves_settings_from_the_selected_source(world, source):
+    """Defect class: explicit peer dry runs ignore the bound default or ignore an explicit override."""
+    world.enable(use_default=True)
+    if source == "binding":
+        world.bind_state()
+    if source == "override":
+        world.default_config.write_text("{}")
+        world.enable()
+
+    code, output = world.dispatch("--server", PEER, "--dry-run")
+
+    assert code == 0, output.err
+    assert json.loads(output.out)["placement"]["server"] == PEER
+    assert world.hands.hello_calls == 1 and not world.hands.audit
+    assert store.read(TASK, missing_ok=True) is None
+
+
+def test_peer_refusal_names_missing_default_settings_file(world):
+    """Defect class: explicit peer refusal hides the missing default settings path."""
+    code, output = world.dispatch("--server", PEER, "--dry-run")
+
+    assert code == 2 and "placement_disabled" in output.err
+    assert str(world.default_config) in output.err
+    assert not world.hands.hello_calls and store.read(TASK, missing_ok=True) is None
+
+
+@pytest.mark.parametrize("missing_override", [False, True])
+def test_peer_refuses_invalid_settings_without_fallback(world, monkeypatch, missing_override):
+    """Defect class: dispatch treats an unsafe default or a missing explicit override as optional."""
+    if missing_override:
+        world.enable(use_default=True)
+        monkeypatch.setenv(placement.SETTINGS_ENV, str(world.default_config.with_suffix(".missing")))
+    else:
+        world.default_config.symlink_to(world.enable())
+        monkeypatch.delenv(placement.SETTINGS_ENV)
+
+    code, output = world.dispatch("--server", PEER, "--dry-run")
+
+    assert code == 2 and "placement_settings_invalid" in output.err
+    assert not world.hands.hello_calls and store.read(TASK, missing_ok=True) is None
 
 
 def test_unreachable_placed_run_never_falls_back_to_main(world, monkeypatch):
@@ -269,10 +329,13 @@ def test_private_repo_placement_never_starts_or_falls_back_to_main(world):
 
 
 @pytest.mark.parametrize("restart", [False, True])
-def test_success_and_recovery_cannot_publish_a_second_message(world, monkeypatch, restart):
-    world.enable()
+@pytest.mark.parametrize("use_default", [False, True])
+def test_success_and_recovery_cannot_publish_a_second_message(world, monkeypatch, restart, use_default):
+    """Defect class: recovery loses the admitted settings path or republishes the placed result."""
+    config = world.enable(use_default=use_default)
     code, output = world.dispatch("--server", PEER)
     assert code == 0, output.err
+    assert store.read(TASK)["placement_settings_file"] == str(config)
     if restart:
         from lu_machinery.orchestration import dead_worker_state
 
@@ -293,10 +356,9 @@ def test_success_and_recovery_cannot_publish_a_second_message(world, monkeypatch
             store.record_path(TASK), active, source="legacy-sweep", terminal_status="crashed",
             allowed_statuses=("running",), pid_alive=lambda _: False, resolve_head=lambda _: None,
         )[1]
-        config = Path(os.environ[placement.SETTINGS_ENV])
         backup = config.with_suffix(".offline")
         config.rename(backup)
-        monkeypatch.delenv(placement.SETTINGS_ENV)
+        monkeypatch.delenv(placement.SETTINGS_ENV, raising=False)
         assert cli._observe_listed(active)["status"] == "running"
         assert len(world.messages) == 1
         backup.rename(config)
@@ -430,7 +492,6 @@ def test_placed_write_run_lands_its_peer_commits_only_on_its_own_branch(world, t
     world.hands.origin = str(remote)
     # The peer's write launch rebinds the host context and product (``worker._placed_write_start``): pin both, so
     # this test reads no host binding and restores whatever the process had.
-    from lu_machinery import host_context
     from lu_machinery.common.repo_root import PRODUCT_ROOT_ENV
 
     monkeypatch.setattr(host_context, "DEFAULT_PATH", tmp_path / "no-host-binding.json")
