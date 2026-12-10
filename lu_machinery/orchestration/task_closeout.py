@@ -451,7 +451,6 @@ class GhGitHubAdapter:
             )
             for target in (issue, follow_up) if target is not None
         )
-        membership_audit = self.membership_audit_report(epic_repository) if needs_membership_audit else None
         pr_number = ledger["pr"]["number"]
         pr: dict[str, Any] = {
             "number": None,
@@ -482,6 +481,13 @@ class GhGitHubAdapter:
             comments = self._comments(repository, pr_number)
             if ledger["terminal_goal"] in {"deploy", "certify"}:
                 deployments = self._deployments(repository, pr.get("merge_sha") or pr.get("head_sha"))
+        membership_audit = None
+        if needs_membership_audit:
+            try:
+                membership_audit = self.membership_audit_report(epic_repository)
+            except task_lifecycle.LifecycleError:
+                if pr.get("state") != "MERGED":
+                    raise
         return {
             "repository": repository,
             "authenticated_login": authenticated_login,
@@ -806,6 +812,7 @@ def _assert_live_memberships(
     registered_epics: list[int] | None,
     epic_repository: str | None,
     membership_report: Mapping[str, Any] | None,
+    allow_dispatch_fallback: bool = False,
 ) -> None:
     """Revalidate all targets using this invocation's registry and live audit."""
     identity = ledger["identity"]
@@ -826,6 +833,7 @@ def _assert_live_memberships(
             epic_repository=epic_repository,
             read_parent=adapter.read_issue_parent,
             membership_report=membership_report,
+            allow_dispatch_fallback=allow_dispatch_fallback and issue_number == identity["github_issue_number"],
         )
         if not membership["valid"]:
             raise task_lifecycle.LifecycleError(
@@ -855,6 +863,9 @@ def perform_mutation(
                 registered_epics=before["github"].get("registered_stream_epics"),
                 epic_repository=before["github"].get("stream_epic_repository"),
                 membership_report=before["github"].get("membership_audit"),
+                allow_dispatch_fallback=(
+                    action in {"sync-acs", "close-issue"} and before["github"]["pr"].get("state") == "MERGED"
+                ),
             )
             if action == "sync-acs" and str(before["github"]["pr"].get("state") or "").upper() == "MERGED":
                 ledger, _ = adapter.merged_run_evidence(ledger, before, now=now)

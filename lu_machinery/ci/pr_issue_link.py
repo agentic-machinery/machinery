@@ -1,4 +1,4 @@
-"""Refuse a pull request that links no issue, unless it carries the ``no-issue`` label (#1742).
+"""Require a pull request to link an issue or qualify for a card or existing exemption.
 
 A PR body links an issue when its Markdown prose holds a tracking keyword (close, closes,
 closed, fix, fixes, fixed, resolve, resolves, resolved, ref, refs, reference, references),
@@ -7,9 +7,9 @@ Code (fenced, indented and inline), HTML comments and other raw HTML never count
 template comment or an example in a code block links nothing. The publisher's pr-create
 guard reads PR bodies with the same parser, so both agree on what a link is.
 
-Exceptions: the ``no-issue`` label, and PRs authored by the verified Dependabot account
-(login, account id and ``Bot`` type all match). Nothing else exempts a PR. The rule and the
-label are documented in agents_extensions/shared/rules/workflow.md, section Merge policy.
+An unlinked Low-tier PR can carry a ``## Card`` section with prose (#2424). The check
+classifies the event's exact base and head. The ``no-issue`` label and verified Dependabot
+authorship are also accepted (#1742). See workflow.md, section Merge policy.
 
 The PR's current body, labels and author come from GitHub at run time, not from the event
 payload: CI does not run on ``edited`` or ``labeled`` events and a re-run reuses the original
@@ -35,6 +35,8 @@ from lu_machinery.review.app_bot_authorship import APP_BOT_ALLOWLIST
 EXCEPTION_LABEL = "no-issue"
 _DEPENDABOT = next(bot for bot in APP_BOT_ALLOWLIST if bot.login == "dependabot[bot]")
 _REPOSITORY = re.compile(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+")
+_SHA = re.compile(r"[0-9a-f]{40}")
+_COMPARE_FILES_LIMIT = 300
 
 ISSUE_LINK_RE = re.compile(
     r"(?<![A-Za-z0-9_])(?P<kw>(?ai:close[sd]?|fix(?:e[sd])?|resolve[sd]?|ref(?:s|erences?)?))(?:[ \t\r\n]*:[ \t\r\n]+|[ \t\r\n]+)"
@@ -129,8 +131,8 @@ class _OpenElements(HTMLParser):
         self.open.append(_REST_HIDDEN)  # A CDATA section: in HTML content a renderer ends it at the first ">".
 
 
-def markdown_prose(text: str) -> str:
-    """Return the Markdown prose of *text*, one line per paragraph line, for issue and PR reference parsing.
+def _prose_blocks(text: str) -> list[tuple[str | None, str]]:
+    """Return visible Markdown text blocks with their top-level heading tags, if any.
 
     Code never counts: fenced blocks (any opening length, longer closing fences), indented blocks
     (spaces or tabs, inside containers too) and inline spans of any backtick length are dropped by a
@@ -146,15 +148,18 @@ def markdown_prose(text: str) -> str:
     blocks are separated by a ``PROSE_GAP`` line, so text around a dropped span never joins into a
     reference the raw body does not contain and an escaped ``\\#`` never reads as ``#``. Emphasis and
     link markup are not gaps: ``Closes **#42**`` still counts. A body nested past the parser's limit is
-    not trusted (the parser would read deeper code as text), so it yields no prose and links nothing.
+    not trusted (the parser would read deeper code as text), so it yields no prose.
     """
     parser = _markdown_parser()
     limit = parser.options["maxNesting"] - 1
-    lines: list[str] = []
+    blocks: list[tuple[str | None, str]] = []
+    heading = None
     elements = _OpenElements()
     for token in parser.parse(text):
         if token.level >= limit:
-            return ""
+            return []
+        if token.type == "heading_open" and token.level == 0:
+            heading = token.tag
         if token.type == "html_block":
             elements.feed_markup(token.content)
         if token.type != "inline":
@@ -163,7 +168,7 @@ def markdown_prose(text: str) -> str:
         in_autolink = False
         for child in token.children or ():
             if child.level >= limit:
-                return ""
+                return []
             if child.markup == "autolink" and child.type in {"link_open", "link_close"}:
                 # The parser percent-decodes autolink text, so it is not the raw body's text.
                 in_autolink = child.type == "link_open"
@@ -181,8 +186,34 @@ def markdown_prose(text: str) -> str:
                 parts.append("\n")
             elif child.type in {"code_inline", "image", "text_special"}:
                 parts.append(PROSE_GAP)
-        lines.append("".join(parts))
-    return f"\n{PROSE_GAP}\n".join(lines)
+        blocks.append((heading, "".join(parts)))
+        heading = None
+    return blocks
+
+
+def markdown_prose(text: str) -> str:
+    """Return visible Markdown prose for issue and PR reference parsing."""
+    return f"\n{PROSE_GAP}\n".join(prose for _, prose in _prose_blocks(text))
+
+
+def has_inline_card(body: str) -> bool:
+    """Recognize a top-level `## Card` section with visible content."""
+    in_card = False
+    for heading, prose in _prose_blocks(body):
+        if heading in {"h1", "h2"}:
+            in_card = heading == "h2" and prose.strip() == "Card"
+        elif in_card and heading is None and prose.strip(f"{PROSE_GAP} \t\r\n"):
+            return True
+    return False
+
+
+def classify_compare_files(files: object, *, repository: str | None) -> str:
+    """Classify a GitHub Compare file list only when it is below the API cap."""
+    from lu_machinery.review.tiers import classify_pr_files
+
+    if not isinstance(files, list) or len(files) >= _COMPARE_FILES_LIMIT:
+        return "high"
+    return classify_pr_files(files, repository=repository)
 
 
 def links_issue(body: str) -> bool:
@@ -204,7 +235,7 @@ def _is_dependabot(user: object) -> bool:
     )
 
 
-def admit(pull: object, number: int) -> tuple[bool, str]:
+def admit(pull: object, number: int, *, card_tier: Callable[[], str] | None = None) -> tuple[bool, str]:
     """Decide one live ``GET repos/{repo}/pulls/{number}`` document: (admitted, reason)."""
     if not isinstance(pull, Mapping) or type(pull.get("number")) is not int or pull["number"] != number:
         raise ValueError("pull request document is missing or names another PR")
@@ -225,10 +256,12 @@ def admit(pull: object, number: int) -> tuple[bool, str]:
         return True, f"the PR carries the {EXCEPTION_LABEL} label"
     if _is_dependabot(pull.get("user")):
         return True, "the PR is authored by the verified Dependabot account"
+    if card_tier is not None and has_inline_card(body) and card_tier() == "low":
+        return True, "the Low-tier PR body has a Card section"
     return False, (
         "the PR body links no issue. Add a tracking line such as 'Closes #N', 'Refs #N', "
         "'Refs owner/repo#N' or 'Refs https://github.com/owner/repo/issues/N' outside code and comments, "
-        f"or apply the {EXCEPTION_LABEL} label when the change has no issue "
+        f"include a nonempty '## Card' for a Low-tier PR, or apply the {EXCEPTION_LABEL} label when applicable "
         "(agents_extensions/shared/rules/workflow.md, Merge policy); then re-run the CI Gate job"
     )
 
@@ -240,22 +273,36 @@ def _github_get() -> GitHubGet | None:
     return _github_get_from_env()
 
 
+def _event_review_tier(get: GitHubGet, repository: str, event_pr: Mapping, pull: object) -> str:
+    """Classify the immutable diff that triggered this check."""
+    base = event_pr["base"]["sha"]
+    head = event_pr["head"]["sha"]
+    if not all(isinstance(sha, str) and _SHA.fullmatch(sha) for sha in (base, head)):
+        raise ValueError("a card requires full base and head commit SHAs")
+    if not isinstance(pull, Mapping) or pull["head"]["sha"] != head or pull["base"]["ref"] != event_pr["base"]["ref"]:
+        raise ValueError("the PR head or base branch changed after this check was triggered")
+    compare = get(f"repos/{repository}/compare/{base}...{head}?per_page=1")
+    if not isinstance(compare, Mapping) or not isinstance(compare.get("files"), list):
+        raise ValueError("the GitHub comparison returned no file list")
+    return classify_compare_files(compare["files"], repository=repository)
+
+
 def main(argv: list[str] | None = None, *, github_get: GitHubGet | None = None) -> int:
     name = module_name(__spec__, __file__)
     parser = argparse.ArgumentParser(
-        description="Fail a pull request whose body links no issue, unless it carries the no-issue label "
-        "or Dependabot authored it.",
+        description="Check that a PR links an issue, has a Low-tier Card section, or has an existing exemption.\n"
+        "Run in pull_request CI to check the live PR body.",
         formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog=(
             "Examples:\n"
             f"  .venv/bin/python -m {name}\n"
             f"  GITHUB_EVENT_NAME=pull_request GITHUB_EVENT_PATH=event.json GITHUB_REPOSITORY=owner/repo \\\n"
             f"    GITHUB_TOKEN=... .venv/bin/python -m {name}\n"
-            "Inputs: GITHUB_EVENT_NAME (pull_request only), GITHUB_EVENT_PATH (PR number), GITHUB_REPOSITORY,\n"
-            "GITHUB_TOKEN; reads the PR's current body, labels and author with one GitHub API GET.\n"
+            "Inputs: GITHUB_EVENT_NAME (pull_request only), GITHUB_EVENT_PATH (PR number and SHAs),\n"
+            "GITHUB_REPOSITORY, GITHUB_TOKEN. Reads the live PR and compares commits for a Card section.\n"
             "Outputs: the decision on stdout, a ::error:: line on refusal; no writes.\n"
-            "Exit codes: 0 admitted; 1 no issue link, or the event or PR could not be read; 2 invalid arguments.\n"
-            "Related: agents_extensions/shared/rules/workflow.md (Merge policy); machinery #1742."
+            "Exit codes: 0 admitted; 1 refused or required data unreadable; 2 invalid arguments.\n"
+            "Related: agents_extensions/shared/rules/workflow.md (Merge policy), machinery #1742 and #2424."
         ),
     )
     parser.parse_args(argv)
@@ -266,13 +313,15 @@ def main(argv: list[str] | None = None, *, github_get: GitHubGet | None = None) 
         if not _REPOSITORY.fullmatch(repository):
             raise ValueError("GITHUB_REPOSITORY is not owner/name")
         payload = json_depth.loads(Path(os.environ["GITHUB_EVENT_PATH"]).read_text(encoding="utf-8"), max_depth=512)
-        number = payload["pull_request"]["number"]
+        event_pr = payload["pull_request"]
+        number = event_pr["number"]
         if type(number) is not int or number < 1:
             raise ValueError("the event names no pull request number")
         get = github_get if github_get is not None else _github_get()
         if get is None:
             raise ValueError("GITHUB_TOKEN is required to read the pull request")
-        admitted, reason = admit(get(f"repos/{repository}/pulls/{number}"), number)
+        pull = get(f"repos/{repository}/pulls/{number}")
+        admitted, reason = admit(pull, number, card_tier=lambda: _event_review_tier(get, repository, event_pr, pull))
     except (KeyError, TypeError, ValueError, OSError, RuntimeError) as exc:
         print(f"::error::issue-link check could not read the pull request: {exc}", file=sys.stderr)
         return 1

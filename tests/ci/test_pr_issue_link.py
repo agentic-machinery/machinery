@@ -1,4 +1,4 @@
-"""The issue-link check admits exactly the PRs #1742 allows.
+"""The issue-link check admits the tracking forms and exemptions in #1742 and #2424.
 
 Defect classes: a PR body with no issue link is admitted (or a valid link form is refused),
 including text that renders as code or raw text counted as a link,
@@ -119,3 +119,41 @@ def test_only_the_no_issue_label_or_verified_dependabot_exempts_an_unlinked_pr(
     assert decided is admitted
     if not admitted:
         assert "no-issue" in reason and "Closes #N" in reason
+
+
+@pytest.mark.parametrize("case", ["low", "high", "truncated", "unreadable", "moved-head", "retargeted"])
+def test_ci_card_requires_a_complete_low_tier_comparison_at_the_event_head(tmp_path, monkeypatch, capsys, case):
+    """Defect class: the check refuses valid Low cards or trusts another head or partial comparison."""
+    base, head = "a" * 40, "b" * 40
+    target = {"number": 9, "base": {"ref": "main", "sha": base}, "head": {"sha": head}}
+    event = tmp_path / "event.json"
+    event.write_text(json.dumps({"pull_request": target}), encoding="utf-8")
+    monkeypatch.setenv("GITHUB_EVENT_NAME", "pull_request")
+    monkeypatch.setenv("GITHUB_EVENT_PATH", str(event))
+    monkeypatch.setenv("GITHUB_REPOSITORY", "owner/repo")
+    pull = {**target, "body": "## Card\n\nCorrect the command example.", "labels": [], "user": HUMAN}
+    if case == "moved-head":
+        pull["head"] = {"sha": "c" * 40}
+    if case == "retargeted":
+        pull["base"] = {"ref": "other", "sha": base}
+    reads = []
+
+    def get(path):
+        reads.append(path)
+        if path == "repos/owner/repo/pulls/9":
+            return pull
+        assert path == f"repos/owner/repo/compare/{base}...{head}?per_page=1"
+        if case == "unreadable":
+            raise RuntimeError("GitHub comparison unavailable")
+        if case == "high":
+            return {"files": [{"filename": ".github/workflows/ci.yml", "status": "modified"}]}
+        count = 300 if case == "truncated" else 1
+        return {"files": [{"filename": f"docs/guide-{idx}.md", "status": "modified"} for idx in range(count)]}
+
+    assert pr_issue_link.main([], github_get=get) == (0 if case == "low" else 1)
+    if case in {"moved-head", "retargeted"}:
+        assert reads == ["repos/owner/repo/pulls/9"]
+    else:
+        assert len(reads) == 2
+    if case == "low":
+        assert "Low-tier PR body has a Card section" in capsys.readouterr().out
