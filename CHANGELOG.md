@@ -9,6 +9,31 @@ this file.
 
 ## [Unreleased]
 
+<a id="v0.1.107"></a>
+## [0.1.107] - 2026-12-10
+
+### Added
+
+- Two Gemini (AGY) accounts with per-account choice, meters and pacing (cap continuation) ([#2389](https://github.com/agentic-machinery/machinery/pull/2389))
+- AGY account b runs workspace-write and has its own Claude/GPT pool ([#2399](https://github.com/agentic-machinery/machinery/pull/2399))
+
+### Changed
+
+- Cut Monitor CPU, memory retention and slow-route latency ([#2386](https://github.com/agentic-machinery/machinery/pull/2386))
+- Advance product-consumer pin to product main 7fbedfc8 ([#2392](https://github.com/agentic-machinery/machinery/pull/2392))
+- Cut dispatch startup 5.1x with stat-validated caches and parallel prep (#2387) ([#2388](https://github.com/agentic-machinery/machinery/pull/2388))
+- Make designated approval a three-member council with Neon ([#2396](https://github.com/agentic-machinery/machinery/pull/2396))
+
+### Fixed
+
+- Honor per-account Claude API-key spend limits ([#2379](https://github.com/agentic-machinery/machinery/pull/2379))
+- Let the write scaler rise on kernel-averaged headroom, not the disk alert band ([#2382](https://github.com/agentic-machinery/machinery/pull/2382))
+- Turn Grok formal review back on now that its setup refusal is fixed ([#2384](https://github.com/agentic-machinery/machinery/pull/2384))
+- Resolve server IDs from the host binding ([#2395](https://github.com/agentic-machinery/machinery/pull/2395))
+- Show stale pool drain plans and export their alert inputs ([#2394](https://github.com/agentic-machinery/machinery/pull/2394))
+- Give AGY account b's pool a reset-credit source ([#2398](https://github.com/agentic-machinery/machinery/pull/2398))
+- Count only PR review dispatches as PR review rounds ([#2401](https://github.com/agentic-machinery/machinery/pull/2401))
+
 <a id="v0.1.106"></a>
 ## [0.1.106] - 2026-12-09
 
@@ -2608,7 +2633,8 @@ First release: the machinery extracted from learn-ukrainian as the installable `
 - Rollover confirms replacement bindings without a self-answered quiz. ([#65](https://github.com/learn-ukrainian/machinery/pull/65))
 - Deploy derives release identity from packaged bytes. ([#145](https://github.com/learn-ukrainian/machinery/pull/145))
 
-[Unreleased]: https://github.com/agentic-machinery/machinery/compare/v0.1.106...HEAD
+[Unreleased]: https://github.com/agentic-machinery/machinery/compare/v0.1.107...HEAD
+[0.1.107]: https://github.com/agentic-machinery/machinery/compare/v0.1.106...v0.1.107
 [0.1.106]: https://github.com/agentic-machinery/machinery/compare/v0.1.105...v0.1.106
 [0.1.105]: https://github.com/agentic-machinery/machinery/compare/v0.1.104...v0.1.105
 [0.1.104]: https://github.com/agentic-machinery/machinery/compare/v0.1.103...v0.1.104
