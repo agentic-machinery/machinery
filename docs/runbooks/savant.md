@@ -42,14 +42,23 @@ launching the provider. If the peer becomes unreachable, inspect the task's plac
 before resubmitting the work. [Dispatch placement issue](https://github.com/agentic-machinery/machinery/issues/2280)
 
 A placed write worker runs on the peer as a write worker runs on main, in a checkout of its
-start head with the product's agent extensions. Ukrainian content is never placed, because the
-peer has no Sources server yet. The worker commits and never pushes: the peer never writes to GitHub. Its
-commits come back as a sealed bundle. Main checks every path any commit touches against the
-owned paths, refuses LFS paths and a remote branch that moved, and pushes the task branch
-through the same privacy scans as any public push. Only then does it update the task's
-worktree. A refusal is `placement_landing_refused:<reason>`, and nothing has left main. The
-task ends `done` with its branch pushed. Review, the PR and merge run on main, in a dispatch
-on that branch (`--branch`).
+start head on its task branch, with the product's agent extensions. Ukrainian content is never
+placed, because the peer has no Sources server yet. The worker runs `full-send` from the peer: it
+pushes its branch, opens its pull request, runs its review loop, enqueues and confirms the merge,
+with the peer's own GitHub login. The launch refuses to start unless the agent git shim, which
+runs the pre-push privacy scan, is the first `git` on the worker's `PATH`. Its Fleet Comms
+messages and its owned-path hook reach main through the
+[peer relay](placement.md#fleet-comms-from-a-peer).
+
+Its commits also come back to main as a sealed bundle. Main checks every path any commit touches
+against the owned paths and refuses LFS paths. When the remote branch holds the bundle's tip, or a
+pull request of the repository has the task branch at that tip as its head (merged, with its branch
+since deleted), the worker published it and main pushes nothing. Otherwise, as a fallback, main
+pushes the task branch through the same privacy scans as any public push, refusing a remote branch
+that moved. Only then does it update the task's worktree. A refusal is
+`placement_landing_refused:<reason>` (`publication_unverifiable` when GitHub cannot say whether
+the worker published), and nothing has left main. Settlement then checks the branch, or the merged
+pull request, as for any write worker.
 
 ## What a write run can touch
 

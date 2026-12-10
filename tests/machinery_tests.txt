@@ -423,6 +423,7 @@ tests/fleet_comms/test_github_pr_metrics.py
 tests/fleet_comms/test_grok_sealed_review_refuse.py
 tests/fleet_comms/test_inbox_pending.py
 tests/fleet_comms/test_kimi_sealed_review_refuse.py
+tests/fleet_comms/test_peer_relay.py
 tests/fleet_comms/test_request_executor_exactly_once.py
 tests/githooks/test_owned_paths_hook.py
 tests/githooks/test_ownership_fail_closed.py

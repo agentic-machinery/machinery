@@ -1030,7 +1030,8 @@ def _attribute_trailer(commit_sha: str | None, trailer: str, *, repository: str,
                     author_task = json_depth.loads(task_file.read_text(encoding="utf-8"), max_depth=_JSON_MAX_DEPTH)
         except (OSError, ValueError) as exc:
             raise RecordError("author task provenance unavailable") from exc
-    if task_file is not None:
+    relayed = task_file is None and (author_task := _placed_author_task(model)) is not None
+    if task_file is not None or relayed:
         # Resolve the recorded model only after validating the task provenance.
         if (
             not isinstance(author_task, dict)
@@ -1047,7 +1048,8 @@ def _attribute_trailer(commit_sha: str | None, trailer: str, *, repository: str,
         else:
             author_model = author_task.get("model")
         family = _author_model_family(harness, str(author_model or ""))
-        source = "task-record-archived" if task_file.parent.name == ARCHIVE_DIR_NAME else "task-record"
+        source = ("task-record-relay" if task_file is None
+                  else "task-record-archived" if task_file.parent.name == ARCHIVE_DIR_NAME else "task-record")
     else:
         # Require a complete model form; routing's catalog-prefix matching can
         # mistake task ids for models when their task records are missing.
@@ -1070,7 +1072,7 @@ def _attribute_trailer(commit_sha: str | None, trailer: str, *, repository: str,
         # Unknown (#9944); every review refuses it (require_resolved_branch_authors,
         # C-2902). Unknown is never a reviewer identity.
         family = UNKNOWN_AUTHOR_FAMILY
-    has_record = source in {"task-record", "task-record-archived"}
+    has_record = source in {"task-record", "task-record-archived", "task-record-relay"}
     task_id = model if has_record or (TASK_ID.fullmatch(model) and not _is_catalog_model_trailer(model)) else None
     record_task_id = author_task.get("task_id") if has_record else None
     # Task-record values are JSON, so each slot may hold any type; the filters below keep strings.
@@ -1099,8 +1101,33 @@ def _attribute_trailer(commit_sha: str | None, trailer: str, *, repository: str,
         normalize_review_task_id(task_id, agent=harness) if task_id is not None else None,
         normalize_review_task_id(record_task_id, agent=harness) if isinstance(record_task_id, str) else None,
         author_models,
-        task_store_id=model if has_record and record_task_id == model else None,
+        task_store_id=model if has_record and source != "task-record-relay" and record_task_id == model else None,
     )
+
+
+_PLACED_SCOPES: dict[tuple[str, str], dict] = {}
+
+
+def _placed_author_task(task_id: str) -> dict | None:
+    """For a write worker placed on a peer, its own task record from main's store, through the relay.
+
+    Only the worker's own task (``LEARN_UKRAINIAN_DISPATCH_TASK_ID``, with ``LU_PLACED_WORKTREE`` set) resolves
+    this way. Any other missing record stays unresolved, so a placed worker continuing a pull request with other
+    tasks' commits fails closed; dispatch such a continuation on main.
+    """
+    from lu_machinery.dispatcher.ownership import PLACED_WORKTREE_ENV, TASK_ID_ENV
+
+    if not os.environ.get(PLACED_WORKTREE_ENV) or os.environ.get(TASK_ID_ENV) != task_id:
+        return None
+    from lu_machinery.fleet_comms import peer_relay
+
+    key = (os.environ.get(peer_relay.RELAY_ENV, ""), task_id)
+    if key not in _PLACED_SCOPES:  # one relay call per process, not one per commit
+        try:
+            _PLACED_SCOPES[key] = peer_relay.task_scope(*key)
+        except ValueError as exc:
+            raise RecordError("author task provenance unavailable") from exc
+    return _PLACED_SCOPES[key]
 
 
 def _attribute_commit_authors(
