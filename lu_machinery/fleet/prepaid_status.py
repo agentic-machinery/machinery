@@ -144,10 +144,11 @@ def _estimate_spend(
     """Fill ``row`` from dispatch records of runs started at or after ``since`` (an aware instant).
 
     The scan skips record files last written before ``since``. ``always_read`` yields records to consider
-    even so (a live run's record can keep its pre-``since`` write time until it settles). They are read first:
-    a run live at that read is counted from it, and one that settled before it was last written at settlement
-    (after ``since`` if it ran past ``since``), so the directory scan that follows reads it. No run can settle
-    unseen between the two reads.
+        even so (a live run's record can keep its pre-``since`` write time until it settles). They are read first,
+    and a live record counts only when the directory scan that follows did not read that file: the scan's
+    version is the newer one. A run live at the first read and settled before the scan reaches it is read by
+    the scan (its settlement write postdates ``since``); one settled after is counted from its live record. No
+    run can settle unseen between the two reads.
     """
     row["starts_on"] = since.astimezone(UTC).date().isoformat()
     if since > now:
@@ -184,12 +185,7 @@ def _estimate_spend(
             if is_today:
                 today += cost
 
-    counted_live: set[str] = set()
-    if always_read is not None:
-        for path, record in always_read():
-            if (metered := run_of(path, record)) is not None:
-                counted_live.add(os.fspath(path))
-                count(metered)
+    live = [] if always_read is None else [(os.fspath(path), run_of(path, record)) for path, record in always_read()]
 
     directory_key = os.fspath(tasks_dir)
     last = _last_runs.get(meter)
@@ -217,7 +213,9 @@ def _estimate_spend(
             read_errors += 1
             continue
         current[key] = (stamp, metered)
-        if key not in counted_live:  # its live version already counted this run
+        count(metered)
+    for key, metered in live:
+        if key not in current:  # a version the scan skipped as written before ``since``, or settled after it passed
             count(metered)
 
     _last_runs[meter] = (directory_key, current)

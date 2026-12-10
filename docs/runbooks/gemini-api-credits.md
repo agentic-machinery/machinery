@@ -36,7 +36,8 @@ requests made with a paid API key. Gemini 4 Neon can draw on it through OpenCode
   `build` agent, and spawn refuses it (`gemini_api_config_refused`) unless that agent's effective
   permissions (`opencode debug agent build`) still deny every subagent after any operator-level
   agent rule, matched with OpenCode's own wildcard rules. Spawn also refuses when `build` is
-  configured as a subagent, because `opencode run` would then fall back to the default agent.
+  configured as a subagent (`opencode run` would then fall back to the default agent) or renamed
+  (the model turn would then resolve another agent by that name).
 - Admission resolves OpenCode's effective config (`opencode debug config`) and refuses the run
   (`opencode_endpoint_config_conflict`) when an operator- or account-level setting changes the
   `google` provider block, such as another API key, base URL or header.

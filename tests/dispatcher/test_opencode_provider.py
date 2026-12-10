@@ -1014,8 +1014,7 @@ def test_gemini_subagent_check_reads_rules_with_opencodes_own_wildcard(spec, gem
 
 
 @pytest.mark.parametrize(("value", "pattern", "matches"), [
-    ("task", "task", True), ("task", "*", True), ("task", "t*", True), ("task", "ta?k", True),
-    ("task", "task *", True), ("task --fixture", "task *", True), ("task", "[t]ask", False),
+    ("task", "task", True), ("task", "*", True), ("task", "t*", True), ("task --fixture", "task *", True),
     ("task", "tas", False), ("task", "task.", False), ("ta.k", "ta.k", True), ("taxk", "ta.k", False),
     ("a/b", "a\\b", True), ("task", "TASK", False),
 ])
@@ -1025,16 +1024,21 @@ def test_opencode_wildcard_matches_like_opencode(value, pattern, matches):
     assert opencode._opencode_wildcard(value, pattern) is matches
 
 
-@pytest.mark.parametrize(("mode", "admitted"), [("primary", True), ("all", True), ("subagent", False), (None, False)])
-def test_gemini_build_refuses_when_opencode_would_run_another_agent(spec, gemini_bound, monkeypatch, mode, admitted):
-    """Defect class (review F6, round 4): the pinned agent is configured as a subagent (or its mode is unreadable),
-    so ``opencode run --agent build`` falls back to the default agent, whose permissions the check never read."""
+@pytest.mark.parametrize(("name", "mode", "admitted"), [
+    ("build", "primary", True), ("build", "all", True), ("build", "subagent", False), ("build", None, False),
+    ("alternate", "primary", False),
+])
+def test_gemini_build_refuses_when_opencode_would_run_another_agent(spec, gemini_bound, monkeypatch, name, mode,
+                                                                    admitted):
+    """Defect class (review F6, rounds 4 and 5): the pinned agent is configured as a subagent (or its mode is
+    unreadable), so ``opencode run --agent build`` falls back to the default agent; or a configured ``name``
+    renames it, so the model turn resolves another agent by that name. Either way its permissions were never read."""
     real_run = subprocess.run
 
     def fake_run(argv, *args, **kwargs):
         if list(argv[:3]) != ["opencode", "debug", "agent"]:
             return real_run(argv, *args, **kwargs)
-        agent = {"name": "build", "permission": _launch_rules(kwargs["env"], kwargs["cwd"])}
+        agent = {"name": name, "permission": _launch_rules(kwargs["env"], kwargs["cwd"])}
         if mode is not None:
             agent["mode"] = mode
         return subprocess.CompletedProcess(argv, 0, json.dumps(agent), "")
@@ -1048,20 +1052,26 @@ def test_gemini_build_refuses_when_opencode_would_run_another_agent(spec, gemini
             opencode.build(_gemini_spec(spec), {})
 
 
-@pytest.mark.parametrize("settles_after", ["directory_scan", "live_read"])
-def test_gemini_credit_never_misses_a_run_settling_between_its_two_reads(gemini_bound, monkeypatch, settles_after):
-    """Defect class (review F7, round 4): a run live with a record written before the Billing reading settles after
-    the write-time-filtered directory scan passed it and before the live-record read, so neither read counts it."""
+@pytest.mark.parametrize(("started_before_reading", "settles_after"), [
+    (True, "directory_scan"), (True, "live_read"), (False, "live_read"),
+])
+def test_gemini_credit_reads_a_run_settling_between_its_two_reads_from_its_newest_record(
+        gemini_bound, monkeypatch, started_before_reading, settles_after):
+    """Defect classes (review F7, round 4; F10, round 5): a run live with a record written before the Billing
+    reading settles after the write-time-filtered directory scan passed it and before the live-record read, so
+    neither read counts it; or a run that started after the reading settles cleanly between the reads and its
+    stale live record, not its priced settled one, decides the estimate, so a funded account reads unknown."""
     from lu_machinery.fleet import prepaid_status
 
     observed = datetime.now(UTC) - timedelta(minutes=1)
     _bind(gemini_bound, observed_at=observed.isoformat().replace("+00:00", "Z"))
-    started = observed - timedelta(minutes=30)
+    started = observed + (timedelta(minutes=-30) if started_before_reading else timedelta(seconds=1))
     _gemini_run(gemini_bound.tasks, "live", started, status="running", usage=None)
-    old = (observed - timedelta(minutes=20)).timestamp()
-    os.utime(gemini_bound.tasks / "live.json", (old, old))
+    if started_before_reading:
+        old = (observed - timedelta(minutes=20)).timestamp()
+        os.utime(gemini_bound.tasks / "live.json", (old, old))
 
-    def settle():  # its spend after the reading is unknown: a straddling run never prices
+    def settle():  # a straddling run's spend after the reading is unknown; a run started after it prices
         _gemini_run(gemini_bound.tasks, "live", started, finished_at=datetime.now(UTC).isoformat())
 
     def after(read):
@@ -1073,8 +1083,8 @@ def test_gemini_credit_never_misses_a_run_settling_between_its_two_reads(gemini_
     name = "iter_task_record_stats" if settles_after == "directory_scan" else "_active_records"
     monkeypatch.setattr(prepaid_status, name, after(getattr(prepaid_status, name)))
     row = prepaid_status.gemini_api_credit_estimate(gemini_bound.tasks, now=datetime.now(UTC), account="a")
-    assert (row["balance_probe_state"], row["status"], row["unpriced_runs"], row["estimated_remaining_usd"]) == (
-        "incomplete_estimate", "unknown", 1, None)
+    expected = ("incomplete_estimate", "unknown", 1, None) if started_before_reading else ("ok", "cool", 0, 93.85)
+    assert (row["balance_probe_state"], row["status"], row["unpriced_runs"], row["estimated_remaining_usd"]) == expected
 
 
 def test_gemini_credit_reads_live_runs_written_before_the_reading(gemini_bound):

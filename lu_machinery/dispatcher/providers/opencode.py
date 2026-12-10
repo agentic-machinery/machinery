@@ -653,7 +653,8 @@ def _agent_rules(env: dict[str, str], cwd: Path) -> object:
     """OpenCode's effective permission rules for the pinned agent under a launch environment, or None.
 
     None also when ``opencode run --agent`` would not run that agent: OpenCode 1.19.6 falls back to the default
-    agent, whose rules were never read, when the named one is missing or configured as a subagent.
+    agent, whose rules were never read, when the named one is missing or configured as a subagent; and a
+    configured ``name`` renames it, so the model turn resolves the agent by that other name.
     """
     try:
         done = subprocess.run(
@@ -666,7 +667,7 @@ def _agent_rules(env: dict[str, str], cwd: Path) -> object:
         agent = json_depth.loads(done.stdout, max_depth=512) if done.returncode == 0 else None
     except ValueError:
         return None
-    if not isinstance(agent, dict) or agent.get("mode") not in ("primary", "all"):
+    if not isinstance(agent, dict) or agent.get("name") != _GEMINI_AGENT or agent.get("mode") not in ("primary", "all"):
         return None
     return agent.get("permission")
 
