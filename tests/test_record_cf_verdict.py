@@ -952,6 +952,12 @@ def test_non_review_heads_on_a_reused_branch_counted_as_review_rounds(monkeypatc
             review_branch=BRANCH, pinned_head=head, worktree_base_sha=head, review_profile="code",
             research_role="review", review_mode="editorial", reply="The examples and source citations are accurate.",
         )
+        # A learner-facing lesson check pinned to the PR branch carries no PR-review flag (#2400).
+        write_task(
+            tasks, task_id=f"lesson-{index}", schema_version=2, mode="read-only",
+            review_branch=BRANCH, pinned_head=head, worktree_base_sha=head,
+            research_role="reviewer", research_task_family="ukrainian-review", reply="Two lesson forms need fixes.",
+        )
 
     args = ["--repository", REPOSITORY, "--pr", "42"]
     status = recorder.budget_check_main(args)
