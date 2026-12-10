@@ -36,12 +36,13 @@ import time
 import uuid
 from collections.abc import Callable, Iterable, Iterator, Mapping
 from contextlib import contextmanager
-from dataclasses import asdict, dataclass, field, fields
+from dataclasses import asdict, dataclass, field, fields, replace
 from pathlib import Path
 from subprocess import TimeoutExpired
 from typing import Any, Protocol
 
 from lu_machinery.common import json_depth
+from lu_machinery.common.repo_root import MachineryConfigError, configured_state_root
 from lu_machinery.dispatcher import write_boundary
 from lu_machinery.dispatcher.store import TERMINAL
 from lu_machinery.orchestration.task_record_store import task_state_lock
@@ -377,11 +378,21 @@ class PlacementConfiguration:
     private_network_subnet_cidr: str = ""
     servers: Mapping[str, ServerEntry] = field(default_factory=dict)
     classes: Mapping[str, ClassReserve] = field(default_factory=dict)
+    settings_file: str | None = None
+    missing_default: str | None = None
 
     @classmethod
     def load(cls, location: str | None = None) -> PlacementConfiguration:
         if location is None:
             location = os.environ.get(SETTINGS_ENV)
+        use_default = location is None
+        if use_default:
+            try:
+                root = configured_state_root()
+            except MachineryConfigError as exc:
+                raise PlacementError("placement_settings_invalid", "cannot resolve the state root") from exc
+            if root is not None:
+                location = str(root / "placement.json")
         if not location:
             return cls(PlacementSettings())
         if not _absolute_path(location):
@@ -396,10 +407,12 @@ class PlacementConfiguration:
                 data = stream.read(_SETTINGS_MAX_BYTES + 1)
             if len(data) > _SETTINGS_MAX_BYTES:
                 raise PlacementError("placement_settings_invalid", "settings exceed the size limit")
-            return cls.parse(json_depth.loads(data, max_depth=8))
+            return replace(cls.parse(json_depth.loads(data, max_depth=8)), settings_file=location)
         except PlacementError:
             raise
         except (OSError, ValueError, TypeError, RecursionError) as exc:
+            if use_default and isinstance(exc, FileNotFoundError):
+                return cls(PlacementSettings(), missing_default=location)
             raise PlacementError("placement_settings_invalid", type(exc).__name__) from None
 
     @classmethod
