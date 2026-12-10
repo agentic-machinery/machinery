@@ -73,7 +73,9 @@ CI Gate checks that `Unreleased` is empty). If `Unreleased` holds stray lines
 when a release is cut, preflight and the post-release PR do not refuse the cut:
 the cut deterministically folds unique lines under the new release heading
 (dropping duplicates of generated PR titles), prints what changed, and clears
-`Unreleased` in the post-release PR.
+`Unreleased` in the post-release PR. If that release is withdrawn (`[YANKED]`),
+the next cut carries any non-generated entries from contiguous `[YANKED]`
+sections above `v<full>` into the replacing release's notes so they ship once.
 
 Each section is generated from the squash titles of the PRs merged in
 `v<full>..v<version>` (`git log --first-parent --format=%s`), oldest first,

@@ -1187,16 +1187,18 @@ def preflight(
     if f"v{expected}" in set(tags):
         return Decision("refuse", f"tag v{expected} already exists", expected)
     try:
-        _, unreleased, _ = _split_unreleased(changelog)
+        _, unreleased, tail = _split_unreleased(changelog)
     except CutError as exc:
         return Decision("refuse", str(exc), expected)
     green, detail = ci_gate_state(runs, head)
     if not green:
         return Decision("refuse", detail, expected)
     reason = f"{detail}; {len(titles)} commit(s) since {baseline}"
-    if unreleased:
-        _, fold = fold_unreleased_notes(release_notes(titles, "owner/repo"), unreleased)
-        reason += f"; {_format_unreleased_fold(fold)}"
+    carried = _yanked_changelog_entries(tail, baseline)
+    if unreleased or carried:
+        _, fold = fold_unreleased_notes(release_notes(titles, "owner/repo"), unreleased, carried=carried)
+        if fold.changed:
+            reason += f"; {_format_unreleased_fold(fold)}"
     return Decision("cut", reason, expected)
 
 
@@ -1248,6 +1250,19 @@ class UnreleasedFold:
         return bool(self.kept or self.dropped)
 
 
+def _split_trailing_link_definitions(text: str) -> tuple[str, str]:
+    """Split trailing blank lines and reference link definitions off a changelog chunk."""
+    lines = text.splitlines(keepends=True)
+    split_at = len(lines)
+    while split_at > 0:
+        candidate = lines[split_at - 1].strip()
+        if not candidate or _LINK_DEFINITION.fullmatch(candidate):
+            split_at -= 1
+        else:
+            break
+    return "".join(lines[:split_at]).strip(), "".join(lines[split_at:]).lstrip("\n")
+
+
 def _split_unreleased(text: str) -> tuple[str, str, str]:
     """Split ``CHANGELOG.md`` into ``(prefix_with_heading, unreleased_body, tail)``."""
     if text.count(_UNRELEASED) != 1:
@@ -1257,17 +1272,34 @@ def _split_unreleased(text: str) -> tuple[str, str, str]:
     match = _RELEASE_START_LINE.search(after)
     if match is not None:
         return prefix, after[:match.start()].strip(), after[match.start():]
-    after_lines = after.splitlines(keepends=True)
-    split_at = len(after_lines)
-    while split_at > 0:
-        candidate = after_lines[split_at - 1].strip()
-        if not candidate or _LINK_DEFINITION.fullmatch(candidate):
-            split_at -= 1
-        else:
-            break
-    unreleased_body = "".join(after_lines[:split_at]).strip()
-    tail = "".join(after_lines[split_at:]).lstrip("\n")
+    unreleased_body, tail = _split_trailing_link_definitions(after)
     return prefix, unreleased_body, tail
+
+
+def _yanked_changelog_entries(tail: str, baseline: str) -> list[tuple[str, str]]:
+    """Extract subsection entries from contiguous ``[YANKED]`` sections above ``baseline``, oldest first.
+
+    A withdrawn pre-release clears ``Unreleased`` into its ``[YANKED]`` section so the post-release PR
+    passes ``check-changelog``. The next cut starts from ``baseline`` (the last full release), so any
+    non-generated stray entries folded into those withdrawn sections must be carried forward until a
+    full release ships them. Preamble text (such as ``Withdrawn: ...``) is excluded.
+    """
+    baseline_version = baseline.removeprefix("v")
+    matches = list(_RELEASE_START_LINE.finditer(tail))
+    per_release: list[list[tuple[str, str]]] = []
+    for index, match in enumerate(matches):
+        if match.group(1) == baseline_version:
+            break
+        heading_end = tail.find("\n", match.end())
+        heading_rest = tail[match.end():len(tail) if heading_end == -1 else heading_end]
+        if not heading_rest.rstrip().endswith("[YANKED]"):
+            break
+        body_start = len(tail) if heading_end == -1 else heading_end + 1
+        body_end = matches[index + 1].start() if index + 1 < len(matches) else len(tail)
+        body, _ = _split_trailing_link_definitions(tail[body_start:body_end])
+        _, sections = _parse_notes_sections(body)
+        per_release.append([(section, entry) for section, lines in sections.items() for entry in lines])
+    return [item for group in reversed(per_release) for item in group]
 
 
 def _note_dedupe_key(line: str) -> str:
@@ -1356,9 +1388,14 @@ def _parse_unreleased_entries(unreleased: str) -> tuple[list[tuple[str, str]], l
     return entries, dropped_structural
 
 
-def fold_unreleased_notes(notes: str, unreleased: str) -> tuple[str, UnreleasedFold]:
-    """Fold stray Unreleased lines into release notes deterministically, dropping duplicates."""
-    if not unreleased.strip():
+def fold_unreleased_notes(
+    notes: str,
+    unreleased: str,
+    *,
+    carried: Sequence[tuple[str, str]] = (),
+) -> tuple[str, UnreleasedFold]:
+    """Fold carried yanked-release entries and stray Unreleased lines into release notes, dropping duplicates."""
+    if not unreleased.strip() and not carried:
         return notes, UnreleasedFold()
     preamble, sections = _parse_notes_sections(notes)
     seen = {
@@ -1366,19 +1403,31 @@ def fold_unreleased_notes(notes: str, unreleased: str) -> tuple[str, UnreleasedF
         for line in (*preamble, *(item for lines in sections.values() for item in lines))
         if (key := _note_dedupe_key(line))
     }
-    entries, dropped_structural = _parse_unreleased_entries(unreleased)
     kept: list[str] = []
-    dropped: list[str] = list(dropped_structural)
-    for section, entry in entries:
+    dropped: list[str] = []
+    for section, entry in carried:
         key = _note_dedupe_key(entry)
         if not key or key in seen:
-            dropped.append(entry)
             continue
         seen.add(key)
         sections.setdefault(section, []).append(entry)
         kept.append(entry)
+    if unreleased.strip():
+        before_unreleased = (len(kept), len(dropped))
+        entries, dropped_structural = _parse_unreleased_entries(unreleased)
+        dropped.extend(dropped_structural)
+        for section, entry in entries:
+            key = _note_dedupe_key(entry)
+            if not key or key in seen:
+                dropped.append(entry)
+                continue
+            seen.add(key)
+            sections.setdefault(section, []).append(entry)
+            kept.append(entry)
+        if (len(kept), len(dropped)) == before_unreleased:
+            dropped.extend(line.strip() for line in unreleased.splitlines() if line.strip())
     if not kept and not dropped:
-        dropped.extend(line.strip() for line in unreleased.splitlines() if line.strip())
+        return notes, UnreleasedFold()
     blocks: list[str] = []
     if preamble:
         blocks.append("\n".join(preamble))
@@ -1440,7 +1489,8 @@ def _record_changelog_with_fold(
     tail_links = [index for index, line in enumerate(tail_lines) if line.startswith("[Unreleased]:")]
     if len(all_links) != 1 or len(tail_links) != 1 or tail_lines[tail_links[0]] not in accepted_links:
         raise CutError("CHANGELOG.md lacks one Unreleased heading and its compare link to the previous tag")
-    merged_notes, fold = fold_unreleased_notes(notes, unreleased_body)
+    carried = _yanked_changelog_entries(tail, since or previous)
+    merged_notes, fold = fold_unreleased_notes(notes, unreleased_body, carried=carried)
     heading = f'<a id="v{version}"></a>\n## [{version}] - {date}' + (" [YANKED]" if yanked else "")
     section = f"{heading}\n\n{merged_notes.rstrip()}\n\n"
     tail_lines[tail_links[0]] = (
@@ -1850,6 +1900,7 @@ class Cut:
     section: str = ""
     notes: str = ""
     unreleased_changelog: str = ""
+    carried_yanked_changelog: tuple[tuple[str, str], ...] = ()
     uv: Path | None = field(default=None, init=False)
     # Fresh clones carry no identity. Commits and the annotated tag pass the registered
     # machinery checkout's user.name and user.email.
@@ -2201,9 +2252,11 @@ class Cut:
         decision = preflight(head=self.head, last_tag=last_tag, last_tag_commit=tag_commit, baseline=baseline,
                              titles=titles, versions=versions, tags=tags, runs=run_rows, changelog=changelog)
         try:
-            _, self.unreleased_changelog, _ = _split_unreleased(changelog)
+            _, self.unreleased_changelog, tail = _split_unreleased(changelog)
+            self.carried_yanked_changelog = tuple(_yanked_changelog_entries(tail, baseline))
         except CutError:
             self.unreleased_changelog = ""
+            self.carried_yanked_changelog = ()
         self.version = decision.version
         proceeds = decision.action == "cut" or (self.dry_run and decision.action == "refuse")
         if proceeds:
@@ -3735,7 +3788,11 @@ def execute(cut: Cut) -> int:
     cut.report_release_milestones(include_adopt=True)
     if cut.dry_run:
         cut.version = built
-    section, fold = fold_unreleased_notes(release_notes(titles, cut.machinery_repo), cut.unreleased_changelog)
+    section, fold = fold_unreleased_notes(
+        release_notes(titles, cut.machinery_repo),
+        cut.unreleased_changelog,
+        carried=cut.carried_yanked_changelog,
+    )
     cut.section = section
     cut.say(f"release notes: {len(titles)} title(s) since v{cut.baseline}")
     if fold.changed:
