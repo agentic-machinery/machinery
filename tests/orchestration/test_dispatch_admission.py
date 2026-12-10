@@ -618,29 +618,34 @@ def test_dry_run_uses_verified_grok_reading_when_cursor_is_unverified(
 
 
 @pytest.mark.parametrize(
-    ("grok_overrides", "cursor_status", "expected_cap", "expected_defer"),
+    ("grok_overrides", "cursor_overrides", "expected_cap", "expected_defer"),
     [
-        ({"health": {}}, "hot", 2, None),
-        ({"health": {"healthy": False}}, "hot", 2, None),
-        ({"eligible": False}, "hot", 2, None),
-        ({"freshness": "stale_last_good"}, "hot", 2, None),
-        ({"remaining_pct": 0}, "hot", 8, adm.MeterDefer.EXHAUSTED),
-        ({}, "cool", 8, adm.MeterDefer.NEAR_CAP),
+        ({"health": {}}, {}, 2, None),
+        ({"health": {"healthy": False}}, {}, 2, None),
+        ({"eligible": False}, {}, 2, None),
+        ({"freshness": "stale_last_good"}, {}, 2, None),
+        ({"remaining_pct": 0}, {}, 8, adm.MeterDefer.EXHAUSTED),
+        ({}, {"status": "cool"}, 8, adm.MeterDefer.NEAR_CAP),
+        ({}, {"runtime": {"rate_limited": 1, "last_rate_limited_at": "2026-01-01T00:00:00Z"}},
+         8, adm.MeterDefer.RATE_LIMITED),
     ],
-    ids=["unknown-health", "unhealthy", "ineligible", "stale", "grok-exhausted", "verified-shared-allowance"],
+    ids=[
+        "unknown-health", "unhealthy", "ineligible", "stale", "grok-exhausted", "verified-shared-allowance",
+        "recent-shared-rate-limit",
+    ],
 )
 def test_grok_meter_fallback_keeps_binding_and_quota_checks(
-    tmp_path, probe, grok_overrides, cursor_status, expected_cap, expected_defer,
+    tmp_path, probe, grok_overrides, cursor_overrides, expected_cap, expected_defer,
 ):
-    """Defect class: the Grok fallback accepts unverified Grok data or bypasses a verified allowance."""
-    now = datetime.now(UTC)
+    """Defect class: fallback trusts unverified Grok data or discards shared quota and rate-limit checks."""
+    now = datetime(2026, 1, 1, 0, 0, 5, tzinfo=UTC)
     budget = {
         "generated_at": now.isoformat(),
         "agents": {
             "grok": {"status": "cool", "freshness": "fresh", "age_s": 5, "remaining_pct": 60,
                      "health": {"healthy": True}, **grok_overrides},
-            "cursor": {"status": cursor_status, "status_source": "cursor_auto", "freshness": "fresh", "age_s": 5,
-                       "remaining_pct": 0.5},
+            "cursor": {"status": "hot", "status_source": "cursor_auto", "freshness": "fresh", "age_s": 5,
+                       "remaining_pct": 0.5, **cursor_overrides},
         },
     }
     decision = adm.evaluate(

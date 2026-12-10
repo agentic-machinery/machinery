@@ -2586,8 +2586,13 @@ def _meter_reading(
     if meter == "grok+cursor" and agent == "grok" and snapshot_age is not None and 0 <= snapshot_age < max_age:
         grok_fallback_max_age = max_age - snapshot_age
     record, routes = _meter_observation(meter, budget, grok_fallback_max_age=grok_fallback_max_age)
+    runtime_routes = routes
+    if meter == "grok+cursor" and len(routes) == 1:
+        # A recent Cursor rate limit still applies to the shared meter when Grok supplies its allowance.
+        cursor = _mapping(_mapping(budget.get("agents")).get("cursor"))
+        runtime_routes = (*routes, cursor)
     runtime_defer = (
-        MeterDefer.RATE_LIMITED if any(_meter_rate_limited(route, meter, now) for route in routes) else None
+        MeterDefer.RATE_LIMITED if any(_meter_rate_limited(route, meter, now) for route in runtime_routes) else None
     )
     if record.get("_malformed"):
         return "unavailable:invalid_budget", runtime_defer
