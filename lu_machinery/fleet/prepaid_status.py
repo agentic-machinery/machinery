@@ -283,12 +283,11 @@ def gemini_api_credit_estimate(
                 and record.get("status") == "spawning" and record.get("usage") is None):
             return None
         metered = _metered_run(path, record, _gemini_api_run_cost(record))
-        started, run, _cost = metered
-        if started is not None and started < since:
+        if metered is not None and metered[0] is not None and metered[0] < since:
             finished = parse_utc_timestamp(record.get("finished_at"))
             if finished is None or finished > since:
                 # Part of this run's spend may postdate the Billing reading: unpriced from the reading on.
-                return since, run, None
+                return since, metered[1], None
         return metered
 
     # Each record's projection depends on the reading instant and, for a launch check, on the launching task,
