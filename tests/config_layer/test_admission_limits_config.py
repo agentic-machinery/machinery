@@ -425,3 +425,39 @@ def test_changing_peak_window_at_runtime_keeps_warm_decay_working(tmp_path: Path
     s_future = adm.summarize_pool_pending((worker,), limits_15, pool_dir, now=t2, tasks_dir=tasks_dir, record_hwm=True)
     assert s_future.decayed_workers == 0
 
+
+def test_importing_config_for_cto_safe_mode_does_not_require_admission_limits_json(tmp_path: Path) -> None:
+    """Defect class: importing lu_machinery.config eagerly reads admission_limits.json and breaks staged publisher imports."""
+    import subprocess
+    import sys
+
+    from tests.opsec_fixtures import copy_publisher_scripts
+
+    pkg_src = Path(config.__file__).resolve().parent
+    staged = tmp_path / "staged" / "lu_machinery"
+    staged.mkdir(parents=True)
+    copy_publisher_scripts(pkg_src, staged)
+    assert not (staged / "config" / "admission_limits.json").exists()
+
+    proc = subprocess.run(
+        [
+            sys.executable,
+            "-I",
+            "-c",
+            (
+                f"import sys; sys.path.insert(0, {str(tmp_path / 'staged')!r}); "
+                "from lu_machinery import config, cto_safe_mode; "
+                "assert config.CTO_SAFE_MODE_FILE == '~/.config/learn-ukrainian/cto-seat/safe-mode.json'; "
+                "assert cto_safe_mode.safe_mode_file().name == 'safe-mode.json'"
+            ),
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=15,
+    )
+    assert proc.returncode == 0, proc.stderr
+    with pytest.raises(AttributeError):
+        _ = config.NON_EXISTENT_ADMISSION_CONSTANT  # type: ignore[attr-defined]
+
+
