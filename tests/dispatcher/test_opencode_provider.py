@@ -918,6 +918,22 @@ def test_gemini_dispatch_records_the_endpoint_never_the_key(gemini_bound, dispat
         assert secret not in text
 
 
+@pytest.mark.parametrize("selected", sorted(opencode.GEMINI_ENDPOINTS))
+def test_gemini_dispatch_is_never_offered_to_a_peer(gemini_bound, funded, dispatch, monkeypatch, selected):
+    """Defect class: a read-only Gemini run (any configured account) is auto-placed on a peer, which has no
+    binding, so the run refuses there instead of running on the selected account's key."""
+    resolve = git.resolve_repo
+    monkeypatch.setattr(git, "resolve_repo", lambda key: (
+        lambda found: (found[0], {**found[1], "role": "public-code"}))(resolve(key)))
+    offered = []
+    plan = cli.host_admission.plan_placement
+    monkeypatch.setattr(cli.host_admission, "plan_placement",
+                        lambda *a, **k: offered.append(k["eligible"]) or plan(*a, **k))
+    dispatch(*GEMINI_FLAGS, "--provider", selected, task_id=f"gem-{selected}")
+    dispatch("--provider", "deepseek", task_id="control")  # the same public read-only run on DeepSeek is offered
+    assert offered == [False, True]
+
+
 def test_opencode_usage_sums_every_step():
     """Defect class: a multi-step run records only its last step's tokens, so the credit meter under-counts."""
     steps = [

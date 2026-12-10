@@ -954,7 +954,7 @@ def _dispatch(args) -> int:
         placeable = (public and (args.mode == "read-only" or writable) and agent in placement.PLACED_AGENTS
                      and not binding and not args.cwd and not is_ukrainian_review(vars(args))
                      and not str(args.data_class or "").startswith("private-")
-                     and not (agent == "opencode" and args.provider == SAVANT_PROVIDER))
+                     and not (agent == "opencode" and args.provider in (SAVANT_PROVIDER, "gemini-a", "gemini-b")))
         placement_config = placement.PlacementConfiguration.load()
         placement_decision, peer_limit = host_admission.plan_placement(
             server, config=placement_config, job_class=f"{agent}:{args.mode}", eligible=placeable, dry_run=args.dry_run,
