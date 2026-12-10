@@ -21,7 +21,7 @@ and live in ``scripts/curriculum/pedagogy_config.py`` (#12680).
 # Live write workers (spawning/running, pid alive) at which a new one is refused.
 DISPATCH_MAX_LIVE_WRITE_WORKERS = 2
 # Orchestrator turn caps (DRIVERS-1122): live orchestrator turns fleet-wide and
-# child tasks dispatched by a single orchestrator turn.
+# live child tasks per orchestrator turn.
 DISPATCH_MAX_LIVE_ORCHESTRATORS = 2
 DISPATCH_MAX_CHILDREN_PER_TURN = 4
 # Subscription meter limits (#1129). The interval is measured between reservations

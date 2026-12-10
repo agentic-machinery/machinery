@@ -3041,7 +3041,7 @@ def count_turn_children(
     parent_task_id: str,
     parent_run_nonce: str | None = None,
 ) -> int:
-    """Count non-refused child runs dispatched by one orchestrator turn; fail closed on any unreadable record."""
+    """Count non-terminal child runs for one orchestrator turn; fail closed on unreadable records."""
     try:
         records = strict_task_inventory_in(tasks_dir, include_archive=True)
     except ValueError as exc:
@@ -3058,12 +3058,15 @@ def count_turn_children(
         rec_run_nonce = record.get("run_nonce")
         if not isinstance(rec_run_nonce, str) or not _is_valid_run_identity(rec_run_nonce):
             raise ValueError(f"malformed run_nonce on {record['task_id']}: cannot verify turn child count")
-        is_pre_launch_refusal, contradiction = classify_never_started_refusal(record)
+        status = record.get("status")
+        if not isinstance(status, str) or status not in (ACTIVE_STATUSES | _KNOWN_TERMINAL_STATUSES):
+            raise ValueError(f"malformed status on {record['task_id']}: cannot verify turn child count")
+        _, contradiction = classify_never_started_refusal(record)
         if contradiction is not None:
             raise ValueError(f"{contradiction}: cannot verify turn child count")
-        if is_pre_launch_refusal:
-            continue
-        seen_runs.add((record["task_id"], rec_run_nonce))
+        # Legacy runs awaiting finalization still have unfinished work.
+        if status in ACTIVE_STATUSES or status == "needs_finalize":
+            seen_runs.add((record["task_id"], rec_run_nonce))
     return len(seen_runs)
 
 
