@@ -2785,12 +2785,6 @@ def _aged_routing_budget(
     codex_api = panel_values.mapping(served.get("codex_api_credit"))
     if codex_api.get("age_s") is not None:
         served["codex_api_credit"] = {**codex_api, "age_s": age_s}
-    gemini_api = panel_values.mapping(served.get("gemini_api_credit"))
-    if gemini_api:
-        served["gemini_api_credit"] = {
-            account: {**row, "age_s": age_s} if isinstance(row, dict) and row.get("age_s") is not None else row
-            for account, row in gemini_api.items()
-        }
     diagnostics = payload.get("diagnostics")
     threshold = ROUTING_BUDGET_MAX_AGE_S
     reported_age = age_s
@@ -2804,6 +2798,11 @@ def _aged_routing_budget(
         diagnostics["data_age_s"] = round(reported_age, 1)
         diagnostics["stale"] = bool(diagnostics.get("stale")) or reported_age > threshold
         served["diagnostics"] = diagnostics
+    gemini_api = panel_values.mapping(served.get("gemini_api_credit"))
+    if gemini_api:
+        served["gemini_api_credit"] = {
+            account: _served_gemini_api_row(row, age_s, stale=age_s > threshold) for account, row in gemini_api.items()
+        }
     pool_age = _age_pool_view(served, age_s)
     if isinstance(diagnostics, dict) and "codexbar_freshness" in diagnostics:
         _age_codexbar_sources(served, diagnostics, elapsed_s=age_s, threshold=threshold)
@@ -2818,6 +2817,26 @@ def _aged_routing_budget(
     return _withdraw_routing_authorization(
         served, withdraw_pools=age_s > threshold or not isinstance(served.get("subscriptions"), dict),
     )
+
+
+def _served_gemini_api_row(row: object, age_s: float, *, stale: bool) -> object:
+    """A stored Gemini API credit row as served now: never credit left once its validity ended or it went stale.
+
+    The estimate was computed when the snapshot was; the UTC day may have passed ``valid_until`` since.
+    """
+    if not isinstance(row, dict) or row.get("age_s") is None:
+        return row
+    served = {**row, "age_s": age_s}
+    valid_until = row.get("valid_until")
+    try:
+        ended = not isinstance(valid_until, str) or datetime.now(UTC).date() > date.fromisoformat(valid_until)
+    except ValueError:
+        ended = True
+    if ended:
+        served.update(balance_probe_state="credit_validity_ended", status="unknown", estimated_remaining_usd=None)
+    elif stale:
+        served.update(freshness="stale", status="unknown", estimated_remaining_usd=None)
+    return served
 
 
 def _age_codexbar_sources(

@@ -2059,9 +2059,9 @@ def test_gemini_api_credit_is_metered_per_account_and_unknown_never_reads_full(m
     key_file.write_text("fixture-gemini-credential\n", encoding="ascii")
     key_file.chmod(0o600)
     binding = tmp_path / "gemini_api_accounts.json"
-    def bind(granted_on, valid_until):
+    def bind(observed_on, valid_until):
         binding.write_text(json.dumps({"schema_version": 1, "accounts": {"a": {
-            "key_file": str(key_file), "budget_usd": 100, "granted_on": granted_on.isoformat(),
+            "key_file": str(key_file), "budget_usd": 100, "observed_at": f"{observed_on.isoformat()}T00:00:00Z",
             "valid_until": valid_until.isoformat()}}}), encoding="utf-8")
 
     bind(today.date(), today.date() + timedelta(days=30))
@@ -2070,7 +2070,8 @@ def test_gemini_api_credit_is_metered_per_account_and_unknown_never_reads_full(m
     _write_gemini_api_run(tasks, "neon-a", today)
     _write_gemini_api_run(tasks, "neon-b", today, provider="gemini-b")
     _write_gemini_api_run(tasks, "deepseek", today, provider="deepseek")
-    _write_gemini_api_run(tasks, "before-grant", today - timedelta(seconds=1))
+    _write_gemini_api_run(tasks, "before-grant", today - timedelta(seconds=2),
+                          finished_at=(today - timedelta(seconds=1)).isoformat())
     _write_gemini_api_run(tasks, "refused", today, status="failed", usage=None, never_started_reason="fixture")
     _write_codex_api_run(tasks, "codex-priced", today)
 
@@ -2106,3 +2107,26 @@ def test_gemini_api_credit_is_metered_per_account_and_unknown_never_reads_full(m
         expired = reading()["gemini_api_credit"]["a"]
         assert (expired["balance_probe_state"], expired["status"]) == ("credit_validity_ended", "unknown")
         assert expired["estimated_remaining_usd"] is None
+
+
+def test_served_gemini_api_row_withdraws_credit_after_validity_or_when_stale():
+    """Defect class (review F4): a snapshot computed before the validity ended, or one past the stale threshold,
+    is served from cache with credit left after the account's grant may have lapsed."""
+    today = datetime.now(UTC).date()
+
+    def row(valid_until):
+        return {"status": "cool", "freshness": "fresh", "age_s": 0.0, "balance_probe_state": "ok",
+                "estimated_remaining_usd": 50.0, "valid_until": valid_until.isoformat()}
+
+    snapshot = {"gemini_api_credit": {"a": row(today - timedelta(days=1)), "b": row(today),
+                                      "c": {"balance_probe_state": "binding_unavailable", "status": "unknown",
+                                            "age_s": None}},
+                "diagnostics": {"data_age_s": 0, "stale_threshold_s": 900}}
+    served = state_router._aged_routing_budget(snapshot, 30, claude_fields={})["gemini_api_credit"]
+    assert (served["a"]["balance_probe_state"], served["a"]["status"], served["a"]["estimated_remaining_usd"]) == (
+        "credit_validity_ended", "unknown", None)
+    assert (served["b"]["status"], served["b"]["estimated_remaining_usd"], served["b"]["age_s"]) == ("cool", 50.0, 30)
+    assert served["c"] == snapshot["gemini_api_credit"]["c"]
+    stale = state_router._aged_routing_budget(snapshot, 1800, claude_fields={})["gemini_api_credit"]["b"]
+    assert (stale["freshness"], stale["status"], stale["estimated_remaining_usd"]) == ("stale", "unknown", None)
+    assert snapshot["gemini_api_credit"]["b"]["estimated_remaining_usd"] == 50.0  # the stored snapshot is unchanged

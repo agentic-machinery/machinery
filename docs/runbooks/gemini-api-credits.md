@@ -24,19 +24,27 @@ requests made with a paid API key. Gemini 4 Neon can draw on it through OpenCode
   name. `xhigh` is refused, because the Google SDK in OpenCode has no such level.
 - Author work only. A review, advisory or driving dispatch is refused (`gemini_api_role_refused`).
   The route is not a review-of-record seat until the CTO says so.
+- `--mode workspace-write` only. A read-only run is refused (`gemini_api_mode_refused`): OpenCode reads
+  the key file itself, and the read-only view hides the host's home directory.
 - The binding and key files exist only on the main host, so dispatch never places a Gemini run on a
-  peer.
+  peer, whether `--provider` names it or the configured default endpoint does.
 - The run's OpenCode config enables only the `google` provider and pins every agent (the summary
   and compaction calls included) to Neon. A checkout that carries OpenCode config is refused.
 - Saved OpenCode logins do not apply to the run, and it passes a fixed session title, so OpenCode
-  makes no automatic title request outside the metered step usage.
+  makes no automatic title request outside the metered step usage. Subagents (OpenCode's `task`
+  tool) are denied, because their usage never reaches the run's step events.
+- Admission resolves OpenCode's effective config (`opencode debug config`) and refuses the run
+  (`opencode_endpoint_config_conflict`) when an operator- or account-level setting changes the
+  `google` provider block, such as another API key, base URL or header.
 
 ## Private binding
 
-Keys stay in the host's private secret files. The dispatcher reads the selected account's key at
-spawn and passes it to OpenCode as the one variable its `google` provider reads. The dispatcher
-drops every other Google or DeepSeek key variable from that run. The key never appears on a command
-line, in a task record or in a refusal.
+Keys stay in the host's private secret files. The dispatcher checks the selected account's key file
+at admission and spawn, and hands OpenCode only a `{file:...}` reference to it in the run's config,
+which OpenCode substitutes when it loads the config. No key is in the run's environment, which
+OpenCode's shell tool and every command it runs inherit; the dispatcher also drops every Google or
+DeepSeek key variable from that run. The key never appears on a command line, in a task record or in
+a refusal. The agent can still read the key file on purpose, as it can any file of the same user.
 
 The private `gemini_api_accounts.json` sits in the user's learn-ukrainian config directory beside
 `codex_accounts.json`, owner-only (mode 600). `LU_GEMINI_API_ACCOUNTS_FILE` overrides its location.
@@ -44,23 +52,28 @@ The private `gemini_api_accounts.json` sits in the user's learn-ukrainian config
 ```json
 {"schema_version": 1, "accounts": {
   "a": {"key_file": "<absolute path to the account a key file>", "budget_usd": 100,
-        "granted_on": "YYYY-MM-DD", "valid_until": "YYYY-MM-DD"},
+        "observed_at": "YYYY-MM-DDTHH:MM:SSZ", "valid_until": "YYYY-MM-DD"},
   "b": {"key_file": "<absolute path to the account b key file>", "budget_usd": 100,
-        "granted_on": "YYYY-MM-DD", "valid_until": "YYYY-MM-DD"}
+        "observed_at": "YYYY-MM-DDTHH:MM:SSZ", "valid_until": "YYYY-MM-DD"}
 }}
 ```
 
-- `key_file`: an owner-only file in the private secret folder holding one raw key.
-- `budget_usd`: the credit left on `granted_on`, as the account's Billing page in Google AI Studio
-  showed it.
-- `granted_on`: the UTC day from which dispatch spend counts against `budget_usd`.
+- `key_file`: an owner-only file in the private secret folder holding one raw key. Its path may not
+  contain a quote, backslash or brace.
+- `budget_usd`: the credit left as the account's Billing page in Google AI Studio showed it at
+  `observed_at`.
+- `observed_at`: the exact UTC instant of that Billing reading, with a `Z` or offset. Dispatch spend
+  counts against `budget_usd` from this instant.
 - `valid_until`: the last day before the earliest grant included in `budget_usd` expires. Each
   monthly grant is valid for 12 months. After this day the row reads unknown and the endpoint
   refuses, because part of the credit may have lapsed.
 
-Each time a month's credit is claimed, or a grant is near expiry, re-baseline the entry: set
-`granted_on` to today, `budget_usd` to the credit left that Billing shows, and `valid_until` to the
-new earliest expiry.
+Each time a month's credit is claimed, or a grant is near expiry, re-baseline the entry: wait until
+no run on that endpoint is live, read Billing, then set `observed_at` to the time of the reading,
+`budget_usd` to the credit left that Billing shows, and `valid_until` to the new earliest expiry.
+A run that started before `observed_at` and settled after it (or has not settled) straddles the
+reading and keeps the estimate unknown. Google applies spend to Billing with some delay, so read it
+some minutes after the last run settled.
 
 An account without an entry, or with an unreadable or loose key file, refuses with
 `opencode_endpoint_no_access`.
@@ -68,11 +81,12 @@ An account without an entry, or with an unreadable or loose key file, refuses wi
 ## Meter
 
 `/api/state/routing-budget` serves `gemini_api_credit.a` and `gemini_api_credit.b`. Each row is an
-estimate: `budget_usd` minus the priced token usage of that endpoint's runs since `granted_on`. Prices
+estimate: `budget_usd` minus the priced token usage of that endpoint's runs started since `observed_at`. Prices
 are Google's standard paid tier for Gemini 4 Neon (USD 3 per million input tokens, 0.15 cached and 15
 output with thinking, price table 2026-12-10). The row reads `unknown` with no remaining credit
 when the account is unbound (`binding_unavailable`), when any of its runs has no usage
-(`incomplete_estimate`), or after `valid_until` (`credit_validity_ended`). It never reads full.
+(`incomplete_estimate`), or after `valid_until` (`credit_validity_ended`, rechecked when a cached
+snapshot is served). A snapshot past the stale threshold serves no remaining credit. It never reads full.
 A run's own just-created record does not count against its spawn check.
 
 Admission and spawn both refuse an endpoint whose estimate is unknown

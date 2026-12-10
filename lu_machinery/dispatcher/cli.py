@@ -951,10 +951,13 @@ def _dispatch(args) -> int:
         # which no peer has, and an orchestrator turn needs main's Monitor and Fleet Comms.
         writable = (args.mode == "workspace-write" and orchestrator is None and agent in placement.PLACED_WRITE_AGENTS
                     and not providers.is_ukrainian_content_task(vars(args)))
+        from lu_machinery.dispatcher.providers.opencode import main_only_endpoint
+
         placeable = (public and (args.mode == "read-only" or writable) and agent in placement.PLACED_AGENTS
                      and not binding and not args.cwd and not is_ukrainian_review(vars(args))
                      and not str(args.data_class or "").startswith("private-")
-                     and not (agent == "opencode" and args.provider in (SAVANT_PROVIDER, "gemini-a", "gemini-b")))
+                     and not (agent == "opencode" and (args.provider == SAVANT_PROVIDER
+                                                       or main_only_endpoint(args.provider))))
         placement_config = placement.PlacementConfiguration.load()
         placement_decision, peer_limit = host_admission.plan_placement(
             server, config=placement_config, job_class=f"{agent}:{args.mode}", eligible=placeable, dry_run=args.dry_run,

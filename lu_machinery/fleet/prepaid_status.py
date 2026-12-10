@@ -129,16 +129,16 @@ def _credit_row(source: str, price_date: str, now: datetime) -> dict[str, Any]:
 
 
 def _estimate_spend(
-    row: dict[str, Any], meter: str, tasks_dir: Path, *, now: datetime, grant: date, budget: Decimal,
+    row: dict[str, Any], meter: str, tasks_dir: Path, *, now: datetime, since: datetime, budget: Decimal,
     alert_fraction: Decimal, run_of: Callable[[Path, Mapping[str, Any] | None], _CodexApiRun],
 ) -> dict[str, Any]:
-    """Fill ``row`` from dispatch records, assigning each run to its UTC start date."""
-    row["starts_on"] = grant.isoformat()
-    if grant > now.date():
+    """Fill ``row`` from dispatch records of runs started at or after ``since`` (an aware instant)."""
+    row["starts_on"] = since.astimezone(UTC).date().isoformat()
+    if since > now:
         row["balance_probe_state"] = "grant_not_started"
         return row
 
-    grant_mtime = datetime.combine(grant, time.min, tzinfo=UTC).timestamp()
+    grant_mtime = since.timestamp()
     total = today = Decimal(0)
     unknown = unknown_today = read_errors = 0
     seen: set[tuple[str, str]] = set()
@@ -180,7 +180,7 @@ def _estimate_spend(
             unknown += 1
             unknown_today += 1
             continue
-        if started.date() < grant:
+        if started < since:
             continue
         if run in seen:
             continue
@@ -237,8 +237,8 @@ def codex_api_credit_estimate(
     if not alert_fraction.is_finite() or not 0 < alert_fraction < 1:
         row["balance_probe_state"] = "invalid_credit_settings"
         return row
-    return _estimate_spend(row, "codex", tasks_dir, now=now, grant=grant, budget=budget,
-                           alert_fraction=alert_fraction, run_of=_codex_api_run)
+    return _estimate_spend(row, "codex", tasks_dir, now=now, since=datetime.combine(grant, time.min, tzinfo=UTC),
+                           budget=budget, alert_fraction=alert_fraction, run_of=_codex_api_run)
 
 
 def gemini_api_credit_estimate(
@@ -248,7 +248,9 @@ def gemini_api_credit_estimate(
     """One Google AI plan account's Gemini API credit left: its claimed credit minus the estimated spend.
 
     The spend is priced from the token usage of its endpoint's dispatch runs (``opencode`` with
-    ``--provider gemini-<account>``) since the binding's ``granted_on`` day. The key alone says nothing:
+    ``--provider gemini-<account>``) started at or after the binding's ``observed_at`` instant; a run that
+    started before it and settled after it (or not yet) straddles the reading and keeps the estimate
+    incomplete. The key alone says nothing:
     once the credit is used up the same key bills the paid balance, so anything unknown reads unknown.
     Past the binding's ``valid_until`` the oldest included grant may have expired: the row reads unknown.
     ``launching_task_id`` leaves out that task's own pre-launch record (``spawning``, no usage yet) for the
@@ -269,6 +271,7 @@ def gemini_api_credit_estimate(
         return row
     row["reference_budget_usd"] = float(binding.budget_usd)
     row["valid_until"] = binding.valid_until.isoformat()
+    since = binding.observed_at
     if now.date() > binding.valid_until:
         row["balance_probe_state"] = "credit_validity_ended"
         return row
@@ -279,11 +282,21 @@ def gemini_api_credit_estimate(
         if (launching_task_id is not None and record.get("task_id") == launching_task_id
                 and record.get("status") == "spawning" and record.get("usage") is None):
             return None
-        return _metered_run(path, record, _gemini_api_run_cost(record))
+        metered = _metered_run(path, record, _gemini_api_run_cost(record))
+        started, run, _cost = metered
+        if started is not None and started < since:
+            finished = parse_utc_timestamp(record.get("finished_at"))
+            if finished is None or finished > since:
+                # Part of this run's spend may postdate the Billing reading: unpriced from the reading on.
+                return since, run, None
+        return metered
 
-    # A launch check sees its own record differently, so it keeps its own projection cache.
-    meter = f"gemini:{account}" if launching_task_id is None else f"gemini:{account}:launch:{launching_task_id}"
-    return _estimate_spend(row, meter, tasks_dir, now=now, grant=binding.granted_on,
+    # Each record's projection depends on the reading instant and, for a launch check, on the launching task,
+    # so both are part of the projection cache key.
+    meter = f"gemini:{account}:{since.isoformat()}"
+    if launching_task_id is not None:
+        meter += f":launch:{launching_task_id}"
+    return _estimate_spend(row, meter, tasks_dir, now=now, since=since,
                            budget=binding.budget_usd, alert_fraction=_GEMINI_API_ALERT_FRACTION, run_of=run_of)
 
 
