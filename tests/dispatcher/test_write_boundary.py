@@ -1699,7 +1699,6 @@ def test_custom_xdg_config_root_outside_home_readable_in_a_native_read_only_work
     home.mkdir()
     monkeypatch.setenv("HOME", str(home))
     monkeypatch.setenv("XDG_CONFIG_HOME", str(xdg))
-    for name in ("machinery", "learn-ukrainian"):
-        (xdg / name).mkdir(parents=True)
+    xdg.mkdir()  # the config directories do not exist yet: a migration may create them while the worker runs
     private = write_boundary._private_state([])
-    assert {Path(os.path.realpath(xdg / name)) for name in ("machinery", "learn-ukrainian")} <= set(private)
+    assert Path(os.path.realpath(xdg)) in private

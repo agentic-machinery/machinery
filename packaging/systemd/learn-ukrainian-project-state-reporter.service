@@ -17,12 +17,13 @@ Environment=PATH=/usr/local/bin:/usr/bin:/bin
 # The old directory is read first, so a value the machinery directory also sets is taken from it.
 EnvironmentFile=-%h/.config/learn-ukrainian/machinery.env
 EnvironmentFile=-%h/.config/machinery/machinery.env
-# "-" also hides a file systemd cannot read, which would leave the other file's values in force. So each
-# settings file is either absent (lstat finds no such file: the rule of lu_machinery/common/user_config.py)
-# or opens as a readable regular file that is valid UTF-8 (systemd drops a whole file that is not);
-# anything else, a lookup error or a dangling link included, stops the start. The interpreter is the configured one, as below; chr(10) joins the program's lines, so the
-# program needs no backslash or nested quote.
-ExecStartPre=/bin/sh -c '"$${LEARN_UKRAINIAN_PYTHON:?is not set}" -I -c "$$0" "$$@" || { echo "machinery.env is present but not a readable regular file" >&2; exit 1; }' "exec(chr(10).join(['import os, stat, sys', 'def bad(p):', ' try: os.lstat(p)', ' except FileNotFoundError: return False', ' except OSError: return True', ' try: fd = os.open(p, os.O_RDONLY | os.O_NONBLOCK | os.O_CLOEXEC)', ' except OSError: return True', ' try:', '  if not stat.S_ISREG(os.fstat(fd).st_mode): return True', '  bytes().join(iter(lambda: os.read(fd, 65536), bytes())).decode()', '  return False', ' except (OSError, ValueError): return True', ' finally: os.close(fd)', 'sys.exit(any(map(bad, sys.argv[1:])))']))" %h/.config/machinery/machinery.env %h/.config/learn-ukrainian/machinery.env
+# "-" also hides a file systemd cannot read or parse, which would leave the other file's values in force.
+# So before the start the configured interpreter (as below) checks the effect: each settings file is absent
+# (lstat finds no such file: the rule of lu_machinery/common/user_config.py) or a readable regular UTF-8
+# file whose plain KEY=VALUE lines, the new file's over the old one's, are all in the environment systemd
+# built. A lookup error, a dangling link, or a setting systemd dropped (a byte order mark, a NUL, a parse
+# error) stops the start. chr() spells the newline and the characters that would need a quote or escape.
+ExecStartPre=/bin/sh -c '"$${LEARN_UKRAINIAN_PYTHON:?is not set}" -I -c "$$0" "$$@" || { echo "machinery.env is present but not a readable regular file whose settings systemd loaded" >&2; exit 1; }' "exec(chr(10).join(['import os, stat, sys', 'def text(p):', ' try: os.lstat(p)', ' except FileNotFoundError: return None', ' fd = os.open(p, os.O_RDONLY | os.O_NONBLOCK | os.O_CLOEXEC)', ' try:', '  if not stat.S_ISREG(os.fstat(fd).st_mode): raise ValueError', '  return bytes().join(iter(lambda: os.read(fd, 65536), bytes())).decode()', ' finally: os.close(fd)', 'def settings(t):', ' for line in t.split(chr(10)):', '  line = line.strip()', '  if line and line[0] not in chr(35) + chr(59):', '   key, sep, value = line.partition(chr(61))', '   if not sep: raise ValueError', '   yield key.strip(), value.strip()', 'try:', ' want = {}', ' for p in reversed(sys.argv[1:]):', '  t = text(p)', '  if t is not None: want.update(settings(t))', ' ok = all(os.environ.get(k) == v for k, v in want.items())', 'except (OSError, ValueError): ok = False', 'sys.exit(not ok)']))" %h/.config/machinery/machinery.env %h/.config/learn-ukrainian/machinery.env
 # The wrapper is the installed package resource; it changes to LU_PRODUCT_ROOT itself. The shell
 # runs the interpreter by its quoted path, so any absolute path works (env would take a path
 # holding "=" for an assignment). "$$" is systemd's literal "$".

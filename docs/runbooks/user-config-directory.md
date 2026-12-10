@@ -36,9 +36,12 @@ a private config root still sees the operator's pauses, role bans and the CTO se
 The reporter unit cannot choose one file, so it reads both: the unit starts if either
 `machinery.env` exists. It loads the old file first and the new one second, so a value set in both
 comes from the new file. Before the start, a check on the configured interpreter applies the resolver's
-rule to both files: each must be absent ("no such file") or open as a readable regular file. A file
-that cannot be looked up (a directory without search permission, for example), a broken link or an
-unreadable file stops the start, rather than being skipped.
+rule to both files and then checks the effect: each file must be absent ("no such file") or a readable
+regular UTF-8 file, and every plain `KEY=VALUE` line in them (the new file's over the old one's) must
+be in the environment systemd built. A file that cannot be looked up (a directory without search
+permission, for example), a broken link, an unreadable file, or a setting systemd dropped (a byte order
+mark, a NUL byte, a quoted or continued value) stops the start, rather than being skipped. Write the
+file as plain `KEY=VALUE` lines.
 
 ## Files
 
