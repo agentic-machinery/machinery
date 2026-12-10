@@ -2193,8 +2193,7 @@ def test_bounded_wait_keepalive_never_resets_stdout_silence(task_store, tmp_path
 
 
 def test_orchestrator_fleet_cap_and_per_turn_child_cap_refuse_excess_dispatches(task_store, tmp_path, monkeypatch):
-    """Item 6 defect class: orchestrator turns bypass the fleet-wide live turn cap (ceiling 2) or dispatch more
-    children than the per-turn child cap (ceiling 4), or miscount when the store has unreadable records."""
+    """Defect classes: admission counts settled children, overbooks live slots, or accepts an unreadable inventory."""
     # Defaults and frozen ceilings: at most 2 live orchestrators, at most 4 children per turn (PR1299-F1).
     defaults = dispatch_admission.load_thresholds({})
     assert (defaults.max_live_orchestrators, defaults.max_children_per_turn) == (2, 4)
@@ -2252,37 +2251,21 @@ def test_orchestrator_fleet_cap_and_per_turn_child_cap_refuse_excess_dispatches(
     ):
         pass
 
-    # Per-turn child cap: 3 non-refused children + 1 refused attempt (never_started_reason) is admitted (3 < 4),
-    # while a 4th non-refused run (including an archived run sharing a task_id with a hot run, PR1304-F3)
-    # blocks the 5th (even read-only / --force-admission) and env cannot raise past 4.
     parent_nonce = "nonce-turn-cap-1"
     linkage = {"parent_task_id": "turn-cap-1", "parent_run_nonce": parent_nonce, "parent_stream": STREAM}
-    for i in range(3):
+    for i, status in enumerate(("done", "failed", "timeout")):
         _write(dict(schema_version=2, task_id=f"c-{i}", agent="claude", mode="workspace-write",
-                    status="done" if i < 2 else "running", run_nonce=f"cn-{i}", **linkage))
-    _write(dict(schema_version=2, task_id="c-refused", agent="claude", mode="workspace-write",
-                status="failed", never_started_reason="admission_capacity", run_nonce="cn-refused", **linkage))
-    host_admission.check_turn_child_cap(linkage)  # 3 < 4 admitted (refused attempt not counted)
-
-    # PR1304-F3: archived run sharing task_id "c-0" with a distinct run_nonce counts as a 4th child run,
-    # whereas an archived copy of the same run_nonce ("cn-0") deduplicates cleanly.
+                    status=status, run_nonce=f"cn-{i}", **linkage))
     arch_dir = task_store / "archive"
     arch_dir.mkdir(exist_ok=True)
-    same_run_copy = arch_dir / "c-0.20261123T000000Z.archived.json"
-    same_run_copy.write_text(json.dumps(dict(
-        schema_version=2, task_id="c-0", agent="claude", mode="workspace-write",
-        status="done", run_nonce="cn-0", **linkage,
-    )), encoding="utf-8")
-    host_admission.check_turn_child_cap(linkage)  # still 3 < 4 (same run_nonce deduplicated)
     distinct_arch_run = arch_dir / "c-0.20261123T000001Z.archived.json"
     distinct_arch_run.write_text(json.dumps(dict(
         schema_version=2, task_id="c-0", agent="claude", mode="workspace-write",
-        status="done", run_nonce="cn-0-prior", **linkage,
+        status="no_deliverable", run_nonce="cn-0-prior", **linkage,
     )), encoding="utf-8")
-    with pytest.raises(host_admission.Refused, match=r"orchestrator_child_cap_reached:.*4/4"):
-        host_admission.check_turn_child_cap(linkage)
-    same_run_copy.unlink()
-    distinct_arch_run.unlink()
+    with host_admission.reserve("c-4", "read-only", ro_decision, agent="claude", disk_guard=lambda: False,
+                                linkage=linkage) as hold:
+        assert hold["status"] == "spawning"
 
     # Unreadable hot record (dangling symlink or FIFO symlink) fails closed at child admission (PR1299-F2).
     dangling = task_store / "dangling-cap.json"
@@ -2298,24 +2281,27 @@ def test_orchestrator_fleet_cap_and_per_turn_child_cap_refuse_excess_dispatches(
         host_admission.check_turn_child_cap(linkage)
     fifo_link.unlink()
 
-    # PR1306-F2: whitespace in parent_run_nonce, run_nonce, or never_started_reason fails closed at child admission,
-    # even when never_started_reason is validly populated on the same record.
+    # A linked child with malformed identity, status or refusal evidence blocks admission.
     for bad_id, bad_fields in (
         ("c-ws-parent", {"parent_run_nonce": "  ", "run_nonce": "cn-ok-1"}),
+        ("c-bad-status", {"status": "bogus", "run_nonce": "cn-ok-status"}),
         ("c-ws-nonce", {"parent_run_nonce": parent_nonce, "run_nonce": "  "}),
         ("c-ws-refusal", {"parent_run_nonce": parent_nonce, "run_nonce": "cn-ok-2", "never_started_reason": "  "}),
         ("c-ref-ws-parent", {"parent_run_nonce": "  ", "run_nonce": "cn-ok-3", "never_started_reason": "admission_capacity"}),
         ("c-ref-ws-nonce", {"parent_run_nonce": parent_nonce, "run_nonce": "  ", "never_started_reason": "admission_capacity"}),
     ):
         bad_path = task_store / f"{bad_id}.json"
-        _write(dict(schema_version=2, task_id=bad_id, agent="claude", mode="workspace-write",
-                    status="running", parent_task_id="turn-cap-1", parent_stream=STREAM, **bad_fields))
+        record = dict(schema_version=2, task_id=bad_id, agent="claude", mode="workspace-write",
+                      status="running", parent_task_id="turn-cap-1", parent_stream=STREAM)
+        _write({**record, **bad_fields})
         with pytest.raises(host_admission.Refused, match=r"orchestrator_child_cap_unknown:"):
             host_admission.check_turn_child_cap(linkage)
         bad_path.unlink()
 
-    _write(dict(schema_version=2, task_id="c-3", agent="claude", mode="workspace-write",
-                status="running", run_nonce="cn-3", **linkage))
+    for i in range(4):
+        _write(dict(schema_version=2, task_id=f"live-{i}", agent="claude",
+                    mode="read-only" if i % 2 else "workspace-write",
+                    status="spawning" if i % 2 else "running", run_nonce=f"live-nonce-{i}", **linkage))
     with pytest.raises(host_admission.Refused, match=r"orchestrator_child_cap_reached:.*4/4"):
         host_admission.check_turn_child_cap(linkage)
     ro_decision = host_admission.evaluate("read-only", sweep=False)
@@ -2338,19 +2324,18 @@ def test_orchestrator_fleet_cap_and_per_turn_child_cap_refuse_excess_dispatches(
         ("active", {"status": "running"}, "orchestrator_child_cap_unknown:"),
         ("invalid_status", {"status": "bogus"}, "orchestrator_child_cap_unknown:"),
         ("terminal_non_refusal", {"status": "done"}, "orchestrator_child_cap_unknown:"),
-        ("launch_fields_present", {"status": "failed", "launch_mode": "scope"}, r"orchestrator_child_cap_reached:.*4/4"),
+        ("launch_fields_present", {"status": "failed", "launch_mode": "scope"}, None),
     ],
 )
 def test_turn_children_count_contradictory_never_started_reason(
     task_store, monkeypatch, case_name, record_overrides, expected_cap_error,
 ):
-    """PR1306-F5 defect class: count_turn_children or _terminal_child_unsettled_state excludes a child
-    with never_started_reason despite a non-refusal/invalid status or launch evidence present."""
+    """Defect class: a contradictory refusal marker lets an invalid child record pass admission or settlement."""
     parent_nonce = f"nonce-f5-{case_name}"
     linkage = {"parent_task_id": "turn-f5", "parent_run_nonce": parent_nonce, "parent_stream": STREAM}
     for i in range(3):
         _write(dict(schema_version=2, task_id=f"c-ok-{i}", agent="claude", mode="workspace-write",
-                    status="done", run_nonce=f"cn-ok-{i}", **linkage))
+                    status="running", run_nonce=f"cn-ok-{i}", **linkage))
     child = dict(
         schema_version=2, task_id="c-contra", agent="claude", mode="workspace-write",
         run_nonce="cn-contra", never_started_reason="admission_capacity", **linkage,
@@ -2358,8 +2343,11 @@ def test_turn_children_count_contradictory_never_started_reason(
     )
     _write(child)
 
-    with pytest.raises(host_admission.Refused, match=expected_cap_error):
+    if expected_cap_error is None:
         host_admission.check_turn_child_cap(linkage)
+    else:
+        with pytest.raises(host_admission.Refused, match=expected_cap_error):
+            host_admission.check_turn_child_cap(linkage)
     assert worker._terminal_child_unsettled_state(child) == "unknown"
 
     if case_name == "invalid_status":
@@ -2387,9 +2375,8 @@ def test_turn_children_count_contradictory_never_started_reason(
                 **linkage, **{field: value},
             )
             _write(other)
-            assert dispatch_admission.count_turn_children(task_store, "turn-f5", parent_nonce) == 4
-            with pytest.raises(host_admission.Refused, match=r"orchestrator_child_cap_reached:.*4/4"):
-                host_admission.check_turn_child_cap(linkage)
+            assert dispatch_admission.count_turn_children(task_store, "turn-f5", parent_nonce) == 3
+            host_admission.check_turn_child_cap(linkage)
         settled_headroom = dict(
             schema_version=2, task_id="c-contra", agent="claude", mode="workspace-write",
             status="rate_limited", run_nonce="cn-contra", never_started_reason="headroom",
@@ -2409,8 +2396,7 @@ def test_turn_children_count_contradictory_never_started_reason(
             assert dispatch_admission.count_turn_children(task_store, "turn-f5", parent_nonce) == 3
             host_admission.check_turn_child_cap(linkage)
             assert worker._terminal_child_unsettled_state(valid_refusal) is None
-        # PR1310-F1: ambiguous LaunchRefused(never_started=False) records launch_mode="scope" so it counts
-        # toward the cap and stays unsettled ("unknown"), whereas LaunchRefused(never_started=True) is excluded.
+        # PR1310-F1: an ambiguous terminal launch failure leaves the turn's settlement unknown.
         from lu_machinery.dispatcher import admission
         from lu_machinery.dispatcher.types import TaskSpec
 
@@ -2430,9 +2416,8 @@ def test_turn_children_count_contradictory_never_started_reason(
             ambig = store.read("c-contra")
             assert ambig["launch_mode"] == "scope"
             assert dispatch_admission.classify_never_started_refusal(ambig) == (False, None)
-            assert dispatch_admission.count_turn_children(task_store, "turn-f5", parent_nonce) == 4
-            with pytest.raises(host_admission.Refused, match=r"orchestrator_child_cap_reached:.*4/4"):
-                host_admission.check_turn_child_cap(linkage)
+            assert dispatch_admission.count_turn_children(task_store, "turn-f5", parent_nonce) == 3
+            host_admission.check_turn_child_cap(linkage)
             assert worker._terminal_child_unsettled_state(ambig) == "unknown"
         # dispatch_isolation_failed without never_started_reason is no longer cleared by _PRE_LAUNCH_TERMINAL_REASONS.
         assert worker._terminal_child_unsettled_state(dict(
@@ -2469,7 +2454,7 @@ def test_unreadable_cgroup_in_fallback_is_never_started(task_store, tmp_path, mo
     linkage = {"parent_task_id": "turn-f2", "parent_run_nonce": parent_nonce, "parent_stream": STREAM}
     for idx in range(3):
         _write(dict(schema_version=2, task_id=f"c-ok-{idx}", agent="claude", mode="workspace-write",
-                    status="done", run_nonce=f"cn-ok-{idx}", **linkage))
+                    status="running", run_nonce=f"cn-ok-{idx}", **linkage))
 
     monkeypatch.setattr(
         dispatch_isolation,
