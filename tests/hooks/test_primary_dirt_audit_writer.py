@@ -31,7 +31,7 @@ def _checkout(path: Path) -> Path:
         ("init", "-q", "-b", "main"),
         ("-c", "user.name=t", "-c", "user.email=t@example.invalid", "commit", "-q", "--allow-empty", "-m", "init"),
     ):
-        subprocess.run(["git", "-C", str(path), *args], check=True, capture_output=True, env=env)
+        subprocess.run(["git", "-C", str(path), *args], check=True, capture_output=True, env=env, timeout=60)
     return path.resolve()
 
 
