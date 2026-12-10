@@ -181,11 +181,13 @@ def run(spec: Any, record: dict, prompt: str, deadlines: tuple[float, int, int])
         if (refusal := _trace_context_refusal(record, spec.options)) is not None:
             raise ValueError(refusal)  # before the claim, like the account below: the attempt id stays unspent
         _bind_codex_account(spec)  # before the claim, so a refused account leaves the attempt id unspent
+        _bind_agy_account(spec)
         store.check_review_attempt(binding, claim=True, owner=record["task_id"])
         plan = prepare_review_attempt(
             binding["review_id"], binding["attempt_id"], manifest, spec.agent,
             receipts_root=store.receipts_root(), review_contract=record.get("review_contract"),
             review_access=access, checkout_root=workspace, claimed=True,
+            agy_account=spec.agy_account if spec.agent == "agy" else None,
         )
         if plan.manifest_sha256 != binding["manifest_sha256"]:
             raise ValueError("attempt_manifest_hash_mismatch: the manifest changed after admission")
@@ -304,6 +306,19 @@ def _bind_codex_account(spec: Any) -> None:
     label = resolve_codex_account_label(spec.codex_account)
     if label != DEFAULT_CODEX_ACCOUNT:
         os.environ["CODEX_HOME"] = codex_account_env(label, os.environ)["CODEX_HOME"]
+
+
+def _bind_agy_account(spec: Any) -> None:
+    """Attribute this supervisor's AGY usage records and runtime headroom to the attempt's AGY account.
+
+    The runtime runs the attempt in this process, which supervises only this task; its runner writes the usage
+    records and reads the rate limits of the account bound here (``usage.bind_agy_account``), never another's.
+    """
+    if spec.agent != "agy":
+        return
+    from lu_machinery.agent_runtime import usage
+
+    usage.bind_agy_account(spec.agy_account)
 
 
 def _route(spec: Any, record: dict) -> dict:

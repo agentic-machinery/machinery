@@ -1253,16 +1253,20 @@ def test_codex_b_without_allowance_never_outranks_same_model_on_funded_account_a
 
 
 @pytest.mark.usefixtures('configured_roots')
-@pytest.mark.parametrize(("case", "bound"), [
-    ("b_more_room", True), ("b_less_room", False), ("b_stale", False), ("b_pool_closed", False),
-    ("a_unknown", True), ("one_account", False), ("claude_model", False),
+@pytest.mark.parametrize(("case", "pinned", "runs_on_b"), [
+    ("b_more_room", True, True), ("b_less_room", False, False), ("b_stale", False, False),
+    ("b_pool_closed", False, False), ("a_unknown", True, True), ("one_account", False, False),
+    ("claude_model", False, False), ("b_exhausted_a_unknown", True, False), ("b_unusable_here", True, False),
 ])
-def test_agy_review_seat_runs_on_account_b_only_when_b_has_more_room(case, bound):
+def test_agy_review_seat_runs_on_account_b_only_when_b_has_more_room(monkeypatch, case, pinned, runs_on_b):
     """Defect classes: an AGY review seat stays on account a while account b's fresh reading has more room (b's
-    quota never carries reviews), moves to b on a stale, closed, absent or smaller b reading, or is judged on
-    account a's meter while its invocation runs on b (cross-account attribution, #2451)."""
+    quota never carries reviews); it moves to b on a stale, closed, absent or smaller b reading; a b-bound seat is
+    judged on account a's meter (cross-account attribution, #2451); or the resolver returns a b pin that b's own
+    capacity gate or this host's dispatch admission then refuses, instead of judging the seat on account a."""
+    from lu_machinery.review import reviewer_resolver
     from lu_machinery.review.reviewer_scheduler import _route_record, bind_agy_review_account
 
+    monkeypatch.setattr(reviewer_resolver, "_agy_account_usable", lambda _candidate: case != "b_unusable_here")
     a_row = {"status": "cool", "remaining_pct": 10.0, **_FRESH_PROBE}
     b_row = {"status": "cool", "remaining_pct": 90.0, "agy_account": "b", **_FRESH_PROBE}
     pools: dict = {}
@@ -1273,25 +1277,32 @@ def test_agy_review_seat_runs_on_account_b_only_when_b_has_more_room(case, bound
         b_row["freshness"] = "stale"
     elif case == "b_pool_closed":
         pools = {"agy:gemini:b": {"conserve": True}}
-    elif case == "a_unknown":
+    elif case in {"a_unknown", "b_exhausted_a_unknown"}:
         a_row = {"status": "cool"}
+        if case == "b_exhausted_a_unknown":
+            b_row["remaining_pct"] = 0.0
     elif case == "claude_model":
         name = "claude-opus-5-5-agy"
     snapshot = {"diagnostics": {"stale": False}, "agents": {"gemini": a_row}, "pools": pools,
                 "agy_accounts": {} if case == "one_account" else {"agy:gemini:b": b_row, "agy:claude_gpt:b": b_row}}
     candidate = REVIEW_CANDIDATES[name]
     chosen = bind_agy_review_account(candidate, snapshot)
-    assert ("--agy-account b" in chosen.invocation) is bound
-    assert chosen.invocation.count("--agy-account") == int(bound)
+    assert ("--agy-account b" in chosen.invocation) is pinned
+    assert chosen.invocation.count("--agy-account") == int(pinned)
     assert bind_agy_review_account(chosen, snapshot) == chosen  # a named account is never re-chosen
-    if bound:
+    if pinned:
         assert _route_record(chosen, snapshot, prefer_route=True) == b_row
-        result = evaluate_candidate(candidate, ResolverInputs(
-            author_model="codex", review_profile="ukrainian", claude_account=HOST_ACCOUNT, routing_snapshot=snapshot))
-        assert result.invocation == chosen.invocation
-        assert result.capacity is not None and result.capacity.remaining_pct == 90.0
     else:
         assert chosen == candidate
+    inputs = ResolverInputs(
+        author_model="codex", review_profile="ukrainian", claude_account=HOST_ACCOUNT, routing_snapshot=snapshot)
+    result = evaluate_candidate(candidate, inputs)
+    on_a = evaluate_candidate(candidate, replace(inputs, routing_snapshot={**snapshot, "agy_accounts": {}}))
+    if runs_on_b:
+        assert result.invocation == chosen.invocation and result.status != "excluded"
+        assert result.capacity is not None and result.capacity.remaining_pct == 90.0
+    else:  # judged on account a exactly as a single-account fleet judges it
+        assert result == on_a and "--agy-account" not in result.invocation
 
 
 @pytest.mark.usefixtures('configured_roots')

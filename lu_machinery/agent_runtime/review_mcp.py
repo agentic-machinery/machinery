@@ -710,7 +710,7 @@ def _real_agy_token() -> Path:
 
 
 def _populate_agy_review_home(
-    home_fd: int, real_token: Path, config_bytes: bytes, checkout_root: Path | str | None = None
+    home_fd: int, real_token: Path | None, config_bytes: bytes, checkout_root: Path | str | None = None
 ) -> None:
     """Fill a freshly created scoped AGY home (open as ``home_fd``): the sources-only MCP config and a linked token.
 
@@ -740,7 +740,8 @@ def _populate_agy_review_home(
         # token) must land in the real token file. A refreshed copy would leave the real
         # token stale or invalidated and break every other AGY lane. "Nothing written to the
         # real ~/.gemini" means configuration; agy_oauth_link_problem() guards the link itself.
-        os.symlink(real_token, _AGY_TOKEN_NAME, dir_fd=app_data_fd)
+        if real_token is not None:  # None: another account's attempt, whose boundary copies that account's login
+            os.symlink(real_token, _AGY_TOKEN_NAME, dir_fd=app_data_fd)
     finally:
         for fd in (app_data_fd, config_fd, gemini_fd):
             if fd is not None:
@@ -901,6 +902,7 @@ def prepare_review_attempt(
     review_access: str = "isolated",
     checkout_root: Path | str | None = None,
     claimed: bool = False,
+    agy_account: str | None = None,
 ) -> ReviewMcpPlan:
     """Prepare the per-attempt stdio sources MCP config, empty ledger, and sidecar.
 
@@ -919,6 +921,9 @@ def prepare_review_attempt(
         claimed: The caller has already claimed the attempt by creating its empty ledger exclusively (dispatch
             v2, #12114). That ledger must exist, empty and ours; everything else is created as usual, and a
             rollback never removes the claimed ledger, so a failed preparation still spends the attempt.
+        agy_account: An AGY attempt's account label (``None`` or ``a``: the user's own login). The scoped AGY
+            home links account a's login; another account's scoped home holds no login at all, since only the
+            pre-launch ``agy mcp list`` gate uses it and the attempt boundary copies that account's own login.
 
     Returns:
         ReviewMcpPlan containing the written config path and adapter options.
@@ -969,7 +974,10 @@ def prepare_review_attempt(
     config_path = review_dir / config_name
     codex_home = codex_review_home_path(config_path) if canonical_harness == "codex" else None
     agy_home = agy_review_home_path(config_path) if canonical_harness == "agy" else None
-    real_agy_token = _real_agy_token() if agy_home is not None else None
+    from lu_machinery.agent_runtime.agy_accounts import DEFAULT_AGY_ACCOUNT, resolve_agy_account_label
+
+    agy_default = resolve_agy_account_label(agy_account) == DEFAULT_AGY_ACCOUNT
+    real_agy_token = _real_agy_token() if agy_home is not None and agy_default else None
     if real_agy_token is not None and not real_agy_token.exists():
         raise ValueError(
             f"AGY OAuth token not found for the scoped review home: no {_AGY_TOKEN_NAME} in the "
@@ -1063,7 +1071,7 @@ def prepare_review_attempt(
             finally:
                 os.close(home_fd)
 
-        if agy_home is not None and real_agy_token is not None:
+        if agy_home is not None:
             # Exclusive mkdir: refuses a pre-existing (or pre-planted) home.
             os.mkdir(agy_home.name, 0o700, dir_fd=review_fd)
             created.append(agy_home.name)
@@ -1542,10 +1550,16 @@ def verify_agy_review_launch(
 ) -> None:
     """Run the effective-config gate under the exact environment the AGY launch will get."""
     from lu_machinery.agent_runtime.adapters.agy import AgyAdapter
+    from lu_machinery.agent_runtime.agy_accounts import DEFAULT_AGY_ACCOUNT, resolve_agy_account_label
     from lu_machinery.agent_runtime.env_sanitize import build_agent_env
 
     agy_home = agy_review_home_path(config_path)
-    link_state = _agy_oauth_link_state(agy_review_app_data_dir(agy_home) / _AGY_TOKEN_NAME, _real_agy_token())
+    link = agy_review_app_data_dir(agy_home) / _AGY_TOKEN_NAME
+    if resolve_agy_account_label(tool_config.get("agy_account")) != DEFAULT_AGY_ACCOUNT:
+        # Another account's scoped home holds no login: this gate's ``agy mcp list`` needs none.
+        link_state = "is present" if link.exists() or link.is_symlink() else None
+    else:
+        link_state = _agy_oauth_link_state(link, _real_agy_token())
     if link_state is not None:
         raise AgyReviewMcpGateError(
             f"agy review attempt refused: OAuth link not intact: the scoped {_AGY_TOKEN_NAME} {link_state} (#8617)"

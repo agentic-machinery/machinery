@@ -454,6 +454,35 @@ def test_per_account_pool_keys_meters_and_headroom(account_b, tmp_path, monkeypa
         usage_mod._reset_rate_limit_cache_for_tests()
 
 
+def test_bound_b_attempt_runner_records_and_limits_stay_on_b(account_b, tmp_path, monkeypatch):
+    """Defect class: a bound review attempt on b writes its usage as account a's, so b's rate limits stop a (or a's
+    stop b) and a's runtime lane counts b's outcomes (cross-account attribution, #2451)."""
+    from lu_machinery.dispatcher import review_attempt
+
+    usage_mod._reset_rate_limit_cache_for_tests()
+    monkeypatch.delenv("LU_BYPASS_RATE_LIMIT", raising=False)
+    monkeypatch.setattr(usage_mod, "_usage_dir", lambda: tmp_path)
+    try:
+        assert usage_mod.current_agy_account() == "a"
+        review_attempt._bind_agy_account(_spec(tmp_path, agy_account="b"))  # the attempt supervisor, as run() does
+        assert usage_mod.current_agy_account() == "b"
+        for age in (30, 20):
+            usage_mod.write_record({
+                "ts": datetime.fromtimestamp(time.time() - age, tz=UTC).isoformat(), "agent": "agy",
+                "entrypoint": "dispatch", "model": GEMINI, "outcome": "rate_limited"})
+        rows = [json.loads(line) for path in tmp_path.glob("usage_agy-*.jsonl") for line in path.read_text().splitlines()]
+        assert [row.get("agy_account") for row in rows] == ["b", "b"]
+        assert usage_mod.has_headroom("agy", GEMINI)[0] is False  # the bound runner's own pre-call check
+        assert usage_mod.has_headroom("agy", GEMINI, agy_account="b")[0] is False
+        assert usage_mod.has_headroom("agy", GEMINI, agy_account="a")[0] is True
+        assert usage_mod.summarize_lane_runtime("agy", usage_dir=tmp_path)["rate_limited"] == 0
+        usage_mod._reset_rate_limit_cache_for_tests()  # a fresh process reads the files only
+        assert usage_mod.has_headroom("agy", GEMINI, agy_account="a")[0] is True
+        assert usage_mod.has_headroom("agy", GEMINI, agy_account="b")[0] is False
+    finally:
+        usage_mod._reset_rate_limit_cache_for_tests()
+
+
 def test_account_b_meter_probe_routing_row_and_pace_pool(account_b, monkeypatch):
     """AC-02: account b's /usage runs on its own home, feeds only its own row, and is its own paced pool."""
     seen = {}
