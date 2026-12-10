@@ -450,9 +450,9 @@ def _public_counters(scope_dir: Path) -> dict[str, Any] | None:
     path = scope_dir / emit.COUNTERS_FILE
     try:
         fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
-    except FileNotFoundError:
-        return {"dropped": dict.fromkeys(emit.DROP_REASONS, 0), "emit_errors": 0}
     except OSError:
+        # A missing file is unknown too: the first write creates it, and a drop the reserve refused before then
+        # could not be counted (``emit._bump``), so no file is no evidence of no loss.
         return None
     try:
         info = os.fstat(fd)

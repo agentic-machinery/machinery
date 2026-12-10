@@ -55,9 +55,12 @@ from lu_machinery.orchestration.dispatch_admission import (
 from lu_machinery.orchestration.task_record_store import iter_task_record_stats
 from lu_machinery.session_streams.model import parse_timestamp
 from lu_machinery.session_streams.store import TURN_HOLDER_HARNESS
-from lu_machinery.telemetry.emit import run_host_id
+from lu_machinery.telemetry.emit import UNKNOWN_HOST_ID, run_host_id
 
 WORKERS_SCHEMA = "monitor-fleet-workers.v1"
+PLACEMENT_SETTINGS_UNREADABLE = "placement_settings_unreadable"
+PLACEMENT_SERVER_NOT_OPAQUE = "placement_server_not_opaque"
+PLACEMENT_ATTENTION = frozenset({PLACEMENT_SETTINGS_UNREADABLE, PLACEMENT_SERVER_NOT_OPAQUE})
 UNATTRIBUTED_HOST_ID = "unattributed"
 
 # Self-host collection re-reads every delegate task JSON. On the API host that
@@ -768,13 +771,13 @@ def reconcile_worker_counts(payload: dict[str, Any]) -> None:
     )
 
 
-def _placement_hosts() -> tuple[str, ...] | None:
-    """The configured placement servers, or None when their settings cannot be read (never an empty guess)."""
+def _placement_servers() -> tuple[str, ...] | None:
+    """The configured placement server names, or None when their settings cannot be read (never an empty guess)."""
     try:
         config = placement.PlacementConfiguration.load()
     except placement.PlacementError:
         return None
-    return tuple(sorted(name for name in config.servers if opaque_host_id(name)))
+    return tuple(sorted(config.servers))
 
 
 def _build_workers_payload(
@@ -797,19 +800,36 @@ def _build_workers_payload(
     observer_hosts: tuple[str, ...] = (CLOUD_OBSERVER_HOST_ID,)
     if any(item.host_id == MAC_OPERATOR_HOST_ID for item in presence):
         observer_hosts += (MAC_OPERATOR_HOST_ID,)
-    configured = _placement_hosts()
-    placement_hosts = tuple(item for item in configured or () if item not in local_hosts)
-    known_hosts = list(dict.fromkeys((*DEFAULT_HOST_IDS, *sorted(reverse.keys() | local_hosts), *placement_hosts,
-                                      *observer_hosts)))
-    selected = known_hosts if host_id is None else [host_id] if host_id in known_hosts else []
-    hosts: list[dict[str, Any]] = []
     attention: list[str] = []
-    tally = SkipTally()
     task_scan_failed = False
 
     def mark_task_scan_failed(_path: Path, _error: OSError) -> None:
         nonlocal task_scan_failed
         task_scan_failed = True
+
+    dispatch_tally = SkipTally()
+    delegates = []
+    if local_hosts:
+        # This host's dispatch store also supervises the runs it placed on placement servers.
+        delegates = collect_delegate_workers(
+            tasks_dir or delegate_router._tasks_dir(), now=clock, tally=dispatch_tally, on_error=mark_task_scan_failed,
+        )
+    placed = [worker for worker in delegates if worker.host_id is not None]
+    delegates = [worker for worker in delegates if worker.host_id is None]
+    # Placement servers: the configured ones (by their opaque names) and any a live placed run recorded, so a run
+    # placed through a dispatch-time settings override is still listed under its server.
+    configured = _placement_servers()
+    if configured is None:
+        attention.append(PLACEMENT_SETTINGS_UNREADABLE)
+    elif not all(opaque_host_id(name) for name in configured):
+        attention.append(PLACEMENT_SERVER_NOT_OPAQUE)  # its runs read as unknown: never publish a non-opaque name
+    placement_hosts = {name for name in configured or () if opaque_host_id(name)}
+    placement_hosts |= {worker.host_id for worker in placed if worker.host_id != UNKNOWN_HOST_ID}
+    known_hosts = list(dict.fromkeys((*DEFAULT_HOST_IDS, *sorted(reverse.keys() | local_hosts),
+                                      *sorted(placement_hosts), *observer_hosts)))
+    selected = known_hosts if host_id is None else [host_id] if host_id in known_hosts else []
+    hosts: list[dict[str, Any]] = []
+    tally = SkipTally()
 
     all_unattributed: list[CollectedWorker] = []
     driver_attributed, driver_unattributed = collect_driver_workers(
@@ -818,16 +838,6 @@ def _build_workers_payload(
         tally=tally,
     )
     driver_skipped = tally.count
-    dispatch_tally = SkipTally()
-    delegates = []
-    if ((local_hosts | set(placement_hosts)).intersection(selected)
-            or (local_hosts and host_id == UNATTRIBUTED_HOST_ID)):
-        delegates = collect_delegate_workers(
-            tasks_dir or delegate_router._tasks_dir(), now=clock, tally=dispatch_tally, on_error=mark_task_scan_failed,
-        )
-    # This host's dispatch store also supervises runs placed on a placement server: each is listed under its server.
-    placed = [worker for worker in delegates if worker.host_id is not None]
-    delegates = [worker for worker in delegates if worker.host_id is None]
     if len(local_hosts) == 1:
         local_turns = {
             (worker.task_id, worker.dispatch_nonce, worker.row.agent)
@@ -892,9 +902,8 @@ def _build_workers_payload(
                     filtered_driver_readable[opaque] = read_session_streams(
                         host_id=opaque, mapping=mapping, selected=single_host, db_path=session_db, now=clock,
                     ).readable
-        elif opaque in placement_hosts:
-            # Main supervises placed runs from its own dispatch store, so their live state is read here.
-            host_workers.extend(worker for worker in placed if worker.host_id == opaque)
+        elif opaque in placement_hosts and opaque not in reverse:
+            # A placement server with no report of its own: this host's dispatch store is its only source.
             workers_status = "unreported" if task_scan_failed else "reported"
             if task_scan_failed:
                 reason = "dispatch store unreadable"
@@ -909,6 +918,11 @@ def _build_workers_payload(
                 opaque, now_mono=stamp, tally=tally, report_store=report_store,
             )
             host_workers.extend(reported)
+        if opaque in placement_hosts:
+            # Placed runs are added to whatever else the server reports (a local or reporting host keeps its rows).
+            host_workers.extend(worker for worker in placed if worker.host_id == opaque)
+            if task_scan_failed and workers_status == "reported":
+                workers_status, reason = "unreported", reason or "dispatch store unreadable"
 
         if workers_status == "unreported":
             attention.append(f"unreported:{opaque}")
@@ -943,9 +957,6 @@ def _build_workers_payload(
             }
         )
 
-    if configured is None and host_id is None:
-        attention.append("placement_settings_unreadable")
-
     payload: dict[str, Any] = {
         "schema": WORKERS_SCHEMA,
         "observed_at": clock.isoformat().replace("+00:00", "Z"),
@@ -971,7 +982,9 @@ def _build_workers_payload(
                 burn.pop("driver", None)
                 if not filtered_driver_readable[selected_id]:
                     burn["driver"] = dict(unknown_driver)
-            filtered["attention"] = [item for item in attention if item == f"unreported:{selected_id}"]
+            # A placement inventory problem concerns every projection, including an unknown host's empty one.
+            filtered["attention"] = [item for item in attention
+                                     if item == f"unreported:{selected_id}" or item in PLACEMENT_ATTENTION]
             filtered["counts"]["attention"] = len(filtered["attention"])
             filtered["counts"]["skipped"] = driver_skipped + host_skipped.get(selected_id, 0)
             reconcile_worker_counts(filtered)

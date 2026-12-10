@@ -354,6 +354,23 @@ def test_reserve_saturation_drops_and_counts(batch_state: Path, monkeypatch: pyt
     assert _counters(batch_state, "public")["dropped"]["reserve"] == 1
 
 
+def test_uncountable_first_reserve_drop_never_reads_as_a_complete_log(
+    batch_state: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Defect class: the first append to a scope is refused for the reserve, the reserve also refuses creating its
+    counters, and the query then reads the scope as zero loss and its window as complete."""
+    from lu_machinery.telemetry import query
+
+    monkeypatch.setattr(emit_mod, "disk_space", lambda _p: emit_mod.DiskSpace(available=1 * MIB, total=100 * MIB))
+    event = emit_mod.settlement_event(_record(), repos=REPOS)
+    assert emit_mod.append_event(batch_state, event, limits=_limits()) == "reserve"
+    assert not (emit_mod.events_root(batch_state) / "public" / emit_mod.COUNTERS_FILE).exists()
+
+    denominators = query.errors(query.open_read(batch_state, query.PUBLIC_CALLER, repos=REPOS), hours=1)[
+        "denominators"]
+    assert (denominators["log_loss"], denominators["log_complete"]) == ({"public": None}, False)
+
+
 def test_private_append_near_reserve_never_turns_public_append_into_drop(
         batch_state: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """Defect class: a private append spends shared free space so the same public append registers a drop."""

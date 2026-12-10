@@ -13,6 +13,7 @@ from pathlib import Path
 from fastapi import FastAPI, HTTPException
 from fastapi.testclient import TestClient
 
+from lu_machinery.api import fleet_workers_collect as workers_collect
 from lu_machinery.api import fleet_workers_router
 from lu_machinery.api.fleet_workers_collect import UNATTRIBUTED_HOST_ID, workers_payload
 from lu_machinery.api.monitor_context import fixture_context
@@ -190,6 +191,52 @@ def test_workers_view_lists_every_configured_placement_server(tmp_path: Path, mo
 
     settings.write_text("{", encoding="utf-8")
     assert "placement_settings_unreadable" in workers_payload(**stores)["attention"]
+
+
+def test_placed_runs_join_every_host_kind_and_inventory_problems_reach_every_projection(
+    tmp_path: Path, monkeypatch,
+) -> None:
+    """Defect class: a placed run vanishes or is published under a non-opaque name, a reporting host's own rows are
+    replaced by its placed runs, a run placed through a dispatch-time settings override has no host, or a host
+    filter hides that the placement inventory is unreadable."""
+    ctx = fixture_context(tmp_path)
+    tasks = ctx.roots.batch_state_dir / "tasks"
+    tasks.mkdir(parents=True)
+    started = datetime.now(UTC).isoformat()
+    for task_id, server in (("on-reporter", "host-worker"), ("on-self", "host-teacher"),
+                            ("on-override", "host-epsilon"), ("on-dotted", "peer.example")):
+        (tasks / f"{task_id}.json").write_text(json.dumps({
+            "task_id": task_id, "schema_version": 2, "agent": "codex", "status": "running", "pid": os.getpid(),
+            "started_at": started, "run_nonce": f"{task_id}-nonce", "placement": {"server": server},
+        }), encoding="utf-8")
+    settings = tmp_path / "placement.json"
+    _placement_settings(settings, ("host-worker", "host-teacher", "peer.example"))
+    monkeypatch.setenv(placement.SETTINGS_ENV, str(settings))
+    monkeypatch.setenv("MONITOR_OCCUPANCY_HOST_IDS", "fixture-a=host-teacher,fixture-b=host-worker")
+    monkeypatch.setenv("LU_MONITOR_HOST_ID", "host-teacher")
+    upsert_report({
+        "host_id": "host-worker", "collected_at": started.replace("+00:00", "Z"),
+        "workers": [{"kind": "job", "agent": "codex", "id": "remote-job", "state": "live", "age_s": 2}],
+    }, store=ctx.stores.report_store)
+    stores = {"tasks_dir": tasks, "session_db": ctx.roots.session_streams_db_path, "markers_root": tmp_path / "m",
+              "report_store": ctx.stores.report_store}
+
+    payload = workers_payload(**stores)
+    rows = {host["host_id"]: sorted(row["id"] for row in host["workers"]) for host in payload["hosts"]}
+    assert rows["host-worker"] == ["on-reporter", "remote-job"]
+    assert rows["host-teacher"] == ["on-self"]
+    assert rows["host-epsilon"] == ["on-override"]
+    assert "peer.example" not in json.dumps(payload)
+    assert [row["id"] for row in payload["unmapped_workers"]] == ["on-dotted"]
+    assert "placement_server_not_opaque" in payload["attention"]
+
+    settings.write_text("{", encoding="utf-8")
+    projections: dict = {}
+    workers_collect._build_workers_payload(host_payloads=projections, **stores)
+    assert {key: "placement_settings_unreadable" in value["attention"] for key, value in projections.items()} == (
+        dict.fromkeys(projections, True))
+    assert [row["id"] for row in _host_by_id(projections["host-epsilon"], "host-epsilon")["workers"]] == [
+        "on-override"]
 
 
 def _seed_local_driver_lease(db_path: Path) -> None:

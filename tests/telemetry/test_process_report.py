@@ -105,6 +105,10 @@ def batch_state(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
                                        now=THIS_WEEK, repos=REPOS)
     legacy.pop("delivery_prs")
     fixtures._append(root, legacy, THIS_WEEK + timedelta(hours=12))
+    # The private scope has no events this week but is initialised: zero counters, so no loss is unknown.
+    private = emit_mod.events_root(root) / emit_mod.PRIVATE
+    emit_mod._ensure_dir(private)
+    emit_mod._write_counters(private / emit_mod.COUNTERS_FILE, emit_mod._zero_counters())
     return root
 
 

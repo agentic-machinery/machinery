@@ -7,7 +7,8 @@ same local files. Every answer is one JSON document (`telemetry-query.v1`) with 
 `log_loss`, `log_complete`) and `provenance`. A `null` value means unknown, never zero.
 The drop and emit-error counters are lifetime totals per scope; `log_loss.<scope>.last_loss_at` dates the latest
 one. An answer with a `window` is complete for a scope when it has no loss or its latest
-loss is older than the window. A `reserve` drop means the state filesystem's free space fell below the event log's
+loss is older than the window. A scope with no counters file yet reads as unknown (`null`): a drop the reserve
+refused before the first write could not be counted. A `reserve` drop means the state filesystem's free space fell below the event log's
 reserve (10% of the filesystem, at least 5 GiB): free space on that filesystem to stop it.
 
 ## Who sees what
