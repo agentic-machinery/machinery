@@ -68,6 +68,11 @@ def _moved_home_entry(path: Path, name: str) -> Path | None:
     return user_config.moved_entry(path, name, {"HOME": str(Path.home())})
 
 
+def _overridden(*names: str) -> bool:
+    """True when one of these variables chose the file: an explicit file is never redirected to another one."""
+    return any(os.environ.get(name) for name in names)
+
+
 def _entry_present(path: Path) -> bool:
     """True unless nothing, not even a dangling link, is at ``path``."""
     try:
@@ -127,7 +132,9 @@ def load_role_policy(path: Path | None = None) -> dict[str, Any]:
     try:
         raw = target.read_text(encoding="utf-8")
     except FileNotFoundError:
-        if path is None and (moved := _moved_home_entry(target, ROLE_POLICY_FILE_NAME)) is not None:
+        if path is None and not _overridden("LU_MODEL_ROLES_FILE", "LU_MODEL_PAUSE_FILE") and (
+            moved := _moved_home_entry(target, ROLE_POLICY_FILE_NAME)
+        ) is not None:
             return load_role_policy(moved)
         if _entry_present(target):
             raise ModelRoleRefused("MODEL_ROLE_POLICY_INVALID: role policy cannot be read") from None
@@ -274,7 +281,9 @@ def load_policy(path: Path | None = None) -> dict[str, Any]:
     try:
         raw = target.read_text(encoding="utf-8")
     except FileNotFoundError:
-        if path is None and (moved := _moved_home_entry(target, POLICY_FILE_NAME)) is not None:
+        if path is None and not _overridden("LU_MODEL_PAUSE_FILE") and (
+            moved := _moved_home_entry(target, POLICY_FILE_NAME)
+        ) is not None:
             return load_policy(moved)
         if _entry_present(target):
             raise ModelPausedRefused("MODEL_PAUSE_POLICY_UNREADABLE: pause policy cannot be read") from None

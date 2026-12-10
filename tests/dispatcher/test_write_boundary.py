@@ -1690,3 +1690,16 @@ def test_a_cursor_run_whose_build_changed_while_it_ran_cannot_settle(tmp_path, b
     assert summary["cli_build"] == build
     assert refusal == ("write_boundary_unproven: the provider CLI build changed while the run set up or ran"
                        if refused else None)
+
+
+def test_custom_xdg_config_root_outside_home_readable_in_a_native_read_only_worker(tmp_path, monkeypatch):
+    """Defect class: a native worker's view hides the home directory but not a custom XDG_CONFIG_HOME outside
+    it, so the machinery user config (account bindings, the agent GitHub app key) stays readable (#2405)."""
+    home, xdg = tmp_path / "home", tmp_path / "xdg"
+    home.mkdir()
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(xdg))
+    for name in ("machinery", "learn-ukrainian"):
+        (xdg / name).mkdir(parents=True)
+    private = write_boundary._private_state([])
+    assert {Path(os.path.realpath(xdg / name)) for name in ("machinery", "learn-ukrainian")} <= set(private)

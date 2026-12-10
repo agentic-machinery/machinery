@@ -224,3 +224,32 @@ def test_a_host_move_between_resolution_and_read_switches_the_policy_off(roots, 
         monkeypatch.setattr(user_config, "config_path", resolve_then_move)
     assert sees_content()
     assert not legacy_dir.exists()
+
+
+@pytest.mark.parametrize("reader", ["opsec-needles", "model-pause"])
+def test_a_host_move_redirects_an_explicit_override(roots, monkeypatch, reader) -> None:
+    """Defect class: the host-move retry follows the default location even when an override variable chose
+    the file, so a reader configured for one file reads another (#2405)."""
+    root, name, content, _sees_content = _MOVE_READERS[reader]
+    legacy = roots[root] / "learn-ukrainian" / name
+    current = roots[root] / "machinery" / name
+    current.parent.mkdir(parents=True)
+    current.write_text(content, encoding="utf-8")  # the moved copy; the overridden old path is already gone
+    if reader == "opsec-needles":
+        # The overridden file is there at the absence check and gone by is_file(), as in a move.
+        legacy.parent.mkdir(parents=True)
+        legacy.write_text(content, encoding="utf-8")
+        monkeypatch.setenv(needles.ENV_NEEDLES_FILE, str(legacy))
+        original = Path.is_file
+
+        def gone_then_check(self: Path) -> bool:
+            if self == legacy and legacy.exists():
+                legacy.unlink()
+            return original(self)
+
+        monkeypatch.setattr(Path, "is_file", gone_then_check)
+        with pytest.raises(needles.NeedlesError, match="not a readable regular file"):
+            needles.load_needles()
+    else:
+        monkeypatch.setenv("LU_MODEL_PAUSE_FILE", str(legacy))
+        assert model_pause.load_policy() == {}

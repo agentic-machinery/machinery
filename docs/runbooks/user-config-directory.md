@@ -53,16 +53,22 @@ from both, under a custom `$XDG_CONFIG_HOME` as well as under `$HOME/.config`.
 
 ## Moving a host
 
-After a release with the resolver is installed, move each file by copy, then delete:
+After a release with the resolver is installed, copy each file into `machinery/`:
 
-1. Copy the file (or the `cto-seat/` and `agent-github-app/` directory) into `machinery/` under a
-   temporary name, with its mode and owner unchanged (`cp -p`, `cp -pR` for a directory).
+1. Copy the file (or the `agent-github-app/` directory) into `machinery/` under a temporary name, with
+   its mode and owner unchanged (`cp -p`, `cp -pR` for a directory).
 2. Rename the copy to its real name. A rename is atomic, so no reader sees a partly written file;
    from this point the new copy wins.
-3. Delete the old copy.
+3. Keep the old copy until the next release removes the fallback, then delete it. A process that
+   found the old copy just before the rename still reads it, so no reader falls back to built-in
+   defaults or treats a policy as off during the move.
 
-A host can move file by file: each one is found wherever it is. Do not leave a different copy in both
-places; the new one wins, and the old one is ignored.
+A host can move file by file: each one is found wherever it is. Edit only the new copy after the move;
+the new one wins and the old one is ignored.
+
+Do not copy `cto-seat/safe-mode.json` until the supervisor that writes it writes the new path. Once a
+new copy exists, the supervisor's updates to the old path are ignored, and the CTO seat would not see
+safe mode.
 
 Anything outside this repository that writes into the old directory must be pointed at the new one
 before the next release removes the fallback.

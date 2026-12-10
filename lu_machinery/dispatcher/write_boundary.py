@@ -41,7 +41,7 @@ from typing import Any, BinaryIO
 
 from lu_machinery import host_context
 from lu_machinery.ai_agent_bridge.routing_guard import SAVANT_PROVIDER
-from lu_machinery.common import json_depth, test_slots
+from lu_machinery.common import json_depth, test_slots, user_config
 from lu_machinery.common.repo_root import (
     machinery_path,
     main_checkout_root,
@@ -813,7 +813,8 @@ def _fleet_plane() -> Path:
 
 def _private_state(checkouts: list[Path]) -> list[Path]:
     """Host state no worker reads (decision A4): the task store, the Fleet Comms plane, the scratch root that
-    holds every task's private layers, and each checkout's private runtime state (``_CHECKOUT_PRIVATE``)."""
+    holds every task's private layers, each checkout's private runtime state (``_CHECKOUT_PRIVATE``) and the
+    machinery user config directories (account bindings, the agent GitHub app key)."""
     from lu_machinery.common.task_store_paths import tasks_dir
 
     # Empty each root where its readers resolve it.
@@ -821,6 +822,11 @@ def _private_state(checkouts: list[Path]) -> list[Path]:
     with contextlib.suppress(OSError, ValueError):
         candidates.append(Path(os.path.realpath(tasks_dir())))
     candidates.append(_fleet_plane())
+    # Under the default root the home mask already covers them; a custom XDG_CONFIG_HOME outside home does
+    # not (user_config, #2405).
+    config = user_config.config_root()
+    candidates += [Path(os.path.realpath(config / name))
+                   for name in (user_config.CONFIG_DIR_NAME, user_config.LEGACY_CONFIG_DIR_NAME)]
     for checkout in checkouts:
         for name in _CHECKOUT_PRIVATE:
             path = checkout / name

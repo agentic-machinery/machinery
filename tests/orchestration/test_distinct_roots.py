@@ -256,7 +256,7 @@ def _systemd_exec_start(home: Path) -> subprocess.CompletedProcess[str]:
         env_file = Path(path.removeprefix("-").replace("%h", str(home)))
         try:
             text = env_file.read_text(encoding="utf-8")
-        except OSError:
+        except (OSError, ValueError):  # systemd drops a whole optional file it cannot read or decode
             assert optional, f"required EnvironmentFile missing: {env_file}"
             continue
         for line in text.splitlines():
@@ -442,7 +442,8 @@ def test_reporter_unit_starts_a_configured_interpreter_whose_path_holds_an_equal
 
 
 @pytest.mark.parametrize(
-    "present", ["learn-ukrainian", "both", "unreadable-machinery", "machinery-parent-unsearchable"],
+    "present",
+    ["learn-ukrainian", "both", "unreadable-machinery", "machinery-parent-unsearchable", "invalid-utf8-machinery"],
 )
 def test_reporter_unit_loses_its_settings_file_across_the_config_directory_rename(tmp_path: Path, layout, present) -> None:
     """Defect class: the reporter unit reads only one of the two user config directories during the rename (#2405).
@@ -451,7 +452,8 @@ def test_reporter_unit_loses_its_settings_file_across_the_config_directory_renam
     machinery directory's value must win. ``unreadable-machinery``, defect class: an optional
     EnvironmentFile hides a present but unreadable new file, so the unit starts with the old file's values.
     ``machinery-parent-unsearchable``, defect class: a lookup error (EACCES) on the new file is taken
-    for absence, so the unit starts with the old file's values.
+    for absence, so the unit starts with the old file's values. ``invalid-utf8-machinery``, defect class:
+    a readable regular new file that systemd cannot decode is dropped, so the old file's values win.
     """
     home = _systemd_home(tmp_path)
     record = tmp_path / "started.json"
@@ -470,11 +472,19 @@ def test_reporter_unit_loses_its_settings_file_across_the_config_directory_renam
         "both": {"learn-ukrainian": stale, "machinery": configured},
         "unreadable-machinery": {"learn-ukrainian": configured, "machinery": stale},
         "machinery-parent-unsearchable": {"learn-ukrainian": configured, "machinery": stale},
+        "invalid-utf8-machinery": {"learn-ukrainian": configured, "machinery": stale},
     }[present]
     for directory, values in files.items():
         env_file = home / ".config" / directory / "machinery.env"
         env_file.parent.mkdir(parents=True)
         env_file.write_text("".join(f"{key}={value}\n" for key, value in values.items()), encoding="utf-8")
+    if present == "invalid-utf8-machinery":
+        (home / ".config" / "machinery" / "machinery.env").write_bytes(b"LU_PRODUCT_ROOT=/\xff\n")
+        result = _systemd_exec_start(home)
+        assert result.returncode != 0
+        assert "machinery.env is present but not a readable regular file" in result.stderr
+        assert not record.exists()
+        return
     if present in ("unreadable-machinery", "machinery-parent-unsearchable"):
         if os.geteuid() == 0:
             pytest.skip("root reads any file")

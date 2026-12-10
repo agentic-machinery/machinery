@@ -107,7 +107,9 @@ def load_needles(path: Path | None = None, *, environ: Mapping[str, str] | None 
     env = os.environ if environ is None else environ
     # A host move puts the file in the machinery directory and then removes the old one; a resolved old
     # entry that has gone by the time it is checked or read is read from its new place (user_config).
-    moved = (lambda: user_config.moved_entry(target, NEEDLES_FILE_NAME, env)) if path is None else (lambda: None)
+    # Only the default location is followed; a path the caller or ENV_NEEDLES_FILE chose is never redirected.
+    default = path is None and ENV_NEEDLES_FILE not in env
+    moved = (lambda: user_config.moved_entry(target, NEEDLES_FILE_NAME, env)) if default else (lambda: None)
     if _is_absent(target):
         if path is None and env.get(ENV_NEEDLES_FILE):
             raise NeedlesError(f"{_LABEL}: configured override is absent")
