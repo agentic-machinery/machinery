@@ -952,6 +952,12 @@ def test_non_review_heads_on_a_reused_branch_counted_as_review_rounds(monkeypatc
             review_branch=BRANCH, pinned_head=head, worktree_base_sha=head, review_profile="code",
             research_role="review", review_mode="editorial", reply="The examples and source citations are accurate.",
         )
+        # A learner-facing lesson check pinned to the PR branch carries no PR-review flag (#2400).
+        write_task(
+            tasks, task_id=f"lesson-{index}", schema_version=2, mode="read-only",
+            review_branch=BRANCH, pinned_head=head, worktree_base_sha=head,
+            research_role="reviewer", research_task_family="ukrainian-review", reply="Two lesson forms need fixes.",
+        )
 
     args = ["--repository", REPOSITORY, "--pr", "42"]
     status = recorder.budget_check_main(args)
@@ -970,6 +976,15 @@ def test_non_review_heads_on_a_reused_branch_counted_as_review_rounds(monkeypatc
     charged = recorder.budget_check(REPOSITORY, 42, task_root=tasks)
     assert charged["unrecorded_rounds"] == [{"head": staging[0], "tasks": ["branch-review"]}]
     assert (charged["rounds_used"], charged["final_round"]) == (1, False)
+    # Defect class: a legacy (non-v2) review record with no recorded dispatch role stops counting a PR round.
+    write_task(
+        tasks, task_id="legacy-review", mode="read-only", pinned_head=staging[1], worktree_base_sha=staging[1],
+        research_role="reviewer", reply="Two lesson forms need fixes.",
+    )
+    legacy = recorder.budget_check(REPOSITORY, 42, task_root=tasks)
+    assert {row["head"]: row["tasks"] for row in legacy["unrecorded_rounds"]} == {
+        staging[0]: ["branch-review"], staging[1]: ["legacy-review"],
+    }
 
     for index, head in enumerate(staging[:3]):
         comments.append(recorded_verdict(head, "CHANGES_REQUESTED", task_id=f"review-{index}"))

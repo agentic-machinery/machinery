@@ -3193,11 +3193,29 @@ class _Charging:
     crash_recovery: ProviderCrashRecovery | None = None
 
 
+def is_pr_review_dispatch(record: Mapping[str, Any]) -> bool:
+    """Whether a review task record is a PR review dispatch, which charges or reserves a PR review round.
+
+    The role is the dispatch's own PR-review typing, never its text: a version 2 record (the dispatcher's)
+    stores each PR-review flag it was given (``pr``, ``require_review_verdict``, ``review_profile``,
+    ``review_author_model``, ``review_risk``, ``review_attempt``, ``review_mode``), and the dispatcher
+    applies the PR budget at dispatch to exactly those runs (``dispatcher.cli``, ``checks.check_review_budget``).
+    A version 2 run typed as a review by research metadata alone (``research_role`` reviewer, as a lesson
+    check dispatched against a PR head) is not a PR review round (#2400). A record of any other version
+    cannot prove it lacks a role, so it stays a round (fail closed).
+    """
+    from lu_machinery.dispatcher.admission import review_typed
+
+    if record.get("schema_version") != 2:
+        return True
+    return review_typed(dict(record)) or bool(record.get("review_mode") or record.get("type") == "review")
+
+
 def _budget_review_records(task_root: Path, repository: str) -> list[tuple[Path, dict[str, Any]]]:
     """Keep dispatch records that can reserve a review round before a verdict is recorded.
 
-    The lineage reader selects review tasks. Match the modes accepted by the
-    recorder, including its default for older and branch-only dispatches.
+    The lineage reader selects review tasks; only PR review dispatches (:func:`is_pr_review_dispatch`) count.
+    Match the modes accepted by the recorder, including its default for older and branch-only dispatches.
     Editorial calls may use the same routing metadata with another mode.
     """
     from lu_machinery.review.review_lineage import review_records
@@ -3207,6 +3225,7 @@ def _budget_review_records(task_root: Path, repository: str) -> list[tuple[Path,
         for path, record in review_records(task_root, repository=repository)
         if record.get("mode") != "workspace-write"
         and record.get("review_mode", "cross_family") in {"cross_family", "red_team"}
+        and is_pr_review_dispatch(record)
     ]
 
 
