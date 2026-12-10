@@ -68,6 +68,8 @@ if TYPE_CHECKING:
 CLAUDE_ACCOUNT_KEY = "claude_account"
 # The Codex account label of a bound attempt (``codex_accounts``); omitted means the default account.
 CODEX_ACCOUNT_KEY = "codex_account"
+# The AGY account label of a bound attempt (``agy_accounts``); omitted means account a.
+AGY_ACCOUNT_KEY = "agy_account"
 DEFAULT_CLAUDE_ACCOUNT = "a"
 # Subscription logins: the host's own (``a``) and a second consumer login.
 CLAUDE_SUBSCRIPTION_ACCOUNT_LABELS = ("a", "b")
@@ -1074,6 +1076,27 @@ def _run_claude_renewal(config_dir: Path) -> None:
             proc.wait()
 
 
+def _agy_attempt_login(label: object) -> bytes:
+    """The AGY login a bound attempt copies into its private home; never another account's.
+
+    Account a (no label) is the user's own token, refused inside account b's write projection (``_real_agy_token``).
+    A bound label is read through the read-only sandbox's own reader, which refuses an unknown label, an unbound
+    or shared home and a login that is not a private regular file.
+    """
+    from lu_machinery.review.isolation import ReviewIsolationError
+
+    from .agy_accounts import DEFAULT_AGY_ACCOUNT, AgyAccountRefused, read_agy_account_login, resolve_agy_account_label
+    from .review_mcp import _real_agy_token
+
+    try:
+        label = resolve_agy_account_label(DEFAULT_AGY_ACCOUNT if label is None else label)
+        if label != DEFAULT_AGY_ACCOUNT:
+            return read_agy_account_login(label)
+    except AgyAccountRefused as exc:
+        raise ReviewIsolationError(f"attempt_{exc.code}") from None
+    return _real_agy_token().read_bytes()
+
+
 def stage_codex_account_auth(label: object, write_home: Path) -> dict[str, str]:
     """Stage exactly ``label``'s Codex login into ``write_home``; never another account's.
 
@@ -1445,15 +1468,16 @@ class AttemptBoundary:
                 from .review_mcp import (
                     _create_file,
                     _open_owned_dir,
-                    _real_agy_token,
                     agy_review_mcp_config_path,
                     agy_review_settings,
                 )
 
                 target = home / ".gemini" / "antigravity-cli" / "antigravity-oauth-token"
                 target.parent.mkdir(parents=True, exist_ok=True)
-                shutil.copyfile(_real_agy_token(), target)
-                target.chmod(0o600)
+                login = _agy_attempt_login(tool_config.get(AGY_ACCOUNT_KEY))
+                fd = os.open(target, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+                with os.fdopen(fd, "wb") as handle:
+                    handle.write(login)
                 mcp = agy_review_mcp_config_path(home)
                 mcp.parent.mkdir(parents=True, exist_ok=True)
                 mcp.write_bytes(proxy_config.read_bytes())

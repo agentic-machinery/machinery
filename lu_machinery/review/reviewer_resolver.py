@@ -65,6 +65,8 @@ from lu_machinery.review.model_catalog import (
 )
 from lu_machinery.review.reviewer_scheduler import (
     _route_record,
+    agy_account_key,
+    bind_agy_review_account,
     circuit_exclusion_reason,
     codex_account_key,
 )
@@ -1428,10 +1430,12 @@ def _evaluate_candidate(
     family = (
         author_family if author_family is not None else resolve_author_family(inputs.author_model, inputs.author_family)
     )
+    # A Gemini seat on AGY runs on account b when b has more room; every gate below judges the bound account.
+    candidate = bind_agy_review_account(candidate, inputs.routing_snapshot)
     normalized_snapshot = normalize_routing_snapshot(inputs.routing_snapshot)
-    if codex_account_key(candidate) == "codex:b":
+    if codex_account_key(candidate) == "codex:b" or agy_account_key(candidate):
         record = _route_record(candidate, inputs.routing_snapshot, prefer_route=True)
-        normalized_snapshot = normalize_routing_snapshot({"agents": {"codex": record}})
+        normalized_snapshot = normalize_routing_snapshot({"agents": {candidate.route: record}})
     health = _health_of(candidate, normalized_snapshot)
     if review_mode == "red_team":
         refusal = red_team_seat_refusal(

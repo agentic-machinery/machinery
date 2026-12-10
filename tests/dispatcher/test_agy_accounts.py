@@ -133,6 +133,8 @@ def test_account_b_is_chosen_recorded_and_launched_on_its_own_login(account_b, t
     # b also runs native writes and Claude/GPT models.
     assert admission.agy_account("agy", "b", mode="workspace-write", model=GEMINI) == {"agy_account": "b"}
     assert admission.agy_account("agy", "b", mode="read-only", model="claude-opus-5-5-high") == {"agy_account": "b"}
+    # b also takes formal reviews in the read-only sandbox, which copies b's login as for any read-only run (#2451).
+    assert admission.agy_account("agy", "b", mode="read-only", model=GEMINI, review=True) == {"agy_account": "b"}
     # A native write on b runs AGY on b's own state, projected over the user's own: a's login and b's home are out
     # of view, and a token refresh (a new file renamed over the old) lands in b's own login, never in a's.
     a_state = Path(os.environ["HOME"], ".gemini", "antigravity-cli")
@@ -192,9 +194,34 @@ def test_account_b_is_chosen_recorded_and_launched_on_its_own_login(account_b, t
     assert agy_accounts.default_state_projected() is True
 
 
+def test_bound_review_attempt_on_b_stages_only_b_login(account_b, tmp_path, monkeypatch):
+    """Defect class: a bound review attempt recorded on account b runs on account a's login (cross-account
+    attribution), or an unknown label falls back to a's login instead of refusing (#2451)."""
+    from lu_machinery.agent_runtime import attempt_boundary
+    from lu_machinery.dispatcher import review_attempt
+    from lu_machinery.review.isolation import ReviewIsolationError
+
+    a_state = Path(os.environ["HOME"], ".gemini", "antigravity-cli")
+    a_state.mkdir(parents=True)
+    (a_state / "antigravity-oauth-token").write_bytes(b"fixture-login-a")
+    record = {"run_nonce": "n"}
+    route = review_attempt._route(_spec(tmp_path, agy_account="b"), record)
+    assert route[attempt_boundary.AGY_ACCOUNT_KEY] == "b"
+    assert attempt_boundary._agy_attempt_login(route[attempt_boundary.AGY_ACCOUNT_KEY]) == b"fixture-login-b"
+    route_a = review_attempt._route(_spec(tmp_path, agy_account="a"), record)
+    assert attempt_boundary._agy_attempt_login(route_a[attempt_boundary.AGY_ACCOUNT_KEY]) == b"fixture-login-a"
+    assert attempt_boundary.AGY_ACCOUNT_KEY not in review_attempt._route(_spec(tmp_path), record)
+    assert attempt_boundary._agy_attempt_login(None) == b"fixture-login-a"
+    with pytest.raises(ReviewIsolationError, match="attempt_agy_account_unknown"):
+        attempt_boundary._agy_attempt_login("c")
+    (account_b / ".gemini" / "antigravity-cli" / "antigravity-oauth-token").unlink()
+    with pytest.raises(ReviewIsolationError, match="attempt_agy_account_not_logged_in"):
+        attempt_boundary._agy_attempt_login("b")
+
+
 @pytest.mark.parametrize(("change", "code"), [
     ("orchestrator", "agy_account_mode_unsupported"),
-    ("review", "agy_account_review_unsupported"),
+    ("review_write", "agy_account_review_unsupported"),
     ("home_outside_home", "agy_account_home_outside_home"),
     ("pool_held", "agy_account_pool_held"),
     ("other_seat", "agy_account_seat_unsupported"),
@@ -214,8 +241,8 @@ def test_account_b_refuses_fail_closed(account_b, tmp_path, monkeypatch, change,
     agent, label, mode, model, review = "agy", "b", "read-only", GEMINI, False
     if change == "orchestrator":
         mode = "orchestrator"
-    elif change == "review":
-        review = True
+    elif change == "review_write":  # a review on b runs only in the read-only sandbox, never the write projection
+        review, mode = True, "workspace-write"
     elif change == "pool_held":  # b's bound drain plan closes its pool: a pinned read-only run waits too
         monkeypatch.setattr(pool_selector, "read_budget", lambda: {"pools": {
             "agy:gemini": {"conserve": False}, "agy:gemini:b": {"conserve": True}}})

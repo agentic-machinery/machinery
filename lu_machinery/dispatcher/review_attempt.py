@@ -60,10 +60,6 @@ def admit(
         # The runtime boundary stages the named subscription account's own login (_route); an API-billed route
         # has no per-attempt spending cap, so it is refused, never substituted.
         raise ValueError(f"review_attempt_account_unsupported: codex account {args.codex_account!r}")
-    if getattr(args, "agy_account", None) not in (None, "a"):
-        # The attempt boundary stages the user's own AGY login (attempt_boundary); a review keeps account a,
-        # so a bound attempt never runs on another account's login while recording that account.
-        raise ValueError(f"review_attempt_account_unsupported: agy account {args.agy_account!r}")
     if args.prompt_file in (None, "-"):
         raise ValueError("review_attempt_prompt_file_required: a bound attempt's prompt is a rendered --prompt-file")
     try:
@@ -322,6 +318,12 @@ def _route(spec: Any, record: dict) -> dict:
 
         # The boundary stages this account's own login and no other (stage_codex_account_auth).
         route[CODEX_ACCOUNT_KEY] = resolve_codex_account_label(spec.codex_account)
+    if spec.agent == "agy" and spec.agy_account is not None:
+        from lu_machinery.agent_runtime.agy_accounts import resolve_agy_account_label
+        from lu_machinery.agent_runtime.attempt_boundary import AGY_ACCOUNT_KEY
+
+        # The boundary copies this account's own login into the attempt home, as the read-only sandbox does.
+        route[AGY_ACCOUNT_KEY] = resolve_agy_account_label(spec.agy_account)
     if spec.agent == "claude":
         # The boundary authenticates as this label and verifies its binding again at use.
         route[CLAUDE_ACCOUNT_KEY] = resolve_claude_account_label(spec.claude_account)

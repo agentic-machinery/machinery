@@ -1253,6 +1253,48 @@ def test_codex_b_without_allowance_never_outranks_same_model_on_funded_account_a
 
 
 @pytest.mark.usefixtures('configured_roots')
+@pytest.mark.parametrize(("case", "bound"), [
+    ("b_more_room", True), ("b_less_room", False), ("b_stale", False), ("b_pool_closed", False),
+    ("a_unknown", True), ("one_account", False), ("claude_model", False),
+])
+def test_agy_review_seat_runs_on_account_b_only_when_b_has_more_room(case, bound):
+    """Defect classes: an AGY review seat stays on account a while account b's fresh reading has more room (b's
+    quota never carries reviews), moves to b on a stale, closed, absent or smaller b reading, or is judged on
+    account a's meter while its invocation runs on b (cross-account attribution, #2451)."""
+    from lu_machinery.review.reviewer_scheduler import _route_record, bind_agy_review_account
+
+    a_row = {"status": "cool", "remaining_pct": 10.0, **_FRESH_PROBE}
+    b_row = {"status": "cool", "remaining_pct": 90.0, "agy_account": "b", **_FRESH_PROBE}
+    pools: dict = {}
+    name = "gemini-4-neon-high"
+    if case == "b_less_room":
+        a_row["remaining_pct"], b_row["remaining_pct"] = 90.0, 10.0
+    elif case == "b_stale":
+        b_row["freshness"] = "stale"
+    elif case == "b_pool_closed":
+        pools = {"agy:gemini:b": {"conserve": True}}
+    elif case == "a_unknown":
+        a_row = {"status": "cool"}
+    elif case == "claude_model":
+        name = "claude-opus-5-5-agy"
+    snapshot = {"diagnostics": {"stale": False}, "agents": {"gemini": a_row}, "pools": pools,
+                "agy_accounts": {} if case == "one_account" else {"agy:gemini:b": b_row, "agy:claude_gpt:b": b_row}}
+    candidate = REVIEW_CANDIDATES[name]
+    chosen = bind_agy_review_account(candidate, snapshot)
+    assert ("--agy-account b" in chosen.invocation) is bound
+    assert chosen.invocation.count("--agy-account") == int(bound)
+    assert bind_agy_review_account(chosen, snapshot) == chosen  # a named account is never re-chosen
+    if bound:
+        assert _route_record(chosen, snapshot, prefer_route=True) == b_row
+        result = evaluate_candidate(candidate, ResolverInputs(
+            author_model="codex", review_profile="ukrainian", claude_account=HOST_ACCOUNT, routing_snapshot=snapshot))
+        assert result.invocation == chosen.invocation
+        assert result.capacity is not None and result.capacity.remaining_pct == 90.0
+    else:
+        assert chosen == candidate
+
+
+@pytest.mark.usefixtures('configured_roots')
 def test_every_risk_ladder_has_unique_candidates_and_a_cross_family_outcome():
     for risk, ladder in REVIEW_LADDERS.items():
         names = [candidate.name for rung in ladder for candidate in rung]

@@ -699,7 +699,7 @@ def _real_agy_token() -> Path:
     """The user's AGY OAuth token, honoring an ``AGY_APP_DATA_DIR`` export like ``_link_codex_auth``.
 
     Raises ``ValueError("agy_account_projected_state")`` inside another AGY account's write projection, or when
-    that cannot be ruled out: the path there holds that account's login, and reviews and bound attempts keep a.
+    that cannot be ruled out: the path there holds that account's login, so an account a review would run on it.
     """
     from lu_machinery.agent_runtime.agy_accounts import default_state_projected
 
