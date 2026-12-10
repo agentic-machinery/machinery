@@ -23,7 +23,11 @@ decision points treat exactly 1% as near cap, the `>= 99%` used rule.
 
 The `near_cap_remaining_pct` value in `lu_machinery/config/credit_lanes.yaml` is the Codex
 credit-period trigger. It applies only to the lanes that file configures and never sets a
-Claude account's near cap.
+Claude account's near cap. For a Codex subscription meter (`codex:a`, `codex:b`) whose weekly
+plan allowance is at 0% or below 1%, dispatch admission (`dispatch_admission._meter_reading`)
+admits the run when `credit_lane` verifies `credit_balance_present` with `allowlist_applies`
+for an allowlisted model; any other credit state, an off-allowlist model, a recent rate limit,
+or a conserved pool still defers.
 
 When the native plan probe has no weekly reading, the Claude lane's displayed status falls
 back to the dollar ledger (`state_router._status_from_burn`). That is a different meter. The

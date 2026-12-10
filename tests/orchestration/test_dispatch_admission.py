@@ -816,6 +816,215 @@ def test_admit_line_names_the_telemetry_state(tmp_path, probe, capsys):
     assert forced_meter_rec["meter_defer"] == "exhausted"
 
 
+def _codex_credit_budget(
+    now: datetime,
+    *,
+    meter: str = "codex:a",
+    remaining_pct: float = 0.0,
+    status: str = "near_cap",
+    credit_state: str = "credit_balance_present",
+    allowlist_applies: bool = True,
+    credit_balance: float | None = 100.0,
+    fetched_at: str | None = None,
+    stale: bool = False,
+    pools: dict[str, object] | None = None,
+) -> dict[str, object]:
+    stamp = now.isoformat().replace("+00:00", "Z") if fetched_at is None else fetched_at
+    row = {
+        "codex_account": "b-sub" if meter == "codex:b" else "sub",
+        "status": status,
+        "status_source": "weekly_pace",
+        "freshness": "fresh",
+        "stale": False,
+        "age_s": 10.0,
+        "remaining_pct": remaining_pct,
+        "credit_balance": credit_balance,
+        "codexbar": {
+            "fetched_at": stamp,
+            "freshness": "fresh",
+            "stale": False,
+            "age_s": 10.0,
+            "weekly_remaining_pct": remaining_pct,
+            "credit_balance": credit_balance,
+        },
+        "credit": {
+            "state": credit_state,
+            "allowlist_applies": allowlist_applies,
+            "allowed_models": ["gpt-6.2-sol", "gpt-6-luna"],
+            "credit_balance": credit_balance,
+            "plan_remaining_pct": remaining_pct,
+            "evidence": {"credit_fetched_at": stamp, "rate_limited_count": 0},
+        },
+    }
+    return {
+        "generated_at": now.isoformat(),
+        "diagnostics": {"stale": stale, "data_age_s": 10.0, "stale_threshold_s": 900},
+        "agents": {"codex": row} if meter == "codex:a" else {},
+        "codex_accounts": {meter: row},
+        **({"pools": pools} if pools is not None else {}),
+    }
+
+
+def test_codex_credit_balance_admits_exhausted_and_near_cap_and_defers_other_credit_states(
+    tmp_path, probe, monkeypatch,
+):
+    """Defect class: a Codex subscription meter at 0% or <1% plan remaining defers exhausted/near_cap
+    despite verified credit_balance_present, or admits when credit state is non-present, stale,
+    rate-limited, contradicted by raw balance/fetch time, conserved, or on a non-Codex meter.
+    """
+    from lu_machinery.fleet import credit_lane
+
+    tasks = tmp_path / "tasks"
+    now = datetime(2026, 12, 10, 20, 49, 0, tzinfo=UTC)
+    limits = replace(adm.load_thresholds({}), max_live_write_workers=10, min_meter_launch_interval_s=0)
+    rate_limits = {"count": 0, "last_rate_limited_at": None, "unreadable": {"total": 0}}
+    monkeypatch.setattr(credit_lane, "read_recent_rate_limits", lambda *_a, **_k: dict(rate_limits))
+
+    # AC-01: exhausted (0%) and near-cap (0.5%) Codex meters admit Sol and Luna when credit_balance_present.
+    for meter, remaining_pct, status, model, mode in (
+        ("codex:a", 0.0, "near_cap", "gpt-6.2-sol", "workspace-write"),
+        ("codex:a", 0.0, "exhausted", "gpt-6-luna", "workspace-write"),
+        ("codex:a", 0.0, "near_cap", "gpt-6.2-sol", "read-only"),
+        ("codex:a", 0.5, "near_cap", "gpt-6.2-sol", "workspace-write"),
+        ("codex:b", 0.0, "near_cap", "gpt-6.2-sol", "workspace-write"),
+    ):
+        budget = _codex_credit_budget(now, meter=meter, remaining_pct=remaining_pct, status=status)
+        decision = adm.evaluate(
+            mode, tasks, thresholds=limits, pid_alive=lambda _pid: True,
+            meter=meter, meter_budget=budget, agent="codex", model=model, now=now,
+        )
+        assert decision.admitted, (meter, remaining_pct, status, model, mode, decision.failures)
+        if mode == "workspace-write":
+            assert decision.meter is not None and decision.meter.telemetry == "fresh" and decision.meter.defer is None
+
+    # Any non-present credit state or allowlist_applies=False still defers exhausted / near_cap.
+    for kwargs, expected_defer in (
+        ({"credit_state": "credits_exhausted", "allowlist_applies": False}, adm.MeterDefer.EXHAUSTED),
+        ({"credit_state": "credit_use_unconfirmed"}, adm.MeterDefer.EXHAUSTED),
+        ({"credit_state": "credits_unverified"}, adm.MeterDefer.EXHAUSTED),
+        ({"credit_state": "policy_error"}, adm.MeterDefer.EXHAUSTED),
+        ({"allowlist_applies": False}, adm.MeterDefer.EXHAUSTED),
+        ({"remaining_pct": 0.5, "credit_state": "credits_exhausted", "allowlist_applies": False}, adm.MeterDefer.NEAR_CAP),
+        # Contradictory raw inputs fail closed even when published credit says credit_balance_present.
+        ({"credit_balance": 0.0}, adm.MeterDefer.EXHAUSTED),
+        ({"fetched_at": (now - timedelta(seconds=901)).isoformat().replace("+00:00", "Z")}, adm.MeterDefer.EXHAUSTED),
+        ({"stale": True}, adm.MeterDefer.EXHAUSTED),
+        ({"pools": {"codex:a": {"conserve": True}}}, adm.MeterDefer.CONSERVE),
+    ):
+        budget = _codex_credit_budget(now, **kwargs)
+        decision = adm.evaluate(
+            "workspace-write", tasks, thresholds=limits, pid_alive=lambda _pid: True,
+            meter="codex:a", meter_budget=budget, agent="codex", model="gpt-6.2-sol", now=now,
+        )
+        assert not decision.admitted, kwargs
+        assert decision.meter is not None and decision.meter.defer == expected_defer, kwargs
+
+    # Live runtime rate-limit evidence invalidates credit relief and restores exhausted deferral.
+    rate_limits["count"] = 1
+    rate_limits["last_rate_limited_at"] = (now - timedelta(seconds=60)).isoformat().replace("+00:00", "Z")
+    rl_decision = adm.evaluate(
+        "workspace-write", tasks, thresholds=limits, pid_alive=lambda _pid: True,
+        meter="codex:a", meter_budget=_codex_credit_budget(now), agent="codex", model="gpt-6.2-sol", now=now,
+    )
+    assert not rl_decision.admitted and rl_decision.meter is not None
+    assert rl_decision.meter.defer == adm.MeterDefer.EXHAUSTED
+
+    # A non-Codex meter cannot use credit relief even with a forged credit block.
+    rate_limits["count"] = 0
+    claude_budget = {
+        "generated_at": now.isoformat(),
+        "claude_accounts": {
+            "claude:a": {
+                "status": "ok", "stale": False, "age_s": 10.0,
+                "updated": (now - timedelta(seconds=10)).isoformat(),
+                "weekly": {"left_pct": 0.0}, "session5h": {"left_pct": 50.0},
+                "credit": {"state": "credit_balance_present", "allowlist_applies": True},
+            },
+        },
+    }
+    claude_res = adm.evaluate(
+        "workspace-write", tasks, thresholds=limits, pid_alive=lambda _pid: True,
+        meter="claude:a", meter_budget=claude_budget, agent="claude", model="gpt-6.2-sol", now=now,
+    )
+    assert not claude_res.admitted and claude_res.meter is not None
+    assert claude_res.meter.defer == adm.MeterDefer.EXHAUSTED
+
+
+def test_codex_credit_allowlist_refuses_off_allowlist_model_with_typed_reason(
+    tmp_path, probe, monkeypatch,
+):
+    """Defect class: a model outside the Codex credit-period allowlist bypasses CREDIT_PERIOD_MODEL_REFUSED
+    or obtains credit relief from dispatch admission when plan allowance is exhausted or near cap.
+    """
+    from lu_machinery.fleet import credit_lane
+
+    tasks = tmp_path / "tasks"
+    now = datetime.now(UTC)
+    limits = replace(adm.load_thresholds({}), max_live_write_workers=10, min_meter_launch_interval_s=0)
+    budget = _codex_credit_budget(now, meter="codex:a", remaining_pct=0.0)
+    monkeypatch.setattr(
+        credit_lane,
+        "read_recent_rate_limits",
+        lambda *_a, **_k: {"count": 0, "last_rate_limited_at": None, "unreadable": {"total": 0}},
+    )
+    monkeypatch.setattr(credit_lane, "read_routing_budget", lambda **_k: budget)
+    monkeypatch.setattr(pool_selector, "read_budget", lambda: budget)
+    monkeypatch.setattr(host_admission, "tasks_dir", lambda: tasks)
+    monkeypatch.setattr(adm, "load_thresholds", lambda: limits)
+
+    # AC-02: credit_lane / host_admission.check_credit refuses off-allowlist models with CREDIT_PERIOD_MODEL_REFUSED.
+    host_admission.check_credit("codex", "gpt-6.2-sol", "sub")
+    host_admission.check_credit("codex", "gpt-6-luna", "sub")
+    with pytest.raises(host_admission.Refused) as credit_refused:
+        host_admission.check_credit("codex", "gpt-6.2-astra", "sub")
+    assert credit_refused.value.code == 2
+    assert credit_lane.REFUSAL_CODE in str(credit_refused.value)
+
+    # Defense in depth: host_admission.check forwards the resolved model into dispatch_admission.evaluate,
+    # admitting allowlisted (and defaulted Sol) models while refusing off-allowlist and unspecified-model direct calls.
+    for model in ("gpt-6.2-sol", "gpt-6-luna", None):
+        spec = SimpleNamespace(
+            mode="workspace-write", agent="codex", model=model, claude_account=None, codex_account="sub",
+        )
+        admitted = host_admission.check(spec.mode, dry_run=True, disk_guard=False, spec=spec)
+        assert admitted.admitted and admitted.meter is not None and admitted.meter.defer is None
+
+    off_spec = SimpleNamespace(
+        mode="workspace-write", agent="codex", model="gpt-6.2-astra", claude_account=None, codex_account="sub",
+    )
+    with pytest.raises(host_admission.Refused) as meter_refused:
+        host_admission.check(off_spec.mode, dry_run=True, disk_guard=False, spec=off_spec)
+    assert "subscription_meter_defer=exhausted" in str(meter_refused.value)
+
+    # Locked reserve() enforces the same resolved-model check on its re-read of the budget.
+    monkeypatch.setenv("LU_TASKS_DIR", str(tasks))
+    sol_spec = SimpleNamespace(
+        mode="workspace-write", agent="codex", model="gpt-6.2-sol", claude_account=None, codex_account="sub",
+    )
+    initial = host_admission.check(sol_spec.mode, dry_run=True, disk_guard=False, spec=sol_spec)
+    with host_admission.reserve(
+        "credit-reserve-sol", sol_spec.mode, initial, agent="codex", disk_guard=lambda: False, spec=sol_spec,
+    ) as hold:
+        assert hold["admission"]["admitted"] is True
+        assert hold["admission"]["meter_defer"] is None
+    with (
+        pytest.raises(host_admission.Refused) as reserve_refused,
+        host_admission.reserve(
+            "credit-reserve-astra", off_spec.mode, initial, agent="codex", disk_guard=lambda: False, spec=off_spec,
+        ),
+    ):
+        pass
+    assert "subscription_meter_defer=exhausted" in str(reserve_refused.value)
+
+    # Direct evaluate without a model fails closed on an exhausted credit-backed Codex meter.
+    omitted_model = adm.evaluate(
+        "workspace-write", tasks, thresholds=limits, pid_alive=lambda _pid: True,
+        meter="codex:a", meter_budget=budget, agent="codex", now=now,
+    )
+    assert not omitted_model.admitted and omitted_model.meter is not None
+    assert omitted_model.meter.defer == adm.MeterDefer.EXHAUSTED
+
+
 def test_grok_and_cursor_share_one_meter(tmp_path, probe):
     """Defect class: Grok and Cursor each spend a slot on a different meter."""
     tasks = tmp_path / "tasks"
