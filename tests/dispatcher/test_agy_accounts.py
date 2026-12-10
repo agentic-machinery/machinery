@@ -299,12 +299,14 @@ def test_account_write_shows_host_binding_and_selector_as_checked_read_only_copi
     reader of the host binding and fleet selector refused and the worker could not push, publish or message.
 
     Defect classes: a launch whose binding or selector those unchanged readers refuse inside the namespace, and a
-    projection that launders a binding or selector they refuse outside into one they accept inside.
+    projection that launders a binding or selector they refuse outside into one they accept inside, and a
+    nested write boundary that retries host ownership checks on the projected binding.
     """
     from lu_machinery import host_context
     from lu_machinery.common import git_credentials
     from lu_machinery.review.isolation import _resolve_fixed_system_executable
 
+    monkeypatch.delenv("LU_CONFIG_DIR", raising=False)
     # The selector shares its directory with the binding and another file, which stay in view inside.
     (selector_dir := tmp_path / "selector").mkdir()
     default = selector_dir / "host.v1.json"
@@ -339,7 +341,10 @@ def test_account_write_shows_host_binding_and_selector_as_checked_read_only_copi
     argv, descriptors = agy_sandbox._host_projections(env)
     probe = ("import errno, os, sys\nfrom pathlib import Path\nsys.path.insert(0, sys.argv[1])\n"
              "from lu_machinery import host_context\nfrom lu_machinery.common import git_credentials\n"
+             "from lu_machinery.dispatcher import write_boundary\n"
              "path = Path(os.environ[host_context.CONTEXT_ENV])\n"
+             "host_context.DEFAULT_PATH = path\n"
+             "print(write_boundary._config_override_projection(os.environ))\n"
              "print(path == Path(sys.argv[2]), host_context._read_bytes(path, override=True).decode())\n"
              "print(git_credentials._read_host_selector_bytes(Path(sys.argv[3])).decode().strip())\n"
              "print(Path(sys.argv[3]).with_name('link').read_text())\n"
@@ -357,7 +362,9 @@ def test_account_write_shows_host_binding_and_selector_as_checked_read_only_copi
         for descriptor in descriptors:
             os.close(descriptor)
     assert run.returncode == 0, run.stderr
-    assert run.stdout.splitlines() == [f"True {binding.decode()}", "version: 1", "sibling", "EROFS", "EROFS", "EROFS"]
+    assert run.stdout.splitlines() == [
+        "(None, [], [])", f"True {binding.decode()}", "version: 1", "sibling", "EROFS", "EROFS", "EROFS",
+    ]
 
 
 def test_per_account_pool_keys_meters_and_headroom(account_b, tmp_path, monkeypatch):
