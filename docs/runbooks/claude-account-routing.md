@@ -59,6 +59,14 @@ Use account a up before its reset and close account b:
 - **Expired or invalid entry**: a deadline in the past, a malformed entry or a bad tolerance
   setting reads `target_reason: plan_invalid` (`spend_allowed` false). The pool keeps its
   own reset target; an invalid entry closes nothing. Refresh the file before its deadlines pass.
+- **Alert**: while an entry reads `plan_stale` or `plan_invalid`, the
+  `SubscriptionPoolDrainPlanStale` alert reaches the CTO inbox with the pool, the reason,
+  the entry's bound window and the meter's reset. The input is the Monitor gauge
+  `monitor_subscription_pool_target_reason`. The two moments come from
+  `monitor_subscription_pool_plan_window_resets_timestamp_seconds` (a readable entry only)
+  and `monitor_subscription_pool_meter_resets_timestamp_seconds`. For `plan_stale`, rebind
+  the entry's `window_resets_at` to the meter's reset or remove the entry. For `plan_invalid`,
+  fix or remove the entry, or fix `CTO_DRAIN_RESET_TOLERANCE_S` when every entry reads invalid.
 
 ## Reading the routing view
 
@@ -66,6 +74,9 @@ Use account a up before its reset and close account b:
 
 - `pools.<pool>`: `status`, `pace_reason` (`conserve`, `cto_reserve`, `behind_target`, ...),
   `target_reason` (`plan`, `plan_stale`, `plan_invalid`, `reset`) and `conserve`.
+  `plan_window_resets_at` is the window a readable plan entry is bound to (null without
+  one); beside `weekly_resets_at` it shows a stale binding. The Subscriptions page's pool
+  verdict names both for a `plan_stale` or `plan_invalid` entry.
 - `preferred_claude_account`: the account an unpinned Claude dispatch takes now
   (`dispatcher.pool_pace.choose` on the served pools), or null.
 - `preferred_claude_account_reason`: why. `largest_deficit` names the account furthest

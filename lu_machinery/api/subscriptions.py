@@ -1213,6 +1213,10 @@ def pool_status(
             window_start, start_source, reset_used = readings.window_start(pool, used, reset, read_at, window)
         model_target = _model_target(model, reset, window_start, now)
     target, target_reason, conserve, reserve = _pool_target(pool, reset, plans or {}, now, model_target)
+    # The window a readable plan entry is bound to, shown beside the meter's own reset
+    # (``weekly_resets_at``) so a stale binding names both moments (#2393).
+    plan = (plans or {}).get(pool) if pool is not None else None
+    plan_reset = _moment(plan["window_resets_at"]) if plan is not None else None
     # After an early reset the meter's own pace still covers the whole anchor window, so this window's
     # schedule, burn and run-out are computed here from the level the meter showed at the reset.
     early = start_source == "early_reset" and window_start is not None and reset_used is not None
@@ -1229,6 +1233,10 @@ def pool_status(
     )
     result.update(
         weekly_resets_at=weekly.get("resets_at"), target_at=target.isoformat().replace("+00:00", "Z") if target else None,
+        # Full precision: the binding compares to the second (or finer), so a shown or exported
+        # value must never round two different resets to the same instant.
+        plan_window_resets_at=(plan_reset.astimezone(UTC).isoformat().replace("+00:00", "Z")
+                               if plan_reset is not None else None),
         target_reason=target_reason, target_verdict="unknown", conserve=conserve, cto_reserve_pct=reserve,
         spend_allowed=False, required_burn_pct_per_hour=None, projected_left_at_target_pct=None,
         burn_pct_per_hour=None, target_used_pct=None, headroom_pct=None,
@@ -1340,6 +1348,10 @@ class PoolPaceCollector:
     others. ``monitor_subscription_pool_target_verdict{pool,verdict}`` is one-hot as well. A
     reader failure reports every pool unknown. Numeric metrics appear only when measured.
     ``monitor_subscription_pool_pace_deficit_pct_per_hour`` above zero is a pool behind pace.
+    ``monitor_subscription_pool_target_reason{reason="plan_stale"|"plan_invalid"}`` at 1 is a drain
+    plan entry that no longer steers the pool (the alert input, #2393); its
+    ``plan_window_resets_timestamp_seconds`` (a readable entry's bound reset) and
+    ``meter_resets_timestamp_seconds`` (the meter's reset) name the mismatch.
     Each enabled credit pool of the pace file reports ``monitor_credit_pool_unmeasured{pool,what}``
     (1 while its balance, renewal date or burn is not measured: the alert input) and, when
     measured, ``monitor_credit_pool_pace_deficit_pct_per_hour``.
@@ -1377,6 +1389,11 @@ class PoolPaceCollector:
                                       labels=("pool",))
         spend = GaugeMetricFamily(prefix + "spend_allowed", "1 when the target permits a spend prompt.",
                                   labels=("pool",))
+        meter_reset = GaugeMetricFamily(prefix + "meter_resets_timestamp_seconds",
+                                        "The meter's weekly reset, in Unix seconds.", labels=("pool",))
+        plan_reset = GaugeMetricFamily(prefix + "plan_window_resets_timestamp_seconds",
+                                       "The reset a readable drain plan entry is bound to, in Unix seconds.",
+                                       labels=("pool",))
         numbers = {
             "runs_out_in_s": GaugeMetricFamily(
                 prefix + "runs_out_seconds", "Seconds to an early projected run-out or measured exhaustion.",
@@ -1418,6 +1435,9 @@ class PoolPaceCollector:
             if (target := _moment(verdict["target_at"])) is not None:
                 target_at.add_metric((pool,), target.timestamp())
             spend.add_metric((pool,), float(verdict["spend_allowed"]))
+            for key, gauge in (("weekly_resets_at", meter_reset), ("plan_window_resets_at", plan_reset)):
+                if (moment := _moment(verdict.get(key))) is not None:
+                    gauge.add_metric((pool,), moment.timestamp())
             for key, gauge in numbers.items():
                 if (value := _number(verdict.get(key))) is not None:
                     gauge.add_metric((pool,), value)
@@ -1426,6 +1446,8 @@ class PoolPaceCollector:
         yield target_reason
         yield target_at
         yield spend
+        yield meter_reset
+        yield plan_reset
         yield from numbers.values()
         yield unmeasured
         yield credit_deficit

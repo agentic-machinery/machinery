@@ -478,9 +478,11 @@ def test_routing_budget_reports_drain_plan_reset_jitter(monkeypatch, tmp_path, t
     assert response.status_code == 200
     pools = response.json()["pools"]
     expected_target = (deadline if reason == "plan" else reset).isoformat().replace("+00:00", "Z")
-    for pool in ("claude:a", "claude:b"):
+    for pool, offset in (("claude:a", 1), ("claude:b", -1)):
         row = pools[pool]
         assert row["target_reason"] == reason
+        # The served row names the bound window beside the meter's reset (#2393).
+        assert row["plan_window_resets_at"] == (reset + timedelta(seconds=offset)).strftime("%Y-%m-%dT%H:%M:%SZ")
         assert row["target_at"] == expected_target
         assert row["conserve"] is (reason == "plan")
         assert row["spend_allowed"] is False

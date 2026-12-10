@@ -667,7 +667,9 @@ def test_plan_keeps_early_exhaustion_and_unknown_meters_visible(
     if case == "weekly_used_up":
         row["pace"]["lasts_to_reset"] = True
     pool, account = ("codex:b", "Codex b") if case in {"conflict", "legacy_unbound"} else ("agy:claude_gpt", "AGY Claude/GPT")
-    entry = {"deadline": deadline.isoformat(), "window_resets_at": reset.isoformat()}
+    # A sub-second binding offset stays bound, and the row and gauge must keep it unrounded (#2393).
+    plan_window = reset + timedelta(milliseconds=400)
+    entry = {"deadline": deadline.isoformat(), "window_resets_at": plan_window.isoformat()}
     if case == "future":
         entry["after"] = (now + timedelta(hours=1)).isoformat()
     if case == "conserve":
@@ -704,6 +706,22 @@ def test_plan_keeps_early_exhaustion_and_unknown_meters_visible(
         assert pool not in runout
     if case in {"burning_early", "weekly_used_up"}:
         assert runout[pool] == {"burning_early": 68 * 3600, "weekly_used_up": 0}[case]
+    # A stale binding names both moments, in the row and on the alert's gauges (#2393).
+    plan_reset = {s.labels["pool"]: s.value
+                  for s in families["monitor_subscription_pool_plan_window_resets_timestamp_seconds"]}
+    meter_reset = {s.labels["pool"]: s.value for s in families["monitor_subscription_pool_meter_resets_timestamp_seconds"]}
+    reason = {s.labels["reason"]: s.value for s in families["monitor_subscription_pool_target_reason"]
+              if s.labels["pool"] == pool}
+    assert reason == {name: float(name == target_reason) for name in subscriptions.POOL_TARGET_REASONS}
+    if case in {"no_plan", "malformed", "conflict", "legacy_unbound", "bad_file"}:
+        assert verdict["plan_window_resets_at"] is None and pool not in plan_reset
+    else:
+        assert verdict["plan_window_resets_at"] == plan_window.isoformat().replace("+00:00", "Z")
+        assert plan_reset[pool] == plan_window.timestamp()
+    if case == "rollover":
+        assert meter_reset[pool] == observed_reset.timestamp() != plan_reset[pool]
+    if case == "missing":
+        assert pool not in meter_reset
 
 
 def _deficit_row(now: datetime, used: float, *, reset_hours: float = 72.0) -> dict[str, object]:
