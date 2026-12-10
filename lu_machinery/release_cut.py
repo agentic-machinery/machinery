@@ -504,6 +504,7 @@ def _existing_head_review(
     from lu_machinery.agent_runtime.attempt_boundary import CLAUDE_ACCOUNT_KEY
     from lu_machinery.orchestration.task_record_store import task_archive_lock
     from lu_machinery.review import capability_failure
+    from lu_machinery.review.language_lane import is_ukrainian_review
     from lu_machinery.review.record_cf_verdict import (
         RecordError,
         _completion_refusal,
@@ -540,6 +541,10 @@ def _existing_head_review(
             continue
         run_mode = str(run.record.get("review_mode") or "cross_family")
         if run_mode not in {"cross_family", "red_team"}:
+            continue
+        # A Ukrainian-language review (profile, lane or task family) is never the release's code or infra review,
+        # although a missing review_profile would otherwise default to the requested one (#2404).
+        if is_ukrainian_review(run.record):
             continue
         if run.record.get("status") in {"spawning", "running"}:
             agent = _opt_str(run.record.get("agent"))
@@ -605,6 +610,10 @@ def _existing_head_review(
             continue
         run_mode = str(run.record.get("review_mode") or "cross_family")
         if run_mode not in {"cross_family", "red_team"}:
+            continue
+        # A Ukrainian-language review (profile, lane or task family) is never the release's code or infra review,
+        # although a missing review_profile would otherwise default to the requested one (#2404).
+        if is_ukrainian_review(run.record):
             continue
         if run.record.get("status") != "done" or not (run.reply and run.reply.strip()):
             continue

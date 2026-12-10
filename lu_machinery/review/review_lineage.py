@@ -22,6 +22,12 @@ schema-bound native Codex run the supervisor settled as ``rate_limited``
 with no result carries no verdict once a later run of its seat at the same
 head publishes its own bound verdict (LINEAGE-RATELIMIT-1124). Other
 missing replies refuse. Neither kind of no-result run can own a verdict.
+A run that is not a PR review dispatch (``record_cf_verdict.is_pr_review_dispatch``,
+the explicit role the review budget also counts by) and has nothing published
+of its own, as a lesson check pinned to the PR branch, is not a PR review run
+and is not checked: the recorder refuses to publish a verdict for it
+(``NOT_A_PR_REVIEW_DISPATCH``, #2404). Every PR review dispatch and every run
+with a published verdict or capability failure still is.
 The approval carry-over and the repair-verification round
 (``scripts/review/repair_round.py``) both apply it before anything else. Ported from the carry-over's reviewed reader (#11907) so the two
 share one implementation.
@@ -46,7 +52,6 @@ from pathlib import Path
 from typing import Any
 
 from lu_machinery.agent_runtime.model_pause import normalize_role
-from lu_machinery.dispatcher.admission import review_typed
 from lu_machinery.guardrails.delegate_ownership import TERMINAL_TASK_STATUSES
 from lu_machinery.opsec.prepublish import normalize_repository
 from lu_machinery.orchestration.fleet_repos import FleetRepoError, repository_identity, same_repository
@@ -100,18 +105,17 @@ class LineageRefused(recorder.RecordError):
 def _is_review_task(task: Mapping[str, Any]) -> bool:
     """Use the explicit role and verdict requirement, with dispatch and legacy review flags as fallback.
 
-    An advisory decision (``advisory_role``) is not a review; its consumer checks it.
+    The exclusion (``record_cf_verdict.review_role_excluded``) and the fallback
+    (``record_cf_verdict.review_dispatch_typed``) are the recorder's own, so every run the recorder can
+    publish, a branch review typed only by a subject selector or a language lane included, reaches the
+    lineage gate (#2404). An advisory decision (``advisory_role``) is not a review; its consumer checks it.
     """
-    if task.get("advisory_role") is not None or any(
-        task.get(key) for key in ("trial_label", "trial_role", "trial_qualified_task")
-    ):
+    if recorder.review_role_excluded(task):
         return False
     raw_role = task.get("research_role")
     role = normalize_role(raw_role) if isinstance(raw_role, str) else None
-    if role == "verification":
-        # PR targeting and review settings can also pin a behaviour probe.
-        return bool(task.get("require_review_verdict") or task.get("review_attempt"))
-    return role == "review" or review_typed(dict(task)) or bool(task.get("review_mode") or task.get("type") == "review")
+    # A verification run that is not excluded requires a review verdict or binds a review attempt.
+    return role in {"review", "verification"} or recorder.review_dispatch_typed(task)
 
 
 def _review_branches(task: Mapping[str, Any]) -> tuple[str, ...]:
@@ -590,6 +594,20 @@ def _supersede(
     return superseded
 
 
+def _pr_review_runs(runs: Sequence[ReviewRun], published: set[tuple[str, str]]) -> list[ReviewRun]:
+    """The runs the lineage checks: PR review dispatches, and any run with a publication of its own.
+
+    ``published`` holds the (task, started) pairs of trusted verdict markers and capability-failure
+    events. A run with neither whose record proves another role (``recorder.is_pr_review_dispatch``,
+    as a lesson check typed only by ``research_role`` reviewer, #2404) is not a PR review run: the
+    recorder refuses to publish its verdict, so it can never become a review of record.
+    """
+    return [
+        run for run in runs
+        if recorder.is_pr_review_dispatch(run.record) or (run.task_id, _started(run.record)) in published
+    ]
+
+
 def superseded_runs(
     *, runs: Sequence[ReviewRun], comments: Sequence[Mapping[str, Any]], login: str, exclude_head: str | None = None
 ) -> list[dict[str, Any]]:
@@ -613,6 +631,7 @@ def superseded_runs(
         # Unreadable events classify no run here, so more heads count; check_lineage refuses them.
         events = set()
     runs = [run for run in runs if exclude_head is None or run.record.get("worktree_base_sha") != exclude_head]
+    runs = _pr_review_runs(runs, {(m["task"], m["started"]) for m in markers} | events)
     return _supersede(runs, markers, events)
 
 
@@ -977,6 +996,9 @@ def check_lineage(
     (``capability_failure.require_bound``), never beside a published verdict.
     ``exclude_head`` drops the runs, verdicts and events of one later head, the
     round being recorded, which is not part of the lineage before it.
+    A run that is not a PR review dispatch and has neither a verdict nor a
+    capability failure published is not checked (:func:`_pr_review_runs`); it
+    still marks the approved head as a Ukrainian review.
     """
     for run in runs:
         _require_record_shape(run.task_id, run.record, reply=run.reply)
@@ -985,6 +1007,10 @@ def check_lineage(
         failures = [event for event in capability_failure.events(comments, login) if event.sha != exclude_head]
     except recorder.RecordError as exc:
         raise LineageRefused(str(exc)) from None
+    lineage = runs
+    runs = _pr_review_runs(
+        runs, {(m["task"], m["started"]) for _, m in markers} | {(e.task, e.started) for e in failures}
+    )
     recovery = provider_crash_recovery(runs, comments, login)
     recovered = None
     if recovery is not None and recovery.replacement is not None and recovery.replacement_finished():
@@ -1084,7 +1110,8 @@ def check_lineage(
             f"seat {family}'s latest verdict is {marker['verdict']} at {marker['sha']}, not A's APPROVE"
         )
     ukrainian = any(marker["sha"] == approved and is_ukrainian_review(marker) for _, marker in markers) or any(
-        run.record.get("worktree_base_sha") == approved and is_ukrainian_review(run.record) for run in runs
+        run.record.get("worktree_base_sha") == approved != exclude_head and is_ukrainian_review(run.record)
+        for run in lineage
     )
     if ukrainian:
         approving = {family for family in seats if eligible_ukrainian_marker(latest[family][1])}
