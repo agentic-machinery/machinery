@@ -859,6 +859,7 @@ def _catalog_ladder(risk: str) -> tuple[tuple[ReviewerCandidate, ...], ...]:
 
 
 REVIEW_LADDERS: dict[str, tuple[tuple[ReviewerCandidate, ...], ...]] = _LiveCatalogDict(_live_review_ladders)
+_SCHEDULER_POLICY: dict[str, Any] = _LiveCatalogDict(_scheduler_policy)
 
 # Compatibility constants for direct candidate evaluation and callers that
 # explicitly imported the old default. Medium is the balanced default risk.
