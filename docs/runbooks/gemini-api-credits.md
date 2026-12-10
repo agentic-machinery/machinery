@@ -35,7 +35,8 @@ requests made with a paid API key. Gemini 4 Neon can draw on it through OpenCode
   tool) are denied, because their usage never reaches the run's step events. The run pins the
   `build` agent, and spawn refuses it (`gemini_api_config_refused`) unless that agent's effective
   permissions (`opencode debug agent build`) still deny every subagent after any operator-level
-  agent rule.
+  agent rule, matched with OpenCode's own wildcard rules. Spawn also refuses when `build` is
+  configured as a subagent, because `opencode run` would then fall back to the default agent.
 - Admission resolves OpenCode's effective config (`opencode debug config`) and refuses the run
   (`opencode_endpoint_config_conflict`) when an operator- or account-level setting changes the
   `google` provider block, such as another API key, base URL or header.
@@ -89,7 +90,8 @@ are Google's standard paid tier for Gemini 4 Neon (USD 3 per million input token
 output with thinking, price table 2026-12-10). The row reads `unknown` with no remaining credit
 when the account is unbound (`binding_unavailable`), when any of its runs has no usage
 (`incomplete_estimate`; only a `done` run's usage is complete, because OpenCode reports a step's
-tokens when the step finishes), or after `valid_until` (`credit_validity_ended`, rechecked when a cached
+tokens when the step finishes, and a provider failure that a merged pull request settled as `done`
+stays unpriced), or after `valid_until` (`credit_validity_ended`, rechecked when a cached
 snapshot is served). A snapshot past the stale threshold serves no remaining credit. It never reads full.
 A run's own just-created record does not count against its spawn check.
 

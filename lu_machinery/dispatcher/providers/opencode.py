@@ -6,13 +6,13 @@ import json
 import logging
 import math
 import os
+import re
 import stat
 import subprocess
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 from datetime import UTC, date, datetime
 from decimal import Decimal, InvalidOperation
-from fnmatch import fnmatchcase
 from pathlib import Path
 from typing import Any
 
@@ -650,7 +650,11 @@ def endpoint_refusal(
 
 
 def _agent_rules(env: dict[str, str], cwd: Path) -> object:
-    """OpenCode's effective permission rules for the pinned agent under a launch environment, or None."""
+    """OpenCode's effective permission rules for the pinned agent under a launch environment, or None.
+
+    None also when ``opencode run --agent`` would not run that agent: OpenCode 1.19.6 falls back to the default
+    agent, whose rules were never read, when the named one is missing or configured as a subagent.
+    """
     try:
         done = subprocess.run(
             ["opencode", "debug", "agent", _GEMINI_AGENT], env=env, cwd=cwd, capture_output=True, text=True,
@@ -662,21 +666,35 @@ def _agent_rules(env: dict[str, str], cwd: Path) -> object:
         agent = json_depth.loads(done.stdout, max_depth=512) if done.returncode == 0 else None
     except ValueError:
         return None
-    return agent.get("permission") if isinstance(agent, dict) else None
+    if not isinstance(agent, dict) or agent.get("mode") not in ("primary", "all"):
+        return None
+    return agent.get("permission")
+
+
+def _opencode_wildcard(value: str, pattern: str) -> bool:
+    """OpenCode 1.19.6's ``Wildcard.match``: ``*`` and ``?`` are wildcards, every other character is literal
+    (no ``[...]`` classes), and a trailing `` *`` also matches nothing, so ``task *`` matches ``task``."""
+    value, pattern = value.replace("\\", "/"), pattern.replace("\\", "/")
+    escaped = re.sub(r"[.+^${}()|[\]\\]", lambda found: "\\" + found.group(0), pattern)
+    escaped = escaped.replace("*", ".*").replace("?", ".")
+    if escaped.endswith(" .*"):
+        escaped = escaped[:-3] + "( .*)?"
+    return re.fullmatch(escaped, value, re.DOTALL) is not None
 
 
 def _gemini_subagent_refusal(env: dict[str, str], cwd: Path) -> str | None:
     """Refuse unless every subagent start is denied in the run's effective permissions.
 
     OpenCode appends agent-level rules (an operator's included) after the launch's own, and the last rule
-    matching a permission decides. So the last rule matching ``task`` must deny every subagent.
+    matching a permission decides, by OpenCode's own wildcard match. So the last rule matching ``task`` must
+    deny every subagent, as OpenCode's own tool-disabling check reads it.
     """
     rules = _agent_rules(env, cwd)
     if not isinstance(rules, list):
-        return "gemini_api_config_refused: OpenCode's effective agent permissions could not be read"
+        return "gemini_api_config_refused: OpenCode's pinned agent or its effective permissions could not be confirmed"
     last: object = None
     for rule in rules:
-        if isinstance(rule, dict) and isinstance(rule.get("permission"), str) and fnmatchcase("task", rule["permission"]):
+        if isinstance(rule, dict) and isinstance(rule.get("permission"), str) and _opencode_wildcard("task", rule["permission"]):
             last = rule
     if not isinstance(last, dict) or last.get("action") != "deny" or last.get("pattern") != "*":
         return "gemini_api_config_refused: an inherited OpenCode permission can start subagents, whose usage is not metered"

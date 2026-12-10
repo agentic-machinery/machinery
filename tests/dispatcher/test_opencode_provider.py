@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import subprocess
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -736,6 +737,9 @@ def gemini_bound(tmp_path, monkeypatch):
     return SimpleNamespace(keys=keys, binding=binding, accounts=accounts, tasks=tmp_path / "tasks")
 
 
+_unpatched_agent_rules = opencode._agent_rules
+
+
 def _launch_rules(env, cwd, inherited=()):
     rules = [{"permission": name, "action": action, "pattern": "*"}
              for name, action in json.loads(env["OPENCODE_PERMISSION"]).items()]
@@ -872,6 +876,7 @@ def _gemini_run(tasks, name, started, provider="gemini-a", **overrides):
         "provider": provider, "model": "gemini-4-neon-high", "status": "done", "started_at": started.isoformat(),
         "usage": {"input": 1_000_000, "output": 100_000, "reasoning": 100_000, "cache": {"read": 1_000_000,
                                                                                          "write": 0}},
+        "provider_terminal_failure": False,
         **overrides,
     }
     (tasks / f"{name}.json").write_text(json.dumps(record), encoding="utf-8")
@@ -981,6 +986,8 @@ def test_gemini_write_run_denies_subagents(spec, gemini_bound):
     [{"permission": "*", "action": "allow", "pattern": "*"}],
     [{"permission": "task", "action": "ask", "pattern": "general"}],
     [{"permission": "task", "action": "deny", "pattern": "explore"}],
+    [{"permission": "task *", "action": "allow", "pattern": "*"}],  # OpenCode: a trailing " *" also matches "task"
+    [{"permission": "ta?k", "action": "allow", "pattern": "*"}],
     None,
 ])
 def test_gemini_build_refuses_inherited_agent_rules_that_allow_subagents(spec, gemini_bound, monkeypatch, inherited):
@@ -991,6 +998,83 @@ def test_gemini_build_refuses_inherited_agent_rules_that_allow_subagents(spec, g
     with pytest.raises(ValueError, match="gemini_api_config_refused") as caught:
         opencode.build(_gemini_spec(spec), {})
     assert gemini_bound.keys["a"] not in str(caught.value)
+
+
+@pytest.mark.parametrize("inherited", [
+    [{"permission": "[t]ask", "action": "allow", "pattern": "*"}],  # OpenCode has no [...] classes: literal
+    [{"permission": "tasks", "action": "allow", "pattern": "*"}],
+    [{"permission": "task", "action": "allow", "pattern": "general"},
+     {"permission": "t*", "action": "deny", "pattern": "*"}],
+])
+def test_gemini_subagent_check_reads_rules_with_opencodes_own_wildcard(spec, gemini_bound, monkeypatch, inherited):
+    """Defect class (review F6, round 4): the check matches rule names with fnmatch, not OpenCode's wildcard, so a
+    rule OpenCode never applies to ``task`` decides the check (or one it applies is missed)."""
+    monkeypatch.setattr(opencode, "_agent_rules", lambda env, cwd: _launch_rules(env, cwd, inherited))
+    assert opencode.build(_gemini_spec(spec), {}).argv
+
+
+@pytest.mark.parametrize(("value", "pattern", "matches"), [
+    ("task", "task", True), ("task", "*", True), ("task", "t*", True), ("task", "ta?k", True),
+    ("task", "task *", True), ("task --fixture", "task *", True), ("task", "[t]ask", False),
+    ("task", "tas", False), ("task", "task.", False), ("ta.k", "ta.k", True), ("taxk", "ta.k", False),
+    ("a/b", "a\\b", True), ("task", "TASK", False),
+])
+def test_opencode_wildcard_matches_like_opencode(value, pattern, matches):
+    """Defect class (review F6, round 4): a pattern OpenCode 1.19.6 reads one way is read another way here, so a
+    rule that allows subagents passes the check. Cases follow OpenCode's ``Wildcard.match``."""
+    assert opencode._opencode_wildcard(value, pattern) is matches
+
+
+@pytest.mark.parametrize(("mode", "admitted"), [("primary", True), ("all", True), ("subagent", False), (None, False)])
+def test_gemini_build_refuses_when_opencode_would_run_another_agent(spec, gemini_bound, monkeypatch, mode, admitted):
+    """Defect class (review F6, round 4): the pinned agent is configured as a subagent (or its mode is unreadable),
+    so ``opencode run --agent build`` falls back to the default agent, whose permissions the check never read."""
+    real_run = subprocess.run
+
+    def fake_run(argv, *args, **kwargs):
+        if list(argv[:3]) != ["opencode", "debug", "agent"]:
+            return real_run(argv, *args, **kwargs)
+        agent = {"name": "build", "permission": _launch_rules(kwargs["env"], kwargs["cwd"])}
+        if mode is not None:
+            agent["mode"] = mode
+        return subprocess.CompletedProcess(argv, 0, json.dumps(agent), "")
+
+    monkeypatch.setattr(opencode, "_agent_rules", _unpatched_agent_rules)
+    monkeypatch.setattr(opencode.subprocess, "run", fake_run)
+    if admitted:
+        assert opencode.build(_gemini_spec(spec), {}).argv
+    else:
+        with pytest.raises(ValueError, match="gemini_api_config_refused: OpenCode's pinned agent"):
+            opencode.build(_gemini_spec(spec), {})
+
+
+@pytest.mark.parametrize("settles_after", ["directory_scan", "live_read"])
+def test_gemini_credit_never_misses_a_run_settling_between_its_two_reads(gemini_bound, monkeypatch, settles_after):
+    """Defect class (review F7, round 4): a run live with a record written before the Billing reading settles after
+    the write-time-filtered directory scan passed it and before the live-record read, so neither read counts it."""
+    from lu_machinery.fleet import prepaid_status
+
+    observed = datetime.now(UTC) - timedelta(minutes=1)
+    _bind(gemini_bound, observed_at=observed.isoformat().replace("+00:00", "Z"))
+    started = observed - timedelta(minutes=30)
+    _gemini_run(gemini_bound.tasks, "live", started, status="running", usage=None)
+    old = (observed - timedelta(minutes=20)).timestamp()
+    os.utime(gemini_bound.tasks / "live.json", (old, old))
+
+    def settle():  # its spend after the reading is unknown: a straddling run never prices
+        _gemini_run(gemini_bound.tasks, "live", started, finished_at=datetime.now(UTC).isoformat())
+
+    def after(read):
+        def wrapped(*args, **kwargs):
+            yield from read(*args, **kwargs)
+            settle()
+        return wrapped
+
+    name = "iter_task_record_stats" if settles_after == "directory_scan" else "_active_records"
+    monkeypatch.setattr(prepaid_status, name, after(getattr(prepaid_status, name)))
+    row = prepaid_status.gemini_api_credit_estimate(gemini_bound.tasks, now=datetime.now(UTC), account="a")
+    assert (row["balance_probe_state"], row["status"], row["unpriced_runs"], row["estimated_remaining_usd"]) == (
+        "incomplete_estimate", "unknown", 1, None)
 
 
 def test_gemini_credit_reads_live_runs_written_before_the_reading(gemini_bound):
@@ -1023,6 +1107,28 @@ def test_gemini_credit_never_prices_partial_usage(gemini_bound, status):
     row = prepaid_status.gemini_api_credit_estimate(gemini_bound.tasks, now=datetime.now(UTC), account="a")
     assert (row["balance_probe_state"], row["unpriced_runs"], row["estimated_remaining_usd"]) == (
         "incomplete_estimate", 1, None)
+
+
+def test_gemini_credit_never_prices_a_provider_failure_settled_done_by_merged_delivery(gemini_bound, monkeypatch):
+    """Defect class (review F9, round 4): the worker settles a provider failure as ``done`` once its pull request is
+    found merged, and the meter prices that run's partial usage as if every step had finished."""
+    from lu_machinery.fleet import prepaid_status
+
+    _gemini_run(gemini_bound.tasks, "rescued", datetime.now(UTC), status="failed", error="opencode terminal failure",
+                provider_terminal_failure=True, mode="workspace-write", worktree_dirty_on_exit=False, commits_ahead=0)
+    record = json.loads((gemini_bound.tasks / "rescued.json").read_text(encoding="utf-8"))
+    monkeypatch.setattr(worker.ownership, "effective_scope", lambda record: ())
+    monkeypatch.setattr(worker.git, "merged_delivery", lambda record: {
+        "repo": "org/repo", "number": 7, "merge_sha": "f" * 40, "paths": []})
+    worker._enforce_delivery(record)
+    assert (record["status"], record["provider_terminal_failure"], record["delivery_pr"]) == ("done", True, "org/repo#7")
+    (gemini_bound.tasks / "rescued.json").write_text(json.dumps(record), encoding="utf-8")
+    row = prepaid_status.gemini_api_credit_estimate(gemini_bound.tasks, now=datetime.now(UTC), account="a")
+    assert (row["balance_probe_state"], row["unpriced_runs"], row["estimated_remaining_usd"]) == (
+        "incomplete_estimate", 1, None)
+    _gemini_run(gemini_bound.tasks, "rescued", datetime.now(UTC))  # the same run, clean: priced
+    row = prepaid_status.gemini_api_credit_estimate(gemini_bound.tasks, now=datetime.now(UTC), account="a")
+    assert (row["balance_probe_state"], row["usage_usd"]) == ("ok", 6.15)
 
 
 def test_gemini_credit_counts_from_the_exact_billing_reading(gemini_bound):

@@ -2043,6 +2043,7 @@ def _write_gemini_api_run(tasks: Path, name: str, started: datetime, provider: s
         "schema_version": 2, "task_id": name, "run_nonce": f"fixture-{name}", "agent": "opencode",
         "provider": provider, "model": "gemini-4-neon-high", "status": "done", "started_at": started.isoformat(),
         "usage": {"input": 1_000_000, "output": 100_000, "reasoning": 100_000, "cache": {"read": 1_000_000, "write": 0}},
+        "provider_terminal_failure": False,
         **overrides,
     }
     (tasks / f"{name}.json").write_text(json.dumps(record), encoding="utf-8")

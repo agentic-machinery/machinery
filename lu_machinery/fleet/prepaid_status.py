@@ -76,12 +76,16 @@ def _gemini_api_run_cost(record: Mapping[str, Any]) -> Decimal | None:
     """OpenCode's summed step tokens: uncached input, output, reasoning and cache read/write, all disjoint.
 
     Only a ``done`` run's usage is complete: OpenCode reports tokens when a step finishes, so a run that
-    ended any other way may have paid for a request whose step never finished. It reads unpriced.
+    ended any other way may have paid for a request whose step never finished. It reads unpriced. So does a
+    provider failure that merged delivery settled as ``done``: the worker keeps ``provider_terminal_failure``
+    true (and ``provider_terminal_status``) on it, and its usage is the same partial subtotal.
     """
     usage = record.get("usage")
     if usage is None and isinstance(record.get("never_started_reason"), str) and record["never_started_reason"]:
         return Decimal(0)
     if not isinstance(usage, dict) or record.get("status") != "done":
+        return None
+    if record.get("provider_terminal_failure") is not False or "provider_terminal_status" in record:
         return None
     # The endpoint serves one model (its dispatch refuses any other), so the endpoint sets the price.
     prices = _GEMINI_API_PRICES
@@ -140,7 +144,10 @@ def _estimate_spend(
     """Fill ``row`` from dispatch records of runs started at or after ``since`` (an aware instant).
 
     The scan skips record files last written before ``since``. ``always_read`` yields records to consider
-    even so (a live run's record can keep its pre-``since`` write time until it settles).
+    even so (a live run's record can keep its pre-``since`` write time until it settles). They are read first:
+    a run live at that read is counted from it, and one that settled before it was last written at settlement
+    (after ``since`` if it ran past ``since``), so the directory scan that follows reads it. No run can settle
+    unseen between the two reads.
     """
     row["starts_on"] = since.astimezone(UTC).date().isoformat()
     if since > now:
@@ -177,6 +184,13 @@ def _estimate_spend(
             if is_today:
                 today += cost
 
+    counted_live: set[str] = set()
+    if always_read is not None:
+        for path, record in always_read():
+            if (metered := run_of(path, record)) is not None:
+                counted_live.add(os.fspath(path))
+                count(metered)
+
     directory_key = os.fspath(tasks_dir)
     last = _last_runs.get(meter)
     previous = last[1] if last is not None and last[0] == directory_key else {}
@@ -203,11 +217,8 @@ def _estimate_spend(
             read_errors += 1
             continue
         current[key] = (stamp, metered)
-        count(metered)
-    if always_read is not None:
-        for path, record in always_read():
-            if os.fspath(path) not in current:  # a version the scan skipped as written before ``since``
-                count(run_of(path, record))
+        if key not in counted_live:  # its live version already counted this run
+            count(metered)
 
     _last_runs[meter] = (directory_key, current)
     incomplete = bool(unknown or read_errors)
