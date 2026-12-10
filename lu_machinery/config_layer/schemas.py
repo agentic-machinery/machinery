@@ -8,6 +8,7 @@ dotted key path on any schema, type, range, or unknown-key violation.
 from __future__ import annotations
 
 import math
+import re
 from collections.abc import Callable, Mapping
 from pathlib import Path
 from typing import Any, NoReturn
@@ -616,7 +617,170 @@ def _validate_launcher_stream_aliases(data: Any, file_path: Path) -> None:
             _fail(file_path, f"line:{line_no}", "expected at least two non-empty tab-separated columns")
 
 
+_RESERVE_KEY_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,31}:(?:read-only|orchestrator|workspace-write|danger)$")
+_CHANNEL_NAME_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,63}$")
+_ADMISSION_KEYS = frozenset({
+    "max_live_write_workers",
+    "write_scaler",
+    "max_live_orchestrators",
+    "max_children_per_turn",
+    "max_live_write_workers_per_meter",
+    "max_live_write_workers_per_meter_unknown",
+    "min_meter_launch_interval_s",
+    "min_mem_available_gib",
+    "max_load_per_cpu",
+    "worker_mem_reserve_gib",
+    "worker_mem_reserve_matrix_gib",
+    "class_peaks",
+    "decay",
+    "test_slot_mem_gib",
+    "write_admission_headroom_gib",
+    "max_test_slot_queue",
+    "disk",
+    "release_hold_s",
+    "disk_alert",
+})
+
+
+def _validate_admission_limits(data: Any, file_path: Path) -> None:
+    root = _require_dict(data, file_path, "<root>")
+    _check_keys(
+        root,
+        file_path,
+        "",
+        required=frozenset({"schema_version", "admission"}),
+        allowed=frozenset({"schema_version", "admission"}),
+    )
+    if root["schema_version"] != "admission-limits.v1":
+        _fail(file_path, "schema_version", f"must be 'admission-limits.v1', got {root['schema_version']!r}")
+    adm = _require_dict(root["admission"], file_path, "admission")
+    _check_keys(adm, file_path, "admission", required=_ADMISSION_KEYS, allowed=_ADMISSION_KEYS)
+    _require_int(adm["max_live_write_workers"], file_path, "admission.max_live_write_workers", min_val=0)
+    scaler = adm["write_scaler"]
+    if scaler is not None:
+        scaler_map = _require_dict(scaler, file_path, "admission.write_scaler")
+        _check_keys(
+            scaler_map,
+            file_path,
+            "admission.write_scaler",
+            required=frozenset({"floor", "ceiling", "cadence_s"}),
+            allowed=frozenset({"floor", "ceiling", "cadence_s"}),
+        )
+        floor = _require_int(scaler_map["floor"], file_path, "admission.write_scaler.floor", min_val=1)
+        ceiling = _require_int(scaler_map["ceiling"], file_path, "admission.write_scaler.ceiling", min_val=1)
+        if floor > ceiling:
+            _fail(
+                file_path,
+                "admission.write_scaler.floor",
+                f"must be <= ceiling ({ceiling}), got {floor}",
+            )
+        _require_int(scaler_map["cadence_s"], file_path, "admission.write_scaler.cadence_s", min_val=1, max_val=3600)
+    _require_int(adm["max_live_orchestrators"], file_path, "admission.max_live_orchestrators", min_val=0)
+    _require_int(adm["max_children_per_turn"], file_path, "admission.max_children_per_turn", min_val=0)
+    _require_int(
+        adm["max_live_write_workers_per_meter"],
+        file_path,
+        "admission.max_live_write_workers_per_meter",
+        min_val=0,
+    )
+    _require_int(
+        adm["max_live_write_workers_per_meter_unknown"],
+        file_path,
+        "admission.max_live_write_workers_per_meter_unknown",
+        min_val=1,
+    )
+    _require_number(adm["min_meter_launch_interval_s"], file_path, "admission.min_meter_launch_interval_s", min_val=0.0)
+    _require_number(adm["min_mem_available_gib"], file_path, "admission.min_mem_available_gib", min_val=0.0)
+    _require_number(adm["max_load_per_cpu"], file_path, "admission.max_load_per_cpu", min_val=0.0)
+    _require_number(adm["worker_mem_reserve_gib"], file_path, "admission.worker_mem_reserve_gib", min_val=0.0)
+    matrix = _require_dict(adm["worker_mem_reserve_matrix_gib"], file_path, "admission.worker_mem_reserve_matrix_gib")
+    for key, val in matrix.items():
+        if not isinstance(key, str) or not _RESERVE_KEY_RE.fullmatch(key):
+            _fail(
+                file_path,
+                f"admission.worker_mem_reserve_matrix_gib.{key}",
+                f"key {key!r} must match '<provider>:<mode>'",
+            )
+        _require_number(val, file_path, f"admission.worker_mem_reserve_matrix_gib.{key}", min_val=0.0)
+    class_peaks = _require_dict(adm["class_peaks"], file_path, "admission.class_peaks")
+    _check_keys(
+        class_peaks,
+        file_path,
+        "admission.class_peaks",
+        required=frozenset({"percentile", "window_days", "min_samples"}),
+        allowed=frozenset({"percentile", "window_days", "min_samples"}),
+    )
+    _require_number(
+        class_peaks["percentile"],
+        file_path,
+        "admission.class_peaks.percentile",
+        exclusive_min=0.0,
+        max_val=100.0,
+    )
+    _require_int(class_peaks["window_days"], file_path, "admission.class_peaks.window_days", min_val=1)
+    _require_int(class_peaks["min_samples"], file_path, "admission.class_peaks.min_samples", min_val=1)
+    decay = _require_dict(adm["decay"], file_path, "admission.decay")
+    _check_keys(
+        decay,
+        file_path,
+        "admission.decay",
+        required=frozenset({"warmup_s", "peak_window_s", "margin", "floor_gib"}),
+        allowed=frozenset({"warmup_s", "peak_window_s", "margin", "floor_gib"}),
+    )
+    _require_number(decay["warmup_s"], file_path, "admission.decay.warmup_s", min_val=0.0)
+    _require_int(decay["peak_window_s"], file_path, "admission.decay.peak_window_s", min_val=1)
+    _require_number(decay["margin"], file_path, "admission.decay.margin", min_val=1.0)
+    _require_number(decay["floor_gib"], file_path, "admission.decay.floor_gib", min_val=0.0)
+    _require_number(adm["test_slot_mem_gib"], file_path, "admission.test_slot_mem_gib", min_val=0.0)
+    _require_number(adm["write_admission_headroom_gib"], file_path, "admission.write_admission_headroom_gib", min_val=0.0)
+    _require_int(adm["max_test_slot_queue"], file_path, "admission.max_test_slot_queue", min_val=0)
+    disk = _require_dict(adm["disk"], file_path, "admission.disk")
+    _check_keys(
+        disk,
+        file_path,
+        "admission.disk",
+        required=frozenset({"alert_pct", "reap_pct", "refuse_pct"}),
+        allowed=frozenset({"alert_pct", "reap_pct", "refuse_pct"}),
+    )
+    _require_number(disk["alert_pct"], file_path, "admission.disk.alert_pct", min_val=0.0, max_val=100.0)
+    reap_pct = _require_number(disk["reap_pct"], file_path, "admission.disk.reap_pct", min_val=0.0, max_val=100.0)
+    refuse_pct = _require_number(disk["refuse_pct"], file_path, "admission.disk.refuse_pct", min_val=0.0, max_val=100.0)
+    if reap_pct >= refuse_pct:
+        _fail(
+            file_path,
+            "admission.disk.reap_pct",
+            f"must be strictly below refuse_pct ({refuse_pct:g}), got {reap_pct:g}",
+        )
+    _require_number(
+        adm["release_hold_s"],
+        file_path,
+        "admission.release_hold_s",
+        exclusive_min=0.0,
+        max_val=3600.0,
+    )
+    disk_alert = _require_dict(adm["disk_alert"], file_path, "admission.disk_alert")
+    _check_keys(
+        disk_alert,
+        file_path,
+        "admission.disk_alert",
+        required=frozenset({"interval_s", "retry_s", "channel", "publish_timeout_s"}),
+        allowed=frozenset({"interval_s", "retry_s", "channel", "publish_timeout_s"}),
+    )
+    _require_number(disk_alert["interval_s"], file_path, "admission.disk_alert.interval_s", exclusive_min=0.0)
+    _require_number(disk_alert["retry_s"], file_path, "admission.disk_alert.retry_s", exclusive_min=0.0)
+    channel = _require_str(disk_alert["channel"], file_path, "admission.disk_alert.channel")
+    if not _CHANNEL_NAME_RE.fullmatch(channel):
+        _fail(file_path, "admission.disk_alert.channel", f"invalid channel name {channel!r}")
+    _require_number(
+        disk_alert["publish_timeout_s"],
+        file_path,
+        "admission.disk_alert.publish_timeout_s",
+        exclusive_min=0.0,
+    )
+
+
 _BUILTIN_SCHEMAS: dict[str, ValidatorFn] = {
+    "admission_limits.yaml": _validate_admission_limits,
     "agent_budgets.yaml": _validate_agent_budgets,
     "agent_fallback_substitutions.yaml": _validate_agent_fallback_substitutions,
     "agent_runtime_failover.yaml": _validate_agent_runtime_failover,

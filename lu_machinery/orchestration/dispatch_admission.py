@@ -162,7 +162,7 @@ from typing import Any
 
 if __package__ in (None, ""):  # run as a file: put the repository root on sys.path
     sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
-from lu_machinery import config
+from lu_machinery import config, config_layer
 from lu_machinery.common import json_depth, test_slots
 from lu_machinery.orchestration import admission_shadow, pool_headroom, product_policy, task_record_store, worktree_prep
 from lu_machinery.orchestration.dispatch_isolation import SLICE_UNIT, slice_usage_clause
@@ -243,7 +243,7 @@ ENV_DISK_ALERT_USED_PERCENT = "DISPATCH_DISK_ALERT_USED_PERCENT"
 ENV_RELEASE_HOLD_S = "DISPATCH_RELEASE_HOLD_S"
 # The hold's own launches name its nonce here; every other launch is held while the hold is active.
 ENV_RELEASE_HOLD_NONCE = "LU_RELEASE_HOLD_NONCE"
-_DEFAULT_WORKER_MEM_RESERVE_GIB = 2.5
+_DEFAULT_WORKER_MEM_RESERVE_GIB = config.DISPATCH_WORKER_MEM_RESERVE_GIB
 _RESERVE_MODES = frozenset({"read-only", "orchestrator", "workspace-write", "danger"})
 _DECAYABLE_RESERVE_MODES = frozenset({"read-only", "orchestrator"})
 # Write-capable classes decay only while the test-slot pool attributes their test bursts (admission-reserve-fix).
@@ -252,11 +252,11 @@ _RESERVE_KEY_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,31}:(?:read-only|orchestrat
 _DEFAULT_WORKER_MEM_RESERVE_MATRIX_GIB: tuple[tuple[str, float], ...] = tuple(
     sorted((key, float(value)) for key, value in config.DISPATCH_WORKER_MEM_RESERVE_MATRIX_GIB.items())
 )
-_DEFAULT_MAX_TEST_SLOT_QUEUE = 4
-_DEFAULT_DISK_REAP_USED_PERCENT = 85.0
-_DEFAULT_DISK_REFUSE_USED_PERCENT = 90.0
-_DEFAULT_DISK_ALERT_USED_PERCENT = 75.0
-_DEFAULT_RELEASE_HOLD_S = 900.0
+_DEFAULT_MAX_TEST_SLOT_QUEUE = config.DISPATCH_MAX_TEST_SLOT_QUEUE
+_DEFAULT_DISK_REAP_USED_PERCENT = config.DISPATCH_DISK_REAP_USED_PERCENT
+_DEFAULT_DISK_REFUSE_USED_PERCENT = config.DISPATCH_DISK_REFUSE_USED_PERCENT
+_DEFAULT_DISK_ALERT_USED_PERCENT = config.DISPATCH_DISK_ALERT_USED_PERCENT
+_DEFAULT_RELEASE_HOLD_S = config.DISPATCH_RELEASE_HOLD_S
 # The setting's ceiling: no value, typo included, holds the fleet for longer than an hour.
 _MAX_RELEASE_HOLD_S = 3600.0
 
@@ -279,11 +279,11 @@ _POOL_HWM_BUCKET = "latest_bucket"
 _POOL_HWM_MAX_BYTES = 1024 * 1024
 _POOL_HWM_LOCK_TIMEOUT_S = 2.0
 _POOL_HWM_LOCK_POLL_S = 0.01
-DISK_ALERT_INTERVAL_S = 6 * 3600.0
-DISK_ALERT_RETRY_S = 15 * 60.0
-DISK_ALERT_CHANNEL = "epics"
+DISK_ALERT_INTERVAL_S = config.DISPATCH_DISK_ALERT_INTERVAL_S
+DISK_ALERT_RETRY_S = config.DISPATCH_DISK_ALERT_RETRY_S
+DISK_ALERT_CHANNEL = config.DISPATCH_DISK_ALERT_CHANNEL
 DISK_ALERT_SENDER = "dispatch-admission"
-DISK_ALERT_PUBLISH_TIMEOUT_S = 30.0
+DISK_ALERT_PUBLISH_TIMEOUT_S = config.DISPATCH_DISK_ALERT_PUBLISH_TIMEOUT_S
 
 # The disk guard protects worktree creation; a dispatch that reuses an
 # existing worktree adds no checkout and skips it.
@@ -398,6 +398,12 @@ class Thresholds:
     test_slot_mem_gib: float = config.DISPATCH_TEST_SLOT_MEM_GIB
     write_admission_headroom_gib: float = config.DISPATCH_WRITE_ADMISSION_HEADROOM_GIB
     write_scaler: WriteScalerConfig | None = None
+    _max_live_orchestrators_ceiling: int = field(
+        default=config.DISPATCH_MAX_LIVE_ORCHESTRATORS, repr=False, compare=False
+    )
+    _max_children_per_turn_ceiling: int = field(
+        default=config.DISPATCH_MAX_CHILDREN_PER_TURN, repr=False, compare=False
+    )
 
     def __post_init__(self) -> None:
         unknown_cap = self.max_live_write_workers_per_meter_unknown
@@ -406,8 +412,8 @@ class Thresholds:
                 f"{ENV_MAX_LIVE_WRITE_WORKERS_PER_METER_UNKNOWN}={unknown_cap!r} must be a positive whole number"
             )
         for env_name, cap, ceiling in (
-            (ENV_MAX_LIVE_ORCHESTRATORS, self.max_live_orchestrators, config.DISPATCH_MAX_LIVE_ORCHESTRATORS),
-            (ENV_MAX_CHILDREN_PER_TURN, self.max_children_per_turn, config.DISPATCH_MAX_CHILDREN_PER_TURN),
+            (ENV_MAX_LIVE_ORCHESTRATORS, self.max_live_orchestrators, self._max_live_orchestrators_ceiling),
+            (ENV_MAX_CHILDREN_PER_TURN, self.max_children_per_turn, self._max_children_per_turn_ceiling),
         ):
             if isinstance(cap, bool) or not isinstance(cap, int) or cap < 0 or cap > ceiling:
                 raise ValueError(f"{env_name}={cap!r} must be a whole number between 0 and {ceiling}")
@@ -906,29 +912,55 @@ def required_review_receipts(author_families: Iterable[str]) -> frozenset[str]:
     return load_product_policy().required_review_receipts(author_families)
 
 
-def config_defaults() -> Thresholds:
+def _load_admission_limits(environ: Mapping[str, str] | None = None) -> Mapping[str, Any]:
+    """Load the effective ``admission`` section from ``admission_limits.yaml`` (packaged + runtime override)."""
+    data = config_layer.load_config_data("admission_limits.yaml", env=environ)
+    admission: Mapping[str, Any] = data["admission"]
+    return admission
+
+
+def config_defaults(environ: Mapping[str, str] | None = None) -> Thresholds:
+    section = _load_admission_limits(environ)
+    disk = section["disk"]
+    decay = section["decay"]
+    raw_scaler = section["write_scaler"]
+    scaler = (
+        WriteScalerConfig(
+            floor=int(raw_scaler["floor"]),
+            ceiling=int(raw_scaler["ceiling"]),
+            cadence_s=int(raw_scaler["cadence_s"]),
+        )
+        if raw_scaler is not None
+        else None
+    )
+    max_orch = int(section["max_live_orchestrators"])
+    max_children = int(section["max_children_per_turn"])
     return Thresholds(
-        max_live_write_workers=int(config.DISPATCH_MAX_LIVE_WRITE_WORKERS),
-        min_mem_available_gib=float(config.DISPATCH_MIN_MEM_AVAILABLE_GIB),
-        max_load_per_cpu=float(config.DISPATCH_MAX_LOAD_PER_CPU),
-        worker_mem_reserve_gib=float(config.DISPATCH_WORKER_MEM_RESERVE_GIB),
-        max_test_slot_queue=int(config.DISPATCH_MAX_TEST_SLOT_QUEUE),
-        disk_reap_used_percent=float(config.DISPATCH_DISK_REAP_USED_PERCENT),
-        disk_refuse_used_percent=float(config.DISPATCH_DISK_REFUSE_USED_PERCENT),
-        disk_alert_used_percent=float(config.DISPATCH_DISK_ALERT_USED_PERCENT),
-        max_live_write_workers_per_meter=int(config.DISPATCH_MAX_LIVE_WRITE_WORKERS_PER_METER),
-        max_live_write_workers_per_meter_unknown=int(config.DISPATCH_MAX_LIVE_WRITE_WORKERS_PER_METER_UNKNOWN),
-        min_meter_launch_interval_s=float(config.DISPATCH_MIN_METER_LAUNCH_INTERVAL_S),
-        max_live_orchestrators=int(config.DISPATCH_MAX_LIVE_ORCHESTRATORS),
-        max_children_per_turn=int(config.DISPATCH_MAX_CHILDREN_PER_TURN),
+        max_live_write_workers=int(section["max_live_write_workers"]),
+        min_mem_available_gib=float(section["min_mem_available_gib"]),
+        max_load_per_cpu=float(section["max_load_per_cpu"]),
+        worker_mem_reserve_gib=float(section["worker_mem_reserve_gib"]),
+        max_test_slot_queue=int(section["max_test_slot_queue"]),
+        disk_reap_used_percent=float(disk["reap_pct"]),
+        disk_refuse_used_percent=float(disk["refuse_pct"]),
+        disk_alert_used_percent=float(disk["alert_pct"]),
+        max_live_write_workers_per_meter=int(section["max_live_write_workers_per_meter"]),
+        max_live_write_workers_per_meter_unknown=int(section["max_live_write_workers_per_meter_unknown"]),
+        min_meter_launch_interval_s=float(section["min_meter_launch_interval_s"]),
+        max_live_orchestrators=max_orch,
+        max_children_per_turn=max_children,
         worker_mem_reserve_matrix_gib=tuple(
-            sorted((key, float(value)) for key, value in config.DISPATCH_WORKER_MEM_RESERVE_MATRIX_GIB.items())
+            sorted((str(key), float(value)) for key, value in section["worker_mem_reserve_matrix_gib"].items())
         ),
-        worker_mem_warmup_s=float(config.DISPATCH_WORKER_MEM_WARMUP_S),
-        worker_mem_decay_margin=float(config.DISPATCH_WORKER_MEM_DECAY_MARGIN),
-        worker_mem_decay_floor_gib=float(config.DISPATCH_WORKER_MEM_DECAY_FLOOR_GIB),
-        test_slot_mem_gib=float(config.DISPATCH_TEST_SLOT_MEM_GIB),
-        write_admission_headroom_gib=float(config.DISPATCH_WRITE_ADMISSION_HEADROOM_GIB),
+        worker_mem_warmup_s=float(decay["warmup_s"]),
+        worker_mem_decay_margin=float(decay["margin"]),
+        worker_mem_decay_floor_gib=float(decay["floor_gib"]),
+        release_hold_s=float(section["release_hold_s"]),
+        test_slot_mem_gib=float(section["test_slot_mem_gib"]),
+        write_admission_headroom_gib=float(section["write_admission_headroom_gib"]),
+        write_scaler=scaler,
+        _max_live_orchestrators_ceiling=max_orch,
+        _max_children_per_turn_ceiling=max_children,
     )
 
 
@@ -1024,10 +1056,15 @@ def read_admission_env_file(path: Path | None) -> dict[str, str]:
     return parse_admission_env(text, _THRESHOLD_ENV_NAMES)
 
 
-def _write_scaler_config(env: Mapping[str, str]) -> WriteScalerConfig | None:
+def _write_scaler_config(
+    env: Mapping[str, str],
+    default: WriteScalerConfig | None = None,
+) -> WriteScalerConfig | None:
     settings = (ENV_WRITE_SCALER_FLOOR, ENV_WRITE_SCALER_CEILING, ENV_WRITE_SCALER_CADENCE_S)
-    if env.get(ENV_MAX_LIVE_WRITE_WORKERS, "").strip() or not any(env.get(key, "").strip() for key in settings):
+    if env.get(ENV_MAX_LIVE_WRITE_WORKERS, "").strip():
         return None
+    if not any(env.get(key, "").strip() for key in settings):
+        return default
     try:
         floor, ceiling, cadence_s = (int(env[key]) for key in settings)
     except (KeyError, ValueError):
@@ -1072,7 +1109,7 @@ def load_thresholds(environ: Mapping[str, str] | None = None) -> Thresholds:
         **file_env,
         **{k: v for k, v in process_env.items() if k in _THRESHOLD_ENV_NAMES and v.strip()},
     }
-    defaults = config_defaults()
+    defaults = config_defaults(process_env)
     interval = _env_number(env, ENV_MIN_METER_LAUNCH_INTERVAL_S, defaults.min_meter_launch_interval_s, integer=False)
     if not math.isfinite(interval):
         raise ValueError(f"{ENV_MIN_METER_LAUNCH_INTERVAL_S} must be finite")
@@ -1139,7 +1176,9 @@ def load_thresholds(environ: Mapping[str, str] | None = None) -> Thresholds:
         write_admission_headroom_gib=_env_number(
             env, ENV_WRITE_ADMISSION_HEADROOM_GIB, defaults.write_admission_headroom_gib, integer=False
         ),
-        write_scaler=_write_scaler_config(env),
+        write_scaler=_write_scaler_config(env, default=defaults.write_scaler),
+        _max_live_orchestrators_ceiling=defaults._max_live_orchestrators_ceiling,
+        _max_children_per_turn_ceiling=defaults._max_children_per_turn_ceiling,
     )
     validate_disk_watermarks(limits)
     return limits
@@ -1454,7 +1493,8 @@ def _load_and_update_pool_hwm(
             current_samples[key] = max(current_samples.get(key, 0), measured)
     if tasks_dir is None:
         return current_samples
-    bucket = math.floor(now.timestamp() / config.DISPATCH_WORKER_MEM_PEAK_WINDOW_S)
+    peak_window_s = int(_load_admission_limits()["decay"]["peak_window_s"])
+    bucket = math.floor(now.timestamp() / peak_window_s)
     state_path = tasks_dir / POOL_HWM_STATE_NAME
     lock_fd = None
     if write:
@@ -1476,7 +1516,7 @@ def _load_and_update_pool_hwm(
             if legacy is None:
                 existing = None
             elif written_at is not None:
-                legacy_bucket = math.floor(written_at / config.DISPATCH_WORKER_MEM_PEAK_WINDOW_S)
+                legacy_bucket = math.floor(written_at / peak_window_s)
                 existing = {_POOL_HWM_BUCKET: legacy_bucket}
                 for key in live_keys.values():
                     if key in legacy:
@@ -1531,14 +1571,15 @@ def _parse_class_peak_key(key: str) -> tuple[int, str, str] | None:
     return int(parts[0]), parts[1], parts[2]
 
 
-def _class_peak_days(now: datetime) -> tuple[int, int]:
+def _class_peak_days(now: datetime, *, window_days: int | None = None) -> tuple[int, int]:
     """The ``(oldest, newest)`` sample days an entry may carry at ``now``.
 
     The newest is one day ahead: an evaluation that read its clock just before midnight may reach the state after
     another has written the next day's entries, and must neither discard nor refuse them.
     """
     day = _class_peak_day(now)
-    return day - config.DISPATCH_WORKER_MEM_RESERVE_WINDOW_DAYS + 1, day + 1
+    days = int(_load_admission_limits()["class_peaks"]["window_days"]) if window_days is None else window_days
+    return day - days + 1, day + 1
 
 
 def _record_class_peaks(tasks_dir: Path, samples: Mapping[str, tuple[str, int]], *, now: datetime) -> None:
@@ -1604,7 +1645,11 @@ def measured_class_reserves(
     if existing is None:
         _logger.warning("dispatch admission: class peak state %s; using configured class reserves", err)
         return limits, {}
-    oldest, newest = _class_peak_days(now)
+    class_peaks = _load_admission_limits()["class_peaks"]
+    percentile = float(class_peaks["percentile"])
+    window = int(class_peaks["window_days"])
+    min_samples = int(class_peaks["min_samples"])
+    oldest, newest = _class_peak_days(now, window_days=window)
     peaks: dict[str, list[int]] = {}
     for key, value in existing.items():
         parsed = _parse_class_peak_key(key)
@@ -1618,10 +1663,8 @@ def measured_class_reserves(
             peaks.setdefault(parsed[1], []).append(value)
     derived = dict(matrix)
     basis: dict[str, str] = {}
-    percentile = config.DISPATCH_WORKER_MEM_RESERVE_PERCENTILE
-    window = config.DISPATCH_WORKER_MEM_RESERVE_WINDOW_DAYS
     for reserve_class, values in peaks.items():
-        if len(values) < config.DISPATCH_WORKER_MEM_RESERVE_MIN_SAMPLES:
+        if len(values) < min_samples:
             continue
         ordered = sorted(values)
         peak = ordered[max(math.ceil(percentile / 100 * len(ordered)), 1) - 1]
@@ -2017,6 +2060,9 @@ def post_disk_alert(body: str, idempotency_key: str) -> None:
     from lu_machinery.common.repo_root import state_root
 
     root = state_root()
+    disk_alert = _load_admission_limits()["disk_alert"]
+    channel = str(disk_alert["channel"])
+    publish_timeout_s = float(disk_alert["publish_timeout_s"])
     # -I: the state-root cwd must not shadow the installed release. Output is captured after exit.
     command = [
         sys.executable,
@@ -2025,7 +2071,7 @@ def post_disk_alert(body: str, idempotency_key: str) -> None:
         "lu_machinery.fleet_comms",
         "channel",
         "publish",
-        DISK_ALERT_CHANNEL,
+        channel,
         "-",
         "--sender",
         DISK_ALERT_SENDER,
@@ -2044,7 +2090,7 @@ def post_disk_alert(body: str, idempotency_key: str) -> None:
             capture_output=True,
             text=True,
             check=False,
-            timeout=DISK_ALERT_PUBLISH_TIMEOUT_S,
+            timeout=publish_timeout_s,
         )
     except (OSError, subprocess.TimeoutExpired) as exc:
         raise RuntimeError(f"fleet_comms publish could not run: {exc}") from exc
@@ -2100,6 +2146,19 @@ def maybe_alert_disk(
     used = check.probe.used_percent
     free = check.probe.free_gib
     try:
+        disk_alert = _load_admission_limits()["disk_alert"]
+        alert_interval_s = float(disk_alert["interval_s"])
+        alert_retry_s = float(disk_alert["retry_s"])
+        alert_channel = str(disk_alert["channel"])
+    except config_layer.ConfigLayerError as exc:
+        _logger.warning(
+            "dispatch admission: invalid disk_alert config override; falling back to packaged defaults: %s",
+            redact_paths(str(exc)),
+        )
+        alert_interval_s = DISK_ALERT_INTERVAL_S
+        alert_retry_s = DISK_ALERT_RETRY_S
+        alert_channel = DISK_ALERT_CHANNEL
+    try:
         tasks_dir.mkdir(parents=True, exist_ok=True)
         descriptor = os.open(tasks_dir / DISK_ALERT_STATE_NAME, os.O_CREAT | os.O_RDWR, 0o600)
     except OSError as exc:
@@ -2117,17 +2176,17 @@ def maybe_alert_disk(
         except ValueError as exc:
             _logger.warning("dispatch admission: disk alert state malformed: %s", exc)
             _write_alert_state(descriptor, {"failed_at": clock, "last_error": f"alert state malformed: {exc}"})
-            return f"epics alert failed: alert state malformed ({exc}); retry after {DISK_ALERT_RETRY_S / 60:g} min"
+            return f"epics alert failed: alert state malformed ({exc}); retry after {alert_retry_s / 60:g} min"
         if posted is not None and posted > clock:
             state, posted = {**state, "posted_at": clock}, clock
             _write_alert_state(descriptor, state)
-        if posted is not None and clock - posted < DISK_ALERT_INTERVAL_S:
+        if posted is not None and clock - posted < alert_interval_s:
             return f"epics alert already posted at {_iso_utc(posted)}"
         if failed is not None and failed > clock:
             state, failed = {**state, "failed_at": clock}, clock
             _write_alert_state(descriptor, state)
-        if failed is not None and clock - failed < DISK_ALERT_RETRY_S:
-            return f"epics alert failed at {_iso_utc(failed)}; retry after {DISK_ALERT_RETRY_S / 60:g} min"
+        if failed is not None and clock - failed < alert_retry_s:
+            return f"epics alert failed at {_iso_utc(failed)}; retry after {alert_retry_s / 60:g} min"
         verdict = "new write dispatches are REFUSED" if refused else "new write dispatches are still admitted"
         lines = [
             f"[dispatch-admission] disk {used:.1f}% used, {free:.1f} GiB free on the .worktrees filesystem "
@@ -2137,13 +2196,13 @@ def maybe_alert_disk(
         lines.append(
             "Act: remove settled dispatch worktrees with "
             f"`python -m {_PACKAGE}.worktree_claims remove` and clear other disk use. "
-            f"Next alert no sooner than {DISK_ALERT_INTERVAL_S / 3600:g} h from now."
+            f"Next alert no sooner than {alert_interval_s / 3600:g} h from now."
         )
         try:
             send("\n".join(lines) + "\n", f"dispatch-admission-disk:{_iso_utc(clock)}")
         except Exception as exc:  # an alert failure never blocks admission
             error = redact_paths(str(exc))
-            _logger.warning("dispatch admission: disk alert to %s failed: %s", DISK_ALERT_CHANNEL, error)
+            _logger.warning("dispatch admission: disk alert to %s failed: %s", alert_channel, error)
             _write_alert_state(descriptor, {**state, "failed_at": clock, "last_error": error[:300]})
             return f"epics alert failed: {error}"
         _write_alert_state(descriptor, {"posted_at": clock, "used_percent": round(used or 0.0, 2)})

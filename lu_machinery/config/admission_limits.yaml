@@ -1,0 +1,73 @@
+# Operational dispatch admission thresholds, memory reserves, decay parameters,
+# write-scaler defaults, disk watermarks, and disk-alert cadence.
+#
+# Override at runtime via the operator-owned config directory
+# (default /etc/machinery/config/admission_limits.yaml or $LU_CONFIG_DIR/admission_limits.yaml).
+# Precedence: packaged defaults < runtime override < dispatch-admission.env < explicit DISPATCH_* env vars.
+schema_version: admission-limits.v1
+
+admission:
+  max_live_write_workers: 2
+  # Optional adaptive write-worker scaler (null = fixed max_live_write_workers).
+  # When enabled as a mapping: {floor: int, ceiling: int, cadence_s: int}
+  # with 1 <= floor <= ceiling and 1 <= cadence_s <= 3600.
+  write_scaler: null
+  max_live_orchestrators: 2
+  max_children_per_turn: 4
+  max_live_write_workers_per_meter: 8
+  max_live_write_workers_per_meter_unknown: 2
+  min_meter_launch_interval_s: 30.0
+  min_mem_available_gib: 8.5
+  max_load_per_cpu: 1.0
+  worker_mem_reserve_gib: 2.5
+  worker_mem_reserve_matrix_gib:
+    agy:read-only: 0.6
+    gemini:read-only: 0.6
+    codex:read-only: 0.6
+    claude:read-only: 1.5
+    cursor:read-only: 1.0
+    grok:read-only: 1.0
+    opencode:read-only: 1.0
+    agy:orchestrator: 0.75
+    gemini:orchestrator: 0.75
+    codex:orchestrator: 0.75
+    claude:orchestrator: 0.85
+    cursor:orchestrator: 0.85
+    grok:orchestrator: 0.85
+    opencode:orchestrator: 0.85
+    agy:workspace-write: 2.0
+    gemini:workspace-write: 2.0
+    codex:workspace-write: 2.5
+    claude:workspace-write: 2.5
+    cursor:workspace-write: 2.0
+    grok:workspace-write: 2.0
+    opencode:workspace-write: 2.0
+    agy:danger: 2.0
+    gemini:danger: 2.0
+    codex:danger: 2.5
+    claude:danger: 2.5
+    cursor:danger: 2.0
+    grok:danger: 2.0
+    opencode:danger: 2.0
+  class_peaks:
+    percentile: 95.0
+    window_days: 7
+    min_samples: 20
+  decay:
+    warmup_s: 60.0
+    peak_window_s: 60
+    margin: 1.25
+    floor_gib: 0.25
+  test_slot_mem_gib: 0.5
+  write_admission_headroom_gib: 3.5
+  max_test_slot_queue: 4
+  disk:
+    alert_pct: 75.0
+    reap_pct: 85.0
+    refuse_pct: 90.0
+  release_hold_s: 900.0
+  disk_alert:
+    interval_s: 21600.0
+    retry_s: 900.0
+    channel: epics
+    publish_timeout_s: 30.0
