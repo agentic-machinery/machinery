@@ -27,7 +27,7 @@ Practices used:
    however small the diff: it goes to the designated panel before dispatch,
    never as a CTO "implementation fix".
 8. A plan the CTO seat will integrate is authored and reviewed by families other than the
-   seat's own wherever an eligible seat exists; the designated pair is the approval (P6),
+   seat's own wherever an eligible seat exists; the designated council is the approval (P6),
    not the default author.
 9. Design approval freezes scope after round 1: later rounds take testable points as
    conditions on named slices, and REJECT is kept for a wrong direction or an untestable risk.

@@ -70,7 +70,7 @@ qualification gate below is read against them; they do not qualify Gemini 4.
 | Ukrainian review | Admitted as formal review when the reviewer uses the Sources MCP. |
 | High-risk code/infra review | Admitted for Gemini 4 Neon High through native AGY alongside the Opus seats (operator orders GEMINI-TIERS-1119 and NEON-SOLTIER-1120). |
 | Critical code/infra review | Admitted for Gemini 4 Neon High through native AGY after the Sol and Opus seats, including security paths (operator order NEON-SOLTIER-1120, 2026-11-20). |
-| Design input and designated approval | Not admitted. Designated approval stays with Opus 5.5 and Sol 6.2. |
+| Design input and designated approval | Design input: not admitted. Designated approval: Gemini 4 Neon High is a member of the three-member council with Opus 5.5 and Sol 6.2 (operator decision, #2391; `operator-expectations.md` item 12). |
 
 ## Current source evidence and unresolved prerequisites
 
@@ -107,10 +107,10 @@ the missing native authority-review proof. The 2026-10-08 approval lifts the
 driver exclusion and admits low-risk and medium-risk code review; operator orders
 GEMINI-TIERS-1119 (2026-11-19) and NEON-SOLTIER-1120 (2026-11-20) admit Gemini 4
 Neon High for code and infra review at every risk tier, including critical and
-security paths, as a peer of Opus 5.5 and Sol 6.2. Design input and designated
-approval exclusions
-remain binding until Gemini 4 qualifies here, the necessary explicit policy
-clearance is given, and the implementation is reviewed. No fallback, guessed model ID, release
+security paths, as a peer of Opus 5.5 and Sol 6.2. An operator decision (#2391)
+seats Gemini 4 Neon High on the designated-approval council (`operator-expectations.md`
+item 12). The design-input exclusion remains binding until Gemini 4 qualifies here, the
+necessary explicit policy clearance is given, and the implementation is reviewed. No fallback, guessed model ID, release
 date, synthetic pass or prototype capability proof closes these gaps.
 
 ## 1. Prepare and freeze the packet

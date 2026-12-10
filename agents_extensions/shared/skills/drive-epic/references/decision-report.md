@@ -32,10 +32,11 @@ it (an attributed fetch, a run, a receipt), not only that it merged.
 
 ## Panel decisions
 
-Each decision with who approved it. Designated approval is Opus 5.5 and Sol 6.2, the
-non-author completing an advisor's proposal (operator-expectations.md item 12); panel voices
-advise and never replace it, and the author's family never approves its own
-proposal. A disagreement goes to the operator. The operator is informed; approved work does
+Each decision with who approved it. Designated approval is the council of Opus 5.5, Sol 6.2
+and Neon High (operator-expectations.md item 12): the member from the author's family is
+excluded and both remaining members approve; an author from no member's family needs two
+members. Panel voices advise and never replace it, and the author's family never approves its
+own proposal. A split goes to the operator. The operator is informed; approved work does
 not wait on the operator. Operator-only items (core.md P6) wait for the operator while
 independent work continues; list each as a residual with a workaround and the command output
 that shows it is operator-only.

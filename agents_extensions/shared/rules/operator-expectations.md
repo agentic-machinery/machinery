@@ -185,23 +185,24 @@ are the tie-breakers.
     contract.
 12. **Advisor / operator approval gate (binding) — new decisions only.** Agents must **not**
     invent or unilaterally adopt **new** architecture, local layout, process, or policy
-    without **present-tense approval** from the **operator** or **designated approval**: two
-    frontier families agree through the designated advisors, **Opus 5.5** (`claude-opus-5-5`)
-    and **Sol 6.2** (`gpt-6.2-sol`). When one of them authored the proposal, the other's
-    approval completes it; a proposal by any other agent (Gemini, Grok, Kimi or another seat)
-    needs both; if they disagree, the operator decides (#9583, #9616; roster may change — confirm via `/api/rules` / `model-assignment.md` when unsure;
+    without **present-tense approval** from the **operator** or **designated approval** by the
+    three-member council: **Opus 5.5** (`claude-opus-5-5`), **Sol 6.2** (`gpt-6.2-sol`) and
+    **Neon** (`gemini-4-neon-high`). The member from the author's family is excluded and both
+    remaining members must approve; a proposal by an author from no member's family (Grok or
+    another seat) needs two members; a split goes to the operator. Council approval is not
+    review of record (#9583, #9616, #2391; roster may change — confirm via `/api/rules` / `model-assignment.md` when unsure;
     do not treat stale digests as roster). Fable 5.1 is parked: not routed by default, explicit pin only; reintroduction or a successor model is an operator decision. The former Astra seat holds no advisory,
     approval or review role.
-    **Kimi models are retired (OO-58, #11327). Do not dispatch them.** Discussion/panels improve quality but do **not** replace advisor approval
-    for design. This gate governs *deciding*, not *implementing*: once the operator or an
-    advisor has ordered or approved the work, item 10 governs — drive it to a complete outcome
+    **Kimi models are retired (OO-58, #11327). Do not dispatch them.** Discussion/panels improve quality but do **not** replace council approval
+    for design. This gate governs *deciding*, not *implementing*: once the operator has
+    ordered the work or its council approval above is complete, item 10 governs — drive it to a complete outcome
     without re-opening a GO request. Routine implementation of already-queued work does not
-    need a new advisor turn. Slicing an already-approved user-visible outcome into PR-sized
+    need a new council turn. Slicing an already-approved user-visible outcome into PR-sized
     stages is item-10 disobedience, not an extra exemption from this gate; unrelated outcomes
     stay in other PRs.
     Violations: shipping
     helpers/layouts/process "for now", redefining primary-checkout semantics, flipping gates
-    without an advisor record, or citing this gate to pause already-decided implementation.
+    without an operator or council record, or citing this gate to pause already-decided implementation.
 13. **Adversarial quality & constructive criticism (No happy-path nonsense).** Every in-flight
     architecture review and code audit MUST lead with potential failure modes, missing edge cases,
     race conditions, and un-tested codepaths. Never output superficial praise or "happy path"
@@ -219,7 +220,7 @@ are the tie-breakers.
     substantive phase or epic kickoff, freeze a prompt that names the user-visible outcome,
     real-world or source denominator,
     non-goals, role map, independent held-out evaluation, stop/residual policy, and completion
-    vocabulary. A non-goal that shrinks the actual mission needs operator/advisor approval.
+    vocabulary. A non-goal that shrinks the actual mission needs operator or council approval.
 15. **Simplest adequate solution — adjust the code to the data, not the data to the code.** Before
     building, name the smallest change that achieves the user-visible outcome, and start there.
     Prefer changing code, config or a reader over migrating or reshaping data to fit existing code;

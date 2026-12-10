@@ -55,10 +55,11 @@ in every model call, plus instructions to run `lu-driver-state render --lane cto
   labelled NOT CHECKED with the command that would settle it. A documented limitation is a
   claim to probe. One observation is not a finding.
 - The operator is never a blocker for approved work (C-2836). New decisions need designated
-  approval (operator-expectations.md item 12): Opus 5.5 and Sol 6.2, where the non-author
-  completes an advisor's proposal and any other author needs both; if they disagree, the
-  operator decides. The panel never lets the author's family approve its own proposal; Muse
-  adds a third voice, never replacing the non-author advisor. Operator-only items (core.md
+  approval (operator-expectations.md item 12) from the council of Opus 5.5, Sol 6.2 and Neon
+  High: the member from the author's family is excluded and both remaining members approve;
+  an author from no member's family needs two members; a split goes to the operator. The
+  panel never lets the author's family approve its own proposal; other voices advise, never
+  replacing a council member. Operator-only items (core.md
   P6) wait for the operator while independent approved work continues; record each as a
   residual with a workaround. Before naming anything operator-only, verify it with a command
   and cite the output. Before asking the operator for a runbook's approval step, check the
