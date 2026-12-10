@@ -114,7 +114,7 @@ from lu_machinery.orchestration.task_record_store import (
     read_listed_task_record,
     task_archive_lock,
 )
-from lu_machinery.publish.github import CfVerdictRecord, Request, request_run
+from lu_machinery.publish.github import REVIEW_ROUND_EXTENSION_MARKER_PREFIX, CfVerdictRecord, Request, request_run
 from lu_machinery.review.app_bot_authorship import VERIFIED_APP_BOT, listing_app_bot_login, verified_app_bot_login
 from lu_machinery.review.language_lane import is_ukrainian_review
 from lu_machinery.review.model_catalog import (
@@ -2205,9 +2205,8 @@ def build_comment(
         raise RecordError("reviewed SHA must be a full 40-hex commit SHA")
     if review_mode not in {"cross_family", "red_team"}:
         raise RecordError("unsupported review mode")
-    reply = reply.replace(MARKER_PREFIX, "&lt;" + MARKER_PREFIX[1:])
-    if MARKER_PREFIX in reply:
-        raise RecordError("review reply contains reserved verdict marker")
+    for marker_prefix in (MARKER_PREFIX, REVIEW_ROUND_EXTENSION_MARKER_PREFIX):
+        reply = reply.replace(marker_prefix, "&lt;" + marker_prefix[1:])
     mode_field = " review_mode=red_team" if review_mode == "red_team" else ""
     history = tuple(sorted(set(unknown_history)))
     if history and (review_mode != "red_team" or not all(SHA.fullmatch(sha) for sha in history)):

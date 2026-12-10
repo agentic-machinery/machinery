@@ -1219,6 +1219,33 @@ def test_plain_publisher_comment_cannot_forge_cto_extension(verb, synthetic_opse
         )
 
 
+def test_verdict_publication_survives_quoted_review_authority_markers(synthetic_opsec):
+    """Defect class: a quoted marker blocks publication of an otherwise valid verdict."""
+    from lu_machinery.publish import github
+
+    extension = github.REVIEW_ROUND_EXTENSION_MARKER_PREFIX
+    reply = f"The code uses `{extension}` and `{github.CF_VERDICT_MARKER_PREFIX}`."
+    body = recorder.build_comment(
+        sha=SHA, task_id="review-one", started="2026-09-23T12:00:00.000001+00:00",
+        verdict="APPROVED", model=CURRENT_SOL, family="openai", reply=reply,
+    )
+    sent = []
+
+    def send(argv, **kwargs):
+        sent.append(json.loads(Path(argv[argv.index("--input") + 1]).read_text())["body"])
+        return subprocess.CompletedProcess(argv, 0, '{"id":42}', "")
+
+    result = github.publish(
+        "issue-comment-json", repo="unit/public", number=42, body=github.CfVerdictRecord(body), runner=send,
+    )
+
+    assert result.returncode == 0
+    assert sent == [body]
+    for prefix in (extension, github.CF_VERDICT_MARKER_PREFIX):
+        assert f"`&lt;{prefix[1:]}`" in sent[0]
+    assert sweep.parse_marker(sent[0])["sha"] == SHA
+
+
 @pytest.mark.usefixtures("configured_roots", "recorder_matcher", "agent_runtime_roots")
 @pytest.mark.parametrize(
     "risk,path",
