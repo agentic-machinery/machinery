@@ -1212,3 +1212,118 @@ def test_published_routing_facts_match_a_recomputation(monkeypatch, tmp_path):
     published = dict(record["routing_facts"])
     assert published.pop("credit_state") == facts.credit["state"]
     assert published == {key: value for key, value in facts.to_dict().items() if key != "credit"}
+
+
+# --- #2471: prepaid API credit pools ----------------------------------------
+
+
+def _api_credit_snapshot(now: datetime, renews_in_days: int = 10) -> dict:
+    renews = (now + timedelta(days=renews_in_days)).date().isoformat()
+    accounts = [{"account": account, "plan": {"status": "ok", "next_renewal_on": renews}}
+                for account in ("Claude a", "Claude b", "Codex a", "Codex b")]
+    return {"generated_at": now.isoformat(), "providers": [{"accounts": accounts}]}
+
+
+def _api_credit_tasks(monkeypatch, tmp_path: Path) -> Path:
+    binding = tmp_path / "codex-accounts.json"
+    binding.write_text(json.dumps({
+        "schema_version": 1,
+        "accounts": {"api": {"codex_home": str(tmp_path / "codex"), "budget_usd": 200}},
+    }), encoding="utf-8")
+    binding.chmod(0o600)
+    monkeypatch.setenv("LU_CODEX_ACCOUNTS_FILE", str(binding))
+    tasks = tmp_path / "batch_state" / "tasks"
+    tasks.mkdir(parents=True)
+    monkeypatch.setattr(subscriptions, "tasks_dir", lambda: tasks)
+    return tasks
+
+
+def _api_credit_run(tasks: Path, name: str, started: datetime, input_tokens: int = 1_000_000, **overrides) -> None:
+    """A Codex API-key run of gpt-6.2-sol; the default usage prices at 2.62 USD."""
+    usage = {"input_tokens": input_tokens, "cached_input_tokens": min(200_000, input_tokens),
+             "output_tokens": 100_000 if input_tokens == 1_000_000 else 0}
+    record = {"schema_version": 2, "task_id": name, "run_nonce": f"fixture-{name}", "agent": "codex",
+              "codex_account": "api", "status": "done", "model": "gpt-6.2-sol",
+              "started_at": started.isoformat(), "usage": usage, **overrides}
+    (tasks / f"{name}.json").write_text(json.dumps(record), encoding="utf-8")
+
+
+def test_api_credit_pools_report_route_and_cycle_spend_from_dispatch_tokens(monkeypatch, tmp_path):
+    """Defect class: a credit pool with recorded API-key dispatches still reads route null or spend unknown.
+
+    Also catches spend from the previous monthly cycle counted against this one, and a Claude
+    subscriber credit pool reported as a plain unmeasured pool or given a dispatch route although
+    Claude Code does not draw those credits.
+    """
+    now = datetime.now(UTC).replace(microsecond=0)
+    tasks = _api_credit_tasks(monkeypatch, tmp_path)
+    _api_credit_run(tasks, "this-cycle", now - timedelta(hours=1))
+    _api_credit_run(tasks, "subscription-run", now - timedelta(hours=1), codex_account="sub")
+    # Renewal is in 10 days, so the cycle began about 20 days ago; this run belongs to the last cycle.
+    _api_credit_run(tasks, "last-cycle", now - timedelta(days=25))
+    config = subscriptions.read_pace_config()  # the shipped pace file binds the route and the reading
+    pools = subscriptions.credit_pool_statuses(
+        _api_credit_snapshot(now), config, now=now, readings=subscriptions.PaceReadings())
+
+    codex = pools["codex:a:api_credit"]
+    assert codex["route"] == {"agent": "codex", "account": "api"} and codex["use"] == "dispatch"
+    assert codex["usage_usd"] == pytest.approx(2.62)
+    assert codex["balance"] == pytest.approx(200 - 2.62)
+    assert codex["unmeasured"] == ["burn"]  # one reading: no burn yet, never a guessed pace
+    public = state_router._public_credit_pool(codex)
+    assert (public["route"], public["usage_usd"], public["balance"]) == (
+        {"agent": "codex", "account": "api"}, pytest.approx(2.62), pytest.approx(197.38))
+
+    for pool in ("claude:a:api_credit", "claude:b:api_credit"):
+        claude = pools[pool]
+        assert (claude["route"], claude["status"], claude["pace_reason"]) == (None, "unknown", "claude_code_not_covered")
+        assert state_router._public_credit_pool(claude)["pace_reason"] == "claude_code_not_covered"
+    # Codex b has no API-key route: it stays a plain unmeasured report.
+    assert (pools["codex:b:api_credit"]["route"], pools["codex:b:api_credit"]["pace_reason"]) == (None, "unmeasured")
+
+    # An unpriced run in the cycle withholds the spend instead of understating it.
+    _api_credit_run(tasks, "unpriced", now - timedelta(minutes=30), model="unknown-model")
+    unpriced = subscriptions.credit_pool_statuses(_api_credit_snapshot(now), config, now=now)["codex:a:api_credit"]
+    assert (unpriced["usage_usd"], unpriced["balance"], unpriced["unmeasured"]) == (None, None, ["balance"])
+
+
+@pytest.mark.parametrize(("extra_runs", "reason"), [(0, "credit_expiring_unspent"), (8, "on_target")])
+def test_api_credit_pool_signals_credit_expiring_unspent_only_when_burn_trails_target(
+    monkeypatch, tmp_path, extra_runs, reason,
+):
+    """Defect class: credit that will expire unspent at renewal shows no typed signal, or a pool on pace raises it.
+
+    Renewal is 10 days out, so spending the balance needs about 0.42 percent of it per hour.
+    Two hours of a 0.02 USD run is far below that; eight full runs (about 21 USD) is above it.
+    """
+    now = datetime.now(UTC).replace(microsecond=0)
+    tasks = _api_credit_tasks(monkeypatch, tmp_path)
+    _api_credit_run(tasks, "first", now - timedelta(hours=3))
+    config = subscriptions.read_pace_config()
+    readings = subscriptions.PaceReadings()
+    baseline_at = now - timedelta(hours=2)
+    first = subscriptions.credit_pool_statuses(_api_credit_snapshot(now), config, now=baseline_at, readings=readings)
+    assert first["codex:a:api_credit"]["unmeasured"] == ["burn"]
+    _api_credit_run(tasks, "small", now - timedelta(hours=1), input_tokens=10_000)
+    for index in range(extra_runs):
+        _api_credit_run(tasks, f"busy-{index}", now - timedelta(hours=1))
+    snapshot = _api_credit_snapshot(now)
+    pool = subscriptions.credit_pool_statuses(snapshot, config, now=now, readings=readings)["codex:a:api_credit"]
+    assert (pool["status"], pool["pace_reason"], pool["unmeasured"]) == ("cool", reason, [])
+    assert (pool["pace_deficit_pct_per_hour"] > 0) is (reason == "credit_expiring_unspent")
+    assert state_router._public_credit_pool(pool)["pace_reason"] == reason
+
+    families = {family.name: family.samples for family in subscriptions.PoolPaceCollector(
+        lambda: snapshot, lambda: config, readings).collect()}
+    deficit = {s.labels["pool"]: s.value for s in families["monitor_credit_pool_pace_deficit_pct_per_hour"]}
+    assert (deficit["codex:a:api_credit"] > 0) is (reason == "credit_expiring_unspent")
+
+
+def test_token_estimate_reading_requires_a_usd_amount(tmp_path):
+    """Defect class: a token-estimate pool without a USD amount would serve a balance in the wrong unit or none."""
+    good = {"account": "Codex a", "use": "dispatch", "route": {"agent": "codex", "account": "api"}, "enabled": True,
+            "amount": 200, "unit": "USD", "reading": "codex_api_token_estimate", "renewal_anchor": None}
+    assert subscriptions._credit_model("codex:a:api_credit", good)["reading"] == "codex_api_token_estimate"
+    for bad in ({"amount": None}, {"unit": "credits"}):
+        with pytest.raises(subscriptions.PaceConfigError):
+            subscriptions._credit_model("codex:a:api_credit", {**good, **bad})

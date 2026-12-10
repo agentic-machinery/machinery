@@ -58,7 +58,9 @@ from prometheus_client.core import GaugeMetricFamily
 
 from lu_machinery.agent_runtime.agy_accounts import agy_accounts_configured
 from lu_machinery.common import json_depth
+from lu_machinery.common.task_store_paths import tasks_dir
 from lu_machinery.fleet import credit_lane
+from lu_machinery.fleet.prepaid_status import codex_api_credit_estimate
 
 from . import account_logins
 from .subscription_usage import (
@@ -645,7 +647,7 @@ POOL_PACE_REASONS = frozenset({
     "no_weekly_window", "not_reported", "no_pace", "last_to_reset_unknown", "no_account_row", "stale_reading",
     "runs_out_before_target", "behind_target", "on_target",
     # credit pools (:func:`credit_pool_status`)
-    "unmeasured", "credit_used_up",
+    "unmeasured", "credit_used_up", "credit_expiring_unspent", "claude_code_not_covered",
 })
 _EXHAUSTED_USED_PCT = credit_lane.SUBSCRIPTION_NEAR_CAP_USED_PCT  # the one routing near-cap line (#2216)
 _EARLY_RUNOUT_TOLERANCE_S = 3600
@@ -838,7 +840,9 @@ PACE_CONFIG_PATH = Path(__file__).resolve().parents[1] / "config" / "pool_pace.y
 PACE_CONFIG_SCHEMA = "pool-pace.v1"
 RESET_MODELS = ("fixed_anchor", "rolling")
 CREDIT_USES = ("dispatch", "api_batch")
-CREDIT_READINGS = ("plan_credits",)
+# plan_credits: the account row's measured credits. codex_api_token_estimate: the pool's amount less the
+# Codex API-key spend priced from dispatch token usage (:func:`codex_api_credit_estimate`) since the cycle start.
+CREDIT_READINGS = ("plan_credits", "codex_api_token_estimate")
 CREDIT_UNITS = ("USD", "credits")
 # What keeps a credit pool from being paced: its balance, its renewal date or its burn is not measured.
 CREDIT_UNMEASURED = ("balance", "target", "burn")
@@ -849,6 +853,10 @@ _RESET_JITTER_S = 300.0
 _EARLY_RESET_DROP_PCT = 5.0
 # A measured credit burn needs a baseline reading at least this old.
 _MIN_CREDIT_BURN_S = 3600.0
+# Anthropic's "API credits for Max, Ultra, and Team plans": these credits pay for the Claude API, Managed
+# Agents, the Claude Agent SDK and the Console playground, not Claude Code. No dispatch route draws them,
+# so an unmeasured pool of these accounts names that reason instead of the bare ``unmeasured``.
+_CLAUDE_CODE_NOT_COVERED_ACCOUNTS = frozenset({"Claude a", "Claude b"})
 # A window first read this soon after its start was watched from the start: no early reset was missed.
 _WATCHED_FROM_START_S = 3600.0
 # Where a pool's window start comes from (``window_start_source``): the meter's reset (a rolling
@@ -914,6 +922,9 @@ def _credit_model(pool: Any, raw: Any) -> dict[str, Any]:
         raise PaceConfigError("pace_config_invalid")
     amount = None if raw["amount"] is None else _number(raw["amount"])
     if raw["amount"] is not None and (amount is None or amount <= 0):
+        raise PaceConfigError("pace_config_invalid")
+    # The token estimate is a USD spend: the balance is the cycle's USD amount less it.
+    if raw["reading"] == "codex_api_token_estimate" and (amount is None or raw["unit"] != "USD"):
         raise PaceConfigError("pace_config_invalid")
     anchor = raw["renewal_anchor"]
     if anchor is not None and (not isinstance(anchor, str) or _moment(anchor) is None):
@@ -1052,6 +1063,33 @@ def _credit_renewal(plan: Mapping[str, Any], anchor: str | None, now: datetime) 
     return moment if moment > now else _next_monthly(moment, now)
 
 
+def _cycle_start(renewal: datetime) -> datetime | None:
+    """The start of the monthly cycle that ends at ``renewal``: one month earlier, its day clamped to the month's end."""
+    year, month = (renewal.year, renewal.month - 1) if renewal.month > 1 else (renewal.year - 1, 12)
+    if year < 1:
+        return None
+    return renewal.replace(year=year, month=month, day=min(renewal.day, calendar.monthrange(year, month)[1]))
+
+
+def _codex_api_spend(renewal: datetime, now: datetime) -> float | None:
+    """USD the Codex API-key dispatches spent in the cycle ending at ``renewal``, or ``None`` when not fully priced.
+
+    The existing dispatch-token estimate, counted from the cycle start's UTC date. It withholds
+    ``usage_usd`` for an unpriced or unreadable run, a missing account binding, invalid credit
+    settings or a cycle not yet started, so each of those leaves the pool unmeasured.
+    """
+    start = _cycle_start(renewal)
+    if start is None:
+        return None
+    environ = {**os.environ, "LU_CODEX_API_CREDIT_GRANTED_ON": start.date().isoformat()}
+    try:
+        estimate = codex_api_credit_estimate(tasks_dir(), now=now, environ=environ)
+    except Exception as exc:  # an unreadable task store leaves the pool unmeasured, never breaks the pool view
+        logging.getLogger(__name__).warning("codex API spend estimate unreadable: %s", type(exc).__name__)
+        return None
+    return _number(estimate.get("usage_usd"))
+
+
 def credit_pool_status(
     pool: str, model: Mapping[str, Any], row: Mapping[str, Any], *, now: datetime,
     readings: PaceReadings | None = None,
@@ -1061,13 +1099,17 @@ def credit_pool_status(
     ``cool`` needs a measured balance, a renewal date and a measured burn. Otherwise the pool is
     ``unknown``, its ``pace_reason`` is ``unmeasured`` and ``unmeasured`` names what is missing
     (:data:`CREDIT_UNMEASURED`). A used-up balance is ``near_cap``. Only a ``use: dispatch`` pool
-    has a ``route``; an ``api_batch`` pool is reported and never routed.
+    has a ``route``; an ``api_batch`` pool is reported and never routed. A ``codex_api_token_estimate``
+    pool reports the cycle's estimated spend as ``usage_usd`` and its balance as the amount less it.
+    A measured burn below the burn required to spend the balance by the target is the typed
+    ``credit_expiring_unspent`` reason: at that pace credit is lost at renewal. An unmeasured pool of
+    a Claude account with no reading is ``claude_code_not_covered`` (no dispatch route spends it).
     """
     renewal = _credit_renewal(_dict(row.get("plan")), model["renewal_anchor"], now)
     result: dict[str, Any] = {
         "account": model["account"], "use": model["use"], "route": model["route"], "unit": model["unit"],
         "amount": model["amount"], "status": "unknown", "pace_reason": "unmeasured", "unmeasured": [],
-        "balance": None, "target_at": _iso(renewal) if renewal else None,
+        "balance": None, "usage_usd": None, "target_at": _iso(renewal) if renewal else None,
         "required_burn_pct_per_hour": None, "burn_pct_per_hour": None, "pace_deficit_pct_per_hour": None,
     }
     reading, credits = _dict(row.get("reading")), _dict(row.get("credits"))
@@ -1076,11 +1118,19 @@ def credit_pool_status(
     if (model["reading"] == "plan_credits" and reading.get("status") == "fresh" and credits.get("status") == "ok"
             and credits.get("unit") == model["unit"]):
         balance = _number(credits.get("balance"))
+    elif model["reading"] == "codex_api_token_estimate" and renewal is not None:
+        spent = _codex_api_spend(renewal, now)
+        read_at = now
+        if spent is not None:
+            result["usage_usd"] = spent
+            balance = max(0.0, model["amount"] - spent)
     if balance is None or balance < 0 or read_at is None:
         result["unmeasured"].append("balance")
     if renewal is None:
         result["unmeasured"].append("target")
     if result["unmeasured"] or balance is None or read_at is None or renewal is None:
+        if model["reading"] is None and model["account"] in _CLAUDE_CODE_NOT_COVERED_ACCOUNTS:
+            result["pace_reason"] = "claude_code_not_covered"
         return result
     result["balance"] = balance
     if balance == 0:
@@ -1093,7 +1143,7 @@ def credit_pool_status(
         result["unmeasured"].append("burn")
         return result
     burn_pct = 100.0 * max(0.0, burn) / balance
-    result.update(status="cool", pace_reason="behind_target" if burn_pct < required else "on_target",
+    result.update(status="cool", pace_reason="credit_expiring_unspent" if burn_pct < required else "on_target",
                   burn_pct_per_hour=burn_pct, pace_deficit_pct_per_hour=required - burn_pct)
     return result
 

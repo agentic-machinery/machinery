@@ -66,14 +66,20 @@ subscription_pools:
 #                    only when that row has no renewal date; the pool then renews monthly from it.
 #   use              dispatch: the agent CLI route in `route` spends this credit, so it extends that
 #                    route's capacity. api_batch: only API or batch jobs (scripts, evals, Agent SDK
-#                    jobs) can spend it. Provider terms exclude agent CLI work, so it has no
-#                    dispatch route and appears only in the pace report and gauges.
+#                    jobs) can spend it, so it has no dispatch route and appears only in the pace
+#                    report and gauges. Claude's subscriber API credits do not cover Claude Code
+#                    (Anthropic, "API credits for Max, Ultra, and Team plans"): their pools read
+#                    pace_reason claude_code_not_covered until a reading is configured.
 #   route            the dispatch route of a `use: dispatch` pool; null for api_batch.
 #   enabled          false keeps a slot configured but out of routing, the report and alerts.
 #   amount, unit     the credit granted each cycle (null when only the measured balance is known).
 #   reading          the measured balance. plan_credits is the account row's `credits` block
-#                    (CodexBar credits.remaining, in credits). null means no balance is measured:
+#                    (CodexBar credits.remaining, in credits). codex_api_token_estimate is `amount`
+#                    less the Codex API-key spend priced from dispatch token usage since the cycle
+#                    start (served as usage_usd; unit USD). null means no balance is measured:
 #                    the pool reports `unmeasured` and its alert gauge fires.
+# A measured burn below the burn that spends the balance by its renewal reads pace_reason
+# credit_expiring_unspent (monitor_credit_pool_pace_deficit_pct_per_hour above 0).
 # A pool without a renewal date reports an unmeasured target and its alert gauge fires.
 credit_pools:
   "claude:a:api_credit":
@@ -95,14 +101,15 @@ credit_pools:
     unit: USD
     reading: null
     renewal_anchor: null
+  # Codex account a's API key (dispatch label `api`) spends these credits.
   "codex:a:api_credit":
     account: Codex a
-    use: api_batch
-    route: null
+    use: dispatch
+    route: {agent: codex, account: api}
     enabled: true
     amount: 200
     unit: USD
-    reading: null
+    reading: codex_api_token_estimate
     renewal_anchor: null
   "codex:b:api_credit":
     account: Codex b
