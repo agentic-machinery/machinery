@@ -164,14 +164,14 @@ def test_detail_tracks_exact_version_attempt_and_replacement_pr(release_monitor)
     assert client.get("/api/releases/v1/0.1.99").status_code == 404
 
 
-def test_monitor_switches_pipeline_to_selected_release(release_monitor, tmp_path):
-    """Defect class: the served dashboard fetches the wrong route or keeps showing the previous selection."""
+def test_monitor_switches_pipeline_to_selected_release(release_monitor):
+    """Defect class: the dashboard renders bare row text or keeps the previous release's pipeline."""
     client, _, _, _ = release_monitor
     page = client.get("/releases")
     assert page.status_code == 200
     assert '<a href="/releases" aria-current="page">Releases</a>' in page.text
     data = client.get("/api/releases/v1").json()
-    subprocess.run(
+    browser_test = subprocess.run(
         ["node", "-e", r"""
 const assert = require("node:assert/strict");
 const fs = require("node:fs");
@@ -186,18 +186,23 @@ elements["release-picker"] = {
 const scripts = html.split('<script src="/machinery.js"></script>')[1].split("<script>")[1].split("</script>")[0];
 const requested = [];
 const fetchJson = async url => { requested.push(url); return {data}; };
-const run = new Function("Machinery", "document", `${scripts}\nreturn loadReleases(page);`);
-run({...machinery, fetchJson}, {getElementById: id => elements[id]}).then(() => {
-  assert.equal(requested[0], "/api/releases/v1?page=1");
-  assert.match(elements["release-list"].innerHTML, /v0\.1\.112.*v0\.1\.111/s);
+async function checkPage() {
+  const run = new Function("Machinery", "document", scripts);
+  run({...machinery, fetchJson}, {getElementById: id => elements[id]});
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(requested, ["/api/releases/v1?page=1"]);
+  assert.match(elements["release-list"].innerHTML, /<tr><td>v0\.1\.112<\/td><td[^>]*>2026-12-10T22:35:57Z<\/td>/);
+  assert.match(elements["release-list"].innerHTML, /<tr><td>v0\.1\.111<\/td>/);
   assert.match(elements.pipeline.innerHTML, /v0\.1\.112/);
-  assert.match(elements.pipeline.innerHTML, /Installed on the main host.*Done/s);
+  assert.match(elements.pipeline.innerHTML, /<tr><td>Installed on the main host<\/td><td[^>]*>Done<\/td>/);
   elements["release-picker"].value = "0.1.111";
   elements["release-picker"].change();
   assert.match(elements.pipeline.innerHTML, /v0\.1\.111/);
-  assert.match(elements.pipeline.innerHTML, /Installed on the main host.*Unknown/s);
-}).catch(error => { process.stderr.write(String(error)); process.exitCode = 1; });
+  assert.match(elements.pipeline.innerHTML, /<tr><td>Installed on the main host<\/td><td[^>]*>Unknown<\/td>/);
+}
+checkPage().catch(error => { process.stderr.write(String(error)); process.exitCode = 1; });
 """],
         cwd=machinery_path("api/dashboards"), input=json.dumps({"html": page.text, "data": data}),
-        capture_output=True, check=True, text=True, timeout=10,
+        capture_output=True, check=False, text=True, timeout=10,
     )
+    assert browser_test.returncode == 0, browser_test.stderr

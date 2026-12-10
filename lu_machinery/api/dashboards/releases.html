@@ -45,7 +45,7 @@
 <script src="/machinery.js"></script>
 <script>
 "use strict";
-const {escapeHtml, labelled, safeHttpUrl, fetchJson} = Machinery;
+const {escapeHtml, labelled, safeHttpUrl, fetchJson, td, text} = Machinery;
 const API = "/api/releases/v1";
 const STAGES = {
   cut: "Release cut",
@@ -68,8 +68,8 @@ function showPipeline(release) {
     const stage = release.stages[key] || {};
     const link = safeHttpUrl(stage.link);
     return `<tr>${labelled([
-      escapeHtml(label), escapeHtml(STATES[stage.state] || "Unknown"), escapeHtml(stage.time || "Unknown"),
-      link ? `<a href="${escapeHtml(link)}" aria-label="${escapeHtml(label)} evidence">GitHub</a>` : "—",
+      text(label), text(STATES[stage.state] || "Unknown"), text(stage.time || "Unknown"),
+      td(link ? `<a href="${escapeHtml(link)}" aria-label="${escapeHtml(label)} evidence">GitHub</a>` : "—"),
     ], headers)}</tr>`;
   }).join("");
   const canaries = Object.entries(release.contract_canary).map(([route, result]) =>
@@ -87,8 +87,8 @@ function showPipeline(release) {
 function showReleases(releases) {
   const headers = ["Version", "Published (UTC)", "Release cut"];
   const body = releases.map(release => `<tr>${labelled([
-    `v${escapeHtml(release.version)}`, escapeHtml(release.published_at || "Unknown"),
-    escapeHtml(STATES[release.stages.cut.state] || "Unknown"),
+    text(`v${release.version}`), text(release.published_at || "Unknown"),
+    text(STATES[release.stages.cut.state] || "Unknown"),
   ], headers)}</tr>`).join("");
   const options = releases.map(release => {
     const version = escapeHtml(release.version);
