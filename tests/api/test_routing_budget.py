@@ -1332,6 +1332,25 @@ def test_claude_run_that_may_consult_the_advisor_marks_the_spend_a_lower_bound(m
     assert pool["claude:a:api_credit"]["spend_lower_bound"] is True
 
 
+def test_claude_dispatch_refused_before_launch_keeps_the_expiry_signal(monkeypatch, tmp_path):
+    """Defect class: a workspace-write Sonnet dispatch refused before Claude Code started, which spent
+    exactly nothing, marks the spend a lower bound and silences the pool's expiry signal for the cycle.
+    """
+    now = datetime.now(UTC).replace(microsecond=0)
+    tasks = _api_credit_tasks(monkeypatch, tmp_path)
+    config = subscriptions.read_pace_config()
+    readings = subscriptions.PaceReadings()
+    snapshot = _api_credit_snapshot(now)
+    subscriptions.credit_pool_statuses(snapshot, config, now=now - timedelta(hours=2), readings=readings, tasks=tasks)
+    _api_credit_run(tasks, "kk-refused", now - timedelta(hours=1), agent="claude", account="kk", status="failed",
+                    mode="workspace-write", model="claude-sonnet-5-5", resolved_model=None, resolved_model_known=False,
+                    usage=None, never_started_reason="worktree setup failed")
+    pool = subscriptions.credit_pool_statuses(snapshot, config, now=now, readings=readings,
+                                              tasks=tasks)["claude:a:api_credit"]
+    assert (pool["usage_usd"], pool["spend_lower_bound"], pool["pace_reason"]) == (0, False, "credit_expiring_unspent")
+    assert pool["pace_deficit_pct_per_hour"] > 0
+
+
 def test_pool_pace_and_metrics_read_credit_spend_from_the_monitor_task_store(monkeypatch, tmp_path):
     """Defect class: the routing budget or the metrics collector reads credit spend from another task store."""
     now = datetime.now(UTC).replace(microsecond=0)

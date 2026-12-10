@@ -225,10 +225,16 @@ _CreditRun = tuple[str, str, datetime, tuple[str, str], Decimal | None, bool] | 
 _last_credit_runs: tuple[str, dict[str, tuple[_Stamp, _CreditRun]]] = ("", {})
 
 
+def _never_started(record: Mapping[str, Any]) -> bool:
+    """Whether the dispatcher refused this run before its provider started: it spent nothing, exactly."""
+    reason = record.get("never_started_reason")
+    return record.get("usage") is None and isinstance(reason, str) and bool(reason)
+
+
 def _claude_api_run_cost(record: Mapping[str, Any]) -> Decimal | None:
     """One Claude run's cost from its summed request usage, or ``None`` when it cannot be priced."""
     usage = record.get("usage")
-    if usage is None and isinstance(record.get("never_started_reason"), str) and record["never_started_reason"]:
+    if _never_started(record):
         return Decimal(0)
     if not isinstance(usage, dict):
         return None
@@ -269,8 +275,8 @@ def _credit_run(path: Path, record: Mapping[str, Any] | None) -> _CreditRun:
     run = (str(record.get("task_id") or path.stem), str(record.get("run_nonce") or started.isoformat()))
     if agent == "claude":
         model = record.get("resolved_model") if record.get("resolved_model_known") is True else record.get("model")
-        partial = model in _CLAUDE_TIERED_MODELS or (
-            record.get("mode") == "workspace-write" and model in _CLAUDE_ADVISED_MODELS)
+        partial = not _never_started(record) and (model in _CLAUDE_TIERED_MODELS or (
+            record.get("mode") == "workspace-write" and model in _CLAUDE_ADVISED_MODELS))
         return cast(str, agent), label, started, run, _claude_api_run_cost(record), partial
     return cast(str, agent), label, started, run, _codex_api_run_cost(record), False
 
