@@ -2948,9 +2948,8 @@ _KNOWN_TERMINAL_STATUSES = frozenset({
     "crashed",
     "no_deliverable",
     "terminal_abandon",
+    "needs_finalize",
 })
-# Legacy runs awaiting finalization still have unfinished work.
-_KNOWN_TASK_STATUSES = ACTIVE_STATUSES | _KNOWN_TERMINAL_STATUSES | {"needs_finalize"}
 
 
 def _verified_live_orchestrators(
@@ -2971,7 +2970,7 @@ def _verified_live_orchestrators(
     for state in records:
         task_id = state["task_id"]
         status = state.get("status")
-        if not isinstance(status, str) or status not in _KNOWN_TASK_STATUSES:
+        if not isinstance(status, str) or status not in (ACTIVE_STATUSES | _KNOWN_TERMINAL_STATUSES):
             raise ValueError(f"malformed status on {task_id}")
         # Validate orchestrator metadata without swallowing ValueError so a damaged field cannot conceal a live turn.
         is_orchestrator = orchestrator_stream(state) is not None
@@ -3037,12 +3036,13 @@ def count_turn_children(
         if not isinstance(rec_run_nonce, str) or not _is_valid_run_identity(rec_run_nonce):
             raise ValueError(f"malformed run_nonce on {record['task_id']}: cannot verify turn child count")
         status = record.get("status")
-        if not isinstance(status, str) or status not in _KNOWN_TASK_STATUSES:
+        if not isinstance(status, str) or status not in (ACTIVE_STATUSES | _KNOWN_TERMINAL_STATUSES):
             raise ValueError(f"malformed status on {record['task_id']}: cannot verify turn child count")
         _, contradiction = classify_never_started_refusal(record)
         if contradiction is not None:
             raise ValueError(f"{contradiction}: cannot verify turn child count")
-        if status not in _KNOWN_TERMINAL_STATUSES:
+        # Legacy runs awaiting finalization still have unfinished work.
+        if status in ACTIVE_STATUSES or status == "needs_finalize":
             seen_runs.add((record["task_id"], rec_run_nonce))
     return len(seen_runs)
 
