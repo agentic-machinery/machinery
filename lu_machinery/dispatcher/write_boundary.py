@@ -1730,6 +1730,19 @@ class _Broker:
             thread.join(timeout=max(0.0, deadline - time.monotonic()))
 
 
+def _agy_projected_host_binding(env: dict[str, str] | os._Environ[str]) -> bool:
+    """Recognize the AGY launcher's read-only copy at the default host binding path."""
+    path = host_context.DEFAULT_PATH
+    uid = os.geteuid()
+    if uid == 0 or env.get(host_context.CONTEXT_ENV) != str(path):
+        return False
+    try:
+        info = path.lstat()
+        return stat.S_ISREG(info.st_mode) and info.st_uid == uid and bool(os.statvfs(path).f_flag & os.ST_RDONLY)
+    except OSError:
+        return False
+
+
 def _config_override_projection(env: dict[str, str] | os._Environ[str]) -> tuple[Path | None, list[str], list[int]]:
     """Project a root-owned host config override dir read-only inside bwrap's user namespace.
 
@@ -1738,8 +1751,29 @@ def _config_override_projection(env: dict[str, str] | os._Environ[str]) -> tuple
     host and binding them via ``--tmpfs`` + ``--ro-bind-data`` + ``--remount-ro`` makes them
     user-owned and kernel-enforced read-only inside the sandbox, matching ``agy_sandbox``.
     """
-    from lu_machinery.config_layer import CONFIG_DIR_ENV, ConfigLayerError, default_override_files
+    from lu_machinery.config_layer import (
+        CONFIG_DIR_ENV,
+        ConfigLayerError,
+        default_override_files,
+        protected_override_dir,
+    )
 
+    if _agy_projected_host_binding(env):
+        # The launcher has already checked the host binding and mounted any default overrides.
+        # Resolve against that binding alone so an ambient LU_CONFIG_DIR cannot select another path.
+        try:
+            expected = protected_override_dir(env={host_context.CONTEXT_ENV: str(host_context.DEFAULT_PATH)})
+            configured = env.get(CONFIG_DIR_ENV)
+            if not configured and (expected is None or not os.path.lexists(expected)):
+                return None, [], []
+            if expected is not None and configured == str(expected):
+                info = expected.lstat()
+                if (stat.S_ISDIR(info.st_mode) and info.st_uid == os.geteuid()
+                        and os.statvfs(expected).f_flag & os.ST_RDONLY):
+                    return None, [], []
+        except (ConfigLayerError, host_context.HostContextError, OSError):
+            pass
+        raise Refused("config_override_unprojectable: unvalidated_projection")
     if env.get(CONFIG_DIR_ENV):
         return None, [], []
     try:

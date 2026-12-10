@@ -150,6 +150,7 @@ def evaluate(
     budget_error=None,
     orchestrator=False,
     agent=None,
+    model=None,
     placed=False,
     record_shadow=True,
     update_write_limit=False,
@@ -173,7 +174,8 @@ def evaluate(
                 record_liveness=lambda record: worker_liveness(record, pid_alive=legacy.process_alive),
                 on_dead=_heal_dead_in_scan if sweep else None, thresholds=thresholds, disk_guard=disk_guard,
                 meter=meter, meter_budget=budget, meter_budget_error=budget_error, orchestrator=orchestrator,
-                agent=agent, placed=placed, record_shadow=record_shadow, update_write_limit=update_write_limit,
+                agent=agent, model=model, placed=placed, record_shadow=record_shadow,
+                update_write_limit=update_write_limit,
             )
     except legacy.AdmissionLockTimeout as exc:
         failure = "dispatch admission lock unavailable during write limit update"
@@ -269,11 +271,16 @@ def precheck(mode, *, force_reason=None, placed=False, orchestrator=False):
 def check(mode, *, dry_run, disk_guard, force_reason=None, spec=None, orchestrator=None, placed=False):
     try:
         meter, budget, budget_error = _meter_budget(spec, placed=placed)
+        resolved_agent = spec.agent if spec is not None else None
+        resolved_model = (
+            _resolved_model(resolved_agent, getattr(spec, "model", None)) if spec is not None else None
+        )
         decision = evaluate(
             mode, sweep=not dry_run, disk_guard=disk_guard,
             meter=meter, budget=budget, budget_error=budget_error,
             orchestrator=orchestrator is not None,
-            agent=spec.agent if spec is not None else None,
+            agent=resolved_agent,
+            model=resolved_model,
             placed=placed,
             # A dry run is report-only: it records no peaks or shadow state (#2311).
             record_shadow=not dry_run,
@@ -885,16 +892,20 @@ _LEASE_STATES = frozenset({"active", "released", "expired"})
 _SESSION_STATES = frozenset({"open", "rolling", "closed", "expired"})
 
 
+def _resolved_model(agent: str | None, model: str | None) -> str | None:
+    if model or not agent:
+        return model
+    from lu_machinery.agent_runtime.telemetry import _default_model_for
+    from lu_machinery.review.model_catalog import substitution_default_model
+
+    return substitution_default_model(agent) or _default_model_for(agent)
+
+
 def credit_period_refusal(agent, model, *, codex_account=None):
     """Import errors propagate; only the reader owns unknown-state policy."""
     from lu_machinery.fleet import credit_lane
 
-    if not model:
-        from lu_machinery.agent_runtime.telemetry import _default_model_for
-        from lu_machinery.review.model_catalog import substitution_default_model
-
-        model = substitution_default_model(agent) or _default_model_for(agent)
-    return credit_lane.dispatch_refusal(agent, model, codex_account=codex_account)
+    return credit_lane.dispatch_refusal(agent, _resolved_model(agent, model), codex_account=codex_account)
 
 
 def check_credit(agent, model, codex_account=None):
@@ -963,11 +974,16 @@ def reserve(task_id, mode, decision, *, agent, disk_guard, force_reason=None, sp
         try:
             with legacy.admission_lock(tasks_dir()):
                 check_turn_child_cap(linkage, thresholds=decision.thresholds if decision is not None else None)
+                resolved_agent = agent or (spec.agent if spec is not None else None)
+                resolved_model = (
+                    _resolved_model(resolved_agent, getattr(spec, "model", None)) if spec is not None else None
+                )
                 current = evaluate(
                     mode, sweep=True, thresholds=decision.thresholds, disk_guard=disk_guard(),
                     meter=meter, budget=budget, budget_error=budget_error,
                     orchestrator=orchestrator is not None,
-                    agent=agent or (spec.agent if spec is not None else None),
+                    agent=resolved_agent,
+                    model=resolved_model,
                     placed=placed,
                 )
                 locked_eval = current
