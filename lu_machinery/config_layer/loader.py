@@ -29,8 +29,6 @@ from pathlib import Path
 from types import MappingProxyType
 from typing import Any
 
-import yaml
-
 from lu_machinery import host_context
 from lu_machinery.common import json_depth
 from lu_machinery.common.repo_root import machinery_path
@@ -98,34 +96,44 @@ class ConfigResolution:
     merge_mode: str
 
 
-class _StrictSafeLoader(yaml.SafeLoader):
-    """YAML SafeLoader that refuses duplicate mapping keys."""
+_STRICT_YAML_LOADER: type[Any] | None = None
 
 
-def _construct_unique_mapping(
-    loader: yaml.SafeLoader,
-    node: yaml.MappingNode,
-    deep: bool = False,
-) -> dict[Any, Any]:
-    loader.flatten_mapping(node)
-    result: dict[Any, Any] = {}
-    for key_node, value_node in node.value:
-        key = loader.construct_object(key_node, deep=deep)
-        if key in result:
-            raise yaml.constructor.ConstructorError(
-                "while constructing a mapping",
-                node.start_mark,
-                f"duplicate key {key!r}",
-                key_node.start_mark,
-            )
-        result[key] = loader.construct_object(value_node, deep=deep)
-    return result
+def _get_strict_yaml_loader() -> type[Any]:
+    """Build and cache the strict YAML SafeLoader lazily so JSON-only callers stay stdlib-only."""
+    global _STRICT_YAML_LOADER
+    if _STRICT_YAML_LOADER is not None:
+        return _STRICT_YAML_LOADER
+    import yaml
 
+    class _StrictSafeLoader(yaml.SafeLoader):
+        """YAML SafeLoader that refuses duplicate mapping keys."""
 
-_StrictSafeLoader.add_constructor(
-    yaml.resolver.BaseResolver.DEFAULT_MAPPING_TAG,
-    _construct_unique_mapping,
-)
+    def _construct_unique_mapping(
+        loader: yaml.SafeLoader,
+        node: yaml.MappingNode,
+        deep: bool = False,
+    ) -> dict[Any, Any]:
+        loader.flatten_mapping(node)
+        result: dict[Any, Any] = {}
+        for key_node, value_node in node.value:
+            key = loader.construct_object(key_node, deep=deep)
+            if key in result:
+                raise yaml.constructor.ConstructorError(
+                    "while constructing a mapping",
+                    node.start_mark,
+                    f"duplicate key {key!r}",
+                    key_node.start_mark,
+                )
+            result[key] = loader.construct_object(value_node, deep=deep)
+        return result
+
+    _StrictSafeLoader.add_constructor(
+        yaml.resolver.BaseResolver.DEFAULT_MAPPING_TAG,
+        _construct_unique_mapping,
+    )
+    _STRICT_YAML_LOADER = _StrictSafeLoader
+    return _StrictSafeLoader
 
 
 def _unique_json_pairs(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
@@ -427,8 +435,10 @@ def _parse_structured(raw: bytes, path: Path) -> Any:
         except (ValueError, RecursionError) as exc:
             raise ConfigOverrideError(path, "<root>", f"invalid JSON: {exc}") from None
     elif suffix in {".yaml", ".yml"}:
+        import yaml
+
         try:
-            data = yaml.load(text, Loader=_StrictSafeLoader)  # nosec B506 — SafeLoader subclass
+            data = yaml.load(text, Loader=_get_strict_yaml_loader())  # nosec B506 — SafeLoader subclass
         except yaml.YAMLError as exc:
             mark = getattr(exc, "problem_mark", None)
             where = f"line:{mark.line + 1}" if mark is not None else "<root>"

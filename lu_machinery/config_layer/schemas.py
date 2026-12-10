@@ -763,24 +763,18 @@ def _validate_admission_limits(data: Any, file_path: Path) -> None:
         disk_alert,
         file_path,
         "admission.disk_alert",
-        required=frozenset({"interval_s", "retry_s", "channel", "publish_timeout_s"}),
-        allowed=frozenset({"interval_s", "retry_s", "channel", "publish_timeout_s"}),
+        required=frozenset({"interval_s", "retry_s", "channel"}),
+        allowed=frozenset({"interval_s", "retry_s", "channel"}),
     )
     _require_number(disk_alert["interval_s"], file_path, "admission.disk_alert.interval_s", exclusive_min=0.0)
     _require_number(disk_alert["retry_s"], file_path, "admission.disk_alert.retry_s", exclusive_min=0.0)
     channel = _require_str(disk_alert["channel"], file_path, "admission.disk_alert.channel")
     if not _CHANNEL_NAME_RE.fullmatch(channel):
         _fail(file_path, "admission.disk_alert.channel", f"invalid channel name {channel!r}")
-    _require_number(
-        disk_alert["publish_timeout_s"],
-        file_path,
-        "admission.disk_alert.publish_timeout_s",
-        exclusive_min=0.0,
-    )
 
 
 _BUILTIN_SCHEMAS: dict[str, ValidatorFn] = {
-    "admission_limits.yaml": _validate_admission_limits,
+    "admission_limits.json": _validate_admission_limits,
     "agent_budgets.yaml": _validate_agent_budgets,
     "agent_fallback_substitutions.yaml": _validate_agent_fallback_substitutions,
     "agent_runtime_failover.yaml": _validate_agent_runtime_failover,

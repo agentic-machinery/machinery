@@ -2,12 +2,12 @@
 
 from __future__ import annotations
 
+import json
 import os
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 import pytest
-import yaml
 
 from lu_machinery import config, config_layer
 from lu_machinery.config_layer import CONFIG_DIR_ENV, ConfigOverrideError
@@ -22,15 +22,15 @@ def _make_override_dir(tmp_path: Path) -> Path:
 
 
 def _write_override(cfg_dir: Path, payload: dict) -> Path:
-    path = cfg_dir / "admission_limits.yaml"
-    path.write_text(yaml.safe_dump(payload, sort_keys=False), encoding="utf-8")
+    path = cfg_dir / "admission_limits.json"
+    path.write_text(json.dumps(payload, indent=2), encoding="utf-8")
     os.chmod(path, 0o644)
     return path
 
 
 def test_packaged_admission_limits_match_config_constants_and_defaults() -> None:
-    """Defect class: packaged admission_limits.yaml drifts from config.py or Thresholds defaults."""
-    resolved = config_layer.load_config("admission_limits.yaml", env={})
+    """Defect class: packaged admission_limits.json drifts from config.py or Thresholds defaults."""
+    resolved = config_layer.load_config("admission_limits.json", env={})
     assert resolved.merge_mode == "packaged"
     assert resolved.override_path is None
 
@@ -129,7 +129,7 @@ def test_runtime_override_updates_class_peaks_and_disk_alert_live(
         {
             "admission": {
                 "class_peaks": {"percentile": 50.0, "window_days": 3, "min_samples": 2},
-                "disk_alert": {"interval_s": 120.0, "retry_s": 30.0, "channel": "ops", "publish_timeout_s": 12.0},
+                "disk_alert": {"interval_s": 120.0, "retry_s": 30.0, "channel": "ops"},
             }
         },
     )

@@ -283,7 +283,7 @@ DISK_ALERT_INTERVAL_S = config.DISPATCH_DISK_ALERT_INTERVAL_S
 DISK_ALERT_RETRY_S = config.DISPATCH_DISK_ALERT_RETRY_S
 DISK_ALERT_CHANNEL = config.DISPATCH_DISK_ALERT_CHANNEL
 DISK_ALERT_SENDER = "dispatch-admission"
-DISK_ALERT_PUBLISH_TIMEOUT_S = config.DISPATCH_DISK_ALERT_PUBLISH_TIMEOUT_S
+DISK_ALERT_PUBLISH_TIMEOUT_S = 30.0
 
 # The disk guard protects worktree creation; a dispatch that reuses an
 # existing worktree adds no checkout and skips it.
@@ -913,8 +913,8 @@ def required_review_receipts(author_families: Iterable[str]) -> frozenset[str]:
 
 
 def _load_admission_limits(environ: Mapping[str, str] | None = None) -> Mapping[str, Any]:
-    """Load the effective ``admission`` section from ``admission_limits.yaml`` (packaged + runtime override)."""
-    data = config_layer.load_config_data("admission_limits.yaml", env=environ)
+    """Load the effective ``admission`` section from ``admission_limits.json`` (packaged + runtime override)."""
+    data = config_layer.load_config_data("admission_limits.json", env=environ)
     admission: Mapping[str, Any] = data["admission"]
     return admission
 
@@ -2062,7 +2062,6 @@ def post_disk_alert(body: str, idempotency_key: str) -> None:
     root = state_root()
     disk_alert = _load_admission_limits()["disk_alert"]
     channel = str(disk_alert["channel"])
-    publish_timeout_s = float(disk_alert["publish_timeout_s"])
     # -I: the state-root cwd must not shadow the installed release. Output is captured after exit.
     command = [
         sys.executable,
@@ -2090,7 +2089,7 @@ def post_disk_alert(body: str, idempotency_key: str) -> None:
             capture_output=True,
             text=True,
             check=False,
-            timeout=publish_timeout_s,
+            timeout=DISK_ALERT_PUBLISH_TIMEOUT_S,
         )
     except (OSError, subprocess.TimeoutExpired) as exc:
         raise RuntimeError(f"fleet_comms publish could not run: {exc}") from exc

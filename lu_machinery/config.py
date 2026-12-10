@@ -2,26 +2,28 @@
 Learn Ukrainian Project - machinery configuration.
 
 Dispatch admission floors (``DISPATCH_*``), backed by packaged defaults in
-``lu_machinery/config/admission_limits.yaml`` (runtime overrides are read per
+``lu_machinery/config/admission_limits.json`` (runtime overrides are read per
 decision via :mod:`lu_machinery.config_layer`). The pedagogical tables (track
 settings, immersion policy, wiki coverage, recycle cadence) are product data
 and live in ``scripts/curriculum/pedagogy_config.py`` (#12680).
+
+Stdlib-only at import time: installed guardrails hooks import this module
+under the stdlib-only import-time dependency contract.
 """
 
 from __future__ import annotations
 
+import json
 from typing import Any
-
-import yaml
 
 from lu_machinery.common.repo_root import machinery_path
 from lu_machinery.config_layer.schemas import validate_config
 
 
 def _load_packaged_admission_defaults() -> dict[str, Any]:
-    path = machinery_path("config/admission_limits.yaml")
-    data = yaml.safe_load(path.read_text(encoding="utf-8"))
-    validate_config("admission_limits.yaml", data, path)
+    path = machinery_path("config/admission_limits.json")
+    data = json.loads(path.read_text(encoding="utf-8"))
+    validate_config("admission_limits.json", data, path)
     admission: dict[str, Any] = data["admission"]
     return admission
 
@@ -33,9 +35,9 @@ _DISK: dict[str, Any] = _ADMISSION["disk"]
 _DISK_ALERT: dict[str, Any] = _ADMISSION["disk_alert"]
 
 # Dispatch admission (#8645 part A; lu_machinery/orchestration/dispatch_admission.py).
-# Packaged defaults below come from lu_machinery/config/admission_limits.yaml.
+# Packaged defaults below come from lu_machinery/config/admission_limits.json.
 # Each host sets its real values through the operator-owned runtime override
-# directory (/etc/machinery/config/admission_limits.yaml or $LU_CONFIG_DIR),
+# directory (/etc/machinery/config/admission_limits.json or $LU_CONFIG_DIR),
 # dispatch-admission.env, or explicit DISPATCH_* environment overrides.
 DISPATCH_MAX_LIVE_WRITE_WORKERS: int = int(_ADMISSION["max_live_write_workers"])
 DISPATCH_MAX_LIVE_ORCHESTRATORS: int = int(_ADMISSION["max_live_orchestrators"])
@@ -68,7 +70,6 @@ DISPATCH_RELEASE_HOLD_S: float = float(_ADMISSION["release_hold_s"])
 DISPATCH_DISK_ALERT_INTERVAL_S: float = float(_DISK_ALERT["interval_s"])
 DISPATCH_DISK_ALERT_RETRY_S: float = float(_DISK_ALERT["retry_s"])
 DISPATCH_DISK_ALERT_CHANNEL: str = str(_DISK_ALERT["channel"])
-DISPATCH_DISK_ALERT_PUBLISH_TIMEOUT_S: float = float(_DISK_ALERT["publish_timeout_s"])
 
 # CTO seat safe mode (lu_machinery/cto_safe_mode.py). The CTO supervisor writes this file after two
 # consecutive fast deaths of the CTO seat and clears it only with its own clear command. While it
