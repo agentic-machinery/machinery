@@ -12,10 +12,10 @@
 # advance past a required machinery adoption. The pin change's CI proves
 # collection and execution with the candidate wheel.
 #
-# Pinned 2026-12-09: product main 7fbedfc8 (product PR #13852 makes the reviewer-resolver
-# consumer test follow the Grok formal-review switch). Product merge-group CI Gate passed in
-# run 48428796319.
-commit 7fbedfc8711e508c2e7a1bdc59281afe687bccdd
+# Pinned 2026-12-10: product main 3c1610a5 (product PR #13868 makes the OPSEC needles consumer
+# test take the config directory name from the installed wheel, for machinery #2405). Product
+# merge-group CI Gate passed in run 48496061404.
+commit 3c1610a5bc795b271d84be06c6f76f30db89411d
 # Key consumer tests: product tests that run the installed lu-machinery at
 # runtime across the seams collection only imports.
 test tests/api/test_installed_monitor_drill_routes.py
