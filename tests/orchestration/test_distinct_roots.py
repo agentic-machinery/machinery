@@ -235,7 +235,8 @@ def _systemd_exec_start(home: Path) -> subprocess.CompletedProcess[str]:
     """Run the unit's ExecStart the way systemd does.
 
     AssertPathExists= (every plain one must hold, and at least one of those marked ``|``),
-    Environment= and EnvironmentFile= (``-`` marks it optional and hides any read error), ExecStartPre=
+    Environment= and EnvironmentFile= (``-`` marks it optional and hides any read error; a NUL anywhere
+    drops the whole file, and an assignment whose name is not a variable name is ignored), ExecStartPre=
     (a failure stops the start and is returned), ``%h``, a ``${NAME}`` word
     expanded to exactly one argument (empty when unset), ``$$`` as a literal ``$``, and a user
     unit's default working directory, the home directory.
@@ -256,13 +257,16 @@ def _systemd_exec_start(home: Path) -> subprocess.CompletedProcess[str]:
         env_file = Path(path.removeprefix("-").replace("%h", str(home)))
         try:
             text = env_file.read_text(encoding="utf-8")
+            if "\0" in text:
+                raise ValueError("systemd drops a file that holds a NUL")
         except (OSError, ValueError):  # systemd drops a whole optional file it cannot read or decode
             assert optional, f"required EnvironmentFile missing: {env_file}"
             continue
         for line in text.splitlines():
             if line.strip() and not line.startswith("#"):
                 key, value = line.split("=", 1)
-                env[key] = value
+                if re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", key):  # systemd ignores a byte-order-marked name
+                    env[key] = value
     (cwd,) = unit.get("WorkingDirectory", ["%h"])
 
     def run(command: str) -> subprocess.CompletedProcess[str]:
@@ -443,7 +447,15 @@ def test_reporter_unit_starts_a_configured_interpreter_whose_path_holds_an_equal
 
 @pytest.mark.parametrize(
     "present",
-    ["learn-ukrainian", "both", "unreadable-machinery", "machinery-parent-unsearchable", "invalid-utf8-machinery"],
+    [
+        "learn-ukrainian",
+        "both",
+        "unreadable-machinery",
+        "machinery-parent-unsearchable",
+        "invalid-utf8-machinery",
+        "bom-machinery",
+        "nul-machinery",
+    ],
 )
 def test_reporter_unit_loses_its_settings_file_across_the_config_directory_rename(tmp_path: Path, layout, present) -> None:
     """Defect class: the reporter unit reads only one of the two user config directories during the rename (#2405).
@@ -454,6 +466,9 @@ def test_reporter_unit_loses_its_settings_file_across_the_config_directory_renam
     ``machinery-parent-unsearchable``, defect class: a lookup error (EACCES) on the new file is taken
     for absence, so the unit starts with the old file's values. ``invalid-utf8-machinery``, defect class:
     a readable regular new file that systemd cannot decode is dropped, so the old file's values win.
+    ``bom-machinery``, defect class: systemd ignores the first setting of a valid UTF-8 new file saved with a
+    byte order mark, so the old file's interpreter starts the unit. ``nul-machinery``, defect class: systemd
+    drops a whole valid UTF-8 new file that holds a NUL byte, so the old file's values start the unit.
     """
     home = _systemd_home(tmp_path)
     record = tmp_path / "started.json"
@@ -473,6 +488,8 @@ def test_reporter_unit_loses_its_settings_file_across_the_config_directory_renam
         "unreadable-machinery": {"learn-ukrainian": configured, "machinery": stale},
         "machinery-parent-unsearchable": {"learn-ukrainian": configured, "machinery": stale},
         "invalid-utf8-machinery": {"learn-ukrainian": configured, "machinery": stale},
+        "bom-machinery": {"learn-ukrainian": stale, "machinery": configured},
+        "nul-machinery": {"learn-ukrainian": stale, "machinery": configured},
     }[present]
     for directory, values in files.items():
         env_file = home / ".config" / directory / "machinery.env"
@@ -480,6 +497,19 @@ def test_reporter_unit_loses_its_settings_file_across_the_config_directory_renam
         env_file.write_text("".join(f"{key}={value}\n" for key, value in values.items()), encoding="utf-8")
     if present == "invalid-utf8-machinery":
         (home / ".config" / "machinery" / "machinery.env").write_bytes(b"LU_PRODUCT_ROOT=/\xff\n")
+        result = _systemd_exec_start(home)
+        assert result.returncode != 0
+        assert "machinery.env is present but not a readable regular file" in result.stderr
+        assert not record.exists()
+        return
+    if present in ("bom-machinery", "nul-machinery"):
+        # The old file's interpreter works, so only the settings check can stop the start. The new file is
+        # valid UTF-8 and names the interpreter first, the setting a byte order mark hides from systemd.
+        _executable(Path(stale[rr.INTERPRETER_ENV]), stand_in.read_text(encoding="utf-8"))
+        settings = "".join(f"{key}={value}\n" for key, value in {rr.INTERPRETER_ENV: str(stand_in), **configured}.items())
+        (home / ".config" / "machinery" / "machinery.env").write_bytes(
+            b"\xef\xbb\xbf" + settings.encode() if present == "bom-machinery" else b"# \0\n" + settings.encode()
+        )
         result = _systemd_exec_start(home)
         assert result.returncode != 0
         assert "machinery.env is present but not a readable regular file" in result.stderr
