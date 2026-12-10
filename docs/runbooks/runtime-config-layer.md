@@ -45,3 +45,19 @@ The fleet model, routing, and default-account configs are read live through `con
 - `model_catalog.yaml`: model metadata, `routing_wire_ids`, `seats`, `roles`, `review_candidates`, `review_ladders`, `review_scheduler.endpoints`, and `orchestrator_seats` (`lu_machinery/review/model_catalog.py`, `lu_machinery/review/reviewer_resolver.py`, `lu_machinery/dispatcher/checks.py`, `lu_machinery/dispatcher/providers/agy.py`).
 - `agent_defaults.yaml`: default subscription accounts (`accounts.{claude,codex,agy}.default` — API-key accounts are never permitted as fleet defaults), per-agent `default_model` / `default_effort` / `allowed_models` / `wire_models`, `opencode`, `ukrainian_seats.anthropic_model`, `ai_llm`, and `agent_aliases`.
 - `routing_defaults.yaml`, `agent_fallback_substitutions.yaml`, and `agent_runtime_failover.yaml`: role/pair/handoff defaults, dispatch fallback map, and runner failover chains.
+
+## Live Review Tiers, Budgets, and Parameters
+
+The review classification, round-budget, and review-loop parameter configs are read live through `config_layer` with stat-validated caching:
+
+- `review_tiers.yaml`: path-to-tier lists (`high`, `ukrainian-content`, `trivial`, `low`), unmatched `default` tier (`low`, `medium`, or `high`; never `trivial`), and `release_version_files` (`lu_machinery/review/tiers.py`, consumed by `merge_queue_keeper.py`, `integration_sweep.py`, `record_cf_verdict.py`, and `publish/github.py`). Malformed overrides fail closed to `high` in the classifier and fail loudly in `config_layer check`.
+- `review_budget_policy.yaml`: `default_review_rounds` (bounded `1..5`), per-repository `repositories.<slug>.review_rounds` overrides (`1..5`), and `recent_review_window_days` (`1..90`) for reviewer rotation (`lu_machinery/review/record_cf_verdict.py`, `lu_machinery/review/reviewer_resolver.py`).
+- `review_parameters.yaml`: second-seat sampling divisor, revise/regeneration/failure limits, settle call budget, seeded-defect measurement parameters, and nullable `admission_threshold` (`lu_machinery/review/findings_db.py`, `lu_machinery/review/second_seat.py`, `lu_machinery/review/seeds/score.py`).
+
+## No-Restart Reload in Long-Running Processes
+
+Every long-running process reading `config_layer`-backed configs validates its in-process cache against `config_layer.config_cache_key()` (device, inode, mode, uid, size, `mtime_ns`, and `ctime_ns` for the packaged file, resolved override directory, and override file):
+
+- **Monitor API service:** `panel_values._catalog`, `runtime_router` (`list_runtime_agents` / `_ADAPTER_ROSTER_CACHE`), `model_stats_rows` (`model_catalog_reading`, `retired_subscription_model`, `_public_data_classes`), and `model_stats_router` (`_catalog_models`, `_known_models`, `_model_runtime_levels`) automatically reload on override edits and removals without restarting the API process.
+- **Merge-queue keeper & dispatch admission:** `merge_queue_keeper.classify_pr_files` reads `review_tiers.yaml` via its stat-validated cache, and `dispatch_admission.load_thresholds` reads `admission_limits.json` live per decision.
+- **Reviewer resolver:** `_current_derived_views` validates against both `model_catalog.yaml` and `agent_defaults.yaml` so default Codex account changes refresh candidate buckets immediately.

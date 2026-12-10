@@ -10,15 +10,15 @@ from __future__ import annotations
 
 import re
 import subprocess
+import threading
 from collections.abc import Mapping
 from fnmatch import fnmatchcase
 from pathlib import Path, PurePosixPath
-from typing import Literal
+from typing import Any, Literal
 
 import yaml
 
 from lu_machinery.common import json_depth
-from lu_machinery.common.repo_root import machinery_path
 from lu_machinery.orchestration.integration_sweep import pr_file_paths
 from lu_machinery.review.security_paths import effective_review_risk, is_security_sensitive_change
 
@@ -27,7 +27,11 @@ _RANK: dict[ReviewTier, int] = {"trivial": 0, "low": 1, "medium": 2, "ukrainian-
 _MATCH_ORDER: tuple[ReviewTier, ...] = ("high", "ukrainian-content", "trivial", "low")
 _STATUSES = {"added", "modified", "removed", "renamed", "copied", "changed", "unchanged"}
 _TABLE_KEYS = {"schema_version", "default", "tiers", "release_version_files"}
+_DEFAULT_TIERS: frozenset[str] = frozenset({"low", "medium", "high"})
 _KINDS = {"machinery-lock"}
+_TABLE_CACHE_LOCK = threading.Lock()
+_TABLE_CACHE_KEY: tuple[Any, ...] | None = None
+_TABLE_CACHE_VALUE: dict[str, object] | None = None
 
 # The product's lu-machinery lock (pip requirements, line-based, no multiline strings):
 # its first lines are the lu-machinery requirement and its hashes. A patch whose one
@@ -95,12 +99,19 @@ def _lock_bump(patch: object) -> tuple[tuple[int, ...], tuple[int, ...]]:
     return sides[0], sides[1]
 
 
-def _load_table(table_path: Path | None) -> dict[str, object] | None:
-    table = yaml.safe_load((table_path or machinery_path("config/review_tiers.yaml")).read_text(encoding="utf-8"))
+def clear_table_cache() -> None:
+    """Clear the stat-validated in-process cache for ``review_tiers.yaml``."""
+    global _TABLE_CACHE_KEY, _TABLE_CACHE_VALUE
+    with _TABLE_CACHE_LOCK:
+        _TABLE_CACHE_KEY = None
+        _TABLE_CACHE_VALUE = None
+
+
+def _validate_loaded_table(table: object) -> dict[str, object] | None:
     if (
         not isinstance(table, dict) or set(table) != _TABLE_KEYS
         or type(table["schema_version"]) is not int or table["schema_version"] != 2
-        or table["default"] != "medium"
+        or table["default"] not in _DEFAULT_TIERS
     ):
         return None
     tiers = table["tiers"]
@@ -120,6 +131,27 @@ def _load_table(table_path: Path | None) -> dict[str, object] | None:
     ):
         return None
     return table
+
+
+def _load_table(table_path: Path | None) -> dict[str, object] | None:
+    global _TABLE_CACHE_KEY, _TABLE_CACHE_VALUE
+    if table_path is None:
+        from lu_machinery.config_layer.loader import config_cache_key, load_config
+
+        cache_key = config_cache_key("review_tiers.yaml")
+        with _TABLE_CACHE_LOCK:
+            if cache_key == _TABLE_CACHE_KEY and _TABLE_CACHE_VALUE is not None:
+                return _TABLE_CACHE_VALUE
+        resolution = load_config("review_tiers.yaml")
+        validated = _validate_loaded_table(resolution.data)
+        if validated is None:
+            return None
+        with _TABLE_CACHE_LOCK:
+            _TABLE_CACHE_KEY = cache_key
+            _TABLE_CACHE_VALUE = validated
+        return validated
+    table = yaml.safe_load(table_path.read_text(encoding="utf-8"))
+    return _validate_loaded_table(table)
 
 
 def classify_pr_files(
@@ -148,6 +180,7 @@ def classify_pr_files(
         if table is None:
             return "high"
         tiers: Mapping[str, list[str]] = table["tiers"]  # type: ignore[assignment]
+        default_tier: ReviewTier = table["default"]  # type: ignore[assignment]
         versions: Mapping[str, str] = table["release_version_files"]  # type: ignore[assignment]
         path_tiers: list[ReviewTier] = []
         # Release version files whose patch changes only their version: (version pair, path tier).
@@ -179,7 +212,7 @@ def classify_pr_files(
                 )
                 tier: ReviewTier = next(
                     (tier for tier in path_order if any(fnmatchcase(path, pattern) for pattern in tiers[tier])),
-                    "medium",
+                    default_tier,
                 )
                 if status == "removed" and tier == "medium":
                     tier = "low"

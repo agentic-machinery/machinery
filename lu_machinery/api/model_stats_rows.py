@@ -46,6 +46,7 @@ import os
 import re
 import stat
 import sys
+import threading
 import time
 import unicodedata
 from collections import Counter
@@ -61,6 +62,7 @@ from lu_machinery.api.opsec_scan import scan_text
 from lu_machinery.common import github_client, json_depth
 from lu_machinery.common.git_credentials import _is_valid_slug as _is_selector_slug
 from lu_machinery.common.task_store_paths import read_cached_task_record, tasks_dir
+from lu_machinery.config_layer.loader import config_cache_key
 from lu_machinery.dispatcher.admission import review_typed
 from lu_machinery.dispatcher.types import NEVER_STARTED, StartRefusal
 from lu_machinery.fleet_comms.review_publication import (
@@ -269,17 +271,86 @@ def tokens(usage: object) -> tuple[tuple[int, int, int], bool]:
     return counts, valid
 
 
-@lru_cache(maxsize=1)
-def model_catalog_reading() -> dict[str, Any] | None:
-    """The model catalog, or None when it cannot be read (models are then stored and counted as recorded).
-
-    One reading, kept until ``refresh_readings``: every statistics consumer of the catalog reads it here, so within
-    one collection they all see the same catalog, or all see none.
-    """
+def _model_catalog_stat_key() -> tuple[Any, ...] | None:
     try:
-        return load_model_catalog()
-    except Exception:  # no catalog: models are stored as recorded
+        return config_cache_key("model_catalog.yaml")
+    except Exception:
         return None
+
+
+class _StatValidatedCatalogReading:
+    """Stat-validated cached reading of ``model_catalog.yaml`` with ``cache_clear()`` support.
+
+    Within one collection on unchanged files every statistics consumer shares one reading (or
+    ``None`` if unreadable). As soon as ``model_catalog.yaml`` or its runtime override changes
+    or is removed on disk, the stat key changes and the cache invalidates automatically without
+    restarting the Monitor API process.
+    """
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._has_value = False
+        self._stat_key: tuple[Any, ...] | None = None
+        self._value: dict[str, Any] | None = None
+        self._epoch = 0
+
+    def current_epoch(self) -> int | None:
+        """Return the current reading epoch, bumping it if the catalog files changed on disk."""
+        if model_catalog_reading is not self:
+            return None
+        stat_key = _model_catalog_stat_key()
+        with self._lock:
+            if stat_key is None:
+                if self._has_value:
+                    self._has_value = False
+                    self._stat_key = None
+                    self._value = None
+                    self._epoch += 1
+                return None
+            if self._has_value and stat_key != self._stat_key:
+                self._has_value = False
+                self._stat_key = None
+                self._value = None
+                self._epoch += 1
+            return self._epoch
+
+    def __call__(self) -> dict[str, Any] | None:
+        stat_key = _model_catalog_stat_key()
+        with self._lock:
+            if self._has_value and stat_key is not None and stat_key == self._stat_key:
+                return self._value
+        try:
+            reading: dict[str, Any] | None = load_model_catalog()
+        except Exception:  # no catalog: models are stored as recorded
+            reading = None
+        with self._lock:
+            if self._stat_key is not None and stat_key != self._stat_key:
+                self._epoch += 1
+            if stat_key is not None:
+                self._has_value = True
+                self._stat_key = stat_key
+                self._value = reading
+            else:
+                self._has_value = False
+                self._stat_key = None
+                self._value = None
+                self._epoch += 1
+        return reading
+
+    def cache_clear(self) -> None:
+        with self._lock:
+            self._has_value = False
+            self._stat_key = None
+            self._value = None
+            self._epoch += 1
+
+
+model_catalog_reading = _StatValidatedCatalogReading()
+
+
+def catalog_reading_epoch() -> int | None:
+    """Return a cache epoch that advances on ``model_catalog.yaml`` edits, removals, or ``refresh_readings``."""
+    return model_catalog_reading.current_epoch() if isinstance(model_catalog_reading, _StatValidatedCatalogReading) else None
 
 
 def current_catalog_model_ids(catalog: Mapping[str, Any] | None) -> frozenset[str] | None:
@@ -291,9 +362,25 @@ def current_catalog_model_ids(catalog: Mapping[str, Any] | None) -> frozenset[st
 
 
 @lru_cache(maxsize=256)
-def retired_subscription_model(value: str) -> bool:
-    """GLM and Kimi labels, including catalog aliases and pre-catalog ledger spellings."""
+def _retired_subscription_model_for(epoch: int, value: str) -> bool:
+    del epoch
     return bool(_RETIRED_SUBSCRIPTION_MODEL.search(value) or _RETIRED_SUBSCRIPTION_MODEL.search(model_id(value)))
+
+
+class _RetiredSubscriptionModelCache:
+    """Epoch-validated cache for ``retired_subscription_model`` preserving ``cache_clear()``."""
+
+    def __call__(self, value: str) -> bool:
+        epoch = catalog_reading_epoch()
+        if epoch is None:
+            return bool(_RETIRED_SUBSCRIPTION_MODEL.search(value) or _RETIRED_SUBSCRIPTION_MODEL.search(model_id(value)))
+        return _retired_subscription_model_for(epoch, value)
+
+    def cache_clear(self) -> None:
+        _retired_subscription_model_for.cache_clear()
+
+
+retired_subscription_model = _RetiredSubscriptionModelCache()
 
 
 def _spelling(raw: object) -> str:
@@ -508,9 +595,7 @@ def _visibility_registry() -> Mapping[str, FleetRepo] | None:
         return None
 
 
-@lru_cache(maxsize=1)
-def _public_data_classes() -> frozenset[str]:
-    """Exact catalogued public data classes (``store: true``); fail closed to empty when unreadable."""
+def _compute_public_data_classes() -> frozenset[str]:
     catalog = model_catalog_reading()
     models = catalog.get("models") if isinstance(catalog, Mapping) else None
     if not isinstance(models, Mapping):
@@ -524,6 +609,28 @@ def _public_data_classes() -> frozenset[str]:
                 if isinstance(name, str) and allowed is True
             )
     return frozenset(admitted)
+
+
+@lru_cache(maxsize=2)
+def _public_data_classes_for(epoch: int) -> frozenset[str]:
+    del epoch
+    return _compute_public_data_classes()
+
+
+class _PublicDataClassesCache:
+    """Exact catalogued public data classes (``store: true``), stat-validated against ``model_catalog.yaml``."""
+
+    def __call__(self) -> frozenset[str]:
+        epoch = catalog_reading_epoch()
+        if epoch is None:
+            return _compute_public_data_classes()
+        return _public_data_classes_for(epoch)
+
+    def cache_clear(self) -> None:
+        _public_data_classes_for.cache_clear()
+
+
+_public_data_classes = _PublicDataClassesCache()
 
 
 def _repo_is_public(repo: object) -> bool:

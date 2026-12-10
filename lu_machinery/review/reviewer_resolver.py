@@ -37,6 +37,7 @@ import os
 import re
 import shlex
 import stat
+import threading
 from collections import Counter
 from collections.abc import Callable, Iterable, Iterator, Mapping
 from dataclasses import dataclass, field, replace
@@ -299,22 +300,58 @@ def _reference_now(now: datetime | None) -> datetime:
     return now.astimezone(UTC) if now.tzinfo else now.replace(tzinfo=UTC)
 
 
+_RECENT_WINDOW_CACHE_LOCK = threading.Lock()
+_RECENT_WINDOW_CACHE_KEY: tuple[Any, ...] | None = None
+_RECENT_WINDOW_CACHE_VALUE: int | None = None
+
+
+def clear_recent_review_window_cache() -> None:
+    """Clear the stat-validated cache for ``recent_review_window_days``."""
+    global _RECENT_WINDOW_CACHE_KEY, _RECENT_WINDOW_CACHE_VALUE
+    with _RECENT_WINDOW_CACHE_LOCK:
+        _RECENT_WINDOW_CACHE_KEY = None
+        _RECENT_WINDOW_CACHE_VALUE = None
+
+
+def default_recent_review_window_days() -> int:
+    """Return ``recent_review_window_days`` live from ``review_budget_policy.yaml`` via ``config_layer``."""
+    global _RECENT_WINDOW_CACHE_KEY, _RECENT_WINDOW_CACHE_VALUE
+    from lu_machinery.config_layer.loader import config_cache_key, load_config
+
+    cache_key = config_cache_key("review_budget_policy.yaml")
+    with _RECENT_WINDOW_CACHE_LOCK:
+        if cache_key == _RECENT_WINDOW_CACHE_KEY and _RECENT_WINDOW_CACHE_VALUE is not None:
+            return _RECENT_WINDOW_CACHE_VALUE
+    document = load_config("review_budget_policy.yaml").data
+    raw = document.get("recent_review_window_days", RECENT_REVIEW_WINDOW_DAYS) if isinstance(document, Mapping) else None
+    if isinstance(raw, bool) or not isinstance(raw, int) or raw < 1:
+        raise ValueError("recent_review_window_days must be a positive integer")
+    with _RECENT_WINDOW_CACHE_LOCK:
+        _RECENT_WINDOW_CACHE_KEY = cache_key
+        _RECENT_WINDOW_CACHE_VALUE = raw
+    return raw
+
+
 def read_recent_review_counts(
     batch_state_dir: Path | None = None,
     *,
-    window_days: int = RECENT_REVIEW_WINDOW_DAYS,
+    window_days: int | None = None,
     now: datetime | None = None,
 ) -> dict[str, int]:
     """Count recent published code/infra reviews of record per stored model label.
 
     Each review task whose latest row joins a publication over the trailing ``window_days``
-    ``[now - window_days, now]`` earns one count (:func:`_published_review_rows`). The counts depend
-    on those two ledger files alone: no model or fleet catalog is read, so a catalog read
-    failure never changes review credit.
+    ``[now - window_days, now]`` earns one count (:func:`_published_review_rows`). When
+    ``window_days`` is omitted, ``recent_review_window_days`` is read live from
+    ``review_budget_policy.yaml`` through ``config_layer``. When ``window_days`` is passed
+    explicitly, the counts depend on those two ledger files alone: no model or fleet catalog
+    is read, so a catalog read failure never changes review credit.
     Keys are the model labels the writer stored (``summary_row`` writes the catalog
     id at record time); ``resolve_reviewer`` maps them onto its candidates. Missing
     or unsafe state paths fail closed to ``{}``.
     """
+    if window_days is None:
+        window_days = default_recent_review_window_days()
     if isinstance(window_days, bool) or not isinstance(window_days, int) or window_days < 1:
         raise ValueError("window_days must be a positive integer")
     if batch_state_dir is None:
@@ -703,31 +740,50 @@ def _catalog_candidate(name: str, catalog: Mapping[str, Any] | None = None) -> R
     return candidate
 
 
+_DERIVED_CACHE_LOCK = threading.Lock()
 _DERIVED_CACHE_CATALOG: dict[str, Any] | None = None
+_DERIVED_CACHE_AGENT_DEFAULTS_KEY: tuple[Any, ...] | None = None
 _DERIVED_CACHE_CANDIDATES: dict[str, ReviewerCandidate] | None = None
 _DERIVED_CACHE_LADDERS: dict[str, tuple[tuple[ReviewerCandidate, ...], ...]] | None = None
+
+
+def _agent_defaults_cache_key() -> tuple[Any, ...] | None:
+    try:
+        from lu_machinery.config_layer.agent_defaults import AGENT_DEFAULTS_CONFIG
+        from lu_machinery.config_layer.loader import config_cache_key
+
+        return config_cache_key(AGENT_DEFAULTS_CONFIG)
+    except Exception:
+        return None
 
 
 def _current_derived_views(
     catalog: dict[str, Any] | None = None,
 ) -> tuple[dict[str, ReviewerCandidate], dict[str, tuple[tuple[ReviewerCandidate, ...], ...]]]:
-    global _DERIVED_CACHE_CATALOG, _DERIVED_CACHE_CANDIDATES, _DERIVED_CACHE_LADDERS
+    global _DERIVED_CACHE_CATALOG, _DERIVED_CACHE_AGENT_DEFAULTS_KEY
+    global _DERIVED_CACHE_CANDIDATES, _DERIVED_CACHE_LADDERS
     source = catalog if catalog is not None else _current_catalog()
-    if (
-        source is _DERIVED_CACHE_CATALOG
-        and _DERIVED_CACHE_CANDIDATES is not None
-        and _DERIVED_CACHE_LADDERS is not None
-    ):
-        return _DERIVED_CACHE_CANDIDATES, _DERIVED_CACHE_LADDERS
+    agent_defaults_key = _agent_defaults_cache_key() if catalog is None else None
+    if catalog is None and agent_defaults_key is not None:
+        with _DERIVED_CACHE_LOCK:
+            if (
+                source is _DERIVED_CACHE_CATALOG
+                and agent_defaults_key == _DERIVED_CACHE_AGENT_DEFAULTS_KEY
+                and _DERIVED_CACHE_CANDIDATES is not None
+                and _DERIVED_CACHE_LADDERS is not None
+            ):
+                return _DERIVED_CACHE_CANDIDATES, _DERIVED_CACHE_LADDERS
     candidates = {name: _catalog_candidate(name, source) for name in source["review_candidates"]}
     ladders = {
         risk: tuple(tuple(candidates[name] for name in rung) for rung in source["review_ladders"][risk])
         for risk in sorted(VALID_RISKS)
     }
-    if catalog is None:
-        _DERIVED_CACHE_CATALOG = source
-        _DERIVED_CACHE_CANDIDATES = candidates
-        _DERIVED_CACHE_LADDERS = ladders
+    if catalog is None and agent_defaults_key is not None:
+        with _DERIVED_CACHE_LOCK:
+            _DERIVED_CACHE_CATALOG = source
+            _DERIVED_CACHE_AGENT_DEFAULTS_KEY = agent_defaults_key
+            _DERIVED_CACHE_CANDIDATES = candidates
+            _DERIVED_CACHE_LADDERS = ladders
     return candidates, ladders
 
 

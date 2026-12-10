@@ -1106,14 +1106,6 @@ _CATALOG_CACHE_KEY: tuple[Any, ...] | None = None
 _CATALOG_CACHE_VALUE: dict[str, Any] | None = None
 
 
-def _catalog_stat_sig(path: Path) -> tuple[bool, int, int, int, int, int]:
-    try:
-        st = path.lstat()
-    except OSError:
-        return (False, 0, 0, 0, 0, 0)
-    return (True, st.st_ino, st.st_mode, st.st_uid, st.st_size, st.st_mtime_ns)
-
-
 def _clear_catalog_cache() -> None:
     global _CATALOG_CACHE_KEY, _CATALOG_CACHE_VALUE
     with _CATALOG_CACHE_LOCK:
@@ -1127,24 +1119,14 @@ def _load_model_catalog_uncached(path: Path = CATALOG_PATH) -> dict[str, Any]:
     if path == CATALOG_PATH:
         try:
             from lu_machinery.config_layer.loader import (
-                CONFIG_DIR_ENV,
+                config_cache_key,
                 load_config,
-                resolve_override_dir,
             )
         except ModuleNotFoundError:
             if os.environ.get("LU_CONFIG_DIR"):
                 raise
         else:
-            del CONFIG_DIR_ENV
-            resolved_dir, allow_user = resolve_override_dir()
-            cache_key = (
-                str(path),
-                _catalog_stat_sig(path),
-                str(resolved_dir) if resolved_dir is not None else None,
-                allow_user,
-                _catalog_stat_sig(resolved_dir) if resolved_dir is not None else None,
-                _catalog_stat_sig(resolved_dir / "model_catalog.yaml") if resolved_dir is not None else None,
-            )
+            cache_key = config_cache_key("model_catalog.yaml", base_path=path)
             with _CATALOG_CACHE_LOCK:
                 if cache_key == _CATALOG_CACHE_KEY and _CATALOG_CACHE_VALUE is not None:
                     return _CATALOG_CACHE_VALUE
