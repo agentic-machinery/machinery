@@ -976,6 +976,15 @@ def test_non_review_heads_on_a_reused_branch_counted_as_review_rounds(monkeypatc
     charged = recorder.budget_check(REPOSITORY, 42, task_root=tasks)
     assert charged["unrecorded_rounds"] == [{"head": staging[0], "tasks": ["branch-review"]}]
     assert (charged["rounds_used"], charged["final_round"]) == (1, False)
+    # Defect class: a legacy (non-v2) review record with no recorded dispatch role stops counting a PR round.
+    write_task(
+        tasks, task_id="legacy-review", mode="read-only", pinned_head=staging[1], worktree_base_sha=staging[1],
+        research_role="reviewer", reply="Two lesson forms need fixes.",
+    )
+    legacy = recorder.budget_check(REPOSITORY, 42, task_root=tasks)
+    assert {row["head"]: row["tasks"] for row in legacy["unrecorded_rounds"]} == {
+        staging[0]: ["branch-review"], staging[1]: ["legacy-review"],
+    }
 
     for index, head in enumerate(staging[:3]):
         comments.append(recorded_verdict(head, "CHANGES_REQUESTED", task_id=f"review-{index}"))
