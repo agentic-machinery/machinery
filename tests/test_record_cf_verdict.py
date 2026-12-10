@@ -1246,6 +1246,43 @@ def test_verdict_publication_survives_quoted_review_authority_markers(synthetic_
     assert sweep.parse_marker(sent[0])["sha"] == SHA
 
 
+@pytest.mark.parametrize("kind", ["grant", "verdict", "ordinary"])
+def test_comment_edit_cannot_erase_review_authority_record(kind, synthetic_opsec, monkeypatch):
+    """Defect class: replacing a shared-login comment erases a review grant or verdict."""
+    from lu_machinery.opsec.prepublish import PublishBlocked
+    from lu_machinery.publish import github
+    from lu_machinery.review import round_extension
+    from tests.review.record_support import REPOSITORY, recorded_verdict
+
+    bodies = {
+        "grant": round_extension._body(REPOSITORY, 42, EXTENSION_REASON),
+        "verdict": recorded_verdict(SHA, "APPROVED")["body"],
+        "ordinary": "Original discussion comment.",
+    }
+    documents = {
+        "comment": {"id": 42, "user": {"login": "fleet"}, "body": bodies[kind]},
+        "identity": {"login": "fleet"},
+    }
+    sent = []
+
+    def read(operation, **_kwargs):
+        return subprocess.CompletedProcess([], 0, json.dumps(documents[operation]), "")
+
+    def send(argv, **kwargs):
+        sent.append(json.loads(Path(argv[argv.index("--input") + 1]).read_text())["body"])
+        return subprocess.CompletedProcess(argv, 0, '{"id":42}', "")
+
+    monkeypatch.setattr(github, "read", read)
+    edit = github.Request("comment-edit", repo="unit/public", comment_id=42, body="Updated discussion comment.")
+    if kind == "ordinary":
+        assert github.request_run(edit, runner=send).returncode == 0
+        assert sent == ["Updated discussion comment."]
+    else:
+        with pytest.raises(PublishBlocked, match="verified own comment"):
+            github.request_run(edit, runner=send)
+        assert sent == []
+
+
 @pytest.mark.usefixtures("configured_roots", "recorder_matcher", "agent_runtime_roots")
 @pytest.mark.parametrize(
     "risk,path",

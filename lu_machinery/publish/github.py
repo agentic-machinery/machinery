@@ -6550,14 +6550,15 @@ def publish(
                 body, login = comment["body"], identity["login"]
                 if (
                     type(comment["id"]) is not int or comment["id"] != fields["comment_id"]
-                    or not isinstance(body, str) or CF_VERDICT_MARKER_PREFIX in body
+                    or not isinstance(body, str)
+                    or CF_VERDICT_MARKER_PREFIX in body or REVIEW_ROUND_EXTENSION_MARKER_PREFIX in body
                     or not isinstance(login, str) or not login or comment["user"]["login"] != login
                 ):
                     raise ValueError
             except github_client.GitHubRateLimited:
                 raise
             except Exception:
-                raise gate.PublishBlocked("OPSEC: comment edit requires a verified own comment without a verdict marker.") from None
+                raise gate.PublishBlocked("OPSEC: comment edit requires a verified own comment without a protected review marker.") from None
         if verb in {"release-create", "release-edit"} and "notes" not in fields and verb == "release-create":
             fields["notes"] = ""
         if verb == "pr-review" and "body" not in fields:
@@ -7015,6 +7016,7 @@ def _parse_args(argv):
             sub.description = (
                 "Edit an existing issue or PR conversation comment through the common scanner.\n"
                 "Use the comment ID from its API response or #issuecomment-ID URL fragment.\n"
+                "Review verdicts and round grants are protected from edits.\n"
                 "An issue or PR number is not a comment ID; inline review comments are unsupported."
             )
             sub.formatter_class = argparse.RawDescriptionHelpFormatter
