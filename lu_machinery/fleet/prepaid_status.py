@@ -18,7 +18,7 @@ from typing import Any, cast
 from lu_machinery.agent_runtime.codex_accounts import CodexAccountRefused, load_codex_account_binding
 from lu_machinery.common.repo_root import machinery_path
 from lu_machinery.common.task_store_paths import read_cached_task_record
-from lu_machinery.dispatcher.store import parse_utc_timestamp
+from lu_machinery.dispatcher.store import TERMINAL, parse_utc_timestamp
 from lu_machinery.orchestration.task_record_store import iter_task_record_stats
 
 DEFAULT_NEAR_CAP_USD = 5.0
@@ -190,6 +190,147 @@ def codex_api_credit_estimate(
         unreadable_records=read_errors,
     )
     return row
+
+
+# Claude API credits on the API-key accounts (owner confirmation 2026-12-10: they pay our Claude Code
+# dispatches). https://platform.claude.com/docs/en/about-claude/pricing, standard (non-batch) prices:
+# USD per million uncached input, 5-minute cache write, 1-hour cache write, cache read and output tokens
+# (output includes thinking). Haiku 5.5 is priced at its base tier (prompts up to 100k tokens): a run's
+# totals cannot show which of its requests crossed that line, so its cost is a lower bound.
+CLAUDE_API_PRICE_DATE = "2026-12-10"
+_CLAUDE_API_PRICES = {
+    "claude-opus-5-5": (Decimal("4"), Decimal("5"), Decimal("8"), Decimal("0.20"), Decimal("20")),
+    "claude-sonnet-5-5": (Decimal("2"), Decimal("2.50"), Decimal("4"), Decimal("0.10"), Decimal("10")),
+    "claude-haiku-5-5": (Decimal("0.10"), Decimal("0.125"), Decimal("0.20"), Decimal("0.01"), Decimal("0.50")),
+    "claude-fable-5-2": (Decimal("8"), Decimal("10"), Decimal("16"), Decimal("0.20"), Decimal("40")),
+    "claude-fable-5-1": (Decimal("10"), Decimal("12.50"), Decimal("20"), Decimal("0.25"), Decimal("50")),
+}
+_CLAUDE_TIERED_MODELS = frozenset({"claude-haiku-5-5"})
+# Fast mode doubles every listed price (Opus 5.5 $8/$40, Fable 5.2 $16/$80); US-only inference is 1.1x.
+_CLAUDE_FAST_MODELS = frozenset({"claude-opus-5-5", "claude-fable-5-2"})
+_CLAUDE_SPEED = {"standard": Decimal(1), "fast": Decimal(2)}
+_CLAUDE_GEO = {"global": Decimal(1), "us": Decimal("1.1")}
+# The API-key dispatch labels whose runs draw a credit pool, per agent, and the labels their task
+# records carry (Codex account a's key is also recorded as ``a-api``, as in the Codex estimate).
+CREDIT_POOL_ACCOUNTS = {
+    "codex": {"api": frozenset({"api", "a-api"})},
+    "claude": {"kk": frozenset({"kk"}), "szb": frozenset({"szb"})},
+}
+# What one task-record file version adds to the credit pools: (agent, dispatch label, start, run identity,
+# cost or None when it cannot be priced, cost is a lower bound), or None. Keyed by path and stat stamp.
+_CreditRun = tuple[str, str, datetime, tuple[str, str], Decimal | None, bool] | None
+_last_credit_runs: tuple[str, dict[str, tuple[_Stamp, _CreditRun]]] = ("", {})
+
+
+def _claude_api_run_cost(record: Mapping[str, Any]) -> Decimal | None:
+    """One Claude run's cost from its summed request usage, or ``None`` when it cannot be priced."""
+    usage = record.get("usage")
+    if usage is None and isinstance(record.get("never_started_reason"), str) and record["never_started_reason"]:
+        return Decimal(0)
+    if not isinstance(usage, dict):
+        return None
+    model = record.get("resolved_model") if record.get("resolved_model_known") is True else record.get("model")
+    prices = _CLAUDE_API_PRICES.get(model) if isinstance(model, str) else None
+    speed = _CLAUDE_SPEED.get(usage.get("speed", "standard"))
+    geo = _CLAUDE_GEO.get(usage.get("inference_geo", "global"))
+    if prices is None or speed is None or geo is None or (speed != 1 and model not in _CLAUDE_FAST_MODELS):
+        return None
+    split = usage.get("cache_creation", {})
+    if not isinstance(split, dict):
+        return None
+    counts = (usage.get("input_tokens"), split.get("ephemeral_5m_input_tokens", 0),
+              split.get("ephemeral_1h_input_tokens", 0), usage.get("cache_read_input_tokens", 0),
+              usage.get("output_tokens"), usage.get("cache_creation_input_tokens", 0))
+    if any(type(count) is not int or not 0 <= count < 2**53 for count in counts):
+        return None
+    uncached, write_5m, write_1h, read, output, written = cast("tuple[int, int, int, int, int, int]", counts)
+    if write_5m + write_1h != written:
+        return None  # the cache write split does not account for every written token
+    priced = (uncached * prices[0] + write_5m * prices[1] + write_1h * prices[2] + read * prices[3]
+              + output * prices[4])
+    return priced * speed * geo / 1_000_000
+
+
+def _credit_run(path: Path, record: Mapping[str, Any] | None) -> _CreditRun:
+    """The settled API-key run one record version adds to a credit pool, or None."""
+    if not record or record.get("status") not in TERMINAL:
+        return None  # not a run, or still in flight: its usage is not final yet
+    agent = record.get("agent")
+    accounts = CREDIT_POOL_ACCOUNTS.get(agent) if isinstance(agent, str) else None
+    recorded = record.get(f"{agent}_account") if accounts else None
+    label = next((label for label, names in (accounts or {}).items()
+                  if isinstance(recorded, str) and recorded in names), None)
+    started = parse_utc_timestamp(record.get("started_at"))
+    if label is None or started is None:
+        return None  # another route, or a settled run that never started and spent nothing
+    run = (str(record.get("task_id") or path.stem), str(record.get("run_nonce") or started.isoformat()))
+    if agent == "claude":
+        model = record.get("resolved_model") if record.get("resolved_model_known") is True else record.get("model")
+        return cast(str, agent), label, started, run, _claude_api_run_cost(record), model in _CLAUDE_TIERED_MODELS
+    return cast(str, agent), label, started, run, _codex_api_run_cost(record), False
+
+
+def api_credit_cycle_spends(
+    tasks_dir: Path, starts: Mapping[tuple[str, str], date], *, now: datetime,
+) -> dict[tuple[str, str], tuple[float, bool]]:
+    """Each credit pool's spend this cycle, in one pass over the dispatch task store.
+
+    ``starts`` maps a pool's route (agent, dispatch label) to its cycle's first UTC day. The result
+    maps it to (USD spent by its settled runs that started from that day to ``now``, lower bound).
+    Each run is priced from its token usage. A settled run that cannot be priced, an unreadable
+    record or a run dated after ``now`` counts as zero and marks the spend a lower bound, as does a
+    Claude model priced at its base tier. A run still in flight counts once it settles.
+    """
+    global _last_credit_runs
+    now = now.astimezone(UTC)
+    totals = {route: Decimal(0) for route in starts}
+    lower = dict.fromkeys(starts, False)
+    if not starts:
+        return {}
+    oldest = datetime.combine(min(starts.values()), time.min, tzinfo=UTC).timestamp()
+    read_errors = 0
+
+    def note_read_error(_path: Path, _error: OSError) -> None:
+        nonlocal read_errors
+        read_errors += 1
+
+    directory_key = os.fspath(tasks_dir)
+    previous = _last_credit_runs[1] if _last_credit_runs[0] == directory_key else {}
+    current: dict[str, tuple[_Stamp, _CreditRun]] = {}
+    seen: set[tuple[str, str]] = set()
+    for path, info in iter_task_record_stats(
+        tasks_dir, include_archive=True, on_error=note_read_error, report_non_regular=True,
+    ):
+        key = os.fspath(path)
+        try:
+            if info is None:
+                info = path.stat()
+            # Dispatch writes the record at admission and settlement: an older file version holds no run
+            # that started in any cycle asked for.
+            if info.st_mtime < oldest:
+                continue
+            stamp = (info.st_mtime_ns, info.st_size, info.st_ctime_ns, info.st_dev, info.st_ino)
+            known = previous.get(key)
+            credit_run = known[1] if known is not None and known[0] == stamp else _credit_run(
+                path, read_cached_task_record(path, tasks_dir=tasks_dir))
+        except (OSError, ValueError):
+            read_errors += 1
+            continue
+        current[key] = (stamp, credit_run)
+        if credit_run is None:
+            continue
+        agent, label, started, run, cost, tiered = credit_run
+        route = (agent, label)
+        if route not in starts or started.date() < starts[route] or run in seen:
+            continue
+        seen.add(run)
+        if started > now or cost is None:
+            lower[route] = True
+            continue
+        totals[route] += cost
+        lower[route] = lower[route] or tiered
+    _last_credit_runs = (directory_key, current)
+    return {route: (float(total), lower[route] or read_errors > 0) for route, total in totals.items()}
 
 
 def load_prepaid_budgets(budget_config_path: Path | None = None) -> dict[str, Any]:
