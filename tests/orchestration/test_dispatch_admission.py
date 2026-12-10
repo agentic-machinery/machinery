@@ -567,6 +567,98 @@ def test_stale_lane_does_not_disable_another_meters_quota_deferral(tmp_path, pro
     assert gc_inelig.meter.telemetry == "unavailable:binding_unverified" and gc_inelig.meter.cap == 2
 
 
+@pytest.mark.parametrize(
+    ("cursor", "cursor_telemetry"),
+    [
+        ({"status": "hot", "status_source": "cursor_auto", "freshness": "fresh", "age_s": 5,
+          "remaining_pct": 10, "health": {"healthy": True}}, "unavailable:binding_unverified"),
+        ({"status": "need_login"}, "unavailable:binding_unverified"),
+        ({"status": "cool", "freshness": "stale_last_good", "age_s": 5, "remaining_pct": 60}, "stale:probe_stale"),
+        ({"status": "cool", "freshness": "fresh", "age_s": 5}, "unavailable:allowance_missing"),
+        ({"status": ["cool"]}, "unavailable:invalid_budget"),
+    ],
+    ids=["auto-hot", "need-login", "stale", "missing-allowance", "malformed"],
+)
+def test_dry_run_uses_verified_grok_reading_when_cursor_is_unverified(
+    tmp_path, probe, monkeypatch, capsys, cursor, cursor_telemetry,
+):
+    """Defect class: Cursor-only telemetry failure suppresses a healthy Grok reading or lifts Cursor's cap."""
+    tasks = tmp_path / "tasks"
+    now = datetime.now(UTC)
+    _record(tasks, "grok-worker", agent="grok", pid=os.getpid())
+    _record(tasks, "cursor-worker", agent="cursor", pid=os.getpid())
+    limits = replace(adm.load_thresholds({}), max_live_write_workers=10, min_meter_launch_interval_s=0)
+    budget = {
+        "generated_at": now.isoformat(),
+        "agents": {
+            "grok": {"status": "cool", "freshness": "fresh", "age_s": 5, "remaining_pct": 60,
+                     "health": {"healthy": True}},
+            "cursor": cursor,
+        },
+    }
+    monkeypatch.setattr(pool_selector, "read_budget", lambda: budget)
+    monkeypatch.setattr(host_admission, "tasks_dir", lambda: tasks)
+    monkeypatch.setattr(host_admission, "worker_liveness", lambda *_args, **_kwargs: True)
+    monkeypatch.setattr(adm, "load_thresholds", lambda: limits)
+    spec = SimpleNamespace(mode="workspace-write", agent="grok", model="grok-4.7",
+                           claude_account=None, codex_account=None)
+
+    grok = host_admission.check(spec.mode, dry_run=True, disk_guard=False, spec=spec)
+    assert grok.admitted
+    assert "meter grok+cursor: live write workers 2/8 (effective cap 8, telemetry=fresh)" in capsys.readouterr().err
+
+    spec.agent, spec.model = "cursor", "auto"
+    with pytest.raises(host_admission.Refused) as refused:
+        host_admission.check(spec.mode, dry_run=True, disk_guard=False, spec=spec)
+    assert "subscription_meter_defer=cap" in str(refused.value)
+    assert (
+        f"meter grok+cursor: live write workers 2/2 (effective cap 2, telemetry={cursor_telemetry})"
+        in str(refused.value)
+    )
+
+
+@pytest.mark.parametrize(
+    ("grok_overrides", "cursor_overrides", "expected_cap", "expected_defer"),
+    [
+        ({"health": {}}, {}, 2, None),
+        ({"health": {"healthy": False}}, {}, 2, None),
+        ({"eligible": False}, {}, 2, None),
+        ({"freshness": "stale_last_good"}, {}, 2, None),
+        ({"remaining_pct": 0}, {}, 8, adm.MeterDefer.EXHAUSTED),
+        ({}, {"status": "cool"}, 8, adm.MeterDefer.NEAR_CAP),
+        ({}, {"runtime": {"rate_limited": 1, "last_rate_limited_at": "2026-01-01T00:00:00Z"}},
+         8, adm.MeterDefer.RATE_LIMITED),
+    ],
+    ids=[
+        "unknown-health", "unhealthy", "ineligible", "stale", "grok-exhausted", "verified-shared-allowance",
+        "recent-shared-rate-limit",
+    ],
+)
+def test_grok_meter_fallback_keeps_binding_and_quota_checks(
+    tmp_path, probe, grok_overrides, cursor_overrides, expected_cap, expected_defer,
+):
+    """Defect class: fallback trusts unverified Grok data or discards shared quota and rate-limit checks."""
+    now = datetime(2026, 1, 1, 0, 0, 5, tzinfo=UTC)
+    budget = {
+        "generated_at": now.isoformat(),
+        "agents": {
+            "grok": {"status": "cool", "freshness": "fresh", "age_s": 5, "remaining_pct": 60,
+                     "health": {"healthy": True}, **grok_overrides},
+            "cursor": {"status": "hot", "status_source": "cursor_auto", "freshness": "fresh", "age_s": 5,
+                       "remaining_pct": 0.5, **cursor_overrides},
+        },
+    }
+    decision = adm.evaluate(
+        "workspace-write", tmp_path, agent="grok", meter="grok+cursor", meter_budget=budget, now=now,
+        thresholds=adm.load_thresholds({}),
+    )
+
+    assert decision.admitted == (expected_defer is None)
+    assert decision.meter is not None
+    assert decision.meter.cap == expected_cap
+    assert decision.meter.defer == expected_defer
+
+
 def test_unknown_meter_admits_at_most_the_unknown_cap(tmp_path, probe):
     """Defect class: an unknown or stale meter admits up to the full 8-worker ceiling instead of the reduced unknown cap."""
     tasks = tmp_path / "tasks"
