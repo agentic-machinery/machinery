@@ -2563,6 +2563,43 @@ def _meter_rate_limited(record: Mapping[str, Any], meter: str, now: datetime) ->
     return {subscription_meter("agy", model=model) for model in models} == {meter}
 
 
+_CODEX_CREDIT_LANES: dict[str, str] = {"codex:a": "codex", "codex:b": "codex:b"}
+
+
+def _codex_credit_relief(
+    meter: str,
+    record: Mapping[str, Any],
+    budget: Mapping[str, Any],
+    now: datetime,
+    *,
+    model: str | None = None,
+) -> bool:
+    """True when a Codex subscription meter's verified credit balance covers an exhausted or near-cap plan window."""
+    lane = _CODEX_CREDIT_LANES.get(meter)
+    if lane is None:
+        return False
+    from lu_machinery.fleet import credit_lane
+
+    published = record.get("credit")
+    if not isinstance(published, Mapping) or published.get("state") != credit_lane.CREDIT_BALANCE_PRESENT:
+        return False
+    published_dict = dict(published)
+    if not credit_lane.allowlist_applies(published_dict):
+        return False
+    snapshot_stale = credit_lane.snapshot_freshness(_mapping(budget.get("diagnostics")))[0] == credit_lane.STALE
+    relief = credit_lane.published_credit_relief(
+        lane,
+        published_dict,
+        model,
+        now=now,
+        record=record,
+        snapshot_stale=snapshot_stale,
+    )
+    if relief is None or relief.get("state") != credit_lane.CREDIT_BALANCE_PRESENT:
+        return False
+    return bool(relief.get("model_allowed"))
+
+
 def _meter_defer(
     meter: str,
     budget: Mapping[str, Any] | None,
@@ -2570,6 +2607,7 @@ def _meter_defer(
     *,
     budget_error: str | None = None,
     agent: str | None = None,
+    model: str | None = None,
 ) -> tuple[str, MeterDefer | None]:
     """The meter's telemetry and why a new dispatch on it waits, or None.
 
@@ -2578,7 +2616,7 @@ def _meter_defer(
     """
     from lu_machinery.fleet import credit_lane
 
-    telemetry, defer = _meter_reading(meter, budget, now, budget_error=budget_error, agent=agent)
+    telemetry, defer = _meter_reading(meter, budget, now, budget_error=budget_error, agent=agent, model=model)
     pool = _pool_verdict(meter, budget) if isinstance(budget, Mapping) else {}
     if credit_lane.plan_closed({"pool_pace": pool}):
         return telemetry, MeterDefer.CONSERVE
@@ -2592,6 +2630,7 @@ def _meter_reading(
     *,
     budget_error: str | None = None,
     agent: str | None = None,
+    model: str | None = None,
 ) -> tuple[str, MeterDefer | None]:
     from lu_machinery.fleet import credit_lane
 
@@ -2678,6 +2717,8 @@ def _meter_reading(
         return "fresh", runtime_defer
     status = record.get("status")
     if status in ("exhausted", "pool_exhausted") or remaining == 0:
+        if _codex_credit_relief(meter, record, budget, now, model=model):
+            return "fresh", None
         return "fresh", MeterDefer.EXHAUSTED
     pool = _pool_verdict(meter, budget)
     if meter.startswith("claude:") and credit_lane.cto_reserve_held({**record, "pool_pace": pool}):
@@ -2686,6 +2727,8 @@ def _meter_reading(
         return "fresh", MeterDefer.CTO_RESERVE
     # The producer's near_cap label is advisory. Admission uses the measured allowance.
     if remaining < credit_lane.CODING_ADMISSION_MIN_REMAINING_PCT:
+        if _codex_credit_relief(meter, record, budget, now, model=model):
+            return "fresh", None
         return "fresh", MeterDefer.NEAR_CAP
     return "fresh", None
 
@@ -4013,6 +4056,7 @@ def evaluate(
     now: datetime | None = None,
     orchestrator: bool = False,
     agent: str | None = None,
+    model: str | None = None,
     placed: bool = False,
     update_write_limit: bool = False,
 ) -> AdmissionDecision:
@@ -4076,7 +4120,9 @@ def evaluate(
     if hold_failure is not None:
         failures.append(hold_failure)
     if placed:
-        meter_check = _worker_meter_check(meter, meter_budget, meter_budget_error, clock, limits, scan, orchestrator)
+        meter_check = _worker_meter_check(
+            meter, meter_budget, meter_budget_error, clock, limits, scan, orchestrator, agent=agent, model=model,
+        )
         if meter_check is not None and meter_check.defer is not None:
             failures.append(meter_check.clause())
         return AdmissionDecision(
@@ -4141,7 +4187,9 @@ def evaluate(
                     f"live orchestrator turns {live_orch_count}/{limits.max_live_orchestrators} reached the cap "
                     f"({ENV_MAX_LIVE_ORCHESTRATORS}={limits.max_live_orchestrators})"
                 )
-    meter_check = _worker_meter_check(meter, meter_budget, meter_budget_error, clock, limits, scan, orchestrator, agent=agent)
+    meter_check = _worker_meter_check(
+        meter, meter_budget, meter_budget_error, clock, limits, scan, orchestrator, agent=agent, model=model,
+    )
     if meter_check is not None and meter_check.defer is not None:
         failures.append(meter_check.clause())
     failures.extend(host_failures(probe, limits))
@@ -4228,11 +4276,13 @@ def evaluate(
 def _worker_meter_check(
     meter: str | None, budget: Mapping[str, Any] | None, budget_error: str | None, clock: datetime,
     limits: Thresholds, scan: WorkerScan, orchestrator: bool,
-    *, agent: str | None = None,
+    *, agent: str | None = None, model: str | None = None,
 ) -> MeterCheck | None:
     if meter is None:
         return None
-    telemetry, monitor_defer = _meter_defer(meter, budget, clock, budget_error=budget_error, agent=agent)
+    telemetry, monitor_defer = _meter_defer(
+        meter, budget, clock, budget_error=budget_error, agent=agent, model=model,
+    )
     cap = limits.max_live_write_workers_per_meter
     if telemetry != "fresh":
         cap = min(cap, limits.max_live_write_workers_per_meter_unknown)
