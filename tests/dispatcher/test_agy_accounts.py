@@ -267,6 +267,72 @@ def test_account_b_refuses_fail_closed(account_b, tmp_path, monkeypatch, change,
         assert code in (admission.account_refusal(agent, model, label, record) or "")
 
 
+def test_account_write_shows_host_binding_and_selector_as_checked_read_only_copies(tmp_path, monkeypatch):
+    """#2440: inside a bound-account write's user namespace root's files belong to the overflow user, so every
+    reader of the host binding and fleet selector refused and the worker could not push, publish or message.
+
+    Defect classes: a launch whose binding or selector those unchanged readers refuse inside the namespace, and a
+    projection that launders a binding or selector they refuse outside into one they accept inside.
+    """
+    from lu_machinery import host_context
+    from lu_machinery.common import git_credentials
+    from lu_machinery.review.isolation import _resolve_fixed_system_executable
+
+    # The selector shares its directory with the binding and another file, which stay in view inside.
+    (selector_dir := tmp_path / "selector").mkdir()
+    default = selector_dir / "host.v1.json"
+    default.write_text(json.dumps({"schema": host_context.SCHEMA}))
+    default.chmod(0o644)
+    (selector_dir / "other").write_bytes(b"sibling")
+    (selector_dir / "link").symlink_to("other")
+    monkeypatch.setattr(host_context, "DEFAULT_PATH", default)
+    (selector := selector_dir / "selector.yaml").write_bytes(b"version: 1\n")
+    selector.chmod(0o444)
+    selector_dir.chmod(0o555)
+    env = {git_credentials.SELECTOR_ENV: str(selector)}
+    # Outside, a default binding not owned by root and a selector the user owns on a writable filesystem are refused
+    # by their own readers, and so never projected.
+    with pytest.raises(agy_sandbox.Refused, match="host_binding_unprojectable: untrusted_context"):
+        agy_sandbox._host_projections({})
+    with pytest.raises(git_credentials.SelectorError, match="worker uid on a writable filesystem"):
+        git_credentials.trusted_selector_bytes(env)
+    monkeypatch.setattr(host_context, "DEFAULT_PATH", tmp_path / "absent.json")
+    with pytest.raises(agy_sandbox.Refused, match="fleet_selector_unprojectable"):
+        agy_sandbox._host_projections(env)
+    # No binding on the host and no selector named, or a binding the caller names itself: nothing is projected.
+    assert agy_sandbox._host_projections({}) == ([], [])
+    assert agy_sandbox._host_projections({host_context.CONTEXT_ENV: str(default)}) == ([], [])
+
+    # Bytes that passed the root checks (faked here: a test cannot own a root file) are bound read-only, and the
+    # unchanged readers accept them inside the namespace.
+    binding = json.dumps({"schema": host_context.SCHEMA, "fixture": "binding"}).encode()
+    monkeypatch.setattr(host_context, "DEFAULT_PATH", default)
+    monkeypatch.setattr(host_context, "default_binding_bytes", lambda: binding)
+    monkeypatch.setattr(git_credentials, "trusted_selector_bytes", lambda _env: (selector, b"version: 1\n"))
+    argv, descriptors = agy_sandbox._host_projections(env)
+    probe = ("import errno, os, sys\nfrom pathlib import Path\nsys.path.insert(0, sys.argv[1])\n"
+             "from lu_machinery import host_context\nfrom lu_machinery.common import git_credentials\n"
+             "path = Path(os.environ[host_context.CONTEXT_ENV])\n"
+             "print(path == Path(sys.argv[2]), host_context._read_bytes(path, override=True).decode())\n"
+             "print(git_credentials._read_host_selector_bytes(Path(sys.argv[3])).decode().strip())\n"
+             "print(Path(sys.argv[3]).with_name('link').read_text())\n"
+             "for target in (path, Path(sys.argv[3]), Path(sys.argv[3]).with_name('new')):\n"
+             "    try: open(target, 'w')\n"
+             "    except OSError as exc: print(errno.errorcode[exc.errno])\n")
+    bwrap = _resolve_fixed_system_executable("bwrap", reject_roots=())
+    try:
+        run = subprocess.run(
+            [str(bwrap), "--dev-bind", "/", "/", *argv, "--unshare-pid", "--proc", "/proc", "--die-with-parent", "--",
+             sys.executable, "-I", "-c", probe, str(Path(agy_sandbox.__file__).resolve().parents[2]), str(default),
+             str(selector)],
+            pass_fds=descriptors, capture_output=True, text=True, timeout=120, check=False)
+    finally:
+        for descriptor in descriptors:
+            os.close(descriptor)
+    assert run.returncode == 0, run.stderr
+    assert run.stdout.splitlines() == [f"True {binding.decode()}", "version: 1", "sibling", "EROFS", "EROFS", "EROFS"]
+
+
 def test_per_account_pool_keys_meters_and_headroom(account_b, tmp_path, monkeypatch):
     """AC-02: account b's pool, meter row, plan headroom and runtime headroom are its own, never a's."""
     assert dispatch_admission.subscription_meter("agy", model=GEMINI, agy_account="b") == "agy:gemini:b"

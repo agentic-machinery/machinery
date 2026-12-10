@@ -393,6 +393,13 @@ def baked_slugs(repository: Mapping[str, Any]) -> tuple[str, ...]:
     return (github, alternate)
 
 
+def trusted_selector_bytes(env: Mapping[str, str]) -> tuple[Path, bytes]:
+    """The selector ``env`` names and its bytes, read under every path and ownership check; nothing parsed."""
+    selector_path = _validate_selector_path_shape(env.get(SELECTOR_ENV))
+    _assert_outside_worktrees(selector_path, env)
+    return selector_path, _read_host_selector_bytes(selector_path)
+
+
 def load_selector(
     *,
     registry_path: Path | None = None,
@@ -400,9 +407,7 @@ def load_selector(
 ) -> SelectorState:
     """Load and validate the host-owned dual-slug selector; always fails closed."""
     source_env = os.environ if env is None else env
-    selector_path = _validate_selector_path_shape(source_env.get(SELECTOR_ENV))
-    _assert_outside_worktrees(selector_path, source_env)
-    raw_bytes = _read_host_selector_bytes(selector_path)
+    raw_bytes = trusted_selector_bytes(source_env)[1]
     digest = hashlib.sha256(raw_bytes).hexdigest()
 
     try:
