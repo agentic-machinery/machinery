@@ -276,6 +276,7 @@ CLASS_PEAKS_STATE_NAME = "dispatch-admission-class-peaks.state"
 _CLASS_PEAKS_DAY_S = 86400
 _CLASS_PEAKS_DIGEST_RE = re.compile(r"[0-9a-f]{16}")
 _POOL_HWM_BUCKET = "latest_bucket"
+_POOL_HWM_WINDOW_S = "window_s"
 _POOL_HWM_MAX_BYTES = 1024 * 1024
 _POOL_HWM_LOCK_TIMEOUT_S = 2.0
 _POOL_HWM_LOCK_POLL_S = 0.01
@@ -1056,7 +1057,9 @@ def admission_env_file(environ: Mapping[str, str], *, live: bool) -> Path | None
         return Path(raw).expanduser() if raw else None
     if not live:
         return None
-    base = environ.get("XDG_CONFIG_HOME") or str(Path.home() / ".config")
+    base = environ.get("XDG_CONFIG_HOME") or (
+        str(Path(environ["HOME"]) / ".config") if environ.get("HOME") else str(Path.home() / ".config")
+    )
     return Path(base) / "learn-ukrainian" / ADMISSION_ENV_FILE_NAME
 
 
@@ -1112,12 +1115,19 @@ def parse_admission_env(text: str, names: Iterable[str]) -> dict[str, str]:
     return values
 
 
-def load_thresholds(environ: Mapping[str, str] | None = None) -> Thresholds:
+def load_thresholds(
+    environ: Mapping[str, str] | None = None,
+    *,
+    include_env_file: bool | None = None,
+) -> Thresholds:
     """Config defaults, overridden by the deployment env file, then by the environment.
 
+    By default the deployment env file is read only when ``environ`` is ``None`` (live
+    process environment); pass ``include_env_file=True`` when evaluating a projected child
+    environment that should resolve ``dispatch-admission.env`` the same way the child will.
     Invalid values raise ``ValueError``.
     """
-    live = environ is None
+    live = (environ is None) if include_env_file is None else include_env_file
     process_env = os.environ if environ is None else environ
     file_env = read_admission_env_file(admission_env_file(process_env, live=live))
     env = {
@@ -1529,7 +1539,10 @@ def _load_and_update_pool_hwm(
             return None
     try:
         existing, err, _ = _read_hwm_state_file(state_path)
-        if existing and _POOL_HWM_BUCKET not in existing:
+        if existing and (
+            _POOL_HWM_BUCKET not in existing
+            or (_POOL_HWM_WINDOW_S in existing and existing[_POOL_HWM_WINDOW_S] <= 0)
+        ):
             existing, err = None, "malformed"
         elif existing == {}:
             # The legacy file's last write bounds the age of its newest sample.
@@ -1538,7 +1551,7 @@ def _load_and_update_pool_hwm(
                 existing = None
             elif written_at is not None:
                 legacy_bucket = math.floor(written_at / peak_window_s)
-                existing = {_POOL_HWM_BUCKET: legacy_bucket}
+                existing = {_POOL_HWM_BUCKET: legacy_bucket, _POOL_HWM_WINDOW_S: peak_window_s}
                 for key in live_keys.values():
                     if key in legacy:
                         existing[f"{legacy_bucket}/{key}"] = existing[f"steady/{key}"] = legacy[key]
@@ -1548,25 +1561,48 @@ def _load_and_update_pool_hwm(
             if not rebuild:
                 return None
             existing = {}
-        if existing.get(_POOL_HWM_BUCKET, bucket) > bucket:
+        stored_window_s = existing.get(_POOL_HWM_WINDOW_S, config.DISPATCH_WORKER_MEM_PEAK_WINDOW_S)
+        stored_bucket = existing.get(_POOL_HWM_BUCKET)
+        if stored_bucket is not None and stored_bucket * stored_window_s > now.timestamp():
             _logger.warning("dispatch admission: peak state is ahead of the clock; skipping warm decay")
             return None
-        updated = {_POOL_HWM_BUCKET: bucket}
+        window_changed = stored_bucket is not None and stored_window_s != peak_window_s
+        window_fresh = (
+            stored_bucket is not None
+            and (now.timestamp() - stored_bucket * stored_window_s) < 2 * stored_window_s
+        )
+        if window_changed:
+            _logger.info(
+                "dispatch admission: peak window changed (%s s -> %s s); resetting peak buckets",
+                stored_window_s,
+                peak_window_s,
+            )
+        updated = {_POOL_HWM_BUCKET: bucket, _POOL_HWM_WINDOW_S: peak_window_s}
         peaks: dict[str, int] = {}
         for key in set(live_keys.values()):
             previous_key = f"{bucket - 1}/{key}"
             current_key = f"{bucket}/{key}"
-            if previous_key in existing:
-                updated[previous_key] = existing[previous_key]
-            if current_key in existing or key in current_samples:
-                updated[current_key] = max(existing.get(current_key, 0), current_samples.get(key, 0))
-            if previous_key in updated or current_key in updated:
-                peaks[key] = max(updated.get(previous_key, 0), updated.get(current_key, 0))
-            # Test-slot holders cannot refresh their steady estimate. Retain the
-            # last estimate for missed samples without renewing an old window.
             steady_key = f"steady/{key}"
-            if key not in current_samples and steady_key in existing:
-                peaks[key] = max(peaks.get(key, 0), existing[steady_key])
+            if window_changed:
+                # Re-key buckets on a runtime window change while preserving fresh steady peaks
+                # (and test-slot steady estimates) so decay neither stalls nor under-books.
+                if key in current_samples:
+                    carried = existing.get(steady_key, 0) if window_fresh else 0
+                    updated[current_key] = max(carried, current_samples[key])
+                    peaks[key] = updated[current_key]
+                elif steady_key in existing:
+                    peaks[key] = existing[steady_key]
+            else:
+                if previous_key in existing:
+                    updated[previous_key] = existing[previous_key]
+                if current_key in existing or key in current_samples:
+                    updated[current_key] = max(existing.get(current_key, 0), current_samples.get(key, 0))
+                if previous_key in updated or current_key in updated:
+                    peaks[key] = max(updated.get(previous_key, 0), updated.get(current_key, 0))
+                # Test-slot holders cannot refresh their steady estimate. Retain the
+                # last estimate for missed samples without renewing an old window.
+                if key not in current_samples and steady_key in existing:
+                    peaks[key] = max(peaks.get(key, 0), existing[steady_key])
             if key in peaks:
                 updated[steady_key] = peaks[key]
         if write and not _write_admission_state_atomic(state_path, updated):

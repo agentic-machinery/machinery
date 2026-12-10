@@ -225,15 +225,17 @@ def test_decision_consumers_use_decision_thresholds_without_rereading_env(
     pool_dir = tmp_path / "pool"
     scope_dir = pool_dir / "lu-dispatch.slice" / "lu-worker-t-hwm.scope"
     scope_dir.mkdir(parents=True)
-    (scope_dir / "memory.current").write_text(str(int(0.5 * gib)), encoding="utf-8")
-    (scope_dir / "memory.stat").write_text("file 0\n", encoding="utf-8")
+    (scope_dir / "memory.current").write_text(f"{int(0.5 * gib)}\n", encoding="ascii")
+    (scope_dir / "memory.high").write_text(f"{21 * gib}\n", encoding="ascii")
+    (scope_dir / "memory.max").write_text(f"{23 * gib}\n", encoding="ascii")
+    (scope_dir / "memory.stat").write_text("active_file 0\ninactive_file 0\n", encoding="ascii")
     worker = {
         "task_id": "t-hwm",
         "run_nonce": "nonce-1",
         "agent": "claude",
         "mode": "read-only",
         "launch_mode": "scope",
-        "launch_unit": "lu-worker-t-hwm.scope",
+        "launch_unit": "lu-worker-t-hwm",
     }
     adm.summarize_pool_pending((worker,), limits, pool_dir, now=now, tasks_dir=tasks_dir, record_hwm=True)
     hwm_state = json.loads((tasks_dir / adm.POOL_HWM_STATE_NAME).read_text(encoding="utf-8"))
@@ -309,3 +311,117 @@ def test_malformed_admission_limits_override_fails_closed_with_file_and_key(
     err = exc_info.value
     assert err.key_path == expected_key
     assert override_file.name in str(err)
+
+
+def test_contract_canary_timeout_reads_deployment_env_file_hold_window(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Defect class: Cut.contract_canary ignores DISPATCH_RELEASE_HOLD_S in dispatch-admission.env."""
+    import subprocess
+    import sys
+
+    from lu_machinery.release_cut import Cut
+
+    xdg = tmp_path / "xdg"
+    env_file = xdg / "learn-ukrainian" / adm.ADMISSION_ENV_FILE_NAME
+    env_file.parent.mkdir(parents=True, mode=0o700)
+    env_file.write_text("DISPATCH_RELEASE_HOLD_S=1800\n", encoding="utf-8")
+    env_file.chmod(0o600)
+
+    empty_cfg = _make_override_dir(tmp_path)
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(xdg))
+    monkeypatch.setenv(CONFIG_DIR_ENV, str(empty_cfg))
+    monkeypatch.delenv(adm.ENV_RELEASE_HOLD_S, raising=False)
+    monkeypatch.delenv(adm.ENV_ADMISSION_FILE, raising=False)
+    monkeypatch.delenv("LU_HOST_CONTEXT", raising=False)
+
+    cut = Cut(
+        work=tmp_path,
+        dry_run=True,
+        machinery_remote="",
+        product_remote="",
+        machinery_repo="example/machinery",
+        product_repo="example/product",
+        host_python=Path(sys.executable),
+        primary=tmp_path,
+        alert=False,
+        x_agent="agy/fixture",
+    )
+    cut.head = "a" * 40
+
+    seen: dict[str, object] = {}
+
+    def fake_run(argv, *, timeout, check, env):
+        seen["timeout"] = timeout
+        seen["env"] = env
+        return subprocess.CompletedProcess(argv, 0, "", "")
+
+    monkeypatch.setattr(cut, "run", fake_run)
+    assert cut.contract_canary().returncode == 0
+    assert seen["timeout"] == 2400 + 1800
+
+
+def test_changing_peak_window_at_runtime_keeps_warm_decay_working(tmp_path: Path) -> None:
+    """Defect class: raising or shrinking decay.peak_window_s at runtime stalls warm decay or drops peaks."""
+    tasks_dir = tmp_path / "tasks"
+    tasks_dir.mkdir()
+    pool_dir = tmp_path / "pool"
+    scope_dir = pool_dir / "lu-dispatch.slice" / "lu-worker-t-win.scope"
+    scope_dir.mkdir(parents=True)
+    gib = 1024**3
+    (scope_dir / "memory.current").write_text(f"{int(0.8 * gib)}\n", encoding="ascii")
+    (scope_dir / "memory.high").write_text(f"{21 * gib}\n", encoding="ascii")
+    (scope_dir / "memory.max").write_text(f"{23 * gib}\n", encoding="ascii")
+    (scope_dir / "memory.stat").write_text("active_file 0\ninactive_file 0\n", encoding="ascii")
+
+    t0 = datetime(2026, 12, 10, 12, 0, 15, tzinfo=UTC)
+    old_start = (t0 - timedelta(minutes=5)).isoformat()
+    worker = {
+        "task_id": "t-win",
+        "run_nonce": "nonce-win",
+        "agent": "claude",
+        "mode": "read-only",
+        "launch_mode": "scope",
+        "launch_unit": "lu-worker-t-win",
+        "started_at": old_start,
+        "provider_started_at": old_start,
+    }
+
+    cfg_dir = _make_override_dir(tmp_path)
+    env = {CONFIG_DIR_ENV: str(cfg_dir)}
+    _write_override(cfg_dir, {"admission": {"decay": {"peak_window_s": 10}}})
+    limits_10 = adm.load_thresholds(env)
+    s1 = adm.summarize_pool_pending((worker,), limits_10, pool_dir, now=t0, tasks_dir=tasks_dir, record_hwm=True)
+    assert s1.decayed_workers == 1
+    state1 = json.loads((tasks_dir / adm.POOL_HWM_STATE_NAME).read_text(encoding="utf-8"))
+    assert state1[adm._POOL_HWM_WINDOW_S] == 10
+
+    # Raising peak_window_s (10 -> 60) must not trip 'ahead of the clock' and must keep warm decay active.
+    _write_override(cfg_dir, {"admission": {"decay": {"peak_window_s": 60}}})
+    limits_60 = adm.load_thresholds(env)
+    t1 = t0 + timedelta(seconds=5)
+    (scope_dir / "memory.current").write_text(str(int(0.3 * gib)), encoding="utf-8")
+    s2 = adm.summarize_pool_pending((worker,), limits_60, pool_dir, now=t1, tasks_dir=tasks_dir, record_hwm=True)
+    assert s2.decayed_workers == 1
+    state2 = json.loads((tasks_dir / adm.POOL_HWM_STATE_NAME).read_text(encoding="utf-8"))
+    assert state2[adm._POOL_HWM_WINDOW_S] == 60
+    assert state2[adm._POOL_HWM_BUCKET] == math.floor(t1.timestamp() / 60)
+    # Retained peak (0.8 GiB) is carried across the window change rather than dropped to 0.3 GiB.
+    assert state2["steady/t-win:nonce-win"] == int(0.8 * gib)
+
+    # Shrinking peak_window_s (60 -> 15) also keeps warm decay active and retains the 0.8 GiB peak.
+    _write_override(cfg_dir, {"admission": {"decay": {"peak_window_s": 15}}})
+    limits_15 = adm.load_thresholds(env)
+    t2 = t1 + timedelta(seconds=5)
+    s3 = adm.summarize_pool_pending((worker,), limits_15, pool_dir, now=t2, tasks_dir=tasks_dir, record_hwm=True)
+    assert s3.decayed_workers == 1
+    state3 = json.loads((tasks_dir / adm.POOL_HWM_STATE_NAME).read_text(encoding="utf-8"))
+    assert state3[adm._POOL_HWM_WINDOW_S] == 15
+    assert state3["steady/t-win:nonce-win"] == int(0.8 * gib)
+
+    # Genuine future state (clock stepped back) still fails closed and skips warm decay.
+    future_state = {adm._POOL_HWM_BUCKET: math.floor((t2 + timedelta(hours=1)).timestamp() / 15), adm._POOL_HWM_WINDOW_S: 15}
+    (tasks_dir / adm.POOL_HWM_STATE_NAME).write_text(json.dumps(future_state), encoding="utf-8")
+    s_future = adm.summarize_pool_pending((worker,), limits_15, pool_dir, now=t2, tasks_dir=tasks_dir, record_hwm=True)
+    assert s_future.decayed_workers == 0
+

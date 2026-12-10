@@ -52,8 +52,9 @@ _DISK_ALERT: dict[str, Any] = _ADMISSION["disk_alert"]
 # Live write workers (spawning/running, pid alive) at which a new one is refused.
 DISPATCH_MAX_LIVE_WRITE_WORKERS: int = int(_ADMISSION["max_live_write_workers"])
 # Orchestrator turn caps (DRIVERS-1122): live orchestrator turns fleet-wide and live child
-# tasks per orchestrator turn. Environment overrides may lower, never raise, the effective
-# (packaged or overridden) ceiling.
+# tasks per orchestrator turn. Runtime overrides (admission_limits.json, including
+# LU_CONFIG_DIR) set the effective ceiling; DISPATCH_* environment overrides may lower,
+# never raise, that ceiling.
 DISPATCH_MAX_LIVE_ORCHESTRATORS: int = int(_ADMISSION["max_live_orchestrators"])
 DISPATCH_MAX_CHILDREN_PER_TURN: int = int(_ADMISSION["max_children_per_turn"])
 # Subscription meter limits (#1129). The interval is measured between reservations on the

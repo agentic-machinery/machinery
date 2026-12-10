@@ -3016,8 +3016,9 @@ class Cut:
         child_env = canary_environment(env) or env
         # The canary may wait up to the release hold window (DISPATCH_RELEASE_HOLD_S) for admission before its
         # routes' run, settlement and cleanup, which the earlier 2400 s allowance still covers (#2132). Read the
-        # hold window using the canary child's environment so host-binding validation matches the child process.
-        timeout = _CANARY_ALLOWANCE_S + math.ceil(load_thresholds(child_env).release_hold_s)
+        # hold window using the canary child's environment and its deployment env file so the outer timeout
+        # matches the child's live load_thresholds() call.
+        timeout = _CANARY_ALLOWANCE_S + math.ceil(load_thresholds(child_env, include_env_file=True).release_hold_s)
         return self.run([*argv, "--dry-run"] if self.dry_run else argv, timeout=timeout, check=False,
                         env=child_env)
 
