@@ -121,3 +121,62 @@ def test_epics_stub_runs_create_app_opsec_sanitizer(tmp_path: Path, monkeypatch)
     encoded = json.dumps(body)
     assert PLANTED_PATH not in encoded
     assert body["schema_versions"]["leaked_root"] == REDACTED_ABSOLUTE_PATH
+
+
+def test_slow_derived_factory_never_blocks_another_key() -> None:
+    """Defect class: a context-wide lock held across a derived factory, so a slow build of one
+    key (a product wiki scan in a refresh thread) stalls every other key's lookup, including the
+    event loop entering a router lifespan. Same-key callers must still share one factory call."""
+    import sys
+    import threading
+
+    from lu_machinery.api.monitor_context import MonitorRuntime
+    from tests.wait_helpers import wait_until
+
+    runtime = MonitorRuntime()
+    building, release = threading.Event(), threading.Event()
+    calls: list[str] = []
+    results: list[object] = []
+
+    def slow() -> object:
+        calls.append("slow")
+        building.set()
+        release.wait()  # gated until the test's ``finally``; the build keeps no deadline of its own
+        return "slow-value"
+
+    def lookup() -> None:
+        results.append(runtime.get_or_create_derived("slow", slow))
+
+    def waiting_on(thread: threading.Thread, event: threading.Event) -> bool:
+        """True once ``thread`` is blocked in ``event.wait()``, this very event."""
+        frame = sys._current_frames().get(thread.ident)
+        while frame is not None:
+            if frame.f_code.co_name == "wait" and frame.f_locals.get("self") is event:
+                return True
+            frame = frame.f_back
+        return False
+
+    first, second = threading.Thread(target=lookup), threading.Thread(target=lookup)
+    try:
+        first.start()
+        assert building.wait(10)
+        # The slow factory is now running and gated: nothing may hold the context lock for it.
+        held_by_factory = not runtime._lock.acquire(blocking=False)
+        if not held_by_factory:
+            runtime._lock.release()
+        assert not held_by_factory, "the context lock is held while another key's factory runs"
+        assert runtime.get_or_create_derived("other", lambda: "fast") == "fast"
+
+        in_flight = runtime._building["slow"][1]
+        second.start()
+        wait_until(
+            lambda: waiting_on(second, in_flight), timeout=10,
+            message="the same-key caller waiting on the build in flight",
+        )
+    finally:
+        release.set()
+        for thread in (first, second):
+            if thread.ident is not None:
+                thread.join()  # the per-test timeout catches a real hang
+    assert results == ["slow-value", "slow-value"]
+    assert calls == ["slow"]
