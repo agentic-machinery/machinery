@@ -3194,6 +3194,27 @@ class _Charging:
     crash_recovery: ProviderCrashRecovery | None = None
 
 
+def review_role_excluded(record: Mapping[str, Any]) -> bool:
+    """Whether a task record's explicit role is not a review, whatever review flags it carries.
+
+    An advisory decision (``advisory_role``), a qualification trial (``trial_label``, ``trial_role``,
+    ``trial_qualified_task``) and a verification probe (``research_role`` verification, as a behaviour probe
+    pinned to a PR) that neither requires a review verdict nor binds a review attempt are not reviews. The
+    recorder (:func:`is_pr_review_dispatch`) and the lineage ledger's selector (``review_lineage._is_review_task``)
+    share this one exclusion, so the recorder never publishes a run the lineage gate cannot read (#2404).
+    """
+    from lu_machinery.agent_runtime.model_pause import normalize_role
+
+    if record.get("advisory_role") is not None or any(
+        record.get(key) for key in ("trial_label", "trial_role", "trial_qualified_task")
+    ):
+        return True
+    raw_role = record.get("research_role")
+    role = normalize_role(raw_role) if isinstance(raw_role, str) else None
+    # PR targeting and review settings can also pin a behaviour probe.
+    return role == "verification" and not (record.get("require_review_verdict") or record.get("review_attempt"))
+
+
 def review_dispatch_typed(record: Mapping[str, Any]) -> bool:
     """Whether a task record's own review flags type it as a review dispatch, never its text or research metadata.
 
@@ -3219,10 +3240,14 @@ def is_pr_review_dispatch(record: Mapping[str, Any]) -> bool:
     The role is the dispatch's own review typing (:func:`review_dispatch_typed`), never its text: a version 2
     record (the dispatcher's) stores each review flag it was given (#2404). A version 2 run typed as a review
     by research metadata alone (``research_role`` reviewer, as a lesson check dispatched against a PR head)
-    is not a PR review round (#2400). A record of any other version cannot prove it lacks a role, so it stays
-    a round (fail closed). :func:`record` publishes no verdict for a run that is not one, so such a run never
-    becomes a review of record and the lineage gate may skip it while nothing of its own is published (#2404).
+    is not a PR review round (#2400). A run whose explicit role is not a review (:func:`review_role_excluded`)
+    is not one at any version, whatever flags it carries, because the lineage ledger never selects it. A record
+    of any other version cannot prove it lacks a role, so it stays a round (fail closed). :func:`record`
+    publishes no verdict for a run that is not one, so such a run never becomes a review of record and the
+    lineage gate may skip it while nothing of its own is published (#2404).
     """
+    if review_role_excluded(record):
+        return False
     if record.get("schema_version") != 2:
         return True
     return review_dispatch_typed(record)

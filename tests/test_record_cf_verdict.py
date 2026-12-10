@@ -2677,6 +2677,9 @@ def test_edited_skeleton_cannot_reconcile(scanned_recorder, tmp_path):
     # A version 2 run with no PR or review flag is not a PR review dispatch and records no verdict (#2404).
     ({"schema_version": 2, "worktree_branch": "claude/private-review", "review_branch": "codex/42", "pinned_head": SHA},
      True),
+    # Defect class (#2404): a PR-linked verification probe records a verdict the lineage cannot see.
+    ({"schema_version": 2, "review_branch": "codex/42", "pinned_head": SHA, "pr": 42, "research_role": "verification"},
+     True),
     # A subject selector or a language lane is a review flag the dispatcher types a review by (#2404).
     ({"schema_version": 2, "review_branch": "codex/42", "pinned_head": SHA, "review_subject_seats": ["codex"]}, False),
     ({"schema_version": 2, "review_branch": "codex/42", "pinned_head": SHA, "language_lane": "ukrainian",

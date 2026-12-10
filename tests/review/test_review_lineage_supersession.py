@@ -337,7 +337,7 @@ def test_a_later_same_seat_approve_supersedes_an_unpublished_rejection_and_keeps
         pytest.param({}, True, id="unpublished-lesson-check-blocks-the-lineage-gate"),
         pytest.param({"pr": 978}, False, id="role-exclusion-swallows-an-unpublished-v2-pr-review-dispatch"),
         pytest.param(
-            {"research_role": None, "research_task_family": None, "review_subject_seats": ["anthropic"]}, False,
+            {"research_role": None, "research_task_family": None, "review_subject_seats": ["codex"]}, False,
             id="ledger-selector-drops-an-unpublished-subject-only-v2-branch-review",
         ),
     ],

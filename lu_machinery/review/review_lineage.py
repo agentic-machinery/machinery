@@ -105,21 +105,17 @@ class LineageRefused(recorder.RecordError):
 def _is_review_task(task: Mapping[str, Any]) -> bool:
     """Use the explicit role and verdict requirement, with dispatch and legacy review flags as fallback.
 
-    The fallback is the recorder's own review typing (``record_cf_verdict.review_dispatch_typed``), so every
-    run the recorder can publish, a branch review typed only by a subject selector or a language lane
-    included, reaches the lineage gate (#2404). An advisory decision (``advisory_role``) is not a review;
-    its consumer checks it.
+    The exclusion (``record_cf_verdict.review_role_excluded``) and the fallback
+    (``record_cf_verdict.review_dispatch_typed``) are the recorder's own, so every run the recorder can
+    publish, a branch review typed only by a subject selector or a language lane included, reaches the
+    lineage gate (#2404). An advisory decision (``advisory_role``) is not a review; its consumer checks it.
     """
-    if task.get("advisory_role") is not None or any(
-        task.get(key) for key in ("trial_label", "trial_role", "trial_qualified_task")
-    ):
+    if recorder.review_role_excluded(task):
         return False
     raw_role = task.get("research_role")
     role = normalize_role(raw_role) if isinstance(raw_role, str) else None
-    if role == "verification":
-        # PR targeting and review settings can also pin a behaviour probe.
-        return bool(task.get("require_review_verdict") or task.get("review_attempt"))
-    return role == "review" or recorder.review_dispatch_typed(task)
+    # A verification run that is not excluded requires a review verdict or binds a review attempt.
+    return role in {"review", "verification"} or recorder.review_dispatch_typed(task)
 
 
 def _review_branches(task: Mapping[str, Any]) -> tuple[str, ...]:
