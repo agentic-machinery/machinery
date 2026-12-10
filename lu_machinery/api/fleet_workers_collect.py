@@ -824,7 +824,7 @@ def _build_workers_payload(
     elif not all(opaque_host_id(name) for name in configured):
         attention.append(PLACEMENT_SERVER_NOT_OPAQUE)  # its runs read as unknown: never publish a non-opaque name
     placement_hosts = {name for name in configured or () if opaque_host_id(name)}
-    placement_hosts |= {worker.host_id for worker in placed if worker.host_id != UNKNOWN_HOST_ID}
+    placement_hosts |= {worker.host_id for worker in placed if worker.host_id not in (None, UNKNOWN_HOST_ID)}
     known_hosts = list(dict.fromkeys((*DEFAULT_HOST_IDS, *sorted(reverse.keys() | local_hosts),
                                       *sorted(placement_hosts), *observer_hosts)))
     selected = known_hosts if host_id is None else [host_id] if host_id in known_hosts else []
