@@ -428,14 +428,15 @@ def require_infrastructure_failures(
     exactly its failed jobs, with a positive infrastructure diagnosis and no failing test
     node, read by :func:`evidence_from_comments`; every other trusted record for that run
     must agree. Each run must be a completed failed first attempt of a PR workflow at this
-    exact head and PR. The failed checks are the failing rollup rows (``failing_rows``) and
-    every failed check run in the head's complete check-run listing, so a check reported
-    after the rollup read is proven too. Each must be a GitHub Actions job of this
-    repository; a third-party check, a status context, a failed job without a record, or
-    any unreadable read refuses. ``evidence_context`` returns ``(comments,
-    authenticated_login)``. Returns the matched records.
+    exact head and PR. The failed checks are the failing rollup rows the guard judged
+    (``failing_rows``) and the latest failed attempt of each check in the head's complete
+    check-run listing, collapsed by the guard's workflow-aware supersession rules. Each
+    must be a GitHub Actions job of this repository; a third-party check, a status context,
+    a failed job without a record, or any unreadable read refuses. ``evidence_context``
+    returns ``(comments, authenticated_login)``. Returns the matched records.
     """
-    from lu_machinery.publish.merge_guard import _read_all_pages, _repository_urls
+    from lu_machinery.github_check_rollup import bind_workflow_runs, collapse_status_rollup, project_check_runs
+    from lu_machinery.publish.merge_guard import _read_all_pages, _repository_urls, _rollup_result
 
     def actions_job(url: object) -> tuple[int, int] | None:
         match = _ACTIONS_JOB_URL.fullmatch(url) if isinstance(url, str) else None
@@ -445,39 +446,61 @@ def require_infrastructure_failures(
 
     if not failing_rows:
         raise PublishBlocked("RECOVERY_EVIDENCE_MISSING: no failing check rows to diagnose")
-    rollup_jobs: set[tuple[int, int]] = set()
-    for row in failing_rows:
-        job = actions_job(row.get("detailsUrl")) if isinstance(row, dict) else None
-        if not isinstance(row, dict) or row.get("__typename") != "CheckRun" or job is None:
-            raise PublishBlocked("RECOVERY_RUN_INVALID: a failing check is not an Actions job of this repository")
-        rollup_jobs.add(job)
     listing = _read_all_pages(
         get_json, f"repos/{repository}/commits/{head}/check-runs?filter=all&per_page=100", "check_runs",
     )
     if listing is None:
         raise PublishBlocked("RECOVERY_LOOKUP_UNKNOWN: live evidence unavailable")
-    failed_checks: set[tuple[int, int]] = set()
+    run_reads: dict[int, object] = {}
+
+    def read_run(run_id: int) -> object:
+        if run_id not in run_reads:
+            run_reads[run_id] = get_json(f"repos/{repository}/actions/runs/{run_id}")
+        return run_reads[run_id]
+
+    # An Actions check run's ID is its job ID; only GitHub assigns the app identity.
+    actions_checks: dict[int, dict] = {}
     for check in listing["check_runs"]:
         if not isinstance(check, dict) or check.get("head_sha") != head:
             raise PublishBlocked("RECOVERY_RUN_INVALID: malformed check-run metadata")
-        if check.get("conclusion") not in _FAILED_JOB_CONCLUSIONS:
-            continue
         app = check.get("app")
         job = actions_job(check.get("details_url"))
-        # An Actions check run's ID is its job ID; only GitHub assigns the app identity.
-        if (not isinstance(app, dict) or app.get("slug") != "github-actions" or job is None
-                or type(check.get("id")) is not int or check["id"] != job[1]):
-            raise PublishBlocked("RECOVERY_RUN_INVALID: a failing check is not an Actions job of this repository")
-        failed_checks.add(job)
-    if not rollup_jobs <= failed_checks:
-        raise PublishBlocked("RECOVERY_LOOKUP_UNKNOWN: failing rollup rows missing from the check-run listing")
+        if (isinstance(app, dict) and app.get("slug") == "github-actions" and job is not None
+                and type(check.get("id")) is int and check["id"] == job[1]):
+            actions_checks[check["id"]] = check
+    not_actions = "RECOVERY_RUN_INVALID: a failing check is not an Actions job of this repository"
+    failed_jobs: set[tuple[int, int]] = set()
+    # The failing rows the guard judged, each bound to the Actions check run with its ID and name.
+    for row in failing_rows:
+        job = actions_job(row.get("detailsUrl")) if isinstance(row, dict) else None
+        check = actions_checks.get(job[1]) if job is not None else None
+        if not isinstance(row, dict) or row.get("__typename") != "CheckRun" or job is None or check is None or (
+                check.get("name") != row.get("name")):
+            raise PublishBlocked(not_actions)
+        failed_jobs.add(job)
+    # The listing's latest attempt of each check, by the guard's supersession rules, so a
+    # check reported after the rollup read is proven too and a superseded attempt is not.
+    bound = bind_workflow_runs(listing["check_runs"], head, repository, read_run)
+    if bound is None:
+        if not all(isinstance(run, dict) for run in run_reads.values()):
+            raise PublishBlocked("RECOVERY_LOOKUP_UNKNOWN: live evidence unavailable")
+        if any(run.get("head_sha") != head for run in run_reads.values() if isinstance(run, dict)):
+            raise PublishBlocked("RECOVERY_HEAD_MOVED: run belongs to another PR head")
+        raise PublishBlocked("RECOVERY_RUN_INVALID: check runs do not bind to their Actions runs")
+    for row in collapse_status_rollup(project_check_runs(bound)):
+        if not isinstance(row, dict) or _rollup_result(row) != "FAILURE":
+            continue
+        job = actions_job(row.get("details_url"))
+        if row.get("id") not in actions_checks or job is None or job[1] != row.get("id"):
+            raise PublishBlocked(not_actions)
+        failed_jobs.add(job)
     runs: dict[int, set[int]] = {}
-    for check_run, check_job in failed_checks:
+    for check_run, check_job in failed_jobs:
         runs.setdefault(check_run, set()).add(check_job)
     comments, login = evidence_context()
     proofs = []
     for run_id, check_jobs in sorted(runs.items()):
-        run = get_json(f"repos/{repository}/actions/runs/{run_id}")
+        run = read_run(run_id)
         if not isinstance(run, dict) or run.get("id") != run_id:
             raise PublishBlocked("RECOVERY_LOOKUP_UNKNOWN: live evidence unavailable")
         associations = run.get("pull_requests")

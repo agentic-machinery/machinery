@@ -890,14 +890,20 @@ def _infrastructure_failure_proofs(repository, number, head_sha, failing, bound,
 
     Raises PublishBlocked when any failing row, run, job or record is unproven or unreadable.
     """
+    from lu_machinery.github_check_rollup import collapse_status_rollup
     from lu_machinery.opsec.prepublish import PublishBlocked
     from lu_machinery.publish.github import Request
     from lu_machinery.publish.merge_guard import _rollup_name, _rollup_result
     from lu_machinery.publish.recovery import require_infrastructure_failures
     from lu_machinery.review.record_cf_verdict import RecordError, _run_json
 
+    # The judge's latest row per check identity, so a superseded attempt needs no proof.
+    latest = collapse_status_rollup([
+        {**row, "workflowName": row.get("workflowName") or row.get("workflow")}
+        for row in bound["statusCheckRollup"] if isinstance(row, dict) and _rollup_name(row) is not None
+    ])
     rows = [
-        row for row in bound["statusCheckRollup"]
+        row for row in latest
         if isinstance(row, dict) and _rollup_name(row) in failing and _rollup_result(row) == "FAILURE"
     ]
     if {_rollup_name(row) for row in rows} != failing:
