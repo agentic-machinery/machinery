@@ -257,15 +257,6 @@ from typing import TYPE_CHECKING, Any
 from lu_machinery.agent_runtime.agy_hook_config import CLAUDE_GUARD_MODES, AgyHookConfigError, hook_mode_for_source
 from lu_machinery.common import json_depth
 from lu_machinery.common.repo_root import machinery_path, product_root
-from lu_machinery.config_layer.agent_defaults import (
-    LiveDefault as _LiveDefault,
-)
-from lu_machinery.config_layer.agent_defaults import (
-    agent_default_effort as _agent_default_effort,
-)
-from lu_machinery.config_layer.agent_defaults import (
-    agent_default_model as _agent_default_model,
-)
 
 from ..env_sanitize import (
     CLAUDE_CONFIG_DIR_ENV,
@@ -927,22 +918,14 @@ def _default_claude_bin() -> str | None:
     return None
 
 
-def _claude_default_model() -> str:
-    return str(_agent_default_model("claude", fallback="claude-sonnet-5-5"))
-
-
-def _claude_default_effort() -> str:
-    return str(_agent_default_effort("claude", fallback="high"))
-
-
 class ClaudeAdapter:
     """Adapter for the provisioned native ``claude`` CLI in print mode."""
 
     name: str = "claude"
-    default_model: str = _LiveDefault(_claude_default_model)  # type: ignore[assignment]
+    default_model: str = "claude-sonnet-5-5"
     # Operator 2026-08-13: headless/print defaults to high when the caller
     # omits effort; interactive start-claude.sh leaves effort to the session.
-    default_effort: str = _LiveDefault(_claude_default_effort)  # type: ignore[assignment]
+    default_effort: str = "high"
     supported_modes: frozenset[str] = frozenset({"read-only", "workspace-write", "danger"})
 
     def build_invocation(

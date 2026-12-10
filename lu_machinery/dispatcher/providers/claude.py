@@ -5,6 +5,7 @@ import os
 import platform
 import subprocess
 from collections.abc import Mapping
+from functools import cache
 from pathlib import Path
 
 from lu_machinery.agent_runtime.sources_read_only import sources_server_path, sources_tool_sets
@@ -157,13 +158,8 @@ def advisor_enabled(spec: TaskSpec) -> bool:
     """
     if spec.mode != "workspace-write":
         return False
-    from lu_machinery.config_layer.agent_defaults import claude_advisor_settings
-
-    advisor_model, advised_model, advised_on_request_model = claude_advisor_settings()
     model = model_id(spec.model)
-    return model == advised_model or (
-        model == advised_on_request_model and spec.options.get("advisor") == advisor_model
-    )
+    return model == _ADVISED_MODEL or (model == _ADVISED_ON_REQUEST_MODEL and spec.options.get("advisor") == _ADVISOR_MODEL)
 
 
 def _advised_model_arg(model: str) -> str:
@@ -175,6 +171,7 @@ def _advised_model_arg(model: str) -> str:
     return model_id(model) + model[model.index("["):] if "[" in model else model_id(model)
 
 
+@cache
 def _claude_model_ids() -> frozenset[str]:
     """Catalog names safe to record, including historical models a fallback can report."""
     from lu_machinery.review.model_catalog import load_model_catalog
@@ -277,10 +274,7 @@ def build(spec: TaskSpec, env: dict[str, str]) -> Invocation:
         argv += ["--settings", _LABELLED_SETTINGS, "--setting-sources", _LABELLED_SETTING_SOURCES]
     env = {**env, **_BACKGROUND_ENV}
     if advisor_enabled(spec):
-        from lu_machinery.config_layer.agent_defaults import claude_advisor_settings
-
-        advisor_model, _advised_model, _advised_on_request_model = claude_advisor_settings()
-        argv += ["--advisor", advisor_model]
+        argv += ["--advisor", _ADVISOR_MODEL]
         argv[argv.index("--model") + 1] = _advised_model_arg(spec.model)
         env.pop("CLAUDE_CODE_DISABLE_ADVISOR_TOOL", None)
     else:

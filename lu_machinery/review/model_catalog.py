@@ -1121,13 +1121,8 @@ def _clear_catalog_cache() -> None:
         _CATALOG_CACHE_VALUE = None
 
 
-def load_model_catalog(path: Path = CATALOG_PATH) -> dict[str, Any]:
-    """Load the canonical catalog through ``config_layer`` when reading the packaged path.
-
-    Structural failures and untrusted/malformed runtime overrides are fatal.
-    A stat-validated cache avoids repeated YAML parsing when neither the
-    packaged catalog nor the active runtime override file has changed.
-    """
+def _load_model_catalog_uncached(path: Path = CATALOG_PATH) -> dict[str, Any]:
+    """Load and validate ``model_catalog.yaml`` through ``config_layer`` when reading the packaged path."""
     global _CATALOG_CACHE_KEY, _CATALOG_CACHE_VALUE
     if path == CATALOG_PATH:
         try:
@@ -1168,7 +1163,26 @@ def load_model_catalog(path: Path = CATALOG_PATH) -> dict[str, Any]:
     return validate_catalog(raw)
 
 
-load_model_catalog.cache_clear = _clear_catalog_cache  # type: ignore[attr-defined]
+class _ModelCatalogLoader:
+    """Stat-validated catalog loader preserving ``functools.lru_cache`` compatibility.
+
+    Exposes ``cache_clear()`` and ``__wrapped__`` so callers and tests written
+    against the previous ``@lru_cache(maxsize=1)`` decorator keep working while
+    runtime override edits on disk take effect immediately.
+    """
+
+    __wrapped__ = staticmethod(_load_model_catalog_uncached)
+
+    def __call__(self, path: Path | None = None) -> dict[str, Any]:
+        if path is None:
+            return _load_model_catalog_uncached()
+        return _load_model_catalog_uncached(path)
+
+    def cache_clear(self) -> None:
+        _clear_catalog_cache()
+
+
+load_model_catalog = _ModelCatalogLoader()
 
 
 def model_aliases(catalog: dict[str, Any] | None = None) -> dict[str, str]:

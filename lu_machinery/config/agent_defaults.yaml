@@ -84,11 +84,6 @@ agents:
   opencode:
     default_model: google-ais/gemma-4-31b-it
 
-claude_advisor:
-  advisor_model: opus
-  advised_model: claude-sonnet-5-5
-  advised_on_request_model: claude-haiku-5-5
-
 opencode:
   default_endpoint: deepseek
   models:

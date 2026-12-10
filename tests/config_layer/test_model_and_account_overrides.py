@@ -19,7 +19,6 @@ from lu_machinery.agent_runtime import (
     target_admission,
 )
 from lu_machinery.agent_runtime.adapters.agy import AgyAdapter
-from lu_machinery.agent_runtime.adapters.claude import ClaudeAdapter
 from lu_machinery.agent_runtime.adapters.deepseek import DeepSeekAdapter
 from lu_machinery.agent_runtime.adapters.grok_build import GrokBuildAdapter
 from lu_machinery.common.repo_root import machinery_path
@@ -28,9 +27,7 @@ from lu_machinery.config_layer import cli as config_cli
 from lu_machinery.dispatcher import admission, checks
 from lu_machinery.dispatcher import cli as dispatch_cli
 from lu_machinery.dispatcher.providers import agy as agy_provider
-from lu_machinery.dispatcher.providers import claude as claude_provider
 from lu_machinery.dispatcher.providers import opencode as opencode_provider
-from lu_machinery.dispatcher.types import TaskSpec
 from lu_machinery.fleet import routing_policy
 from lu_machinery.fleet.claude_account_lane import ClaudeAccount
 from lu_machinery.review import ukrainian_seats
@@ -245,7 +242,6 @@ def test_agent_defaults_override_updates_adapter_and_provider_model_defaults_liv
     monkeypatch.delenv("LEARN_UK_AGY_MODEL", raising=False)
     monkeypatch.delenv("LEARN_UK_GROK_BUILD_EFFORT", raising=False)
 
-    assert ClaudeAdapter.default_model == "claude-sonnet-5-5"
     assert AgyAdapter.default_model == "gemini-4-hydrogen-medium"
     assert DeepSeekAdapter.default_model == "deepseek-v4.1-flash"
     assert GrokBuildAdapter.default_model == "grok-4.7"
@@ -267,10 +263,6 @@ def test_agent_defaults_override_updates_adapter_and_provider_model_defaults_liv
             "    default_model: grok-4.7\n"
             "    default_effort: medium\n"
             "    allowed_models: [grok-4.7, grok-4.8]\n"
-            "claude_advisor:\n"
-            "  advisor_model: opus\n"
-            "  advised_model: claude-opus-5-5\n"
-            "  advised_on_request_model: claude-haiku-5-5\n"
             "opencode:\n"
             "  default_endpoint: openrouter\n"
             "agent_aliases:\n"
@@ -281,25 +273,16 @@ def test_agent_defaults_override_updates_adapter_and_provider_model_defaults_liv
         ),
     )
 
-    assert ClaudeAdapter.default_model == "claude-opus-5-5"
-    assert ClaudeAdapter().default_effort == "medium"
     assert AgyAdapter.default_model == "gemini-4-neon-high"
     assert GrokBuildAdapter.default_effort == "medium"
     assert registry.get_agent_entry("claude")["default_model"] == "claude-opus-5-5"
     assert opencode_provider.endpoint(None) == "openrouter"
     assert dispatch_cli._agent_aliases()["neon"] == "agy"
 
-    spec_opus = TaskSpec(
-        "t1", "claude", "claude-opus-5-5", None, "workspace-write", tmp_path, tmp_path / "p", tmp_path / "f"
-    )
-    assert claude_provider.advisor_enabled(spec_opus) is True
-
     override_path.unlink()
-    assert ClaudeAdapter.default_model == "claude-sonnet-5-5"
     assert AgyAdapter.default_model == "gemini-4-hydrogen-medium"
     assert opencode_provider.endpoint(None) == "deepseek"
     assert "neon" not in dispatch_cli._agent_aliases()
-    assert claude_provider.advisor_enabled(spec_opus) is False
 
 
 def test_routing_defaults_fallbacks_and_failover_load_through_config_layer(

@@ -154,16 +154,6 @@ def deepseek_wire_models() -> dict[str, str]:
     return {str(k): str(v) for k, v in entry["wire_models"].items()}
 
 
-def claude_advisor_settings() -> tuple[str, str, str]:
-    """Return ``(advisor_model, advised_model, advised_on_request_model)``."""
-    cfg = load_agent_defaults()["claude_advisor"]
-    return (
-        str(cfg["advisor_model"]),
-        str(cfg["advised_model"]),
-        str(cfg["advised_on_request_model"]),
-    )
-
-
 def opencode_settings() -> dict[str, Any]:
     """Return the ``opencode`` section of ``agent_defaults.yaml``."""
     cfg = load_agent_defaults()["opencode"]

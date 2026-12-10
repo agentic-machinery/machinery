@@ -626,7 +626,6 @@ def _validate_agent_defaults(data: Any, file_path: Path) -> None:
             "schema_version",
             "accounts",
             "agents",
-            "claude_advisor",
             "opencode",
             "ukrainian_seats",
             "ai_llm",
@@ -636,7 +635,6 @@ def _validate_agent_defaults(data: Any, file_path: Path) -> None:
             "schema_version",
             "accounts",
             "agents",
-            "claude_advisor",
             "opencode",
             "ukrainian_seats",
             "ai_llm",
@@ -768,17 +766,6 @@ def _validate_agent_defaults(data: Any, file_path: Path) -> None:
                 _require_str(v, file_path, f"{prefix}.wire_models.{k}")
         if "adapter_default_model" in row:
             _require_str(row["adapter_default_model"], file_path, f"{prefix}.adapter_default_model")
-
-    advisor = _require_dict(root["claude_advisor"], file_path, "claude_advisor")
-    _check_keys(
-        advisor,
-        file_path,
-        "claude_advisor",
-        required=frozenset({"advisor_model", "advised_model", "advised_on_request_model"}),
-        allowed=frozenset({"advisor_model", "advised_model", "advised_on_request_model"}),
-    )
-    for field in ("advisor_model", "advised_model", "advised_on_request_model"):
-        _require_str(advisor[field], file_path, f"claude_advisor.{field}")
 
     opencode = _require_dict(root["opencode"], file_path, "opencode")
     _check_keys(
