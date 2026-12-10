@@ -506,7 +506,7 @@ ROUTE_CONTRACTS: tuple[RouteContract, ...] = (
         "Per-agent soft-cap burn, routing recommendation, and Cursor Auto and API windows. "
         "The Subscriptions page requests the per-account snapshot with ?include_subscriptions=true.",
         f"{_rel('config', 'agent_budgets.yaml')}, cost records, delegate in-flight state, process-local CodexBar, and the usage and plan-facts inputs shared with /api/runtime/subscriptions.",
-        "15-second routing cache with background refresh of expired snapshots. Directory-entry changes request an immediate refresh. Checks for in-place task changes and lane error text run at most once per 5 seconds per snapshot while polled. Age, state and the 900-second source bound are exposed in snapshot headers. Subscription usage has its own background scheduler. HTTP ?fresh_codexbar=true starts a refresh and returns cache/LKG without waiting for a probe.",
+        "15-second routing cache with background refresh of expired snapshots. On restart the default dispatch route can serve the saved snapshot at its original age while the first build runs, marked by X-Snapshot-Restored. Directory-entry changes request an immediate refresh. Checks for in-place task changes and lane error text run at most once per 5 seconds per snapshot while polled. Age, state and the 900-second source bound are exposed in snapshot headers. Subscription usage has its own background scheduler. HTTP ?fresh_codexbar=true starts a refresh and returns cache/LKG without waiting for a probe.",
         ("subscriptions.html", "model-stats.html", "agents"),
         "Overlaps runtime usage and cost summaries but adds routing recommendation.",
         "low",
