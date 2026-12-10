@@ -382,6 +382,17 @@ local wheel source for the consumer install; a machinery lock pins only
 dependencies and also installs without it. The command does not install host
 tools or change host configuration.
 
+The canary and release allowance preflight read `contract_canary_accounts.yaml`
+through the [runtime config layer](runtime-config-layer.md). The packaged plan
+uses Codex `b-sub` and Claude `b`. To switch Codex to account `a`, place a file
+with `codex: sub` in the operator override directory. The Claude field accepts
+`a` or `b`. Remove the override file to restore the packaged defaults. Run this
+command to inspect the effective values.
+
+```bash
+.venv/bin/python -m lu_machinery.config_layer show contract_canary_accounts.yaml
+```
+
 Only machinery heads are supported: `--repo` naming any other repository is
 refused up front. A consumer tree such as the product has no `lu_machinery`
 package, so the installed wheel rather than the candidate would supervise its
@@ -418,9 +429,9 @@ candidate's `dispatcher.cli.main` dispatches a read-only, receipt-bound task
 pinned to the same commit, waits for its terminal status and records its
 canonical receipt using `contract_canary.record`:
 
-| Route | Model | Account |
+| Route | Model | Default account |
 | --- | --- | --- |
-| Codex | `gpt-6.2-sol` | `sub` (account a) |
+| Codex | `gpt-6.2-sol` | `b-sub` (account b) |
 | Claude | `claude-sonnet-5-5` | `b` |
 | AGY | `gemini-4-neon-high` | Existing host binding |
 
