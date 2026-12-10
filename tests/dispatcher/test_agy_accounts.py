@@ -8,6 +8,8 @@ binding that is accepted although it is shared, public, linked or missing its lo
 import dataclasses
 import json
 import os
+import subprocess
+import sys
 import time
 from datetime import UTC, datetime
 from pathlib import Path
@@ -89,7 +91,8 @@ def test_one_account_fleet_is_unchanged(one_account, tmp_path, monkeypatch, conf
     assert state_router._in_flight_pool_key("agy", {"model": GEMINI}, None) == "agy:gemini"
     assert "AGY b Gemini" not in subscriptions.active_pool_ids()
     assert subscriptions.active_pool_ids() == {
-        account: pool for account, pool in subscriptions.POOL_IDS.items() if pool != "agy:gemini:b"}
+        account: pool for account, pool in subscriptions.POOL_IDS.items()
+        if pool not in {"agy:gemini:b", "agy:claude_gpt:b"}}
     assert runtime_router.routing_pools() == runtime_router.ROUTING_POOLS
     assert subscription_usage.subscription_refresh_keys() == subscription_usage.SUBSCRIPTION_REFRESH_KEYS
     assert state_router._agy_account_rows(current_time=datetime.now(UTC), usage_dir=None, is_stale=False,
@@ -127,15 +130,36 @@ def test_account_b_is_chosen_recorded_and_launched_on_its_own_login(account_b, t
     assert agy_accounts.agy_account_env("a", {"HOME": "/a"}) == {"HOME": "/a"}
     # The login stays out of every write-boundary view: its canary proves this path absent.
     assert agy_accounts.bound_login_files() == [account_b.joinpath(*agy_accounts.LOGIN_PARTS)]
+    # b also runs native writes and Claude/GPT models.
+    assert admission.agy_account("agy", "b", mode="workspace-write", model=GEMINI) == {"agy_account": "b"}
+    assert admission.agy_account("agy", "b", mode="read-only", model="claude-opus-5-5-high") == {"agy_account": "b"}
+    # A native write on b runs AGY on b's own state, projected over the user's own: a's login and b's home are out
+    # of view, and a token refresh (a new file renamed over the old) lands in b's own login, never in a's.
+    a_state = Path(os.environ["HOME"], ".gemini", "antigravity-cli")
+    a_state.mkdir(parents=True)
+    (a_state / "antigravity-oauth-token").write_bytes(b"fixture-login-a")
+    script = ('cat "$HOME/.gemini/antigravity-cli/antigravity-oauth-token"; ls -A "$1"; '
+              'printf refreshed > "$HOME/.gemini/antigravity-cli/next" && '
+              'mv "$HOME/.gemini/antigravity-cli/next" "$HOME/.gemini/antigravity-cli/antigravity-oauth-token"')
+    write_argv = agy_sandbox.account_write_launcher(spec, ["/bin/sh", "-c", script, "sh", str(account_b)])
+    write_argv[0] = sys.executable
+    run = subprocess.run(write_argv, env=dict(os.environ), capture_output=True, text=True, timeout=120, check=False)
+    assert run.returncode == 0, run.stderr
+    assert run.stdout == "fixture-login-b" and "agy_account_projection: verified" in run.stderr
+    assert agy_accounts.read_agy_account_login("b") == b"refreshed"
+    assert (a_state / "antigravity-oauth-token").read_bytes() == b"fixture-login-a"
+    # An ambient AGY key would run the write on another login: the launcher refuses before AGY starts.
+    run = subprocess.run(write_argv, env={**os.environ, "GEMINI_API_KEY": "fixture-key"}, capture_output=True,
+                         text=True, timeout=120, check=False)
+    assert run.returncode == agy_sandbox.REFUSED and "agy_account_ambient_conflict" in run.stderr
+    assert agy_accounts.read_agy_account_login("b") == b"refreshed"
 
 
 @pytest.mark.parametrize(("change", "code"), [
-    ("write", "agy_account_write_unsupported"),
     ("orchestrator", "agy_account_mode_unsupported"),
     ("review", "agy_account_review_unsupported"),
     ("home_outside_home", "agy_account_home_outside_home"),
     ("pool_held", "agy_account_pool_held"),
-    ("claude_model", "agy_account_model_unsupported"),
     ("other_seat", "agy_account_seat_unsupported"),
     ("ambient_key", "agy_account_ambient_conflict"),
     ("no_login", "agy_account_not_logged_in"),
@@ -151,9 +175,7 @@ def test_account_b_refuses_fail_closed(account_b, tmp_path, monkeypatch, change,
     """Every unusable binding or request refuses typed before any task exists; nothing falls back to a."""
     login = account_b / ".gemini" / "antigravity-cli" / "antigravity-oauth-token"
     agent, label, mode, model, review = "agy", "b", "read-only", GEMINI, False
-    if change == "write":
-        mode = "workspace-write"
-    elif change == "orchestrator":
+    if change == "orchestrator":
         mode = "orchestrator"
     elif change == "review":
         review = True
@@ -163,8 +185,6 @@ def test_account_b_refuses_fail_closed(account_b, tmp_path, monkeypatch, change,
     elif change == "home_outside_home":
         (tmp_path / "home-elsewhere").mkdir()
         monkeypatch.setenv("HOME", str(tmp_path / "home-elsewhere"))
-    elif change == "claude_model":
-        model = "claude-opus-5-5-high"
     elif change == "other_seat":
         agent = "codex"
     elif change == "ambient_key":
@@ -193,7 +213,7 @@ def test_account_b_refuses_fail_closed(account_b, tmp_path, monkeypatch, change,
         assert agy_accounts.agy_accounts_configured() and agy_accounts.bound_login_files() == []
     with pytest.raises(AgyAccountRefused, match=code):
         admission.agy_account(agent, label, mode=mode, model=model, review=review)
-    if agent == "agy" and change in {"write", "review", "claude_model", "pool_held"}:
+    if agent == "agy" and change in {"review", "pool_held"}:
         # Paced choice applies the same refusal: b is never picked for work it cannot run.
         record = {"mode": mode, "model": model, **({"pr": 1, "risk": "high"} if review else {})}
         assert code in (admission.account_refusal(agent, model, label, record) or "")
@@ -203,7 +223,23 @@ def test_per_account_pool_keys_meters_and_headroom(account_b, tmp_path, monkeypa
     """AC-02: account b's pool, meter row, plan headroom and runtime headroom are its own, never a's."""
     assert dispatch_admission.subscription_meter("agy", model=GEMINI, agy_account="b") == "agy:gemini:b"
     assert dispatch_admission.subscription_meter("agy", model=GEMINI, agy_account="a") == "agy:gemini"
-    assert dispatch_admission.subscription_meter("agy", model="claude-opus-5-5-high", agy_account="b") is None
+    claude = "claude-opus-5-5-high"
+    assert dispatch_admission.subscription_meter("agy", model=claude, agy_account="b") == "agy:claude_gpt:b"
+    assert dispatch_admission.subscription_meter("agy", model=claude, agy_account="a") == "agy:claude_gpt"
+    assert state_router._in_flight_pool_key("agy", {"model": claude, "agy_account": "b"}, None) == "agy:claude_gpt:b"
+    assert state_router._in_flight_pool_key("agy", {"model": claude}, None) == "agy:claude_gpt"
+    # b's Claude/GPT pool has its own row, meter, headroom lane, allowance and drain-plan hold.
+    claude_row = {"agy_account": "b", "status": "cool", "codexbar": {
+        "primary_remaining_pct": 70.0, "secondary_remaining_pct": 60.0, "freshness": "fresh"}}
+    assert dispatch_admission._meter_observation(
+        "agy:claude_gpt:b", {"agy_accounts": {"agy:claude_gpt:b": claude_row}})[0] == claude_row
+    assert worker._allowance_pool({"agent": "agy", "model": claude, "agy_account": "b"})[:2] == (
+        "agy_claude:b", "agy_claude:b")
+    assert model_stats_rows._allowance({"allowance": {"pool": "agy_claude:b"}})["pool"] == "agy_claude:b"
+    monkeypatch.setattr(pool_selector, "read_budget", lambda: {"pools": {
+        "agy:gemini:b": {"conserve": False}, "agy:claude_gpt:b": {"conserve": True}}})
+    assert admission._agy_pool_held("b", claude) and not admission._agy_pool_held("b", GEMINI)
+    monkeypatch.setattr(pool_selector, "read_budget", lambda: {"pools": {}})
     assert dispatch_admission._meter_record({"agent": "agy", "model": GEMINI, "agy_account": "b"}) == "agy:gemini:b"
     b_row = {"agy_account": "b", "status": "cool", "codexbar": {
         "weekly_used_pct": 12.0, "freshness": "fresh", "weekly_resets_at": "2099-01-01T00:00:00Z"}}
@@ -253,6 +289,7 @@ def test_per_account_pool_keys_meters_and_headroom(account_b, tmp_path, monkeypa
     monkeypatch.setenv("LU_MODEL_PAUSE_FILE", str(policy))
     lanes = [entry["lane"] for entry in model_pause.policy_for_seat("agy", agy_account="b")["headroom"]]
     assert "gemini:b" in lanes and "gemini" not in lanes
+    assert "agy_claude:b" in lanes and "agy_claude" not in lanes
     assert "gemini" in [entry["lane"] for entry in model_pause.policy_for_seat("agy")["headroom"]]
     view = {"agents": {"gemini": {"codexbar": {"weekly_used_pct": 90.0}}}, "agy_accounts": {"agy:gemini:b": {
         "freshness": "fresh", "codexbar": {"weekly_used_pct": 12.0, "freshness": "fresh", "stale": False}}}}
@@ -281,7 +318,10 @@ def test_account_b_meter_probe_routing_row_and_pace_pool(account_b, monkeypatch)
     seen = {}
     payload = {"status": "SUCCESS", "command": {"data": {"groups": [{"name": "Gemini Models", "buckets": [
         {"window": "weekly", "remaining_fraction": 0.75, "reset_time": "2099-01-08T00:00:00Z"},
-        {"window": "5h", "remaining_fraction": 1.0, "reset_time": "2099-01-01T05:00:00Z"}]}]}}}
+        {"window": "5h", "remaining_fraction": 1.0, "reset_time": "2099-01-01T05:00:00Z"}]},
+        {"name": "Claude and GPT Models", "buckets": [
+            {"window": "weekly", "remaining_fraction": 0.4, "reset_time": "2099-01-08T00:00:00Z"},
+            {"window": "5h", "remaining_fraction": 0.9, "reset_time": "2099-01-01T05:00:00Z"}]}]}}}
 
     class Done:
         returncode = 0
@@ -311,14 +351,33 @@ def test_account_b_meter_probe_routing_row_and_pace_pool(account_b, monkeypatch)
                                            in_flight=None, fresh_probe={**result, "freshness": "fresh", "stale": False})
     view = {"agents": {"gemini": {"codexbar": {"weekly_used_pct": 90.0}}}, "agy_accounts": fresh}
     assert model_pause._used_pct_from_view(view, "gemini:b", None, datetime.now(UTC)) == 25.0
+    # b's Claude/GPT group is its own row from the same probe: never its Gemini numbers, never a's windows.
+    claude_row = rows["agy:claude_gpt:b"]
+    assert claude_row["agy_account"] == "b" and claude_row["in_flight"] == 0
+    assert claude_row["codexbar"]["secondary_remaining_pct"] == 40.0
+    assert claude_row["codexbar"]["primary_remaining_pct"] == 90.0 and claude_row["remaining_pct"] == 40.0
+    assert model_pause._used_pct_from_view(view, "agy_claude:b", None, datetime.now(UTC)) == 60.0
+    assert model_pause._used_pct_from_view(view, "agy_claude", None, datetime.now(UTC)) is None
+    page = subscriptions._monitor_account({**result, "freshness": "fresh"}, datetime.now(UTC), provider="agy",
+                                          claude_gpt=True)
+    assert page["weekly"]["used_pct"] == 60.0
     # An unbound or logged-out account b is its own unavailable row, never account a's numbers.
     (account_b / ".gemini" / "antigravity-cli" / "antigravity-oauth-token").unlink()
     missing = subscription_usage.fetch_provider_usage("gemini:b", timeout_s=1)
     assert missing["agy_account"] == "b" and missing.get("weekly_used_pct") is None
+    unknown = state_router._agy_account_rows(current_time=datetime.now(UTC), usage_dir=None, is_stale=False,
+                                             in_flight=None, fresh_probe=missing)
+    assert unknown["agy:claude_gpt:b"]["remaining_pct"] is None and unknown["agy:claude_gpt:b"]["status"] == "unknown"
+    assert subscriptions.active_pool_ids()["AGY b Claude/GPT"] == "agy:claude_gpt:b"
+    assert ("agy:claude_gpt:b", "AGY b Claude/GPT") in runtime_router.routing_pools()
     assert subscriptions.active_pool_ids()["AGY b Gemini"] == "agy:gemini:b"
     # The pool view reads every active pool's reset-credit source: b's pool must have one (was a KeyError).
-    assert state_router._pool_view({}, None)["agy:gemini:b"]["reset_credits"]["source"] == "agy_cli_usage"
+    pool_view = state_router._pool_view({}, None)
+    assert pool_view["agy:gemini:b"]["reset_credits"]["source"] == "agy_cli_usage"
+    assert pool_view["agy:claude_gpt:b"]["reset_credits"]["source"] == "agy_cli_usage"
     assert ("agy:gemini:b", "AGY b Gemini") in runtime_router.routing_pools()
     statuses = subscriptions.pool_statuses({"providers": []}, plans={}, config=subscriptions.read_pace_config())
     assert statuses["agy:gemini:b"]["route"] == {"agent": "agy", "account": "b"}
     assert statuses["agy:gemini"]["route"] == {"agent": "agy", "account": "a"}
+    # The Claude/GPT pools carry no route: the pace choice ranks Gemini pools only.
+    assert statuses["agy:claude_gpt:b"]["route"] is None

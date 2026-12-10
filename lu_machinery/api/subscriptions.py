@@ -97,15 +97,21 @@ PROVIDERS: tuple[tuple[str, str, tuple[tuple[str, str, str, str], ...]], ...] = 
     ("agy", "AGY", (("AGY Gemini", "agy", "cache", "AGY"), ("AGY Claude/GPT", "agy", "cache", "AGY"))),
     ("grok", "Grok", (("Grok+Cursor", "grok", "cache", "Grok+Cursor"),)),
 )
-# AGY account b's Gemini quota (agy_accounts.py): the Monitor's own ``/usage`` probe of its home. The row
-# exists only while agy_accounts.json does, so a single-account fleet's snapshot and pools are unchanged.
+# AGY account b's Gemini and Claude/GPT quota groups (agy_accounts.py): both read the Monitor's own ``/usage``
+# probe of its home. The rows exist only while agy_accounts.json does, so a single-account fleet's snapshot and
+# pools are unchanged.
 AGY_B_ACCOUNT = ("AGY b Gemini", "agy_b", "monitor", "gemini:b")
+AGY_B_CLAUDE_GPT_ACCOUNT = ("AGY b Claude/GPT", "agy_b", "monitor", "gemini:b")
+_AGY_B_ROWS = frozenset({AGY_B_ACCOUNT[0], AGY_B_CLAUDE_GPT_ACCOUNT[0]})
+# Monitor rows that read the probe's Claude/GPT windows instead of its own (Gemini) windows.
+_MONITOR_CLAUDE_GPT = frozenset({AGY_B_CLAUDE_GPT_ACCOUNT[0]})
 
 
 def _providers() -> tuple[tuple[str, str, tuple[tuple[str, str, str, str], ...]], ...]:
     if not agy_accounts_configured():
         return PROVIDERS
-    return tuple((provider, label, (*accounts, AGY_B_ACCOUNT) if provider == "agy" else accounts)
+    return tuple((provider, label, (*accounts, AGY_B_ACCOUNT, AGY_B_CLAUDE_GPT_ACCOUNT) if provider == "agy"
+                  else accounts)
                  for provider, label, accounts in PROVIDERS)
 
 
@@ -482,7 +488,9 @@ def _monitor_window(label: str, raw: Any, read_at: datetime, now: datetime) -> d
                    raw.get("reset_description"))
 
 
-def _monitor_account(record: Mapping[str, Any] | None, now: datetime, *, provider: str) -> dict[str, Any]:
+def _monitor_account(record: Mapping[str, Any] | None, now: datetime, *, provider: str,
+                     claude_gpt: bool = False) -> dict[str, Any]:
+    """One Monitor-read account row; ``claude_gpt`` reads an AGY probe's Claude/GPT windows, not its own."""
     record = record if isinstance(record, Mapping) else {}
     freshness = record.get("freshness")
     read_at, why = _read_time(record.get("fetched_at"), now)
@@ -497,7 +505,7 @@ def _monitor_account(record: Mapping[str, Any] | None, now: datetime, *, provide
         return {"reading": reading, **_blank_usage("no_reading")}
     reading = _reading(read_at, now, stale=freshness != "fresh")
     result = _blank_usage("not_reported")
-    windows = _dict(record.get("windows"))
+    windows = _dict(record.get("claude_gpt_windows" if claude_gpt else "windows"))
     found = {raw.get("window_minutes"): raw for raw in windows.values() if isinstance(raw, dict)}
     weekly_raw, session_raw = found.get(_WEEKLY_MINUTES), found.get(_SESSION_MINUTES)
     result["weekly"] = _monitor_window("Weekly", weekly_raw, read_at, now)
@@ -562,7 +570,8 @@ def subscriptions_snapshot(*, now: datetime | None = None, monitor_reader: Monit
                     if cache_status["status"] != "ok" and usage["reading"]["status"] == "unknown":
                         usage["reading"]["reason"] = f"usage_cache_{cache_status['status']}"
                 else:
-                    usage = _monitor_account(monitor[source_key], now, provider=provider)
+                    usage = _monitor_account(monitor[source_key], now, provider=provider,
+                                             claude_gpt=account in _MONITOR_CLAUDE_GPT)
             except Exception:  # an unforeseen malformed reading is unknown for this account only
                 usage = {"reading": {**_reading(None, now), "reason": "unreadable_reading"},
                          **_blank_usage("unreadable_reading")}
@@ -612,15 +621,15 @@ def age_snapshot(snapshot: dict[str, Any], elapsed_s: float) -> dict[str, Any]:
 POOL_IDS = {
     "Claude a": "claude:a", "Claude b": "claude:b", "Codex a": "codex:a", "Codex b": "codex:b",
     "AGY Gemini": "agy:gemini", "AGY Claude/GPT": "agy:claude_gpt", "Grok+Cursor": "grok",
-    "AGY b Gemini": "agy:gemini:b",
+    "AGY b Gemini": "agy:gemini:b", "AGY b Claude/GPT": "agy:claude_gpt:b",
 }
 
 
 def active_pool_ids() -> dict[str, str]:
-    """``POOL_IDS`` of the fleet as configured: AGY account b's pool only while its binding file exists."""
+    """``POOL_IDS`` of the fleet as configured: AGY account b's pools only while its binding file exists."""
     if agy_accounts_configured():
         return dict(POOL_IDS)
-    return {account: pool for account, pool in POOL_IDS.items() if account != AGY_B_ACCOUNT[0]}
+    return {account: pool for account, pool in POOL_IDS.items() if account not in _AGY_B_ROWS}
 
 
 # A pool with headroom is ``cool`` however fast it burns (owner order, machinery #1936): running out

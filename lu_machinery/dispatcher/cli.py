@@ -143,8 +143,9 @@ def build_parser() -> argparse.ArgumentParser:
         ("claude-account", None, "Claude account: subscription a or b, or API key kk or szb "
          "(default: the account furthest behind pace, else inherited configuration)"),
         ("agy-account", None, "AGY (Gemini) account: a (your own login) or b (the second login bound in the "
-         "private agy_accounts.json; read-only Gemini work only) (default: the account furthest behind pace "
-         "while agy_accounts.json exists, else a, recorded only then)"),
+         "private agy_accounts.json; read-only or workspace-write, never a review) (default: for a Gemini model the "
+         "account furthest behind pace while agy_accounts.json exists, else a, recorded only then; a Claude or GPT "
+         "model keeps a unless pinned)"),
         ("account-reason", None, "Why --claude-account, --codex-account or --agy-account pins the account, "
          "recorded with the choice (default: none, recorded as unstated)"),
         ("max-budget-usd", None, "Spend cap in USD for a Claude API-key account, at most its configured amount "
@@ -652,6 +653,14 @@ def choose_account(args, agent: str) -> dict | None:
     if admission.review_typed(vars(args)) or args.risk:
         return {**base, "default": default, "default_source": default_source, "chosen": default,
                 "source": "default", "reason": "review_keeps_default"}
+    if agent == "agy":
+        from lu_machinery.agent_runtime.agy_accounts import is_claude_gpt_model
+
+        if is_claude_gpt_model(args.model):
+            # The pace choice ranks AGY accounts by their Gemini pools; a Claude/GPT run draws another pool, so
+            # only a pin moves it to account b's Claude/GPT pool.
+            return {**base, "default": default, "default_source": default_source, "chosen": default,
+                    "source": "default", "reason": "agy_claude_gpt_keeps_default"}
     try:
         budget = pool_selector.read_budget()
     except Exception:  # an unreadable snapshot keeps the default; the reason is recorded
@@ -1301,10 +1310,10 @@ def _dispatch(args) -> int:
             argv = runtime_context.build(spec, _spec_env()).argv
         plan = dict(worktree=str(worktree), start_sha=sha, argv=argv, record_path=str(path), **gate_fields)
         if spec.agy_account is not None:
-            from lu_machinery.agent_runtime.agy_accounts import AGY_ACCOUNT_POOLS, agy_account_home
+            from lu_machinery.agent_runtime.agy_accounts import agy_account_home, agy_pool
 
             # The login home and quota pool this run would use; a location, never the login itself.
-            plan.update(agy_account=spec.agy_account, agy_pool=AGY_ACCOUNT_POOLS[spec.agy_account],
+            plan.update(agy_account=spec.agy_account, agy_pool=agy_pool(spec.agy_account, spec.model),
                         agy_home=str(agy_account_home(spec.agy_account)))
         if spec.options.get("output_schema_path") is not None:
             plan.update(

@@ -340,6 +340,10 @@ def build(spec: TaskSpec, env: dict[str, str]) -> Invocation:
         # AGY runs its commands in its first workspace folder, so the worktree comes before any read root (#423);
         # without it the commands ran in the first read root (the shared skills directory of the code checkout).
         argv += ["--add-dir", str(spec.worktree), "--log-file", str(spec.final_file.with_suffix(".log"))]
+        if getattr(spec, "agy_account", None) not in (None, "a"):
+            # A bound account's AGY state is projected over the user's own in a mount namespace around agy, so
+            # no caller can launch a write on that account with the user's own login (agy_accounts.py).
+            argv = agy_sandbox.account_write_launcher(spec, argv)
     elif spec.mode == "read-only":
         # AGY has no write lock of its own: read-only runs only inside the dispatcher's bubblewrap
         # boundary, which is the argv returned here, so no caller can launch it unwrapped (C-3027).

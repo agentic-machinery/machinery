@@ -2239,8 +2239,8 @@ def subscription_meter(
         return {"sub": "codex:a", "b-sub": "codex:b"}.get(label)
     if agent in ("agy", "gemini"):
         if agy_account == "b":
-            # Account b runs Gemini only; its pool is its own (agy_accounts.AGY_ACCOUNT_POOLS).
-            return None if isinstance(model, str) and model.startswith(("claude-", "gpt-")) else "agy:gemini:b"
+            # Account b's own pools (agy_accounts.agy_pool): Claude/GPT models on its Claude/GPT group.
+            return "agy:claude_gpt:b" if isinstance(model, str) and model.startswith(("claude-", "gpt-")) else "agy:gemini:b"
         if agy_account not in (None, "a"):
             return None
         return "agy:claude_gpt" if isinstance(model, str) and model.startswith(("claude-", "gpt-")) else "agy:gemini"
@@ -2480,8 +2480,8 @@ def _meter_observation(meter: str, budget: Mapping[str, Any]) -> tuple[Mapping[s
             else {}
         )
         return record, (grok_proj, cursor_proj)
-    if meter == "agy:gemini:b":
-        # Account b's own row; while the fleet has one AGY account it is absent and the meter is missing.
+    if meter in ("agy:gemini:b", "agy:claude_gpt:b"):
+        # Account b's own rows; while the fleet has one AGY account they are absent and the meter is missing.
         record = _mapping(_mapping(budget.get("agy_accounts")).get(meter))
         return record, (record,)
     gemini = _mapping(agents.get("gemini"))

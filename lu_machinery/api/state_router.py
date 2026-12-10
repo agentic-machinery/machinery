@@ -37,7 +37,10 @@ from lu_machinery.agent_runtime.acp_health import probe_acp_health
 from lu_machinery.agent_runtime.agy_accounts import (
     AGY_ACCOUNT_POOLS,
     AGY_ACCOUNT_USAGE_KEYS,
+    AGY_CLAUDE_GPT_LANES,
+    AGY_CLAUDE_GPT_POOLS,
     agy_accounts_configured,
+    agy_pool,
 )
 from lu_machinery.agent_runtime.attempt_boundary import (
     CLAUDE_API_KEY_ACCOUNT_LABELS,
@@ -2315,13 +2318,11 @@ def _in_flight_pool_key(agent: str, task: dict[str, Any], tasks_dir: Path | None
         return _CODEX_ACCOUNT_POOLS.get(raw, _UNATTRIBUTED_POOL)
     if agent in {"agy", "gemini"}:
         model = task.get("model")
-        if isinstance(model, str) and model.startswith(("claude-", "gpt-")):
-            return "agy:claude_gpt"
         raw = task.get("agy_account")
         if raw is None and tasks_dir is not None and isinstance(task.get("task_id"), str):
             raw = _task_file_field(tasks_dir, task["task_id"], "agy_account")
-        # Account b's own Gemini pool; an absent label is account a, as on every single-account record.
-        return AGY_ACCOUNT_POOLS["b"] if raw == "b" else "agy:gemini"
+        # Account b's own pools; an absent label is account a, as on every single-account record.
+        return agy_pool("b" if raw == "b" else "a", model)
     if agent in {"grok", "cursor"}:
         return "grok"
     return None
@@ -2496,46 +2497,82 @@ def _agy_account_rows(
     in_flight: Mapping[str, int | None] | None,
     fresh_probe: dict[str, Any] | None,
 ) -> dict[str, Any] | None:
-    """AGY account b's Gemini row, keyed by its pool; None while the fleet has one AGY account.
+    """AGY account b's Gemini and Claude/GPT rows, keyed by their pools; None while the fleet has one AGY account.
 
     Account a keeps ``agents.gemini``. Account b's numbers come only from its own ``/usage`` probe
-    (``gemini:b``, run on its own home); a missing or failed probe leaves the row unknown, never a's.
+    (``gemini:b``, run on its own home); a missing or failed probe leaves the rows unknown, never a's. The
+    Claude/GPT row reads that probe's ``claude_gpt_windows`` (:func:`_agy_claude_gpt_reading`), never its Gemini group.
     """
     if not agy_accounts_configured():
         return None
-    pool = AGY_ACCOUNT_POOLS["b"]
     probe = fresh_probe if isinstance(fresh_probe, dict) else get_provider_usage_data(AGY_ACCOUNT_USAGE_KEYS["b"])
-    row: dict[str, Any] = {
-        "agy_account": "b",
-        "status": "unknown",
-        "status_source": "weekly_pace",
-        "resets_at": None,
-        "remaining_pct": None,
-        "burn_pct_7d": None,
-        "in_flight": None if in_flight is None else in_flight.get(pool, 0),
-        "freshness": "unavailable",
-        "age_s": None,
-        "stale": False,
+
+    def row_of(pool: str, reading: dict[str, Any] | None, lane: str) -> dict[str, Any]:
+        row: dict[str, Any] = {
+            "agy_account": "b",
+            "status": "unknown",
+            "status_source": "weekly_pace",
+            "resets_at": None,
+            "remaining_pct": None,
+            "burn_pct_7d": None,
+            "in_flight": None if in_flight is None else in_flight.get(pool, 0),
+            "freshness": "unavailable",
+            "age_s": None,
+            "stale": False,
+        }
+        if reading is None:
+            return row
+        used = _capacity_used_pct(reading)
+        snapshot_stale = bool(reading.get("stale")) or is_stale
+        if used is not None:
+            row["status"] = _status_from_weekly_used(
+                used, reading, lane=lane, info={**reading, "codexbar": reading},
+                now=current_time, snapshot_stale=snapshot_stale, usage_dir=usage_dir,
+            )
+            row["burn_pct_7d"] = used
+            row["remaining_pct"] = 100.0 - used
+        row["resets_at"] = reading.get("weekly_resets_at")
+        row["codexbar"] = {key: reading.get(key) for key in _CODEXBAR_PUBLIC_FIELDS}
+        if "claude_gpt_windows" in reading:
+            row["claude_gpt_windows"] = row["codexbar"]["claude_gpt_windows"] = reading["claude_gpt_windows"]
+        row["freshness"] = reading.get("freshness", "unavailable")
+        row["age_s"] = reading.get("age_s")
+        row["stale"] = bool(reading.get("stale"))
+        if reading.get("error_kind") == "need_login" or reading.get("failure_kind") == "need_login":
+            row["probe_state"] = "NEED_LOGIN"
+        return row
+
+    gemini = probe if isinstance(probe, dict) else None
+    claude = _agy_claude_gpt_reading(probe) if isinstance(probe, dict) else None
+    return {
+        AGY_ACCOUNT_POOLS["b"]: row_of(AGY_ACCOUNT_POOLS["b"], gemini, AGY_ACCOUNT_USAGE_KEYS["b"]),
+        AGY_CLAUDE_GPT_POOLS["b"]: row_of(AGY_CLAUDE_GPT_POOLS["b"], claude, AGY_CLAUDE_GPT_LANES["b"]),
     }
-    if not isinstance(probe, dict):
-        return {pool: row}
-    used = _capacity_used_pct(probe)
-    snapshot_stale = bool(probe.get("stale")) or is_stale
-    if used is not None:
-        row["status"] = _status_from_weekly_used(
-            used, probe, lane=AGY_ACCOUNT_USAGE_KEYS["b"], info={**probe, "codexbar": probe},
-            now=current_time, snapshot_stale=snapshot_stale, usage_dir=usage_dir,
-        )
-        row["burn_pct_7d"] = used
-        row["remaining_pct"] = 100.0 - used
-    row["resets_at"] = probe.get("weekly_resets_at")
-    row["codexbar"] = {key: probe.get(key) for key in _CODEXBAR_PUBLIC_FIELDS}
-    row["freshness"] = probe.get("freshness", "unavailable")
-    row["age_s"] = probe.get("age_s")
-    row["stale"] = bool(probe.get("stale"))
-    if probe.get("error_kind") == "need_login" or probe.get("failure_kind") == "need_login":
-        row["probe_state"] = "NEED_LOGIN"
-    return {pool: row}
+
+
+# The reading fields that describe the probe itself, not one quota group's windows.
+_PROBE_STATE_FIELDS = ("stale", "freshness", "age_s", "fetched_at", "failure_kind", "last_failure_at",
+                       "last_failure_code", "source", "error_kind")
+
+
+def _agy_claude_gpt_reading(probe: Mapping[str, Any]) -> dict[str, Any]:
+    """An AGY ``/usage`` reading's Claude/GPT quota group as a reading of its own.
+
+    The five-hour window is primary, the weekly window secondary and weekly; the probe's freshness carries over.
+    A window the probe did not report stays None: Gemini's numbers never stand in for it.
+    """
+    raw = probe.get("claude_gpt_windows")
+    windows = {key: raw[key] for key in ("five_hour", "weekly")
+               if isinstance(raw, Mapping) and isinstance(raw.get(key), Mapping)}
+    five, weekly = windows.get("five_hour", {}), windows.get("weekly", {})
+    reading = {key: probe.get(key) for key in _PROBE_STATE_FIELDS}
+    reading.update(
+        primary_used_pct=five.get("used_pct"), primary_remaining_pct=five.get("remaining_pct"),
+        secondary_used_pct=weekly.get("used_pct"), secondary_remaining_pct=weekly.get("remaining_pct"),
+        weekly_used_pct=weekly.get("used_pct"), weekly_remaining_pct=weekly.get("remaining_pct"),
+        weekly_resets_at=weekly.get("resets_at"), claude_gpt_windows=windows or None,
+    )
+    return reading
 
 
 def compute_routing_budget(

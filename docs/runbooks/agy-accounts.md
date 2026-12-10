@@ -12,10 +12,11 @@ The installed CLI (1.5.27, probed 2026-12-09) reads neither `AGY_APP_DATA_DIR` n
 the user's login, and with an empty `HOME` it asked for a new login. A second account is
 therefore a second home directory that holds its own login.
 
-- **Account a** is the user's own home. It keeps today's behaviour, pool `agy:gemini`.
+- **Account a** is the user's own home. It keeps today's behaviour, pools `agy:gemini` and
+  `agy:claude_gpt`.
 - **Account b** is bound in the private file `agy_accounts.json` (in the learn-ukrainian
-  user config directory; `LU_AGY_ACCOUNTS_FILE` overrides it, empty means none). Its pool
-  is `agy:gemini:b`. The Monitor and the dispatcher each read the binding in their own
+  user config directory; `LU_AGY_ACCOUNTS_FILE` overrides it, empty means none). Its pools
+  are `agy:gemini:b` and `agy:claude_gpt:b`. The Monitor and the dispatcher each read the binding in their own
   environment, so keep it at the default location (or set the same absolute override for
   both). `dispatch` makes a relative override absolute in its own directory before admission;
   any other reader refuses a relative one (`agy_account_binding_relative`), and so does the
@@ -28,14 +29,36 @@ applied.
 
 ## What account b runs
 
-- Read-only AGY dispatches only. The dispatcher's read-only sandbox already gives AGY a
-  private home and copies one login into it; for account b it copies b's login instead.
-  A native AGY write runs outside any boundary on the user's own home, so a write dispatch
-  on b refuses with `agy_account_write_unsupported` and an orchestrator turn with
-  `agy_account_mode_unsupported`. Workspace-write on b is the named next step on #2383.
-- Gemini models only. A Claude or GPT pin on b refuses with `agy_account_model_unsupported`.
+- Read-only dispatches: the dispatcher's read-only sandbox gives AGY a private home and copies
+  one login into it; for account b it copies b's login instead.
+- Workspace-write dispatches (#2397). A native write worker keeps the user's `HOME`, network,
+  `git` and `gh`, like every write worker. Only AGY itself runs in a mount namespace
+  (`agy_sandbox.account_write_launcher`, bubblewrap 0.8 or later):
+  - `$HOME/.gemini/antigravity-cli` is b's own AGY state directory, bound from the descriptor
+    the launcher checked (reached without a link, owned by the user, holding a private
+    login). AGY replaces its token with a new file on refresh, so the whole directory is
+    bound and a refresh lands in b's own login. Account a's AGY state is not in the run's view.
+  - b's home is an empty read-only tmpfs, so b's login is visible only through that projection.
+  - The PID namespace and `/proc` are private, so no outside process's `/proc/<pid>/root`
+    shows the unprojected tree.
+  - The first process in the namespace checks the projection (device and inode of the state
+    directory, b's real paths absent) and writes `agy_account_projection: verified` to the
+    task's stderr before it becomes AGY. Any failure exits 125 with
+    `agy_account_write_refused: <reason>` before AGY starts.
+  - `~/.gemini/config` (the MCP configuration, no login) stays the user's. The binding
+    location is not passed to AGY.
+  - Not contained: a write worker still runs as the user (NO-WORKER-SANDBOX-1115), so
+    same-user copies elsewhere stay readable to it as to every write worker. Examples are
+    the read-only AGY sandboxes' private token copies under the scratch root and other
+    providers' logins.
+- An orchestrator turn on b refuses with `agy_account_mode_unsupported`.
+- Any AGY model. A Claude or GPT model on b draws b's own Claude/GPT quota, pool
+  `agy:claude_gpt:b`. An unpinned Claude or GPT dispatch keeps account a (the pace choice
+  ranks the Gemini pools), so only `--agy-account b` moves it.
 - Formal reviews keep account a, as Claude and Codex reviews keep their default account: a
   review pinned to b refuses with `agy_account_review_unsupported`.
+- Bound review attempts keep account a too (`review_attempt_account_unsupported`), and the
+  interactive bridge has no account choice: it runs AGY on the user's own login.
 - b's home must lie inside the user's `HOME`. The read-only AGY sandbox and the write
   boundary show only named toolchain paths of `HOME`, so b's login stays out of every
   bounded worker's view as a's does. The write boundary's canary also proves b's login path
@@ -48,14 +71,18 @@ Refusals are value-free codes (`AGY_ACCOUNT_REFUSED: <code>`) raised before any 
 or worktree exists: `agy_account_unbound`, `agy_account_binding_invalid`,
 `agy_account_home_not_private`, `agy_account_binding_is_default`, `agy_account_home_outside_home`,
 `agy_account_not_logged_in`, `agy_account_login_not_private`,
-`agy_account_ambient_conflict` (an AGY or Gemini API key in the environment).
+`agy_account_ambient_conflict` (an AGY or Gemini API key in the environment),
+`agy_account_write_unavailable` (no bubblewrap with `--bind-fd` for a write). The write
+launcher also refuses `agy_account_home_overlaps_state` (b's home inside the user's AGY state
+directory, or the reverse).
 
 ## Choosing the account
 
 `dispatch --agent agy --agy-account a|b`, optionally with `--account-reason`. An unpinned
-AGY dispatch on a two-account fleet takes the account furthest behind pace
+Gemini dispatch on a two-account fleet takes the account furthest behind pace
 (`dispatcher/pool_pace.py`, pools `agy:gemini` and `agy:gemini:b` in
-`config/pool_pace.yaml`), else a. A review keeps a. `--dry-run` prints `agy_account`,
+`config/pool_pace.yaml`), else a. An unpinned Claude or GPT dispatch keeps a
+(`agy_claude_gpt_keeps_default`). A review keeps a. `--dry-run` prints `agy_account`,
 `agy_pool` and `agy_home` (the login's home directory, never the login itself).
 
 ## Meters, pace and holds
@@ -63,12 +90,13 @@ AGY dispatch on a two-account fleet takes the account furthest behind pace
 | Concern | Account a | Account b |
 | --- | --- | --- |
 | Usage probe | `agy /usage` on the user's home (usage key `gemini`) | `agy /usage` with `HOME` set to b's home (usage key `gemini:b`) |
-| Routing budget | `agents.gemini` | `agy_accounts["agy:gemini:b"]` |
-| Pool view and pace | `pools["agy:gemini"]` | `pools["agy:gemini:b"]` (subscriptions row `AGY b Gemini`) |
-| Plan headroom (`model_pause` `gemini` entries) | lane `gemini` | the same entries on lane `gemini:b` |
+| Routing budget, Gemini | `agents.gemini` | `agy_accounts["agy:gemini:b"]` |
+| Routing budget, Claude/GPT | `agents.gemini.claude_gpt_windows` | `agy_accounts["agy:claude_gpt:b"]`, from b's same probe |
+| Pool view and pace | `pools["agy:gemini"]`, `pools["agy:claude_gpt"]` | `pools["agy:gemini:b"]`, `pools["agy:claude_gpt:b"]` (subscriptions rows `AGY b Gemini`, `AGY b Claude/GPT`) |
+| Plan headroom (`model_pause`) | lanes `gemini` and `agy_claude` | lanes `gemini:b` and `agy_claude:b` |
 | Runtime headroom | usage records (all written on account a) | only records labelled `agy_account: b` |
-| Dispatch admission meter | `agy:gemini` | `agy:gemini:b` (write runs only; b runs none) |
-| Monitor routing page | `AGY Gemini` | `AGY b Gemini` |
+| Dispatch admission meter | `agy:gemini`, `agy:claude_gpt` | `agy:gemini:b`, `agy:claude_gpt:b` (write runs) |
+| Monitor routing page | `AGY Gemini`, `AGY Claude/GPT` | `AGY b Gemini`, `AGY b Claude/GPT` |
 
 ## Adding the second login (host steps, operator or CTO)
 
@@ -94,5 +122,8 @@ Run these as the fleet user on the host. Never print or copy the login file.
    reading and `pools["agy:gemini:b"]`.
 7. Canary: `dispatch --agent agy --agy-account b --mode read-only --dry-run ...` shows
    `agy_pool: agy:gemini:b`; then one real read-only dispatch on b settles `done`.
+8. Write canary: one real `--mode workspace-write` dispatch on b whose stderr log has
+   `agy_account_projection: verified`, settles `done`, and whose run moved b's meter
+   (`agy_accounts["agy:gemini:b"]`), not a's.
 
 To go back to one account, move `agy_accounts.json` away; nothing else needs changing.

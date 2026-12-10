@@ -3106,8 +3106,11 @@ def _allowance_pool(record: dict) -> tuple[str, str, claude_account_lane.ClaudeA
         return (lane, lane, None) if lane else None
     if agent == "agy":
         model = record.get("model")
-        if record.get("agy_account") == "b":  # account b runs Gemini only (admission refuses other models)
-            return model_pause.AGY_B_GEMINI_LANE, model_pause.AGY_B_GEMINI_LANE, None
+        if record.get("agy_account") == "b":  # account b's own meters: Claude/GPT models on its Claude/GPT windows
+            from lu_machinery.agent_runtime.agy_accounts import is_claude_gpt_model
+
+            lane = model_pause.AGY_B_CLAUDE_WINDOW_LANE if is_claude_gpt_model(model) else model_pause.AGY_B_GEMINI_LANE
+            return lane, lane, None
         lane = model_pause.AGY_CLAUDE_WINDOW_LANE if isinstance(model, str) and model.startswith("claude-") else "gemini"
         return lane, lane, None
     if agent == "cursor":
