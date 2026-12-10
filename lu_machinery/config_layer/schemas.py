@@ -276,6 +276,7 @@ def _validate_routing_defaults(data: Any, file_path: Path) -> None:
         file_path,
         "",
         required=frozenset({"schema_version", "apply_orchestrator_defaults", "roles", "pairs", "handoff", "job_types"}),
+        allowed=frozenset({"schema_version", "apply_orchestrator_defaults", "roles", "pairs", "handoff", "job_types"}),
     )
     _require_int(root["schema_version"], file_path, "schema_version", min_val=1)
     _require_bool(root["apply_orchestrator_defaults"], file_path, "apply_orchestrator_defaults")
@@ -309,7 +310,13 @@ def _validate_agent_budgets(data: Any, file_path: Path) -> None:
 
 def _validate_agent_fallback_substitutions(data: Any, file_path: Path) -> None:
     root = _require_dict(data, file_path, "<root>")
-    _check_keys(root, file_path, "", required=frozenset({"dispatch_fallbacks", "substitutions"}))
+    _check_keys(
+        root,
+        file_path,
+        "",
+        required=frozenset({"dispatch_fallbacks", "substitutions"}),
+        allowed=frozenset({"dispatch_fallbacks", "substitutions", "worker_resource_policy"}),
+    )
     fallbacks = _require_dict(root["dispatch_fallbacks"], file_path, "dispatch_fallbacks")
     for src, dst in fallbacks.items():
         _require_str(dst, file_path, f"dispatch_fallbacks.{src}")
@@ -342,6 +349,26 @@ def _validate_model_catalog(data: Any, file_path: Path) -> None:
         file_path,
         "",
         required=frozenset({"schema_version", "models", "review_ladders", "review_scheduler"}),
+        allowed=frozenset({
+            "schema_version",
+            "reviewed_on",
+            "refresh_after_days",
+            "quality_tiers",
+            "policy",
+            "review_scheduler",
+            "execution_routing",
+            "advisory_roles",
+            "models",
+            "review_candidates",
+            "orchestrator_seats",
+            "formal_cf_defaults",
+            "review_ladders",
+            "usage_pools",
+            "budget_substitution_models",
+            "routing_schema_version",
+            "seats",
+            "roles",
+        }),
     )
     _require_str(root["schema_version"], file_path, "schema_version")
     _require_dict(root["models"], file_path, "models")
@@ -371,7 +398,13 @@ def _validate_fleet_repos(data: Any, file_path: Path) -> None:
 
 def _validate_issue_streams(data: Any, file_path: Path) -> None:
     root = _require_dict(data, file_path, "<root>")
-    _check_keys(root, file_path, "", required=frozenset({"schema_version", "repos", "streams"}))
+    _check_keys(
+        root,
+        file_path,
+        "",
+        required=frozenset({"schema_version", "repos", "streams"}),
+        allowed=frozenset({"schema_version", "repos", "streams"}),
+    )
     _require_int(root["schema_version"], file_path, "schema_version", min_val=1)
     _require_dict(root["repos"], file_path, "repos")
     _require_dict(root["streams"], file_path, "streams")
@@ -379,7 +412,13 @@ def _validate_issue_streams(data: Any, file_path: Path) -> None:
 
 def _validate_area_assignments(data: Any, file_path: Path) -> None:
     root = _require_dict(data, file_path, "<root>")
-    _check_keys(root, file_path, "", required=frozenset({"schema_version", "assignments"}))
+    _check_keys(
+        root,
+        file_path,
+        "",
+        required=frozenset({"schema_version", "assignments"}),
+        allowed=frozenset({"schema_version", "assignments", "external_recipients"}),
+    )
     _require_int(root["schema_version"], file_path, "schema_version", min_val=1)
     _require_dict(root["assignments"], file_path, "assignments")
     if "external_recipients" in root:
@@ -388,7 +427,25 @@ def _validate_area_assignments(data: Any, file_path: Path) -> None:
 
 def _validate_driver_lanes(data: Any, file_path: Path) -> None:
     root = _require_dict(data, file_path, "<root>")
-    _check_keys(root, file_path, "", required=frozenset({"schema_version", "lanes"}))
+    _check_keys(
+        root,
+        file_path,
+        "",
+        required=frozenset({"schema_version", "lanes"}),
+        allowed=frozenset({
+            "schema_version",
+            "description",
+            "guard_sender",
+            "claude_handoff_pct",
+            "codex_max_compactions",
+            "codex_drop_pct",
+            "handoff_renudge_seconds",
+            "quit_retry_seconds",
+            "handoff_alert_seconds",
+            "human_active_seconds",
+            "lanes",
+        }),
+    )
     _require_int(root["schema_version"], file_path, "schema_version", min_val=1)
     for int_field in (
         "claude_handoff_pct",
@@ -406,21 +463,39 @@ def _validate_driver_lanes(data: Any, file_path: Path) -> None:
 
 def _validate_context_profiles(data: Any, file_path: Path) -> None:
     root = _require_dict(data, file_path, "<root>")
-    _check_keys(root, file_path, "", required=frozenset({"version", "profiles"}))
+    _check_keys(
+        root,
+        file_path,
+        "",
+        required=frozenset({"version", "profiles"}),
+        allowed=frozenset({"version", "profiles"}),
+    )
     _require_int(root["version"], file_path, "version", min_val=1)
     _require_dict(root["profiles"], file_path, "profiles")
 
 
 def _validate_fleet_taxonomy(data: Any, file_path: Path) -> None:
     root = _require_dict(data, file_path, "<root>")
-    _check_keys(root, file_path, "", required=frozenset({"schema_version", "areas"}))
+    _check_keys(
+        root,
+        file_path,
+        "",
+        required=frozenset({"schema_version", "areas"}),
+        allowed=frozenset({"schema_version", "areas"}),
+    )
     _require_int(root["schema_version"], file_path, "schema_version", min_val=1)
     _require_dict(root["areas"], file_path, "areas")
 
 
 def _validate_fleet_communications(data: Any, file_path: Path) -> None:
     root = _require_dict(data, file_path, "<root>")
-    _check_keys(root, file_path, "", required=frozenset({"version", "message_plane", "endpoints"}))
+    _check_keys(
+        root,
+        file_path,
+        "",
+        required=frozenset({"version", "message_plane", "endpoints"}),
+        allowed=frozenset({"version", "message_plane", "formal_review_eligibility_source", "endpoints"}),
+    )
     _require_int(root["version"], file_path, "version", min_val=1)
     _require_dict(root["message_plane"], file_path, "message_plane")
     _require_list(root["endpoints"], file_path, "endpoints")
@@ -428,7 +503,13 @@ def _validate_fleet_communications(data: Any, file_path: Path) -> None:
 
 def _validate_code_owners(data: Any, file_path: Path) -> None:
     root = _require_dict(data, file_path, "<root>")
-    _check_keys(root, file_path, "", required=frozenset({"version", "main_owner", "areas"}))
+    _check_keys(
+        root,
+        file_path,
+        "",
+        required=frozenset({"version", "main_owner", "areas"}),
+        allowed=frozenset({"version", "main_owner", "areas"}),
+    )
     _require_int(root["version"], file_path, "version", min_val=1)
     _require_str(root["main_owner"], file_path, "main_owner")
     _require_list(root["areas"], file_path, "areas")
@@ -436,33 +517,63 @@ def _validate_code_owners(data: Any, file_path: Path) -> None:
 
 def _validate_reliability_checklist(data: Any, file_path: Path) -> None:
     root = _require_dict(data, file_path, "<root>")
-    _check_keys(root, file_path, "", required=frozenset({"version", "items"}))
+    _check_keys(
+        root,
+        file_path,
+        "",
+        required=frozenset({"version", "items"}),
+        allowed=frozenset({"version", "items"}),
+    )
     _require_int(root["version"], file_path, "version", min_val=1)
     _require_list(root["items"], file_path, "items")
 
 
 def _validate_stack_pins(data: Any, file_path: Path) -> None:
     root = _require_dict(data, file_path, "<root>")
-    _check_keys(root, file_path, "", required=frozenset({"pins"}))
+    _check_keys(root, file_path, "", required=frozenset({"pins"}), allowed=frozenset({"pins"}))
     _require_list(root["pins"], file_path, "pins")
 
 
 def _validate_terminal_abandon_succession(data: Any, file_path: Path) -> None:
     root = _require_dict(data, file_path, "<root>")
-    _check_keys(root, file_path, "", required=frozenset({"schema", "streams"}))
+    _check_keys(
+        root,
+        file_path,
+        "",
+        required=frozenset({"schema", "streams"}),
+        allowed=frozenset({"schema", "streams"}),
+    )
     _require_str(root["schema"], file_path, "schema")
     _require_dict(root["streams"], file_path, "streams")
 
 
 def _validate_agents_yaml(data: Any, file_path: Path) -> None:
     root = _require_dict(data, file_path, "<root>")
-    _check_keys(root, file_path, "", required=frozenset({"agents"}))
-    _require_dict(root["agents"], file_path, "agents")
+    _check_keys(root, file_path, "", required=frozenset({"agents"}), allowed=frozenset({"agents"}))
+    agents = _require_dict(root["agents"], file_path, "agents")
+    for agent_name, entry in agents.items():
+        prefix = f"agents.{agent_name}"
+        row = _require_dict(entry, file_path, prefix)
+        _check_keys(
+            row,
+            file_path,
+            prefix,
+            required=frozenset({"bridge_command", "process_pattern"}),
+            allowed=frozenset({"bridge_command", "process_pattern"}),
+        )
+        _require_str(row["bridge_command"], file_path, f"{prefix}.bridge_command")
+        _require_str(row["process_pattern"], file_path, f"{prefix}.process_pattern")
 
 
 def _validate_backup_allowlist(data: Any, file_path: Path) -> None:
     root = _require_dict(data, file_path, "<root>")
-    _check_keys(root, file_path, "", required=frozenset({"version", "keep", "drop"}))
+    _check_keys(
+        root,
+        file_path,
+        "",
+        required=frozenset({"version", "keep", "drop"}),
+        allowed=frozenset({"version", "keep", "drop"}),
+    )
     _require_int(root["version"], file_path, "version", min_val=1)
     _require_list(root["keep"], file_path, "keep")
     _require_list(root["drop"], file_path, "drop")
@@ -470,13 +581,25 @@ def _validate_backup_allowlist(data: Any, file_path: Path) -> None:
 
 def _validate_audit_ignore(data: Any, file_path: Path) -> None:
     root = _require_dict(data, file_path, "<root>")
-    _check_keys(root, file_path, "", required=frozenset({"vulnerabilities"}))
+    _check_keys(
+        root,
+        file_path,
+        "",
+        required=frozenset({"vulnerabilities"}),
+        allowed=frozenset({"vulnerabilities"}),
+    )
     _require_list(root["vulnerabilities"], file_path, "vulnerabilities")
 
 
 def _validate_red_ci_known_failures(data: Any, file_path: Path) -> None:
     root = _require_dict(data, file_path, "<root>")
-    _check_keys(root, file_path, "", required=frozenset({"schema_version", "entries"}))
+    _check_keys(
+        root,
+        file_path,
+        "",
+        required=frozenset({"schema_version", "entries"}),
+        allowed=frozenset({"schema_version", "registry_version", "entries"}),
+    )
     _require_str(root["schema_version"], file_path, "schema_version")
     _require_list(root["entries"], file_path, "entries")
 

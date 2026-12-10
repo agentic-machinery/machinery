@@ -8,6 +8,7 @@ from __future__ import annotations
 import json
 import os
 import subprocess
+import sys
 from pathlib import Path
 
 import pytest
@@ -348,3 +349,169 @@ def test_agy_sandbox_host_projections_mounts_override_dir_read_only(
     finally:
         for fd in descriptors:
             os.close(fd)
+
+
+@pytest.mark.parametrize(
+    ("filename", "body", "expected_key"),
+    [
+        ("routing_defaults.yaml", "rolez_typo: {}\n", "rolez_typo"),
+        ("agents.yaml", "agents:\n  claude:\n    timeout_s: 'not-a-number'\n", "agents.claude.timeout_s"),
+        ("issue_streams.yaml", "unknown_top: 1\n", "unknown_top"),
+        ("area_assignments.yaml", "extra_field: true\n", "extra_field"),
+        ("driver_lanes.json", '{"extra_field": 1}', "extra_field"),
+        ("model_catalog.yaml", "typo_section: {}\n", "typo_section"),
+    ],
+)
+def test_unknown_top_level_key_rejected_across_registered_schemas(
+    tmp_path: Path,
+    filename: str,
+    body: str,
+    expected_key: str,
+) -> None:
+    """Defect class: schema missing allowed= silently accepts typo'd keys in runtime overrides."""
+    override_dir = _make_override_dir(tmp_path)
+    override_file = _write_override(override_dir, filename, body)
+    with pytest.raises(ConfigOverrideError) as exc_info:
+        load_config(filename, override_dir=override_dir)
+    assert exc_info.value.file_path == str(override_file)
+    assert exc_info.value.key_path == expected_key
+
+
+def _init_git_worktree(tmp_path: Path) -> Path:
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    git_env = {
+        **os.environ,
+        "GIT_AUTHOR_NAME": "Test",
+        "GIT_AUTHOR_EMAIL": "t@example.invalid",
+        "GIT_COMMITTER_NAME": "Test",
+        "GIT_COMMITTER_EMAIL": "t@example.invalid",
+    }
+    subprocess.run(["git", "init", "-b", "main", str(repo)], check=True, capture_output=True, env=git_env, timeout=30)
+    (repo / "README.md").write_text("hi\n", encoding="utf-8")
+    subprocess.run(["git", "-C", str(repo), "add", "README.md"], check=True, capture_output=True, env=git_env, timeout=30)
+    subprocess.run(["git", "-C", str(repo), "commit", "-m", "init"], check=True, capture_output=True, env=git_env, timeout=30)
+    worktree = repo / ".worktrees" / "dispatch" / "agy" / "cfg-test"
+    subprocess.run(
+        ["git", "-C", str(repo), "worktree", "add", "-b", "agy/cfg-test", str(worktree)],
+        check=True,
+        capture_output=True,
+        env=git_env,
+        timeout=30,
+    )
+    return worktree
+
+
+def test_write_boundary_projects_root_owned_override_dir_read_only_and_allows_sandbox_load(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Defect class: root-owned override dir appears as uid 65534 inside bwrap --unshare-user and breaks load_config."""
+    from lu_machinery.dispatcher import write_boundary
+
+    fake_dir = tmp_path / "projected-etc-config"
+    override_bytes = b"subscription_pools:\n  'claude:a':\n    deplete_within_hours: 111\n"
+    monkeypatch.delenv(CONFIG_DIR_ENV, raising=False)
+    monkeypatch.setattr(
+        config_layer,
+        "default_override_files",
+        lambda: (fake_dir, (("pool_pace.yaml", override_bytes),)),
+    )
+
+    proj_dir, proj_argv, proj_fds = write_boundary._config_override_projection({})
+    try:
+        assert proj_dir == fake_dir
+        assert "--tmpfs" in proj_argv and str(fake_dir) in proj_argv
+        assert "--ro-bind-data" in proj_argv and str(fake_dir / "pool_pace.yaml") in proj_argv
+        assert "--remount-ro" in proj_argv
+        assert "--setenv" in proj_argv and CONFIG_DIR_ENV in proj_argv
+        assert len(proj_fds) == 1
+    finally:
+        for fd in proj_fds:
+            os.close(fd)
+
+    if write_boundary.unavailable():
+        pytest.skip("bubblewrap unavailable in this environment")
+
+    home = tmp_path / "home"
+    home.mkdir()
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("LU_SCRATCH_ROOT", str(tmp_path / "scratch"))
+    monkeypatch.setattr(write_boundary, "github_networks", lambda: ())
+    worktree = _init_git_worktree(tmp_path)
+    receipt_path = tmp_path / "receipt.json"
+    out_file = tmp_path / "out.json"
+    probe = (
+        "import json, pathlib, sys; "
+        "from lu_machinery.config_layer import load_config; "
+        "res = load_config('pool_pace.yaml'); "
+        "pathlib.Path(sys.argv[1]).write_text(json.dumps({'val': res.data['subscription_pools']['claude:a']['deplete_within_hours'], 'src': res.sources['subscription_pools.claude:a.deplete_within_hours']}))"
+    )
+    code = write_boundary.main([
+        "--task-id", "test-cfg-proj",
+        "--worktree", str(worktree),
+        "--scratch", str(write_boundary.scratch("test-cfg-proj")),
+        "--receipt", str(receipt_path),
+        "--output", str(out_file),
+        "--no-github-relays",
+        "--", sys.executable, "-I", "-c", probe, str(out_file),
+    ])
+    receipt = json.loads(receipt_path.read_text(encoding="utf-8"))
+    assert code == 0, receipt
+    assert receipt["canary"]["passed"] is True
+    assert any(
+        p["op"] == "create" and p["path"].startswith(str(fake_dir)) and p["outcome"] in ("EROFS", "EACCES")
+        for p in receipt["canary"]["probes"]
+    )
+    loaded = json.loads(out_file.read_text(encoding="utf-8"))
+    assert loaded == {"val": 111, "src": "override:pool_pace.yaml"}
+
+
+def test_write_boundary_mounts_explicit_override_dir_read_only_with_erofs_canary(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Defect class: explicit LU_CONFIG_DIR under masked/data root is omitted from ro-bind or missing EROFS canary."""
+    from lu_machinery.dispatcher import write_boundary
+
+    if write_boundary.unavailable():
+        pytest.skip("bubblewrap unavailable in this environment")
+
+    home = tmp_path / "home"
+    home.mkdir()
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("LU_SCRATCH_ROOT", str(tmp_path / "scratch"))
+    monkeypatch.setattr(write_boundary, "github_networks", lambda: ())
+    override_dir = _make_override_dir(tmp_path, "explicit_ro_cfg")
+    _write_override(
+        override_dir,
+        "pool_pace.yaml",
+        "subscription_pools:\n  'claude:a':\n    deplete_within_hours: 96\n",
+    )
+    monkeypatch.setenv(CONFIG_DIR_ENV, str(override_dir))
+    worktree = _init_git_worktree(tmp_path)
+    receipt_path = tmp_path / "receipt-explicit.json"
+    out_file = tmp_path / "out-explicit.json"
+    probe = (
+        "import json, pathlib, sys; "
+        "from lu_machinery.config_layer import load_config; "
+        "res = load_config('pool_pace.yaml'); "
+        "pathlib.Path(sys.argv[1]).write_text(json.dumps({'val': res.data['subscription_pools']['claude:a']['deplete_within_hours']}))"
+    )
+    code = write_boundary.main([
+        "--task-id", "test-cfg-explicit",
+        "--worktree", str(worktree),
+        "--scratch", str(write_boundary.scratch("test-cfg-explicit")),
+        "--receipt", str(receipt_path),
+        "--output", str(out_file),
+        "--no-github-relays",
+        "--", sys.executable, "-I", "-c", probe, str(out_file),
+    ])
+    receipt = json.loads(receipt_path.read_text(encoding="utf-8"))
+    assert code == 0, receipt
+    assert receipt["canary"]["passed"] is True
+    assert any(
+        p["op"] == "create" and p["path"].startswith(str(override_dir)) and p["outcome"] == "EROFS"
+        for p in receipt["canary"]["probes"]
+    )
+    assert json.loads(out_file.read_text(encoding="utf-8")) == {"val": 96}
