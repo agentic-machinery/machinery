@@ -117,13 +117,12 @@ class MonitorRuntime:
     _resources: list[Any] = field(default_factory=list, repr=False)
     _background_work: set[Any] = field(default_factory=set, repr=False)
     _lock: threading.RLock = field(default_factory=threading.RLock, repr=False)
+    # Key -> (building thread, set when that build settles).
+    _building: dict[str, tuple[int, threading.Event]] = field(default_factory=dict, repr=False)
 
     def get_or_create_derived(self, key: str, factory: Callable[[], Any]) -> Any:
         """Return one context-scoped derived snapshot for ``key``."""
-        with self._lock:
-            if key not in self._derived:
-                self._derived[key] = factory()
-            return self._derived[key]
+        return self._get_or_build(key, factory, retain=False)
 
     def get_or_create_resource(
         self,
@@ -131,14 +130,42 @@ class MonitorRuntime:
         factory: Callable[[], Any],
     ) -> Any:
         """Return one lazily-created context resource and retain its owner."""
-        with self._lock:
-            if key in self._derived:
-                return self._derived[key]
-            resource = factory()
-            self._derived[key] = resource
-            if resource not in self._resources:
-                self._resources.append(resource)
-            return resource
+        return self._get_or_build(key, factory, retain=True)
+
+    def _get_or_build(self, key: str, factory: Callable[[], Any], *, retain: bool) -> Any:
+        """One factory call per key, run outside the context lock.
+
+        A factory may scan a directory tree for seconds. Holding the context
+        lock across it stalled every other key's lookup, including the event
+        loop entering a router lifespan, so the Monitor answered nothing until
+        that scan ended. Only callers of the same key wait for its build; when
+        a build fails, its error goes to its own caller and the next waiter
+        runs the factory itself, as each caller did before.
+        """
+        me = threading.get_ident()
+        while True:
+            with self._lock:
+                if key in self._derived:
+                    return self._derived[key]
+                building = self._building.get(key)
+                if building is None:
+                    settled = threading.Event()
+                    self._building[key] = (me, settled)
+                    break
+                if building[0] == me:
+                    raise RuntimeError(f"derived value {key!r} requested while its own factory runs")
+            building[1].wait()
+        try:
+            value = factory()
+            with self._lock:
+                self._derived[key] = value
+                if retain and value not in self._resources:
+                    self._resources.append(value)
+            return value
+        finally:
+            with self._lock:
+                del self._building[key]
+            settled.set()
 
     def register_resource(self, resource: Any) -> Any:
         """Register an eagerly-created resource exactly once."""

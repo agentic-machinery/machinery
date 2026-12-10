@@ -121,3 +121,44 @@ def test_epics_stub_runs_create_app_opsec_sanitizer(tmp_path: Path, monkeypatch)
     encoded = json.dumps(body)
     assert PLANTED_PATH not in encoded
     assert body["schema_versions"]["leaked_root"] == REDACTED_ABSOLUTE_PATH
+
+
+def test_slow_derived_factory_never_blocks_another_key() -> None:
+    """Defect class: a context-wide lock held across a derived factory, so a slow build of one
+    key (a product wiki scan in a refresh thread) stalls every other key's lookup, including the
+    event loop entering a router lifespan. Same-key callers must still share one factory call."""
+    import threading
+
+    from lu_machinery.api.monitor_context import MonitorRuntime
+
+    runtime = MonitorRuntime()
+    building, release = threading.Event(), threading.Event()
+    calls: list[str] = []
+    results: list[object] = []
+
+    def slow() -> object:
+        calls.append("slow")
+        building.set()
+        assert release.wait(10)
+        return "slow-value"
+
+    def lookup() -> None:
+        results.append(runtime.get_or_create_derived("slow", slow))
+
+    first, second = threading.Thread(target=lookup), threading.Thread(target=lookup)
+    first.start()
+    assert building.wait(5)
+    second.start()
+    other: list[object] = []
+    reader = threading.Thread(target=lambda: other.append(runtime.get_or_create_derived("other", lambda: "fast")))
+    try:
+        reader.start()
+        reader.join(2)
+        assert not reader.is_alive(), "an unrelated key waited for another key's factory"
+        assert other == ["fast"]
+    finally:
+        release.set()
+        for thread in (first, second, reader):
+            thread.join(10)
+    assert results == ["slow-value", "slow-value"]
+    assert calls == ["slow"]
