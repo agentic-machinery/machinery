@@ -69,6 +69,39 @@ def codex_account_key(candidate: Any) -> str | None:
 def _route_record(
     candidate: Any, snapshot: Mapping[str, object] | None, *, prefer_route: bool = False
 ) -> Mapping[str, object]:
+    """``candidate``'s lane record in ``snapshot`` (empty when absent), with its pool's plan closure.
+
+    Monitor serves a drain-plan closure (``conserve``) in its top-level ``pools`` verdict even when
+    a lane record carries no ``pool_pace`` (its budget-config fallback). A non-Claude seat whose pool
+    that verdict closes reads the closure on its record, as the Claude account binding already does
+    (#2439).
+    """
+    record = _lane_record(candidate, snapshot, prefer_route=prefer_route)
+    if not isinstance(snapshot, Mapping) or isinstance(record.get("pool_pace"), Mapping):
+        return record
+    pools = snapshot.get("pools")
+    pool = _candidate_pool(candidate) if isinstance(pools, Mapping) else None
+    verdict = pools.get(pool) if isinstance(pools, Mapping) and pool is not None else None
+    if not isinstance(verdict, Mapping) or verdict.get("conserve") is not True:
+        return record
+    return {**record, "pool_pace": {"pool": pool, "conserve": True}}
+
+
+def _candidate_pool(candidate: Any) -> str | None:
+    """The Monitor pool a non-Claude seat draws; Claude seats read theirs through the account binding."""
+    from lu_machinery.orchestration.dispatch_admission import meter_pool, subscription_meter
+
+    if candidate.route == CLAUDE_LANE:
+        return None
+    if candidate.route == "codex":
+        return codex_account_key(candidate)
+    meter = subscription_meter(candidate.route, model=candidate.concrete_model)
+    return meter_pool(meter) if meter is not None else None
+
+
+def _lane_record(
+    candidate: Any, snapshot: Mapping[str, object] | None, *, prefer_route: bool = False
+) -> Mapping[str, object]:
     """``candidate``'s lane record in ``snapshot`` (empty when absent).
 
     A routing-budget snapshot's claude lane is one account's meter, so a

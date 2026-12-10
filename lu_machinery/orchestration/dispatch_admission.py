@@ -27,8 +27,9 @@ fills the same memory pool.
 * **Subscription meter limits (#1129).** A metered write dispatch needs a free
   slot under ``DISPATCH_MAX_LIVE_WRITE_WORKERS_PER_METER`` and enough time
   since its meter's last launch reservation. Recent rate limiting and known
-  near-cap or exhausted meters defer new writes. A pool its bound drain plan
-  closes (``conserve``) also holds read-only dispatches on its meter.
+  near-cap or exhausted meters defer new writes, as does a pool its bound drain
+  plan closes (``conserve``). A closed Grok/Cursor pool also holds read-only
+  dispatches (``READ_ONLY_CONSERVE_METERS``).
 * **``MemAvailable``** from ``/proc/meminfo`` at or above the floor.
 * **CPU:** the 1-minute load average divided by ``os.cpu_count()`` at or below
   the limit.
@@ -2250,6 +2251,11 @@ def subscription_meter(
     return None
 
 
+# Meters whose drain-plan closure also holds read-only dispatches (#2439): while their pool is conserved,
+# Grok and Cursor take no fleet work at all. Every other pool's closure holds write-capable dispatches only.
+READ_ONLY_CONSERVE_METERS = frozenset({"grok+cursor"})
+
+
 def meter_pool(meter: str) -> str:
     """The Monitor pool (routing-budget ``pools`` key) a subscription meter draws.
 
@@ -4028,7 +4034,8 @@ def evaluate(
     write-worker caps do not apply to it, while every host, pool, test-slot, disk
     and meter budget, rate-limit and cadence check still does (DRIVERS-1122).
     A non-write mode (read-only) gets only the release pause, the release hold, the
-    shared pool check (#2107) and its meter pool's drain-plan closure (``conserve``, #2439);
+    shared pool check (#2107) and, on a ``READ_ONLY_CONSERVE_METERS`` meter, its pool's drain-plan
+    closure (``conserve``, #2439);
     its decision carries no host probe. Every mode is held by an
     active release hold (:func:`release_hold_refusal`, #2132) unless its process names the
     hold's nonce in ``LU_RELEASE_HOLD_NONCE``.
@@ -4229,7 +4236,11 @@ def _worker_meter_check(
     cap = limits.max_live_write_workers_per_meter
     if telemetry != "fresh":
         cap = min(cap, limits.max_live_write_workers_per_meter_unknown)
-    defer = MeterDefer.RATE_LIMITED if scan.meter_recently_rate_limited else monitor_defer
+    # A plan closure outlasts any rate-limit cooldown, so its reason is the one reported.
+    if monitor_defer is MeterDefer.CONSERVE:
+        defer: MeterDefer | None = monitor_defer
+    else:
+        defer = MeterDefer.RATE_LIMITED if scan.meter_recently_rate_limited else monitor_defer
     interval = limits.min_meter_launch_interval_s
     retry_in = 0.0
     if defer is None and not orchestrator and scan.live_on_meter >= cap:
@@ -4244,8 +4255,11 @@ def _read_only_meter_check(
     meter: str | None, budget: Mapping[str, Any] | None, budget_error: str | None, clock: datetime,
     limits: Thresholds, scan: WorkerScan, *, agent: str | None = None,
 ) -> MeterCheck | None:
-    """The meter hold of a read-only dispatch, or None: it takes no write slot, so only a plan closure holds it."""
-    if meter is None:
+    """The meter hold of a read-only dispatch, or None.
+
+    A read-only dispatch takes no write slot, so only a plan closure of a ``READ_ONLY_CONSERVE_METERS`` meter holds it.
+    """
+    if meter not in READ_ONLY_CONSERVE_METERS:
         return None
     telemetry, defer = _meter_defer(meter, budget, clock, budget_error=budget_error, agent=agent)
     if defer is not MeterDefer.CONSERVE:

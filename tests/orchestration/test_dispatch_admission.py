@@ -432,35 +432,42 @@ def test_admission_judges_cto_reserve_on_the_weekly_reading(pace_reason, weekly,
 
 
 @pytest.mark.parametrize("mode", ["workspace-write", "read-only"])
-def test_conserve_plan_holds_every_mode_on_its_pool_meter(tmp_path, probe, monkeypatch, mode):
+def test_conserve_plan_holds_every_grok_and_cursor_dispatch(tmp_path, probe, monkeypatch, mode):
     """Defect classes: a drain-plan closure looked up under the meter name instead of its pool id
-    (meter ``grok+cursor``, pool ``grok``) never holds that meter; a read-only dispatch never reads
-    the budget or skips the closure. The closure holds only the closed pool's meter.
+    (meter ``grok+cursor``, pool ``grok``) never holds that meter; a Grok/Cursor read-only dispatch
+    never reads the budget or skips the closure; a recent rate limit replaces the conserve reason; the
+    read-only hold reaches another conserved pool, whose read-only work stays open.
     """
     now = datetime.now(UTC)
+    tasks = tmp_path / "tasks"
+    _record(tasks, "grok-limited", status="rate_limited", agent="grok", pid=None,
+            finished_at=(now - timedelta(seconds=60)).isoformat())
     budget = {"generated_at": now.isoformat(), "pools": {
         "grok": {"pool": "grok", "conserve": True, "status": "near_cap", "target_reason": "plan"},
-        "codex:a": {"pool": "codex:a", "conserve": False, "status": "cool"},
+        "codex:a": {"pool": "codex:a", "conserve": True, "status": "near_cap", "target_reason": "plan"},
     }}
     monkeypatch.setattr(pool_selector, "read_budget", lambda: budget)
     limits = replace(_LIMITS, min_meter_launch_interval_s=0)
 
-    def decide(agent, **accounts):
-        spec = SimpleNamespace(agent=agent, model=None, mode=mode, claude_account=None, codex_account=None, **accounts)
+    def decide(agent):
+        spec = SimpleNamespace(agent=agent, model=None, mode=mode, claude_account=None, codex_account=None)
         meter, served, error = host_admission._meter_budget(spec)
-        assert served is budget and error is None
-        return adm.evaluate(
-            mode, tmp_path / "tasks", pid_alive=lambda _pid: True, thresholds=limits,
+        return served, adm.evaluate(
+            mode, tasks, pid_alive=lambda _pid: True, thresholds=limits,
             meter=meter, meter_budget=served, meter_budget_error=error, now=now,
         )
 
     for agent in ("grok", "cursor"):
-        held = decide(agent)
+        served, held = decide(agent)
+        assert served is budget, agent
         assert not held.admitted and held.meter_refused, agent
         assert held.meter is not None and held.meter.defer == adm.MeterDefer.CONSERVE
         assert "subscription_meter_defer=conserve (pool grok is closed by its bound drain plan" in held.refusal_line()
-    other = decide("codex")
-    assert not other.meter_refused and not any("conserve" in failure for failure in other.failures)
+    served, codex = decide("codex")
+    if mode == "read-only":
+        assert served is None and codex.meter is None and not any("conserve" in f for f in codex.failures)
+    else:
+        assert codex.meter is not None and codex.meter.defer == adm.MeterDefer.CONSERVE
 
 
 def test_stale_lane_does_not_disable_another_meters_quota_deferral(tmp_path, probe):
