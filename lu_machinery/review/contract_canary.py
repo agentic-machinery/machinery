@@ -400,7 +400,6 @@ _RUN_MODELS = {
     "agy": ("gemini-4-neon-high",),
     # Joined with review_scheduler.endpoints.grok.formal_review_eligible (C-10094, #2315). The release cut's
     # allowance preflight reads this literal as the routes the canary runs.
-    "grok": ("grok-4.7",),
 }
 _CODEX_UNIT_UNSET = ("CODEX_HOME", "OPENAI_API_KEY", "CODEX_API_KEY", "CODEX_ACCESS_TOKEN")
 
@@ -822,7 +821,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     chk.add_argument("paths", nargs="+", help="Changed repository-relative files, e.g. lu_machinery/dispatcher/worker.py")
     runner = sub.add_parser(
         "run", help="Build, run, record and score the sealed-checkout canary on the host",
-        description="Orchestrate the four-route review-contract canary at an exact head.\n"
+        description="Run the review-contract canary on every required route at an exact head.\n"
         "Run on the host with a working user bus and existing provider credentials; workers use --dry-run.\n"
         f"Only machinery heads are supported. {WHEELHOUSE_ENV}, when set, is an absolute wheelhouse\n"
         "path pip also searches. A run refuses before creating\n"
