@@ -48,9 +48,10 @@ commands on the peer go to main instead of the peer's own store:
 
 The worker's pre-push owned-path check reads the task's owned paths and grants from main through
 the same relay (`LU_PLACED_WORKTREE` binds it to the worker's checkout on the peer). Its review
-tooling (`resolve-reviewer`, the verdict recorder) resolves commit authors the same way: its own
-task, and the tasks the `X-Agent` trailers name on the commits its branch held at dispatch. Main
-serves no other task record.
+tooling (`resolve-reviewer`, the verdict recorder) resolves the worker's own commits the same way.
+Main serves no other task's record, so on the peer a commit by any other task stays unresolved
+and review refuses with `AUTHOR_UNRESOLVED`. Dispatch a worker that continues a pull request
+with other tasks' commits (`--branch`) on main.
 
 `--root` keeps a command on the store it names. A publish body is at most 64 KiB and must arrive
 within 60 seconds. Main then takes the task's state lock, the lock settlement takes, and accepts

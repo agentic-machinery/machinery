@@ -191,30 +191,15 @@ def test_peer_push_hook_reads_the_placed_tasks_scope_from_main(plane, tasks, ssh
 
 
 def test_peer_review_tooling_attributes_the_placed_workers_commits(plane, tasks, ssh, monkeypatch, tmp_path):
-    """Defect class: commits on a placed worker's branch carry X-Agent task ids whose records live only on main
-    (its own, and those of earlier authors of a PR it continues), so resolve-reviewer and the verdict recorder on
-    the peer fail closed with AUTHOR_UNRESOLVED for every placed PR."""
+    """Defect class: the placed worker's own commits carry an X-Agent task id whose record lives only on main, so
+    resolve-reviewer and the verdict recorder on the peer fail closed with AUTHOR_UNRESOLVED for every placed PR;
+    and the relay must never serve another task's record (a PR's earlier authors stay unresolved on the peer)."""
     from lu_machinery.dispatcher import ownership
     from lu_machinery.review import record_cf_verdict
 
     repository = "agentic-machinery/machinery"
-    tree = tmp_path / "main-worktree"  # main's worktree of the task, at the PR head it was dispatched on
-    run = ["git", "-C", str(tree), "-c", "user.name=T", "-c", "user.email=t@example.invalid"]
-    subprocess.run(["git", "init", "-q", "-b", "main", str(tree)], check=True)
-    subprocess.run([*run, "commit", "-q", "--allow-empty", "-m", "base"], check=True)
-    base = subprocess.run([*run, "rev-parse", "HEAD"], check=True, capture_output=True, text=True).stdout.strip()
-    subprocess.run([*run, "commit", "-q", "--allow-empty", "-m", "earlier\n\nX-Agent: codex/cto-7923-prior"],
-                   check=True)
-    start = subprocess.run([*run, "rev-parse", "HEAD"], check=True, capture_output=True, text=True).stdout.strip()
-    remote = tmp_path / "remote.git"  # the public remote: its main is the PR's base
-    subprocess.run(["git", "init", "-q", "--bare", "--initial-branch=main", str(remote)], check=True)
-    subprocess.run(["git", "-C", str(remote), "fetch", "-q", str(tree), f"{base}:refs/heads/main"], check=True)
-    tasks("cto-7923-prior", status="done", server=None, agent="codex", model="gpt-6.2-sol", repository=repository)
-    tasks("cto-7923-unrelated", status="done", server=None, agent="codex", model="gpt-6.2-sol", repository=repository)
-    # As a --branch dispatch writes it: base and start are both the PR head it started from.
-    tasks(TASK, agent="claude", model="claude-opus-5-5", repository=repository, worktree_path=str(tree),
-          worktree_base_sha=start, worktree_start_sha=start, worktree_base_ref="origin/main",
-          worktree_remote_url=str(remote), publish_branch="pr-head")
+    tasks(TASK, agent="claude", model="claude-opus-5-5", repository=repository)
+    tasks("cto-7923-earlier", status="done", server=None, agent="codex", model="gpt-6.2-sol", repository=repository)
     peer_tasks = tmp_path / "peer-tasks"
     peer_tasks.mkdir()
     monkeypatch.setenv(ownership.TASK_ID_ENV, TASK)
@@ -225,13 +210,15 @@ def test_peer_review_tooling_attributes_the_placed_workers_commits(plane, tasks,
 
     assert attribute(f"claude/{TASK}").family == record_cf_verdict.UNKNOWN_AUTHOR_FAMILY  # not placed
     monkeypatch.setenv(ownership.PLACED_WORKTREE_ENV, str(tmp_path / "peer-checkout"))
-    for trailer, family in ((f"claude/{TASK}", "anthropic"), ("codex/cto-7923-prior", "openai")):
-        attributed = attribute(trailer)
-        assert (attributed.family, attributed.source) == (family, "task-record-relay")
-        assert attributed.task_store_id is None  # never a lookup key into the peer's own store
-    # A task no commit of the dispatched range names is not served, though main holds its record.
-    assert attribute("codex/cto-7923-unrelated").family == record_cf_verdict.UNKNOWN_AUTHOR_FAMILY
+    attributed = attribute(f"claude/{TASK}")
+    assert (attributed.family, attributed.source) == ("anthropic", "task-record-relay")
+    assert attributed.task_store_id is None  # never a lookup key into the peer's own store
+    assert attribute(f"claude/{TASK}").family == "anthropic"
     assert len(ssh) == 1  # one relay call per process, not one per commit
+    assert attribute("codex/cto-7923-earlier").family == record_cf_verdict.UNKNOWN_AUTHOR_FAMILY  # fails closed
+    assert len(ssh) == 1  # another task's id never reaches the relay
+    scope = peer_relay.task_scope(ALIAS, TASK)
+    assert set(scope) == set(peer_relay.SCOPE_FIELDS) and "cto-7923-earlier" not in json.dumps(scope)
 
 
 def test_relay_reply_is_sent_after_the_task_lock_is_released(plane, tasks, monkeypatch):

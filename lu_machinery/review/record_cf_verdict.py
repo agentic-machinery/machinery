@@ -1109,27 +1109,25 @@ _PLACED_SCOPES: dict[tuple[str, str], dict] = {}
 
 
 def _placed_author_task(task_id: str) -> dict | None:
-    """For a write worker placed on a peer, ``task_id``'s record from main's store, through the relay.
+    """For a write worker placed on a peer, its own task record from main's store, through the relay.
 
-    Main serves the worker's own record (``LEARN_UKRAINIAN_DISPATCH_TASK_ID``, with ``LU_PLACED_WORKTREE`` set)
-    and the records of the tasks named on the commits its branch held at dispatch (``prior_authors``). Any other
-    missing record stays unresolved.
+    Only the worker's own task (``LEARN_UKRAINIAN_DISPATCH_TASK_ID``, with ``LU_PLACED_WORKTREE`` set) resolves
+    this way. Any other missing record stays unresolved, so a placed worker continuing a pull request with other
+    tasks' commits fails closed; dispatch such a continuation on main.
     """
     from lu_machinery.dispatcher.ownership import PLACED_WORKTREE_ENV, TASK_ID_ENV
 
-    own = os.environ.get(TASK_ID_ENV, "")
-    if not os.environ.get(PLACED_WORKTREE_ENV) or not own:
+    if not os.environ.get(PLACED_WORKTREE_ENV) or os.environ.get(TASK_ID_ENV) != task_id:
         return None
     from lu_machinery.fleet_comms import peer_relay
 
-    key = (os.environ.get(peer_relay.RELAY_ENV, ""), own)
+    key = (os.environ.get(peer_relay.RELAY_ENV, ""), task_id)
     if key not in _PLACED_SCOPES:  # one relay call per process, not one per commit
         try:
             _PLACED_SCOPES[key] = peer_relay.task_scope(*key)
         except ValueError as exc:
             raise RecordError("author task provenance unavailable") from exc
-    scope = _PLACED_SCOPES[key]
-    return scope if task_id == own else scope["prior_authors"].get(task_id)
+    return _PLACED_SCOPES[key]
 
 
 def _attribute_commit_authors(
