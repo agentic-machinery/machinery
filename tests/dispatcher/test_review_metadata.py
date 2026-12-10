@@ -614,7 +614,7 @@ _INFRA_REPO = "agentic-machinery/machinery"
 
 def _infra_failure_reads(monkeypatch, *, failed_tests=None, evidence_head=None, job_ids=(2001, 2002),
                          run_head=None, status_context=False, late_check=False, older_failed_tests=False,
-                         superseded=False):
+                         superseded=False, omit_workflow_name=False):
     """Live reads of a PR whose checks failed only from runner loss, after machinery-infra#2016 (#2408)."""
     head = "a" * 40
 
@@ -633,6 +633,11 @@ def _infra_failure_reads(monkeypatch, *, failed_tests=None, evidence_head=None, 
     if superseded:
         # An earlier attempt of run 102's workflow, cancelled when the PR was reopened on the same head.
         rollup.append(row("Trivy IaC", 100, 900, "CANCELLED", workflow=102, started="2026-12-10T06:20:00Z"))
+    if omit_workflow_name:
+        # The duplicate-name path reconciles all observed check runs with the REST listing.
+        rollup = [check for check in rollup if "detailsUrl" in check]
+        for check in rollup:
+            check.pop("workflowName", None)
 
     def run(run_id, jobs, workflow=None):
         return {
@@ -693,7 +698,11 @@ def _infra_failure_reads(monkeypatch, *, failed_tests=None, evidence_head=None, 
     return head
 
 
-@pytest.mark.parametrize("shape", [{}, {"superseded": True}])
+@pytest.mark.parametrize("shape", [
+    {},
+    {"superseded": True},
+    pytest.param({"superseded": True, "omit_workflow_name": True}, id="workflowName-omitted"),
+])
 def test_review_admits_failed_checks_proven_ci_infrastructure_at_exact_head(monkeypatch, capsys, shape):
     """Defect class: review/rerun deadlock: infra-only failed checks with exact-head recovery evidence refuse review.
 

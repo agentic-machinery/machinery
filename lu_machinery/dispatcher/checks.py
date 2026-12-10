@@ -885,29 +885,15 @@ def owned_path_overlap(owned_paths, task_id: str, repo_key: str) -> tuple[list[s
     return sorted(found), not_checked
 
 
-def _infrastructure_failure_proofs(repository, number, head_sha, failing, bound, get_json) -> list[dict]:
+def _infrastructure_failure_proofs(repository, number, head_sha, failing_rows, get_json) -> list[dict]:
     """The rerun gate's recorded evidence that every failing check row is CI infrastructure (#2408).
 
     Raises PublishBlocked when any failing row, run, job or record is unproven or unreadable.
     """
-    from lu_machinery.github_check_rollup import collapse_status_rollup
     from lu_machinery.opsec.prepublish import PublishBlocked
     from lu_machinery.publish.github import Request
-    from lu_machinery.publish.merge_guard import _rollup_name, _rollup_result
     from lu_machinery.publish.recovery import require_infrastructure_failures
     from lu_machinery.review.record_cf_verdict import RecordError, _run_json
-
-    # The judge's latest row per check identity, so a superseded attempt needs no proof.
-    latest = collapse_status_rollup([
-        {**row, "workflowName": row.get("workflowName") or row.get("workflow")}
-        for row in bound["statusCheckRollup"] if isinstance(row, dict) and _rollup_name(row) is not None
-    ])
-    rows = [
-        row for row in latest
-        if isinstance(row, dict) and _rollup_name(row) in failing and _rollup_result(row) == "FAILURE"
-    ]
-    if {_rollup_name(row) for row in rows} != failing:
-        raise PublishBlocked("RECOVERY_RUN_INVALID: failing check rows unresolved")
 
     def evidence_context() -> tuple[list, str]:
         try:
@@ -924,7 +910,7 @@ def _infrastructure_failure_proofs(repository, number, head_sha, failing, bound,
         return comments, login
 
     return require_infrastructure_failures(
-        repository, number, head_sha, rows, get_json=get_json, evidence_context=evidence_context,
+        repository, number, head_sha, failing_rows, get_json=get_json, evidence_context=evidence_context,
     )
 
 
@@ -971,7 +957,11 @@ def check_review_required_checks(repository: str, number: int, head_sha: str) ->
             return None
 
     incoherent: set[str] = set()
-    judged = bound_rollup_judgment(bound, head_sha, repository, get_json, on_review_incoherence=incoherent.add)
+    failing_rows: list[dict] = []
+    judged = bound_rollup_judgment(
+        bound, head_sha, repository, get_json, on_review_incoherence=incoherent.add,
+        on_failing_row=failing_rows.append,
+    )
     if judged is None:
         raise ValueError(
             f"REVIEW_REQUIRED_CHECK_UNVERIFIABLE: check state for {repository}#{number} "
@@ -981,7 +971,7 @@ def check_review_required_checks(repository: str, number: int, head_sha: str) ->
     if failing:
         names = ", ".join(sorted(set(failing)))
         try:
-            proofs = _infrastructure_failure_proofs(repository, number, head_sha, set(failing), bound, get_json)
+            proofs = _infrastructure_failure_proofs(repository, number, head_sha, failing_rows, get_json)
         except PublishBlocked as exc:
             raise ValueError(
                 f"REVIEW_REQUIRED_CHECK_FAILED: {repository}#{number} head {head_sha[:12]} "

@@ -148,7 +148,9 @@ def _parse_status_rollup_rows(rows: object) -> tuple[list[str], list[str]] | Non
 
 
 def _judge_status_rollup_rows(
-    rows: object, *, on_review_incoherence: Callable[[str], None] | None = None,
+    rows: object, *,
+    on_review_incoherence: Callable[[str], None] | None = None,
+    on_failing_row: Callable[[dict], None] | None = None,
 ) -> tuple[list[str], list[str], int] | None:
     """``(failing, pending, judged)``: ``judged`` counts the blocking checks, whatever their result.
 
@@ -193,6 +195,8 @@ def _judge_status_rollup_rows(
             return None
         if result == "FAILURE":
             failing.append(name)
+            if on_failing_row is not None:
+                on_failing_row(row)
         elif result == "PENDING":
             pending.append(name)
     return failing, pending, len(latest)
@@ -209,6 +213,7 @@ def bound_rollup_states(
 def bound_rollup_judgment(
     bound: object, head: object, repo: object, get_json: Callable[[str], object], *,
     on_review_incoherence: Callable[[str], None] | None = None,
+    on_failing_row: Callable[[dict], None] | None = None,
 ) -> tuple[list[str], list[str], int] | None:
     """Judge a ``headRefOid,statusCheckRollup`` read whose own head is the judged ``head``.
 
@@ -217,8 +222,9 @@ def bound_rollup_judgment(
     since its metadata was read) is unverifiable, never proof.
 
     Review admission can collect the names of stale in-progress rows with terminal
-    success evidence and require the rest of the rollup to pass. Merge callers use
-    the strict default.
+    success evidence and require the rest of the rollup to pass. It can also collect
+    the latest failing rows for recovery proof, using them only if judgment succeeds.
+    Merge callers use the strict default.
     """
     if (
         not isinstance(bound, dict)
@@ -264,7 +270,9 @@ def bound_rollup_judgment(
             if len(matches) != 1:
                 return None
         rows = project_check_runs(runs) + [row for row in rows if row.get("__typename") != "CheckRun"]
-    return _judge_status_rollup_rows(rows, on_review_incoherence=on_review_incoherence)
+    return _judge_status_rollup_rows(
+        rows, on_review_incoherence=on_review_incoherence, on_failing_row=on_failing_row,
+    )
 
 
 def _repository_urls(repo, path):

@@ -593,7 +593,7 @@ CI recovery uses one durable Git-common-directory `ci-recovery.sqlite3` record p
 repository/PR/head on each host for both failed-job reruns and the owner's
 re-enqueue. Before recovery, post
 `<!-- ci-recovery-evidence {"pr":42,"head":"<PR SHA>","run_id":123,"job_ids":[456],"tested_sha":"<tested SHA>","failure_evidence":"<failure evidence>","unrelated_to_diff":"<diff diagnosis>"} -->`
-on the PR. All failing job IDs are required. Evidence must be posted by the
+on the PR. All failing job IDs are required. Set `tested_sha` to the run's `head_sha`. Evidence must be posted by the
 authenticated login with OWNER, MEMBER or COLLABORATOR association, matching
 the verdict author filter.
 

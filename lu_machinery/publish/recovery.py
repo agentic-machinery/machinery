@@ -459,7 +459,7 @@ def require_infrastructure_failures(
         return run_reads[run_id]
 
     # An Actions check run's ID is its job ID; only GitHub assigns the app identity.
-    actions_checks: dict[int, dict] = {}
+    actions_checks: dict[int, tuple[object, int]] = {}
     for check in listing["check_runs"]:
         if not isinstance(check, dict) or check.get("head_sha") != head:
             raise PublishBlocked("RECOVERY_RUN_INVALID: malformed check-run metadata")
@@ -467,15 +467,20 @@ def require_infrastructure_failures(
         job = actions_job(check.get("details_url"))
         if (isinstance(app, dict) and app.get("slug") == "github-actions" and job is not None
                 and type(check.get("id")) is int and check["id"] == job[1]):
-            actions_checks[check["id"]] = check
+            actions_checks[check["id"]] = (check.get("name"), job[0])
     not_actions = "RECOVERY_RUN_INVALID: a failing check is not an Actions job of this repository"
     failed_jobs: set[tuple[int, int]] = set()
     # The failing rows the guard judged, each bound to the Actions check run with its ID and name.
     for row in failing_rows:
-        job = actions_job(row.get("detailsUrl")) if isinstance(row, dict) else None
-        check = actions_checks.get(job[1]) if job is not None else None
-        if not isinstance(row, dict) or row.get("__typename") != "CheckRun" or job is None or check is None or (
-                check.get("name") != row.get("name")):
+        if not isinstance(row, dict) or row.get("__typename") != "CheckRun":
+            raise PublishBlocked(not_actions)
+        # REST projections carry the check-run ID directly; GitHub's rollup supplies the job URL.
+        job = actions_job(row.get("details_url") or row.get("detailsUrl"))
+        if (
+            job is None
+            or row.get("id", job[1]) != job[1]
+            or actions_checks.get(job[1]) != (row.get("name"), job[0])
+        ):
             raise PublishBlocked(not_actions)
         failed_jobs.add(job)
     # The listing's latest attempt of each check, by the guard's supersession rules, so a
