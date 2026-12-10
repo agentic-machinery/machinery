@@ -316,6 +316,8 @@ def test_account_b_meter_probe_routing_row_and_pace_pool(account_b, monkeypatch)
     missing = subscription_usage.fetch_provider_usage("gemini:b", timeout_s=1)
     assert missing["agy_account"] == "b" and missing.get("weekly_used_pct") is None
     assert subscriptions.active_pool_ids()["AGY b Gemini"] == "agy:gemini:b"
+    # The pool view reads every active pool's reset-credit source: b's pool must have one (was a KeyError).
+    assert state_router._pool_view({}, None)["agy:gemini:b"]["reset_credits"]["source"] == "agy_cli_usage"
     assert ("agy:gemini:b", "AGY b Gemini") in runtime_router.routing_pools()
     statuses = subscriptions.pool_statuses({"providers": []}, plans={}, config=subscriptions.read_pace_config())
     assert statuses["agy:gemini:b"]["route"] == {"agent": "agy", "account": "b"}

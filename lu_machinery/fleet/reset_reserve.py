@@ -40,6 +40,7 @@ RESET_CREDIT_SOURCES = {
     "codex:a": "codex_native",
     "codex:b": "codex_native",
     "agy:gemini": "agy_cli_usage",
+    "agy:gemini:b": "agy_cli_usage",  # AGY account b: its own /usage probe (agy_accounts.py)
     "agy:claude_gpt": "agy_cli_usage",
     "grok": "grok_native",
     "cursor": "cursor_native",
