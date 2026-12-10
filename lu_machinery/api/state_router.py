@@ -13,9 +13,12 @@ from __future__ import annotations
 
 import asyncio
 import copy
+import json
 import logging
 import math
 import os
+import stat
+import tempfile
 import threading
 from collections import OrderedDict
 from collections.abc import Callable, Mapping
@@ -53,6 +56,7 @@ from lu_machinery.agent_runtime.usage import (
     summarize_fleet_burn,
     summarize_lane_runtime,
 )
+from lu_machinery.common import json_depth
 from lu_machinery.common.repo_root import machinery_path, product_root, state_root
 from lu_machinery.common.task_store_paths import read_cached_task_record
 from lu_machinery.dispatcher import pool_pace as dispatch_pace
@@ -98,6 +102,7 @@ from .state_helpers import (
     cache_get_or_compute_async,
     cache_get_stored,
     cache_invalidate,
+    cache_set,
     ctx_scoped_ttl_key,
     schedule_cache_refresh,
 )
@@ -172,6 +177,7 @@ ROUTING_BUDGET_STARTUP_COLD_WAIT_S = 0.5
 # before the request timeout, so its typed 503 is never cut off by the 504.
 ROUTING_BUDGET_RESPONSE_RESERVE_S = 3.0
 ROUTING_BUDGET_WARMING_RETRY_AFTER_S = 2
+_ROUTING_BUDGET_SNAPSHOT_MAX_BYTES = 1024 * 1024
 
 
 def _ctx_cache_key(ctx: MonitorContext, *parts: object) -> str:
@@ -3056,10 +3062,68 @@ class _RoutingBudgetGeneration:
     content_token: str | None
     directory_token: str
     started_at: float
+    restored: bool = False
     invalidated: threading.Event = field(default_factory=threading.Event)
     lane_errors: LaneHealthScan | None = None
     last_inventory_check_at: float = float("-inf")
     last_error_check_at: float = float("-inf")
+
+
+def _routing_budget_snapshot_path(ctx: MonitorContext) -> Path:
+    return state_paths.routing_budget_dir(ctx.roots.state_root) / "dispatch-snapshot-v1.json"
+
+
+def _persist_routing_budget(ctx: MonitorContext, value: dict[str, Any]) -> None:
+    """Save the completed default budget, retaining the inputs needed to age it."""
+    if not value.get("generated_at"):
+        return
+    path = _routing_budget_snapshot_path(ctx)
+    try:
+        # Named Claude account rows are always revalidated and read live at serve time.
+        snapshot = {key: item for key, item in value.items() if key != "claude_accounts"}
+        encoded = json.dumps(snapshot, allow_nan=False).encode("utf-8")
+        if len(encoded) > _ROUTING_BUDGET_SNAPSHOT_MAX_BYTES:
+            raise ValueError("snapshot exceeds size limit")
+        path.parent.mkdir(parents=True, exist_ok=True)
+        fd, temporary = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.", suffix=".tmp")
+        try:
+            with os.fdopen(fd, "wb") as handle:
+                handle.write(encoded)
+            os.replace(temporary, path)
+        finally:
+            Path(temporary).unlink(missing_ok=True)
+    except (OSError, TypeError, ValueError) as exc:
+        logging.getLogger("state_router").warning("Routing-budget snapshot write failed: %s", type(exc).__name__)
+
+
+def _restore_routing_budget(ctx: MonitorContext, key: str) -> bool:
+    """Seed a restart from the private snapshot without renewing its observation time."""
+    try:
+        fd = os.open(_routing_budget_snapshot_path(ctx), os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW)
+        with os.fdopen(fd, "rb") as handle:
+            info = os.fstat(handle.fileno())
+            if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o077:
+                return False
+            encoded = handle.read(_ROUTING_BUDGET_SNAPSHOT_MAX_BYTES + 1)
+        if len(encoded) > _ROUTING_BUDGET_SNAPSHOT_MAX_BYTES:
+            return False
+        value = json_depth.loads(encoded, max_depth=32)
+        if not isinstance(value, dict) or value.get("transport") != "dispatch":
+            return False
+        generated_at = subscriptions._moment(value.get("generated_at"))
+        if generated_at is None or not all(isinstance(value.get(field), dict) for field in ("agents", "diagnostics")):
+            return False
+        age_s = (datetime.now(UTC) - generated_at).total_seconds()
+        if age_s < 0:
+            return False
+        if isinstance(snapshot := value.get("subscriptions"), dict):
+            subscriptions.age_snapshot(snapshot, 0)  # validate the structure consumed by the HTTP projection
+    except (OSError, ValueError, KeyError, TypeError):
+        return False
+    observed = _RoutingBudgetGeneration(None, "", state_helpers._ttl_clock() - age_s, restored=True)
+    observed.invalidated.set()
+    cache_set(key, (observed, value))
+    return True
 
 
 def _routing_budget_compute(
@@ -3092,6 +3156,8 @@ def _routing_budget_compute(
         # compute cost one full task-store stat pass per refresh (#1965).
         if observed.content_token is None or directory_token != delegate_api._dir_token(tasks_dir):
             observed.invalidated.set()
+        if transport == "dispatch" and not refresh_requested:
+            _persist_routing_budget(ctx, value)
         return observed, value
 
     return _compute
@@ -3365,7 +3431,7 @@ async def routing_budget(
                 return True
             return False
 
-        if (
+        if not (observed.restored and _routing_budget_starting(ctx)) and (
             age_s >= ROUTING_BUDGET_TTL_S
             or observed.invalidated.is_set()
             or state_helpers._ttl_clock() - observed.last_inventory_check_at >= ROUTING_BUDGET_TASK_CHECK_INTERVAL_S
@@ -3375,12 +3441,7 @@ async def routing_budget(
         # Stat-only serving withholds changed bindings and schedules their
         # validation in the background. A warm read never waits for it.
         claude_fields = claude_account_routing_fields()
-        elapsed_s = state_helpers._ttl_clock() - observed.started_at
-        payload = _public_routing_budget(
-            _aged_routing_budget(value, elapsed_s, claude_fields=claude_fields),
-            subscription_age_s=elapsed_s if include_subscriptions else None,
-        )
-        return _routing_budget_response(payload)
+        return _serve_routing_budget(observed, value, claude_fields, include_subscriptions)
     # Nothing stored yet. One deadline bounds the whole cold path, the account
     # read included, so the request timeout's 504 cannot fire. The shared
     # computation keeps running past it and stores its value for the next read.
@@ -3408,12 +3469,21 @@ async def routing_budget(
                 "Cache-Control": "no-store",
             },
         )
+    return _serve_routing_budget(observed, value, claude_fields, include_subscriptions)
+
+
+def _serve_routing_budget(
+    observed: _RoutingBudgetGeneration, value: dict[str, Any], claude_fields: dict[str, Any], include_subscriptions: bool,
+) -> JSONResponse:
     elapsed_s = state_helpers._ttl_clock() - observed.started_at
     payload = _public_routing_budget(
         _aged_routing_budget(value, elapsed_s, claude_fields=claude_fields),
         subscription_age_s=elapsed_s if include_subscriptions else None,
     )
-    return _routing_budget_response(payload)
+    response = _routing_budget_response(payload)
+    if observed.restored:
+        response.headers["X-Snapshot-Restored"] = "true"
+    return response
 
 
 def _routing_budget_response(payload: dict[str, Any]) -> JSONResponse:
@@ -3436,6 +3506,11 @@ def _routing_budget_running_cold_wait_s() -> float:
     return max(0.0, request_timeout_s() - ROUTING_BUDGET_RESPONSE_RESERVE_S)
 
 
+def _routing_budget_starting(ctx: MonitorContext) -> bool:
+    with _state_scan_warm_lock:
+        return _routing_budget_startup is not None and _routing_budget_startup[0] is ctx
+
+
 def _routing_budget_cold_wait_s(ctx: MonitorContext) -> float:
     """How long a routing-budget read with nothing stored may take before its typed warming 503.
 
@@ -3448,10 +3523,8 @@ def _routing_budget_cold_wait_s(ctx: MonitorContext) -> float:
     never below zero: a request timeout too short for the reserve answers the
     typed 503 at once rather than the 504.
     """
-    with _state_scan_warm_lock:
-        starting = _routing_budget_startup is not None and _routing_budget_startup[0] is ctx
     bound = _routing_budget_running_cold_wait_s()
-    return min(ROUTING_BUDGET_STARTUP_COLD_WAIT_S, bound) if starting else bound
+    return min(ROUTING_BUDGET_STARTUP_COLD_WAIT_S, bound) if _routing_budget_starting(ctx) else bound
 
 
 async def wait_for_routing_budget_startup(ctx: MonitorContext) -> None:
@@ -3469,6 +3542,7 @@ def _run_state_scan_warmup(
     follow_ups: tuple[Callable[[MonitorContext], None], ...] = (),
     *,
     ready: Future[None] | None = None,
+    restored: bool = False,
 ) -> None:
     """Warm the routing-budget cache after process start, then run the product scan warms in order."""
     global _routing_budget_startup
@@ -3482,6 +3556,7 @@ def _run_state_scan_warmup(
                 _ctx_cache_key(ctx, "routing-budget", "dispatch", 0),
                 ROUTING_BUDGET_TTL_S,
                 _routing_budget_compute(ctx, "dispatch", False),
+                force=restored,
             )
     except Exception as exc:
         logging.getLogger("state_router").warning("Routing-budget warmup failed: %s", exc)
@@ -3508,11 +3583,13 @@ def schedule_state_scan_warmup(
     with _state_scan_warm_lock:
         if _state_scan_warm_thread is not None and _state_scan_warm_thread.is_alive():
             return _state_scan_warm_thread
+        key = _ctx_cache_key(ctx, "routing-budget", "dispatch", 0)
+        restored = cache_get_stored(key) is None and _restore_routing_budget(ctx, key)
         ready: Future[None] = Future()
         worker = threading.Thread(
             target=_run_state_scan_warmup,
             args=(ctx, follow_ups),
-            kwargs={"ready": ready},
+            kwargs={"ready": ready, "restored": restored},
             name="state-scan-warmup",
             daemon=True,
         )

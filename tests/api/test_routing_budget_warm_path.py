@@ -4,6 +4,7 @@ import asyncio
 import threading
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager
+from datetime import UTC, datetime, timedelta
 
 import httpx2 as httpx
 from fastapi import FastAPI
@@ -11,6 +12,8 @@ from fastapi import FastAPI
 from lu_machinery.api import state_helpers, state_router, subscription_usage
 from lu_machinery.api.lane_health import LaneHealthScan
 from lu_machinery.api.monitor_context import fixture_context
+from lu_machinery.orchestration.dispatch_admission import _meter_reading
+from lu_machinery.review.reviewer_resolver import normalize_routing_snapshot
 
 
 def _app(monkeypatch, tmp_path, compute):
@@ -297,6 +300,65 @@ def test_startup_cold_read_answers_typed_503_within_the_request_timeout(monkeypa
             assert not warmup.is_alive()
             assert state_router._routing_budget_cold_wait_s(ctx) == running_wait
             assert (await client.get("/api/state/routing-budget")).status_code == 200
+
+    asyncio.run(scenario())
+
+
+def test_restart_serves_persisted_budget_with_original_age_until_refresh(monkeypatch, tmp_path):
+    """Defect class: restart loses the last budget, or restores it with a new observation time."""
+    start = datetime.now(UTC)
+    generated_at = start - timedelta(seconds=state_router.ROUTING_BUDGET_MAX_AGE_S + 30)
+    release = threading.Event()
+    refreshing = threading.Event()
+
+    def compute(**kwargs):
+        if refreshing.is_set():
+            assert release.wait(5), "the test did not release the startup refresh"
+        kwargs["task_generation"].append(state_router._tasks_content_token(kwargs["tasks_dir"]))
+        return {
+            "transport": kwargs["transport"],
+            "generated_at": state_router._isoformat_z(start if refreshing.is_set() else generated_at),
+            "agents": {"codex": {"status": "cool", "eligible": True}},
+            "recommendation": {"primary_agent_for_code": "codex"},
+            "diagnostics": {"data_age_s": 0, "stale": False, "stale_threshold_s": 900},
+        }
+
+    async def scenario():
+        url = "/api/state/routing-budget"
+        initial_app = _app(monkeypatch, tmp_path, compute)
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=initial_app), base_url="http://test") as client:
+            assert (await client.get(url)).status_code == 200
+
+        # A new app and an empty process cache share just the persisted state.
+        state_helpers.cache_invalidate()
+        refreshing.set()
+        app = _app(monkeypatch, tmp_path, compute)
+        warmup = state_router.schedule_state_scan_warmup(app.state.ctx)
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
+            try:
+                response = await asyncio.wait_for(client.get(url), timeout=2)
+                assert response.status_code == 200, response.text
+                assert warmup.is_alive()
+                restored = response.json()
+                assert restored["generated_at"] == state_router._isoformat_z(generated_at)
+                assert response.headers["X-Snapshot-Restored"] == "true"
+                assert restored["diagnostics"]["data_age_s"] >= (start - generated_at).total_seconds()
+                assert restored["diagnostics"]["stale"] is True
+                assert response.headers["X-Snapshot-State"] == "stale"
+                assert float(response.headers["X-Snapshot-Age-S"]) == restored["diagnostics"]["data_age_s"]
+                assert _meter_reading("codex:a", restored, start)[0] == "stale:snapshot_expired"
+                assert "codex" not in normalize_routing_snapshot(restored)
+            finally:
+                release.set()
+                await asyncio.to_thread(warmup.join, 5)
+            assert not warmup.is_alive()
+            response = await client.get(url)
+            assert response.status_code == 200, response.text
+            assert response.headers["X-Snapshot-State"] == "fresh"
+            assert "X-Snapshot-Restored" not in response.headers
+            fresh = response.json()
+            assert fresh["diagnostics"]["data_age_s"] < restored["diagnostics"]["data_age_s"]
+            assert "codex" in normalize_routing_snapshot(fresh)
 
     asyncio.run(scenario())
 
