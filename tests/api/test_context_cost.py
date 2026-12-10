@@ -16,8 +16,19 @@ from lu_machinery.api.monitor_context import fixture_context
 
 
 def test_lifespan_closes_context_resources_for_repeated_apps(monkeypatch, tmp_path: Path) -> None:
+    """Defect classes: repeated app starts leak resources or leave request-pool setup until after warmers start."""
     for name in ("preload_all", "install_signal_logging", "seed_manifest_inventory"):
         monkeypatch.setattr(api_main, name, Mock())
+    startup: list[tuple[str, threading.Thread]] = []
+
+    def observe_catalog():
+        startup.append(("catalog", threading.current_thread()))
+
+    def observe_warmup(*_args):
+        startup.append(("scan", threading.current_thread()))
+
+    monkeypatch.setattr(api_main, "model_catalog_reading", observe_catalog)
+    monkeypatch.setattr(api_main, "schedule_state_scan_warmup", observe_warmup)
     monkeypatch.setattr(api_main.isa, "schedule_refresh", Mock())
     # CF finding (PR #7571): a bare Mock left _WORKER_LOOP unexercised across
     # repeated lifecycles. Start the real worker loop (without queueing a
@@ -40,6 +51,9 @@ def test_lifespan_closes_context_resources_for_repeated_apps(monkeypatch, tmp_pa
         with TestClient(app):
             pass
 
+    assert [step for step, _ in startup] == ["catalog", "scan", "catalog", "scan"]
+    assert startup[0][1] is not startup[1][1]
+    assert startup[2][1] is not startup[3][1]
     for resource in resources:
         resource.close.assert_awaited_once_with()
 

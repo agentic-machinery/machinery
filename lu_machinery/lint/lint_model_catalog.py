@@ -33,7 +33,6 @@ def main() -> int:
     parser.add_argument("--as-of", type=date.fromisoformat, default=None, help="Freshness date YYYY-MM-DD, default: today.")
     args = parser.parse_args()
     try:
-        load_model_catalog.cache_clear()
         catalog = load_model_catalog(args.catalog.resolve())
         age_days = catalog_age_days(catalog, as_of=args.as_of)
         stale = catalog_is_stale(catalog, as_of=args.as_of)

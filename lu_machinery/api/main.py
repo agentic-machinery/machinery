@@ -37,6 +37,7 @@ from prometheus_client import CollectorRegistry, Counter, Histogram, ProcessColl
 from prometheus_client.core import CounterMetricFamily, GaugeMetricFamily, Metric
 from prometheus_client.exposition import CONTENT_TYPE_PLAIN_0_0_4
 from prometheus_client.registry import Collector
+from starlette.concurrency import run_in_threadpool
 from starlette.exceptions import HTTPException as StarletteHTTPException
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
@@ -96,6 +97,7 @@ from .milestones_router import warm_milestones
 from .model_stats_router import ModelStatsCollector
 from .model_stats_router import cached_snapshot as model_stats_cached_snapshot
 from .model_stats_router import router as model_stats_router
+from .model_stats_rows import model_catalog_reading
 from .monitor_context import MonitorContext, get_ctx, production_context, resolve_context
 from .observer_presence import router as observer_presence_router
 from .occupancy import router as occupancy_router
@@ -195,6 +197,9 @@ async def _lifespan(_app: FastAPI):
             handoff_root=ctx.roots.live_repo_root,
             ctx=ctx,
         )
+        # Prime the catalog and the middleware's AnyIO thread pool before
+        # the snapshot rebuild and other warmers compete with the first request.
+        await run_in_threadpool(model_catalog_reading)
         # Warm the first routing-budget snapshot before launching background
         # warmers (work projection, steering/model-stats, CodexBar) so they
         # cannot hold _TASK_SCAN_LOCK or starve the GIL during startup.

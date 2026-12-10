@@ -1094,9 +1094,21 @@ def resolve_role(
                    family=family, context=context, health=health)
 
 
+def load_model_catalog(path: Path | None = None) -> dict[str, Any]:
+    """Load the canonical catalog, revalidating only when the file changes."""
+    path = CATALOG_PATH if path is None else path
+    try:
+        info = path.stat()
+    except OSError as exc:
+        raise ModelCatalogError(f"cannot read model catalog {path}: {exc}") from exc
+    # ctime covers in-place changes even when a writer preserves mtime. The
+    # device and inode also detect an atomic replacement with the same size.
+    stamp = (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
+    return _load_model_catalog(path, stamp)
+
+
 @lru_cache(maxsize=1)
-def load_model_catalog(path: Path = CATALOG_PATH) -> dict[str, Any]:
-    """Load the canonical catalog. Structural failures are fatal; staleness is linted."""
+def _load_model_catalog(path: Path, _stamp: tuple[int, ...]) -> dict[str, Any]:
     try:
         raw = yaml.safe_load(path.read_text(encoding="utf-8"))
     except OSError as exc:

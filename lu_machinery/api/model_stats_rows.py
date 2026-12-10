@@ -1807,13 +1807,11 @@ def read_finding_resolutions(batch_state_dir: Path) -> tuple[dict[OutcomeFinding
 
 
 def refresh_readings() -> None:
-    """Forget every catalog reading this module, the model catalog loader and the fleet registry keep, so their next
-    use reads the files.
+    """Start a new statistics collection with fresh catalog and registry readings.
 
-    The statistics collector calls it once as each collection starts: a catalog that was unreadable, or valid, at
-    an earlier collection is never reused, and a failed reading lasts only for the collection that made it.
+    The model catalog loader detects changes to its file. Drop this module's
+    derived readings, including remembered failures, so they see those changes.
     """
-    load_model_catalog.cache_clear()
     model_catalog_reading.cache_clear()
     retired_subscription_model.cache_clear()
     _fleet_repo_visibility.cache_clear()

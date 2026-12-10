@@ -3962,7 +3962,7 @@ def test_publication_ledger_writes_only_well_formed_lines_and_trusts_no_damaged_
     appended later (a history import) supersedes a newer one; or a line for another repository, PR or head blocks or
     hides the real publication; or a collection reuses a fleet or model catalog reading of an earlier one (an
     unreadable catalog then hides publications and reply samples after its repair, or a valid one outlives the
-    file)."""
+    file); or collecting statistics evicts a validated catalog whose file has not changed."""
     from collections import Counter
 
     import pytest
@@ -4008,7 +4008,7 @@ def test_publication_ledger_writes_only_well_formed_lines_and_trusts_no_damaged_
     keys = rows.repository_keys(rows.fleet_catalog())
     assert stats._publication(row, rows.read_publications(batch_state)[0], keys) == later
 
-    # Each collection reads the catalogs afresh through every cache, the real loader included: one that cannot be
+    # Each collection sees catalog changes: one that cannot be
     # read matches no publication and admits no reply sample in that collection only, and a valid reading is never
     # kept once the file breaks.
     from lu_machinery.orchestration import fleet_repos
@@ -4064,11 +4064,16 @@ def test_publication_ledger_writes_only_well_formed_lines_and_trusts_no_damaged_
 
     models_file = tmp_path / "model_catalog.yaml"
     models_text = model_catalog.CATALOG_PATH.read_text(encoding="utf-8")
-    monkeypatch.setattr(model_catalog.load_model_catalog.__wrapped__, "__defaults__", (models_file,))
+    monkeypatch.setattr(model_catalog, "CATALOG_PATH", models_file)
     for text, expected in ((models_text, valid), ("models: [", (1, 0, 1, False)), (models_text, valid)):
         models_file.write_text(text, encoding="utf-8")
         assert collected() == expected, text[:40]
-    # Leave no reading of the scratch catalog to later tests.
+    validated = model_catalog.load_model_catalog()
+    assert collected() == valid
+    assert model_catalog.load_model_catalog() is validated
+    models_file.unlink()
+    assert collected() == (1, 0, 1, False)
+    # Leave no derived reading of the scratch catalog to later tests.
     monkeypatch.undo()
     rows.refresh_readings()
 
