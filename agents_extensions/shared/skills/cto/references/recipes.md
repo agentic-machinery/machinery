@@ -124,18 +124,7 @@ When you authorize the replacement, add the `review-cap-continuation` label to i
 opens. Without the label, a PR whose body says `Supersedes #N` inherits the chain's spent rounds
 and has none left ([policy §4](../../review-loop/references/policy.md#4-convergence)).
 
-## Test grants
-
-A grant names each approved test function and its file, the defect class in the test name or
-docstring (`docs/best-practices/test-quality.md`), and that no other tests are added.
-Classify each granted case before the grant is sent:
-- Defect case: reproduces a defect in the code being changed. It must fail on the unfixed code
-  and pass after the fix.
-- Control case: guards an invariant the change could break on a path the change touches. It
-  passes before and after, must exercise the changed path, and names the defect class it would
-  catch.
-The PR body lists which cases are defect cases and which are controls, with the before and
-after result of each. Never require a control case to fail before the fix.
+## Path grants
 
 When you approve a worker's plan step that writes a path outside its owned paths, grant that
 path in the same action with `lu_machinery.dispatch grant-paths`, before you send the approval

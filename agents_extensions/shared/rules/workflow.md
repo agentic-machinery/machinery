@@ -692,8 +692,8 @@ printf '%s\n' "Adversarial review for #NNN. Read {path}." | \
 
 ### Tests (#11226)
 
-Do not add a test file or test case unless the CTO approves that specific test. Never
-brief a worker for a reproducer, a regression test or repeated runs. A CTO-approved new
+Add the tests a change needs; review checks them. Never
+brief a worker for a reproducer, a regression test or repeated runs. A new
 test must be able to fail for a real defect class; name that class in the
 test name or docstring. D1–D7 are "do not write"; K1–K13 are "must test". K is
 evaluated first and overrides every D class. Unresolved protection means keep the
