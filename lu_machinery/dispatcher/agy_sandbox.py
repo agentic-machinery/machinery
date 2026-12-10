@@ -240,6 +240,160 @@ def launcher(spec, agy_argv: list[str]) -> list[str]:
     return argv
 
 
+# A native AGY write on a bound account (agy_accounts.py) keeps the worker's own HOME, network, git and gh
+# (NO-WORKER-SANDBOX-1115) and changes one thing: AGY runs in a mount namespace whose
+# ``$HOME/.gemini/antigravity-cli`` is the account's own AGY state directory, bound from the descriptor
+# ``agy_accounts.open_agy_account_state`` checked, and whose view of the account's home is an empty read-only
+# tmpfs. Its PID namespace and procfs are private, so no outside process's ``/proc/<pid>/root`` shows the
+# unprojected tree. AGY replaces its token by a new file on refresh, so the whole state directory is bound
+# (a file bind would refuse that rename) and a refresh lands in the account's own login.
+_ACCOUNT_BOOTSTRAP = (
+    "import sys; sys.path.insert(0, sys.argv[1]); "
+    f"from {_PACKAGE}.dispatcher.agy_sandbox import account_main; raise SystemExit(account_main(sys.argv[2:]))"
+)
+# The namespace's first process: it checks the projection, then becomes AGY. Arguments: the projected state
+# directory, the device and inode it must have, the paths that must be absent, ``--``, then AGY's argv.
+_ACCOUNT_CANARY = """\
+import os, sys
+args = sys.argv[1:]
+split = args.index("--")
+target, device, inode, hidden, command = args[0], int(args[1]), int(args[2]), args[3:split], args[split + 1:]
+def present(path):
+    try:
+        os.lstat(path)
+    except (FileNotFoundError, NotADirectoryError):
+        return False
+    except OSError:
+        return True
+    return True
+try:
+    info = os.stat(target)
+    projected = (info.st_dev, info.st_ino) == (device, inode)
+except OSError:
+    projected = False
+failed = ([] if projected else ["projection"]) + (["visible"] if any(present(path) for path in hidden) else [])
+if failed or not command:
+    sys.stderr.write("agy_account_write_refused: canary " + ",".join(failed or ["command"]) + "\\n")
+    sys.exit(125)
+sys.stderr.write("agy_account_projection: verified\\n")
+sys.stderr.flush()
+os.execvp(command[0], command)
+"""
+
+
+def account_write_launcher(spec, agy_argv: list[str]) -> list[str]:
+    """The argv of a native AGY write on a bound account: :func:`account_main`, which runs ``agy_argv``.
+
+    Every check runs at launch, in the launched process (:func:`account_main`); this builds no state.
+    """
+    interpreter = configured_interpreter() or Path(sys.executable)
+    return [
+        str(interpreter), "-I", "-c", _ACCOUNT_BOOTSTRAP, str(machinery_path("dispatcher/agy_sandbox.py").parent.parent.parent),
+        "--agy-account", spec.agy_account, "--", *agy_argv,
+    ]
+
+
+def account_unavailable() -> str | None:
+    """Why this host cannot project a bound account's AGY state into a native write, or None."""
+    if (reason := _unavailable(require_overlay=False)) is not None:
+        return reason
+    from lu_machinery.review.isolation import _resolve_fixed_system_executable
+
+    bwrap = _resolve_fixed_system_executable("bwrap", reject_roots=())
+    usage = subprocess.run([str(bwrap), "--help"], capture_output=True, text=True, timeout=30, check=False,  # nosemgrep: python.lang.security.audit.dangerous-subprocess-use-audit
+                           stdin=subprocess.DEVNULL)
+    return None if "--bind-fd" in usage.stdout + usage.stderr else "bubblewrap 0.8 or later is required (--bind-fd)"
+
+
+def _account_argv(label: str, command: list[str], env: Mapping[str, str]) -> tuple[list[str], int]:
+    """The bwrap argv that projects ``label``'s AGY state over ``$HOME``'s, and the state descriptor it binds.
+
+    Refuses (``AgyAccountRefused``/``Refused``) before anything starts. The caller owns the descriptor.
+    """
+    from lu_machinery.agent_runtime.agy_accounts import (
+        AMBIENT_AUTH_ENV,
+        LOGIN_PARTS,
+        AgyAccountRefused,
+        agy_account_home,
+        default_agy_home,
+        open_agy_account_state,
+    )
+    from lu_machinery.review.isolation import _resolve_fixed_system_executable
+
+    if not command:
+        raise Refused("no AGY command")
+    if any(env.get(name) for name in AMBIENT_AUTH_ENV):
+        raise AgyAccountRefused("agy_account_ambient_conflict")
+    if (reason := account_unavailable()) is not None:
+        raise Refused(reason)
+    account_home = agy_account_home(label, env)
+    target = default_agy_home(env).joinpath(*LOGIN_PARTS[:-1])
+    real_home, real_target = Path(os.path.realpath(account_home)), Path(os.path.realpath(target))
+    # The mask over the account's home must neither hide the projection nor sit inside it.
+    if real_home.is_relative_to(real_target) or real_target.is_relative_to(real_home):
+        raise AgyAccountRefused("agy_account_home_overlaps_state")
+    bwrap = _resolve_fixed_system_executable("bwrap", reject_roots=())
+    state = open_agy_account_state(label, env)
+    try:
+        info = os.fstat(state)
+        # Where the account's state really is: absent inside, like its home as bound and as resolved.
+        real_state = os.readlink(f"/proc/self/fd/{state}")
+        hidden = list(dict.fromkeys([str(account_home / LOGIN_PARTS[0]), str(real_home / LOGIN_PARTS[0]), real_state]))
+        interpreter = os.path.realpath(sys.executable)
+        argv = [
+            str(bwrap), "--dev-bind", "/", "/",
+            "--bind-fd", str(state), str(target),
+            "--tmpfs", str(account_home), "--remount-ro", str(account_home),
+            "--unshare-pid", "--proc", "/proc", "--die-with-parent",
+            "--", interpreter, "-I", "-S", "-c", _ACCOUNT_CANARY,
+            str(target), str(info.st_dev), str(info.st_ino), *hidden, "--", *command,
+        ]
+    except BaseException:
+        os.close(state)
+        raise
+    return argv, state
+
+
+def account_main(argv: list[str]) -> int:
+    """Run AGY on a bound account inside its state projection (:data:`_ACCOUNT_CANARY`); refuse with 125 otherwise."""
+    parser = argparse.ArgumentParser(
+        prog="lu_machinery.dispatcher.agy_sandbox account",
+        description="Run a native AGY write on a bound AGY account with that account's state projected over\n"
+                    "$HOME/.gemini/antigravity-cli. Internal launcher returned by providers/agy.py; not run by hand.",
+        epilog=f"Outputs: AGY's stdout and stderr. Exit codes: AGY's status, or {REFUSED} when the projection refuses.",
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+    )
+    parser.add_argument("--agy-account", required=True, choices=("b",),
+                        help="The bound AGY account (agy_accounts.json) whose state AGY runs on")
+    parser.add_argument("command", nargs=argparse.REMAINDER)
+    args = parser.parse_args(argv)
+    command = args.command[1:] if args.command[:1] == ["--"] else args.command
+    from lu_machinery.agent_runtime.agy_accounts import ACCOUNTS_FILE_ENV, AgyAccountRefused
+
+    try:
+        bwrap_argv, state = _account_argv(args.agy_account, command, os.environ)
+    except AgyAccountRefused as exc:
+        print(f"agy_account_write_refused: {exc.code}", file=sys.stderr)
+        return REFUSED
+    except (Refused, OSError, ValueError) as exc:
+        reason = str(exc) if isinstance(exc, Refused) else type(exc).__name__
+        print(f"agy_account_write_refused: {reason}", file=sys.stderr)
+        return REFUSED
+    # AGY gets the worker's environment without the binding location or an app-data override.
+    env = {name: value for name, value in os.environ.items()
+           if name not in (ACCOUNTS_FILE_ENV, "AGY_APP_DATA_DIR", "ANTIGRAVITY_APP_DATA_DIR")}
+    try:
+        os.set_inheritable(state, True)
+        # bwrap_argv[0] is the fixed system bwrap (_resolve_fixed_system_executable); the rest is built above from
+        # checked paths, the descriptor and the dispatcher's own AGY argv. env is the launcher's minimal child_env.
+        # nosemgrep: python.lang.security.audit.dangerous-os-exec-audit, python.lang.security.audit.dangerous-os-exec-tainted-env-args
+        os.execve(bwrap_argv[0], bwrap_argv, env)
+    except OSError as exc:
+        print(f"agy_account_write_refused: {type(exc).__name__}", file=sys.stderr)
+    os.close(state)
+    return REFUSED
+
+
 def bind_inputs(paths: list[str], *, repo_root: Path, keep_bytes: bool = False) -> list[dict]:
     """Check explicit inputs and return the task-record fields. Raises ``ValueError`` before spawn.
 
@@ -1452,6 +1606,8 @@ class _Boundary:
         if account is None:
             try:
                 token = _real_agy_token().read_bytes()
+            except ValueError as exc:  # inside another account's write projection (agy_accounts.py)
+                raise Refused(f"the AGY OAuth token of account a is unavailable ({exc})") from None
             except OSError as exc:
                 raise Refused("the AGY OAuth token is unavailable") from exc
         else:

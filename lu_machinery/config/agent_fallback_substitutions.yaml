@@ -21,9 +21,10 @@ dispatch_fallbacks:
   # a "gemini is cool" budget reading is not proof the binary exists.
   # Canonical mapping lives in agent_runtime.agent_identity.RETIRED_AGENT_ALIASES;
   # this row keeps it visible to yaml-only consumers of dispatch_fallbacks.
-  # With two AGY accounts (agy_accounts.json, docs/runbooks/agy-accounts.md) a read-only
-  # Gemini dispatch moves to the other admitted account with an explicit --agy-account
-  # before any shed; read agents.gemini (a) and agy_accounts["agy:gemini:b"] independently.
+  # With two AGY accounts (agy_accounts.json, docs/runbooks/agy-accounts.md) an AGY
+  # dispatch moves to the other admitted account with an explicit --agy-account before
+  # any shed; read agents.gemini (a) and agy_accounts["agy:gemini:b"] /
+  # agy_accounts["agy:claude_gpt:b"] (b, per quota group) independently.
   gemini: agy
   # PERMANENT retirement, not a hot/deficit-only shed: the z.ai GLM
   # subscription backing the glm lane is retired (key gone; operator

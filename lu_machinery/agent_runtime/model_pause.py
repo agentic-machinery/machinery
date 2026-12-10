@@ -337,12 +337,26 @@ _AGY_CLAUDE_WINDOW_CAP = 100
 # present only while the fleet has two AGY accounts.
 AGY_B_GEMINI_LANE = "gemini:b"
 _AGY_B_POOL = "agy:gemini:b"
+# Account b's Claude/GPT windows: their own ``agy_accounts`` row (agy_accounts.AGY_CLAUDE_GPT_POOLS and
+# AGY_CLAUDE_GPT_LANES), read from b's /usage probe, never account a's windows.
+AGY_B_CLAUDE_WINDOW_LANE = "agy_claude:b"
+_AGY_B_CLAUDE_POOL = "agy:claude_gpt:b"
+_AGY_CLAUDE_LANES = frozenset({AGY_CLAUDE_WINDOW_LANE, AGY_B_CLAUDE_WINDOW_LANE})
 
 
-def _agy_b_record(view: Mapping[str, Any]) -> Mapping[str, Any]:
+def _agy_b_record(view: Mapping[str, Any], pool: str = _AGY_B_POOL) -> Mapping[str, Any]:
     accounts = view.get("agy_accounts")
-    row = accounts.get(_AGY_B_POOL) if isinstance(accounts, Mapping) else None
+    row = accounts.get(pool) if isinstance(accounts, Mapping) else None
     return row if isinstance(row, Mapping) else {}
+
+
+def _agy_claude_record(view: Mapping[str, Any], lane: str) -> Mapping[str, Any]:
+    """The record holding ``lane``'s Claude/GPT windows: account a's Gemini lane, or b's own Claude/GPT row."""
+    from lu_machinery.fleet import claude_account_lane
+
+    if lane == AGY_B_CLAUDE_WINDOW_LANE:
+        return _agy_b_record(view, _AGY_B_CLAUDE_POOL)
+    return claude_account_lane.other_lane_record(view, _AGY_CLAUDE_PROBE_LANE)
 
 
 def _fresh_probe_record(info: Mapping[str, Any] | None) -> Mapping[str, Any] | None:
@@ -407,16 +421,14 @@ def _window_used_pct(block: object) -> float | None:
 
 
 def _agy_claude_windows_used_pct(
-    view: Mapping[str, Any], keys: tuple[str, ...] = _AGY_CLAUDE_WINDOW_KEYS
+    view: Mapping[str, Any], keys: tuple[str, ...] = _AGY_CLAUDE_WINDOW_KEYS, lane: str = AGY_CLAUDE_WINDOW_LANE,
 ) -> float | None:
-    """The stricter fresh AGY Claude window of ``keys``, or None when the reading is unusable.
+    """The stricter fresh AGY Claude window of ``keys`` on ``lane``'s account, or None when the reading is unusable.
 
     Every window read must be a fresh number. Admission reads both the five-hour
     and the weekly window; the headroom stop then compares that used percent with its cap.
     """
-    from lu_machinery.fleet import claude_account_lane
-
-    info = claude_account_lane.other_lane_record(view, _AGY_CLAUDE_PROBE_LANE)
+    info = _agy_claude_record(view, lane)
     if _fresh_probe_record(info) is None:
         return None
     windows = info.get("claude_gpt_windows")
@@ -490,8 +502,8 @@ def _reading_window_passed(
     """True when a window that ``routing_budget_used_pct`` would read has reset before ``now``."""
     from lu_machinery.fleet import claude_account_lane
 
-    if lane == AGY_CLAUDE_WINDOW_LANE:
-        info = claude_account_lane.other_lane_record(view, _AGY_CLAUDE_PROBE_LANE)
+    if lane in _AGY_CLAUDE_LANES:
+        info = _agy_claude_record(view, lane)
         windows = info.get("claude_gpt_windows")
         if not isinstance(windows, Mapping):
             probe = info.get("codexbar")
@@ -624,8 +636,8 @@ def _used_pct_from_view(
         return None
     if lane == "claude" and account is not None:
         return claude_account_lane.account_weekly_used_pct(view, account=account)
-    if lane == AGY_CLAUDE_WINDOW_LANE:
-        return _agy_claude_windows_used_pct(view, agy_keys)
+    if lane in _AGY_CLAUDE_LANES:
+        return _agy_claude_windows_used_pct(view, agy_keys, lane)
     if lane in {"codex:a", "codex:b"}:
         accounts = view.get("codex_accounts")
         info = accounts.get(lane, {}) if isinstance(accounts, Mapping) else {}
@@ -687,7 +699,8 @@ def policy_for_seat(
     qualification and checks of unselected models omit headroom explicitly.
     ``plan_metered=False`` (a claude seat on an API-key account, which has no
     plan meter) omits the ``claude`` plan entries; its spend cap guards it.
-    An AGY seat on account ``b`` meets every ``gemini`` entry on its own meter (``gemini:b``).
+    An AGY seat on account ``b`` meets every ``gemini`` entry on its own meter (``gemini:b``) and stops
+    ``claude-*`` models on its own Claude windows (``agy_claude:b``).
     """
     from lu_machinery.agent_runtime.codex_accounts import resolve_codex_account_label
 
@@ -704,15 +717,17 @@ def policy_for_seat(
              or (codex_lane is not None
                  and ("codex:a" if entry.get("lane") == "codex" else entry.get("lane")) == codex_lane))
     ]
+    claude_lane = AGY_CLAUDE_WINDOW_LANE
     if seat == "agy" and agy_account is not None:
         from lu_machinery.agent_runtime.agy_accounts import resolve_agy_account_label
 
         if resolve_agy_account_label(agy_account) == "b":
             headroom = [{**entry, "lane": AGY_B_GEMINI_LANE} if entry.get("lane") == "gemini" else entry
                         for entry in headroom]
+            claude_lane = AGY_B_CLAUDE_WINDOW_LANE
     if check_headroom and seat == "agy":
         headroom.append({
-            "lane": AGY_CLAUDE_WINDOW_LANE,
+            "lane": claude_lane,
             "pattern": "claude-*",
             "max_weekly_used_pct": _AGY_CLAUDE_WINDOW_CAP,
         })

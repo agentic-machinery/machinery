@@ -239,6 +239,11 @@ def send(
             session_file (str | None) for the conversation protobuf,
             stderr (str).
     """
+    from lu_machinery.agent_runtime.agy_accounts import AgyAccountRefused, default_state_projected
+
+    if default_state_projected():
+        # Inside AGY account b's write projection the user's AGY login is b's; the bridge stays on account a.
+        raise AgyAccountRefused("agy_account_projected_state")
     bridge_id = bridge_id or f"bridge-{uuid.uuid4().hex[:8]}"
     framed_message = f"Bridge-ID: {bridge_id}\n\n{message}"
     requested_thread_id = None if _thread_arg_is_new(thread_id) else thread_id
@@ -376,13 +381,19 @@ def cli_main(argv: list[str] | None = None) -> int:
     else:
         parser.error("must provide a message via positional arg or --from-file")
 
-    result = send(
-        thread_id=args.thread,
-        message=message,
-        bridge_id=args.bridge_id,
-        cwd=args.cwd,
-        timeout_s=args.timeout,
-    )
+    from lu_machinery.agent_runtime.agy_accounts import AgyAccountRefused
+
+    try:
+        result = send(
+            thread_id=args.thread,
+            message=message,
+            bridge_id=args.bridge_id,
+            cwd=args.cwd,
+            timeout_s=args.timeout,
+        )
+    except AgyAccountRefused as exc:
+        print(f"send-agy-ui refused: {exc.code}", file=sys.stderr)
+        return 2
 
     if args.json:
         compact = {k: v for k, v in result.items() if k != "events"}

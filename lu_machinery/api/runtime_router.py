@@ -693,16 +693,16 @@ ROUTING_POOLS: tuple[tuple[str, str], ...] = (
     ("agy:claude_gpt", "AGY Claude/GPT"),
     ("grok+cursor", "Grok+Cursor"),
 )
-# AGY account b's own pool, listed only while the fleet has two AGY accounts (agy_accounts.py).
-_AGY_B_ROUTING_POOL = ("agy:gemini:b", "AGY b Gemini")
-_ROUTING_POOL_LABELS = dict((*ROUTING_POOLS, _AGY_B_ROUTING_POOL))
+# AGY account b's own pools, listed only while the fleet has two AGY accounts (agy_accounts.py).
+_AGY_B_ROUTING_POOLS = (("agy:gemini:b", "AGY b Gemini"), ("agy:claude_gpt:b", "AGY b Claude/GPT"))
+_ROUTING_POOL_LABELS = dict((*ROUTING_POOLS, *_AGY_B_ROUTING_POOLS))
 
 
 def routing_pools() -> tuple[tuple[str, str], ...]:
     if not agy_accounts_configured():
         return ROUTING_POOLS
     at = ROUTING_POOLS.index(("agy:claude_gpt", "AGY Claude/GPT")) + 1
-    return (*ROUTING_POOLS[:at], _AGY_B_ROUTING_POOL, *ROUTING_POOLS[at:])
+    return (*ROUTING_POOLS[:at], *_AGY_B_ROUTING_POOLS, *ROUTING_POOLS[at:])
 
 
 # Closed public vocabularies: a value outside them is published as None ("not recorded"), never verbatim.

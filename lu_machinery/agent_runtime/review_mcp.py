@@ -696,7 +696,15 @@ def _link_codex_auth(home_fd: int) -> None:
 
 
 def _real_agy_token() -> Path:
-    """The user's AGY OAuth token, honoring an ``AGY_APP_DATA_DIR`` export like ``_link_codex_auth``."""
+    """The user's AGY OAuth token, honoring an ``AGY_APP_DATA_DIR`` export like ``_link_codex_auth``.
+
+    Raises ``ValueError("agy_account_projected_state")`` inside another AGY account's write projection, or when
+    that cannot be ruled out: the path there holds that account's login, and reviews and bound attempts keep a.
+    """
+    from lu_machinery.agent_runtime.agy_accounts import default_state_projected
+
+    if default_state_projected():
+        raise ValueError("agy_account_projected_state")
     app_data = os.environ.get("AGY_APP_DATA_DIR") or Path.home() / ".gemini" / "antigravity-cli"
     return Path(app_data) / _AGY_TOKEN_NAME
 

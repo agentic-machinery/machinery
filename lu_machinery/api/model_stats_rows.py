@@ -140,7 +140,7 @@ _EFFORT_SUFFIX = re.compile(rf"-({VARIANT_SUFFIX.pattern})\Z")
 _RETIRED_SUBSCRIPTION_MODEL = re.compile(r"(?<![a-z0-9])(?:glm|kimi)(?:cc)?(?![a-z])", re.I)
 # Plan-metered pools only; an API-key account label names no allowance and is never stored.
 POOLS = frozenset({*(f"claude:{label}" for label in CLAUDE_SUBSCRIPTION_ACCOUNT_LABELS),
-                   "codex:a", "codex:b", "agy_claude", "gemini", "gemini:b", "cursor", "grok"})
+                   "codex:a", "codex:b", "agy_claude", "agy_claude:b", "gemini", "gemini:b", "cursor", "grok"})
 
 _log = logging.getLogger(__name__)
 

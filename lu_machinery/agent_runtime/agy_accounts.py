@@ -11,16 +11,18 @@ dispatcher makes a relative override absolute at its entry (:func:`pin_accounts_
 refuses one still relative, which each process would resolve from its own working directory.
 
 While that file does not exist the fleet has one AGY account and nothing reads or records a label:
-:func:`agy_accounts_configured` is the single switch every reader consults. Account b runs read-only
-Gemini dispatches only: the dispatcher's read-only AGY sandbox gives AGY a private home and copies b's
-login into it instead of a's. A native AGY write runs outside any boundary on the user's own home, so
-it cannot use b (a named next step on #2383). b's home lies inside ``HOME``, so every boundary that
-hides ``HOME`` hides b's login as it hides a's. Its own quota pool is :data:`AGY_ACCOUNT_POOLS`.
+:func:`agy_accounts_configured` is the single switch every reader consults. Account b runs read-only and
+workspace-write dispatches. The dispatcher's read-only AGY sandbox gives AGY a private home and copies b's
+login into it instead of a's. A native AGY write on b keeps the user's ``HOME`` and runs AGY in a mount
+namespace that shows b's AGY state directory in place of a's (``agy_sandbox.account_write_launcher``,
+:func:`open_agy_account_state`). b's home lies inside ``HOME``, so every boundary that hides ``HOME`` hides
+b's login as it hides a's. Its quota pools are :func:`agy_pool`: Gemini and Claude/GPT, one pair per account.
 """
 
 from __future__ import annotations
 
 import os
+import re
 import stat
 from collections.abc import Mapping, MutableMapping
 from pathlib import Path
@@ -38,6 +40,10 @@ AGY_ACCOUNT_LABELS = (DEFAULT_AGY_ACCOUNT, *AGY_BOUND_ACCOUNTS)
 # single-account names; account b's own pool exists only while its binding file does.
 AGY_ACCOUNT_POOLS = {"a": "agy:gemini", "b": "agy:gemini:b"}
 AGY_ACCOUNT_USAGE_KEYS = {"a": "gemini", "b": "gemini:b"}
+# Each account's Claude/GPT quota group, read from the same /usage probe as its Gemini group.
+AGY_CLAUDE_GPT_POOLS = {"a": "agy:claude_gpt", "b": "agy:claude_gpt:b"}
+# Their plan-headroom lanes (model_pause): a's keeps its historical name.
+AGY_CLAUDE_GPT_LANES = {"a": "agy_claude", "b": "agy_claude:b"}
 ACCOUNTS_FILE_ENV = "LU_AGY_ACCOUNTS_FILE"
 ACCOUNTS_FILE_NAME = "agy_accounts.json"
 # The login AGY keeps below a home, as path components (no component may be a symbolic link).
@@ -163,17 +169,64 @@ def agy_account_home(label: object, environ: Mapping[str, str] | None = None) ->
     return directory
 
 
-def _login_descriptor(home: Path) -> int:
-    """An open descriptor of ``home``'s login file, reached without following any link."""
+def is_claude_gpt_model(model: object) -> bool:
+    """Whether AGY runs ``model`` on an account's Claude/GPT quota group rather than its Gemini group."""
+    return isinstance(model, str) and model.startswith(("claude-", "gpt-"))
+
+
+def agy_pool(label: object, model: object) -> str:
+    """The routing pool an AGY run of ``model`` on ``label`` draws."""
+    label = resolve_agy_account_label(label)
+    return (AGY_CLAUDE_GPT_POOLS if is_claude_gpt_model(model) else AGY_ACCOUNT_POOLS)[label]
+
+
+_MOUNT_ESCAPE = re.compile(rb"\\([0-7]{3})")
+
+
+def default_state_projected(environ: Mapping[str, str] | None = None) -> bool:
+    """Whether this process may see another account's AGY state at the user's own (account a's) AGY path.
+
+    A native write on a bound account runs AGY, and everything AGY starts, in a mount namespace with that
+    account's state mounted at ``$HOME/.gemini/antigravity-cli`` (``agy_sandbox.account_write_launcher``). Inside
+    it, a's login cannot be read: the path holds the other account's. True when this process's mount table has a
+    mount there, or cannot be read (a's login is then unverifiable). Every reader of a's login refuses on True.
+    """
+    target = os.fsencode(os.path.realpath(default_agy_home(environ).joinpath(*LOGIN_PARTS[:-1])))
+    try:
+        with open("/proc/self/mountinfo", "rb") as handle:
+            table = handle.read()
+    except OSError:
+        return True
+    for line in table.splitlines():
+        fields = line.split(b" ")
+        # Field 5 is the mount point, with space, tab, newline and backslash written as octal escapes.
+        if len(fields) > 4 and _MOUNT_ESCAPE.sub(lambda match: bytes([int(match.group(1), 8)]), fields[4]) == target:
+            return True
+    return False
+
+
+def _state_descriptor(home: Path) -> int:
+    """An ``O_PATH`` descriptor of ``home``'s AGY state directory, reached without following any link."""
     directory = os.open(home, os.O_PATH | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
     try:
         for part in LOGIN_PARTS[:-1]:
             child = os.open(part, os.O_PATH | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=directory)
             os.close(directory)
             directory = child
+    except BaseException:
+        os.close(directory)
+        raise
+    return directory
+
+
+def _login_descriptor(home: Path, state: int | None = None) -> int:
+    """An open descriptor of ``home``'s login file (below ``state`` when given), reached without following any link."""
+    directory = _state_descriptor(home) if state is None else state
+    try:
         login = os.open(LOGIN_PARTS[-1], os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC, dir_fd=directory)
     finally:
-        os.close(directory)
+        if state is None:
+            os.close(directory)
     info = os.fstat(login)
     if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or stat.S_IMODE(info.st_mode) & 0o077
             or info.st_size > _MAX_LOGIN_BYTES):
@@ -197,6 +250,39 @@ def open_agy_account_login(label: object, environ: Mapping[str, str] | None = No
         raise AgyAccountRefused("agy_account_not_logged_in") from None
     except OSError:
         raise AgyAccountRefused("agy_account_login_not_private") from None
+
+
+def open_agy_account_state(label: object, environ: Mapping[str, str] | None = None) -> int:
+    """An ``O_PATH`` descriptor of a bound label's AGY state directory (``<home>/.gemini/antigravity-cli``).
+
+    The directory is reached without following a link, belongs to this user and holds a private login, checked as
+    :func:`open_agy_account_login` checks it; the login's content is not read. The native write projection binds
+    this descriptor (``bwrap --bind-fd``), so the directory it checked is the directory AGY sees.
+    """
+    label = resolve_agy_account_label(label)
+    if label == DEFAULT_AGY_ACCOUNT:
+        raise AgyAccountRefused("agy_account_unbound")
+    home = agy_account_home(label, environ)
+    try:
+        state = _state_descriptor(home)
+    except FileNotFoundError:
+        raise AgyAccountRefused("agy_account_not_logged_in") from None
+    except OSError:
+        raise AgyAccountRefused("agy_account_login_not_private") from None
+    try:
+        info = os.fstat(state)
+        if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid():
+            raise AgyAccountRefused("agy_account_login_not_private")
+        try:
+            os.close(_login_descriptor(home, state))
+        except FileNotFoundError:
+            raise AgyAccountRefused("agy_account_not_logged_in") from None
+        except OSError:
+            raise AgyAccountRefused("agy_account_login_not_private") from None
+    except BaseException:
+        os.close(state)
+        raise
+    return state
 
 
 def require_agy_account_login(label: object, environ: Mapping[str, str] | None = None) -> None:

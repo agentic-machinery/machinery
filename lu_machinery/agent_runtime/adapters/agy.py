@@ -1044,6 +1044,12 @@ class AgyAdapter:
         """
         if mode not in self.supported_modes:
             raise ValueError(f"AgyAdapter: unsupported mode {mode!r}")
+        from lu_machinery.agent_runtime.agy_accounts import AgyAccountRefused, default_state_projected
+
+        if default_state_projected():
+            # Inside AGY account b's write projection the user's AGY login is b's: every session built here (a
+            # review, a model check, any runner session) is an account a run, so none starts there.
+            raise AgyAccountRefused("agy_account_projected_state")
 
         # Unknown explicit models raise here, before `agy --version`. Dispatch
         # probes this method to refuse before spawn, and that probe must not
