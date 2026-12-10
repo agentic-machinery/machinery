@@ -6,6 +6,8 @@ import hashlib
 import json
 import os
 from dataclasses import replace
+from datetime import UTC, datetime
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock
 
@@ -694,3 +696,196 @@ def test_opencode_workspace_sources_config_and_writer_denies(
         assert "OPENCODE_CONFIG_CONTENT" not in inv_missing.env
     else:
         assert "mcp" not in json.loads(inv_missing.env["OPENCODE_CONFIG_CONTENT"])
+
+
+# --- Gemini API endpoints: Neon on one Google AI plan account's paid key and its monthly credits ----------------
+
+GEMINI_ROUTE = "google/gemini-4-neon"
+GEMINI_FLAGS = ("--agent", "opencode", "--model", "gemini-4-neon-high", "--research-role", "implementation")
+
+
+@pytest.fixture
+def gemini_bound(tmp_path, monkeypatch):
+    """Both accounts bound to their own synthetic keys, each with a fresh fixture credit grant."""
+    secrets = tmp_path / "secrets"
+    secrets.mkdir(mode=0o700)
+    keys = {}
+    accounts = {}
+    for account in ("a", "b"):
+        key_file = secrets / f"fixture-{account}.key"
+        keys[account] = f"fixture-gemini-credential-{account}-0123456789"
+        key_file.write_text(keys[account] + "\n", encoding="ascii")
+        key_file.chmod(0o600)
+        accounts[account] = {"key_file": str(key_file), "budget_usd": 100,
+                             "granted_on": datetime.now(UTC).date().isoformat()}
+    binding = tmp_path / "gemini_api_accounts.json"
+    binding.write_text(json.dumps({"schema_version": 1, "accounts": accounts}), encoding="utf-8")
+    binding.chmod(0o600)
+    monkeypatch.setenv("LU_GEMINI_API_ACCOUNTS_FILE", str(binding))
+    monkeypatch.setenv("LU_TASKS_DIR", str(tmp_path / "tasks"))
+    (tmp_path / "tasks").mkdir(exist_ok=True)
+    monkeypatch.setattr(opencode, "_project_config", lambda *a: [])
+    return SimpleNamespace(keys=keys, binding=binding, accounts=accounts, tasks=tmp_path / "tasks")
+
+
+def _gemini_spec(spec, account="a", **changes):
+    return replace(spec, provider=f"gemini-{account}", model="gemini-4-neon-high", effort=None,
+                   options={"research_role": "implementation"}, **changes)
+
+
+@pytest.mark.parametrize("account", ["a", "b"])
+def test_gemini_build_pins_neon_on_google_with_only_its_own_account_key(spec, gemini_bound, account):
+    """Defect classes: a run reaching another provider or model on the paid key, the two accounts' keys pooled
+    or crossed, or another credential (DeepSeek, an ambient Google key) handed to the Gemini run."""
+    ambient = {"PATH": "/fixture/bin", "DEEPSEEK_API_KEY": "fixture-deepseek", "GEMINI_API_KEY": "fixture-ambient",
+               "GOOGLE_API_KEY": "fixture-ambient", "GOOGLE_GENERATIVE_AI_API_KEY": "fixture-ambient"}
+    invocation = runtime_context.build(_gemini_spec(spec, account), ambient)
+    argv = invocation.argv
+    assert argv[argv.index("--model") + 1] == GEMINI_ROUTE
+    assert argv[argv.index("--variant") + 1] == "high"
+    config = json.loads(invocation.env["OPENCODE_CONFIG_CONTENT"])
+    assert config["enabled_providers"] == ["google"]
+    assert config["model"] == config["small_model"] == GEMINI_ROUTE
+    assert {agent["model"] for agent in config["agent"].values()} == {GEMINI_ROUTE}
+    assert config["provider"] == {"google": {"whitelist": ["gemini-4-neon"]}}
+    env = invocation.env
+    assert env["GOOGLE_GENERATIVE_AI_API_KEY"] == gemini_bound.keys[account]
+    other = gemini_bound.keys["b" if account == "a" else "a"]
+    assert other not in json.dumps(env) and other not in json.dumps(argv)
+    assert not {"DEEPSEEK_API_KEY", "GEMINI_API_KEY", "GOOGLE_API_KEY"} & set(env)
+    assert env["PATH"] == "/fixture/bin"
+    assert gemini_bound.keys[account] not in json.dumps(argv)  # never on a command line
+
+
+@pytest.mark.parametrize(("effort", "variant"), [("low", "low"), ("medium", "medium"), ("high", "high")])
+def test_gemini_build_maps_effort_to_the_same_named_thinking_variant(spec, gemini_bound, effort, variant):
+    invocation = opencode.build(replace(_gemini_spec(spec), effort=effort), {})
+    assert invocation.argv[invocation.argv.index("--variant") + 1] == variant
+
+
+@pytest.mark.parametrize("effort", ["xhigh", "max", "minimal", "HIGH"])
+def test_gemini_refuses_an_effort_the_google_provider_cannot_honor(spec, gemini_bound, effort):
+    """Defect class: an effort the Google SDK has no thinking level for silently runs at another level."""
+    with pytest.raises(ValueError, match="opencode_effort_refused: gemini-a does not offer effort"):
+        opencode.build(replace(_gemini_spec(spec), effort=effort), {})
+    assert opencode.endpoint_refusal("gemini-a", effort=effort).startswith("opencode_effort_refused:")
+
+
+@pytest.mark.parametrize("options", [
+    {"review_profile": "infra"}, {"risk": "critical"}, {"require_review_verdict": "True"},
+    {"research_role": "review"}, {"research_role": "advisory"}, {"advisory_role": "bounded_advisory_envelope"},
+    {"research_role": "orchestration"},
+])
+def test_gemini_route_refuses_review_advice_and_driving(spec, gemini_bound, options):
+    """Defect class: the credit route becomes a review-of-record, advisory or driver seat (author work only)."""
+    with pytest.raises(ValueError, match="gemini_api_role_refused"):
+        opencode.build(replace(_gemini_spec(spec), options=options), {})
+
+
+def test_gemini_route_admits_author_work_with_unused_repeatable_selectors(spec, gemini_bound):
+    """Defect class: the stored "[]" of an unused repeatable selector types an author run as a review."""
+    options = {"research_role": "implementation", "subject_seat": "[]", "subject_family": "[]"}
+    assert opencode.build(replace(_gemini_spec(spec), options=options, mode="workspace-write"), {}).argv
+
+
+@pytest.mark.parametrize("model", ["deepseek-v4.1-flash", "gemini-4-hydrogen-medium", "claude-opus-5-5"])
+def test_gemini_route_refuses_any_model_but_neon(spec, gemini_bound, model):
+    """Defect class: the task record names one model while the paid key serves another."""
+    with pytest.raises(ValueError, match="gemini_api_model_refused"):
+        opencode.build(replace(_gemini_spec(spec), model=model), {})
+
+
+def test_gemini_refuses_a_prompt_carrying_the_key(spec, gemini_bound):
+    """Defect class: the credential is sent to the provider inside the prompt."""
+    spec.prompt_file.write_text(f"echo {gemini_bound.keys['a']}\n", encoding="utf-8")
+    with pytest.raises(ValueError, match="gemini_api_prompt_refused") as caught:
+        opencode.build(_gemini_spec(spec), {})
+    assert gemini_bound.keys["a"] not in str(caught.value)
+
+
+def _bind(gemini_bound, **changes):
+    accounts = {**gemini_bound.accounts, "a": {**gemini_bound.accounts["a"], **changes}}
+    gemini_bound.binding.write_text(json.dumps({"schema_version": 1, "accounts": accounts}), encoding="utf-8")
+
+
+@pytest.mark.parametrize("case", ["absent", "unbound", "key_mode", "key_missing", "key_empty", "bad_budget",
+                                  "bad_date", "extra_field"])
+def test_gemini_endpoint_without_a_usable_binding_refuses_without_naming_it(gemini_bound, case, monkeypatch):
+    """Defect classes: a missing or loose key file still dispatches, another credential substitutes, or a
+    refusal leaks the key path or value."""
+    key_file = Path(gemini_bound.accounts["a"]["key_file"])
+    if case == "absent":
+        gemini_bound.binding.unlink()
+    elif case == "unbound":
+        gemini_bound.binding.write_text(json.dumps({"schema_version": 1, "accounts": {
+            "b": gemini_bound.accounts["b"]}}), encoding="utf-8")
+    elif case == "key_mode":
+        key_file.chmod(0o644)
+    elif case == "key_missing":
+        key_file.unlink()
+    elif case == "key_empty":
+        key_file.write_text("\n", encoding="ascii")
+    elif case == "bad_budget":
+        _bind(gemini_bound, budget_usd=0)
+    elif case == "bad_date":
+        _bind(gemini_bound, granted_on="tomorrow")
+    else:
+        _bind(gemini_bound, account_email="fixture")
+    refusal = opencode.endpoint_refusal("gemini-a")
+    assert refusal is not None and refusal.startswith("opencode_endpoint_no_access: gemini-a: gemini_api_refused:")
+    assert str(key_file) not in refusal and gemini_bound.keys["a"] not in refusal
+    if case != "absent":  # the other account is unaffected by account a's entry, and never substituted
+        assert opencode.endpoint_refusal("gemini-b") is None
+
+
+def _gemini_run(tasks, name, started, provider="gemini-a", **overrides):
+    record = {
+        "schema_version": 2, "task_id": name, "run_nonce": f"fixture-{name}", "agent": "opencode",
+        "provider": provider, "model": "gemini-4-neon-high", "status": "done", "started_at": started.isoformat(),
+        "usage": {"input": 1_000_000, "output": 100_000, "reasoning": 100_000, "cache": {"read": 1_000_000,
+                                                                                         "write": 0}},
+        **overrides,
+    }
+    (tasks / f"{name}.json").write_text(json.dumps(record), encoding="utf-8")
+
+
+def test_gemini_endpoint_refuses_unknown_or_spent_credit(gemini_bound):
+    """Defect classes: an unknown estimate read as full credit, or a run admitted after the credit is spent, when
+    the same key then bills the paid balance."""
+    assert opencode.endpoint_refusal("gemini-a") is None
+    now = datetime.now(UTC)
+    _gemini_run(gemini_bound.tasks, "unpriced", now, status="running", usage=None)
+    assert opencode.endpoint_refusal("gemini-a") == (
+        "opencode_endpoint_balance_unknown: gemini-a estimated credit could not be read")
+    assert opencode.endpoint_refusal("gemini-b") is None  # account b's estimate ignores account a's runs
+    (gemini_bound.tasks / "unpriced.json").unlink()
+    for index in range(16):  # 16 x $6.15 = $98.40 spent of $100
+        _gemini_run(gemini_bound.tasks, f"spent-{index}", now)
+    assert opencode.endpoint_refusal("gemini-a") == (
+        "opencode_endpoint_below_floor: gemini-a estimated credit $1.60 is below the $5.00 floor")
+
+
+def test_gemini_dispatch_records_the_endpoint_never_the_key(gemini_bound, dispatch, capsys):
+    """Defect class: the key or its file location reaches the task record or dispatch output."""
+    record = dispatch(*GEMINI_FLAGS, "--provider", "gemini-b", task_id="gem")
+    assert (record["agent"], record["provider"], record["model"]) == ("opencode", "gemini-b", "gemini-4-neon-high")
+    text = json.dumps(record) + capsys.readouterr().err
+    for secret in (*gemini_bound.keys.values(), gemini_bound.accounts["b"]["key_file"]):
+        assert secret not in text
+
+
+def test_opencode_usage_sums_every_step():
+    """Defect class: a multi-step run records only its last step's tokens, so the credit meter under-counts."""
+    steps = [
+        {"type": "step_finish", "part": {"reason": "tool-calls", "tokens": {
+            "input": 10, "output": 2, "reasoning": 5, "cache": {"read": 100, "write": 0}}}},
+        OC_TEXT_EVENT,
+        {"type": "step_finish", "part": {"reason": "stop", "tokens": {
+            "input": 7, "output": 3, "reasoning": 1, "cache": {"read": 50, "write": 4}}}},
+    ]
+    result = opencode.parse("\n".join(json.dumps(step) for step in steps), "", 0, None)
+    assert result.usage == {"input": 17, "output": 5, "reasoning": 6, "cache": {"read": 150, "write": 4}}
+    assert (result.text, result.error) == ("ready", None)
+
+
+OC_TEXT_EVENT = {"type": "text", "part": {"text": "ready"}}

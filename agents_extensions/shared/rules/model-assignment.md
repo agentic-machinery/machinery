@@ -530,6 +530,16 @@ and Ukrainian review on AGY to Neon High with Sources (NEON-SOLTIER-1120). Nativ
 dispatch. Keep architecture, credential-sensitive Git work, and bulk mechanical work on qualified
 Codex, Claude or AGY routes.
 
+**Gemini via AGY, plus the owner-approved Gemini API-key route for Neon on the Google AI plan
+credits (owner order 2026-12-10).** `--agent opencode --provider gemini-a|gemini-b --model
+gemini-4-neon-high` runs Neon through OpenCode's `google` provider. It uses one Google AI plan
+account's paid key and that account's monthly Gemini API credits. Each account is its own pool and is
+never pooled. Choose it when AGY Neon quota is low or by choice, after Anthropic and then OpenAI API
+credits. It takes author work only, never a review of record, advice or driving, until the CTO says
+so. Admission refuses an account whose routing-budget `gemini_api_credit` estimate is unknown or
+below USD 5. Runbook: `docs/runbooks/gemini-api-credits.md`. No other direct Gemini key, Gemini CLI
+or Code Assist route exists.
+
 **Read-only dispatch cwd:** `dispatch.py dispatch --mode read-only` uses a dispatch
 worktree. `--cwd` selects an existing valid dispatch checkout, never the primary
 checkout. Read-only mode does not grant protected review isolation.

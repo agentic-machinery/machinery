@@ -90,6 +90,10 @@ opencode:
     deepseek: deepseek/deepseek-flash
     openrouter: openrouter/deepseek/deepseek-v4.1-flash
     subq: subq/subq-savant-1.4
+    # Gemini 4 Neon on one Google AI plan account's paid Gemini API key and its monthly
+    # Gemini API credits (owner order 2026-12-10); one endpoint per account, never pooled.
+    gemini-a: google/gemini-4-neon
+    gemini-b: google/gemini-4-neon
   openrouter_providers:
     - fireworks/us
     - baseten/us

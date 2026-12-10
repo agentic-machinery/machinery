@@ -61,7 +61,11 @@ from lu_machinery.common.repo_root import machinery_path, product_root, state_ro
 from lu_machinery.common.task_store_paths import read_cached_task_record
 from lu_machinery.dispatcher import pool_pace as dispatch_pace
 from lu_machinery.fleet import capacity_pick, credit_lane
-from lu_machinery.fleet.prepaid_status import CODEX_API_ESTIMATE_SOURCE, codex_api_credit_estimate
+from lu_machinery.fleet.prepaid_status import (
+    CODEX_API_ESTIMATE_SOURCE,
+    codex_api_credit_estimate,
+    gemini_api_credit_estimates,
+)
 from lu_machinery.fleet.reset_reserve import (
     RESET_CREDIT_REASONS,
     RESET_CREDIT_SOURCES,
@@ -1338,6 +1342,8 @@ def _compute_dispatch_routing_budget(
     unattributed_in_flight = None if pool_flight is None else pool_flight.get(_UNATTRIBUTED_POOL, 0)
     api_accounts = _build_api_accounts_payload(fresh=fresh_codexbar, health_records=health_records)
     codex_api_credit = codex_api_credit_estimate(resolved_tasks_dir, now=current_time)
+    # One row per Google AI plan account: the Neon Gemini API endpoints' credit (opencode --provider gemini-a|b).
+    gemini_api_credit = gemini_api_credit_estimates(resolved_tasks_dir, now=current_time)
     agents: dict[str, Any] = {}
     # Empty config case: unknown statuses, suppressed rec (no confident pick from absent data)
     if not budgets:
@@ -1444,6 +1450,7 @@ def _compute_dispatch_routing_budget(
             "unattributed_in_flight": unattributed_in_flight,
             "api_accounts": api_accounts,
             "codex_api_credit": codex_api_credit,
+            "gemini_api_credit": gemini_api_credit,
             "in_flight": in_flight_by_agent,
             "recommendation": rec,
             "diagnostics": {
@@ -2182,6 +2189,7 @@ def _compute_dispatch_routing_budget(
         "unattributed_in_flight": unattributed_in_flight,
         "api_accounts": api_accounts,
         "codex_api_credit": codex_api_credit,
+        "gemini_api_credit": gemini_api_credit,
         "in_flight": in_flight_by_agent,
         "recommendation": rec,
         "diagnostics": {
@@ -2777,6 +2785,12 @@ def _aged_routing_budget(
     codex_api = panel_values.mapping(served.get("codex_api_credit"))
     if codex_api.get("age_s") is not None:
         served["codex_api_credit"] = {**codex_api, "age_s": age_s}
+    gemini_api = panel_values.mapping(served.get("gemini_api_credit"))
+    if gemini_api:
+        served["gemini_api_credit"] = {
+            account: {**row, "age_s": age_s} if isinstance(row, dict) and row.get("age_s") is not None else row
+            for account, row in gemini_api.items()
+        }
     diagnostics = payload.get("diagnostics")
     threshold = ROUTING_BUDGET_MAX_AGE_S
     reported_age = age_s
@@ -3200,7 +3214,8 @@ _ROUTING_TIMES = frozenset({
     "target_at", "price_table_date", "window_started_at", "plan_window_resets_at",
 })
 _ROUTING_CONTAINERS = frozenset({
-    "agents", "api_accounts", "codex_accounts", "agy_accounts", "codex_api_credit", "in_flight", "diagnostics",
+    "agents", "api_accounts", "codex_accounts", "agy_accounts", "codex_api_credit", "gemini_api_credit", "in_flight",
+    "diagnostics",
     "recommendation", "interactive", "agentic_pool", "health", "runtime", "codexbar", "windows", "provider_windows",
     "primary", "secondary", "tertiary", "weekly", "five_hour", "session5h", "auto", "api", "grok_bot", "total", "session",
     "claude_accounts", "a", "b", "claude:a", "claude:b", "codex:a", "codex:b", "fleet_burn", "counts", "5m", "1h", "24h", "7d",
