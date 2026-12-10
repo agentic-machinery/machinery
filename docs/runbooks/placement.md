@@ -47,13 +47,16 @@ commands on the peer go to main instead of the peer's own store:
 - `deliveries ack`, of a delivery addressed to the task, without `--acknowledgment-artifact-id`.
 
 The worker's pre-push owned-path check reads the task's owned paths and grants from main through
-the same relay (`LU_PLACED_WORKTREE` binds it to the worker's checkout on the peer).
+the same relay (`LU_PLACED_WORKTREE` binds it to the worker's checkout on the peer). Its review
+tooling (`resolve-reviewer`, the verdict recorder) resolves commit authors the same way: its own
+task, and the tasks the `X-Agent` trailers name on the commits its branch held at dispatch. Main
+serves no other task record.
 
 `--root` keeps a command on the store it names. A publish body is at most 64 KiB and must arrive
 within 60 seconds. Main then takes the task's state lock, the lock settlement takes, and accepts
 the request only for a task that is live (`spawning` or `running`), not yet settling, and placed
 on that peer. The request runs while the lock is held, so nothing relayed lands after settlement
-begins. The task id is the sender of a publish and the recipient and worker id of a receive or
+begins; its reply is sent after the lock is released. The task id is the sender of a publish and the recipient and worker id of a receive or
 ack. A refusal prints `{"error": <code>, "content_included": false}` and exits 3:
 `relay_task_not_placed_here`, `relay_task_unreadable`, `relay_request_invalid`,
 `relay_recipient_refused`, `relay_delivery_not_owned`, `relay_body_too_large`,

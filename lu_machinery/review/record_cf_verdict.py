@@ -1105,22 +1105,31 @@ def _attribute_trailer(commit_sha: str | None, trailer: str, *, repository: str,
     )
 
 
-def _placed_author_task(task_id: str) -> dict | None:
-    """A write worker placed on a peer: its own task record, which lives in main's store, through the relay.
+_PLACED_SCOPES: dict[tuple[str, str], dict] = {}
 
-    Only the worker's own task (``LEARN_UKRAINIAN_DISPATCH_TASK_ID``) with ``LU_PLACED_WORKTREE`` set resolves
-    this way; any other missing record stays unresolved.
+
+def _placed_author_task(task_id: str) -> dict | None:
+    """For a write worker placed on a peer, ``task_id``'s record from main's store, through the relay.
+
+    Main serves the worker's own record (``LEARN_UKRAINIAN_DISPATCH_TASK_ID``, with ``LU_PLACED_WORKTREE`` set)
+    and the records of the tasks named on the commits its branch held at dispatch (``prior_authors``). Any other
+    missing record stays unresolved.
     """
     from lu_machinery.dispatcher.ownership import PLACED_WORKTREE_ENV, TASK_ID_ENV
 
-    if not os.environ.get(PLACED_WORKTREE_ENV) or os.environ.get(TASK_ID_ENV) != task_id:
+    own = os.environ.get(TASK_ID_ENV, "")
+    if not os.environ.get(PLACED_WORKTREE_ENV) or not own:
         return None
     from lu_machinery.fleet_comms import peer_relay
 
-    try:
-        return peer_relay.task_scope(os.environ.get(peer_relay.RELAY_ENV, ""), task_id)
-    except ValueError as exc:
-        raise RecordError("author task provenance unavailable") from exc
+    key = (os.environ.get(peer_relay.RELAY_ENV, ""), own)
+    if key not in _PLACED_SCOPES:  # one relay call per process, not one per commit
+        try:
+            _PLACED_SCOPES[key] = peer_relay.task_scope(*key)
+        except ValueError as exc:
+            raise RecordError("author task provenance unavailable") from exc
+    scope = _PLACED_SCOPES[key]
+    return scope if task_id == own else scope["prior_authors"].get(task_id)
 
 
 def _attribute_commit_authors(

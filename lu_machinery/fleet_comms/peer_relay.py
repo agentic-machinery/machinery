@@ -14,13 +14,14 @@ That text is one bounded JSON request with a ``verb`` and a ``task``:
 - ``receive``: nothing more;
 - ``ack``: ``delivery_id`` and ``fence_token``, for a delivery addressed to the task;
 - ``scope``: nothing more; the reply is the task's owned paths, grants, pinned worktree commits and author
-  provenance (repository, agent, model), which the peer's pre-push owned-path check
-  (``ownership._load_record``) and its review tooling's commit attribution read.
+  provenance (repository, agent, model), and the provenance of the tasks named on the commits its branch held at
+  dispatch, which the peer's pre-push owned-path check (``ownership._load_record``) and its review tooling's
+  commit attribution read.
 
 A publish body is read first, within a deadline. Then, under the task's state lock (the lock settlement takes
 before it closes the run), the task must be live (spawning or running, not settling) in main's task store and
 placed on ``--server``, and the request runs while the lock is held: no relayed operation lands after settlement
-begins. Every identity the verb carries is that task id: the sender of a publish, and the recipient and worker id
+begins. Its reply is sent after the lock is released. Every identity the verb carries is that task id: the sender of a publish, and the recipient and worker id
 of a receive or ack. ``publish``, ``receive`` and ``ack`` run the ordinary Fleet Comms command in this process, so
 the peer sees that command's output and exit status unchanged. A refusal prints
 ``{"error": <code>, "content_included": false}`` and exits 3.
@@ -42,6 +43,7 @@ import subprocess
 import sys
 import time
 from collections.abc import Mapping, Sequence
+from contextlib import redirect_stderr, redirect_stdout
 from typing import Any, BinaryIO
 
 from lu_machinery.common import json_depth
@@ -68,11 +70,15 @@ _FIELDS = {
     "ack": frozenset({"verb", "task", "delivery_id", "fence_token"}),
     "scope": frozenset({"verb", "task"}),
 }
-# What the owned-path check (``ownership._task_record``, ``ownership._pushed_paths``) and commit attribution
-# (``record_cf_verdict._attribute_trailer``) read from the task's record.
-SCOPE_FIELDS = ("task_id", "run_nonce", "mode", "owned_paths", "owned_path_grants", "worktree_base_sha",
-                "worktree_start_sha", "worktree_base_ref", "worktree_remote_url", "repository", "agent", "model",
-                "resolved_model", "resolved_model_known")
+# What commit attribution (``record_cf_verdict._attribute_trailer``) reads from an author task's record.
+PROVENANCE_FIELDS = ("task_id", "repository", "agent", "model", "resolved_model", "resolved_model_known")
+# What the owned-path check (``ownership._task_record``, ``ownership._pushed_paths``) reads from the task's record,
+# its provenance, and ``prior_authors``: the provenance of every task an X-Agent trailer names on the commits the
+# task's branch already held at dispatch (its ``worktree_base_sha..worktree_start_sha`` range).
+SCOPE_FIELDS = (*PROVENANCE_FIELDS, "run_nonce", "mode", "owned_paths", "owned_path_grants", "worktree_base_sha",
+                "worktree_start_sha", "worktree_base_ref", "worktree_remote_url", "prior_authors")
+_GRANT_FIELDS = ("grant_id", "task_id", "run_nonce", "owned_paths")  # what ``ownership.effective_scope`` reads
+MAX_PRIOR_AUTHORS = 64
 
 
 class Refused(Exception):
@@ -174,6 +180,50 @@ def _command(request: Mapping[str, Any]) -> list[str]:
     return argv
 
 
+def _prior_authors(record: Mapping[str, Any]) -> dict[str, dict[str, Any]]:
+    """Main's provenance for the tasks the X-Agent trailers name on ``base..start`` of the task's own worktree.
+
+    Only those task ids, and only records of the task's own repository, are served: no other record is reachable
+    through the relay. Anything unreadable yields no entry, so attribution of that commit stays unresolved.
+    """
+    from pathlib import Path
+
+    from lu_machinery.dispatcher import git, store
+
+    base, start, tree = (record.get(name) for name in ("worktree_base_sha", "worktree_start_sha", "worktree_path"))
+    if not (isinstance(base, str) and isinstance(start, str) and isinstance(tree, str) and base and tree) or (
+            base == start):
+        return {}
+    try:
+        log = git._verification_git(Path(tree), "log", "--format=%(trailers:key=X-Agent,valueonly,separator=%x1f)%x1e",
+                                    f"{base}..{start}", strip=False)
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return {}
+    names = {value.strip().partition("/")[2] for entry in log.split("\x1e") for value in entry.split("\x1f")}
+    authors: dict[str, dict[str, Any]] = {}
+    for name in sorted(names - {"", record.get("task_id")})[:MAX_PRIOR_AUTHORS]:
+        if not _TASK.fullmatch(name) or ".." in name:
+            continue
+        try:
+            author = store.read(name, missing_ok=True)
+        except (OSError, ValueError):
+            continue
+        if isinstance(author, dict) and author.get("task_id") == name and author.get("repository") == record.get(
+                "repository"):
+            authors[name] = {field: author.get(field) for field in PROVENANCE_FIELDS}
+    return authors
+
+
+def _scope(record: Mapping[str, Any]) -> dict[str, Any]:
+    """The ``scope`` reply: the fields the peer's hook and attribution read, grants cut to what the hook uses."""
+    scope = {name: record.get(name) for name in SCOPE_FIELDS}
+    grants = record.get("owned_path_grants", [])  # a fresh task has none until a coordinator grants a path
+    scope["owned_path_grants"] = ([{field: grant.get(field) for field in _GRANT_FIELDS} if isinstance(grant, dict)
+                                   else grant for grant in grants] if isinstance(grants, list) else grants)
+    scope["prior_authors"] = _prior_authors(record)
+    return scope
+
+
 def _read_body(stdin: BinaryIO, timeout: float = BODY_READ_TIMEOUT_S) -> str:
     """At most ``BODY_MAX_BYTES`` of UTF-8 from ``stdin``, which must reach end of file within ``timeout``."""
     try:
@@ -217,21 +267,28 @@ def serve(server: str, raw: str | None, stdin: BinaryIO) -> int:
     except Refused as exc:
         return _refusal(exc.code)
     os.environ.pop(RELAY_ENV, None)  # this process is the authority's side: it never forwards again
-    with store.task_state_lock(store.record_path(request["task"])):
+    # The reply is collected under the lock and sent after it is released: a peer that stops reading must not
+    # hold the lock settlement waits on.
+    out, err = io.StringIO(), io.StringIO()
+    with store.task_state_lock(store.record_path(request["task"])), redirect_stdout(out), redirect_stderr(err):
         try:
             record = _placed_record(request["task"], server)
             _authorize(request, record)
         except Refused as exc:
-            return _refusal(exc.code)
-        if request["verb"] == "scope":
-            scope = {name: record.get(name) for name in SCOPE_FIELDS}
-            sys.stdout.write(json.dumps({"scope": scope, "content_included": False}) + "\n")
-            return 0
-        sys.stdin = io.StringIO(body)
-        try:
-            return cli.main(_command(request))
-        except SystemExit as exc:  # an argument the CLI's own parser refused
-            return exc.code if isinstance(exc.code, int) else EXIT_REFUSED
+            code = _refusal(exc.code)
+        else:
+            if request["verb"] == "scope":
+                sys.stdout.write(json.dumps({"scope": _scope(record), "content_included": False}) + "\n")
+                code = 0
+            else:
+                sys.stdin = io.StringIO(body)
+                try:
+                    code = cli.main(_command(request))
+                except SystemExit as exc:  # an argument the CLI's own parser refused
+                    code = exc.code if isinstance(exc.code, int) else EXIT_REFUSED
+    sys.stdout.write(out.getvalue())
+    sys.stderr.write(err.getvalue())
+    return code
 
 
 def _ssh(alias: str, request: Mapping[str, Any], body: str | None) -> subprocess.CompletedProcess[bytes]:
@@ -278,6 +335,11 @@ def task_scope(alias: str, task: str) -> dict[str, Any]:
     reply = json_depth.loads(done.stdout, max_depth=16)
     scope = reply.get("scope") if isinstance(reply, dict) else None
     if not isinstance(scope, dict) or set(scope) != set(SCOPE_FIELDS) or scope.get("task_id") != task:
+        raise ValueError("relay_scope_invalid")
+    prior = scope["prior_authors"]
+    if not isinstance(prior, dict) or any(
+            not isinstance(author, dict) or set(author) != set(PROVENANCE_FIELDS) or author.get("task_id") != name
+            for name, author in prior.items()):
         raise ValueError("relay_scope_invalid")
     return dict(scope)
 

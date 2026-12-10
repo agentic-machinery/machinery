@@ -60,8 +60,12 @@ def serve(raw, body=b""):
 def ssh(monkeypatch):
     """The peer's ssh to main's forced command; records every argv it was given."""
     calls = []
+    real = subprocess.run  # the module is shared: main's own git calls keep the real one
 
-    def run(argv, *, input, capture_output, timeout, check):
+    def run(argv, **kwargs):
+        if argv[:1] != ["ssh"]:
+            return real(argv, **kwargs)
+        input = kwargs["input"]
         calls.append(argv)
         assert argv[:4] == ["ssh", "-T", "-o", "BatchMode=yes"] and argv[-3:-1] == ["--", ALIAS]
         code, out, err = serve(argv[-1], input or b"")
@@ -161,41 +165,100 @@ def test_relay_acts_only_as_a_live_task_placed_on_its_server(plane, tasks, case)
 
 def test_peer_push_hook_reads_the_placed_tasks_scope_from_main(plane, tasks, ssh, monkeypatch, tmp_path):
     """Defect class: a placed worker's pre-push owned-path check reads the peer's own task store, which holds no
-    record of the task, so it refuses every push from the peer or misses the grants main recorded during the run."""
+    record of the task, so it refuses every push from the peer (a fresh task with no grants included) or misses
+    the grants main recorded during the run."""
     from lu_machinery.dispatcher import ownership
 
-    grant = {"grant_id": "g1", "task_id": TASK, "run_nonce": "n", "owned_paths": ["tests/x.py"]}
-    tasks(TASK, owned_path_grants=[grant], worktree_base_sha="a" * 40, worktree_start_sha="b" * 40,
-          worktree_base_ref="origin/main", worktree_remote_url="https://github.com/agentic-machinery/machinery.git",
-          worktree_path="/main/side/worktree")
+    pinned = dict(worktree_base_sha="a" * 40, worktree_start_sha="b" * 40, worktree_base_ref="origin/main",
+                  worktree_remote_url="https://github.com/agentic-machinery/machinery.git",
+                  worktree_path="/main/side/worktree")
+    tasks(TASK, **pinned)  # fresh: no owned_path_grants field until a coordinator grants a path
     monkeypatch.setenv(ownership.PLACED_WORKTREE_ENV, str(tmp_path / "peer-checkout"))
     record = ownership._load_record(TASK)
     assert record["worktree_path"] == str(tmp_path / "peer-checkout")
-    assert ownership.effective_scope(record) == ["docs/", "tests/x.py"]
+    assert ownership.effective_scope(record) == ["docs/"]
     assert (record["worktree_base_sha"], record["worktree_start_sha"]) == ("a" * 40, "b" * 40)
+    grant = {"grant_id": "g1", "task_id": TASK, "run_nonce": "n", "owned_paths": ["tests/x.py"],
+             "reason": "coordinator reason", "approval_ref": "message_1"}
+    tasks(TASK, owned_path_grants=[grant], **pinned)  # granted on main while the run works
+    record = ownership._load_record(TASK)
+    assert ownership.effective_scope(record) == ["docs/", "tests/x.py"]
+    assert record["owned_path_grants"] == [{"grant_id": "g1", "task_id": TASK, "run_nonce": "n",
+                                            "owned_paths": ["tests/x.py"]}]  # only what the hook reads
     tasks(TASK, status="done")
     with pytest.raises(ValueError, match="relay_scope_refused"):  # a settled task's scope is never served
         ownership._load_record(TASK)
 
 
 def test_peer_review_tooling_attributes_the_placed_workers_commits(plane, tasks, ssh, monkeypatch, tmp_path):
-    """Defect class: the placed worker's own commits carry an X-Agent task id whose record lives only on main, so
-    resolve-reviewer and the verdict recorder on the peer fail closed with AUTHOR_UNRESOLVED for every placed PR."""
+    """Defect class: commits on a placed worker's branch carry X-Agent task ids whose records live only on main
+    (its own, and those of earlier authors of a PR it continues), so resolve-reviewer and the verdict recorder on
+    the peer fail closed with AUTHOR_UNRESOLVED for every placed PR."""
     from lu_machinery.dispatcher import ownership
     from lu_machinery.review import record_cf_verdict
 
     repository = "agentic-machinery/machinery"
-    tasks(TASK, agent="claude", model="claude-opus-5-5", repository=repository)
+    tree = tmp_path / "main-worktree"  # main's worktree of the task, at the PR head it was dispatched on
+    run = ["git", "-C", str(tree), "-c", "user.name=T", "-c", "user.email=t@example.invalid"]
+    subprocess.run(["git", "init", "-q", "-b", "main", str(tree)], check=True)
+    subprocess.run([*run, "commit", "-q", "--allow-empty", "-m", "base"], check=True)
+    base = subprocess.run([*run, "rev-parse", "HEAD"], check=True, capture_output=True, text=True).stdout.strip()
+    subprocess.run([*run, "commit", "-q", "--allow-empty", "-m", "earlier\n\nX-Agent: codex/cto-7923-prior"],
+                   check=True)
+    start = subprocess.run([*run, "rev-parse", "HEAD"], check=True, capture_output=True, text=True).stdout.strip()
+    tasks("cto-7923-prior", status="done", server=None, agent="codex", model="gpt-6.2-sol", repository=repository)
+    tasks("cto-7923-unrelated", status="done", server=None, agent="codex", model="gpt-6.2-sol", repository=repository)
+    tasks(TASK, agent="claude", model="claude-opus-5-5", repository=repository, worktree_path=str(tree),
+          worktree_base_sha=base, worktree_start_sha=start)
     peer_tasks = tmp_path / "peer-tasks"
     peer_tasks.mkdir()
     monkeypatch.setenv(ownership.TASK_ID_ENV, TASK)
+    monkeypatch.setattr(record_cf_verdict, "_PLACED_SCOPES", {})
 
-    def attribute():
-        return record_cf_verdict._attribute_trailer("c" * 40, f"claude/{TASK}", repository=repository,
-                                                    task_root=peer_tasks)
+    def attribute(trailer):
+        return record_cf_verdict._attribute_trailer("c" * 40, trailer, repository=repository, task_root=peer_tasks)
 
-    assert attribute().family == record_cf_verdict.UNKNOWN_AUTHOR_FAMILY  # not placed: the peer store is the store
+    assert attribute(f"claude/{TASK}").family == record_cf_verdict.UNKNOWN_AUTHOR_FAMILY  # not placed
     monkeypatch.setenv(ownership.PLACED_WORKTREE_ENV, str(tmp_path / "peer-checkout"))
-    attributed = attribute()
-    assert (attributed.family, attributed.source) == ("anthropic", "task-record-relay")
-    assert attributed.task_store_id is None  # never a lookup key into the peer's own store
+    for trailer, family in ((f"claude/{TASK}", "anthropic"), ("codex/cto-7923-prior", "openai")):
+        attributed = attribute(trailer)
+        assert (attributed.family, attributed.source) == (family, "task-record-relay")
+        assert attributed.task_store_id is None  # never a lookup key into the peer's own store
+    # A task no commit of the dispatched range names is not served, though main holds its record.
+    assert attribute("codex/cto-7923-unrelated").family == record_cf_verdict.UNKNOWN_AUTHOR_FAMILY
+    assert len(ssh) == 1  # one relay call per process, not one per commit
+
+
+def test_relay_reply_is_sent_after_the_task_lock_is_released(plane, tasks, monkeypatch):
+    """Defect class: main writes the relay reply to a peer that has stopped reading while it holds the task's
+    state lock, so settlement of the task waits on the peer."""
+    import fcntl
+
+    from lu_machinery.dispatcher import store
+
+    tasks(TASK)
+    with AuthorityService(root=plane) as service:
+        service.create_channel("cto")
+        service.publish_message(sender="claude-cto", body="reply", channel="cto", recipients=(TASK,),
+                                idempotency_key="r1")
+    lock = store.record_path(TASK).with_suffix(".json.lock")
+    seen = []
+
+    class Peer(io.StringIO):
+        def write(self, text):
+            with open(lock, "a+") as handle:  # a second open file: flock conflicts with the relay's own hold
+                try:
+                    fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                except BlockingIOError:
+                    seen.append("held")
+                else:
+                    seen.append("free")
+                    fcntl.flock(handle, fcntl.LOCK_UN)
+            return super().write(text)
+
+    peer = Peer()
+    monkeypatch.setattr(sys, "stdout", peer)
+    code = peer_relay.serve(PEER, json.dumps({"verb": "receive", "task": TASK}), io.BytesIO(b""))
+    monkeypatch.undo()
+    assert code == EXIT_OK and json.loads(peer.getvalue())["delivery"]["body"] == "reply"
+    assert seen and set(seen) == {"free"}
