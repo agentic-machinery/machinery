@@ -287,6 +287,11 @@ def _systemd_exec_start(home: Path) -> subprocess.CompletedProcess[str]:
     return run(command)
 
 
+# Programs the unit hands the configured interpreter that a stand-in interpreter runs for real: the wrapper
+# bootstrap (ExecStart) and the settings-file check (ExecStartPre). Anything else it records.
+_REAL_PROGRAMS = ("run_project_state_reporter.sh", "S_ISREG")
+
+
 def _systemd_home(tmp_path: Path) -> Path:
     """A home with no product checkout in it. The unit must load its script from the package."""
     home = tmp_path / "home"
@@ -385,7 +390,7 @@ def test_systemd_exec_start_runs_with_the_configured_roots(tmp_path: Path, layou
     stand_in = _executable(
         tmp_path / "stand-in" / "python",
         f"#!{sys.executable}\nimport json, os, sys\n"
-        "if 'run_project_state_reporter.sh' in ''.join(sys.argv[3:4]):\n"
+        f"if any(mark in ''.join(sys.argv[3:4]) for mark in {_REAL_PROGRAMS!r}):\n"
         "    os.execv(sys.executable, [sys.executable, *sys.argv[1:]])\n"
         f"json.dump({{'argv': sys.argv[1:], 'primary': os.environ.get({rr.PRIMARY_ROOT_ENV!r}),"
         f" 'slug': os.environ.get({rr.GITHUB_SLUG_ENV!r})}},"
@@ -423,7 +428,7 @@ def test_reporter_unit_starts_a_configured_interpreter_whose_path_holds_an_equal
     stand_in = _executable(
         tmp_path / "venv=review" / "python",
         f"#!{sys.executable}\nimport json, os, sys\n"
-        "if 'run_project_state_reporter.sh' in ''.join(sys.argv[3:4]):\n"
+        f"if any(mark in ''.join(sys.argv[3:4]) for mark in {_REAL_PROGRAMS!r}):\n"
         "    os.execv(sys.executable, [sys.executable, *sys.argv[1:]])\n"
         f"json.dump(sys.argv[1:], open({str(record)!r}, 'w'))\n",
     )
@@ -436,20 +441,24 @@ def test_reporter_unit_starts_a_configured_interpreter_whose_path_holds_an_equal
     assert json.loads(record.read_text(encoding="utf-8"))[-3:] == ["-m", "lu_machinery.api.project_state_local", "report"]
 
 
-@pytest.mark.parametrize("present", ["learn-ukrainian", "both", "unreadable-machinery"])
+@pytest.mark.parametrize(
+    "present", ["learn-ukrainian", "both", "unreadable-machinery", "machinery-parent-unsearchable"],
+)
 def test_reporter_unit_loses_its_settings_file_across_the_config_directory_rename(tmp_path: Path, layout, present) -> None:
     """Defect class: the reporter unit reads only one of the two user config directories during the rename (#2405).
 
     The settings file in the old directory alone must still start the unit, and with both present the
     machinery directory's value must win. ``unreadable-machinery``, defect class: an optional
     EnvironmentFile hides a present but unreadable new file, so the unit starts with the old file's values.
+    ``machinery-parent-unsearchable``, defect class: a lookup error (EACCES) on the new file is taken
+    for absence, so the unit starts with the old file's values.
     """
     home = _systemd_home(tmp_path)
     record = tmp_path / "started.json"
     stand_in = _executable(
         tmp_path / "stand-in" / "python",
         f"#!{sys.executable}\nimport json, os, sys\n"
-        "if 'run_project_state_reporter.sh' in ''.join(sys.argv[3:4]):\n"
+        f"if any(mark in ''.join(sys.argv[3:4]) for mark in {_REAL_PROGRAMS!r}):\n"
         "    os.execv(sys.executable, [sys.executable, *sys.argv[1:]])\n"
         f"json.dump(sys.argv[1:], open({str(record)!r}, 'w'))\n",
     )
@@ -460,16 +469,21 @@ def test_reporter_unit_loses_its_settings_file_across_the_config_directory_renam
         "learn-ukrainian": {"learn-ukrainian": configured},
         "both": {"learn-ukrainian": stale, "machinery": configured},
         "unreadable-machinery": {"learn-ukrainian": configured, "machinery": stale},
+        "machinery-parent-unsearchable": {"learn-ukrainian": configured, "machinery": stale},
     }[present]
     for directory, values in files.items():
         env_file = home / ".config" / directory / "machinery.env"
         env_file.parent.mkdir(parents=True)
         env_file.write_text("".join(f"{key}={value}\n" for key, value in values.items()), encoding="utf-8")
-    if present == "unreadable-machinery":
+    if present in ("unreadable-machinery", "machinery-parent-unsearchable"):
         if os.geteuid() == 0:
             pytest.skip("root reads any file")
-        (home / ".config" / "machinery" / "machinery.env").chmod(0)
-        result = _systemd_exec_start(home)
+        locked = home / ".config" / "machinery"
+        (locked if present == "machinery-parent-unsearchable" else locked / "machinery.env").chmod(0)
+        try:
+            result = _systemd_exec_start(home)
+        finally:
+            locked.chmod(0o700)
         assert result.returncode != 0
         assert "machinery.env is present but not a readable regular file" in result.stderr
         assert not record.exists()

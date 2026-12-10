@@ -104,18 +104,31 @@ def load_needles(path: Path | None = None, *, environ: Mapping[str, str] | None 
     target = needles_file(environ) if path is None else path
     if target is None:
         return Needles()
+    env = os.environ if environ is None else environ
+    # A host move puts the file in the machinery directory and then removes the old one; a resolved old
+    # entry that has gone by the time it is checked or read is read from its new place (user_config).
+    moved = (lambda: user_config.moved_entry(target, NEEDLES_FILE_NAME, env)) if path is None else (lambda: None)
     if _is_absent(target):
-        env = os.environ if environ is None else environ
         if path is None and env.get(ENV_NEEDLES_FILE):
             raise NeedlesError(f"{_LABEL}: configured override is absent")
-        if path is None and (moved := user_config.moved_entry(target, NEEDLES_FILE_NAME, env)) is not None:
-            return load_needles(moved, environ=environ)  # a host move renamed it just now (user_config)
+        if (current := moved()) is not None:
+            return load_needles(current, environ=environ)
         return Needles()
     if not target.is_file():
+        if (current := moved()) is not None:
+            return load_needles(current, environ=environ)
         raise NeedlesError(f"{_LABEL}: location exists but is not a readable regular file")
     try:
-        data = json_depth.loads(target.read_text(encoding="utf-8"), object_pairs_hook=_unique_keys, max_depth=512)
-    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+        text = target.read_text(encoding="utf-8")
+    except FileNotFoundError:
+        if (current := moved()) is not None:
+            return load_needles(current, environ=environ)
+        raise NeedlesError(f"{_LABEL}: unreadable (FileNotFoundError)") from None
+    except (OSError, UnicodeDecodeError) as exc:
+        raise NeedlesError(f"{_LABEL}: unreadable ({type(exc).__name__})") from None
+    try:
+        data = json_depth.loads(text, object_pairs_hook=_unique_keys, max_depth=512)
+    except json.JSONDecodeError as exc:
         raise NeedlesError(f"{_LABEL}: unreadable ({type(exc).__name__})") from None
     if not isinstance(data, dict) or not _is_schema_version(data.get("schema_version")):
         raise NeedlesError(f"{_LABEL}: expected an object with integer schema_version {SCHEMA_VERSION}")

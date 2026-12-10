@@ -17,9 +17,12 @@ Environment=PATH=/usr/local/bin:/usr/bin:/bin
 # The old directory is read first, so a value the machinery directory also sets is taken from it.
 EnvironmentFile=-%h/.config/learn-ukrainian/machinery.env
 EnvironmentFile=-%h/.config/machinery/machinery.env
-# "-" also hides a file systemd cannot read, which would leave the other file's values in force, so a
-# settings file that is present (even as a dangling link) but not a readable regular file stops the start.
-ExecStartPre=/bin/sh -c 'for f; do if [ -e "$$f" ] || [ -L "$$f" ]; then [ -f "$$f" ] && [ -r "$$f" ] || { echo "machinery.env is present but not a readable regular file" >&2; exit 1; }; fi; done' sh %h/.config/machinery/machinery.env %h/.config/learn-ukrainian/machinery.env
+# "-" also hides a file systemd cannot read, which would leave the other file's values in force. So each
+# settings file is either absent (lstat finds no such file: the rule of lu_machinery/common/user_config.py)
+# or opens as a readable regular file; anything else, a lookup error or a dangling link included, stops
+# the start. The interpreter is the configured one, as below; chr(10) joins the program's lines, so the
+# program needs no backslash or nested quote.
+ExecStartPre=/bin/sh -c '"$${LEARN_UKRAINIAN_PYTHON:?is not set}" -I -c "$$0" "$$@" || { echo "machinery.env is present but not a readable regular file" >&2; exit 1; }' "exec(chr(10).join(['import os, stat, sys', 'def bad(p):', ' try: os.lstat(p)', ' except FileNotFoundError: return False', ' except OSError: return True', ' try: fd = os.open(p, os.O_RDONLY | os.O_NONBLOCK | os.O_CLOEXEC)', ' except OSError: return True', ' try: return not stat.S_ISREG(os.fstat(fd).st_mode)', ' finally: os.close(fd)', 'sys.exit(any(map(bad, sys.argv[1:])))']))" %h/.config/machinery/machinery.env %h/.config/learn-ukrainian/machinery.env
 # The wrapper is the installed package resource; it changes to LU_PRODUCT_ROOT itself. The shell
 # runs the interpreter by its quoted path, so any absolute path works (env would take a path
 # holding "=" for an assignment). "$$" is systemd's literal "$".

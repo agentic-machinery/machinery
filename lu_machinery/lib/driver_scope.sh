@@ -79,25 +79,40 @@ DS_FALLBACK_SWAP=536870912
 DS_FALLBACK_PYTEST_WORKERS=2
 
 driver_scope_absent() {
-  # True only where lstat would fail with "no such file": the entry is missing and its nearest existing
-  # ancestor is a searchable directory, or a dangling link. A parent that cannot be searched or is not a
-  # directory is a lookup error, never absence (lu_machinery/common/user_config.py counts only ENOENT).
-  local path="$1" dir
-  if [ -e "$path" ] || [ -L "$path" ]; then
-    return 1
-  fi
-  dir="${path%/*}"
-  while [ -n "$dir" ]; do
-    if [ -L "$dir" ] && [ ! -e "$dir" ]; then
+  # True only where lstat(2) of the absolute path would fail with "no such file", the one absence
+  # lu_machinery/common/user_config.py accepts. The path is resolved one component at a time, as the
+  # kernel does: a link before the last component is followed, and every directory passed through must
+  # be a searchable directory. A component missing from a searchable directory is "no such file"; any
+  # other outcome (no search permission, not a directory, a link loop) is a lookup error, so the
+  # entry counts as present and the reader meets that error.
+  local rest="$1" dir="" part target hops=0
+  case "$rest" in /*) ;; *) return 1 ;; esac
+  while :; do
+    rest="${rest#/}"
+    [ -n "$rest" ] || return 1
+    part="${rest%%/*}"
+    if [ "$part" = "$rest" ]; then rest=""; else rest="${rest#*/}"; fi
+    case "$part" in
+      ""|.) continue ;;
+      ..) dir="${dir%/*}"; continue ;;
+    esac
+    if [ -z "$rest" ]; then
+      # The last component itself is looked up without following a link.
+      if [ -e "$dir/$part" ] || [ -L "$dir/$part" ]; then return 1; fi
       return 0
     fi
-    if [ -e "$dir" ]; then
-      [ -d "$dir" ] && [ -x "$dir" ]
-      return
+    if [ -L "$dir/$part" ]; then
+      hops=$((hops + 1))
+      [ "$hops" -le 40 ] || return 1
+      target="$(readlink -- "$dir/$part")" || return 1
+      case "$target" in /*) dir="" ;; esac
+      rest="${target%/}/$rest"
+      continue
     fi
-    dir="${dir%/*}"
+    if [ ! -e "$dir/$part" ]; then return 0; fi
+    [ -d "$dir/$part" ] && [ -x "$dir/$part" ] || return 1
+    dir="$dir/$part"
   done
-  return 0
 }
 
 driver_scope_config_file() {

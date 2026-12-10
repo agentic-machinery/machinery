@@ -1430,17 +1430,20 @@ def test_driver_scope_caps_pytest_auto_workers(
 
 @pytest.mark.parametrize(
     "present",
-    ["neither", "machinery", "learn-ukrainian", "both", "relative-xdg", "machinery-unsearchable", "machinery-not-a-dir"],
+    ["neither", "machinery", "learn-ukrainian", "both", "relative-xdg", "machinery-unsearchable", "machinery-not-a-dir",
+     "machinery-link-to-unsearchable", "machinery-dangling-link"],
 )
 def test_bash_config_file_drifts_from_the_python_user_config_rule(tmp_path: Path, present: str) -> None:
     """Defect class: the launcher's bash reader of driver-scope.env picks another file than user_config (#2405).
 
     ``machinery-unsearchable`` and ``machinery-not-a-dir``, defect class: a lookup error on the new entry
     (EACCES, ENOTDIR) is read as absence, so the old directory's file is used.
+    ``machinery-link-to-unsearchable``, defect class: a lookup error behind a directory link is read as
+    absence. ``machinery-dangling-link`` keeps the real absence through a broken directory link.
     """
     from lu_machinery.common import user_config
 
-    if present == "machinery-unsearchable" and os.geteuid() == 0:
+    if present in ("machinery-unsearchable", "machinery-link-to-unsearchable") and os.geteuid() == 0:
         pytest.skip("root searches any directory")
     home, xdg = tmp_path / "home", tmp_path / "xdg"
     env = {"PATH": os.defpath, "HOME": str(home), "XDG_CONFIG_HOME": "relative" if present == "relative-xdg" else str(xdg)}
@@ -1453,15 +1456,26 @@ def test_bash_config_file_drifts_from_the_python_user_config_rule(tmp_path: Path
         "relative-xdg": ("learn-ukrainian",),
         "machinery-unsearchable": ("machinery", "learn-ukrainian"),
         "machinery-not-a-dir": ("learn-ukrainian",),
+        "machinery-link-to-unsearchable": ("learn-ukrainian",),
+        "machinery-dangling-link": ("learn-ukrainian",),
     }[present]
     for directory in written:
         (root / directory).mkdir(parents=True)
         (root / directory / "driver-scope.env").write_text("LU_DRIVER_PYTEST_MAX_WORKERS=3\n", encoding="utf-8")
     if present == "machinery-not-a-dir":
         (root / "machinery").write_text("", encoding="utf-8")
+    locked = tmp_path / "locked"
+    if present == "machinery-link-to-unsearchable":
+        (locked / "real").mkdir(parents=True)
+        (locked / "real" / "driver-scope.env").write_text("LU_DRIVER_PYTEST_MAX_WORKERS=3\n", encoding="utf-8")
+        (root / "machinery").symlink_to(locked / "real")
+    if present == "machinery-dangling-link":
+        (root / "machinery").symlink_to(tmp_path / "gone")
     script = f'. {shlex.quote(str(machinery_path("lib/driver_scope.sh")))} && driver_scope_config_file'
     if present == "machinery-unsearchable":
         (root / "machinery").chmod(0)
+    if present == "machinery-link-to-unsearchable":
+        locked.chmod(0)
     try:
         result = subprocess.run(["bash", "--noprofile", "--norc", "-c", script], env=env, capture_output=True,
                                 text=True, timeout=30, check=False)
@@ -1469,7 +1483,9 @@ def test_bash_config_file_drifts_from_the_python_user_config_rule(tmp_path: Path
     finally:
         if present == "machinery-unsearchable":
             (root / "machinery").chmod(0o700)
+        if present == "machinery-link-to-unsearchable":
+            locked.chmod(0o700)
     assert result.returncode == 0, result.stderr
     assert result.stdout == python_choice
-    expected = "learn-ukrainian" if present in ("learn-ukrainian", "relative-xdg") else "machinery"
+    expected = "learn-ukrainian" if present in ("learn-ukrainian", "relative-xdg", "machinery-dangling-link") else "machinery"
     assert Path(result.stdout).parent.name == expected

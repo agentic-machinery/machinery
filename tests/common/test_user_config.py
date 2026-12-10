@@ -185,13 +185,19 @@ def _role_policy_read() -> bool:
 
 
 _MOVE_READERS["model-roles"] = ("home", model_pause.ROLE_POLICY_FILE_NAME, '{"bans": "unchecked"}', _role_policy_read)
+# The same needles read with the move landing later: after the absence check, before is_file() or read_text().
+_MOVE_READERS["opsec-needles-at-is-file"] = _MOVE_READERS["opsec-needles"]
+_MOVE_READERS["opsec-needles-at-read"] = _MOVE_READERS["opsec-needles"]
+_MOVE_AT = {"opsec-needles-at-is-file": "is_file", "opsec-needles-at-read": "read_text"}
 
 
 @pytest.mark.parametrize("reader", sorted(_MOVE_READERS))
 def test_a_host_move_between_resolution_and_read_switches_the_policy_off(roots, monkeypatch, reader) -> None:
     """Defect class: a reader whose missing file means "off" resolves the old entry, the host move renames the
     old directory to machinery before the read, and the reader treats its scanner needles, CTO safe mode,
-    model pauses or role bans as absent (#2405)."""
+    model pauses or role bans as absent (#2405). ``opsec-needles-at-is-file`` and ``opsec-needles-at-read``,
+    defect class: the move lands after the needles reader's absence check, and it refuses although the
+    new copy is present."""
     root, name, content, sees_content = _MOVE_READERS[reader]
     legacy_dir = roots[root] / "learn-ukrainian"
     (legacy_dir / name).parent.mkdir(parents=True)
@@ -204,6 +210,17 @@ def test_a_host_move_between_resolution_and_read_switches_the_policy_off(roots, 
             legacy_dir.rename(roots[root] / "machinery")
         return path
 
-    monkeypatch.setattr(user_config, "config_path", resolve_then_move)
+    if reader in _MOVE_AT:
+        method = _MOVE_AT[reader]
+        original = getattr(Path, method)
+
+        def move_then_call(self: Path, *args: object, **kwargs: object) -> object:
+            if self == legacy_dir / name and legacy_dir.exists():
+                legacy_dir.rename(roots[root] / "machinery")
+            return original(self, *args, **kwargs)
+
+        monkeypatch.setattr(Path, method, move_then_call)
+    else:
+        monkeypatch.setattr(user_config, "config_path", resolve_then_move)
     assert sees_content()
     assert not legacy_dir.exists()
