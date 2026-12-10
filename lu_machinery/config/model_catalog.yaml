@@ -49,11 +49,10 @@ policy:
       xAI review seat from Cursor to xAI's own grok CLI (dispatch --agent grok).
       Older Grok models remain historical identities.
       Grok has no driver or Ukrainian review role. The 2026-11-28 operator
-      decision extends REVIEW-ROTATION-GROK-1127 to all risks. The native grok
-      route reviews code and infra alongside Sol, Opus and Neon, including
-      critical risk and security paths: review_scheduler.endpoints.grok is
-      formal_review_eligible since the operator's 2026-12-08 approval
-      (C-10094, #2315).
+      decision extended REVIEW-ROTATION-GROK-1127 to all risks. The native Grok
+      route held formal code and infra review eligibility from 2026-12-08 to
+      2026-12-10 (C-10094, #2315), with a temporary setup pause on 2026-12-09.
+      The 2026-12-10 routing hold turns off formal review (#2457).
     - >-
       Kimi models are retired (OO-58, #11327, 2026-10-21; unused since
       2026-10-13, reconfirmed 2026-10-18 and 2026-10-21). Dispatch refuses
@@ -220,8 +219,9 @@ review_scheduler:
       # effort, so a review receipt binds the requested --effort high with the binary's SHA-256 and banner.
       # The one switch for formal Grok review. Designated approval of that requested-effort attestation:
       # operator 2026-12-08 (C-10094, #2315). Re-enabled 2026-12-09 after the #2345 setup fix (owner order
-      # REVIEW-CODING-ROUTING-1208).
-      formal_review_eligible: true
+      # REVIEW-CODING-ROUTING-1208). Disabled by the 2026-12-10 routing hold (#2457).
+      formal_review_eligible: false
+      formal_review_exclusion_reason: "native Grok formal review is off under the 2026-12-10 routing hold (#2457)"
       # C-10094: a sampled second-review audit of Grok's first `sample_size` formal approvals published at or
       # after `since` (closeout_cli approval-audit lists them from the publication ledger).
       approval_audit: {sample_size: 20, since: "2026-12-08T00:00:00Z"}
@@ -254,7 +254,7 @@ review_scheduler:
       # unattested. #2133 (operator 2026-12-05) moves the xAI seat's Grok
       # review to the native grok CLI, so Cursor pins no reviewer.
       formal_review_eligible: false
-      formal_review_exclusion_reason: "Cursor pins no formal reviewer; Grok reviews through the native grok CLI (#2133)"
+      formal_review_exclusion_reason: "Cursor pins no formal reviewer (#2133)"
       models: []
       participant: cursor
       adapter_transport: acp
@@ -1011,9 +1011,8 @@ models:
     family: xai
     tier: frontier_authority
     lifecycle: active
-    # C-5307 reverses GROK-CANCEL-1110 for this model. Grok joins the
-    # code/infra review rotation at every risk (operator 2026-11-28), through
-    # the native grok CLI since #2133 (operator 2026-12-05).
+    # C-5307 reversed GROK-CANCEL-1110 for this model. The 2026-11-28 rotation
+    # covered code/infra at every risk. #2133 moved it to the native Grok CLI.
     # Native CLI selector: grok-4.7; attested modelUsage id: grok-4.7-build.
     routing_wire_ids: {native_grok: grok-4.7, cursor: grok-4.7-high}
     aliases: [grok-4.7-build, grok-4.7-high]
@@ -1027,8 +1026,8 @@ models:
       2026-12-05) runs both through xAI's grok CLI (dispatch --agent grok
       --model grok-4.7 --effort high): the runtime attests grok-4.7-build and
       the receipt binds the requested effort with the binary's SHA-256.
-      Formal review is on (review_scheduler.endpoints.grok, C-10094). Grok has no
-      driver or Ukrainian review role.
+      The 2026-12-10 routing hold turns off formal review at
+      review_scheduler.endpoints.grok (#2457). Grok has no driver or Ukrainian review role.
     sources:
       - https://docs.x.ai/docs/models
   grok-4.6:
@@ -1395,7 +1394,7 @@ review_candidates:
 # Fleet-comms stream orchestrator seats (#5512 / #4707 / #5703). These lanes may own a
 # cold-start loop (prioritize → delegate → CF → merge-in-lane).
 # Native AGY reviews code and infra at every risk tier in an exact-head worktree; its ACP wrapper cannot consume the
-# parent-owned sealed MCP. Grok reviews through its native grok CLI and holds no driver seat.
+# parent-owned sealed MCP. Grok's formal review eligibility is set by review_scheduler.endpoints.grok.
 # Kimi is retired (OO-58).
 # Parallel escalate ladder (user 2026-07-22): practical default + authority deep.
 orchestrator_seats:
@@ -1474,8 +1473,8 @@ formal_cf_defaults:
 
 review_ladders:
   # Hard filters precede last-resort preference, then suitability and quality.
-  # Sol, Opus, Neon and native Grok (grok-4.7, effort high) share the first
-  # rung at every risk. Reviewer order follows the rotation in model-assignment.md.
+  # Sol, Opus, Neon and native Grok (grok-4.7, effort high) have entries in the
+  # first rung at every risk. The resolver applies formal eligibility before ranking.
   # No Claude model reviews through Cursor (D-129, #10464).
   # Unsubscribed models have no review candidates. Fable holds no review role (#9583).
   critical:

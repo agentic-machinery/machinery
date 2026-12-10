@@ -4164,7 +4164,7 @@ def _approved_structured_reply(*, security_pass: bool = True) -> str:
 
 
 def _grok_review_off(mp: pytest.MonkeyPatch) -> None:
-    """Turn the catalog's Grok review switch off (it ships on since C-10094, #2315) for one switched-off case."""
+    """Pin the Grok review switch off for the release-review refusal cases."""
     from dataclasses import replace
 
     from lu_machinery.review import reviewer_resolver
