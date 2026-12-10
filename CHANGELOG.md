@@ -9,6 +9,23 @@ this file.
 
 ## [Unreleased]
 
+<a id="v0.1.109"></a>
+## [0.1.109] - 2026-12-10
+
+### Changed
+
+- Register overflow root #2425 for the machinery epics stream ([#2430](https://github.com/agentic-machinery/machinery/pull/2430))
+
+### Fixed
+
+- Keep unpublished lesson checks out of the lineage gate (replacement) ([#2417](https://github.com/agentic-machinery/machinery/pull/2417))
+- Use verified Grok telemetry when Cursor is hot ([#2432](https://github.com/agentic-machinery/machinery/pull/2432))
+- Count live children against the turn cap ([#2431](https://github.com/agentic-machinery/machinery/pull/2431))
+
+### Removed
+
+- Drop per-test CTO approval; review checks each new test's defect class ([#2427](https://github.com/agentic-machinery/machinery/pull/2427))
+
 <a id="v0.1.108"></a>
 ## [0.1.108] - 2026-12-10
 
@@ -2642,7 +2659,8 @@ First release: the machinery extracted from learn-ukrainian as the installable `
 - Rollover confirms replacement bindings without a self-answered quiz. ([#65](https://github.com/learn-ukrainian/machinery/pull/65))
 - Deploy derives release identity from packaged bytes. ([#145](https://github.com/learn-ukrainian/machinery/pull/145))
 
-[Unreleased]: https://github.com/agentic-machinery/machinery/compare/v0.1.108...HEAD
+[Unreleased]: https://github.com/agentic-machinery/machinery/compare/v0.1.109...HEAD
+[0.1.109]: https://github.com/agentic-machinery/machinery/compare/v0.1.108...v0.1.109
 [0.1.108]: https://github.com/agentic-machinery/machinery/compare/v0.1.107...v0.1.108
 [0.1.107]: https://github.com/agentic-machinery/machinery/compare/v0.1.106...v0.1.107
 [0.1.106]: https://github.com/agentic-machinery/machinery/compare/v0.1.105...v0.1.106
