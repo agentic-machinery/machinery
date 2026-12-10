@@ -129,9 +129,9 @@ def test_slow_derived_factory_never_blocks_another_key() -> None:
     event loop entering a router lifespan. Same-key callers must still share one factory call."""
     import sys
     import threading
-    import time
 
     from lu_machinery.api.monitor_context import MonitorRuntime
+    from tests.wait_helpers import wait_until
 
     runtime = MonitorRuntime()
     building, release = threading.Event(), threading.Event()
@@ -167,10 +167,10 @@ def test_slow_derived_factory_never_blocks_another_key() -> None:
         assert runtime.get_or_create_derived("other", lambda: "fast") == "fast"
 
         second.start()
-        deadline = time.monotonic() + 10
-        while not waiting_on_event(second):
-            assert time.monotonic() < deadline, "the same-key caller never waited for the build in flight"
-            time.sleep(0.01)
+        wait_until(
+            lambda: waiting_on_event(second), timeout=10,
+            message="the same-key caller waiting for the build in flight",
+        )
     finally:
         release.set()
         for thread in (first, second):
