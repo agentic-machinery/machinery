@@ -137,6 +137,25 @@ def _agy_account_label(raw: object) -> str:
     return label
 
 
+# AGY runs on more than one account (agy_accounts.py). The runner runs on account a, except in a supervisor that
+# runs one bound review attempt on account b (#2451): that process binds b here before the runner starts, as a
+# Codex attempt binds its ``CODEX_HOME``. A record written there carries ``agy_account: "b"``; an unlabelled AGY
+# record is account a's. Each account's rate limits count only for itself.
+_AGY_AGENT = "agy"
+_BOUND_AGY_ACCOUNT: str | None = None
+
+
+def bind_agy_account(label: object) -> None:
+    """Run this process's AGY usage records and headroom checks as ``label`` (``None`` or ``a``: account a)."""
+    global _BOUND_AGY_ACCOUNT
+    _BOUND_AGY_ACCOUNT = _agy_account_label(label)
+
+
+def current_agy_account() -> str:
+    """The AGY account this process's runner runs on: the bound label, else account a."""
+    return _BOUND_AGY_ACCOUNT or _agy_account_label(None)
+
+
 def _counts_for_account(record_account: str | None, account: str | None) -> bool:
     """Whether a record of ``record_account`` counts for ``account`` (``None`` on either side: it does)."""
     return account is None or record_account is None or record_account == account
@@ -183,6 +202,11 @@ def write_record(record: dict[str, Any]) -> None:
             record.pop("codex_account", None)
             if account is not None:
                 record["codex_account"] = account
+        if record.get("agent") == _AGY_AGENT:
+            agy_label = _agy_account_label(record.get("agy_account") or current_agy_account())
+            record.pop("agy_account", None)
+            if agy_label != _agy_account_label(None):
+                record["agy_account"] = agy_label
         path = _usage_file(record["agent"], record["entrypoint"])
         line = (json.dumps(record, ensure_ascii=False, default=str) + "\n").encode("utf-8")
         fd = os.open(str(path), os.O_APPEND | os.O_CREAT | os.O_WRONLY, 0o600)
@@ -203,7 +227,7 @@ def write_record(record: dict[str, Any]) -> None:
             if ts_str:
                 with contextlib.suppress(ValueError, AttributeError):
                     event_ts = datetime.fromisoformat(str(ts_str).replace("Z", "+00:00")).timestamp()
-            labelled = record.get("codex_account")
+            labelled = record.get("codex_account") or record.get("agy_account")
             if labelled is not None:
                 account_key = (record["agent"], record["model"], labelled)
                 existing = _ACCOUNT_RATE_LIMIT_CACHE.get(account_key)
@@ -364,6 +388,8 @@ def summarize_lane_runtime(
                 continue
             for rec in _iter_usage_records(file_path, unreadable):
                 if account is not None and not _counts_for_account(_record_codex_account(rec), account):
+                    continue
+                if rec.get("agy_account") == "b":  # AGY account b's runtime is its own; its row reads its own probe
                     continue
                 outcome = str(rec.get("outcome") or "other")
                 if outcome == "rate_limited" and _utc_timestamp(rec.get("ts")) is None:
@@ -592,10 +618,9 @@ def has_headroom(
             Omitted: the account of this process's ``CODEX_HOME``. Another
             account's rate limits never count; unlabelled records, and every
             record when this process's account cannot be attributed, do.
-        agy_account: For ``agy``, the task's AGY account label. Every usage
-            record is written by the agent runtime runner, which only runs on
-            account ``a`` (the user's own home), so an unlabelled record is
-            account a's and never counts for account ``b``.
+        agy_account: For ``agy``, the task's AGY account label (omitted: this
+            process's, :func:`current_agy_account`). A record labelled ``b``
+            counts only for account b and an unlabelled record only for a.
 
     Returns:
         (True, "")  — no recent rate-limit in the 15-minute window, proceed.
@@ -640,8 +665,11 @@ def has_headroom(
             else _codex_account_label(codex_account)
         )
 
-    # Account b's limits are its own: only records labelled b count for it (none of a's).
-    agy_b = agent == "agy" and _agy_account_label(agy_account) == "b"
+    # Each AGY account's limits are its own: a record labelled b counts only for b, an unlabelled one only for a.
+    agy_b = agent == _AGY_AGENT and _agy_account_label(
+        agy_account if agy_account is not None else current_agy_account()) == "b"
+    if agent == _AGY_AGENT:
+        account = "b" if agy_b else _agy_account_label(None)
 
     for file_path in usage_dir.glob(f"usage_{agent}-*.jsonl"):
         try:
@@ -665,7 +693,7 @@ def has_headroom(
                 continue
             if agent == _CODEX_AGENT and not _counts_for_account(_record_codex_account(rec), account):
                 continue
-            if agy_b and rec.get("agy_account") != "b":
+            if agent == _AGY_AGENT and (rec.get("agy_account") == "b") != agy_b:
                 continue
             ts_str = rec.get("ts")
             if not ts_str:
@@ -713,6 +741,8 @@ def has_headroom(
 
 
 def _reset_rate_limit_cache_for_tests() -> None:
-    """Clear the in-process rate-limit cache. Tests only."""
+    """Clear the in-process rate-limit cache and AGY account binding. Tests only."""
+    global _BOUND_AGY_ACCOUNT
     _RATE_LIMIT_CACHE.clear()
     _ACCOUNT_RATE_LIMIT_CACHE.clear()
+    _BOUND_AGY_ACCOUNT = None

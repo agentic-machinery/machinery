@@ -107,7 +107,9 @@ hand off, push, open or update the draft PR, and settle per
    adapter or reviewer hooks (`local-code-review` checklist). `$RISK` follows the
    [policy](references/policy.md#2-risk-tier-is-set-by-the-change); the resolver raises it to
    `critical` on security paths, a floor nobody lowers. Use the returned reviewer, model
-   and `requires_silence_timeout`. Exit 1 is fail-closed: no eligible reviewer means escalate
+   and `requires_silence_timeout`, and keep every `--codex-account` or `--agy-account` flag
+   in the returned `invocation` in the array `REVIEW_ACCOUNT_FLAGS`: the resolver judged the
+   seat on that account's quota. Exit 1 is fail-closed: no eligible reviewer means escalate
    to the CTO, or use the red-team exception (`workflow.md` § Merge policy) exactly as written
    there. Never review your own work.
 3. **Check the round budget, then dispatch the reviewer read-only at the exact pushed head**, passing the same
@@ -122,7 +124,7 @@ hand off, push, open or update the draft PR, and settle per
    ```bash
    # FLEET_REPO_KEY is the target's key in fleet_repos.yaml.
    "$PY" -m lu_machinery.dispatch dispatch \
-     --agent "$REVIEW_AGENT" --model "$REVIEW_MODEL" --effort high \
+     --agent "$REVIEW_AGENT" --model "$REVIEW_MODEL" --effort high "${REVIEW_ACCOUNT_FLAGS[@]}" \
      --mode read-only --worktree --repo "$FLEET_REPO_KEY" --task-id "$REVIEW_TASK" \
      --prompt-file "$REVIEW_BRIEF" --branch "$BRANCH" --pinned-head "$HEAD_SHA" --pr "$PR" \
      --review-profile "$REVIEW_PROFILE" --review-author-model "$AUTHOR_MODEL" --risk "$RISK" \

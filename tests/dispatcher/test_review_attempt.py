@@ -709,11 +709,11 @@ def codex_accounts_ab(tmp_path, monkeypatch):
 
 @pytest.mark.parametrize("label,agy_label,admitted", [
     (None, None, True), ("sub", None, True), ("b-sub", None, True), ("api", None, False), ("b-api", None, False),
-    (None, "a", True), (None, "b", False),
+    (None, "a", True), (None, "b", True),
 ])
 def test_bound_attempt_admits_only_subscription_codex_accounts(label, agy_label, admitted):
-    """Defect class: a bound attempt refuses account b, or runs on an API-billed route with no spending cap,
-    or records AGY account b while the attempt boundary stages account a's login."""
+    """Defect class: a bound attempt refuses account b (Codex or AGY), or runs on an API-billed route with no
+    spending cap."""
     from lu_machinery.dispatcher import review_attempt
 
     args = SimpleNamespace(review_access=None, full_checkout=False, output_schema=None, codex_account=label,

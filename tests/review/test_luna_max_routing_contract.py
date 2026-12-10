@@ -1253,6 +1253,90 @@ def test_codex_b_without_allowance_never_outranks_same_model_on_funded_account_a
 
 
 @pytest.mark.usefixtures('configured_roots')
+@pytest.mark.parametrize(("case", "pinned", "runs_on_b"), [
+    ("b_more_room", True, True), ("b_less_room", False, False), ("b_stale", False, False),
+    ("b_pool_closed", False, False), ("a_unknown", True, True), ("one_account", False, False),
+    ("claude_model", False, False), ("b_exhausted_a_unknown", True, False), ("b_unusable_here", True, False),
+    ("b_rate_limited", True, False),
+])
+def test_agy_review_seat_runs_on_account_b_only_when_b_has_more_room(
+    monkeypatch, request, tmp_path, case, pinned, runs_on_b,
+):
+    """Defect classes: an AGY review seat stays on account a while account b's fresh reading has more room (b's
+    quota never carries reviews); it moves to b on a stale, closed, absent or smaller b reading; a b-bound seat is
+    judged on account a's meter (cross-account attribution, #2451); or the resolver returns a b pin that b's own
+    capacity gate, this host's dispatch admission or b's recent rate limits then refuse at dispatch, instead of
+    judging the seat on account a."""
+    import os
+    from types import SimpleNamespace
+
+    from lu_machinery.agent_runtime import agy_accounts, usage
+    from lu_machinery.agent_runtime.errors import RateLimitedError
+    from lu_machinery.dispatcher import headroom
+    from lu_machinery.review import reviewer_resolver
+    from lu_machinery.review.reviewer_scheduler import _route_record, bind_agy_review_account
+
+    def host_env(label, environ):
+        if case == "b_unusable_here" and label == "b":
+            raise agy_accounts.AgyAccountRefused("agy_account_unbound")
+        return dict(environ)
+
+    monkeypatch.setattr(agy_accounts, "agy_account_env", host_env)
+    now = 1_900_000_000.0
+    usage._reset_rate_limit_cache_for_tests()
+    request.addfinalizer(usage._reset_rate_limit_cache_for_tests)
+    monkeypatch.delenv("LU_BYPASS_RATE_LIMIT", raising=False)
+    monkeypatch.setattr(usage, "_usage_dir", lambda: tmp_path)
+    monkeypatch.setattr(usage, "time", SimpleNamespace(time=lambda: now))
+    a_row = {"status": "cool", "remaining_pct": 10.0, **_FRESH_PROBE}
+    b_row = {"status": "cool", "remaining_pct": 90.0, "agy_account": "b", **_FRESH_PROBE}
+    pools: dict = {}
+    name = "gemini-4-neon-high"
+    if case == "b_less_room":
+        a_row["remaining_pct"], b_row["remaining_pct"] = 90.0, 10.0
+    elif case == "b_stale":
+        b_row["freshness"] = "stale"
+    elif case == "b_pool_closed":
+        pools = {"agy:gemini:b": {"conserve": True}}
+    elif case in {"a_unknown", "b_exhausted_a_unknown"}:
+        a_row = {"status": "cool"}
+        if case == "b_exhausted_a_unknown":
+            b_row["remaining_pct"] = 0.0
+    elif case == "claude_model":
+        name = "claude-opus-5-5-agy"
+    elif case == "b_rate_limited":  # two recent b-tagged limits from earlier bound reviews; b's Monitor row stays fresh
+        model = reviewer_resolver.candidate_dispatch_model(REVIEW_CANDIDATES[name])
+        records = tmp_path / "usage_agy-dispatch_b.jsonl"
+        records.write_text("".join(json.dumps({
+            "ts": datetime.fromtimestamp(now - age, tz=UTC).isoformat(), "agent": "agy", "agy_account": "b",
+            "model": model, "outcome": "rate_limited"}) + "\n" for age in (30, 20)))
+        os.utime(records, (now, now))
+        with pytest.raises(RateLimitedError):  # dispatch's own pre-launch gate refuses b ...
+            headroom.check_runtime("agy", model, agy_account="b")
+        headroom.check_runtime("agy", model, agy_account="a")  # ... and admits a
+    snapshot = {"diagnostics": {"stale": False}, "agents": {"gemini": a_row}, "pools": pools,
+                "agy_accounts": {} if case == "one_account" else {"agy:gemini:b": b_row, "agy:claude_gpt:b": b_row}}
+    candidate = REVIEW_CANDIDATES[name]
+    chosen = bind_agy_review_account(candidate, snapshot)
+    assert ("--agy-account b" in chosen.invocation) is pinned
+    assert chosen.invocation.count("--agy-account") == int(pinned)
+    assert bind_agy_review_account(chosen, snapshot) == chosen  # a named account is never re-chosen
+    if pinned:
+        assert _route_record(chosen, snapshot, prefer_route=True) == b_row
+    else:
+        assert chosen == candidate
+    inputs = ResolverInputs(
+        author_model="codex", review_profile="ukrainian", claude_account=HOST_ACCOUNT, routing_snapshot=snapshot)
+    result = evaluate_candidate(candidate, inputs)
+    on_a = evaluate_candidate(candidate, replace(inputs, routing_snapshot={**snapshot, "agy_accounts": {}}))
+    if runs_on_b:
+        assert result.invocation == chosen.invocation and result.status != "excluded"
+        assert result.capacity is not None and result.capacity.remaining_pct == 90.0
+    else:  # judged on account a exactly as a single-account fleet judges it
+        assert result == on_a and "--agy-account" not in result.invocation
+
+
+@pytest.mark.usefixtures('configured_roots')
 def test_every_risk_ladder_has_unique_candidates_and_a_cross_family_outcome():
     for risk, ladder in REVIEW_LADDERS.items():
         names = [candidate.name for rung in ladder for candidate in rung]

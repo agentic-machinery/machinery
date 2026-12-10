@@ -80,11 +80,29 @@ applied.
 - Any AGY model. A Claude or GPT model on b draws b's own Claude/GPT quota, pool
   `agy:claude_gpt:b`. An unpinned Claude or GPT dispatch keeps account a (the pace choice
   ranks the Gemini pools), so only `--agy-account b` moves it.
-- Formal reviews keep account a, as Claude and Codex reviews keep their default account: a
-  review pinned to b refuses with `agy_account_review_unsupported`.
-- Bound review attempts keep account a too (`review_attempt_account_unsupported`), and the
-  interactive bridge has no account choice: it runs AGY on the user's own login, and refuses
-  inside b's write projection.
+- Formal reviews (#2451). A review on b runs only in read-only mode, in the same read-only
+  sandbox as any read-only run on b, which copies b's login into its private home; any other
+  mode refuses with `agy_account_review_unsupported`. A bound review attempt on b copies b's
+  login into the attempt home the same way (the boundary reads it through the same checked
+  reader and refuses with `attempt_agy_account_<code>`), and records `agy_account: b`.
+  The isolation of both boundaries is unchanged; only the login they copy differs. The
+  attempt's scoped AGY home, which only the pre-launch `agy mcp list` gate uses, holds no
+  login on b (the gate needs none), so a b attempt needs nothing of account a's.
+- The attempt supervisor binds the attempt's account for the runner
+  (`usage.bind_agy_account`): its usage records carry `agy_account: b`, and its pre-call
+  rate-limit check reads only b's records. A record labelled b never counts for account a,
+  in the dispatcher's runtime check or in a's runtime lane summary.
+- The reviewer resolver chooses the account for a Gemini seat on AGY (`resolve-reviewer`,
+  `reviewer_scheduler.bind_agy_review_account`): it puts `--agy-account b` in the returned
+  invocation when b's routing-budget row (`agy_accounts["agy:gemini:b"]`) is fresh, its pool
+  is not closed by its drain plan, it has more remaining allowance than account a's fresh
+  reading (any, when a's is unknown), this host can dispatch on b now (the binding, login,
+  environment and b's recent rate-limit checks dispatch runs before launch), and the seat
+  passes every gate on b's row alone. Otherwise the seat is judged on account a as before. A Claude or GPT model on AGY
+  keeps a unless the invocation is pinned to b. The `review-loop` launch recipe keeps the
+  returned account flags.
+- The interactive bridge has no account choice: it runs AGY on the user's own login, and
+  refuses inside b's write projection.
 - b's home must lie inside the user's `HOME`. The read-only AGY sandbox and the write
   boundary show only named toolchain paths of `HOME`, so b's login stays out of every
   bounded worker's view as a's does. The write boundary's canary also proves b's login path
@@ -109,7 +127,8 @@ directory, or the reverse).
 Gemini dispatch on a two-account fleet takes the account furthest behind pace
 (`dispatcher/pool_pace.py`, pools `agy:gemini` and `agy:gemini:b` in
 `config/pool_pace.yaml`), else a. An unpinned Claude or GPT dispatch keeps a
-(`agy_claude_gpt_keeps_default`). A review keeps a. `--dry-run` prints `agy_account`,
+(`agy_claude_gpt_keeps_default`). An unpinned review keeps a; the resolver pins b in the
+invocation when b has more room (above). `--dry-run` prints `agy_account`,
 `agy_pool` and `agy_home` (the login's home directory, never the login itself).
 
 ## Meters, pace and holds

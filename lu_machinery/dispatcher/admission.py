@@ -82,7 +82,8 @@ def agy_account(agent: str, explicit: str | None, *, mode: str | None, model: st
 
     While the fleet has one AGY account (no agy_accounts.json) an unlabelled AGY dispatch records no
     label, so its record is unchanged. Account ``b`` runs read-only and workspace-write work on any AGY
-    model: its login is a second home, which the read-only sandbox copies into its private home and a
+    model, and reviews in read-only mode only: its login is a second home, which the read-only sandbox and a bound
+    review attempt's boundary copy into their private home and a
     native write projects over the user's own AGY state (agy_accounts.py). Its binding, private login, a
     clean environment and, for a write, the projection's bubblewrap are checked here. An account ``a``
     dispatch from inside that projection is refused.
@@ -109,7 +110,8 @@ def agy_account(agent: str, explicit: str | None, *, mode: str | None, model: st
         return {}
     label = resolve_agy_account_label(explicit)
     if label != "a":
-        if review:  # a formal review keeps account a, as Claude and Codex reviews keep their default account
+        if review and mode != "read-only":
+            # A review on b runs in the read-only sandbox, which copies b's login into its private home.
             raise AgyAccountRefused("agy_account_review_unsupported")
         if mode not in ("read-only", "workspace-write"):
             raise AgyAccountRefused("agy_account_mode_unsupported")

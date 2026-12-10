@@ -58,6 +58,22 @@ def invocation_codex_account(invocation: str) -> str:
     return resolve_codex_account_label(labels[0])
 
 
+def invocation_agy_account(invocation: str) -> str:
+    """Canonical AGY account label of an AGY dispatch invocation; omitted means account a."""
+    from lu_machinery.agent_runtime.agy_accounts import DEFAULT_AGY_ACCOUNT, resolve_agy_account_label
+
+    tokens = shell_split(invocation)
+    labels = [
+        value if separator else (tokens[index + 1] if index + 1 < len(tokens) else "")
+        for index, token in enumerate(tokens)
+        for flag, separator, value in (token.partition("="),)
+        if flag == "--agy-account"
+    ]
+    if len(labels) > 1:
+        raise ModelCatalogError("AGY route requires one account label")
+    return resolve_agy_account_label(labels[0]) if labels else DEFAULT_AGY_ACCOUNT
+
+
 def _mapping(value: Any, label: str) -> dict[str, Any]:
     if not isinstance(value, dict) or not value:
         raise ModelCatalogError(f"{label} must be a non-empty mapping")
