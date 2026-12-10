@@ -19,6 +19,18 @@ import shutil
 from pathlib import Path
 
 from lu_machinery.common import json_depth
+from lu_machinery.config_layer.agent_defaults import (
+    LiveDefault as _LiveDefault,
+)
+from lu_machinery.config_layer.agent_defaults import (
+    agent_default_effort as _agent_default_effort,
+)
+from lu_machinery.config_layer.agent_defaults import (
+    agent_default_model as _agent_default_model,
+)
+from lu_machinery.config_layer.agent_defaults import (
+    deepseek_wire_models as _deepseek_wire_models,
+)
 from lu_machinery.review.model_catalog import retired_model_refusal
 
 from ..failure_codes import opencode_provider_error, provider_failure_code, provider_stderr_error
@@ -87,17 +99,25 @@ def _extract_text_from_stdout(stdout: str) -> str:
     return text
 
 
+def _deepseek_default_model() -> str:
+    return str(_agent_default_model("deepseek", fallback="deepseek-v4.1-flash"))
+
+
+def _deepseek_default_effort() -> str:
+    return str(_agent_default_effort("deepseek", fallback="high"))
+
+
 class DeepSeekAdapter:
     """Adapter for the opencode CLI with first-party DeepSeek."""
 
     name: str = "deepseek"
     # Fleet MODEL identity (bare catalog id). The ``deepseek`` provider pin
     # is an opencode INVOCATION detail — applied in build_invocation via
-    # DEEPSEEK_OPENCODE_MODEL_ROUTES, not stored as identity.
-    default_model: str = "deepseek-v4.1-flash"
+    # deepseek_wire_models(), not stored as identity.
+    default_model: str = _LiveDefault(_deepseek_default_model)  # type: ignore[assignment]
     # Operator 2026-08-13: omitted effort defaults to high (--variant high);
     # an explicit --effort always wins.
-    default_effort: str = "high"
+    default_effort: str = _LiveDefault(_deepseek_default_effort)  # type: ignore[assignment]
     supported_modes: frozenset[str] = frozenset({"read-only", "workspace-write", "danger"})
 
     def build_invocation(
@@ -129,7 +149,7 @@ class DeepSeekAdapter:
         # "deepseek-v4.1-flash" would leave provider resolution to opencode and
         # can land off the api.deepseek.com account. Explicit provider-prefixed
         # ids pass through untouched.
-        invocation_model = DEEPSEEK_OPENCODE_MODEL_ROUTES.get(target_model, target_model)
+        invocation_model = _deepseek_wire_models().get(target_model, target_model)
         if invocation_model == "deepseek/deepseek-flash":
             cached_name = _cached_flash_name()
             if cached_name is not None and not _is_flash_model_line(cached_name):

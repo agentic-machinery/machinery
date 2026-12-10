@@ -187,12 +187,22 @@ def _gemini_settings() -> dict[str, Any]:
 
 
 def _default_model_for(agent_name: str) -> str | None:
+    from lu_machinery.config_layer.agent_defaults import agent_default_model
+
+    configured = agent_default_model(agent_name)
+    if isinstance(configured, str) and configured.strip():
+        return configured.strip()
     entry = AGENTS.get(agent_name, {})
     raw = entry.get("default_model")
     return str(raw).strip() if isinstance(raw, str) and str(raw).strip() else None
 
 
 def _default_effort_for(agent_name: str) -> str | None:
+    from lu_machinery.config_layer.agent_defaults import agent_default_effort
+
+    configured = agent_default_effort(agent_name)
+    if isinstance(configured, str) and configured.strip():
+        return configured.strip()
     entry = AGENTS.get(agent_name, {})
     raw = entry.get("default_effort")
     return str(raw).strip() if isinstance(raw, str) and str(raw).strip() else None

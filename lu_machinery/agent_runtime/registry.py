@@ -378,7 +378,7 @@ AGENTS: dict[str, AgentEntry] = {
 
 
 def get_agent_entry(name: str) -> AgentEntry:
-    """Look up an agent entry by name.
+    """Look up an agent entry by name, overlaying live ``agent_defaults.yaml`` overrides.
 
     Permanent aliases (e.g. ``grok-build`` → ``grok``) resolve to the
     canonical seat when the alias key is absent, but both keys are kept in
@@ -389,14 +389,21 @@ def get_agent_entry(name: str) -> AgentEntry:
         KeyError: If ``name`` is not in AGENTS. Runner catches this and
             converts to AgentUnavailableError with a friendlier message.
     """
+    from lu_machinery.config_layer.agent_defaults import load_agent_defaults
+
     from .agent_identity import normalize_seat
 
-    if name in AGENTS:
-        return AGENTS[name]
-    canonical = normalize_seat(name)
-    if canonical is not None and canonical in AGENTS:
-        return AGENTS[canonical]
-    raise KeyError(name)
+    key = name if name in AGENTS else normalize_seat(name)
+    if key is None or key not in AGENTS:
+        raise KeyError(name)
+    entry: AgentEntry = dict(AGENTS[key])  # type: ignore[assignment]
+    cfg = load_agent_defaults()["agents"].get(key)
+    if isinstance(cfg, dict):
+        if "default_model" in cfg:
+            entry["default_model"] = cfg["default_model"]
+        if "default_effort" in cfg:
+            entry["default_effort"] = cfg["default_effort"]
+    return entry
 
 
 def available_agents() -> list[str]:

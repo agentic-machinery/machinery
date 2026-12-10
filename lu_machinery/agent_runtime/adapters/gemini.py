@@ -15,6 +15,13 @@ import re
 from collections.abc import Mapping
 from pathlib import Path
 
+from lu_machinery.config_layer.agent_defaults import (
+    LiveDefault as _LiveDefault,
+)
+from lu_machinery.config_layer.agent_defaults import (
+    agent_default_model as _agent_default_model,
+)
+
 from ..errors import AgentUnavailableError
 from ..failure_codes import provider_failure_code, provider_stderr_error
 from ..result import ParseResult
@@ -103,11 +110,15 @@ def _extract_session_id(stdout: str, events: list[Mapping[str, object]]) -> str 
     return None
 
 
+def _gemini_default_model() -> str:
+    return str(_agent_default_model("gemini", fallback="gemini-4-hydrogen-medium"))
+
+
 class GeminiAdapter:
     """Loadable Gemini seat. ``build_invocation`` does not run the ``gemini`` CLI."""
 
     name: str = "gemini"
-    default_model: str = "gemini-4-hydrogen-medium"
+    default_model: str = _LiveDefault(_gemini_default_model)  # type: ignore[assignment]
     # The runner checks this set before the AGY fallback rung. Keep the
     # historical mode names so that check still passes.
     supported_modes: frozenset[str] = frozenset(

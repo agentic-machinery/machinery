@@ -64,14 +64,14 @@ def codex_account(agent: str, explicit: str | None) -> dict:
     from lu_machinery.agent_runtime.codex_accounts import (
         CodexAccountRefused,
         codex_account_env,
-        resolve_codex_account_label,
+        resolve_dispatch_codex_account,
     )
 
     if agent != "codex":
         if explicit is not None:
             raise CodexAccountRefused("codex_account_seat_unsupported")
         return {}
-    label = resolve_codex_account_label(explicit)
+    label, _source = resolve_dispatch_codex_account(explicit)
     codex_account_env(label, os.environ)
     return {"codex_account": label}
 
@@ -91,25 +91,28 @@ def agy_account(agent: str, explicit: str | None, *, mode: str | None, model: st
     import os
 
     from lu_machinery.agent_runtime.agy_accounts import (
+        DEFAULT_AGY_ACCOUNT,
         AgyAccountRefused,
         agy_account_env,
         agy_accounts_configured,
         default_state_projected,
-        resolve_agy_account_label,
+        resolve_dispatch_agy_account,
     )
 
     if agent != "agy":
         if explicit is not None:
             raise AgyAccountRefused("agy_account_seat_unsupported")
         return {}
-    if explicit in (None, "a") and default_state_projected():
+    if explicit in (None, DEFAULT_AGY_ACCOUNT) and default_state_projected():
         # Inside account b's write projection the user's own AGY path holds b's login: an account a run started
         # there (a review, a bound attempt, a native write) would run on b. Refused, as is an unreadable mount table.
         raise AgyAccountRefused("agy_account_projected_state")
-    if explicit is None and not agy_accounts_configured():
+    label, source = resolve_dispatch_agy_account(explicit)
+    if label == DEFAULT_AGY_ACCOUNT and default_state_projected():
+        raise AgyAccountRefused("agy_account_projected_state")
+    if explicit is None and source == "builtin" and not agy_accounts_configured():
         return {}
-    label = resolve_agy_account_label(explicit)
-    if label != "a":
+    if label != DEFAULT_AGY_ACCOUNT:
         if review and mode != "read-only":
             # A review on b runs in the read-only sandbox, which copies b's login into its private home.
             raise AgyAccountRefused("agy_account_review_unsupported")
@@ -186,7 +189,7 @@ def claude_account(agent: str, explicit: str | None) -> dict:
 
 
 def default_account(agent: str) -> tuple[str, str]:
-    """The label and source an unpinned dispatch gets without pace: the default file, else built in."""
+    """The label and source an unpinned dispatch gets without pace: runtime config override, default file, else built in."""
     if agent == "claude":
         from lu_machinery.agent_runtime.attempt_boundary import ClaudeAccountRefused, resolve_dispatch_claude_account
 
@@ -195,12 +198,12 @@ def default_account(agent: str) -> tuple[str, str]:
         except ClaudeAccountRefused as exc:
             raise ValueError(f"CLAUDE_ACCOUNT_REFUSED: {exc.code}") from None
     if agent == "agy":
-        from lu_machinery.agent_runtime.agy_accounts import DEFAULT_AGY_ACCOUNT
+        from lu_machinery.agent_runtime.agy_accounts import resolve_dispatch_agy_account
 
-        return DEFAULT_AGY_ACCOUNT, "builtin"
-    from lu_machinery.agent_runtime.codex_accounts import DEFAULT_CODEX_ACCOUNT
+        return resolve_dispatch_agy_account(None)
+    from lu_machinery.agent_runtime.codex_accounts import resolve_dispatch_codex_account
 
-    return DEFAULT_CODEX_ACCOUNT, "builtin"
+    return resolve_dispatch_codex_account(None)
 
 
 def account_refusal(agent: str, model: str, label: str, record: dict) -> str | None:

@@ -88,19 +88,62 @@ class OpenCodeEffortRefused(ValueError):
     """The selected route cannot honor an explicit effort."""
 
 
+def _opencode_models() -> dict[str, str]:
+    from lu_machinery.config_layer.agent_defaults import opencode_settings
+
+    return {str(k): str(v) for k, v in opencode_settings()["models"].items()}
+
+
+def _openrouter_config_dict() -> dict[str, object]:
+    from lu_machinery.config_layer.agent_defaults import opencode_settings
+
+    cfg = opencode_settings()
+    or_model = str(cfg["models"]["openrouter"])
+    or_model_id = or_model.removeprefix("openrouter/")
+    or_variant = str(cfg["openrouter_variant"])
+    routing = {
+        "only": [str(p) for p in cfg["openrouter_providers"]],
+        "allow_fallbacks": False,
+        "data_collection": "deny",
+    }
+    or_provider = {
+        "whitelist": [or_model_id],
+        "models": {
+            or_model_id: {
+                "id": or_model_id,
+                "options": {"provider": routing},
+                "variants": {or_variant: {"provider": routing}},
+            }
+        },
+    }
+    return {
+        "enabled_providers": ["openrouter"],
+        "small_model": or_model,
+        "agent": {name: {"model": or_model} for name in _PINNED_AGENTS},
+        "provider": {"openrouter": or_provider},
+    }
+
+
 def endpoint(provider: str | None) -> str:
     """The endpoint a ``--provider`` value selects; an unknown one is refused, never mapped."""
-    selected = provider or DEFAULT_ENDPOINT
-    if selected not in MODELS:
-        raise ValueError(f"opencode_endpoint_unknown: --provider {provider!r}; use one of {', '.join(MODELS)}")
+    from lu_machinery.config_layer.agent_defaults import opencode_settings
+
+    cfg = opencode_settings()
+    models = cfg["models"]
+    selected = provider or str(cfg["default_endpoint"])
+    if selected not in models:
+        raise ValueError(f"opencode_endpoint_unknown: --provider {provider!r}; use one of {', '.join(models)}")
     return selected
 
 
 def _deepseek_variant(selected: str, effort: str | None) -> str:
+    from lu_machinery.config_layer.agent_defaults import opencode_settings
+
+    or_variant = str(opencode_settings()["openrouter_variant"])
     # Direct variants come from OpenCode's deepseek-flash model metadata. Only the pinned
     # OpenRouter variant carries the provider allow-list when OpenCode applies variant options.
-    allowed_variants = ("low", "high", "max") if selected == "deepseek" else (_OPENROUTER_VARIANT,)
-    default_variant = "high" if selected == "deepseek" else _OPENROUTER_VARIANT
+    allowed_variants = ("low", "high", "max") if selected == "deepseek" else (or_variant,)
+    default_variant = "high" if selected == "deepseek" else or_variant
     variant = default_variant if effort is None else effort
     if variant not in allowed_variants:
         raise OpenCodeEffortRefused(
@@ -452,9 +495,10 @@ def build(spec: TaskSpec, env: dict[str, str]) -> Invocation:
     if selected == SAVANT_PROVIDER:
         return _savant_build(spec, env)
     variant = _deepseek_variant(selected, spec.effort)
-    argv = ["opencode", "run", "--model", MODELS[selected], "--format", "json", "--variant", variant]
+    models = _opencode_models()
+    argv = ["opencode", "run", "--model", models[selected], "--format", "json", "--variant", variant]
     child_env = env.copy()
-    config = json_depth.loads(_OPENROUTER_CONFIG, max_depth=512) if selected == "openrouter" else {}
+    config = _openrouter_config_dict() if selected == "openrouter" else {}
     assert isinstance(config, dict)
     if spec.mode == "workspace-write":
         argv.append("--auto")

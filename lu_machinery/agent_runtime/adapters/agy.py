@@ -109,6 +109,12 @@ from lu_machinery.agent_runtime.attempt_safe_read import (
     safe_read_attempt_file,
 )
 from lu_machinery.common import json_depth
+from lu_machinery.config_layer.agent_defaults import (
+    LiveDefault as _LiveDefault,
+)
+from lu_machinery.config_layer.agent_defaults import (
+    agy_default_model as _agy_default_model,
+)
 from lu_machinery.review.model_catalog import load_model_catalog, retired_model_refusal
 from lu_machinery.secret_redactor import redact_text
 
@@ -987,7 +993,7 @@ class AgyAdapter:
     """Adapter for the ``agy`` Antigravity CLI."""
 
     name: str = "agy"
-    default_model: str = os.environ.get("LEARN_UK_AGY_MODEL", "gemini-4-hydrogen-medium")
+    default_model: str = _LiveDefault(_agy_default_model)  # type: ignore[assignment]
     supported_modes: frozenset[str] = frozenset({"read-only", "workspace-write", "danger"})
     # Read-only is refused off the review route; the lane probe only runs the version prefix.
     probe_mode: str = "workspace-write"

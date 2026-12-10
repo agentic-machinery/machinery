@@ -37,3 +37,11 @@ Operational configuration shipped in `lu_machinery/config/` can be adjusted at r
 ```
 
 Exit codes: `0` valid, `1` invalid override or trust error, `2` CLI syntax error.
+
+## Live Model, Route, and Account Defaults
+
+The fleet model, routing, and default-account configs are read live through `config_layer` (with stat-validated caching where needed so edits and deletions take effect immediately with no rebuild, release, or restart):
+
+- `model_catalog.yaml`: model metadata, `routing_wire_ids`, `seats`, `roles`, `review_candidates`, `review_ladders`, `review_scheduler.endpoints`, and `orchestrator_seats` (`lu_machinery/review/model_catalog.py`, `lu_machinery/review/reviewer_resolver.py`, `lu_machinery/dispatcher/checks.py`, `lu_machinery/dispatcher/providers/agy.py`).
+- `agent_defaults.yaml`: default subscription accounts (`accounts.{claude,codex,agy}.default` — API-key accounts are never permitted as fleet defaults), per-agent `default_model` / `default_effort` / `allowed_models` / `wire_models`, `opencode`, `ukrainian_seats.anthropic_model`, `ai_llm`, and `agent_aliases`.
+- `routing_defaults.yaml`, `agent_fallback_substitutions.yaml`, and `agent_runtime_failover.yaml`: role/pair/handoff defaults, dispatch fallback map, and runner failover chains.

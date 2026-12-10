@@ -14,7 +14,7 @@ def call_claude_with_fallback(
     prompt: str,
     *,
     task_name: str,
-    preferred_model: str = "claude-opus-5-5",
+    preferred_model: str | None = None,
     effort: str | None = "xhigh",
     per_rung_timeout_s: int | None = None,
     overall_timeout_s: int | None = None,
@@ -25,12 +25,15 @@ def call_claude_with_fallback(
     sleep_fn: Callable[[int, str], None] | None = None,
 ) -> CallResult:
     """Call Claude Code through the agent_runtime adapter."""
+    from lu_machinery.config_layer.agent_defaults import claude_model_ladder
+
+    ladder = claude_model_ladder()
     return call_agent_with_fallback(
         agent_name="claude",
         prompt=prompt,
         task_name=task_name,
-        preferred_model=preferred_model,
-        fallback_models=CLAUDE_MODEL_LADDER,
+        preferred_model=preferred_model if preferred_model is not None else ladder[0],
+        fallback_models=ladder,
         effort=effort,
         per_rung_timeout_s=per_rung_timeout_s,
         overall_timeout_s=overall_timeout_s,

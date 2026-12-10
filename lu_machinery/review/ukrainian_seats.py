@@ -23,9 +23,24 @@ UKRAINIAN_SEAT_ROUTES = frozenset({("agy", GEMINI), ("codex", SOL), ("claude", A
 NO_INDEPENDENT_UKRAINIAN_SEAT = "no-independent-ukrainian-seat"
 
 
+def anthropic_ukrainian_model() -> str:
+    """Return the active Anthropic Ukrainian review model ID from ``agent_defaults.yaml``."""
+    import os
+
+    try:
+        from lu_machinery.config_layer.agent_defaults import ukrainian_anthropic_model
+    except ModuleNotFoundError:
+        if os.environ.get("LU_CONFIG_DIR"):
+            raise
+        return OPUS
+    return ukrainian_anthropic_model()
+
+
 def eligible_ukrainian_seat(route: str, family: str, model: str) -> bool:
     """Check the dispatch route and canonical model for a Ukrainian seat."""
-    return (route, family) in UKRAINIAN_SEAT_ROUTES and (family != ANTHROPIC or model == OPUS)
+    return (route, family) in UKRAINIAN_SEAT_ROUTES and (
+        family != ANTHROPIC or model == anthropic_ukrainian_model()
+    )
 
 
 def eligible_ukrainian_marker(marker: Mapping[str, Any]) -> bool:
@@ -39,7 +54,7 @@ def eligible_ukrainian_marker(marker: Mapping[str, Any]) -> bool:
         and isinstance(family, str)
         and family in UKRAINIAN_SEAT_FAMILIES
         and resolve_author_family(model) == family
-        and (family != ANTHROPIC or model == OPUS)
+        and (family != ANTHROPIC or model == anthropic_ukrainian_model())
         and marker.get("review_mode", "cross_family") == "cross_family"
         and is_ukrainian_review(marker)
     )

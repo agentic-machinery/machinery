@@ -51,6 +51,12 @@ def __getattr__(name: str):
 ALIASES = dict(sol="codex", gemini="agy", deepseek="opencode")
 
 
+def _agent_aliases() -> dict[str, str]:
+    from lu_machinery.config_layer.agent_defaults import agent_aliases
+
+    return agent_aliases()
+
+
 class _PromptPath(type(Path())):
     """Let builders read submitted bytes while dry-run leaves the filesystem untouched."""
 
@@ -635,7 +641,11 @@ def choose_account(args, agent: str, requested_mode: str | None = None) -> dict 
     if agent == "agy":
         from lu_machinery.agent_runtime.agy_accounts import agy_accounts_configured
 
-        agy_choice = args.agy_account is not None or agy_accounts_configured()
+        agy_choice = (
+            args.agy_account is not None
+            or agy_accounts_configured()
+            or admission.default_account("agy")[1] != "builtin"
+        )
     else:
         agy_choice = False
     if agent not in ("claude", "codex") and not agy_choice:
@@ -716,7 +726,8 @@ def _dispatch(args) -> int:
     # Keep runtime telemetry out of args, which is hashed by the advisory binding.
     refusal_context: dict = {**trace, "requested_at": store.now()}
     record_refusal = functools.partial(admission.record_refusal, trace=refusal_context)
-    with record_refusal(args, ALIASES.get(args.agent, args.agent), StartRefusal.ELIGIBILITY):
+    aliases_map = _agent_aliases()
+    with record_refusal(args, aliases_map.get(args.agent, args.agent), StartRefusal.ELIGIBILITY):
         emit.join_inbound_trace(trace, os.environ)
     refusal_context.update(trace)
     # An orchestrator turn runs as a workspace-write task whose record names its stream; every check
@@ -728,7 +739,7 @@ def _dispatch(args) -> int:
     turn_runtime_s = turn_ttl_s = 0
     if orchestrator_requested or getattr(args, "stream", None) is not None:
         # First, so a flag the mode refuses gets the mode's own typed refusal.
-        entry_agent = ALIASES.get(args.agent, args.agent)
+        entry_agent = aliases_map.get(args.agent, args.agent)
         with record_refusal(args, entry_agent, StartRefusal.ELIGIBILITY):
             orchestrator = _orchestrator_entry(args, entry_agent, requested=orchestrator_requested)
             turn_runtime_s, turn_ttl_s = host_admission.turn_timing(args.hard_timeout)
@@ -768,7 +779,7 @@ def _dispatch(args) -> int:
     # runs before any check, worktree or task record.
     from lu_machinery.lib import rules_core
 
-    agent = ALIASES.get(args.agent, args.agent)
+    agent = aliases_map.get(args.agent, args.agent)
     with record_refusal(args, agent, StartRefusal.SETUP):
         try:
             seat = rules_core.require_core()
@@ -795,7 +806,7 @@ def _dispatch(args) -> int:
         args.model = transport_model(args.model)
     # An unknown Claude account label reaches admission, which refuses it typed (claude_account_unknown).
     if agent not in providers.PROVIDERS:
-        aliases = ", ".join(f"{name}={target}" for name, target in ALIASES.items())
+        aliases = ", ".join(f"{name}={target}" for name, target in aliases_map.items())
         raise ValueError(f"unknown agent {args.agent!r}; supported agents: {', '.join(providers.PROVIDERS)} "
                          f"(aliases: {aliases}); dispatch Grok as --agent grok --model grok-4.7")
     if agent == "muse" and args.mode != "read-only":
@@ -952,10 +963,11 @@ def _dispatch(args) -> int:
     # Absent unless given, so an omitted --read-path leaves every other route's advisory binding unchanged.
     read_paths = getattr(args, "read_path", [])
     if agent == "opencode" and args.provider == SAVANT_PROVIDER:
-        from lu_machinery.dispatcher.providers.opencode import SAVANT_DEFAULT_EFFORT, savant_token_cap
+        from lu_machinery.config_layer.agent_defaults import opencode_settings
+        from lu_machinery.dispatcher.providers.opencode import savant_token_cap
 
         if args.effort is None:
-            args.effort = SAVANT_DEFAULT_EFFORT
+            args.effort = str(opencode_settings()["savant_default_effort"])
         args.max_tokens = savant_token_cap(args.max_tokens)
         if read_paths:
             from lu_machinery.dispatcher.providers.opencode import savant_tools
@@ -1313,6 +1325,14 @@ def _dispatch(args) -> int:
 
             argv = runtime_context.build(spec, _spec_env()).argv
         plan = dict(worktree=str(worktree), start_sha=sha, argv=argv, record_path=str(path), **gate_fields)
+        if spec.claude_account is not None:
+            plan["claude_account"] = spec.claude_account
+            if "claude_account_source" in account_fields:
+                plan["claude_account_source"] = account_fields["claude_account_source"]
+        if spec.codex_account is not None:
+            plan["codex_account"] = spec.codex_account
+        if account_choice is not None:
+            plan["account_choice"] = account_choice
         if spec.agy_account is not None:
             from lu_machinery.agent_runtime.agy_accounts import agy_account_home, agy_pool
 

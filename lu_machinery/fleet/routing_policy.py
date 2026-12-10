@@ -48,8 +48,12 @@ def projected_unused_pct(remaining: float | None, will_last: bool | None) -> flo
 
 
 def load_defaults(path: Path | None = None) -> dict[str, Any]:
-    target = path or _DEFAULTS
-    data = yaml.safe_load(target.read_text(encoding="utf-8"))
+    if path is None:
+        from lu_machinery.config_layer import load_config_data
+
+        data = load_config_data("routing_defaults.yaml")
+    else:
+        data = yaml.safe_load(path.read_text(encoding="utf-8"))
     if not isinstance(data, dict):
         raise ValueError("routing defaults must be a mapping")
     return data

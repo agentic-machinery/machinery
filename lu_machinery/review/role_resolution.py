@@ -39,7 +39,7 @@ _ROUTE_FIELDS = frozenset({
 })
 
 
-def invocation_codex_account(invocation: str) -> str:
+def invocation_codex_account(invocation: str, *, resolve_default: bool = False) -> str:
     """Canonical account identity for a catalogued Codex dispatch invocation."""
     tokens = shell_split(invocation)
     labels = []
@@ -50,6 +50,16 @@ def invocation_codex_account(invocation: str) -> str:
     if len(labels) > 1:
         raise ModelCatalogError("Codex route requires one account label")
     if not labels:
+        if resolve_default:
+            try:
+                from lu_machinery.agent_runtime.codex_accounts import resolve_dispatch_codex_account
+            except ModuleNotFoundError:
+                import os
+
+                if os.environ.get("LU_CONFIG_DIR"):
+                    raise
+                return "sub"
+            return resolve_dispatch_codex_account(None)[0]
         return "sub"
     if labels[0] in {"sub", "b-sub"}:
         return labels[0]
@@ -58,9 +68,13 @@ def invocation_codex_account(invocation: str) -> str:
     return resolve_codex_account_label(labels[0])
 
 
-def invocation_agy_account(invocation: str) -> str:
-    """Canonical AGY account label of an AGY dispatch invocation; omitted means account a."""
-    from lu_machinery.agent_runtime.agy_accounts import DEFAULT_AGY_ACCOUNT, resolve_agy_account_label
+def invocation_agy_account(invocation: str, *, resolve_default: bool = False) -> str:
+    """Canonical AGY account label of an AGY dispatch invocation; omitted means default account."""
+    from lu_machinery.agent_runtime.agy_accounts import (
+        DEFAULT_AGY_ACCOUNT,
+        resolve_agy_account_label,
+        resolve_dispatch_agy_account,
+    )
 
     tokens = shell_split(invocation)
     labels = [
@@ -71,7 +85,11 @@ def invocation_agy_account(invocation: str) -> str:
     ]
     if len(labels) > 1:
         raise ModelCatalogError("AGY route requires one account label")
-    return resolve_agy_account_label(labels[0]) if labels else DEFAULT_AGY_ACCOUNT
+    if labels:
+        return resolve_agy_account_label(labels[0])
+    if resolve_default:
+        return resolve_dispatch_agy_account(None)[0]
+    return DEFAULT_AGY_ACCOUNT
 
 
 def _mapping(value: Any, label: str) -> dict[str, Any]:
@@ -472,7 +490,7 @@ def _resolve_role(
             *sorted(route.get("health_keys", [])),
         ]
         if route["route"] == "codex" and health is not None:
-            account = invocation_codex_account(route["invocation"])
+            account = invocation_codex_account(route["invocation"], resolve_default=True)
             if account == "b-sub":
                 keys = [route.get("legacy_name"), "codex:b"]
             elif account == "sub" and "codex:a" in normalized:

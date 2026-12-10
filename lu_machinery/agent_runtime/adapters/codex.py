@@ -51,6 +51,12 @@ from lu_machinery.agent_runtime.attempt_safe_read import (
     safe_read_attempt_file,
 )
 from lu_machinery.common import json_depth
+from lu_machinery.config_layer.agent_defaults import (
+    LiveDefault as _LiveDefault,
+)
+from lu_machinery.config_layer.agent_defaults import (
+    agent_default_effort as _agent_default_effort,
+)
 from lu_machinery.review.model_catalog import (
     ModelCatalogError,
     codex_dispatch_models,
@@ -273,13 +279,17 @@ def _discussion_readonly_requested(tool_config: dict | None) -> bool:
     )
 
 
+def _codex_default_effort() -> str:
+    return str(_agent_default_effort("codex", fallback="high"))
+
+
 class CodexAdapter:
     """Adapter for ``codex exec`` (OpenAI ChatGPT Codex CLI)."""
 
     name: str = "codex"
     # Omitted effort is the orchestrator setting. Scouting passes Luna and its
     # own effort. An explicit --effort always wins.
-    default_effort: str = "high"
+    default_effort: str = _LiveDefault(_codex_default_effort)  # type: ignore[assignment]
     supported_modes: frozenset[str] = frozenset({"read-only", "workspace-write", "danger"})
 
     # Per-invocation scoped $CODEX_HOME path. Set by ``build_invocation``

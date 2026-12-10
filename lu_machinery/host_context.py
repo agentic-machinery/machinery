@@ -250,6 +250,49 @@ def load_host_id() -> str | None:
     raise HostContextError("invalid_schema", "unrecognized host context schema")
 
 
+def _is_masked_devnull(source: Path) -> bool:
+    """True when ``source`` is a ``/dev/null`` bind-mask inside a sandbox (including user namespaces)."""
+    try:
+        st = source.lstat()
+        null_st = os.stat(os.devnull)
+    except OSError:
+        return False
+    return stat.S_ISCHR(st.st_mode) and st.st_uid == null_st.st_uid and st.st_rdev == null_st.st_rdev
+
+
+def load_config_dir(*, env: Mapping[str, str] | None = None) -> tuple[Path | None, bool]:
+    """Read the optional runtime ``config_dir`` binding without checking unrelated env assertions.
+
+    Returns ``(config_dir, from_override_context)`` where ``from_override_context`` is
+    True when the binding came from ``LU_HOST_CONTEXT`` (allowing user-owned test/sandbox
+    override directories) and False when read from the system default host context file.
+    Raises :class:`HostContextError` on missing explicit ``LU_HOST_CONTEXT``, untrusted
+    permissions, malformed JSON, or unrecognized schema. A sandbox ``/dev/null`` bind-mask
+    on the default system path (when ``LU_HOST_CONTEXT`` is unset) is treated as absent.
+    """
+    environ = os.environ if env is None else env
+    source, override = _binding_source(environ)
+    if not override and _is_masked_devnull(source):
+        return None, False
+    try:
+        raw = _read(source, override=override)
+    except HostContextError as exc:
+        if exc.code == "missing_context" and not override:
+            return None, False
+        raise
+    if isinstance(raw, dict):
+        if raw.get("schema") == SCHEMA:
+            if "config_dir" in raw:
+                return _path(raw["config_dir"], "config_dir"), override
+            return None, override
+        if raw.get("schema") == _SANDBOX_STATE_SCHEMA:
+            row = _sandbox_state_row(raw, override=override)
+            if "config_dir" in row:
+                return _path(row["config_dir"], "config_dir"), override
+            return None, override
+    raise HostContextError("invalid_schema", "unrecognized host context schema")
+
+
 def _parse(raw: Any) -> HostContext:
     data = _object(
         raw, "context",
