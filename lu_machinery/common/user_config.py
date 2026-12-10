@@ -46,7 +46,9 @@ def config_dir(environ: Mapping[str, str] | None = None) -> Path:
     return config_root(environ) / CONFIG_DIR_NAME
 
 
-def _absent(path: Path) -> bool:
+def absent(path: Path) -> bool:
+    """Whether ``path`` is absent: only "no such file" counts. Any other lookup error means present, so the
+    reader meets that error instead of switching copies or treating its configuration as missing."""
     try:
         os.lstat(path)
     except FileNotFoundError:
@@ -61,7 +63,7 @@ def config_path(name: str, environ: Mapping[str, str] | None = None) -> Path:
     root = config_root(environ)
     current = root / CONFIG_DIR_NAME / name
     legacy = root / LEGACY_CONFIG_DIR_NAME / name
-    if _absent(current) and not _absent(legacy):
+    if absent(current) and not absent(legacy):
         return legacy
     return current
 
@@ -75,10 +77,10 @@ def moved_entry(path: Path, name: str, environ: Mapping[str, str] | None = None)
     treating its configuration as absent.
     """
     root = config_root(environ)
-    if path != root / LEGACY_CONFIG_DIR_NAME / name or not _absent(path):
+    if path != root / LEGACY_CONFIG_DIR_NAME / name or not absent(path):
         return None
     current = root / CONFIG_DIR_NAME / name
-    return None if _absent(current) else current
+    return None if absent(current) else current
 
 
 def config_file(environ: Mapping[str, str] | None, override: str, name: str) -> Path | None:

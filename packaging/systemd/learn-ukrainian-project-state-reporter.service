@@ -18,16 +18,16 @@ Environment=PATH=/usr/local/bin:/usr/bin:/bin
 EnvironmentFile=-%h/.config/learn-ukrainian/machinery.env
 EnvironmentFile=-%h/.config/machinery/machinery.env
 # "-" also hides a file systemd cannot read or parse, which would leave the other file's values in force.
-# So before the start the configured interpreter (as below) checks the effect: each settings file is absent
-# (lstat finds no such file: the rule of lu_machinery/common/user_config.py) or a readable regular UTF-8
-# file whose plain KEY=VALUE lines, the new file's over the old one's, are all in the environment systemd
-# built. A lookup error, a dangling link, or a setting systemd dropped (a byte order mark, a NUL, a parse
-# error) stops the start. chr() spells the newline and the characters that would need a quote or escape.
-ExecStartPre=/bin/sh -c '"$${LEARN_UKRAINIAN_PYTHON:?is not set}" -I -c "$$0" "$$@" || { echo "machinery.env is present but not a readable regular file whose settings systemd loaded" >&2; exit 1; }' "exec(chr(10).join(['import os, stat, sys', 'def text(p):', ' try: os.lstat(p)', ' except FileNotFoundError: return None', ' fd = os.open(p, os.O_RDONLY | os.O_NONBLOCK | os.O_CLOEXEC)', ' try:', '  if not stat.S_ISREG(os.fstat(fd).st_mode): raise ValueError', '  return bytes().join(iter(lambda: os.read(fd, 65536), bytes())).decode()', ' finally: os.close(fd)', 'def settings(t):', ' for line in t.split(chr(10)):', '  line = line.strip()', '  if line and line[0] not in chr(35) + chr(59):', '   key, sep, value = line.partition(chr(61))', '   if not sep: raise ValueError', '   yield key.strip(), value.strip()', 'try:', ' want = {}', ' for p in reversed(sys.argv[1:]):', '  t = text(p)', '  if t is not None: want.update(settings(t))', ' ok = all(os.environ.get(k) == v for k, v in want.items())', 'except (OSError, ValueError): ok = False', 'sys.exit(not ok)']))" %h/.config/machinery/machinery.env %h/.config/learn-ukrainian/machinery.env
+# So the start first checks, in the very environment it then hands the reporter: each settings file is
+# absent (lstat finds no such file: the rule of lu_machinery/common/user_config.py) or a readable regular
+# UTF-8 file with no byte order mark and no NUL, and every KEY=VALUE line of them, the new file's over the
+# old one's, is in that environment, as written or as systemd unquotes it. A lookup error, a dangling link,
+# or a setting systemd dropped stops the start, with the message given as the program's first argument.
 # The wrapper is the installed package resource; it changes to LU_PRODUCT_ROOT itself. The shell
 # runs the interpreter by its quoted path, so any absolute path works (env would take a path
-# holding "=" for an assignment). "$$" is systemd's literal "$".
-ExecStart=/bin/sh -c 'exec "$${LEARN_UKRAINIAN_PYTHON:?is not set}" -I -c "$$0" "$$@"' 'import os,sys; from importlib.resources import files; os.execvp("bash", ["bash", "--noprofile", "--norc", str(files("lu_machinery.orchestration").joinpath("run_project_state_reporter.sh")), *sys.argv[1:]])'
+# holding "=" for an assignment). "$$" is systemd's literal "$"; chr() spells the newline and the characters
+# that would need a quote or escape.
+ExecStart=/bin/sh -c 'exec "$${LEARN_UKRAINIAN_PYTHON:?is not set}" -I -c "$$0" "$$@"' 'exec(chr(10).join(["import os, shlex, stat, sys", "def text(p):", " try: os.lstat(p)", " except FileNotFoundError: return None", " fd = os.open(p, os.O_RDONLY | os.O_NONBLOCK | os.O_CLOEXEC)", " try:", "  if not stat.S_ISREG(os.fstat(fd).st_mode): raise ValueError", "  data = bytes().join(iter(lambda: os.read(fd, 65536), bytes()))", " finally: os.close(fd)", " if data.startswith(bytes((239, 187, 191))) or bytes(1) in data: raise ValueError", " return data.decode()", "def forms(value):", " try: words = shlex.split(value)", " except ValueError: words = []", " return {value, *words} if len(words) == 1 else {value}", "def settings(t):", " for line in t.split(chr(10)):", "  line = line.strip()", "  if line and line[0] not in chr(35) + chr(59):", "   key, sep, value = line.partition(chr(61))", "   if not sep: raise ValueError", "   yield key.strip(), forms(value.strip())", "try:", " want = {}", " for p in reversed(sys.argv[2:]):", "  t = text(p)", "  if t is not None: want.update(settings(t))", " ok = all(os.environ.get(k) in v for k, v in want.items())", "except (OSError, ValueError): ok = False", "if not ok: sys.exit(sys.argv[1])"])); from importlib.resources import files; os.execvp("bash", ["bash", "--noprofile", "--norc", str(files("lu_machinery.orchestration").joinpath("run_project_state_reporter.sh"))])' "machinery.env is present but not a readable regular file whose settings systemd loaded" %h/.config/machinery/machinery.env %h/.config/learn-ukrainian/machinery.env
 
 [Install]
 WantedBy=multi-user.target

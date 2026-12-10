@@ -266,7 +266,8 @@ def _systemd_exec_start(home: Path) -> subprocess.CompletedProcess[str]:
             if line.strip() and not line.startswith("#"):
                 key, value = line.split("=", 1)
                 if re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", key):  # systemd ignores a byte-order-marked name
-                    env[key] = value
+                    words = shlex.split(value)  # systemd unquotes a quoted value as the shell does
+                    env[key] = words[0] if len(words) == 1 else value
     (cwd,) = unit.get("WorkingDirectory", ["%h"])
 
     def run(command: str) -> subprocess.CompletedProcess[str]:
@@ -291,9 +292,9 @@ def _systemd_exec_start(home: Path) -> subprocess.CompletedProcess[str]:
     return run(command)
 
 
-# Programs the unit hands the configured interpreter that a stand-in interpreter runs for real: the wrapper
-# bootstrap (ExecStart) and the settings-file check (ExecStartPre). Anything else it records.
-_REAL_PROGRAMS = ("run_project_state_reporter.sh", "S_ISREG")
+# Programs the unit hands the configured interpreter that a stand-in interpreter runs for real: the settings
+# check and wrapper bootstrap (ExecStart). Anything else it records.
+_REAL_PROGRAMS = ("run_project_state_reporter.sh",)
 
 
 def _systemd_home(tmp_path: Path) -> Path:
@@ -455,6 +456,7 @@ def test_reporter_unit_starts_a_configured_interpreter_whose_path_holds_an_equal
         "invalid-utf8-machinery",
         "bom-machinery",
         "nul-machinery",
+        "quoted-learn-ukrainian",
     ],
 )
 def test_reporter_unit_loses_its_settings_file_across_the_config_directory_rename(tmp_path: Path, layout, present) -> None:
@@ -469,6 +471,8 @@ def test_reporter_unit_loses_its_settings_file_across_the_config_directory_renam
     ``bom-machinery``, defect class: systemd ignores the first setting of a valid UTF-8 new file saved with a
     byte order mark, so the old file's interpreter starts the unit. ``nul-machinery``, defect class: systemd
     drops a whole valid UTF-8 new file that holds a NUL byte, so the old file's values start the unit.
+    ``quoted-learn-ukrainian``, defect class: the settings check refuses an old file whose values use systemd's
+    quoting, so a working setup stops starting after the upgrade.
     """
     home = _systemd_home(tmp_path)
     record = tmp_path / "started.json"
@@ -490,11 +494,13 @@ def test_reporter_unit_loses_its_settings_file_across_the_config_directory_renam
         "invalid-utf8-machinery": {"learn-ukrainian": configured, "machinery": stale},
         "bom-machinery": {"learn-ukrainian": stale, "machinery": configured},
         "nul-machinery": {"learn-ukrainian": stale, "machinery": configured},
+        "quoted-learn-ukrainian": {"learn-ukrainian": configured},
     }[present]
+    quote = '"' if present == "quoted-learn-ukrainian" else ""
     for directory, values in files.items():
         env_file = home / ".config" / directory / "machinery.env"
         env_file.parent.mkdir(parents=True)
-        env_file.write_text("".join(f"{key}={value}\n" for key, value in values.items()), encoding="utf-8")
+        env_file.write_text("".join(f"{key}={quote}{value}{quote}\n" for key, value in values.items()), encoding="utf-8")
     if present == "invalid-utf8-machinery":
         (home / ".config" / "machinery" / "machinery.env").write_bytes(b"LU_PRODUCT_ROOT=/\xff\n")
         result = _systemd_exec_start(home)
@@ -711,12 +717,16 @@ def test_linked_worktree_entry_refuses_an_unresolvable_primary(
 def test_reporter_unit_takes_every_root_from_the_required_settings_file(tmp_path: Path) -> None:
     """Defect class: a packaged unit that hardcodes where the product checkout or its interpreter lives."""
     unit = _unit_lines()
-    assert unit["ExecStart"] == [
-        "/bin/sh -c 'exec \"$${LEARN_UKRAINIAN_PYTHON:?is not set}\" -I -c \"$$0\" \"$$@\"' "
-        "'import os,sys; from importlib.resources import files; "
-        'os.execvp("bash", ["bash", "--noprofile", "--norc", str(files("lu_machinery.orchestration")'
-        '.joinpath("run_project_state_reporter.sh")), *sys.argv[1:]])\''
-    ]
+    (command,) = unit["ExecStart"]
+    shell, program, message, *settings = shlex.split(command)[2:]
+    assert shell == 'exec "$${LEARN_UKRAINIAN_PYTHON:?is not set}" -I -c "$$0" "$$@"'
+    assert program.endswith(
+        '; from importlib.resources import files; os.execvp("bash", ["bash", "--noprofile", "--norc", '
+        'str(files("lu_machinery.orchestration").joinpath("run_project_state_reporter.sh"))])'
+    )
+    assert message.startswith("machinery.env is present but not a readable regular file")
+    assert settings == ["%h/.config/machinery/machinery.env", "%h/.config/learn-ukrainian/machinery.env"]
+    assert "ExecStartPre" not in unit
     assert "WorkingDirectory" not in unit
     assert unit["AssertPathExists"] == [
         "|%h/.config/machinery/machinery.env", "|%h/.config/learn-ukrainian/machinery.env",

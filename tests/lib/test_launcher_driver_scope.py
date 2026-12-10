@@ -1440,8 +1440,15 @@ def test_bash_config_file_drifts_from_the_python_user_config_rule(tmp_path: Path
     (EACCES, ENOTDIR) is read as absence, so the old directory's file is used.
     ``machinery-link-to-unsearchable``, defect class: a lookup error behind a directory link is read as
     absence. ``machinery-dangling-link`` keeps the real absence through a broken directory link.
+    For the three lookup-error layouts, defect class: a reader takes the selected but unreadable new entry for
+    absent and silently applies its defaults (built-in driver limits, admission limits, a one-account AGY fleet)
+    where the old directory's settings applied before the rename.
     """
+    from lu_machinery.agent_runtime import agy_accounts
     from lu_machinery.common import user_config
+    from lu_machinery.orchestration import dispatch_admission
+
+    lookup_error = present in ("machinery-unsearchable", "machinery-not-a-dir", "machinery-link-to-unsearchable")
 
     if present in ("machinery-unsearchable", "machinery-link-to-unsearchable") and os.geteuid() == 0:
         pytest.skip("root searches any directory")
@@ -1480,6 +1487,16 @@ def test_bash_config_file_drifts_from_the_python_user_config_rule(tmp_path: Path
         result = subprocess.run(["bash", "--noprofile", "--norc", "-c", script], env=env, capture_output=True,
                                 text=True, timeout=30, check=False)
         python_choice = str(user_config.config_path("driver-scope.env", env))
+        if lookup_error:
+            loaded = subprocess.run(
+                ["bash", "--noprofile", "--norc", "-c", script.replace("driver_scope_config_file", "driver_scope_load_config")],
+                env=env, capture_output=True, text=True, timeout=30, check=False,
+            )
+            assert loaded.returncode == 6, loaded.stderr
+            assert "DRIVER_SCOPE_REFUSED reason=config-unreadable" in loaded.stderr
+            with pytest.raises(ValueError, match="present but cannot be read"):
+                dispatch_admission.read_admission_env_file(user_config.config_path("dispatch-admission.env", env))
+            assert agy_accounts.agy_accounts_configured(env)
     finally:
         if present == "machinery-unsearchable":
             (root / "machinery").chmod(0o700)

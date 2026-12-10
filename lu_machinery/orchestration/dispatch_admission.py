@@ -1011,13 +1011,19 @@ def admission_env_file(environ: Mapping[str, str], *, live: bool) -> Path | None
 
 
 def read_admission_env_file(path: Path | None) -> dict[str, str]:
-    """Threshold variables from a deployment env file; missing or unreadable reads as empty."""
+    """Threshold variables from a deployment env file; an absent file reads as empty.
+
+    Only "no such file" is absent (``user_config.absent``). A present file that cannot be read raises
+    ``ValueError``, so admission refuses instead of applying the built-in limits.
+    """
     if path is None:
         return {}
     try:
         text = path.read_text(encoding="utf-8")
-    except OSError:
-        return {}
+    except OSError as exc:
+        if user_config.absent(path):
+            return {}
+        raise ValueError(f"the deployment env file {path.name} is present but cannot be read ({exc.strerror})") from None
     return parse_admission_env(text, _THRESHOLD_ENV_NAMES)
 
 

@@ -811,10 +811,38 @@ def _fleet_plane() -> Path:
         raise Refused("FLEET_COMMS_ROOT cannot be resolved as Fleet resolves it") from None
 
 
+def _config_dirs() -> list[Path]:
+    """The machinery user config directories (account bindings, the agent GitHub app key), new and old name,
+    where they resolve: a linked directory is its target (user_config, #2405)."""
+    root = user_config.config_root()
+    return [Path(os.path.realpath(root / name)) for name in (user_config.CONFIG_DIR_NAME,
+                                                              user_config.LEGACY_CONFIG_DIR_NAME)]
+
+
+def _prepare_config_dirs(masks: list[Path], restores: list[Path]) -> None:
+    """Create each user config directory the view would not already hide, so its mask exists from launch.
+
+    A directory created while a worker runs (a host move, a first account setup) is then under the mask
+    instead of showing through the read-only host view. Only the two directories are masked, never their
+    root, which may hold a checkout or a toolchain the worker reads; a read path inside one refuses.
+    """
+    for directory in _config_dirs():
+        if any(path.is_relative_to(directory) for path in restores):
+            raise Refused("a path the worker reads lies inside a user config directory")
+        if _hidden(directory, masks, restores) or os.path.lexists(directory):
+            continue
+        try:
+            directory.mkdir(mode=0o700, parents=True)
+        except FileExistsError:
+            pass
+        except OSError as exc:
+            raise Refused(f"a user config directory cannot be created to hide it ({exc.strerror})") from None
+
+
 def _private_state(checkouts: list[Path]) -> list[Path]:
     """Host state no worker reads (decision A4): the task store, the Fleet Comms plane, the scratch root that
     holds every task's private layers, each checkout's private runtime state (``_CHECKOUT_PRIVATE``) and the
-    user config root that holds the machinery directories (account bindings, the agent GitHub app key)."""
+    machinery user config directories (``_config_dirs``, created by ``_prepare_config_dirs``)."""
     from lu_machinery.common.task_store_paths import tasks_dir
 
     # Empty each root where its readers resolve it.
@@ -822,9 +850,9 @@ def _private_state(checkouts: list[Path]) -> list[Path]:
     with contextlib.suppress(OSError, ValueError):
         candidates.append(Path(os.path.realpath(tasks_dir())))
     candidates.append(_fleet_plane())
-    # The whole user config root, as the home mask hides ~/.config, so a directory created there while a
-    # worker runs is hidden too. Under the default root the home mask already covers it (user_config, #2405).
-    candidates.append(Path(os.path.realpath(user_config.config_root())))
+    # Under the default root the home mask already covers them; a custom XDG_CONFIG_HOME outside home or a
+    # linked directory does not.
+    candidates += _config_dirs()
     for checkout in checkouts:
         for name in _CHECKOUT_PRIVATE:
             path = checkout / name
@@ -1936,6 +1964,7 @@ class _Boundary:
                                      state_dir / ".codex-schemas" / f"{self.args.task_id}.json") if path.is_file()]
         base_masks, base_restores = [*_MASKED_ROOTS, *data, home], [*toolchain, *checkouts]
         context_path = Path(os.environ.get(host_context.CONTEXT_ENV, str(host_context.DEFAULT_PATH)))
+        _prepare_config_dirs(base_masks, base_restores)
         sensitive = _private_state(checkouts)
         if state_dir is not None:
             peer_state = Path(self.args.placement_state)

@@ -187,7 +187,9 @@ Per-session driver limits come from, in order:
    `driver-scope.env` in the machinery [user config directory](user-config-directory.md)
    (`$XDG_CONFIG_HOME/machinery`, else `$HOME/.config/machinery`). It holds
    `KEY=VALUE` lines with the same four keys and is parsed, never sourced. Other
-   keys and malformed lines are ignored;
+   keys and malformed lines are ignored. Only an absent file ("no such file")
+   means none; a present file that cannot be looked up or read refuses with
+   `config-unreadable` rather than falling back;
 3. built-in generic fallbacks. They are deliberately conservative and are not
    sized for any host, so a deployment that relies on them gets tight limits,
    not loose ones.

@@ -134,11 +134,16 @@ driver_scope_config_file() {
 }
 
 driver_scope_load_config() {
-  # KEY=VALUE lines, parsed and never sourced; the environment wins.
-  local file
+  # KEY=VALUE lines, parsed and never sourced; the environment wins. Only an absent file ("no such file",
+  # the rule of driver_scope_absent) means none. A present file that is not a readable regular file
+  # refuses, so a lookup or read error never falls back to the built-in limits.
+  local file probe
   file="$(driver_scope_config_file)"
+  probe="$file"
+  case "$probe" in /*) ;; *) probe="$PWD/$probe" ;; esac
+  driver_scope_absent "$probe" && return 0
   local key value
-  [ -f "$file" ] && [ -r "$file" ] || return 0
+  [ -f "$file" ] && [ -r "$file" ] || { driver_scope_refuse config-unreadable; return 6; }
   while IFS='=' read -r key value || [ -n "$key" ]; do
     case "$key" in
       LU_DRIVER_MEMORY_HIGH|LU_DRIVER_MEMORY_MAX|LU_DRIVER_MEMORY_SWAP_MAX|LU_DRIVER_PYTEST_MAX_WORKERS) ;;
@@ -146,7 +151,7 @@ driver_scope_load_config() {
     esac
     [[ "$value" =~ ^[0-9]{1,15}$ ]] || continue
     [ -n "${!key:-}" ] || printf -v "$key" '%s' "$value"
-  done < "$file"
+  done < "$file" || { driver_scope_refuse config-unreadable; return 6; }
 }
 
 driver_scope_mem_total() {
@@ -161,7 +166,7 @@ driver_scope_mem_total() {
 driver_scope_config() {
   # One configuration point, byte values: environment, then config file, then
   # the generic fallbacks. High < Max <= MemTotal and swap <= Max.
-  driver_scope_load_config
+  driver_scope_load_config || return 6
   DS_HIGH="${LU_DRIVER_MEMORY_HIGH:-$DS_FALLBACK_HIGH}"
   DS_MAX="${LU_DRIVER_MEMORY_MAX:-$DS_FALLBACK_MAX}"
   DS_SWAP="${LU_DRIVER_MEMORY_SWAP_MAX:-$DS_FALLBACK_SWAP}"

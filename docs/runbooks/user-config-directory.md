@@ -21,7 +21,9 @@ Each file is looked up on its own:
 
 Only "no such file" counts as absent. If the entry in `machinery/` cannot be checked (a directory
 that cannot be searched, for example) or is a broken link, the reader meets that error. It never
-quietly takes the old copy.
+quietly takes the old copy, and it never treats that entry as missing: the launcher's driver limits
+(`DRIVER_SCOPE_REFUSED reason=config-unreadable`) and dispatch admission refuse instead of applying
+built-in limits, and AGY account b stays configured and refuses with its typed reason.
 
 A reader whose missing file means "off" (scanner needles, the CTO safe mode, model pauses and role
 bans) that finds the old entry gone between finding and reading it reads the `machinery/` entry
@@ -35,13 +37,14 @@ a private config root still sees the operator's pauses, role bans and the CTO se
 
 The reporter unit cannot choose one file, so it reads both: the unit starts if either
 `machinery.env` exists. It loads the old file first and the new one second, so a value set in both
-comes from the new file. Before the start, a check on the configured interpreter applies the resolver's
-rule to both files and then checks the effect: each file must be absent ("no such file") or a readable
-regular UTF-8 file, and every plain `KEY=VALUE` line in them (the new file's over the old one's) must
-be in the environment systemd built. A file that cannot be looked up (a directory without search
-permission, for example), a broken link, an unreadable file, or a setting systemd dropped (a byte order
-mark, a NUL byte, a quoted or continued value) stops the start, rather than being skipped. Write the
-file as plain `KEY=VALUE` lines.
+comes from the new file. The start itself, on the configured interpreter and before it hands over to
+the reporter, applies the resolver's rule to both files and then checks the effect in the environment
+the reporter gets: each file must be absent ("no such file") or a readable regular UTF-8 file without a
+byte order mark or a NUL byte, and every `KEY=VALUE` line in them (the new file's over the old one's)
+must be in that environment, as written or as systemd unquotes it (`KEY="a value"`). A file that cannot
+be looked up (a directory without search permission, for example), a broken link, an unreadable file,
+or a setting systemd dropped stops the start, rather than being skipped. A line continued with a
+backslash also stops it.
 
 ## Files
 
@@ -52,7 +55,11 @@ file as plain `KEY=VALUE` lines.
 (the Monitor unit's optional `monitor.env` is commented out in the template).
 
 The AGY write sandbox hides both directories from the provider, and AGY read-only inputs are refused
-from both, under a custom `$XDG_CONFIG_HOME` as well as under `$HOME/.config`.
+from both, under a custom `$XDG_CONFIG_HOME` as well as under `$HOME/.config`. Native read-only
+workers hide both directories where they resolve (a linked directory at its target), not their
+root, which may hold a checkout. The dispatcher creates a missing one (mode 0700) before the worker
+starts, so a file a host move or an account setup puts there later stays hidden; a path the worker
+must read inside one refuses the launch.
 
 ## Moving a host
 

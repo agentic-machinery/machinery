@@ -96,8 +96,9 @@ def agy_accounts_configured(environ: Mapping[str, str] | None = None) -> bool:
     silently vanishing.
     """
     path = accounts_file(environ)
-    # A relative override counts as configured, so account b shows and refuses instead of vanishing.
-    return path is not None and (not path.is_absolute() or os.path.lexists(path))
+    # A relative override counts as configured, so account b shows and refuses instead of vanishing. So does
+    # an entry whose lookup fails other than "no such file" (user_config's rule): the binding reader refuses it.
+    return path is not None and (not path.is_absolute() or not user_config.absent(path))
 
 
 def configured_agy_accounts(environ: Mapping[str, str] | None = None) -> tuple[str, ...]:
