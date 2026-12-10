@@ -12,9 +12,11 @@ closes that observation gap for every shell call. The payload's
   every checkout, the configured primary and the product's primary).
 * PostToolUse (and Claude's PostToolUseFailure, where Claude routes a non-zero
   exit) compares again. Paths dirty now but not before are recorded with the
-  command, session and tool-use ids outside the repository, and the hook exits
-  2 so the agent sees the paths, the command and the cleanup command for
-  exactly those files (``scripts.hygiene.primary_dirt_cleanup``).
+  command, session and tool-use ids and the writing dispatch task outside the
+  repository, and the hook exits 2 so the agent sees the paths, the command and
+  the cleanup command for exactly those files (``scripts.hygiene.primary_dirt_cleanup``).
+  A checkout on a protected branch that is not a configured primary checkout
+  (a worker's scratch clone, for example) is reported under its own heading.
 
 With a resolved product root, the hook refuses nothing: the call already ran when the post phase fires, and
 a failing snapshot must not stall a session, so both phases fail open. An
@@ -113,11 +115,23 @@ def _report(records: list[dict], session_id: str) -> str:
     lines: list[str] = []
     for record in records:
         entries = record["entries"]
-        lines.append(
-            f"PRIMARY CHECKOUT DIRTIED during this shell call (audit-primary-checkout-dirt, #11253): "
-            f"{len(entries)} path(s) became dirty in the protected primary checkout {record['primary_root']} "
-            "between the snapshots before and after it."
-        )
+        # Only a checkout known not to be a configured primary gets the other heading; an
+        # unreadable configuration keeps the primary one.
+        configured = record.get("configured_primary") is not False
+        if configured:
+            lines.append(
+                f"PRIMARY CHECKOUT DIRTIED during this shell call (audit-primary-checkout-dirt, #11253): "
+                f"{len(entries)} path(s) became dirty in the protected primary checkout {record['primary_root']} "
+                "between the snapshots before and after it."
+            )
+        else:
+            lines.append(
+                f"MAIN-BRANCH CHECKOUT DIRTIED during this shell call (audit-primary-checkout-dirt, #11253): "
+                f"{len(entries)} path(s) became dirty in {record['primary_root']}, a checkout on a protected "
+                "branch that is not a configured primary checkout, between the snapshots before and after it."
+            )
+        if record.get("task_id"):
+            lines.append(f"  writer: dispatch task {record['task_id']} (agent {record.get('agent') or 'unknown'})")
         lines.append(f"  command: {record['command']}{' [truncated]' if record['command_truncated'] else ''}")
         lines.append(f"  cwd: {record['cwd']}")
         for entry in entries[:MAX_LISTED]:
@@ -138,10 +152,11 @@ def _report(records: list[dict], session_id: str) -> str:
                 "  Tracked changes are not removed by that command; restore them deliberately "
                 "(for example `git -C <primary> checkout -- <path>`) after checking nobody else made them."
             )
-        lines.append(
-            "  Fix the cause: write scratch output to absolute paths outside the primary checkout or "
-            "inside your dispatch worktree; never cd into the primary before a relative write."
-        )
+        if configured:
+            lines.append(
+                "  Fix the cause: write scratch output to absolute paths outside the primary checkout or "
+                "inside your dispatch worktree; never cd into the primary before a relative write."
+            )
     return "\n".join(lines) + "\n"
 
 

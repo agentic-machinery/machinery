@@ -16,6 +16,12 @@ attributed to an overlapping call. The cleanup command therefore refuses a
 file that another session's record also claims, and any file whose identity or
 content changed after the record was written.
 
+Each record names the writer: the dispatch task and agent the dispatcher bound
+to the session, when it runs as a dispatch worker. It also says whether the
+dirtied checkout is a configured primary checkout (the configured primary or
+the product's) or another checkout on a protected branch, such as a worker's
+scratch clone.
+
 Threat model: this is a safety net for honest-agent mistakes plus attribution.
 A malicious process running as the same user can bypass or falsify it (edit
 the state directory, write between snapshots, or skip the hooks entirely).
@@ -36,6 +42,7 @@ import contextlib
 import hashlib
 import json
 import os
+import re
 import secrets
 import stat
 import subprocess
@@ -61,6 +68,11 @@ MAX_GC_PER_CALL = 500
 # Bounded wait for a concurrent Git operation in the primary before the confirmation pass.
 SETTLE_TIMEOUT_S = 1.0
 SETTLE_POLL_S = 0.02
+# The dispatcher binds each worker to its task and agent (dispatcher/environment.py).
+DISPATCH_TASK_ENV = "LEARN_UKRAINIAN_DISPATCH_TASK_ID"
+DISPATCH_AGENT_ENV = "LEARN_UKRAINIAN_DISPATCH_AGENT"
+# The task-id grammar dispatch enforces (dispatcher/store.record_path); agent names fit it too.
+_DISPATCH_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,127}")
 
 
 class AuditError(RuntimeError):
@@ -218,6 +230,37 @@ def protected_primary_roots(candidates: Iterable[str | Path | None]) -> list[Pat
         except Exception:
             continue
     return roots
+
+
+def configured_primary_roots(env: Mapping[str, str]) -> frozenset[Path] | None:
+    """Main roots of the configured primary and the product checkout, or None when unknown.
+
+    A product that is not a Git checkout adds nothing. Any other failure to read
+    the configuration returns None, so a caller never calls a root unconfigured
+    on a guess.
+    """
+    from lu_machinery.common.repo_root import configured_primary_root, product_root
+
+    roots: set[Path] = set()
+    try:
+        primary = configured_primary_root(env)
+        if primary is not None:
+            roots.add(wc.resolve_main_root(primary))
+        with contextlib.suppress(wc.NotAGitRepositoryError):
+            roots.add(wc.resolve_main_root(product_root(env=env)))
+    except Exception:
+        return None
+    return frozenset(roots) or None
+
+
+def dispatch_writer(env: Mapping[str, str]) -> tuple[str | None, str | None]:
+    """The dispatch task id and agent bound to this process; None for each unset or malformed one."""
+
+    def bound(name: str) -> str | None:
+        value = env.get(name, "")
+        return value if _DISPATCH_NAME.fullmatch(value) and ".." not in value else None
+
+    return bound(DISPATCH_TASK_ENV), bound(DISPATCH_AGENT_ENV)
 
 
 # ---------------------------------------------------------------------------
@@ -415,6 +458,11 @@ def finish_call(
         unaudited[str(root_text)] = f"pre-call snapshot failed: {reason}"
 
     truncated = len(command) > MAX_COMMAND_CHARS
+    task_id, agent = dispatch_writer(env)
+    # The X-Agent trailer the dispatcher asks its workers to write is <agent>/<task id>.
+    x_agent = f"{agent}/{task_id}" if task_id and agent else env.get("LU_X_AGENT_TRAILER", "")
+    configured: frozenset[Path] | None = None
+    configured_read = False
     for root_text, before in snapshot["roots"].items():
         root = Path(root_text)
         try:
@@ -450,6 +498,8 @@ def finish_call(
                     "fingerprint": fingerprint(root, relpath) if with_fingerprint else None,
                 }
             )
+        if not configured_read:
+            configured, configured_read = configured_primary_roots(env), True
         record = {
             "schema": SCHEMA,
             "record_id": f"{datetime.now(UTC).strftime('%Y%m%dT%H%M%S%fZ')}-{secrets.token_hex(4)}",
@@ -457,11 +507,16 @@ def finish_call(
             "tool_use_id": tool_use_id,
             "hook_event_name": hook_event,
             "tool_name": tool_name,
-            "x_agent": env.get("LU_X_AGENT_TRAILER", ""),
+            "x_agent": x_agent,
+            "task_id": task_id,
+            "agent": agent,
             "command": command[:MAX_COMMAND_CHARS],
             "command_truncated": truncated,
             "cwd": cwd,
             "primary_root": root_text,
+            # False: a protected-branch checkout that is neither the configured primary nor
+            # the product's (a scratch clone, for example). None: the configuration is unreadable.
+            "configured_primary": None if configured is None else root in configured,
             "snapshot_taken_at": snapshot.get("created_at"),
             "created_at": utc_now(),
             "entries": entries,
@@ -475,7 +530,9 @@ def finish_call(
                 "record_id": record["record_id"],
                 "session_id": session_id,
                 "tool_use_id": tool_use_id,
+                "task_id": task_id,
                 "primary_root": root_text,
+                "configured_primary": record["configured_primary"],
                 "paths": new_paths[:50],
                 "path_count": len(new_paths),
                 "at": record["created_at"],
