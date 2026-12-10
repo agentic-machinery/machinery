@@ -944,8 +944,9 @@ def _dispatch(args) -> int:
                      and not binding and not args.cwd and not is_ukrainian_review(vars(args))
                      and not str(args.data_class or "").startswith("private-")
                      and not (agent == "opencode" and args.provider == SAVANT_PROVIDER))
+        placement_config = placement.PlacementConfiguration.load()
         placement_decision, peer_limit = host_admission.plan_placement(
-            server, job_class=f"{agent}:{args.mode}", eligible=placeable, dry_run=args.dry_run,
+            server, config=placement_config, job_class=f"{agent}:{args.mode}", eligible=placeable, dry_run=args.dry_run,
         )
         placed = placement_decision is not None and placement_decision.server != placement.MAIN
     # Absent unless given, so an omitted --read-path leaves every other route's advisory binding unchanged.
@@ -1444,7 +1445,7 @@ def _dispatch(args) -> int:
             record = store.new_record(spec, info, branch, sha, vars(args), binding=binding, admission_hold=hold)
             if placed:
                 record["placement_prepare"] = prepare_placement
-                record["placement_settings_file"] = os.environ[placement.SETTINGS_ENV]
+                record["placement_settings_file"] = placement_config.settings_file
             # A task dispatched from inside another task's run names that run, whose settlement then names it while
             # it still runs (worker._running_children, #12156).
             record.update(linkage)

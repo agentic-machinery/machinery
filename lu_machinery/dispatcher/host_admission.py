@@ -287,10 +287,12 @@ def check(mode, *, dry_run, disk_guard, force_reason=None, spec=None, orchestrat
     return decision
 
 
-def plan_placement(server: str | None, *, job_class: str, eligible: bool, dry_run: bool
-                   ) -> tuple[placement.Decision | None, int]:
+def plan_placement(
+    server: str | None, *, config: placement.PlacementConfiguration, job_class: str, eligible: bool, dry_run: bool,
+) -> tuple[placement.Decision | None, int]:
     """Resolve placement before admission. An explicit peer request cannot become a main run."""
-    config = placement.PlacementConfiguration.load()
+    if config.missing_default is not None and server not in (None, placement.MAIN):
+        raise placement.PlacementError("placement_disabled", f"no settings file at {config.missing_default}")
     if not config.settings.enabled or server == placement.MAIN:
         decision = placement.place(
             config.settings, task_class=placement.ClassReserve(job_class, 1, 1), snapshots=dict,
