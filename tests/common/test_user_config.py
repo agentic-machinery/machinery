@@ -164,3 +164,46 @@ def test_an_override_variable_is_never_replaced_by_the_fallback(roots, monkeypat
     monkeypatch.setenv("LU_CLAUDE_ACCOUNTS_FILE", override)
     result = user_config.config_file(None, "LU_CLAUDE_ACCOUNTS_FILE", "claude_accounts.json")
     assert result == (Path(override) if expected else None)
+
+
+_SAFE_MODE = '{"set_at": "2026-12-10T00:00:00Z", "reason": "outage", "generation": 1, "outage_id": "o-1"}'
+_MOVE_READERS = {
+    "opsec-needles": ("xdg", needles.NEEDLES_FILE_NAME, '{"schema_version": 1, "run_users": ["builder"]}',
+                      lambda: needles.load_needles().run_users == ("builder",)),
+    "cto-safe-mode": ("home", "cto-seat/safe-mode.json", _SAFE_MODE,
+                      lambda: (cto_safe_mode.read_state() or {}).get("outage_id") == "o-1"),
+    "model-pause": ("home", model_pause.POLICY_FILE_NAME, '{"pauses": [{"pattern": "claude-*"}]}',
+                    lambda: model_pause.load_policy() == {"pauses": [{"pattern": "claude-*"}]}),
+}
+
+
+def _role_policy_read() -> bool:
+    # The moved copy does not validate: only a reader that found it refuses; one that saw nothing allows.
+    with pytest.raises(model_pause.ModelRoleRefused, match="cannot be validated"):
+        model_pause.load_role_policy()
+    return True
+
+
+_MOVE_READERS["model-roles"] = ("home", model_pause.ROLE_POLICY_FILE_NAME, '{"bans": "unchecked"}', _role_policy_read)
+
+
+@pytest.mark.parametrize("reader", sorted(_MOVE_READERS))
+def test_a_host_move_between_resolution_and_read_switches_the_policy_off(roots, monkeypatch, reader) -> None:
+    """Defect class: a reader whose missing file means "off" resolves the old entry, the host move renames the
+    old directory to machinery before the read, and the reader treats its scanner needles, CTO safe mode,
+    model pauses or role bans as absent (#2405)."""
+    root, name, content, sees_content = _MOVE_READERS[reader]
+    legacy_dir = roots[root] / "learn-ukrainian"
+    (legacy_dir / name).parent.mkdir(parents=True)
+    (legacy_dir / name).write_text(content, encoding="utf-8")
+    resolve = user_config.config_path
+
+    def resolve_then_move(*args: object, **kwargs: object) -> Path:
+        path = resolve(*args, **kwargs)  # type: ignore[arg-type]
+        if legacy_dir.exists():
+            legacy_dir.rename(roots[root] / "machinery")
+        return path
+
+    monkeypatch.setattr(user_config, "config_path", resolve_then_move)
+    assert sees_content()
+    assert not legacy_dir.exists()

@@ -108,6 +108,8 @@ def load_needles(path: Path | None = None, *, environ: Mapping[str, str] | None 
         env = os.environ if environ is None else environ
         if path is None and env.get(ENV_NEEDLES_FILE):
             raise NeedlesError(f"{_LABEL}: configured override is absent")
+        if path is None and (moved := user_config.moved_entry(target, NEEDLES_FILE_NAME, env)) is not None:
+            return load_needles(moved, environ=environ)  # a host move renamed it just now (user_config)
         return Needles()
     if not target.is_file():
         raise NeedlesError(f"{_LABEL}: location exists but is not a readable regular file")

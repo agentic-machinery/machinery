@@ -64,7 +64,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 
 from lu_machinery import host_context
-from lu_machinery.common import json_depth
+from lu_machinery.common import json_depth, user_config
 from lu_machinery.common.repo_root import (
     ProductRootError,
     configured_interpreter,
@@ -441,8 +441,10 @@ def _inputs_from_spec(spec) -> list[dict]:
 
 
 def _under_credential(path: Path, home: Path) -> bool:
-    for relative in _HOST_SECRETS:
-        secret = home / relative
+    # The machinery user config directories also sit under a custom XDG config root (user_config).
+    config = user_config.config_root()
+    private = (config / user_config.CONFIG_DIR_NAME, config / user_config.LEGACY_CONFIG_DIR_NAME)
+    for secret in (*(home / relative for relative in _HOST_SECRETS), *private):
         candidates = [secret]
         with contextlib.suppress(OSError):
             candidates.append(secret.resolve(strict=True))

@@ -64,6 +64,18 @@ def safe_mode_file() -> Path:
     return user_config.config_path(value, {"HOME": str(home)})
 
 
+def _moved(path: Path) -> Path | None:
+    """The new entry when ``path`` is the old one and a host move has just renamed it (user_config)."""
+    value = config.CTO_SAFE_MODE_FILE
+    if os.path.isabs(value):
+        return None
+    try:
+        home = Path.home()
+    except (RuntimeError, KeyError):
+        return None
+    return user_config.moved_entry(path, value, {"HOME": str(home)})
+
+
 def _shown(path: Path | None) -> str:
     """The safe-mode location for a message, with the home directory written as ``~``."""
     if path is None:
@@ -110,7 +122,8 @@ def read_state(path: Path | None = None) -> dict | None:
     try:
         raw = _read_bounded(path)
     except FileNotFoundError:
-        return None
+        moved = _moved(path)
+        return None if moved is None else read_state(moved)
     except OSError as exc:
         # A symlink (dangling or not), FIFO, directory or foreign-owned entry is present but no state record.
         raise SafeModeError(f"cannot be read ({type(exc).__name__})") from None

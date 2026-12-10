@@ -63,6 +63,22 @@ def _home_config_path(name: str) -> Path:
     return user_config.config_path(name, {"HOME": str(Path.home())})
 
 
+def _moved_home_entry(path: Path, name: str) -> Path | None:
+    """The new entry when ``path`` is the old one and a host move has just renamed it (user_config)."""
+    return user_config.moved_entry(path, name, {"HOME": str(Path.home())})
+
+
+def _entry_present(path: Path) -> bool:
+    """True unless nothing, not even a dangling link, is at ``path``."""
+    try:
+        os.lstat(path)
+    except FileNotFoundError:
+        return False
+    except OSError:
+        return True
+    return True
+
+
 class ModelPausedRefused(MechanicalAdmissionRefused):
     """A requested model is paused by operator policy or out of plan headroom."""
 
@@ -106,10 +122,15 @@ def dispatch_roles(record: Mapping[str, Any], *, review: bool = False) -> frozen
 
 
 def load_role_policy(path: Path | None = None) -> dict[str, Any]:
-    """Missing means no role controls; unreadable or malformed fails closed."""
+    """Missing means no role controls; unreadable (a dangling link too) or malformed fails closed."""
+    target = path or role_policy_path()
     try:
-        raw = (path or role_policy_path()).read_text(encoding="utf-8")
+        raw = target.read_text(encoding="utf-8")
     except FileNotFoundError:
+        if path is None and (moved := _moved_home_entry(target, ROLE_POLICY_FILE_NAME)) is not None:
+            return load_role_policy(moved)
+        if _entry_present(target):
+            raise ModelRoleRefused("MODEL_ROLE_POLICY_INVALID: role policy cannot be read") from None
         return {"bans": [], "trials": []}
     except OSError:
         raise ModelRoleRefused("MODEL_ROLE_POLICY_INVALID: role policy cannot be read") from None
@@ -245,9 +266,26 @@ def policy_path() -> Path:
 
 
 def load_policy(path: Path | None = None) -> dict[str, Any]:
+    """Missing means no pauses; a present file that cannot be read (a dangling link too) refuses.
+
+    A file that reads but does not parse still yields no pauses, as before.
+    """
+    target = path or policy_path()
     try:
-        data = json_depth.loads((path or policy_path()).read_text(encoding="utf-8"), max_depth=512)
-    except (OSError, ValueError):
+        raw = target.read_text(encoding="utf-8")
+    except FileNotFoundError:
+        if path is None and (moved := _moved_home_entry(target, POLICY_FILE_NAME)) is not None:
+            return load_policy(moved)
+        if _entry_present(target):
+            raise ModelPausedRefused("MODEL_PAUSE_POLICY_UNREADABLE: pause policy cannot be read") from None
+        return {}
+    except OSError:
+        raise ModelPausedRefused("MODEL_PAUSE_POLICY_UNREADABLE: pause policy cannot be read") from None
+    except ValueError:  # not UTF-8: malformed, no pauses, as before
+        return {}
+    try:
+        data = json_depth.loads(raw, max_depth=512)
+    except ValueError:
         return {}
     return data if isinstance(data, dict) else {}
 

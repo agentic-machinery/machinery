@@ -23,13 +23,20 @@ Only "no such file" counts as absent. If the entry in `machinery/` cannot be che
 that cannot be searched, for example) or is a broken link, the reader meets that error. It never
 quietly takes the old copy.
 
+A reader whose missing file means "off" (scanner needles, the CTO safe mode, model pauses and role
+bans) that finds the old entry gone between finding and reading it reads the `machinery/` entry
+instead, so a host move cannot switch it off. A pause or role policy entry that is present but cannot
+be read (a broken link too) refuses dispatch; a pause file that reads but is not valid JSON still
+means no pauses, as before this change.
+
 Two files always use `$HOME/.config`, never `$XDG_CONFIG_HOME`, as they did before the rename:
 `model-pause.json` with `model-roles.json`, and `cto-seat/safe-mode.json`. A process that runs with
 a private config root still sees the operator's pauses, role bans and the CTO seat's safe mode.
 
 The reporter unit cannot choose one file, so it reads both: the unit starts if either
 `machinery.env` exists. It loads the old file first and the new one second, so a value set in both
-comes from the new file.
+comes from the new file. A `machinery.env` that is present in either directory but is not a readable
+regular file stops the start, rather than being skipped.
 
 ## Files
 
@@ -39,13 +46,21 @@ comes from the new file.
 `model-roles.json`, `cto-seat/safe-mode.json`, `agent-github-app/` and the reporter's `machinery.env`
 (the Monitor unit's optional `monitor.env` is commented out in the template).
 
-The AGY write sandbox hides both directories from the provider.
+The AGY write sandbox hides both directories from the provider, and AGY read-only inputs are refused
+from both, under a custom `$XDG_CONFIG_HOME` as well as under `$HOME/.config`.
 
 ## Moving a host
 
-After a release with the resolver is installed, move each file into `machinery/` with its mode and
-owner unchanged, then remove the old copy. A host can move file by file: each one is found wherever
-it is. Do not leave a different copy in both places; the new one wins, and the old one is ignored.
+After a release with the resolver is installed, move each file by copy, then delete:
+
+1. Copy the file (or the `cto-seat/` and `agent-github-app/` directory) into `machinery/` under a
+   temporary name, with its mode and owner unchanged (`cp -p`, `cp -pR` for a directory).
+2. Rename the copy to its real name. A rename is atomic, so no reader sees a partly written file;
+   from this point the new copy wins.
+3. Delete the old copy.
+
+A host can move file by file: each one is found wherever it is. Do not leave a different copy in both
+places; the new one wins, and the old one is ignored.
 
 Anything outside this repository that writes into the old directory must be pointed at the new one
 before the next release removes the fallback.

@@ -1428,22 +1428,48 @@ def test_driver_scope_caps_pytest_auto_workers(
     assert f"XDIST_AUTO:{expected}" in result.stdout
 
 
-@pytest.mark.parametrize("present", ["neither", "machinery", "learn-ukrainian", "both", "relative-xdg"])
+@pytest.mark.parametrize(
+    "present",
+    ["neither", "machinery", "learn-ukrainian", "both", "relative-xdg", "machinery-unsearchable", "machinery-not-a-dir"],
+)
 def test_bash_config_file_drifts_from_the_python_user_config_rule(tmp_path: Path, present: str) -> None:
-    """Defect class: the launcher's bash reader of driver-scope.env picks another file than user_config (#2405)."""
+    """Defect class: the launcher's bash reader of driver-scope.env picks another file than user_config (#2405).
+
+    ``machinery-unsearchable`` and ``machinery-not-a-dir``, defect class: a lookup error on the new entry
+    (EACCES, ENOTDIR) is read as absence, so the old directory's file is used.
+    """
     from lu_machinery.common import user_config
 
+    if present == "machinery-unsearchable" and os.geteuid() == 0:
+        pytest.skip("root searches any directory")
     home, xdg = tmp_path / "home", tmp_path / "xdg"
     env = {"PATH": os.defpath, "HOME": str(home), "XDG_CONFIG_HOME": "relative" if present == "relative-xdg" else str(xdg)}
     root = home / ".config" if present == "relative-xdg" else xdg
-    for directory in ("machinery", "learn-ukrainian"):
-        if present in (directory, "both", "relative-xdg") and not (present == "relative-xdg" and directory == "machinery"):
-            (root / directory).mkdir(parents=True)
-            (root / directory / "driver-scope.env").write_text("LU_DRIVER_PYTEST_MAX_WORKERS=3\n", encoding="utf-8")
+    written = {
+        "neither": (),
+        "machinery": ("machinery",),
+        "learn-ukrainian": ("learn-ukrainian",),
+        "both": ("machinery", "learn-ukrainian"),
+        "relative-xdg": ("learn-ukrainian",),
+        "machinery-unsearchable": ("machinery", "learn-ukrainian"),
+        "machinery-not-a-dir": ("learn-ukrainian",),
+    }[present]
+    for directory in written:
+        (root / directory).mkdir(parents=True)
+        (root / directory / "driver-scope.env").write_text("LU_DRIVER_PYTEST_MAX_WORKERS=3\n", encoding="utf-8")
+    if present == "machinery-not-a-dir":
+        (root / "machinery").write_text("", encoding="utf-8")
     script = f'. {shlex.quote(str(machinery_path("lib/driver_scope.sh")))} && driver_scope_config_file'
-    result = subprocess.run(["bash", "--noprofile", "--norc", "-c", script], env=env, capture_output=True,
-                            text=True, timeout=30, check=False)
+    if present == "machinery-unsearchable":
+        (root / "machinery").chmod(0)
+    try:
+        result = subprocess.run(["bash", "--noprofile", "--norc", "-c", script], env=env, capture_output=True,
+                                text=True, timeout=30, check=False)
+        python_choice = str(user_config.config_path("driver-scope.env", env))
+    finally:
+        if present == "machinery-unsearchable":
+            (root / "machinery").chmod(0o700)
     assert result.returncode == 0, result.stderr
-    assert result.stdout == str(user_config.config_path("driver-scope.env", env))
-    expected = "machinery" if present in ("neither", "machinery", "both") else "learn-ukrainian"
+    assert result.stdout == python_choice
+    expected = "learn-ukrainian" if present in ("learn-ukrainian", "relative-xdg") else "machinery"
     assert Path(result.stdout).parent.name == expected

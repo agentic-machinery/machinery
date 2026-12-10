@@ -78,6 +78,28 @@ DS_FALLBACK_MAX=3221225472
 DS_FALLBACK_SWAP=536870912
 DS_FALLBACK_PYTEST_WORKERS=2
 
+driver_scope_absent() {
+  # True only where lstat would fail with "no such file": the entry is missing and its nearest existing
+  # ancestor is a searchable directory, or a dangling link. A parent that cannot be searched or is not a
+  # directory is a lookup error, never absence (lu_machinery/common/user_config.py counts only ENOENT).
+  local path="$1" dir
+  if [ -e "$path" ] || [ -L "$path" ]; then
+    return 1
+  fi
+  dir="${path%/*}"
+  while [ -n "$dir" ]; do
+    if [ -L "$dir" ] && [ ! -e "$dir" ]; then
+      return 0
+    fi
+    if [ -e "$dir" ]; then
+      [ -d "$dir" ] && [ -x "$dir" ]
+      return
+    fi
+    dir="${dir%/*}"
+  done
+  return 0
+}
+
 driver_scope_config_file() {
   # LU_DRIVER_SCOPE_CONFIG, else driver-scope.env in the machinery user config directory, read from the
   # old learn-ukrainian directory only while the new one has no such entry (one release, #2405). This
@@ -89,7 +111,7 @@ driver_scope_config_file() {
   local root="${XDG_CONFIG_HOME:-}"
   case "$root" in /*) ;; *) root="$HOME/.config" ;; esac
   local current="$root/machinery/driver-scope.env" legacy="$root/learn-ukrainian/driver-scope.env"
-  if [ ! -e "$current" ] && [ ! -L "$current" ] && { [ -e "$legacy" ] || [ -L "$legacy" ]; }; then
+  if driver_scope_absent "$current" && ! driver_scope_absent "$legacy"; then
     printf '%s' "$legacy"
   else
     printf '%s' "$current"

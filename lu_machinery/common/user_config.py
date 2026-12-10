@@ -66,6 +66,21 @@ def config_path(name: str, environ: Mapping[str, str] | None = None) -> Path:
     return current
 
 
+def moved_entry(path: Path, name: str, environ: Mapping[str, str] | None = None) -> Path | None:
+    """The new entry of ``name`` when ``path`` is its old entry and that entry has just gone, else ``None``.
+
+    A host move puts each entry in the new directory and then removes the old one. A reader that
+    resolved the old entry just before the removal finds nothing there; a reader whose missing file means "off"
+    (scanner needles, the CTO safe mode, model pauses and role bans) reads this entry instead of
+    treating its configuration as absent.
+    """
+    root = config_root(environ)
+    if path != root / LEGACY_CONFIG_DIR_NAME / name or not _absent(path):
+        return None
+    current = root / CONFIG_DIR_NAME / name
+    return None if _absent(current) else current
+
+
 def config_file(environ: Mapping[str, str] | None, override: str, name: str) -> Path | None:
     """``override`` if set in the environment (empty means none), else :func:`config_path` of ``name``."""
     env = os.environ if environ is None else environ

@@ -1173,6 +1173,7 @@ def _hard_exclusion_reason(candidate: ReviewerCandidate, inputs: ResolverInputs)
     if candidate.route == "claude" and not account.resolved:
         return f"claude account unresolved: {account.refusal}"
     from lu_machinery.agent_runtime.model_pause import (
+        ModelPausedRefused,
         account_used_pct,
         policy_for_seat,
         refusal_reason,
@@ -1185,16 +1186,19 @@ def _hard_exclusion_reason(candidate: ReviewerCandidate, inputs: ResolverInputs)
     ):
         return restricted
 
-    paused = refusal_reason(
-        candidate_dispatch_model(candidate),
-        policy=policy_for_seat(
-            candidate.route,
-            review=True,
-            check_headroom=not inputs.structural,
-            plan_metered=not (candidate.route == "claude" and account.api_key),
-        ),
-        used_pct=account_used_pct(account),
-    )
+    try:
+        paused = refusal_reason(
+            candidate_dispatch_model(candidate),
+            policy=policy_for_seat(
+                candidate.route,
+                review=True,
+                check_headroom=not inputs.structural,
+                plan_metered=not (candidate.route == "claude" and account.api_key),
+            ),
+            used_pct=account_used_pct(account),
+        )
+    except ModelPausedRefused as exc:  # an unreadable pause policy excludes the seat, never admits it
+        return str(exc)
     if paused:
         return paused
     # Custom ladders and pins cannot fabricate review authority for a

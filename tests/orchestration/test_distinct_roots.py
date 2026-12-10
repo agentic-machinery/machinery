@@ -235,7 +235,8 @@ def _systemd_exec_start(home: Path) -> subprocess.CompletedProcess[str]:
     """Run the unit's ExecStart the way systemd does.
 
     AssertPathExists= (every plain one must hold, and at least one of those marked ``|``),
-    Environment= and EnvironmentFile= (``-`` marks it optional), ``%h``, a ``${NAME}`` word
+    Environment= and EnvironmentFile= (``-`` marks it optional and hides any read error), ExecStartPre=
+    (a failure stops the start and is returned), ``%h``, a ``${NAME}`` word
     expanded to exactly one argument (empty when unset), ``$$`` as a literal ``$``, and a user
     unit's default working directory, the home directory.
     """
@@ -253,28 +254,37 @@ def _systemd_exec_start(home: Path) -> subprocess.CompletedProcess[str]:
     for path in unit["EnvironmentFile"]:
         optional = path.startswith("-")
         env_file = Path(path.removeprefix("-").replace("%h", str(home)))
-        if not env_file.is_file():
+        try:
+            text = env_file.read_text(encoding="utf-8")
+        except OSError:
             assert optional, f"required EnvironmentFile missing: {env_file}"
             continue
-        for line in env_file.read_text(encoding="utf-8").splitlines():
+        for line in text.splitlines():
             if line.strip() and not line.startswith("#"):
                 key, value = line.split("=", 1)
                 env[key] = value
-    (command,) = unit["ExecStart"]
     (cwd,) = unit.get("WorkingDirectory", ["%h"])
-    argv = [
-        env.get(match.group(1), "") if (match := re.fullmatch(r"\$\{(\w+)\}", word)) else word.replace("$$", "$")
-        for word in shlex.split(command.replace("%h", str(home)))
-    ]
-    return subprocess.run(
-        argv,
-        cwd=cwd.replace("%h", str(home)),
-        env={"HOME": str(home), **env},
-        capture_output=True,
-        text=True,
-        timeout=60,
-        check=False,
-    )
+
+    def run(command: str) -> subprocess.CompletedProcess[str]:
+        argv = [
+            env.get(match.group(1), "") if (match := re.fullmatch(r"\$\{(\w+)\}", word)) else word.replace("$$", "$")
+            for word in shlex.split(command.replace("%h", str(home)))
+        ]
+        return subprocess.run(
+            argv,
+            cwd=cwd.replace("%h", str(home)),
+            env={"HOME": str(home), **env},
+            capture_output=True,
+            text=True,
+            timeout=60,
+            check=False,
+        )
+
+    for command in unit.get("ExecStartPre", []):
+        if (pre := run(command)).returncode != 0:
+            return pre
+    (command,) = unit["ExecStart"]
+    return run(command)
 
 
 def _systemd_home(tmp_path: Path) -> Path:
@@ -426,12 +436,13 @@ def test_reporter_unit_starts_a_configured_interpreter_whose_path_holds_an_equal
     assert json.loads(record.read_text(encoding="utf-8"))[-3:] == ["-m", "lu_machinery.api.project_state_local", "report"]
 
 
-@pytest.mark.parametrize("present", ["machinery", "learn-ukrainian", "both"])
+@pytest.mark.parametrize("present", ["learn-ukrainian", "both", "unreadable-machinery"])
 def test_reporter_unit_loses_its_settings_file_across_the_config_directory_rename(tmp_path: Path, layout, present) -> None:
     """Defect class: the reporter unit reads only one of the two user config directories during the rename (#2405).
 
     The settings file in the old directory alone must still start the unit, and with both present the
-    machinery directory's value must win.
+    machinery directory's value must win. ``unreadable-machinery``, defect class: an optional
+    EnvironmentFile hides a present but unreadable new file, so the unit starts with the old file's values.
     """
     home = _systemd_home(tmp_path)
     record = tmp_path / "started.json"
@@ -444,12 +455,25 @@ def test_reporter_unit_loses_its_settings_file_across_the_config_directory_renam
     )
     configured = {**_configured(layout, "public"), rr.INTERPRETER_ENV: str(stand_in)}
     stale = {**configured, rr.INTERPRETER_ENV: str(tmp_path / "stale" / "python")}
-    for directory in ("learn-ukrainian", "machinery"):
-        if present in (directory, "both"):
-            env_file = home / ".config" / directory / "machinery.env"
-            env_file.parent.mkdir(parents=True)
-            values = stale if present == "both" and directory == "learn-ukrainian" else configured
-            env_file.write_text("".join(f"{key}={value}\n" for key, value in values.items()), encoding="utf-8")
+    # The value that must not reach the unit: the old file's when both are present, the unreadable new file's otherwise.
+    files = {
+        "learn-ukrainian": {"learn-ukrainian": configured},
+        "both": {"learn-ukrainian": stale, "machinery": configured},
+        "unreadable-machinery": {"learn-ukrainian": configured, "machinery": stale},
+    }[present]
+    for directory, values in files.items():
+        env_file = home / ".config" / directory / "machinery.env"
+        env_file.parent.mkdir(parents=True)
+        env_file.write_text("".join(f"{key}={value}\n" for key, value in values.items()), encoding="utf-8")
+    if present == "unreadable-machinery":
+        if os.geteuid() == 0:
+            pytest.skip("root reads any file")
+        (home / ".config" / "machinery" / "machinery.env").chmod(0)
+        result = _systemd_exec_start(home)
+        assert result.returncode != 0
+        assert "machinery.env is present but not a readable regular file" in result.stderr
+        assert not record.exists()
+        return
     result = _systemd_exec_start(home)
     assert result.returncode == 0, result.stderr
     assert json.loads(record.read_text(encoding="utf-8"))[-3:] == ["-m", "lu_machinery.api.project_state_local", "report"]
