@@ -51,6 +51,8 @@ from lu_machinery.agent_runtime.usage import _iter_usage_records as _iter_usage_
 from lu_machinery.common import json_depth
 from lu_machinery.common.repo_root import machinery_path
 from lu_machinery.common.task_store_paths import read_cached_task_record
+from lu_machinery.config_layer import PACKAGED_SOURCE, config_cache_key
+from lu_machinery.config_layer.agent_defaults import AGENT_DEFAULTS_CONFIG, load_agent_defaults_resolution
 from lu_machinery.control_plane.storage import Authority, ControlPlaneError, StoreId, resolve_authority
 from lu_machinery.dispatcher.admission import review_typed
 from lu_machinery.dispatcher.types import StartRefusal
@@ -393,7 +395,7 @@ _LAST_USED_MODELS_CACHE_LOCK = Lock()
 _ADAPTER_ROSTER_CACHE_MAX = 8
 _ADAPTER_ROSTER_CACHE: OrderedDict[
     str,
-    tuple[tuple[tuple[str, int, int], ...], tuple[tuple[str, str, Any, tuple[str, ...]], ...]],
+    tuple[tuple[Any, ...], tuple[tuple[str, str, Any, tuple[str, ...]], ...]],
 ] = OrderedDict()
 _ADAPTER_ROSTER_CACHE_LOCK = Lock()
 _ORIG_USAGE_FILES = _usage_files
@@ -473,8 +475,15 @@ def _adapters_dir(ctx: MonitorContext) -> Path:
     return machinery_path("agent_runtime/adapters")
 
 
+def _agent_defaults_stat_key() -> tuple[Any, ...] | None:
+    try:
+        return config_cache_key(AGENT_DEFAULTS_CONFIG)
+    except Exception:
+        return None
+
+
 def _discover_adapter_specs(adapters_dir: Path) -> tuple[tuple[str, str, Any, tuple[str, ...]], ...]:
-    """Inspect adapter modules once per directory file-stamp signature."""
+    """Inspect adapter modules once per directory and ``agent_defaults.yaml`` file-stamp signature."""
     py_files = sorted(adapters_dir.glob("*.py")) if adapters_dir.is_dir() else []
     stamps: list[tuple[str, int, int]] = []
     for path in py_files:
@@ -486,8 +495,9 @@ def _discover_adapter_specs(adapters_dir: Path) -> tuple[tuple[str, str, Any, tu
             continue
         stamps.append((path.name, st.st_mtime_ns, st.st_size))
     dir_key = os.fspath(adapters_dir)
-    stamp_key = tuple(stamps)
-    use_cache = import_named_module is _ORIG_IMPORT_NAMED_MODULE
+    defaults_stamp = _agent_defaults_stat_key()
+    stamp_key: tuple[Any, ...] = (tuple(stamps), defaults_stamp)
+    use_cache = import_named_module is _ORIG_IMPORT_NAMED_MODULE and defaults_stamp is not None
     if use_cache:
         with _ADAPTER_ROSTER_CACHE_LOCK:
             cached = _ADAPTER_ROSTER_CACHE.get(dir_key)
@@ -556,11 +566,17 @@ def _discover_adapter_specs(adapters_dir: Path) -> tuple[tuple[str, str, Any, tu
 
 def list_runtime_agents(ctx: MonitorContext, unreadable: dict[str, int] | None = None) -> list[dict[str, Any]]:
     _refresh_agent_registry_if_changed()
+    defaults_res = load_agent_defaults_resolution()
+    defaults_agents = defaults_res.data.get("agents", {}) if isinstance(defaults_res.data, dict) else {}
     last_used = _last_used_agent_models(ctx=ctx, unreadable=unreadable)
     adapters_dir = _adapters_dir(ctx)
     agents: list[dict[str, Any]] = []
     for agent_name, binary, class_default, supported_modes in _discover_adapter_specs(adapters_dir):
-        registry_default = _registry_models.get(agent_name, class_default)
+        override_source = defaults_res.sources.get(f"agents.{agent_name}.default_model", PACKAGED_SOURCE)
+        if override_source != PACKAGED_SOURCE and isinstance(defaults_agents.get(agent_name), dict):
+            registry_default = defaults_agents[agent_name].get("default_model")
+        else:
+            registry_default = _registry_models.get(agent_name, class_default)
         last_model = last_used.get(agent_name)
         headroom_model = last_model or registry_default
         agents.append({

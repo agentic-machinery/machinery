@@ -497,6 +497,42 @@ def packaged_config_path(name: str) -> Path:
     return path
 
 
+def _stat_sig(path: Path) -> tuple[bool, int, int, int, int, int, int, int]:
+    try:
+        st = path.lstat()
+    except OSError:
+        return (False, 0, 0, 0, 0, 0, 0, 0)
+    return (True, st.st_dev, st.st_ino, st.st_mode, st.st_uid, st.st_size, st.st_mtime_ns, st.st_ctime_ns)
+
+
+def config_cache_key(
+    name: str,
+    *,
+    base_path: Path | None = None,
+    override_dir: Path | str | None = None,
+    env: Mapping[str, str] | None = None,
+) -> tuple[Any, ...]:
+    """Return a stat-validated cache key for ``name`` across packaged and override files.
+
+    Captures device, inode, mode, uid, size, mtime_ns, and ctime_ns for the packaged file,
+    the resolved override directory, and the override file so edits, replacements, permission
+    changes, and removals invalidate any in-process cache without a restart. Raises
+    :class:`ConfigTrustError` if the configured override directory string or host context is
+    invalid.
+    """
+    safe_name = _validate_filename(name)
+    packaged = packaged_config_path(safe_name) if base_path is None else Path(base_path)
+    resolved_dir, allow_user = resolve_override_dir(override_dir=override_dir, env=env)
+    return (
+        str(packaged),
+        _stat_sig(packaged),
+        str(resolved_dir) if resolved_dir is not None else None,
+        allow_user,
+        _stat_sig(resolved_dir) if resolved_dir is not None else None,
+        _stat_sig(resolved_dir / safe_name) if resolved_dir is not None else None,
+    )
+
+
 def load_config(
     name: str,
     *,
