@@ -563,6 +563,28 @@ def worktree_path_lock(repo: Path, path: Path, *, timeout: float | None = None):
     )
 
 
+def _worktree_config_enabled(repo: Path) -> bool:
+    """True when ``repo/.git/config`` already sets ``extensions.worktreeConfig = true``."""
+    try:
+        text = (repo / ".git" / "config").read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return False
+    in_extensions = False
+    value: str | None = None
+    for raw_line in text.splitlines():
+        line = raw_line.strip()
+        if not line or line[0] in "#;":
+            continue
+        if line.startswith("["):
+            in_extensions = line.lower() == "[extensions]"
+            continue
+        if in_extensions and "=" in line:
+            key, _, val = line.partition("=")
+            if key.strip().lower() == "worktreeconfig":
+                value = val.split("#", 1)[0].split(";", 1)[0].strip().lower()
+    return value == "true"
+
+
 def create_worktree(repo: Path, path: Path, branch: str, sha: str, *, full_checkout=False, sparse_include=(),
                     exact=False, registration: dict | None = None, creator_actor: str | None = None,
                     on_reserved=None, deploy_agents: bool = False) -> None:
@@ -596,7 +618,8 @@ def create_worktree(repo: Path, path: Path, branch: str, sha: str, *, full_check
         reserved = False
         try:
             with worktree_lock(repo, timeout=WORKTREE_LOCK_TIMEOUT):
-                run_git(repo, "config", "--local", "extensions.worktreeConfig", "true")
+                if not _worktree_config_enabled(repo):
+                    run_git(repo, "config", "--local", "extensions.worktreeConfig", "true")
                 if on_reserved is not None:
                     if os.path.lexists(path):
                         raise FileExistsError(f"worktree path already exists: {path}")
@@ -671,6 +694,16 @@ def _agent_deploy(root: Path, *args: str) -> str:
     return result.stdout
 
 
+def _agent_deploy_enrolled_with_head(root: Path, commit: str) -> tuple[bool, str]:
+    head = _checkout_head(root)
+    try:
+        enrolled = any(_git(root, "--no-replace-objects", "ls-tree", "--full-tree", "--name-only", tip, "--",
+                            AGENT_DEPLOY_DESCRIPTOR, isolate=True) for tip in dict.fromkeys((commit, head)))
+    except (OSError, subprocess.SubprocessError) as exc:
+        raise _git_failure("enrollment read", exc) from None
+    return enrolled, head
+
+
 def agent_deploy_enrolled(path: Path, commit: str) -> bool:
     """Whether the checkout at ``path`` is enrolled in the installed agent deployment.
 
@@ -679,13 +712,7 @@ def agent_deploy_enrolled(path: Path, commit: str) -> bool:
     (``--full-tree``), so no replace ref or worktree prefix the checkout's own configuration sets can hide it.
     A Git step that fails is ``agent_deploy_failed``.
     """
-    root = path.resolve()
-    head = _checkout_head(root)
-    try:
-        return any(_git(root, "--no-replace-objects", "ls-tree", "--full-tree", "--name-only", tip, "--",
-                        AGENT_DEPLOY_DESCRIPTOR, isolate=True) for tip in dict.fromkeys((commit, head)))
-    except (OSError, subprocess.SubprocessError) as exc:
-        raise _git_failure("enrollment read", exc) from None
+    return _agent_deploy_enrolled_with_head(path.resolve(), commit)[0]
 
 
 def _checkout_head(root: Path) -> str:
@@ -714,9 +741,10 @@ def deploy_agent_extensions(path: Path, commit: str) -> bool:
     excludes file, which the worker may not share), so the worker could commit it.
     """
     root = path.resolve()  # the deployer takes only the canonical checkout root
-    if not agent_deploy_enrolled(root, commit):
+    enrolled, head = _agent_deploy_enrolled_with_head(root, commit)
+    if not enrolled:
         return False
-    if (head := _checkout_head(root)) != commit:
+    if head != commit:
         raise ValueError(f"agent_deploy_failed: the checkout's HEAD {head[:12]} is not the task's start {commit[:12]}")
     _agent_deploy(root, "--inputs-commit", commit)
     verified = _agent_deploy(root, "--check", "--print-manifest", "--inputs-commit", commit)

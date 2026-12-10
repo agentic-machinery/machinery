@@ -1288,8 +1288,38 @@ def record_handoff_receipt(
     return receipt
 
 
-def list_tasks(status: str | None = None, include_archive=False, *, strict=False) -> list[dict]:
+def list_tasks(
+    status: str | None = None,
+    include_archive=False,
+    *,
+    strict=False,
+    active_only: bool = False,
+    statuses: frozenset[str] | None = None,
+    match_metadata: Callable[[str, str, str, str, str, str], bool] | None = None,
+) -> list[dict]:
     root = tasks_dir()
+    if active_only and not include_archive and not strict:
+        from lu_machinery.orchestration.dispatch_admission import iter_active_records
+
+        active_records = []
+        for path, active_record in iter_active_records(root):
+            if "task_id" not in active_record:
+                continue
+            if status is None or active_record.get("status") == status:
+                active_record["result_file"] = relocated_result_file(path, active_record.get("result_file"))
+                active_records.append(active_record)
+        return active_records
+    if statuses is not None and not strict and statuses <= {"failed", "rate_limited"}:
+        from lu_machinery.orchestration.dispatch_admission import iter_terminal_status_records
+
+        matched_records = []
+        for path, matched_record in iter_terminal_status_records(
+            root, statuses=statuses, include_archive=bool(include_archive), match_metadata=match_metadata,
+        ):
+            if status is None or matched_record.get("status") == status:
+                matched_record["result_file"] = relocated_result_file(path, matched_record.get("result_file"))
+                matched_records.append(matched_record)
+        return matched_records
     records = []
     relocated = set()
 

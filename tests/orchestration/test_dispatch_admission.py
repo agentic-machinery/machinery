@@ -3369,3 +3369,116 @@ def test_class_peak_history_records_settled_workers_and_prunes_window(tmp_path, 
     # Once a week has passed the settled run's entry is dropped by the next write.
     peaks = sample(0.2, now + timedelta(days=7))
     assert [key.split("/")[1] for key in peaks] == ["codex:read-only"]
+
+
+def test_terminal_scan_cache_skips_unchanged_and_invalidates_on_replace_edit_or_symlink(tmp_path, monkeypatch):
+    """Defect class: stale terminal-record scan cache skips a re-activated/edited record or fails to skip unchanged terminal records."""
+    import time
+
+    tasks = tmp_path / "tasks"
+    tasks.mkdir()
+    monkeypatch.setattr(adm, "_TERMINAL_CACHE_MIN_FILES", 1)
+    monkeypatch.setattr(adm, "_TERMINAL_CACHE_MEMO", {})
+
+    old_ts = time.time() - 120.0
+    done_a = tasks / "done-a.json"
+    done_b = tasks / "done-b.json"
+    active = tasks / "active-1.json"
+    done_a.write_text(json.dumps({"task_id": "done-a", "status": "done", "agent": "agy"}), encoding="utf-8")
+    done_b.write_text(json.dumps({"task_id": "done-b", "status": "done", "agent": "codex"}), encoding="utf-8")
+    active.write_text(json.dumps({"task_id": "active-1", "status": "running", "agent": "agy"}), encoding="utf-8")
+    os.utime(done_a, (old_ts, old_ts))
+    os.utime(done_b, (old_ts, old_ts))
+
+    # First scan populates cache and yields only the active record.
+    first = [state["task_id"] for _, state in adm.iter_active_records(tasks)]
+    assert first == ["active-1"]
+    cache_path = adm._terminal_cache_path(tasks)
+    assert cache_path.is_file()
+    assert cache_path.parent != tasks  # never writes *.json or sidecars inside tasks_dir
+
+    # Second scan skips opening unchanged terminal files.
+    opened: list[str] = []
+    real_open = Path.open
+
+    def tracking_open(self, *args, **kwargs):
+        if self.parent == tasks:
+            opened.append(self.name)
+        return real_open(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "open", tracking_open)
+    second = [state["task_id"] for _, state in adm.iter_active_records(tasks)]
+    assert second == ["active-1"]
+    assert opened == ["active-1.json"]
+
+    # Invalidation 1: atomic os.replace reactivates a cached terminal record.
+    tmp_replace = tasks / ".done-a.tmp"
+    tmp_replace.write_text(json.dumps({"task_id": "done-a", "status": "running", "agent": "agy"}), encoding="utf-8")
+    os.replace(tmp_replace, done_a)
+    os.utime(done_a, (old_ts, old_ts))  # even with identical mtime, inode/ctime/size changed
+    third = [state["task_id"] for _, state in adm.iter_active_records(tasks)]
+    assert third == ["active-1", "done-a"]
+
+    # Invalidation 2: in-place overwrite of a cached terminal record.
+    done_b.write_text(json.dumps({"task_id": "done-b", "status": "spawning", "agent": "codex"}), encoding="utf-8")
+    fourth = [state["task_id"] for _, state in adm.iter_active_records(tasks)]
+    assert fourth == ["active-1", "done-a", "done-b"]
+
+    # Invalidation 3: symlinks are never skipped via cache.
+    target = tmp_path / "external.json"
+    target.write_text(json.dumps({"task_id": "sym-1", "status": "running", "agent": "agy"}), encoding="utf-8")
+    os.utime(target, (old_ts, old_ts))
+    sym = tasks / "sym-1.json"
+    sym.symlink_to(target)
+    fifth = [state["task_id"] for _, state in adm.iter_active_records(tasks)]
+    assert "sym-1" in fifth
+
+
+def test_terminal_status_records_cache_filters_failed_and_invalidates(tmp_path, monkeypatch):
+    """Defect class: iter_terminal_status_records misses a failed API record or serves stale metadata after replacement."""
+    import time
+
+    tasks = tmp_path / "tasks"
+    tasks.mkdir()
+    monkeypatch.setattr(adm, "_TERMINAL_CACHE_MIN_FILES", 1)
+    monkeypatch.setattr(adm, "_TERMINAL_CACHE_MEMO", {})
+
+    old_ts = time.time() - 120.0
+    ok_rec = tasks / "ok-1.json"
+    fail_other = tasks / "fail-agy.json"
+    fail_api = tasks / "fail-api.json"
+    ok_rec.write_text(json.dumps({"task_id": "ok-1", "status": "done", "agent": "claude"}), encoding="utf-8")
+    fail_other.write_text(json.dumps({
+        "task_id": "fail-agy", "status": "failed", "agent": "agy", "finished_at": "2026-12-01T00:00:00+00:00",
+    }), encoding="utf-8")
+    fail_api.write_text(json.dumps({
+        "task_id": "fail-api", "status": "failed", "agent": "claude", "claude_account": "szb",
+        "finished_at": "2026-12-01T00:00:00+00:00", "error": "credit balance is too low",
+    }), encoding="utf-8")
+    for p in (ok_rec, fail_other, fail_api):
+        os.utime(p, (old_ts, old_ts))
+
+    def only_szb(status, agent, provider, claude_acc, codex_acc, finished_at):
+        return status == "failed" and agent == "claude" and claude_acc == "szb"
+
+    # First pass builds cache and yields all failed records (uncached pass reads candidates).
+    first = [rec["task_id"] for _, rec in adm.iter_terminal_status_records(
+        tasks, statuses=frozenset({"failed", "rate_limited"}), match_metadata=only_szb,
+    )]
+    assert "fail-api" in first
+
+    # Second pass uses cached failure metadata to skip ok-1 and fail-agy without reading them.
+    second = [rec["task_id"] for _, rec in adm.iter_terminal_status_records(
+        tasks, statuses=frozenset({"failed", "rate_limited"}), match_metadata=only_szb,
+    )]
+    assert second == ["fail-api"]
+
+    # Mutate ok-1 into a matching failed record: cache invalidates immediately.
+    ok_rec.write_text(json.dumps({
+        "task_id": "ok-1", "status": "failed", "agent": "claude", "claude_account": "szb",
+        "finished_at": "2026-12-02T00:00:00+00:00",
+    }), encoding="utf-8")
+    third = [rec["task_id"] for _, rec in adm.iter_terminal_status_records(
+        tasks, statuses=frozenset({"failed", "rate_limited"}), match_metadata=only_szb,
+    )]
+    assert third == ["fail-api", "ok-1"]

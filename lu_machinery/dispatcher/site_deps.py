@@ -24,6 +24,7 @@ that differ in a native build share only the files that really are identical.
 from __future__ import annotations
 
 import argparse
+import contextlib
 import errno
 import fcntl
 import hashlib
@@ -37,7 +38,9 @@ import stat
 import subprocess
 import sys
 import tempfile
+import time
 import unicodedata
+import uuid
 from collections.abc import Callable, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass
@@ -541,6 +544,120 @@ def _companion_npm(candidate_dir: Path, resolved_node: Path) -> tuple[Path, Path
     return None
 
 
+_VERSION_CACHE_SETTLE_S = 2.0
+_VERSION_CACHE_SCHEMA = "toolchain-versions-v1"
+_VERSION_CACHE_MEM: dict[str, tuple[int, int, int]] = {}
+_VERSION_CACHE_DISK_KEY: tuple[Path, tuple[int, int, int, int]] | None = None
+
+
+def _version_cache_path() -> Path | None:
+    """Stat-validated toolchain probe cache beside ``tasks_dir``; None for standalone file-path callers."""
+    try:
+        from lu_machinery.common.task_store_paths import tasks_dir
+
+        return tasks_dir().parent / "dispatcher-cache" / f"{_VERSION_CACHE_SCHEMA}.json"
+    except Exception:
+        return None
+
+
+def _load_version_cache(path: Path) -> dict[str, tuple[int, int, int]]:
+    global _VERSION_CACHE_DISK_KEY
+    try:
+        st = os.stat(path)
+        if not stat.S_ISREG(st.st_mode):
+            return {}
+        disk_key = (path, (st.st_dev, st.st_ino, st.st_mtime_ns, st.st_size))
+        if disk_key == _VERSION_CACHE_DISK_KEY:
+            return _VERSION_CACHE_MEM
+        raw = _json_loads(path.read_text(encoding="utf-8"), max_depth=8)
+    except (OSError, ValueError, RecursionError):
+        return {}
+    if not isinstance(raw, dict) or raw.get("schema") != _VERSION_CACHE_SCHEMA:
+        return {}
+    entries = raw.get("entries")
+    if not isinstance(entries, dict):
+        return {}
+    parsed: dict[str, tuple[int, int, int]] = {}
+    for key, value in entries.items():
+        if (
+            isinstance(key, str)
+            and isinstance(value, list)
+            and len(value) == 3
+            and all(type(part) is int and part >= 0 for part in value)
+        ):
+            parsed[key] = (value[0], value[1], value[2])
+    _VERSION_CACHE_MEM.update(parsed)
+    _VERSION_CACHE_DISK_KEY = disk_key
+    return _VERSION_CACHE_MEM
+
+
+def _save_version_cache(path: Path, entries: Mapping[str, tuple[int, int, int]]) -> None:
+    global _VERSION_CACHE_DISK_KEY
+    tmp = path.with_name(f".{path.name}.{os.getpid()}.{uuid.uuid4().hex[:8]}.tmp")
+    try:
+        path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        payload = json.dumps(
+            {"schema": _VERSION_CACHE_SCHEMA, "entries": {k: list(v) for k, v in entries.items()}},
+            sort_keys=True,
+        ).encode("utf-8")
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
+        try:
+            with os.fdopen(fd, "wb") as stream:
+                stream.write(payload)
+        except BaseException:
+            with contextlib.suppress(OSError):
+                os.unlink(tmp)
+            raise
+        os.replace(tmp, path)
+        st = os.stat(path)
+        _VERSION_CACHE_DISK_KEY = (path, (st.st_dev, st.st_ino, st.st_mtime_ns, st.st_size))
+    except OSError:
+        with contextlib.suppress(OSError):
+            os.unlink(tmp)
+
+
+def _stat_fingerprint(paths: Sequence[Path], *, skip_scripts: bool = False) -> str | None:
+    """Stat-bound fingerprint for immutable toolchain binaries; None if absent, freshly modified, or a script shim."""
+    cutoff = time.time() - _VERSION_CACHE_SETTLE_S
+    parts: list[str] = []
+    for idx, item in enumerate(paths):
+        try:
+            resolved = item.resolve(strict=True)
+            st = os.stat(resolved)
+        except (OSError, RuntimeError):
+            return None
+        if not stat.S_ISREG(st.st_mode) or st.st_mtime >= cutoff:
+            return None
+        if skip_scripts and idx == 0:
+            try:
+                with open(resolved, "rb") as handle:
+                    if handle.read(2) == b"#!":
+                        return None
+            except OSError:
+                return None
+        parts.append(f"{resolved}:{st.st_dev}:{st.st_ino}:{st.st_ctime_ns}:{st.st_mtime_ns}:{st.st_size}")
+    return "|".join(parts)
+
+
+def _cached_version_probe(
+    binary: Path, *, env: Mapping[str, str], extra_paths: Sequence[Path] = (), skip_scripts: bool = False,
+) -> tuple[int, int, int] | None:
+    fingerprint = _stat_fingerprint((binary, *extra_paths), skip_scripts=skip_scripts)
+    cache_path = _version_cache_path() if fingerprint is not None else None
+    if fingerprint is not None:
+        if cache_path is not None:
+            _load_version_cache(cache_path)
+        cached = _VERSION_CACHE_MEM.get(fingerprint)
+        if cached is not None:
+            return cached
+    version = _probe_version(binary, env=env)
+    if version is not None and fingerprint is not None:
+        _VERSION_CACHE_MEM[fingerprint] = version
+        if cache_path is not None:
+            _save_version_cache(cache_path, _VERSION_CACHE_MEM)
+    return version
+
+
 def _probe_version(binary: Path, *, env: Mapping[str, str]) -> tuple[int, int, int] | None:
     try:
         proc = subprocess.run(  # nosemgrep: python.lang.security.audit.dangerous-subprocess-use-audit
@@ -569,7 +686,17 @@ def _probe_npm_semver(npm_bin: Path, bin_dir: Path) -> tuple[int, int, int] | No
         "PATH": os.pathsep.join(dict.fromkeys([str(bin_dir), *SYSTEM_PATH])),
         "LANG": "C.UTF-8",
     }
-    return _probe_version(npm_bin, env=probe_env)
+    extra: list[Path] = [bin_dir / "node"]
+    has_package_json = False
+    try:
+        pkg = npm_bin.resolve(strict=True).parent.parent / "package.json"
+        if pkg.is_file():
+            extra.append(pkg)
+            has_package_json = True
+    except (OSError, RuntimeError):
+        pass
+    # Real npm is a JS script pinned to its sibling package.json; skip caching standalone #! shims without one.
+    return _cached_version_probe(npm_bin, env=probe_env, extra_paths=tuple(extra), skip_scripts=not has_package_json)
 
 
 def _resolve_node_binary(
@@ -595,13 +722,14 @@ def _resolve_node_binary(
         seen.add(key)
         if not (resolved.is_file() and os.access(resolved, os.X_OK)):
             continue
-        version = _probe_version(resolved, env=probe_env)
+        version = _cached_version_probe(resolved, env=probe_env, skip_scripts=True)
         if version is None or not matches_version(version):
+            continue
+        if best is not None and version <= best[2]:
             continue
         if not candidate_filter(candidate, resolved, version):
             continue
-        if best is None or version > best[2]:
-            best = (candidate, resolved, version)
+        best = (candidate, resolved, version)
     return best
 
 
@@ -901,7 +1029,19 @@ def populate(repo: Path, site: Path, key: str, facts: dict, env: dict[str, str])
         shutil.rmtree(staging, ignore_errors=True)
 
 
-def _altered(store: Path, manifest: Path) -> list[Path] | None:
+def _intact_str(blob_path: str, name: str) -> bool:
+    """Fast string-path equivalent of :func:`_intact` (exact same mode and SHA-256 verification)."""
+    try:
+        mode = stat.S_IMODE(os.stat(blob_path).st_mode)
+        if mode != (0o555 if name.endswith("x") else 0o444):
+            return False
+        with open(blob_path, "rb") as handle:
+            return hashlib.file_digest(handle, "sha256").hexdigest() == name[:64]
+    except OSError:
+        return False
+
+
+def _altered(store: Path, manifest: Path, *, manifest_data: dict | None = None) -> list[Path] | None:
     """None when the tree is stored and every store file still has the content its name says.
 
     Otherwise the store files that do not (an empty list when the tree was never stored).
@@ -909,21 +1049,28 @@ def _altered(store: Path, manifest: Path) -> list[Path] | None:
     Hard links share one inode, so a tool that edits a package file in place changes it for every worktree
     and for the store. The check runs before each reuse, so such a file never reaches a new worktree.
     """
-    if not manifest.is_file():
-        return []
+    if manifest_data is None:
+        if not manifest.is_file():
+            return []
+        manifest_data = _json_loads(manifest.read_text(encoding="utf-8"), max_depth=512)
     altered = []
-    for name in sorted({e[2] for e in _json_loads(manifest.read_text(encoding="utf-8"), max_depth=512)["entries"]
-                        if e[0] in ("f", "c")}):
-        if not _intact(_blob(store, name), name):
-            altered.append(_blob(store, name))
+    blobs_dir = str(store / "blobs")
+    for name in sorted({e[2] for e in manifest_data["entries"] if e[0] in ("f", "c")}):
+        blob_path = f"{blobs_dir}/{name[:2]}/{name}"
+        if not _intact_str(blob_path, name):
+            altered.append(Path(blob_path))
     return altered or None
 
 
-def materialize(repo: Path, site: Path, key: str) -> dict:
+def materialize(repo: Path, site: Path, key: str, *, manifest_data: dict | None = None) -> dict:
     """Give the worktree its own real node_modules of hard links; never replaces an existing install."""
     store = store_root(repo)
     destination = site / "node_modules"
-    manifest = _json_loads((store / "trees" / f"{key}.json").read_text(encoding="utf-8"), max_depth=512)
+    manifest = (
+        manifest_data
+        if manifest_data is not None
+        else _json_loads((store / "trees" / f"{key}.json").read_text(encoding="utf-8"), max_depth=512)
+    )
     if destination.exists() or destination.is_symlink():
         return {"state": "present"}
     # A killed dispatcher must not leave unknown output inside its worktree.
@@ -932,33 +1079,70 @@ def materialize(repo: Path, site: Path, key: str) -> dict:
     staging = repo / ".git" / "dispatch-dep-store" / f"v{LAYOUT}" / "staging"
     staging.mkdir(parents=True, exist_ok=True)
     building = Path(tempfile.mkdtemp(prefix="materialize-", dir=staging))
-    stats = {"state": "installed", "linked": 0, "copied": 0}
+    building_str = str(building)
+    blobs_dir = str(store / "blobs")
+    made_dirs = {building_str}
+    linked = 0
+    copied = 0
     try:
         for kind, rel, *rest in manifest["entries"]:
-            path = building / rel
+            target = f"{building_str}/{rel}"
             if kind == "d":
-                path.mkdir(parents=True, exist_ok=True)
+                if target not in made_dirs:
+                    os.makedirs(target, exist_ok=True)
+                    made_dirs.add(target)
                 continue
-            path.parent.mkdir(parents=True, exist_ok=True)
+            parent = os.path.dirname(target)
+            if parent not in made_dirs:
+                os.makedirs(parent, exist_ok=True)
+                made_dirs.add(parent)
             if kind == "l":
-                os.symlink(rest[0], path)
+                os.symlink(rest[0], target)
                 continue
-            blob = _blob(store, rest[0])
+            blob_name = rest[0]
+            blob = f"{blobs_dir}/{blob_name[:2]}/{blob_name}"
             if kind == "f":
                 try:
-                    os.link(blob, path)
-                    stats["linked"] += 1
+                    os.link(blob, target)
+                    linked += 1
                     continue
                 except OSError:
                     LOGGER.warning("Cannot hard-link %s into the worktree; copying it", rel)
-            shutil.copy2(blob, path)
-            path.chmod(0o755 if rest[0].endswith("x") else 0o644)
-            stats["copied"] += 1
+            shutil.copy2(blob, target)
+            os.chmod(target, 0o700 if blob_name.endswith("x") else 0o600)
+            copied += 1
         os.rename(building, destination)
     except BaseException:
         shutil.rmtree(building, ignore_errors=True)
         raise
-    return stats
+    return {"state": "installed", "linked": linked, "copied": copied}
+
+
+_PRUNE_CADENCE_S = 3600.0
+_PRUNE_STAMP_NAME = ".last-prune"
+
+
+def _prune_cadence_due(store: Path) -> bool:
+    stamp = store / _PRUNE_STAMP_NAME
+    try:
+        st = os.lstat(stamp)
+    except OSError:
+        return True
+    if not stat.S_ISREG(st.st_mode):
+        return True
+    return (time.time() - st.st_mtime) >= _PRUNE_CADENCE_S
+
+
+def _touch_prune_stamp(store: Path) -> None:
+    stamp = store / _PRUNE_STAMP_NAME
+    try:
+        fd = os.open(stamp, os.O_WRONLY | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
+        try:
+            os.utime(fd, None)
+        finally:
+            os.close(fd)
+    except OSError:
+        pass
 
 
 def ensure(repo: Path, worktree: Path) -> dict:
@@ -974,6 +1158,7 @@ def ensure(repo: Path, worktree: Path) -> dict:
     cache = Path(os.environ.get("NPM_CACHE", store.absolute() / "npm-cache"))
     if not cache.is_absolute():
         raise NotCacheable("NPM_CACHE must be an absolute release cache path")
+    populated = False
     with tempfile.TemporaryDirectory(prefix="site-deps-home-") as home, _locked(store / "prune.lock", fcntl.LOCK_SH):
         # Keep npm's diagnostic logs in the scratch home even when sharing cached tarballs.
         env = {
@@ -985,17 +1170,29 @@ def ensure(repo: Path, worktree: Path) -> dict:
         }
         key, facts = install_key(site, env)
         manifest = store / "trees" / f"{key}.json"
-        if _altered(store, manifest) is not None:
+        manifest_data = _json_loads(manifest.read_text(encoding="utf-8"), max_depth=512) if manifest.is_file() else None
+        if _altered(store, manifest, manifest_data=manifest_data) is not None:
             with _locked(store / "locks" / f"{key}.lock", fcntl.LOCK_EX):
-                altered = _altered(store, manifest)
+                manifest_data = (
+                    _json_loads(manifest.read_text(encoding="utf-8"), max_depth=512) if manifest.is_file() else None
+                )
+                altered = _altered(store, manifest, manifest_data=manifest_data)
                 if altered is not None:
                     # Unlinking leaves worktrees that still hold the old inode as they are; only new ones differ.
                     for blob in altered:
                         blob.unlink(missing_ok=True)
                     manifest.unlink(missing_ok=True)
                     populate(repo, site, key, facts, env)
-        result = materialize(repo, site, key)
-    prune(repo, keep=KEEP_TREES, blocking=False)
+                    populated = True
+                    manifest_data = None
+        result = materialize(repo, site, key, manifest_data=manifest_data)
+    trees_dir = store / "trees"
+    if (
+        populated
+        or (trees_dir.is_dir() and sum(1 for _ in trees_dir.glob("*.json")) > KEEP_TREES)
+        or _prune_cadence_due(store)
+    ):
+        prune(repo, keep=KEEP_TREES, blocking=False)
     return {**result, "key": key}
 
 
@@ -1023,6 +1220,7 @@ def prune(repo: Path, keep: int = KEEP_TREES, *, blocking: bool = True) -> dict:
             if blob.name not in wanted and blob.stat().st_nlink == 1:
                 blob.unlink()
                 removed += 1
+        _touch_prune_stamp(store)
     return {"trees": len(trees[keep:]), "blobs": removed}
 
 

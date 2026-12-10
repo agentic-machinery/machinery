@@ -12,10 +12,10 @@
 # advance past a required machinery adoption. The pin change's CI proves
 # collection and execution with the candidate wheel.
 #
-# Pinned 2026-12-08: product main c89b5095 (product PR #13822 makes the reviewer-resolver
-# consumer tests compatible with machinery #2326: Grok formal review and Sol off
-# Google-authored code). Product merge-group CI passed in run 48104997255.
-commit 55aafa37908e8b444c267c19874e19dd77e6f5d3
+# Pinned 2026-12-09: product main 7fbedfc8 (product PR #13852 makes the reviewer-resolver
+# consumer test follow the Grok formal-review switch). Product merge-group CI Gate passed in
+# run 48428796319.
+commit 7fbedfc8711e508c2e7a1bdc59281afe687bccdd
 # Key consumer tests: product tests that run the installed lu-machinery at
 # runtime across the seams collection only imports.
 test tests/api/test_installed_monitor_drill_routes.py
