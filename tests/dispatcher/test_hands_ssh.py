@@ -776,6 +776,9 @@ def test_release_answers_for_its_own_run_whatever_other_leftovers_do(tmp_path: P
     monkeypatch.setenv("PATH", f"{fake_bin}{os.pathsep}{os.environ['PATH']}")
     peer.host = hs.Host(dataclasses.replace(peer.host.settings, git_timeout_s=2.0,
                                             repositories={ORIGIN: peer.primary, origin2: stuck}), peer.settings_path)
+    # The 2 s timeout is for the hung prune. syncfs keeps running for real, with a timeout a loaded runner meets.
+    synced = hs._sync_filesystem
+    monkeypatch.setattr(hs, "_sync_filesystem", lambda path, _timeout: synced(path, 60.0))
 
     # Another run's release was interrupted after its move: its checkout of the stuck repository sits in trash.
     other_nonce = "f" * 32
