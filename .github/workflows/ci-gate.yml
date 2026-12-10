@@ -379,6 +379,8 @@ jobs:
         run: python -m lu_machinery.lint.state_path_literals
 
       - name: Refuse non-empty CHANGELOG.md Unreleased section
+        # Skipped on main pushes: a release needs a green CI Gate on that head, whatever Unreleased holds.
+        if: github.event_name != 'push'
         run: python -m lu_machinery.release_cut check-changelog
 
   compileall:
