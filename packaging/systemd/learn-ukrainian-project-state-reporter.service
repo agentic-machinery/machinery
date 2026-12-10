@@ -1,6 +1,10 @@
 [Unit]
 Description=Learn Ukrainian per-host project-state reporter (oneshot)
 After=network.target
+# The settings file below must exist in the machinery user config directory or, for one release,
+# in the old learn-ukrainian one ("|": either is enough); without either the unit does not start.
+AssertPathExists=|%h/.config/machinery/machinery.env
+AssertPathExists=|%h/.config/learn-ukrainian/machinery.env
 
 [Service]
 Type=oneshot
@@ -10,7 +14,9 @@ Environment=PATH=/usr/local/bin:/usr/bin:/bin
 # and the wrapper both start it), LU_PRODUCT_ROOT (the product checkout the reporter reads) and
 # the state root (LEARN_UKRAINIAN_STATE_ROOT or LEARN_UKRAINIAN_PRIMARY_REPO_ROOT).
 # Without the file the unit does not start; without an interpreter or product root it fails.
-EnvironmentFile=%h/.config/learn-ukrainian/machinery.env
+# The old directory is read first, so a value the machinery directory also sets is taken from it.
+EnvironmentFile=-%h/.config/learn-ukrainian/machinery.env
+EnvironmentFile=-%h/.config/machinery/machinery.env
 # The wrapper is the installed package resource; it changes to LU_PRODUCT_ROOT itself. The shell
 # runs the interpreter by its quoted path, so any absolute path works (env would take a path
 # holding "=" for an assignment). "$$" is systemd's literal "$".

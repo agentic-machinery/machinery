@@ -10,8 +10,10 @@ The file is a JSON object with ``schema_version`` 1, a ``run_users`` list of
 account names and a ``home_dirs`` list of absolute directories.
 
 Location: ``LU_OPSEC_NEEDLES_FILE`` if set (empty means no file), otherwise
-``$XDG_CONFIG_HOME/learn-ukrainian/opsec-needles.json`` (the home config
-directory when ``XDG_CONFIG_HOME`` is unset, empty or relative). An absent
+``opsec-needles.json`` in the machinery user config directory
+(``lu_machinery.common.user_config``: ``$XDG_CONFIG_HOME/machinery``, the home
+config directory when ``XDG_CONFIG_HOME`` is unset, empty or relative, with the
+old ``learn-ukrainian`` directory as a one-release read fallback). An absent
 default location falls back to the generic patterns; a missing non-empty
 override fails closed. Anything else that cannot be read
 as a valid file (a directory, a dangling link, a malformed payload) raises
@@ -28,7 +30,7 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
 
-from lu_machinery.common import json_depth
+from lu_machinery.common import json_depth, user_config
 
 ENV_NEEDLES_FILE = "LU_OPSEC_NEEDLES_FILE"
 NEEDLES_FILE_NAME = "opsec-needles.json"
@@ -61,14 +63,7 @@ class Needles:
 
 def needles_file(environ: Mapping[str, str] | None = None) -> Path | None:
     """Return the needles file path for ``environ`` (``os.environ`` by default)."""
-    env = os.environ if environ is None else environ
-    if ENV_NEEDLES_FILE in env:
-        value = env[ENV_NEEDLES_FILE]
-        return Path(value) if value else None
-    base = env.get("XDG_CONFIG_HOME")
-    if not base or not Path(base).is_absolute():
-        base = str(Path.home() / ".config")
-    return Path(base) / "learn-ukrainian" / NEEDLES_FILE_NAME
+    return user_config.config_file(environ, ENV_NEEDLES_FILE, NEEDLES_FILE_NAME)
 
 
 def _string_list(data: Mapping[str, object], key: str) -> tuple[str, ...]:

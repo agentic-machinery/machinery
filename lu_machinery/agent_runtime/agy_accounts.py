@@ -6,7 +6,7 @@ Gemini subscription is therefore a second home directory, logged in once by the 
 (docs/runbooks/agy-accounts.md). Account ``a`` is the user's own home and keeps today's behaviour;
 account ``b`` is bound by the private ``agy_accounts.json``:
 ``{"schema_version": 1, "accounts": {"b": {"agy_home": "<absolute private directory>"}}}``.
-``LU_AGY_ACCOUNTS_FILE`` overrides the XDG learn-ukrainian config location (empty means none). The
+``LU_AGY_ACCOUNTS_FILE`` overrides the machinery user config location (empty means none). The
 dispatcher makes a relative override absolute at its entry (:func:`pin_accounts_override`); every reader
 refuses one still relative, which each process would resolve from its own working directory.
 
@@ -30,8 +30,8 @@ from pathlib import Path
 from lu_machinery.agent_runtime.attempt_boundary import (
     ClaudeAccountRefused,
     _read_private_json,
-    _user_config_file,
 )
+from lu_machinery.common import user_config
 
 DEFAULT_AGY_ACCOUNT = "a"
 AGY_BOUND_ACCOUNTS = ("b",)
@@ -73,7 +73,7 @@ def resolve_agy_account_label(raw: object) -> str:
 
 
 def accounts_file(environ: Mapping[str, str] | None = None) -> Path | None:
-    return _user_config_file(environ, ACCOUNTS_FILE_ENV, ACCOUNTS_FILE_NAME)
+    return user_config.config_file(environ, ACCOUNTS_FILE_ENV, ACCOUNTS_FILE_NAME)
 
 
 def pin_accounts_override(environ: MutableMapping[str, str]) -> None:

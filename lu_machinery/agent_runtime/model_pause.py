@@ -1,7 +1,7 @@
 """Operator model pauses and plan-headroom stops for new dispatches.
 
-The operator policy lives in ``~/.config/learn-ukrainian/model-pause.json``
-(override with ``LU_MODEL_PAUSE_FILE``). It applies to NEW dispatches and
+The operator policy lives in ``model-pause.json`` in the home directory's machinery user config
+directory (``lu_machinery.common.user_config``; override with ``LU_MODEL_PAUSE_FILE``). It applies to NEW dispatches and
 review selections only; running work is never touched.
 
     {
@@ -44,13 +44,23 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from lu_machinery.agent_runtime.mechanical_admission import MechanicalAdmissionRefused
-from lu_machinery.common import json_depth
+from lu_machinery.common import json_depth, user_config
 from lu_machinery.orchestration.task_record_store import REVIEW_TASK_FLAG_FIELDS
 
 if TYPE_CHECKING:
     from lu_machinery.fleet.claude_account_lane import ClaudeAccount
 
-DEFAULT_POLICY = Path("~/.config/learn-ukrainian/model-pause.json")
+POLICY_FILE_NAME = "model-pause.json"
+ROLE_POLICY_FILE_NAME = "model-roles.json"
+
+
+def _home_config_path(name: str) -> Path:
+    """``name`` in the home directory's user config directory, never ``$XDG_CONFIG_HOME``.
+
+    These policies have always lived under the home directory, so a process with a private config root
+    (a provider's own ``XDG_CONFIG_HOME``) still sees the operator's pauses and role bans.
+    """
+    return user_config.config_path(name, {"HOME": str(Path.home())})
 
 
 class ModelPausedRefused(MechanicalAdmissionRefused):
@@ -62,7 +72,12 @@ class ModelRoleRefused(ModelPausedRefused):
 
 
 def role_policy_path() -> Path:
-    return Path(os.environ.get("LU_MODEL_ROLES_FILE") or policy_path().with_name("model-roles.json")).expanduser()
+    """``LU_MODEL_ROLES_FILE``, else beside an overridden pause policy, else the user config file."""
+    if override := os.environ.get("LU_MODEL_ROLES_FILE"):
+        return Path(override).expanduser()
+    if pause := os.environ.get("LU_MODEL_PAUSE_FILE"):
+        return Path(pause).expanduser().with_name(ROLE_POLICY_FILE_NAME)
+    return _home_config_path(ROLE_POLICY_FILE_NAME)
 
 
 def normalize_role(role: str) -> str:
@@ -223,7 +238,10 @@ def refuse_model_roles(model: str | None, roles: Iterable[str], *, shadow: bool 
 
 
 def policy_path() -> Path:
-    return Path(os.environ.get("LU_MODEL_PAUSE_FILE") or DEFAULT_POLICY).expanduser()
+    """``LU_MODEL_PAUSE_FILE``, else the user config file."""
+    if override := os.environ.get("LU_MODEL_PAUSE_FILE"):
+        return Path(override).expanduser()
+    return _home_config_path(POLICY_FILE_NAME)
 
 
 def load_policy(path: Path | None = None) -> dict[str, Any]:

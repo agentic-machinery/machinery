@@ -234,11 +234,18 @@ def _reporter_code_root() -> str:
 def _systemd_exec_start(home: Path) -> subprocess.CompletedProcess[str]:
     """Run the unit's ExecStart the way systemd does.
 
+    AssertPathExists= (every plain one must hold, and at least one of those marked ``|``),
     Environment= and EnvironmentFile= (``-`` marks it optional), ``%h``, a ``${NAME}`` word
     expanded to exactly one argument (empty when unset), ``$$`` as a literal ``$``, and a user
     unit's default working directory, the home directory.
     """
     unit = _unit_lines()
+    asserted = [(path.startswith("|"), Path(path.removeprefix("|").replace("%h", str(home))))
+                for path in unit.get("AssertPathExists", [])]
+    for triggering, path in asserted:
+        assert triggering or path.exists(), f"AssertPathExists failed: {path}"
+    if any(triggering for triggering, _ in asserted):
+        assert any(path.exists() for triggering, path in asserted if triggering), "AssertPathExists failed: none exists"
     env: dict[str, str] = {}
     for assignment in unit["Environment"]:
         key, value = assignment.split("=", 1)
@@ -375,7 +382,7 @@ def test_systemd_exec_start_runs_with_the_configured_roots(tmp_path: Path, layou
         f" open({str(record)!r}, 'w'))\n",
     )
     configured = {**_configured(layout, repo), rr.INTERPRETER_ENV: str(stand_in)}
-    env_file = home / ".config" / "learn-ukrainian" / "machinery.env"
+    env_file = home / ".config" / "machinery" / "machinery.env"
     env_file.parent.mkdir(parents=True)
     env_file.write_text(
         "".join(f"{key}={value}\n" for key, value in configured.items()),
@@ -410,10 +417,39 @@ def test_reporter_unit_starts_a_configured_interpreter_whose_path_holds_an_equal
         "    os.execv(sys.executable, [sys.executable, *sys.argv[1:]])\n"
         f"json.dump(sys.argv[1:], open({str(record)!r}, 'w'))\n",
     )
-    env_file = home / ".config" / "learn-ukrainian" / "machinery.env"
+    env_file = home / ".config" / "machinery" / "machinery.env"
     env_file.parent.mkdir(parents=True)
     configured = {**_configured(layout, "public"), rr.INTERPRETER_ENV: str(stand_in)}
     env_file.write_text("".join(f"{key}={value}\n" for key, value in configured.items()), encoding="utf-8")
+    result = _systemd_exec_start(home)
+    assert result.returncode == 0, result.stderr
+    assert json.loads(record.read_text(encoding="utf-8"))[-3:] == ["-m", "lu_machinery.api.project_state_local", "report"]
+
+
+@pytest.mark.parametrize("present", ["machinery", "learn-ukrainian", "both"])
+def test_reporter_unit_loses_its_settings_file_across_the_config_directory_rename(tmp_path: Path, layout, present) -> None:
+    """Defect class: the reporter unit reads only one of the two user config directories during the rename (#2405).
+
+    The settings file in the old directory alone must still start the unit, and with both present the
+    machinery directory's value must win.
+    """
+    home = _systemd_home(tmp_path)
+    record = tmp_path / "started.json"
+    stand_in = _executable(
+        tmp_path / "stand-in" / "python",
+        f"#!{sys.executable}\nimport json, os, sys\n"
+        "if 'run_project_state_reporter.sh' in ''.join(sys.argv[3:4]):\n"
+        "    os.execv(sys.executable, [sys.executable, *sys.argv[1:]])\n"
+        f"json.dump(sys.argv[1:], open({str(record)!r}, 'w'))\n",
+    )
+    configured = {**_configured(layout, "public"), rr.INTERPRETER_ENV: str(stand_in)}
+    stale = {**configured, rr.INTERPRETER_ENV: str(tmp_path / "stale" / "python")}
+    for directory in ("learn-ukrainian", "machinery"):
+        if present in (directory, "both"):
+            env_file = home / ".config" / directory / "machinery.env"
+            env_file.parent.mkdir(parents=True)
+            values = stale if present == "both" and directory == "learn-ukrainian" else configured
+            env_file.write_text("".join(f"{key}={value}\n" for key, value in values.items()), encoding="utf-8")
     result = _systemd_exec_start(home)
     assert result.returncode == 0, result.stderr
     assert json.loads(record.read_text(encoding="utf-8"))[-3:] == ["-m", "lu_machinery.api.project_state_local", "report"]
@@ -604,10 +640,15 @@ def test_reporter_unit_takes_every_root_from_the_required_settings_file(tmp_path
         '.joinpath("run_project_state_reporter.sh")), *sys.argv[1:]])\''
     ]
     assert "WorkingDirectory" not in unit
-    assert unit["EnvironmentFile"] == ["%h/.config/learn-ukrainian/machinery.env"]
+    assert unit["AssertPathExists"] == [
+        "|%h/.config/machinery/machinery.env", "|%h/.config/learn-ukrainian/machinery.env",
+    ]
+    assert unit["EnvironmentFile"] == [
+        "-%h/.config/learn-ukrainian/machinery.env", "-%h/.config/machinery/machinery.env",
+    ]
     assert unit["Environment"] == ["PATH=/usr/local/bin:/usr/bin:/bin"]
     # A missing settings file stops the unit before it starts anything.
-    with pytest.raises(AssertionError, match="required EnvironmentFile missing"):
+    with pytest.raises(AssertionError, match="AssertPathExists failed"):
         _systemd_exec_start(_systemd_home(tmp_path))
 
 

@@ -363,6 +363,7 @@ tests/common/test_session_identity_env_isolation.py
 tests/common/test_source_db_presence_checks_readonly.py
 tests/common/test_test_slots.py
 tests/common/test_test_slots_review_hold.py
+tests/common/test_user_config.py
 tests/common/test_worktree_containment.py
 tests/context_canary/test_context_canary.py
 tests/control_plane/test_authority_health.py

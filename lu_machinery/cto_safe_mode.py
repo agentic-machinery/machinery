@@ -1,7 +1,7 @@
 """CTO seat safe mode: refuse new write dispatches and landing from the CTO seat.
 
-The CTO supervisor writes the safe-mode file (``config.CTO_SAFE_MODE_FILE``) after two consecutive fast
-deaths of the CTO seat and clears it only with its own clear command. While the file exists:
+The CTO supervisor writes the safe-mode file (:func:`safe_mode_file`) after two consecutive fast deaths
+of the CTO seat and clears it only with its own clear command. While the file exists:
 
 * a new write dispatch whose caller is the CTO seat is refused (read-only dispatches still run);
 * the publisher's ``pr-merge`` (enqueue) from the CTO seat is refused.
@@ -28,7 +28,7 @@ from collections.abc import Mapping
 from pathlib import Path
 
 from lu_machinery import config
-from lu_machinery.common import json_depth
+from lu_machinery.common import json_depth, user_config
 from lu_machinery.common.safe_open import safe_open_below
 
 CTO_SEAT = "claude-cto"
@@ -43,25 +43,35 @@ class SafeModeError(ValueError):
 
 
 def safe_mode_file() -> Path:
-    """The one configured location, expanded against the caller's home directory.
+    """The one configured location: an absolute path as is, else the file in the home's user config directory.
 
-    A home that cannot be resolved, or a location that does not expand to an absolute path, raises
-    ``SafeModeError``: the state is unknown, never absent.
+    The user config directory is the one under the home directory, never ``$XDG_CONFIG_HOME``: a process
+    with a private config root must still see the seat's safe mode. A home that cannot be resolved, or one
+    that is not an absolute path, raises ``SafeModeError``: the state is unknown, never absent.
     """
     value = config.CTO_SAFE_MODE_FILE
-    if value.startswith("~/"):
-        # Python expands an empty HOME to "/" and a relative one to a relative path; neither is the seat's home.
-        if "HOME" in os.environ and not os.path.isabs(os.environ["HOME"]):
-            raise SafeModeError("location cannot be resolved (HOME is empty or not absolute)")
-        try:
-            home = Path.home()
-        except (RuntimeError, KeyError):
-            raise SafeModeError("location cannot be resolved (no home directory)") from None
-        return home / value[2:]
-    path = Path(value)
-    if not path.is_absolute():
-        raise SafeModeError("location is not an absolute path")
-    return path
+    if os.path.isabs(value):
+        return Path(value)
+    # Python expands an empty HOME to "/" and a relative one to a relative path; neither is the seat's home.
+    if "HOME" in os.environ and not os.path.isabs(os.environ["HOME"]):
+        raise SafeModeError("location cannot be resolved (HOME is empty or not absolute)")
+    try:
+        home = Path.home()
+    except (RuntimeError, KeyError):
+        raise SafeModeError("location cannot be resolved (no home directory)") from None
+    if not home.is_absolute():
+        raise SafeModeError("location cannot be resolved (HOME is empty or not absolute)")
+    return user_config.config_path(value, {"HOME": str(home)})
+
+
+def _shown(path: Path | None) -> str:
+    """The safe-mode location for a message, with the home directory written as ``~``."""
+    if path is None:
+        return config.CTO_SAFE_MODE_FILE
+    try:
+        return f"~/{path.relative_to(Path.home())}"
+    except (ValueError, RuntimeError, KeyError):
+        return str(path)
 
 
 def is_worker(environment: Mapping[str, str]) -> bool:
@@ -127,14 +137,16 @@ def refusal(action: str, environment: Mapping[str, str], initiator: str | None =
     """The typed refusal for ``action`` by the CTO seat while in safe mode, else ``None``."""
     if not is_cto_caller(environment, initiator):
         return None
+    path: Path | None = None
     try:
-        state = read_state()
+        path = safe_mode_file()
+        state = read_state(path)
     except SafeModeError as exc:
         return (f"CTO_SAFE_MODE_UNREADABLE: {action} refused for the CTO seat: the safe-mode file "
-                f"{config.CTO_SAFE_MODE_FILE} {exc}; refusing until the supervisor rewrites or clears it")
+                f"{_shown(path)} {exc}; refusing until the supervisor rewrites or clears it")
     if state is None:
         return None
-    return (f"CTO_SAFE_MODE: {action} refused for the CTO seat while {config.CTO_SAFE_MODE_FILE} exists "
+    return (f"CTO_SAFE_MODE: {action} refused for the CTO seat while {_shown(path)} exists "
             f"(reason: {_clean(state['reason'])}; outage {_clean(state['outage_id'])}, generation "
             f"{state['generation']}, set at {_clean(state['set_at'])}); dispatched workers are unaffected; "
             "only the supervisor's clear command ends safe mode")

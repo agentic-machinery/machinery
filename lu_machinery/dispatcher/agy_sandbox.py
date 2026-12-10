@@ -100,7 +100,7 @@ _AGY_AUTH = ("AGY_API_KEY", "AGY_TOKEN", "GEMINI_API_KEY", "GOOGLE_API_KEY", "GO
 # Host paths that hold credentials or project control state; each one present must be absent inside.
 _HOST_SECRETS = (
     ".ssh", ".gnupg", ".netrc", ".git-credentials", ".gitconfig", ".config/gh", ".config/git",
-    ".config/learn-ukrainian", ".codex", ".claude", ".claude-b", ".claude.json", ".gemini", ".cursor",
+    ".config/machinery", ".config/learn-ukrainian", ".codex", ".claude", ".claude-b", ".claude.json", ".gemini", ".cursor",
     ".docker", ".kube", ".aws", ".local/share/keyrings",
 )
 # The Monitor API and the Sources HTTP service listen on the host's loopback.

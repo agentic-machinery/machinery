@@ -78,9 +78,28 @@ DS_FALLBACK_MAX=3221225472
 DS_FALLBACK_SWAP=536870912
 DS_FALLBACK_PYTEST_WORKERS=2
 
+driver_scope_config_file() {
+  # LU_DRIVER_SCOPE_CONFIG, else driver-scope.env in the machinery user config directory, read from the
+  # old learn-ukrainian directory only while the new one has no such entry (one release, #2405). This
+  # mirrors lu_machinery/common/user_config.py, which a launcher shell cannot import.
+  if [ -n "${LU_DRIVER_SCOPE_CONFIG:-}" ]; then
+    printf '%s' "$LU_DRIVER_SCOPE_CONFIG"
+    return 0
+  fi
+  local root="${XDG_CONFIG_HOME:-}"
+  case "$root" in /*) ;; *) root="$HOME/.config" ;; esac
+  local current="$root/machinery/driver-scope.env" legacy="$root/learn-ukrainian/driver-scope.env"
+  if [ ! -e "$current" ] && [ ! -L "$current" ] && { [ -e "$legacy" ] || [ -L "$legacy" ]; }; then
+    printf '%s' "$legacy"
+  else
+    printf '%s' "$current"
+  fi
+}
+
 driver_scope_load_config() {
   # KEY=VALUE lines, parsed and never sourced; the environment wins.
-  local file="${LU_DRIVER_SCOPE_CONFIG:-${XDG_CONFIG_HOME:-$HOME/.config}/learn-ukrainian/driver-scope.env}"
+  local file
+  file="$(driver_scope_config_file)"
   local key value
   [ -f "$file" ] && [ -r "$file" ] || return 0
   while IFS='=' read -r key value || [ -n "$key" ]; do

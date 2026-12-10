@@ -29,7 +29,7 @@ from urllib.parse import urlsplit
 
 import jwt
 
-from lu_machinery.common import json_depth
+from lu_machinery.common import json_depth, user_config
 from lu_machinery.common.git_credentials import verify_authenticated_repository
 from lu_machinery.common.github_client import http_open
 from lu_machinery.common.repo_root import ProductRootError, product_root
@@ -108,8 +108,7 @@ def _rescue_app_fields(env: Mapping[str, str]) -> dict[str, str] | None:
             raise RescueIdentityError(*missing)
         return fields
 
-    config_home = Path(env.get("XDG_CONFIG_HOME") or Path(env.get("HOME") or Path.home()) / ".config")
-    directory = config_home / "learn-ukrainian" / "agent-github-app"
+    directory = user_config.config_path("agent-github-app", env)
     try:
         info = directory.lstat()
     except FileNotFoundError:

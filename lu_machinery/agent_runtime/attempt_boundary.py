@@ -34,7 +34,7 @@ from typing import TYPE_CHECKING, Any
 import yaml
 
 from lu_machinery import state_paths
-from lu_machinery.common import json_depth
+from lu_machinery.common import json_depth, user_config
 from lu_machinery.common.repo_root import configured_primary_root, machinery_path, machinery_root, main_checkout_root
 
 from .attempt_safe_read import (
@@ -307,26 +307,14 @@ def resolve_claude_budget_usd(label: str | None, requested: object = None) -> fl
     return amount
 
 
-def _user_config_file(environ: Mapping[str, str] | None, override: str, name: str) -> Path | None:
-    """``override`` if set (empty means none), else ``name`` in the user's learn-ukrainian config directory."""
-    env = os.environ if environ is None else environ
-    if override in env:
-        value = env[override]
-        return Path(value) if value else None
-    base = env.get("XDG_CONFIG_HOME")
-    if not base or not Path(base).is_absolute():
-        base = str(Path.home() / ".config")
-    return Path(base) / "learn-ukrainian" / name
-
-
 def claude_accounts_file(environ: Mapping[str, str] | None = None) -> Path | None:
     """``LU_CLAUDE_ACCOUNTS_FILE`` if set (empty means none), else the user config file."""
-    return _user_config_file(environ, ENV_CLAUDE_ACCOUNTS_FILE, CLAUDE_ACCOUNTS_FILE_NAME)
+    return user_config.config_file(environ, ENV_CLAUDE_ACCOUNTS_FILE, CLAUDE_ACCOUNTS_FILE_NAME)
 
 
 def claude_default_account_file(environ: Mapping[str, str] | None = None) -> Path | None:
     """``LU_CLAUDE_DEFAULT_ACCOUNT_FILE`` if set (empty means none), else the user config file."""
-    return _user_config_file(environ, ENV_CLAUDE_DEFAULT_ACCOUNT_FILE, CLAUDE_DEFAULT_ACCOUNT_FILE_NAME)
+    return user_config.config_file(environ, ENV_CLAUDE_DEFAULT_ACCOUNT_FILE, CLAUDE_DEFAULT_ACCOUNT_FILE_NAME)
 
 
 def _unique_json_keys(pairs: list[tuple[str, object]]) -> dict[str, object]:

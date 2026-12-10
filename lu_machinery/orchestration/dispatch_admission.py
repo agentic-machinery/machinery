@@ -161,7 +161,7 @@ from typing import Any
 if __package__ in (None, ""):  # run as a file: put the repository root on sys.path
     sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 from lu_machinery import config
-from lu_machinery.common import json_depth, test_slots
+from lu_machinery.common import json_depth, test_slots, user_config
 from lu_machinery.orchestration import admission_shadow, pool_headroom, product_policy, task_record_store, worktree_prep
 from lu_machinery.orchestration.dispatch_isolation import SLICE_UNIT, slice_usage_clause
 
@@ -998,17 +998,16 @@ def admission_env_file(environ: Mapping[str, str], *, live: bool) -> Path | None
     """The deployment env file to read, or ``None``.
 
     ``DISPATCH_ADMISSION_ENV_FILE`` wins (empty means none). Otherwise the live
-    environment uses ``$XDG_CONFIG_HOME/learn-ukrainian/dispatch-admission.env``
-    (the home config directory when unset); an explicit mapping without the
-    variable reads none.
+    environment uses ``dispatch-admission.env`` in the machinery user config
+    directory (``lu_machinery.common.user_config``); an explicit mapping without
+    the variable reads none.
     """
     if ENV_ADMISSION_FILE in environ:
         raw = environ[ENV_ADMISSION_FILE].strip()
         return Path(raw).expanduser() if raw else None
     if not live:
         return None
-    base = environ.get("XDG_CONFIG_HOME") or str(Path.home() / ".config")
-    return Path(base) / "learn-ukrainian" / ADMISSION_ENV_FILE_NAME
+    return user_config.config_path(ADMISSION_ENV_FILE_NAME, environ)
 
 
 def read_admission_env_file(path: Path | None) -> dict[str, str]:

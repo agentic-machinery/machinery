@@ -1589,7 +1589,7 @@ def _parser() -> argparse.ArgumentParser:
             "\n"
             "Inputs (read-only):\n"
             "  ~/.cache/lu-usage/codexbar.json, the usage cache (override: LU_USAGE_CACHE_FILE)\n"
-            "  ~/.config/learn-ukrainian/subscription_ends.json, the plan facts (override: LU_SUBSCRIPTION_ENDS_FILE)\n"
+            "  ~/.config/machinery/subscription_ends.json, the plan facts (override: LU_SUBSCRIPTION_ENDS_FILE)\n"
             "\n"
             "Outputs: the table, or with --json the underlying usage snapshot, on stdout.\n"
             "Writes no file and changes no state.\n"
