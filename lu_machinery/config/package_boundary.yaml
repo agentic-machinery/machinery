@@ -60,6 +60,9 @@ packages:
   config:
     reason: YAML tables for fleet and tooling. lu_machinery/config.py is a separate module.
     role: shared
+  config_layer:
+    reason: Operator runtime config override layer, schema validation, and inspection CLI.
+    role: machinery
   content:
     reason: operator classification
     role: product

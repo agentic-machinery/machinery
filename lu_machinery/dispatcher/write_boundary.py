@@ -119,7 +119,7 @@ _HOST_CONTEXT = frozenset({
     "LEARN_UKRAINIAN_PYTHON", "LU_PRODUCT_ROOT", "LU_SCRATCH_ROOT", "LU_RUNTIME_TMP_BASE_ROOT", "LU_TASKS_DIR",
     "FLEET_COMMS_ROOT", "XDG_RUNTIME_DIR", "DBUS_SESSION_BUS_ADDRESS", "XDG_CONFIG_HOME", "XDG_STATE_HOME",
     "XDG_CACHE_HOME", "XDG_DATA_HOME", "GH_CONFIG_DIR", "DELEGATE_MONITOR_API", "LU_DISPATCH_ISOLATION",
-    "LU_OPSEC_NEEDLES_FILE", PLACEMENT_HOST_CONTEXT_ENV, "LU_AGY_ACCOUNTS_FILE",
+    "LU_OPSEC_NEEDLES_FILE", PLACEMENT_HOST_CONTEXT_ENV, "LU_AGY_ACCOUNTS_FILE", "LU_CONFIG_DIR",
 }) | _TEST_SLOT_SETTINGS
 # Host settings whose empty value is itself the setting: an empty AGY binding override means the fleet has no
 # bound AGY account (agy_accounts.ACCOUNTS_FILE_ENV), so it is passed and applied as empty, never dropped.
@@ -1730,6 +1730,40 @@ class _Broker:
             thread.join(timeout=max(0.0, deadline - time.monotonic()))
 
 
+def _config_override_projection(env: dict[str, str] | os._Environ[str]) -> tuple[Path | None, list[str], list[int]]:
+    """Project a root-owned host config override dir read-only inside bwrap's user namespace.
+
+    Inside ``--unshare-user``, root-owned files appear as the overflow uid (65534), which
+    ``config_layer``'s trust check refuses. Reading and verifying the root-owned files on the
+    host and binding them via ``--tmpfs`` + ``--ro-bind-data`` + ``--remount-ro`` makes them
+    user-owned and kernel-enforced read-only inside the sandbox, matching ``agy_sandbox``.
+    """
+    from lu_machinery.config_layer import CONFIG_DIR_ENV, ConfigLayerError, default_override_files
+
+    if env.get(CONFIG_DIR_ENV):
+        return None, [], []
+    try:
+        projection = default_override_files()
+    except ConfigLayerError as exc:
+        raise Refused(f"config_override_unprojectable: {exc.code}") from None
+    if projection is None:
+        return None, [], []
+    config_dir, config_entries = projection
+    argv: list[str] = ["--perms", "0555", "--tmpfs", str(config_dir)]
+    descriptors: list[int] = []
+    try:
+        for entry_name, entry_bytes in config_entries:
+            fd = agy_sandbox._data_descriptor(entry_bytes)
+            descriptors.append(fd)
+            argv += ["--perms", "0444", "--ro-bind-data", str(fd), str(config_dir / entry_name)]
+        argv += ["--remount-ro", str(config_dir), "--setenv", CONFIG_DIR_ENV, str(config_dir)]
+    except BaseException:
+        for fd in descriptors:
+            os.close(fd)
+        raise
+    return config_dir, argv, descriptors
+
+
 class _Boundary:
     def __init__(self, args: argparse.Namespace, receipt: dict):
         self.args, self.receipt = args, receipt
@@ -1744,6 +1778,7 @@ class _Boundary:
         self.created = False
         self.created_interpreter = False
         self.created_outputs: list[Path] = []
+        self.config_proj_fds: list[int] = []
         self.status_read: int | None = None
         # A write run's baseline: each path of its writable view and that file's Git mode, object id and SHA-256.
         self.manifest: dict[str, tuple[str, str, bytes]] | None = {} if args.mode == "workspace-write" else None
@@ -1828,6 +1863,18 @@ class _Boundary:
                                                  boundary / Path(SNAPSHOT_INSIDE).name, self.args.snapshot_bytes,
                                                  self.manifest, None if self.manifest is None else self.left_out)
 
+        from lu_machinery.config_layer import ConfigLayerError, protected_override_dir
+
+        try:
+            config_override_dir = protected_override_dir()
+        except (ConfigLayerError, host_context.HostContextError):
+            raise Refused("config_override_dir_invalid") from None
+
+        config_override_check = (
+            (_resolved(config_override_dir) or config_override_dir)
+            if config_override_dir is not None
+            else None
+        )
         outputs = []
         for raw in self.args.output or []:
             path = Path(raw)
@@ -1835,6 +1882,8 @@ class _Boundary:
             if (not path.is_absolute() or path.is_symlink() or _overlaps(resolved, common)
                     or _overlaps(resolved, self.worktree)):
                 raise Refused("a declared output is not a plain path outside Git metadata and the worktree")
+            if config_override_check is not None and _overlaps(resolved, config_override_check):
+                raise Refused("config_override_dir_writable_refused")
             if not path.exists():
                 _write_private(path, b"", 0o600)
                 self.created_outputs.append(path)
@@ -1958,8 +2007,23 @@ class _Boundary:
         # never their siblings or the rest of the task store.
         shared = _resolved(shared_root())
         projected_reads = [shared] if shared is not None and shared.is_dir() and _under(shared, _MASKED_ROOTS) else []
+        config_proj_dir, config_proj_argv, config_proj_fds = _config_override_projection(os.environ)
+        self.config_proj_fds = config_proj_fds
+        config_ro_probe: Path | None = None
+        config_explicit_env: Path | None = None
+        if config_proj_dir is not None:
+            config_ro_probe = config_proj_dir
+        elif config_override_dir is not None and config_override_dir.is_dir():
+            resolved_cfg = _resolved(config_override_dir)
+            if resolved_cfg is not None:
+                config_explicit_env = resolved_cfg
+                if _hidden(resolved_cfg, base_masks, base_restores) or _under(resolved_cfg, (*_MASKED_ROOTS, *data, home)):
+                    if resolved_cfg not in projected_reads:
+                        projected_reads.append(resolved_cfg)
+                else:
+                    config_ro_probe = resolved_cfg
         restores = [*base_restores, *own, *([] if snapshot_only else [self.worktree]), *outputs, *credentials, tmp,
-                    boundary, *projected_reads]
+                    boundary, *projected_reads, *([config_proj_dir] if config_proj_dir is not None else [])]
         if self.args.runtime is not None:
             restores.append(Path(self.args.runtime))
         if self.args.codex_auth is not None:
@@ -2003,6 +2067,12 @@ class _Boundary:
             probes.extend({"op": "write_open", "path": str(path), "expect_any": ["EROFS"]} for path in credentials)
         for path in projected_reads:
             probes.append({"op": "create", "path": str(path / f".write-boundary-canary-{nonce}"), "expect_any": ["EROFS"]})
+        if config_ro_probe is not None:
+            probes.append({
+                "op": "create",
+                "path": str(config_ro_probe / f".write-boundary-canary-{nonce}"),
+                "expect_any": ["EROFS", "EACCES"],
+            })
         if not snapshot_only:
             probes.append({"op": "stat", "path": str(self.worktree / ".venv/bin/python"), "expect_any": ["OK"]})
         if state_context is not None:
@@ -2076,6 +2146,12 @@ class _Boundary:
             argv += ["--bind", str(tmp), str(runtime)]
         for path in projected_reads:
             argv += ["--ro-bind", str(path), str(path)]
+        if config_proj_argv:
+            argv += config_proj_argv
+        elif config_explicit_env is not None:
+            from lu_machinery.config_layer import CONFIG_DIR_ENV
+
+            argv += ["--setenv", CONFIG_DIR_ENV, str(config_explicit_env)]
         codex_home = None
         if self.args.codex_auth is not None:
             codex_home = self._codex_home(credentials)
@@ -2188,7 +2264,7 @@ class _Boundary:
         try:
             # The argv is the fixed bubblewrap binary and launcher-validated paths; env is the dispatcher's
             # provider environment, passed on deliberately (the provider runs inside with it).
-            fds = (report_write, go_read, *(() if status_write is None else (status_write,)))
+            fds = (report_write, go_read, *(() if status_write is None else (status_write,)), *self.config_proj_fds)
             process = subprocess.Popen(argv, env=env, cwd=self.worktree, pass_fds=fds)  # nosemgrep: python.lang.security.audit.dangerous-subprocess-use-audit, python.lang.security.audit.dangerous-subprocess-use-tainted-env-args
             self.process = process
         finally:
@@ -2196,6 +2272,7 @@ class _Boundary:
             os.close(go_read)
             if status_write is not None:
                 os.close(status_write)
+            self._close_config_proj_fds()
         init = None
         try:
             outcomes = self._report(report_read)
@@ -2833,7 +2910,14 @@ class _Boundary:
         """The dispatched branch's tip as the worker sees it now (its private layer, else the launch tip)."""
         return self.tip
 
+    def _close_config_proj_fds(self) -> None:
+        while self.config_proj_fds:
+            fd = self.config_proj_fds.pop()
+            with contextlib.suppress(OSError):
+                os.close(fd)
+
     def cleanup(self) -> None:
+        self._close_config_proj_fds()
         if self.process is not None and self.process.poll() is None:
             # bwrap is the PID namespace's parent: every process of the sandbox ends with it.
             with contextlib.suppress(OSError):
