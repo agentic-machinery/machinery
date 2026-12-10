@@ -1210,7 +1210,10 @@ def pool_status(
     )
     result.update(
         weekly_resets_at=weekly.get("resets_at"), target_at=target.isoformat().replace("+00:00", "Z") if target else None,
-        plan_window_resets_at=_iso(plan_reset) if plan_reset is not None else None,
+        # Full precision: the binding compares to the second (or finer), so a shown or exported
+        # value must never round two different resets to the same instant.
+        plan_window_resets_at=(plan_reset.astimezone(UTC).isoformat().replace("+00:00", "Z")
+                               if plan_reset is not None else None),
         target_reason=target_reason, target_verdict="unknown", conserve=conserve, cto_reserve_pct=reserve,
         spend_allowed=False, required_burn_pct_per_hour=None, projected_left_at_target_pct=None,
         burn_pct_per_hour=None, target_used_pct=None, headroom_pct=None,

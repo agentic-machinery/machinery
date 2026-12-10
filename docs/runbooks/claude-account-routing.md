@@ -64,8 +64,9 @@ Use account a up before its reset and close account b:
   the entry's bound window and the meter's reset. The input is the Monitor gauge
   `monitor_subscription_pool_target_reason`. The two moments come from
   `monitor_subscription_pool_plan_window_resets_timestamp_seconds` (a readable entry only)
-  and `monitor_subscription_pool_meter_resets_timestamp_seconds`. Rebind the entry's
-  `window_resets_at` to the meter's reset, or remove the entry.
+  and `monitor_subscription_pool_meter_resets_timestamp_seconds`. For `plan_stale`, rebind
+  the entry's `window_resets_at` to the meter's reset or remove the entry. For `plan_invalid`,
+  fix or remove the entry, or fix `CTO_DRAIN_RESET_TOLERANCE_S` when every entry reads invalid.
 
 ## Reading the routing view
 

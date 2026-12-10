@@ -310,8 +310,8 @@ _ALERT_TEXT: dict[str, tuple[str, str, str, str | None]] = {
         "Their owners continue or close them.", None),
     "SubscriptionPoolDrainPlanStale": (
         "Pool drain plan no longer applies",
-        "This pool's drain plan entry is bound to a different reset than the meter shows, or it is unreadable or expired, so it does not steer the pool.",
-        "The CTO rebinds the entry to the meter's reset or removes it.", "pool"),
+        "This pool's drain plan entry is bound to a different reset than the meter shows, is unreadable or past its deadline, or the reset tolerance setting is invalid, so the entry does not steer the pool.",
+        "The CTO rebinds or removes the entry, or fixes the reset tolerance setting.", "pool"),
     "SubscriptionPoolMetricsMissing": (
         "Subscription readings missing", "No subscription capacity readings are being published.",
         "The infrastructure lane restores the reader.", None),

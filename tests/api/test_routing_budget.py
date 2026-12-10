@@ -667,7 +667,9 @@ def test_plan_keeps_early_exhaustion_and_unknown_meters_visible(
     if case == "weekly_used_up":
         row["pace"]["lasts_to_reset"] = True
     pool, account = ("codex:b", "Codex b") if case in {"conflict", "legacy_unbound"} else ("agy:claude_gpt", "AGY Claude/GPT")
-    entry = {"deadline": deadline.isoformat(), "window_resets_at": reset.isoformat()}
+    # A sub-second binding offset stays bound, and the row and gauge must keep it unrounded (#2393).
+    plan_window = reset + timedelta(milliseconds=400)
+    entry = {"deadline": deadline.isoformat(), "window_resets_at": plan_window.isoformat()}
     if case == "future":
         entry["after"] = (now + timedelta(hours=1)).isoformat()
     if case == "conserve":
@@ -714,8 +716,8 @@ def test_plan_keeps_early_exhaustion_and_unknown_meters_visible(
     if case in {"no_plan", "malformed", "conflict", "legacy_unbound", "bad_file"}:
         assert verdict["plan_window_resets_at"] is None and pool not in plan_reset
     else:
-        assert verdict["plan_window_resets_at"] == reset.strftime("%Y-%m-%dT%H:%M:%SZ")
-        assert plan_reset[pool] == reset.timestamp()
+        assert verdict["plan_window_resets_at"] == plan_window.isoformat().replace("+00:00", "Z")
+        assert plan_reset[pool] == plan_window.timestamp()
     if case == "rollover":
         assert meter_reset[pool] == observed_reset.timestamp() != plan_reset[pool]
     if case == "missing":

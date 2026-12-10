@@ -249,13 +249,16 @@ const POOL_VERDICTS = {
 };
 
 // A drain plan entry that no longer steers its pool names both moments, as its alert does (#2393).
+// The binding compares to the second, so both are shown as served, never rounded to the minute.
 function planBindingNote(pool) {
   if (pool.target_reason === "plan_stale") {
-    const plan = reportedReset(pool.plan_window_resets_at) ? utc(pool.plan_window_resets_at) : "an unreadable window";
-    const meter = reportedReset(pool.weekly_resets_at) ? utc(pool.weekly_resets_at) : "not reported";
+    const plan = reportedReset(pool.plan_window_resets_at) ? pool.plan_window_resets_at : "an unreadable window";
+    const meter = reportedReset(pool.weekly_resets_at) ? pool.weekly_resets_at : "not reported";
     return `drain plan stale: bound to ${plan}, meter resets ${meter}`;
   }
-  if (pool.target_reason === "plan_invalid") return "drain plan invalid: unreadable or expired entry";
+  if (pool.target_reason === "plan_invalid") {
+    return "drain plan invalid: entry unreadable or past its deadline, or the reset tolerance setting is invalid";
+  }
   return "";
 }
 
