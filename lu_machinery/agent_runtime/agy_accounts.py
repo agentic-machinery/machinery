@@ -72,6 +72,20 @@ def resolve_agy_account_label(raw: object) -> str:
     raise AgyAccountRefused("agy_account_unknown")
 
 
+def resolve_dispatch_agy_account(
+    explicit: object = None,
+    *,
+    environ: Mapping[str, str] | None = None,
+) -> tuple[str, str]:
+    """An AGY dispatch's label and source: explicit flag, runtime config override, else built-in default."""
+    if explicit is not None:
+        return resolve_agy_account_label(explicit), "explicit"
+    from lu_machinery.config_layer.agent_defaults import default_account_setting
+
+    cfg_label, overridden = default_account_setting("agy", env=environ)
+    return resolve_agy_account_label(cfg_label), ("config-override" if overridden else "builtin")
+
+
 def accounts_file(environ: Mapping[str, str] | None = None) -> Path | None:
     return _user_config_file(environ, ACCOUNTS_FILE_ENV, ACCOUNTS_FILE_NAME)
 

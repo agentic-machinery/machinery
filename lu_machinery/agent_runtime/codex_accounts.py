@@ -58,6 +58,20 @@ def resolve_codex_account_label(raw: object) -> str:
     raise CodexAccountRefused("codex_account_unknown")
 
 
+def resolve_dispatch_codex_account(
+    explicit: object = None,
+    *,
+    environ: Mapping[str, str] | None = None,
+) -> tuple[str, str]:
+    """A codex dispatch's label and source: explicit flag, runtime config override, else built-in default."""
+    if explicit is not None:
+        return resolve_codex_account_label(explicit), "explicit"
+    from lu_machinery.config_layer.agent_defaults import default_account_setting
+
+    cfg_label, overridden = default_account_setting("codex", env=environ)
+    return resolve_codex_account_label(cfg_label), ("config-override" if overridden else "builtin")
+
+
 def _load_bindings(environ: Mapping[str, str] | None) -> dict[str, CodexAccountBinding]:
     """Read private codex_accounts.json, with the same file protections as Claude bindings.
 

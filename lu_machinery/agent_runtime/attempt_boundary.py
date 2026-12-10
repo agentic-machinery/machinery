@@ -92,7 +92,7 @@ _CLAUDE_DEFAULT_ACCOUNT_MAX_BYTES = 64
 CLAUDE_ACCOUNT_SOURCE_KEY = "claude_account_source"
 # ``record``: a re-dispatch of the same task id keeps its earlier record's label.
 # ``pace``: the dispatcher chose the label furthest behind pace (lu_machinery.dispatcher.pool_pace).
-CLAUDE_ACCOUNT_SOURCES = ("explicit", "default-file", "builtin", "record", "pace")
+CLAUDE_ACCOUNT_SOURCES = ("explicit", "config-override", "default-file", "builtin", "record", "pace")
 # Authentication method classes a receipt may name. The default label runs on
 # the host's own login and is not probed; a non-default label is verified by
 # the Claude adapter's auth-status check (ordinary run) or by the sealed
@@ -416,15 +416,25 @@ def read_claude_default_account(environ: Mapping[str, str] | None = None) -> str
 
 
 def resolve_dispatch_claude_account(explicit: object, *, environ: Mapping[str, str] | None = None) -> tuple[str, str]:
-    """A claude dispatch's label and source: the flag, else the default file, else the built-in default.
+    """A claude dispatch's label and source: the flag, runtime config override, default file, else built-in default.
 
-    An explicit label always wins, and the file is then not read. Every
-    source goes through the same admission (``verify_claude_account``) next.
+    An explicit label always wins, and no config or file is read. A runtime
+    ``agent_defaults.yaml`` override wins over the legacy per-user default file;
+    when packaged defaults apply, the legacy default file still takes precedence
+    over the built-in default. Every source goes through the same admission
+    (``verify_claude_account``) next.
     """
     if explicit is not None:
         return resolve_claude_account_label(explicit), "explicit"
+    from lu_machinery.config_layer.agent_defaults import default_account_setting
+
+    cfg_label, overridden = default_account_setting("claude", env=environ)
+    if overridden:
+        if cfg_label not in CLAUDE_SUBSCRIPTION_ACCOUNT_LABELS:
+            raise ClaudeAccountRefused("claude_account_default_file_invalid")
+        return cfg_label, "config-override"
     label = read_claude_default_account(environ)
-    return (DEFAULT_CLAUDE_ACCOUNT, "builtin") if label is None else (label, "default-file")
+    return (cfg_label, "builtin") if label is None else (label, "default-file")
 
 
 # Labels whose authentication this process verified since its last reset

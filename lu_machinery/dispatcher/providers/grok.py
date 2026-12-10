@@ -26,7 +26,6 @@ from collections.abc import Mapping, Sequence
 from lu_machinery.agent_runtime.adapters.grok_build import (
     _GROK_MESSAGE_STREAM_TYPES,
     _READ_ONLY_DENY_RULES,
-    GROK_ALLOWED_MODELS,
     GrokBuildAdapter,
     _complete_json_objects,
     _grok_stream_envelope,
@@ -152,8 +151,11 @@ def formal_review_admitted() -> bool:
 
 
 def build(spec: TaskSpec, env: dict[str, str]) -> Invocation:
-    if spec.model not in GROK_ALLOWED_MODELS:
-        raise ValueError(f"grok_model_unsupported: {spec.model!r}; allowed: {', '.join(sorted(GROK_ALLOWED_MODELS))}")
+    from lu_machinery.config_layer.agent_defaults import grok_allowed_models
+
+    allowed = grok_allowed_models()
+    if spec.model not in allowed:
+        raise ValueError(f"grok_model_unsupported: {spec.model!r}; allowed: {', '.join(sorted(allowed))}")
     # validate_grok_effort returns None only for no effort, which the seat's default rules out.
     effort = validate_grok_effort(spec.effort or GrokBuildAdapter.default_effort or REVIEW_EFFORT) or REVIEW_EFFORT
     if cursor.formal_review(spec):

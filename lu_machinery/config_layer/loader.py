@@ -256,17 +256,26 @@ def resolve_override_dir(
         return _validate_dir_string(raw_env, CONFIG_DIR_ENV), True
 
     host_override = host_context.CONTEXT_ENV in environ
-    try:
-        ctx = host_context.load_host_context(role="state", env=environ)
-    except host_context.HostContextError as exc:
-        if exc.code == "missing_context" and not host_override:
-            ctx = None
-        else:
+    if host_override:
+        try:
+            ctx = host_context.load_host_context(role="state", env=environ)
+        except host_context.HostContextError as exc:
             # Do not mask invalid explicit host context bindings.
             raise ConfigTrustError("invalid_host_context", f"cannot load host context: {exc}") from None
-
-    if isinstance(ctx, (host_context.HostContext, host_context.SandboxStateContext)) and ctx.config_dir is not None:
-        return ctx.config_dir, host_override
+        if isinstance(ctx, (host_context.HostContext, host_context.SandboxStateContext)) and ctx.config_dir is not None:
+            return ctx.config_dir, True
+    else:
+        try:
+            binding = host_context.default_binding_bytes()
+        except host_context.HostContextError as exc:
+            raise ConfigTrustError("invalid_host_context", f"cannot load host context: {exc}") from None
+        if binding is not None:
+            try:
+                raw_binding = host_context._decode(binding)
+            except host_context.HostContextError as exc:
+                raise ConfigTrustError("invalid_host_context", f"cannot load host context: {exc}") from None
+            if isinstance(raw_binding, dict) and "config_dir" in raw_binding:
+                return _validate_dir_string(raw_binding["config_dir"], "host_context.config_dir"), False
 
     default_dir = _default_config_dir()
     if os.path.lexists(default_dir):
