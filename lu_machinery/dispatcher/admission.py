@@ -127,8 +127,8 @@ def agy_account(agent: str, explicit: str | None, *, mode: str | None, model: st
 def _agy_pool_held(label: str, model: str | None) -> bool:
     """Whether the bound drain plan closes the pool this AGY account's run of ``model`` draws (``conserve``, #2216).
 
-    The dispatch meter applies a closure to write-capable runs only (``dispatch_admission._meter_defer``); a
-    bound account's read-only runs are held here the same way, pins included, and its writes are held here too.
+    The dispatch meter holds the same closure later, at admission (``dispatch_admission._meter_defer``); this
+    refuses a bound account's run, pins included, before any worktree exists, with its own typed code.
     An unreadable budget, like an unreadable meter reading, holds nothing.
     """
     from lu_machinery.agent_runtime.agy_accounts import agy_pool

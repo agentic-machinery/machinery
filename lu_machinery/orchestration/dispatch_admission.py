@@ -27,7 +27,8 @@ fills the same memory pool.
 * **Subscription meter limits (#1129).** A metered write dispatch needs a free
   slot under ``DISPATCH_MAX_LIVE_WRITE_WORKERS_PER_METER`` and enough time
   since its meter's last launch reservation. Recent rate limiting and known
-  near-cap or exhausted meters defer new writes.
+  near-cap or exhausted meters defer new writes. A pool its bound drain plan
+  closes (``conserve``) also holds read-only dispatches on its meter.
 * **``MemAvailable``** from ``/proc/meminfo`` at or above the floor.
 * **CPU:** the 1-minute load average divided by ``os.cpu_count()`` at or below
   the limit.
@@ -460,7 +461,7 @@ class MeterCheck:
             clause += f" (retry in {self.retry_in_s:.2f}s)"
         if self.defer == MeterDefer.CONSERVE:
             clause += (
-                f" (pool {self.meter} is closed by its bound drain plan until its window resets; to reopen it,"
+                f" (pool {meter_pool(self.meter)} is closed by its bound drain plan until its window resets; to reopen it,"
                 " remove conserve from its entry in the drain plan file)"
             )
         return clause
@@ -2249,6 +2250,19 @@ def subscription_meter(
     return None
 
 
+def meter_pool(meter: str) -> str:
+    """The Monitor pool (routing-budget ``pools`` key) a subscription meter draws.
+
+    Grok and Cursor share one subscription: its meter is ``grok+cursor`` and its pool ``grok``
+    (``subscriptions.POOL_IDS``). Every other meter is named as its pool.
+    """
+    return "grok" if meter == "grok+cursor" else meter
+
+
+def _pool_verdict(meter: str, budget: Mapping[str, Any]) -> Mapping[str, Any]:
+    return _mapping(_mapping(budget.get("pools")).get(meter_pool(meter)))
+
+
 def _meter_record(state: Mapping[str, Any]) -> str | None:
     return subscription_meter(
         state.get("agent"), model=state.get("model"),
@@ -2545,7 +2559,7 @@ def _meter_defer(
     from lu_machinery.fleet import credit_lane
 
     telemetry, defer = _meter_reading(meter, budget, now, budget_error=budget_error)
-    pool = _mapping(_mapping(budget.get("pools")).get(meter)) if isinstance(budget, Mapping) else {}
+    pool = _pool_verdict(meter, budget) if isinstance(budget, Mapping) else {}
     if credit_lane.plan_closed({"pool_pace": pool}):
         return telemetry, MeterDefer.CONSERVE
     return telemetry, defer
@@ -2636,7 +2650,7 @@ def _meter_reading(
     status = record.get("status")
     if status in ("exhausted", "pool_exhausted") or remaining == 0:
         return "fresh", MeterDefer.EXHAUSTED
-    pool = _mapping(_mapping(budget.get("pools")).get(meter))
+    pool = _pool_verdict(meter, budget)
     if meter.startswith("claude:") and credit_lane.cto_reserve_held({**record, "pool_pace": pool}):
         # What is left of this Claude account is the CTO seat's until its reset. This meter's own
         # weekly reading decides, whichever of it and Monitor's pool sample is newer.
@@ -3987,8 +4001,9 @@ def evaluate(
     admits an orchestrator turn, which takes no write slot: the host and per-meter
     write-worker caps do not apply to it, while every host, pool, test-slot, disk
     and meter budget, rate-limit and cadence check still does (DRIVERS-1122).
-    A non-write mode (read-only) gets only the release pause, the release hold and the
-    shared pool check (#2107); its decision carries no host probe. Every mode is held by an
+    A non-write mode (read-only) gets only the release pause, the release hold, the
+    shared pool check (#2107) and its meter pool's drain-plan closure (``conserve``, #2439);
+    its decision carries no host probe. Every mode is held by an
     active release hold (:func:`release_hold_refusal`, #2132) unless its process names the
     hold's nonce in ``LU_RELEASE_HOLD_NONCE``.
     ``update_write_limit=True`` samples the configured scaler for local write workers.
@@ -4040,6 +4055,9 @@ def evaluate(
     # One reserve snapshot per decision (#2311): every pool consumer below reads the same measured reserves.
     pool_limits, reserve_basis = measured_class_reserves(limits, tasks_dir, now=clock)
     if not writer:
+        meter_check = _read_only_meter_check(meter, meter_budget, meter_budget_error, clock, limits, scan)
+        if meter_check is not None:
+            failures.append(meter_check.clause())
         outcome = _pool_check(
             pool_limits,
             scan.live_workers,
@@ -4062,6 +4080,7 @@ def evaluate(
             dead_task_ids=tuple(task_id for task_id, _path, _state in dead_ids),
             swept_task_ids=tuple(swept_ids),
             failures=tuple(failures),
+            meter=meter_check,
             live_worker_ids=_worker_ids(scan.live_workers),
             **_pool_fields(outcome),
         )
@@ -4190,6 +4209,22 @@ def _worker_meter_check(
         defer = MeterDefer.CADENCE
         retry_in = interval - scan.last_meter_launch_age_s
     return MeterCheck(meter, scan.live_on_meter, cap, interval, defer, retry_in, telemetry)
+
+
+def _read_only_meter_check(
+    meter: str | None, budget: Mapping[str, Any] | None, budget_error: str | None, clock: datetime,
+    limits: Thresholds, scan: WorkerScan,
+) -> MeterCheck | None:
+    """The meter hold of a read-only dispatch, or None: it takes no write slot, so only a plan closure holds it."""
+    if meter is None:
+        return None
+    telemetry, defer = _meter_defer(meter, budget, clock, budget_error=budget_error)
+    if defer is not MeterDefer.CONSERVE:
+        return None
+    return MeterCheck(
+        meter, scan.live_on_meter, limits.max_live_write_workers_per_meter, limits.min_meter_launch_interval_s,
+        defer, telemetry=telemetry,
+    )
 
 
 def read_only_routes_admission(

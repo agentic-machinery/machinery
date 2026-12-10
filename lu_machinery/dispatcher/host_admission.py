@@ -117,9 +117,12 @@ def _monitor_json(read) -> tuple[Mapping | None, str | None]:
     return data, None
 
 
-def _meter_budget(spec, *, placed=False):
-    """Read the routing budget outside the admission lock for a metered worker."""
-    if spec is None or (not placed and spec.mode not in legacy.WRITE_CAPABLE_MODES):
+def _meter_budget(spec):
+    """Read the routing budget outside the admission lock for a metered worker of any mode.
+
+    A read-only worker reads it too: its pool's drain-plan closure (``conserve``) holds it (#2439).
+    """
+    if spec is None:
         return None, None, None
     meter = legacy.subscription_meter(
         spec.agent, model=spec.model, claude_account=spec.claude_account, codex_account=spec.codex_account,
@@ -262,7 +265,7 @@ def precheck(mode, *, force_reason=None, placed=False, orchestrator=False):
 
 def check(mode, *, dry_run, disk_guard, force_reason=None, spec=None, orchestrator=None, placed=False):
     try:
-        meter, budget, budget_error = _meter_budget(spec, placed=placed)
+        meter, budget, budget_error = _meter_budget(spec)
         decision = evaluate(
             mode, sweep=not dry_run, disk_guard=disk_guard,
             meter=meter, budget=budget, budget_error=budget_error,
@@ -945,7 +948,7 @@ def reserve(task_id, mode, decision, *, agent, disk_guard, force_reason=None, sp
         raise ValueError("an orchestrator turn's hold needs its run nonce and lease TTL")
     hold = turn_lease = None
     placed = placement_decision is not None and placement_decision.server != placement.MAIN
-    meter, budget, budget_error = _meter_budget(spec, placed=placed)
+    meter, budget, budget_error = _meter_budget(spec)
     try:
         if orchestrator is not None:
             turn_lease = claim_turn(orchestrator["stream"], task_id, run_nonce, agent=agent, ttl_s=turn_ttl_s)

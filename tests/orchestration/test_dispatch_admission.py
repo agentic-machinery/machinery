@@ -431,6 +431,38 @@ def test_admission_judges_cto_reserve_on_the_weekly_reading(pace_reason, weekly,
     assert adm._meter_defer("claude:a", budget, now) == ("fresh", expected)
 
 
+@pytest.mark.parametrize("mode", ["workspace-write", "read-only"])
+def test_conserve_plan_holds_every_mode_on_its_pool_meter(tmp_path, probe, monkeypatch, mode):
+    """Defect classes: a drain-plan closure looked up under the meter name instead of its pool id
+    (meter ``grok+cursor``, pool ``grok``) never holds that meter; a read-only dispatch never reads
+    the budget or skips the closure. The closure holds only the closed pool's meter.
+    """
+    now = datetime.now(UTC)
+    budget = {"generated_at": now.isoformat(), "pools": {
+        "grok": {"pool": "grok", "conserve": True, "status": "near_cap", "target_reason": "plan"},
+        "codex:a": {"pool": "codex:a", "conserve": False, "status": "cool"},
+    }}
+    monkeypatch.setattr(pool_selector, "read_budget", lambda: budget)
+    limits = replace(_LIMITS, min_meter_launch_interval_s=0)
+
+    def decide(agent, **accounts):
+        spec = SimpleNamespace(agent=agent, model=None, mode=mode, claude_account=None, codex_account=None, **accounts)
+        meter, served, error = host_admission._meter_budget(spec)
+        assert served is budget and error is None
+        return adm.evaluate(
+            mode, tmp_path / "tasks", pid_alive=lambda _pid: True, thresholds=limits,
+            meter=meter, meter_budget=served, meter_budget_error=error, now=now,
+        )
+
+    for agent in ("grok", "cursor"):
+        held = decide(agent)
+        assert not held.admitted and held.meter_refused, agent
+        assert held.meter is not None and held.meter.defer == adm.MeterDefer.CONSERVE
+        assert "subscription_meter_defer=conserve (pool grok is closed by its bound drain plan" in held.refusal_line()
+    other = decide("codex")
+    assert not other.meter_refused and not any("conserve" in failure for failure in other.failures)
+
+
 def test_stale_lane_does_not_disable_another_meters_quota_deferral(tmp_path, probe):
     """Defect class: one lane's stale row or global diagnostics.stale disables another meter's quota deferral."""
     tasks = tmp_path / "tasks"
