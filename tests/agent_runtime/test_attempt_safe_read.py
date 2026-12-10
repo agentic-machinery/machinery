@@ -1544,6 +1544,29 @@ def test_agy_home_token_source_defaults_to_real_home_without_override(
 
 
 @pytest.mark.usefixtures('configured_roots', 'fake_codex_user_home', 'fake_agy_user_home', '_host_independent_umask', '_matched_review_contract')
+def test_agy_home_of_account_b_holds_no_login_and_needs_none_of_a(
+    manifest_file: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Defect class: a bound attempt on AGY account b links or requires account a's login (cross-account staging),
+    or the launch gate accepts a login planted in b's scoped home (#2451)."""
+    monkeypatch.setattr(review_mcp_module, "_real_agy_token", lambda: tmp_path / "logged-out-a")
+    plan = prepare_review_attempt(
+        review_id="rev-agy-001", attempt_id="att-agy-b01", manifest_path=manifest_file, harness="agy",
+        receipts_root=tmp_path / "receipts", checkout_root=tmp_path, agy_account="b",
+    )
+    app_data = agy_review_app_data_dir(plan.agy_home)
+    assert sorted(entry.name for entry in app_data.iterdir()) == ["settings.json"]
+    with pytest.raises(ValueError, match="AGY OAuth token not found"):  # account a still needs its own login
+        _prepare_agy(manifest_file, tmp_path, "att-agy-a01")
+    (app_data / "antigravity-oauth-token").symlink_to(tmp_path / "logged-out-a")
+    with pytest.raises(AgyReviewMcpGateError, match="is present"):
+        review_mcp_module.verify_agy_review_launch(
+            config_path=plan.config_path, cwd=tmp_path, mode="read-only", model=None, effort=None,
+            task_id="t", tool_config={"agy_account": "b"},
+        )
+
+
+@pytest.mark.usefixtures('configured_roots', 'fake_codex_user_home', 'fake_agy_user_home', '_host_independent_umask', '_matched_review_contract')
 def test_non_agy_harness_creates_no_agy_home(manifest_file: Path, tmp_path: Path) -> None:
     plan = prepare_review_attempt(
         review_id="rev-claude-001",

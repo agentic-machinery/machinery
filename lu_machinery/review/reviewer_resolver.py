@@ -65,6 +65,8 @@ from lu_machinery.review.model_catalog import (
 )
 from lu_machinery.review.reviewer_scheduler import (
     _route_record,
+    agy_account_key,
+    bind_agy_review_account,
     circuit_exclusion_reason,
     codex_account_key,
 )
@@ -1388,6 +1390,27 @@ def _account_view(inputs: ResolverInputs) -> ResolverInputs:
     return inputs if snapshot is inputs.routing_snapshot else replace(inputs, routing_snapshot=snapshot)
 
 
+def _agy_account_usable(candidate: ReviewerCandidate) -> bool:
+    """Whether this host can dispatch ``candidate`` on its named AGY account now.
+
+    The checks dispatch runs before launch: the binding, private login and no ambient key
+    (``agy_accounts.agy_account_env``), then that account's recent rate limits for the dispatched model
+    (``usage.has_headroom``, which ``dispatcher.headroom.check_runtime`` reads). A Monitor row is built from the
+    subscription probe and cannot show those limits, so without this the resolver could return an account pin the
+    dispatcher then refuses. Dispatch still checks again at launch.
+    """
+    from lu_machinery.agent_runtime import usage
+    from lu_machinery.agent_runtime.agy_accounts import AgyAccountRefused, agy_account_env
+    from lu_machinery.review.role_resolution import invocation_agy_account
+
+    label = invocation_agy_account(candidate.invocation)
+    try:
+        agy_account_env(label, os.environ)
+    except AgyAccountRefused:
+        return False
+    return usage.has_headroom("agy", candidate_dispatch_model(candidate), agy_account=label)[0]
+
+
 def evaluate_candidate(
     candidate: ReviewerCandidate,
     inputs: ResolverInputs,
@@ -1428,10 +1451,17 @@ def _evaluate_candidate(
     family = (
         author_family if author_family is not None else resolve_author_family(inputs.author_model, inputs.author_family)
     )
+    bound = bind_agy_review_account(candidate, inputs.routing_snapshot)
+    if bound is not candidate and _agy_account_usable(bound):
+        # A Gemini seat on AGY runs on account b when b has more room and every gate passes it on b's own reading;
+        # otherwise it is judged on account a as before.
+        on_b = _evaluate_candidate(bound, inputs, author_family=author_family, review_mode=review_mode)
+        if on_b.status != "excluded":
+            return on_b
     normalized_snapshot = normalize_routing_snapshot(inputs.routing_snapshot)
-    if codex_account_key(candidate) == "codex:b":
+    if codex_account_key(candidate) == "codex:b" or agy_account_key(candidate):
         record = _route_record(candidate, inputs.routing_snapshot, prefer_route=True)
-        normalized_snapshot = normalize_routing_snapshot({"agents": {"codex": record}})
+        normalized_snapshot = normalize_routing_snapshot({"agents": {candidate.route: record}})
     health = _health_of(candidate, normalized_snapshot)
     if review_mode == "red_team":
         refusal = red_team_seat_refusal(

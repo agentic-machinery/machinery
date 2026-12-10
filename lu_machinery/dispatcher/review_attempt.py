@@ -60,10 +60,6 @@ def admit(
         # The runtime boundary stages the named subscription account's own login (_route); an API-billed route
         # has no per-attempt spending cap, so it is refused, never substituted.
         raise ValueError(f"review_attempt_account_unsupported: codex account {args.codex_account!r}")
-    if getattr(args, "agy_account", None) not in (None, "a"):
-        # The attempt boundary stages the user's own AGY login (attempt_boundary); a review keeps account a,
-        # so a bound attempt never runs on another account's login while recording that account.
-        raise ValueError(f"review_attempt_account_unsupported: agy account {args.agy_account!r}")
     if args.prompt_file in (None, "-"):
         raise ValueError("review_attempt_prompt_file_required: a bound attempt's prompt is a rendered --prompt-file")
     try:
@@ -185,11 +181,13 @@ def run(spec: Any, record: dict, prompt: str, deadlines: tuple[float, int, int])
         if (refusal := _trace_context_refusal(record, spec.options)) is not None:
             raise ValueError(refusal)  # before the claim, like the account below: the attempt id stays unspent
         _bind_codex_account(spec)  # before the claim, so a refused account leaves the attempt id unspent
+        _bind_agy_account(spec)
         store.check_review_attempt(binding, claim=True, owner=record["task_id"])
         plan = prepare_review_attempt(
             binding["review_id"], binding["attempt_id"], manifest, spec.agent,
             receipts_root=store.receipts_root(), review_contract=record.get("review_contract"),
             review_access=access, checkout_root=workspace, claimed=True,
+            agy_account=spec.agy_account if spec.agent == "agy" else None,
         )
         if plan.manifest_sha256 != binding["manifest_sha256"]:
             raise ValueError("attempt_manifest_hash_mismatch: the manifest changed after admission")
@@ -310,6 +308,19 @@ def _bind_codex_account(spec: Any) -> None:
         os.environ["CODEX_HOME"] = codex_account_env(label, os.environ)["CODEX_HOME"]
 
 
+def _bind_agy_account(spec: Any) -> None:
+    """Attribute this supervisor's AGY usage records and runtime headroom to the attempt's AGY account.
+
+    The runtime runs the attempt in this process, which supervises only this task; its runner writes the usage
+    records and reads the rate limits of the account bound here (``usage.bind_agy_account``), never another's.
+    """
+    if spec.agent != "agy":
+        return
+    from lu_machinery.agent_runtime import usage
+
+    usage.bind_agy_account(spec.agy_account)
+
+
 def _route(spec: Any, record: dict) -> dict:
     """The admitted credential route, carried into the runtime exactly as dispatch recorded it."""
     from lu_machinery.agent_runtime.attempt_boundary import CLAUDE_ACCOUNT_KEY, resolve_claude_account_label
@@ -322,6 +333,12 @@ def _route(spec: Any, record: dict) -> dict:
 
         # The boundary stages this account's own login and no other (stage_codex_account_auth).
         route[CODEX_ACCOUNT_KEY] = resolve_codex_account_label(spec.codex_account)
+    if spec.agent == "agy" and spec.agy_account is not None:
+        from lu_machinery.agent_runtime.agy_accounts import resolve_agy_account_label
+        from lu_machinery.agent_runtime.attempt_boundary import AGY_ACCOUNT_KEY
+
+        # The boundary copies this account's own login into the attempt home, as the read-only sandbox does.
+        route[AGY_ACCOUNT_KEY] = resolve_agy_account_label(spec.agy_account)
     if spec.agent == "claude":
         # The boundary authenticates as this label and verifies its binding again at use.
         route[CLAUDE_ACCOUNT_KEY] = resolve_claude_account_label(spec.claude_account)

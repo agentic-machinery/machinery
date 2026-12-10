@@ -10,7 +10,7 @@ in-flight counts and failures after eligibility, never remaining usage or pace.
 from __future__ import annotations
 
 from collections.abc import Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from hashlib import sha256
 from typing import Any
 
@@ -64,6 +64,54 @@ def codex_account_key(candidate: Any) -> str | None:
     if label not in {"sub", "b-sub"}:
         raise ValueError("Codex review requires a subscription account")
     return "codex:b" if label == "b-sub" else "codex:a"
+
+
+def agy_account_key(candidate: Any) -> str | None:
+    """Account b's routing pool when the invocation names ``--agy-account b``; account a (the default) is None."""
+    if candidate.route != "agy":
+        return None
+    from lu_machinery.agent_runtime.agy_accounts import DEFAULT_AGY_ACCOUNT, agy_pool
+    from lu_machinery.review.role_resolution import invocation_agy_account
+
+    label = invocation_agy_account(getattr(candidate, "invocation", ""))
+    return None if label == DEFAULT_AGY_ACCOUNT else agy_pool(label, candidate.concrete_model)
+
+
+def bind_agy_review_account(candidate: Any, snapshot: Mapping[str, object] | None) -> Any:
+    """``candidate`` on AGY account b when b's own fresh reading has more room than account a's, else unchanged.
+
+    Only a Gemini model on an unpinned AGY route moves, as an unpinned Claude or GPT dispatch keeps account a
+    (agy_accounts.py): the published account a reading of those models is not per account. The choice reads the
+    routing-budget snapshot only: b needs its ``agy_accounts`` row (published only while the fleet has two AGY
+    accounts), a fresh reading, a pool its drain plan keeps open, and more remaining allowance than a's fresh
+    reading (any when a's is unknown). The bound candidate's invocation names ``--agy-account b``, so the dispatch
+    runs where its capacity was judged. This is an account choice for one seat, not a seat selection signal.
+    """
+    from lu_machinery.agent_runtime.agy_accounts import AGY_ACCOUNT_POOLS, is_claude_gpt_model
+
+    if (candidate.route != "agy" or is_claude_gpt_model(candidate.concrete_model)
+            or "--agy-account" in getattr(candidate, "invocation", "")
+            or not isinstance(snapshot, Mapping) or not isinstance(snapshot.get("agents"), Mapping)):
+        return candidate
+    pool = AGY_ACCOUNT_POOLS["b"]
+    accounts, pools = snapshot.get("agy_accounts"), snapshot.get("pools")
+    account_b = accounts.get(pool) if isinstance(accounts, Mapping) else None
+    pace = pools.get(pool) if isinstance(pools, Mapping) else None
+    if not isinstance(account_b, Mapping) or credit_lane.plan_closed(
+            {"pool_pace": pace if isinstance(pace, Mapping) else {}}):
+        return candidate
+    diagnostics = snapshot.get("diagnostics")
+    diagnostics = diagnostics if isinstance(diagnostics, Mapping) else None
+
+    def room(record: Mapping[str, object]) -> float | None:
+        freshness, _ = credit_lane.observation_freshness(record, diagnostics, credit_lane.probe_max_age_s())
+        return credit_lane.plan_remaining_pct(record) if freshness == credit_lane.FRESH else None
+
+    room_b = room(account_b)
+    room_a = room(_route_record(candidate, snapshot, prefer_route=True))
+    if room_b is None or (room_a is not None and room_b <= room_a):
+        return candidate
+    return replace(candidate, invocation=f"{candidate.invocation} --agy-account b")
 
 
 def _route_record(
@@ -124,6 +172,11 @@ def _lane_record(
         # not hide an exhausted shared window. Aliases remain a fallback.
         keys = (candidate.route, *keys)
     agents = snapshot.get("agents")
+    if agy_pool_key := agy_account_key(candidate):
+        # AGY account b reads only its own row, never account a's meter or flat health alias.
+        accounts = snapshot.get("agy_accounts") if isinstance(agents, Mapping) else None
+        record = accounts.get(agy_pool_key) if isinstance(accounts, Mapping) else None
+        return record if isinstance(record, Mapping) else {}
     if not isinstance(agents, Mapping):
         # Account b must never inherit account a's flat health alias.
         if codex_account_key(candidate) == "codex:b":
