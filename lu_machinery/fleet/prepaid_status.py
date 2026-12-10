@@ -9,7 +9,7 @@ from __future__ import annotations
 
 import math
 import os
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Iterable, Mapping
 from datetime import UTC, date, datetime, time
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
@@ -73,11 +73,15 @@ def _token_count(value: object) -> int | None:
 
 
 def _gemini_api_run_cost(record: Mapping[str, Any]) -> Decimal | None:
-    """OpenCode's summed step tokens: uncached input, output, reasoning and cache read/write, all disjoint."""
+    """OpenCode's summed step tokens: uncached input, output, reasoning and cache read/write, all disjoint.
+
+    Only a ``done`` run's usage is complete: OpenCode reports tokens when a step finishes, so a run that
+    ended any other way may have paid for a request whose step never finished. It reads unpriced.
+    """
     usage = record.get("usage")
     if usage is None and isinstance(record.get("never_started_reason"), str) and record["never_started_reason"]:
         return Decimal(0)
-    if not isinstance(usage, dict):
+    if not isinstance(usage, dict) or record.get("status") != "done":
         return None
     # The endpoint serves one model (its dispatch refuses any other), so the endpoint sets the price.
     prices = _GEMINI_API_PRICES
@@ -131,8 +135,13 @@ def _credit_row(source: str, price_date: str, now: datetime) -> dict[str, Any]:
 def _estimate_spend(
     row: dict[str, Any], meter: str, tasks_dir: Path, *, now: datetime, since: datetime, budget: Decimal,
     alert_fraction: Decimal, run_of: Callable[[Path, Mapping[str, Any] | None], _CodexApiRun],
+    always_read: Callable[[], Iterable[tuple[Path, Mapping[str, Any]]]] | None = None,
 ) -> dict[str, Any]:
-    """Fill ``row`` from dispatch records of runs started at or after ``since`` (an aware instant)."""
+    """Fill ``row`` from dispatch records of runs started at or after ``since`` (an aware instant).
+
+    The scan skips record files last written before ``since``. ``always_read`` yields records to consider
+    even so (a live run's record can keep its pre-``since`` write time until it settles).
+    """
     row["starts_on"] = since.astimezone(UTC).date().isoformat()
     if since > now:
         row["balance_probe_state"] = "grant_not_started"
@@ -146,6 +155,27 @@ def _estimate_spend(
     def note_read_error(_path: Path, _error: OSError) -> None:
         nonlocal read_errors
         read_errors += 1
+
+    def count(metered: _CodexApiRun) -> None:
+        nonlocal total, today, unknown, unknown_today
+        if metered is None:
+            return
+        started, run, cost = metered
+        if started is None or started > now:
+            unknown += 1
+            unknown_today += 1
+            return
+        if started < since or run in seen:
+            return
+        seen.add(cast("tuple[str, str]", run))
+        is_today = started.date() == now.date()
+        if cost is None:
+            unknown += 1
+            unknown_today += int(is_today)
+        else:
+            total += cost
+            if is_today:
+                today += cost
 
     directory_key = os.fspath(tasks_dir)
     last = _last_runs.get(meter)
@@ -173,26 +203,11 @@ def _estimate_spend(
             read_errors += 1
             continue
         current[key] = (stamp, metered)
-        if metered is None:
-            continue
-        started, run, cost = metered
-        if started is None or started > now:
-            unknown += 1
-            unknown_today += 1
-            continue
-        if started < since:
-            continue
-        if run in seen:
-            continue
-        seen.add(cast("tuple[str, str]", run))
-        is_today = started.date() == now.date()
-        if cost is None:
-            unknown += 1
-            unknown_today += int(is_today)
-        else:
-            total += cost
-            if is_today:
-                today += cost
+        count(metered)
+    if always_read is not None:
+        for path, record in always_read():
+            if os.fspath(path) not in current:  # a version the scan skipped as written before ``since``
+                count(run_of(path, record))
 
     _last_runs[meter] = (directory_key, current)
     incomplete = bool(unknown or read_errors)
@@ -296,7 +311,15 @@ def gemini_api_credit_estimate(
     if launching_task_id is not None:
         meter += f":launch:{launching_task_id}"
     return _estimate_spend(row, meter, tasks_dir, now=now, since=since,
-                           budget=binding.budget_usd, alert_fraction=_GEMINI_API_ALERT_FRACTION, run_of=run_of)
+                           budget=binding.budget_usd, alert_fraction=_GEMINI_API_ALERT_FRACTION, run_of=run_of,
+                           always_read=lambda: _active_records(tasks_dir))
+
+
+def _active_records(tasks_dir: Path) -> Iterable[tuple[Path, Mapping[str, Any]]]:
+    """The live task records admission counts (spawning or running), however long ago each was written."""
+    from lu_machinery.orchestration.dispatch_admission import iter_active_records
+
+    return iter_active_records(tasks_dir)
 
 
 def gemini_api_credit_estimates(

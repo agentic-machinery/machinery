@@ -32,7 +32,10 @@ requests made with a paid API key. Gemini 4 Neon can draw on it through OpenCode
   and compaction calls included) to Neon. A checkout that carries OpenCode config is refused.
 - Saved OpenCode logins do not apply to the run, and it passes a fixed session title, so OpenCode
   makes no automatic title request outside the metered step usage. Subagents (OpenCode's `task`
-  tool) are denied, because their usage never reaches the run's step events.
+  tool) are denied, because their usage never reaches the run's step events. The run pins the
+  `build` agent, and spawn refuses it (`gemini_api_config_refused`) unless that agent's effective
+  permissions (`opencode debug agent build`) still deny every subagent after any operator-level
+  agent rule.
 - Admission resolves OpenCode's effective config (`opencode debug config`) and refuses the run
   (`opencode_endpoint_config_conflict`) when an operator- or account-level setting changes the
   `google` provider block, such as another API key, base URL or header.
@@ -71,8 +74,8 @@ The private `gemini_api_accounts.json` sits in the user's learn-ukrainian config
 Each time a month's credit is claimed, or a grant is near expiry, re-baseline the entry: wait until
 no run on that endpoint is live, read Billing, then set `observed_at` to the time of the reading,
 `budget_usd` to the credit left that Billing shows, and `valid_until` to the new earliest expiry.
-A run that started before `observed_at` and settled after it (or has not settled) straddles the
-reading and keeps the estimate unknown. Google applies spend to Billing with some delay, so read it
+A run that started before `observed_at` and settled after it (or is still live, however long
+ago its record was written) straddles the reading and keeps the estimate unknown. Google applies spend to Billing with some delay, so read it
 some minutes after the last run settled.
 
 An account without an entry, or with an unreadable or loose key file, refuses with
@@ -85,7 +88,8 @@ estimate: `budget_usd` minus the priced token usage of that endpoint's runs star
 are Google's standard paid tier for Gemini 4 Neon (USD 3 per million input tokens, 0.15 cached and 15
 output with thinking, price table 2026-12-10). The row reads `unknown` with no remaining credit
 when the account is unbound (`binding_unavailable`), when any of its runs has no usage
-(`incomplete_estimate`), or after `valid_until` (`credit_validity_ended`, rechecked when a cached
+(`incomplete_estimate`; only a `done` run's usage is complete, because OpenCode reports a step's
+tokens when the step finishes), or after `valid_until` (`credit_validity_ended`, rechecked when a cached
 snapshot is served). A snapshot past the stale threshold serves no remaining credit. It never reads full.
 A run's own just-created record does not count against its spawn check.
 

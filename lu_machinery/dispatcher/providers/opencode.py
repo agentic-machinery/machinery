@@ -12,6 +12,7 @@ from collections.abc import Mapping
 from dataclasses import dataclass, field
 from datetime import UTC, date, datetime
 from decimal import Decimal, InvalidOperation
+from fnmatch import fnmatchcase
 from pathlib import Path
 from typing import Any
 
@@ -97,6 +98,7 @@ GEMINI_MODEL_ID = "gemini-4-neon"
 _GEMINI_PROVIDER = "google"
 _GEMINI_VARIANTS = ("low", "medium", "high")
 _GEMINI_DEFAULT_VARIANT = "high"
+_GEMINI_AGENT = "build"
 # The private binding names each account's key file and credit facts; never the key itself.
 _GEMINI_ACCOUNTS_FILE_ENV = "LU_GEMINI_API_ACCOUNTS_FILE"
 _GEMINI_ACCOUNTS_FILE = "gemini_api_accounts.json"
@@ -647,6 +649,40 @@ def endpoint_refusal(
     return None
 
 
+def _agent_rules(env: dict[str, str], cwd: Path) -> object:
+    """OpenCode's effective permission rules for the pinned agent under a launch environment, or None."""
+    try:
+        done = subprocess.run(
+            ["opencode", "debug", "agent", _GEMINI_AGENT], env=env, cwd=cwd, capture_output=True, text=True,
+            timeout=_CONFIG_TIMEOUT_S, check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    try:
+        agent = json_depth.loads(done.stdout, max_depth=512) if done.returncode == 0 else None
+    except ValueError:
+        return None
+    return agent.get("permission") if isinstance(agent, dict) else None
+
+
+def _gemini_subagent_refusal(env: dict[str, str], cwd: Path) -> str | None:
+    """Refuse unless every subagent start is denied in the run's effective permissions.
+
+    OpenCode appends agent-level rules (an operator's included) after the launch's own, and the last rule
+    matching a permission decides. So the last rule matching ``task`` must deny every subagent.
+    """
+    rules = _agent_rules(env, cwd)
+    if not isinstance(rules, list):
+        return "gemini_api_config_refused: OpenCode's effective agent permissions could not be read"
+    last: object = None
+    for rule in rules:
+        if isinstance(rule, dict) and isinstance(rule.get("permission"), str) and fnmatchcase("task", rule["permission"]):
+            last = rule
+    if not isinstance(last, dict) or last.get("action") != "deny" or last.get("pattern") != "*":
+        return "gemini_api_config_refused: an inherited OpenCode permission can start subagents, whose usage is not metered"
+    return None
+
+
 def _gemini_provider_block(route: str, key_file: Path | None = None) -> dict[str, object]:
     block: dict[str, object] = {"whitelist": [route.removeprefix(f"{_GEMINI_PROVIDER}/")]}
     if key_file is not None:
@@ -730,8 +766,9 @@ def build(spec: TaskSpec, env: dict[str, str]) -> Invocation:
         # No saved OpenCode login applies: an empty auth map replaces auth.json, so a saved Google key cannot
         # bill another account than the selected one (OpenCode 1.19.6 reads OPENCODE_AUTH_CONTENT first).
         child_env["OPENCODE_AUTH_CONTENT"] = "{}"
-        # A fixed title skips the first-turn title request, whose usage never reaches the step events.
-        argv += ["--title", "Gemini API run"]
+        # A fixed title skips the first-turn title request, whose usage never reaches the step events. The
+        # build agent is pinned, so its effective permissions are the ones checked below.
+        argv += ["--title", "Gemini API run", "--agent", _GEMINI_AGENT]
     if spec.mode == "workspace-write":
         argv.append("--auto")
         sources_entry = _workspace_sources_entry(spec)
@@ -764,6 +801,8 @@ def build(spec: TaskSpec, env: dict[str, str]) -> Invocation:
     if config:
         child_env["OPENCODE_CONFIG_CONTENT"] = json.dumps(config, separators=(",", ":"))
     child_env["OPENCODE_PERMISSION"] = json.dumps(permission, separators=(",", ":"))
+    if is_gemini_endpoint(selected) and (refusal := _gemini_subagent_refusal(child_env, spec.worktree)):
+        raise ValueError(refusal)
     argv += ["--", spec.prompt_file.read_text(encoding="utf-8")]
     return Invocation(argv, None, child_env, None)
 

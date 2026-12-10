@@ -731,7 +731,15 @@ def gemini_bound(tmp_path, monkeypatch):
     # OpenCode's resolved config is exactly what the launch injects (no inherited provider options).
     monkeypatch.setattr(opencode, "_resolved_config",
                         lambda env, content=opencode._OPENROUTER_CONFIG: json.loads(content))
+    # The pinned agent's effective rules are the launch's own permission, in order (no inherited agent rules).
+    monkeypatch.setattr(opencode, "_agent_rules", _launch_rules)
     return SimpleNamespace(keys=keys, binding=binding, accounts=accounts, tasks=tmp_path / "tasks")
+
+
+def _launch_rules(env, cwd, inherited=()):
+    rules = [{"permission": name, "action": action, "pattern": "*"}
+             for name, action in json.loads(env["OPENCODE_PERMISSION"]).items()]
+    return [*rules, *inherited]
 
 
 def _gemini_spec(spec, account="a", **changes):
@@ -964,6 +972,57 @@ def test_gemini_write_run_denies_subagents(spec, gemini_bound):
     run's step events, so the meter shows credit the provider already consumed."""
     invocation = opencode.build(_gemini_spec(spec), {})
     assert json.loads(invocation.env["OPENCODE_PERMISSION"])["task"] == "deny"
+    argv = invocation.argv
+    assert argv[argv.index("--agent") + 1] == "build"  # the agent whose effective permissions were checked
+
+
+@pytest.mark.parametrize("inherited", [
+    [{"permission": "task", "action": "allow", "pattern": "*"}],
+    [{"permission": "*", "action": "allow", "pattern": "*"}],
+    [{"permission": "task", "action": "ask", "pattern": "general"}],
+    [{"permission": "task", "action": "deny", "pattern": "explore"}],
+    None,
+])
+def test_gemini_build_refuses_inherited_agent_rules_that_allow_subagents(spec, gemini_bound, monkeypatch, inherited):
+    """Defect class (review F6, round 3): an operator's agent-level rule, applied after the launch's own
+    task denial, re-allows subagents; or the effective rules cannot be read."""
+    monkeypatch.setattr(opencode, "_agent_rules", (lambda env, cwd: None) if inherited is None else (
+        lambda env, cwd: _launch_rules(env, cwd, inherited)))
+    with pytest.raises(ValueError, match="gemini_api_config_refused") as caught:
+        opencode.build(_gemini_spec(spec), {})
+    assert gemini_bound.keys["a"] not in str(caught.value)
+
+
+def test_gemini_credit_reads_live_runs_written_before_the_reading(gemini_bound):
+    """Defect class (review F7, round 3): a live run's record, last written before the Billing reading, is
+    skipped by the write-time prefilter, so its spend after the reading is never seen."""
+    observed = datetime.now(UTC) - timedelta(minutes=1)
+    _bind(gemini_bound, observed_at=observed.isoformat().replace("+00:00", "Z"))
+    from lu_machinery.fleet import prepaid_status
+
+    _gemini_run(gemini_bound.tasks, "live", observed - timedelta(minutes=30), status="running", usage=None)
+    old = (observed - timedelta(minutes=20)).timestamp()
+    os.utime(gemini_bound.tasks / "live.json", (old, old))
+    row = prepaid_status.gemini_api_credit_estimate(gemini_bound.tasks, now=datetime.now(UTC), account="a")
+    assert (row["balance_probe_state"], row["status"], row["estimated_remaining_usd"]) == (
+        "incomplete_estimate", "unknown", None)
+    _gemini_run(gemini_bound.tasks, "live", observed - timedelta(minutes=30), status="done",
+                finished_at=(observed - timedelta(minutes=10)).isoformat())
+    os.utime(gemini_bound.tasks / "live.json", (old, old))
+    row = prepaid_status.gemini_api_credit_estimate(gemini_bound.tasks, now=datetime.now(UTC), account="a")
+    assert (row["balance_probe_state"], row["estimated_remaining_usd"]) == ("ok", 100.0)
+
+
+@pytest.mark.parametrize("status", ["failed", "crashed", "timeout", "cancelled", "rate_limited"])
+def test_gemini_credit_never_prices_partial_usage(gemini_bound, status):
+    """Defect class (review F9, round 3): a run that ended before its last step finished is priced from the
+    steps that did, though the provider may have billed the unfinished request."""
+    from lu_machinery.fleet import prepaid_status
+
+    _gemini_run(gemini_bound.tasks, "partial", datetime.now(UTC), status=status)
+    row = prepaid_status.gemini_api_credit_estimate(gemini_bound.tasks, now=datetime.now(UTC), account="a")
+    assert (row["balance_probe_state"], row["unpriced_runs"], row["estimated_remaining_usd"]) == (
+        "incomplete_estimate", 1, None)
 
 
 def test_gemini_credit_counts_from_the_exact_billing_reading(gemini_bound):
