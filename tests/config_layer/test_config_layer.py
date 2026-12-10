@@ -293,16 +293,17 @@ def test_write_boundary_refuses_writable_output_in_config_override_dir(
     repo.mkdir()
     git_env = {**os.environ, "GIT_AUTHOR_NAME": "Test", "GIT_AUTHOR_EMAIL": "t@example.invalid",
                "GIT_COMMITTER_NAME": "Test", "GIT_COMMITTER_EMAIL": "t@example.invalid"}
-    subprocess.run(["git", "init", "-b", "main", str(repo)], check=True, capture_output=True, env=git_env)
+    subprocess.run(["git", "init", "-b", "main", str(repo)], check=True, capture_output=True, env=git_env, timeout=30)
     (repo / "README.md").write_text("hi\n", encoding="utf-8")
-    subprocess.run(["git", "-C", str(repo), "add", "README.md"], check=True, capture_output=True, env=git_env)
-    subprocess.run(["git", "-C", str(repo), "commit", "-m", "init"], check=True, capture_output=True, env=git_env)
+    subprocess.run(["git", "-C", str(repo), "add", "README.md"], check=True, capture_output=True, env=git_env, timeout=30)
+    subprocess.run(["git", "-C", str(repo), "commit", "-m", "init"], check=True, capture_output=True, env=git_env, timeout=30)
     worktree = repo / ".worktrees" / "dispatch" / "agy" / "cfg-test"
     subprocess.run(
         ["git", "-C", str(repo), "worktree", "add", "-b", "agy/cfg-test", str(worktree)],
         check=True,
         capture_output=True,
         env=git_env,
+        timeout=30,
     )
     receipt_path = tmp_path / "receipt.json"
     monkeypatch.setenv(CONFIG_DIR_ENV, str(override_dir))
