@@ -356,6 +356,29 @@ def test_only_an_unpublished_run_of_another_role_leaves_the_lineage(typing, admi
             lineage((check, None), approval)
 
 
+def test_an_untyped_branch_review_the_lineage_skips_can_never_be_published(tmp_path, monkeypatch):
+    """Defect class (#2404): an unpublished untyped v2 branch review hides from the lineage although the recorder
+    can still publish it."""
+    from tests.review.record_support import write_task
+
+    tasks = tmp_path / "tasks"
+    run, _ = review("branch-review", EARLY, ORPHAN_REJECTION, minute=1, family="anthropic", publish=False)
+    fields = {key: value for key, value in run.record.items() if key not in {"task_id", "review_profile"}}
+    write_task(
+        tasks, task_id=run.task_id, reply=ORPHAN_REJECTION, schema_version=2, repository="org/repo",
+        review_branch="codex/topic", mode="read-only", research_role="review", **fields,
+    )
+    [skipped] = lineage_runs(tasks, repository="org/repo", number=978, branch="codex/topic")
+    assert lineage((skipped, None), review("sol-r2", APPROVED, "VERDICT: APPROVE", minute=2)) == (["openai"], [])
+
+    def no_network(*_args, **_kwargs):
+        pytest.fail("an untyped run must be refused before any GitHub read")
+
+    monkeypatch.setattr(recorder, "_run_json", no_network)
+    with pytest.raises(recorder.RecordError, match=recorder.NOT_A_PR_REVIEW_DISPATCH):
+        recorder.record(run.task_id, pr_number=978, task_root=tasks, lock_root=tmp_path / "locks")
+
+
 @pytest.mark.parametrize(
     "seat", [{"family": "anthropic"}, {"profile": "ukrainian"}], ids=["other-family", "other-profile"]
 )

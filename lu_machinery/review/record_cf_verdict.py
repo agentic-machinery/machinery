@@ -602,6 +602,7 @@ def _require_security_approval(
 
 
 COMPLETION_REFUSED = "COMPLETION_ATTESTATION_REFUSED"
+NOT_A_PR_REVIEW_DISPATCH = "NOT_A_PR_REVIEW_DISPATCH"
 
 
 def _completion_refusal(reply: str, *, allow_p3_only: bool = False) -> str | None:
@@ -3202,7 +3203,9 @@ def is_pr_review_dispatch(record: Mapping[str, Any]) -> bool:
     applies the PR budget at dispatch to exactly those runs (``dispatcher.cli``, ``checks.check_review_budget``).
     A version 2 run typed as a review by research metadata alone (``research_role`` reviewer, as a lesson
     check dispatched against a PR head) is not a PR review round (#2400). A record of any other version
-    cannot prove it lacks a role, so it stays a round (fail closed).
+    cannot prove it lacks a role, so it stays a round (fail closed). :func:`record` publishes no verdict for
+    a run that is not one, so such a run never becomes a review of record and the lineage gate may skip it
+    while nothing of its own is published (#2404).
     """
     from lu_machinery.dispatcher.admission import review_typed
 
@@ -4839,6 +4842,12 @@ def record(
     task_root = task_root or tasks_dir()
     lock_root = lock_root or task_root.parent / "locks"
     task, reply = _task(task_id, task_root)
+    if not is_pr_review_dispatch(task):
+        # The lineage gate skips such a run while it has nothing published (review_lineage._pr_review_runs).
+        raise RecordError(
+            f"{NOT_A_PR_REVIEW_DISPATCH}: task {task_id} was not dispatched as a PR review (no PR or review "
+            "flag on its version 2 record); only a PR review dispatch records a verdict"
+        )
     review_mode = review_mode if review_mode is not None else task.get("review_mode", "cross_family")
     if not isinstance(review_mode, str) or review_mode not in {"cross_family", "red_team"}:
         raise RecordError("unsupported review mode")

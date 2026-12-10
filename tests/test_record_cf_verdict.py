@@ -2673,18 +2673,25 @@ def test_edited_skeleton_cannot_reconcile(scanned_recorder, tmp_path):
 
 
 @pytest.mark.usefixtures('configured_roots', 'recorder_matcher')
-@pytest.mark.parametrize("identity", [
-    {"schema_version": 2, "worktree_branch": "claude/private-review", "review_branch": "codex/42", "pinned_head": SHA},
-    {"worktree_branch": None, "review_branch": "codex/42", "pinned_head": SHA},
-    {},  # Legacy attached record has no review_branch field.
-    {"review_branch": "codex/42"},
-    {"review_branch": "  codex/42  "},
+@pytest.mark.parametrize("identity,refused", [
+    # A version 2 run with no PR or review flag is not a PR review dispatch and records no verdict (#2404).
+    ({"schema_version": 2, "worktree_branch": "claude/private-review", "review_branch": "codex/42", "pinned_head": SHA},
+     True),
+    ({"worktree_branch": None, "review_branch": "codex/42", "pinned_head": SHA}, False),
+    ({}, False),  # Legacy attached record has no review_branch field.
+    ({"review_branch": "codex/42"}, False),
+    ({"review_branch": "  codex/42  "}, False),
 ])
 @pytest.mark.usefixtures("agent_runtime_roots")
-def test_branch_identity_binds_supported_record(monkeypatch, tmp_path, identity):
+def test_branch_identity_binds_supported_record(monkeypatch, tmp_path, identity, refused):
     tasks, comments, calls = setup_record(monkeypatch, tmp_path)
     write_task(tasks, **identity)
     before = (tasks / "review-one.json").read_bytes()
+    if refused:
+        with pytest.raises(recorder.RecordError, match=recorder.NOT_A_PR_REVIEW_DISPATCH):
+            recorder.record("review-one", pr_number=42, task_root=tasks, lock_root=tmp_path / "locks")
+        assert not comments and calls == {"posts": 0, "statuses": 0}
+        return
     receipt = recorder.record("review-one", pr_number=42, task_root=tasks, lock_root=tmp_path / "locks")
     assert receipt["head"] == SHA
     assert receipt["verdict"] == "APPROVED"
@@ -2727,7 +2734,7 @@ def test_bad_branch_identity_refuses_before_network(monkeypatch, tmp_path, ident
 ])
 @pytest.mark.parametrize("checkout", [
     {"worktree_branch": None},
-    {"schema_version": 2, "worktree_branch": "claude/private-review"},
+    {"schema_version": 2, "worktree_branch": "claude/private-review", "pr": 42},
 ])
 @pytest.mark.usefixtures("agent_runtime_roots")
 def test_detached_review_refuses_wrong_pr_identity(monkeypatch, tmp_path, pr, reason, checkout):

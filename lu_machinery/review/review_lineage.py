@@ -25,8 +25,9 @@ missing replies refuse. Neither kind of no-result run can own a verdict.
 A run that is not a PR review dispatch (``record_cf_verdict.is_pr_review_dispatch``,
 the explicit role the review budget also counts by) and has nothing published
 of its own, as a lesson check pinned to the PR branch, is not a PR review run
-and is not checked (#2404); every PR review dispatch and every run with a
-published verdict or capability failure still is.
+and is not checked: the recorder refuses to publish a verdict for it
+(``NOT_A_PR_REVIEW_DISPATCH``, #2404). Every PR review dispatch and every run
+with a published verdict or capability failure still is.
 The approval carry-over and the repair-verification round
 (``scripts/review/repair_round.py``) both apply it before anything else. Ported from the carry-over's reviewed reader (#11907) so the two
 share one implementation.
@@ -600,7 +601,8 @@ def _pr_review_runs(runs: Sequence[ReviewRun], published: set[tuple[str, str]]) 
 
     ``published`` holds the (task, started) pairs of trusted verdict markers and capability-failure
     events. A run with neither whose record proves another role (``recorder.is_pr_review_dispatch``,
-    as a lesson check typed only by ``research_role`` reviewer, #2404) is not a PR review run.
+    as a lesson check typed only by ``research_role`` reviewer, #2404) is not a PR review run: the
+    recorder refuses to publish its verdict, so it can never become a review of record.
     """
     return [
         run for run in runs
