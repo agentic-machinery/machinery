@@ -49,7 +49,7 @@ import stat
 import sys
 import threading
 from collections.abc import Callable, Mapping
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
 from typing import Any, TypedDict
 
@@ -58,7 +58,9 @@ from prometheus_client.core import GaugeMetricFamily
 
 from lu_machinery.agent_runtime.agy_accounts import agy_accounts_configured
 from lu_machinery.common import json_depth
+from lu_machinery.common.task_store_paths import tasks_dir as default_tasks_dir
 from lu_machinery.fleet import credit_lane
+from lu_machinery.fleet.prepaid_status import CREDIT_POOL_ACCOUNTS, api_credit_cycle_spends
 
 from . import account_logins
 from .subscription_usage import (
@@ -533,8 +535,8 @@ def _plan(facts: Mapping[str, Any], key: str, provider_plan: str | None) -> dict
     return {
         "status": "ok", "reason": None, "name": name,
         "name_source": "provider" if provider_plan else "plan_facts" if name else None,
-        **{field: row.get(field) for field in ("next_renewal_on", "days_to_renewal", "cancelled", "ends_on",
-                                               "days_to_end", "ended")},
+        **{field: row.get(field) for field in ("renews_on", "next_renewal_on", "days_to_renewal", "cancelled",
+                                               "ends_on", "days_to_end", "ended")},
     }
 
 
@@ -645,7 +647,7 @@ POOL_PACE_REASONS = frozenset({
     "no_weekly_window", "not_reported", "no_pace", "last_to_reset_unknown", "no_account_row", "stale_reading",
     "runs_out_before_target", "behind_target", "on_target",
     # credit pools (:func:`credit_pool_status`)
-    "unmeasured", "credit_used_up",
+    "unmeasured", "credit_used_up", "credit_expiring_unspent",
 })
 _EXHAUSTED_USED_PCT = credit_lane.SUBSCRIPTION_NEAR_CAP_USED_PCT  # the one routing near-cap line (#2216)
 _EARLY_RUNOUT_TOLERANCE_S = 3600
@@ -838,7 +840,9 @@ PACE_CONFIG_PATH = Path(__file__).resolve().parents[1] / "config" / "pool_pace.y
 PACE_CONFIG_SCHEMA = "pool-pace.v1"
 RESET_MODELS = ("fixed_anchor", "rolling")
 CREDIT_USES = ("dispatch", "api_batch")
-CREDIT_READINGS = ("plan_credits",)
+# plan_credits: the account row's measured credits. dispatch_token_estimate: the pool's amount less the
+# spend of its route's settled dispatches this cycle, priced from their token usage (:func:`api_credit_cycle_spends`).
+CREDIT_READINGS = ("plan_credits", "dispatch_token_estimate")
 CREDIT_UNITS = ("USD", "credits")
 # What keeps a credit pool from being paced: its balance, its renewal date or its burn is not measured.
 CREDIT_UNMEASURED = ("balance", "target", "burn")
@@ -915,6 +919,14 @@ def _credit_model(pool: Any, raw: Any) -> dict[str, Any]:
     amount = None if raw["amount"] is None else _number(raw["amount"])
     if raw["amount"] is not None and (amount is None or amount <= 0):
         raise PaceConfigError("pace_config_invalid")
+    # The token estimate is a USD spend of the route's runs: the balance is the cycle's USD amount less it.
+    # It counts whole UTC days, so a renewal anchor must fall on a UTC midnight.
+    anchor_moment = _moment(raw["renewal_anchor"]) if isinstance(raw["renewal_anchor"], str) else None
+    if raw["reading"] == "dispatch_token_estimate" and (
+            amount is None or raw["unit"] != "USD" or route is None
+            or route["account"] not in CREDIT_POOL_ACCOUNTS.get(route["agent"], {})
+            or (anchor_moment is not None and anchor_moment != anchor_moment.replace(hour=0, minute=0, second=0, microsecond=0))):
+        raise PaceConfigError("pace_config_invalid")
     anchor = raw["renewal_anchor"]
     if anchor is not None and (not isinstance(anchor, str) or _moment(anchor) is None):
         raise PaceConfigError("pace_config_invalid")
@@ -936,9 +948,15 @@ def read_pace_config(path: Path | None = None) -> dict[str, Any]:
     credits_raw = {} if data.get("credit_pools") is None else data["credit_pools"]
     if not isinstance(subscriptions_raw, dict) or not isinstance(credits_raw, dict):
         raise PaceConfigError("pace_config_invalid")
+    credit_pools = {pool: _credit_model(pool, raw) for pool, raw in credits_raw.items()}
+    # One route's runs pay one token-estimate pool: a second pool on it would count the same spend twice.
+    estimated = [(model["route"]["agent"], model["route"]["account"]) for model in credit_pools.values()
+                 if model["reading"] == "dispatch_token_estimate"]
+    if len(estimated) != len(set(estimated)):
+        raise PaceConfigError("pace_config_invalid")
     return {
         "subscription_pools": {pool: _subscription_model(pool, raw) for pool, raw in subscriptions_raw.items()},
-        "credit_pools": {pool: _credit_model(pool, raw) for pool, raw in credits_raw.items()},
+        "credit_pools": credit_pools,
     }
 
 
@@ -965,8 +983,8 @@ class PaceReadings:
         # pool -> (used percent, reset, read time, early reset (its read time and used percent) or None,
         #          first read of this window)
         self._windows: dict[str, tuple[float, datetime, datetime, tuple[datetime, float] | None, datetime]] = {}
-        # pool -> (baseline balance, baseline time, last balance, last time)
-        self._credits: dict[str, tuple[float, datetime, float, datetime]] = {}
+        # pool -> (baseline balance, baseline time, last balance, last time, cycle end)
+        self._credits: dict[str, tuple[float, datetime, float, datetime, datetime | None]] = {}
 
     def window_start(
         self, pool: str, used: float, reset: datetime, read_at: datetime, window: timedelta,
@@ -993,17 +1011,21 @@ class PaceReadings:
         watched = (first_seen - derived).total_seconds() <= _WATCHED_FROM_START_S
         return derived, "meter" if watched else "anchor_fallback", None
 
-    def credit_burn(self, pool: str, balance: float, read_at: datetime) -> float | None:
-        """Units per hour spent since the baseline; ``None`` until the baseline is old enough."""
+    def credit_burn(self, pool: str, balance: float, read_at: datetime, cycle: datetime | None = None) -> float | None:
+        """Units per hour spent since the baseline; ``None`` until the baseline is old enough.
+
+        ``cycle`` is the credit cycle's end: a reading in another cycle never measures against the
+        last cycle's baseline, even when the balance did not rise across the renewal.
+        """
         with self._lock:
             base = self._credits.get(pool)
             if base is not None and read_at < base[3]:
                 return None  # an older reading never moves the baseline
-            if base is None or balance > base[2]:
+            if base is None or balance > base[2] or cycle != base[4]:
                 # A first reading, a renewal or a top-up starts a new baseline.
-                self._credits[pool] = (balance, read_at, balance, read_at)
+                self._credits[pool] = (balance, read_at, balance, read_at, cycle)
                 return None
-            self._credits[pool] = (base[0], base[1], balance, read_at)
+            self._credits[pool] = (base[0], base[1], balance, read_at, cycle)
         elapsed = (read_at - base[1]).total_seconds()
         return None if elapsed < _MIN_CREDIT_BURN_S else (base[0] - balance) * 3600.0 / elapsed
 
@@ -1034,40 +1056,67 @@ def _next_monthly(anchor: datetime, now: datetime) -> datetime | None:
     return None
 
 
-def _credit_renewal(plan: Mapping[str, Any], anchor: str | None, now: datetime) -> datetime | None:
-    """The cycle's end: the account's next renewal from its reading or plan facts, else the anchor's."""
-    renews = plan.get("next_renewal_on") if plan.get("status") == "ok" else None
-    moment = None
-    if isinstance(renews, str) and re.fullmatch(r"\d{4}-\d{2}-\d{2}", renews):
-        try:
-            # A plan renewal date covers its whole UTC day (plan facts count it as 0 days away):
-            # the cycle ends at the first instant after it.
-            moment = datetime.fromisoformat(renews).replace(tzinfo=UTC) + timedelta(days=1)
-        except (ValueError, OverflowError):
-            moment = None
-    if moment is None and anchor is not None:
-        moment = _moment(anchor)
-    if moment is None:
+def _plan_day(value: object) -> datetime | None:
+    """A plan-facts ``YYYY-MM-DD`` date as its UTC midnight, or ``None``."""
+    if not isinstance(value, str) or not re.fullmatch(r"\d{4}-\d{2}-\d{2}", value):
         return None
-    return moment if moment > now else _next_monthly(moment, now)
+    try:
+        return datetime.fromisoformat(value).replace(tzinfo=UTC)
+    except ValueError:
+        return None
+
+
+def _month_back(moment: datetime, day: int) -> datetime | None:
+    """``moment`` one month earlier on the recurrence's ``day``, clamped to that month's end."""
+    year, month = (moment.year, moment.month - 1) if moment.month > 1 else (moment.year - 1, 12)
+    if year < 1:
+        return None
+    return moment.replace(year=year, month=month, day=min(day, calendar.monthrange(year, month)[1]))
+
+
+def _credit_cycle(plan: Mapping[str, Any], anchor: str | None, now: datetime) -> tuple[datetime, datetime] | None:
+    """The current cycle's start and end: the account's plan renewal, else the anchor's monthly recurrence.
+
+    A plan renewal date covers its whole UTC day (plan facts count it as 0 days away), so a cycle
+    runs from the day after the previous renewal to the end of the next one. The previous renewal
+    recurs on the plan's billing day (``renews_on``), clamped to its month: billing on the 30th
+    renews on February 28 and starts the March cycle on March 1. An anchor keeps its time of day.
+    """
+    renewal = _plan_day(plan.get("next_renewal_on")) if plan.get("status") == "ok" else None
+    if renewal is not None:
+        billing = _plan_day(plan.get("renews_on")) or renewal
+        previous = _month_back(renewal, billing.day)
+        end = renewal + timedelta(days=1)
+        return (previous + timedelta(days=1), end) if previous is not None and end > now else None
+    moment = _moment(anchor) if anchor is not None else None
+    anchor_end = None if moment is None else moment if moment > now else _next_monthly(moment, now)
+    start = None if moment is None or anchor_end is None else _month_back(anchor_end, moment.day)
+    return (start, anchor_end) if start is not None and anchor_end is not None else None
 
 
 def credit_pool_status(
     pool: str, model: Mapping[str, Any], row: Mapping[str, Any], *, now: datetime,
-    readings: PaceReadings | None = None,
+    readings: PaceReadings | None = None, spend: tuple[float, bool] | None = None,
 ) -> dict[str, Any]:
     """One credit pool's verdict. Its pace is in percent of the remaining balance per hour.
 
     ``cool`` needs a measured balance, a renewal date and a measured burn. Otherwise the pool is
     ``unknown``, its ``pace_reason`` is ``unmeasured`` and ``unmeasured`` names what is missing
     (:data:`CREDIT_UNMEASURED`). A used-up balance is ``near_cap``. Only a ``use: dispatch`` pool
-    has a ``route``; an ``api_batch`` pool is reported and never routed.
+    has a ``route``; an ``api_batch`` pool is reported and never routed. A ``dispatch_token_estimate``
+    pool takes ``spend``, its route's (USD this cycle, lower bound) from :func:`api_credit_cycle_spends`,
+    as ``usage_usd`` and ``spend_lower_bound``, and its balance is the amount less it (``None``: the
+    task store was unreadable, so the balance is unmeasured). A measured burn below the burn required
+    to spend the balance by the target is the typed ``credit_expiring_unspent`` reason: at that pace
+    credit is lost at renewal. The burn is measured within one cycle only, and only from exact spend:
+    a lower bound's balance and its change over time bound nothing, so its burn stays unmeasured.
     """
-    renewal = _credit_renewal(_dict(row.get("plan")), model["renewal_anchor"], now)
+    cycle = _credit_cycle(_dict(row.get("plan")), model["renewal_anchor"], now)
+    renewal = cycle[1] if cycle else None
     result: dict[str, Any] = {
         "account": model["account"], "use": model["use"], "route": model["route"], "unit": model["unit"],
         "amount": model["amount"], "status": "unknown", "pace_reason": "unmeasured", "unmeasured": [],
-        "balance": None, "target_at": _iso(renewal) if renewal else None,
+        "balance": None, "usage_usd": None, "spend_lower_bound": None, "target_at": _iso(renewal) if renewal else None,
         "required_burn_pct_per_hour": None, "burn_pct_per_hour": None, "pace_deficit_pct_per_hour": None,
     }
     reading, credits = _dict(row.get("reading")), _dict(row.get("credits"))
@@ -1076,6 +1125,11 @@ def credit_pool_status(
     if (model["reading"] == "plan_credits" and reading.get("status") == "fresh" and credits.get("status") == "ok"
             and credits.get("unit") == model["unit"]):
         balance = _number(credits.get("balance"))
+    elif model["reading"] == "dispatch_token_estimate" and cycle is not None:
+        read_at = now
+        if spend is not None:
+            result.update(usage_usd=spend[0], spend_lower_bound=spend[1])
+            balance = max(0.0, model["amount"] - spend[0])
     if balance is None or balance < 0 or read_at is None:
         result["unmeasured"].append("balance")
     if renewal is None:
@@ -1086,28 +1140,48 @@ def credit_pool_status(
     if balance == 0:
         result.update(status="near_cap", pace_reason="credit_used_up")
         return result
-    burn = readings.credit_burn(pool, balance, read_at) if readings is not None else None
+    burn = (readings.credit_burn(pool, balance, read_at, cycle=renewal)
+            if readings is not None and result["spend_lower_bound"] is not True else None)
     required = 100.0 / ((renewal - now).total_seconds() / 3600.0)
     result["required_burn_pct_per_hour"] = required
     if burn is None:
         result["unmeasured"].append("burn")
         return result
     burn_pct = 100.0 * max(0.0, burn) / balance
-    result.update(status="cool", pace_reason="behind_target" if burn_pct < required else "on_target",
+    result.update(status="cool", pace_reason="credit_expiring_unspent" if burn_pct < required else "on_target",
                   burn_pct_per_hour=burn_pct, pace_deficit_pct_per_hour=required - burn_pct)
     return result
 
 
 def credit_pool_statuses(
     snapshot: Mapping[str, Any], config: Mapping[str, Any] | None, *, now: datetime | None = None,
-    readings: PaceReadings | None = None,
+    readings: PaceReadings | None = None, tasks: Path | None = None,
 ) -> dict[str, dict[str, Any]]:
-    """Every enabled credit pool of the pace file, read from the same snapshot as the subscription pools."""
+    """Every enabled credit pool of the pace file, read from the same snapshot as the subscription pools.
+
+    Token-estimate pools read their spend in one pass over ``tasks``, the dispatch task store (the
+    process's store when ``None``). An unreadable store leaves their balances unmeasured.
+    """
     now = now or _moment(snapshot.get("generated_at")) or datetime.now(UTC)
-    rows = {row.get("account"): row for provider in snapshot.get("providers") or []
+    rows = {row.get("account"): _dict(row) for provider in snapshot.get("providers") or []
             for row in provider.get("accounts") or [] if isinstance(row, dict)}
-    return {pool: credit_pool_status(pool, model, _dict(rows.get(model["account"])), now=now, readings=readings)
-            for pool, model in ((config or {}).get("credit_pools") or {}).items() if model["enabled"]}
+    models = {pool: model for pool, model in ((config or {}).get("credit_pools") or {}).items() if model["enabled"]}
+    starts: dict[tuple[str, str], date] = {}
+    for model in models.values():
+        cycle = _credit_cycle(_dict(rows.get(model["account"], {}).get("plan")), model["renewal_anchor"], now)
+        if model["reading"] == "dispatch_token_estimate" and cycle is not None:
+            route = (model["route"]["agent"], model["route"]["account"])
+            starts[route] = cycle[0].date()
+    spends: dict[tuple[str, str], tuple[float, bool]] = {}
+    if starts:
+        try:
+            spends = api_credit_cycle_spends(default_tasks_dir() if tasks is None else tasks, starts, now=now)
+        except Exception as exc:  # an unreadable store leaves the pools unmeasured, never breaks the pool view
+            logging.getLogger(__name__).warning("credit pool spend unreadable: %s", type(exc).__name__)
+    return {pool: credit_pool_status(
+                pool, model, rows.get(model["account"], {}), now=now, readings=readings,
+                spend=spends.get((model["route"]["agent"], model["route"]["account"])) if model["route"] else None)
+            for pool, model in models.items()}
 
 
 def _reset_pool_status(row: Mapping[str, Any], now: datetime) -> dict[str, Any]:
@@ -1363,7 +1437,8 @@ class PoolPaceCollector:
     ``meter_resets_timestamp_seconds`` (the meter's reset) name the mismatch.
     Each enabled credit pool of the pace file reports ``monitor_credit_pool_unmeasured{pool,what}``
     (1 while its balance, renewal date or burn is not measured: the alert input) and, when
-    measured, ``monitor_credit_pool_pace_deficit_pct_per_hour``.
+    measured, ``monitor_credit_pool_pace_deficit_pct_per_hour``. ``tasks`` names the dispatch task
+    store the credit pools read (the Monitor context's), the same store as the routing budget.
     """
 
     def __init__(
@@ -1371,10 +1446,12 @@ class PoolPaceCollector:
         snapshot: Callable[[], Mapping[str, Any]] | None = None,
         config: Callable[[], Mapping[str, Any] | None] | None = None,
         readings: PaceReadings | None = None,
+        tasks: Path | None = None,
     ) -> None:
         self._snapshot = snapshot or subscriptions_snapshot
         self._config = config or pace_config_or_none
         self._readings = READINGS if readings is None else readings
+        self._tasks = tasks
 
     def describe(self) -> list[Any]:
         return []  # collected at scrape time only, never at registration
@@ -1384,10 +1461,11 @@ class PoolPaceCollector:
         try:
             snapshot = self._snapshot()
             pools = pool_statuses(snapshot, config=config, readings=self._readings)
-            credit_pools = credit_pool_statuses(snapshot, config, readings=self._readings)
+            credit_pools = credit_pool_statuses(snapshot, config, readings=self._readings,
+                                                tasks=self._tasks)
         except Exception:
             pools = pool_statuses({})
-            credit_pools = credit_pool_statuses({}, config)
+            credit_pools = credit_pool_statuses({}, config, tasks=self._tasks)
         prefix = "monitor_subscription_pool_"
         status = GaugeMetricFamily(prefix + "status", "1 for the pool's routing status.", labels=("pool", "status"))
         target_verdict = GaugeMetricFamily(prefix + "target_verdict", "1 for the pool's target verdict.",

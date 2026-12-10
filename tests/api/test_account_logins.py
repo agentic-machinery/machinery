@@ -480,8 +480,9 @@ def _fixture_now():
 
 def _pool_pace_at_fixture_time():
     from lu_machinery.api import state_router
+    from lu_machinery.common.task_store_paths import tasks_dir
 
-    return state_router._pool_pace(_fixture_now())
+    return state_router._pool_pace(_fixture_now(), tasks_dir())
 
 
 def test_pool_running_out_before_reset_stays_spendable_and_shows_its_run_out(usage_files, monkeypatch):

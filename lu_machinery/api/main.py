@@ -2266,7 +2266,7 @@ class PrometheusMetricsMiddleware:
             (self._requests, True),
             (self._errors, True),
             (self._latency, True),
-            (subscriptions.PoolPaceCollector(), False),
+            (subscriptions.PoolPaceCollector(tasks=context.roots.batch_state_dir / "tasks"), False),
             (self._fleet_git, True),
         )
         if (goatcounter := GoatCounterCollector.from_env()) is not None:

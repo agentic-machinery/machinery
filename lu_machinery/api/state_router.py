@@ -940,8 +940,12 @@ def _lane_reset_credits(pool: str, probe: object, now: datetime) -> dict[str, An
     )
 
 
-def _pool_pace(current_time: datetime) -> dict[str, Any]:
-    """Evaluate the same meter, plan and pace-file inputs as the collector."""
+def _pool_pace(current_time: datetime, tasks_dir: Path | None = None) -> dict[str, Any]:
+    """Evaluate the same meter, plan and pace-file inputs as the collector.
+
+    Credit pools read their spend from ``tasks_dir``, the routing budget's task store (the
+    process's store when ``None``).
+    """
     plans = subscriptions.read_drain_plans()
     config = subscriptions.pace_config_or_none()
     readings = subscriptions.READINGS
@@ -951,11 +955,12 @@ def _pool_pace(current_time: datetime) -> dict[str, Any]:
         logging.getLogger("state_router").warning("pool pace unreadable: %s", type(exc).__name__)
         return {"source": "unreadable",
                 "pools": subscriptions.pool_statuses({}, plans=plans, now=current_time, config=config),
-                "credit_pools": subscriptions.credit_pool_statuses({}, config, now=current_time)}
+                "credit_pools": subscriptions.credit_pool_statuses({}, config, now=current_time, tasks=tasks_dir)}
     return {"source": snapshot["sources"]["usage_cache"]["status"],
             "pools": subscriptions.pool_statuses(snapshot, plans=plans, now=current_time, config=config,
                                                  readings=readings),
-            "credit_pools": subscriptions.credit_pool_statuses(snapshot, config, now=current_time, readings=readings),
+            "credit_pools": subscriptions.credit_pool_statuses(snapshot, config, now=current_time, readings=readings,
+                                                               tasks=tasks_dir),
             # Aging re-derives the pool view from these same inputs (_age_pool_view), never fewer (#2216).
             "subscriptions": {**snapshot, "_drain_plans": plans, "_pace_config": config}}
 
@@ -1433,7 +1438,7 @@ def _compute_dispatch_routing_budget(
                 in_flight=in_flight_by_agent,
             )
 
-        pool_pace = _pool_pace(current_time)
+        pool_pace = _pool_pace(current_time, resolved_tasks_dir)
         return {
             "generated_at": _isoformat_z(current_time),
             "agents": agents,
@@ -1892,7 +1897,7 @@ def _compute_dispatch_routing_budget(
             "generatedAt/data age >15min — advisory downgraded to stale, verify manually (never hard block)"
         )
 
-    pool_pace = _pool_pace(current_time)
+    pool_pace = _pool_pace(current_time, resolved_tasks_dir)
     # Build warnings for any lane in deficit (authoritative or fallback)
     for lane in SUBSCRIPTION_LANES:
         if lane in agents:
@@ -3257,7 +3262,7 @@ _ROUTING_ENUMS = {
     "target_source": set(subscriptions.TARGET_SOURCES),
 }
 # Account labels a pool's dispatch route may name: Claude subscriptions and the Codex routes.
-_ROUTE_ACCOUNTS = frozenset({"a", "b", "sub", "b-sub", "api", "b-api"})
+_ROUTE_ACCOUNTS = frozenset({"a", "b", "sub", "b-sub", "api", "b-api", "kk", "szb"})
 
 
 def _public_route(raw: object) -> dict[str, str | None] | None:
@@ -3278,6 +3283,8 @@ def _public_credit_pool(raw: object) -> dict[str, Any]:
     out["use"] = panel_values.choice(row.get("use"), set(subscriptions.CREDIT_USES))
     out["unit"] = panel_values.choice(row.get("unit"), set(subscriptions.CREDIT_UNITS))
     out["route"] = _public_route(row.get("route"))
+    lower_bound = row.get("spend_lower_bound")
+    out["spend_lower_bound"] = lower_bound if isinstance(lower_bound, bool) else None
     missing = row.get("unmeasured")
     out["unmeasured"] = [what for what in subscriptions.CREDIT_UNMEASURED
                          if isinstance(missing, list) and what in missing]
