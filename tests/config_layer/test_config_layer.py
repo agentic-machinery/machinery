@@ -10,6 +10,7 @@ import os
 import subprocess
 import sys
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -400,6 +401,75 @@ def _init_git_worktree(tmp_path: Path) -> Path:
         timeout=30,
     )
     return worktree
+
+
+@pytest.fixture
+def projected_agy_binding(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> tuple[dict[str, str], set[Path]]:
+    from lu_machinery import host_context
+
+    binding = tmp_path / "host.v1.json"
+    binding.write_text(json.dumps({"schema": host_context.SCHEMA}), encoding="utf-8")
+    binding.chmod(0o444)
+    monkeypatch.setattr(host_context, "DEFAULT_PATH", binding)
+    read_only = {binding}
+    original_statvfs = os.statvfs
+
+    def statvfs(path):
+        info = original_statvfs(path)
+        if path in read_only:
+            return SimpleNamespace(f_flag=info.f_flag | os.ST_RDONLY)
+        return info
+
+    monkeypatch.setattr(os, "statvfs", statvfs)
+    return {host_context.CONTEXT_ENV: str(binding)}, read_only
+
+
+def test_nested_write_boundary_accepts_projected_absence(
+    projected_agy_binding: tuple[dict[str, str], set[Path]],
+) -> None:
+    """Defect class: the nested boundary retries the host ownership check for a projected binding."""
+    from lu_machinery import host_context
+    from lu_machinery.dispatcher import write_boundary
+
+    env, _ = projected_agy_binding
+    with pytest.raises(host_context.HostContextError) as refusal:
+        host_context.default_binding_bytes()
+    assert refusal.value.code == "untrusted_context"
+    assert host_context.load_config_dir(env=env) == (None, True)
+    assert write_boundary._config_override_projection(env) == (None, [], [])
+
+
+def test_nested_write_boundary_refuses_unvalidated_override(
+    tmp_path: Path,
+    projected_agy_binding: tuple[dict[str, str], set[Path]],
+) -> None:
+    """Defect class: a projected binding lets an unvalidated directory through via LU_CONFIG_DIR."""
+    from lu_machinery.dispatcher import write_boundary
+
+    env, read_only = projected_agy_binding
+    override = _make_override_dir(tmp_path, "unvalidated")
+    read_only.add(override)
+    with pytest.raises(write_boundary.Refused, match="config_override_unprojectable: unvalidated_projection"):
+        write_boundary._config_override_projection({**env, CONFIG_DIR_ENV: str(override)})
+
+
+def test_nested_write_boundary_requires_read_only_mount_at_projected_override_path(
+    tmp_path: Path,
+    projected_agy_binding: tuple[dict[str, str], set[Path]],
+) -> None:
+    """Defect class: the nested boundary accepts a writable override or rejects its read-only projection."""
+    from lu_machinery.dispatcher import write_boundary
+
+    env, read_only = projected_agy_binding
+    override = _make_override_dir(tmp_path, "config")
+    env[CONFIG_DIR_ENV] = str(override)
+    with pytest.raises(write_boundary.Refused, match="config_override_unprojectable: unvalidated_projection"):
+        write_boundary._config_override_projection(env)
+    read_only.add(override)
+    assert write_boundary._config_override_projection(env) == (None, [], [])
 
 
 def test_write_boundary_projects_root_owned_override_dir_read_only_and_allows_sandbox_load(
