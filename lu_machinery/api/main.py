@@ -197,7 +197,8 @@ async def _lifespan(_app: FastAPI):
         )
         # Warm the first routing-budget snapshot before launching background
         # warmers (work projection, steering/model-stats, CodexBar) so they
-        # cannot hold _TASK_SCAN_LOCK or starve the GIL during startup.
+        # cannot hold _TASK_SCAN_LOCK or starve the GIL during startup. A saved
+        # snapshot restored at startup is servable at once, so it skips the wait.
         try:
             schedule_state_scan_warmup(ctx, product.warmup)
         except Exception as exc:

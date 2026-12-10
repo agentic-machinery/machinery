@@ -305,7 +305,8 @@ def test_startup_cold_read_answers_typed_503_within_the_request_timeout(monkeypa
 
 
 def test_restart_serves_persisted_budget_with_original_age_until_refresh(monkeypatch, tmp_path):
-    """Defect class: restart loses the last budget, or restores it with a new observation time."""
+    """Defect class: restart loses the last budget, restores it with a new observation time, or holds
+    startup (and so every request) on the rebuild although the restored budget is servable."""
     start = datetime.now(UTC)
     generated_at = start - timedelta(seconds=state_router.ROUTING_BUDGET_MAX_AGE_S + 30)
     release = threading.Event()
@@ -336,6 +337,8 @@ def test_restart_serves_persisted_budget_with_original_age_until_refresh(monkeyp
         warmup = state_router.schedule_state_scan_warmup(app.state.ctx)
         async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
             try:
+                # The Monitor lifespan runs this before it serves; the rebuild is still held.
+                await asyncio.wait_for(state_router.wait_for_routing_budget_startup(app.state.ctx), timeout=2)
                 response = await asyncio.wait_for(client.get(url), timeout=2)
                 assert response.status_code == 200, response.text
                 assert warmup.is_alive()

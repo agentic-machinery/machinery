@@ -3528,10 +3528,14 @@ def _routing_budget_cold_wait_s(ctx: MonitorContext) -> float:
 
 
 async def wait_for_routing_budget_startup(ctx: MonitorContext) -> None:
-    """Wait for this app's first budget, within the running cold-read budget."""
+    """Wait for this app's first budget, within the running cold-read budget.
+
+    A restored snapshot is already servable at its real age, so startup does not wait for the rebuild.
+    """
     with _state_scan_warm_lock:
         startup = _routing_budget_startup
-    if startup is not None and startup[0] is ctx:
+    restored = cache_get_stored(_ctx_cache_key(ctx, "routing-budget", "dispatch", 0)) is not None
+    if startup is not None and startup[0] is ctx and not restored:
         with suppress(TimeoutError):
             async with asyncio.timeout(_routing_budget_running_cold_wait_s()):
                 await asyncio.shield(asyncio.wrap_future(startup[1]))
@@ -3548,9 +3552,10 @@ def _run_state_scan_warmup(
     global _routing_budget_startup
     try:
         # First: a dispatch launch right after a restart reads this key (#12512).
-        # Read cached/LKG provider state without starting on-demand probes;
-        # _lifespan starts the periodic scheduler right after this first budget
-        # finishes, so Cursor/CodexBar refreshes never run twice concurrently.
+        # Read cached/LKG provider state without starting on-demand probes, so
+        # the periodic scheduler _lifespan starts after its bounded wait for this
+        # budget (at once when a saved one was restored) never duplicates a
+        # Cursor/CodexBar refresh.
         with suppress_on_demand_refresh():
             cache_get_or_compute(
                 _ctx_cache_key(ctx, "routing-budget", "dispatch", 0),
