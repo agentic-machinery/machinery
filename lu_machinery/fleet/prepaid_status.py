@@ -206,6 +206,9 @@ _CLAUDE_API_PRICES = {
     "claude-fable-5-1": (Decimal("10"), Decimal("12.50"), Decimal("20"), Decimal("0.25"), Decimal("50")),
 }
 _CLAUDE_TIERED_MODELS = frozenset({"claude-haiku-5-5"})
+# A workspace-write run of these models may consult the Opus advisor (providers.claude.advisor_enabled),
+# billed at Opus prices. The record keeps the main model's usage only, so such a run's cost is a lower bound.
+_CLAUDE_ADVISED_MODELS = frozenset({"claude-sonnet-5-5", "claude-haiku-5-5"})
 # Fast mode doubles every listed price (Opus 5.5 $8/$40, Fable 5.2 $16/$80); US-only inference is 1.1x.
 _CLAUDE_FAST_MODELS = frozenset({"claude-opus-5-5", "claude-fable-5-2"})
 _CLAUDE_SPEED = {"standard": Decimal(1), "fast": Decimal(2)}
@@ -266,7 +269,9 @@ def _credit_run(path: Path, record: Mapping[str, Any] | None) -> _CreditRun:
     run = (str(record.get("task_id") or path.stem), str(record.get("run_nonce") or started.isoformat()))
     if agent == "claude":
         model = record.get("resolved_model") if record.get("resolved_model_known") is True else record.get("model")
-        return cast(str, agent), label, started, run, _claude_api_run_cost(record), model in _CLAUDE_TIERED_MODELS
+        partial = model in _CLAUDE_TIERED_MODELS or (
+            record.get("mode") == "workspace-write" and model in _CLAUDE_ADVISED_MODELS)
+        return cast(str, agent), label, started, run, _claude_api_run_cost(record), partial
     return cast(str, agent), label, started, run, _codex_api_run_cost(record), False
 
 
@@ -279,7 +284,8 @@ def api_credit_cycle_spends(
     maps it to (USD spent by its settled runs that started from that day to ``now``, lower bound).
     Each run is priced from its token usage. A settled run that cannot be priced, an unreadable
     record or a run dated after ``now`` counts as zero and marks the spend a lower bound, as does a
-    Claude model priced at its base tier. A run still in flight counts once it settles.
+    Claude model priced at its base tier or a Claude run that may have consulted the advisor. A run still in flight counts once it settles. A store whose
+    own directory cannot be listed (missing or unreadable) raises its ``OSError``: no spend is known.
     """
     global _last_credit_runs
     now = now.astimezone(UTC)
@@ -289,10 +295,13 @@ def api_credit_cycle_spends(
         return {}
     oldest = datetime.combine(min(starts.values()), time.min, tzinfo=UTC).timestamp()
     read_errors = 0
+    root_error: OSError | None = None
 
-    def note_read_error(_path: Path, _error: OSError) -> None:
-        nonlocal read_errors
+    def note_read_error(path: Path, error: OSError) -> None:
+        nonlocal read_errors, root_error
         read_errors += 1
+        if path == tasks_dir:
+            root_error = error
 
     directory_key = os.fspath(tasks_dir)
     previous = _last_credit_runs[1] if _last_credit_runs[0] == directory_key else {}
@@ -329,6 +338,8 @@ def api_credit_cycle_spends(
             continue
         totals[route] += cost
         lower[route] = lower[route] or tiered
+    if root_error is not None:
+        raise root_error
     _last_credit_runs = (directory_key, current)
     return {route: (float(total), lower[route] or read_errors > 0) for route, total in totals.items()}
 

@@ -1314,6 +1314,24 @@ def test_api_credit_pools_report_route_and_cycle_spend_from_dispatch_tokens(monk
     assert haiku["claude:a:api_credit"]["usage_usd"] == pytest.approx(_OPUS_USD * (1 + 2 * 1.1) + 0.0276)
 
 
+def test_claude_run_that_may_consult_the_advisor_marks_the_spend_a_lower_bound(monkeypatch, tmp_path):
+    """Defect class: an advised Claude run's Opus advisor usage, which the record does not keep, is
+    missing from a spend shown as exact.
+    """
+    now = datetime.now(UTC).replace(microsecond=0)
+    tasks = _api_credit_tasks(monkeypatch, tmp_path)
+    sonnet = {"model": "claude-sonnet-5-5", "resolved_model": "claude-sonnet-5-5"}
+    _api_credit_run(tasks, "kk-read-only", now - timedelta(hours=1), agent="claude", account="kk", mode="read-only",
+                    **sonnet)
+    config = subscriptions.read_pace_config()
+    pool = subscriptions.credit_pool_statuses(_api_credit_snapshot(now), config, now=now, tasks=tasks)
+    assert pool["claude:a:api_credit"]["spend_lower_bound"] is False  # read-only runs never get the advisor
+    _api_credit_run(tasks, "kk-write", now - timedelta(hours=1), agent="claude", account="kk",
+                    mode="workspace-write", **sonnet)
+    pool = subscriptions.credit_pool_statuses(_api_credit_snapshot(now), config, now=now, tasks=tasks)
+    assert pool["claude:a:api_credit"]["spend_lower_bound"] is True
+
+
 def test_pool_pace_and_metrics_read_credit_spend_from_the_monitor_task_store(monkeypatch, tmp_path):
     """Defect class: the routing budget or the metrics collector reads credit spend from another task store."""
     now = datetime.now(UTC).replace(microsecond=0)
@@ -1365,6 +1383,54 @@ def test_api_credit_pool_signals_credit_expiring_unspent_only_when_burn_trails_t
         lambda: snapshot, lambda: config, readings, tasks=tasks).collect()}
     deficit = {s.labels["pool"]: s.value for s in families["monitor_credit_pool_pace_deficit_pct_per_hour"]}
     assert (deficit["codex:a:api_credit"] > 0) is (reason == "credit_expiring_unspent")
+
+
+def test_lower_bound_or_unreadable_spend_never_raises_credit_expiring_unspent(monkeypatch, tmp_path):
+    """Defect class: an incomplete spend subtotal, or a store that cannot be listed, reads as a measured
+    burn and raises a false credit_expiring_unspent signal or Prometheus deficit.
+    """
+    now = datetime.now(UTC).replace(microsecond=0)
+    tasks = _api_credit_tasks(monkeypatch, tmp_path)
+    config = subscriptions.read_pace_config()
+    readings = subscriptions.PaceReadings()
+    snapshot = _api_credit_snapshot(now)
+    first = subscriptions.credit_pool_statuses(snapshot, config, now=now - timedelta(hours=2), readings=readings,
+                                               tasks=tasks)["claude:b:api_credit"]
+    assert (first["usage_usd"], first["spend_lower_bound"], first["unmeasured"]) == (0, False, ["burn"])
+    # A run cancelled before it reported usage settles between the two readings: its spend is unknown.
+    _api_credit_run(tasks, "szb-cancelled", now - timedelta(hours=1), agent="claude", account="szb",
+                    status="cancelled", usage=None)
+    pool = subscriptions.credit_pool_statuses(snapshot, config, now=now, readings=readings,
+                                              tasks=tasks)["claude:b:api_credit"]
+    assert (pool["spend_lower_bound"], pool["status"], pool["pace_reason"], pool["unmeasured"]) == (
+        True, "unknown", "unmeasured", ["burn"])
+    assert pool["pace_deficit_pct_per_hour"] is None
+
+    # A missing store, read twice two hours apart, measures no spend at all: never a zero burn.
+    missing = tmp_path / "missing" / "tasks"
+    for moment in (now - timedelta(hours=2), now):
+        pools = subscriptions.credit_pool_statuses(snapshot, config, now=moment, readings=readings, tasks=missing)
+        for name in ("claude:a:api_credit", "claude:b:api_credit", "codex:a:api_credit"):
+            assert (pools[name]["usage_usd"], pools[name]["unmeasured"], pools[name]["pace_reason"]) == (
+                None, ["balance"], "unmeasured"), name
+
+
+def test_pool_pace_metrics_keep_their_task_store_when_the_snapshot_fails(monkeypatch, tmp_path):
+    """Defect class: the metrics fallback for a failed snapshot reads credit spend from the process's task store."""
+    _api_credit_tasks(monkeypatch, tmp_path)  # the process store holds priced runs on every route
+    config = copy.deepcopy(subscriptions.read_pace_config())
+    # Without a snapshot only an anchor gives a cycle, so the fallback can still read spend.
+    anchor = (datetime.now(UTC) - timedelta(days=3)).strftime("%Y-%m-%dT00:00:00Z")
+    config["credit_pools"]["codex:a:api_credit"]["renewal_anchor"] = anchor
+
+    def no_snapshot():
+        raise OSError("snapshot unavailable")
+
+    collector = subscriptions.PoolPaceCollector(no_snapshot, lambda: config, subscriptions.PaceReadings(),
+                                                tasks=tmp_path / "missing" / "tasks")
+    families = {family.name: family.samples for family in collector.collect()}
+    unmeasured = {(s.labels["pool"], s.labels["what"]): s.value for s in families["monitor_credit_pool_unmeasured"]}
+    assert unmeasured[("codex:a:api_credit", "balance")] == 1.0
 
 
 def test_credit_burn_never_measures_across_a_renewal():

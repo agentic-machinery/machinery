@@ -1108,7 +1108,8 @@ def credit_pool_status(
     as ``usage_usd`` and ``spend_lower_bound``, and its balance is the amount less it (``None``: the
     task store was unreadable, so the balance is unmeasured). A measured burn below the burn required
     to spend the balance by the target is the typed ``credit_expiring_unspent`` reason: at that pace
-    credit is lost at renewal. The burn is measured within one cycle only.
+    credit is lost at renewal. The burn is measured within one cycle only, and only from exact spend:
+    a lower bound's balance and its change over time bound nothing, so its burn stays unmeasured.
     """
     cycle = _credit_cycle(_dict(row.get("plan")), model["renewal_anchor"], now)
     renewal = cycle[1] if cycle else None
@@ -1139,7 +1140,8 @@ def credit_pool_status(
     if balance == 0:
         result.update(status="near_cap", pace_reason="credit_used_up")
         return result
-    burn = readings.credit_burn(pool, balance, read_at, cycle=renewal) if readings is not None else None
+    burn = (readings.credit_burn(pool, balance, read_at, cycle=renewal)
+            if readings is not None and result["spend_lower_bound"] is not True else None)
     required = 100.0 / ((renewal - now).total_seconds() / 3600.0)
     result["required_burn_pct_per_hour"] = required
     if burn is None:
@@ -1463,7 +1465,7 @@ class PoolPaceCollector:
                                                 tasks=self._tasks)
         except Exception:
             pools = pool_statuses({})
-            credit_pools = credit_pool_statuses({}, config)
+            credit_pools = credit_pool_statuses({}, config, tasks=self._tasks)
         prefix = "monitor_subscription_pool_"
         status = GaugeMetricFamily(prefix + "status", "1 for the pool's routing status.", labels=("pool", "status"))
         target_verdict = GaugeMetricFamily(prefix + "target_verdict", "1 for the pool's target verdict.",

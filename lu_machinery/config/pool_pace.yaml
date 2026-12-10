@@ -80,15 +80,17 @@ subscription_pools:
 #                    less the spend of the route's settled dispatches this cycle, priced from their
 #                    token usage (served as usage_usd; unit USD; a renewal_anchor must be a UTC
 #                    midnight). spend_lower_bound is true when a settled run could not be priced or
-#                    reported no usage, or used Haiku (run totals cannot show its per-request
-#                    long-prompt price). null means no balance is measured: the pool reports
-#                    `unmeasured` and its alert gauge fires.
+#                    reported no usage, used Haiku (run totals cannot show its per-request
+#                    long-prompt price) or may have consulted the Opus advisor (a workspace-write
+#                    Sonnet or Haiku run: the record keeps the main model's usage only). null means
+#                    no balance is measured: the pool reports `unmeasured` and its alert gauge fires.
 # A measured burn below the burn that spends the balance by its renewal reads pace_reason
-# credit_expiring_unspent (monitor_credit_pool_pace_deficit_pct_per_hour above 0).
+# credit_expiring_unspent (monitor_credit_pool_pace_deficit_pct_per_hour above 0). Burn is
+# measured from exact spend only: a spend_lower_bound pool reports its burn unmeasured.
 # A pool without a renewal date reports an unmeasured target and its alert gauge fires.
 credit_pools:
   # The API-key dispatch labels kk (Claude a), szb (Claude b) and api (Codex a) spend these credits
-  # (owner confirmation 2026-12-10). Codex b has no API-key route.
+  # (decided 2026-12-10). Codex b has no API-key route.
   "claude:a:api_credit":
     account: Claude a
     use: dispatch
