@@ -1,25 +1,33 @@
 """Fleet Comms for a write worker placed on a peer server, which reaches the authority on main over SSH.
 
-The authority store lives on main. A peer reaches it through one key whose ``authorized_keys`` line on main is
+The authority store and the task store live on main. A peer reaches them through one key whose ``authorized_keys``
+line on main is
 ``restrict,from="<peer address>",command="<python> -I -m lu_machinery.fleet_comms.peer_relay --server <name>"``,
 where ``<name>`` is the peer's placement name. sshd runs that command whatever the client asked for and passes the
 client's text in ``SSH_ORIGINAL_COMMAND`` (sshd(8), "AUTHORIZED_KEYS FILE FORMAT"); no shell parses it.
 
 That text is one bounded JSON request with a ``verb`` and a ``task``:
 
-- ``publish``: ``channel``, ``recipients``, ``idempotency_key``, and optionally ``source``, ``kind``,
-  ``conversation_id``, ``in_reply_to``, ``correlation_id``; the body comes on stdin;
+- ``publish``: ``channel``, ``recipients``, ``idempotency_key``, and optionally ``source``, ``kind``
+  (``message`` only), ``conversation_id``, ``in_reply_to``, ``correlation_id``; the body comes on stdin. Each
+  recipient is ``claude-cto`` or the task's own dispatcher;
 - ``receive``: nothing more;
-- ``ack``: ``delivery_id`` and ``fence_token``.
+- ``ack``: ``delivery_id`` and ``fence_token``, for a delivery addressed to the task;
+- ``scope``: nothing more; the reply is the task's owned paths, grants, pinned worktree commits and author
+  provenance (repository, agent, model), which the peer's pre-push owned-path check
+  (``ownership._load_record``) and its review tooling's commit attribution read.
 
-The task must be live (spawning or running) in main's task store, and placed on ``--server``. Every identity the
-verb carries is that task id: the sender of a publish, and the recipient and worker id of a receive or ack. The
-relay then runs the ordinary Fleet Comms command in this process, so the peer sees that command's output and
-exit status unchanged. A refusal prints ``{"error": <code>, "content_included": false}`` and exits 3.
+A publish body is read first, within a deadline. Then, under the task's state lock (the lock settlement takes
+before it closes the run), the task must be live (spawning or running, not settling) in main's task store and
+placed on ``--server``, and the request runs while the lock is held: no relayed operation lands after settlement
+begins. Every identity the verb carries is that task id: the sender of a publish, and the recipient and worker id
+of a receive or ack. ``publish``, ``receive`` and ``ack`` run the ordinary Fleet Comms command in this process, so
+the peer sees that command's output and exit status unchanged. A refusal prints
+``{"error": <code>, "content_included": false}`` and exits 3.
 
-The peer half is :func:`forward`. The Fleet Comms CLI calls it for those three commands when
-``LU_FLEET_COMMS_RELAY`` names the ssh host alias of main; the peer's ssh configuration holds the key and main's
-pinned host key under that alias.
+The peer half is :func:`forward` (and :func:`task_scope`). The Fleet Comms CLI calls it for ``channel publish``,
+``deliveries receive`` and ``deliveries ack`` when ``LU_FLEET_COMMS_RELAY`` names the ssh host alias of main; the
+peer's ssh configuration holds the key and main's pinned host key under that alias.
 """
 
 from __future__ import annotations
@@ -29,8 +37,10 @@ import io
 import json
 import os
 import re
+import select
 import subprocess
 import sys
+import time
 from collections.abc import Mapping, Sequence
 from typing import Any, BinaryIO
 
@@ -39,9 +49,12 @@ from lu_machinery.common import json_depth
 RELAY_ENV = "LU_FLEET_COMMS_RELAY"
 REQUEST_MAX_BYTES = 4096
 BODY_MAX_BYTES = 64 << 10
+BODY_READ_TIMEOUT_S = 60.0
+REPLY_MAX_BYTES = 1 << 20
 MAX_RECIPIENTS = 16
 SSH_TIMEOUT_S = 120.0
 EXIT_REFUSED = 3
+CTO_RECIPIENT = "claude-cto"
 _TASK = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,127}")
 _CHANNEL = re.compile(r"[a-z0-9][a-z0-9._-]{0,63}")
 # Names, keys and identifiers: never a leading dash, so none can read as an option.
@@ -53,7 +66,13 @@ _FIELDS = {
     "publish": frozenset({"verb", "task", "channel", "recipients", "idempotency_key", *_OPTIONAL}),
     "receive": frozenset({"verb", "task"}),
     "ack": frozenset({"verb", "task", "delivery_id", "fence_token"}),
+    "scope": frozenset({"verb", "task"}),
 }
+# What the owned-path check (``ownership._task_record``, ``ownership._pushed_paths``) and commit attribution
+# (``record_cf_verdict._attribute_trailer``) read from the task's record.
+SCOPE_FIELDS = ("task_id", "run_nonce", "mode", "owned_paths", "owned_path_grants", "worktree_base_sha",
+                "worktree_start_sha", "worktree_base_ref", "worktree_remote_url", "repository", "agent", "model",
+                "resolved_model", "resolved_model_known")
 
 
 class Refused(Exception):
@@ -76,9 +95,9 @@ def parse_request(raw: str | None) -> dict[str, Any]:
         request = json_depth.loads(raw, max_depth=8)
     except (ValueError, RecursionError):
         raise Refused("relay_request_invalid") from None
-    if not isinstance(request, dict) or request.get("verb") not in _FIELDS:
+    verb = request.get("verb") if isinstance(request, dict) else None
+    if not isinstance(verb, str) or verb not in _FIELDS:
         raise Refused("relay_request_invalid")
-    verb = request["verb"]
     if not set(request) <= _FIELDS[verb] or not {"verb", "task"} <= set(request):
         raise Refused("relay_request_invalid")
     _token(request["task"], _TASK)
@@ -90,16 +109,18 @@ def parse_request(raw: str | None) -> dict[str, Any]:
             raise Refused("relay_request_invalid")
         for value in (*recipients, *(request[name] for name in _OPTIONAL if name in request)):
             _token(value)
+        if request.get("kind", "message") != "message":  # supervisory kinds stay with supervisors
+            raise Refused("relay_request_invalid")
     elif verb == "ack":
         _token(request.get("delivery_id"))
         fence = request.get("fence_token")
         if type(fence) is not int or not 0 < fence < 2**53:
             raise Refused("relay_request_invalid")
-    return request
+    return dict(request)
 
 
-def _placed_live_task(task: str, server: str) -> None:
-    """Refuse unless ``task`` is live in main's task store and placed on ``server``."""
+def _placed_record(task: str, server: str) -> dict[str, Any]:
+    """``task``'s record when it is live, not settling and placed on ``server``; else a refusal."""
     from lu_machinery.dispatcher import store
 
     try:
@@ -107,9 +128,35 @@ def _placed_live_task(task: str, server: str) -> None:
     except (OSError, ValueError):
         raise Refused("relay_task_unreadable") from None
     placement = record.get("placement") if isinstance(record, dict) else None
-    if (not isinstance(record, dict) or record.get("status") not in store.ACTIVE
+    if (not isinstance(record, dict) or record.get("status") not in store.ACTIVE or record.get("settling_at")
             or not isinstance(placement, dict) or placement.get("server") != server):
         raise Refused("relay_task_not_placed_here")
+    return record
+
+
+def _dispatcher(record: Mapping[str, Any]) -> str | None:
+    """The task's own dispatcher, as its final delivery names it (``write_boundary._final_delivery``)."""
+    value = record.get("parent_task_id", record.get("initiator"))
+    return value if isinstance(value, str) and _TASK.fullmatch(value) and value != record.get("task_id") else None
+
+
+def _authorize(request: Mapping[str, Any], record: Mapping[str, Any]) -> None:
+    """Refuse a publish to anyone but the CTO or the task's dispatcher, and an ack of another recipient's delivery."""
+    task = request["task"]
+    if request["verb"] == "publish":
+        allowed = {CTO_RECIPIENT, *filter(None, (_dispatcher(record),))}
+        if not set(request["recipients"]) <= allowed:
+            raise Refused("relay_recipient_refused")
+    elif request["verb"] == "ack":
+        from lu_machinery.fleet_comms.authority import AuthorityService, AuthorityServiceError
+
+        try:
+            with AuthorityService() as service:
+                recipient = service.get_delivery(request["delivery_id"]).recipient
+        except AuthorityServiceError:
+            recipient = None
+        if recipient != task:  # unknown and foreign deliveries answer alike: nothing about others leaks
+            raise Refused("relay_delivery_not_owned")
 
 
 def _command(request: Mapping[str, Any]) -> list[str]:
@@ -127,8 +174,24 @@ def _command(request: Mapping[str, Any]) -> list[str]:
     return argv
 
 
-def _read_body(stdin: BinaryIO) -> str:
-    data = stdin.read(BODY_MAX_BYTES + 1)
+def _read_body(stdin: BinaryIO, timeout: float = BODY_READ_TIMEOUT_S) -> str:
+    """At most ``BODY_MAX_BYTES`` of UTF-8 from ``stdin``, which must reach end of file within ``timeout``."""
+    try:
+        fd = stdin.fileno()
+    except (AttributeError, OSError, io.UnsupportedOperation):
+        data = stdin.read(BODY_MAX_BYTES + 1)
+    else:
+        deadline, chunks, size = time.monotonic() + timeout, [], 0
+        while size <= BODY_MAX_BYTES:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0 or not select.select([fd], [], [], remaining)[0]:
+                raise Refused("relay_body_timeout")
+            chunk = os.read(fd, BODY_MAX_BYTES + 1 - size)
+            if not chunk:
+                break
+            chunks.append(chunk)
+            size += len(chunk)
+        data = b"".join(chunks)
     if len(data) > BODY_MAX_BYTES:
         raise Refused("relay_body_too_large")
     try:
@@ -137,38 +200,60 @@ def _read_body(stdin: BinaryIO) -> str:
         raise Refused("relay_body_invalid") from None
 
 
+def _refusal(code: str) -> int:
+    sys.stdout.write(json.dumps({"error": code, "content_included": False}) + "\n")
+    return EXIT_REFUSED
+
+
 def serve(server: str, raw: str | None, stdin: BinaryIO) -> int:
-    """Main's half: check one request and run its Fleet Comms command for the placed task."""
+    """Main's half: check one request and run it for the placed task, fenced against the task's settlement."""
+    from lu_machinery.dispatcher import store
     from lu_machinery.fleet_comms import cli
 
     try:
         request = parse_request(raw)
-        _placed_live_task(request["task"], server)
         body = _read_body(stdin) if request["verb"] == "publish" else ""
+        _placed_record(request["task"], server)  # an unknown task never creates a lock file
     except Refused as exc:
-        sys.stdout.write(json.dumps({"error": exc.code, "content_included": False}) + "\n")
-        return EXIT_REFUSED
+        return _refusal(exc.code)
     os.environ.pop(RELAY_ENV, None)  # this process is the authority's side: it never forwards again
-    sys.stdin = io.StringIO(body)
-    try:
-        return cli.main(_command(request))
-    except SystemExit as exc:  # an argument the CLI's own parser refused
-        return exc.code if isinstance(exc.code, int) else EXIT_REFUSED
+    with store.task_state_lock(store.record_path(request["task"])):
+        try:
+            record = _placed_record(request["task"], server)
+            _authorize(request, record)
+        except Refused as exc:
+            return _refusal(exc.code)
+        if request["verb"] == "scope":
+            scope = {name: record.get(name) for name in SCOPE_FIELDS}
+            sys.stdout.write(json.dumps({"scope": scope, "content_included": False}) + "\n")
+            return 0
+        sys.stdin = io.StringIO(body)
+        try:
+            return cli.main(_command(request))
+        except SystemExit as exc:  # an argument the CLI's own parser refused
+            return exc.code if isinstance(exc.code, int) else EXIT_REFUSED
 
 
-def forward(alias: str, request: Mapping[str, Any], body: str | None = None) -> int:
-    """The peer's half: send one request to main's relay over ``ssh <alias>`` and pass its reply through."""
+def _ssh(alias: str, request: Mapping[str, Any], body: str | None) -> subprocess.CompletedProcess[bytes]:
+    """One request to main's relay over ``ssh <alias>``; raises ``OSError`` or ``TimeoutExpired``."""
     if not _ALIAS.fullmatch(alias):
-        sys.stderr.write(f"{RELAY_ENV} must name an ssh host alias\n")
-        return EXIT_REFUSED
+        raise ValueError(f"{RELAY_ENV} must name an ssh host alias")
     text = json.dumps(dict(request), separators=(",", ":"), sort_keys=True)
     # One argument after "--": ssh sends it as the session's command, which main's forced command receives as
     # SSH_ORIGINAL_COMMAND; "-n" keeps a reply-only verb from reading the caller's stdin.
     argv = ["ssh", "-T", "-o", "BatchMode=yes", *(() if body is not None else ("-n",)), "--", alias, text]
+    return subprocess.run(  # nosemgrep: python.lang.security.audit.dangerous-subprocess-use-audit
+        argv, input=body.encode("utf-8") if body is not None else None, capture_output=True,
+        timeout=SSH_TIMEOUT_S, check=False)
+
+
+def forward(alias: str, request: Mapping[str, Any], body: str | None = None) -> int:
+    """The peer's half: send one request to main's relay and pass its reply and exit status through."""
     try:
-        done = subprocess.run(  # nosemgrep: python.lang.security.audit.dangerous-subprocess-use-audit
-            argv, input=body.encode("utf-8") if body is not None else None, capture_output=True,
-            timeout=SSH_TIMEOUT_S, check=False)
+        done = _ssh(alias, request, body)
+    except ValueError as exc:
+        sys.stderr.write(f"{exc}\n")
+        return EXIT_REFUSED
     except (OSError, subprocess.TimeoutExpired) as exc:
         sys.stdout.write(json.dumps({"error": "relay_unreachable", "reason": type(exc).__name__,
                                      "content_included": False}) + "\n")
@@ -180,6 +265,21 @@ def forward(alias: str, request: Mapping[str, Any], body: str | None = None) -> 
             sys.stdout.write(json.dumps({"error": "relay_unreachable", "content_included": False}) + "\n")
         return EXIT_REFUSED
     return done.returncode
+
+
+def task_scope(alias: str, task: str) -> dict[str, Any]:
+    """The peer's half of ``scope``: main's ownership fields for ``task``. Any failure is a ``ValueError``."""
+    try:
+        done = _ssh(alias, {"verb": "scope", "task": task}, None)
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        raise ValueError(f"relay_unreachable: {type(exc).__name__}") from None
+    if done.returncode != 0 or len(done.stdout) > REPLY_MAX_BYTES:
+        raise ValueError("relay_scope_refused")
+    reply = json_depth.loads(done.stdout, max_depth=16)
+    scope = reply.get("scope") if isinstance(reply, dict) else None
+    if not isinstance(scope, dict) or set(scope) != set(SCOPE_FIELDS) or scope.get("task_id") != task:
+        raise ValueError("relay_scope_invalid")
+    return dict(scope)
 
 
 def main(argv: Sequence[str] | None = None) -> int:

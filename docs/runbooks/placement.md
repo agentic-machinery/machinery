@@ -23,29 +23,40 @@ still need recovery.
 
 ## Fleet Comms from a peer
 
-The Fleet Comms authority store lives on main. A write worker placed on a peer reaches it
-through `lu_machinery.fleet_comms.peer_relay`, an SSH forced command on main. The peer's key
-is authorized on main with one `authorized_keys` line:
+The Fleet Comms authority store and the task store live on main. A write worker placed on a
+peer reaches them through `lu_machinery.fleet_comms.peer_relay`, an SSH forced command on main.
+The peer's key is authorized on main with one `authorized_keys` line:
 
 ```text
 restrict,from="<peer address>",command="<main python> -I -m lu_machinery.fleet_comms.peer_relay --server <peer name>" <peer public key>
 ```
 
 `<peer name>` is the peer's name in `placement.json`. On the peer, set `LU_FLEET_COMMS_RELAY`
-to the ssh host alias that reaches main with that key, in the environment the peer's units and
-workers start with. The alias's ssh configuration holds the key, `IdentitiesOnly` and main's
-pinned host key. With the variable set, these Fleet Comms commands on the peer go to main
-instead of the peer's own store:
+to the ssh host alias that reaches main with that key, in the environment the peer's units start
+with. The alias's ssh configuration holds the key, `IdentitiesOnly` and main's pinned host key.
+A placed write launch refuses to start its provider with `placement_write_relay_missing` when the
+variable is unset, and with `placement_write_push_guard_missing` when the first `git` on the
+provider's `PATH` is not the agent git shim (`lu_machinery/agent_runtime/shims/git`), which runs
+the pre-push privacy scan. The launch passes the alias to the worker, so these Fleet Comms
+commands on the peer go to main instead of the peer's own store:
 
-- `channel publish`, with at least one `--recipient` and no `--deadline-at`;
+- `channel publish`, as a plain message (no `--kind` other than `message`, no `--deadline-at`)
+  to `claude-cto` or the task's own dispatcher;
 - `deliveries receive`, with `--recipient` and `--worker-id` both the task id and the default
   lease and attempts;
-- `deliveries ack`, without `--acknowledgment-artifact-id`.
+- `deliveries ack`, of a delivery addressed to the task, without `--acknowledgment-artifact-id`.
 
-`--root` keeps a command on the store it names. Main accepts a request only for a task that is
-live (`spawning` or `running`) in its task store and placed on that peer. The task id is the
-sender of a publish and the recipient and worker id of a receive or ack. A publish body is at
-most 64 KiB. A refusal prints `{"error": <code>, "content_included": false}` and exits 3:
+The worker's pre-push owned-path check reads the task's owned paths and grants from main through
+the same relay (`LU_PLACED_WORKTREE` binds it to the worker's checkout on the peer).
+
+`--root` keeps a command on the store it names. A publish body is at most 64 KiB and must arrive
+within 60 seconds. Main then takes the task's state lock, the lock settlement takes, and accepts
+the request only for a task that is live (`spawning` or `running`), not yet settling, and placed
+on that peer. The request runs while the lock is held, so nothing relayed lands after settlement
+begins. The task id is the sender of a publish and the recipient and worker id of a receive or
+ack. A refusal prints `{"error": <code>, "content_included": false}` and exits 3:
 `relay_task_not_placed_here`, `relay_task_unreadable`, `relay_request_invalid`,
-`relay_body_too_large` or `relay_body_invalid`. A failed ssh connection is `relay_unreachable`, with ssh's own message on
-standard error. Every other answer is the ordinary command's output and exit status.
+`relay_recipient_refused`, `relay_delivery_not_owned`, `relay_body_too_large`,
+`relay_body_timeout` or `relay_body_invalid`. A failed ssh connection is `relay_unreachable`, with
+ssh's own message on standard error. Every other answer is the ordinary command's output and exit
+status.

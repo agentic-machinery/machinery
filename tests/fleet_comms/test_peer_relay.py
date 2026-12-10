@@ -33,8 +33,9 @@ def tasks(tmp_path, monkeypatch):
     root.mkdir()
     monkeypatch.setenv("LU_TASKS_DIR", str(root))
 
-    def write(task_id, status="running", server=PEER):
-        record = {"schema_version": 2, "task_id": task_id, "run_nonce": "n", "status": status}
+    def write(task_id, status="running", server=PEER, **fields):
+        record = {"schema_version": 2, "task_id": task_id, "run_nonce": "n", "status": status,
+                  "initiator": "claude-cto", "mode": "workspace-write", "owned_paths": ["docs/"], **fields}
         if server is not None:
             record["placement"] = {"server": server, "reason": "--server"}
         (root / f"{task_id}.json").write_text(json.dumps(record))
@@ -69,6 +70,7 @@ def ssh(monkeypatch):
 
     monkeypatch.setattr(peer_relay.subprocess, "run", run)
     monkeypatch.setenv(peer_relay.RELAY_ENV, ALIAS)
+    monkeypatch.delenv("LU_WRITE_BOUNDARY_BROKER", raising=False)  # a placed write worker runs outside a boundary
     return calls
 
 
@@ -105,15 +107,30 @@ def published_count(plane):
         return service.store.connection.execute("SELECT COUNT(*) FROM comms_messages").fetchone()[0]
 
 
-@pytest.mark.parametrize("case", ["other_server", "settled", "unknown_task", "not_placed", "sender_field",
-                                  "option_recipient", "body_too_large", "fence_bool"])
+_REFUSALS = {
+    "other_server": "relay_task_not_placed_here", "settled": "relay_task_not_placed_here",
+    "settling": "relay_task_not_placed_here", "unknown_task": "relay_task_not_placed_here",
+    "not_placed": "relay_task_not_placed_here", "sender_field": "relay_request_invalid",
+    "option_recipient": "relay_request_invalid", "body_too_large": "relay_body_too_large",
+    "fence_bool": "relay_request_invalid", "verb_list": "relay_request_invalid",
+    "supervisory_kind": "relay_request_invalid", "supervisory_inbox": "relay_recipient_refused",
+    "other_seat": "relay_recipient_refused", "foreign_ack": "relay_delivery_not_owned",
+}
+
+
+@pytest.mark.parametrize("case", sorted(_REFUSALS))
 def test_relay_acts_only_as_a_live_task_placed_on_its_server(plane, tasks, case):
-    """Defect class: a peer's key lets it publish as another identity (a forged sender, an option smuggled into the
-    command line) or act for a task it does not run (placed elsewhere, settled, unknown), on main's authority."""
+    """Defect class: a peer's key lets it act beyond a placed worker's own mail on main's authority: publish as
+    another identity (a forged sender, an option smuggled into the command line), raise supervisory events, mail
+    another seat, acknowledge another recipient's delivery, act for a task it does not run (placed elsewhere,
+    settled, settling, unknown), or crash on malformed input instead of a typed refusal."""
     with AuthorityService(root=plane) as service:
         service.create_channel("cto")
-    task = {"other_server": tasks(TASK, server="other-peer"), "settled": tasks(TASK, status="done"),
-            "not_placed": tasks(TASK, server=None)}.get(case) or tasks(TASK)
+        foreign = service.publish_message(sender="claude-cto", body="b", channel="cto", recipients=("claude-cto",),
+                                          idempotency_key="foreign").delivery_ids[0]
+    task = {"other_server": lambda: tasks(TASK, server="other-peer"), "settled": lambda: tasks(TASK, status="done"),
+            "settling": lambda: tasks(TASK, settling_at="2026-12-10T15:00:00Z"),
+            "not_placed": lambda: tasks(TASK, server=None)}.get(case, lambda: tasks(TASK))()
     request = {"verb": "publish", "task": "cto-0-absent" if case == "unknown_task" else task, "channel": "cto",
                "recipients": ["claude-cto"], "idempotency_key": "k1"}
     body = b"report"
@@ -125,9 +142,60 @@ def test_relay_acts_only_as_a_live_task_placed_on_its_server(plane, tasks, case)
         body = b"x" * (peer_relay.BODY_MAX_BYTES + 1)
     elif case == "fence_bool":
         request = {"verb": "ack", "task": task, "delivery_id": "authority-delivery_" + "0" * 32, "fence_token": True}
+    elif case == "verb_list":
+        request["verb"] = ["publish"]
+    elif case == "supervisory_kind":
+        request["kind"] = "supervisory_request"
+    elif case == "supervisory_inbox":
+        request["recipients"] = ["supervisor:epic:9999"]
+    elif case == "other_seat":
+        request["recipients"] = ["claude-cto", "codex"]
+    elif case == "foreign_ack":
+        request = {"verb": "ack", "task": task, "delivery_id": foreign, "fence_token": 1}
     code, out, _ = serve(json.dumps(request), body)
-    expected = {"other_server": "relay_task_not_placed_here", "settled": "relay_task_not_placed_here",
-                "unknown_task": "relay_task_not_placed_here", "not_placed": "relay_task_not_placed_here",
-                "body_too_large": "relay_body_too_large"}.get(case, "relay_request_invalid")
-    assert (code, json.loads(out)) == (EXIT_ERROR, {"error": expected, "content_included": False})
-    assert published_count(plane) == 0
+    assert (code, json.loads(out)) == (EXIT_ERROR, {"error": _REFUSALS[case], "content_included": False})
+    assert published_count(plane) == 1  # only the fixture's own message
+    with AuthorityService(root=plane) as service:
+        assert service.get_delivery(foreign).state == "queued"
+
+
+def test_peer_push_hook_reads_the_placed_tasks_scope_from_main(plane, tasks, ssh, monkeypatch, tmp_path):
+    """Defect class: a placed worker's pre-push owned-path check reads the peer's own task store, which holds no
+    record of the task, so it refuses every push from the peer or misses the grants main recorded during the run."""
+    from lu_machinery.dispatcher import ownership
+
+    grant = {"grant_id": "g1", "task_id": TASK, "run_nonce": "n", "owned_paths": ["tests/x.py"]}
+    tasks(TASK, owned_path_grants=[grant], worktree_base_sha="a" * 40, worktree_start_sha="b" * 40,
+          worktree_base_ref="origin/main", worktree_remote_url="https://github.com/agentic-machinery/machinery.git",
+          worktree_path="/main/side/worktree")
+    monkeypatch.setenv(ownership.PLACED_WORKTREE_ENV, str(tmp_path / "peer-checkout"))
+    record = ownership._load_record(TASK)
+    assert record["worktree_path"] == str(tmp_path / "peer-checkout")
+    assert ownership.effective_scope(record) == ["docs/", "tests/x.py"]
+    assert (record["worktree_base_sha"], record["worktree_start_sha"]) == ("a" * 40, "b" * 40)
+    tasks(TASK, status="done")
+    with pytest.raises(ValueError, match="relay_scope_refused"):  # a settled task's scope is never served
+        ownership._load_record(TASK)
+
+
+def test_peer_review_tooling_attributes_the_placed_workers_commits(plane, tasks, ssh, monkeypatch, tmp_path):
+    """Defect class: the placed worker's own commits carry an X-Agent task id whose record lives only on main, so
+    resolve-reviewer and the verdict recorder on the peer fail closed with AUTHOR_UNRESOLVED for every placed PR."""
+    from lu_machinery.dispatcher import ownership
+    from lu_machinery.review import record_cf_verdict
+
+    repository = "agentic-machinery/machinery"
+    tasks(TASK, agent="claude", model="claude-opus-5-5", repository=repository)
+    peer_tasks = tmp_path / "peer-tasks"
+    peer_tasks.mkdir()
+    monkeypatch.setenv(ownership.TASK_ID_ENV, TASK)
+
+    def attribute():
+        return record_cf_verdict._attribute_trailer("c" * 40, f"claude/{TASK}", repository=repository,
+                                                    task_root=peer_tasks)
+
+    assert attribute().family == record_cf_verdict.UNKNOWN_AUTHOR_FAMILY  # not placed: the peer store is the store
+    monkeypatch.setenv(ownership.PLACED_WORKTREE_ENV, str(tmp_path / "peer-checkout"))
+    attributed = attribute()
+    assert (attributed.family, attributed.source) == ("anthropic", "task-record-relay")
+    assert attributed.task_store_id is None  # never a lookup key into the peer's own store

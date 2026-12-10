@@ -24,6 +24,9 @@ from collections.abc import Callable, Iterable, Sequence
 from pathlib import Path
 
 TASK_ID_ENV = "LEARN_UKRAINIAN_DISPATCH_TASK_ID"
+# A write worker placed on a peer: its checkout there. Its task record lives in main's store, read through the
+# Fleet Comms peer relay (``peer_relay.task_scope``).
+PLACED_WORKTREE_ENV = "LU_PLACED_WORKTREE"
 _ZERO = frozenset("0")
 _OBJECT_NAME = re.compile(r"[0-9a-f]{40}|[0-9a-f]{64}")
 
@@ -69,7 +72,16 @@ def verify_base_ancestry(run: Callable[..., str], base: str, start: str) -> None
 
 
 def _load_record(task_id: str) -> dict:
-    """Read ownership from the task store; write workers run as the dispatching seat."""
+    """Read ownership from the task store; write workers run as the dispatching seat.
+
+    A write worker placed on a peer reads its current scope (grants included) from main's store through the
+    relay, bound to its own checkout on the peer.
+    """
+    if placed := os.environ.get(PLACED_WORKTREE_ENV):
+        from lu_machinery.fleet_comms import peer_relay
+
+        scope = peer_relay.task_scope(os.environ.get(peer_relay.RELAY_ENV, ""), task_id)
+        return {**scope, "worktree_path": placed}
     from lu_machinery.dispatcher import store
 
     record = store.read(task_id)

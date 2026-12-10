@@ -45,8 +45,9 @@ A placed write worker runs on the peer as a write worker runs on main, in a chec
 start head on its task branch, with the product's agent extensions. Ukrainian content is never
 placed, because the peer has no Sources server yet. The worker runs `full-send` from the peer: it
 pushes its branch, opens its pull request, runs its review loop, enqueues and confirms the merge,
-with the peer's own GitHub login. Its pushes go through the same agent git shim and pre-push
-privacy scan as a push on main. Its Fleet Comms messages reach main's authority through the
+with the peer's own GitHub login. The launch refuses to start unless the agent git shim, which
+runs the pre-push privacy scan, is the first `git` on the worker's `PATH`. Its Fleet Comms
+messages and its owned-path hook reach main through the
 [peer relay](placement.md#fleet-comms-from-a-peer).
 
 Its commits also come back to main as a sealed bundle. Main checks every path any commit touches

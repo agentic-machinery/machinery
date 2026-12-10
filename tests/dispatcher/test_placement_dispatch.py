@@ -15,6 +15,7 @@ import pytest
 from lu_machinery import host_context
 from lu_machinery.dispatcher import cli, git, hands_serve, placement, store, worker, write_boundary
 from lu_machinery.dispatcher.types import Invocation
+from lu_machinery.fleet_comms import peer_relay
 from lu_machinery.orchestration import dispatch_admission
 from lu_machinery.review import review_lineage
 from tests.dispatcher.conftest import CURRENT_SOL, run_git
@@ -116,9 +117,14 @@ class Hands(placement.InProcessHands):
             monkeypatch.setenv("LU_RUNTIME_TMP_BASE_ROOT", str(out))
             monkeypatch.setenv(worker.ownership.TASK_ID_ENV, task)
             monkeypatch.setattr(worker.os, "umask", lambda _: 0o077)
+            shims = self.scratch / "runtime" / "agent_runtime" / "shims"  # the agent git shim a write run requires
+            shims.mkdir(parents=True, exist_ok=True)
+            (shims / "git").write_text("#!/bin/sh\n")
+            (shims / "git").chmod(0o755)
+            monkeypatch.setenv(peer_relay.RELAY_ENV, "main-fleet")
             monkeypatch.setattr(worker, "_build_invocation", lambda spec: Invocation(
                 [sys.executable, *([] if self.write is None else [str(spec.final_file)])],
-                spec.prompt_file.read_bytes(), {}, spec.final_file))
+                spec.prompt_file.read_bytes(), {"PATH": str(shims)}, spec.final_file))
             monkeypatch.setattr(worker.providers, "read_only_refusal", lambda *_: None)
             monkeypatch.setattr(worker.subprocess, "Popen", fake_boundary if self.write is None else self.write)
             monkeypatch.setattr(worker, "communicate", lambda *_a, **_kw: False)
@@ -565,11 +571,11 @@ def test_placed_write_run_lands_its_peer_commits_only_on_its_own_branch(world, t
         slug = "agentic-machinery/machinery"
         monkeypatch.setattr(git, "_repo_and_base", lambda record: (slug, "main"))
 
-        def github(*args, missing_commit=False):
+        def github(*args, missing_commit=False):  # the branch's own pull requests, every state
             (branch, tip), = published
-            assert args[-1] == f"repos/{slug}/commits/{tip}/pulls" and missing_commit
-            side = {"repo": {"full_name": slug}}
-            return json.dumps([[{"number": 7, "head": {"ref": "other", "sha": tip, **side}, "base": side},
+            assert args[-1].startswith(f"repos/{slug}/pulls?") and "state=all" in args[-1] and not missing_commit
+            side, fork = {"repo": {"full_name": slug}}, {"repo": {"full_name": "someone/machinery"}}
+            return json.dumps([[{"number": 7, "head": {"ref": branch, "sha": tip, **fork}, "base": side},
                                 {"number": 8, "head": {"ref": branch, "sha": tip, **side}, "base": side}]])
 
         monkeypatch.setattr(git, "_gh", github)
@@ -688,6 +694,33 @@ def test_placed_write_launch_runs_under_the_full_host_binding(tmp_path, monkeypa
     # The provider's own product lookups resolve the binding's product (the installed runtime has no implicit one).
     assert product_root() == product
     assert providers.load_product_sources_server("codex") is None  # this product declares no Sources server
+
+
+@pytest.mark.parametrize("case", ["ready", "plain_git", "no_relay"])
+def test_placed_write_launch_requires_the_push_scanner_and_the_relay(tmp_path, monkeypatch, case):
+    """Defect class: a placed write worker started where its pushes skip the pre-push privacy scan (no agent git
+    shim first on its PATH), or where its Fleet Comms messages and owned-path hook stay on the peer (no relay)."""
+    shims = tmp_path / "runtime" / "agent_runtime" / "shims"
+    plain = tmp_path / "bin"
+    for directory in (shims, plain):
+        directory.mkdir(parents=True)
+        (directory / "git").write_text("#!/bin/sh\n")
+        (directory / "git").chmod(0o755)
+    path = os.pathsep.join(map(str, (plain, shims) if case == "plain_git" else (shims, plain)))
+    if case == "no_relay":
+        monkeypatch.delenv(peer_relay.RELAY_ENV, raising=False)
+    else:
+        monkeypatch.setenv(peer_relay.RELAY_ENV, "main-fleet")
+    invocation = Invocation(["provider"], None, {"PATH": path}, None)
+    checkout = tmp_path / "checkout"
+    if case != "ready":
+        code = "placement_write_push_guard_missing" if case == "plain_git" else "placement_write_relay_missing"
+        with pytest.raises(placement.PlacementError, match=code):
+            worker._placed_write_invocation(invocation, checkout)
+        return
+    env = worker._placed_write_invocation(invocation, checkout).env
+    assert (env["PATH"], env[peer_relay.RELAY_ENV], env[worker.ownership.PLACED_WORKTREE_ENV]) == (
+        path, "main-fleet", str(checkout))
 
 
 def test_orchestrator_turn_is_never_placed_on_a_peer(world, monkeypatch):

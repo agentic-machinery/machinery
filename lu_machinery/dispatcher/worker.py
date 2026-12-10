@@ -9,6 +9,7 @@ import logging
 import math
 import os
 import re
+import shutil
 import signal
 import stat
 import subprocess
@@ -2774,6 +2775,8 @@ def run_placed_provider(*, task_id: str, run_nonce: str, launch_number: int, wor
                 record["read_only_scratch"] = str(create_dispatch_lease(spec.task_id, spec.worktree))
             invocation = _boundary_invocation(spec, invocation, path, placement_launch=launch_number,
                                               placement_networks=github_networks, placement_state=peer_state)
+        else:
+            invocation = _placed_write_invocation(invocation, worktree)
         stdout_path = run_dir / "stdout"
         with (tempfile.TemporaryFile(dir=ensure_scratch_root()) as stdin, stdout_path.open("xb") as out,
               (run_dir / "stderr").open("xb") as err):
@@ -2809,6 +2812,27 @@ def run_placed_provider(*, task_id: str, run_nonce: str, launch_number: int, wor
             _discard_read_only_scratch(record)
         if start is not None:
             _finish_placed_write(record, worktree, start, run_dir)
+
+
+def _placed_write_invocation(invocation: Invocation, worktree: Path) -> Invocation:
+    """A placed write worker's environment for publishing from the peer, or a refusal before its provider starts.
+
+    Its pushes must pass the pre-push privacy scan: the first ``git`` on its ``PATH`` is the agent git shim, which
+    pins that scan (``lu_machinery/agent_runtime/shims/git``). Its Fleet Comms commands and its owned-path hook
+    reach main through the relay named by the unit's ``LU_FLEET_COMMS_RELAY``; ``LU_PLACED_WORKTREE`` binds the
+    hook to this checkout.
+    """
+    from lu_machinery.fleet_comms import peer_relay
+
+    found = shutil.which("git", path=invocation.env.get("PATH", os.defpath))
+    shim = Path(found).resolve() if found else None
+    if shim is None or shim.parts[-3:] != ("agent_runtime", "shims", "git"):
+        raise placement.PlacementError("placement_write_push_guard_missing")
+    alias = os.environ.get(peer_relay.RELAY_ENV, "").strip()
+    if not alias:
+        raise placement.PlacementError("placement_write_relay_missing")
+    return replace(invocation, env={**invocation.env, peer_relay.RELAY_ENV: alias,
+                                    ownership.PLACED_WORKTREE_ENV: str(worktree)})
 
 
 def _placed_write_start(worktree: Path) -> str:

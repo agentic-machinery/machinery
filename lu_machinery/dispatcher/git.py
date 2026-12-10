@@ -1967,18 +1967,15 @@ class PlacedLandingRefused(ValueError):
 def _published_pull_request(record: dict, branch: str, tip: str) -> bool:
     """Whether a pull request of the task's repository has ``branch`` at ``tip`` as its head, in any state.
 
-    A placed write worker pushes and opens its pull request itself; once that pull request is merged its branch
-    may be deleted, so only this association shows that the worker published the tip. A lookup failure raises.
+    A placed write worker pushes and opens its pull request itself; once that pull request is merged or closed its
+    branch may be deleted, so only the branch's own pull requests (every state) show that the worker published the
+    tip. A lookup failure raises.
     """
     repo, _ = _repo_and_base(record)
     if repo is None:
         return False
-    listed = _gh("api", "--paginate", "--slurp", f"repos/{repo}/commits/{tip}/pulls", missing_commit=True)
-    pages = json_depth.loads(listed or "[]", max_depth=512)
-    if not isinstance(pages, list) or any(not isinstance(page, list) for page in pages):
-        raise ValueError("commit pull-request listing has unexpected shape")
-    return any(isinstance(pr, dict) and isinstance(pr.get("head"), dict) and pr["head"].get("sha") == tip
-               and pr["head"].get("ref") == branch and _same_repo_pr(pr, repo) for page in pages for pr in page)
+    return any(isinstance(pr.get("head"), dict) and pr["head"].get("sha") == tip and pr["head"].get("ref") == branch
+               and _same_repo_pr(pr, repo) for pr in _branch_pulls(repo, branch))
 
 
 def land_placed_commits(record: dict, tree: Path, bundle: Path,
