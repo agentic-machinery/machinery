@@ -162,7 +162,7 @@ from typing import Any
 
 if __package__ in (None, ""):  # run as a file: put the repository root on sys.path
     sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
-from lu_machinery import config
+from lu_machinery import config, config_layer
 from lu_machinery.common import json_depth, test_slots
 from lu_machinery.orchestration import admission_shadow, pool_headroom, product_policy, task_record_store, worktree_prep
 from lu_machinery.orchestration.dispatch_isolation import SLICE_UNIT, slice_usage_clause
@@ -243,7 +243,7 @@ ENV_DISK_ALERT_USED_PERCENT = "DISPATCH_DISK_ALERT_USED_PERCENT"
 ENV_RELEASE_HOLD_S = "DISPATCH_RELEASE_HOLD_S"
 # The hold's own launches name its nonce here; every other launch is held while the hold is active.
 ENV_RELEASE_HOLD_NONCE = "LU_RELEASE_HOLD_NONCE"
-_DEFAULT_WORKER_MEM_RESERVE_GIB = 2.5
+_DEFAULT_WORKER_MEM_RESERVE_GIB = config.DISPATCH_WORKER_MEM_RESERVE_GIB
 _RESERVE_MODES = frozenset({"read-only", "orchestrator", "workspace-write", "danger"})
 _DECAYABLE_RESERVE_MODES = frozenset({"read-only", "orchestrator"})
 # Write-capable classes decay only while the test-slot pool attributes their test bursts (admission-reserve-fix).
@@ -252,11 +252,11 @@ _RESERVE_KEY_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,31}:(?:read-only|orchestrat
 _DEFAULT_WORKER_MEM_RESERVE_MATRIX_GIB: tuple[tuple[str, float], ...] = tuple(
     sorted((key, float(value)) for key, value in config.DISPATCH_WORKER_MEM_RESERVE_MATRIX_GIB.items())
 )
-_DEFAULT_MAX_TEST_SLOT_QUEUE = 4
-_DEFAULT_DISK_REAP_USED_PERCENT = 85.0
-_DEFAULT_DISK_REFUSE_USED_PERCENT = 90.0
-_DEFAULT_DISK_ALERT_USED_PERCENT = 75.0
-_DEFAULT_RELEASE_HOLD_S = 900.0
+_DEFAULT_MAX_TEST_SLOT_QUEUE = config.DISPATCH_MAX_TEST_SLOT_QUEUE
+_DEFAULT_DISK_REAP_USED_PERCENT = config.DISPATCH_DISK_REAP_USED_PERCENT
+_DEFAULT_DISK_REFUSE_USED_PERCENT = config.DISPATCH_DISK_REFUSE_USED_PERCENT
+_DEFAULT_DISK_ALERT_USED_PERCENT = config.DISPATCH_DISK_ALERT_USED_PERCENT
+_DEFAULT_RELEASE_HOLD_S = config.DISPATCH_RELEASE_HOLD_S
 # The setting's ceiling: no value, typo included, holds the fleet for longer than an hour.
 _MAX_RELEASE_HOLD_S = 3600.0
 
@@ -276,11 +276,12 @@ CLASS_PEAKS_STATE_NAME = "dispatch-admission-class-peaks.state"
 _CLASS_PEAKS_DAY_S = 86400
 _CLASS_PEAKS_DIGEST_RE = re.compile(r"[0-9a-f]{16}")
 _POOL_HWM_BUCKET = "latest_bucket"
+_POOL_HWM_WINDOW_S = "window_s"
 _POOL_HWM_MAX_BYTES = 1024 * 1024
 _POOL_HWM_LOCK_TIMEOUT_S = 2.0
 _POOL_HWM_LOCK_POLL_S = 0.01
-DISK_ALERT_INTERVAL_S = 6 * 3600.0
-DISK_ALERT_RETRY_S = 15 * 60.0
+DISK_ALERT_INTERVAL_S = config.DISPATCH_DISK_ALERT_INTERVAL_S
+DISK_ALERT_RETRY_S = config.DISPATCH_DISK_ALERT_RETRY_S
 DISK_ALERT_CHANNEL = "epics"
 DISK_ALERT_SENDER = "dispatch-admission"
 DISK_ALERT_PUBLISH_TIMEOUT_S = 30.0
@@ -398,6 +399,20 @@ class Thresholds:
     test_slot_mem_gib: float = config.DISPATCH_TEST_SLOT_MEM_GIB
     write_admission_headroom_gib: float = config.DISPATCH_WRITE_ADMISSION_HEADROOM_GIB
     write_scaler: WriteScalerConfig | None = None
+    # Measured class reserves (#2311), warm-worker peak buckets, and disk-alert cadence:
+    # read once per decision alongside the limits above.
+    worker_mem_peak_window_s: int = config.DISPATCH_WORKER_MEM_PEAK_WINDOW_S
+    class_peak_percentile: float = config.DISPATCH_WORKER_MEM_RESERVE_PERCENTILE
+    class_peak_window_days: int = config.DISPATCH_WORKER_MEM_RESERVE_WINDOW_DAYS
+    class_peak_min_samples: int = config.DISPATCH_WORKER_MEM_RESERVE_MIN_SAMPLES
+    disk_alert_interval_s: float = DISK_ALERT_INTERVAL_S
+    disk_alert_retry_s: float = DISK_ALERT_RETRY_S
+    _max_live_orchestrators_ceiling: int = field(
+        default=config.DISPATCH_MAX_LIVE_ORCHESTRATORS, repr=False, compare=False
+    )
+    _max_children_per_turn_ceiling: int = field(
+        default=config.DISPATCH_MAX_CHILDREN_PER_TURN, repr=False, compare=False
+    )
 
     def __post_init__(self) -> None:
         unknown_cap = self.max_live_write_workers_per_meter_unknown
@@ -406,8 +421,8 @@ class Thresholds:
                 f"{ENV_MAX_LIVE_WRITE_WORKERS_PER_METER_UNKNOWN}={unknown_cap!r} must be a positive whole number"
             )
         for env_name, cap, ceiling in (
-            (ENV_MAX_LIVE_ORCHESTRATORS, self.max_live_orchestrators, config.DISPATCH_MAX_LIVE_ORCHESTRATORS),
-            (ENV_MAX_CHILDREN_PER_TURN, self.max_children_per_turn, config.DISPATCH_MAX_CHILDREN_PER_TURN),
+            (ENV_MAX_LIVE_ORCHESTRATORS, self.max_live_orchestrators, self._max_live_orchestrators_ceiling),
+            (ENV_MAX_CHILDREN_PER_TURN, self.max_children_per_turn, self._max_children_per_turn_ceiling),
         ):
             if isinstance(cap, bool) or not isinstance(cap, int) or cap < 0 or cap > ceiling:
                 raise ValueError(f"{env_name}={cap!r} must be a whole number between 0 and {ceiling}")
@@ -906,29 +921,62 @@ def required_review_receipts(author_families: Iterable[str]) -> frozenset[str]:
     return load_product_policy().required_review_receipts(author_families)
 
 
-def config_defaults() -> Thresholds:
+def config_defaults(environ: Mapping[str, str] | None = None) -> Thresholds:
+    """Return effective ``admission_limits.json`` thresholds (packaged defaults plus runtime override).
+
+    Loaded once per admission decision; every consumer in that decision takes its values from the
+    returned :class:`Thresholds`. Invalid or untrusted overrides raise :class:`ValueError` so
+    admission fails closed.
+    """
+    section: Mapping[str, Any] = config_layer.load_config_data("admission_limits.json", env=environ)["admission"]
+    disk = section["disk"]
+    decay = section["decay"]
+    class_peaks = section["class_peaks"]
+    disk_alert = section["disk_alert"]
+    raw_scaler = section["write_scaler"]
+    scaler = (
+        WriteScalerConfig(
+            floor=int(raw_scaler["floor"]),
+            ceiling=int(raw_scaler["ceiling"]),
+            cadence_s=int(raw_scaler["cadence_s"]),
+        )
+        if raw_scaler is not None
+        else None
+    )
+    max_orch = int(section["max_live_orchestrators"])
+    max_children = int(section["max_children_per_turn"])
     return Thresholds(
-        max_live_write_workers=int(config.DISPATCH_MAX_LIVE_WRITE_WORKERS),
-        min_mem_available_gib=float(config.DISPATCH_MIN_MEM_AVAILABLE_GIB),
-        max_load_per_cpu=float(config.DISPATCH_MAX_LOAD_PER_CPU),
-        worker_mem_reserve_gib=float(config.DISPATCH_WORKER_MEM_RESERVE_GIB),
-        max_test_slot_queue=int(config.DISPATCH_MAX_TEST_SLOT_QUEUE),
-        disk_reap_used_percent=float(config.DISPATCH_DISK_REAP_USED_PERCENT),
-        disk_refuse_used_percent=float(config.DISPATCH_DISK_REFUSE_USED_PERCENT),
-        disk_alert_used_percent=float(config.DISPATCH_DISK_ALERT_USED_PERCENT),
-        max_live_write_workers_per_meter=int(config.DISPATCH_MAX_LIVE_WRITE_WORKERS_PER_METER),
-        max_live_write_workers_per_meter_unknown=int(config.DISPATCH_MAX_LIVE_WRITE_WORKERS_PER_METER_UNKNOWN),
-        min_meter_launch_interval_s=float(config.DISPATCH_MIN_METER_LAUNCH_INTERVAL_S),
-        max_live_orchestrators=int(config.DISPATCH_MAX_LIVE_ORCHESTRATORS),
-        max_children_per_turn=int(config.DISPATCH_MAX_CHILDREN_PER_TURN),
+        max_live_write_workers=int(section["max_live_write_workers"]),
+        min_mem_available_gib=float(section["min_mem_available_gib"]),
+        max_load_per_cpu=float(section["max_load_per_cpu"]),
+        worker_mem_reserve_gib=float(section["worker_mem_reserve_gib"]),
+        max_test_slot_queue=int(section["max_test_slot_queue"]),
+        disk_reap_used_percent=float(disk["reap_pct"]),
+        disk_refuse_used_percent=float(disk["refuse_pct"]),
+        disk_alert_used_percent=float(disk["alert_pct"]),
+        max_live_write_workers_per_meter=int(section["max_live_write_workers_per_meter"]),
+        max_live_write_workers_per_meter_unknown=int(section["max_live_write_workers_per_meter_unknown"]),
+        min_meter_launch_interval_s=float(section["min_meter_launch_interval_s"]),
+        max_live_orchestrators=max_orch,
+        max_children_per_turn=max_children,
         worker_mem_reserve_matrix_gib=tuple(
-            sorted((key, float(value)) for key, value in config.DISPATCH_WORKER_MEM_RESERVE_MATRIX_GIB.items())
+            sorted((str(key), float(value)) for key, value in section["worker_mem_reserve_matrix_gib"].items())
         ),
-        worker_mem_warmup_s=float(config.DISPATCH_WORKER_MEM_WARMUP_S),
-        worker_mem_decay_margin=float(config.DISPATCH_WORKER_MEM_DECAY_MARGIN),
-        worker_mem_decay_floor_gib=float(config.DISPATCH_WORKER_MEM_DECAY_FLOOR_GIB),
-        test_slot_mem_gib=float(config.DISPATCH_TEST_SLOT_MEM_GIB),
-        write_admission_headroom_gib=float(config.DISPATCH_WRITE_ADMISSION_HEADROOM_GIB),
+        worker_mem_warmup_s=float(decay["warmup_s"]),
+        worker_mem_decay_margin=float(decay["margin"]),
+        worker_mem_decay_floor_gib=float(decay["floor_gib"]),
+        release_hold_s=float(section["release_hold_s"]),
+        test_slot_mem_gib=float(section["test_slot_mem_gib"]),
+        write_admission_headroom_gib=float(section["write_admission_headroom_gib"]),
+        write_scaler=scaler,
+        worker_mem_peak_window_s=int(decay["peak_window_s"]),
+        class_peak_percentile=float(class_peaks["percentile"]),
+        class_peak_window_days=int(class_peaks["window_days"]),
+        class_peak_min_samples=int(class_peaks["min_samples"]),
+        disk_alert_interval_s=float(disk_alert["interval_s"]),
+        disk_alert_retry_s=float(disk_alert["retry_s"]),
+        _max_live_orchestrators_ceiling=max_orch,
+        _max_children_per_turn_ceiling=max_children,
     )
 
 
@@ -1009,7 +1057,9 @@ def admission_env_file(environ: Mapping[str, str], *, live: bool) -> Path | None
         return Path(raw).expanduser() if raw else None
     if not live:
         return None
-    base = environ.get("XDG_CONFIG_HOME") or str(Path.home() / ".config")
+    base = environ.get("XDG_CONFIG_HOME") or (
+        str(Path(environ["HOME"]) / ".config") if environ.get("HOME") else str(Path.home() / ".config")
+    )
     return Path(base) / "learn-ukrainian" / ADMISSION_ENV_FILE_NAME
 
 
@@ -1024,10 +1074,15 @@ def read_admission_env_file(path: Path | None) -> dict[str, str]:
     return parse_admission_env(text, _THRESHOLD_ENV_NAMES)
 
 
-def _write_scaler_config(env: Mapping[str, str]) -> WriteScalerConfig | None:
+def _write_scaler_config(
+    env: Mapping[str, str],
+    default: WriteScalerConfig | None = None,
+) -> WriteScalerConfig | None:
     settings = (ENV_WRITE_SCALER_FLOOR, ENV_WRITE_SCALER_CEILING, ENV_WRITE_SCALER_CADENCE_S)
-    if env.get(ENV_MAX_LIVE_WRITE_WORKERS, "").strip() or not any(env.get(key, "").strip() for key in settings):
+    if env.get(ENV_MAX_LIVE_WRITE_WORKERS, "").strip():
         return None
+    if not any(env.get(key, "").strip() for key in settings):
+        return default
     try:
         floor, ceiling, cadence_s = (int(env[key]) for key in settings)
     except (KeyError, ValueError):
@@ -1060,19 +1115,26 @@ def parse_admission_env(text: str, names: Iterable[str]) -> dict[str, str]:
     return values
 
 
-def load_thresholds(environ: Mapping[str, str] | None = None) -> Thresholds:
+def load_thresholds(
+    environ: Mapping[str, str] | None = None,
+    *,
+    include_env_file: bool | None = None,
+) -> Thresholds:
     """Config defaults, overridden by the deployment env file, then by the environment.
 
+    By default the deployment env file is read only when ``environ`` is ``None`` (live
+    process environment); pass ``include_env_file=True`` when evaluating a projected child
+    environment that should resolve ``dispatch-admission.env`` the same way the child will.
     Invalid values raise ``ValueError``.
     """
-    live = environ is None
+    live = (environ is None) if include_env_file is None else include_env_file
     process_env = os.environ if environ is None else environ
     file_env = read_admission_env_file(admission_env_file(process_env, live=live))
     env = {
         **file_env,
         **{k: v for k, v in process_env.items() if k in _THRESHOLD_ENV_NAMES and v.strip()},
     }
-    defaults = config_defaults()
+    defaults = config_defaults(process_env)
     interval = _env_number(env, ENV_MIN_METER_LAUNCH_INTERVAL_S, defaults.min_meter_launch_interval_s, integer=False)
     if not math.isfinite(interval):
         raise ValueError(f"{ENV_MIN_METER_LAUNCH_INTERVAL_S} must be finite")
@@ -1139,7 +1201,15 @@ def load_thresholds(environ: Mapping[str, str] | None = None) -> Thresholds:
         write_admission_headroom_gib=_env_number(
             env, ENV_WRITE_ADMISSION_HEADROOM_GIB, defaults.write_admission_headroom_gib, integer=False
         ),
-        write_scaler=_write_scaler_config(env),
+        write_scaler=_write_scaler_config(env, default=defaults.write_scaler),
+        worker_mem_peak_window_s=defaults.worker_mem_peak_window_s,
+        class_peak_percentile=defaults.class_peak_percentile,
+        class_peak_window_days=defaults.class_peak_window_days,
+        class_peak_min_samples=defaults.class_peak_min_samples,
+        disk_alert_interval_s=defaults.disk_alert_interval_s,
+        disk_alert_retry_s=defaults.disk_alert_retry_s,
+        _max_live_orchestrators_ceiling=defaults._max_live_orchestrators_ceiling,
+        _max_children_per_turn_ceiling=defaults._max_children_per_turn_ceiling,
     )
     validate_disk_watermarks(limits)
     return limits
@@ -1436,6 +1506,7 @@ def _load_and_update_pool_hwm(
     *,
     now: datetime,
     write: bool,
+    peak_window_s: int,
 ) -> dict[str, int] | None:
     """Keep live workers' non-cache peaks from the current and previous time buckets.
 
@@ -1454,7 +1525,7 @@ def _load_and_update_pool_hwm(
             current_samples[key] = max(current_samples.get(key, 0), measured)
     if tasks_dir is None:
         return current_samples
-    bucket = math.floor(now.timestamp() / config.DISPATCH_WORKER_MEM_PEAK_WINDOW_S)
+    bucket = math.floor(now.timestamp() / peak_window_s)
     state_path = tasks_dir / POOL_HWM_STATE_NAME
     lock_fd = None
     if write:
@@ -1468,7 +1539,10 @@ def _load_and_update_pool_hwm(
             return None
     try:
         existing, err, _ = _read_hwm_state_file(state_path)
-        if existing and _POOL_HWM_BUCKET not in existing:
+        if existing and (
+            _POOL_HWM_BUCKET not in existing
+            or (_POOL_HWM_WINDOW_S in existing and existing[_POOL_HWM_WINDOW_S] <= 0)
+        ):
             existing, err = None, "malformed"
         elif existing == {}:
             # The legacy file's last write bounds the age of its newest sample.
@@ -1476,8 +1550,8 @@ def _load_and_update_pool_hwm(
             if legacy is None:
                 existing = None
             elif written_at is not None:
-                legacy_bucket = math.floor(written_at / config.DISPATCH_WORKER_MEM_PEAK_WINDOW_S)
-                existing = {_POOL_HWM_BUCKET: legacy_bucket}
+                legacy_bucket = math.floor(written_at / peak_window_s)
+                existing = {_POOL_HWM_BUCKET: legacy_bucket, _POOL_HWM_WINDOW_S: peak_window_s}
                 for key in live_keys.values():
                     if key in legacy:
                         existing[f"{legacy_bucket}/{key}"] = existing[f"steady/{key}"] = legacy[key]
@@ -1487,25 +1561,48 @@ def _load_and_update_pool_hwm(
             if not rebuild:
                 return None
             existing = {}
-        if existing.get(_POOL_HWM_BUCKET, bucket) > bucket:
+        stored_window_s = existing.get(_POOL_HWM_WINDOW_S, config.DISPATCH_WORKER_MEM_PEAK_WINDOW_S)
+        stored_bucket = existing.get(_POOL_HWM_BUCKET)
+        if stored_bucket is not None and stored_bucket * stored_window_s > now.timestamp():
             _logger.warning("dispatch admission: peak state is ahead of the clock; skipping warm decay")
             return None
-        updated = {_POOL_HWM_BUCKET: bucket}
+        window_changed = stored_bucket is not None and stored_window_s != peak_window_s
+        window_fresh = (
+            stored_bucket is not None
+            and (now.timestamp() - stored_bucket * stored_window_s) < 2 * stored_window_s
+        )
+        if window_changed:
+            _logger.info(
+                "dispatch admission: peak window changed (%s s -> %s s); resetting peak buckets",
+                stored_window_s,
+                peak_window_s,
+            )
+        updated = {_POOL_HWM_BUCKET: bucket, _POOL_HWM_WINDOW_S: peak_window_s}
         peaks: dict[str, int] = {}
         for key in set(live_keys.values()):
             previous_key = f"{bucket - 1}/{key}"
             current_key = f"{bucket}/{key}"
-            if previous_key in existing:
-                updated[previous_key] = existing[previous_key]
-            if current_key in existing or key in current_samples:
-                updated[current_key] = max(existing.get(current_key, 0), current_samples.get(key, 0))
-            if previous_key in updated or current_key in updated:
-                peaks[key] = max(updated.get(previous_key, 0), updated.get(current_key, 0))
-            # Test-slot holders cannot refresh their steady estimate. Retain the
-            # last estimate for missed samples without renewing an old window.
             steady_key = f"steady/{key}"
-            if key not in current_samples and steady_key in existing:
-                peaks[key] = max(peaks.get(key, 0), existing[steady_key])
+            if window_changed:
+                # Re-key buckets on a runtime window change while preserving fresh steady peaks
+                # (and test-slot steady estimates) so decay neither stalls nor under-books.
+                if key in current_samples:
+                    carried = existing.get(steady_key, 0) if window_fresh else 0
+                    updated[current_key] = max(carried, current_samples[key])
+                    peaks[key] = updated[current_key]
+                elif steady_key in existing:
+                    peaks[key] = existing[steady_key]
+            else:
+                if previous_key in existing:
+                    updated[previous_key] = existing[previous_key]
+                if current_key in existing or key in current_samples:
+                    updated[current_key] = max(existing.get(current_key, 0), current_samples.get(key, 0))
+                if previous_key in updated or current_key in updated:
+                    peaks[key] = max(updated.get(previous_key, 0), updated.get(current_key, 0))
+                # Test-slot holders cannot refresh their steady estimate. Retain the
+                # last estimate for missed samples without renewing an old window.
+                if key not in current_samples and steady_key in existing:
+                    peaks[key] = max(peaks.get(key, 0), existing[steady_key])
             if key in peaks:
                 updated[steady_key] = peaks[key]
         if write and not _write_admission_state_atomic(state_path, updated):
@@ -1531,17 +1628,19 @@ def _parse_class_peak_key(key: str) -> tuple[int, str, str] | None:
     return int(parts[0]), parts[1], parts[2]
 
 
-def _class_peak_days(now: datetime) -> tuple[int, int]:
+def _class_peak_days(now: datetime, *, window_days: int) -> tuple[int, int]:
     """The ``(oldest, newest)`` sample days an entry may carry at ``now``.
 
     The newest is one day ahead: an evaluation that read its clock just before midnight may reach the state after
     another has written the next day's entries, and must neither discard nor refuse them.
     """
     day = _class_peak_day(now)
-    return day - config.DISPATCH_WORKER_MEM_RESERVE_WINDOW_DAYS + 1, day + 1
+    return day - window_days + 1, day + 1
 
 
-def _record_class_peaks(tasks_dir: Path, samples: Mapping[str, tuple[str, int]], *, now: datetime) -> None:
+def _record_class_peaks(
+    tasks_dir: Path, samples: Mapping[str, tuple[str, int]], *, now: datetime, window_days: int,
+) -> None:
     """Keep each worker run's highest sampled non-cache memory per reserve class for the measured window (#2311).
 
     One entry per run, ``<day first sampled>/<reserve class>/<run digest>``, raised to every later sample (test
@@ -1562,7 +1661,7 @@ def _record_class_peaks(tasks_dir: Path, samples: Mapping[str, tuple[str, int]],
         if existing is None and err != "malformed":
             _logger.warning("dispatch admission: class peak state %s; class peaks not recorded", err)
             return
-        oldest, newest = _class_peak_days(now)
+        oldest, newest = _class_peak_days(now, window_days=window_days)
         kept = sorted(
             (parsed, key, value) for key, value in (existing or {}).items()
             if (parsed := _parse_class_peak_key(key)) is not None and oldest <= parsed[0] <= newest
@@ -1590,9 +1689,10 @@ def measured_class_reserves(
 ) -> tuple[Thresholds, dict[str, str]]:
     """``limits`` with each class reserve derived from its measured worker peaks, and the basis per class (#2311).
 
-    A class with at least ``DISPATCH_WORKER_MEM_RESERVE_MIN_SAMPLES`` recorded runs in the window books
+    A class with at least ``limits.class_peak_min_samples`` recorded runs in the last
+    ``limits.class_peak_window_days`` days books
     ``max(ceil(pNN * worker_mem_decay_margin), worker_mem_decay_floor_gib)`` of their peaks (nearest-rank
-    percentile ``DISPATCH_WORKER_MEM_RESERVE_PERCENTILE``), never more than its configured matrix reserve: a
+    percentile ``limits.class_peak_percentile``), never more than its configured matrix reserve: a
     measured reserve only lowers a booking. Every other class, and every class when the state is absent,
     unreadable, malformed or more than a day ahead of the clock, keeps its configured matrix reserve (fail closed).
     Resolve it once per admission decision and pass the result to every reserve consumer of that decision.
@@ -1604,7 +1704,10 @@ def measured_class_reserves(
     if existing is None:
         _logger.warning("dispatch admission: class peak state %s; using configured class reserves", err)
         return limits, {}
-    oldest, newest = _class_peak_days(now)
+    percentile = limits.class_peak_percentile
+    window = limits.class_peak_window_days
+    min_samples = limits.class_peak_min_samples
+    oldest, newest = _class_peak_days(now, window_days=window)
     peaks: dict[str, list[int]] = {}
     for key, value in existing.items():
         parsed = _parse_class_peak_key(key)
@@ -1618,10 +1721,8 @@ def measured_class_reserves(
             peaks.setdefault(parsed[1], []).append(value)
     derived = dict(matrix)
     basis: dict[str, str] = {}
-    percentile = config.DISPATCH_WORKER_MEM_RESERVE_PERCENTILE
-    window = config.DISPATCH_WORKER_MEM_RESERVE_WINDOW_DAYS
     for reserve_class, values in peaks.items():
-        if len(values) < config.DISPATCH_WORKER_MEM_RESERVE_MIN_SAMPLES:
+        if len(values) < min_samples:
             continue
         ordered = sorted(values)
         peak = ordered[max(math.ceil(percentile / 100 * len(ordered)), 1) - 1]
@@ -1821,12 +1922,13 @@ def summarize_pool_pending(
     }
     hwm_by_key = _load_and_update_pool_hwm(
         tasks_dir, decayable_workers, decayable_measured, now=clock, write=record_hwm,
+        peak_window_s=limits.worker_mem_peak_window_s,
     )
     if record_hwm and tasks_dir is not None:
         _record_class_peaks(tasks_dir, {
             key: (classes[idx], sample) for idx, sample in measured_by_index.items()
             if classes[idx] != "default" and (key := _worker_hwm_key(worker_list[idx])) is not None
-        }, now=clock)
+        }, now=clock, window_days=limits.class_peak_window_days)
     entries = tuple(
         account_live_worker(
             state,
@@ -2086,11 +2188,11 @@ def maybe_alert_disk(
     now: float | None = None,
     publish: Callable[[str, str], None] | None = None,
 ) -> str:
-    """Post one epics alert per :data:`DISK_ALERT_INTERVAL_S`; return what happened.
+    """Post one epics alert per ``limits.disk_alert_interval_s``; return what happened.
 
     The state file is locked without waiting: a concurrent admission that holds
     it is already alerting. A failed post is logged and retried after
-    :data:`DISK_ALERT_RETRY_S`. A malformed ``posted_at`` or ``failed_at``
+    ``limits.disk_alert_retry_s``. A malformed ``posted_at`` or ``failed_at``
     counts as a failed post. A time dated in the future (the clock stepped
     back) counts as now and is stored so, so the window cannot reopen early.
     Nothing here raises.
@@ -2099,6 +2201,8 @@ def maybe_alert_disk(
     send = publish or post_disk_alert
     used = check.probe.used_percent
     free = check.probe.free_gib
+    alert_interval_s = limits.disk_alert_interval_s
+    alert_retry_s = limits.disk_alert_retry_s
     try:
         tasks_dir.mkdir(parents=True, exist_ok=True)
         descriptor = os.open(tasks_dir / DISK_ALERT_STATE_NAME, os.O_CREAT | os.O_RDWR, 0o600)
@@ -2117,17 +2221,17 @@ def maybe_alert_disk(
         except ValueError as exc:
             _logger.warning("dispatch admission: disk alert state malformed: %s", exc)
             _write_alert_state(descriptor, {"failed_at": clock, "last_error": f"alert state malformed: {exc}"})
-            return f"epics alert failed: alert state malformed ({exc}); retry after {DISK_ALERT_RETRY_S / 60:g} min"
+            return f"epics alert failed: alert state malformed ({exc}); retry after {alert_retry_s / 60:g} min"
         if posted is not None and posted > clock:
             state, posted = {**state, "posted_at": clock}, clock
             _write_alert_state(descriptor, state)
-        if posted is not None and clock - posted < DISK_ALERT_INTERVAL_S:
+        if posted is not None and clock - posted < alert_interval_s:
             return f"epics alert already posted at {_iso_utc(posted)}"
         if failed is not None and failed > clock:
             state, failed = {**state, "failed_at": clock}, clock
             _write_alert_state(descriptor, state)
-        if failed is not None and clock - failed < DISK_ALERT_RETRY_S:
-            return f"epics alert failed at {_iso_utc(failed)}; retry after {DISK_ALERT_RETRY_S / 60:g} min"
+        if failed is not None and clock - failed < alert_retry_s:
+            return f"epics alert failed at {_iso_utc(failed)}; retry after {alert_retry_s / 60:g} min"
         verdict = "new write dispatches are REFUSED" if refused else "new write dispatches are still admitted"
         lines = [
             f"[dispatch-admission] disk {used:.1f}% used, {free:.1f} GiB free on the .worktrees filesystem "
@@ -2137,7 +2241,7 @@ def maybe_alert_disk(
         lines.append(
             "Act: remove settled dispatch worktrees with "
             f"`python -m {_PACKAGE}.worktree_claims remove` and clear other disk use. "
-            f"Next alert no sooner than {DISK_ALERT_INTERVAL_S / 3600:g} h from now."
+            f"Next alert no sooner than {alert_interval_s / 3600:g} h from now."
         )
         try:
             send("\n".join(lines) + "\n", f"dispatch-admission-disk:{_iso_utc(clock)}")
