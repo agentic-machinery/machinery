@@ -246,20 +246,22 @@ PR body (`Size justification: <reason>`) stating why the change is one outcome.
 Review tiers and rounds are in the
 [`review-loop` policy](../skills/review-loop/references/policy.md).
 
-**Issue link (owner decision 2026-11-30, machinery #1742).** Every PR body links the
-issue it serves: a tracking keyword (`Closes`, `Fixes`, `Resolves` or `Refs`, any of
+**Issue link (machinery #1742 and #2424).** To link the issue a PR serves, use a
+tracking keyword (`Closes`, `Fixes`, `Resolves` or `Refs`, any of
 their GitHub forms, optional colon) followed by `#N`, `owner/repo#N` or
 `https://github.com/owner/repo/issues/N`, in prose. A reference inside code (fenced,
 indented or inline), an HTML comment or other raw HTML does not count, nor does a bare
-`#N` or URL without a keyword. The only exception is the `no-issue` label, applied when
-the change has no issue; any other label, tier or title does not exempt a PR. Dependabot
+`#N` or URL without a keyword. The publisher and fleet CI accept an unlinked Low-tier PR
+if its body has a top-level `## Card` section with text. Put the outcome and acceptance
+criteria in that section. The publisher requires an open linked issue at higher tiers.
+The fleet CI issue-link check accepts the `no-issue` label for changes without an issue. Dependabot
 PRs are exempt when GitHub reports the verified `dependabot[bot]` account as their author
 (login, account id and `Bot` type), so no per-repository label configuration is needed.
 `lu_machinery.ci.pr_issue_link` enforces the rule in the PR CI Gate of each fleet
-repository that wires it in. It reads the PR's current body and labels when it runs, so
-after adding the link or the label, re-run the failed CI Gate job; that re-run
-re-evaluates PR metadata, not tests. The publisher's `pr-create` issue-link guard reads
-bodies with the same parser.
+repository that wires it in. It reads the PR's current body and labels and uses the
+triggering commits to classify a card. After adding a link, card, or label, re-run
+the failed CI Gate job to re-evaluate the PR metadata. The publisher uses the same
+Markdown parser.
 
 **Revert first (trial until 2026-11-05).** When a merged change breaks main
 (red CI on main), bypasses a gate, or breaks a deployed service, the owning
@@ -667,6 +669,9 @@ require `mutate`, an exact action, `--authorize`, and an actor. `Fixes #N`, a
 completed worker, or a merged PR never proves issue closeout by itself. The
 canonical contract is
 `agents_extensions/shared/contracts/task-lifecycle-closeout.md`.
+After merge, if the membership audit is unavailable, closeout can use the
+original issue's registered stream epic from its task identity. A readable audit
+that shows a conflict still blocks closeout.
 
 **Goal-Driven Execution (step 4)**: Transform imperative tasks into verifiable goals. For multi-step work, state a plan with explicit verification at each step:
 ```

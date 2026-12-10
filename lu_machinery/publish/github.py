@@ -29,6 +29,7 @@ import yaml
 
 from lu_machinery import cto_safe_mode
 from lu_machinery.ci.pr_issue_link import ISSUE_LINK_RE as _ISSUE_LINK_RE
+from lu_machinery.ci.pr_issue_link import classify_compare_files, has_inline_card
 from lu_machinery.ci.pr_issue_link import markdown_prose as _markdown_prose
 from lu_machinery.common import github_client, json_depth
 from lu_machinery.common.repo_root import PRODUCT_ROOT_ENV, product_root
@@ -1664,7 +1665,6 @@ _REPLACEMENT_REASON_RE = re.compile(
     r"(?m)^[ \t]*(?:[-*][ \t]+)?(?:\*\*)?(?ai:replacement[ \t]+reason)[ \t]*:(?:\*\*)?[ \t]*(?P<reason>[^\r\n]*)$"
 )
 _MAX_PR_CLOSING_ISSUES = 20
-_PR_COMPARE_FILES_LIMIT = 300
 _DUPLICATE_CLOSED_WINDOW_DAYS = 14
 _MIN_REPLACEMENT_REASON_CHARS = 20
 _MAX_CLOSED_PR_PAGES = 50
@@ -1934,8 +1934,6 @@ def _pr_create_tier(
     *, injected: bool = False,
 ) -> str:
     """Classify the review tier of ``base...head`` via GitHub REST compare; fail closed on any error."""
-    from lu_machinery.review.tiers import classify_pr_files
-
     encoded_base = _validate_compare_ref(base, "base", action_tail="nothing was created")
     encoded_head = _validate_compare_ref(head, "head", action_tail="nothing was created")
     endpoint = f"repos/{gh_repo}/compare/{encoded_base}...{encoded_head}?per_page=100"
@@ -1975,12 +1973,9 @@ def _pr_create_tier(
         raise gate.PublishBlocked(
             f"PR_TIER_UNVERIFIABLE: compare payload for {base}...{head} in {gh_repo} has no file list; nothing was created."
         )
-    if len(files) >= _PR_COMPARE_FILES_LIMIT:
-        # GitHub REST compare caps files at 300; unseen files cannot be proved Trivial.
-        return "high"
     entry = _fleet_catalog_entry(dest, environment)
     repo_ref = entry[0].repo.key if entry is not None else _github_slug_or_none(dest)
-    return classify_pr_files(files, repository=repo_ref)
+    return classify_compare_files(files, repository=repo_ref)
 
 
 def _pr_edit_tier(
@@ -2148,12 +2143,15 @@ def _require_pr_issue_link(
     pr_number: int | None = None,
     action_tail: str = "nothing was created",
 ) -> None:
-    """Require a non-Trivial PR body to link an existing open issue (or one closed by this merged PR)."""
+    """Require a tracked issue or, for an unlinked Low PR, a card in the body."""
     links = _pr_issue_links(body, gh_repo)
     if not links:
+        if tier == "low" and has_inline_card(body):
+            return
+        card_help = " or include a nonempty '## Card' section" if tier == "low" else ""
         raise gate.PublishBlocked(
-            f"PR_ISSUE_LINK_REQUIRED: review tier '{tier}' (non-Trivial) requires an open linked issue; "
-            f"add 'Closes #N', 'Fixes #N', or 'Refs #N' (or 'owner/repo#N') in the PR body; {action_tail}."
+            f"PR_ISSUE_LINK_REQUIRED: review tier '{tier}'; add an open issue with 'Closes #N', 'Fixes #N', "
+            f"or 'Refs #N' (or 'owner/repo#N') in the PR body{card_help}; {action_tail}."
         )
     if len(links) > _MAX_PR_CLOSING_ISSUES:
         raise gate.PublishBlocked(

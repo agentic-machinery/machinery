@@ -355,6 +355,9 @@ def membership_needs_audit(
     )
 
 
+_AUDIT_UNAVAILABLE = "fresh issue-stream membership audit evidence is missing, stale, or malformed"
+
+
 def _fresh_membership_audit(
     membership_report: Mapping[str, Any] | None, max_age_s: int
 ) -> tuple[Mapping[str, Any] | None, str | None]:
@@ -368,8 +371,12 @@ def _fresh_membership_audit(
         return None, f"fresh issue-stream membership audit traversal is incomplete (unread nodes: {nodes_desc})"
     validated_report = issue_stream_audit.validate_membership_report(membership_report, max_age_s)
     if validated_report is None:
-        return None, "fresh issue-stream membership audit evidence is missing, stale, or malformed"
+        return None, _AUDIT_UNAVAILABLE
     return validated_report, None
+
+
+def _dispatch_membership(stream_epic: int) -> dict[str, Any]:
+    return {"valid": True, "method": "dispatch", "epic": stream_epic, "generated_at": None, "digest": None, "reason": None}
 
 
 def _resolve_native_chain(
@@ -380,6 +387,7 @@ def _resolve_native_chain(
     native_parent_epic: int,
     membership_report: Mapping[str, Any] | None,
     max_age_s: int,
+    allow_dispatch_fallback: bool,
 ) -> dict[str, Any]:
     """Accept a native descendant reached through unregistered epics (#9783).
 
@@ -393,6 +401,8 @@ def _resolve_native_chain(
     prefix = f"native parent #{native_parent_epic} is not a registered stream epic and "
     validated_report, failure = _fresh_membership_audit(membership_report, max_age_s)
     if validated_report is None:
+        if allow_dispatch_fallback and failure == _AUDIT_UNAVAILABLE:
+            return _dispatch_membership(stream_epic)
         return {
             "valid": False,
             "method": None,
@@ -478,6 +488,7 @@ def resolve_live_ancestry(
     epic_repository: str | None = None,
     membership_report: Mapping[str, Any] | None = None,
     max_age_s: int = 3600,
+    allow_dispatch_fallback: bool = False,
 ) -> dict[str, Any]:
     """Read at most eight qualified parents to the first registered root (#9794).
 
@@ -486,6 +497,8 @@ def resolve_live_ancestry(
     read explicitly returned ``parent: null``. Only that target null permits
     body evidence from the same invocation's live audit, repository and registry.
     Callers carry the in-memory report; this function never audits or reads a cache.
+    For a merged task's original issue, a confirmed null parent and an unavailable
+    audit can use the registered epic in the existing task identity.
     """
     if not repository_identity_valid(repository):
         return _membership_refusal("live ancestry repository identity is malformed")
@@ -504,12 +517,14 @@ def resolve_live_ancestry(
         except (LifecycleError, OSError, ValueError, RuntimeError, subprocess.TimeoutExpired):
             return _membership_refusal(f"live ancestry parent of #{current} could not be read")
         if parent is None:
-            if current != issue_number or membership_report is None:
+            if current != issue_number or (membership_report is None and not allow_dispatch_fallback):
                 return _membership_refusal(f"live ancestry parent of #{current} is missing")
             if local_repo != epic_repo:
                 return _membership_refusal("live body membership audit cannot prove cross-repository ancestry")
             report, failure = _fresh_membership_audit(membership_report, max_age_s)
             if report is None:
+                if allow_dispatch_fallback and failure == _AUDIT_UNAVAILABLE:
+                    return _dispatch_membership(stream_epic)
                 return _membership_refusal(str(failure))
             failure = repository_evidence_refusal(
                 repository, report.get("repository"), source="live body membership audit"
@@ -574,6 +589,7 @@ def resolve_membership(
     membership_report: Mapping[str, Any] | None,
     epic_repository: str | None = None,
     max_age_s: int = 3600,
+    allow_dispatch_fallback: bool = False,
 ) -> dict[str, Any]:
     """Canonical native-or-unique-body membership proof (issue #6028).
 
@@ -610,10 +626,11 @@ def resolve_membership(
     identity's stream epic absent from the registry, a native parent that
     disagrees, and (for the native-chain and body paths) audit evidence that
     is missing, stale, malformed, incomplete, orphaned, wrong-epic,
-    multi-homed, or otherwise ambiguous.
+    multi-homed, or otherwise ambiguous. Closeout of a merged task may opt in
+    to the epic in its existing task identity if the audit is unavailable.
 
     The return value always carries the four AC-PROVENANCE fields — method
-    (``"native"`` / ``"native_chain"`` / ``"body"`` / ``None``), epic, the
+    (``"native"`` / ``"native_chain"`` / ``"body"`` / ``"dispatch"`` / ``None``), epic, the
     audit's ``generated_at``, and a deterministic digest of the
     effective-membership index that was consulted — so every caller can
     persist identical provenance regardless of which path accepted (or
@@ -665,11 +682,14 @@ def resolve_membership(
             native_parent_epic=native_parent_epic,
             membership_report=membership_report,
             max_age_s=max_age_s,
+            allow_dispatch_fallback=allow_dispatch_fallback,
         )
     if local_repo != epic_repo:
         return _membership_refusal("membership audit cannot prove cross-repository ancestry")
     validated_report, failure = _fresh_membership_audit(membership_report, max_age_s)
     if validated_report is None:
+        if allow_dispatch_fallback and failure == _AUDIT_UNAVAILABLE:
+            return _dispatch_membership(stream_epic)
         return {
             "valid": False,
             "method": None,
@@ -2252,6 +2272,7 @@ def evaluate(payload: Mapping[str, Any], observation: Mapping[str, Any]) -> dict
             epic_repository=epic_repository,
             registered_epics=registered_epics,
             membership_report=github.get("membership_audit"),
+            allow_dispatch_fallback=str(pr.get("state") or "").upper() == "MERGED",
         )
     if not membership["valid"]:
         hard.append(
