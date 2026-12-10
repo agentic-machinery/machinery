@@ -889,3 +889,15 @@ def test_opencode_usage_sums_every_step():
 
 
 OC_TEXT_EVENT = {"type": "text", "part": {"text": "ready"}}
+
+
+def test_gemini_dry_run_resolves_endpoint_and_model_and_never_prints_the_key(gemini_bound, dispatch, capsys):
+    """Defect class (#2470 AC-01): a dry run that leaks the key or its file location, or names another route."""
+    assert cli.main(["dispatch", *GEMINI_FLAGS, "--provider", "gemini-a", "--task-id", "gem-dry", "--mode",
+                     "read-only", "--prompt", "Reply with exactly: ready", "--dry-run"]) == 0
+    out = capsys.readouterr()
+    text = out.out + out.err
+    assert "gemini-a" in text and "gemini-4-neon-high" in text and "opencode" in text
+    for secret in (*gemini_bound.keys.values(), *(entry["key_file"] for entry in gemini_bound.accounts.values())):
+        assert secret not in text
+    assert store.read("gem-dry", missing_ok=True) is None  # a dry run creates no task record
