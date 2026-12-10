@@ -3194,27 +3194,38 @@ class _Charging:
     crash_recovery: ProviderCrashRecovery | None = None
 
 
-def is_pr_review_dispatch(record: Mapping[str, Any]) -> bool:
-    """Whether a review task record is a PR review dispatch, which charges or reserves a PR review round.
+def review_dispatch_typed(record: Mapping[str, Any]) -> bool:
+    """Whether a task record's own review flags type it as a review dispatch, never its text or research metadata.
 
-    The role is the dispatch's own review typing, never its text: a version 2 record (the dispatcher's)
-    stores each review flag it was given (``pr``, ``require_review_verdict``, ``review_profile``,
-    ``review_author_model``, ``review_risk``, ``review_attempt``, ``review_mode``, ``language_lane``,
-    ``review_subject_seats``, ``review_subject_families``), the flags ``dispatcher.cli`` types a review by
-    (#2404). A bare ``--branch`` is not one of them. A version 2 run typed as a review by research metadata
-    alone (``research_role`` reviewer, as a lesson check dispatched against a PR head) is not a PR review round
-    (#2400). A record of any other version cannot prove it lacks a role, so it stays a round (fail closed).
-    :func:`record` publishes no verdict for a run that is not one, so such a run never becomes a review of
-    record and the lineage gate may skip it while nothing of its own is published (#2404).
+    The flags are each one the dispatcher stores for a review (``pr``, ``require_review_verdict``,
+    ``review_profile``, ``review_author_model``, ``review_risk``, ``review_attempt``, ``review_mode``,
+    ``language_lane``, ``review_subject_seats``, ``review_subject_families``), the flags ``dispatcher.cli``
+    types a review by, and the legacy ``type`` review. A bare ``--branch`` is not one of them. The
+    recorder (:func:`is_pr_review_dispatch`) and the lineage ledger's selector
+    (``review_lineage._is_review_task``) share this one test, so a run the recorder can publish is always
+    a run the lineage gate reads (#2404).
     """
     from lu_machinery.dispatcher.admission import review_typed
 
-    if record.get("schema_version") != 2:
-        return True
     return review_typed(dict(record)) or record.get("type") == "review" or any(
         record.get(name) not in (None, False, "", [])
         for name in ("review_mode", "language_lane", "review_subject_seats", "review_subject_families")
     )
+
+
+def is_pr_review_dispatch(record: Mapping[str, Any]) -> bool:
+    """Whether a review task record is a PR review dispatch, which charges or reserves a PR review round.
+
+    The role is the dispatch's own review typing (:func:`review_dispatch_typed`), never its text: a version 2
+    record (the dispatcher's) stores each review flag it was given (#2404). A version 2 run typed as a review
+    by research metadata alone (``research_role`` reviewer, as a lesson check dispatched against a PR head)
+    is not a PR review round (#2400). A record of any other version cannot prove it lacks a role, so it stays
+    a round (fail closed). :func:`record` publishes no verdict for a run that is not one, so such a run never
+    becomes a review of record and the lineage gate may skip it while nothing of its own is published (#2404).
+    """
+    if record.get("schema_version") != 2:
+        return True
+    return review_dispatch_typed(record)
 
 
 def _budget_review_records(task_root: Path, repository: str) -> list[tuple[Path, dict[str, Any]]]:

@@ -336,24 +336,36 @@ def test_a_later_same_seat_approve_supersedes_an_unpublished_rejection_and_keeps
     [
         pytest.param({}, True, id="unpublished-lesson-check-blocks-the-lineage-gate"),
         pytest.param({"pr": 978}, False, id="role-exclusion-swallows-an-unpublished-v2-pr-review-dispatch"),
+        pytest.param(
+            {"research_role": None, "research_task_family": None, "review_subject_seats": ["anthropic"]}, False,
+            id="ledger-selector-drops-an-unpublished-subject-only-v2-branch-review",
+        ),
     ],
 )
-def test_only_an_unpublished_run_of_another_role_leaves_the_lineage(typing, admitted):
+def test_only_an_unpublished_run_of_another_role_leaves_the_lineage(typing, admitted, tmp_path):
     """Defect classes (#2404): an unpublished lesson check (version 2, ``research_role`` reviewer, no PR-review
     typing) on the PR branch blocks the lineage gate; the role exclusion swallows an unpublished version 2 PR
-    review dispatch."""
+    review dispatch; the ledger's review selector drops an unpublished version 2 branch review typed only by
+    a subject selector, which the recorder can publish."""
+    from tests.review.record_support import write_task
+
+    tasks = tmp_path / "tasks"
     check, _ = review("lesson-check", EARLY, ORPHAN_REJECTION, minute=1, family="anthropic", publish=False)
-    del check.record["review_profile"]
-    check.record.update(
-        schema_version=2, research_role="reviewer", research_task_family="ukrainian-review",
-        review_branch="codex/topic", mode="read-only", **typing,
+    fields = {key: value for key, value in check.record.items() if key not in {"task_id", "review_profile"}}
+    fields.update(
+        schema_version=2, repository="org/repo", research_role="reviewer", research_task_family="ukrainian-review",
+        review_branch="codex/topic", mode="read-only",
     )
+    fields.update(typing)
+    write_task(tasks, task_id=check.task_id, reply=ORPHAN_REJECTION, **fields)
+    runs = lineage_runs(tasks, repository="org/repo", number=978, branch="codex/topic")
+    assert [run.task_id for run in runs] == ["lesson-check"]
     approval = review("sol-r2", APPROVED, "VERDICT: APPROVE", minute=2)
     if admitted:
-        assert lineage((check, None), approval) == (["openai"], [])
+        assert lineage(*((run, None) for run in runs), approval) == (["openai"], [])
     else:
         with pytest.raises(LineageRefused, match="review task lesson-check finished but its verdict is unpublished"):
-            lineage((check, None), approval)
+            lineage(*((run, None) for run in runs), approval)
 
 
 def test_an_untyped_branch_review_the_lineage_skips_can_never_be_published(tmp_path, monkeypatch):
