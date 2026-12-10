@@ -81,6 +81,20 @@ Use account a up before its reset and close account b:
   `plan_window_resets_at` is the window a readable plan entry is bound to (null without
   one); beside `weekly_resets_at` it shows a stale binding. The Subscriptions page's pool
   verdict names both for a `plan_stale` or `plan_invalid` entry.
+- `credit_pools.<pool>`: each prepaid credit pool in `lu_machinery/config/pool_pace.yaml`
+  with its `route` (the API-key dispatch label that spends it: `kk` for Claude a, `szb` for
+  Claude b, `api` for Codex a; null for Codex b), `usage_usd` (the cycle's spend of that
+  route's settled dispatches, priced from their token usage), `spend_lower_bound` (true
+  when a run could not be priced, reported no usage, used Haiku, whose long-prompt price
+  run totals cannot show, or may have consulted the Opus advisor, whose usage the task
+  record does not keep), `balance`, `target_at` (the renewal) and `pace_reason`. The
+  route is reported only: an unpinned dispatch never picks an API-key label, so paid runs
+  stay pinned. `credit_expiring_unspent` means the measured burn is below the burn that
+  spends the balance by the renewal, so credit will be lost at that pace
+  (`monitor_credit_pool_pace_deficit_pct_per_hour` above 0). `unmeasured` lists what is
+  missing (`balance`, `target`, or `burn` for an hour after a Monitor start or a renewal,
+  and for as long as the spend is a lower bound, which holds for the Claude pools while
+  advised runs are in the cycle).
 - `preferred_claude_account`: the account an unpinned Claude dispatch takes now
   (`dispatcher.pool_pace.choose` on the served pools), or null.
 - `preferred_claude_account_reason`: why. `largest_deficit` names the account furthest
