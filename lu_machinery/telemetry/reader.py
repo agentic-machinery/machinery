@@ -459,10 +459,13 @@ def _public_counters(scope_dir: Path) -> dict[str, Any] | None:
         if not stat.S_ISREG(info.st_mode):
             return None
         counters = emit.parse_counters(os.pread(fd, emit.MAX_COUNTERS_BYTES + 1, 0))
-        if counters is not None and (any(counters["dropped"].values()) or counters["emit_errors"]):
-            # Only a counted loss rewrites a non-zero counters file (``emit._bump``), so its modification time is
-            # the time of the latest loss: a window that starts later lost nothing.
-            counters["last_loss_at"] = datetime.fromtimestamp(info.st_mtime, UTC).isoformat()
+        if counters is not None:
+            # The file is written once with zeros after the scope's first successful write and rewritten only by a
+            # counted loss (``emit._bump``). So the modification time of a zero file is when counting began (a drop
+            # the reserve refused before then was never counted), and of a non-zero file the latest loss.
+            at = datetime.fromtimestamp(info.st_mtime, UTC).isoformat()
+            lost = any(counters["dropped"].values()) or counters["emit_errors"]
+            counters["last_loss_at" if lost else "counted_since"] = at
         return counters
     finally:
         os.close(fd)

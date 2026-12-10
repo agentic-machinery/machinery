@@ -7,6 +7,7 @@ unrecorded lead time, an unbound CI attempt, an unrecorded queue timeline or a m
 from __future__ import annotations
 
 import json
+import os
 from collections import Counter
 from collections.abc import Mapping, Sequence
 from datetime import UTC, datetime, timedelta
@@ -109,6 +110,9 @@ def batch_state(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     private = emit_mod.events_root(root) / emit_mod.PRIVATE
     emit_mod._ensure_dir(private)
     emit_mod._write_counters(private / emit_mod.COUNTERS_FILE, emit_mod._zero_counters())
+    counting_began = (LAST_WEEK - timedelta(days=30)).timestamp()  # both scopes counted losses before the report
+    for scope in emit_mod.SCOPES:
+        os.utime(emit_mod.events_root(root) / scope / emit_mod.COUNTERS_FILE, (counting_began, counting_began))
     return root
 
 

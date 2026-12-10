@@ -194,10 +194,12 @@ class _Read:
                 # Counts are lifetime totals; ``last_loss_at`` dates the latest, so a window that starts after it
                 # lost nothing even while the totals stay non-zero.
                 lost = {reason: count for reason, count in counters["dropped"].items() if count}
-                last = counters.get("last_loss_at")
+                last, since = counters.get("last_loss_at"), counters.get("counted_since")
                 dropped[scope] = {"dropped": lost, "emit_errors": counters["emit_errors"], "last_loss_at": last}
                 before_window = window is not None and last is not None and _parse_ts(last) < window[0]
-                complete = complete and (before_window or (not lost and not counters["emit_errors"]))
+                # A window that starts before counting began may hold a drop the reserve refused to count.
+                uncounted = window is not None and since is not None and _parse_ts(since) > window[0]
+                complete = complete and (before_window or (not lost and not counters["emit_errors"] and not uncounted))
         return {
             "schema": QUERY_SCHEMA,
             "query": query,

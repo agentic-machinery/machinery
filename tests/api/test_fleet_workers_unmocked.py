@@ -239,6 +239,38 @@ def test_placed_runs_join_every_host_kind_and_inventory_problems_reach_every_pro
         "on-override"]
 
 
+def test_placed_runs_need_no_local_claim_or_peer_report_and_reserved_names_stay_unpublished(
+    tmp_path: Path, monkeypatch,
+) -> None:
+    """Defect class: a Monitor that claims no local host drops the runs it placed, a mapped placement server with no
+    current report of its own loses its live placed runs from the count, or a reserved name (``local``,
+    ``unattributed``) is published as a host or silently drops its runs."""
+    ctx = fixture_context(tmp_path)
+    tasks = ctx.roots.batch_state_dir / "tasks"
+    tasks.mkdir(parents=True)
+    started = datetime.now(UTC).isoformat()
+    for task_id, server in (("on-peer", "host-worker"), ("on-local", "local"), ("on-unattributed", "unattributed")):
+        (tasks / f"{task_id}.json").write_text(json.dumps({
+            "task_id": task_id, "schema_version": 2, "agent": "codex", "status": "running", "pid": os.getpid(),
+            "started_at": started, "run_nonce": f"{task_id}-nonce", "placement": {"server": server},
+        }), encoding="utf-8")
+    settings = tmp_path / "placement.json"
+    _placement_settings(settings, ("host-worker", "local", "unattributed"))
+    monkeypatch.setenv(placement.SETTINGS_ENV, str(settings))
+    monkeypatch.setenv("MONITOR_OCCUPANCY_HOST_IDS", "fixture-b=host-worker")  # remote only: no local claim
+    monkeypatch.delenv("LU_MONITOR_HOST_ID", raising=False)
+    monkeypatch.setattr(workers_collect, "_self_host_ids", set)
+
+    payload = workers_payload(tasks_dir=tasks, session_db=ctx.roots.session_streams_db_path,
+                              markers_root=tmp_path / "m", report_store=ctx.stores.report_store)
+    peer = _host_by_id(payload, "host-worker")
+    assert ([row["id"] for row in peer["workers"]], peer["workers_status"]) == (["on-peer"], "reported")
+    assert payload["counts"]["live"] >= 1
+    assert {"local", "unattributed"}.isdisjoint(host["host_id"] for host in payload["hosts"])
+    assert sorted(row["id"] for row in payload["unmapped_workers"]) == ["on-local", "on-unattributed"]
+    assert "placement_server_not_opaque" in payload["attention"]
+
+
 def _seed_local_driver_lease(db_path: Path) -> None:
     db_path.parent.mkdir(parents=True, exist_ok=True)
     conn = sqlite3.connect(db_path)

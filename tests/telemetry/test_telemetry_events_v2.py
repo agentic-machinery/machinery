@@ -366,9 +366,16 @@ def test_uncountable_first_reserve_drop_never_reads_as_a_complete_log(
     assert emit_mod.append_event(batch_state, event, limits=_limits()) == "reserve"
     assert not (emit_mod.events_root(batch_state) / "public" / emit_mod.COUNTERS_FILE).exists()
 
-    denominators = query.errors(query.open_read(batch_state, query.PUBLIC_CALLER, repos=REPOS), hours=1)[
-        "denominators"]
-    assert (denominators["log_loss"], denominators["log_complete"]) == ({"public": None}, False)
+    def denominators() -> dict:
+        return query.errors(query.open_read(batch_state, query.PUBLIC_CALLER, repos=REPOS), hours=1)["denominators"]
+
+    assert (denominators()["log_loss"], denominators()["log_complete"]) == ({"public": None}, False)
+    # Space recovers and a later event creates the counters: the window holding the uncounted drop stays incomplete.
+    monkeypatch.setattr(emit_mod, "disk_space", lambda _p: emit_mod.DiskSpace(available=50 * 1024 * MIB,
+                                                                               total=100 * 1024 * MIB))
+    later = emit_mod.settlement_event(_record("task-b", "b" * 32), repos=REPOS)
+    assert emit_mod.append_event(batch_state, later, limits=_limits()) == "written"
+    assert (denominators()["log_loss"]["public"]["dropped"], denominators()["log_complete"]) == ({}, False)
 
 
 def test_private_append_near_reserve_never_turns_public_append_into_drop(

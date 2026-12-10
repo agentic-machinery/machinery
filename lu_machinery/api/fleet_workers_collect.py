@@ -771,6 +771,11 @@ def reconcile_worker_counts(payload: dict[str, Any]) -> None:
     )
 
 
+def _publishable_placement_id(name: str) -> bool:
+    """A placement server name the view may publish as a host: an opaque ID that no view reserves."""
+    return opaque_host_id(name) and name not in {"local", UNKNOWN_HOST_ID, UNATTRIBUTED_HOST_ID, placement.MAIN}
+
+
 def _placement_servers() -> tuple[str, ...] | None:
     """The configured placement server names, or None when their settings cannot be read (never an empty guess)."""
     try:
@@ -808,23 +813,22 @@ def _build_workers_payload(
         task_scan_failed = True
 
     dispatch_tally = SkipTally()
-    delegates = []
-    if local_hosts:
-        # This host's dispatch store also supervises the runs it placed on placement servers.
-        delegates = collect_delegate_workers(
-            tasks_dir or delegate_router._tasks_dir(), now=clock, tally=dispatch_tally, on_error=mark_task_scan_failed,
-        )
+    # The dispatch store holds this host's runs and the runs it placed on placement servers; placed runs are listed
+    # under their server even when this Monitor claims no local host.
+    delegates = collect_delegate_workers(
+        tasks_dir or delegate_router._tasks_dir(), now=clock, tally=dispatch_tally, on_error=mark_task_scan_failed,
+    )
     placed = [worker for worker in delegates if worker.host_id is not None]
-    delegates = [worker for worker in delegates if worker.host_id is None]
-    # Placement servers: the configured ones (by their opaque names) and any a live placed run recorded, so a run
-    # placed through a dispatch-time settings override is still listed under its server.
+    delegates = [worker for worker in delegates if worker.host_id is None] if local_hosts else []
+    # Placement servers: the configured ones and any a live placed run recorded (a run placed through a
+    # dispatch-time settings override), by publishable ID only; never a non-opaque or reserved name.
     configured = _placement_servers()
     if configured is None:
         attention.append(PLACEMENT_SETTINGS_UNREADABLE)
-    elif not all(opaque_host_id(name) for name in configured):
-        attention.append(PLACEMENT_SERVER_NOT_OPAQUE)  # its runs read as unknown: never publish a non-opaque name
-    placement_hosts = {name for name in configured or () if opaque_host_id(name)}
-    placement_hosts |= {worker.host_id for worker in placed if worker.host_id not in (None, UNKNOWN_HOST_ID)}
+    recorded = {worker.host_id for worker in placed if worker.host_id is not None}
+    if not all(_publishable_placement_id(name) for name in (*(configured or ()), *recorded)):
+        attention.append(PLACEMENT_SERVER_NOT_OPAQUE)  # its runs stay in unmapped_workers
+    placement_hosts = {name for name in (*(configured or ()), *recorded) if _publishable_placement_id(name)}
     known_hosts = list(dict.fromkeys((*DEFAULT_HOST_IDS, *sorted(reverse.keys() | local_hosts),
                                       *sorted(placement_hosts), *observer_hosts)))
     selected = known_hosts if host_id is None else [host_id] if host_id in known_hosts else []
@@ -902,13 +906,17 @@ def _build_workers_payload(
                     filtered_driver_readable[opaque] = read_session_streams(
                         host_id=opaque, mapping=mapping, selected=single_host, db_path=session_db, now=clock,
                     ).readable
-        elif opaque in placement_hosts and opaque not in reverse:
-            # A placement server with no report of its own: this host's dispatch store is its only source.
-            workers_status = "unreported" if task_scan_failed else "reported"
-            if task_scan_failed:
-                reason = "dispatch store unreadable"
-            else:
-                age_s = 0.0
+        elif opaque in placement_hosts:
+            # A placement server keeps any live report of its own; without one, this host's dispatch store (which
+            # supervises its placed runs) is its source.
+            age_s, workers_status, reported = _reported_workers(
+                opaque, now_mono=stamp, tally=tally, report_store=report_store,
+            )
+            host_workers.extend(reported)
+            if workers_status != "reported":
+                workers_status = "unreported" if task_scan_failed else "reported"
+                age_s = None if task_scan_failed else 0.0
+                reason = "dispatch store unreadable" if task_scan_failed else None
         elif opaque in observer_hosts and opaque not in reverse:
             workers_status = "reported"
             if host_presence:
