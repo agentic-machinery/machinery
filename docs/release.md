@@ -89,6 +89,10 @@ GitHub release is not a pre-release. A withdrawn pre-release, or a tag with no
 release, shipped nothing, so the PRs it held are listed again under the next
 version. `<full>` is the previous tag unless that tag was withdrawn.
 
+CI Gate runs `check-changelog`, which fails on a non-empty `Unreleased`, on
+pull requests, merge groups and manual runs, but not on a push to `main`, so
+lines already there do not turn that head's push run red.
+
 Before cutting the release, reconcile every carried ID in the PR ledger for
 each PR merged after `v<full>` through the candidate commit against an owned
 `known-issue` ticket that names the PR and ID. Use the recorder's
