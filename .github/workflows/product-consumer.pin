@@ -15,7 +15,7 @@
 # Pinned 2026-12-09: product main 7fbedfc8 (product PR #13852 makes the reviewer-resolver
 # consumer test follow the Grok formal-review switch). Product merge-group CI Gate passed in
 # run 48428796319.
-commit 4c863297b6922c8d12b1f756fdaf1494e2565a5a
+commit bd73d81103f243e237dc448bab168516afba9dbf
 # Key consumer tests: product tests that run the installed lu-machinery at
 # runtime across the seams collection only imports.
 test tests/api/test_installed_monitor_drill_routes.py
