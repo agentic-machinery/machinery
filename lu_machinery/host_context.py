@@ -185,6 +185,10 @@ def _optional_host_id(row: Mapping[str, Any]) -> str | None:
 
 
 def _read(source: Path, *, override: bool) -> Any:
+    return _decode(_read_bytes(source, override=override))
+
+
+def _read_bytes(source: Path, *, override: bool) -> bytes:
     try:
         with os.fdopen(os.open(source, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb") as stream:
             info = os.fstat(stream.fileno())
@@ -203,6 +207,10 @@ def _read(source: Path, *, override: bool) -> Any:
         raise HostContextError("unreadable_context", "host context file cannot be opened") from None
     if len(content) > _MAX_BYTES:
         raise HostContextError("invalid_schema", "host context file exceeds 64 KiB")
+    return content
+
+
+def _decode(content: bytes) -> Any:
     try:
         return json_depth.loads(content.decode("utf-8"), max_depth=8, object_pairs_hook=_unique_object)
     except HostContextError:
@@ -579,6 +587,26 @@ def project_sandbox_state(
     ) as binding:
         json.dump(projected, binding)
     return SandboxStateContext(context.state_root, Path(binding.name), context.host_id)
+
+
+def default_binding_bytes() -> bytes | None:
+    """The default full binding's bytes, read under its root-ownership checks; None when the host has none.
+
+    For a launcher whose unprivileged user namespace shows root's files as the overflow user
+    (``agy_sandbox._host_projections``): it binds these bytes read-only at :data:`DEFAULT_PATH` and names
+    that path in :data:`CONTEXT_ENV`, whose readers accept a file of their own user. Only a full binding
+    qualifies, so the projection accepts nothing the default path would refuse.
+    """
+    try:
+        content = _read_bytes(DEFAULT_PATH, override=False)
+    except HostContextError as exc:
+        if exc.code == "missing_context":
+            return None
+        raise
+    raw = _decode(content)
+    if not isinstance(raw, dict) or raw.get("schema") != SCHEMA:
+        raise HostContextError("invalid_schema", f"schema must be {SCHEMA}")
+    return content
 
 
 def invocation_checkout(directory: Path) -> tuple[Path, Path] | None:

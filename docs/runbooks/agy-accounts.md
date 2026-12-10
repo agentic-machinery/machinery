@@ -45,8 +45,17 @@ applied.
     directory, b's real paths absent) and writes `agy_account_projection: verified` to the
     task's stderr before it becomes AGY. Any failure exits 125 with
     `agy_account_write_refused: <reason>` before AGY starts.
-  - `~/.gemini/config` (the MCP configuration, no login) stays the user's. The binding
-    location is not passed to AGY.
+  - Unprivileged bubblewrap maps only the user's own ID, so inside the namespace root's files
+    belong to the overflow user and the readers that trust root refuse them (#2440). The
+    launcher therefore reads the host binding and the fleet repository selector outside, under
+    those readers' own root-ownership checks, and binds a read-only copy of each from
+    bubblewrap's private data: the binding at its default path, named by `LU_HOST_CONTEXT`,
+    and the selector in its own directory, which must hold nothing else. Inside, the unchanged
+    readers accept the user's own read-only file, so the worker can push, publish, dispatch and
+    message. A binding that fails those checks, or a selector that fails them, refuses the run.
+    A binding the caller already names in `LU_HOST_CONTEXT` is used unchanged.
+  - `~/.gemini/config` (the MCP configuration, no login) stays the user's. The account
+    binding's location (`agy_accounts.json`) is not passed to AGY.
   - Not contained: a write worker still runs as the user (NO-WORKER-SANDBOX-1115), so
     same-user copies elsewhere stay readable to it as to every write worker. Examples are
     the read-only AGY sandboxes' private token copies under the scratch root and other

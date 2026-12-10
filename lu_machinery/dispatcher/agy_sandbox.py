@@ -246,7 +246,9 @@ def launcher(spec, agy_argv: list[str]) -> list[str]:
 # ``agy_accounts.open_agy_account_state`` checked, and whose view of the account's home is an empty read-only
 # tmpfs. Its PID namespace and procfs are private, so no outside process's ``/proc/<pid>/root`` shows the
 # unprojected tree. AGY replaces its token by a new file on refresh, so the whole state directory is bound
-# (a file bind would refuse that rename) and a refresh lands in the account's own login.
+# (a file bind would refuse that rename) and a refresh lands in the account's own login. The namespace shows
+# root's files as the overflow user, so the host binding and fleet selector the worker publishes through are
+# projected as checked read-only copies (:func:`_host_projections`).
 _ACCOUNT_BOOTSTRAP = (
     "import sys; sys.path.insert(0, sys.argv[1]); "
     f"from {_PACKAGE}.dispatcher.agy_sandbox import account_main; raise SystemExit(account_main(sys.argv[2:]))"
@@ -305,10 +307,68 @@ def account_unavailable() -> str | None:
     return None if "--bind-fd" in usage.stdout + usage.stderr else "bubblewrap 0.8 or later is required (--bind-fd)"
 
 
-def _account_argv(label: str, command: list[str], env: Mapping[str, str]) -> tuple[list[str], int]:
-    """The bwrap argv that projects ``label``'s AGY state over ``$HOME``'s, and the state descriptor it binds.
+def _data_descriptor(data: bytes) -> int:
+    """An anonymous file holding ``data`` from its start, for one bwrap ``--ro-bind-data``."""
+    descriptor = os.memfd_create("agy-account-projection", os.MFD_CLOEXEC)
+    try:
+        view = memoryview(data)
+        while view:
+            view = view[os.write(descriptor, view):]
+        os.lseek(descriptor, 0, os.SEEK_SET)
+    except BaseException:
+        os.close(descriptor)
+        raise
+    return descriptor
 
-    Refuses (``AgyAccountRefused``/``Refused``) before anything starts. The caller owns the descriptor.
+
+def _host_projections(env: Mapping[str, str]) -> tuple[list[str], list[int]]:
+    """bwrap arguments showing the root-owned host binding and fleet selector as the user's own read-only copies.
+
+    Unprivileged bwrap maps only the user's own ID, so inside the namespace root's files belong to the overflow
+    user and every reader that trusts root refuses them: the worker could not push, publish, dispatch or message.
+    Each file is read here, outside, under its readers' own root-ownership checks, and bound read-only from
+    bwrap's private copy, which no path inside reaches. The readers keep every check: they accept a read-only file
+    of their own user, the binding through ``LU_HOST_CONTEXT`` and the selector on a read-only mount. The binding
+    keeps its default path; the selector's directory is replaced, so it must hold nothing else. A binding the
+    caller already names in ``LU_HOST_CONTEXT`` is its own and passes unchanged. Raises ``Refused``.
+    """
+    from lu_machinery.common.git_credentials import SELECTOR_ENV, SelectorError, trusted_selector_bytes
+
+    argv: list[str] = []
+    descriptors: list[int] = []
+    try:
+        if host_context.CONTEXT_ENV not in env:
+            try:
+                binding = host_context.default_binding_bytes()
+            except host_context.HostContextError as exc:
+                raise Refused(f"host_binding_unprojectable: {exc.code}") from None
+            if binding is not None:
+                descriptors.append(_data_descriptor(binding))
+                target = str(host_context.DEFAULT_PATH)
+                argv += ["--perms", "0444", "--ro-bind-data", str(descriptors[-1]), target,
+                         "--setenv", host_context.CONTEXT_ENV, target]
+        if env.get(SELECTOR_ENV):
+            try:
+                selector, data = trusted_selector_bytes(env)
+                if os.listdir(selector.parent) != [selector.name]:
+                    raise Refused("fleet_selector_unprojectable: its directory holds other entries")
+            except (SelectorError, OSError):
+                raise Refused("fleet_selector_unprojectable") from None
+            descriptors.append(_data_descriptor(data))
+            argv += ["--perms", "0555", "--tmpfs", str(selector.parent),
+                     "--perms", "0444", "--ro-bind-data", str(descriptors[-1]), str(selector),
+                     "--remount-ro", str(selector.parent)]
+    except BaseException:
+        for descriptor in descriptors:
+            os.close(descriptor)
+        raise
+    return argv, descriptors
+
+
+def _account_argv(label: str, command: list[str], env: Mapping[str, str]) -> tuple[list[str], list[int]]:
+    """The bwrap argv that projects ``label``'s AGY state over ``$HOME``'s, and the descriptors it binds.
+
+    Refuses (``AgyAccountRefused``/``Refused``) before anything starts. The caller owns the descriptors.
     """
     from lu_machinery.agent_runtime.agy_accounts import (
         AMBIENT_AUTH_ENV,
@@ -334,14 +394,17 @@ def _account_argv(label: str, command: list[str], env: Mapping[str, str]) -> tup
         raise AgyAccountRefused("agy_account_home_overlaps_state")
     bwrap = _resolve_fixed_system_executable("bwrap", reject_roots=())
     state = open_agy_account_state(label, env)
+    descriptors = [state]
     try:
         info = os.fstat(state)
         # Where the account's state really is: absent inside, like its home as bound and as resolved.
         real_state = os.readlink(f"/proc/self/fd/{state}")
         hidden = list(dict.fromkeys([str(account_home / LOGIN_PARTS[0]), str(real_home / LOGIN_PARTS[0]), real_state]))
         interpreter = os.path.realpath(sys.executable)
+        projections, data = _host_projections(env)
+        descriptors += data
         argv = [
-            str(bwrap), "--dev-bind", "/", "/",
+            str(bwrap), "--dev-bind", "/", "/", *projections,
             "--bind-fd", str(state), str(target),
             "--tmpfs", str(account_home), "--remount-ro", str(account_home),
             "--unshare-pid", "--proc", "/proc", "--die-with-parent",
@@ -349,9 +412,10 @@ def _account_argv(label: str, command: list[str], env: Mapping[str, str]) -> tup
             str(target), str(info.st_dev), str(info.st_ino), *hidden, "--", *command,
         ]
     except BaseException:
-        os.close(state)
+        for descriptor in descriptors:
+            os.close(descriptor)
         raise
-    return argv, state
+    return argv, descriptors
 
 
 def account_main(argv: list[str]) -> int:
@@ -371,7 +435,7 @@ def account_main(argv: list[str]) -> int:
     from lu_machinery.agent_runtime.agy_accounts import ACCOUNTS_FILE_ENV, AgyAccountRefused
 
     try:
-        bwrap_argv, state = _account_argv(args.agy_account, command, os.environ)
+        bwrap_argv, descriptors = _account_argv(args.agy_account, command, os.environ)
     except AgyAccountRefused as exc:
         print(f"agy_account_write_refused: {exc.code}", file=sys.stderr)
         return REFUSED
@@ -383,14 +447,16 @@ def account_main(argv: list[str]) -> int:
     env = {name: value for name, value in os.environ.items()
            if name not in (ACCOUNTS_FILE_ENV, "AGY_APP_DATA_DIR", "ANTIGRAVITY_APP_DATA_DIR")}
     try:
-        os.set_inheritable(state, True)
+        for descriptor in descriptors:
+            os.set_inheritable(descriptor, True)
         # bwrap_argv[0] is the fixed system bwrap (_resolve_fixed_system_executable); the rest is built above from
-        # checked paths, the descriptor and the dispatcher's own AGY argv. env is the launcher's minimal child_env.
+        # checked paths, the descriptors and the dispatcher's own AGY argv. env is the launcher's minimal child_env.
         # nosemgrep: python.lang.security.audit.dangerous-os-exec-audit, python.lang.security.audit.dangerous-os-exec-tainted-env-args
         os.execve(bwrap_argv[0], bwrap_argv, env)
     except OSError as exc:
         print(f"agy_account_write_refused: {type(exc).__name__}", file=sys.stderr)
-    os.close(state)
+    for descriptor in descriptors:
+        os.close(descriptor)
     return REFUSED
 
 
