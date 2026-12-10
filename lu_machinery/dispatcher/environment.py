@@ -140,9 +140,10 @@ def orchestrator_identity(stream: str, *, agent: str, model: str | None = None) 
 # LU_FLEET_REPO_SELECTOR_FILE names the host-owned, read-only dual-slug selector; passing its path grants nothing.
 # LU_NODE_TOOLCHAIN_DIRS configures host Node toolchain roots (e.g. /opt/lu-node/{major}/bin), never a credential.
 # LU_DRIVER_STATE_CLI configures the host lu-driver-state CLI executable path for handoff-note checks, never a credential.
+# LU_CONFIG_DIR configures the operator-owned read-only runtime config override directory, never a credential.
 _CONTEXT = (
     "PATH", "HOME", "LANG", "TERM", "TMPDIR", "LU_SENSE_PROOF_DIR", SELECTOR_ENV,
-    site_deps.NODE_TOOLCHAIN_DIRS_ENV, store.DRIVER_STATE_CLI_ENV,
+    site_deps.NODE_TOOLCHAIN_DIRS_ENV, store.DRIVER_STATE_CLI_ENV, "LU_CONFIG_DIR",
 )
 _AUTH = {
     "codex": ("OPENAI_API_KEY", "CODEX_API_KEY", "CODEX_HOME"),

@@ -119,7 +119,7 @@ _HOST_CONTEXT = frozenset({
     "LEARN_UKRAINIAN_PYTHON", "LU_PRODUCT_ROOT", "LU_SCRATCH_ROOT", "LU_RUNTIME_TMP_BASE_ROOT", "LU_TASKS_DIR",
     "FLEET_COMMS_ROOT", "XDG_RUNTIME_DIR", "DBUS_SESSION_BUS_ADDRESS", "XDG_CONFIG_HOME", "XDG_STATE_HOME",
     "XDG_CACHE_HOME", "XDG_DATA_HOME", "GH_CONFIG_DIR", "DELEGATE_MONITOR_API", "LU_DISPATCH_ISOLATION",
-    "LU_OPSEC_NEEDLES_FILE", PLACEMENT_HOST_CONTEXT_ENV, "LU_AGY_ACCOUNTS_FILE",
+    "LU_OPSEC_NEEDLES_FILE", PLACEMENT_HOST_CONTEXT_ENV, "LU_AGY_ACCOUNTS_FILE", "LU_CONFIG_DIR",
 }) | _TEST_SLOT_SETTINGS
 # Host settings whose empty value is itself the setting: an empty AGY binding override means the fleet has no
 # bound AGY account (agy_accounts.ACCOUNTS_FILE_ENV), so it is passed and applied as empty, never dropped.
@@ -1828,6 +1828,18 @@ class _Boundary:
                                                  boundary / Path(SNAPSHOT_INSIDE).name, self.args.snapshot_bytes,
                                                  self.manifest, None if self.manifest is None else self.left_out)
 
+        from lu_machinery.config_layer import ConfigLayerError, protected_override_dir
+
+        try:
+            config_override_dir = protected_override_dir()
+        except (ConfigLayerError, host_context.HostContextError):
+            raise Refused("config_override_dir_invalid") from None
+
+        config_override_check = (
+            (_resolved(config_override_dir) or config_override_dir)
+            if config_override_dir is not None
+            else None
+        )
         outputs = []
         for raw in self.args.output or []:
             path = Path(raw)
@@ -1835,6 +1847,8 @@ class _Boundary:
             if (not path.is_absolute() or path.is_symlink() or _overlaps(resolved, common)
                     or _overlaps(resolved, self.worktree)):
                 raise Refused("a declared output is not a plain path outside Git metadata and the worktree")
+            if config_override_check is not None and _overlaps(resolved, config_override_check):
+                raise Refused("config_override_dir_writable_refused")
             if not path.exists():
                 _write_private(path, b"", 0o600)
                 self.created_outputs.append(path)
@@ -1958,6 +1972,15 @@ class _Boundary:
         # never their siblings or the rest of the task store.
         shared = _resolved(shared_root())
         projected_reads = [shared] if shared is not None and shared.is_dir() and _under(shared, _MASKED_ROOTS) else []
+        config_ro_probe: Path | None = None
+        if config_override_dir is not None and config_override_dir.is_dir():
+            resolved_cfg = _resolved(config_override_dir)
+            if resolved_cfg is not None:
+                if _hidden(resolved_cfg, base_masks, base_restores) or _under(resolved_cfg, (*_MASKED_ROOTS, *data, home)):
+                    if resolved_cfg not in projected_reads:
+                        projected_reads.append(resolved_cfg)
+                else:
+                    config_ro_probe = resolved_cfg
         restores = [*base_restores, *own, *([] if snapshot_only else [self.worktree]), *outputs, *credentials, tmp,
                     boundary, *projected_reads]
         if self.args.runtime is not None:
@@ -2003,6 +2026,12 @@ class _Boundary:
             probes.extend({"op": "write_open", "path": str(path), "expect_any": ["EROFS"]} for path in credentials)
         for path in projected_reads:
             probes.append({"op": "create", "path": str(path / f".write-boundary-canary-{nonce}"), "expect_any": ["EROFS"]})
+        if config_ro_probe is not None:
+            probes.append({
+                "op": "create",
+                "path": str(config_ro_probe / f".write-boundary-canary-{nonce}"),
+                "expect_any": ["EROFS", "EACCES"],
+            })
         if not snapshot_only:
             probes.append({"op": "stat", "path": str(self.worktree / ".venv/bin/python"), "expect_any": ["OK"]})
         if state_context is not None:

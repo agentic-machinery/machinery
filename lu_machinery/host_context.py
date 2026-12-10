@@ -98,6 +98,7 @@ class HostContext:
     monitor_url: str
     host: str | None = None
     host_id: str | None = None
+    config_dir: Path | None = None
 
 
 @dataclass(frozen=True)
@@ -105,6 +106,7 @@ class SandboxStateContext:
     state_root: Path
     path: Path
     host_id: str | None = None
+    config_dir: Path | None = None
 
 
 def _text(value: Any, field: str) -> str:
@@ -228,7 +230,7 @@ def _binding_source(env: Mapping[str, str]) -> tuple[Path, bool]:
 def _sandbox_state_row(raw: Any, *, override: bool) -> dict[str, Any]:
     if not override:
         raise HostContextError("invalid_role", "a sandbox context requires an explicit state role binding")
-    return _object(raw, "sandbox state context", "schema state_root", optional="host_id")
+    return _object(raw, "sandbox state context", "schema state_root", optional="host_id config_dir")
 
 
 def load_host_id() -> str | None:
@@ -252,7 +254,7 @@ def _parse(raw: Any) -> HostContext:
     data = _object(
         raw, "context",
         "schema state_root runtime repos products default_product private_tools cto selector_file monitor_url",
-        optional="host host_id",
+        optional="host host_id config_dir",
     )
     if data["schema"] != SCHEMA:
         raise HostContextError("invalid_schema", f"schema must be {SCHEMA}")
@@ -291,6 +293,7 @@ def _parse(raw: Any) -> HostContext:
         monitor_url=_monitor_url(data["monitor_url"]),
         host=_text(data["host"], "host") if "host" in data else None,
         host_id=_optional_host_id(data),
+        config_dir=_path(data["config_dir"], "config_dir") if "config_dir" in data else None,
     )
 
 
@@ -334,6 +337,8 @@ def _assert_legacy(
         # Profiles can redirect packaged policy and cannot assert an equivalent host binding.
         "LU_PROFILE_PATH": None,
     }
+    if context.config_dir is not None:
+        assertions["LU_CONFIG_DIR"] = context.config_dir
     for name in (
         "LU_MONITOR_LOOPBACK", "MONITOR_API_BASE_URL", "MONITOR_API_URL", "AB_MONITOR_URL",
         "MONITOR_API_URLS", "AB_MONITOR_URLS", "MONITOR_BASE_URLS", "DELEGATE_MONITOR_API",
@@ -499,6 +504,10 @@ def _load_binding(
     _assert_legacy(context, env, registry)
     if running_python is not None and running_python != context.runtime.python:
         raise HostContextError("interpreter_binding_mismatch", "entry must use the bound machinery interpreter")
+    if context.config_dir is not None:
+        _outside_git(context.config_dir, code="config_dir_in_git", label="config_dir")
+        if context.config_dir == DEFAULT_PATH or DEFAULT_PATH.is_relative_to(context.config_dir):
+            raise HostContextError("invalid_schema", "config_dir must not contain the host binding file")
     return context, registry
 
 
@@ -547,9 +556,15 @@ def load_host_context(
         row = _sandbox_state_row(raw, override=override)
         host_id = _optional_host_id(row)
         root = _path(row["state_root"], "state_root")
-        _check_assertions(_state_assertions(root), env)
+        cfg_dir = _path(row["config_dir"], "config_dir") if "config_dir" in row else None
+        if cfg_dir is not None:
+            _outside_git(cfg_dir, code="config_dir_in_git", label="config_dir")
+        assertions = _state_assertions(root)
+        if cfg_dir is not None:
+            assertions["LU_CONFIG_DIR"] = cfg_dir
+        _check_assertions(assertions, env)
         _check_state(root)
-        return SandboxStateContext(root, source, host_id)
+        return SandboxStateContext(root, source, host_id, cfg_dir)
     context, registry = _load_binding(raw, env)
     _check_state(context.state_root)
     if role == "all":
@@ -582,11 +597,13 @@ def project_sandbox_state(
     projected = {"schema": _SANDBOX_STATE_SCHEMA, "state_root": str(context.state_root)}
     if context.host_id is not None:
         projected["host_id"] = context.host_id
+    if context.config_dir is not None:
+        projected["config_dir"] = str(context.config_dir)
     with tempfile.NamedTemporaryFile(
         mode="w", encoding="utf-8", dir=directory, prefix=".host-state-", suffix=".json", delete=False,
     ) as binding:
         json.dump(projected, binding)
-    return SandboxStateContext(context.state_root, Path(binding.name), context.host_id)
+    return SandboxStateContext(context.state_root, Path(binding.name), context.host_id, context.config_dir)
 
 
 def default_binding_bytes() -> bytes | None:

@@ -335,6 +335,7 @@ def _host_projections(env: Mapping[str, str]) -> tuple[list[str], list[int]]:
     ``Refused``.
     """
     from lu_machinery.common.git_credentials import SELECTOR_ENV, SelectorError, trusted_selector_bytes
+    from lu_machinery.config_layer import CONFIG_DIR_ENV, ConfigLayerError, default_override_files
 
     argv: list[str] = []
     descriptors: list[int] = []
@@ -367,6 +368,18 @@ def _host_projections(env: Mapping[str, str]) -> tuple[list[str], list[int]]:
                 target = str(host_context.DEFAULT_PATH)
                 argv += ["--perms", "0444", "--ro-bind-data", str(descriptors[-1]), target,
                          "--setenv", host_context.CONTEXT_ENV, target]
+        if not env.get(CONFIG_DIR_ENV):
+            try:
+                config_projection = default_override_files()
+            except ConfigLayerError as exc:
+                raise Refused(f"config_override_unprojectable: {exc.code}") from None
+            if config_projection is not None:
+                config_dir, config_entries = config_projection
+                argv += ["--perms", "0555", "--tmpfs", str(config_dir)]
+                for entry_name, entry_bytes in config_entries:
+                    descriptors.append(_data_descriptor(entry_bytes))
+                    argv += ["--perms", "0444", "--ro-bind-data", str(descriptors[-1]), str(config_dir / entry_name)]
+                argv += ["--remount-ro", str(config_dir), "--setenv", CONFIG_DIR_ENV, str(config_dir)]
     except BaseException:
         for descriptor in descriptors:
             os.close(descriptor)

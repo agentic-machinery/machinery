@@ -62,6 +62,7 @@ SECURITY_SENSITIVE_PATHS = (
     f"{_MACHINERY}/publish/**",
     f"{_MACHINERY}/ai_agent_bridge/_review*.py",
     f"{_MACHINERY}/ai_agent_bridge/routing_guard.py",
+    f"{_MACHINERY}/config_layer/**",
     f"{_MACHINERY}/config/model_catalog.yaml",
     f"{_MACHINERY}/config/agent_runtime*.yaml",
     f"{_MACHINERY}/config/agent_fallback_substitutions.yaml",

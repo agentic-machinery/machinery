@@ -154,3 +154,38 @@ def test_private_tool_digest_mismatch_refused(host_layout):
     tool = Path(host_layout.data["private_tools"]["example"]["path"])
     tool.write_bytes(b"replacement\n")
     assert_refused(host_layout.check(), "private_tool_digest_mismatch")
+
+
+def test_optional_config_dir_validation_and_sandbox_projection(host_layout, tmp_path):
+    """Defect class: host_context drops config_dir, allows git-resident config_dir, or ignores LU_CONFIG_DIR mismatch."""
+    cfg_dir = tmp_path / "host_cfg"
+    cfg_dir.mkdir(mode=0o755)
+    host_layout.data["config_dir"] = str(cfg_dir)
+    host_layout.write()
+
+    ctx = host_context.load_host_context(role="state", env=host_layout.env)
+    assert isinstance(ctx, host_context.HostContext)
+    assert ctx.config_dir == cfg_dir
+
+    # Sandbox projection preserves config_dir.
+    projected = host_context.project_sandbox_state(tmp_path, env=host_layout.env)
+    assert projected is not None
+    assert projected.config_dir == cfg_dir
+    proj_env = {host_context.CONTEXT_ENV: str(projected.path)}
+    reloaded = host_context.load_host_context(role="state", env=proj_env)
+    assert isinstance(reloaded, host_context.SandboxStateContext)
+    assert reloaded.config_dir == cfg_dir
+
+    # Mismatched LU_CONFIG_DIR is refused.
+    other = tmp_path / "other_cfg"
+    other.mkdir(mode=0o755)
+    with pytest.raises(host_context.HostContextError) as conflict:
+        host_context.load_host_context(role="state", env={**host_layout.env, "LU_CONFIG_DIR": str(other)})
+    assert conflict.value.code == "legacy_conflict"
+
+    # config_dir inside a Git checkout is refused.
+    in_git = Path(host_layout.data["repos"]["machinery"]) / "bad-cfg"
+    in_git.mkdir(mode=0o755)
+    host_layout.data["config_dir"] = str(in_git)
+    host_layout.write()
+    assert_refused(host_layout.check("--role", "state"), "config_dir_in_git")

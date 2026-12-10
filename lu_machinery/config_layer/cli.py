@@ -1,0 +1,193 @@
+"""Read-only CLI for inspecting and validating effective runtime configuration."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import sys
+from datetime import date, datetime
+from pathlib import Path
+from typing import Any
+
+from lu_machinery.config_layer.loader import (
+    PACKAGED_SOURCE,
+    ConfigLayerError,
+    ConfigOverrideError,
+    flatten_effective_values,
+    list_packaged_configs,
+    load_config,
+    resolve_override_dir,
+)
+
+
+def _json_default(obj: Any) -> Any:
+    if isinstance(obj, (date, datetime)):
+        return obj.isoformat()
+    if isinstance(obj, Path):
+        return str(obj)
+    raise TypeError(f"object of type {type(obj).__name__} is not JSON serializable")
+
+
+def _cmd_list(args: argparse.Namespace) -> int:
+    override_dir, _ = resolve_override_dir(override_dir=args.override_dir)
+    names = list_packaged_configs()
+    rows: list[dict[str, Any]] = []
+    for name in names:
+        has_override = override_dir is not None and (override_dir / name).is_file()
+        rows.append({
+            "name": name,
+            "has_override": has_override,
+            "override_path": str(override_dir / name) if has_override and override_dir is not None else None,
+        })
+    if args.json:
+        print(json.dumps({
+            "override_dir": str(override_dir) if override_dir is not None else None,
+            "configs": rows,
+        }, indent=2))
+        return 0
+    print(f"override_dir: {override_dir if override_dir is not None else '<none>'}")
+    for row in rows:
+        marker = f"override ({row['override_path']})" if row["has_override"] else PACKAGED_SOURCE
+        print(f"  {row['name']:36s} {marker}")
+    return 0
+
+
+def _cmd_show(args: argparse.Namespace) -> int:
+    names = [args.name] if args.name else list(list_packaged_configs())
+    payload: list[dict[str, Any]] = []
+    for name in names:
+        res = load_config(name, override_dir=args.override_dir)
+        entries = flatten_effective_values(res.data, res.sources)
+        if args.overrides_only:
+            entries = [row for row in entries if row["source"] != PACKAGED_SOURCE]
+        if args.key:
+            prefix = args.key + "."
+            entries = [row for row in entries if row["key"] == args.key or row["key"].startswith(prefix)]
+        if args.overrides_only and not entries:
+            continue
+        payload.append({
+            "name": res.name,
+            "merge_mode": res.merge_mode,
+            "override_path": str(res.override_path) if res.override_path is not None else None,
+            "entries": entries,
+        })
+    if args.json:
+        print(json.dumps(payload, indent=2, default=_json_default))
+        return 0
+    for block in payload:
+        header = f"=== {block['name']} ({block['merge_mode']}) ==="
+        print(header)
+        for entry in block["entries"]:
+            val = json.dumps(entry["value"], default=_json_default)
+            print(f"  {entry['key']} = {val}  [{entry['source']}]")
+    return 0
+
+
+def _cmd_check(args: argparse.Namespace) -> int:
+    names = [args.name] if args.name else list(list_packaged_configs())
+    results: list[dict[str, Any]] = []
+    ok = True
+    for name in names:
+        try:
+            res = load_config(name, override_dir=args.override_dir)
+            results.append({
+                "name": name,
+                "ok": True,
+                "merge_mode": res.merge_mode,
+                "override_path": str(res.override_path) if res.override_path is not None else None,
+            })
+        except ConfigOverrideError as exc:
+            ok = False
+            results.append({
+                "name": name,
+                "ok": False,
+                "code": exc.code,
+                "file": exc.file_path,
+                "key": exc.key_path,
+                "message": exc.detail,
+            })
+        except (ConfigLayerError, FileNotFoundError) as exc:
+            ok = False
+            results.append({
+                "name": name,
+                "ok": False,
+                "code": getattr(exc, "code", "config_error"),
+                "message": str(exc),
+            })
+    if args.json:
+        print(json.dumps({"ok": ok, "results": results}, indent=2))
+    else:
+        for row in results:
+            if row["ok"]:
+                status = f"OK ({row['merge_mode']})"
+                print(f"  {row['name']:36s} {status}")
+            else:
+                where = f"{row['file']} [{row['key']}]" if "file" in row and "key" in row else row["name"]
+                print(f"  {row['name']:36s} FAIL: {where}: {row['message']}", file=sys.stderr)
+    return 0 if ok else 1
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="python -m lu_machinery.config_layer",
+        description=(
+            "Inspect and validate effective machinery configuration across packaged defaults "
+            "and the operator runtime override directory."
+        ),
+        epilog=(
+            "Examples:\n"
+            "  .venv/bin/python -m lu_machinery.config_layer list\n"
+            "  .venv/bin/python -m lu_machinery.config_layer show pool_pace.yaml\n"
+            "  .venv/bin/python -m lu_machinery.config_layer show --overrides-only --json\n"
+            "  .venv/bin/python -m lu_machinery.config_layer check\n"
+            "Outputs: effective values with provenance or validation receipts on stdout.\n"
+            "No state or configuration file is modified (read-only).\n"
+            "Exit codes: 0 valid, 1 invalid override or trust error, 2 CLI syntax error.\n"
+            "Related: agentic-machinery/machinery#2358, docs/runbooks/runtime-config-layer.md."
+        ),
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+    )
+    parser.add_argument(
+        "--override-dir",
+        default=None,
+        help="Explicit override directory path (defaults to LU_CONFIG_DIR or host context setting).",
+    )
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    p_list = sub.add_parser("list", help="List packaged config files and whether an override is active.")
+    p_list.add_argument("--json", action="store_true", help="Emit machine-readable JSON.")
+
+    p_show = sub.add_parser("show", help="Print effective values and their source (packaged or override).")
+    p_show.add_argument("name", nargs="?", default=None, help="Optional packaged config filename (e.g. pool_pace.yaml).")
+    p_show.add_argument("--key", default=None, help="Filter to an exact dotted key or prefix.")
+    p_show.add_argument("--overrides-only", action="store_true", help="Show only keys supplied by runtime overrides.")
+    p_show.add_argument("--json", action="store_true", help="Emit machine-readable JSON.")
+
+    p_check = sub.add_parser("check", help="Validate packaged defaults merged with any active runtime overrides.")
+    p_check.add_argument("name", nargs="?", default=None, help="Optional packaged config filename to check.")
+    p_check.add_argument("--json", action="store_true", help="Emit machine-readable JSON.")
+
+    return parser
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    try:
+        if args.command == "list":
+            return _cmd_list(args)
+        if args.command == "show":
+            return _cmd_show(args)
+        if args.command == "check":
+            return _cmd_check(args)
+    except (ConfigLayerError, FileNotFoundError) as exc:
+        if getattr(args, "json", False):
+            receipt: dict[str, Any] = {"ok": False, "code": getattr(exc, "code", "config_error"), "message": str(exc)}
+            if isinstance(exc, ConfigOverrideError):
+                receipt["file"] = exc.file_path
+                receipt["key"] = exc.key_path
+            print(json.dumps(receipt, indent=2))
+        else:
+            print(f"error: {exc}", file=sys.stderr)
+        return 1
+    return 2
