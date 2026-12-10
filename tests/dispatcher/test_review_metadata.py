@@ -609,6 +609,84 @@ def test_review_dispatch_refuses_failed_required_check_and_allows_pending(dispat
     assert (record["pr"], record["pinned_head"]) == (42, head)
 
 
+_INFRA_REPO = "agentic-machinery/machinery"
+
+
+def _infra_failure_reads(monkeypatch, *, failed_tests=None, evidence_head=None, job_ids=(2001, 2002),
+                         run_head=None, status_context=False):
+    """Live reads of a PR whose checks failed only from runner loss, after machinery-infra#2016 (#2408)."""
+    head = "a" * 40
+
+    def row(name, run, job, conclusion="FAILURE"):
+        return {"__typename": "CheckRun", "name": name, "workflowName": f"wf-{run}", "status": "COMPLETED",
+                "conclusion": conclusion, "startedAt": "2026-12-10T06:33:00Z",
+                "detailsUrl": f"https://github.com/{_INFRA_REPO}/actions/runs/{run}/job/{job}"}
+
+    rollup = [row("boundary-and-python", 101, 1001), row("Trivy IaC", 102, 2001), row("security gate", 102, 2002),
+              row("actionlint", 102, 2003, "SUCCESS"),
+              {"__typename": "CheckRun", "name": "CI Gate", "workflowName": "CI Gate", "status": "IN_PROGRESS",
+               "conclusion": "", "startedAt": "2026-12-10T06:33:01Z"}]
+    if status_context:
+        rollup.append({"__typename": "StatusContext", "context": "external/scan", "state": "FAILURE"})
+
+    def run(run_id, jobs):
+        return {
+            f"repos/{_INFRA_REPO}/actions/runs/{run_id}": {
+                "id": run_id, "event": "pull_request", "status": "completed", "conclusion": "failure",
+                "run_attempt": 1, "head_sha": run_head or head, "pull_requests": [{"number": 42, "head": {"sha": head}}],
+            },
+            f"repos/{_INFRA_REPO}/actions/runs/{run_id}/jobs?per_page=100": {
+                "total_count": len(jobs),
+                "jobs": [{"id": job, "run_id": run_id, "status": "completed", "conclusion": conclusion}
+                         for job, conclusion in jobs],
+            },
+        }
+
+    api = {**run(101, [(1001, "failure")]), **run(102, [(2001, "failure"), (2002, "failure"), (2003, "success")])}
+    records = [
+        {"pr": 42, "head": evidence_head or head, "run_id": run_id, "job_ids": list(jobs), "tested_sha": head,
+         "diagnosis": "infrastructure", "undermines_approval": False,
+         "failure_evidence": "The runner has received a shutdown signal during checkout; no test ran",
+         "unrelated_to_diff": "runner loss before any of the change's code ran",
+         **({} if failed_tests is None else {"failed_tests": failed_tests})}
+        for run_id, jobs in ((101, (1001,)), (102, job_ids))
+    ]
+    comment = {"id": 7, "user": {"login": "fleet-bot"}, "author_association": "MEMBER",
+               "body": "\n".join(f"<!-- ci-recovery-evidence {json.dumps(record)} -->" for record in records)}
+
+    def read(args, **_kwargs):
+        if isinstance(args, list) and args[:3] == ["gh", "pr", "view"]:
+            return {"headRefOid": head, "statusCheckRollup": rollup}
+        if isinstance(args, list) and args[:4] == ["gh", "api", "--method", "GET"]:
+            return api.get(args[4])
+        return {"read-comments": [[comment]], "read-identity": {"login": "fleet-bot"}}[args.verb]
+
+    monkeypatch.setattr(cf, "_run_json", read)
+    return head
+
+
+def test_review_admits_failed_checks_proven_ci_infrastructure_at_exact_head(monkeypatch, capsys):
+    """Defect class: review/rerun deadlock: infra-only failed checks with exact-head recovery evidence refuse review."""
+    head = _infra_failure_reads(monkeypatch)
+    checks.check_review_required_checks(_INFRA_REPO, 42, head)
+    err = capsys.readouterr().err
+    assert "REVIEW_CHECK_INFRASTRUCTURE" in err and "runs 101, 102" in err
+
+
+@pytest.mark.parametrize(("shape", "reason"), [
+    ({"failed_tests": ["tests/test_x.py::test_y"]}, "RECOVERY_TEST_FAILURE_FORBIDDEN"),
+    ({"evidence_head": "b" * 40}, "RECOVERY_EVIDENCE_MISSING"),
+    ({"job_ids": (2001,)}, "RECOVERY_EVIDENCE_MISMATCH"),
+    ({"run_head": "c" * 40}, "RECOVERY_HEAD_MOVED"),
+    ({"status_context": True}, "RECOVERY_RUN_INVALID"),
+])
+def test_review_infra_exception_refuses_failing_test_node_or_unproven_failure(monkeypatch, shape, reason):
+    """Defect class: infra exception admits a failing test node or unproven failure."""
+    head = _infra_failure_reads(monkeypatch, **shape)
+    with pytest.raises(ValueError, match=rf"REVIEW_REQUIRED_CHECK_FAILED: .*\({reason}: "):
+        checks.check_review_required_checks(_INFRA_REPO, 42, head)
+
+
 @pytest.fixture
 def review_with_incoherent_check(dispatch, monkeypatch):
     head = "a" * 40

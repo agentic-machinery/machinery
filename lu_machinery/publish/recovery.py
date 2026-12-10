@@ -387,6 +387,107 @@ def evidence_from_comments(
     )
 
 
+_ACTIONS_JOB_URL = re.compile(r"https://github\.com/[^/]+/[^/]+/actions/runs/([1-9][0-9]*)/job/([1-9][0-9]*)\Z")
+_FAILED_RUN_CONCLUSIONS = frozenset({"failure", "cancelled", "timed_out", "action_required"})
+_FAILED_JOB_CONCLUSIONS = _FAILED_RUN_CONCLUSIONS | {"startup_failure"}
+
+
+def require_infrastructure_failures(
+    repository: str,
+    number: int,
+    head: str,
+    failing_rows: list,
+    *,
+    get_json: Callable[[str], object],
+    evidence_context: Callable[[], tuple[list, str]],
+) -> list[dict]:
+    """Prove that every failing PR check at ``head`` is CI infrastructure, or raise PublishBlocked (#2408).
+
+    The proof is the evidence ``run-rerun`` already requires: per failed Actions run, a
+    trusted ``ci-recovery-evidence`` record on this PR and exact head, naming that run and
+    exactly its failed jobs, with a positive infrastructure diagnosis and no failing test
+    node, read by :func:`evidence_from_comments`. Each run must be a completed failed
+    first attempt of a PR workflow at this exact head and PR. A failing row that is not an
+    Actions job of this repository, a failed job without a record, or any unreadable read
+    refuses. ``evidence_context`` returns ``(comments, authenticated_login)``; it is read
+    only once every failing row names an Actions job. Returns the matched records.
+    """
+    from lu_machinery.publish.merge_guard import _read_all_pages, _repository_urls
+
+    if not failing_rows:
+        raise PublishBlocked("RECOVERY_EVIDENCE_MISSING: no failing check rows to diagnose")
+    runs: dict[int, set[int]] = {}
+    for row in failing_rows:
+        details = row.get("detailsUrl") if isinstance(row, dict) else None
+        match = _ACTIONS_JOB_URL.fullmatch(details) if isinstance(details, str) else None
+        if (
+            not isinstance(row, dict)
+            or row.get("__typename") != "CheckRun"
+            or match is None
+            or details not in _repository_urls(repository, f"actions/runs/{match[1]}/job/{match[2]}")
+        ):
+            raise PublishBlocked("RECOVERY_RUN_INVALID: a failing check is not an Actions job of this repository")
+        runs.setdefault(int(match[1]), set()).add(int(match[2]))
+    comments, login = evidence_context()
+    proofs = []
+    for run_id, row_jobs in sorted(runs.items()):
+        run = get_json(f"repos/{repository}/actions/runs/{run_id}")
+        if not isinstance(run, dict) or run.get("id") != run_id:
+            raise PublishBlocked("RECOVERY_LOOKUP_UNKNOWN: live evidence unavailable")
+        associations = run.get("pull_requests")
+        association = (
+            associations[0] if isinstance(associations, list) and len(associations) == 1
+            and isinstance(associations[0], dict) else {}
+        )
+        association_head = association.get("head")
+        if (
+            run.get("event") not in PR_WORKFLOW_EVENTS
+            or run.get("status") != "completed"
+            or run.get("conclusion") not in _FAILED_RUN_CONCLUSIONS
+            or run.get("run_attempt") != 1
+            or type(run.get("run_attempt")) is not int
+        ):
+            raise PublishBlocked("RECOVERY_RUN_INVALID: completed failed first attempt of a PR run required")
+        if (
+            run.get("head_sha") != head
+            or not isinstance(association_head, dict)
+            or association.get("number") != number
+            or type(association.get("number")) is not int
+            or association_head.get("sha") != head
+        ):
+            raise PublishBlocked("RECOVERY_HEAD_MOVED: run belongs to another PR head")
+        listing = _read_all_pages(get_json, f"repos/{repository}/actions/runs/{run_id}/jobs?per_page=100", "jobs")
+        if listing is None:
+            raise PublishBlocked("RECOVERY_LOOKUP_UNKNOWN: live evidence unavailable")
+        failed_ids: set[int] = set()
+        seen: set[int] = set()
+        for job in listing["jobs"]:
+            job_id = job.get("id") if isinstance(job, dict) else None
+            conclusion = job.get("conclusion") if isinstance(job, dict) else None
+            if (
+                type(job_id) is not int
+                or job_id <= 0
+                or job_id in seen
+                or ("run_id" in job and job["run_id"] != run_id)
+                or job.get("status") != "completed"
+                or not isinstance(conclusion, str)
+                or conclusion not in _FAILED_JOB_CONCLUSIONS | PASSING_RUN_CONCLUSIONS
+            ):
+                raise PublishBlocked("RECOVERY_RUN_INVALID: malformed job metadata")
+            seen.add(job_id)
+            if conclusion in _FAILED_JOB_CONCLUSIONS:
+                failed_ids.add(job_id)
+        evidence = evidence_from_comments(
+            comments, number, head, authenticated_login=login, run_id=run_id, require_infra_diagnosis=True,
+        )
+        if evidence["tested_sha"] != run["head_sha"]:
+            raise PublishBlocked("RECOVERY_EVIDENCE_MISMATCH: tested SHA does not match run")
+        if not failed_ids or failed_ids != set(evidence["job_ids"]) or not row_jobs <= failed_ids:
+            raise PublishBlocked("RECOVERY_EVIDENCE_MISMATCH: every failing job must be diagnosed")
+        proofs.append(evidence)
+    return proofs
+
+
 def consume(path: Path, repo: str, number: int, head: str, action: str, evidence: dict) -> None:
     """Commit a reservation before mutation; uncertain/failed transport never refunds it."""
     canonical, number, head = _require_target(repo, number, head)
