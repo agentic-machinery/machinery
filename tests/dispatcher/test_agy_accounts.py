@@ -278,11 +278,14 @@ def test_account_write_shows_host_binding_and_selector_as_checked_read_only_copi
     from lu_machinery.common import git_credentials
     from lu_machinery.review.isolation import _resolve_fixed_system_executable
 
-    default = tmp_path / "host.v1.json"
+    # The selector shares its directory with the binding and another file, which stay in view inside.
+    (selector_dir := tmp_path / "selector").mkdir()
+    default = selector_dir / "host.v1.json"
     default.write_text(json.dumps({"schema": host_context.SCHEMA}))
     default.chmod(0o644)
+    (selector_dir / "other").write_bytes(b"sibling")
+    (selector_dir / "link").symlink_to("other")
     monkeypatch.setattr(host_context, "DEFAULT_PATH", default)
-    (selector_dir := tmp_path / "selector").mkdir()
     (selector := selector_dir / "selector.yaml").write_bytes(b"version: 1\n")
     selector.chmod(0o444)
     selector_dir.chmod(0o555)
@@ -312,6 +315,7 @@ def test_account_write_shows_host_binding_and_selector_as_checked_read_only_copi
              "path = Path(os.environ[host_context.CONTEXT_ENV])\n"
              "print(path == Path(sys.argv[2]), host_context._read_bytes(path, override=True).decode())\n"
              "print(git_credentials._read_host_selector_bytes(Path(sys.argv[3])).decode().strip())\n"
+             "print(Path(sys.argv[3]).with_name('link').read_text())\n"
              "for target in (path, Path(sys.argv[3]), Path(sys.argv[3]).with_name('new')):\n"
              "    try: open(target, 'w')\n"
              "    except OSError as exc: print(errno.errorcode[exc.errno])\n")
@@ -326,7 +330,7 @@ def test_account_write_shows_host_binding_and_selector_as_checked_read_only_copi
         for descriptor in descriptors:
             os.close(descriptor)
     assert run.returncode == 0, run.stderr
-    assert run.stdout.splitlines() == [f"True {binding.decode()}", "version: 1", "EROFS", "EROFS", "EROFS"]
+    assert run.stdout.splitlines() == [f"True {binding.decode()}", "version: 1", "sibling", "EROFS", "EROFS", "EROFS"]
 
 
 def test_per_account_pool_keys_meters_and_headroom(account_b, tmp_path, monkeypatch):

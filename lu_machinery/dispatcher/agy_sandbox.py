@@ -329,14 +329,34 @@ def _host_projections(env: Mapping[str, str]) -> tuple[list[str], list[int]]:
     Each file is read here, outside, under its readers' own root-ownership checks, and bound read-only from
     bwrap's private copy, which no path inside reaches. The readers keep every check: they accept a read-only file
     of their own user, the binding through ``LU_HOST_CONTEXT`` and the selector on a read-only mount. The binding
-    keeps its default path; the selector's directory is replaced, so it must hold nothing else. A binding the
-    caller already names in ``LU_HOST_CONTEXT`` is its own and passes unchanged. Raises ``Refused``.
+    keeps its default path. The selector's directory becomes a read-only tmpfs of the user's, holding the copy and,
+    bound back from the host as they were at launch, every other entry, so a sibling (the binding, say) stays in
+    view. A binding the caller already names in ``LU_HOST_CONTEXT`` is its own and passes unchanged. Raises
+    ``Refused``.
     """
     from lu_machinery.common.git_credentials import SELECTOR_ENV, SelectorError, trusted_selector_bytes
 
     argv: list[str] = []
     descriptors: list[int] = []
     try:
+        # The selector first: its directory's tmpfs would cover a binding projected beside it earlier.
+        if env.get(SELECTOR_ENV):
+            try:
+                selector, data = trusted_selector_bytes(env)
+                siblings: list[str] = []
+                with os.scandir(selector.parent) as entries:
+                    for entry in entries:
+                        if entry.name == selector.name:
+                            continue
+                        # bwrap reads each source from the host's root, below the tmpfs.
+                        siblings += (["--symlink", os.readlink(entry.path), entry.path] if entry.is_symlink()
+                                     else ["--dev-bind", entry.path, entry.path])
+            except (SelectorError, OSError):
+                raise Refused("fleet_selector_unprojectable") from None
+            descriptors.append(_data_descriptor(data))
+            argv += ["--perms", "0555", "--tmpfs", str(selector.parent), *siblings,
+                     "--perms", "0444", "--ro-bind-data", str(descriptors[-1]), str(selector),
+                     "--remount-ro", str(selector.parent)]
         if host_context.CONTEXT_ENV not in env:
             try:
                 binding = host_context.default_binding_bytes()
@@ -347,17 +367,6 @@ def _host_projections(env: Mapping[str, str]) -> tuple[list[str], list[int]]:
                 target = str(host_context.DEFAULT_PATH)
                 argv += ["--perms", "0444", "--ro-bind-data", str(descriptors[-1]), target,
                          "--setenv", host_context.CONTEXT_ENV, target]
-        if env.get(SELECTOR_ENV):
-            try:
-                selector, data = trusted_selector_bytes(env)
-                if os.listdir(selector.parent) != [selector.name]:
-                    raise Refused("fleet_selector_unprojectable: its directory holds other entries")
-            except (SelectorError, OSError):
-                raise Refused("fleet_selector_unprojectable") from None
-            descriptors.append(_data_descriptor(data))
-            argv += ["--perms", "0555", "--tmpfs", str(selector.parent),
-                     "--perms", "0444", "--ro-bind-data", str(descriptors[-1]), str(selector),
-                     "--remount-ro", str(selector.parent)]
     except BaseException:
         for descriptor in descriptors:
             os.close(descriptor)

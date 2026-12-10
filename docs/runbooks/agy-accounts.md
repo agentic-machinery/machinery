@@ -50,7 +50,8 @@ applied.
     launcher therefore reads the host binding and the fleet repository selector outside, under
     those readers' own root-ownership checks, and binds a read-only copy of each from
     bubblewrap's private data: the binding at its default path, named by `LU_HOST_CONTEXT`,
-    and the selector in its own directory, which must hold nothing else. Inside, the unchanged
+    and the selector in a read-only tmpfs over its directory, with the directory's other
+    entries bound back in as they were at launch. Inside, the unchanged
     readers accept the user's own read-only file, so the worker can push, publish, dispatch and
     message. A binding that fails those checks, or a selector that fails them, refuses the run.
     A binding the caller already names in `LU_HOST_CONTEXT` is used unchanged.
