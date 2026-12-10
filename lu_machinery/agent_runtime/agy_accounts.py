@@ -78,7 +78,9 @@ def pin_accounts_override(environ: MutableMapping[str, str]) -> None:
     """
     value = environ.get(ACCOUNTS_FILE_ENV)
     if value and not os.path.isabs(value):
-        environ[ACCOUNTS_FILE_ENV] = os.path.abspath(value)
+        # Joined, never normalized: ``abspath`` would fold ``link/..`` lexically and name another file than the
+        # one the relative path resolves to. The binding reader resolves and validates the joined path.
+        environ[ACCOUNTS_FILE_ENV] = os.path.join(os.getcwd(), value)
 
 
 def agy_accounts_configured(environ: Mapping[str, str] | None = None) -> bool:

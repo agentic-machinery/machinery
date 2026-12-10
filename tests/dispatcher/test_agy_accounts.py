@@ -241,6 +241,9 @@ def test_per_account_pool_keys_meters_and_headroom(account_b, tmp_path, monkeypa
     assert argv[argv.index(f"LU_AGY_ACCOUNTS_FILE={binding}") - 1] == "--host-env"
     agy_accounts.pin_accounts_override(empty := {"LU_AGY_ACCOUNTS_FILE": ""})
     assert empty == {"LU_AGY_ACCOUNTS_FILE": ""}
+    # Pinning keeps the target: `..` after a symbolic link is resolved by the reader, never folded away.
+    agy_accounts.pin_accounts_override(linked := {"LU_AGY_ACCOUNTS_FILE": "link/../agy_accounts.json"})
+    assert linked["LU_AGY_ACCOUNTS_FILE"] == os.path.join(os.getcwd(), "link/../agy_accounts.json")
     assert worker._allowance_pool({"agent": "agy", "model": GEMINI, "agy_account": "b"})[:2] == ("gemini:b", "gemini:b")
     assert worker._allowance_pool({"agent": "agy", "model": GEMINI})[:2] == ("gemini", "gemini")
     assert "agy:gemini:b" in pool_selector.budget_sources(
