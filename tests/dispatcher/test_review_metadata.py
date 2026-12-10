@@ -609,6 +609,127 @@ def test_review_dispatch_refuses_failed_required_check_and_allows_pending(dispat
     assert (record["pr"], record["pinned_head"]) == (42, head)
 
 
+_INFRA_REPO = "agentic-machinery/machinery"
+
+
+def _infra_failure_reads(monkeypatch, *, failed_tests=None, evidence_head=None, job_ids=(2001, 2002),
+                         run_head=None, status_context=False, late_check=False, older_failed_tests=False,
+                         superseded=False, omit_workflow_name=False):
+    """Live reads of a PR whose checks failed only from runner loss, after machinery-infra#2016 (#2408)."""
+    head = "a" * 40
+
+    def row(name, run, job, conclusion="FAILURE", workflow=None, started="2026-12-10T06:33:00Z"):
+        return {"__typename": "CheckRun", "name": name, "workflowName": f"wf-{workflow or run}", "status": "COMPLETED",
+                "conclusion": conclusion, "startedAt": started,
+                "detailsUrl": f"https://github.com/{_INFRA_REPO}/actions/runs/{run}/job/{job}"}
+
+    rollup = [row("boundary-and-python", 101, 1001), row("Trivy IaC", 102, 2001), row("security gate", 102, 2002),
+              row("actionlint", 102, 2003, "SUCCESS"),
+              {"__typename": "CheckRun", "name": "CI Gate", "workflowName": "CI Gate", "status": "IN_PROGRESS",
+               "conclusion": "", "startedAt": "2026-12-10T06:33:01Z"}]
+    if status_context:
+        rollup.append({"__typename": "StatusContext", "context": "external/scan", "state": "FAILURE"})
+
+    if superseded:
+        # An earlier attempt of run 102's workflow, cancelled when the PR was reopened on the same head.
+        rollup.append(row("Trivy IaC", 100, 900, "CANCELLED", workflow=102, started="2026-12-10T06:20:00Z"))
+    if omit_workflow_name:
+        # The duplicate-name path reconciles all observed check runs with the REST listing.
+        rollup = [check for check in rollup if "detailsUrl" in check]
+        for check in rollup:
+            check.pop("workflowName", None)
+
+    def run(run_id, jobs, workflow=None):
+        return {
+            f"repos/{_INFRA_REPO}/actions/runs/{run_id}": {
+                "id": run_id, "event": "pull_request", "status": "completed", "conclusion": "failure",
+                "run_attempt": 1, "head_sha": run_head or head, "pull_requests": [{"number": 42, "head": {"sha": head}}],
+                "check_suite_id": 10 * run_id, "workflow_id": workflow or run_id, "name": f"wf-{workflow or run_id}",
+            },
+            f"repos/{_INFRA_REPO}/actions/runs/{run_id}/jobs?per_page=100": {
+                "total_count": len(jobs),
+                "jobs": [{"id": job, "run_id": run_id, "status": "completed", "conclusion": conclusion}
+                         for job, conclusion in jobs],
+            },
+        }
+
+    api = {**run(101, [(1001, "failure")]), **run(102, [(2001, "failure"), (2002, "failure"), (2003, "success")]),
+           **run(100, [(900, "cancelled")], workflow=102)}
+
+    def check_run(name, url, conclusion, started):
+        return {"id": int(url.rsplit("/", 1)[1]), "name": name, "head_sha": head, "status": "completed",
+                "conclusion": conclusion.lower(), "app": {"slug": "github-actions", "id": 15368},
+                "check_suite": {"id": 10 * int(url.split("/runs/")[1].split("/")[0])}, "details_url": url,
+                "started_at": started, "completed_at": started}
+
+    check_runs = [check_run(row["name"], row["detailsUrl"], row["conclusion"], row["startedAt"])
+                  for row in rollup if "detailsUrl" in row]
+    if late_check:
+        # Reported after the rollup read, under a diagnosed check's name, from a run without a record.
+        api.update(run(103, [(3001, "failure")]))
+        check_runs.append(check_run("Trivy IaC", f"https://github.com/{_INFRA_REPO}/actions/runs/103/job/3001",
+                                    "failure", "2026-12-10T06:34:00Z"))
+    api[f"repos/{_INFRA_REPO}/commits/{head}/check-runs?filter=all&per_page=100"] = {
+        "total_count": len(check_runs), "check_runs": check_runs,
+    }
+    records = [
+        {"pr": 42, "head": evidence_head or head, "run_id": run_id, "job_ids": list(jobs), "tested_sha": head,
+         "diagnosis": "infrastructure", "undermines_approval": False,
+         "failure_evidence": "The runner has received a shutdown signal during checkout; no test ran",
+         "unrelated_to_diff": "runner loss before any of the change's code ran",
+         **({} if failed_tests is None else {"failed_tests": failed_tests})}
+        for run_id, jobs in ((101, (1001,)), (102, job_ids))
+    ]
+    comment = {"id": 7, "user": {"login": "fleet-bot"}, "author_association": "MEMBER",
+               "body": "\n".join(f"<!-- ci-recovery-evidence {json.dumps(record)} -->" for record in records)}
+    comments = [comment]
+    if older_failed_tests:
+        older = {**records[0], "failed_tests": ["tests/test_x.py::test_y"]}
+        comments.insert(0, {**comment, "id": 6, "body": f"<!-- ci-recovery-evidence {json.dumps(older)} -->"})
+
+    def read(args, **_kwargs):
+        if isinstance(args, list) and args[:3] == ["gh", "pr", "view"]:
+            return {"headRefOid": head, "statusCheckRollup": rollup}
+        if isinstance(args, list) and args[:4] == ["gh", "api", "--method", "GET"]:
+            return api.get(args[4])
+        return {"read-comments": [comments], "read-identity": {"login": "fleet-bot"}}[args.verb]
+
+    monkeypatch.setattr(cf, "_run_json", read)
+    return head
+
+
+@pytest.mark.parametrize("shape", [
+    {},
+    {"superseded": True},
+    pytest.param({"superseded": True, "omit_workflow_name": True}, id="workflowName-omitted"),
+])
+def test_review_admits_failed_checks_proven_ci_infrastructure_at_exact_head(monkeypatch, capsys, shape):
+    """Defect class: review/rerun deadlock: infra-only failed checks with exact-head recovery evidence refuse review.
+
+    A superseded cancelled attempt of a diagnosed workflow needs no record of its own.
+    """
+    head = _infra_failure_reads(monkeypatch, **shape)
+    checks.check_review_required_checks(_INFRA_REPO, 42, head)
+    err = capsys.readouterr().err
+    assert "REVIEW_CHECK_INFRASTRUCTURE" in err and "runs 101, 102" in err
+
+
+@pytest.mark.parametrize(("shape", "reason"), [
+    ({"failed_tests": ["tests/test_x.py::test_y"]}, "RECOVERY_TEST_FAILURE_FORBIDDEN"),
+    ({"evidence_head": "b" * 40}, "RECOVERY_EVIDENCE_MISSING"),
+    ({"job_ids": (2001,)}, "RECOVERY_EVIDENCE_MISMATCH"),
+    ({"run_head": "c" * 40}, "RECOVERY_HEAD_MOVED"),
+    ({"status_context": True}, "RECOVERY_RUN_INVALID"),
+    ({"late_check": True}, "RECOVERY_EVIDENCE_MISSING"),
+    ({"older_failed_tests": True}, "RECOVERY_TEST_FAILURE_FORBIDDEN"),
+])
+def test_review_infra_exception_refuses_failing_test_node_or_unproven_failure(monkeypatch, shape, reason):
+    """Defect class: infra exception admits a failing test node or unproven failure."""
+    head = _infra_failure_reads(monkeypatch, **shape)
+    with pytest.raises(ValueError, match=rf"REVIEW_REQUIRED_CHECK_FAILED: .*\({reason}: "):
+        checks.check_review_required_checks(_INFRA_REPO, 42, head)
+
+
 @pytest.fixture
 def review_with_incoherent_check(dispatch, monkeypatch):
     head = "a" * 40

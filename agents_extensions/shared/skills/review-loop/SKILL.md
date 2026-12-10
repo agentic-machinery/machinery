@@ -131,7 +131,9 @@ hand off, push, open or update the draft PR, and settle per
 
    The dispatcher applies the PR's budget to charged and reserved review heads
    ([policy](references/policy.md#4-convergence)) and refuses dispatch when the head already
-   has a failed required check (pending checks are allowed).
+   has a failed required check (pending checks are allowed), unless every failed check is CI
+   infrastructure proven by the exact-head `ci-recovery-evidence` that `publish run-rerun`
+   requires (`docs/runbooks/ci-gate.md`); post that evidence first.
    For a code or infra review, `--require-review-verdict` binds
    `lu_machinery/schemas/code-review-findings.v1.schema.json` on a provider that accepts a schema. The
    brief asks for that object ([brief](references/brief.md#reply-format)). A provider that

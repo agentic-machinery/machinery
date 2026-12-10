@@ -885,14 +885,46 @@ def owned_path_overlap(owned_paths, task_id: str, repo_key: str) -> tuple[list[s
     return sorted(found), not_checked
 
 
+def _infrastructure_failure_proofs(repository, number, head_sha, failing_rows, get_json) -> list[dict]:
+    """The rerun gate's recorded evidence that every failing check row is CI infrastructure (#2408).
+
+    Raises PublishBlocked when any failing row, run, job or record is unproven or unreadable.
+    """
+    from lu_machinery.opsec.prepublish import PublishBlocked
+    from lu_machinery.publish.github import Request
+    from lu_machinery.publish.recovery import require_infrastructure_failures
+    from lu_machinery.review.record_cf_verdict import RecordError, _run_json
+
+    def evidence_context() -> tuple[list, str]:
+        try:
+            pages = _run_json(Request("read-comments", repo=repository, number=number, paginate=True, slurp=True))
+            identity = _run_json(Request("read-identity"))
+        except (RecordError, OSError, subprocess.SubprocessError):
+            raise PublishBlocked("RECOVERY_LOOKUP_UNKNOWN: live evidence unavailable") from None
+        if not isinstance(pages, list) or not all(isinstance(page, list) for page in pages):
+            raise PublishBlocked("RECOVERY_LOOKUP_UNKNOWN: PR comments pagination incomplete")
+        comments = [comment for page in pages for comment in page]
+        login = identity.get("login") if isinstance(identity, dict) else None
+        if not isinstance(login, str) or not login.strip():
+            raise PublishBlocked("RECOVERY_LOOKUP_UNKNOWN: authenticated identity unavailable")
+        return comments, login
+
+    return require_infrastructure_failures(
+        repository, number, head_sha, failing_rows, get_json=get_json, evidence_context=evidence_context,
+    )
+
+
 def check_review_required_checks(repository: str, number: int, head_sha: str) -> None:
     """Refuse a PR review dispatch when the target head already has a failed required check (#1943).
 
     Pending checks and a head whose checks have not yet reported are allowed so review can
     start in parallel with CI. Unreadable, malformed, or head-mismatched check state fails closed.
     An incoherent success can admit review only when the rest of the rollup passes (#2251).
+    A failed check admits review only when the rerun gate's recorded evidence proves it CI
+    infrastructure at this exact head (#2408); the rerun itself still needs the exact-head APPROVE.
     """
     from lu_machinery.fleet_comms.review_publication import DEFAULT_STATUS_CONTEXT
+    from lu_machinery.opsec.prepublish import PublishBlocked
     from lu_machinery.publish.merge_guard import bound_rollup_judgment
     from lu_machinery.review.record_cf_verdict import RecordError, _run_json
 
@@ -925,7 +957,11 @@ def check_review_required_checks(repository: str, number: int, head_sha: str) ->
             return None
 
     incoherent: set[str] = set()
-    judged = bound_rollup_judgment(bound, head_sha, repository, get_json, on_review_incoherence=incoherent.add)
+    failing_rows: list[dict] = []
+    judged = bound_rollup_judgment(
+        bound, head_sha, repository, get_json, on_review_incoherence=incoherent.add,
+        on_failing_row=failing_rows.append,
+    )
     if judged is None:
         raise ValueError(
             f"REVIEW_REQUIRED_CHECK_UNVERIFIABLE: check state for {repository}#{number} "
@@ -934,9 +970,19 @@ def check_review_required_checks(repository: str, number: int, head_sha: str) ->
     failing, pending, _count = judged
     if failing:
         names = ", ".join(sorted(set(failing)))
-        raise ValueError(
-            f"REVIEW_REQUIRED_CHECK_FAILED: {repository}#{number} head {head_sha[:12]} "
-            f"has failed required checks: {names}; fix the failure and push a new head before review"
+        try:
+            proofs = _infrastructure_failure_proofs(repository, number, head_sha, failing_rows, get_json)
+        except PublishBlocked as exc:
+            raise ValueError(
+                f"REVIEW_REQUIRED_CHECK_FAILED: {repository}#{number} head {head_sha[:12]} "
+                f"has failed required checks: {names}; not proven CI infrastructure ({exc}); "
+                "fix the failure and push a new head before review"
+            ) from None
+        runs = ", ".join(str(proof["run_id"]) for proof in proofs)
+        print(
+            f"dispatcher: REVIEW_CHECK_INFRASTRUCTURE: {repository}#{number} head {head_sha[:12]} failed checks "
+            f"{names} are recorded CI infrastructure (runs {runs}); admitting review only",
+            file=sys.stderr,
         )
     if incoherent:
         names = ", ".join(repr(name) for name in sorted(incoherent))
