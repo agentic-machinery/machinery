@@ -15,7 +15,7 @@ def assert_refused(result, code):
     assert receipt["message"]
 
 
-def test_valid_context_passes_check(host_layout, tmp_path):
+def test_valid_context_passes_check(host_layout, tmp_path, monkeypatch):
     """The isolated CLI succeeds in a clean layout and supports state-only mounts."""
     result = host_layout.check()
     assert result.returncode == 0, (result.stdout, result.stderr)
@@ -30,7 +30,10 @@ def test_valid_context_passes_check(host_layout, tmp_path):
         "LU_REPOS_ROOT": str(Path(host_layout.data["repos"]["machinery"]).parent),
     })
     assert asserted.returncode == 0, (asserted.stdout, asserted.stderr)
+    monkeypatch.setenv(host_context.CONTEXT_ENV, str(host_layout.file))
+    assert host_context.load_host_id() is None
 
+    host_layout.data.update(host="private label", host_id="host-alpha")
     host_layout.data["repos"]["public"] = str(tmp_path / "unmounted-checkout")
     host_layout.data["products"]["public"]["python"] = str(tmp_path / "unmounted-python")
     host_layout.data["private_tools"]["example"]["path"] = str(tmp_path / "unmounted-tool")
@@ -38,12 +41,13 @@ def test_valid_context_passes_check(host_layout, tmp_path):
     result = host_layout.check("--role", "state")
     assert result.returncode == 0, (result.stdout, result.stderr)
     assert json.loads(result.stdout) == {"schema": "machinery.host.v1", "ok": True}
+    assert host_context.load_host_id() == "host-alpha"
 
     projected = host_context.project_sandbox_state(tmp_path, env=host_layout.env)
     assert projected is not None
     assert projected.state_root == state
     assert json.loads(projected.path.read_text()) == {
-        "schema": "machinery.sandbox-state.v1", "state_root": str(state),
+        "schema": "machinery.sandbox-state.v1", "state_root": str(state), "host_id": "host-alpha",
     }
     env = {host_context.CONTEXT_ENV: str(projected.path)}
     result = host_layout.check("--role", "state", env=env)
@@ -51,6 +55,23 @@ def test_valid_context_passes_check(host_layout, tmp_path):
     assert_refused(host_layout.check(env=env), "invalid_role")
     assert_refused(host_layout.check("--role", "state", env={**env, "LU_STATE_ROOT": str(tmp_path)}),
                    "legacy_conflict")
+    monkeypatch.setenv(host_context.CONTEXT_ENV, str(projected.path))
+    assert host_context.load_host_id() == "host-alpha"
+    nested = host_context.project_sandbox_state(tmp_path, env=env)
+    assert nested is not None
+    assert json.loads(nested.path.read_text()) == json.loads(projected.path.read_text())
+
+
+def test_invalid_host_id_is_refused(host_layout, monkeypatch):
+    """An invalid identity could leak a hostname or be reported as a different launch's host."""
+    monkeypatch.setenv(host_context.CONTEXT_ENV, str(host_layout.file))
+    for value in (None, "unknown", "local", "Host-alpha", "worker.example.test", "a" * 64):
+        host_layout.data["host_id"] = value
+        host_layout.write()
+        for load in (host_context.load_host_id, lambda: host_context.load_host_context(env=host_layout.env)):
+            with pytest.raises(host_context.HostContextError, match="host_id must be an opaque server ID") as error:
+                load()
+            assert error.value.code == "invalid_schema"
 
 
 def test_missing_context_fails_closed_before_state_io(host_layout, monkeypatch):

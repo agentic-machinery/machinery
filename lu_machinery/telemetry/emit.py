@@ -22,7 +22,7 @@ from functools import partial
 from pathlib import Path
 from typing import Any
 
-from lu_machinery import state_paths
+from lu_machinery import host_context, state_paths
 from lu_machinery.agent_runtime.failure_codes import PROVIDER_RETRY_DEADLINE_TIMEOUT
 from lu_machinery.api.occupancy_sanitize import opaque_host_id
 from lu_machinery.common import json_depth
@@ -112,7 +112,14 @@ def valid_event_host_id(value: object) -> bool:
 
 
 def _emitter_host_id() -> str:
-    """Use Fleet's configured or self-mapped identity, without its single-host display default."""
+    """Use the protected host binding, with legacy lookup for hosts without an ID."""
+    try:
+        if host_id := host_context.load_host_id():
+            return host_id
+    except host_context.HostContextError as exc:
+        _logger.debug("telemetry host binding refused: %s", exc.code)
+        return UNKNOWN_HOST_ID
+
     explicit = os.environ.get("LU_MONITOR_HOST_ID")
     if explicit is not None:
         return explicit if valid_event_host_id(explicit) else UNKNOWN_HOST_ID

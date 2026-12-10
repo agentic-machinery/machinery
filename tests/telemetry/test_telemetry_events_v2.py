@@ -9,6 +9,7 @@ from pathlib import Path
 
 import pytest
 
+from lu_machinery import host_context
 from lu_machinery.dispatcher import store
 from lu_machinery.dispatcher.types import StartRefusal
 from lu_machinery.orchestration.fleet_repos import FleetRepo
@@ -42,6 +43,7 @@ def batch_state(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     state = tmp_path / "state"
     tasks = state / "batch_state" / "tasks"
     tasks.mkdir(parents=True)
+    state.chmod(0o700)
     monkeypatch.setenv("LU_STATE_ROOT", str(state))
     monkeypatch.setenv("LU_TASKS_DIR", str(tasks))
     monkeypatch.setattr(emit_mod, "load_fleet_repos", lambda: REPOS)
@@ -49,6 +51,18 @@ def batch_state(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     monkeypatch.setattr(emit_mod, "disk_space", lambda _p: emit_mod.DiskSpace(available=50 * 1024 * MIB,
                                                                                total=100 * 1024 * MIB))
     return tasks.parent
+
+
+@pytest.fixture
+def projected_binding(batch_state: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    binding = tmp_path / "projected.json"
+    binding.write_text(json.dumps({
+        "schema": "machinery.sandbox-state.v1", "state_root": str(batch_state.parent), "host_id": "host-alpha",
+    }), encoding="utf-8")
+    for name, path in host_context._state_assertions(batch_state.parent).items():
+        monkeypatch.setenv(name, str(path))
+    monkeypatch.setenv(host_context.CONTEXT_ENV, str(binding))
+    return binding
 
 
 def _limits(**overrides: int | float) -> emit_mod.EventLogLimits:
@@ -70,26 +84,41 @@ def _segment(batch_state: Path, scope: str, day: datetime = NOW) -> Path:
     return emit_mod.events_root(batch_state) / scope / f"{day:%Y-%m-%d}.jsonl"
 
 
-def test_event_emitted_without_its_server(batch_state: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setenv("LU_MONITOR_HOST_ID", "host-alpha")
+def test_event_emitted_without_its_server(
+    batch_state: Path, monkeypatch: pytest.MonkeyPatch, projected_binding: Path,
+) -> None:
+    monkeypatch.setenv("LU_MONITOR_HOST_ID", "host-beta")
     monkeypatch.setenv("LU_TELEMETRY_EVENTS_DIR", str(emit_mod.events_root(batch_state)))
     emit_mod.emit_event("fixture", {"host_id": "host-beta"})
     assert emit_mod.emit_settlement(_record(), batch_state) == "written"
 
-    monkeypatch.setenv("LU_MONITOR_HOST_ID", "host-beta")
     review = emit_mod.review_round_event(
         _record(), pr=1, reviewed_sha="b" * 40, review_round=1, verdict="APPROVED", now=NOW, repos=REPOS,
     )
-    assert emit_mod.emit_v2({**review, "host_id": "host-alpha"}, batch_state) == "written"
+    assert emit_mod.emit_v2({**review, "host_id": "host-beta"}, batch_state) == "written"
 
     legacy = next(emit_mod.events_root(batch_state).glob("*.jsonl"))
     assert json.loads(legacy.read_text())["host_id"] == "host-alpha"
     assert [event["host_id"] for event in reader.events(batch_state, "public", today=NOW, repos=REPOS)] == [
-        "host-alpha", "host-beta",
+        "host-alpha", "host-alpha",
+    ]
+    row = json.loads(projected_binding.read_text())
+    row.pop("host_id")
+    projected_binding.write_text(json.dumps(row), encoding="utf-8")
+    assert emit_mod.emit_v2(review, batch_state) == "written"
+    projected_binding.write_text(json.dumps({**row, "host_id": "local"}), encoding="utf-8")
+    assert emit_mod.emit_v2(review, batch_state) == "written"
+    projected_binding.unlink()
+    assert emit_mod.emit_v2(review, batch_state) == "written"
+    monkeypatch.delenv(host_context.CONTEXT_ENV)
+    monkeypatch.setattr(host_context, "DEFAULT_PATH", projected_binding)
+    assert emit_mod.emit_v2(review, batch_state) == "written"
+    assert [event["host_id"] for event in reader.events(batch_state, "public", today=NOW, repos=REPOS)] == [
+        "host-alpha", "host-alpha", "host-beta", "unknown", "unknown", "host-beta",
     ]
 
 
-def test_failed_dispatch_refusal_writes_settlement_event(batch_state: Path) -> None:
+def test_failed_dispatch_refusal_writes_settlement_event(batch_state: Path, projected_binding: Path) -> None:
     """Defect class: a dispatch refused before start (no supervisor) settles without any settlement event."""
     store.record_admission_refusal(None, "claude", {"repo": "pub", "model": "claude-opus-5-5", "effort": "high"},
                                    StartRefusal.CAPACITY, detail="no slot")
@@ -101,20 +130,29 @@ def test_failed_dispatch_refusal_writes_settlement_event(batch_state: Path) -> N
         ("failed", "admission_capacity", "pub")]
     assert [(e["status"], e["never_started_reason"], e["repo"]) for e in private] == [
         ("failed", "headroom", "priv")]
+    assert public[0]["host_id"] == private[0]["host_id"] == "host-alpha"
     record = json.loads((batch_state / "tasks" / f"{public[0]['task_id']}.json").read_text())
     assert record["run_nonce"] == public[0]["run_nonce"]
 
 
-def test_terminal_write_emits_settlement_and_active_write_does_not(batch_state: Path) -> None:
+def test_terminal_write_emits_settlement_and_active_write_does_not(
+    batch_state: Path, projected_binding: Path,
+) -> None:
     """Defect class: a settled task (done) writes no settlement event, or a still-running write emits one."""
-    path = store.record_path("task-live")
-    record = {"schema_version": 2, **_record("task-live"), "status": "running", "pid": None}
-    store._write(path, dict(record), exclusive=True)
+    for mode in ("read-only", "workspace-write"):
+        path = store.record_path(mode)
+        record = {"schema_version": 2, **_record(mode, mode=mode), "status": "running", "pid": None}
+        store._write(path, dict(record), exclusive=True)
     assert reader.settlements(batch_state, "public", today=NOW, repos=REPOS) == []
 
-    store._write(path, {**record, "status": "done"})
-    (event,) = reader.settlements(batch_state, "public", today=NOW, repos=REPOS)
-    assert (event["task_id"], event["status"], event["model"]) == ("task-live", "done", "claude-opus-5-5")
+    for mode in ("read-only", "workspace-write"):
+        path = store.record_path(mode)
+        record = json.loads(path.read_text())
+        store._write(path, {**record, "status": "done"})
+    events = reader.settlements(batch_state, "public", today=NOW, repos=REPOS)
+    assert [(e["task_id"], e["status"], e["model"], e["host_id"]) for e in events] == [
+        (mode, "done", "claude-opus-5-5", "host-alpha") for mode in ("read-only", "workspace-write")
+    ]
 
 
 def test_unallowlisted_key_is_rejected_and_counted(batch_state: Path) -> None:
