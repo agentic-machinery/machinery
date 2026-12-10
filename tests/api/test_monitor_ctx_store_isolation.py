@@ -177,6 +177,6 @@ def test_slow_derived_factory_never_blocks_another_key() -> None:
         release.set()
         for thread in (first, second):
             if thread.ident is not None:
-                thread.join(10)
+                thread.join()  # the per-test timeout catches a real hang
     assert results == ["slow-value", "slow-value"]
     assert calls == ["slow"]
