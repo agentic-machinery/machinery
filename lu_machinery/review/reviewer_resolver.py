@@ -1391,19 +1391,24 @@ def _account_view(inputs: ResolverInputs) -> ResolverInputs:
 
 
 def _agy_account_usable(candidate: ReviewerCandidate) -> bool:
-    """Whether this host can dispatch ``candidate`` on its named AGY account: binding, private login, no ambient key.
+    """Whether this host can dispatch ``candidate`` on its named AGY account now.
 
-    The same check dispatch admission runs (``agy_accounts.agy_account_env``), so the resolver never returns an
-    account pin the dispatcher then refuses for a local reason. Dispatch still checks again at launch.
+    The checks dispatch runs before launch: the binding, private login and no ambient key
+    (``agy_accounts.agy_account_env``), then that account's recent rate limits for the dispatched model
+    (``usage.has_headroom``, which ``dispatcher.headroom.check_runtime`` reads). A Monitor row is built from the
+    subscription probe and cannot show those limits, so without this the resolver could return an account pin the
+    dispatcher then refuses. Dispatch still checks again at launch.
     """
+    from lu_machinery.agent_runtime import usage
     from lu_machinery.agent_runtime.agy_accounts import AgyAccountRefused, agy_account_env
     from lu_machinery.review.role_resolution import invocation_agy_account
 
+    label = invocation_agy_account(candidate.invocation)
     try:
-        agy_account_env(invocation_agy_account(candidate.invocation), os.environ)
+        agy_account_env(label, os.environ)
     except AgyAccountRefused:
         return False
-    return True
+    return usage.has_headroom("agy", candidate_dispatch_model(candidate), agy_account=label)[0]
 
 
 def evaluate_candidate(

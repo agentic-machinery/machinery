@@ -1257,16 +1257,37 @@ def test_codex_b_without_allowance_never_outranks_same_model_on_funded_account_a
     ("b_more_room", True, True), ("b_less_room", False, False), ("b_stale", False, False),
     ("b_pool_closed", False, False), ("a_unknown", True, True), ("one_account", False, False),
     ("claude_model", False, False), ("b_exhausted_a_unknown", True, False), ("b_unusable_here", True, False),
+    ("b_rate_limited", True, False),
 ])
-def test_agy_review_seat_runs_on_account_b_only_when_b_has_more_room(monkeypatch, case, pinned, runs_on_b):
+def test_agy_review_seat_runs_on_account_b_only_when_b_has_more_room(
+    monkeypatch, request, tmp_path, case, pinned, runs_on_b,
+):
     """Defect classes: an AGY review seat stays on account a while account b's fresh reading has more room (b's
     quota never carries reviews); it moves to b on a stale, closed, absent or smaller b reading; a b-bound seat is
     judged on account a's meter (cross-account attribution, #2451); or the resolver returns a b pin that b's own
-    capacity gate or this host's dispatch admission then refuses, instead of judging the seat on account a."""
+    capacity gate, this host's dispatch admission or b's recent rate limits then refuse at dispatch, instead of
+    judging the seat on account a."""
+    import os
+    from types import SimpleNamespace
+
+    from lu_machinery.agent_runtime import agy_accounts, usage
+    from lu_machinery.agent_runtime.errors import RateLimitedError
+    from lu_machinery.dispatcher import headroom
     from lu_machinery.review import reviewer_resolver
     from lu_machinery.review.reviewer_scheduler import _route_record, bind_agy_review_account
 
-    monkeypatch.setattr(reviewer_resolver, "_agy_account_usable", lambda _candidate: case != "b_unusable_here")
+    def host_env(label, environ):
+        if case == "b_unusable_here" and label == "b":
+            raise agy_accounts.AgyAccountRefused("agy_account_unbound")
+        return dict(environ)
+
+    monkeypatch.setattr(agy_accounts, "agy_account_env", host_env)
+    now = 1_900_000_000.0
+    usage._reset_rate_limit_cache_for_tests()
+    request.addfinalizer(usage._reset_rate_limit_cache_for_tests)
+    monkeypatch.delenv("LU_BYPASS_RATE_LIMIT", raising=False)
+    monkeypatch.setattr(usage, "_usage_dir", lambda: tmp_path)
+    monkeypatch.setattr(usage, "time", SimpleNamespace(time=lambda: now))
     a_row = {"status": "cool", "remaining_pct": 10.0, **_FRESH_PROBE}
     b_row = {"status": "cool", "remaining_pct": 90.0, "agy_account": "b", **_FRESH_PROBE}
     pools: dict = {}
@@ -1283,6 +1304,16 @@ def test_agy_review_seat_runs_on_account_b_only_when_b_has_more_room(monkeypatch
             b_row["remaining_pct"] = 0.0
     elif case == "claude_model":
         name = "claude-opus-5-5-agy"
+    elif case == "b_rate_limited":  # two recent b-tagged limits from earlier bound reviews; b's Monitor row stays fresh
+        model = reviewer_resolver.candidate_dispatch_model(REVIEW_CANDIDATES[name])
+        records = tmp_path / "usage_agy-dispatch_b.jsonl"
+        records.write_text("".join(json.dumps({
+            "ts": datetime.fromtimestamp(now - age, tz=UTC).isoformat(), "agent": "agy", "agy_account": "b",
+            "model": model, "outcome": "rate_limited"}) + "\n" for age in (30, 20)))
+        os.utime(records, (now, now))
+        with pytest.raises(RateLimitedError):  # dispatch's own pre-launch gate refuses b ...
+            headroom.check_runtime("agy", model, agy_account="b")
+        headroom.check_runtime("agy", model, agy_account="a")  # ... and admits a
     snapshot = {"diagnostics": {"stale": False}, "agents": {"gemini": a_row}, "pools": pools,
                 "agy_accounts": {} if case == "one_account" else {"agy:gemini:b": b_row, "agy:claude_gpt:b": b_row}}
     candidate = REVIEW_CANDIDATES[name]

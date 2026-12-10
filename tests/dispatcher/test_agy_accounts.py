@@ -459,17 +459,21 @@ def test_bound_b_attempt_runner_records_and_limits_stay_on_b(account_b, tmp_path
     stop b) and a's runtime lane counts b's outcomes (cross-account attribution, #2451)."""
     from lu_machinery.dispatcher import review_attempt
 
+    now = 1_900_000_000.0  # one fixed clock for the records and every headroom read (no wall-clock ageing)
     usage_mod._reset_rate_limit_cache_for_tests()
     monkeypatch.delenv("LU_BYPASS_RATE_LIMIT", raising=False)
     monkeypatch.setattr(usage_mod, "_usage_dir", lambda: tmp_path)
+    monkeypatch.setattr(usage_mod, "time", SimpleNamespace(time=lambda: now))
     try:
         assert usage_mod.current_agy_account() == "a"
         review_attempt._bind_agy_account(_spec(tmp_path, agy_account="b"))  # the attempt supervisor, as run() does
         assert usage_mod.current_agy_account() == "b"
         for age in (30, 20):
             usage_mod.write_record({
-                "ts": datetime.fromtimestamp(time.time() - age, tz=UTC).isoformat(), "agent": "agy",
+                "ts": datetime.fromtimestamp(now - age, tz=UTC).isoformat(), "agent": "agy",
                 "entrypoint": "dispatch", "model": GEMINI, "outcome": "rate_limited"})
+        for path in tmp_path.glob("usage_agy-*.jsonl"):
+            os.utime(path, (now, now))
         rows = [json.loads(line) for path in tmp_path.glob("usage_agy-*.jsonl") for line in path.read_text().splitlines()]
         assert [row.get("agy_account") for row in rows] == ["b", "b"]
         assert usage_mod.has_headroom("agy", GEMINI)[0] is False  # the bound runner's own pre-call check

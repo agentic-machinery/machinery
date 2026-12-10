@@ -96,9 +96,9 @@ applied.
   `reviewer_scheduler.bind_agy_review_account`): it puts `--agy-account b` in the returned
   invocation when b's routing-budget row (`agy_accounts["agy:gemini:b"]`) is fresh, its pool
   is not closed by its drain plan, it has more remaining allowance than account a's fresh
-  reading (any, when a's is unknown), this host can dispatch on b (the binding, login and
-  environment checks dispatch admission runs), and the seat passes every gate on b's row
-  alone. Otherwise the seat is judged on account a as before. A Claude or GPT model on AGY
+  reading (any, when a's is unknown), this host can dispatch on b now (the binding, login,
+  environment and b's recent rate-limit checks dispatch runs before launch), and the seat
+  passes every gate on b's row alone. Otherwise the seat is judged on account a as before. A Claude or GPT model on AGY
   keeps a unless the invocation is pinned to b. The `review-loop` launch recipe keeps the
   returned account flags.
 - The interactive bridge has no account choice: it runs AGY on the user's own login, and
