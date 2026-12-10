@@ -228,8 +228,8 @@ def build_parser() -> argparse.ArgumentParser:
     )
     dispatch.add_argument("--worktree", nargs="?", const="", help="Dispatch path (default: automatic)")
     dispatch.add_argument("--server", default=argparse.SUPPRESS, metavar="NAME",
-                          help="Place a public read-only task, or a claude or codex workspace-write task whose "
-                               "commits main lands and pushes, on a configured peer, e.g. --server review-peer. "
+                          help="Place a public read-only task, or a claude or codex workspace-write task that "
+                               "pushes and opens its own pull request, on a configured peer, e.g. --server review-peer. "
                                "Use main for local execution (default: placement policy, manual-only peers require a name)")
     dispatch.add_argument("--pr", type=int, help="Reviewed PR number, e.g. 42 (read-only requires --repo; default: none)")
     for flag in ("subject-seat", "subject-family"):

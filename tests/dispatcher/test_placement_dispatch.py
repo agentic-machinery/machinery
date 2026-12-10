@@ -479,11 +479,12 @@ def test_main_memory_refusal_does_not_replace_an_atomic_peer_worker_limit(world,
 
 @pytest.mark.parametrize("case", ["lands", "granted_during_run", "cancel_during_landing", "remote_moved",
                                   "branch_deleted", "outside_owned_paths", "reverted_outside_owned_paths",
-                                  "pushed_then_deleted", "supervisor_dies_landing"])
+                                  "pushed_then_deleted", "supervisor_dies_landing", "worker_pushed", "worker_merged"])
 def test_placed_write_run_lands_its_peer_commits_only_on_its_own_branch(world, tmp_path, monkeypatch, case):
     """Defect class: a placed workspace-write run had no path to deliver; its commits on the peer must reach the
     task branch through main's landing (one fast-forward and one gated push, inside the run's commit claim, under
-    the run's current grants), and never overwrite or recreate other work."""
+    the run's current grants), and never overwrite or recreate other work. A worker that published its tip itself
+    (its branch, or its merged pull request after the branch was deleted) gets no second push from main."""
     remote = tmp_path / "remote.git"
     run_git(tmp_path, "clone", "-q", "--bare", str(world.repo), str(remote))
     run_git(world.repo, "remote", "set-url", "origin", str(remote))
@@ -548,11 +549,32 @@ def test_placed_write_run_lands_its_peer_commits_only_on_its_own_branch(world, t
         run_git(cwd, "add", "placed.txt")
         run_git(cwd, "-c", "user.name=Peer", "-c", "user.email=peer@example.invalid", "commit", "-q", "-m",
                 f"Placed change\n\nX-Agent: codex/{TASK}")
+        if case in {"worker_pushed", "worker_merged"}:  # the worker publishes from the peer itself
+            branch = store.read(TASK)["worktree_branch"]
+            real_git(cwd, "push", "--quiet", "--", str(remote), f"HEAD:refs/heads/{branch}")
+            published.append((branch, run_git(cwd, "rev-parse", "HEAD")))
+            if case == "worker_merged":  # its pull request merged and closeout deleted the branch
+                run_git(remote, "update-ref", "-d", f"refs/heads/{branch}")
         Path(argv[1]).write_text("Placed write complete.")
         stdout.write(b'{"type":"turn.completed","usage":{"input_tokens":2,"output_tokens":3}}\n')
         return SimpleNamespace(returncode=0)
 
     world.hands.write = provider
+    published = []
+    if case == "worker_merged":  # GitHub: the merged pull request whose head is the worker's branch at its tip
+        slug = "agentic-machinery/machinery"
+        monkeypatch.setattr(git, "_repo_and_base", lambda record: (slug, "main"))
+
+        def github(*args, missing_commit=False):
+            (branch, tip), = published
+            assert args[-1] == f"repos/{slug}/commits/{tip}/pulls" and missing_commit
+            side = {"repo": {"full_name": slug}}
+            return json.dumps([[{"number": 7, "head": {"ref": "other", "sha": tip, **side}, "base": side},
+                                {"number": 8, "head": {"ref": branch, "sha": tip, **side}, "base": side}]])
+
+        monkeypatch.setattr(git, "_gh", github)
+        monkeypatch.setattr(git, "merged_delivery", lambda record: {
+            "repo": slug, "number": 8, "merge_sha": "f" * 40, "paths": ["placed.txt"]})
     real_communicate = worker.communicate
 
     def running(*args, **kwargs):  # main waits on the running unit: the run is live, so grants are admitted
@@ -598,6 +620,16 @@ def test_placed_write_run_lands_its_peer_commits_only_on_its_own_branch(world, t
         attempted = record["placement_landing_unconfirmed"]
         assert attempted["ref"] == f"refs/heads/{branch}" and advertised == []
         assert run_git(remote, "log", "-1", "--format=%P %s", attempted["tip"]) == f"{start} Placed change"
+        return
+    if case in {"worker_pushed", "worker_merged"}:  # main pushed nothing: the worker's own publication stands
+        assert (record["status"], record["error"]) == ("done", None) and not gated
+        (branch, tip), = published
+        assert record["placement_landed_commit"] == tip
+        assert run_git(Path(record["worktree_path"]), "rev-parse", "HEAD") == tip
+        if case == "worker_pushed":
+            assert advertised == [tip, f"refs/heads/{branch}"] and record["push_state"] == "pushed"
+        else:  # never recreated; the merged pull request is the delivery
+            assert advertised == [] and record["delivery_pr"] == "agentic-machinery/machinery#8"
         return
     landed = case in {"lands", "granted_during_run", "cancel_during_landing"}
     if not landed:  # every refusal leaves nothing pushed and the task tree clean at its start head

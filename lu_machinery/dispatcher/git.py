@@ -1964,9 +1964,31 @@ class PlacedLandingRefused(ValueError):
         self.code, self.pushed = code, pushed
 
 
+def _published_pull_request(record: dict, branch: str, tip: str) -> bool:
+    """Whether a pull request of the task's repository has ``branch`` at ``tip`` as its head, in any state.
+
+    A placed write worker pushes and opens its pull request itself; once that pull request is merged its branch
+    may be deleted, so only this association shows that the worker published the tip. A lookup failure raises.
+    """
+    repo, _ = _repo_and_base(record)
+    if repo is None:
+        return False
+    listed = _gh("api", "--paginate", "--slurp", f"repos/{repo}/commits/{tip}/pulls", missing_commit=True)
+    pages = json_depth.loads(listed or "[]", max_depth=512)
+    if not isinstance(pages, list) or any(not isinstance(page, list) for page in pages):
+        raise ValueError("commit pull-request listing has unexpected shape")
+    return any(isinstance(pr, dict) and isinstance(pr.get("head"), dict) and pr["head"].get("sha") == tip
+               and pr["head"].get("ref") == branch and _same_repo_pr(pr, repo) for page in pages for pr in page)
+
+
 def land_placed_commits(record: dict, tree: Path, bundle: Path,
                         refuse_paths: Callable[[list[str]], str | None]) -> str:
-    """Push a placed write run's commits to its task branch, then fast-forward its worktree; return the commit.
+    """Land a placed write run's commits on its task branch, then fast-forward its worktree; return the commit.
+
+    The worker publishes its own work from the peer: it pushes the task branch and opens its pull request. When
+    the remote branch holds the bundle's tip, or a pull request of the repository has that branch at that tip as
+    its head (merged, and its branch since deleted), main pushes nothing. Otherwise main pushes the tip itself,
+    the fallback for a worker that did not publish.
 
     ``bundle`` is the Git bundle the peer made of its commits on the start head. The task's own worktree, still
     clean at that head, fetches its objects (checked) and every check runs before anything moves or leaves:
@@ -2039,11 +2061,17 @@ def land_placed_commits(record: dict, tree: Path, bundle: Path,
     def unknown(reason: str) -> PlacedLandingRefused:
         return PlacedLandingRefused(f"placement_landing_unknown:{reason}", attempted)
 
+    published = False
     try:
         held = advertised()
-        if held not in (expected, tip):
-            raise refuse("remote_moved")
         if held != tip:
+            try:
+                published = _published_pull_request(record, branch, tip)
+            except ValueError:  # GitHub refused or failed the read: whether the worker published is unknown
+                raise refuse("publication_unverifiable") from None
+        if held not in (expected, tip) and not published:
+            raise refuse("remote_moved")
+        if held != tip and not published:
             try:
                 _require_public_push(tree, remote, ref, tip)
             except _Kept:
@@ -2057,14 +2085,15 @@ def land_placed_commits(record: dict, tree: Path, bundle: Path,
         raise
     except (OSError, ValueError, subprocess.SubprocessError) as exc:
         raise refuse(f"push_{type(exc).__name__}") from None
-    try:
-        pushed = advertised()
-    except (OSError, ValueError, subprocess.SubprocessError) as exc:
-        raise unknown(f"verify_{type(exc).__name__}") from None
-    if pushed != tip:
-        # The push may have published the tip although the remote shows otherwise now (a lost acknowledgment, then
-        # another writer moving or deleting the branch): never a refusal, always the attempted ref and tip.
-        raise unknown("remote_differs")
+    if not published:  # the worker's own pull request is the publication; its branch may be gone after the merge
+        try:
+            pushed = advertised()
+        except (OSError, ValueError, subprocess.SubprocessError) as exc:
+            raise unknown(f"verify_{type(exc).__name__}") from None
+        if pushed != tip:
+            # The push may have published the tip although the remote shows otherwise now (a lost acknowledgment,
+            # then another writer moving or deleting the branch): never a refusal, always the attempted ref and tip.
+            raise unknown("remote_differs")
     try:
         run("merge", "--quiet", "--ff-only", "--no-stat", tip)
     except (OSError, ValueError, subprocess.SubprocessError) as exc:

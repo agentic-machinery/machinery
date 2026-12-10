@@ -2760,7 +2760,8 @@ def run_placed_provider(*, task_id: str, run_nonce: str, launch_number: int, wor
     with spec.prompt_file.open("xb") as stream:
         stream.write(prompt)
     # A write run is launched as main launches a write worker (no boundary, NO-WORKER-SANDBOX-1115), in the run's
-    # checkout of the start head; its commits on that head leave as a bundle main lands (``_land_placed_commits``).
+    # checkout of the start head, and publishes its own branch and pull request; its commits on that head also leave
+    # as a bundle, which main lands only when the worker did not publish them (``_land_placed_commits``).
     start = _placed_write_start(worktree) if spec.mode != "read-only" else None
     try:
         if start is not None:
@@ -2867,10 +2868,11 @@ def _bundle_placed_commits(worktree: Path, start: str, bundle: Path) -> None:
 
 
 def _land_placed_commits(run: placement.PlacementRun, n: int, spec: TaskSpec, record: dict) -> str | None:
-    """Land a successful placed write run's commits on the task branch and push it; a refusal code, or None.
+    """Land a successful placed write run's commits on the task branch; a refusal code, or None.
 
-    The peer never writes to GitHub: main fetches the sealed bundle into the task's own worktree and pushes the
-    branch (``git.land_placed_commits``). Settlement then checks the branch as it checks every write worker's.
+    Main fetches the sealed bundle into the task's own worktree. It pushes the branch only when the worker did not
+    publish the tip itself (``git.land_placed_commits``). Settlement then checks the branch, or the merged pull
+    request, as it checks every write worker's.
     """
     bundle = run.imported_output(n, placement.COMMITS_BLOB)
     if bundle is None:

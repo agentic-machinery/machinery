@@ -43,6 +43,7 @@ from lu_machinery.common.task_store_paths import tasks_dir as default_tasks_dir
 from lu_machinery.control_plane.health import authority_collector_payload
 from lu_machinery.control_plane.storage import StoreId, assert_component_supported
 from lu_machinery.control_plane.storage import connect as cp_connect
+from lu_machinery.fleet_comms import peer_relay
 from lu_machinery.fleet_comms.artifacts import validate_plane_root
 from lu_machinery.fleet_comms.efficiency_metrics import (
     collect_dead_letters_authority,
@@ -701,6 +702,16 @@ def cmd_deliveries(args: argparse.Namespace) -> int:
         payload = pending_delivery_snapshot(args.recipient, root=_authority_root(args), limit=args.limit)
         sys.stdout.write(_json_dump(payload))
         return EXIT_OK if payload["probe"] == "ok" else EXIT_ERROR
+    if args.deliveries_command in {"receive", "ack"} and (alias := _peer_relay(args)) is not None:
+        if args.deliveries_command == "receive":
+            if args.recipient != args.worker_id or (args.lease_seconds, args.max_attempts) != (300, 3):
+                raise FleetCommsCliError("a placed worker receives as its task id (--recipient and --worker-id "
+                                         "match), with the default lease and attempts")
+            return peer_relay.forward(alias, {"verb": "receive", "task": args.recipient})
+        if args.acknowledgment_artifact_id is not None:
+            raise FleetCommsCliError("a placed worker's relayed ack takes no --acknowledgment-artifact-id")
+        return peer_relay.forward(alias, {"verb": "ack", "task": args.worker_id, "delivery_id": args.delivery_id,
+                                          "fence_token": args.fence_token})
     if args.deliveries_command in {"claim", "receive"}:
         _refuse_kimi_recipients((args.recipient,))
         refused = _refuse_unreadable_recipient(args)
@@ -900,6 +911,12 @@ def _add_deliveries_parser(sub: Any) -> None:
     expire.set_defaults(func=cmd_deliveries)
 
 
+def _peer_relay(args: argparse.Namespace) -> str | None:
+    """The ssh host alias of main's Fleet relay on a peer (``LU_FLEET_COMMS_RELAY``), unless ``--root`` names a store."""
+    alias = os.environ.get(peer_relay.RELAY_ENV, "").strip()
+    return alias if alias and args.root is None else None
+
+
 def _body_argument(value: str) -> str:
     """Resolve a message body argument ("-" reads stdin); an empty or whitespace-only body is refused."""
     body = sys.stdin.read() if value == "-" else value
@@ -1011,6 +1028,14 @@ def cmd_channel_publish(args: argparse.Namespace) -> int:
         sys.stdout.write(reply["stdout"])
         sys.stderr.write(reply["stderr"])
         return EXIT_OK if reply["returncode"] == 0 else EXIT_ERROR
+    if (alias := _peer_relay(args)) is not None:
+        if args.deadline_at is not None:
+            raise FleetCommsCliError("a placed worker's relayed message takes no --deadline-at")
+        request = {"verb": "publish", "task": args.sender, "channel": args.name, "recipients": args.recipient,
+                   "idempotency_key": args.idempotency_key, "source": args.source, "kind": args.kind}
+        request.update({name: value for name in ("conversation_id", "in_reply_to", "correlation_id")
+                        if (value := getattr(args, name)) is not None})
+        return peer_relay.forward(alias, request, body)
 
     try:
         with AuthorityService(root=_authority_root(args)) as service:
