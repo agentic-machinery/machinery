@@ -2059,8 +2059,12 @@ def test_gemini_api_credit_is_metered_per_account_and_unknown_never_reads_full(m
     key_file.write_text("fixture-gemini-credential\n", encoding="ascii")
     key_file.chmod(0o600)
     binding = tmp_path / "gemini_api_accounts.json"
-    binding.write_text(json.dumps({"schema_version": 1, "accounts": {"a": {
-        "key_file": str(key_file), "budget_usd": 100, "granted_on": today.date().isoformat()}}}), encoding="utf-8")
+    def bind(granted_on, valid_until):
+        binding.write_text(json.dumps({"schema_version": 1, "accounts": {"a": {
+            "key_file": str(key_file), "budget_usd": 100, "granted_on": granted_on.isoformat(),
+            "valid_until": valid_until.isoformat()}}}), encoding="utf-8")
+
+    bind(today.date(), today.date() + timedelta(days=30))
     binding.chmod(0o600)
     monkeypatch.setenv("LU_GEMINI_API_ACCOUNTS_FILE", str(binding))
     _write_gemini_api_run(tasks, "neon-a", today)
@@ -2085,6 +2089,7 @@ def test_gemini_api_credit_is_metered_per_account_and_unknown_never_reads_full(m
         assert (neon["a"]["usage_usd"], neon["a"]["estimated_remaining_usd"]) == (6.15, 93.85)
         assert (neon["a"]["status"], neon["a"]["reference_budget_usd"], neon["a"]["starts_on"]) == (
             "cool", 100, today.date().isoformat())
+        assert neon["a"]["valid_until"] == (today.date() + timedelta(days=30)).isoformat()
         assert neon["b"]["balance_probe_state"] == "binding_unavailable"
         assert neon["b"]["status"] == "unknown" and neon["b"]["estimated_remaining_usd"] is None
         assert served["codex_api_credit"]["usage_usd"] == 2.62  # the shared scan leaves the Codex estimate as is
@@ -2094,3 +2099,10 @@ def test_gemini_api_credit_is_metered_per_account_and_unknown_never_reads_full(m
         incomplete = reading()["gemini_api_credit"]["a"]
         assert (incomplete["balance_probe_state"], incomplete["status"]) == ("incomplete_estimate", "unknown")
         assert incomplete["estimated_remaining_usd"] is None and incomplete["unpriced_runs"] == 1
+
+        # Past the binding's validity the oldest included grant may have expired: unknown, never credit left.
+        (tasks / "crashed.json").unlink()
+        bind(today.date() - timedelta(days=40), today.date() - timedelta(days=1))
+        expired = reading()["gemini_api_credit"]["a"]
+        assert (expired["balance_probe_state"], expired["status"]) == ("credit_validity_ended", "unknown")
+        assert expired["estimated_remaining_usd"] is None

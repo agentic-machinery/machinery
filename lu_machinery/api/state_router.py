@@ -3211,7 +3211,7 @@ _ROUTING_TIMES = frozenset({
     "generated_at", "window_start", "starts_on", "resets_at", "weekly_resets_at", "fetched_at",
     "last_failure_at", "last_outcome_at", "last_rate_limited_at", "limit_reset", "observed_at", "updated",
     "confirmed_at", "expires_at", "natural_reset_at", "credit_fetched_at", "rate_limits_checked_at", "runs_out_at",
-    "target_at", "price_table_date", "window_started_at", "plan_window_resets_at",
+    "target_at", "price_table_date", "window_started_at", "plan_window_resets_at", "valid_until",
 })
 _ROUTING_CONTAINERS = frozenset({
     "agents", "api_accounts", "codex_accounts", "agy_accounts", "codex_api_credit", "gemini_api_credit", "in_flight",
@@ -3237,6 +3237,7 @@ _ROUTING_ENUMS = {
     "balance_probe_state": {
         "ok", "NEED_KEY", "NEED_PROBE", "unknown", "unavailable", "unsupported", "error", "fresh", "stale",
         "binding_unavailable", "invalid_credit_settings", "grant_not_started", "incomplete_estimate",
+        "credit_validity_ended",
     },
     "currency": {"USD", "EUR", "credits"},
     "kind": {"prepaid_credits"},

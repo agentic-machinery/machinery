@@ -6,7 +6,7 @@ import hashlib
 import json
 import os
 from dataclasses import replace
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock
@@ -716,8 +716,9 @@ def gemini_bound(tmp_path, monkeypatch):
         keys[account] = f"fixture-gemini-credential-{account}-0123456789"
         key_file.write_text(keys[account] + "\n", encoding="ascii")
         key_file.chmod(0o600)
-        accounts[account] = {"key_file": str(key_file), "budget_usd": 100,
-                             "granted_on": datetime.now(UTC).date().isoformat()}
+        today = datetime.now(UTC).date()
+        accounts[account] = {"key_file": str(key_file), "budget_usd": 100, "granted_on": today.isoformat(),
+                             "valid_until": (today + timedelta(days=30)).isoformat()}
     binding = tmp_path / "gemini_api_accounts.json"
     binding.write_text(json.dumps({"schema_version": 1, "accounts": accounts}), encoding="utf-8")
     binding.chmod(0o600)
@@ -809,7 +810,7 @@ def _bind(gemini_bound, **changes):
 
 
 @pytest.mark.parametrize("case", ["absent", "unbound", "key_mode", "key_missing", "key_empty", "bad_budget",
-                                  "bad_date", "extra_field"])
+                                  "bad_date", "extra_field", "no_validity", "validity_before_grant"])
 def test_gemini_endpoint_without_a_usable_binding_refuses_without_naming_it(gemini_bound, case, monkeypatch):
     """Defect classes: a missing or loose key file still dispatches, another credential substitutes, or a
     refusal leaks the key path or value."""
@@ -829,6 +830,11 @@ def test_gemini_endpoint_without_a_usable_binding_refuses_without_naming_it(gemi
         _bind(gemini_bound, budget_usd=0)
     elif case == "bad_date":
         _bind(gemini_bound, granted_on="tomorrow")
+    elif case == "no_validity":
+        gemini_bound.accounts["a"].pop("valid_until")
+        _bind(gemini_bound)
+    elif case == "validity_before_grant":
+        _bind(gemini_bound, valid_until="2000-01-01")
     else:
         _bind(gemini_bound, account_email="fixture")
     refusal = opencode.endpoint_refusal("gemini-a")
@@ -863,6 +869,44 @@ def test_gemini_endpoint_refuses_unknown_or_spent_credit(gemini_bound):
         _gemini_run(gemini_bound.tasks, f"spent-{index}", now)
     assert opencode.endpoint_refusal("gemini-a") == (
         "opencode_endpoint_below_floor: gemini-a estimated credit $1.60 is below the $5.00 floor")
+
+
+def test_gemini_build_does_not_count_its_own_pre_launch_record(spec, gemini_bound):
+    """Defect class (review F1): the spawn-time credit check counts the run's own just-published ``spawning``
+    record as an unpriced run, so every funded launch refuses; another run without usage still reads unknown."""
+    now = datetime.now(UTC)
+    _gemini_run(gemini_bound.tasks, "oc", now, status="spawning", usage=None)
+    assert opencode.build(_gemini_spec(spec), {}).argv  # the worker's build for task "oc" itself
+    assert opencode.endpoint_refusal("gemini-a") == (  # any other caller still sees an unpriced run
+        "opencode_endpoint_balance_unknown: gemini-a estimated credit could not be read")
+    _gemini_run(gemini_bound.tasks, "other", now, status="spawning", usage=None)
+    with pytest.raises(ValueError, match="opencode_endpoint_balance_unknown"):
+        opencode.build(_gemini_spec(spec), {})
+    (gemini_bound.tasks / "other.json").unlink()
+    _gemini_run(gemini_bound.tasks, "oc", now, status="running", usage=None)  # launched: no longer exempt
+    with pytest.raises(ValueError, match="opencode_endpoint_balance_unknown"):
+        opencode.build(_gemini_spec(spec), {})
+
+
+def test_gemini_build_ignores_saved_opencode_logins_and_unmetered_title_requests(spec, gemini_bound):
+    """Defect classes (review F2, F3): a saved OpenCode Google login bills another account than the selected
+    one, and the automatic title request spends credit that never reaches the step usage."""
+    saved = json.dumps({"google": {"type": "api", "key": "fixture-saved-login"}})
+    invocation = opencode.build(_gemini_spec(spec), {"OPENCODE_AUTH_CONTENT": saved})
+    assert invocation.env["OPENCODE_AUTH_CONTENT"] == "{}"
+    assert "fixture-saved-login" not in json.dumps(invocation.env)
+    argv = invocation.argv
+    assert argv[argv.index("--title") + 1] == "Gemini API run"
+    assert argv.index("--title") < argv.index("--")  # an option, never part of the prompt
+
+
+def test_gemini_endpoint_refuses_after_the_credit_validity_ends(gemini_bound):
+    """Defect class (review F4): a monthly grant that expired keeps reading as credit left, so the key bills the
+    paid balance."""
+    _bind(gemini_bound, granted_on="2000-01-01", valid_until="2000-02-01")
+    assert opencode.endpoint_refusal("gemini-a") == (
+        "opencode_endpoint_balance_unknown: gemini-a estimated credit could not be read")
+    assert opencode.endpoint_refusal("gemini-b") is None
 
 
 def test_gemini_dispatch_records_the_endpoint_never_the_key(gemini_bound, dispatch, capsys):

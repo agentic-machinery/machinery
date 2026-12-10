@@ -243,12 +243,16 @@ def codex_api_credit_estimate(
 
 def gemini_api_credit_estimate(
     tasks_dir: Path, *, now: datetime, account: str, environ: Mapping[str, str] | None = None,
+    launching_task_id: str | None = None,
 ) -> dict[str, Any]:
     """One Google AI plan account's Gemini API credit left: its claimed credit minus the estimated spend.
 
     The spend is priced from the token usage of its endpoint's dispatch runs (``opencode`` with
     ``--provider gemini-<account>``) since the binding's ``granted_on`` day. The key alone says nothing:
     once the credit is used up the same key bills the paid balance, so anything unknown reads unknown.
+    Past the binding's ``valid_until`` the oldest included grant may have expired: the row reads unknown.
+    ``launching_task_id`` leaves out that task's own pre-launch record (``spawning``, no usage yet) for the
+    spawn-time check of that run; every other run without usage keeps the estimate incomplete.
     """
     from lu_machinery.dispatcher.providers.opencode import GEMINI_ENDPOINTS, gemini_api_binding
 
@@ -264,13 +268,22 @@ def gemini_api_credit_estimate(
         row["balance_probe_state"] = "binding_unavailable"
         return row
     row["reference_budget_usd"] = float(binding.budget_usd)
+    row["valid_until"] = binding.valid_until.isoformat()
+    if now.date() > binding.valid_until:
+        row["balance_probe_state"] = "credit_validity_ended"
+        return row
 
     def run_of(path: Path, record: Mapping[str, Any] | None) -> _CodexApiRun:
         if not record or record.get("agent") != "opencode" or record.get("provider") != endpoints[0]:
             return None
+        if (launching_task_id is not None and record.get("task_id") == launching_task_id
+                and record.get("status") == "spawning" and record.get("usage") is None):
+            return None
         return _metered_run(path, record, _gemini_api_run_cost(record))
 
-    return _estimate_spend(row, f"gemini:{account}", tasks_dir, now=now, grant=binding.granted_on,
+    # A launch check sees its own record differently, so it keeps its own projection cache.
+    meter = f"gemini:{account}" if launching_task_id is None else f"gemini:{account}:launch:{launching_task_id}"
+    return _estimate_spend(row, meter, tasks_dir, now=now, grant=binding.granted_on,
                            budget=binding.budget_usd, alert_fraction=_GEMINI_API_ALERT_FRACTION, run_of=run_of)
 
 

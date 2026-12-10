@@ -115,6 +115,7 @@ class GeminiApiBinding:
     key_file: Path = field(repr=False)
     budget_usd: Decimal
     granted_on: date
+    valid_until: date
 
 
 def is_gemini_endpoint(selected: str | None) -> bool:
@@ -125,8 +126,10 @@ def gemini_api_binding(account: str, environ: Mapping[str, str] | None = None) -
     """The account's entry of the private ``gemini_api_accounts.json``; a value-free ValueError otherwise.
 
     Format: {"schema_version": 1, "accounts": {"a": {"key_file": "<absolute path>", "budget_usd": 100,
-    "granted_on": "YYYY-MM-DD"}, "b": {...}}}. ``budget_usd`` is the credit claimed so far and
-    ``granted_on`` the UTC day spend counting starts. LU_GEMINI_API_ACCOUNTS_FILE overrides the location.
+    "granted_on": "YYYY-MM-DD", "valid_until": "YYYY-MM-DD"}, "b": {...}}}. ``budget_usd`` is the credit
+    left on ``granted_on`` (the UTC day spend counting starts), as AI Studio's Billing page showed it, and
+    ``valid_until`` the last day before the earliest included monthly grant expires: after it the credit
+    reads unknown until the binding is refreshed. LU_GEMINI_API_ACCOUNTS_FILE overrides the location.
     """
     from lu_machinery.agent_runtime.attempt_boundary import (
         ClaudeAccountRefused,
@@ -151,17 +154,21 @@ def gemini_api_binding(account: str, environ: Mapping[str, str] | None = None) -
         entry = data["accounts"].get(account)
         if entry is None:
             raise LookupError
-        if not isinstance(entry, dict) or set(entry) != {"key_file", "budget_usd", "granted_on"}:
+        if not isinstance(entry, dict) or set(entry) != {"key_file", "budget_usd", "granted_on", "valid_until"}:
             raise ValueError
-        key_file, budget, granted = entry["key_file"], entry["budget_usd"], entry["granted_on"]
+        key_file, budget = entry["key_file"], entry["budget_usd"]
+        granted, valid = entry["granted_on"], entry["valid_until"]
         if (not isinstance(key_file, str) or not Path(key_file).is_absolute()
                 or any(ord(char) < 32 or ord(char) == 127 for char in key_file)
-                or type(budget) not in (int, float) or not isinstance(granted, str)):
+                or type(budget) not in (int, float) or not isinstance(granted, str) or not isinstance(valid, str)):
             raise ValueError
         amount = Decimal(str(budget))
         if not amount.is_finite() or not 0 < amount <= Decimal("1e9"):
             raise ValueError
-        return GeminiApiBinding(Path(key_file), amount, date.fromisoformat(granted))
+        granted_on, valid_until = date.fromisoformat(granted), date.fromisoformat(valid)
+        if valid_until < granted_on:
+            raise ValueError
+        return GeminiApiBinding(Path(key_file), amount, granted_on, valid_until)
     except LookupError:
         raise ValueError(f"gemini_api_refused: account {account} is not bound") from None
     except (TypeError, ValueError, InvalidOperation):
@@ -200,17 +207,21 @@ def _gemini_role_refusal(spec: TaskSpec) -> str | None:
     return None
 
 
-def gemini_credit_refusal(selected: str, environ: Mapping[str, str] | None = None) -> str | None:
+def gemini_credit_refusal(
+    selected: str, environ: Mapping[str, str] | None = None, *, launching_task_id: str | None = None,
+) -> str | None:
     """Refuse unless the account's estimated credit left is known and at least the floor.
 
     The key alone proves nothing: once the credits are used up the same key bills the paid balance.
+    ``launching_task_id`` names the run being built: its own pre-launch record has spent nothing yet.
     """
     from lu_machinery.common.task_store_paths import tasks_dir
     from lu_machinery.fleet.prepaid_status import gemini_api_credit_estimate
 
     account = GEMINI_ENDPOINTS[selected]
     try:
-        reading = gemini_api_credit_estimate(tasks_dir(), now=datetime.now(UTC), account=account, environ=environ)
+        reading = gemini_api_credit_estimate(tasks_dir(), now=datetime.now(UTC), account=account, environ=environ,
+                                             launching_task_id=launching_task_id)
     except Exception:  # any failure leaves the balance unknown, which refuses
         reading = {}
     remaining = reading.get("estimated_remaining_usd")
@@ -669,7 +680,7 @@ def build(spec: TaskSpec, env: dict[str, str]) -> Invocation:
     config = _openrouter_config_dict() if selected == "openrouter" else {}
     assert isinstance(config, dict)
     if is_gemini_endpoint(selected):
-        if refusal := _gemini_role_refusal(spec) or gemini_credit_refusal(selected):
+        if refusal := _gemini_role_refusal(spec) or gemini_credit_refusal(selected, launching_task_id=spec.task_id):
             raise ValueError(refusal)
         key = _gemini_api_key(gemini_api_binding(GEMINI_ENDPOINTS[selected]))
         if key.encode("ascii") in spec.prompt_file.read_bytes():
@@ -679,6 +690,11 @@ def build(spec: TaskSpec, env: dict[str, str]) -> Invocation:
         child_env = {name: value for name, value in env.items()
                      if name != "DEEPSEEK_API_KEY" and name not in _GOOGLE_KEY_NAMES}
         child_env[_GEMINI_KEY_ENV] = key
+        # No saved OpenCode login applies: an empty auth map replaces auth.json, so a saved Google key cannot
+        # bill another account than the selected one (OpenCode 1.19.6 reads OPENCODE_AUTH_CONTENT first).
+        child_env["OPENCODE_AUTH_CONTENT"] = "{}"
+        # A fixed title skips the first-turn title request, whose usage never reaches the step events.
+        argv += ["--title", "Gemini API run"]
     if spec.mode == "workspace-write":
         argv.append("--auto")
         sources_entry = _workspace_sources_entry(spec)

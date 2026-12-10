@@ -26,8 +26,10 @@ requests made with a paid API key. Gemini 4 Neon can draw on it through OpenCode
   The route is not a review-of-record seat until the CTO says so.
 - The binding and key files exist only on the main host. Pass `--server main` for a read-only run:
   OpenCode read-only runs can be placed on a peer, and there the endpoint refuses because it has no binding.
-- The run's OpenCode config enables only the `google` provider and pins every agent (the title,
-  summary and compaction calls included) to Neon. A checkout that carries OpenCode config is refused.
+- The run's OpenCode config enables only the `google` provider and pins every agent (the summary
+  and compaction calls included) to Neon. A checkout that carries OpenCode config is refused.
+- Saved OpenCode logins do not apply to the run, and it passes a fixed session title, so OpenCode
+  makes no automatic title request outside the metered step usage.
 
 ## Private binding
 
@@ -41,16 +43,24 @@ The private `gemini_api_accounts.json` sits in the user's learn-ukrainian config
 
 ```json
 {"schema_version": 1, "accounts": {
-  "a": {"key_file": "<absolute path to the account a key file>", "budget_usd": 100, "granted_on": "YYYY-MM-DD"},
-  "b": {"key_file": "<absolute path to the account b key file>", "budget_usd": 100, "granted_on": "YYYY-MM-DD"}
+  "a": {"key_file": "<absolute path to the account a key file>", "budget_usd": 100,
+        "granted_on": "YYYY-MM-DD", "valid_until": "YYYY-MM-DD"},
+  "b": {"key_file": "<absolute path to the account b key file>", "budget_usd": 100,
+        "granted_on": "YYYY-MM-DD", "valid_until": "YYYY-MM-DD"}
 }}
 ```
 
-- `key_file`: an owner-only file holding one raw key (by convention `google-ais-a.key` and
-  `google-ais-b.key` in the private secret folder).
-- `budget_usd`: the credit claimed so far. Each monthly grant is valid for 12 months and the grants
-  add up, so raise this figure each time a month's credit is claimed.
+- `key_file`: an owner-only file in the private secret folder holding one raw key.
+- `budget_usd`: the credit left on `granted_on`, as the account's Billing page in Google AI Studio
+  showed it.
 - `granted_on`: the UTC day from which dispatch spend counts against `budget_usd`.
+- `valid_until`: the last day before the earliest grant included in `budget_usd` expires. Each
+  monthly grant is valid for 12 months. After this day the row reads unknown and the endpoint
+  refuses, because part of the credit may have lapsed.
+
+Each time a month's credit is claimed, or a grant is near expiry, re-baseline the entry: set
+`granted_on` to today, `budget_usd` to the credit left that Billing shows, and `valid_until` to the
+new earliest expiry.
 
 An account without an entry, or with an unreadable or loose key file, refuses with
 `opencode_endpoint_no_access`.
@@ -61,8 +71,9 @@ An account without an entry, or with an unreadable or loose key file, refuses wi
 estimate: `budget_usd` minus the priced token usage of that endpoint's runs since `granted_on`. Prices
 are Google's standard paid tier for Gemini 4 Neon (USD 3 per million input tokens, 0.15 cached and 15
 output with thinking, price table 2026-12-10). The row reads `unknown` with no remaining credit
-when the account is unbound (`binding_unavailable`) or when any of its runs has no usage
-(`incomplete_estimate`). It never reads full.
+when the account is unbound (`binding_unavailable`), when any of its runs has no usage
+(`incomplete_estimate`), or after `valid_until` (`credit_validity_ended`). It never reads full.
+A run's own just-created record does not count against its spawn check.
 
 Admission and spawn both refuse an endpoint whose estimate is unknown
 (`opencode_endpoint_balance_unknown`) or below USD 5 (`opencode_endpoint_below_floor`). When the
@@ -71,8 +82,7 @@ available. The owner's per-project monthly spend cap stays the backstop; Google 
 about ten minutes' billing delay.
 
 A crashed run that recorded no usage keeps the estimate `unknown`. Check the spend in Google AI
-Studio, then move `granted_on` and `budget_usd` to a known point (credit left as of that day) to
-re-baseline.
+Studio, then re-baseline the entry as above.
 
 ## Spend order
 
