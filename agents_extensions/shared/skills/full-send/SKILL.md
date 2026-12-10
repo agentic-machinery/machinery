@@ -95,8 +95,8 @@ procedure in [delivery](references/delivery.md#release-pause) to settle within 1
    `X-Verified: none (docs only)`. Observe mode logs a missing line and does not
    fail the run. Enforce mode blocks it.
 3. **Prove it** ([delivery](references/delivery.md#proof)): reproduce, fix, the same check
-   passes; behaviour proof for a user-visible surface. Add a test only with the CTO's approval
-   of that specific test. Before requesting review, execute every changed command, recipe or lab
+   passes; behaviour proof for a user-visible surface. Each new test names the defect class it can
+   fail for, in its name or docstring. Before requesting review, execute every changed command, recipe or lab
    step on the pinned version, check each changed factual claim against its cited source, drive
    each new error branch once, run `lu_machinery/lint/mypy_ratchet.py` with Ruff,
    and record that evidence in the PR body. In the machinery worktree, commit the

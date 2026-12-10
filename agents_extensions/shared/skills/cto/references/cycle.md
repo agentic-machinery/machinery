@@ -221,7 +221,7 @@ never fine.
    2. Focus order: name the missed deadline or ETA, and order the lane to work only the
       deliverable and its blockers until it lands. Other ready work may fill only the
       worker slots the deliverable cannot use.
-   3. Unblock: the CTO removes the blocker itself (a decision, a test grant, a missing
+   3. Unblock: the CTO removes the blocker itself (a decision, a path grant, a missing
       review seat, or rerouting the blocker to another lane). It then reports the facts
       to the operator, including the lane's missed deadlines.
    Record each demand and each report in the deliverable's tracker item. A blocker the

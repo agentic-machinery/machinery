@@ -115,7 +115,10 @@ Proof is evidence observed in this session: command output, a reproduction, a ru
 
 - Reproduce the original failure, apply the fix, then watch the same check pass.
 - Run the checks CI runs for the touched area (Ruff, the existing test files that cover the
-  changed files). Add no test unless the CTO approved that specific test.
+  changed files). Add the tests the change needs; each names the defect class it can fail
+  for and stays out of the [test-prune categories](../../test-prune/references/categories.md).
+  A test that reproduces the fixed defect fails on the unfixed code; a control test for an
+  invariant on a changed path passes before and after.
 - A user-visible API or UI change needs source-blind behaviour proof on the running artifact
   (`local-code-review` checklist Step 7, drive-epic §7-rollout). Green mocked tests are not
   behaviour proof.
