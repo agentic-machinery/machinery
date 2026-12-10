@@ -9,6 +9,14 @@ this file.
 
 ## [Unreleased]
 
+<a id="v0.1.111"></a>
+## [0.1.111] - 2026-12-10
+
+### Added
+
+- Placed write workers publish from the peer ([#2456](https://github.com/agentic-machinery/machinery/pull/2456))
+- Move dispatch admission limits to runtime config ([#2455](https://github.com/agentic-machinery/machinery/pull/2455))
+
 <a id="v0.1.110"></a>
 ## [0.1.110] - 2026-12-10
 
@@ -2684,7 +2692,8 @@ First release: the machinery extracted from learn-ukrainian as the installable `
 - Rollover confirms replacement bindings without a self-answered quiz. ([#65](https://github.com/learn-ukrainian/machinery/pull/65))
 - Deploy derives release identity from packaged bytes. ([#145](https://github.com/learn-ukrainian/machinery/pull/145))
 
-[Unreleased]: https://github.com/agentic-machinery/machinery/compare/v0.1.110...HEAD
+[Unreleased]: https://github.com/agentic-machinery/machinery/compare/v0.1.111...HEAD
+[0.1.111]: https://github.com/agentic-machinery/machinery/compare/v0.1.110...v0.1.111
 [0.1.110]: https://github.com/agentic-machinery/machinery/compare/v0.1.109...v0.1.110
 [0.1.109]: https://github.com/agentic-machinery/machinery/compare/v0.1.108...v0.1.109
 [0.1.108]: https://github.com/agentic-machinery/machinery/compare/v0.1.107...v0.1.108
