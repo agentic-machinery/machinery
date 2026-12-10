@@ -76,6 +76,65 @@ def codex_account(agent: str, explicit: str | None) -> dict:
     return {"codex_account": label}
 
 
+def agy_account(agent: str, explicit: str | None, *, mode: str | None, model: str | None,
+                review: bool = False) -> dict:
+    """The AGY account fields of a dispatch, checked before any task or worktree exists.
+
+    While the fleet has one AGY account (no agy_accounts.json) an unlabelled AGY dispatch records no
+    label, so its record is unchanged. Account ``b`` runs read-only Gemini work only: its login is a
+    second home, which only the read-only sandbox's private home can use without moving the worker's
+    own ``HOME`` (agy_accounts.py); its binding, private login and a clean environment are checked here.
+    """
+    import os
+
+    from lu_machinery.agent_runtime.agy_accounts import (
+        AgyAccountRefused,
+        agy_account_env,
+        agy_accounts_configured,
+        resolve_agy_account_label,
+    )
+
+    if agent != "agy":
+        if explicit is not None:
+            raise AgyAccountRefused("agy_account_seat_unsupported")
+        return {}
+    if explicit is None and not agy_accounts_configured():
+        return {}
+    label = resolve_agy_account_label(explicit)
+    if label != "a":
+        if review:  # a formal review keeps account a, as Claude and Codex reviews keep their default account
+            raise AgyAccountRefused("agy_account_review_unsupported")
+        if mode != "read-only":
+            raise AgyAccountRefused("agy_account_write_unsupported" if mode == "workspace-write"
+                                    else "agy_account_mode_unsupported")
+        if isinstance(model, str) and model.startswith(("claude-", "gpt-")):
+            raise AgyAccountRefused("agy_account_model_unsupported")
+        agy_account_env(label, os.environ)
+        if _agy_pool_held(label):
+            raise AgyAccountRefused("agy_account_pool_held")
+    return {"agy_account": label}
+
+
+def _agy_pool_held(label: str) -> bool:
+    """Whether the bound drain plan closes this AGY account's pool (``conserve``, #2216), pins included.
+
+    The dispatch meter applies a closure to write-capable runs only (``dispatch_admission._meter_defer``); a
+    bound account runs read-only, so its closure is checked here, the same way. An unreadable budget, like an
+    unreadable meter reading, holds nothing.
+    """
+    from lu_machinery.agent_runtime.agy_accounts import AGY_ACCOUNT_POOLS
+    from lu_machinery.dispatcher import pool_selector
+    from lu_machinery.fleet import credit_lane
+
+    try:
+        budget = pool_selector.read_budget()
+    except Exception:
+        return False
+    pools = budget.get("pools")
+    pool = pools.get(AGY_ACCOUNT_POOLS[label]) if isinstance(pools, dict) else None
+    return credit_lane.plan_closed({"pool_pace": pool if isinstance(pool, dict) else {}})
+
+
 def claude_account(agent: str, explicit: str | None) -> dict:
     """The resolved account fields recorded by dispatch v2.
 
@@ -124,6 +183,10 @@ def default_account(agent: str) -> tuple[str, str]:
             return resolve_dispatch_claude_account(None)
         except ClaudeAccountRefused as exc:
             raise ValueError(f"CLAUDE_ACCOUNT_REFUSED: {exc.code}") from None
+    if agent == "agy":
+        from lu_machinery.agent_runtime.agy_accounts import DEFAULT_AGY_ACCOUNT
+
+        return DEFAULT_AGY_ACCOUNT, "builtin"
     from lu_machinery.agent_runtime.codex_accounts import DEFAULT_CODEX_ACCOUNT
 
     return DEFAULT_CODEX_ACCOUNT, "builtin"
@@ -149,12 +212,16 @@ def account_refusal(agent: str, model: str, label: str, record: dict) -> str | N
             fields["claude_account_source"] = "pace"
             if claude_budget(label, None) is not None:
                 return "api_key_label"
+        elif agent == "agy":
+            fields = agy_account(agent, label, mode=record.get("mode"), model=model,
+                                 review=review_typed(record) or bool(record.get("risk")))
         else:
             fields = codex_account(agent, label)
         candidate = {**record, **fields}
         headroom.check_plan(agent, model, candidate, review=False)
         host_admission.check_credit(agent, model, fields.get("codex_account"))
-        headroom.check_runtime(agent, model, codex_account=fields.get("codex_account"))
+        headroom.check_runtime(agent, model, codex_account=fields.get("codex_account"),
+                               agy_account=fields.get("agy_account"))
     except Exception as exc:  # every gate's refusal excludes the label; its text is value-free
         return f"{type(exc).__name__}: {str(exc)[:200]}"
     return None

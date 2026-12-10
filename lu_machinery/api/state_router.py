@@ -34,6 +34,11 @@ from fastapi.responses import JSONResponse
 from lu_machinery import state_paths
 from lu_machinery.agent_identity import normalize_seat, seat_read_aliases
 from lu_machinery.agent_runtime.acp_health import probe_acp_health
+from lu_machinery.agent_runtime.agy_accounts import (
+    AGY_ACCOUNT_POOLS,
+    AGY_ACCOUNT_USAGE_KEYS,
+    agy_accounts_configured,
+)
 from lu_machinery.agent_runtime.attempt_boundary import (
     CLAUDE_API_KEY_ACCOUNT_LABELS,
     CLAUDE_SUBSCRIPTION_ACCOUNT_LABELS,
@@ -1027,7 +1032,7 @@ def _pool_view(
     }
     verdicts = panel_values.mapping(pool_pace.get("pools"))
     pools: dict[str, Any] = {}
-    for account, pool in subscriptions.POOL_IDS.items():
+    for account, pool in subscriptions.active_pool_ids().items():
         row = panel_values.mapping(rows.get(account))
         weekly = panel_values.mapping(row.get("weekly"))
         session = panel_values.mapping(row.get("session"))
@@ -1548,7 +1553,9 @@ def _compute_dispatch_routing_budget(
     cb_stale_sources: dict[str, float | None] = {}
     cb_had_any_before_notebook = False
     # ``codex`` refreshes account a (stored with ``codex:a``). ``codex:b`` is the other subscription.
-    refreshed_codexbar = refresh_provider_usage_data((*SUBSCRIPTION_LANES, "codex:b")) if fresh_codexbar else {}
+    refreshed_codexbar = refresh_provider_usage_data(
+        (*SUBSCRIPTION_LANES, "codex:b", *((AGY_ACCOUNT_USAGE_KEYS["b"],) if agy_accounts_configured() else ()))
+    ) if fresh_codexbar else {}
 
     for lane in SUBSCRIPTION_LANES:
         if lane == "cursor":
@@ -2145,11 +2152,20 @@ def _compute_dispatch_routing_budget(
     codex_b = {"codex:b": codex_accounts["codex:b"]}
     _apply_pool_pace(codex_b, pool_pace, rec_warnings if isinstance(rec_warnings, list) else warnings)
     _attach_routing_facts(codex_b, current_time=current_time, snapshot_stale=is_stale, usage_dir=usage_dir)
+    agy_accounts = _agy_account_rows(
+        current_time=current_time,
+        usage_dir=usage_dir,
+        is_stale=is_stale,
+        in_flight=pool_flight,
+        fresh_probe=refreshed_codexbar.get(AGY_ACCOUNT_USAGE_KEYS["b"]) if fresh_codexbar else None,
+    )
 
     return {
         "generated_at": _isoformat_z(current_time),
         "agents": agents,
         "codex_accounts": codex_accounts,
+        # Only while the fleet has two AGY accounts (agy_accounts.json): account a stays agents.gemini.
+        **({"agy_accounts": agy_accounts} if agy_accounts is not None else {}),
         "reset_reserve": reset_reserve,
         **({"subscriptions": pool_pace.get("subscriptions")} if include_subscriptions else {}),
         "pools": _pool_view(pool_pace, pool_flight, now=current_time, codex_accounts=codex_accounts),
@@ -2299,7 +2315,13 @@ def _in_flight_pool_key(agent: str, task: dict[str, Any], tasks_dir: Path | None
         return _CODEX_ACCOUNT_POOLS.get(raw, _UNATTRIBUTED_POOL)
     if agent in {"agy", "gemini"}:
         model = task.get("model")
-        return "agy:claude_gpt" if isinstance(model, str) and model.startswith(("claude-", "gpt-")) else "agy:gemini"
+        if isinstance(model, str) and model.startswith(("claude-", "gpt-")):
+            return "agy:claude_gpt"
+        raw = task.get("agy_account")
+        if raw is None and tasks_dir is not None and isinstance(task.get("task_id"), str):
+            raw = _task_file_field(tasks_dir, task["task_id"], "agy_account")
+        # Account b's own Gemini pool; an absent label is account a, as on every single-account record.
+        return AGY_ACCOUNT_POOLS["b"] if raw == "b" else "agy:gemini"
     if agent in {"grok", "cursor"}:
         return "grok"
     return None
@@ -2316,6 +2338,10 @@ def _task_codex_account(task: dict[str, Any], tasks_dir: Path | None) -> str:
 
 
 def _task_file_codex_account(tasks_dir: Path, task_id: str) -> object:
+    return _task_file_field(tasks_dir, task_id, "codex_account")
+
+
+def _task_file_field(tasks_dir: Path, task_id: str, field: str) -> object:
     if not task_id or task_id in {".", ".."} or "/" in task_id or "\\" in task_id:
         return None
     path = tasks_dir / f"{task_id}.json"
@@ -2332,7 +2358,7 @@ def _task_file_codex_account(tasks_dir: Path, task_id: str) -> object:
         return None
     if not isinstance(payload, dict):
         return None
-    return payload.get("codex_account")
+    return payload.get(field)
 
 
 def _codex_account_cap(budgets: dict[str, Any], account: str) -> float:
@@ -2460,6 +2486,56 @@ def _codex_subscription_rows(
     _attach_credit_states({"codex:b": b_row}, current_time=current_time, snapshot_stale=is_stale, usage_dir=usage_dir)
     b_row["reset_reserve"] = load_reset_reserve(now=current_time, codex_info=b_row, account="b-sub")
     return {"codex:a": a_row, "codex:b": b_row}, b_missing
+
+
+def _agy_account_rows(
+    *,
+    current_time: datetime,
+    usage_dir: Path | None,
+    is_stale: bool,
+    in_flight: Mapping[str, int | None] | None,
+    fresh_probe: dict[str, Any] | None,
+) -> dict[str, Any] | None:
+    """AGY account b's Gemini row, keyed by its pool; None while the fleet has one AGY account.
+
+    Account a keeps ``agents.gemini``. Account b's numbers come only from its own ``/usage`` probe
+    (``gemini:b``, run on its own home); a missing or failed probe leaves the row unknown, never a's.
+    """
+    if not agy_accounts_configured():
+        return None
+    pool = AGY_ACCOUNT_POOLS["b"]
+    probe = fresh_probe if isinstance(fresh_probe, dict) else get_provider_usage_data(AGY_ACCOUNT_USAGE_KEYS["b"])
+    row: dict[str, Any] = {
+        "agy_account": "b",
+        "status": "unknown",
+        "status_source": "weekly_pace",
+        "resets_at": None,
+        "remaining_pct": None,
+        "burn_pct_7d": None,
+        "in_flight": None if in_flight is None else in_flight.get(pool, 0),
+        "freshness": "unavailable",
+        "age_s": None,
+        "stale": False,
+    }
+    if not isinstance(probe, dict):
+        return {pool: row}
+    used = _capacity_used_pct(probe)
+    snapshot_stale = bool(probe.get("stale")) or is_stale
+    if used is not None:
+        row["status"] = _status_from_weekly_used(
+            used, probe, lane=AGY_ACCOUNT_USAGE_KEYS["b"], info={**probe, "codexbar": probe},
+            now=current_time, snapshot_stale=snapshot_stale, usage_dir=usage_dir,
+        )
+        row["burn_pct_7d"] = used
+        row["remaining_pct"] = 100.0 - used
+    row["resets_at"] = probe.get("weekly_resets_at")
+    row["codexbar"] = {key: probe.get(key) for key in _CODEXBAR_PUBLIC_FIELDS}
+    row["freshness"] = probe.get("freshness", "unavailable")
+    row["age_s"] = probe.get("age_s")
+    row["stale"] = bool(probe.get("stale"))
+    if probe.get("error_kind") == "need_login" or probe.get("failure_kind") == "need_login":
+        row["probe_state"] = "NEED_LOGIN"
+    return {pool: row}
 
 
 def compute_routing_budget(
@@ -2695,7 +2771,7 @@ def _age_codexbar_sources(
     stale_sources = dict(_as_mapping(diagnostics.get("codexbar_stale_sources")))
     agents = _as_mapping(served.get("agents"))
     merged_grok_cursor = credit_lane.grok_cursor_bindings_verified(agents.get("grok"), agents.get("cursor"))
-    for section in ("agents", "codex_accounts"):
+    for section in ("agents", "codex_accounts", "agy_accounts"):
         rows = dict(_as_mapping(served.get(section)))
         for lane, value in rows.items():
             row = _as_mapping(value)
@@ -3021,8 +3097,8 @@ _ROUTING_TIMES = frozenset({
     "target_at", "price_table_date", "window_started_at",
 })
 _ROUTING_CONTAINERS = frozenset({
-    "agents", "api_accounts", "codex_accounts", "codex_api_credit", "in_flight", "diagnostics", "recommendation",
-    "interactive", "agentic_pool", "health", "runtime", "codexbar", "windows", "provider_windows",
+    "agents", "api_accounts", "codex_accounts", "agy_accounts", "codex_api_credit", "in_flight", "diagnostics",
+    "recommendation", "interactive", "agentic_pool", "health", "runtime", "codexbar", "windows", "provider_windows",
     "primary", "secondary", "tertiary", "weekly", "five_hour", "session5h", "auto", "api", "grok_bot", "total", "session",
     "claude_accounts", "a", "b", "claude:a", "claude:b", "codex:a", "codex:b", "fleet_burn", "counts", "5m", "1h", "24h", "7d",
     "credit", "routing", "pace_deficit", "pool_pace", "notebook_report", "reset_reserve", "evidence", "reset_advice", "claude_usage", "claude_gpt_windows", "fable_weekly",
@@ -3050,6 +3126,7 @@ _ROUTING_ENUMS = {
     "lane": panel_values.AGENTS | {"codex:a", "codex:b"},
     "primary_agent_for_code": panel_values.AGENTS,
     "codex_account": {"sub", "b-sub", "api"},
+    "agy_account": {"a", "b"},
     "preferred_claude_account": {"a", "b"},
     "preferred_claude_account_reason": PREFERRED_CLAUDE_REASONS,
     "pace": {"reserve", "deficit", "on_pace", "ahead", "behind", "on_track"},

@@ -34,7 +34,8 @@ def check_plan(agent: str, model: str, record: dict, *, review: bool = False) ->
             raise ValueError(f"CLAUDE_ACCOUNT_REFUSED: {exc.code}") from None
     model_pause.refuse_paused_models(
         [model], policy=model_pause.policy_for_seat(
-            agent, review=review, plan_metered=not api_key, codex_account=record.get("codex_account")),
+            agent, review=review, plan_metered=not api_key, codex_account=record.get("codex_account"),
+            agy_account=record.get("agy_account")),
         used_pct=model_pause.account_used_pct(account),
     )
     from lu_machinery.dispatcher import checks
@@ -44,17 +45,19 @@ def check_plan(agent: str, model: str, record: dict, *, review: bool = False) ->
     model_pause.refuse_model_roles(model, roles, shadow=bool(trial))
 
 
-def check_runtime(agent: str, model: str, *, codex_account: str | None = None) -> None:
+def check_runtime(agent: str, model: str, *, codex_account: str | None = None, agy_account: str | None = None) -> None:
     """Stop before provider construction on the shared recent rate-limit reading.
 
     has_headroom owns the event window, threshold and LU_BYPASS_RATE_LIMIT
     override. ``codex_account`` is the task record's label, passed through
     with no further lookup: a Codex event counts only for that account.
+    ``agy_account`` is the AGY label the same way: account a's events never stop account b.
     A lane summary's unattributed headroom_blocked flag is never an
     account's plan meter.
     """
     unreadable = {"files": 0, "lines": 0, "records": 0}
-    ok, reason = usage.has_headroom(agent, model, unreadable=unreadable, codex_account=codex_account)
+    ok, reason = usage.has_headroom(
+        agent, model, unreadable=unreadable, codex_account=codex_account, agy_account=agy_account)
     if any(unreadable.values()):
         logging.getLogger(__name__).warning("Headroom check for %s/%s: unreadable usage records %s",
                                            agent, model, unreadable)

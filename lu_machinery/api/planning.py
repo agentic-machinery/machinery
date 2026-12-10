@@ -67,7 +67,7 @@ _SCORECARD_POOLS = {
     "claude-a": "claude:a", "claude-b": "claude:b", "codex-a": "codex:a", "codex-b": "codex:b",
     "agy": "agy:gemini", "agy-claude-gpt": "agy:claude_gpt", "grok-cursor": "grok",
 }
-_ALLOWANCE_POOLS = {"agy:gemini": "gemini", "agy:claude_gpt": "agy_claude"}
+_ALLOWANCE_POOLS = {"agy:gemini": "gemini", "agy:gemini:b": "gemini:b", "agy:claude_gpt": "agy_claude"}
 _METRICS = frozenset(f"lu_cto_pool_{field}" for field in (
     "left_percent", "reset_days", "burn_percent_per_hour", "required_burn_percent_per_hour",
 ))
@@ -762,7 +762,7 @@ def _time(raw: object) -> datetime | None:
 
 def forecast(snap: MeterSnapshot, rates: Mapping[str, Any], *, now: datetime) -> list[dict[str, Any]]:
     rows = []
-    for pool in subscriptions.POOL_IDS.values():
+    for pool in subscriptions.active_pool_ids().values():
         current, previous = snap.current.get(pool), snap.previous.get(pool)
         weekly = snap.weekly.get(pool, {})
         reset = _time(weekly.get("resets_at"))

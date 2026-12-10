@@ -1002,6 +1002,12 @@ def _no_host_claude_default_account(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 @pytest.fixture(autouse=True)
+def _no_host_agy_accounts(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Keep tests on one AGY account whatever the host binds (#2383); AGY account tests bind a fixture."""
+    monkeypatch.setenv("LU_AGY_ACCOUNTS_FILE", "")
+
+
+@pytest.fixture(autouse=True)
 def _no_host_usage_cache(monkeypatch: pytest.MonkeyPatch) -> None:
     """Keep routing and page tests off the host's usage cache; subscription tests point it at a fixture."""
     monkeypatch.setenv("LU_USAGE_CACHE_FILE", "")

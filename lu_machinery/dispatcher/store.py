@@ -195,6 +195,8 @@ def new_record(
             record["worktree_remote_url"] = None
     fields = ("task_id", "agent", "provider", "model", "effort", "mode", "claude_account", "codex_account")
     record.update({name: getattr(spec, name) for name in fields})
+    if spec.agy_account is not None:  # absent while the fleet has one AGY account: its records stay unchanged
+        record["agy_account"] = spec.agy_account
     from lu_machinery.dispatcher.watchdog import deadlines
 
     record.update(zip(("hard_timeout", "silence_timeout", "initial_response_timeout"), deadlines(spec.options), strict=True))

@@ -236,7 +236,10 @@ function cursorUsage(budget) {
 // Routing's pool view (routing-budget ``pools``): one row per pool the catalog routes to,
 // AGY's Claude/GPT quota as its own pool, with the same verdict the alerts read.
 const POOL_LABELS = {"claude:a": "Claude a", "claude:b": "Claude b", "codex:a": "Codex a", "codex:b": "Codex b",
-  "agy:gemini": "AGY Gemini", "agy:claude_gpt": "AGY Claude/GPT", grok: "Grok+Cursor"};
+  "agy:gemini": "AGY Gemini", "agy:gemini:b": "AGY b Gemini", "agy:claude_gpt": "AGY Claude/GPT", grok: "Grok+Cursor"};
+// AGY account b's pool exists only while the fleet has two AGY accounts (agy_accounts.json): it gets a burn-plan
+// row when the routing budget returns it, and a one-account fleet's page is unchanged.
+const OPTIONAL_POOLS = new Set(["agy:gemini:b"]);
 const POOL_IDS_BY_LABEL = Object.fromEntries(Object.entries(POOL_LABELS).map(([id, label]) => [label, id]));
 const POOL_VERDICTS = {
   weekly_used_up: "EXHAUSTED · weekly window used up",
@@ -286,7 +289,7 @@ function burnPlan(budget) {
   // A stale reading or a stale routing snapshot hides its figures, as the account table below does.
   const snapshotStale = budget.diagnostics?.stale === true;
   const hidden = text("hidden (stale reading)", "muted");
-  const rows = Object.entries(POOL_LABELS).map(([id, label]) => {
+  const rows = Object.entries(POOL_LABELS).filter(([id]) => !OPTIONAL_POOLS.has(id) || Object.hasOwn(pools, id)).map(([id, label]) => {
     const pool = pools[id] || {status: "unknown", pace_reason: "no_account_row"};
     const freeResets = resetCreditsCell(pool.reset_credits, snapshotStale);
     const flight = snapshotStale ? hidden

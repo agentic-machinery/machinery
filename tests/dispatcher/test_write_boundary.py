@@ -1597,6 +1597,39 @@ def test_the_boundary_starts_only_the_native_grok_build_and_records_its_requeste
     assert build["stable"] is False
 
 
+@pytest.mark.parametrize("view", ["inside_home", "outside_home", "relative"])
+def test_a_bound_agy_accounts_login_is_never_in_a_workers_view(primary, monkeypatch, tmp_path, view):
+    """Defect class (#2383): a native worker in this boundary can read AGY account b's login (the second Gemini
+    subscription), because its binding lies outside the view's masks, or a relative binding resolves elsewhere
+    here, and the canary only checks masked paths."""
+    from lu_machinery.agent_runtime.agy_accounts import LOGIN_PARTS
+
+    home = Path(os.environ["HOME"])
+    inside_home = view != "outside_home"
+    b_home = home / "agy-b" if inside_home else tmp_path / "agy-b"  # the fixture keeps tmp_path in view
+    login_b = b_home.joinpath(*LOGIN_PARTS)
+    login_b.parent.mkdir(parents=True)
+    login_b.write_text("fixture-login-b")
+    binding = tmp_path / "agy_accounts.json"
+    binding.write_text(json.dumps({"schema_version": 1, "accounts": {"b": {"agy_home": str(b_home)}}}))
+    binding.chmod(0o600)  # a private binding, as the runbook writes it (any umask)
+    # The worker's environment carries no binding (environment.child_env); the launcher passes the supervisor's as
+    # host context (test_agy_accounts pins that), which the boundary applies to itself only.
+    monkeypatch.setenv("LU_AGY_ACCOUNTS_FILE", "")
+    monkeypatch.delenv("LU_AGY_ACCOUNTS_FILE")
+    host_binding = binding.name if view == "relative" else binding
+    code, receipt = _run(primary, f"! test -e {login_b}", "--host-env", f"LU_AGY_ACCOUNTS_FILE={host_binding}")
+    probe = {"op": "stat", "path": str(login_b), "expect_any": ["ENOENT"]}
+    if view == "relative":  # no directory here names the file the dispatcher admitted: refused before any view
+        assert code == write_boundary.REFUSED and receipt["reason"] == "LU_AGY_ACCOUNTS_FILE is relative", receipt
+    elif inside_home:
+        assert code == 0 and receipt["status"] == "ran" and receipt["canary"]["passed"], receipt
+        assert {**probe, "outcome": "ENOENT"} in receipt["canary"]["probes"]
+    else:  # a binding the masks miss refuses the run; it never starts with that login readable
+        assert code == write_boundary.REFUSED and receipt["status"] != "ran", receipt
+        assert f"stat {login_b} gave OK" in receipt["reason"]
+
+
 def test_the_grok_login_is_projected_as_a_login_directory(tmp_path):
     """Defect class (#2133): the boundary binds the host ~/.grok whole (sessions, config, hooks) or follows a
     planted link, instead of a task-local copy of the login file saved back after the run."""
