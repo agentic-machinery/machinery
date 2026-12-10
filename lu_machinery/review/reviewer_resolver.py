@@ -858,8 +858,14 @@ def _catalog_ladder(risk: str) -> tuple[tuple[ReviewerCandidate, ...], ...]:
     return _current_derived_views()[1][risk]
 
 
+def _live_scheduler_policy() -> dict[str, Any]:
+    policy = _current_catalog()["review_scheduler"]
+    assert isinstance(policy, dict)
+    return policy
+
+
 REVIEW_LADDERS: dict[str, tuple[tuple[ReviewerCandidate, ...], ...]] = _LiveCatalogDict(_live_review_ladders)
-_SCHEDULER_POLICY: dict[str, Any] = _LiveCatalogDict(_scheduler_policy)
+_SCHEDULER_POLICY: dict[str, Any] = _LiveCatalogDict(_live_scheduler_policy)
 
 # Compatibility constants for direct candidate evaluation and callers that
 # explicitly imported the old default. Medium is the balanced default risk.
@@ -1542,7 +1548,7 @@ def _agy_account_usable(candidate: ReviewerCandidate) -> bool:
     from lu_machinery.agent_runtime.agy_accounts import AgyAccountRefused, agy_account_env
     from lu_machinery.review.role_resolution import invocation_agy_account
 
-    label = invocation_agy_account(candidate.invocation)
+    label = invocation_agy_account(candidate.invocation, resolve_default=True)
     try:
         agy_account_env(label, os.environ)
     except AgyAccountRefused:

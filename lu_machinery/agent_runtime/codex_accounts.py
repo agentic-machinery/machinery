@@ -69,7 +69,10 @@ def resolve_dispatch_codex_account(
     from lu_machinery.config_layer.agent_defaults import default_account_setting
 
     cfg_label, overridden = default_account_setting("codex", env=environ)
-    return resolve_codex_account_label(cfg_label), ("config-override" if overridden else "builtin")
+    resolved = resolve_codex_account_label(cfg_label)
+    if resolved not in CODEX_SUBSCRIPTION_ACCOUNTS:
+        raise CodexAccountRefused("codex_account_default_not_subscription")
+    return resolved, ("config-override" if overridden else "builtin")
 
 
 def _load_bindings(environ: Mapping[str, str] | None) -> dict[str, CodexAccountBinding]:

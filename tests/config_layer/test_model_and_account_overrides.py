@@ -30,7 +30,7 @@ from lu_machinery.dispatcher.providers import agy as agy_provider
 from lu_machinery.dispatcher.providers import opencode as opencode_provider
 from lu_machinery.fleet import routing_policy
 from lu_machinery.fleet.claude_account_lane import ClaudeAccount
-from lu_machinery.review import ukrainian_seats
+from lu_machinery.review import reviewer_scheduler, ukrainian_seats
 from lu_machinery.review.reviewer_resolver import REVIEW_CANDIDATES, ResolverInputs, resolve_reviewer
 
 
@@ -200,19 +200,53 @@ def test_agent_defaults_override_updates_claude_codex_agy_default_accounts_and_r
         "source": "override:agent_defaults.yaml",
     }
 
+    # Resolver account buckets must agree with dispatch defaults under codex/agy overrides (no divergence).
+    assert reviewer_scheduler.codex_account_key(REVIEW_CANDIDATES["openai_frontier"]) == "codex:b"
+    assert reviewer_scheduler.agy_account_key(REVIEW_CANDIDATES["gemini-4-neon-high"]) == "agy:gemini:b"
+
     # Removing the file restores packaged defaults.
     override_path.unlink()
     assert admission.default_account("claude") == ("a", "builtin")
     assert admission.default_account("codex") == ("sub", "builtin")
     assert admission.default_account("agy") == ("a", "builtin")
+    assert reviewer_scheduler.codex_account_key(REVIEW_CANDIDATES["openai_frontier"]) == "codex:a"
+    assert reviewer_scheduler.agy_account_key(REVIEW_CANDIDATES["gemini-4-neon-high"]) is None
 
 
 @pytest.mark.parametrize(
     ("yaml_body", "expected_key"),
     [
         ("accounts:\n  claude:\n    default: kk\n", "accounts.claude.default"),
+        (
+            "accounts:\n  claude:\n    subscription_labels: [a, kk]\n    default: kk\n",
+            "accounts.claude.subscription_labels",
+        ),
         ("accounts:\n  codex:\n    default: api\n", "accounts.codex.default"),
+        (
+            "accounts:\n  codex:\n    subscription_accounts: [sub, api]\n    default: api\n",
+            "accounts.codex.subscription_accounts",
+        ),
         ("accounts:\n  agy:\n    default: z\n", "accounts.agy.default"),
+        (
+            "opencode:\n  openrouter_providers: [fireworks/eu]\n",
+            "opencode.openrouter_providers[0]",
+        ),
+        (
+            "agent_aliases:\n  codex: opencode\n",
+            "agent_aliases.codex",
+        ),
+        (
+            "agents:\n  grok:\n    allowed_models: [grok-4.6]\n",
+            "agents.grok.allowed_models[0]",
+        ),
+        (
+            "ukrainian_seats:\n  anthropic_model: claude-nonexistent-9\n",
+            "ukrainian_seats.anthropic_model",
+        ),
+        (
+            "merge_mode: replace\nschema_version: 1\naccounts:\n  claude:\n    default: a\n    subscription_labels: [a]\n    api_key_labels: [kk]\n  codex:\n    default: sub\n    bound_accounts: [b-sub]\n    subscription_accounts: [sub, b-sub]\n    aliases: {}\n  agy:\n    default: a\n    bound_accounts: [b]\nagents:\n  claude:\n    default_model: claude-sonnet-5-5\nopencode:\n  default_endpoint: deepseek\n  models:\n    deepseek: deepseek/deepseek-flash\n  openrouter_providers: [fireworks/us]\n  openrouter_variant: high\n  savant_default_effort: high\nukrainian_seats:\n  anthropic_model: claude-opus-5-5\nai_llm:\n  claude_model_ladder: [claude-opus-5-5]\n  agy_gemini_model: gemini-4-hydrogen-medium\nagent_aliases: {}\n",
+            "agents",
+        ),
     ],
 )
 def test_agent_defaults_rejects_api_key_or_unknown_account_as_fleet_default(
@@ -221,7 +255,7 @@ def test_agent_defaults_rejects_api_key_or_unknown_account_as_fleet_default(
     yaml_body: str,
     expected_key: str,
 ) -> None:
-    """Defect class: invalid or paid API-key account promoted to fleet default silently instead of failing loudly."""
+    """Defect class: invalid/API-key fleet defaults, non-US OpenRouter providers, shadowed canonical agents, retired allowlists, or incomplete replace overrides pass schema validation."""
     override_dir = _make_override_dir(tmp_path)
     monkeypatch.setenv(CONFIG_DIR_ENV, str(override_dir))
     override_path = _write_override(override_dir, "agent_defaults.yaml", yaml_body)
@@ -230,6 +264,18 @@ def test_agent_defaults_rejects_api_key_or_unknown_account_as_fleet_default(
         admission.default_account("claude")
     assert str(override_path) in str(exc_info.value)
     assert exc_info.value.key_path == expected_key
+
+
+def test_codex_dispatch_default_refuses_non_subscription_label_defense_in_depth(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Defect class: codex dispatch default accepts an API-key route if default_account_setting returns one."""
+    monkeypatch.setattr(
+        "lu_machinery.config_layer.agent_defaults.default_account_setting",
+        lambda agent, env=None: ("api", True),
+    )
+    with pytest.raises(codex_accounts.CodexAccountRefused, match="codex_account_default_not_subscription"):
+        codex_accounts.resolve_dispatch_codex_account(None)
 
 
 def test_agent_defaults_override_updates_adapter_and_provider_model_defaults_live(
@@ -262,7 +308,7 @@ def test_agent_defaults_override_updates_adapter_and_provider_model_defaults_liv
             "  grok:\n"
             "    default_model: grok-4.7\n"
             "    default_effort: medium\n"
-            "    allowed_models: [grok-4.7, grok-4.8]\n"
+            "    allowed_models: [grok-4.7]\n"
             "opencode:\n"
             "  default_endpoint: openrouter\n"
             "agent_aliases:\n"

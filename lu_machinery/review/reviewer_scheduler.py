@@ -55,25 +55,25 @@ def _optional_integer(value: object) -> int | None:
 
 
 def codex_account_key(candidate: Any) -> str | None:
-    """The usage bucket named by the dispatch invocation; omitted means account a."""
+    """The usage bucket named by the dispatch invocation; omitted resolves the live default account."""
     if candidate.route != "codex":
         return None
     from lu_machinery.review.role_resolution import invocation_codex_account
 
-    label = invocation_codex_account(getattr(candidate, "invocation", ""))
+    label = invocation_codex_account(getattr(candidate, "invocation", ""), resolve_default=True)
     if label not in {"sub", "b-sub"}:
         raise ValueError("Codex review requires a subscription account")
     return "codex:b" if label == "b-sub" else "codex:a"
 
 
 def agy_account_key(candidate: Any) -> str | None:
-    """Account b's routing pool when the invocation names ``--agy-account b``; account a (the default) is None."""
+    """Account b's routing pool when the invocation or live default resolves to account b; account a is None."""
     if candidate.route != "agy":
         return None
     from lu_machinery.agent_runtime.agy_accounts import DEFAULT_AGY_ACCOUNT, agy_pool
     from lu_machinery.review.role_resolution import invocation_agy_account
 
-    label = invocation_agy_account(getattr(candidate, "invocation", ""))
+    label = invocation_agy_account(getattr(candidate, "invocation", ""), resolve_default=True)
     return None if label == DEFAULT_AGY_ACCOUNT else agy_pool(label, candidate.concrete_model)
 
 
@@ -91,6 +91,7 @@ def bind_agy_review_account(candidate: Any, snapshot: Mapping[str, object] | Non
 
     if (candidate.route != "agy" or is_claude_gpt_model(candidate.concrete_model)
             or "--agy-account" in getattr(candidate, "invocation", "")
+            or agy_account_key(candidate) is not None
             or not isinstance(snapshot, Mapping) or not isinstance(snapshot.get("agents"), Mapping)):
         return candidate
     pool = AGY_ACCOUNT_POOLS["b"]
@@ -143,6 +144,8 @@ def _candidate_pool(candidate: Any) -> str | None:
         return None
     if candidate.route == "codex":
         return codex_account_key(candidate)
+    if agy_pool_key := agy_account_key(candidate):
+        return agy_pool_key
     meter = subscription_meter(candidate.route, model=candidate.concrete_model)
     return meter_pool(meter) if meter is not None else None
 
