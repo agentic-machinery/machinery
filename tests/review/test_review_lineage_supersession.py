@@ -332,6 +332,31 @@ def test_a_later_same_seat_approve_supersedes_an_unpublished_rejection_and_keeps
 
 
 @pytest.mark.parametrize(
+    "typing,admitted",
+    [
+        pytest.param({}, True, id="unpublished-lesson-check-blocks-the-lineage-gate"),
+        pytest.param({"pr": 978}, False, id="role-exclusion-swallows-an-unpublished-v2-pr-review-dispatch"),
+    ],
+)
+def test_only_an_unpublished_run_of_another_role_leaves_the_lineage(typing, admitted):
+    """Defect classes (#2404): an unpublished lesson check (version 2, ``research_role`` reviewer, no PR-review
+    typing) on the PR branch blocks the lineage gate; the role exclusion swallows an unpublished version 2 PR
+    review dispatch."""
+    check, _ = review("lesson-check", EARLY, ORPHAN_REJECTION, minute=1, family="anthropic", publish=False)
+    del check.record["review_profile"]
+    check.record.update(
+        schema_version=2, research_role="reviewer", research_task_family="ukrainian-review",
+        review_branch="codex/topic", mode="read-only", **typing,
+    )
+    approval = review("sol-r2", APPROVED, "VERDICT: APPROVE", minute=2)
+    if admitted:
+        assert lineage((check, None), approval) == (["openai"], [])
+    else:
+        with pytest.raises(LineageRefused, match="review task lesson-check finished but its verdict is unpublished"):
+            lineage((check, None), approval)
+
+
+@pytest.mark.parametrize(
     "seat", [{"family": "anthropic"}, {"profile": "ukrainian"}], ids=["other-family", "other-profile"]
 )
 def test_another_seats_verdict_supersedes_nothing(seat):
