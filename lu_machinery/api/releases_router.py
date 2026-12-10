@@ -29,7 +29,7 @@ from .panel_values import isoformat_z, mapping, number, rows, timestamp
 router = APIRouter(tags=["releases"])
 _PAGE_SIZE = 10
 _GITHUB_TIMEOUT = 3.0
-_VERSION = re.compile(r"[0-9]{1,9}\.[0-9]{1,9}\.[0-9]{1,9}")
+_VERSION = re.compile(r"(?:0|[1-9][0-9]{0,8})(?:\.(?:0|[1-9][0-9]{0,8})){2}")
 _DIGEST = re.compile(r"[0-9a-f]{64}")
 _COMMIT = re.compile(r"\A\n*- Commit: `([0-9a-f]{40})`\s*$", re.MULTILINE)
 _CANARY = re.compile(r"^- Review-contract canary at `([0-9a-f]{40})`: (.+); receipt check passed\.$", re.MULTILINE)
@@ -79,7 +79,7 @@ def _repo(key: str) -> str | None:
         return None
 
 
-def _release_repository(ctx: MonitorContext = Depends(get_ctx)) -> str | None:
+def _release_repository(ctx: MonitorContext) -> str | None:
     # Fixture contexts cannot call live GitHub or Prometheus services.
     return _repo("machinery") if ctx.root is None else None
 
@@ -311,10 +311,11 @@ def _project_releases(
 @router.get("/api/releases/v1")
 def list_releases(
     response: Response, ctx: MonitorContext = Depends(get_ctx),
-    repo: str | None = Depends(_release_repository), page: int = Query(1, ge=1, le=1000),
+    page: int = Query(1, ge=1, le=1000),
 ) -> dict:
     response.headers["Cache-Control"] = "no-store"
-    result = _github(f"repos/{repo}/releases?per_page={_PAGE_SIZE}&page={page}") if repo else None
+    repo = _release_repository(ctx)
+    result = _github(f"repos/{repo}/releases?per_page={_PAGE_SIZE}&page={int(page)}") if repo else None
     if not repo or result is None or not isinstance(result.body, list):
         return {"availability": "unknown", "releases": [], "next_page": None}
     candidates = [(v, raw) for raw in rows(result.body, _PAGE_SIZE) if (v := _release_version(raw))]
@@ -328,11 +329,13 @@ def list_releases(
 @router.get("/api/releases/v1/{version}")
 def release_detail(
     version: str, response: Response, ctx: MonitorContext = Depends(get_ctx),
-    repo: str | None = Depends(_release_repository),
 ) -> dict:
     response.headers["Cache-Control"] = "no-store"
     if not _VERSION.fullmatch(version):
         raise HTTPException(404, "Release not found")
+    # Rebuild the GitHub tag from integers before the shared client forms its argv.
+    version = ".".join(str(int(part)) for part in version.split("."))
+    repo = _release_repository(ctx)
     result = _github(f"repos/{repo}/releases/tags/v{version}") if repo else None
     if not repo or result is None:
         return {"availability": "unknown", "release": None}

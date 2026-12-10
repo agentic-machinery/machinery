@@ -95,7 +95,7 @@ def release_monitor(tmp_path, monkeypatch):
     (receipt_dir / "claude.json").write_text(json.dumps({**receipt, "route": "claude", "head": "e" * 40}),
                                             encoding="utf-8")
     app = create_app(context, product=EMPTY)
-    app.dependency_overrides[releases_router._release_repository] = lambda: REPOS["machinery"]
+    monkeypatch.setattr(releases_router, "_release_repository", lambda ctx: REPOS["machinery"])
     return TestClient(app), searches, entries, vector
 
 
@@ -110,6 +110,8 @@ def test_isolated_release_context_cannot_contact_live_sources(tmp_path, monkeypa
     client = TestClient(create_app(fixture_context(tmp_path), product=EMPTY))
     assert client.get("/api/releases/v1").json() == {"availability": "unknown", "releases": [], "next_page": None}
     assert client.get(f"/api/releases/v1/{VERSION}").json() == {"availability": "unknown", "release": None}
+    assert client.get("/api/releases/v1?page=1001").status_code == 422
+    assert client.get("/api/releases/v1/00.1.112").status_code == 404
 
 
 def test_release_api_does_not_promote_unreadable_or_mismatched_evidence(release_monitor):
