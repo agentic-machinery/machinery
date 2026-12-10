@@ -246,8 +246,23 @@ def _validate_review_budget_policy(data: Any, file_path: Path) -> None:
 
 
 _REVIEW_TIER_LIST_KEYS = frozenset({"high", "ukrainian-content", "trivial", "low"})
-_REVIEW_TIER_DEFAULT_VALUES = frozenset({"low", "medium", "high"})
+_REVIEW_TIER_DEFAULT_VALUES = frozenset({"medium", "high"})
 _REVIEW_TIER_RELEASE_KINDS = frozenset({"machinery-lock"})
+
+
+def _packaged_review_tiers() -> dict[str, Any] | None:
+    """Return the packaged ``review_tiers.yaml`` baseline so runtime overrides can only narrow gates."""
+    import yaml
+
+    from lu_machinery.config_layer.loader import packaged_config_path
+
+    tiers_path = packaged_config_path("review_tiers.yaml")
+    if not tiers_path.is_file():
+        return None
+    raw = yaml.safe_load(tiers_path.read_text(encoding="utf-8"))
+    if not isinstance(raw, dict):
+        return None
+    return raw
 
 
 def _validate_review_tiers(data: Any, file_path: Path) -> None:
@@ -270,12 +285,15 @@ def _validate_review_tiers(data: Any, file_path: Path) -> None:
         required=_REVIEW_TIER_LIST_KEYS,
         allowed=_REVIEW_TIER_LIST_KEYS,
     )
+    validated_tiers: dict[str, list[str]] = {}
     for tier_name in sorted(_REVIEW_TIER_LIST_KEYS):
         items = _require_list(tiers[tier_name], file_path, f"tiers.{tier_name}")
         if not items:
             _fail(file_path, f"tiers.{tier_name}", "must be a non-empty list of path patterns")
-        for idx, pat in enumerate(items):
+        validated_tiers[tier_name] = [
             _require_str(pat, file_path, f"tiers.{tier_name}[{idx}]")
+            for idx, pat in enumerate(items)
+        ]
     versions = _require_dict(root["release_version_files"], file_path, "release_version_files")
     if not versions:
         _fail(file_path, "release_version_files", "must be a non-empty mapping")
@@ -288,6 +306,40 @@ def _validate_review_tiers(data: Any, file_path: Path) -> None:
                 file_path,
                 f"release_version_files.{rel_path}",
                 f"must be one of {sorted(_REVIEW_TIER_RELEASE_KINDS)}, got {kind_str!r}",
+            )
+    packaged = _packaged_review_tiers()
+    if packaged is not None:
+        pkg_tiers = packaged.get("tiers")
+        if isinstance(pkg_tiers, dict):
+            for stricter in ("high", "ukrainian-content"):
+                pkg_patterns = pkg_tiers.get(stricter)
+                if isinstance(pkg_patterns, list):
+                    missing = [p for p in pkg_patterns if p not in validated_tiers[stricter]]
+                    if missing:
+                        _fail(
+                            file_path,
+                            f"tiers.{stricter}",
+                            f"runtime override may only narrow review tiers; cannot remove packaged {stricter!r} "
+                            f"pattern(s): {missing[:3]}",
+                        )
+            for looser in ("trivial", "low"):
+                pkg_patterns = pkg_tiers.get(looser)
+                if isinstance(pkg_patterns, list):
+                    pkg_set = set(pkg_patterns)
+                    added = [p for p in validated_tiers[looser] if p not in pkg_set]
+                    if added:
+                        _fail(
+                            file_path,
+                            f"tiers.{looser}",
+                            f"runtime override may only narrow review tiers; cannot widen {looser!r} "
+                            f"with pattern(s): {added[:3]}",
+                        )
+        pkg_versions = packaged.get("release_version_files")
+        if isinstance(pkg_versions, dict) and versions != pkg_versions:
+            _fail(
+                file_path,
+                "release_version_files",
+                "runtime override cannot alter packaged release_version_files",
             )
 
 

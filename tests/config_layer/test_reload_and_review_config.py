@@ -296,6 +296,50 @@ def test_review_tiers_override_live_reload_removal_and_fail_closed(
     assert tiers.classify_pr_files(ordinary_row) == "medium"
 
 
+def test_review_tiers_override_cannot_widen_merge_gate(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Defect class: runtime review_tiers.yaml override lowers ordinary code to low/trivial or drops high patterns."""
+    override_dir = _make_override_dir(tmp_path)
+    monkeypatch.setenv(CONFIG_DIR_ENV, str(override_dir))
+    tiers.clear_table_cache()
+
+    script_row = [{"filename": "scripts/foo.py", "status": "modified"}]
+    readme_row = [{"filename": "README.md", "status": "modified"}]
+    assert tiers.classify_pr_files(script_row, repository="agentic-machinery/machinery") == "medium"
+    assert tiers.classify_pr_files(readme_row, repository="agentic-machinery/machinery") == "trivial"
+
+    # Narrowing trivial (removing README.md while keeping another packaged trivial entry) is allowed.
+    override = _write_override(
+        override_dir,
+        "review_tiers.yaml",
+        "tiers:\n  trivial:\n    - LICENSE\n",
+    )
+    assert tiers.classify_pr_files(readme_row, repository="agentic-machinery/machinery") == "low"
+
+    # Every widening attempt must be refused by load_config and fail closed to 'high' in classify_pr_files.
+    widening_cases = (
+        ("default: low\n", "default"),
+        ("default: low\ntiers:\n  trivial:\n    - scripts/**\n", "default"),
+        ("tiers:\n  trivial:\n    - README.md\n    - scripts/**\n", "tiers.trivial"),
+        ("tiers:\n  low:\n    - docs/**\n    - scripts/**\n", "tiers.low"),
+        ("tiers:\n  high:\n    - .github/**\n", "tiers.high"),
+        ("tiers:\n  ukrainian-content:\n    - curriculum/**\n", "tiers.ukrainian-content"),
+        ("release_version_files:\n  scripts/foo.py: machinery-lock\n", "release_version_files"),
+    )
+    for body, expected_key in widening_cases:
+        override.write_text(body, encoding="utf-8")
+        with pytest.raises(ConfigOverrideError) as exc_info:
+            load_config("review_tiers.yaml", override_dir=override_dir)
+        assert exc_info.value.key_path == expected_key
+        assert tiers.classify_pr_files(script_row, repository="agentic-machinery/machinery") == "high"
+
+    override.unlink()
+    assert tiers.classify_pr_files(script_row, repository="agentic-machinery/machinery") == "medium"
+    assert tiers.classify_pr_files(readme_row, repository="agentic-machinery/machinery") == "trivial"
+
+
 def test_review_budget_policy_overrides_rounds_and_recent_window_live(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
