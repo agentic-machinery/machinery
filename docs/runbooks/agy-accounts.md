@@ -14,8 +14,8 @@ therefore a second home directory that holds its own login.
 
 - **Account a** is the user's own home. It keeps today's behaviour, pools `agy:gemini` and
   `agy:claude_gpt`.
-- **Account b** is bound in the private file `agy_accounts.json` (in the learn-ukrainian
-  user config directory; `LU_AGY_ACCOUNTS_FILE` overrides it, empty means none). Its pools
+- **Account b** is bound in the private file `agy_accounts.json` (in the machinery
+  [user config directory](user-config-directory.md); `LU_AGY_ACCOUNTS_FILE` overrides it, empty means none). Its pools
   are `agy:gemini:b` and `agy:claude_gpt:b`. The Monitor and the dispatcher each read the binding in their own
   environment, so keep it at the default location (or set the same absolute override for
   both). `dispatch` makes a relative override absolute in its own directory before admission;
@@ -132,7 +132,7 @@ Run these as the fleet user on the host. Never print or copy the login file.
    must show the second subscription's quota.
 5. Write the binding, mode 600:
    `{"schema_version": 1, "accounts": {"b": {"agy_home": "<agy-b-home>"}}}`
-   to `agy_accounts.json` in the learn-ukrainian user config directory.
+   to `agy_accounts.json` in the machinery [user config directory](user-config-directory.md).
 6. With a release that carries this change deployed, the Monitor's scheduler probes
    `gemini:b` on its next refresh (it reads the binding file on every refresh; no restart).
    Confirm `/api/state/routing-budget` has `agy_accounts["agy:gemini:b"]` with a fresh

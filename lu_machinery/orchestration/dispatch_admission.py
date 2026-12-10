@@ -161,7 +161,7 @@ from typing import Any
 if __package__ in (None, ""):  # run as a file: put the repository root on sys.path
     sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 from lu_machinery import config
-from lu_machinery.common import json_depth, test_slots
+from lu_machinery.common import json_depth, test_slots, user_config
 from lu_machinery.orchestration import admission_shadow, pool_headroom, product_policy, task_record_store, worktree_prep
 from lu_machinery.orchestration.dispatch_isolation import SLICE_UNIT, slice_usage_clause
 
@@ -998,27 +998,32 @@ def admission_env_file(environ: Mapping[str, str], *, live: bool) -> Path | None
     """The deployment env file to read, or ``None``.
 
     ``DISPATCH_ADMISSION_ENV_FILE`` wins (empty means none). Otherwise the live
-    environment uses ``$XDG_CONFIG_HOME/learn-ukrainian/dispatch-admission.env``
-    (the home config directory when unset); an explicit mapping without the
-    variable reads none.
+    environment uses ``dispatch-admission.env`` in the machinery user config
+    directory (``lu_machinery.common.user_config``); an explicit mapping without
+    the variable reads none.
     """
     if ENV_ADMISSION_FILE in environ:
         raw = environ[ENV_ADMISSION_FILE].strip()
         return Path(raw).expanduser() if raw else None
     if not live:
         return None
-    base = environ.get("XDG_CONFIG_HOME") or str(Path.home() / ".config")
-    return Path(base) / "learn-ukrainian" / ADMISSION_ENV_FILE_NAME
+    return user_config.config_path(ADMISSION_ENV_FILE_NAME, environ)
 
 
 def read_admission_env_file(path: Path | None) -> dict[str, str]:
-    """Threshold variables from a deployment env file; missing or unreadable reads as empty."""
+    """Threshold variables from a deployment env file; an absent file reads as empty.
+
+    Only "no such file" is absent (``user_config.absent``). A present file that cannot be read raises
+    ``ValueError``, so admission refuses instead of applying the built-in limits.
+    """
     if path is None:
         return {}
     try:
         text = path.read_text(encoding="utf-8")
-    except OSError:
-        return {}
+    except OSError as exc:
+        if user_config.absent(path):
+            return {}
+        raise ValueError(f"the deployment env file {path.name} is present but cannot be read ({exc.strerror})") from None
     return parse_admission_env(text, _THRESHOLD_ENV_NAMES)
 
 

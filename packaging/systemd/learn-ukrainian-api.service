@@ -8,7 +8,7 @@ Type=simple
 WorkingDirectory=@REPO_ROOT@
 Environment=MONITOR_INSTANCE_ID=%H
 Environment=PYTHONUNBUFFERED=1
-# Optional: EnvironmentFile=-%h/.config/learn-ukrainian/monitor.env
+# Optional: EnvironmentFile=-%h/.config/machinery/monitor.env
 # (MONITOR_OCCUPANCY_HOST_IDS=canonical=opaque-id,...). Never put IPs or SSH
 # hostnames in the JSON; default glance opaque id is host-teacher (+ mac-operator).
 # The installed lu_machinery release serves the app; it reads its roots from the

@@ -1900,12 +1900,12 @@ def test_env_file_is_optional_and_can_be_disabled(tmp_path, monkeypatch):
     # An explicit mapping without the variable reads no file; the live default is XDG-based.
     assert adm.admission_env_file({}, live=False) is None
     assert adm.admission_env_file({"XDG_CONFIG_HOME": str(tmp_path)}, live=True) == (
-        tmp_path / "learn-ukrainian" / adm.ADMISSION_ENV_FILE_NAME
+        tmp_path / "machinery" / adm.ADMISSION_ENV_FILE_NAME
     )
 
 
 def test_live_thresholds_read_the_default_env_file(tmp_path, monkeypatch):
-    target = tmp_path / "learn-ukrainian" / adm.ADMISSION_ENV_FILE_NAME
+    target = tmp_path / "machinery" / adm.ADMISSION_ENV_FILE_NAME
     target.parent.mkdir()
     target.write_text(f"{adm.ENV_MAX_LOAD_PER_CPU}=0.5\n", encoding="utf-8")
     monkeypatch.delenv(adm.ENV_ADMISSION_FILE, raising=False)

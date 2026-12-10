@@ -78,11 +78,72 @@ DS_FALLBACK_MAX=3221225472
 DS_FALLBACK_SWAP=536870912
 DS_FALLBACK_PYTEST_WORKERS=2
 
+driver_scope_absent() {
+  # True only where lstat(2) of the absolute path would fail with "no such file", the one absence
+  # lu_machinery/common/user_config.py accepts. The path is resolved one component at a time, as the
+  # kernel does: a link before the last component is followed, and every directory passed through must
+  # be a searchable directory. A component missing from a searchable directory is "no such file"; any
+  # other outcome (no search permission, not a directory, a link loop) is a lookup error, so the
+  # entry counts as present and the reader meets that error.
+  local rest="$1" dir="" part target hops=0
+  case "$rest" in /*) ;; *) return 1 ;; esac
+  while :; do
+    rest="${rest#/}"
+    [ -n "$rest" ] || return 1
+    part="${rest%%/*}"
+    if [ "$part" = "$rest" ]; then rest=""; else rest="${rest#*/}"; fi
+    case "$part" in
+      ""|.) continue ;;
+      ..) dir="${dir%/*}"; continue ;;
+    esac
+    if [ -z "$rest" ]; then
+      # The last component itself is looked up without following a link.
+      if [ -e "$dir/$part" ] || [ -L "$dir/$part" ]; then return 1; fi
+      return 0
+    fi
+    if [ -L "$dir/$part" ]; then
+      hops=$((hops + 1))
+      [ "$hops" -le 40 ] || return 1
+      target="$(readlink -- "$dir/$part")" || return 1
+      case "$target" in /*) dir="" ;; esac
+      rest="${target%/}/$rest"
+      continue
+    fi
+    if [ ! -e "$dir/$part" ]; then return 0; fi
+    [ -d "$dir/$part" ] && [ -x "$dir/$part" ] || return 1
+    dir="$dir/$part"
+  done
+}
+
+driver_scope_config_file() {
+  # LU_DRIVER_SCOPE_CONFIG, else driver-scope.env in the machinery user config directory, read from the
+  # old learn-ukrainian directory only while the new one has no such entry (one release, #2405). This
+  # mirrors lu_machinery/common/user_config.py, which a launcher shell cannot import.
+  if [ -n "${LU_DRIVER_SCOPE_CONFIG:-}" ]; then
+    printf '%s' "$LU_DRIVER_SCOPE_CONFIG"
+    return 0
+  fi
+  local root="${XDG_CONFIG_HOME:-}"
+  case "$root" in /*) ;; *) root="$HOME/.config" ;; esac
+  local current="$root/machinery/driver-scope.env" legacy="$root/learn-ukrainian/driver-scope.env"
+  if driver_scope_absent "$current" && ! driver_scope_absent "$legacy"; then
+    printf '%s' "$legacy"
+  else
+    printf '%s' "$current"
+  fi
+}
+
 driver_scope_load_config() {
-  # KEY=VALUE lines, parsed and never sourced; the environment wins.
-  local file="${LU_DRIVER_SCOPE_CONFIG:-${XDG_CONFIG_HOME:-$HOME/.config}/learn-ukrainian/driver-scope.env}"
+  # KEY=VALUE lines, parsed and never sourced; the environment wins. Only an absent file ("no such file",
+  # the rule of driver_scope_absent) means none. A present file that is not a readable regular file
+  # refuses, so a lookup or read error never falls back to the built-in limits.
+  local file probe
+  file="$(driver_scope_config_file)"
+  probe="$file"
+  case "$probe" in /*) ;; *) probe="$PWD/$probe" ;; esac
+  driver_scope_absent "$probe" && return 0
   local key value
-  [ -f "$file" ] && [ -r "$file" ] || return 0
+  [ -f "$file" ] && [ -r "$file" ] || { driver_scope_refuse config-unreadable; return 6; }
   while IFS='=' read -r key value || [ -n "$key" ]; do
     case "$key" in
       LU_DRIVER_MEMORY_HIGH|LU_DRIVER_MEMORY_MAX|LU_DRIVER_MEMORY_SWAP_MAX|LU_DRIVER_PYTEST_MAX_WORKERS) ;;
@@ -90,7 +151,7 @@ driver_scope_load_config() {
     esac
     [[ "$value" =~ ^[0-9]{1,15}$ ]] || continue
     [ -n "${!key:-}" ] || printf -v "$key" '%s' "$value"
-  done < "$file"
+  done < "$file" || { driver_scope_refuse config-unreadable; return 6; }
 }
 
 driver_scope_mem_total() {
@@ -105,7 +166,7 @@ driver_scope_mem_total() {
 driver_scope_config() {
   # One configuration point, byte values: environment, then config file, then
   # the generic fallbacks. High < Max <= MemTotal and swap <= Max.
-  driver_scope_load_config
+  driver_scope_load_config || return 6
   DS_HIGH="${LU_DRIVER_MEMORY_HIGH:-$DS_FALLBACK_HIGH}"
   DS_MAX="${LU_DRIVER_MEMORY_MAX:-$DS_FALLBACK_MAX}"
   DS_SWAP="${LU_DRIVER_MEMORY_SWAP_MAX:-$DS_FALLBACK_SWAP}"

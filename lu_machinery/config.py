@@ -144,4 +144,6 @@ DISPATCH_DISK_ALERT_USED_PERCENT = 75.0
 # CTO seat safe mode (lu_machinery/cto_safe_mode.py). The CTO supervisor writes this file after two
 # consecutive fast deaths of the CTO seat and clears it only with its own clear command. While it
 # exists, new write dispatches and pr-merge from the CTO seat are refused; dispatched workers are not.
-CTO_SAFE_MODE_FILE = "~/.config/learn-ukrainian/cto-seat/safe-mode.json"
+# A relative value names the file in the home directory's machinery user config directory
+# (lu_machinery.common.user_config, with its one-release learn-ukrainian fallback); an absolute one is used as is.
+CTO_SAFE_MODE_FILE = "cto-seat/safe-mode.json"

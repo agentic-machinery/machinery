@@ -184,9 +184,12 @@ Per-session driver limits come from, in order:
 1. the environment: `LU_DRIVER_MEMORY_HIGH`, `LU_DRIVER_MEMORY_MAX`,
    `LU_DRIVER_MEMORY_SWAP_MAX` (decimal bytes) and `LU_DRIVER_PYTEST_MAX_WORKERS`;
 2. the deployment config file, `LU_DRIVER_SCOPE_CONFIG` or by default
-   `${XDG_CONFIG_HOME:-$HOME/.config}/learn-ukrainian/driver-scope.env`. It holds
+   `driver-scope.env` in the machinery [user config directory](user-config-directory.md)
+   (`$XDG_CONFIG_HOME/machinery`, else `$HOME/.config/machinery`). It holds
    `KEY=VALUE` lines with the same four keys and is parsed, never sourced. Other
-   keys and malformed lines are ignored;
+   keys and malformed lines are ignored. Only an absent file ("no such file")
+   means none; a present file that cannot be looked up or read refuses with
+   `config-unreadable` rather than falling back;
 3. built-in generic fallbacks. They are deliberately conservative and are not
    sized for any host, so a deployment that relies on them gets tight limits,
    not loose ones.

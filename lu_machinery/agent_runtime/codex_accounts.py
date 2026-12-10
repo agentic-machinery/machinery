@@ -14,8 +14,8 @@ from pathlib import Path
 from lu_machinery.agent_runtime.attempt_boundary import (
     ClaudeAccountRefused,
     _read_private_json,
-    _user_config_file,
 )
+from lu_machinery.common import user_config
 
 DEFAULT_CODEX_ACCOUNT = "sub"
 # Routes are account {a, b} x kind {sub, api}. Account a keeps its original labels, "sub"
@@ -65,9 +65,9 @@ def _load_bindings(environ: Mapping[str, str] | None) -> dict[str, CodexAccountB
     {"codex_home": "<absolute private directory>", "budget_usd": 200}, ...}}, with one entry
     per bound route label (CODEX_BOUND_ACCOUNTS); a route without one refuses as unbound.
     budget_usd is the meter's reference budget.
-    LU_CODEX_ACCOUNTS_FILE overrides the XDG learn-ukrainian config location.
+    LU_CODEX_ACCOUNTS_FILE overrides the machinery user config location.
     """
-    path = _user_config_file(environ, "LU_CODEX_ACCOUNTS_FILE", "codex_accounts.json")
+    path = user_config.config_file(environ, "LU_CODEX_ACCOUNTS_FILE", "codex_accounts.json")
     try:
         data = None if path is None else _read_private_json(path, limit=16384, code="claude_account_binding")
     except ClaudeAccountRefused as exc:

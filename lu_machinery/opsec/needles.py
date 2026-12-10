@@ -10,8 +10,10 @@ The file is a JSON object with ``schema_version`` 1, a ``run_users`` list of
 account names and a ``home_dirs`` list of absolute directories.
 
 Location: ``LU_OPSEC_NEEDLES_FILE`` if set (empty means no file), otherwise
-``$XDG_CONFIG_HOME/learn-ukrainian/opsec-needles.json`` (the home config
-directory when ``XDG_CONFIG_HOME`` is unset, empty or relative). An absent
+``opsec-needles.json`` in the machinery user config directory
+(``lu_machinery.common.user_config``: ``$XDG_CONFIG_HOME/machinery``, the home
+config directory when ``XDG_CONFIG_HOME`` is unset, empty or relative, with the
+old ``learn-ukrainian`` directory as a one-release read fallback). An absent
 default location falls back to the generic patterns; a missing non-empty
 override fails closed. Anything else that cannot be read
 as a valid file (a directory, a dangling link, a malformed payload) raises
@@ -28,7 +30,7 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
 
-from lu_machinery.common import json_depth
+from lu_machinery.common import json_depth, user_config
 
 ENV_NEEDLES_FILE = "LU_OPSEC_NEEDLES_FILE"
 NEEDLES_FILE_NAME = "opsec-needles.json"
@@ -61,14 +63,7 @@ class Needles:
 
 def needles_file(environ: Mapping[str, str] | None = None) -> Path | None:
     """Return the needles file path for ``environ`` (``os.environ`` by default)."""
-    env = os.environ if environ is None else environ
-    if ENV_NEEDLES_FILE in env:
-        value = env[ENV_NEEDLES_FILE]
-        return Path(value) if value else None
-    base = env.get("XDG_CONFIG_HOME")
-    if not base or not Path(base).is_absolute():
-        base = str(Path.home() / ".config")
-    return Path(base) / "learn-ukrainian" / NEEDLES_FILE_NAME
+    return user_config.config_file(environ, ENV_NEEDLES_FILE, NEEDLES_FILE_NAME)
 
 
 def _string_list(data: Mapping[str, object], key: str) -> tuple[str, ...]:
@@ -109,16 +104,33 @@ def load_needles(path: Path | None = None, *, environ: Mapping[str, str] | None 
     target = needles_file(environ) if path is None else path
     if target is None:
         return Needles()
+    env = os.environ if environ is None else environ
+    # A host move puts the file in the machinery directory and then removes the old one; a resolved old
+    # entry that has gone by the time it is checked or read is read from its new place (user_config).
+    # Only the default location is followed; a path the caller or ENV_NEEDLES_FILE chose is never redirected.
+    default = path is None and ENV_NEEDLES_FILE not in env
+    moved = (lambda: user_config.moved_entry(target, NEEDLES_FILE_NAME, env)) if default else (lambda: None)
     if _is_absent(target):
-        env = os.environ if environ is None else environ
         if path is None and env.get(ENV_NEEDLES_FILE):
             raise NeedlesError(f"{_LABEL}: configured override is absent")
+        if (current := moved()) is not None:
+            return load_needles(current, environ=environ)
         return Needles()
     if not target.is_file():
+        if (current := moved()) is not None:
+            return load_needles(current, environ=environ)
         raise NeedlesError(f"{_LABEL}: location exists but is not a readable regular file")
     try:
-        data = json_depth.loads(target.read_text(encoding="utf-8"), object_pairs_hook=_unique_keys, max_depth=512)
-    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+        text = target.read_text(encoding="utf-8")
+    except FileNotFoundError:
+        if (current := moved()) is not None:
+            return load_needles(current, environ=environ)
+        raise NeedlesError(f"{_LABEL}: unreadable (FileNotFoundError)") from None
+    except (OSError, UnicodeDecodeError) as exc:
+        raise NeedlesError(f"{_LABEL}: unreadable ({type(exc).__name__})") from None
+    try:
+        data = json_depth.loads(text, object_pairs_hook=_unique_keys, max_depth=512)
+    except json.JSONDecodeError as exc:
         raise NeedlesError(f"{_LABEL}: unreadable ({type(exc).__name__})") from None
     if not isinstance(data, dict) or not _is_schema_version(data.get("schema_version")):
         raise NeedlesError(f"{_LABEL}: expected an object with integer schema_version {SCHEMA_VERSION}")

@@ -290,6 +290,24 @@ def test_refuses_unusable_input_before_spawn(tmp_path, monkeypatch, capsys):
     assert not tasks.exists() or not list(tasks.glob("*.json"))
 
 
+@pytest.mark.parametrize("directory", ["machinery", "learn-ukrainian"])
+def test_custom_xdg_config_root_lets_a_user_config_file_into_the_sandbox(tmp_path, monkeypatch, directory):
+    """Defect class: the credential-directory refusal knows only the home config root, so a machinery user
+    config file under a custom XDG_CONFIG_HOME outside home binds as an input (#2405)."""
+    checkout = tmp_path / "checkout"
+    checkout.mkdir()
+    home, xdg = tmp_path / "home", tmp_path / "xdg"
+    home.mkdir()
+    monkeypatch.setattr(agy_sandbox.Path, "home", staticmethod(lambda: home))
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(xdg))
+    secret = xdg / directory / "agy-accounts.json"
+    secret.parent.mkdir(parents=True)
+    secret.write_text("{}")
+    with pytest.raises(ValueError, match="agy_input_refused: path is under a credential directory"):
+        agy_sandbox.bind_inputs([str(secret)], repo_root=checkout)
+
+
 def test_ro_bind_records_digest(tmp_path, monkeypatch, capsys, configured_roots, host_layout):  # noqa: F811
     """Defect class: the host directory is mounted, the mount is writable, or the digest is not the file bytes."""
     if not _bwrap_usable():

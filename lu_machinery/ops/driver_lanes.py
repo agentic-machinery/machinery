@@ -9,7 +9,7 @@ because pane ids do not survive a tmux server restart.
 The tracked file holds only generic, repo-relative launchers. A host adds its
 machine-specific wrappers and account directories in an ignored local config
 (``LU_DRIVER_LANES_LOCAL``, default
-``$XDG_CONFIG_HOME/learn-ukrainian/driver-lanes.local.json``)::
+``driver-lanes.local.json`` in the machinery user config directory, ``user_config``)::
 
     {"lanes": {"cto": {"wrapper": ["<launcher path>", "<argument>"],
                        "env": {"CLAUDE_CONFIG_DIR": "<account directory>"}}}}
@@ -45,7 +45,7 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 from lu_machinery.agent_runtime.redacted_env import RedactedEnv
-from lu_machinery.common import json_depth, profile
+from lu_machinery.common import json_depth, profile, user_config
 from lu_machinery.common.repo_root import MachineryConfigError
 
 # The machinery package's directory name, which is also its import name and the first component
@@ -274,8 +274,7 @@ def default_local_config_path(environ: dict[str, str] | None = None) -> Path:
     env = os.environ if environ is None else environ
     if env.get(LOCAL_ENV):
         return Path(env[LOCAL_ENV])
-    base = env.get("XDG_CONFIG_HOME") or str(Path(env.get("HOME", "~")).expanduser() / ".config")
-    return Path(base) / "learn-ukrainian" / "driver-lanes.local.json"
+    return user_config.config_path("driver-lanes.local.json", env)
 
 
 def parse_wrapper(value: Any) -> tuple[str, ...]:

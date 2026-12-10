@@ -64,7 +64,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 
 from lu_machinery import host_context
-from lu_machinery.common import json_depth
+from lu_machinery.common import json_depth, user_config
 from lu_machinery.common.repo_root import (
     ProductRootError,
     configured_interpreter,
@@ -100,7 +100,7 @@ _AGY_AUTH = ("AGY_API_KEY", "AGY_TOKEN", "GEMINI_API_KEY", "GOOGLE_API_KEY", "GO
 # Host paths that hold credentials or project control state; each one present must be absent inside.
 _HOST_SECRETS = (
     ".ssh", ".gnupg", ".netrc", ".git-credentials", ".gitconfig", ".config/gh", ".config/git",
-    ".config/learn-ukrainian", ".codex", ".claude", ".claude-b", ".claude.json", ".gemini", ".cursor",
+    ".config/machinery", ".config/learn-ukrainian", ".codex", ".claude", ".claude-b", ".claude.json", ".gemini", ".cursor",
     ".docker", ".kube", ".aws", ".local/share/keyrings",
 )
 # The Monitor API and the Sources HTTP service listen on the host's loopback.
@@ -441,8 +441,10 @@ def _inputs_from_spec(spec) -> list[dict]:
 
 
 def _under_credential(path: Path, home: Path) -> bool:
-    for relative in _HOST_SECRETS:
-        secret = home / relative
+    # The machinery user config directories also sit under a custom XDG config root (user_config).
+    config = user_config.config_root()
+    private = (config / user_config.CONFIG_DIR_NAME, config / user_config.LEGACY_CONFIG_DIR_NAME)
+    for secret in (*(home / relative for relative in _HOST_SECRETS), *private):
         candidates = [secret]
         with contextlib.suppress(OSError):
             candidates.append(secret.resolve(strict=True))

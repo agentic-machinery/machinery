@@ -1690,3 +1690,30 @@ def test_a_cursor_run_whose_build_changed_while_it_ran_cannot_settle(tmp_path, b
     assert summary["cli_build"] == build
     assert refusal == ("write_boundary_unproven: the provider CLI build changed while the run set up or ran"
                        if refused else None)
+
+
+@pytest.mark.parametrize("layout", ["absent", "linked"])
+def test_custom_xdg_config_root_outside_home_readable_in_a_native_read_only_worker(tmp_path, monkeypatch, layout):
+    """Defect class: a native worker's view hides the home directory but not a custom XDG_CONFIG_HOME outside
+    it, so the machinery user config (account bindings, the agent GitHub app key) stays readable (#2405).
+
+    ``absent``, defect class: a config directory that does not exist at launch has no mask, so what a host move
+    or a first account setup puts there later shows through; and a mask of the whole root hides a checkout
+    below it. ``linked``, defect class: a config directory that is a link to elsewhere stays readable at its
+    target.
+    """
+    home, xdg, checkout = tmp_path / "home", tmp_path / "xdg", tmp_path / "xdg" / "checkout"
+    home.mkdir()
+    checkout.mkdir(parents=True)
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(xdg))
+    if layout == "linked":
+        (tmp_path / "elsewhere").mkdir()
+        (xdg / "machinery").symlink_to(tmp_path / "elsewhere")
+    write_boundary._prepare_config_dirs([home], [checkout])
+    private = write_boundary._private_state([])
+    hidden = [tmp_path / "elsewhere" if layout == "linked" else xdg / "machinery", xdg / "learn-ukrainian"]
+    assert all(path.is_dir() and Path(os.path.realpath(path)) in private for path in hidden)
+    assert Path(os.path.realpath(xdg)) not in private
+    with pytest.raises(write_boundary.Refused, match="inside a user config directory"):
+        write_boundary._prepare_config_dirs([home], [Path(os.path.realpath(xdg / "machinery")) / "tool"])

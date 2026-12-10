@@ -1,7 +1,7 @@
 """Operator model pauses and plan-headroom stops for new dispatches.
 
-The operator policy lives in ``~/.config/learn-ukrainian/model-pause.json``
-(override with ``LU_MODEL_PAUSE_FILE``). It applies to NEW dispatches and
+The operator policy lives in ``model-pause.json`` in the home directory's machinery user config
+directory (``lu_machinery.common.user_config``; override with ``LU_MODEL_PAUSE_FILE``). It applies to NEW dispatches and
 review selections only; running work is never touched.
 
     {
@@ -44,13 +44,44 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from lu_machinery.agent_runtime.mechanical_admission import MechanicalAdmissionRefused
-from lu_machinery.common import json_depth
+from lu_machinery.common import json_depth, user_config
 from lu_machinery.orchestration.task_record_store import REVIEW_TASK_FLAG_FIELDS
 
 if TYPE_CHECKING:
     from lu_machinery.fleet.claude_account_lane import ClaudeAccount
 
-DEFAULT_POLICY = Path("~/.config/learn-ukrainian/model-pause.json")
+POLICY_FILE_NAME = "model-pause.json"
+ROLE_POLICY_FILE_NAME = "model-roles.json"
+
+
+def _home_config_path(name: str) -> Path:
+    """``name`` in the home directory's user config directory, never ``$XDG_CONFIG_HOME``.
+
+    These policies have always lived under the home directory, so a process with a private config root
+    (a provider's own ``XDG_CONFIG_HOME``) still sees the operator's pauses and role bans.
+    """
+    return user_config.config_path(name, {"HOME": str(Path.home())})
+
+
+def _moved_home_entry(path: Path, name: str) -> Path | None:
+    """The new entry when ``path`` is the old one and a host move has just renamed it (user_config)."""
+    return user_config.moved_entry(path, name, {"HOME": str(Path.home())})
+
+
+def _overridden(*names: str) -> bool:
+    """True when one of these variables chose the file: an explicit file is never redirected to another one."""
+    return any(os.environ.get(name) for name in names)
+
+
+def _entry_present(path: Path) -> bool:
+    """True unless nothing, not even a dangling link, is at ``path``."""
+    try:
+        os.lstat(path)
+    except FileNotFoundError:
+        return False
+    except OSError:
+        return True
+    return True
 
 
 class ModelPausedRefused(MechanicalAdmissionRefused):
@@ -62,7 +93,12 @@ class ModelRoleRefused(ModelPausedRefused):
 
 
 def role_policy_path() -> Path:
-    return Path(os.environ.get("LU_MODEL_ROLES_FILE") or policy_path().with_name("model-roles.json")).expanduser()
+    """``LU_MODEL_ROLES_FILE``, else beside an overridden pause policy, else the user config file."""
+    if override := os.environ.get("LU_MODEL_ROLES_FILE"):
+        return Path(override).expanduser()
+    if pause := os.environ.get("LU_MODEL_PAUSE_FILE"):
+        return Path(pause).expanduser().with_name(ROLE_POLICY_FILE_NAME)
+    return _home_config_path(ROLE_POLICY_FILE_NAME)
 
 
 def normalize_role(role: str) -> str:
@@ -91,10 +127,17 @@ def dispatch_roles(record: Mapping[str, Any], *, review: bool = False) -> frozen
 
 
 def load_role_policy(path: Path | None = None) -> dict[str, Any]:
-    """Missing means no role controls; unreadable or malformed fails closed."""
+    """Missing means no role controls; unreadable (a dangling link too) or malformed fails closed."""
+    target = path or role_policy_path()
     try:
-        raw = (path or role_policy_path()).read_text(encoding="utf-8")
+        raw = target.read_text(encoding="utf-8")
     except FileNotFoundError:
+        if path is None and not _overridden("LU_MODEL_ROLES_FILE", "LU_MODEL_PAUSE_FILE") and (
+            moved := _moved_home_entry(target, ROLE_POLICY_FILE_NAME)
+        ) is not None:
+            return load_role_policy(moved)
+        if _entry_present(target):
+            raise ModelRoleRefused("MODEL_ROLE_POLICY_INVALID: role policy cannot be read") from None
         return {"bans": [], "trials": []}
     except OSError:
         raise ModelRoleRefused("MODEL_ROLE_POLICY_INVALID: role policy cannot be read") from None
@@ -223,13 +266,35 @@ def refuse_model_roles(model: str | None, roles: Iterable[str], *, shadow: bool 
 
 
 def policy_path() -> Path:
-    return Path(os.environ.get("LU_MODEL_PAUSE_FILE") or DEFAULT_POLICY).expanduser()
+    """``LU_MODEL_PAUSE_FILE``, else the user config file."""
+    if override := os.environ.get("LU_MODEL_PAUSE_FILE"):
+        return Path(override).expanduser()
+    return _home_config_path(POLICY_FILE_NAME)
 
 
 def load_policy(path: Path | None = None) -> dict[str, Any]:
+    """Missing means no pauses; a present file that cannot be read (a dangling link too) refuses.
+
+    A file that reads but does not parse still yields no pauses, as before.
+    """
+    target = path or policy_path()
     try:
-        data = json_depth.loads((path or policy_path()).read_text(encoding="utf-8"), max_depth=512)
-    except (OSError, ValueError):
+        raw = target.read_text(encoding="utf-8")
+    except FileNotFoundError:
+        if path is None and not _overridden("LU_MODEL_PAUSE_FILE") and (
+            moved := _moved_home_entry(target, POLICY_FILE_NAME)
+        ) is not None:
+            return load_policy(moved)
+        if _entry_present(target):
+            raise ModelPausedRefused("MODEL_PAUSE_POLICY_UNREADABLE: pause policy cannot be read") from None
+        return {}
+    except OSError:
+        raise ModelPausedRefused("MODEL_PAUSE_POLICY_UNREADABLE: pause policy cannot be read") from None
+    except ValueError:  # not UTF-8: malformed, no pauses, as before
+        return {}
+    try:
+        data = json_depth.loads(raw, max_depth=512)
+    except ValueError:
         return {}
     return data if isinstance(data, dict) else {}
 
