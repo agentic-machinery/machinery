@@ -168,16 +168,22 @@ def load_failover_chain(
     Missing config, missing lane, or fewer than two usable routes all mean
     "feature disabled" so the runner keeps its pre-failover behavior exactly.
     """
-    config_path = path or _configured_path(
-        FAILOVER_CONFIG_ENV,
-        default_failover_config_path(),
-    )
-    try:
-        data = yaml.safe_load(config_path.read_text(encoding="utf-8"))
-    except FileNotFoundError:
-        return None
-    except (OSError, yaml.YAMLError):
-        return None
+    use_config_layer = path is None and not os.environ.get(FAILOVER_CONFIG_ENV)
+    if use_config_layer:
+        from lu_machinery.config_layer import load_config_data
+
+        data = load_config_data("agent_runtime_failover.yaml")
+    else:
+        config_path = path or _configured_path(
+            FAILOVER_CONFIG_ENV,
+            default_failover_config_path(),
+        )
+        try:
+            data = yaml.safe_load(config_path.read_text(encoding="utf-8"))
+        except FileNotFoundError:
+            return None
+        except (OSError, yaml.YAMLError):
+            return None
     if not isinstance(data, dict):
         return None
 
@@ -188,7 +194,8 @@ def load_failover_chain(
     if lane is None:
         return None
 
-    cooldown_ttl_s = DEFAULT_COOLDOWN_TTL_S
+    default_ttl = data.get("default_cooldown_ttl_s", DEFAULT_COOLDOWN_TTL_S)
+    cooldown_ttl_s = default_ttl if isinstance(default_ttl, int) and not isinstance(default_ttl, bool) and default_ttl > 0 else DEFAULT_COOLDOWN_TTL_S
     if isinstance(lane, dict):
         raw_routes = lane.get("routes")
         raw_ttl = lane.get("cooldown_ttl_s")

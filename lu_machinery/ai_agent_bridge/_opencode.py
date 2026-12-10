@@ -543,8 +543,13 @@ def ask_opencode(
 ) -> str:
     """Queue an explicit OpenCode provider/model request through Fleet Comms."""
     require_core_or_exit("ask-opencode")
+    from lu_machinery.config_layer.agent_defaults import agent_default_model
+
     effective_model = resolve_model_selection(
-        lane="ask-opencode", to_model=to_model, model=model, default=OPENCODE_DEFAULT_MODEL
+        lane="ask-opencode",
+        to_model=to_model,
+        model=model,
+        default=str(agent_default_model("opencode", fallback=OPENCODE_DEFAULT_MODEL)),
     )
     effective_variant, effort_reason = _resolve_opencode_effort(lane="ask-opencode", effort=effort)
     return _enqueue_opencode_ask(

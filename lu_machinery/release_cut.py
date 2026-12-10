@@ -1770,11 +1770,13 @@ def _running_publisher_base() -> tuple[list[str | Path], Path | None]:
     return _running_module_base("lu_machinery.publish")
 
 
-def canary_plan(source: str) -> dict[str, tuple[str, dict[str, str]]] | None:
+def canary_plan(
+    source: str, *, accounts_path: Path | None, env: Mapping[str, str],
+) -> dict[str, tuple[str, dict[str, str]]] | None:
     """The candidate canary's ``{route: (model, {flag: value})}`` from its ``contract_canary.py`` text, or None.
 
-    The plan is read as the literal the candidate's ``_RUN_MODELS`` assigns, without running candidate code.
-    Any other shape is None: the check then refuses nothing and the canary itself decides.
+    Read the candidate's literal ``_RUN_MODELS`` without running candidate code. Current candidates
+    supply accounts separately. Older candidates encode dispatch flags in the literal tuples.
     """
     import ast
 
@@ -1792,6 +1794,16 @@ def canary_plan(source: str) -> dict[str, tuple[str, dict[str, str]]] | None:
         return None
     if not isinstance(literal, dict) or not literal:
         return None
+    if all(isinstance(route, str) and isinstance(model, str) for route, model in literal.items()):
+        from lu_machinery.config_layer import ConfigLayerError
+        from lu_machinery.review.contract_canary import ACCOUNTS_CONFIG, configured_canary_plan
+
+        if accounts_path is None:
+            raise CutError(f"contract canary candidate is missing config/{ACCOUNTS_CONFIG}")
+        try:
+            return configured_canary_plan(literal, base_path=accounts_path, env=env)
+        except ConfigLayerError as exc:
+            raise CutError(f"contract canary accounts: {exc}") from None
     plan: dict[str, tuple[str, dict[str, str]]] = {}
     for route, spec in literal.items():
         if (not isinstance(route, str) or not isinstance(spec, tuple) or not spec or len(spec) % 2 != 1
@@ -2264,7 +2276,11 @@ class Cut:
             from lu_machinery.fleet import credit_lane
 
             # The candidate's own route plan, as its canary will run it.
-            plan = canary_plan(self.git(clone, "show", f"{self.head}:lu_machinery/review/contract_canary.py", check=False))
+            plan = self.candidate_canary_plan(clone)
+            accounts = [f"{route}={options[flag]}" for route, (_, options) in sorted((plan or {}).items())
+                        if (flag := f"--{route}-account") in options]
+            if accounts:
+                self.say("contract canary accounts: " + ", ".join(accounts))
             snapshot = credit_lane.read_routing_budget(timeout=30.0)  # a cut can wait; an unread budget refuses nothing
             if refused := canary_allowance_refusal(snapshot, plan, now=dt.datetime.now(dt.UTC)):
                 raise CutError(refused)
@@ -2280,6 +2296,20 @@ class Cut:
         if proceeds:
             self.prepare_uv(manifests["pyproject.toml"])
         return decision, titles, versions["pyproject.toml"]
+
+    def candidate_canary_plan(self, clone: Path) -> dict[str, tuple[str, dict[str, str]]] | None:
+        """Use the candidate's packaged accounts with the same host override as the canary child."""
+        from lu_machinery.review.contract_canary import ACCOUNTS_CONFIG, canary_environment
+
+        source = self.git(clone, "show", f"{self.head}:lu_machinery/review/contract_canary.py", check=False)
+        config_path = f"lu_machinery/config/{ACCOUNTS_CONFIG}"
+        if not self.git(clone, "ls-tree", self.head, "--", config_path):
+            return canary_plan(source, accounts_path=None, env={})
+        env = self.env()
+        with tempfile.TemporaryDirectory(dir=self.work) as temporary:
+            accounts_path = Path(temporary) / ACCOUNTS_CONFIG
+            accounts_path.write_text(self.git(clone, "show", f"{self.head}:{config_path}"), encoding="utf-8")
+            return canary_plan(source, accounts_path=accounts_path, env=canary_environment(env) or env)
 
     def canary_admission(self, plan: Mapping[str, object] | None) -> None:
         """Refuse before any build when dispatch admission cannot start every canary route together now.

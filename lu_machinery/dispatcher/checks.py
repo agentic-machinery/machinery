@@ -417,7 +417,7 @@ def check_private_input(spec: TaskSpec, repo_key: str) -> None:
 
 
 def _model_families() -> dict[str, str | None]:
-    models = yaml.safe_load(CATALOG.read_text())["models"]
+    models = load_model_catalog()["models"]
     families = {}
     for name, item in models.items():
         for identifier in [

@@ -38,6 +38,7 @@ from lu_machinery import host_context, state_paths
 from lu_machinery.common import github_client, json_depth
 from lu_machinery.common.git_credentials import SELECTOR_ENV, repository_registry
 from lu_machinery.common.repo_root import MACHINERY_ENV_VARS, STATE_ROOT_ENV
+from lu_machinery.config_layer import CONFIG_DIR_ENV, load_config_data
 
 # The machinery package's directory name, which a change lists its files under, from this module's
 # unresolved location: a symlinked package keeps its checkout name, and a short import spelling
@@ -395,13 +396,24 @@ def dispatch_when_admitted(
 
 
 _RUN_MODELS = {
-    "codex": ("gpt-6.2-sol", "--codex-account", "sub"),
-    "claude": ("claude-sonnet-5-5", "--claude-account", "b"),
-    "agy": ("gemini-4-neon-high",),
-    # Joined with review_scheduler.endpoints.grok.formal_review_eligible (C-10094, #2315). The release cut's
-    # allowance preflight reads this literal as the routes the canary runs.
+    "codex": "gpt-6.2-sol",
+    "claude": "claude-sonnet-5-5",
+    "agy": "gemini-4-neon-high",
 }
+ACCOUNTS_CONFIG = "contract_canary_accounts.yaml"
 _CODEX_UNIT_UNSET = ("CODEX_HOME", "OPENAI_API_KEY", "CODEX_API_KEY", "CODEX_ACCESS_TOKEN")
+
+
+def configured_canary_plan(
+    models: Mapping[str, str], *, base_path: Path | None = None, env: Mapping[str, str] | None = None,
+) -> dict[str, tuple[str, dict[str, str]]]:
+    """Resolve the plan used by both the runner and release allowance preflight."""
+    accounts = load_config_data(ACCOUNTS_CONFIG, base_path=base_path, env=env)
+    return {
+        route: (model, {f"--{route}-account": accounts[route]} if route in accounts else {})
+        for route, model in models.items()
+    }
+
 
 # Run inside the candidate interpreter, with the existing dispatcher and recorder.
 # Keep dispatch and wait in one user unit; receipts are never reviews of record.
@@ -460,7 +472,7 @@ def _invoke(argv: Sequence[str], *, cwd: Path, env: Mapping[str, str], check: bo
     return result
 
 
-def canary_environment(env: Mapping[str, str]) -> dict[str, str] | None:
+def canary_environment(env: Mapping[str, str], *, preserve_config_override: bool = True) -> dict[str, str] | None:
     """Project a configured host binding into a canary child's environment."""
     binding_env = {name: env[name] for name in (host_context.CONTEXT_ENV,) if name in env}
     try:
@@ -476,6 +488,8 @@ def canary_environment(env: Mapping[str, str]) -> dict[str, str] | None:
     # The cut engine can have its own product overlay. Check each inherited
     # setting against the same assertions that the bound child will enforce.
     for name, value in env.items():
+        if preserve_config_override and name == CONFIG_DIR_ENV:
+            continue  # The runner resolves this with the config loader's own trust rules.
         try:
             host_context._assert_legacy(context, {name: value}, registry)
         except host_context.HostContextError as exc:
@@ -488,7 +502,8 @@ def canary_environment(env: Mapping[str, str]) -> dict[str, str] | None:
 
 
 def _run_steps(
-    work: Path, source: Path, repo_key: str, repo: str, head: str, interpreter: Path, routes: Sequence[str],
+    work: Path, source: Path, repo_key: str, repo: str, head: str, interpreter: Path,
+    plan: Mapping[str, tuple[str, Mapping[str, str]]],
     hard_timeout: int, env: Mapping[str, str], wheelhouse: str, hold_nonce: str, admit_by: float,
 ) -> tuple[list[list[str]], list[tuple[str, list[str]]], list[str]]:
     """Build the exact argv plan without creating files, units, mounts or tasks.
@@ -547,19 +562,19 @@ def _run_steps(
         *MACHINERY_ENV_VARS,
     )
     unset_context = [key for key in context if not env.get(key)]
-    for route in routes:
-        model, *account = _RUN_MODELS[route]
+    for route, (model, options) in sorted(plan.items()):
+        account_args = [part for option in options.items() for part in option]
         unit = f"{work.name.lstrip('.')}-{route}"
         argv = ["systemd-run", "--user", "--wait", "--pipe", "--collect", "--service-type=exec",
                 f"--unit={unit}", f"--working-directory={work}"]
-        # Account a is the login under HOME; an inherited Codex home or key would replace it.
+        # An inherited Codex home or key could replace the selected login.
         unset = [*unset_context, *_CODEX_UNIT_UNSET] if route == "codex" else unset_context
         if unset:
             argv.append(f"--property=UnsetEnvironment={' '.join(unset)}")
         argv += [f"--setenv={key}={env[key]}" for key in context if env.get(key)]
         argv.append(f"--setenv={ENV_RELEASE_HOLD_NONCE}={hold_nonce}")
         argv += [python, "-I", "-B", "-c", _RUN_ROUTE, f"{admit_by:.3f}", "dispatch", "--repo", repo_key,
-                 "--agent", route, "--model", model, *account, "--effort", "high", "--mode", "read-only",
+                 "--agent", route, "--model", model, *account_args, "--effort", "high", "--mode", "read-only",
                  "--worktree", "--task-id", f"{unit}", "--pinned-head", head, "--base", head,
                  "--review-profile", "code", "--require-review-verdict", "--hard-timeout", str(hard_timeout),
                  "--prompt", prompt]
@@ -626,7 +641,7 @@ def run(args: argparse.Namespace) -> int:
         raise CanaryError(f"--repo {args.repo}: only machinery heads can be canaried; this runner cannot attest "
                           f"the dispatcher of a {repository['key']} head")
     inherited = sanitized_git_env(strip_config_injection=True)
-    projected = canary_environment(inherited)
+    projected = canary_environment(inherited, preserve_config_override=False)
     env = inherited if projected is None else projected
     env.pop("PYTHONPATH", None)
     env.pop("PYTHONHOME", None)
@@ -668,6 +683,8 @@ def run(args: argparse.Namespace) -> int:
     routes = required_routes()
     if set(routes) != set(_RUN_MODELS):
         raise CanaryError("required routes changed; update the supported canary model map before running")
+    config_env = {**env, CONFIG_DIR_ENV: inherited[CONFIG_DIR_ENV]} if CONFIG_DIR_ENV in inherited else env
+    plan = configured_canary_plan(_RUN_MODELS, env=config_env)
     wheelhouse = os.environ.get(WHEELHOUSE_ENV, "")
     if wheelhouse and not (os.path.isabs(wheelhouse) and os.path.isdir(wheelhouse)):
         raise CanaryError(f"{WHEELHOUSE_ENV} must be the absolute path of an existing wheelhouse directory")
@@ -684,7 +701,7 @@ def run(args: argparse.Namespace) -> int:
     else:
         work = Path(tempfile.mkdtemp(prefix=".lu-contract-canary-", dir=Path.home()))
     setup, route_commands, unmount = _run_steps(
-        work, source, repository["key"], github, head, interpreter, routes, args.hard_timeout, env,
+        work, source, repository["key"], github, head, interpreter, plan, args.hard_timeout, env,
         wheelhouse, hold_nonce, admit_by,
     )
     # Force a full score even if this head's changed files do not touch the contract.

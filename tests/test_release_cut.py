@@ -1271,6 +1271,58 @@ def test_a_stale_zero_allowance_reading_does_not_refuse_the_cut(tmp_path, monkey
     assert (cut.work / "product" / "pyproject.toml").is_file()
 
 
+def test_preflight_checks_the_configured_codex_account_window(tmp_path, monkeypatch, capsys):
+    """Defect class: preflight judges the exhausted account a even when the candidate selects account b."""
+    from lu_machinery import host_context
+    from lu_machinery.common.repo_root import machinery_path
+    from lu_machinery.fleet import credit_lane
+
+    config_path = "config/contract_canary_accounts.yaml"
+    source = 'raise AssertionError("preflight executed candidate code")\n_RUN_MODELS = {"codex": "gpt-6.2-sol"}\n'
+    cut = _released_history(tmp_path, monkeypatch, [
+        ("seed versions", "0.1.21", "v0.1.21"),
+        ("fix(release): check the configured canary account", "0.1.22", None),
+    ], releases={"v0.1.21": False}, files={
+        "lu_machinery/review/contract_canary.py": source,
+        f"lu_machinery/{config_path}": machinery_path(config_path).read_text(encoding="utf-8"),
+    })
+    monkeypatch.setattr(host_context, "DEFAULT_PATH", tmp_path / "missing-host.v1.json")
+    monkeypatch.delenv(host_context.CONTEXT_ENV, raising=False)
+    directory = tmp_path / "overrides"
+    directory.mkdir()
+    monkeypatch.setenv("LU_CONFIG_DIR", str(directory))
+    monkeypatch.setattr(cut, "canary_admission", lambda plan: None)  # admission is tested separately
+    budget = {"diagnostics": {"stale": False}, "codex_accounts": {
+        f"codex:{label}": {"codexbar": {"stale": False, "freshness": "fresh", "windows": {
+            "weekly": {"remaining_pct": remaining, "resets_at": "2999-12-01T06:49:00Z"},
+        }}} for label, remaining in (("a", 0), ("b", 90))
+    }}
+    monkeypatch.setattr(credit_lane, "read_routing_budget", lambda **_kwargs: budget)
+
+    assert cut.preflight()[0].action == "cut"
+    assert "contract canary accounts: codex=b-sub" in capsys.readouterr().out
+
+    override = directory / "contract_canary_accounts.yaml"
+    override.write_text("codex: sub\n", encoding="utf-8")
+    cut.work = tmp_path / "with-override"
+    cut.work.mkdir()
+    with pytest.raises(CutError, match=r"no allowance left on codex \(gpt-6\.2-sol\) weekly window"):
+        cut.preflight()
+    assert "contract canary accounts: codex=sub" in capsys.readouterr().out
+
+    override.write_text("codex: b-api\n", encoding="utf-8")
+    cut.work = tmp_path / "invalid-override"
+    cut.work.mkdir()
+    with pytest.raises(CutError, match=r"contract_canary_accounts\.yaml \[codex\]: must be one of sub, b-sub"):
+        cut.preflight()
+
+    override.unlink()
+    cut.work = tmp_path / "without-override"
+    cut.work.mkdir()
+    assert cut.preflight()[0].action == "cut"
+    assert "contract canary accounts: codex=b-sub" in capsys.readouterr().out
+
+
 @pytest.mark.parametrize("dry_run", [True, False])
 def test_preflight_refuses_when_canary_routes_cannot_be_admitted(tmp_path, monkeypatch, capsys, dry_run):
     """Defect class: a doomed cut runs ~30 min of builds and product tests before the canary's admission wait fails.

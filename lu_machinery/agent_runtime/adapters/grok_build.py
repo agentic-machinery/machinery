@@ -84,6 +84,18 @@ from urllib.parse import quote
 from uuid import UUID
 
 from lu_machinery.common import json_depth
+from lu_machinery.config_layer.agent_defaults import (
+    LiveDefault as _LiveDefault,
+)
+from lu_machinery.config_layer.agent_defaults import (
+    grok_allowed_models as _grok_allowed_models,
+)
+from lu_machinery.config_layer.agent_defaults import (
+    grok_default_effort as _grok_default_effort,
+)
+from lu_machinery.config_layer.agent_defaults import (
+    grok_default_model as _grok_default_model,
+)
 from lu_machinery.secret_redactor import redact_text
 
 from ..failure_codes import provider_failure_code, provider_stderr_error
@@ -471,8 +483,8 @@ class GrokBuildAdapter:
     """Adapter for the native ``grok`` CLI in single-turn headless mode."""
 
     name: str = "grok"
-    default_model: str = GROK_BUILD_DEFAULT_MODEL
-    default_effort: str = GROK_BUILD_DEFAULT_EFFORT
+    default_model: str = _LiveDefault(_grok_default_model)  # type: ignore[assignment]
+    default_effort: str = _LiveDefault(_grok_default_effort)  # type: ignore[assignment]
     supported_modes: frozenset[str] = frozenset({"read-only", "workspace-write", "danger"})
 
     def build_invocation(
@@ -518,9 +530,10 @@ class GrokBuildAdapter:
                 "(historical alias: `grok-build`)."
             )
         requested_model = model or self.default_model
-        if requested_model not in GROK_ALLOWED_MODELS:
+        allowed_models = _grok_allowed_models()
+        if requested_model not in allowed_models:
             raise ValueError(
-                f"GrokBuildAdapter: unsupported Grok model {requested_model!r}; allowed: {sorted(GROK_ALLOWED_MODELS)}"
+                f"GrokBuildAdapter: unsupported Grok model {requested_model!r}; allowed: {sorted(allowed_models)}"
             )
         if "sources" in (tc.get("mcp_server_names") or []):
             prompt = _adapt_prompt_for_grok_build_mcp(prompt)

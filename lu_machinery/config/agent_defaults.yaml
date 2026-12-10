@@ -1,0 +1,112 @@
+# Operational model, route, and default-account configuration.
+#
+# Packaged defaults here are merged live with operator overrides in the runtime
+# config directory (LU_CONFIG_DIR, host_context.config_dir, or /etc/machinery/config)
+# via lu_machinery.config_layer so a model or account change takes effect without
+# a rebuild or release.
+#
+# Hard safety invariants (host-home binding identity, API-key explicit-only rule,
+# sandbox masks, and cross-family independence) remain enforced in code.
+schema_version: 1
+
+accounts:
+  claude:
+    # Fleet-wide default label for unpinned Claude dispatches (subscription labels only;
+    # API-key labels are never a fleet-wide default and must always be pinned explicitly).
+    default: a
+    subscription_labels:
+      - a
+      - b
+    api_key_labels:
+      - kk
+      - szb
+  codex:
+    # Fleet-wide default label for unpinned Codex dispatches (subscription routes only).
+    default: sub
+    bound_accounts:
+      - api
+      - b-sub
+      - b-api
+    subscription_accounts:
+      - sub
+      - b-sub
+    aliases:
+      a-sub: sub
+      a-api: api
+      b: b-sub
+  agy:
+    # Fleet-wide default label for unpinned AGY dispatches.
+    default: a
+    bound_accounts:
+      - b
+
+agents:
+  codex:
+    default_model: gpt-6.2-sol
+    default_effort: high
+  codex-desktop:
+    default_model: gpt-6.2-sol
+  claude:
+    default_model: claude-sonnet-5-5
+    default_effort: high
+  claude-desktop:
+    default_model: claude-sonnet-5-5
+  claude-infra:
+    default_model: claude-sonnet-5-5
+  claude-monitor:
+    default_model: claude-sonnet-5-5
+  gemini:
+    default_model: gemini-4-hydrogen-medium
+  grok:
+    default_model: grok-4.7
+    default_effort: high
+    allowed_models:
+      - grok-4.7
+  grok-build:
+    default_model: grok-4.7
+    default_effort: high
+  deepseek:
+    default_model: deepseek-v4.1-flash
+    default_effort: high
+    wire_models:
+      deepseek-v4.1-flash: deepseek/deepseek-flash
+  glm:
+    default_model: glm-5.3-flash
+    default_effort: high
+  cursor:
+    default_model: grok-4.7
+    adapter_default_model: grok-4.7-high
+  agy:
+    default_model: gemini-4-hydrogen-medium
+  muse:
+    default_model: muse-wonder-full-1.0
+    default_effort: high
+  opencode:
+    default_model: google-ais/gemma-4-31b-it
+
+opencode:
+  default_endpoint: deepseek
+  models:
+    deepseek: deepseek/deepseek-flash
+    openrouter: openrouter/deepseek/deepseek-v4.1-flash
+    subq: subq/subq-savant-1.4
+  openrouter_providers:
+    - fireworks/us
+    - baseten/us
+    - inference-net/us
+  openrouter_variant: high
+  savant_default_effort: high
+
+ukrainian_seats:
+  anthropic_model: claude-opus-5-5
+
+ai_llm:
+  claude_model_ladder:
+    - claude-opus-5-5
+    - claude-sonnet-5-5
+  agy_gemini_model: gemini-4-hydrogen-medium
+
+agent_aliases:
+  sol: codex
+  gemini: agy
+  deepseek: opencode

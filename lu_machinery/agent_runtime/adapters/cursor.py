@@ -38,6 +38,12 @@ from typing import Any
 
 from lu_machinery.common import json_depth
 from lu_machinery.common.repo_root import product_root
+from lu_machinery.config_layer.agent_defaults import (
+    LiveDefault as _LiveDefault,
+)
+from lu_machinery.config_layer.agent_defaults import (
+    agent_default_model as _agent_default_model,
+)
 from lu_machinery.review.model_catalog import (
     CURSOR_AUTO_OUTSIDE_CODING_TASK_CODE,
     ModelCatalogError,
@@ -130,11 +136,15 @@ def resolve_cursor_agent_binary() -> str:
     return found
 
 
+def _cursor_default_model() -> str:
+    return str(_agent_default_model("cursor", field="adapter_default_model", fallback="grok-4.7-high"))
+
+
 class CursorAdapter:
     """Adapter for the Cursor agent CLI (``cursor-agent``)."""
 
     name: str = "cursor"
-    default_model: str = "grok-4.7-high"
+    default_model: str = _LiveDefault(_cursor_default_model)  # type: ignore[assignment]
     supported_modes: frozenset[str] = frozenset({"read-only", "workspace-write", "danger"})
 
     def build_invocation(

@@ -263,18 +263,13 @@ def resolve_override_dir(
     if raw_env:
         return _validate_dir_string(raw_env, CONFIG_DIR_ENV), True
 
-    host_override = host_context.CONTEXT_ENV in environ
     try:
-        ctx = host_context.load_host_context(role="state", env=environ)
+        cfg_dir, allow_user = host_context.load_config_dir(env=environ)
     except host_context.HostContextError as exc:
-        if exc.code == "missing_context" and not host_override:
-            ctx = None
-        else:
-            # Do not mask invalid explicit host context bindings.
-            raise ConfigTrustError("invalid_host_context", f"cannot load host context: {exc}") from None
-
-    if isinstance(ctx, (host_context.HostContext, host_context.SandboxStateContext)) and ctx.config_dir is not None:
-        return ctx.config_dir, host_override
+        # Do not mask invalid or untrusted host context bindings.
+        raise ConfigTrustError("invalid_host_context", f"cannot load host context: {exc}") from None
+    if cfg_dir is not None:
+        return _validate_dir_string(os.fspath(cfg_dir), "host_context.config_dir"), allow_user
 
     default_dir = _default_config_dir()
     if os.path.lexists(default_dir):
@@ -292,16 +287,9 @@ def protected_override_dir(*, env: Mapping[str, str] | None = None) -> Path | No
     raw_env = environ.get(CONFIG_DIR_ENV, "")
     if raw_env:
         return _validate_dir_string(raw_env, CONFIG_DIR_ENV)
-    host_override = host_context.CONTEXT_ENV in environ
-    try:
-        ctx = host_context.load_host_context(role="state", env=environ)
-    except host_context.HostContextError as exc:
-        if exc.code == "missing_context" and not host_override:
-            ctx = None
-        else:
-            raise
-    if isinstance(ctx, (host_context.HostContext, host_context.SandboxStateContext)) and ctx.config_dir is not None:
-        return ctx.config_dir
+    cfg_dir, _ = host_context.load_config_dir(env=environ)
+    if cfg_dir is not None:
+        return _validate_dir_string(os.fspath(cfg_dir), "host_context.config_dir")
     default_dir = _default_config_dir()
     if os.path.lexists(default_dir):
         return default_dir

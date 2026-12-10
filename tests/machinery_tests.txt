@@ -334,6 +334,7 @@ tests/ci/test_verified_trailer.py
 tests/cli_health/test_check.py
 tests/config_layer/test_admission_limits_config.py
 tests/config_layer/test_config_layer.py
+tests/config_layer/test_model_and_account_overrides.py
 tests/common/test_check_primary_integrity.py
 tests/common/test_conftest_task_store_guard.py
 tests/common/test_conftest_telemetry_guard.py

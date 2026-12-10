@@ -371,9 +371,7 @@ def resolve_and_admit(
 
     fallbacks: Mapping[str, str] = {}
     if route is not None and fallbacks_path is not None:
-        from lu_machinery.common.fallback_substitutions import load_dispatch_fallbacks
-
-        fallbacks = load_dispatch_fallbacks(fallbacks_path)
+        fallbacks = _load_fallbacks(fallbacks_path)
     resolved: list[tuple[str, str | None, str]] = []
     for name in raw:
         recipient, target_model, reason = name, explicit_model, "explicit"
@@ -1055,6 +1053,21 @@ def _slot_label(agent: str, static_agents: Collection[str], area_id: str | None 
     return f"{label} in area '{area_id}'" if area_id else label
 
 
+def _load_fallbacks(fallbacks_path: Path) -> dict[str, str]:
+    from lu_machinery.common.fallback_substitutions import load_dispatch_fallbacks
+    from lu_machinery.common.repo_root import machinery_path
+    from lu_machinery.config_layer import load_config_data
+
+    packaged = machinery_path("config/agent_fallback_substitutions.yaml")
+    if fallbacks_path.resolve() == packaged.resolve():
+        data = load_config_data("agent_fallback_substitutions.yaml")
+        subs = data.get("dispatch_fallbacks") if isinstance(data, dict) else {}
+        if isinstance(subs, dict):
+            return {str(k).lower(): str(v).lower() for k, v in subs.items() if v}
+        return {}
+    return load_dispatch_fallbacks(fallbacks_path)
+
+
 def _warn(warnings: list[str] | None, message: str) -> None:
     if warnings is not None:
         warnings.append(message)
@@ -1063,11 +1076,9 @@ def _warn(warnings: list[str] | None, message: str) -> None:
 
 def _substitute_seat(seat: str, reason: str, fallbacks_path: Path | None) -> str:
     """The enabled ACP seat ``dispatch_fallbacks`` maps an over-quota ``seat`` to (#8499)."""
-    from lu_machinery.common.fallback_substitutions import load_dispatch_fallbacks
-
     if fallbacks_path is None:
         raise SubstituteUnavailable(f"ACP seat '{seat}' substitution needs the dispatch_fallbacks path")
-    substitute = load_dispatch_fallbacks(fallbacks_path).get(seat)
+    substitute = _load_fallbacks(fallbacks_path).get(seat)
     if not substitute or substitute == seat:
         raise SubstituteUnavailable(
             f"ACP seat '{seat}' is over quota/rate-limited (reason: {reason}) and "

@@ -5,10 +5,10 @@ from __future__ import annotations
 import os
 import re
 import sys
+import threading
 from collections.abc import Mapping
 from dataclasses import dataclass
 from datetime import UTC, date, datetime
-from functools import lru_cache
 from pathlib import Path
 from shlex import split as shell_split
 from typing import TYPE_CHECKING, Any
@@ -734,17 +734,24 @@ def _validate_budget_substitution_models(raw: Any, catalog: dict[str, Any]) -> N
 
 def _validate_ukrainian_seat_catalog(models: Mapping[str, Any]) -> None:
     """Validate the families and the single approved Anthropic model."""
-    from lu_machinery.review.ukrainian_seats import ANTHROPIC, GEMINI, OPUS, SOL, UKRAINIAN_SEAT_FAMILIES
+    from lu_machinery.review.ukrainian_seats import (
+        ANTHROPIC,
+        GEMINI,
+        SOL,
+        UKRAINIAN_SEAT_FAMILIES,
+        anthropic_ukrainian_model,
+    )
 
+    anthropic_model = anthropic_ukrainian_model()
     held: set[str] = set()
     for model_id, model in models.items():
         roles = model.get("roles") or []
         if "ukrainian_review" not in roles:
             continue
         family = model.get("family")
-        if family == ANTHROPIC and model_id != OPUS:
+        if family == ANTHROPIC and model_id != anthropic_model:
             raise ModelCatalogError(
-                f"models.{model_id} holds ukrainian_review, but {OPUS} is the only Anthropic Ukrainian reviewer"
+                f"models.{model_id} holds ukrainian_review, but {anthropic_model} is the only Anthropic Ukrainian reviewer"
             )
         if family in UKRAINIAN_SEAT_FAMILIES and model.get("lifecycle") in {"active", "fallback"}:
             held.add(family)
@@ -1094,9 +1101,59 @@ def resolve_role(
                    family=family, context=context, health=health)
 
 
-@lru_cache(maxsize=1)
-def load_model_catalog(path: Path = CATALOG_PATH) -> dict[str, Any]:
-    """Load the canonical catalog. Structural failures are fatal; staleness is linted."""
+_CATALOG_CACHE_LOCK = threading.Lock()
+_CATALOG_CACHE_KEY: tuple[Any, ...] | None = None
+_CATALOG_CACHE_VALUE: dict[str, Any] | None = None
+
+
+def _catalog_stat_sig(path: Path) -> tuple[bool, int, int, int, int, int]:
+    try:
+        st = path.lstat()
+    except OSError:
+        return (False, 0, 0, 0, 0, 0)
+    return (True, st.st_ino, st.st_mode, st.st_uid, st.st_size, st.st_mtime_ns)
+
+
+def _clear_catalog_cache() -> None:
+    global _CATALOG_CACHE_KEY, _CATALOG_CACHE_VALUE
+    with _CATALOG_CACHE_LOCK:
+        _CATALOG_CACHE_KEY = None
+        _CATALOG_CACHE_VALUE = None
+
+
+def _load_model_catalog_uncached(path: Path = CATALOG_PATH) -> dict[str, Any]:
+    """Load and validate ``model_catalog.yaml`` through ``config_layer`` when reading the packaged path."""
+    global _CATALOG_CACHE_KEY, _CATALOG_CACHE_VALUE
+    if path == CATALOG_PATH:
+        try:
+            from lu_machinery.config_layer.loader import (
+                CONFIG_DIR_ENV,
+                load_config,
+                resolve_override_dir,
+            )
+        except ModuleNotFoundError:
+            if os.environ.get("LU_CONFIG_DIR"):
+                raise
+        else:
+            del CONFIG_DIR_ENV
+            resolved_dir, allow_user = resolve_override_dir()
+            cache_key = (
+                str(path),
+                _catalog_stat_sig(path),
+                str(resolved_dir) if resolved_dir is not None else None,
+                allow_user,
+                _catalog_stat_sig(resolved_dir) if resolved_dir is not None else None,
+                _catalog_stat_sig(resolved_dir / "model_catalog.yaml") if resolved_dir is not None else None,
+            )
+            with _CATALOG_CACHE_LOCK:
+                if cache_key == _CATALOG_CACHE_KEY and _CATALOG_CACHE_VALUE is not None:
+                    return _CATALOG_CACHE_VALUE
+            resolution = load_config("model_catalog.yaml", base_path=path)
+            validated = validate_catalog(resolution.data)
+            with _CATALOG_CACHE_LOCK:
+                _CATALOG_CACHE_KEY = cache_key
+                _CATALOG_CACHE_VALUE = validated
+            return validated
     try:
         raw = yaml.safe_load(path.read_text(encoding="utf-8"))
     except OSError as exc:
@@ -1104,6 +1161,28 @@ def load_model_catalog(path: Path = CATALOG_PATH) -> dict[str, Any]:
     except yaml.YAMLError as exc:
         raise ModelCatalogError(f"invalid YAML in model catalog {path}: {exc}") from exc
     return validate_catalog(raw)
+
+
+class _ModelCatalogLoader:
+    """Stat-validated catalog loader preserving ``functools.lru_cache`` compatibility.
+
+    Exposes ``cache_clear()`` and ``__wrapped__`` so callers and tests written
+    against the previous ``@lru_cache(maxsize=1)`` decorator keep working while
+    runtime override edits on disk take effect immediately.
+    """
+
+    __wrapped__ = staticmethod(_load_model_catalog_uncached)
+
+    def __call__(self, path: Path | None = None) -> dict[str, Any]:
+        if path is None:
+            return _load_model_catalog_uncached()
+        return _load_model_catalog_uncached(path)
+
+    def cache_clear(self) -> None:
+        _clear_catalog_cache()
+
+
+load_model_catalog = _ModelCatalogLoader()
 
 
 def model_aliases(catalog: dict[str, Any] | None = None) -> dict[str, str]:
@@ -1717,7 +1796,7 @@ def _main() -> int:
             identity = canonical_model_id(args.check_retired_model)
             if identity and "mechanical_only" in load_model_catalog()["models"][identity]["roles"]:
                 refusal = "MECHANICAL_TASK_REFUSED: mechanical-only models cannot launch driver/interactive seats; use a typed dispatch (#9996)"
-        except ModelCatalogError as exc:
+        except (ModelCatalogError, ValueError) as exc:
             parser.error(str(exc))
         if refusal:
             print(refusal, file=sys.stderr)
@@ -1725,7 +1804,7 @@ def _main() -> int:
     elif args.resolve_glm_model:
         try:
             model_id, routes = resolve_glm_model(args.resolve_glm_model)
-        except ModelCatalogError as exc:
+        except (ModelCatalogError, ValueError) as exc:
             parser.error(str(exc))
         if args.format == "native":
             print(model_id)

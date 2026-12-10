@@ -110,6 +110,20 @@ def _check_keys(
             _fail(file_path, key_path, f"unknown key {unknown!r}")
 
 
+def _validate_contract_canary_accounts(data: Any, file_path: Path) -> None:
+    from lu_machinery.agent_runtime.attempt_boundary import CLAUDE_SUBSCRIPTION_ACCOUNT_LABELS
+    from lu_machinery.agent_runtime.codex_accounts import CODEX_SUBSCRIPTION_ACCOUNTS
+
+    root = _require_dict(data, file_path, "<root>")
+    keys = frozenset({"schema_version", "claude", "codex"})
+    _check_keys(root, file_path, "", required=keys, allowed=keys)
+    if root["schema_version"] != "contract-canary-accounts.v1":
+        _fail(file_path, "schema_version", "must be 'contract-canary-accounts.v1'")
+    for route, labels in (("claude", CLAUDE_SUBSCRIPTION_ACCOUNT_LABELS), ("codex", CODEX_SUBSCRIPTION_ACCOUNTS)):
+        if _require_str(root[route], file_path, route) not in labels:
+            _fail(file_path, route, f"must be one of {', '.join(labels)}")
+
+
 def _validate_pool_pace(data: Any, file_path: Path) -> None:
     root = _require_dict(data, file_path, "<root>")
     _check_keys(
@@ -769,9 +783,289 @@ def _validate_admission_limits(data: Any, file_path: Path) -> None:
     _require_number(disk_alert["retry_s"], file_path, "admission.disk_alert.retry_s", exclusive_min=0.0)
 
 
+def _validate_agent_defaults(data: Any, file_path: Path) -> None:
+    root = _require_dict(data, file_path, "<root>")
+    _check_keys(
+        root,
+        file_path,
+        "",
+        required=frozenset({
+            "schema_version",
+            "accounts",
+            "agents",
+            "opencode",
+            "ukrainian_seats",
+            "ai_llm",
+            "agent_aliases",
+        }),
+        allowed=frozenset({
+            "schema_version",
+            "accounts",
+            "agents",
+            "opencode",
+            "ukrainian_seats",
+            "ai_llm",
+            "agent_aliases",
+        }),
+    )
+    _require_int(root["schema_version"], file_path, "schema_version", min_val=1, max_val=1)
+
+    accounts = _require_dict(root["accounts"], file_path, "accounts")
+    _check_keys(
+        accounts,
+        file_path,
+        "accounts",
+        required=frozenset({"claude", "codex", "agy"}),
+        allowed=frozenset({"claude", "codex", "agy"}),
+    )
+
+    claude_acc = _require_dict(accounts["claude"], file_path, "accounts.claude")
+    _check_keys(
+        claude_acc,
+        file_path,
+        "accounts.claude",
+        required=frozenset({"default", "subscription_labels", "api_key_labels"}),
+        allowed=frozenset({"default", "subscription_labels", "api_key_labels"}),
+    )
+    claude_subs = [
+        _require_str(v, file_path, f"accounts.claude.subscription_labels[{i}]")
+        for i, v in enumerate(_require_list(claude_acc["subscription_labels"], file_path, "accounts.claude.subscription_labels"))
+    ]
+    allowed_claude_subs = {"a", "b"}
+    if not claude_subs or "a" not in claude_subs or not set(claude_subs) <= allowed_claude_subs:
+        _fail(
+            file_path,
+            "accounts.claude.subscription_labels",
+            f"must be a non-empty subset of {sorted(allowed_claude_subs)} containing 'a'",
+        )
+    claude_api_keys = [
+        _require_str(v, file_path, f"accounts.claude.api_key_labels[{i}]")
+        for i, v in enumerate(_require_list(claude_acc["api_key_labels"], file_path, "accounts.claude.api_key_labels"))
+    ]
+    if set(claude_subs) & set(claude_api_keys):
+        _fail(file_path, "accounts.claude.api_key_labels", "api_key_labels must be disjoint from subscription_labels")
+    claude_default = _require_str(claude_acc["default"], file_path, "accounts.claude.default")
+    if claude_default not in claude_subs or claude_default not in allowed_claude_subs:
+        _fail(
+            file_path,
+            "accounts.claude.default",
+            f"must be a subscription label in {claude_subs} (API-key labels are never a default), got {claude_default!r}",
+        )
+
+    codex_acc = _require_dict(accounts["codex"], file_path, "accounts.codex")
+    _check_keys(
+        codex_acc,
+        file_path,
+        "accounts.codex",
+        required=frozenset({"default", "bound_accounts", "subscription_accounts", "aliases"}),
+        allowed=frozenset({"default", "bound_accounts", "subscription_accounts", "aliases"}),
+    )
+    codex_bound = [
+        _require_str(v, file_path, f"accounts.codex.bound_accounts[{i}]")
+        for i, v in enumerate(_require_list(codex_acc["bound_accounts"], file_path, "accounts.codex.bound_accounts"))
+    ]
+    if "sub" in codex_bound:
+        _fail(file_path, "accounts.codex.bound_accounts", "host-home label 'sub' must not appear in bound_accounts")
+    codex_all = {"sub", *codex_bound}
+    codex_subs = [
+        _require_str(v, file_path, f"accounts.codex.subscription_accounts[{i}]")
+        for i, v in enumerate(_require_list(codex_acc["subscription_accounts"], file_path, "accounts.codex.subscription_accounts"))
+    ]
+    allowed_codex_subs = {"sub", "b-sub"}
+    if not codex_subs or not set(codex_subs) <= codex_all or not set(codex_subs) <= allowed_codex_subs:
+        _fail(
+            file_path,
+            "accounts.codex.subscription_accounts",
+            f"must be a non-empty subset of subscription labels {sorted(allowed_codex_subs)} (API-key routes are never subscription accounts)",
+        )
+    codex_aliases = _require_dict(codex_acc["aliases"], file_path, "accounts.codex.aliases")
+    for alias, target in codex_aliases.items():
+        tgt = _require_str(target, file_path, f"accounts.codex.aliases.{alias}")
+        if tgt not in codex_all:
+            _fail(file_path, f"accounts.codex.aliases.{alias}", f"target {tgt!r} is not in {sorted(codex_all)}")
+    codex_default = _require_str(codex_acc["default"], file_path, "accounts.codex.default")
+    canonical_codex_default = codex_aliases.get(codex_default, codex_default)
+    if canonical_codex_default not in codex_subs or canonical_codex_default not in allowed_codex_subs:
+        _fail(
+            file_path,
+            "accounts.codex.default",
+            f"must be a subscription label in {codex_subs} (API-key routes are never a default), got {codex_default!r}",
+        )
+
+    agy_acc = _require_dict(accounts["agy"], file_path, "accounts.agy")
+    _check_keys(
+        agy_acc,
+        file_path,
+        "accounts.agy",
+        required=frozenset({"default", "bound_accounts"}),
+        allowed=frozenset({"default", "bound_accounts"}),
+    )
+    agy_bound = [
+        _require_str(v, file_path, f"accounts.agy.bound_accounts[{i}]")
+        for i, v in enumerate(_require_list(agy_acc["bound_accounts"], file_path, "accounts.agy.bound_accounts"))
+    ]
+    if "a" in agy_bound:
+        _fail(file_path, "accounts.agy.bound_accounts", "host-home label 'a' must not appear in bound_accounts")
+    agy_all = {"a", *agy_bound}
+    agy_default = _require_str(agy_acc["default"], file_path, "accounts.agy.default")
+    if agy_default not in agy_all:
+        _fail(file_path, "accounts.agy.default", f"must be one of {sorted(agy_all)}, got {agy_default!r}")
+
+    agents = _require_dict(root["agents"], file_path, "agents")
+    required_agents = {"claude", "codex", "gemini", "grok", "deepseek", "cursor", "agy", "opencode"}
+    missing_agents = sorted(required_agents - set(agents))
+    if missing_agents:
+        _fail(file_path, "agents", f"missing required agent entries: {missing_agents}")
+    active_catalog_models = _active_packaged_catalog_models()
+    valid_efforts = {"low", "medium", "high", "xhigh", "max"}
+    for agent_name, raw_entry in agents.items():
+        prefix = f"agents.{agent_name}"
+        row = _require_dict(raw_entry, file_path, prefix)
+        req_fields = {"default_model"}
+        if agent_name == "grok":
+            req_fields.add("allowed_models")
+        if agent_name == "deepseek":
+            req_fields.add("wire_models")
+        _check_keys(
+            row,
+            file_path,
+            prefix,
+            required=frozenset(req_fields),
+            allowed=frozenset({"default_model", "default_effort", "allowed_models", "wire_models", "adapter_default_model"}),
+        )
+        if row["default_model"] is not None:
+            _require_str(row["default_model"], file_path, f"{prefix}.default_model")
+        if "default_effort" in row and row["default_effort"] is not None:
+            eff = _require_str(row["default_effort"], file_path, f"{prefix}.default_effort")
+            if eff not in valid_efforts:
+                _fail(file_path, f"{prefix}.default_effort", f"must be one of {sorted(valid_efforts)}, got {eff!r}")
+        if "allowed_models" in row:
+            allowed = _require_list(row["allowed_models"], file_path, f"{prefix}.allowed_models")
+            if not allowed:
+                _fail(file_path, f"{prefix}.allowed_models", "must be a non-empty list of model IDs")
+            for idx, m in enumerate(allowed):
+                mid = _require_str(m, file_path, f"{prefix}.allowed_models[{idx}]")
+                if active_catalog_models is not None:
+                    cat_row = active_catalog_models.get(mid)
+                    if cat_row is None or (agent_name == "grok" and cat_row.get("family") != "xai"):
+                        _fail(
+                            file_path,
+                            f"{prefix}.allowed_models[{idx}]",
+                            f"model {mid!r} is not an active eligible {agent_name} model in model_catalog.yaml",
+                        )
+        if "wire_models" in row:
+            wires = _require_dict(row["wire_models"], file_path, f"{prefix}.wire_models")
+            if not wires:
+                _fail(file_path, f"{prefix}.wire_models", "must be a non-empty mapping")
+            for k, v in wires.items():
+                _require_str(v, file_path, f"{prefix}.wire_models.{k}")
+        if "adapter_default_model" in row:
+            _require_str(row["adapter_default_model"], file_path, f"{prefix}.adapter_default_model")
+
+    opencode = _require_dict(root["opencode"], file_path, "opencode")
+    _check_keys(
+        opencode,
+        file_path,
+        "opencode",
+        required=frozenset({"default_endpoint", "models", "openrouter_providers", "openrouter_variant", "savant_default_effort"}),
+        allowed=frozenset({"default_endpoint", "models", "openrouter_providers", "openrouter_variant", "savant_default_effort"}),
+    )
+    oc_models = _require_dict(opencode["models"], file_path, "opencode.models")
+    if not oc_models:
+        _fail(file_path, "opencode.models", "must define at least one endpoint model")
+    for ep, model in oc_models.items():
+        _require_str(model, file_path, f"opencode.models.{ep}")
+    default_ep = _require_str(opencode["default_endpoint"], file_path, "opencode.default_endpoint")
+    if default_ep not in oc_models:
+        _fail(file_path, "opencode.default_endpoint", f"must reference an endpoint in opencode.models, got {default_ep!r}")
+    or_providers = _require_list(opencode["openrouter_providers"], file_path, "opencode.openrouter_providers")
+    if not or_providers:
+        _fail(file_path, "opencode.openrouter_providers", "must be a non-empty list")
+    for idx, prov in enumerate(or_providers):
+        prov_str = _require_str(prov, file_path, f"opencode.openrouter_providers[{idx}]")
+        if not prov_str.endswith("/us") or len(prov_str) <= 3:
+            _fail(
+                file_path,
+                f"opencode.openrouter_providers[{idx}]",
+                f"OpenRouter provider must be on the US egress allow-list ('<provider>/us'), got {prov_str!r}",
+            )
+    _require_str(opencode["openrouter_variant"], file_path, "opencode.openrouter_variant")
+    _require_str(opencode["savant_default_effort"], file_path, "opencode.savant_default_effort")
+
+    uk_seats = _require_dict(root["ukrainian_seats"], file_path, "ukrainian_seats")
+    _check_keys(
+        uk_seats,
+        file_path,
+        "ukrainian_seats",
+        required=frozenset({"anthropic_model"}),
+        allowed=frozenset({"anthropic_model"}),
+    )
+    uk_anth = _require_str(uk_seats["anthropic_model"], file_path, "ukrainian_seats.anthropic_model")
+    if active_catalog_models is not None:
+        uk_row = active_catalog_models.get(uk_anth)
+        uk_roles = uk_row.get("roles") if isinstance(uk_row, dict) else None
+        if (
+            uk_row is None
+            or uk_row.get("family") != "anthropic"
+            or not isinstance(uk_roles, list)
+            or "ukrainian_review" not in uk_roles
+        ):
+            _fail(
+                file_path,
+                "ukrainian_seats.anthropic_model",
+                f"model {uk_anth!r} must be an active anthropic model with role 'ukrainian_review' in model_catalog.yaml",
+            )
+
+    ai_llm = _require_dict(root["ai_llm"], file_path, "ai_llm")
+    _check_keys(
+        ai_llm,
+        file_path,
+        "ai_llm",
+        required=frozenset({"claude_model_ladder", "agy_gemini_model"}),
+        allowed=frozenset({"claude_model_ladder", "agy_gemini_model"}),
+    )
+    ladder = _require_list(ai_llm["claude_model_ladder"], file_path, "ai_llm.claude_model_ladder")
+    if not ladder:
+        _fail(file_path, "ai_llm.claude_model_ladder", "must be a non-empty list of model IDs")
+    for idx, m in enumerate(ladder):
+        _require_str(m, file_path, f"ai_llm.claude_model_ladder[{idx}]")
+    _require_str(ai_llm["agy_gemini_model"], file_path, "ai_llm.agy_gemini_model")
+
+    aliases = _require_dict(root["agent_aliases"], file_path, "agent_aliases")
+    canonical_providers = {"codex", "claude", "cursor", "grok", "agy", "muse", "opencode"}
+    for alias, target in aliases.items():
+        if alias in canonical_providers:
+            _fail(
+                file_path,
+                f"agent_aliases.{alias}",
+                f"alias must not shadow canonical provider name {alias!r}",
+            )
+        _require_str(target, file_path, f"agent_aliases.{alias}")
+
+
+def _active_packaged_catalog_models() -> dict[str, dict[str, Any]] | None:
+    """Return active non-retired model rows from packaged ``model_catalog.yaml``."""
+    import yaml
+
+    from lu_machinery.config_layer.loader import packaged_config_path
+
+    cat_path = packaged_config_path("model_catalog.yaml")
+    if not cat_path.is_file():
+        return None
+    raw = yaml.safe_load(cat_path.read_text(encoding="utf-8"))
+    if not isinstance(raw, dict) or not isinstance(raw.get("models"), dict):
+        return None
+    return {
+        str(model_id): entry
+        for model_id, entry in raw["models"].items()
+        if isinstance(entry, dict) and entry.get("lifecycle") == "active"
+    }
+
+
 _BUILTIN_SCHEMAS: dict[str, ValidatorFn] = {
     "admission_limits.json": _validate_admission_limits,
     "agent_budgets.yaml": _validate_agent_budgets,
+    "agent_defaults.yaml": _validate_agent_defaults,
     "agent_fallback_substitutions.yaml": _validate_agent_fallback_substitutions,
     "agent_runtime_failover.yaml": _validate_agent_runtime_failover,
     "agents.yaml": _validate_agents_yaml,
@@ -779,6 +1073,7 @@ _BUILTIN_SCHEMAS: dict[str, ValidatorFn] = {
     "backup-allowlist.json": _validate_backup_allowlist,
     "code_owners.yaml": _validate_code_owners,
     "context_profiles.yaml": _validate_context_profiles,
+    "contract_canary_accounts.yaml": _validate_contract_canary_accounts,
     "credit_lanes.yaml": _validate_credit_lanes,
     "driver_lanes.json": _validate_driver_lanes,
     "fleet_communications.yaml": _validate_fleet_communications,

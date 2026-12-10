@@ -748,7 +748,11 @@ _ROUTING_METER_DEFERS = {
     "cadence": "another write had just started on this pool (launches are spaced out)",
 }
 _ROUTING_CLAUDE_ACCOUNT_SOURCES = {
-    "explicit": "helper", "default-file": "saved_default", "builtin": "builtin_default", "pace": "pace",
+    "explicit": "helper",
+    "config-override": "config_override",
+    "default-file": "saved_default",
+    "builtin": "builtin_default",
+    "pace": "pace",
 }
 
 
