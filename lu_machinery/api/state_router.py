@@ -3118,7 +3118,7 @@ def _restore_routing_budget(ctx: MonitorContext, key: str) -> bool:
             return False
         if isinstance(snapshot := value.get("subscriptions"), dict):
             subscriptions.age_snapshot(snapshot, 0)  # validate the structure consumed by the HTTP projection
-    except (OSError, ValueError, KeyError, TypeError):
+    except (OSError, ValueError, KeyError, TypeError, RecursionError):
         return False
     observed = _RoutingBudgetGeneration(None, "", state_helpers._ttl_clock() - age_s, restored=True)
     observed.invalidated.set()
