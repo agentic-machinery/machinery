@@ -2439,7 +2439,9 @@ def _strip_withdrawn_eligible(record: Mapping[str, Any], *, withdrawn: bool) -> 
     return {k: v for k, v in record.items() if k != "eligible"}
 
 
-def _meter_observation(meter: str, budget: Mapping[str, Any]) -> tuple[Mapping[str, Any], tuple[Mapping[str, Any], ...]]:
+def _meter_observation(
+    meter: str, budget: Mapping[str, Any], *, grok_fallback_max_age: float | None = None,
+) -> tuple[Mapping[str, Any], tuple[Mapping[str, Any], ...]]:
     """Use account or group quota data. Runtime blocks remain attributed to their route."""
     agents = _mapping(budget.get("agents"))
     if meter.startswith("claude:"):
@@ -2469,16 +2471,27 @@ def _meter_observation(meter: str, budget: Mapping[str, Any]) -> tuple[Mapping[s
 
         grok_proj, grok_ok = _project_route_record(agents.get("grok"))
         cursor_proj, cursor_ok = _project_route_record(agents.get("cursor"))
+        withdrawn = _snapshot_authorization_withdrawn(budget)
+        grok_check = _strip_withdrawn_eligible(grok_proj or {}, withdrawn=withdrawn)
+        cursor_check = _strip_withdrawn_eligible(cursor_proj or {}, withdrawn=withdrawn)
+        verified = credit_lane.grok_cursor_bindings_verified(grok_check, cursor_check)
+        # A Grok launch can use its own verified reading when Cursor's row cannot attest the shared allowance.
+        if (
+            grok_fallback_max_age is not None
+            and (
+                not verified
+                or _probe_telemetry(cursor_check, grok_fallback_max_age) != "fresh"
+                or _usable_remaining_pct(cursor_check) is None
+            )
+            and credit_lane.health_fact(grok_check)[0] == credit_lane.HEALTHY
+            and credit_lane.shared_meter_binding_verified(grok_check)
+            and _probe_telemetry(grok_check, grok_fallback_max_age) == "fresh"
+            and _usable_remaining_pct(grok_check) is not None
+        ):
+            return grok_check, (grok_check,)
         if not grok_ok or not cursor_ok or grok_proj is None or cursor_proj is None:
             return {"_malformed": True}, (_mapping(agents.get("grok")), _mapping(agents.get("cursor")))
-        withdrawn = _snapshot_authorization_withdrawn(budget)
-        grok_check = _strip_withdrawn_eligible(grok_proj, withdrawn=withdrawn)
-        cursor_check = _strip_withdrawn_eligible(cursor_proj, withdrawn=withdrawn)
-        record = (
-            credit_lane.merge_grok_cursor_record(grok_check, cursor_check)
-            if credit_lane.grok_cursor_bindings_verified(grok_check, cursor_check)
-            else {}
-        )
+        record = credit_lane.merge_grok_cursor_record(grok_check, cursor_check) if verified else {}
         return record, (grok_proj, cursor_proj)
     if meter in ("agy:gemini:b", "agy:claude_gpt:b"):
         # Account b's own rows; while the fleet has one AGY account they are absent and the meter is missing.
@@ -2536,6 +2549,7 @@ def _meter_defer(
     now: datetime,
     *,
     budget_error: str | None = None,
+    agent: str | None = None,
 ) -> tuple[str, MeterDefer | None]:
     """The meter's telemetry and why a new dispatch on it waits, or None.
 
@@ -2544,7 +2558,7 @@ def _meter_defer(
     """
     from lu_machinery.fleet import credit_lane
 
-    telemetry, defer = _meter_reading(meter, budget, now, budget_error=budget_error)
+    telemetry, defer = _meter_reading(meter, budget, now, budget_error=budget_error, agent=agent)
     pool = _mapping(_mapping(budget.get("pools")).get(meter)) if isinstance(budget, Mapping) else {}
     if credit_lane.plan_closed({"pool_pace": pool}):
         return telemetry, MeterDefer.CONSERVE
@@ -2557,6 +2571,7 @@ def _meter_reading(
     now: datetime,
     *,
     budget_error: str | None = None,
+    agent: str | None = None,
 ) -> tuple[str, MeterDefer | None]:
     from lu_machinery.fleet import credit_lane
 
@@ -2565,7 +2580,12 @@ def _meter_reading(
     if not isinstance(budget, Mapping):
         return "unavailable:invalid_budget", None
     max_age = credit_lane.probe_max_age_s()
-    record, routes = _meter_observation(meter, budget)
+    raw_generated_at = budget.get("generated_at")
+    snapshot_age = _age_s(raw_generated_at, now)
+    grok_fallback_max_age = None
+    if meter == "grok+cursor" and agent == "grok" and snapshot_age is not None and 0 <= snapshot_age < max_age:
+        grok_fallback_max_age = max_age - snapshot_age
+    record, routes = _meter_observation(meter, budget, grok_fallback_max_age=grok_fallback_max_age)
     runtime_defer = (
         MeterDefer.RATE_LIMITED if any(_meter_rate_limited(route, meter, now) for route in routes) else None
     )
@@ -2595,16 +2615,14 @@ def _meter_reading(
         if remaining is None:
             return "unavailable:allowance_missing", runtime_defer
     else:
-        raw_generated_at = budget.get("generated_at")
         if raw_generated_at is None or raw_generated_at == "":
             return "unavailable:snapshot_timestamp_missing", runtime_defer
-        snapshot_age = _age_s(raw_generated_at, now)
         if snapshot_age is None or not math.isfinite(snapshot_age) or snapshot_age < 0:
             return "unavailable:snapshot_timestamp_invalid", runtime_defer
         if snapshot_age >= max_age:
             return "stale:snapshot_expired", runtime_defer
         remaining_max_age = max_age - snapshot_age
-        if meter == "grok+cursor":
+        if meter == "grok+cursor" and len(routes) == 2:
             grok, cursor = routes
             if not grok and not cursor:
                 return "unavailable:meter_missing", runtime_defer
@@ -4087,7 +4105,7 @@ def evaluate(
                     f"live orchestrator turns {live_orch_count}/{limits.max_live_orchestrators} reached the cap "
                     f"({ENV_MAX_LIVE_ORCHESTRATORS}={limits.max_live_orchestrators})"
                 )
-    meter_check = _worker_meter_check(meter, meter_budget, meter_budget_error, clock, limits, scan, orchestrator)
+    meter_check = _worker_meter_check(meter, meter_budget, meter_budget_error, clock, limits, scan, orchestrator, agent=agent)
     if meter_check is not None and meter_check.defer is not None:
         failures.append(meter_check.clause())
     failures.extend(host_failures(probe, limits))
@@ -4174,10 +4192,11 @@ def evaluate(
 def _worker_meter_check(
     meter: str | None, budget: Mapping[str, Any] | None, budget_error: str | None, clock: datetime,
     limits: Thresholds, scan: WorkerScan, orchestrator: bool,
+    *, agent: str | None = None,
 ) -> MeterCheck | None:
     if meter is None:
         return None
-    telemetry, monitor_defer = _meter_defer(meter, budget, clock, budget_error=budget_error)
+    telemetry, monitor_defer = _meter_defer(meter, budget, clock, budget_error=budget_error, agent=agent)
     cap = limits.max_live_write_workers_per_meter
     if telemetry != "fresh":
         cap = min(cap, limits.max_live_write_workers_per_meter_unknown)

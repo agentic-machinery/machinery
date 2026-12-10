@@ -1285,6 +1285,18 @@ def _has_verified_binding_signal(info: Mapping[str, Any]) -> bool:
     return plan_remaining_pct(info) is not None
 
 
+def shared_meter_binding_verified(record: Mapping[str, Any]) -> bool:
+    """Whether one route attests its binding to the shared Grok/Cursor meter."""
+    if not record or _need_login(record) or record.get("eligible") is False:
+        return False
+    if health_fact(record)[0] == UNHEALTHY:
+        return False
+    runtime = record.get("runtime")
+    if runtime is not None and (not isinstance(runtime, Mapping) or runtime.get("headroom_blocked") is True):
+        return False
+    return _has_verified_binding_signal(record)
+
+
 def grok_cursor_bindings_verified(
     grok_info: Mapping[str, Any] | None,
     cursor_info: Mapping[str, Any] | None,
@@ -1298,20 +1310,8 @@ def grok_cursor_bindings_verified(
     """
     if not isinstance(grok_info, Mapping) or not isinstance(cursor_info, Mapping):
         return False
-    if not grok_info or not cursor_info:
+    if not shared_meter_binding_verified(grok_info) or not shared_meter_binding_verified(cursor_info):
         return False
-    for record in (grok_info, cursor_info):
-        if _need_login(record) or record.get("eligible") is False:
-            return False
-        if health_fact(record)[0] == UNHEALTHY:
-            return False
-        runtime = record.get("runtime")
-        if runtime is not None and not isinstance(runtime, Mapping):
-            return False
-        if isinstance(runtime, Mapping) and runtime.get("headroom_blocked") is True:
-            return False
-        if not _has_verified_binding_signal(record):
-            return False
     return not (cursor_info.get("status_source") == "cursor_auto" and cursor_info.get("status") == "hot")
 
 
