@@ -44,7 +44,7 @@ policy calls learner content, is never Trivial.
 
 **Low is one quick red-team pass.** The reviewer reports only break-it findings that meet
 [§3](#3-findings), plus §3 rule 6 test findings. When §3's approval conditions hold, the reviewer gives APPROVE. Landing requires a recorded
-APPROVE and the other merge gates. The Low budget remains 2 rounds.
+APPROVE and the other merge gates.
 
 The reviewer's risk is the `--risk` passed to the resolver: `high` or `critical` for a High-tier
 change. Seat order and eligibility follow the review rotation in
@@ -117,56 +117,43 @@ a test finding (rule 6, category `tests`) blocks without a trigger.
 
 ## 4. Convergence
 
-At most 3 charged rounds; Low uses at most 2 (the red-team pass and one fix confirmation), and
-Trivial none. A dispatch reserves a round at its head. A recognized verdict charges that head
-before publication. A completed review with a nonempty reply also charges its head, including
+The default cap is three charged rounds per PR at every tier that requires review.
+Repository overrides live in `review_budget_policy.yaml`. A dispatch reserves a round at its
+head. A recognized verdict charges that head before publication. A completed review with a nonempty reply also charges its head, including
 when its verdict cannot be parsed. A settled attempt releases its reservation when the record
 shows it yielded no verdict or completed review. Active attempts and unverifiable results keep
 their reservation. The clean base merge, the repair round and the capability failure under
-[Recording the verdict](#recording-the-verdict) do not count against the 3.
+[Recording the verdict](#recording-the-verdict) do not count against the cap.
 Scope closes after round 1. Later rounds check only open finding IDs, `not_applicable` evidence,
 and fix-diff regressions against the frozen contract; newly noticed pre-existing P2s that the PR
 and fix neither introduce, expose, nor worsen become owned follow-ups, while fix-exposed or
 worsened evidenced P2 regressions (subject to the final-round carry rule below) and P0, P1, and
 security findings still block, as does a §3 rule 6 test finding, including one on a test the fix
-adds or changes. Budgets follow admission (default 3 charged rounds, 2 at Low,
-repo overrides in `review_budget_policy.yaml`). On the final charged round, if every acceptance
+adds or changes. On the final charged round, if every acceptance
 criterion is verified and no P0, P1, security finding (current or inherited), §3 rule 6
 test finding, or blocking P0/P1/security uncertainty ([§3](#3-findings)) remains open, the sealed reviewer issues APPROVE
 and names each carried P2 ID; on `security_paths.py` paths, carrying any P2 also requires an
 explicit exact-head `SECURITY_VERDICT: PASS` line from the qualified critical reviewer. Escalate
 to `claude-cto` if any P0, P1, security finding, rule 6 test finding, blocking uncertainty, or unmet acceptance
 criterion remains at the cap.
-When the cap prevents the next required round, stop and send the findings ledger and exact PR
-head to `claude-cto`. The CTO records one current disposition per work item on its parent
-issue or ordered brief. Record the capped PR and full head SHA, rounds used, every unresolved
-P0-P2 finding with its owner, and the smallest viable continuation. If none is authorized,
-record what the work is waiting for or why it ends. Update that record if a later continuation
-also caps. Keep the earlier decisions and ledgers linked.
+When the cap prevents the next required round, send the findings ledger, rounds used, and full
+PR head SHA to `claude-cto`. Name every unresolved blocker and its owner. The CTO may grant one
+additional charged round on that open PR. From the CTO launcher session, run
 
-Continuing requires explicit CTO authorization, a fresh branch and a replacement PR. The
-replacement brief carries the ledger, predecessor rounds used and cap decision forward. The
-budget belongs to the work item, not to one PR: a PR whose body supersedes another
-(`Supersedes #N`, `owner/name#N` or a pull URL of the same repository, outside Markdown code: the
-grammar of the publisher's duplicate-PR guard) also counts the rounds of every PR it supersedes,
-followed back through their own bodies (each superseded PR's verdict heads and the heads its
-review runs charged). A replacement of a capped chain therefore has no round left. `claude-cto`
-authorizes a replacement by adding the `review-cap-continuation` label to it: the authorized replacement starts at round 1 of its own
-configured PR budget, and rounds before it no longer count for its successors. The recorder,
-`budget-check` and the dispatcher apply this. Record earlier rounds as history. The capped PR
-remains capped.
+```bash
+"$LU_PYTHON" -I -m lu_machinery.review.record_cf_verdict extend-budget \
+  --repository owner/name --pr 42 --reason 'Verify the fix for F2'
+```
 
-An authorized replacement PR (at most one successor per card, bound by the authoritative CTO
-cap-disposition decision record on the parent issue or ordered brief verified before dispatch and
-frozen into the review brief—never PR-body `Supersedes #N` alone) gets a delta review of inherited
-open findings on the exact new head plus fix-diff regressions, P0/P1, and security findings;
-settled round-1 mediums stay closed. Missing, edited, or mismatched predecessor evidence fails
-closed. Keep blockers assigned to other named work open
-with their owners in the parent record. They still block the replacement until the reviewer
-confirms on its exact head that the defect is fixed or that the replacement neither carries
-the defective change nor exposes or worsens the defect. The rule for unresolved security
-findings in [Findings](#3-findings) still applies.
-The replacement needs its own CI under the [delivery gate](../../full-send/references/delivery.md#the-gate).
+The command records the actor, time, reason, and one additional round in a PR comment. Repeating
+the command with the same reason returns the original receipt. The worker reruns `budget-check`
+on the same PR and carries the grant receipt and open findings into the next delta review. If
+that round also reaches the cap with open blockers, the CTO records what the work is waiting for
+or why it ends on the parent issue or ordered brief.
+
+Each PR starts with its own budget. A `Supersedes #N` reference preserves history. If the CTO
+orders a successor for another reason, carry forward its unresolved findings and require review
+and CI on the successor's own head.
 
 ## 5. Recovery over gates
 

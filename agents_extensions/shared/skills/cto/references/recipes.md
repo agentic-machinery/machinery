@@ -111,18 +111,12 @@ use the pushed head's tier.
 A CTO approval that widens a review-gate grammar (what a gate parser or matcher accepts) names,
 in the same message, the held-out adversarial input set the change must refuse.
 
-When a work item hits the review cap, record the
-[cap disposition](../../review-loop/references/policy.md#4-convergence) before dispatching any
-replacement. Confirm the predecessor task has settled before dispatch. Use the same parent
-record when a replacement also hits the cap. In the ordered
-replacement brief, link the decision and carry every unresolved blocker with its predecessor
-PR and finding ID, owner, and where it will be resolved. State which findings the replacement
-will address and which remain open on other named work. When a predecessor PR already has a
-bound lifecycle ledger, follow [the existing scope transfer](../../full-send/references/delivery.md#hand-off-record)
-before dispatching the replacement.
-When you authorize the replacement, add the `review-cap-continuation` label to its PR once it
-opens. Without the label, a PR whose body says `Supersedes #N` inherits the chain's spent rounds
-and has none left ([policy §4](../../review-loop/references/policy.md#4-convergence)).
+When a PR hits the review cap, read its full head SHA, rounds used, and open findings.
+If another round can resolve the blockers, run
+[`extend-budget`](../../review-loop/references/policy.md#4-convergence) on that PR.
+Give the reason for the extra round and send the receipt to the worker. If the PR has
+already used its extension or you decline the grant, record what the work is waiting
+for or why it ends on the parent issue or ordered brief.
 
 ## Path grants
 
@@ -196,8 +190,6 @@ Dispatch a takeover that continues the existing PR with `--branch <the PR's head
 `--base origin/main`, never the PR branch as base; the `takeover` skill checks out the PR branch.
 A same-PR successor dispatched without `--branch` is refused by `lu_machinery.orchestration.pr_ownership accept`
 with `publish_branch_required` and stops.
-For a replacement authorized after the cap, dispatch on a fresh branch. Grant the paths the
-replacement will change relative to `$BASE_SHA`, including any inherited changes it keeps.
 The same-PR successor's owned paths must cover the original PR's full diff against `$BASE_SHA`,
 not only its own fixes, because `delivered_paths` counts the PR's inherited commits as the
 successor's changes.

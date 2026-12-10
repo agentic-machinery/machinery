@@ -192,12 +192,13 @@ hand off, push, open or update the draft PR, and settle per
    "$PY" -I -m lu_machinery.review.record_cf_verdict finding-outcome --task-id "$REVIEW_TASK" --pr "$PR" \
      --finding F2 --label wrong --evidence '<one line that shows it>'
    ```
-6. **Next round or stop.** The budget is three charged rounds per work item, and nobody adds
-   one ([policy](references/policy.md#4-convergence)): a PR whose body says `Supersedes #N`
-   counts the rounds of the PRs it supersedes, unless `claude-cto` labelled it
-   `review-cap-continuation`. A dispatch reserves its head. A recognized
-   verdict or a completed review with a nonempty reply charges that head before publication.
-   A settled attempt releases its reservation when the record shows it yielded neither.
+6. **Next round or stop.** Each PR has three charged rounds by default at every tier
+   ([policy](references/policy.md#4-convergence)). A repository can set its own cap.
+   A dispatch reserves its head. A recognized verdict or a completed review with a nonempty reply
+   charges that head before publication. A settled attempt releases its reservation when the
+   record shows it yielded neither. If the cap blocks a required round, send the findings ledger
+   and exact PR head to the CTO. The CTO can record one extra round on that PR with `extend-budget`.
+   Rerun `budget-check` on the same PR after the CTO records the grant.
    Start a delta round only if an open blocker, a
    `not_applicable` claim the reviewer must confirm, a changed behaviour or a moved head needs
    it, and only after the recorder admits it. Ask the recorder itself before dispatching; it
@@ -207,11 +208,11 @@ hand off, push, open or update the draft PR, and settle per
    "$PY" -I -m lu_machinery.review.record_cf_verdict budget-check --repository "$REPOSITORY" --pr "$PR"
    ```
 
-   Exit 0 admits the round; carry its `rounds_used` and `final_round` (superseded PRs included)
-   and any `repair_round` receipt (its approved and candidate heads, class, failed runs or
-   conflicted paths, and `delta_sha256`) into the delta brief, and ask the
-   reviewer to APPROVE only with the line `REPAIR_VERIFIED: <delta_sha256>` once it has verified
-   that the complete delta is only that repair. If the recorder returns `REVIEW_OUTCOME_REQUIRED`,
+   Exit 0 admits the round. Carry its `rounds_used`, `final_round`, and any
+   `review_round_extension` receipt into the delta brief. Include any `repair_round` receipt
+   with its approved and candidate heads, class, failed runs or conflicted paths, and `delta_sha256`.
+   For a repair round, the reviewer includes `REPAIR_VERIFIED: <delta_sha256>` on APPROVE after
+   verifying that the full delta contains only the repair. If the recorder returns `REVIEW_OUTCOME_REQUIRED`,
    record the missing outcomes and check admission again. Other exit 1 results follow the stop
    rule below. A recorded rejection is cleared only at a new
    head ([policy](references/policy.md#recording-the-verdict)). The delta brief carries
@@ -266,7 +267,8 @@ and are listed in the review-of-record brief as author context only.
 Stop when the current head has a recorded APPROVE meeting the carry, stop, and convergence rules
 in [policy §4](references/policy.md#4-convergence) and
 [Recording the verdict](references/policy.md#recording-the-verdict), when `budget-check` refuses
-the next round, when a dispute is unresolved after two replies, or when a breaker trips. A head
+the next round and the CTO has not recorded an extension, when a dispute is unresolved after two
+replies, or when a breaker trips. A head
 you only need to merge with the base, a CI fix after approval and a conflict resolution after
 approval are not stops: `budget-check` admits them while the exemption or the lineage's repair
 round applies. A refusal and a tripped breaker escalate to the CTO with the refusal text; a
