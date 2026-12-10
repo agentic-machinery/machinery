@@ -613,7 +613,7 @@ _INFRA_REPO = "agentic-machinery/machinery"
 
 
 def _infra_failure_reads(monkeypatch, *, failed_tests=None, evidence_head=None, job_ids=(2001, 2002),
-                         run_head=None, status_context=False):
+                         run_head=None, status_context=False, late_check=False, older_failed_tests=False):
     """Live reads of a PR whose checks failed only from runner loss, after machinery-infra#2016 (#2408)."""
     head = "a" * 40
 
@@ -643,6 +643,21 @@ def _infra_failure_reads(monkeypatch, *, failed_tests=None, evidence_head=None, 
         }
 
     api = {**run(101, [(1001, "failure")]), **run(102, [(2001, "failure"), (2002, "failure"), (2003, "success")])}
+    check_runs = [
+        {"id": int(row["detailsUrl"].rsplit("/", 1)[1]), "name": row["name"], "head_sha": head,
+         "status": "completed", "conclusion": row["conclusion"].lower(), "app": {"slug": "github-actions"},
+         "details_url": row["detailsUrl"]}
+        for row in rollup if "detailsUrl" in row
+    ]
+    if late_check:
+        # Reported after the rollup read, under a diagnosed check's name, from a run without a record.
+        api.update(run(103, [(3001, "failure")]))
+        check_runs.append({"id": 3001, "name": "Trivy IaC", "head_sha": head, "status": "completed",
+                           "conclusion": "failure", "app": {"slug": "github-actions"},
+                           "details_url": f"https://github.com/{_INFRA_REPO}/actions/runs/103/job/3001"})
+    api[f"repos/{_INFRA_REPO}/commits/{head}/check-runs?filter=all&per_page=100"] = {
+        "total_count": len(check_runs), "check_runs": check_runs,
+    }
     records = [
         {"pr": 42, "head": evidence_head or head, "run_id": run_id, "job_ids": list(jobs), "tested_sha": head,
          "diagnosis": "infrastructure", "undermines_approval": False,
@@ -653,13 +668,17 @@ def _infra_failure_reads(monkeypatch, *, failed_tests=None, evidence_head=None, 
     ]
     comment = {"id": 7, "user": {"login": "fleet-bot"}, "author_association": "MEMBER",
                "body": "\n".join(f"<!-- ci-recovery-evidence {json.dumps(record)} -->" for record in records)}
+    comments = [comment]
+    if older_failed_tests:
+        older = {**records[0], "failed_tests": ["tests/test_x.py::test_y"]}
+        comments.insert(0, {**comment, "id": 6, "body": f"<!-- ci-recovery-evidence {json.dumps(older)} -->"})
 
     def read(args, **_kwargs):
         if isinstance(args, list) and args[:3] == ["gh", "pr", "view"]:
             return {"headRefOid": head, "statusCheckRollup": rollup}
         if isinstance(args, list) and args[:4] == ["gh", "api", "--method", "GET"]:
             return api.get(args[4])
-        return {"read-comments": [[comment]], "read-identity": {"login": "fleet-bot"}}[args.verb]
+        return {"read-comments": [comments], "read-identity": {"login": "fleet-bot"}}[args.verb]
 
     monkeypatch.setattr(cf, "_run_json", read)
     return head
@@ -679,6 +698,8 @@ def test_review_admits_failed_checks_proven_ci_infrastructure_at_exact_head(monk
     ({"job_ids": (2001,)}, "RECOVERY_EVIDENCE_MISMATCH"),
     ({"run_head": "c" * 40}, "RECOVERY_HEAD_MOVED"),
     ({"status_context": True}, "RECOVERY_RUN_INVALID"),
+    ({"late_check": True}, "RECOVERY_EVIDENCE_MISSING"),
+    ({"older_failed_tests": True}, "RECOVERY_TEST_FAILURE_FORBIDDEN"),
 ])
 def test_review_infra_exception_refuses_failing_test_node_or_unproven_failure(monkeypatch, shape, reason):
     """Defect class: infra exception admits a failing test node or unproven failure."""
