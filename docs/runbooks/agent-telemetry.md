@@ -5,6 +5,10 @@ Agents and the owner query the `telemetry-event.v2` log through one reader,
 same local files. Every answer is one JSON document (`telemetry-query.v1`) with `caller_scope`, the `scopes` read,
 `freshness.events_last_ts`, `denominators` (events read and considered, per-scope drop and emit-error counters in
 `log_loss`, `log_complete`) and `provenance`. A `null` value means unknown, never zero.
+The drop and emit-error counters are lifetime totals per scope; `log_loss.<scope>.last_loss_at` dates the latest
+one. An answer with a `window` is complete for a scope when it has no loss or its latest
+loss is older than the window. A `reserve` drop means the state filesystem's free space fell below the event log's
+reserve (10% of the filesystem, at least 5 GiB): free space on that filesystem to stop it.
 
 ## Who sees what
 
@@ -29,9 +33,12 @@ Use `--host-id <opaque-id>` after `trace`, `work-item`, `errors` or `capacity` t
 event. The separate `telemetry.process_report` command accepts the same option. For example,
 `.venv/bin/python -m lu_machinery.telemetry.query errors --hours 6 --host-id unknown` selects events with no server
 attribution, including older events with no `host_id` field. The equivalent Monitor query parameter is `host_id`.
-Emitters use the Fleet occupancy identity. Set `LU_MONITOR_HOST_ID` to the configured opaque ID when the process
-cannot resolve a self-mapping. The field identifies where the telemetry record was emitted, including for CI
-events about work that ran elsewhere.
+Emitters use the `host_id` of the host binding, else the Fleet launcher identity: `LU_MONITOR_HOST_ID`, the
+occupancy self-mapping, or the main Linux server when no mapping is configured. A run placed on a placement server
+exports that server's name. The field identifies where the telemetry record was emitted, including for CI events
+about work that ran elsewhere, with one exception: the settlement and review events of a placed task name the
+placement server it ran on (the task record's `placement.server`, also recorded as `server`), although main writes
+them. Dispatched task records carry `server` (`main` or the placement server).
 
 | Question | CLI | Monitor route |
 | --- | --- | --- |

@@ -10,6 +10,7 @@ from pathlib import Path
 import pytest
 
 from lu_machinery import host_context
+from lu_machinery.api import occupancy_local
 from lu_machinery.dispatcher import store
 from lu_machinery.dispatcher.types import StartRefusal
 from lu_machinery.orchestration.fleet_repos import FleetRepo
@@ -95,7 +96,7 @@ def test_event_emitted_without_its_server(
     review = emit_mod.review_round_event(
         _record(), pr=1, reviewed_sha="b" * 40, review_round=1, verdict="APPROVED", now=NOW, repos=REPOS,
     )
-    assert emit_mod.emit_v2({**review, "host_id": "host-beta"}, batch_state) == "written"
+    assert emit_mod.emit_v2(review, batch_state) == "written"
 
     legacy = next(emit_mod.events_root(batch_state).glob("*.jsonl"))
     assert json.loads(legacy.read_text())["host_id"] == "host-alpha"
@@ -116,6 +117,75 @@ def test_event_emitted_without_its_server(
     assert [event["host_id"] for event in reader.events(batch_state, "public", today=NOW, repos=REPOS)] == [
         "host-alpha", "host-alpha", "host-beta", "unknown", "unknown", "host-beta",
     ]
+
+
+@pytest.fixture
+def service_without_host_id(projected_binding: Path, monkeypatch: pytest.MonkeyPatch) -> str:
+    """The deployed shape: a host binding with no ``host_id``, no ``LU_MONITOR_HOST_ID`` and no occupancy map."""
+    row = json.loads(projected_binding.read_text())
+    row.pop("host_id")
+    projected_binding.write_text(json.dumps(row), encoding="utf-8")
+    for name in ("LU_MONITOR_HOST_ID", occupancy_local.ENV_DRIVER_HOST_ID, "MONITOR_OCCUPANCY_HOST_IDS"):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setattr(occupancy_local, "empty_map_api_host_opaque", lambda: "host-gamma")
+    return "host-gamma"
+
+
+def _emit_group(group: str, batch_state: Path) -> None:
+    head = "a" * 40
+    if group == "dispatch-settlement":
+        path = store.record_path("read-only")
+        store._write(path, {"schema_version": 2, **_record("read-only"), "status": "running", "pid": None},
+                     exclusive=True)
+        store._write(path, {**json.loads(path.read_text()), "status": "done"})
+    elif group == "admission-refusal":
+        store.record_admission_refusal(None, "claude", {"repo": "pub"}, StartRefusal.CAPACITY, detail="no slot")
+    elif group == "review-round":
+        emit_mod.emit_v2(emit_mod.review_round_event(_record(), pr=1, reviewed_sha=head, review_round=1,
+                                                     verdict="APPROVED", now=NOW, repos=REPOS), batch_state)
+    elif group == "ci-result":
+        run = {"id": 7, "run_attempt": 1, "head_sha": head, "status": "completed", "conclusion": "failure"}
+        emit_mod.emit_v2(emit_mod.ci_result_event(
+            repo="pub", visibility="public", pr=5, pr_head_sha=head, runs=[run], tested_sha=None, jobs=None,
+            jobs_attempt=None, owners=[], now=NOW, repos=REPOS, run_names_pr=True), batch_state)
+    else:
+        emit_mod.emit_v2(emit_mod.pr_landed_event(repo="pub", visibility="public", pr=5, head_sha=head,
+                                                  merged_at=NOW.isoformat(), timeline=None, attempts=None, now=NOW),
+                         batch_state)
+
+
+@pytest.mark.parametrize("group", ["dispatch-settlement", "admission-refusal", "review-round", "ci-result",
+                                   "pr-landed"])
+def test_emitter_group_names_its_server_without_a_bound_host_id(
+    batch_state: Path, service_without_host_id: str, group: str,
+) -> None:
+    """Defect class: an emitter group (dispatcher and worker settlements, admission refusals, verdict recording,
+    the merge-queue keeper, merged closeout) writes ``host_id: unknown`` because its process has no host ID in its
+    binding or environment, while the driver that started it resolves the server through the launcher identity."""
+    _emit_group(group, batch_state)
+    events = [event for scope in emit_mod.SCOPES for event in reader.events(batch_state, scope, today=NOW, repos=REPOS)]
+    assert [event["host_id"] for event in events] == [service_without_host_id]
+
+
+@pytest.mark.parametrize(("placement", "expected"), [
+    ({"placement": {"server": "host-delta"}}, "host-delta"),
+    ({"server": "host-delta"}, "host-delta"),
+    ({"placement": {"server": "main"}, "server": "main"}, "host-alpha"),
+    ({}, "host-alpha"),
+    ({"placement": {"server": "peer.example"}}, "unknown"),
+])
+def test_task_events_name_the_server_the_task_ran_on(
+    batch_state: Path, projected_binding: Path, placement: dict, expected: str,
+) -> None:
+    """Defect class: a placed task's settlement and review events, written by main, name main (or a server name
+    that is no opaque ID) instead of the placement server it ran on; a main run must keep the emitter's ID."""
+    record = _record(**placement)
+    assert emit_mod.emit_settlement(record, batch_state) == "written"
+    review = emit_mod.review_round_event(record, pr=1, reviewed_sha="b" * 40, review_round=1, verdict="APPROVED",
+                                         now=NOW, repos=REPOS)
+    assert emit_mod.emit_v2(review, batch_state) == "written"
+    assert [event["host_id"] for event in reader.events(batch_state, "public", today=NOW, repos=REPOS)] == [
+        expected, expected]
 
 
 def test_failed_dispatch_refusal_writes_settlement_event(batch_state: Path, projected_binding: Path) -> None:

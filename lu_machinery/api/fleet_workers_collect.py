@@ -46,6 +46,7 @@ from lu_machinery.api.product_contribution import atlas_provider
 from lu_machinery.api.project_state_store import freshness_from_age, get_live_report
 from lu_machinery.common.task_store_paths import TASK_RECORD_CACHE_MAX_ENTRIES
 from lu_machinery.control_plane import storage
+from lu_machinery.dispatcher import placement
 from lu_machinery.lib.readonly_sqlite import open_readonly
 from lu_machinery.orchestration.dispatch_admission import _ACTIVE_STATUS_MARKERS
 from lu_machinery.orchestration.dispatch_admission import (
@@ -54,6 +55,7 @@ from lu_machinery.orchestration.dispatch_admission import (
 from lu_machinery.orchestration.task_record_store import iter_task_record_stats
 from lu_machinery.session_streams.model import parse_timestamp
 from lu_machinery.session_streams.store import TURN_HOLDER_HARNESS
+from lu_machinery.telemetry.emit import run_host_id
 
 WORKERS_SCHEMA = "monitor-fleet-workers.v1"
 UNATTRIBUTED_HOST_ID = "unattributed"
@@ -366,7 +368,8 @@ def collect_delegate_workers(
             CollectedWorker(
                 source="delegate",
                 row=row,
-                host_id=None,
+                # A placed run's server; None for a run on this host (the server reading the dispatch store).
+                host_id=run_host_id(task),
                 identity=WorkerIdentity("delegate", "delegate", task_id, run_id),
                 task_id=task_id,
                 dispatch_nonce=nonce,
@@ -765,6 +768,15 @@ def reconcile_worker_counts(payload: dict[str, Any]) -> None:
     )
 
 
+def _placement_hosts() -> tuple[str, ...] | None:
+    """The configured placement servers, or None when their settings cannot be read (never an empty guess)."""
+    try:
+        config = placement.PlacementConfiguration.load()
+    except placement.PlacementError:
+        return None
+    return tuple(sorted(name for name in config.servers if opaque_host_id(name)))
+
+
 def _build_workers_payload(
     *,
     host_id: str | None = None,
@@ -785,7 +797,10 @@ def _build_workers_payload(
     observer_hosts: tuple[str, ...] = (CLOUD_OBSERVER_HOST_ID,)
     if any(item.host_id == MAC_OPERATOR_HOST_ID for item in presence):
         observer_hosts += (MAC_OPERATOR_HOST_ID,)
-    known_hosts = list(dict.fromkeys((*DEFAULT_HOST_IDS, *sorted(reverse.keys() | local_hosts), *observer_hosts)))
+    configured = _placement_hosts()
+    placement_hosts = tuple(item for item in configured or () if item not in local_hosts)
+    known_hosts = list(dict.fromkeys((*DEFAULT_HOST_IDS, *sorted(reverse.keys() | local_hosts), *placement_hosts,
+                                      *observer_hosts)))
     selected = known_hosts if host_id is None else [host_id] if host_id in known_hosts else []
     hosts: list[dict[str, Any]] = []
     attention: list[str] = []
@@ -805,10 +820,14 @@ def _build_workers_payload(
     driver_skipped = tally.count
     dispatch_tally = SkipTally()
     delegates = []
-    if local_hosts.intersection(selected) or (local_hosts and host_id == UNATTRIBUTED_HOST_ID):
+    if ((local_hosts | set(placement_hosts)).intersection(selected)
+            or (local_hosts and host_id == UNATTRIBUTED_HOST_ID)):
         delegates = collect_delegate_workers(
             tasks_dir or delegate_router._tasks_dir(), now=clock, tally=dispatch_tally, on_error=mark_task_scan_failed,
         )
+    # This host's dispatch store also supervises runs placed on a placement server: each is listed under its server.
+    placed = [worker for worker in delegates if worker.host_id is not None]
+    delegates = [worker for worker in delegates if worker.host_id is None]
     if len(local_hosts) == 1:
         local_turns = {
             (worker.task_id, worker.dispatch_nonce, worker.row.agent)
@@ -821,7 +840,7 @@ def _build_workers_payload(
                 driver.represented_by_dispatch = True
                 driver_attributed.append(driver)
     all_unattributed.extend(worker for worker in driver_unattributed if worker.host_id is None)
-    unmapped = [worker for worker in driver_attributed if worker.host_id not in known_hosts]
+    unmapped = [worker for worker in (*driver_attributed, *placed) if worker.host_id not in known_hosts]
     host_skipped: dict[str, int] = {}
     filtered_driver_readable: dict[str, bool] = {}
     unknown_driver = {"state": "unknown", "count": 0, "reason": "session stream store unreadable"}
@@ -873,6 +892,14 @@ def _build_workers_payload(
                     filtered_driver_readable[opaque] = read_session_streams(
                         host_id=opaque, mapping=mapping, selected=single_host, db_path=session_db, now=clock,
                     ).readable
+        elif opaque in placement_hosts:
+            # Main supervises placed runs from its own dispatch store, so their live state is read here.
+            host_workers.extend(worker for worker in placed if worker.host_id == opaque)
+            workers_status = "unreported" if task_scan_failed else "reported"
+            if task_scan_failed:
+                reason = "dispatch store unreadable"
+            else:
+                age_s = 0.0
         elif opaque in observer_hosts and opaque not in reverse:
             workers_status = "reported"
             if host_presence:
@@ -915,6 +942,9 @@ def _build_workers_payload(
                 "reason": "lease has no host claim",
             }
         )
+
+    if configured is None and host_id is None:
+        attention.append("placement_settings_unreadable")
 
     payload: dict[str, Any] = {
         "schema": WORKERS_SCHEMA,

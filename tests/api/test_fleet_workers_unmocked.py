@@ -19,6 +19,7 @@ from lu_machinery.api.monitor_context import fixture_context
 from lu_machinery.api.observer_presence import PresenceRequest, upsert_presence
 from lu_machinery.api.occupancy_local import write_marker
 from lu_machinery.api.project_state_store import upsert_report
+from lu_machinery.dispatcher import placement
 
 
 @contextmanager
@@ -142,6 +143,53 @@ def test_unmocked_workers_route_with_fixture_stores(tmp_path: Path, monkeypatch)
         "UNMOCKED_WORKERS_PROBE_OK",
         json.dumps({"delegate_kinds": sorted(kinds), "observer_count": len(observer["workers"])}),
     )
+
+
+def _placement_settings(path: Path, servers: tuple[str, ...]) -> None:
+    path.write_text(json.dumps({
+        "settings": {"enabled": True}, "protocol_version": 1, "wheel_sha256": "0" * 64,
+        "bind_address": "10.20.30.1", "private_network_subnet_cidr": "10.20.30.0/24",
+        "servers": {name: {"address": "10.20.30.2", "host_key_alias": "fixture", "identity_file": str(path),
+                           "known_hosts_file": str(path), "weight": "manual_only", "worker_limit": 1,
+                           "classes": ["codex:read-only"], "runner_reserve_bytes": 16} for name in servers},
+        "classes": {"codex:read-only": {"memory_bytes": 64, "cpu": 1}},
+    }), encoding="utf-8")
+    path.chmod(0o600)
+
+
+def test_workers_view_lists_every_configured_placement_server(tmp_path: Path, monkeypatch) -> None:
+    """Defect class: a configured placement server is missing from ``hosts`` (its placed runs read as main's, or
+    vanish), or unreadable placement settings silently read as no placement servers."""
+    ctx = fixture_context(tmp_path)
+    tasks = ctx.roots.batch_state_dir / "tasks"
+    tasks.mkdir(parents=True)
+    started = datetime.now(UTC).isoformat()
+    for task_id, server in (("main-task", "main"), ("placed-task", "host-delta")):
+        (tasks / f"{task_id}.json").write_text(json.dumps({
+            "task_id": task_id, "schema_version": 2, "agent": "codex", "status": "running", "pid": os.getpid(),
+            "started_at": started, "run_nonce": f"{task_id}-nonce", "server": server,
+            "placement": {"server": server},
+        }), encoding="utf-8")
+    settings = tmp_path / "placement.json"
+    _placement_settings(settings, ("host-delta", "host-idle"))
+    monkeypatch.setenv(placement.SETTINGS_ENV, str(settings))
+    monkeypatch.setenv("MONITOR_OCCUPANCY_HOST_IDS", "fixture-a=host-teacher")
+    monkeypatch.setenv("LU_MONITOR_HOST_ID", "host-teacher")
+    stores = {"tasks_dir": tasks, "session_db": ctx.roots.session_streams_db_path, "markers_root": tmp_path / "m"}
+
+    payload = workers_payload(**stores)
+    delegates = {host["host_id"]: [row["id"] for row in host["workers"] if row["kind"] == "delegate"]
+                 for host in payload["hosts"]}
+    assert (delegates["host-teacher"], delegates["host-delta"], delegates["host-idle"]) == (
+        ["main-task"], ["placed-task"], [])
+    assert _host_by_id(payload, "host-delta")["workers_status"] == "reported"
+    assert "placement_settings_unreadable" not in payload["attention"]
+    only_peer = workers_payload(host_id="host-delta", **stores)
+    assert [(host["host_id"], [row["id"] for row in host["workers"]]) for host in only_peer["hosts"]] == [
+        ("host-delta", ["placed-task"])]
+
+    settings.write_text("{", encoding="utf-8")
+    assert "placement_settings_unreadable" in workers_payload(**stores)["attention"]
 
 
 def _seed_local_driver_lease(db_path: Path) -> None:

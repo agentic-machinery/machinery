@@ -455,8 +455,14 @@ def _public_counters(scope_dir: Path) -> dict[str, Any] | None:
     except OSError:
         return None
     try:
-        if not stat.S_ISREG(os.fstat(fd).st_mode):
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode):
             return None
-        return emit.parse_counters(os.pread(fd, emit.MAX_COUNTERS_BYTES + 1, 0))
+        counters = emit.parse_counters(os.pread(fd, emit.MAX_COUNTERS_BYTES + 1, 0))
+        if counters is not None and (any(counters["dropped"].values()) or counters["emit_errors"]):
+            # Only a counted loss rewrites a non-zero counters file (``emit._bump``), so its modification time is
+            # the time of the latest loss: a window that starts later lost nothing.
+            counters["last_loss_at"] = datetime.fromtimestamp(info.st_mtime, UTC).isoformat()
+        return counters
     finally:
         os.close(fd)
