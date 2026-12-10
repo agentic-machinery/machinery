@@ -118,14 +118,20 @@ def _monitor_json(read) -> tuple[Mapping | None, str | None]:
 
 
 def _meter_budget(spec, *, placed=False):
-    """Read the routing budget outside the admission lock for a metered worker."""
-    if spec is None or (not placed and spec.mode not in legacy.WRITE_CAPABLE_MODES):
+    """Read the routing budget outside the admission lock for a metered worker.
+
+    A local read-only worker reads it only on a ``READ_ONLY_CONSERVE_METERS`` meter, whose pool's
+    drain-plan closure holds it (#2439).
+    """
+    if spec is None:
         return None, None, None
     meter = legacy.subscription_meter(
         spec.agent, model=spec.model, claude_account=spec.claude_account, codex_account=spec.codex_account,
         agy_account=getattr(spec, "agy_account", None),
     )
-    if meter is None:
+    if meter is None or not (
+        placed or spec.mode in legacy.WRITE_CAPABLE_MODES or meter in legacy.READ_ONLY_CONSERVE_METERS
+    ):
         return None, None, None
     from lu_machinery.dispatcher.pool_selector import read_budget
 

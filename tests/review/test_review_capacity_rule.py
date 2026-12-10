@@ -151,6 +151,23 @@ def test_stale_zero_allowance_does_not_exclude_the_grok_reviewer():
     assert selected.capacity.hard_reason is None
 
 
+def test_pool_verdict_closure_excludes_the_grok_reviewer_without_a_lane_pool_pace():
+    """Defect class: the resolver reads a drain-plan closure only from the lane record, so Monitor's
+    budget-config fallback (lane record without ``pool_pace``, closure only in ``pools``) lets a
+    conserved Grok pool's seat be selected (#2439).
+    """
+    data = snapshot(status="unhealthy")
+    data["agents"]["grok"] = {"remaining_pct": 50.0, "freshness": "fresh", "age_s": 30}
+    assert resolve_reviewer(replace(inputs(data), language_lane=False)).selected.name == "grok-4.7-native"
+
+    data["pools"] = {"grok": {"pool": "grok", "conserve": True, "status": "near_cap", "target_reason": "plan"}}
+    result = resolve_reviewer(replace(inputs(data), language_lane=False))
+
+    assert result.selected is None or result.selected.name != "grok-4.7-native"
+    [grok] = [row for row in result.trace if row.name == "grok-4.7-native"]
+    assert grok.status == "excluded" and "conserve" in (grok.reason or "")
+
+
 def test_pace_pressure_does_not_rank_reviewers():
     data = snapshot()
     data["agents"]["codex"] = {"status": "cool", "remaining_pct": 40}
