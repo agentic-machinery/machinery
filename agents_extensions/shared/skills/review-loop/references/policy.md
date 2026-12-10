@@ -65,11 +65,13 @@ One exact-head cross-family review per change (owner decision C-5345, 2026-11-12
 3. Tag findings New or Pre-existing. Every P0-P2 finding states its `origin`: `new`, `exposed` or `worsened` when this diff introduces, exposes or worsens the defect, else `pre_existing`. An evidenced pre-existing defect outside the frozen obligation becomes an owned follow-up when the PR does not change its code and neither exposes nor worsens it: unless it is a security finding, rate it P3 and give the evidence as `outside_obligation`. A pre-existing defect blocks only when a frozen acceptance criterion requires its fix: leave `outside_obligation` null and name the criterion in `why_wrong`. Style advice stays out of findings. A frozen-scope breach goes to the coordinator for escalation to `claude-cto`. Name the boundary in the explanation, outside the defect list. A demonstrated regression from the same edit still qualifies.
 4. Start the sweep from a demonstrated defect, trace its affected paths and group every evidenced occurrence under one stable ID for its root cause and violated invariant.
 5. Approve when the acceptance criteria are verified and only eligible follow-ups or [final-round carries](#4-convergence) remain. If required evidence is unavailable for a demonstrated path and potentially material consequence, name the evidence gap in a `BLOCKED` reply. A language blocker cites the Sources evidence for a learner-visible error or the applicable binding pedagogy contract and its demonstrated breach.
-6. **Low-signal tests.** A test the PR adds or changes that falls in a
-   [test-prune category](../../test-prune/references/categories.md) is a New P2 finding, in every
-   round and at every tier, Low included. The category is the evidence: rule 1's reachability
-   trace does not apply. Cite the slug and the test. The author drops the test or rewrites it to
-   assert behaviour; it is not carried, even on the final round. A test the PR leaves untouched is
+6. **Test findings.** A test the PR adds that does not name, in its name or docstring, the
+   defect class it can fail for (`docs/best-practices/test-quality.md`), or names a class this
+   change cannot break, is a New P2 finding. So is a test the PR adds or changes that falls in a
+   [test-prune category](../../test-prune/references/categories.md). Both apply in every round
+   and at every tier, Low included. The missing class or the category is the evidence: rule 1's
+   reachability trace does not apply. Cite the test and the missing class or the category slug.
+   The author names the class, drops the test or rewrites it to assert behaviour; it is not carried, even on the final round. A test the PR leaves untouched is
    out of scope (the weekly test-prune run owns it). The categories, each with an example:
    - `subsumed-by-coverage`: a test that runs only code and assertions an existing test already covers. Cite that test.
    - `config-echo`: `assert DEFAULT_TIMEOUT == 30`.

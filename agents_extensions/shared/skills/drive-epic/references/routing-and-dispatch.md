@@ -134,8 +134,8 @@ scratch directory outside the worktree (`$TMPDIR`). A write-capable round ends w
 Python and config overlays, and tracked dirt is `dirty_tree`.
 
 The brief's test step names only the existing test files that cover the changed files (including
-tests of code that imports a changed shared helper), and adds no test file or case without the
-CTO's approval. Never collect the whole `tests/` tree or use `-n auto` or `-n` above 2; run those
+tests of code that imports a changed shared helper); a new test names the defect class it can
+fail for. Never collect the whole `tests/` tree or use `-n auto` or `-n` above 2; run those
 tests in the foreground. PR CI runs the affected tests and the merge-group CI Gate runs the full
 suite on the real candidate (rules core r2-root); those runs are the proof, so trigger no extra
 full runs. Use `.venv/bin/python -m lu_machinery.publish workflow-run --workflow ci.yml --ref <branch>`
