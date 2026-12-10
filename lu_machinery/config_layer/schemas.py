@@ -109,6 +109,20 @@ def _check_keys(
             _fail(file_path, key_path, f"unknown key {unknown!r}")
 
 
+def _validate_contract_canary_accounts(data: Any, file_path: Path) -> None:
+    from lu_machinery.agent_runtime.attempt_boundary import CLAUDE_SUBSCRIPTION_ACCOUNT_LABELS
+    from lu_machinery.agent_runtime.codex_accounts import CODEX_SUBSCRIPTION_ACCOUNTS
+
+    root = _require_dict(data, file_path, "<root>")
+    keys = frozenset({"schema_version", "claude", "codex"})
+    _check_keys(root, file_path, "", required=keys, allowed=keys)
+    if root["schema_version"] != "contract-canary-accounts.v1":
+        _fail(file_path, "schema_version", "must be 'contract-canary-accounts.v1'")
+    for route, labels in (("claude", CLAUDE_SUBSCRIPTION_ACCOUNT_LABELS), ("codex", CODEX_SUBSCRIPTION_ACCOUNTS)):
+        if _require_str(root[route], file_path, route) not in labels:
+            _fail(file_path, route, f"must be one of {', '.join(labels)}")
+
+
 def _validate_pool_pace(data: Any, file_path: Path) -> None:
     root = _require_dict(data, file_path, "<root>")
     _check_keys(
@@ -625,6 +639,7 @@ _BUILTIN_SCHEMAS: dict[str, ValidatorFn] = {
     "backup-allowlist.json": _validate_backup_allowlist,
     "code_owners.yaml": _validate_code_owners,
     "context_profiles.yaml": _validate_context_profiles,
+    "contract_canary_accounts.yaml": _validate_contract_canary_accounts,
     "credit_lanes.yaml": _validate_credit_lanes,
     "driver_lanes.json": _validate_driver_lanes,
     "fleet_communications.yaml": _validate_fleet_communications,

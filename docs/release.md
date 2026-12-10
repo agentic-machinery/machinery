@@ -272,6 +272,11 @@ covers installed releases that predate `lu_machinery.release_cut`. When running
 the matching `contract_canary` directly during the transition, use the same
 `PYTHONPATH` and `-P` so it loads the candidate's `uv.lock` export logic.
 
+Use the same source invocation for the first cut after the canary accounts
+move to runtime config. It lets preflight check the candidate's configured
+account before the build. The canary and preflight read the accounts when
+they start, so make account changes between cuts.
+
 Exit 0 means released, or skipped as unchanged. Exit 1 means refused or failed:
 the command stops at that step and sends a Fleet alert to `claude-cto` that
 names the step. The alert is published from `$PRIMARY`, so it reaches the
@@ -338,11 +343,11 @@ does these steps in order:
      collection. The product checkout must include `uv.lock`. These checks
      also apply to dry runs that proceed to a build.
    - No usage window that the review-contract canary (step 7) needs reads a
-     fresh 0% left. The route plan (route, model and account) comes from
-     `_RUN_MODELS` in `$SHA`'s own `lu_machinery/review/contract_canary.py`,
-     read as a literal without running candidate code. The check reads the
-     routing budget the reviewer resolver reads. Each route's windows come
-     from a fresh probe only, whatever pace status the route shows:
+     fresh 0% left. Preflight reads `$SHA`'s model map and merges its
+     packaged `contract_canary_accounts.yaml` with the operator override.
+     It prints the selected account labels. The check reads the routing
+     budget the reviewer resolver reads. Each route's windows come from
+     a fresh probe only, whatever pace status the route shows:
      - the Claude route's account row (weekly and five-hour);
      - the Codex account's windows;
      - the Gemini windows for AGY;
@@ -494,13 +499,12 @@ does these steps in order:
      candidate source on `PYTHONPATH`):
      `"$HOST_PYTHON" -m lu_machinery.review.contract_canary run --repo machinery --head "$SHA"`.
      Every required route must pass, and the final receipt check, which uses
-     the sealed candidate's gate and catalog, must succeed. The Codex route
-     runs on Codex account a (`--codex-account sub`) and the Claude route on
-     subscription account b; an account without allowance fails its route,
-     which blocks the release. The preflight refuses first when the routing
-     budget already reads a route's allowance as a fresh 0% (step 1). The Codex unit unsets `CODEX_HOME` and the
-     Codex and OpenAI key variables, so a value set in the user manager cannot
-     move it off account a's login. The installed gate
+     the sealed candidate's gate and catalog, must succeed. The packaged
+     configuration uses Codex `b-sub` and Claude `b`. An account without
+     allowance fails its route and blocks the release. The preflight refuses
+     first when the routing budget already reads a route's allowance as a
+     fresh 0% (step 1). The Codex unit unsets `CODEX_HOME` and the Codex and
+     OpenAI key variables to protect the selected login. The installed gate
      originally matched the keeper's runtime when canaries gated PR admission.
      At cut time, the candidate gate validates the models and catalog that this
      release installs together. A failing route or an incomplete run

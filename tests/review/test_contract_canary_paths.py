@@ -318,6 +318,7 @@ def runner_roots(tmp_path, configured_roots, monkeypatch):
 
     monkeypatch.setattr(host_context, "DEFAULT_PATH", tmp_path / "missing-host.v1.json")
     monkeypatch.delenv(host_context.CONTEXT_ENV, raising=False)
+    monkeypatch.delenv("LU_CONFIG_DIR", raising=False)
     source = tmp_path / "registered-source"
     source.mkdir()
     home = tmp_path / "home"
@@ -377,9 +378,8 @@ def test_runner_dry_run_never_mounts_dispatches_or_writes(runner_roots, monkeypa
     assert "--no-emit-project --no-default-groups --all-extras --no-extra test" in output
     # lu-machinery is on no package index: the host wheelhouse supplies it, the lock's hashes pick the bytes.
     assert f"--require-hashes --only-binary=:all: --find-links {runner_roots.parent / 'wheelhouse'} -r " in output
-    assert "--codex-account sub" in output and "--claude-account b" in output
-    assert "--codex-account b-sub" not in output
-    # Only the Codex unit drops an inherited Codex home or key, so it runs on account a's login.
+    assert "--codex-account b-sub" in output and "--claude-account b" in output
+    # Only the Codex unit drops an inherited Codex home or key.
     for line in output.splitlines():
         if line.startswith("systemd-run "):
             unit_args = shlex.split(line.partition(" -I -B -c ")[0])
@@ -409,6 +409,40 @@ def test_runner_dry_run_never_mounts_dispatches_or_writes(runner_roots, monkeypa
     # A product head's dispatcher would be the installed wheel, which nothing can attest.
     assert canary.main(["run", "--repo", "public", "--head", "a" * 40, "--dry-run"]) == 2
     assert "only machinery heads can be canaried" in capsys.readouterr().err
+    assert list(runner_roots.iterdir()) == []
+
+
+def test_canary_dry_run_and_config_cli_follow_account_override(runner_roots, tmp_path, monkeypatch, capsys):
+    """Defect class: the config CLI sees a changed account while the canary still plans an old account."""
+    from lu_machinery.config_layer import cli
+
+    directory = tmp_path / "overrides"
+    directory.mkdir()
+    override = directory / "contract_canary_accounts.yaml"
+    monkeypatch.setenv("LU_CONFIG_DIR", str(directory))
+    monkeypatch.setattr(canary, "_invoke", lambda *a, **kw: pytest.fail("dry-run executed a command"))
+
+    override.write_text("codex: sub\nclaude: a\n", encoding="utf-8")
+    assert cli.main(["show", override.name, "--key", "codex"]) == 0
+    assert 'codex = "sub"  [override:contract_canary_accounts.yaml]' in capsys.readouterr().out
+    args = ["run", "--head", "a" * 40, "--dry-run"]
+    assert canary.main(args) == 0
+    output = capsys.readouterr().out
+    assert "--codex-account sub" in output and "--claude-account a" in output
+    assert "--agent agy --model gemini-4-neon-high --effort high" in output
+
+    override.write_text("codex: b-api\n", encoding="utf-8")
+    assert cli.main(["check", override.name]) == 1
+    assert "[codex]" in capsys.readouterr().err
+    assert canary.main(args) == 2
+    assert "[codex]" in capsys.readouterr().err
+
+    override.unlink()
+    assert cli.main(["show", override.name, "--key", "codex"]) == 0
+    assert 'codex = "b-sub"  [packaged]' in capsys.readouterr().out
+    assert canary.main(args) == 0
+    output = capsys.readouterr().out
+    assert "--codex-account b-sub" in output and "--claude-account b" in output
     assert list(runner_roots.iterdir()) == []
 
 
