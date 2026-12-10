@@ -618,7 +618,6 @@ def _validate_launcher_stream_aliases(data: Any, file_path: Path) -> None:
 
 
 _RESERVE_KEY_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,31}:(?:read-only|orchestrator|workspace-write|danger)$")
-_CHANNEL_NAME_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,63}$")
 _ADMISSION_KEYS = frozenset({
     "max_live_write_workers",
     "write_scaler",
@@ -763,14 +762,11 @@ def _validate_admission_limits(data: Any, file_path: Path) -> None:
         disk_alert,
         file_path,
         "admission.disk_alert",
-        required=frozenset({"interval_s", "retry_s", "channel"}),
-        allowed=frozenset({"interval_s", "retry_s", "channel"}),
+        required=frozenset({"interval_s", "retry_s"}),
+        allowed=frozenset({"interval_s", "retry_s"}),
     )
     _require_number(disk_alert["interval_s"], file_path, "admission.disk_alert.interval_s", exclusive_min=0.0)
     _require_number(disk_alert["retry_s"], file_path, "admission.disk_alert.retry_s", exclusive_min=0.0)
-    channel = _require_str(disk_alert["channel"], file_path, "admission.disk_alert.channel")
-    if not _CHANNEL_NAME_RE.fullmatch(channel):
-        _fail(file_path, "admission.disk_alert.channel", f"invalid channel name {channel!r}")
 
 
 _BUILTIN_SCHEMAS: dict[str, ValidatorFn] = {

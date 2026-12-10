@@ -63,8 +63,7 @@
     "release_hold_s": 900.0,
     "disk_alert": {
       "interval_s": 21600.0,
-      "retry_s": 900.0,
-      "channel": "epics"
+      "retry_s": 900.0
     }
   }
 }

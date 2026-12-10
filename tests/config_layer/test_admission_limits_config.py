@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import json
-import os
+import math
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
@@ -13,61 +13,126 @@ from lu_machinery import config, config_layer
 from lu_machinery.config_layer import CONFIG_DIR_ENV, ConfigOverrideError
 from lu_machinery.orchestration import dispatch_admission as adm
 
+# Literal values carried by main in lu_machinery/config.py and dispatch_admission.py prior to
+# packaging them into admission_limits.json. Kept inline as literals so an unintended packaged
+# change cannot pass by shifting both sides together.
+_MAIN_RESERVE_MATRIX_GIB: dict[str, float] = {
+    "agy:read-only": 0.6,
+    "gemini:read-only": 0.6,
+    "codex:read-only": 0.6,
+    "claude:read-only": 1.5,
+    "cursor:read-only": 1.0,
+    "grok:read-only": 1.0,
+    "opencode:read-only": 1.0,
+    "agy:orchestrator": 0.75,
+    "gemini:orchestrator": 0.75,
+    "codex:orchestrator": 0.75,
+    "claude:orchestrator": 0.85,
+    "cursor:orchestrator": 0.85,
+    "grok:orchestrator": 0.85,
+    "opencode:orchestrator": 0.85,
+    "agy:workspace-write": 2.0,
+    "gemini:workspace-write": 2.0,
+    "codex:workspace-write": 2.5,
+    "claude:workspace-write": 2.5,
+    "cursor:workspace-write": 2.0,
+    "grok:workspace-write": 2.0,
+    "opencode:workspace-write": 2.0,
+    "agy:danger": 2.0,
+    "gemini:danger": 2.0,
+    "codex:danger": 2.5,
+    "claude:danger": 2.5,
+    "cursor:danger": 2.0,
+    "grok:danger": 2.0,
+    "opencode:danger": 2.0,
+}
+
 
 def _make_override_dir(tmp_path: Path) -> Path:
     cfg_dir = tmp_path / "override_cfg"
-    cfg_dir.mkdir(mode=0o755)
-    os.chmod(cfg_dir, 0o755)
+    cfg_dir.mkdir(mode=0o700)
     return cfg_dir
 
 
 def _write_override(cfg_dir: Path, payload: dict) -> Path:
     path = cfg_dir / "admission_limits.json"
     path.write_text(json.dumps(payload, indent=2), encoding="utf-8")
-    os.chmod(path, 0o644)
+    path.chmod(0o600)
     return path
 
 
-def test_packaged_admission_limits_match_config_constants_and_defaults() -> None:
-    """Defect class: packaged admission_limits.json drifts from config.py or Thresholds defaults."""
-    resolved = config_layer.load_config("admission_limits.json", env={})
+def test_no_override_keeps_every_admission_threshold_of_main(tmp_path: Path) -> None:
+    """Defect class: moving admission literals to packaged JSON alters a threshold when no override exists."""
+    empty_dir = _make_override_dir(tmp_path)
+    env = {CONFIG_DIR_ENV: str(empty_dir)}
+    resolved = config_layer.load_config("admission_limits.json", env=env)
     assert resolved.merge_mode == "packaged"
     assert resolved.override_path is None
 
-    defaults = adm.config_defaults({})
-    thresholds = adm.load_thresholds({})
-    assert defaults == thresholds
-    assert thresholds.max_live_write_workers == config.DISPATCH_MAX_LIVE_WRITE_WORKERS == 2
-    assert thresholds.write_scaler is None
-    assert thresholds.max_live_orchestrators == config.DISPATCH_MAX_LIVE_ORCHESTRATORS == 2
-    assert thresholds.max_children_per_turn == config.DISPATCH_MAX_CHILDREN_PER_TURN == 4
-    assert thresholds.max_live_write_workers_per_meter == config.DISPATCH_MAX_LIVE_WRITE_WORKERS_PER_METER == 8
+    thresholds = adm.load_thresholds(env)
+    assert adm.config_defaults(env) == thresholds
+    # Thresholds constructed from dataclass defaults agree with packaged config_defaults.
+    assert adm.Thresholds(max_live_write_workers=2, min_mem_available_gib=8.5, max_load_per_cpu=1.0) == thresholds
+
+    expected = {
+        "max_live_write_workers": 2,
+        "min_mem_available_gib": 8.5,
+        "max_load_per_cpu": 1.0,
+        "worker_mem_reserve_gib": 2.5,
+        "max_test_slot_queue": 4,
+        "disk_reap_used_percent": 85.0,
+        "disk_refuse_used_percent": 90.0,
+        "disk_alert_used_percent": 75.0,
+        "max_live_write_workers_per_meter": 8,
+        "max_live_write_workers_per_meter_unknown": 2,
+        "min_meter_launch_interval_s": 30.0,
+        "max_live_orchestrators": 2,
+        "max_children_per_turn": 4,
+        "worker_mem_warmup_s": 60.0,
+        "worker_mem_decay_margin": 1.25,
+        "worker_mem_decay_floor_gib": 0.25,
+        "release_hold_s": 900.0,
+        "test_slot_mem_gib": 0.5,
+        "write_admission_headroom_gib": 3.5,
+        "write_scaler": None,
+        "worker_mem_peak_window_s": 60,
+        "class_peak_percentile": 95.0,
+        "class_peak_window_days": 7,
+        "class_peak_min_samples": 20,
+        "disk_alert_interval_s": 21600.0,
+        "disk_alert_retry_s": 900.0,
+    }
+    assert {name: getattr(thresholds, name) for name in expected} == expected
+    assert thresholds.reserve_matrix_map() == _MAIN_RESERVE_MATRIX_GIB
+
+    # Env overrides still cannot raise orchestrator caps past main's ceilings.
+    with pytest.raises(ValueError, match=adm.ENV_MAX_LIVE_ORCHESTRATORS):
+        adm.load_thresholds({**env, adm.ENV_MAX_LIVE_ORCHESTRATORS: "3"})
+    with pytest.raises(ValueError, match=adm.ENV_MAX_CHILDREN_PER_TURN):
+        adm.load_thresholds({**env, adm.ENV_MAX_CHILDREN_PER_TURN: "5"})
+
+    # Module constants imported by other modules retain main's literals.
+    assert config.DISPATCH_WORKER_MEM_RESERVE_MATRIX_GIB == _MAIN_RESERVE_MATRIX_GIB
     assert (
-        thresholds.max_live_write_workers_per_meter_unknown
-        == config.DISPATCH_MAX_LIVE_WRITE_WORKERS_PER_METER_UNKNOWN
-        == 2
+        config.DISPATCH_WORKER_MEM_RESERVE_PERCENTILE,
+        config.DISPATCH_WORKER_MEM_RESERVE_WINDOW_DAYS,
+        config.DISPATCH_WORKER_MEM_RESERVE_MIN_SAMPLES,
+        config.DISPATCH_WORKER_MEM_PEAK_WINDOW_S,
+    ) == (95.0, 7, 20, 60)
+    assert (adm.DISK_ALERT_INTERVAL_S, adm.DISK_ALERT_RETRY_S, adm.DISK_ALERT_CHANNEL) == (
+        21600.0,
+        900.0,
+        "epics",
     )
-    assert thresholds.min_meter_launch_interval_s == config.DISPATCH_MIN_METER_LAUNCH_INTERVAL_S == 30.0
-    assert thresholds.min_mem_available_gib == config.DISPATCH_MIN_MEM_AVAILABLE_GIB == 8.5
-    assert thresholds.max_load_per_cpu == config.DISPATCH_MAX_LOAD_PER_CPU == 1.0
-    assert thresholds.worker_mem_reserve_gib == config.DISPATCH_WORKER_MEM_RESERVE_GIB == 2.5
-    assert thresholds.reserve_matrix_map() == config.DISPATCH_WORKER_MEM_RESERVE_MATRIX_GIB
-    assert thresholds.worker_mem_warmup_s == config.DISPATCH_WORKER_MEM_WARMUP_S == 60.0
-    assert thresholds.worker_mem_decay_margin == config.DISPATCH_WORKER_MEM_DECAY_MARGIN == 1.25
-    assert thresholds.worker_mem_decay_floor_gib == config.DISPATCH_WORKER_MEM_DECAY_FLOOR_GIB == 0.25
-    assert thresholds.test_slot_mem_gib == config.DISPATCH_TEST_SLOT_MEM_GIB == 0.5
-    assert thresholds.write_admission_headroom_gib == config.DISPATCH_WRITE_ADMISSION_HEADROOM_GIB == 3.5
-    assert thresholds.max_test_slot_queue == config.DISPATCH_MAX_TEST_SLOT_QUEUE == 4
-    assert thresholds.disk_alert_used_percent == config.DISPATCH_DISK_ALERT_USED_PERCENT == 75.0
-    assert thresholds.disk_reap_used_percent == config.DISPATCH_DISK_REAP_USED_PERCENT == 85.0
-    assert thresholds.disk_refuse_used_percent == config.DISPATCH_DISK_REFUSE_USED_PERCENT == 90.0
-    assert thresholds.release_hold_s == config.DISPATCH_RELEASE_HOLD_S == 900.0
+    assert adm._DEFAULT_RELEASE_HOLD_S == 900.0
+    assert adm._DEFAULT_WORKER_MEM_RESERVE_GIB == 2.5
 
 
-def test_runtime_override_updates_thresholds_scaler_and_orchestrator_ceiling(tmp_path: Path) -> None:
-    """Defect class: runtime admission_limits.yaml overrides are ignored or blocked by static ceilings."""
+def test_runtime_override_applies_on_next_read_without_restart(tmp_path: Path) -> None:
+    """Defect class: runtime admission_limits.json overrides are ignored, cached, or blocked by static ceilings."""
     cfg_dir = _make_override_dir(tmp_path)
-    _write_override(
+    env = {CONFIG_DIR_ENV: str(cfg_dir)}
+    override = _write_override(
         cfg_dir,
         {
             "admission": {
@@ -83,7 +148,7 @@ def test_runtime_override_updates_thresholds_scaler_and_orchestrator_ceiling(tmp
         },
     )
 
-    limits = adm.load_thresholds({CONFIG_DIR_ENV: str(cfg_dir)})
+    limits = adm.load_thresholds(env)
     assert limits.max_live_write_workers == 5
     assert limits.write_scaler == adm.WriteScalerConfig(floor=2, ceiling=6, cadence_s=180)
     assert limits.max_live_orchestrators == 4
@@ -98,10 +163,10 @@ def test_runtime_override_updates_thresholds_scaler_and_orchestrator_ceiling(tmp
     assert limits.disk_refuse_used_percent == 92.0
     assert limits.release_hold_s == 1200.0
 
-    # Explicit env vars still take precedence over runtime overrides (and fixed worker cap disables scaler).
+    # Explicit env vars still take precedence over runtime overrides (and a fixed worker cap disables the scaler).
     with_env = adm.load_thresholds(
         {
-            CONFIG_DIR_ENV: str(cfg_dir),
+            **env,
             adm.ENV_MAX_LIVE_WRITE_WORKERS: "3",
             adm.ENV_MAX_LIVE_ORCHESTRATORS: "2",
             adm.ENV_MIN_MEM_AVAILABLE_GIB: "10.0",
@@ -114,32 +179,68 @@ def test_runtime_override_updates_thresholds_scaler_and_orchestrator_ceiling(tmp
 
     # Env still cannot exceed the operator-configured orchestrator ceiling.
     with pytest.raises(ValueError, match=adm.ENV_MAX_LIVE_ORCHESTRATORS):
-        adm.load_thresholds({CONFIG_DIR_ENV: str(cfg_dir), adm.ENV_MAX_LIVE_ORCHESTRATORS: "5"})
+        adm.load_thresholds({**env, adm.ENV_MAX_LIVE_ORCHESTRATORS: "5"})
     with pytest.raises(ValueError, match=adm.ENV_MAX_CHILDREN_PER_TURN):
-        adm.load_thresholds({CONFIG_DIR_ENV: str(cfg_dir), adm.ENV_MAX_CHILDREN_PER_TURN: "9"})
+        adm.load_thresholds({**env, adm.ENV_MAX_CHILDREN_PER_TURN: "9"})
+
+    # In-process edits and removal take effect on the next decision without restart.
+    _write_override(cfg_dir, {"admission": {"max_live_write_workers": 6}})
+    assert adm.load_thresholds(env).max_live_write_workers == 6
+    override.unlink()
+    assert adm.load_thresholds(env).max_live_write_workers == 2
 
 
-def test_runtime_override_updates_class_peaks_and_disk_alert_live(
+def test_decision_consumers_use_decision_thresholds_without_rereading_env(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Defect class: class_peaks and disk_alert stay pinned to import-time constants instead of live config."""
+    """Defect class: pool HWM, class-peak, and disk-alert consumers re-read os.environ mid-decision.
+
+    The override is supplied only to ``load_thresholds`` while ``LU_CONFIG_DIR`` is absent from
+    ``os.environ``. Any consumer that re-reads config from the process environment sees packaged
+    defaults instead of the decision's ``Thresholds`` and fails these assertions.
+    """
     cfg_dir = _make_override_dir(tmp_path)
     _write_override(
         cfg_dir,
         {
             "admission": {
+                "decay": {"peak_window_s": 10},
                 "class_peaks": {"percentile": 50.0, "window_days": 3, "min_samples": 2},
-                "disk_alert": {"interval_s": 120.0, "retry_s": 30.0, "channel": "ops"},
+                "disk_alert": {"interval_s": 120.0, "retry_s": 30.0},
             }
         },
     )
-    monkeypatch.setenv(CONFIG_DIR_ENV, str(cfg_dir))
+    monkeypatch.delenv(CONFIG_DIR_ENV, raising=False)
+    limits = adm.load_thresholds({CONFIG_DIR_ENV: str(cfg_dir)})
+    assert limits.worker_mem_peak_window_s == 10
+    assert (limits.class_peak_percentile, limits.class_peak_window_days, limits.class_peak_min_samples) == (50.0, 3, 2)
+    assert (limits.disk_alert_interval_s, limits.disk_alert_retry_s) == (120.0, 30.0)
 
-    # Class peaks read min_samples=2 and percentile=50 live without restart.
     tasks_dir = tmp_path / "tasks"
     tasks_dir.mkdir()
-    now = datetime(2026, 12, 10, 12, 0, tzinfo=UTC)
+    now = datetime(2026, 12, 10, 12, 0, 15, tzinfo=UTC)
     gib = 1024**3
+
+    # Pool HWM buckets use limits.worker_mem_peak_window_s through summarize_pool_pending rather than 60 s.
+    pool_dir = tmp_path / "pool"
+    scope_dir = pool_dir / "lu-dispatch.slice" / "lu-worker-t-hwm.scope"
+    scope_dir.mkdir(parents=True)
+    (scope_dir / "memory.current").write_text(str(int(0.5 * gib)), encoding="utf-8")
+    (scope_dir / "memory.stat").write_text("file 0\n", encoding="utf-8")
+    worker = {
+        "task_id": "t-hwm",
+        "run_nonce": "nonce-1",
+        "agent": "claude",
+        "mode": "read-only",
+        "launch_mode": "scope",
+        "launch_unit": "lu-worker-t-hwm.scope",
+    }
+    adm.summarize_pool_pending((worker,), limits, pool_dir, now=now, tasks_dir=tasks_dir, record_hwm=True)
+    hwm_state = json.loads((tasks_dir / adm.POOL_HWM_STATE_NAME).read_text(encoding="utf-8"))
+    assert hwm_state[adm._POOL_HWM_BUCKET] == math.floor(now.timestamp() / 10)
+    assert hwm_state[adm._POOL_HWM_BUCKET] != math.floor(now.timestamp() / 60)
+
+    # Class peaks read min_samples=2, percentile=50, and window_days=3 from limits.
     adm._record_class_peaks(
         tasks_dir,
         {
@@ -147,37 +248,38 @@ def test_runtime_override_updates_class_peaks_and_disk_alert_live(
             "run-2": ("claude:workspace-write", int(1.6 * gib)),
         },
         now=now,
+        window_days=limits.class_peak_window_days,
     )
-    derived, basis = adm.measured_class_reserves(adm.load_thresholds(), tasks_dir, now=now)
-    assert "claude:workspace-write" in basis
-    assert basis["claude:workspace-write"] == "measured p50 of 2 runs in 3 d"
+    derived, basis = adm.measured_class_reserves(limits, tasks_dir, now=now)
+    assert basis == {"claude:workspace-write": "measured p50 of 2 runs in 3 d"}
     assert derived.reserve_matrix_map()["claude:workspace-write"] < 2.5
 
-    # Disk alert respects overridden interval_s=120 without restart.
-    posted: list[str] = []
-    probe = adm.DiskProbe(used_bytes=80 * gib, free_bytes=20 * gib)
-    check = adm.DiskCheck(probe=probe)
-    limits = adm.load_thresholds()
-    start = now.timestamp()
-    first = adm.maybe_alert_disk(
-        tasks_dir, check, limits, refused=False, now=start, publish=lambda body, _key: posted.append(body)
-    )
-    assert first == "epics alert posted"
-    assert len(posted) == 1
-    within = adm.maybe_alert_disk(
-        tasks_dir, check, limits, refused=False, now=start + 119.0, publish=lambda body, _key: posted.append(body)
-    )
-    assert within.startswith("epics alert already posted")
-    after = adm.maybe_alert_disk(
-        tasks_dir, check, limits, refused=False, now=start + 121.0, publish=lambda body, _key: posted.append(body)
-    )
-    assert after == "epics alert posted"
-    assert len(posted) == 2
+    oldest, _newest = adm._class_peak_days(now, window_days=limits.class_peak_window_days)
+    assert adm._class_peak_day(now - timedelta(days=4)) < oldest
 
-    # Peak window_days=3 drops entries older than 3 days.
-    old_day = now - timedelta(days=4)
-    oldest, _newest = adm._class_peak_days(now)
-    assert adm._class_peak_day(old_day) < oldest
+    # Disk alert respects overridden interval_s=120 and retry_s=30 from limits.
+    posted: list[str] = []
+    check = adm.DiskCheck(probe=adm.DiskProbe(used_bytes=80 * gib, free_bytes=20 * gib))
+    start = now.timestamp()
+
+    def alert(at: float, *, fail: bool = False) -> str:
+        def _publish(body: str, _key: str) -> None:
+            if fail:
+                raise RuntimeError("boom")
+            posted.append(body)
+
+        return adm.maybe_alert_disk(tasks_dir, check, limits, refused=False, now=at, publish=_publish)
+
+    assert alert(start) == "epics alert posted"
+    assert alert(start + 119.0).startswith("epics alert already posted")
+    assert alert(start + 121.0) == "epics alert posted"
+    assert len(posted) == 2
+    assert "Next alert no sooner than 0.0333333 h from now." in posted[0]
+
+    # After a failed post, retry_s=30 governs the retry window.
+    assert alert(start + 250.0, fail=True).startswith("epics alert failed: boom")
+    assert "retry after 0.5 min" in alert(start + 279.0)
+    assert alert(start + 281.0) == "epics alert posted"
 
 
 @pytest.mark.parametrize(
@@ -191,13 +293,14 @@ def test_runtime_override_updates_class_peaks_and_disk_alert_live(
         ({"admission": {"disk": {"reap_pct": 90.0, "refuse_pct": 90.0}}}, "admission.disk.reap_pct"),
         ({"admission": {"release_hold_s": 7200.0}}, "admission.release_hold_s"),
         ({"admission": {"decay": {"margin": 0.5}}}, "admission.decay.margin"),
-        ({"admission": {"disk_alert": {"channel": "BAD CHANNEL!"}}}, "admission.disk_alert.channel"),
+        ({"admission": {"disk_alert": {"retry_s": 0}}}, "admission.disk_alert.retry_s"),
+        ({"admission": {"disk_alert": {"channel": "ops"}}}, "admission.disk_alert.channel"),
     ],
 )
-def test_malformed_admission_limits_override_fails_loudly_with_file_and_key(
+def test_malformed_admission_limits_override_fails_closed_with_file_and_key(
     tmp_path: Path, override_payload: dict, expected_key: str
 ) -> None:
-    """Defect class: malformed admission_limits.yaml override is silently accepted or drops error location."""
+    """Defect class: a malformed admission_limits.json override is silently accepted or drops its error location."""
     cfg_dir = _make_override_dir(tmp_path)
     override_file = _write_override(cfg_dir, override_payload)
 
