@@ -1053,20 +1053,20 @@ def test_budget_check_agrees_with_dispatcher_admission_for_each_attempt_state(
 
 @pytest.mark.usefixtures("configured_roots", "recorder_matcher", "agent_runtime_roots")
 @pytest.mark.parametrize(
-    "risk,path,default_cap",
+    "risk,path",
     [
-        ("low", "tests/example.py", 2),
-        ("medium", "lu_machinery/common/unit.py", 3),
-        ("high", ".github/workflows/ci.yml", 3),
-        ("critical", "lu_machinery/review/record_cf_verdict.py", 3),
+        ("low", "tests/example.py"),
+        ("medium", "lu_machinery/common/unit.py"),
+        ("high", ".github/workflows/ci.yml"),
+        ("critical", "lu_machinery/review/record_cf_verdict.py"),
     ],
 )
 @pytest.mark.parametrize("override", [None, 1, 5], ids=["default", "lower-override", "higher-override"])
 @pytest.mark.parametrize("exhausted", [False, True], ids=["below-cap", "at-cap"])
 def test_round_cap_applies_to_preflight_dispatch_and_record(
-    monkeypatch, tmp_path, capsys, risk, path, default_cap, override, exhausted,
+    monkeypatch, tmp_path, capsys, risk, path, override, exhausted,
 ):
-    """Defect classes: round-cap bypass or historical Git I/O without an approval."""
+    """Defect classes: tier-dependent default cap, round-cap bypass, or Git I/O without approval."""
     from dataclasses import replace
     from types import SimpleNamespace
 
@@ -1090,7 +1090,7 @@ def test_round_cap_applies_to_preflight_dispatch_and_record(
     policy.write_text(json.dumps({"version": 1, "repositories": repositories}))
     monkeypatch.setattr(recorder, "REVIEW_BUDGET_POLICY", policy)
 
-    cap = default_cap if override is None else override
+    cap = 3 if override is None else override
     spent = cap if exhausted else cap - 1
     for round_number in range(1, spent + 1):
         head = f"{round_number:040x}"
@@ -1265,42 +1265,6 @@ def test_review_budget_ignores_malformed_comment_author(user):
     comment = {**recorded_verdict(SHA, "APPROVED"), "user": user, "author": {"login": "fleet"}}
 
     assert recorder._trusted_verdict_shas([comment], "fleet") == set()
-
-
-def test_superseding_pr_inherits_capped_chain_rounds(monkeypatch):
-    """Defect class: a superseding PR restarts the review round budget, so a capped chain gets new rounds without
-    claude-cto's authorization (review policy section 4; #2316)."""
-    from tests.review.record_support import recorded_verdict
-
-    def verdicts(count):
-        return [recorded_verdict("0" * 39 + head, "CHANGES_REQUESTED", task_id=f"review-{head}") for head in "abc"[:count]]
-
-    views = {41: {"number": 41, "body": "Supersedes #40, capped.", "labels": [], "headRefName": "b41"},
-             40: {"number": 40, "body": "The first try.", "labels": [], "headRefName": "b40"}}
-    rounds = {40: verdicts(3), 41: []}
-    charged = {40: set(), 41: set()}
-    monkeypatch.setattr(recorder, "_run_json", lambda args, **_kwargs: views[int(args[3])])
-    successor = {"number": 42, "body": "The fix.\nSupersedes #41 and https://github.com/owner/repo/pull/40\n",
-                 "labels": []}
-
-    def admit(pr):
-        chain = lambda: recorder.superseded_rounds(  # noqa: E731
-            pr, repository="owner/repo", login="fleet", budget=3, comments_of=rounds.__getitem__,
-            charged_of=lambda number, branch, _comments: charged[number] if branch == f"b{number}" else {"x"})
-        return recorder.require_review_round_within_budget([], "e" * 40, "fleet", budget=3, pr=42, superseded=chain)
-
-    with pytest.raises(recorder.RecordError, match=r"PR #42 .* supersedes used 3 round\(s\): #40 3;"):
-        admit(successor)
-    rounds[40] = verdicts(2)
-    assert admit(successor) == {}
-    # A head a review run charged without a published verdict counts too.
-    charged[40] = {"0" * 39 + "d"}
-    with pytest.raises(recorder.RecordError, match=r"supersedes used 3 round\(s\): #40 3;"):
-        admit(successor)
-    assert admit({**successor, "labels": [{"name": recorder.CAP_CONTINUATION_LABEL}]}) == {}
-    # An authorized replacement's own budget started at #41, so the rounds before it count no more.
-    views[41]["labels"] = [{"name": recorder.CAP_CONTINUATION_LABEL}]
-    assert admit({**successor, "body": "Supersedes #41"}) == {}
 
 
 @pytest.mark.usefixtures("configured_roots", "recorder_matcher", "agent_runtime_roots")

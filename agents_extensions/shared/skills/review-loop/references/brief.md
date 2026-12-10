@@ -7,8 +7,8 @@ The reviewer receives the completed brief, policy §3 and the applicable reply s
 
 State the exact head and merge-base, profile, catalog risk, branch author models,
 round and admission's `final_round` flag. Freeze the acceptance criteria, scope,
-non-goals and dispositions. For an authorized replacement, include the verified CTO
-cap disposition with the predecessor PR, head, open finding IDs, scope and successor.
+non-goals and dispositions. For an authorized successor PR, include its predecessor, scope,
+and any unresolved finding IDs.
 
 Name the supported invocation, data and who can influence inputs. Include the
 targeted exact-head results or relevant CI excerpts with run IDs and name any
@@ -61,7 +61,7 @@ produces an unrecorded reply under [policy](policy.md#recording-the-verdict).
 
 Keep the frozen outcome, input contract and dispositions. Name both heads, the
 fix diff, criteria affected, same-head evidence, budget, `final_round` flag, any
-replacement cap disposition, and each earlier ID's disposition and proof.
+CTO extension receipt, and each earlier ID's disposition and proof.
 The reviewer marks each earlier ID resolved or still open and confirms or
 contests `not_applicable` with evidence. To contest an outcome label, include
 `CONTEST <finding-id>: <reason>` in `overall.explanation`. The brief states the

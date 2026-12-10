@@ -56,7 +56,7 @@ handoff:
     profile: code|infra
     rounds_used: {full: 0, delta: 0}
     ledger: []
-    cap_disposition: "<CTO decision reference, if replacing a capped PR>"
+    extension: "<CTO review round extension receipt, if granted>"
   landing_state: {hold: false, queued: false, auto_merge: false}
 ```
 
@@ -91,23 +91,17 @@ On the same PR, each hand-off preserves the ledger, the rounds used and the head
 allowance (infrastructure failures only, never a failing test node). A new reviewer, session or
 accepted successor (`pr_ownership accept`) inherits those limits.
 
-For an authorized replacement after the cap (at most one successor per card;
-[policy §4](../../review-loop/references/policy.md#4-convergence)), bind the replacement delta
-scope to the verified `handoff.review.cap_disposition` parent decision record and `review.ledger`
-frozen before dispatch — never PR-body `Supersedes #N` alone. Carry every unresolved finding in
-`review.ledger`, identified by its source PR and finding ID, with its owner and disposition.
-Keep findings assigned elsewhere open in the parent record. Missing, edited, or mismatched
-predecessor evidence fails closed. The replacement reviewer runs a delta review of inherited
-open findings on the exact new head plus fix-diff regressions, P0/P1, and security findings
-(settled round-1 mediums stay closed). Use source PR and finding ID together in the review brief
-and reply (for example, `PR1055-F1`) to distinguish inherited findings from new ones. Record
-review and CI evidence for the replacement's own head.
+When the CTO extends the budget, keep working on the PR named in the receipt. Carry the
+receipt and each unresolved finding with its ID, owner, and disposition into the next review.
+For a successor PR ordered for a separate reason, bind its scope to the verified CTO decision
+and preserve unresolved findings by source PR and ID. Verify their disposition on the new
+head and run its own CI.
 
 If the predecessor has a lifecycle ledger bound to its PR, keep it intact. `bind-successor`
 keeps that PR binding. The CTO uses the existing
 [remaining-scope transfer](../../../contracts/task-lifecycle-closeout.md#remaining-scope)
 to a linked issue with a fresh ledger and names it in the replacement brief. If that transfer
-is unavailable, record the lifecycle blocker in the cap disposition and wait for the CTO.
+is unavailable, record the lifecycle blocker in the hand-off and wait for the CTO.
 
 ## Proof
 
