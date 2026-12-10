@@ -84,7 +84,8 @@ def agy_account(agent: str, explicit: str | None, *, mode: str | None, model: st
     label, so its record is unchanged. Account ``b`` runs read-only and workspace-write work on any AGY
     model: its login is a second home, which the read-only sandbox copies into its private home and a
     native write projects over the user's own AGY state (agy_accounts.py). Its binding, private login, a
-    clean environment and, for a write, the projection's bubblewrap are checked here.
+    clean environment and, for a write, the projection's bubblewrap are checked here. An account ``a``
+    dispatch from inside that projection is refused.
     """
     import os
 
@@ -92,6 +93,7 @@ def agy_account(agent: str, explicit: str | None, *, mode: str | None, model: st
         AgyAccountRefused,
         agy_account_env,
         agy_accounts_configured,
+        default_state_projected,
         resolve_agy_account_label,
     )
 
@@ -99,6 +101,10 @@ def agy_account(agent: str, explicit: str | None, *, mode: str | None, model: st
         if explicit is not None:
             raise AgyAccountRefused("agy_account_seat_unsupported")
         return {}
+    if explicit in (None, "a") and default_state_projected():
+        # Inside account b's write projection the user's own AGY path holds b's login: an account a run started
+        # there (a review, a bound attempt, a native write) would run on b. Refused, as is an unreadable mount table.
+        raise AgyAccountRefused("agy_account_projected_state")
     if explicit is None and not agy_accounts_configured():
         return {}
     label = resolve_agy_account_label(explicit)

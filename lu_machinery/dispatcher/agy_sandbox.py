@@ -1606,6 +1606,8 @@ class _Boundary:
         if account is None:
             try:
                 token = _real_agy_token().read_bytes()
+            except ValueError as exc:  # inside another account's write projection (agy_accounts.py)
+                raise Refused(f"the AGY OAuth token of account a is unavailable ({exc})") from None
             except OSError as exc:
                 raise Refused("the AGY OAuth token is unavailable") from exc
         else:

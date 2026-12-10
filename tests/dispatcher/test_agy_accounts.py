@@ -153,6 +153,30 @@ def test_account_b_is_chosen_recorded_and_launched_on_its_own_login(account_b, t
                          text=True, timeout=120, check=False)
     assert run.returncode == agy_sandbox.REFUSED and "agy_account_ambient_conflict" in run.stderr
     assert agy_accounts.read_agy_account_login("b") == b"refreshed"
+    # Inside that projection the user's own AGY path holds b's login: account a's login is never staged there (a
+    # review home, a bound attempt) and an account a dispatch is refused. Outside it, a is not refused; an
+    # unreadable mount table cannot rule a projection out and counts as one.
+    probe = ("import sys; sys.path.insert(0, sys.argv[1]); from lu_machinery.agent_runtime import agy_accounts, "
+             "review_mcp; from lu_machinery.dispatcher import admission\n"
+             "print(agy_accounts.default_state_projected())\n"
+             "try: review_mcp.prepare_agy_permission_home(sys.argv[2])\nexcept ValueError as exc: print(exc)\n"
+             "try: admission.agy_account('agy', None, mode='read-only', model=sys.argv[3])\n"
+             "except agy_accounts.AgyAccountRefused as exc: print(exc.code)")
+    repo = str(Path(agy_sandbox.__file__).resolve().parents[2])
+    probe_argv = agy_sandbox.account_write_launcher(
+        spec, [sys.executable, "-c", probe, repo, str(tmp_path / "review-home"), GEMINI])
+    probe_argv[0] = sys.executable
+    run = subprocess.run(probe_argv, env=dict(os.environ), capture_output=True, text=True, timeout=120, check=False)
+    assert run.returncode == 0, run.stderr
+    assert run.stdout.split() == ["True", "agy_account_projected_state", "agy_account_projected_state"]
+    assert not (tmp_path / "review-home").exists()
+    assert agy_accounts.default_state_projected() is False
+
+    def unreadable(*_args, **_kwargs):
+        raise PermissionError("fixture")
+
+    monkeypatch.setattr(agy_accounts, "open", unreadable, raising=False)
+    assert agy_accounts.default_state_projected() is True
 
 
 @pytest.mark.parametrize(("change", "code"), [
@@ -213,6 +237,17 @@ def test_account_b_refuses_fail_closed(account_b, tmp_path, monkeypatch, change,
         assert agy_accounts.agy_accounts_configured() and agy_accounts.bound_login_files() == []
     with pytest.raises(AgyAccountRefused, match=code):
         admission.agy_account(agent, label, mode=mode, model=model, review=review)
+    if change == "orchestrator":
+        # A paced orchestrator turn (its mode already normalized to workspace-write) ranks b under the mode
+        # admission checks, so b behind pace is excluded with admission's own refusal and a is kept.
+        monkeypatch.setattr(pool_selector, "read_budget", lambda: {
+            "generated_at": datetime.now(UTC).isoformat(), "pools": {"agy:gemini:b": {
+                "route": {"agent": "agy", "account": "b"}, "status": "cool", "pace_deficit_pct_per_hour": 5.0,
+                "target_model": GEMINI}}})
+        args = cli.build_parser().parse_args(["dispatch", "--agent", "agy", "--model", GEMINI, "--mode", mode])
+        args.mode = "workspace-write"
+        choice = cli.choose_account(args, "agy", "orchestrator")
+        assert choice["chosen"] == "a" and code in choice["candidates"]["b"]["excluded"]
     if agent == "agy" and change in {"review", "pool_held"}:
         # Paced choice applies the same refusal: b is never picked for work it cannot run.
         record = {"mode": mode, "model": model, **({"pr": 1, "risk": "high"} if review else {})}

@@ -22,6 +22,7 @@ b's login as it hides a's. Its quota pools are :func:`agy_pool`: Gemini and Clau
 from __future__ import annotations
 
 import os
+import re
 import stat
 from collections.abc import Mapping, MutableMapping
 from pathlib import Path
@@ -177,6 +178,31 @@ def agy_pool(label: object, model: object) -> str:
     """The routing pool an AGY run of ``model`` on ``label`` draws."""
     label = resolve_agy_account_label(label)
     return (AGY_CLAUDE_GPT_POOLS if is_claude_gpt_model(model) else AGY_ACCOUNT_POOLS)[label]
+
+
+_MOUNT_ESCAPE = re.compile(rb"\\([0-7]{3})")
+
+
+def default_state_projected(environ: Mapping[str, str] | None = None) -> bool:
+    """Whether this process may see another account's AGY state at the user's own (account a's) AGY path.
+
+    A native write on a bound account runs AGY, and everything AGY starts, in a mount namespace with that
+    account's state mounted at ``$HOME/.gemini/antigravity-cli`` (``agy_sandbox.account_write_launcher``). Inside
+    it, a's login cannot be read: the path holds the other account's. True when this process's mount table has a
+    mount there, or cannot be read (a's login is then unverifiable). Every reader of a's login refuses on True.
+    """
+    target = os.fsencode(os.path.realpath(default_agy_home(environ).joinpath(*LOGIN_PARTS[:-1])))
+    try:
+        with open("/proc/self/mountinfo", "rb") as handle:
+            table = handle.read()
+    except OSError:
+        return True
+    for line in table.splitlines():
+        fields = line.split(b" ")
+        # Field 5 is the mount point, with space, tab, newline and backslash written as octal escapes.
+        if len(fields) > 4 and _MOUNT_ESCAPE.sub(lambda match: bytes([int(match.group(1), 8)]), fields[4]) == target:
+            return True
+    return False
 
 
 def _state_descriptor(home: Path) -> int:

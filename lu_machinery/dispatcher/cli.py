@@ -618,7 +618,7 @@ def _review_ticket(author_task_id: str | None, repo_key: str) -> dict[str, objec
     return {"ticket": ticket, "ticket_source_private": emit.record_visibility(author) != emit.PUBLIC}
 
 
-def choose_account(args, agent: str) -> dict | None:
+def choose_account(args, agent: str, requested_mode: str | None = None) -> dict | None:
     """The account choice record of a Claude, Codex or AGY dispatch; it sets an unpinned dispatch's label.
 
     A pinned label wins and records its ``--account-reason`` (``None`` when unstated). A review
@@ -627,6 +627,8 @@ def choose_account(args, agent: str) -> dict | None:
     else the default. The record lists every candidate's inputs and goes on the task record; a
     pace choice is also printed as one stderr line (a kept default is recorded, not printed). An AGY
     dispatch has a choice only while the fleet has two AGY accounts (agy_accounts.json exists).
+    ``requested_mode`` is the mode admission checks when it differs from ``args.mode`` (an orchestrator turn
+    runs as workspace-write), so pace never picks a label admission then refuses.
     """
     from lu_machinery.dispatcher import admission, pool_pace, pool_selector
 
@@ -665,8 +667,9 @@ def choose_account(args, agent: str) -> dict | None:
         budget = pool_selector.read_budget()
     except Exception:  # an unreadable snapshot keeps the default; the reason is recorded
         budget = None
+    gated = vars(args) if requested_mode is None else {**vars(args), "mode": requested_mode}
     record = pool_pace.choose(
-        agent, default, budget, lambda label: admission.account_refusal(agent, args.model, label, vars(args)))
+        agent, default, budget, lambda label: admission.account_refusal(agent, args.model, label, gated))
     record["default_source"] = default_source
     if record["source"] == "pace":
         if agent == "claude":
@@ -830,7 +833,7 @@ def _dispatch(args) -> int:
         if args.cwd or args.pinned_head:
             raise ValueError("expected_head_conflict: --expected-head cannot be combined with --cwd or --pinned-head")
     with record_refusal(args, agent, StartRefusal.ACCOUNT):
-        account_choice = choose_account(args, agent)
+        account_choice = choose_account(args, agent, "orchestrator" if orchestrator_requested else None)
         account_fields = admission.claude_account(agent, args.claude_account)
         args.claude_account = account_fields.get("claude_account", args.claude_account)
         budget = admission.claude_budget(args.claude_account, args.max_budget_usd)

@@ -51,7 +51,15 @@ applied.
     same-user copies elsewhere stay readable to it as to every write worker. Examples are
     the read-only AGY sandboxes' private token copies under the scratch root and other
     providers' logins.
-- An orchestrator turn on b refuses with `agy_account_mode_unsupported`.
+  - Account a's login is never staged inside the projection. There the user's own AGY path
+    holds b's login, so an account a dispatch started from inside (a review, a bound attempt, a
+    native write) is refused with `agy_account_projected_state`, and so is staging a's login
+    into a review home. The check reads the process's mount table for a mount at the user's
+    AGY state directory; an unreadable table counts as a projection.
+  - Not contained either: an AGY command the write worker runs itself, outside the dispatcher
+    (an `agy` call or the bridge's client), runs on b, the login in its view.
+- An orchestrator turn on b refuses with `agy_account_mode_unsupported`; the pace choice ranks
+  an orchestrator turn under that mode, so it never picks b for one.
 - Any AGY model. A Claude or GPT model on b draws b's own Claude/GPT quota, pool
   `agy:claude_gpt:b`. An unpinned Claude or GPT dispatch keeps account a (the pace choice
   ranks the Gemini pools), so only `--agy-account b` moves it.
@@ -72,7 +80,8 @@ or worktree exists: `agy_account_unbound`, `agy_account_binding_invalid`,
 `agy_account_home_not_private`, `agy_account_binding_is_default`, `agy_account_home_outside_home`,
 `agy_account_not_logged_in`, `agy_account_login_not_private`,
 `agy_account_ambient_conflict` (an AGY or Gemini API key in the environment),
-`agy_account_write_unavailable` (no bubblewrap with `--bind-fd` for a write). The write
+`agy_account_write_unavailable` (no bubblewrap with `--bind-fd` for a write),
+`agy_account_projected_state` (an account a dispatch from inside b's write projection). The write
 launcher also refuses `agy_account_home_overlaps_state` (b's home inside the user's AGY state
 directory, or the reverse).
 
