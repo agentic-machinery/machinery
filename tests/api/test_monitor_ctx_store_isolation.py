@@ -141,16 +141,17 @@ def test_slow_derived_factory_never_blocks_another_key() -> None:
     def slow() -> object:
         calls.append("slow")
         building.set()
-        assert release.wait(10)
+        release.wait()  # gated until the test's ``finally``; the build keeps no deadline of its own
         return "slow-value"
 
     def lookup() -> None:
         results.append(runtime.get_or_create_derived("slow", slow))
 
-    def waiting_on_event(thread: threading.Thread) -> bool:
+    def waiting_on(thread: threading.Thread, event: threading.Event) -> bool:
+        """True once ``thread`` is blocked in ``event.wait()``, this very event."""
         frame = sys._current_frames().get(thread.ident)
         while frame is not None:
-            if frame.f_code.co_name == "wait" and frame.f_code.co_filename == threading.__file__:
+            if frame.f_code.co_name == "wait" and frame.f_locals.get("self") is event:
                 return True
             frame = frame.f_back
         return False
@@ -166,10 +167,11 @@ def test_slow_derived_factory_never_blocks_another_key() -> None:
         assert not held_by_factory, "the context lock is held while another key's factory runs"
         assert runtime.get_or_create_derived("other", lambda: "fast") == "fast"
 
+        in_flight = runtime._building["slow"][1]
         second.start()
         wait_until(
-            lambda: waiting_on_event(second), timeout=10,
-            message="the same-key caller waiting for the build in flight",
+            lambda: waiting_on(second, in_flight), timeout=10,
+            message="the same-key caller waiting on the build in flight",
         )
     finally:
         release.set()
