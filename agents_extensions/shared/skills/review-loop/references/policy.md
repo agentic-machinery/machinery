@@ -66,8 +66,7 @@ One exact-head cross-family review per change (owner decision C-5345, 2026-11-12
 4. Start the sweep from a demonstrated defect, trace its affected paths and group every evidenced occurrence under one stable ID for its root cause and violated invariant.
 5. Approve when the acceptance criteria are verified and only eligible follow-ups or [final-round carries](#4-convergence) remain. If required evidence is unavailable for a demonstrated path and potentially material consequence, name the evidence gap in a `BLOCKED` reply. A language blocker cites the Sources evidence for a learner-visible error or the applicable binding pedagogy contract and its demonstrated breach.
 6. **Test findings.** A test the PR adds that does not name, in its name or docstring, the
-   defect class it can fail for (`docs/best-practices/test-quality.md`), or names a class this
-   change cannot break, is a New P2 finding. So is a test the PR adds or changes that falls in a
+   defect class it can fail for (`docs/best-practices/test-quality.md`) is a New P2 finding. So is a test the PR adds or changes that falls in a
    [test-prune category](../../test-prune/references/categories.md). Both apply in every round
    and at every tier, Low included. The missing class or the category is the evidence: rule 1's
    reachability trace does not apply. Cite the test and the missing class or the category slug.
