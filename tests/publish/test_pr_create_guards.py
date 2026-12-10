@@ -270,6 +270,7 @@ def test_publisher_requires_a_visible_card_to_create_or_edit_an_unlinked_low_pr(
             (low_fields, "No card"),
             (low_fields, "## Card\n\n## Verification\n\n- [ ] AC-01: unrelated criterion."),
             (low_fields, "## Card\n\n### Outcome\n\n### Acceptance criteria"),
+            (low_fields, "## Card\n\n\u200b\ufeff\u2800"),
             (low_fields, f"```md\n{card}```"),
             (low_fields, f"<!--\n{card}-->"),
             (low_fields, f"Example <kbd>\n\n{card}"),
