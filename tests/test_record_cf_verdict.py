@@ -2677,6 +2677,10 @@ def test_edited_skeleton_cannot_reconcile(scanned_recorder, tmp_path):
     # A version 2 run with no PR or review flag is not a PR review dispatch and records no verdict (#2404).
     ({"schema_version": 2, "worktree_branch": "claude/private-review", "review_branch": "codex/42", "pinned_head": SHA},
      True),
+    # A subject selector or a language lane is a review flag the dispatcher types a review by (#2404).
+    ({"schema_version": 2, "review_branch": "codex/42", "pinned_head": SHA, "review_subject_seats": ["codex"]}, False),
+    ({"schema_version": 2, "review_branch": "codex/42", "pinned_head": SHA, "language_lane": "ukrainian",
+      "sources_mcp_call_count": 3}, False),
     ({"worktree_branch": None, "review_branch": "codex/42", "pinned_head": SHA}, False),
     ({}, False),  # Legacy attached record has no review_branch field.
     ({"review_branch": "codex/42"}, False),
