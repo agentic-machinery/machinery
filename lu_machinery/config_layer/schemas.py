@@ -245,43 +245,165 @@ def _validate_review_budget_policy(data: Any, file_path: Path) -> None:
         _require_str(row["basis"], file_path, f"{prefix}.basis")
 
 
+_REVIEW_TIER_LIST_KEYS = frozenset({"high", "ukrainian-content", "trivial", "low"})
+_REVIEW_TIER_DEFAULT_VALUES = frozenset({"medium", "high"})
+_REVIEW_TIER_RELEASE_KINDS = frozenset({"machinery-lock"})
+
+
+def _packaged_review_tiers() -> dict[str, Any] | None:
+    """Return the packaged ``review_tiers.yaml`` baseline so runtime overrides can only narrow gates."""
+    import yaml
+
+    from lu_machinery.config_layer.loader import packaged_config_path
+
+    tiers_path = packaged_config_path("review_tiers.yaml")
+    if not tiers_path.is_file():
+        return None
+    raw = yaml.safe_load(tiers_path.read_text(encoding="utf-8"))
+    if not isinstance(raw, dict):
+        return None
+    return raw
+
+
 def _validate_review_tiers(data: Any, file_path: Path) -> None:
     root = _require_dict(data, file_path, "<root>")
-    _check_keys(
-        root,
-        file_path,
-        "",
-        required=frozenset({"schema_version", "default", "tiers"}),
-        allowed=frozenset({"schema_version", "default", "tiers", "release_version_files"}),
-    )
-    _require_int(root["schema_version"], file_path, "schema_version", min_val=1)
+    table_keys = frozenset({"schema_version", "default", "tiers", "release_version_files"})
+    _check_keys(root, file_path, "", required=table_keys, allowed=table_keys)
+    _require_int(root["schema_version"], file_path, "schema_version", min_val=2, max_val=2)
     default_tier = _require_str(root["default"], file_path, "default")
-    valid_tiers = {"trivial", "low", "medium", "high", "ukrainian-content"}
-    if default_tier not in valid_tiers:
-        _fail(file_path, "default", f"must be one of {sorted(valid_tiers)}, got {default_tier!r}")
+    if default_tier not in _REVIEW_TIER_DEFAULT_VALUES:
+        _fail(
+            file_path,
+            "default",
+            f"must be one of {sorted(_REVIEW_TIER_DEFAULT_VALUES)}, got {default_tier!r}",
+        )
     tiers = _require_dict(root["tiers"], file_path, "tiers")
-    for tier_name, patterns in tiers.items():
-        if tier_name not in valid_tiers:
-            _fail(file_path, f"tiers.{tier_name}", f"unknown review tier {tier_name!r}")
-        items = _require_list(patterns, file_path, f"tiers.{tier_name}")
-        for idx, pat in enumerate(items):
+    _check_keys(
+        tiers,
+        file_path,
+        "tiers",
+        required=_REVIEW_TIER_LIST_KEYS,
+        allowed=_REVIEW_TIER_LIST_KEYS,
+    )
+    validated_tiers: dict[str, list[str]] = {}
+    for tier_name in sorted(_REVIEW_TIER_LIST_KEYS):
+        items = _require_list(tiers[tier_name], file_path, f"tiers.{tier_name}")
+        if not items:
+            _fail(file_path, f"tiers.{tier_name}", "must be a non-empty list of path patterns")
+        validated_tiers[tier_name] = [
             _require_str(pat, file_path, f"tiers.{tier_name}[{idx}]")
-    if "release_version_files" in root and root["release_version_files"] is not None:
-        _require_dict(root["release_version_files"], file_path, "release_version_files")
+            for idx, pat in enumerate(items)
+        ]
+    versions = _require_dict(root["release_version_files"], file_path, "release_version_files")
+    if not versions:
+        _fail(file_path, "release_version_files", "must be a non-empty mapping")
+    for rel_path, kind in versions.items():
+        if not rel_path.strip():
+            _fail(file_path, f"release_version_files.{rel_path}", "path key must be non-empty")
+        kind_str = _require_str(kind, file_path, f"release_version_files.{rel_path}")
+        if kind_str not in _REVIEW_TIER_RELEASE_KINDS:
+            _fail(
+                file_path,
+                f"release_version_files.{rel_path}",
+                f"must be one of {sorted(_REVIEW_TIER_RELEASE_KINDS)}, got {kind_str!r}",
+            )
+    packaged = _packaged_review_tiers()
+    if packaged is not None:
+        pkg_tiers = packaged.get("tiers")
+        if isinstance(pkg_tiers, dict):
+            for stricter in ("high", "ukrainian-content"):
+                pkg_patterns = pkg_tiers.get(stricter)
+                if isinstance(pkg_patterns, list):
+                    missing = [p for p in pkg_patterns if p not in validated_tiers[stricter]]
+                    if missing:
+                        _fail(
+                            file_path,
+                            f"tiers.{stricter}",
+                            f"runtime override may only narrow review tiers; cannot remove packaged {stricter!r} "
+                            f"pattern(s): {missing[:3]}",
+                        )
+            for looser in ("trivial", "low"):
+                pkg_patterns = pkg_tiers.get(looser)
+                if isinstance(pkg_patterns, list):
+                    pkg_set = set(pkg_patterns)
+                    added = [p for p in validated_tiers[looser] if p not in pkg_set]
+                    if added:
+                        _fail(
+                            file_path,
+                            f"tiers.{looser}",
+                            f"runtime override may only narrow review tiers; cannot widen {looser!r} "
+                            f"with pattern(s): {added[:3]}",
+                        )
+        pkg_versions = packaged.get("release_version_files")
+        if isinstance(pkg_versions, dict) and versions != pkg_versions:
+            _fail(
+                file_path,
+                "release_version_files",
+                "runtime override cannot alter packaged release_version_files",
+            )
+
+
+_REVIEW_PARAM_DATE_RE = re.compile(r"\d{4}-\d{2}-\d{2}\Z")
+_REVIEW_PARAM_INT_KEYS = frozenset({
+    "second_seat_divisor",
+    "max_revise_rounds",
+    "regeneration_factor",
+    "review_failures_terminal_at",
+    "unsupported_claim_lessons_to_operator",
+    "settle_call_budget",
+    "min_planted_per_dimension",
+    "min_clean_lessons",
+    "rolling_one_in",
+    "interval_confidence_percent",
+})
+_REVIEW_PARAM_CHOICE_KEYS: dict[str, frozenset[str]] = {
+    "interval_method_proportion": frozenset({"wilson"}),
+    "interval_method_rate": frozenset({"poisson_exact"}),
+    "paired_test": frozenset({"mcnemar_exact"}),
+}
+_REVIEW_PARAM_PATTERN_KEYS = frozenset({"gate_candidate_pattern"})
+_REVIEW_PARAM_NULLABLE_FRACTION_KEYS = frozenset({"admission_threshold"})
+_REVIEW_PARAM_ALL_KEYS = (
+    _REVIEW_PARAM_INT_KEYS
+    | frozenset(_REVIEW_PARAM_CHOICE_KEYS)
+    | _REVIEW_PARAM_PATTERN_KEYS
+    | _REVIEW_PARAM_NULLABLE_FRACTION_KEYS
+)
 
 
 def _validate_review_parameters(data: Any, file_path: Path) -> None:
     root = _require_dict(data, file_path, "<root>")
-    if "parameters_schema" not in root:
-        _fail(file_path, "parameters_schema", "missing required key")
+    expected_root = frozenset({"parameters_schema"}) | _REVIEW_PARAM_ALL_KEYS
+    _check_keys(root, file_path, "", required=expected_root, allowed=expected_root)
     _require_int(root["parameters_schema"], file_path, "parameters_schema", min_val=1, max_val=1)
-    for key, val in root.items():
-        if key == "parameters_schema":
-            continue
-        entry = _require_dict(val, file_path, key)
-        _check_keys(entry, file_path, key, required=frozenset({"value", "decided", "basis"}))
-        _require_str(entry["decided"], file_path, f"{key}.decided")
-        _require_str(entry["basis"], file_path, f"{key}.basis")
+    entry_keys = frozenset({"value", "decided", "basis"})
+    for name in sorted(_REVIEW_PARAM_ALL_KEYS):
+        entry = _require_dict(root[name], file_path, name)
+        _check_keys(entry, file_path, name, required=entry_keys, allowed=entry_keys)
+        decided = _require_str(entry["decided"], file_path, f"{name}.decided")
+        if not _REVIEW_PARAM_DATE_RE.fullmatch(decided):
+            _fail(file_path, f"{name}.decided", f"must be a YYYY-MM-DD date string, got {decided!r}")
+        _require_str(entry["basis"], file_path, f"{name}.basis")
+        value = entry["value"]
+        if name in _REVIEW_PARAM_INT_KEYS:
+            max_val = 99 if name == "interval_confidence_percent" else None
+            _require_int(value, file_path, f"{name}.value", min_val=1, max_val=max_val)
+        elif name in _REVIEW_PARAM_CHOICE_KEYS:
+            choice = _require_str(value, file_path, f"{name}.value")
+            if choice not in _REVIEW_PARAM_CHOICE_KEYS[name]:
+                _fail(
+                    file_path,
+                    f"{name}.value",
+                    f"must be one of {sorted(_REVIEW_PARAM_CHOICE_KEYS[name])}, got {choice!r}",
+                )
+        elif name in _REVIEW_PARAM_PATTERN_KEYS:
+            pattern = _require_str(value, file_path, f"{name}.value")
+            try:
+                re.compile(pattern)
+            except re.error as exc:
+                _fail(file_path, f"{name}.value", f"is not a valid regular expression: {exc}")
+        elif name in _REVIEW_PARAM_NULLABLE_FRACTION_KEYS and value is not None:
+            _require_number(value, file_path, f"{name}.value", exclusive_min=0.0, max_val=1.0)
 
 
 def _validate_routing_defaults(data: Any, file_path: Path) -> None:

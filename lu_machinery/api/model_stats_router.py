@@ -84,6 +84,7 @@ from .model_stats_rows import (
     UNKNOWN_EFFORT,
     UNPARSED_REASONS,
     VERDICTS,
+    catalog_reading_epoch,
     classify_ruff_attempt,
     comparison_effort,
     current_catalog_model_ids,
@@ -1996,24 +1997,74 @@ _PAGE_CLASSES = frozenset({
 })
 
 
-@lru_cache(maxsize=1)
-def _catalog_models() -> dict[str, Any]:
-    """The models of the collection's one catalog reading; none when the catalog cannot be read."""
+@lru_cache(maxsize=2)
+def _catalog_models_for(epoch: int) -> dict[str, Any]:
+    del epoch
     models = (model_catalog_reading() or {}).get("models")
     return dict(models) if isinstance(models, Mapping) else {}
 
 
-@lru_cache(maxsize=1)
-def _known_models() -> frozenset[str]:
+class _CatalogModelsCache:
+    """The models of the current stat-validated catalog reading; empty when unreadable."""
+
+    def __call__(self) -> dict[str, Any]:
+        epoch = catalog_reading_epoch()
+        if epoch is None:
+            models = (model_catalog_reading() or {}).get("models")
+            return dict(models) if isinstance(models, Mapping) else {}
+        return _catalog_models_for(epoch)
+
+    def cache_clear(self) -> None:
+        _catalog_models_for.cache_clear()
+
+
+_catalog_models = _CatalogModelsCache()
+
+
+@lru_cache(maxsize=2)
+def _known_models_for(epoch: int) -> frozenset[str]:
+    del epoch
     return frozenset({*_catalog_models(), *NATIVE_ALIASES, "unknown"})
 
 
+class _KnownModelsCache:
+    def __call__(self) -> frozenset[str]:
+        epoch = catalog_reading_epoch()
+        if epoch is None:
+            return frozenset({*_catalog_models(), *NATIVE_ALIASES, "unknown"})
+        return _known_models_for(epoch)
+
+    def cache_clear(self) -> None:
+        _known_models_for.cache_clear()
+
+
+_known_models = _KnownModelsCache()
+
+
 @lru_cache(maxsize=256)
-def _model_runtime_levels(model: str) -> frozenset[str]:
-    """Include catalogued selectors with no results yet, without guessing a level from a model name."""
+def _model_runtime_levels_for(epoch: int, model: str) -> frozenset[str]:
+    del epoch
     info = _catalog_models().get(model, {})  # without a catalog, no selector
     selectors = [*info.get("routing_wire_ids", {}).values(), *info.get("runtime_model_ids", ())]
     return frozenset(level for selector in selectors if (level := variant_effort(selector)))
+
+
+class _ModelRuntimeLevelsCache:
+    """Include catalogued selectors with no results yet, without guessing a level from a model name."""
+
+    def __call__(self, model: str) -> frozenset[str]:
+        epoch = catalog_reading_epoch()
+        if epoch is None:
+            info = _catalog_models().get(model, {})
+            selectors = [*info.get("routing_wire_ids", {}).values(), *info.get("runtime_model_ids", ())]
+            return frozenset(level for selector in selectors if (level := variant_effort(selector)))
+        return _model_runtime_levels_for(epoch, model)
+
+    def cache_clear(self) -> None:
+        _model_runtime_levels_for.cache_clear()
+
+
+_model_runtime_levels = _ModelRuntimeLevelsCache()
 
 
 # What a model label that is not a catalog id stands for; the page groups and labels these apart.

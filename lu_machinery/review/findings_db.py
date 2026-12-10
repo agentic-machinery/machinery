@@ -41,6 +41,7 @@ from __future__ import annotations
 import json
 import re
 import sqlite3
+import threading
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from datetime import UTC, datetime
@@ -53,6 +54,10 @@ from lu_machinery import state_paths
 from lu_machinery.common.repo_root import machinery_path, state_root
 
 PARAMETERS_PATH = machinery_path("config/review_parameters.yaml")
+_PACKAGED_PARAMETERS_PATH = PARAMETERS_PATH
+_PARAMETERS_CACHE_LOCK = threading.Lock()
+_PARAMETERS_CACHE_KEY: tuple[Any, ...] | None = None
+_PARAMETERS_CACHE_VALUE: dict[str, Any] | None = None
 SCHEMA_VERSION = 6
 DB_DIRECTORY = state_paths.REVIEW_FINDINGS_PARTS
 LEVEL_RE = re.compile(r"[a-z0-9][a-z0-9-]{0,31}\Z")
@@ -1059,14 +1064,15 @@ def _check_entry(name: str, entry: Any) -> Any:
     return entry["value"]
 
 
-def load_parameters(path: Path | None = None) -> dict[str, Any]:
-    """The review parameters by name (values only), validated: each has a decision date and basis.
+def clear_parameters_cache() -> None:
+    """Clear the stat-validated in-process cache for ``review_parameters.yaml``."""
+    global _PARAMETERS_CACHE_KEY, _PARAMETERS_CACHE_VALUE
+    with _PARAMETERS_CACHE_LOCK:
+        _PARAMETERS_CACHE_KEY = None
+        _PARAMETERS_CACHE_VALUE = None
 
-    Typed: positive integers (``_INT_PARAMETERS``, the R2b keys unchanged), strings from a fixed set of
-    methods, a regular expression, and nullable fractions (``admission_threshold``: ``None`` until the operator
-    writes it; a caller that needs it refuses to run while it is ``None``).
-    """
-    document = yaml.safe_load(Path(path or PARAMETERS_PATH).read_text(encoding="utf-8"))
+
+def _extract_parameters(document: Any) -> dict[str, Any]:
     if not isinstance(document, dict) or document.get("parameters_schema") != 1:
         raise FindingsDbError("review_parameters.yaml: parameters_schema must be 1")
     values: dict[str, Any] = {}
@@ -1093,3 +1099,33 @@ def load_parameters(path: Path | None = None) -> dict[str, Any]:
             raise FindingsDbError(f"review_parameters.yaml: {name}.value must be null or a fraction in (0, 1]")
         values[name] = value
     return values
+
+
+def load_parameters(path: Path | None = None) -> dict[str, Any]:
+    """The review parameters by name (values only), validated: each has a decision date and basis.
+
+    Reads live through ``config_layer`` (with stat-validated caching) when loading the default
+    packaged ``review_parameters.yaml`` path. Typed: positive integers (``_INT_PARAMETERS``,
+    the R2b keys unchanged), strings from a fixed set of methods, a regular expression, and
+    nullable fractions (``admission_threshold``: ``None`` until the operator writes it; a caller
+    that needs it refuses to run while it is ``None``).
+    """
+    global _PARAMETERS_CACHE_KEY, _PARAMETERS_CACHE_VALUE
+    if path is None and PARAMETERS_PATH == _PACKAGED_PARAMETERS_PATH:
+        from lu_machinery.config_layer.loader import ConfigLayerError, config_cache_key, load_config
+
+        try:
+            cache_key = config_cache_key("review_parameters.yaml", base_path=PARAMETERS_PATH)
+            with _PARAMETERS_CACHE_LOCK:
+                if cache_key == _PARAMETERS_CACHE_KEY and _PARAMETERS_CACHE_VALUE is not None:
+                    return dict(_PARAMETERS_CACHE_VALUE)
+            document = load_config("review_parameters.yaml", base_path=PARAMETERS_PATH).data
+        except ConfigLayerError as exc:
+            raise FindingsDbError(str(exc)) from exc
+        values = _extract_parameters(document)
+        with _PARAMETERS_CACHE_LOCK:
+            _PARAMETERS_CACHE_KEY = cache_key
+            _PARAMETERS_CACHE_VALUE = values
+        return dict(values)
+    document = yaml.safe_load(Path(path or PARAMETERS_PATH).read_text(encoding="utf-8"))
+    return _extract_parameters(document)

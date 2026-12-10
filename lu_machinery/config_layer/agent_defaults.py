@@ -10,15 +10,13 @@ from __future__ import annotations
 import os
 import threading
 from collections.abc import Callable, Mapping
-from pathlib import Path
 from typing import Any
 
 from lu_machinery.config_layer.loader import (
     PACKAGED_SOURCE,
     ConfigResolution,
+    config_cache_key,
     load_config,
-    packaged_config_path,
-    resolve_override_dir,
 )
 
 AGENT_DEFAULTS_CONFIG = "agent_defaults.yaml"
@@ -43,29 +41,12 @@ class LiveDefault[T]:
         return self._getter()
 
 
-def _stat_sig(path: Path) -> tuple[bool, int, int, int, int, int]:
-    try:
-        st = path.lstat()
-    except OSError:
-        return (False, 0, 0, 0, 0, 0)
-    return (True, st.st_ino, st.st_mode, st.st_uid, st.st_size, st.st_mtime_ns)
-
-
 def load_agent_defaults_resolution(*, env: Mapping[str, str] | None = None) -> ConfigResolution:
     """Return the validated :class:`ConfigResolution` for ``agent_defaults.yaml``."""
     global _CACHE_KEY, _CACHE_VALUE
     if env is not None:
         return load_config(AGENT_DEFAULTS_CONFIG, env=env)
-    packaged = packaged_config_path(AGENT_DEFAULTS_CONFIG)
-    resolved_dir, allow_user = resolve_override_dir()
-    key = (
-        str(packaged),
-        _stat_sig(packaged),
-        str(resolved_dir) if resolved_dir is not None else None,
-        allow_user,
-        _stat_sig(resolved_dir) if resolved_dir is not None else None,
-        _stat_sig(resolved_dir / AGENT_DEFAULTS_CONFIG) if resolved_dir is not None else None,
-    )
+    key = config_cache_key(AGENT_DEFAULTS_CONFIG)
     with _CACHE_LOCK:
         if key == _CACHE_KEY and _CACHE_VALUE is not None:
             return _CACHE_VALUE
