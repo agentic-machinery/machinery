@@ -20,6 +20,21 @@ shell call:
   record and exits 2, so the agent sees the new paths, the command, the
   record id and the exact cleanup command.
 
+Each record names its writer and the kind of checkout:
+
+- `task_id` and `agent` come from the dispatcher's binding
+  (`LEARN_UKRAINIAN_DISPATCH_TASK_ID`, `LEARN_UKRAINIAN_DISPATCH_AGENT`), and
+  `x_agent` is `<agent>/<task id>`. Outside a dispatch they are `null`, and
+  `x_agent` falls back to `LU_X_AGENT_TRAILER`. The report prints a `writer:`
+  line when the task is known.
+- `configured_primary` is `true` for the configured primary checkout or the
+  product's primary checkout. It is `false` for any other checkout on a
+  protected branch, such as a scratch clone a worker made, and `null` when the
+  configuration cannot be read. A `false` record is reported as
+  `MAIN-BRANCH CHECKOUT DIRTIED … not a configured primary checkout` instead of
+  `PRIMARY CHECKOUT DIRTIED`. Triage only the second heading as dirt in a
+  protected primary.
+
 What it does not do:
 
 - It blocks nothing. The call has already run, and a failing snapshot never
