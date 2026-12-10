@@ -4243,6 +4243,13 @@ def test_release_review_ignores_unrecordable_completed_tasks_and_reuses_recordab
             model="grok-4.7-high",
             result_sha256=None,
         ), None),
+        # Defect class (#2404): a language-lane review on the release head is reused as the release's infra review.
+        ("language-lane-running", {
+            **{key: value for key, value in _base_record(stale_tid, status="running", result_sha256=None).items()
+               if key not in {"pr", "require_review_verdict", "review_mode", "review_profile", "review_risk",
+                              "review_author_model"}},
+            "language_lane": "ukrainian",
+        }, None),
     ]
     if risk == "critical":
         unrecordable_cases.append((

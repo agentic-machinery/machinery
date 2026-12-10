@@ -80,6 +80,7 @@ def test_cursor_v2_record_never_attests_a_model_the_runtime_did_not_report(sandb
     sandbox.env["PATH"] = str(binary_dir) + os.pathsep + os.defpath
     sandbox.env["CURSOR_API_KEY"] = "stub-process-key"
     # A read-only --branch dispatch is a review (C-2902 F10): it needs a reviewed commit outside its family.
+    # Only a typed PR review dispatch records a verdict (#2404), so the read-only run carries its review mode.
     source = sandbox.review_target("grok-4.7-high")[-1] if mode == "read-only" else "HEAD"
     run_git(sandbox.repo, "branch", "review-source", source)
     run_git(sandbox.repo, "push", "origin", "review-source")
@@ -95,6 +96,7 @@ def test_cursor_v2_record_never_attests_a_model_the_runtime_did_not_report(sandb
         mode,
         "--branch",
         "review-source",
+        *(("--review-mode", "cross_family") if mode == "read-only" else ()),
     )
     record = sandbox.settle(dispatched.stdout.splitlines(), expected=0 if mode == "read-only" else 1)
     known = len(models) == 1
