@@ -257,18 +257,26 @@ def test_placed_runs_need_no_local_claim_or_peer_report_and_reserved_names_stay_
     settings = tmp_path / "placement.json"
     _placement_settings(settings, ("host-worker", "local", "unattributed"))
     monkeypatch.setenv(placement.SETTINGS_ENV, str(settings))
-    monkeypatch.setenv("MONITOR_OCCUPANCY_HOST_IDS", "fixture-b=host-worker")  # remote only: no local claim
+    # Remote only, with a reserved ID mapped too: no local claim, and the map never makes a reserved name a host.
+    monkeypatch.setenv("MONITOR_OCCUPANCY_HOST_IDS", "fixture-b=host-worker,fixture-c=unattributed")
     monkeypatch.delenv("LU_MONITOR_HOST_ID", raising=False)
     monkeypatch.setattr(workers_collect, "_self_host_ids", set)
+    stores = {"tasks_dir": tasks, "session_db": ctx.roots.session_streams_db_path, "markers_root": tmp_path / "m",
+              "report_store": ctx.stores.report_store}
 
-    payload = workers_payload(tasks_dir=tasks, session_db=ctx.roots.session_streams_db_path,
-                              markers_root=tmp_path / "m", report_store=ctx.stores.report_store)
+    payload = workers_payload(**stores)
     peer = _host_by_id(payload, "host-worker")
     assert ([row["id"] for row in peer["workers"]], peer["workers_status"]) == (["on-peer"], "reported")
     assert payload["counts"]["live"] >= 1
     assert {"local", "unattributed"}.isdisjoint(host["host_id"] for host in payload["hosts"])
     assert sorted(row["id"] for row in payload["unmapped_workers"]) == ["on-local", "on-unattributed"]
     assert "placement_server_not_opaque" in payload["attention"]
+
+    # A live report of its own (here without a worker block) keeps its age and coverage; placed rows are added.
+    upsert_report({"host_id": "host-worker", "collected_at": started.replace("+00:00", "Z")},
+                  store=ctx.stores.report_store)
+    peer = _host_by_id(workers_payload(**stores), "host-worker")
+    assert ([row["id"] for row in peer["workers"]], peer["workers_status"]) == (["on-peer"], "unreported")
 
 
 def _seed_local_driver_lease(db_path: Path) -> None:

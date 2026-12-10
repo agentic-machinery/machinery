@@ -375,6 +375,8 @@ def test_uncountable_first_reserve_drop_never_reads_as_a_complete_log(
                                                                                total=100 * 1024 * MIB))
     later = emit_mod.settlement_event(_record("task-b", "b" * 32), repos=REPOS)
     assert emit_mod.append_event(batch_state, later, limits=_limits()) == "written"
+    began = (query._now() - timedelta(minutes=30)).timestamp()  # counting began inside the one-hour window
+    os.utime(emit_mod.events_root(batch_state) / "public" / emit_mod.COUNTERS_FILE, (began, began))
     assert (denominators()["log_loss"]["public"]["dropped"], denominators()["log_complete"]) == ({}, False)
 
 

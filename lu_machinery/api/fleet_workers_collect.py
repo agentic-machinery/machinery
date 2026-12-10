@@ -854,7 +854,8 @@ def _build_workers_payload(
                 driver.represented_by_dispatch = True
                 driver_attributed.append(driver)
     all_unattributed.extend(worker for worker in driver_unattributed if worker.host_id is None)
-    unmapped = [worker for worker in (*driver_attributed, *placed) if worker.host_id not in known_hosts]
+    unmapped = [worker for worker in driver_attributed if worker.host_id not in known_hosts]
+    unmapped += [worker for worker in placed if worker.host_id not in placement_hosts]
     host_skipped: dict[str, int] = {}
     filtered_driver_readable: dict[str, bool] = {}
     unknown_driver = {"state": "unknown", "count": 0, "reason": "session stream store unreadable"}
@@ -907,13 +908,13 @@ def _build_workers_payload(
                         host_id=opaque, mapping=mapping, selected=single_host, db_path=session_db, now=clock,
                     ).readable
         elif opaque in placement_hosts:
-            # A placement server keeps any live report of its own; without one, this host's dispatch store (which
-            # supervises its placed runs) is its source.
+            # A placement server keeps any live report of its own (its age and coverage); with none at all, this
+            # host's dispatch store (which supervises its placed runs) is its source.
             age_s, workers_status, reported = _reported_workers(
                 opaque, now_mono=stamp, tally=tally, report_store=report_store,
             )
             host_workers.extend(reported)
-            if workers_status != "reported":
+            if age_s is None:
                 workers_status = "unreported" if task_scan_failed else "reported"
                 age_s = None if task_scan_failed else 0.0
                 reason = "dispatch store unreadable" if task_scan_failed else None
