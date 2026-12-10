@@ -1450,9 +1450,9 @@ def _evaluate_candidate(
     if bound is not candidate and _agy_account_usable(bound):
         # A Gemini seat on AGY runs on account b when b has more room and every gate passes it on b's own reading;
         # otherwise it is judged on account a as before.
-        result = _evaluate_candidate(bound, inputs, author_family=author_family, review_mode=review_mode)
-        if result.status != "excluded":
-            return result
+        on_b = _evaluate_candidate(bound, inputs, author_family=author_family, review_mode=review_mode)
+        if on_b.status != "excluded":
+            return on_b
     normalized_snapshot = normalize_routing_snapshot(inputs.routing_snapshot)
     if codex_account_key(candidate) == "codex:b" or agy_account_key(candidate):
         record = _route_record(candidate, inputs.routing_snapshot, prefer_route=True)
