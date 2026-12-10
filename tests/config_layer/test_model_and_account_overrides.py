@@ -6,10 +6,12 @@ Each test names the defect class it catches (docs/best-practices/test-quality.md
 from __future__ import annotations
 
 import json
+import os
 from pathlib import Path
 
 import pytest
 
+from lu_machinery import host_context
 from lu_machinery.agent_runtime import (
     agy_accounts,
     attempt_boundary,
@@ -244,6 +246,18 @@ def test_agent_defaults_override_updates_claude_codex_agy_default_accounts_and_r
             "ukrainian_seats.anthropic_model",
         ),
         (
+            "ukrainian_seats:\n  anthropic_model: claude-haiku-5-5\n",
+            "ukrainian_seats.anthropic_model",
+        ),
+        (
+            "ukrainian_seats:\n  anthropic_model: claude-fable-5-1\n",
+            "ukrainian_seats.anthropic_model",
+        ),
+        (
+            "ukrainian_seats:\n  anthropic_model: gpt-6.2-sol\n",
+            "ukrainian_seats.anthropic_model",
+        ),
+        (
             "merge_mode: replace\nschema_version: 1\naccounts:\n  claude:\n    default: a\n    subscription_labels: [a]\n    api_key_labels: [kk]\n  codex:\n    default: sub\n    bound_accounts: [b-sub]\n    subscription_accounts: [sub, b-sub]\n    aliases: {}\n  agy:\n    default: a\n    bound_accounts: [b]\nagents:\n  claude:\n    default_model: claude-sonnet-5-5\nopencode:\n  default_endpoint: deepseek\n  models:\n    deepseek: deepseek/deepseek-flash\n  openrouter_providers: [fireworks/us]\n  openrouter_variant: high\n  savant_default_effort: high\nukrainian_seats:\n  anthropic_model: claude-opus-5-5\nai_llm:\n  claude_model_ladder: [claude-opus-5-5]\n  agy_gemini_model: gemini-4-hydrogen-medium\nagent_aliases: {}\n",
             "agents",
         ),
@@ -276,6 +290,16 @@ def test_codex_dispatch_default_refuses_non_subscription_label_defense_in_depth(
     )
     with pytest.raises(codex_accounts.CodexAccountRefused, match="codex_account_default_not_subscription"):
         codex_accounts.resolve_dispatch_codex_account(None)
+
+
+def test_load_config_dir_tolerates_default_devnull_mask_but_refuses_explicit_devnull(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Defect class: sandbox /dev/null bind-mask on default host.v1.json breaks clean-env catalog loads, or explicit LU_HOST_CONTEXT=/dev/null silently falls back."""
+    monkeypatch.setattr(host_context, "DEFAULT_PATH", Path(os.devnull))
+    assert host_context.load_config_dir(env={}) == (None, False)
+    with pytest.raises(host_context.HostContextError):
+        host_context.load_config_dir(env={host_context.CONTEXT_ENV: os.devnull})
 
 
 def test_agent_defaults_override_updates_adapter_and_provider_model_defaults_live(

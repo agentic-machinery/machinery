@@ -251,13 +251,13 @@ def load_host_id() -> str | None:
 
 
 def _is_masked_devnull(source: Path) -> bool:
-    """True when ``source`` is a root-owned ``/dev/null`` bind-mask inside a sandbox."""
+    """True when ``source`` is a ``/dev/null`` bind-mask inside a sandbox (including user namespaces)."""
     try:
         st = source.lstat()
-        null_st = os.stat("/dev/null")
+        null_st = os.stat(os.devnull)
     except OSError:
         return False
-    return stat.S_ISCHR(st.st_mode) and st.st_uid == 0 and st.st_rdev == null_st.st_rdev
+    return stat.S_ISCHR(st.st_mode) and st.st_uid == null_st.st_uid and st.st_rdev == null_st.st_rdev
 
 
 def load_config_dir(*, env: Mapping[str, str] | None = None) -> tuple[Path | None, bool]:

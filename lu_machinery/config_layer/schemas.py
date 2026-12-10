@@ -778,12 +778,14 @@ def _validate_agent_defaults(data: Any, file_path: Path) -> None:
                 _fail(file_path, f"{prefix}.allowed_models", "must be a non-empty list of model IDs")
             for idx, m in enumerate(allowed):
                 mid = _require_str(m, file_path, f"{prefix}.allowed_models[{idx}]")
-                if active_catalog_models is not None and mid not in active_catalog_models:
-                    _fail(
-                        file_path,
-                        f"{prefix}.allowed_models[{idx}]",
-                        f"model {mid!r} is not an active non-retired model in model_catalog.yaml",
-                    )
+                if active_catalog_models is not None:
+                    cat_row = active_catalog_models.get(mid)
+                    if cat_row is None or (agent_name == "grok" and cat_row.get("family") != "xai"):
+                        _fail(
+                            file_path,
+                            f"{prefix}.allowed_models[{idx}]",
+                            f"model {mid!r} is not an active eligible {agent_name} model in model_catalog.yaml",
+                        )
         if "wire_models" in row:
             wires = _require_dict(row["wire_models"], file_path, f"{prefix}.wire_models")
             if not wires:
@@ -832,12 +834,20 @@ def _validate_agent_defaults(data: Any, file_path: Path) -> None:
         allowed=frozenset({"anthropic_model"}),
     )
     uk_anth = _require_str(uk_seats["anthropic_model"], file_path, "ukrainian_seats.anthropic_model")
-    if active_catalog_models is not None and uk_anth not in active_catalog_models:
-        _fail(
-            file_path,
-            "ukrainian_seats.anthropic_model",
-            f"model {uk_anth!r} is not an active non-retired model in model_catalog.yaml",
-        )
+    if active_catalog_models is not None:
+        uk_row = active_catalog_models.get(uk_anth)
+        uk_roles = uk_row.get("roles") if isinstance(uk_row, dict) else None
+        if (
+            uk_row is None
+            or uk_row.get("family") != "anthropic"
+            or not isinstance(uk_roles, list)
+            or "ukrainian_review" not in uk_roles
+        ):
+            _fail(
+                file_path,
+                "ukrainian_seats.anthropic_model",
+                f"model {uk_anth!r} must be an active anthropic model with role 'ukrainian_review' in model_catalog.yaml",
+            )
 
     ai_llm = _require_dict(root["ai_llm"], file_path, "ai_llm")
     _check_keys(
@@ -866,8 +876,8 @@ def _validate_agent_defaults(data: Any, file_path: Path) -> None:
         _require_str(target, file_path, f"agent_aliases.{alias}")
 
 
-def _active_packaged_catalog_models() -> frozenset[str] | None:
-    """Return active non-retired model IDs from packaged ``model_catalog.yaml``."""
+def _active_packaged_catalog_models() -> dict[str, dict[str, Any]] | None:
+    """Return active non-retired model rows from packaged ``model_catalog.yaml``."""
     import yaml
 
     from lu_machinery.config_layer.loader import packaged_config_path
@@ -878,11 +888,11 @@ def _active_packaged_catalog_models() -> frozenset[str] | None:
     raw = yaml.safe_load(cat_path.read_text(encoding="utf-8"))
     if not isinstance(raw, dict) or not isinstance(raw.get("models"), dict):
         return None
-    return frozenset(
-        str(model_id)
+    return {
+        str(model_id): entry
         for model_id, entry in raw["models"].items()
         if isinstance(entry, dict) and entry.get("lifecycle") == "active"
-    )
+    }
 
 
 _BUILTIN_SCHEMAS: dict[str, ValidatorFn] = {
