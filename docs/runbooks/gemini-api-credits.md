@@ -24,6 +24,8 @@ requests made with a paid API key. Gemini 4 Neon can draw on it through OpenCode
   name. `xhigh` is refused, because the Google SDK in OpenCode has no such level.
 - Author work only. A review, advisory or driving dispatch is refused (`gemini_api_role_refused`).
   The route is not a review-of-record seat until the CTO says so.
+- The binding and key files exist only on the main host. Pass `--server main` for a read-only run:
+  OpenCode read-only runs can be placed on a peer, and there the endpoint refuses because it has no binding.
 - The run's OpenCode config enables only the `google` provider and pins every agent (the title,
   summary and compaction calls included) to Neon. A checkout that carries OpenCode config is refused.
 
