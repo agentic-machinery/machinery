@@ -699,8 +699,9 @@ def test_placed_write_launch_runs_under_the_full_host_binding(tmp_path, monkeypa
 def test_placed_branch_dispatch_serves_the_prs_earlier_authors(world, tmp_path, monkeypatch):
     """Defect class: a placed worker continuing an existing PR (``--branch``) gets no provenance for the PR's earlier
     commits, because the dispatcher records its start head as both base and start, so review on the peer fails
-    with AUTHOR_UNRESOLVED; or it gets the provenance of tasks whose commits are already on the base branch,
-    because main's local tracking ref lags the remote; and no task the PR's commits do not name is served."""
+    with AUTHOR_UNRESOLVED; or it gets the provenance of tasks whose commits are already on the default branch,
+    because main's local tracking ref lags the remote or the dispatch named an older base; and no task the PR's
+    commits do not name is served."""
     remote = tmp_path / "remote.git"
     run_git(tmp_path, "clone", "-q", "--bare", str(world.repo), str(remote))
     run_git(world.repo, "remote", "set-url", "origin", str(remote))
@@ -715,7 +716,8 @@ def test_placed_branch_dispatch_serves_the_prs_earlier_authors(world, tmp_path, 
     run_git(world.repo, "checkout", "-q", "-b", "pr-head")
     run_git(world.repo, "-c", "user.name=Earlier", "-c", "user.email=earlier@example.invalid", "commit", "-q",
             "--allow-empty", "-m", "Earlier PR commit\n\nX-Agent: codex/cto-7923-earlier")
-    run_git(remote, "fetch", "-q", str(world.repo), "+newer-main:refs/heads/main", "pr-head:refs/heads/pr-head")
+    run_git(remote, "fetch", "-q", str(world.repo), "+newer-main:refs/heads/main", "pr-head:refs/heads/pr-head",
+            "main:refs/heads/old-base")  # an older branch a dispatch could name as its base
     run_git(world.repo, "checkout", "-q", "main")
     stale = run_git(world.repo, "rev-parse", "refs/remotes/origin/main")
     world.enable(("codex:workspace-write",))
@@ -732,6 +734,9 @@ def test_placed_branch_dispatch_serves_the_prs_earlier_authors(world, tmp_path, 
     prior = peer_relay._prior_authors(record)
     assert list(prior) == ["cto-7923-earlier"]
     assert prior["cto-7923-earlier"]["model"] == "gpt-6.2-sol"
+    # The range is bounded by the remote's default branch, as the review gate bounds it, whatever base the
+    # dispatch chose: an older base never widens what main serves.
+    assert list(peer_relay._prior_authors({**record, "worktree_base_ref": "origin/old-base"})) == ["cto-7923-earlier"]
 
 
 @pytest.mark.parametrize("case", ["ready", "plain_git", "no_relay"])

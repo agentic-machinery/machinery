@@ -207,7 +207,7 @@ def test_peer_review_tooling_attributes_the_placed_workers_commits(plane, tasks,
                    check=True)
     start = subprocess.run([*run, "rev-parse", "HEAD"], check=True, capture_output=True, text=True).stdout.strip()
     remote = tmp_path / "remote.git"  # the public remote: its main is the PR's base
-    subprocess.run(["git", "init", "-q", "--bare", str(remote)], check=True)
+    subprocess.run(["git", "init", "-q", "--bare", "--initial-branch=main", str(remote)], check=True)
     subprocess.run(["git", "-C", str(remote), "fetch", "-q", str(tree), f"{base}:refs/heads/main"], check=True)
     tasks("cto-7923-prior", status="done", server=None, agent="codex", model="gpt-6.2-sol", repository=repository)
     tasks("cto-7923-unrelated", status="done", server=None, agent="codex", model="gpt-6.2-sol", repository=repository)
