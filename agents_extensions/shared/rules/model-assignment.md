@@ -4,14 +4,15 @@
 
 **Review admission:** `claude-fable-5` is retired.
 Fable (5.1, 5.2): explicit pin only, per task, CTO-decided and recorded (FABLE-NEED-ONLY-1109); never default, routine, review, advisory or approval (catalog rows).
-Grok 4.7 codes and reviews through xAI's own Grok CLI (operator decision 2026-12-05, #2133).
+The native route for Grok 4.7 uses xAI's own Grok CLI (operator decision 2026-12-05, #2133).
 Run `dispatch --agent grok --model grok-4.7 --effort high`. The CLI reports the executed model as
 `grok-4.7-build`. The receipt attests the model and binds the requested effort
 with the CLI binary's SHA-256 and banner. `review_scheduler.endpoints.grok.formal_review_eligible` is the
-one formal Grok review switch; the resolver, dispatcher and verdict recorder enforce it. It is on
-(operator designated approval of the requested-effort attestation, C-10094, #2315), with a sampled
-second-review audit of Grok's first 20 formal approvals (`closeout_cli approval-audit`). Cursor pins no
-formal reviewer.
+formal Grok review switch. The resolver, dispatcher and verdict recorder enforce it. Formal review
+was enabled from 2026-12-08 to 2026-12-10, with a temporary setup pause on 2026-12-09
+(C-10094, #2315, #2359, #2384). The sampled second-review audit covers the first 20 approvals
+(`closeout_cli approval-audit`). The 2026-12-10 routing hold turns off the Grok switch (#2457).
+Cursor pins no formal reviewer.
 `grok-4.6` and `grok-4.5` stay retired, with no transport, so dispatch and review admission refuse
 them by name and recorded verdicts still resolve.
 Grok is excluded from xAI-authored reviews on every CLI and holds no driver, Ukrainian or advisory seat.
@@ -19,15 +20,15 @@ The LANGUAGE-LANES RULE amendment (2026-11-16) allows Ukrainian council and disc
 Use `cursor-agent` only on the designated primary host. `cursor:auto` is never a formal-review identity.
 GROK-CANCEL-1110 (2026-11-10) is superseded for `grok-4.7` only.
 **Review rotation (REVIEW-ROTATION-GROK-1127, extended by the operator on 2026-11-28).**
-Sol 6.2, Opus 5.5, native AGY Gemini 4 Neon High and attested native `grok-4.7` share
-one code and infra review group at every risk, including critical and security sign-off.
-Grok participates while its formal-review switch is on. Sol 6.2 never reviews Google-authored code or infra
+Sol 6.2, Opus 5.5 and native AGY Gemini 4 Neon High are the rotation's code and infra review peers
+at every risk, including critical and security sign-off. The resolver applies the catalog's
+eligibility settings before ranking the rotation. Sol 6.2 never reviews Google-authored code or infra
 (C-10093); Ukrainian and KubeDojo lesson content keep Sol.
 At every risk the resolver applies its hard filters and cross-family exclusions, then compares fit
 (primary before last resort, then profile suitability, then quality tier). The group's seats tie on
 fit, so among them the eligible seat with the fewest recent reviews of record wins, and catalog order
 breaks remaining ties; no seat is ranked first. Sonnet 5.5 is a medium-risk and low-risk fallback
-with lower fit, used only when none of the four is eligible. Critical review requires the
+with lower fit, used only when no rotation peer is eligible. Critical review requires the
 catalog's `critical_review` role.
 Designated approval is the council of Opus 5.5, Sol 6.2 and Neon High (`operator-expectations.md` item 12). Kimi models are retired (OO-58, #11327).
 Operator decision MUSE-RETIRE-1112 (2026-11-12, C-5321) retires `muse-wonder-full-1.0`: lifecycle retired, no transport, and no review-ladder row, so the resolver never selects it. The 2026-11-01 admission of Muse Wonder Full as the low-risk and medium-risk formal reviewer, and operator order MUSE-REVIEW-1110 (2026-11-10) which admitted a healthy Muse lane at low and medium risk, are superseded. `muse-spark-1.3` stays on hold and is not a reviewer. Muse has no high, critical, security-final, Ukrainian, design or driver authority (AC-02).
@@ -41,7 +42,7 @@ consultation and refuses code review. Security-sensitive paths raise the risk fl
 **Language routing:** route Ukrainian language, culture and heritage authoring through Claude, GPT
 or Gemini with the Sources MCP. Review and judging seats are GPT, Gemini or native Claude Opus 5.5 (CLAUDE-UK-REVIEW-1129). Every seat uses the Sources MCP and `verify-ukrainian`. Review of historical
 Grok-authored work stays cross-family and non-xAI.
-`review_scheduler.risk_reviewer_models` limits high risk to the four rotation peers. The
+`review_scheduler.risk_reviewer_models` limits high risk to eligible rotation peers. The
 `critical_review` role governs critical eligibility. Both gates apply at their respective risk
 tiers to automatic ladders, explicit pins, custom ladders and reviewer admission.
 The legacy force-agent and budget substitution switches are retired. DeepSeek V4.1 Flash coding
@@ -55,7 +56,7 @@ Design input stays with `gpt-6.2-sol` and `claude-opus-5-5` (#9583); designated 
 
 **Resolver preference:** the review rotation at the top of this file is the order. After hard gates,
 `review_scheduler.profile_risk_role_order` decides fit; health and quota exclusions apply before the
-rotation count. At `medium` and `low`, Sonnet 5.5 has lower fit than the four-seat group and is chosen
+rotation count. At `medium` and `low`, Sonnet 5.5 has lower fit than the rotation peers and is chosen
 only when none of those seats is eligible. The resolver's returned
 `suitability_rank` and selection trace are the authority: inspect them rather than
 inferring eligibility or priority from rung position or from this text.
@@ -435,7 +436,7 @@ code and infra profiles, regardless of case.
     #9616, #2391).
   * **Other advisors**: Gemini 4 Neon and SubQ Savant provide hard-problem advice under their
     [Neon](#gemini-4-neon-advisory-routing) and [Savant](#subq-savant-test-routing) routing
-    rules, and supplemental review only under the complete `MEASURE:` brief line defined in `review-loop` step 3. Grok 4.7 handles coding and formal review (C-10094). Kimi is retired (OO-58).
+    rules, and supplemental review only under the complete `MEASURE:` brief line defined in `review-loop` step 3. Kimi is retired (OO-58).
   * Legacy Terra review qualification does not authorize GPT-6.1 Terra review
     or advisory work; its current admission is routine coding only.
   * The **fresh-build lesson writer** defaults to **gemini-4-neon-high via AGY**
@@ -705,7 +706,7 @@ the system until it returns) is broken by ROLE SPLIT, not by a better single dri
   | codex | true |
   | cursor | false |
   | gemini | false |
-  | grok | true |
+  | grok | false |
   <!-- fleet-roster-projection:end formal_review_eligible -->
 
 * **Advisor = `gpt-6.2-sol` @ `high` (on-demand, NOT a standing worker).** The
@@ -884,7 +885,7 @@ lane's current strengths/caveats live in the catalog, the per-task table, and th
 Drive high-judgment work (design, architecture, in-the-loop review, brief authoring) YOURSELF in-context — the frontier Claude lane does not brain-rot in-session (canary-verified on Opus 4.8; a NEWLY rotated model must mint its own canary at cold-start per workflow.md — rot evidence is per-model, names rotate). But for any SUBSTANTIVE design / decision, **actively DISCUSS + cross-verify with the fleet BEFORE committing** — not solo dispatch-and-merge. Default to ≥1 other agent per substantive task; solo only for trivial work. Convene by lane:
 
 * **Module-content panel** (writers — LANGUAGE-LANES RULE binds): **agy** (Hydrogen Medium; Neon High for fresh-build lessons under UK-WRITER-NEON-1121) · **GPT-6.2 Sol @ high** · **Claude Opus 5.5**. Content review uses the review-loop Ukrainian seats. Grok holds no language seat (C-5307). ~~cursor seat~~ removed (excluded from language seats, user 2026-07-17). Prefer a bake-off + cross-family verification. Folk content review uses the review-loop ukrainian seats, under the `docs/folk-epic/folk-review-rubric.md` rubric — **NO DeepSeek for folk culture** (lacks intrinsic Ukrainian-culture knowledge).
-* **Infra panel** (code, gates, pipeline, tooling, schemas, Atlas/lexicon; CF follows the Code review row): **GPT-6.2 Sol @ high** · **claude-opus-5-5** · **Gemini 4 Neon High** (NEON-SOLTIER-1120). Grok 4.7 codes and reviews through xAI's Grok CLI (C-10094).
+* **Infra panel** (code, gates, pipeline, tooling, schemas, Atlas/lexicon; CF follows the Code review row): **GPT-6.2 Sol @ high** · **claude-opus-5-5** · **Gemini 4 Neon High** (NEON-SOLTIER-1120).
 
 Invocation (`python -m lu_machinery.ai_agent_bridge`): `ask-codex` · `ask-agy --to-model gemini-4-neon-high` (consultation) · `ask-deepseek` (consult-only for non-language work, LOCAL-ONLY; alias `ask-hermes`; first-party Flash @ high via opencode ACP, #6805) · `discuss <channel> "<topic>" --with <a,b,c>` for a bounded multi-round. DeepSeek V4.1 Flash coding through opencode is allowed; review-of-record and Ukrainian work need measured evidence first; Pro is retired; Flash remains active in the catalog, with `ask-deepseek` restricted to consultation; coding uses opencode, and review-of-record needs measured evidence first. Non-review bridge `ask-*` replies arrive as INBOX MESSAGES (`ab read <id>`); formal review asks use native dispatch/wait and print reply text (drive-epic §6).
 
@@ -939,7 +940,7 @@ sign-off on this section approves them):**
    debugging, long-context), the anchor joins as the outside-pool overlay seat per above.
 
 **Standing constraints:** GLM, Pool, Composer and Qwen are retired, not
-subscribed (operator 2026-10-23). Gemma is live for hramatka through OpenCode (operator 2026-11-07, REMOVE-UNNEEDED-1107). Kimi is retired (OO-58). Grok 4.7 codes and reviews through xAI's Grok CLI (C-10094). Designated approval is the Opus 5.5, Sol 6.2 and Neon High council. Critical and security sign-off follow the code/infra review rotation above.
+subscribed (operator 2026-10-23). Gemma is live for hramatka through OpenCode (operator 2026-11-07, REMOVE-UNNEEDED-1107). Kimi is retired (OO-58). Designated approval is the Opus 5.5, Sol 6.2 and Neon High council. Critical and security sign-off follow the code/infra review rotation above.
 
 *Operational notes (not #5933 rulings; separate authority cited):* Gemma is not an advisor
 seat (§panels above) · Kimi is retired and is on no panel · on any ask

@@ -68,10 +68,7 @@ def neon_code_review_on(monkeypatch: pytest.MonkeyPatch) -> None:
 
 @pytest.fixture
 def grok_review_on(monkeypatch: pytest.MonkeyPatch) -> None:
-    """The resolver with the Grok review switch on, as the catalog ships it since C-10094 (#2315).
-
-    Pinned, so these tests keep their meaning if the operator switches Grok review off again.
-    """
+    """Pin the resolver to the Grok review eligibility approved in C-10094 (#2315)."""
     _set_grok_review(monkeypatch, on=True)
 
 
