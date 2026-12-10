@@ -9,6 +9,31 @@ this file.
 
 ## [Unreleased]
 
+<a id="v0.1.110"></a>
+## [0.1.110] - 2026-12-10
+
+### Added
+
+- Fold stray Unreleased changelog lines instead of refusing the cut ([#2443](https://github.com/agentic-machinery/machinery/pull/2443))
+- Add runtime config override layer and write-boundary protection ([#2454](https://github.com/agentic-machinery/machinery/pull/2454))
+- Let account b serve formal reviews and bound attempts ([#2453](https://github.com/agentic-machinery/machinery/pull/2453))
+- Route models, review ladders, and account defaults through runtime config layer ([#2459](https://github.com/agentic-machinery/machinery/pull/2459))
+
+### Changed
+
+- Allow one CTO extension of a PR review budget ([#2433](https://github.com/agentic-machinery/machinery/pull/2433))
+- Skip the Unreleased changelog check on main pushes ([#2447](https://github.com/agentic-machinery/machinery/pull/2447))
+
+### Fixed
+
+- Default placement settings to the state root ([#2438](https://github.com/agentic-machinery/machinery/pull/2438))
+- Project checked host binding and selector into account-b writes ([#2441](https://github.com/agentic-machinery/machinery/pull/2441))
+- Accept inline cards for Low-tier PRs ([#2444](https://github.com/agentic-machinery/machinery/pull/2444))
+- Serve the saved routing budget at once after a restart ([#2442](https://github.com/agentic-machinery/machinery/pull/2442))
+- A conserved grok pool holds every Grok and Cursor dispatch ([#2445](https://github.com/agentic-machinery/machinery/pull/2445))
+- Disable the Grok formal review route ([#2458](https://github.com/agentic-machinery/machinery/pull/2458))
+- Configure canary subscription accounts ([#2461](https://github.com/agentic-machinery/machinery/pull/2461))
+
 <a id="v0.1.109"></a>
 ## [0.1.109] - 2026-12-10
 
@@ -2659,7 +2684,8 @@ First release: the machinery extracted from learn-ukrainian as the installable `
 - Rollover confirms replacement bindings without a self-answered quiz. ([#65](https://github.com/learn-ukrainian/machinery/pull/65))
 - Deploy derives release identity from packaged bytes. ([#145](https://github.com/learn-ukrainian/machinery/pull/145))
 
-[Unreleased]: https://github.com/agentic-machinery/machinery/compare/v0.1.109...HEAD
+[Unreleased]: https://github.com/agentic-machinery/machinery/compare/v0.1.110...HEAD
+[0.1.110]: https://github.com/agentic-machinery/machinery/compare/v0.1.109...v0.1.110
 [0.1.109]: https://github.com/agentic-machinery/machinery/compare/v0.1.108...v0.1.109
 [0.1.108]: https://github.com/agentic-machinery/machinery/compare/v0.1.107...v0.1.108
 [0.1.107]: https://github.com/agentic-machinery/machinery/compare/v0.1.106...v0.1.107
