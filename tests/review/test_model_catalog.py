@@ -1218,6 +1218,10 @@ def assert_frozen_surfaces(actual, *, surfaces):
             expected["reviewed_on"] = CURRENT_CATALOG_REVIEW_DATE
             # Pin the prose corrected in the catalog review without recapturing routing data.
             reviewed_prose = {
+                ("policy", "notes", 2):
+                    "f0ef4a616696eac8a4be3bee933d274a451495be8c0a22cb7a11f466ed87dacb",
+                ("models", "grok-4.7", "notes"):
+                    "bd89a7f70ba508dda3f8be852b0f59da0b3ec301ebfacb4fb64dd52f8eaadbf3",
                 ("models", "muse-wonder-full-1.0", "notes"):
                     "3304e52346e8fcc32a733bb072ead7e4e2a82a8ffbba58465dd01617e632b4c0",
                 ("models", "claude-fable-5-1", "notes"):
@@ -1264,6 +1268,14 @@ def assert_frozen_surfaces(actual, *, surfaces):
             # #2356 (operator 2026-12-09): Neon reviews only Ukrainian until the Gemini pool reset
             # (2026-12-12T21:51Z); the restore removes this overlay with the catalog line.
             expected["review_candidates"]["gemini-4-neon-high"]["review_profiles"] = ["ukrainian"]
+            # #2457: the 2026-12-10 routing hold turns off the native Grok review seat.
+            expected["review_scheduler"]["endpoints"]["grok"].update(
+                formal_review_eligible=False,
+                formal_review_exclusion_reason="native Grok formal review is off under the 2026-12-10 routing hold (#2457)",
+            )
+            expected["review_scheduler"]["endpoints"]["cursor"]["formal_review_exclusion_reason"] = (
+                "Cursor pins no formal reviewer (#2133)"
+            )
             # Savant's routes (read-only trials, public write drafts #898) leave the formal reviewer receipts intact.
             savant = value["models"].pop("subq-savant-1.4")
             assert hashlib.sha256(encode(savant)).hexdigest() == "0c013acfe25090931cd2207a48c531e8e82da1c9fde0d731a51d23101c939679"

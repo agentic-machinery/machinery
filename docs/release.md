@@ -514,7 +514,7 @@ does these steps in order:
      every new launch that does not name the hold's nonce with exit 3 and
      `release_hold_active`. Running workers are not touched, so they free
      memory reserves for the canary. `--force-admission` still overrides the
-     hold, attributed like any other override. The canary's four route units
+     hold, attributed like any other override. The canary's route units
      carry the nonce, so the hold never refuses them. They still pass the
      ordinary admission checks.
 
@@ -734,8 +734,8 @@ the adopt PR's review of record.
 For every enabled ACP route, including the text server, complete
 initialization, session creation, a known-answer prompt and a terminal
 response with deterministic peers. Then run a bounded authenticated canary for
-each enabled provider. The review-contract canary covers the four review
-routes; OpenCode keeps its short known-answer check. Authenticated provider
+each enabled provider. The review-contract canary covers every enabled formal
+review route. OpenCode keeps its short known-answer check. Authenticated provider
 canaries run with the account HOME (the runtime user's real HOME). A scratch
 HOME is used only for the deterministic, tamper and marker-static steps. The
 deterministic Claude run is in the host namespace, not a synthetic root. Run

@@ -83,12 +83,10 @@ endpoints:
     default_ttl_seconds: 3600
     retry_class: standard
     concurrency_limit: 1
-    # Native Grok uses the hash-pinned sealed-review profile only when the
-    # parent supplies a validated exact-head MCP config. Native and Cursor
-    # Grok are code/infra reviewers at every risk with runtime attestation
-    # and cross-family eligibility (#9769). Projects the catalog switch
-    # review_scheduler.endpoints.grok.formal_review_eligible (C-10094, #2315).
-    formal_review_eligible: true
+    # Native Grok requires a validated exact-head MCP config for sealed review.
+    # This flag projects review_scheduler.endpoints.grok.formal_review_eligible
+    # from the model catalog (C-10094, #2315).
+    formal_review_eligible: false
     model_family_resolver: canonical-reviewer-resolver
   - name: cursor
     aliases: [cursor]
