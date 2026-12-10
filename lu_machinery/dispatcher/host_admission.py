@@ -281,10 +281,12 @@ def check(mode, *, dry_run, disk_guard, force_reason=None, spec=None, orchestrat
     return decision
 
 
-def plan_placement(server: str | None, *, job_class: str, eligible: bool, dry_run: bool
-                   ) -> tuple[placement.Decision | None, int]:
+def plan_placement(
+    server: str | None, *, config: placement.PlacementConfiguration, job_class: str, eligible: bool, dry_run: bool,
+) -> tuple[placement.Decision | None, int]:
     """Resolve placement before admission. An explicit peer request cannot become a main run."""
-    config = placement.PlacementConfiguration.load()
+    if config.missing_default is not None and server not in (None, placement.MAIN):
+        raise placement.PlacementError("placement_disabled", f"no settings file at {config.missing_default}")
     if not config.settings.enabled or server == placement.MAIN:
         decision = placement.place(
             config.settings, task_class=placement.ClassReserve(job_class, 1, 1), snapshots=dict,
@@ -895,7 +897,7 @@ def check_credit(agent, model, codex_account=None):
 
 
 def check_turn_child_cap(linkage: Mapping | None, *, thresholds=None) -> None:
-    """Refuse a child dispatch when its orchestrator turn already reached its per-turn child cap."""
+    """Refuse a child dispatch when its orchestrator turn has no free live-child slots."""
     if not linkage or linkage.get("parent_stream") is None:
         return
     parent_id = linkage.get("parent_task_id")
@@ -912,7 +914,7 @@ def check_turn_child_cap(linkage: Mapping | None, *, thresholds=None) -> None:
     cap = limits.max_children_per_turn
     if count >= cap:
         failure = (
-            f"orchestrator_child_cap_reached: turn {parent_id} already dispatched {count}/{cap} children "
+            f"orchestrator_child_cap_reached: turn {parent_id} has {count}/{cap} live children "
             f"({legacy.ENV_MAX_CHILDREN_PER_TURN}={cap})"
         )
         clause, record = _refusal_admission_record(None, failure=failure)

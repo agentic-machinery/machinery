@@ -69,8 +69,8 @@ procedure in [delivery](references/delivery.md#release-pause) to settle within 1
    record, issue or PR, or send the work back to the entry stage. Never guess. A successor to
    an existing PR that will push to the same branch first accepts it with `pr_ownership accept`.
    A refusal means another task may still own it, so stop ([pr-watch](references/pr-watch.md#owner-changes)).
-   For a replacement after the cap, read the CTO's recorded disposition and reconcile the inherited
-   findings before opening the replacement. Include their disposition and evidence in round 1.
+   For an authorized successor PR, reconcile inherited findings before opening the PR.
+   Include their dispositions and evidence in round 1.
 2. **Make the smallest change that achieves the outcome**, in a dispatch worktree on a branch,
    never on `main`. Implementation and fixes go to the authoring lane: a worker makes them
    itself, a driver dispatches them (rules core P1). Fix the case that happened, not every case
@@ -95,8 +95,8 @@ procedure in [delivery](references/delivery.md#release-pause) to settle within 1
    `X-Verified: none (docs only)`. Observe mode logs a missing line and does not
    fail the run. Enforce mode blocks it.
 3. **Prove it** ([delivery](references/delivery.md#proof)): reproduce, fix, the same check
-   passes; behaviour proof for a user-visible surface. Add a test only with the CTO's approval
-   of that specific test. Before requesting review, execute every changed command, recipe or lab
+   passes; behaviour proof for a user-visible surface. Each new test names the defect class it can
+   fail for, in its name or docstring. Before requesting review, execute every changed command, recipe or lab
    step on the pinned version, check each changed factual claim against its cited source, drive
    each new error branch once, run `lu_machinery/lint/mypy_ratchet.py` with Ruff,
    and record that evidence in the PR body. In the machinery worktree, commit the
@@ -287,16 +287,15 @@ Before the commit, and again before landing (step 8), run `verify_run` for every
 
 ## Stop and escalate
 
-When `budget-check` refuses the next required round at the cap, write the hand-off with the
-refusal, capped PR and full head SHA, rounds used, and every unresolved blocker. Propose the
-smallest continuation and name an owner for each blocker. Send the hand-off to the CTO and
-end this task with `BLOCKED review cap`. The CTO records the
-[cap disposition](../review-loop/references/policy.md#4-convergence) for the work item. A
-replacement needs a new authorized brief after this task settles. Use the exchange below
-for a coordinator question whose answer can unblock the current task.
+When `budget-check` refuses the next required round at the cap, send the refusal, PR, full
+head SHA, rounds used, and each unresolved blocker and owner to the CTO. Use the exchange below.
+The CTO may [record one additional round](../review-loop/references/policy.md#4-convergence)
+on that PR. After the grant, rerun `budget-check` and continue on the current PR if admitted.
+If the CTO declines or the PR has spent its extension, hand off as `BLOCKED review cap`.
 
 Stop, and report `BLOCKED <reason>`, when: the proof cannot be obtained; the recorder's
-`budget-check` refuses the next review round, or a dispute is unresolved after two replies
+`budget-check` still refuses the next review round after any CTO extension, or a dispute is
+unresolved after two replies
 (`review-loop`; a base merge, a CI fix or a conflict resolution after approval is not a stop
 while `budget-check` admits it); a breaker trips; ownership
 or stream membership is lost; the change's own checks fail a second time, or CI fails for an

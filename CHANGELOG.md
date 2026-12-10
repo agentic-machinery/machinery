@@ -9,6 +9,15 @@ this file.
 
 ## [Unreleased]
 
+<a id="v0.1.108"></a>
+## [0.1.108] - 2026-12-10
+
+### Fixed
+
+- Name the writer task and the checkout kind in primary-dirt audit records (#2402) ([#2406](https://github.com/agentic-machinery/machinery/pull/2406))
+- Build each Monitor derived value outside the context lock ([#2416](https://github.com/agentic-machinery/machinery/pull/2416))
+- Admit review for proven infrastructure failures ([#2414](https://github.com/agentic-machinery/machinery/pull/2414))
+
 <a id="v0.1.107"></a>
 ## [0.1.107] - 2026-12-10
 
@@ -2633,7 +2642,8 @@ First release: the machinery extracted from learn-ukrainian as the installable `
 - Rollover confirms replacement bindings without a self-answered quiz. ([#65](https://github.com/learn-ukrainian/machinery/pull/65))
 - Deploy derives release identity from packaged bytes. ([#145](https://github.com/learn-ukrainian/machinery/pull/145))
 
-[Unreleased]: https://github.com/agentic-machinery/machinery/compare/v0.1.107...HEAD
+[Unreleased]: https://github.com/agentic-machinery/machinery/compare/v0.1.108...HEAD
+[0.1.108]: https://github.com/agentic-machinery/machinery/compare/v0.1.107...v0.1.108
 [0.1.107]: https://github.com/agentic-machinery/machinery/compare/v0.1.106...v0.1.107
 [0.1.106]: https://github.com/agentic-machinery/machinery/compare/v0.1.105...v0.1.106
 [0.1.105]: https://github.com/agentic-machinery/machinery/compare/v0.1.104...v0.1.105

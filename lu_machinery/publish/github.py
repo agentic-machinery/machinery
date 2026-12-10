@@ -219,6 +219,8 @@ WORKFLOWS = frozenset({
 # only scripts/review/record_cf_verdict.py may write them (#11127). Comment fields
 # refuse the prefix unless the value is a CfVerdictRecord on the recorder's verb.
 CF_VERDICT_MARKER_PREFIX = "<!-- cf-verdict"
+# Both markers carry authority under the shared GitHub login.
+REVIEW_ROUND_EXTENSION_MARKER_PREFIX = "<!-- review-round-extension"
 COMMENT_FIELDS = {
     "comment-edit": "body",
     "issue-comment": "body",
@@ -491,15 +493,34 @@ class CfVerdictRecord(str):
         return super().__new__(cls, text)
 
 
+class ReviewRoundExtensionRecord(str):
+    """The typed PR comment made by the CTO's extend-budget command."""
+
+    def __new__(cls, text: str) -> ReviewRoundExtensionRecord:
+        if (
+            not isinstance(text, str)
+            or text.count(REVIEW_ROUND_EXTENSION_MARKER_PREFIX) != 1
+            or not text.rsplit("\n", 1)[-1].startswith(REVIEW_ROUND_EXTENSION_MARKER_PREFIX)
+        ):
+            raise gate.PublishBlocked("REVIEW_ROUND_EXTENSION_MARKER_REFUSED: malformed extension record.")
+        return super().__new__(cls, text)
+
+
 def _refuse_verdict_markers(verb, fields):
-    """Refuse a review-verdict marker in comment text unless the recorder built it."""
+    """Reserve review authority markers for their typed publisher calls."""
     key = COMMENT_FIELDS.get(verb)
     value = fields.get(key) if key else None
-    if not isinstance(value, str) or CF_VERDICT_MARKER_PREFIX not in value:
+    if not isinstance(value, str):
         return
-    if verb == CF_VERDICT_RECORD_VERB and type(value) is CfVerdictRecord:
-        return
-    raise gate.PublishBlocked(f"CF_VERDICT_MARKER_REFUSED: review-verdict markers are written only by {_RECORDER}.")
+    if CF_VERDICT_MARKER_PREFIX in value and not (
+        verb == CF_VERDICT_RECORD_VERB and type(value) is CfVerdictRecord
+    ):
+        raise gate.PublishBlocked(f"CF_VERDICT_MARKER_REFUSED: review-verdict markers are written only by {_RECORDER}.")
+    if REVIEW_ROUND_EXTENSION_MARKER_PREFIX in value and not (
+        verb == CF_VERDICT_RECORD_VERB and type(value) is ReviewRoundExtensionRecord
+        and cto_safe_mode.is_cto_caller(os.environ)
+    ):
+        raise gate.PublishBlocked("REVIEW_ROUND_EXTENSION_MARKER_REFUSED: use extend-budget from the CTO session.")
 
 
 class Asset:
@@ -6529,14 +6550,15 @@ def publish(
                 body, login = comment["body"], identity["login"]
                 if (
                     type(comment["id"]) is not int or comment["id"] != fields["comment_id"]
-                    or not isinstance(body, str) or CF_VERDICT_MARKER_PREFIX in body
+                    or not isinstance(body, str)
+                    or CF_VERDICT_MARKER_PREFIX in body or REVIEW_ROUND_EXTENSION_MARKER_PREFIX in body
                     or not isinstance(login, str) or not login or comment["user"]["login"] != login
                 ):
                     raise ValueError
             except github_client.GitHubRateLimited:
                 raise
             except Exception:
-                raise gate.PublishBlocked("OPSEC: comment edit requires a verified own comment without a verdict marker.") from None
+                raise gate.PublishBlocked("OPSEC: comment edit requires a verified own comment without a protected review marker.") from None
         if verb in {"release-create", "release-edit"} and "notes" not in fields and verb == "release-create":
             fields["notes"] = ""
         if verb == "pr-review" and "body" not in fields:
@@ -6994,6 +7016,7 @@ def _parse_args(argv):
             sub.description = (
                 "Edit an existing issue or PR conversation comment through the common scanner.\n"
                 "Use the comment ID from its API response or #issuecomment-ID URL fragment.\n"
+                "Review verdicts and round grants are protected from edits.\n"
                 "An issue or PR number is not a comment ID; inline review comments are unsupported."
             )
             sub.formatter_class = argparse.RawDescriptionHelpFormatter

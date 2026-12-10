@@ -114,7 +114,7 @@ from lu_machinery.orchestration.task_record_store import (
     read_listed_task_record,
     task_archive_lock,
 )
-from lu_machinery.publish.github import CfVerdictRecord, Request, request_run
+from lu_machinery.publish.github import REVIEW_ROUND_EXTENSION_MARKER_PREFIX, CfVerdictRecord, Request, request_run
 from lu_machinery.review.app_bot_authorship import VERIFIED_APP_BOT, listing_app_bot_login, verified_app_bot_login
 from lu_machinery.review.language_lane import is_ukrainian_review
 from lu_machinery.review.model_catalog import (
@@ -2206,9 +2206,8 @@ def build_comment(
         raise RecordError("reviewed SHA must be a full 40-hex commit SHA")
     if review_mode not in {"cross_family", "red_team"}:
         raise RecordError("unsupported review mode")
-    reply = reply.replace(MARKER_PREFIX, "&lt;" + MARKER_PREFIX[1:])
-    if MARKER_PREFIX in reply:
-        raise RecordError("review reply contains reserved verdict marker")
+    for marker_prefix in (MARKER_PREFIX, REVIEW_ROUND_EXTENSION_MARKER_PREFIX):
+        reply = reply.replace(marker_prefix, "&lt;" + marker_prefix[1:])
     mode_field = " review_mode=red_team" if review_mode == "red_team" else ""
     history = tuple(sorted(set(unknown_history)))
     if history and (review_mode != "red_team" or not all(SHA.fullmatch(sha) for sha in history)):
@@ -2703,20 +2702,14 @@ def _budget_key(repository: str, repos: Mapping[str, FleetRepo]) -> str:
     return normalize_repository(repository)
 
 
-def repository_review_rounds(
-    repository: str, policy: Path | None = None, *, tier: ReviewTier | None = "medium",
-) -> int:
-    """The repository's override or the default cap for the PR's tier.
-
-    An unknown PR tier uses the smallest cap. A branch without a PR uses the
-    standard default. An unreadable or malformed policy file refuses.
-    """
+def repository_review_rounds(repository: str, policy: Path | None = None) -> int:
+    """The repository's override or the default cap. An unreadable or malformed policy file refuses."""
     try:
         repos = load_fleet_repos()
     except FleetRepoError:
         raise RecordError("review budget unavailable: the fleet repository registry is unreadable") from None
     budgets = _review_budget_policy(REVIEW_BUDGET_POLICY if policy is None else policy, repos)
-    return budgets.get(_budget_key(repository, repos), 2 if tier in {None, "low"} else DEFAULT_REVIEW_ROUNDS)
+    return budgets.get(_budget_key(repository, repos), DEFAULT_REVIEW_ROUNDS)
 
 
 def _pr_files_and_tier(
@@ -2726,7 +2719,7 @@ def _pr_files_and_tier(
     try:
         rows = adapter.pr_file_rows(repository, number)
     except SweepError:
-        # The budget uses its smallest default and reviewer qualification stays conservative.
+        # Reviewer qualification stays conservative.
         return None, None
     return rows, classify_pr_files(rows, repository=repository)
 
@@ -2950,7 +2943,6 @@ def require_review_round_within_budget(
     recording_seat: tuple[str, str] | None = None,
     recording_run: tuple[str, str] | None = None,
     approval_context: Callable[[str], dict[str, Any]] | None = None,
-    superseded: Callable[[], dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """Refuse a verdict that would open a review round beyond this PR's budget.
 
@@ -2959,16 +2951,12 @@ def require_review_round_within_budget(
     a later chunk of the same review, or a retried publication) open no new round.
     A dispatch reserves a round until its record proves there was no verdict.
     A verdict counts before publication. ``dispatched_heads`` returns the charged
-    and reserved heads other than ``sha``. The PRs this one supersedes are read only through its
-    body's ``Supersedes #N`` lines (``superseded``, :func:`superseded_rounds`): no GitHub listing finds
-    earlier PRs reliably (search index lag, the 250-commit PR listing cap). Budget end is
-    never approval.
+    and reserved heads other than ``sha``. Budget end is never approval.
 
     A head that only merges the base branch cleanly after the last fully
     approved head consumes no round (:func:`budget_exempt_heads`, proven with
     ``prove_merge_only``); it is checked only once the counted heads reach the
-    budget. No grant or request adds a round. The lineage's one
-    repair-verification round (``scripts/review/repair_round.py``) is outside
+    budget. The PR's one repair-verification round (``repair_round.py``) is outside
     the budget: ``repair`` returns its receipt or refuses, and ``repair_heads``
     names the heads it already admitted, which count as no budgeted round.
 
@@ -2997,7 +2985,6 @@ def require_review_round_within_budget(
     decide = partial(
         _round_decision, comments, sha, login, budget=budget, pr=pr, prove_merge_only=prove_merge_only,
         repair=repair, repair_heads=repair_heads, approval_context=approval_context,
-        superseded=cache(superseded) if superseded is not None else None,
     )
     receipt = decide(recorded, heads, exempt_key)
     if uncharged is None or uncharged["head"] == sha or uncharged["head"] in heads:
@@ -3019,97 +3006,8 @@ def require_review_round_within_budget(
     return receipt
 
 
-# The label claude-cto puts on the one authorized replacement of a capped chain: its own budget starts there.
-CAP_CONTINUATION_LABEL = "review-cap-continuation"
-# How many superseded PRs one chain may read; a longer chain refuses instead of reading on.
-MAX_SUPERSEDED_PRS = 16
-
-
-def superseded_numbers(body: object, repository: str) -> tuple[int, ...]:
-    """The same-repository PR numbers a PR body supersedes, ascending.
-
-    One grammar with the publisher's duplicate-PR guard (``Supersedes #N``, ``owner/name#N`` or a pull URL of this
-    repository, outside Markdown code and comments), so the budget reads the predecessors the publisher accepted.
-    """
-    if not isinstance(body, str):
-        return ()
-    # The publisher builds on the review modules, so it is imported only here.
-    from lu_machinery.publish.github import _pr_supersedes_numbers
-
-    return tuple(sorted(_pr_supersedes_numbers(body, repository)))
-
-
-def superseded_rounds(
-    pr: Mapping[str, Any], *, repository: str, login: str, budget: int,
-    comments_of: Callable[[int], Sequence[Mapping[str, Any]]],
-    charged_of: Callable[[int, str, Sequence[Mapping[str, Any]]], Iterable[str]],
-) -> dict[str, Any]:
-    """The review rounds the PRs that ``pr`` supersedes already used, followed back through their own bodies.
-
-    The budget belongs to the work item, not to one PR (review policy section 4; #2316). Each superseded PR counts
-    the same evidence as its own budget: its trusted verdict heads and the heads its review runs charged or reserved
-    (``charged_of``, read by PR number and head branch), so a verdict that never reached GitHub still counts. Clean
-    merge and repair exemptions are not proven again, so the count is never lower than the rounds the chain spent.
-    A PR with ``CAP_CONTINUATION_LABEL`` starts its own budget, so the walk counts nothing before it. The walk stops
-    once the count reaches ``budget``. An unreadable or overlong chain refuses.
-    """
-    if CAP_CONTINUATION_LABEL in _label_names(pr.get("labels")):
-        return {"rounds": 0, "prs": [], "cap_continuation": True}
-    seen = {pr.get("number")}
-    queue = list(superseded_numbers(pr.get("body"), repository))
-    rows: list[dict[str, int]] = []
-    total = 0
-    while queue and total < budget:
-        number = queue.pop(0)
-        if number in seen:
-            continue
-        seen.add(number)
-        if len(rows) >= MAX_SUPERSEDED_PRS:
-            raise RecordError(
-                f"SUPERSEDE_CHAIN_UNREADABLE: more than {MAX_SUPERSEDED_PRS} superseded PRs; claude-cto decides "
-                "the continuation"
-            )
-        view = _run_json(["gh", "pr", "view", str(number), "--repo", repository, "--json",
-                          "number,body,labels,headRefName"])
-        branch = view.get("headRefName") if isinstance(view, dict) else None
-        if not isinstance(view, dict) or view.get("number") != number or not isinstance(branch, str) or not branch:
-            raise RecordError(f"SUPERSEDE_CHAIN_UNREADABLE: superseded PR #{number} is unreadable")
-        comments = comments_of(number)
-        heads = {marker["sha"] for _, marker in _trusted_markers(comments, login)} | set(
-            charged_of(number, branch, comments))
-        rows.append({"pr": number, "rounds": len(heads)})
-        total += len(heads)
-        if CAP_CONTINUATION_LABEL not in _label_names(view.get("labels")):
-            queue.extend(superseded_numbers(view.get("body"), repository))
-    return {"rounds": total, "prs": rows}
-
-
-def _superseded_reader(
-    adapter: GitHubAdapter, pr: Mapping[str, Any], *, repository: str, github_repository: str, task_root: Path,
-    login: str, budget: int,
-) -> Callable[[], dict[str, Any]]:
-    """:func:`superseded_rounds` of ``pr``, read when the decision needs it.
-
-    GitHub is read at ``github_repository`` (the active slug); task records use ``repository`` (the registry slug).
-    """
-
-    def comments_of(number: int) -> list[dict[str, Any]]:
-        try:
-            return adapter.comments(github_repository, number)
-        except SweepError as exc:
-            raise RecordError(f"SUPERSEDE_CHAIN_UNREADABLE: comment lookup failed for #{number}: {exc}") from exc
-
-    def charged_of(number: int, branch: str, comments: Sequence[Mapping[str, Any]]) -> frozenset[str]:
-        # The lineage reader builds on this module, so it is imported only when a chain is read.
-        from lu_machinery.review.review_lineage import dispatched_rounds, lineage_runs
-
-        with task_archive_lock(task_root):
-            records = _budget_review_records(task_root, repository)
-            runs = lineage_runs(task_root, repository=repository, number=number, branch=branch, records=records)
-        return frozenset(dispatched_rounds(runs=runs, comments=comments, login=login))
-
-    return partial(superseded_rounds, pr, repository=github_repository, login=login, budget=budget,
-                   comments_of=comments_of, charged_of=charged_of)
+class ReviewBudgetExhausted(RecordError):
+    """This PR has spent its review round budget."""
 
 
 def _round_decision(
@@ -3126,15 +3024,9 @@ def _round_decision(
     repair: Callable[[], dict[str, Any] | None] | None,
     repair_heads: frozenset[str],
     approval_context: Callable[[str], dict[str, Any]] | None = None,
-    superseded: Callable[[], dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
-    """:func:`require_review_round_within_budget`'s decision for one count of the charged heads.
-
-    ``superseded`` returns the rounds the PRs this one supersedes already used (:func:`superseded_rounds`).
-    """
-    chain: dict[str, Any] = superseded() if superseded is not None else {"rounds": 0, "prs": []}
-    inherited = chain["rounds"]
-    if len(heads) + inherited < budget:
+    """:func:`require_review_round_within_budget`'s decision for one count of the charged heads."""
+    if len(heads) < budget:
         return {}
     exempt = (
         budget_exempt_heads(comments, sha, login, prove=prove_merge_only, unrecorded=heads - recorded, approval_context=approval_context)
@@ -3144,7 +3036,7 @@ def _round_decision(
     if sha in exempt:
         return {"budget_exemption": {"reason": CLEAN_BASE_MERGE, **exempt[sha]}}
     counted = heads - set(exempt) - repair_heads
-    if len(counted) + inherited < budget:
+    if len(counted) < budget:
         return {}
     unrecorded = sorted(counted - recorded)
     if unrecorded:
@@ -3156,26 +3048,20 @@ def _round_decision(
         note += f" (and {len(exempt)} clean base merge head(s), which consume no round)"
     if exempt_key is not None:
         note += f" (the capability failure of {exempt_key[0]} consumes no round; its one replacement is spent)"
-    if inherited:
-        listed = ", ".join(f"#{row['pr']} {row['rounds']}" for row in chain["prs"])
-        note += (
-            f" (and the PRs it supersedes used {inherited} round(s): {listed}; only claude-cto authorizes a "
-            f"replacement's own budget, with the {CAP_CONTINUATION_LABEL} label)"
-        )
     exhausted = (
         f"REVIEW_BUDGET_EXHAUSTED: PR #{pr} already has verdicts at {len(counted)} heads{note} and its budget "
         f"is {budget} rounds; budget end is never approval, escalate instead of recording round "
-        f"{len(counted) + inherited + 1}"
+        f"{len(counted) + 1}"
     )
     # Once per lineage: only a retry of the round already admitted at this head may run it again.
     if repair is not None and not repair_heads - {sha}:
         try:
             receipt = repair()
         except RecordError as exc:
-            raise RecordError(f"{exhausted}; {exc}") from None
+            raise ReviewBudgetExhausted(f"{exhausted}; {exc}") from None
         if receipt is not None:
             return {"repair_round": receipt}
-    raise RecordError(exhausted)
+    raise ReviewBudgetExhausted(exhausted)
 
 
 def _repair_round(**kwargs: Any) -> dict[str, Any] | None:
@@ -3377,14 +3263,12 @@ def budget_admission(
     charging: Callable[[], _Charging] | None = None,
     recording_run: tuple[str, str] | None = None,
     recording_seat: tuple[str, str] | None = None,
-    superseded: Callable[[], dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """The round decision for a verdict at ``sha``, shared by the recorder and ``budget-check``.
 
     It writes nothing; ``fetch=False`` also leaves the default-branch ref as it is.
     ``charging`` is the caller's own :func:`_charging` read, when it reports it too.
     ``recording_seat`` is the recorded reviewer's family and review profile, None at dispatch.
-    ``superseded`` returns the rounds the PRs this one supersedes used (:func:`superseded_rounds`).
     """
     rounds = charging or cache(partial(
         _charging,
@@ -3397,7 +3281,14 @@ def budget_admission(
         sha=sha,
     ))
     from lu_machinery.review.repair_round import repair_heads
+    from lu_machinery.review.round_extension import read_extension
 
+    try:
+        extension = read_extension(comments, login, repository=repository, pr=number)
+    except ValueError as exc:
+        raise RecordError(str(exc)) from None
+    if extension is not None:
+        budget += extension.additional_rounds
     recovery = None
 
     @cache
@@ -3437,8 +3328,9 @@ def budget_admission(
         exemption=lambda: rounds().exemption,
         recording_seat=recording_seat,
         recording_run=recording_run,
-        superseded=superseded,
     )
+    if extension is not None:
+        receipt["review_round_extension"] = extension.receipt()
     if recovery is not None:
         receipt["provider_crash_recovery"] = recovery
     return receipt
@@ -3718,11 +3610,13 @@ def _review_repository_root(repository: str, root: Path) -> Path:
 
 
 def _post_verdict(repository: str, number: int, comment: str, login: str) -> dict[str, Any]:
-    """Post one verdict comment and read it back unedited from ``login``; returns the read-back comment."""
-    data = _run_json(
-        # The typed record is the publisher's only admitted marker carrier (#11127).
-        Request("issue-comment-json", repo=repository, number=number, body=CfVerdictRecord(comment)),
-    )
+    """Post one verdict comment using the publisher's typed marker carrier."""
+    return _post_comment(repository, number, CfVerdictRecord(comment), login)
+
+
+def _post_comment(repository: str, number: int, comment: str, login: str) -> dict[str, Any]:
+    """Post a PR comment and read it back unedited from the expected login."""
+    data = _run_json(Request("issue-comment-json", repo=repository, number=number, body=comment))
     comment_id = data.get("id") if isinstance(data, dict) else None
     if not isinstance(comment_id, int):
         raise RecordError("comment post response lacked id; retry to reconcile")
@@ -5047,7 +4941,7 @@ def record(
         if review_mode == "red_team":
             require_no_outside_rejection(comments, sha)
             require_no_outside_review_in_flight(task_root, repository, sha)
-        budget = repository_review_rounds(repository, tier=tier)
+        budget = repository_review_rounds(repository)
         budget_receipt = budget_admission(
             repository=repository,
             number=number,
@@ -5060,8 +4954,6 @@ def record(
             review_root=review_root,
             recording_run=(task_id, task["run_nonce"]) if isinstance(task.get("run_nonce"), str) else None,
             recording_seat=(family, "ukrainian" if ukrainian else "code"),
-            superseded=_superseded_reader(adapter, current, repository=repository, github_repository=github.active,
-                                          task_root=task_root, login=login, budget=budget),
         )
         from lu_machinery.review.repair_round import (
             receipt_at,
@@ -5317,7 +5209,7 @@ def budget_check(
     github = _review_github(repository)
     repository = github.stored
     pr = _run_json(["gh", "pr", "view", str(number), "--repo", github.active, "--json",
-                    "number,headRefOid,headRefName,state,body,labels"])
+                    "number,headRefOid,headRefName,state"])
     if not isinstance(pr, dict) or pr.get("state") != "OPEN":
         raise RecordError(f"PR #{number} is not open")
     sha, branch = pr.get("headRefOid"), pr.get("headRefName")
@@ -5327,11 +5219,10 @@ def budget_check(
         raise RecordError(f"PR #{number} head is {sha[:12]}, not the review head {head[:12]}")
     review_root = _review_repository_root(repository, root)
     adapter = GitHubAdapter(review_root)
-    _, tier = _pr_files_and_tier(adapter, github.active, number)
-    # Verify the head again after reading the PR files. A stale or missing default ref refuses.
+    # Verify the head and default-branch ref before reading the budget.
     pr_review_facts(repository, number, head_sha=sha, task_root=task_root, repo_root=review_root, fetch=False,
                     github_repository=github.active)
-    budget = repository_review_rounds(repository, tier=tier)
+    budget = repository_review_rounds(repository)
     login = adapter.identity()
     try:
         comments = adapter.comments(github.active, number)
@@ -5349,8 +5240,6 @@ def budget_check(
             sha=sha,
         )
     )
-    superseded = cache(_superseded_reader(adapter, pr, repository=repository, github_repository=github.active,
-                                          task_root=task_root, login=login, budget=budget))
     receipt = budget_admission(
         repository=repository,
         number=number,
@@ -5363,7 +5252,6 @@ def budget_check(
         review_root=review_root,
         fetch=False,
         charging=charging,
-        superseded=superseded,
     )
     _require_prior_outcomes(
         task_root, repository=repository, number=number, head=sha, comments=comments, login=login,
@@ -5375,6 +5263,9 @@ def budget_check(
              if (marker["task"], marker["started"]) != exempt_key}
     already = sha in heads
     unrecorded = {head: tasks for head, tasks in charging().rounds.items() if head not in heads}
+    extension = receipt.get("review_round_extension")
+    if extension is not None:
+        budget += extension["additional_rounds"]
     result = {
         "pr": number,
         "head": sha,
@@ -5387,14 +5278,11 @@ def budget_check(
     }
     if uncharged is not None:
         result["uncharged_capability_failure"] = uncharged
-    # The round this head opens or already holds, counting the superseded PRs (release_cut and briefs read these).
-    inherited = superseded()["rounds"] if superseded_numbers(pr.get("body"), github.active) else 0
-    result["rounds_used"] = len((heads | set(unrecorded)) - {sha}) + inherited
+    # The round this head opens or already holds (release_cut and briefs read these).
+    result["rounds_used"] = len((heads | set(unrecorded)) - {sha})
     result["final_round"] = (
         result["rounds_used"] + 1 >= budget or "repair_round" in receipt or "budget_exemption" in receipt
     )
-    if inherited or superseded_numbers(pr.get("body"), github.active):
-        result["superseded"] = superseded()
     return result
 
 
@@ -5432,7 +5320,7 @@ def dispatch_budget_check(
     the other read from GitHub first, so runs recorded under either count; with no review run of
     the repository on record, no round has been spent and nothing more is read. A head that
     already charged or reserved opens no round. Defer to :func:`budget_check` when a prior
-    head has an outcome requirement or charged heads reach the smallest applicable cap.
+    head has an outcome requirement or charged heads reach the default or repository cap.
     A branch with no open PR uses the repository's standard budget.
     """
     from lu_machinery.api import model_stats_rows
@@ -5465,10 +5353,10 @@ def dispatch_budget_check(
     # The full check must see a recovery even when the head is unchanged or the normal budget has room.
     if number is not None and provider_crash_recovery(runs, (), "") is not None:
         return budget_check(repository, number, task_root=task_root, head=head)
-    budget = repository_review_rounds(repository, tier=None if number is not None else "medium")
+    budget = repository_review_rounds(repository)
     heads = dispatched_rounds(runs=runs, comments=(), login="")
-    # Only the full check reads the rounds a replacement PR's superseded chain used (#2316).
-    if len(heads) < budget and (number is None or not _inherits_rounds(repository, number)):
+    # Only the full check reads the CTO extension when the default or repository cap is reached.
+    if len(heads) < budget:
         return None
     # A head already counted opens no round, unless only zero-finding BLOCKEDs count there: those may be
     # the lineage's uncharged capability failure, which only the PR's comments and rulings decide (#12717).
@@ -5480,16 +5368,6 @@ def dispatch_budget_check(
             f"its budget is {budget} rounds; budget end is never approval, escalate instead"
         )
     return budget_check(repository, number, task_root=task_root, head=head)
-
-
-def _inherits_rounds(repository: str, number: int) -> bool:
-    """Whether PR ``number`` supersedes another PR without claude-cto's ``CAP_CONTINUATION_LABEL``."""
-    active = _review_github(repository).active
-    view = _run_json(["gh", "pr", "view", str(number), "--repo", active, "--json", "body,labels"])
-    if not isinstance(view, dict):
-        raise RecordError(f"PR #{number} is unreadable")
-    return (bool(superseded_numbers(view.get("body"), active))
-            and CAP_CONTINUATION_LABEL not in _label_names(view.get("labels")))
 
 
 RECORDER_COMMAND = '"$LU_PYTHON" -I -m lu_machinery.review.record_cf_verdict'
@@ -5509,7 +5387,7 @@ def budget_check_main(argv: list[str]) -> int:
         epilog=f"{RECORDER_EXAMPLES}  {RECORDER_COMMAND} budget-check "
         "--repository learn-ukrainian/learn-ukrainian.github.io --pr 42\n"
         "Outputs: JSON on stdout: admitted, the budget, unrecorded_rounds (counted heads without a published verdict)\n"
-        "  and any exemption or repair-round receipt.\n"
+        "  and any review extension, exemption, or repair-round receipt.\n"
         "Exit codes: 0: admitted; 1: refused (the reason names what to escalate); 2: primary bootstrap refused.\n"
         "Related: agents_extensions/shared/skills/review-loop/references/policy.md",
     )
@@ -5708,6 +5586,10 @@ def republish_withheld_main(argv: list[str]) -> int:
 @publication_cli(RecordError)
 def main(argv: list[str] | None = None) -> int:
     argv = sys.argv[1:] if argv is None else argv
+    if argv[:1] == ["extend-budget"]:
+        from lu_machinery.review.round_extension import main as extend_budget_main
+
+        return extend_budget_main(argv[1:])
     if argv[:1] == ["budget-check"]:
         return budget_check_main(argv[1:])
     if argv[:1] == ["republish-withheld"]:
@@ -5737,6 +5619,8 @@ def main(argv: list[str] | None = None) -> int:
         "--review-mode red_team --red-team-prompt brief.md\n"
         f"  {RECORDER_COMMAND} budget-check --repository owner/name --pr 1\n"
         "    (whether the next review round is admitted, before dispatch; see budget-check --help)\n"
+        f"  {RECORDER_COMMAND} extend-budget --repository owner/name --pr 1 --reason 'Verify the last fix'\n"
+        "    (CTO only, grant one more round to a capped PR)\n"
         f"  {RECORDER_COMMAND} republish-withheld --task-id review-unit --pr 1\n"
         "    (publish findings held back at record time, including a security-sensitive verdict;\n"
         "    see republish-withheld --help)\n"

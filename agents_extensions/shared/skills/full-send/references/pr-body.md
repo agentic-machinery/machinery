@@ -21,7 +21,7 @@ typed publisher (`docs/dev/agent-public-text.md`), which scans every field befor
 4. The public-safe subset of the hand-off record ([delivery](delivery.md#hand-off-record)):
    acceptance ids and their proof, catalog risk and the rounds used of the review budget, and
    the finding ledger. For a replacement, name each superseded PR and its predecessor head
-   from the hand-off. For a capped PR, use the full head SHA in the cap disposition.
+   from the hand-off. On a capped PR, cite the CTO extension comment if one was recorded.
    List every inherited blocker by source PR and finding ID. Give its owner and disposition,
    with evidence from the replacement head for any claimed fix or inapplicability. For a
    blocker that remains open elsewhere, also name its public work item. Distinguish predecessor

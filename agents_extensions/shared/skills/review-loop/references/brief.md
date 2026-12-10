@@ -7,13 +7,14 @@ The reviewer receives the completed brief, policy §3 and the applicable reply s
 
 State the exact head and merge-base, profile, catalog risk, branch author models,
 round and admission's `final_round` flag. Freeze the acceptance criteria, scope,
-non-goals and dispositions. For an authorized replacement, include the verified CTO
-cap disposition with the predecessor PR, head, open finding IDs, scope and successor.
+non-goals and dispositions. For an authorized successor PR, include its predecessor, scope,
+and any unresolved finding IDs.
 
 Name the supported invocation, data and who can influence inputs. Include the
 targeted exact-head results or relevant CI excerpts with run IDs and name any
-checks still pending. Name the tests the diff adds or changes, so the reviewer checks each
-against the [low-signal test rule](policy.md#3-findings) (policy §3 rule 6). The Ukrainian
+checks still pending. Name the tests the diff adds or changes, so the reviewer checks that each
+new test names its defect class and that none is low-signal
+([policy §3 rule 6](policy.md#3-findings)). The Ukrainian
 brief identifies the binding learner contracts and applicable exceptions from the
 merge-base's Ukrainian rules.
 
@@ -44,8 +45,9 @@ from the installed dispatcher release. Set `overall.correctness` to `correct`
 for approval, including a reply with only P3 follow-ups, `incorrect` for blocking
 findings, or `uncertain` for `BLOCKED`.
 Approval requires `overall.review_complete: true` as a JSON boolean.
-A new or changed test in a test-prune category is a New P2 finding that names the category
-slug ([policy §3 rule 6](policy.md#3-findings)); it is not carried.
+A new test that does not name the defect class it can fail for, or a new or changed test in a
+test-prune category, is a New P2 finding that names the missing class or the category slug
+([policy §3 rule 6](policy.md#3-findings)); it is not carried.
 A finding blocks only when it names a real trigger in our system and an origin in this change. Each P0-P2 finding states its `trigger` (actor, entry point, producer, consequence) and its `origin` in those schema fields under [policy §3](policy.md#3-findings) rules 1 and 3; a field without evidence is `null`, never a placeholder. The recorder enforces it: a P0-P2 finding without all four trigger fields or without an origin, or with a `pre_existing` origin and `outside_obligation` evidence, is a follow-up listed in the verdict, never a blocker, and a complete rejection whose findings are all follow-ups or P3s is published as APPROVE. Security (rule 2) and test (rule 6) findings keep their own rules and block without them. Judge reachability, do not only fill the fields: a finding with no reachable trigger is a P3 note. A location or hand-built value alone does not show reachability for malformed state only our own writers produce, values the upstream API never sends, or a hostile environment no actor can influence (rule 1). List the findings that block first, then the follow-ups and P3 notes, as the [severity calibration](policy.md#3-findings) shows.
 
 For a critical review or an approval after a security finding, a qualified
@@ -61,7 +63,7 @@ produces an unrecorded reply under [policy](policy.md#recording-the-verdict).
 
 Keep the frozen outcome, input contract and dispositions. Name both heads, the
 fix diff, criteria affected, same-head evidence, budget, `final_round` flag, any
-replacement cap disposition, and each earlier ID's disposition and proof.
+CTO extension receipt, and each earlier ID's disposition and proof.
 The reviewer marks each earlier ID resolved or still open and confirms or
 contests `not_applicable` with evidence. To contest an outcome label, include
 `CONTEST <finding-id>: <reason>` in `overall.explanation`. The brief states the

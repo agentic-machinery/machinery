@@ -71,11 +71,10 @@ PY="$LU_PYTHON"
    `"$PY" -m lu_machinery.publish pr-ready --number "$PR"` when entering step 4 (`pr_state: draft`),
    and remove a `hold` label only when the hand-off receipt records `added_hold: true` and
    `terminal: merge` (never remove a pre-existing or `full-stop` `hold`).
-   If the predecessor capped, follow the recorded
-   [CTO disposition](../review-loop/references/policy.md#4-convergence) on a fresh branch.
-   Import only changes within the authorized scope and keep the original authorship. Check
-   each predecessor's unresolved blockers against the disposition. Carry each one with its
-   source PR and finding ID, even when its resolution belongs to other named work.
+   If the existing PR reached its cap, use the
+   [CTO extension](../review-loop/references/policy.md#4-convergence) and rerun `budget-check`
+   on that PR. For any successor, keep the original authorship and carry each unresolved blocker
+   with its source PR and finding ID, even when its resolution belongs to other named work.
    For a fresh PR, use the lifecycle issue and ledger named in the replacement brief if a
    [scope transfer](../full-send/references/delivery.md#hand-off-record) was required.
    When the issue already has a task-lifecycle ledger from another identity (`init` refuses it

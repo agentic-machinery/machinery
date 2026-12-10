@@ -752,8 +752,7 @@ with held-out days.
 ## 10. Implementation PRs
 
 Every PR needs an exact-head cross-family APPROVE and a green CI Gate, and lands through the queue
-(AC-05). Under the rules, every new test listed below needs the CTO's approval of that specific
-test before it is added. Each listed test names the defect class it can catch. Each PR deletes the
+(AC-05). Each test listed below names the defect class it can catch. Each PR deletes the
 source it replaces in the same change.
 
 | # | PR | Owned paths | Risk | Depends on |
@@ -831,7 +830,7 @@ sources or by a verified snapshot that holds the same values. There is never a g
 6. After one verified day, the infra lane retires the legacy sources: any deployment tooling
    that writes the admission environment names, the model pause file and the drain file.
 
-**Test plans.** Each is a proposed test, pending CTO approval. Existing tests that pin changed
+**Test plans.** Each is a proposed test; review checks it. Existing tests that pin changed
 behaviour are updated in the same PR.
 
 - **PR 1a**

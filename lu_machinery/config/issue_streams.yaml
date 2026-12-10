@@ -26,8 +26,8 @@ repos:
       epics:
         title: "Machinery epic coordination"
         # #1415 is closed: it stays only as an audit traversal root until its open children are re-homed.
-        # No closed_epics entry for it: that would drop it from traversal. New issues use #2145.
-        epics: [1415, 1532, 1907, 2145]  # #1907 and #2145 are overflow roots; #1532 hit GitHub's 100 native sub-issue limit on 2026-12-02.
+        # No closed_epics entry for it: that would drop it from traversal. New issues use #2425.
+        epics: [1415, 1532, 1907, 2145, 2425]  # #1907, #2145 and #2425 are overflow roots; #1532, #1907 and #2145 are at GitHub's 100 native sub-issue limit (2026-12-10).
 streams:
   epics:
     title: "Epic coordination"

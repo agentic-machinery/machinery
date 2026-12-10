@@ -30,9 +30,10 @@ there, when the peer's settings list its `<agent>:workspace-write` class. Omit `
 routine dispatches. A `manual_only` peer
 requires its name explicitly. Use `--server main` to select the main dispatcher host.
 `--dry-run` reports the placement without creating a task or reserving a worker slot.
-Set `LU_PLACEMENT_SETTINGS` to the absolute path of the host's placement settings for
-admission. Placed tasks retain that settings path so other dispatcher processes can recover
-the run and its publication after the supervisor exits.
+The dispatcher reads `placement.json` from the state root in the host binding or from the
+state root configured by `LU_STATE_ROOT`. Set `LU_PLACEMENT_SETTINGS` to an absolute path
+to override that location. A placed task records the path used at admission for its launch
+and recovery. See the [placement runbook](placement.md).
 
 Use the returned task ID and run nonce with `dispatch wait` or `dispatch cancel`. The main
 dispatcher records the result and publishes any deferred final Fleet message after verifying
