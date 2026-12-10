@@ -21,7 +21,16 @@ from lu_machinery.ci import check_agent_attribution as attribution
 from lu_machinery.common import repo_root, task_scratch
 from lu_machinery.dispatcher import git as git_module
 from lu_machinery.publish import github as publisher
-from lu_machinery.release_cut import Cut, CutError, main, preflight, record_changelog, release_notes
+from lu_machinery.release_cut import (
+    Cut,
+    CutError,
+    fold_unreleased_notes,
+    main,
+    preflight,
+    record_changelog,
+    release_notes,
+    unreleased_must_be_empty,
+)
 from lu_machinery.review import contract_canary
 from tests.review.conftest import neon_code_review_on as neon_code_review_on  # Neon's code/infra review outside #2356
 
@@ -182,24 +191,188 @@ def test_ci_reuse_receipt_rejects_mismatched_evidence(mode, field, value, tmp_pa
         release_cut.validate_ci_receipt(**inputs)
 
 
-@pytest.mark.parametrize("opener", [
-    "",
-    "## [Pending fixes]\n\n",
-    '<a id="validation"></a>\n',
-    "[ticket]: https://example.invalid/42\n\n",
-    '<a id="v0.1.22"></a>\n## [0.1.21] - 2026-11-16\n\n',
+@pytest.mark.parametrize(("opener", "expected_dropped"), [
+    ("", 0),
+    ("## [Pending fixes]\n\n", 1),
+    ('<a id="validation"></a>\n', 1),
+    ("[ticket]: https://example.invalid/42\n\n", 1),
+    ('<a id="v0.1.22"></a>\n## [0.1.21] - 2026-11-16\n\n', 2),
 ])
-def test_hand_written_unreleased_lines_refuse_instead_of_joining_the_release(opener):
-    """Defect class: lines a worker PR wrote under Unreleased are filed under the next release, as on #655,
-    including lines that open with a heading, anchor or link definition that is not a release's start."""
+def test_stray_unreleased_lines_fold_into_release_notes_and_clear_unreleased(opener, expected_dropped):
+    """Defect class: stray Unreleased lines refuse the cut, leak into Unreleased after post-release, or duplicate."""
     changelog = CHANGELOG.replace("## [Unreleased]\n\n", "## [Unreleased]\n\n" + opener + HAND_WRITTEN)
-    first = (opener or HAND_WRITTEN).splitlines()[0]
     decision = decide(changelog=changelog)
-    assert decision.action == "refuse"
-    assert f"Unreleased is not empty (starts {first!r})" in decision.reason
-    with pytest.raises(CutError, match="Unreleased is not empty"):
-        record_changelog(changelog, version="0.1.22", previous="0.1.21", date="2026-11-16",
-                         notes="### Fixed\n\n- Generated\n", repo=REPO)
+    assert (decision.action, decision.version) == ("cut", "0.1.22")
+    assert f"folded Unreleased changelog: kept 1, dropped {expected_dropped}" in decision.reason
+    assert "- Hand-written line" in decision.reason
+
+    generated = release_notes(TITLES, REPO)
+    folded_notes, fold = fold_unreleased_notes(generated, opener + HAND_WRITTEN)
+    assert fold.kept == ("- Hand-written line",)
+    assert len(fold.dropped) == expected_dropped
+    assert folded_notes.count("- Hand-written line") == 1
+    assert folded_notes.count("Count a shared branch's review rounds per pull request") == 1
+
+    # Recording against the same CHANGELOG with either generated or already-folded notes keeps the stray line once
+    # and leaves Unreleased empty for check-changelog.
+    for notes in (generated, folded_notes):
+        updated = record_changelog(
+            changelog, version="0.1.22", previous="0.1.21", date="2026-11-16", notes=notes, repo=REPO,
+        )
+        unreleased_must_be_empty(updated)
+        assert updated.count("- Hand-written line") == 1
+        assert updated.count("Count a shared branch's review rounds per pull request") == 1
+        assert updated.count('<a id="v0.1.22"></a>') == 1
+        assert f"[Unreleased]: https://github.com/{REPO}/compare/v0.1.22...HEAD\n" in updated
+        assert f"[0.1.22]: https://github.com/{REPO}/compare/v0.1.21...v0.1.22\n" in updated
+
+
+def test_unreleased_fold_drops_duplicates_of_generated_titles_and_keeps_other_refusals():
+    """Defect class: Unreleased duplicates appear twice in published notes or missing Unreleased heading stops refusing."""
+    generated = release_notes(TITLES, REPO)
+    stray = (
+        "### Changed\n\n"
+        "- fix(review): count a shared branch's review rounds per pull request (#627)\n"
+        "- Unique unsectioned-style note\n"
+        "- Unique unsectioned-style note\n\n"
+        "### Fixed\n\n"
+        "- Count a shared branch's review rounds per pull request\n"
+    )
+    folded, fold = fold_unreleased_notes(generated, stray)
+    assert fold.kept == ("- Unique unsectioned-style note",)
+    assert len(fold.dropped) == 3
+    assert folded.count("Count a shared branch's review rounds per pull request") == 1
+    assert folded.count("- Unique unsectioned-style note") == 1
+
+    # Release-less changelog (only trailing link definition) and yanked preamble both fold without losing structure.
+    initial = (
+        "# Changelog\n\n## [Unreleased]\n\n"
+        "- Standalone stray bullet\n\n"
+        f"[Unreleased]: https://github.com/{REPO}/compare/v0.1.21...HEAD\n"
+    )
+    yanked = record_changelog(
+        initial, version="0.1.22", previous="0.1.21", date="2026-11-16",
+        notes="Withdrawn: acceptance failed.\n\n" + generated, repo=REPO, yanked=True,
+    )
+    unreleased_must_be_empty(yanked)
+    assert "Withdrawn: acceptance failed." in yanked
+    assert yanked.count("- Standalone stray bullet") == 1
+    assert "## [0.1.22] - 2026-11-16 [YANKED]" in yanked
+
+    # A structurally malformed changelog (missing Unreleased heading) still refuses in preflight and record_changelog.
+    malformed = "# Changelog\n\n## [0.1.21] - 2026-11-15\n"
+    assert decide(changelog=malformed).action == "refuse"
+    with pytest.raises(CutError, match="Unreleased heading"):
+        record_changelog(malformed, version="0.1.22", previous="0.1.21", date="2026-11-16", notes=generated, repo=REPO)
+
+
+def test_execute_with_stray_unreleased_lines_publishes_folded_notes_once(monkeypatch, tmp_path, capsys):
+    """Defect class: execute() drops stray Unreleased lines from GitHub release notes or duplicates them in CHANGELOG.md."""
+    machinery_seed = tmp_path / "machinery-seed"
+    _init_repo(machinery_seed)
+    stray = (
+        "### Fixed\n\n"
+        "- fix(review): count a shared branch's review rounds per pull request (#627)\n"
+        "- Hand-written stray note\n\n"
+    )
+    (machinery_seed / "CHANGELOG.md").write_text(
+        CHANGELOG.replace("## [Unreleased]\n\n", "## [Unreleased]\n\n" + stray), encoding="utf-8",
+    )
+    (machinery_seed / "pyproject.toml").write_text('[project]\nname = "lu-machinery"\nversion = "0.1.22"\n', encoding="utf-8")
+    (machinery_seed / "package.json").write_text(
+        json.dumps({"name": "lu-machinery-acp", "version": "0.1.22"}, indent=2) + "\n", encoding="utf-8",
+    )
+    (machinery_seed / "package-lock.json").write_text(
+        json.dumps({"name": "lu-machinery-acp", "version": "0.1.22", "packages": {"": {"version": "0.1.22"}}}, indent=2) + "\n",
+        encoding="utf-8",
+    )
+    pin = machinery_seed / ".github/workflows/product-consumer.pin"
+    pin.parent.mkdir(parents=True)
+    pin.write_text(f"commit {'c' * 40}\n", encoding="utf-8")
+    _git(machinery_seed, "add", "CHANGELOG.md", "pyproject.toml", "package.json", "package-lock.json",
+         ".github/workflows/product-consumer.pin")
+    _git(machinery_seed, "-c", "core.hooksPath=/dev/null", "commit", "--quiet", "-m", "v0.1.21 base")
+    _git(machinery_seed, "tag", "v0.1.21")
+    (machinery_seed / "README.md").write_text("change\n", encoding="utf-8")
+    _git(machinery_seed, "add", "README.md")
+    _git(machinery_seed, "-c", "core.hooksPath=/dev/null", "commit", "--quiet", "-m", TITLES[0])
+    head = _git(machinery_seed, "rev-parse", "HEAD")
+
+    bare_machinery = tmp_path / "machinery.git"
+    subprocess.run(["git", "clone", "--quiet", "--bare", str(machinery_seed), str(bare_machinery)], check=True)
+
+    work = tmp_path / "work"
+    for name in ("dist", "wheelhouse", "product"):
+        (work / name).mkdir(parents=True)
+    sums, lock = work / "dist/SHA256SUMS", work / "wheelhouse/consumer.lock"
+    sums.write_text("checksums\n", encoding="utf-8")
+    lock.write_text("consumer lock\n", encoding="utf-8")
+
+    cut = Cut(
+        work=work, dry_run=False, machinery_remote=str(bare_machinery), product_remote="",
+        machinery_repo=REPO, product_repo="learn-ukrainian/learn-ukrainian", host_python=Path(sys.executable),
+        primary=tmp_path, alert=False, x_agent="claude/claude-opus-5-5",
+        git_identity=("-c", "user.name=Release Cut", "-c", "user.email=release-cut@example.invalid"),
+    )
+    original_run = cut.run
+
+    def run(argv, **kwargs):
+        cmd = [str(part) for part in argv]
+        if cmd[:3] == ["gh", "run", "list"]:
+            payload = [{**GREEN[0], "headSha": head}]
+            return subprocess.CompletedProcess(cmd, 0, json.dumps(payload), "")
+        if "push" in cmd:
+            return subprocess.CompletedProcess(cmd, 0, "", "")
+        return original_run(argv, **kwargs)
+
+    cut.run = run
+    monkeypatch.setattr(cut, "last_full_release", lambda *_a: "v0.1.21")
+    monkeypatch.setattr(cut, "canary_admission", lambda *_a: None)
+    monkeypatch.setattr(cut, "verify_ci_receipt", lambda *_a: None)
+    monkeypatch.setattr(cut, "prepare_uv", lambda *_a: None)
+    monkeypatch.setattr(cut, "report_release_milestones", lambda **_k: None)
+    monkeypatch.setattr(cut, "build", lambda *_a: {"sums": sums, "wheel": Path("w.whl")})
+    monkeypatch.setattr(cut, "wheelhouse", lambda *_a: lock)
+    monkeypatch.setattr(cut, "install", lambda *_a: work / "accept/bin/python")
+    monkeypatch.setattr(cut, "affected_product_tests", lambda *_a: "0 files")
+    monkeypatch.setattr(cut, "contract_canary", lambda: subprocess.CompletedProcess([], 0, "code: PASS", ""))
+    monkeypatch.setattr(
+        cut, "node_provision",
+        lambda *_a: {"prefix": str(work / "accept/node"), "node": "node", "npm": "npm", "node_version": "22", "npm_version": "10"},
+    )
+    for name in ("node_refusals", "node_isolation", "resources", "prepare_local_adoption",
+                 "_reset_product_checkout", "open_adopt_pr", "alert_cto", "remove_rebuildable_scratch",
+                 "_dispatch_cut_pr_review"):
+        monkeypatch.setattr(cut, name, lambda *_a, **_k: None)
+    monkeypatch.setattr(cut, "consumer_collection", lambda *_a, **_k: "1 test collected")
+    monkeypatch.setattr(cut, "release_duplicate_conflicts", lambda *_a: [])
+    cut.publisher = lambda *_args: f"https://github.com/{REPO}/pull/702\n"
+    original_git = cut.git
+
+    def fake_git(repo, *args, **kwargs):
+        if args == ("rev-parse", "--verify", "HEAD^1^{commit}"):
+            return head
+        return original_git(repo, *args, **kwargs)
+
+    cut.git = fake_git
+
+    published_bodies: list[str] = []
+    monkeypatch.setattr(cut, "publish", lambda _files, body: published_bodies.append(body))
+    monkeypatch.setattr(cut, "promote", lambda body: published_bodies.append(body))
+    monkeypatch.setattr("lu_machinery.fleet.credit_lane.read_routing_budget", lambda **_k: None)
+
+    assert release_cut.execute(cut) == 0
+    assert len(published_bodies) == 2
+    for body in published_bodies:
+        assert body.count("- Hand-written stray note") == 1
+        assert body.count("Count a shared branch's review rounds per pull request") == 1
+
+    updated_changelog = (work / "machinery/CHANGELOG.md").read_text(encoding="utf-8")
+    unreleased_must_be_empty(updated_changelog)
+    assert updated_changelog.count("- Hand-written stray note") == 1
+    assert updated_changelog.count("Count a shared branch's review rounds per pull request") == 1
+    stdout = capsys.readouterr().out
+    assert "folded Unreleased changelog: kept 1, dropped 1" in stdout
 
 
 def test_an_empty_unreleased_section_records_the_release_below_it():

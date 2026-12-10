@@ -68,11 +68,12 @@ preflight, before the wheel build.
 `CHANGELOG.md` at the repository root follows
 [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/). It has one
 section per release and an `Unreleased` section on top. The release command is
-the only writer; worker PRs do not edit `CHANGELOG.md`. `Unreleased` stays
-empty: the preflight and the post-release PR refuse while it holds any line,
-because the new section goes directly below its heading and would absorb
-them. Remove such lines on `main` (each change reaches the notes from its PR
-title), then run the command again.
+the only writer; worker PRs do not edit `CHANGELOG.md` (`check-changelog` in
+CI Gate checks that `Unreleased` is empty). If `Unreleased` holds stray lines
+when a release is cut, preflight and the post-release PR do not refuse the cut:
+the cut deterministically folds unique lines under the new release heading
+(dropping duplicates of generated PR titles), prints what changed, and clears
+`Unreleased` in the post-release PR.
 
 Each section is generated from the squash titles of the PRs merged in
 `v<full>..v<version>` (`git log --first-parent --format=%s`), oldest first,
@@ -318,7 +319,9 @@ does these steps in order:
    - `pyproject.toml`, `package.json` and both versions in
      `package-lock.json` hold `$V`, the next patch version after `<previous>`.
    - The tag `v$V` is absent.
-   - The `Unreleased` section of `CHANGELOG.md` at `$SHA` is empty.
+   - `CHANGELOG.md` at `$SHA` has one `## [Unreleased]` heading (any stray
+     lines under `Unreleased` are folded into the new release notes, dropping
+     duplicates of generated titles, and cleared by the post-release PR).
    - The newest `CI Gate` push run on `$SHA`
      (`gh run list --commit "$SHA" --workflow "CI Gate"`) has completed with
      `success`.
