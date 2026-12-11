@@ -8,6 +8,7 @@ import fcntl
 import hashlib
 import json
 import os
+import posixpath
 import re
 import stat
 import subprocess
@@ -610,8 +611,8 @@ COMPLETION_REFUSED = "COMPLETION_ATTESTATION_REFUSED"
 NOT_A_PR_REVIEW_DISPATCH = "NOT_A_PR_REVIEW_DISPATCH"
 
 
-def _completion_refusal(reply: str, *, allow_p3_only: bool = False) -> str | None:
-    """Check completion for an approval, including a P3-only rejection eligible for publication."""
+def _completion_refusal(reply: str, *, allow_p3_only: bool = False, carry_p2: bool = False) -> str | None:
+    """Check completion for an approval, including a non-blocking-only rejection eligible for publication."""
     try:
         payload = canonical_receipt_payload(reply)
     except ContractError as exc:
@@ -627,7 +628,7 @@ def _completion_refusal(reply: str, *, allow_p3_only: bool = False) -> str | Non
         and payload["overall"]["correctness"] == "incorrect"
         and attests_completion(payload)
         and "BLOCKED" not in _explanation_rejections(payload)
-        and _follow_up_residuals(reply)
+        and _follow_up_residuals(reply, carry_p2=carry_p2)
         and not _security_signals(reply).open
     ):
         return None
@@ -637,12 +638,12 @@ def _completion_refusal(reply: str, *, allow_p3_only: bool = False) -> str | Non
 def published_verdicts(verdict: str, reply: str, task: Mapping[str, Any]) -> frozenset[str]:
     """The verdicts :func:`record` may publish for a reply it reads as ``verdict``.
 
-    A complete code rejection whose findings are all follow-ups or P3s publishes as APPROVED once the approval gates
-    pass, and as the rejection when one refuses (#2316). A reader that re-derives the verdict from the sealed reply
-    and compares it with the published marker accepts either.
+    A complete code or infra rejection whose findings are all follow-ups, P3s, or eligible carried P2s publishes as
+    APPROVED once the approval gates pass, and as the rejection when one refuses (#2316, #2540). A reader that
+    re-derives the verdict from the sealed reply and compares it with the published marker accepts either.
     """
     if verdict == "CHANGES_REQUESTED" and not is_ukrainian_review(task) and _completion_refusal(
-            reply, allow_p3_only=True) is None:
+            reply, allow_p3_only=True, carry_p2=_carry_p2_profile(task)) is None:
         return frozenset({verdict, "APPROVED"})
     return frozenset({verdict})
 
@@ -690,20 +691,29 @@ def _security_sensitive(*, task: Mapping[str, Any], reply: str, pr: Mapping[str,
     )
 
 
-def _follow_up_residuals(reply: str) -> tuple[tuple[str, str], ...]:
-    """``(id, priority)`` of every finding of a structured review whose findings are all follow-ups, else ().
+def _follow_up_residuals(reply: str, *, carry_p2: bool = False) -> tuple[tuple[str, str], ...]:
+    """``(id, priority)`` of every finding of a structured review whose findings are all non-blocking, else ().
 
-    A rejecting reply qualifies when each finding is a P3 or a P0-P2 follow-up (:func:`_follow_up`), so it can be
-    published as an approval with them as residuals. An approving reply keeps its P3-only residuals, so a published
-    approval re-renders byte for byte.
+    A rejecting reply qualifies when each finding is a non-security P3, a P0-P2 follow-up (:func:`_follow_up`),
+    or (when ``carry_p2`` is true) an eligible carried P2 (:func:`_carried_p2`), so it can be published as an
+    approval with them as residuals. An approving reply lists its P3s and carried P2s as residuals.
     """
     structured = _structured_reply(reply)
     if structured is None:
         return ()
     payload, _ = structured
     findings = payload["findings"]
+    if not findings:
+        return ()
     approves = _effective_verdict(payload) == "APPROVED"
-    if any(finding["priority"] != "P3" and (approves or not _follow_up(finding)) for finding in findings):
+    if approves:
+        if any(
+            finding["category"] == "security"
+            or (finding["priority"] != "P3" and not (carry_p2 and _carried_p2(finding)))
+            for finding in findings
+        ):
+            return ()
+    elif any(not _non_blocking_finding(finding, carry_p2=carry_p2) for finding in findings):
         return ()
     ids = tuple(finding["id"] for finding in findings)
     if len(set(ids)) != len(ids) or any(_RESIDUAL_ID.fullmatch(finding_id) is None for finding_id in ids):
@@ -3920,6 +3930,43 @@ LABELLED_PRIORITIES = frozenset({"P0", "P1", "P2"})
 TRIGGER_KEYS = ("actor", "entry_point", "producer", "consequence")
 # Findings that keep their own blocking rule: security (rule 2) and low-signal tests (rule 6, cited by category).
 OWN_RULE_CATEGORIES = frozenset({"security", "tests"})
+# Review profiles that carry eligible non-security P2 findings in every round (decision C-10586 part 1, #2540).
+_CARRY_P2_PROFILES = frozenset({"code", "infra"})
+
+
+def _carry_p2_profile(task: Mapping[str, Any]) -> bool:
+    """Whether ``task`` uses a code or infra review profile eligible for every-round P2 carry (#2540)."""
+    if is_ukrainian_review(task):
+        return False
+    raw = task.get("review_profile")
+    if raw is None or raw == "":
+        return True
+    if not isinstance(raw, str):
+        return False
+    return raw.strip().casefold() in _CARRY_P2_PROFILES
+
+
+def _carried_p2(finding: Mapping[str, Any]) -> bool:
+    """A non-security, non-rule-6 P2 finding outside ``security_paths.py`` carries in every round (C-10586, #2540)."""
+    if finding["priority"] != "P2" or finding["category"] in OWN_RULE_CATEGORIES:
+        return False
+    location = finding.get("location")
+    path = location.get("path") if isinstance(location, Mapping) else None
+    if not isinstance(path, str) or not path or "\\" in path or ".." in path.split("/"):
+        return False
+    normalized = posixpath.normpath(path)
+    if normalized in {"", "."} or normalized.startswith("/"):
+        return False
+    return not is_security_sensitive_change((normalized,))
+
+
+def _non_blocking_finding(finding: Mapping[str, Any], *, carry_p2: bool = False) -> bool:
+    """Whether one schema-valid finding does not block approval (non-security P3, follow-up, or carried P2)."""
+    if finding["category"] == "security":
+        return False
+    if finding["priority"] == "P3":
+        return True
+    return _follow_up(finding) or (carry_p2 and _carried_p2(finding))
 
 
 def _structured_reply(reply: str) -> tuple[Mapping[str, Any], Any] | None:
@@ -3971,6 +4018,14 @@ def _follow_up_ids(reply: str) -> tuple[str, ...]:
     if structured is None:
         return ()
     return tuple(finding["id"] for finding in structured[0]["findings"] if _follow_up(finding))
+
+
+def _carried_p2_ids(reply: str) -> tuple[str, ...]:
+    """The P2 findings of a schema-valid reply that carry in every round (:func:`_carried_p2`), in reply order."""
+    structured = _structured_reply(reply)
+    if structured is None:
+        return ()
+    return tuple(finding["id"] for finding in structured[0]["findings"] if _carried_p2(finding))
 
 
 def _blocking_finding_ids(reply: str) -> frozenset[str] | None:
@@ -4072,8 +4127,11 @@ def record_finding_outcome(
         raise RecordError("review reply has no structured findings: only code-review-findings.v1 findings take a label")
     if finding_id is not None and finding_id not in (blocking or ()):
         raise RecordError(f"finding {finding_id!r} is not a blocking finding of review {task_id}")
-    # A follow-up blocks nothing, so a verdict whose findings are all follow-ups takes a verdict label.
-    if finding_id is None and (blocking or frozenset()) - set(_follow_up_ids(reply)):
+    # A follow-up or carried P2 blocks nothing, so a verdict whose findings are all non-blocking takes a verdict label.
+    non_blocking = set(_follow_up_ids(reply))
+    if _carry_p2_profile(task):
+        non_blocking |= set(_carried_p2_ids(reply))
+    if finding_id is None and (blocking or frozenset()) - non_blocking:
         raise RecordError("pass --finding for each blocking finding of the published verdict")
     repository, reviewed = task.get("repository"), task.get("worktree_base_sha")
     if not isinstance(repository, str) or not isinstance(reviewed, str) or not SHA.fullmatch(reviewed):
@@ -4587,9 +4645,12 @@ def read_verdict(
                     "contested": False,
                 })
     follow_ups = set(_follow_up_ids(reply))
+    carried = set(_carried_p2_ids(reply)) - follow_ups if _carry_p2_profile(task) else set()
     for entry in findings_out:
         if entry["finding_id"] in follow_ups:
             entry["follow_up"] = True
+        if entry["finding_id"] in carried:
+            entry["carried"] = True
     result: dict[str, Any] = {
         "task": task_id,
         "repository": pub["repository"],
@@ -4963,7 +5024,10 @@ def record(
     elif red_team_prompt is not None:
         raise RecordError("red-team prompt requires review_mode=red_team")
     # The strict receipt reader runs before the verdict readers decode the reply.
-    completion_refusal = None if is_ukrainian_review(task) else _completion_refusal(reply, allow_p3_only=True)
+    carry_p2 = _carry_p2_profile(task)
+    completion_refusal = (
+        None if is_ukrainian_review(task) else _completion_refusal(reply, allow_p3_only=True, carry_p2=carry_p2)
+    )
     review = _task_verdict(task, reply)
     repository, branch, sha = review.repository, review.branch, review.sha
     model, family, verdict, finding_count = review.model, review.family, review.verdict, review.finding_count
@@ -5195,7 +5259,7 @@ def record(
             _require_prior_outcomes(
                 task_root, repository=repository, number=number, head=sha, comments=comments, login=login,
             )
-        residuals = _follow_up_residuals(reply) if verdict == "APPROVED" else ()
+        residuals = _follow_up_residuals(reply, carry_p2=carry_p2) if verdict == "APPROVED" else ()
         comment_fields.update(verdict=verdict, residuals=residuals)
         comment = build_comment(**comment_fields)
         destination = normalize_repository(github.active)
@@ -5229,11 +5293,14 @@ def record(
                     stored, _ = model_stats_rows.read_verdict_outcomes(task_root.parent)
                     required = stored.get(model_stats_rows.verdict_outcome_key(
                         {"task_id": task_id, "repository": repository, "pr": number, "head": sha}, started))
+                    non_blocking = set(_follow_up_ids(reply))
+                    if carry_p2:
+                        non_blocking |= set(_carried_p2_ids(reply))
                     requirement = model_stats_rows.verdict_outcome(
                         task_id=task_id, repository=repository, pr=number, head=sha, started_at=started,
                         recorded_at=datetime.now(UTC).isoformat(),
                         finding_ids=list(required) if required is not None else sorted(
-                            set(_blocking_finding_ids(reply) or ()) - set(_follow_up_ids(reply))),
+                            set(_blocking_finding_ids(reply) or ()) - non_blocking),
                         reviewer_model=None if req_model == "unknown" else req_model,
                     )
                     model_stats_rows.record_finding_outcomes(
@@ -5632,7 +5699,7 @@ def republish_withheld(
         chunk = _item_chunk(
             task, reply, review.verdict, source_claims_validated=review.ukrainian and review.verdict == "APPROVED",
         )
-        residuals = _follow_up_residuals(reply) if verdict == "APPROVED" else ()
+        residuals = _follow_up_residuals(reply, carry_p2=_carry_p2_profile(task)) if verdict == "APPROVED" else ()
         if verdict != review.verdict and not residuals:
             raise RecordError("legacy approval has no sealed follow-up findings")
         comment_fields = dict(

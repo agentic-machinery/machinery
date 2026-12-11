@@ -265,7 +265,7 @@ Disposition guide, subject to this round's scope under the review budget:
   instead of patching around it.
 
 **Proportional verdicts (#10665).** Approval, blocking thresholds, uncertainty
-tie-breaks, final-round P2 carry, delta-round duties (round 2 onwards), and
+tie-breaks, P2 carry, delta-round duties (round 2 onwards), and
 authorized replacement delta reviews follow
 [policy §3](../review-loop/references/policy.md#3-findings) and
 [§4](../review-loop/references/policy.md#4-convergence).

@@ -34,13 +34,14 @@ REVIEW_DEEP_INSTRUCTIONS = (
     "agents_extensions/shared/skills/review-loop/references/policy.md section "
     "3: one finding per root cause. "
     "Dispositions (local-code-review checklist Step 5): in_scope_blocker (a "
-    "reachable P0-P2 defect or demonstrated P0-P2 regression against main, cited "
-    "by path:line, published history or a reproduction), follow_up (a P3 "
-    "with an owner that the change neither introduces, exposes nor worsens) "
+    "reachable P0-P1 defect, security finding, rule 6 test finding, or "
+    "security_paths.py P2 defect or regression against main, cited "
+    "by path:line, published history or a reproduction), follow_up (a "
+    "non-security P2 outside security_paths.py or P3 with an owner) "
     "or stop_and_escalate (material contract ambiguity). An unresolved "
     "security finding always blocks. Each blocker states the failure, its "
     "impact and the corrected behaviour. APPROVED when acceptance criteria "
-    "are met and only follow-ups remain; a missing required capability is "
+    "are met and only carried P2s or follow-ups remain; a missing required capability is "
     "BLOCKED, naming it (#10665)."
 )
 
@@ -400,12 +401,17 @@ a placeholder. Do not add fields the bound schema lacks or wrap the object in an
 nonblocking findings with an approving verdict; choose judgment and confidence
 independently.
 
-A finding blocks only when it names a real trigger in our system and an origin in
-this change. The recorder enforces this: a P0-P2 finding with no trigger or no
-origin, or a pre_existing one with outside_obligation evidence, is recorded as a
-follow-up and blocks nothing, and a rejection whose findings are all follow-ups
-or P3 is recorded as an approval. Security findings and low-signal test findings
-keep their own rules. Name the real actor, the existing caller, config or data
+For code and infra reviews, only P0, P1, security findings (rule 2), low-signal
+test findings (rule 6, category tests), and P2 findings on security_paths.py
+paths block; non-security, non-rule-6 P2 findings outside security_paths.py
+carry in every round and are ticketed as follow-ups. A blocking-rated finding
+still blocks only when it names a real trigger in our system and an origin in
+this change. The recorder enforces both rules: a P0-P2 finding with no trigger
+or no origin, or a pre_existing one with outside_obligation evidence, is
+recorded as a follow-up and blocks nothing; a non-security, non-rule-6 P2
+outside security_paths.py carries in every round; and a complete rejection
+whose findings are all carried P2s, follow-ups, or P3 is recorded as an
+approval. Security findings and low-signal test findings keep their own rules. Name the real actor, the existing caller, config or data
 path the input enters through, and the supported producer of that input. A case
 that cannot happen in our system is a follow-up or a P3 note, never a blocker.
 Two follow-ups from real reviews, each first raised as a blocker: a request

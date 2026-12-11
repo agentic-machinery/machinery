@@ -64,13 +64,13 @@ One exact-head cross-family review per change (owner decision C-5345, 2026-11-12
 2. P0, P1 and security findings meet rule 1 too. A demonstrated security defect on untrusted data, ordering or state crossing a trust boundary blocks at any priority. Cite the less-trusted actor, input, consumer, failed control and impact. Only for these security findings must an author claiming exclusion cite the contract and the exact-head control that prevents the actor from influencing the input. Scope labels and assertions cannot prove exclusion. The critical review floor and independent review of material threat-model changes still apply.
 3. Tag findings New or Pre-existing. Every P0-P2 finding states its `origin`: `new`, `exposed` or `worsened` when this diff introduces, exposes or worsens the defect, else `pre_existing`. An evidenced pre-existing defect outside the frozen obligation becomes an owned follow-up when the PR does not change its code and neither exposes nor worsens it: unless it is a security finding, rate it P3 and give the evidence as `outside_obligation`. A pre-existing defect blocks only when a frozen acceptance criterion requires its fix: leave `outside_obligation` null and name the criterion in `why_wrong`. Style advice stays out of findings. A frozen-scope breach goes to the coordinator for escalation to `claude-cto`. Name the boundary in the explanation, outside the defect list. A demonstrated regression from the same edit still qualifies.
 4. Start the sweep from a demonstrated defect, trace its affected paths and group every evidenced occurrence under one stable ID for its root cause and violated invariant.
-5. Approve when the acceptance criteria are verified and only eligible follow-ups or [final-round carries](#4-convergence) remain. If required evidence is unavailable for a demonstrated path and potentially material consequence, name the evidence gap in a `BLOCKED` reply. A language blocker cites the Sources evidence for a learner-visible error or the applicable binding pedagogy contract and its demonstrated breach.
+5. Approve when the acceptance criteria are verified and only eligible follow-ups or [carried findings](#4-convergence) remain. If required evidence is unavailable for a demonstrated path and potentially material consequence, name the evidence gap in a `BLOCKED` reply. A language blocker cites the Sources evidence for a learner-visible error or the applicable binding pedagogy contract and its demonstrated breach.
 6. **Test findings.** A test the PR adds that does not name, in its name or docstring, the
    defect class it can fail for (`docs/best-practices/test-quality.md`) is a New P2 finding. So is a test the PR adds or changes that falls in a
    [test-prune category](../../test-prune/references/categories.md). Both apply in every round
    and at every tier, Low included. The missing class or the category is the evidence: rule 1's
    reachability trace does not apply. Cite the test and the missing class or the category slug.
-   The author names the class, drops the test or rewrites it to assert behaviour; it is not carried, even on the final round. A test the PR leaves untouched is
+   The author names the class, drops the test or rewrites it to assert behaviour; it is never carried. A test the PR leaves untouched is
    out of scope (the weekly test-prune run owns it). The categories, each with an example:
    - `subsumed-by-coverage`: a test that runs only code and assertions an existing test already covers. Cite that test.
    - `config-echo`: `assert DEFAULT_TIMEOUT == 30`.
@@ -90,25 +90,30 @@ One exact-head cross-family review per change (owner decision C-5345, 2026-11-12
    tests, not this rule.
 
 **Severity calibration.** Every reviewer model applies the same rules. List the findings that
-block first, then the P3 notes. The recorder enforces rules 1 and 3: a P0-P2 finding blocks only
-when it gives all four `trigger` fields and an `origin`, and that origin is not `pre_existing`
-with `outside_obligation` evidence. Any other P0-P2 finding is a follow-up: it is listed in the
-verdict and blocks nothing. A complete rejection whose findings are all follow-ups or P3s is
-published as an approval with them as residuals. A security finding blocks at any priority, and
-a test finding (rule 6, category `tests`) blocks without a trigger.
+block first, then the carried P2s, follow-ups, and P3 notes. For code and infra reviews
+(decision C-10586 part 1), only P0, P1, security findings (rule 2, at any priority), test
+findings (rule 6, category `tests`, without a trigger), and P2 findings on `security_paths.py`
+paths block. Non-security, non-rule-6 P2 findings outside `security_paths.py` carry in every
+round and become follow-up tickets filed by `claude-cto`. The recorder also enforces rules 1
+and 3: a blocking-rated P0-P2 finding blocks only when it gives all four `trigger` fields and
+an `origin`, and that origin is not `pre_existing` with `outside_obligation` evidence; any
+other P0-P2 finding is a follow-up that blocks nothing. A complete code or infra rejection
+whose findings are all carried P2s, follow-ups, or non-security P3s is published as an
+approval with them as residuals when the approval gates pass.
 
-- P2, blocks: a supported command fails on state our own writer leaves after an interrupted
+- P1 or `security_paths.py` P2, blocks: a supported command fails on state our own writer leaves after an interrupted
   write. P3: the same reader fails on a record built by hand with a field our writer never emits.
-- P2: a gate passes when GitHub reports a required check as `cancelled`. P3: the gate mishandles
+- P1, blocks: a gate passes when GitHub reports a required check as `cancelled`. P3: the gate mishandles
   a status value the GitHub API never sends.
-- P2: the diff adds a caller that reaches an old defect (`exposed`). P3: an old defect elsewhere
-  in a touched file whose code the diff does not change, reach or worsen, and that no criterion
+- P2 outside `security_paths.py`, carries in any round: a reachable non-security medium defect in ordinary code
+  (including one the diff exposes) is listed in the approval's residuals and ticketed by `claude-cto`. P3: an old
+  defect elsewhere in a touched file whose code the diff does not change, reach or worsen, and that no criterion
   covers (`pre_existing`).
-- P2: two writers that exist in the code update the same file without a lock. P3: a race that
-  needs a second writer nothing starts.
-- P2: a rule or skill tells the agent that loads it to run a wrong command. P3: hardening for an
-  input that no existing caller, config or data path produces ("fails if a future caller passes
-  `None`").
+- P1 or `security_paths.py` P2, blocks: two writers that exist in the code update the same file without a lock.
+  P3: a race that needs a second writer nothing starts.
+- P2 outside `security_paths.py`, carries (P1 if it breaks a gate): a rule or skill tells the agent that loads
+  it to run a wrong command. P3: hardening for an input that no existing caller, config or data path produces
+  ("fails if a future caller passes `None`").
 - Two follow-ups from real reviews, each first raised as a blocker. A request reader should
   classify a GraphQL rate-limit reply, but no caller of that reader sends GraphQL (machinery
   #2042 F1). A release-pause reader should validate the types of every task-record field and
@@ -129,17 +134,18 @@ shows it yielded no verdict or completed review. Active attempts and unverifiabl
 their reservation. The clean base merge, the repair round and the capability failure under
 [Recording the verdict](#recording-the-verdict) do not count against the cap.
 Scope closes after round 1. Later rounds check only open finding IDs, `not_applicable` evidence,
-and fix-diff regressions against the frozen contract; newly noticed pre-existing P2s that the PR
-and fix neither introduce, expose, nor worsen become owned follow-ups, while fix-exposed or
-worsened evidenced P2 regressions (subject to the final-round carry rule below) and P0, P1, and
-security findings still block, as does a §3 rule 6 test finding, including one on a test the fix
-adds or changes. On the final charged round, if every acceptance
-criterion is verified and no P0, P1, security finding (current or inherited), §3 rule 6
-test finding, or blocking P0/P1/security uncertainty ([§3](#3-findings)) remains open, the sealed reviewer issues APPROVE
-and names each carried P2 ID; on `security_paths.py` paths, carrying any P2 also requires an
-explicit exact-head `SECURITY_VERDICT: PASS` line from the qualified critical reviewer. Escalate
-to `claude-cto` if any P0, P1, security finding, rule 6 test finding, blocking uncertainty, or unmet acceptance
-criterion remains at the cap.
+and fix-diff regressions against the frozen contract; newly noticed pre-existing findings that
+the PR and fix neither introduce, expose, nor worsen become owned follow-ups, while P0, P1,
+security findings, §3 rule 6 test findings (including on tests the fix adds or changes), and
+P2 findings on `security_paths.py` paths still block. In every round, if every acceptance
+criterion is verified and no P0, P1, security finding (current or inherited), §3 rule 6 test
+finding, P2 finding on a `security_paths.py` path, or blocking P0/P1/security uncertainty
+([§3](#3-findings)) remains open, the reviewer issues APPROVE and names each carried P2 ID
+(and the recorder publishes a complete code or infra rejection containing only carried P2s,
+follow-ups, or P3s as APPROVED with them as residuals); on `security_paths.py` PRs, approval
+still requires an explicit exact-head `SECURITY_VERDICT: PASS` line from the qualified critical
+reviewer. Escalate to `claude-cto` if any P0, P1, security finding, rule 6 test finding,
+`security_paths.py` P2, blocking uncertainty, or unmet acceptance criterion remains at the cap.
 When the cap prevents the next required round, send the findings ledger, rounds used, and full
 PR head SHA to `claude-cto`. Name every unresolved blocker and its owner. The CTO may grant one
 additional charged round on that open PR. From the CTO launcher session, run
@@ -192,13 +198,16 @@ keep the worktree off Python's import path and load the installed recorder.
 - **Findings** use the `code-review-findings.v1` object. Each keeps a stable id (`F1`, `F2`, …)
   across rounds; the PR body ledger lists id, New or Pre-existing, blocking or not, and state.
   Blocking thresholds follow [§3](#3-findings). The recorder preserves the sealed reply. A
-  complete code or infra rejection whose findings are all non-security P3s or follow-ups
-  ([severity calibration](#3-findings)) is published as an approval with those IDs and
-  priorities as residuals when the reply clears the approval gates. Otherwise the rejection
-  stands, and its outcome requirement lists only the findings that block. Open P0, P1, and security findings or a blocked review prevent approval.
-- **Carried findings.** An APPROVE can carry eligible non-security P3s in any round and
-  eligible non-security P2s in the final round ([§4](#4-convergence)), never a rule 6 test
-  finding. Set each carried
+  complete code or infra rejection whose findings are all eligible carried P2s, follow-ups, or
+  non-security P3s ([severity calibration](#3-findings)) is published as an approval with those
+  IDs and priorities as residuals when the reply clears the approval gates. Otherwise the
+  rejection stands, and its outcome requirement lists only the findings that block. Open P0,
+  P1, security findings, §3 rule 6 test findings, P2 findings on `security_paths.py` paths, or
+  a blocked review prevent approval.
+- **Carried findings.** In every round, an APPROVE (including an upgraded code or infra reply
+  above) carries eligible non-security P3s and eligible non-security P2s outside
+  `security_paths.py` ([§3](#3-findings), [§4](#4-convergence)), never a security finding, a
+  §3 rule 6 test finding, or a P2 on a `security_paths.py` path. Set each carried
   ID's state in the PR ledger for the approved head to `carried, ticket pending (claude-cto)`.
   The PR can land as soon as it meets the other landing gates. In its cycle after merge,
   and before the next release, `claude-cto` files an owned `known-issue` ticket for each
