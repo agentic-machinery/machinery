@@ -504,8 +504,13 @@ def launcher(spec, invocation, task_file: Path, draft_fd: int | None = None, *,
     for path in declared_outputs(spec, invocation):
         argv += ["--output", str(path)]
     savant = spec.agent == "opencode" and spec.provider == SAVANT_PROVIDER
+    openai_api = False
+    if spec.agent == "opencode" and not savant:
+        from lu_machinery.dispatcher.providers import opencode
+
+        openai_api = opencode.is_openai_endpoint(spec.provider)
     if placement_launch is not None:
-        if spec.mode != "read-only" or savant or placement_state is None:
+        if spec.mode != "read-only" or savant or openai_api or placement_state is None:
             raise ValueError("placement_boundary_unsupported")
         argv += ["--placement-launch", str(placement_launch), "--placement-state", str(placement_state)]
         argv += [arg for network in placement_networks for arg in ("--placement-github-network", network)]
@@ -513,7 +518,13 @@ def launcher(spec, invocation, task_file: Path, draft_fd: int | None = None, *,
         # Every native read-only route (Claude, Codex, Cursor, OpenCode) gets its own task artifacts and final
         # Fleet delivery. Savant has no host broker, which the grant needs.
         argv.append("--task-artifacts")
-    if not savant:
+    if openai_api:
+        from lu_machinery.dispatcher.providers import opencode
+
+        # Only the selected account's validated key file enters the read-only view (read-only bind), never
+        # ~/.local/share/opencode/auth.json or another account's key file.
+        argv += ["--credential", str(opencode.openai_api_key_file(spec.provider))]
+    elif not savant:
         for path in credential_files(spec.agent, invocation.env):
             argv += ["--credential", str(path)]
     if spec.agent == "claude":

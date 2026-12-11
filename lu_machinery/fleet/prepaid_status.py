@@ -72,7 +72,7 @@ def _token_count(value: object) -> int | None:
     return value if type(value) is int and 0 <= value < 2**53 else None
 
 
-def _gemini_api_run_cost(record: Mapping[str, Any]) -> Decimal | None:
+def _opencode_step_tokens_cost(record: Mapping[str, Any], prices: tuple[Decimal, Decimal, Decimal]) -> Decimal | None:
     """OpenCode's summed step tokens: uncached input, output, reasoning and cache read/write, all disjoint.
 
     Only a ``done`` run's usage is complete: OpenCode reports tokens when a step finishes, so a run that
@@ -81,14 +81,12 @@ def _gemini_api_run_cost(record: Mapping[str, Any]) -> Decimal | None:
     true (and ``provider_terminal_status``) on it, and its usage is the same partial subtotal.
     """
     usage = record.get("usage")
-    if usage is None and isinstance(record.get("never_started_reason"), str) and record["never_started_reason"]:
+    if _never_started(record):
         return Decimal(0)
     if not isinstance(usage, dict) or record.get("status") != "done":
         return None
     if record.get("provider_terminal_failure") is not False or "provider_terminal_status" in record:
         return None
-    # The endpoint serves one model (its dispatch refuses any other), so the endpoint sets the price.
-    prices = _GEMINI_API_PRICES
     cache = usage.get("cache", {})
     if not isinstance(cache, dict):
         return None
@@ -98,8 +96,24 @@ def _gemini_api_run_cost(record: Mapping[str, Any]) -> Decimal | None:
     if any(count is None for count in tokens):
         return None
     uncached, output, reasoning, cache_read, cache_write = cast("tuple[int, int, int, int, int]", tokens)
-    # A cache write is billed as input; the price table's output price includes thinking.
+    # A cache write is billed as input; the price table's output price includes thinking/reasoning.
     return ((uncached + cache_write) * prices[0] + cache_read * prices[1] + (output + reasoning) * prices[2]) / 1_000_000
+
+
+def _gemini_api_run_cost(record: Mapping[str, Any]) -> Decimal | None:
+    # The endpoint serves one model (its dispatch refuses any other), so the endpoint sets the price.
+    return _opencode_step_tokens_cost(record, _GEMINI_API_PRICES)
+
+
+def _openai_api_run_cost(record: Mapping[str, Any]) -> Decimal | None:
+    if _never_started(record):
+        return Decimal(0)
+    model = record.get("resolved_model") if record.get("resolved_model_known") is True else record.get("model")
+    key = model.removeprefix("openai/") if isinstance(model, str) else None
+    prices = _CODEX_API_PRICES.get(key) if isinstance(key, str) else None
+    if prices is None:
+        return None
+    return _opencode_step_tokens_cost(record, prices)
 
 
 def _metered_run(path: Path, record: Mapping[str, Any], cost: Decimal | None) -> _CodexApiRun:
@@ -113,10 +127,14 @@ def _metered_run(path: Path, record: Mapping[str, Any], cost: Decimal | None) ->
 
 
 def _codex_api_run(path: Path, record: Mapping[str, Any] | None) -> _CodexApiRun:
-    """The run one record version contributes to the estimate, or None when it is no codex API run."""
-    if not record or record.get("agent") != "codex" or record.get("codex_account") not in ("api", "a-api"):
+    """The run one record version contributes to account a's OpenAI API credit estimate, or None."""
+    if not record:
         return None
-    return _metered_run(path, record, _codex_api_run_cost(record))
+    if record.get("agent") == "codex" and record.get("codex_account") in ("api", "a-api"):
+        return _metered_run(path, record, _codex_api_run_cost(record))
+    if record.get("agent") == "opencode" and record.get("provider") == "openai-a":
+        return _metered_run(path, record, _openai_api_run_cost(record))
+    return None
 
 
 def _credit_row(source: str, price_date: str, now: datetime) -> dict[str, Any]:
@@ -265,6 +283,59 @@ def codex_api_credit_estimate(
                            budget=budget, alert_fraction=alert_fraction, run_of=_codex_api_run)
 
 
+def _bound_opencode_credit_estimate(
+    tasks_dir: Path,
+    *,
+    now: datetime,
+    account: str,
+    meter_prefix: str,
+    price_date: str,
+    load_binding: Callable[[str, Mapping[str, str] | None], Any],
+    match_cost: Callable[[Mapping[str, Any]], tuple[bool, Decimal | None]],
+    environ: Mapping[str, str] | None = None,
+    launching_task_id: str | None = None,
+) -> dict[str, Any]:
+    now = now.astimezone(UTC)
+    row = _credit_row(GEMINI_API_ESTIMATE_SOURCE, price_date, now)
+    try:
+        binding = load_binding(account, environ)
+    except ValueError:
+        row["balance_probe_state"] = "binding_unavailable"
+        return row
+    row["reference_budget_usd"] = float(binding.budget_usd)
+    row["valid_until"] = binding.valid_until.isoformat()
+    since = binding.observed_at
+    if now.date() > binding.valid_until:
+        row["balance_probe_state"] = "credit_validity_ended"
+        return row
+
+    def run_of(path: Path, record: Mapping[str, Any] | None) -> _CodexApiRun:
+        if not record:
+            return None
+        matched, cost = match_cost(record)
+        if not matched:
+            return None
+        if (launching_task_id is not None and record.get("task_id") == launching_task_id
+                and record.get("status") == "spawning" and record.get("usage") is None):
+            return None
+        metered = _metered_run(path, record, cost)
+        if metered is not None and metered[0] is not None and metered[0] < since:
+            finished = parse_utc_timestamp(record.get("finished_at"))
+            if finished is None or finished > since:
+                # Part of this run's spend may postdate the Billing reading: unpriced from the reading on.
+                return since, metered[1], None
+        return metered
+
+    # Each record's projection depends on the reading instant and, for a launch check, on the launching task,
+    # so both are part of the projection cache key.
+    meter = f"{meter_prefix}:{account}:{since.isoformat()}"
+    if launching_task_id is not None:
+        meter += f":launch:{launching_task_id}"
+    return _estimate_spend(row, meter, tasks_dir, now=now, since=since,
+                           budget=binding.budget_usd, alert_fraction=_GEMINI_API_ALERT_FRACTION, run_of=run_of,
+                           always_read=lambda: _active_records(tasks_dir))
+
+
 def gemini_api_credit_estimate(
     tasks_dir: Path, *, now: datetime, account: str, environ: Mapping[str, str] | None = None,
     launching_task_id: str | None = None,
@@ -282,46 +353,53 @@ def gemini_api_credit_estimate(
     """
     from lu_machinery.dispatcher.providers.opencode import GEMINI_ENDPOINTS, gemini_api_binding
 
-    now = now.astimezone(UTC)
-    row = _credit_row(GEMINI_API_ESTIMATE_SOURCE, GEMINI_API_PRICE_DATE, now)
     endpoints = [name for name, label in GEMINI_ENDPOINTS.items() if label == account]
     if len(endpoints) != 1:
+        row = _credit_row(GEMINI_API_ESTIMATE_SOURCE, GEMINI_API_PRICE_DATE, now.astimezone(UTC))
         row["balance_probe_state"] = "binding_unavailable"
         return row
-    try:
-        binding = gemini_api_binding(account, environ)
-    except ValueError:
+    target = endpoints[0]
+
+    def match_cost(record: Mapping[str, Any]) -> tuple[bool, Decimal | None]:
+        if record.get("agent") == "opencode" and record.get("provider") == target:
+            return True, _gemini_api_run_cost(record)
+        return False, None
+
+    return _bound_opencode_credit_estimate(
+        tasks_dir, now=now, account=account, meter_prefix="gemini", price_date=GEMINI_API_PRICE_DATE,
+        load_binding=gemini_api_binding, match_cost=match_cost, environ=environ, launching_task_id=launching_task_id,
+    )
+
+
+def openai_api_credit_estimate(
+    tasks_dir: Path, *, now: datetime, account: str, environ: Mapping[str, str] | None = None,
+    launching_task_id: str | None = None,
+) -> dict[str, Any]:
+    """One account's OpenAI API credit left for ``opencode --provider openai-<account>``.
+
+    Account ``a`` shares its credit pool (``codex:a:api_credit``) with ``codex --codex-account api``, so both
+    routes count against its estimate. Account ``b`` draws ``codex:b:api_credit`` through ``openai-b``.
+    """
+    from lu_machinery.dispatcher.providers.opencode import OPENAI_ENDPOINTS, openai_api_binding
+
+    endpoints = [name for name, label in OPENAI_ENDPOINTS.items() if label == account]
+    if len(endpoints) != 1:
+        row = _credit_row(CODEX_API_ESTIMATE_SOURCE, CODEX_API_PRICE_DATE, now.astimezone(UTC))
         row["balance_probe_state"] = "binding_unavailable"
         return row
-    row["reference_budget_usd"] = float(binding.budget_usd)
-    row["valid_until"] = binding.valid_until.isoformat()
-    since = binding.observed_at
-    if now.date() > binding.valid_until:
-        row["balance_probe_state"] = "credit_validity_ended"
-        return row
+    target = endpoints[0]
 
-    def run_of(path: Path, record: Mapping[str, Any] | None) -> _CodexApiRun:
-        if not record or record.get("agent") != "opencode" or record.get("provider") != endpoints[0]:
-            return None
-        if (launching_task_id is not None and record.get("task_id") == launching_task_id
-                and record.get("status") == "spawning" and record.get("usage") is None):
-            return None
-        metered = _metered_run(path, record, _gemini_api_run_cost(record))
-        if metered is not None and metered[0] is not None and metered[0] < since:
-            finished = parse_utc_timestamp(record.get("finished_at"))
-            if finished is None or finished > since:
-                # Part of this run's spend may postdate the Billing reading: unpriced from the reading on.
-                return since, metered[1], None
-        return metered
+    def match_cost(record: Mapping[str, Any]) -> tuple[bool, Decimal | None]:
+        if record.get("agent") == "opencode" and record.get("provider") == target:
+            return True, _openai_api_run_cost(record)
+        if account == "a" and record.get("agent") == "codex" and record.get("codex_account") in ("api", "a-api"):
+            return True, _codex_api_run_cost(record)
+        return False, None
 
-    # Each record's projection depends on the reading instant and, for a launch check, on the launching task,
-    # so both are part of the projection cache key.
-    meter = f"gemini:{account}:{since.isoformat()}"
-    if launching_task_id is not None:
-        meter += f":launch:{launching_task_id}"
-    return _estimate_spend(row, meter, tasks_dir, now=now, since=since,
-                           budget=binding.budget_usd, alert_fraction=_GEMINI_API_ALERT_FRACTION, run_of=run_of,
-                           always_read=lambda: _active_records(tasks_dir))
+    return _bound_opencode_credit_estimate(
+        tasks_dir, now=now, account=account, meter_prefix="openai", price_date=CODEX_API_PRICE_DATE,
+        load_binding=openai_api_binding, match_cost=match_cost, environ=environ, launching_task_id=launching_task_id,
+    )
 
 
 def _active_records(tasks_dir: Path) -> Iterable[tuple[Path, Mapping[str, Any]]]:
@@ -367,6 +445,7 @@ _CLAUDE_GEO = {"global": Decimal(1), "us": Decimal("1.1")}
 CREDIT_POOL_ACCOUNTS = {
     "codex": {"api": frozenset({"api", "a-api"})},
     "claude": {"kk": frozenset({"kk"}), "szb": frozenset({"szb"})},
+    "opencode": {"b": frozenset({"openai-b"})},
 }
 # What one task-record file version adds to the credit pools: (agent, dispatch label, start, run identity,
 # cost or None when it cannot be priced, cost is a lower bound), or None. Keyed by path and stat stamp.
@@ -414,6 +493,16 @@ def _credit_run(path: Path, record: Mapping[str, Any] | None) -> _CreditRun:
     if not record or record.get("status") not in TERMINAL:
         return None  # not a run, or still in flight: its usage is not final yet
     agent = record.get("agent")
+    if agent == "opencode":
+        provider = record.get("provider")
+        started = parse_utc_timestamp(record.get("started_at"))
+        if started is None or provider not in ("openai-a", "openai-b"):
+            return None
+        run = (str(record.get("task_id") or path.stem), str(record.get("run_nonce") or started.isoformat()))
+        if provider == "openai-a":
+            # Account a's OpenAI API credits (codex:a:api_credit) are shared with codex --codex-account api.
+            return "codex", "api", started, run, _openai_api_run_cost(record), False
+        return "opencode", "b", started, run, _openai_api_run_cost(record), False
     accounts = CREDIT_POOL_ACCOUNTS.get(agent) if isinstance(agent, str) else None
     recorded = record.get(f"{agent}_account") if accounts else None
     label = next((label for label, names in (accounts or {}).items()

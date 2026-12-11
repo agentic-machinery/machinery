@@ -1225,3 +1225,443 @@ def test_gemini_dry_run_resolves_endpoint_and_model_and_never_prints_the_key(gem
     for secret in (*gemini_bound.keys.values(), *(entry["key_file"] for entry in gemini_bound.accounts.values())):
         assert secret not in text
     assert store.read("gem-dry", missing_ok=True) is None  # a dry run creates no task record
+
+
+# --- OpenAI API endpoints: OpenAI models on one account's paid key and its monthly API credits (#2549) ----------
+
+OPENAI_ROUTE = "openai/gpt-6.2-sol"
+OPENAI_FLAGS = ("--agent", "opencode", "--model", "gpt-6.2-sol")
+
+
+@pytest.fixture
+def openai_bound(tmp_path, monkeypatch):
+    """Both OpenAI accounts bound to synthetic keys, each with a fresh fixture credit grant."""
+    secrets = tmp_path / "openai-secrets"
+    secrets.mkdir(mode=0o700)
+    keys = {}
+    accounts = {}
+    for account in ("a", "b"):
+        key_file = secrets / f"fixture-openai-{account}.key"
+        keys[account] = f"sk-fixture-openai-credential-{account}-0123456789"
+        key_file.write_text(keys[account] + "\n", encoding="ascii")
+        key_file.chmod(0o600)
+        observed = datetime.now(UTC) - timedelta(minutes=1)
+        accounts[account] = {
+            "key_file": str(key_file),
+            "budget_usd": 200,
+            "observed_at": observed.isoformat().replace("+00:00", "Z"),
+            "valid_until": (observed.date() + timedelta(days=30)).isoformat(),
+        }
+    binding = tmp_path / "openai_api_accounts.json"
+    binding.write_text(json.dumps({"schema_version": 1, "accounts": accounts}), encoding="utf-8")
+    binding.chmod(0o600)
+    monkeypatch.setenv("LU_OPENAI_API_ACCOUNTS_FILE", str(binding))
+    monkeypatch.setenv("LU_TASKS_DIR", str(tmp_path / "tasks"))
+    (tmp_path / "tasks").mkdir(exist_ok=True)
+    monkeypatch.setattr(opencode, "_project_config", lambda *a: [])
+    monkeypatch.setattr(
+        opencode, "_resolved_config",
+        lambda env, content=opencode._OPENROUTER_CONFIG: json.loads(content),
+    )
+    monkeypatch.setattr(opencode, "_agent_rules", _launch_rules)
+    return SimpleNamespace(keys=keys, binding=binding, accounts=accounts, tasks=tmp_path / "tasks")
+
+
+def _openai_spec(spec, account="b", **changes):
+    return replace(
+        spec, provider=f"openai-{account}", model="gpt-6.2-sol", effort=None,
+        options={}, **{"mode": "read-only", **changes},
+    )
+
+
+def _bind_openai(openai_bound, account="b", **changes):
+    accounts = {**openai_bound.accounts, account: {**openai_bound.accounts[account], **changes}}
+    openai_bound.binding.write_text(json.dumps({"schema_version": 1, "accounts": accounts}), encoding="utf-8")
+
+
+def _openai_run(tasks, name, started, provider="openai-b", **overrides):
+    record = {
+        "schema_version": 2,
+        "task_id": name,
+        "run_nonce": f"fixture-{name}",
+        "agent": "opencode",
+        "provider": provider,
+        "model": "gpt-6.2-sol",
+        "status": "done",
+        "started_at": started.isoformat(),
+        "usage": {
+            "input": 1_000_000,
+            "output": 100_000,
+            "reasoning": 100_000,
+            "cache": {"read": 1_000_000, "write": 0},
+        },
+        "provider_terminal_failure": False,
+        **overrides,
+    }
+    (tasks / f"{name}.json").write_text(json.dumps(record), encoding="utf-8")
+
+
+@pytest.mark.parametrize("account", ["a", "b"])
+@pytest.mark.parametrize("mode", ["read-only", "workspace-write"])
+def test_openai_build_pins_sol_on_openai_without_leaking_key_in_env_or_argv(spec, openai_bound, account, mode):
+    """Defect classes (#2549 AC-01..03): a run reaching another provider/model, accounts crossed, or the raw
+    synthetic key appearing in argv, child env, or ambient env."""
+    ambient = {
+        "PATH": "/fixture/bin",
+        "DEEPSEEK_API_KEY": "fixture-deepseek",
+        "OPENAI_API_KEY": "fixture-ambient-openai",
+        "CODEX_API_KEY": "fixture-ambient-codex",
+        "OPENROUTER_API_KEY": "fixture-ambient-openrouter",
+        "OPENCODE_AUTH_CONTENT": json.dumps({"openai": {"type": "api", "key": "fixture-saved-login"}}),
+    }
+    invocation = runtime_context.build(_openai_spec(spec, account, mode=mode), ambient)
+    argv = invocation.argv
+    assert argv[argv.index("--model") + 1] == OPENAI_ROUTE
+    assert argv[argv.index("--variant") + 1] == "high"
+    assert argv[argv.index("--title") + 1] == "OpenAI API run"
+    assert argv[argv.index("--agent") + 1] == "build"
+    assert ("--auto" in argv) is (mode == "workspace-write")
+    config = json.loads(invocation.env["OPENCODE_CONFIG_CONTENT"])
+    assert config["enabled_providers"] == ["openai"]
+    assert config["model"] == config["small_model"] == OPENAI_ROUTE
+    assert {agent["model"] for agent in config["agent"].values()} == {OPENAI_ROUTE}
+    key_file = openai_bound.accounts[account]["key_file"]
+    provider_block = config["provider"]["openai"]
+    assert provider_block["whitelist"] == ["gpt-6.2-sol"]
+    assert provider_block["options"] == {"apiKey": "{file:" + key_file + "}"}
+    assert provider_block["models"]["gpt-6.2-sol"]["reasoning"] is True
+    assert provider_block["models"]["gpt-6.2-sol"]["tool_call"] is True
+    env = invocation.env
+    assert env["OPENCODE_AUTH_CONTENT"] == "{}"
+    assert json.loads(env["OPENCODE_PERMISSION"])["task"] == "deny"
+    if mode == "read-only":
+        assert json.loads(env["OPENCODE_PERMISSION"])["edit"] == "deny"
+        assert env["OPENCODE_PURE"] == "1"
+        assert config["share"] == "disabled"
+    for secret in (*openai_bound.keys.values(), "fixture-saved-login"):
+        assert secret not in json.dumps(env) and secret not in json.dumps(argv)
+    assert not {"DEEPSEEK_API_KEY", "OPENAI_API_KEY", "CODEX_API_KEY", "OPENROUTER_API_KEY"} & set(env)
+    assert env["PATH"] == "/fixture/bin"
+
+
+@pytest.mark.parametrize(("effort", "variant"), [("medium", "medium"), ("high", "high")])
+def test_openai_build_maps_catalog_efforts_to_reasoning_variants(spec, openai_bound, effort, variant):
+    """Defect class: a supported catalog effort fails to map to the matching OpenCode variant."""
+    invocation = opencode.build(replace(_openai_spec(spec), effort=effort), {})
+    assert invocation.argv[invocation.argv.index("--variant") + 1] == variant
+
+
+@pytest.mark.parametrize("effort", ["low", "xhigh", "max", "HIGH"])
+def test_openai_refuses_unsupported_effort_at_admission_and_build(spec, openai_bound, effort):
+    """Defect class: an effort outside gpt-6.2-sol's catalog list silently maps to another effort."""
+    with pytest.raises(ValueError, match="opencode_effort_refused: openai-b does not offer effort"):
+        opencode.build(replace(_openai_spec(spec), effort=effort), {})
+    refusal = opencode.endpoint_refusal("openai-b", effort=effort)
+    assert refusal is not None and refusal.startswith("opencode_effort_refused:")
+
+
+@pytest.mark.parametrize("options", [
+    {"review_profile": "infra"},
+    {"risk": "critical"},
+    {"require_review_verdict": "True"},
+    {"research_role": "review"},
+    {"research_role": "advisory"},
+    {"advisory_role": "bounded_advisory_envelope"},
+    {"research_role": "orchestration"},
+])
+def test_openai_route_refuses_review_advice_and_driving(spec, openai_bound, options):
+    """Defect class (#2549 non-goal): the OpenAI API route runs review of record, advice or driving."""
+    bad = replace(_openai_spec(spec), options=options)
+    refusal = opencode.endpoint_refusal("openai-b", spec=bad)
+    assert refusal is not None and refusal.startswith("openai_api_role_refused:")
+    with pytest.raises(ValueError, match="openai_api_role_refused"):
+        opencode.build(bad, {})
+
+
+def test_openai_route_admits_non_review_with_unused_cli_selectors(spec, openai_bound):
+    """Defect class: stringified empty/False CLI selectors falsely trigger review typing."""
+    options = {"subject_seat": "[]", "subject_family": "[]", "require_review_verdict": "False"}
+    assert opencode.build(replace(_openai_spec(spec), options=options), {}).argv
+
+
+@pytest.mark.parametrize("model", ["deepseek-v4.1-flash", "gemini-4-neon-high", "claude-opus-5-5", "gpt-6.2-astra"])
+def test_openai_route_refuses_unadmitted_models_at_admission_and_build(spec, openai_bound, model):
+    """Defect class: an unadmitted model runs on the OpenAI API key endpoint."""
+    bad = replace(_openai_spec(spec), model=model)
+    refusal = opencode.endpoint_refusal("openai-b", spec=bad)
+    assert refusal is not None and refusal.startswith("openai_api_model_refused:")
+    with pytest.raises(ValueError, match="openai_api_model_refused"):
+        opencode.build(bad, {})
+
+
+def test_openai_route_refuses_danger_mode(spec, openai_bound):
+    """Defect class: an unsupported execution mode bypasses the mode gate on the OpenAI API route."""
+    bad = replace(_openai_spec(spec), mode="danger")
+    refusal = opencode.endpoint_refusal("openai-b", spec=bad)
+    assert refusal is not None and refusal.startswith("openai_api_mode_refused:")
+    with pytest.raises(ValueError, match="openai_api_mode_refused"):
+        opencode.build(bad, {})
+
+
+def test_openai_refuses_a_prompt_carrying_the_key(spec, openai_bound):
+    """Defect class (#2549 AC-03): the configured API key leaks into the prompt or refusal message."""
+    spec.prompt_file.write_text(f"echo {openai_bound.keys['b']}\n", encoding="utf-8")
+    with pytest.raises(ValueError, match="openai_api_prompt_refused") as caught:
+        opencode.build(_openai_spec(spec), {})
+    assert openai_bound.keys["b"] not in str(caught.value)
+
+
+@pytest.mark.parametrize("case", [
+    "absent", "unbound", "key_mode", "key_missing", "key_empty", "key_symlink",
+    "bad_budget", "bad_date", "naive_instant", "extra_field", "no_validity",
+    "validity_before_grant", "key_path_brace",
+])
+def test_openai_endpoint_without_usable_binding_refuses_with_typed_code_and_no_secret(openai_bound, case):
+    """Defect classes (#2549 AC-01, AC-03): an unbound or invalid binding still dispatches, falls back to the
+    other account, or leaks the key path or value in the refusal."""
+    key_file = Path(openai_bound.accounts["b"]["key_file"])
+    if case == "absent":
+        openai_bound.binding.unlink()
+    elif case == "unbound":
+        openai_bound.binding.write_text(
+            json.dumps({"schema_version": 1, "accounts": {"a": openai_bound.accounts["a"]}}),
+            encoding="utf-8",
+        )
+    elif case == "key_mode":
+        key_file.chmod(0o644)
+    elif case == "key_missing":
+        key_file.unlink()
+    elif case == "key_empty":
+        key_file.write_text("\n", encoding="ascii")
+    elif case == "key_symlink":
+        target = key_file.with_name("real-b.key")
+        key_file.rename(target)
+        key_file.symlink_to(target)
+    elif case == "bad_budget":
+        _bind_openai(openai_bound, budget_usd=0)
+    elif case == "bad_date":
+        _bind_openai(openai_bound, observed_at="tomorrow")
+    elif case == "naive_instant":
+        _bind_openai(openai_bound, observed_at="2026-12-11T12:00:00")
+    elif case == "key_path_brace":
+        _bind_openai(openai_bound, key_file=str(key_file.parent / "fixture}.key"))
+    elif case == "no_validity":
+        openai_bound.accounts["b"].pop("valid_until")
+        _bind_openai(openai_bound)
+    elif case == "validity_before_grant":
+        _bind_openai(openai_bound, valid_until="2000-01-01")
+    else:
+        _bind_openai(openai_bound, account_email="fixture")
+    refusal = opencode.endpoint_refusal("openai-b")
+    assert refusal is not None and refusal.startswith("opencode_endpoint_no_access: openai-b: openai_api_refused:")
+    assert str(key_file) not in refusal and openai_bound.keys["b"] not in refusal
+    if case != "absent":
+        assert opencode.endpoint_refusal("openai-a") is None
+
+
+@pytest.mark.parametrize("inherited", [
+    {"options": {"apiKey": "fixture-other-account"}},
+    {"options": {"baseURL": "https://fixture.invalid/v1"}},
+    {"options": {"headers": {"authorization": "Bearer fixture-other"}}},
+    {"models": {"gpt-6.2-sol": {"options": {"fixture": True}}}},
+])
+def test_openai_endpoint_refuses_inherited_provider_options(openai_bound, monkeypatch, inherited):
+    """Defect class: an inherited OpenAI provider option overrides the bound key or base URL."""
+    def resolved(env, content=opencode._OPENROUTER_CONFIG):
+        config = json.loads(content)
+        config["provider"]["openai"] = {**config["provider"]["openai"], **inherited}
+        return config
+
+    monkeypatch.setattr(opencode, "_resolved_config", resolved)
+    refusal = opencode.endpoint_refusal("openai-b")
+    assert refusal == "opencode_endpoint_config_conflict: openai-b: the openai provider block is overridden"
+    assert "fixture-other" not in refusal
+
+
+def test_openai_config_and_agent_probes_never_carry_key_reference(spec, openai_bound, monkeypatch):
+    """Defect class (#2549 AC-03): admission or subagent probes pass the key or its file reference to a subprocess."""
+    seen_config: list[str] = []
+    seen_agent_env: list[str] = []
+    monkeypatch.setattr(
+        opencode, "_resolved_config",
+        lambda env, content=opencode._OPENROUTER_CONFIG: seen_config.append(content) or json.loads(content),
+    )
+    monkeypatch.setattr(
+        opencode, "_agent_rules",
+        lambda env, cwd: seen_agent_env.append(env.get("OPENCODE_CONFIG_CONTENT", "")) or _launch_rules(env, cwd),
+    )
+    assert opencode.endpoint_refusal("openai-b") is None
+    assert opencode.build(_openai_spec(spec), {}).argv
+    for payload in (*seen_config, *seen_agent_env):
+        assert "{file:" not in payload and openai_bound.keys["b"] not in payload
+
+
+def test_openai_build_refuses_inherited_subagent_permission(spec, openai_bound, monkeypatch):
+    """Defect class: an inherited OpenCode agent permission re-enables subagents whose spend is unmetered."""
+    monkeypatch.setattr(
+        opencode, "_agent_rules",
+        lambda env, cwd: _launch_rules(env, cwd, inherited=[{"permission": "task", "action": "allow", "pattern": "*"}]),
+    )
+    with pytest.raises(ValueError, match="openai_api_config_refused"):
+        opencode.build(_openai_spec(spec), {})
+
+
+def test_agent_rules_falls_back_to_home_for_uncreated_dry_run_worktree(tmp_path, monkeypatch):
+    """Defect class: --dry-run plans a worktree path before git creates it, causing _agent_rules to fail with
+    FileNotFoundError on cwd and refuse every real Gemini/OpenAI dry-run."""
+    seen_cwds: list[Path] = []
+
+    def fake_run(cmd, *, env, cwd, **_kwargs):
+        seen_cwds.append(Path(cwd))
+        return SimpleNamespace(returncode=0, stdout=json.dumps({"name": "build", "mode": "primary", "permission": []}))
+
+    monkeypatch.setattr(opencode.subprocess, "run", fake_run)
+    home = tmp_path / "home"
+    home.mkdir()
+    missing_wt = tmp_path / "planned-worktree"
+    assert _unpatched_agent_rules({"HOME": str(home)}, missing_wt) == []
+    existing_wt = tmp_path / "existing-worktree"
+    existing_wt.mkdir()
+    assert _unpatched_agent_rules({"HOME": str(home)}, existing_wt) == []
+    assert seen_cwds == [home, existing_wt]
+
+
+def test_openai_endpoint_refuses_unknown_expired_or_spent_credit(spec, openai_bound):
+    """Defect classes: unknown, expired or below-floor credit still dispatches; account a omits codex api spend;
+    or spawn counts its own pre-launch spawning record."""
+    now = datetime.now(UTC)
+    assert opencode.endpoint_refusal("openai-b") is None
+    # Launching task's own spawning record is exempt during build, but blocks other callers.
+    _openai_run(openai_bound.tasks, "oc", now, status="spawning", usage=None)
+    assert opencode.build(_openai_spec(spec), {}).argv
+    assert opencode.endpoint_refusal("openai-b") == (
+        "opencode_endpoint_balance_unknown: openai-b estimated credit could not be read"
+    )
+    assert opencode.endpoint_refusal("openai-a") is None
+    (openai_bound.tasks / "oc.json").unlink()
+
+    # 1M uncached ($2) + 1M cached ($0.10) + 200k output+reasoning ($2) = $4.10 per run; 48 runs = $196.80 spent of $200.
+    for index in range(48):
+        _openai_run(openai_bound.tasks, f"spent-{index}", now)
+    assert opencode.endpoint_refusal("openai-b") == (
+        "opencode_endpoint_below_floor: openai-b estimated credit $3.20 is below the $5.00 floor"
+    )
+
+    # Account a's estimate also counts codex --codex-account api spend from the shared codex:a:api_credit pool.
+    codex_run = {
+        "schema_version": 2,
+        "task_id": "codex-a-shared",
+        "run_nonce": "fixture-codex-a",
+        "agent": "codex",
+        "codex_account": "api",
+        "model": "gpt-6.2-sol",
+        "status": "done",
+        "started_at": now.isoformat(),
+        "usage": {"input_tokens": 50_000_000, "cached_input_tokens": 0, "output_tokens": 9_600_000},
+    }
+    (openai_bound.tasks / "codex-a-shared.json").write_text(json.dumps(codex_run), encoding="utf-8")
+    assert opencode.endpoint_refusal("openai-a") == (
+        "opencode_endpoint_below_floor: openai-a estimated credit $4.00 is below the $5.00 floor"
+    )
+
+    # Expired validity reads unknown and refuses.
+    _bind_openai(openai_bound, account="b", observed_at="2000-01-01T00:00:00Z", valid_until="2000-02-01")
+    assert opencode.endpoint_refusal("openai-b") == (
+        "opencode_endpoint_balance_unknown: openai-b estimated credit could not be read"
+    )
+
+
+def test_openai_dispatch_records_pool_and_account_in_read_only_and_write_modes_without_key(
+    openai_bound, dispatch, capsys, monkeypatch,
+):
+    """Defect classes (#2549 AC-01..03): task record omits credit pool/account, workspace-write drops owned paths,
+    or the key/path appears in the task record or CLI output."""
+    monkeypatch.setattr(git, "verification_origin", lambda _path: "https://github.com/example/public.git")
+    monkeypatch.setattr(store, "capture_task_start_remote_refs", lambda record: record.setdefault("task_start_remote_refs", {}))
+    ro_record = dispatch(*OPENAI_FLAGS, "--provider", "openai-b", "--mode", "read-only", task_id="oai-ro")
+    assert (ro_record["agent"], ro_record["provider"], ro_record["model"], ro_record["mode"]) == (
+        "opencode", "openai-b", "gpt-6.2-sol", "read-only",
+    )
+    assert (ro_record["openai_account"], ro_record["credit_pool"]) == ("b", "codex:b:api_credit")
+
+    ws_record = dispatch(
+        *OPENAI_FLAGS, "--provider", "openai-a", "--mode", "workspace-write",
+        "--research-role", "implementation", "--owned-path", "lu_machinery/dispatcher/",
+        task_id="oai-ws",
+    )
+    assert (ws_record["provider"], ws_record["openai_account"], ws_record["credit_pool"]) == (
+        "openai-a", "a", "codex:a:api_credit",
+    )
+    assert ws_record["owned_paths"] == ["lu_machinery/dispatcher/"]
+
+    text = json.dumps(ro_record) + json.dumps(ws_record) + capsys.readouterr().err
+    for secret in (*openai_bound.keys.values(), *(e["key_file"] for e in openai_bound.accounts.values())):
+        assert secret not in text
+
+
+def test_openai_dry_run_shows_endpoint_and_pool_without_key_and_creates_no_record(openai_bound, dispatch, capsys):
+    """Defect class (#2549 Verify/AC-03): dry-run omits endpoint/pool, creates a record, or leaks key material."""
+    assert cli.main([
+        "dispatch", *OPENAI_FLAGS, "--provider", "openai-b", "--task-id", "oai-dry",
+        "--mode", "read-only", "--prompt", "Reply with exactly: ready", "--dry-run",
+    ]) == 0
+    out = capsys.readouterr()
+    plan = json.loads(out.out)
+    assert (plan["provider"], plan["openai_account"], plan["credit_pool"], plan["model"]) == (
+        "openai-b", "b", "codex:b:api_credit", "gpt-6.2-sol",
+    )
+    text = out.out + out.err
+    for secret in (*openai_bound.keys.values(), *(e["key_file"] for e in openai_bound.accounts.values())):
+        assert secret not in text
+    assert store.read("oai-dry", missing_ok=True) is None
+
+
+@pytest.mark.parametrize("selected", [*sorted(opencode.OPENAI_ENDPOINTS), "configured default"])
+def test_openai_dispatch_is_never_offered_to_a_peer(openai_bound, funded, dispatch, monkeypatch, selected):
+    """Defect class: a public OpenAI API-key run is offered to a peer that has no host binding."""
+    if selected == "configured default":
+        real = opencode.endpoint
+        monkeypatch.setattr(opencode, "endpoint", lambda provider: real(provider or "openai-b"))
+    resolve = git.resolve_repo
+    monkeypatch.setattr(git, "resolve_repo", lambda key: (
+        lambda found: (found[0], {**found[1], "role": "public-code"}))(resolve(key)))
+    offered: list[bool] = []
+    plan = cli.host_admission.plan_placement
+    monkeypatch.setattr(
+        cli.host_admission, "plan_placement",
+        lambda *a, **k: offered.append(k["eligible"]) or plan(*a, **k),
+    )
+    provider = () if selected == "configured default" else ("--provider", selected)
+    dispatch(*OPENAI_FLAGS, *provider, "--mode", "read-only", task_id="oai-peer")
+    dispatch("--provider", "deepseek", task_id="oai-control")
+    assert offered == [False, True]
+
+
+def test_openai_write_boundary_launcher_mounts_only_selected_key_file(spec, openai_bound, tmp_path, monkeypatch):
+    """Defect classes (#2549 AC-01, AC-03): read-only boundary omits the bound key file, exposes opencode
+    auth.json or the other account's key file, leaks the raw key into launcher argv, or allows peer placement."""
+    from lu_machinery.dispatcher import write_boundary
+
+    fake_bin = tmp_path / "bin"
+    fake_bin.mkdir()
+    fake_opencode = fake_bin / "opencode"
+    fake_opencode.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    fake_opencode.chmod(0o755)
+    fake_auth = tmp_path / ".local" / "share" / "opencode" / "auth.json"
+    fake_auth.parent.mkdir(parents=True)
+    fake_auth.write_text('{"openai":{"type":"api","key":"should-stay-hidden"}}', encoding="utf-8")
+
+    ro_spec = _openai_spec(spec, account="b", mode="read-only")
+    invocation = opencode.build(ro_spec, {"PATH": str(fake_bin), "HOME": str(tmp_path)})
+    argv = write_boundary.launcher(ro_spec, invocation, tmp_path / "task.json")
+    creds = [argv[i + 1] for i, token in enumerate(argv[:-1]) if token == "--credential"]
+    assert creds == [str(Path(openai_bound.accounts["b"]["key_file"]).resolve())]
+    assert str(fake_auth) not in creds
+    assert openai_bound.accounts["a"]["key_file"] not in creds
+    for secret in openai_bound.keys.values():
+        assert secret not in json.dumps(argv)
+    with pytest.raises(ValueError, match="placement_boundary_unsupported"):
+        write_boundary.launcher(
+            ro_spec, invocation, tmp_path / "task.json",
+            placement_launch=1, placement_state=tmp_path,
+        )

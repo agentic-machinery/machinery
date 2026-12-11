@@ -94,6 +94,10 @@ opencode:
     # Gemini API credits (owner order 2026-12-10); one endpoint per account, never pooled.
     gemini-a: google/gemini-4-neon
     gemini-b: google/gemini-4-neon
+    # OpenAI models on one account's paid OpenAI API key and its monthly API credits
+    # (owner order 2026-12-11, #2549); one endpoint per account, never pooled.
+    openai-a: openai/gpt-6.2-sol
+    openai-b: openai/gpt-6.2-sol
   openrouter_providers:
     - fireworks/us
     - baseten/us
