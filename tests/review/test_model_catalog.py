@@ -1239,9 +1239,9 @@ def assert_frozen_surfaces(actual, *, surfaces):
                 ("models", "gemini-3.7-flash-high", "notes"):
                     "8932dc718d4178042a425266545359a6db462a425573f27e4dc29f384ded2a2f",
                 ("orchestrator_seats", "claude", "note"):
-                    "97355e9c937b8c8c3935e6a377c483635119a13c98602f52dc71009831216c5e",
+                    "109b881b5d60dcc758fa1904e3842ab2fb105e2902683cfd1e687f35e387aada",
                 ("orchestrator_seats", "codex", "note"):
-                    "5639aab20961098b8614b93ed6377e4a7f496c80d593f7a3cf1a2b4390d12ae3",
+                    "14dc2b1b972a6001496969011d9140fc9e9bf84ed29f5ff3a73a86cbceb1034c",
             }
             for path, digest in reviewed_prose.items():
                 actual_row, expected_row = value, expected

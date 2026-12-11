@@ -1009,7 +1009,7 @@ def test_near_cap_codex_with_credits_is_recommended_when_no_plan_backed_seat_rem
     rec = data["recommendation"]
     assert rec["primary_agent_for_code"] == "codex"
     assert "draw not verified by the router" in rec["rationale"]
-    assert f"{CURRENT_SOL}, gpt-6-luna" in rec["rationale"]
+    assert f"{CURRENT_SOL}, gpt-6-luna, gpt-6.3-astra" in rec["rationale"]
     assert any(
         w.startswith("recommendation 'codex' is past its plan cap") and "credit-period allowlist" in w
         for w in rec["warnings"]
@@ -1112,7 +1112,7 @@ def test_credit_relief_is_the_owner_decision_over_the_full_record(monkeypatch, t
     def relief(record):
         return state_router._credit_relief_models("codex", record, current_time=_CREDIT_NOW)
 
-    assert relief(codex) == (CURRENT_SOL, "gpt-6-luna")
+    assert relief(codex) == (CURRENT_SOL, "gpt-6-luna", "gpt-6.3-astra")
     assert relief({**codex, "probe_state": "NEED_LOGIN"}) is None
     # The leaf alone, or a leaf contradicted by its own record, grants nothing.
     assert relief({"credit": codex["credit"]}) is None

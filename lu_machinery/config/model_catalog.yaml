@@ -1464,7 +1464,7 @@ orchestrator_seats:
       Escalation for driver/coding execution stays CROSS-FAMILY to GPT-6.2 Sol @ high;
       consequential advice, architecture and council escalation resolve openai_advisor
       (gpt-6.3-astra @ high, falling back to gpt-6.2-sol @ high when unavailable, never
-      gpt-6.2-astra). Claude is an escalation TARGET, not an escalator. Driving default is
+      Astra 6.2). Claude is an escalation TARGET, not an escalator. Driving default is
       `high` (Opus 5.5 API default is medium; step down to medium/low for routine turns;
       xhigh for hard turns and pinned curriculum/linguistic review skills; max almost never)
       — see fleet-shared-doctrine § Effort guidance.
@@ -1479,7 +1479,7 @@ orchestrator_seats:
       coder, reviewer and driver-execution escalation pin; consequential advice, architecture,
       tough problems and council duties resolve openai_advisor / designated_authorities
       (gpt-6.3-astra @ high, falling back to gpt-6.2-sol @ high when unavailable, never
-      gpt-6.2-astra; #2542). The #9275 bounded-envelope route stays on Sol. GPT-6
+      Astra 6.2; #2542). The #9275 bounded-envelope route stays on Sol. GPT-6
       Luna @ high does scouting and bounded work and is not this seat. Named alternate on
       harness/infra and DevOps — never a concurrent same-stream co-owner.
   # 2026-07-22 removal note retained for history: "the 272K window is not worth the session-

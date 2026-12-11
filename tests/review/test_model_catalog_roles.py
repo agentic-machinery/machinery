@@ -238,7 +238,7 @@ def test_advisor_routes_pin_account_a_under_b_sub_default_and_use_project_interp
     # F5: Configure LU_PYTHON to a real executable in tmp_path so launch argv resolves it instead of .venv/bin/python.
     fake_python = tmp_path / "fake-python"
     fake_python.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
-    os.chmod(fake_python, 0o755)
+    os.chmod(fake_python, 0o700)
     monkeypatch.delenv("LEARN_UKRAINIAN_PYTHON", raising=False)
     monkeypatch.setenv("LU_PYTHON", str(fake_python))
 
