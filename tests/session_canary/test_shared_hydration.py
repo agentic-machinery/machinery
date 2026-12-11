@@ -14,8 +14,9 @@ from types import SimpleNamespace
 
 import pytest
 from jsonschema import Draft202012Validator, FormatChecker
-from lu_machinery.session_canary import shared_hydration as hydration
 
+from lu_machinery.session_canary import codex_lane
+from lu_machinery.session_canary import shared_hydration as hydration
 from tests.epics_monitor_stub import public_lease
 from tests.helpers.product_tree import configured_roots  # noqa: F401
 
@@ -217,6 +218,125 @@ def test_remote_launcher_lease_hydrates_without_next_action_or_local_db(
     assert capsule["next_drive_boundary"]["value"]["kind"] == "queue_orientation"
     assert capsule["next_drive_boundary"]["value"]["entry_id"] == 0
     assert capsule["fencing_token"]["value"] == 7
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        "matching-claim",
+        "other-task-claim",
+        "prior-run-claim",
+        "wrong-stream",
+        "contradictory-public-holder",
+        "non-integer-fence",
+        "inactive-claim",
+        "expired-claim",
+        "monitor-unreachable",
+        "missing-run-identity",
+        "misbound-run-identity",
+        "missing-task-identity",
+        "missing-own-record",
+        "missing-claim-envelope",
+        "mismatched-record-monitor",
+        "replaced-run-record",
+        "settling-run-record",
+    ],
+)
+def test_codex_hydrate_requires_its_own_active_dispatch_turn(
+    monkeypatch: pytest.MonkeyPatch, tmp_path, capsys, case: str
+) -> None:
+    """Catch false refusals of the exact turn and admission from mismatched or absent claim evidence."""
+    stream_id = "epic:123"
+    task_id = "turn-hydrate-fixture"
+    run_nonce = "nonce-fixture"
+    monitor = "http://127.0.0.1:8123"
+    monkeypatch.setenv("LEARN_UKRAINIAN_DISPATCH_TASK_ID", task_id)
+    monkeypatch.setenv("LU_INBOX_WORKER", f"{task_id}-{run_nonce}")
+    monkeypatch.setenv("LU_TASKS_DIR", str(tmp_path))
+    monkeypatch.setenv("LU_MONITOR_LOOPBACK", monitor)
+    lease = {
+        "stream_id": stream_id,
+        "session_id": "turn-session-fixture",
+        "lease_id": "turn-lease-fixture",
+        "generation": 2,
+        "fencing_token": 7,
+        "holder": {
+            "agent": "codex",
+            "harness": "dispatch-turn",
+            "instance_id": run_nonce,
+            "task_id": task_id,
+            "process_id": 1234,
+            "holder_kind": "process",
+            "host_id": None,
+        },
+        "expires_at": "2099-01-01T00:00:00Z",
+        "ttl_seconds": 300,
+    }
+    record = {
+        "task_id": task_id,
+        "run_nonce": run_nonce,
+        "agent": "codex",
+        "status": "running",
+        "orchestrator": {"stream": stream_id},
+        "turn_lease": {"monitor": monitor, "lease": lease},
+    }
+    if case == "replaced-run-record":
+        record["run_nonce"] = "nonce-replacement"
+    if case == "settling-run-record":
+        record["settling_at"] = "2000-01-01T00:00:00Z"
+    if case == "missing-claim-envelope":
+        del record["turn_lease"]
+    if case == "mismatched-record-monitor":
+        record["turn_lease"]["monitor"] = "http://127.0.0.1:8124"
+    if case != "missing-own-record":
+        (tmp_path / f"{task_id}.json").write_text(json.dumps(record), encoding="utf-8")
+
+    match case:
+        case "other-task-claim":
+            lease["holder"]["task_id"] = "turn-other-fixture"
+        case "prior-run-claim":
+            lease["holder"]["instance_id"] = "nonce-prior"
+        case "missing-run-identity":
+            monkeypatch.delenv("LU_INBOX_WORKER")
+        case "misbound-run-identity":
+            monkeypatch.setenv("LU_INBOX_WORKER", f"turn-other-fixture-{run_nonce}")
+        case "missing-task-identity":
+            monkeypatch.delenv("LEARN_UKRAINIAN_DISPATCH_TASK_ID")
+    current = public_lease(lease | {"state": "active", "session_state": "open"})
+    match case:
+        case "contradictory-public-holder":
+            current["holder"]["task_id"] = "turn-other-fixture"
+        case "non-integer-fence":
+            current["fencing_token"] = 7.0
+        case "inactive-claim":
+            current["state"] = "released"
+        case "expired-claim":
+            current["expires_at"] = "2000-01-01T00:00:00Z"
+
+    def fetch(requested_stream: str, *, deadline: float) -> dict[str, object]:
+        assert requested_stream == stream_id
+        if case == "monitor-unreachable":
+            raise ConnectionRefusedError
+        return {
+            "stream_id": "epic:456" if case == "wrong-stream" else stream_id,
+            "lease": current,
+            "digest": {"stream_id": stream_id, "limit": 1, "pinned": [], "recent": [], "high_water_entry_id": 0},
+        }
+
+    monkeypatch.setattr(hydration, "_fetch_remote_stream", fetch)
+    exit_code = codex_lane.main(["hydrate", "--epic", "devops", "--stream", stream_id])
+    capsule = json.loads(capsys.readouterr().out.splitlines()[0])
+
+    if case == "matching-claim":
+        assert exit_code == 0
+        assert capsule["execution_allowed"] is True
+        assert capsule["lease_state"]["value"]["kind"] == "dispatch-turn"
+        assert capsule["fencing_token"]["value"] == 7
+    else:
+        assert exit_code == 2
+        assert capsule["execution_allowed"] is False
+        reason = "stream-evidence-connection-failure" if case == "monitor-unreachable" else "stream-evidence-invalid"
+        assert reason in capsule["degradation_reasons"]
 
 
 def test_remote_next_action_becomes_exact_drive_boundary(monkeypatch: pytest.MonkeyPatch, stream_fetch) -> None:
