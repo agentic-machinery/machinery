@@ -7,7 +7,8 @@ formal-review health tracks consecutive failed or crashed receipt-gated reviews
 regardless of duration. Two failures by default make a lane unavailable for
 reviewer selection. A done review, including a successful contract canary run,
 clears the streak. Pre-launch refusals, Ukrainian verdicts, timeouts,
-cancellations, and non-review tasks leave the streak unchanged.
+cancellations, and non-review tasks leave the streak unchanged. Each AGY
+account's Gemini pool keeps its own formal-review streak.
 """
 
 import logging
@@ -20,6 +21,7 @@ from pathlib import Path
 from typing import Any
 
 from lu_machinery.agent_identity import normalize_seat, seat_read_aliases
+from lu_machinery.agent_runtime.agy_accounts import AGY_ACCOUNT_POOLS, DEFAULT_AGY_ACCOUNT, agy_account_of_record
 from lu_machinery.api.lane_health_redaction import REDACTION_PLACEHOLDER_RE, redact_lane_health_diagnostics
 from lu_machinery.common.task_store_paths import read_cached_task_record
 from lu_machinery.orchestration.dispatch_admission import subscription_meter
@@ -128,7 +130,7 @@ def normalize_agent_name(raw_agent: str | None) -> str | None:
 BASIS_RECENT_TASKS = "recent_tasks"
 BASIS_SCAN_OBSERVED_IDLE = "scan_observed_idle"
 BASIS_SCAN_UNAVAILABLE = "scan_unavailable"
-AGY_GEMINI_POOL = "agy:gemini"
+AGY_GEMINI_POOL = AGY_ACCOUNT_POOLS[DEFAULT_AGY_ACCOUNT]
 FORMAL_REVIEW_HEALTH_FIELDS = ("formal_review_healthy", "formal_review_consecutive_failures")
 
 
@@ -182,7 +184,10 @@ class LaneHealthScan:
         }
 
 
-def _formal_review_streak(tasks: list[dict[str, Any]], *, agy_gemini_only: bool = False) -> int | None:
+def _formal_review_streak(
+    tasks: list[dict[str, Any]], *, agy_gemini_only: bool = False, agy_account: str | None = None,
+) -> int | None:
+    """Consecutive failed formal reviews, newest first; ``agy_account`` keeps only that AGY account's records."""
     failures = 0
     for record in reversed(tasks):
         status = record.get("status")
@@ -204,6 +209,12 @@ def _formal_review_streak(tasks: list[dict[str, Any]], *, agy_gemini_only: bool 
                 or not model_id.startswith("gemini-")
                 or subscription_meter("agy", model=model_id) != AGY_GEMINI_POOL
             ):
+                continue
+        if agy_account is not None:
+            # #2356 AC-04: one account's failures or successes never decide another account's seat. An
+            # unlabelled record ran on the default account; an unknown label belongs to no account.
+            label = DEFAULT_AGY_ACCOUNT if record.get("agy_account") is None else agy_account_of_record(record)
+            if label != agy_account:
                 continue
         if status == "done":
             return failures
@@ -380,9 +391,10 @@ def scan_lane_health(
         )
 
         if lane == "agy":
-            gemini_failures = _formal_review_streak(tasks, agy_gemini_only=True)
-            if gemini_failures is not None:
-                formal_review_pools[AGY_GEMINI_POOL] = _formal_review_fields(gemini_failures, failures_threshold)
+            for account, pool in AGY_ACCOUNT_POOLS.items():
+                gemini_failures = _formal_review_streak(tasks, agy_gemini_only=True, agy_account=account)
+                if gemini_failures is not None:
+                    formal_review_pools[pool] = _formal_review_fields(gemini_failures, failures_threshold)
 
         health_data[lane] = {
             "healthy": is_healthy,

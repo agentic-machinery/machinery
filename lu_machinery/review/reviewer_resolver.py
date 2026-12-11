@@ -1927,7 +1927,9 @@ def _evaluate_candidate(
     operational_refusal = circuit_exclusion_reason(candidate, inputs.routing_snapshot)
     if inputs.formal_review:
         review_health = record.get("health")
-        if candidate.route == "agy" and candidate.adapter_transport == "native_agy" and candidate.family == "google":
+        # A bound AGY account's record is its own Gemini pool row, which carries that account's streak (#2356 AC-04).
+        if (candidate.route == "agy" and candidate.adapter_transport == "native_agy" and candidate.family == "google"
+                and not agy_account_key(candidate)):
             # The Gemini pool's formal streak belongs to the published Gemini
             # row. The route record may instead select the shared AGY row.
             agents = snapshot.get("agents") if isinstance(snapshot, Mapping) else None

@@ -285,6 +285,31 @@ def test_neon_reviews_code_and_infra_only_on_agy_account_b(profile, risk, author
         assert all(invocation_agy_account(entry.invocation) == "b" for entry in offered), offered
 
 
+@pytest.mark.usefixtures("account_b_usable")
+def test_neon_account_b_seat_reads_only_its_own_formal_review_streak():
+    """Defect class (#2356 AC-04, round 2 F3): account a's formal-review failure streak (``agents.gemini.health``)
+    excluding the healthy account b seat, or account a's clean streak hiding account b's own failure streak."""
+    seat = REVIEW_CANDIDATES["gemini-4-neon-high-b"]
+    tripped = {"formal_review_healthy": False, "formal_review_consecutive_failures": 2}
+    clean = {"formal_review_healthy": True, "formal_review_consecutive_failures": 0}
+
+    def judged(a_streak, b_streak):
+        snapshot = {
+            "diagnostics": {"stale": False},
+            "agents": {"gemini": {"status": "cool", "remaining_pct": 90.0, "health": a_streak, **_NEON_FRESH}},
+            "agy_accounts": {"agy:gemini:b": {"status": "cool", "remaining_pct": 80.0, "agy_account": "b",
+                                              "health": b_streak, **_NEON_FRESH}},
+        }
+        return evaluate_candidate(seat, ResolverInputs(
+            author_model=CURRENT_SOL, review_profile="code", domain="code", risk="medium",
+            routing_snapshot=snapshot, claude_account=HOST_ACCOUNT,
+        ))
+
+    assert judged(tripped, clean).status == "eligible"
+    b_down = judged(clean, tripped)
+    assert b_down.status == "excluded" and b_down.reason == "formal_review_failure_streak", b_down.reason
+
+
 @pytest.mark.parametrize(("recorded", "seats"), [
     (None, ["gemini-4-neon-high"]),
     ("a", ["gemini-4-neon-high"]),
