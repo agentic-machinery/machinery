@@ -851,6 +851,8 @@ def _tasks_summary(
                 )
 
     candidates: list[tuple[float, str, dict[str, Any]]] = []
+    candidate_last_events: list[dict[str, Any]] = []
+    candidate_event_total = 0
     for tid, own in own_indices.items():
         spans: set[tuple[str, str]] = set()
         heads: set[tuple[str | None, int, str]] = set()
@@ -977,6 +979,8 @@ def _tasks_summary(
             (ev["trace_id"] for ev in reversed(own_settlements) if ev.get("trace_id")),
             next((ev["trace_id"] for ev in reversed(own_owned) if ev.get("trace_id")), None),
         )
+        candidate_last_events.append(all_events[acc.last_idx])
+        candidate_event_total += event_count
         candidates.append((
             -ts_floats[acc.last_idx],
             tid,
@@ -1018,8 +1022,13 @@ def _tasks_summary(
         "page_until": window[1].isoformat(),
         "observability": observability_links_config(read.caller),
     }
-    window_events = [event for event, flag in zip(all_events, in_window_mask, strict=True) if flag]
-    return read.envelope("tasks", result, window=window, considered=len(window_events), dataset_events=window_events)
+    return read.envelope(
+        "tasks",
+        result,
+        window=window,
+        considered=candidate_event_total,
+        dataset_events=candidate_last_events,
+    )
 
 
 @router.get("/v1/tasks")

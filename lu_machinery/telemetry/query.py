@@ -1243,9 +1243,14 @@ def triggers(read: _Read, repo: str, pr: int, *, settings: QuerySettings = DEFAU
     heads = list(dict.fromkeys([event["reviewed_sha"] for event in rounds]
                                + [head for event in mine if event["event_type"] == emit.CI_EVENT and (head := _ci_head(event)) is not None]))
     rows = []
-    for head in heads:
+    contributing: list[dict[str, Any]] = []
+    shown_heads = heads[: settings.max_items]
+    for head in shown_heads:
+        head_rounds = [event for event in rounds if event["reviewed_sha"] == head]
         runs = [event for event in mine if event["event_type"] == emit.CI_EVENT and _ci_head(event) == head]
         runs += [event for event in groups if {"pr": pr, "head_sha": head} in (event.get("receipts") or ())]
+        contributing.extend(head_rounds)
+        contributing.extend(runs)
         exact = [event for event in runs if _exact_attempt(event)]
         failed = [event for event in exact if _outcome(event) == "failed"
                   and (event["event_type"] == emit.CI_EVENT or event.get("blamed_pr") == pr)]
@@ -1260,7 +1265,7 @@ def triggers(read: _Read, repo: str, pr: int, *, settings: QuerySettings = DEFAU
             "head_sha": head,
             "evidence": state,
             "review_rounds": [{"review_round": event["review_round"], "verdict": event["verdict"]}
-                              for event in rounds if event["reviewed_sha"] == head],
+                              for event in head_rounds],
             "ci_runs": len(runs),
             "ci_bindings": dict(sorted((str(key), count) for key, count in bindings.items())),
             "triggering_runs": [{"run_id": event.get("run_id"), "run_attempt": event.get("run_attempt"),
@@ -1270,8 +1275,8 @@ def triggers(read: _Read, repo: str, pr: int, *, settings: QuerySettings = DEFAU
                                            and event.get("attribution") == "candidate_only"
                                            and _outcome(event) == "failed"),
         })
-    result = {"repo": repo, "pr": pr, "heads": rows[: settings.max_items]}
-    return read.envelope("triggers", result, considered=len(mine) + len(groups), dataset_events=linked)
+    result = {"repo": repo, "pr": pr, "heads": rows}
+    return read.envelope("triggers", result, considered=len(contributing), dataset_events=contributing)
 
 
 def _test_id(node_id: str) -> str | None:

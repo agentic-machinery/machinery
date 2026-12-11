@@ -744,8 +744,9 @@ def test_telemetry_page_failure_first_source_age_unknown_and_gemini_labels() -> 
     assert errors_pos < picker_pos < tasks_pos
     assert "Slice 4" not in html
 
-    # F7/F10: Parse the <style> rules (whitespace- and comment-insensitive) to verify the 6-stage
-    # pipeline keeps 6 columns at both desktop and narrow (<=960px) viewports with horizontal scrolling.
+    # F7/F10: Evaluate the effective CSS cascade for .pipeline at desktop (1280px), tablet (800px),
+    # and mobile (390px < 600px) widths, supporting Level 3 (max-width/min-width) and Level 4
+    # (width <= / >= / range) media queries and explicit or repeat() grid track counts.
     style_match = re.search(r"<style\b[^>]*>([\s\S]*?)</style>", html, re.IGNORECASE)
     assert style_match is not None
     css = re.sub(r"/\*[\s\S]*?\*/", "", style_match.group(1))
@@ -778,28 +779,93 @@ def test_telemetry_page_failure_first_source_age_unknown_and_gemini_labels() -> 
             idx = pos
         return rules
 
-    def _pipeline_decls(rules: list[tuple[str, str]]) -> dict[str, str]:
+    def _cmp(lhs: float, op: str, rhs: float) -> bool:
+        return {"<": lhs < rhs, "<=": lhs <= rhs, ">": lhs > rhs, ">=": lhs >= rhs, "=": lhs == rhs}[op]
+
+    def _eval_media_feature(expr: str, width_px: int) -> bool | None:
+        e = re.sub(r"\s+", " ", expr.strip().lower())
+        if m := re.fullmatch(r"max-width\s*:\s*(\d+(?:\.\d+)?)px", e):
+            return width_px <= float(m.group(1))
+        if m := re.fullmatch(r"min-width\s*:\s*(\d+(?:\.\d+)?)px", e):
+            return width_px >= float(m.group(1))
+        if m := re.fullmatch(r"width\s*(<=|>=|<|>|=)\s*(\d+(?:\.\d+)?)px", e):
+            return _cmp(width_px, m.group(1), float(m.group(2)))
+        if m := re.fullmatch(r"(\d+(?:\.\d+)?)px\s*(<=|>=|<|>|=)\s*width", e):
+            return _cmp(float(m.group(1)), m.group(2), width_px)
+        if m := re.fullmatch(
+            r"(\d+(?:\.\d+)?)px\s*(<=|<|>=|>)\s*width\s*(<=|<|>=|>)\s*(\d+(?:\.\d+)?)px", e
+        ):
+            return _cmp(float(m.group(1)), m.group(2), width_px) and _cmp(width_px, m.group(3), float(m.group(4)))
+        return None
+
+    def _media_matches(prelude: str, width_px: int) -> bool:
+        body = re.sub(r"^@media\b", "", prelude, flags=re.IGNORECASE).strip()
+        for branch in body.split(","):
+            b = branch.strip().lower()
+            negated = b.startswith("not ")
+            if negated:
+                b = b[4:].strip()
+            if b.startswith("print") and not b.startswith("print "):
+                matched = False
+            else:
+                features = re.findall(r"\(([^()]+)\)", b)
+                results = [_eval_media_feature(f, width_px) for f in features]
+                matched = all(r is not False for r in results) and (not features or any(r is True for r in results))
+            if (not matched) if negated else matched:
+                return True
+        return False
+
+    def _grid_column_count(value: str) -> int:
+        # Tokenize top-level whitespace-separated track expressions (respecting nested parens).
+        tokens: list[str] = []
+        buf: list[str] = []
+        depth = 0
+        for ch in value.strip():
+            if ch == "(":
+                depth += 1
+                buf.append(ch)
+            elif ch == ")":
+                depth = max(0, depth - 1)
+                buf.append(ch)
+            elif ch.isspace() and depth == 0:
+                if buf:
+                    tokens.append("".join(buf))
+                    buf = []
+            else:
+                buf.append(ch)
+        if buf:
+            tokens.append("".join(buf))
+        total = 0
+        for tok in tokens:
+            if m := re.fullmatch(r"repeat\(\s*(\d+)\s*,[\s\S]+\)", tok):
+                total += int(m.group(1))
+            else:
+                total += 1
+        return total
+
+    def _effective_pipeline(width_px: int) -> dict[str, str]:
         merged: dict[str, str] = {}
-        for sel_list, body in rules:
-            if sel_list.startswith("@"):
-                continue
-            selectors = [s.strip() for s in sel_list.split(",")]
-            if ".pipeline" in selectors:
-                merged.update(_declarations(body))
+
+        def _apply(rules: list[tuple[str, str]]) -> None:
+            for prelude, body in rules:
+                if prelude.lower().startswith("@media"):
+                    if _media_matches(prelude, width_px):
+                        _apply(_split_top_level_rules(body))
+                elif not prelude.startswith("@"):
+                    selectors = [s.strip() for s in prelude.split(",")]
+                    if ".pipeline" in selectors:
+                        merged.update(_declarations(body))
+
+        _apply(_split_top_level_rules(css))
         return merged
 
-    top_rules = _split_top_level_rules(css)
-    base_pipeline = _pipeline_decls(top_rules)
-    assert re.search(r"repeat\(\s*6\s*,", base_pipeline.get("grid-template-columns", ""))
-    assert not re.search(r"repeat\(\s*5\s*,", base_pipeline.get("grid-template-columns", ""))
-
-    narrow_pipeline = dict(base_pipeline)
-    for prelude, body in top_rules:
-        media_max = re.search(r"@media\b[\s\S]*?\(\s*max-width\s*:\s*(\d+)px\s*\)", prelude, re.IGNORECASE)
-        if media_max and int(media_max.group(1)) >= 600:
-            narrow_pipeline.update(_pipeline_decls(_split_top_level_rules(body)))
-    assert re.search(r"repeat\(\s*6\s*,", narrow_pipeline.get("grid-template-columns", ""))
-    assert narrow_pipeline.get("overflow-x") == "auto"
+    for width_px in (1280, 800, 390):
+        decls = _effective_pipeline(width_px)
+        assert decls.get("display") == "grid", f"width={width_px}: {decls}"
+        assert _grid_column_count(decls.get("grid-template-columns", "")) == 6, f"width={width_px}: {decls}"
+        if width_px <= 960:
+            overflow_x = decls.get("overflow-x") or (decls.get("overflow", "").split()[0] if decls.get("overflow") else "")
+            assert overflow_x in {"auto", "scroll"}, f"width={width_px}: {decls}"
 
     node_script = r"""
 const assert = require('node:assert/strict');
@@ -1206,7 +1272,7 @@ assert.match(rendered, /Settlements: telemetry-event\.v2:public · latest event 
 assert.match(rendered, /Events: telemetry-event\.v2:public · latest event 2026-12-11 10:03Z/);
 assert.match(rendered, /Observation age unknown/);
 
-// F4: When tasksDoc is scoped to one host, any excluded host must report unknown (never 0) on both cards and table.
+// F4: When tasksDoc is scoped to one host, emit scopedRendered for quote-independent DOM verification in Python.
 const scopedTasksDoc = {
   host_id: 'host-main',
   provenance: {source: ['telemetry-event.v2:public']},
@@ -1227,22 +1293,7 @@ const scopedErrDoc = {
   freshness: {events_last_ts: '2026-12-11T10:03:00+00:00', dataset_last_ts: '2026-12-11T10:03:00+00:00'},
   result: {events_by_host: {'host-main': 2}},
 };
-const stripTags = s => String(s).replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim();
-const scopedRendered = ui.renderServers(serversDoc, null, scopedTasksDoc, scopedCapDoc, scopedErrDoc);
-const cardChunks = scopedRendered.split('<div class="server-card">').slice(1);
-assert.equal(cardChunks.length, 2);
-const mainCardText = stripTags(cardChunks.find(c => c.includes('Main server')));
-const secondCardText = stripTags(cardChunks.find(c => c.includes('Second server')));
-assert.match(mainCardText, /\btasks:\s*1\b/);
-assert.match(secondCardText, /\btasks:\s*unknown\b/);
-assert.doesNotMatch(secondCardText, /\btasks:\s*0\b/);
-const secondRowMatch = [...scopedRendered.matchAll(/<tr\b[^>]*>([\s\S]*?)<\/tr>/g)]
-  .find(m => m[1].includes('host-second (Second server)'));
-assert.ok(secondRowMatch, 'expected host-second table row');
-const taskTd = [...secondRowMatch[1].matchAll(/<td\b([^>]*)>([\s\S]*?)<\/td>/g)]
-  .find(m => /\bdata-label="Tasks in window"/.test(m[1]));
-assert.ok(taskTd, 'expected Tasks in window cell');
-assert.equal(stripTags(taskTd[2]), 'unknown');
+process.stdout.write(ui.renderServers(serversDoc, null, scopedTasksDoc, scopedCapDoc, scopedErrDoc));
 """
     ran = subprocess.run(
         ["node", "-e", node_script, str(dashboards / "machinery.js"), json.dumps(body)],
@@ -1253,13 +1304,84 @@ assert.equal(stripTags(taskTd[2]), 'unknown');
     )
     assert ran.returncode == 0, ran.stdout + ran.stderr
 
+    # F4/F11: Parse the rendered HTML with html.parser (quote- and attribute-order-independent) to locate
+    # server cards by class + heading and table rows by parsed cell text + data-label attribute.
+    from html.parser import HTMLParser
+
+    class _Node:
+        def __init__(self, tag: str, attrs: dict[str, str | None]) -> None:
+            self.tag = tag
+            self.attrs = attrs
+            self.children: list[_Node | str] = []
+
+        @property
+        def classes(self) -> set[str]:
+            return set((self.attrs.get("class") or "").split())
+
+        def text(self) -> str:
+            parts = [child if isinstance(child, str) else child.text() for child in self.children]
+            return re.sub(r"\s+", " ", " ".join(parts)).strip()
+
+        def walk(self) -> list[_Node]:
+            out = [self]
+            for child in self.children:
+                if isinstance(child, _Node):
+                    out.extend(child.walk())
+            return out
+
+    class _DomBuilder(HTMLParser):
+        def __init__(self) -> None:
+            super().__init__()
+            self.root = _Node("root", {})
+            self._stack = [self.root]
+            self._void = {"br", "hr", "img", "input", "meta", "link"}
+
+        def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+            node = _Node(tag.lower(), {k.lower(): v for k, v in attrs})
+            self._stack[-1].children.append(node)
+            if tag.lower() not in self._void:
+                self._stack.append(node)
+
+        def handle_endtag(self, tag: str) -> None:
+            low = tag.lower()
+            for idx in range(len(self._stack) - 1, 0, -1):
+                if self._stack[idx].tag == low:
+                    del self._stack[idx:]
+                    break
+
+        def handle_data(self, data: str) -> None:
+            self._stack[-1].children.append(data)
+
+    dom = _DomBuilder()
+    dom.feed(ran.stdout)
+    all_nodes = dom.root.walk()
+    cards = [n for n in all_nodes if "server-card" in n.classes]
+    assert len(cards) == 2
+    cards_by_heading = {
+        next((h.text() for h in card.walk() if h.tag == "h3"), ""): card.text()
+        for card in cards
+    }
+    assert re.search(r"\btasks:\s*1\b", cards_by_heading["Main server"])
+    assert re.search(r"\btasks:\s*unknown\b", cards_by_heading["Second server"])
+    assert not re.search(r"\btasks:\s*0\b", cards_by_heading["Second server"])
+
+    table_rows = [n for n in all_nodes if n.tag == "tr"]
+    second_row = next((tr for tr in table_rows if "host-second (Second server)" in tr.text()), None)
+    assert second_row is not None
+    task_cell = next(
+        (td for td in second_row.walk() if td.tag == "td" and td.attrs.get("data-label") == "Tasks in window"),
+        None,
+    )
+    assert task_cell is not None
+    assert task_cell.text() == "unknown"
+
 
 def test_telemetry_dataset_freshness_isolation_and_filter_error_recovery(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Defect class: unrelated newer stream events advance capacity/dataset freshness timestamps (F6),
-    or a transient 503 during failure-filter fetching wipes already loaded failures, admission counts,
-    and the Clear filter button (F9)."""
+    """Defect class: unrelated newer stream events advance capacity, tasks, or PR-trigger dataset freshness
+    timestamps (F6), or a transient 503 when switching failure filters hides the previously loaded failure rows,
+    admission counts, and Clear/Retry controls (F9)."""
     monkeypatch.setattr(emit_mod, "load_fleet_repos", lambda: fixtures.REPOS)
     monkeypatch.setattr(emit_mod, "_utcnow", lambda: NOW)
     monkeypatch.setattr(emit_mod, "_emitter_host_id", lambda: "srv-main")
@@ -1280,6 +1402,7 @@ def test_telemetry_dataset_freshness_isolation_and_filter_error_recovery(
         status="done",
         finished_at=settlement_ts.isoformat(),
     )
+    # Unrelated CI event for a PR with no matching task (must NOT advance Tasks or Capacity dataset_last_ts).
     fixtures._ci(
         batch_state,
         newer_ci_ts,
@@ -1291,21 +1414,93 @@ def test_telemetry_dataset_freshness_isolation_and_filter_error_recovery(
         conclusion="success",
         host_id="srv-main",
     )
+    # Trigger PR (#77): older CI evidence at settlement_ts + newer settlement linked to #77 at newer_ci_ts.
+    fixtures._ci(
+        batch_state,
+        settlement_ts,
+        repo="pub",
+        pr=77,
+        head="d" * 40,
+        run_id=7701,
+        attempt=1,
+        conclusion="success",
+        host_id="srv-main",
+    )
+    fixtures._settle(
+        batch_state,
+        newer_ci_ts,
+        task_id="t-pr77-later",
+        run_nonce="d" * 32,
+        repo="pub",
+        agent="codex",
+        model="gpt-6.2-sol",
+        status="done",
+        delivery_prs=[77],
+        finished_at=newer_ci_ts.isoformat(),
+    )
     app = create_app(context, lifespan=_no_lifespan, product=ProductContribution())
     with _client(app) as client:
-        win_cap = client.get("/api/telemetry/v1/capacity", params={"hours": 24}).json()
-        task_cap = client.get("/api/telemetry/v1/capacity", params={"task_id": "t-cap-old"}).json()
-        # F6: stream freshness stays at newer_ci_ts, while dataset_last_ts reflects only the settlement.
         expected_stream = newer_ci_ts.strftime("%Y-%m-%dT%H:%M:%S")
         expected_settle = settlement_ts.strftime("%Y-%m-%dT%H:%M:%S")
-        for doc in (win_cap, task_cap):
-            assert doc["freshness"]["events_last_ts"].startswith(expected_stream)
-            assert doc["freshness"]["dataset_last_ts"].startswith(expected_settle)
-        # Empty capacity window with a newer unrelated CI event has dataset_last_ts=None (never newer_ci_ts).
+
+        # F6a: task-specific capacity stays at settlement_ts despite newer stream events.
+        task_cap = client.get("/api/telemetry/v1/capacity", params={"task_id": "t-cap-old"}).json()
+        assert task_cap["freshness"]["events_last_ts"].startswith(expected_stream)
+        assert task_cap["freshness"]["dataset_last_ts"].startswith(expected_settle)
+
+        # F6b: PR triggers stays at settlement_ts despite a later settlement on the same PR (#77).
+        trig = client.get("/api/telemetry/v1/triggers", params={"repo": "pub", "pr": 77}).json()
+        assert trig["freshness"]["events_last_ts"].startswith(expected_stream)
+        assert trig["freshness"]["dataset_last_ts"].startswith(expected_settle)
+
+    # F6c: Separate fixture where the sole newer event in the window is an unrelated CI event (no matching task).
+    ctx_tasks = fixture_context(tmp_path / "tasks_iso")
+    bs_tasks = ctx_tasks.roots.batch_state_dir
+    bs_tasks.mkdir(parents=True, exist_ok=True)
+    fixtures._settle(
+        bs_tasks,
+        settlement_ts,
+        task_id="t-sole",
+        run_nonce="e" * 32,
+        repo="pub",
+        agent="codex",
+        model="gpt-6.2-sol",
+        status="done",
+        finished_at=settlement_ts.isoformat(),
+    )
+    fixtures._ci(
+        bs_tasks,
+        newer_ci_ts,
+        repo="pub",
+        pr=123,
+        head="e" * 40,
+        run_id=12301,
+        attempt=1,
+        conclusion="success",
+        host_id="srv-main",
+    )
+    app_tasks = create_app(ctx_tasks, lifespan=_no_lifespan, product=ProductContribution())
+    with _client(app_tasks) as client:
+        win_cap = client.get("/api/telemetry/v1/capacity", params={"hours": 24}).json()
+        assert win_cap["freshness"]["events_last_ts"].startswith(expected_stream)
+        assert win_cap["freshness"]["dataset_last_ts"].startswith(expected_settle)
         empty_cap = client.get("/api/telemetry/v1/capacity", params={"hours": 1}).json()
         assert empty_cap["denominators"]["events_considered"] == 0
         assert empty_cap["freshness"]["events_last_ts"].startswith(expected_stream)
         assert empty_cap["freshness"]["dataset_last_ts"] is None
+
+        # Tasks (24h): sole task is at settlement_ts; unrelated CI at newer_ci_ts must NOT advance dataset_last_ts.
+        tasks_24h = client.get("/api/telemetry/v1/tasks", params={"hours": 24}).json()
+        assert [row["task_id"] for row in tasks_24h["result"]["tasks"]] == ["t-sole"]
+        assert tasks_24h["freshness"]["events_last_ts"].startswith(expected_stream)
+        assert tasks_24h["freshness"]["dataset_last_ts"].startswith(expected_settle)
+
+        # Tasks (1h): 0 tasks in window -> dataset_last_ts is None despite newer unrelated CI event.
+        tasks_1h = client.get("/api/telemetry/v1/tasks", params={"hours": 1}).json()
+        assert tasks_1h["result"]["tasks"] == []
+        assert tasks_1h["denominators"]["events_considered"] == 0
+        assert tasks_1h["freshness"]["events_last_ts"].startswith(expected_stream)
+        assert tasks_1h["freshness"]["dataset_last_ts"] is None
 
     dashboards = machinery_path("api/dashboards")
     expected_settle_ui = settlement_ts.strftime("%Y-%m-%d %H:%MZ")
@@ -1333,12 +1528,13 @@ globalThis.document = {
   },
   querySelectorAll() { return []; },
 };
-globalThis.fetch = async () => ({
+let fetchImpl = async () => ({
   ok: false,
   status: 503,
   headers: {get() { return null; }},
   text: async () => JSON.stringify({detail: 'telemetry_unavailable'}),
 });
+globalThis.fetch = (...args) => fetchImpl(...args);
 
 const ui = new Function('Machinery', body + '\nreturn {state, renderErrors, renderSourceMeta, loadFilteredErrors, paintAll};')(M);
 
@@ -1350,36 +1546,69 @@ const emptyMeta = ui.renderSourceMeta(emptyCap);
 assert.match(emptyMeta, /No events in window/);
 assert.ok(!emptyMeta.includes(expectedStreamUi), emptyMeta);
 
-// F9: a 503 on loadFilteredErrors preserves previously loaded failures, Admission & constraints, Clear + Retry.
+// F9: switching from a successful CI filter to a non-overlapping Run filter that returns 503
+// keeps the previously loaded CI rows, applied CI filter, Admission & constraints, Clear + Retry for Run.
 (async () => {
-  ui.state.errorsDoc = {
+  const ciOnlyDoc = {
     caller_scope: 'trusted',
     provenance: {source: ['telemetry-event.v2:public']},
     freshness: {events_last_ts: '2026-11-12T11:59:00+00:00', dataset_last_ts: '2026-11-12T11:59:00+00:00'},
     denominators: {events_considered: 2, log_complete: true},
     result: {
-      failures_by_stage: {ci: 1},
-      failures_by_code: {'ci:failure': 1},
+      failures_by_stage: {ci: 1, run: 1},
+      failures_by_code: {'ci:failure': 1, 'run:timeout': 1},
       unknown_by_stage: {},
       unknown_by_reason: {},
       review_outcomes: {approved: 0, changes_requested: 0, unrecorded: 0},
       delegated: 0,
       failures_total: 1,
-      filter: {stage: null, failure_code: null},
-      failures: [{ts: '2026-11-12T11:50:00+00:00', host_id: 'host-main', stage: 'ci', event_type: 'ci.result', task_id: 't-existing', conclusion: 'failure'}],
+      filter: {stage: 'ci', failure_code: null},
+      failures: [{ts: '2026-11-12T11:50:00+00:00', host_id: 'host-main', stage: 'ci', event_type: 'ci.result', task_id: 't-ci-only', conclusion: 'failure'}],
     },
   };
-  ui.state.capacityDoc = winCap;
+  ui.state.errorsDoc = ciOnlyDoc;
   ui.state.failureStage = 'ci';
-  await ui.loadFilteredErrors();
+  ui.state.capacityDoc = winCap;
+
+  // Attempt to switch from CI -> Run; endpoint returns 503.
+  await ui.loadFilteredErrors('run', '');
   const out = painted['errors-content'].innerHTML;
-  assert.ok(ui.state.errorsDoc, 'loaded errorsDoc must remain preserved');
+  assert.strictEqual(ui.state.errorsDoc, ciOnlyDoc, 'loaded CI errorsDoc must remain preserved');
   assert.equal(ui.state.errorsError, null, 'full-panel errorsError must remain null');
+  assert.equal(ui.state.failureStage, 'ci', 'applied filter must remain ci after failed switch');
+  assert.equal(ui.state.requestedFailureStage, 'run', 'failed selection must be retained for Retry');
   assert.match(out, /Admission &amp; constraints/);
-  assert.match(out, /t-existing/);
+  assert.match(out, /t-ci-only/, 'previously loaded CI row must stay visible');
+  assert.match(out, /Filtered by stage: CI/);
+  assert.match(out, /Could not load stage: Run/);
   assert.match(out, /data-clear-failure-filter/);
   assert.match(out, /data-retry-failure-filter/);
   assert.match(out, /Showing previously loaded failures/);
+
+  // Retry succeeds for Run and updates the applied filter + visible rows.
+  let retriedUrl = null;
+  fetchImpl = async url => {
+    retriedUrl = String(url);
+    return {
+      ok: true,
+      status: 200,
+      headers: {get() { return null; }},
+      text: async () => JSON.stringify({
+        ...ciOnlyDoc,
+        result: {
+          ...ciOnlyDoc.result,
+          filter: {stage: 'run', failure_code: null},
+          failures: [{ts: '2026-11-12T11:40:00+00:00', host_id: 'host-main', stage: 'run', event_type: 'task.settlement', task_id: 't-run-only', status: 'timeout'}],
+        },
+      }),
+    };
+  };
+  await ui.loadFilteredErrors(ui.state.requestedFailureStage, ui.state.requestedFailureCode);
+  assert.match(retriedUrl, /stage=run/);
+  assert.equal(ui.state.failureStage, 'run');
+  assert.equal(ui.state.errorsFilterError, null);
+  assert.match(painted['errors-content'].innerHTML, /t-run-only/);
+  assert.doesNotMatch(painted['errors-content'].innerHTML, /Showing previously loaded failures/);
 })().catch(err => { console.error(err); process.exit(1); });
 """
     ran = subprocess.run(

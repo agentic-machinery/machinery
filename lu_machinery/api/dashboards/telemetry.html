@@ -477,6 +477,8 @@ const state = {
   hostId: "",
   failureStage: "",
   failureCode: "",
+  requestedFailureStage: "",
+  requestedFailureCode: "",
   tasksDoc: null,
   tasksError: null,
   tasksPageError: null,
@@ -1141,8 +1143,16 @@ function renderErrors(errorsDoc, errorsError, capacityDoc, capacityError, filter
   if (!errorsDoc || !errorsDoc.result) return '<p class="muted">Loading…</p>';
   const errRes = errorsDoc.result;
   const capRes = capacityDoc?.result || null;
-  const filterStage = filter.stage ?? state.failureStage ?? "";
-  const filterCode = filter.code ?? state.failureCode ?? "";
+  const serverFilter = errRes.filter && typeof errRes.filter === "object" ? errRes.filter : null;
+  const filterError = filter.error !== undefined ? filter.error : state.errorsFilterError;
+  const appliedStage = filter.stage !== undefined
+    ? filter.stage
+    : (serverFilter ? (serverFilter.stage || "") : (state.failureStage || ""));
+  const appliedCode = filter.code !== undefined
+    ? filter.code
+    : (serverFilter ? (serverFilter.failure_code || "") : (state.failureCode || ""));
+  const filterStage = appliedStage;
+  const filterCode = appliedCode;
 
   const totalFailures = totalFailureCount(errRes);
   const stageEntries = Object.entries(errRes.failures_by_stage || {})
@@ -1249,7 +1259,6 @@ function renderErrors(errorsDoc, errorsError, capacityDoc, capacityError, filter
 
   const failures = Array.isArray(errRes.failures) ? errRes.failures : [];
   const hasFilter = Boolean(filterStage || filterCode);
-  const serverFilter = errRes.filter && typeof errRes.filter === "object" ? errRes.filter : null;
   const serverFiltered = Boolean(
     hasFilter
     && serverFilter
@@ -1280,9 +1289,13 @@ function renderErrors(errorsDoc, errorsError, capacityDoc, capacityError, filter
       + `<span class="muted">${escapeHtml(filterSummary)}</span>`
       + `<button type="button" class="retry" data-clear-failure-filter>Clear filter</button></div>`
     : "";
-  const filterError = filter.error !== undefined ? filter.error : state.errorsFilterError;
+  const reqStage = state.requestedFailureStage || "";
+  const reqCode = state.requestedFailureCode || "";
+  const reqLabel = reqStage
+    ? `stage: ${STAGE_LABELS[reqStage] || reqStage}`
+    : reqCode ? `code: ${reqCode}` : "all failures";
   const filterErrorBanner = filterError
-    ? `<div class="callout warn">${escapeHtml(describeApiError(filterError, "Failure filter"))} Showing previously loaded failures.`
+    ? `<div class="callout warn">Could not load ${escapeHtml(reqLabel)}: ${escapeHtml(describeApiError(filterError, "Failure filter"))} Showing previously loaded failures.`
       + ` <button type="button" class="retry" data-retry-failure-filter>Retry filter</button>`
       + `${hasFilter ? "" : ' <button type="button" class="retry" data-clear-failure-filter>Clear filter</button>'}</div>`
     : "";
@@ -1814,19 +1827,26 @@ async function loadMoreTasks() {
   }
 }
 
-async function loadFilteredErrors() {
+async function loadFilteredErrors(nextStage = state.requestedFailureStage, nextCode = state.requestedFailureCode) {
   if (errorsFilterController) errorsFilterController.abort();
   errorsFilterController = new AbortController();
   const {signal} = errorsFilterController;
+  const reqStage = nextStage || "";
+  const reqCode = nextCode || "";
+  state.requestedFailureStage = reqStage;
+  state.requestedFailureCode = reqCode;
   const params = {hours: state.hours};
-  if (state.failureStage) params.stage = state.failureStage;
-  if (state.failureCode) params.failure_code = state.failureCode;
+  if (reqStage) params.stage = reqStage;
+  if (reqCode) params.failure_code = reqCode;
   state.errorsFilterLoading = true;
   state.errorsFilterError = null;
   paintAll();
   try {
-    state.errorsDoc = await fetchTelemetry(serverFilteredUrl(API_ERRORS, params), signal);
+    const doc = await fetchTelemetry(serverFilteredUrl(API_ERRORS, params), signal);
     if (signal.aborted) return;
+    state.errorsDoc = doc;
+    state.failureStage = reqStage;
+    state.failureCode = reqCode;
     state.errorsError = null;
     state.errorsFilterError = null;
   } catch (err) {
@@ -1857,6 +1877,8 @@ async function loadWindow() {
   state.errorsFilterLoading = false;
   state.failureStage = "";
   state.failureCode = "";
+  state.requestedFailureStage = "";
+  state.requestedFailureCode = "";
   state.tasksDoc = null;
   state.errorsDoc = null;
   state.capacityDoc = null;
@@ -2195,35 +2217,35 @@ function bindTelemetryPage() {
       const stageBtn = target.closest("button[data-filter-failure-stage]");
       if (stageBtn) {
         const picked = stageBtn.dataset.filterFailureStage || "";
-        state.failureStage = state.failureStage === picked ? "" : picked;
-        state.failureCode = "";
-        loadFilteredErrors();
+        const nextStage = state.failureStage === picked ? "" : picked;
+        loadFilteredErrors(nextStage, "");
         return;
       }
       const codeBtn = target.closest("button[data-filter-failure-code]");
       if (codeBtn) {
         const picked = codeBtn.dataset.filterFailureCode || "";
-        state.failureCode = state.failureCode === picked ? "" : picked;
-        state.failureStage = "";
-        loadFilteredErrors();
+        const nextCode = state.failureCode === picked ? "" : picked;
+        loadFilteredErrors("", nextCode);
         return;
       }
       if (target.closest("button[data-clear-failure-filter]")) {
-        state.failureStage = "";
-        state.failureCode = "";
+        state.requestedFailureStage = "";
+        state.requestedFailureCode = "";
         state.errorsFilterError = null;
         const activeFilter = state.errorsDoc?.result?.filter;
         if (state.errorsDoc && !activeFilter?.stage && !activeFilter?.failure_code) {
           if (errorsFilterController) errorsFilterController.abort();
+          state.failureStage = "";
+          state.failureCode = "";
           state.errorsFilterLoading = false;
           paintAll();
         } else {
-          loadFilteredErrors();
+          loadFilteredErrors("", "");
         }
         return;
       }
       if (target.closest("button[data-retry-failure-filter]")) {
-        loadFilteredErrors();
+        loadFilteredErrors(state.requestedFailureStage, state.requestedFailureCode);
         return;
       }
       const hostBtn = target.closest("button[data-filter-host]");
