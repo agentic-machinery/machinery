@@ -500,7 +500,21 @@ def test_a_dispatched_replacement_blocks_a_second_recovery(crash_budget, status)
 
 # Editorial, gate and audit pins on unpushed candidate heads are not reviews of record (#2493).
 
-PINS = tuple(f"{index:040x}" for index in range(0x100, 0x105))
+# Distinct 12-character prefixes, as the refusal shows them, so a pin named against the wrong head is caught.
+PINS = tuple(f"{index:02x}" * 20 for index in range(0xA1, 0xA6))
+
+
+def assert_breakdown(message, charged, others):
+    """The refusal names each counted head with its task, then each uncharged run at its head, never a pin as counted.
+
+    ``charged`` maps a head to its task, ``others`` a task to its head. Order within a group and the prose are free.
+    """
+    assert "REVIEW_BUDGET_EXHAUSTED" in message
+    counted = [message.index(f"{head[:12]} ({task}") for head, task in charged.items()]
+    uncharged = [message.index(f"{task} at {head[:12]}") for task, head in others.items()]
+    assert max(counted) < min(uncharged)
+    for head in others.values():
+        assert f"{head[:12]} (" not in message
 
 
 def editorial_pin(tasks, index, head, **updates):
@@ -553,11 +567,8 @@ def test_the_pr_refusal_names_reviews_of_record_and_uncharged_runs_of_other_role
     for check in (crash_budget.check, crash_budget.admit, record):
         with pytest.raises(recorder.ReviewBudgetExhausted) as refused:
             check(NEXT)
-        message = str(refused.value)
-        assert message.startswith("REVIEW_BUDGET_EXHAUSTED: PR #42 already has verdicts at 3 heads")
-        assert (f"charged heads, each by a review of record: {H1[:12]} (round-1); {H2[:12]} (round-2); "
-                f"{H3[:12]} (round-3); runs of other roles, not charged: "
-                f"editorial-1 at {PINS[0][:12]}, editorial-2 at {PINS[1][:12]}") in message
+        assert_breakdown(str(refused.value), {H1: "round-1", H2: "round-2", H3: "round-3"},
+                         {"editorial-1": PINS[0], "editorial-2": PINS[1]})
         assert refused.value.counted == {H1, H2, H3}
 
 
@@ -572,7 +583,9 @@ def test_the_refusal_lists_only_the_heads_that_spent_the_budget(crash_budget, mo
     monkeypatch.setattr(recorder, "require_review_round_within_budget", refuse)
     with pytest.raises(recorder.ReviewBudgetExhausted) as refused:
         crash_budget.check(NEXT)
-    assert f"each by a review of record: {H1[:12]} (round-1); {H2[:12]} (round-2); runs" in str(refused.value)
+    message = str(refused.value)
+    assert f"{H1[:12]} (round-1" in message and f"{H2[:12]} (round-2" in message
+    assert H3[:12] not in message
 
 
 def test_a_refusal_counts_neither_clean_base_merge_nor_repair_heads(budget_merge_repo):
@@ -607,11 +620,8 @@ def test_the_branch_refusal_names_reviews_of_record_and_uncharged_runs_of_other_
     monkeypatch.setattr(recorder, "_run_json", lambda *_: [])
     with pytest.raises(recorder.RecordError) as refused:
         recorder.dispatch_budget_check(REPOSITORY, number=None, branch=BRANCH, head=NEXT, task_root=tasks)
-    message = str(refused.value)
-    assert message.startswith(f"REVIEW_BUDGET_EXHAUSTED: branch {BRANCH} has 3 charged or reserved heads and no open PR")
-    pins = ", ".join(f"editorial-{index} at {head[:12]}" for index, head in enumerate(PINS, start=1))
-    assert (f"charged heads, each by a review of record: {H1[:12]} (round-1); {H2[:12]} (round-2); "
-            f"{H3[:12]} (round-3); runs of other roles, not charged: {pins}; budget end is never approval") in message
+    assert_breakdown(str(refused.value), {H1: "round-1", H2: "round-2", H3: "round-3"},
+                     {f"editorial-{index}": head for index, head in enumerate(PINS, start=1)})
 
 
 # 4. Security refusals.

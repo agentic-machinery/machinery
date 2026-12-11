@@ -3277,9 +3277,10 @@ _UNCHARGED_LISTED = 10
 def _budget_roles(
     task_root: Path, repository: str, *, number: int | None, branch: str | None, charged: Mapping[str, Sequence[str]]
 ) -> str:
-    """Name a refused lineage's charged heads (reviews of record) and its uncharged runs of other roles (#2493).
+    """Name a refused lineage's counted heads and its uncharged runs of other roles (#2493).
 
-    The uncharged runs are the ones the lineage reader selects for this PR or branch that
+    Each counted head names the review-of-record dispatches or recorded verdicts that charge or reserve it;
+    a dispatch may still be running or unpublished. The uncharged runs are the ones the lineage reader selects for this PR or branch that
     :func:`_charges_budget` does not count: editorial, gate and audit pins, census and verifier runs typed
     as reviews, and write runs. An unreadable ledger names them as unknown; the refusal stands either way.
     """
@@ -3298,7 +3299,8 @@ def _budget_roles(
         )
         extra = len(found) - _UNCHARGED_LISTED
         others = (", ".join(found[:_UNCHARGED_LISTED]) + (f" and {extra} more" if extra > 0 else "")) or "none"
-    return f"charged heads, each by a review of record: {rounds}; runs of other roles, not charged: {others}"
+    return (f"heads charged or reserved by review-of-record dispatches or recorded verdicts: {rounds}; "
+            f"runs of other roles, not charged: {others}")
 
 
 def _charging(
