@@ -12,7 +12,7 @@ provider can be compared side by side. The reader takes its data only from:
   Codex a and b, AGY and Grok+Cursor. The AGY pool carries two
   quota groups, Gemini and Claude/GPT, as titled weekly and 5-hour windows;
   each group is its own row;
-* the Monitor's validated per-account Claude readings
+* the Monitor's validated per-account Claude and AGY b readings
   (``get_provider_usage_data(..., kick_refresh=False)``, which never probes).
   A process without the Monitor's scheduler, such as the console command,
   has none, and those accounts show as unknown. The existing Monitor scheduler
@@ -92,29 +92,22 @@ _BREAKDOWN_LABELS = frozenset({"Cursor", "Grok", "Gemini", "Claude/GPT"})
 _BREAKDOWN_PERCENT = re.compile(r"(?:100|[0-9]{1,2})(?:\.[0-9]+)?%")
 _EMAIL_SHAPED = re.compile(r"[^\s@]+@[^\s@]+\.[^\s@]+")
 
-# provider id, provider label, accounts: (account, plan-facts key, source, source key)
-PROVIDERS: tuple[tuple[str, str, tuple[tuple[str, str, str, str], ...]], ...] = (
-    ("claude", "Claude", (("Claude a", "claude_a", "monitor", "claude:a"), ("Claude b", "claude_b", "monitor", "claude:b"))),
-    ("codex", "Codex", (("Codex a", "codex_a", "cache", "Codex a"), ("Codex b", "codex_b", "cache", "Codex b"))),
-    ("agy", "AGY", (("AGY Gemini", "agy", "cache", "AGY"), ("AGY Claude/GPT", "agy", "cache", "AGY"))),
-    ("grok", "Grok", (("Grok+Cursor", "grok", "cache", "Grok+Cursor"),)),
-)
-# AGY account b's Gemini and Claude/GPT quota groups (agy_accounts.py): both read the Monitor's own ``/usage``
-# probe of its home. The rows exist only while agy_accounts.json does, so a single-account fleet's snapshot and
-# pools are unchanged.
+# Both AGY b quota groups read the same Monitor /usage probe.
 AGY_B_ACCOUNT = ("AGY b Gemini", "agy_b", "monitor", "gemini:b")
 AGY_B_CLAUDE_GPT_ACCOUNT = ("AGY b Claude/GPT", "agy_b", "monitor", "gemini:b")
 _AGY_B_ROWS = frozenset({AGY_B_ACCOUNT[0], AGY_B_CLAUDE_GPT_ACCOUNT[0]})
 # Monitor rows that read the probe's Claude/GPT windows instead of its own (Gemini) windows.
 _MONITOR_CLAUDE_GPT = frozenset({AGY_B_CLAUDE_GPT_ACCOUNT[0]})
 
-
-def _providers() -> tuple[tuple[str, str, tuple[tuple[str, str, str, str], ...]], ...]:
-    if not agy_accounts_configured():
-        return PROVIDERS
-    return tuple((provider, label, (*accounts, AGY_B_ACCOUNT, AGY_B_CLAUDE_GPT_ACCOUNT) if provider == "agy"
-                  else accounts)
-                 for provider, label, accounts in PROVIDERS)
+# All supported identities, including optional accounts whose rows the snapshot selects.
+# Provider id, provider label, accounts: (account, plan-facts key, source, source key)
+PROVIDERS: tuple[tuple[str, str, tuple[tuple[str, str, str, str], ...]], ...] = (
+    ("claude", "Claude", (("Claude a", "claude_a", "monitor", "claude:a"), ("Claude b", "claude_b", "monitor", "claude:b"))),
+    ("codex", "Codex", (("Codex a", "codex_a", "cache", "Codex a"), ("Codex b", "codex_b", "cache", "Codex b"))),
+    ("agy", "AGY", (("AGY Gemini", "agy", "cache", "AGY"), ("AGY Claude/GPT", "agy", "cache", "AGY"),
+                    AGY_B_ACCOUNT, AGY_B_CLAUDE_GPT_ACCOUNT)),
+    ("grok", "Grok", (("Grok+Cursor", "grok", "cache", "Grok+Cursor"),)),
+)
 
 
 NO_MONITOR_READING = "no_monitor_reading"
@@ -557,9 +550,12 @@ def subscriptions_snapshot(*, now: datetime | None = None, monitor_reader: Monit
     facts = account_logins.plan_facts(now.date())
     monitor: dict[str, Mapping[str, Any] | None] = {}
     providers = []
-    for provider, label, accounts in _providers():
+    agy_b_configured = agy_accounts_configured()
+    for provider, label, accounts in PROVIDERS:
         rows = []
         for account, key, source, source_key in accounts:
+            if not agy_b_configured and account in _AGY_B_ROWS:
+                continue
             if source != "cache" and source_key not in monitor:
                 try:
                     monitor[source_key] = reader(source_key)

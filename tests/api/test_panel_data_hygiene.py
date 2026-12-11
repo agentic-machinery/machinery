@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from datetime import datetime
 from types import SimpleNamespace
 
 import pytest
@@ -236,15 +237,47 @@ def test_panel_metadata_preserves_internal_worktree_guard_and_account_load(panel
     assert TOKEN not in response.text
 
 
-def test_panel_known_probe_reasons_remain_typed_codes(panel_client, monkeypatch):
-    """Known non-error states must not be mislabeled as provider failures."""
-    client, ctx = panel_client
-    _inputs(monkeypatch, ctx, TOKEN)
-    snapshot = runtime_router.subscriptions.subscriptions_snapshot()
-    snapshot["providers"][0]["accounts"][0]["pace"] = {"status": "unknown", "reason": "too_early_in_window"}
-    monkeypatch.setattr(runtime_router.subscriptions, "subscriptions_snapshot", lambda: snapshot)
+def test_panel_keeps_configured_rows_and_typed_probe_reasons(panel_client, monkeypatch, tmp_path):
+    """Defect class: the public response drops configured accounts or masks known probe reasons."""
+    client, _ = panel_client
+    binding = tmp_path / "agy_accounts.json"
+    binding.write_text(json.dumps({"schema_version": 1, "accounts": {"b": {"agy_home": str(tmp_path / "b")}}}))
+    monkeypatch.setenv("LU_AGY_ACCOUNTS_FILE", str(binding))
+    reset = "2030-01-03T00:00:00Z"
+    meter = {
+        "freshness": "fresh",
+        "fetched_at": STAMP,
+        "windows": {"weekly": {"used_pct": 35, "window_minutes": 10080, "resets_at": reset}},
+        "claude_gpt_windows": {"weekly": {"used_pct": 80, "window_minutes": 10080, "resets_at": reset}},
+    }
+    read_snapshot = runtime_router.subscriptions.subscriptions_snapshot
+
+    def snapshot():
+        return read_snapshot(now=datetime.fromisoformat(STAMP), monitor_reader={"gemini:b": meter}.get)
+
+    monkeypatch.setattr(runtime_router.subscriptions, "subscriptions_snapshot", snapshot)
     monkeypatch.setattr(runtime_router.account_logins, "logins_snapshot", lambda: {
         "state": "ok", "accounts": [{"account": "Codex a", "logged_in": None, "error": "probe_timeout"}]})
-    subscriptions = client.get("/api/runtime/subscriptions").json()
-    assert subscriptions["providers"][0]["accounts"][0]["pace"]["reason_code"] == "too_early_in_window"
+
+    def agy_rows():
+        response = client.get("/api/runtime/subscriptions")
+        assert response.status_code == 200
+        agy = next(group for group in response.json()["providers"] if group["provider"] == "agy")
+        return {row["account"]: row for row in agy["accounts"]}
+
+    rows = agy_rows()
+    assert list(rows) == ["AGY Gemini", "AGY Claude/GPT", "AGY b Gemini", "AGY b Claude/GPT"]
+    for label, used, pace in (("AGY b Gemini", 35, "reserve"), ("AGY b Claude/GPT", 80, "deficit")):
+        assert rows[label]["reading"]["status"] == "fresh"
+        assert rows[label]["weekly"]["used_pct"] == used
+        assert rows[label]["weekly"]["resets_at"] == reset
+        assert rows[label]["pace"]["state"] == pace
+
+    meter["windows"]["weekly"]["resets_at"] = "2030-01-08T00:00:00Z"
+    meter["claude_gpt_windows"].clear()
+    rows = agy_rows()
+    assert rows["AGY b Gemini"]["pace"]["reason_code"] == "too_early_in_window"
+    assert rows["AGY b Claude/GPT"]["weekly"]["reason_code"] == "no_reading"
+    binding.unlink()
+    assert list(agy_rows()) == ["AGY Gemini", "AGY Claude/GPT"]
     assert client.get("/api/runtime/logins").json()["accounts"][0]["reason_code"] == "probe_timeout"
