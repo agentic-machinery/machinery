@@ -1234,6 +1234,8 @@ def assert_frozen_surfaces(actual, *, surfaces):
                     "2660fee9b21105e8171f20addcf97a9fb558775e50cbd95565901405df99a8f6",
                 ("models", "gemini-3.7-flash-high", "notes"):
                     "8932dc718d4178042a425266545359a6db462a425573f27e4dc29f384ded2a2f",
+                ("models", "gpt-6.2-sol", "notes"):
+                    "c57ac1ee90f4133fe1cc009dff93be230e30d80a20ab6557fae61530a3759d18",
                 ("orchestrator_seats", "claude", "note"):
                     "50cf41b49baba7c937546f3956d5e481d77f98bd1154516e8abb1de27b86a4ba",
             }
@@ -1287,6 +1289,8 @@ def assert_frozen_surfaces(actual, *, surfaces):
             expected["review_scheduler"]["endpoints"]["cursor"]["formal_review_exclusion_reason"] = (
                 "Cursor pins no formal reviewer (#2133)"
             )
+            # #2549: gpt-6.2-sol adds the OpenCode OpenAI API-key transport without changing formal review seats.
+            expected["models"]["gpt-6.2-sol"]["transports"] = ["native_codex", "opencode"]
             # Savant's routes (read-only trials, public write drafts #898) leave the formal reviewer receipts intact.
             savant = value["models"].pop("subq-savant-1.4")
             assert hashlib.sha256(encode(savant)).hexdigest() == "0c013acfe25090931cd2207a48c531e8e82da1c9fde0d731a51d23101c939679"

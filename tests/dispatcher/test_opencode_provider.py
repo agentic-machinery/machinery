@@ -1242,7 +1242,7 @@ def openai_bound(tmp_path, monkeypatch):
     accounts = {}
     for account in ("a", "b"):
         key_file = secrets / f"fixture-openai-{account}.key"
-        keys[account] = f"sk-fixture-openai-credential-{account}-0123456789"
+        keys[account] = f"fixture-openai-credential-{account}-0123456789"
         key_file.write_text(keys[account] + "\n", encoding="ascii")
         key_file.chmod(0o600)
         observed = datetime.now(UTC) - timedelta(minutes=1)
