@@ -142,6 +142,26 @@ def _explanation(result: subprocess.CompletedProcess[str]) -> str:
             id="known-relative-exec-path",
         ),
         pytest.param('S=<out>; printf \'%s\\n\' "$S" > "$S/out.txt"', id="printf-without-v-flag"),
+        pytest.param(
+            'mode=dev; case "$mode" in dev) echo ok;; esac && echo x > "$LU_TASK_SCRATCH/out.txt"',
+            id="case-selector-variable",
+        ),
+        pytest.param(
+            'S=<out>; case x in\n  a) echo ok;;\n  *.py|*.sh) echo py;;\nesac\necho x > "$S/out.txt"',
+            id="case-glob-pattern-multiarm",
+        ),
+        pytest.param(
+            'S=<out>; case x in (*.py) echo py;; esac; echo x > "$S/out.txt"',
+            id="case-optional-paren-pattern",
+        ),
+        pytest.param(
+            'S=<out>; (( (${#mode} + 1) > 0 )); echo x > "$S/out.txt"',
+            id="arith-readonly-length",
+        ),
+        pytest.param(
+            'for env in dev prod; do echo ok; done && echo x > "$LU_TASK_SCRATCH/out.txt"',
+            id="for-wrapper-named-loop-var",
+        ),
     ],
 )
 def test_provably_safe_variable_target_is_not_refused(repo: Path, outside: Path, command: str):
@@ -273,6 +293,26 @@ def test_wrapper_and_dynamic_command_attack_class_stays_refused(repo: Path, outs
         pytest.param(
             "REPLY=<out>; ( ( read -r <<< <primary>; echo x > $REPLY/curriculum/tracked.md ) )",
             id="nested-subshell-command-side-effect",
+        ),
+        pytest.param(
+            "REPLY=<out>; ((true); (read -r <<< <primary>; echo x > $REPLY/curriculum/tracked.md))",
+            id="adjacent-dparen-backtrack-subshell",
+        ),
+        pytest.param(
+            'REPLY=<out>; (( read -r <<< <primary> && echo "))" && echo x > $REPLY/curriculum/tracked.md ); true)',
+            id="adjacent-dparen-quoted-close-subshell",
+        ),
+        pytest.param(
+            "REPLY=<out>; (( $(read -r <<< <primary>; echo x > $REPLY/curriculum/tracked.md) > 0 ))",
+            id="arith-cmdsubst-side-effect",
+        ),
+        pytest.param(
+            "REPLY=<out>; case x in a) read -r <<< <primary>; echo x > $REPLY/curriculum/tracked.md;; esac",
+            id="case-arm-body-side-effect",
+        ),
+        pytest.param(
+            "REPLY=<out>; case x in $(read -r <<< <primary>; echo x > $REPLY/curriculum/tracked.md)) echo ok;; esac",
+            id="case-pattern-cmdsubst-side-effect",
         ),
         pytest.param(
             "MAPFILE=<out>; mapfile -t <<< <primary>; echo x > $MAPFILE/curriculum/tracked.md",
