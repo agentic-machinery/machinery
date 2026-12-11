@@ -218,7 +218,7 @@ def validate_role_catalog(catalog: dict[str, Any]) -> None:
         if not isinstance(name, str) or not _STABLE_NAME.fullmatch(name):
             raise ModelCatalogError("seat names must be stable functional identifiers")
         seat = _mapping(raw, f"seats.{name}")
-        if set(seat) - {"model_id", "bindings", "priority", "routes", "decision_reference", "qualification"}:
+        if set(seat) - {"model_id", "bindings", "priority", "routes", "decision_reference", "qualification", "fallback_seat"}:
             raise ModelCatalogError(f"seats.{name} contains unsupported fields")
         model_id = seat.get("model_id")
         if not isinstance(model_id, str) or model_id not in models:
@@ -290,6 +290,25 @@ def validate_role_catalog(catalog: dict[str, Any]) -> None:
                     raise ModelCatalogError(f"seats.{name}.{route_name} changes the legacy candidate {label!r}")
     if legacy_names != set(catalog["review_candidates"]):
         raise ModelCatalogError("seats must cover every legacy review candidate")
+    for name, seat in seats.items():
+        if "fallback_seat" not in seat:
+            continue
+        fallback_name = seat["fallback_seat"]
+        if not isinstance(fallback_name, str) or not fallback_name or fallback_name not in seats:
+            raise ModelCatalogError(f"seats.{name}.fallback_seat references unknown seat {fallback_name!r}")
+    for name, seat in seats.items():
+        if "fallback_seat" not in seat:
+            continue
+        primary_family = models[seat["model_id"]]["family"]
+        seen_chain = {name}
+        cur_fallback: str | None = seat["fallback_seat"]
+        while cur_fallback is not None:
+            if cur_fallback in seen_chain:
+                raise ModelCatalogError(f"seats.{name}.fallback_seat contains a cycle")
+            seen_chain.add(cur_fallback)
+            if models[seats[cur_fallback]["model_id"]]["family"] != primary_family:
+                raise ModelCatalogError(f"seats.{name}.fallback_seat must stay in the {primary_family!r} family")
+            cur_fallback = seats[cur_fallback].get("fallback_seat")
     for role, spec in roles.items():
         if not isinstance(role, str) or not _STABLE_NAME.fullmatch(role):
             raise ModelCatalogError("routing role names must be stable functional identifiers")
@@ -309,7 +328,16 @@ def validate_role_catalog(catalog: dict[str, Any]) -> None:
         risk = spec.get("risk")
         if risk is not None and (not isinstance(risk, str) or risk not in VALID_RISKS):
             raise ModelCatalogError(f"roles.{role} has unsupported risk")
-        for seat_name, route_name in selected:
+        selected_with_fallbacks = list(selected)
+        seen_role_seats = set(holders)
+        for seat_name in sorted(holders):
+            cur_fb: str | None = seats[seat_name].get("fallback_seat")
+            while cur_fb is not None:
+                if cur_fb not in seen_role_seats:
+                    seen_role_seats.add(cur_fb)
+                    selected_with_fallbacks.extend((cur_fb, fb_route) for fb_route in seats[cur_fb]["routes"])
+                cur_fb = seats[cur_fb].get("fallback_seat")
+        for seat_name, route_name in selected_with_fallbacks:
             seat = seats[seat_name]
             model_id = seat["model_id"]
             model = models[model_id]
@@ -420,9 +448,10 @@ def _resolve_role(
         "excluded_families",
         "pinned_model",
         "data_egress_policy",
+        "unavailable_models",
     }:
         raise ModelCatalogError("unsupported role context")
-    for key in ("required_capabilities", "excluded_seats", "excluded_families"):
+    for key in ("required_capabilities", "excluded_seats", "excluded_families", "unavailable_models"):
         if key in context:
             _strings(context[key], f"context.{key}", empty=True)
     if "isolation_required" in context and not isinstance(context["isolation_required"], bool):
@@ -432,6 +461,12 @@ def _resolve_role(
     pinned = context.get("pinned_model")
     if pinned is not None and canonical_model_id(pinned, catalog) is None:
         raise ModelCatalogError("context.pinned_model must name a concrete catalog identity")
+    unavailable_models: set[str] = set()
+    for raw_model in context.get("unavailable_models", []):
+        resolved_model = canonical_model_id(raw_model, catalog)
+        if resolved_model is None:
+            raise ModelCatalogError("context.unavailable_models must name concrete catalog identities")
+        unavailable_models.add(resolved_model)
     if health is None:
         normalized = {}
     else:
@@ -452,8 +487,7 @@ def _resolve_role(
     spec = catalog["roles"].get(role, {})
     while "role" in spec:
         spec = catalog["roles"][spec["role"]]
-    candidates = []
-    for seat_name, route_name in _select_routes(role, catalog):
+    def _build_candidate(seat_name: str, route_name: str) -> RoleCandidate:
         seat = catalog["seats"][seat_name]
         route = seat["routes"][route_name]
         model_id = seat["model_id"]
@@ -467,6 +501,8 @@ def _resolve_role(
             exclusions.append("subject_seat_excluded")
         if model["family"] in context.get("excluded_families", []):
             exclusions.append("subject_family_excluded")
+        if model_id in unavailable_models:
+            exclusions.append("model_unavailable")
         if not set(context.get("required_capabilities", [])) <= set(route.get("capabilities", [])):
             exclusions.append("required_capability_missing")
         if context.get("isolation_required") and "isolation" not in route.get("capabilities", []):
@@ -512,35 +548,65 @@ def _resolve_role(
                 keys = [route.get("legacy_name"), agy_pool(account, model_id)]
         health_key = next((key for key in keys if key in normalized), None)
         observed = normalized.get(health_key)
+        if health is not None and model_id in normalized:
+            model_observed = normalized[model_id]
+            if observed is None or _role_health_rank(model_observed) > _role_health_rank(observed):
+                health_key = model_id
+                observed = model_observed
         wire_id = model["routing_wire_ids"][route["transport"]]
         argv = shell_split(_expanded_route(seat, route, catalog["models"])["invocation"])
         if purpose == "launch" and invocation_model(shell_join(argv)) is None:
             argv.extend(["--model", wire_id])
         qualification = seat.get("qualification", {})
-        candidates.append(
-            RoleCandidate(
-                seat=seat_name,
-                route_name=route_name,
-                model_id=model_id,
-                family=model["family"],
-                route=route["route"],
-                transport=route["transport"],
-                wire_id=wire_id,
-                effort=route["effort"],
-                argv=tuple(argv),
-                legacy_label=route.get("legacy_name"),
-                decision_reference=seat["decision_reference"],
-                qualification_reference=qualification.get("reference"),
-                health=observed or "unknown",
-                health_rank=_role_health_rank(observed),
-                health_provenance={
-                    "snapshot_supplied": health is not None,
-                    "normalized_key": health_key,
-                    "diagnostic": "HEALTH_UNKNOWN" if observed is None else None,
-                },
-                exclusion_reasons=tuple(exclusions),
-            )
+        return RoleCandidate(
+            seat=seat_name,
+            route_name=route_name,
+            model_id=model_id,
+            family=model["family"],
+            route=route["route"],
+            transport=route["transport"],
+            wire_id=wire_id,
+            effort=route["effort"],
+            argv=tuple(argv),
+            legacy_label=route.get("legacy_name"),
+            decision_reference=seat["decision_reference"],
+            qualification_reference=qualification.get("reference"),
+            health=observed or "unknown",
+            health_rank=_role_health_rank(observed),
+            health_provenance={
+                "snapshot_supplied": health is not None,
+                "normalized_key": health_key,
+                "diagnostic": "HEALTH_UNKNOWN" if observed is None else None,
+            },
+            exclusion_reasons=tuple(exclusions),
         )
+
+    def _seat_unavailable(rows: list[RoleCandidate]) -> bool:
+        return bool(rows) and all(
+            "model_unavailable" in row.exclusion_reasons or row.health in {"unhealthy", "near_cap"}
+            for row in rows
+        )
+
+    selected_routes = _select_routes(role, catalog)
+    last_index = {seat_name: idx for idx, (seat_name, _) in enumerate(selected_routes)}
+    emitted_seats = {seat_name for seat_name, _ in selected_routes}
+    by_seat: dict[str, list[RoleCandidate]] = {}
+    candidates: list[RoleCandidate] = []
+    for idx, (seat_name, route_name) in enumerate(selected_routes):
+        candidate = _build_candidate(seat_name, route_name)
+        candidates.append(candidate)
+        by_seat.setdefault(seat_name, []).append(candidate)
+        if idx == last_index[seat_name]:
+            cur_rows = by_seat[seat_name]
+            fb_name: str | None = catalog["seats"][seat_name].get("fallback_seat")
+            while fb_name is not None and _seat_unavailable(cur_rows):
+                if fb_name in emitted_seats:
+                    break
+                emitted_seats.add(fb_name)
+                fb_rows = [_build_candidate(fb_name, fb_route) for fb_route in catalog["seats"][fb_name]["routes"]]
+                candidates.extend(fb_rows)
+                cur_rows = fb_rows
+                fb_name = catalog["seats"][fb_name].get("fallback_seat")
     digest = hashlib.sha256(
         json.dumps(catalog, sort_keys=True, separators=(",", ":"), default=str).encode()
     ).hexdigest()

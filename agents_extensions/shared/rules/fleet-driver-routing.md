@@ -35,8 +35,9 @@ and ≥2 tiers for 14 consecutive days. A review does not expire the standing ru
 
 **Codex role boundary:** GPT-6.2 Sol (`gpt-6.2-sol`) @ `high` is the only Sol: the coding,
 review, Ukrainian and bounded-envelope seat. GPT-6.3 Astra (`gpt-6.3-astra`) @ `high` holds the
-OpenAI advisory and council seat (ASTRA63-COUNCIL-1211, #2542; read-only only, no formal review
-role). Ordinary advice and design input use Opus 5.5 / GPT-6.3 Astra; Fable, retired `gpt-6-astra`
+OpenAI advisory, tough-problem/design and council seat (ASTRA63-COUNCIL-1211, #2542; read-only
+only, no formal review role; falls back to `gpt-6.2-sol` @ `high` when unavailable, never
+`gpt-6.2-astra`). Ordinary advice and design input use Opus 5.5 / GPT-6.3 Astra; Fable, retired `gpt-6-astra`
 and pin-only `gpt-6.2-astra` hold no advisory or council role (#9583, #2542).
 Luna @ `high` handles routine bounded work and scouting under the driver-brief or Sol-envelope contract (§2).
 `gpt-6-sol` remains retired and is not routable. Astra (`gpt-6-astra`) is retired and not routable. Designated approval remains separate

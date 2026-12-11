@@ -186,7 +186,8 @@ are the tie-breakers.
 12. **Advisor / operator approval gate (binding) — new decisions only.** Agents must **not**
     invent or unilaterally adopt **new** architecture, local layout, process, or policy
     without **present-tense approval** from the **operator** or **designated approval** by the
-    three-member council: **Opus 5.5** (`claude-opus-5-5`), **GPT-6.3 Astra** (`gpt-6.3-astra`) and
+    three-member council: **Opus 5.5** (`claude-opus-5-5`), **GPT-6.3 Astra** (`gpt-6.3-astra`; falls
+    back to `gpt-6.2-sol` @ `high` when unavailable, never `gpt-6.2-astra`) and
     **Neon** (`gemini-4-neon-high`). The member from the author's family is excluded and both
     remaining members must approve; a proposal by an author from no member's family (Grok or
     another seat) needs two members; a split goes to the operator. Council approval is not

@@ -35,7 +35,7 @@ If a scorecard row conflicts with LANGUAGE-LANES, egress, or review-gate rules �
 | **Egress** | Where prompt/code data may leave (Western lab, China-route, local-only). |
 | **CF review** | Cross-**family** formal review of a change; discussion/panel alone does **not** satisfy the gate. |
 | **Consequential** | Work that can merge to `main`, change learner-facing Atlas/curriculum, alter security/CI gates, or spend non-trivial quota on multi-agent implementation. |
-| **Ceiling model** | Opus 5.5 (`claude-opus-5-5`) / GPT-6.3 Astra (`gpt-6.3-astra`) for hard design/diagnostic/architecture (#2542). Future peers require qualification. Historical “Sol” references in older evidence remain historical. Designated approval is given by the operator, or by the council of `claude-opus-5-5`, `gpt-6.3-astra` and `gemini-4-neon-high` (`operator-expectations.md` item 12; #9583, #9616, #2391, #2542). Retired `gpt-6-astra` is not routable; pin-only `gpt-6.2-astra` holds no advisory, approval or review-of-record role. |
+| **Ceiling model** | Opus 5.5 (`claude-opus-5-5`) / GPT-6.3 Astra (`gpt-6.3-astra`) for hard design/diagnostic/architecture (#2542; falls back to `gpt-6.2-sol` @ `high` when unavailable, never `gpt-6.2-astra`). Future peers require qualification. Historical “Sol” references in older evidence remain historical. Designated approval is given by the operator, or by the council of `claude-opus-5-5`, `gpt-6.3-astra` and `gemini-4-neon-high` (`operator-expectations.md` item 12; #9583, #9616, #2391, #2542). Retired `gpt-6-astra` is not routable; pin-only `gpt-6.2-astra` holds no advisory, approval or review-of-record role. |
 | **Provisional / validated / deprecated** | Scorecard assignment confidence (see scorecard § evidence). |
 
 ---

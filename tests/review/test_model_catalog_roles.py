@@ -96,6 +96,142 @@ def test_authorities_have_one_native_holder_per_family():
     assert all(row.decision_reference and row.qualification_reference is None for row in result.candidates)
 
 
+def test_astra63_advisor_and_council_fallback_resolves_to_latest_sol_never_astra62(catalog):
+    """Defect class (#2542, C-10673): gpt-6.3-astra advisor/council fallback resolving to gpt-6.2-astra or nothing,
+    or skipping a healthy gpt-6.3-astra seat."""
+    # Explicit catalog routing data pins fallback to openai_frontier (latest Sol), never gpt-6.2-astra.
+    assert catalog["seats"]["openai_advisor"]["fallback_seat"] == "openai_frontier"
+    assert catalog["seats"]["openai_frontier"]["model_id"] == CURRENT_SOL
+    assert catalog["budget_substitution_models"]["codex"]["gpt-6.3-astra"] == CURRENT_SOL
+    assert catalog["budget_substitution_models"]["codex"]["gpt-6.3-astra"] != "gpt-6.2-astra"
+
+    # Healthy or partially healthy Astra 6.3 must NEVER be skipped in favour of its fallback.
+    for role in ("designated_authorities", "openai_advisor"):
+        for health in (
+            None,
+            {"gpt-6.3-astra": "healthy", "codex:b": "healthy"},
+            {"codex:b": "unhealthy", "codex:a": "healthy"},
+        ):
+            res = resolve_role(role, catalog=catalog, purpose="launch", health=health)
+            openai_rows = [row for row in res.candidates if row.family == "openai"]
+            assert [row.model_id for row in openai_rows] == ["gpt-6.3-astra", "gpt-6.3-astra"], (role, health)
+            assert "gpt-6.2-astra" not in {row.model_id for row in res.candidates}
+
+    # Unavailability via non-entitlement, unhealthiness, or capacity depletion falls back to gpt-6.2-sol @ high.
+    for role in ("designated_authorities", "openai_advisor"):
+        # 1. Not entitled on account
+        not_entitled = resolve_role(
+            role, catalog=catalog, purpose="launch", context={"unavailable_models": ["gpt-6.3-astra"]}
+        )
+        openai_primary = [row for row in not_entitled.candidates if row.seat == "openai_advisor"]
+        assert openai_primary and all("model_unavailable" in row.exclusion_reasons for row in openai_primary)
+        eligible_openai = [row for row in not_entitled.candidates if row.family == "openai" and not row.exclusion_reasons]
+        assert [(row.seat, row.route_name, row.model_id, row.effort) for row in eligible_openai] == [
+            ("openai_frontier", "native_b", CURRENT_SOL, "high"),
+            ("openai_frontier", "native", CURRENT_SOL, "high"),
+        ]
+        assert all(row.argv[row.argv.index("--model") + 1] == CURRENT_SOL for row in eligible_openai)
+        assert "gpt-6.2-astra" not in {row.model_id for row in not_entitled.candidates}
+        if role == "designated_authorities":
+            assert [row.model_id for row in not_entitled.candidates if row.family == "anthropic"] == [
+                "claude-opus-5-5",
+                "claude-opus-5-5",
+            ]
+
+        # 2. Unhealthy or out of capacity (near_cap / hot)
+        for snap, expected_health in (
+            ({"gpt-6.3-astra": "unhealthy", "codex:b": "healthy"}, "unhealthy"),
+            ({"gpt-6.3-astra": "need_login", "codex:b": "healthy"}, "unhealthy"),
+            ({"gpt-6.3-astra": "near_cap", "codex:b": "healthy"}, "near_cap"),
+            (
+                {"agents": {"gpt-6.3-astra": {"status": "hot"}}, "codex_accounts": {"codex:b": {"status": "cool"}}},
+                "near_cap",
+            ),
+        ):
+            res = resolve_role(role, catalog=catalog, purpose="launch", health=snap)
+            primary_rows = [row for row in res.candidates if row.seat == "openai_advisor"]
+            fallback_rows = [row for row in res.candidates if row.seat == "openai_frontier"]
+            assert len(primary_rows) == 2 and all(row.health == expected_health for row in primary_rows)
+            assert [(row.route_name, row.model_id, row.effort) for row in fallback_rows] == [
+                ("native_b", CURRENT_SOL, "high"),
+                ("native", CURRENT_SOL, "high"),
+            ]
+            assert fallback_rows[0].health == "healthy" and fallback_rows[0].health_rank == 0
+            assert fallback_rows[0].health_rank < primary_rows[0].health_rank
+            assert "gpt-6.2-astra" not in {row.model_id for row in res.candidates}
+
+    # Both Astra 6.3 and Sol 6.2 unavailable fails closed to zero eligible OpenAI routes (never gpt-6.2-astra).
+    both_down = resolve_role(
+        "openai_advisor",
+        catalog=catalog,
+        purpose="launch",
+        context={"unavailable_models": ["gpt-6.3-astra", CURRENT_SOL]},
+    )
+    assert [row for row in both_down.candidates if not row.exclusion_reasons] == []
+    assert "gpt-6.2-astra" not in {row.model_id for row in both_down.candidates}
+
+    # Model-level healthy must not hide an unhealthy Codex account.
+    acct_down = resolve_role(
+        "openai_advisor",
+        catalog=catalog,
+        purpose="launch",
+        health={"gpt-6.3-astra": "healthy", "codex:b": "unhealthy", "codex:a": "unhealthy"},
+    )
+    assert all(row.health == "unhealthy" for row in acct_down.candidates if row.seat == "openai_advisor")
+
+
+def test_seat_fallback_validation_rejects_cycles_cross_family_unqualified_and_unknown(catalog):
+    """Defect class (#2542): malformed, cyclic, cross-family or unqualified (e.g. gpt-6.2-astra) fallback_seat
+    accepted by catalog validation, or unknown unavailable_models silently ignored."""
+    # Unknown seat / non-string
+    for bad in ("missing_seat", "", None, 123):
+        broken = deepcopy(catalog)
+        broken["seats"]["openai_advisor"]["fallback_seat"] = bad
+        with pytest.raises(ModelCatalogError, match="fallback_seat references unknown seat"):
+            validate_catalog(broken)
+
+    # Self-cycle and two-seat cycle
+    self_cycle = deepcopy(catalog)
+    self_cycle["seats"]["openai_advisor"]["fallback_seat"] = "openai_advisor"
+    with pytest.raises(ModelCatalogError, match="cycle"):
+        validate_catalog(self_cycle)
+
+    two_cycle = deepcopy(catalog)
+    two_cycle["seats"]["openai_frontier"]["fallback_seat"] = "openai_advisor"
+    with pytest.raises(ModelCatalogError, match="cycle"):
+        validate_catalog(two_cycle)
+
+    # Cross-family fallback would violate per_family council independence
+    cross_family = deepcopy(catalog)
+    cross_family["seats"]["openai_advisor"]["fallback_seat"] = "anthropic_authority"
+    with pytest.raises(ModelCatalogError, match="must stay in the 'openai' family"):
+        validate_catalog(cross_family)
+
+    # Unqualified OpenAI model (gpt-6.2-astra lacks architecture / consequential_advisory)
+    astra62 = deepcopy(catalog)
+    astra62["seats"]["bad_astra62"] = {
+        "model_id": "gpt-6.2-astra",
+        "bindings": ["extra_security"],
+        "priority": 90,
+        "decision_reference": "fixture:bad-fallback",
+        "routes": {
+            "native": {
+                "effort": "high",
+                "route": "codex",
+                "transport": "native_codex",
+                "invocation": ".venv/bin/python -m lu_machinery.dispatch dispatch --agent codex --model {wire_id} --effort high",
+            }
+        },
+    }
+    astra62["seats"]["openai_advisor"]["fallback_seat"] = "bad_astra62"
+    with pytest.raises(ModelCatalogError, match="lacks required model roles"):
+        validate_catalog(astra62)
+
+    # Unknown model in context.unavailable_models fails closed
+    with pytest.raises(ModelCatalogError, match="unavailable_models must name concrete catalog identities"):
+        resolve_role("openai_advisor", catalog=catalog, purpose="inspect", context={"unavailable_models": ["unknown-x"]})
+
+
 def test_wire_ids_belong_to_identity_and_transport_and_opus_has_native_and_agy_pins(catalog):
     """Opus has native and AGY review routes, and neither uses Cursor.
 

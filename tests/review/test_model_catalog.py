@@ -1298,7 +1298,8 @@ def assert_frozen_surfaces(actual, *, surfaces):
             assert hashlib.sha256(encode(savant)).hexdigest() == "0c013acfe25090931cd2207a48c531e8e82da1c9fde0d731a51d23101c939679"
             # #2542 (ASTRA63-COUNCIL-1211): GPT-6.3 Astra is the read-only OpenAI advisor/council model; formal reviewer receipts stay intact.
             astra63 = value["models"].pop("gpt-6.3-astra")
-            assert hashlib.sha256(encode(astra63)).hexdigest() == "6c008fc84ca0f4337239fd341ea3b48857e6e4b4c395b407ea0409acd98dfeee"
+            assert hashlib.sha256(encode(astra63)).hexdigest() == "40883d6f9ea035d04d0bfe5b8e9302dd16fbb3aab3893ef737f4254ac77755af"
+            assert value["budget_substitution_models"]["codex"].pop("gpt-6.3-astra") == "gpt-6.2-sol"
         assert value == expected, f"current surface differs: {surface}"
 
 
@@ -1317,6 +1318,7 @@ def refresh_current_baseline():
     # Keep the frozen rows and roles that assert_frozen_surfaces checks independently.
     catalog["models"].pop("subq-savant-1.4")
     catalog["models"].pop("gpt-6.3-astra")
+    catalog["budget_substitution_models"]["codex"].pop("gpt-6.3-astra", None)
     gemma = "google-ais/gemma-4-31b-it"
     catalog["models"][gemma] = previous["models"][gemma]
     catalog["review_scheduler"]["activity_roles"]["review"] = previous["review_scheduler"]["activity_roles"]["review"]

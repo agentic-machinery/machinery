@@ -429,7 +429,10 @@ models:
       reviews of record, coding, orchestration, Ukrainian work, and the Luna
       bounded-execution envelope (execution_routing.sol_advised_bounded). Read-only
       only: dispatch refuses workspace-write and danger, and it holds no formal review
-      role. API id gpt-6.3-astra (official model page and announcement, 2026-12-11):
+      role. Whenever gpt-6.3-astra is unavailable (not entitled on the account,
+      unhealthy, or out of capacity), its seats fall back explicitly to gpt-6.2-sol
+      @ high (via seats.openai_advisor.fallback_seat: openai_frontier), never
+      gpt-6.2-astra. API id gpt-6.3-astra (official model page and announcement, 2026-12-11):
       context window 1,050,000 tokens, max input 922,000, max output 128,000; knowledge
       cutoff 2026-05-18; fixed reasoning efforts low, medium, high, xhigh, max (none
       rejected). Standard price $8 input / $0.40 cached input / $40 output per million
@@ -1564,6 +1567,7 @@ usage_pools: {}
 budget_substitution_models:
   codex:
     gpt-6.2-sol: {role: openai_frontier_coder}
+    gpt-6.3-astra: {role: openai_frontier_coder}
     gpt-6-luna: {role: bounded_recon}
 
 
@@ -1589,6 +1593,7 @@ seats:
         capabilities: [code_review]
   openai_advisor:
     model_id: gpt-6.3-astra
+    fallback_seat: openai_frontier
     bindings:
     - design_approval
     priority: 10
@@ -1777,6 +1782,11 @@ roles:
     required_model_roles: [mechanical_classification]
   readonly_recon:
     routes: [mechanical_worker/native, bounded_worker/native]
+  openai_advisor:
+    seat: openai_advisor
+    required_model_roles:
+    - architecture
+    - consequential_advisory
   bounded_advisor:
     seat: openai_frontier
     required_model_roles:
