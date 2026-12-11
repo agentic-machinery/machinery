@@ -39,13 +39,15 @@ projection is unchanged). It is described at ``ruff_quality``.
 from __future__ import annotations
 
 import asyncio
+import concurrent.futures
+import contextlib
 import logging
 import math
 import re
 import subprocess
 import threading
 import time
-from collections import Counter, defaultdict, deque
+from collections import Counter, defaultdict
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime, timedelta
@@ -112,7 +114,7 @@ from .model_stats_rows import (
 from .monitor_context import MonitorContext, get_ctx
 from .panel_values import snapshot_headers
 from .resilience import request_timeout_s
-from .state_helpers import cache_get_or_compute, cache_get_or_compute_async, cache_get_stored, ctx_scoped_ttl_key
+from .state_helpers import cache_get, cache_get_stored, cache_set, ctx_scoped_ttl_key
 
 SCHEMA_VERSION = "model-stats.v2"
 REFRESH_SECONDS = 300.0
@@ -2954,14 +2956,17 @@ _REFRESH_OUTCOMES: tuple[tuple[str, str], ...] = (
     ("failed", "collect_error"),
 )
 
+@dataclass(slots=True)
+class _Flight:
+    future: concurrent.futures.Future[dict[str, Any]]
+    started_at: float
+    scope: str
+
+
 _log = logging.getLogger(__name__)
-_refreshing: set[str] = set()
-_refresh_started: dict[str, float] = {}
-_active_computes: dict[str, float] = {}
+_flights: dict[str, _Flight] = {}
 _refresh_counts: dict[str, Counter[tuple[str, str]]] = defaultdict(Counter)
 _cold_failures: dict[str, tuple[float, str]] = {}
-_recorded_failures: deque[BaseException] = deque(maxlen=256)
-_cold_tasks: set[asyncio.Task[dict[str, Any]]] = set()
 _refreshing_lock = threading.Lock()
 
 
@@ -3003,11 +3008,6 @@ def _log_refresh(
                     "model-stats refresh skipped: scope=%s reason=%s in_flight_s=%.1f",
                     scope, reason, in_flight_s,
                 )
-        elif duration_s is not None:
-            _log.info(
-                "model-stats refresh skipped: scope=%s reason=%s duration_s=%.1f",
-                scope, reason, duration_s,
-            )
         else:
             _log.info("model-stats refresh skipped: scope=%s reason=%s", scope, reason)
         return
@@ -3025,25 +3025,6 @@ def _log_refresh(
         _log.info("model-stats refresh succeeded: scope=%s reason=%s", scope, reason)
 
 
-def _record_refresh(
-    key: str | None,
-    *,
-    scope: str,
-    outcome: str,
-    reason: str,
-    duration_s: float | None = None,
-    in_flight_s: float | None = None,
-    exc_info: bool | BaseException = False,
-) -> None:
-    if key is not None:
-        with _refreshing_lock:
-            _refresh_counts[key][(outcome, reason)] += 1
-    _log_refresh(
-        scope=scope, outcome=outcome, reason=reason,
-        duration_s=duration_s, in_flight_s=in_flight_s, exc_info=exc_info,
-    )
-
-
 def _refresh_counts_snapshot(key: str | None) -> Counter[tuple[str, str]]:
     if key is None:
         return Counter()
@@ -3052,155 +3033,168 @@ def _refresh_counts_snapshot(key: str | None) -> Counter[tuple[str, str]]:
         return Counter(counts) if counts is not None else Counter()
 
 
-def _record_flight_success(key: str, *, scope: str, duration_s: float) -> None:
-    """Record a completed flight once from the single-flight leader that ran compute()."""
+def _run_flight(key: str, flight: _Flight, compute: Callable[[], dict[str, Any]]) -> None:
+    """Execute one single-flight collection on its dedicated thread, recording outcome once after cache write."""
+    try:
+        value = compute()
+        cache_set(key, value)
+    except Exception as exc:
+        duration_s = max(0.0, time.monotonic() - flight.started_at)
+        reason = _failure_reason(exc)
+        is_cold = flight.scope == "full" and cache_get_stored(key) is None
+        with _refreshing_lock:
+            _refresh_counts[key][("failed", reason)] += 1
+            if is_cold:
+                _cold_failures[key] = (time.monotonic(), type(exc).__name__)
+            if _flights.get(key) is flight:
+                _flights.pop(key, None)
+        _log_refresh(
+            scope=flight.scope, outcome="failed", reason=reason,
+            duration_s=duration_s, exc_info=exc,
+        )
+        if not flight.future.done():
+            flight.future.set_exception(exc)
+        return
+    except BaseException as exc:
+        with _refreshing_lock:
+            if _flights.get(key) is flight:
+                _flights.pop(key, None)
+        if not flight.future.done():
+            flight.future.set_exception(exc)
+        raise
+
+    duration_s = max(0.0, time.monotonic() - flight.started_at)
     with _refreshing_lock:
         _cold_failures.pop(key, None)
         _refresh_counts[key][("succeeded", "ok")] += 1
-    _log_refresh(scope=scope, outcome="succeeded", reason="ok", duration_s=duration_s)
+        if _flights.get(key) is flight:
+            _flights.pop(key, None)
+    _log_refresh(scope=flight.scope, outcome="succeeded", reason="ok", duration_s=duration_s)
+    if not flight.future.done():
+        flight.future.set_result(value)
 
 
-def _record_flight_failure(
-    key: str, exc: BaseException, *, scope: str, reason: str, duration_s: float,
-) -> None:
-    """Record a failed compute once from the leader and mark the exact exception instance accounted."""
-    is_cold = scope == "full" and cache_get_stored(key) is None
-    with _refreshing_lock:
-        if not any(item is exc for item in _recorded_failures):
-            _recorded_failures.append(exc)
-        _refresh_counts[key][("failed", reason)] += 1
-        if is_cold:
-            _cold_failures[key] = (time.monotonic(), type(exc).__name__)
-    _log_refresh(scope=scope, outcome="failed", reason=reason, duration_s=duration_s, exc_info=exc)
-
-
-def _record_pre_compute_failure(
-    key: str, exc: BaseException, *, scope: str, started_at: float,
-) -> None:
-    """Record a cold-flight failure that occurred before compute entered (e.g. executor thread exhaustion)."""
-    duration_s = max(0.0, time.monotonic() - started_at)
-    is_cold = scope == "full" and cache_get_stored(key) is None
-    with _refreshing_lock:
-        if any(item is exc for item in _recorded_failures):
-            return
-        _recorded_failures.append(exc)
-        _refresh_counts[key][("failed", "thread_start_failed")] += 1
-        if is_cold:
-            _cold_failures[key] = (time.monotonic(), type(exc).__name__)
-    _log_refresh(scope=scope, outcome="failed", reason="thread_start_failed", duration_s=duration_s, exc_info=exc)
-
-
-def _active_cold_failure(key: str) -> str | None:
-    """Return an active recent cold-flight error name without consuming it for sibling views."""
-    now = time.monotonic()
-    with _refreshing_lock:
-        if key in _active_computes:
-            return None
-        failed = _cold_failures.get(key)
-        if failed is None:
-            return None
-        if (now - failed[0]) < COLD_FAILURE_TTL_SECONDS:
-            return failed[1]
-        _cold_failures.pop(key, None)
-        return None
-
-
-def _tracked_compute(
+def _ensure_flight(
     key: str,
     compute: Callable[[], dict[str, Any]],
     *,
     scope: str,
-    on_enter: Callable[[], None] | None = None,
-) -> Callable[[], dict[str, Any]]:
-    """Wrap compute so the single-flight leader records its own outcome once for all waiters."""
+    record_skip: bool,
+) -> tuple[_Flight | None, dict[str, Any] | None, str | None]:
+    """Claim or join the per-key single flight, owning its thread and future directly.
 
-    def run() -> dict[str, Any]:
-        if on_enter is not None:
-            on_enter()
-        started = time.monotonic()
-        with _refreshing_lock:
-            _active_computes[key] = started
-        try:
-            value = compute()
-        except Exception as exc:
-            with _refreshing_lock:
-                if _active_computes.get(key) == started:
-                    _active_computes.pop(key, None)
-            _record_flight_failure(
-                key, exc, scope=scope, reason=_failure_reason(exc),
-                duration_s=max(0.0, time.monotonic() - started),
-            )
-            raise
+    Returns ``(flight, fresh_cached, active_cold_error)``:
+    - If a flight is already running for ``key``, returns ``(existing, None, None)`` (recording
+      ``skipped/already_in_flight`` when ``record_skip`` is True).
+    - If a fresh cached snapshot exists, returns ``(None, cached, None)`` (recording
+      ``skipped/already_fresh`` when ``record_skip`` is True).
+    - For cold HTTP callers (``record_skip`` is False), returns ``(None, None, error_name)`` while a recent
+      cold-flight failure is within ``COLD_FAILURE_TTL_SECONDS``.
+    - Otherwise registers one ``_Flight`` and starts its dedicated daemon thread directly (never queuing into a
+      shared ``ThreadPoolExecutor`` that could run an orphaned callable after a failed thread start).
+    """
+    now = time.monotonic()
+    skip_reason: str | None = None
+    in_flight_s: float | None = None
+    cached_value: dict[str, Any] | None = None
+    existing: _Flight | None = None
+    flight: _Flight | None = None
+    with _refreshing_lock:
+        existing = _flights.get(key)
+        if existing is not None:
+            in_flight_s = max(0.0, now - existing.started_at)
+            if record_skip:
+                _refresh_counts[key][("skipped", "already_in_flight")] += 1
+                skip_reason = "already_in_flight"
         else:
-            _record_flight_success(key, scope=scope, duration_s=max(0.0, time.monotonic() - started))
-            return value
-        finally:
-            with _refreshing_lock:
-                if _active_computes.get(key) == started:
-                    _active_computes.pop(key, None)
+            cached = cache_get(key, REFRESH_SECONDS)
+            if cached is not None:
+                cached_value = cast(dict[str, Any], cached)
+                if record_skip:
+                    _refresh_counts[key][("skipped", "already_fresh")] += 1
+                    skip_reason = "already_fresh"
+            else:
+                if not record_skip and scope == "full" and cache_get_stored(key) is None:
+                    failed = _cold_failures.get(key)
+                    if failed is not None:
+                        if (now - failed[0]) < COLD_FAILURE_TTL_SECONDS:
+                            return None, None, failed[1]
+                        _cold_failures.pop(key, None)
+                flight = _Flight(future=concurrent.futures.Future(), started_at=now, scope=scope)
+                _flights[key] = flight
+    if existing is not None:
+        if skip_reason is not None:
+            _log_refresh(scope=scope, outcome="skipped", reason=skip_reason, in_flight_s=in_flight_s)
+        return existing, None, None
+    if cached_value is not None:
+        if skip_reason is not None:
+            _log_refresh(scope=scope, outcome="skipped", reason=skip_reason)
+        return None, cached_value, None
 
-    return run
+    assert flight is not None
+    try:
+        threading.Thread(
+            target=_run_flight, args=(key, flight, compute),
+            name="model-stats-refresh", daemon=True,
+        ).start()
+    except Exception as exc:
+        duration_s = max(0.0, time.monotonic() - flight.started_at)
+        is_cold = scope == "full" and cache_get_stored(key) is None
+        with _refreshing_lock:
+            if _flights.get(key) is flight:
+                _flights.pop(key, None)
+            _refresh_counts[key][("failed", "thread_start_failed")] += 1
+            if is_cold:
+                _cold_failures[key] = (time.monotonic(), type(exc).__name__)
+        _log_refresh(
+            scope=scope, outcome="failed", reason="thread_start_failed",
+            duration_s=duration_s, exc_info=exc,
+        )
+        if not flight.future.done():
+            flight.future.set_exception(exc)
+    except BaseException as exc:
+        with _refreshing_lock:
+            if _flights.get(key) is flight:
+                _flights.pop(key, None)
+        if not flight.future.done():
+            flight.future.set_exception(exc)
+        raise
+    return flight, None, None
+
+
+def _wait_future(flight: _Flight) -> asyncio.Future[dict[str, Any]]:
+    """Create a per-request asyncio.Future fed by ``flight.future`` without propagating cancellation."""
+    loop = asyncio.get_running_loop()
+    waiter: asyncio.Future[dict[str, Any]] = loop.create_future()
+
+    def _copy(done_cf: concurrent.futures.Future[dict[str, Any]]) -> None:
+        if waiter.done():
+            return
+        if done_cf.cancelled():
+            with contextlib.suppress(RuntimeError):
+                loop.call_soon_threadsafe(lambda: None if waiter.done() else waiter.cancel())
+            return
+        exc = done_cf.exception()
+        if exc is not None:
+            with contextlib.suppress(RuntimeError):
+                loop.call_soon_threadsafe(lambda: None if waiter.done() else waiter.set_exception(exc))
+            return
+        val = done_cf.result()
+        with contextlib.suppress(RuntimeError):
+            loop.call_soon_threadsafe(lambda: None if waiter.done() else waiter.set_result(val))
+
+    flight.future.add_done_callback(_copy)
+    return waiter
 
 
 def _refresh_off_loop(key: str, compute: Callable[[], dict[str, Any]], *, scope: str = "full") -> None:
     """Start at most one background refresh per key, through the shared single flight.
 
     The refresh is a TTL read, never a forced one: whichever caller starts the collect, a refresh that runs after
-    that collect stored its snapshot finds it fresh and collects nothing (the helper stores the value before it
+    that collect stored its snapshot finds it fresh and collects nothing (the flight stores the value before it
     releases the flight, so a caller sees either the running flight or the stored snapshot).
     """
-    now = time.monotonic()
-    with _refreshing_lock:
-        active_started = _refresh_started.get(key)
-        if active_started is None:
-            active_started = _active_computes.get(key)
-        if key in _refreshing or key in _active_computes:
-            in_flight_s = max(0.0, now - active_started) if active_started is not None else None
-            _refresh_counts[key][("skipped", "already_in_flight")] += 1
-            already_in_flight = True
-        else:
-            _refreshing.add(key)
-            _refresh_started[key] = now
-            already_in_flight = False
-            in_flight_s = None
-    if already_in_flight:
-        _log_refresh(scope=scope, outcome="skipped", reason="already_in_flight", in_flight_s=in_flight_s)
-        return
-
-    def run() -> None:
-        started = time.monotonic()
-        ran = False
-
-        def on_enter() -> None:
-            nonlocal ran
-            ran = True
-
-        try:
-            cache_get_or_compute(key, REFRESH_SECONDS, _tracked_compute(key, compute, scope=scope, on_enter=on_enter))
-        except Exception:  # a failed collect leaves the previous snapshot; only the flight leader records the failure
-            if not ran:
-                _record_refresh(
-                    key, scope=scope, outcome="skipped", reason="already_in_flight",
-                    duration_s=max(0.0, time.monotonic() - started),
-                )
-        else:
-            if not ran:
-                _record_refresh(
-                    key, scope=scope, outcome="skipped", reason="already_fresh",
-                    duration_s=max(0.0, time.monotonic() - started),
-                )
-        finally:
-            with _refreshing_lock:
-                _refreshing.discard(key)
-                _refresh_started.pop(key, None)
-
-    try:
-        threading.Thread(target=run, name="model-stats-refresh", daemon=True).start()
-    except Exception:
-        with _refreshing_lock:
-            _refreshing.discard(key)
-            _refresh_started.pop(key, None)
-        _record_refresh(key, scope=scope, outcome="failed", reason="thread_start_failed", exc_info=True)
+    _ensure_flight(key, compute, scope=scope, record_skip=True)
 
 
 def cached_snapshot(
@@ -3262,43 +3256,43 @@ async def model_stats(
     if stored is not None and stored[1] >= REFRESH_SECONDS:
         _refresh_off_loop(key, _compute(ctx), scope="full")
     if stored is None:
-        failed_error = _active_cold_failure(key)
+        flight, cached, failed_error = _ensure_flight(key, _compute(ctx), scope="full", record_skip=False)
         if failed_error is not None:
             return JSONResponse({"status": "unavailable", "schema_version": SCHEMA_VERSION,
                                  "error": failed_error}, status_code=503,
                                 headers=snapshot_headers(None, FRESHNESS_BOUND_SECONDS, unavailable=True))
-        started_at = time.monotonic()
-        flight: asyncio.Task[dict[str, Any]] = asyncio.create_task(
-            cache_get_or_compute_async(
-                key, REFRESH_SECONDS, _tracked_compute(key, _compute(ctx), scope="full"),
-            ),
-        )
-        _cold_tasks.add(flight)
-
-        def _on_cold_done(done_task: asyncio.Task[dict[str, Any]]) -> None:
-            _cold_tasks.discard(done_task)
-            if done_task.cancelled():
-                return
-            exc = done_task.exception()
-            if exc is not None:
-                _record_pre_compute_failure(key, exc, scope="full", started_at=started_at)
-
-        flight.add_done_callback(_on_cold_done)
-        waiter = asyncio.ensure_future(asyncio.shield(flight))
-        done, _ = await asyncio.wait({waiter}, timeout=_cold_wait_seconds())
-        if not done:  # only this request's wait expired: the shared flight keeps running and the page asks again
-            waiter.cancel()
-            return JSONResponse({"status": "pending", "schema_version": SCHEMA_VERSION},
-                                headers={**snapshot_headers(None, FRESHNESS_BOUND_SECONDS, unavailable=True),
-                                         "Retry-After": "1"})
-        try:
-            computed = waiter.result()
-        except Exception as exc:  # the collect itself failed (any type): reported, never polled by the page
-            _record_pre_compute_failure(key, exc, scope="full", started_at=started_at)
-            return JSONResponse({"status": "unavailable", "schema_version": SCHEMA_VERSION,
-                                 "error": type(exc).__name__}, status_code=503,
-                                headers=snapshot_headers(None, FRESHNESS_BOUND_SECONDS, unavailable=True))
-        stored = (computed, 0.0)
+        if cached is not None:
+            refreshed = cache_get_stored(key)
+            stored = refreshed if refreshed is not None else (cached, 0.0)
+        else:
+            assert flight is not None
+            if flight.future.done():
+                try:
+                    computed = flight.future.result()
+                except Exception as exc:
+                    return JSONResponse({"status": "unavailable", "schema_version": SCHEMA_VERSION,
+                                         "error": type(exc).__name__}, status_code=503,
+                                        headers=snapshot_headers(None, FRESHNESS_BOUND_SECONDS, unavailable=True))
+            else:
+                waiter = _wait_future(flight)
+                try:
+                    done, _ = await asyncio.wait({waiter}, timeout=_cold_wait_seconds())
+                except BaseException:
+                    if not waiter.done():
+                        waiter.cancel()
+                    raise
+                if not done:  # only this request's wait expired: the shared flight keeps running and the page asks again
+                    waiter.cancel()
+                    return JSONResponse({"status": "pending", "schema_version": SCHEMA_VERSION},
+                                        headers={**snapshot_headers(None, FRESHNESS_BOUND_SECONDS, unavailable=True),
+                                                 "Retry-After": "1"})
+                try:
+                    computed = waiter.result()
+                except Exception as exc:  # the collect itself failed (any type): reported, never polled by the page
+                    return JSONResponse({"status": "unavailable", "schema_version": SCHEMA_VERSION,
+                                         "error": type(exc).__name__}, status_code=503,
+                                        headers=snapshot_headers(None, FRESHNESS_BOUND_SECONDS, unavailable=True))
+            stored = (computed, 0.0)
     snapshot, age = cast(dict[str, Any], stored[0]), stored[1]
     headers = snapshot_headers(age, FRESHNESS_BOUND_SECONDS)
     if view == "tokens":
