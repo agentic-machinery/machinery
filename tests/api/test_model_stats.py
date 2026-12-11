@@ -5420,6 +5420,15 @@ def test_collect_and_batch_readers_pin_catalog_key_to_o1_calls(tmp_path, monkeyp
     monkeypatch.setattr(rows, "config_cache_key", counted_cache_key)
     try:
         rows.refresh_readings()
+        # Missing/empty ledgers must not eagerly parse model_catalog.yaml on pin entry (keeps startup <100 ms).
+        empty_state = tmp_path / "empty_batch_state"
+        empty_state.mkdir()
+        calls = 0
+        rows.read_finding_outcomes(empty_state)
+        rows.read_finding_resolutions(empty_state)
+        rows.read_published_requirements(empty_state, publications={})
+        assert calls == 0, f"empty ledgers eagerly called config_cache_key {calls} times"
+
         calls = 0
         rows.backfill(tasks, batch_state)
         assert calls <= 2, f"backfill amplified config_cache_key to {calls} calls"

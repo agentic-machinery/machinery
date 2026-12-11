@@ -492,9 +492,14 @@ class _StatValidatedCatalogReading:
         self._pin_epoch = 0
 
     def _pinned(self) -> tuple[int | None, dict[str, Any] | None] | None:
-        if getattr(self._local, "depth", 0) > 0:
-            return cast(tuple[int | None, dict[str, Any] | None], (self._local.epoch, self._local.reading))
-        return None
+        if getattr(self._local, "depth", 0) <= 0:
+            return None
+        if not getattr(self._local, "resolved", False):
+            epoch, reading = self._resolve_for_pin(fresh=bool(getattr(self._local, "fresh", False)))
+            self._local.epoch = epoch
+            self._local.reading = reading
+            self._local.resolved = True
+        return cast(tuple[int | None, dict[str, Any] | None], (self._local.epoch, self._local.reading))
 
     def _resolve_for_pin(self, *, fresh: bool) -> tuple[int | None, dict[str, Any] | None]:
         if fresh:
@@ -533,7 +538,9 @@ class _StatValidatedCatalogReading:
         """Pin one catalog reading and epoch in thread-local storage for a batch operation.
 
         Re-entrant on the same thread so inner readers share the outer collection's pin without
-        repeating ``config_cache_key`` stat checks or racing with concurrent collections.
+        repeating ``config_cache_key`` stat checks or racing with concurrent collections. With
+        ``fresh=False`` the pin resolves lazily on first catalog lookup so missing or empty
+        ledgers never pay a cold YAML parse; with ``fresh=True`` it resolves eagerly at entry.
         """
         if model_catalog_reading is not self:
             yield
@@ -546,14 +553,23 @@ class _StatValidatedCatalogReading:
             finally:
                 self._local.depth = depth
             return
-        epoch, reading = self._resolve_for_pin(fresh=fresh)
-        self._local.epoch = epoch
-        self._local.reading = reading
+        if fresh:
+            epoch, reading = self._resolve_for_pin(fresh=True)
+            self._local.epoch = epoch
+            self._local.reading = reading
+            self._local.resolved = True
+        else:
+            self._local.epoch = None
+            self._local.reading = None
+            self._local.resolved = False
+        self._local.fresh = fresh
         self._local.depth = 1
         try:
             yield
         finally:
             self._local.depth = 0
+            self._local.fresh = False
+            self._local.resolved = False
             self._local.epoch = None
             self._local.reading = None
 
