@@ -467,6 +467,32 @@ def _worktrees(repo_key: str | None, include_archive: bool) -> list[dict]:
     return rows
 
 
+# Review flags, by argument name, that make a dispatch charge a review round although ``admission.review_typed``
+# does not read them: the record stores them as ``review_risk``, ``review_mode``, ``language_lane``,
+# ``review_subject_seats`` and ``review_subject_families``, which the recorder reads (#2499).
+_ROUND_CHARGING_ARGS = ("risk", "review_mode", "language_lane", "subject_seat", "subject_family")
+
+
+def _seat_only_review(args) -> bool:
+    """Whether only a seat-choosing flag types this dispatch as a review, so it spends no review round.
+
+    The recorder charges a version 2 record only when a review flag other than
+    ``record_cf_verdict.SEAT_ONLY_REVIEW_FLAGS`` remains (``is_pr_review_dispatch``, #2493), and the budget
+    reader counts only those records, so an editorial pin that passes only the author model neither charges
+    nor reserves a round and the budget gate must not refuse it (#2499). Any other review flag, under its
+    argument name, keeps the gate.
+    """
+    from lu_machinery.dispatcher import admission
+    from lu_machinery.review.record_cf_verdict import SEAT_ONLY_REVIEW_FLAGS
+
+    if not any(getattr(args, name, None) not in (None, False, "", []) for name in SEAT_ONLY_REVIEW_FLAGS):
+        return False
+    rest = {name: value for name, value in vars(args).items() if name not in SEAT_ONLY_REVIEW_FLAGS}
+    return not admission.review_typed(rest) and all(
+        rest.get(name) in (None, False, "", []) for name in _ROUND_CHARGING_ARGS
+    )
+
+
 # What an orchestrator turn never takes: product scope, a branch or tree to write, review typing,
 # advisory envelopes and inputs mounted for other modes (DRIVERS-1122).
 _ORCHESTRATOR_REFUSED = (
@@ -1388,7 +1414,7 @@ def _dispatch(args) -> int:
             stack.enter_context(_dispatch_admission.allow_release_pause_takeover(takeover_grant))
         if args.mode == "read-only" and (args.pr or args.branch) and not args.advisory_role and (
             admission.review_typed(vars(args)) or args.risk or args.review_mode
-        ):
+        ) and not _seat_only_review(args):
             # Keep the budget read and worker.start's attempt publication together across concurrent reviews.
             with record_refusal(args, agent, StartRefusal.REVIEW_SETUP):
                 if args.pr is not None:
