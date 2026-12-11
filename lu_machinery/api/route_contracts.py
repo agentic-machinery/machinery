@@ -1073,17 +1073,16 @@ PAGE_CONTRACTS: tuple[PageContract, ...] = (
     PageContract(
         "model-stats.html",
         "/model-stats",
-        "Model value, waste and speed: best-value frontier, per-class job ranking, status mix, weekly trends, "
-        "reviewer strictness, wall-time distributions, pool allowance, observed wall hours per landed task "
-        "(wall_hours_observed), write/review/author tables labelled with window and sample size, and token use and "
-        "waste with coverage and provider mapping.",
-        "GET /api/fleet/model-stats?window=24h|7d|30d|90d|all&view=page, GET /api/state/routing-budget, "
-        "and GET /api/fleet/model-stats/planning.",
+        "Model quality, work categories, waste and speed: code/review/content quality scorecards, work-category "
+        "distribution, best-value frontier, per-class job ranking, status mix, weekly trends, reviewer strictness "
+        "and accuracy, wall-time distributions, collapsible write/review/author/risk/allowance tables, and token use "
+        "and waste with coverage and provider mapping.",
+        "GET /api/fleet/model-stats?window=24h|7d|30d|90d|all&view=page and view=samples.",
         "HTTP read on load and on window change; the model-stats snapshot is at most 420 seconds old and its age is "
         "shown.",
         ("humans", "operators"),
-        "Reads /api/fleet/model-stats (view=page) and /api/state/routing-budget (live pool meter); the machinery home "
-        "shows live usage, not outcomes.",
+        "Reads /api/fleet/model-stats (view=page and view=samples); live subscription pool pacing belongs on "
+        "/subscriptions and the machinery home.",
         "medium if a low-sample rate is read as a verdict",
         "keep",
         label="Model statistics",

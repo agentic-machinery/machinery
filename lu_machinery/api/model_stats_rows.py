@@ -144,6 +144,191 @@ _RETIRED_SUBSCRIPTION_MODEL = re.compile(r"(?<![a-z0-9])(?:glm|kimi)(?:cc)?(?![a
 POOLS = frozenset({*(f"claude:{label}" for label in CLAUDE_SUBSCRIPTION_ACCOUNT_LABELS),
                    "codex:a", "codex:b", "agy_claude", "agy_claude:b", "gemini", "gemini:b", "cursor", "grok"})
 
+# Closed public vocabulary for what work each task actually did (#2516).
+WORK_CATEGORIES: tuple[str, ...] = (
+    "code_writing",
+    "infra_engineering",
+    "content_writing",
+    "code_review",
+    "infra_review",
+    "content_review",
+    "documentation",
+    "recon_and_triage",
+    "design_and_advisory",
+    "admission_refused",
+    "other",
+)
+WORK_CATEGORY_GROUP: Mapping[str, str] = {
+    "code_writing": "code",
+    "infra_engineering": "code",
+    "content_writing": "content",
+    "code_review": "review",
+    "infra_review": "review",
+    "content_review": "content",
+    "documentation": "code",
+    "recon_and_triage": "support",
+    "design_and_advisory": "support",
+    "admission_refused": "refused",
+    "other": "other",
+}
+WORK_CATEGORY_GROUPS: frozenset[str] = frozenset(WORK_CATEGORY_GROUP.values())
+DELIVERABLE_WRITE_CATEGORIES: frozenset[str] = frozenset({
+    "code_writing",
+    "infra_engineering",
+    "content_writing",
+    "documentation",
+})
+REVIEW_WORK_CATEGORIES: frozenset[str] = frozenset({
+    "code_review",
+    "infra_review",
+    "content_review",
+})
+
+_CONTENT_WRITING_CLASSES = frozenset({
+    "curriculum", "content-upgrade", "word-cards", "ukrainian-authoring",
+    "daily-dojo", "daily-dojo-pack", "killercoda-scenario", "kubedojo-daily",
+    "curriculum-renewal", "curriculum-data", "lesson-split-contract", "split-pilot",
+    "audio-qualification", "fresh-learner", "activity-contract",
+})
+_CONTENT_REVIEW_CLASSES = frozenset({
+    "source-receipt", "source-verification", "source_verification",
+    "curriculum-source-verification", "curriculum_source_verification",
+    "ukrainian-review", "curriculum-editorial", "curriculum_editorial",
+    "editorial", "editorial_review", "plan-review", "curriculum-plan-review",
+    "fresh-plan-review", "content-acceptance", "source-verdict-adjudication",
+    "source-adjudication", "source-census", "source-verifier",
+    "source-completeness", "source-admission", "lesson-quality",
+    "curriculum-review", "curriculum_review", "content_review",
+    "pedagogy_review", "prose-editorial", "content-ledger",
+    "excerpt-admission", "excerpt-budget", "provenance-audit",
+    "kubedojo-acceptance", "research_verification", "content-verification",
+})
+_CODE_WRITING_CLASSES = frozenset({
+    "code", "frontend", "site-frontend", "kubedojo-ux", "product-tooling",
+    "stress-tooling", "certification-cli", "evaluation", "dataset-survey",
+    "fresh-build-engine", "bounded", "bounded_implementation",
+})
+_INFRA_CLASSES = frozenset({
+    "infra", "infra-backup", "infra-security", "infra-keeper", "infra-observability",
+    "dispatcher", "monitor-api", "ci-test-selection", "ci-gate", "release",
+    "release-pin", "release-rehearsal", "machinery-maintenance", "cto-helpers",
+    "cto-skill", "tooling", "packaging", "storage-generations", "host-iac", "iac",
+    "opsec", "secret-inventory", "observability", "routing", "review-routing",
+    "review-budget", "review-tooling", "review-calibration", "issue-streams",
+    "issue-cards", "github-rate", "context-exclusion", "constrained-resolution",
+    "difficulty-gate", "routine_mechanical", "mechanical_classification",
+    "fleet-evaluation",
+})
+_DOCS_CLASSES = frozenset({"docs", "documentation", "docs-rules"})
+_RECON_CLASSES = frozenset({"readonly_recon", "recon", "scouting", "audit", "triage"})
+_ADVISORY_CLASSES = frozenset({"designated-approval", "advisory", "council", "design"})
+_CODE_REVIEW_CLASSES = frozenset({"review", "code-review"})
+_INFRA_REPOS = frozenset({"machinery", "infra-private"})
+_CONTENT_REPOS = frozenset({"kube-dojo", "kubedojo-labs"})
+_CODE_REPOS = frozenset({"public", "hramatka", "ukrainian-llm-eval", "mnq-orb"})
+_LEGACY_RECON_RE = re.compile(
+    r"(?:^|[-_])(recon|triage|probe|audit|census|digest|survey|check|inspect|scout|"
+    r"keytest|bprobe|kkprobe|diag|hostverify|verify|ro)(?:\d|[-_]|$)",
+    re.I,
+)
+_LEGACY_ADVISORY_RE = re.compile(
+    r"(?:^|[-_])(council|design|plan|advice|advis|approve|scorecard|editorial|"
+    r"confirmation|study|eval|critic)(?:\d|[-_]|$)",
+    re.I,
+)
+_LEGACY_REVIEW_RE = re.compile(r"(?:^|[-_])(review|rev)(?:\d|[-_]|$)", re.I)
+_LEGACY_LESSON_RE = re.compile(r"^(?:a1|a2|b1|b2|c1|c2)-", re.I)
+_LEGACY_KD_REVIEW_RE = re.compile(r"census|editorial|audit|verify|check|gate", re.I)
+_LEGACY_LESSON_REVIEW_RE = re.compile(r"critic|audit|verify|prepass|review", re.I)
+
+
+def _domain_write_category(repo: str) -> str:
+    if repo in _INFRA_REPOS:
+        return "infra_engineering"
+    if repo in _CONTENT_REPOS:
+        return "content_writing"
+    return "code_writing"
+
+
+def work_category(raw: Mapping[str, Any]) -> str:
+    """Classify a summary row by the work performed, into the closed ``WORK_CATEGORIES`` set.
+
+    Uses structured metadata first (role, pre-start refusal status, normalized task class,
+    mode and research_role, delivery/commit proof and repository domain) and falls back to
+    bounded legacy task-id conventions only for historical rows that lack those fields.
+    Never returns a task id, repository name or free-text label.
+    """
+    role = raw.get("role")
+    raw_cls = str(raw.get("class") or "unclassified").strip().lower()
+    if role == "review":
+        if raw_cls.startswith("ukrainian/") or "ukrainian" in raw_cls:
+            return "content_review"
+        if raw_cls.startswith("infra/"):
+            return "infra_review"
+        return "code_review"
+    if raw.get("status") == NEVER_STARTED:
+        return "admission_refused"
+
+    if raw_cls in _CONTENT_WRITING_CLASSES:
+        return "content_writing"
+    if raw_cls in _CONTENT_REVIEW_CLASSES:
+        return "content_review"
+    if raw_cls in _CODE_WRITING_CLASSES:
+        return "code_writing"
+    if raw_cls in _INFRA_CLASSES:
+        return "infra_engineering"
+    if raw_cls in _DOCS_CLASSES:
+        return "documentation"
+    if raw_cls in _RECON_CLASSES:
+        return "recon_and_triage"
+    if raw_cls in _ADVISORY_CLASSES:
+        return "design_and_advisory"
+    if raw_cls in _CODE_REVIEW_CLASSES:
+        return "code_review"
+
+    if raw_cls not in {"unclassified", "other", "unknown", ""}:
+        return "other"
+
+    repo = str(raw.get("repo") or "").strip().lower()
+    research_role = str(raw.get("research_role") or "").strip().lower()
+    mode = str(raw.get("mode") or "").strip().lower()
+    if research_role in {"recon", "scouting", "triage", "classification"}:
+        return "recon_and_triage"
+    if research_role in {"advisory", "council", "design"}:
+        return "design_and_advisory"
+    if research_role == "review":
+        return "code_review"
+
+    has_delivery = (
+        raw.get("implementation") is True
+        or research_role == "implementation"
+        or bool(raw.get("landing"))
+        or bool(raw.get("credited_commits"))
+    )
+    if has_delivery:
+        return _domain_write_category(repo)
+    if mode == "read-only":
+        return "recon_and_triage"
+
+    # Bounded legacy fallback for historical rows recorded before mode/research_role were stored.
+    tid = str(raw.get("task_id") or "")
+    if tid.startswith("turn-kd-"):
+        return "content_review" if _LEGACY_KD_REVIEW_RE.search(tid) else "content_writing"
+    if tid.lower().startswith("cka") and _LEGACY_KD_REVIEW_RE.search(tid):
+        return "content_review"
+    if _LEGACY_LESSON_RE.search(tid):
+        return "content_review" if _LEGACY_LESSON_REVIEW_RE.search(tid) else "content_writing"
+    if _LEGACY_RECON_RE.search(tid):
+        return "recon_and_triage"
+    if _LEGACY_ADVISORY_RE.search(tid):
+        return "design_and_advisory"
+    if _LEGACY_REVIEW_RE.search(tid):
+        return "code_review"
+    if (raw.get("status") in {"no_deliverable", "failed", "crashed", "timeout", "rate_limited", "cancelled"}
+            and (repo in _INFRA_REPOS or repo in _CONTENT_REPOS or repo in _CODE_REPOS)):
+        return _domain_write_category(repo)
+    return "other"
+
 _log = logging.getLogger(__name__)
 
 _REFUSAL_CODES = frozenset(StartRefusal)
@@ -977,6 +1162,8 @@ def summary_row(path: Path, record: Mapping[str, Any], source_mtime_ns: int | No
         "duration_s": _number(record.get("duration_s")),
         "tokens": {"fresh_input": fresh, "cached_input": cached, "output": output},
         "usage_known": usage_known or refusal is not None,
+        "mode": label(record.get("mode")),
+        "research_role": label(record.get("research_role")) if record.get("research_role") is not None else None,
         "implementation": role == "write" and record.get("mode") == "workspace-write"
         and record.get("research_role") == "implementation",
         "allowance": None if refusal else _allowance(record),

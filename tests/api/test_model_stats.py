@@ -92,12 +92,12 @@ def test_model_value_sections_ask_a_question_answer_it_and_explain_the_figures()
     html = machinery_path("api/dashboards/model-stats.html").read_text()
     sections = dict(re.findall(r'<section\b[^>]*\bid="([^"]+)"[^>]*>(.*?)</section>', html, re.DOTALL))
     assert len(sections) == html.count("<section"), "every section has an id"
-    # The top answers the four questions people ask, each filled by the page script.
+    # The top answers the four quality-first questions people ask, each filled by the page script.
     summary = sections.pop("summary")
-    for question, answer in (("Which model should do which job?", "glance-choose"),
-                             ("What does each pool have left?", "glance-pools"),
-                             ("Where do the work and the tokens go?", "glance-work"),
-                             ("How strict and accurate are reviewers?", "glance-review")):
+    for question, answer in (("Writing good code", "glance-code"),
+                             ("Giving good reviews", "glance-review"),
+                             ("Producing high-quality content", "glance-content"),
+                             ("What work was done?", "glance-work")):
         assert question in summary and f'id="{answer}"' in summary, question
         assert f'setAnswer("{answer}"' in html, answer
     # Every other section has a question title and a one-sentence answer the script computes from the data.
@@ -110,17 +110,19 @@ def test_model_value_sections_ask_a_question_answer_it_and_explain_the_figures()
         assert answer, section_id
         assert f'setAnswer("{answer.group(1)}"' in html, section_id
     explanations = {
+        "quality-code": ("first-round PR approval", "7-day post-merge rework"),
+        "quality-review": ("blocking-finding precision", "not review volume"),
+        "quality-content": ("curriculum and lab content writing", "source-verification content reviews"),
+        "work-mix": ("grouped by what the work actually was", "pre-start admission refusals separated"),
         "about": ("Merged share divides those merges by all write tasks", "Low sample means"),
         "token-use": ("Codex fresh input is input minus cache reads", "Cache hit is cached input divided by fresh plus cached input"),
         "frontier-section": ("first-round approval with recorded hours per merged task", "Look toward the upper left"),
         "jobs": ("Compare merged share within each job class", "A star marks the highest positive share"),
         "failures-section": ("how many write tasks settled", "A larger Done share"),
         "trends-section": ("Higher points mean a larger share of that UTC week's write tasks merged", "Use full weeks with enough tasks"),
-        "neon-section": ("write merges, reviewer approvals and typical runtime", "Use the counts"),
         "strictness-section": ("points farther right report more serious (P0–P2) findings", "Compare similar assignments"),
         "durations-section": ("box spans the middle half of timed writes", "Shorter times are better"),
         "ukrainian-section": ("report merged writes and how often reviewers approved", "Prefer a higher merged share"),
-        "pools-section": ("Remaining allowance, reset time and pace", "Cool means more headroom", "Projected unused allowance"),
         "allowance-section": ("Lower points per merged task",),
         "matrix-section": ("approved first time", "Read down one reviewer column"),
         "write-section": ("includes settled writes", "higher merged share"),
@@ -1182,7 +1184,7 @@ def test_page_view_string_leaves_stay_closed_for_every_window(tmp_path, monkeypa
         stats.ALL_EFFORTS, *rows.POOLS, *stats.FINDING_OUTCOMES, *stats.AFTER_BLOCK, *stats._RISK_ORDER,
         *stats.VALID_RISKS, *stats._SIZE_ORDER, *stats.START_REFUSAL_CODES, *{v for v in stats._NOT_CONCRETE.values()},
         "catalog", "joint", "not_in_catalog", "write", "review", *repo_keys, "read", "unavailable",
-        "registry_unavailable",
+        "registry_unavailable", *rows.WORK_CATEGORIES, *rows.WORK_CATEGORY_GROUPS,
     }
     assert not _page_label_ok(_LEAK, labels, models)
     assert not _page_label_ok("worker.example.invalid", labels, models)
@@ -1571,11 +1573,11 @@ def test_model_version_and_effort_are_never_collapsed_or_defaulted(tmp_path, mon
     assert "unparsed_reasons" in html and "unparsed_samples" in html
     assert "output_tokens_per_landed" not in html and "p0_p2 || 0" not in html
     assert all(token in html for token in ("pareto-class", "pareto-x", "trends-metric",
-                                           "Not enough data", "pool_pace", "/subscriptions",
-                                           "landed_ci"))
+                                           "Not enough data", "/subscriptions",
+                                           "landed_ci", "work-mix", "quality-code"))
     assert "quota-alerts" not in html and "Cached snapshot fallback:" not in html
-    assert all(token not in html for token in ("planning-blockers", "planning-ready", "planning-blocked"))
-    assert "planning-pools" in html and 'href="/milestones"' in html
+    assert all(token not in html for token in ("planning-blockers", "planning-ready", "planning-blocked",
+                                               "planning-pools", "pools-section", "neon-section"))
     # Ten short tasks must stay eligible, and the score is approvals over recorded hours.
     rank_root = tmp_path / "value"
     rank_tasks = rank_root / "tasks"
@@ -4852,3 +4854,91 @@ def test_precision_reports_denominator_and_excludes_unlabelled_findings(tmp_path
     }
     s_null = planted_defects.score_results(code_cases[:1], [unadj_row], seat=sol_seat, adjudications=null_adj)["overall"]
     assert s_null["cases_scored"] == 1 and s_null["defects_found"] == 0 and s_null["precision"] == {"value": 0.0, "n": 1, "low_sample": True}
+
+
+def test_summary_row_persists_mode_and_research_role(tmp_path):
+    """Defect class: dropping mode and research_role at settlement so read-only recon/advisory runs are later miscategorized as writes."""
+    _, tasks = _state(tmp_path)
+    _record(tasks, "recon-task-1", mode="read-only", research_role="recon", model="claude-haiku-5-5")
+    path = tasks / "recon-task-1.json"
+    row = rows.summary_row(path, json.loads(path.read_text()), path.stat().st_mtime_ns)
+    assert row is not None
+    assert row["mode"] == "read-only"
+    assert row["research_role"] == "recon"
+    assert rows.work_category(row) == "recon_and_triage"
+
+
+def test_work_category_classifies_structured_and_legacy_tasks_without_other_flood():
+    """Defect class: collapsing active task families, pre-start refusals, or read-only/content tasks into 'other' or 'unclassified'."""
+    cases = [
+        ({"role": "review", "class": "code/medium", "status": "done"}, "code_review"),
+        ({"role": "review", "class": "infra/critical", "status": "done"}, "infra_review"),
+        ({"role": "review", "class": "ukrainian/medium", "status": "done"}, "content_review"),
+        ({"role": "write", "class": "unclassified", "status": "never_started"}, "admission_refused"),
+        ({"role": "write", "class": "source-verification", "status": "done"}, "content_review"),
+        ({"role": "write", "class": "curriculum", "status": "done"}, "content_writing"),
+        ({"role": "write", "class": "documentation", "status": "done"}, "documentation"),
+        ({"role": "write", "class": "monitor-api", "status": "done"}, "infra_engineering"),
+        ({"role": "write", "class": "unclassified", "mode": "read-only", "research_role": "advisory", "status": "done"}, "design_and_advisory"),
+        ({"role": "write", "class": "unclassified", "mode": "read-only", "status": "done"}, "recon_and_triage"),
+        ({"role": "write", "class": "unclassified", "repo": "machinery", "credited_commits": ["a" * 40], "status": "done"}, "infra_engineering"),
+        ({"role": "write", "class": "unclassified", "task_id": "turn-kd-45-cka16fix3", "repo": "kube-dojo", "status": "done"}, "content_writing"),
+        ({"role": "write", "class": "unclassified", "task_id": "turn-kd-46b-cka13-census-a1", "repo": "kube-dojo", "status": "done"}, "content_review"),
+        ({"role": "write", "class": "unclassified", "task_id": "cto-1234-something-unknown", "repo": "public", "status": "done"}, "other"),
+    ]
+    for raw, expected in cases:
+        assert rows.work_category(raw) == expected, raw
+
+
+def test_waste_alerts_exclude_read_only_and_refused_tasks(tmp_path):
+    """Defect class: flagging read-only recon/advisory models or admission-refused runs as wasteful PR writers with 0% merged."""
+    batch_state, tasks = _state(tmp_path)
+    for i in range(12):
+        _record(tasks, f"haiku-recon-{i}", agent="claude", model="claude-haiku-5-5",
+                mode="read-only", research_role="recon", status="done", duration_s=60)
+    for i in range(12):
+        _record(tasks, f"sol-code-fail-{i}", agent="codex", model="gpt-6.2-sol",
+                mode="workspace-write", research_role="implementation", research_task_family="code",
+                status="no_deliverable", duration_s=120)
+    rows.backfill(tasks, batch_state)
+    snap = stats.collect(batch_state, tmp_path, NOW, landing=stats.Landing())
+    waste_models = [item["model"] for item in snap["windows"]["7d"]["charts"]["waste"]]
+    assert "claude-haiku-5-5" not in waste_models
+    assert "gpt-6.2-sol" in waste_models
+
+
+def test_quality_leaders_rank_code_review_and_content_without_review_volume_bias(tmp_path):
+    """Defect class: letting raw review volume outrank finding precision, or letting non-deliverable tasks pollute code quality leaders."""
+    batch_state, tasks = _state(tmp_path)
+    # Two reviewers: opus has 25 reviews with low file precision; neon has 12 reviews with higher file precision.
+    # Both have >= LOW_SAMPLE (10) verdicts.
+    for i in range(12):
+        _record(tasks, f"code-sol-{i}", agent="codex", model="gpt-6.2-sol", research_task_family="code",
+                mode="workspace-write", research_role="implementation", duration_s=600)
+        _review(tasks, f"rev-neon-{i}", "correct", [], pr=100 + i, agent="agy",
+                model="gemini-4-neon-high", resolved_model="gemini-4-neon-high",
+                review_author_model="gpt-6.2-sol")
+    for i in range(25):
+        _review(tasks, f"rev-opus-{i}", "incorrect" if i < 20 else "correct", [], pr=200 + i,
+                agent="claude", model="claude-opus-5-5", review_author_model="claude-sonnet-5-5")
+    for i in range(11):
+        _record(tasks, f"content-neon-{i}", agent="agy", model="gemini-4-neon-high",
+                research_task_family="curriculum", mode="workspace-write", status="done", duration_s=300)
+    rows.backfill(tasks, batch_state)
+    snap = stats.collect(batch_state, tmp_path, NOW, landing=stats.Landing(
+        task_ids={f"code-sol-{i}" for i in range(11)},
+    ))
+    charts = snap["page_windows"]["7d"]["charts"]
+    wc = charts["work_categories"]
+    assert wc["total_tasks"] == 12 + 12 + 25 + 11
+    assert wc["other_tasks"] == 0
+    assert wc["other_share"] == 0.0
+    ql = charts["quality_leaders"]
+    assert ql["code_writing"][0]["model"] == "gpt-6.2-sol"
+    assert ql["code_writing"][0]["first_round_approved"] == 1.0
+    assert ql["content"][0]["model"] == "gemini-4-neon"
+    assert ql["content"][0]["writing_tasks"] == 11
+    # Every model-stats.html human-facing string uses Gemini rather than AGY.
+    html = machinery_path("api/dashboards/model-stats.html").read_text()
+    assert "AGY reports fresh input" not in html
+    assert "Gemini reports fresh input" in html

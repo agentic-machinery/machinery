@@ -107,6 +107,14 @@
   .duration-row { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 2px 8px; max-width: 100%; }
   .duration-row b { overflow-wrap: anywhere; }
   .duration-row .low { margin-left: 0; }
+  .work-bars { max-width: 1000px; margin-bottom: 10px; }
+  .work-row { margin-block: 6px; }
+  .work-label { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 0 12px; font-size: 13px; }
+  .work-track { height: 10px; margin-top: 3px; background: var(--line); border-radius: 3px; overflow: hidden; }
+  .work-fill { height: 100%; background: var(--work-color, var(--series-0)); }
+  details.collapse-part { grid-column: 1 / -1; margin-block: 10px; }
+  details.collapse-part > summary { font-size: 15px; font-weight: 600; padding: 6px 0; }
+  details.collapse-part > .collapse-grid { display: grid; grid-template-columns: minmax(0, 1fr); gap: 14px; margin-top: 8px; }
   td.sample { white-space: normal; word-break: break-word; max-width: 48rem; font: 12px/1.35 ui-monospace, monospace; }
 </style>
 </head>
@@ -116,7 +124,7 @@
   <div class="header-top">
     <div class="title">
       <h1>Model statistics</h1>
-      <p class="purpose">Which model to use for which job, what each pool has left, where work and tokens go, and how strict and accurate reviewers are, from our own dispatch records. Routing stays a CTO decision.</p>
+      <p class="purpose">Quality and delivery of code, reviews and content by model and work category, from our own dispatch records. Routing stays a CTO decision.</p>
     </div>
     <div class="header-utils">
       <nav class="sites" id="machinery-sites" aria-label="Sites"></nav>
@@ -139,18 +147,19 @@
     <h2 id="summary-title">At a glance</h2>
     <p class="note" id="age">Loading…</p>
     <dl class="answers">
-      <div><dt><a href="#part-choose">Which model should do which job?</a></dt><dd id="glance-choose">Loading…</dd></div>
-      <div><dt><a href="#part-pools">What does each pool have left?</a></dt><dd id="glance-pools">Loading…</dd></div>
-      <div><dt><a href="#part-work">Where do the work and the tokens go?</a></dt><dd id="glance-work">Loading…</dd></div>
-      <div><dt><a href="#part-review">How strict and accurate are reviewers?</a></dt><dd id="glance-review">Loading…</dd></div>
+      <div><dt><a href="#quality-code">Writing good code</a></dt><dd id="glance-code">Loading…</dd></div>
+      <div><dt><a href="#quality-review">Giving good reviews</a></dt><dd id="glance-review">Loading…</dd></div>
+      <div><dt><a href="#quality-content">Producing high-quality content</a></dt><dd id="glance-content">Loading…</dd></div>
+      <div><dt><a href="#work-mix">What work was done?</a></dt><dd id="glance-work">Loading…</dd></div>
     </dl>
-    <p class="note" id="waste-note" hidden>Delivery alerts show models that merged under 15% of at least 10 write tasks. Use the range and job class to judge how much weight to give the alert.</p>
+    <p class="note" id="waste-note" hidden>Delivery alerts show models that merged under 15% of at least 10 deliverable write tasks (code, infra, content, or docs; read-only recon, reviews, and pre-start refusals are excluded).</p>
     <div class="alerts" id="waste"></div>
     <nav class="jump-links" aria-label="Jump to part">
-      <a href="#part-choose">Choosing a model</a>
-      <a href="#part-pools">Pools</a>
-      <a href="#part-work">Work and tokens</a>
-      <a href="#part-review">Reviewers</a>
+      <a href="#part-quality">Quality scorecard</a>
+      <a href="#part-work-categories">Work categories</a>
+      <a href="#part-choose">Trends &amp; frontier</a>
+      <a href="#part-review">Reviewer accuracy</a>
+      <a href="#part-work">Tokens &amp; endings</a>
       <a href="#part-tables">Full tables</a>
       <a href="#about">About the data</a>
       <span class="muted">· Related live pages:</span>
@@ -160,11 +169,31 @@
     </nav>
   </section>
 
-  <h2 class="part" id="part-choose">Which model should do which job?</h2>
-  <section class="wide" id="jobs"><h3>Which model merges the most work in each job class? <span class="meta" id="jobs-meta"></span></h3>
-    <p class="answer" id="jobs-answer">Loading…</p>
-    <p class="note">Compare merged share within each job class and check the range and hours per merge. A star marks the highest positive share among models with at least 10 tasks in that class, including ties.</p>
-    <div id="jobs-body">Loading…</div></section>
+  <h2 class="part" id="part-quality">Quality first: writing code, giving reviews, and producing content</h2>
+  <section class="wide" id="quality-code"><h3>Which models write the highest-quality code? <span class="meta" id="quality-code-meta"></span></h3>
+    <p class="answer" id="quality-code-answer">Loading…</p>
+    <p class="note">Ranked by first-round PR approval, lower 7-day post-merge rework, and merge rate across code and infra writing tasks (read-only recon and refusals excluded). Check reviewed PR counts and 95% ranges before comparing models.</p>
+    <div id="quality-code-body">Loading…</div></section>
+  <section class="wide" id="quality-review"><h3>Which models give the most accurate reviews? <span class="meta" id="quality-review-meta"></span></h3>
+    <p class="answer" id="quality-review-answer">Loading…</p>
+    <p class="note">Ranked by blocking-finding precision (author-labelled real rate, then file-change precision) and readable-verdict rate, not review volume. Review count is shown last as sample context.</p>
+    <div id="quality-review-body">Loading…</div></section>
+  <section class="wide" id="quality-content"><h3>Which models produce and verify the best content? <span class="meta" id="quality-content-meta"></span></h3>
+    <p class="answer" id="quality-content-answer">Loading…</p>
+    <p class="note">Covers curriculum and lab content writing alongside Ukrainian and source-verification content reviews. Compare completion, merges, and readable review verdicts with sample sizes in mind.</p>
+    <div id="quality-content-body">Loading…</div></section>
+
+  <h2 class="part" id="part-work-categories">What work did the fleet actually do?</h2>
+  <section class="wide" id="work-mix"><h3>How are settled tasks distributed across work categories? <span class="meta" id="work-mix-meta"></span></h3>
+    <p class="answer" id="work-mix-answer">Loading…</p>
+    <p class="note">Every settled task is grouped by what the work actually was (code writing, infra, content writing, reviews, docs, recon/triage, or design/advisory), with pre-start admission refusals separated from executed work. Deliverable write categories show merged share; reviews show approval share; read-only categories show completion.</p>
+    <div id="work-mix-body">Loading…</div></section>
+
+  <h2 class="part" id="part-choose">Trends, speed, rework, and job classes</h2>
+  <section class="wide" id="rework-section"><h3>How often does a merged PR need a fix within a week?</h3>
+    <p class="answer" id="rework-answer">Loading…</p>
+    <p class="note">Share of each author model's merges that a later fix or revert named within seven days in the same repository. The selected window applies to the end of those seven days. Merges need a full week of local history to count. A named fix is a sign of rework, not proof of a defect.</p>
+    <div id="rework">Loading…</div></section>
   <section id="frontier-section"><h3><span id="frontier-title">Which models get first-round approval for the least time?</span> <span class="meta" id="chart-meta"></span></h3>
     <p class="answer" id="frontier-answer">Loading…</p>
     <p class="note">Each point compares first-round approval with recorded hours per merged task (or merged share when filtered to one job class). Look toward the upper left for higher approval or merged share at lower cost or time, and use the vertical ranges to judge uncertainty.</p>
@@ -195,29 +224,37 @@
     <p class="answer" id="ukrainian-answer">Loading…</p>
     <p class="note">These Ukrainian task classes report merged writes and how often reviewers approved. Prefer a higher merged share on comparable writes with enough tasks, and use review approval to understand reviewer behavior.</p>
     <div id="ukrainian">Loading…</div></section>
-  <section class="wide" id="rework-section"><h3>How often does a merged PR need a fix within a week?</h3>
-    <p class="answer" id="rework-answer">Loading…</p>
-    <p class="note">Share of each author model's merges that a later fix or revert named within seven days in the same repository. The selected window applies to the end of those seven days. Merges need a full week of local history to count. A named fix is a sign of rework, not proof of a defect.</p>
-    <div id="rework">Loading…</div></section>
+  <section class="wide" id="jobs"><h3>Which model merges the most work in each job class? <span class="meta" id="jobs-meta"></span></h3>
+    <p class="answer" id="jobs-answer">Loading…</p>
+    <p class="note">Compare merged share within each job class and check the range and hours per merge. A star marks the highest positive share among models with at least 10 tasks in that class, including ties.</p>
+    <div id="jobs-body">Loading…</div></section>
 
-  <h2 class="part" id="part-pools">What does each pool have left?</h2>
-  <section class="wide" id="pools-section"><h3>How much allowance is left in each pool, and will it last until reset?</h3>
-    <p class="answer" id="pools-answer" role="status">Loading…</p>
-    <h4>Live meter by harness</h4>
-    <p class="note">Remaining allowance, reset time and pace to reset, read now. Cool means more headroom, while hot and near cap flag pressure on the pool. <a href="/subscriptions">Full per-account pacing on Subscriptions</a>.</p>
-    <div id="pools">Loading…</div>
-    <h4>Forecast by account</h4>
-    <p class="note">Projected unused allowance assumes the measured burn continues until reset. Additional workers are estimated from write-task allowance readings over seven days. Top blockers, ready-now cards, and blocked issues moved to <a href="/milestones">Milestones</a>.</p>
-    <p class="note" id="planning-coverage" role="status">Loading capacity forecast…</p>
-    <div id="planning-pools"></div>
-  </section>
+  <h2 class="part" id="part-review">How strict and accurate are reviewers?</h2>
+  <section class="wide" id="accuracy-section"><h3>How often does a reviewer's blocking finding change the code, and how often do authors judge it real? <span class="meta" id="accuracy-meta"></span></h3>
+    <p class="answer" id="accuracy-answer">Loading…</p>
+    <p class="note">Each blocking (P0–P1) finding counts as fixed when the author changed its file before the same reviewer approved, and as dismissed when that reviewer approved with the file unchanged. Higher precision means the cited files changed for more of a reviewer's blocking findings, which shows a change, not that the finding was right (a merge from main can change a file too); the author labels below judge whether a finding was real. Check the settled count and range before comparing reviewers. Only verdicts the recorder published count: a blocking reply with no recorded publication is of unknown publication and is left out. The author labels follow the table.</p>
+    <div id="accuracy">Loading…</div></section>
+  <section id="strictness-section"><h3>Which reviewers approve most, and how many serious findings do they raise?</h3>
+    <p class="answer" id="strictness-answer">Loading…</p>
+    <p class="note">Higher points approve more often, and points farther right report more serious (P0–P2) findings per review that has a findings count. Compare similar assignments and read the ranges before calling a reviewer strict or lenient.</p>
+    <div id="strictness">Loading…</div></section>
+  <section id="levels-section"><h3>Does a higher reviewer effort level give better reviews?</h3>
+    <p class="answer" id="levels-answer">Loading…</p>
+    <p class="note">Compare recorded reviewer effort levels by readable results, first-round approval, runtime and usage linked to merges. Look for more readable results and lower time or allowance cost on similar work with enough observations.</p>
+    <label>Reviewer model <select id="level-model"></select></label>
+    <div id="levels">Loading…</div></section>
+  <section class="wide" id="matrix-section"><h3>How often does each reviewer approve each author's PRs first time? <span class="meta" id="matrix-meta"></span></h3>
+    <p class="answer" id="matrix-answer">Loading…</p>
+    <p class="note">Each cell shows the share of an author's PRs that the named reviewer approved first time. Read down one reviewer column in a single class for higher first-round approval, and check the count before comparing.</p>
+    <label>Review class <select id="matrix-class"><option value="all">all classes</option></select></label>
+    <div id="matrix">Loading…</div></section>
 
-  <h2 class="part" id="part-work">Where do the work and the tokens go?</h2>
+  <h2 class="part" id="part-work">Where do the tokens and task endings go?</h2>
   <section class="wide" id="token-use"><h3>Where do the tokens go, and how many are wasted? <span class="meta" id="tokens-window"></span></h3>
     <p class="answer" id="tokens-answer">Loading…</p>
     <div id="tokens-body">Loading…</div>
     <details><summary>How providers report tokens</summary>
-      <p class="note">Codex fresh input is input minus cache reads. Claude, Cursor and OpenCode add cache writes to fresh input. AGY reports fresh input directly. Cached input counts cache reads. Add the separate thinking or reasoning counter to output for AGY, Cursor and OpenCode. Codex and Claude output already include it.</p>
+      <p class="note">Codex fresh input is input minus cache reads. Claude, Cursor and OpenCode add cache writes to fresh input. Gemini reports fresh input directly. Cached input counts cache reads. Add the separate thinking or reasoning counter to output for Gemini, Cursor and OpenCode. Codex and Claude output already include it.</p>
       <p class="note">Rates divide recorded tokens for work that settled in the window by PRs observed merging in the same window. Rates need readable local origin/main history for every registered repository. Cache hit is cached input divided by fresh plus cached input. Token volume does not measure price.</p>
     </details>
   </section>
@@ -234,60 +271,39 @@
     <p class="note">These counts group dispatches refused before execution by cause and role. Fewer refusals generally mean fewer dispatches lost before work starts.</p>
     <div id="never-started">Loading…</div></section>
 
-  <h2 class="part" id="part-review">How strict and accurate are reviewers?</h2>
-  <section id="strictness-section"><h3>Which reviewers approve most, and how many serious findings do they raise?</h3>
-    <p class="answer" id="strictness-answer">Loading…</p>
-    <p class="note">Higher points approve more often, and points farther right report more serious (P0–P2) findings per review that has a findings count. Compare similar assignments and read the ranges before calling a reviewer strict or lenient.</p>
-    <div id="strictness">Loading…</div></section>
-
-  <section id="levels-section"><h3>Does a higher reviewer effort level give better reviews?</h3>
-    <p class="answer" id="levels-answer">Loading…</p>
-    <p class="note">Compare recorded reviewer effort levels by readable results, first-round approval, runtime and usage linked to merges. Look for more readable results and lower time or allowance cost on similar work with enough observations.</p>
-    <label>Reviewer model <select id="level-model"></select></label>
-    <div id="levels">Loading…</div></section>
-  <section class="wide" id="accuracy-section"><h3>How often does a reviewer's blocking finding change the code, and how often do authors judge it real? <span class="meta" id="accuracy-meta"></span></h3>
-    <p class="answer" id="accuracy-answer">Loading…</p>
-    <p class="note">Each blocking (P0–P1) finding counts as fixed when the author changed its file before the same reviewer approved, and as dismissed when that reviewer approved with the file unchanged. Higher precision means the cited files changed for more of a reviewer's blocking findings, which shows a change, not that the finding was right (a merge from main can change a file too); the author labels below judge whether a finding was real. Check the settled count and range before comparing reviewers. Only verdicts the recorder published count: a blocking reply with no recorded publication is of unknown publication and is left out. The author labels follow the table.</p>
-    <div id="accuracy">Loading…</div></section>
-  <section class="wide" id="matrix-section"><h3>How often does each reviewer approve each author's PRs first time? <span class="meta" id="matrix-meta"></span></h3>
-    <p class="answer" id="matrix-answer">Loading…</p>
-    <p class="note">Each cell shows the share of an author's PRs that the named reviewer approved first time. Read down one reviewer column in a single class for higher first-round approval, and check the count before comparing.</p>
-    <label>Review class <select id="matrix-class"><option value="all">all classes</option></select></label>
-    <div id="matrix">Loading…</div></section>
-  <section class="wide" id="neon-section"><h3>Does Gemini Neon do as well at medium effort as at high?</h3>
-    <p class="answer" id="neon-answer">Loading…</p>
-    <p class="note">Compare Neon medium and high on write merges, reviewer approvals and typical runtime. Use the counts and approval ranges before favoring a setting, and compare approvals only for similar review work.</p>
-    <div id="neon">Loading…</div></section>
-
-  <h2 class="part" id="part-tables">Full tables</h2>
-  <section class="wide" id="write-section"><h3>What happened to every write task, by model and effort? <span class="meta" id="write-meta"></span></h3>
-    <p class="answer" id="write-answer">Loading…</p>
-    <p class="note">The count above includes settled writes with known effort. The unknown effort rows show the excluded tasks. Compare similar work for a higher merged share and fewer hours per merge.</p>
-    <div id="write">Loading…</div></section>
-  <section class="wide" id="review-section"><h3>What happened to every review task, by model and effort? <span class="meta" id="reviews-meta"></span></h3>
-    <p class="answer" id="review-answer">Loading…</p>
-    <p class="note">The count above includes settled reviews and other read-only tasks with known effort. PR comparisons list reviewer effort and include PRs with known effort across the counted reviews. Evidence absent counts tasks with neither review metadata nor a readable verdict. Look for fewer unreadable or unfinished results.</p>
-    <div id="review">Loading…</div>
-    <div id="unparsed-samples"></div></section>
-  <section class="wide" id="author-section"><h3>How did each author model's PRs fare in review? <span class="meta" id="author-meta"></span></h3>
-    <p class="answer" id="author-answer">Loading…</p>
-    <p class="note">The count above covers reviewed PRs for the shown authors, and higher first-round approval and fewer rounds are better for similar PRs. After a blocked first round, the percentages show approval on a new head, approval on the same head, or no approval in the window.</p>
-    <div id="author">Loading…</div></section>
-  <section class="wide" id="risk-section"><h3>How do authors compare within each risk tier and diff size? <span class="meta" id="risk-meta"></span></h3>
-    <p class="answer" id="risk-answer">Loading…</p>
-    <p class="note">Author figures use the risk tier of each PR's first published review. Compare authors within one tier and diff size band. Size is additions plus deletions at merge. PRs without a measurable merged diff have unknown size.</p>
-    <label>Diff size <select id="risk-size">
-      <option value="all">All sizes</option>
-      <option value="small">0–100 lines</option>
-      <option value="medium">101–1,000 lines</option>
-      <option value="large">Over 1,000 lines</option>
-      <option value="unknown">Unknown</option>
-    </select></label>
-    <div id="risk">Loading…</div></section>
-  <section class="wide" id="allowance-section"><h3>How much pool allowance does a merged task cost?</h3>
-    <p class="answer" id="allowance-answer">Loading…</p>
-    <p class="note">These tasks had pool readings before and after, and resets or overlaps can leave their usage unknown. Lower points per merged task are better for comparable work.</p>
-    <div id="allowance">Loading…</div></section>
+  <details class="wide collapse-part" id="part-tables">
+    <summary>Full raw tables (write tasks, review tasks, author PRs, risk &amp; diff size, pool allowance)</summary>
+    <div class="collapse-grid">
+      <section class="wide" id="write-section"><h3>What happened to every write task, by model and effort? <span class="meta" id="write-meta"></span></h3>
+        <p class="answer" id="write-answer">Loading…</p>
+        <p class="note">The count above includes settled writes with known effort. The unknown effort rows show the excluded tasks. Compare similar work for a higher merged share and fewer hours per merge.</p>
+        <div id="write">Loading…</div></section>
+      <section class="wide" id="review-section"><h3>What happened to every review task, by model and effort? <span class="meta" id="reviews-meta"></span></h3>
+        <p class="answer" id="review-answer">Loading…</p>
+        <p class="note">The count above includes settled reviews and other read-only tasks with known effort. PR comparisons list reviewer effort and include PRs with known effort across the counted reviews. Evidence absent counts tasks with neither review metadata nor a readable verdict. Look for fewer unreadable or unfinished results.</p>
+        <div id="review">Loading…</div>
+        <div id="unparsed-samples"></div></section>
+      <section class="wide" id="author-section"><h3>How did each author model's PRs fare in review? <span class="meta" id="author-meta"></span></h3>
+        <p class="answer" id="author-answer">Loading…</p>
+        <p class="note">The count above covers reviewed PRs for the shown authors, and higher first-round approval and fewer rounds are better for similar PRs. After a blocked first round, the percentages show approval on a new head, approval on the same head, or no approval in the window.</p>
+        <div id="author">Loading…</div></section>
+      <section class="wide" id="risk-section"><h3>How do authors compare within each risk tier and diff size? <span class="meta" id="risk-meta"></span></h3>
+        <p class="answer" id="risk-answer">Loading…</p>
+        <p class="note">Author figures use the risk tier of each PR's first published review. Compare authors within one tier and diff size band. Size is additions plus deletions at merge. PRs without a measurable merged diff have unknown size.</p>
+        <label>Diff size <select id="risk-size">
+          <option value="all">All sizes</option>
+          <option value="small">0–100 lines</option>
+          <option value="medium">101–1,000 lines</option>
+          <option value="large">Over 1,000 lines</option>
+          <option value="unknown">Unknown</option>
+        </select></label>
+        <div id="risk">Loading…</div></section>
+      <section class="wide" id="allowance-section"><h3>How much pool allowance does a merged task cost?</h3>
+        <p class="answer" id="allowance-answer">Loading…</p>
+        <p class="note">These tasks had pool readings before and after, and resets or overlaps can leave their usage unknown. Lower points per merged task are better for comparable work.</p>
+        <div id="allowance">Loading…</div></section>
+    </div>
+  </details>
 
   <section class="wide" id="about"><h3>How complete are the records behind these figures?</h3>
     <p class="answer" id="about-answer">Loading…</p>
@@ -1018,67 +1034,6 @@ function trends(items, window) {
     + (eligible.length > names.length ? `<p class="note">${eligible.length - names.length} more eligible models are in the ${isApproval ? "reviewed PRs" : "write"} table.</p>` : "")
     + values("Weekly counts and sample sizes", ["Model", "UTC week", "Merged", "Writes", "Merged %", "Approved first round", "PRs", "Approval %"], rows, [0, 1])};
 }
-function neon(data) {
-  const block = data.charts?.neon;
-  if (!block || !Array.isArray(block.arms) || !block.arms.length
-      || block.arms.some((arm) => !arm || typeof arm !== "object" || typeof arm.review_tasks !== "number")) {
-    return '<p class="muted">Not enough data yet for Neon effort comparison.</p>';
-  }
-  const rows = [...block.arms, ...(block.unknown_effort ? [block.unknown_effort] : [])].map((arm) => {
-    const revCount = `${num(arm.review_results)} / ${num(arm.review_tasks)}`;
-    const revTiming = arm.review_timed_n
-      ? `${mins(arm.review_median_seconds)} / ${mins(arm.review_p90_seconds)} <span class="muted">(${num(arm.review_timed_n)})</span>${arm.review_timed_n < lowBelow() ? LOW : ""}`
-      : "—";
-    const writeTiming = arm.write_timed_n
-      ? `${mins(arm.write_median_seconds)} <span class="muted">(${num(arm.write_timed_n)})</span>${arm.write_timed_n < lowBelow() ? LOW : ""}`
-      : "—";
-    const blocking = arm.blocking_per_review !== null && arm.blocking_per_review !== undefined
-      ? withSample(num(arm.blocking_per_review, 2), arm.findings_n) : "—";
-    const p0p2 = arm.p0_p2_per_review !== null && arm.p0_p2_per_review !== undefined
-      ? withSample(num(arm.p0_p2_per_review, 2), arm.findings_n) : "—";
-    return `<tr><td>${esc(arm.effort)}${arm.effort === "unknown" ? " (excluded from comparison)" : ""}${arm.low_sample ? LOW : ""}</td>`
-      + cell(arm.write_tasks ? `${num(arm.write_landed)} / ${num(arm.write_tasks)}${arm.write_tasks < lowBelow() ? LOW : ""}` : "0")
-      + cell(`${revCount}${arm.review_results < lowBelow() ? LOW : ""}`)
-      + cell(arm.review_results ? `${share(arm.approval, arm.review_results)} <span class="muted">(${ciText(arm.approval_ci)})</span>` : "—")
-      + cell(blocking) + cell(p0p2) + cell(revTiming) + cell(writeTiming) + "</tr>";
-  });
-  const [medium, high] = block.arms;
-  let overlapNote = "";
-  if (medium && high && medium.review_results >= lowBelow() && high.review_results >= lowBelow()
-      && medium.approval_ci && high.approval_ci) {
-    overlapNote = ciOverlap(medium.approval_ci, high.approval_ci)
-      ? " Their approval ranges overlap." : " Their approval ranges do not overlap.";
-  }
-  const sample = block.enough
-    ? `Compare each measure only when both levels have enough observations for that measure.${overlapNote}`
-    : `Both levels need ${lowBelow()} review results or ${lowBelow()} write tasks of the same kind for a comparison.`;
-  const hydrogen = data.charts.hydrogen;
-  const context = hydrogen ? `<p class="note">Hydrogen landed ${num(hydrogen.landed)} of ${num(hydrogen.tasks)} write tasks with known effort. Tasks by effort ${hydrogen.efforts.map((e) => `${esc(e.effort)} ${num(e.tasks)}`).join(", ")}.${hydrogen.tasks < lowBelow() ? LOW : ""}</p>` : "";
-  return `<p class="note${block.enough ? "" : " warn"}">${sample}</p>`
-    + table(["Effort", "Write tasks (merged / total)", "Reviews (readable / total)", "Approval (range)", "Blocking findings per review", "Serious findings per review", "Review minutes (median / 90th percentile)", "Write minutes (median)"], rows) + context;
-}
-function neonAnswer(data) {
-  const arms = data.charts?.neon?.arms;
-  if (!Array.isArray(arms) || arms.length < 2 || arms.some((arm) => !arm || typeof arm !== "object")) return "Not enough data yet for a Neon effort comparison.";
-  // Writes and reviews qualify on their own counts, as the table does.
-  const [medium, high] = arms;
-  const parts = [];
-  if (enough(medium.write_tasks) && enough(high.write_tasks)) {
-    parts.push(`medium merged ${pc(medium.write_landed / medium.write_tasks)} of ${plural(medium.write_tasks, "write task")} and high ${pc(high.write_landed / high.write_tasks)} of ${num(high.write_tasks)}`);
-  }
-  if (enough(medium.review_results) && enough(high.review_results) && medium.approval !== null && high.approval !== null) {
-    const overlap = medium.approval_ci && high.approval_ci
-      ? (ciOverlap(medium.approval_ci, high.approval_ci) ? ", and their ranges overlap, so that difference is not settled" : ", and their ranges do not overlap") : "";
-    parts.push(`medium approved ${pc(medium.approval)} of reviews and high ${pc(high.approval)}${overlap}`);
-  }
-  if (parts.length) {
-    const missing = parts.length < 2 ? `; ${parts[0].includes("write") ? "readable reviews" : "write tasks"} are under ${lowBelow()} at one or both levels` : "";
-    const text = `${parts.join("; ")}${missing}.`;
-    return text.charAt(0).toUpperCase() + text.slice(1);
-  }
-  const counts = (arm) => `${esc(arm.effort)} has ${num(arm.review_results)} readable reviews and ${num(arm.write_tasks)} write tasks`;
-  return `Not enough data to compare: ${counts(medium)}, ${counts(high)}; a comparison needs ${lowBelow()} of one kind at both levels.`;
-}
 function strictness(items) {
   const shown = (items || []).filter((p) => p.approve !== null && p.p0_p2 !== null && keepModel(p.model));
   if (!shown.length) return '<p class="muted">No model has both an approval rate and a findings count.</p>';
@@ -1437,46 +1392,222 @@ function aboutAnswer(data) {
     ? `, and token use was recorded for ${num(data.token_use.reported_tasks)} of ${num(data.token_use.tasks)} runs` : "";
   return `${merges}${tokens}.`;
 }
-// The pool answer joins two reads that arrive on their own: the live meter and the account forecast.
-let poolLive = null, poolPlan = null;
-const RUNS_OUT = new Set(["runs_out_before_reset", "ran_out_before_reset", "weekly_used_up", "session_used_up"]);
-function poolsAnswer() {
-  const parts = [];
-  if (poolLive?.error) parts.push(`The live meter is unavailable (${esc(poolLive.error)})`);
-  else if (poolLive) {
-    // Only fresh lane readings rank, the same freshness test the live table colours by.
-    const fresh = poolLive.rows.filter((r) => r.fresh && r.remaining !== null).sort((a, b) => a.remaining - b.remaining);
-    const stale = poolLive.rows.filter((r) => !r.fresh && r.remaining !== null).sort((a, b) => a.remaining - b.remaining);
-    if (fresh.length) parts.push(`Lowest fresh live pool: ${esc(fresh[0].name)} with ${num(fresh[0].remaining, 1)}% left`);
-    else if (stale.length) parts.push(`No live pool reading is fresh; the last known lowest was ${esc(stale[0].name)} at ${num(stale[0].remaining, 1)}%`);
-    else parts.push("The live meter reported no remaining allowance");
-    const short = poolLive.rows.filter((r) => RUNS_OUT.has(r.pace)).map((r) => esc(r.name));
-    if (short.length) parts.push(`at the current pace ${andList(short)} ${short.length === 1 ? "runs" : "run"} out before reset`);
-  }
-  if (poolPlan === "unavailable") parts.push("the account forecast is unavailable");
-  else if (Array.isArray(poolPlan) && poolPlan.length) {
-    const known = poolPlan.filter((r) => typeof r.remaining_pct === "number" && Number.isFinite(r.remaining_pct)).sort((a, b) => a.remaining_pct - b.remaining_pct);
-    const resetText = (r) => r.reset_at ? `resets ${esc(String(r.reset_at).slice(0, 16).replace("T", " "))} UTC` : "reset unknown";
-    if (known.length) parts.push(`lowest account balance: ${esc(known[0].pool)} at ${num(known[0].remaining_pct, 1)}% (${resetText(known[0])})`);
-    // The forecast floors unused allowance at zero, so a burn above the rate that lasts to reset means an early run-out.
-    const rate = (v) => typeof v === "number" && Number.isFinite(v);
-    const early = poolPlan.filter((r) => rate(r.burn_pct_per_hour) && rate(r.sustainable_pct_per_hour) && r.burn_pct_per_hour > r.sustainable_pct_per_hour);
-    const unused = poolPlan.filter((r) => rate(r.unused_pct) && r.unused_pct > 0);
-    const unknown = poolPlan.filter((r) => !rate(r.burn_pct_per_hour));
-    if (early.length) parts.push(`at measured burn ${andList(early.map((r) => esc(r.pool)))} would run out before reset`);
-    if (unused.length) parts.push(`${andList(unused.map((r) => `${esc(r.pool)} (${num(r.unused_pct, 1)}%)`))} would leave allowance unused at reset`);
-    if (unknown.length) parts.push(`no burn is measured yet for ${plural(unknown.length, "account")}, so ${unknown.length === 1 ? "its" : "their"} forecast is unknown`);
-  }
-  const text = parts.length ? `${parts.join("; ")}.` : "Loading…";
-  const sentence = text.charAt(0).toUpperCase() + text.slice(1);
-  setAnswer("pools-answer", sentence);
-  setAnswer("glance-pools", sentence);
+const POOL_DISPLAY_NAMES = {
+  "claude:a": "Claude a", "claude:b": "Claude b",
+  "codex:a": "Codex a", "codex:b": "Codex b",
+  gemini: "Gemini account a", "gemini:b": "Gemini account b",
+  "agy:gemini": "Gemini account a", "agy:gemini:b": "Gemini account b",
+  agy_claude: "Gemini a · Claude/GPT", "agy_claude:b": "Gemini b · Claude/GPT",
+  "agy:claude_gpt": "Gemini a · Claude/GPT", "agy:claude_gpt:b": "Gemini b · Claude/GPT",
+  grok: "Grok", cursor: "Cursor", "grok+cursor": "Grok+Cursor",
+};
+const poolDisplayName = (raw) => POOL_DISPLAY_NAMES[raw] || raw;
+const WORK_CATEGORY_LABELS = {
+  code_writing: "Code writing",
+  infra_engineering: "Infra & tooling",
+  content_writing: "Content & curriculum writing",
+  code_review: "Code review",
+  infra_review: "Infra & security review",
+  content_review: "Content & source review",
+  documentation: "Documentation & rules",
+  recon_and_triage: "Recon & triage",
+  design_and_advisory: "Design & advisory",
+  admission_refused: "Admission refused (never started)",
+  other: "Other",
+};
+const WORK_GROUP_COLORS = {
+  code: "--series-0",
+  content: "--series-2",
+  review: "--series-3",
+  support: "--series-4",
+  refused: "--series-5",
+  other: "--muted",
+};
+const workCategoryLabel = (cat) => WORK_CATEGORY_LABELS[cat] || String(cat || "other").replaceAll("_", " ");
+
+function renderQualityCode(data) {
+  const rows = (data.charts?.quality_leaders?.code_writing || []).filter((r) => keepAuthor(r.model));
+  const catalogRows = rows.filter((r) => r.identity === "catalog");
+  const shown = catalogRows.length ? catalogRows : rows;
+  $("quality-code-meta").textContent = `${num(shown.reduce((s, r) => s + (r.prs || 0), 0))} reviewed PRs · ${num(shown.reduce((s, r) => s + (r.code_tasks || 0), 0))} code/infra tasks`;
+  if (!shown.length) return '<p class="muted">No code or infra writing activity in this selection.</p>';
+  const body = shown.map((r, idx) => {
+    const top = idx === 0 && !r.low_sample && r.prs >= lowBelow() && r.first_round_approved !== null;
+    const approval = r.first_round_approved !== null
+      ? `${share(r.first_round_approved, r.prs)} <span class="muted">(${ciText(r.first_round_ci)})</span>`
+      : "—";
+    const rework = r.rework_rate !== null ? `${share(r.rework_rate, r.rework_merges)} <span class="muted">(${num(r.rework_merges)})</span>` : "—";
+    const merged = r.code_tasks ? `${share(r.code_landed_rate, r.code_tasks)} <span class="muted">(${num(r.code_landed)}/${num(r.code_tasks)})</span>` : "—";
+    const hours = r.hours_per_merge !== null && r.hours_per_merge !== undefined ? num(r.hours_per_merge, 2) : "—";
+    return `<tr class="${top ? "best" : ""}"><td>${named(r)}${top ? ' <strong class="good">★ Top code</strong>' : ""}</td>`
+      + cell(nOf({n: r.prs, low_sample: r.prs > 0 && r.prs < lowBelow()}))
+      + cell(approval, top ? "good" : "")
+      + cell(r.rounds_per_pr !== null ? num(r.rounds_per_pr, 2) : "—")
+      + cell(rework, r.rework_rate !== null && r.rework_rate >= 0.2 ? "warn" : "")
+      + cell(merged)
+      + cell(hours) + "</tr>";
+  });
+  return table(["Model", "Reviewed PRs", "First-round approval (range)", "Rounds / PR", "7-day rework", "Code/infra merged", "Hours / merge"], body);
 }
+function qualityCodeAnswer(data) {
+  const rows = (data.charts?.quality_leaders?.code_writing || []).filter((r) => keepAuthor(r.model));
+  const eligible = rows.filter((r) => r.identity === "catalog" && r.prs >= lowBelow() && r.first_round_approved !== null);
+  if (!eligible.length) return `No catalog model has ${lowBelow()} or more reviewed PRs in this selection yet.`;
+  const top = eligible[0];
+  const rw = top.rework_rate !== null ? `, ${pc(top.rework_rate)} 7-day rework (${num(top.rework_merges)} merges)` : "";
+  const merged = top.code_landed_rate !== null ? `, and ${pc(top.code_landed_rate)} merged across ${plural(top.code_tasks, "code/infra task")}` : "";
+  return `${esc(top.model)} leads code quality at ${pc(top.first_round_approved)} first-round PR approval (${num(top.prs)} PRs)${rw}${merged}.`;
+}
+
+function renderQualityReview(data) {
+  const rows = (data.charts?.quality_leaders?.reviews || []).filter((r) => keepModel(r.model));
+  const catalogRows = rows.filter((r) => r.identity === "catalog");
+  const shown = catalogRows.length ? catalogRows : rows;
+  $("quality-review-meta").textContent = `${num(shown.reduce((s, r) => s + (r.reviews || 0), 0))} reviews across ${num(shown.length)} models`;
+  if (!shown.length) return '<p class="muted">No review activity in this selection.</p>';
+  const body = shown.map((r, idx) => {
+    const top = idx === 0 && !r.low_sample && (r.real_precision !== null || r.file_precision !== null);
+    const realPrec = r.real_precision !== null
+      ? `${share(r.real_precision, r.real_n)} <span class="muted">(${num(r.real_n)})</span>` : "—";
+    const filePrec = r.file_precision !== null
+      ? `${share(r.file_precision, r.file_n)} <span class="muted">(${num(r.file_n)})</span>` : "—";
+    const readable = r.readable_rate !== null ? share(r.readable_rate, r.reviews) : "—";
+    const serious = r.p0_p2_per_review !== null ? num(r.p0_p2_per_review, 2) : "—";
+    const approve = r.approve_rate !== null ? `${share(r.approve_rate, r.approve_n)} <span class="muted">(${num(r.approve_n)})</span>` : "—";
+    return `<tr class="${top ? "best" : ""}"><td>${named(r)}${top ? ' <strong class="good">★ Top reviewer</strong>' : ""}</td>`
+      + cell(realPrec, top && r.real_precision !== null ? "good" : "")
+      + cell(filePrec, top && r.real_precision === null && r.file_precision !== null ? "good" : "")
+      + cell(readable)
+      + cell(serious)
+      + cell(approve)
+      + cell(num(r.reviews)) + "</tr>";
+  });
+  return table(["Reviewer", "Real finding precision", "File-change precision", "Readable verdicts %", "Serious (P0–P2) / review", "Approve %", "Reviews (volume)"], body);
+}
+function qualityReviewAnswer(data) {
+  const rows = (data.charts?.quality_leaders?.reviews || []).filter((r) => keepModel(r.model));
+  const eligible = rows.filter((r) => r.identity === "catalog" && !r.low_sample);
+  if (!eligible.length) return `No catalog reviewer has ${lowBelow()} or more readable verdicts in this selection yet.`;
+  const top = eligible[0];
+  const prec = top.real_precision !== null
+    ? `${pc(top.real_precision)} real finding precision (${num(top.real_n)} labelled)`
+    : top.file_precision !== null
+      ? `${pc(top.file_precision)} file-change precision (${num(top.file_n)} settled)`
+      : "no settled blocking-finding precision yet";
+  const readable = top.readable_rate !== null ? `, ${pc(top.readable_rate)} readable verdicts` : "";
+  return `${esc(top.model)} leads review accuracy with ${prec}${readable} (${plural(top.reviews, "review")}).`;
+}
+
+function renderQualityContent(data) {
+  const rows = (data.charts?.quality_leaders?.content || []).filter((r) => keepModel(r.model));
+  const catalogRows = rows.filter((r) => r.identity === "catalog");
+  const shown = catalogRows.length ? catalogRows : rows;
+  const totalW = shown.reduce((s, r) => s + (r.writing_tasks || 0), 0);
+  const totalR = shown.reduce((s, r) => s + (r.review_tasks || 0), 0);
+  $("quality-content-meta").textContent = `${num(totalW)} content writes · ${num(totalR)} content reviews & checks`;
+  if (!shown.length) return '<p class="muted">No content writing or content review activity in this selection.</p>';
+  const body = shown.map((r, idx) => {
+    const top = idx === 0 && !r.low_sample && r.writing_tasks > 0;
+    const wDone = r.writing_tasks ? `${share(r.writing_done_rate, r.writing_tasks)} <span class="muted">(${num(r.writing_done)}/${num(r.writing_tasks)})</span>` : "—";
+    const wLand = r.writing_tasks ? `${num(r.writing_landed)} <span class="muted">(${pc(r.writing_landed_rate || 0)})</span>` : "—";
+    const rDone = r.review_tasks ? `${num(r.review_done)} / ${num(r.review_tasks)}` : "—";
+    const rApp = r.review_results ? `${share(r.review_approve_rate, r.review_results)} <span class="muted">(${num(r.review_results)})</span>` : "—";
+    return `<tr class="${top ? "best" : ""}"><td>${named(r)}${top ? ' <strong class="good">★ Top content</strong>' : ""}</td>`
+      + cell(wDone, top ? "good" : "")
+      + cell(wLand)
+      + cell(rDone)
+      + cell(rApp) + "</tr>";
+  });
+  return table(["Model", "Content writes completed", "Content writes merged", "Content checks completed", "Content review approve %"], body);
+}
+function qualityContentAnswer(data) {
+  const rows = (data.charts?.quality_leaders?.content || []).filter((r) => keepModel(r.model));
+  const eligible = rows.filter((r) => r.identity === "catalog" && !r.low_sample);
+  if (!eligible.length) return `No catalog model has ${lowBelow()} or more content tasks in this selection yet.`;
+  const top = eligible[0];
+  const writePart = top.writing_tasks
+    ? `${pc(top.writing_done_rate || 0)} completed across ${plural(top.writing_tasks, "content write")} (${num(top.writing_landed)} merged)`
+    : "";
+  const revPart = top.review_tasks
+    ? `${plural(top.review_tasks, "content review/check")}${top.review_results ? ` (${pc(top.review_approve_rate || 0)} approve)` : ""}`
+    : "";
+  return `${esc(top.model)} leads content work: ${[writePart, revPart].filter(Boolean).join("; ")}.`;
+}
+
+function renderWorkMix(data) {
+  const wc = data.charts?.work_categories;
+  const cats = Array.isArray(wc?.categories) ? wc.categories : [];
+  if (!cats.length) {
+    $("work-mix-meta").textContent = "No tasks";
+    return '<p class="muted">No settled tasks in this window.</p>';
+  }
+  const otherPct = typeof wc.other_share === "number" ? `${num(wc.other_share * 100, 1)}%` : "unknown";
+  $("work-mix-meta").textContent = `${num(wc.total_tasks)} tasks · Other: ${otherPct} (${num(wc.other_tasks)})`;
+  const maxTasks = Math.max(...cats.map((c) => c.tasks || 0), 1);
+  const bars = cats.map((c) => {
+    const color = `var(${WORK_GROUP_COLORS[c.group] || "--muted"})`;
+    const shareTxt = typeof c.share === "number" ? `${num(c.share * 100, 1)}%` : "—";
+    return `<div class="work-row"><div class="work-label"><span><b>${esc(workCategoryLabel(c.category))}</b></span>`
+      + `<span>${num(c.tasks)} tasks (${shareTxt})</span></div>`
+      + `<div class="work-track" aria-hidden="true"><div class="work-fill" style="--work-color:${color};width:${Math.max(0.5, 100 * c.tasks / maxTasks)}%"></div></div></div>`;
+  }).join("");
+
+  const summaryRows = [];
+  const detailRows = [];
+  let detailCount = 0;
+  for (const c of cats) {
+    const filteredModels = (c.models || []).filter((m) => keepModel(m.model));
+    if (picked() && !filteredModels.length) continue;
+    const shareTxt = typeof c.share === "number" ? `${num(c.share * 100, 1)}%` : "—";
+    let outcomeTxt = "—";
+    if (c.category === "admission_refused") {
+      outcomeTxt = '<span class="muted">Refused before start</span>';
+    } else if (c.deliverable) {
+      outcomeTxt = `${pc(c.landed_rate || 0)} merged (${num(c.landed)}/${num(c.tasks)})`;
+    } else if (c.group === "review" || c.category === "content_review") {
+      outcomeTxt = c.review_results
+        ? `${pc(c.approve_rate || 0)} approve (${num(c.review_results)} verdicts)`
+        : `${pc(c.done / Math.max(c.tasks, 1))} completed`;
+    } else {
+      outcomeTxt = `${pc(c.done / Math.max(c.tasks, 1))} completed (${num(c.done)}/${num(c.tasks)})`;
+    }
+    const leader = filteredModels.find((m) => m.identity === "catalog" && !m.low_sample) || filteredModels[0];
+    const leaderTxt = leader
+      ? `${esc(leader.model)}${leader.rate !== null ? ` (${pc(leader.rate)})` : ""}${leader.low_sample ? LOW : ""}`
+      : "—";
+    summaryRows.push(`<tr><td><b>${esc(workCategoryLabel(c.category))}</b></td>${cell(num(c.tasks))}${cell(shareTxt)}`
+      + `<td>${outcomeTxt}</td><td>${leaderTxt}</td>${cell(tokenNumber(c.tokens))}</tr>`);
+    detailRows.push(`<tr class="group"><th colspan="6">${esc(workCategoryLabel(c.category))} (${num(c.tasks)} tasks)</th></tr>`);
+    for (const m of filteredModels) {
+      detailCount += 1;
+      const metric = c.category === "admission_refused" ? "—"
+        : c.deliverable ? `${share(m.rate, m.tasks)} merged`
+        : m.approve_n ? `${share(m.rate, m.approve_n)} approve`
+        : `${share(m.rate, m.tasks)} done`;
+      detailRows.push(`<tr><td>${named(m)}</td>${cell(nOf({n: m.tasks, low_sample: m.low_sample}))}`
+        + `${cell(num(m.done))}${cell(m.landed !== null ? num(m.landed) : "—")}<td>${metric}</td>${cell(displayHours(m))}</tr>`);
+    }
+  }
+  return `<div class="work-bars">${bars}</div>`
+    + table(["Work category", "Tasks", "Share", "Outcome", "Leading model", "Tokens"], summaryRows, [0, 3, 4])
+    + (detailCount ? values(`Models by work category (${num(detailCount)} rows)`,
+      ["Model", "Tasks", "Done", "Merged", "Primary metric", "Hours / merge"], detailRows, [0, 4]) : "");
+}
+function workMixAnswer(data) {
+  const wc = data.charts?.work_categories;
+  if (!wc || !wc.total_tasks) return "No settled tasks recorded in this window.";
+  const realCats = (wc.categories || []).filter((c) => c.category !== "admission_refused" && c.category !== "other");
+  const topTwo = realCats.slice(0, 2).map((c) => `${workCategoryLabel(c.category).toLowerCase()} (${num(c.tasks)}, ${num((c.share || 0) * 100, 1)}%)`);
+  const otherTxt = typeof wc.other_share === "number" ? `${num(wc.other_share * 100, 1)}% in Other (${num(wc.other_tasks)})` : "Other share unknown";
+  const refusedTxt = wc.refused_tasks ? `; ${num(wc.refused_tasks)} refused before start` : "";
+  return `${plural(wc.total_tasks, "settled task")}: led by ${andList(topTwo) || "no named category"}, with ${otherTxt}${refusedTxt}.`;
+}
+
 function renderGlance(data) {
-  const charts = data.charts || {};
-  setAnswer("glance-choose", `${recommendAnswer(charts.recommendation)} ${jobsAnswer(data)}`);
-  setAnswer("glance-work", `${failuresAnswer((data.models || []).filter((m) => m.role === "write"))} ${tokensAnswer(data.token_use)}`);
-  setAnswer("glance-review", `${matrixAnswer(data, "all")} ${accuracyAnswer(data)}`);
+  setAnswer("glance-code", qualityCodeAnswer(data));
+  setAnswer("glance-review", qualityReviewAnswer(data));
+  setAnswer("glance-content", qualityContentAnswer(data));
+  setAnswer("glance-work", `${workMixAnswer(data)} ${tokensAnswer(data.token_use)}`);
 }
 
 let current = null;
@@ -1502,6 +1633,14 @@ function paintModelAge(records, label, reading) {
 function render() {
   if (!current) return;
   const data = current.data, charts = data.charts || {}, label = current.label;
+  $("quality-code-body").innerHTML = renderQualityCode(data);
+  setAnswer("quality-code-answer", qualityCodeAnswer(data));
+  $("quality-review-body").innerHTML = renderQualityReview(data);
+  setAnswer("quality-review-answer", qualityReviewAnswer(data));
+  $("quality-content-body").innerHTML = renderQualityContent(data);
+  setAnswer("quality-content-answer", qualityContentAnswer(data));
+  $("work-mix-body").innerHTML = renderWorkMix(data);
+  setAnswer("work-mix-answer", workMixAnswer(data));
   renderTokenUse(data.token_use, label);
   setAnswer("tokens-answer", tokensAnswer(data.token_use));
   renderGlance(data);
@@ -1514,8 +1653,6 @@ function render() {
   setAnswer("jobs-answer", jobsAnswer(data));
   $("failures").innerHTML = failures(charts.failures);
   setAnswer("failures-answer", failuresAnswer(data.models.filter((m) => m.role === "write")));
-  $("neon").innerHTML = neon(data);
-  setAnswer("neon-answer", neonAnswer(data));
   $("ukrainian").innerHTML = ukrainian(charts.ukrainian);
   setAnswer("ukrainian-answer", ukrainianAnswer(charts.ukrainian));
   $("limits").innerHTML = ["precision", "recall", "difficulty", "wall_hours", "attribution", "quota", "links"].filter((key) => charts.limits?.[key])
@@ -1563,7 +1700,7 @@ function render() {
   $("allowance").innerHTML = allowance.length ? values(`Allowance spent by pool and model (${num(allowance.length)} rows)`,
     ["Pool", "Model", "Effort", "Tasks with readings", "Merged",
       "Points spent", "Points per merged task", "Overlapping tasks", "Reset crossed"], allowance.map((a) =>
-      `<tr><td>${esc(a.pool)}</td><td>${esc(a.model)}</td><td>${esc(a.effort)}</td>${cell(nOf({n: a.tasks, low_sample: a.tasks < lowBelow()}))}${cell(a.landed)}`
+      `<tr><td>${esc(poolDisplayName(a.pool))}</td><td>${esc(a.model)}</td><td>${esc(a.effort)}</td>${cell(nOf({n: a.tasks, low_sample: a.tasks < lowBelow()}))}${cell(a.landed)}`
       + `${cell(num(a.pct_points_spent, 1))}${cell(rate(a.pct_points_per_landed))}${cell(a.overlapped_tasks, a.overlapped_tasks ? "warn" : "")}${cell(a.reset_crossed, a.reset_crossed ? "warn" : "")}</tr>`), [0, 1, 2])
     : '<p class="muted">No write task in this window has both readings.</p>';
   setAnswer("allowance-answer", allowanceAnswer(allowance));
@@ -1574,118 +1711,6 @@ function render() {
     ? `Catalog models with no task in this window: ${data.idle_catalog_models.join(", ")}.`
     : "";
   updateTableScroll();
-}
-function formatPace(pace, responseStale = false) {
-  if (!pace || typeof pace !== "object") return {text: "—", tone: ""};
-  if (responseStale || pace.stale) return {text: "stale", tone: "warn"};
-  const at = typeof pace.runs_out_at === "string" && pace.runs_out_at.length >= 16
-    ? pace.runs_out_at.slice(0, 16).replace("T", " ") : null;
-  if (pace.pace_reason === "ran_out_before_reset") {
-    return {text: at ? `ran out ${at}` : "ran out before reset", tone: "warn"};
-  }
-  if (pace.pace_reason === "runs_out_before_reset") {
-    return {text: at ? `runs out ${at}` : "runs out before reset", tone: "warn"};
-  }
-  if (pace.pace_reason === "weekly_used_up") {
-    return {text: "weekly used up", tone: "warn"};
-  }
-  if (pace.pace_reason === "session_used_up") return {text: "5-hour window used up", tone: "warn"};
-  if (pace.pace_reason === "lasts_to_reset") return {text: "lasts to reset", tone: "good"};
-  if (pace.pace_reason === "on_pace") return {text: "on pace", tone: "good"};
-  return {text: "—", tone: ""};
-}
-function routingResponseStale(response, body) {
-  const diag = body && typeof body.diagnostics === "object" && body.diagnostics ? body.diagnostics : {};
-  if (diag.stale === true) return true;
-  if (typeof diag.data_age_s === "number" && typeof diag.stale_threshold_s === "number"
-      && diag.data_age_s > diag.stale_threshold_s) return true;
-  const ageHeader = response.headers.get("X-Snapshot-Age-S");
-  const boundHeader = response.headers.get("X-Snapshot-Stale-After-S");
-  const age = ageHeader !== null && ageHeader !== "" ? Number(ageHeader) : null;
-  const bound = boundHeader !== null && boundHeader !== "" ? Number(boundHeader) : null;
-  return age !== null && bound !== null && Number.isFinite(age) && Number.isFinite(bound) && age > bound;
-}
-async function loadPools(allowance, generation) {
-  const node = $("pools");
-  try {
-    const response = await fetch("/api/state/routing-budget", {cache: "no-store"});
-    const body = await response.json();
-    if (!response.ok) throw new Error(`HTTP ${response.status}`);
-    if (generation !== loadGeneration) return;
-    const responseStale = routingResponseStale(response, body);
-    const landed = new Map();
-    for (const row of allowance || []) landed.set(row.pool, (landed.get(row.pool) || 0) + (row.landed || 0));
-    const agents = body.agents || {};
-    const rows = Object.entries(agents).map(([name, info]) => {
-      if (!info || typeof info !== "object") return "";
-      const remaining = typeof info.remaining_pct === "number" ? info.remaining_pct : null;
-      const resets = typeof info.resets_at === "string" ? info.resets_at : (info.pool_pace && info.pool_pace.resets_at) || null;
-      const status = typeof info.status === "string" ? info.status : "unknown";
-      const freshness = typeof info.freshness === "string" ? info.freshness : "unknown";
-      const laneFresh = !responseStale && freshness === "fresh" && !info.stale;
-      const paceObj = info.pool_pace && typeof info.pool_pace === "object" ? info.pool_pace : null;
-      const pace = formatPace(paceObj, responseStale);
-      const tone = laneFresh && status === "cool" ? "good" : laneFresh && ["hot", "near_cap"].includes(status) ? "warn" : "";
-      const remCell = remaining === null ? '<span class="muted">unknown</span>' : `${num(remaining, 1)}%`;
-      const staleTag = responseStale || info.stale ? "stale" : !laneFresh ? freshness : null;
-      const statusText = `${esc(status.replaceAll("_", " "))}${staleTag ? ` <span class="low">${esc(staleTag)}</span>` : ""}`;
-      return `<tr><td>${esc(name)}</td>${cell(remCell)}<td class="${pace.tone}">${esc(pace.text)}</td>`
-        + `<td>${esc(resets ? String(resets).slice(0, 16).replace("T", " ") : "—")}</td>`
-        + `<td class="${tone}">${statusText}</td>${cell(landed.get(name) || 0)}</tr>`;
-    }).filter(Boolean);
-    poolLive = {rows: Object.entries(agents).filter(([, info]) => info && typeof info === "object").map(([name, info]) => ({
-      name, remaining: typeof info.remaining_pct === "number" && Number.isFinite(info.remaining_pct) ? info.remaining_pct : null,
-      fresh: !responseStale && info.freshness === "fresh" && !info.stale,
-      // The Pace cell's own rule (formatPace): a stale response or a stale pace reading has no current verdict.
-      pace: info.pool_pace && typeof info.pool_pace === "object" && !responseStale && !info.pool_pace.stale ? info.pool_pace.pace_reason : null,
-    }))};
-    poolsAnswer();
-    const staleNote = responseStale ? '<p class="note warn">Quota snapshot is past its freshness bound; readings below are stale.</p>' : "";
-    node.innerHTML = rows.length ? staleNote + table(["Pool", "Remaining", "Pace", "Resets (UTC)", "Status", "Merged tasks with a reading"], rows, [0, 2, 3, 4])
-      + '<p class="note">The merged count is for this window and uses the exact pool name recorded for each task. A task reading can use a different name from the live meter.</p>'
-      : '<p class="muted">The quota snapshot named no pool.</p>';
-  } catch (err) {
-    if (generation !== loadGeneration) return;
-    poolLive = {error: err.message};
-    poolsAnswer();
-    node.innerHTML = `<p class="muted">Quota snapshot unavailable (${esc(err.message)}).</p>`;
-  }
-  updateTableScroll();
-}
-function renderPlanning(data) {
-  const pools = Array.isArray(data?.capacity) ? data.capacity : [];
-  const pct = value => typeof value === "number" && Number.isFinite(value) ? `${num(value, 1)}%` : "Unknown";
-  const pace = value => typeof value === "number" && Number.isFinite(value) ? `${num(value, 2)}%/h` : "Unknown";
-  $("planning-coverage").textContent = pools.length ? "" : "Capacity forecast is loading.";
-  if (pools.length) { poolPlan = pools; poolsAnswer(); }
-  if (pools.length) {
-    $("planning-pools").innerHTML = table(
-      ["Account", "Remaining", "Reset (UTC)", "Burn rate", "Burn rate that lasts to reset", "Unused at reset",
-        "Additional workers", "Measured writes"],
-      pools.map(row =>
-        `<tr><td>${esc(row.pool)}</td>${cell(pct(row.remaining_pct))}<td>${esc(row.reset_at ? String(row.reset_at).slice(0, 16).replace("T", " ") : "Unknown")}</td>` +
-        `${cell(pace(row.burn_pct_per_hour))}${cell(pace(row.sustainable_pct_per_hour))}` +
-        `${cell(pct(row.unused_pct))}${cell(row.workers_needed ?? "Unknown")}${cell(row.worker_samples ?? "Unknown")}</tr>`),
-      [0, 2],
-    );
-  } else {
-    $("planning-pools").replaceChildren();
-  }
-  updateTableScroll();
-}
-async function loadPlanning() {
-  try {
-    const response = await fetch("/api/fleet/model-stats/planning", {cache: "no-store"});
-    if (!response.ok) throw new Error(`HTTP ${response.status}`);
-    const data = await response.json();
-    renderPlanning(data);
-  } catch {
-    $("planning-coverage").textContent = "Capacity forecast is unavailable.";
-    poolPlan = "unavailable";
-    poolsAnswer();
-    $("planning-pools").replaceChildren();
-  }
-  setTimeout(loadPlanning, 30000);
 }
 function sampleStamp(window) {
   if (!window || typeof window.name !== "string" || typeof window.until !== "string" || window.until === "") return null;
@@ -1768,7 +1793,6 @@ async function load() {
   if ([...levelModel.options].some((option) => option.value === previousModel)) levelModel.value = previousModel;
   render();
   renderLevels();
-  loadPools(data.allowance, generation);
   const samples = await samplesPromise;
   if (generation !== loadGeneration || current === null) return;
   const pageWindow = sampleStamp(data.window);
@@ -1805,7 +1829,6 @@ window.addEventListener("resize", () => {
 });
 document.addEventListener("toggle", updateTableScroll, true);
 load();
-loadPlanning();
 </script>
 </body>
 </html>
