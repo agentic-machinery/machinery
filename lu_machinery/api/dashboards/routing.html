@@ -166,8 +166,11 @@ function laneRow(name, chooser, counts) {
     .map(([key, n]) => `${escapeHtml(ACCOUNT_BY[key] || key.replaceAll("_", " "))} ${n}`).join(" · ") || "no subscription account";
   const checked = (adm.admitted || 0) + (adm.deferred || 0) + (adm.refused || 0) + (adm.forced || 0) + (adm.unknown || 0);
   const totalCount = countOrUnknown(counts.total);
-  const poolTotal = counts.by_pool && typeof counts.by_pool === "object"
-    ? Object.values(counts.by_pool).reduce((n, v) => n + (typeof v === "number" && Number.isFinite(v) ? v : 0), 0)
+  const poolValues = counts.by_pool && typeof counts.by_pool === "object" && !Array.isArray(counts.by_pool)
+    ? Object.values(counts.by_pool)
+    : null;
+  const poolTotal = poolValues && poolValues.every(v => typeof v === "number" && Number.isFinite(v))
+    ? poolValues.reduce((n, v) => n + v, 0)
     : "unknown";
   const admittedCount = countOrUnknown(adm.admitted);
   const liveCount = countOrUnknown(counts.live);

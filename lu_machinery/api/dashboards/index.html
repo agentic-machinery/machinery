@@ -167,7 +167,7 @@ function diskFilesystem(server, fs) {
   const categories = Array.isArray(fs.categories) ? fs.categories : [];
   const overLimit = categories.filter(c => typeof c.over_limit_bytes === "number" && c.over_limit_bytes > 0);
   const verdict = fs.complete
-    ? `<span class="ok">categories add up within ${share(fs.tolerance)}</span>`
+    ? `<span class="ok">categories add up within ${share(fs.tolerance) || "?"}</span>`
     : `<span class="warn">incomplete: ${escapeHtml(String(fs.incomplete_reason || "unknown").replaceAll("_", " "))}`
       + `${fs.unreadable_dirs ? `, ${fs.unreadable_dirs} unreadable directories` : ""}</span>`;
   const overNote = overLimit.length

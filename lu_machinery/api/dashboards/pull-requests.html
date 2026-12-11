@@ -109,30 +109,37 @@ function matchesPrFilter(pr, mode) {
 
 function renderSummaryStrip(repos, expired) {
   let openTotal = 0, queued = 0, red = 0, waitingReview = 0;
+  let readableRepos = 0;
   let incomplete = false;
   for (const repo of repos) {
     if (!repo || repo.status !== "ok") {
       incomplete = true;
       continue;
     }
+    readableRepos += 1;
     const list = Array.isArray(repo.pull_requests) ? repo.pull_requests : [];
     const total = Number.isSafeInteger(repo.open_total) && repo.open_total >= list.length ? repo.open_total : null;
     if (total === null || total > list.length) incomplete = true;
-    if (total !== null) openTotal += total;
+    openTotal += total !== null ? total : list.length;
     for (const pr of list) {
       if (pr?.queue) queued += 1;
       if (isCiRed(pr)) red += 1;
       if (isNeedsReview(pr)) waitingReview += 1;
     }
   }
+  const noneReadable = readableRepos === 0 && incomplete;
   const suffix = incomplete ? "+" : "";
-  const openLabel = incomplete && openTotal === 0 ? "unknown" : `${openTotal}${suffix}`;
+  const formatCount = (n, forceUnknown = false) => (noneReadable || forceUnknown ? "unknown" : `${n}${suffix}`);
+  const openLabel = formatCount(openTotal, incomplete && openTotal === 0);
+  const redLabel = formatCount(red);
+  const queuedLabel = formatCount(queued);
+  const waitingLabel = formatCount(waitingReview);
   const staleTag = expired ? ' <span class="warn">(cached)</span>' : "";
   return `<div class="pr-summary">`
     + `<span><b>${escapeHtml(openLabel)}</b> open${staleTag}</span>`
-    + `<span class="${red ? "bad" : ""}"><b>${escapeHtml(`${red}${suffix}`)}</b> CI red</span>`
-    + `<span class="${queued ? "ok" : ""}"><b>${escapeHtml(`${queued}${suffix}`)}</b> queued</span>`
-    + `<span class="${waitingReview ? "warn" : ""}"><b>${escapeHtml(`${waitingReview}${suffix}`)}</b> waiting review</span>`
+    + `<span class="${red ? "bad" : ""}"><b>${escapeHtml(redLabel)}</b> CI red</span>`
+    + `<span class="${queued ? "ok" : ""}"><b>${escapeHtml(queuedLabel)}</b> queued</span>`
+    + `<span class="${waitingReview ? "warn" : ""}"><b>${escapeHtml(waitingLabel)}</b> waiting review</span>`
     + (incomplete ? '<span class="muted">(partial — some repositories unavailable or truncated)</span>' : "")
     + `</div>`;
 }

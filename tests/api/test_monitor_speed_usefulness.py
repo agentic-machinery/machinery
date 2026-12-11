@@ -1240,10 +1240,6 @@ def test_slice3_gemini_labels_unknown_vs_zero_disk_collapse_and_pr_priority():
     assert "/api/fleet/model-stats" not in fleet_html
     assert 'href="/model-stats#token-use"' in fleet_html
 
-    releases_html = (dashboards / "releases.html").read_text(encoding="utf-8")
-    assert "<title>Releases — Machinery</title>" in releases_html
-    assert "initChrome();" in releases_html
-
     cell_helpers = r"""
 function stripTags(s) { return String(s).replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim(); }
 function labelledCells(fragment, label) {
@@ -1366,9 +1362,17 @@ assert.ok(allHtml.indexOf('#11') < allHtml.indexOf('#10'));
 const redHtml = renderPrs(prsData, 'fresh', 'red');
 assert.match(redHtml, /#13/);
 assert.doesNotMatch(redHtml, /#12|#11|#10/);
+
+// When zero repositories are readable, summary strip shows unknown (never 0+) for every counter.
+const noneReadableStrip = stripTags(renderSummaryStrip([{name: 'machinery', private: false, status: 'unknown'}], false));
+assert.match(noneReadableStrip, /\bunknown open\b/);
+assert.match(noneReadableStrip, /\bunknown CI red\b/);
+assert.match(noneReadableStrip, /\bunknown queued\b/);
+assert.match(noneReadableStrip, /\bunknown waiting review\b/);
+assert.doesNotMatch(noneReadableStrip, /\b0\+/);
 """)
 
-    # Retros: missing documents renders unknown (never 0).
+    # Retros: missing documents renders unknown (never 0 or empty) in both overview and detail.
     _node(_DOM + _machinery_js_prelude() + _page_script("retros.html", until="\nconst PANELS = [") + cell_helpers + r"""
 const retrosHtml = renderRetros({
   status: 'ok',
@@ -1378,4 +1382,5 @@ const retrosHtml = renderRetros({
 const retroRows = tableRows(retrosHtml);
 assert.equal(retroRows.length, 1);
 assert.equal(retroRows[0][1], 'unknown');
+assert.match(stripTags(renderDocuments({date: '2026-12-08', documents: null})), /Documents list is unknown/);
 """)

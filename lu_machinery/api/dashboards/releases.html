@@ -95,7 +95,7 @@ function showPipeline(release) {
 
 function showReleases(releases) {
   const headers = ["Version", "Published (UTC)", "Release cut"];
-  const body = releases.map(release => `<tr>${labelled([
+  const body = releases.map(release => `<tr tabindex="0" data-release-version="${escapeHtml(release.version)}">${labelled([
     text(`v${release.version}`), text(release.published_at || "Unknown"),
     text(STATES[release.stages.cut.state] || "Unknown"),
   ], headers)}</tr>`).join("");

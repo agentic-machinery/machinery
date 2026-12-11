@@ -178,25 +178,37 @@ const fs = require("node:fs");
 const machinery = require("./machinery.js");
 const {html, data} = JSON.parse(fs.readFileSync(0, "utf8"));
 const elements = Object.fromEntries([...html.matchAll(/id="([^"]+)"/g)].map(([, id]) => [id, {
+  dataset: {},
   addEventListener(event, callback) { this[event] = callback; },
 }]));
 elements["release-picker"] = {
-  value: "0.1.112", addEventListener(event, callback) { this[event] = callback; },
+  value: "0.1.112",
+  addEventListener(event, callback) { this[event] = callback; },
+  dispatchEvent(ev) { if (ev.type === "change" && this.change) this.change(); },
 };
 const scripts = html.split('<script src="/machinery.js"></script>')[1].split("<script>")[1].split("</script>")[0];
 const requested = [];
+let chromeInitialized = false;
 const fetchJson = async url => { requested.push(url); return {data}; };
 async function checkPage() {
   const run = new Function("Machinery", "document", scripts);
-  run({...machinery, fetchJson}, {getElementById: id => elements[id]});
+  run({...machinery, fetchJson, initChrome: () => { chromeInitialized = true; }}, {getElementById: id => elements[id]});
   await new Promise(resolve => setImmediate(resolve));
+  assert.equal(chromeInitialized, true);
   assert.deepEqual(requested, ["/api/releases/v1?page=1"]);
-  assert.match(elements["release-list"].innerHTML, /<tr><td>v0\.1\.112<\/td><td[^>]*>2026-12-10T22:35:57Z<\/td>/);
-  assert.match(elements["release-list"].innerHTML, /<tr><td>v0\.1\.111<\/td>/);
+  const row112 = elements["release-list"].innerHTML.match(/<tr\b([^>]*)><td>v0\.1\.112<\/td><td[^>]*>2026-12-10T22:35:57Z<\/td>/);
+  assert.ok(row112, "expected 0.1.112 release row");
+  assert.match(row112[1], /\btabindex="0"/);
+  assert.match(row112[1], /\bdata-release-version="0\.1\.112"/);
+  assert.match(elements["release-list"].innerHTML, /<tr\b[^>]*><td>v0\.1\.111<\/td>/);
+  assert.match(elements["release-age"].textContent, /Live read · checked/);
   assert.match(elements.pipeline.innerHTML, /v0\.1\.112/);
+  assert.match(elements.pipeline.innerHTML, /Gemini: Unknown/);
   assert.match(elements.pipeline.innerHTML, /<tr><td>Installed on the main host<\/td><td[^>]*>Done<\/td>/);
-  elements["release-picker"].value = "0.1.111";
-  elements["release-picker"].change();
+  // Keyboard selection on a release row switches the inspected release.
+  const fakeRow = {dataset: {releaseVersion: "0.1.111"}};
+  elements["release-list"].keydown({key: "Enter", preventDefault() {}, target: {closest: sel => (sel === "tbody tr" ? fakeRow : null)}});
+  assert.equal(elements["release-picker"].value, "0.1.111");
   assert.match(elements.pipeline.innerHTML, /v0\.1\.111/);
   assert.match(elements.pipeline.innerHTML, /<tr><td>Installed on the main host<\/td><td[^>]*>Unknown<\/td>/);
 }
