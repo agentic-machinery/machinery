@@ -120,6 +120,9 @@ FRESHNESS_BOUND_SECONDS = 420.0
 # A request that finds no snapshot waits this long (always bounded below the HTTP request timeout)
 # for the single-flight collect before it answers pending instead of hitting a 504 timeout.
 COLD_WAIT_SECONDS = 2.0
+# Keep an undelivered cold-flight failure briefly so a dashboard Retry-After poll sees 503 instead
+# of restarting a failing cold collection in a pending loop.
+COLD_FAILURE_TTL_SECONDS = 10.0
 LOW_SAMPLE = 10
 GIT_TIMEOUT_SECONDS = 30.0
 WINDOWS: dict[str, int | None] = {"24h": 1, "7d": 7, "30d": 30, "90d": 90, "all": None}
@@ -2936,8 +2939,15 @@ def _compute(ctx: MonitorContext, *, public_only: bool = False) -> Callable[[], 
 
 
 def _cold_wait_seconds() -> float:
-    """Bound cold-request wait below the Monitor's HTTP request timeout so cold starts answer pending, not 504."""
-    return min(COLD_WAIT_SECONDS, max(0.1, request_timeout_s() / 2.0))
+    """Bound cold-request wait strictly below the Monitor's HTTP request timeout (even at the 0.1 s floor)."""
+    return min(COLD_WAIT_SECONDS, request_timeout_s() / 2.0)
+
+
+@dataclass
+class _ColdFlightTracker:
+    started_at: float
+    compute_entered: bool = False
+    outcome_recorded: bool = False
 
 
 _REFRESH_OUTCOMES: tuple[tuple[str, str], ...] = (
@@ -2955,6 +2965,8 @@ _log = logging.getLogger(__name__)
 _refreshing: set[str] = set()
 _refresh_started: dict[str, float] = {}
 _refresh_counts: dict[str, Counter[tuple[str, str]]] = defaultdict(Counter)
+_cold_flights: dict[str, _ColdFlightTracker] = {}
+_cold_failures: dict[str, tuple[float, str]] = {}
 _refreshing_lock = threading.Lock()
 
 
@@ -3045,21 +3057,68 @@ def _refresh_counts_snapshot(key: str | None) -> Counter[tuple[str, str]]:
         return Counter(counts) if counts is not None else Counter()
 
 
-def _tracked_compute(key: str, compute: Callable[[], dict[str, Any]], *, scope: str) -> Callable[[], dict[str, Any]]:
+def _acquire_cold_flight(key: str) -> tuple[_ColdFlightTracker | None, str | None]:
+    """Return an active cold-flight tracker, or an undelivered recent cold-flight error name."""
+    now = time.monotonic()
+    with _refreshing_lock:
+        existing = _cold_flights.get(key)
+        if existing is not None:
+            return existing, None
+        failed = _cold_failures.pop(key, None)
+        if failed is not None and (now - failed[0]) < COLD_FAILURE_TTL_SECONDS:
+            return None, failed[1]
+        tracker = _ColdFlightTracker(started_at=now)
+        _cold_flights[key] = tracker
+        return tracker, None
+
+
+def _finish_cold_flight(
+    key: str,
+    tracker: _ColdFlightTracker,
+    *,
+    exc: BaseException | None,
+    delivered: bool = False,
+) -> None:
+    """Record a cold full-scope flight outcome once and retain undelivered failures briefly for polls."""
+    duration_s = max(0.0, time.monotonic() - tracker.started_at)
+    log_payload: tuple[str, str, bool] | None = None
+    with _refreshing_lock:
+        if _cold_flights.get(key) is tracker:
+            _cold_flights.pop(key, None)
+        if not tracker.outcome_recorded:
+            tracker.outcome_recorded = True
+            if exc is None:
+                _cold_failures.pop(key, None)
+                if tracker.compute_entered:
+                    _refresh_counts[key][("succeeded", "ok")] += 1
+                    log_payload = ("succeeded", "ok", False)
+            else:
+                reason = _failure_reason(exc) if tracker.compute_entered else "thread_start_failed"
+                _refresh_counts[key][("failed", reason)] += 1
+                if not delivered:
+                    _cold_failures[key] = (time.monotonic(), type(exc).__name__)
+                else:
+                    _cold_failures.pop(key, None)
+                log_payload = ("failed", reason, True)
+        elif delivered and exc is not None:
+            _cold_failures.pop(key, None)
+    if log_payload is not None:
+        outcome, reason, exc_info = log_payload
+        _log_refresh(scope="full", outcome=outcome, reason=reason, duration_s=duration_s, exc_info=exc_info)
+
+
+def _tracked_cold_compute(
+    key: str, tracker: _ColdFlightTracker, compute: Callable[[], dict[str, Any]],
+) -> Callable[[], dict[str, Any]]:
     def run() -> dict[str, Any]:
-        started = time.monotonic()
+        with _refreshing_lock:
+            tracker.compute_entered = True
         try:
             result = compute()
         except Exception as exc:
-            _record_refresh(
-                key, scope=scope, outcome="failed", reason=_failure_reason(exc),
-                duration_s=time.monotonic() - started, exc_info=True,
-            )
+            _finish_cold_flight(key, tracker, exc=exc, delivered=False)
             raise
-        _record_refresh(
-            key, scope=scope, outcome="succeeded", reason="ok",
-            duration_s=time.monotonic() - started,
-        )
+        _finish_cold_flight(key, tracker, exc=None, delivered=False)
         return result
 
     return run
@@ -3100,11 +3159,22 @@ def _refresh_off_loop(key: str, compute: Callable[[], dict[str, Any]], *, scope:
         try:
             cache_get_or_compute(key, REFRESH_SECONDS, tracked)
         except Exception as exc:  # a failed collect leaves the previous snapshot; the next read schedules another
+            with _refreshing_lock:
+                tracker = _cold_flights.pop(key, None)
+                if tracker is not None:
+                    tracker.outcome_recorded = True
+                if scope == "full" and cache_get_stored(key) is None:
+                    _cold_failures[key] = (time.monotonic(), type(exc).__name__)
             _record_refresh(
                 key, scope=scope, outcome="failed", reason=_failure_reason(exc),
                 duration_s=time.monotonic() - started, exc_info=True,
             )
         else:
+            with _refreshing_lock:
+                tracker = _cold_flights.pop(key, None)
+                if tracker is not None:
+                    tracker.outcome_recorded = True
+                _cold_failures.pop(key, None)
             if ran:
                 _record_refresh(
                     key, scope=scope, outcome="succeeded", reason="ok",
@@ -3188,8 +3258,14 @@ async def model_stats(
     if stored is not None and stored[1] >= REFRESH_SECONDS:
         _refresh_off_loop(key, _compute(ctx), scope="full")
     if stored is None:
+        tracker, failed_error = _acquire_cold_flight(key)
+        if failed_error is not None:
+            return JSONResponse({"status": "unavailable", "schema_version": SCHEMA_VERSION,
+                                 "error": failed_error}, status_code=503,
+                                headers=snapshot_headers(None, FRESHNESS_BOUND_SECONDS, unavailable=True))
+        assert tracker is not None
         flight = asyncio.ensure_future(
-            cache_get_or_compute_async(key, REFRESH_SECONDS, _tracked_compute(key, _compute(ctx), scope="full")),
+            cache_get_or_compute_async(key, REFRESH_SECONDS, _tracked_cold_compute(key, tracker, _compute(ctx))),
         )
         done, _ = await asyncio.wait({flight}, timeout=_cold_wait_seconds())
         if not done:  # only the wait expired: the shared flight keeps running and the page asks again
@@ -3200,9 +3276,11 @@ async def model_stats(
         try:
             computed = flight.result()
         except Exception as exc:  # the collect itself failed (any type): reported, never polled by the page
+            _finish_cold_flight(key, tracker, exc=exc, delivered=True)
             return JSONResponse({"status": "unavailable", "schema_version": SCHEMA_VERSION,
                                  "error": type(exc).__name__}, status_code=503,
                                 headers=snapshot_headers(None, FRESHNESS_BOUND_SECONDS, unavailable=True))
+        _finish_cold_flight(key, tracker, exc=None, delivered=True)
         stored = (computed, 0.0)
     snapshot, age = cast(dict[str, Any], stored[0]), stored[1]
     headers = snapshot_headers(age, FRESHNESS_BOUND_SECONDS)

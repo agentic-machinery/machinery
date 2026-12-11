@@ -5552,9 +5552,10 @@ def test_concurrent_collects_keep_isolated_pinned_catalog_readings(tmp_path, mon
     assert first_identities["claude-opus-5-5"] == "catalog"
 
 
-def test_cold_request_returns_pending_within_request_timeout_instead_of_504(tmp_path, monkeypatch):
-    """Defect class: COLD_WAIT_SECONDS exceeding the Monitor HTTP request timeout middleware so cold
-    /api/fleet/model-stats requests return 504 request_timeout instead of status=pending."""
+@pytest.mark.parametrize("request_timeout", ["0.4", "0.1"])
+def test_cold_request_returns_pending_within_request_timeout_instead_of_504(tmp_path, monkeypatch, request_timeout):
+    """Defect class: COLD_WAIT_SECONDS (or a 0.1 s floor matching the middleware minimum) exceeding the
+    Monitor HTTP request timeout middleware so cold /api/fleet/model-stats requests return 504 instead of pending."""
     from lu_machinery.api import resilience
 
     release = threading.Event()
@@ -5568,7 +5569,7 @@ def test_cold_request_returns_pending_within_request_timeout_instead_of_504(tmp_
         assert release.wait(10)
         return {"schema_version": stats.SCHEMA_VERSION, "windows": {"7d": {"records": calls}}, "metrics": {}}
 
-    monkeypatch.setenv("API_REQUEST_TIMEOUT_S", "0.4")
+    monkeypatch.setenv("API_REQUEST_TIMEOUT_S", request_timeout)
     monkeypatch.setattr(stats, "collect", slow_collect)
     ctx = fixture_context(tmp_path)
     app = FastAPI()
@@ -5594,8 +5595,117 @@ def test_cold_request_returns_pending_within_request_timeout_instead_of_504(tmp_
     finally:
         release.set()
         cache_invalidate(str(tmp_path.resolve()))
+        key = stats._cache_key(ctx)
         with stats._refreshing_lock:
-            stats._refresh_counts.pop(stats._cache_key(ctx), None)
+            stats._refresh_counts.pop(key, None)
+            stats._cold_flights.pop(key, None)
+            stats._cold_failures.pop(key, None)
+
+
+def test_cold_failure_after_pending_returns_503_on_next_poll(tmp_path, monkeypatch, caplog):
+    """Defect class: a cold collection failing after GET /api/fleet/model-stats answered pending disappears
+    before the dashboard's next Retry-After poll, causing repeated pending retries instead of 503 unavailable."""
+    entered = threading.Event()
+    release = threading.Event()
+    settled = threading.Event()
+    calls = 0
+
+    def failing_collect(*_args, **_kwargs):
+        nonlocal calls
+        calls += 1
+        entered.set()
+        assert release.wait(10)
+        raise PermissionError("ruff ledger unreadable")
+
+    orig_finish = stats._finish_cold_flight
+
+    def observing_finish(key, tracker, *, exc, delivered=False):
+        try:
+            orig_finish(key, tracker, exc=exc, delivered=delivered)
+        finally:
+            if exc is not None and not delivered:
+                settled.set()
+
+    monkeypatch.setattr(stats, "COLD_WAIT_SECONDS", 0.05)
+    monkeypatch.setattr(stats, "collect", failing_collect)
+    monkeypatch.setattr(stats, "_finish_cold_flight", observing_finish)
+    ctx = fixture_context(tmp_path)
+    full_key = stats._cache_key(ctx)
+    public_key = stats._public_cache_key(ctx)
+    app = FastAPI()
+    app.include_router(stats.router, prefix="/api/fleet/model-stats")
+    app.dependency_overrides[get_ctx] = lambda: ctx
+    try:
+        with caplog.at_level(logging.INFO, logger=stats._log.name), TestClient(app) as client:
+            first = client.get("/api/fleet/model-stats?view=page")
+            assert first.status_code == 200
+            assert first.json() == {"status": "pending", "schema_version": stats.SCHEMA_VERSION}
+            assert first.headers["Retry-After"] == "1"
+            assert entered.wait(5)
+
+            release.set()
+            assert settled.wait(5)
+
+            # Next dashboard poll must observe the settled failure as 503 without starting a second collect.
+            second = client.get("/api/fleet/model-stats?view=page")
+            assert second.status_code == 503
+            assert second.json() == {
+                "status": "unavailable", "schema_version": stats.SCHEMA_VERSION, "error": "PermissionError",
+            }
+            assert "Retry-After" not in second.headers
+            assert calls == 1
+            assert stats._refresh_counts_snapshot(full_key)[("failed", "os_error")] == 1
+            assert stats._refresh_counts_snapshot(public_key)[("failed", "os_error")] == 0
+            assert any(
+                r.levelno == logging.WARNING and "scope=full reason=os_error" in r.message for r in caplog.records
+            )
+    finally:
+        release.set()
+        cache_invalidate(str(tmp_path.resolve()))
+        with stats._refreshing_lock:
+            stats._refresh_counts.pop(full_key, None)
+            stats._cold_flights.pop(full_key, None)
+            stats._cold_failures.pop(full_key, None)
+
+
+def test_cold_worker_submission_failure_logged_and_counted_as_thread_start_failed(tmp_path, monkeypatch, caplog):
+    """Defect class: cold GET /api/fleet/model-stats executor submission failing before compute runs returns
+    503 without logging or counting thread_start_failed on the full scope, or leaks onto public /metrics."""
+    import asyncio as asyncio_mod
+
+    real_to_thread = asyncio_mod.to_thread
+
+    async def fail_compute_to_thread(func, *args, **kwargs):
+        if func is stats._cache_key:
+            return await real_to_thread(func, *args, **kwargs)
+        raise RuntimeError("can't start new thread")
+
+    monkeypatch.setattr(asyncio_mod, "to_thread", fail_compute_to_thread)
+    ctx = fixture_context(tmp_path)
+    full_key = stats._cache_key(ctx)
+    public_key = stats._public_cache_key(ctx)
+    app = FastAPI()
+    app.include_router(stats.router, prefix="/api/fleet/model-stats")
+    app.dependency_overrides[get_ctx] = lambda: ctx
+    try:
+        with caplog.at_level(logging.INFO, logger=stats._log.name), TestClient(app) as client:
+            resp = client.get("/api/fleet/model-stats")
+            assert resp.status_code == 503
+            assert resp.json() == {
+                "status": "unavailable", "schema_version": stats.SCHEMA_VERSION, "error": "RuntimeError",
+            }
+            assert stats._refresh_counts_snapshot(full_key)[("failed", "thread_start_failed")] == 1
+            assert stats._refresh_counts_snapshot(public_key)[("failed", "thread_start_failed")] == 0
+            assert any(
+                r.levelno == logging.WARNING and "scope=full reason=thread_start_failed" in r.message
+                for r in caplog.records
+            )
+    finally:
+        cache_invalidate(str(tmp_path.resolve()))
+        with stats._refreshing_lock:
+            stats._refresh_counts.pop(full_key, None)
+            stats._cold_flights.pop(full_key, None)
+            stats._cold_failures.pop(full_key, None)
 
 
 def test_refresh_outcomes_logged_counted_and_unwedged_on_thread_start_failure(tmp_path, monkeypatch, caplog):
