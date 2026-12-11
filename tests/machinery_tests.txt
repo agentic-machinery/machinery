@@ -665,6 +665,7 @@ tests/review/test_review_target_resolution.py
 tests/dispatcher/test_agy_accounts.py
 tests/dispatcher/test_agy_canary.py
 tests/dispatcher/test_agy_readonly_inputs.py
+tests/dispatcher/test_agy_sandbox_host_binding.py
 tests/dispatcher/test_codex_accounts.py
 tests/dispatcher/test_codex_read_only_scratch.py
 tests/dispatcher/test_core.py

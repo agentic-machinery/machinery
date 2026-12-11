@@ -321,65 +321,125 @@ def _data_descriptor(data: bytes) -> int:
     return descriptor
 
 
+def _sibling_binds(directory: Path, *, skip: frozenset[str]) -> list[str]:
+    """bwrap arguments preserving non-projected entries in ``directory`` across its private tmpfs."""
+    siblings: list[str] = []
+    with os.scandir(directory) as entries:
+        for entry in sorted(entries, key=lambda item: item.name):
+            if entry.name in skip:
+                continue
+            try:
+                link_target = os.readlink(entry.path)
+            except FileNotFoundError:
+                continue
+            except OSError as exc:
+                if exc.errno != errno.EINVAL:
+                    raise
+                # bwrap reads each source from the host's root, below the tmpfs.
+                # --dev-bind-try tolerates an unrelated temp file unlinked by a concurrent host rename.
+                siblings += ["--dev-bind-try", entry.path, entry.path]
+            else:
+                siblings += ["--symlink", link_target, entry.path]
+    return siblings
+
+
 def _host_projections(env: Mapping[str, str]) -> tuple[list[str], list[int]]:
-    """bwrap arguments showing the root-owned host binding and fleet selector as the user's own read-only copies.
+    """bwrap arguments showing root-owned host files as the user's own read-only copies on private tmpfs mounts.
 
     Unprivileged bwrap maps only the user's own ID, so inside the namespace root's files belong to the overflow
     user and every reader that trusts root refuses them: the worker could not push, publish, dispatch or message.
     Each file is read here, outside, under its readers' own root-ownership checks, and bound read-only from
-    bwrap's private copy, which no path inside reaches. The readers keep every check: they accept a read-only file
-    of their own user, the binding through ``LU_HOST_CONTEXT`` and the selector on a read-only mount. The binding
-    keeps its default path. The selector's directory becomes a read-only tmpfs of the user's, holding the copy and,
-    bound back from the host as they were at launch, every other entry, so a sibling (the binding, say) stays in
-    view. A binding the caller already names in ``LU_HOST_CONTEXT`` is its own and passes unchanged. Raises
-    ``Refused``.
+    bwrap's private copy, which no path inside reaches. Every projected file sits on a private read-only tmpfs
+    over its parent directory (never directly on a host directory dentry), so a host-side atomic replace
+    (``rename``) cannot detach the bind mount and expose the new root-owned host file as the overflow user
+    (#2518). Non-projected siblings of the selector and host-binding directories are bound back from the host as
+    they were at launch. A binding the caller already names in ``LU_HOST_CONTEXT`` is its own and passes
+    unchanged. Raises ``Refused``.
     """
     from lu_machinery.common.git_credentials import SELECTOR_ENV, SelectorError, trusted_selector_bytes
     from lu_machinery.config_layer import CONFIG_DIR_ENV, ConfigLayerError, default_override_files
 
+    # Map each projected directory -> (projected_files, preserve_siblings, error_code).
+    overlays: dict[Path, tuple[dict[str, bytes], bool, str]] = {}
+    env_vars: list[tuple[str, str]] = []
+
+    if env.get(SELECTOR_ENV):
+        try:
+            selector, data = trusted_selector_bytes(env)
+        except (SelectorError, OSError):
+            raise Refused("fleet_selector_unprojectable") from None
+        if selector.parent == selector.parent.parent:
+            raise Refused("fleet_selector_unprojectable")
+        overlays[selector.parent] = ({selector.name: data}, True, "fleet_selector_unprojectable")
+
+    if host_context.CONTEXT_ENV not in env:
+        try:
+            binding = host_context.default_binding_bytes()
+        except host_context.HostContextError as exc:
+            raise Refused(f"host_binding_unprojectable: {exc.code}") from None
+        if binding is not None:
+            target = host_context.DEFAULT_PATH
+            if target.parent == target.parent.parent:
+                raise Refused("host_binding_unprojectable: invalid_parent")
+            if target.parent in overlays:
+                files, _, _ = overlays[target.parent]
+                if target.name in files:
+                    raise Refused("host_binding_unprojectable: path_collision")
+                files[target.name] = binding
+            else:
+                overlays[target.parent] = (
+                    {target.name: binding},
+                    True,
+                    "host_binding_unprojectable: parent_unreadable",
+                )
+            env_vars.append((host_context.CONTEXT_ENV, str(target)))
+
+    if not env.get(CONFIG_DIR_ENV):
+        try:
+            config_projection = default_override_files()
+        except ConfigLayerError as exc:
+            raise Refused(f"config_override_unprojectable: {exc.code}") from None
+        if config_projection is not None:
+            config_dir, config_entries = config_projection
+            if config_dir == config_dir.parent:
+                raise Refused("config_override_unprojectable: invalid_config_dir")
+            if any(other.is_relative_to(config_dir) for other in overlays):
+                raise Refused("config_override_unprojectable: directory_collision")
+            overlays[config_dir] = (
+                dict(config_entries),
+                False,
+                "config_override_unprojectable: parent_unreadable",
+            )
+            env_vars.append((CONFIG_DIR_ENV, str(config_dir)))
+
+    if not overlays:
+        return [], []
+
+    # Mount parent directories before child directories so child tmpfs mountpoints are created while parents are RW.
+    ordered = sorted(overlays, key=lambda directory: (len(directory.parts), str(directory)))
     argv: list[str] = []
     descriptors: list[int] = []
     try:
-        # The selector first: its directory's tmpfs would cover a binding projected beside it earlier.
-        if env.get(SELECTOR_ENV):
-            try:
-                selector, data = trusted_selector_bytes(env)
-                siblings: list[str] = []
-                with os.scandir(selector.parent) as entries:
-                    for entry in entries:
-                        if entry.name == selector.name:
-                            continue
-                        # bwrap reads each source from the host's root, below the tmpfs.
-                        siblings += (["--symlink", os.readlink(entry.path), entry.path] if entry.is_symlink()
-                                     else ["--dev-bind", entry.path, entry.path])
-            except (SelectorError, OSError):
-                raise Refused("fleet_selector_unprojectable") from None
-            descriptors.append(_data_descriptor(data))
-            argv += ["--perms", "0555", "--tmpfs", str(selector.parent), *siblings,
-                     "--perms", "0444", "--ro-bind-data", str(descriptors[-1]), str(selector),
-                     "--remount-ro", str(selector.parent)]
-        if host_context.CONTEXT_ENV not in env:
-            try:
-                binding = host_context.default_binding_bytes()
-            except host_context.HostContextError as exc:
-                raise Refused(f"host_binding_unprojectable: {exc.code}") from None
-            if binding is not None:
-                descriptors.append(_data_descriptor(binding))
-                target = str(host_context.DEFAULT_PATH)
-                argv += ["--perms", "0444", "--ro-bind-data", str(descriptors[-1]), target,
-                         "--setenv", host_context.CONTEXT_ENV, target]
-        if not env.get(CONFIG_DIR_ENV):
-            try:
-                config_projection = default_override_files()
-            except ConfigLayerError as exc:
-                raise Refused(f"config_override_unprojectable: {exc.code}") from None
-            if config_projection is not None:
-                config_dir, config_entries = config_projection
-                argv += ["--perms", "0555", "--tmpfs", str(config_dir)]
-                for entry_name, entry_bytes in config_entries:
-                    descriptors.append(_data_descriptor(entry_bytes))
-                    argv += ["--perms", "0444", "--ro-bind-data", str(descriptors[-1]), str(config_dir / entry_name)]
-                argv += ["--remount-ro", str(config_dir), "--setenv", CONFIG_DIR_ENV, str(config_dir)]
+        for directory in ordered:
+            files, preserve_siblings, error_code = overlays[directory]
+            child_dirs = {other.name for other in overlays if other.parent == directory}
+            if child_dirs & files.keys():
+                raise Refused(error_code)
+            siblings: list[str] = []
+            if preserve_siblings:
+                try:
+                    siblings = _sibling_binds(directory, skip=frozenset(files) | child_dirs)
+                except OSError:
+                    raise Refused(error_code) from None
+            argv += ["--perms", "0555", "--tmpfs", str(directory), *siblings]
+            for name, payload in sorted(files.items()):
+                descriptors.append(_data_descriptor(payload))
+                argv += ["--perms", "0444", "--ro-bind-data", str(descriptors[-1]), str(directory / name)]
+        # Remount deepest first after all child mountpoints exist; --remount-ro does not recurse.
+        for directory in reversed(ordered):
+            argv += ["--remount-ro", str(directory)]
+        for key, value in env_vars:
+            argv += ["--setenv", key, value]
     except BaseException:
         for descriptor in descriptors:
             os.close(descriptor)
