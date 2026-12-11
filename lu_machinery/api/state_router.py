@@ -2179,6 +2179,10 @@ def _compute_dispatch_routing_budget(
         is_stale=is_stale,
         in_flight=pool_flight,
         fresh_probe=refreshed_codexbar.get(AGY_ACCOUNT_USAGE_KEYS["b"]) if fresh_codexbar else None,
+        formal_review=(
+            health_records.formal_review_pools.get(AGY_ACCOUNT_POOLS["b"])
+            if isinstance(health_records, LaneHealthScan) else None
+        ),
     )
 
     return {
@@ -2515,8 +2519,12 @@ def _agy_account_rows(
     is_stale: bool,
     in_flight: Mapping[str, int | None] | None,
     fresh_probe: dict[str, Any] | None,
+    formal_review: Mapping[str, bool | int] | None = None,
 ) -> dict[str, Any] | None:
     """AGY account b's Gemini and Claude/GPT rows, keyed by their pools; None while the fleet has one AGY account.
+
+    ``formal_review`` is account b's own Gemini formal-review streak (:func:`scan_lane_health`), published as the
+    Gemini row's ``health`` as ``agents.gemini.health`` carries account a's (#2356 AC-04); absent, the row has none.
 
     Account a keeps ``agents.gemini``. Account b's numbers come only from its own ``/usage`` probe
     (``gemini:b``, run on its own home); a missing or failed probe leaves the rows unknown, never a's. The
@@ -2563,8 +2571,11 @@ def _agy_account_rows(
 
     gemini = probe if isinstance(probe, dict) else None
     claude = _agy_claude_gpt_reading(probe) if isinstance(probe, dict) else None
+    gemini_row = row_of(AGY_ACCOUNT_POOLS["b"], gemini, AGY_ACCOUNT_USAGE_KEYS["b"])
+    if formal_review:
+        gemini_row["health"] = dict(formal_review)
     return {
-        AGY_ACCOUNT_POOLS["b"]: row_of(AGY_ACCOUNT_POOLS["b"], gemini, AGY_ACCOUNT_USAGE_KEYS["b"]),
+        AGY_ACCOUNT_POOLS["b"]: gemini_row,
         AGY_CLAUDE_GPT_POOLS["b"]: row_of(AGY_CLAUDE_GPT_POOLS["b"], claude, AGY_CLAUDE_GPT_LANES["b"]),
     }
 

@@ -659,3 +659,45 @@ def test_formal_review_failure_streak_trips_after_two_failures_and_done_review_c
         health = published_health()
         assert health["formal_review_healthy"] is True
         assert health["formal_review_consecutive_failures"] == 0
+
+
+def test_agy_gemini_formal_review_streak_is_kept_per_agy_account(monkeypatch, tmp_path):
+    """Defect class (#2356 AC-04): one AGY account's formal Gemini review outcomes deciding the other account's
+    seat, so account a failures exclude a healthy account b reviewer, or an account a success clears a real account
+    b failure streak. An unlabelled record ran on account a; an unknown label counts for neither account."""
+    now = datetime.now(UTC)
+    monkeypatch.setattr(state_router, "agy_accounts_configured", lambda: True)
+    monkeypatch.setattr(state_router, "get_provider_usage_data", lambda key: None)
+    budget_path = _configure_test_budgets(monkeypatch, tmp_path, [])
+
+    def settle(task_id, minutes_ago, status, account):
+        record = {
+            "task_id": task_id, "schema_version": 2, "agent": "agy", "model": "gemini-4-neon-high",
+            "started_at": (now - timedelta(minutes=minutes_ago)).isoformat(), "status": status,
+            "returncode": 0 if status == "done" else 1, "duration_s": 900,
+            "require_review_verdict": True, "review_profile": "code",
+            **({} if account is None else {"agy_account": account}),
+        }
+        (tmp_path / f"{task_id}.json").write_text(json.dumps(record), encoding="utf-8")
+
+    def published():
+        budget = state_router._public_routing_budget(state_router.compute_routing_budget(
+            now, budget_config_path=budget_path, tasks_dir=tmp_path,
+            project_root=tmp_path, curriculum_root=tmp_path, batch_state_dir=tmp_path,
+        ))
+        return budget["agents"]["gemini"]["health"], budget["agy_accounts"]["agy:gemini:b"].get("health", {})
+
+    settle("b-done", 100, "done", "b")
+    settle("a-failed", 90, "failed", None)
+    settle("a-crashed", 85, "crashed", "a")
+    settle("unknown-label-failed", 84, "failed", "c")
+    a_health, b_health = published()
+    assert a_health["formal_review_healthy"] is False and a_health["formal_review_consecutive_failures"] == 2
+    assert b_health == {"formal_review_healthy": True, "formal_review_consecutive_failures": 0}
+
+    settle("b-failed", 80, "failed", "b")
+    settle("b-crashed", 75, "crashed", "b")
+    settle("a-done", 70, "done", None)
+    a_health, b_health = published()
+    assert a_health["formal_review_healthy"] is True and a_health["formal_review_consecutive_failures"] == 0
+    assert b_health == {"formal_review_healthy": False, "formal_review_consecutive_failures": 2}

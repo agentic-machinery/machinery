@@ -204,6 +204,164 @@ def test_health_evidence_does_not_echo_unrelated_account_fields():
     assert "private-account" not in json.dumps(routes[0].health_provenance)
 
 
+def test_neon_account_b_route_reads_only_its_own_pool_health():
+    """Defect class: the AGY account b Neon route inheriting account a's agy/gemini health (#2356 AC-04)."""
+    def neon_routes(health):
+        return {row.route_name: row for row in resolve_role("code_review_medium", purpose="inspect", health=health)
+                .candidates if row.seat == "google_bounded"}
+
+    account_a_down = {"agents": {"agy": {"status": "unhealthy"}, "gemini": {"status": "unhealthy"}}}
+    routes = neon_routes({**account_a_down, "agy_accounts": {"agy:gemini:b": {"status": "cool"}}})
+    assert routes["native"].health == "unhealthy"
+    assert routes["native_b"].health == "healthy"
+    assert routes["native_b"].health_provenance["normalized_key"] == "agy:gemini:b"
+    assert neon_routes(account_a_down)["native_b"].health == "unknown"  # no b row: unknown, never a's reading
+
+
+@pytest.fixture
+def account_b_usable(monkeypatch):
+    """This host can dispatch on AGY account b (binding, login, no recent b rate limit), whatever the CI host has."""
+    from lu_machinery.review import reviewer_resolver
+
+    monkeypatch.setattr(reviewer_resolver, "_agy_account_usable", lambda candidate: True)
+
+
+@pytest.mark.usefixtures("account_b_usable")
+def test_neon_account_b_seat_reads_only_its_own_flat_health_label():
+    """Defect class: a legacy flat health map's account a ``agy`` label deciding the account b seat, or no flat label
+    able to mark account b down (as ``codex:b`` can for Codex account b)."""
+    seat = REVIEW_CANDIDATES["gemini-4-neon-high-b"]
+
+    def judged(snapshot):
+        return evaluate_candidate(seat, ResolverInputs(
+            author_model=CURRENT_SOL, review_profile="code", domain="code", risk="medium",
+            routing_snapshot=snapshot, claude_account=HOST_ACCOUNT,
+        ))
+
+    assert judged({"agy": "unhealthy", "gemini": "unhealthy"}).status == "eligible"
+    down = judged({"agy": "healthy", "agy:gemini:b": "unhealthy"})
+    assert (down.status, down.health) == ("excluded", "unhealthy"), down.reason
+
+
+_NEON_FRESH = {"freshness": "fresh", "age_s": 60.0}
+
+
+@pytest.mark.usefixtures("account_b_usable")
+@pytest.mark.parametrize("profile", ["code", "infra"])
+@pytest.mark.parametrize("risk", ["medium", "critical"])
+@pytest.mark.parametrize("author", [CURRENT_SOL, "claude-opus-5-5"])
+def test_neon_reviews_code_and_infra_only_on_agy_account_b(profile, risk, author):
+    """Defect classes (#2356 AC-04): the account a pause lifted before the Gemini reset; the account b seat losing its
+    ``--agy-account b`` pin; the account b seat judged on account a's Gemini pool instead of its own."""
+    from dataclasses import replace
+
+    from lu_machinery.review.role_resolution import invocation_agy_account
+
+    neon = {name: seat for name, seat in REVIEW_CANDIDATES.items() if seat.concrete_model == "gemini-4-neon"}
+    assert {name: invocation_agy_account(seat.invocation) for name, seat in neon.items()} == {
+        "gemini-4-neon-high": "a", "gemini-4-neon-high-b": "b",
+    }
+    snapshot = {
+        "diagnostics": {"stale": False},
+        "agents": {"gemini": {"status": "cool", "remaining_pct": 90.0, **_NEON_FRESH}},
+        "agy_accounts": {"agy:gemini:b": {"status": "cool", "remaining_pct": 80.0, "agy_account": "b", **_NEON_FRESH}},
+    }
+    inputs = ResolverInputs(author_model=author, review_profile=profile, domain=profile, risk=risk,
+                            routing_snapshot=snapshot, claude_account=HOST_ACCOUNT)
+    on_a = evaluate_candidate(neon["gemini-4-neon-high"], inputs)
+    assert on_a.status == "excluded" and on_a.reason.startswith("review profile exclusion"), on_a.reason
+    on_b = evaluate_candidate(neon["gemini-4-neon-high-b"], inputs)
+    assert on_b.status == "eligible", on_b.reason
+    assert on_b.invocation.count("--agy-account b") == 1
+    assert on_b.capacity is not None and on_b.capacity.remaining_pct == 80.0
+    b_drained = {**snapshot, "agy_accounts": {"agy:gemini:b": {**snapshot["agy_accounts"]["agy:gemini:b"],
+                                                               "remaining_pct": 0.0}}}
+    drained = evaluate_candidate(neon["gemini-4-neon-high-b"], replace(inputs, routing_snapshot=b_drained))
+    assert drained.status == "excluded", "account a's full pool must not fund account b's seat"
+    for snap in (snapshot, b_drained):
+        resolution = resolve_reviewer(replace(inputs, routing_snapshot=snap))
+        offered = [entry for entry in (resolution.selected, *resolution.trace, *resolution.quorum)
+                   if entry is not None and entry.concrete_model == "gemini-4-neon" and entry.status != "excluded"]
+        assert all(invocation_agy_account(entry.invocation) == "b" for entry in offered), offered
+
+
+@pytest.mark.usefixtures("account_b_usable")
+def test_neon_account_b_seat_reads_only_its_own_formal_review_streak():
+    """Defect class (#2356 AC-04, round 2 F3): account a's formal-review failure streak (``agents.gemini.health``)
+    excluding the healthy account b seat, or account a's clean streak hiding account b's own failure streak."""
+    seat = REVIEW_CANDIDATES["gemini-4-neon-high-b"]
+    tripped = {"formal_review_healthy": False, "formal_review_consecutive_failures": 2}
+    clean = {"formal_review_healthy": True, "formal_review_consecutive_failures": 0}
+
+    def judged(a_streak, b_streak):
+        snapshot = {
+            "diagnostics": {"stale": False},
+            "agents": {"gemini": {"status": "cool", "remaining_pct": 90.0, "health": a_streak, **_NEON_FRESH}},
+            "agy_accounts": {"agy:gemini:b": {"status": "cool", "remaining_pct": 80.0, "agy_account": "b",
+                                              "health": b_streak, **_NEON_FRESH}},
+        }
+        return evaluate_candidate(seat, ResolverInputs(
+            author_model=CURRENT_SOL, review_profile="code", domain="code", risk="medium",
+            routing_snapshot=snapshot, claude_account=HOST_ACCOUNT,
+        ))
+
+    assert judged(tripped, clean).status == "eligible"
+    b_down = judged(clean, tripped)
+    assert b_down.status == "excluded" and b_down.reason == "formal_review_failure_streak", b_down.reason
+
+
+@pytest.mark.parametrize(("recorded", "seats"), [
+    (None, ["gemini-4-neon-high"]),
+    ("a", ["gemini-4-neon-high"]),
+    ("b", ["gemini-4-neon-high", "gemini-4-neon-high-b"]),
+])
+def test_neon_review_qualifies_only_through_the_seats_of_its_recorded_agy_account(recorded, seats):
+    """Defect class (#2356 AC-04, round 1 F1): an account a Neon review qualifying through the account b seat's code
+    and infra eligibility at dispatch admission or verdict recording. The unpinned seat stays on every account, so
+    a dynamically bound account b Ukrainian review still qualifies."""
+    from lu_machinery.review.record_cf_verdict import RecordError, _review_candidates
+
+    task = {"agent": "agy"} if recorded is None else {"agent": "agy", "agy_account": recorded}
+    assert [seat.name for seat in _review_candidates(task, "gemini-4-neon")] == seats
+    with pytest.raises(RecordError, match="agy_account malformed"):
+        _review_candidates({"agent": "agy", "agy_account": "c"}, "gemini-4-neon")
+
+
+def test_pinned_neon_account_b_seat_needs_a_host_that_can_dispatch_on_b(monkeypatch):
+    """Defect class (#2356 AC-04, round 1 F2): live resolution returning the account b pin on a host whose b binding,
+    login or recent b rate limits make dispatch refuse it; a finished (structural) review is never re-judged."""
+    from dataclasses import replace
+
+    from lu_machinery.agent_runtime import agy_accounts
+
+    def unbound(label, environ):
+        if label == "b":
+            raise agy_accounts.AgyAccountRefused("agy_account_unbound")
+        return dict(environ)
+
+    monkeypatch.setattr(agy_accounts, "agy_account_env", unbound)
+    inputs = ResolverInputs(author_model=CURRENT_SOL, review_profile="code", domain="code", risk="medium",
+                            routing_snapshot={}, claude_account=HOST_ACCOUNT)
+    seat = REVIEW_CANDIDATES["gemini-4-neon-high-b"]
+    live = evaluate_candidate(seat, inputs)
+    assert live.status == "excluded" and live.reason.startswith("AGY_ACCOUNT_UNUSABLE"), live.reason
+    finished = evaluate_candidate(seat, replace(inputs, structural=True))
+    assert not (finished.reason or "").startswith("AGY_ACCOUNT_UNUSABLE"), finished.reason
+
+
+def test_neon_account_b_seat_counts_only_its_own_pool_in_flight():
+    """Defect class (#2356 AC-04, round 1 F4): account a's AGY tasks counted as in flight on the account b seat."""
+    from lu_machinery.review.reviewer_scheduler import metrics_for
+
+    seat = REVIEW_CANDIDATES["gemini-4-neon-high-b"]
+    row = {"status": "cool", "agy_account": "b", "in_flight": 0}
+    snapshot = {"agents": {"agy": {"status": "cool"}}, "in_flight": {"agy": 3}, "agy_accounts": {"agy:gemini:b": row}}
+    assert metrics_for(seat, snapshot).inflight == 0
+    unknown = {**snapshot, "agy_accounts": {"agy:gemini:b": {"status": "cool", "agy_account": "b"}}}
+    assert metrics_for(seat, unknown).inflight is None
+    assert metrics_for(REVIEW_CANDIDATES["gemini-4-neon-high"], snapshot).inflight == 3
+
+
 def test_family_capability_isolation_subject_and_explicit_pin_exclusions():
     result = resolve_role("anthropic_authority_reviewer", purpose="inspect", family="openai", context={
         "required_capabilities": ["unsupported"], "isolation_required": True,

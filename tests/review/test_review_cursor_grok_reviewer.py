@@ -71,7 +71,7 @@ def test_denominator_admission_and_independence(profile, risk, author, health):
 
 @pytest.mark.parametrize("risk", RISKS)
 def test_grok_fills_in_when_opus_and_neon_are_unavailable(risk):
-    snapshot = {"claude": "unhealthy", "agy": "unhealthy"}
+    snapshot = {"claude": "unhealthy", "agy": "unhealthy", "agy:gemini:b": "unhealthy"}
     result = resolve_reviewer(ResolverInputs(author_model=CURRENT_SOL, risk=risk, routing_snapshot=snapshot, claude_account=HOST_ACCOUNT))
     assert result.selected is not None and result.selected.name == GROK_SEAT
     all_down = resolve_reviewer(
@@ -123,7 +123,7 @@ def test_explicit_grok_pin_is_admitted_at_every_risk(profile, risk, name):
 
 def test_closeout_cli_fails_closed_without_a_grok_fallback(tmp_path, capsys):
     snapshot = tmp_path / "routing.json"
-    snapshot.write_text(json.dumps({"claude": "unhealthy", "agy": "unhealthy"}))
+    snapshot.write_text(json.dumps({"claude": "unhealthy", "agy": "unhealthy", "agy:gemini:b": "unhealthy"}))
     state = tmp_path / "state.json"
     def resolve(risk):
         code = closeout_cli.main(["--state-file", str(state), "resolve-reviewer", "--author-model", CURRENT_SOL, "--review-profile", "code", "--owned-path", "site/src/app.ts", "--risk", risk, "--routing-snapshot-file", str(snapshot)])
@@ -133,7 +133,7 @@ def test_closeout_cli_fails_closed_without_a_grok_fallback(tmp_path, capsys):
         code, payload = resolve(risk)
         assert code == 0
         assert payload["selected"]["name"] == GROK_SEAT
-    snapshot.write_text(json.dumps({"claude": "unhealthy", "agy": "unhealthy", "grok": "unhealthy"}))
+    snapshot.write_text(json.dumps({"claude": "unhealthy", "agy": "unhealthy", "agy:gemini:b": "unhealthy", "grok": "unhealthy"}))
     code_down, payload_down = resolve("critical")
     assert code_down == 1
     assert payload_down["selected"] is None
@@ -148,7 +148,10 @@ def test_catalog_lists_native_grok_in_the_first_rung(risk):
     """Defect class (#2133): the xAI seat still reviews through Cursor, or leaves the first rung."""
     catalog = load_model_catalog()
     first_rung = catalog["review_ladders"][risk][0]
-    peers = ["openai_frontier_b", "openai_frontier", "claude-opus-5-5", "claude-opus-5-5-agy", "gemini-4-neon-high"]
+    peers = [
+        "openai_frontier_b", "openai_frontier", "claude-opus-5-5", "claude-opus-5-5-agy", "gemini-4-neon-high",
+        "gemini-4-neon-high-b",
+    ]
     assert first_rung == [*peers, GROK_SEAT]
     for name in GROK_SEATS:
         candidate = catalog["review_candidates"][name]

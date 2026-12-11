@@ -1390,6 +1390,7 @@ review_candidates:
   claude-sonnet-5-5: {role: legacy_reviewers, seat: anthropic_practical, route_name: native, field: candidate}
   claude-sonnet-5-5-agy: {role: legacy_reviewers, seat: anthropic_practical, route_name: agy, field: candidate}
   gemini-4-neon-high: {role: legacy_reviewers, seat: google_bounded, route_name: native, field: candidate}
+  gemini-4-neon-high-b: {role: legacy_reviewers, seat: google_bounded, route_name: native_b, field: candidate}
 
 # Fleet-comms stream orchestrator seats (#5512 / #4707 / #5703). These lanes may own a
 # cold-start loop (prioritize → delegate → CF → merge-in-lane).
@@ -1483,6 +1484,7 @@ review_ladders:
       - {role: anthropic_authority_reviewer, seat: anthropic_authority, route_name: native, field: legacy_label}
       - {role: anthropic_authority_reviewer, seat: anthropic_authority, route_name: agy, field: legacy_label}
       - {role: legacy_reviewers, seat: google_bounded, route_name: native, field: legacy_label}
+      - {role: legacy_reviewers, seat: google_bounded, route_name: native_b, field: legacy_label}
       - {role: legacy_reviewers, seat: xai_reviewer, route_name: native, field: legacy_label}
   # High lists only review_scheduler.risk_reviewer_models.high (#9538): when
   # no seat is eligible the resolver returns no reviewer with a stated reason.
@@ -1492,6 +1494,7 @@ review_ladders:
       - {role: anthropic_authority_reviewer, seat: anthropic_authority, route_name: native, field: legacy_label}
       - {role: anthropic_authority_reviewer, seat: anthropic_authority, route_name: agy, field: legacy_label}
       - {role: legacy_reviewers, seat: google_bounded, route_name: native, field: legacy_label}
+      - {role: legacy_reviewers, seat: google_bounded, route_name: native_b, field: legacy_label}
       - {role: legacy_reviewers, seat: xai_reviewer, route_name: native, field: legacy_label}
   medium: &practical_first_code_review
     - - {role: openai_frontier_coder, seat: openai_frontier, route_name: native_b, field: legacy_label}
@@ -1499,6 +1502,7 @@ review_ladders:
       - {role: anthropic_authority_reviewer, seat: anthropic_authority, route_name: native, field: legacy_label}
       - {role: anthropic_authority_reviewer, seat: anthropic_authority, route_name: agy, field: legacy_label}
       - {role: legacy_reviewers, seat: google_bounded, route_name: native, field: legacy_label}
+      - {role: legacy_reviewers, seat: google_bounded, route_name: native_b, field: legacy_label}
       - {role: legacy_reviewers, seat: xai_reviewer, route_name: native, field: legacy_label}
     - - {role: legacy_reviewers, seat: anthropic_practical, route_name: native, field: legacy_label}
       - {role: legacy_reviewers, seat: anthropic_practical, route_name: agy, field: legacy_label}
@@ -1693,6 +1697,18 @@ seats:
         transport: agy
         effort: high
         invocation: .venv/bin/python -m lu_machinery.dispatch dispatch --agent agy --model {wire_id} --effort high
+      native_b:
+        legacy_name: gemini-4-neon-high-b
+        # #2356 AC-04 (claude-cto 2026-12-10): the pause above protects AGY account a's Gemini pool only. Account b
+        # has its own pool, so this route reviews code and infra pinned to it: the invocation names
+        # --agy-account b and the resolver reads that account's own agy:gemini:b row for capacity and health,
+        # never account a's meter or its flat agy/gemini health aliases (so no health_keys here).
+        review_profiles: [code, infra]
+        capabilities: [code_review]
+        route: agy
+        transport: agy
+        effort: high
+        invocation: .venv/bin/python -m lu_machinery.dispatch dispatch --agent agy --agy-account b --model {wire_id} --effort high
 roles:
   routine_mechanical:
     routes: [mechanical_worker/native, anthropic_practical/native]
@@ -1735,6 +1751,7 @@ roles:
     - anthropic_authority/native
     - anthropic_authority/agy
     - google_bounded/native
+    - google_bounded/native_b
     - xai_reviewer/native
     - anthropic_practical/native
     - anthropic_practical/agy
@@ -1747,6 +1764,7 @@ roles:
     - anthropic_authority/native
     - anthropic_authority/agy
     - google_bounded/native
+    - google_bounded/native_b
     - xai_reviewer/native
     - anthropic_practical/native
     - anthropic_practical/agy
@@ -1759,6 +1777,7 @@ roles:
     - anthropic_authority/native
     - anthropic_authority/agy
     - google_bounded/native
+    - google_bounded/native_b
     - xai_reviewer/native
     cardinality: many
     risk: high
@@ -1769,6 +1788,7 @@ roles:
     - anthropic_authority/native
     - anthropic_authority/agy
     - google_bounded/native
+    - google_bounded/native_b
     - xai_reviewer/native
     cardinality: many
     risk: critical

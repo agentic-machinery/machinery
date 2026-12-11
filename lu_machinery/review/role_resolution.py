@@ -266,6 +266,9 @@ def validate_role_catalog(catalog: dict[str, Any]) -> None:
             account = None
             if route["route"] == "codex":
                 account = invocation_codex_account(expanded["invocation"])
+            elif route["route"] == "agy":
+                # Each AGY account is its own route identity (#2356: a Neon route pinned to account b).
+                account = invocation_agy_account(expanded["invocation"])
             identity = (model_id, route["route"], transport, account)
             if identity in identities:
                 raise ModelCatalogError("seats contain duplicate expanded routes")
@@ -441,6 +444,11 @@ def _resolve_role(
                 record = accounts.get(key)
                 if isinstance(record, dict):
                     normalized.update(normalize_routing_snapshot({"agents": {key: record}}))
+        agy_accounts = health.get("agy_accounts")
+        if isinstance(agy_accounts, dict):
+            for key, record in agy_accounts.items():
+                if isinstance(key, str) and isinstance(record, dict):
+                    normalized.update(normalize_routing_snapshot({"agents": {key: record}}))
     spec = catalog["roles"].get(role, {})
     while "role" in spec:
         spec = catalog["roles"][spec["role"]]
@@ -495,6 +503,13 @@ def _resolve_role(
                 keys = [route.get("legacy_name"), "codex:b"]
             elif account == "sub" and "codex:a" in normalized:
                 keys = [route.get("legacy_name"), "codex:a", *keys]
+        elif route["route"] == "agy" and health is not None:
+            from lu_machinery.agent_runtime.agy_accounts import DEFAULT_AGY_ACCOUNT, agy_pool
+
+            account = invocation_agy_account(route["invocation"], resolve_default=True)
+            if account != DEFAULT_AGY_ACCOUNT:
+                # A bound AGY account reads only its own pool row, never account a's agy/gemini aliases.
+                keys = [route.get("legacy_name"), agy_pool(account, model_id)]
         health_key = next((key for key in keys if key in normalized), None)
         observed = normalized.get(health_key)
         wire_id = model["routing_wire_ids"][route["transport"]]

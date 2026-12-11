@@ -789,6 +789,7 @@ def test_red_team_admission_known_author_with_unknown_history(monkeypatch, expli
             "grok": "unhealthy",
             "cursor": "unhealthy",
             "agy": "unhealthy",
+            "agy:gemini:b": "unhealthy",
             "muse": "unhealthy",
         },
     )

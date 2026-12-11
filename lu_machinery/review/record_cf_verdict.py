@@ -2031,10 +2031,31 @@ def _review_candidates(task: Mapping[str, Any], model: str) -> list[Any]:
     # Seat aliases (``grok-build``) name the canonical route the catalog lists.
     agent = normalize_seat(str(task.get("agent") or "")) or ""
     canonical = resolve_catalog_model_id(model)
-    return [
+    candidates = [
         candidate
         for candidate in REVIEW_CANDIDATES.values()
         if candidate.route == agent and resolve_catalog_model_id(candidate.concrete_model) == canonical
+    ]
+    if agent != "agy":
+        return candidates
+    # #2356 AC-04: a seat pinned to an AGY account qualifies only a review that ran on that account, so an
+    # account a review never borrows account b's eligibility. An unpinned seat keeps every account the resolver's
+    # dynamic binding may choose. A record without an account label ran on the default account.
+    from lu_machinery.agent_runtime.agy_accounts import (
+        DEFAULT_AGY_ACCOUNT,
+        AgyAccountRefused,
+        resolve_agy_account_label,
+    )
+    from lu_machinery.review.role_resolution import invocation_agy_account
+
+    raw = task.get("agy_account")
+    try:
+        account = resolve_agy_account_label(raw) if raw is not None else DEFAULT_AGY_ACCOUNT
+    except AgyAccountRefused:
+        raise RecordError("review task agy_account malformed") from None
+    return [
+        candidate for candidate in candidates
+        if "--agy-account" not in candidate.invocation or invocation_agy_account(candidate.invocation) == account
     ]
 
 

@@ -177,7 +177,11 @@ def _lane_record(
     agents = snapshot.get("agents")
     if agy_pool_key := agy_account_key(candidate):
         # AGY account b reads only its own row, never account a's meter or flat health alias.
-        accounts = snapshot.get("agy_accounts") if isinstance(agents, Mapping) else None
+        if not isinstance(agents, Mapping):
+            # A legacy flat map labels account b only under its own pool key, as codex:b below.
+            status = snapshot.get(agy_pool_key)
+            return {"status": status.strip().lower()} if isinstance(status, str) else {}
+        accounts = snapshot.get("agy_accounts")
         record = accounts.get(agy_pool_key) if isinstance(accounts, Mapping) else None
         return record if isinstance(record, Mapping) else {}
     if not isinstance(agents, Mapping):
@@ -240,6 +244,9 @@ def metrics_for(candidate: Any, snapshot: Mapping[str, object] | None) -> Routin
     # A snapshot ``in_flight`` map is an observation: an absent route there ran nothing.
     flight_key = "codex:b" if codex_account_key(candidate) == "codex:b" else candidate.route
     inflight_value = in_flight.get(flight_key, 0) if isinstance(in_flight, Mapping) else None
+    if agy_account_key(candidate):
+        # AGY account b counts only its own pool's tasks, published on its row; absent stays unknown.
+        inflight_value = record.get("in_flight")
 
     completed = scheduler.get("completed_input_bytes", record.get("completed_input_bytes"))
     reserved = scheduler.get("active_reserved_input_bytes", record.get("active_reserved_input_bytes"))

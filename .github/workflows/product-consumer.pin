@@ -12,10 +12,11 @@
 # advance past a required machinery adoption. The pin change's CI proves
 # collection and execution with the candidate wheel.
 #
-# Pinned 2026-12-09: product main 7fbedfc8 (product PR #13852 makes the reviewer-resolver
-# consumer test follow the Grok formal-review switch). Product merge-group CI Gate passed in
-# run 48428796319.
-commit bd73d81103f243e237dc448bab168516afba9dbf
+# Pinned 2026-12-11: product main 572630d0 (product PRs #13878 and #13879 make the
+# reviewer-resolver consumer tests accept the per-account Neon review seats of machinery
+# #2356 AC-04, with a fixed account b dispatch readiness). Product merge-group CI passed in
+# run 48699305953.
+commit 572630d090c0ee1cdd15a1a657799f29074a4f37
 # Key consumer tests: product tests that run the installed lu-machinery at
 # runtime across the seams collection only imports.
 test tests/api/test_installed_monitor_drill_routes.py
