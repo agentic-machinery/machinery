@@ -5570,14 +5570,18 @@ def test_cold_request_returns_pending_within_request_timeout_instead_of_504(tmp_
         assert release.wait(10)
         return {"schema_version": stats.SCHEMA_VERSION, "windows": {"7d": {"records": calls}}, "metrics": {}}
 
-    # Verify wait stays strictly below request_timeout_s() across both default and supported 0.1 s minimum.
-    monkeypatch.setenv("API_REQUEST_TIMEOUT_S", "10.0")
-    assert stats._cold_wait_seconds() < resilience.request_timeout_s()
+    # Verify wait stays strictly below request_timeout_s() across default, low, and supported 0.1 s minimum.
     monkeypatch.setenv("API_REQUEST_TIMEOUT_S", "0.1")
     assert stats._cold_wait_seconds() == pytest.approx(0.05)
     assert stats._cold_wait_seconds() < resilience.request_timeout_s()
+    monkeypatch.setenv("API_REQUEST_TIMEOUT_S", "0.4")
+    assert stats._cold_wait_seconds() == pytest.approx(0.2)
+    assert stats._cold_wait_seconds() < resilience.request_timeout_s()
+    monkeypatch.setenv("API_REQUEST_TIMEOUT_S", "10.0")
+    assert stats._cold_wait_seconds() == pytest.approx(stats.COLD_WAIT_SECONDS)
+    assert stats._cold_wait_seconds() < resilience.request_timeout_s()
 
-    # Drive the real middleware deterministically without racing the real 100 ms wall clock.
+    # Drive the real middleware with a generous 10 s deadline so executor/ASGI scheduling never races a 100 ms timer.
     observed_timeouts: list[float] = []
 
     async def deterministic_timeout_wait(fs, *, timeout=None):
@@ -5597,7 +5601,7 @@ def test_cold_request_returns_pending_within_request_timeout_instead_of_504(tmp_
             assert pending.status_code == 200
             assert pending.json() == {"status": "pending", "schema_version": stats.SCHEMA_VERSION}
             assert pending.headers["Retry-After"] == "1"
-            assert observed_timeouts == [pytest.approx(0.05)]
+            assert observed_timeouts == [pytest.approx(stats.COLD_WAIT_SECONDS)]
             assert started.wait(5)
             release.set()
             # Wait for the single flight to settle into the cache without polling sleeps.
@@ -5615,7 +5619,7 @@ def test_cold_request_returns_pending_within_request_timeout_instead_of_504(tmp_
         key = stats._cache_key(ctx)
         with stats._refreshing_lock:
             stats._refresh_counts.pop(key, None)
-            stats._cold_flights.pop(key, None)
+            stats._active_computes.pop(key, None)
             stats._cold_failures.pop(key, None)
 
 
@@ -5646,21 +5650,22 @@ def test_cold_failure_after_pending_returns_503_on_next_poll(tmp_path, monkeypat
             "metrics": {},
         }
 
-    orig_settle = stats._settle_cold_flight
+    orig_pre_compute = stats._record_pre_compute_failure
 
-    def observing_settle(key, flight, *, exc):
+    def observing_done(key, exc, *, scope, started_at):
         try:
-            orig_settle(key, flight, exc=exc)
+            orig_pre_compute(key, exc, scope=scope, started_at=started_at)
         finally:
-            if exc is not None:
-                settled.set()
+            settled.set()
 
     async def immediate_pending_wait(fs, *, timeout=None):
         del timeout
         return set(), set(fs)
 
+    monkeypatch.setenv("API_REQUEST_TIMEOUT_S", "20.0")
+    monkeypatch.setattr(stats, "COLD_WAIT_SECONDS", 10.0)
     monkeypatch.setattr(stats, "collect", controlled_collect)
-    monkeypatch.setattr(stats, "_settle_cold_flight", observing_settle)
+    monkeypatch.setattr(stats, "_record_pre_compute_failure", observing_done)
     ctx = fixture_context(tmp_path)
     full_key = stats._cache_key(ctx)
     public_key = stats._public_cache_key(ctx)
@@ -5714,14 +5719,17 @@ def test_cold_failure_after_pending_returns_503_on_next_poll(tmp_path, monkeypat
         cache_invalidate(str(tmp_path.resolve()))
         with stats._refreshing_lock:
             stats._refresh_counts.pop(full_key, None)
-            stats._cold_flights.pop(full_key, None)
+            stats._active_computes.pop(full_key, None)
             stats._cold_failures.pop(full_key, None)
 
 
 def test_overlapping_requests_during_cold_failure_count_failure_once(tmp_path, monkeypatch):
     """Defect class: overlapping GET /api/fleet/model-stats requests arriving while a failing cold
     collection settles recording duplicate failure counts (such as os_error plus bogus thread_start_failed)."""
+    from lu_machinery.api import state_helpers
+
     entered = threading.Event()
+    t2_joined = threading.Event()
     release = threading.Event()
     log_entered = threading.Event()
     log_release = threading.Event()
@@ -5734,15 +5742,27 @@ def test_overlapping_requests_during_cold_failure_count_failure_once(tmp_path, m
         assert release.wait(10)
         raise OSError("disk read failed")
 
+    orig_claim = state_helpers._claim_flight
+
+    def observing_claim(key, ttl, *, force):
+        fut, leader, cached = orig_claim(key, ttl, force=force)
+        if not leader and cached is None:
+            t2_joined.set()
+        return fut, leader, cached
+
     orig_log_refresh = stats._log_refresh
 
     def pausing_log_refresh(**kwargs):
+        # Runs inside the collect worker thread (off the event loop), so t3 can complete while paused.
         if kwargs.get("outcome") == "failed":
             log_entered.set()
             assert log_release.wait(10)
         orig_log_refresh(**kwargs)
 
+    monkeypatch.setenv("API_REQUEST_TIMEOUT_S", "20.0")
+    monkeypatch.setattr(stats, "COLD_WAIT_SECONDS", 10.0)
     monkeypatch.setattr(stats, "collect", failing_collect)
+    monkeypatch.setattr(state_helpers, "_claim_flight", observing_claim)
     monkeypatch.setattr(stats, "_log_refresh", pausing_log_refresh)
     ctx = fixture_context(tmp_path)
     full_key = stats._cache_key(ctx)
@@ -5764,17 +5784,21 @@ def test_overlapping_requests_during_cold_failure_count_failure_once(tmp_path, m
             t1 = threading.Thread(target=hit, args=("/api/fleet/model-stats?view=page",), daemon=True)
             t1.start()
             assert entered.wait(5)
-            # Start an overlapping view=samples request while the first cold flight is still running.
+            # Wait until t2 explicitly joins t1's shared cache flight before releasing failing_collect.
             t2 = threading.Thread(target=hit, args=("/api/fleet/model-stats?view=samples",), daemon=True)
             t2.start()
+            assert t2_joined.wait(5)
             release.set()
             assert log_entered.wait(5)
-            # Send a third request while the warning log is held, then release the log.
+            # t3 completes while the off-loop warning log is paused, proving non-blocking 503 with no recount.
             t3 = threading.Thread(target=hit, args=("/api/fleet/model-stats?view=page",), daemon=True)
             t3.start()
+            t3.join(timeout=10)
+            assert not t3.is_alive()
             log_release.set()
-            for th in (t1, t2, t3):
+            for th in (t1, t2):
                 th.join(timeout=10)
+                assert not th.is_alive()
 
             assert not errors, errors
             assert responses == [503, 503, 503]
@@ -5790,7 +5814,166 @@ def test_overlapping_requests_during_cold_failure_count_failure_once(tmp_path, m
         cache_invalidate(str(tmp_path.resolve()))
         with stats._refreshing_lock:
             stats._refresh_counts.pop(full_key, None)
-            stats._cold_flights.pop(full_key, None)
+            stats._active_computes.pop(full_key, None)
+            stats._cold_failures.pop(full_key, None)
+
+
+def test_cold_and_background_warmup_overlap_counts_each_flight_once(tmp_path, monkeypatch, caplog):
+    """Defect class: cold GET /api/fleet/model-stats overlapping background warmup (cached_snapshot /
+    refresh_steering_caches_periodically) double-counting one shared failure or suppressing a distinct
+    consecutive flight failure in the AC-02 refresh denominator."""
+    from lu_machinery.api import state_helpers
+
+    ctx = fixture_context(tmp_path)
+    full_key = stats._cache_key(ctx)
+    public_key = stats._public_cache_key(ctx)
+    app = FastAPI()
+    app.include_router(stats.router, prefix="/api/fleet/model-stats")
+    app.dependency_overrides[get_ctx] = lambda: ctx
+    monkeypatch.setenv("API_REQUEST_TIMEOUT_S", "20.0")
+    monkeypatch.setattr(stats, "COLD_WAIT_SECONDS", 10.0)
+
+    def join_refresh_threads() -> None:
+        for thread in threading.enumerate():
+            if thread.name == "model-stats-refresh" and thread.is_alive():
+                thread.join(timeout=10)
+
+    entered1 = threading.Event()
+    release1 = threading.Event()
+    warmup_joined = threading.Event()
+    entered2 = threading.Event()
+    release2 = threading.Event()
+    cold_joined = threading.Event()
+
+    try:
+        with caplog.at_level(logging.INFO, logger=stats._log.name), TestClient(app) as client:
+            # 1. Cold GET starts flight F1; background warmup overlaps F1 (both via _active_computes fast path
+            #    and via joining the shared state_helpers future). F1 fails once -> failed/os_error == 1.
+            calls = 0
+
+            def failing_collect(*_args, **_kwargs):
+                nonlocal calls
+                calls += 1
+                entered1.set()
+                assert release1.wait(10)
+                raise OSError("shared flight io error")
+
+            orig_claim = state_helpers._claim_flight
+
+            def observing_claim(key, ttl, *, force):
+                fut, leader, cached = orig_claim(key, ttl, force=force)
+                if key == full_key and not leader and cached is None:
+                    warmup_joined.set()
+                return fut, leader, cached
+
+            monkeypatch.setattr(stats, "collect", failing_collect)
+            monkeypatch.setattr(state_helpers, "_claim_flight", observing_claim)
+
+            cold_codes: list[int] = []
+            cold_errors: list[BaseException] = []
+
+            def hit_cold() -> None:
+                try:
+                    cold_codes.append(client.get("/api/fleet/model-stats?view=page").status_code)
+                except BaseException as exc:
+                    cold_errors.append(exc)
+
+            t_cold = threading.Thread(target=hit_cold, daemon=True)
+            t_cold.start()
+            assert entered1.wait(5)
+
+            # Fast path: cached_snapshot sees F1 active and skips without spawning a competing collect.
+            assert stats.cached_snapshot(ctx) is None
+            assert stats._refresh_counts_snapshot(full_key)[("skipped", "already_in_flight")] == 1
+
+            # Race path: force a warmup thread to reach cache_get_or_compute and join F1's shared future.
+            with stats._refreshing_lock:
+                saved_active = stats._active_computes.pop(full_key, None)
+            try:
+                assert stats.cached_snapshot(ctx) is None
+                assert warmup_joined.wait(5)
+            finally:
+                if saved_active is not None:
+                    with stats._refreshing_lock:
+                        stats._active_computes.setdefault(full_key, saved_active)
+
+            release1.set()
+            t_cold.join(timeout=10)
+            join_refresh_threads()
+            assert not cold_errors and cold_codes == [503]
+            assert calls == 1
+            counts = stats._refresh_counts_snapshot(full_key)
+            assert counts[("failed", "os_error")] == 1
+            assert counts[("failed", "thread_start_failed")] == 0
+            assert counts[("skipped", "already_in_flight")] == 2
+
+            # 2. Warmup starts flight F2; cold GET joins F2's shared future; F2 fails -> failed/os_error == 2.
+            def failing_collect_2(*_args, **_kwargs):
+                nonlocal calls
+                calls += 1
+                entered2.set()
+                assert release2.wait(10)
+                raise OSError("warmup led io error")
+
+            def observing_claim_2(key, ttl, *, force):
+                fut, leader, cached = orig_claim(key, ttl, force=force)
+                if key == full_key and not leader and cached is None:
+                    cold_joined.set()
+                return fut, leader, cached
+
+            monkeypatch.setattr(stats, "collect", failing_collect_2)
+            monkeypatch.setattr(state_helpers, "_claim_flight", observing_claim_2)
+            assert stats.cached_snapshot(ctx) is None
+            assert entered2.wait(5)
+
+            cold_codes.clear()
+            t_cold2 = threading.Thread(target=hit_cold, daemon=True)
+            t_cold2.start()
+            assert cold_joined.wait(5)
+            release2.set()
+            t_cold2.join(timeout=10)
+            join_refresh_threads()
+            assert not cold_errors and cold_codes == [503]
+            assert calls == 2
+            counts = stats._refresh_counts_snapshot(full_key)
+            assert counts[("failed", "os_error")] == 2
+            assert counts[("failed", "thread_start_failed")] == 0
+
+            # 3. Consecutive distinct failures (F3 via cold GET, then F4 via warmup) are BOTH counted.
+            monkeypatch.setattr(state_helpers, "_claim_flight", orig_claim)
+            with stats._refreshing_lock:
+                stats._cold_failures.pop(full_key, None)
+
+            def immediate_fail(*_args, **_kwargs):
+                nonlocal calls
+                calls += 1
+                raise OSError(f"distinct failure {calls}")
+
+            monkeypatch.setattr(stats, "collect", immediate_fail)
+            r3 = client.get("/api/fleet/model-stats?view=page")
+            assert r3.status_code == 503
+            assert stats.cached_snapshot(ctx) is None
+            join_refresh_threads()
+            assert calls == 4
+            counts = stats._refresh_counts_snapshot(full_key)
+            assert counts[("failed", "os_error")] == 4
+            assert counts[("failed", "thread_start_failed")] == 0
+            warn_lines = [
+                r for r in caplog.records
+                if r.levelno == logging.WARNING and "model-stats refresh failed: scope=full reason=os_error" in r.message
+            ]
+            assert len(warn_lines) == 4
+            assert sum(stats._refresh_counts_snapshot(public_key).values()) == 0
+    finally:
+        release1.set()
+        release2.set()
+        join_refresh_threads()
+        cache_invalidate(str(tmp_path.resolve()))
+        with stats._refreshing_lock:
+            stats._refreshing.discard(full_key)
+            stats._refresh_started.pop(full_key, None)
+            stats._active_computes.pop(full_key, None)
+            stats._refresh_counts.pop(full_key, None)
             stats._cold_failures.pop(full_key, None)
 
 
@@ -5830,7 +6013,7 @@ def test_cold_worker_submission_failure_logged_and_counted_as_thread_start_faile
         cache_invalidate(str(tmp_path.resolve()))
         with stats._refreshing_lock:
             stats._refresh_counts.pop(full_key, None)
-            stats._cold_flights.pop(full_key, None)
+            stats._active_computes.pop(full_key, None)
             stats._cold_failures.pop(full_key, None)
 
 

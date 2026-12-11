@@ -45,7 +45,7 @@ import re
 import subprocess
 import threading
 import time
-from collections import Counter, defaultdict
+from collections import Counter, defaultdict, deque
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime, timedelta
@@ -2943,14 +2943,6 @@ def _cold_wait_seconds() -> float:
     return min(COLD_WAIT_SECONDS, request_timeout_s() / 2.0)
 
 
-@dataclass
-class _ColdFlight:
-    started_at: float
-    task: asyncio.Task[dict[str, Any]]
-    compute_entered: bool = False
-    recorded: bool = False
-
-
 _REFRESH_OUTCOMES: tuple[tuple[str, str], ...] = (
     ("succeeded", "ok"),
     ("skipped", "already_in_flight"),
@@ -2965,9 +2957,11 @@ _REFRESH_OUTCOMES: tuple[tuple[str, str], ...] = (
 _log = logging.getLogger(__name__)
 _refreshing: set[str] = set()
 _refresh_started: dict[str, float] = {}
+_active_computes: dict[str, float] = {}
 _refresh_counts: dict[str, Counter[tuple[str, str]]] = defaultdict(Counter)
-_cold_flights: dict[str, _ColdFlight] = {}
 _cold_failures: dict[str, tuple[float, str]] = {}
+_recorded_failures: deque[BaseException] = deque(maxlen=256)
+_cold_tasks: set[asyncio.Task[dict[str, Any]]] = set()
 _refreshing_lock = threading.Lock()
 
 
@@ -2986,7 +2980,7 @@ def _log_refresh(
     reason: str,
     duration_s: float | None = None,
     in_flight_s: float | None = None,
-    exc_info: bool = False,
+    exc_info: bool | BaseException = False,
 ) -> None:
     if outcome == "failed":
         if duration_s is not None:
@@ -3039,7 +3033,7 @@ def _record_refresh(
     reason: str,
     duration_s: float | None = None,
     in_flight_s: float | None = None,
-    exc_info: bool = False,
+    exc_info: bool | BaseException = False,
 ) -> None:
     if key is not None:
         with _refreshing_lock:
@@ -3058,80 +3052,94 @@ def _refresh_counts_snapshot(key: str | None) -> Counter[tuple[str, str]]:
         return Counter(counts) if counts is not None else Counter()
 
 
-def _settle_cold_flight(key: str, flight: _ColdFlight, *, exc: BaseException | None) -> None:
-    """Record a settled cold full-scope flight once, after its shared future has finished."""
-    duration_s = max(0.0, time.monotonic() - flight.started_at)
-    log_payload: tuple[str, str, bool] | None = None
+def _record_flight_success(key: str, *, scope: str, duration_s: float) -> None:
+    """Record a completed flight once from the single-flight leader that ran compute()."""
     with _refreshing_lock:
-        if _cold_flights.get(key) is flight:
-            _cold_flights.pop(key, None)
-        if not flight.recorded:
-            flight.recorded = True
-            if exc is None:
-                _cold_failures.pop(key, None)
-                if flight.compute_entered:
-                    _refresh_counts[key][("succeeded", "ok")] += 1
-                    log_payload = ("succeeded", "ok", False)
-            else:
-                reason = _failure_reason(exc) if flight.compute_entered else "thread_start_failed"
-                _refresh_counts[key][("failed", reason)] += 1
-                _cold_failures[key] = (time.monotonic(), type(exc).__name__)
-                log_payload = ("failed", reason, True)
-    if log_payload is not None:
-        outcome, reason, exc_info = log_payload
-        _log_refresh(scope="full", outcome=outcome, reason=reason, duration_s=duration_s, exc_info=exc_info)
+        _cold_failures.pop(key, None)
+        _refresh_counts[key][("succeeded", "ok")] += 1
+    _log_refresh(scope=scope, outcome="succeeded", reason="ok", duration_s=duration_s)
 
 
-def _acquire_cold_flight(
-    key: str, compute: Callable[[], dict[str, Any]],
-) -> tuple[_ColdFlight | None, str | None]:
-    """Join an active cold flight, return an active recent cold failure, or start one shared cold flight."""
-    loop = asyncio.get_running_loop()
+def _record_flight_failure(
+    key: str, exc: BaseException, *, scope: str, reason: str, duration_s: float,
+) -> None:
+    """Record a failed compute once from the leader and mark the exact exception instance accounted."""
+    is_cold = scope == "full" and cache_get_stored(key) is None
     with _refreshing_lock:
-        existing = _cold_flights.get(key)
-    if existing is not None and existing.task.get_loop() is loop and existing.task.done():
-        if not existing.task.cancelled():
-            _settle_cold_flight(key, existing, exc=existing.task.exception())
-        else:
-            with _refreshing_lock:
-                if _cold_flights.get(key) is existing:
-                    _cold_flights.pop(key, None)
+        if not any(item is exc for item in _recorded_failures):
+            _recorded_failures.append(exc)
+        _refresh_counts[key][("failed", reason)] += 1
+        if is_cold:
+            _cold_failures[key] = (time.monotonic(), type(exc).__name__)
+    _log_refresh(scope=scope, outcome="failed", reason=reason, duration_s=duration_s, exc_info=exc)
+
+
+def _record_pre_compute_failure(
+    key: str, exc: BaseException, *, scope: str, started_at: float,
+) -> None:
+    """Record a cold-flight failure that occurred before compute entered (e.g. executor thread exhaustion)."""
+    duration_s = max(0.0, time.monotonic() - started_at)
+    is_cold = scope == "full" and cache_get_stored(key) is None
+    with _refreshing_lock:
+        if any(item is exc for item in _recorded_failures):
+            return
+        _recorded_failures.append(exc)
+        _refresh_counts[key][("failed", "thread_start_failed")] += 1
+        if is_cold:
+            _cold_failures[key] = (time.monotonic(), type(exc).__name__)
+    _log_refresh(scope=scope, outcome="failed", reason="thread_start_failed", duration_s=duration_s, exc_info=exc)
+
+
+def _active_cold_failure(key: str) -> str | None:
+    """Return an active recent cold-flight error name without consuming it for sibling views."""
     now = time.monotonic()
     with _refreshing_lock:
-        existing = _cold_flights.get(key)
-        if existing is not None and not existing.task.done() and existing.task.get_loop() is loop:
-            return existing, None
+        if key in _active_computes:
+            return None
         failed = _cold_failures.get(key)
-        if failed is not None:
-            if (now - failed[0]) < COLD_FAILURE_TTL_SECONDS:
-                return None, failed[1]
-            _cold_failures.pop(key, None)
+        if failed is None:
+            return None
+        if (now - failed[0]) < COLD_FAILURE_TTL_SECONDS:
+            return failed[1]
+        _cold_failures.pop(key, None)
+        return None
 
-        holder: list[_ColdFlight] = []
 
-        def tracked_compute() -> dict[str, Any]:
+def _tracked_compute(
+    key: str,
+    compute: Callable[[], dict[str, Any]],
+    *,
+    scope: str,
+    on_enter: Callable[[], None] | None = None,
+) -> Callable[[], dict[str, Any]]:
+    """Wrap compute so the single-flight leader records its own outcome once for all waiters."""
+
+    def run() -> dict[str, Any]:
+        if on_enter is not None:
+            on_enter()
+        started = time.monotonic()
+        with _refreshing_lock:
+            _active_computes[key] = started
+        try:
+            value = compute()
+        except Exception as exc:
             with _refreshing_lock:
-                if holder:
-                    holder[0].compute_entered = True
-            return compute()
-
-        task: asyncio.Task[dict[str, Any]] = asyncio.create_task(
-            cache_get_or_compute_async(key, REFRESH_SECONDS, tracked_compute),
-        )
-        cold_flight = _ColdFlight(started_at=now, task=task)
-        holder.append(cold_flight)
-        _cold_flights[key] = cold_flight
-
-    def _on_done(done_task: asyncio.Task[dict[str, Any]]) -> None:
-        if done_task.cancelled():
+                if _active_computes.get(key) == started:
+                    _active_computes.pop(key, None)
+            _record_flight_failure(
+                key, exc, scope=scope, reason=_failure_reason(exc),
+                duration_s=max(0.0, time.monotonic() - started),
+            )
+            raise
+        else:
+            _record_flight_success(key, scope=scope, duration_s=max(0.0, time.monotonic() - started))
+            return value
+        finally:
             with _refreshing_lock:
-                if _cold_flights.get(key) is cold_flight:
-                    _cold_flights.pop(key, None)
-            return
-        _settle_cold_flight(key, cold_flight, exc=done_task.exception())
+                if _active_computes.get(key) == started:
+                    _active_computes.pop(key, None)
 
-    task.add_done_callback(_on_done)
-    return cold_flight, None
+    return run
 
 
 def _refresh_off_loop(key: str, compute: Callable[[], dict[str, Any]], *, scope: str = "full") -> None:
@@ -3143,9 +3151,11 @@ def _refresh_off_loop(key: str, compute: Callable[[], dict[str, Any]], *, scope:
     """
     now = time.monotonic()
     with _refreshing_lock:
-        if key in _refreshing:
-            started = _refresh_started.get(key)
-            in_flight_s = max(0.0, now - started) if started is not None else None
+        active_started = _refresh_started.get(key)
+        if active_started is None:
+            active_started = _active_computes.get(key)
+        if key in _refreshing or key in _active_computes:
+            in_flight_s = max(0.0, now - active_started) if active_started is not None else None
             _refresh_counts[key][("skipped", "already_in_flight")] += 1
             already_in_flight = True
         else:
@@ -3161,39 +3171,23 @@ def _refresh_off_loop(key: str, compute: Callable[[], dict[str, Any]], *, scope:
         started = time.monotonic()
         ran = False
 
-        def tracked() -> dict[str, Any]:
+        def on_enter() -> None:
             nonlocal ran
             ran = True
-            return compute()
 
         try:
-            cache_get_or_compute(key, REFRESH_SECONDS, tracked)
-        except Exception as exc:  # a failed collect leaves the previous snapshot; the next read schedules another
-            with _refreshing_lock:
-                cold_flight = _cold_flights.get(key)
-                if cold_flight is not None:
-                    cold_flight.recorded = True
-                if scope == "full" and cache_get_stored(key) is None:
-                    _cold_failures[key] = (time.monotonic(), type(exc).__name__)
-            _record_refresh(
-                key, scope=scope, outcome="failed", reason=_failure_reason(exc),
-                duration_s=time.monotonic() - started, exc_info=True,
-            )
-        else:
-            with _refreshing_lock:
-                cold_flight = _cold_flights.get(key)
-                if cold_flight is not None:
-                    cold_flight.recorded = True
-                _cold_failures.pop(key, None)
-            if ran:
+            cache_get_or_compute(key, REFRESH_SECONDS, _tracked_compute(key, compute, scope=scope, on_enter=on_enter))
+        except Exception:  # a failed collect leaves the previous snapshot; only the flight leader records the failure
+            if not ran:
                 _record_refresh(
-                    key, scope=scope, outcome="succeeded", reason="ok",
-                    duration_s=time.monotonic() - started,
+                    key, scope=scope, outcome="skipped", reason="already_in_flight",
+                    duration_s=max(0.0, time.monotonic() - started),
                 )
-            else:
+        else:
+            if not ran:
                 _record_refresh(
                     key, scope=scope, outcome="skipped", reason="already_fresh",
-                    duration_s=time.monotonic() - started,
+                    duration_s=max(0.0, time.monotonic() - started),
                 )
         finally:
             with _refreshing_lock:
@@ -3268,13 +3262,29 @@ async def model_stats(
     if stored is not None and stored[1] >= REFRESH_SECONDS:
         _refresh_off_loop(key, _compute(ctx), scope="full")
     if stored is None:
-        cold_flight, failed_error = _acquire_cold_flight(key, _compute(ctx))
+        failed_error = _active_cold_failure(key)
         if failed_error is not None:
             return JSONResponse({"status": "unavailable", "schema_version": SCHEMA_VERSION,
                                  "error": failed_error}, status_code=503,
                                 headers=snapshot_headers(None, FRESHNESS_BOUND_SECONDS, unavailable=True))
-        assert cold_flight is not None
-        waiter = asyncio.ensure_future(asyncio.shield(cold_flight.task))
+        started_at = time.monotonic()
+        flight: asyncio.Task[dict[str, Any]] = asyncio.create_task(
+            cache_get_or_compute_async(
+                key, REFRESH_SECONDS, _tracked_compute(key, _compute(ctx), scope="full"),
+            ),
+        )
+        _cold_tasks.add(flight)
+
+        def _on_cold_done(done_task: asyncio.Task[dict[str, Any]]) -> None:
+            _cold_tasks.discard(done_task)
+            if done_task.cancelled():
+                return
+            exc = done_task.exception()
+            if exc is not None:
+                _record_pre_compute_failure(key, exc, scope="full", started_at=started_at)
+
+        flight.add_done_callback(_on_cold_done)
+        waiter = asyncio.ensure_future(asyncio.shield(flight))
         done, _ = await asyncio.wait({waiter}, timeout=_cold_wait_seconds())
         if not done:  # only this request's wait expired: the shared flight keeps running and the page asks again
             waiter.cancel()
@@ -3284,11 +3294,10 @@ async def model_stats(
         try:
             computed = waiter.result()
         except Exception as exc:  # the collect itself failed (any type): reported, never polled by the page
-            _settle_cold_flight(key, cold_flight, exc=exc)
+            _record_pre_compute_failure(key, exc, scope="full", started_at=started_at)
             return JSONResponse({"status": "unavailable", "schema_version": SCHEMA_VERSION,
                                  "error": type(exc).__name__}, status_code=503,
                                 headers=snapshot_headers(None, FRESHNESS_BOUND_SECONDS, unavailable=True))
-        _settle_cold_flight(key, cold_flight, exc=None)
         stored = (computed, 0.0)
     snapshot, age = cast(dict[str, Any], stored[0]), stored[1]
     headers = snapshot_headers(age, FRESHNESS_BOUND_SECONDS)
