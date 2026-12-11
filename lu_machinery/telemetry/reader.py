@@ -450,13 +450,22 @@ def _public_counters(scope_dir: Path) -> dict[str, Any] | None:
     path = scope_dir / emit.COUNTERS_FILE
     try:
         fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
-    except FileNotFoundError:
-        return {"dropped": dict.fromkeys(emit.DROP_REASONS, 0), "emit_errors": 0}
     except OSError:
+        # A missing file is unknown too: the first write creates it, and a drop the reserve refused before then
+        # could not be counted (``emit._bump``), so no file is no evidence of no loss.
         return None
     try:
-        if not stat.S_ISREG(os.fstat(fd).st_mode):
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode):
             return None
-        return emit.parse_counters(os.pread(fd, emit.MAX_COUNTERS_BYTES + 1, 0))
+        counters = emit.parse_counters(os.pread(fd, emit.MAX_COUNTERS_BYTES + 1, 0))
+        if counters is not None:
+            # The file is written once with zeros after the scope's first successful write and rewritten only by a
+            # counted loss (``emit._bump``). So the modification time of a zero file is when counting began (a drop
+            # the reserve refused before then was never counted), and of a non-zero file the latest loss.
+            at = datetime.fromtimestamp(info.st_mtime, UTC).isoformat()
+            lost = any(counters["dropped"].values()) or counters["emit_errors"]
+            counters["last_loss_at" if lost else "counted_since"] = at
+        return counters
     finally:
         os.close(fd)

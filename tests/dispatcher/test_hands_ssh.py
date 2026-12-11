@@ -201,6 +201,8 @@ def test_placed_exec_names_registered_clone_as_product_root(
     curriculum = tmp_path / "curriculum" / "primary"
 
     def launch_provider(*, worktree: Path, run_dir: Path, peer_state: Path, **_kwargs: Any) -> int:
+        # Defect class: telemetry from a placed run falls back to main's identity instead of this server's.
+        assert os.environ[hs.MONITOR_HOST_ID_ENV] == SERVER
         root = product_root()
         assert environment.canonical_host_roots(os.environ)[PRODUCT_ROOT_ENV] == str(root)
         assert state_root() == durable_state
@@ -229,6 +231,7 @@ def test_placed_exec_names_registered_clone_as_product_root(
         with monkeypatch.context() as unit:
             unit.setenv(PRODUCT_ROOT_ENV, "")
             unit.setenv(context_source_env, "")
+            unit.setenv(hs.MONITOR_HOST_ID_ENV, "")
             for name in HOST_BINDING_ENV_VARS:
                 unit.delenv(name, raising=False)
             unit.setenv(host_context.CONTEXT_ENV, str(binding.file))
@@ -303,7 +306,8 @@ def test_placed_claude_exec_opens_only_product_paths_its_registered_clone_declar
             unit.setenv("HOME", str(home))
             unit.setenv("PATH", f"{tools}{os.pathsep}{os.environ['PATH']}")
             # The exec unit's process state, written by Host.exec and run_placed_provider: restored after each pass.
-            for name in (write_boundary.PLACEMENT_HOST_CONTEXT_ENV, ownership.TASK_ID_ENV, "LU_RUNTIME_TMP_BASE_ROOT"):
+            for name in (write_boundary.PLACEMENT_HOST_CONTEXT_ENV, ownership.TASK_ID_ENV, "LU_RUNTIME_TMP_BASE_ROOT",
+                         hs.MONITOR_HOST_ID_ENV):
                 unit.setenv(name, "")
             peer = PeerHost(tmp_path / origin.rsplit("/", 1)[1], unit, origin=origin)
             started = peer.launch(1, inputs=inputs)

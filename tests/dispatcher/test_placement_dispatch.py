@@ -18,6 +18,7 @@ from lu_machinery.dispatcher.types import Invocation
 from lu_machinery.fleet_comms import peer_relay
 from lu_machinery.orchestration import dispatch_admission
 from lu_machinery.review import review_lineage
+from lu_machinery.telemetry import reader
 from tests.dispatcher.conftest import CURRENT_SOL, run_git
 from tests.helpers.product_tree import configured_roots  # noqa: F401
 
@@ -114,6 +115,7 @@ class Hands(placement.InProcessHands):
 
         with pytest.MonkeyPatch.context() as monkeypatch:
             monkeypatch.setenv(write_boundary.PLACEMENT_HOST_CONTEXT_ENV, "")
+            monkeypatch.setenv(hands_serve.MONITOR_HOST_ID_ENV, "")
             monkeypatch.setenv("LU_RUNTIME_TMP_BASE_ROOT", str(out))
             monkeypatch.setenv(worker.ownership.TASK_ID_ENV, task)
             monkeypatch.setattr(worker.os, "umask", lambda _: 0o077)
@@ -273,6 +275,27 @@ def test_peer_dry_run_resolves_settings_from_the_selected_source(world, source):
     assert json.loads(output.out)["placement"]["server"] == PEER
     assert world.hands.hello_calls == 1 and not world.hands.audit
     assert store.read(TASK, missing_ok=True) is None
+
+
+@pytest.mark.parametrize("server", [PEER, "main"])
+def test_dispatched_task_record_names_its_server(world, server):
+    """Defect class: a task record leaves ``server`` null, so no view can say which server the task runs on."""
+    world.enable()
+    code, output = world.dispatch("--server", server)
+    assert code == 0, output.err
+    assert store.read(TASK)["server"] == server
+
+
+def test_placed_settlement_event_names_the_placement_server(world):
+    """Defect class: a placed run's settlement, written on main, names main's emitter or unknown, not its server."""
+    world.enable()
+    world.hands.fail_prepare = True
+    code, output = world.dispatch("--server", PEER)
+    assert code == 0, output.err
+    assert world.supervise()["server"] == PEER
+    events = [event for scope in ("public", "private") for event in reader.settlements(world.tasks.parent, scope)
+              if event["task_id"] == TASK]
+    assert [event["host_id"] for event in events] == [PEER]
 
 
 def test_peer_refusal_names_missing_default_settings_file(world):
@@ -461,6 +484,7 @@ def test_implicit_dispatch_preserves_main_and_never_chooses_manual_only_peer(wor
     assert code == 0, output.err
     plan = json.loads(output.out)
     assert plan["argv"] == ["local-provider"] and not world.hands.hello_calls and not world.hands.audit
+    assert plan["server"] == "main"
     if enabled:
         assert plan["placement"]["server"] == "main"
         assert plan["placement"]["refused"] == {PEER: "manual_only"}

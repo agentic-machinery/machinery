@@ -7,6 +7,7 @@ private data, and any identifier it may not see answers exactly like an unknown 
 from __future__ import annotations
 
 import json
+import os
 from contextlib import nullcontext
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -392,6 +393,25 @@ def test_unknown_is_never_reported_as_zero(batch_state: Path) -> None:
     document = query.errors(_public(batch_state), hours=24)
     assert document["denominators"]["log_loss"] == {"public": None}
     assert document["denominators"]["log_complete"] is False
+
+
+def test_loss_before_the_window_leaves_the_window_complete(batch_state: Path) -> None:
+    """Defect class: lifetime drop counters mark every later window incomplete, so one past reserve shortage
+    reads as continuing loss; or a loss inside the window is reported as complete."""
+    counters = emit_mod.events_root(batch_state) / "public" / emit_mod.COUNTERS_FILE
+    document = {"schema": emit_mod.COUNTERS_SCHEMA, "dropped": dict.fromkeys(emit_mod.DROP_REASONS, 0),
+                "emit_errors": 0}
+    document["dropped"]["reserve"] = 3
+    counters.write_text(json.dumps(document), encoding="ascii")
+    lost_at = (query._now() - timedelta(hours=3)).replace(microsecond=0)
+    os.utime(counters, (lost_at.timestamp(), lost_at.timestamp()))
+
+    after = query.errors(_public(batch_state), hours=1)["denominators"]
+    covering = query.errors(_public(batch_state), hours=6)["denominators"]
+    assert after["log_loss"]["public"]["dropped"] == {"reserve": 3}
+    assert after["log_loss"]["public"]["last_loss_at"] == lost_at.isoformat()
+    assert (after["log_complete"], covering["log_complete"]) == (True, False)
+    assert query.trace(_public(batch_state), "heldout-fix-1")["denominators"]["log_complete"] is False
 
 
 def test_symlinked_scope_is_unavailable_not_empty(batch_state: Path, tmp_path: Path) -> None:

@@ -57,6 +57,7 @@ PROTOCOL = 1
 REQUEST_MAX_BYTES = 4096
 MAX_LAUNCH = 9999
 MAX_SIZE = 2**53
+MONITOR_HOST_ID_ENV = "LU_MONITOR_HOST_ID"  # the Fleet server identity telemetry emitters read
 # Far beyond the life of any request: main's client timeout and every server timeout are minutes.
 TOMBSTONE_RETENTION_MIN_S = 24 * 3600.0
 _H = re.compile(r"[0-9a-f]{24}")
@@ -809,6 +810,8 @@ class Host:
             if binding := host_context.project_sandbox_state(launch):
                 os.environ[host_context.CONTEXT_ENV] = str(binding.path)
             os.environ[write_boundary.PLACEMENT_HOST_CONTEXT_ENV] = context_source
+            # Telemetry from this placed run names this server, never main's identity fallback.
+            os.environ[MONITOR_HOST_ID_ENV] = self.settings.server
             os.environ[PRODUCT_ROOT_ENV] = str(primary)
             return worker.run_placed_provider(task_id=task_id, run_nonce=nonce, launch_number=n,
                                               worktree=run / "checkout", run_dir=launch / "out",
