@@ -834,6 +834,32 @@ function renderMilestonesOverview(data, plan, now, milestoneReading = null, capt
   const {entries, repoProblems, repos} = collectMilestones(data, plan, now, milestoneReading, fresh);
   const out = [renderFreshnessStrip(data, plan, fresh)];
 
+  const history = data.history;
+  const historyRepos = Array.isArray(history?.repositories) ? history.repositories.filter(Boolean) : [];
+  if (historyRepos.length) {
+    const labelRepo = shortRepoMap(historyRepos);
+    const historyStale = Boolean(history.stale)
+      || (Number.isFinite(history.stale_after_seconds) && Number.isFinite(history.age_seconds)
+        && history.age_seconds + fresh.elapsedS > history.stale_after_seconds);
+    const hasRange = typeof history.window_start === "string" && typeof history.window_end === "string";
+    const rows = historyRepos.map(row => {
+      const stale = historyStale || Boolean(row.stale);
+      const covered = row.status === "ok" && row.covered && hasRange && !stale;
+      const range = covered ? `${history.window_start} to ${history.window_end} UTC` : "Unknown";
+      const reason = stale ? "History snapshot is stale" : String(row.reason || "History unavailable").replaceAll("_", " ");
+      return [
+        text(row.private ? "(private)" : labelRepo(row.repository)),
+        text(range),
+        text(covered ? "Covered" : reason, covered ? "" : "warn"),
+      ];
+    });
+    const expanded = history.status === "ok" && !historyStale ? "" : " open";
+    out.push(`<details${expanded}><summary>History coverage</summary>`
+      + renderTable(["Repo", "Covered range", "History status"], rows) + "</details>");
+  } else if (history?.status === "unknown") {
+    out.push('<p class="warn">History coverage is unknown.</p>');
+  }
+
   for (const problem of repoProblems) {
     out.push(
       `<p class="warn">${escapeHtml(problem.repoLabel)}: ${escapeHtml(String(problem.reason).replaceAll("_", " "))}`

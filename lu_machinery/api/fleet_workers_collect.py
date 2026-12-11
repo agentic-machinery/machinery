@@ -920,6 +920,7 @@ def _build_workers_payload(
                 reason = "dispatch store unreadable" if task_scan_failed else None
         elif opaque in observer_hosts and opaque not in reverse:
             workers_status = "reported"
+            reason = "observer_only"
             if host_presence:
                 age_s = round(max(0.0, stamp - max(item.updated_at_mono for item in host_presence)), 3)
         else:
@@ -927,6 +928,8 @@ def _build_workers_payload(
                 opaque, now_mono=stamp, tally=tally, report_store=report_store,
             )
             host_workers.extend(reported)
+            if age_s is None:
+                reason = "worker_report_missing"
         if opaque in placement_hosts:
             # Placed runs are added to whatever else the server reports (a local or reporting host keeps its rows).
             host_workers.extend(worker for worker in placed if worker.host_id == opaque)
