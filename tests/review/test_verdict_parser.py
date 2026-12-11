@@ -441,3 +441,166 @@ def test_non_eligible_profiles_blocked_and_incomplete_reviews_never_carry_p2(
     result = recorder.record("review-one", pr_number=42, task_root=tasks, lock_root=tmp_path / "locks")
     assert result["verdict"] == sweep.lookup_verdict(comments, SHA, "fleet").state == expected_verdict
     assert "residuals" not in result
+
+
+@pytest.mark.usefixtures("configured_roots", "recorder_matcher", "agent_runtime_roots")
+@pytest.mark.parametrize(
+    ("review_profile", "finding", "explanation"),
+    [
+        pytest.param(
+            "code",
+            _p2_finding("F1", priority="P2", category="tests", path="tests/review/test_sample.py"),
+            "VERDICT: APPROVE. Rule 6 test finding should still block.",
+            id="explicit-approve-rule6-tests-p2",
+        ),
+        pytest.param(
+            "infra",
+            _p2_finding("F1", priority="P2", path="lu_machinery/review/record_cf_verdict.py"),
+            f"{recorder.SECURITY_ATTESTATION}\nSecurity path P2 must block explicit approval.",
+            id="explicit-approve-security-path-p2",
+        ),
+        pytest.param(
+            "infra",
+            _p2_finding("F1", priority="P2", path="lu_machinery/./review/record_cf_verdict.py"),
+            f"{recorder.SECURITY_ATTESTATION}\nDot-segment security path P2 must block explicit approval.",
+            id="explicit-approve-security-path-dot-segment-p2",
+        ),
+        pytest.param(
+            "security",
+            _p2_finding("F1", priority="P2", path="lu_machinery/common/helper.py"),
+            f"{recorder.SECURITY_ATTESTATION}\nSecurity profile P2 must block explicit approval.",
+            id="explicit-approve-security-profile-p2",
+        ),
+    ],
+)
+def test_explicit_approve_refuses_blocking_p2_classes(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    review_profile: str,
+    finding: dict[str, object],
+    explanation: str,
+) -> None:
+    """Defect class: an explicit APPROVE (overall.correctness='correct') bypasses finding-level blocking P2 exclusions
+    (rule 6 tests, security_paths.py paths, or non-carry profiles) and publishes a merge-eligible approval (#2540)."""
+    tasks, comments, _ = _setup_p2_carry_record(monkeypatch, tmp_path)
+    reply = _p2_reply([finding], correctness="correct", explanation=explanation)
+    write_task(tasks, reply=reply, review_profile=review_profile, pr=42)
+
+    with pytest.raises(RecordError, match=r"COMPLETION_ATTESTATION_REFUSED:.*blocking finding\(s\): F1"):
+        recorder.record("review-one", pr_number=42, task_root=tasks, lock_root=tmp_path / "locks")
+    assert comments == []
+
+
+@pytest.mark.usefixtures("configured_roots", "recorder_matcher", "agent_runtime_roots")
+def test_explicit_approve_with_carried_p2_and_follow_up_keeps_all_residuals(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    """Defect class: an explicit APPROVE mixing an eligible carried P2 with a rule 1 or rule 3 follow-up clears the
+    entire residual list, hiding the carried P2 from the PR comment and result receipt (#2540)."""
+    tasks, comments, _ = _setup_p2_carry_record(monkeypatch, tmp_path)
+    carried_p2 = _p2_finding("F1", priority="P2", path="lu_machinery/common/helper.py")
+    outside_follow_up = {
+        **_p2_finding("F2", priority="P2", path="lu_machinery/review/record_cf_verdict.py"),
+        "origin": {"kind": "pre_existing", "outside_obligation": "Unrelated legacy path outside this PR."},
+    }
+    missing_trigger_follow_up = {
+        **_p2_finding("F3", priority="P2", path="lu_machinery/common/helper.py"),
+        "trigger": None,
+    }
+    reply = _p2_reply(
+        [carried_p2, outside_follow_up, missing_trigger_follow_up],
+        correctness="correct",
+        explanation="VERDICT: APPROVE. Carrying F1 alongside follow-ups F2 and F3.",
+    )
+    write_task(tasks, reply=reply, review_profile="code", pr=42)
+
+    result = recorder.record("review-one", pr_number=42, task_root=tasks, lock_root=tmp_path / "locks")
+    assert result["verdict"] == "APPROVED"
+    assert result["residuals"] == ["F1", "F2", "F3"]
+    assert result["follow_ups"] == ["F2", "F3"]
+    assert "Residuals: F1 (P2), F2 (P2), F3 (P2)\n" in comments[0]["body"]
+    readback = recorder.read_verdict("review-one", pr_number=42, task_root=tasks)
+    by_id = {item["finding_id"]: item for item in readback["findings"]}
+    assert by_id["F1"].get("carried") is True and "follow_up" not in by_id["F1"]
+    assert by_id["F2"].get("follow_up") is True and "carried" not in by_id["F2"]
+    assert by_id["F3"].get("follow_up") is True and "carried" not in by_id["F3"]
+
+
+@pytest.mark.usefixtures("configured_roots", "recorder_matcher", "agent_runtime_roots")
+def test_historical_blocking_p2_readback_and_outcome_honor_recorded_disposition(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    """Defect class: verdict readback or finding-outcome recomputes P2 carry from the current rule on a historical
+    rejection, mislabeling a recorded blocking P2 as carried or accepting a verdict-level label without --finding
+    (#2540)."""
+    from lu_machinery.api import model_stats_rows
+
+    tasks, _, _ = _setup_p2_carry_record(monkeypatch, tmp_path)
+    p2_reply = _p2_reply([_p2_finding("F1", priority="P2", path="lu_machinery/common/helper.py")])
+    started = "2026-04-14T10:00:00+00:00"
+    write_task(tasks, task_id="review-historical", reply=p2_reply, review_profile="code", pr=42, started_at=started)
+    pub_entry = model_stats_rows.publication(
+        task_id="review-historical",
+        repository=REPOSITORY,
+        pr=42,
+        head=SHA,
+        verdict="CHANGES_REQUESTED",
+        published_at="2026-04-14T10:01:00Z",
+    )
+    model_stats_rows.record_publications(tmp_path, [pub_entry])
+    requirement = model_stats_rows.verdict_outcome(
+        task_id="review-historical",
+        repository=REPOSITORY,
+        pr=42,
+        head=SHA,
+        started_at=started,
+        recorded_at="2026-04-14T10:01:00+00:00",
+        finding_ids=["F1"],
+        reviewer_model="gpt-5.4",
+    )
+    model_stats_rows.record_finding_outcomes(tmp_path, [requirement])
+
+    hist_readback = recorder.read_verdict("review-historical", pr_number=42, task_root=tasks)
+    assert hist_readback["findings"] == [{
+        "finding_id": "F1",
+        "priority": "P2",
+        "outcome": "pending",
+        "source": "none",
+        "label": None,
+        "contested": False,
+    }]
+    with pytest.raises(RecordError, match="pass --finding"):
+        recorder.record_finding_outcome(
+            "review-historical", pr_number=42, finding_id=None, label="fixed",
+            evidence="Attempt to bypass historical finding requirement.", task_root=tasks,
+        )
+
+    # Legacy pre-requirement rejection (no verdict_requirement row): still treated as blocking, not carried.
+    write_task(tasks, task_id="review-legacy", reply=p2_reply, review_profile="code", pr=42, started_at=started)
+    model_stats_rows.record_publications(tmp_path, [model_stats_rows.publication(
+        task_id="review-legacy",
+        repository=REPOSITORY,
+        pr=42,
+        head=SHA,
+        verdict="CHANGES_REQUESTED",
+        published_at="2026-04-14T10:01:00Z",
+    )])
+    legacy_readback = recorder.read_verdict("review-legacy", pr_number=42, task_root=tasks)
+    assert "carried" not in legacy_readback["findings"][0]
+    with pytest.raises(RecordError, match="pass --finding"):
+        recorder.record_finding_outcome(
+            "review-legacy", pr_number=42, finding_id=None, label="fixed",
+            evidence="Attempt to bypass legacy finding requirement.", task_root=tasks,
+        )
+
+    # Contrast: new rejection with carried P2 F1 alongside blocking P1 F2 keeps F1 carried and F2 non-carried.
+    mixed_reply = _p2_reply([
+        _p2_finding("F1", priority="P2", path="lu_machinery/common/helper.py"),
+        _p2_finding("F2", priority="P1", path="lu_machinery/common/helper.py"),
+    ])
+    write_task(tasks, task_id="review-mixed", reply=mixed_reply, review_profile="code", pr=42)
+    recorder.record("review-mixed", pr_number=42, task_root=tasks, lock_root=tmp_path / "locks")
+    mixed_readback = recorder.read_verdict("review-mixed", pr_number=42, task_root=tasks)
+    by_id = {item["finding_id"]: item for item in mixed_readback["findings"]}
+    assert by_id["F1"].get("carried") is True
+    assert "carried" not in by_id["F2"]

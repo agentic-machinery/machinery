@@ -621,6 +621,13 @@ def _completion_refusal(reply: str, *, allow_p3_only: bool = False, carry_p2: bo
         return NESTED_TOO_DEEPLY
     verdict = _effective_verdict(payload)
     if verdict == "APPROVED":
+        blocking = [
+            finding["id"]
+            for finding in payload["findings"]
+            if not _non_blocking_finding(finding, carry_p2=carry_p2)
+        ]
+        if blocking:
+            return "the canonical findings object carries blocking finding(s): " + ", ".join(blocking)
         return None
     if (
         allow_p3_only
@@ -694,26 +701,15 @@ def _security_sensitive(*, task: Mapping[str, Any], reply: str, pr: Mapping[str,
 def _follow_up_residuals(reply: str, *, carry_p2: bool = False) -> tuple[tuple[str, str], ...]:
     """``(id, priority)`` of every finding of a structured review whose findings are all non-blocking, else ().
 
-    A rejecting reply qualifies when each finding is a non-security P3, a P0-P2 follow-up (:func:`_follow_up`),
-    or (when ``carry_p2`` is true) an eligible carried P2 (:func:`_carried_p2`), so it can be published as an
-    approval with them as residuals. An approving reply lists its P3s and carried P2s as residuals.
+    Both approving and rejecting replies qualify when each finding is a non-security P3, a P0-P2 follow-up
+    (:func:`_follow_up`), or (when ``carry_p2`` is true) an eligible carried P2 (:func:`_carried_p2`).
     """
     structured = _structured_reply(reply)
     if structured is None:
         return ()
     payload, _ = structured
     findings = payload["findings"]
-    if not findings:
-        return ()
-    approves = _effective_verdict(payload) == "APPROVED"
-    if approves:
-        if any(
-            finding["category"] == "security"
-            or (finding["priority"] != "P3" and not (carry_p2 and _carried_p2(finding)))
-            for finding in findings
-        ):
-            return ()
-    elif any(not _non_blocking_finding(finding, carry_p2=carry_p2) for finding in findings):
+    if not findings or any(not _non_blocking_finding(finding, carry_p2=carry_p2) for finding in findings):
         return ()
     ids = tuple(finding["id"] for finding in findings)
     if len(set(ids)) != len(ids) or any(_RESIDUAL_ID.fullmatch(finding_id) is None for finding_id in ids):
@@ -4127,12 +4123,6 @@ def record_finding_outcome(
         raise RecordError("review reply has no structured findings: only code-review-findings.v1 findings take a label")
     if finding_id is not None and finding_id not in (blocking or ()):
         raise RecordError(f"finding {finding_id!r} is not a blocking finding of review {task_id}")
-    # A follow-up or carried P2 blocks nothing, so a verdict whose findings are all non-blocking takes a verdict label.
-    non_blocking = set(_follow_up_ids(reply))
-    if _carry_p2_profile(task):
-        non_blocking |= set(_carried_p2_ids(reply))
-    if finding_id is None and (blocking or frozenset()) - non_blocking:
-        raise RecordError("pass --finding for each blocking finding of the published verdict")
     repository, reviewed = task.get("repository"), task.get("worktree_base_sha")
     if not isinstance(repository, str) or not isinstance(reviewed, str) or not SHA.fullmatch(reviewed):
         raise RecordError(f"review {task_id} names no repository and reviewed head")
@@ -4147,11 +4137,18 @@ def record_finding_outcome(
     try:
         # A requirement captured by the recorder binds the sealed reply's run even after a
         # task id is reused. Older publications lack this binding and still require one run.
-        if runs != 1:
-            requirements, _ = model_stats_rows.read_verdict_outcomes(task_root.parent)
-            run_key = (task_id, repository_identity(repository), pr_number, reviewed, started_at)
-            if run_key not in requirements:
-                raise RecordError(f"review task id {task_id} names {runs} runs in the task store: a label binds one run")
+        requirements, _ = model_stats_rows.read_verdict_outcomes(task_root.parent)
+        run_key = (task_id, repository_identity(repository), pr_number, reviewed, started_at)
+        if runs != 1 and run_key not in requirements:
+            raise RecordError(f"review task id {task_id} names {runs} runs in the task store: a label binds one run")
+        # Honor the recorded outcome requirement so historical blocking P2s still require --finding,
+        # while rejections whose findings were all carried or follow-ups take a verdict label.
+        required = requirements.get(run_key)
+        unresolved_blocking = (
+            set(required) if required is not None else (blocking or frozenset()) - set(_follow_up_ids(reply))
+        )
+        if finding_id is None and unresolved_blocking:
+            raise RecordError("pass --finding for each blocking finding of the published verdict")
         published = [
             entry for entry in model_stats_rows.read_publications(task_root.parent)[0].get(task_id, [])
             if entry["pr"] == pr_number and entry["head"] == reviewed and entry["verdict"] in REJECTED
@@ -4601,10 +4598,13 @@ def read_verdict(
         family = resolve_family(model)
     try:
         labels, contests, _ = model_stats_rows.read_finding_outcomes(task_root.parent)
+        requirements, _ = model_stats_rows.read_verdict_outcomes(task_root.parent)
         resolutions, _ = model_stats_rows.read_finding_resolutions(task_root.parent)
         repo_id = repository_identity(pub["repository"])
     except FleetRepoError as exc:
         raise RecordError(f"fleet repository registry unavailable: {exc}") from None
+    except OSError as exc:
+        raise RecordError(f"finding-outcome ledger unavailable: {type(exc).__name__}") from None
     blocking = _blocking_findings(reply)
     findings_out: list[dict[str, Any]] = []
     if blocking is not None:
@@ -4645,7 +4645,13 @@ def read_verdict(
                     "contested": False,
                 })
     follow_ups = set(_follow_up_ids(reply))
-    carried = set(_carried_p2_ids(reply)) - follow_ups if _carry_p2_profile(task) else set()
+    carried: set[str] = set()
+    if _carry_p2_profile(task):
+        req_key = (task_id, repo_id, pub["pr"], reviewed, started_at)
+        if pub["verdict"] == "APPROVED":
+            carried = set(_carried_p2_ids(reply)) - follow_ups
+        elif req_key in requirements:
+            carried = set(_carried_p2_ids(reply)) - follow_ups - set(requirements[req_key])
     for entry in findings_out:
         if entry["finding_id"] in follow_ups:
             entry["follow_up"] = True
@@ -5686,7 +5692,7 @@ def republish_withheld(
     reply = repository_relative_reply(reply, task=task, primary_root=review_root)
 
     def rendered(second: bool, verdict: str, scoped: bool, recorded_effort: str | None,
-                 shared: bool) -> tuple[str, list[str]]:
+                 shared: bool) -> tuple[list[str], list[str]]:
         """Known forms of this recorded comment, and the full form to publish.
 
         ``scoped`` is the recorded marker's own form: a Low-tier record is unscoped even on a pair branch.
@@ -5727,14 +5733,15 @@ def republish_withheld(
             effort=recorded_effort,
         )
         comment = build_comment(**comment_fields)
-        withheld = _withheld_comment(comment_fields, review.finding_count)
+        withheld_forms = [_withheld_comment(comment_fields, review.finding_count)]
         full_forms = [comment]
         if verdict == review.verdict:
             if residuals:
+                withheld_forms.append(_withheld_comment({**comment_fields, "residuals": ()}, review.finding_count))
                 full_forms.append(build_comment(**{**comment_fields, "residuals": ()}))
             elif verdict != "APPROVED":
                 full_forms.append(build_comment(**comment_fields, repair_withheld=True))
-        return withheld, full_forms
+        return withheld_forms, full_forms
 
     adapter = GitHubAdapter(Path.cwd())
     login = adapter.identity()
@@ -5770,9 +5777,9 @@ def republish_withheld(
         recorded_effort = marker.get("effort")
         if recorded_effort is not None and recorded_effort != review.effort:
             raise RecordError("a recorded verdict of this task does not match its record and sealed reply")
-        withheld, full_forms = rendered(second, verdict, scoped=bool(marker.get("review_pair")),
-                                        recorded_effort=recorded_effort, shared=bool(marker.get("shared_commit")))
-        if any(item["body"] != withheld and item["body"] not in full_forms for item in own):
+        withheld_forms, full_forms = rendered(second, verdict, scoped=bool(marker.get("review_pair")),
+                                              recorded_effort=recorded_effort, shared=bool(marker.get("shared_commit")))
+        if any(item["body"] not in withheld_forms and item["body"] not in full_forms for item in own):
             raise RecordError("a recorded verdict of this task does not match its record and sealed reply")
         comment = full_forms[0]
         check_texts(normalize_repository(github.active), [comment], environment={})
