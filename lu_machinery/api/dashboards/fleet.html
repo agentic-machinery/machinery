@@ -167,20 +167,20 @@ function renderWorkers(fleet, active, snapshotState, prs = currentPrs()) {
     const workers = observedAgents(host);
     if (server !== "Unknown") {
       const reported = host.workers_status === "reported";
-      const observerOnly = host.reason === "observer_only";
+      const observerOnly = reported && host.reason === "observer_only";
       const countKnown = freshness === "fresh" && reported
         && Array.isArray(host.workers) && !Object.keys(host.unattributed_burn || {}).length;
       let count = countKnown ? workers.filter(worker => worker.state === "live").length : "Unknown";
       let label = reported && freshness === "fresh" ? "Fresh" : reported && freshness === "stale" ? "Stale" : "Unknown";
       const unreported = host.workers_status === "unreported";
-      if (observerOnly) {
+      if (observerOnly && observedFreshness === "unknown") {
         count = "—";
         label = "Observer only";
       } else if (unreported) {
         const reason = host.reason === "worker_report_missing" ? "Worker report missing" : host.reason;
         label = `${reason || "Worker report unavailable"} (Infra)`;
       } else if (freshness === "unknown") {
-        label = host.reason || "Worker freshness unavailable";
+        label = (observerOnly ? null : host.reason) || "Worker freshness unavailable";
       }
       summaries.push([text(server), text(count, "num"), text(label, unreported ? "warn" : "")]);
     }

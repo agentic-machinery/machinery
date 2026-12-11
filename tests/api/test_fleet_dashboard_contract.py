@@ -96,3 +96,18 @@ def test_observer_fresh_reporter_and_missing_report_render_distinct_counts() -> 
     assert '<td>host-b</td><td data-label="Live agents" class="num">Unknown</td><td data-label="Freshness" class="warn">Worker report missing (Infra)</td>' in html
     stale = _render_worker_panel(reported_empty, snapshot_state="stale")
     assert '<td>host-a</td><td data-label="Live agents" class="num">Unknown</td><td data-label="Freshness">Stale</td>' in stale
+
+
+def test_active_observer_preserves_live_count_and_snapshot_freshness() -> None:
+    """Defect class: the observer-only label hides a measured live count or stale snapshot."""
+    hosts = [
+        {"host_id": host, "worker_freshness": "fresh", "workers_status": "reported", "reason": "observer_only",
+         "workers": [{"id": f"{host}-seat", "agent": "codex", "kind": "observer", "state": "live"}]}
+        for host in ("cloud-observer", "mac-operator")
+    ]
+    for snapshot, count, label in (("fresh", "1", "Fresh"), ("stale", "Unknown", "Stale"),
+                                   ("unknown", "Unknown", "Worker freshness unavailable")):
+        html = _render_worker_panel(*hosts, snapshot_state=snapshot)
+        for host in hosts:
+            assert (f'<td>{host["host_id"]}</td><td data-label="Live agents" class="num">{count}</td>'
+                    f'<td data-label="Freshness">{label}</td>') in html
