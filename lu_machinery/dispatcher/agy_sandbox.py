@@ -352,9 +352,10 @@ def _host_projections(env: Mapping[str, str]) -> tuple[list[str], list[int]]:
     bwrap's private copy, which no path inside reaches. Every projected file sits on a private read-only tmpfs
     over its parent directory (never directly on a host directory dentry), so a host-side atomic replace
     (``rename``) cannot detach the bind mount and expose the new root-owned host file as the overflow user
-    (#2518). Non-projected siblings of the selector and host-binding directories are bound back from the host as
-    they were at launch. A binding the caller already names in ``LU_HOST_CONTEXT`` is its own and passes
-    unchanged. Raises ``Refused``.
+    (#2518). Non-projected siblings of selector and host-binding directories outside the validated config
+    override directory are bound back from the host as they were at launch; every overlay at or beneath
+    ``LU_CONFIG_DIR`` exposes only reader-validated copies, never host siblings. A binding the caller
+    already names in ``LU_HOST_CONTEXT`` is its own and passes unchanged. Raises ``Refused``.
     """
     from lu_machinery.common.git_credentials import SELECTOR_ENV, SelectorError, trusted_selector_bytes
     from lu_machinery.config_layer import CONFIG_DIR_ENV, ConfigLayerError, default_override_files
@@ -395,6 +396,7 @@ def _host_projections(env: Mapping[str, str]) -> tuple[list[str], list[int]]:
                 )
             env_vars.append((host_context.CONTEXT_ENV, str(binding_target)))
 
+    config_dir: Path | None = None
     if not env.get(CONFIG_DIR_ENV):
         try:
             config_projection = default_override_files()
@@ -409,8 +411,8 @@ def _host_projections(env: Mapping[str, str]) -> tuple[list[str], list[int]]:
             ):
                 raise Refused("config_override_unprojectable: invalid_config_dir")
             # When the selector lives in config_dir (accepted by both host readers), combine the
-            # validated config entries and selector bytes in one read-only tmpfs without exposing
-            # unvalidated host siblings inside LU_CONFIG_DIR.
+            # validated config entries and selector bytes in one read-only tmpfs; overlays at or
+            # beneath config_dir never preserve host siblings (enforced below).
             merged = dict(config_entries)
             if config_dir in overlays:
                 merged.update(overlays[config_dir][0])
@@ -431,8 +433,17 @@ def _host_projections(env: Mapping[str, str]) -> tuple[list[str], list[int]]:
     try:
         for directory in ordered:
             files, preserve_siblings, error_code = overlays[directory]
+            # Any overlay at or beneath the validated config_dir exposes only reader-validated
+            # copies, never host siblings (separate --dev-bind-try mounts bypass --remount-ro).
+            if config_dir is not None and directory.is_relative_to(config_dir):
+                preserve_siblings = False
             child_dirs = {other.name for other in overlays if other.parent == directory}
-            if child_dirs & files.keys():
+            descendant_roots = {
+                other.relative_to(directory).parts[0]
+                for other in overlays
+                if other != directory and other.is_relative_to(directory)
+            }
+            if descendant_roots & files.keys():
                 raise Refused(error_code)
             siblings: list[str] = []
             if preserve_siblings:

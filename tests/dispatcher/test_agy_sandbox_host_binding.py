@@ -8,6 +8,9 @@ Defect classes these tests fail on:
   or remounts a parent read-only before mounting a nested ``config_dir`` tmpfs.
 - A supported selector/config-override co-location (selector inside ``config_dir`` or a hidden subdirectory of
   ``config_dir``) rejected as a directory collision instead of combined cleanly onto read-only tmpfs mounts.
+- Any overlay at or beneath the validated ``LU_CONFIG_DIR`` (such as a Fleet selector in a hidden or deeply
+  nested subdirectory of ``config_dir``) preserving host siblings via ``--dev-bind-try`` / ``--symlink``,
+  exposing unchecked or staged files and leaving separate sibling mounts writable across ``--remount-ro``.
 - Fail-open host projections accepting untrusted/colliding sources, leaking memfds on refusal, or aborting
   launch when an unrelated temp file vanishes during sibling scanning.
 """
@@ -284,6 +287,8 @@ def test_selector_colocated_in_config_dir_or_hidden_subdir_combines_cleanly(
     hidden_dir.mkdir()
     hidden_selector = hidden_dir / "selector.yaml"
     hidden_selector.write_bytes(selector_bytes)
+    hidden_staged = hidden_dir / ".selector.yaml.next"
+    hidden_staged.write_bytes(b"staged-unchecked-sibling\n")
     monkeypatch.setattr(git_credentials, "trusted_selector_bytes", lambda _env: (hidden_selector, selector_bytes))
     monkeypatch.setattr(config_layer, "default_override_files", lambda: (config_dir, (("pool_pace.yaml", cfg_bytes),)))
     argv, descriptors = agy_sandbox._host_projections({git_credentials.SELECTOR_ENV: str(hidden_selector)})
@@ -291,11 +296,131 @@ def test_selector_colocated_in_config_dir_or_hidden_subdir_combines_cleanly(
         ops = _mount_ops(argv)
         tmpfs_targets = [op[1] for op in ops if op[0] == "--tmpfs"]
         remount_targets = [op[1] for op in ops if op[0] == "--remount-ro"]
+        dev_binds = {op[1] for op in ops if op[0] in ("--dev-bind", "--dev-bind-try")}
+        symlinks = {op[2] for op in ops if op[0] == "--symlink"}
+        bind_data = {op[2]: int(op[1]) for op in ops if op[0] == "--ro-bind-data"}
         assert tmpfs_targets == [str(machinery_dir), str(config_dir), str(hidden_dir)]
         assert remount_targets == [str(hidden_dir), str(config_dir), str(machinery_dir)]
+        assert set(bind_data) == {
+            str(binding),
+            str(config_dir / "pool_pace.yaml"),
+            str(hidden_selector),
+        }
+        assert os.pread(bind_data[str(hidden_selector)], 4096, 0) == selector_bytes
+        assert str(hidden_staged) not in dev_binds
+        assert str(hidden_staged) not in symlinks
+        assert str(unvalidated) not in dev_binds
     finally:
         for fd in descriptors:
             os.close(fd)
+
+
+def test_overlays_beneath_config_dir_exclude_unchecked_host_siblings(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Defect class (F2): overlays at or beneath the validated LU_CONFIG_DIR preserve host siblings via
+    --dev-bind-try / --symlink, exposing unchecked or staged files (and leaving separate sibling mounts
+    writable across --remount-ro) instead of projecting only reader-validated copies."""
+    machinery_dir = tmp_path / "etc-machinery"
+    machinery_dir.mkdir()
+    binding = machinery_dir / "host.v1.json"
+    binding.write_bytes(b'{"schema":"machinery.host.v1"}\n')
+    outside_sibling = machinery_dir / "placement.v1.json"
+    outside_sibling.write_bytes(b'{"placement":1}\n')
+    config_dir = machinery_dir / "config"
+    config_dir.mkdir()
+    config_hidden = config_dir / ".config-staged.tmp"
+    config_hidden.write_bytes(b"unchecked-config-sibling\n")
+
+    hidden_dir = config_dir / ".selector"
+    hidden_dir.mkdir()
+    hidden_selector = hidden_dir / "selector.yaml"
+    hidden_selector.write_bytes(b"version: 1\n")
+    staged_sibling = hidden_dir / ".selector.yaml.next"
+    staged_sibling.write_bytes(b"staged-atomic-update\n")
+    extra_sibling = hidden_dir / "unchecked.yaml"
+    extra_sibling.write_bytes(b"unchecked\n")
+    link_sibling = hidden_dir / "unchecked.link"
+    link_sibling.symlink_to("unchecked.yaml")
+    subdir_sibling = hidden_dir / "unchecked-dir"
+    subdir_sibling.mkdir()
+
+    nested_dir = hidden_dir / "nested"
+    nested_dir.mkdir()
+    nested_selector = nested_dir / "selector.yaml"
+    nested_selector.write_bytes(b"version: 1\n")
+    nested_staged = nested_dir / ".selector.yaml.next"
+    nested_staged.write_bytes(b"deeply-nested-staged\n")
+    nested_link = nested_dir / "nested.link"
+    nested_link.symlink_to("selector.yaml")
+
+    binding_bytes = b'{"schema":"machinery.host.v1","v":1}\n'
+    selector_bytes = b"version: 1\nactive_slugs: {}\n"
+    cfg_bytes = b"schema_version: pool-pace.v1\n"
+
+    monkeypatch.setattr(host_context, "DEFAULT_PATH", binding)
+    monkeypatch.setattr(host_context, "default_binding_bytes", lambda: binding_bytes)
+
+    def assert_no_config_siblings(argv: list[str], expected_selector: Path, expected_cfg_files: set[str]) -> None:
+        ops = _mount_ops(argv)
+        dev_binds = [Path(op[1]) for op in ops if op[0] in ("--dev-bind", "--dev-bind-try")]
+        symlink_dests = [Path(op[2]) for op in ops if op[0] == "--symlink"]
+        bind_data = {op[2]: int(op[1]) for op in ops if op[0] == "--ro-bind-data"}
+        # Outside config_dir: machinery_dir sibling is still preserved.
+        assert outside_sibling in dev_binds
+        # At or beneath config_dir: zero host sibling mounts or symlinks.
+        assert [p for p in dev_binds if p.is_relative_to(config_dir)] == []
+        assert [p for p in symlink_dests if p.is_relative_to(config_dir)] == []
+        assert set(bind_data) == {str(binding), str(expected_selector), *expected_cfg_files}
+        assert os.pread(bind_data[str(expected_selector)], 4096, 0) == selector_bytes
+
+    # 1. Direct hidden subdirectory beneath config_dir (with validated config entries).
+    monkeypatch.setattr(git_credentials, "trusted_selector_bytes", lambda _env: (hidden_selector, selector_bytes))
+    monkeypatch.setattr(config_layer, "default_override_files", lambda: (config_dir, (("pool_pace.yaml", cfg_bytes),)))
+    argv, descriptors = agy_sandbox._host_projections({git_credentials.SELECTOR_ENV: str(hidden_selector)})
+    try:
+        assert_no_config_siblings(argv, hidden_selector, {str(config_dir / "pool_pace.yaml")})
+    finally:
+        for fd in descriptors:
+            os.close(fd)
+
+    # 2. Deeply nested hidden subdirectory beneath config_dir (2+ levels below LU_CONFIG_DIR).
+    monkeypatch.setattr(git_credentials, "trusted_selector_bytes", lambda _env: (nested_selector, selector_bytes))
+    argv, descriptors = agy_sandbox._host_projections({git_credentials.SELECTOR_ENV: str(nested_selector)})
+    try:
+        ops = _mount_ops(argv)
+        tmpfs_targets = [op[1] for op in ops if op[0] == "--tmpfs"]
+        remount_targets = [op[1] for op in ops if op[0] == "--remount-ro"]
+        assert tmpfs_targets == [str(machinery_dir), str(config_dir), str(nested_dir)]
+        assert remount_targets == [str(nested_dir), str(config_dir), str(machinery_dir)]
+        assert_no_config_siblings(argv, nested_selector, {str(config_dir / "pool_pace.yaml")})
+    finally:
+        for fd in descriptors:
+            os.close(fd)
+
+    # 3. Empty validated config_dir (no override files) with selector in hidden subdirectory.
+    monkeypatch.setattr(git_credentials, "trusted_selector_bytes", lambda _env: (hidden_selector, selector_bytes))
+    monkeypatch.setattr(config_layer, "default_override_files", lambda: (config_dir, ()))
+    argv, descriptors = agy_sandbox._host_projections({git_credentials.SELECTOR_ENV: str(hidden_selector)})
+    try:
+        assert_no_config_siblings(argv, hidden_selector, set())
+    finally:
+        for fd in descriptors:
+            os.close(fd)
+
+    # 4. Host binding nested in a hidden subdirectory beneath config_dir is refused fail-closed.
+    nested_binding = config_dir / ".binding" / "host.v1.json"
+    monkeypatch.setattr(host_context, "DEFAULT_PATH", nested_binding)
+    with pytest.raises(agy_sandbox.Refused, match="config_override_unprojectable: invalid_config_dir"):
+        agy_sandbox._host_projections({})
+
+    # 5. Multi-level file-vs-descendant-directory collision inside an overlay refuses fail-closed.
+    monkeypatch.setattr(host_context, "DEFAULT_PATH", binding)
+    monkeypatch.setattr(git_credentials, "trusted_selector_bytes", lambda _env: (nested_selector, selector_bytes))
+    monkeypatch.setattr(config_layer, "default_override_files", lambda: (config_dir, ((".selector", b"conflict"),)))
+    with pytest.raises(agy_sandbox.Refused, match="config_override_unprojectable: parent_unreadable"):
+        agy_sandbox._host_projections({git_credentials.SELECTOR_ENV: str(nested_selector)})
 
 
 def test_host_projections_fail_closed_and_tolerate_vanished_temp_sibling(
@@ -380,15 +505,19 @@ def test_host_projections_fail_closed_and_tolerate_vanished_temp_sibling(
             os.close(fd)
 
 
-@pytest.mark.parametrize("layout", ["separate", "shared_selector_binding", "selector_in_config_dir"])
+@pytest.mark.parametrize(
+    "layout",
+    ["separate", "shared_selector_binding", "selector_in_config_dir", "selector_in_hidden_config_subdir"],
+)
 def test_live_bwrap_host_binding_and_fleet_comms_survive_host_atomic_replace(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     layout: str,
 ) -> None:
-    """AC-02 (#2518): host-side atomic replace of host.v1.json, selector.yaml, or config overrides must not
-    detach the sandbox's projected read-only mounts or break host_context / Fleet Comms (publish, pending,
-    receive/claim, ack) mid-run across separate, shared-binding, and selector-in-config_dir layouts.
+    """AC-02 (#2518) & F2: host-side atomic replace of host.v1.json, selector.yaml, or config overrides must not
+    detach the sandbox's projected read-only mounts, expose unchecked siblings beneath LU_CONFIG_DIR, or break
+    host_context / Fleet Comms (publish, pending, receive/claim, ack) mid-run across separate, shared-binding,
+    selector-in-config_dir, and selector-in-hidden-config-subdir layouts.
     """
     if not _bwrap_usable():
         if os.environ.get("CI", "").lower() == "true":
@@ -412,6 +541,9 @@ def test_live_bwrap_host_binding_and_fleet_comms_survive_host_atomic_replace(
         selector_dir = machinery_dir
     elif layout == "selector_in_config_dir":
         selector_dir = config_dir
+    elif layout == "selector_in_hidden_config_subdir":
+        selector_dir = config_dir / ".selector"
+        selector_dir.mkdir()
     else:
         selector_dir = tmp_path / "etc-selector"
         selector_dir.mkdir()
@@ -421,6 +553,12 @@ def test_live_bwrap_host_binding_and_fleet_comms_survive_host_atomic_replace(
     cfg_file = config_dir / "pool_pace.yaml"
     sibling = machinery_dir / "placement.v1.json"
     link = machinery_dir / "placement.link"
+    unchecked_config_sibling = config_dir / ".unvalidated-sibling"
+    unchecked_config_sibling.write_bytes(b"unchecked-in-config\n")
+    unchecked_selector_sibling: Path | None = None
+    if layout == "selector_in_hidden_config_subdir":
+        unchecked_selector_sibling = selector_dir / ".selector.yaml.staged"
+        unchecked_selector_sibling.write_bytes(b"unchecked-staged-sibling\n")
 
     launch_binding = _binding_payload(tmp_path, state_root, selector, config_dir=config_dir)
     launch_selector = b"version: 1\nactive_slugs: {}\n"
@@ -461,6 +599,7 @@ selector = Path(sys.argv[3])
 cfg_file = Path(sys.argv[4])
 sibling_link = Path(sys.argv[5])
 scratch_fleet = sys.argv[6]
+hidden_absences = [Path(item) for item in sys.argv[7:] if item]
 host_context.DEFAULT_PATH = binding
 
 def run_fc(*args, stdin_text=None):
@@ -525,18 +664,20 @@ if sys.stdin.readline().strip() != "GO":
     raise SystemExit(9)
 after = snapshot("after")
 erofs = []
-for target in (binding, binding.with_name("new"), selector, cfg_file.with_name("new")):
+for target in (binding, binding.with_name("new"), selector, selector.with_name("new"), cfg_file.with_name("new")):
     try:
         open(target, "w")
     except OSError as exc:
         erofs.append(errno.errorcode[exc.errno])
     else:
         erofs.append("OPENED")
+absent_ok = [not (p.exists() or p.is_symlink()) for p in hidden_absences]
 print(json.dumps({
     "before": before,
     "after": after,
     "sibling": sibling_link.read_text(encoding="utf-8").strip(),
     "erofs": erofs,
+    "absent_ok": absent_ok,
 }))
 """
 
@@ -551,6 +692,8 @@ print(json.dumps({
             "--unshare-pid", "--proc", "/proc", "--die-with-parent",
             "--", sys.executable, "-I", "-c", probe, repo_root,
             str(binding), str(selector), str(cfg_file), str(link), str(scratch_fleet),
+            str(unchecked_config_sibling),
+            str(unchecked_selector_sibling) if unchecked_selector_sibling is not None else "",
         ],
         env=child_env,
         stdin=subprocess.PIPE,
@@ -612,4 +755,5 @@ print(json.dumps({
         assert json.loads(snap["ack_out"])["state"] == "acknowledged"
     assert result["before"]["dev_ino"] == result["after"]["dev_ino"]
     assert result["sibling"] == '{"sibling":"ok"}'
-    assert result["erofs"] == ["EROFS", "EROFS", "EROFS", "EROFS"]
+    assert result["erofs"] == ["EROFS", "EROFS", "EROFS", "EROFS", "EROFS"]
+    assert all(result["absent_ok"]), result["absent_ok"]
