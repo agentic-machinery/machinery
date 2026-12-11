@@ -165,9 +165,11 @@ LEGACY_TRAILER_CUTOFF = datetime(2026, 10, 20, 6, 0, 20, tzinfo=UTC)
 # older records lack it. Its value is sorted, unique family tokens joined by ", ".
 AUTHOR_FAMILIES_LABEL = "Author families: "
 AUTHOR_FAMILY_TOKEN = r"[a-z][a-z0-9_-]{0,63}"
+WITHHELD_FINDINGS_LINE_RE = re.compile(r"\AWithheld findings: (?:\d+|unknown)\Z")
+WITHHELD_PRIVACY_LINE = "Findings are held privately."
 RESIDUALS_LABEL = "Residuals: "
 RESIDUAL_ITEM_TOKEN = rf"{_ITEM_ID} \(P[0-3]\)"
-# Validated and stripped from withheld APPROVED prefixes before header keyword scans
+# Validated and stripped from withheld APPROVED footers before header keyword scans
 # so valid colon-bearing or keyword-bearing finding IDs cannot collide with headers.
 RESIDUALS_LINE_RE = re.compile(
     rf"\A{RESIDUALS_LABEL}{RESIDUAL_ITEM_TOKEN}(?:, {RESIDUAL_ITEM_TOKEN})*\Z"
@@ -418,16 +420,26 @@ def parse_marker(body: str) -> dict[str, Any] | None:
         prefix = body.rstrip("\n").rsplit("\n", 1)[0]
     all_lines = prefix.split("\n")
     residuals_lines = [line for line in all_lines if line.startswith(RESIDUALS_LABEL)]
-    if len(residuals_lines) > 1 or (
-        residuals_lines
-        and (
+    if len(residuals_lines) > 1:
+        return None
+    if residuals_lines:
+        # Withheld APPROVED residuals are valid only in the exact footer emitted by build_comment:
+        # blank line, Withheld findings count, privacy notice, blank line, Residuals line, blank line.
+        if (
             opened
             or VERDICT_ALIASES.get(item["verdict"], item["verdict"]) != "APPROVED"
-            or RESIDUALS_LINE_RE.fullmatch(residuals_lines[0]) is None
-        )
-    ):
-        return None
-    readable = [line for line in all_lines if not line.startswith(RESIDUALS_LABEL)]
+            or len(all_lines) < 6
+            or all_lines[-6] != ""
+            or WITHHELD_FINDINGS_LINE_RE.fullmatch(all_lines[-5]) is None
+            or all_lines[-4] != WITHHELD_PRIVACY_LINE
+            or all_lines[-3] != ""
+            or RESIDUALS_LINE_RE.fullmatch(all_lines[-2]) is None
+            or all_lines[-1] != ""
+        ):
+            return None
+        readable = [*all_lines[:-2], all_lines[-1]]
+    else:
+        readable = all_lines
     header_prefix = "\n".join(readable)
     # These readable statements must agree with the terminal marker exactly,
     # once each. Substrings also admit negation, prefixed labels and conflicts.

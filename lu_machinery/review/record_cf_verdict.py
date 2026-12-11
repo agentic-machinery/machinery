@@ -325,13 +325,28 @@ def _not_json_constant(token: str) -> Any:
     raise ValueError(token)
 
 
-def _strings(value: Any) -> Iterator[str]:
-    """Every decoded string value in a JSON value, so escapes cannot disguise a declaration."""
+def _strings(value: Any, *, skip_finding_ids: bool = False) -> Iterator[str]:
+    """Every decoded string value in a JSON value, so escapes cannot disguise a declaration.
+
+    When ``skip_finding_ids`` is true (for a schema-validated ``code-review-findings.v1`` object),
+    valid ``_RESIDUAL_ID`` values in ``findings[*].id`` are excluded from declaration scanning
+    so namespaced IDs such as ``SECURITY_VERDICT:docs`` never masquerade as verdict declarations.
+    """
     if isinstance(value, str):
         yield value
     elif isinstance(value, dict):
-        for item in value.values():
-            yield from _strings(item)
+        for key, item in value.items():
+            if skip_finding_ids and key == "findings" and isinstance(item, list):
+                for finding in item:
+                    if isinstance(finding, dict):
+                        for fkey, fval in finding.items():
+                            if fkey == "id" and isinstance(fval, str) and _RESIDUAL_ID.fullmatch(fval) is not None:
+                                continue
+                            yield from _strings(fval)
+                    else:
+                        yield from _strings(finding)
+            else:
+                yield from _strings(item)
     elif isinstance(value, list):
         for item in value:
             yield from _strings(item)
@@ -479,6 +494,8 @@ def _security_signals(reply: str) -> _SecuritySignals:
         prose = _without_code_fences(_without_inline_json(reply), keep_unclosed=False)
     except (ValueError, RecursionError):
         return _UNDECIDABLE
+    structured = _structured_reply(reply)
+    structured_payload = structured[0] if structured is not None else None
     findings = tuple(dict.fromkeys(
         str(finding.get("id"))
         for value in values
@@ -487,7 +504,20 @@ def _security_signals(reply: str) -> _SecuritySignals:
         if isinstance(finding, Mapping) and finding.get("category") == SECURITY_CATEGORY
     ))
     return _SecuritySignals(
-        payload, (prose, *(string for value in values for string in _strings(value))), findings, reply,
+        payload,
+        (
+            prose,
+            *(
+                string
+                for value in values
+                for string in _strings(
+                    value,
+                    skip_finding_ids=structured_payload is not None and value == structured_payload,
+                )
+            ),
+        ),
+        findings,
+        reply,
     )
 
 
@@ -4128,8 +4158,6 @@ def record_finding_outcome(
     blocking = _blocking_finding_ids(reply)
     if finding_id is not None and blocking is None:
         raise RecordError("review reply has no structured findings: only code-review-findings.v1 findings take a label")
-    if finding_id is not None and finding_id not in (blocking or ()):
-        raise RecordError(f"finding {finding_id!r} is not a blocking finding of review {task_id}")
     repository, reviewed = task.get("repository"), task.get("worktree_base_sha")
     if not isinstance(repository, str) or not isinstance(reviewed, str) or not SHA.fullmatch(reviewed):
         raise RecordError(f"review {task_id} names no repository and reviewed head")
@@ -4149,13 +4177,16 @@ def record_finding_outcome(
         if runs != 1 and run_key not in requirements:
             raise RecordError(f"review task id {task_id} names {runs} runs in the task store: a label binds one run")
         # Honor the recorded outcome requirement so historical blocking P2s still require --finding,
-        # while rejections whose findings were all carried or follow-ups take a verdict label.
+        # while carried P2s and follow-ups from tracked rejections cannot be labelled as blocking findings.
         required = requirements.get(run_key)
         unresolved_blocking = (
             set(required) if required is not None else (blocking or frozenset()) - set(_follow_up_ids(reply))
         )
         if finding_id is None and unresolved_blocking:
             raise RecordError("pass --finding for each blocking finding of the published verdict")
+        allowed_finding_ids = set(required) if required is not None else (blocking or frozenset())
+        if finding_id is not None and finding_id not in allowed_finding_ids:
+            raise RecordError(f"finding {finding_id!r} is not a blocking finding of review {task_id}")
         published = [
             entry for entry in model_stats_rows.read_publications(task_root.parent)[0].get(task_id, [])
             if entry["pr"] == pr_number and entry["head"] == reviewed and entry["verdict"] in REJECTED
@@ -4322,7 +4353,17 @@ def _store_contests(task_root: Path, task_id: str, reply: str, *,
         if record.get("worktree_base_sha") != target["head"] or _normalized_started(record) != target_started:
             return (f"not stored: unresolved: the task record of {target['task_id']} is not the run published at "
                     f"{target['head'][:12]}")
-        blocking = _blocking_finding_ids(target_reply) or frozenset()
+        requirements, _ = model_stats_rows.read_verdict_outcomes(task_root.parent)
+        target_started_at = model_stats_rows.timestamp(target_started)
+        required = (
+            requirements.get((
+                target["task_id"], repository_identity(target["repository"]),
+                target["pr"], target["head"], target_started_at,
+            ))
+            if target_started_at is not None
+            else None
+        )
+        blocking = frozenset(required) if required is not None else (_blocking_finding_ids(target_reply) or frozenset())
         matched = [finding_id for finding_id in contested if finding_id in blocking]
         unmatched = [finding_id for finding_id in contested if finding_id not in blocking]
         if not matched:
@@ -4412,6 +4453,7 @@ def _store_resolutions(
         if not earlier:
             return None
         before, _ = model_stats_rows.read_finding_resolutions(task_root.parent)
+        requirements, _ = model_stats_rows.read_verdict_outcomes(task_root.parent)
         entries: list[dict[str, Any]] = []
         # Track each target's evaluated finding keys in order so the receipt reports what the ledger retained.
         evaluated: list[tuple[str, list[tuple[str, tuple[str, int | str, int, str, str, datetime]]]]] = []
@@ -4449,6 +4491,12 @@ def _store_resolutions(
                 skipped.append(f"{target['task_id']} (invalid start timestamp)")
                 continue
             repo_id = repository_identity(target["repository"])
+            required = requirements.get((target["task_id"], repo_id, target["pr"], target["head"], target_started_at))
+            if required is not None:
+                required_set = frozenset(required)
+                findings = tuple(item for item in findings if item[0] in required_set)
+                if not findings:
+                    continue
             if target["head"] not in diff_cache:
                 diff_cache[target["head"]] = _diff_changed_paths(review_root, target["head"], head)
             changed = diff_cache[target["head"]]

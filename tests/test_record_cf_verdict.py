@@ -1948,7 +1948,7 @@ def test_record_stores_a_contest_only_against_the_previous_blocking_round(monkey
     def stored_contests():
         return [line for line in _outcomes(tmp_path) if line["kind"] == "contest"]
 
-    first = publish("review-one", _blocking_reply(["P1", "P2", "P3"]), "1" * 40)
+    first = publish("review-one", _blocking_reply(["P1", "P1", "P3"]), "1" * 40)
     assert "outcome_contests" not in first
     # Every fake comment has the same GitHub time: the PR's comment order is the round order.
     second = publish("review-two", _blocking_reply(

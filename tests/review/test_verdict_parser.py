@@ -621,16 +621,21 @@ def test_critical_withheld_approval_posts_residuals_and_keeps_reply_private(
         lambda *_a, **_k: facts_for({"xai"}, changed_paths=("lu_machinery/review/record_cf_verdict.py",)),
     )
     carried_p2 = _p2_finding("Authorship:docs", priority="P2", path="lu_machinery/common/helper.py")
+    sec_kw_p2 = {
+        **_p2_finding("SECURITY_VERDICT:docs", priority="P2", path="lu_machinery/common/helper.py"),
+        "title": "Minor docs mismatch",
+        "body": "Medium-severity defect body.",
+    }
     p1_follow_up = {
         **_p2_finding("Review:follow-up", priority="P1", path="lu_machinery/common/helper.py"),
         "origin": None,
     }
     reply = _p2_reply(
-        [carried_p2, p1_follow_up],
+        [carried_p2, sec_kw_p2, p1_follow_up],
         correctness="correct",
         explanation=(
             f"{recorder.SECURITY_ATTESTATION}\n"
-            "Critical approval carrying P2 Authorship:docs and P1 follow-up Review:follow-up."
+            "Critical approval carrying two P2s and one P1 follow-up."
         ),
     )
     write_task(
@@ -644,12 +649,12 @@ def test_critical_withheld_approval_posts_residuals_and_keeps_reply_private(
 
     result = recorder.record("review-one", pr_number=42, task_root=tasks, lock_root=tmp_path / "locks")
     assert result["verdict"] == "APPROVED"
-    assert result["residuals"] == ["Authorship:docs", "Review:follow-up"]
+    assert result["residuals"] == ["Authorship:docs", "SECURITY_VERDICT:docs", "Review:follow-up"]
     assert result["follow_ups"] == ["Review:follow-up"]
     body = comments[0]["body"]
-    assert "Withheld findings: 2\n" in body
+    assert "Withheld findings: 3\n" in body
     assert "Findings are held privately.\n" in body
-    assert "Residuals: Authorship:docs (P2), Review:follow-up (P1)\n" in body
+    assert "Residuals: Authorship:docs (P2), SECURITY_VERDICT:docs (P2), Review:follow-up (P1)\n" in body
     assert "<details>" not in body
     assert "Medium-severity defect body." not in body
     assert sweep.parse_marker(body) is not None
@@ -659,18 +664,55 @@ def test_critical_withheld_approval_posts_residuals_and_keeps_reply_private(
     republished = recorder.republish_withheld("review-one", pr_number=42, task_root=tasks, lock_root=tmp_path / "locks")
     assert republished["comment"] == "posted"
     assert (
-        "Residuals: Authorship:docs (P2), Review:follow-up (P1)\n" in comments[-1]["body"]
+        "Residuals: Authorship:docs (P2), SECURITY_VERDICT:docs (P2), Review:follow-up (P1)\n" in comments[-1]["body"]
         and "<details>" in comments[-1]["body"]
     )
 
     legacy_comments = [
-        {**comments[0], "body": body.replace("Residuals: Authorship:docs (P2), Review:follow-up (P1)\n\n", "")}
+        {
+            **comments[0],
+            "body": body.replace(
+                "Residuals: Authorship:docs (P2), SECURITY_VERDICT:docs (P2), Review:follow-up (P1)\n\n", ""
+            ),
+        }
     ]
     monkeypatch.setattr(recorder.GitHubAdapter, "comments", lambda _self, _repo, _pr: legacy_comments)
     legacy_republished = recorder.republish_withheld(
         "review-one", pr_number=42, task_root=tasks, lock_root=tmp_path / "locks",
     )
     assert legacy_republished["comment"] == "posted"
+
+    # An unpromoted rejection with SECURITY_VERDICT: PASS and carried SECURITY_VERDICT:docs also upgrades cleanly,
+    # whereas a genuine security-category finding or SECURITY_VERDICT: FAIL in body still refuses approval (F6).
+    upgrade_reply = _p2_reply(
+        [sec_kw_p2],
+        correctness="incorrect",
+        explanation=f"{recorder.SECURITY_ATTESTATION}\nOnly carried P2 remains.",
+    )
+    assert recorder._security_signals(upgrade_reply).open is False
+    assert recorder._signed_off(upgrade_reply, recorder._security_signals(upgrade_reply)) is True
+    assert recorder._completion_refusal(upgrade_reply, allow_p3_only=True, carry_p2=True) is None
+    recorder._require_security_approval(upgrade_reply, critical=True, critical_seat=True, inherited=())
+
+    real_sec_finding = {**sec_kw_p2, "category": "security"}
+    real_sec_reply = _p2_reply(
+        [real_sec_finding],
+        correctness="correct",
+        explanation=f"{recorder.SECURITY_ATTESTATION}\nReal security finding.",
+    )
+    assert recorder._security_signals(real_sec_reply).open is True
+    assert recorder._security_signals(real_sec_reply).security_findings == ("SECURITY_VERDICT:docs",)
+    with pytest.raises(RecordError, match="SECURITY_APPROVAL_REFUSED"):
+        recorder._require_security_approval(real_sec_reply, critical=True, critical_seat=True, inherited=())
+
+    fail_in_body_reply = _p2_reply(
+        [{**sec_kw_p2, "body": "SECURITY_VERDICT: FAIL in finding body."}],
+        correctness="correct",
+        explanation=f"{recorder.SECURITY_ATTESTATION}\nBody carries FAIL.",
+    )
+    assert recorder._security_signals(fail_in_body_reply).open is True
+    with pytest.raises(RecordError, match="SECURITY_APPROVAL_REFUSED"):
+        recorder._require_security_approval(fail_in_body_reply, critical=True, critical_seat=True, inherited=())
 
 
 @pytest.mark.usefixtures("configured_roots", "recorder_matcher", "agent_runtime_roots")
@@ -751,3 +793,101 @@ def test_historical_blocking_p2_readback_and_outcome_honor_recorded_disposition(
     by_id = {item["finding_id"]: item for item in mixed_readback["findings"]}
     assert by_id["F1"].get("carried") is True
     assert "carried" not in by_id["F2"]
+
+
+@pytest.mark.usefixtures("configured_roots", "recorder_matcher", "agent_runtime_roots")
+def test_carried_p2_in_rejection_excluded_from_finding_outcomes_contests_and_resolutions(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    """Defect class: outcome labeling, contest matching, and automatic diff resolutions treat a carried P2 from a
+    tracked rejection as a blocking finding, accepting --finding for it, matching CONTEST against it, or writing a
+    spurious refuted resolution when its file stays untouched (#2540 F7)."""
+    import dataclasses
+    import os
+    import subprocess
+
+    repo = tmp_path / "synthetic-repo"
+    repo.mkdir()
+    git_env = {
+        "PATH": os.environ.get("PATH", ""),
+        "GIT_AUTHOR_NAME": "Test",
+        "GIT_AUTHOR_EMAIL": "test@example.invalid",
+        "GIT_COMMITTER_NAME": "Test",
+        "GIT_COMMITTER_EMAIL": "test@example.invalid",
+        "GIT_CONFIG_NOSYSTEM": "1",
+        "GIT_CONFIG_GLOBAL": str(tmp_path / "empty-gitconfig"),
+    }
+
+    def git(*args: str) -> str:
+        return subprocess.run(
+            ["git", "-C", str(repo), *args], env=git_env, capture_output=True, text=True, check=True, timeout=30,
+        ).stdout.strip()
+
+    git("init", "-b", "main")
+    (repo / "a.py").write_text("x = 1\n", encoding="utf-8")
+    (repo / "b.py").write_text("y = 1\n", encoding="utf-8")
+    git("add", "a.py", "b.py")
+    git("commit", "-m", "initial")
+    head1 = git("rev-parse", "HEAD")
+
+    (repo / "a.py").write_text("x = 2\n", encoding="utf-8")
+    git("add", "a.py")
+    git("commit", "-m", "fix a.py only; b.py stays untouched for carried P2")
+    head2 = git("rev-parse", "HEAD")
+
+    head_state = {"sha": head1}
+    tasks, _comments, _calls = _setup_p2_carry_record(monkeypatch, tmp_path)
+    monkeypatch.setattr(recorder, "_review_repository_root", lambda *_a, **_k: repo)
+    monkeypatch.setattr(recorder, "_pr", lambda *_a, **_k: {
+        "number": 42, "headRefName": "codex/42", "headRefOid": head_state["sha"], "state": "OPEN",
+    })
+    monkeypatch.setattr(
+        recorder,
+        "pr_review_facts",
+        lambda *_a, **_k: dataclasses.replace(
+            facts_for({"anthropic"}, changed_paths=("a.py", "b.py")), head_sha=head_state["sha"],
+        ),
+    )
+
+    r1_reply = _p2_reply([
+        _p2_finding("F1", priority="P1", path="a.py"),
+        _p2_finding("F2", priority="P2", path="b.py"),
+    ])
+    write_task(
+        tasks, task_id="rev-r1", worktree_base_sha=head1, reply=r1_reply, review_profile="code", pr=42,
+        started_at="2026-09-23T12:00:00.000001+00:00",
+    )
+    r1 = recorder.record("rev-r1", pr_number=42, task_root=tasks, lock_root=tmp_path / "locks")
+    assert r1["verdict"] == "CHANGES_REQUESTED"
+
+    # Carried P2 F2 is excluded from recorded blocking IDs: explicit --finding F2 must be refused.
+    with pytest.raises(RecordError, match="not a blocking finding"):
+        recorder.record_finding_outcome(
+            "rev-r1", pr_number=42, finding_id="F2", label="fixed", evidence=None, task_root=tasks,
+        )
+    assert recorder.record_finding_outcome(
+        "rev-r1", pr_number=42, finding_id="F1", label="fixed", evidence=None, task_root=tasks,
+    )["status"] == "recorded"
+
+    # Round 2 approves on head2 (a.py fixed, b.py untouched) and mentions CONTEST for both F1 and carried F2.
+    head_state["sha"] = head2
+    r2_reply = _p2_reply(
+        [],
+        correctness="correct",
+        explanation="F1 resolved.\nCONTEST F1: check label\nCONTEST F2: carried P2 must not match",
+    )
+    write_task(
+        tasks, task_id="rev-r2", worktree_base_sha=head2, reply=r2_reply, review_profile="code", pr=42,
+        started_at="2026-09-23T12:10:00.000001+00:00",
+    )
+    r2 = recorder.record("rev-r2", pr_number=42, task_root=tasks, lock_root=tmp_path / "locks")
+    assert r2["verdict"] == "APPROVED"
+    assert r2["outcome_contests"] == "stored against rev-r1: F1; unmatched: F2"
+    assert r2["finding_resolutions"] == "stored against rev-r1: F1=confirmed"
+
+    # Readback keeps F2 carried and pending (never falsely refuted by the untouched b.py diff).
+    readback = recorder.read_verdict("rev-r1", pr_number=42, task_root=tasks)
+    by_id = {item["finding_id"]: item for item in readback["findings"]}
+    assert by_id["F1"]["outcome"] == "contested" and by_id["F1"]["source"] == "contested_label"
+    assert by_id["F2"]["carried"] is True
+    assert by_id["F2"]["outcome"] == "pending" and by_id["F2"]["source"] == "none"

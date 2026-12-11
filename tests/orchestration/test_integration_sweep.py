@@ -471,6 +471,45 @@ def test_parse_marker_accepts_withheld_approved_residuals_and_refuses_misplaced_
         }
         assert sweep.parse_marker(tampered["body"]) is None, f"should reject tampered line {bad_line!r}"
 
+    # Misplaced Residuals: inside a withheld comment (before Withheld findings, missing count/privacy notice,
+    # or missing blank-line footer delimiters) must fail closed.
+    misplaced_cases = (
+        (
+            "before_withheld_block",
+            withheld_approved["body"]
+            .replace("\nResiduals: F1 (P2), F2 (P1)\n", "\n")
+            .replace("Task id: review-withheld-ok\n", "Task id: review-withheld-ok\nResiduals: F1 (P2), F2 (P1)\n"),
+        ),
+        (
+            "missing_withheld_count",
+            withheld_approved["body"].replace("Withheld findings: 2\n", ""),
+        ),
+        (
+            "missing_privacy_notice",
+            withheld_approved["body"].replace("Findings are held privately.\n", ""),
+        ),
+        (
+            "missing_blank_after_privacy",
+            withheld_approved["body"].replace(
+                "Findings are held privately.\n\nResiduals: F1 (P2), F2 (P1)\n",
+                "Findings are held privately.\nResiduals: F1 (P2), F2 (P1)\n",
+            ),
+        ),
+        (
+            "missing_blank_before_marker",
+            withheld_approved["body"].replace(
+                "Residuals: F1 (P2), F2 (P1)\n\n<!-- cf-verdict",
+                "Residuals: F1 (P2), F2 (P1)\n<!-- cf-verdict",
+            ),
+        ),
+        (
+            "missing_blank_before_withheld_count",
+            withheld_approved["body"].replace("\n\nWithheld findings: 2\n", "\nWithheld findings: 2\n"),
+        ),
+    )
+    for label, bad_body in misplaced_cases:
+        assert sweep.parse_marker(bad_body) is None, f"should reject misplaced residuals ({label})"
+
 
 def test_parse_marker_withheld_approved_residuals_with_header_keywords_and_colons_roundtrip():
     """Defect class: integration_sweep.parse_marker header keyword and statement scans misclassify valid
@@ -500,6 +539,7 @@ def test_parse_marker_withheld_approved_residuals_with_header_keywords_and_colon
         "Chunk",
         "Second",
         "Shared",
+        "SECURITY_VERDICT",
     )
     priorities = ("P0", "P1", "P2", "P3")
     generated_ids: list[str] = []
