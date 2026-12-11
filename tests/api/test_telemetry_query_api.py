@@ -728,3 +728,1148 @@ assert.match(xssHtml, /&lt;img src=x onerror=alert\(1\)&gt;/);
         timeout=30,
     )
     assert ran.returncode == 0, ran.stdout + ran.stderr
+
+
+def test_telemetry_page_failure_first_source_age_unknown_and_gemini_labels() -> None:
+    """Defect class: telemetry.html buries failures below a blank picker, wraps 6 pipeline stages onto
+    multiple rows or drops horizontal scrolling at mobile widths (F10), hides per-dataset source/age metadata,
+    conflates missing telemetry coverage with healthy zero counts (F13), omits model-stats provenance on weekly
+    process report metrics/bottlenecks (F14), omits clickable filters beyond 10 failure codes (F15), coerces
+    missing counts to 0, or prints raw 'agy' / 'Slice 4' labels."""
+    import http.server
+    import os
+    import shutil
+    import tempfile
+    import threading
+
+    dashboards = machinery_path("api/dashboards")
+    html = (dashboards / "telemetry.html").read_text(encoding="utf-8")
+
+    # Layout order: What failed (#errors) leads before Task trace (#picker) and Recent tasks (#tasks).
+    errors_pos = html.index('id="errors"')
+    picker_pos = html.index('id="picker"')
+    tasks_pos = html.index('id="tasks"')
+    assert errors_pos < picker_pos < tasks_pos
+    assert "Slice 4" not in html
+
+    # F7/F10: Render the ACTUAL production telemetry.html (real renderTrace(), machinery.css, machinery.js)
+    # in headless Chrome inside real 1280px and 390px iframes using a short isolated temp dir so Chrome
+    # runs reliably under deep managed pytest scratch paths without socket-path overflow.
+    chrome = (
+        shutil.which("google-chrome")
+        or shutil.which("chromium")
+        or shutil.which("chromium-browser")
+        or ("/opt/google/chrome/chrome" if Path("/opt/google/chrome/chrome").is_file() else None)
+    )
+    assert chrome is not None, "headless browser binary required for computed pipeline layout check"
+
+    telemetry_bytes = html.replace("__MACHINERY_NAV__", "").encode("utf-8")
+    css_bytes = (dashboards / "machinery.css").read_bytes()
+    js_bytes = (dashboards / "machinery.js").read_bytes()
+    trace_payload = json.dumps({
+        "caller_scope": "trusted",
+        "provenance": {"source": ["telemetry-event.v2:public"]},
+        "freshness": {"events_last_ts": "2026-12-11T10:00:00+00:00", "dataset_last_ts": "2026-12-11T10:00:00+00:00"},
+        "denominators": {"events_considered": 6, "log_complete": True},
+        "result": {
+            "task_id": "t-layout",
+            "stages": {
+                "admission": "ok", "run": "ok", "review": "ok",
+                "ci": "ok", "merge_group": "ok", "landing": "ok",
+            },
+            "failed_stage": None,
+            "unknown_stages": [],
+            "unknown_reasons": {},
+            "prs": [],
+            "timeline": [],
+            "timeline_total": 0,
+            "runs": [],
+            "records": None,
+        },
+    }).encode("utf-8")
+    empty_errors = json.dumps({
+        "caller_scope": "trusted",
+        "provenance": {"source": ["telemetry-event.v2:public"]},
+        "freshness": {"events_last_ts": None, "dataset_last_ts": None},
+        "denominators": {"events_considered": 0, "events_read": 0, "log_complete": True, "log_loss": {}},
+        "result": {
+            "failures_by_stage": {}, "failures_by_code": {}, "unknown_by_stage": {}, "unknown_by_reason": {},
+            "review_outcomes": {"approved": 0, "changes_requested": 0, "unrecorded": 0}, "delegated": 0,
+            "failures": [], "failures_total": 0, "filter": {"stage": None, "failure_code": None}, "events_by_host": {},
+        },
+    }).encode("utf-8")
+    empty_cap = json.dumps({
+        "caller_scope": "trusted",
+        "provenance": {"source": ["telemetry-event.v2:public"]},
+        "freshness": {"events_last_ts": None, "dataset_last_ts": None},
+        "denominators": {"events_considered": 0, "log_complete": True},
+        "result": {"state": "unknown", "settlements_by_host": {}},
+    }).encode("utf-8")
+    empty_servers = json.dumps({
+        "availability": "ok",
+        "provenance": {"source": ["prometheus:node"]},
+        "result": {"servers": []},
+    }).encode("utf-8")
+    empty_tasks = json.dumps({
+        "caller_scope": "trusted",
+        "provenance": {"source": ["telemetry-event.v2:public"]},
+        "freshness": {"events_last_ts": None, "dataset_last_ts": None},
+        "denominators": {"events_considered": 0, "log_complete": True},
+        "result": {"tasks": [], "host_ids": [], "total_tasks": 0, "tasks_truncated": False},
+    }).encode("utf-8")
+    probe_host = (
+        b"<!doctype html><html><head><meta charset='utf-8'></head><body style='margin:0'>"
+        b"<iframe id='desktop' src='/telemetry?task_id=t-layout' style='width:1280px;height:900px;border:0'></iframe>"
+        b"<iframe id='mobile' src='/telemetry?task_id=t-layout' style='width:390px;height:900px;border:0'></iframe>"
+        b"<pre id='probe-out'></pre>"
+        b"<script>"
+        b"function measure(id) {"
+        b"  const f = document.getElementById(id);"
+        b"  const win = f && f.contentWindow;"
+        b"  const doc = f && f.contentDocument;"
+        b"  if (!win || !doc) return null;"
+        b"  const p = doc.querySelector('.pipeline');"
+        b"  const stages = p ? Array.from(p.querySelectorAll('.pstage')) : [];"
+        b"  if (!p || !stages.length) return null;"
+        b"  const cs = win.getComputedStyle(p);"
+        b"  return {"
+        b"    innerWidth: win.innerWidth,"
+        b"    count: stages.length,"
+        b"    tops: stages.map(el => Math.round(el.getBoundingClientRect().top)),"
+        b"    overflowX: cs.overflowX,"
+        b"    scrollWidth: p.scrollWidth,"
+        b"    clientWidth: p.clientWidth"
+        b"  };"
+        b"}"
+        b"function tryFinish() {"
+        b"  const d = measure('desktop');"
+        b"  const m = measure('mobile');"
+        b"  if (d && m) {"
+        b"    document.getElementById('probe-out').textContent = JSON.stringify({desktop: d, mobile: m});"
+        b"    return true;"
+        b"  }"
+        b"  return false;"
+        b"}"
+        b"function watchFrame(id) {"
+        b"  const f = document.getElementById(id);"
+        b"  const attach = () => {"
+        b"    if (tryFinish()) return;"
+        b"    const doc = f.contentDocument;"
+        b"    if (doc && doc.body) {"
+        b"      const obs = new MutationObserver(() => { if (tryFinish()) obs.disconnect(); });"
+        b"      obs.observe(doc.body, {childList: true, subtree: true});"
+        b"    }"
+        b"  };"
+        b"  f.addEventListener('load', attach);"
+        b"  if (f.contentDocument && f.contentDocument.readyState === 'complete') attach();"
+        b"}"
+        b"watchFrame('desktop');"
+        b"watchFrame('mobile');"
+        b"</script></body></html>"
+    )
+
+    class _FixtureHandler(http.server.BaseHTTPRequestHandler):
+        def do_GET(self) -> None:
+            path = self.path.split("?", 1)[0]
+            routes: dict[str, tuple[str, bytes]] = {
+                "/probe": ("text/html; charset=utf-8", probe_host),
+                "/telemetry": ("text/html; charset=utf-8", telemetry_bytes),
+                "/machinery.css": ("text/css; charset=utf-8", css_bytes),
+                "/machinery.js": ("application/javascript; charset=utf-8", js_bytes),
+                "/api/telemetry/v1/trace": ("application/json", trace_payload),
+                "/api/telemetry/v1/errors": ("application/json", empty_errors),
+                "/api/telemetry/v1/capacity": ("application/json", empty_cap),
+                "/api/telemetry/v1/servers": ("application/json", empty_servers),
+                "/api/telemetry/v1/tasks": ("application/json", empty_tasks),
+                "/api/telemetry/v1/tests": ("application/json", b"{}"),
+                "/api/telemetry/v1/triggers": ("application/json", b"{}"),
+                "/api/ops/v1/owner-waits": ("application/json", b'{"items":[]}'),
+                "/api/meta": ("application/json", b"{}"),
+            }
+            if path.startswith("/api/telemetry/v1/trace/"):
+                path = "/api/telemetry/v1/trace"
+            if path in routes:
+                ctype, payload = routes[path]
+                self.send_response(200)
+                self.send_header("Content-Type", ctype)
+                self.send_header("Content-Length", str(len(payload)))
+                self.end_headers()
+                self.wfile.write(payload)
+            else:
+                self.send_response(404)
+                self.end_headers()
+
+        def log_message(self, format: str, *args: object) -> None:
+            return
+
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _FixtureHandler)
+    port = server.server_address[1]
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        with tempfile.TemporaryDirectory(dir="/tmp", prefix="ct_") as short_dir:
+            chrome_env = {**os.environ, "TMPDIR": short_dir, "XDG_CONFIG_HOME": short_dir, "XDG_CACHE_HOME": short_dir}
+            dom_run = subprocess.run(
+                [
+                    chrome,
+                    "--headless=new",
+                    "--disable-gpu",
+                    "--no-sandbox",
+                    f"--user-data-dir={short_dir}/u",
+                    "--window-size=1400,1900",
+                    "--virtual-time-budget=5000",
+                    "--dump-dom",
+                    f"http://127.0.0.1:{port}/probe",
+                ],
+                capture_output=True,
+                text=True,
+                env=chrome_env,
+                check=False,
+                timeout=30,
+            )
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=5)
+    assert dom_run.returncode == 0, dom_run.stderr
+    out_match = re.search(r"<pre[^>]*id=\"probe-out\"[^>]*>([\s\S]*?)</pre>", dom_run.stdout)
+    assert out_match is not None and out_match.group(1).strip(), dom_run.stdout
+    measured = json.loads(out_match.group(1))
+    desktop, mobile = measured["desktop"], measured["mobile"]
+    assert desktop["innerWidth"] == 1280, desktop
+    assert mobile["innerWidth"] == 390, mobile
+    for label, view in (("desktop", desktop), ("mobile", mobile)):
+        assert view["count"] == 6, f"{label}: {view}"
+        assert max(view["tops"]) - min(view["tops"]) <= 1, f"{label}: {view}"
+    assert mobile["scrollWidth"] > mobile["clientWidth"], mobile
+    assert mobile["overflowX"] in {"auto", "scroll"}, mobile
+
+    node_script = r"""
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const path = require('node:path');
+const M = require(process.argv[1]);
+const html = fs.readFileSync(path.join(path.dirname(process.argv[1]), 'telemetry.html'), 'utf8');
+const marker = '<script src="/machinery.js"></script>';
+const after = html.slice(html.indexOf(marker) + marker.length);
+const inline = after.slice(after.indexOf('<script>') + '<script>'.length, after.indexOf('</script>'));
+const body = inline.slice(0, inline.indexOf('\nbindTelemetryPage();'));
+const ui = new Function('Machinery', body + '\nreturn {state, sectionAgeLabel, renderTrace, renderTasks, renderErrors, renderChips, renderDeployCheck, renderProcessReport, displayAgent};')(M);
+
+function cellsByLabel(fragment, label) {
+  const results = [];
+  const tdRe = /<td\b([^>]*)>([\s\S]*?)<\/td>/g;
+  for (const m of fragment.matchAll(tdRe)) {
+    const attrs = m[1];
+    const lblMatch = attrs.match(/\bdata-label="([^"]*)"/);
+    if (lblMatch && lblMatch[1] === label) {
+      results.push({attrs, text: m[2].replace(/<[^>]+>/g, '').trim()});
+    }
+  }
+  return results;
+}
+
+// 1. Source, denominator, and age shown per dataset; missing delegated/unknown stay unknown (never 0).
+const errorsDoc = {
+  caller_scope: 'trusted',
+  provenance: {source: ['telemetry-event.v2:public']},
+  freshness: {events_last_ts: '2026-12-11T10:00:00+00:00'},
+  denominators: {events_considered: 42, log_complete: true},
+  result: {
+    failures_by_stage: {admission: 2, ci: 1},
+    failures_by_code: {'admission:admission_capacity': 2, 'ci:failure': 1},
+    unknown_by_stage: {ci: 1},
+    unknown_by_reason: {missing_junit: 1},
+    review_outcomes: {approved: 3},
+    delegated: null,
+    failures: [
+      {ts: '2026-12-11T10:00:00+00:00', stage: 'admission', event_type: 'task.settled', outcome: 'failed', task_id: 't-adm', agent: 'agy', model: 'gemini-4-neon', never_started_reason: 'admission_capacity', failure_code: 'admission_capacity'},
+      {ts: '2026-12-11T09:59:00+00:00', stage: 'ci', event_type: 'ci.result', outcome: 'failed', task_id: 't-ci', conclusion: 'failure', failure_code: 'failure'},
+      {ts: '2026-12-11T09:58:00+00:00', stage: 'run', event_type: 'task.settled', outcome: 'failed', task_id: 't-to', status: 'timeout', failure_code: 'reason_unknown'},
+    ],
+  },
+};
+const capacityDoc = {
+  caller_scope: 'trusted',
+  provenance: {source: ['telemetry-event.v2:public']},
+  freshness: {events_last_ts: '2026-12-11T09:55:00+00:00'},
+  denominators: {events_considered: 12, log_complete: true},
+  result: {state: 'observed', settlements: 12, admitted: 10, constraint_recorded: 2, unknown: 0, constraints: {admission_capacity: 2}},
+};
+const errHtml = ui.renderErrors(errorsDoc, null, capacityDoc, null);
+assert.match(errHtml, /Failures — Source: telemetry-event\.v2:public/);
+assert.match(errHtml, /Considered: 42 events/);
+assert.match(errHtml, /Latest event: 2026-12-11 10:00Z/);
+assert.match(errHtml, /Latest event: 2026-12-11 09:55Z/);
+assert.match(errHtml, /missing_junit/);
+assert.match(errHtml, /<li><span>delegated<\/span><span class="val">unknown<\/span><\/li>/);
+assert.match(errHtml, /Gemini \/ gemini-4-neon/);
+assert.doesNotMatch(errHtml, /agy \/ gemini-4-neon/);
+
+// F1: Absent events_last_ts on a populated window reports unknown event age (never "no events in window").
+const populatedMissingTs = {
+  generated_at: '2026-12-11T10:05:00+00:00',
+  freshness: {events_last_ts: null},
+  denominators: {events_considered: 23},
+};
+const popLabel = ui.sectionAgeLabel(populatedMissingTs, 'Loading', Date.parse('2026-12-11T10:06:00Z'));
+assert.match(popLabel, /Event age unknown/);
+assert.doesNotMatch(popLabel, /no events in window/i);
+const emptyWin = {
+  generated_at: '2026-12-11T10:05:00+00:00',
+  freshness: {events_last_ts: null},
+  denominators: {events_considered: 0},
+};
+assert.match(ui.sectionAgeLabel(emptyWin, 'Loading', Date.parse('2026-12-11T10:06:00Z')), /No events in window/);
+
+// 2. Stage and failure-code click filters narrow the failures table cleanly (honoring backend failure_code first).
+const ciOnlyHtml = ui.renderErrors(errorsDoc, null, null, null, {stage: 'ci'});
+assert.match(ciOnlyHtml, /Filtered by stage: CI/);
+assert.match(ciOnlyHtml, /t-ci/);
+assert.doesNotMatch(ciOnlyHtml, /t-adm/);
+
+const codeOnlyHtml = ui.renderErrors(errorsDoc, null, null, null, {code: 'admission:admission_capacity'});
+assert.match(codeOnlyHtml, /Filtered by code: admission:admission_capacity/);
+assert.match(codeOnlyHtml, /t-adm/);
+assert.doesNotMatch(codeOnlyHtml, /t-ci/);
+
+const backendCodeHtml = ui.renderErrors(errorsDoc, null, null, null, {code: 'run:reason_unknown'});
+assert.match(backendCodeHtml, /t-to/);
+assert.doesNotMatch(backendCodeHtml, /t-adm/);
+
+// 3. Missing review_rounds renders unknown (never 0) and raw 'agy' displays as Gemini while staying searchable.
+const tasksDoc = {
+  caller_scope: 'trusted',
+  provenance: {source: ['telemetry-event.v2:public']},
+  freshness: {},
+  denominators: {events_considered: 1, log_complete: true},
+  result: {
+    total_tasks: 1,
+    tasks_truncated: false,
+    tasks: [{
+      task_id: 't-gem',
+      last_ts: '2026-12-11T10:00:00+00:00',
+      host_id: 'host-a',
+      visibility: 'public',
+      repo: 'machinery',
+      agent: 'agy',
+      model: 'gemini-4-neon',
+      stages: {run: 'ok'},
+      review_rounds: null,
+      status: 'done',
+    }],
+  },
+};
+const tasksHtml = ui.renderTasks(tasksDoc, null, {search: 'gemini', mode: 'all'});
+assert.match(tasksHtml, /Event age: unknown/);
+assert.match(tasksHtml, /Gemini \/ gemini-4-neon/);
+const reviewCells = cellsByLabel(tasksHtml, 'Reviews');
+assert.equal(reviewCells.length, 1);
+assert.equal(reviewCells[0].text, 'unknown');
+assert.match(ui.renderTasks(tasksDoc, null, {search: 'agy', mode: 'all'}), /t-gem/);
+
+// 4. Missing candidate_only_failures and deploy judged/failed stay unknown (never 0) + subpanels show own source/age.
+const traceUnknownHtml = ui.renderTrace(
+  {
+    caller_scope: 'trusted',
+    provenance: {source: ['telemetry-event.v2:public']},
+    freshness: {events_last_ts: '2026-12-11T10:00:00+00:00'},
+    result: {task_id: 't-tr', stages: {run: 'ok'}, failed_stage: null, unknown_stages: [], prs: [{repo: 'pub', number: 7}], timeline: []},
+  },
+  null,
+  {
+    taskId: 't-tr',
+    testsTarget: {repo: 'pub', runId: 55, runAttempt: 1},
+    testsDoc: {
+      provenance: {source: ['telemetry-event.v2:public']},
+      freshness: {events_last_ts: '2026-12-11T09:41:00+00:00'},
+      result: {evidence: 'exact_attempt_junit', run_attempt: 1, recorded_attempts: [1], conclusion: 'success', ci_binding: 'exact', failing_tests: []},
+    },
+    triggersDoc: {
+      provenance: {source: ['telemetry-event.v2:public']},
+      freshness: {events_last_ts: '2026-12-11T09:42:00+00:00'},
+      result: {
+        heads: [{head_sha: 'a'.repeat(40), evidence: 'exact_pass', review_rounds: [], ci_runs: 1, ci_bindings: {exact: 1}, triggering_runs: [], candidate_only_failures: null}],
+      },
+    },
+    taskCapacityDoc: {
+      provenance: {source: ['telemetry-event.v2:public']},
+      freshness: {events_last_ts: '2026-12-11T09:43:00+00:00'},
+      result: {latest: 'admitted', attempts: [{ts: '2026-12-11T09:43:00+00:00', host_id: 'host-a', run_nonce: 'n1', status: 'done', admission: 'admitted'}]},
+    },
+  },
+);
+assert.match(traceUnknownHtml, /Latest event: 2026-12-11 09:41Z/);
+assert.match(traceUnknownHtml, /Latest event: 2026-12-11 09:42Z/);
+assert.match(traceUnknownHtml, /Latest event: 2026-12-11 09:43Z/);
+const candCells = cellsByLabel(traceUnknownHtml, 'Candidate-only failures');
+assert.equal(candCells.length, 1);
+assert.equal(candCells[0].text, 'unknown');
+
+const deployUnknownHtml = ui.renderDeployCheck({
+  caller_scope: 'trusted',
+  provenance: {source: ['telemetry-event.v2:public']},
+  generated_at: '2026-12-11T10:05:00+00:00',
+  result: {verdict: 'insufficient_data', live_revision: null, live_revision_state: 'unknown', min_samples: 5, baseline: {}, after: {}, new_failure_codes: []},
+}, null);
+assert.match(deployUnknownHtml, /Source: telemetry-event\.v2:public/);
+assert.deepEqual(cellsByLabel(deployUnknownHtml, 'Judged').map(c => c.text), ['unknown', 'unknown']);
+assert.deepEqual(cellsByLabel(deployUnknownHtml, 'Failed').map(c => c.text), ['unknown', 'unknown']);
+
+// F13a: Missing telemetry coverage (empty store, log_complete=false) keeps cards, heading, and chip unknown (never 0).
+const stripTags = s => s.replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim();
+const missingCovDoc = {
+  caller_scope: 'trusted',
+  provenance: {source: ['telemetry-event.v2:public']},
+  freshness: {events_last_ts: null, dataset_last_ts: null},
+  denominators: {events_read: 0, events_considered: 0, log_complete: false, log_loss: {public: null}},
+  result: {
+    failures_by_stage: {}, failures_by_code: {}, unknown_by_stage: {}, unknown_by_reason: {},
+    review_outcomes: {approved: 0, changes_requested: 0, unrecorded: 0}, delegated: 0,
+    failures_total: 0, filter: {stage: null, failure_code: null}, failures: [],
+  },
+};
+const missingCovHtml = ui.renderErrors(missingCovDoc, null, null, null);
+assert.doesNotMatch(missingCovHtml, /kpi-card ok/);
+assert.doesNotMatch(missingCovHtml, /All outcomes classified/);
+assert.match(missingCovHtml, /Telemetry coverage unknown/);
+assert.match(stripTags(missingCovHtml), /Recent failures \(unknown\)/);
+assert.doesNotMatch(stripTags(missingCovHtml), /Recent failures \(0\)/);
+ui.state.errorsDoc = missingCovDoc;
+const missingCovChipText = stripTags(ui.renderChips());
+assert.match(missingCovChipText, /\bunknown failures\b/);
+assert.doesNotMatch(missingCovChipText, /\b0(?:\s+observed)? failures\b/);
+
+// F13b: Older retained event outside selected window (events_read=1, events_considered=0, log_complete=false) stays unknown.
+const outsideWindowDoc = {
+  caller_scope: 'trusted',
+  provenance: {source: ['telemetry-event.v2:public']},
+  freshness: {events_last_ts: '2026-12-11T02:00:00+00:00', dataset_last_ts: null},
+  denominators: {events_read: 1, events_considered: 0, log_complete: false, log_loss: {public: {dropped: {}, emit_errors: 0, last_loss_at: null}}},
+  result: {
+    failures_by_stage: {}, failures_by_code: {}, unknown_by_stage: {}, unknown_by_reason: {},
+    review_outcomes: {approved: 0, changes_requested: 0, unrecorded: 0}, delegated: 0,
+    failures_total: 0, filter: {stage: null, failure_code: null}, failures: [],
+  },
+};
+const outsideWindowHtml = ui.renderErrors(outsideWindowDoc, null, null, null);
+assert.doesNotMatch(outsideWindowHtml, /kpi-card ok/);
+assert.doesNotMatch(outsideWindowHtml, /0 observed/);
+assert.match(outsideWindowHtml, /Telemetry coverage unknown/);
+assert.match(stripTags(outsideWindowHtml), /Recent failures \(unknown\)/);
+ui.state.errorsDoc = outsideWindowDoc;
+const outsideWindowChipText = stripTags(ui.renderChips());
+assert.match(outsideWindowChipText, /\bunknown failures\b/);
+assert.doesNotMatch(outsideWindowChipText, /\b0(?:\s+observed)? failures\b/);
+
+// F13c: Incomplete log with observed events in selected window labels cards, heading, and chip as observed (never green ok).
+const partialCovDoc = {
+  caller_scope: 'trusted',
+  provenance: {source: ['telemetry-event.v2:public']},
+  freshness: {events_last_ts: '2026-12-11T10:00:00+00:00', dataset_last_ts: '2026-12-11T10:00:00+00:00'},
+  denominators: {events_read: 5, events_considered: 5, log_complete: false, log_loss: {public: {dropped: {busy: 1}, emit_errors: 0, last_loss_at: '2026-12-11T09:50:00+00:00'}}},
+  result: {
+    failures_by_stage: {}, failures_by_code: {}, unknown_by_stage: {}, unknown_by_reason: {},
+    review_outcomes: {approved: 0, changes_requested: 0, unrecorded: 0}, delegated: 0,
+    failures_total: 0, filter: {stage: null, failure_code: null}, failures: [],
+  },
+};
+const partialCovHtml = ui.renderErrors(partialCovDoc, null, null, null);
+assert.doesNotMatch(partialCovHtml, /All outcomes classified/);
+assert.match(partialCovHtml, /0 observed/);
+assert.match(stripTags(partialCovHtml), /Recent failures \(0 observed\)/);
+ui.state.errorsDoc = partialCovDoc;
+const partialCovChipText = stripTags(ui.renderChips());
+assert.match(partialCovChipText, /\b0 observed failures\b/);
+
+// F14: Process report shows model_stats read time on header, model_stats metric rows, and model_stats bottleneck.
+const procHtml = ui.renderProcessReport({
+  caller_scope: 'trusted',
+  provenance: {source: ['telemetry-event.v2:public']},
+  freshness: {events_last_ts: null, dataset_last_ts: null, model_stats_read_at: '2026-12-11T11:30:00+00:00'},
+  denominators: {events_read: 0, events_considered: 0, log_complete: true},
+  result: {
+    weeks: {this_week: {since: '2026-12-04T12:00:00+00:00', until: '2026-12-11T12:00:00+00:00'}, last_week: {since: '2026-11-27T12:00:00+00:00', until: '2026-12-04T12:00:00+00:00'}},
+    event_log_retained_since: '2026-12-01T00:00:00+00:00',
+    bottleneck: {metric: 'worker_done_rate', title: 'Worker outcomes: done', this_week: 0.8, last_week: 0.95, adverse_score: 0.15, basis: 'full_weeks'},
+    gaps: {},
+    events_by_host: {},
+    metrics: [
+      {id: 'worker_done_rate', title: 'Worker outcomes: done', unit: 'rate', source: 'model_stats', definition: 'done share',
+       this_week: {value: 0.8, denominator: 20, known: 20, unknown_share: 0}, last_week: {value: 0.95, denominator: 20, known: 20, unknown_share: 0},
+       change: {state: 'worse', adverse_score: 0.15, basis: 'full_weeks'}},
+      {id: 'ci_failure_rate', title: 'PR CI failure rate', unit: 'rate', source: 'telemetry', definition: 'ci fail share',
+       this_week: {value: null, reason: 'no_events'}, last_week: {value: null, reason: 'no_events'},
+       change: {state: 'unknown', adverse_score: null, basis: 'full_weeks'}},
+    ],
+  },
+}, null, null);
+assert.match(procHtml, /Model stats — Source: model_stats · read time 2026-12-11 11:30Z/);
+assert.match(procHtml, /Top bottleneck:[\s\S]*Source: model_stats · read time 2026-12-11 11:30Z/);
+const provCells = cellsByLabel(procHtml, 'Source &amp; age');
+assert.equal(provCells.length, 2);
+assert.match(provCells[0].text, /model_stats · read time 2026-12-11 11:30Z/);
+assert.match(provCells[1].text, /telemetry-event\.v2:public · no events in window/);
+
+// F15: Failure codes beyond top 10 remain clickable inside expandable <details> filter buttons.
+const twelveCodes = {};
+for (let i = 1; i <= 10; i++) twelveCodes[`admission:reason_${String(i).padStart(2, '0')}`] = 20 - i;
+twelveCodes['ci:failure'] = 2;
+twelveCodes['ci:timed_out'] = 1;
+const manyCodesHtml = ui.renderErrors({
+  caller_scope: 'trusted',
+  provenance: {source: ['telemetry-event.v2:public']},
+  freshness: {events_last_ts: '2026-12-11T10:00:00+00:00', dataset_last_ts: '2026-12-11T10:00:00+00:00'},
+  denominators: {events_read: 50, events_considered: 50, log_complete: true},
+  result: {
+    failures_by_stage: {admission: 145, ci: 3},
+    failures_by_code: twelveCodes,
+    unknown_by_stage: {}, unknown_by_reason: {},
+    review_outcomes: {approved: 0, changes_requested: 0, unrecorded: 0}, delegated: 0,
+    failures_total: 148, filter: {stage: null, failure_code: null}, failures: [],
+  },
+}, null, null, null);
+const disclosureMatches = [...manyCodesHtml.matchAll(/<details\b[^>]*>([\s\S]*?)<\/details>/g)];
+const overflowDisclosure = disclosureMatches.find(
+  m => /data-filter-failure-code="ci:failure"/.test(m[1]) && /data-filter-failure-code="ci:timed_out"/.test(m[1]),
+);
+assert.ok(overflowDisclosure, 'expected a <details> disclosure containing both overflow failure-code filter buttons');
+const outsideOverflowDisclosure = manyCodesHtml.replace(overflowDisclosure[0], '');
+assert.doesNotMatch(outsideOverflowDisclosure, /data-filter-failure-code="ci:failure"/);
+assert.doesNotMatch(outsideOverflowDisclosure, /data-filter-failure-code="ci:timed_out"/);
+"""
+    ran = subprocess.run(
+        ["node", "-e", node_script, str(dashboards / "machinery.js")],
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=30,
+    )
+    assert ran.returncode == 0, ran.stdout + ran.stderr
+
+
+def test_telemetry_errors_envelope_freshness_and_pre_truncation_filters(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Defect class: _Read.envelope overwrites events_last_ts with healthy loss-counter last_loss_at=None,
+    or /api/telemetry/v1/errors truncates failures to 200 before applying stage/failure_code filters so older
+    counted failures cannot be reached."""
+    monkeypatch.setattr(emit_mod, "load_fleet_repos", lambda: fixtures.REPOS)
+    monkeypatch.setattr(emit_mod, "_utcnow", lambda: NOW)
+    monkeypatch.setattr(emit_mod, "_emitter_host_id", lambda: "srv-main")
+    context = fixture_context(tmp_path)
+    batch_state = context.roots.batch_state_dir
+    batch_state.mkdir(parents=True, exist_ok=True)
+
+    # Emit 1 older run:timeout failure followed by 205 newer ci:failure events through the real emitter.
+    t_old = NOW - timedelta(minutes=210)
+    fixtures._settle(
+        batch_state,
+        t_old,
+        task_id="older-timeout-task",
+        run_nonce="a" * 32,
+        repo="pub",
+        agent="codex",
+        model="gpt-6.2-sol",
+        status="timeout",
+        finished_at=t_old.isoformat(),
+    )
+    for i in range(205):
+        fixtures._ci(
+            batch_state,
+            NOW - timedelta(minutes=205 - i),
+            repo="pub",
+            pr=100,
+            head="b" * 40,
+            run_id=5000 + i,
+            attempt=1,
+            conclusion="failure",
+            host_id="srv-main",
+        )
+
+    monkeypatch.setattr(telemetry_query, "_now", lambda: NOW)
+    app = create_app(context, lifespan=_no_lifespan, product=ProductContribution())
+    with _client(app) as client:
+        unfiltered = client.get("/api/telemetry/v1/errors?hours=24")
+        assert unfiltered.status_code == 200
+        body = unfiltered.json()
+        # F1: Healthy scope loss counter has last_loss_at=None, but events_last_ts stays populated.
+        assert body["denominators"]["events_considered"] == 206
+        assert body["denominators"]["log_loss"]["public"]["last_loss_at"] is None
+        assert body["freshness"]["events_last_ts"] is not None
+        assert body["freshness"]["events_last_ts"].startswith((NOW - timedelta(minutes=1)).strftime("%Y-%m-%dT%H:%M:%S"))
+        assert body["result"]["failures_by_code"]["ci:failure"] == 205
+        assert body["result"]["failures_by_code"]["run:timeout"] == 1
+        assert len(body["result"]["failures"]) == 200
+        assert all(row.get("task_id") != "older-timeout-task" for row in body["result"]["failures"])
+
+        # F3: Filtering by failure_code or stage applies BEFORE the 200-row limit while keeping window counts.
+        by_code = client.get("/api/telemetry/v1/errors?hours=24&failure_code=run:timeout")
+        assert by_code.status_code == 200
+        code_body = by_code.json()
+        assert code_body["result"]["failures_by_code"]["ci:failure"] == 205
+        assert code_body["result"]["failures_total"] == 1
+        assert [row.get("task_id") for row in code_body["result"]["failures"]] == ["older-timeout-task"]
+
+        by_stage = client.get("/api/telemetry/v1/errors?hours=24&stage=run")
+        assert by_stage.status_code == 200
+        stage_body = by_stage.json()
+        assert stage_body["result"]["failures_total"] == 1
+        assert [row.get("task_id") for row in stage_body["result"]["failures"]] == ["older-timeout-task"]
+
+        bad_stage = client.get("/api/telemetry/v1/errors?hours=24&stage=bogus")
+        assert bad_stage.status_code == 422
+
+
+def test_telemetry_servers_endpoint_and_ui_isolate_fixtures_redact_instances_and_keep_unknown(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Defect class: /api/telemetry/v1/servers leaks raw Prometheus instance/host/device labels, contacts live
+    Prometheus from a fixture context, reports query evaluation time instead of PromQL timestamp() scrape time,
+    fails to bind opaque telemetry host IDs, drops the second server slot, hides 5m load/CPUs when 1m load is
+    absent, or coerces missing host metrics to 0."""
+    # 1. Fixture context without monkeypatch never contacts live Prometheus and returns unknown slots.
+    app = create_app(fixture_context(tmp_path), lifespan=_no_lifespan, product=ProductContribution())
+    with _client(app) as client:
+        iso = client.get("/api/telemetry/v1/servers")
+        assert iso.status_code == 200
+        assert iso.headers["cache-control"] == "no-store"
+        iso_body = iso.json()
+        assert iso_body["availability"] == "unknown"
+        assert iso_body["reason"] == "isolated_context"
+        assert [s["server_key"] for s in iso_body["result"]["servers"]] == ["main", "second"]
+        assert all(s["host_id"] is None and s["observed_at"] is None for s in iso_body["result"]["servers"])
+        assert all(s["load_1m"] is None and s["memory"] is None and s["disk_root"] is None for s in iso_body["result"]["servers"])
+
+    # 2. Live Prometheus vector with node + node_remote: populates main/second, uses PromQL timestamp() for
+    #    observed_at (NOT newer eval_ts), binds opaque host IDs, pairs root mounts, and drops raw scrape labels.
+    eval_ts = 1796985600.0
+    scrape_ts_main = 1796985000.0  # 10 minutes older than eval_ts
+    sample_metrics = [
+        {"metric": {"__name__": "up", "job": "node", "instance": "secret-main.internal:9100"}, "value": [eval_ts, "1"]},
+        {"metric": {"__name__": "node_load1", "job": "node", "instance": "secret-main.internal:9100"}, "value": [eval_ts, "2.5"]},
+        {"metric": {"__name__": "node_load5", "job": "node", "instance": "secret-main.internal:9100"}, "value": [eval_ts, "2.1"]},
+        {"metric": {"__name__": "node_memory_MemTotal_bytes", "job": "node", "instance": "secret-main.internal:9100"}, "value": [eval_ts, str(32 * 1024**3)]},
+        {"metric": {"__name__": "node_memory_MemAvailable_bytes", "job": "node", "instance": "secret-main.internal:9100"}, "value": [eval_ts, str(24 * 1024**3)]},
+        {"metric": {"__name__": "up", "job": "node_remote", "instance": "10.99.88.77:9100", "host": "secret-second"}, "value": [eval_ts, "1"]},
+        # Second server omits load_1m and timestamp() sample to prove independent 5m/CPU display and unknown scrape age.
+        {"metric": {"__name__": "node_load5", "job": "node_remote", "instance": "10.99.88.77:9100", "host": "secret-second"}, "value": [eval_ts, "0.45"]},
+        {"metric": {"__name__": "node_memory_MemTotal_bytes", "job": "node_remote", "instance": "10.99.88.77:9100", "host": "secret-second"}, "value": [eval_ts, str(32 * 1024**3)]},
+        {"metric": {"__name__": "node_memory_MemAvailable_bytes", "job": "node_remote", "instance": "10.99.88.77:9100", "host": "secret-second"}, "value": [eval_ts, str(30 * 1024**3)]},
+    ]
+    sample_fs = [
+        # Primary root mount plus a smaller overlay alias with a higher avail value:
+        # size and avail must stay paired per (device, fstype), never mixed across mounts.
+        {"metric": {"__name__": "node_filesystem_size_bytes", "job": "node", "instance": "secret-main.internal:9100", "mountpoint": "/", "device": "/dev/sda1", "fstype": "ext4"}, "value": [eval_ts, str(300 * 1024**3)]},
+        {"metric": {"__name__": "node_filesystem_avail_bytes", "job": "node", "instance": "secret-main.internal:9100", "mountpoint": "/", "device": "/dev/sda1", "fstype": "ext4"}, "value": [eval_ts, str(75 * 1024**3)]},
+        {"metric": {"__name__": "node_filesystem_size_bytes", "job": "node", "instance": "secret-main.internal:9100", "mountpoint": "/", "device": "overlay-secret", "fstype": "overlay"}, "value": [eval_ts, str(200 * 1024**3)]},
+        {"metric": {"__name__": "node_filesystem_avail_bytes", "job": "node", "instance": "secret-main.internal:9100", "mountpoint": "/", "device": "overlay-secret", "fstype": "overlay"}, "value": [eval_ts, str(180 * 1024**3)]},
+        # Second server missing avail -> disk_root stays None (unknown), never 0.
+        {"metric": {"__name__": "node_filesystem_size_bytes", "job": "node_remote", "instance": "10.99.88.77:9100", "mountpoint": "/", "device": "/dev/vda1", "fstype": "ext4"}, "value": [eval_ts, str(300 * 1024**3)]},
+    ]
+    sample_cpus = [
+        {"metric": {"job": "node", "instance": "secret-main.internal:9100"}, "value": [eval_ts, "16"]},
+        {"metric": {"job": "node_remote", "instance": "10.99.88.77:9100"}, "value": [eval_ts, "16"]},
+    ]
+    sample_timestamps = [
+        {"metric": {"job": "node", "instance": "secret-main.internal:9100"}, "value": [eval_ts, str(scrape_ts_main)]},
+    ]
+
+    def fake_prom(query: str) -> list[dict[str, object]]:
+        if query.startswith("timestamp("):
+            return sample_timestamps
+        if "node_cpu_seconds_total" in query:
+            return sample_cpus
+        if "node_filesystem_" in query:
+            return sample_fs
+        return sample_metrics
+
+    monkeypatch.setattr(telemetry_router, "_prometheus_vector", fake_prom)
+    monkeypatch.setattr(telemetry_router, "_server_host_ids", lambda: ("host-main", ("host-second",)))
+    with _client(app) as client:
+        resp = client.get("/api/telemetry/v1/servers")
+        assert resp.status_code == 200
+        raw_text = resp.text
+        for secret in ("secret-main", "secret-second", "10.99.88.77", "overlay-secret", "/dev/sda1"):
+            assert secret not in raw_text
+        body = resp.json()
+        assert body["availability"] == "ok"
+        main_s, second_s = body["result"]["servers"]
+        assert main_s["label"] == "Main server" and main_s["host_id"] == "host-main"
+        assert main_s["observed_at"] == datetime.fromtimestamp(scrape_ts_main, UTC).isoformat().replace("+00:00", "Z")
+        assert main_s["load_1m"] == 2.5 and main_s["cpus"] == 16
+        assert main_s["memory"]["used_pct"] == 25.0
+        assert main_s["disk_root"]["used_pct"] == 75.0
+        assert second_s["label"] == "Second server" and second_s["host_id"] == "host-second"
+        assert second_s["observed_at"] is None
+        assert second_s["load_1m"] is None and second_s["load_5m"] == 0.45 and second_s["cpus"] == 16
+        assert second_s["disk_root"] is None
+
+    # 2b. Prometheus outage returns availability=unknown and prometheus_unreachable without raising 500.
+    def failing_prom(_query: str) -> list[dict[str, object]]:
+        raise OSError("connection refused")
+
+    monkeypatch.setattr(telemetry_router, "_prometheus_vector", failing_prom)
+    with _client(app) as client:
+        down = client.get("/api/telemetry/v1/servers")
+        assert down.status_code == 200
+        down_body = down.json()
+        assert down_body["availability"] == "unknown"
+        assert down_body["reason"] == "prometheus_unreachable"
+        assert all(s["load_1m"] is None and s["disk_root"] is None for s in down_body["result"]["servers"])
+
+    # 3. UI renderServers connects cards to telemetry host IDs, displays independent 1m/5m/CPU values,
+    #    keeps missing disk as unknown, and renders separate Prometheus vs telemetry dataset ages.
+    dashboards = machinery_path("api/dashboards")
+    node_script = r"""
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const path = require('node:path');
+const M = require(process.argv[1]);
+const html = fs.readFileSync(path.join(path.dirname(process.argv[1]), 'telemetry.html'), 'utf8');
+const marker = '<script src="/machinery.js"></script>';
+const after = html.slice(html.indexOf(marker) + marker.length);
+const inline = after.slice(after.indexOf('<script>') + '<script>'.length, after.indexOf('</script>'));
+const body = inline.slice(0, inline.indexOf('\nbindTelemetryPage();'));
+const ui = new Function('Machinery', body + '\nreturn {renderServers, renderServerCard};')(M);
+const serversDoc = JSON.parse(process.argv[2]);
+const tasksDoc = {
+  provenance: {source: ['telemetry-event.v2:public']},
+  freshness: {events_last_ts: '2026-12-11T10:01:00+00:00'},
+  result: {host_ids: ['host-main', 'host-second'], tasks_truncated: false, tasks: [
+    {task_id: 't1', host_id: 'host-main'}, {task_id: 't2', host_id: 'host-second'}, {task_id: 't3', host_id: 'unknown'},
+  ]},
+};
+const capDoc = {
+  provenance: {source: ['telemetry-event.v2:public']},
+  freshness: {events_last_ts: '2026-12-11T10:02:00+00:00'},
+  result: {settlements_by_host: {'host-main': 10, 'host-second': 2, unknown: 4}},
+};
+const errDoc = {
+  provenance: {source: ['telemetry-event.v2:public']},
+  freshness: {events_last_ts: '2026-12-11T10:03:00+00:00'},
+  result: {events_by_host: {'host-main': 40, 'host-second': 6}},
+};
+const rendered = ui.renderServers(serversDoc, null, tasksDoc, capDoc, errDoc);
+assert.match(rendered, /Main server/);
+assert.match(rendered, /Second server/);
+assert.match(rendered, /prometheus:node_remote/);
+// F5: independent load intervals and CPU counts (even when load_1m is null or load_5m/cpus are null).
+assert.match(rendered, /1m: 2\.50 · 5m: 2\.10 · CPUs: 16/);
+assert.match(rendered, /1m: unknown · 5m: 0\.45 · CPUs: 16/);
+const partialCard = ui.renderServerCard({label: 'Partial', source_job: 'node', scrape_state: 'up', load_1m: 0.15, load_5m: null, cpus: null});
+assert.match(partialCard, /1m: 0\.15 · 5m: unknown · CPUs: unknown/);
+// F4: cards link to telemetry host IDs and matched workload counts; table cross-labels matched servers.
+assert.match(rendered, /Telemetry host: <strong class="mono">host-main<\/strong>/);
+assert.match(rendered, /Telemetry host: <strong class="mono">host-second<\/strong>/);
+assert.match(rendered, /host-second \(Second server\)/);
+assert.match(rendered, /unknown \(unattributed\)/);
+assert.match(rendered, /data-filter-host="host-second"/);
+// F6: separate dataset ages shown for Prometheus health and each telemetry source.
+assert.match(rendered, /Tasks: telemetry-event\.v2:public · latest event 2026-12-11 10:01Z/);
+assert.match(rendered, /Settlements: telemetry-event\.v2:public · latest event 2026-12-11 10:02Z/);
+assert.match(rendered, /Events: telemetry-event\.v2:public · latest event 2026-12-11 10:03Z/);
+assert.match(rendered, /Observation age unknown/);
+
+// F4: When tasksDoc is scoped to one host, emit scopedRendered for quote-independent DOM verification in Python.
+const scopedTasksDoc = {
+  host_id: 'host-main',
+  provenance: {source: ['telemetry-event.v2:public']},
+  freshness: {events_last_ts: '2026-12-11T10:01:00+00:00', dataset_last_ts: '2026-12-11T10:01:00+00:00'},
+  result: {host_ids: ['host-main', 'host-second'], tasks_truncated: false, tasks: [
+    {task_id: 't1', host_id: 'host-main'},
+  ]},
+};
+const scopedCapDoc = {
+  host_id: 'host-main',
+  provenance: {source: ['telemetry-event.v2:public']},
+  freshness: {events_last_ts: '2026-12-11T10:02:00+00:00', dataset_last_ts: '2026-12-11T10:02:00+00:00'},
+  result: {settlements_by_host: {'host-main': 1}},
+};
+const scopedErrDoc = {
+  host_id: 'host-main',
+  provenance: {source: ['telemetry-event.v2:public']},
+  freshness: {events_last_ts: '2026-12-11T10:03:00+00:00', dataset_last_ts: '2026-12-11T10:03:00+00:00'},
+  result: {events_by_host: {'host-main': 2}},
+};
+process.stdout.write(ui.renderServers(serversDoc, null, scopedTasksDoc, scopedCapDoc, scopedErrDoc));
+"""
+    ran = subprocess.run(
+        ["node", "-e", node_script, str(dashboards / "machinery.js"), json.dumps(body)],
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=30,
+    )
+    assert ran.returncode == 0, ran.stdout + ran.stderr
+
+    # F4/F11: Parse the rendered HTML with html.parser (quote- and attribute-order-independent) to locate
+    # server cards by class + heading and table rows by parsed cell text + data-label attribute.
+    from html.parser import HTMLParser
+
+    class _Node:
+        def __init__(self, tag: str, attrs: dict[str, str | None]) -> None:
+            self.tag = tag
+            self.attrs = attrs
+            self.children: list[_Node | str] = []
+
+        @property
+        def classes(self) -> set[str]:
+            return set((self.attrs.get("class") or "").split())
+
+        def text(self) -> str:
+            parts = [child if isinstance(child, str) else child.text() for child in self.children]
+            return re.sub(r"\s+", " ", " ".join(parts)).strip()
+
+        def walk(self) -> list[_Node]:
+            out = [self]
+            for child in self.children:
+                if isinstance(child, _Node):
+                    out.extend(child.walk())
+            return out
+
+    class _DomBuilder(HTMLParser):
+        def __init__(self) -> None:
+            super().__init__()
+            self.root = _Node("root", {})
+            self._stack = [self.root]
+            self._void = {"br", "hr", "img", "input", "meta", "link"}
+
+        def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+            node = _Node(tag.lower(), {k.lower(): v for k, v in attrs})
+            self._stack[-1].children.append(node)
+            if tag.lower() not in self._void:
+                self._stack.append(node)
+
+        def handle_endtag(self, tag: str) -> None:
+            low = tag.lower()
+            for idx in range(len(self._stack) - 1, 0, -1):
+                if self._stack[idx].tag == low:
+                    del self._stack[idx:]
+                    break
+
+        def handle_data(self, data: str) -> None:
+            self._stack[-1].children.append(data)
+
+    dom = _DomBuilder()
+    dom.feed(ran.stdout)
+    all_nodes = dom.root.walk()
+    cards = [n for n in all_nodes if "server-card" in n.classes]
+    assert len(cards) == 2
+    cards_by_heading = {
+        next((h.text() for h in card.walk() if h.tag == "h3"), ""): card.text()
+        for card in cards
+    }
+    assert re.search(r"\btasks:\s*1\b", cards_by_heading["Main server"])
+    assert re.search(r"\btasks:\s*unknown\b", cards_by_heading["Second server"])
+    assert not re.search(r"\btasks:\s*0\b", cards_by_heading["Second server"])
+
+    table_rows = [n for n in all_nodes if n.tag == "tr"]
+    second_row = next((tr for tr in table_rows if "host-second (Second server)" in tr.text()), None)
+    assert second_row is not None
+    task_cell = next(
+        (td for td in second_row.walk() if td.tag == "td" and td.attrs.get("data-label") == "Tasks in window"),
+        None,
+    )
+    assert task_cell is not None
+    assert task_cell.text() == "unknown"
+
+
+def test_telemetry_dataset_freshness_isolation_and_filter_error_recovery(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Defect class: unrelated newer stream events advance capacity, tasks, or PR-trigger dataset freshness
+    timestamps (F6), or a transient 503 when switching failure filters hides the previously loaded failure rows,
+    admission counts, and Clear/Retry controls (F9)."""
+    monkeypatch.setattr(emit_mod, "load_fleet_repos", lambda: fixtures.REPOS)
+    monkeypatch.setattr(emit_mod, "_utcnow", lambda: NOW)
+    monkeypatch.setattr(emit_mod, "_emitter_host_id", lambda: "srv-main")
+    context = fixture_context(tmp_path)
+    batch_state = context.roots.batch_state_dir
+    batch_state.mkdir(parents=True, exist_ok=True)
+    settlement_ts = NOW - timedelta(hours=2)
+    newer_ci_ts = NOW - timedelta(minutes=1)
+    monkeypatch.setattr(telemetry_query, "_now", lambda: NOW)
+    fixtures._settle(
+        batch_state,
+        settlement_ts,
+        task_id="t-cap-old",
+        run_nonce="c" * 32,
+        repo="pub",
+        agent="codex",
+        model="gpt-6.2-sol",
+        status="done",
+        finished_at=settlement_ts.isoformat(),
+    )
+    # Unrelated CI event for a PR with no matching task (must NOT advance Tasks or Capacity dataset_last_ts).
+    fixtures._ci(
+        batch_state,
+        newer_ci_ts,
+        repo="pub",
+        pr=99,
+        head="a" * 40,
+        run_id=9901,
+        attempt=1,
+        conclusion="success",
+        host_id="srv-main",
+    )
+    # Trigger PR (#77): older CI evidence at settlement_ts + newer settlement linked to #77 at newer_ci_ts.
+    fixtures._ci(
+        batch_state,
+        settlement_ts,
+        repo="pub",
+        pr=77,
+        head="d" * 40,
+        run_id=7701,
+        attempt=1,
+        conclusion="success",
+        host_id="srv-main",
+    )
+    fixtures._settle(
+        batch_state,
+        newer_ci_ts,
+        task_id="t-pr77-later",
+        run_nonce="d" * 32,
+        repo="pub",
+        agent="codex",
+        model="gpt-6.2-sol",
+        status="done",
+        delivery_prs=[77],
+        finished_at=newer_ci_ts.isoformat(),
+    )
+    app = create_app(context, lifespan=_no_lifespan, product=ProductContribution())
+    with _client(app) as client:
+        expected_stream = newer_ci_ts.strftime("%Y-%m-%dT%H:%M:%S")
+        expected_settle = settlement_ts.strftime("%Y-%m-%dT%H:%M:%S")
+
+        # F6a: task-specific capacity stays at settlement_ts despite newer stream events.
+        task_cap = client.get("/api/telemetry/v1/capacity", params={"task_id": "t-cap-old"}).json()
+        assert task_cap["freshness"]["events_last_ts"].startswith(expected_stream)
+        assert task_cap["freshness"]["dataset_last_ts"].startswith(expected_settle)
+
+        # F6b: PR triggers stays at settlement_ts despite a later settlement on the same PR (#77).
+        trig = client.get("/api/telemetry/v1/triggers", params={"repo": "pub", "pr": 77}).json()
+        assert trig["freshness"]["events_last_ts"].startswith(expected_stream)
+        assert trig["freshness"]["dataset_last_ts"].startswith(expected_settle)
+
+    # F6c: Separate fixture where the sole newer event in the window is an unrelated CI event (no matching task).
+    ctx_tasks = fixture_context(tmp_path / "tasks_iso")
+    bs_tasks = ctx_tasks.roots.batch_state_dir
+    bs_tasks.mkdir(parents=True, exist_ok=True)
+    fixtures._settle(
+        bs_tasks,
+        settlement_ts,
+        task_id="t-sole",
+        run_nonce="e" * 32,
+        repo="pub",
+        agent="codex",
+        model="gpt-6.2-sol",
+        status="done",
+        finished_at=settlement_ts.isoformat(),
+    )
+    fixtures._ci(
+        bs_tasks,
+        newer_ci_ts,
+        repo="pub",
+        pr=123,
+        head="e" * 40,
+        run_id=12301,
+        attempt=1,
+        conclusion="success",
+        host_id="srv-main",
+    )
+    app_tasks = create_app(ctx_tasks, lifespan=_no_lifespan, product=ProductContribution())
+    with _client(app_tasks) as client:
+        win_cap = client.get("/api/telemetry/v1/capacity", params={"hours": 24}).json()
+        assert win_cap["freshness"]["events_last_ts"].startswith(expected_stream)
+        assert win_cap["freshness"]["dataset_last_ts"].startswith(expected_settle)
+        empty_cap = client.get("/api/telemetry/v1/capacity", params={"hours": 1}).json()
+        assert empty_cap["denominators"]["events_considered"] == 0
+        assert empty_cap["freshness"]["events_last_ts"].startswith(expected_stream)
+        assert empty_cap["freshness"]["dataset_last_ts"] is None
+
+        # Tasks (24h): sole task is at settlement_ts; unrelated CI at newer_ci_ts must NOT advance dataset_last_ts.
+        tasks_24h = client.get("/api/telemetry/v1/tasks", params={"hours": 24}).json()
+        assert [row["task_id"] for row in tasks_24h["result"]["tasks"]] == ["t-sole"]
+        assert tasks_24h["freshness"]["events_last_ts"].startswith(expected_stream)
+        assert tasks_24h["freshness"]["dataset_last_ts"].startswith(expected_settle)
+
+        # Tasks (1h): 0 tasks in window -> dataset_last_ts is None despite newer unrelated CI event.
+        tasks_1h = client.get("/api/telemetry/v1/tasks", params={"hours": 1}).json()
+        assert tasks_1h["result"]["tasks"] == []
+        assert tasks_1h["denominators"]["events_considered"] == 0
+        assert tasks_1h["freshness"]["events_last_ts"].startswith(expected_stream)
+        assert tasks_1h["freshness"]["dataset_last_ts"] is None
+
+    # F12: Two tasks pinned to the same PR head share one CI event; events_considered must count it once (3, not 4).
+    ctx_shared = fixture_context(tmp_path / "shared_head")
+    bs_shared = ctx_shared.roots.batch_state_dir
+    bs_shared.mkdir(parents=True, exist_ok=True)
+    shared_sha = "f" * 40
+    fixtures._settle(
+        bs_shared,
+        settlement_ts,
+        task_id="t-shared-1",
+        run_nonce="1" * 32,
+        repo="pub",
+        agent="codex",
+        model="gpt-6.2-sol",
+        status="done",
+        delivery_prs=[88],
+        pinned_head=shared_sha,
+        finished_at=settlement_ts.isoformat(),
+    )
+    fixtures._settle(
+        bs_shared,
+        settlement_ts + timedelta(minutes=5),
+        task_id="t-shared-2",
+        run_nonce="2" * 32,
+        repo="pub",
+        agent="codex",
+        model="gpt-6.2-sol",
+        status="done",
+        delivery_prs=[88],
+        pinned_head=shared_sha,
+        finished_at=(settlement_ts + timedelta(minutes=5)).isoformat(),
+    )
+    fixtures._ci(
+        bs_shared,
+        settlement_ts + timedelta(minutes=10),
+        repo="pub",
+        pr=88,
+        head=shared_sha,
+        run_id=8801,
+        attempt=1,
+        conclusion="success",
+        host_id="srv-main",
+    )
+    app_shared = create_app(ctx_shared, lifespan=_no_lifespan, product=ProductContribution())
+    with _client(app_shared) as client:
+        shared_resp = client.get("/api/telemetry/v1/tasks", params={"hours": 24}).json()
+        assert shared_resp["denominators"]["events_read"] == 3
+        assert shared_resp["denominators"]["events_considered"] == 3
+        assert {row["task_id"]: row["event_count"] for row in shared_resp["result"]["tasks"]} == {
+            "t-shared-1": 2,
+            "t-shared-2": 2,
+        }
+
+    dashboards = machinery_path("api/dashboards")
+    expected_settle_ui = settlement_ts.strftime("%Y-%m-%d %H:%MZ")
+    expected_stream_ui = newer_ci_ts.strftime("%Y-%m-%d %H:%MZ")
+    node_script = r"""
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const path = require('node:path');
+const M = require(process.argv[1]);
+const html = fs.readFileSync(path.join(path.dirname(process.argv[1]), 'telemetry.html'), 'utf8');
+const marker = '<script src="/machinery.js"></script>';
+const after = html.slice(html.indexOf(marker) + marker.length);
+const inline = after.slice(after.indexOf('<script>') + '<script>'.length, after.indexOf('</script>'));
+const body = inline.slice(0, inline.indexOf('\nbindTelemetryPage();'));
+
+const winCap = JSON.parse(process.argv[2]);
+const emptyCap = JSON.parse(process.argv[3]);
+const expectedSettleUi = process.argv[4];
+const expectedStreamUi = process.argv[5];
+const painted = {};
+globalThis.document = {
+  getElementById(id) {
+    if (!painted[id]) painted[id] = {innerHTML: '', textContent: '', value: ''};
+    return painted[id];
+  },
+  querySelectorAll() { return []; },
+};
+let fetchImpl = async () => ({
+  ok: false,
+  status: 503,
+  headers: {get() { return null; }},
+  text: async () => JSON.stringify({detail: 'telemetry_unavailable'}),
+});
+globalThis.fetch = (...args) => fetchImpl(...args);
+
+const ui = new Function('Machinery', body + '\nreturn {state, renderErrors, renderSourceMeta, loadFilteredErrors, paintAll};')(M);
+
+// F6: renderSourceMeta uses dataset_last_ts rather than newer unrelated stream events_last_ts.
+const capMeta = ui.renderSourceMeta(winCap);
+assert.ok(capMeta.includes(expectedSettleUi), capMeta);
+assert.ok(!capMeta.includes(expectedStreamUi), capMeta);
+const emptyMeta = ui.renderSourceMeta(emptyCap);
+assert.match(emptyMeta, /No events in window/);
+assert.ok(!emptyMeta.includes(expectedStreamUi), emptyMeta);
+
+// F9: switching from a successful CI filter to a non-overlapping Run filter that returns 503
+// keeps the previously loaded CI rows, applied CI filter, Admission & constraints, Clear + Retry for Run.
+(async () => {
+  const ciOnlyDoc = {
+    caller_scope: 'trusted',
+    provenance: {source: ['telemetry-event.v2:public']},
+    freshness: {events_last_ts: '2026-11-12T11:59:00+00:00', dataset_last_ts: '2026-11-12T11:59:00+00:00'},
+    denominators: {events_considered: 2, log_complete: true},
+    result: {
+      failures_by_stage: {ci: 1, run: 1},
+      failures_by_code: {'ci:failure': 1, 'run:timeout': 1},
+      unknown_by_stage: {},
+      unknown_by_reason: {},
+      review_outcomes: {approved: 0, changes_requested: 0, unrecorded: 0},
+      delegated: 0,
+      failures_total: 1,
+      filter: {stage: 'ci', failure_code: null},
+      failures: [{ts: '2026-11-12T11:50:00+00:00', host_id: 'host-main', stage: 'ci', event_type: 'ci.result', task_id: 't-ci-only', conclusion: 'failure'}],
+    },
+  };
+  ui.state.errorsDoc = ciOnlyDoc;
+  ui.state.failureStage = 'ci';
+  ui.state.capacityDoc = winCap;
+
+  // Attempt to switch from CI -> Run; endpoint returns 503.
+  await ui.loadFilteredErrors('run', '');
+  const out = painted['errors-content'].innerHTML;
+  assert.strictEqual(ui.state.errorsDoc, ciOnlyDoc, 'loaded CI errorsDoc must remain preserved');
+  assert.equal(ui.state.errorsError, null, 'full-panel errorsError must remain null');
+  assert.equal(ui.state.failureStage, 'ci', 'applied filter must remain ci after failed switch');
+  assert.equal(ui.state.requestedFailureStage, 'run', 'failed selection must be retained for Retry');
+  assert.match(out, /Admission &amp; constraints/);
+  assert.match(out, /t-ci-only/, 'previously loaded CI row must stay visible');
+  assert.match(out, /Filtered by stage: CI/);
+  assert.match(out, /Could not load stage: Run/);
+  assert.match(out, /data-clear-failure-filter/);
+  assert.match(out, /data-retry-failure-filter/);
+  assert.match(out, /Showing previously loaded failures/);
+
+  // Retry succeeds for Run and updates the applied filter + visible rows.
+  let retriedUrl = null;
+  fetchImpl = async url => {
+    retriedUrl = String(url);
+    return {
+      ok: true,
+      status: 200,
+      headers: {get() { return null; }},
+      text: async () => JSON.stringify({
+        ...ciOnlyDoc,
+        result: {
+          ...ciOnlyDoc.result,
+          filter: {stage: 'run', failure_code: null},
+          failures: [{ts: '2026-11-12T11:40:00+00:00', host_id: 'host-main', stage: 'run', event_type: 'task.settlement', task_id: 't-run-only', status: 'timeout'}],
+        },
+      }),
+    };
+  };
+  await ui.loadFilteredErrors(ui.state.requestedFailureStage, ui.state.requestedFailureCode);
+  assert.match(retriedUrl, /stage=run/);
+  assert.equal(ui.state.failureStage, 'run');
+  assert.equal(ui.state.errorsFilterError, null);
+  assert.match(painted['errors-content'].innerHTML, /t-run-only/);
+  assert.doesNotMatch(painted['errors-content'].innerHTML, /Showing previously loaded failures/);
+})().catch(err => { console.error(err); process.exit(1); });
+"""
+    ran = subprocess.run(
+        [
+            "node", "-e", node_script, str(dashboards / "machinery.js"),
+            json.dumps(win_cap), json.dumps(empty_cap), expected_settle_ui, expected_stream_ui,
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=30,
+    )
+    assert ran.returncode == 0, ran.stdout + ran.stderr

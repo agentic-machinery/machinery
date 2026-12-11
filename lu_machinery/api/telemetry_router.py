@@ -12,6 +12,7 @@ from __future__ import annotations
 import asyncio
 import ipaddress
 import logging
+import math
 import os
 import re
 import sqlite3
@@ -35,7 +36,9 @@ from lu_machinery.telemetry import process_report
 from lu_machinery.telemetry import query as telemetry_query
 from lu_machinery.telemetry import reader as telemetry_reader
 
+from .fleet_workers_collect import _placement_servers, _publishable_placement_id
 from .monitor_context import MonitorContext, get_ctx, resolve_context
+from .ops_router import _prometheus_vector as _default_prometheus_vector
 from .project_state_router import BodyTooLargeError, read_json_body_bounded
 from .repository_authority import _release_identity
 from .runtime_router import local_body_read_access_refusal, local_body_read_refusal_response
@@ -417,10 +420,18 @@ def stored_public_failures(ctx: MonitorContext) -> dict[str, Any] | None:
 
 @router.get("/v1/errors")
 async def telemetry_v1_errors(request: Request, hours: int | None = Query(None), since: str | None = Query(None),
-                              host_id: str | None = Query(None), ctx: MonitorContext = Depends(get_ctx)) -> JSONResponse:
-    """Failures in a window by stage and typed code."""
-    return await _answer(request, ctx, lambda read: telemetry_query.errors(read, since=since, hours=hours),
-                         host_id=host_id)
+                              host_id: str | None = Query(None), stage: str | None = Query(None),
+                              failure_code: str | None = Query(None),
+                              ctx: MonitorContext = Depends(get_ctx)) -> JSONResponse:
+    """Failures in a window by stage and typed code, with optional pre-truncation stage/code filtering."""
+    return await _answer(
+        request,
+        ctx,
+        lambda read: telemetry_query.errors(
+            read, since=since, hours=hours, stage=stage, failure_code=failure_code,
+        ),
+        host_id=host_id,
+    )
 
 
 @router.get("/v1/triggers")
@@ -772,6 +783,7 @@ def _tasks_summary(
     reviews_by_head: dict[tuple[str | None, int, str], _BucketSummary] = {}
     ci_by_head: dict[tuple[str | None, int, str], _BucketSummary] = {}
     mg_by_head: dict[tuple[str | None, int, str], _BucketSummary] = {}
+    head_event_indices: dict[tuple[str | None, int, str], list[int]] = defaultdict(list)
     multi_head_groups: dict[tuple[str | None, int, str], list[int]] = defaultdict(list)
     reviews_by_parent_span: dict[tuple[str, str], list[int]] = defaultdict(list)
     ci_by_span: dict[tuple[str, str], list[int]] = defaultdict(list)
@@ -805,9 +817,11 @@ def _tasks_summary(
             trace_id, parent_span = event.get("trace_id"), event.get("parent_span_id")
             if isinstance(trace_id, str) and isinstance(parent_span, str):
                 reviews_by_parent_span[(trace_id, parent_span)].append(idx)
+            review_head = (event.get("repo"), event["pr"], event["reviewed_sha"])
+            head_event_indices[review_head].append(idx)
             _add_to_bucket(
                 reviews_by_head,
-                (event.get("repo"), event["pr"], event["reviewed_sha"]),
+                review_head,
                 idx,
                 stage=stage,
                 in_window=in_win,
@@ -820,7 +834,9 @@ def _tasks_summary(
                 ci_by_span[(trace_id, span_id)].append(idx)
             if (ci_head := telemetry_query._ci_head(event)) is not None:
                 for ci_repo, ci_pr in telemetry_query._pr_keys(event):
-                    _add_to_bucket(ci_by_head, (ci_repo, ci_pr, ci_head), idx, stage=stage,
+                    ci_key = (ci_repo, ci_pr, ci_head)
+                    head_event_indices[ci_key].append(idx)
+                    _add_to_bucket(ci_by_head, ci_key, idx, stage=stage,
                                    in_window=in_win, is_private=is_priv, is_review=False)
         elif kind == telemetry_emit.MERGE_GROUP_EVENT:
             receipts: list[dict[str, Any]] = event.get("receipts") or []
@@ -829,6 +845,7 @@ def _tasks_summary(
                 if len(receipts) > 1:
                     multi_head_groups[head].append(idx)
                     continue
+                head_event_indices[head].append(idx)
                 _add_to_bucket(
                     mg_by_head,
                     head,
@@ -840,6 +857,9 @@ def _tasks_summary(
                 )
 
     candidates: list[tuple[float, str, dict[str, Any]]] = []
+    candidate_last_events: list[dict[str, Any]] = []
+    candidate_event_indices: set[int] = set()
+    counted_heads: set[tuple[str | None, int, str]] = set()
     for tid, own in own_indices.items():
         spans: set[tuple[str, str]] = set()
         heads: set[tuple[str | None, int, str]] = set()
@@ -910,6 +930,7 @@ def _tasks_summary(
             extra_indices.update(by_span_link.get(span, ()))
             extra_indices.update(reviews_by_parent_span.get(span, ()))
             extra_indices.update(ci_by_span.get(span, ()))
+        added_extra: list[int] = []
         for idx in extra_indices:
             if idx in own_set:
                 continue
@@ -932,12 +953,20 @@ def _tasks_summary(
                 is_private=private_mask[idx],
                 is_review=kind == telemetry_emit.REVIEW_EVENT,
             )
+            added_extra.append(idx)
             event_count += 1
             if kind == telemetry_emit.REVIEW_EVENT:
                 review_rounds += 1
 
         if not acc.any_in_window:
             continue
+
+        candidate_event_indices.update(own)
+        candidate_event_indices.update(added_extra)
+        for head in heads:
+            if head not in counted_heads:
+                counted_heads.add(head)
+                candidate_event_indices.update(head_event_indices.get(head, ()))
 
         stages = {stg: outcomes_arr[acc.stage_last[stg]] for stg in telemetry_query._PIPELINE if stg in acc.stage_last}
         unknown_reasons = {}
@@ -966,6 +995,7 @@ def _tasks_summary(
             (ev["trace_id"] for ev in reversed(own_settlements) if ev.get("trace_id")),
             next((ev["trace_id"] for ev in reversed(own_owned) if ev.get("trace_id")), None),
         )
+        candidate_last_events.append(all_events[acc.last_idx])
         candidates.append((
             -ts_floats[acc.last_idx],
             tid,
@@ -1007,8 +1037,13 @@ def _tasks_summary(
         "page_until": window[1].isoformat(),
         "observability": observability_links_config(read.caller),
     }
-    considered = sum(1 for flag in in_window_mask if flag)
-    return read.envelope("tasks", result, window=window, considered=considered)
+    return read.envelope(
+        "tasks",
+        result,
+        window=window,
+        considered=len(candidate_event_indices),
+        dataset_events=candidate_last_events,
+    )
 
 
 @router.get("/v1/tasks")
@@ -1019,3 +1054,283 @@ async def telemetry_v1_tasks(request: Request, hours: int | None = Query(None), 
     """Caller-scoped tasks active in a window plus host-configured Grafana/Loki link settings."""
     return await _answer(request, ctx, lambda read: _tasks_summary(
         read, since=since, hours=hours, until=until, offset=offset, limit=limit), host_id=host_id)
+
+
+_prometheus_vector = _default_prometheus_vector
+_SERVER_JOBS = ("node", "node_remote")
+_SERVER_METRICS_QUERY = (
+    '{__name__=~"up|node_load1|node_load5|node_memory_MemTotal_bytes|node_memory_MemAvailable_bytes",'
+    'job=~"node|node_remote"}'
+)
+_SERVER_FS_QUERY = (
+    '{__name__=~"node_filesystem_size_bytes|node_filesystem_avail_bytes",'
+    'job=~"node|node_remote",mountpoint="/"}'
+)
+_SERVER_CPUS_QUERY = 'count by (job, instance) (node_cpu_seconds_total{job=~"node|node_remote",mode="idle"})'
+_SERVER_TS_QUERY = 'timestamp(up{job=~"node|node_remote"})'
+_MAX_PROM_EPOCH_S = 253402300799.0
+
+
+def _default_server_host_ids() -> tuple[str | None, tuple[str, ...]]:
+    """Resolve opaque telemetry host IDs for the main server and configured placement servers."""
+    main_raw = telemetry_emit._emitter_host_id()
+    main_id = (
+        main_raw
+        if main_raw != telemetry_emit.UNKNOWN_HOST_ID and telemetry_emit.valid_event_host_id(main_raw)
+        else None
+    )
+    configured = _placement_servers()
+    remote_ids = tuple(
+        name for name in (configured or ()) if _publishable_placement_id(name)
+    )
+    return main_id, remote_ids
+
+
+_server_host_ids = _default_server_host_ids
+
+
+def _unknown_server_slot(
+    server_key: str, label: str, source_job: str, *, host_id: str | None = None,
+) -> dict[str, Any]:
+    return {
+        "server_key": server_key,
+        "label": label,
+        "source_job": source_job,
+        "host_id": host_id,
+        "scrape_state": "unknown",
+        "observed_at": None,
+        "load_1m": None,
+        "load_5m": None,
+        "cpus": None,
+        "memory": None,
+        "disk_root": None,
+    }
+
+
+def _parse_prom_sample(row: object) -> tuple[str, str, str, float, float] | None:
+    """Extract (metric_name, job, instance, eval_ts, value) from one Prometheus instant vector item."""
+    if not isinstance(row, dict):
+        return None
+    metric = row.get("metric")
+    value = row.get("value")
+    if not isinstance(metric, dict) or not isinstance(value, list) or len(value) != 2:
+        return None
+    job = metric.get("job")
+    instance = metric.get("instance")
+    if job not in _SERVER_JOBS or not isinstance(instance, str) or not instance:
+        return None
+    raw_ts, raw_val = value[0], value[1]
+    if isinstance(raw_ts, bool) or not isinstance(raw_ts, int | float) or not isinstance(raw_val, str):
+        return None
+    try:
+        num = float(raw_val)
+    except ValueError:
+        return None
+    ts = float(raw_ts)
+    if not (math.isfinite(ts) and 0 < ts <= _MAX_PROM_EPOCH_S and math.isfinite(num)):
+        return None
+    name = str(metric.get("__name__", ""))
+    return name, job, instance, ts, num
+
+
+def _capacity_pair(total: float | None, avail: float | None) -> dict[str, Any] | None:
+    if total is None or avail is None or total <= 0 or avail < 0 or avail > total:
+        return None
+    total_i = round(total)
+    avail_i = round(avail)
+    used_i = max(0, total_i - avail_i)
+    return {
+        "total_bytes": total_i,
+        "available_bytes": avail_i,
+        "used_bytes": used_i,
+        "used_pct": round((used_i / total_i) * 100.0, 1),
+    }
+
+
+def _server_health_reading(ctx: MonitorContext) -> dict[str, Any]:
+    """Read main and second server load, memory, and root disk from loopback Prometheus.
+
+    Scrape labels such as ``instance``, ``host``, ``device``, and ``fstype`` are used only for internal
+    grouping and are never returned to callers (OPSEC). Observation timestamps come strictly from PromQL
+    ``timestamp()`` sample values (never query evaluation time); missing metrics or timestamps stay ``None``.
+    """
+    generated_at = _now_z()
+    isolated = ctx.root is not None
+    if isolated and _server_host_ids is _default_server_host_ids:
+        main_host_id: str | None = None
+        remote_host_ids: tuple[str, ...] = ()
+    else:
+        main_host_id, remote_host_ids = _server_host_ids()
+    second_default_host_id = remote_host_ids[0] if len(remote_host_ids) == 1 else None
+    default_slots = [
+        _unknown_server_slot("main", "Main server", "node", host_id=main_host_id),
+        _unknown_server_slot("second", "Second server", "node_remote", host_id=second_default_host_id),
+    ]
+    base: dict[str, Any] = {
+        "schema": "telemetry-query.v1",
+        "query": "servers",
+        "generated_at": generated_at,
+        "provenance": {"source": ["prometheus:node", "prometheus:node_remote"]},
+    }
+    if isolated and _prometheus_vector is _default_prometheus_vector:
+        return {
+            **base,
+            "availability": "unknown",
+            "reason": "isolated_context",
+            "result": {"servers": default_slots},
+        }
+    try:
+        metrics_vec = _prometheus_vector(_SERVER_METRICS_QUERY)
+        fs_vec = _prometheus_vector(_SERVER_FS_QUERY)
+        cpus_vec = _prometheus_vector(_SERVER_CPUS_QUERY)
+        ts_vec = _prometheus_vector(_SERVER_TS_QUERY)
+    except Exception as exc:
+        logger.warning("telemetry server metrics read failed: %s", type(exc).__name__)
+        return {
+            **base,
+            "availability": "unknown",
+            "reason": "prometheus_unreachable",
+            "result": {"servers": default_slots},
+        }
+
+    by_target: dict[tuple[str, str], dict[str, float]] = {}
+    fs_by_target: dict[tuple[str, str], dict[tuple[str, str], dict[str, float]]] = {}
+    ts_by_target: dict[tuple[str, str], float] = {}
+    opaque_label_by_target: dict[tuple[str, str], str] = {}
+    remote_id_set = set(remote_host_ids)
+
+    def _record_opaque_host_match(row: object, key: tuple[str, str]) -> None:
+        if key[0] != "node_remote" or key in opaque_label_by_target or not remote_id_set:
+            return
+        metric = row.get("metric") if isinstance(row, dict) else None
+        raw_host = metric.get("host") if isinstance(metric, dict) else None
+        if isinstance(raw_host, str) and raw_host in remote_id_set:
+            opaque_label_by_target[key] = raw_host
+
+    for row in metrics_vec:
+        parsed = _parse_prom_sample(row)
+        if parsed is None:
+            continue
+        name, job, instance, _eval_ts, num = parsed
+        key = (job, instance)
+        by_target.setdefault(key, {})[name] = num
+        _record_opaque_host_match(row, key)
+
+    for row in fs_vec:
+        parsed = _parse_prom_sample(row)
+        if parsed is None:
+            continue
+        name, job, instance, _eval_ts, num = parsed
+        metric = row.get("metric") if isinstance(row, dict) else None
+        device = str(metric.get("device", "")) if isinstance(metric, dict) else ""
+        fstype = str(metric.get("fstype", "")) if isinstance(metric, dict) else ""
+        key = (job, instance)
+        by_target.setdefault(key, {})
+        fs_by_target.setdefault(key, {}).setdefault((device, fstype), {})[name] = num
+        _record_opaque_host_match(row, key)
+
+    for row in cpus_vec:
+        parsed = _parse_prom_sample(row)
+        if parsed is None:
+            continue
+        _, job, instance, _eval_ts, num = parsed
+        if num > 0 and num.is_integer():
+            key = (job, instance)
+            by_target.setdefault(key, {})["_cpus"] = num
+
+    for row in ts_vec:
+        parsed = _parse_prom_sample(row)
+        if parsed is None:
+            continue
+        _, job, instance, _eval_ts, sample_ts = parsed
+        if math.isfinite(sample_ts) and 0 < sample_ts <= _MAX_PROM_EPOCH_S:
+            key = (job, instance)
+            by_target.setdefault(key, {})
+            if key not in ts_by_target or sample_ts > ts_by_target[key]:
+                ts_by_target[key] = sample_ts
+            _record_opaque_host_match(row, key)
+
+    def _select_root_disk(key: tuple[str, str]) -> dict[str, Any] | None:
+        best: dict[str, Any] | None = None
+        for mount in fs_by_target.get(key, {}).values():
+            pair = _capacity_pair(mount.get("node_filesystem_size_bytes"), mount.get("node_filesystem_avail_bytes"))
+            if pair is not None and (best is None or pair["total_bytes"] > best["total_bytes"]):
+                best = pair
+        return best
+
+    def _bound_remote_host_id(key: tuple[str, str] | None, total_remotes: int) -> str | None:
+        if key is not None and key in opaque_label_by_target:
+            return opaque_label_by_target[key]
+        if len(remote_host_ids) == 1 and total_remotes <= 1:
+            return remote_host_ids[0]
+        return None
+
+    def build_slot(
+        server_key: str,
+        label: str,
+        source_job: str,
+        key: tuple[str, str] | None,
+        *,
+        host_id: str | None,
+    ) -> dict[str, Any]:
+        if key is None or key not in by_target:
+            return _unknown_server_slot(server_key, label, source_job, host_id=host_id)
+        m = by_target[key]
+        up_val = m.get("up")
+        scrape_state = "up" if up_val == 1.0 else "down" if up_val == 0.0 else "unknown"
+        sample_ts = ts_by_target.get(key)
+        observed_at = _isoformat_z(datetime.fromtimestamp(sample_ts, UTC)) if sample_ts is not None else None
+        load1 = m.get("node_load1")
+        load5 = m.get("node_load5")
+        cpus_val = m.get("_cpus")
+        return {
+            "server_key": server_key,
+            "label": label,
+            "source_job": source_job,
+            "host_id": host_id,
+            "scrape_state": scrape_state,
+            "observed_at": observed_at,
+            "load_1m": round(load1, 2) if load1 is not None and load1 >= 0 else None,
+            "load_5m": round(load5, 2) if load5 is not None and load5 >= 0 else None,
+            "cpus": int(cpus_val) if cpus_val is not None and cpus_val > 0 else None,
+            "memory": _capacity_pair(m.get("node_memory_MemTotal_bytes"), m.get("node_memory_MemAvailable_bytes")),
+            "disk_root": _select_root_disk(key),
+        }
+
+    main_keys = sorted(k for k in by_target if k[0] == "node")
+    remote_keys = sorted(k for k in by_target if k[0] == "node_remote")
+    second_key = remote_keys[0] if remote_keys else None
+    servers: list[dict[str, Any]] = [
+        build_slot("main", "Main server", "node", main_keys[0] if main_keys else None, host_id=main_host_id),
+        build_slot(
+            "second",
+            "Second server",
+            "node_remote",
+            second_key,
+            host_id=_bound_remote_host_id(second_key, len(remote_keys)),
+        ),
+    ]
+    for idx, key in enumerate(remote_keys[1:], start=2):
+        servers.append(
+            build_slot(
+                f"remote-{idx}",
+                f"Remote server {idx}",
+                "node_remote",
+                key,
+                host_id=_bound_remote_host_id(key, len(remote_keys)),
+            )
+        )
+
+    return {
+        **base,
+        "availability": "ok",
+        "reason": None,
+        "result": {"servers": servers},
+    }
+
+
+@router.get("/v1/servers")
+async def telemetry_v1_servers(ctx: MonitorContext = Depends(get_ctx)) -> JSONResponse:
+    """Main and second server load, memory, and root disk from Prometheus node/node_remote jobs."""
+    payload = await asyncio.to_thread(_server_health_reading, ctx)
+    return JSONResponse(content=payload, headers={"Cache-Control": "no-store"})

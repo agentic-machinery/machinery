@@ -181,9 +181,15 @@ class _Read:
         return events
 
     def envelope(self, query: str, result: dict[str, Any], *, window: tuple[datetime, datetime] | None = None,
-                 considered: int | None = None) -> dict[str, Any]:
+                 considered: int | None = None,
+                 dataset_events: Sequence[Mapping[str, Any]] | None = None) -> dict[str, Any]:
         events = self.events
-        last = events[-1]["ts"] if events else None
+        events_last_ts = events[-1]["ts"] if events else None
+        dataset_last_ts = (
+            max(dataset_events, key=lambda event: _parse_ts(event["ts"]))["ts"]
+            if dataset_events
+            else None
+        )
         dropped: dict[str, Any] = {}
         complete = True
         for scope, counters in self.counters.items():
@@ -194,9 +200,9 @@ class _Read:
                 # Counts are lifetime totals; ``last_loss_at`` dates the latest, so a window that starts after it
                 # lost nothing even while the totals stay non-zero.
                 lost = {reason: count for reason, count in counters["dropped"].items() if count}
-                last, since = counters.get("last_loss_at"), counters.get("counted_since")
-                dropped[scope] = {"dropped": lost, "emit_errors": counters["emit_errors"], "last_loss_at": last}
-                before_window = window is not None and last is not None and _parse_ts(last) < window[0]
+                last_loss, since = counters.get("last_loss_at"), counters.get("counted_since")
+                dropped[scope] = {"dropped": lost, "emit_errors": counters["emit_errors"], "last_loss_at": last_loss}
+                before_window = window is not None and last_loss is not None and _parse_ts(last_loss) < window[0]
                 # A window that starts before counting began may hold a drop the reserve refused to count.
                 uncounted = window is not None and since is not None and _parse_ts(since) > window[0]
                 complete = complete and (before_window or (not lost and not counters["emit_errors"] and not uncounted))
@@ -208,7 +214,7 @@ class _Read:
             "scopes": list(self.caller.scopes),
             "generated_at": _iso(_now()),
             "window": None if window is None else {"since": _iso(window[0]), "until": _iso(window[1])},
-            "freshness": {"events_last_ts": last},
+            "freshness": {"events_last_ts": events_last_ts, "dataset_last_ts": dataset_last_ts},
             "denominators": {"events_read": len(events), "events_considered": considered,
                              "log_loss": dropped, "log_complete": complete},
             "provenance": {"source": [f"{emit.EVENT_SCHEMA_V2}:{scope}" for scope in self.caller.scopes]},
@@ -604,7 +610,7 @@ def _work_result(read: _Read, events: Sequence[dict[str, Any]], *, query: str, t
               "next_offset": offset + len(page) if start else None,
               "runs": read.matching_host(_task_runs(read.stage_events, task_id))[-settings.max_items:]
               if task_id is not None else []}
-    return read.envelope(query, result, considered=len(entries))
+    return read.envelope(query, result, considered=len(entries), dataset_events=events)
 
 
 def trace(read: _Read, task_id: str, *, state_root: Path | None = None, offset: int = 0,
@@ -1120,6 +1126,7 @@ def stage_aggregate(read: _Read, *, since: str | None = None, hours: int | None 
     tasks: set[str] = set()
     linked: set[tuple[str, int]] = set()
     settled = legacy = 0
+    settled_events: list[dict[str, Any]] = []
     for event in events:
         if event["event_type"] != emit.SETTLEMENT_EVENT or (settled_at := _event_time(event)) > until_time:
             continue
@@ -1130,6 +1137,7 @@ def stage_aggregate(read: _Read, *, since: str | None = None, hours: int | None 
         linked.update((event["repo"], pr) for pr in opened)
         if since_time <= settled_at:
             settled += 1
+            settled_events.append(event)
             if event["status"] == "done" and event.get("mode") != _REVIEW_MODE and (
                     ("delivery_prs" not in event and not opened)
                     or "delivery_prs" in (event.get("invalid_fields") or ())):
@@ -1165,12 +1173,21 @@ def stage_aggregate(read: _Read, *, since: str | None = None, hours: int | None 
               "landed_prs": len(landings), "unmatched_landed_prs": len(unmatched),
               "unmatched_landings": unmatched[-settings.max_items:],
               "tasks": rows[-settings.max_items:]}
-    return read.envelope("stage-aggregate", result, window=window, considered=settled)
+    return read.envelope("stage-aggregate", result, window=window, considered=settled,
+                         dataset_events=settled_events + landings)
+
+
+_FAILURE_CODE_RE = re.compile(r"^[A-Za-z0-9_.:-]{1,128}$")
 
 
 def errors(read: _Read, *, since: str | None = None, hours: int | None = None,
+           stage: str | None = None, failure_code: str | None = None,
            settings: QuerySettings = DEFAULT_SETTINGS) -> dict[str, Any]:
     """Failures in a window by stage and typed code; newest failures first. Counts cover only readable scopes."""
+    if stage is not None and (not isinstance(stage, str) or stage not in _PIPELINE):
+        raise QueryError("stage is unknown")
+    if failure_code is not None and (not isinstance(failure_code, str) or not _FAILURE_CODE_RE.match(failure_code)):
+        raise QueryError("failure_code is malformed")
     window = _window(since, hours, settings)
     events = read.in_window(window)
     entries = [_entry(event) for event in events]
@@ -1182,13 +1199,23 @@ def errors(read: _Read, *, since: str | None = None, hours: int | None = None,
     unknown_reasons = Counter(entry["unknown_reason"] for entry in entries if entry.get("unknown_reason"))
     reviews = Counter(entry["outcome"] for entry in entries if entry["stage"] == "review")
     delegated = sum(entry["outcome"] == "delegated" for entry in entries)
+    matched = failures
+    if stage is not None:
+        matched = [entry for entry in matched if entry["stage"] == stage]
+    if failure_code is not None:
+        matched = [
+            entry for entry in matched
+            if f"{entry['stage']}:{entry['failure_code']}" == failure_code or entry["failure_code"] == failure_code
+        ]
     result = {"failures_by_stage": dict(sorted(by_stage.items())), "failures_by_code": dict(sorted(codes.items())),
               "unknown_by_stage": dict(sorted(unknown.items())),
               "unknown_by_reason": dict(sorted(unknown_reasons.items())),
               "review_outcomes": {key: reviews[key] for key in ("approved", "changes_requested", "unrecorded")},
-              "delegated": delegated, "failures": failures[::-1][:settings.max_items],
+              "delegated": delegated, "failures": matched[::-1][:settings.max_items],
+              "failures_total": len(matched),
+              "filter": {"stage": stage, "failure_code": failure_code},
               "events_by_host": event_counts_by_host(events)}
-    return read.envelope("errors", result, window=window, considered=len(entries))
+    return read.envelope("errors", result, window=window, considered=len(entries), dataset_events=events)
 
 
 def _repo(value: object) -> str:
@@ -1216,9 +1243,14 @@ def triggers(read: _Read, repo: str, pr: int, *, settings: QuerySettings = DEFAU
     heads = list(dict.fromkeys([event["reviewed_sha"] for event in rounds]
                                + [head for event in mine if event["event_type"] == emit.CI_EVENT and (head := _ci_head(event)) is not None]))
     rows = []
-    for head in heads:
+    contributing: list[dict[str, Any]] = []
+    shown_heads = heads[: settings.max_items]
+    for head in shown_heads:
+        head_rounds = [event for event in rounds if event["reviewed_sha"] == head]
         runs = [event for event in mine if event["event_type"] == emit.CI_EVENT and _ci_head(event) == head]
         runs += [event for event in groups if {"pr": pr, "head_sha": head} in (event.get("receipts") or ())]
+        contributing.extend(head_rounds)
+        contributing.extend(runs)
         exact = [event for event in runs if _exact_attempt(event)]
         failed = [event for event in exact if _outcome(event) == "failed"
                   and (event["event_type"] == emit.CI_EVENT or event.get("blamed_pr") == pr)]
@@ -1233,7 +1265,7 @@ def triggers(read: _Read, repo: str, pr: int, *, settings: QuerySettings = DEFAU
             "head_sha": head,
             "evidence": state,
             "review_rounds": [{"review_round": event["review_round"], "verdict": event["verdict"]}
-                              for event in rounds if event["reviewed_sha"] == head],
+                              for event in head_rounds],
             "ci_runs": len(runs),
             "ci_bindings": dict(sorted((str(key), count) for key, count in bindings.items())),
             "triggering_runs": [{"run_id": event.get("run_id"), "run_attempt": event.get("run_attempt"),
@@ -1243,8 +1275,8 @@ def triggers(read: _Read, repo: str, pr: int, *, settings: QuerySettings = DEFAU
                                            and event.get("attribution") == "candidate_only"
                                            and _outcome(event) == "failed"),
         })
-    result = {"repo": repo, "pr": pr, "heads": rows[: settings.max_items]}
-    return read.envelope("triggers", result, considered=len(mine) + len(groups))
+    result = {"repo": repo, "pr": pr, "heads": rows}
+    return read.envelope("triggers", result, considered=len(contributing), dataset_events=contributing)
 
 
 def _test_id(node_id: str) -> str | None:
@@ -1382,7 +1414,7 @@ def tests(read: _Read, repo: str, run_id: int, *, run_attempt: int | None = None
                                                    for name in ("passed", "failed", "error", "skipped")},
         "queue_missing_junit_run_ids": [run_id] if evidence == "missing_junit" else [],
     }
-    return read.envelope("tests", result, considered=len(selected))
+    return read.envelope("tests", result, considered=len(selected), dataset_events=selected)
 
 
 def _rate(events: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
@@ -1442,7 +1474,8 @@ def deploy_check(read: _Read, *, deployed_at: str, live_revision: str | Callable
                                     - {f"{_stage(event)}:{_failure_code(event)}"
                                        for event in before if _outcome(event) == "failed"}),
     }
-    return read.envelope("deploy-check", result, window=(baseline_window[0], until), considered=len(after) + len(before))
+    return read.envelope("deploy-check", result, window=(baseline_window[0], until), considered=len(after) + len(before),
+                         dataset_events=after + before)
 
 
 def _admission(event: Mapping[str, Any]) -> str:
@@ -1470,7 +1503,8 @@ def capacity(read: _Read, *, task_id: str | None = None, since: str | None = Non
                      "constraint": event.get("never_started_reason")}
                     for event in mine]
         return read.envelope("capacity", {"task_id": task_id, "attempts": attempts[-settings.max_items:],
-                                          "latest": attempts[-1]["admission"]}, considered=len(mine))
+                                          "latest": attempts[-1]["admission"]}, considered=len(mine),
+                             dataset_events=mine)
     window = _window(since, hours, settings)
     settled = [event for event in read.in_window(window) if event["event_type"] == emit.SETTLEMENT_EVENT]
     states = Counter(_admission(event) for event in settled)
@@ -1484,7 +1518,7 @@ def capacity(read: _Read, *, task_id: str | None = None, since: str | None = Non
         "settlements_by_host": event_counts_by_host(settled),
         "state": "observed" if settled else "unknown",
     }
-    return read.envelope("capacity", result, window=window, considered=len(settled))
+    return read.envelope("capacity", result, window=window, considered=len(settled), dataset_events=settled)
 
 
 def open_read(batch_state: Path, caller: Caller, *, repos: Mapping[str, Any] | None = None,

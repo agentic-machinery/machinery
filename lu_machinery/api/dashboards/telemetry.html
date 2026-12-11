@@ -50,8 +50,8 @@
   button.link-btn:hover { opacity: 0.82; }
   .pipeline {
     display: grid;
-    grid-template-columns: repeat(5, minmax(0, 1fr));
-    gap: 8px 20px;
+    grid-template-columns: repeat(6, minmax(0, 1fr));
+    gap: 8px 18px;
     margin: 10px 0 12px;
   }
   .pstage {
@@ -116,7 +116,7 @@
   }
   .summary-grid {
     display: grid;
-    grid-template-columns: repeat(auto-fit, minmax(min(100%, 240px), 1fr));
+    grid-template-columns: repeat(auto-fit, minmax(min(100%, 340px), 1fr));
     gap: 10px;
     margin: 8px 0 12px;
   }
@@ -137,10 +137,89 @@
   .callout.warn { border-color: var(--warn); }
   .callout.bad { border-color: var(--bad); }
   .callout.ok { border-color: var(--ok); }
-  @media (max-width: 900px) {
-    .pipeline { grid-template-columns: 1fr; gap: 6px; }
-    .pstage + .pstage::before { content: "↓"; left: 50%; top: -14px; transform: translateX(-50%); font-size: 13px; }
-    .pstage + .pstage { margin-top: 8px; }
+  .kpi-strip {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(min(100%, 200px), 1fr));
+    gap: 10px;
+    margin: 8px 0 12px;
+  }
+  .kpi-card {
+    border: 1px solid var(--line);
+    border-left-width: 3px;
+    border-radius: 8px;
+    padding: 8px 11px;
+    background: var(--bg);
+    min-width: 0;
+  }
+  .kpi-card.bad { border-left-color: var(--bad); }
+  .kpi-card.warn { border-left-color: var(--warn); }
+  .kpi-card.ok { border-left-color: var(--ok); }
+  .kpi-label { font-size: 12px; color: var(--muted); }
+  .kpi-val { font-size: 22px; font-weight: 700; font-variant-numeric: tabular-nums; line-height: 1.25; margin: 2px 0; }
+  .kpi-sub { font-size: 12px; color: var(--muted); overflow-wrap: anywhere; }
+  .source-meta { font-size: 12px; color: var(--muted); margin: 0 0 8px; overflow-wrap: anywhere; }
+  .kv-list button.kv-btn {
+    display: flex;
+    flex-direction: column;
+    gap: 3px;
+    width: 100%;
+    font: inherit;
+    color: inherit;
+    background: transparent;
+    border: 1px solid transparent;
+    border-radius: 5px;
+    padding: 3px 5px;
+    margin: 0 -5px;
+    cursor: pointer;
+    text-align: left;
+  }
+  .kv-list button.kv-btn:hover { background: var(--soft); border-color: var(--line); }
+  .kv-list button.kv-btn.active { background: var(--soft); border-color: var(--link); }
+  .kv-btn-row { display: flex; justify-content: space-between; gap: 8px; width: 100%; }
+  .kv-bar { display: block; height: 4px; width: 100%; background: var(--line); border-radius: 2px; overflow: hidden; }
+  .kv-bar > span { display: block; height: 100%; background: var(--bad); border-radius: 2px; }
+  .filter-bar { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; margin: 6px 0 8px; font-size: 13px; }
+  .server-grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(min(100%, 340px), 1fr));
+    gap: 10px;
+    margin: 8px 0 12px;
+  }
+  .server-card {
+    border: 1px solid var(--line);
+    border-radius: 8px;
+    padding: 10px 12px;
+    background: var(--bg);
+    min-width: 0;
+  }
+  .server-head { display: flex; justify-content: space-between; align-items: center; gap: 8px; margin-bottom: 8px; }
+  .server-head h3 { margin: 0; font-size: 15px; }
+  .meter-row { display: grid; gap: 3px; margin: 7px 0; font-size: 13px; }
+  .meter-top { display: flex; justify-content: space-between; gap: 8px; }
+  .meter-bar { display: block; height: 6px; width: 100%; background: var(--line); border-radius: 3px; overflow: hidden; }
+  .meter-bar > span { display: block; height: 100%; background: var(--ok); border-radius: 3px; }
+  .meter-bar > span.warn { background: var(--warn); }
+  .meter-bar > span.bad { background: var(--bad); }
+  .controls-bar { padding-bottom: 10px; }
+  .controls-bar .controls { margin: 0; }
+  .server-workload {
+    margin-top: 8px;
+    padding-top: 7px;
+    border-top: 1px dashed var(--line);
+    display: flex;
+    flex-wrap: wrap;
+    justify-content: space-between;
+    align-items: center;
+    gap: 6px;
+    font-size: 12px;
+  }
+  @media (max-width: 960px) {
+    .pipeline {
+      grid-template-columns: repeat(6, minmax(115px, 1fr));
+      gap: 8px 16px;
+      overflow-x: auto;
+      padding-bottom: 4px;
+    }
   }
 </style>
 </head>
@@ -150,7 +229,7 @@
   <div class="header-top">
     <div class="title">
       <h1>Telemetry</h1>
-      <p class="purpose">Per-task Slice 4 trace timeline (admission, run settlement with agent/model, review rounds, CI and merge-group attempts), window errors and refusals, deploy regression checks, and Grafana/Loki links.</p>
+      <p class="purpose">What failed, where, and why across the selected window, with drill-down to any task timeline, CI test failures, deploy regression checks, and weekly process health.</p>
     </div>
     <div class="header-utils">
       <nav class="sites" id="machinery-sites" aria-label="Sites"></nav>
@@ -167,8 +246,7 @@
   </div>
 </header>
 <main id="main" tabindex="-1">
-  <section class="wide" id="picker">
-    <h2>Task trace &amp; window <span class="age" id="telemetry-age">Loading…</span></h2>
+  <section class="wide controls-bar" id="controls" aria-label="Telemetry window and task filter">
     <p id="telemetry-status" class="visually-hidden" aria-live="polite" aria-atomic="true"></p>
     <form id="trace-form" class="controls" method="get" action="/telemetry">
       <label>Window
@@ -186,14 +264,28 @@
         </select>
       </label>
       <label>Task ID
-        <input id="task-id-input" class="task-input" type="text" name="task_id" autocomplete="off" placeholder="Pick below or enter a task id">
+        <input id="task-id-input" class="task-input" type="text" name="task_id" autocomplete="off" placeholder="Click any task below or enter a task id">
       </label>
       <div class="btn-row">
         <button type="submit" class="primary">Inspect task</button>
         <button type="button" class="retry" id="clear-task">Clear task</button>
       </div>
     </form>
-    <div id="trace-content">Select a task below or enter a task ID above to inspect its timeline.</div>
+  </section>
+
+  <section class="wide stacked" id="errors">
+    <h2>What failed, where, and why <span class="age" id="errors-age">Loading…</span></h2>
+    <div id="errors-content">Loading…</div>
+  </section>
+
+  <section class="wide stacked" id="servers">
+    <h2>Servers: load, memory, disk &amp; task attribution <span class="age" id="servers-age">Loading…</span></h2>
+    <div id="servers-content">Loading…</div>
+  </section>
+
+  <section class="wide" id="picker">
+    <h2>Task trace drill-down <span class="age" id="telemetry-age">Select a task</span></h2>
+    <div id="trace-content">Select a task above or below, or enter a task ID to inspect its timeline.</div>
   </section>
 
   <section class="wide stacked" id="tasks">
@@ -212,11 +304,6 @@
       </label>
     </div>
     <div id="tasks-content">Loading…</div>
-  </section>
-
-  <section class="wide stacked" id="errors">
-    <h2>Errors &amp; admission refusals <span class="age" id="errors-age">Loading…</span></h2>
-    <div id="errors-content">Loading…</div>
   </section>
 
   <section class="wide" id="deploy">
@@ -247,7 +334,7 @@
 <script src="/machinery.js"></script>
 <script>
 "use strict";
-const {API_TIMEOUT_MS, escapeHtml, toDate, utc, relative, table, td, text, chip, clockUtc, initChrome} = Machinery;
+const {API_TIMEOUT_MS, escapeHtml, toDate, utc, plainAge, relative, table, td, text, chip, clockUtc, initChrome} = Machinery;
 
 const API_TASKS = "/api/telemetry/v1/tasks";
 const API_TRACE = "/api/telemetry/v1/trace";
@@ -256,6 +343,7 @@ const API_TRIGGERS = "/api/telemetry/v1/triggers";
 const API_TESTS = "/api/telemetry/v1/tests";
 const API_DEPLOY_CHECK = "/api/telemetry/v1/deploy-check";
 const API_CAPACITY = "/api/telemetry/v1/capacity";
+const API_SERVERS = "/api/telemetry/v1/servers";
 const API_PROCESS_REPORT = "/api/telemetry/v1/process-report";
 const PROCESS_TIMEOUT_MS = 60000;
 const PROCESS_SERIES_MS = 90 * 24 * 3600 * 1000;
@@ -279,18 +367,130 @@ const BUSY_RETRY_LIMIT = 2;
 const TIME_PAD_MS = 5 * 60 * 1000;
 const DEFAULT_LOKI_SELECTOR = '{job=~".+"}';
 
+const AGENT_DISPLAY = {
+  agy: "Gemini",
+  claude: "Claude",
+  codex: "Codex",
+  opencode: "OpenCode",
+  grok: "Grok",
+  cursor: "Cursor",
+};
+
+function displayAgent(agent) {
+  if (typeof agent !== "string" || !agent) return null;
+  const key = agent.trim().toLowerCase();
+  return Object.hasOwn(AGENT_DISPLAY, key) ? AGENT_DISPLAY[key] : agent;
+}
+
+function formatSourceList(docs) {
+  const seen = new Set();
+  for (const doc of docs) {
+    const src = doc?.provenance?.source;
+    if (Array.isArray(src)) {
+      for (const item of src) if (typeof item === "string" && item) seen.add(item);
+    } else if (typeof src === "string" && src) {
+      seen.add(src);
+    }
+  }
+  return seen.size ? [...seen].join(", ") : "source unknown";
+}
+
+function ageFromTimestamp(ts, nowMs = Date.now()) {
+  const dt = toDate(ts);
+  if (!dt) return null;
+  const ageS = Math.max(0, (nowMs - dt.getTime()) / 1000);
+  return plainAge(ageS);
+}
+
+function datasetLatestTs(doc) {
+  const freshness = doc?.freshness;
+  if (!freshness || typeof freshness !== "object") return null;
+  if (Object.hasOwn(freshness, "dataset_last_ts")) return freshness.dataset_last_ts || null;
+  return freshness.events_last_ts || null;
+}
+
+function sectionAgeLabel(doc, fallback = "No reading", nowMs = Date.now()) {
+  if (!doc) return fallback;
+  const latestTs = datasetLatestTs(doc);
+  if (latestTs) {
+    const ageText = ageFromTimestamp(latestTs, nowMs);
+    return `Latest event ${utc(latestTs)}${ageText ? ` (${ageText})` : ""}`;
+  }
+  const considered = doc.denominators?.events_considered;
+  const checkedAge = doc.generated_at ? ageFromTimestamp(doc.generated_at, nowMs) : null;
+  if (considered === 0) {
+    return doc.generated_at
+      ? `No events in window · checked ${utc(doc.generated_at)}${checkedAge ? ` (${checkedAge})` : ""}`
+      : "No events in window";
+  }
+  return doc.generated_at
+    ? `Event age unknown · checked ${utc(doc.generated_at)}${checkedAge ? ` (${checkedAge})` : ""}`
+    : "Event age unknown";
+}
+
+function renderSourceMeta(doc, extraDocs = [], nowMs = Date.now(), labelPrefix = "") {
+  if (!doc || typeof doc !== "object") return "";
+  const docs = [doc, ...extraDocs.filter(Boolean)];
+  const source = formatSourceList(docs);
+  const parts = [`${labelPrefix ? `${labelPrefix} — ` : ""}Source: ${source}`];
+  const considered = doc.denominators?.events_considered;
+  if (typeof considered === "number" && Number.isFinite(considered)) {
+    parts.push(`Considered: ${considered.toLocaleString()} event${considered === 1 ? "" : "s"}`);
+  }
+  const latestTs = datasetLatestTs(doc);
+  if (latestTs) {
+    const age = ageFromTimestamp(latestTs, nowMs);
+    parts.push(`Latest event: ${utc(latestTs)}${age ? ` (${age})` : ""}`);
+  } else if (considered === 0) {
+    const checkedAge = doc.generated_at ? ageFromTimestamp(doc.generated_at, nowMs) : null;
+    parts.push(doc.generated_at
+      ? `No events in window (checked ${utc(doc.generated_at)}${checkedAge ? ` (${checkedAge})` : ""})`
+      : "No events in window");
+  } else {
+    const checkedAge = doc.generated_at ? ageFromTimestamp(doc.generated_at, nowMs) : null;
+    parts.push(doc.generated_at
+      ? `Event age: unknown (checked ${utc(doc.generated_at)}${checkedAge ? ` (${checkedAge})` : ""})`
+      : "Event age: unknown");
+  }
+  if (doc.caller_scope) parts.push(`Scope: ${doc.caller_scope}`);
+  return `<p class="source-meta">${escapeHtml(parts.join(" · "))}</p>`;
+}
+
+function datasetAgeSummary(label, doc, err, nowMs = Date.now()) {
+  if (err) return `${label}: unavailable`;
+  if (!doc) return `${label}: loading`;
+  const src = formatSourceList([doc]);
+  const latestTs = datasetLatestTs(doc);
+  if (latestTs) {
+    const age = ageFromTimestamp(latestTs, nowMs);
+    return `${label}: ${src} · latest event ${utc(latestTs)}${age ? ` (${age})` : ""}`;
+  }
+  if (doc.denominators?.events_considered === 0) {
+    return `${label}: ${src} · no events in window`;
+  }
+  return `${label}: ${src} · event age unknown`;
+}
+
 const state = {
   hours: DEFAULT_HOURS,
   taskId: "",
   hostId: "",
+  failureStage: "",
+  failureCode: "",
+  requestedFailureStage: "",
+  requestedFailureCode: "",
   tasksDoc: null,
   tasksError: null,
   tasksPageError: null,
   tasksLoadingMore: false,
   errorsDoc: null,
   errorsError: null,
+  errorsFilterError: null,
+  errorsFilterLoading: false,
   capacityDoc: null,
   capacityError: null,
+  serversDoc: null,
+  serversError: null,
   traceDoc: null,
   traceError: null,
   taskCapacityDoc: null,
@@ -531,9 +731,9 @@ function renderEntryDetails(entry) {
   const parts = [];
   if (entry.status) parts.push(`status=${entry.status}`);
   if (entry.never_started_reason) parts.push(`refusal=${entry.never_started_reason}`);
-  else if (entry.stage === "admission") parts.push("refusal=unknown (unreadable)");
+  else if (entry.stage === "admission" && entry.outcome !== "ok") parts.push("refusal=unknown (unreadable)");
   if (entry.agent || entry.model) {
-    parts.push([entry.agent, entry.model].filter(Boolean).join(" / "));
+    parts.push([displayAgent(entry.agent), entry.model].filter(Boolean).join(" / "));
   }
   if (entry.review_round !== undefined && entry.review_round !== null) {
     parts.push(`round R${entry.review_round}`);
@@ -606,7 +806,7 @@ function renderTestsResult(doc, err, target) {
   } else if (r.evidence === "exact_attempt_junit") {
     body += '<p class="ok">No failing test IDs recorded in this attempt\'s JUnit.</p>';
   }
-  return `<div class="subpanel"><h3>${escapeHtml(title)}</h3>${body}</div>`;
+  return `<div class="subpanel"><h3>${escapeHtml(title)}</h3>${renderSourceMeta(doc)}${body}</div>`;
 }
 
 function renderTriggersSubpanel(doc, err, repo, pr) {
@@ -622,7 +822,7 @@ function renderTriggersSubpanel(doc, err, repo, pr) {
   if (!doc || !doc.result) return "";
   const heads = Array.isArray(doc.result.heads) ? doc.result.heads : [];
   if (!heads.length) {
-    return `<div class="subpanel"><h3>${escapeHtml(heading)}</h3><p class="muted">No reviewed heads recorded.</p></div>`;
+    return `<div class="subpanel"><h3>${escapeHtml(heading)}</h3>${renderSourceMeta(doc)}<p class="muted">No reviewed heads recorded.</p></div>`;
   }
   const rows = heads.map(head => {
     const rounds = Array.isArray(head.review_rounds) && head.review_rounds.length
@@ -646,10 +846,13 @@ function renderTriggersSubpanel(doc, err, repo, pr) {
       td(`<span class="badge ${evTone}">${escapeHtml(head.evidence)}</span>`),
       text(`${head.ci_runs} (${bindings})`),
       td(triggers),
-      text(head.candidate_only_failures ?? 0, "num"),
+      typeof head.candidate_only_failures === "number" && Number.isFinite(head.candidate_only_failures)
+        ? text(head.candidate_only_failures, "num")
+        : text("unknown", "muted"),
     ];
   });
   return `<div class="subpanel"><h3>${escapeHtml(heading)}</h3>`
+    + renderSourceMeta(doc)
     + table(["Reviewed head", "Review rounds", "CI evidence", "CI runs (bindings)", "Triggering runs", "Candidate-only failures"], rows, true)
     + `</div>`;
 }
@@ -672,6 +875,7 @@ function renderTaskCapacitySubpanel(doc, err) {
     ];
   });
   return `<div class="subpanel"><h3>Admission &amp; refusals <span class="muted">(latest: ${escapeHtml(doc.result.latest)})</span></h3>`
+    + renderSourceMeta(doc)
     + table(["Time (UTC)", "Server", "Run nonce", "Settlement status", "Admission", "Constraint"], rows, true)
     + `</div>`;
 }
@@ -691,7 +895,7 @@ function renderTrace(traceDoc, traceError, options = {}) {
   const windowDoc = options.windowDoc ?? state.tasksDoc?.window ?? null;
 
   if (!taskId) {
-    return '<p class="muted">Pick a task from <b>Recent tasks</b> or <b>Errors &amp; admission refusals</b>, or enter a task ID above to inspect its timeline.</p>'
+    return '<p class="muted">Click any task in <b>What failed, where, and why</b> or <b>Recent tasks</b>, or enter a task ID above to inspect its full 6-stage timeline.</p>'
       + renderObservabilityBox(obs, {...timeRangeForTimeline([], windowDoc), tasksError: options.tasksError ?? state.tasksError});
   }
   if (traceError) {
@@ -777,7 +981,8 @@ function renderTrace(traceDoc, traceError, options = {}) {
   const timelineHtml = `<h3>Timeline (${timeline.length} event${timeline.length === 1 ? "" : "s"})</h3>`
     + table(["Time (UTC)", "Server", "Stage", "Event", "Outcome", "Details", "Trace / Span"], rows, true);
 
-  return meta
+  return renderSourceMeta(traceDoc)
+    + meta
     + renderLogCompletenessNote(traceDoc)
     + truncated
     + pipelineHtml
@@ -799,13 +1004,13 @@ function renderTasks(doc, err, filter = {}) {
     if (mode === "refused" && !item.never_started_reason && item.stages?.admission !== "failed") return false;
     if (mode === "reviewed" && !(item.review_rounds > 0)) return false;
     if (search) {
-      const hay = [item.task_id, item.requested_task_id, item.repo, item.agent, item.model, item.status, item.never_started_reason, item.failed_stage, item.pr != null ? `#${item.pr}` : ""]
+      const hay = [item.task_id, item.requested_task_id, item.repo, item.agent, displayAgent(item.agent), item.model, item.status, item.never_started_reason, item.failed_stage, item.pr != null ? `#${item.pr}` : ""]
         .filter(Boolean).join(" ").toLowerCase();
       if (!hay.includes(search)) return false;
     }
     return true;
   });
-  const notes = [renderLogCompletenessNote(doc)];
+  const notes = [renderSourceMeta(doc), renderLogCompletenessNote(doc)];
   if (doc.result.tasks_truncated) {
     notes.push(`<p class="muted">Loaded ${allTasks.length} of ${escapeHtml(doc.result.total_tasks)} tasks. Filters apply to loaded tasks.</p>`);
   }
@@ -843,9 +1048,11 @@ function renderTasks(doc, err, filter = {}) {
       text(item.host_id || "unknown"),
       td(`<span class="badge ${item.visibility === "private" ? "info" : "muted"}">${escapeHtml(item.visibility)}</span>`),
       text(item.repo ? `${item.repo}${item.pr != null ? `#${item.pr}` : ""}` : null),
-      text([item.agent, item.model].filter(Boolean).join(" / ") || null),
+      text([displayAgent(item.agent), item.model].filter(Boolean).join(" / ") || null),
       td(stageBadges || '<span class="muted">—</span>'),
-      text(item.review_rounds ?? 0, "num"),
+      typeof item.review_rounds === "number" && Number.isFinite(item.review_rounds)
+        ? text(item.review_rounds, "num")
+        : text("unknown", "muted"),
       text(statusText, statusCls),
     ];
   });
@@ -877,18 +1084,177 @@ function totalFailureCount(errRes) {
   return Array.isArray(errRes.failures) ? errRes.failures.length : null;
 }
 
-function renderErrors(errorsDoc, errorsError, capacityDoc, capacityError) {
+function errorsWindowCoverage(errorsDoc) {
+  const denom = errorsDoc?.denominators;
+  const incomplete = denom?.log_complete === false;
+  const considered = typeof denom?.events_considered === "number" && Number.isFinite(denom.events_considered)
+    ? denom.events_considered
+    : null;
+  const missing = incomplete && (considered === null || considered <= 0);
+  const partial = incomplete && !missing;
+  return {incomplete, missing, partial, considered};
+}
+
+function formatWindowCount(value, coverage) {
+  if (typeof value !== "number" || !Number.isFinite(value) || coverage?.missing) {
+    return "unknown";
+  }
+  const formatted = value.toLocaleString();
+  return coverage?.partial ? `${formatted} observed` : formatted;
+}
+
+function sumNumericValues(obj) {
+  if (!obj || typeof obj !== "object") return null;
+  let total = 0;
+  let sawNumber = false;
+  for (const value of Object.values(obj)) {
+    if (typeof value === "number" && Number.isFinite(value) && value >= 0) {
+      total += value;
+      sawNumber = true;
+    }
+  }
+  return sawNumber || Object.keys(obj).length === 0 ? total : null;
+}
+
+function renderFilterableKvCard(title, obj, options = {}) {
+  const {emptyText = "None observed.", attr = "", active = "", labelFor = k => k, maxItems = 12} = options;
+  if (obj === null || obj === undefined) {
+    return `<div class="summary-card"><h3>${escapeHtml(title)}</h3><p class="muted">Unknown.</p></div>`;
+  }
+  const entries = Object.entries(obj)
+    .filter(([, v]) => typeof v === "number" && Number.isFinite(v) && v >= 0)
+    .sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]));
+  if (!entries.length) {
+    return `<div class="summary-card"><h3>${escapeHtml(title)}</h3><p class="muted">${escapeHtml(emptyText)}</p></div>`;
+  }
+  const maxVal = Math.max(1, entries[0][1]);
+  const totalVal = entries.reduce((acc, [, v]) => acc + v, 0);
+  const shown = entries.slice(0, maxItems);
+  const rest = entries.slice(maxItems);
+  const renderEntry = ([k, v]) => {
+    const pct = totalVal > 0 ? Math.round((v / totalVal) * 100) : 0;
+    const width = Math.max(4, Math.round((v / maxVal) * 100));
+    const isActive = active === k;
+    const display = labelFor(k);
+    if (!attr) {
+      return `<li><span>${escapeHtml(display)}</span><span class="val">${escapeHtml(v)}</span></li>`;
+    }
+    return `<li><button type="button" class="kv-btn${isActive ? " active" : ""}" ${attr}="${escapeHtml(k)}" aria-pressed="${isActive ? "true" : "false"}">`
+      + `<span class="kv-btn-row"><span>${escapeHtml(display)}</span><span class="val">${escapeHtml(v)} <small class="muted">(${pct}%)</small></span></span>`
+      + `<span class="kv-bar"><span style="width:${width}%"></span></span>`
+      + `</button></li>`;
+  };
+  const items = shown.map(renderEntry).join("");
+  const activeInRest = Boolean(active && rest.some(([k]) => k === active));
+  const extra = rest.length
+    ? `<details${activeInRest ? " open" : ""}><summary class="muted">Show +${rest.length} more</summary><ul class="kv-list">${rest.map(renderEntry).join("")}</ul></details>`
+    : "";
+  return `<div class="summary-card"><h3>${escapeHtml(title)}</h3><ul class="kv-list">${items}</ul>${extra}</div>`;
+}
+
+function failureCodeOf(item) {
+  if (!item || typeof item !== "object") return null;
+  const stage = item.stage || "";
+  const raw = item.failure_code || item.timeout_code || item.never_started_reason || item.settle_cause || item.status || item.conclusion || null;
+  if (!raw) return null;
+  return stage ? `${stage}:${raw}` : String(raw);
+}
+
+function renderErrors(errorsDoc, errorsError, capacityDoc, capacityError, filter = {}) {
   if (errorsError) {
     return `<div class="callout bad">${escapeHtml(describeApiError(errorsError, "Errors"))}</div>`;
   }
   if (!errorsDoc || !errorsDoc.result) return '<p class="muted">Loading…</p>';
   const errRes = errorsDoc.result;
   const capRes = capacityDoc?.result || null;
+  const serverFilter = errRes.filter && typeof errRes.filter === "object" ? errRes.filter : null;
+  const filterError = filter.error !== undefined ? filter.error : state.errorsFilterError;
+  const appliedStage = filter.stage !== undefined
+    ? filter.stage
+    : (serverFilter ? (serverFilter.stage || "") : (state.failureStage || ""));
+  const appliedCode = filter.code !== undefined
+    ? filter.code
+    : (serverFilter ? (serverFilter.failure_code || "") : (state.failureCode || ""));
+  const filterStage = appliedStage;
+  const filterCode = appliedCode;
+
+  const totalFailures = totalFailureCount(errRes);
+  const stageEntries = Object.entries(errRes.failures_by_stage || {})
+    .filter(([, v]) => typeof v === "number" && Number.isFinite(v))
+    .sort((a, b) => b[1] - a[1]);
+  const topStage = stageEntries[0];
+  const codeEntries = Object.entries(errRes.failures_by_code || {})
+    .filter(([, v]) => typeof v === "number" && Number.isFinite(v))
+    .sort((a, b) => b[1] - a[1]);
+  const topCode = codeEntries[0];
+
+  const unknownTotal = sumNumericValues(errRes.unknown_by_stage);
+  const topUnknownReason = Object.entries(errRes.unknown_by_reason || {})
+    .filter(([, v]) => typeof v === "number" && Number.isFinite(v))
+    .sort((a, b) => b[1] - a[1])[0];
+
+  const capKnown = Boolean(capRes && capRes.state !== "unknown" && typeof capRes.constraint_recorded === "number");
+  const tasksTotal = state.tasksDoc?.result?.total_tasks;
+  const delegatedVal = typeof errRes.delegated === "number" && Number.isFinite(errRes.delegated) ? errRes.delegated : null;
+  const coverage = errorsWindowCoverage(errorsDoc);
+  const coverageMissing = coverage.missing;
+
+  const failCardTone = (totalFailures === null || coverageMissing)
+    ? "warn"
+    : totalFailures > 0 ? "bad" : (coverage.partial ? "warn" : "ok");
+  const failCardVal = formatWindowCount(totalFailures, coverage);
+  const failCardSub = coverageMissing
+    ? "Telemetry coverage unknown (no events in window, log incomplete)"
+    : topStage
+      ? `Top stage: ${escapeHtml(STAGE_LABELS[topStage[0]] || topStage[0])} (${escapeHtml(topStage[1])})${coverage.partial ? " · log incomplete" : ""}`
+      : (totalFailures === 0 ? (coverage.partial ? "Observed only — telemetry log incomplete" : "No failures observed") : "Stage breakdown unavailable");
+
+  const unknownCardTone = (unknownTotal === null || coverageMissing || coverage.partial || unknownTotal > 0) ? "warn" : "ok";
+  const unknownCardVal = formatWindowCount(unknownTotal, coverage);
+  const unknownCardSub = coverageMissing
+    ? "Telemetry coverage unknown (no events in window, log incomplete)"
+    : topUnknownReason
+      ? `Top reason: ${escapeHtml(topUnknownReason[0])} (${escapeHtml(topUnknownReason[1])})${coverage.partial ? " · log incomplete" : ""}`
+      : (unknownTotal === 0 ? (coverage.partial ? "Observed only — telemetry log incomplete" : "All outcomes classified") : "Reason unavailable");
+
+  const topCauseVal = topCode
+    ? escapeHtml(topCode[0])
+    : (coverageMissing ? "unknown" : coverage.partial ? "unknown (log incomplete)" : (totalFailures === 0 ? "None" : "unknown"));
+  const topCauseSub = topCode
+    ? `${escapeHtml(topCode[1])} occurrence${topCode[1] === 1 ? "" : "s"}${coverage.partial ? " (observed)" : ""}`
+    : (coverageMissing
+      ? "Telemetry coverage unknown"
+      : (typeof tasksTotal === "number" ? `${escapeHtml(tasksTotal.toLocaleString())} tasks in window` : "Task total unknown"));
+
+  const kpiStrip = `<div class="kpi-strip">`
+    + `<div class="kpi-card ${failCardTone}">`
+    + `<div class="kpi-label">Failures in window</div>`
+    + `<div class="kpi-val">${escapeHtml(failCardVal)}</div>`
+    + `<div class="kpi-sub">${failCardSub}</div>`
+    + `</div>`
+    + `<div class="kpi-card ${!capKnown ? "warn" : capRes.constraint_recorded > 0 ? "warn" : "ok"}">`
+    + `<div class="kpi-label">Admission refusals</div>`
+    + `<div class="kpi-val">${escapeHtml(capKnown ? capRes.constraint_recorded.toLocaleString() : "unknown")}</div>`
+    + `<div class="kpi-sub">${capKnown && typeof capRes.settlements === "number" ? `of ${escapeHtml(capRes.settlements.toLocaleString())} settlements` : (capacityError ? "Capacity endpoint unavailable" : "No settlements observed")}</div>`
+    + `</div>`
+    + `<div class="kpi-card ${unknownCardTone}">`
+    + `<div class="kpi-label">Unknown outcomes</div>`
+    + `<div class="kpi-val">${escapeHtml(unknownCardVal)}</div>`
+    + `<div class="kpi-sub">${unknownCardSub}</div>`
+    + `</div>`
+    + `<div class="kpi-card">`
+    + `<div class="kpi-label">Top failure cause</div>`
+    + `<div class="kpi-val" style="font-size:15px">${topCauseVal}</div>`
+    + `<div class="kpi-sub">${topCauseSub}</div>`
+    + `</div>`
+    + `</div>`;
+
   let capCard;
+  const capMeta = capacityDoc ? renderSourceMeta(capacityDoc) : "";
   if (capacityError) {
     capCard = `<div class="summary-card"><h3>Admission &amp; constraints</h3><p class="warn">${escapeHtml(describeApiError(capacityError, "Capacity"))}</p></div>`;
   } else if (!capRes || capRes.state === "unknown") {
-    capCard = '<div class="summary-card"><h3>Admission &amp; constraints</h3><p class="muted">Unknown (no settlements observed in this window).</p></div>';
+    capCard = `<div class="summary-card"><h3>Admission &amp; constraints</h3>${capMeta}<p class="muted">Unknown (no settlements observed in this window).</p></div>`;
   } else {
     const capItems = {
       settlements: capRes.settlements,
@@ -896,34 +1262,115 @@ function renderErrors(errorsDoc, errorsError, capacityDoc, capacityError) {
       constraint_recorded: capRes.constraint_recorded,
       unknown: capRes.unknown,
     };
-    const constraintLines = Object.entries(capRes.constraints || {}).map(
-      ([k, v]) => `<li><span class="bad">${escapeHtml(k)}</span><span class="val bad">${escapeHtml(v)}</span></li>`,
-    ).join("");
-    capCard = `<div class="summary-card"><h3>Admission &amp; constraints</h3><ul class="kv-list">`
+    const constraintLines = Object.entries(capRes.constraints || {})
+      .sort((a, b) => Number(b[1]) - Number(a[1]))
+      .map(([k, v]) => `<li><span class="bad">${escapeHtml(k)}</span><span class="val bad">${escapeHtml(v)}</span></li>`)
+      .join("");
+    capCard = `<div class="summary-card"><h3>Admission &amp; constraints</h3>${capMeta}<ul class="kv-list">`
       + Object.entries(capItems).map(([k, v]) => `<li><span>${escapeHtml(k)}</span><span class="val">${escapeHtml(v ?? "unknown")}</span></li>`).join("")
       + constraintLines
       + `</ul></div>`;
   }
 
+  const unknownCombined = (() => {
+    const stages = errRes.unknown_by_stage;
+    const reasons = errRes.unknown_by_reason;
+    if (stages == null && reasons == null) return null;
+    const merged = {};
+    for (const [k, v] of Object.entries(stages || {})) merged[`stage: ${STAGE_LABELS[k] || k}`] = v;
+    for (const [k, v] of Object.entries(reasons || {})) merged[`reason: ${k}`] = v;
+    return merged;
+  })();
+
+  const reviewAndDelegated = (() => {
+    if (coverageMissing) return null;
+    const merged = {};
+    if (errRes.review_outcomes && typeof errRes.review_outcomes === "object") {
+      for (const [k, v] of Object.entries(errRes.review_outcomes)) {
+        merged[k] = typeof v === "number" ? formatWindowCount(v, coverage) : v;
+      }
+    }
+    merged.delegated = delegatedVal === null ? "unknown" : formatWindowCount(delegatedVal, coverage);
+    return merged;
+  })();
+
   const cards = `<div class="summary-grid">`
-    + renderKvCard("Settlements by server", capRes?.settlements_by_host, "No settlements in window.")
-    + renderKvCard("Failures by stage", errRes.failures_by_stage, "No failures in window.")
-    + renderKvCard("Failures by code", errRes.failures_by_code, "No failure codes in window.")
-    + renderKvCard("Review outcomes", errRes.review_outcomes, "No review outcomes.")
-    + renderKvCard("Delegated turns", {delegated: errRes.delegated}, "No delegated outcomes.")
-    + renderKvCard("Unknown outcomes by stage", errRes.unknown_by_stage, "No unknown outcomes.")
+    + renderFilterableKvCard("Where: failures by stage (click to filter)", errRes.failures_by_stage, {
+      emptyText: coverageMissing
+        ? "Unknown (telemetry log incomplete, no events in window)."
+        : (coverage.partial ? "None observed (telemetry log incomplete)." : "No failures in window."),
+      attr: "data-filter-failure-stage",
+      active: filterStage,
+      labelFor: k => STAGE_LABELS[k] || k,
+    })
+    + renderFilterableKvCard("Why: failures by code (click to filter)", errRes.failures_by_code, {
+      emptyText: coverageMissing
+        ? "Unknown (telemetry log incomplete, no events in window)."
+        : (coverage.partial ? "None observed (telemetry log incomplete)." : "No failure codes in window."),
+      attr: "data-filter-failure-code",
+      active: filterCode,
+      maxItems: 10,
+    })
     + capCard
+    + renderKvCard(
+      "Unknown outcomes (stage & reason)",
+      unknownCombined,
+      coverageMissing
+        ? "Unknown (telemetry log incomplete, no events in window)."
+        : (coverage.partial ? "None observed (telemetry log incomplete)." : "No unknown outcomes."),
+    )
+    + renderKvCard("Review outcomes & delegated", reviewAndDelegated, "No review outcomes.")
+    + renderKvCard("Settlements by server", capRes?.settlements_by_host, "No settlements in window.")
     + `</div>`;
 
   const failures = Array.isArray(errRes.failures) ? errRes.failures : [];
-  const totalFailures = totalFailureCount(errRes) ?? failures.length;
-  const truncatedNote = totalFailures > failures.length
-    ? `<div class="callout warn">Showing newest ${escapeHtml(failures.length)} of ${escapeHtml(totalFailures)} failures in this window; older failures are omitted.</div>`
+  const hasFilter = Boolean(filterStage || filterCode);
+  const serverFiltered = Boolean(
+    hasFilter
+    && serverFilter
+    && (serverFilter.stage || "") === filterStage
+    && (serverFilter.failure_code || "") === filterCode,
+  );
+  const visibleFailures = serverFiltered
+    ? failures
+    : failures.filter(item => {
+      if (filterStage && item.stage !== filterStage) return false;
+      if (filterCode) {
+        const code = failureCodeOf(item);
+        if (code !== filterCode) return false;
+      }
+      return true;
+    });
+  const countTotal = serverFiltered && typeof errRes.failures_total === "number"
+    ? errRes.failures_total
+    : (totalFailures ?? failures.length);
+  const truncatedNote = countTotal > visibleFailures.length && (!hasFilter || serverFiltered)
+    ? `<div class="callout warn">Showing newest ${escapeHtml(visibleFailures.length)} of ${escapeHtml(countTotal)} ${serverFiltered ? "matching " : ""}failures in this window; older failures are omitted.</div>`
     : "";
-  const heading = totalFailures > failures.length
-    ? `Recent failures (showing newest ${failures.length} of ${totalFailures})`
-    : `Recent failures (${totalFailures})`;
-  const rows = failures.map(item => {
+  const filterSummary = serverFiltered
+    ? `${visibleFailures.length} of ${countTotal} matching failure${countTotal === 1 ? "" : "s"} in window`
+    : `${visibleFailures.length} of ${failures.length} loaded failure${failures.length === 1 ? "" : "s"} match`;
+  const filterBar = hasFilter
+    ? `<div class="filter-bar"><span class="badge info">Filtered by ${escapeHtml(filterStage ? `stage: ${STAGE_LABELS[filterStage] || filterStage}` : `code: ${filterCode}`)}</span>`
+      + `<span class="muted">${escapeHtml(filterSummary)}</span>`
+      + `<button type="button" class="retry" data-clear-failure-filter>Clear filter</button></div>`
+    : "";
+  const reqStage = state.requestedFailureStage || "";
+  const reqCode = state.requestedFailureCode || "";
+  const reqLabel = reqStage
+    ? `stage: ${STAGE_LABELS[reqStage] || reqStage}`
+    : reqCode ? `code: ${reqCode}` : "all failures";
+  const filterErrorBanner = filterError
+    ? `<div class="callout warn">Could not load ${escapeHtml(reqLabel)}: ${escapeHtml(describeApiError(filterError, "Failure filter"))} Showing previously loaded failures.`
+      + ` <button type="button" class="retry" data-retry-failure-filter>Retry filter</button>`
+      + `${hasFilter ? "" : ' <button type="button" class="retry" data-clear-failure-filter>Clear filter</button>'}</div>`
+    : "";
+  const headingCount = serverFiltered ? countTotal : (totalFailures ?? failures.length);
+  const headingCountText = formatWindowCount(headingCount, coverage);
+  const heading = countTotal > visibleFailures.length && (!hasFilter || serverFiltered)
+    ? `Recent ${serverFiltered ? "matching " : ""}failures (showing newest ${visibleFailures.length} of ${headingCountText})`
+    : `Recent ${serverFiltered ? "matching " : ""}failures (${headingCountText})`;
+  const rows = visibleFailures.map(item => {
     const taskCell = item.task_id
       ? td(`<button type="button" class="link-btn mono" data-select-task="${escapeHtml(item.task_id)}">${escapeHtml(item.task_id)}</button>`)
       : text(null, "muted");
@@ -936,11 +1383,188 @@ function renderErrors(errorsDoc, errorsError, capacityDoc, capacityError) {
       td(renderEntryDetails(item)),
     ];
   });
-  return renderLogCompletenessNote(errorsDoc)
+  return renderSourceMeta(errorsDoc, [], Date.now(), "Failures")
+    + renderLogCompletenessNote(errorsDoc)
+    + kpiStrip
     + cards
     + `<h3>${escapeHtml(heading)}</h3>`
     + truncatedNote
+    + filterBar
+    + filterErrorBanner
     + table(["Time (UTC)", "Server", "Stage", "Event", "Task", "Details"], rows, true);
+}
+
+const GIB = 1024 ** 3;
+
+function formatGiB(bytes) {
+  if (typeof bytes !== "number" || !Number.isFinite(bytes) || bytes < 0) return null;
+  return `${(bytes / GIB).toFixed(1)} GiB`;
+}
+
+function renderCapacityMeter(label, block) {
+  if (!block || typeof block.used_pct !== "number" || !Number.isFinite(block.used_pct)) {
+    return `<div class="meter-row"><div class="meter-top"><span>${escapeHtml(label)}</span><span class="muted">unknown</span></div></div>`;
+  }
+  const pct = Math.min(100, Math.max(0, block.used_pct));
+  const used = formatGiB(block.used_bytes) || "?";
+  const total = formatGiB(block.total_bytes) || "?";
+  const tone = pct >= 90 ? "bad" : pct >= 80 ? "warn" : "";
+  return `<div class="meter-row">`
+    + `<div class="meter-top"><span>${escapeHtml(label)}</span><span class="${tone}">${escapeHtml(used)} / ${escapeHtml(total)} (${escapeHtml(pct.toFixed(1))}% used)</span></div>`
+    + `<span class="meter-bar"><span class="${tone}" style="width:${pct}%"></span></span>`
+    + `</div>`;
+}
+
+function renderServerCard(srv, attribution = null, nowMs = Date.now()) {
+  const scrapeTone = srv.scrape_state === "up" ? "ok" : srv.scrape_state === "down" ? "bad" : "warn";
+  const ageText = srv.observed_at ? ageFromTimestamp(srv.observed_at, nowMs) : null;
+  const obsLine = srv.observed_at
+    ? `Observed ${utc(srv.observed_at)}${ageText ? ` (${ageText})` : ""}`
+    : "Observation age unknown";
+  const hasLoad1 = typeof srv.load_1m === "number" && Number.isFinite(srv.load_1m);
+  const hasLoad5 = typeof srv.load_5m === "number" && Number.isFinite(srv.load_5m);
+  const cpus = typeof srv.cpus === "number" && Number.isFinite(srv.cpus) && srv.cpus > 0 ? srv.cpus : null;
+  const load1Text = hasLoad1 ? srv.load_1m.toFixed(2) : "unknown";
+  const load5Text = hasLoad5 ? srv.load_5m.toFixed(2) : "unknown";
+  const cpuText = cpus !== null ? String(cpus) : "unknown";
+  const loadText = `1m: ${load1Text} · 5m: ${load5Text} · CPUs: ${cpuText}`;
+  const loadTone = hasLoad1 && cpus
+    ? (srv.load_1m >= cpus ? "bad" : srv.load_1m >= cpus * 0.8 ? "warn" : "")
+    : (!hasLoad1 && !hasLoad5 && cpus === null ? "muted" : "");
+  const loadPct = hasLoad1 && cpus ? Math.min(100, Math.max(2, (srv.load_1m / cpus) * 100)) : null;
+  const loadBar = loadPct !== null
+    ? `<span class="meter-bar"><span class="${loadTone}" style="width:${loadPct.toFixed(1)}%"></span></span>`
+    : "";
+  const hostId = typeof srv.host_id === "string" && srv.host_id ? srv.host_id : null;
+  let workloadHtml;
+  if (!hostId) {
+    workloadHtml = '<div class="server-workload"><span class="muted">Telemetry host: unknown (not bound to a host ID)</span></div>';
+  } else {
+    const tLabel = attribution?.truncated ? "loaded tasks" : "tasks";
+    const tVal = typeof attribution?.tasks === "number" ? attribution.tasks.toLocaleString() : "unknown";
+    const sVal = typeof attribution?.settlements === "number" ? attribution.settlements.toLocaleString() : "unknown";
+    const eVal = typeof attribution?.events === "number" ? attribution.events.toLocaleString() : "unknown";
+    const active = state.hostId === hostId;
+    const btn = `<button type="button" class="retry" data-filter-host="${escapeHtml(active ? "" : hostId)}">${active ? "Show all servers" : "Filter to server"}</button>`;
+    workloadHtml = `<div class="server-workload">`
+      + `<span>Telemetry host: <strong class="mono">${escapeHtml(hostId)}</strong> · ${escapeHtml(tLabel)}: <b>${escapeHtml(tVal)}</b> · settlements: <b>${escapeHtml(sVal)}</b> · events: <b>${escapeHtml(eVal)}</b></span>`
+      + btn
+      + `</div>`;
+  }
+  return `<div class="server-card">`
+    + `<div class="server-head"><h3>${escapeHtml(srv.label || srv.server_key || "Server")}</h3>`
+    + `<span class="badge ${scrapeTone}">${escapeHtml(srv.scrape_state || "unknown")}</span></div>`
+    + `<p class="source-meta">Source: prometheus:${escapeHtml(srv.source_job || "unknown")} · ${escapeHtml(obsLine)}</p>`
+    + `<div class="meter-row"><div class="meter-top"><span>Load &amp; CPUs</span><span class="${loadTone}">${escapeHtml(loadText)}</span></div>${loadBar}</div>`
+    + renderCapacityMeter("Memory", srv.memory)
+    + renderCapacityMeter("Root disk (/)", srv.disk_root)
+    + workloadHtml
+    + `</div>`;
+}
+
+function renderServers(serversDoc, serversError, tasksDoc, capacityDoc, errorsDoc) {
+  const hostSet = new Set();
+  for (const id of Array.isArray(tasksDoc?.result?.host_ids) ? tasksDoc.result.host_ids : []) {
+    if (typeof id === "string" && id) hostSet.add(id);
+  }
+  const settlementsByHost = capacityDoc?.result?.settlements_by_host;
+  if (settlementsByHost && typeof settlementsByHost === "object") {
+    for (const id of Object.keys(settlementsByHost)) hostSet.add(id);
+  }
+  const eventsByHost = errorsDoc?.result?.events_by_host;
+  if (eventsByHost && typeof eventsByHost === "object") {
+    for (const id of Object.keys(eventsByHost)) hostSet.add(id);
+  }
+  const loadedTasks = Array.isArray(tasksDoc?.result?.tasks) ? tasksDoc.result.tasks : null;
+  const loadedTaskCounts = loadedTasks ? new Map() : null;
+  if (loadedTasks) {
+    for (const item of loadedTasks) {
+      const hid = item?.host_id || "unknown";
+      hostSet.add(hid);
+      loadedTaskCounts.set(hid, (loadedTaskCounts.get(hid) || 0) + 1);
+    }
+  }
+
+  const serverList = Array.isArray(serversDoc?.result?.servers) ? serversDoc.result.servers : [];
+  const serverLabelByHost = new Map();
+  for (const srv of serverList) {
+    if (typeof srv?.host_id === "string" && srv.host_id) {
+      serverLabelByHost.set(srv.host_id, srv.label || srv.server_key || "Server");
+      hostSet.add(srv.host_id);
+    }
+  }
+
+  let cardsHtml;
+  if (serversError) {
+    cardsHtml = `<div class="callout bad">${escapeHtml(describeApiError(serversError, "Server health"))}</div>`;
+  } else if (!serversDoc || !serversDoc.result) {
+    cardsHtml = '<p class="muted">Loading server metrics…</p>';
+  } else {
+    const promSrc = formatSourceList([serversDoc]);
+    const latestObs = serverList.map(s => s?.observed_at).filter(Boolean).sort().pop() || null;
+    const obsAge = latestObs ? ageFromTimestamp(latestObs) : null;
+    const promMeta = `<p class="source-meta">${escapeHtml(
+      `Server health — Source: ${promSrc} · ${latestObs ? `Latest scrape: ${utc(latestObs)}${obsAge ? ` (${obsAge})` : ""}` : "Scrape age: unknown"}`,
+    )}</p>`;
+    const notice = serversDoc.availability !== "ok"
+      ? `<div class="callout warn">Server metrics unavailable (${escapeHtml(String(serversDoc.reason || "unknown").replaceAll("_", " "))}); missing figures are shown as unknown.</div>`
+      : "";
+    const tasksScopeHost = typeof tasksDoc?.host_id === "string" && tasksDoc.host_id ? tasksDoc.host_id : null;
+    const taskCountForHost = hid => {
+      if (!loadedTaskCounts) return null;
+      if (tasksScopeHost && tasksScopeHost !== hid) return null;
+      return loadedTaskCounts.get(hid) || 0;
+    };
+    cardsHtml = promMeta + notice + (serverList.length
+      ? `<div class="server-grid">${serverList.map(srv => {
+        const hid = typeof srv?.host_id === "string" && srv.host_id ? srv.host_id : null;
+        const attr = hid ? {
+          tasks: taskCountForHost(hid),
+          settlements: settlementsByHost && Object.hasOwn(settlementsByHost, hid) ? settlementsByHost[hid] : null,
+          events: eventsByHost && Object.hasOwn(eventsByHost, hid) ? eventsByHost[hid] : null,
+          truncated: Boolean(tasksDoc?.result?.tasks_truncated),
+        } : null;
+        return renderServerCard(srv, attr);
+      }).join("")}</div>`
+      : '<p class="muted">No server metrics available.</p>');
+  }
+
+  const hosts = [...hostSet].sort((a, b) => (a === "unknown") - (b === "unknown") || a.localeCompare(b));
+  const attrMetaParts = [
+    datasetAgeSummary("Tasks", tasksDoc, state.tasksError),
+    datasetAgeSummary("Settlements", capacityDoc, state.capacityError),
+    datasetAgeSummary("Events", errorsDoc, state.errorsError),
+  ];
+  const attrMeta = `<p class="source-meta">${escapeHtml(attrMetaParts.join(" · "))}</p>`;
+  let attrHtml;
+  if (!hosts.length) {
+    attrHtml = `<h3>Tasks &amp; settlements by server</h3>${attrMeta}<p class="muted">Unknown (no server-attributed task events in this window).</p>`;
+  } else {
+    const taskColLabel = tasksDoc?.result?.tasks_truncated ? "Tasks (loaded page)" : "Tasks in window";
+    const tasksScopeHost = typeof tasksDoc?.host_id === "string" && tasksDoc.host_id ? tasksDoc.host_id : null;
+    const rows = hosts.map(hid => {
+      const matchedLabel = serverLabelByHost.get(hid) || null;
+      const display = hid === "unknown"
+        ? "unknown (unattributed)"
+        : matchedLabel ? `${hid} (${matchedLabel})` : `${hid} (unmapped server)`;
+      const tCount = !loadedTaskCounts || (tasksScopeHost && tasksScopeHost !== hid) ? null : (loadedTaskCounts.get(hid) || 0);
+      const sCount = settlementsByHost && Object.hasOwn(settlementsByHost, hid) ? settlementsByHost[hid] : null;
+      const eCount = eventsByHost && Object.hasOwn(eventsByHost, hid) ? eventsByHost[hid] : null;
+      const active = state.hostId === hid;
+      const btn = `<button type="button" class="retry" data-filter-host="${escapeHtml(active ? "" : hid)}">${active ? "Show all servers" : "Filter to server"}</button>`;
+      return [
+        text(display, hid === "unknown" ? "muted" : ""),
+        typeof tCount === "number" ? text(tCount, "num") : text("unknown", "muted"),
+        typeof sCount === "number" ? text(sCount, "num") : text("unknown", "muted"),
+        typeof eCount === "number" ? text(eCount, "num") : text("unknown", "muted"),
+        td(btn),
+      ];
+    });
+    attrHtml = `<h3>Tasks &amp; settlements by server</h3>`
+      + attrMeta
+      + table(["Server", taskColLabel, "Settlements", "Events", "Action"], rows, true);
+  }
+  return cardsHtml + attrHtml;
 }
 
 function renderDeployCheck(doc, err) {
@@ -962,17 +1586,19 @@ function renderDeployCheck(doc, err) {
   const newCodes = Array.isArray(r.new_failure_codes) && r.new_failure_codes.length
     ? `<p class="warn">New failure codes after deploy: <span class="mono">${escapeHtml(r.new_failure_codes.join(", "))}</span></p>`
     : '<p class="muted">No new failure codes observed after deploy.</p>';
-  return renderLogCompletenessNote(doc)
+  const countCell = value => (typeof value === "number" && Number.isFinite(value) ? text(value, "num") : text("unknown", "muted"));
+  return renderSourceMeta(doc)
+    + renderLogCompletenessNote(doc)
     + `<div class="meta-strip">`
     + `<span class="badge ${verdictTone}">Verdict: ${escapeHtml(r.verdict)}</span>`
     + `<span>Live revision: <span class="mono">${escapeHtml(r.live_revision ? shortSha(r.live_revision) : "unknown")}</span> (${escapeHtml(r.live_revision_state)})${escapeHtml(expectedNote)}</span>`
-    + `<span>Min samples/window: <b>${escapeHtml(r.min_samples)}</b></span>`
+    + `<span>Min samples/window: <b>${escapeHtml(r.min_samples ?? "unknown")}</b></span>`
     + `</div>`
     + table(
       ["Window", "Range (UTC)", "Judged", "Failed", "Failure rate"],
       [
-        [text("Baseline (before)"), text(`${utc(r.baseline?.since)} → ${utc(r.baseline?.until)}`), text(r.baseline?.judged, "num"), text(r.baseline?.failed, "num"), text(fmtRate(r.baseline), "num")],
-        [text("After deploy"), text(`${utc(r.after?.since)} → ${utc(r.after?.until)}`), text(r.after?.judged, "num"), text(r.after?.failed, "num"), text(fmtRate(r.after), "num")],
+        [text("Baseline (before)"), text(`${utc(r.baseline?.since)} → ${utc(r.baseline?.until)}`), countCell(r.baseline?.judged), countCell(r.baseline?.failed), text(fmtRate(r.baseline), "num")],
+        [text("After deploy"), text(`${utc(r.after?.since)} → ${utc(r.after?.until)}`), countCell(r.after?.judged), countCell(r.after?.failed), text(fmtRate(r.after), "num")],
       ],
       true,
     )
@@ -999,6 +1625,27 @@ function formatProcessCounts(block) {
   return `n=${block.denominator} · known ${block.known} · unknown ${share}${held}`;
 }
 
+function processMetricProvenance(source, doc, nowMs = Date.now()) {
+  if (source === "model_stats") {
+    const readAt = doc?.freshness?.model_stats_read_at || null;
+    if (readAt) {
+      const age = ageFromTimestamp(readAt, nowMs);
+      return `model_stats · read time ${utc(readAt)}${age ? ` (${age})` : ""}`;
+    }
+    return "model_stats · read time unknown";
+  }
+  const telSrc = formatSourceList([doc]);
+  const latestTs = datasetLatestTs(doc);
+  if (latestTs) {
+    const age = ageFromTimestamp(latestTs, nowMs);
+    return `${telSrc} · latest event ${utc(latestTs)}${age ? ` (${age})` : ""}`;
+  }
+  if (doc?.denominators?.events_considered === 0) {
+    return `${telSrc} · no events in window`;
+  }
+  return `${telSrc} · event age unknown`;
+}
+
 function renderProcessReport(doc, err, observability = null) {
   if (err) {
     return `<div class="callout bad">${escapeHtml(describeApiError(err, "Process report"))}</div>`;
@@ -1006,12 +1653,16 @@ function renderProcessReport(doc, err, observability = null) {
   if (!doc || !doc.result) {
     return '<p class="muted">The weekly process report (#1880): flow metrics for the 7 days ending now against the 7 days before, each with its denominator and unknown share, and the top bottleneck. Building it reads the ledgers and takes a few seconds.</p>';
   }
+  const nowMs = Date.now();
   const r = doc.result;
   const metrics = Array.isArray(r.metrics) ? r.metrics : [];
+  const metricsById = Object.fromEntries(metrics.map(metric => [metric.id, metric]));
   const units = Object.fromEntries(metrics.map(metric => [metric.id, metric.unit]));
   const b = r.bottleneck || {};
+  const bMetric = b.metric ? metricsById[b.metric] : null;
+  const bProv = bMetric ? ` · Source: ${processMetricProvenance(bMetric.source, doc, nowMs)}` : "";
   const bottleneck = b.metric
-    ? `<div class="callout warn">Top bottleneck: <b>${escapeHtml(b.title)}</b> ${escapeHtml(formatProcessValue(b.last_week, units[b.metric]))} → ${escapeHtml(formatProcessValue(b.this_week, units[b.metric]))} (adverse change ${escapeHtml(Number(b.adverse_score).toFixed(2))}${b.basis === "matched_retained_window" ? ", on matched retained windows" : ""})</div>`
+    ? `<div class="callout warn">Top bottleneck: <b>${escapeHtml(b.title)}</b> ${escapeHtml(formatProcessValue(b.last_week, units[b.metric]))} → ${escapeHtml(formatProcessValue(b.this_week, units[b.metric]))} (adverse change ${escapeHtml(Number(b.adverse_score).toFixed(2))}${b.basis === "matched_retained_window" ? ", on matched retained windows" : ""})${escapeHtml(bProv)}</div>`
     : `<div class="callout">Top bottleneck: none (${escapeHtml(b.reason || "unknown")})</div>`;
   const tone = {worse: "bad", better: "ok", same: "info", unknown: "warn"};
   const rows = metrics.map(metric => {
@@ -1028,6 +1679,7 @@ function renderProcessReport(doc, err, observability = null) {
       `<td><span class="badge ${tone[change.state] || "warn"}">${escapeHtml(moved || "unknown")}</span></td>`,
       text(formatProcessCounts(metric.this_week)),
       text(formatProcessCounts(metric.last_week)),
+      text(processMetricProvenance(metric.source, doc, nowMs), "muted"),
     ];
   });
   const built = buildGrafanaLinks(observability);
@@ -1037,14 +1689,20 @@ function renderProcessReport(doc, err, observability = null) {
   const series = doc.host_id ? "" : seriesUrl
     ? `<div class="links-row"><a href="${escapeHtml(seriesUrl)}" target="_blank" rel="noopener noreferrer">Grafana: Process metrics over time ↗</a></div>`
     : '<p class="muted">Weekly series of these metrics (the <code>lu_process_*</code> gauges) open in Grafana for trusted local callers when <code>LU_GRAFANA_URL</code> is configured.</p>';
-  return renderLogCompletenessNote(doc)
+  const hasModelStats = Boolean(doc.freshness?.model_stats_read_at) || metrics.some(m => m.source === "model_stats");
+  const modelStatsMeta = hasModelStats
+    ? `<p class="source-meta">${escapeHtml(`Model stats — Source: ${processMetricProvenance("model_stats", doc, nowMs)}`)}</p>`
+    : "";
+  return renderSourceMeta(doc, [], nowMs, "Telemetry")
+    + modelStatsMeta
+    + renderLogCompletenessNote(doc)
     + bottleneck
     + series
     + `<div class="meta-strip"><span>This week ${escapeHtml(utc(r.weeks?.this_week?.since))} → ${escapeHtml(utc(r.weeks?.this_week?.until))}</span>`
     + `<span>Event log holds data from ${escapeHtml(utc(r.event_log_retained_since))}</span>`
     + `<span>Scope: ${escapeHtml(doc.caller_scope)}</span></div>`
     + renderKvCard("Events by server", r.events_by_host, "No events in either week.")
-    + table(["Metric", "This week", "Last week", "Change", "This week items", "Last week items"], rows, true)
+    + table(["Metric", "This week", "Last week", "Change", "This week items", "Last week items", "Source & age"], rows, true)
     + `<p class="muted">Unknown is never zero or success. Gaps (no denominator or no recorded source): ${escapeHtml(Object.keys(r.gaps || {}).join(", ") || "none")}. Hover a metric for its definition.</p>`;
 }
 
@@ -1058,9 +1716,17 @@ function renderChips() {
   if (typeof totalTasks === "number") {
     chips.push(chip("#tasks", totalTasks, `task${totalTasks === 1 ? "" : "s"}`));
   }
+  const errCov = errorsWindowCoverage(state.errorsDoc);
   const totalFailures = totalFailureCount(state.errorsDoc?.result);
-  if (typeof totalFailures === "number") {
-    chips.push(chip("#errors", totalFailures, `failure${totalFailures === 1 ? "" : "s"}`, totalFailures ? "bad" : ""));
+  if (errCov.missing) {
+    chips.push(chip("#errors", "unknown", "failures", "warn"));
+  } else if (typeof totalFailures === "number") {
+    chips.push(chip(
+      "#errors",
+      formatWindowCount(totalFailures, errCov),
+      `failure${totalFailures === 1 ? "" : "s"}`,
+      totalFailures ? "bad" : (errCov.partial ? "warn" : ""),
+    ));
   }
   const capRes = state.capacityDoc?.result;
   if (capRes) {
@@ -1081,6 +1747,7 @@ function renderChips() {
 
 let requestChain = Promise.resolve();
 let windowController = null;
+let errorsFilterController = null;
 let traceController = null;
 let testsController = null;
 let deployController = null;
@@ -1195,6 +1862,9 @@ function paintAll() {
   const errorsEl = document.getElementById("errors-content");
   if (errorsEl) errorsEl.innerHTML = renderErrors(state.errorsDoc, state.errorsError, state.capacityDoc, state.capacityError);
 
+  const serversEl = document.getElementById("servers-content");
+  if (serversEl) serversEl.innerHTML = renderServers(state.serversDoc, state.serversError, state.tasksDoc, state.capacityDoc, state.errorsDoc);
+
   const deployEl = document.getElementById("deploy-content");
   if (deployEl) deployEl.innerHTML = renderDeployCheck(state.deployDoc, state.deployError);
 
@@ -1206,13 +1876,34 @@ function paintAll() {
   const chipsEl = document.getElementById("chips");
   if (chipsEl) chipsEl.innerHTML = renderChips();
 
-  const lastEventTs = state.traceDoc?.freshness?.events_last_ts
-    || state.tasksDoc?.freshness?.events_last_ts
-    || state.errorsDoc?.freshness?.events_last_ts;
-  const freshLabel = lastEventTs ? `Latest event ${utc(lastEventTs)}` : "No events in scope";
-  for (const id of ["telemetry-age", "tasks-age", "errors-age"]) {
-    const el = document.getElementById(id);
-    if (el) el.textContent = freshLabel;
+  const errorsAgeEl = document.getElementById("errors-age");
+  if (errorsAgeEl) {
+    errorsAgeEl.textContent = state.errorsError ? "Unavailable" : sectionAgeLabel(state.errorsDoc, "Loading…");
+  }
+  const serversAgeEl = document.getElementById("servers-age");
+  if (serversAgeEl) {
+    const srvList = Array.isArray(state.serversDoc?.result?.servers) ? state.serversDoc.result.servers : [];
+    const latestSrvTs = srvList.map(s => s?.observed_at).filter(Boolean).sort().pop() || null;
+    const srvAgeText = latestSrvTs ? ageFromTimestamp(latestSrvTs) : null;
+    serversAgeEl.textContent = state.serversError
+      ? "Unavailable"
+      : !state.serversDoc
+        ? "Loading…"
+        : state.serversDoc.availability !== "ok"
+          ? "Metrics unknown"
+          : latestSrvTs
+            ? `Scraped ${utc(latestSrvTs)}${srvAgeText ? ` (${srvAgeText})` : ""}`
+            : "Scrape age unknown";
+  }
+  const traceAgeEl = document.getElementById("telemetry-age");
+  if (traceAgeEl) {
+    traceAgeEl.textContent = !state.taskId
+      ? "Select a task"
+      : state.traceError ? "Unavailable" : sectionAgeLabel(state.traceDoc, "Loading…");
+  }
+  const tasksAgeEl = document.getElementById("tasks-age");
+  if (tasksAgeEl) {
+    tasksAgeEl.textContent = state.tasksError ? "Unavailable" : sectionAgeLabel(state.tasksDoc, "Loading…");
   }
   const refreshEl = document.getElementById("last-refresh");
   if (refreshEl && state.lastRefreshAt) {
@@ -1243,29 +1934,63 @@ async function loadMoreTasks() {
   }
 }
 
+async function loadFilteredErrors(nextStage = state.requestedFailureStage, nextCode = state.requestedFailureCode) {
+  if (errorsFilterController) errorsFilterController.abort();
+  errorsFilterController = new AbortController();
+  const {signal} = errorsFilterController;
+  const reqStage = nextStage || "";
+  const reqCode = nextCode || "";
+  state.requestedFailureStage = reqStage;
+  state.requestedFailureCode = reqCode;
+  const params = {hours: state.hours};
+  if (reqStage) params.stage = reqStage;
+  if (reqCode) params.failure_code = reqCode;
+  state.errorsFilterLoading = true;
+  state.errorsFilterError = null;
+  paintAll();
+  try {
+    const doc = await fetchTelemetry(serverFilteredUrl(API_ERRORS, params), signal);
+    if (signal.aborted) return;
+    state.errorsDoc = doc;
+    state.failureStage = reqStage;
+    state.failureCode = reqCode;
+    state.errorsError = null;
+    state.errorsFilterError = null;
+  } catch (err) {
+    if (err?.name === "AbortError" || signal.aborted) return;
+    if (state.errorsDoc) {
+      state.errorsFilterError = err;
+    } else {
+      state.errorsError = err;
+    }
+  } finally {
+    if (!signal.aborted) {
+      state.errorsFilterLoading = false;
+      state.lastRefreshAt = Date.now();
+      paintAll();
+    }
+  }
+}
+
 async function loadWindow() {
   if (windowController) windowController.abort();
+  if (errorsFilterController) errorsFilterController.abort();
   windowController = new AbortController();
   const {signal} = windowController;
   const hours = state.hours;
   state.tasksLoadingMore = false;
   state.tasksPageError = null;
+  state.errorsFilterError = null;
+  state.errorsFilterLoading = false;
+  state.failureStage = "";
+  state.failureCode = "";
+  state.requestedFailureStage = "";
+  state.requestedFailureCode = "";
   state.tasksDoc = null;
   state.errorsDoc = null;
   state.capacityDoc = null;
+  state.serversDoc = null;
   setStatusText(`Loading telemetry for the last ${hours} hours.`);
-
-  try {
-    state.tasksDoc = await fetchTelemetry(serverFilteredUrl(API_TASKS, {hours}), signal);
-    if (signal.aborted) return;
-    state.tasksError = null;
-  } catch (err) {
-    if (err?.name === "AbortError" || signal.aborted) return;
-    state.tasksDoc = null;
-    state.tasksError = err;
-  }
-  state.lastRefreshAt = Date.now();
-  paintAll();
 
   try {
     state.errorsDoc = await fetchTelemetry(serverFilteredUrl(API_ERRORS, {hours}), signal);
@@ -1276,6 +2001,9 @@ async function loadWindow() {
     state.errorsDoc = null;
     state.errorsError = err;
   }
+  state.lastRefreshAt = Date.now();
+  paintAll();
+
   try {
     state.capacityDoc = await fetchTelemetry(serverFilteredUrl(API_CAPACITY, {hours}), signal);
     if (signal.aborted) return;
@@ -1284,6 +2012,27 @@ async function loadWindow() {
     if (err?.name === "AbortError" || signal.aborted) return;
     state.capacityDoc = null;
     state.capacityError = err;
+  }
+  try {
+    state.serversDoc = await fetchTelemetry(API_SERVERS, signal);
+    if (signal.aborted) return;
+    state.serversError = null;
+  } catch (err) {
+    if (err?.name === "AbortError" || signal.aborted) return;
+    state.serversDoc = null;
+    state.serversError = err;
+  }
+  state.lastRefreshAt = Date.now();
+  paintAll();
+
+  try {
+    state.tasksDoc = await fetchTelemetry(serverFilteredUrl(API_TASKS, {hours}), signal);
+    if (signal.aborted) return;
+    state.tasksError = null;
+  } catch (err) {
+    if (err?.name === "AbortError" || signal.aborted) return;
+    state.tasksDoc = null;
+    state.tasksError = err;
   }
   state.lastRefreshAt = Date.now();
   paintAll();
@@ -1570,6 +2319,45 @@ function bindTelemetryPage() {
       if (typeof target?.closest !== "function") return;
       if (target.closest("button[data-load-tasks]")) {
         loadMoreTasks();
+        return;
+      }
+      const stageBtn = target.closest("button[data-filter-failure-stage]");
+      if (stageBtn) {
+        const picked = stageBtn.dataset.filterFailureStage || "";
+        const nextStage = state.failureStage === picked ? "" : picked;
+        loadFilteredErrors(nextStage, "");
+        return;
+      }
+      const codeBtn = target.closest("button[data-filter-failure-code]");
+      if (codeBtn) {
+        const picked = codeBtn.dataset.filterFailureCode || "";
+        const nextCode = state.failureCode === picked ? "" : picked;
+        loadFilteredErrors("", nextCode);
+        return;
+      }
+      if (target.closest("button[data-clear-failure-filter]")) {
+        state.requestedFailureStage = "";
+        state.requestedFailureCode = "";
+        state.errorsFilterError = null;
+        const activeFilter = state.errorsDoc?.result?.filter;
+        if (state.errorsDoc && !activeFilter?.stage && !activeFilter?.failure_code) {
+          if (errorsFilterController) errorsFilterController.abort();
+          state.failureStage = "";
+          state.failureCode = "";
+          state.errorsFilterLoading = false;
+          paintAll();
+        } else {
+          loadFilteredErrors("", "");
+        }
+        return;
+      }
+      if (target.closest("button[data-retry-failure-filter]")) {
+        loadFilteredErrors(state.requestedFailureStage, state.requestedFailureCode);
+        return;
+      }
+      const hostBtn = target.closest("button[data-filter-host]");
+      if (hostBtn) {
+        navigateTo(state.hours, state.taskId, hostBtn.dataset.filterHost || "");
         return;
       }
       const taskBtn = target.closest("button[data-select-task]");
