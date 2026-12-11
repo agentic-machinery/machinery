@@ -730,10 +730,13 @@ assert.match(xssHtml, /&lt;img src=x onerror=alert\(1\)&gt;/);
     assert ran.returncode == 0, ran.stdout + ran.stderr
 
 
-def test_telemetry_page_failure_first_source_age_unknown_and_gemini_labels() -> None:
-    """Defect class: telemetry.html buries failures below a blank picker, wraps 6 pipeline stages onto a
-    5-column grid or stacks them on narrow viewports, hides per-dataset source/age metadata, conflates missing
-    event timestamps with empty windows, coerces missing counts to 0, or prints raw 'agy' / 'Slice 4' labels."""
+def test_telemetry_page_failure_first_source_age_unknown_and_gemini_labels(tmp_path: Path) -> None:
+    """Defect class: telemetry.html buries failures below a blank picker, wraps 6 pipeline stages onto
+    multiple rows or drops horizontal scrolling at mobile widths, hides per-dataset source/age metadata,
+    conflates missing event timestamps with empty windows, coerces missing counts to 0, or prints raw
+    'agy' / 'Slice 4' labels."""
+    import shutil
+
     dashboards = machinery_path("api/dashboards")
     html = (dashboards / "telemetry.html").read_text(encoding="utf-8")
 
@@ -744,128 +747,68 @@ def test_telemetry_page_failure_first_source_age_unknown_and_gemini_labels() -> 
     assert errors_pos < picker_pos < tasks_pos
     assert "Slice 4" not in html
 
-    # F7/F10: Evaluate the effective CSS cascade for .pipeline at desktop (1280px), tablet (800px),
-    # and mobile (390px < 600px) widths, supporting Level 3 (max-width/min-width) and Level 4
-    # (width <= / >= / range) media queries and explicit or repeat() grid track counts.
+    # F7/F10: Measure actual browser-computed .pipeline layout at desktop (1280px) and mobile (390px)
+    # viewports using headless Chrome — zero CSS selector or syntax pinning.
+    chrome = (
+        shutil.which("google-chrome")
+        or shutil.which("chromium")
+        or shutil.which("chromium-browser")
+        or ("/opt/google/chrome/chrome" if Path("/opt/google/chrome/chrome").is_file() else None)
+    )
+    assert chrome is not None, "headless browser binary required for computed pipeline layout check"
     style_match = re.search(r"<style\b[^>]*>([\s\S]*?)</style>", html, re.IGNORECASE)
     assert style_match is not None
-    css = re.sub(r"/\*[\s\S]*?\*/", "", style_match.group(1))
-
-    def _declarations(block: str) -> dict[str, str]:
-        out: dict[str, str] = {}
-        for part in block.split(";"):
-            if ":" not in part:
-                continue
-            prop, val = part.split(":", 1)
-            out[prop.strip().lower()] = re.sub(r"\s+", " ", val.strip().lower())
-        return out
-
-    def _split_top_level_rules(src: str) -> list[tuple[str, str]]:
-        rules: list[tuple[str, str]] = []
-        idx, n = 0, len(src)
-        while idx < n:
-            brace = src.find("{", idx)
-            if brace == -1:
-                break
-            prelude = re.sub(r"\s+", " ", src[idx:brace]).strip()
-            depth, pos = 1, brace + 1
-            while pos < n and depth > 0:
-                if src[pos] == "{":
-                    depth += 1
-                elif src[pos] == "}":
-                    depth -= 1
-                pos += 1
-            rules.append((prelude, src[brace + 1 : pos - 1]))
-            idx = pos
-        return rules
-
-    def _cmp(lhs: float, op: str, rhs: float) -> bool:
-        return {"<": lhs < rhs, "<=": lhs <= rhs, ">": lhs > rhs, ">=": lhs >= rhs, "=": lhs == rhs}[op]
-
-    def _eval_media_feature(expr: str, width_px: int) -> bool | None:
-        e = re.sub(r"\s+", " ", expr.strip().lower())
-        if m := re.fullmatch(r"max-width\s*:\s*(\d+(?:\.\d+)?)px", e):
-            return width_px <= float(m.group(1))
-        if m := re.fullmatch(r"min-width\s*:\s*(\d+(?:\.\d+)?)px", e):
-            return width_px >= float(m.group(1))
-        if m := re.fullmatch(r"width\s*(<=|>=|<|>|=)\s*(\d+(?:\.\d+)?)px", e):
-            return _cmp(width_px, m.group(1), float(m.group(2)))
-        if m := re.fullmatch(r"(\d+(?:\.\d+)?)px\s*(<=|>=|<|>|=)\s*width", e):
-            return _cmp(float(m.group(1)), m.group(2), width_px)
-        if m := re.fullmatch(
-            r"(\d+(?:\.\d+)?)px\s*(<=|<|>=|>)\s*width\s*(<=|<|>=|>)\s*(\d+(?:\.\d+)?)px", e
-        ):
-            return _cmp(float(m.group(1)), m.group(2), width_px) and _cmp(width_px, m.group(3), float(m.group(4)))
-        return None
-
-    def _media_matches(prelude: str, width_px: int) -> bool:
-        body = re.sub(r"^@media\b", "", prelude, flags=re.IGNORECASE).strip()
-        for branch in body.split(","):
-            b = branch.strip().lower()
-            negated = b.startswith("not ")
-            if negated:
-                b = b[4:].strip()
-            if b.startswith("print") and not b.startswith("print "):
-                matched = False
-            else:
-                features = re.findall(r"\(([^()]+)\)", b)
-                results = [_eval_media_feature(f, width_px) for f in features]
-                matched = all(r is not False for r in results) and (not features or any(r is True for r in results))
-            if (not matched) if negated else matched:
-                return True
-        return False
-
-    def _grid_column_count(value: str) -> int:
-        # Tokenize top-level whitespace-separated track expressions (respecting nested parens).
-        tokens: list[str] = []
-        buf: list[str] = []
-        depth = 0
-        for ch in value.strip():
-            if ch == "(":
-                depth += 1
-                buf.append(ch)
-            elif ch == ")":
-                depth = max(0, depth - 1)
-                buf.append(ch)
-            elif ch.isspace() and depth == 0:
-                if buf:
-                    tokens.append("".join(buf))
-                    buf = []
-            else:
-                buf.append(ch)
-        if buf:
-            tokens.append("".join(buf))
-        total = 0
-        for tok in tokens:
-            if m := re.fullmatch(r"repeat\(\s*(\d+)\s*,[\s\S]+\)", tok):
-                total += int(m.group(1))
-            else:
-                total += 1
-        return total
-
-    def _effective_pipeline(width_px: int) -> dict[str, str]:
-        merged: dict[str, str] = {}
-
-        def _apply(rules: list[tuple[str, str]]) -> None:
-            for prelude, body in rules:
-                if prelude.lower().startswith("@media"):
-                    if _media_matches(prelude, width_px):
-                        _apply(_split_top_level_rules(body))
-                elif not prelude.startswith("@"):
-                    selectors = [s.strip() for s in prelude.split(",")]
-                    if ".pipeline" in selectors:
-                        merged.update(_declarations(body))
-
-        _apply(_split_top_level_rules(css))
-        return merged
-
-    for width_px in (1280, 800, 390):
-        decls = _effective_pipeline(width_px)
-        assert decls.get("display") == "grid", f"width={width_px}: {decls}"
-        assert _grid_column_count(decls.get("grid-template-columns", "")) == 6, f"width={width_px}: {decls}"
-        if width_px <= 960:
-            overflow_x = decls.get("overflow-x") or (decls.get("overflow", "").split()[0] if decls.get("overflow") else "")
-            assert overflow_x in {"auto", "scroll"}, f"width={width_px}: {decls}"
+    base_css = (dashboards / "machinery.css").read_text(encoding="utf-8")
+    stage_divs = "".join(
+        f'<div class="stage ok"><div class="stage-name">{name}</div><span class="badge ok">ok</span></div>'
+        for name in ("Admission", "Run", "Review", "CI", "Merge queue", "Landing")
+    )
+    probe_html = (
+        "<!doctype html><html lang='en'><head><meta charset='utf-8'>"
+        "<meta name='viewport' content='width=device-width, initial-scale=1'>"
+        f"<style>{base_css}\n{style_match.group(1)}</style></head><body>"
+        f"<main><section class='wide stacked'><div class='pipeline'>{stage_divs}</div></section></main>"
+        "<pre id='probe-out'></pre>"
+        "<script>"
+        "const p = document.querySelector('.pipeline');"
+        "const stages = Array.from(p.querySelectorAll('.stage'));"
+        "const cs = getComputedStyle(p);"
+        "document.getElementById('probe-out').textContent = JSON.stringify({"
+        "  count: stages.length,"
+        "  tops: stages.map(el => Math.round(el.getBoundingClientRect().top)),"
+        "  overflowX: cs.overflowX,"
+        "  scrollWidth: p.scrollWidth,"
+        "  clientWidth: p.clientWidth"
+        "});"
+        "</script></body></html>"
+    )
+    probe_file = tmp_path / "pipeline_layout_probe.html"
+    probe_file.write_text(probe_html, encoding="utf-8")
+    for width_px in (1280, 390):
+        dom_run = subprocess.run(
+            [
+                chrome,
+                "--headless=new",
+                "--disable-gpu",
+                "--no-sandbox",
+                f"--window-size={width_px},900",
+                "--dump-dom",
+                probe_file.as_uri(),
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=30,
+        )
+        assert dom_run.returncode == 0, dom_run.stderr
+        out_match = re.search(r"<pre[^>]*id=\"probe-out\"[^>]*>([\s\S]*?)</pre>", dom_run.stdout)
+        assert out_match is not None, dom_run.stdout
+        measured = json.loads(out_match.group(1))
+        assert measured["count"] == 6, f"width={width_px}: {measured}"
+        assert max(measured["tops"]) - min(measured["tops"]) <= 1, f"width={width_px}: {measured}"
+        if width_px <= 480:
+            assert measured["scrollWidth"] > measured["clientWidth"], f"width={width_px}: {measured}"
+            assert measured["overflowX"] in {"auto", "scroll"}, f"width={width_px}: {measured}"
 
     node_script = r"""
 const assert = require('node:assert/strict');
@@ -1501,6 +1444,58 @@ def test_telemetry_dataset_freshness_isolation_and_filter_error_recovery(
         assert tasks_1h["denominators"]["events_considered"] == 0
         assert tasks_1h["freshness"]["events_last_ts"].startswith(expected_stream)
         assert tasks_1h["freshness"]["dataset_last_ts"] is None
+
+    # F12: Two tasks pinned to the same PR head share one CI event; events_considered must count it once (3, not 4).
+    ctx_shared = fixture_context(tmp_path / "shared_head")
+    bs_shared = ctx_shared.roots.batch_state_dir
+    bs_shared.mkdir(parents=True, exist_ok=True)
+    shared_sha = "f" * 40
+    fixtures._settle(
+        bs_shared,
+        settlement_ts,
+        task_id="t-shared-1",
+        run_nonce="1" * 32,
+        repo="pub",
+        agent="codex",
+        model="gpt-6.2-sol",
+        status="done",
+        delivery_prs=[88],
+        pinned_head=shared_sha,
+        finished_at=settlement_ts.isoformat(),
+    )
+    fixtures._settle(
+        bs_shared,
+        settlement_ts + timedelta(minutes=5),
+        task_id="t-shared-2",
+        run_nonce="2" * 32,
+        repo="pub",
+        agent="codex",
+        model="gpt-6.2-sol",
+        status="done",
+        delivery_prs=[88],
+        pinned_head=shared_sha,
+        finished_at=(settlement_ts + timedelta(minutes=5)).isoformat(),
+    )
+    fixtures._ci(
+        bs_shared,
+        settlement_ts + timedelta(minutes=10),
+        repo="pub",
+        pr=88,
+        head=shared_sha,
+        run_id=8801,
+        attempt=1,
+        conclusion="success",
+        host_id="srv-main",
+    )
+    app_shared = create_app(ctx_shared, lifespan=_no_lifespan, product=ProductContribution())
+    with _client(app_shared) as client:
+        shared_resp = client.get("/api/telemetry/v1/tasks", params={"hours": 24}).json()
+        assert shared_resp["denominators"]["events_read"] == 3
+        assert shared_resp["denominators"]["events_considered"] == 3
+        assert {row["task_id"]: row["event_count"] for row in shared_resp["result"]["tasks"]} == {
+            "t-shared-1": 2,
+            "t-shared-2": 2,
+        }
 
     dashboards = machinery_path("api/dashboards")
     expected_settle_ui = settlement_ts.strftime("%Y-%m-%d %H:%MZ")

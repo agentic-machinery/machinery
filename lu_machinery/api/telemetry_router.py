@@ -783,6 +783,7 @@ def _tasks_summary(
     reviews_by_head: dict[tuple[str | None, int, str], _BucketSummary] = {}
     ci_by_head: dict[tuple[str | None, int, str], _BucketSummary] = {}
     mg_by_head: dict[tuple[str | None, int, str], _BucketSummary] = {}
+    head_event_indices: dict[tuple[str | None, int, str], list[int]] = defaultdict(list)
     multi_head_groups: dict[tuple[str | None, int, str], list[int]] = defaultdict(list)
     reviews_by_parent_span: dict[tuple[str, str], list[int]] = defaultdict(list)
     ci_by_span: dict[tuple[str, str], list[int]] = defaultdict(list)
@@ -816,9 +817,11 @@ def _tasks_summary(
             trace_id, parent_span = event.get("trace_id"), event.get("parent_span_id")
             if isinstance(trace_id, str) and isinstance(parent_span, str):
                 reviews_by_parent_span[(trace_id, parent_span)].append(idx)
+            review_head = (event.get("repo"), event["pr"], event["reviewed_sha"])
+            head_event_indices[review_head].append(idx)
             _add_to_bucket(
                 reviews_by_head,
-                (event.get("repo"), event["pr"], event["reviewed_sha"]),
+                review_head,
                 idx,
                 stage=stage,
                 in_window=in_win,
@@ -831,7 +834,9 @@ def _tasks_summary(
                 ci_by_span[(trace_id, span_id)].append(idx)
             if (ci_head := telemetry_query._ci_head(event)) is not None:
                 for ci_repo, ci_pr in telemetry_query._pr_keys(event):
-                    _add_to_bucket(ci_by_head, (ci_repo, ci_pr, ci_head), idx, stage=stage,
+                    ci_key = (ci_repo, ci_pr, ci_head)
+                    head_event_indices[ci_key].append(idx)
+                    _add_to_bucket(ci_by_head, ci_key, idx, stage=stage,
                                    in_window=in_win, is_private=is_priv, is_review=False)
         elif kind == telemetry_emit.MERGE_GROUP_EVENT:
             receipts: list[dict[str, Any]] = event.get("receipts") or []
@@ -840,6 +845,7 @@ def _tasks_summary(
                 if len(receipts) > 1:
                     multi_head_groups[head].append(idx)
                     continue
+                head_event_indices[head].append(idx)
                 _add_to_bucket(
                     mg_by_head,
                     head,
@@ -852,7 +858,8 @@ def _tasks_summary(
 
     candidates: list[tuple[float, str, dict[str, Any]]] = []
     candidate_last_events: list[dict[str, Any]] = []
-    candidate_event_total = 0
+    candidate_event_indices: set[int] = set()
+    counted_heads: set[tuple[str | None, int, str]] = set()
     for tid, own in own_indices.items():
         spans: set[tuple[str, str]] = set()
         heads: set[tuple[str | None, int, str]] = set()
@@ -923,6 +930,7 @@ def _tasks_summary(
             extra_indices.update(by_span_link.get(span, ()))
             extra_indices.update(reviews_by_parent_span.get(span, ()))
             extra_indices.update(ci_by_span.get(span, ()))
+        added_extra: list[int] = []
         for idx in extra_indices:
             if idx in own_set:
                 continue
@@ -945,12 +953,20 @@ def _tasks_summary(
                 is_private=private_mask[idx],
                 is_review=kind == telemetry_emit.REVIEW_EVENT,
             )
+            added_extra.append(idx)
             event_count += 1
             if kind == telemetry_emit.REVIEW_EVENT:
                 review_rounds += 1
 
         if not acc.any_in_window:
             continue
+
+        candidate_event_indices.update(own)
+        candidate_event_indices.update(added_extra)
+        for head in heads:
+            if head not in counted_heads:
+                counted_heads.add(head)
+                candidate_event_indices.update(head_event_indices.get(head, ()))
 
         stages = {stg: outcomes_arr[acc.stage_last[stg]] for stg in telemetry_query._PIPELINE if stg in acc.stage_last}
         unknown_reasons = {}
@@ -980,7 +996,6 @@ def _tasks_summary(
             next((ev["trace_id"] for ev in reversed(own_owned) if ev.get("trace_id")), None),
         )
         candidate_last_events.append(all_events[acc.last_idx])
-        candidate_event_total += event_count
         candidates.append((
             -ts_floats[acc.last_idx],
             tid,
@@ -1026,7 +1041,7 @@ def _tasks_summary(
         "tasks",
         result,
         window=window,
-        considered=candidate_event_total,
+        considered=len(candidate_event_indices),
         dataset_events=candidate_last_events,
     )
 
