@@ -65,6 +65,7 @@ class MonitorRoots:
     effective_roots: Mapping[str, Path] = field(default_factory=dict)
     session_streams_db_path: Path = Path()
     epics_db_path: Path = Path()
+    resolved_project_root: str = field(init=False)
 
     def __post_init__(self) -> None:
         if not isinstance(self.effective_roots, MappingProxyType):
@@ -73,6 +74,11 @@ class MonitorRoots:
                 "effective_roots",
                 _frozen_mapping(self.effective_roots),
             )
+        object.__setattr__(
+            self,
+            "resolved_project_root",
+            str(self.project_root.resolve()),
+        )
 
 
 @dataclass(frozen=True)

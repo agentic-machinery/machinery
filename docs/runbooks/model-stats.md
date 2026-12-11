@@ -74,11 +74,14 @@ stored snapshot in about 10 ms (7d, about 650 KB) to 20 ms (`all`, about 1.5 MB)
 
 The snapshot is refreshed off the event loop every 300 s while the route or `/metrics` is read. That refresh is
 a TTL read of the shared single flight, never a forced one, so a refresh that runs after another caller stored a
-snapshot finds it fresh and collects nothing. A request that finds no snapshot (a Monitor that just started)
-starts or joins the flight itself, schedules no background refresh beside it, and is answered as soon as the
-collect finishes, waiting at most 15 s; only when that wait expires does it answer `pending` with
-`Retry-After: 1`, and the page asks again after that many seconds. Measured end to end on the same store, a cold request got its data after 2.5 s (5.2 s
-before, when it answered `pending` with `Retry-After: 5` and the page polled every 5 s). A failed collect, whatever
+snapshot finds it fresh and collects nothing. Every refresh attempt logs its outcome (`INFO` on success or normal
+skip; `WARNING` on failure, slow refresh, or an in-flight skip past 300 s) and increments the per-scope refresh
+counter (`lu_model_stats_snapshot_refreshes_total` on `/metrics` for the public scope). A request that finds no
+snapshot (a Monitor that just started) starts or joins the flight itself, schedules no background refresh beside
+it, and waits at most 2 s (always bounded below the Monitor's HTTP request timeout) before answering `pending`
+with `Retry-After: 1` so cold starts never hit a 504 timeout while the single-flight build finishes. Measured end
+to end on the same store, a cold request got its data after 2.5 s (5.2 s before, when it answered `pending` with
+`Retry-After: 5` and the page polled every 5 s). A failed collect, whatever
 it raised (a timeout inside the collect included), answers 503 and the page shows it; it never polls a failure.
 
 ## Definitions
@@ -285,6 +288,7 @@ model labels stay in the rows and `view=full`. No task ids, paths or accounts.
 | --- | --- | --- |
 | `lu_model_stats_collection_success` | — | 1 when a snapshot exists |
 | `lu_model_stats_snapshot_age_seconds` | — | age of the snapshot |
+| `lu_model_stats_snapshot_refreshes_total` | outcome, reason | public snapshot refresh outcomes (`succeeded`/`ok`, `skipped`/`already_in_flight`\|`already_fresh`, `failed`/`thread_start_failed`\|`context_error`\|`timeout`\|`os_error`\|`collect_error`) |
 | `lu_model_stats_tasks` | window, model, effort, role | settled tasks |
 | `lu_model_stats_landed` | window, model, effort, role=write | landed write tasks |
 | `lu_model_stats_not_done` | window, model, effort, role, status | tasks that ended in that status |
@@ -369,9 +373,10 @@ repository is the row's, whose head is the row's and, when the row names a PR, w
 never supersedes a newer publication, and an entry for another target never hides a matching one. A review
 dispatched by branch alone keeps no PR in its row, and joins the PR the recorder resolved from the entry for the
 publication figures only (reviewer accuracy and the risk tiers); the legacy author totals, matrix and review
-levels still read only rows that name their PR. Each collection starts by dropping every catalog reading the
-statistics, the model catalog loader and the fleet registry keep (`refresh_readings`), so the model and fleet
-catalogs are read afresh and no reading of an earlier collection, failed or valid, is reused. Within a collection
+levels still read only rows that name their PR. Each collection starts by clearing cached fleet-repository readings (`refresh_fleet_readings`) and pinning one
+fresh thread-local reading of the model catalog (`pinned_catalog_reading(fresh=True)`), so the model and fleet
+catalogs are read afresh once per collection, no reading of an earlier collection (failed or valid) is reused,
+and concurrent full and public collections never clobber each other or re-stat `model_catalog.yaml` per row. Within a collection
 every statistics consumer of the model catalog (labels, idle models, runtime levels, alias resolution, the public
 data classes of reply samples) shares one reading, or all see none; the repository map and the changed-file read
 share one reading of the fleet catalog, and an unreadable one matches no entry and reads no file in that

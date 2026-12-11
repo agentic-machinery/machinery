@@ -233,3 +233,55 @@ def test_private_repository_landing_leaves_unauthenticated_scrape_identical(
     assert full["without_private"] != full["with_private"]
     assert any(line.startswith("lu_model_stats_landed{") for line in _settlement_series(bodies["with_private"]))
     assert bodies["without_private"] == bodies["with_private"]
+
+
+def test_full_scope_refreshes_never_move_public_refresh_counter_on_metrics(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Defect class: full/private-scope model-stats refresh attempts or failures leaking into
+    lu_model_stats_snapshot_refreshes_total on the unauthenticated /metrics scrape."""
+    import threading
+
+    from lu_machinery.api.state_helpers import cache_invalidate
+
+    root = tmp_path / "isolated"
+    batch_state = _bind_store(monkeypatch, root)
+    monkeypatch.setattr(emit_mod, "disk_space", lambda _p: emit_mod.DiskSpace(available=1 << 40, total=1 << 41))
+    _settle("pub")
+    _settle("priv")
+    baseline = _scrape(root, monkeypatch)
+
+    ctx = fixture_context(root)
+    full_key = model_stats_router._cache_key(ctx)
+    try:
+        model_stats_router._refresh_off_loop(
+            full_key,
+            lambda: model_stats_router.collect(batch_state, root, now=NOW + timedelta(hours=1),
+                                               landing=model_stats_router.Landing()),
+            scope="full",
+        )
+        for thread in threading.enumerate():
+            if thread.name == "model-stats-refresh" and thread.is_alive():
+                thread.join(timeout=10)
+        cache_invalidate(full_key)
+
+        def fail_full() -> dict:
+            raise RuntimeError("private refresh error")
+
+        model_stats_router._refresh_off_loop(full_key, fail_full, scope="full")
+        for thread in threading.enumerate():
+            if thread.name == "model-stats-refresh" and thread.is_alive():
+                thread.join(timeout=10)
+
+        # Confirm full-scope refreshes were actually counted internally.
+        full_counts = model_stats_router._refresh_counts_snapshot(full_key)
+        assert full_counts[("succeeded", "ok")] == 1
+        assert full_counts[("failed", "collect_error")] == 1
+
+        after = _scrape(root, monkeypatch)
+        assert 'lu_model_stats_snapshot_refreshes_total{outcome="succeeded",reason="ok"} 0.0' in after
+        assert 'lu_model_stats_snapshot_refreshes_total{outcome="failed",reason="collect_error"} 0.0' in after
+        assert _settlement_series(after) == _settlement_series(baseline)
+    finally:
+        cache_invalidate(str(root.resolve()))
+        with model_stats_router._refreshing_lock:
+            model_stats_router._refresh_counts.pop(full_key, None)
