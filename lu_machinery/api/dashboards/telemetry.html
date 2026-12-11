@@ -202,10 +202,24 @@
   .meter-bar > span.bad { background: var(--bad); }
   .controls-bar { padding-bottom: 10px; }
   .controls-bar .controls { margin: 0; }
+  .server-workload {
+    margin-top: 8px;
+    padding-top: 7px;
+    border-top: 1px dashed var(--line);
+    display: flex;
+    flex-wrap: wrap;
+    justify-content: space-between;
+    align-items: center;
+    gap: 6px;
+    font-size: 12px;
+  }
   @media (max-width: 960px) {
-    .pipeline { grid-template-columns: 1fr; gap: 6px; }
-    .pstage + .pstage::before { content: "↓"; left: 50%; top: -14px; transform: translateX(-50%); font-size: 13px; }
-    .pstage + .pstage { margin-top: 8px; }
+    .pipeline {
+      grid-template-columns: repeat(6, minmax(115px, 1fr));
+      gap: 8px 16px;
+      overflow-x: auto;
+      padding-bottom: 4px;
+    }
   }
 </style>
 </head>
@@ -390,22 +404,28 @@ function ageFromTimestamp(ts, nowMs = Date.now()) {
 
 function sectionAgeLabel(doc, fallback = "No reading", nowMs = Date.now()) {
   if (!doc) return fallback;
-  const ts = doc.freshness?.events_last_ts || doc.generated_at || null;
-  const ageText = ageFromTimestamp(ts, nowMs);
-  if (doc.freshness?.events_last_ts) {
-    return `Latest event ${utc(doc.freshness.events_last_ts)}${ageText ? ` (${ageText})` : ""}`;
+  const latestTs = doc.freshness?.events_last_ts || null;
+  if (latestTs) {
+    const ageText = ageFromTimestamp(latestTs, nowMs);
+    return `Latest event ${utc(latestTs)}${ageText ? ` (${ageText})` : ""}`;
   }
-  if (doc.generated_at) {
-    return `Checked ${utc(doc.generated_at)}${ageText ? ` (${ageText})` : ""} · no events in window`;
+  const considered = doc.denominators?.events_considered;
+  const checkedAge = doc.generated_at ? ageFromTimestamp(doc.generated_at, nowMs) : null;
+  if (considered === 0) {
+    return doc.generated_at
+      ? `No events in window · checked ${utc(doc.generated_at)}${checkedAge ? ` (${checkedAge})` : ""}`
+      : "No events in window";
   }
-  return "Source age unknown";
+  return doc.generated_at
+    ? `Event age unknown · checked ${utc(doc.generated_at)}${checkedAge ? ` (${checkedAge})` : ""}`
+    : "Event age unknown";
 }
 
-function renderSourceMeta(doc, extraDocs = [], nowMs = Date.now()) {
+function renderSourceMeta(doc, extraDocs = [], nowMs = Date.now(), labelPrefix = "") {
   if (!doc || typeof doc !== "object") return "";
   const docs = [doc, ...extraDocs.filter(Boolean)];
   const source = formatSourceList(docs);
-  const parts = [`Source: ${source}`];
+  const parts = [`${labelPrefix ? `${labelPrefix} — ` : ""}Source: ${source}`];
   const considered = doc.denominators?.events_considered;
   if (typeof considered === "number" && Number.isFinite(considered)) {
     parts.push(`Considered: ${considered.toLocaleString()} event${considered === 1 ? "" : "s"}`);
@@ -414,14 +434,34 @@ function renderSourceMeta(doc, extraDocs = [], nowMs = Date.now()) {
   if (latestTs) {
     const age = ageFromTimestamp(latestTs, nowMs);
     parts.push(`Latest event: ${utc(latestTs)}${age ? ` (${age})` : ""}`);
-  } else if (doc.generated_at) {
-    const age = ageFromTimestamp(doc.generated_at, nowMs);
-    parts.push(`Snapshot: ${utc(doc.generated_at)}${age ? ` (${age})` : ""}`);
+  } else if (considered === 0) {
+    const checkedAge = doc.generated_at ? ageFromTimestamp(doc.generated_at, nowMs) : null;
+    parts.push(doc.generated_at
+      ? `No events in window (checked ${utc(doc.generated_at)}${checkedAge ? ` (${checkedAge})` : ""})`
+      : "No events in window");
   } else {
-    parts.push("Age: unknown");
+    const checkedAge = doc.generated_at ? ageFromTimestamp(doc.generated_at, nowMs) : null;
+    parts.push(doc.generated_at
+      ? `Event age: unknown (checked ${utc(doc.generated_at)}${checkedAge ? ` (${checkedAge})` : ""})`
+      : "Event age: unknown");
   }
   if (doc.caller_scope) parts.push(`Scope: ${doc.caller_scope}`);
   return `<p class="source-meta">${escapeHtml(parts.join(" · "))}</p>`;
+}
+
+function datasetAgeSummary(label, doc, err, nowMs = Date.now()) {
+  if (err) return `${label}: unavailable`;
+  if (!doc) return `${label}: loading`;
+  const src = formatSourceList([doc]);
+  const latestTs = doc.freshness?.events_last_ts || null;
+  if (latestTs) {
+    const age = ageFromTimestamp(latestTs, nowMs);
+    return `${label}: ${src} · latest event ${utc(latestTs)}${age ? ` (${age})` : ""}`;
+  }
+  if (doc.denominators?.events_considered === 0) {
+    return `${label}: ${src} · no events in window`;
+  }
+  return `${label}: ${src} · event age unknown`;
 }
 
 const state = {
@@ -755,7 +795,7 @@ function renderTestsResult(doc, err, target) {
   } else if (r.evidence === "exact_attempt_junit") {
     body += '<p class="ok">No failing test IDs recorded in this attempt\'s JUnit.</p>';
   }
-  return `<div class="subpanel"><h3>${escapeHtml(title)}</h3>${body}</div>`;
+  return `<div class="subpanel"><h3>${escapeHtml(title)}</h3>${renderSourceMeta(doc)}${body}</div>`;
 }
 
 function renderTriggersSubpanel(doc, err, repo, pr) {
@@ -771,7 +811,7 @@ function renderTriggersSubpanel(doc, err, repo, pr) {
   if (!doc || !doc.result) return "";
   const heads = Array.isArray(doc.result.heads) ? doc.result.heads : [];
   if (!heads.length) {
-    return `<div class="subpanel"><h3>${escapeHtml(heading)}</h3><p class="muted">No reviewed heads recorded.</p></div>`;
+    return `<div class="subpanel"><h3>${escapeHtml(heading)}</h3>${renderSourceMeta(doc)}<p class="muted">No reviewed heads recorded.</p></div>`;
   }
   const rows = heads.map(head => {
     const rounds = Array.isArray(head.review_rounds) && head.review_rounds.length
@@ -801,6 +841,7 @@ function renderTriggersSubpanel(doc, err, repo, pr) {
     ];
   });
   return `<div class="subpanel"><h3>${escapeHtml(heading)}</h3>`
+    + renderSourceMeta(doc)
     + table(["Reviewed head", "Review rounds", "CI evidence", "CI runs (bindings)", "Triggering runs", "Candidate-only failures"], rows, true)
     + `</div>`;
 }
@@ -823,6 +864,7 @@ function renderTaskCapacitySubpanel(doc, err) {
     ];
   });
   return `<div class="subpanel"><h3>Admission &amp; refusals <span class="muted">(latest: ${escapeHtml(doc.result.latest)})</span></h3>`
+    + renderSourceMeta(doc)
     + table(["Time (UTC)", "Server", "Run nonce", "Settlement status", "Admission", "Constraint"], rows, true)
     + `</div>`;
 }
@@ -1136,10 +1178,11 @@ function renderErrors(errorsDoc, errorsError, capacityDoc, capacityError, filter
     + `</div>`;
 
   let capCard;
+  const capMeta = capacityDoc ? renderSourceMeta(capacityDoc) : "";
   if (capacityError) {
     capCard = `<div class="summary-card"><h3>Admission &amp; constraints</h3><p class="warn">${escapeHtml(describeApiError(capacityError, "Capacity"))}</p></div>`;
   } else if (!capRes || capRes.state === "unknown") {
-    capCard = '<div class="summary-card"><h3>Admission &amp; constraints</h3><p class="muted">Unknown (no settlements observed in this window).</p></div>';
+    capCard = `<div class="summary-card"><h3>Admission &amp; constraints</h3>${capMeta}<p class="muted">Unknown (no settlements observed in this window).</p></div>`;
   } else {
     const capItems = {
       settlements: capRes.settlements,
@@ -1151,7 +1194,7 @@ function renderErrors(errorsDoc, errorsError, capacityDoc, capacityError, filter
       .sort((a, b) => Number(b[1]) - Number(a[1]))
       .map(([k, v]) => `<li><span class="bad">${escapeHtml(k)}</span><span class="val bad">${escapeHtml(v)}</span></li>`)
       .join("");
-    capCard = `<div class="summary-card"><h3>Admission &amp; constraints</h3><ul class="kv-list">`
+    capCard = `<div class="summary-card"><h3>Admission &amp; constraints</h3>${capMeta}<ul class="kv-list">`
       + Object.entries(capItems).map(([k, v]) => `<li><span>${escapeHtml(k)}</span><span class="val">${escapeHtml(v ?? "unknown")}</span></li>`).join("")
       + constraintLines
       + `</ul></div>`;
@@ -1196,27 +1239,41 @@ function renderErrors(errorsDoc, errorsError, capacityDoc, capacityError, filter
     + `</div>`;
 
   const failures = Array.isArray(errRes.failures) ? errRes.failures : [];
-  const visibleFailures = failures.filter(item => {
-    if (filterStage && item.stage !== filterStage) return false;
-    if (filterCode) {
-      const code = failureCodeOf(item);
-      if (code !== filterCode) return false;
-    }
-    return true;
-  });
-  const countTotal = totalFailures ?? failures.length;
   const hasFilter = Boolean(filterStage || filterCode);
-  const truncatedNote = countTotal > failures.length
-    ? `<div class="callout warn">Showing newest ${escapeHtml(failures.length)} of ${escapeHtml(countTotal)} failures in this window; older failures are omitted.</div>`
+  const serverFilter = errRes.filter && typeof errRes.filter === "object" ? errRes.filter : null;
+  const serverFiltered = Boolean(
+    hasFilter
+    && serverFilter
+    && (serverFilter.stage || "") === filterStage
+    && (serverFilter.failure_code || "") === filterCode,
+  );
+  const visibleFailures = serverFiltered
+    ? failures
+    : failures.filter(item => {
+      if (filterStage && item.stage !== filterStage) return false;
+      if (filterCode) {
+        const code = failureCodeOf(item);
+        if (code !== filterCode) return false;
+      }
+      return true;
+    });
+  const countTotal = serverFiltered && typeof errRes.failures_total === "number"
+    ? errRes.failures_total
+    : (totalFailures ?? failures.length);
+  const truncatedNote = countTotal > visibleFailures.length && (!hasFilter || serverFiltered)
+    ? `<div class="callout warn">Showing newest ${escapeHtml(visibleFailures.length)} of ${escapeHtml(countTotal)} ${serverFiltered ? "matching " : ""}failures in this window; older failures are omitted.</div>`
     : "";
+  const filterSummary = serverFiltered
+    ? `${visibleFailures.length} of ${countTotal} matching failure${countTotal === 1 ? "" : "s"} in window`
+    : `${visibleFailures.length} of ${failures.length} loaded failure${failures.length === 1 ? "" : "s"} match`;
   const filterBar = hasFilter
     ? `<div class="filter-bar"><span class="badge info">Filtered by ${escapeHtml(filterStage ? `stage: ${STAGE_LABELS[filterStage] || filterStage}` : `code: ${filterCode}`)}</span>`
-      + `<span class="muted">${visibleFailures.length} of ${failures.length} loaded failure${failures.length === 1 ? "" : "s"} match</span>`
+      + `<span class="muted">${escapeHtml(filterSummary)}</span>`
       + `<button type="button" class="retry" data-clear-failure-filter>Clear filter</button></div>`
     : "";
-  const heading = countTotal > failures.length
-    ? `Recent failures (showing newest ${failures.length} of ${countTotal})`
-    : `Recent failures (${countTotal})`;
+  const heading = countTotal > visibleFailures.length && (!hasFilter || serverFiltered)
+    ? `Recent ${serverFiltered ? "matching " : ""}failures (showing newest ${visibleFailures.length} of ${countTotal})`
+    : `Recent ${serverFiltered ? "matching " : ""}failures (${serverFiltered ? countTotal : (totalFailures ?? failures.length)})`;
   const rows = visibleFailures.map(item => {
     const taskCell = item.task_id
       ? td(`<button type="button" class="link-btn mono" data-select-task="${escapeHtml(item.task_id)}">${escapeHtml(item.task_id)}</button>`)
@@ -1230,7 +1287,7 @@ function renderErrors(errorsDoc, errorsError, capacityDoc, capacityError, filter
       td(renderEntryDetails(item)),
     ];
   });
-  return renderSourceMeta(errorsDoc, [capacityDoc])
+  return renderSourceMeta(errorsDoc, [], Date.now(), "Failures")
     + renderLogCompletenessNote(errorsDoc)
     + kpiStrip
     + cards
@@ -1261,51 +1318,54 @@ function renderCapacityMeter(label, block) {
     + `</div>`;
 }
 
-function renderServerCard(srv, nowMs = Date.now()) {
+function renderServerCard(srv, attribution = null, nowMs = Date.now()) {
   const scrapeTone = srv.scrape_state === "up" ? "ok" : srv.scrape_state === "down" ? "bad" : "warn";
   const ageText = srv.observed_at ? ageFromTimestamp(srv.observed_at, nowMs) : null;
   const obsLine = srv.observed_at
     ? `Observed ${utc(srv.observed_at)}${ageText ? ` (${ageText})` : ""}`
     : "Observation age unknown";
-  const hasLoad = typeof srv.load_1m === "number" && Number.isFinite(srv.load_1m);
-  const load5 = typeof srv.load_5m === "number" && Number.isFinite(srv.load_5m) ? ` / ${srv.load_5m.toFixed(2)} (5m)` : "";
+  const hasLoad1 = typeof srv.load_1m === "number" && Number.isFinite(srv.load_1m);
+  const hasLoad5 = typeof srv.load_5m === "number" && Number.isFinite(srv.load_5m);
   const cpus = typeof srv.cpus === "number" && Number.isFinite(srv.cpus) && srv.cpus > 0 ? srv.cpus : null;
-  const loadText = hasLoad
-    ? `${srv.load_1m.toFixed(2)} (1m)${load5}${cpus ? ` · ${cpus} CPUs` : ""}`
-    : "unknown";
-  const loadTone = hasLoad && cpus
+  const load1Text = hasLoad1 ? srv.load_1m.toFixed(2) : "unknown";
+  const load5Text = hasLoad5 ? srv.load_5m.toFixed(2) : "unknown";
+  const cpuText = cpus !== null ? String(cpus) : "unknown";
+  const loadText = `1m: ${load1Text} · 5m: ${load5Text} · CPUs: ${cpuText}`;
+  const loadTone = hasLoad1 && cpus
     ? (srv.load_1m >= cpus ? "bad" : srv.load_1m >= cpus * 0.8 ? "warn" : "")
-    : (!hasLoad ? "muted" : "");
-  const loadPct = hasLoad && cpus ? Math.min(100, Math.max(2, (srv.load_1m / cpus) * 100)) : null;
+    : (!hasLoad1 && !hasLoad5 && cpus === null ? "muted" : "");
+  const loadPct = hasLoad1 && cpus ? Math.min(100, Math.max(2, (srv.load_1m / cpus) * 100)) : null;
   const loadBar = loadPct !== null
     ? `<span class="meter-bar"><span class="${loadTone}" style="width:${loadPct.toFixed(1)}%"></span></span>`
     : "";
+  const hostId = typeof srv.host_id === "string" && srv.host_id ? srv.host_id : null;
+  let workloadHtml;
+  if (!hostId) {
+    workloadHtml = '<div class="server-workload"><span class="muted">Telemetry host: unknown (not bound to a host ID)</span></div>';
+  } else {
+    const tLabel = attribution?.truncated ? "loaded tasks" : "tasks";
+    const tVal = typeof attribution?.tasks === "number" ? attribution.tasks.toLocaleString() : "unknown";
+    const sVal = typeof attribution?.settlements === "number" ? attribution.settlements.toLocaleString() : "unknown";
+    const eVal = typeof attribution?.events === "number" ? attribution.events.toLocaleString() : "unknown";
+    const active = state.hostId === hostId;
+    const btn = `<button type="button" class="retry" data-filter-host="${escapeHtml(active ? "" : hostId)}">${active ? "Show all servers" : "Filter to server"}</button>`;
+    workloadHtml = `<div class="server-workload">`
+      + `<span>Telemetry host: <strong class="mono">${escapeHtml(hostId)}</strong> · ${escapeHtml(tLabel)}: <b>${escapeHtml(tVal)}</b> · settlements: <b>${escapeHtml(sVal)}</b> · events: <b>${escapeHtml(eVal)}</b></span>`
+      + btn
+      + `</div>`;
+  }
   return `<div class="server-card">`
     + `<div class="server-head"><h3>${escapeHtml(srv.label || srv.server_key || "Server")}</h3>`
     + `<span class="badge ${scrapeTone}">${escapeHtml(srv.scrape_state || "unknown")}</span></div>`
     + `<p class="source-meta">Source: prometheus:${escapeHtml(srv.source_job || "unknown")} · ${escapeHtml(obsLine)}</p>`
-    + `<div class="meter-row"><div class="meter-top"><span>Load</span><span class="${loadTone}">${escapeHtml(loadText)}</span></div>${loadBar}</div>`
+    + `<div class="meter-row"><div class="meter-top"><span>Load &amp; CPUs</span><span class="${loadTone}">${escapeHtml(loadText)}</span></div>${loadBar}</div>`
     + renderCapacityMeter("Memory", srv.memory)
     + renderCapacityMeter("Root disk (/)", srv.disk_root)
+    + workloadHtml
     + `</div>`;
 }
 
 function renderServers(serversDoc, serversError, tasksDoc, capacityDoc, errorsDoc) {
-  let cardsHtml;
-  if (serversError) {
-    cardsHtml = `<div class="callout bad">${escapeHtml(describeApiError(serversError, "Server health"))}</div>`;
-  } else if (!serversDoc || !serversDoc.result) {
-    cardsHtml = '<p class="muted">Loading server metrics…</p>';
-  } else {
-    const notice = serversDoc.availability !== "ok"
-      ? `<div class="callout warn">Server metrics unavailable (${escapeHtml(String(serversDoc.reason || "unknown").replaceAll("_", " "))}); missing figures are shown as unknown.</div>`
-      : "";
-    const list = Array.isArray(serversDoc.result.servers) ? serversDoc.result.servers : [];
-    cardsHtml = notice + (list.length
-      ? `<div class="server-grid">${list.map(srv => renderServerCard(srv)).join("")}</div>`
-      : '<p class="muted">No server metrics available.</p>');
-  }
-
   const hostSet = new Set();
   for (const id of Array.isArray(tasksDoc?.result?.host_ids) ? tasksDoc.result.host_ids : []) {
     if (typeof id === "string" && id) hostSet.add(id);
@@ -1327,14 +1387,62 @@ function renderServers(serversDoc, serversError, tasksDoc, capacityDoc, errorsDo
       loadedTaskCounts.set(hid, (loadedTaskCounts.get(hid) || 0) + 1);
     }
   }
+
+  const serverList = Array.isArray(serversDoc?.result?.servers) ? serversDoc.result.servers : [];
+  const serverLabelByHost = new Map();
+  for (const srv of serverList) {
+    if (typeof srv?.host_id === "string" && srv.host_id) {
+      serverLabelByHost.set(srv.host_id, srv.label || srv.server_key || "Server");
+      hostSet.add(srv.host_id);
+    }
+  }
+
+  let cardsHtml;
+  if (serversError) {
+    cardsHtml = `<div class="callout bad">${escapeHtml(describeApiError(serversError, "Server health"))}</div>`;
+  } else if (!serversDoc || !serversDoc.result) {
+    cardsHtml = '<p class="muted">Loading server metrics…</p>';
+  } else {
+    const promSrc = formatSourceList([serversDoc]);
+    const latestObs = serverList.map(s => s?.observed_at).filter(Boolean).sort().pop() || null;
+    const obsAge = latestObs ? ageFromTimestamp(latestObs) : null;
+    const promMeta = `<p class="source-meta">${escapeHtml(
+      `Server health — Source: ${promSrc} · ${latestObs ? `Latest scrape: ${utc(latestObs)}${obsAge ? ` (${obsAge})` : ""}` : "Scrape age: unknown"}`,
+    )}</p>`;
+    const notice = serversDoc.availability !== "ok"
+      ? `<div class="callout warn">Server metrics unavailable (${escapeHtml(String(serversDoc.reason || "unknown").replaceAll("_", " "))}); missing figures are shown as unknown.</div>`
+      : "";
+    cardsHtml = promMeta + notice + (serverList.length
+      ? `<div class="server-grid">${serverList.map(srv => {
+        const hid = typeof srv?.host_id === "string" && srv.host_id ? srv.host_id : null;
+        const attr = hid ? {
+          tasks: loadedTaskCounts ? (loadedTaskCounts.get(hid) || 0) : null,
+          settlements: settlementsByHost && Object.hasOwn(settlementsByHost, hid) ? settlementsByHost[hid] : null,
+          events: eventsByHost && Object.hasOwn(eventsByHost, hid) ? eventsByHost[hid] : null,
+          truncated: Boolean(tasksDoc?.result?.tasks_truncated),
+        } : null;
+        return renderServerCard(srv, attr);
+      }).join("")}</div>`
+      : '<p class="muted">No server metrics available.</p>');
+  }
+
   const hosts = [...hostSet].sort((a, b) => (a === "unknown") - (b === "unknown") || a.localeCompare(b));
+  const attrMetaParts = [
+    datasetAgeSummary("Tasks", tasksDoc, state.tasksError),
+    datasetAgeSummary("Settlements", capacityDoc, state.capacityError),
+    datasetAgeSummary("Events", errorsDoc, state.errorsError),
+  ];
+  const attrMeta = `<p class="source-meta">${escapeHtml(attrMetaParts.join(" · "))}</p>`;
   let attrHtml;
   if (!hosts.length) {
-    attrHtml = '<h3>Tasks &amp; settlements by server</h3><p class="muted">Unknown (no server-attributed task events in this window).</p>';
+    attrHtml = `<h3>Tasks &amp; settlements by server</h3>${attrMeta}<p class="muted">Unknown (no server-attributed task events in this window).</p>`;
   } else {
     const taskColLabel = tasksDoc?.result?.tasks_truncated ? "Tasks (loaded page)" : "Tasks in window";
     const rows = hosts.map(hid => {
-      const display = hid === "unknown" ? "unknown (unattributed)" : hid;
+      const matchedLabel = serverLabelByHost.get(hid) || null;
+      const display = hid === "unknown"
+        ? "unknown (unattributed)"
+        : matchedLabel ? `${hid} (${matchedLabel})` : `${hid} (unmapped server)`;
       const tCount = loadedTaskCounts ? (loadedTaskCounts.get(hid) || 0) : null;
       const sCount = settlementsByHost && Object.hasOwn(settlementsByHost, hid) ? settlementsByHost[hid] : null;
       const eCount = eventsByHost && Object.hasOwn(eventsByHost, hid) ? eventsByHost[hid] : null;
@@ -1349,10 +1457,10 @@ function renderServers(serversDoc, serversError, tasksDoc, capacityDoc, errorsDo
       ];
     });
     attrHtml = `<h3>Tasks &amp; settlements by server</h3>`
+      + attrMeta
       + table(["Server", taskColLabel, "Settlements", "Events", "Action"], rows, true);
   }
-  const meta = renderSourceMeta(serversDoc || errorsDoc || tasksDoc, [errorsDoc, capacityDoc]);
-  return meta + cardsHtml + attrHtml;
+  return cardsHtml + attrHtml;
 }
 
 function renderDeployCheck(doc, err) {
@@ -1496,6 +1604,7 @@ function renderChips() {
 
 let requestChain = Promise.resolve();
 let windowController = null;
+let errorsFilterController = null;
 let traceController = null;
 let testsController = null;
 let deployController = null;
@@ -1631,7 +1740,7 @@ function paintAll() {
   const serversAgeEl = document.getElementById("servers-age");
   if (serversAgeEl) {
     const srvList = Array.isArray(state.serversDoc?.result?.servers) ? state.serversDoc.result.servers : [];
-    const latestSrvTs = srvList.map(s => s?.observed_at).filter(Boolean).sort().pop() || state.serversDoc?.generated_at || null;
+    const latestSrvTs = srvList.map(s => s?.observed_at).filter(Boolean).sort().pop() || null;
     const srvAgeText = latestSrvTs ? ageFromTimestamp(latestSrvTs) : null;
     serversAgeEl.textContent = state.serversError
       ? "Unavailable"
@@ -1640,8 +1749,8 @@ function paintAll() {
         : state.serversDoc.availability !== "ok"
           ? "Metrics unknown"
           : latestSrvTs
-            ? `Observed ${utc(latestSrvTs)}${srvAgeText ? ` (${srvAgeText})` : ""}`
-            : "Source age unknown";
+            ? `Scraped ${utc(latestSrvTs)}${srvAgeText ? ` (${srvAgeText})` : ""}`
+            : "Scrape age unknown";
   }
   const traceAgeEl = document.getElementById("telemetry-age");
   if (traceAgeEl) {
@@ -1682,8 +1791,29 @@ async function loadMoreTasks() {
   }
 }
 
+async function loadFilteredErrors() {
+  if (errorsFilterController) errorsFilterController.abort();
+  errorsFilterController = new AbortController();
+  const {signal} = errorsFilterController;
+  const params = {hours: state.hours};
+  if (state.failureStage) params.stage = state.failureStage;
+  if (state.failureCode) params.failure_code = state.failureCode;
+  paintAll();
+  try {
+    state.errorsDoc = await fetchTelemetry(serverFilteredUrl(API_ERRORS, params), signal);
+    if (signal.aborted) return;
+    state.errorsError = null;
+  } catch (err) {
+    if (err?.name === "AbortError" || signal.aborted) return;
+    state.errorsError = err;
+  }
+  state.lastRefreshAt = Date.now();
+  paintAll();
+}
+
 async function loadWindow() {
   if (windowController) windowController.abort();
+  if (errorsFilterController) errorsFilterController.abort();
   windowController = new AbortController();
   const {signal} = windowController;
   const hours = state.hours;
@@ -2031,7 +2161,7 @@ function bindTelemetryPage() {
         const picked = stageBtn.dataset.filterFailureStage || "";
         state.failureStage = state.failureStage === picked ? "" : picked;
         state.failureCode = "";
-        paintAll();
+        loadFilteredErrors();
         return;
       }
       const codeBtn = target.closest("button[data-filter-failure-code]");
@@ -2039,13 +2169,13 @@ function bindTelemetryPage() {
         const picked = codeBtn.dataset.filterFailureCode || "";
         state.failureCode = state.failureCode === picked ? "" : picked;
         state.failureStage = "";
-        paintAll();
+        loadFilteredErrors();
         return;
       }
       if (target.closest("button[data-clear-failure-filter]")) {
         state.failureStage = "";
         state.failureCode = "";
-        paintAll();
+        loadFilteredErrors();
         return;
       }
       const hostBtn = target.closest("button[data-filter-host]");

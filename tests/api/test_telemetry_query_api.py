@@ -732,7 +732,8 @@ assert.match(xssHtml, /&lt;img src=x onerror=alert\(1\)&gt;/);
 
 def test_telemetry_page_failure_first_source_age_unknown_and_gemini_labels() -> None:
     """Defect class: telemetry.html buries failures below a blank picker, wraps 6 pipeline stages onto a
-    5-column grid, hides source/age metadata, coerces missing counts to 0, or prints raw 'agy' / 'Slice 4' labels."""
+    5-column grid or stacks them on narrow viewports, hides per-dataset source/age metadata, conflates missing
+    event timestamps with empty windows, coerces missing counts to 0, or prints raw 'agy' / 'Slice 4' labels."""
     dashboards = machinery_path("api/dashboards")
     html = (dashboards / "telemetry.html").read_text(encoding="utf-8")
 
@@ -744,6 +745,11 @@ def test_telemetry_page_failure_first_source_age_unknown_and_gemini_labels() -> 
     assert "repeat(6, minmax(0, 1fr))" in html
     assert "repeat(5, minmax(0, 1fr))" not in html
     assert "Slice 4" not in html
+    # F7: Narrow viewports keep all 6 pipeline stages on one horizontal row with overflow scrolling.
+    media_block = html[html.index("@media (max-width: 960px)"):html.index("</style>")]
+    assert "repeat(6," in media_block
+    assert "overflow-x: auto" in media_block
+    assert "grid-template-columns: 1fr" not in media_block
 
     node_script = r"""
 const assert = require('node:assert/strict');
@@ -755,9 +761,22 @@ const marker = '<script src="/machinery.js"></script>';
 const after = html.slice(html.indexOf(marker) + marker.length);
 const inline = after.slice(after.indexOf('<script>') + '<script>'.length, after.indexOf('</script>'));
 const body = inline.slice(0, inline.indexOf('\nbindTelemetryPage();'));
-const ui = new Function('Machinery', body + '\nreturn {state, renderTrace, renderTasks, renderErrors, renderDeployCheck, displayAgent};')(M);
+const ui = new Function('Machinery', body + '\nreturn {state, sectionAgeLabel, renderTrace, renderTasks, renderErrors, renderDeployCheck, displayAgent};')(M);
 
-// 1. Source, denominator, and age shown on errors; missing delegated/unknown stay unknown (never 0).
+function cellsByLabel(fragment, label) {
+  const results = [];
+  const tdRe = /<td\b([^>]*)>([\s\S]*?)<\/td>/g;
+  for (const m of fragment.matchAll(tdRe)) {
+    const attrs = m[1];
+    const lblMatch = attrs.match(/\bdata-label="([^"]*)"/);
+    if (lblMatch && lblMatch[1] === label) {
+      results.push({attrs, text: m[2].replace(/<[^>]+>/g, '').trim()});
+    }
+  }
+  return results;
+}
+
+// 1. Source, denominator, and age shown per dataset; missing delegated/unknown stay unknown (never 0).
 const errorsDoc = {
   caller_scope: 'trusted',
   provenance: {source: ['telemetry-event.v2:public']},
@@ -777,14 +796,38 @@ const errorsDoc = {
     ],
   },
 };
-const errHtml = ui.renderErrors(errorsDoc, null, null, null);
-assert.match(errHtml, /Source: telemetry-event\.v2:public/);
+const capacityDoc = {
+  caller_scope: 'trusted',
+  provenance: {source: ['telemetry-event.v2:public']},
+  freshness: {events_last_ts: '2026-12-11T09:55:00+00:00'},
+  denominators: {events_considered: 12, log_complete: true},
+  result: {state: 'observed', settlements: 12, admitted: 10, constraint_recorded: 2, unknown: 0, constraints: {admission_capacity: 2}},
+};
+const errHtml = ui.renderErrors(errorsDoc, null, capacityDoc, null);
+assert.match(errHtml, /Failures — Source: telemetry-event\.v2:public/);
 assert.match(errHtml, /Considered: 42 events/);
 assert.match(errHtml, /Latest event: 2026-12-11 10:00Z/);
+assert.match(errHtml, /Latest event: 2026-12-11 09:55Z/);
 assert.match(errHtml, /missing_junit/);
 assert.match(errHtml, /<li><span>delegated<\/span><span class="val">unknown<\/span><\/li>/);
 assert.match(errHtml, /Gemini \/ gemini-4-neon/);
 assert.doesNotMatch(errHtml, /agy \/ gemini-4-neon/);
+
+// F1: Absent events_last_ts on a populated window reports unknown event age (never "no events in window").
+const populatedMissingTs = {
+  generated_at: '2026-12-11T10:05:00+00:00',
+  freshness: {events_last_ts: null},
+  denominators: {events_considered: 23},
+};
+const popLabel = ui.sectionAgeLabel(populatedMissingTs, 'Loading', Date.parse('2026-12-11T10:06:00Z'));
+assert.match(popLabel, /Event age unknown/);
+assert.doesNotMatch(popLabel, /no events in window/i);
+const emptyWin = {
+  generated_at: '2026-12-11T10:05:00+00:00',
+  freshness: {events_last_ts: null},
+  denominators: {events_considered: 0},
+};
+assert.match(ui.sectionAgeLabel(emptyWin, 'Loading', Date.parse('2026-12-11T10:06:00Z')), /No events in window/);
 
 // 2. Stage and failure-code click filters narrow the failures table cleanly (honoring backend failure_code first).
 const ciOnlyHtml = ui.renderErrors(errorsDoc, null, null, null, {stage: 'ci'});
@@ -825,13 +868,14 @@ const tasksDoc = {
   },
 };
 const tasksHtml = ui.renderTasks(tasksDoc, null, {search: 'gemini', mode: 'all'});
-assert.match(tasksHtml, /Age: unknown/);
+assert.match(tasksHtml, /Event age: unknown/);
 assert.match(tasksHtml, /Gemini \/ gemini-4-neon/);
-assert.match(tasksHtml, /<td[^>]*class="muted"[^>]*>unknown<\/td>/);
-assert.doesNotMatch(tasksHtml, /<td[^>]*class="num"[^>]*>0<\/td>/);
+const reviewCells = cellsByLabel(tasksHtml, 'Reviews');
+assert.equal(reviewCells.length, 1);
+assert.equal(reviewCells[0].text, 'unknown');
 assert.match(ui.renderTasks(tasksDoc, null, {search: 'agy', mode: 'all'}), /t-gem/);
 
-// 4. Missing candidate_only_failures and deploy judged/failed stay unknown (never 0).
+// 4. Missing candidate_only_failures and deploy judged/failed stay unknown (never 0) + subpanels show own source/age.
 const traceUnknownHtml = ui.renderTrace(
   {
     caller_scope: 'trusted',
@@ -842,15 +886,32 @@ const traceUnknownHtml = ui.renderTrace(
   null,
   {
     taskId: 't-tr',
+    testsTarget: {repo: 'pub', runId: 55, runAttempt: 1},
+    testsDoc: {
+      provenance: {source: ['telemetry-event.v2:public']},
+      freshness: {events_last_ts: '2026-12-11T09:41:00+00:00'},
+      result: {evidence: 'exact_attempt_junit', run_attempt: 1, recorded_attempts: [1], conclusion: 'success', ci_binding: 'exact', failing_tests: []},
+    },
     triggersDoc: {
+      provenance: {source: ['telemetry-event.v2:public']},
+      freshness: {events_last_ts: '2026-12-11T09:42:00+00:00'},
       result: {
         heads: [{head_sha: 'a'.repeat(40), evidence: 'exact_pass', review_rounds: [], ci_runs: 1, ci_bindings: {exact: 1}, triggering_runs: [], candidate_only_failures: null}],
       },
     },
+    taskCapacityDoc: {
+      provenance: {source: ['telemetry-event.v2:public']},
+      freshness: {events_last_ts: '2026-12-11T09:43:00+00:00'},
+      result: {latest: 'admitted', attempts: [{ts: '2026-12-11T09:43:00+00:00', host_id: 'host-a', run_nonce: 'n1', status: 'done', admission: 'admitted'}]},
+    },
   },
 );
-assert.match(traceUnknownHtml, /Source: telemetry-event\.v2:public/);
-assert.match(traceUnknownHtml, /data-label="Candidate-only failures" class="muted">unknown<\/td>/);
+assert.match(traceUnknownHtml, /Latest event: 2026-12-11 09:41Z/);
+assert.match(traceUnknownHtml, /Latest event: 2026-12-11 09:42Z/);
+assert.match(traceUnknownHtml, /Latest event: 2026-12-11 09:43Z/);
+const candCells = cellsByLabel(traceUnknownHtml, 'Candidate-only failures');
+assert.equal(candCells.length, 1);
+assert.equal(candCells[0].text, 'unknown');
 
 const deployUnknownHtml = ui.renderDeployCheck({
   caller_scope: 'trusted',
@@ -859,8 +920,8 @@ const deployUnknownHtml = ui.renderDeployCheck({
   result: {verdict: 'insufficient_data', live_revision: null, live_revision_state: 'unknown', min_samples: 5, baseline: {}, after: {}, new_failure_codes: []},
 }, null);
 assert.match(deployUnknownHtml, /Source: telemetry-event\.v2:public/);
-assert.match(deployUnknownHtml, /data-label="Judged" class="muted">unknown<\/td>/);
-assert.match(deployUnknownHtml, /data-label="Failed" class="muted">unknown<\/td>/);
+assert.deepEqual(cellsByLabel(deployUnknownHtml, 'Judged').map(c => c.text), ['unknown', 'unknown']);
+assert.deepEqual(cellsByLabel(deployUnknownHtml, 'Failed').map(c => c.text), ['unknown', 'unknown']);
 """
     ran = subprocess.run(
         ["node", "-e", node_script, str(dashboards / "machinery.js")],
@@ -872,11 +933,86 @@ assert.match(deployUnknownHtml, /data-label="Failed" class="muted">unknown<\/td>
     assert ran.returncode == 0, ran.stdout + ran.stderr
 
 
+def test_telemetry_errors_envelope_freshness_and_pre_truncation_filters(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Defect class: _Read.envelope overwrites events_last_ts with healthy loss-counter last_loss_at=None,
+    or /api/telemetry/v1/errors truncates failures to 200 before applying stage/failure_code filters so older
+    counted failures cannot be reached."""
+    monkeypatch.setattr(emit_mod, "load_fleet_repos", lambda: fixtures.REPOS)
+    monkeypatch.setattr(emit_mod, "_utcnow", lambda: NOW)
+    monkeypatch.setattr(emit_mod, "_emitter_host_id", lambda: "srv-main")
+    context = fixture_context(tmp_path)
+    batch_state = context.roots.batch_state_dir
+    batch_state.mkdir(parents=True, exist_ok=True)
+
+    # Emit 1 older run:timeout failure followed by 205 newer ci:failure events through the real emitter.
+    t_old = NOW - timedelta(minutes=210)
+    fixtures._settle(
+        batch_state,
+        t_old,
+        task_id="older-timeout-task",
+        run_nonce="a" * 32,
+        repo="pub",
+        agent="codex",
+        model="gpt-6.2-sol",
+        status="timeout",
+        finished_at=t_old.isoformat(),
+    )
+    for i in range(205):
+        fixtures._ci(
+            batch_state,
+            NOW - timedelta(minutes=205 - i),
+            repo="pub",
+            pr=100,
+            head="b" * 40,
+            run_id=5000 + i,
+            attempt=1,
+            conclusion="failure",
+            host_id="srv-main",
+        )
+
+    monkeypatch.setattr(telemetry_query, "_now", lambda: NOW)
+    app = create_app(context, lifespan=_no_lifespan, product=ProductContribution())
+    with _client(app) as client:
+        unfiltered = client.get("/api/telemetry/v1/errors?hours=24")
+        assert unfiltered.status_code == 200
+        body = unfiltered.json()
+        # F1: Healthy scope loss counter has last_loss_at=None, but events_last_ts stays populated.
+        assert body["denominators"]["events_considered"] == 206
+        assert body["denominators"]["log_loss"]["public"]["last_loss_at"] is None
+        assert body["freshness"]["events_last_ts"] is not None
+        assert body["freshness"]["events_last_ts"].startswith((NOW - timedelta(minutes=1)).strftime("%Y-%m-%dT%H:%M:%S"))
+        assert body["result"]["failures_by_code"]["ci:failure"] == 205
+        assert body["result"]["failures_by_code"]["run:timeout"] == 1
+        assert len(body["result"]["failures"]) == 200
+        assert all(row.get("task_id") != "older-timeout-task" for row in body["result"]["failures"])
+
+        # F3: Filtering by failure_code or stage applies BEFORE the 200-row limit while keeping window counts.
+        by_code = client.get("/api/telemetry/v1/errors?hours=24&failure_code=run:timeout")
+        assert by_code.status_code == 200
+        code_body = by_code.json()
+        assert code_body["result"]["failures_by_code"]["ci:failure"] == 205
+        assert code_body["result"]["failures_total"] == 1
+        assert [row.get("task_id") for row in code_body["result"]["failures"]] == ["older-timeout-task"]
+
+        by_stage = client.get("/api/telemetry/v1/errors?hours=24&stage=run")
+        assert by_stage.status_code == 200
+        stage_body = by_stage.json()
+        assert stage_body["result"]["failures_total"] == 1
+        assert [row.get("task_id") for row in stage_body["result"]["failures"]] == ["older-timeout-task"]
+
+        bad_stage = client.get("/api/telemetry/v1/errors?hours=24&stage=bogus")
+        assert bad_stage.status_code == 422
+
+
 def test_telemetry_servers_endpoint_and_ui_isolate_fixtures_redact_instances_and_keep_unknown(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Defect class: /api/telemetry/v1/servers leaks raw Prometheus instance/host labels, contacts live
-    Prometheus from a fixture context, drops the second server slot, or coerces missing host metrics to 0."""
+    """Defect class: /api/telemetry/v1/servers leaks raw Prometheus instance/host/device labels, contacts live
+    Prometheus from a fixture context, reports query evaluation time instead of PromQL timestamp() scrape time,
+    fails to bind opaque telemetry host IDs, drops the second server slot, hides 5m load/CPUs when 1m load is
+    absent, or coerces missing host metrics to 0."""
     # 1. Fixture context without monkeypatch never contacts live Prometheus and returns unknown slots.
     app = create_app(fixture_context(tmp_path), lifespan=_no_lifespan, product=ProductContribution())
     with _client(app) as client:
@@ -887,37 +1023,46 @@ def test_telemetry_servers_endpoint_and_ui_isolate_fixtures_redact_instances_and
         assert iso_body["availability"] == "unknown"
         assert iso_body["reason"] == "isolated_context"
         assert [s["server_key"] for s in iso_body["result"]["servers"]] == ["main", "second"]
+        assert all(s["host_id"] is None and s["observed_at"] is None for s in iso_body["result"]["servers"])
         assert all(s["load_1m"] is None and s["memory"] is None and s["disk_root"] is None for s in iso_body["result"]["servers"])
 
-    # 2. Live Prometheus vector with node + node_remote: populates main and second server, drops raw instance/host.
-    ts = 1796985000.0
+    # 2. Live Prometheus vector with node + node_remote: populates main/second, uses PromQL timestamp() for
+    #    observed_at (NOT newer eval_ts), binds opaque host IDs, pairs root mounts, and drops raw scrape labels.
+    eval_ts = 1796985600.0
+    scrape_ts_main = 1796985000.0  # 10 minutes older than eval_ts
     sample_metrics = [
-        {"metric": {"__name__": "up", "job": "node", "instance": "secret-main.internal:9100"}, "value": [ts, "1"]},
-        {"metric": {"__name__": "node_load1", "job": "node", "instance": "secret-main.internal:9100"}, "value": [ts, "2.5"]},
-        {"metric": {"__name__": "node_load5", "job": "node", "instance": "secret-main.internal:9100"}, "value": [ts, "2.1"]},
-        {"metric": {"__name__": "node_memory_MemTotal_bytes", "job": "node", "instance": "secret-main.internal:9100"}, "value": [ts, str(32 * 1024**3)]},
-        {"metric": {"__name__": "node_memory_MemAvailable_bytes", "job": "node", "instance": "secret-main.internal:9100"}, "value": [ts, str(24 * 1024**3)]},
-        {"metric": {"__name__": "up", "job": "node_remote", "instance": "10.99.88.77:9100", "host": "secret-second"}, "value": [ts, "1"]},
-        {"metric": {"__name__": "node_load1", "job": "node_remote", "instance": "10.99.88.77:9100", "host": "secret-second"}, "value": [ts, "0.15"]},
-        {"metric": {"__name__": "node_memory_MemTotal_bytes", "job": "node_remote", "instance": "10.99.88.77:9100", "host": "secret-second"}, "value": [ts, str(32 * 1024**3)]},
-        {"metric": {"__name__": "node_memory_MemAvailable_bytes", "job": "node_remote", "instance": "10.99.88.77:9100", "host": "secret-second"}, "value": [ts, str(30 * 1024**3)]},
+        {"metric": {"__name__": "up", "job": "node", "instance": "secret-main.internal:9100"}, "value": [eval_ts, "1"]},
+        {"metric": {"__name__": "node_load1", "job": "node", "instance": "secret-main.internal:9100"}, "value": [eval_ts, "2.5"]},
+        {"metric": {"__name__": "node_load5", "job": "node", "instance": "secret-main.internal:9100"}, "value": [eval_ts, "2.1"]},
+        {"metric": {"__name__": "node_memory_MemTotal_bytes", "job": "node", "instance": "secret-main.internal:9100"}, "value": [eval_ts, str(32 * 1024**3)]},
+        {"metric": {"__name__": "node_memory_MemAvailable_bytes", "job": "node", "instance": "secret-main.internal:9100"}, "value": [eval_ts, str(24 * 1024**3)]},
+        {"metric": {"__name__": "up", "job": "node_remote", "instance": "10.99.88.77:9100", "host": "secret-second"}, "value": [eval_ts, "1"]},
+        # Second server omits load_1m and timestamp() sample to prove independent 5m/CPU display and unknown scrape age.
+        {"metric": {"__name__": "node_load5", "job": "node_remote", "instance": "10.99.88.77:9100", "host": "secret-second"}, "value": [eval_ts, "0.45"]},
+        {"metric": {"__name__": "node_memory_MemTotal_bytes", "job": "node_remote", "instance": "10.99.88.77:9100", "host": "secret-second"}, "value": [eval_ts, str(32 * 1024**3)]},
+        {"metric": {"__name__": "node_memory_MemAvailable_bytes", "job": "node_remote", "instance": "10.99.88.77:9100", "host": "secret-second"}, "value": [eval_ts, str(30 * 1024**3)]},
     ]
     sample_fs = [
         # Primary root mount plus a smaller overlay alias with a higher avail value:
         # size and avail must stay paired per (device, fstype), never mixed across mounts.
-        {"metric": {"__name__": "node_filesystem_size_bytes", "job": "node", "instance": "secret-main.internal:9100", "mountpoint": "/", "device": "/dev/sda1", "fstype": "ext4"}, "value": [ts, str(300 * 1024**3)]},
-        {"metric": {"__name__": "node_filesystem_avail_bytes", "job": "node", "instance": "secret-main.internal:9100", "mountpoint": "/", "device": "/dev/sda1", "fstype": "ext4"}, "value": [ts, str(75 * 1024**3)]},
-        {"metric": {"__name__": "node_filesystem_size_bytes", "job": "node", "instance": "secret-main.internal:9100", "mountpoint": "/", "device": "overlay-secret", "fstype": "overlay"}, "value": [ts, str(200 * 1024**3)]},
-        {"metric": {"__name__": "node_filesystem_avail_bytes", "job": "node", "instance": "secret-main.internal:9100", "mountpoint": "/", "device": "overlay-secret", "fstype": "overlay"}, "value": [ts, str(180 * 1024**3)]},
+        {"metric": {"__name__": "node_filesystem_size_bytes", "job": "node", "instance": "secret-main.internal:9100", "mountpoint": "/", "device": "/dev/sda1", "fstype": "ext4"}, "value": [eval_ts, str(300 * 1024**3)]},
+        {"metric": {"__name__": "node_filesystem_avail_bytes", "job": "node", "instance": "secret-main.internal:9100", "mountpoint": "/", "device": "/dev/sda1", "fstype": "ext4"}, "value": [eval_ts, str(75 * 1024**3)]},
+        {"metric": {"__name__": "node_filesystem_size_bytes", "job": "node", "instance": "secret-main.internal:9100", "mountpoint": "/", "device": "overlay-secret", "fstype": "overlay"}, "value": [eval_ts, str(200 * 1024**3)]},
+        {"metric": {"__name__": "node_filesystem_avail_bytes", "job": "node", "instance": "secret-main.internal:9100", "mountpoint": "/", "device": "overlay-secret", "fstype": "overlay"}, "value": [eval_ts, str(180 * 1024**3)]},
         # Second server missing avail -> disk_root stays None (unknown), never 0.
-        {"metric": {"__name__": "node_filesystem_size_bytes", "job": "node_remote", "instance": "10.99.88.77:9100", "mountpoint": "/", "device": "/dev/vda1", "fstype": "ext4"}, "value": [ts, str(300 * 1024**3)]},
+        {"metric": {"__name__": "node_filesystem_size_bytes", "job": "node_remote", "instance": "10.99.88.77:9100", "mountpoint": "/", "device": "/dev/vda1", "fstype": "ext4"}, "value": [eval_ts, str(300 * 1024**3)]},
     ]
     sample_cpus = [
-        {"metric": {"job": "node", "instance": "secret-main.internal:9100"}, "value": [ts, "16"]},
-        {"metric": {"job": "node_remote", "instance": "10.99.88.77:9100"}, "value": [ts, "16"]},
+        {"metric": {"job": "node", "instance": "secret-main.internal:9100"}, "value": [eval_ts, "16"]},
+        {"metric": {"job": "node_remote", "instance": "10.99.88.77:9100"}, "value": [eval_ts, "16"]},
+    ]
+    sample_timestamps = [
+        {"metric": {"job": "node", "instance": "secret-main.internal:9100"}, "value": [eval_ts, str(scrape_ts_main)]},
     ]
 
     def fake_prom(query: str) -> list[dict[str, object]]:
+        if query.startswith("timestamp("):
+            return sample_timestamps
         if "node_cpu_seconds_total" in query:
             return sample_cpus
         if "node_filesystem_" in query:
@@ -925,6 +1070,7 @@ def test_telemetry_servers_endpoint_and_ui_isolate_fixtures_redact_instances_and
         return sample_metrics
 
     monkeypatch.setattr(telemetry_router, "_prometheus_vector", fake_prom)
+    monkeypatch.setattr(telemetry_router, "_server_host_ids", lambda: ("host-main", ("host-second",)))
     with _client(app) as client:
         resp = client.get("/api/telemetry/v1/servers")
         assert resp.status_code == 200
@@ -934,10 +1080,14 @@ def test_telemetry_servers_endpoint_and_ui_isolate_fixtures_redact_instances_and
         body = resp.json()
         assert body["availability"] == "ok"
         main_s, second_s = body["result"]["servers"]
-        assert main_s["label"] == "Main server" and main_s["load_1m"] == 2.5 and main_s["cpus"] == 16
+        assert main_s["label"] == "Main server" and main_s["host_id"] == "host-main"
+        assert main_s["observed_at"] == datetime.fromtimestamp(scrape_ts_main, UTC).isoformat().replace("+00:00", "Z")
+        assert main_s["load_1m"] == 2.5 and main_s["cpus"] == 16
         assert main_s["memory"]["used_pct"] == 25.0
         assert main_s["disk_root"]["used_pct"] == 75.0
-        assert second_s["label"] == "Second server" and second_s["load_1m"] == 0.15 and second_s["load_5m"] is None
+        assert second_s["label"] == "Second server" and second_s["host_id"] == "host-second"
+        assert second_s["observed_at"] is None
+        assert second_s["load_1m"] is None and second_s["load_5m"] == 0.45 and second_s["cpus"] == 16
         assert second_s["disk_root"] is None
 
     # 2b. Prometheus outage returns availability=unknown and prometheus_unreachable without raising 500.
@@ -953,7 +1103,8 @@ def test_telemetry_servers_endpoint_and_ui_isolate_fixtures_redact_instances_and
         assert down_body["reason"] == "prometheus_unreachable"
         assert all(s["load_1m"] is None and s["disk_root"] is None for s in down_body["result"]["servers"])
 
-    # 3. UI renderServers renders both servers side-by-side, keeps missing disk as unknown, and attributes tasks per host.
+    # 3. UI renderServers connects cards to telemetry host IDs, displays independent 1m/5m/CPU values,
+    #    keeps missing disk as unknown, and renders separate Prometheus vs telemetry dataset ages.
     dashboards = machinery_path("api/dashboards")
     node_script = r"""
 const assert = require('node:assert/strict');
@@ -965,22 +1116,45 @@ const marker = '<script src="/machinery.js"></script>';
 const after = html.slice(html.indexOf(marker) + marker.length);
 const inline = after.slice(after.indexOf('<script>') + '<script>'.length, after.indexOf('</script>'));
 const body = inline.slice(0, inline.indexOf('\nbindTelemetryPage();'));
-const ui = new Function('Machinery', body + '\nreturn {renderServers};')(M);
+const ui = new Function('Machinery', body + '\nreturn {renderServers, renderServerCard};')(M);
 const serversDoc = JSON.parse(process.argv[2]);
-const tasksDoc = {result: {host_ids: ['host-main', 'host-second'], tasks_truncated: false, tasks: [
-  {task_id: 't1', host_id: 'host-main'}, {task_id: 't2', host_id: 'host-second'}, {task_id: 't3', host_id: 'unknown'},
-]}};
-const capDoc = {result: {settlements_by_host: {'host-main': 10, 'host-second': 2, unknown: 4}}};
-const errDoc = {result: {events_by_host: {'host-main': 40, 'host-second': 6}}};
+const tasksDoc = {
+  provenance: {source: ['telemetry-event.v2:public']},
+  freshness: {events_last_ts: '2026-12-11T10:01:00+00:00'},
+  result: {host_ids: ['host-main', 'host-second'], tasks_truncated: false, tasks: [
+    {task_id: 't1', host_id: 'host-main'}, {task_id: 't2', host_id: 'host-second'}, {task_id: 't3', host_id: 'unknown'},
+  ]},
+};
+const capDoc = {
+  provenance: {source: ['telemetry-event.v2:public']},
+  freshness: {events_last_ts: '2026-12-11T10:02:00+00:00'},
+  result: {settlements_by_host: {'host-main': 10, 'host-second': 2, unknown: 4}},
+};
+const errDoc = {
+  provenance: {source: ['telemetry-event.v2:public']},
+  freshness: {events_last_ts: '2026-12-11T10:03:00+00:00'},
+  result: {events_by_host: {'host-main': 40, 'host-second': 6}},
+};
 const rendered = ui.renderServers(serversDoc, null, tasksDoc, capDoc, errDoc);
 assert.match(rendered, /Main server/);
 assert.match(rendered, /Second server/);
 assert.match(rendered, /prometheus:node_remote/);
-assert.match(rendered, /2\.50 \(1m\) \/ 2\.10 \(5m\) · 16 CPUs/);
-assert.match(rendered, /Root disk \(\/\)<\/span><span class="muted">unknown<\/span>/);
-assert.match(rendered, /host-second/);
+// F5: independent load intervals and CPU counts (even when load_1m is null or load_5m/cpus are null).
+assert.match(rendered, /1m: 2\.50 · 5m: 2\.10 · CPUs: 16/);
+assert.match(rendered, /1m: unknown · 5m: 0\.45 · CPUs: 16/);
+const partialCard = ui.renderServerCard({label: 'Partial', source_job: 'node', scrape_state: 'up', load_1m: 0.15, load_5m: null, cpus: null});
+assert.match(partialCard, /1m: 0\.15 · 5m: unknown · CPUs: unknown/);
+// F4: cards link to telemetry host IDs and matched workload counts; table cross-labels matched servers.
+assert.match(rendered, /Telemetry host: <strong class="mono">host-main<\/strong>/);
+assert.match(rendered, /Telemetry host: <strong class="mono">host-second<\/strong>/);
+assert.match(rendered, /host-second \(Second server\)/);
 assert.match(rendered, /unknown \(unattributed\)/);
 assert.match(rendered, /data-filter-host="host-second"/);
+// F6: separate dataset ages shown for Prometheus health and each telemetry source.
+assert.match(rendered, /Tasks: telemetry-event\.v2:public · latest event 2026-12-11 10:01Z/);
+assert.match(rendered, /Settlements: telemetry-event\.v2:public · latest event 2026-12-11 10:02Z/);
+assert.match(rendered, /Events: telemetry-event\.v2:public · latest event 2026-12-11 10:03Z/);
+assert.match(rendered, /Observation age unknown/);
 """
     ran = subprocess.run(
         ["node", "-e", node_script, str(dashboards / "machinery.js"), json.dumps(body)],

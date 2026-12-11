@@ -36,6 +36,7 @@ from lu_machinery.telemetry import process_report
 from lu_machinery.telemetry import query as telemetry_query
 from lu_machinery.telemetry import reader as telemetry_reader
 
+from .fleet_workers_collect import _placement_servers, _publishable_placement_id
 from .monitor_context import MonitorContext, get_ctx, resolve_context
 from .ops_router import _prometheus_vector as _default_prometheus_vector
 from .project_state_router import BodyTooLargeError, read_json_body_bounded
@@ -419,10 +420,18 @@ def stored_public_failures(ctx: MonitorContext) -> dict[str, Any] | None:
 
 @router.get("/v1/errors")
 async def telemetry_v1_errors(request: Request, hours: int | None = Query(None), since: str | None = Query(None),
-                              host_id: str | None = Query(None), ctx: MonitorContext = Depends(get_ctx)) -> JSONResponse:
-    """Failures in a window by stage and typed code."""
-    return await _answer(request, ctx, lambda read: telemetry_query.errors(read, since=since, hours=hours),
-                         host_id=host_id)
+                              host_id: str | None = Query(None), stage: str | None = Query(None),
+                              failure_code: str | None = Query(None),
+                              ctx: MonitorContext = Depends(get_ctx)) -> JSONResponse:
+    """Failures in a window by stage and typed code, with optional pre-truncation stage/code filtering."""
+    return await _answer(
+        request,
+        ctx,
+        lambda read: telemetry_query.errors(
+            read, since=since, hours=hours, stage=stage, failure_code=failure_code,
+        ),
+        host_id=host_id,
+    )
 
 
 @router.get("/v1/triggers")
@@ -1034,14 +1043,36 @@ _SERVER_FS_QUERY = (
     'job=~"node|node_remote",mountpoint="/"}'
 )
 _SERVER_CPUS_QUERY = 'count by (job, instance) (node_cpu_seconds_total{job=~"node|node_remote",mode="idle"})'
+_SERVER_TS_QUERY = 'timestamp(up{job=~"node|node_remote"})'
 _MAX_PROM_EPOCH_S = 253402300799.0
 
 
-def _unknown_server_slot(server_key: str, label: str, source_job: str) -> dict[str, Any]:
+def _default_server_host_ids() -> tuple[str | None, tuple[str, ...]]:
+    """Resolve opaque telemetry host IDs for the main server and configured placement servers."""
+    main_raw = telemetry_emit._emitter_host_id()
+    main_id = (
+        main_raw
+        if main_raw != telemetry_emit.UNKNOWN_HOST_ID and telemetry_emit.valid_event_host_id(main_raw)
+        else None
+    )
+    configured = _placement_servers()
+    remote_ids = tuple(
+        name for name in (configured or ()) if _publishable_placement_id(name)
+    )
+    return main_id, remote_ids
+
+
+_server_host_ids = _default_server_host_ids
+
+
+def _unknown_server_slot(
+    server_key: str, label: str, source_job: str, *, host_id: str | None = None,
+) -> dict[str, Any]:
     return {
         "server_key": server_key,
         "label": label,
         "source_job": source_job,
+        "host_id": host_id,
         "scrape_state": "unknown",
         "observed_at": None,
         "load_1m": None,
@@ -1053,7 +1084,7 @@ def _unknown_server_slot(server_key: str, label: str, source_job: str) -> dict[s
 
 
 def _parse_prom_sample(row: object) -> tuple[str, str, str, float, float] | None:
-    """Extract (metric_name, job, instance, sample_ts, value) from one Prometheus instant vector item."""
+    """Extract (metric_name, job, instance, eval_ts, value) from one Prometheus instant vector item."""
     if not isinstance(row, dict):
         return None
     metric = row.get("metric")
@@ -1095,13 +1126,21 @@ def _capacity_pair(total: float | None, avail: float | None) -> dict[str, Any] |
 def _server_health_reading(ctx: MonitorContext) -> dict[str, Any]:
     """Read main and second server load, memory, and root disk from loopback Prometheus.
 
-    Scrape labels such as ``instance``, ``host``, and ``device`` are used only for internal
-    grouping and are never returned to callers (OPSEC). Missing metrics stay ``None`` (unknown).
+    Scrape labels such as ``instance``, ``host``, ``device``, and ``fstype`` are used only for internal
+    grouping and are never returned to callers (OPSEC). Observation timestamps come strictly from PromQL
+    ``timestamp()`` sample values (never query evaluation time); missing metrics or timestamps stay ``None``.
     """
     generated_at = _now_z()
+    isolated = ctx.root is not None
+    if isolated and _server_host_ids is _default_server_host_ids:
+        main_host_id: str | None = None
+        remote_host_ids: tuple[str, ...] = ()
+    else:
+        main_host_id, remote_host_ids = _server_host_ids()
+    second_default_host_id = remote_host_ids[0] if len(remote_host_ids) == 1 else None
     default_slots = [
-        _unknown_server_slot("main", "Main server", "node"),
-        _unknown_server_slot("second", "Second server", "node_remote"),
+        _unknown_server_slot("main", "Main server", "node", host_id=main_host_id),
+        _unknown_server_slot("second", "Second server", "node_remote", host_id=second_default_host_id),
     ]
     base: dict[str, Any] = {
         "schema": "telemetry-query.v1",
@@ -1109,7 +1148,7 @@ def _server_health_reading(ctx: MonitorContext) -> dict[str, Any]:
         "generated_at": generated_at,
         "provenance": {"source": ["prometheus:node", "prometheus:node_remote"]},
     }
-    if ctx.root is not None and _prometheus_vector is _default_prometheus_vector:
+    if isolated and _prometheus_vector is _default_prometheus_vector:
         return {
             **base,
             "availability": "unknown",
@@ -1120,6 +1159,7 @@ def _server_health_reading(ctx: MonitorContext) -> dict[str, Any]:
         metrics_vec = _prometheus_vector(_SERVER_METRICS_QUERY)
         fs_vec = _prometheus_vector(_SERVER_FS_QUERY)
         cpus_vec = _prometheus_vector(_SERVER_CPUS_QUERY)
+        ts_vec = _prometheus_vector(_SERVER_TS_QUERY)
     except Exception as exc:
         logger.warning("telemetry server metrics read failed: %s", type(exc).__name__)
         return {
@@ -1132,40 +1172,59 @@ def _server_health_reading(ctx: MonitorContext) -> dict[str, Any]:
     by_target: dict[tuple[str, str], dict[str, float]] = {}
     fs_by_target: dict[tuple[str, str], dict[tuple[str, str], dict[str, float]]] = {}
     ts_by_target: dict[tuple[str, str], float] = {}
+    opaque_label_by_target: dict[tuple[str, str], str] = {}
+    remote_id_set = set(remote_host_ids)
+
+    def _record_opaque_host_match(row: object, key: tuple[str, str]) -> None:
+        if key[0] != "node_remote" or key in opaque_label_by_target or not remote_id_set:
+            return
+        metric = row.get("metric") if isinstance(row, dict) else None
+        raw_host = metric.get("host") if isinstance(metric, dict) else None
+        if isinstance(raw_host, str) and raw_host in remote_id_set:
+            opaque_label_by_target[key] = raw_host
+
     for row in metrics_vec:
         parsed = _parse_prom_sample(row)
         if parsed is None:
             continue
-        name, job, instance, ts, num = parsed
+        name, job, instance, _eval_ts, num = parsed
         key = (job, instance)
         by_target.setdefault(key, {})[name] = num
-        if key not in ts_by_target or ts > ts_by_target[key]:
-            ts_by_target[key] = ts
+        _record_opaque_host_match(row, key)
 
     for row in fs_vec:
         parsed = _parse_prom_sample(row)
         if parsed is None:
             continue
-        name, job, instance, ts, num = parsed
+        name, job, instance, _eval_ts, num = parsed
         metric = row.get("metric") if isinstance(row, dict) else None
         device = str(metric.get("device", "")) if isinstance(metric, dict) else ""
         fstype = str(metric.get("fstype", "")) if isinstance(metric, dict) else ""
         key = (job, instance)
         by_target.setdefault(key, {})
         fs_by_target.setdefault(key, {}).setdefault((device, fstype), {})[name] = num
-        if key not in ts_by_target or ts > ts_by_target[key]:
-            ts_by_target[key] = ts
+        _record_opaque_host_match(row, key)
 
     for row in cpus_vec:
         parsed = _parse_prom_sample(row)
         if parsed is None:
             continue
-        _, job, instance, ts, num = parsed
+        _, job, instance, _eval_ts, num = parsed
         if num > 0 and num.is_integer():
             key = (job, instance)
             by_target.setdefault(key, {})["_cpus"] = num
-            if key not in ts_by_target or ts > ts_by_target[key]:
-                ts_by_target[key] = ts
+
+    for row in ts_vec:
+        parsed = _parse_prom_sample(row)
+        if parsed is None:
+            continue
+        _, job, instance, _eval_ts, sample_ts = parsed
+        if math.isfinite(sample_ts) and 0 < sample_ts <= _MAX_PROM_EPOCH_S:
+            key = (job, instance)
+            by_target.setdefault(key, {})
+            if key not in ts_by_target or sample_ts > ts_by_target[key]:
+                ts_by_target[key] = sample_ts
+            _record_opaque_host_match(row, key)
 
     def _select_root_disk(key: tuple[str, str]) -> dict[str, Any] | None:
         best: dict[str, Any] | None = None
@@ -1175,14 +1234,28 @@ def _server_health_reading(ctx: MonitorContext) -> dict[str, Any]:
                 best = pair
         return best
 
-    def build_slot(server_key: str, label: str, source_job: str, key: tuple[str, str] | None) -> dict[str, Any]:
+    def _bound_remote_host_id(key: tuple[str, str] | None, total_remotes: int) -> str | None:
+        if key is not None and key in opaque_label_by_target:
+            return opaque_label_by_target[key]
+        if len(remote_host_ids) == 1 and total_remotes <= 1:
+            return remote_host_ids[0]
+        return None
+
+    def build_slot(
+        server_key: str,
+        label: str,
+        source_job: str,
+        key: tuple[str, str] | None,
+        *,
+        host_id: str | None,
+    ) -> dict[str, Any]:
         if key is None or key not in by_target:
-            return _unknown_server_slot(server_key, label, source_job)
+            return _unknown_server_slot(server_key, label, source_job, host_id=host_id)
         m = by_target[key]
         up_val = m.get("up")
         scrape_state = "up" if up_val == 1.0 else "down" if up_val == 0.0 else "unknown"
-        ts = ts_by_target.get(key)
-        observed_at = _isoformat_z(datetime.fromtimestamp(ts, UTC)) if ts is not None else None
+        sample_ts = ts_by_target.get(key)
+        observed_at = _isoformat_z(datetime.fromtimestamp(sample_ts, UTC)) if sample_ts is not None else None
         load1 = m.get("node_load1")
         load5 = m.get("node_load5")
         cpus_val = m.get("_cpus")
@@ -1190,6 +1263,7 @@ def _server_health_reading(ctx: MonitorContext) -> dict[str, Any]:
             "server_key": server_key,
             "label": label,
             "source_job": source_job,
+            "host_id": host_id,
             "scrape_state": scrape_state,
             "observed_at": observed_at,
             "load_1m": round(load1, 2) if load1 is not None and load1 >= 0 else None,
@@ -1201,12 +1275,27 @@ def _server_health_reading(ctx: MonitorContext) -> dict[str, Any]:
 
     main_keys = sorted(k for k in by_target if k[0] == "node")
     remote_keys = sorted(k for k in by_target if k[0] == "node_remote")
+    second_key = remote_keys[0] if remote_keys else None
     servers: list[dict[str, Any]] = [
-        build_slot("main", "Main server", "node", main_keys[0] if main_keys else None),
-        build_slot("second", "Second server", "node_remote", remote_keys[0] if remote_keys else None),
+        build_slot("main", "Main server", "node", main_keys[0] if main_keys else None, host_id=main_host_id),
+        build_slot(
+            "second",
+            "Second server",
+            "node_remote",
+            second_key,
+            host_id=_bound_remote_host_id(second_key, len(remote_keys)),
+        ),
     ]
     for idx, key in enumerate(remote_keys[1:], start=2):
-        servers.append(build_slot(f"remote-{idx}", f"Remote server {idx}", "node_remote", key))
+        servers.append(
+            build_slot(
+                f"remote-{idx}",
+                f"Remote server {idx}",
+                "node_remote",
+                key,
+                host_id=_bound_remote_host_id(key, len(remote_keys)),
+            )
+        )
 
     return {
         **base,
