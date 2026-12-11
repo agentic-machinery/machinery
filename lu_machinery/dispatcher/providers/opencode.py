@@ -6,9 +6,15 @@ import json
 import logging
 import math
 import os
+import re
 import stat
 import subprocess
+from collections.abc import Mapping
+from dataclasses import dataclass, field
+from datetime import UTC, date, datetime
+from decimal import Decimal, InvalidOperation
 from pathlib import Path
+from typing import Any
 
 from lu_machinery.agent_runtime.sources_read_only import sources_tool_sets
 from lu_machinery.ai_agent_bridge.routing_guard import SAVANT_MODEL, SAVANT_PROVIDER, savant_request_store
@@ -83,6 +89,166 @@ _BUDGETS = Path(__file__).resolve().parents[2] / "config" / "agent_budgets.yaml"
 _PROBE_TIMEOUT_S = 10.0
 _CONFIG_TIMEOUT_S = 60.0
 
+# Gemini API endpoints (owner order 2026-12-10): Gemini 4 Neon on the paid Gemini API key of one Google AI
+# plan account, so its monthly Gemini API credits pay for the run. One endpoint per account, never pooled.
+# OpenCode's built-in ``google`` provider (@ai-sdk/google) serves the model with tools; its reasoning
+# variants are low, medium and high (the SDK has no xhigh). Author work only: review and advice are refused.
+GEMINI_ENDPOINTS = {"gemini-a": "a", "gemini-b": "b"}
+GEMINI_MODEL_ID = "gemini-4-neon"
+_GEMINI_PROVIDER = "google"
+_GEMINI_VARIANTS = ("low", "medium", "high")
+_GEMINI_DEFAULT_VARIANT = "high"
+_GEMINI_AGENT = "build"
+# The private binding names each account's key file and credit facts; never the key itself.
+_GEMINI_ACCOUNTS_FILE_ENV = "LU_GEMINI_API_ACCOUNTS_FILE"
+_GEMINI_ACCOUNTS_FILE = "gemini_api_accounts.json"
+_GEMINI_KEY_MAX_BYTES = 4096
+# Estimated credit left below which a run is refused: one long run must not reach the paid balance.
+GEMINI_DISPATCH_FLOOR_USD = Decimal("5")
+# Environment names any Google client reads a key from; none reaches a Gemini run (its key is a file reference).
+_GOOGLE_KEY_NAMES = ("GEMINI_API_KEY", "GOOGLE_API_KEY", "GOOGLE_GENERATIVE_AI_API_KEY", "GOOGLE_APPLICATION_CREDENTIALS")
+
+
+@dataclass(frozen=True)
+class GeminiApiBinding:
+    """One account's private binding: where its key is and how much credit it has claimed since when."""
+
+    key_file: Path = field(repr=False)
+    budget_usd: Decimal
+    observed_at: datetime
+    valid_until: date
+
+
+def is_gemini_endpoint(selected: str | None) -> bool:
+    return selected in GEMINI_ENDPOINTS
+
+
+def main_only_endpoint(provider: str | None) -> bool:
+    """Whether ``--provider`` (or, when absent, the configured default) selects a Gemini API endpoint, whose
+    binding and key exist only on main. An endpoint that cannot be resolved is kept on main too; admission
+    refuses it there."""
+    try:
+        return is_gemini_endpoint(endpoint(provider))
+    except ValueError:
+        return True
+
+
+def gemini_api_binding(account: str, environ: Mapping[str, str] | None = None) -> GeminiApiBinding:
+    """The account's entry of the private ``gemini_api_accounts.json``; a value-free ValueError otherwise.
+
+    Format: {"schema_version": 1, "accounts": {"a": {"key_file": "<absolute path>", "budget_usd": 100,
+    "observed_at": "YYYY-MM-DDTHH:MM:SSZ", "valid_until": "YYYY-MM-DD"}, "b": {...}}}. ``budget_usd`` is the
+    credit left as AI Studio's Billing page showed it at ``observed_at`` (an exact UTC instant; spend counts
+    from it), and ``valid_until`` the last day before the earliest included monthly grant expires: after it
+    the credit reads unknown until the binding is refreshed. The key file path is handed to OpenCode as a
+    ``{file:...}`` config reference, so it may not hold a quote, backslash or brace.
+    LU_GEMINI_API_ACCOUNTS_FILE overrides the location.
+    """
+    from lu_machinery.agent_runtime.attempt_boundary import (
+        ClaudeAccountRefused,
+        _read_private_json,
+        _user_config_file,
+    )
+
+    path = _user_config_file(environ, _GEMINI_ACCOUNTS_FILE_ENV, _GEMINI_ACCOUNTS_FILE)
+    try:
+        # The reader's codes are registered under the Claude binding's name (as for codex_accounts.json).
+        data = None if path is None else _read_private_json(path, limit=16384, code="claude_account_binding")
+    except ClaudeAccountRefused as exc:
+        raise ValueError(f"gemini_api_refused: {exc.code.replace('claude_account', 'gemini_api')}") from None
+    if data is None:
+        raise ValueError("gemini_api_refused: gemini_api_binding_missing")
+    try:
+        if (not isinstance(data, dict) or set(data) != {"schema_version", "accounts"}
+                or type(data["schema_version"]) is not int or data["schema_version"] != 1
+                or not isinstance(data["accounts"], dict)
+                or not set(data["accounts"]) <= set(GEMINI_ENDPOINTS.values())):
+            raise ValueError
+        entry = data["accounts"].get(account)
+        if entry is None:
+            raise LookupError
+        if not isinstance(entry, dict) or set(entry) != {"key_file", "budget_usd", "observed_at", "valid_until"}:
+            raise ValueError
+        key_file, budget = entry["key_file"], entry["budget_usd"]
+        observed, valid = entry["observed_at"], entry["valid_until"]
+        if (not isinstance(key_file, str) or not Path(key_file).is_absolute()
+                or any(ord(char) < 32 or ord(char) == 127 or char in '"\\{}' for char in key_file)
+                or type(budget) not in (int, float) or not isinstance(observed, str) or not isinstance(valid, str)):
+            raise ValueError
+        amount = Decimal(str(budget))
+        if not amount.is_finite() or not 0 < amount <= Decimal("1e9"):
+            raise ValueError
+        observed_at = datetime.fromisoformat(observed.replace("Z", "+00:00"))
+        valid_until = date.fromisoformat(valid)
+        if observed_at.tzinfo is None or valid_until < observed_at.astimezone(UTC).date():
+            raise ValueError
+        return GeminiApiBinding(Path(key_file), amount, observed_at.astimezone(UTC), valid_until)
+    except LookupError:
+        raise ValueError(f"gemini_api_refused: account {account} is not bound") from None
+    except (TypeError, ValueError, InvalidOperation):
+        raise ValueError("gemini_api_refused: gemini_api_binding_invalid") from None
+
+
+def _gemini_api_key(binding: GeminiApiBinding) -> str:
+    """The bound key file's one raw key. Keep the path and value out of diagnostics and task records."""
+    from lu_machinery.agent_runtime.attempt_boundary import ClaudeAccountRefused, _read_private_bytes
+
+    try:
+        raw = _read_private_bytes(binding.key_file, limit=_GEMINI_KEY_MAX_BYTES, code="claude_account_binding")
+    except ClaudeAccountRefused as exc:
+        raise ValueError(f"gemini_api_refused: {exc.code.replace('claude_account_binding', 'gemini_api_key')}") from None
+    try:
+        key = (raw or b"").removesuffix(b"\n").removesuffix(b"\r").decode("ascii")
+    except UnicodeDecodeError:
+        key = ""
+    if not key or any(not 33 <= ord(char) <= 126 for char in key):
+        raise ValueError("gemini_api_refused: gemini_api_key_missing_or_malformed")
+    return key
+
+
+def _gemini_role_refusal(spec: TaskSpec) -> str | None:
+    """The route is author work only: a review or advisory typing, or another model, is refused."""
+    from lu_machinery.agent_runtime.model_pause import dispatch_roles
+    from lu_machinery.review.model_catalog import canonical_model_id, load_model_catalog
+
+    if canonical_model_id(spec.model, load_model_catalog()) != GEMINI_MODEL_ID:
+        return f"gemini_api_model_refused: the Gemini API endpoints serve only {GEMINI_MODEL_ID}"
+    # Stored options carry an unused repeatable selector as "[]" (checks._REPEATABLE_SELECTORS).
+    typed = {key: value for key, value in spec.options.items() if value not in ([], "[]", "", None, "None")}
+    roles = dispatch_roles({**typed, "mode": spec.mode})
+    if roles & {"review", "advice", "driving"}:
+        return "gemini_api_role_refused: the Gemini API route takes author work only, never review or advice"
+    if spec.mode != "workspace-write":
+        # OpenCode reads the key file itself (``_gemini_config_dict``); the read-only view hides the host home.
+        return "gemini_api_mode_refused: the Gemini API route runs workspace-write author work only"
+    return None
+
+
+def gemini_credit_refusal(
+    selected: str, environ: Mapping[str, str] | None = None, *, launching_task_id: str | None = None,
+) -> str | None:
+    """Refuse unless the account's estimated credit left is known and at least the floor.
+
+    The key alone proves nothing: once the credits are used up the same key bills the paid balance.
+    ``launching_task_id`` names the run being built: its own pre-launch record has spent nothing yet.
+    """
+    from lu_machinery.common.task_store_paths import tasks_dir
+    from lu_machinery.fleet.prepaid_status import gemini_api_credit_estimate
+
+    account = GEMINI_ENDPOINTS[selected]
+    try:
+        reading = gemini_api_credit_estimate(tasks_dir(), now=datetime.now(UTC), account=account, environ=environ,
+                                             launching_task_id=launching_task_id)
+    except Exception:  # any failure leaves the balance unknown, which refuses
+        reading = {}
+    remaining = reading.get("estimated_remaining_usd")
+    if type(remaining) is not float or not math.isfinite(remaining):
+        return f"opencode_endpoint_balance_unknown: {selected} estimated credit could not be read"
+    if remaining < GEMINI_DISPATCH_FLOOR_USD:
+        return (f"opencode_endpoint_below_floor: {selected} estimated credit ${remaining:.2f} is below the "
+                f"${GEMINI_DISPATCH_FLOOR_USD:.2f} floor")
+    return None
+
 
 class OpenCodeEffortRefused(ValueError):
     """The selected route cannot honor an explicit effort."""
@@ -142,8 +308,14 @@ def _deepseek_variant(selected: str, effort: str | None) -> str:
     or_variant = str(opencode_settings()["openrouter_variant"])
     # Direct variants come from OpenCode's deepseek-flash model metadata. Only the pinned
     # OpenRouter variant carries the provider allow-list when OpenCode applies variant options.
-    allowed_variants = ("low", "high", "max") if selected == "deepseek" else (or_variant,)
-    default_variant = "high" if selected == "deepseek" else or_variant
+    # OpenCode 1.19.6 maps gemini-4-neon's variants to the Gemini API thinking level of the same name.
+    allowed_variants: tuple[str, ...] = (
+        _GEMINI_VARIANTS if is_gemini_endpoint(selected)
+        else ("low", "high", "max") if selected == "deepseek" else (or_variant,)
+    )
+    default_variant = (
+        _GEMINI_DEFAULT_VARIANT if is_gemini_endpoint(selected) else "high" if selected == "deepseek" else or_variant
+    )
     variant = default_variant if effort is None else effort
     if variant not in allowed_variants:
         raise OpenCodeEffortRefused(
@@ -337,18 +509,26 @@ def _remaining_usd(selected: str, key: str) -> float | None:
     return None if module is None else module.prepaid_remaining_usd(selected, timeout_s=_PROBE_TIMEOUT_S)
 
 
-def _config_conflict(resolved: object) -> str | None:
-    """Why OpenCode's resolved config could reach another model or provider route, or None."""
+def _config_conflict(
+    resolved: object, provider: str = "openrouter", block: object = None, route: str | None = None,
+) -> str | None:
+    """Why OpenCode's resolved config could reach another model, provider route or credential, or None.
+
+    ``block`` is the exact provider block the launch sets (default: OpenRouter's); an inherited provider
+    option, such as another API key, base URL or header, makes the resolved block differ.
+    """
+    block = _OPENROUTER_PROVIDER if block is None else block
+    route = MODELS["openrouter"] if route is None else route
     if not isinstance(resolved, dict):
         return "the resolved config could not be read"
-    if resolved.get("enabled_providers") != ["openrouter"]:
+    if resolved.get("enabled_providers") != [provider]:
         return "enabled_providers is overridden"
     if resolved.get("plugin"):
         return "a plugin is configured"
-    if resolved.get("small_model") != MODELS["openrouter"]:
+    if resolved.get("small_model") != route:
         return "small_model is overridden"
-    if (resolved.get("provider") or {}).get("openrouter") != _OPENROUTER_PROVIDER:
-        return "the openrouter provider block is overridden"
+    if (resolved.get("provider") or {}).get(provider) != block:
+        return f"the {provider} provider block is overridden"
     for kind in ("agent", "mode"):
         entries = resolved.get(kind) or {}
         if not isinstance(entries, dict):
@@ -357,16 +537,16 @@ def _config_conflict(resolved: object) -> str | None:
             # Agent options are merged over the model's routing options on every call.
             if not isinstance(entry, dict) or entry.get("options"):
                 return f"{kind} {name!r} sets request options"
-            if name in _PINNED_AGENTS and entry.get("model", MODELS["openrouter"]) != MODELS["openrouter"]:
+            if name in _PINNED_AGENTS and entry.get("model", route) != route:
                 return f"{kind} {name!r} sets another model"
     return None
 
 
-def _resolved_config(env: dict[str, str]) -> object:
-    """OpenCode's resolved config under the OpenRouter launch environment, or None. Never logged."""
+def _resolved_config(env: dict[str, str], content: str = _OPENROUTER_CONFIG) -> object:
+    """OpenCode's resolved config under a launch environment (default: OpenRouter's), or None. Never logged."""
     try:
         done = subprocess.run(
-            ["opencode", "debug", "config"], env={**env, "OPENCODE_CONFIG_CONTENT": _OPENROUTER_CONFIG},
+            ["opencode", "debug", "config"], env={**env, "OPENCODE_CONFIG_CONTENT": content},
             cwd=env.get("HOME") or Path.home(), capture_output=True, text=True, timeout=_CONFIG_TIMEOUT_S, check=False,
         )
     except (OSError, subprocess.SubprocessError):
@@ -424,6 +604,24 @@ def endpoint_refusal(
         _deepseek_variant(selected, effort)
     except OpenCodeEffortRefused as exc:
         return str(exc)
+    if is_gemini_endpoint(selected):
+        try:
+            _gemini_api_key(gemini_api_binding(GEMINI_ENDPOINTS[selected]))
+        except ValueError as exc:
+            return f"opencode_endpoint_no_access: {selected}: {exc}"
+        if worktree is not None:
+            project = _project_config(worktree, repo, sha)
+            if project is None:
+                return f"opencode_endpoint_config_conflict: {selected}: the checkout's OpenCode config could not be read"
+            if project:
+                return f"opencode_endpoint_config_conflict: {selected}: the checkout carries OpenCode config {', '.join(project)}"
+        # Resolved without the key reference: any inherited google provider option (a key, base URL or header)
+        # would bill or reach another account than the selected one.
+        route = _opencode_models()[selected]
+        resolved = _resolved_config(env or {}, json.dumps(_gemini_config_dict(route), separators=(",", ":")))
+        if conflict := _config_conflict(resolved, _GEMINI_PROVIDER, _gemini_provider_block(route), route):
+            return f"opencode_endpoint_config_conflict: {selected}: {conflict}"
+        return gemini_credit_refusal(selected)
 
     import yaml
 
@@ -449,6 +647,78 @@ def endpoint_refusal(
     if remaining < floor:
         return f"opencode_endpoint_below_floor: {selected} balance ${remaining:.2f} is below the ${floor:.2f} floor"
     return None
+
+
+def _agent_rules(env: dict[str, str], cwd: Path) -> object:
+    """OpenCode's effective permission rules for the pinned agent under a launch environment, or None.
+
+    None also when ``opencode run --agent`` would not run that agent: OpenCode 1.19.6 falls back to the default
+    agent, whose rules were never read, when the named one is missing or configured as a subagent; and a
+    configured ``name`` renames it, so the model turn resolves the agent by that other name.
+    """
+    try:
+        done = subprocess.run(
+            ["opencode", "debug", "agent", _GEMINI_AGENT], env=env, cwd=cwd, capture_output=True, text=True,
+            timeout=_CONFIG_TIMEOUT_S, check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    try:
+        agent = json_depth.loads(done.stdout, max_depth=512) if done.returncode == 0 else None
+    except ValueError:
+        return None
+    if not isinstance(agent, dict) or agent.get("name") != _GEMINI_AGENT or agent.get("mode") not in ("primary", "all"):
+        return None
+    return agent.get("permission")
+
+
+def _opencode_wildcard(value: str, pattern: str) -> bool:
+    """OpenCode 1.19.6's ``Wildcard.match``: ``*`` and ``?`` are wildcards, every other character is literal
+    (no ``[...]`` classes), and a trailing `` *`` also matches nothing, so ``task *`` matches ``task``."""
+    value, pattern = value.replace("\\", "/"), pattern.replace("\\", "/")
+    escaped = re.sub(r"[.+^${}()|[\]\\]", lambda found: "\\" + found.group(0), pattern)
+    escaped = escaped.replace("*", ".*").replace("?", ".")
+    if escaped.endswith(" .*"):
+        escaped = escaped[:-3] + "( .*)?"
+    return re.fullmatch(escaped, value, re.DOTALL) is not None
+
+
+def _gemini_subagent_refusal(env: dict[str, str], cwd: Path) -> str | None:
+    """Refuse unless every subagent start is denied in the run's effective permissions.
+
+    OpenCode appends agent-level rules (an operator's included) after the launch's own, and the last rule
+    matching a permission decides, by OpenCode's own wildcard match. So the last rule matching ``task`` must
+    deny every subagent, as OpenCode's own tool-disabling check reads it.
+    """
+    rules = _agent_rules(env, cwd)
+    if not isinstance(rules, list):
+        return "gemini_api_config_refused: OpenCode's pinned agent or its effective permissions could not be confirmed"
+    last: object = None
+    for rule in rules:
+        if isinstance(rule, dict) and isinstance(rule.get("permission"), str) and _opencode_wildcard("task", rule["permission"]):
+            last = rule
+    if not isinstance(last, dict) or last.get("action") != "deny" or last.get("pattern") != "*":
+        return "gemini_api_config_refused: an inherited OpenCode permission can start subagents, whose usage is not metered"
+    return None
+
+
+def _gemini_provider_block(route: str, key_file: Path | None = None) -> dict[str, object]:
+    block: dict[str, object] = {"whitelist": [route.removeprefix(f"{_GEMINI_PROVIDER}/")]}
+    if key_file is not None:
+        # OpenCode substitutes the file's content itself, so the key is in no environment a tool inherits.
+        block["options"] = {"apiKey": f"{{file:{key_file}}}"}
+    return block
+
+
+def _gemini_config_dict(route: str, key_file: Path | None = None) -> dict[str, object]:
+    """Pin every agent, the title call included, to the one model on the one provider the key pays for."""
+    return {
+        "enabled_providers": [_GEMINI_PROVIDER],
+        "model": route,
+        "small_model": route,
+        "agent": {name: {"model": route} for name in _PINNED_AGENTS},
+        "provider": {_GEMINI_PROVIDER: _gemini_provider_block(route, key_file)},
+    }
 
 
 def _workspace_sources_entry(spec: TaskSpec) -> dict[str, object] | None:
@@ -500,10 +770,31 @@ def build(spec: TaskSpec, env: dict[str, str]) -> Invocation:
     child_env = env.copy()
     config = _openrouter_config_dict() if selected == "openrouter" else {}
     assert isinstance(config, dict)
+    if is_gemini_endpoint(selected):
+        if refusal := _gemini_role_refusal(spec) or gemini_credit_refusal(selected, launching_task_id=spec.task_id):
+            raise ValueError(refusal)
+        binding = gemini_api_binding(GEMINI_ENDPOINTS[selected])
+        key = _gemini_api_key(binding)
+        if key.encode("ascii") in spec.prompt_file.read_bytes():
+            raise ValueError("gemini_api_prompt_refused: prompt contains the configured Gemini API credential")
+        # Only the selected account's key reaches OpenCode, as a file reference in its config; no key is in the
+        # environment, which OpenCode's shell tool and every command it runs inherit.
+        config = _gemini_config_dict(models[selected], binding.key_file)
+        child_env = {name: value for name, value in env.items()
+                     if name != "DEEPSEEK_API_KEY" and name not in _GOOGLE_KEY_NAMES}
+        # No saved OpenCode login applies: an empty auth map replaces auth.json, so a saved Google key cannot
+        # bill another account than the selected one (OpenCode 1.19.6 reads OPENCODE_AUTH_CONTENT first).
+        child_env["OPENCODE_AUTH_CONTENT"] = "{}"
+        # A fixed title skips the first-turn title request, whose usage never reaches the step events. The
+        # build agent is pinned, so its effective permissions are the ones checked below.
+        argv += ["--title", "Gemini API run", "--agent", _GEMINI_AGENT]
     if spec.mode == "workspace-write":
         argv.append("--auto")
         sources_entry = _workspace_sources_entry(spec)
         permission = _sources_permission(*sources_tool_sets())
+        if is_gemini_endpoint(selected):
+            # A subagent's child session bills the same key, but its steps never reach this run's usage events.
+            permission["task"] = "deny"
     elif spec.mode == "read-only":
         from lu_machinery.dispatcher.write_boundary import sources_command
 
@@ -529,8 +820,20 @@ def build(spec: TaskSpec, env: dict[str, str]) -> Invocation:
     if config:
         child_env["OPENCODE_CONFIG_CONTENT"] = json.dumps(config, separators=(",", ":"))
     child_env["OPENCODE_PERMISSION"] = json.dumps(permission, separators=(",", ":"))
+    if is_gemini_endpoint(selected) and (refusal := _gemini_subagent_refusal(child_env, spec.worktree)):
+        raise ValueError(refusal)
     argv += ["--", spec.prompt_file.read_text(encoding="utf-8")]
     return Invocation(argv, None, child_env, None)
+
+
+def _sum_tokens(total: Any, step: Any) -> Any:
+    """Add one step's token counts to the run's: integers add, mappings add by key, others keep the last value."""
+    if isinstance(total, dict) and isinstance(step, dict):
+        return {key: _sum_tokens(total[key], step[key]) if key in total and key in step else step.get(key, total.get(key))
+                for key in (*total, *(key for key in step if key not in total))}
+    if type(total) is int and type(step) is int:
+        return total + step
+    return step
 
 
 def parse(stdout: str, stderr: str, returncode: int, final_text: str | None) -> ParsedResult:
@@ -558,7 +861,8 @@ def parse(stdout: str, stderr: str, returncode: int, final_text: str | None) -> 
             if reason not in ("stop", "completed", "tool-calls"):
                 error = error or "opencode terminal failure"
             if isinstance(part.get("tokens"), dict):
-                usage = part["tokens"]
+                # Each step reports its own tokens: the run's usage is their sum.
+                usage = part["tokens"] if usage is None else _sum_tokens(usage, part["tokens"])
         state = part.get("state")
         rejected = ("rejected", "cancelled", "permission_denied", "permission_rejected")
         if kind in ("tool", "tool_use") and isinstance(state, dict) and state.get("status") in rejected:

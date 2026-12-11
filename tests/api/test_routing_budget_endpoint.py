@@ -267,6 +267,8 @@ _ROUTING_BUDGET_TOP_LEVEL_KEYS = frozenset(
         "reset_reserve",
         "api_accounts",
         "codex_api_credit",
+        # Neon Gemini API credit per Google AI plan account (owner order 2026-12-10).
+        "gemini_api_credit",
         "in_flight",
         "recommendation",
         "diagnostics",
@@ -2034,3 +2036,98 @@ def test_startup_warmup_fills_dispatch_routing_budget_key_cold_start_timeout(mon
     state_router._run_state_scan_warmup(ctx)
 
     assert state_helpers.cache_get(key, state_router.ROUTING_BUDGET_TTL_S) is not None
+
+
+def _write_gemini_api_run(tasks: Path, name: str, started: datetime, provider: str = "gemini-a", **overrides) -> None:
+    record = {
+        "schema_version": 2, "task_id": name, "run_nonce": f"fixture-{name}", "agent": "opencode",
+        "provider": provider, "model": "gemini-4-neon-high", "status": "done", "started_at": started.isoformat(),
+        "usage": {"input": 1_000_000, "output": 100_000, "reasoning": 100_000, "cache": {"read": 1_000_000, "write": 0}},
+        "provider_terminal_failure": False,
+        **overrides,
+    }
+    (tasks / f"{name}.json").write_text(json.dumps(record), encoding="utf-8")
+
+
+def test_gemini_api_credit_is_metered_per_account_and_unknown_never_reads_full(monkeypatch, tmp_path):
+    """Defect classes: the two Google accounts' credit pooled or crossed, other routes' runs priced as Gemini
+    spend, an unbound account or an unpriced run shown as credit left, and the Codex estimate changed by the
+    shared scan."""
+    _configure(monkeypatch, tmp_path, [])
+    today = datetime.now(UTC).replace(hour=0, minute=0, second=0, microsecond=0)
+    tasks = _codex_api_credit_fixture(monkeypatch, tmp_path, (today - timedelta(days=1)).date())
+    key_file = tmp_path / "fixture-a.key"
+    key_file.write_text("fixture-gemini-credential\n", encoding="ascii")
+    key_file.chmod(0o600)
+    binding = tmp_path / "gemini_api_accounts.json"
+    def bind(observed_on, valid_until):
+        binding.write_text(json.dumps({"schema_version": 1, "accounts": {"a": {
+            "key_file": str(key_file), "budget_usd": 100, "observed_at": f"{observed_on.isoformat()}T00:00:00Z",
+            "valid_until": valid_until.isoformat()}}}), encoding="utf-8")
+
+    bind(today.date(), today.date() + timedelta(days=30))
+    binding.chmod(0o600)
+    monkeypatch.setenv("LU_GEMINI_API_ACCOUNTS_FILE", str(binding))
+    _write_gemini_api_run(tasks, "neon-a", today)
+    _write_gemini_api_run(tasks, "neon-b", today, provider="gemini-b")
+    _write_gemini_api_run(tasks, "deepseek", today, provider="deepseek")
+    _write_gemini_api_run(tasks, "before-grant", today - timedelta(seconds=2),
+                          finished_at=(today - timedelta(seconds=1)).isoformat())
+    _write_gemini_api_run(tasks, "refused", today, status="failed", usage=None, never_started_reason="fixture")
+    _write_codex_api_run(tasks, "codex-priced", today)
+
+    with _routing_client(tmp_path) as client:
+        def reading() -> dict:
+            state_helpers.cache_invalidate()
+            response = client.get("/api/state/routing-budget")
+            assert response.status_code == 200
+            result = response.json()
+            assert "gemini-a" not in result["api_accounts"]
+            return result
+
+        served = reading()
+        neon = served["gemini_api_credit"]
+        # 1M uncached input x $3 + 1M cached x $0.15 + (100k output + 100k thinking) x $15 per million.
+        assert (neon["a"]["usage_usd"], neon["a"]["estimated_remaining_usd"]) == (6.15, 93.85)
+        assert (neon["a"]["status"], neon["a"]["reference_budget_usd"], neon["a"]["starts_on"]) == (
+            "cool", 100, today.date().isoformat())
+        assert neon["a"]["valid_until"] == (today.date() + timedelta(days=30)).isoformat()
+        assert neon["b"]["balance_probe_state"] == "binding_unavailable"
+        assert neon["b"]["status"] == "unknown" and neon["b"]["estimated_remaining_usd"] is None
+        assert served["codex_api_credit"]["usage_usd"] == 2.62  # the shared scan leaves the Codex estimate as is
+        assert "fixture-gemini-credential" not in json.dumps(served) and str(key_file) not in json.dumps(served)
+
+        _write_gemini_api_run(tasks, "crashed", today, status="failed", usage=None)
+        incomplete = reading()["gemini_api_credit"]["a"]
+        assert (incomplete["balance_probe_state"], incomplete["status"]) == ("incomplete_estimate", "unknown")
+        assert incomplete["estimated_remaining_usd"] is None and incomplete["unpriced_runs"] == 1
+
+        # Past the binding's validity the oldest included grant may have expired: unknown, never credit left.
+        (tasks / "crashed.json").unlink()
+        bind(today.date() - timedelta(days=40), today.date() - timedelta(days=1))
+        expired = reading()["gemini_api_credit"]["a"]
+        assert (expired["balance_probe_state"], expired["status"]) == ("credit_validity_ended", "unknown")
+        assert expired["estimated_remaining_usd"] is None
+
+
+def test_served_gemini_api_row_withdraws_credit_after_validity_or_when_stale():
+    """Defect class (review F4): a snapshot computed before the validity ended, or one past the stale threshold,
+    is served from cache with credit left after the account's grant may have lapsed."""
+    today = datetime.now(UTC).date()
+
+    def row(valid_until):
+        return {"status": "cool", "freshness": "fresh", "age_s": 0.0, "balance_probe_state": "ok",
+                "estimated_remaining_usd": 50.0, "valid_until": valid_until.isoformat()}
+
+    snapshot = {"gemini_api_credit": {"a": row(today - timedelta(days=1)), "b": row(today),
+                                      "c": {"balance_probe_state": "binding_unavailable", "status": "unknown",
+                                            "age_s": None}},
+                "diagnostics": {"data_age_s": 0, "stale_threshold_s": 900}}
+    served = state_router._aged_routing_budget(snapshot, 30, claude_fields={})["gemini_api_credit"]
+    assert (served["a"]["balance_probe_state"], served["a"]["status"], served["a"]["estimated_remaining_usd"]) == (
+        "credit_validity_ended", "unknown", None)
+    assert (served["b"]["status"], served["b"]["estimated_remaining_usd"], served["b"]["age_s"]) == ("cool", 50.0, 30)
+    assert served["c"] == snapshot["gemini_api_credit"]["c"]
+    stale = state_router._aged_routing_budget(snapshot, 1800, claude_fields={})["gemini_api_credit"]["b"]
+    assert (stale["freshness"], stale["status"], stale["estimated_remaining_usd"]) == ("stale", "unknown", None)
+    assert snapshot["gemini_api_credit"]["b"]["estimated_remaining_usd"] == 50.0  # the stored snapshot is unchanged

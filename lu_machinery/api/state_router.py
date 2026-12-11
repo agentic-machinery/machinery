@@ -61,7 +61,11 @@ from lu_machinery.common.repo_root import machinery_path, product_root, state_ro
 from lu_machinery.common.task_store_paths import read_cached_task_record
 from lu_machinery.dispatcher import pool_pace as dispatch_pace
 from lu_machinery.fleet import capacity_pick, credit_lane
-from lu_machinery.fleet.prepaid_status import CODEX_API_ESTIMATE_SOURCE, codex_api_credit_estimate
+from lu_machinery.fleet.prepaid_status import (
+    CODEX_API_ESTIMATE_SOURCE,
+    codex_api_credit_estimate,
+    gemini_api_credit_estimates,
+)
 from lu_machinery.fleet.reset_reserve import (
     RESET_CREDIT_REASONS,
     RESET_CREDIT_SOURCES,
@@ -1343,6 +1347,8 @@ def _compute_dispatch_routing_budget(
     unattributed_in_flight = None if pool_flight is None else pool_flight.get(_UNATTRIBUTED_POOL, 0)
     api_accounts = _build_api_accounts_payload(fresh=fresh_codexbar, health_records=health_records)
     codex_api_credit = codex_api_credit_estimate(resolved_tasks_dir, now=current_time)
+    # One row per Google AI plan account: the Neon Gemini API endpoints' credit (opencode --provider gemini-a|b).
+    gemini_api_credit = gemini_api_credit_estimates(resolved_tasks_dir, now=current_time)
     agents: dict[str, Any] = {}
     # Empty config case: unknown statuses, suppressed rec (no confident pick from absent data)
     if not budgets:
@@ -1449,6 +1455,7 @@ def _compute_dispatch_routing_budget(
             "unattributed_in_flight": unattributed_in_flight,
             "api_accounts": api_accounts,
             "codex_api_credit": codex_api_credit,
+            "gemini_api_credit": gemini_api_credit,
             "in_flight": in_flight_by_agent,
             "recommendation": rec,
             "diagnostics": {
@@ -2187,6 +2194,7 @@ def _compute_dispatch_routing_budget(
         "unattributed_in_flight": unattributed_in_flight,
         "api_accounts": api_accounts,
         "codex_api_credit": codex_api_credit,
+        "gemini_api_credit": gemini_api_credit,
         "in_flight": in_flight_by_agent,
         "recommendation": rec,
         "diagnostics": {
@@ -2795,6 +2803,11 @@ def _aged_routing_budget(
         diagnostics["data_age_s"] = round(reported_age, 1)
         diagnostics["stale"] = bool(diagnostics.get("stale")) or reported_age > threshold
         served["diagnostics"] = diagnostics
+    gemini_api = panel_values.mapping(served.get("gemini_api_credit"))
+    if gemini_api:
+        served["gemini_api_credit"] = {
+            account: _served_gemini_api_row(row, age_s, stale=age_s > threshold) for account, row in gemini_api.items()
+        }
     pool_age = _age_pool_view(served, age_s)
     if isinstance(diagnostics, dict) and "codexbar_freshness" in diagnostics:
         _age_codexbar_sources(served, diagnostics, elapsed_s=age_s, threshold=threshold)
@@ -2809,6 +2822,26 @@ def _aged_routing_budget(
     return _withdraw_routing_authorization(
         served, withdraw_pools=age_s > threshold or not isinstance(served.get("subscriptions"), dict),
     )
+
+
+def _served_gemini_api_row(row: object, age_s: float, *, stale: bool) -> object:
+    """A stored Gemini API credit row as served now: never credit left once its validity ended or it went stale.
+
+    The estimate was computed when the snapshot was; the UTC day may have passed ``valid_until`` since.
+    """
+    if not isinstance(row, dict) or row.get("age_s") is None:
+        return row
+    served = {**row, "age_s": age_s}
+    valid_until = row.get("valid_until")
+    try:
+        ended = not isinstance(valid_until, str) or datetime.now(UTC).date() > date.fromisoformat(valid_until)
+    except ValueError:
+        ended = True
+    if ended:
+        served.update(balance_probe_state="credit_validity_ended", status="unknown", estimated_remaining_usd=None)
+    elif stale:
+        served.update(freshness="stale", status="unknown", estimated_remaining_usd=None)
+    return served
 
 
 def _age_codexbar_sources(
@@ -3202,10 +3235,11 @@ _ROUTING_TIMES = frozenset({
     "generated_at", "window_start", "starts_on", "resets_at", "weekly_resets_at", "fetched_at",
     "last_failure_at", "last_outcome_at", "last_rate_limited_at", "limit_reset", "observed_at", "updated",
     "confirmed_at", "expires_at", "natural_reset_at", "credit_fetched_at", "rate_limits_checked_at", "runs_out_at",
-    "target_at", "price_table_date", "window_started_at", "plan_window_resets_at",
+    "target_at", "price_table_date", "window_started_at", "plan_window_resets_at", "valid_until",
 })
 _ROUTING_CONTAINERS = frozenset({
-    "agents", "api_accounts", "codex_accounts", "agy_accounts", "codex_api_credit", "in_flight", "diagnostics",
+    "agents", "api_accounts", "codex_accounts", "agy_accounts", "codex_api_credit", "gemini_api_credit", "in_flight",
+    "diagnostics",
     "recommendation", "interactive", "agentic_pool", "health", "runtime", "codexbar", "windows", "provider_windows",
     "primary", "secondary", "tertiary", "weekly", "five_hour", "session5h", "auto", "api", "grok_bot", "total", "session",
     "claude_accounts", "a", "b", "claude:a", "claude:b", "codex:a", "codex:b", "fleet_burn", "counts", "5m", "1h", "24h", "7d",
@@ -3227,6 +3261,7 @@ _ROUTING_ENUMS = {
     "balance_probe_state": {
         "ok", "NEED_KEY", "NEED_PROBE", "unknown", "unavailable", "unsupported", "error", "fresh", "stale",
         "binding_unavailable", "invalid_credit_settings", "grant_not_started", "incomplete_estimate",
+        "credit_validity_ended",
     },
     "currency": {"USD", "EUR", "credits"},
     "kind": {"prepaid_credits"},
