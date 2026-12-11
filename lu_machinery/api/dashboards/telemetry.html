@@ -1084,6 +1084,25 @@ function totalFailureCount(errRes) {
   return Array.isArray(errRes.failures) ? errRes.failures.length : null;
 }
 
+function errorsWindowCoverage(errorsDoc) {
+  const denom = errorsDoc?.denominators;
+  const incomplete = denom?.log_complete === false;
+  const considered = typeof denom?.events_considered === "number" && Number.isFinite(denom.events_considered)
+    ? denom.events_considered
+    : null;
+  const missing = incomplete && (considered === null || considered <= 0);
+  const partial = incomplete && !missing;
+  return {incomplete, missing, partial, considered};
+}
+
+function formatWindowCount(value, coverage) {
+  if (typeof value !== "number" || !Number.isFinite(value) || coverage?.missing) {
+    return "unknown";
+  }
+  const formatted = value.toLocaleString();
+  return coverage?.partial ? `${formatted} observed` : formatted;
+}
+
 function sumNumericValues(obj) {
   if (!obj || typeof obj !== "object") return null;
   let total = 0;
@@ -1128,7 +1147,7 @@ function renderFilterableKvCard(title, obj, options = {}) {
   const items = shown.map(renderEntry).join("");
   const activeInRest = Boolean(active && rest.some(([k]) => k === active));
   const extra = rest.length
-    ? `<details class="more-filters"${activeInRest ? " open" : ""}><summary class="muted">Show +${rest.length} more</summary><ul class="kv-list">${rest.map(renderEntry).join("")}</ul></details>`
+    ? `<details${activeInRest ? " open" : ""}><summary class="muted">Show +${rest.length} more</summary><ul class="kv-list">${rest.map(renderEntry).join("")}</ul></details>`
     : "";
   return `<div class="summary-card"><h3>${escapeHtml(title)}</h3><ul class="kv-list">${items}</ul>${extra}</div>`;
 }
@@ -1177,43 +1196,32 @@ function renderErrors(errorsDoc, errorsError, capacityDoc, capacityError, filter
   const capKnown = Boolean(capRes && capRes.state !== "unknown" && typeof capRes.constraint_recorded === "number");
   const tasksTotal = state.tasksDoc?.result?.total_tasks;
   const delegatedVal = typeof errRes.delegated === "number" && Number.isFinite(errRes.delegated) ? errRes.delegated : null;
-  const logIncomplete = errorsDoc.denominators?.log_complete === false;
-  const logLoss = errorsDoc.denominators?.log_loss && typeof errorsDoc.denominators.log_loss === "object"
-    ? errorsDoc.denominators.log_loss
-    : null;
-  const hasCoverageSignal = Boolean(
-    (typeof errorsDoc.denominators?.events_read === "number" && errorsDoc.denominators.events_read > 0)
-    || (logLoss && Object.values(logLoss).some(v => v !== null)),
-  );
-  const coverageMissing = logIncomplete && !hasCoverageSignal;
+  const coverage = errorsWindowCoverage(errorsDoc);
+  const coverageMissing = coverage.missing;
 
   const failCardTone = (totalFailures === null || coverageMissing)
     ? "warn"
-    : totalFailures > 0 ? "bad" : (logIncomplete ? "warn" : "ok");
-  const failCardVal = (totalFailures === null || coverageMissing)
-    ? "unknown"
-    : (logIncomplete ? `${totalFailures.toLocaleString()} observed` : totalFailures.toLocaleString());
+    : totalFailures > 0 ? "bad" : (coverage.partial ? "warn" : "ok");
+  const failCardVal = formatWindowCount(totalFailures, coverage);
   const failCardSub = coverageMissing
-    ? "Telemetry coverage unknown (no events or loss counters)"
+    ? "Telemetry coverage unknown (no events in window, log incomplete)"
     : topStage
-      ? `Top stage: ${escapeHtml(STAGE_LABELS[topStage[0]] || topStage[0])} (${escapeHtml(topStage[1])})${logIncomplete ? " · log incomplete" : ""}`
-      : (totalFailures === 0 ? (logIncomplete ? "Observed only — telemetry log incomplete" : "No failures observed") : "Stage breakdown unavailable");
+      ? `Top stage: ${escapeHtml(STAGE_LABELS[topStage[0]] || topStage[0])} (${escapeHtml(topStage[1])})${coverage.partial ? " · log incomplete" : ""}`
+      : (totalFailures === 0 ? (coverage.partial ? "Observed only — telemetry log incomplete" : "No failures observed") : "Stage breakdown unavailable");
 
-  const unknownCardTone = (unknownTotal === null || coverageMissing || logIncomplete || unknownTotal > 0) ? "warn" : "ok";
-  const unknownCardVal = (unknownTotal === null || coverageMissing)
-    ? "unknown"
-    : (logIncomplete ? `${unknownTotal.toLocaleString()} observed` : unknownTotal.toLocaleString());
+  const unknownCardTone = (unknownTotal === null || coverageMissing || coverage.partial || unknownTotal > 0) ? "warn" : "ok";
+  const unknownCardVal = formatWindowCount(unknownTotal, coverage);
   const unknownCardSub = coverageMissing
-    ? "Telemetry coverage unknown (log incomplete)"
+    ? "Telemetry coverage unknown (no events in window, log incomplete)"
     : topUnknownReason
-      ? `Top reason: ${escapeHtml(topUnknownReason[0])} (${escapeHtml(topUnknownReason[1])})${logIncomplete ? " · log incomplete" : ""}`
-      : (unknownTotal === 0 ? (logIncomplete ? "Observed only — telemetry log incomplete" : "All outcomes classified") : "Reason unavailable");
+      ? `Top reason: ${escapeHtml(topUnknownReason[0])} (${escapeHtml(topUnknownReason[1])})${coverage.partial ? " · log incomplete" : ""}`
+      : (unknownTotal === 0 ? (coverage.partial ? "Observed only — telemetry log incomplete" : "All outcomes classified") : "Reason unavailable");
 
   const topCauseVal = topCode
     ? escapeHtml(topCode[0])
-    : (coverageMissing ? "unknown" : logIncomplete ? "unknown (log incomplete)" : (totalFailures === 0 ? "None" : "unknown"));
+    : (coverageMissing ? "unknown" : coverage.partial ? "unknown (log incomplete)" : (totalFailures === 0 ? "None" : "unknown"));
   const topCauseSub = topCode
-    ? `${escapeHtml(topCode[1])} occurrence${topCode[1] === 1 ? "" : "s"}${logIncomplete ? " (observed)" : ""}`
+    ? `${escapeHtml(topCode[1])} occurrence${topCode[1] === 1 ? "" : "s"}${coverage.partial ? " (observed)" : ""}`
     : (coverageMissing
       ? "Telemetry coverage unknown"
       : (typeof tasksTotal === "number" ? `${escapeHtml(tasksTotal.toLocaleString())} tasks in window` : "Task total unknown"));
@@ -1275,29 +1283,42 @@ function renderErrors(errorsDoc, errorsError, capacityDoc, capacityError, filter
   })();
 
   const reviewAndDelegated = (() => {
+    if (coverageMissing) return null;
     const merged = {};
     if (errRes.review_outcomes && typeof errRes.review_outcomes === "object") {
-      for (const [k, v] of Object.entries(errRes.review_outcomes)) merged[k] = v;
+      for (const [k, v] of Object.entries(errRes.review_outcomes)) {
+        merged[k] = typeof v === "number" ? formatWindowCount(v, coverage) : v;
+      }
     }
-    merged.delegated = delegatedVal === null ? "unknown" : delegatedVal;
+    merged.delegated = delegatedVal === null ? "unknown" : formatWindowCount(delegatedVal, coverage);
     return merged;
   })();
 
   const cards = `<div class="summary-grid">`
     + renderFilterableKvCard("Where: failures by stage (click to filter)", errRes.failures_by_stage, {
-      emptyText: "No failures in window.",
+      emptyText: coverageMissing
+        ? "Unknown (telemetry log incomplete, no events in window)."
+        : (coverage.partial ? "None observed (telemetry log incomplete)." : "No failures in window."),
       attr: "data-filter-failure-stage",
       active: filterStage,
       labelFor: k => STAGE_LABELS[k] || k,
     })
     + renderFilterableKvCard("Why: failures by code (click to filter)", errRes.failures_by_code, {
-      emptyText: "No failure codes in window.",
+      emptyText: coverageMissing
+        ? "Unknown (telemetry log incomplete, no events in window)."
+        : (coverage.partial ? "None observed (telemetry log incomplete)." : "No failure codes in window."),
       attr: "data-filter-failure-code",
       active: filterCode,
       maxItems: 10,
     })
     + capCard
-    + renderKvCard("Unknown outcomes (stage & reason)", unknownCombined, "No unknown outcomes.")
+    + renderKvCard(
+      "Unknown outcomes (stage & reason)",
+      unknownCombined,
+      coverageMissing
+        ? "Unknown (telemetry log incomplete, no events in window)."
+        : (coverage.partial ? "None observed (telemetry log incomplete)." : "No unknown outcomes."),
+    )
     + renderKvCard("Review outcomes & delegated", reviewAndDelegated, "No review outcomes.")
     + renderKvCard("Settlements by server", capRes?.settlements_by_host, "No settlements in window.")
     + `</div>`;
@@ -1344,9 +1365,11 @@ function renderErrors(errorsDoc, errorsError, capacityDoc, capacityError, filter
       + ` <button type="button" class="retry" data-retry-failure-filter>Retry filter</button>`
       + `${hasFilter ? "" : ' <button type="button" class="retry" data-clear-failure-filter>Clear filter</button>'}</div>`
     : "";
+  const headingCount = serverFiltered ? countTotal : (totalFailures ?? failures.length);
+  const headingCountText = formatWindowCount(headingCount, coverage);
   const heading = countTotal > visibleFailures.length && (!hasFilter || serverFiltered)
-    ? `Recent ${serverFiltered ? "matching " : ""}failures (showing newest ${visibleFailures.length} of ${countTotal})`
-    : `Recent ${serverFiltered ? "matching " : ""}failures (${serverFiltered ? countTotal : (totalFailures ?? failures.length)})`;
+    ? `Recent ${serverFiltered ? "matching " : ""}failures (showing newest ${visibleFailures.length} of ${headingCountText})`
+    : `Recent ${serverFiltered ? "matching " : ""}failures (${headingCountText})`;
   const rows = visibleFailures.map(item => {
     const taskCell = item.task_id
       ? td(`<button type="button" class="link-btn mono" data-select-task="${escapeHtml(item.task_id)}">${escapeHtml(item.task_id)}</button>`)
@@ -1693,17 +1716,17 @@ function renderChips() {
   if (typeof totalTasks === "number") {
     chips.push(chip("#tasks", totalTasks, `task${totalTasks === 1 ? "" : "s"}`));
   }
-  const errDenom = state.errorsDoc?.denominators;
-  const errIncomplete = errDenom?.log_complete === false;
-  const errHasSignal = Boolean(
-    (typeof errDenom?.events_read === "number" && errDenom.events_read > 0)
-    || (errDenom?.log_loss && Object.values(errDenom.log_loss).some(v => v !== null)),
-  );
+  const errCov = errorsWindowCoverage(state.errorsDoc);
   const totalFailures = totalFailureCount(state.errorsDoc?.result);
-  if (errIncomplete && !errHasSignal) {
+  if (errCov.missing) {
     chips.push(chip("#errors", "unknown", "failures", "warn"));
   } else if (typeof totalFailures === "number") {
-    chips.push(chip("#errors", totalFailures, `failure${totalFailures === 1 ? "" : "s"}`, totalFailures ? "bad" : (errIncomplete ? "warn" : "")));
+    chips.push(chip(
+      "#errors",
+      formatWindowCount(totalFailures, errCov),
+      `failure${totalFailures === 1 ? "" : "s"}`,
+      totalFailures ? "bad" : (errCov.partial ? "warn" : ""),
+    ));
   }
   const capRes = state.capacityDoc?.result;
   if (capRes) {

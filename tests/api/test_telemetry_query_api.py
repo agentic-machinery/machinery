@@ -954,7 +954,7 @@ const marker = '<script src="/machinery.js"></script>';
 const after = html.slice(html.indexOf(marker) + marker.length);
 const inline = after.slice(after.indexOf('<script>') + '<script>'.length, after.indexOf('</script>'));
 const body = inline.slice(0, inline.indexOf('\nbindTelemetryPage();'));
-const ui = new Function('Machinery', body + '\nreturn {state, sectionAgeLabel, renderTrace, renderTasks, renderErrors, renderDeployCheck, renderProcessReport, displayAgent};')(M);
+const ui = new Function('Machinery', body + '\nreturn {state, sectionAgeLabel, renderTrace, renderTasks, renderErrors, renderChips, renderDeployCheck, renderProcessReport, displayAgent};')(M);
 
 function cellsByLabel(fragment, label) {
   const results = [];
@@ -1116,8 +1116,9 @@ assert.match(deployUnknownHtml, /Source: telemetry-event\.v2:public/);
 assert.deepEqual(cellsByLabel(deployUnknownHtml, 'Judged').map(c => c.text), ['unknown', 'unknown']);
 assert.deepEqual(cellsByLabel(deployUnknownHtml, 'Failed').map(c => c.text), ['unknown', 'unknown']);
 
-// F13: Missing telemetry coverage (empty store, log_complete=false, no loss counters) stays unknown (never green 0).
-const missingCovHtml = ui.renderErrors({
+// F13a: Missing telemetry coverage (empty store, log_complete=false) keeps cards, heading, and chip unknown (never 0).
+const stripTags = s => s.replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim();
+const missingCovDoc = {
   caller_scope: 'trusted',
   provenance: {source: ['telemetry-event.v2:public']},
   freshness: {events_last_ts: null, dataset_last_ts: null},
@@ -1127,13 +1128,42 @@ const missingCovHtml = ui.renderErrors({
     review_outcomes: {approved: 0, changes_requested: 0, unrecorded: 0}, delegated: 0,
     failures_total: 0, filter: {stage: null, failure_code: null}, failures: [],
   },
-}, null, null, null);
+};
+const missingCovHtml = ui.renderErrors(missingCovDoc, null, null, null);
 assert.doesNotMatch(missingCovHtml, /kpi-card ok/);
 assert.doesNotMatch(missingCovHtml, /All outcomes classified/);
 assert.match(missingCovHtml, /Telemetry coverage unknown/);
+assert.match(stripTags(missingCovHtml), /Recent failures \(unknown\)/);
+assert.doesNotMatch(stripTags(missingCovHtml), /Recent failures \(0\)/);
+ui.state.errorsDoc = missingCovDoc;
+const missingCovChipText = stripTags(ui.renderChips());
+assert.match(missingCovChipText, /\bunknown failures\b/);
+assert.doesNotMatch(missingCovChipText, /\b0(?:\s+observed)? failures\b/);
 
-// F13b: Incomplete log with observed events labels counts as observed (never green ok / All outcomes classified).
-const partialCovHtml = ui.renderErrors({
+// F13b: Older retained event outside selected window (events_read=1, events_considered=0, log_complete=false) stays unknown.
+const outsideWindowDoc = {
+  caller_scope: 'trusted',
+  provenance: {source: ['telemetry-event.v2:public']},
+  freshness: {events_last_ts: '2026-12-11T02:00:00+00:00', dataset_last_ts: null},
+  denominators: {events_read: 1, events_considered: 0, log_complete: false, log_loss: {public: {dropped: {}, emit_errors: 0, last_loss_at: null}}},
+  result: {
+    failures_by_stage: {}, failures_by_code: {}, unknown_by_stage: {}, unknown_by_reason: {},
+    review_outcomes: {approved: 0, changes_requested: 0, unrecorded: 0}, delegated: 0,
+    failures_total: 0, filter: {stage: null, failure_code: null}, failures: [],
+  },
+};
+const outsideWindowHtml = ui.renderErrors(outsideWindowDoc, null, null, null);
+assert.doesNotMatch(outsideWindowHtml, /kpi-card ok/);
+assert.doesNotMatch(outsideWindowHtml, /0 observed/);
+assert.match(outsideWindowHtml, /Telemetry coverage unknown/);
+assert.match(stripTags(outsideWindowHtml), /Recent failures \(unknown\)/);
+ui.state.errorsDoc = outsideWindowDoc;
+const outsideWindowChipText = stripTags(ui.renderChips());
+assert.match(outsideWindowChipText, /\bunknown failures\b/);
+assert.doesNotMatch(outsideWindowChipText, /\b0(?:\s+observed)? failures\b/);
+
+// F13c: Incomplete log with observed events in selected window labels cards, heading, and chip as observed (never green ok).
+const partialCovDoc = {
   caller_scope: 'trusted',
   provenance: {source: ['telemetry-event.v2:public']},
   freshness: {events_last_ts: '2026-12-11T10:00:00+00:00', dataset_last_ts: '2026-12-11T10:00:00+00:00'},
@@ -1143,9 +1173,14 @@ const partialCovHtml = ui.renderErrors({
     review_outcomes: {approved: 0, changes_requested: 0, unrecorded: 0}, delegated: 0,
     failures_total: 0, filter: {stage: null, failure_code: null}, failures: [],
   },
-}, null, null, null);
+};
+const partialCovHtml = ui.renderErrors(partialCovDoc, null, null, null);
 assert.doesNotMatch(partialCovHtml, /All outcomes classified/);
 assert.match(partialCovHtml, /0 observed/);
+assert.match(stripTags(partialCovHtml), /Recent failures \(0 observed\)/);
+ui.state.errorsDoc = partialCovDoc;
+const partialCovChipText = stripTags(ui.renderChips());
+assert.match(partialCovChipText, /\b0 observed failures\b/);
 
 // F14: Process report shows model_stats read time on header, model_stats metric rows, and model_stats bottleneck.
 const procHtml = ui.renderProcessReport({
@@ -1194,9 +1229,14 @@ const manyCodesHtml = ui.renderErrors({
     failures_total: 148, filter: {stage: null, failure_code: null}, failures: [],
   },
 }, null, null, null);
-assert.match(manyCodesHtml, /data-filter-failure-code="ci:failure"/);
-assert.match(manyCodesHtml, /data-filter-failure-code="ci:timed_out"/);
-assert.match(manyCodesHtml, /<details[^>]*class="more-filters"/);
+const disclosureMatches = [...manyCodesHtml.matchAll(/<details\b[^>]*>([\s\S]*?)<\/details>/g)];
+assert.equal(disclosureMatches.length, 1);
+const disclosureBody = disclosureMatches[0][1];
+assert.match(disclosureBody, /data-filter-failure-code="ci:failure"/);
+assert.match(disclosureBody, /data-filter-failure-code="ci:timed_out"/);
+const outsideDisclosure = manyCodesHtml.replace(/<details\b[^>]*>[\s\S]*?<\/details>/g, '');
+assert.doesNotMatch(outsideDisclosure, /data-filter-failure-code="ci:failure"/);
+assert.doesNotMatch(outsideDisclosure, /data-filter-failure-code="ci:timed_out"/);
 """
     ran = subprocess.run(
         ["node", "-e", node_script, str(dashboards / "machinery.js")],
