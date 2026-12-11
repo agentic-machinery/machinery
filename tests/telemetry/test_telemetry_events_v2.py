@@ -131,6 +131,12 @@ def service_without_host_id(projected_binding: Path, monkeypatch: pytest.MonkeyP
     return "host-gamma"
 
 
+def _fresh_segment_cache(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Parametrized cases write same-sized segments at a reused path within one clock tick; the process-wide segment
+    cache keys on (path, device, inode, size, mtime), so a case could read the previous case's events."""
+    monkeypatch.setattr(reader, "_SEGMENTS", reader._SegmentCache())
+
+
 def _emit_group(group: str, batch_state: Path) -> None:
     head = "a" * 40
     if group == "dispatch-settlement":
@@ -157,11 +163,12 @@ def _emit_group(group: str, batch_state: Path) -> None:
 @pytest.mark.parametrize("group", ["dispatch-settlement", "admission-refusal", "review-round", "ci-result",
                                    "pr-landed"])
 def test_emitter_group_names_its_server_without_a_bound_host_id(
-    batch_state: Path, service_without_host_id: str, group: str,
+    batch_state: Path, service_without_host_id: str, group: str, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Defect class: an emitter group (dispatcher and worker settlements, admission refusals, verdict recording,
     the merge-queue keeper, merged closeout) writes ``host_id: unknown`` because its process has no host ID in its
     binding or environment, while the driver that started it resolves the server through the launcher identity."""
+    _fresh_segment_cache(monkeypatch)
     _emit_group(group, batch_state)
     events = [event for scope in emit_mod.SCOPES for event in reader.events(batch_state, scope, today=NOW, repos=REPOS)]
     assert [event["host_id"] for event in events] == [service_without_host_id]
@@ -175,10 +182,11 @@ def test_emitter_group_names_its_server_without_a_bound_host_id(
     ({"placement": {"server": "peer.example"}}, "unknown"),
 ])
 def test_task_events_name_the_server_the_task_ran_on(
-    batch_state: Path, projected_binding: Path, placement: dict, expected: str,
+    batch_state: Path, projected_binding: Path, placement: dict, expected: str, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Defect class: a placed task's settlement and review events, written by main, name main (or a server name
     that is no opaque ID) instead of the placement server it ran on; a main run must keep the emitter's ID."""
+    _fresh_segment_cache(monkeypatch)
     record = _record(**placement)
     assert emit_mod.emit_settlement(record, batch_state) == "written"
     review = emit_mod.review_round_event(record, pr=1, reviewed_sha="b" * 40, review_round=1, verdict="APPROVED",
