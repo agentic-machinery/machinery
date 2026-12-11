@@ -159,6 +159,92 @@ def test_bound_attempt_cannot_spend_an_exhausted_branch_pr_budget(attempt, tmp_p
     launch.assert_called_once()
 
 
+AUTHOR_MODEL = ("--review-author-model", "claude-opus-5-5")
+
+
+@pytest.fixture
+def exhausted_branch(tmp_path, monkeypatch):
+    """A branch whose three charged review rounds used its budget; returns the budget gate and launch mocks."""
+    from lu_machinery.dispatcher import review_attempt
+    from lu_machinery.review import record_cf_verdict as recorder
+
+    monkeypatch.setenv("LU_TASKS_DIR", str(tmp_path / "tasks"))
+    tasks = tmp_path / "tasks"
+    tasks.mkdir()
+    for index in range(3):
+        (tasks / f"prior-{index}.json").write_text(json.dumps(dict(
+            task_id=f"prior-{index}", schema_version=2, repository="example/public", status="failed",
+            mode="read-only", review_profile="infra", review_branch="review/target",
+            worktree_base_sha=str(index + 1) * 40,
+        )))
+    monkeypatch.setattr(recorder, "_open_pr_number", lambda *_: None)
+    budget = Mock(wraps=checks.check_review_budget)
+    monkeypatch.setattr(checks, "check_review_budget", budget)
+    (tmp_path / ".git").mkdir()
+    monkeypatch.setattr(git, "resolve_repo", lambda *_: (tmp_path, dict(key="public", github="example/public")))
+    monkeypatch.setattr(git, "review_branch_start", lambda *a, **k: "a" * 40)
+    monkeypatch.setattr(git, "worktree_plan", lambda *a, **k: (tmp_path / "checkout", "codex/review", "a" * 40))
+    monkeypatch.setattr(git, "create_worktree", Mock())
+    monkeypatch.setattr(checks, "check_branch_author_families", lambda *a: None)
+    monkeypatch.setattr(checks, "check_resources", lambda _: None)
+    monkeypatch.setattr(worker, "settle_left_worktrees", lambda: None)
+    monkeypatch.setattr(review_attempt, "admit", lambda *a: {})
+    launch = Mock()
+    monkeypatch.setattr(worker, "start", launch)
+    return SimpleNamespace(budget=budget, launch=launch)
+
+
+def test_seat_only_review_is_not_refused_by_an_exhausted_branch_budget(exhausted_branch, capsys):
+    """Defect class: an editorial pin typed only by the author model is refused by a budget it never spends (#2499).
+
+    The recorder charges no round for it (#2493), so the gate that guards rounds must not run for it.
+    """
+    assert invoke([], "--branch", "review/target", *AUTHOR_MODEL) == 0, capsys.readouterr().err
+    exhausted_branch.budget.assert_not_called()
+    exhausted_branch.launch.assert_called_once()
+
+
+@pytest.mark.parametrize("flags", [
+    ("--review-profile", "infra"),
+    ("--risk", "low"),
+    ("--review-mode", "cross_family"),
+    ("--require-review-verdict",),
+], ids=["review-profile", "risk", "review-mode", "require-review-verdict"])
+def test_review_of_record_with_author_model_still_meets_the_budget_gate(exhausted_branch, capsys, flags):
+    """Defect class: the seat-only exemption lets a review of record, which charges a round, past a spent budget."""
+    assert invoke([], "--branch", "review/target", *flags, *AUTHOR_MODEL) == 2
+    assert "REVIEW_BUDGET_EXHAUSTED" in capsys.readouterr().err
+    exhausted_branch.budget.assert_called_once()
+    exhausted_branch.launch.assert_not_called()
+
+
+@pytest.mark.parametrize(("flags", "seat_only"), [
+    (AUTHOR_MODEL, True),
+    ((), False),
+    (("--review-profile", "infra"), False),
+    ((*AUTHOR_MODEL, "--pr", "42"), False),
+    ((*AUTHOR_MODEL, "--review-profile", "infra"), False),
+    ((*AUTHOR_MODEL, "--risk", "low"), False),
+    ((*AUTHOR_MODEL, "--review-mode", "cross_family"), False),
+    ((*AUTHOR_MODEL, "--require-review-verdict"), False),
+    ((*AUTHOR_MODEL, "--language-lane", "uk"), False),
+    ((*AUTHOR_MODEL, "--subject-seat", "grok"), False),
+    ((*AUTHOR_MODEL, "--subject-family", "xai"), False),
+    ((*AUTHOR_MODEL, "--review-id", "r", "--attempt-id", "a", "--review-attempt", "manifest.yaml"), False),
+], ids=["author-model-only", "no-flags", "profile-only", "pr", "review-profile", "risk", "review-mode",
+        "require-review-verdict", "language-lane", "subject-seat", "subject-family", "review-attempt"])
+def test_only_the_author_model_alone_counts_as_a_seat_only_review(flags, seat_only):
+    """Defect class: a flag the recorder charges a round for, under its argument name, is taken as seat-only.
+
+    The record stores --risk, --subject-seat and --subject-family under other names (``review_risk``,
+    ``review_subject_seats``, ``review_subject_families``), so stripping only the author model from the
+    arguments and asking ``review_typed`` would ungate runs the recorder still charges.
+    """
+    args = cli.build_parser().parse_args(["dispatch", "--agent", "sol", "--model", CURRENT_SOL, "--prompt", "Review",
+                                          "--branch", "review/target", *flags])
+    assert cli._seat_only_review(args) is seat_only
+
+
 @pytest.mark.parametrize("suffix", [".jsonl", ".jsonl.sha256", ".mcp.json", ".codex-home", ".agy-home"])
 def test_legacy_artifact_spends_attempt_even_without_task_record(attempt, tmp_path, suffix, capsys):
     """Defect class: a receipt artifact left without a task record lets the attempt id run twice."""

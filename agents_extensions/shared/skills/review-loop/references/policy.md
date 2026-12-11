@@ -118,8 +118,12 @@ a test finding (rule 6, category `tests`) blocks without a trigger.
 ## 4. Convergence
 
 The default cap is three charged rounds per PR at every tier that requires review.
-Repository overrides live in `review_budget_policy.yaml`. A dispatch reserves a round at its
-head. A recognized verdict charges that head before publication. A completed review with a nonempty reply also charges its head, including
+Repository overrides live in `review_budget_policy.yaml`. Only a review of record charges a
+round: a dispatch that names its PR or review settings (`--pr`, `--review-profile`, `--risk`,
+`--review-mode`, `--require-review-verdict` and the like) reserves a round at its head. A dispatch
+typed only by `--review-author-model`, as an editorial or audit pin that picks a cross-family
+reader, charges and reserves none and the budget never refuses it. A recognized
+verdict charges that head before publication. A completed review with a nonempty reply also charges its head, including
 when its verdict cannot be parsed. A settled attempt releases its reservation when the record
 shows it yielded no verdict or completed review. Active attempts and unverifiable results keep
 their reservation. The clean base merge, the repair round and the capability failure under
