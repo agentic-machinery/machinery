@@ -438,6 +438,7 @@ tests/guardrails/test_delegate_ownership_identity.py
 tests/guardrails/test_guardrails_timeouts.py
 tests/guardrails/test_worktree_containment_bare.py
 tests/helpers/test_github_helper_import_boundary.py
+tests/hooks/test_guard_primary_write_variables.py
 tests/hooks/test_hook_timing_and_profile.py
 tests/hooks/test_interpreter_rule.py
 tests/hooks/test_primary_dirt_audit_writer.py

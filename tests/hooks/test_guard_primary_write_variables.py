@@ -1,0 +1,450 @@
+"""Shell-variable write targets in the primary-checkout write guard (#2497).
+
+Drives the hook's real entry point against a fresh primary checkout on ``main``
+with a registered dispatch worktree, covering three defect classes:
+
+* provably safe variable target refused (AC-01): a single literal assignment
+  earlier in the same ``&&`` chain, or a variable kept known across a command
+  word that expands to a known plain executable path containing ``/``;
+* unresolvable or attack-class target allowed (AC-01 / AC-03): chain-boundary
+  escapes, command wrappers (literal or variable-named, with or without
+  interleaved redirects), ``readonly``/``declare``/``typeset``/``local``,
+  variable re-assignment, dynamic/quoted clobberers, and backgrounded lists;
+* refusal hides the unresolved expansion or an accepted way to write the same
+  file (AC-02).
+"""
+
+from __future__ import annotations
+
+import importlib.util
+import io
+import json
+import os
+import subprocess
+import sys
+import tempfile
+from collections.abc import Iterator
+from contextlib import chdir, redirect_stderr, redirect_stdout
+from pathlib import Path
+from unittest.mock import patch
+
+import pytest
+
+from lu_machinery.common.repo_root import machinery_path
+from lu_machinery.common.scratch import ensure_scratch_root
+
+HOOK_PATH = machinery_path("agents_extensions/shared/hooks/guard-primary-checkout-write.py")
+WORKTREE = ".worktrees/dispatch/claude/task-1"
+
+
+def _load_hook():
+    spec = importlib.util.spec_from_file_location("guard_primary_checkout_write_2497", HOOK_PATH)
+    assert spec and spec.loader
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+hook = _load_hook()
+
+
+def _clean_env() -> dict[str, str]:
+    env = {key: value for key, value in os.environ.items() if not key.startswith(("GIT_", "LU_", "LEARN_"))}
+    env.pop("BASH_ENV", None)
+    env.pop("CDPATH", None)
+    env.update(GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL=os.devnull)
+    return env
+
+
+def _git(repo: Path, *args: str) -> None:
+    subprocess.run(["git", "-C", str(repo), *args], check=True, capture_output=True, env=_clean_env(), timeout=10)
+
+
+@pytest.fixture
+def repo(tmp_path: Path, monkeypatch) -> Path:
+    main = tmp_path / "main"
+    main.mkdir()
+    _git(main, "init", "-q", "-b", "main", "--template=")
+    (main / "curriculum").mkdir()
+    (main / "curriculum" / "tracked.md").write_text("original\n", encoding="utf-8")
+    _git(main, "add", "curriculum/tracked.md")
+    _git(main, "-c", "user.email=t@example.com", "-c", "user.name=T", "commit", "-q", "-m", "init")
+    _git(main, "worktree", "add", "-q", WORKTREE, "-b", "claude/task-1")
+    monkeypatch.setenv("LEARN_UKRAINIAN_PRIMARY_REPO_ROOT", str(main))
+    monkeypatch.setenv("LU_PRODUCT_ROOT", str(main))
+    return main
+
+
+@pytest.fixture
+def outside() -> Iterator[Path]:
+    """A task-scratch stand-in outside every Git checkout (pytest's basetemp may sit in one)."""
+    with tempfile.TemporaryDirectory(prefix="guard-2497-", dir=ensure_scratch_root()) as path:
+        yield Path(path).resolve()
+
+
+def _bash(repo: Path, outside: Path, command: str) -> subprocess.CompletedProcess[str]:
+    """Run the hook's real ``main`` on a Bash payload from the dispatch worktree."""
+    command = command.replace("<out>", str(outside)).replace("<primary>", str(repo))
+    payload = {"tool_name": "Bash", "cwd": str(repo / WORKTREE), "tool_input": {"command": command}}
+    stdout, stderr = io.StringIO(), io.StringIO()
+    env = {
+        **_clean_env(),
+        "LEARN_UKRAINIAN_PRIMARY_REPO_ROOT": str(repo),
+        "LU_PRODUCT_ROOT": str(repo),
+        "LU_TASK_SCRATCH": str(outside),
+        "TMPDIR": str(outside),
+    }
+    with (
+        chdir(repo),
+        patch.object(hook, "_protected_repo_anchor", return_value=repo),
+        patch.dict(os.environ, env, clear=True),
+        patch.object(sys, "stdin", io.StringIO(json.dumps(payload))),
+        redirect_stdout(stdout),
+        redirect_stderr(stderr),
+    ):
+        returncode = hook.main()
+    return subprocess.CompletedProcess(
+        [sys.executable, str(HOOK_PATH)], returncode, stdout.getvalue(), stderr.getvalue()
+    )
+
+
+def _explanation(result: subprocess.CompletedProcess[str]) -> str:
+    """The refusal after its first line, which only quotes the raw target back."""
+    return result.stderr.partition("\n")[2]
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        pytest.param(
+            'd=curriculum && a=<out> && o="$a/build" && mkdir -p "$o" && '
+            'for f in "$d"/x.{a,b}; do if test -f "$f"; then cp "$f" "$o/"; fi; done && sha256sum "$o"/* > "$o/SUMS"',
+            id="and-chain-compound-loop",
+        ),
+        pytest.param(
+            'nl -ba x | sed -n 1p && a=<out> && gh run view 1 --json status > "$a/ci-1.json"',
+            id="and-chain-after-pipeline",
+        ),
+        pytest.param(
+            'date -u &&\nart=<out> &&\ncurl -fsS http://localhost/x > "$art/monitor.json"',
+            id="and-chain-multiline",
+        ),
+        pytest.param("true && export S=<out> && echo x > $S/f", id="and-chain-plain-export"),
+        pytest.param("true && S=<out> && (true || echo x > $S/f)", id="and-chain-subshell"),
+        pytest.param("true && S=<out> && cmd | tee $S/f && next", id="and-chain-pipeline-stage"),
+        pytest.param(
+            'pp=/usr/bin/python3\n"$pp" "$LU_TASK_SCRATCH/r.py" a &&\n'
+            'PYTHONPATH="$LU_TASK_SCRATCH:$PWD" "$pp" "$LU_TASK_SCRATCH/v.py" > "$LU_TASK_SCRATCH/verify.log"',
+            id="known-absolute-exec-path",
+        ),
+        pytest.param(
+            'set -euo pipefail\nproj=.venv/bin/python\na=<out>/L2\n"$proj" v.py "$a/fixtures" | tee "$a/e.json" | jq .',
+            id="known-relative-exec-path",
+        ),
+        pytest.param('S=<out>; printf \'%s\\n\' "$S" > "$S/out.txt"', id="printf-without-v-flag"),
+    ],
+)
+def test_provably_safe_variable_target_is_not_refused(repo: Path, outside: Path, command: str):
+    """Defect class: a provably safe shell-variable write target is refused (#2497 AC-01)."""
+    result = _bash(repo, outside, command)
+    assert result.returncode == 0, result.stderr
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        # Chain-end boundaries: a later command can run even if the assignment never ran.
+        pytest.param("true && S=<out> && cmd; echo x > $S/curriculum/tracked.md", id="chain-ended-by-semicolon"),
+        pytest.param("false && S=<out> && cmd || echo x > $S/curriculum/tracked.md", id="chain-ended-by-or"),
+        pytest.param("true && S=<out> && cmd & echo x > $S/curriculum/tracked.md", id="chain-ended-by-background"),
+        pytest.param("true && S=<out>\necho x > $S/curriculum/tracked.md", id="chain-ended-by-newline"),
+        pytest.param("S=<out> && true & echo x > $S/curriculum/tracked.md", id="backgrounded-and-or-list"),
+        # Assignments not guaranteed to precede the later command.
+        pytest.param("false || S=<out> && echo x > $S/curriculum/tracked.md", id="or-preceded-assignment"),
+        pytest.param("true && S=<out> | echo x > $S/curriculum/tracked.md", id="pipeline-bound-assignment"),
+        pytest.param(
+            "if true && S=<out> && cmd; then echo x > $S/curriculum/tracked.md; fi",
+            id="compound-condition-assignment",
+        ),
+        pytest.param(
+            "true && S=<out> && for f in x y; do echo x > $S/curriculum/tracked.md; S=<primary>; done",
+            id="loop-rebinds-chain-var",
+        ),
+        pytest.param("true && ! S=<out> && echo x > $S/curriculum/tracked.md", id="negated-assignment"),
+        pytest.param("true && ! export S=<out> && echo x > $S/curriculum/tracked.md", id="negated-export"),
+        # Unprovable expansion kinds.
+        pytest.param('for slug in a b; do echo x > "$LU_TASK_SCRATCH/v-$slug.json"; done', id="loop-variable"),
+        pytest.param('head=$(git rev-parse HEAD) && echo x > "<out>/pytest-$head.txt"', id="command-substitution"),
+    ],
+)
+def test_chain_boundary_and_unprovable_expansions_stay_refused(repo: Path, outside: Path, command: str):
+    """Defect class: a chain-scoped, backgrounded or unprovable variable leaks into a write target (#2497 AC-01)."""
+    result = _bash(repo, outside, command)
+    assert result.returncode == 2, result.stderr
+    assert "[unresolved_shell_variable]" in result.stderr
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        # Round-3 F1 attack class: command wrappers (literal and variable-named, with and without
+        # redirects before options) and non-plain dynamic command words must fail closed.
+        pytest.param(
+            "C=command; S=<out>; $C > /dev/null -p export S=<primary>; echo x > $S/curriculum/tracked.md",
+            id="dynamic-command-redirect-before-p",
+        ),
+        pytest.param(
+            "C=command; S=<out>; $C > /dev/null -- export S=<primary>; echo x > $S/curriculum/tracked.md",
+            id="dynamic-command-redirect-before-dashdash",
+        ),
+        pytest.param(
+            "S=<out>; command > /dev/null -p export S=<primary>; echo x > $S/curriculum/tracked.md",
+            id="literal-command-redirect-before-p",
+        ),
+        pytest.param(
+            "S=<out>; builtin export S=<primary>; echo x > $S/curriculum/tracked.md",
+            id="literal-builtin-wrapper",
+        ),
+        pytest.param("S=<out>; exec 3>/dev/null; echo x > $S/curriculum/tracked.md", id="literal-exec-wrapper"),
+        pytest.param("S=<out>; env true; echo x > $S/curriculum/tracked.md", id="literal-env-wrapper"),
+        pytest.param("E=/usr/bin/env; S=<out>; $E true; echo x > $S/curriculum/tracked.md", id="dynamic-env-path"),
+        pytest.param("S=<out>; sudo true; echo x > $S/curriculum/tracked.md", id="literal-sudo-wrapper"),
+        pytest.param("S=<out>; nice true; echo x > $S/curriculum/tracked.md", id="literal-nice-wrapper"),
+        pytest.param("S=<out>; timeout 5 true; echo x > $S/curriculum/tracked.md", id="literal-timeout-wrapper"),
+        pytest.param("S=<out>; xargs echo < /dev/null; echo x > $S/curriculum/tracked.md", id="literal-xargs-wrapper"),
+        pytest.param("E=export; S=<out>; $E S=<primary>; echo x > $S/curriculum/tracked.md", id="bare-dynamic-export"),
+        pytest.param("E=eval; S=<out>; $E 'S=<primary>'; echo x > $S/curriculum/tracked.md", id="bare-dynamic-eval"),
+        pytest.param("E=; S=<out>; $E export S=<primary>; echo x > $S/curriculum/tracked.md", id="empty-dynamic-cmd"),
+        pytest.param("P=/usr/bin/py*; S=<out>; $P; echo x > $S/curriculum/tracked.md", id="glob-dynamic-cmd"),
+        pytest.param(
+            'echo "$UNKNOWN_PROGRAM" && "$UNKNOWN_PROGRAM" x; echo x > "$LU_TASK_SCRATCH/f"',
+            id="unknown-dynamic-cmd",
+        ),
+        pytest.param(
+            "HOME=/usr/bin/env; S=<out>; ~; echo x > $S/curriculum/tracked.md",
+            id="tilde-expands-to-wrapper",
+        ),
+        pytest.param(
+            "S=<out>; > /dev/null S=<primary>; echo x > $S/curriculum/tracked.md",
+            id="redirect-before-pure-assignment",
+        ),
+    ],
+)
+def test_wrapper_and_dynamic_command_attack_class_stays_refused(repo: Path, outside: Path, command: str):
+    """Defect class: command wrapper, redirect-before-option or dynamic command word bypasses variable guard."""
+    result = _bash(repo, outside, command)
+    assert result.returncode == 2, result.stderr
+    assert "[unresolved_shell_variable]" in result.stderr
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        # Round-3 F2 attack class: readonly/declare/typeset/local, re-assignment, export options/
+        # quoted forms, opaque builtins, and dynamic/quoted clobberers must fail closed.
+        pytest.param("readonly S=<out>; echo x > $S/f", id="readonly-single"),
+        pytest.param(
+            "readonly S=<primary> S=<out>; echo x > $S/curriculum/tracked.md",
+            id="readonly-same-command-reassign",
+        ),
+        pytest.param(
+            "readonly S=<primary>; export S=<out>; echo x > $S/curriculum/tracked.md",
+            id="readonly-then-export",
+        ),
+        pytest.param(
+            'readonly "S=<primary>"; export S=<out>; echo x > $S/curriculum/tracked.md',
+            id="readonly-double-quoted-operand",
+        ),
+        pytest.param(
+            'N=S; readonly "$N=<primary>"; export S=<out>; echo x > $S/curriculum/tracked.md',
+            id="readonly-computed-operand",
+        ),
+        pytest.param(
+            'readonly "$U"; export S=<out>; echo x > $S/curriculum/tracked.md',
+            id="readonly-unresolved-operand",
+        ),
+        pytest.param(
+            "declare -r S=<primary> S=<out>; echo x > $S/curriculum/tracked.md",
+            id="declare-r-same-command-reassign",
+        ),
+        pytest.param(
+            'OPT=$(echo -r); declare "$OPT" S=<primary>; export S=<out>; echo x > $S/curriculum/tracked.md',
+            id="declare-dynamic-option",
+        ),
+        pytest.param("declare -l S; S=/TMP/OUT; echo x > $S/f", id="declare-lowercase-transform"),
+        pytest.param("typeset -r S=<primary>; S=<out>; echo x > $S/curriculum/tracked.md", id="typeset-readonly"),
+        pytest.param("local S=<out>; echo x > $S/f", id="local-declaration"),
+        pytest.param(
+            "eval 'readonly S=<primary>'; export S=<out>; echo x > $S/curriculum/tracked.md",
+            id="opaque-eval-before-export",
+        ),
+        pytest.param(
+            "source env.sh; S=<out>; echo x > $S/curriculum/tracked.md",
+            id="opaque-source-before-assign",
+        ),
+        pytest.param("S=<primary>; S=<out>; echo x > $S/curriculum/tracked.md", id="plain-reassignment"),
+        pytest.param("S=<out>; S=<out>/sub; echo x > $S/f", id="safe-variable-reassignment"),
+        pytest.param("export S=<primary> S=<out>; echo x > $S/curriculum/tracked.md", id="export-same-cmd-reassign"),
+        pytest.param("export -f S=<out>; echo x > $S/f", id="export-function-flag"),
+        pytest.param('export "S=<primary>"; S=<out>; echo x > $S/curriculum/tracked.md', id="export-quoted-operand"),
+        pytest.param("S=<primary>; unset S; S=<out>; echo x > $S/curriculum/tracked.md", id="unset-then-reassign"),
+        pytest.param('S=<out>; N=S; unset "$N"; echo x > $S/curriculum/tracked.md', id="dynamic-unset"),
+        pytest.param('S=<out>; N=S; read "$N" <<< <primary>; echo x > $S/curriculum/tracked.md', id="dynamic-read"),
+        pytest.param(
+            'S=<out>; N=S; printf -v "$N" %s <primary>; echo x > $S/curriculum/tracked.md',
+            id="dynamic-printf-v",
+        ),
+        pytest.param(
+            'S=<out>; OPT=-v; printf "$OPT" S %s <primary>; echo x > $S/curriculum/tracked.md',
+            id="dynamic-printf-option",
+        ),
+        pytest.param('S=<out>; let "S=1"; echo x > $S/curriculum/tracked.md', id="quoted-let"),
+        pytest.param('S=<out>; echo "$((S=1))"; echo x > $S/curriculum/tracked.md', id="quoted-arith-assign"),
+        pytest.param('S=<out>; echo "${S=1}"; echo x > $S/curriculum/tracked.md', id="quoted-param-assign"),
+        pytest.param(
+            "f() { S=<primary>; }; S=<out>; f; echo x > $S/curriculum/tracked.md",
+            id="function-defined-before-assign",
+        ),
+        pytest.param(
+            "shopt -s expand_aliases; alias x='export S=<primary>'; S=<out>; x; echo x > $S/curriculum/tracked.md",
+            id="shopt-alias-rebind",
+        ),
+    ],
+)
+def test_readonly_declaration_reassignment_and_clobberer_attack_class_stays_refused(
+    repo: Path, outside: Path, command: str
+):
+    """Defect class: readonly/declare/re-assignment/clobberer allows a spoofed safe variable target."""
+    result = _bash(repo, outside, command)
+    assert result.returncode == 2, result.stderr
+    assert "[unresolved_shell_variable]" in result.stderr
+
+
+@pytest.mark.parametrize(
+    ("command", "named", "example"),
+    [
+        pytest.param(
+            'for slug in a b; do echo x > "$LU_TASK_SCRATCH/v-$slug.json"; done',
+            "$slug",
+            "<out>/v-<value of $slug>.json",
+            id="loop-variable-with-resolved-prefix",
+        ),
+        pytest.param(
+            'h=$(git rev-parse HEAD) && echo x > "<out>/p-${h:0:12}.txt"',
+            "${h:0:12}",
+            "<out>/p-<value of $h>.txt",
+            id="parameter-slice",
+        ),
+        pytest.param('echo x > "$(pwd)/f"', "command substitution", None, id="command-substitution"),
+        pytest.param('date -u &&\nart=<out>\ncp a "$art/rp/"', "$art", "<value of $art>/rp/", id="broken-chain"),
+        pytest.param("readonly S=<out>; echo x > $S/out.txt", "$S", "<value of $S>/out.txt", id="readonly-refusal"),
+        pytest.param(
+            "S=<out>; env true; echo x > $S/out.txt",
+            "$S",
+            "<value of $S>/out.txt",
+            id="post-wrapper-refusal",
+        ),
+    ],
+)
+def test_refusal_names_the_unresolved_expansion_and_an_accepted_form(
+    repo: Path, outside: Path, command: str, named: str, example: str | None
+):
+    """Defect class: a refusal hides the unresolved expansion or omits an accepted literal form (#2497 AC-02)."""
+    result = _bash(repo, outside, command)
+    assert result.returncode == 2, result.stderr
+    body = _explanation(result)
+    assert named in body
+    assert "Accepted:" in body
+    if example is not None:
+        assert example.replace("<out>", str(outside)) in body
+
+
+@pytest.mark.parametrize(
+    ("command", "target"),
+    [
+        pytest.param('d=$(pwd); cd "$d" && echo x > release.log', "release.log", id="cd-unresolved"),
+        pytest.param('pushd "$d"; cp a release.txt', "release.txt", id="pushd-unresolved"),
+        pytest.param(
+            'for d in a; do git -C "$d" archive -o release.tar HEAD; done',
+            "release.tar",
+            id="git-dash-c-archive",
+        ),
+        pytest.param('cd "$d"; cd sub; echo x > release.log', "release.log", id="cd-unresolved-then-relative"),
+        pytest.param(
+            'pushd "$d"; pushd <out>; popd; echo x > release.log',
+            "release.log",
+            id="pushd-popd-stack",
+        ),
+        pytest.param("cd \"$d\"; sh -c 'echo x > release.log'", "release.log", id="nested-sh"),
+        pytest.param("cd \"$d\"; eval 'cp a release.txt'", "release.txt", id="nested-eval"),
+        pytest.param('cd "$d"; coproc cp a release.txt', "release.txt", id="nested-coproc"),
+    ],
+)
+def test_unknown_working_directory_refusal_names_its_variable(repo: Path, outside: Path, command: str, target: str):
+    """Defect class: a relative write after unresolved cd/pushd/git -C hides the directory variable (#2497 AC-02)."""
+    result = _bash(repo, outside, command)
+    assert result.returncode == 2, result.stderr
+    body = _explanation(result)
+    assert "$d" in body
+    assert f"<absolute task directory>/{target}" in body
+
+
+@pytest.mark.parametrize(
+    ("command", "reason", "named", "accepted"),
+    [
+        pytest.param(
+            'cd "$d"; git add f',
+            "[undecidable_git_cwd_after_cd]",
+            "$d",
+            "git -C <absolute task worktree>",
+            id="git-after-cd",
+        ),
+        pytest.param(
+            "cd \"$d\"; bash -c 'git add f'",
+            "[undecidable_git_cwd_after_cd]",
+            "$d",
+            "git -C <absolute task worktree>",
+            id="nested-bash-git-after-cd",
+        ),
+        pytest.param(
+            "for d in a; do git -C $d add f; done",
+            "[unresolved_shell_variable]",
+            "$d",
+            "Accepted:",
+            id="git-dash-c-unresolved",
+        ),
+        pytest.param(
+            'eval "$CMD"',
+            "[undecidable_eval_primary_target]",
+            "$CMD",
+            "Accepted:",
+            id="eval-unresolved-script",
+        ),
+        pytest.param(
+            'bash -c "$CMD"',
+            "[undecidable_shell_script_target]",
+            "$CMD",
+            "Accepted:",
+            id="bash-c-unresolved-script",
+        ),
+    ],
+)
+def test_git_and_nested_script_refusals_name_the_unresolved_variable(
+    repo: Path, outside: Path, command: str, reason: str, named: str, accepted: str
+):
+    """Defect class: a Git-mediated or dynamic eval/sh -c refusal hides its unresolved variable (#2497 AC-02)."""
+    result = _bash(repo, outside, command)
+    assert result.returncode == 2, result.stderr
+    assert reason in result.stderr
+    body = _explanation(result)
+    assert named in body
+    assert accepted in body
+
+
+def test_unparsable_command_refusal_says_so(repo: Path, outside: Path):
+    """Defect class: a tokenizer failure leaks an internal sentinel name instead of reporting parse failure."""
+    result = _bash(repo, outside, "echo x > \"$LU_TASK_SCRATCH/a.yaml'")
+    assert result.returncode == 2, result.stderr
+    body = _explanation(result)
+    assert "could not parse" in body
+    assert "__UNDECIDABLE_SHELL_PARSE__" not in body
