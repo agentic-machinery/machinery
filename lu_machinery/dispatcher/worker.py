@@ -276,6 +276,9 @@ def _identity(pid: int | None) -> str | None:
         return None
 
 
+_LIVENESS_UNKNOWN: set[tuple[str, object]] = set()  # runs this process already reported as liveness unknown
+
+
 def _observe(record: dict, *, placement_reconcile: bool = True) -> dict:
     if _spawn_expired(record):
         path = store.record_path(record["task_id"])
@@ -305,14 +308,22 @@ def _observe(record: dict, *, placement_reconcile: bool = True) -> dict:
         and record.get("pid")
         and _identity(record["pid"]) != record.get("process_start")
     ):
+        from lu_machinery.orchestration.dead_worker_state import worker_liveness
+
+        # A changed identity proves death only from the PID view the supervisor ran in (#2502): from another
+        # PID namespace (a bwrap --unshare-pid sandbox) the supervisor is invisible, so liveness is unknown
+        # and no terminal state is written.
+        alive = worker_liveness(record)
+        if alive is not False:
+            if alive is None and (run := (record["task_id"], record.get("run_nonce"))) not in _LIVENESS_UNKNOWN:
+                _LIVENESS_UNKNOWN.add(run)  # once per run: wait observes on every poll
+                print(f"dispatcher: task {record['task_id']} supervisor liveness unknown from this PID view; "
+                      f"record left {record['status']}", file=sys.stderr)
+            return record
         path = store.record_path(record["task_id"])
         recovered = None
         placed_run = None
         if _placed_server(record):
-            from lu_machinery.orchestration.dead_worker_state import worker_liveness
-
-            if worker_liveness(record) is not False:
-                return record
             try:
                 placed_run = _open_placed_run(path, record)
             except FileNotFoundError:
@@ -4161,6 +4172,8 @@ def wait(task_id: str, nonce: str | None = None, timeout: float = 0, poll_interv
     next_keepalive = started + keepalive_interval if keepalive_interval > 0 else None
     # Inside a write boundary (#423) the task store is read-only and host processes are in another PID namespace,
     # so a waiter there only reads: settling a crashed supervisor stays with the host's own observers.
+    # A waiter in another PID namespace without that boundary (the AGY sandbox) still observes: _observe
+    # settles nothing whose liveness its PID view cannot prove (#2502), and --reply stays available.
     inside = bool(os.environ.get(write_boundary.BROKER_ENV))
     seen: dict | None = None
     while True:
