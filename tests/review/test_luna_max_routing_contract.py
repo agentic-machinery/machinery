@@ -513,7 +513,7 @@ def test_critical_review_never_falls_back_to_fable(author):
         ResolverInputs(
             author_model=author,
             risk="critical",
-            routing_snapshot={"claude": "unhealthy", "agy": "unhealthy", "codex": "unhealthy", "grok": "healthy"}, claude_account=HOST_ACCOUNT,
+            routing_snapshot={"claude": "unhealthy", "agy": "unhealthy", "agy:gemini:b": "unhealthy", "codex": "unhealthy", "grok": "healthy"}, claude_account=HOST_ACCOUNT,
         )
     )
     assert resolution.selected is not None and resolution.selected.name == "grok-4.7-native"
@@ -522,7 +522,7 @@ def test_critical_review_never_falls_back_to_fable(author):
         ResolverInputs(
             author_model=author,
             risk="critical",
-            routing_snapshot={"claude": "unhealthy", "agy": "unhealthy", "codex": "unhealthy", "grok": "unhealthy"},
+            routing_snapshot={"claude": "unhealthy", "agy": "unhealthy", "agy:gemini:b": "unhealthy", "codex": "unhealthy", "grok": "unhealthy"},
             claude_account=HOST_ACCOUNT,
         )
     )
@@ -735,6 +735,7 @@ def test_deepseek_is_absent_from_automatic_ladders_even_when_other_lanes_are_dar
                 "claude": "unhealthy",
                 "grok": "unhealthy",
                 "agy": "unhealthy",
+                "agy:gemini:b": "unhealthy",
                 "gemini": "unhealthy",
                 "kimi": "unhealthy",
                 "glm": "unhealthy",
@@ -1951,6 +1952,7 @@ def test_catalog_author_exclusion_binds_in_red_team_and_low_tier():
 
 _AUTHORITY_DOWN = {
     "agy": "unhealthy",
+    "agy:gemini:b": "unhealthy",
     "codex": "unhealthy",
     "claude": "unhealthy",
     "muse": "unhealthy",
@@ -1989,8 +1991,11 @@ def test_exact_review_seat_matrix(author, risk, profile, state, snapshot, fallba
     else:
         expected = "openai_frontier"
     if state == "native-near-cap":
+        # A routing-budget snapshot publishes AGY account b on its own agy_accounts row, never under agents.
+        account_b = {pool: snapshot[pool] for pool in ("agy:gemini:b",) if pool in snapshot}
         snapshot = {
-            "agents": {route: {"status": status} for route, status in snapshot.items()},
+            "agents": {route: {"status": status} for route, status in snapshot.items() if route not in account_b},
+            "agy_accounts": {pool: {"status": status, "agy_account": "b"} for pool, status in account_b.items()},
             "diagnostics": {"stale": False},
         }
         snapshot["agents"]["grok"]["remaining_pct"] = 5
@@ -2246,7 +2251,7 @@ def test_security_qualified_reviewer_unavailable_refuses_without_downgrade(launc
             author_model=CURRENT_SOL,
             risk="low",
             changed_paths=(launcher_path,),
-            routing_snapshot={"claude": "unhealthy", "agy": "unhealthy", "grok": "unhealthy", "cursor": "unhealthy"}, claude_account=HOST_ACCOUNT,
+            routing_snapshot={"claude": "unhealthy", "agy": "unhealthy", "agy:gemini:b": "unhealthy", "grok": "unhealthy", "cursor": "unhealthy"}, claude_account=HOST_ACCOUNT,
         )
     )
     assert result.resolved_risk == "critical"

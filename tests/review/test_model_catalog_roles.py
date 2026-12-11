@@ -218,6 +218,15 @@ def test_neon_account_b_route_reads_only_its_own_pool_health():
     assert neon_routes(account_a_down)["native_b"].health == "unknown"  # no b row: unknown, never a's reading
 
 
+@pytest.fixture
+def account_b_usable(monkeypatch):
+    """This host can dispatch on AGY account b (binding, login, no recent b rate limit), whatever the CI host has."""
+    from lu_machinery.review import reviewer_resolver
+
+    monkeypatch.setattr(reviewer_resolver, "_agy_account_usable", lambda candidate: True)
+
+
+@pytest.mark.usefixtures("account_b_usable")
 def test_neon_account_b_seat_reads_only_its_own_flat_health_label():
     """Defect class: a legacy flat health map's account a ``agy`` label deciding the account b seat, or no flat label
     able to mark account b down (as ``codex:b`` can for Codex account b)."""
@@ -237,6 +246,7 @@ def test_neon_account_b_seat_reads_only_its_own_flat_health_label():
 _NEON_FRESH = {"freshness": "fresh", "age_s": 60.0}
 
 
+@pytest.mark.usefixtures("account_b_usable")
 @pytest.mark.parametrize("profile", ["code", "infra"])
 @pytest.mark.parametrize("risk", ["medium", "critical"])
 @pytest.mark.parametrize("author", [CURRENT_SOL, "claude-opus-5-5"])
@@ -273,6 +283,58 @@ def test_neon_reviews_code_and_infra_only_on_agy_account_b(profile, risk, author
         offered = [entry for entry in (resolution.selected, *resolution.trace, *resolution.quorum)
                    if entry is not None and entry.concrete_model == "gemini-4-neon" and entry.status != "excluded"]
         assert all(invocation_agy_account(entry.invocation) == "b" for entry in offered), offered
+
+
+@pytest.mark.parametrize(("recorded", "seats"), [
+    (None, ["gemini-4-neon-high"]),
+    ("a", ["gemini-4-neon-high"]),
+    ("b", ["gemini-4-neon-high", "gemini-4-neon-high-b"]),
+])
+def test_neon_review_qualifies_only_through_the_seats_of_its_recorded_agy_account(recorded, seats):
+    """Defect class (#2356 AC-04, round 1 F1): an account a Neon review qualifying through the account b seat's code
+    and infra eligibility at dispatch admission or verdict recording. The unpinned seat stays on every account, so
+    a dynamically bound account b Ukrainian review still qualifies."""
+    from lu_machinery.review.record_cf_verdict import RecordError, _review_candidates
+
+    task = {"agent": "agy"} if recorded is None else {"agent": "agy", "agy_account": recorded}
+    assert [seat.name for seat in _review_candidates(task, "gemini-4-neon")] == seats
+    with pytest.raises(RecordError, match="agy_account malformed"):
+        _review_candidates({"agent": "agy", "agy_account": "c"}, "gemini-4-neon")
+
+
+def test_pinned_neon_account_b_seat_needs_a_host_that_can_dispatch_on_b(monkeypatch):
+    """Defect class (#2356 AC-04, round 1 F2): live resolution returning the account b pin on a host whose b binding,
+    login or recent b rate limits make dispatch refuse it; a finished (structural) review is never re-judged."""
+    from dataclasses import replace
+
+    from lu_machinery.agent_runtime import agy_accounts
+
+    def unbound(label, environ):
+        if label == "b":
+            raise agy_accounts.AgyAccountRefused("agy_account_unbound")
+        return dict(environ)
+
+    monkeypatch.setattr(agy_accounts, "agy_account_env", unbound)
+    inputs = ResolverInputs(author_model=CURRENT_SOL, review_profile="code", domain="code", risk="medium",
+                            routing_snapshot={}, claude_account=HOST_ACCOUNT)
+    seat = REVIEW_CANDIDATES["gemini-4-neon-high-b"]
+    live = evaluate_candidate(seat, inputs)
+    assert live.status == "excluded" and live.reason.startswith("AGY_ACCOUNT_UNUSABLE"), live.reason
+    finished = evaluate_candidate(seat, replace(inputs, structural=True))
+    assert not (finished.reason or "").startswith("AGY_ACCOUNT_UNUSABLE"), finished.reason
+
+
+def test_neon_account_b_seat_counts_only_its_own_pool_in_flight():
+    """Defect class (#2356 AC-04, round 1 F4): account a's AGY tasks counted as in flight on the account b seat."""
+    from lu_machinery.review.reviewer_scheduler import metrics_for
+
+    seat = REVIEW_CANDIDATES["gemini-4-neon-high-b"]
+    row = {"status": "cool", "agy_account": "b", "in_flight": 0}
+    snapshot = {"agents": {"agy": {"status": "cool"}}, "in_flight": {"agy": 3}, "agy_accounts": {"agy:gemini:b": row}}
+    assert metrics_for(seat, snapshot).inflight == 0
+    unknown = {**snapshot, "agy_accounts": {"agy:gemini:b": {"status": "cool", "agy_account": "b"}}}
+    assert metrics_for(seat, unknown).inflight is None
+    assert metrics_for(REVIEW_CANDIDATES["gemini-4-neon-high"], snapshot).inflight == 3
 
 
 def test_family_capability_isolation_subject_and_explicit_pin_exclusions():

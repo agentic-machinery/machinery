@@ -1664,6 +1664,25 @@ def _evaluate_candidate(
         record = _route_record(candidate, inputs.routing_snapshot, prefer_route=True)
         normalized_snapshot = normalize_routing_snapshot({"agents": {candidate.route: record}})
     health = _health_of(candidate, normalized_snapshot)
+    if (not inputs.structural and bound is candidate and "--agy-account" in candidate.invocation
+            and agy_account_key(candidate) and not _agy_account_usable(candidate)):
+        # A catalog seat pinned to a bound AGY account passes the same host checks dispatch runs before launch
+        # (#2356 AC-04): without them the resolver could return a pin dispatch refuses. A finished review is
+        # structural and never re-judged on today's host.
+        return CandidateResult(
+            name=candidate.name,
+            concrete_model=candidate.concrete_model,
+            family=candidate.family,
+            route=candidate.route,
+            transport=candidate.transport,
+            invocation=candidate.invocation,
+            quality_tier=candidate.quality_tier,
+            requires_silence_timeout=candidate.requires_silence_timeout,
+            status="excluded",
+            reason="AGY_ACCOUNT_UNUSABLE: this host cannot dispatch on the seat's AGY account now "
+                   "(binding, login or recent rate limits)",
+            health=health,
+        )
     if review_mode == "red_team":
         refusal = red_team_seat_refusal(
             (candidate.concrete_model,),
