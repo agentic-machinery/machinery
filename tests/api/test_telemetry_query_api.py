@@ -771,8 +771,9 @@ const errorsDoc = {
     review_outcomes: {approved: 3},
     delegated: null,
     failures: [
-      {ts: '2026-12-11T10:00:00+00:00', stage: 'admission', event_type: 'task.settled', outcome: 'failed', task_id: 't-adm', agent: 'agy', model: 'gemini-4-neon', never_started_reason: 'admission_capacity'},
-      {ts: '2026-12-11T09:59:00+00:00', stage: 'ci', event_type: 'ci.result', outcome: 'failed', task_id: 't-ci', conclusion: 'failure'},
+      {ts: '2026-12-11T10:00:00+00:00', stage: 'admission', event_type: 'task.settled', outcome: 'failed', task_id: 't-adm', agent: 'agy', model: 'gemini-4-neon', never_started_reason: 'admission_capacity', failure_code: 'admission_capacity'},
+      {ts: '2026-12-11T09:59:00+00:00', stage: 'ci', event_type: 'ci.result', outcome: 'failed', task_id: 't-ci', conclusion: 'failure', failure_code: 'failure'},
+      {ts: '2026-12-11T09:58:00+00:00', stage: 'run', event_type: 'task.settled', outcome: 'failed', task_id: 't-to', status: 'timeout', failure_code: 'reason_unknown'},
     ],
   },
 };
@@ -785,7 +786,7 @@ assert.match(errHtml, /<li><span>delegated<\/span><span class="val">unknown<\/sp
 assert.match(errHtml, /Gemini \/ gemini-4-neon/);
 assert.doesNotMatch(errHtml, /agy \/ gemini-4-neon/);
 
-// 2. Stage and failure-code click filters narrow the failures table cleanly.
+// 2. Stage and failure-code click filters narrow the failures table cleanly (honoring backend failure_code first).
 const ciOnlyHtml = ui.renderErrors(errorsDoc, null, null, null, {stage: 'ci'});
 assert.match(ciOnlyHtml, /Filtered by stage: CI/);
 assert.match(ciOnlyHtml, /t-ci/);
@@ -795,6 +796,10 @@ const codeOnlyHtml = ui.renderErrors(errorsDoc, null, null, null, {code: 'admiss
 assert.match(codeOnlyHtml, /Filtered by code: admission:admission_capacity/);
 assert.match(codeOnlyHtml, /t-adm/);
 assert.doesNotMatch(codeOnlyHtml, /t-ci/);
+
+const backendCodeHtml = ui.renderErrors(errorsDoc, null, null, null, {code: 'run:reason_unknown'});
+assert.match(backendCodeHtml, /t-to/);
+assert.doesNotMatch(backendCodeHtml, /t-adm/);
 
 // 3. Missing review_rounds renders unknown (never 0) and raw 'agy' displays as Gemini while staying searchable.
 const tasksDoc = {
@@ -898,10 +903,14 @@ def test_telemetry_servers_endpoint_and_ui_isolate_fixtures_redact_instances_and
         {"metric": {"__name__": "node_memory_MemAvailable_bytes", "job": "node_remote", "instance": "10.99.88.77:9100", "host": "secret-second"}, "value": [ts, str(30 * 1024**3)]},
     ]
     sample_fs = [
-        {"metric": {"__name__": "node_filesystem_size_bytes", "job": "node", "instance": "secret-main.internal:9100", "mountpoint": "/"}, "value": [ts, str(300 * 1024**3)]},
-        {"metric": {"__name__": "node_filesystem_avail_bytes", "job": "node", "instance": "secret-main.internal:9100", "mountpoint": "/"}, "value": [ts, str(75 * 1024**3)]},
+        # Primary root mount plus a smaller overlay alias with a higher avail value:
+        # size and avail must stay paired per (device, fstype), never mixed across mounts.
+        {"metric": {"__name__": "node_filesystem_size_bytes", "job": "node", "instance": "secret-main.internal:9100", "mountpoint": "/", "device": "/dev/sda1", "fstype": "ext4"}, "value": [ts, str(300 * 1024**3)]},
+        {"metric": {"__name__": "node_filesystem_avail_bytes", "job": "node", "instance": "secret-main.internal:9100", "mountpoint": "/", "device": "/dev/sda1", "fstype": "ext4"}, "value": [ts, str(75 * 1024**3)]},
+        {"metric": {"__name__": "node_filesystem_size_bytes", "job": "node", "instance": "secret-main.internal:9100", "mountpoint": "/", "device": "overlay-secret", "fstype": "overlay"}, "value": [ts, str(200 * 1024**3)]},
+        {"metric": {"__name__": "node_filesystem_avail_bytes", "job": "node", "instance": "secret-main.internal:9100", "mountpoint": "/", "device": "overlay-secret", "fstype": "overlay"}, "value": [ts, str(180 * 1024**3)]},
         # Second server missing avail -> disk_root stays None (unknown), never 0.
-        {"metric": {"__name__": "node_filesystem_size_bytes", "job": "node_remote", "instance": "10.99.88.77:9100", "mountpoint": "/"}, "value": [ts, str(300 * 1024**3)]},
+        {"metric": {"__name__": "node_filesystem_size_bytes", "job": "node_remote", "instance": "10.99.88.77:9100", "mountpoint": "/", "device": "/dev/vda1", "fstype": "ext4"}, "value": [ts, str(300 * 1024**3)]},
     ]
     sample_cpus = [
         {"metric": {"job": "node", "instance": "secret-main.internal:9100"}, "value": [ts, "16"]},
@@ -920,7 +929,7 @@ def test_telemetry_servers_endpoint_and_ui_isolate_fixtures_redact_instances_and
         resp = client.get("/api/telemetry/v1/servers")
         assert resp.status_code == 200
         raw_text = resp.text
-        for secret in ("secret-main", "secret-second", "10.99.88.77"):
+        for secret in ("secret-main", "secret-second", "10.99.88.77", "overlay-secret", "/dev/sda1"):
             assert secret not in raw_text
         body = resp.json()
         assert body["availability"] == "ok"
@@ -930,6 +939,19 @@ def test_telemetry_servers_endpoint_and_ui_isolate_fixtures_redact_instances_and
         assert main_s["disk_root"]["used_pct"] == 75.0
         assert second_s["label"] == "Second server" and second_s["load_1m"] == 0.15 and second_s["load_5m"] is None
         assert second_s["disk_root"] is None
+
+    # 2b. Prometheus outage returns availability=unknown and prometheus_unreachable without raising 500.
+    def failing_prom(_query: str) -> list[dict[str, object]]:
+        raise OSError("connection refused")
+
+    monkeypatch.setattr(telemetry_router, "_prometheus_vector", failing_prom)
+    with _client(app) as client:
+        down = client.get("/api/telemetry/v1/servers")
+        assert down.status_code == 200
+        down_body = down.json()
+        assert down_body["availability"] == "unknown"
+        assert down_body["reason"] == "prometheus_unreachable"
+        assert all(s["load_1m"] is None and s["disk_root"] is None for s in down_body["result"]["servers"])
 
     # 3. UI renderServers renders both servers side-by-side, keeps missing disk as unknown, and attributes tasks per host.
     dashboards = machinery_path("api/dashboards")

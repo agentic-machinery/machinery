@@ -1130,22 +1130,29 @@ def _server_health_reading(ctx: MonitorContext) -> dict[str, Any]:
         }
 
     by_target: dict[tuple[str, str], dict[str, float]] = {}
+    fs_by_target: dict[tuple[str, str], dict[tuple[str, str], dict[str, float]]] = {}
     ts_by_target: dict[tuple[str, str], float] = {}
-    for row in (*metrics_vec, *fs_vec):
+    for row in metrics_vec:
         parsed = _parse_prom_sample(row)
         if parsed is None:
             continue
         name, job, instance, ts, num = parsed
         key = (job, instance)
-        bucket = by_target.setdefault(key, {})
-        # For root filesystem series, keep the largest mount if multiple fstype aliases appear.
-        if (
-            name in ("node_filesystem_size_bytes", "node_filesystem_avail_bytes")
-            and name in bucket
-            and num <= bucket[name]
-        ):
+        by_target.setdefault(key, {})[name] = num
+        if key not in ts_by_target or ts > ts_by_target[key]:
+            ts_by_target[key] = ts
+
+    for row in fs_vec:
+        parsed = _parse_prom_sample(row)
+        if parsed is None:
             continue
-        bucket[name] = num
+        name, job, instance, ts, num = parsed
+        metric = row.get("metric") if isinstance(row, dict) else None
+        device = str(metric.get("device", "")) if isinstance(metric, dict) else ""
+        fstype = str(metric.get("fstype", "")) if isinstance(metric, dict) else ""
+        key = (job, instance)
+        by_target.setdefault(key, {})
+        fs_by_target.setdefault(key, {}).setdefault((device, fstype), {})[name] = num
         if key not in ts_by_target or ts > ts_by_target[key]:
             ts_by_target[key] = ts
 
@@ -1159,6 +1166,14 @@ def _server_health_reading(ctx: MonitorContext) -> dict[str, Any]:
             by_target.setdefault(key, {})["_cpus"] = num
             if key not in ts_by_target or ts > ts_by_target[key]:
                 ts_by_target[key] = ts
+
+    def _select_root_disk(key: tuple[str, str]) -> dict[str, Any] | None:
+        best: dict[str, Any] | None = None
+        for mount in fs_by_target.get(key, {}).values():
+            pair = _capacity_pair(mount.get("node_filesystem_size_bytes"), mount.get("node_filesystem_avail_bytes"))
+            if pair is not None and (best is None or pair["total_bytes"] > best["total_bytes"]):
+                best = pair
+        return best
 
     def build_slot(server_key: str, label: str, source_job: str, key: tuple[str, str] | None) -> dict[str, Any]:
         if key is None or key not in by_target:
@@ -1181,9 +1196,7 @@ def _server_health_reading(ctx: MonitorContext) -> dict[str, Any]:
             "load_5m": round(load5, 2) if load5 is not None and load5 >= 0 else None,
             "cpus": int(cpus_val) if cpus_val is not None and cpus_val > 0 else None,
             "memory": _capacity_pair(m.get("node_memory_MemTotal_bytes"), m.get("node_memory_MemAvailable_bytes")),
-            "disk_root": _capacity_pair(
-                m.get("node_filesystem_size_bytes"), m.get("node_filesystem_avail_bytes")
-            ),
+            "disk_root": _select_root_disk(key),
         }
 
     main_keys = sorted(k for k in by_target if k[0] == "node")

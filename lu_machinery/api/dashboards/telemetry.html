@@ -1078,7 +1078,7 @@ function renderFilterableKvCard(title, obj, options = {}) {
 function failureCodeOf(item) {
   if (!item || typeof item !== "object") return null;
   const stage = item.stage || "";
-  const raw = item.never_started_reason || item.failure_code || item.settle_cause || item.conclusion || item.status || null;
+  const raw = item.failure_code || item.timeout_code || item.never_started_reason || item.settle_cause || item.status || item.conclusion || null;
   if (!raw) return null;
   return stage ? `${stage}:${raw}` : String(raw);
 }
