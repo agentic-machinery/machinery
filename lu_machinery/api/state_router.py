@@ -61,7 +61,11 @@ from lu_machinery.common.repo_root import machinery_path, product_root, state_ro
 from lu_machinery.common.task_store_paths import read_cached_task_record
 from lu_machinery.dispatcher import pool_pace as dispatch_pace
 from lu_machinery.fleet import capacity_pick, credit_lane
-from lu_machinery.fleet.prepaid_status import CODEX_API_ESTIMATE_SOURCE, codex_api_credit_estimate
+from lu_machinery.fleet.prepaid_status import (
+    CODEX_API_ESTIMATE_SOURCE,
+    codex_api_credit_estimate,
+    gemini_api_credit_estimates,
+)
 from lu_machinery.fleet.reset_reserve import (
     RESET_CREDIT_REASONS,
     RESET_CREDIT_SOURCES,
@@ -940,8 +944,12 @@ def _lane_reset_credits(pool: str, probe: object, now: datetime) -> dict[str, An
     )
 
 
-def _pool_pace(current_time: datetime) -> dict[str, Any]:
-    """Evaluate the same meter, plan and pace-file inputs as the collector."""
+def _pool_pace(current_time: datetime, tasks_dir: Path | None = None) -> dict[str, Any]:
+    """Evaluate the same meter, plan and pace-file inputs as the collector.
+
+    Credit pools read their spend from ``tasks_dir``, the routing budget's task store (the
+    process's store when ``None``).
+    """
     plans = subscriptions.read_drain_plans()
     config = subscriptions.pace_config_or_none()
     readings = subscriptions.READINGS
@@ -951,11 +959,12 @@ def _pool_pace(current_time: datetime) -> dict[str, Any]:
         logging.getLogger("state_router").warning("pool pace unreadable: %s", type(exc).__name__)
         return {"source": "unreadable",
                 "pools": subscriptions.pool_statuses({}, plans=plans, now=current_time, config=config),
-                "credit_pools": subscriptions.credit_pool_statuses({}, config, now=current_time)}
+                "credit_pools": subscriptions.credit_pool_statuses({}, config, now=current_time, tasks=tasks_dir)}
     return {"source": snapshot["sources"]["usage_cache"]["status"],
             "pools": subscriptions.pool_statuses(snapshot, plans=plans, now=current_time, config=config,
                                                  readings=readings),
-            "credit_pools": subscriptions.credit_pool_statuses(snapshot, config, now=current_time, readings=readings),
+            "credit_pools": subscriptions.credit_pool_statuses(snapshot, config, now=current_time, readings=readings,
+                                                               tasks=tasks_dir),
             # Aging re-derives the pool view from these same inputs (_age_pool_view), never fewer (#2216).
             "subscriptions": {**snapshot, "_drain_plans": plans, "_pace_config": config}}
 
@@ -1338,6 +1347,8 @@ def _compute_dispatch_routing_budget(
     unattributed_in_flight = None if pool_flight is None else pool_flight.get(_UNATTRIBUTED_POOL, 0)
     api_accounts = _build_api_accounts_payload(fresh=fresh_codexbar, health_records=health_records)
     codex_api_credit = codex_api_credit_estimate(resolved_tasks_dir, now=current_time)
+    # One row per Google AI plan account: the Neon Gemini API endpoints' credit (opencode --provider gemini-a|b).
+    gemini_api_credit = gemini_api_credit_estimates(resolved_tasks_dir, now=current_time)
     agents: dict[str, Any] = {}
     # Empty config case: unknown statuses, suppressed rec (no confident pick from absent data)
     if not budgets:
@@ -1433,7 +1444,7 @@ def _compute_dispatch_routing_budget(
                 in_flight=in_flight_by_agent,
             )
 
-        pool_pace = _pool_pace(current_time)
+        pool_pace = _pool_pace(current_time, resolved_tasks_dir)
         return {
             "generated_at": _isoformat_z(current_time),
             "agents": agents,
@@ -1444,6 +1455,7 @@ def _compute_dispatch_routing_budget(
             "unattributed_in_flight": unattributed_in_flight,
             "api_accounts": api_accounts,
             "codex_api_credit": codex_api_credit,
+            "gemini_api_credit": gemini_api_credit,
             "in_flight": in_flight_by_agent,
             "recommendation": rec,
             "diagnostics": {
@@ -1892,7 +1904,7 @@ def _compute_dispatch_routing_budget(
             "generatedAt/data age >15min — advisory downgraded to stale, verify manually (never hard block)"
         )
 
-    pool_pace = _pool_pace(current_time)
+    pool_pace = _pool_pace(current_time, resolved_tasks_dir)
     # Build warnings for any lane in deficit (authoritative or fallback)
     for lane in SUBSCRIPTION_LANES:
         if lane in agents:
@@ -2182,6 +2194,7 @@ def _compute_dispatch_routing_budget(
         "unattributed_in_flight": unattributed_in_flight,
         "api_accounts": api_accounts,
         "codex_api_credit": codex_api_credit,
+        "gemini_api_credit": gemini_api_credit,
         "in_flight": in_flight_by_agent,
         "recommendation": rec,
         "diagnostics": {
@@ -2790,6 +2803,11 @@ def _aged_routing_budget(
         diagnostics["data_age_s"] = round(reported_age, 1)
         diagnostics["stale"] = bool(diagnostics.get("stale")) or reported_age > threshold
         served["diagnostics"] = diagnostics
+    gemini_api = panel_values.mapping(served.get("gemini_api_credit"))
+    if gemini_api:
+        served["gemini_api_credit"] = {
+            account: _served_gemini_api_row(row, age_s, stale=age_s > threshold) for account, row in gemini_api.items()
+        }
     pool_age = _age_pool_view(served, age_s)
     if isinstance(diagnostics, dict) and "codexbar_freshness" in diagnostics:
         _age_codexbar_sources(served, diagnostics, elapsed_s=age_s, threshold=threshold)
@@ -2804,6 +2822,26 @@ def _aged_routing_budget(
     return _withdraw_routing_authorization(
         served, withdraw_pools=age_s > threshold or not isinstance(served.get("subscriptions"), dict),
     )
+
+
+def _served_gemini_api_row(row: object, age_s: float, *, stale: bool) -> object:
+    """A stored Gemini API credit row as served now: never credit left once its validity ended or it went stale.
+
+    The estimate was computed when the snapshot was; the UTC day may have passed ``valid_until`` since.
+    """
+    if not isinstance(row, dict) or row.get("age_s") is None:
+        return row
+    served = {**row, "age_s": age_s}
+    valid_until = row.get("valid_until")
+    try:
+        ended = not isinstance(valid_until, str) or datetime.now(UTC).date() > date.fromisoformat(valid_until)
+    except ValueError:
+        ended = True
+    if ended:
+        served.update(balance_probe_state="credit_validity_ended", status="unknown", estimated_remaining_usd=None)
+    elif stale:
+        served.update(freshness="stale", status="unknown", estimated_remaining_usd=None)
+    return served
 
 
 def _age_codexbar_sources(
@@ -3197,10 +3235,11 @@ _ROUTING_TIMES = frozenset({
     "generated_at", "window_start", "starts_on", "resets_at", "weekly_resets_at", "fetched_at",
     "last_failure_at", "last_outcome_at", "last_rate_limited_at", "limit_reset", "observed_at", "updated",
     "confirmed_at", "expires_at", "natural_reset_at", "credit_fetched_at", "rate_limits_checked_at", "runs_out_at",
-    "target_at", "price_table_date", "window_started_at", "plan_window_resets_at",
+    "target_at", "price_table_date", "window_started_at", "plan_window_resets_at", "valid_until",
 })
 _ROUTING_CONTAINERS = frozenset({
-    "agents", "api_accounts", "codex_accounts", "agy_accounts", "codex_api_credit", "in_flight", "diagnostics",
+    "agents", "api_accounts", "codex_accounts", "agy_accounts", "codex_api_credit", "gemini_api_credit", "in_flight",
+    "diagnostics",
     "recommendation", "interactive", "agentic_pool", "health", "runtime", "codexbar", "windows", "provider_windows",
     "primary", "secondary", "tertiary", "weekly", "five_hour", "session5h", "auto", "api", "grok_bot", "total", "session",
     "claude_accounts", "a", "b", "claude:a", "claude:b", "codex:a", "codex:b", "fleet_burn", "counts", "5m", "1h", "24h", "7d",
@@ -3222,6 +3261,7 @@ _ROUTING_ENUMS = {
     "balance_probe_state": {
         "ok", "NEED_KEY", "NEED_PROBE", "unknown", "unavailable", "unsupported", "error", "fresh", "stale",
         "binding_unavailable", "invalid_credit_settings", "grant_not_started", "incomplete_estimate",
+        "credit_validity_ended",
     },
     "currency": {"USD", "EUR", "credits"},
     "kind": {"prepaid_credits"},
@@ -3257,7 +3297,7 @@ _ROUTING_ENUMS = {
     "target_source": set(subscriptions.TARGET_SOURCES),
 }
 # Account labels a pool's dispatch route may name: Claude subscriptions and the Codex routes.
-_ROUTE_ACCOUNTS = frozenset({"a", "b", "sub", "b-sub", "api", "b-api"})
+_ROUTE_ACCOUNTS = frozenset({"a", "b", "sub", "b-sub", "api", "b-api", "kk", "szb"})
 
 
 def _public_route(raw: object) -> dict[str, str | None] | None:
@@ -3278,6 +3318,8 @@ def _public_credit_pool(raw: object) -> dict[str, Any]:
     out["use"] = panel_values.choice(row.get("use"), set(subscriptions.CREDIT_USES))
     out["unit"] = panel_values.choice(row.get("unit"), set(subscriptions.CREDIT_UNITS))
     out["route"] = _public_route(row.get("route"))
+    lower_bound = row.get("spend_lower_bound")
+    out["spend_lower_bound"] = lower_bound if isinstance(lower_bound, bool) else None
     missing = row.get("unmeasured")
     out["unmeasured"] = [what for what in subscriptions.CREDIT_UNMEASURED
                          if isinstance(missing, list) and what in missing]

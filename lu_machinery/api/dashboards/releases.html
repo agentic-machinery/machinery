@@ -1,0 +1,145 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Releases | Machinery</title>
+<link rel="icon" href="data:,">
+<link rel="stylesheet" href="/machinery.css">
+<style>
+  .release-identity { overflow-wrap: anywhere; }
+  .release-pages:not([hidden]) { display: flex; gap: .75rem; align-items: center; margin-top: 1rem; }
+  #release-picker { max-width: 100%; font: inherit; }
+</style>
+</head>
+<body>
+<a class="skip" href="#main">Skip to main content</a>
+<header>
+  <div class="header-top">
+    <div class="title"><h1>Releases</h1></div>
+    <div class="header-utils">
+      <nav class="sites" id="machinery-sites" aria-label="Sites"></nav>
+      <button type="button" class="theme-toggle" id="theme-toggle">Theme: Auto</button>
+      <button type="button" class="retry" id="refresh-releases">Refresh</button>
+    </div>
+  </div>
+  <div class="header-nav">
+    <nav class="pages" id="machinery-nav" aria-label="Pages">__MACHINERY_NAV__</nav>
+  </div>
+</header>
+<main id="main" tabindex="-1">
+  <section class="wide stacked" aria-labelledby="release-list-title">
+    <h2 id="release-list-title">Release list</h2>
+    <p id="release-status" role="status">Loading releases…</p>
+    <div id="release-list"></div>
+    <div class="release-pages" id="release-pages" hidden>
+      <button type="button" class="retry" id="newer">Newer releases</button>
+      <button type="button" class="retry" id="older">Older releases</button>
+    </div>
+  </section>
+  <section class="wide stacked" id="release-detail" aria-labelledby="release-detail-title" hidden>
+    <h2 id="release-detail-title">Release pipeline</h2>
+    <div id="pipeline" aria-live="polite"></div>
+  </section>
+</main>
+<script src="/machinery.js"></script>
+<script>
+"use strict";
+const {escapeHtml, labelled, safeHttpUrl, fetchJson, td, text} = Machinery;
+const API = "/api/releases/v1";
+const STAGES = {
+  cut: "Release cut",
+  infra_pin_pr: "Infra pin PR",
+  product_adopt_pr: "Product adopt PR",
+  post_release_pr: "Post-release PR",
+  rehearsal_accepted: "Rehearsal accepted on the second server",
+  rehearsal_run: "Rehearsal run on the second server",
+  installed: "Installed on the main host",
+};
+const STATES = {pending: "Pending", running: "Running", done: "Done", failed: "Failed", unknown: "Unknown"};
+const CANARIES = {pass: "Pass", fail: "Fail", unknown: "Unknown"};
+const byId = id => document.getElementById(id);
+let page = 1;
+let selected = null;
+
+function showPipeline(release) {
+  const headers = ["Stage", "State", "Time (UTC)", "Evidence"];
+  const stages = Object.entries(STAGES).map(([key, label]) => {
+    const stage = release.stages[key] || {};
+    const link = safeHttpUrl(stage.link);
+    return `<tr>${labelled([
+      text(label), text(STATES[stage.state] || "Unknown"), text(stage.time || "Unknown"),
+      td(link ? `<a href="${escapeHtml(link)}" aria-label="${escapeHtml(label)} evidence">GitHub</a>` : "—"),
+    ], headers)}</tr>`;
+  }).join("");
+  const canaries = Object.entries(release.contract_canary).map(([route, result]) =>
+    `<li>${escapeHtml(route)}: ${escapeHtml(CANARIES[result] || "Unknown")}</li>`).join("");
+  return `<h3>v${escapeHtml(release.version)}</h3>
+    <dl class="release-identity">
+      <dt>Source commit</dt><dd><code>${escapeHtml(release.source_commit || "Unknown")}</code></dd>
+      <dt>Wheel SHA-256</dt><dd><code>${escapeHtml(release.wheel_sha256 || "Unknown")}</code></dd>
+    </dl>
+    <h3>Contract canary</h3>${canaries ? `<ul>${canaries}</ul>` : "<p>Unknown</p>"}
+    <table><thead><tr>${headers.map(label => `<th scope="col">${label}</th>`).join("")}</tr></thead>
+    <tbody>${stages}</tbody></table>`;
+}
+
+function showReleases(releases) {
+  const headers = ["Version", "Published (UTC)", "Release cut"];
+  const body = releases.map(release => `<tr>${labelled([
+    text(`v${release.version}`), text(release.published_at || "Unknown"),
+    text(STATES[release.stages.cut.state] || "Unknown"),
+  ], headers)}</tr>`).join("");
+  const options = releases.map(release => {
+    const version = escapeHtml(release.version);
+    return `<option value="${version}">v${version}</option>`;
+  }).join("");
+  return `<table><thead><tr>${headers.map(label => `<th scope="col">${label}</th>`).join("")}</tr></thead>
+    <tbody>${body}</tbody></table>
+    <p><label for="release-picker">Inspect release</label> <select id="release-picker">${options}</select></p>`;
+}
+
+async function loadReleases(requestedPage) {
+  const refresh = byId("refresh-releases");
+  const newer = byId("newer");
+  const older = byId("older");
+  const status = byId("release-status");
+  refresh.disabled = newer.disabled = older.disabled = true;
+  byId("release-list").innerHTML = "";
+  byId("release-detail").hidden = true;
+  byId("release-pages").hidden = true;
+  status.textContent = "Loading releases…";
+  try {
+    const {data} = await fetchJson(`${API}?page=${requestedPage}`);
+    if (data.availability !== "ok") throw new Error("Releases unavailable");
+    page = requestedPage;
+    byId("release-pages").hidden = page === 1 && !data.next_page;
+    newer.disabled = page === 1;
+    older.disabled = !data.next_page;
+    status.textContent = data.releases.length ? "" : "No published releases on this page.";
+    if (!data.releases.length) return;
+    byId("release-list").innerHTML = showReleases(data.releases);
+    const picker = byId("release-picker");
+    if (data.releases.some(release => release.version === selected)) picker.value = selected;
+    const selectRelease = () => {
+      selected = picker.value;
+      const release = data.releases.find(item => item.version === selected);
+      byId("pipeline").innerHTML = showPipeline(release);
+    };
+    picker.addEventListener("change", selectRelease);
+    selectRelease();
+    byId("release-detail").hidden = false;
+  } catch {
+    status.textContent = "Release data is unavailable. Use Refresh to try again.";
+  } finally {
+    refresh.disabled = false;
+  }
+}
+
+byId("refresh-releases").addEventListener("click", () => loadReleases(page));
+byId("newer").addEventListener("click", () => loadReleases(page - 1));
+byId("older").addEventListener("click", () => loadReleases(page + 1));
+loadReleases(page);
+</script>
+</body>
+</html>

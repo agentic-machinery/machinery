@@ -9,7 +9,7 @@ from __future__ import annotations
 
 import math
 import os
-from collections.abc import Mapping
+from collections.abc import Callable, Iterable, Mapping
 from datetime import UTC, date, datetime, time
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
@@ -18,7 +18,7 @@ from typing import Any, cast
 from lu_machinery.agent_runtime.codex_accounts import CodexAccountRefused, load_codex_account_binding
 from lu_machinery.common.repo_root import machinery_path
 from lu_machinery.common.task_store_paths import read_cached_task_record
-from lu_machinery.dispatcher.store import parse_utc_timestamp
+from lu_machinery.dispatcher.store import TERMINAL, parse_utc_timestamp
 from lu_machinery.orchestration.task_record_store import iter_task_record_stats
 
 DEFAULT_NEAR_CAP_USD = 5.0
@@ -26,6 +26,7 @@ DEFAULT_WARM_USD = 20.0
 
 CODEX_API_PRICE_DATE = "2026-12-02"
 CODEX_API_ESTIMATE_SOURCE = "dispatch_token_estimate"
+GEMINI_API_ESTIMATE_SOURCE = CODEX_API_ESTIMATE_SOURCE
 # https://developers.openai.com/api/docs/pricing, standard short context.
 # USD per million uncached input, cached input, and output tokens.
 _CODEX_API_PRICES = {
@@ -34,13 +35,18 @@ _CODEX_API_PRICES = {
     "gpt-6-luna": (Decimal("0.10"), Decimal("0.01"), Decimal("0.50")),
 }
 _CODEX_API_TOKENS = ("input_tokens", "cached_input_tokens", "output_tokens")
+# Gemini API credits (owner order 2026-12-10). https://aistudio.google.com/docs/pricing, Gemini 4 Neon,
+# standard paid tier: USD per million input, cached (implicit caching) input, and output tokens, thinking included.
+GEMINI_API_PRICE_DATE = "2026-12-10"
+_GEMINI_API_PRICES = (Decimal("3"), Decimal("0.15"), Decimal("15"))
+_GEMINI_API_ALERT_FRACTION = Decimal("0.8")
 # What one task-record file version contributes: its start, run identity and cost, or None
-# when that version is no codex API run. Keyed by path and the version's stat stamp.
+# when that version is no run of the metered route. Keyed by path and the version's stat stamp.
 _CodexApiRun = tuple[datetime | None, tuple[str, str] | None, Decimal | None] | None
 _Stamp = tuple[int, int, int, int, int]
-# The last scan's runs by path, for one tasks directory. Each scan publishes a new map holding only
-# the files it saw since the grant, so vanished and rewritten versions leave it at once.
-_last_runs: tuple[str, dict[str, tuple[_Stamp, _CodexApiRun]]] = ("", {})
+# The last scan's runs by path, per meter and tasks directory. Each scan publishes a new map holding
+# only the files it saw since the grant, so vanished and rewritten versions leave it at once.
+_last_runs: dict[str, tuple[str, dict[str, tuple[_Stamp, _CodexApiRun]]]] = {}
 
 
 def _codex_api_run_cost(record: Mapping[str, Any]) -> Decimal | None:
@@ -62,30 +68,63 @@ def _codex_api_run_cost(record: Mapping[str, Any]) -> Decimal | None:
     return ((total_input - cached_input) * prices[0] + cached_input * prices[1] + output * prices[2]) / 1_000_000
 
 
-def _codex_api_run(path: Path, record: Mapping[str, Any] | None) -> _CodexApiRun:
-    """The run one record version contributes to the estimate, or None when it is no codex API run."""
-    if not record or record.get("agent") != "codex" or record.get("codex_account") not in ("api", "a-api"):
+def _token_count(value: object) -> int | None:
+    return value if type(value) is int and 0 <= value < 2**53 else None
+
+
+def _gemini_api_run_cost(record: Mapping[str, Any]) -> Decimal | None:
+    """OpenCode's summed step tokens: uncached input, output, reasoning and cache read/write, all disjoint.
+
+    Only a ``done`` run's usage is complete: OpenCode reports tokens when a step finishes, so a run that
+    ended any other way may have paid for a request whose step never finished. It reads unpriced. So does a
+    provider failure that merged delivery settled as ``done``: the worker keeps ``provider_terminal_failure``
+    true (and ``provider_terminal_status``) on it, and its usage is the same partial subtotal.
+    """
+    usage = record.get("usage")
+    if usage is None and isinstance(record.get("never_started_reason"), str) and record["never_started_reason"]:
+        return Decimal(0)
+    if not isinstance(usage, dict) or record.get("status") != "done":
         return None
+    if record.get("provider_terminal_failure") is not False or "provider_terminal_status" in record:
+        return None
+    # The endpoint serves one model (its dispatch refuses any other), so the endpoint sets the price.
+    prices = _GEMINI_API_PRICES
+    cache = usage.get("cache", {})
+    if not isinstance(cache, dict):
+        return None
+    counts = (usage.get("input"), usage.get("output"), usage.get("reasoning", 0), cache.get("read", 0),
+              cache.get("write", 0))
+    tokens = tuple(_token_count(count) for count in counts)
+    if any(count is None for count in tokens):
+        return None
+    uncached, output, reasoning, cache_read, cache_write = cast("tuple[int, int, int, int, int]", tokens)
+    # A cache write is billed as input; the price table's output price includes thinking.
+    return ((uncached + cache_write) * prices[0] + cache_read * prices[1] + (output + reasoning) * prices[2]) / 1_000_000
+
+
+def _metered_run(path: Path, record: Mapping[str, Any], cost: Decimal | None) -> _CodexApiRun:
     started = parse_utc_timestamp(record.get("started_at"))
     if started is None:
         return None, None, None
     # Restore and archive can expose the same run twice. Re-dispatch of a
     # task ID has a separate nonce and must still count as another run.
     run = (str(record.get("task_id") or path.stem), str(record.get("run_nonce") or started.isoformat()))
-    return started, run, _codex_api_run_cost(record)
+    return started, run, cost
 
 
-def codex_api_credit_estimate(
-    tasks_dir: Path, *, now: datetime, environ: Mapping[str, str] | None = None,
-) -> dict[str, Any]:
-    """Estimate from dispatch records, assigning each run to its UTC start date."""
-    env = os.environ if environ is None else environ
-    now = now.astimezone(UTC)
-    row: dict[str, Any] = {
+def _codex_api_run(path: Path, record: Mapping[str, Any] | None) -> _CodexApiRun:
+    """The run one record version contributes to the estimate, or None when it is no codex API run."""
+    if not record or record.get("agent") != "codex" or record.get("codex_account") not in ("api", "a-api"):
+        return None
+    return _metered_run(path, record, _codex_api_run_cost(record))
+
+
+def _credit_row(source: str, price_date: str, now: datetime) -> dict[str, Any]:
+    return {
         "kind": "prepaid_credits",
         "currency": "USD",
-        "source": CODEX_API_ESTIMATE_SOURCE,
-        "price_table_date": CODEX_API_PRICE_DATE,
+        "source": source,
+        "price_table_date": price_date,
         "fetched_at": now.isoformat(),
         "freshness": "unavailable",
         "status": "unknown",
@@ -95,6 +134,115 @@ def codex_api_credit_estimate(
         "usage_daily_usd": None,
         "usage_usd": None,
     }
+
+
+def _estimate_spend(
+    row: dict[str, Any], meter: str, tasks_dir: Path, *, now: datetime, since: datetime, budget: Decimal,
+    alert_fraction: Decimal, run_of: Callable[[Path, Mapping[str, Any] | None], _CodexApiRun],
+    always_read: Callable[[], Iterable[tuple[Path, Mapping[str, Any]]]] | None = None,
+) -> dict[str, Any]:
+    """Fill ``row`` from dispatch records of runs started at or after ``since`` (an aware instant).
+
+    The scan skips record files last written before ``since``. ``always_read`` yields records to consider
+        even so (a live run's record can keep its pre-``since`` write time until it settles). They are read first,
+    and a live record counts only when the directory scan that follows did not read that file: the scan's
+    version is the newer one. A run live at the first read and settled before the scan reaches it is read by
+    the scan (its settlement write postdates ``since``); one settled after is counted from its live record. No
+    run can settle unseen between the two reads.
+    """
+    row["starts_on"] = since.astimezone(UTC).date().isoformat()
+    if since > now:
+        row["balance_probe_state"] = "grant_not_started"
+        return row
+
+    grant_mtime = since.timestamp()
+    total = today = Decimal(0)
+    unknown = unknown_today = read_errors = 0
+    seen: set[tuple[str, str]] = set()
+
+    def note_read_error(_path: Path, _error: OSError) -> None:
+        nonlocal read_errors
+        read_errors += 1
+
+    def count(metered: _CodexApiRun) -> None:
+        nonlocal total, today, unknown, unknown_today
+        if metered is None:
+            return
+        started, run, cost = metered
+        if started is None or started > now:
+            unknown += 1
+            unknown_today += 1
+            return
+        if started < since or run in seen:
+            return
+        seen.add(cast("tuple[str, str]", run))
+        is_today = started.date() == now.date()
+        if cost is None:
+            unknown += 1
+            unknown_today += int(is_today)
+        else:
+            total += cost
+            if is_today:
+                today += cost
+
+    live = [] if always_read is None else [(os.fspath(path), run_of(path, record)) for path, record in always_read()]
+
+    directory_key = os.fspath(tasks_dir)
+    last = _last_runs.get(meter)
+    previous = last[1] if last is not None and last[0] == directory_key else {}
+    current: dict[str, tuple[_Stamp, _CodexApiRun]] = {}
+    for path, info in iter_task_record_stats(
+        tasks_dir, include_archive=True, on_error=note_read_error, report_non_regular=True,
+    ):
+        key = os.fspath(path)
+        try:
+            if info is None:
+                info = path.stat()
+            # Dispatch writes the record at admission and settlement. Pre-grant
+            # file versions cannot contain a run that started during the grant.
+            if info.st_mtime < grant_mtime:
+                continue
+            # The stat precedes the read, so a version rewritten in between is read again next scan.
+            stamp = (info.st_mtime_ns, info.st_size, info.st_ctime_ns, info.st_dev, info.st_ino)
+            known = previous.get(key)
+            if known is not None and known[0] == stamp:
+                metered = known[1]
+            else:
+                metered = run_of(path, read_cached_task_record(path, tasks_dir=tasks_dir))
+        except (OSError, ValueError):
+            read_errors += 1
+            continue
+        current[key] = (stamp, metered)
+        count(metered)
+    for key, metered in live:
+        if key not in current:  # a version the scan skipped as written before ``since``, or settled after it passed
+            count(metered)
+
+    _last_runs[meter] = (directory_key, current)
+    incomplete = bool(unknown or read_errors)
+    # A known subtotal can already justify the warning even if another run is
+    # unpriced. Withhold remaining credit whenever that subtotal is incomplete.
+    row.update(
+        balance_probe_state="incomplete_estimate" if incomplete else "ok",
+        freshness="fresh",
+        age_s=0.0,
+        status="near_cap" if total >= budget * alert_fraction else "unknown" if incomplete else "cool",
+        usage_daily_usd=None if unknown_today or read_errors else float(today),
+        usage_usd=None if incomplete else float(total),
+        estimated_remaining_usd=None if incomplete else float(max(Decimal(0), budget - total)),
+        unpriced_runs=unknown,
+        unreadable_records=read_errors,
+    )
+    return row
+
+
+def codex_api_credit_estimate(
+    tasks_dir: Path, *, now: datetime, environ: Mapping[str, str] | None = None,
+) -> dict[str, Any]:
+    """Estimate from dispatch records, assigning each run to its UTC start date."""
+    env = os.environ if environ is None else environ
+    now = now.astimezone(UTC)
+    row = _credit_row(CODEX_API_ESTIMATE_SOURCE, CODEX_API_PRICE_DATE, now)
     try:
         budget = load_codex_account_binding(environ=env).budget_usd
     except CodexAccountRefused:
@@ -113,24 +261,207 @@ def codex_api_credit_estimate(
     if not alert_fraction.is_finite() or not 0 < alert_fraction < 1:
         row["balance_probe_state"] = "invalid_credit_settings"
         return row
-    row["starts_on"] = grant.isoformat()
-    if grant > now.date():
-        row["balance_probe_state"] = "grant_not_started"
+    return _estimate_spend(row, "codex", tasks_dir, now=now, since=datetime.combine(grant, time.min, tzinfo=UTC),
+                           budget=budget, alert_fraction=alert_fraction, run_of=_codex_api_run)
+
+
+def gemini_api_credit_estimate(
+    tasks_dir: Path, *, now: datetime, account: str, environ: Mapping[str, str] | None = None,
+    launching_task_id: str | None = None,
+) -> dict[str, Any]:
+    """One Google AI plan account's Gemini API credit left: its claimed credit minus the estimated spend.
+
+    The spend is priced from the token usage of its endpoint's dispatch runs (``opencode`` with
+    ``--provider gemini-<account>``) started at or after the binding's ``observed_at`` instant; a run that
+    started before it and settled after it (or not yet) straddles the reading and keeps the estimate
+    incomplete. The key alone says nothing:
+    once the credit is used up the same key bills the paid balance, so anything unknown reads unknown.
+    Past the binding's ``valid_until`` the oldest included grant may have expired: the row reads unknown.
+    ``launching_task_id`` leaves out that task's own pre-launch record (``spawning``, no usage yet) for the
+    spawn-time check of that run; every other run without usage keeps the estimate incomplete.
+    """
+    from lu_machinery.dispatcher.providers.opencode import GEMINI_ENDPOINTS, gemini_api_binding
+
+    now = now.astimezone(UTC)
+    row = _credit_row(GEMINI_API_ESTIMATE_SOURCE, GEMINI_API_PRICE_DATE, now)
+    endpoints = [name for name, label in GEMINI_ENDPOINTS.items() if label == account]
+    if len(endpoints) != 1:
+        row["balance_probe_state"] = "binding_unavailable"
+        return row
+    try:
+        binding = gemini_api_binding(account, environ)
+    except ValueError:
+        row["balance_probe_state"] = "binding_unavailable"
+        return row
+    row["reference_budget_usd"] = float(binding.budget_usd)
+    row["valid_until"] = binding.valid_until.isoformat()
+    since = binding.observed_at
+    if now.date() > binding.valid_until:
+        row["balance_probe_state"] = "credit_validity_ended"
         return row
 
-    grant_mtime = datetime.combine(grant, time.min, tzinfo=UTC).timestamp()
-    total = today = Decimal(0)
-    unknown = unknown_today = read_errors = 0
-    seen: set[tuple[str, str]] = set()
+    def run_of(path: Path, record: Mapping[str, Any] | None) -> _CodexApiRun:
+        if not record or record.get("agent") != "opencode" or record.get("provider") != endpoints[0]:
+            return None
+        if (launching_task_id is not None and record.get("task_id") == launching_task_id
+                and record.get("status") == "spawning" and record.get("usage") is None):
+            return None
+        metered = _metered_run(path, record, _gemini_api_run_cost(record))
+        if metered is not None and metered[0] is not None and metered[0] < since:
+            finished = parse_utc_timestamp(record.get("finished_at"))
+            if finished is None or finished > since:
+                # Part of this run's spend may postdate the Billing reading: unpriced from the reading on.
+                return since, metered[1], None
+        return metered
 
-    def note_read_error(_path: Path, _error: OSError) -> None:
-        nonlocal read_errors
+    # Each record's projection depends on the reading instant and, for a launch check, on the launching task,
+    # so both are part of the projection cache key.
+    meter = f"gemini:{account}:{since.isoformat()}"
+    if launching_task_id is not None:
+        meter += f":launch:{launching_task_id}"
+    return _estimate_spend(row, meter, tasks_dir, now=now, since=since,
+                           budget=binding.budget_usd, alert_fraction=_GEMINI_API_ALERT_FRACTION, run_of=run_of,
+                           always_read=lambda: _active_records(tasks_dir))
+
+
+def _active_records(tasks_dir: Path) -> Iterable[tuple[Path, Mapping[str, Any]]]:
+    """The live task records admission counts (spawning or running), however long ago each was written."""
+    from lu_machinery.orchestration.dispatch_admission import iter_active_records
+
+    return iter_active_records(tasks_dir)
+
+
+def gemini_api_credit_estimates(
+    tasks_dir: Path, *, now: datetime, environ: Mapping[str, str] | None = None,
+) -> dict[str, dict[str, Any]]:
+    """Both accounts' Gemini API credit rows, keyed by account label; an unbound account reads unknown."""
+    from lu_machinery.dispatcher.providers.opencode import GEMINI_ENDPOINTS
+
+    return {account: gemini_api_credit_estimate(tasks_dir, now=now, account=account, environ=environ)
+            for account in dict.fromkeys(GEMINI_ENDPOINTS.values())}
+
+
+# Claude API credits on the API-key accounts (owner confirmation 2026-12-10: they pay our Claude Code
+# dispatches). https://platform.claude.com/docs/en/about-claude/pricing, standard (non-batch) prices:
+# USD per million uncached input, 5-minute cache write, 1-hour cache write, cache read and output tokens
+# (output includes thinking). Haiku 5.5 is priced at its base tier (prompts up to 100k tokens): a run's
+# totals cannot show which of its requests crossed that line, so its cost is a lower bound.
+CLAUDE_API_PRICE_DATE = "2026-12-10"
+_CLAUDE_API_PRICES = {
+    "claude-opus-5-5": (Decimal("4"), Decimal("5"), Decimal("8"), Decimal("0.20"), Decimal("20")),
+    "claude-sonnet-5-5": (Decimal("2"), Decimal("2.50"), Decimal("4"), Decimal("0.10"), Decimal("10")),
+    "claude-haiku-5-5": (Decimal("0.10"), Decimal("0.125"), Decimal("0.20"), Decimal("0.01"), Decimal("0.50")),
+    "claude-fable-5-2": (Decimal("8"), Decimal("10"), Decimal("16"), Decimal("0.20"), Decimal("40")),
+    "claude-fable-5-1": (Decimal("10"), Decimal("12.50"), Decimal("20"), Decimal("0.25"), Decimal("50")),
+}
+_CLAUDE_TIERED_MODELS = frozenset({"claude-haiku-5-5"})
+# A workspace-write run of these models may consult the Opus advisor (providers.claude.advisor_enabled),
+# billed at Opus prices. The record keeps the main model's usage only, so such a run's cost is a lower bound.
+_CLAUDE_ADVISED_MODELS = frozenset({"claude-sonnet-5-5", "claude-haiku-5-5"})
+# Fast mode doubles every listed price (Opus 5.5 $8/$40, Fable 5.2 $16/$80); US-only inference is 1.1x.
+_CLAUDE_FAST_MODELS = frozenset({"claude-opus-5-5", "claude-fable-5-2"})
+_CLAUDE_SPEED = {"standard": Decimal(1), "fast": Decimal(2)}
+_CLAUDE_GEO = {"global": Decimal(1), "us": Decimal("1.1")}
+# The API-key dispatch labels whose runs draw a credit pool, per agent, and the labels their task
+# records carry (Codex account a's key is also recorded as ``a-api``, as in the Codex estimate).
+CREDIT_POOL_ACCOUNTS = {
+    "codex": {"api": frozenset({"api", "a-api"})},
+    "claude": {"kk": frozenset({"kk"}), "szb": frozenset({"szb"})},
+}
+# What one task-record file version adds to the credit pools: (agent, dispatch label, start, run identity,
+# cost or None when it cannot be priced, cost is a lower bound), or None. Keyed by path and stat stamp.
+_CreditRun = tuple[str, str, datetime, tuple[str, str], Decimal | None, bool] | None
+_last_credit_runs: tuple[str, dict[str, tuple[_Stamp, _CreditRun]]] = ("", {})
+
+
+def _never_started(record: Mapping[str, Any]) -> bool:
+    """Whether the dispatcher refused this run before its provider started: it spent nothing, exactly."""
+    reason = record.get("never_started_reason")
+    return record.get("usage") is None and isinstance(reason, str) and bool(reason)
+
+
+def _claude_api_run_cost(record: Mapping[str, Any]) -> Decimal | None:
+    """One Claude run's cost from its summed request usage, or ``None`` when it cannot be priced."""
+    usage = record.get("usage")
+    if _never_started(record):
+        return Decimal(0)
+    if not isinstance(usage, dict):
+        return None
+    model = record.get("resolved_model") if record.get("resolved_model_known") is True else record.get("model")
+    prices = _CLAUDE_API_PRICES.get(model) if isinstance(model, str) else None
+    speed = _CLAUDE_SPEED.get(usage.get("speed", "standard"))
+    geo = _CLAUDE_GEO.get(usage.get("inference_geo", "global"))
+    if prices is None or speed is None or geo is None or (speed != 1 and model not in _CLAUDE_FAST_MODELS):
+        return None
+    split = usage.get("cache_creation", {})
+    if not isinstance(split, dict):
+        return None
+    counts = (usage.get("input_tokens"), split.get("ephemeral_5m_input_tokens", 0),
+              split.get("ephemeral_1h_input_tokens", 0), usage.get("cache_read_input_tokens", 0),
+              usage.get("output_tokens"), usage.get("cache_creation_input_tokens", 0))
+    if any(type(count) is not int or not 0 <= count < 2**53 for count in counts):
+        return None
+    uncached, write_5m, write_1h, read, output, written = cast("tuple[int, int, int, int, int, int]", counts)
+    if write_5m + write_1h != written:
+        return None  # the cache write split does not account for every written token
+    priced = (uncached * prices[0] + write_5m * prices[1] + write_1h * prices[2] + read * prices[3]
+              + output * prices[4])
+    return priced * speed * geo / 1_000_000
+
+
+def _credit_run(path: Path, record: Mapping[str, Any] | None) -> _CreditRun:
+    """The settled API-key run one record version adds to a credit pool, or None."""
+    if not record or record.get("status") not in TERMINAL:
+        return None  # not a run, or still in flight: its usage is not final yet
+    agent = record.get("agent")
+    accounts = CREDIT_POOL_ACCOUNTS.get(agent) if isinstance(agent, str) else None
+    recorded = record.get(f"{agent}_account") if accounts else None
+    label = next((label for label, names in (accounts or {}).items()
+                  if isinstance(recorded, str) and recorded in names), None)
+    started = parse_utc_timestamp(record.get("started_at"))
+    if label is None or started is None:
+        return None  # another route, or a settled run that never started and spent nothing
+    run = (str(record.get("task_id") or path.stem), str(record.get("run_nonce") or started.isoformat()))
+    if agent == "claude":
+        model = record.get("resolved_model") if record.get("resolved_model_known") is True else record.get("model")
+        partial = not _never_started(record) and (model in _CLAUDE_TIERED_MODELS or (
+            record.get("mode") == "workspace-write" and model in _CLAUDE_ADVISED_MODELS))
+        return cast(str, agent), label, started, run, _claude_api_run_cost(record), partial
+    return cast(str, agent), label, started, run, _codex_api_run_cost(record), False
+
+
+def api_credit_cycle_spends(
+    tasks_dir: Path, starts: Mapping[tuple[str, str], date], *, now: datetime,
+) -> dict[tuple[str, str], tuple[float, bool]]:
+    """Each credit pool's spend this cycle, in one pass over the dispatch task store.
+
+    ``starts`` maps a pool's route (agent, dispatch label) to its cycle's first UTC day. The result
+    maps it to (USD spent by its settled runs that started from that day to ``now``, lower bound).
+    Each run is priced from its token usage. A settled run that cannot be priced, an unreadable
+    record or a run dated after ``now`` counts as zero and marks the spend a lower bound, as does a
+    Claude model priced at its base tier or a Claude run that may have consulted the advisor. A run still in flight counts once it settles. A store whose
+    own directory cannot be listed (missing or unreadable) raises its ``OSError``: no spend is known.
+    """
+    global _last_credit_runs
+    now = now.astimezone(UTC)
+    totals = {route: Decimal(0) for route in starts}
+    lower = dict.fromkeys(starts, False)
+    if not starts:
+        return {}
+    oldest = datetime.combine(min(starts.values()), time.min, tzinfo=UTC).timestamp()
+    read_errors = 0
+    root_error: OSError | None = None
+
+    def note_read_error(path: Path, error: OSError) -> None:
+        nonlocal read_errors, root_error
         read_errors += 1
+        if path == tasks_dir:
+            root_error = error
 
-    global _last_runs
     directory_key = os.fspath(tasks_dir)
-    previous = _last_runs[1] if _last_runs[0] == directory_key else {}
-    current: dict[str, tuple[_Stamp, _CodexApiRun]] = {}
+    previous = _last_credit_runs[1] if _last_credit_runs[0] == directory_key else {}
+    current: dict[str, tuple[_Stamp, _CreditRun]] = {}
+    seen: set[tuple[str, str]] = set()
     for path, info in iter_task_record_stats(
         tasks_dir, include_archive=True, on_error=note_read_error, report_non_regular=True,
     ):
@@ -138,58 +469,34 @@ def codex_api_credit_estimate(
         try:
             if info is None:
                 info = path.stat()
-            # Dispatch writes the record at admission and settlement. Pre-grant
-            # file versions cannot contain a run that started during the grant.
-            if info.st_mtime < grant_mtime:
+            # Dispatch writes the record at admission and settlement: an older file version holds no run
+            # that started in any cycle asked for.
+            if info.st_mtime < oldest:
                 continue
-            # The stat precedes the read, so a version rewritten in between is read again next scan.
             stamp = (info.st_mtime_ns, info.st_size, info.st_ctime_ns, info.st_dev, info.st_ino)
             known = previous.get(key)
-            if known is not None and known[0] == stamp:
-                codex_run = known[1]
-            else:
-                codex_run = _codex_api_run(path, read_cached_task_record(path, tasks_dir=tasks_dir))
+            credit_run = known[1] if known is not None and known[0] == stamp else _credit_run(
+                path, read_cached_task_record(path, tasks_dir=tasks_dir))
         except (OSError, ValueError):
             read_errors += 1
             continue
-        current[key] = (stamp, codex_run)
-        if codex_run is None:
+        current[key] = (stamp, credit_run)
+        if credit_run is None:
             continue
-        started, run, cost = codex_run
-        if started is None or started > now:
-            unknown += 1
-            unknown_today += 1
+        agent, label, started, run, cost, tiered = credit_run
+        route = (agent, label)
+        if route not in starts or started.date() < starts[route] or run in seen:
             continue
-        if started.date() < grant:
+        seen.add(run)
+        if started > now or cost is None:
+            lower[route] = True
             continue
-        if run in seen:
-            continue
-        seen.add(cast("tuple[str, str]", run))
-        is_today = started.date() == now.date()
-        if cost is None:
-            unknown += 1
-            unknown_today += int(is_today)
-        else:
-            total += cost
-            if is_today:
-                today += cost
-
-    _last_runs = (directory_key, current)
-    incomplete = bool(unknown or read_errors)
-    # A known subtotal can already justify the warning even if another run is
-    # unpriced. Withhold remaining credit whenever that subtotal is incomplete.
-    row.update(
-        balance_probe_state="incomplete_estimate" if incomplete else "ok",
-        freshness="fresh",
-        age_s=0.0,
-        status="near_cap" if total >= budget * alert_fraction else "unknown" if incomplete else "cool",
-        usage_daily_usd=None if unknown_today or read_errors else float(today),
-        usage_usd=None if incomplete else float(total),
-        estimated_remaining_usd=None if incomplete else float(max(Decimal(0), budget - total)),
-        unpriced_runs=unknown,
-        unreadable_records=read_errors,
-    )
-    return row
+        totals[route] += cost
+        lower[route] = lower[route] or tiered
+    if root_error is not None:
+        raise root_error
+    _last_credit_runs = (directory_key, current)
+    return {route: (float(total), lower[route] or read_errors > 0) for route, total in totals.items()}
 
 
 def load_prepaid_budgets(budget_config_path: Path | None = None) -> dict[str, Any]:
