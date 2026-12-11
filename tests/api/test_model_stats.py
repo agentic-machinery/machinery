@@ -5125,3 +5125,94 @@ def test_code_quality_leaderboard_excludes_ukrainian_content_prs(tmp_path):
     # The existing all-profile authors table still retains both authors.
     all_authors = {row["model"]: row["prs"] for row in w7["authors"]}
     assert all_authors["gemini-4-neon"] == 10 and all_authors["gpt-6.2-sol"] == 10
+
+
+def test_branch_only_published_review_joins_explicit_pr_round_index(tmp_path):
+    """Defect class (F3 R2): a first-head rejection dispatched by branch only (no raw pr) and bound via
+    publication ledger is skipped by the round index, promoting the second-head approval to round 1."""
+    batch_state, tasks = _state(tmp_path)
+    # Round 1: branch-only review (no pr field on task record), published to PR #77 at head 1.
+    _review(tasks, "rev-branch-r1", "incorrect", ["P1"], repo="machinery", pinned_head="a" * 40,
+            agent="claude", model="claude-opus-5-5", resolved_model="claude-opus-5-5",
+            review_author_model="gpt-6.2-sol",
+            started_at=(NOW - timedelta(hours=5)).isoformat(),
+            finished_at=(NOW - timedelta(hours=4)).isoformat())
+    _publish(batch_state, ("rev-branch-r1", 77, "a" * 40, "CHANGES_REQUESTED"),
+             repository="agentic-machinery/machinery")
+    # Round 2: explicit PR #77 review on new head -> must be round 2+, NOT round 1.
+    _review(tasks, "rev-pr-r2", "correct", [], repo="machinery", pr=77, pinned_head="b" * 40,
+            agent="claude", model="claude-opus-5-5", resolved_model="claude-opus-5-5",
+            review_author_model="gpt-6.2-sol",
+            started_at=(NOW - timedelta(hours=2)).isoformat(),
+            finished_at=(NOW - timedelta(hours=1)).isoformat())
+    rows.backfill(tasks, batch_state)
+    snap = stats.collect(batch_state, tmp_path, NOW, landing=stats.Landing())
+    for view in ("windows", "page_windows"):
+        pair = {
+            (item["reviewer"], item["author"]): item
+            for item in snap[view]["7d"]["charts"]["quality_leaders"]["reviewer_refusals"]
+        }[("claude-opus-5-5", "gpt-6.2-sol")]
+        assert pair["round_1"] == {"approved": 0, "changes_requested": 1, "blocked": 0}, view
+        assert pair["round_2_plus"] == {"approved": 1, "changes_requested": 0, "blocked": 0}, view
+
+
+def test_code_rework_excludes_legacy_public_merges_with_published_ukrainian_review(tmp_path):
+    """Defect class (F4 R2): a legacy write in the public monorepo (no task family) whose merged PR has a
+    published Ukrainian review still enters code rework via writer attribution and reverses code-quality rank."""
+    batch_state, tasks = _state(tmp_path)
+    merged_at = NOW - timedelta(days=10)
+    followup_at = NOW - timedelta(days=9)
+    # Model A (gpt-6.2-sol): 10 code merges (0 reworked) + 5 legacy public-repo curriculum merges (all 5 reworked,
+    # each identified as ukrainian/medium in the publication ledger).
+    landing_prs: dict[tuple[str, str], stats._MergedPR] = {}
+    for idx in range(10):
+        pr_num = str(400 + idx)
+        sha = f"{400 + idx:040x}"
+        _record(tasks, f"code-sol-{idx}", repo="public", agent="codex", model="gpt-6.2-sol",
+                resolved_model="gpt-6.2-sol", mode="workspace-write", research_role="implementation",
+                research_task_family="code", status="done",
+                started_at=(merged_at - timedelta(hours=2)).isoformat(),
+                finished_at=(merged_at - timedelta(hours=1)).isoformat())
+        landing_prs[("public", pr_num)] = stats._MergedPR(
+            sha=sha, at=merged_at, task_ids={f"code-sol-{idx}"}, references=set(), reverted_shas=set(),
+        )
+    for idx in range(5):
+        pr_num = str(500 + idx)
+        fix_num = str(600 + idx)
+        sha = f"{500 + idx:040x}"
+        fix_sha = f"{600 + idx:040x}"
+        # Legacy write record without task_family in public repo -> work_category infers code_writing from repo.
+        _record(tasks, f"legacy-uk-{idx}", repo="public", agent="codex", model="gpt-6.2-sol",
+                resolved_model="gpt-6.2-sol", mode="workspace-write", status="done",
+                started_at=(merged_at - timedelta(hours=3)).isoformat(),
+                finished_at=(merged_at - timedelta(hours=2)).isoformat())
+        # Published Ukrainian review proves PR #500+idx is curriculum content, NOT code.
+        _review(tasks, f"uk-pub-{idx}", "correct", [], repo="public", pr=500 + idx, pinned_head=sha,
+                agent="agy", model="gemini-4-neon-high", resolved_model="gemini-4-neon-high",
+                review_profile="ukrainian", review_risk="medium", review_author_model="gpt-6.2-sol",
+                started_at=(merged_at - timedelta(hours=1, minutes=30)).isoformat(),
+                finished_at=(merged_at - timedelta(hours=1)).isoformat())
+        _publish(batch_state, (f"uk-pub-{idx}", 500 + idx, sha, "APPROVED"),
+                 repository="learn-ukrainian/learn-ukrainian.github.io")
+        # Landing PRs follow newest-first git log order so follow-up fixes come before the PR they rework.
+        landing_prs[("public", fix_num)] = stats._MergedPR(
+            sha=fix_sha, at=followup_at, task_ids=set(), references={pr_num}, reverted_shas=set(),
+        )
+        landing_prs[("public", pr_num)] = stats._MergedPR(
+            sha=sha, at=merged_at, task_ids={f"legacy-uk-{idx}"}, references=set(), reverted_shas=set(),
+        )
+    rows.backfill(tasks, batch_state)
+    landing = stats.Landing(
+        task_ids={f"code-sol-{i}" for i in range(10)} | {f"legacy-uk-{i}" for i in range(5)},
+        prs=landing_prs,
+        observed_through={"public": NOW},
+    )
+    snap = stats.collect(batch_state, tmp_path, NOW, landing=landing)
+    for view in ("windows", "page_windows"):
+        w30 = snap[view]["30d"]
+        # All-domain post-merge rework still counts all 15 merges (5 reworked).
+        all_rw = {r["model"]: r for r in w30["post_merge_rework_proxy"]}["gpt-6.2-sol"]
+        assert all_rw["rate"]["n"] == 15 and all_rw["reworked"] == 5, view
+        # Code-quality leaderboard excludes the 5 published Ukrainian PRs -> 0/10 rework!
+        code_row = {r["model"]: r for r in w30["charts"]["quality_leaders"]["code_writing"]}["gpt-6.2-sol"]
+        assert code_row["rework_merges"] == 10 and code_row["rework_rate"] == 0.0, view

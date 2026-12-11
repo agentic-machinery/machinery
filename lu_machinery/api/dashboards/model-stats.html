@@ -1524,7 +1524,7 @@ function renderQualityRefusals(data) {
       + cell(fmtRound(r.round_2_plus))
       + cell(fixShare) + "</tr>";
   });
-  return table(["Reviewer", "Author", "Rounds", "Approve / changes / block", "Changes requested %", "Round 1 (app / chg)", "Round 2+ (app / chg)", "Blocking with suggested fix"], body, [0, 1]);
+  return table(["Reviewer", "Author", "Rounds", "Approve / changes / block", "Changes requested %", "Round 1 (app / chg / blk)", "Round 2+ (app / chg / blk)", "Blocking with suggested fix"], body, [0, 1]);
 }
 function qualityRefusalsAnswer(data) {
   const rows = (data.charts?.quality_leaders?.reviewer_refusals || []).filter((r) => keepModel(r.reviewer) || keepAuthor(r.author));

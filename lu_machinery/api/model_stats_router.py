@@ -1186,6 +1186,10 @@ def _merge_outcomes(landing: Landing, rows: Iterable[_Row], record_prs: Iterable
         writers[repo, row.task_id] = row.model
         if delivery := row.raw.get("landing"):
             deliveries[repo, delivery["merge_sha"]].add(row.model)
+    recorded_classes = {
+        pr["key"]: str(pr.get("class") or "")
+        for pr in record_prs
+    }
     reviewed_authors = {
         pr["key"]: pr["author"]
         for pr in record_prs
@@ -1205,6 +1209,10 @@ def _merge_outcomes(landing: Landing, rows: Iterable[_Row], record_prs: Iterable
         earlier[repo, own_number] = followup
     outcomes = []
     for (repo, number), pr in landing.prs.items():
+        if code_only:
+            rec_cls = recorded_classes.get((repo, number))
+            if rec_cls is not None and not _is_code_pr_class(rec_cls):
+                continue
         eligible_at = pr.at + _REWORK_WINDOW
         if eligible_at >= until or repo not in landing.observed_through or eligible_at > landing.observed_through[repo]:
             continue
@@ -2125,6 +2133,17 @@ def _pinned_head(row: _Row) -> str | None:
     return None
 
 
+def _scorecard_pr_key(row: _Row) -> tuple[str, int] | None:
+    """Resolve a review row's PR key from its raw ``pr`` field or matched ``published_pr``."""
+    repo = str(row.raw.get("repo") or "public")
+    raw_pr = row.raw.get("pr")
+    if type(raw_pr) is int and raw_pr > 0:
+        return (repo, raw_pr)
+    if type(row.published_pr) is int and row.published_pr > 0:
+        return (repo, row.published_pr)
+    return None
+
+
 def _reviewer_refusals(
     rows: Sequence[_Row],
     author_name: Callable[[str], str] = str,
@@ -2133,10 +2152,11 @@ def _reviewer_refusals(
     """Review outcomes by (reviewer, author) and round, plus suggested-fix share when recorded (#2516).
 
     Rounds are numbered per ``(repo, pr, pinned_head)`` across the full PR review history ordered by
-    each head's earliest review start, so repeated reviews of the same head share one round and
-    window boundaries never promote a later head to round 1. Rows without an established PR and
-    pinned head leave round unknown. Rows without ``blocking_total``/``blocking_with_fix`` leave
-    ``suggested_fix_share`` as ``None`` (unknown, never 0).
+    each head's earliest review start, resolving the PR number from either the raw row or matched
+    publication record (``published_pr``) so branch-only reviews join their PR cleanly. Repeated
+    reviews of the same head share one round and window boundaries never promote a later head to
+    round 1. Rows without an established PR and pinned head leave round unknown. Rows without
+    ``blocking_total``/``blocking_with_fix`` leave ``suggested_fix_share`` as ``None`` (unknown).
     """
     full_history = rows if history is None else history
     never = datetime.max.replace(tzinfo=UTC)
@@ -2144,7 +2164,7 @@ def _reviewer_refusals(
     for row in full_history:
         if row.role != "review" or row.review is None or row.review[0] not in VERDICTS[:3]:
             continue
-        pr_key = _reviewed_pr(row)
+        pr_key = _scorecard_pr_key(row)
         head = _pinned_head(row)
         if pr_key is None or head is None:
             continue
@@ -2184,7 +2204,7 @@ def _reviewer_refusals(
         fix_with = 0
         for r in items:
             verdict = r.review[0] if r.review is not None else None
-            pr_key = _reviewed_pr(r)
+            pr_key = _scorecard_pr_key(r)
             head = _pinned_head(r)
             rd = round_of.get((pr_key[0], pr_key[1], head)) if (pr_key is not None and head is not None) else None
             if rd == 1:
