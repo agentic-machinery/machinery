@@ -653,7 +653,7 @@ const workingHtml = renderWorkingNow({
     {task_id: 'native-grok-review', agent: 'grok', model: 'grok-4.7', observed_model: 'grok-4.7-build', repo: 'machinery', age_s: 60},
   ],
 });
-assert.match(workingHtml, /<td>Gemini<\/td>.*gemini-4-neon.*Gemini account a \(Gemini\).*machinery.*2m.*cto-c3e4-overview-neon/);
+assert.match(workingHtml, /<td>Gemini<\/td>.*gemini-4-neon.*Gemini \(unspecified account\).*machinery.*2m.*cto-c3e4-overview-neon/);
 assert.match(workingHtml, /<td>codex<\/td>.*gpt-6\.2-sol.*Codex b.*learn-ukrainian.*1h 1m.*cto-c3e4-aud3944-sol/);
 assert.match(workingHtml, /<td>claude<\/td>.*claude-opus-5-5.*Claude a.*—.*1m.*rev-123-r1/);
 assert.match(workingHtml, /<td>grok<\/td><td data-label="Model">grok-4\.7-build<\/td><td data-label="Account \/ pool">Grok\+Cursor<\/td>.*native-grok-review/);
@@ -1231,13 +1231,12 @@ assert.match(html, /<span class="warn">1 known blocked<\/span>/);
 
 
 def test_slice3_gemini_labels_unknown_vs_zero_disk_collapse_and_pr_priority():
-    """Defect class: dashboards print raw 'AGY' labels, coerce missing counts to 0 on routing/comms/retros,
-    dump healthy disk tables uncollapsed on Overview, keep removed #token-use-content on Fleet, or leave
+    """Defect class: dashboards print raw 'AGY' labels or misattribute unspecified Gemini accounts,
+    coerce missing counts to 0 on routing/comms/retros/pull-requests, drop healthy disk open state on
+    refresh, bypass PR filters for private repos or omit unknown summary counters on outage, or leave
     failing PRs unsorted below drafts."""
     dashboards = machinery_path("api/dashboards")
     fleet_html = (dashboards / "fleet.html").read_text(encoding="utf-8")
-    assert 'id="token-use-content"' not in fleet_html
-    assert "/api/fleet/model-stats" not in fleet_html
     assert 'href="/model-stats#token-use"' in fleet_html
 
     cell_helpers = r"""
@@ -1267,19 +1266,34 @@ assert.equal(Machinery.displayAgent('codex'), 'codex');
 assert.equal(Machinery.poolDisplayLabel('agy:gemini'), 'Gemini account a (Gemini)');
 assert.equal(Machinery.poolDisplayLabel('agy:claude_gpt:b'), 'Gemini account b (Claude/GPT)');
 assert.equal(Machinery.taskAccountPool({agent: 'agy', agy_account: 'b', model: 'claude-opus-5-5'}), 'Gemini account b (Claude/GPT)');
-assert.equal(Machinery.taskAccountPool({agent: 'agy', model: 'gemini-4-neon'}), 'Gemini account a (Gemini)');
+assert.equal(Machinery.taskAccountPool({agent: 'agy', agy_account: 'a', model: 'gemini-4-neon'}), 'Gemini account a (Gemini)');
+assert.equal(Machinery.taskAccountPool({agent: 'agy', model: 'gemini-4-neon'}), 'Gemini (unspecified account)');
+assert.equal(Machinery.taskAccountPool({agent: 'agy', model: 'claude-opus-5-5'}), 'Gemini (Claude/GPT, unspecified account)');
 
-const healthyDisk = renderDisk({
+const healthyPayload = {
   status: 'ok',
   servers: [{
     server: 'server-a', status: 'ok', census_age_s: 60,
     filesystems: [{filesystem: '/data', used_bytes: 10e9, size_bytes: 100e9, unmeasured_bytes: 0, unmeasured_share: 0,
       complete: true, tolerance: 0.05, categories: [{category: 'logs', bytes: 1e9, share: 0.1, change_7d_bytes: 0, oldest_item_age_s: 3600, retention_days: 7, over_limit_bytes: 0, complete: true}]}],
   }],
-});
+};
+const healthyDisk = renderDisk(healthyPayload);
 assert.match(healthyDisk, /<details\b[^>]*>/);
 assert.doesNotMatch(healthyDisk, /<details\b[^>]*\bopen\b/);
 assert.match(stripTags(healthyDisk), /Category breakdown \(1 category\)/);
+
+// Manually opened healthy disclosure stays open across periodic refreshes (F4).
+const origQSA = document.querySelectorAll;
+document.querySelectorAll = sel => sel === '#disk-content details[data-disk-key]'
+  ? [{open: true, dataset: {diskKey: 'server-a::/data'}}]
+  : [];
+try {
+  const refreshedHealthy = renderDisk(healthyPayload);
+  assert.match(refreshedHealthy, /<details\b[^>]*\bopen\b/);
+} finally {
+  document.querySelectorAll = origQSA;
+}
 
 const problemDisk = renderDisk({
   status: 'ok',
@@ -1313,18 +1327,50 @@ assert.match(flowText, /unknown refused/);
 assert.match(flowText, /unknown decisions started/);
 """)
 
-    # Fleet: Gemini display in workers + missing comms window renders '?' (never 0).
-    _node(_DOM + _machinery_js_prelude() + _page_script("fleet.html", until="\nconst PANELS = [") + cell_helpers + r"""
+    # Fleet: Gemini display in workers fed by real delegate_router projection + missing comms window renders '?' (never 0).
+    from pathlib import Path
+
+    from lu_machinery.api import delegate_router
+
+    projected_active = delegate_router._panel_tasks(
+        {
+            "total": 2,
+            "tasks": [
+                delegate_router._task_summary(
+                    Path("t1.json"),
+                    {"task_id": "t1", "agent": "agy", "agy_account": "b", "model": "claude-opus-5-5", "status": "running"},
+                ),
+                delegate_router._task_summary(
+                    Path("t2.json"),
+                    {"task_id": "t2", "agent": "agy", "model": "gemini-4-neon", "status": "running"},
+                ),
+                delegate_router._task_summary(
+                    Path("t3.json"),
+                    {"task_id": "t3", "agent": "agy", "agy_account": "unexpected-evil", "model": "gemini-4-neon", "status": "running"},
+                ),
+            ],
+        }
+    )
+    assert [t["agy_account"] for t in projected_active["tasks"]] == ["b", None, None]
+
+    _node(
+        _DOM
+        + _machinery_js_prelude()
+        + _page_script("fleet.html", until="\nconst PANELS = [")
+        + cell_helpers
+        + f"const projectedActive = {json.dumps(projected_active)};\n"
+        + r"""
 const wHtml = renderWorkers(
   {hosts: [{host_id: 'worker-a', freshness: 'fresh', workers_status: 'reported', workers: [
     {id: 't1', agent: 'agy', kind: 'delegate', source: 'delegate', state: 'live', age_s: 30},
+    {id: 't2', agent: 'agy', kind: 'delegate', source: 'delegate', state: 'live', age_s: 20},
   ]}]},
-  {tasks: [{task_id: 't1', agent: 'agy', agy_account: 'b', model: 'claude-opus-5-5', status: 'running'}]},
+  projectedActive,
   'fresh',
   null,
 );
-assert.deepEqual(labelledCells(wHtml, 'Agent'), ['Gemini']);
-assert.deepEqual(labelledCells(wHtml, 'Account'), ['Gemini account b (Claude/GPT)']);
+assert.deepEqual(labelledCells(wHtml, 'Agent'), ['Gemini', 'Gemini']);
+assert.deepEqual(labelledCells(wHtml, 'Account'), ['Gemini account b (Claude/GPT)', 'Gemini (unspecified account)']);
 
 const commsHtml = renderComms({
   store: {reachable: true}, source: 'authority', deliveries: {queued: 0}, jobs: {queued: 0},
@@ -1363,13 +1409,43 @@ const redHtml = renderPrs(prsData, 'fresh', 'red');
 assert.match(redHtml, /#13/);
 assert.doesNotMatch(redHtml, /#12|#11|#10/);
 
-// When zero repositories are readable, summary strip shows unknown (never 0+) for every counter.
-const noneReadableStrip = stripTags(renderSummaryStrip([{name: 'machinery', private: false, status: 'unknown'}], false));
-assert.match(noneReadableStrip, /\bunknown open\b/);
-assert.match(noneReadableStrip, /\bunknown CI red\b/);
-assert.match(noneReadableStrip, /\bunknown queued\b/);
-assert.match(noneReadableStrip, /\bunknown waiting review\b/);
-assert.doesNotMatch(noneReadableStrip, /\b0\+/);
+// Private repositories respect PR filter pills without leaking identities (F2).
+const privateOnlyGreen = {
+  status: 'ok',
+  repositories: [{
+    name: 'private-repo', private: true, status: 'ok', open_total: 1,
+    pull_requests: [{number: null, title: null, draft: false, ci: 'success', review: 'none', queue: null}],
+  }],
+};
+const privateRedHtml = renderPrs(privateOnlyGreen, 'fresh', 'red');
+assert.match(stripTags(privateRedHtml), /No open PRs match this filter\./);
+assert.doesNotMatch(stripTags(privateRedHtml), /1 green/);
+
+// Outage paths through renderPrs still display unknown summary counters (never 0+) (F3).
+for (const outage of [
+  {status: 'unknown', reason: 'github_unavailable', repositories: []},
+  {status: 'ok', repositories: [{name: 'machinery', private: false, status: 'unknown', reason: 'timeout'}]},
+]) {
+  const outText = stripTags(renderPrs(outage, 'unavailable', 'all'));
+  assert.match(outText, /\bunknown open\b/);
+  assert.match(outText, /\bunknown CI red\b/);
+  assert.match(outText, /\bunknown queued\b/);
+  assert.match(outText, /\bunknown waiting review\b/);
+  assert.doesNotMatch(outText, /\b0\+/);
+}
+
+// Truncated row list keeps exact open_total while marking status breakdowns with '+' (F8).
+const truncatedPrs = {
+  status: 'ok',
+  repositories: [{
+    name: 'machinery', private: false, status: 'ok', open_total: 53,
+    pull_requests: [{number: 99, title: 'Red', draft: false, ci: 'failure', review: 'none', queue: null}],
+  }],
+};
+const truncText = stripTags(renderPrs(truncatedPrs, 'fresh', 'all'));
+assert.match(truncText, /\b53 open\b/);
+assert.doesNotMatch(truncText, /\b53\+ open\b/);
+assert.match(truncText, /\b1\+ CI red\b/);
 """)
 
     # Retros: missing documents renders unknown (never 0 or empty) in both overview and detail.

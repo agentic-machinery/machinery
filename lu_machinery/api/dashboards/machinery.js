@@ -446,9 +446,14 @@
       return Object.hasOwn(CODEX_ACCOUNTS, task.codex_account) ? CODEX_ACCOUNTS[task.codex_account] : "Codex, other account";
     }
     if (task.agent === "agy") {
-      const acctRaw = typeof task.agy_account === "string" && task.agy_account.trim() ? task.agy_account.trim() : "a";
-      const acctLabel = `Gemini account ${acctRaw}`;
+      const acctRaw = typeof task.agy_account === "string" && task.agy_account.trim() ? task.agy_account.trim() : "";
       const model = String(task.observed_model || task.model || "").toLowerCase();
+      if (!acctRaw) {
+        if (model.startsWith("gemini")) return "Gemini (unspecified account)";
+        if (model.startsWith("claude") || model.startsWith("gpt")) return "Gemini (Claude/GPT, unspecified account)";
+        return "Gemini (unspecified account)";
+      }
+      const acctLabel = `Gemini account ${acctRaw}`;
       if (model.startsWith("gemini")) return `${acctLabel} (Gemini)`;
       if (model.startsWith("claude") || model.startsWith("gpt")) return `${acctLabel} (Claude/GPT)`;
       return acctLabel;

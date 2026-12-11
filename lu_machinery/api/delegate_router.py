@@ -23,6 +23,7 @@ from fastapi import APIRouter, Depends, HTTPException, Query
 from fastapi.responses import JSONResponse
 
 from lu_machinery.agent_runtime.accounting import recorded_model_accounting_fields
+from lu_machinery.agent_runtime.agy_accounts import AGY_ACCOUNT_LABELS
 from lu_machinery.agent_runtime.codex_accounts import CODEX_ACCOUNT_ALIASES, CODEX_ACCOUNT_LABELS, DEFAULT_CODEX_ACCOUNT
 from lu_machinery.common import json_depth
 from lu_machinery.common.task_store_paths import read_cached_task_record
@@ -105,7 +106,7 @@ def _task_observations(task: dict[str, Any]) -> dict[str, Any]:
     fields = (
         "schema_version", "finished_at", "returncode", "head_sha", "remote_head_sha",
         "push_state", "commits_ahead", "worktree_dirty_on_exit",
-        "claude_account", "codex_account", "delivery_pr", "research_role",
+        "claude_account", "codex_account", "agy_account", "delivery_pr", "research_role",
     )
     result = {key: task[key] for key in fields if key in task}
     if "delivery_pr" in result:
@@ -1201,6 +1202,7 @@ def _panel_task(raw: object, catalog: Callable[[], dict[str, FleetRepo]]) -> dic
         "push_state": panel_values.choice(row.get("push_state"), {"pushed", "unpushed", "unknown"}, "unknown"),
         "claude_account": panel_values.choice(row.get("claude_account"), {"a", "b"}),
         "codex_account": panel_values.choice(account, CODEX_ACCOUNT_LABELS),
+        "agy_account": panel_values.choice(row.get("agy_account"), AGY_ACCOUNT_LABELS),
         "research_role": panel_values.choice(row.get("research_role"), {
             "implementer", "reviewer", "quality", "researcher", "orchestrator", "author", "driver", "recon",
         }),

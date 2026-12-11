@@ -103,3 +103,36 @@ def test_non_date_retro_parameter_is_refused_before_any_read(
     assert response.json() == {"detail": "invalid_date"}
     assert client.get("/api/cto/retros/..%2F2026-12-06").status_code in {404, 422}
     assert client.get("/api/cto/retros/2026-12-06").json()["retro"]["decisions"]["total"] == 1
+
+
+def test_unreadable_retro_folder_reports_documents_none_not_empty(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Defect class: a scandir OSError on a dated retro folder returns documents=[] instead of None, hiding read failures as empty."""
+    retros = _infra(tmp_path, monkeypatch)
+    unreadable = retros / "2026-12-07"
+    unreadable.mkdir()
+    empty_ok = retros / "2026-12-06"
+    empty_ok.mkdir()
+    real_scandir = cto_retros_router.os.scandir
+
+    def fake_scandir(path):
+        if Path(path) == unreadable:
+            raise PermissionError("simulated unreadable retro folder")
+        return real_scandir(path)
+
+    monkeypatch.setattr(cto_retros_router.os, "scandir", fake_scandir)
+    client = _client()
+
+    listed = client.get("/api/cto/retros")
+    assert listed.status_code == 200
+    by_date = {row["date"]: row for row in listed.json()["retros"]}
+    assert by_date["2026-12-07"]["documents"] is None
+    assert by_date["2026-12-07"]["documents_truncated"] is False
+    assert by_date["2026-12-06"]["documents"] == []
+
+    detail = client.get("/api/cto/retros/2026-12-07")
+    assert detail.status_code == 200
+    assert detail.json()["retro"]["documents"] is None
+    assert detail.json()["retro"]["documents_truncated"] is False
+    assert client.get("/api/cto/retros/2026-12-06").json()["retro"]["documents"] == []
