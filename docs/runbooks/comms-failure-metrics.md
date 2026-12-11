@@ -1,43 +1,128 @@
 # Fleet Comms failure metrics
 
 The authority-mode `metrics` CLI and `/api/comms/v1/metrics` expose
-`failure_windows.24h` and `failure_windows.7d`. Each contains `dead_letters`,
-`failed_deliveries` and `failed_jobs`, with a `total` and `by_recipient`.
-`failure_lifetime` contains separate lifetime totals. The older `dead_letters`,
-`deliveries` and `jobs` fields retain their lifetime meanings for compatibility.
+`observed_at`, `failure_windows.24h` and `failure_windows.7d`. Each window
+contains `dead_letters`, `failed_deliveries` and `failed_jobs`, with a `total`,
+`by_recipient` and canonical `by_seat` (in public JSON). `failure_lifetime`
+contains separate lifetime totals (`dead_letters`, `failed_deliveries`,
+`failed_jobs` and `dead_letters_excluded_cleanup`). The older `dead_letters`,
+`deliveries` and `jobs` fields retain their lifetime meanings for compatibility,
+with raw `dead_letters` derived from the same scan as
+`failure_lifetime.dead_letters + failure_lifetime.dead_letters_excluded_cleanup`.
 The Comms panel and summary chip warn from recent values only. Missing recent
 measurements display `?`; they are not inferred from lifetime counts.
 
-Windows include both endpoints and exclude future events. Dead letters use
-`created_at`; failed deliveries and jobs use `completed_at`, falling back to
-`updated_at` for historical rows. An old job that fails today counts today.
-The deliberate `deliveries expire-stale --apply` cleanup records its dead letters
-with reason `expired_by_cleanup`; no window, lifetime failure total or alert
-gauge counts them, and the fleet authority-health window ignores them too. A
+Multi-statement authority reads run inside one read-only snapshot transaction
+(`BEGIN`/`ROLLBACK` on SQLite; `BEGIN TRANSACTION ISOLATION LEVEL REPEATABLE
+READ READ ONLY`/`ROLLBACK` on PostgreSQL). Windows truncate `observed_at` to
+whole-second UTC, include both `[since, until]` endpoints and exclude future
+events. Dead letters use `created_at`; failed deliveries and jobs use
+`completed_at`, falling back to `updated_at` for historical rows. An old job
+that fails today counts today.
+
+Designed cleanup dead letters (`EXPECTED_CLEANUP_REASONS`: `expired_by_cleanup`
+from deliberate `deliveries expire-stale --apply` runs, and `recipient_settled`
+from expected cleanup of mail to a settled task) are not unresolved faults. No
+recent failure window total, `by_cause` count, `failure_lifetime.dead_letters`
+total, alert gauge or fleet authority-health window (`/api/fleet/health` and
+`/api/fleet/overview`) counts them. Instead, each `dead_letters` window reports
+them explicitly under `excluded_cleanup` (`total` and `by_reason`), and
+`failure_lifetime.dead_letters_excluded_cleanup` reports their lifetime total;
+the raw compatibility `dead_letters` total still includes both reasons. A
 genuine `deadline_expired` row, even in the same cleanup batch, still counts.
-The fleet authority-health window (`/api/fleet/health` and the authority health
-in `/api/fleet/overview`) also ignores `recipient_settled`, the expected cleanup
-of mail to a settled task. The failure windows, lifetime totals and alert gauges
-still count `recipient_settled`, and raw dead-letter totals include both reasons.
 Only state `failed` counts in the two failure measures; expired/dead-lettered
 rows remain represented by the separate dead-letter measure.
 
-Each `dead_letters` window also carries `by_cause`, one count per cause:
-`recipient_not_registered`, `recipient_settled`, `attempts_exhausted`,
-`expired_unread` (reason `deadline_expired`), `worker_failed`, `job_expired` (a
-job's deadline) and `other`. The causes sum to `total`. The CLI shows them now;
-`/api/comms/v1/metrics` drops the key until its public filter passes it through
-(the Fleet page work in #592).
+Each `dead_letters` window also carries:
+
+- `by_cause`, one count per cause: `recipient_not_registered`,
+  `recipient_settled` (zero here because settled-recipient rows are counted
+  under `excluded_cleanup`), `attempts_exhausted`, `expired_unread` (reason
+  `deadline_expired`), `worker_failed`, `job_expired` (a job's deadline) and
+  `other`. The causes sum to `total` (unresolved dead letters) in both the CLI
+  and `/api/comms/v1/metrics`.
+- `recent`, up to 50 most recent unresolved dead letters ordered by
+  `(dead_lettered_at DESC, dead_letter_id DESC)`, each carrying
+  `dead_letter_id`, `dead_lettered_at`, `cause`, `recipient`, `state` and
+  `subject_kind` (`delivery` or `job`), plus canonical `seat` in
+  `/api/comms/v1/metrics`.
+- `recent_coverage`, reporting `returned`, `total`, `omitted`, `truncated`,
+  `undated_excluded`, `event_set_version` (the 64-hex SHA-256 fingerprint of
+  the ordered matching `dead_letter_id` list), `reason` (`complete`,
+  `truncated_recent_sample` or `undated_dead_letters_excluded` in the CLI;
+  `/api/comms/v1/metrics` also adds `unrecognized_event_ids`,
+  `detail_route: "/api/comms/v1/dead-letters"`, and `unrecognized_event_id` /
+  `roster_unavailable` reasons) and `owner` (`none` when complete, else
+  `fleet-comms`).
 
 A request job inherits its message's recipient only when there is exactly one.
 Other jobs use `authority-job`, so fan-out never multiplies the event count.
 Older PostgreSQL job schemas without subject metadata also use `authority-job`;
 when they lack `completed_at`, the reader uses `updated_at`.
-The CLI preserves exact recipients. Public JSON and Prometheus retain fixed
-agent names, `claude-cto`, `kimi` and `authority-job`, combining other identities
-in `other`. They do not expose private session identities or unbounded labels.
-Legacy mode retains its older metrics; recent authority measurements are
-unavailable there.
+The CLI preserves exact recipients. Public JSON (`by_recipient`) and Prometheus
+(`lu_fleet_comms_*_recent_by_recipient`) retain fixed agent names,
+`claude-cto`, `kimi`, `authority-job` and configured driver-lane and external
+recipients loaded from `driver_lanes.json` and `area_assignments.yaml`,
+combining other identities in `other`. They do not expose private session
+identities or unbounded labels. Public JSON also exposes canonical `by_seat`
+(and per-event `seat`), mapping each unambiguous configured recipient alias to
+its seat key (such as `cto`, `infra`, `eggbot` or `other`) so metrics and
+detail endpoints share one owner key. Both `/api/comms/v1/metrics` and
+`/api/comms/v1/dead-letters` honor the configured Fleet Comms authority (SQLite
+or PostgreSQL), skipping the local SQLite file-existence gate under PostgreSQL
+and deriving `store.reachable` from the collector outcome. Legacy mode retains
+its older metrics; recent authority measurements are unavailable there.
+
+## Dead-letter detail and reconciliation (`GET /api/comms/v1/dead-letters`)
+
+`GET /api/comms/v1/dead-letters` serves body-free paginated dead-letter events
+covering both `delivery` and `job` subjects over the exact same whole-second
+UTC bounds and single read-only snapshot as `/api/comms/v1/metrics`.
+
+Query parameters:
+
+- `since`: `24h`, `7d` (default) or `all` (`422 unknown_since` otherwise).
+- `until`: optional ISO-8601 UTC timestamp (truncated to whole seconds; pass
+  `observed_at` from `/api/comms/v1/metrics` to pin the same window). Invalid
+  timestamps or windows that underflow `datetime.min` return `422 invalid_until`.
+- `event_set_version`: optional 64-hex SHA-256 fingerprint from
+  `failure_windows.<window>.dead_letters.recent_coverage.event_set_version` or
+  a prior page (`422 invalid_event_set_version` if malformed). Pass it on every
+  page when `offset > 0` so pagination stays pinned to one event set:
+  - Drift returns `dead_letters: []`, `total: null`, `next_offset: null`,
+    `coverage.complete: false`, `coverage.reason: "event_set_changed"`,
+    `coverage.owner: "fleet-comms"`, `expected_event_set_version` and the
+    current `event_set_version` so callers can restart from `offset=0`.
+  - Omitting `event_set_version` with `offset > 0` sets
+    `coverage.complete: false` and
+    `coverage.reason: "unpinned_pagination_offset"`.
+- `seat`: canonical seat key from the configured roster or `other` (complement
+  of all unambiguous configured seat recipients; `422 unknown_seat` otherwise).
+- `subject_kind`: `delivery` or `job` (`422 unknown_subject_kind` otherwise).
+- `cause`: closed cause name (`recipient_not_registered`, `recipient_settled`,
+  `attempts_exhausted`, `expired_unread`, `worker_failed`, `job_expired`,
+  `other` or `expired_by_cleanup`; `422 unknown_cause` otherwise).
+- `include_cleanup`: boolean, default `false`. When `false`,
+  `expired_by_cleanup` and `recipient_settled` rows stay out of `dead_letters`
+  and `total` and are counted under `excluded_cleanup`.
+- `limit` (`1..100`, default `50`) and `offset` (`>= 0`, default `0`).
+
+Each item carries `dead_letter_id`, `dead_lettered_at`, `cause`, `is_cleanup`,
+`recipient`, `seat`, `state`, `subject_kind`, `delivery_id`, `message_id`,
+`job_id` and `job_kind`, with `content_included: false` and `read_only: true`.
+Unavailable rosters, missing databases/tables or collector errors fail closed
+with `total: null`, `dead_letters: []`, `coverage.complete: false`, a typed
+`coverage.reason` (`roster_unavailable`, `plane_root_unavailable`, `db_missing`,
+`table_missing` or `collector_unavailable`) and `coverage.owner: "fleet-comms"`.
+Undated rows or unrecognized IDs similarly set `coverage.complete: false` with
+`undated_dead_letters_excluded` or `unrecognized_event_id`.
+
+To cross-check delivery rows on `GET /api/fleet/deliveries`, note that it keeps
+default `window_by=created` for the dashboard creation-cohort view while
+exposing `dead_lettered_at` and `dead_letter_cause` on every row. Pass
+`window_by=event` with matching `since`, `until` and optional `seat` (including
+`seat=other`) to reconcile delivery rows on the same event-time bounds as
+`/api/comms/v1/metrics` and `/api/comms/v1/dead-letters`.
 
 ## Alert integration
 
@@ -100,7 +185,9 @@ messages stay, nothing is deleted), ends those subscriptions and sends one
 summary notice per cause to `claude-cto`. It then applies the usual 7-day
 cutoff to the rest. Queued rows to the retired Kimi seats are expired too, as
 `recipient_not_registered` (a state change only; it is the one writer that does
-this). These expiries count in the recent windows under their cause.
+this). `recipient_not_registered` expiries count in the recent windows under their
+cause; `recipient_settled` expiries are excluded from unresolved failure totals
+and reported under `excluded_cleanup`.
 
 ## Remove a stale subscription
 
