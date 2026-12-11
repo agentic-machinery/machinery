@@ -238,8 +238,8 @@ hand off, push, open or update the draft PR, and settle per
    run the import command in that field before recording outcomes or starting the next round.
    If an accepted P0 or P1 finding lands on a PR that already has a recorded APPROVE, add the
    `hold` label at once: `"$PY" -m lu_machinery.publish pr-edit --number "$PR" --add-labels hold`.
-   On an APPROVE carrying eligible non-security P3s, follow-ups (policy §3 severity calibration)
-   or final-round non-security P2s,
+   On an APPROVE carrying eligible residuals under [policy](references/policy.md#recording-the-verdict)
+   (non-security P3s, follow-ups, or non-security P2s outside `security_paths.py` in any round),
    set each carried ID's state in the PR ledger for the approved head to
    `carried, ticket pending (claude-cto)`. Proceed when the other landing gates pass.
    The CTO files the tickets after merge ([policy](references/policy.md#recording-the-verdict)).

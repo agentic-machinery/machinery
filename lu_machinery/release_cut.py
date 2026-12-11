@@ -515,6 +515,7 @@ def _existing_head_review(
     from lu_machinery.review.language_lane import is_ukrainian_review
     from lu_machinery.review.record_cf_verdict import (
         RecordError,
+        _carry_p2_profile,
         _completion_refusal,
         _critical_review_seat,
         _inherited_security_reviews,
@@ -652,7 +653,12 @@ def _existing_head_review(
         if verdict.verdict == "APPROVED":
             if (
                 not verdict.ukrainian
-                and _completion_refusal(run.reply, allow_p3_only=True) is not None
+                and _completion_refusal(
+                    run.reply,
+                    allow_p3_only=True,
+                    carry_p2=_carry_p2_profile({**run.record, "review_profile": run_profile}),
+                )
+                is not None
             ):
                 continue
             try:

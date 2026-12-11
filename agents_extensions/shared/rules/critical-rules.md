@@ -133,8 +133,8 @@ everything" cannot survive this repo's merge rate and is corporate dual-control 
 > from it?**
 
 - **Yes → BLOCKING.** Dispose of under [review policy §§3–4](../skills/review-loop/references/policy.md#3-findings)
-  (fix and **RE-REVIEW**, dismiss with reviewer-confirmed evidence, or — on the final charged round
-  only for eligible non-security P2s — carry under §4). Includes: wrong behaviour or output; a
+  (fix and **RE-REVIEW**, dismiss with reviewer-confirmed evidence, or — in any round for eligible
+  non-security P2s outside `security_paths.py` — carry under §§3–4). Includes: wrong behaviour or output; a
   security or secret-handling defect; a change outside the PR's declared scope; coverage or a gate
   weakened or skipped; a factual claim in shipped prose that is wrong or unsupported (a wrong statement
   in an autopsy or a rule changes what readers conclude, so it blocks).
@@ -145,7 +145,7 @@ everything" cannot survive this repo's merge rate and is corporate dual-control 
   who disagrees escalates (rules core P6) rather than re-tiering their own finding; there is no
   second review.
 - **Scope of the question (#10665).** Blocking thresholds, reachability, uncertainty tie-breaks,
-  security exceptions, and final-round carry follow
+  security exceptions, and P2 carry follow
   [review policy §§3–4](../skills/review-loop/references/policy.md#3-findings).
   Dispositions, root-cause findings and INCONCLUSIVE follow the `local-code-review` checklist, Steps 2-6.
 

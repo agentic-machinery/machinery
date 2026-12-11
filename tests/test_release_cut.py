@@ -4636,6 +4636,56 @@ def test_release_review_ignores_unrecordable_completed_tasks_and_reuses_recordab
         contradicting_security_reply,
     ))
 
+    def _p2_approval_reply(path: str) -> str:
+        return json.dumps({
+            "schema_version": "code-review-findings.v1",
+            "overall": {
+                "correctness": "correct",
+                "confidence": 0.95,
+                "review_complete": True,
+                "explanation": "SECURITY_VERDICT: PASS\nApproved with one P2 note.",
+            },
+            "findings": [{
+                "id": "F1",
+                "title": "Minor polish note",
+                "body": "Small medium-severity detail.",
+                "priority": "P2",
+                "confidence": 0.9,
+                "category": "correctness",
+                "location": {"path": path, "start_line": 1, "end_line": 1, "claim_type": "present"},
+                "verbatim": "# release",
+                "why_wrong": "Minor mismatch on non-critical detail.",
+                "smallest_fix": "Adjust line 1.",
+                "sources": [f"{path}:1"],
+                "origin": {"kind": "new", "outside_obligation": None},
+                "trigger": {
+                    "actor": "release operator",
+                    "entry_point": "release_cut dispatch-review",
+                    "producer": "candidate release PR",
+                    "consequence": "minor cosmetic mismatch",
+                },
+            }],
+        })
+
+    # Defect class (#2540 F4 negative controls): explicit APPROVED with a blocking P2 (on security_paths.py or under
+    # security review_profile) is refused by record_cf_verdict and must NOT be reused as already_completed.
+    sec_path_p2_reply = _p2_approval_reply("lu_machinery/review/record_cf_verdict.py")
+    unrecordable_cases.append((
+        "approval-with-blocking-security-path-p2",
+        _base_record(stale_tid, result_sha256=hashlib.sha256(sec_path_p2_reply.encode("utf-8")).hexdigest()),
+        sec_path_p2_reply,
+    ))
+    carried_p2_reply = _p2_approval_reply("pyproject.toml")
+    unrecordable_cases.append((
+        "security-profile-approval-with-p2",
+        _base_record(
+            stale_tid,
+            review_profile="security",
+            result_sha256=hashlib.sha256(carried_p2_reply.encode("utf-8")).hexdigest(),
+        ),
+        carried_p2_reply,
+    ))
+
     pr_payload = {
         "number": pr_num, "state": "OPEN", "isDraft": False,
         "headRefName": branch, "headRefOid": head_sha,
@@ -4765,6 +4815,29 @@ def test_release_review_ignores_unrecordable_completed_tasks_and_reuses_recordab
     assert good_outcome.reviewer_agent == "agy"
     assert good_outcome.reviewer_model == "gemini-4-neon-high"
     assert good_outcome.reviewer_family == "google"
+    assert good_dispatches == []
+
+    # Positive control (#2540 F4): Defect class: _existing_head_review calls _completion_refusal without carry_p2 and
+    # skips a completed infra/code approval carrying an eligible non-security P2 instead of returning already_completed.
+    carried_tasks = tmp_path / f"tasks-{fleet_key}-recordable-carried-p2"
+    carried_tasks.mkdir()
+    carried_record = _base_record(
+        stale_tid,
+        result_sha256=hashlib.sha256(carried_p2_reply.encode("utf-8")).hexdigest(),
+    )
+    (carried_tasks / f"{stale_tid}.json").write_text(json.dumps(carried_record), encoding="utf-8")
+    (carried_tasks / f"{stale_tid}.result").write_text(carried_p2_reply, encoding="utf-8")
+    assert record_cf_verdict._task_verdict(carried_record, carried_p2_reply).verdict == "APPROVED"
+
+    carried_outcome = cut.start_release_pr_review(
+        repo_spec=fleet_key, pr_number=pr_num, kind=kind,
+        ownership_path=ownership_path, task_root=carried_tasks,
+    )
+    assert carried_outcome.review_status == "already_completed"
+    assert carried_outcome.task_id == stale_tid
+    assert carried_outcome.reviewer_agent == "agy"
+    assert carried_outcome.reviewer_model == "gemini-4-neon-high"
+    assert carried_outcome.reviewer_family == "google"
     assert good_dispatches == []
 
     # Round-2 F1: published earlier-head withheld GitHub verdict (with no local task record) requires

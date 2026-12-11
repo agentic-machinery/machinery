@@ -141,7 +141,7 @@ Every item must hold on the **current** head. A moved head voids the verdict and
    landing. Where the base branch has a merge queue (`isMergeQueueEnabled`, `full-send` step 7),
    PR CI never replaces the merge-group CI Gate on the real queue candidate (`workflow.md` §
    Merge policy); without one, these same-head checks are the last CI gate.
-4. On an APPROVE carrying eligible non-security P3s or final-round non-security P2s,
+4. On an APPROVE carrying eligible non-security P3s or non-security P2s outside `security_paths.py`,
    record `carried, ticket pending (claude-cto)` for each carried ID in the PR ledger for
    the approved head. Land once the other gates pass. The CTO files the tickets after merge
    ([review policy](../../review-loop/references/policy.md#recording-the-verdict)).

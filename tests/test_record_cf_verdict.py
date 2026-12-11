@@ -1681,7 +1681,7 @@ def test_blocking_verdict_outcome_required_before_next_round_and_approval(kind, 
     moving_head = SHA
     next_head = "1" * 40
     reply, verdict, labels = {
-        "structured": (_blocking_reply(["P1", "P2"]), "CHANGES_REQUESTED", ["F1", "F2"]),
+        "structured": (_blocking_reply(["P1", "P1"]), "CHANGES_REQUESTED", ["F1", "F2"]),
         "prose": ("VERDICT: CHANGES_REQUESTED\nThe requested behavior is missing.", "CHANGES_REQUESTED", [None]),
         "blocked": ("VERDICT: BLOCKED\nThe necessary test evidence is unavailable.", "BLOCKED", [None]),
         "withheld_security": (security_reply("correct", "P3"), "CHANGES_REQUESTED", ["F1"]),
@@ -1767,7 +1767,7 @@ def test_finding_outcome_verb_refuses_unpublished_unknown_or_nonblocking_finding
 
     monkeypatch.setenv("LEARN_UKRAINIAN_DISPATCH_TASK_ID", "author-task")
     tasks, _comments, _calls = setup_record(monkeypatch, tmp_path)
-    write_task(tasks, reply=_blocking_reply(["P2", "P3"]))
+    write_task(tasks, reply=_blocking_reply(["P1", "P3"]))
     # The run census shares one observation with the reply read: it runs while the archive lock is held, so an
     # archive or restore move (which takes that lock exclusively) cannot shift a record between its two listings.
     census = recorder._run_records
@@ -1889,7 +1889,7 @@ def test_finding_outcome_verb_refuses_unpublished_unknown_or_nonblocking_finding
     old_run = {**json.loads(hot.read_text()), "schema_version": 2, "task_id": "review-one"}
     (tasks / "review-one.20261120T120000Z.archived.json").write_text(json.dumps(old_run))
     (tasks / "review-one.20261120T120000Z.archived.result").write_bytes((tasks / "review-one.result").read_bytes())
-    write_task(tasks, reply=_blocking_reply(["P2", "P2"]), started_at="2026-09-23T14:00:00.000001+00:00")
+    write_task(tasks, reply=_blocking_reply(["P1", "P1"]), started_at="2026-09-23T14:00:00.000001+00:00")
     with pytest.raises(recorder.RecordError, match="review task id review-one names 2 runs in the task store"):
         label("F2", "fixed")
     assert len(_outcomes(tmp_path)) == 5
@@ -1948,7 +1948,7 @@ def test_record_stores_a_contest_only_against_the_previous_blocking_round(monkey
     def stored_contests():
         return [line for line in _outcomes(tmp_path) if line["kind"] == "contest"]
 
-    first = publish("review-one", _blocking_reply(["P1", "P2", "P3"]), "1" * 40)
+    first = publish("review-one", _blocking_reply(["P1", "P1", "P3"]), "1" * 40)
     assert "outcome_contests" not in first
     # Every fake comment has the same GitHub time: the PR's comment order is the round order.
     second = publish("review-two", _blocking_reply(
@@ -2213,7 +2213,7 @@ def test_unrelated_failure_never_uses_skeleton(scanned_recorder, tmp_path, monke
     assert comments == sent == [] and calls == {"posts": 0, "statuses": 0}
 
 
-def structured_review(count):
+def structured_review(count, *, priority="P2"):
     return {
         "schema_version": "code-review-findings.v1",
         "overall": {
@@ -2224,7 +2224,7 @@ def structured_review(count):
         },
         "findings": [{
             "id": f"F{number}", "title": "Synthetic finding", "body": "Synthetic finding body.",
-            "priority": "P2", "confidence": 0.9, "category": "correctness",
+            "priority": priority, "confidence": 0.9, "category": "correctness",
             "location": {"path": "scripts/example.py", "start_line": number, "end_line": number,
                          "claim_type": "present"},
             "verbatim": "value = shared_state", "why_wrong": "The state is not reset.",
@@ -2238,7 +2238,7 @@ def structured_review(count):
 @pytest.mark.usefixtures("agent_runtime_roots")
 def test_validated_structured_count_in_skeleton(scanned_recorder, tmp_path, count):
     tasks, comments, calls, sent, _ = scanned_recorder
-    reply = json.dumps(structured_review(count))
+    reply = json.dumps(structured_review(count, priority="P1"))
     write_task(tasks, reply=reply)
     before = (tasks / "review-one.result").read_bytes()
     result = recorder.record("review-one", pr_number=42, task_root=tasks, lock_root=tmp_path / "locks")
@@ -2302,7 +2302,7 @@ def test_changes_requested_with_only_p3_findings_records_approval(monkeypatch, t
 
 
 @pytest.mark.usefixtures('configured_roots', 'recorder_matcher')
-@pytest.mark.parametrize("blocking", ["P0", "P1", "P2"])
+@pytest.mark.parametrize("blocking", ["P0", "P1"])
 @pytest.mark.usefixtures("agent_runtime_roots")
 def test_pure_findings_object_with_a_blocking_entry_records_rejection(monkeypatch, tmp_path, blocking):
     """A rejection with findings of different priorities stays a rejection."""
@@ -2330,8 +2330,8 @@ _OUTSIDE = {"kind": "pre_existing", "outside_obligation": "No frozen criterion c
 @pytest.mark.usefixtures('configured_roots', 'recorder_matcher')
 @pytest.mark.parametrize(("tags", "verdict", "follow_ups"), [
     pytest.param([{"origin": _OUTSIDE, "trigger": _TRIGGER}], "APPROVED", ["F1"], id="outside_obligation_follows_up"),
-    pytest.param([{"origin": {"kind": "pre_existing"}, "trigger": _TRIGGER}], "CHANGES_REQUESTED", None,
-                 id="no_obligation_evidence_blocks"),
+    pytest.param([{"priority": "P1", "origin": {"kind": "pre_existing"}, "trigger": _TRIGGER}], "CHANGES_REQUESTED",
+                 None, id="no_obligation_evidence_blocks"),
     pytest.param([{"origin": _OUTSIDE, "trigger": None}], "APPROVED", ["F1"], id="missing_or_blank_trigger_follows_up"),
     pytest.param(["security", {"origin": None, "trigger": None}], "CHANGES_REQUESTED", ["F2"],
                  id="security_blocks_beside_a_follow_up"),
