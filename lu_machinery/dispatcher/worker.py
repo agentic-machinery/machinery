@@ -3012,6 +3012,8 @@ def _settle_placed_provider(run: placement.PlacementRun, spec: TaskSpec, record:
     if source := getattr(provider, "MODEL_SOURCE", None):
         record.update(_stream_attestation(source, parsed.resolved_model))
     record["usage"] = parsed.usage
+    if parsed.step_usage is not None:
+        record["step_usage"] = list(parsed.step_usage)
     if code == 124:
         run.abandon("timeout", "placed provider deadline exceeded")
         return
@@ -3219,7 +3221,7 @@ def supervise(path: Path, options: dict | None = None, hard_timeout: float | Non
     child, status, returncode, error, usage, text = None, "crashed", None, None, None, None
     start_refusal = None
     draft_fd: int | None = None  # a Savant write run's unnamed patch file (``_keep_savant_patch``)
-    resolved_model = sources_calls = source = transport_warning = None
+    resolved_model = sources_calls = source = transport_warning = step_usage = None
     schema_rejection: str | None = None
     started = time.monotonic()
     placed_server = _placed_server(record)
@@ -3593,7 +3595,9 @@ def supervise(path: Path, options: dict | None = None, hard_timeout: float | Non
                 {"output_schema": schema} if spec.agent in {"agy", "claude", "codex"} and schema is not None else {}
             )
             parsed = provider.parse(stdout, stderr, exit_code, final_text, **parse_options)
-            text, usage, sources_calls = parsed.text, parsed.usage, parsed.sources_mcp_call_count
+            text, usage, step_usage, sources_calls = (
+                parsed.text, parsed.usage, parsed.step_usage, parsed.sources_mcp_call_count,
+            )
             # Once parsed, the whole stream decides the model, whatever settlement follows (not the running value).
             resolved_model = parsed.resolved_model
             claude_identity_refusal = None
@@ -3848,6 +3852,8 @@ def supervise(path: Path, options: dict | None = None, hard_timeout: float | Non
                 duration_s=round(time.monotonic() - started, 3),
                 result_sha256=store.digest(spec.final_file.read_bytes()) if spec.final_file.exists() else None,
             )
+            if start_refusal is None and step_usage is not None:
+                record["step_usage"] = list(step_usage)
             if sources_calls is not None:
                 record["sources_mcp_call_count"] = sources_calls
             if record.get("require_review_verdict") is True:

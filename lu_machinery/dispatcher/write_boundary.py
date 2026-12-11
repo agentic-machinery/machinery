@@ -1978,9 +1978,9 @@ class _Boundary:
             # must be a directory below HOME, never HOME or anything holding it.
             login_directory = resolved.is_dir() and resolved != home and resolved.is_relative_to(home)
             if (path.is_symlink() or not (resolved.is_file() or login_directory)
-                    or _overlaps(resolved, repository)):
+                    or _overlaps(resolved, repository) or _overlaps(resolved, self.worktree)):
                 raise Refused("a credential is not a regular file or a login directory below HOME outside the "
-                              "primary")
+                              "primary and worktree")
             if login_directory and resolved not in logins:
                 # The worker writes only a task-local copy: nothing it plants there reaches the host directory or
                 # the host's readers of the login. A refreshed login is saved back after the run (_save_login).

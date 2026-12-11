@@ -34,6 +34,11 @@ _CODEX_API_PRICES = {
     "gpt-6.2-astra": (Decimal("8"), Decimal("0.40"), Decimal("40")),
     "gpt-6-luna": (Decimal("0.10"), Decimal("0.01"), Decimal("0.50")),
 }
+# Per-request long-context threshold (total input tokens) and long-context prices
+# (2x input / 2x cached input / 1.5x output for gpt-6.2-sol over 272K input tokens).
+_OPENAI_LONG_CONTEXT_TIERS: dict[str, tuple[int, tuple[Decimal, Decimal, Decimal]]] = {
+    "gpt-6.2-sol": (272_000, (Decimal("4"), Decimal("0.20"), Decimal("15"))),
+}
 _CODEX_API_TOKENS = ("input_tokens", "cached_input_tokens", "output_tokens")
 # Gemini API credits (owner order 2026-12-10). https://aistudio.google.com/docs/pricing, Gemini 4 Neon,
 # standard paid tier: USD per million input, cached (implicit caching) input, and output tokens, thinking included.
@@ -72,6 +77,30 @@ def _token_count(value: object) -> int | None:
     return value if type(value) is int and 0 <= value < 2**53 else None
 
 
+def _opencode_step_cost(
+    step: object,
+    prices: tuple[Decimal, Decimal, Decimal],
+    long_tier: tuple[int, tuple[Decimal, Decimal, Decimal]] | None = None,
+) -> tuple[Decimal, int] | None:
+    """Price one OpenCode token map and return ``(usd, total_input_tokens)``, or ``None`` if malformed."""
+    if not isinstance(step, dict):
+        return None
+    cache = step.get("cache", {})
+    if not isinstance(cache, dict):
+        return None
+    counts = (step.get("input"), step.get("output"), step.get("reasoning", 0), cache.get("read", 0),
+              cache.get("write", 0))
+    tokens = tuple(_token_count(count) for count in counts)
+    if any(count is None for count in tokens):
+        return None
+    uncached, output, reasoning, cache_read, cache_write = cast("tuple[int, int, int, int, int]", tokens)
+    total_input = uncached + cache_read + cache_write
+    active = long_tier[1] if long_tier is not None and total_input > long_tier[0] else prices
+    # A cache write is billed as input; the price table's output price includes thinking/reasoning.
+    cost = ((uncached + cache_write) * active[0] + cache_read * active[1] + (output + reasoning) * active[2]) / 1_000_000
+    return cost, total_input
+
+
 def _opencode_step_tokens_cost(record: Mapping[str, Any], prices: tuple[Decimal, Decimal, Decimal]) -> Decimal | None:
     """OpenCode's summed step tokens: uncached input, output, reasoning and cache read/write, all disjoint.
 
@@ -80,24 +109,14 @@ def _opencode_step_tokens_cost(record: Mapping[str, Any], prices: tuple[Decimal,
     provider failure that merged delivery settled as ``done``: the worker keeps ``provider_terminal_failure``
     true (and ``provider_terminal_status``) on it, and its usage is the same partial subtotal.
     """
-    usage = record.get("usage")
     if _never_started(record):
         return Decimal(0)
-    if not isinstance(usage, dict) or record.get("status") != "done":
+    if record.get("status") != "done":
         return None
     if record.get("provider_terminal_failure") is not False or "provider_terminal_status" in record:
         return None
-    cache = usage.get("cache", {})
-    if not isinstance(cache, dict):
-        return None
-    counts = (usage.get("input"), usage.get("output"), usage.get("reasoning", 0), cache.get("read", 0),
-              cache.get("write", 0))
-    tokens = tuple(_token_count(count) for count in counts)
-    if any(count is None for count in tokens):
-        return None
-    uncached, output, reasoning, cache_read, cache_write = cast("tuple[int, int, int, int, int]", tokens)
-    # A cache write is billed as input; the price table's output price includes thinking/reasoning.
-    return ((uncached + cache_write) * prices[0] + cache_read * prices[1] + (output + reasoning) * prices[2]) / 1_000_000
+    priced = _opencode_step_cost(record.get("usage"), prices)
+    return None if priced is None else priced[0]
 
 
 def _gemini_api_run_cost(record: Mapping[str, Any]) -> Decimal | None:
@@ -106,14 +125,45 @@ def _gemini_api_run_cost(record: Mapping[str, Any]) -> Decimal | None:
 
 
 def _openai_api_run_cost(record: Mapping[str, Any]) -> Decimal | None:
+    """Price an OpenCode OpenAI API run per request (step) before summing, honoring long-context tiers.
+
+    When ``step_usage`` is recorded, each request is priced against the model's context threshold (e.g.
+    272,000 total input tokens for ``gpt-6.2-sol``). Historical records carrying only summed ``usage`` are
+    priced only when total input is at or below that threshold (so no individual request could have crossed
+    it); otherwise they return ``None`` (incomplete/unpriced) rather than undercounting spend.
+    """
     if _never_started(record):
         return Decimal(0)
+    if record.get("status") != "done":
+        return None
+    if record.get("provider_terminal_failure") is not False or "provider_terminal_status" in record:
+        return None
     model = record.get("resolved_model") if record.get("resolved_model_known") is True else record.get("model")
     key = model.removeprefix("openai/") if isinstance(model, str) else None
     prices = _CODEX_API_PRICES.get(key) if isinstance(key, str) else None
-    if prices is None:
+    if prices is None or key is None:
         return None
-    return _opencode_step_tokens_cost(record, prices)
+    long_tier = _OPENAI_LONG_CONTEXT_TIERS.get(key)
+    usage = record.get("usage")
+    if not isinstance(usage, dict):
+        return None
+    if "step_usage" in record and record["step_usage"] is not None:
+        steps = record["step_usage"]
+        if not isinstance(steps, list) or not steps:
+            return None
+        total = Decimal(0)
+        for step in steps:
+            priced = _opencode_step_cost(step, prices, long_tier)
+            if priced is None:
+                return None
+            total += priced[0]
+        return total
+    flat = _opencode_step_cost(usage, prices)
+    if flat is None:
+        return None
+    if long_tier is not None and flat[1] > long_tier[0]:
+        return None  # summed totals above the per-request threshold cannot establish which requests crossed it
+    return flat[0]
 
 
 def _metered_run(path: Path, record: Mapping[str, Any], cost: Decimal | None) -> _CodexApiRun:

@@ -1275,7 +1275,9 @@ def test_api_credit_pools_report_route_and_cycle_spend_from_dispatch_tokens(monk
     _api_credit_run(tasks, "codex-sub", hour_ago, account="sub")
     _api_credit_run(tasks, "codex-running", hour_ago, status="running", usage=None)
     # OpenCode openai-a shares account a's pool; openai-b spends codex:b:api_credit (#2549).
-    # 1M uncached ($2) + 200k cached ($0.02) + 100k output ($1) = $3.02 per run.
+    # 5 short-context steps (240k total input each <= 272k): 1M uncached ($2) + 200k cached ($0.02) + 100k output ($1) = $3.02.
+    opencode_step = {"input": 200_000, "output": 10_000, "reasoning": 10_000,
+                     "cache": {"read": 40_000, "write": 0}}
     opencode_usage = {"input": 1_000_000, "output": 50_000, "reasoning": 50_000,
                       "cache": {"read": 200_000, "write": 0}}
     opencode_usd = 3.02
@@ -1283,7 +1285,8 @@ def test_api_credit_pools_report_route_and_cycle_spend_from_dispatch_tokens(monk
         (tasks / f"{name}.json").write_text(json.dumps({
             "schema_version": 2, "task_id": name, "run_nonce": f"fixture-{name}", "status": "done",
             "agent": "opencode", "provider": provider, "model": "gpt-6.2-sol", "started_at": hour_ago.isoformat(),
-            "usage": opencode_usage, "provider_terminal_failure": False,
+            "usage": opencode_usage, "step_usage": [dict(opencode_step) for _ in range(5)],
+            "provider_terminal_failure": False,
         }), encoding="utf-8")
     # Renewal is in 10 days, so this cycle began about 20 days ago; this run belongs to the last cycle.
     _api_credit_run(tasks, "codex-last-cycle", now - timedelta(days=25))

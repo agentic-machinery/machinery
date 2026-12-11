@@ -546,10 +546,12 @@ or Code Assist route exists.
 using one account's bound OpenAI API key, so monthly API credits refused by Codex CLI
 (`codex_byok_restricted_by_api_credit_promo`) can be spent by ordinary dispatches. Each account is
 its own pool (`openai-a` -> `codex:a:api_credit`, `openai-b` -> `codex:b:api_credit`), never pooled
-and never offered to peers. Supports `--mode read-only` and `--mode workspace-write`, efforts
-`medium` and `high` (default `high`). Not eligible for review of record, advice or driving until a
-measured canary (separate decision). Admission refuses an unbound account or an estimated credit
-balance unknown or below USD 5. Runbook: `docs/runbooks/openai-api-credits.md`.
+and never offered to peers. Supports `--mode read-only` (denies `bash`, `edit`, `task` and
+`external_directory` to isolate the mounted out-of-workspace key file from model tools) and
+`--mode workspace-write`, efforts `medium` and `high` (default `high`). Not eligible for review of
+record, advice or driving until a measured canary (separate decision). Admission refuses an unbound
+account, a key inside the workspace, a prompt carrying the key, or an estimated credit balance
+unknown or below USD 5. Runbook: `docs/runbooks/openai-api-credits.md`.
 
 **Read-only dispatch cwd:** `dispatch.py dispatch --mode read-only` uses a dispatch
 worktree. `--cwd` selects an existing valid dispatch checkout, never the primary

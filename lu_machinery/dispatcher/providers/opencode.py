@@ -295,6 +295,15 @@ def _openai_api_key(binding: OpenAiApiBinding) -> str:
     return _read_api_key(binding, max_bytes=_OPENAI_KEY_MAX_BYTES, prefix="openai_api")
 
 
+def _key_outside_workspace(key_file: Path, *roots: Path | None, prefix: str) -> None:
+    """Refuse a key file located inside the checkout or worktree, where in-workspace tools can read it."""
+    resolved_key = Path(os.path.realpath(key_file))
+    for root in roots:
+        if root is None:
+            continue
+        resolved_root = Path(os.path.realpath(root))
+        if resolved_key == resolved_root or resolved_key.is_relative_to(resolved_root):
+            raise ValueError(f"{prefix}_refused: {prefix}_key_in_workspace")
 def _resolved_key_file(binding: ApiKeyBinding, *, prefix: str) -> Path:
     """Canonical path to a validated key file, safe for OpenCode ``{file:...}`` and read-only binds."""
     resolved = Path(os.path.realpath(binding.key_file))
@@ -768,9 +777,11 @@ def endpoint_refusal(
         if refusal := _savant_runtime_refusal(env or {}):
             return refusal
         try:
-            _savant_api_key()
+            key = _savant_api_key()
         except ValueError as exc:
             return str(exc)
+        if spec is not None and key.encode("ascii") in spec.prompt_file.read_bytes():
+            return "savant_prompt_refused: prompt contains the configured SubQ credential"
         return None
     if is_openai_endpoint(selected):
         if spec is not None and (refusal := _openai_role_refusal(spec)):
@@ -789,10 +800,15 @@ def endpoint_refusal(
             return str(exc)
         try:
             binding = openai_api_binding(OPENAI_ENDPOINTS[selected])
-            _openai_api_key(binding)
-            _resolved_key_file(binding, prefix="openai_api")
+            key = _openai_api_key(binding)
+            key_file = _resolved_key_file(binding, prefix="openai_api")
+            _key_outside_workspace(
+                key_file, worktree, repo, spec.worktree if spec is not None else None, prefix="openai_api",
+            )
         except ValueError as exc:
             return f"opencode_endpoint_no_access: {selected}: {exc}"
+        if spec is not None and key.encode("ascii") in spec.prompt_file.read_bytes():
+            return "openai_api_prompt_refused: prompt contains the configured OpenAI API credential"
         if worktree is not None:
             project = _project_config(worktree, repo, sha)
             if project is None:
@@ -810,9 +826,11 @@ def endpoint_refusal(
         return str(exc)
     if is_gemini_endpoint(selected):
         try:
-            _gemini_api_key(gemini_api_binding(GEMINI_ENDPOINTS[selected]))
+            key = _gemini_api_key(gemini_api_binding(GEMINI_ENDPOINTS[selected]))
         except ValueError as exc:
             return f"opencode_endpoint_no_access: {selected}: {exc}"
+        if spec is not None and key.encode("ascii") in spec.prompt_file.read_bytes():
+            return "gemini_api_prompt_refused: prompt contains the configured Gemini API credential"
         if worktree is not None:
             project = _project_config(worktree, repo, sha)
             if project is None:
@@ -888,22 +906,52 @@ def _opencode_wildcard(value: str, pattern: str) -> bool:
     return re.fullmatch(escaped, value, re.DOTALL) is not None
 
 
-def _subagent_refusal(env: dict[str, str], cwd: Path, *, prefix: str = "gemini_api") -> str | None:
-    """Refuse unless every subagent start is denied in the run's effective permissions.
+def _last_matching_rule(rules: list[object], permission_name: str, target: str | None = None) -> dict[str, Any] | None:
+    """The last effective OpenCode permission rule matching ``permission_name`` (and ``target`` if given)."""
+    last: dict[str, Any] | None = None
+    for rule in rules:
+        if not isinstance(rule, dict):
+            continue
+        perm = rule.get("permission")
+        pattern = rule.get("pattern")
+        if not isinstance(perm, str) or not _opencode_wildcard(permission_name, perm):
+            continue
+        if target is not None and (not isinstance(pattern, str) or not _opencode_wildcard(target, pattern)):
+            continue
+        last = rule
+    return last
+
+
+def _subagent_refusal(
+    env: dict[str, str],
+    cwd: Path,
+    *,
+    prefix: str = "gemini_api",
+    read_only_key_file: Path | None = None,
+) -> str | None:
+    """Refuse unless effective permissions deny subagents (and, for read-only OpenAI runs, bash and external reads).
 
     OpenCode appends agent-level rules (an operator's included) after the launch's own, and the last rule
     matching a permission decides, by OpenCode's own wildcard match. So the last rule matching ``task`` must
-    deny every subagent, as OpenCode's own tool-disabling check reads it.
+    deny every subagent, as OpenCode's own tool-disabling check reads it. For a read-only OpenAI API run,
+    the last rule matching ``bash`` must also deny ``*``, and the last rule matching ``external_directory``
+    against the mounted key file and its parent directory must deny access (OpenCode's own trailing allow rule
+    for ``tool-output/*`` does not match a key outside that directory).
     """
     rules = _agent_rules(env, cwd)
     if not isinstance(rules, list):
         return f"{prefix}_config_refused: OpenCode's pinned agent or its effective permissions could not be confirmed"
-    last: object = None
-    for rule in rules:
-        if isinstance(rule, dict) and isinstance(rule.get("permission"), str) and _opencode_wildcard("task", rule["permission"]):
-            last = rule
-    if not isinstance(last, dict) or last.get("action") != "deny" or last.get("pattern") != "*":
+    last_task = _last_matching_rule(rules, "task")
+    if not isinstance(last_task, dict) or last_task.get("action") != "deny" or last_task.get("pattern") != "*":
         return f"{prefix}_config_refused: an inherited OpenCode permission can start subagents, whose usage is not metered"
+    if read_only_key_file is not None:
+        last_bash = _last_matching_rule(rules, "bash")
+        if not isinstance(last_bash, dict) or last_bash.get("action") != "deny" or last_bash.get("pattern") != "*":
+            return f"{prefix}_config_refused: read-only API-key runs must deny bash tool access"
+        for probe_path in (str(read_only_key_file), str(read_only_key_file.parent)):
+            last_ext = _last_matching_rule(rules, "external_directory", probe_path)
+            if not isinstance(last_ext, dict) or last_ext.get("action") != "deny":
+                return f"{prefix}_config_refused: read-only API-key runs must deny external_directory access to the key path"
     return None
 
 
@@ -1045,6 +1093,7 @@ def build(spec: TaskSpec, env: dict[str, str]) -> Invocation:
         if key.encode("ascii") in spec.prompt_file.read_bytes():
             raise ValueError("openai_api_prompt_refused: prompt contains the configured OpenAI API credential")
         key_file = _resolved_key_file(binding, prefix="openai_api")
+        _key_outside_workspace(key_file, spec.worktree, prefix="openai_api")
         # Only the selected account's key reaches OpenCode, as a file reference in its config; no key is in the
         # environment, which OpenCode's shell tool and every command it runs inherit.
         config = _openai_config_dict(wire_route, key_file)
@@ -1074,8 +1123,16 @@ def build(spec: TaskSpec, env: dict[str, str]) -> Invocation:
             readers, writers = (), ()
         sources_entry = {"type": "local", "command": sources_command(), "enabled": bool(readers)}
         # The OS boundary contains shell commands. ``edit`` covers edit, write and patch.
-        permission = {"bash": "allow", "webfetch": "allow", "edit": "deny", "task": "deny",
-                      **_sources_permission(readers, writers)}
+        # Read-only OpenAI API-key runs also deny bash and external_directory so model tools cannot read the
+        # mounted key file (which lies outside the workspace) while OpenCode's config loader reads {file:...}.
+        permission = {
+            "bash": "deny" if openai_route else "allow",
+            **({"external_directory": "deny"} if openai_route else {}),
+            "webfetch": "allow",
+            "edit": "deny",
+            "task": "deny",
+            **_sources_permission(readers, writers),
+        }
         # Checkout config could replace the relay or override tool permissions at agent level.
         # Keep OpenCode's background plugin dependency setup offline to leave proxy capacity for webfetch.
         child_env.update(OPENCODE_DISABLE_PROJECT_CONFIG="1", OPENCODE_PURE="1", npm_config_offline="true")
@@ -1095,7 +1152,8 @@ def build(spec: TaskSpec, env: dict[str, str]) -> Invocation:
         raise ValueError(refusal)
     if openai_route:
         probe_env = {**child_env, "OPENCODE_CONFIG_CONTENT": json.dumps(probe_config, separators=(",", ":"))}
-        if refusal := _subagent_refusal(probe_env, spec.worktree, prefix="openai_api"):
+        ro_key = key_file if spec.mode == "read-only" else None
+        if refusal := _subagent_refusal(probe_env, spec.worktree, prefix="openai_api", read_only_key_file=ro_key):
             raise ValueError(refusal)
     argv += ["--", spec.prompt_file.read_text(encoding="utf-8")]
     return Invocation(argv, None, child_env, None)
@@ -1113,6 +1171,7 @@ def _sum_tokens(total: Any, step: Any) -> Any:
 
 def parse(stdout: str, stderr: str, returncode: int, final_text: str | None) -> ParsedResult:
     text, chunks, usage, reason = None, [], None, None
+    steps: list[dict[str, Any]] = []
     error = f"opencode exited with code {returncode}" if returncode else None
     for line in jsonl_lines(stdout):
         try:
@@ -1136,7 +1195,8 @@ def parse(stdout: str, stderr: str, returncode: int, final_text: str | None) -> 
             if reason not in ("stop", "completed", "tool-calls"):
                 error = error or "opencode terminal failure"
             if isinstance(part.get("tokens"), dict):
-                # Each step reports its own tokens: the run's usage is their sum.
+                # Keep per-step tokens for request-threshold pricing (e.g. >272k context tiers) and sum for totals.
+                steps.append(part["tokens"])
                 usage = part["tokens"] if usage is None else _sum_tokens(usage, part["tokens"])
         state = part.get("state")
         rejected = ("rejected", "cancelled", "permission_denied", "permission_rejected")
@@ -1145,4 +1205,7 @@ def parse(stdout: str, stderr: str, returncode: int, final_text: str | None) -> 
     text = "".join(chunks).strip() if chunks else text
     if reason is not None and reason not in ("stop", "completed"):
         error = error or "opencode incomplete terminal outcome"
-    return ParsedResult(text or None, usage, error or (None if text else "opencode missing final response"))
+    return ParsedResult(
+        text or None, usage, error or (None if text else "opencode missing final response"),
+        step_usage=tuple(steps) if steps else None,
+    )

@@ -33,6 +33,11 @@ catalog) can spend those credits through OpenCode's built-in `openai` provider (
   (`opencode_effort_refused`).
 - Supports `--mode read-only` and `--mode workspace-write` (with owned paths enforced as for other
   OpenCode routes). Any other mode is refused (`openai_api_mode_refused`).
+- On `--mode read-only`, OpenCode tool permissions deny `bash`, `external_directory`, `edit`, and
+  `task` (verified against `opencode debug agent build`, refusing with `openai_api_config_refused`
+  if any inherited rule allows them). Because the mounted key file must lie outside the workspace
+  (`openai_api_key_in_workspace` refusal otherwise), model tools (`read`, `grep`, `glob`) cannot
+  reach it while OpenCode's config loader resolves `{file:...}` at startup.
 - Not eligible for review of record, advice or driving until a measured canary (separate decision).
   Any review, advisory or driving typing is refused (`openai_api_role_refused`).
 - The binding and key files exist only on the main host, so dispatch never places an OpenAI API
@@ -50,14 +55,18 @@ catalog) can spend those credits through OpenCode's built-in `openai` provider (
 
 ## Private binding
 
-Keys stay in owner-only (mode 600) private secret files outside the repository. The dispatcher
-validates the selected account's key file at admission and launch, and passes OpenCode only a
-`{file:...}` reference in `OPENCODE_CONFIG_CONTENT`. No key value is placed in `argv`, task
+Keys stay in owner-only (mode 600) private secret files outside the repository and worktree. The
+dispatcher validates the selected account's key file at admission and launch, and passes OpenCode
+only a `{file:...}` reference in `OPENCODE_CONFIG_CONTENT`. No key value is placed in `argv`, task
 records, logs, or any environment variable (`OPENAI_API_KEY`, `CODEX_API_KEY`, `DEEPSEEK_API_KEY`
 and `OPENROUTER_API_KEY` are dropped from the child environment). In `--mode read-only`, the write
 boundary mounts only the selected account's validated key file read-only (`--ro-bind`), never
-`~/.local/share/opencode/auth.json` or the other account's key file. A prompt containing the
-configured key is refused (`openai_api_prompt_refused`).
+OpenCode's saved `auth.json` or the other account's key file, while OpenCode tool permissions deny
+`bash` and `external_directory`. In `--mode workspace-write`, the threat model matches the Gemini
+API route (`docs/runbooks/gemini-api-credits.md`): the agent can still read the key file on
+purpose, as it can any file of the same user. A prompt containing the configured key is refused at
+admission before any worktree or `.prompt` file is written (`openai_api_prompt_refused`), and
+re-checked at launch.
 
 The private `openai_api_accounts.json` sits in the user's learn-ukrainian config directory beside
 `codex_accounts.json` and `gemini_api_accounts.json`, owner-only (mode 600).
@@ -100,10 +109,12 @@ The private `openai_api_accounts.json` sits in the user's learn-ukrainian config
   or `b`) and `credit_pool` (`codex:a:api_credit` or `codex:b:api_credit`). `dispatch --dry-run`
   prints the same fields without printing the key or key path.
 - `lu_machinery.fleet.prepaid_status.openai_api_credit_estimate` estimates remaining credit from
-  `budget_usd` minus priced OpenCode step tokens since `observed_at` (using the standard OpenAI API
-  price table for `gpt-6.2-sol`: USD 2 input / 0.10 cached input / 10 output per million tokens).
-  Account `a` also includes `codex --codex-account api` runs since `observed_at` because both routes
-  draw `codex:a:api_credit`.
+  `budget_usd` minus per-request (per-step) priced OpenCode tokens since `observed_at` (using the
+  OpenAI API price table for `gpt-6.2-sol`: USD 2 input / 0.10 cached input / 10 output per million
+  tokens for steps up to 272K total input, and 2x input / 2x cached input / 1.5x output for steps
+  above 272K). Historical flat-total records above 272K without `step_usage` read incomplete rather
+  than undercounting spend. Account `a` also includes `codex --codex-account api` runs since
+  `observed_at` because both routes draw `codex:a:api_credit`.
 - Monitor's `credit_pools` (`pool_pace.yaml` + `api_credit_cycle_spends`) attributes settled
   `openai-a` spend to `codex:a:api_credit` and settled `openai-b` spend to `codex:b:api_credit`.
 - Admission and spawn both refuse when the estimated remaining credit is unknown

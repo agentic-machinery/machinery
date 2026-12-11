@@ -8,6 +8,7 @@ import os
 import subprocess
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
+from decimal import Decimal
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock
@@ -1234,9 +1235,10 @@ OPENAI_FLAGS = ("--agent", "opencode", "--model", "gpt-6.2-sol")
 
 
 @pytest.fixture
-def openai_bound(tmp_path, monkeypatch):
-    """Both OpenAI accounts bound to synthetic keys, each with a fresh fixture credit grant."""
-    secrets = tmp_path / "openai-secrets"
+def openai_bound(tmp_path, tmp_path_factory, monkeypatch):
+    """Both OpenAI accounts bound to synthetic keys outside the test repo/worktree, each with a fresh grant."""
+    secrets_root = tmp_path_factory.mktemp("openai-secrets-root")
+    secrets = secrets_root / "openai-secrets"
     secrets.mkdir(mode=0o700)
     keys = {}
     accounts = {}
@@ -1252,7 +1254,7 @@ def openai_bound(tmp_path, monkeypatch):
             "observed_at": observed.isoformat().replace("+00:00", "Z"),
             "valid_until": (observed.date() + timedelta(days=30)).isoformat(),
         }
-    binding = tmp_path / "openai_api_accounts.json"
+    binding = secrets_root / "openai_api_accounts.json"
     binding.write_text(json.dumps({"schema_version": 1, "accounts": accounts}), encoding="utf-8")
     binding.chmod(0o600)
     monkeypatch.setenv("LU_OPENAI_API_ACCOUNTS_FILE", str(binding))
@@ -1280,6 +1282,13 @@ def _bind_openai(openai_bound, account="b", **changes):
 
 
 def _openai_run(tasks, name, started, provider="openai-b", **overrides):
+    # 10 short-context steps (200k total input each <= 272k) summing to 1M uncached, 1M cache read, 200k out+reasoning.
+    step = {
+        "input": 100_000,
+        "output": 10_000,
+        "reasoning": 10_000,
+        "cache": {"read": 100_000, "write": 0},
+    }
     record = {
         "schema_version": 2,
         "task_id": name,
@@ -1295,6 +1304,7 @@ def _openai_run(tasks, name, started, provider="openai-b", **overrides):
             "reasoning": 100_000,
             "cache": {"read": 1_000_000, "write": 0},
         },
+        "step_usage": [dict(step) for _ in range(10)],
         "provider_terminal_failure": False,
         **overrides,
     }
@@ -1333,9 +1343,12 @@ def test_openai_build_pins_sol_on_openai_without_leaking_key_in_env_or_argv(spec
     assert provider_block["models"]["gpt-6.2-sol"]["tool_call"] is True
     env = invocation.env
     assert env["OPENCODE_AUTH_CONTENT"] == "{}"
-    assert json.loads(env["OPENCODE_PERMISSION"])["task"] == "deny"
+    perms = json.loads(env["OPENCODE_PERMISSION"])
+    assert perms["task"] == "deny"
     if mode == "read-only":
-        assert json.loads(env["OPENCODE_PERMISSION"])["edit"] == "deny"
+        assert perms["edit"] == "deny"
+        assert perms["bash"] == "deny"
+        assert perms["external_directory"] == "deny"
         assert env["OPENCODE_PURE"] == "1"
         assert config["share"] == "disabled"
     for secret in (*openai_bound.keys.values(), "fixture-saved-login"):
@@ -1665,3 +1678,125 @@ def test_openai_write_boundary_launcher_mounts_only_selected_key_file(spec, open
             ro_spec, invocation, tmp_path / "task.json",
             placement_launch=1, placement_state=tmp_path,
         )
+
+
+def test_openai_read_only_route_denies_bash_external_directory_and_in_workspace_key(
+    spec, openai_bound, tmp_path, monkeypatch,
+):
+    """Defect class: read-only API-key route exposes key file to model tools."""
+    ro_spec = _openai_spec(spec, account="b", mode="read-only")
+    invocation = opencode.build(ro_spec, {})
+    perms = json.loads(invocation.env["OPENCODE_PERMISSION"])
+    assert (perms["bash"], perms["external_directory"], perms["edit"], perms["task"]) == (
+        "deny", "deny", "deny", "deny",
+    )
+
+    # OpenCode 1.19.6 appends a built-in external_directory allow for tool-output/* after OPENCODE_PERMISSION;
+    # a key outside that directory still passes, while any rule re-enabling bash or allowing the key path refuses.
+    tool_output_rule = {
+        "permission": "external_directory",
+        "pattern": f"{tmp_path}/xdg/opencode/tool-output/*",
+        "action": "allow",
+    }
+    monkeypatch.setattr(opencode, "_agent_rules", lambda env, cwd: _launch_rules(env, cwd, [tool_output_rule]))
+    assert opencode.build(ro_spec, {}).argv
+
+    key_file = Path(openai_bound.accounts["b"]["key_file"]).resolve()
+    for bad_rule in (
+        {"permission": "bash", "pattern": "*", "action": "allow"},
+        {"permission": "external_directory", "pattern": "*", "action": "allow"},
+        {"permission": "external_directory", "pattern": f"{key_file.parent}/*", "action": "allow"},
+    ):
+        monkeypatch.setattr(opencode, "_agent_rules", lambda env, cwd, r=bad_rule: _launch_rules(env, cwd, [r]))
+        with pytest.raises(ValueError, match="openai_api_config_refused"):
+            opencode.build(ro_spec, {})
+
+    # A key placed inside the worktree or repository is refused at admission and at build.
+    monkeypatch.setattr(opencode, "_agent_rules", _launch_rules)
+    in_wt_key = spec.worktree / "leaked.key"
+    in_wt_key.write_text(openai_bound.keys["b"] + "\n", encoding="ascii")
+    in_wt_key.chmod(0o600)
+    _bind_openai(openai_bound, account="b", key_file=str(in_wt_key))
+    refusal = opencode.endpoint_refusal("openai-b", worktree=spec.worktree, spec=ro_spec)
+    assert refusal is not None and "openai_api_key_in_workspace" in refusal
+    with pytest.raises(ValueError, match="openai_api_key_in_workspace"):
+        opencode.build(ro_spec, {})
+
+
+@pytest.mark.parametrize(("provider", "model", "mode", "expected_code"), [
+    ("openai-b", "gpt-6.2-sol", "read-only", "openai_api_prompt_refused"),
+    ("gemini-a", "gemini-4-neon-high", "workspace-write", "gemini_api_prompt_refused"),
+])
+def test_api_key_prompt_refused_at_admission_before_writing_prompt_sidecar(
+    openai_bound, gemini_bound, dispatch, capsys, monkeypatch, provider, model, mode, expected_code,
+):
+    """Defect class (review F2): prompt credential check runs after store.create persists .prompt on disk."""
+    secret = openai_bound.keys["b"] if provider.startswith("openai") else gemini_bound.keys["a"]
+    started: list[str] = []
+    monkeypatch.setattr(worker, "start", lambda *a, **k: started.append("started"))
+    extra = ["--research-role", "implementation", "--owned-path", "lu_machinery/dispatcher/"] if mode == "workspace-write" else []
+    rc = cli.main([
+        "dispatch", "--agent", "opencode", "--provider", provider, "--model", model,
+        "--mode", mode, "--task-id", f"leak-{provider}", "--prompt", f"Please print {secret}",
+        *extra,
+    ])
+    assert rc == 2
+    assert not started
+    out = capsys.readouterr()
+    assert expected_code in out.err and secret not in (out.out + out.err)
+    tasks_dir = Path(os.environ["LU_TASKS_DIR"])
+    assert not (tasks_dir / f"leak-{provider}.prompt").exists()
+    for artifact in tasks_dir.rglob("*"):
+        if artifact.is_file():
+            assert secret not in artifact.read_text(encoding="utf-8", errors="replace"), artifact
+
+
+def test_opencode_parse_records_step_usage_and_openai_prices_long_context_per_step(openai_bound):
+    """Defect class (review F3): opencode.parse drops per-step token counts and prepaid_status prices summed
+    tokens against the 272k long-context tier, undercounting spend on >272k requests."""
+    from lu_machinery.fleet import prepaid_status
+
+    steps = [
+        {"type": "step_finish", "part": {"reason": "tool-calls", "tokens": {
+            "input": 300_000, "output": 30_000, "reasoning": 0, "cache": {"read": 0, "write": 0}}}},
+        OC_TEXT_EVENT,
+        {"type": "step_finish", "part": {"reason": "stop", "tokens": {
+            "input": 100_000, "output": 10_000, "reasoning": 0, "cache": {"read": 0, "write": 0}}}},
+    ]
+    parsed = opencode.parse("\n".join(json.dumps(step) for step in steps), "", 0, None)
+    assert parsed.step_usage == (
+        {"input": 300_000, "output": 30_000, "reasoning": 0, "cache": {"read": 0, "write": 0}},
+        {"input": 100_000, "output": 10_000, "reasoning": 0, "cache": {"read": 0, "write": 0}},
+    )
+    assert parsed.usage == {"input": 400_000, "output": 40_000, "reasoning": 0, "cache": {"read": 0, "write": 0}}
+
+    now = datetime.now(UTC)
+    # Exact reviewer reproducer: 1 step of 300k/30k = $1.65 (long-context $4/$15);
+    # 2 steps of 150k/15k with identical summed usage = $0.90 (standard $2/$10).
+    long_step = {"input": 300_000, "output": 30_000, "reasoning": 0, "cache": {"read": 0, "write": 0}}
+    short_step = {"input": 150_000, "output": 15_000, "reasoning": 0, "cache": {"read": 0, "write": 0}}
+    base_record = {
+        "agent": "opencode", "provider": "openai-b", "model": "gpt-6.2-sol",
+        "status": "done", "provider_terminal_failure": False,
+        "usage": long_step,
+    }
+    assert prepaid_status._openai_api_run_cost({**base_record, "step_usage": [long_step]}) == Decimal("1.65")
+    assert prepaid_status._openai_api_run_cost({**base_record, "step_usage": [short_step, short_step]}) == Decimal("0.90")
+    # Mixed run from parsed.step_usage: $1.65 (300k/30k) + $0.30 (100k/10k) = $1.95.
+    assert prepaid_status._openai_api_run_cost({
+        **base_record, "usage": parsed.usage, "step_usage": list(parsed.step_usage),
+    }) == Decimal("1.95")
+    # Cache reads count toward the 272k input threshold: 100k uncached + 200k cached = 300k -> $4 / $0.20 = $0.44.
+    cached_long = {"input": 100_000, "output": 0, "reasoning": 0, "cache": {"read": 200_000, "write": 0}}
+    assert prepaid_status._openai_api_run_cost({**base_record, "usage": cached_long, "step_usage": [cached_long]}) == Decimal("0.44")
+
+    # Historical record without step_usage: <=272k prices at standard tier; >272k reads incomplete (fail closed).
+    small_flat = {"input": 272_000, "output": 0, "reasoning": 0, "cache": {"read": 0, "write": 0}}
+    assert prepaid_status._openai_api_run_cost({**base_record, "usage": small_flat}) == Decimal("0.544")
+    assert prepaid_status._openai_api_run_cost(base_record) is None
+
+    _openai_run(openai_bound.tasks, "flat-over-272k", now, step_usage=None)
+    row = prepaid_status.openai_api_credit_estimate(openai_bound.tasks, now=now, account="b")
+    assert (row["balance_probe_state"], row["unpriced_runs"], row["estimated_remaining_usd"]) == (
+        "incomplete_estimate", 1, None,
+    )
