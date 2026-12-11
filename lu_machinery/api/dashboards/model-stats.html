@@ -1510,7 +1510,7 @@ function renderQualityRefusals(data) {
     if (!rd) return "unknown";
     const total = (rd.approved || 0) + (rd.changes_requested || 0) + (rd.blocked || 0);
     if (!total) return "—";
-    return `${num(rd.approved)} / ${num(rd.changes_requested)}${rd.blocked ? ` / ${num(rd.blocked)}` : ""}`;
+    return `${num(rd.approved)} / ${num(rd.changes_requested)} / ${num(rd.blocked)}`;
   };
   const body = rows.map((r) => {
     const fixShare = r.suggested_fix_share === null || r.suggested_fix_share === undefined

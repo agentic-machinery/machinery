@@ -1172,9 +1172,17 @@ def _is_code_pr_class(cls: object) -> bool:
     return value.startswith(("code/", "infra/")) or value in {"code", "infra", "code-review"}
 
 
+def _is_ukrainian_pr_class(cls: object) -> bool:
+    """True when a PR review class identifies Ukrainian/curriculum content."""
+    value = str(cls or "").strip().lower()
+    return value.startswith("ukrainian/") or "ukrainian" in value
+
+
 def _merge_outcomes(landing: Landing, rows: Iterable[_Row], record_prs: Iterable[Mapping[str, Any]],
-                    until: datetime, *, code_only: bool = False) -> list[tuple[str, datetime, bool]]:
+                    until: datetime, *, code_only: bool = False,
+                    published_ukrainian_prs: Iterable[tuple[str, str]] = ()) -> list[tuple[str, datetime, bool]]:
     """One observation per attributed merge with a full seven days of local follow-up."""
+    excluded_prs = frozenset(published_ukrainian_prs) if code_only else frozenset()
     writers = {}
     deliveries: dict[tuple[str, str], set[str]] = defaultdict(set)
     for row in rows:
@@ -1210,6 +1218,8 @@ def _merge_outcomes(landing: Landing, rows: Iterable[_Row], record_prs: Iterable
     outcomes = []
     for (repo, number), pr in landing.prs.items():
         if code_only:
+            if (repo, number) in excluded_prs:
+                continue
             rec_cls = recorded_classes.get((repo, number))
             if rec_cls is not None and not _is_code_pr_class(rec_cls):
                 continue
@@ -2662,6 +2672,14 @@ def collect(batch_state_dir: Path, primary_root: Path, now: datetime | None = No
     first = min(moments, default=until)
     rows = [row for row in _rows(raw_rows, landing or Landing(), alias_resolver(raw_rows), publications, keys)
             if row.moment < until]
+    # Build published Ukrainian PR identities before _prs() applies the effort filter and retired-model filter,
+    # so matched curriculum publications with unknown effort stay excluded from code-only rework attribution.
+    published_ukrainian_prs = frozenset(
+        (str(row.raw.get("repo") or "public"), str(row.published_pr))
+        for row in rows
+        if row.review is not None and row.published is not None and row.published_pr is not None
+        and _is_ukrainian_pr_class(row.task_class)
+    )
     all_prs, all_record_prs = _prs(rows), _prs(rows, of_record=True)
     if landing is None:
         delivery_numbers = {(row.raw.get("repo") or "public", delivery["merge_sha"]): str(delivery["pr"])
@@ -2685,7 +2703,10 @@ def collect(batch_state_dir: Path, primary_root: Path, now: datetime | None = No
             if row.review_author and retired_subscription_model(row.review_author) else row
             for row in rows if not retired_subscription_model(row.model)]
     merge_outcomes = _merge_outcomes(landing, rows, all_record_prs, until)
-    code_merge_outcomes = _merge_outcomes(landing, rows, all_record_prs, until, code_only=True)
+    code_merge_outcomes = _merge_outcomes(
+        landing, rows, all_record_prs, until,
+        code_only=True, published_ukrainian_prs=published_ukrainian_prs,
+    )
     pairs = head_pairs(rows)
     touched = scan_touched(primary_root, pairs, catalog)
     # Group on page labels so tables and charts have one row per bucket. The raw repository remains the PR join key.

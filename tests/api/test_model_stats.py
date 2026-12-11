@@ -4994,6 +4994,55 @@ def test_reviewer_refusals_report_outcomes_per_round_and_unknown_fix_share(tmp_p
     sol_neon = refusals[("gpt-6.2-sol", "gemini-4-neon")]
     assert sol_neon["blocking_total"] is None and sol_neon["suggested_fix_share"] is None
 
+    # F5: populated round cells always show all three values (app / chg / blk), including zero blocked;
+    # empty rounds keep "—" and unknown rounds keep "unknown".
+    rendered = subprocess.run(
+        ["node", "-e", """
+const fs = require("node:fs");
+const html = fs.readFileSync("model-stats.html", "utf8");
+const script = html.split('<script src="/machinery.js"></script>')[1].split("<script>")[1].split("</script>")[0];
+const start = script.indexOf("function renderQualityRefusals(");
+const end = script.indexOf("function qualityRefusalsAnswer(");
+const fnSrc = script.slice(start, end);
+const elems = {"quality-refusals-meta": {textContent: ""}};
+const run = new Function("document", "current", "$", "esc", "num", "cell", "nOf", "share", "table", "keepModel", "keepAuthor",
+  fnSrc + "\\nreturn renderQualityRefusals;");
+const esc = (v) => String(v ?? "");
+const num = (v) => v === null || v === undefined ? "—" : String(v);
+const cell = (v) => `<td>${v}</td>`;
+const nOf = (r) => String(r.n);
+const share = (v) => `${Math.round(v * 100)}%`;
+const table = (head, body) => head.join("|") + "\\n" + body.join("\\n");
+const render = run({}, {data: {low_sample_below: 10}}, (id) => elems[id], esc, num, cell, nOf, share, table, () => true, () => true);
+const payload = JSON.parse(fs.readFileSync(0, "utf8"));
+process.stdout.write(render(payload));
+"""],
+        cwd=machinery_path("api/dashboards"),
+        input=json.dumps({
+            "charts": {"quality_leaders": {"reviewer_refusals": [
+                {
+                    "reviewer": "claude-opus-5-5", "author": "gpt-6.2-sol",
+                    "rounds": 4, "approved": 1, "changes_requested": 1, "blocked": 2,
+                    "refusal_rate": 0.25, "low_sample": True,
+                    "round_1": {"approved": 0, "changes_requested": 1, "blocked": 2},
+                    "round_2_plus": {"approved": 1, "changes_requested": 0, "blocked": 0},
+                    "suggested_fix_share": None, "blocking_total": None, "blocking_with_fix": None,
+                },
+                {
+                    "reviewer": "gpt-6.2-sol", "author": "gemini-4-neon",
+                    "rounds": 1, "approved": 1, "changes_requested": 0, "blocked": 0,
+                    "refusal_rate": 0.0, "low_sample": True,
+                    "round_1": {"approved": 0, "changes_requested": 0, "blocked": 0},
+                    "round_2_plus": None,
+                    "suggested_fix_share": None, "blocking_total": None, "blocking_with_fix": None,
+                },
+            ]}},
+        }),
+        check=True, capture_output=True, text=True, timeout=15,
+    ).stdout
+    assert "<td>0 / 1 / 2</td><td>1 / 0 / 0</td>" in rendered, rendered
+    assert "<td>—</td><td>unknown</td>" in rendered, rendered
+
 
 def test_refused_review_and_readonly_classification_do_not_inflate_writes_or_waste(tmp_path):
     """Defect class (F1): NEVER_STARTED review refusals counted as code_review and read-only
@@ -5157,62 +5206,182 @@ def test_branch_only_published_review_joins_explicit_pr_round_index(tmp_path):
 
 
 def test_code_rework_excludes_legacy_public_merges_with_published_ukrainian_review(tmp_path):
-    """Defect class (F4 R2): a legacy write in the public monorepo (no task family) whose merged PR has a
-    published Ukrainian review still enters code rework via writer attribution and reverses code-quality rank."""
+    """Defect class (F4 R3): a legacy write in the public monorepo (no task family) entering code rework via
+    trailer or merge-SHA attribution whose merged PR has a matched published Ukrainian review with unknown effort
+    drops out of the effort-filtered PR cohort, inflates code rework, and reverses the code-quality ranking."""
     batch_state, tasks = _state(tmp_path)
     merged_at = NOW - timedelta(days=10)
     followup_at = NOW - timedelta(days=9)
-    # Model A (gpt-6.2-sol): 10 code merges (0 reworked) + 5 legacy public-repo curriculum merges (all 5 reworked,
-    # each identified as ukrainian/medium in the publication ledger).
+    recent_at = NOW - timedelta(days=2)
     landing_prs: dict[tuple[str, str], stats._MergedPR] = {}
+
+    # Model A (gpt-6.2-sol): 10 eligible code merges (1 reworked -> 1/10 = 10%) and 10 code PR reviews (80% R1).
+    # PRs 400..407 are current code tasks with published code reviews; PR 408 is a legacy trailer-attributed code
+    # delivery without a published review; PR 409 is a legacy merge-SHA code delivery without a published review
+    # (proving the writer-category fallback is retained for unreviewed code merges).
     for idx in range(10):
         pr_num = str(400 + idx)
         sha = f"{400 + idx:040x}"
-        _record(tasks, f"code-sol-{idx}", repo="public", agent="codex", model="gpt-6.2-sol",
-                resolved_model="gpt-6.2-sol", mode="workspace-write", research_role="implementation",
-                research_task_family="code", status="done",
-                started_at=(merged_at - timedelta(hours=2)).isoformat(),
-                finished_at=(merged_at - timedelta(hours=1)).isoformat())
-        landing_prs[("public", pr_num)] = stats._MergedPR(
-            sha=sha, at=merged_at, task_ids={f"code-sol-{idx}"}, references=set(), reverted_shas=set(),
-        )
+        if idx < 8:
+            _record(tasks, f"code-sol-{idx}", repo="public", agent="codex", model="gpt-6.2-sol",
+                    resolved_model="gpt-6.2-sol", mode="workspace-write", research_role="implementation",
+                    research_task_family="code", status="done",
+                    started_at=(merged_at - timedelta(hours=2)).isoformat(),
+                    finished_at=(merged_at - timedelta(hours=1)).isoformat())
+            landing_prs[("public", pr_num)] = stats._MergedPR(
+                sha=sha, at=merged_at, task_ids={f"code-sol-{idx}"}, references=set(), reverted_shas=set(),
+            )
+            verdict = "correct" if idx < 6 else "incorrect"
+            _review(tasks, f"code-rev-sol-{idx}", verdict, [] if verdict == "correct" else ["P1"],
+                    repo="public", pr=400 + idx, pinned_head=sha, agent="claude", model="claude-opus-5-5",
+                    resolved_model="claude-opus-5-5", effort="high", review_profile="code", review_risk="medium",
+                    review_author_model="gpt-6.2-sol",
+                    started_at=(merged_at - timedelta(hours=1, minutes=30)).isoformat(),
+                    finished_at=(merged_at - timedelta(hours=1)).isoformat())
+            _publish(batch_state, (f"code-rev-sol-{idx}", 400 + idx, sha,
+                                   "APPROVED" if verdict == "correct" else "CHANGES_REQUESTED"),
+                     repository="learn-ukrainian/learn-ukrainian.github.io")
+        elif idx == 8:
+            # Legacy trailer-attributed code write with no task_family and no published review -> retained.
+            _record(tasks, "code-sol-legacy-trailer", repo="public", agent="codex", model="gpt-6.2-sol",
+                    resolved_model="gpt-6.2-sol", mode="workspace-write", research_role="implementation",
+                    status="done",
+                    started_at=(merged_at - timedelta(hours=2)).isoformat(),
+                    finished_at=(merged_at - timedelta(hours=1)).isoformat())
+            landing_prs[("public", pr_num)] = stats._MergedPR(
+                sha=sha, at=merged_at, task_ids={"code-sol-legacy-trailer"}, references=set(), reverted_shas=set(),
+            )
+        else:
+            # Legacy merge-SHA code write with no task_family, no research_role, and no published review -> retained.
+            _record(tasks, "code-sol-legacy-sha", repo="public", agent="codex", model="gpt-6.2-sol",
+                    resolved_model="gpt-6.2-sol", mode="workspace-write", status="done",
+                    delivery_pr=f"learn-ukrainian/learn-ukrainian.github.io#{400 + idx}",
+                    delivery_merge_sha=sha,
+                    started_at=(merged_at - timedelta(hours=2)).isoformat(),
+                    finished_at=(merged_at - timedelta(hours=1)).isoformat())
+            landing_prs[("public", pr_num)] = stats._MergedPR(
+                sha=sha, at=merged_at, task_ids=set(), references=set(), reverted_shas=set(),
+            )
+    # 2 recent code PR reviews (merged within 2 days, not yet rework-eligible) bring Model A to 10 PRs (8/10 = 80%).
+    for idx in range(2):
+        pr_num = str(410 + idx)
+        sha = f"{410 + idx:040x}"
+        _review(tasks, f"code-rev-sol-recent-{idx}", "correct", [],
+                repo="public", pr=410 + idx, pinned_head=sha, agent="claude", model="claude-opus-5-5",
+                resolved_model="claude-opus-5-5", effort="high", review_profile="code", review_risk="medium",
+                review_author_model="gpt-6.2-sol",
+                started_at=(recent_at - timedelta(hours=1)).isoformat(),
+                finished_at=recent_at.isoformat())
+        _publish(batch_state, (f"code-rev-sol-recent-{idx}", 410 + idx, sha, "APPROVED"),
+                 repository="learn-ukrainian/learn-ukrainian.github.io")
+    # Rework follow-up on 1 of Model A's 10 code merges (PR #400 -> 1/10 = 10% code rework).
+    landing_prs = {
+        ("public", "450"): stats._MergedPR(
+            sha=f"{450:040x}", at=followup_at, task_ids=set(), references={"400"}, reverted_shas=set(),
+        ),
+        **landing_prs,
+    }
+
+    # Model A also has 5 legacy public-repo curriculum merges (all 5 reworked):
+    # - 3 attributed via trailer path (research_role="implementation" + landing task_ids)
+    # - 2 attributed via merge-SHA path (delivery_pr + delivery_merge_sha, empty task_ids)
+    # Each has a matched published Ukrainian review with MISSING review effort (effort=None, bare model id),
+    # including one branch-only review (pr=None on task record).
+    uk_landing_prs: dict[tuple[str, str], stats._MergedPR] = {}
     for idx in range(5):
         pr_num = str(500 + idx)
         fix_num = str(600 + idx)
         sha = f"{500 + idx:040x}"
         fix_sha = f"{600 + idx:040x}"
-        # Legacy write record without task_family in public repo -> work_category infers code_writing from repo.
-        _record(tasks, f"legacy-uk-{idx}", repo="public", agent="codex", model="gpt-6.2-sol",
-                resolved_model="gpt-6.2-sol", mode="workspace-write", status="done",
-                started_at=(merged_at - timedelta(hours=3)).isoformat(),
-                finished_at=(merged_at - timedelta(hours=2)).isoformat())
-        # Published Ukrainian review proves PR #500+idx is curriculum content, NOT code.
-        _review(tasks, f"uk-pub-{idx}", "correct", [], repo="public", pr=500 + idx, pinned_head=sha,
-                agent="agy", model="gemini-4-neon-high", resolved_model="gemini-4-neon-high",
+        if idx < 3:
+            _record(tasks, f"legacy-uk-{idx}", repo="public", agent="codex", model="gpt-6.2-sol",
+                    resolved_model="gpt-6.2-sol", mode="workspace-write", research_role="implementation",
+                    status="done",
+                    started_at=(merged_at - timedelta(hours=3)).isoformat(),
+                    finished_at=(merged_at - timedelta(hours=2)).isoformat())
+            uk_task_ids: set[str] = {f"legacy-uk-{idx}"}
+        else:
+            _record(tasks, f"legacy-uk-{idx}", repo="public", agent="codex", model="gpt-6.2-sol",
+                    resolved_model="gpt-6.2-sol", mode="workspace-write", status="done",
+                    delivery_pr=f"learn-ukrainian/learn-ukrainian.github.io#{500 + idx}",
+                    delivery_merge_sha=sha,
+                    started_at=(merged_at - timedelta(hours=3)).isoformat(),
+                    finished_at=(merged_at - timedelta(hours=2)).isoformat())
+            uk_task_ids = set()
+        _review(tasks, f"uk-pub-{idx}", "correct", [], repo="public",
+                pr=(None if idx == 4 else 500 + idx), pinned_head=sha,
+                agent="agy", model="gemini-4-neon", resolved_model="gemini-4-neon", effort=None,
                 review_profile="ukrainian", review_risk="medium", review_author_model="gpt-6.2-sol",
                 started_at=(merged_at - timedelta(hours=1, minutes=30)).isoformat(),
                 finished_at=(merged_at - timedelta(hours=1)).isoformat())
         _publish(batch_state, (f"uk-pub-{idx}", 500 + idx, sha, "APPROVED"),
                  repository="learn-ukrainian/learn-ukrainian.github.io")
-        # Landing PRs follow newest-first git log order so follow-up fixes come before the PR they rework.
-        landing_prs[("public", fix_num)] = stats._MergedPR(
+        uk_landing_prs[("public", fix_num)] = stats._MergedPR(
             sha=fix_sha, at=followup_at, task_ids=set(), references={pr_num}, reverted_shas=set(),
         )
-        landing_prs[("public", pr_num)] = stats._MergedPR(
-            sha=sha, at=merged_at, task_ids={f"legacy-uk-{idx}"}, references=set(), reverted_shas=set(),
+        uk_landing_prs[("public", pr_num)] = stats._MergedPR(
+            sha=sha, at=merged_at, task_ids=uk_task_ids, references=set(), reverted_shas=set(),
         )
+
+    # Model B (claude-opus-5-5): 10 code merges (2 reworked -> 2/10 = 20%) and 10 code PR reviews (80% R1).
+    # Tied with Model A on first-round approval; Model A (10% rework) must rank ahead of Model B (20% rework).
+    peer_landing_prs: dict[tuple[str, str], stats._MergedPR] = {}
+    for idx in range(2):
+        peer_landing_prs[("public", str(750 + idx))] = stats._MergedPR(
+            sha=f"{750 + idx:040x}", at=followup_at, task_ids=set(), references={str(700 + idx)}, reverted_shas=set(),
+        )
+    for idx in range(10):
+        pr_num = str(700 + idx)
+        sha = f"{700 + idx:040x}"
+        _record(tasks, f"code-opus-{idx}", repo="public", agent="claude", model="claude-opus-5-5",
+                resolved_model="claude-opus-5-5", mode="workspace-write", research_role="implementation",
+                research_task_family="code", status="done",
+                started_at=(merged_at - timedelta(hours=2)).isoformat(),
+                finished_at=(merged_at - timedelta(hours=1)).isoformat())
+        peer_landing_prs[("public", pr_num)] = stats._MergedPR(
+            sha=sha, at=merged_at, task_ids={f"code-opus-{idx}"}, references=set(), reverted_shas=set(),
+        )
+        verdict = "correct" if idx < 8 else "incorrect"
+        _review(tasks, f"code-rev-opus-{idx}", verdict, [] if verdict == "correct" else ["P1"],
+                repo="public", pr=700 + idx, pinned_head=sha, agent="codex", model="gpt-6.2-sol",
+                resolved_model="gpt-6.2-sol", effort="high", review_profile="code", review_risk="medium",
+                review_author_model="claude-opus-5-5",
+                started_at=(merged_at - timedelta(hours=1, minutes=30)).isoformat(),
+                finished_at=(merged_at - timedelta(hours=1)).isoformat())
+        _publish(batch_state, (f"code-rev-opus-{idx}", 700 + idx, sha,
+                               "APPROVED" if verdict == "correct" else "CHANGES_REQUESTED"),
+                 repository="learn-ukrainian/learn-ukrainian.github.io")
+
     rows.backfill(tasks, batch_state)
+    persisted, _ = rows.read_rows(batch_state)
+    by_id = {row["task_id"]: row for row in persisted}
+    for idx in range(5):
+        assert rows.comparison_effort(by_id[f"uk-pub-{idx}"]["effort"]) == rows.UNKNOWN_EFFORT
+        assert rows.work_category(by_id[f"legacy-uk-{idx}"]) == "code_writing"
+
     landing = stats.Landing(
-        task_ids={f"code-sol-{i}" for i in range(10)} | {f"legacy-uk-{i}" for i in range(5)},
-        prs=landing_prs,
+        task_ids=(
+            {f"code-sol-{i}" for i in range(8)}
+            | {"code-sol-legacy-trailer"}
+            | {f"legacy-uk-{i}" for i in range(3)}
+            | {f"code-opus-{i}" for i in range(10)}
+        ),
+        prs={**landing_prs, **uk_landing_prs, **peer_landing_prs},
         observed_through={"public": NOW},
     )
     snap = stats.collect(batch_state, tmp_path, NOW, landing=landing)
     for view in ("windows", "page_windows"):
         w30 = snap[view]["30d"]
-        # All-domain post-merge rework still counts all 15 merges (5 reworked).
+        # All-domain post-merge rework still counts all 15 Model A merges (1 code + 5 Ukrainian = 6 reworked).
         all_rw = {r["model"]: r for r in w30["post_merge_rework_proxy"]}["gpt-6.2-sol"]
-        assert all_rw["rate"]["n"] == 15 and all_rw["reworked"] == 5, view
-        # Code-quality leaderboard excludes the 5 published Ukrainian PRs -> 0/10 rework!
-        code_row = {r["model"]: r for r in w30["charts"]["quality_leaders"]["code_writing"]}["gpt-6.2-sol"]
-        assert code_row["rework_merges"] == 10 and code_row["rework_rate"] == 0.0, view
+        assert all_rw["rate"]["n"] == 15 and all_rw["reworked"] == 6, view
+        # Code-quality leaderboard excludes all 5 unknown-effort Ukrainian PRs (both trailer and merge-SHA paths),
+        # retains both legacy code merges without published reviews (10 total, 1 reworked -> 0.1), and keeps
+        # gpt-6.2-sol ranked ahead of claude-opus-5-5 (2/10 = 0.2).
+        code_list = w30["charts"]["quality_leaders"]["code_writing"]
+        code_by_model = {r["model"]: r for r in code_list}
+        sol_row = code_by_model["gpt-6.2-sol"]
+        opus_row = code_by_model["claude-opus-5-5"]
+        assert sol_row["rework_merges"] == 10 and sol_row["rework_rate"] == 0.1, (view, sol_row)
+        assert opus_row["rework_merges"] == 10 and opus_row["rework_rate"] == 0.2, (view, opus_row)
+        assert [r["model"] for r in code_list[:2]] == ["gpt-6.2-sol", "claude-opus-5-5"], view
