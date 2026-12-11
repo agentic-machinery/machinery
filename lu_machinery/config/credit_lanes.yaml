@@ -48,11 +48,9 @@ reset_hold_hours: 48
 lanes:
   codex:
     # Account a (`sub`). Credit-period policy: this subscription receives only these catalog ids.
-    # #2542 (2026-12-11): gpt-6.3-astra is live on Codex a only; codex:b stays unchanged until confirmed.
     allowed_models:
       - gpt-6.2-sol
       - gpt-6-luna
-      - gpt-6.3-astra
   "codex:b":
     # Account b (`b-sub`). Its balance and rate limits are not account a's.
     allowed_models:

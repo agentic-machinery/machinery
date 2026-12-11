@@ -1145,14 +1145,14 @@ def test_admission_refuses_off_allowlist_model_on_credit_balance_lane(admission_
     assert admission_dispatch.dispatch(model=model, mode="read-only") == 2
     err = capsys.readouterr().err
     assert "❌ dispatch refused: CREDIT_PERIOD_MODEL_REFUSED: lane codex is credit_balance_present" in err
-    assert f"model {model} is outside the credit-period allowlist [{CURRENT_SOL}, gpt-6-luna, gpt-6.3-astra]" in err
+    assert f"model {model} is outside the credit-period allowlist [{CURRENT_SOL}, gpt-6-luna]" in err
     assert "credit_lanes.yaml" in err
     assert not admission_dispatch.spawned
     assert not (admission_dispatch.box.repo / ".worktrees").exists()
     _assert_pre_start_refusal(_admission_refusal("adm-worker"), "headroom")
 
 
-@pytest.mark.parametrize("model", [CURRENT_SOL, "gpt-6-luna", "gpt-6.3-astra", "codex:gpt-6-luna", CURRENT_SOL.upper(), None])
+@pytest.mark.parametrize("model", [CURRENT_SOL, "gpt-6-luna", "codex:gpt-6-luna", CURRENT_SOL.upper(), None])
 def test_admission_accepts_allowlisted_and_default_models_without_reading_state(monkeypatch, model):
     """Ported from tests/test_credit_lane.py::test_admission_accepts_allowlisted_and_default_models_without_reading_state."""
     from lu_machinery.dispatcher import host_admission as admission
