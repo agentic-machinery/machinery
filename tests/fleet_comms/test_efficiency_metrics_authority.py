@@ -240,11 +240,19 @@ def authority_db(request, tmp_path, monkeypatch):
             writer.execute(sql.SQL("DROP SCHEMA {} CASCADE").format(schema))
 
 
-def test_authority_metrics_engine_parity(authority_db):
+def test_authority_metrics_engine_parity(authority_db, tmp_path, monkeypatch):
+    import hashlib
     from datetime import UTC, datetime
+
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+
+    from lu_machinery.api import comms_router, state_helpers
+    from lu_machinery.api.monitor_context import fixture_context
 
     plane_db, _ = authority_db
     fixed_now = datetime(2026, 9, 1, 12, 0, 0, 500000, tzinfo=UTC)
+    empty_version = hashlib.sha256(b"").hexdigest()
     metrics = collect_efficiency_metrics_authority(plane_db, now=fixed_now)
     assert metrics == {
         "content_included": False,
@@ -279,6 +287,7 @@ def test_authority_metrics_engine_parity(authority_db):
                         "omitted": 0,
                         "truncated": False,
                         "undated_excluded": 0,
+                        "event_set_version": empty_version,
                         "reason": "complete",
                         "owner": "none",
                     },
@@ -287,6 +296,23 @@ def test_authority_metrics_engine_parity(authority_db):
             } for label in ("24h", "7d")
         },
     }
+    # Defect class (F6): HTTP metrics and dead-letter detail must agree on both SQLite and PG-only stores (no local SQLite file).
+    state_helpers.cache_invalidate()
+    monkeypatch.setenv("FLEET_COMMS_ROOT", str(plane_db.parent))
+    monkeypatch.setenv("FLEET_COMMS_MESSAGE_PLANE", "authority")
+    http_app = FastAPI()
+    http_app.state.ctx = fixture_context(tmp_path)
+    http_app.include_router(comms_router.router, prefix="/api/comms")
+    http_client = TestClient(http_app)
+    http_metrics = http_client.get("/api/comms/v1/metrics").json()
+    http_detail = http_client.get("/api/comms/v1/dead-letters", params={"since": "all"}).json()
+    assert http_metrics.get("db_missing") is not True
+    assert http_metrics["store"]["reachable"] is True
+    assert http_metrics["dead_letters"] == 1
+    assert http_detail["availability"] == "available"
+    assert http_detail["store"]["reachable"] is True
+    assert http_detail["total"] == 1
+    state_helpers.cache_invalidate()
     backlog = collect_delivery_backlog_authority(plane_db)
     assert backlog["total"] == 2
     assert backlog["by_agent"] == {"codex": 1, "claude": 1}
@@ -504,7 +530,9 @@ def test_recent_failures_exclude_old_events_and_group_recipients(tmp_path: Path,
             }],
             'recent_coverage': {
                 'returned': 1, 'total': 1, 'omitted': 0, 'truncated': False,
-                'undated_excluded': 0, 'reason': 'complete', 'owner': 'none',
+                'undated_excluded': 0,
+                'event_set_version': metrics['failure_windows']['24h']['dead_letters']['recent_coverage']['event_set_version'],
+                'reason': 'complete', 'owner': 'none',
             },
         },
         'failed_deliveries': {'total': 1, 'by_recipient': {'claude': 1}},
@@ -713,6 +741,7 @@ def test_recipient_settled_excluded_from_failure_windows_and_reconciled_with_cau
             "truncated": False,
             "undated_excluded": 0,
             "unrecognized_event_ids": 0,
+            "event_set_version": week["recent_coverage"]["event_set_version"],
             "detail_route": "/api/comms/v1/dead-letters",
             "reason": "complete",
             "owner": "none",
@@ -736,6 +765,7 @@ def test_recipient_settled_excluded_from_failure_windows_and_reconciled_with_cau
         "omitted": 5,
         "truncated": True,
         "undated_excluded": 0,
+        "event_set_version": capped["recent_coverage"]["event_set_version"],
         "reason": "truncated_recent_sample",
         "owner": "fleet-comms",
     }
@@ -823,6 +853,8 @@ def test_dead_letter_events_reconcile_identical_timestamp_jobs_and_pagination(
         day_dl = metrics_payload["failure_windows"]["24h"]["dead_letters"]
         assert day_dl["total"] == 54
         assert len(day_dl["recent"]) == RECENT_DEAD_LETTERS_LIMIT
+        pinned_version = day_dl["recent_coverage"]["event_set_version"]
+        assert isinstance(pinned_version, str) and len(pinned_version) == 64
         assert day_dl["recent_coverage"] == {
             "returned": 50,
             "total": 54,
@@ -830,6 +862,7 @@ def test_dead_letter_events_reconcile_identical_timestamp_jobs_and_pagination(
             "truncated": True,
             "undated_excluded": 0,
             "unrecognized_event_ids": 0,
+            "event_set_version": pinned_version,
             "detail_route": "/api/comms/v1/dead-letters",
             "reason": "truncated_recent_sample",
             "owner": "fleet-comms",
@@ -844,9 +877,13 @@ def test_dead_letter_events_reconcile_identical_timestamp_jobs_and_pagination(
         while True:
             page = client.get(
                 "/api/comms/v1/dead-letters",
-                params={"since": "24h", "until": observed_at, "limit": 20, "offset": offset},
+                params={
+                    "since": "24h", "until": observed_at,
+                    "event_set_version": pinned_version, "limit": 20, "offset": offset,
+                },
             ).json()
             assert page["availability"] == "available"
+            assert page["event_set_version"] == pinned_version
             assert page["total"] == day_dl["total"] == 54
             assert page["excluded_cleanup"]["by_reason"]["recipient_settled"] == 1
             assert page["coverage"]["complete"] is True
@@ -865,6 +902,40 @@ def test_dead_letter_events_reconcile_identical_timestamp_jobs_and_pagination(
             (dl_job_a, job_id_a, same_ts, "job_expired"),
         ]
 
+        # F1 pagination drift: a same-second commit at `until` must fail closed on pinned pagination
+        # and flag unpinned offset pagination so no event is silently repeated or skipped.
+        with sqlite3.connect(db) as conn:
+            conn.execute(
+                "INSERT INTO authority_dead_letters VALUES (?, NULL, NULL, 'attempts_exhausted', ?)",
+                ("authority-dead-letter_" + "e" * 32, observed_at),
+            )
+        drifted = client.get(
+            "/api/comms/v1/dead-letters",
+            params={
+                "since": "24h", "until": observed_at,
+                "event_set_version": pinned_version, "limit": 20, "offset": 20,
+            },
+        ).json()
+        assert drifted["dead_letters"] == []
+        assert drifted["total"] is None
+        assert drifted["next_offset"] is None
+        assert drifted["expected_event_set_version"] == pinned_version
+        assert drifted["event_set_version"] != pinned_version
+        assert drifted["coverage"] == {
+            "complete": False,
+            "reason": "event_set_changed",
+            "owner": "fleet-comms",
+            "undated_excluded": 0,
+            "unrecognized_event_ids": 0,
+        }
+        unpinned = client.get(
+            "/api/comms/v1/dead-letters",
+            params={"since": "24h", "until": observed_at, "limit": 20, "offset": 20},
+        ).json()
+        assert unpinned["coverage"]["complete"] is False
+        assert unpinned["coverage"]["reason"] == "unpinned_pagination_offset"
+        assert unpinned["coverage"]["owner"] == "fleet-comms"
+
         # Direct filter for job dead letters and for cleanup history.
         jobs_only = client.get(
             "/api/comms/v1/dead-letters",
@@ -877,13 +948,15 @@ def test_dead_letter_events_reconcile_identical_timestamp_jobs_and_pagination(
             "/api/comms/v1/dead-letters",
             params={"since": "24h", "until": observed_at, "include_cleanup": "true", "limit": 100},
         ).json()
-        assert with_cleanup["total"] == 55
+        assert with_cleanup["total"] == 56
         assert sum(1 for row in with_cleanup["dead_letters"] if row["is_cleanup"]) == 1
 
-        # Fail-closed 422 on invalid query parameters.
+        # Fail-closed 422 on invalid query parameters (including F9 lower-bound overflow).
         for param, value, detail in (
             ("since", "14d", "unknown_since"),
             ("until", "not-a-timestamp", "invalid_until"),
+            ("until", "0001-01-01T00:00:00Z", "invalid_until"),
+            ("event_set_version", "not-a-sha256", "invalid_event_set_version"),
             ("subject_kind", "bogus", "unknown_subject_kind"),
             ("cause", "bogus", "unknown_cause"),
             ("seat", "nonexistent-seat", "unknown_seat"),
@@ -1158,12 +1231,13 @@ def test_metrics_and_detail_share_canonical_seat_keys_while_preserving_prometheu
             assert resp.json()["total"] == expected_count
             assert all(row["seat"] == seat_key for row in resp.json()["dead_letters"])
 
-        # Configured seats also reconcile directly to /api/fleet/deliveries?seat=<key>&window_by=event.
-        for seat_key in ("cto", "infra", "eggbot"):
+        # Every by_seat key (including "other") reconciles directly to /api/fleet/deliveries?seat=<key>&window_by=event.
+        for seat_key, expected_count in day_dl["by_seat"].items():
             resp = client.get(
                 "/api/fleet/deliveries",
                 params={"seat": seat_key, "state": "dead_lettered", "since": "24h", "window_by": "event", "until": observed_at},
             )
             assert resp.status_code == 200
-            assert resp.json()["total"] == 1
-            assert resp.json()["deliveries"][0]["recipient"] == seat_key
+            assert resp.json()["total"] == expected_count
+            assert resp.json()["filters"]["seat"] == seat_key
+            assert all(row["recipient"] == seat_key for row in resp.json()["deliveries"])

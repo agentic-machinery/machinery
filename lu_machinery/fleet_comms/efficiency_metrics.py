@@ -6,6 +6,7 @@ legacy broker collectors are removed with the legacy stores (#515).
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import re
@@ -351,6 +352,12 @@ RECENT_DEAD_LETTERS_LIMIT = 50
 AUTHORITY_DEAD_LETTER_ID_RE = re.compile(r"authority-dead-letter_[0-9a-f]{32}")
 AUTHORITY_DELIVERY_ID_RE = re.compile(r"authority-delivery_[0-9a-f]{32}")
 AUTHORITY_JOB_ID_RE = re.compile(r"authority-job_[0-9a-f]{32}")
+EVENT_SET_VERSION_RE = re.compile(r"[0-9a-f]{64}")
+
+
+def event_set_version(event_ids: Sequence[str]) -> str:
+    """Stable SHA-256 fingerprint of an ordered event-ID set for cross-page reconciliation."""
+    return hashlib.sha256("\n".join(event_ids).encode("utf-8")).hexdigest()
 
 
 def normalize_observation_time(now: datetime | None = None) -> datetime:
@@ -364,9 +371,16 @@ def format_utc_z(value: datetime) -> str:
 
 
 def observation_window_bounds(since: str, *, now: datetime | None = None) -> tuple[datetime, datetime]:
-    """Return inclusive whole-second UTC ``(cutoff, observed_at)`` bounds for a rolling window."""
+    """Return inclusive whole-second UTC ``(cutoff, observed_at)`` bounds for a rolling window.
+
+    Raises ``ValueError("window_out_of_range")`` when subtracting the window underflows ``datetime.min``.
+    """
     observed_at = normalize_observation_time(now)
-    return observed_at - OBSERVATION_WINDOWS[since], observed_at
+    try:
+        cutoff = observed_at - OBSERVATION_WINDOWS[since]
+    except OverflowError as exc:
+        raise ValueError("window_out_of_range") from exc
+    return cutoff, observed_at
 
 
 @dataclass(frozen=True)
@@ -594,6 +608,7 @@ def _authority_failure_windows(conn: Any, *, now: datetime | None = None) -> dic
                     "omitted": omitted,
                     "truncated": omitted > 0,
                     "undated_excluded": undated_dead_letters,
+                    "event_set_version": event_set_version([item[1]["dead_letter_id"] for item in entries]),
                     "reason": coverage_reason,
                     "owner": "none" if coverage_reason == "complete" else "fleet-comms",
                 }
@@ -610,6 +625,7 @@ def collect_dead_letter_events_authority(
     cause: str | None = None,
     recipients: Collection[str] | None = None,
     exclude_recipients: Collection[str] | None = None,
+    expected_event_set_version: str | None = None,
     limit: int = RECENT_DEAD_LETTERS_LIMIT,
     offset: int = 0,
 ) -> dict[str, Any]:
@@ -618,8 +634,11 @@ def collect_dead_letter_events_authority(
         raise ValueError(f"unknown_since: {since}")
     if limit < 0 or offset < 0:
         raise ValueError("limit and offset must be non-negative")
-    observed_at = normalize_observation_time(now)
-    cutoff = observed_at - OBSERVATION_WINDOWS[since] if since != "all" else None
+    if since != "all":
+        cutoff, observed_at = observation_window_bounds(since, now=now)
+    else:
+        cutoff = None
+        observed_at = normalize_observation_time(now)
     window_meta = {
         "since": format_utc_z(cutoff) if cutoff is not None else None,
         "until": format_utc_z(observed_at),
@@ -730,18 +749,38 @@ def collect_dead_letter_events_authority(
                 },
             ))
         matched.sort(key=lambda item: (item[0], item[1]["dead_letter_id"]), reverse=True)
+        current_version = event_set_version([item[1]["dead_letter_id"] for item in matched])
+        excluded_payload = {
+            "total": excluded_total,
+            "by_reason": excluded_by_reason,
+        }
+        if expected_event_set_version is not None and current_version != expected_event_set_version:
+            return {
+                "availability": "available",
+                "observed_at": format_utc_z(observed_at),
+                "window": window_meta,
+                "event_set_version": current_version,
+                "expected_event_set_version": expected_event_set_version,
+                "total": None,
+                "rows": [],
+                "excluded_cleanup": excluded_payload,
+                "coverage": {
+                    "complete": False,
+                    "reason": "event_set_changed",
+                    "owner": "fleet-comms",
+                    "undated_excluded": undated_excluded,
+                },
+            }
         total = len(matched)
         page = [item[1] for item in matched[offset : offset + limit]]
         return {
             "availability": "available",
             "observed_at": format_utc_z(observed_at),
             "window": window_meta,
+            "event_set_version": current_version,
             "total": total,
             "rows": page,
-            "excluded_cleanup": {
-                "total": excluded_total,
-                "by_reason": excluded_by_reason,
-            },
+            "excluded_cleanup": excluded_payload,
             "coverage": {
                 "complete": undated_excluded == 0,
                 "reason": (

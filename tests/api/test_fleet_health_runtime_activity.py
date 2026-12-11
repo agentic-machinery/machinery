@@ -701,10 +701,12 @@ def test_fleet_deliveries_is_body_free_and_queued_totals_include_older_and_orpha
     for name, value, detail in (
         ("seat", "claude-epics", "unknown_seat"),
         ("seat", "cto' OR 1=1 --", "unknown_seat"),
+        ("seat", "other", "unknown_seat"),
         ("state", "not-a-state", "unknown_state"),
         ("since", "14d", "unknown_since"),
         ("window_by", "bogus", "unknown_window_by"),
         ("until", "not-a-timestamp", "invalid_until"),
+        ("until", "0001-01-01T00:00:00Z", "invalid_until"),
     ):
         response = client.get("/api/fleet/deliveries", params={name: value})
         assert response.status_code == 422
@@ -799,7 +801,23 @@ def test_fleet_deliveries_exposes_dead_letter_date_cause_and_reconciles_event_wi
     assert default_week["deliveries"][0]["dead_lettered_at"] == dl_future
     assert default_week["deliveries"][0]["dead_letter_cause"] == "attempts_exhausted"
 
-    # Explicit window_by=event switches to event-time reconciliation bounds matching /api/comms/v1/metrics.
+    # Explicit window_by=event switches to event-time reconciliation bounds matching /api/comms/v1/metrics,
+    # including when state is omitted (F7) and when filtering by seat=other (F5).
+    eggbot_event_all_states = client.get(
+        "/api/fleet/deliveries", params={"seat": "eggbot", "since": "24h", "window_by": "event"},
+    ).json()
+    assert eggbot_event_all_states["total"] == 1
+    assert eggbot_event_all_states["deliveries"][0]["message_id"] == m_old_dl
+
+    other_event_dl = client.get(
+        "/api/fleet/deliveries",
+        params={"seat": "other", "state": "dead_lettered", "since": "7d", "window_by": "event"},
+    ).json()
+    assert other_event_dl["filters"]["seat"] == "other"
+    assert other_event_dl["total"] == 1
+    assert other_event_dl["deliveries"][0]["message_id"] == m_worker_dl
+    assert other_event_dl["deliveries"][0]["recipient"] == "other"
+
     day_dl = client.get(
         "/api/fleet/deliveries", params={"state": "dead_lettered", "since": "24h", "window_by": "event"},
     ).json()

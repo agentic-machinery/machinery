@@ -1512,8 +1512,11 @@ def fleet_deliveries(
     """Project a page of delivery records with fixed columns and labels."""
     seats, driver_roster, external_roster = _fleet_seat_roster()
     roster_available = driver_roster == external_roster == "available"
+    if window_by not in _DELIVERY_WINDOW_BY:
+        raise HTTPException(status_code=422, detail="unknown_window_by")
+    event_mode = window_by == "event"
     selected = next((item for item in seats if item.seat == seat), None)
-    if seat is not None and selected is None:
+    if seat is not None and selected is None and not (event_mode and seat == "other"):
         raise HTTPException(status_code=422, detail="unknown_seat")
     if state is not None and state not in _DELIVERY_STATES:
         raise HTTPException(status_code=422, detail="unknown_state")
@@ -1521,8 +1524,6 @@ def fleet_deliveries(
         since = "all" if state == "queued" else "7d"
     elif since != "all" and since not in _DELIVERY_WINDOWS:
         raise HTTPException(status_code=422, detail="unknown_since")
-    if window_by not in _DELIVERY_WINDOW_BY:
-        raise HTTPException(status_code=422, detail="unknown_window_by")
     parsed_until: datetime | None = None
     if until is not None:
         if len(until) > 40:
@@ -1535,7 +1536,14 @@ def fleet_deliveries(
     recipient_counts = Counter(name for item in seats for name in item.recipients)
     seat_ids = recipient_seat_map(seats)
     now = parsed_until or datetime.now(UTC)
-    observed_at = normalize_observation_time(now)
+    if since != "all":
+        try:
+            cutoff_dt, observed_at = observation_window_bounds(since, now=now)
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail="invalid_until") from exc
+    else:
+        cutoff_dt = None
+        observed_at = normalize_observation_time(now)
 
     total = None
     items: list[dict[str, Any]] = []
@@ -1548,34 +1556,57 @@ def fleet_deliveries(
                 has_dead_letters = _table_exists(connection, "authority_dead_letters")
                 clauses: list[str] = []
                 params: list[Any] = []
-                event_mode = window_by == "event"
                 if selected is not None:
                     clauses.append("d.recipient IN (SELECT value FROM json_each(?))")
                     params.append(json.dumps(selected.recipients))
-                elif not (event_mode and state in _TERMINAL_FAILURE_STATES):
+                elif event_mode and seat == "other":
+                    if seat_ids:
+                        clauses.append("d.recipient NOT IN (SELECT value FROM json_each(?))")
+                        params.append(json.dumps(sorted(seat_ids)))
+                elif event_mode and state in _TERMINAL_FAILURE_STATES:
+                    pass
+                elif event_mode and state is None:
+                    clauses.append(
+                        "(d.recipient IN (SELECT value FROM json_each(?))"
+                        " OR d.state IN ('dead_lettered', 'failed', 'expired'))"
+                    )
+                    params.append(json.dumps(list(recipient_counts)))
+                else:
                     clauses.append("d.recipient IN (SELECT value FROM json_each(?))")
                     params.append(json.dumps(list(recipient_counts)))
                 if state is not None:
                     clauses.append("d.state = ?")
                     params.append(state)
-                if event_mode and state in {"dead_lettered", "expired"} and has_dead_letters:
-                    event_time_sql = "COALESCE(dl.created_at, d.completed_at, d.updated_at, d.created_at)"
-                elif event_mode and (state in _TERMINAL_FAILURE_STATES or state == "acknowledged"):
-                    event_time_sql = "COALESCE(d.completed_at, d.updated_at, d.created_at)"
+                if event_mode:
+                    if has_dead_letters:
+                        event_time_sql = (
+                            "CASE "
+                            "WHEN d.state IN ('dead_lettered', 'expired') "
+                            "THEN COALESCE(dl.created_at, d.completed_at, d.updated_at, d.created_at) "
+                            "WHEN d.state IN ('failed', 'acknowledged') "
+                            "THEN COALESCE(d.completed_at, d.updated_at, d.created_at) "
+                            "ELSE d.created_at END"
+                        )
+                    else:
+                        event_time_sql = (
+                            "CASE "
+                            "WHEN d.state IN ('dead_lettered', 'expired', 'failed', 'acknowledged') "
+                            "THEN COALESCE(d.completed_at, d.updated_at, d.created_at) "
+                            "ELSE d.created_at END"
+                        )
                 else:
                     event_time_sql = "d.created_at"
-                if since != "all":
-                    cutoff_dt, until_dt = observation_window_bounds(since, now=observed_at)
+                if cutoff_dt is not None:
                     cutoff_iso = format_utc_z(cutoff_dt)
                     if event_mode:
                         clauses.append(f"{event_time_sql} >= ? AND {event_time_sql} <= ?")
-                        params.extend((cutoff_iso, format_utc_z(until_dt)))
+                        params.extend((cutoff_iso, format_utc_z(observed_at)))
                     else:
                         clauses.append("d.created_at >= ?")
                         params.append(cutoff_iso)
                         if parsed_until is not None:
                             clauses.append("d.created_at <= ?")
-                            params.append(format_utc_z(until_dt))
+                            params.append(format_utc_z(observed_at))
                 elif parsed_until is not None:
                     clauses.append(f"{event_time_sql} <= ?")
                     params.append(format_utc_z(observed_at))
@@ -1614,7 +1645,7 @@ def fleet_deliveries(
         availability = "db_unavailable"
 
     response_filters: dict[str, Any] = {
-        "seat": selected.seat if selected is not None else None,
+        "seat": selected.seat if selected is not None else (seat if event_mode and seat == "other" else None),
         "state": state,
         "since": since,
         "window_by": window_by,

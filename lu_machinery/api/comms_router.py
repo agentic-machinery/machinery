@@ -42,6 +42,7 @@ from lu_machinery.fleet_comms.efficiency_metrics import (
     AUTHORITY_DELIVERY_ID_RE,
     AUTHORITY_JOB_ID_RE,
     DEAD_LETTER_CAUSES,
+    EVENT_SET_VERSION_RE,
     EXPECTED_CLEANUP_REASONS,
     OBSERVATION_WINDOWS,
     RECENT_DEAD_LETTERS_LIMIT,
@@ -50,6 +51,7 @@ from lu_machinery.fleet_comms.efficiency_metrics import (
     format_utc_z,
     load_fleet_seat_roster,
     normalize_observation_time,
+    observation_window_bounds,
     recipient_seat_map,
 )
 from lu_machinery.fleet_comms.message_plane import read_plane_status
@@ -449,31 +451,35 @@ def _authority_metrics_payload(
 ) -> dict:
     """#7486 (plan v3.1 item 5): metric routes follow the storage/plane switch.
 
-    Fail-open like the fleet facade: absent plane db → db_missing; collector
-    errors → typed db_error code (never exception text); the control-plane
-    interlock's typed refusal under pg surfaces the same way.
+    Fail-open like the fleet facade: absent local SQLite db -> db_missing (skipped
+    when PostgreSQL is the configured authority); collector errors -> typed
+    db_error code (never exception text) with store.reachable derived from the
+    collector outcome.
     """
     zero = dict(empty_fields or {})
+    is_pg = resolve_authority(StoreId.FLEET_COMMS) is Authority.PG
     try:
         db_path = _authority_plane_db(ctx)
     except Exception:
-        # Fail-open parity with the fleet facade: an unresolvable plane root
-        # (retired local plane, non-git fixture) reads as missing, never a 500.
-        return {
-            "response_schema_version": COMMS_RESPONSE_SCHEMA_VERSION,
-            "content_included": False,
-            "source": "authority",
-            "store": comms_plane_store(reachable=False),
-            "db_missing": True,
-            **zero,
-        }
+        if not is_pg:
+            # Fail-open parity with the fleet facade: an unresolvable plane root
+            # (retired local plane, non-git fixture) reads as missing, never a 500.
+            return {
+                "response_schema_version": COMMS_RESPONSE_SCHEMA_VERSION,
+                "content_included": False,
+                "source": "authority",
+                "store": comms_plane_store(reachable=False),
+                "db_missing": True,
+                **zero,
+            }
+        db_path = Path("comms.sqlite3")
     base = {
         "response_schema_version": COMMS_RESPONSE_SCHEMA_VERSION,
         "content_included": False,
         "source": "authority",
-        "store": comms_plane_store(reachable=db_path.is_file()),
+        "store": comms_plane_store(reachable=is_pg or db_path.is_file()),
     }
-    if not db_path.is_file():
+    if not is_pg and not db_path.is_file():
         # #7505 CF r1: keep the legacy zero-value shape fields so consumers
         # of the configured-default authority mode see a stable schema.
         return {**base, "db_missing": True, **zero}
@@ -481,8 +487,14 @@ def _authority_metrics_payload(
         payload = collector(db_path, **kwargs)
     except (OSError, sqlite3.Error, ValueError, ControlPlaneError) as exc:
         logger.warning("comms authority collector unavailable: %s", type(exc).__name__)
-        return {**base, "db_error": type(exc).__name__, **zero}
+        return {
+            **base,
+            "store": comms_plane_store(reachable=False),
+            "db_error": type(exc).__name__,
+            **zero,
+        }
     payload.update(base)
+    payload["store"] = comms_plane_store(reachable=True)
     return payload
 
 
@@ -681,6 +693,9 @@ def _public_failure_windows(
                     undated_excluded = (
                         int(raw_undated) if raw_undated is not None and raw_undated >= 0 else 0
                     )
+                    version_token = _valid_authority_id(
+                        raw_coverage.get("event_set_version"), EVENT_SET_VERSION_RE
+                    )
                     total_num = entry["total"]
                     total_int = (
                         int(total_num)
@@ -707,6 +722,7 @@ def _public_failure_windows(
                         "truncated": bool(omitted is not None and omitted > 0),
                         "undated_excluded": undated_excluded,
                         "unrecognized_event_ids": unrecognized_ids,
+                        "event_set_version": version_token,
                         "detail_route": _DEAD_LETTER_DETAIL_ROUTE,
                         "reason": coverage_reason,
                         "owner": "none" if coverage_reason == "complete" else "fleet-comms",
@@ -858,6 +874,7 @@ def comms_v1_dead_letters(
     seat: str | None = Query(default=None),
     since: str = Query(default="7d"),
     until: str | None = Query(default=None),
+    event_set_version: str | None = Query(default=None),
     subject_kind: str | None = Query(default=None),
     cause: str | None = Query(default=None),
     include_cleanup: bool = Query(default=False),
@@ -869,6 +886,8 @@ def comms_v1_dead_letters(
     if since != "all" and since not in OBSERVATION_WINDOWS:
         raise HTTPException(status_code=422, detail="unknown_since")
     parsed_until = _parse_until_param(until)
+    if event_set_version is not None and not EVENT_SET_VERSION_RE.fullmatch(event_set_version):
+        raise HTTPException(status_code=422, detail="invalid_event_set_version")
     if subject_kind is not None and subject_kind not in _SUBJECT_KINDS:
         raise HTTPException(status_code=422, detail="unknown_subject_kind")
     if cause is not None and cause not in _DEAD_LETTER_DETAIL_CAUSES_SET:
@@ -882,8 +901,14 @@ def comms_v1_dead_letters(
 
     public_recipients = frozenset(_PUBLIC_RECIPIENTS | {r for item in seats for r in item.recipients})
     seat_ids = recipient_seat_map(seats)
-    observed_at = normalize_observation_time(parsed_until)
-    cutoff = observed_at - OBSERVATION_WINDOWS[since] if since != "all" else None
+    if since != "all":
+        try:
+            cutoff, observed_at = observation_window_bounds(since, now=parsed_until)
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail="invalid_until") from exc
+    else:
+        cutoff = None
+        observed_at = normalize_observation_time(parsed_until)
     window_meta = {
         "since": format_utc_z(cutoff) if cutoff is not None else None,
         "until": format_utc_z(observed_at),
@@ -893,6 +918,7 @@ def comms_v1_dead_letters(
         "seat": selected.seat if selected is not None else seat,
         "since": since,
         "until": format_utc_z(observed_at),
+        "event_set_version": event_set_version,
         "subject_kind": subject_kind,
         "cause": cause,
         "include_cleanup": include_cleanup,
@@ -920,6 +946,7 @@ def comms_v1_dead_letters(
             "external_roster": external_roster,
             "observed_at": format_utc_z(observed_at),
             "window": window_meta,
+            "event_set_version": None,
             "dead_letters": [],
             "total": None,
             "limit": limit,
@@ -948,12 +975,14 @@ def comms_v1_dead_letters(
     if selected is None and not roster_available:
         return fail_closed("roster_unavailable", reachable=False)
 
+    is_pg = resolve_authority(StoreId.FLEET_COMMS) is Authority.PG
     try:
         db_path = _authority_plane_db(ctx)
     except Exception:
-        return fail_closed("plane_root_unavailable", reachable=False, db_missing=True)
+        if not is_pg:
+            return fail_closed("plane_root_unavailable", reachable=False, db_missing=True)
+        db_path = Path("comms.sqlite3")
 
-    is_pg = resolve_authority(StoreId.FLEET_COMMS) is Authority.PG
     if not is_pg and not db_path.is_file():
         return fail_closed("db_missing", reachable=False, db_missing=True)
 
@@ -969,6 +998,7 @@ def comms_v1_dead_letters(
             cause=cause,
             recipients=recipients_filter,
             exclude_recipients=exclude_recipients,
+            expected_event_set_version=event_set_version,
             limit=limit,
             offset=offset,
         )
@@ -976,7 +1006,7 @@ def comms_v1_dead_letters(
         logger.warning("comms dead-letter detail unavailable: %s", type(exc).__name__)
         return fail_closed(
             "collector_unavailable",
-            reachable=is_pg or db_path.is_file(),
+            reachable=False,
             db_error="collector_unavailable",
         )
 
@@ -988,15 +1018,52 @@ def comms_v1_dead_letters(
             db_missing=(availability == "db_missing"),
         )
 
+    raw_cov = panel_values.mapping(raw.get("coverage"))
+    undated_excluded = int(raw_cov.get("undated_excluded") or 0)
+    current_version = _valid_authority_id(raw.get("event_set_version"), EVENT_SET_VERSION_RE)
+    if raw_cov.get("reason") == "event_set_changed":
+        drift_payload: dict[str, object] = {
+            "response_schema_version": COMMS_RESPONSE_SCHEMA_VERSION,
+            "content_included": False,
+            "read_only": True,
+            "source": "authority",
+            "store": comms_plane_store(reachable=True),
+            "availability": "available",
+            "driver_roster": driver_roster,
+            "external_roster": external_roster,
+            "observed_at": raw["observed_at"],
+            "window": raw["window"],
+            "event_set_version": current_version,
+            "expected_event_set_version": event_set_version,
+            "dead_letters": [],
+            "total": None,
+            "limit": limit,
+            "offset": offset,
+            "next_offset": None,
+            "excluded_cleanup": raw["excluded_cleanup"],
+            "coverage": {
+                "complete": False,
+                "reason": "event_set_changed",
+                "owner": "fleet-comms",
+                "undated_excluded": undated_excluded,
+                "unrecognized_event_ids": 0,
+            },
+            "filters": filters,
+        }
+        return JSONResponse(
+            content=drift_payload,
+            headers=panel_values.snapshot_headers(0.0, COMMS_METRICS_TTL_S, unavailable=False),
+        )
+
     items = [
         _public_dead_letter_item(item, public_recipients=public_recipients, seat_ids=seat_ids)
         for item in raw.get("rows", [])
         if isinstance(item, dict)
     ]
     unrecognized_ids = sum(1 for item in items if item["dead_letter_id"] is None)
-    raw_cov = panel_values.mapping(raw.get("coverage"))
-    undated_excluded = int(raw_cov.get("undated_excluded") or 0)
-    if undated_excluded > 0:
+    if offset > 0 and event_set_version is None:
+        cov_reason = "unpinned_pagination_offset"
+    elif undated_excluded > 0:
         cov_reason = "undated_dead_letters_excluded"
     elif unrecognized_ids > 0:
         cov_reason = "unrecognized_event_id"
@@ -1017,6 +1084,7 @@ def comms_v1_dead_letters(
         "external_roster": external_roster,
         "observed_at": raw["observed_at"],
         "window": raw["window"],
+        "event_set_version": current_version,
         "dead_letters": items,
         "total": total,
         "limit": limit,
