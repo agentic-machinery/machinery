@@ -643,7 +643,7 @@ ROUTE_CONTRACTS: tuple[RouteContract, ...] = (
         "most hourly (3600s) or on UTC day rollover (stale after 5400s or across a UTC day change); day counts are "
         "covered only when paging finishes inside the page cap and deadline, closed-unmerged PRs are excluded, and "
         "reopened issues are a documented limitation.",
-        ("projects.html", "milestones.html", "index.html", "operators"),
+        ("projects.html", "index.html", "operators"),
         "Private repositories (by registry role/visibility or missing, expired, or non-public PR snapshot privacy "
         "evidence) fail closed and return aggregate counts only for milestones and history: titles, descriptions, "
         "dates, issue details, URLs, and recent merges are withheld.",
@@ -752,7 +752,7 @@ ROUTE_CONTRACTS: tuple[RouteContract, ...] = (
         "Issue snapshots refresh on demand every 300 seconds and are stale after 420 seconds. "
         "The live-worker snapshot must be at most 10 seconds old to show ready-now entries. "
         "Meter reads refresh every 30 seconds. Unmeasured forecasts are unknown.",
-        ("projects.html", "milestones.html", "index.html", "model-stats.html", "operators"),
+        ("projects.html", "index.html", "model-stats.html", "operators"),
         "Private issue identities, issue text and worker paths stay internal. Private blockers have anonymous ranks. "
         "Ready-now requires an explicit path list in the card's scope. Files may use an extension and directories "
         "may use a trailing slash. The ./ prefix explicitly marks a repository-relative path.",
@@ -779,7 +779,7 @@ ROUTE_CONTRACTS: tuple[RouteContract, ...] = (
         "Git cleanup dry-run and open pull-request reporting.",
         "Local git branches, worktrees, and batch_state task metadata.",
         "/api/git/cleanup is served stale-while-revalidate (state_helpers.swr_route): the last value at once with its true age in X-Snapshot-Age-S, refreshed after 60 s (computed_at names the report time) and reusing git cherry answers for unchanged branch and main tips. The Monitor refreshes ?repo=<key> reports in the background after 120 s and caches their GitHub reads for 15 minutes. The scrape exports counts from the stored reports without a new read.",
-        ("fleet-hygiene.html", "agents", "docs"),
+        ("agents", "docs"),
         "Complements /api/worktrees.",
         "low/medium",
         "keep read-only cleanup planning",
@@ -990,7 +990,7 @@ PAGE_CONTRACTS: tuple[PageContract, ...] = (
         "its hourly / UTC-day-rollover history cache (5400-second bound), and the 300-second planning issue snapshot "
         "(420-second bound); stale, partial, or uncovered readings are marked explicitly and never shown as zero.",
         ("humans", "operators"),
-        "Primary mobile-friendly Projects page; /milestones stays available as a working entry point with preserved deep links.",
+        "Primary mobile-friendly Projects page; /milestones redirects 308 permanently to /projects.",
         "medium if a stale, partial, or uncovered reading is mistaken for current progress or complete activity",
         "keep as the primary projects and goal progress page",
         label="Projects",
@@ -1070,18 +1070,6 @@ PAGE_CONTRACTS: tuple[PageContract, ...] = (
         label="Pull requests",
     ),
     PageContract(
-        "milestones.html",
-        "/milestones",
-        "Milestones: at-a-glance blocked and overdue counts, due state, plain-text open/closed counts, blocked issues with blockers first, overdue, ready-now, and top blockers across every registered fleet repository, with private repositories showing counts only and titles, due dates, and blockers withheld.",
-        "GET /api/milestones and GET /api/fleet/model-stats/planning.",
-        "HTTP reads every 30 seconds against the 300-second shared GitHub milestones cache (420-second display bound) and the 300-second planning issue snapshot (420-second bound); unknown, stale, or errored planning shows unknown, never zero.",
-        ("humans", "operators"),
-        "Dedicated area page for fleet milestones and issue planning.",
-        "medium if a stale or partial collection is mistaken for complete live progress",
-        "keep",
-        label="Milestones",
-    ),
-    PageContract(
         "routing.html",
         "/routing",
         "Routing: a flow picture of the four routing stages (who picks the model, which account pays, admission, what "
@@ -1138,23 +1126,6 @@ PAGE_CONTRACTS: tuple[PageContract, ...] = (
         "low; loopback-only API, read-only display with plain-text cells",
         "keep",
         label="Retros",
-    ),
-    PageContract(
-        "fleet-hygiene.html",
-        "/fleet-hygiene",
-        "Fleet hygiene: per fleet repository, worktrees, local and remote branches by class (protected, running "
-        "task, open PR, merged or closed PR leftover, no PR, unknown), how many tie to no issue, the leftovers "
-        "report's cleanup measures and the open pull request and issue counts, with a link to each repository's "
-        "leftover list.",
-        "GET /api/git/pull-requests (the repository list) and GET /api/git/cleanup?repo=<key> per repository.",
-        "HTTP reads on load and every 30 seconds; each report is served stale-while-revalidate (refreshed after "
-        "120 s) and shows when it was taken. A count a failed read left unknown shows as unknown, never 0.",
-        ("humans", "operators", "claude-cto"),
-        "Dedicated page for the fleet's branch and worktree chaos; the same counts are exported to Prometheus as "
-        "lu_fleet_git_* and lu_fleet_github_*.",
-        "low; read-only display, a repository not confirmed public shows counts only",
-        "keep",
-        label="Fleet hygiene",
     ),
     PageContract(
         "releases.html",
