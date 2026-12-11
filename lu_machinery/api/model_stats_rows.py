@@ -482,15 +482,88 @@ class _StatValidatedCatalogReading:
 
     def __init__(self) -> None:
         self._lock = threading.Lock()
+        self._local = threading.local()
         self._has_value = False
         self._stat_key: tuple[Any, ...] | None = None
         self._value: dict[str, Any] | None = None
         self._epoch = 0
+        # Negative epochs are disjoint from shared stat-validated epochs (>= 0), so a pinned
+        # fresh collection never collides with unpinned live-reload callers or concurrent collects.
+        self._pin_epoch = 0
+
+    def _pinned(self) -> tuple[int | None, dict[str, Any] | None] | None:
+        if getattr(self._local, "depth", 0) > 0:
+            return cast(tuple[int | None, dict[str, Any] | None], (self._local.epoch, self._local.reading))
+        return None
+
+    def _resolve_for_pin(self, *, fresh: bool) -> tuple[int | None, dict[str, Any] | None]:
+        if fresh:
+            load_model_catalog.cache_clear()
+            try:
+                reading: dict[str, Any] | None = load_model_catalog()
+            except Exception:  # no catalog: models are stored as recorded
+                reading = None
+            with self._lock:
+                self._pin_epoch -= 1
+                return self._pin_epoch, reading
+        stat_key = _model_catalog_stat_key()
+        with self._lock:
+            if self._has_value and stat_key is not None and stat_key == self._stat_key:
+                return self._epoch, self._value
+        try:
+            reading = load_model_catalog()
+        except Exception:  # no catalog: models are stored as recorded
+            reading = None
+        with self._lock:
+            if self._stat_key is not None and stat_key != self._stat_key:
+                self._epoch += 1
+            if stat_key is not None:
+                self._has_value = True
+                self._stat_key = stat_key
+                self._value = reading
+                return self._epoch, reading
+            self._has_value = False
+            self._stat_key = None
+            self._value = None
+            self._epoch += 1
+            return None, reading
+
+    @contextmanager
+    def pin(self, *, fresh: bool = False) -> Iterator[None]:
+        """Pin one catalog reading and epoch in thread-local storage for a batch operation.
+
+        Re-entrant on the same thread so inner readers share the outer collection's pin without
+        repeating ``config_cache_key`` stat checks or racing with concurrent collections.
+        """
+        if model_catalog_reading is not self:
+            yield
+            return
+        depth = getattr(self._local, "depth", 0)
+        if depth > 0:
+            self._local.depth = depth + 1
+            try:
+                yield
+            finally:
+                self._local.depth = depth
+            return
+        epoch, reading = self._resolve_for_pin(fresh=fresh)
+        self._local.epoch = epoch
+        self._local.reading = reading
+        self._local.depth = 1
+        try:
+            yield
+        finally:
+            self._local.depth = 0
+            self._local.epoch = None
+            self._local.reading = None
 
     def current_epoch(self) -> int | None:
         """Return the current reading epoch, bumping it if the catalog files changed on disk."""
         if model_catalog_reading is not self:
             return None
+        pinned = self._pinned()
+        if pinned is not None:
+            return pinned[0]
         stat_key = _model_catalog_stat_key()
         with self._lock:
             if stat_key is None:
@@ -508,6 +581,9 @@ class _StatValidatedCatalogReading:
             return self._epoch
 
     def __call__(self) -> dict[str, Any] | None:
+        pinned = self._pinned()
+        if pinned is not None:
+            return pinned[1]
         stat_key = _model_catalog_stat_key()
         with self._lock:
             if self._has_value and stat_key is not None and stat_key == self._stat_key:
@@ -544,6 +620,20 @@ model_catalog_reading = _StatValidatedCatalogReading()
 def catalog_reading_epoch() -> int | None:
     """Return a cache epoch that advances on ``model_catalog.yaml`` edits, removals, or ``refresh_readings``."""
     return model_catalog_reading.current_epoch() if isinstance(model_catalog_reading, _StatValidatedCatalogReading) else None
+
+
+@contextmanager
+def pinned_catalog_reading(*, fresh: bool = False) -> Iterator[None]:
+    """Pin one model-catalog reading for the current thread across a batch scan or collection.
+
+    With ``fresh=True``, reads ``model_catalog.yaml`` afresh once and assigns a thread-isolated
+    epoch so concurrent collections never clobber each other or issue per-row stat checks.
+    """
+    if isinstance(model_catalog_reading, _StatValidatedCatalogReading):
+        with model_catalog_reading.pin(fresh=fresh):
+            yield
+        return
+    yield
 
 
 def current_catalog_model_ids(catalog: Mapping[str, Any] | None) -> frozenset[str] | None:
@@ -804,7 +894,7 @@ def _compute_public_data_classes() -> frozenset[str]:
     return frozenset(admitted)
 
 
-@lru_cache(maxsize=2)
+@lru_cache(maxsize=8)
 def _public_data_classes_for(epoch: int) -> frozenset[str]:
     del epoch
     return _compute_public_data_classes()
@@ -1413,7 +1503,7 @@ def _publication_lines(path: Path, counts: Counter[str]) -> list[dict[str, Any]]
         counts["missing"] += 1
         return []
     entries = []
-    with os.fdopen(fd, "rb") as stream:
+    with os.fdopen(fd, "rb") as stream, pinned_catalog_reading():
         for line in stream:
             try:
                 entry = _load_line(line)
@@ -1579,7 +1669,7 @@ def _verdict_receipt_lines(path: Path, counts: Counter[str]) -> list[dict[str, A
         counts["missing"] += 1
         return []
     entries = []
-    with os.fdopen(fd, "rb") as stream:
+    with os.fdopen(fd, "rb") as stream, pinned_catalog_reading():
         for line in stream:
             try:
                 entry = _load_line(line)
@@ -1835,7 +1925,7 @@ def _outcome_lines(path: Path, counts: Counter[str]) -> list[dict[str, Any]]:
         counts["missing"] += 1
         return []
     entries = []
-    with os.fdopen(fd, "rb") as stream:
+    with os.fdopen(fd, "rb") as stream, pinned_catalog_reading():
         for line in stream:
             try:
                 entry = _load_line(line)
@@ -2008,37 +2098,38 @@ def read_published_requirements(
     requirements: dict[OutcomeVerdictKey, tuple[str, tuple[str, ...], datetime]] = {}
     seen: set[OutcomeVerdictKey] = set()
     identity = _identity_per_read()
-    for entry in _outcome_lines(batch_state_dir / ROWS_DIR / OUTCOMES_FILE, Counter()):
-        if entry["kind"] != "verdict_requirement":
-            continue
-        key = verdict_outcome_key(entry, entry["started_at"], identity=identity)
-        if key in seen:
-            continue
-        seen.add(key)
-        task_id, repo_id, pr, head, started_at = key
-        started_floor = started_at.replace(microsecond=0)
-        pub_times = [
-            pub_at
-            for pub in publications.get(task_id, ())
-            if pub["pr"] == pr
-            and pub["head"] == head
-            and pub["verdict"] in _REJECTED_PUBLISHED_VERDICTS
-            and identity(pub["repository"]) == repo_id
-            and (pub_at := timestamp(pub["published_at"])) is not None
-            and pub_at >= started_floor
-        ]
-        if not pub_times:
-            counts["unpublished_requirements"] += 1
-            continue
-        reviewer = entry.get(_OUTCOME_REVIEWER_MODEL)
-        if reviewer is None:
-            counts["unattributed_requirements"] += 1
-            continue
-        requirements[key] = (
-            model_id(reviewer),
-            tuple(entry["finding_ids"]),
-            min(pub_times),
-        )
+    with pinned_catalog_reading():
+        for entry in _outcome_lines(batch_state_dir / ROWS_DIR / OUTCOMES_FILE, Counter()):
+            if entry["kind"] != "verdict_requirement":
+                continue
+            key = verdict_outcome_key(entry, entry["started_at"], identity=identity)
+            if key in seen:
+                continue
+            seen.add(key)
+            task_id, repo_id, pr, head, started_at = key
+            started_floor = started_at.replace(microsecond=0)
+            pub_times = [
+                pub_at
+                for pub in publications.get(task_id, ())
+                if pub["pr"] == pr
+                and pub["head"] == head
+                and pub["verdict"] in _REJECTED_PUBLISHED_VERDICTS
+                and identity(pub["repository"]) == repo_id
+                and (pub_at := timestamp(pub["published_at"])) is not None
+                and pub_at >= started_floor
+            ]
+            if not pub_times:
+                counts["unpublished_requirements"] += 1
+                continue
+            reviewer = entry.get(_OUTCOME_REVIEWER_MODEL)
+            if reviewer is None:
+                counts["unattributed_requirements"] += 1
+                continue
+            requirements[key] = (
+                model_id(reviewer),
+                tuple(entry["finding_ids"]),
+                min(pub_times),
+            )
     return requirements, counts
 
 
@@ -2057,46 +2148,47 @@ def read_finding_outcomes(batch_state_dir: Path) -> tuple[
     unknown: set[OutcomeFindingKey] = set()
     contests: dict[OutcomeFindingKey, datetime] = {}
     identity = _identity_per_read()
-    for entry in _outcome_lines(batch_state_dir / ROWS_DIR / OUTCOMES_FILE, counts):
-        if entry["kind"] in {"verdict_requirement", "verdict_label"}:
-            continue
-        repo_id = identity(entry["repository"])
-        moment = cast(datetime, timestamp(entry["recorded_at"]))
-        if entry["kind"] == "label":
-            reviewer = entry.get(_OUTCOME_REVIEWER_MODEL)
-            if reviewer is None or "head" not in entry:
-                counts["unattributed_labels"] += 1
+    with pinned_catalog_reading():
+        for entry in _outcome_lines(batch_state_dir / ROWS_DIR / OUTCOMES_FILE, counts):
+            if entry["kind"] in {"verdict_requirement", "verdict_label"}:
                 continue
-            finding_key: OutcomeFindingKey = (
-                entry["task_id"], repo_id, entry["pr"], entry["finding_id"],
-                entry["head"], cast(datetime, timestamp(entry["started_at"])),
-            )
-            if entry["label"] not in FINDING_OUTCOME_LABELS:
-                counts["unknown_labels"] += 1
-                if finding_key not in labels:
-                    unknown.add(finding_key)
-            elif finding_key in unknown:
-                counts["conflicting_labels"] += 1
-            else:
-                held = labels.get(finding_key)
-                if held is None:
-                    labels[finding_key] = (model_id(reviewer), entry["label"], moment)
-                elif held[1] != entry["label"]:
+            repo_id = identity(entry["repository"])
+            moment = cast(datetime, timestamp(entry["recorded_at"]))
+            if entry["kind"] == "label":
+                reviewer = entry.get(_OUTCOME_REVIEWER_MODEL)
+                if reviewer is None or "head" not in entry:
+                    counts["unattributed_labels"] += 1
+                    continue
+                finding_key: OutcomeFindingKey = (
+                    entry["task_id"], repo_id, entry["pr"], entry["finding_id"],
+                    entry["head"], cast(datetime, timestamp(entry["started_at"])),
+                )
+                if entry["label"] not in FINDING_OUTCOME_LABELS:
+                    counts["unknown_labels"] += 1
+                    if finding_key not in labels:
+                        unknown.add(finding_key)
+                elif finding_key in unknown:
                     counts["conflicting_labels"] += 1
-        elif entry["kind"] == "resolution":
-            counts["resolutions"] += 1
-            continue
-        else:
-            if "head" not in entry:
-                counts["unbound_contests"] += 1
+                else:
+                    held = labels.get(finding_key)
+                    if held is None:
+                        labels[finding_key] = (model_id(reviewer), entry["label"], moment)
+                    elif held[1] != entry["label"]:
+                        counts["conflicting_labels"] += 1
+            elif entry["kind"] == "resolution":
+                counts["resolutions"] += 1
                 continue
-            finding_key = (
-                entry["task_id"], repo_id, entry["pr"], entry["finding_id"],
-                entry["head"], cast(datetime, timestamp(entry["started_at"])),
-            )
-            previous = contests.get(finding_key)
-            if previous is None or moment < previous:
-                contests[finding_key] = moment
+            else:
+                if "head" not in entry:
+                    counts["unbound_contests"] += 1
+                    continue
+                finding_key = (
+                    entry["task_id"], repo_id, entry["pr"], entry["finding_id"],
+                    entry["head"], cast(datetime, timestamp(entry["started_at"])),
+                )
+                previous = contests.get(finding_key)
+                if previous is None or moment < previous:
+                    contests[finding_key] = moment
     return labels, contests, counts
 
 
@@ -2106,40 +2198,47 @@ def read_finding_resolutions(batch_state_dir: Path) -> tuple[dict[OutcomeFinding
     counts: Counter[str] = Counter()
     resolutions: dict[OutcomeFindingKey, dict[str, Any]] = {}
     identity = _identity_per_read()
-    for entry in _outcome_lines(batch_state_dir / ROWS_DIR / OUTCOMES_FILE, counts):
-        if entry["kind"] != "resolution":
-            continue
-        repo_id = identity(entry["repository"])
-        finding_key: OutcomeFindingKey = (
-            entry["task_id"], repo_id, entry["pr"], entry["finding_id"],
-            entry["head"], cast(datetime, timestamp(entry["started_at"])),
-        )
-        if finding_key not in resolutions:
-            resolutions[finding_key] = {
-                "reviewer_model": model_id(entry["reviewer_model"]),
-                "outcome": entry["outcome"],
-                "resolved_by": entry["resolved_by"],
-                "resolved_head": entry["resolved_head"],
-                "recorded_at": cast(datetime, timestamp(entry["recorded_at"])),
-            }
+    with pinned_catalog_reading():
+        for entry in _outcome_lines(batch_state_dir / ROWS_DIR / OUTCOMES_FILE, counts):
+            if entry["kind"] != "resolution":
+                continue
+            repo_id = identity(entry["repository"])
+            finding_key: OutcomeFindingKey = (
+                entry["task_id"], repo_id, entry["pr"], entry["finding_id"],
+                entry["head"], cast(datetime, timestamp(entry["started_at"])),
+            )
+            if finding_key not in resolutions:
+                resolutions[finding_key] = {
+                    "reviewer_model": model_id(entry["reviewer_model"]),
+                    "outcome": entry["outcome"],
+                    "resolved_by": entry["resolved_by"],
+                    "resolved_head": entry["resolved_head"],
+                    "recorded_at": cast(datetime, timestamp(entry["recorded_at"])),
+                }
     counts["resolutions"] = len(resolutions)
     return resolutions, counts
+
+
+def refresh_fleet_readings() -> None:
+    """Forget cached fleet-repository readings so the next lookup reads the registry afresh."""
+    _fleet_repo_visibility.cache_clear()
+    _visibility_registry.cache_clear()
+    clear_repository_cache()
 
 
 def refresh_readings() -> None:
     """Forget every catalog reading this module, the model catalog loader and the fleet registry keep, so their next
     use reads the files.
 
-    The statistics collector calls it once as each collection starts: a catalog that was unreadable, or valid, at
-    an earlier collection is never reused, and a failed reading lasts only for the collection that made it.
+    A collection calls ``refresh_fleet_readings`` and pins a fresh model-catalog reading via
+    ``pinned_catalog_reading(fresh=True)`` so a failed or valid reading is never reused across
+    collections and concurrent collections never clobber each other.
     """
     load_model_catalog.cache_clear()
     model_catalog_reading.cache_clear()
     retired_subscription_model.cache_clear()
-    _fleet_repo_visibility.cache_clear()
-    _visibility_registry.cache_clear()
     _public_data_classes.cache_clear()
-    clear_repository_cache()
+    refresh_fleet_readings()
 
 
 def fleet_catalog() -> dict[str, FleetRepo] | None:
@@ -2322,7 +2421,7 @@ def read_rows(batch_state_dir: Path) -> tuple[list[dict[str, Any]], Counter[str]
     except FileNotFoundError:
         counts["missing"] += 1
         return [], counts
-    with os.fdopen(fd, "rb") as stream:
+    with os.fdopen(fd, "rb") as stream, pinned_catalog_reading():
         for line in stream:
             try:
                 row = _load_line(line)
@@ -2389,55 +2488,56 @@ def backfill(tasks_dir: Path, batch_state_dir: Path, *, dry_run: bool = False) -
     """
     counts: Counter[str] = Counter()
     candidates: list[tuple[Path, dict[str, Any], dict[str, Any]]] = []
-    for path, record, mtime_ns in _settled_records(tasks_dir, counts):
-        row = summary_row(path, record, mtime_ns)
-        if row is None:
-            counts["active_or_foreign"] += 1
-            continue
-        candidates.append((path, record, row))
-    counts["settled_records"] = len(candidates)
-    if dry_run:
-        present = {row["task_id"]: row for row in read_rows(batch_state_dir)[0]}
-        counts["would_add"] = sum(row["task_id"] not in present for _, _, row in candidates)
-        counts["would_refresh"] = sum(row["task_id"] in present and _stale(present[row["task_id"]], row)
-                                      for _, _, row in candidates)
-        return dict(sorted(counts.items()))
-    with _locked(batch_state_dir) as path:
-        present = {row["task_id"]: row for row in read_rows(batch_state_dir)[0]}
-        written = []
-        for source, record, row in candidates:
-            stored = present.get(row["task_id"])
-            if _stale(stored, row):
-                # Role and the payload can both follow the sidecar, including when the unlocked
-                # payload is null. Re-read under the lock before this row replaces a stored one.
-                row = summary_row(source, record, row["source_mtime_ns"]) or row
-            if _stale(stored, row):
-                written.append(row)
-        counts["added"] = sum(row["task_id"] not in present for row in written)
-        counts["refreshed"] = len(written) - counts["added"]
-        counts["already_present"] = len(candidates) - len(written)
-        if written:
-            # The existing lines, then the new ones last, so a new line supersedes an older row of its task id.
-            temporary = path.with_name(f".{ROWS_FILE}.{os.getpid()}.{time.time_ns()}.tmp")
-            try:
-                with os.fdopen(_open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL), "wb") as stream:
-                    try:
-                        with os.fdopen(_open(path, os.O_RDONLY), "rb") as existing:
-                            tail = b"\n"
-                            while chunk := existing.read(1 << 20):
-                                stream.write(chunk)
-                                tail = chunk[-1:]
-                            if tail != b"\n":
-                                stream.write(b"\n")
-                    except FileNotFoundError:
-                        pass
-                    for row in written:
-                        stream.write(_line(row))
-                    stream.flush()
-                    os.fsync(stream.fileno())
-                os.replace(temporary, path)
-            finally:
-                temporary.unlink(missing_ok=True)
+    with pinned_catalog_reading():
+        for path, record, mtime_ns in _settled_records(tasks_dir, counts):
+            row = summary_row(path, record, mtime_ns)
+            if row is None:
+                counts["active_or_foreign"] += 1
+                continue
+            candidates.append((path, record, row))
+        counts["settled_records"] = len(candidates)
+        if dry_run:
+            present = {row["task_id"]: row for row in read_rows(batch_state_dir)[0]}
+            counts["would_add"] = sum(row["task_id"] not in present for _, _, row in candidates)
+            counts["would_refresh"] = sum(row["task_id"] in present and _stale(present[row["task_id"]], row)
+                                          for _, _, row in candidates)
+            return dict(sorted(counts.items()))
+        with _locked(batch_state_dir) as path:
+            present = {row["task_id"]: row for row in read_rows(batch_state_dir)[0]}
+            written = []
+            for source, record, row in candidates:
+                stored = present.get(row["task_id"])
+                if _stale(stored, row):
+                    # Role and the payload can both follow the sidecar, including when the unlocked
+                    # payload is null. Re-read under the lock before this row replaces a stored one.
+                    row = summary_row(source, record, row["source_mtime_ns"]) or row
+                if _stale(stored, row):
+                    written.append(row)
+            counts["added"] = sum(row["task_id"] not in present for row in written)
+            counts["refreshed"] = len(written) - counts["added"]
+            counts["already_present"] = len(candidates) - len(written)
+            if written:
+                # The existing lines, then the new ones last, so a new line supersedes an older row of its task id.
+                temporary = path.with_name(f".{ROWS_FILE}.{os.getpid()}.{time.time_ns()}.tmp")
+                try:
+                    with os.fdopen(_open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL), "wb") as stream:
+                        try:
+                            with os.fdopen(_open(path, os.O_RDONLY), "rb") as existing:
+                                tail = b"\n"
+                                while chunk := existing.read(1 << 20):
+                                    stream.write(chunk)
+                                    tail = chunk[-1:]
+                                if tail != b"\n":
+                                    stream.write(b"\n")
+                        except FileNotFoundError:
+                            pass
+                        for row in written:
+                            stream.write(_line(row))
+                        stream.flush()
+                        os.fsync(stream.fileno())
+                    os.replace(temporary, path)
+                finally:
+                    temporary.unlink(missing_ok=True)
     return dict(sorted(counts.items()))
 
 

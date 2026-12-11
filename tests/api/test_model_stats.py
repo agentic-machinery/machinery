@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import io
 import json
+import logging
 import os
 import re
 import shutil
@@ -5385,3 +5386,314 @@ def test_code_rework_excludes_legacy_public_merges_with_published_ukrainian_revi
         assert sol_row["rework_merges"] == 10 and sol_row["rework_rate"] == 0.1, (view, sol_row)
         assert opus_row["rework_merges"] == 10 and opus_row["rework_rate"] == 0.2, (view, opus_row)
         assert [r["model"] for r in code_list[:2]] == ["gpt-6.2-sol", "claude-opus-5-5"], view
+
+
+def test_collect_and_batch_readers_pin_catalog_key_to_o1_calls(tmp_path, monkeypatch):
+    """Defect class: O(rows) config_cache_key stat-validation amplification during collect() and batch
+    readers (read_rows, backfill, read_finding_outcomes, read_finding_resolutions) stretching token
+    snapshot refreshes past 10 minutes while still reloading model_catalog.yaml overrides between collects."""
+    from lu_machinery.config_layer import loader as config_loader
+
+    override_dir = tmp_path / "config_overrides"
+    override_dir.mkdir(mode=0o700)
+    monkeypatch.setenv("LU_CONFIG_DIR", str(override_dir))
+    batch_state, tasks = _state(tmp_path)
+    for idx in range(25):
+        _record(tasks, f"pin-w-{idx}", repo="public", model="claude-opus-5-5",
+                resolved_model="claude-opus-5-5", resolved_model_known=True, duration_s=120)
+        _review(tasks, f"pin-r-{idx}", "incorrect" if idx % 3 == 0 else "correct",
+                ["P1"] if idx % 3 == 0 else [], repo="public", pr=100 + idx,
+                pinned_head=f"{idx + 1:040x}", review_author_model="claude-opus-5-5")
+    for idx in range(0, 25, 3):
+        _publish(batch_state, (f"pin-r-{idx}", 100 + idx, f"{idx + 1:040x}", "CHANGES_REQUESTED"))
+        _label(batch_state, f"pin-r-{idx}", 100 + idx, "F0", "fixed", head=f"{idx + 1:040x}")
+
+    calls = 0
+    orig_cache_key = config_loader.config_cache_key
+
+    def counted_cache_key(*args, **kwargs):
+        nonlocal calls
+        calls += 1
+        return orig_cache_key(*args, **kwargs)
+
+    monkeypatch.setattr(config_loader, "config_cache_key", counted_cache_key)
+    monkeypatch.setattr(rows, "config_cache_key", counted_cache_key)
+    try:
+        rows.refresh_readings()
+        calls = 0
+        rows.backfill(tasks, batch_state)
+        assert calls <= 2, f"backfill amplified config_cache_key to {calls} calls"
+
+        calls = 0
+        parsed_rows, _ = rows.read_rows(batch_state)
+        assert len(parsed_rows) == 50
+        assert calls <= 1, f"read_rows amplified config_cache_key to {calls} calls"
+
+        calls = 0
+        rows.read_finding_outcomes(batch_state)
+        assert calls <= 1, f"read_finding_outcomes amplified config_cache_key to {calls} calls"
+
+        calls = 0
+        rows.read_finding_resolutions(batch_state)
+        assert calls <= 1, f"read_finding_resolutions amplified config_cache_key to {calls} calls"
+
+        for public_only in (False, True):
+            calls = 0
+            stats.collect(batch_state, tmp_path, NOW, landing=stats.Landing(), public_only=public_only)
+            assert calls <= 1, f"collect(public_only={public_only}) amplified config_cache_key to {calls} calls"
+
+        # Between collections, a model_catalog.yaml override must still take effect immediately.
+        _record(tasks, "pin-live-model-row", repo="public", model="pin-live-override-model",
+                resolved_model="pin-live-override-model", resolved_model_known=True, duration_s=60)
+        rows.backfill(tasks, batch_state)
+        before = stats.collect(batch_state, tmp_path, NOW, landing=stats.Landing())
+        before_models = {m["model"]: m["identity"] for m in before["windows"]["7d"]["models"]}
+        assert before_models["pin-live-override-model"] == "not_in_catalog"
+
+        override = override_dir / "model_catalog.yaml"
+        override.write_text(
+            (
+                "models:\n"
+                "  pin-live-override-model:\n"
+                "    family: openai\n"
+                "    tier: frontier_practical\n"
+                "    lifecycle: active\n"
+                "    roles: [implementation]\n"
+                "    transports: [native_codex]\n"
+                "    strengths: [canary]\n"
+                "    weaknesses: [canary]\n"
+                "    notes: pinned catalog reload test model\n"
+                "    sources: ['https://example.com/canary']\n"
+            ),
+            encoding="utf-8",
+        )
+        override.chmod(0o600)
+        after = stats.collect(batch_state, tmp_path, NOW, landing=stats.Landing())
+        after_models = {m["model"]: m["identity"] for m in after["windows"]["7d"]["models"]}
+        assert after_models["pin-live-override-model"] == "catalog"
+        override.unlink()
+        reverted = stats.collect(batch_state, tmp_path, NOW, landing=stats.Landing())
+        reverted_models = {m["model"]: m["identity"] for m in reverted["windows"]["7d"]["models"]}
+        assert reverted_models["pin-live-override-model"] == "not_in_catalog"
+    finally:
+        rows.refresh_readings()
+
+
+def test_concurrent_collects_keep_isolated_pinned_catalog_readings(tmp_path, monkeypatch):
+    """Defect class: concurrent full and public model-stats collections clobbering each other's
+    model-catalog cache mid-collection via shared cache_clear() or shared epoch collisions."""
+    batch_state, tasks = _state(tmp_path)
+    _record(tasks, "iso-write", repo="public", model="claude-opus-5-5",
+            resolved_model="claude-opus-5-5", resolved_model_known=True, duration_s=120)
+    rows.backfill(tasks, batch_state)
+
+    real_catalog = rows.load_model_catalog()
+    orig_read_rows = stats.read_rows
+    first_entered = threading.Event()
+    release_first = threading.Event()
+    fail_second = threading.Event()
+    first_thread_id = [0]
+
+    def controlled_catalog():
+        if fail_second.is_set() and threading.get_ident() != first_thread_id[0]:
+            raise RuntimeError("catalog unavailable for second collection")
+        return real_catalog
+
+    def pausing_read_rows(bs_dir):
+        result = orig_read_rows(bs_dir)
+        if threading.get_ident() == first_thread_id[0]:
+            first_entered.set()
+            assert release_first.wait(10)
+        return result
+
+    class _FakeLoader:
+        def __call__(self):
+            return controlled_catalog()
+
+        def cache_clear(self) -> None:
+            return None
+
+    monkeypatch.setattr(rows, "load_model_catalog", _FakeLoader())
+    monkeypatch.setattr(stats, "read_rows", pausing_read_rows)
+
+    results: dict[str, dict] = {}
+    errors: list[BaseException] = []
+
+    def run_first() -> None:
+        first_thread_id[0] = threading.get_ident()
+        try:
+            results["first"] = stats.collect(batch_state, tmp_path, NOW, landing=stats.Landing(), public_only=False)
+        except BaseException as exc:
+            errors.append(exc)
+
+    t1 = threading.Thread(target=run_first, daemon=True)
+    t1.start()
+    try:
+        assert first_entered.wait(10)
+        fail_second.set()
+        results["second"] = stats.collect(batch_state, tmp_path, NOW, landing=stats.Landing(), public_only=True)
+    finally:
+        release_first.set()
+        t1.join(timeout=10)
+
+    assert not errors, errors
+    assert results["first"]["windows"]["7d"]["idle_catalog_models"] is not None
+    assert results["second"]["windows"]["7d"]["idle_catalog_models"] is None
+    first_identities = {m["model"]: m["identity"] for m in results["first"]["windows"]["7d"]["models"]}
+    assert first_identities["claude-opus-5-5"] == "catalog"
+
+
+def test_cold_request_returns_pending_within_request_timeout_instead_of_504(tmp_path, monkeypatch):
+    """Defect class: COLD_WAIT_SECONDS exceeding the Monitor HTTP request timeout middleware so cold
+    /api/fleet/model-stats requests return 504 request_timeout instead of status=pending."""
+    from lu_machinery.api import resilience
+
+    release = threading.Event()
+    started = threading.Event()
+    calls = 0
+
+    def slow_collect(*_args, **_kwargs):
+        nonlocal calls
+        calls += 1
+        started.set()
+        assert release.wait(10)
+        return {"schema_version": stats.SCHEMA_VERSION, "windows": {"7d": {"records": calls}}, "metrics": {}}
+
+    monkeypatch.setenv("API_REQUEST_TIMEOUT_S", "0.4")
+    monkeypatch.setattr(stats, "collect", slow_collect)
+    ctx = fixture_context(tmp_path)
+    app = FastAPI()
+    app.middleware("http")(resilience.resilience_middleware)
+    app.include_router(stats.router, prefix="/api/fleet/model-stats")
+    app.dependency_overrides[get_ctx] = lambda: ctx
+    try:
+        with TestClient(app) as client:
+            pending = client.get("/api/fleet/model-stats")
+            assert pending.status_code == 200
+            assert pending.json() == {"status": "pending", "schema_version": stats.SCHEMA_VERSION}
+            assert pending.headers["Retry-After"] == "1"
+            assert started.wait(5)
+            release.set()
+            # Wait for the single flight to settle into the cache without polling sleeps.
+            key = stats._cache_key(ctx)
+            done_val = cache_get_or_compute(key, stats.REFRESH_SECONDS, slow_collect)
+            assert done_val["windows"]["7d"]["records"] == 1
+            warm = client.get("/api/fleet/model-stats")
+            assert warm.status_code == 200
+            assert warm.json()["status"] == "ok" and warm.json()["records"] == 1
+            assert calls == 1
+    finally:
+        release.set()
+        cache_invalidate(str(tmp_path.resolve()))
+        with stats._refreshing_lock:
+            stats._refresh_counts.pop(stats._cache_key(ctx), None)
+
+
+def test_refresh_outcomes_logged_counted_and_unwedged_on_thread_start_failure(tmp_path, monkeypatch, caplog):
+    """Defect class: silent refresh failures (_log.debug dropped at INFO), permanent _refreshing wedge
+    when Thread.start() raises, swallowed ModelStatsCollector context errors, and uncounted skipped or
+    failed refreshes breaking the AC-02 24h denominator."""
+    ctx = fixture_context(tmp_path)
+    public_key = stats._public_cache_key(ctx)
+    registry = CollectorRegistry()
+    collector = stats.ModelStatsCollector(ctx)
+    registry.register(collector)
+
+    def counter_value(outcome: str, reason: str) -> float | None:
+        return registry.get_sample_value(
+            "lu_model_stats_snapshot_refreshes_total", {"outcome": outcome, "reason": reason},
+        )
+
+    def wait_refresh_idle() -> None:
+        # Synchronize via the thread object that owns the refresh instead of sleeping.
+        for thread in threading.enumerate():
+            if thread.name == "model-stats-refresh" and thread.is_alive():
+                thread.join(timeout=10)
+        with stats._refreshing_lock:
+            assert public_key not in stats._refreshing, f"refresh stayed wedged for {public_key}"
+
+    try:
+        with caplog.at_level(logging.INFO, logger=stats._log.name):
+            # 1. Thread.start() failure must not wedge _refreshing, must log WARNING and increment counter.
+            real_start = threading.Thread.start
+
+            def fail_start_once(self):
+                raise RuntimeError("thread exhaustion")
+
+            monkeypatch.setattr(threading.Thread, "start", fail_start_once)
+            assert stats.cached_snapshot(ctx, public_only=True) is None
+            assert public_key not in stats._refreshing
+            assert any(
+                r.levelno == logging.WARNING and "reason=thread_start_failed" in r.message for r in caplog.records
+            )
+
+            # Restore Thread.start so subsequent refreshes work (proving _refreshing was unwedged).
+            monkeypatch.setattr(threading.Thread, "start", real_start)
+
+            # 2. In-flight skip + succeeded/ok.
+            entered = threading.Event()
+            release = threading.Event()
+            snapshot = {"schema_version": stats.SCHEMA_VERSION, "metrics": {"windows": {}, "weeks": [], "token_windows": {}}}
+
+            def blocking_collect(*_args, **_kwargs):
+                entered.set()
+                assert release.wait(10)
+                return snapshot
+
+            monkeypatch.setattr(stats, "collect", blocking_collect)
+            assert stats.cached_snapshot(ctx, public_only=True) is None
+            assert entered.wait(5)
+            # Second call while first is running must record skipped/already_in_flight.
+            assert stats.cached_snapshot(ctx, public_only=True) is None
+            release.set()
+            wait_refresh_idle()
+
+            # 3. Calling _refresh_off_loop while snapshot is fresh records skipped/already_fresh.
+            stats._refresh_off_loop(public_key, lambda: snapshot, scope="public")
+            wait_refresh_idle()
+
+            # 4. Failures classified as timeout, os_error, and collect_error.
+            for exc_factory, expected_reason in (
+                (lambda: TimeoutError("git timed out"), "timeout"),
+                (lambda: OSError("disk read failed"), "os_error"),
+                (lambda: ValueError("corrupt payload"), "collect_error"),
+            ):
+                cache_invalidate(public_key)
+
+                def failing_collect(*_args, _factory=exc_factory, **_kwargs):
+                    raise _factory()
+
+                monkeypatch.setattr(stats, "collect", failing_collect)
+                assert stats.cached_snapshot(ctx, public_only=True) is None
+                wait_refresh_idle()
+                assert any(
+                    r.levelno == logging.WARNING and f"reason={expected_reason}" in r.message for r in caplog.records
+                )
+
+            # Seed a warm snapshot so scraping the collector reads counts without starting another refresh.
+            cache_set(public_key, snapshot)
+            assert counter_value("failed", "thread_start_failed") == 1.0
+            assert counter_value("skipped", "already_in_flight") == 1.0
+            assert counter_value("succeeded", "ok") == 1.0
+            assert counter_value("skipped", "already_fresh") == 1.0
+            assert counter_value("failed", "timeout") == 1.0
+            assert counter_value("failed", "os_error") == 1.0
+            assert counter_value("failed", "collect_error") == 1.0
+            assert counter_value("failed", "context_error") == 0.0
+
+            # 5. ModelStatsCollector context error logs WARNING and increments failed/context_error even when stored=None.
+            broken_registry = CollectorRegistry()
+            broken_ctx = SimpleNamespace(roots=None)
+            broken_registry.register(stats.ModelStatsCollector(broken_ctx))
+            scraped = generate_latest(broken_registry).decode()
+            assert "lu_model_stats_collection_success 0.0" in scraped
+            assert 'lu_model_stats_snapshot_refreshes_total{outcome="failed",reason="context_error"} 1.0' in scraped
+            assert any(
+                r.levelno == logging.WARNING and "reason=context_error" in r.message for r in caplog.records
+            )
+    finally:
+        cache_invalidate(str(tmp_path.resolve()))
+        with stats._refreshing_lock:
+            stats._refreshing.discard(public_key)
+            stats._refresh_started.pop(public_key, None)
+            stats._refresh_counts.pop(public_key, None)

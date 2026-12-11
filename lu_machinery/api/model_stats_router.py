@@ -44,6 +44,7 @@ import math
 import re
 import subprocess
 import threading
+import time
 from collections import Counter, defaultdict
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field, replace
@@ -55,9 +56,8 @@ from typing import Any, Literal, cast
 
 from fastapi import APIRouter, Depends, Query
 from fastapi.responses import JSONResponse
-from prometheus_client.core import GaugeMetricFamily
+from prometheus_client.core import CounterMetricFamily, GaugeMetricFamily, Metric
 
-from lu_machinery.agent_runtime.model_pause import _newest_claude
 from lu_machinery.common.git_context import sanitized_git_env
 from lu_machinery.dispatcher.types import NEVER_STARTED, StartRefusal
 from lu_machinery.orchestration.agent_ledger import TASK_FAMILIES
@@ -87,6 +87,7 @@ from .model_stats_rows import (
     UNPARSED_REASONS,
     VERDICTS,
     WORK_CATEGORY_GROUP,
+    _newest_claude_id,
     catalog_reading_epoch,
     classify_ruff_attempt,
     comparison_effort,
@@ -94,13 +95,14 @@ from .model_stats_rows import (
     fleet_catalog,
     model_catalog_reading,
     path_digest,
+    pinned_catalog_reading,
     read_finding_outcomes,
     read_publications,
     read_published_requirements,
     read_rows,
     read_ruff_attempts,
     read_ruff_state,
-    refresh_readings,
+    refresh_fleet_readings,
     repository_keys,
     retired_subscription_model,
     timestamp,
@@ -109,13 +111,15 @@ from .model_stats_rows import (
 )
 from .monitor_context import MonitorContext, get_ctx
 from .panel_values import snapshot_headers
+from .resilience import request_timeout_s
 from .state_helpers import cache_get_or_compute, cache_get_or_compute_async, cache_get_stored, ctx_scoped_ttl_key
 
 SCHEMA_VERSION = "model-stats.v2"
 REFRESH_SECONDS = 300.0
 FRESHNESS_BOUND_SECONDS = 420.0
-# A request that finds no snapshot waits this long for the single-flight collect before it answers pending.
-COLD_WAIT_SECONDS = 15.0
+# A request that finds no snapshot waits this long (always bounded below the HTTP request timeout)
+# for the single-flight collect before it answers pending instead of hitting a 504 timeout.
+COLD_WAIT_SECONDS = 2.0
 LOW_SAMPLE = 10
 GIT_TIMEOUT_SECONDS = 30.0
 WINDOWS: dict[str, int | None] = {"24h": 1, "7d": 7, "30d": 30, "90d": 90, "all": None}
@@ -540,8 +544,8 @@ def alias_resolver(raw_rows: Iterable[Mapping[str, Any]]) -> Callable[[str, date
         if model not in NATIVE_ALIASES:
             return model
         if model not in targets:
-            # The loader holds the reading model_catalog_reading took, so the alias reads the same catalog, or none.
-            targets[model] = _newest_claude(model) if model_catalog_reading() is not None else None
+            # Derive the alias target from the collection's pinned model_catalog_reading(), never an unpinned reload.
+            targets[model] = _newest_claude_id(model)
         target = targets[model]
         if target is None or target not in first or moment < first[target]:
             return model
@@ -2495,7 +2499,7 @@ _PAGE_CLASSES = frozenset({
 })
 
 
-@lru_cache(maxsize=2)
+@lru_cache(maxsize=8)
 def _catalog_models_for(epoch: int) -> dict[str, Any]:
     del epoch
     models = (model_catalog_reading() or {}).get("models")
@@ -2519,7 +2523,7 @@ class _CatalogModelsCache:
 _catalog_models = _CatalogModelsCache()
 
 
-@lru_cache(maxsize=2)
+@lru_cache(maxsize=8)
 def _known_models_for(epoch: int) -> frozenset[str]:
     del epoch
     return frozenset({*_catalog_models(), *NATIVE_ALIASES, "unknown"})
@@ -2649,9 +2653,13 @@ def collect(batch_state_dir: Path, primary_root: Path, now: datetime | None = No
     ``telemetry.emit.record_visibility``; a row written before that field existed is left out) and merges of public
     repositories (only public checkouts are scanned): the scope the shared, unauthenticated ``/metrics`` may show.
     """
-    refresh_readings()
-    for reading in (_catalog_models, _known_models, _model_runtime_levels):
-        reading.cache_clear()
+    refresh_fleet_readings()
+    with pinned_catalog_reading(fresh=True):
+        return _collect_pinned(batch_state_dir, primary_root, now=now, landing=landing, public_only=public_only)
+
+
+def _collect_pinned(batch_state_dir: Path, primary_root: Path, now: datetime | None = None, *,
+                    landing: Landing | None = None, public_only: bool = False) -> dict[str, Any]:
     until = now or datetime.now(UTC)
     raw_rows, row_counts = read_rows(batch_state_dir)
     publications, publication_counts = read_publications(batch_state_dir)
@@ -2919,37 +2927,206 @@ def _cache_key(ctx: MonitorContext) -> str:
     return ctx_scoped_ttl_key(ctx, "model-stats", SCHEMA_VERSION)
 
 
+def _public_cache_key(ctx: MonitorContext) -> str:
+    return ctx_scoped_ttl_key(ctx, "model-stats-public", SCHEMA_VERSION)
+
+
 def _compute(ctx: MonitorContext, *, public_only: bool = False) -> Callable[[], dict[str, Any]]:
     return lambda: collect(ctx.roots.batch_state_dir, ctx.roots.live_repo_root, public_only=public_only)
 
 
+def _cold_wait_seconds() -> float:
+    """Bound cold-request wait below the Monitor's HTTP request timeout so cold starts answer pending, not 504."""
+    return min(COLD_WAIT_SECONDS, max(0.1, request_timeout_s() / 2.0))
+
+
+_REFRESH_OUTCOMES: tuple[tuple[str, str], ...] = (
+    ("succeeded", "ok"),
+    ("skipped", "already_in_flight"),
+    ("skipped", "already_fresh"),
+    ("failed", "thread_start_failed"),
+    ("failed", "context_error"),
+    ("failed", "timeout"),
+    ("failed", "os_error"),
+    ("failed", "collect_error"),
+)
+
 _log = logging.getLogger(__name__)
 _refreshing: set[str] = set()
+_refresh_started: dict[str, float] = {}
+_refresh_counts: dict[str, Counter[tuple[str, str]]] = defaultdict(Counter)
 _refreshing_lock = threading.Lock()
 
 
-def _refresh_off_loop(key: str, compute: Callable[[], dict[str, Any]]) -> None:
+def _failure_reason(exc: BaseException) -> str:
+    if isinstance(exc, (TimeoutError, subprocess.TimeoutExpired)):
+        return "timeout"
+    if isinstance(exc, OSError):
+        return "os_error"
+    return "collect_error"
+
+
+def _log_refresh(
+    *,
+    scope: str,
+    outcome: str,
+    reason: str,
+    duration_s: float | None = None,
+    in_flight_s: float | None = None,
+    exc_info: bool = False,
+) -> None:
+    if outcome == "failed":
+        if duration_s is not None:
+            _log.warning(
+                "model-stats refresh failed: scope=%s reason=%s duration_s=%.1f",
+                scope, reason, duration_s, exc_info=exc_info,
+            )
+        else:
+            _log.warning("model-stats refresh failed: scope=%s reason=%s", scope, reason, exc_info=exc_info)
+        return
+    if outcome == "skipped":
+        if in_flight_s is not None:
+            if in_flight_s >= REFRESH_SECONDS:
+                _log.warning(
+                    "model-stats refresh skipped: scope=%s reason=%s in_flight_s=%.1f",
+                    scope, reason, in_flight_s,
+                )
+            else:
+                _log.info(
+                    "model-stats refresh skipped: scope=%s reason=%s in_flight_s=%.1f",
+                    scope, reason, in_flight_s,
+                )
+        elif duration_s is not None:
+            _log.info(
+                "model-stats refresh skipped: scope=%s reason=%s duration_s=%.1f",
+                scope, reason, duration_s,
+            )
+        else:
+            _log.info("model-stats refresh skipped: scope=%s reason=%s", scope, reason)
+        return
+    if duration_s is not None and duration_s >= REFRESH_SECONDS:
+        _log.warning(
+            "model-stats refresh succeeded (slow): scope=%s reason=%s duration_s=%.1f",
+            scope, reason, duration_s,
+        )
+    elif duration_s is not None:
+        _log.info(
+            "model-stats refresh succeeded: scope=%s reason=%s duration_s=%.1f",
+            scope, reason, duration_s,
+        )
+    else:
+        _log.info("model-stats refresh succeeded: scope=%s reason=%s", scope, reason)
+
+
+def _record_refresh(
+    key: str | None,
+    *,
+    scope: str,
+    outcome: str,
+    reason: str,
+    duration_s: float | None = None,
+    in_flight_s: float | None = None,
+    exc_info: bool = False,
+) -> None:
+    if key is not None:
+        with _refreshing_lock:
+            _refresh_counts[key][(outcome, reason)] += 1
+    _log_refresh(
+        scope=scope, outcome=outcome, reason=reason,
+        duration_s=duration_s, in_flight_s=in_flight_s, exc_info=exc_info,
+    )
+
+
+def _refresh_counts_snapshot(key: str | None) -> Counter[tuple[str, str]]:
+    if key is None:
+        return Counter()
+    with _refreshing_lock:
+        counts = _refresh_counts.get(key)
+        return Counter(counts) if counts is not None else Counter()
+
+
+def _tracked_compute(key: str, compute: Callable[[], dict[str, Any]], *, scope: str) -> Callable[[], dict[str, Any]]:
+    def run() -> dict[str, Any]:
+        started = time.monotonic()
+        try:
+            result = compute()
+        except Exception as exc:
+            _record_refresh(
+                key, scope=scope, outcome="failed", reason=_failure_reason(exc),
+                duration_s=time.monotonic() - started, exc_info=True,
+            )
+            raise
+        _record_refresh(
+            key, scope=scope, outcome="succeeded", reason="ok",
+            duration_s=time.monotonic() - started,
+        )
+        return result
+
+    return run
+
+
+def _refresh_off_loop(key: str, compute: Callable[[], dict[str, Any]], *, scope: str = "full") -> None:
     """Start at most one background refresh per key, through the shared single flight.
 
     The refresh is a TTL read, never a forced one: whichever caller starts the collect, a refresh that runs after
     that collect stored its snapshot finds it fresh and collects nothing (the helper stores the value before it
     releases the flight, so a caller sees either the running flight or the stored snapshot).
     """
+    now = time.monotonic()
     with _refreshing_lock:
         if key in _refreshing:
-            return
-        _refreshing.add(key)
+            started = _refresh_started.get(key)
+            in_flight_s = max(0.0, now - started) if started is not None else None
+            _refresh_counts[key][("skipped", "already_in_flight")] += 1
+            already_in_flight = True
+        else:
+            _refreshing.add(key)
+            _refresh_started[key] = now
+            already_in_flight = False
+            in_flight_s = None
+    if already_in_flight:
+        _log_refresh(scope=scope, outcome="skipped", reason="already_in_flight", in_flight_s=in_flight_s)
+        return
 
     def run() -> None:
+        started = time.monotonic()
+        ran = False
+
+        def tracked() -> dict[str, Any]:
+            nonlocal ran
+            ran = True
+            return compute()
+
         try:
-            cache_get_or_compute(key, REFRESH_SECONDS, compute)
-        except Exception:  # a failed collect leaves the previous snapshot; the next read schedules another
-            _log.debug("model-stats refresh failed", exc_info=True)
+            cache_get_or_compute(key, REFRESH_SECONDS, tracked)
+        except Exception as exc:  # a failed collect leaves the previous snapshot; the next read schedules another
+            _record_refresh(
+                key, scope=scope, outcome="failed", reason=_failure_reason(exc),
+                duration_s=time.monotonic() - started, exc_info=True,
+            )
+        else:
+            if ran:
+                _record_refresh(
+                    key, scope=scope, outcome="succeeded", reason="ok",
+                    duration_s=time.monotonic() - started,
+                )
+            else:
+                _record_refresh(
+                    key, scope=scope, outcome="skipped", reason="already_fresh",
+                    duration_s=time.monotonic() - started,
+                )
         finally:
             with _refreshing_lock:
                 _refreshing.discard(key)
+                _refresh_started.pop(key, None)
 
-    threading.Thread(target=run, name="model-stats-refresh", daemon=True).start()
+    try:
+        threading.Thread(target=run, name="model-stats-refresh", daemon=True).start()
+    except Exception:
+        with _refreshing_lock:
+            _refreshing.discard(key)
+            _refresh_started.pop(key, None)
+        _record_refresh(key, scope=scope, outcome="failed", reason="thread_start_failed", exc_info=True)
 
 
 def cached_snapshot(
@@ -2960,10 +3137,10 @@ def cached_snapshot(
     ``public_only`` reads the separate public-scope snapshot that ``/metrics`` shows.
     ``schedule_refresh`` False is a cache-only read: it never starts a collection.
     """
-    key = ctx_scoped_ttl_key(ctx, "model-stats-public", SCHEMA_VERSION) if public_only else _cache_key(ctx)
+    key = _public_cache_key(ctx) if public_only else _cache_key(ctx)
     stored = cache_get_stored(key)
     if schedule_refresh and (stored is None or stored[1] >= REFRESH_SECONDS):
-        _refresh_off_loop(key, _compute(ctx, public_only=public_only))
+        _refresh_off_loop(key, _compute(ctx, public_only=public_only), scope="public" if public_only else "full")
     return None if stored is None else (cast(dict[str, Any], stored[0]), stored[1])
 
 
@@ -3009,10 +3186,12 @@ async def model_stats(
     key = await asyncio.to_thread(_cache_key, ctx)
     stored = cache_get_stored(key)
     if stored is not None and stored[1] >= REFRESH_SECONDS:
-        _refresh_off_loop(key, _compute(ctx))
+        _refresh_off_loop(key, _compute(ctx), scope="full")
     if stored is None:
-        flight = asyncio.ensure_future(cache_get_or_compute_async(key, REFRESH_SECONDS, _compute(ctx)))
-        done, _ = await asyncio.wait({flight}, timeout=COLD_WAIT_SECONDS)
+        flight = asyncio.ensure_future(
+            cache_get_or_compute_async(key, REFRESH_SECONDS, _tracked_compute(key, _compute(ctx), scope="full")),
+        )
+        done, _ = await asyncio.wait({flight}, timeout=_cold_wait_seconds())
         if not done:  # only the wait expired: the shared flight keeps running and the page asks again
             flight.cancel()
             return JSONResponse({"status": "pending", "schema_version": SCHEMA_VERSION},
@@ -3087,15 +3266,40 @@ class ModelStatsCollector:
 
     def __init__(self, context: MonitorContext) -> None:
         self.context = context
+        self._context_errors = 0
+        self._context_errors_lock = threading.Lock()
 
-    def collect(self) -> Iterator[GaugeMetricFamily]:
+    def _refresh_counter(self) -> CounterMetricFamily:
+        try:
+            public_key: str | None = _public_cache_key(self.context)
+        except Exception:
+            public_key = None
+        counts = _refresh_counts_snapshot(public_key)
+        with self._context_errors_lock:
+            context_errors = self._context_errors
+        if context_errors:
+            counts[("failed", "context_error")] += context_errors
+        counter = CounterMetricFamily(
+            "lu_model_stats_snapshot_refreshes",
+            "Public model-stats snapshot refresh attempts by outcome and reason.",
+            labels=["outcome", "reason"],
+        )
+        for outcome, reason in _REFRESH_OUTCOMES:
+            counter.add_metric([outcome, reason], counts[(outcome, reason)])
+        return counter
+
+    def collect(self) -> Iterator[Metric]:
         try:
             stored = cached_snapshot(self.context, public_only=True)
         except Exception:  # an unusable context never breaks the scrape
+            with self._context_errors_lock:
+                self._context_errors += 1
+            _log_refresh(scope="public", outcome="failed", reason="context_error", exc_info=True)
             stored = None
         health = GaugeMetricFamily("lu_model_stats_collection_success", "Whether a model-stats snapshot exists.")
         health.add_metric([], int(stored is not None))
         yield health
+        yield self._refresh_counter()
         if stored is None:
             return
         snapshot, age = stored
