@@ -11,11 +11,13 @@ Defect classes these tests fail on:
 - Explicit ``LU_CONFIG_DIR`` bypassing launcher validation and private read-only tmpfs projection (or leaking
   host siblings when combined with a co-located or hidden-subdir Fleet selector).
 - Supported layouts (separate, shared selector/binding, selector co-located in ``config_dir``, selector in a
-  hidden or deeply nested subdirectory of ``config_dir``) rejected as collisions or mis-ordered around
-  ``--remount-ro``.
+  hidden or ordinary subdirectory of explicit ``config_dir`` — direct or deeply nested — and explicit
+  ``LU_HOST_CONTEXT`` beside the selector, under an overlay, or separate) rejected as collisions/overlaps or
+  mis-ordered around ``--remount-ro``.
 - Unsafe overlaps (system roots, ``binding == selector``, ``config_dir`` containing ``DEFAULT_PATH``,
-  explicit ``LU_CONFIG_DIR`` conflicting with ``host.v1.json``, explicit ``LU_HOST_CONTEXT`` masked by an
-  overlay, ``state_root`` / ``account_home`` / AGY state / runtime overlap, non-hidden subdir under
+  explicit ``LU_CONFIG_DIR`` conflicting with ``host.v1.json``, explicit ``LU_HOST_CONTEXT`` traversing a
+  symlink ancestor into an overlay, ``state_root`` / ``account_home`` / AGY state / runtime overlap,
+  unrelated non-hidden subdir under ``config_dir``, ordinary selector subdir under implicit default
   ``config_dir``, file-vs-descendant-directory collision) projected partially instead of refused fail-closed,
   or memfds leaked when projection fails mid-way.
 """
@@ -405,6 +407,218 @@ def test_selector_in_config_dir_and_hidden_subdir_for_implicit_and_explicit_conf
             os.close(fd)
 
 
+def test_explicit_config_dir_with_ordinary_selector_subdir_projects_without_siblings(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Defect class (F1): explicit LU_CONFIG_DIR refuses a trusted Fleet selector in an ordinary
+    (non-hidden) subdirectory — direct or deeply nested — leaks host siblings inside that subtree,
+    or silently accepts an unrelated non-hidden subdirectory."""
+    machinery_dir = tmp_path / "etc-machinery"
+    machinery_dir.mkdir(mode=0o755)
+    binding = machinery_dir / "host.v1.json"
+    binding.write_bytes(b'{"schema":"machinery.host.v1"}\n')
+
+    config_dir = tmp_path / "explicit-config"
+    config_dir.mkdir(mode=0o755)
+    cfg_file = config_dir / "review_budget_policy.yaml"
+    cfg_file.write_bytes(_LAUNCH_CFG)
+    cfg_file.chmod(0o644)
+    (config_dir / ".unvalidated-sibling").write_bytes(b"staged-unchecked\n")
+    (config_dir / ".unvalidated-sibling").chmod(0o664)
+
+    binding_bytes = json.dumps({"schema": host_context.SCHEMA, "config_dir": str(config_dir)}).encode("utf-8")
+    monkeypatch.setattr(host_context, "DEFAULT_PATH", binding)
+    monkeypatch.setattr(host_context, "default_binding_bytes", lambda: binding_bytes)
+
+    # 1. Direct ordinary subdirectory beneath explicit LU_CONFIG_DIR.
+    ordinary_dir = config_dir / "selector_sub"
+    ordinary_dir.mkdir(mode=0o755)
+    ordinary_selector = ordinary_dir / "fleet-selector.yaml"
+    ordinary_selector.write_bytes(_LAUNCH_SELECTOR)
+    ordinary_selector.chmod(0o444)
+    (ordinary_dir / ".fleet-selector.yaml.staged").write_bytes(b"staged\n")
+    (ordinary_dir / "unchecked.yaml").write_bytes(b"unchecked\n")
+    (ordinary_dir / "unchecked.link").symlink_to("unchecked.yaml")
+
+    monkeypatch.setattr(git_credentials, "trusted_selector_bytes", lambda _env: (ordinary_selector, _LAUNCH_SELECTOR))
+    env = {
+        config_layer.CONFIG_DIR_ENV: str(config_dir),
+        git_credentials.SELECTOR_ENV: str(ordinary_selector),
+    }
+    argv, descriptors = agy_sandbox._host_projections(env)
+    try:
+        ops = _mount_ops(argv)
+        _assert_zero_host_sibling_binds(ops)
+        tmpfs_targets = [op[1] for op in ops if op[0] == "--tmpfs"]
+        remount_targets = [op[1] for op in ops if op[0] == "--remount-ro"]
+        bind_data = {op[2]: int(op[1]) for op in ops if op[0] == "--ro-bind-data"}
+        assert tmpfs_targets.index(str(config_dir)) < tmpfs_targets.index(str(ordinary_dir))
+        assert remount_targets.index(str(ordinary_dir)) < remount_targets.index(str(config_dir))
+        assert set(bind_data) == {str(binding), str(cfg_file), str(ordinary_selector)}
+        assert os.pread(bind_data[str(ordinary_selector)], 4096, 0) == _LAUNCH_SELECTOR
+        assert os.pread(bind_data[str(cfg_file)], 4096, 0) == _LAUNCH_CFG
+    finally:
+        for fd in descriptors:
+            os.close(fd)
+
+    # 2. Deeply nested ordinary subdirectory (2+ levels below explicit LU_CONFIG_DIR).
+    nested_dir = ordinary_dir / "nested"
+    nested_dir.mkdir(mode=0o755)
+    nested_selector = nested_dir / "fleet-selector.yaml"
+    nested_selector.write_bytes(_LAUNCH_SELECTOR)
+    nested_selector.chmod(0o444)
+    (nested_dir / "deep-unchecked.yaml").write_bytes(b"deep-unchecked\n")
+    monkeypatch.setattr(git_credentials, "trusted_selector_bytes", lambda _env: (nested_selector, _LAUNCH_SELECTOR))
+    deep_env = {
+        config_layer.CONFIG_DIR_ENV: str(config_dir),
+        git_credentials.SELECTOR_ENV: str(nested_selector),
+    }
+    argv, descriptors = agy_sandbox._host_projections(deep_env)
+    try:
+        ops = _mount_ops(argv)
+        _assert_zero_host_sibling_binds(ops)
+        tmpfs_targets = [op[1] for op in ops if op[0] == "--tmpfs"]
+        remount_targets = [op[1] for op in ops if op[0] == "--remount-ro"]
+        dir_targets = [op[1] for op in ops if op[0] == "--dir"]
+        bind_data = {op[2]: int(op[1]) for op in ops if op[0] == "--ro-bind-data"}
+        assert str(ordinary_dir) in dir_targets
+        assert tmpfs_targets.index(str(config_dir)) < tmpfs_targets.index(str(nested_dir))
+        assert remount_targets.index(str(nested_dir)) < remount_targets.index(str(config_dir))
+        assert set(bind_data) == {str(binding), str(cfg_file), str(nested_selector)}
+    finally:
+        for fd in descriptors:
+            os.close(fd)
+
+    # 3. An unrelated non-hidden subdirectory alongside the selector subtree is still refused fail-closed.
+    unrelated = config_dir / "unrelated_sub"
+    unrelated.mkdir(mode=0o755)
+    with pytest.raises(
+        agy_sandbox.Refused,
+        match=r"config_override_unprojectable: (?:non_regular_override_file|unreadable_override_file)",
+    ):
+        agy_sandbox._host_projections(deep_env)
+    unrelated.rmdir()
+
+
+def test_explicit_host_context_beside_selector_and_under_overlays_projects_without_siblings(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Defect class (F2): valid caller-selected LU_HOST_CONTEXT sitting beside a trusted Fleet selector
+    (or under a selector/config overlay) is refused as overlay_overlap instead of projected as a validated
+    read-only copy without host siblings, or a separate user-owned LU_HOST_CONTEXT is overmounted."""
+    monkeypatch.setattr(host_context, "DEFAULT_PATH", tmp_path / "absent-default.json")
+    monkeypatch.setattr(config_layer, "default_override_files", lambda: None)
+
+    # 1. Explicit LU_HOST_CONTEXT sitting beside the selector (real unmocked host_context._read_bytes).
+    shared = tmp_path / "shared-explicit"
+    shared.mkdir(mode=0o755)
+    explicit_ctx = shared / "explicit-host.v1.json"
+    explicit_bytes = json.dumps({"schema": host_context.SCHEMA, "marker": "explicit-beside"}).encode("utf-8")
+    explicit_ctx.write_bytes(explicit_bytes)
+    explicit_ctx.chmod(0o644)
+    selector = shared / "fleet-selector.yaml"
+    selector.write_bytes(_LAUNCH_SELECTOR)
+    selector.chmod(0o444)
+    (shared / "unchecked.yaml").write_bytes(b"unchecked\n")
+    (shared / "unchecked.link").symlink_to("unchecked.yaml")
+    (shared / ".explicit-host.v1.json.staged").write_bytes(b"staged\n")
+
+    monkeypatch.setattr(git_credentials, "trusted_selector_bytes", lambda _env: (selector, _LAUNCH_SELECTOR))
+    argv, descriptors = agy_sandbox._host_projections({
+        host_context.CONTEXT_ENV: str(explicit_ctx),
+        git_credentials.SELECTOR_ENV: str(selector),
+    })
+    try:
+        ops = _mount_ops(argv)
+        _assert_zero_host_sibling_binds(ops)
+        assert [op[1] for op in ops if op[0] == "--tmpfs"] == [str(shared)]
+        assert [op[1] for op in ops if op[0] == "--remount-ro"] == [str(shared)]
+        bind_data = {op[2]: int(op[1]) for op in ops if op[0] == "--ro-bind-data"}
+        assert set(bind_data) == {str(explicit_ctx), str(selector)}
+        assert os.pread(bind_data[str(explicit_ctx)], 4096, 0) == explicit_bytes
+        assert os.pread(bind_data[str(selector)], 4096, 0) == _LAUNCH_SELECTOR
+    finally:
+        for fd in descriptors:
+            os.close(fd)
+
+    # 2. Explicit LU_HOST_CONTEXT in a subdirectory under selector's directory.
+    nested_ctx_dir = shared / "ctx_sub"
+    nested_ctx_dir.mkdir(mode=0o755)
+    nested_ctx = nested_ctx_dir / "sandbox-state.v1.json"
+    state_root = tmp_path / "state"
+    state_root.mkdir(mode=0o700)
+    sandbox_state_bytes = json.dumps({
+        "schema": host_context._SANDBOX_STATE_SCHEMA,
+        "state_root": str(state_root),
+    }).encode("utf-8")
+    nested_ctx.write_bytes(sandbox_state_bytes)
+    nested_ctx.chmod(0o644)
+    (nested_ctx_dir / "extra.json").write_bytes(b"{}\n")
+    argv, descriptors = agy_sandbox._host_projections({
+        host_context.CONTEXT_ENV: str(nested_ctx),
+        git_credentials.SELECTOR_ENV: str(selector),
+    })
+    try:
+        ops = _mount_ops(argv)
+        _assert_zero_host_sibling_binds(ops)
+        tmpfs_targets = [op[1] for op in ops if op[0] == "--tmpfs"]
+        remount_targets = [op[1] for op in ops if op[0] == "--remount-ro"]
+        bind_data = {op[2]: int(op[1]) for op in ops if op[0] == "--ro-bind-data"}
+        assert tmpfs_targets.index(str(shared)) < tmpfs_targets.index(str(nested_ctx_dir))
+        assert remount_targets.index(str(nested_ctx_dir)) < remount_targets.index(str(shared))
+        assert set(bind_data) == {str(selector), str(nested_ctx)}
+        assert os.pread(bind_data[str(nested_ctx)], 4096, 0) == sandbox_state_bytes
+    finally:
+        for fd in descriptors:
+            os.close(fd)
+
+    # 3. Explicit LU_HOST_CONTEXT co-located inside an explicit LU_CONFIG_DIR.
+    explicit_cfg = tmp_path / "explicit-cfg-with-ctx"
+    explicit_cfg.mkdir(mode=0o755)
+    cfg_file = explicit_cfg / "review_budget_policy.yaml"
+    cfg_file.write_bytes(_LAUNCH_CFG)
+    cfg_file.chmod(0o644)
+    ctx_in_cfg = explicit_cfg / "explicit-host.v1.json"
+    ctx_in_cfg_bytes = json.dumps({"schema": host_context.SCHEMA, "config_dir": str(explicit_cfg)}).encode("utf-8")
+    ctx_in_cfg.write_bytes(ctx_in_cfg_bytes)
+    ctx_in_cfg.chmod(0o644)
+    argv, descriptors = agy_sandbox._host_projections({
+        host_context.CONTEXT_ENV: str(ctx_in_cfg),
+        config_layer.CONFIG_DIR_ENV: str(explicit_cfg),
+    })
+    try:
+        ops = _mount_ops(argv)
+        _assert_zero_host_sibling_binds(ops)
+        assert [op[1] for op in ops if op[0] == "--tmpfs"] == [str(explicit_cfg)]
+        bind_data = {op[2]: int(op[1]) for op in ops if op[0] == "--ro-bind-data"}
+        assert set(bind_data) == {str(cfg_file), str(ctx_in_cfg)}
+        assert os.pread(bind_data[str(ctx_in_cfg)], 4096, 0) == ctx_in_cfg_bytes
+    finally:
+        for fd in descriptors:
+            os.close(fd)
+
+    # 4. Separate user-owned explicit LU_HOST_CONTEXT passes through without overmounting its directory.
+    separate_ctx_dir = tmp_path / "separate-ctx"
+    separate_ctx_dir.mkdir(mode=0o755)
+    separate_ctx = separate_ctx_dir / "host.v1.json"
+    separate_ctx.write_bytes(json.dumps({"schema": host_context.SCHEMA, "state_root": str(state_root)}).encode("utf-8"))
+    separate_ctx.chmod(0o644)
+    argv, descriptors = agy_sandbox._host_projections({
+        host_context.CONTEXT_ENV: str(separate_ctx),
+        git_credentials.SELECTOR_ENV: str(selector),
+    })
+    try:
+        ops = _mount_ops(argv)
+        _assert_zero_host_sibling_binds(ops)
+        assert [op[1] for op in ops if op[0] == "--tmpfs"] == [str(shared)]
+        assert {op[2] for op in ops if op[0] == "--ro-bind-data"} == {str(selector)}
+    finally:
+        for fd in descriptors:
+            os.close(fd)
+
+
 def test_fail_closed_refusals_for_untrusted_sources_unsafe_overlaps_and_fd_leaks(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -496,18 +710,84 @@ def test_fail_closed_refusals_for_untrusted_sources_unsafe_overlaps_and_fd_leaks
     with pytest.raises(agy_sandbox.Refused, match="config_override_unprojectable: config_dir_conflict"):
         agy_sandbox._host_projections({config_layer.CONFIG_DIR_ENV: str(bad_cfg_dir)})
 
-    # Explicit LU_HOST_CONTEXT that would be hidden by an overlay tmpfs refuses fail-closed.
+    # Explicit LU_HOST_CONTEXT fail-closed refusals: path collision with selector, untrusted permissions,
+    # symlink target, invalid schema, symlink ancestor crossing an overlay, and state_root overlap.
     monkeypatch.setattr(host_context, "DEFAULT_PATH", tmp_path / "absent-default.json")
+    selector_in_machinery = machinery_dir / "selector.yaml"
+    selector_in_machinery.write_bytes(_LAUNCH_SELECTOR)
+    selector_in_machinery.chmod(0o444)
+    monkeypatch.setattr(git_credentials, "trusted_selector_bytes", lambda _env: (selector_in_machinery, _LAUNCH_SELECTOR))
+
+    # Path collision: explicit LU_HOST_CONTEXT == selector refuses with path_collision.
+    colliding = machinery_dir / "colliding-host.v1.json"
+    colliding.write_text(json.dumps({"schema": host_context.SCHEMA}), encoding="utf-8")
+    colliding.chmod(0o644)
+    monkeypatch.setattr(git_credentials, "trusted_selector_bytes", lambda _env: (colliding, _LAUNCH_SELECTOR))
+    with pytest.raises(agy_sandbox.Refused, match="host_binding_unprojectable: path_collision"):
+        agy_sandbox._host_projections({
+            host_context.CONTEXT_ENV: str(colliding),
+            git_credentials.SELECTOR_ENV: str(colliding),
+        })
+    monkeypatch.setattr(git_credentials, "trusted_selector_bytes", lambda _env: (selector_in_machinery, _LAUNCH_SELECTOR))
+
+    # Group-writable explicit LU_HOST_CONTEXT beside selector refuses under host_context's own trust checks.
+    untrusted_explicit = machinery_dir / "untrusted-explicit.v1.json"
+    untrusted_explicit.write_text(json.dumps({"schema": host_context.SCHEMA}), encoding="utf-8")
+    untrusted_explicit.chmod(0o664)
+    with pytest.raises(agy_sandbox.Refused, match="host_binding_unprojectable: untrusted_context"):
+        agy_sandbox._host_projections({
+            host_context.CONTEXT_ENV: str(untrusted_explicit),
+            git_credentials.SELECTOR_ENV: str(selector_in_machinery),
+        })
+    untrusted_explicit.unlink()
+
+    # Symlink explicit LU_HOST_CONTEXT refuses (O_NOFOLLOW -> unreadable_context).
     explicit_ctx = machinery_dir / "explicit-host.v1.json"
     explicit_ctx.write_text(json.dumps({"schema": host_context.SCHEMA}), encoding="utf-8")
     explicit_ctx.chmod(0o644)
-    selector_in_machinery = machinery_dir / "selector.yaml"
-    monkeypatch.setattr(git_credentials, "trusted_selector_bytes", lambda _env: (selector_in_machinery, _LAUNCH_SELECTOR))
-    with pytest.raises(agy_sandbox.Refused, match="host_binding_unprojectable: overlay_overlap"):
+    explicit_link = machinery_dir / "explicit-link.v1.json"
+    explicit_link.symlink_to(explicit_ctx)
+    with pytest.raises(agy_sandbox.Refused, match="host_binding_unprojectable: unreadable_context"):
         agy_sandbox._host_projections({
-            host_context.CONTEXT_ENV: str(explicit_ctx),
+            host_context.CONTEXT_ENV: str(explicit_link),
             git_credentials.SELECTOR_ENV: str(selector_in_machinery),
         })
+    explicit_link.unlink()
+
+    # Unrecognized schema refuses fail-closed.
+    bad_schema_ctx = machinery_dir / "bad-schema.v1.json"
+    bad_schema_ctx.write_text(json.dumps({"schema": "other.v1"}), encoding="utf-8")
+    bad_schema_ctx.chmod(0o644)
+    with pytest.raises(agy_sandbox.Refused, match="host_binding_unprojectable: invalid_schema"):
+        agy_sandbox._host_projections({
+            host_context.CONTEXT_ENV: str(bad_schema_ctx),
+            git_credentials.SELECTOR_ENV: str(selector_in_machinery),
+        })
+    bad_schema_ctx.unlink()
+
+    # Explicit LU_HOST_CONTEXT traversing a symlink ancestor into an overlay refuses with overlay_overlap.
+    dir_link = tmp_path / "machinery-link"
+    dir_link.symlink_to(machinery_dir)
+    with pytest.raises(agy_sandbox.Refused, match="host_binding_unprojectable: overlay_overlap"):
+        agy_sandbox._host_projections({
+            host_context.CONTEXT_ENV: str(dir_link / "explicit-host.v1.json"),
+            git_credentials.SELECTOR_ENV: str(selector_in_machinery),
+        })
+    dir_link.unlink()
+
+    # Explicit LU_HOST_CONTEXT whose state_root overlaps selector overlay refuses fail-closed.
+    overlapping_state_ctx = machinery_dir / "state-overlap-host.v1.json"
+    overlapping_state_ctx.write_text(
+        json.dumps({"schema": host_context.SCHEMA, "state_root": str(machinery_dir / "state")}),
+        encoding="utf-8",
+    )
+    overlapping_state_ctx.chmod(0o644)
+    with pytest.raises(agy_sandbox.Refused, match="host_projection_overlaps_state_root"):
+        agy_sandbox._host_projections({
+            host_context.CONTEXT_ENV: str(overlapping_state_ctx),
+            git_credentials.SELECTOR_ENV: str(selector_in_machinery),
+        })
+    overlapping_state_ctx.unlink()
     monkeypatch.setattr(host_context, "DEFAULT_PATH", binding)
 
     # Overlay overlapping state_root refuses fail-closed.
@@ -602,6 +882,10 @@ def test_fail_closed_refusals_for_untrusted_sources_unsafe_overlaps_and_fd_leaks
         "explicit_config_dir_colocated_selector",
         "explicit_config_dir_hidden_selector_subdir",
         "explicit_config_dir_deep_hidden_selector_subdir",
+        "explicit_config_dir_ordinary_selector_subdir",
+        "explicit_config_dir_deep_ordinary_selector_subdir",
+        "explicit_binding_beside_selector",
+        "explicit_binding_separate",
     ],
 )
 def test_live_bwrap_all_layouts_survive_host_atomic_replace_and_hide_staged_siblings(
@@ -609,23 +893,29 @@ def test_live_bwrap_all_layouts_survive_host_atomic_replace_and_hide_staged_sibl
     monkeypatch: pytest.MonkeyPatch,
     layout: str,
 ) -> None:
-    """AC-02 (#2518): across implicit and explicit config_dir layouts (separate, shared binding/selector,
-    co-located selector, hidden subdir, deeply nested hidden subdir), live bwrap workers keep working
+    """AC-02 (#2518): across implicit and explicit config_dir and host-binding layouts (separate,
+    shared binding/selector, co-located selector, hidden and ordinary subdirs — direct or deeply nested —
+    and explicit LU_HOST_CONTEXT beside the selector or separate), live bwrap workers keep working
     production readers (config_layer.load_config, git_credentials.load_selector, host_context, and Fleet
     Comms publish/claim/receive/ack) before and after host os.replace, with zero host siblings exposed.
 
-    Defect classes this fails on (including on main):
+    Defect classes this fails on (including on main and 83df15be):
     - Mount detachment on host os.replace of host.v1.json, selector.yaml, or config override file.
     - Host sibling leakage (staged temp files, unvalidated files, symlinks) under config_dir, selector_dir,
       or host-binding dir.
-    - Explicit LU_CONFIG_DIR unprojected or leaking siblings in hidden selector subdirectories.
+    - Explicit LU_CONFIG_DIR unprojected, leaking siblings, or refusing a trusted selector in an ordinary
+      (non-hidden) subdirectory (F1).
+    - Valid explicit LU_HOST_CONTEXT sitting beside a trusted Fleet selector refused as overlay_overlap
+      instead of projected read-only without host siblings (F2).
     """
     if not _bwrap_usable():
         if os.environ.get("CI", "").lower() == "true":
             pytest.fail("unprivileged bubblewrap must be usable on CI to verify #2518")
         pytest.skip("needs a usable unprivileged bubblewrap")
 
-    explicit_config = layout.startswith("explicit_config_dir_")
+    explicit_binding = layout.startswith("explicit_binding_")
+    explicit_config = layout.startswith("explicit_config_dir_") or explicit_binding
+    binding_projected = layout != "explicit_binding_separate"
     state_root = tmp_path / "state"
     state_root.mkdir(mode=0o700)
     live_fleet = state_root / "batch_state" / "fleet-comms" / "v1"
@@ -640,7 +930,7 @@ def test_live_bwrap_all_layouts_survive_host_atomic_replace_and_hide_staged_sibl
     config_dir = tmp_path / "explicit-config" if explicit_config else machinery_dir / "config"
     config_dir.mkdir(mode=0o755)
 
-    if layout == "shared_selector_binding":
+    if layout in ("shared_selector_binding", "explicit_binding_beside_selector"):
         selector_dir = machinery_dir
     elif layout in ("selector_in_config_dir", "explicit_config_dir_colocated_selector"):
         selector_dir = config_dir
@@ -651,23 +941,31 @@ def test_live_bwrap_all_layouts_survive_host_atomic_replace_and_hide_staged_sibl
         (config_dir / ".selector").mkdir(mode=0o755)
         selector_dir = config_dir / ".selector" / "nested"
         selector_dir.mkdir(mode=0o755)
+    elif layout == "explicit_config_dir_ordinary_selector_subdir":
+        selector_dir = config_dir / "selector_sub"
+        selector_dir.mkdir(mode=0o755)
+    elif layout == "explicit_config_dir_deep_ordinary_selector_subdir":
+        (config_dir / "selector_sub").mkdir(mode=0o755)
+        selector_dir = config_dir / "selector_sub" / "nested"
+        selector_dir.mkdir(mode=0o755)
     else:
         selector_dir = tmp_path / "etc-selector"
         selector_dir.mkdir(mode=0o755)
 
-    binding = machinery_dir / "host.v1.json"
+    binding = machinery_dir / ("explicit-host.v1.json" if explicit_binding else "host.v1.json")
     selector = selector_dir / "fleet-selector.yaml"
     cfg_file = config_dir / "review_budget_policy.yaml"
 
-    # Unvalidated host siblings that MUST all be absent inside the sandbox.
+    # Unvalidated host siblings that MUST all be absent inside the sandbox (for every projected directory).
     absent_paths: list[Path] = []
-    binding_sibling = machinery_dir / "placement.v1.json"
-    binding_sibling.write_bytes(b'{"placement":1}\n')
-    binding_link = machinery_dir / "placement.link"
-    binding_link.symlink_to("placement.v1.json")
-    binding_staged = machinery_dir / ".host.v1.json.staged"
-    binding_staged.write_bytes(b"staged-binding\n")
-    absent_paths.extend([binding_sibling, binding_link, binding_staged])
+    if binding_projected:
+        binding_sibling = machinery_dir / "placement.v1.json"
+        binding_sibling.write_bytes(b'{"placement":1}\n')
+        binding_link = machinery_dir / "placement.link"
+        binding_link.symlink_to("placement.v1.json")
+        binding_staged = machinery_dir / f".{binding.name}.staged"
+        binding_staged.write_bytes(b"staged-binding\n")
+        absent_paths.extend([binding_sibling, binding_link, binding_staged])
 
     cfg_staged = config_dir / ".review_budget_policy.yaml.staged"
     cfg_staged.write_bytes(b"default_review_rounds: 2\n")
@@ -689,14 +987,21 @@ def test_live_bwrap_all_layouts_survive_host_atomic_replace_and_hide_staged_sibl
         mid_sibling = config_dir / ".selector" / "mid-unchecked.yaml"
         mid_sibling.write_bytes(b"mid-unchecked\n")
         absent_paths.append(mid_sibling)
+    if layout == "explicit_config_dir_deep_ordinary_selector_subdir":
+        mid_sibling = config_dir / "selector_sub" / "mid-unchecked.yaml"
+        mid_sibling.write_bytes(b"mid-unchecked\n")
+        absent_paths.append(mid_sibling)
 
-    # Also assert post-replace staged artifacts stay absent.
+    # Also assert post-replace staged artifacts stay absent in every projected directory.
     post_replace_staged = [
-        machinery_dir / ".host.v1.json.post-replace-staged",
+        machinery_dir / f".{binding.name}.post-replace-staged",
         config_dir / ".review_budget_policy.yaml.post-replace-staged",
         selector_dir / ".fleet-selector.yaml.post-replace-staged",
     ]
-    absent_paths.extend(post_replace_staged)
+    if binding_projected:
+        absent_paths.extend(post_replace_staged)
+    else:
+        absent_paths.extend(post_replace_staged[1:])
 
     launch_binding = _binding_payload(tmp_path, state_root, selector, config_dir=config_dir)
     binding.write_bytes(launch_binding)
@@ -706,11 +1011,17 @@ def test_live_bwrap_all_layouts_survive_host_atomic_replace_and_hide_staged_sibl
     cfg_file.write_bytes(_LAUNCH_CFG)
     cfg_file.chmod(0o444)
 
-    monkeypatch.setattr(host_context, "DEFAULT_PATH", binding)
-    monkeypatch.setattr(host_context, "default_binding_bytes", lambda: launch_binding)
     monkeypatch.setattr(git_credentials, "trusted_selector_bytes", lambda _env: (selector, _LAUNCH_SELECTOR))
+    if explicit_binding:
+        # Exercise the real unmocked host_context._read_bytes(override=True) path on disk.
+        monkeypatch.setattr(host_context, "DEFAULT_PATH", tmp_path / "absent-default.json")
+    else:
+        monkeypatch.setattr(host_context, "DEFAULT_PATH", binding)
+        monkeypatch.setattr(host_context, "default_binding_bytes", lambda: launch_binding)
 
     proj_env: dict[str, str] = {git_credentials.SELECTOR_ENV: str(selector)}
+    if explicit_binding:
+        proj_env[host_context.CONTEXT_ENV] = str(binding)
     if explicit_config:
         # Exercise the real unmocked config_layer.loader resolution/trust/read path on disk.
         proj_env[config_layer.CONFIG_DIR_ENV] = str(config_dir)
@@ -727,6 +1038,12 @@ def test_live_bwrap_all_layouts_survive_host_atomic_replace_and_hide_staged_sibl
     repo_root = str(Path(agy_sandbox.__file__).resolve().parents[2])
     expected_selector_sha = hashlib.sha256(_LAUNCH_SELECTOR).hexdigest()
 
+    erofs_targets = [selector, selector.with_name("new"), cfg_file, cfg_file.with_name("new")]
+    if binding_projected:
+        erofs_targets = [binding, binding.with_name("new"), *erofs_targets]
+    if layout == "explicit_config_dir_deep_ordinary_selector_subdir":
+        erofs_targets.append(config_dir / "selector_sub" / "new")
+
     probe = """\
 import errno, json, os, signal, subprocess, sys
 from pathlib import Path
@@ -740,8 +1057,16 @@ binding = Path(sys.argv[2])
 selector = Path(sys.argv[3])
 cfg_file = Path(sys.argv[4])
 scratch_fleet = sys.argv[5]
-must_be_absent = [Path(item) for item in json.loads(sys.argv[6])]
-host_context.DEFAULT_PATH = binding
+raw_absent = json.loads(sys.argv[6])
+assert isinstance(raw_absent, list) and all(isinstance(item, str) for item in raw_absent)
+must_be_absent = [Path(item) for item in raw_absent]
+raw_erofs = json.loads(sys.argv[7])
+assert isinstance(raw_erofs, list) and all(isinstance(item, str) for item in raw_erofs)
+erofs_targets = [Path(item) for item in raw_erofs]
+if sys.argv[8] == "default":
+    host_context.DEFAULT_PATH = binding
+else:
+    host_context.DEFAULT_PATH = Path(sys.argv[8])
 
 def run_fc(*args, stdin_text=None):
     return subprocess.run(
@@ -752,6 +1077,13 @@ def run_fc(*args, stdin_text=None):
          sys.argv[1], *args],
         input=stdin_text, capture_output=True, text=True, timeout=30, check=False,
     )
+
+def parse_json_object(raw_text):
+    try:
+        parsed = json.loads(raw_text)
+    except ValueError:
+        return {}
+    return parsed if isinstance(parsed, dict) else {}
 
 def snapshot(phase):
     st = os.lstat(binding)
@@ -771,10 +1103,11 @@ def snapshot(phase):
     )
     pend_scratch = run_fc("deliveries", "pending", "--root", scratch_fleet, "--recipient", "claude-cto")
     claim = run_fc("deliveries", "claim", "--root", scratch_fleet, "--recipient", "claude-cto", "--worker-id", "claude-cto")
-    claim_data = json.loads(claim.stdout) if claim.returncode == 0 else {}
+    claim_data = parse_json_object(claim.stdout) if claim.returncode == 0 else {}
     recv = run_fc("deliveries", "receive", "--root", scratch_fleet, "--recipient", "claude-cto", "--worker-id", "claude-cto")
-    recv_data = json.loads(recv.stdout) if recv.returncode == 0 else {}
-    delivery = recv_data.get("delivery") or {}
+    recv_data = parse_json_object(recv.stdout) if recv.returncode == 0 else {}
+    raw_delivery = recv_data.get("delivery")
+    delivery = raw_delivery if isinstance(raw_delivery, dict) else {}
     ack = run_fc(
         "deliveries", "ack", str(delivery.get("delivery_id", "")),
         "--root", scratch_fleet, "--worker-id", "claude-cto",
@@ -807,7 +1140,7 @@ def snapshot(phase):
         "recv_rc": recv.returncode,
         "recv_id": delivery.get("delivery_id"),
         "recv_fence": delivery.get("fence_token"),
-        "recv_body": delivery.get("body", "").strip(),
+        "recv_body": delivery.get("body", "").strip() if isinstance(delivery.get("body"), str) else "",
         "ack_rc": ack.returncode if ack is not None else -1,
         "ack_out": ack.stdout.strip() if ack is not None else "",
         "unexpected_present": present,
@@ -819,7 +1152,7 @@ if sys.stdin.readline().strip() != "GO":
     raise SystemExit(9)
 after = snapshot("after")
 erofs = []
-for target in (binding, binding.with_name("new"), selector, selector.with_name("new"), cfg_file, cfg_file.with_name("new")):
+for target in erofs_targets:
     try:
         open(target, "w")
     except OSError as exc:
@@ -834,9 +1167,12 @@ print(json.dumps({"before": before, "after": after, "erofs": erofs}))
         "HOME": str(tmp_path),
         git_credentials.SELECTOR_ENV: str(selector),
     }
+    if explicit_binding:
+        child_env[host_context.CONTEXT_ENV] = str(binding)
     if explicit_config:
         child_env[config_layer.CONFIG_DIR_ENV] = str(config_dir)
 
+    default_path_arg = str(tmp_path / "absent-default.json") if explicit_binding else "default"
     proc = subprocess.Popen(
         [
             str(bwrap), "--dev-bind", "/", "/", *argv,
@@ -844,6 +1180,8 @@ print(json.dumps({"before": before, "after": after, "erofs": erofs}))
             "--", sys.executable, "-I", "-c", probe, repo_root,
             str(binding), str(selector), str(cfg_file), str(scratch_fleet),
             json.dumps([str(p) for p in absent_paths]),
+            json.dumps([str(p) for p in erofs_targets]),
+            default_path_arg,
         ],
         env=child_env,
         stdin=subprocess.PIPE,
@@ -862,15 +1200,23 @@ print(json.dumps({"before": before, "after": after, "erofs": erofs}))
             pytest.fail(f"unexpected sandbox handshake {ready!r}: {stderr_text}")
 
         # Atomically replace every projected host file with group-writable (0664) different content,
-        # and also leave unvalidated staged siblings behind on the host.
-        for target, replacement_bytes, leftover_staged in (
-            (binding, b'{"schema":"machinery.host.v1","marker":"replaced-on-host"}\n', post_replace_staged[0]),
-            (cfg_file, _REPLACED_CFG, post_replace_staged[1]),
-            (selector, _REPLACED_SELECTOR, post_replace_staged[2]),
+        # and also leave unvalidated staged siblings behind on the host. For unprojected separate
+        # explicit LU_HOST_CONTEXT, replace with a valid 0644 user-owned binding to confirm no mount
+        # detachment occurs and live reads keep working.
+        replacement_binding = (
+            _binding_payload(tmp_path, state_root, selector, config_dir=config_dir)
+            if not binding_projected
+            else b'{"schema":"machinery.host.v1","marker":"replaced-on-host"}\n'
+        )
+        binding_replace_mode = 0o644 if not binding_projected else 0o664
+        for target, replacement_bytes, replace_mode, leftover_staged in (
+            (binding, replacement_binding, binding_replace_mode, post_replace_staged[0]),
+            (cfg_file, _REPLACED_CFG, 0o664, post_replace_staged[1]),
+            (selector, _REPLACED_SELECTOR, 0o664, post_replace_staged[2]),
         ):
             staged = target.with_name(f".{target.name}.next")
             staged.write_bytes(replacement_bytes)
-            staged.chmod(0o664)
+            staged.chmod(replace_mode)
             os.replace(staged, target)
             leftover_staged.write_bytes(b"post-replace-unvalidated-sibling\n")
             leftover_staged.chmod(0o664)
@@ -888,11 +1234,14 @@ print(json.dumps({"before": before, "after": after, "erofs": erofs}))
 
     assert proc.returncode == 0, err_bytes.decode("utf-8", errors="replace")
     result = json.loads(out_bytes.decode("utf-8"))
+    assert isinstance(result, dict)
     for phase in ("before", "after"):
         snap = result[phase]
+        assert isinstance(snap, dict)
         assert snap["uid_ok"] is True
-        assert snap["rdonly"] is True
-        assert snap["agy_projected"] is True
+        if binding_projected:
+            assert snap["rdonly"] is True
+        assert snap["agy_projected"] is (not explicit_binding)
         assert snap["raw"] == launch_binding.decode("utf-8")
         assert snap["state_root"] == str(state_root)
         assert snap["sel_machinery"] == "agentic-machinery/machinery"
@@ -903,10 +1252,12 @@ print(json.dumps({"before": before, "after": after, "erofs": erofs}))
         assert snap["cfg_source"] == "override:review_budget_policy.yaml"
         assert snap["cfg_override_path"] == str(cfg_file)
         assert snap["pend_default_rc"] == 0, snap["pend_default_out"]
-        assert json.loads(snap["pend_default_out"])["count"] == 0
+        pend_default_data = json.loads(snap["pend_default_out"])
+        assert isinstance(pend_default_data, dict) and pend_default_data["count"] == 0
         assert snap["pub_rc"] == 0, snap["pub_err"]
         assert snap["pend_scratch_rc"] == 0, snap["pend_scratch_out"]
-        assert json.loads(snap["pend_scratch_out"])["count"] == 1
+        pend_scratch_data = json.loads(snap["pend_scratch_out"])
+        assert isinstance(pend_scratch_data, dict) and pend_scratch_data["count"] == 1
         assert snap["claim_rc"] == 0
         assert snap["claim_id"]
         assert snap["claim_fence"] == 1
@@ -915,7 +1266,9 @@ print(json.dumps({"before": before, "after": after, "erofs": erofs}))
         assert snap["recv_fence"] == snap["claim_fence"]
         assert snap["recv_body"] == f"body-{phase}"
         assert snap["ack_rc"] == 0, snap["ack_out"]
-        assert json.loads(snap["ack_out"])["state"] == "acknowledged"
+        ack_data = json.loads(snap["ack_out"])
+        assert isinstance(ack_data, dict) and ack_data["state"] == "acknowledged"
         assert snap["unexpected_present"] == []
-    assert result["before"]["dev_ino"] == result["after"]["dev_ino"]
-    assert result["erofs"] == ["EROFS", "EROFS", "EROFS", "EROFS", "EROFS", "EROFS"]
+    if binding_projected:
+        assert result["before"]["dev_ino"] == result["after"]["dev_ino"]
+    assert result["erofs"] == ["EROFS"] * len(erofs_targets)

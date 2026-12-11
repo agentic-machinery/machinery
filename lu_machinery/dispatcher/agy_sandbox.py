@@ -330,8 +330,49 @@ _UNOVERLAYABLE_DIRS = frozenset({
 })
 
 
+def _validated_explicit_binding(
+    env: Mapping[str, str],
+) -> tuple[Path, Path, bytes, Path | None, Path | None, int]:
+    """Validate and read caller-selected ``LU_HOST_CONTEXT`` under ``host_context``'s own override checks.
+
+    Returns ``(explicit_path, resolved_path, raw_bytes, config_dir, state_root, owner_uid)``.
+    Raises :class:`Refused` with ``host_binding_unprojectable: <code>`` on any trust or schema failure.
+    """
+    try:
+        explicit_ctx = host_context._path(env[host_context.CONTEXT_ENV], host_context.CONTEXT_ENV)
+        explicit_bytes = host_context._read_bytes(explicit_ctx, override=True)
+        raw_binding = host_context._decode(explicit_bytes)
+        if not isinstance(raw_binding, dict):
+            raise host_context.HostContextError("invalid_schema", "host context must be a JSON object")
+        schema = raw_binding.get("schema")
+        binding_config_dir: Path | None = None
+        binding_state_root: Path | None = None
+        if schema == host_context.SCHEMA:
+            if "config_dir" in raw_binding:
+                binding_config_dir = host_context._path(raw_binding["config_dir"], "config_dir")
+            if "state_root" in raw_binding:
+                binding_state_root = host_context._path(raw_binding["state_root"], "state_root")
+        elif schema == host_context._SANDBOX_STATE_SCHEMA:
+            row = host_context._sandbox_state_row(raw_binding, override=True)
+            binding_state_root = host_context._path(row["state_root"], "state_root")
+            if "config_dir" in row:
+                binding_config_dir = host_context._path(row["config_dir"], "config_dir")
+        else:
+            raise host_context.HostContextError("invalid_schema", "unrecognized host context schema")
+    except host_context.HostContextError as exc:
+        raise Refused(f"host_binding_unprojectable: {exc.code}") from None
+    try:
+        resolved_ctx = explicit_ctx.resolve(strict=True)
+        owner_uid = os.lstat(explicit_ctx).st_uid
+    except (OSError, RuntimeError):
+        raise Refused("host_binding_unprojectable: unreadable_context") from None
+    return explicit_ctx, resolved_ctx, explicit_bytes, binding_config_dir, binding_state_root, owner_uid
+
+
 def _validated_override_files(
     env: Mapping[str, str],
+    *,
+    excluded_files: tuple[Path, ...] = (),
 ) -> tuple[Path, tuple[tuple[str, bytes], ...]] | None:
     """Resolve and validate the effective runtime config override directory and its regular files.
 
@@ -340,6 +381,12 @@ def _validated_override_files(
     Explicit ``LU_CONFIG_DIR`` or ``LU_HOST_CONTEXT``-selected override directories run the same
     ``config_layer.loader`` directory-trust, filename, and ``O_NOFOLLOW`` file-read checks so implicit
     and explicit override directories are validated identically before any overlay is built.
+
+    ``excluded_files`` names already-validated projected files (the Fleet selector and any physical
+    explicit host binding). When one lives directly in ``resolved_dir`` or beneath a subdirectory of
+    ``resolved_dir``, its top-level entry is verified non-symlink (``S_ISREG`` / ``S_ISDIR``) and skipped
+    by the override-file scan so its authoritative reader's validated bytes populate the overlay while
+    every unrelated non-hidden entry still passes ``_read_file_below()``.
     """
     from lu_machinery.config_layer import CONFIG_DIR_ENV, default_override_files
     from lu_machinery.config_layer.loader import (
@@ -360,12 +407,33 @@ def _validated_override_files(
         check_ancestors=not allow_user,
         label=str(resolved_dir),
     )
+    excluded_file_names: set[str] = set()
+    excluded_subdir_names: set[str] = set()
+    for path in excluded_files:
+        if path.parent == resolved_dir:
+            excluded_file_names.add(path.name)
+        elif path.parent.is_relative_to(resolved_dir):
+            excluded_subdir_names.add(path.parent.relative_to(resolved_dir).parts[0])
     try:
         entries: list[tuple[str, bytes]] = []
         for entry_name in sorted(os.listdir(dir_fd)):
             if entry_name.startswith("."):
                 continue
             _validate_filename(entry_name)
+            if entry_name in excluded_subdir_names:
+                try:
+                    entry_st = os.lstat(entry_name, dir_fd=dir_fd)
+                except FileNotFoundError:
+                    continue
+                if stat.S_ISDIR(entry_st.st_mode):
+                    continue
+            if entry_name in excluded_file_names:
+                try:
+                    entry_st = os.lstat(entry_name, dir_fd=dir_fd)
+                except FileNotFoundError:
+                    continue
+                if stat.S_ISREG(entry_st.st_mode):
+                    continue
             raw = _read_file_below(dir_fd, resolved_dir, entry_name, allow_current_user=allow_user)
             if raw is not None:
                 entries.append((entry_name, raw))
@@ -405,6 +473,10 @@ def _plan_host_projections(env: Mapping[str, str]) -> tuple[list[str], list[int]
     binding_bytes: bytes | None = None
     binding_config_dir: Path | None = None
     binding_state_root: Path | None = None
+    explicit_ctx: Path | None = None
+    resolved_explicit_ctx: Path | None = None
+    explicit_bytes: bytes | None = None
+    explicit_uid: int | None = None
     if host_context.CONTEXT_ENV not in env:
         try:
             binding_bytes = host_context.default_binding_bytes()
@@ -427,11 +499,27 @@ def _plan_host_projections(env: Mapping[str, str]) -> tuple[list[str], list[int]
                         binding_state_root = host_context._path(raw_binding["state_root"], "state_root")
             except host_context.HostContextError as exc:
                 raise Refused(f"host_binding_unprojectable: {exc.code}") from None
+    else:
+        (
+            explicit_ctx,
+            resolved_explicit_ctx,
+            explicit_bytes,
+            binding_config_dir,
+            binding_state_root,
+            explicit_uid,
+        ) = _validated_explicit_binding(env)
 
+    excluded_config_files: list[Path] = []
+    if selector is not None:
+        excluded_config_files.append(selector)
+    if explicit_ctx is not None and resolved_explicit_ctx == explicit_ctx:
+        excluded_config_files.append(explicit_ctx)
+
+    is_explicit_config = bool(env.get(CONFIG_DIR_ENV)) or host_context.CONTEXT_ENV in env
     config_dir: Path | None = None
     config_entries: tuple[tuple[str, bytes], ...] = ()
     try:
-        config_projection = _validated_override_files(env)
+        config_projection = _validated_override_files(env, excluded_files=tuple(excluded_config_files))
     except ConfigLayerError as exc:
         raise Refused(f"config_override_unprojectable: {exc.code}") from None
     except OSError:
@@ -452,11 +540,14 @@ def _plan_host_projections(env: Mapping[str, str]) -> tuple[list[str], list[int]
         if binding_config_dir is not None and config_dir != binding_config_dir:
             raise Refused("config_override_unprojectable: config_dir_conflict")
         if (
-            selector is not None
+            not is_explicit_config
+            and selector is not None
             and selector.parent != config_dir
             and selector.parent.is_relative_to(config_dir)
             and not selector.parent.relative_to(config_dir).parts[0].startswith(".")
         ):
+            # Matches config_layer.default_override_files() (loader.py), which scans all non-hidden entries
+            # in the implicit default override directory and rejects non-regular entries.
             raise Refused("config_override_unprojectable: non_regular_override_file")
 
     # 2. Assemble overlays (directory -> (validated_files, error_code)) and reject unsafe overlaps.
@@ -488,26 +579,44 @@ def _plan_host_projections(env: Mapping[str, str]) -> tuple[list[str], list[int]
         overlays[config_dir] = (merged, "config_override_unprojectable: overlay_conflict")
         env_vars.append((CONFIG_DIR_ENV, str(config_dir)))
 
-    if not overlays:
-        return [], [], ()
-
-    # A caller-supplied LU_HOST_CONTEXT passes unchanged only when no overlay tmpfs would mask it.
-    if host_context.CONTEXT_ENV in env:
-        try:
-            explicit_ctx = host_context._path(env[host_context.CONTEXT_ENV], host_context.CONTEXT_ENV)
-        except host_context.HostContextError as exc:
-            raise Refused(f"host_binding_unprojectable: {exc.code}") from None
+    # A caller-selected LU_HOST_CONTEXT passes through unchanged when separate and owned by the service user.
+    # When an overlay tmpfs would mask it (e.g. sitting beside the selector or under an explicit config dir),
+    # or when it is root-owned (overflow UID inside the user namespace), project its validated bytes into the
+    # private read-only overlay while preserving path-collision and symlink-ancestor refusals.
+    if explicit_ctx is not None and explicit_bytes is not None and resolved_explicit_ctx is not None:
         candidates = [explicit_ctx]
-        with contextlib.suppress(OSError, RuntimeError):
-            resolved_ctx = explicit_ctx.resolve(strict=False)
-            if resolved_ctx != explicit_ctx:
-                candidates.append(resolved_ctx)
-        if any(
+        if resolved_explicit_ctx != explicit_ctx:
+            candidates.append(resolved_explicit_ctx)
+        overlaps_overlay = any(
             candidate == directory or candidate.is_relative_to(directory)
             for candidate in candidates
             for directory in overlays
-        ):
-            raise Refused("host_binding_unprojectable: overlay_overlap")
+        )
+        needs_root_projection = explicit_uid == 0 and os.geteuid() != 0
+        if overlaps_overlay or needs_root_projection:
+            if resolved_explicit_ctx != explicit_ctx:
+                raise Refused("host_binding_unprojectable: overlay_overlap")
+            if (
+                not explicit_ctx.is_absolute()
+                or ".." in explicit_ctx.parts
+                or explicit_ctx.parent in _UNOVERLAYABLE_DIRS
+            ):
+                raise Refused("host_binding_unprojectable: invalid_parent")
+            if selector is not None and explicit_ctx == selector:
+                raise Refused("host_binding_unprojectable: path_collision")
+            if explicit_ctx.parent in overlays:
+                files, _ = overlays[explicit_ctx.parent]
+                if explicit_ctx.name in files:
+                    raise Refused("host_binding_unprojectable: path_collision")
+                files[explicit_ctx.name] = explicit_bytes
+            else:
+                overlays[explicit_ctx.parent] = (
+                    {explicit_ctx.name: explicit_bytes},
+                    "host_binding_unprojectable: overlay_conflict",
+                )
+
+    if not overlays:
+        return [], [], ()
 
     protected_state_paths: list[Path] = []
     if binding_state_root is not None:
