@@ -2929,17 +2929,10 @@ def ruff_quality(batch_state_dir: Path, rows: Sequence[Mapping[str, Any]]) -> di
 
 
 def _scoped_key(ctx: MonitorContext, name: str) -> str:
-    """Resolve and memoize the canonical model-stats cache key on ``ctx.runtime`` without using the default executor."""
-    derived_name = f"model-stats-key:{name}:{SCHEMA_VERSION}:{ctx.roots.project_root}"
-    runtime = getattr(ctx, "runtime", None)
-    if runtime is not None:
-        cached = runtime._derived.get(derived_name)
-        if isinstance(cached, str):
-            return cached
-        return cast(
-            str,
-            runtime.get_or_create_derived(derived_name, lambda: ctx_scoped_ttl_key(ctx, name, SCHEMA_VERSION)),
-        )
+    """Construct canonical model-stats keys from the pre-resolved root without I/O, locks, or executor hops."""
+    resolved = getattr(ctx.roots, "resolved_project_root", "")
+    if isinstance(resolved, str) and resolved:
+        return f"{resolved}:{name}:{SCHEMA_VERSION}"
     return ctx_scoped_ttl_key(ctx, name, SCHEMA_VERSION)
 
 
