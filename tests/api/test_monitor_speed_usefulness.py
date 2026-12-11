@@ -1244,8 +1244,28 @@ def test_slice3_gemini_labels_unknown_vs_zero_disk_collapse_and_pr_priority():
     assert "<title>Releases — Machinery</title>" in releases_html
     assert "initChrome();" in releases_html
 
+    cell_helpers = r"""
+function stripTags(s) { return String(s).replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim(); }
+function labelledCells(fragment, label) {
+  const out = [];
+  for (const m of fragment.matchAll(/<td\b([^>]*)>([\s\S]*?)<\/td>/g)) {
+    const lbl = m[1].match(/\bdata-label="([^"]*)"/);
+    if (lbl && lbl[1] === label) out.push(stripTags(m[2]));
+  }
+  return out;
+}
+function tableRows(fragment) {
+  const rows = [];
+  for (const rm of fragment.matchAll(/<tr\b[^>]*>([\s\S]*?)<\/tr>/g)) {
+    const cells = [...rm[1].matchAll(/<td\b[^>]*>([\s\S]*?)<\/td>/g)].map(cm => stripTags(cm[1]));
+    if (cells.length) rows.push(cells);
+  }
+  return rows;
+}
+"""
+
     # Shared Gemini naming + account a/b mapping + Overview healthy/unhealthy disk disclosure.
-    _node(_DOM + _machinery_js_prelude() + _page_script("index.html", until="\nconst PANELS = [") + r"""
+    _node(_DOM + _machinery_js_prelude() + _page_script("index.html", until="\nconst PANELS = [") + cell_helpers + r"""
 assert.equal(Machinery.displayAgent('agy'), 'Gemini');
 assert.equal(Machinery.displayAgent('codex'), 'codex');
 assert.equal(Machinery.poolDisplayLabel('agy:gemini'), 'Gemini account a (Gemini)');
@@ -1261,8 +1281,9 @@ const healthyDisk = renderDisk({
       complete: true, tolerance: 0.05, categories: [{category: 'logs', bytes: 1e9, share: 0.1, change_7d_bytes: 0, oldest_item_age_s: 3600, retention_days: 7, over_limit_bytes: 0, complete: true}]}],
   }],
 });
-assert.match(healthyDisk, /<details><summary class="muted">Category breakdown \(1 category\)<\/summary>/);
-assert.doesNotMatch(healthyDisk, /<details open>/);
+assert.match(healthyDisk, /<details\b[^>]*>/);
+assert.doesNotMatch(healthyDisk, /<details\b[^>]*\bopen\b/);
+assert.match(stripTags(healthyDisk), /Category breakdown \(1 category\)/);
 
 const problemDisk = renderDisk({
   status: 'ok',
@@ -1272,12 +1293,12 @@ const problemDisk = renderDisk({
       complete: true, tolerance: 0.05, categories: [{category: 'logs', bytes: 50e9, share: 0.55, change_7d_bytes: 10e9, oldest_item_age_s: 3600, retention_days: 7, over_limit_bytes: 5e9, complete: true}]}],
   }],
 });
-assert.match(problemDisk, /<details open><summary class="muted">Category breakdown/);
-assert.match(problemDisk, /1 category over limit/);
+assert.match(problemDisk, /<details\b[^>]*\bopen\b/);
+assert.match(stripTags(problemDisk), /1 category over limit/);
 """)
 
     # Routing: Gemini pool labels + missing counts stay unknown (never 0).
-    _node(_DOM + _machinery_js_prelude() + _page_script("routing.html", until="\nfunction paintAges(") + r"""
+    _node(_DOM + _machinery_js_prelude() + _page_script("routing.html", until="\nfunction paintAges(") + cell_helpers + r"""
 const flowHtml = renderFlow({
   recent: {
     status: 'ok', as_of: '2026-12-11T10:00:00Z', window_s: 86400, total: null,
@@ -1287,16 +1308,17 @@ const flowHtml = renderFlow({
     },
   },
 });
-assert.match(flowHtml, /Gemini account a \(Gemini\) 4/);
-assert.match(flowHtml, /Gemini account b \(Claude\/GPT\) 2/);
-assert.match(flowHtml, /unknown dispatches/);
-assert.match(flowHtml, /unknown deferred/);
-assert.match(flowHtml, /unknown refused/);
-assert.match(flowHtml, /unknown decisions started/);
+const flowText = stripTags(flowHtml);
+assert.match(flowText, /Gemini account a \(Gemini\) 4/);
+assert.match(flowText, /Gemini account b \(Claude\/GPT\) 2/);
+assert.match(flowText, /unknown dispatches/);
+assert.match(flowText, /unknown deferred/);
+assert.match(flowText, /unknown refused/);
+assert.match(flowText, /unknown decisions started/);
 """)
 
     # Fleet: Gemini display in workers + missing comms window renders '?' (never 0).
-    _node(_DOM + _machinery_js_prelude() + _page_script("fleet.html", until="\nconst PANELS = [") + r"""
+    _node(_DOM + _machinery_js_prelude() + _page_script("fleet.html", until="\nconst PANELS = [") + cell_helpers + r"""
 const wHtml = renderWorkers(
   {hosts: [{host_id: 'worker-a', freshness: 'fresh', workers_status: 'reported', workers: [
     {id: 't1', agent: 'agy', kind: 'delegate', source: 'delegate', state: 'live', age_s: 30},
@@ -1305,19 +1327,22 @@ const wHtml = renderWorkers(
   'fresh',
   null,
 );
-assert.match(wHtml, /<td data-label="Agent">Gemini<\/td>/);
-assert.match(wHtml, /<td data-label="Account">Gemini account b \(Claude\/GPT\)<\/td>/);
+assert.deepEqual(labelledCells(wHtml, 'Agent'), ['Gemini']);
+assert.deepEqual(labelledCells(wHtml, 'Account'), ['Gemini account b (Claude/GPT)']);
 
 const commsHtml = renderComms({
   store: {reachable: true}, source: 'authority', deliveries: {queued: 0}, jobs: {queued: 0},
   failure_windows: {'7d': {dead_letters: {total: 2, by_recipient: {cto: 2}}, failed_deliveries: {total: 0, by_recipient: {}}, failed_jobs: {total: 0, by_recipient: {}}}},
   failure_lifetime: {dead_letters: 2, failed_deliveries: 0, failed_jobs: 0},
 });
-assert.match(commsHtml, /<td>  cto<\/td><td>—<\/td><td class="num muted">\?<\/td><td class="num">2<\/td>/);
+const ctoRow = tableRows(commsHtml).find(cells => cells[0] === 'cto');
+assert.ok(ctoRow, 'expected cto recipient row in comms table');
+assert.equal(ctoRow[2], '?');
+assert.equal(ctoRow[3], '2');
 """)
 
     # Pull requests: summary strip + CI red sorted ahead of queued ahead of ready ahead of draft + filter works.
-    _node(_DOM + _machinery_js_prelude() + _page_script("pull-requests.html", until="\nconst PANELS = [") + r"""
+    _node(_DOM + _machinery_js_prelude() + _page_script("pull-requests.html", until="\nconst PANELS = [") + cell_helpers + r"""
 const prsData = {
   status: 'ok',
   repositories: [{
@@ -1331,9 +1356,10 @@ const prsData = {
   }],
 };
 const allHtml = renderPrs(prsData, 'fresh', 'all');
-assert.match(allHtml, /<b>4<\/b> open/);
-assert.match(allHtml, /<b>1<\/b> CI red/);
-assert.match(allHtml, /<b>1<\/b> queued/);
+const allText = stripTags(allHtml);
+assert.match(allText, /\b4 open\b/);
+assert.match(allText, /\b1 CI red\b/);
+assert.match(allText, /\b1 queued\b/);
 assert.ok(allHtml.indexOf('#13') < allHtml.indexOf('#12'));
 assert.ok(allHtml.indexOf('#12') < allHtml.indexOf('#11'));
 assert.ok(allHtml.indexOf('#11') < allHtml.indexOf('#10'));
@@ -1343,11 +1369,13 @@ assert.doesNotMatch(redHtml, /#12|#11|#10/);
 """)
 
     # Retros: missing documents renders unknown (never 0).
-    _node(_DOM + _machinery_js_prelude() + _page_script("retros.html", until="\nconst PANELS = [") + r"""
+    _node(_DOM + _machinery_js_prelude() + _page_script("retros.html", until="\nconst PANELS = [") + cell_helpers + r"""
 const retrosHtml = renderRetros({
   status: 'ok',
   statuses: ['done'],
   retros: [{date: '2026-12-08', documents: null, decisions: {status: 'ok', total: 1, summary: {done: 1}}}],
 });
-assert.match(retrosHtml, /<td class="muted">unknown<\/td>/);
+const retroRows = tableRows(retrosHtml);
+assert.equal(retroRows.length, 1);
+assert.equal(retroRows[0][1], 'unknown');
 """)

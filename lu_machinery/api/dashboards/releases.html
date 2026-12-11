@@ -54,7 +54,7 @@
 <script src="/machinery.js"></script>
 <script>
 "use strict";
-const {escapeHtml, labelled, safeHttpUrl, fetchJson, td, text, clockUtc, displayAgent, initChrome} = Machinery;
+const {escapeHtml, labelled, safeHttpUrl, fetchJson, td, text, clockUtc, plainAge, panelAgeSeconds, displayAgent, initChrome} = Machinery;
 const API = "/api/releases/v1";
 const STAGES = {
   cut: "Release cut",
@@ -119,7 +119,8 @@ async function loadReleases(requestedPage) {
   byId("release-pages").hidden = true;
   status.textContent = "Loading releases…";
   try {
-    const {data} = await fetchJson(`${API}?page=${requestedPage}`);
+    const reading = await fetchJson(`${API}?page=${requestedPage}`);
+    const {data} = reading;
     if (data.availability !== "ok") throw new Error("Releases unavailable");
     page = requestedPage;
     byId("release-pages").hidden = page === 1 && !data.next_page;
@@ -127,10 +128,15 @@ async function loadReleases(requestedPage) {
     older.disabled = !data.next_page;
     status.textContent = data.releases.length ? "" : "No published releases on this page.";
     const nowClock = clockUtc();
+    const ageS = panelAgeSeconds(reading);
     const ageEl = byId("release-age");
-    if (ageEl) ageEl.textContent = `Updated ${nowClock}`;
+    if (ageEl) {
+      ageEl.textContent = ageS !== null
+        ? `Snapshot ${plainAge(ageS)} · checked ${nowClock}`
+        : `Live read · checked ${nowClock}`;
+    }
     const refreshEl = byId("last-refresh");
-    if (refreshEl) refreshEl.textContent = `Updated ${nowClock}`;
+    if (refreshEl) refreshEl.textContent = `Checked ${nowClock}`;
     if (!data.releases.length) return;
     const listBox = byId("release-list");
     listBox.innerHTML = showReleases(data.releases);
@@ -142,23 +148,35 @@ async function loadReleases(requestedPage) {
       byId("pipeline").innerHTML = showPipeline(release);
       if (typeof listBox.querySelectorAll === "function") {
         for (const row of listBox.querySelectorAll("tbody tr")) {
-          const ver = (row.cells?.[0]?.textContent || "").replace(/^v/, "").trim();
-          row.classList.toggle("selected", ver === selected);
+          const ver = row.dataset?.releaseVersion || (row.cells?.[0]?.textContent || "").replace(/^v/, "").trim();
+          const active = ver === selected;
+          row.classList.toggle("selected", active);
+          row.setAttribute?.("aria-selected", active ? "true" : "false");
         }
+      }
+    };
+    const chooseRow = row => {
+      if (!row) return;
+      const ver = row.dataset?.releaseVersion || (row.cells?.[0]?.textContent || "").replace(/^v/, "").trim();
+      const activePicker = byId("release-picker");
+      if (ver && activePicker && activePicker.value !== ver) {
+        activePicker.value = ver;
+        activePicker.dispatchEvent?.(new Event("change"));
       }
     };
     picker.addEventListener("change", selectRelease);
     if (typeof listBox.addEventListener === "function" && !listBox.dataset?.rowClickBound) {
       if (listBox.dataset) listBox.dataset.rowClickBound = "1";
       listBox.addEventListener("click", event => {
+        if (event.target?.closest?.("a")) return;
+        chooseRow(event.target?.closest?.("tbody tr"));
+      });
+      listBox.addEventListener("keydown", event => {
+        if (event.key !== "Enter" && event.key !== " ") return;
         const row = event.target?.closest?.("tbody tr");
         if (!row) return;
-        const ver = (row.cells?.[0]?.textContent || "").replace(/^v/, "").trim();
-        const activePicker = byId("release-picker");
-        if (ver && activePicker && activePicker.value !== ver) {
-          activePicker.value = ver;
-          activePicker.dispatchEvent?.(new Event("change"));
-        }
+        event.preventDefault?.();
+        chooseRow(row);
       });
     }
     selectRelease();
