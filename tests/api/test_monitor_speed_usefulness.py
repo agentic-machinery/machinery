@@ -205,8 +205,8 @@ const loginRows = subscriptionRows({providers: [
   {label: 'AGY', accounts: [{...row, account: 'AGY Gemini'}, {...row, account: 'AGY Claude/GPT'}]},
   {label: 'Grok', accounts: [{...row, account: 'Grok+Cursor'}]},
 ]}, null, {state: 'ok', accounts: [{account: 'AGY', logged_in: true}, {account: 'Grok', logged_in: false}]}).groups;
-assert.match(loginRows, /AGY Gemini(?:(?!<\/tr>).)*signed in/);
-assert.match(loginRows, /AGY Claude\/GPT(?:(?!<\/tr>).)*signed in/);
+assert.match(loginRows, /Gemini account a \(Gemini\)(?:(?!<\/tr>).)*signed in/);
+assert.match(loginRows, /Gemini account a \(Claude\/GPT\)(?:(?!<\/tr>).)*signed in/);
 assert.match(loginRows, /Grok\+Cursor(?:(?!<\/tr>).)*Grok · SIGNED OUT/);
 const configured = {...row, reading: {...row.reading, status: 'stale'},
   banked_resets: {...row.banked_resets, source: 'plan_facts'}};
@@ -1554,3 +1554,153 @@ assert.equal(retroRows.length, 1);
 assert.equal(retroRows[0][1], 'unknown');
 assert.match(stripTags(renderDocuments({date: '2026-12-08', documents: null})), /Documents list is unknown/);
 """)
+
+
+def test_subscriptions_page_consolidates_tables_drops_clutter_and_uses_gemini_labels():
+    """Defect class: subscriptions.html duplicates Burn Plan + Subscriptions in two tables, prints raw AGY
+    labels or paused-SubQ/catalog clutter, or leaks stale pool targets/verdicts into the unified rows."""
+    dashboards = machinery_path("api/dashboards")
+    subs_html = (dashboards / "subscriptions.html").read_text(encoding="utf-8")
+    assert "SubQ credit balance" not in subs_html
+    assert "Current catalog models" not in subs_html
+    assert 'href="/ai-accounts"' in subs_html
+
+    _node(
+        _DOM
+        + _machinery_js_prelude()
+        + _page_script("subscriptions.html", until="\nconst PANELS = [")
+        + r"""
+Date.now = () => Date.parse('2030-01-01T12:00:00Z');
+function stripTags(s) { return String(s).replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim(); }
+const freshRow = (account, extra = {}) => ({
+  account,
+  reading: {status: 'fresh', age_s: 45, read_at: '2030-01-01T11:59:15Z'},
+  weekly: {status: 'ok', left_pct: 64, used_pct: 36, resets_at: '2030-01-05T00:00:00Z', reset_passed: false},
+  pace: {status: 'ok', state: 'on_pace', headroom_pct: 8, lasts_to_reset: true},
+  session: {status: 'ok', left_pct: 90, resets_at: '2030-01-01T16:00:00Z', reset_passed: false},
+  extra_windows: [], breakdown: [], credits: {status: 'none'},
+  plan: {status: 'ok', next_renewal_on: '2030-02-01', days_to_renewal: 31},
+  ...extra,
+});
+const subs = {
+  stale_after_s: 900,
+  catalog_models: ['gemini-4-neon', 'gpt-6.2-sol'],
+  sources: {usage_cache: {status: 'ok'}, plan_facts: {status: 'ok'}},
+  providers: [
+    {provider: 'codex', label: 'Codex', accounts: [freshRow('Codex a')]},
+    {provider: 'agy', label: 'AGY', accounts: [
+      freshRow('AGY Gemini'),
+      freshRow('AGY b Gemini'),
+      freshRow('AGY Claude/GPT'),
+      freshRow('AGY b Claude/GPT'),
+    ]},
+  ],
+};
+const budget = {
+  diagnostics: {stale: false, stale_threshold_s: 900},
+  unattributed_in_flight: 1,
+  pools: {
+    'codex:a': {status: 'cool', pace_reason: 'on_pace', used_pct: 36, target_used_pct: 40, in_flight: 2,
+      reset_credits: {status: 'ok', available_count: 1, expires_at: ['2030-01-06T00:00:00Z']}},
+    'agy:gemini': {status: 'cool', pace_reason: 'on_pace', used_pct: 36, target_used_pct: 50, in_flight: 3,
+      reset_credits: {status: 'unavailable', reason_code: 'inventory_not_reported', source: 'agy_cli_usage'}},
+    'agy:gemini:b': {status: 'cool', pace_reason: 'on_pace', used_pct: 20, target_used_pct: 50, in_flight: 0,
+      reset_credits: {status: 'unavailable', reason_code: 'inventory_not_reported', source: 'agy_cli_usage'}},
+    'agy:claude_gpt': {status: 'hot', pace_reason: 'runs_out_before_reset', used_pct: 80, target_used_pct: 50, in_flight: 1,
+      target_reason: 'plan_stale', plan_window_resets_at: '2030-01-04T00:00:00Z', weekly_resets_at: '2030-01-05T00:00:00Z',
+      reset_credits: {status: 'unavailable', reason_code: 'inventory_not_reported', source: 'agy_cli_usage'}},
+    'agy:claude_gpt:b': {status: 'cool', pace_reason: 'on_pace', used_pct: 10, target_used_pct: 50, in_flight: 0,
+      reset_credits: {status: 'unavailable', reason_code: 'inventory_not_reported', source: 'agy_cli_usage'}},
+  },
+  api_accounts: {},
+};
+const logins = {state: 'ok', accounts: [{account: 'Codex a', logged_in: true}, {account: 'AGY', logged_in: true}]};
+const html = renderUsage(subs, budget, logins);
+const plain = stripTags(html);
+
+// Only one subscription table (counted by header text, never CSS class), no duplicate Burn Plan table.
+const tables = [...html.matchAll(/<table\b[^>]*>([\s\S]*?)<\/table>/g)].map(m => stripTags(m[1]));
+assert.equal(tables.filter(t => t.includes('Weekly left')).length, 1);
+assert.equal(tables.filter(t => t.includes('Weekly: actual vs target')).length, 0);
+assert.doesNotMatch(plain, /Burn plan: each pool/);
+assert.doesNotMatch(plain, /Current catalog models/);
+assert.doesNotMatch(plain, /\bAGY\b/);
+
+// Plain Gemini account a/b labels + source label + merged target, in-flight, and drain-plan note.
+assert.match(plain, /Gemini account a \(Gemini\)/);
+assert.match(plain, /Gemini account b \(Gemini\)/);
+assert.match(plain, /Gemini account a \(Claude\/GPT\)/);
+assert.match(plain, /Gemini account b \(Claude\/GPT\)/);
+assert.match(plain, /Gemini \/usage/);
+assert.match(plain, /target 40% used/);
+assert.match(plain, /drain plan stale: bound to 2030-01-04T00:00:00Z, meter resets 2030-01-05T00:00:00Z/);
+assert.match(plain, /1 running task\(s\) recorded no subscription account/);
+
+// Stale routing-budget snapshot withholds target, in-flight, and reset inventory expiry.
+const staleBudgetHtml = renderUsage(subs, {...budget, diagnostics: {stale: true, stale_threshold_s: 900}}, logins);
+const stalePlain = stripTags(staleBudgetHtml);
+assert.match(stalePlain, /routing verdict withheld \(stale\)/);
+assert.match(stalePlain, /hidden \(stale reading\)/);
+assert.match(stalePlain, /stale inventory/);
+assert.doesNotMatch(stalePlain, /target 40% used/);
+assert.doesNotMatch(stalePlain, /2030-01-06T00:00:00Z/);
+
+// F1: an individually stale pool in a fresh budget withholds its own in-flight count and reset expiry
+// while leaving a fresh peer row intact (both in consolidated rows and Burn Plan fallback).
+const mixedSubs = {
+  ...subs,
+  providers: [{
+    provider: 'codex', label: 'Codex', accounts: [
+      freshRow('Codex a'),
+      freshRow('Codex b', {
+        pace: {status: 'ok', state: 'deficit', headroom_pct: 0, lasts_to_reset: false, runs_out_at: '2030-01-03T12:00:00Z'},
+      }),
+    ],
+  }],
+};
+const mixedBudget = {
+  diagnostics: {stale: false, stale_threshold_s: 900},
+  unattributed_in_flight: 0,
+  pools: {
+    'codex:a': {
+      status: 'unknown', stale: true, pace_reason: 'reading_stale', used_pct: 36, target_used_pct: 40, in_flight: 3,
+      reset_credits: {status: 'ok', available_count: 1, expires_at: ['2030-01-02T12:00:00Z']},
+    },
+    // F2: fresh Codex b with active bound drain plan yielding behind_target despite weekly run-out projection.
+    'codex:b': {
+      status: 'cool', stale: false, pace_reason: 'behind_target', used_pct: 36, target_used_pct: 31.4, in_flight: 2,
+      target_reason: 'plan',
+      reset_credits: {status: 'ok', available_count: 1, expires_at: ['2030-01-09T00:00:00Z']},
+    },
+  },
+  api_accounts: {},
+};
+const mixedHtml = renderUsage(mixedSubs, mixedBudget, logins);
+const rowByAccount = (fragment, acct) => {
+  const rows = [...fragment.matchAll(/<tr\b[^>]*>([\s\S]*?)<\/tr>/g)].map(m => stripTags(m[1]));
+  return rows.find(r => r.startsWith(acct));
+};
+const staleCodexA = rowByAccount(mixedHtml, 'Codex a');
+assert.ok(staleCodexA, 'expected Codex a row');
+assert.match(staleCodexA, /routing verdict withheld \(stale\)/);
+assert.match(staleCodexA, /hidden \(stale reading\)/);
+assert.match(staleCodexA, /stale inventory/);
+assert.doesNotMatch(staleCodexA, /2030-01-02T12:00:00Z/);
+assert.doesNotMatch(staleCodexA, /target 40% used/);
+
+const freshCodexB = rowByAccount(mixedHtml, 'Codex b');
+assert.ok(freshCodexB, 'expected Codex b row');
+assert.match(freshCodexB, /target 31% used/);
+assert.match(freshCodexB, /runs out 2030-01-03 12:00Z/);
+assert.match(freshCodexB, /behind target/);
+assert.match(freshCodexB, /2030-01-09T00:00:00Z/);
+
+// Burn Plan fallback (when subscriptions snapshot is unavailable) also withholds individually stale pool's in-flight and expiry.
+const fallbackHtml = renderUsage(null, mixedBudget, logins);
+const fallbackCodexA = rowByAccount(fallbackHtml, 'Codex a');
+assert.ok(fallbackCodexA, 'expected Codex a fallback row');
+assert.match(fallbackCodexA, /stale inventory/);
+assert.match(fallbackCodexA, /hidden \(stale reading\)/);
+assert.doesNotMatch(fallbackCodexA, /2030-01-02T12:00:00Z/);
+"""
+    )
