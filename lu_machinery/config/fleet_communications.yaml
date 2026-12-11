@@ -29,9 +29,9 @@ formal_review_eligibility_source: scripts/config/model_catalog.yaml#review_sched
 #   grok → daily driver and regular code/infra reviewer at every risk with runtime
 #     attestation, native CLI or Cursor (operator decision 2026-10-05, #9769)
 #   agy uses Hydrogen Medium for work and Neon High for native review and ACP consultation.
-# Codex advisory escalation: gpt-6.2-sol @ high; routine reviewer stays high.
+# Codex advisory escalation: gpt-6.3-astra @ high (#2542); routine reviewer stays gpt-6.2-sol @ high.
 # Automatic authority Opus 5.5/Sol 6.2 selection stays on the critical ladder;
-# Fable and Astra hold no review role (#9583). An explicit operator pin at another risk keeps every
+# Fable and Astra hold no formal review role (#9583, #2542). An explicit operator pin at another risk keeps every
 # formal eligibility, isolation, family, capability, health, and circuit gate
 # enforced.
 #

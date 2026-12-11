@@ -1222,20 +1222,26 @@ def assert_frozen_surfaces(actual, *, surfaces):
                     "f0ef4a616696eac8a4be3bee933d274a451495be8c0a22cb7a11f466ed87dacb",
                 ("models", "grok-4.7", "notes"):
                     "bd89a7f70ba508dda3f8be852b0f59da0b3ec301ebfacb4fb64dd52f8eaadbf3",
+                ("models", "gpt-6.2-sol", "notes"):
+                    "8de788b1f82e83f312b0f26e13b1f5a0e2eefae972dfe0ad5465f56469830b25",
+                ("models", "gpt-6.2-astra", "notes"):
+                    "c8e51161cebd3e69a431a11042a4c643472258c917106b80cde32ffaa6e73c8a",
                 ("models", "muse-wonder-full-1.0", "notes"):
                     "3304e52346e8fcc32a733bb072ead7e4e2a82a8ffbba58465dd01617e632b4c0",
                 ("models", "claude-fable-5-1", "notes"):
-                    "afae68b099de300603458b5b8839660f70ee0351aff45c8c7628320ddc80eac9",
+                    "1ed7ce39a2f5805e69f78a9e1c5af386e2e8ae97ba89e05ffd043860510a8147",
                 ("models", "claude-opus-5-5", "notes"):
-                    "1990f56acf404aeef4bd1de031d3cc81fb2c285a202e0480e793aaf03d851844",
+                    "3dbf3c0e463f46c35ffbb55e4bb0da94dd8ffaeaf8f2cdd673598823286b9c23",
                 ("models", "gemini-4-neon", "notes"):
-                    "c4f4ea30a6bd729b7a6004256c4231f0d55502d1ff6482990ac774553a3870ab",
+                    "9a48b5a32de311715383d4b93860a16aa860db10ad19183cecd62cd31add6001",
                 ("models", "gemini-4-argon", "notes"):
                     "2660fee9b21105e8171f20addcf97a9fb558775e50cbd95565901405df99a8f6",
                 ("models", "gemini-3.7-flash-high", "notes"):
                     "8932dc718d4178042a425266545359a6db462a425573f27e4dc29f384ded2a2f",
                 ("orchestrator_seats", "claude", "note"):
-                    "50cf41b49baba7c937546f3956d5e481d77f98bd1154516e8abb1de27b86a4ba",
+                    "99a3991ce3fdbbfaf3128fddc7b2cb9c38be42f5696992bc47fe7ee599f7257b",
+                ("orchestrator_seats", "codex", "note"):
+                    "b5bd0a5715689d38d686b8854b3bdaa468177bbb0499de04d26719a88c62ae57",
             }
             for path, digest in reviewed_prose.items():
                 actual_row, expected_row = value, expected
@@ -1290,6 +1296,9 @@ def assert_frozen_surfaces(actual, *, surfaces):
             # Savant's routes (read-only trials, public write drafts #898) leave the formal reviewer receipts intact.
             savant = value["models"].pop("subq-savant-1.4")
             assert hashlib.sha256(encode(savant)).hexdigest() == "0c013acfe25090931cd2207a48c531e8e82da1c9fde0d731a51d23101c939679"
+            # #2542 (ASTRA63-COUNCIL-1211): GPT-6.3 Astra is the read-only OpenAI advisor/council model; formal reviewer receipts stay intact.
+            astra63 = value["models"].pop("gpt-6.3-astra")
+            assert hashlib.sha256(encode(astra63)).hexdigest() == "6c008fc84ca0f4337239fd341ea3b48857e6e4b4c395b407ea0409acd98dfeee"
         assert value == expected, f"current surface differs: {surface}"
 
 
@@ -1307,6 +1316,7 @@ def refresh_current_baseline():
     catalog = approved_dispatcher_spelling(without_advisory_roles(plain(expanded_legacy_view())))
     # Keep the frozen rows and roles that assert_frozen_surfaces checks independently.
     catalog["models"].pop("subq-savant-1.4")
+    catalog["models"].pop("gpt-6.3-astra")
     gemma = "google-ais/gemma-4-31b-it"
     catalog["models"][gemma] = previous["models"][gemma]
     catalog["review_scheduler"]["activity_roles"]["review"] = previous["review_scheduler"]["activity_roles"]["review"]

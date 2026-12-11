@@ -84,10 +84,11 @@ def test_roles_and_identity_aliases_remain_distinct():
 
 def test_authorities_have_one_native_holder_per_family():
     # D-129 (#10464): no Claude model reviews or holds authority through Cursor.
+    # #2542 (ASTRA63-COUNCIL-1211): GPT-6.3 Astra holds the OpenAI design_approval seat.
     result = resolve_role("designated_authorities", purpose="inspect")
     assert [(row.model_id, row.family, row.transport) for row in result.candidates] == [
-        (CURRENT_SOL, "openai", "native_codex"),
-        (CURRENT_SOL, "openai", "native_codex"),
+        ("gpt-6.3-astra", "openai", "native_codex"),
+        ("gpt-6.3-astra", "openai", "native_codex"),
         ("claude-opus-5-5", "anthropic", "native_claude"),
         ("claude-opus-5-5", "anthropic", "agy"),
     ]

@@ -55,7 +55,7 @@ in every model call, plus instructions to run `lu-driver-state render --lane cto
   labelled NOT CHECKED with the command that would settle it. A documented limitation is a
   claim to probe. One observation is not a finding.
 - The operator is never a blocker for approved work (C-2836). New decisions need designated
-  approval (operator-expectations.md item 12) from the council of Opus 5.5, Sol 6.2 and Neon
+  approval (operator-expectations.md item 12) from the council of Opus 5.5, GPT-6.3 Astra and Neon
   High: the member from the author's family is excluded and both remaining members approve;
   an author from no member's family needs two members; a split goes to the operator. The
   panel never lets the author's family approve its own proposal; other voices advise, never

@@ -35,7 +35,7 @@ If a scorecard row conflicts with LANGUAGE-LANES, egress, or review-gate rules �
 | **Egress** | Where prompt/code data may leave (Western lab, China-route, local-only). |
 | **CF review** | Cross-**family** formal review of a change; discussion/panel alone does **not** satisfy the gate. |
 | **Consequential** | Work that can merge to `main`, change learner-facing Atlas/curriculum, alter security/CI gates, or spend non-trivial quota on multi-agent implementation. |
-| **Ceiling model** | Opus 5.5 (`claude-opus-5-5`) / Sol 6.2 (`gpt-6.2-sol`) for hard design/diagnostic/architecture. Future peers require qualification. Historical “Sol” references in older evidence remain historical. Designated approval is given by the operator, or by the council of `claude-opus-5-5`, `gpt-6.2-sol` and `gemini-4-neon-high` (`operator-expectations.md` item 12; #9583, #9616, #2391). The former Astra seat holds no advisory, approval or review role; `gpt-6-astra` is not routable. |
+| **Ceiling model** | Opus 5.5 (`claude-opus-5-5`) / GPT-6.3 Astra (`gpt-6.3-astra`) for hard design/diagnostic/architecture (#2542). Future peers require qualification. Historical “Sol” references in older evidence remain historical. Designated approval is given by the operator, or by the council of `claude-opus-5-5`, `gpt-6.3-astra` and `gemini-4-neon-high` (`operator-expectations.md` item 12; #9583, #9616, #2391, #2542). Retired `gpt-6-astra` is not routable; pin-only `gpt-6.2-astra` holds no advisory, approval or review-of-record role. |
 | **Provisional / validated / deprecated** | Scorecard assignment confidence (see scorecard § evidence). |
 
 ---
@@ -68,7 +68,7 @@ Assign by **role × task family × harness × route/egress**, not marketing rank
 
 ---
 
-## 4. Cost discipline (Opus / Sol advisors; future xAI ceiling)
+## 4. Cost discipline (Opus / Astra 6.3 advisors; future xAI ceiling)
 
 - **Cursor Auto.** Run it only for a well-defined coding task with `--research-role implementation`, write access, owned paths and a PASS DoR card (operator decision 2026-09-30). Use `cursor-agent` only on the designated primary host.
 - **Grok 4.7.** Use xAI's Grok CLI for coding. Run `dispatch --agent grok --model grok-4.7 --effort high`. See [model assignment](model-assignment.md) for the formal-review gate.
@@ -89,7 +89,8 @@ Assign by **role × task family × harness × route/egress**, not marketing rank
 
 | Model | Effort |
 |---|---|
-| GPT-6.2 Sol (coding, review and advice; designated-approval council member with Opus 5.5 and Neon High) | **`high`** for accountable driving, coding, adversarial review and consequential advisory judgment |
+| GPT-6.3 Astra (OpenAI advisor and designated-approval council member with Opus 5.5 and Neon High, #2542) | **`high`** default for advisory and council judgment (read-only only; supports `low`–`max`) |
+| GPT-6.2 Sol (coding, review, Ukrainian work and Luna bounded-execution envelopes) | **`high`** for accountable driving, coding, adversarial review and Luna bounded envelopes |
 | GPT-6 Luna (bounded work and scouting) | **`high`** with exact owned paths and an objective scope ceiling from a complete Sol advisory envelope (always required, #9275); never sole authority |
 | **Opus 5.5** (default Claude model + driver seat, operator 2026-09-22) | Orchestrating / epic driving **`high`** (the launcher default). Routine turns **`medium`** (the API default — and Opus 5.5 at `medium` beats Opus 5 at `high` on coding and knowledge work). See subsection below. |
 | **Sonnet 5.5** (provisional Claude practical seat) | Fleet dispatches **`high`** by default. Well-specified agentic coding may use `medium`; harder or longer coding and reviews use `high`. See subsection below. |
@@ -130,7 +131,7 @@ Sonnet 5.5 effort levels are recalibrated versus Sonnet 5; do not carry settings
 | **`low`** | Avoid for dispatched work: it can skip verification. |
 | **`xhigh` / `max`** | Only after a measured quality gain on the task family. |
 
-At `low` or `medium`, Sonnet 5.5 can check in before finishing. Make completion criteria and verification explicit even when choosing `medium`. Escalate complex, open-ended judgment to Opus 5.5 / Sol 6.2; designated authority decisions still require operator approval or approval by the Opus 5.5, Sol 6.2 and Neon High council (`operator-expectations.md` item 12).
+At `low` or `medium`, Sonnet 5.5 can check in before finishing. Make completion criteria and verification explicit even when choosing `medium`. Escalate complex, open-ended judgment to Opus 5.5 / GPT-6.3 Astra; designated authority decisions still require operator approval or approval by the Opus 5.5, GPT-6.3 Astra and Neon High council (`operator-expectations.md` item 12).
 
 ---
 

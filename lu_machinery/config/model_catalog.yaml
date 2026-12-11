@@ -388,9 +388,10 @@ models:
     weaknesses: [not_independent_from_openai_authors]
     notes: >-
       Operator 2026-11-17: Sol 6.2 replaces Sol 6.1 in every live role. It is the
-      only Sol and the only GPT-6 frontier seat: Codex orchestrator, coder,
-      reviewer and the hard advisory seat. GPT-6 Luna stays the scouting and
-      bounded-work seat. API id gpt-6.2-sol (official model page): "our go-to
+      only Sol and the Codex orchestrator, coder, reviewer, Ukrainian seat and
+      Luna bounded-envelope advisor (ASTRA63-COUNCIL-1211, #2542 moves general
+      advisory and council duties to gpt-6.3-astra). GPT-6 Luna stays the
+      scouting and bounded-work seat. API id gpt-6.2-sol (official model page): "our go-to
       model for everyday work, from coding to powering agents at scale". Context
       window 1,050,000 tokens, max input 922,000, max output 128,000; knowledge
       cutoff 2026-06-01; reasoning effort none is rejected. Standard price $2
@@ -398,6 +399,44 @@ models:
       272K input tokens bill 2x input and 1.5x output.
     sources:
       - https://developers.openai.com/api/docs/models/gpt-6.2-sol
+      - https://developers.openai.com/api/docs/pricing
+  gpt-6.3-astra:
+    routing_wire_ids:
+      native_codex: gpt-6.3-astra
+    family: openai
+    tier: frontier_authority
+    lifecycle: active
+    # ASTRA63-COUNCIL-1211 (2026-12-11, #2542): OpenAI advisor, approval-council
+    # member, and model for tough problems and design work in place of gpt-6.2-sol.
+    # Read-only only (coding, orchestration, reviews of record, Ukrainian work, and
+    # Luna bounded-execution envelopes stay on Sol 6.2).
+    # Official model docs: fixed reasoning efforts low, medium, high, xhigh, max (none rejected).
+    efforts: [low, medium, high, xhigh, max]
+    modes: [read-only]
+    roles:
+      - architecture
+      - consequential_advisory
+      - advisory
+    transports: [native_codex]
+    strengths: [frontier_technical_judgment, demanding_reasoning, architectural_design, tough_problem_solving]
+    weaknesses: [not_independent_from_openai_authors, four_times_sol_price, review_qualification_pending]
+    notes: >-
+      Project decision ASTRA63-COUNCIL-1211 (2026-12-11, #2542): GPT-6.3 Astra is the
+      OpenAI advisor, approval-council member (with claude-opus-5-5 and
+      gemini-4-neon-high), and model for tough problems and design work (architecture,
+      advisory, council) in place of gpt-6.2-sol. Because it is 4x Sol's price, only
+      advisory, design, tough-problem and council work moves here; gpt-6.2-sol keeps
+      reviews of record, coding, orchestration, Ukrainian work, and the Luna
+      bounded-execution envelope (execution_routing.sol_advised_bounded). Read-only
+      only: dispatch refuses workspace-write and danger, and it holds no formal review
+      role. API id gpt-6.3-astra (official model page and announcement, 2026-12-11):
+      context window 1,050,000 tokens, max input 922,000, max output 128,000; knowledge
+      cutoff 2026-05-18; fixed reasoning efforts low, medium, high, xhigh, max (none
+      rejected). Standard price $8 input / $0.40 cached input / $40 output per million
+      tokens.
+    sources:
+      - https://developers.openai.com/api/docs/models/gpt-6.3-astra
+      - https://openai.com/index/introducing-gpt-6-3-astra
       - https://developers.openai.com/api/docs/pricing
   gpt-6.2-astra:
     routing_wire_ids:
@@ -422,7 +461,8 @@ models:
       reviewer on a security-sensitive PR: dispatch --agent codex --model
       gpt-6.2-astra --effort high --mode read-only --base <head sha>. Its findings
       are real review input but it is not the review of record (it is OpenAI-family
-      and unqualified). Councils and discussions use gpt-6.2-sol, never Astra.
+      and unqualified). Councils and advisory discussions use gpt-6.3-astra
+      (ASTRA63-COUNCIL-1211, #2542), never gpt-6.2-astra.
       Promotion to a review seat goes through a review-eval protocol seat and its
       measured results. API id gpt-6.2-astra
       (official model page): "our most capable model for your hardest projects".
@@ -608,7 +648,8 @@ models:
       Fable 5.1 is parked for explicit pins only. No resolver, substitution or
       ladder selects it (operator decision 2026-10-21). Fable 5.1 holds no
       advisory, approval, review or critique role (#9583). Opus 5.5 /
-      Sol 6.2 hold those roles. It succeeds claude-fable-5 as a launchable Claude
+      GPT-6.3 Astra advise (council with Neon High, #2391, #2542); Opus 5.5 /
+      Sol 6.2 / Neon High review. It succeeds claude-fable-5 as a launchable Claude
       model only. Thinking is always on (never send
       thinking: disabled). Effort decision topology (operator 2026-09-09): default
       high (API default; start here — do not port Opus/xhigh habits); medium/low
@@ -670,9 +711,10 @@ models:
       code review and Ukrainian authoring. The Claude CTO launcher accepts
       Opus 5.5 on the epics lane. The Claude stream-driver launcher defaults
       to Sonnet 5.5 at high effort.
-      Opus 5.5 / Sol 6.2 take review, critique and design input and hold
-      designated approval: the non-author's approval when one of them authored the
-      proposal, both for any other author (#9583, #9616). Effort: API default is medium (not high); medium on
+      Opus 5.5 / Sol 6.2 / Neon High review; Opus 5.5 / GPT-6.3 Astra take
+      advice and design input; designated approval is the council of Opus 5.5,
+      GPT-6.3 Astra and Neon High (operator-expectations.md item 12; #9583, #9616,
+      #2391, #2542). Effort: API default is medium (not high); medium on
       Opus 5.5 beats Opus 5 @ high on coding and knowledge work. Orchestrating runs
       at high; medium/low for routine turns; xhigh for hard debugging and the
       curriculum/linguistic review skills that pin effort: xhigh; max almost never.
@@ -854,7 +896,8 @@ models:
       Sol 6.2, in the least-used review rotation at every risk tier
       (REVIEW-ROTATION-GROK-1127). Neon is also a peer of Opus 5.5 and Sol 6.2
       for hard coding, security-sensitive code authoring and stream driving;
-      designated approval stays Opus 5.5 and Sol 6.2. Neon High writes fresh-build
+      designated approval is the Opus 5.5, GPT-6.3 Astra and Neon High council
+      (#2391, #2542). Neon High writes fresh-build
       lessons (UK-WRITER-NEON-1121) and reviews Ukrainian with the Sources MCP
       and VESUM. ACP consultation pins Neon High.
       Google's
@@ -1410,9 +1453,9 @@ orchestrator_seats:
       work in architecture, hard coding and deep code review. The Claude CTO
       launcher accepts Opus 5.5 on the epics lane. The Claude stream-driver
       launcher defaults to Sonnet 5.5 at high effort. Opus 5.5 /
-      Sol 6.2 take review, critique, design input and Ukrainian work and hold
-      designated approval: the non-author's approval when one of them authored the
-      proposal, both for any other author (#9583, #9616). Orchestration alone does not
+      Sol 6.2 / Neon High review and handle Ukrainian work; Opus 5.5 / GPT-6.3 Astra
+      take advice and design input; designated approval is the council of Opus 5.5,
+      GPT-6.3 Astra and Neon High (#9583, #9616, #2391, #2542). Orchestration alone does not
       confer approval authority. Claude driver sessions stay dispatch-heavy,
       never inline-heavy.
       Escalation stays CROSS-FAMILY to GPT-6.2 Sol @ high; Claude is an escalation TARGET,
@@ -1428,8 +1471,8 @@ orchestrator_seats:
     escalate_when: consequential_advisory
     note: >
       Operator 2026-11-17: GPT-6.2 Sol @ high (replacing 6.1, #9230) is the Codex orchestrator,
-      advanced seat; ordinary advice uses Sol high.
-      The #9275 bounded-envelope route is unchanged. GPT-6
+      coder and reviewer; general advice and council duties use gpt-6.3-astra @ high (#2542).
+      The #9275 bounded-envelope route stays on Sol. GPT-6
       Luna @ high does scouting and bounded work and is not this seat. Named alternate on
       harness/infra and DevOps — never a concurrent same-stream co-owner.
   # 2026-07-22 removal note retained for history: "the 272K window is not worth the session-
@@ -1544,11 +1587,27 @@ seats:
         invocation: .venv/bin/python -m lu_machinery.dispatch dispatch --agent grok --model {wire_id} --effort high
         review_profiles: [code, infra]
         capabilities: [code_review]
+  openai_advisor:
+    model_id: gpt-6.3-astra
+    bindings:
+    - design_approval
+    priority: 10
+    decision_reference: agents_extensions/shared/rules/operator-expectations.md#12
+    routes:
+      native_b:
+        effort: high
+        route: codex
+        transport: native_codex
+        invocation: .venv/bin/python -m lu_machinery.dispatch dispatch --agent codex --codex-account b-sub --model {wire_id} --effort high
+      native:
+        effort: high
+        route: codex
+        transport: native_codex
+        invocation: .venv/bin/python -m lu_machinery.dispatch dispatch --agent codex --model {wire_id} --effort high
   openai_frontier:
     model_id: gpt-6.2-sol
     bindings:
     - legacy_review_candidate
-    - design_approval
     priority: 10
     decision_reference: agents_extensions/shared/rules/operator-expectations.md#12
     routes:
