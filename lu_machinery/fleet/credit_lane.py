@@ -1689,6 +1689,35 @@ def published_credit_relief(
     return receipt
 
 
+def codex_credit_relief(
+    meter: str,
+    record: Mapping[str, Any],
+    diagnostics: Mapping[str, Any] | None,
+    *,
+    model: str | None,
+    now: datetime | None = None,
+) -> dict[str, Any] | None:
+    """Verify a Codex subscription's published credit exception for the requested model."""
+    lane = {"codex:a": "codex", "codex:b": "codex:b"}.get(meter)
+    published = record.get("credit")
+    if lane is None or not isinstance(published, Mapping):
+        return None
+    published_dict = dict(published)
+    if not allowlist_applies(published_dict):
+        return None
+    relief = published_credit_relief(
+        lane,
+        published_dict,
+        model,
+        record=record,
+        snapshot_stale=snapshot_freshness(diagnostics)[0] == STALE,
+        now=now,
+    )
+    if relief is not None and relief["state"] == CREDIT_BALANCE_PRESENT and relief["model_allowed"]:
+        return relief
+    return None
+
+
 def _allowed(allowed: tuple[str, ...], model: str | None) -> bool:
     if not model:
         return False

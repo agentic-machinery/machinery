@@ -9,6 +9,11 @@ from math import isfinite
 from lu_machinery.fleet import credit_lane
 
 ALLOWANCE_EXHAUSTED = "Review allowance exhausted (0% remaining)"
+CODEX_ALLOWANCE_EXHAUSTED = "Codex subscription allowance exhausted (0% remaining)"
+CODEX_SCHEDULER_EXHAUSTED = "Codex subscription allowance exhausted (0% scheduler quota remaining)"
+ALLOWANCE_EXHAUSTION_REASONS = frozenset({
+    ALLOWANCE_EXHAUSTED, CODEX_ALLOWANCE_EXHAUSTED, CODEX_SCHEDULER_EXHAUSTED,
+})
 
 
 @dataclass(frozen=True)
@@ -20,6 +25,10 @@ class ReviewCapacity:
     pressure: float
     hard_reason: str | None
 
+    @property
+    def allowance_exhausted(self) -> bool:
+        return self.hard_reason in ALLOWANCE_EXHAUSTION_REASONS
+
 
 def _allowance_exhaustion_reason(
     record: Mapping[str, object], remaining: float | None, max_age_s: float, *,
@@ -30,7 +39,7 @@ def _allowance_exhaustion_reason(
     if codex_subscription and isinstance(scheduler, Mapping) and scheduler.get("quota_stale", False) is False:
         quota = scheduler.get("quota_remaining_pct")
         if type(quota) in (int, float) and quota == 0:
-            return "Codex subscription allowance exhausted (0% scheduler quota remaining)"
+            return CODEX_SCHEDULER_EXHAUSTED
 
     native = record.get("codexbar")
     has_probe = "freshness" in record or (isinstance(native, Mapping) and "freshness" in native)
@@ -40,7 +49,7 @@ def _allowance_exhaustion_reason(
         # The ledger's dollar cap is a different meter from plan allowance.
         remaining = credit_lane.plan_remaining_pct({**record, "remaining_pct": None})
     if remaining is not None and remaining <= 0:
-        return "Codex subscription allowance exhausted (0% remaining)" if codex_subscription else ALLOWANCE_EXHAUSTED
+        return CODEX_ALLOWANCE_EXHAUSTED if codex_subscription else ALLOWANCE_EXHAUSTED
     return None
 
 
@@ -113,10 +122,11 @@ def review_capacity(
 
 
 def review_capacity_action(
-    lane: str, record: Mapping[str, object], diagnostics: Mapping[str, object] | None, model: str | None
+    lane: str, record: Mapping[str, object], diagnostics: Mapping[str, object] | None, model: str | None,
+    *, codex_meter: str | None = None,
 ) -> tuple[bool, str]:
-    """Apply review capacity gates and the Claude credit exception."""
-    capacity = review_capacity(record, diagnostics, lane=lane)
+    """Apply review capacity gates, including the verified credit exceptions."""
+    capacity = review_capacity(record, diagnostics, codex_subscription=lane == "codex", lane=lane)
     health, _ = credit_lane.health_fact(record)
     if health == credit_lane.UNHEALTHY or str(record.get("status") or "").strip().lower() == "unhealthy":
         return True, "unhealthy lane"
@@ -136,5 +146,9 @@ def review_capacity_action(
             return False, ""
         return True, capacity.hard_reason or f"near_cap ({capacity.remaining_pct:g}% remaining)"
     if capacity.hard_reason:
+        if lane == "codex" and capacity.allowance_exhausted and credit_lane.codex_credit_relief(
+            codex_meter or "codex:a", record, diagnostics, model=model,
+        ) is not None:
+            return False, ""
         return True, capacity.hard_reason
     return False, ""

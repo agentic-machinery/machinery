@@ -52,7 +52,13 @@ from lu_machinery.common import json_depth
 from lu_machinery.fleet import credit_lane
 from lu_machinery.fleet.claude_account_lane import ClaudeAccount, bind_snapshot, require_account
 from lu_machinery.review.app_bot_authorship import VERIFIED_APP_BOT
-from lu_machinery.review.capacity import ALLOWANCE_EXHAUSTED, ReviewCapacity, review_capacity, review_capacity_action
+from lu_machinery.review.capacity import (
+    ALLOWANCE_EXHAUSTED,
+    ALLOWANCE_EXHAUSTION_REASONS,
+    ReviewCapacity,
+    review_capacity,
+    review_capacity_action,
+)
 from lu_machinery.review.mixed_review_sets import MIXED_REVIEW_SETS
 from lu_machinery.review.model_catalog import (
     REVIEW_SELECTION_PROFILES,
@@ -1213,7 +1219,7 @@ class CandidateResult:
     # is deliberately opaque-but-stable so ledger callers can persist the
     # exact decision without this resolver acquiring storage authority.
     selection_score: tuple[object, ...] | None = None
-    # Credit-period receipt (#9517) when a near-cap lane's published
+    # Credit-period receipt when a lane's published
     # ``credit_balance_present`` state decided this candidate's eligibility.
     credit: Mapping[str, object] | None = field(default=None, hash=False)
 
@@ -1660,7 +1666,8 @@ def _evaluate_candidate(
         if on_b.status != "excluded":
             return on_b
     normalized_snapshot = normalize_routing_snapshot(inputs.routing_snapshot)
-    if codex_account_key(candidate) == "codex:b" or agy_account_key(candidate):
+    codex_meter = codex_account_key(candidate)
+    if codex_meter == "codex:b" or agy_account_key(candidate):
         record = _route_record(candidate, inputs.routing_snapshot, prefer_route=True)
         normalized_snapshot = normalize_routing_snapshot({"agents": {candidate.route: record}})
     health = _health_of(candidate, normalized_snapshot)
@@ -1707,11 +1714,9 @@ def _evaluate_candidate(
     snapshot = inputs.routing_snapshot
     record = _route_record(candidate, snapshot, prefer_route=True)
     diagnostics = snapshot.get("diagnostics") if isinstance(snapshot, Mapping) else None
+    diagnostics = diagnostics if isinstance(diagnostics, Mapping) else None
     capacity = review_capacity(
-        record,
-        diagnostics if isinstance(diagnostics, Mapping) else None,
-        codex_subscription=candidate.route == "codex",
-        lane=candidate.route,
+        record, diagnostics, codex_subscription=codex_meter is not None, lane=candidate.route,
     )
     usage_status = credit_lane.pool_pace_status(record, str(record.get("status") or "").strip().lower())
     if health not in {"unhealthy", "degraded_telemetry"}:
@@ -1969,6 +1974,11 @@ def _evaluate_candidate(
         )
     claude_reserve = candidate.route == "claude" and health == "near_cap"
     exhausted = capacity.hard_reason == ALLOWANCE_EXHAUSTED
+    credit: dict[str, object] | None = None
+    if codex_meter and capacity.allowance_exhausted and health != "unhealthy":
+        credit = credit_lane.codex_credit_relief(codex_meter, record, diagnostics, model=candidate.concrete_model)
+        if credit is not None:
+            capacity = replace(capacity, hard_reason=None)
     if health == "unhealthy" or (capacity.hard_reason and not (claude_reserve and exhausted)):
         return CandidateResult(
             name=candidate.name,
@@ -1984,7 +1994,6 @@ def _evaluate_candidate(
             health=health,
             capacity=capacity,
         )
-    credit: dict[str, object] | None = None
     if claude_reserve and (exhausted or inputs.pinned_candidate != candidate.name):
         # A near-cap lane with a usable credit balance stays eligible for an
         # allowlisted model only (#9517); every other credit state keeps the cap.
@@ -2390,6 +2399,7 @@ def resolve_reviewer(
             _route_record(candidate, inputs.routing_snapshot, prefer_route=True),
             (inputs.routing_snapshot or {}).get("diagnostics"),
             candidate.concrete_model,
+            codex_meter=codex_account_key(candidate),
         )
         if blocked:
             capacity_exclusions[name] = cause
@@ -2416,6 +2426,9 @@ def resolve_reviewer(
     for rung_index, rung in enumerate(active_ladder):
         for candidate_index, candidate in enumerate(rung):
             result = _evaluate_candidate(candidate, inputs, author_family=author_family, review_mode=review_mode)
+            capacity_reason = capacity_exclusions.get(candidate.name)
+            if candidate.route == "codex" and result.credit and capacity_reason in ALLOWANCE_EXHAUSTION_REASONS:
+                capacity_reason = None
             if result.status == "eligible":
                 eligible_quota_buckets.add(candidate.quota_bucket)
             if result.status == "eligible" and candidate.quota_bucket in excluded_quota_buckets:
@@ -2423,16 +2436,17 @@ def resolve_reviewer(
                 # contract. Admission can recheck all hard gates without
                 # dispatch capacity exclusions only for the sole eligible lane.
                 agents = (inputs.routing_snapshot or {}).get("agents", {})
-                info = (_route_record(candidate, inputs.routing_snapshot, prefer_route=True)
-                        if candidate.route == "codex" else agents.get(candidate.route, {}))
                 diagnostics = (inputs.routing_snapshot or {}).get("diagnostics")
-                capacity = review_capacity(info, diagnostics, lane=candidate.route)
-                pace_retention_available |= (
-                    (candidate.route != "claude" or not capacity.near_cap)
-                    and not capacity.hard_reason
-                    and not capacity_exclusions.get(candidate.name)
+                capacity = (
+                    result.capacity if candidate.route == "codex"
+                    else review_capacity(agents.get(candidate.route, {}), diagnostics, lane=candidate.route)
                 )
-            capacity_reason = capacity_exclusions.get(candidate.name)
+                pace_retention_available |= (
+                    capacity is not None
+                    and (candidate.route != "claude" or not capacity.near_cap)
+                    and not capacity.hard_reason
+                    and not capacity_reason
+                )
             if result.status == "eligible" and capacity_reason:
                 result = replace(result, status="excluded", reason=f"dispatch capacity: {capacity_reason}")
             if result.status == "eligible" and candidate.quota_bucket in excluded_quota_buckets:
