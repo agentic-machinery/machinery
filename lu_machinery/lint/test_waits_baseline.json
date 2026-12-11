@@ -121,20 +121,6 @@
       "occurrence": 0
     },
     {
-      "path": "tests/api/test_model_stats.py",
-      "kind": "timer-poll",
-      "scope": "test_cold_request_waits_for_the_collect_instead_of_a_poll",
-      "fingerprint": "da9c4ea4f018461403459401ce1d1c47aecb7d9a8cb03d8b8a0e890cdea407ed",
-      "occurrence": 0
-    },
-    {
-      "path": "tests/api/test_model_stats.py",
-      "kind": "timer-poll",
-      "scope": "test_cold_request_waits_for_the_collect_instead_of_a_poll.settled",
-      "fingerprint": "9dc9815d3efae707cc3d93b6db18997fd32e0ee5f00d7af94ad60d10ae671a94",
-      "occurrence": 0
-    },
-    {
       "path": "tests/api/test_orient_ctx_isolation.py",
       "kind": "timer-poll",
       "scope": "test_orient_warmer_skips_sections_without_recent_reads.until",
