@@ -201,7 +201,11 @@ function renderPrs(prs, prState = null, filterMode = activePrFilter) {
       .filter(pr => matchesPrFilter(pr, filterMode))
       .sort((a, b) => prPriority(a) - prPriority(b) || (Number(b.number) || 0) - (Number(a.number) || 0));
     if (!visible.length && filterMode !== "all") {
-      return title + truncatedNote + '<p class="muted">No open PRs match this filter.</p>';
+      const rowListIncomplete = total === null || total > list.length;
+      const emptyMsg = rowListIncomplete
+        ? "No returned PRs match this filter."
+        : "No open PRs match this filter.";
+      return title + truncatedNote + `<p class="muted">${emptyMsg}</p>`;
     }
     if (repo.private !== false) {
       const summary = visible.length

@@ -161,17 +161,27 @@ function diskRow(row) {
   ];
 }
 
-function openDiskKeys() {
-  const open = new Set();
-  if (typeof document !== "object" || !document || typeof document.querySelectorAll !== "function") return open;
-  for (const el of document.querySelectorAll("#disk-content details[data-disk-key]")) {
-    const key = el.dataset?.diskKey ?? el.getAttribute?.("data-disk-key");
-    if (el.open && key) open.add(key);
-  }
-  return open;
+const manualOpenDiskKeys = new Set();
+
+function recordDiskDisclosureToggle(event) {
+  const details = event?.target;
+  if (!details || details.tagName?.toLowerCase?.() !== "details") return;
+  if (typeof details.closest === "function" && !details.closest("#disk-content")) return;
+  const key = details.dataset?.diskKey ?? details.getAttribute?.("data-disk-key");
+  if (!key) return;
+  const expected = (details.dataset?.renderedState ?? details.getAttribute?.("data-rendered-state")) === "1";
+  if (Boolean(details.open) === expected) return;
+  if (details.dataset) details.dataset.renderedState = details.open ? "1" : "0";
+  else details.setAttribute?.("data-rendered-state", details.open ? "1" : "0");
+  if (details.open) manualOpenDiskKeys.add(key);
+  else manualOpenDiskKeys.delete(key);
 }
 
-function diskFilesystem(server, fs, keptOpen = null) {
+if (typeof document === "object" && document && typeof document.addEventListener === "function") {
+  document.addEventListener("toggle", recordDiskDisclosureToggle, true);
+}
+
+function diskFilesystem(server, fs) {
   const used = `${gib(fs.used_bytes) || "?"} used of ${gib(fs.size_bytes) || "?"}`;
   const gap = `${gib(fs.unmeasured_bytes) || "?"} (${share(fs.unmeasured_share) || "?"}) unmeasured`;
   const categories = Array.isArray(fs.categories) ? fs.categories : [];
@@ -185,17 +195,16 @@ function diskFilesystem(server, fs, keptOpen = null) {
     : "";
   const hasProblem = server.status === "stale" || !fs.complete || overLimit.length > 0;
   const diskKey = `${server.server}::${fs.filesystem}`;
-  const isOpen = hasProblem || (keptOpen instanceof Set && keptOpen.has(diskKey));
+  const isOpen = hasProblem || manualOpenDiskKeys.has(diskKey);
   return `<h3>${escapeHtml(server.server)} · ${escapeHtml(fs.filesystem)}</h3>`
     + `<p>${escapeHtml(used)}; ${escapeHtml(gap)}; ${verdict}${overNote}.</p>`
-    + `<details data-disk-key="${escapeHtml(diskKey)}"${isOpen ? " open" : ""}><summary class="muted">Category breakdown (${categories.length} categor${categories.length === 1 ? "y" : "ies"})</summary>`
+    + `<details data-disk-key="${escapeHtml(diskKey)}" data-rendered-state="${isOpen ? "1" : "0"}"${isOpen ? " open" : ""}><summary class="muted">Category breakdown (${categories.length} categor${categories.length === 1 ? "y" : "ies"})</summary>`
     + table(DISK_HEAD, categories.map(diskRow), true)
     + `</details>`;
 }
 
 function renderDisk(disk) {
   if (disk.status !== "ok") return unknown(disk.reason_code);
-  const keptOpen = openDiskKeys();
   const blocks = (Array.isArray(disk.servers) ? disk.servers : []).map(server => {
     if (server.status === "unknown") {
       return `<h3>${escapeHtml(server.server)}</h3>${unknown(server.reason_code)}`;
@@ -204,7 +213,7 @@ function renderDisk(disk) {
     const head = server.status === "stale"
       ? `<p class="bad">Stale: ${escapeHtml(age)}; the figures below are old.</p>`
       : `<p class="muted">${escapeHtml(age)}.</p>`;
-    return head + (server.filesystems || []).map(fs => diskFilesystem(server, fs, keptOpen)).join("");
+    return head + (server.filesystems || []).map(fs => diskFilesystem(server, fs)).join("");
   });
   const missing = disk.unreported_servers
     ? `<p class="warn">${disk.unreported_servers} more server(s) run no disk census: unknown.</p>` : "";

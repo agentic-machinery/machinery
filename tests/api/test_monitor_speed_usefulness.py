@@ -1283,17 +1283,26 @@ assert.match(healthyDisk, /<details\b[^>]*>/);
 assert.doesNotMatch(healthyDisk, /<details\b[^>]*\bopen\b/);
 assert.match(stripTags(healthyDisk), /Category breakdown \(1 category\)/);
 
-// Manually opened healthy disclosure stays open across periodic refreshes (F4).
-const origQSA = document.querySelectorAll;
-document.querySelectorAll = sel => sel === '#disk-content details[data-disk-key]'
-  ? [{open: true, dataset: {diskKey: 'server-a::/data'}}]
-  : [];
-try {
-  const refreshedHealthy = renderDisk(healthyPayload);
-  assert.match(refreshedHealthy, /<details\b[^>]*\bopen\b/);
-} finally {
-  document.querySelectorAll = origQSA;
-}
+// Recovery sequence 1 (F4): stale auto-open collapses again when a healthy reading arrives with no user click.
+const stalePayload = {
+  status: 'ok',
+  servers: [{...healthyPayload.servers[0], status: 'stale'}],
+};
+assert.match(renderDisk(stalePayload), /<details\b[^>]*\bopen\b/);
+// Browser toggle matching rendered data-rendered-state="1" is ignored (not a user choice).
+recordDiskDisclosureToggle({
+  target: {tagName: 'DETAILS', open: true, closest: sel => sel === '#disk-content', dataset: {diskKey: 'server-a::/data', renderedState: '1'}},
+});
+assert.doesNotMatch(renderDisk(healthyPayload), /<details\b[^>]*\bopen\b/);
+
+// Recovery sequence 2 (F4): manually opened healthy disclosure survives a transient outage, then closes when user closes it.
+const userEl = {tagName: 'DETAILS', open: true, closest: sel => sel === '#disk-content', dataset: {diskKey: 'server-a::/data', renderedState: '0'}};
+recordDiskDisclosureToggle({target: userEl});
+assert.match(renderDisk({status: 'unknown', reason_code: 'disk_census_unavailable'}), /Unknown/);
+assert.match(renderDisk(healthyPayload), /<details\b[^>]*\bopen\b/);
+userEl.open = false;
+recordDiskDisclosureToggle({target: userEl});
+assert.doesNotMatch(renderDisk(healthyPayload), /<details\b[^>]*\bopen\b/);
 
 const problemDisk = renderDisk({
   status: 'ok',
@@ -1409,7 +1418,8 @@ const redHtml = renderPrs(prsData, 'fresh', 'red');
 assert.match(redHtml, /#13/);
 assert.doesNotMatch(redHtml, /#12|#11|#10/);
 
-// Private repositories respect PR filter pills without leaking identities (F2).
+// Private repositories respect PR filter pills without leaking identities (F2),
+// and qualify the empty-match message when the row list is truncated (F9).
 const privateOnlyGreen = {
   status: 'ok',
   repositories: [{
@@ -1420,6 +1430,18 @@ const privateOnlyGreen = {
 const privateRedHtml = renderPrs(privateOnlyGreen, 'fresh', 'red');
 assert.match(stripTags(privateRedHtml), /No open PRs match this filter\./);
 assert.doesNotMatch(stripTags(privateRedHtml), /1 green/);
+
+const truncatedPrivateGreen = {
+  status: 'ok',
+  repositories: [{
+    name: 'private-repo', private: true, status: 'ok', open_total: 51,
+    pull_requests: [{number: null, title: null, draft: false, ci: 'success', review: 'none', queue: null}],
+  }],
+};
+const truncPrivateRedText = stripTags(renderPrs(truncatedPrivateGreen, 'fresh', 'red'));
+assert.match(truncPrivateRedText, /Showing newest 1 of 51 open PRs\./);
+assert.match(truncPrivateRedText, /No returned PRs match this filter\./);
+assert.doesNotMatch(truncPrivateRedText, /No open PRs match this filter\./);
 
 // Outage paths through renderPrs still display unknown summary counters (never 0+) (F3).
 for (const outage of [
