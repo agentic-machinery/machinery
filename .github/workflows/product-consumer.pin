@@ -16,7 +16,7 @@
 # reviewer-resolver consumer tests accept the per-account Neon review seats of machinery
 # #2356 AC-04, with a fixed account b dispatch readiness). Product merge-group CI passed in
 # run 48699305953.
-commit 572630d090c0ee1cdd15a1a657799f29074a4f37
+commit 8c12aab92fb5f67eb77790ef5e01a7392a67bcad
 # Key consumer tests: product tests that run the installed lu-machinery at
 # runtime across the seams collection only imports.
 test tests/api/test_installed_monitor_drill_routes.py

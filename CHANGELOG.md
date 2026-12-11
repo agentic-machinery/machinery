@@ -9,6 +9,29 @@ this file.
 
 ## [Unreleased]
 
+<a id="v0.1.113"></a>
+## [0.1.113] - 2026-12-11
+
+### Added
+
+- Stat-validate daemon config caches and route review configs live ([#2478](https://github.com/agentic-machinery/machinery/pull/2478))
+- API credit pools for Claude kk/szb and Codex api, spend from dispatch tokens ([#2480](https://github.com/agentic-machinery/machinery/pull/2480))
+- Show release pipeline status ([#2485](https://github.com/agentic-machinery/machinery/pull/2485))
+- Neon on Gemini API credits through OpenCode (successor of #2475) ([#2486](https://github.com/agentic-machinery/machinery/pull/2486))
+- Neon reviews code and infra on AGY account b while account a stays paused ([#2489](https://github.com/agentic-machinery/machinery/pull/2489))
+
+### Changed
+
+- Check a gate claim's breadth; send operator bot messages with the helper ([#2496](https://github.com/agentic-machinery/machinery/pull/2496))
+- Register overflow epics root #13882 ([#2498](https://github.com/agentic-machinery/machinery/pull/2498))
+
+### Fixed
+
+- Attribute every task event to the server it ran on ([#2481](https://github.com/agentic-machinery/machinery/pull/2481))
+- Editorial pins on unpushed heads no longer spend the review budget ([#2494](https://github.com/agentic-machinery/machinery/pull/2494))
+- Seat-only review dispatches skip the review budget gate ([#2503](https://github.com/agentic-machinery/machinery/pull/2503))
+- Status and wait leave a task alone when its supervisor's liveness is unknown ([#2504](https://github.com/agentic-machinery/machinery/pull/2504))
+
 <a id="v0.1.112"></a>
 ## [0.1.112] - 2026-12-10
 
@@ -2700,7 +2723,8 @@ First release: the machinery extracted from learn-ukrainian as the installable `
 - Rollover confirms replacement bindings without a self-answered quiz. ([#65](https://github.com/learn-ukrainian/machinery/pull/65))
 - Deploy derives release identity from packaged bytes. ([#145](https://github.com/learn-ukrainian/machinery/pull/145))
 
-[Unreleased]: https://github.com/agentic-machinery/machinery/compare/v0.1.112...HEAD
+[Unreleased]: https://github.com/agentic-machinery/machinery/compare/v0.1.113...HEAD
+[0.1.113]: https://github.com/agentic-machinery/machinery/compare/v0.1.112...v0.1.113
 [0.1.112]: https://github.com/agentic-machinery/machinery/compare/v0.1.111...v0.1.112
 [0.1.111]: https://github.com/agentic-machinery/machinery/compare/v0.1.110...v0.1.111
 [0.1.110]: https://github.com/agentic-machinery/machinery/compare/v0.1.109...v0.1.110
