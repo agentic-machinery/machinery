@@ -470,6 +470,34 @@ def _findings_object_start(reply: str) -> int:
     return start
 
 
+def _mask_finding_ids(reply: str, *, structured: tuple[dict[str, Any], Any] | None = None) -> str:
+    """Mask schema-validated ``_RESIDUAL_ID`` finding IDs in a schema-valid reply's raw JSON text.
+
+    Used for the raw text and prose scanners in :func:`_security_signals` / :func:`_security_sensitive`
+    so a valid ID like ``SECURITY_VERDICT:docs`` never triggers declaration detection or comment withholding,
+    while preserving ``security_findings`` extraction, reviewer prose, and unstructured replies.
+    """
+    if structured is None:
+        structured = _structured_reply(reply)
+    if structured is None or not structured[0]["findings"]:
+        return reply
+    masked = list(reply)
+    try:
+        for key, value, _ in _members(reply, _findings_object_start(reply), "{", "}"):
+            if key != "findings":
+                continue
+            for _, finding, _ in _members(reply, value, "[", "]"):
+                for field, literal, end in _members(reply, finding, "{", "}"):
+                    if field != "id" or reply[literal] != '"':
+                        continue
+                    decoded, _ = json_depth.raw_decode(reply, literal, max_depth=_JSON_MAX_DEPTH)
+                    if isinstance(decoded, str) and _RESIDUAL_ID.fullmatch(decoded) is not None:
+                        masked[literal + 1:end - 1] = "x" * (end - literal - 2)
+    except (ValueError, IndexError, RecursionError):
+        return reply
+    return "".join(masked)
+
+
 def _security_signals(reply: str) -> _SecuritySignals:
     reply = _audit_free_view(reply)
     values: list[Any] = []
@@ -489,13 +517,14 @@ def _security_signals(reply: str) -> _SecuritySignals:
             return _UNDECIDABLE
     else:
         values.append(payload)
-    try:
-        values.extend(value for value in _top_level_json_values(reply) if value not in values)
-        prose = _without_code_fences(_without_inline_json(reply), keep_unclosed=False)
-    except (ValueError, RecursionError):
-        return _UNDECIDABLE
     structured = _structured_reply(reply)
     structured_payload = structured[0] if structured is not None else None
+    id_masked = _mask_finding_ids(reply, structured=structured)
+    try:
+        values.extend(value for value in _top_level_json_values(reply) if value not in values)
+        prose = _without_code_fences(_without_inline_json(id_masked), keep_unclosed=False)
+    except (ValueError, RecursionError):
+        return _UNDECIDABLE
     findings = tuple(dict.fromkeys(
         str(finding.get("id"))
         for value in values
@@ -517,7 +546,7 @@ def _security_signals(reply: str) -> _SecuritySignals:
             ),
         ),
         findings,
-        reply,
+        id_masked,
     )
 
 

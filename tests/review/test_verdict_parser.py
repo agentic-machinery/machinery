@@ -891,3 +891,48 @@ def test_carried_p2_in_rejection_excluded_from_finding_outcomes_contests_and_res
     assert by_id["F1"]["outcome"] == "contested" and by_id["F1"]["source"] == "contested_label"
     assert by_id["F2"]["carried"] is True
     assert by_id["F2"]["outcome"] == "pending" and by_id["F2"]["source"] == "none"
+
+
+@pytest.mark.usefixtures("configured_roots", "recorder_matcher", "agent_runtime_roots")
+def test_routine_review_with_security_keyword_finding_id_stays_public_not_withheld(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    """Defect class: _security_sensitive searches unmasked findings[*].id in raw reply text and wrongly withholds
+    an ordinary non-security review whose finding ID contains SECURITY_VERDICT (#2540 F8)."""
+    tasks, comments, _ = _setup_p2_carry_record(monkeypatch, tmp_path)
+    sec_kw_p2 = {
+        **_p2_finding("SECURITY_VERDICT:docs", priority="P2", path="lu_machinery/common/helper.py"),
+        "title": "Minor docs mismatch",
+        "body": "Medium-severity defect body.",
+    }
+    reply = _p2_reply(
+        [sec_kw_p2],
+        correctness="correct",
+        explanation="Carry non-security P2 outside security paths.",
+    )
+    escaped_reply = reply.replace("SECURITY_VERDICT:docs", "\\u0053ECURITY_VERDICT:docs")
+    indented_reply = "    " + json.dumps(json.loads(reply), indent=2)
+    fenced_reply = f"```json\n{json.dumps(json.loads(reply), indent=2)}\n```"
+    for variant in (reply, escaped_reply, indented_reply, fenced_reply):
+        signals = recorder._security_signals(variant)
+        assert (signals.open, signals.declarations, signals.security_findings) == (False, 0, ())
+        assert recorder._security_sensitive(task={"review_profile": "code"}, reply=variant, pr={}) is False
+
+    write_task(tasks, reply=reply, review_profile="code", pr=42)
+    result = recorder.record("review-one", pr_number=42, task_root=tasks, lock_root=tmp_path / "locks")
+    assert result["verdict"] == "APPROVED"
+    assert result["residuals"] == ["SECURITY_VERDICT:docs"]
+    body = comments[0]["body"]
+    assert "<details><summary>Reviewer's reply</summary>" in body
+    assert "Withheld findings:" not in body
+    assert "Medium-severity defect body." in body
+    assert "Residuals: SECURITY_VERDICT:docs (P2)\n" in body
+    assert sweep.lookup_verdict(comments, SHA, "fleet").state == "APPROVED"
+
+    # Negative controls: prose declaration, unstructured JSON, and security-category findings still withhold.
+    quoted_prose = f"VERDICT: APPROVE\n\n> SECURITY_VERDICT: FAIL\n\n{fenced_reply}\n"
+    assert recorder._security_sensitive(task={"review_profile": "code"}, reply=quoted_prose, pr={}) is True
+    unstructured = json.dumps({"findings": [{"id": "SECURITY_VERDICT:docs"}]})
+    assert recorder._security_sensitive(task={"review_profile": "code"}, reply=unstructured, pr={}) is True
+    real_sec = _p2_reply([{**sec_kw_p2, "category": "security"}], correctness="incorrect", explanation="Sec bug.")
+    assert recorder._security_sensitive(task={"review_profile": "code"}, reply=real_sec, pr={}) is True
