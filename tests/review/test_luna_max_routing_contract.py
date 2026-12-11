@@ -2666,11 +2666,15 @@ def test_cursor_family_reviewer_cannot_certify_cursor_author():
 
 
 @pytest.mark.usefixtures('configured_roots')
-@pytest.mark.parametrize("has_credit", [True, False], ids=["a-prepaid-credits", "a-no-credits-fallback-b"])
-def test_codex_a_prepaid_credits_selects_sub_over_b_sub_and_falls_back_without_credits(monkeypatch, has_credit):
-    """Defect class (#2552 AC-01): credit-backed Codex account a at 0% weekly is dropped or outranked
+@pytest.mark.parametrize(
+    "case",
+    ["a-prepaid-credits", "a-no-credits-fallback-b", "b-prepaid-credits-a-plan-wins"],
+)
+def test_codex_a_prepaid_credits_selects_sub_over_b_sub_and_falls_back_without_credits(monkeypatch, case):
+    """Defect class (#2552 AC-01, F4): credit-backed Codex account a at 0% weekly is dropped or outranked
     by plan-backed account b, or omits ``--codex-account sub``; without verified credits on account a,
-    selection must still fall back to account b (``--codex-account b-sub``)."""
+    selection falls back to account b (``--codex-account b-sub``); conversely, when account a has plan
+    allowance and account b is only credit-backed, account a's included plan wins over account b's credits."""
     now = datetime.now(UTC)
     fetched = (now - timedelta(seconds=30)).isoformat().replace("+00:00", "Z")
     monkeypatch.setattr(
@@ -2678,67 +2682,60 @@ def test_codex_a_prepaid_credits_selects_sub_over_b_sub_and_falls_back_without_c
         "read_recent_rate_limits",
         lambda *_a, **_k: {"count": 0, "last_rate_limited_at": None, "unreadable": {"total": 0}},
     )
-    balance = 48264.1 if has_credit else 0.0
-    a_credit = (
-        {
-            "state": credit_lane.CREDIT_BALANCE_PRESENT,
-            "allowlist_applies": True,
-            "allowed_models": [CURRENT_SOL, "gpt-6-luna"],
-            "credit_balance": balance,
-            "plan_remaining_pct": 0.0,
-            "evidence": {"credit_balance": balance, "credit_fetched_at": fetched, "rate_limited_count": 0},
-        }
-        if has_credit
-        else {
-            "state": credit_lane.CREDITS_EXHAUSTED,
-            "allowlist_applies": False,
-            "allowed_models": [CURRENT_SOL, "gpt-6-luna"],
-            "credit_balance": 0.0,
-            "plan_remaining_pct": 0.0,
-            "evidence": {"credit_balance": 0.0, "credit_fetched_at": fetched, "rate_limited_count": 0},
-        }
-    )
-    a_row = {
-        "codex_account": "sub",
-        "status": "near_cap",
-        "status_source": "weekly_pace",
-        "freshness": "fresh",
-        "stale": False,
-        "age_s": 30.0,
-        "remaining_pct": 0.0,
-        "credit_balance": balance,
-        "health": {"healthy": True, "formal_review_healthy": True},
-        "codexbar": {
-            "fetched_at": fetched,
+
+    def credit_row(label: str, *, remaining: float, balance: float) -> dict:
+        if remaining > 0:
+            credit_block = {"state": credit_lane.PLAN_HEALTHY, "allowlist_applies": False}
+        elif balance > 0:
+            credit_block = {
+                "state": credit_lane.CREDIT_BALANCE_PRESENT,
+                "allowlist_applies": True,
+                "allowed_models": [CURRENT_SOL, "gpt-6-luna"],
+                "credit_balance": balance,
+                "plan_remaining_pct": 0.0,
+                "evidence": {"credit_balance": balance, "credit_fetched_at": fetched, "rate_limited_count": 0},
+            }
+        else:
+            credit_block = {
+                "state": credit_lane.CREDITS_EXHAUSTED,
+                "allowlist_applies": False,
+                "allowed_models": [CURRENT_SOL, "gpt-6-luna"],
+                "credit_balance": 0.0,
+                "plan_remaining_pct": 0.0,
+                "evidence": {"credit_balance": 0.0, "credit_fetched_at": fetched, "rate_limited_count": 0},
+            }
+        return {
+            "codex_account": label,
+            "status": "cool" if remaining > 0 else "near_cap",
+            "status_source": "weekly_pace",
             "freshness": "fresh",
             "stale": False,
             "age_s": 30.0,
-            "weekly_remaining_pct": 0.0,
-            "secondary_remaining_pct": 0.0,
+            "remaining_pct": remaining,
             "credit_balance": balance,
-        },
-        "credit": a_credit,
-    }
-    b_row = {
-        "codex_account": "b-sub",
-        "status": "cool",
-        "status_source": "weekly_pace",
-        "freshness": "fresh",
-        "stale": False,
-        "age_s": 30.0,
-        "remaining_pct": 33.0,
-        "credit_balance": 0.0,
-        "codexbar": {
-            "fetched_at": fetched,
-            "freshness": "fresh",
-            "stale": False,
-            "age_s": 30.0,
-            "weekly_remaining_pct": 33.0,
-            "secondary_remaining_pct": 33.0,
-            "credit_balance": 0.0,
-        },
-        "credit": {"state": credit_lane.PLAN_HEALTHY, "allowlist_applies": False},
-    }
+            "health": {"healthy": True, "formal_review_healthy": True},
+            "codexbar": {
+                "fetched_at": fetched,
+                "freshness": "fresh",
+                "stale": False,
+                "age_s": 30.0,
+                "weekly_remaining_pct": remaining,
+                "secondary_remaining_pct": remaining,
+                "credit_balance": balance,
+            },
+            "credit": credit_block,
+        }
+
+    if case == "a-prepaid-credits":
+        a_row = credit_row("sub", remaining=0.0, balance=48264.1)
+        b_row = credit_row("b-sub", remaining=33.0, balance=0.0)
+    elif case == "a-no-credits-fallback-b":
+        a_row = credit_row("sub", remaining=0.0, balance=0.0)
+        b_row = credit_row("b-sub", remaining=33.0, balance=0.0)
+    else:
+        a_row = credit_row("sub", remaining=33.0, balance=0.0)
+        b_row = credit_row("b-sub", remaining=0.0, balance=48264.1)
+
     snapshot = {
         "diagnostics": {"stale": False, "data_age_s": 30.0, "stale_threshold_s": 900},
         "agents": {"codex": a_row},
@@ -2755,18 +2752,23 @@ def test_codex_a_prepaid_credits_selects_sub_over_b_sub_and_falls_back_without_c
     ladder = ((REVIEW_CANDIDATES["openai_frontier_b"], REVIEW_CANDIDATES["openai_frontier"]),)
     resolution = resolve_reviewer(inputs, ladder=ladder)
     assert resolution.selected is not None
-    if has_credit:
+    if case == "a-prepaid-credits":
         assert resolution.selected.name == "openai_frontier"
         assert resolution.selected.quota_bucket == "codex:a"
         assert "--codex-account sub" in resolution.selected.invocation
         assert resolution.selected.credit is not None
         assert resolution.selected.credit["state"] == credit_lane.CREDIT_BALANCE_PRESENT
-    else:
+    elif case == "a-no-credits-fallback-b":
         assert resolution.selected.name == "openai_frontier_b"
         assert resolution.selected.quota_bucket == "codex:b"
         assert "--codex-account b-sub" in resolution.selected.invocation
         a_trace = next(entry for entry in resolution.trace if entry.name == "openai_frontier")
         assert a_trace.status == "excluded"
+    else:
+        assert resolution.selected.name == "openai_frontier"
+        assert resolution.selected.quota_bucket == "codex:a"
+        assert "--codex-account sub" in resolution.selected.invocation
+        assert resolution.selected.credit is None
 
 
 @pytest.mark.usefixtures('configured_roots')
@@ -2793,8 +2795,16 @@ def test_agy_claude_review_seat_judged_only_on_account_b_claude_window_both_dire
     monkeypatch.setattr(usage, "_usage_dir", lambda: tmp_path)
 
     future = (datetime.now(UTC) + timedelta(days=2)).isoformat().replace("+00:00", "Z")
+    fresh_fetched = (datetime.now(UTC) - timedelta(seconds=20)).isoformat().replace("+00:00", "Z")
 
-    def window_row(five_hour_used: float, weekly_used: float, *, account: str | None = None) -> dict:
+    def window_row(
+        five_hour_used: float,
+        weekly_used: float,
+        *,
+        account: str | None = None,
+        fetched_at: str = fresh_fetched,
+        age_s: float = 20.0,
+    ) -> dict:
         windows = {
             "five_hour": {
                 "used_pct": five_hour_used,
@@ -2812,12 +2822,14 @@ def test_agy_claude_review_seat_judged_only_on_account_b_claude_window_both_dire
             "remaining_pct": max(0.0, 100.0 - weekly_used),
             "freshness": "fresh",
             "stale": False,
-            "age_s": 20.0,
+            "age_s": age_s,
+            "fetched_at": fetched_at,
             "claude_gpt_windows": windows,
             "codexbar": {
                 "freshness": "fresh",
                 "stale": False,
-                "age_s": 20.0,
+                "age_s": age_s,
+                "fetched_at": fetched_at,
                 "weekly_used_pct": weekly_used,
                 "weekly_remaining_pct": max(0.0, 100.0 - weekly_used),
                 "primary_used_pct": five_hour_used,
@@ -2890,6 +2902,30 @@ def test_agy_claude_review_seat_judged_only_on_account_b_claude_window_both_dire
     res_both_empty = evaluate_candidate(candidate, replace(inputs_1, routing_snapshot=snap_both_empty))
     assert res_both_empty.status == "excluded"
     assert "MODEL_HEADROOM" in (res_both_empty.reason or "")
+
+    # Direction 4 (F2): saved snapshot whose probe fetched_at is 20 minutes old (past credit_max_age_s)
+    # with stored age_s=0.1 and future resets_at must fail closed for both unpinned binding and pinned b.
+    expired_fetched = (datetime.now(UTC) - timedelta(minutes=20)).isoformat().replace("+00:00", "Z")
+    snap_b_expired = {
+        "diagnostics": {"stale": False},
+        "agents": {"gemini": window_row(0.0, 100.0)},
+        "agy_accounts": {
+            "agy:claude_gpt:b": window_row(10.0, 10.5, account="b", fetched_at=expired_fetched, age_s=0.1),
+            "agy:gemini:b": window_row(10.0, 10.5, account="b", fetched_at=expired_fetched, age_s=0.1),
+        },
+        "pools": {"agy:claude_gpt:b": {"conserve": False}, "agy:gemini:b": {"conserve": False}},
+    }
+    res_unpinned_expired = evaluate_candidate(candidate, replace(inputs_1, routing_snapshot=snap_b_expired))
+    assert "--agy-account b" not in res_unpinned_expired.invocation
+    assert res_unpinned_expired.status == "excluded"
+    res_pinned_expired = evaluate_candidate(pinned_b, replace(inputs_1, routing_snapshot=snap_b_expired))
+    assert res_pinned_expired.status == "excluded"
+    assert "MODEL_HEADROOM_USAGE_UNKNOWN" in (res_pinned_expired.reason or "")
+    # Sibling check: unpinned Gemini seat also refuses to bind to expired agy:gemini:b.
+    from lu_machinery.review.reviewer_scheduler import bind_agy_review_account
+
+    neon_bound = bind_agy_review_account(REVIEW_CANDIDATES["gemini-4-neon-high"], snap_b_expired)
+    assert "--agy-account b" not in neon_bound.invocation
 
 
 # The xAI seat's whole-ladder contracts hold once its one catalog switch is on (#2133); the shipped,

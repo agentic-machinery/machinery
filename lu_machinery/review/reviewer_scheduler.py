@@ -118,6 +118,7 @@ def bind_agy_review_account(candidate: Any, snapshot: Mapping[str, object] | Non
         AGY_CLAUDE_WINDOW_LANE,
         _agy_claude_windows_used_pct,
         _reading_window_passed,
+        probe_timestamp_fresh,
     )
 
     if (candidate.route != "agy"
@@ -135,15 +136,19 @@ def bind_agy_review_account(candidate: Any, snapshot: Mapping[str, object] | Non
         return candidate
     diagnostics = snapshot.get("diagnostics")
     diagnostics = diagnostics if isinstance(diagnostics, Mapping) else None
+    now = datetime.now(UTC)
+    max_age_s = credit_lane.probe_max_age_s()
 
     if claude_gpt:
-        now = datetime.now(UTC)
-
         def claude_room(lane: str, record: Mapping[str, object]) -> float | None:
-            freshness, _ = credit_lane.observation_freshness(record, diagnostics, credit_lane.probe_max_age_s())
-            if freshness != credit_lane.FRESH or _reading_window_passed(snapshot, lane, None, now):
+            freshness, _ = credit_lane.observation_freshness(record, diagnostics, max_age_s)
+            if (
+                freshness != credit_lane.FRESH
+                or not probe_timestamp_fresh(record, now=now, max_age_s=max_age_s)
+                or _reading_window_passed(snapshot, lane, None, now)
+            ):
                 return None
-            used = _agy_claude_windows_used_pct(snapshot, lane=lane)
+            used = _agy_claude_windows_used_pct(snapshot, lane=lane, now=now)
             return max(0.0, 100.0 - used) if used is not None else None
 
         agents = snapshot.get("agents")
@@ -152,8 +157,10 @@ def bind_agy_review_account(candidate: Any, snapshot: Mapping[str, object] | Non
         room_a = claude_room(AGY_CLAUDE_WINDOW_LANE, gemini_a) if isinstance(gemini_a, Mapping) else None
     else:
         def room(record: Mapping[str, object]) -> float | None:
-            freshness, _ = credit_lane.observation_freshness(record, diagnostics, credit_lane.probe_max_age_s())
-            return credit_lane.plan_remaining_pct(record) if freshness == credit_lane.FRESH else None
+            freshness, _ = credit_lane.observation_freshness(record, diagnostics, max_age_s)
+            if freshness != credit_lane.FRESH or not probe_timestamp_fresh(record, now=now, max_age_s=max_age_s):
+                return None
+            return credit_lane.plan_remaining_pct(record)
 
         room_b = room(account_b)
         room_a = room(_route_record(candidate, snapshot, prefer_route=True))

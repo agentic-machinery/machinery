@@ -2121,10 +2121,10 @@ def _best_eligible(
     # Same-model Codex accounts: credit-backed account a (prepaid credits) outranks
     # account b to pace b's plan window (#2552); otherwise an account with observed
     # plan allowance outranks one without, and account b drains first among those.
-    credit_codex = {
-        (candidate.concrete_model, codex_account_key(candidate))
+    credit_codex_a = {
+        candidate.concrete_model
         for entries in filtered.values() for candidate, result, _ in entries
-        if codex_account_key(candidate) and result.credit is not None
+        if codex_account_key(candidate) == "codex:a" and result.credit is not None
     }
     funded = {
         (candidate.concrete_model, codex_account_key(candidate))
@@ -2137,9 +2137,9 @@ def _best_eligible(
         account = codex_account_key(candidate)
         if not account:
             return False
-        if account == "codex:b" and (candidate.concrete_model, "codex:a") in credit_codex:
+        if account == "codex:b" and candidate.concrete_model in credit_codex_a:
             return True
-        if (candidate.concrete_model, account) in credit_codex:
+        if account == "codex:a" and candidate.concrete_model in credit_codex_a:
             return False
         if account == "codex:a" and (candidate.concrete_model, "codex:b") in funded:
             return True
@@ -2510,7 +2510,7 @@ def resolve_reviewer(
                     0 if prioritized else (1 if tier_for_candidate[candidate.name] <= 2 else 2),
                     result.suitability_rank or 0,
                     tier_for_candidate[candidate.name],
-                    result.credit is not None and candidate.route != "codex",
+                    result.credit is not None and codex_account_key(candidate) != "codex:a",
                 )
                 eligible_by_fit_and_tier.setdefault(fit_key, []).append((candidate, result, rung_index))
 

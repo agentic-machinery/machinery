@@ -373,10 +373,49 @@ def _has_agy_claude_probe(view: Mapping[str, Any], lane: str) -> bool:
     return False
 
 
-def _fresh_probe_record(info: Mapping[str, Any] | None) -> Mapping[str, Any] | None:
+def probe_timestamp_fresh(
+    info: Mapping[str, Any] | None,
+    *,
+    now: datetime | None = None,
+    max_age_s: float | None = None,
+) -> bool:
+    """Whether ``info``'s probe timestamp/age is still within ``max_age_s`` at ``now``.
+
+    Revalidates a recorded ``fetched_at`` against the current clock so a saved routing-budget
+    snapshot (e.g. ``--routing-snapshot-file``) cannot stay fresh past ``credit_max_age_s``
+    even when its stored ``age_s`` was small at capture time.
+    """
+    from lu_machinery.fleet import credit_lane
+
+    if not isinstance(info, Mapping):
+        return False
+    codexbar = info.get("codexbar")
+    probe = codexbar if isinstance(codexbar, Mapping) else {}
+    limit = max_age_s if max_age_s is not None else credit_lane.probe_max_age_s()
+    current = now or datetime.now(UTC)
+    raw_fetched = probe.get("fetched_at")
+    if raw_fetched is None:
+        raw_fetched = info.get("fetched_at")
+    if raw_fetched is not None:
+        parsed = credit_lane.utc_datetime(raw_fetched)
+        if parsed is None:
+            return False
+        age = (current - parsed).total_seconds()
+        return 0.0 <= age < limit
+    raw_age = probe.get("age_s") if "age_s" in probe else info.get("age_s")
+    if raw_age is not None:
+        age_val = _finite_pct(raw_age)
+        if age_val is None or not 0.0 <= age_val < limit:
+            return False
+    return True
+
+
+def _fresh_probe_record(
+    info: Mapping[str, Any] | None, *, now: datetime | None = None,
+) -> Mapping[str, Any] | None:
     """The lane's codexbar block when the probe is fresh, else None.
 
-    Missing, unknown, stale, or any freshness other than fresh is not a usable
+    Missing, unknown, stale, over-age, or any freshness other than fresh is not a usable
     meter. This is the same rule as the weekly plan reading.
     """
     if not info or info.get("status") == "unknown":
@@ -385,6 +424,8 @@ def _fresh_probe_record(info: Mapping[str, Any] | None) -> Mapping[str, Any] | N
     if not isinstance(codexbar, Mapping):
         return None
     if codexbar.get("stale") is not False or codexbar.get("freshness") != "fresh":
+        return None
+    if not probe_timestamp_fresh(info, now=now):
         return None
     return codexbar
 
@@ -435,7 +476,11 @@ def _window_used_pct(block: object) -> float | None:
 
 
 def _agy_claude_windows_used_pct(
-    view: Mapping[str, Any], keys: tuple[str, ...] = _AGY_CLAUDE_WINDOW_KEYS, lane: str = AGY_CLAUDE_WINDOW_LANE,
+    view: Mapping[str, Any],
+    keys: tuple[str, ...] = _AGY_CLAUDE_WINDOW_KEYS,
+    lane: str = AGY_CLAUDE_WINDOW_LANE,
+    *,
+    now: datetime | None = None,
 ) -> float | None:
     """The stricter fresh AGY Claude window of ``keys`` on ``lane``'s account, or None when the reading is unusable.
 
@@ -443,7 +488,7 @@ def _agy_claude_windows_used_pct(
     and the weekly window; the headroom stop then compares that used percent with its cap.
     """
     info = _agy_claude_record(view, lane)
-    if _fresh_probe_record(info) is None:
+    if _fresh_probe_record(info, now=now) is None:
         return None
     windows = info.get("claude_gpt_windows")
     if not isinstance(windows, Mapping):
@@ -607,6 +652,26 @@ def _bound_routing_view(account: ClaudeAccount | None, *, ready_wait: bool = Tru
     return claude_account_lane.bind_snapshot(data, account=account or claude_account_lane.no_claude_account())
 
 
+def _routing_budget_used_pct_from_view(
+    lane: str,
+    *,
+    account: ClaudeAccount | None,
+    view: Mapping[str, Any],
+    now: datetime | None = None,
+) -> float | None:
+    """Read ``lane``'s usage directly from an already-fetched routing-budget ``view``."""
+    from lu_machinery.fleet import claude_account_lane
+
+    if account is not None:
+        claude_account_lane.require_account(account)
+    elif lane == "claude":
+        return None
+    bound_view = claude_account_lane.bind_snapshot(
+        view, account=account or claude_account_lane.no_claude_account()
+    )
+    return _used_pct_from_view(bound_view, lane, account, now or datetime.now(UTC))
+
+
 def routing_budget_used_pct(
     lane: str,
     *,
@@ -628,19 +693,19 @@ def routing_budget_used_pct(
     """
     from lu_machinery.fleet import claude_account_lane
 
+    if view is not None:
+        return _routing_budget_used_pct_from_view(lane, account=account, view=view, now=now)
     if account is not None:
         claude_account_lane.require_account(account)
     elif lane == "claude":
         return None
-    if view is None:
-        bound_view = _bound_routing_view(account)
-    else:
-        bound_view = claude_account_lane.bind_snapshot(
-            view, account=account or claude_account_lane.no_claude_account()
-        )
+    bound_view = _bound_routing_view(account)
     if bound_view is None:
         return None
     return _used_pct_from_view(bound_view, lane, account, now or datetime.now(UTC))
+
+
+_DEFAULT_ROUTING_BUDGET_USED_PCT = routing_budget_used_pct
 
 
 def _used_pct_from_view(
@@ -661,7 +726,7 @@ def _used_pct_from_view(
     if lane == "claude" and account is not None:
         return claude_account_lane.account_weekly_used_pct(view, account=account)
     if lane in _AGY_CLAUDE_LANES:
-        return _agy_claude_windows_used_pct(view, agy_keys, lane)
+        return _agy_claude_windows_used_pct(view, agy_keys, lane, now=now)
     if lane in {"codex:a", "codex:b"}:
         accounts = view.get("codex_accounts")
         info = accounts.get(lane, {}) if isinstance(accounts, Mapping) else {}
@@ -669,7 +734,7 @@ def _used_pct_from_view(
         info = _agy_b_record(view)
     else:
         info = claude_account_lane.other_lane_record(view, lane)
-    probe = _fresh_probe_record(info)
+    probe = _fresh_probe_record(info, now=now)
     if probe is None:
         return None
     value = probe.get("weekly_used_pct")
@@ -709,15 +774,27 @@ def account_used_pct(
 
     Required: None names no account, so the claude lane then reads as unknown.
     When ``view`` is supplied (an already-fetched routing-budget snapshot),
-    reads that snapshot directly instead of performing a live Monitor request.
+    reads that snapshot directly instead of performing a live Monitor request,
+    while preserving 2-arg ``routing_budget_used_pct(lane, account=...)``
+    compatibility for downstream test stubs that wrap ``routing_budget_used_pct``.
     """
     if account is not None:
         from lu_machinery.fleet.claude_account_lane import require_account
 
         require_account(account)
-    if view is not None:
-        return functools.partial(routing_budget_used_pct, account=account, view=view)
-    return functools.partial(routing_budget_used_pct, account=account)
+    if view is None:
+        return functools.partial(routing_budget_used_pct, account=account)
+
+    def _read(lane: str, *, now: datetime | None = None) -> float | None:
+        if lane in _AGY_CLAUDE_LANES:
+            if _has_agy_claude_probe(view, lane):
+                return _routing_budget_used_pct_from_view(lane, account=account, view=view, now=now)
+            return routing_budget_used_pct(lane, account=account)
+        if routing_budget_used_pct is _DEFAULT_ROUTING_BUDGET_USED_PCT:
+            return _routing_budget_used_pct_from_view(lane, account=account, view=view, now=now)
+        return routing_budget_used_pct(lane, account=account)
+
+    return _read
 
 
 def policy_for_seat(
