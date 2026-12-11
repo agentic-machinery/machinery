@@ -83,11 +83,16 @@ def test_live_worker_shown_without_its_server() -> None:
     assert html.count('<td>starting-turn</td>') == 1
 
 
-def test_unobservable_server_rendered_as_zero_agents() -> None:
+def test_observer_fresh_reporter_and_missing_report_render_distinct_counts() -> None:
+    """Defect class: hiding the cause of unknown worker freshness makes a reporting fault look routine."""
+    observer = {"host_id": "observer", "freshness": "unknown", "workers_status": "reported",
+                "reason": "observer_only", "workers": []}
     reported_empty = {"host_id": "host-a", "freshness": "fresh", "workers_status": "reported", "workers": []}
-    unreported = {"host_id": "host-b", "freshness": "unknown", "workers_status": "unreported", "workers": []}
-    html = _render_worker_panel(reported_empty, unreported)
+    unreported = {"host_id": "host-b", "freshness": "unknown", "workers_status": "unreported",
+                  "reason": "worker_report_missing", "workers": []}
+    html = _render_worker_panel(observer, reported_empty, unreported)
+    assert '<td>observer</td><td data-label="Live agents" class="num">—</td><td data-label="Freshness">Observer only</td>' in html
     assert '<td>host-a</td><td data-label="Live agents" class="num">0</td><td data-label="Freshness">Fresh</td>' in html
-    assert '<td>host-b</td><td data-label="Live agents" class="num">Unknown</td><td data-label="Freshness">Unknown</td>' in html
+    assert '<td>host-b</td><td data-label="Live agents" class="num">Unknown</td><td data-label="Freshness" class="warn">Worker report missing (Infra)</td>' in html
     stale = _render_worker_panel(reported_empty, snapshot_state="stale")
     assert '<td>host-a</td><td data-label="Live agents" class="num">Unknown</td><td data-label="Freshness">Stale</td>' in stale

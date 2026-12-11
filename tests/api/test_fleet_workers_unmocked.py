@@ -158,6 +158,40 @@ def _placement_settings(path: Path, servers: tuple[str, ...]) -> None:
     path.chmod(0o600)
 
 
+def test_worker_freshness_explains_observer_only_and_missing_reports(tmp_path: Path, monkeypatch) -> None:
+    """Defect class: the same unknown freshness hides observer coverage and missing worker evidence."""
+    ctx = fixture_context(tmp_path)
+    (ctx.roots.batch_state_dir / "tasks").mkdir(parents=True)
+    settings = tmp_path / "placement.json"
+    _placement_settings(settings, ())
+    monkeypatch.setenv(placement.SETTINGS_ENV, str(settings))
+    monkeypatch.setenv("MONITOR_OCCUPANCY_HOST_IDS", "fixture-a=host-reported,fixture-b=host-missing")
+    upsert_report({
+        "host_id": "host-reported",
+        "collected_at": datetime.now(UTC).isoformat().replace("+00:00", "Z"),
+        "workers": [{"kind": "job", "agent": "codex", "id": "report-job", "state": "live", "age_s": 2}],
+    }, store=ctx.stores.report_store)
+
+    with _snapshot_client(ctx) as running:
+        response = running.get("/api/fleet/workers/v1")
+        missing_only = running.get("/api/fleet/workers/v1?host_id=host-missing")
+    assert response.status_code == missing_only.status_code == 200
+    payload = response.json()
+    observer = _host_by_id(payload, "cloud-observer")
+    assert (observer["worker_freshness"], observer["workers_status"], observer["reason"]) == (
+        "unknown", "reported", "observer_only",
+    )
+    reporter = _host_by_id(payload, "host-reported")
+    assert (reporter["worker_freshness"], reporter["workers_status"], reporter["reason"]) == ("fresh", "reported", None)
+    missing = _host_by_id(payload, "host-missing")
+    assert (missing["worker_freshness"], missing["workers_status"], missing["reason"]) == (
+        "unknown", "unreported", "worker_report_missing",
+    )
+    assert payload["counts"]["live"] == 1
+    assert "unreported:cloud-observer" not in payload["attention"]
+    assert missing_only.json()["attention"] == ["unreported:host-missing"]
+
+
 def test_workers_view_lists_every_configured_placement_server(tmp_path: Path, monkeypatch) -> None:
     """Defect class: a configured placement server is missing from ``hosts`` (its placed runs read as main's, or
     vanish), or unreadable placement settings silently read as no placement servers."""
