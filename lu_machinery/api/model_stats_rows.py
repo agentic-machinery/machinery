@@ -1033,22 +1033,25 @@ def review_summary(raw: bytes, *, allow_sample: bool = False, allow_markdown: bo
             # From the same findings as the counts, so the reader's check (one path per P0-P1 finding) always holds.
             paths = sorted(path_digest(finding.path) for finding in evidence.findings
                            if finding.priority in BLOCKING_PRIORITIES)
-            raw_findings = payload.get("findings") if isinstance(payload.get("findings"), list) else []
+            raw_findings_val = payload.get("findings")
+            raw_findings: list[Any] = raw_findings_val if isinstance(raw_findings_val, list) else []
             blocking_raw = [
                 f for f in raw_findings
                 if isinstance(f, Mapping) and f.get("priority") in BLOCKING_PRIORITIES
             ]
             blocking_with_fix = sum(
                 1 for f in blocking_raw
-                if isinstance(f.get("smallest_fix"), str) and bool(f["smallest_fix"].strip())
+                if isinstance((fix := f.get("smallest_fix")), str) and bool(fix.strip())
             )
-            return {
+            result: dict[str, Any] = {
                 "verdict": _RECORDED_VERDICTS[decision],
                 "priorities": dict(counts),
                 "blocking_paths": paths,
-                "blocking_total": len(blocking_raw),
-                "blocking_with_fix": blocking_with_fix,
             }
+            if blocking_raw:
+                result["blocking_total"] = len(blocking_raw)
+                result["blocking_with_fix"] = blocking_with_fix
+            return result
         if "verdict" in payload and "overall" not in payload and "schema_version" not in payload:
             recorded = _recorded_review(payload["verdict"])
             return recorded if recorded is not None else fail("bad_fields")
