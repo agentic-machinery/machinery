@@ -83,14 +83,17 @@ A value with whitespace is not known (an unquoted use would word-split).
 
 A top-level literal assignment between two ``&&`` operators (``a && S=/tmp/x && cp f "$S/"``)
 is known for the rest of that ``&&`` chain, pipelines included (#2497): a later element runs
-only after the assignment ran. It becomes unknown again at the first other control operator
-(``||``, ``;``, a newline, ``&``, a parenthesis), because a later statement may run after the
-chain stopped short of it.
+only after the assignment ran. It becomes unknown again at the first other top-level control
+operator (``||``, ``;``, a newline, ``&``), because a later statement may run after the chain
+stopped short of it. A negated element (``! export S=x``) never binds this way: the chain then
+goes on exactly when the assignment failed.
 
 A command word whose expansion is fully known is classified exactly like its literal
 spelling (#2497): ``P=/usr/bin/python3; "$P" …`` runs a program, as ``/usr/bin/python3 …``
 would, while ``E=export; $E X=1`` binds X. A command word holding an unknown expansion or a
-pattern may name ``export``, ``source`` or any builtin, so it makes every variable unknown.
+pattern may name ``export``, ``source`` or any builtin, and a known one naming a wrapper
+(``command``, ``builtin``, ``exec``, ``env`` …) runs a command the walk did not reach, so
+either makes every variable unknown.
 
 Everything else makes the variable UNKNOWN for the rest of the command, and
 UNKNOWN shadows the inherited environment (no fallback — ``HOME``, ``TMPDIR`` and
@@ -109,7 +112,9 @@ one literal value in the whole command.
 A path containing any unknown expansion is BLOCKED as
 ``unresolved_shell_variable``: the unknown value may be absolute, empty or hold
 ``..``, so no literal prefix proves it stays out of the primary. The refusal names the
-first unknown expansion and an accepted way to write the same file (#2497). ``git -C``
+first unknown expansion (for a relative target after ``cd``/``pushd``/``git -C`` to an
+unresolved directory, the expansion in that directory) and an accepted way to write the
+same file (#2497). ``git -C``
 directories and git pathspecs follow the same rule. Inherited variables that the
 command never assigns (other than ``HOME``, ``TMPDIR`` and ``LU_TASK_SCRATCH``) are
 unknown too.
@@ -876,6 +881,7 @@ class ShellWord(str):
     raw: str
     base: str | None
     decision_reason: str | None
+    cwd_source: Optional[ShellWord]  # noqa: UP045 - the unresolved cd/-C word behind an unknown base
     shell_redirect: bool
 
     def __new__(
@@ -890,6 +896,7 @@ class ShellWord(str):
         word.raw = text if raw is None else raw
         word.base = None
         word.decision_reason = None
+        word.cwd_source = None
         word.shell_redirect = shell_redirect
         return word
 
@@ -925,6 +932,8 @@ class ShellSegment(list):
         # Set when the segment's command is undecidable before any wrapper is read (`_timed_refusal`).
         self.refusal = refusal
         self.command_uv_env: str | None = None
+        # The unresolved ``cd``/``pushd`` word that left this segment's shell cwd unknown (#2497).
+        self.cwd_source: ShellWord | None = None
 
 
 Bindings = dict[str, Optional[str]]  # noqa: UP045 - Python 3.9 parser
@@ -1012,6 +1021,7 @@ class _Expander:
         self.uv_dir_bound = False  # the segment being built may see a bound UV_WORKING_DIR
         self.uv_env_file_bound = False  # ... or a bound UV_ENV_FILE
         self.timed = False  # the segment being built started with a ``time`` the expander removed
+        self.negated = False  # ... or with a ``!`` the expander removed
         self.refusal: Optional[str] = None  # noqa: UP045 - why that segment is undecidable
         if first is not None:
             self.first_opaque = first.opaque_seen
@@ -1120,9 +1130,12 @@ class _Expander:
         """Drop leading reserved words (tracking scope); return rest + loop header."""
         header = ""
         self.timed = False
+        self.negated = False
         i = 0
         while i < len(tokens):
             tok = tokens[i]
+            if tok == "!":
+                self.negated = True
             if tok in _COMPOUND_OPENERS:
                 self.frames.append("case" if tok == "case" else "compound")
                 if tok in ("for", "select"):
@@ -1166,7 +1179,9 @@ class _Expander:
         top_level = not self.frames and not self.poisoned
         unconditional = top_level and prev_op in _STATEMENT_START and next_op in _STATEMENT_END
         # ``a && S=x && b``: every later element of this ``&&`` chain runs only after S=x ran.
-        chained = top_level and prev_op == "&&" and next_op == "&&"
+        # A negated element (``! export S=x``) lets the chain go on exactly when it failed,
+        # for example on a readonly S, so it proves nothing about S.
+        chained = top_level and not self.negated and prev_op == "&&" and next_op == "&&"
         lead = 0
         while lead < len(body) and _ASSIGN_RE.match(body[lead]):
             lead += 1
@@ -1200,9 +1215,16 @@ class _Expander:
         args = body[idx + 1 :]
         if idx < len(body) and _DYNAMIC_NAME_RE.search(body[idx]):
             word = words[idx]
-            if word.unresolved_at is not None or not word or _DYNAMIC_NAME_RE.search(word):
+            if (
+                word.unresolved_at is not None
+                or not word
+                or _DYNAMIC_NAME_RE.search(word)
+                or Path(word).name in _PATH_WRAPPERS | {"builtin", "command", "exec"}
+            ):
                 # ``command $E X=1`` with an unknown E: the raw command word is an expansion
                 # or a pattern, so it may name ``export``, ``source`` or any builtin that binds.
+                # A known wrapper (``C=command; $C export X=1``) runs a command this walk did
+                # not reach, possibly a builtin in this shell, so it is just as opaque.
                 self._opaque()
                 return
             # ``P=/usr/bin/python3; "$P" …`` (#2497): a fully known command word is classified
@@ -2471,6 +2493,7 @@ def _writer_targets(
             target.base = redirect_cwd
             if redirect_cwd is None and not Path(target).is_absolute():
                 target.decision_reason = "undecidable_write_target_after_cd"
+                target.cwd_source = getattr(segment, "cwd_source", None)
     # A shell redirect is not an argv operand of tee/cp/etc. The redirected
     # file was already classified above; leaving `>` in argv makes a harmless
     # `tee /tmp/file >/dev/null` look like a write to a file named `>`.
@@ -2521,6 +2544,7 @@ def _writer_targets(
                 word = target if isinstance(target, ShellWord) else ShellWord(str(target))
                 if c_path and getattr(c_path, "unresolved_at", None) is not None and not Path(word).is_absolute():
                     word.decision_reason = "unresolved_shell_variable"
+                    word.cwd_source = c_path
                 word.base = str(git_base) if git_base is not None else None
                 targets.append(word)
     elif cmd in {"trap", "coproc"}:
@@ -2735,13 +2759,16 @@ def _segments_with_cwd(command: str, cwd: str | None, uv_env: object = _UV_DIR_I
     scope_cwds: dict[tuple[int, ...], str | None] = {(): cwd}
     scope_dirs: dict[tuple[int, ...], list[str | None]] = {(): []}
     scope_cdpath_empty: dict[tuple[int, ...], bool] = {(): False}
+    scope_sources: dict[tuple[int, ...], ShellWord | None] = {(): None}  # for refusal messages only
     for segment in _expanded_segments(command, inherit=inherit):
         scope = segment.scope
         if scope not in scope_cwds:
             scope_cwds[scope] = scope_cwds.get(scope[:-1], cwd)
             scope_dirs[scope] = list(scope_dirs.get(scope[:-1], []))
             scope_cdpath_empty[scope] = scope_cdpath_empty.get(scope[:-1], False)
+            scope_sources[scope] = scope_sources.get(scope[:-1])
         effective_cwd = scope_cwds[scope]
+        segment.cwd_source = scope_sources[scope] if effective_cwd is None else None
         argv = _without_redirects(segment)
         cmd, idx = _command_word(argv)
         isolated = segment.prev_op in {"|", "|&"} or segment.next_op in {"|", "|&", "&"} or _command_position(argv)[2]
@@ -2763,12 +2790,14 @@ def _segments_with_cwd(command: str, cwd: str | None, uv_env: object = _UV_DIR_I
                 or (not Path(path).is_absolute() and not str(path).startswith(("./", "../")) and not cdpath_empty_here)
             ):
                 scope_cwds[scope] = None
+                scope_sources[scope] = path if path is not None and path.unresolved_at is not None else None
             else:
                 scope_cwds[scope] = str(_resolve(path, effective_cwd or "/", expand_user=False).resolve())
         elif cmd == "popd" and not isolated:
             popped = scope_dirs[scope].pop() if scope_dirs[scope] else None
             if not stack_only:
                 scope_cwds[scope] = popped
+                scope_sources[scope] = None
         # Prefix assignments (``CDPATH= cmd``) affect only that command.
         # Conditional assignment may not run, so it can only invalidate a
         # known-empty binding; it cannot establish one for later commands.
@@ -2862,6 +2891,8 @@ def bash_write_targets(
                 and word.base is None
             ):
                 word.decision_reason = "undecidable_write_target_after_cd"
+                if shell_cwd is None:
+                    word.cwd_source = segment.cwd_source
             if word.base is None and word.decision_reason is None:
                 word.base = effective_cwd
             targets.append(word)
@@ -3068,6 +3099,7 @@ def bash_git_write_intents(
             intent["paths"] = []
             intent["allowlisted"] = False
         intent["segment_cwd"] = effective_cwd
+        intent["cwd_source"] = cwd_source  # the unresolved cd word when segment_cwd is unknown
         intent["git_options"] = git_options
         intent["git_environment"] = git_environment
         intent["git_config_redirected"] = config_redirected
@@ -3075,6 +3107,7 @@ def bash_git_write_intents(
 
     for segment, effective_cwd, _shell_cwd in segments:
         pathspec_from_file = False
+        cwd_source = getattr(segment, "cwd_source", None)
         segment = _without_redirects(segment)
         cmd, idx = _command_word(segment)
         if cmd in {"trap", "coproc"}:
@@ -3420,9 +3453,8 @@ def bash_git_write_intents(
     return intents
 
 
-def _block_git_mediated(summary: str, main_root: Path, reason: str, word: str = "") -> int:
+def _block_git_mediated(summary: str, main_root: Path, reason: str, hint: str = "") -> int:
     if reason == _UnresolvedWrite.reason or reason.startswith("undecidable_"):
-        hint = _unresolved_hint(word)
         sys.stderr.write(
             f"BLOCKED by guard-primary-checkout-write: cannot resolve the Git write target "
             f"[{reason}] (issue #5396). Use a literal target and a known working directory.\n"
@@ -3455,6 +3487,32 @@ _PARSE_FAILURE = "$__UNDECIDABLE_SHELL_PARSE__"  # `_tokenize` could not read th
 _UNRESOLVED_REF_RE = re.compile(r"\$\{[^}]*\}?|\$[A-Za-z_][A-Za-z0-9_]*|\$[0-9@*#?$!-]|\$\(|`|\$\[|~[^/]*")
 
 
+def _unresolved_ref(word: str) -> tuple[str, str]:
+    """The first unknown expansion in ``word`` as text to show, and as written."""
+    rest = str(word)[word.unresolved_at :]
+    match = _UNRESOLVED_REF_RE.match(rest)
+    ref = match.group(0) if match else rest[:2]
+    if ref in ("$", "$(", "`", "$["):
+        # The parser keeps only a bare ``$`` for a quoted ``"$(...)"`` it reads separately.
+        return "a command substitution ($(...) or backticks) or another computed value", ref
+    return ref, ref
+
+
+def _unknown_cwd_hint(source: Optional[ShellWord], subject: str, accepted: str) -> str:  # noqa: UP045
+    """Name what left ``subject``'s working directory unknown, and an accepted form (#2497)."""
+    if source is not None and getattr(source, "unresolved_at", None) is not None:
+        cause = (
+            f"an earlier cd, pushd or git -C went to '{source.raw}', and the guard cannot resolve "
+            f"{_unresolved_ref(source)[0]} in it"
+        )
+    else:
+        cause = "an earlier cd, pushd, popd, env -C or uv --directory left it unknown"
+    return (
+        f"The working directory for {subject} is unknown: {cause}. The guard cannot prove the write "
+        f"stays outside the protected primary checkout.\nAccepted: {accepted}."
+    )
+
+
 def _unresolved_hint(word: str) -> str:
     """Name a word's first unknown expansion and one accepted way to write the same file (#2497)."""
     text = str(word)
@@ -3468,11 +3526,8 @@ def _unresolved_hint(word: str) -> str:
             "reads), so it cannot tell which file the command writes. Fix the quoting or split the "
             "command, and write to a literal path inside your task worktree or task scratch."
         )
-    match = _UNRESOLVED_REF_RE.match(rest)
-    ref = match.group(0) if match else rest[:2]
-    if ref in ("$", "$(", "`", "$["):
-        # The parser keeps only a bare ``$`` for a quoted ``"$(...)"`` it reads separately.
-        ref = "a command substitution ($(...) or backticks) or another computed value"
+    ref, raw_ref = _unresolved_ref(word)
+    if ref != raw_ref:
         example = ""
     else:
         name = re.match(r"\$\{?([A-Za-z_][A-Za-z0-9_]*)", ref)
@@ -3559,6 +3614,13 @@ def _bash_path_decision(word: str, base: str, wc, main_root: Path) -> object:
         return _UnresolvedWrite(word)
     reason = getattr(word, "decision_reason", None)
     if reason is not None:
+        if reason == "undecidable_write_target_after_cd" or getattr(word, "cwd_source", None) is not None:
+            accepted = (
+                "write to an absolute path inside your task worktree or task scratch, for example "
+                f"'<absolute task directory>/{word}'"
+            )
+            subject = f"the relative write target '{word}'"
+            return _UndecidableWrite(reason, _unknown_cwd_hint(getattr(word, "cwd_source", None), subject, accepted))
         return _UndecidableWrite(reason, "Use a literal target and a known working directory.")
     if re.search(r"[*?\[\]{}]", word):
         parts = Path(word).parts
@@ -3592,10 +3654,10 @@ def _label(word: str) -> str:
     return word if raw == word else f"{raw}→{word}"
 
 
-def _block_uncertain(reason: str) -> int:
+def _block_uncertain(reason: str, hint: str = "") -> int:
     sys.stderr.write(
         f"BLOCKED by guard-primary-checkout-write: cannot classify a possible primary write [{reason}]. "
-        "Use a literal target from a known dispatch worktree cwd.\n"
+        "Use a literal target from a known dispatch worktree cwd.\n" + (f"\n{hint}\n" if hint else "")
     )
     return 2
 
@@ -3870,12 +3932,16 @@ def _main(payload: dict | None) -> int:
                     return _block_uncertain("undecidable_git_apply_unsafe_paths")
                 unresolved = [option for option in options if getattr(option, "unresolved_at", None) is not None]
                 if unresolved:
-                    return _block_git_mediated(
-                        summary, protected_roots[0], reason="unresolved_shell_variable", word=unresolved[0]
-                    )
+                    hint = _unresolved_hint(unresolved[0])
+                    return _block_git_mediated(summary, protected_roots[0], "unresolved_shell_variable", hint)
                 segment_cwd = intent.get("segment_cwd", cwd)
                 if not isinstance(segment_cwd, str):
-                    return _block_uncertain("undecidable_git_cwd_after_cd")
+                    hint = _unknown_cwd_hint(
+                        intent.get("cwd_source"),
+                        f"'{summary}'",
+                        "run it with git -C <absolute task worktree> from a known directory",
+                    )
+                    return _block_uncertain("undecidable_git_cwd_after_cd", hint)
                 if protected_targets is None:
                     # Protected roots are resolved once per command so a linked worktree
                     # of one configured protected root is not misclassified as a foreign
@@ -3895,14 +3961,14 @@ def _main(payload: dict | None) -> int:
                         for base in output_bases:
                             decision = _bash_path_decision(raw, base, wc, intent_root)
                             if not decision.allowed:
-                                return _block_git_mediated(summary, intent_root, reason=decision.reason, word=raw)
+                                return _block_git_mediated(summary, intent_root, decision.reason, decision.message)
                     if not wc.is_protected_branch(intent_root):
                         continue
                     if intent.get("kind") == "worktree_remove":
                         for raw in intent.get("paths") or []:
                             decision = _bash_path_decision(raw, str(git_cwd), wc, intent_root)
                             if not decision.allowed:
-                                return _block_git_mediated(summary, intent_root, reason=decision.reason, word=raw)
+                                return _block_git_mediated(summary, intent_root, decision.reason, decision.message)
                         continue
                     # Git mutates the work tree, not its cwd: a cwd inside a dispatch
                     # worktree can still select the primary (`--work-tree`), and a
@@ -3940,7 +4006,7 @@ def _main(payload: dict | None) -> int:
                             return _block_git_mediated(summary, intent_root, reason="git_pathspec_magic")
                         decision = _bash_path_decision(raw, str(git_cwd), wc, intent_root)
                         if not decision.allowed:
-                            return _block_git_mediated(summary, intent_root, reason=decision.reason, word=raw)
+                            return _block_git_mediated(summary, intent_root, decision.reason, decision.message)
         except Exception:
             return _block_uncertain("undecidable_git_target")
 

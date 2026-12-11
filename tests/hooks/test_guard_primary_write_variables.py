@@ -141,7 +141,12 @@ def test_provably_safe_variable_target_is_not_refused(repo: Path, outside: Path,
         "if true && S=<out> && cmd; then echo x > $S/curriculum/tracked.md; fi",
         "true && S=<out> && for f in x y; do echo x > $S/curriculum/tracked.md; S=<primary>; done",
         "true && local S=<out> && echo x > $S/curriculum/tracked.md",
-        # A command word that may rebind variables.
+        # A negated element lets the chain go on when its assignment failed (readonly S).
+        "readonly S=<primary>; true && ! export S=<out> && echo x > $S/curriculum/tracked.md",
+        "readonly S=<primary>; true && ! S=<out> && echo x > $S/curriculum/tracked.md",
+        # A command word that may rebind variables, including a known wrapper around a builtin.
+        "C=command; S=<out>; $C export S=<primary>; echo x > $S/curriculum/tracked.md",
+        "C=builtin; S=<out>; $C read S < f; echo x > $S/curriculum/tracked.md",
         "E=eval; S=<out>; $E 'S=<primary>'; echo x > $S/curriculum/tracked.md",
         "E=read; S=<out>; $E S; echo x > $S/curriculum/tracked.md",
         "E=; S=<out>; $E export S=<primary>; echo x > $S/curriculum/tracked.md",
@@ -197,6 +202,35 @@ def test_refusal_names_the_unresolved_variable_and_an_accepted_form(
     assert "Accepted: spell the path literally inside your task worktree or task scratch" in result.stderr
     if example is not None:
         assert f"for example {example.replace('<out>', str(outside))}" in result.stderr
+
+
+@pytest.mark.parametrize(
+    ("command", "target"),
+    [
+        ('d=$(pwd); cd "$d" && echo x > release.log', "release.log"),
+        ('pushd "$d"; cp a release.txt', "release.txt"),
+        ('for d in a; do git -C "$d" archive -o release.tar HEAD; done', "release.tar"),
+    ],
+)
+def test_unknown_working_directory_refusal_names_its_variable(repo: Path, outside: Path, command: str, target: str):
+    """Defect class: a relative write after ``cd``/``pushd``/``git -C`` to an unresolved directory is
+    refused without naming the directory variable or an accepted form (#2497 AC-02)."""
+    result = _bash(repo, outside, command)
+    assert result.returncode == 2, result.stderr
+    assert "went to '$d', and the guard cannot resolve $d in it" in result.stderr
+    assert (
+        "Accepted: write to an absolute path inside your task worktree or task scratch, "
+        f"for example '<absolute task directory>/{target}'"
+    ) in result.stderr
+
+
+def test_git_refusal_after_unresolved_cd_names_its_variable(repo: Path, outside: Path):
+    """Defect class: a Git write after ``cd`` to an unresolved directory hides the directory variable."""
+    result = _bash(repo, outside, 'cd "$d"; git add f')
+    assert result.returncode == 2, result.stderr
+    assert "[undecidable_git_cwd_after_cd]" in result.stderr
+    assert "went to '$d', and the guard cannot resolve $d in it" in result.stderr
+    assert "Accepted: run it with git -C <absolute task worktree>" in result.stderr
 
 
 def test_git_refusal_names_the_unresolved_variable(repo: Path, outside: Path):
