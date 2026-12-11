@@ -1744,7 +1744,7 @@ def test_projection_location_matrix(
 
     if case_id == "separate_default":
         explicit_config = False
-        config_dir = binding_dir / "config"
+        config_dir = tmp_path / "implicit-config"
         config_dir.mkdir(mode=0o755)
     elif case_id == "separate_explicit_binding_user":
         explicit_binding = True
@@ -1959,6 +1959,18 @@ def test_projection_location_matrix(
         expected_dirs = {binding_dir, selector_dir}
         if config_dir is not None:
             expected_dirs.add(config_dir)
+        if case_id.startswith("separate_"):
+            assert config_dir is not None
+            roots = (binding_dir, selector_dir, config_dir)
+            assert len(set(roots)) == 3
+            assert all(
+                not right.is_relative_to(left)
+                for i, left in enumerate(roots)
+                for j, right in enumerate(roots)
+                if i != j
+            )
+            assert len(tmpfs_targets) == 3
+            assert all(op[0] != "--dir" for op in ops)
         assert set(tmpfs_targets) == expected_dirs
         assert set(remount_targets) == expected_dirs
 
