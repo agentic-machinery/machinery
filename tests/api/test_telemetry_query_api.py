@@ -728,3 +728,140 @@ assert.match(xssHtml, /&lt;img src=x onerror=alert\(1\)&gt;/);
         timeout=30,
     )
     assert ran.returncode == 0, ran.stdout + ran.stderr
+
+
+def test_telemetry_page_failure_first_source_age_unknown_and_gemini_labels() -> None:
+    """Defect class: telemetry.html buries failures below a blank picker, wraps 6 pipeline stages onto a
+    5-column grid, hides source/age metadata, coerces missing counts to 0, or prints raw 'agy' / 'Slice 4' labels."""
+    dashboards = machinery_path("api/dashboards")
+    html = (dashboards / "telemetry.html").read_text(encoding="utf-8")
+
+    # Layout order: What failed (#errors) leads before Task trace (#picker) and Recent tasks (#tasks).
+    errors_pos = html.index('id="errors"')
+    picker_pos = html.index('id="picker"')
+    tasks_pos = html.index('id="tasks"')
+    assert errors_pos < picker_pos < tasks_pos
+    assert "repeat(6, minmax(0, 1fr))" in html
+    assert "repeat(5, minmax(0, 1fr))" not in html
+    assert "Slice 4" not in html
+
+    node_script = r"""
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const path = require('node:path');
+const M = require(process.argv[1]);
+const html = fs.readFileSync(path.join(path.dirname(process.argv[1]), 'telemetry.html'), 'utf8');
+const marker = '<script src="/machinery.js"></script>';
+const after = html.slice(html.indexOf(marker) + marker.length);
+const inline = after.slice(after.indexOf('<script>') + '<script>'.length, after.indexOf('</script>'));
+const body = inline.slice(0, inline.indexOf('\nbindTelemetryPage();'));
+const ui = new Function('Machinery', body + '\nreturn {state, renderTrace, renderTasks, renderErrors, renderDeployCheck, displayAgent};')(M);
+
+// 1. Source, denominator, and age shown on errors; missing delegated/unknown stay unknown (never 0).
+const errorsDoc = {
+  caller_scope: 'trusted',
+  provenance: {source: ['telemetry-event.v2:public']},
+  freshness: {events_last_ts: '2026-12-11T10:00:00+00:00'},
+  denominators: {events_considered: 42, log_complete: true},
+  result: {
+    failures_by_stage: {admission: 2, ci: 1},
+    failures_by_code: {'admission:admission_capacity': 2, 'ci:failure': 1},
+    unknown_by_stage: {ci: 1},
+    unknown_by_reason: {missing_junit: 1},
+    review_outcomes: {approved: 3},
+    delegated: null,
+    failures: [
+      {ts: '2026-12-11T10:00:00+00:00', stage: 'admission', event_type: 'task.settled', outcome: 'failed', task_id: 't-adm', agent: 'agy', model: 'gemini-4-neon', never_started_reason: 'admission_capacity'},
+      {ts: '2026-12-11T09:59:00+00:00', stage: 'ci', event_type: 'ci.result', outcome: 'failed', task_id: 't-ci', conclusion: 'failure'},
+    ],
+  },
+};
+const errHtml = ui.renderErrors(errorsDoc, null, null, null);
+assert.match(errHtml, /Source: telemetry-event\.v2:public/);
+assert.match(errHtml, /Considered: 42 events/);
+assert.match(errHtml, /Latest event: 2026-12-11 10:00Z/);
+assert.match(errHtml, /missing_junit/);
+assert.match(errHtml, /<li><span>delegated<\/span><span class="val">unknown<\/span><\/li>/);
+assert.match(errHtml, /Gemini \/ gemini-4-neon/);
+assert.doesNotMatch(errHtml, /agy \/ gemini-4-neon/);
+
+// 2. Stage and failure-code click filters narrow the failures table cleanly.
+const ciOnlyHtml = ui.renderErrors(errorsDoc, null, null, null, {stage: 'ci'});
+assert.match(ciOnlyHtml, /Filtered by stage: CI/);
+assert.match(ciOnlyHtml, /t-ci/);
+assert.doesNotMatch(ciOnlyHtml, /t-adm/);
+
+const codeOnlyHtml = ui.renderErrors(errorsDoc, null, null, null, {code: 'admission:admission_capacity'});
+assert.match(codeOnlyHtml, /Filtered by code: admission:admission_capacity/);
+assert.match(codeOnlyHtml, /t-adm/);
+assert.doesNotMatch(codeOnlyHtml, /t-ci/);
+
+// 3. Missing review_rounds renders unknown (never 0) and raw 'agy' displays as Gemini while staying searchable.
+const tasksDoc = {
+  caller_scope: 'trusted',
+  provenance: {source: ['telemetry-event.v2:public']},
+  freshness: {},
+  denominators: {events_considered: 1, log_complete: true},
+  result: {
+    total_tasks: 1,
+    tasks_truncated: false,
+    tasks: [{
+      task_id: 't-gem',
+      last_ts: '2026-12-11T10:00:00+00:00',
+      host_id: 'host-a',
+      visibility: 'public',
+      repo: 'machinery',
+      agent: 'agy',
+      model: 'gemini-4-neon',
+      stages: {run: 'ok'},
+      review_rounds: null,
+      status: 'done',
+    }],
+  },
+};
+const tasksHtml = ui.renderTasks(tasksDoc, null, {search: 'gemini', mode: 'all'});
+assert.match(tasksHtml, /Age: unknown/);
+assert.match(tasksHtml, /Gemini \/ gemini-4-neon/);
+assert.match(tasksHtml, /<td[^>]*class="muted"[^>]*>unknown<\/td>/);
+assert.doesNotMatch(tasksHtml, /<td[^>]*class="num"[^>]*>0<\/td>/);
+assert.match(ui.renderTasks(tasksDoc, null, {search: 'agy', mode: 'all'}), /t-gem/);
+
+// 4. Missing candidate_only_failures and deploy judged/failed stay unknown (never 0).
+const traceUnknownHtml = ui.renderTrace(
+  {
+    caller_scope: 'trusted',
+    provenance: {source: ['telemetry-event.v2:public']},
+    freshness: {events_last_ts: '2026-12-11T10:00:00+00:00'},
+    result: {task_id: 't-tr', stages: {run: 'ok'}, failed_stage: null, unknown_stages: [], prs: [{repo: 'pub', number: 7}], timeline: []},
+  },
+  null,
+  {
+    taskId: 't-tr',
+    triggersDoc: {
+      result: {
+        heads: [{head_sha: 'a'.repeat(40), evidence: 'exact_pass', review_rounds: [], ci_runs: 1, ci_bindings: {exact: 1}, triggering_runs: [], candidate_only_failures: null}],
+      },
+    },
+  },
+);
+assert.match(traceUnknownHtml, /Source: telemetry-event\.v2:public/);
+assert.match(traceUnknownHtml, /data-label="Candidate-only failures" class="muted">unknown<\/td>/);
+
+const deployUnknownHtml = ui.renderDeployCheck({
+  caller_scope: 'trusted',
+  provenance: {source: ['telemetry-event.v2:public']},
+  generated_at: '2026-12-11T10:05:00+00:00',
+  result: {verdict: 'insufficient_data', live_revision: null, live_revision_state: 'unknown', min_samples: 5, baseline: {}, after: {}, new_failure_codes: []},
+}, null);
+assert.match(deployUnknownHtml, /Source: telemetry-event\.v2:public/);
+assert.match(deployUnknownHtml, /data-label="Judged" class="muted">unknown<\/td>/);
+assert.match(deployUnknownHtml, /data-label="Failed" class="muted">unknown<\/td>/);
+"""
+    ran = subprocess.run(
+        ["node", "-e", node_script, str(dashboards / "machinery.js")],
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=30,
+    )
+    assert ran.returncode == 0, ran.stdout + ran.stderr

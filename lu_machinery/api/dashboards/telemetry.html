@@ -50,8 +50,8 @@
   button.link-btn:hover { opacity: 0.82; }
   .pipeline {
     display: grid;
-    grid-template-columns: repeat(5, minmax(0, 1fr));
-    gap: 8px 20px;
+    grid-template-columns: repeat(6, minmax(0, 1fr));
+    gap: 8px 18px;
     margin: 10px 0 12px;
   }
   .pstage {
@@ -116,7 +116,7 @@
   }
   .summary-grid {
     display: grid;
-    grid-template-columns: repeat(auto-fit, minmax(min(100%, 240px), 1fr));
+    grid-template-columns: repeat(auto-fit, minmax(min(100%, 340px), 1fr));
     gap: 10px;
     margin: 8px 0 12px;
   }
@@ -137,7 +137,51 @@
   .callout.warn { border-color: var(--warn); }
   .callout.bad { border-color: var(--bad); }
   .callout.ok { border-color: var(--ok); }
-  @media (max-width: 900px) {
+  .kpi-strip {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(min(100%, 200px), 1fr));
+    gap: 10px;
+    margin: 8px 0 12px;
+  }
+  .kpi-card {
+    border: 1px solid var(--line);
+    border-left-width: 3px;
+    border-radius: 8px;
+    padding: 8px 11px;
+    background: var(--bg);
+    min-width: 0;
+  }
+  .kpi-card.bad { border-left-color: var(--bad); }
+  .kpi-card.warn { border-left-color: var(--warn); }
+  .kpi-card.ok { border-left-color: var(--ok); }
+  .kpi-label { font-size: 12px; color: var(--muted); }
+  .kpi-val { font-size: 22px; font-weight: 700; font-variant-numeric: tabular-nums; line-height: 1.25; margin: 2px 0; }
+  .kpi-sub { font-size: 12px; color: var(--muted); overflow-wrap: anywhere; }
+  .source-meta { font-size: 12px; color: var(--muted); margin: 0 0 8px; overflow-wrap: anywhere; }
+  .kv-list button.kv-btn {
+    display: flex;
+    flex-direction: column;
+    gap: 3px;
+    width: 100%;
+    font: inherit;
+    color: inherit;
+    background: transparent;
+    border: 1px solid transparent;
+    border-radius: 5px;
+    padding: 3px 5px;
+    margin: 0 -5px;
+    cursor: pointer;
+    text-align: left;
+  }
+  .kv-list button.kv-btn:hover { background: var(--soft); border-color: var(--line); }
+  .kv-list button.kv-btn.active { background: var(--soft); border-color: var(--link); }
+  .kv-btn-row { display: flex; justify-content: space-between; gap: 8px; width: 100%; }
+  .kv-bar { display: block; height: 4px; width: 100%; background: var(--line); border-radius: 2px; overflow: hidden; }
+  .kv-bar > span { display: block; height: 100%; background: var(--bad); border-radius: 2px; }
+  .filter-bar { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; margin: 6px 0 8px; font-size: 13px; }
+  .controls-bar { padding-bottom: 10px; }
+  .controls-bar .controls { margin: 0; }
+  @media (max-width: 960px) {
     .pipeline { grid-template-columns: 1fr; gap: 6px; }
     .pstage + .pstage::before { content: "↓"; left: 50%; top: -14px; transform: translateX(-50%); font-size: 13px; }
     .pstage + .pstage { margin-top: 8px; }
@@ -150,7 +194,7 @@
   <div class="header-top">
     <div class="title">
       <h1>Telemetry</h1>
-      <p class="purpose">Per-task Slice 4 trace timeline (admission, run settlement with agent/model, review rounds, CI and merge-group attempts), window errors and refusals, deploy regression checks, and Grafana/Loki links.</p>
+      <p class="purpose">What failed, where, and why across the selected window, with drill-down to any task timeline, CI test failures, deploy regression checks, and weekly process health.</p>
     </div>
     <div class="header-utils">
       <nav class="sites" id="machinery-sites" aria-label="Sites"></nav>
@@ -167,8 +211,7 @@
   </div>
 </header>
 <main id="main" tabindex="-1">
-  <section class="wide" id="picker">
-    <h2>Task trace &amp; window <span class="age" id="telemetry-age">Loading…</span></h2>
+  <section class="wide controls-bar" id="controls" aria-label="Telemetry window and task filter">
     <p id="telemetry-status" class="visually-hidden" aria-live="polite" aria-atomic="true"></p>
     <form id="trace-form" class="controls" method="get" action="/telemetry">
       <label>Window
@@ -186,14 +229,23 @@
         </select>
       </label>
       <label>Task ID
-        <input id="task-id-input" class="task-input" type="text" name="task_id" autocomplete="off" placeholder="Pick below or enter a task id">
+        <input id="task-id-input" class="task-input" type="text" name="task_id" autocomplete="off" placeholder="Click any task below or enter a task id">
       </label>
       <div class="btn-row">
         <button type="submit" class="primary">Inspect task</button>
         <button type="button" class="retry" id="clear-task">Clear task</button>
       </div>
     </form>
-    <div id="trace-content">Select a task below or enter a task ID above to inspect its timeline.</div>
+  </section>
+
+  <section class="wide stacked" id="errors">
+    <h2>What failed, where, and why <span class="age" id="errors-age">Loading…</span></h2>
+    <div id="errors-content">Loading…</div>
+  </section>
+
+  <section class="wide" id="picker">
+    <h2>Task trace drill-down <span class="age" id="telemetry-age">Select a task</span></h2>
+    <div id="trace-content">Select a task above or below, or enter a task ID to inspect its timeline.</div>
   </section>
 
   <section class="wide stacked" id="tasks">
@@ -212,11 +264,6 @@
       </label>
     </div>
     <div id="tasks-content">Loading…</div>
-  </section>
-
-  <section class="wide stacked" id="errors">
-    <h2>Errors &amp; admission refusals <span class="age" id="errors-age">Loading…</span></h2>
-    <div id="errors-content">Loading…</div>
   </section>
 
   <section class="wide" id="deploy">
@@ -247,7 +294,7 @@
 <script src="/machinery.js"></script>
 <script>
 "use strict";
-const {API_TIMEOUT_MS, escapeHtml, toDate, utc, relative, table, td, text, chip, clockUtc, initChrome} = Machinery;
+const {API_TIMEOUT_MS, escapeHtml, toDate, utc, plainAge, relative, table, td, text, chip, clockUtc, initChrome} = Machinery;
 
 const API_TASKS = "/api/telemetry/v1/tasks";
 const API_TRACE = "/api/telemetry/v1/trace";
@@ -279,10 +326,83 @@ const BUSY_RETRY_LIMIT = 2;
 const TIME_PAD_MS = 5 * 60 * 1000;
 const DEFAULT_LOKI_SELECTOR = '{job=~".+"}';
 
+const AGENT_DISPLAY = {
+  agy: "Gemini",
+  claude: "Claude",
+  codex: "Codex",
+  opencode: "OpenCode",
+  grok: "Grok",
+  cursor: "Cursor",
+};
+
+function displayAgent(agent) {
+  if (typeof agent !== "string" || !agent) return null;
+  const key = agent.trim().toLowerCase();
+  return Object.hasOwn(AGENT_DISPLAY, key) ? AGENT_DISPLAY[key] : agent;
+}
+
+function formatSourceList(docs) {
+  const seen = new Set();
+  for (const doc of docs) {
+    const src = doc?.provenance?.source;
+    if (Array.isArray(src)) {
+      for (const item of src) if (typeof item === "string" && item) seen.add(item);
+    } else if (typeof src === "string" && src) {
+      seen.add(src);
+    }
+  }
+  return seen.size ? [...seen].join(", ") : "source unknown";
+}
+
+function ageFromTimestamp(ts, nowMs = Date.now()) {
+  const dt = toDate(ts);
+  if (!dt) return null;
+  const ageS = Math.max(0, (nowMs - dt.getTime()) / 1000);
+  return plainAge(ageS);
+}
+
+function sectionAgeLabel(doc, fallback = "No reading", nowMs = Date.now()) {
+  if (!doc) return fallback;
+  const ts = doc.freshness?.events_last_ts || doc.generated_at || null;
+  const ageText = ageFromTimestamp(ts, nowMs);
+  if (doc.freshness?.events_last_ts) {
+    return `Latest event ${utc(doc.freshness.events_last_ts)}${ageText ? ` (${ageText})` : ""}`;
+  }
+  if (doc.generated_at) {
+    return `Checked ${utc(doc.generated_at)}${ageText ? ` (${ageText})` : ""} · no events in window`;
+  }
+  return "Source age unknown";
+}
+
+function renderSourceMeta(doc, extraDocs = [], nowMs = Date.now()) {
+  if (!doc || typeof doc !== "object") return "";
+  const docs = [doc, ...extraDocs.filter(Boolean)];
+  const source = formatSourceList(docs);
+  const parts = [`Source: ${source}`];
+  const considered = doc.denominators?.events_considered;
+  if (typeof considered === "number" && Number.isFinite(considered)) {
+    parts.push(`Considered: ${considered.toLocaleString()} event${considered === 1 ? "" : "s"}`);
+  }
+  const latestTs = doc.freshness?.events_last_ts;
+  if (latestTs) {
+    const age = ageFromTimestamp(latestTs, nowMs);
+    parts.push(`Latest event: ${utc(latestTs)}${age ? ` (${age})` : ""}`);
+  } else if (doc.generated_at) {
+    const age = ageFromTimestamp(doc.generated_at, nowMs);
+    parts.push(`Snapshot: ${utc(doc.generated_at)}${age ? ` (${age})` : ""}`);
+  } else {
+    parts.push("Age: unknown");
+  }
+  if (doc.caller_scope) parts.push(`Scope: ${doc.caller_scope}`);
+  return `<p class="source-meta">${escapeHtml(parts.join(" · "))}</p>`;
+}
+
 const state = {
   hours: DEFAULT_HOURS,
   taskId: "",
   hostId: "",
+  failureStage: "",
+  failureCode: "",
   tasksDoc: null,
   tasksError: null,
   tasksPageError: null,
@@ -531,9 +651,9 @@ function renderEntryDetails(entry) {
   const parts = [];
   if (entry.status) parts.push(`status=${entry.status}`);
   if (entry.never_started_reason) parts.push(`refusal=${entry.never_started_reason}`);
-  else if (entry.stage === "admission") parts.push("refusal=unknown (unreadable)");
+  else if (entry.stage === "admission" && entry.outcome !== "ok") parts.push("refusal=unknown (unreadable)");
   if (entry.agent || entry.model) {
-    parts.push([entry.agent, entry.model].filter(Boolean).join(" / "));
+    parts.push([displayAgent(entry.agent), entry.model].filter(Boolean).join(" / "));
   }
   if (entry.review_round !== undefined && entry.review_round !== null) {
     parts.push(`round R${entry.review_round}`);
@@ -646,7 +766,9 @@ function renderTriggersSubpanel(doc, err, repo, pr) {
       td(`<span class="badge ${evTone}">${escapeHtml(head.evidence)}</span>`),
       text(`${head.ci_runs} (${bindings})`),
       td(triggers),
-      text(head.candidate_only_failures ?? 0, "num"),
+      typeof head.candidate_only_failures === "number" && Number.isFinite(head.candidate_only_failures)
+        ? text(head.candidate_only_failures, "num")
+        : text("unknown", "muted"),
     ];
   });
   return `<div class="subpanel"><h3>${escapeHtml(heading)}</h3>`
@@ -691,7 +813,7 @@ function renderTrace(traceDoc, traceError, options = {}) {
   const windowDoc = options.windowDoc ?? state.tasksDoc?.window ?? null;
 
   if (!taskId) {
-    return '<p class="muted">Pick a task from <b>Recent tasks</b> or <b>Errors &amp; admission refusals</b>, or enter a task ID above to inspect its timeline.</p>'
+    return '<p class="muted">Click any task in <b>What failed, where, and why</b> or <b>Recent tasks</b>, or enter a task ID above to inspect its full 6-stage timeline.</p>'
       + renderObservabilityBox(obs, {...timeRangeForTimeline([], windowDoc), tasksError: options.tasksError ?? state.tasksError});
   }
   if (traceError) {
@@ -777,7 +899,8 @@ function renderTrace(traceDoc, traceError, options = {}) {
   const timelineHtml = `<h3>Timeline (${timeline.length} event${timeline.length === 1 ? "" : "s"})</h3>`
     + table(["Time (UTC)", "Server", "Stage", "Event", "Outcome", "Details", "Trace / Span"], rows, true);
 
-  return meta
+  return renderSourceMeta(traceDoc)
+    + meta
     + renderLogCompletenessNote(traceDoc)
     + truncated
     + pipelineHtml
@@ -799,13 +922,13 @@ function renderTasks(doc, err, filter = {}) {
     if (mode === "refused" && !item.never_started_reason && item.stages?.admission !== "failed") return false;
     if (mode === "reviewed" && !(item.review_rounds > 0)) return false;
     if (search) {
-      const hay = [item.task_id, item.requested_task_id, item.repo, item.agent, item.model, item.status, item.never_started_reason, item.failed_stage, item.pr != null ? `#${item.pr}` : ""]
+      const hay = [item.task_id, item.requested_task_id, item.repo, item.agent, displayAgent(item.agent), item.model, item.status, item.never_started_reason, item.failed_stage, item.pr != null ? `#${item.pr}` : ""]
         .filter(Boolean).join(" ").toLowerCase();
       if (!hay.includes(search)) return false;
     }
     return true;
   });
-  const notes = [renderLogCompletenessNote(doc)];
+  const notes = [renderSourceMeta(doc), renderLogCompletenessNote(doc)];
   if (doc.result.tasks_truncated) {
     notes.push(`<p class="muted">Loaded ${allTasks.length} of ${escapeHtml(doc.result.total_tasks)} tasks. Filters apply to loaded tasks.</p>`);
   }
@@ -843,9 +966,11 @@ function renderTasks(doc, err, filter = {}) {
       text(item.host_id || "unknown"),
       td(`<span class="badge ${item.visibility === "private" ? "info" : "muted"}">${escapeHtml(item.visibility)}</span>`),
       text(item.repo ? `${item.repo}${item.pr != null ? `#${item.pr}` : ""}` : null),
-      text([item.agent, item.model].filter(Boolean).join(" / ") || null),
+      text([displayAgent(item.agent), item.model].filter(Boolean).join(" / ") || null),
       td(stageBadges || '<span class="muted">—</span>'),
-      text(item.review_rounds ?? 0, "num"),
+      typeof item.review_rounds === "number" && Number.isFinite(item.review_rounds)
+        ? text(item.review_rounds, "num")
+        : text("unknown", "muted"),
       text(statusText, statusCls),
     ];
   });
@@ -877,13 +1002,110 @@ function totalFailureCount(errRes) {
   return Array.isArray(errRes.failures) ? errRes.failures.length : null;
 }
 
-function renderErrors(errorsDoc, errorsError, capacityDoc, capacityError) {
+function sumNumericValues(obj) {
+  if (!obj || typeof obj !== "object") return null;
+  let total = 0;
+  let sawNumber = false;
+  for (const value of Object.values(obj)) {
+    if (typeof value === "number" && Number.isFinite(value) && value >= 0) {
+      total += value;
+      sawNumber = true;
+    }
+  }
+  return sawNumber || Object.keys(obj).length === 0 ? total : null;
+}
+
+function renderFilterableKvCard(title, obj, options = {}) {
+  const {emptyText = "None observed.", attr = "", active = "", labelFor = k => k, maxItems = 12} = options;
+  if (obj === null || obj === undefined) {
+    return `<div class="summary-card"><h3>${escapeHtml(title)}</h3><p class="muted">Unknown.</p></div>`;
+  }
+  const entries = Object.entries(obj)
+    .filter(([, v]) => typeof v === "number" && Number.isFinite(v) && v >= 0)
+    .sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]));
+  if (!entries.length) {
+    return `<div class="summary-card"><h3>${escapeHtml(title)}</h3><p class="muted">${escapeHtml(emptyText)}</p></div>`;
+  }
+  const maxVal = Math.max(1, entries[0][1]);
+  const totalVal = entries.reduce((acc, [, v]) => acc + v, 0);
+  const shown = entries.slice(0, maxItems);
+  const items = shown.map(([k, v]) => {
+    const pct = totalVal > 0 ? Math.round((v / totalVal) * 100) : 0;
+    const width = Math.max(4, Math.round((v / maxVal) * 100));
+    const isActive = active === k;
+    const display = labelFor(k);
+    if (!attr) {
+      return `<li><span>${escapeHtml(display)}</span><span class="val">${escapeHtml(v)}</span></li>`;
+    }
+    return `<li><button type="button" class="kv-btn${isActive ? " active" : ""}" ${attr}="${escapeHtml(k)}" aria-pressed="${isActive ? "true" : "false"}">`
+      + `<span class="kv-btn-row"><span>${escapeHtml(display)}</span><span class="val">${escapeHtml(v)} <small class="muted">(${pct}%)</small></span></span>`
+      + `<span class="kv-bar"><span style="width:${width}%"></span></span>`
+      + `</button></li>`;
+  }).join("");
+  const extra = entries.length > maxItems ? `<p class="muted">+${entries.length - maxItems} more</p>` : "";
+  return `<div class="summary-card"><h3>${escapeHtml(title)}</h3><ul class="kv-list">${items}</ul>${extra}</div>`;
+}
+
+function failureCodeOf(item) {
+  if (!item || typeof item !== "object") return null;
+  const stage = item.stage || "";
+  const raw = item.never_started_reason || item.failure_code || item.settle_cause || item.conclusion || item.status || null;
+  if (!raw) return null;
+  return stage ? `${stage}:${raw}` : String(raw);
+}
+
+function renderErrors(errorsDoc, errorsError, capacityDoc, capacityError, filter = {}) {
   if (errorsError) {
     return `<div class="callout bad">${escapeHtml(describeApiError(errorsError, "Errors"))}</div>`;
   }
   if (!errorsDoc || !errorsDoc.result) return '<p class="muted">Loading…</p>';
   const errRes = errorsDoc.result;
   const capRes = capacityDoc?.result || null;
+  const filterStage = filter.stage ?? state.failureStage ?? "";
+  const filterCode = filter.code ?? state.failureCode ?? "";
+
+  const totalFailures = totalFailureCount(errRes);
+  const stageEntries = Object.entries(errRes.failures_by_stage || {})
+    .filter(([, v]) => typeof v === "number" && Number.isFinite(v))
+    .sort((a, b) => b[1] - a[1]);
+  const topStage = stageEntries[0];
+  const codeEntries = Object.entries(errRes.failures_by_code || {})
+    .filter(([, v]) => typeof v === "number" && Number.isFinite(v))
+    .sort((a, b) => b[1] - a[1]);
+  const topCode = codeEntries[0];
+
+  const unknownTotal = sumNumericValues(errRes.unknown_by_stage);
+  const topUnknownReason = Object.entries(errRes.unknown_by_reason || {})
+    .filter(([, v]) => typeof v === "number" && Number.isFinite(v))
+    .sort((a, b) => b[1] - a[1])[0];
+
+  const capKnown = Boolean(capRes && capRes.state !== "unknown" && typeof capRes.constraint_recorded === "number");
+  const tasksTotal = state.tasksDoc?.result?.total_tasks;
+  const delegatedVal = typeof errRes.delegated === "number" && Number.isFinite(errRes.delegated) ? errRes.delegated : null;
+
+  const kpiStrip = `<div class="kpi-strip">`
+    + `<div class="kpi-card ${totalFailures === null ? "warn" : totalFailures > 0 ? "bad" : "ok"}">`
+    + `<div class="kpi-label">Failures in window</div>`
+    + `<div class="kpi-val">${escapeHtml(totalFailures === null ? "unknown" : totalFailures.toLocaleString())}</div>`
+    + `<div class="kpi-sub">${topStage ? `Top stage: ${escapeHtml(STAGE_LABELS[topStage[0]] || topStage[0])} (${escapeHtml(topStage[1])})` : (totalFailures === 0 ? "No failures observed" : "Stage breakdown unavailable")}</div>`
+    + `</div>`
+    + `<div class="kpi-card ${!capKnown ? "warn" : capRes.constraint_recorded > 0 ? "warn" : "ok"}">`
+    + `<div class="kpi-label">Admission refusals</div>`
+    + `<div class="kpi-val">${escapeHtml(capKnown ? capRes.constraint_recorded.toLocaleString() : "unknown")}</div>`
+    + `<div class="kpi-sub">${capKnown && typeof capRes.settlements === "number" ? `of ${escapeHtml(capRes.settlements.toLocaleString())} settlements` : (capacityError ? "Capacity endpoint unavailable" : "No settlements observed")}</div>`
+    + `</div>`
+    + `<div class="kpi-card ${unknownTotal === null || unknownTotal > 0 ? "warn" : "ok"}">`
+    + `<div class="kpi-label">Unknown outcomes</div>`
+    + `<div class="kpi-val">${escapeHtml(unknownTotal === null ? "unknown" : unknownTotal.toLocaleString())}</div>`
+    + `<div class="kpi-sub">${topUnknownReason ? `Top reason: ${escapeHtml(topUnknownReason[0])} (${escapeHtml(topUnknownReason[1])})` : (unknownTotal === 0 ? "All outcomes classified" : "Reason unavailable")}</div>`
+    + `</div>`
+    + `<div class="kpi-card">`
+    + `<div class="kpi-label">Top failure cause</div>`
+    + `<div class="kpi-val" style="font-size:15px">${topCode ? escapeHtml(topCode[0]) : (totalFailures === 0 ? "None" : "unknown")}</div>`
+    + `<div class="kpi-sub">${topCode ? `${escapeHtml(topCode[1])} occurrence${topCode[1] === 1 ? "" : "s"}` : (typeof tasksTotal === "number" ? `${escapeHtml(tasksTotal.toLocaleString())} tasks in window` : "Task total unknown")}</div>`
+    + `</div>`
+    + `</div>`;
+
   let capCard;
   if (capacityError) {
     capCard = `<div class="summary-card"><h3>Admission &amp; constraints</h3><p class="warn">${escapeHtml(describeApiError(capacityError, "Capacity"))}</p></div>`;
@@ -896,34 +1118,77 @@ function renderErrors(errorsDoc, errorsError, capacityDoc, capacityError) {
       constraint_recorded: capRes.constraint_recorded,
       unknown: capRes.unknown,
     };
-    const constraintLines = Object.entries(capRes.constraints || {}).map(
-      ([k, v]) => `<li><span class="bad">${escapeHtml(k)}</span><span class="val bad">${escapeHtml(v)}</span></li>`,
-    ).join("");
+    const constraintLines = Object.entries(capRes.constraints || {})
+      .sort((a, b) => Number(b[1]) - Number(a[1]))
+      .map(([k, v]) => `<li><span class="bad">${escapeHtml(k)}</span><span class="val bad">${escapeHtml(v)}</span></li>`)
+      .join("");
     capCard = `<div class="summary-card"><h3>Admission &amp; constraints</h3><ul class="kv-list">`
       + Object.entries(capItems).map(([k, v]) => `<li><span>${escapeHtml(k)}</span><span class="val">${escapeHtml(v ?? "unknown")}</span></li>`).join("")
       + constraintLines
       + `</ul></div>`;
   }
 
+  const unknownCombined = (() => {
+    const stages = errRes.unknown_by_stage;
+    const reasons = errRes.unknown_by_reason;
+    if (stages == null && reasons == null) return null;
+    const merged = {};
+    for (const [k, v] of Object.entries(stages || {})) merged[`stage: ${STAGE_LABELS[k] || k}`] = v;
+    for (const [k, v] of Object.entries(reasons || {})) merged[`reason: ${k}`] = v;
+    return merged;
+  })();
+
+  const reviewAndDelegated = (() => {
+    const merged = {};
+    if (errRes.review_outcomes && typeof errRes.review_outcomes === "object") {
+      for (const [k, v] of Object.entries(errRes.review_outcomes)) merged[k] = v;
+    }
+    merged.delegated = delegatedVal === null ? "unknown" : delegatedVal;
+    return merged;
+  })();
+
   const cards = `<div class="summary-grid">`
-    + renderKvCard("Settlements by server", capRes?.settlements_by_host, "No settlements in window.")
-    + renderKvCard("Failures by stage", errRes.failures_by_stage, "No failures in window.")
-    + renderKvCard("Failures by code", errRes.failures_by_code, "No failure codes in window.")
-    + renderKvCard("Review outcomes", errRes.review_outcomes, "No review outcomes.")
-    + renderKvCard("Delegated turns", {delegated: errRes.delegated}, "No delegated outcomes.")
-    + renderKvCard("Unknown outcomes by stage", errRes.unknown_by_stage, "No unknown outcomes.")
+    + renderFilterableKvCard("Where: failures by stage (click to filter)", errRes.failures_by_stage, {
+      emptyText: "No failures in window.",
+      attr: "data-filter-failure-stage",
+      active: filterStage,
+      labelFor: k => STAGE_LABELS[k] || k,
+    })
+    + renderFilterableKvCard("Why: failures by code (click to filter)", errRes.failures_by_code, {
+      emptyText: "No failure codes in window.",
+      attr: "data-filter-failure-code",
+      active: filterCode,
+      maxItems: 10,
+    })
     + capCard
+    + renderKvCard("Unknown outcomes (stage & reason)", unknownCombined, "No unknown outcomes.")
+    + renderKvCard("Review outcomes & delegated", reviewAndDelegated, "No review outcomes.")
+    + renderKvCard("Settlements by server", capRes?.settlements_by_host, "No settlements in window.")
     + `</div>`;
 
   const failures = Array.isArray(errRes.failures) ? errRes.failures : [];
-  const totalFailures = totalFailureCount(errRes) ?? failures.length;
-  const truncatedNote = totalFailures > failures.length
-    ? `<div class="callout warn">Showing newest ${escapeHtml(failures.length)} of ${escapeHtml(totalFailures)} failures in this window; older failures are omitted.</div>`
+  const visibleFailures = failures.filter(item => {
+    if (filterStage && item.stage !== filterStage) return false;
+    if (filterCode) {
+      const code = failureCodeOf(item);
+      if (code !== filterCode) return false;
+    }
+    return true;
+  });
+  const countTotal = totalFailures ?? failures.length;
+  const hasFilter = Boolean(filterStage || filterCode);
+  const truncatedNote = countTotal > failures.length
+    ? `<div class="callout warn">Showing newest ${escapeHtml(failures.length)} of ${escapeHtml(countTotal)} failures in this window; older failures are omitted.</div>`
     : "";
-  const heading = totalFailures > failures.length
-    ? `Recent failures (showing newest ${failures.length} of ${totalFailures})`
-    : `Recent failures (${totalFailures})`;
-  const rows = failures.map(item => {
+  const filterBar = hasFilter
+    ? `<div class="filter-bar"><span class="badge info">Filtered by ${escapeHtml(filterStage ? `stage: ${STAGE_LABELS[filterStage] || filterStage}` : `code: ${filterCode}`)}</span>`
+      + `<span class="muted">${visibleFailures.length} of ${failures.length} loaded failure${failures.length === 1 ? "" : "s"} match</span>`
+      + `<button type="button" class="retry" data-clear-failure-filter>Clear filter</button></div>`
+    : "";
+  const heading = countTotal > failures.length
+    ? `Recent failures (showing newest ${failures.length} of ${countTotal})`
+    : `Recent failures (${countTotal})`;
+  const rows = visibleFailures.map(item => {
     const taskCell = item.task_id
       ? td(`<button type="button" class="link-btn mono" data-select-task="${escapeHtml(item.task_id)}">${escapeHtml(item.task_id)}</button>`)
       : text(null, "muted");
@@ -936,10 +1201,13 @@ function renderErrors(errorsDoc, errorsError, capacityDoc, capacityError) {
       td(renderEntryDetails(item)),
     ];
   });
-  return renderLogCompletenessNote(errorsDoc)
+  return renderSourceMeta(errorsDoc, [capacityDoc])
+    + renderLogCompletenessNote(errorsDoc)
+    + kpiStrip
     + cards
     + `<h3>${escapeHtml(heading)}</h3>`
     + truncatedNote
+    + filterBar
     + table(["Time (UTC)", "Server", "Stage", "Event", "Task", "Details"], rows, true);
 }
 
@@ -962,17 +1230,19 @@ function renderDeployCheck(doc, err) {
   const newCodes = Array.isArray(r.new_failure_codes) && r.new_failure_codes.length
     ? `<p class="warn">New failure codes after deploy: <span class="mono">${escapeHtml(r.new_failure_codes.join(", "))}</span></p>`
     : '<p class="muted">No new failure codes observed after deploy.</p>';
-  return renderLogCompletenessNote(doc)
+  const countCell = value => (typeof value === "number" && Number.isFinite(value) ? text(value, "num") : text("unknown", "muted"));
+  return renderSourceMeta(doc)
+    + renderLogCompletenessNote(doc)
     + `<div class="meta-strip">`
     + `<span class="badge ${verdictTone}">Verdict: ${escapeHtml(r.verdict)}</span>`
     + `<span>Live revision: <span class="mono">${escapeHtml(r.live_revision ? shortSha(r.live_revision) : "unknown")}</span> (${escapeHtml(r.live_revision_state)})${escapeHtml(expectedNote)}</span>`
-    + `<span>Min samples/window: <b>${escapeHtml(r.min_samples)}</b></span>`
+    + `<span>Min samples/window: <b>${escapeHtml(r.min_samples ?? "unknown")}</b></span>`
     + `</div>`
     + table(
       ["Window", "Range (UTC)", "Judged", "Failed", "Failure rate"],
       [
-        [text("Baseline (before)"), text(`${utc(r.baseline?.since)} → ${utc(r.baseline?.until)}`), text(r.baseline?.judged, "num"), text(r.baseline?.failed, "num"), text(fmtRate(r.baseline), "num")],
-        [text("After deploy"), text(`${utc(r.after?.since)} → ${utc(r.after?.until)}`), text(r.after?.judged, "num"), text(r.after?.failed, "num"), text(fmtRate(r.after), "num")],
+        [text("Baseline (before)"), text(`${utc(r.baseline?.since)} → ${utc(r.baseline?.until)}`), countCell(r.baseline?.judged), countCell(r.baseline?.failed), text(fmtRate(r.baseline), "num")],
+        [text("After deploy"), text(`${utc(r.after?.since)} → ${utc(r.after?.until)}`), countCell(r.after?.judged), countCell(r.after?.failed), text(fmtRate(r.after), "num")],
       ],
       true,
     )
@@ -1037,7 +1307,8 @@ function renderProcessReport(doc, err, observability = null) {
   const series = doc.host_id ? "" : seriesUrl
     ? `<div class="links-row"><a href="${escapeHtml(seriesUrl)}" target="_blank" rel="noopener noreferrer">Grafana: Process metrics over time ↗</a></div>`
     : '<p class="muted">Weekly series of these metrics (the <code>lu_process_*</code> gauges) open in Grafana for trusted local callers when <code>LU_GRAFANA_URL</code> is configured.</p>';
-  return renderLogCompletenessNote(doc)
+  return renderSourceMeta(doc)
+    + renderLogCompletenessNote(doc)
     + bottleneck
     + series
     + `<div class="meta-strip"><span>This week ${escapeHtml(utc(r.weeks?.this_week?.since))} → ${escapeHtml(utc(r.weeks?.this_week?.until))}</span>`
@@ -1206,13 +1477,19 @@ function paintAll() {
   const chipsEl = document.getElementById("chips");
   if (chipsEl) chipsEl.innerHTML = renderChips();
 
-  const lastEventTs = state.traceDoc?.freshness?.events_last_ts
-    || state.tasksDoc?.freshness?.events_last_ts
-    || state.errorsDoc?.freshness?.events_last_ts;
-  const freshLabel = lastEventTs ? `Latest event ${utc(lastEventTs)}` : "No events in scope";
-  for (const id of ["telemetry-age", "tasks-age", "errors-age"]) {
-    const el = document.getElementById(id);
-    if (el) el.textContent = freshLabel;
+  const errorsAgeEl = document.getElementById("errors-age");
+  if (errorsAgeEl) {
+    errorsAgeEl.textContent = state.errorsError ? "Unavailable" : sectionAgeLabel(state.errorsDoc, "Loading…");
+  }
+  const traceAgeEl = document.getElementById("telemetry-age");
+  if (traceAgeEl) {
+    traceAgeEl.textContent = !state.taskId
+      ? "Select a task"
+      : state.traceError ? "Unavailable" : sectionAgeLabel(state.traceDoc, "Loading…");
+  }
+  const tasksAgeEl = document.getElementById("tasks-age");
+  if (tasksAgeEl) {
+    tasksAgeEl.textContent = state.tasksError ? "Unavailable" : sectionAgeLabel(state.tasksDoc, "Loading…");
   }
   const refreshEl = document.getElementById("last-refresh");
   if (refreshEl && state.lastRefreshAt) {
@@ -1250,22 +1527,12 @@ async function loadWindow() {
   const hours = state.hours;
   state.tasksLoadingMore = false;
   state.tasksPageError = null;
+  state.failureStage = "";
+  state.failureCode = "";
   state.tasksDoc = null;
   state.errorsDoc = null;
   state.capacityDoc = null;
   setStatusText(`Loading telemetry for the last ${hours} hours.`);
-
-  try {
-    state.tasksDoc = await fetchTelemetry(serverFilteredUrl(API_TASKS, {hours}), signal);
-    if (signal.aborted) return;
-    state.tasksError = null;
-  } catch (err) {
-    if (err?.name === "AbortError" || signal.aborted) return;
-    state.tasksDoc = null;
-    state.tasksError = err;
-  }
-  state.lastRefreshAt = Date.now();
-  paintAll();
 
   try {
     state.errorsDoc = await fetchTelemetry(serverFilteredUrl(API_ERRORS, {hours}), signal);
@@ -1276,6 +1543,9 @@ async function loadWindow() {
     state.errorsDoc = null;
     state.errorsError = err;
   }
+  state.lastRefreshAt = Date.now();
+  paintAll();
+
   try {
     state.capacityDoc = await fetchTelemetry(serverFilteredUrl(API_CAPACITY, {hours}), signal);
     if (signal.aborted) return;
@@ -1284,6 +1554,18 @@ async function loadWindow() {
     if (err?.name === "AbortError" || signal.aborted) return;
     state.capacityDoc = null;
     state.capacityError = err;
+  }
+  state.lastRefreshAt = Date.now();
+  paintAll();
+
+  try {
+    state.tasksDoc = await fetchTelemetry(serverFilteredUrl(API_TASKS, {hours}), signal);
+    if (signal.aborted) return;
+    state.tasksError = null;
+  } catch (err) {
+    if (err?.name === "AbortError" || signal.aborted) return;
+    state.tasksDoc = null;
+    state.tasksError = err;
   }
   state.lastRefreshAt = Date.now();
   paintAll();
@@ -1570,6 +1852,28 @@ function bindTelemetryPage() {
       if (typeof target?.closest !== "function") return;
       if (target.closest("button[data-load-tasks]")) {
         loadMoreTasks();
+        return;
+      }
+      const stageBtn = target.closest("button[data-filter-failure-stage]");
+      if (stageBtn) {
+        const picked = stageBtn.dataset.filterFailureStage || "";
+        state.failureStage = state.failureStage === picked ? "" : picked;
+        state.failureCode = "";
+        paintAll();
+        return;
+      }
+      const codeBtn = target.closest("button[data-filter-failure-code]");
+      if (codeBtn) {
+        const picked = codeBtn.dataset.filterFailureCode || "";
+        state.failureCode = state.failureCode === picked ? "" : picked;
+        state.failureStage = "";
+        paintAll();
+        return;
+      }
+      if (target.closest("button[data-clear-failure-filter]")) {
+        state.failureStage = "";
+        state.failureCode = "";
+        paintAll();
         return;
       }
       const taskBtn = target.closest("button[data-select-task]");
