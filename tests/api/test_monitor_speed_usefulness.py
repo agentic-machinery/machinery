@@ -1291,23 +1291,23 @@ const stalePayload = {
 assert.match(renderDisk(stalePayload), /<details\b[^>]*\bopen\b/);
 // Browser toggle matching rendered data-rendered-state="1" is ignored (not a user choice).
 recordDiskDisclosureToggle({
-  target: {tagName: 'DETAILS', open: true, closest: sel => sel === '#disk-content', dataset: {diskKey: 'server-a::/data', renderedState: '1'}},
+  target: {tagName: 'DETAILS', open: true, closest: sel => sel === '#disk-content', dataset: {diskKey: 'server-a::/data', diskProblem: '1', renderedState: '1'}},
 });
 assert.doesNotMatch(renderDisk(healthyPayload), /<details\b[^>]*\bopen\b/);
 
-// Recovery sequence 2 (F4): manually opened healthy disclosure survives a transient outage, then closes when user closes it.
-const userEl = {tagName: 'DETAILS', open: true, closest: sel => sel === '#disk-content', dataset: {diskKey: 'server-a::/data', renderedState: '0'}};
+// Recovery sequence 2 (F4 + F16): manually opened healthy disclosure survives a transient outage,
+// closing it clears the manual-open override, and an immediate stale reading auto-expands.
+const userEl = {tagName: 'DETAILS', open: true, closest: sel => sel === '#disk-content', dataset: {diskKey: 'server-a::/data', diskProblem: '0', renderedState: '0'}};
 recordDiskDisclosureToggle({target: userEl});
 assert.match(renderDisk({status: 'unknown', reason_code: 'disk_census_unavailable'}), /Unknown/);
 assert.match(renderDisk(healthyPayload), /<details\b[^>]*\bopen\b/);
 userEl.open = false;
 recordDiskDisclosureToggle({target: userEl});
-assert.doesNotMatch(renderDisk(healthyPayload), /<details\b[^>]*\bopen\b/);
+assert.match(renderDisk(stalePayload), /<details\b[^>]*\bopen\b/);
 
 // Recovery sequence 3 (F15): manually closing an auto-expanded stale disclosure keeps it closed across stale refreshes and outages,
 // while recovering to healthy clears the manual-close override so a future problem auto-expands again.
-assert.match(renderDisk(stalePayload), /<details\b[^>]*\bopen\b/);
-const staleCloseEl = {tagName: 'DETAILS', open: false, closest: sel => sel === '#disk-content', dataset: {diskKey: 'server-a::/data', renderedState: '1'}};
+const staleCloseEl = {tagName: 'DETAILS', open: false, closest: sel => sel === '#disk-content', dataset: {diskKey: 'server-a::/data', diskProblem: '1', renderedState: '1'}};
 recordDiskDisclosureToggle({target: staleCloseEl});
 assert.doesNotMatch(renderDisk(stalePayload), /<details\b[^>]*\bopen\b/);
 assert.match(renderDisk({status: 'unknown', reason_code: 'disk_census_unavailable'}), /Unknown/);

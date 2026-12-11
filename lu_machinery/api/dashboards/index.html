@@ -173,7 +173,14 @@ function recordDiskDisclosureToggle(event) {
   if (Boolean(details.open) === expected) return;
   if (details.dataset) details.dataset.renderedState = details.open ? "1" : "0";
   else details.setAttribute?.("data-rendered-state", details.open ? "1" : "0");
-  manualDiskState.set(key, Boolean(details.open));
+  const hasProblem = (details.dataset?.diskProblem ?? details.getAttribute?.("data-disk-problem")) === "1";
+  if (details.open) {
+    manualDiskState.set(key, true);
+  } else if (hasProblem) {
+    manualDiskState.set(key, false);
+  } else {
+    manualDiskState.delete(key);
+  }
 }
 
 if (typeof document === "object" && document && typeof document.addEventListener === "function") {
@@ -200,7 +207,7 @@ function diskFilesystem(server, fs) {
   const isOpen = manualDiskState.has(diskKey) ? manualDiskState.get(diskKey) : hasProblem;
   return `<h3>${escapeHtml(server.server)} · ${escapeHtml(fs.filesystem)}</h3>`
     + `<p>${escapeHtml(used)}; ${escapeHtml(gap)}; ${verdict}${overNote}.</p>`
-    + `<details data-disk-key="${escapeHtml(diskKey)}" data-rendered-state="${isOpen ? "1" : "0"}"${isOpen ? " open" : ""}><summary class="muted">Category breakdown (${categories.length} categor${categories.length === 1 ? "y" : "ies"})</summary>`
+    + `<details data-disk-key="${escapeHtml(diskKey)}" data-disk-problem="${hasProblem ? "1" : "0"}" data-rendered-state="${isOpen ? "1" : "0"}"${isOpen ? " open" : ""}><summary class="muted">Category breakdown (${categories.length} categor${categories.length === 1 ? "y" : "ies"})</summary>`
     + table(DISK_HEAD, categories.map(diskRow), true)
     + `</details>`;
 }
