@@ -18,7 +18,6 @@ import sqlite3
 from collections import Counter
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
-from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from threading import BoundedSemaphore
@@ -28,7 +27,7 @@ from typing import Annotated, Any, get_args
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from fastapi.responses import JSONResponse
 
-from lu_machinery import agent_identity, state_paths
+from lu_machinery import state_paths
 from lu_machinery.agent_runtime.accounting import recorded_model_accounting_fields
 from lu_machinery.common import json_depth
 from lu_machinery.control_plane import storage
@@ -42,12 +41,19 @@ from lu_machinery.fleet_comms.artifacts import (
 )
 from lu_machinery.fleet_comms.authority import (
     AUTHORITY_MESSAGE_ID_RE,
-    CLEANUP_EXPIRY_REASON,
-    DURABLE_CTO_RECIPIENT,
-    RECIPIENT_SETTLED_REASON,
     AuthorityDeliveryState,
     is_session_cto_recipient,
-    load_external_recipients,
+)
+from lu_machinery.fleet_comms.efficiency_metrics import (
+    EXPECTED_CLEANUP_REASONS,
+    OBSERVATION_WINDOWS,
+    FleetSeat,
+    delivery_dead_letter_cause,
+    format_utc_z,
+    load_fleet_seat_roster,
+    normalize_observation_time,
+    observation_window_bounds,
+    recipient_seat_map,
 )
 from lu_machinery.fleet_comms.endpoints import load_endpoint_registry
 from lu_machinery.fleet_comms.message_plane import read_plane_status
@@ -64,10 +70,9 @@ from lu_machinery.guardrails.worktree_containment import (
     resolve_main_root_without_git,
 )
 from lu_machinery.lib.readonly_sqlite import SQLiteConnection, is_sqlite_connection, open_readonly
-from lu_machinery.ops import driver_lanes
 from lu_machinery.orchestration.launcher_aliases import load_launcher_bindings
 from lu_machinery.session_streams.inventory import stream_anchor_id
-from lu_machinery.session_streams.model import STREAM_ID_RE, isoformat_z, parse_timestamp
+from lu_machinery.session_streams.model import STREAM_ID_RE, parse_timestamp
 
 from . import fleet_workers_collect, panel_values
 from .monitor_context import MonitorContext, get_ctx, resolve_context
@@ -109,7 +114,8 @@ MAX_OPERATIONS_ITEMS = 50
 AUTHORITY_HEALTH_WINDOW_HOURS = 24
 
 _DELIVERY_STATES = frozenset(get_args(AuthorityDeliveryState))
-_DELIVERY_WINDOWS = {"24h": timedelta(days=1), "7d": timedelta(days=7)}
+_DELIVERY_WINDOWS = OBSERVATION_WINDOWS
+_DELIVERY_WINDOW_BY = frozenset({"created", "event", "dead_letter"})
 _DELIVERY_KINDS = frozenset({
     "message", "request", "system", "supervisory-request", "delivery-error", "discussion",
     "discussion-root", "discussion-result", "ownership_requeue",
@@ -510,7 +516,8 @@ BOARD_PR_LIST_TTL_S = 30.0
 
 # Dead letters the authority writes while cleaning up as designed (an operator's expire-stale
 # run, or mail to a task that has settled) are not faults. Both health projections skip them.
-_EXPECTED_CLEANUP_REASONS = (CLEANUP_EXPIRY_REASON, RECIPIENT_SETTLED_REASON)
+_EXPECTED_CLEANUP_REASONS = EXPECTED_CLEANUP_REASONS
+_TERMINAL_FAILURE_STATES = frozenset({"dead_lettered", "failed", "expired"})
 
 
 def _count_by_state(connection: Any, table: str, column: str) -> dict[str, int]:
@@ -544,12 +551,12 @@ def _count_by_state_where(
 
 
 def _authority_health_window(now: datetime | None = None) -> dict[str, Any]:
-    observed_at = (now or datetime.now(UTC)).astimezone(UTC)
+    observed_at = normalize_observation_time(now)
     since = observed_at - timedelta(hours=AUTHORITY_HEALTH_WINDOW_HOURS)
     return {
         "hours": AUTHORITY_HEALTH_WINDOW_HOURS,
-        "since": since.strftime("%Y-%m-%dT%H:%M:%SZ"),
-        "until": observed_at.strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "since": format_utc_z(since),
+        "until": format_utc_z(observed_at),
     }
 
 
@@ -1338,44 +1345,8 @@ def fleet_agents(
     }
 
 
-@dataclass(frozen=True)
-class _FleetSeat:
-    seat: str
-    kind: str
-    epic: str | None
-    recipients: tuple[str, ...]
-
-
-def _fleet_seat_roster() -> tuple[list[_FleetSeat], str, str]:
-    seats: list[_FleetSeat] = []
-    driver_roster = "available"
-    try:
-        lanes = driver_lanes.load_registry().lanes
-    except (OSError, ValueError, RuntimeError):
-        lanes = ()
-        driver_roster = "unavailable"
-    for lane in lanes:
-        cto = lane.name == "cto"
-        recipients = (
-            (DURABLE_CTO_RECIPIENT, lane.sender)
-            if cto and lane.sender != DURABLE_CTO_RECIPIENT
-            else (lane.sender,)
-        )
-        seats.append(_FleetSeat(lane.name, "cto" if cto else "driver", lane.epic, recipients))
-
-    external: tuple[str, ...]
-    external_roster: str
-    try:
-        assignments_path = agent_identity.default_assignments_path()
-    except (OSError, ValueError, RuntimeError):
-        external, external_roster = (), "unavailable"
-    else:
-        external, external_roster = load_external_recipients(assignments_path)
-    lane_names = {name for seat in seats for name in (seat.seat, *seat.recipients)}
-    if lane_names.intersection(external):
-        return seats, driver_roster, "unavailable"
-    seats.extend(_FleetSeat(name, "external", None, (name,)) for name in external)
-    return seats, driver_roster, external_roster
+_FleetSeat = FleetSeat
+_fleet_seat_roster = load_fleet_seat_roster
 
 
 def _seat_streams(seats: list[_FleetSeat], ctx: MonitorContext) -> dict[str, str]:
@@ -1506,6 +1477,12 @@ def _delivery_item(row: sqlite3.Row, seat_ids: dict[str, str], now: datetime) ->
     created = _panel_datetime(row["created_at"])
     completed = _panel_datetime(row["completed_at"])
     end = now if row["completed_at"] is None else completed
+    raw_reason = row["dead_letter_reason"]
+    cause = (
+        delivery_dead_letter_cause(raw_reason)
+        if isinstance(raw_reason, str) and raw_reason.strip()
+        else None
+    )
     return {
         "message_id": message_id if isinstance(message_id, str) and AUTHORITY_MESSAGE_ID_RE.fullmatch(message_id) else None,
         "sender": "cto" if is_session_cto_recipient(sender) else seat_ids.get(sender, "other"),
@@ -1515,6 +1492,8 @@ def _delivery_item(row: sqlite3.Row, seat_ids: dict[str, str], now: datetime) ->
         "attempt_count": panel_values.number(row["attempt_count"]),
         "created_at": panel_values.timestamp(row["created_at"]),
         "completed_at": panel_values.timestamp(row["completed_at"]),
+        "dead_lettered_at": panel_values.timestamp(row["dead_lettered_at"]),
+        "dead_letter_cause": cause,
         "waited_s": (end - created).total_seconds() if created is not None and end is not None else None,
     }
 
@@ -1524,6 +1503,8 @@ def fleet_deliveries(
     seat: str | None = Query(default=None),
     state: str | None = Query(default=None),
     since: str | None = Query(default=None),
+    window_by: str = Query(default="created"),
+    until: str | None = Query(default=None),
     limit: int = Query(default=DEFAULT_PAGE_SIZE, ge=1, le=MAX_PAGE_SIZE),
     offset: int = Query(default=0, ge=0, le=2_147_483_647),
     ctx: MonitorContext = Depends(get_ctx),
@@ -1531,8 +1512,22 @@ def fleet_deliveries(
     """Project a page of delivery records with fixed columns and labels."""
     seats, driver_roster, external_roster = _fleet_seat_roster()
     roster_available = driver_roster == external_roster == "available"
-    selected = next((item for item in seats if item.seat == seat), None)
-    if seat is not None and selected is None:
+    if window_by not in _DELIVERY_WINDOW_BY:
+        raise HTTPException(status_code=422, detail="unknown_window_by")
+    event_mode = window_by == "event"
+    dead_letter_mode = window_by == "dead_letter"
+    reconcile_mode = event_mode or dead_letter_mode
+    selected = (
+        next((item for item in seats if item.seat == seat), None)
+        if (roster_available or not reconcile_mode)
+        else None
+    )
+    if (
+        not (reconcile_mode and not roster_available)
+        and seat is not None
+        and selected is None
+        and not (reconcile_mode and seat == "other")
+    ):
         raise HTTPException(status_code=422, detail="unknown_seat")
     if state is not None and state not in _DELIVERY_STATES:
         raise HTTPException(status_code=422, detail="unknown_state")
@@ -1540,54 +1535,155 @@ def fleet_deliveries(
         since = "all" if state == "queued" else "7d"
     elif since != "all" and since not in _DELIVERY_WINDOWS:
         raise HTTPException(status_code=422, detail="unknown_since")
+    parsed_until: datetime | None = None
+    if until is not None:
+        if len(until) > 40:
+            raise HTTPException(status_code=422, detail="invalid_until")
+        try:
+            parsed_until = parse_timestamp(until)
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail="invalid_until") from exc
 
     recipient_counts = Counter(name for item in seats for name in item.recipients)
-    seat_ids = {
-        name: item.seat
-        for item in seats
-        for name in item.recipients
-        if recipient_counts[name] == 1
-    }
-    now = datetime.now(UTC)
-    clauses = ["d.recipient IN (SELECT value FROM json_each(?))"]
-    params = [json.dumps(selected.recipients if selected is not None else list(recipient_counts))]
-    if state is not None:
-        clauses.append("d.state = ?")
-        params.append(state)
+    seat_ids = recipient_seat_map(seats)
+    now = parsed_until or datetime.now(UTC)
     if since != "all":
-        clauses.append("d.created_at >= ?")
-        params.append(isoformat_z(now - _DELIVERY_WINDOWS[since]))
-    where_sql = " WHERE " + " AND ".join(clauses)
+        try:
+            cutoff_dt, observed_at = observation_window_bounds(since, now=now)
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail="invalid_until") from exc
+    else:
+        cutoff_dt = None
+        observed_at = normalize_observation_time(now)
 
     total = None
     items: list[dict[str, Any]] = []
-    try:
-        with _read_connection(ctx, pg_supported=False) as (connection, availability):
-            if connection is not None and selected is None and not roster_available:
-                availability = "roster_unavailable"
-            elif connection is not None:
-                connection.execute("BEGIN")
-                rows = connection.execute(
-                    """
-                    SELECT d.message_id, d.recipient, d.state, d.attempt_count,
-                           d.created_at, d.completed_at, m.sender, m.kind
-                    FROM authority_deliveries AS d
-                    LEFT JOIN comms_messages AS m ON m.message_id = d.message_id
-                    """
-                    + where_sql
-                    + " ORDER BY d.created_at DESC, d.message_id, d.recipient LIMIT ? OFFSET ?",
-                    (*params, limit, offset),
-                ).fetchall()
-                count = connection.execute(
-                    "SELECT COUNT(*) FROM authority_deliveries AS d" + where_sql, params,
-                ).fetchone()[0]
-                items = [_delivery_item(row, seat_ids, now) for row in rows]
-                total = count
-    except PlaneRootAnchorError:
-        availability = "plane_root_unavailable"
-    except (sqlite3.Error, storage.ControlPlaneError, OSError, ValueError):
-        availability = "db_unavailable"
+    event_dl_fallback = False
+    if reconcile_mode and not roster_available:
+        availability = "roster_unavailable"
+    else:
+        try:
+            with _read_connection(ctx, pg_supported=False) as (connection, availability):
+                if connection is not None and selected is None and not roster_available:
+                    availability = "roster_unavailable"
+                elif connection is not None:
+                    connection.execute("BEGIN")
+                    has_dead_letters = _table_exists(connection, "authority_dead_letters")
+                    if dead_letter_mode and not has_dead_letters:
+                        availability = "table_missing"
+                    else:
+                        if event_mode and not has_dead_letters and state in (None, "dead_lettered", "expired"):
+                            event_dl_fallback = True
+                        clauses: list[str] = []
+                        params: list[Any] = []
+                        if selected is not None:
+                            clauses.append("d.recipient IN (SELECT value FROM json_each(?))")
+                            params.append(json.dumps(selected.recipients))
+                        elif reconcile_mode and seat == "other":
+                            if seat_ids:
+                                clauses.append("d.recipient NOT IN (SELECT value FROM json_each(?))")
+                                params.append(json.dumps(sorted(seat_ids)))
+                        elif dead_letter_mode or (event_mode and state in _TERMINAL_FAILURE_STATES):
+                            pass
+                        elif event_mode and state is None:
+                            clauses.append(
+                                "(d.recipient IN (SELECT value FROM json_each(?))"
+                                " OR d.state IN ('dead_lettered', 'failed', 'expired'))"
+                            )
+                            params.append(json.dumps(list(recipient_counts)))
+                        else:
+                            clauses.append("d.recipient IN (SELECT value FROM json_each(?))")
+                            params.append(json.dumps(list(recipient_counts)))
+                        if state is not None:
+                            clauses.append("d.state = ?")
+                            params.append(state)
+                        if dead_letter_mode:
+                            event_time_sql = "dl.created_at"
+                            clauses.append("dl.created_at IS NOT NULL AND dl.created_at <> ''")
+                        elif event_mode:
+                            if has_dead_letters:
+                                event_time_sql = (
+                                    "CASE "
+                                    "WHEN d.state IN ('dead_lettered', 'expired') "
+                                    "THEN COALESCE(dl.created_at, d.completed_at, d.updated_at, d.created_at) "
+                                    "WHEN d.state IN ('failed', 'acknowledged') "
+                                    "THEN COALESCE(d.completed_at, d.updated_at, d.created_at) "
+                                    "ELSE d.created_at END"
+                                )
+                            else:
+                                event_time_sql = (
+                                    "CASE "
+                                    "WHEN d.state IN ('dead_lettered', 'expired', 'failed', 'acknowledged') "
+                                    "THEN COALESCE(d.completed_at, d.updated_at, d.created_at) "
+                                    "ELSE d.created_at END"
+                                )
+                        else:
+                            event_time_sql = "d.created_at"
+                        if cutoff_dt is not None:
+                            cutoff_iso = format_utc_z(cutoff_dt)
+                            if reconcile_mode:
+                                clauses.append(f"{event_time_sql} >= ? AND {event_time_sql} <= ?")
+                                params.extend((cutoff_iso, format_utc_z(observed_at)))
+                            else:
+                                clauses.append("d.created_at >= ?")
+                                params.append(cutoff_iso)
+                                if parsed_until is not None:
+                                    clauses.append("d.created_at <= ?")
+                                    params.append(format_utc_z(observed_at))
+                        elif dead_letter_mode or parsed_until is not None:
+                            clauses.append(f"{event_time_sql} <= ?")
+                            params.append(format_utc_z(observed_at))
+                        where_sql = (" WHERE " + " AND ".join(clauses)) if clauses else ""
+                        dl_select = (
+                            "dl.created_at AS dead_lettered_at, dl.reason_code AS dead_letter_reason"
+                            if has_dead_letters
+                            else "NULL AS dead_lettered_at, NULL AS dead_letter_reason"
+                        )
+                        if dead_letter_mode:
+                            dl_join = " INNER JOIN authority_dead_letters AS dl ON dl.delivery_id = d.delivery_id"
+                            order_sql = " ORDER BY dl.created_at DESC, dl.dead_letter_id DESC, d.message_id, d.recipient LIMIT ? OFFSET ?"
+                        else:
+                            dl_join = (
+                                " LEFT JOIN authority_dead_letters AS dl ON dl.delivery_id = d.delivery_id"
+                                if has_dead_letters
+                                else ""
+                            )
+                            order_sql = f" ORDER BY {event_time_sql} DESC, d.message_id, d.recipient LIMIT ? OFFSET ?"
+                        rows = connection.execute(
+                            f"""
+                            SELECT d.message_id, d.recipient, d.state, d.attempt_count,
+                                   d.created_at, d.completed_at, m.sender, m.kind,
+                                   {dl_select}
+                            FROM authority_deliveries AS d
+                            LEFT JOIN comms_messages AS m ON m.message_id = d.message_id
+                            {dl_join}
+                            """
+                            + where_sql
+                            + order_sql,
+                            (*params, limit, offset),
+                        ).fetchall()
+                        count = connection.execute(
+                            f"SELECT COUNT(*) FROM authority_deliveries AS d{dl_join}" + where_sql, params,
+                        ).fetchone()[0]
+                        items = [_delivery_item(row, seat_ids, now) for row in rows]
+                        total = count
+        except PlaneRootAnchorError:
+            availability = "plane_root_unavailable"
+        except (sqlite3.Error, storage.ControlPlaneError, OSError, ValueError):
+            availability = "db_unavailable"
 
+    response_filters: dict[str, Any] = {
+        "seat": (
+            selected.seat
+            if selected is not None
+            else (seat if reconcile_mode and roster_available and seat == "other" else None)
+        ),
+        "state": state,
+        "since": since,
+        "window_by": window_by,
+    }
+    if parsed_until is not None:
+        response_filters["until"] = format_utc_z(observed_at)
     payload = _collection(
         "deliveries",
         items,
@@ -1595,9 +1691,21 @@ def fleet_deliveries(
         limit=limit,
         offset=offset,
         availability=availability,
-        filters={"seat": selected.seat if selected is not None else None, "state": state, "since": since},
+        filters=response_filters,
     )
     payload.update(driver_roster=driver_roster, external_roster=external_roster)
+    if reconcile_mode:
+        if availability != "available":
+            cov_reason = availability
+        elif event_dl_fallback:
+            cov_reason = "table_missing"
+        else:
+            cov_reason = "complete"
+        payload["coverage"] = {
+            "complete": cov_reason == "complete",
+            "reason": cov_reason,
+            "owner": "none" if cov_reason == "complete" else "fleet-comms",
+        }
     return _fleet_panel(payload, unavailable=not roster_available or availability != "available")
 
 

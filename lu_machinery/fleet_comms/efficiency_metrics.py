@@ -6,6 +6,7 @@ legacy broker collectors are removed with the legacy stores (#515).
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import re
@@ -14,9 +15,9 @@ import stat
 import subprocess
 import threading
 import time
-from collections import OrderedDict
-from collections.abc import Callable, Iterator
-from contextlib import contextmanager
+from collections import Counter, OrderedDict
+from collections.abc import Callable, Collection, Iterator, Sequence
+from contextlib import contextmanager, suppress
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -34,6 +35,12 @@ from lu_machinery.control_plane.storage import (
     resolve_authority,
 )
 from lu_machinery.control_plane.storage import connect as cp_connect
+from lu_machinery.fleet_comms.authority import (
+    CLEANUP_EXPIRY_REASON,
+    DURABLE_CTO_RECIPIENT,
+    RECIPIENT_SETTLED_REASON,
+    load_external_recipients,
+)
 from lu_machinery.fleet_comms.opsec_store import batch_tasks_store, comms_plane_store
 from lu_machinery.lib.readonly_sqlite import is_sqlite_connection, open_readonly
 from lu_machinery.orchestration.task_record_store import ARCHIVE_DIR_NAME
@@ -93,6 +100,20 @@ def _connect_ro(db_path: Path) -> Iterator[Any]:
         raise EfficiencyMetricsReadError("control-plane store 'fleet_comms' metrics read failed") from exc
     finally:
         conn.close()
+
+
+@contextmanager
+def _read_snapshot(conn: Any) -> Iterator[None]:
+    """Pin multi-statement authority reads to one consistent read-only snapshot."""
+    if is_sqlite_connection(conn):
+        conn.execute("BEGIN")
+    else:
+        conn.execute("BEGIN TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
+    try:
+        yield
+    finally:
+        with suppress(Exception):
+            conn.execute("ROLLBACK")
 
 
 def _placeholder(conn: Any) -> str:
@@ -220,7 +241,7 @@ def collect_dead_letters_authority(plane_db: Path, *, limit: int = 100) -> dict[
     empty: dict[str, Any] = {"total": 0, "by_reason": {}, "rows": []}
     if _authority_file_missing(plane_db):
         return empty
-    with _connect_ro(plane_db) as conn:
+    with _connect_ro(plane_db) as conn, _read_snapshot(conn):
         if not _table_exists(conn, "authority_dead_letters"):
             return empty
         total = conn.execute("SELECT COUNT(*) AS c FROM authority_dead_letters").fetchone()["c"]
@@ -236,7 +257,7 @@ def collect_dead_letters_authority(plane_db: Path, *, limit: int = 100) -> dict[
             f"""
             SELECT dead_letter_id, delivery_id, job_id, reason_code, created_at
             FROM authority_dead_letters
-            ORDER BY created_at DESC
+            ORDER BY created_at DESC, dead_letter_id DESC
             LIMIT {_placeholder(conn)}
             """,
             (limit,),
@@ -260,8 +281,10 @@ def collect_dead_letters_authority(plane_db: Path, *, limit: int = 100) -> dict[
 
 def collect_efficiency_metrics_authority(plane_db: Path, *, now: datetime | None = None) -> dict[str, Any]:
     """Aggregate authority-plane delivery/job efficiency (timestamps only)."""
+    observed_at = normalize_observation_time(now)
     metrics: dict[str, Any] = {
         "content_included": False,
+        "observed_at": format_utc_z(observed_at),
         "deliveries": {},
         "jobs": {},
         "dead_letters": 0,
@@ -269,7 +292,7 @@ def collect_efficiency_metrics_authority(plane_db: Path, *, now: datetime | None
     }
     if _authority_file_missing(plane_db):
         return metrics
-    with _connect_ro(plane_db) as conn:
+    with _connect_ro(plane_db) as conn, _read_snapshot(conn):
         if _table_exists(conn, "authority_deliveries"):
             for r in conn.execute(
                 "SELECT state, COUNT(*) AS c FROM authority_deliveries GROUP BY state"
@@ -296,12 +319,15 @@ def collect_efficiency_metrics_authority(plane_db: Path, *, now: datetime | None
             ):
                 metrics["jobs"][str(r["state"])] = int(r["c"])
 
-        if _table_exists(conn, "authority_dead_letters"):
+        failure_summary = _authority_failure_windows(conn, now=observed_at)
+        metrics.update(failure_summary)
+        lifetime = failure_summary["failure_lifetime"]
+        if "dead_letters" in lifetime:
+            # Derive the raw dead-letter total from the exact same rows scanned for
+            # failure_lifetime so concurrent writers can never split the breakdown.
             metrics["dead_letters"] = int(
-                conn.execute("SELECT COUNT(*) AS c FROM authority_dead_letters").fetchone()["c"]
+                lifetime["dead_letters"] + lifetime.get("dead_letters_excluded_cleanup", 0)
             )
-
-        metrics.update(_authority_failure_windows(conn, now=now))
 
     return metrics
 
@@ -310,6 +336,151 @@ _REQUEST_MESSAGE_RECIPIENT = (
     "(SELECT m.recipient FROM comms_messages m WHERE m.message_id = j.subject_id AND j.job_kind = 'request')"
 )
 
+OBSERVATION_WINDOWS: dict[str, timedelta] = {
+    "24h": timedelta(days=1),
+    "7d": timedelta(days=7),
+}
+"""Rolling reconciliation windows shared by metrics and detail routes."""
+
+EXPECTED_CLEANUP_REASONS: tuple[str, ...] = (CLEANUP_EXPIRY_REASON, RECIPIENT_SETTLED_REASON)
+"""Dead-letter reasons written by designed cleanup (operator expiry or settled worker), not faults."""
+
+_EXPECTED_CLEANUP_SET = frozenset(EXPECTED_CLEANUP_REASONS)
+RECENT_DEAD_LETTERS_LIMIT = 50
+
+AUTHORITY_DEAD_LETTER_ID_RE = re.compile(r"authority-dead-letter_[0-9a-f]{32}")
+AUTHORITY_DELIVERY_ID_RE = re.compile(r"authority-delivery_[0-9a-f]{32}")
+AUTHORITY_JOB_ID_RE = re.compile(r"authority-job_[0-9a-f]{32}")
+EVENT_SET_VERSION_RE = re.compile(r"[0-9a-f]{64}")
+
+
+def event_set_version(event_ids: Sequence[str]) -> str:
+    """Stable SHA-256 fingerprint of an ordered event-ID set for cross-page reconciliation."""
+    return hashlib.sha256("\n".join(event_ids).encode("utf-8")).hexdigest()
+
+
+def normalize_observation_time(now: datetime | None = None) -> datetime:
+    """Truncate the observation instant to whole-second UTC to match canonical authority timestamps."""
+    return (now or datetime.now(UTC)).astimezone(UTC).replace(microsecond=0)
+
+
+def format_utc_z(value: datetime) -> str:
+    """Format an aware timestamp as whole-second canonical UTC (``YYYY-MM-DDTHH:MM:SSZ``)."""
+    return normalize_observation_time(value).isoformat().replace("+00:00", "Z")
+
+
+def observation_window_bounds(since: str, *, now: datetime | None = None) -> tuple[datetime, datetime]:
+    """Return inclusive whole-second UTC ``(cutoff, observed_at)`` bounds for a rolling window.
+
+    Raises ``ValueError("window_out_of_range")`` when subtracting the window underflows ``datetime.min``.
+    """
+    observed_at = normalize_observation_time(now)
+    try:
+        cutoff = observed_at - OBSERVATION_WINDOWS[since]
+    except OverflowError as exc:
+        raise ValueError("window_out_of_range") from exc
+    return cutoff, observed_at
+
+
+@dataclass(frozen=True)
+class FleetSeat:
+    """One configured Fleet Comms owner seat and its admitted authority recipient aliases."""
+
+    seat: str
+    kind: str
+    epic: str | None
+    recipients: tuple[str, ...]
+
+
+def load_fleet_seat_roster() -> tuple[list[FleetSeat], str, str]:
+    """Load driver and external seats once so metrics and delivery routes share canonical seat keys."""
+    # Lazy imports: fleet_comms CLI imports this module at startup under ``python -I``,
+    # and driver_lanes mutates sys.path on import; only Monitor API routes call this roster helper.
+    from lu_machinery import agent_identity
+    from lu_machinery.ops import driver_lanes
+
+    seats: list[FleetSeat] = []
+    driver_roster = "available"
+    try:
+        lanes = driver_lanes.load_registry().lanes
+    except (OSError, ValueError, RuntimeError):
+        lanes = ()
+        driver_roster = "unavailable"
+    for lane in lanes:
+        cto = lane.name == "cto"
+        recipients = (
+            (DURABLE_CTO_RECIPIENT, lane.sender)
+            if cto and lane.sender != DURABLE_CTO_RECIPIENT
+            else (lane.sender,)
+        )
+        seats.append(FleetSeat(lane.name, "cto" if cto else "driver", lane.epic, recipients))
+
+    external: tuple[str, ...]
+    external_roster: str
+    try:
+        assignments_path = agent_identity.default_assignments_path()
+    except (OSError, ValueError, RuntimeError):
+        external, external_roster = (), "unavailable"
+    else:
+        external, external_roster = load_external_recipients(assignments_path)
+    lane_names = {name for seat in seats for name in (seat.seat, *seat.recipients)}
+    if lane_names.intersection(external):
+        return seats, driver_roster, "unavailable"
+    seats.extend(FleetSeat(name, "external", None, (name,)) for name in external)
+    return seats, driver_roster, external_roster
+
+
+def recipient_seat_map(seats: Sequence[FleetSeat]) -> dict[str, str]:
+    """Map each unambiguous configured recipient alias to its canonical public seat key."""
+    recipient_counts = Counter(name for item in seats for name in item.recipients)
+    return {
+        name: item.seat
+        for item in seats
+        for name in item.recipients
+        if recipient_counts[name] == 1
+    }
+
+
+def _dead_letter_query(
+    *, deliveries: bool, job_columns: set[str], message_recipient: str,
+) -> str:
+    """Shared body-free SQL projection over ``authority_dead_letters`` for metrics and detail."""
+    job_state_expr = "j.state" if "state" in job_columns else "NULL"
+    if deliveries and {"subject_id", "job_kind"} <= job_columns:
+        return f"""SELECT l.dead_letter_id AS dead_letter_id,
+                l.delivery_id AS delivery_id,
+                l.job_id AS job_id,
+                d.message_id AS delivery_message_id,
+                j.job_kind AS job_kind,
+                COALESCE(d.recipient, {message_recipient},
+                (SELECT CASE WHEN COUNT(DISTINCT recipient) = 1 THEN MIN(recipient)
+                    ELSE 'authority-job' END FROM authority_deliveries
+                    WHERE message_id = j.subject_id AND j.job_kind = 'request')) AS recipient,
+                l.created_at AS event_time, l.reason_code AS reason_code,
+                COALESCE(d.state, {job_state_expr}, 'unknown') AS subject_state
+                FROM authority_dead_letters l
+                LEFT JOIN authority_deliveries d ON d.delivery_id = l.delivery_id
+                LEFT JOIN authority_jobs j ON j.job_id = l.job_id"""
+    if deliveries:
+        return """SELECT l.dead_letter_id AS dead_letter_id,
+                l.delivery_id AS delivery_id,
+                l.job_id AS job_id,
+                d.message_id AS delivery_message_id,
+                NULL AS job_kind,
+                COALESCE(d.recipient, 'authority-job') AS recipient, l.created_at AS event_time,
+                l.reason_code AS reason_code,
+                COALESCE(d.state, 'unknown') AS subject_state
+                FROM authority_dead_letters l
+                LEFT JOIN authority_deliveries d ON d.delivery_id = l.delivery_id"""
+    return """SELECT dead_letter_id,
+                delivery_id,
+                job_id,
+                NULL AS delivery_message_id,
+                NULL AS job_kind,
+                'authority-job' AS recipient, created_at AS event_time, reason_code,
+                'unknown' AS subject_state
+                FROM authority_dead_letters"""
+
 
 def _authority_failure_windows(conn: Any, *, now: datetime | None = None) -> dict[str, Any]:
     """Count terminal events, not creation cohorts; never read message bodies.
@@ -317,11 +488,14 @@ def _authority_failure_windows(conn: Any, *, now: datetime | None = None) -> dic
     Jobs with exactly one message recipient inherit it (a request message names
     it and has no delivery since #594; older ones also had one). Other jobs use the
     explicit authority-job bucket, keeping each event in exactly one group.
-    Dead letters with reason ``expired_by_cleanup`` (``authority.CLEANUP_EXPIRY_REASON``)
-    record a deliberate operator cleanup, not a failure, and are not counted.
+    Dead letters with an expected-cleanup reason (``expired_by_cleanup`` or
+    ``recipient_settled``) record designed cleanup, not an unresolved fault: they
+    are excluded from failure totals and reported under ``excluded_cleanup`` and
+    ``failure_lifetime.dead_letters_excluded_cleanup`` so every stored row
+    reconciles without inflating failure counts.
     """
-    now = now or datetime.now(UTC)
-    windows: dict[str, Any] = {label: {} for label in ("24h", "7d")}
+    observed_at = normalize_observation_time(now)
+    windows: dict[str, Any] = {label: {} for label in OBSERVATION_WINDOWS}
     lifetime: dict[str, int] = {}
     deliveries = _table_exists(conn, "authority_deliveries")
     jobs = _table_exists(conn, "authority_jobs")
@@ -350,51 +524,276 @@ def _authority_failure_windows(conn: Any, *, now: datetime | None = None) -> dic
                 FROM authority_jobs WHERE state = 'failed'"""
         )
     if _table_exists(conn, "authority_dead_letters"):
-        sources["dead_letters"] = (
-            f"""SELECT COALESCE(d.recipient, {message_recipient},
-                (SELECT CASE WHEN COUNT(DISTINCT recipient) = 1 THEN MIN(recipient)
-                    ELSE 'authority-job' END FROM authority_deliveries
-                    WHERE message_id = j.subject_id AND j.job_kind = 'request')) AS recipient,
-                l.created_at AS event_time, l.reason_code AS reason_code, l.job_id AS job_id
-                FROM authority_dead_letters l
-                LEFT JOIN authority_deliveries d ON d.delivery_id = l.delivery_id
-                LEFT JOIN authority_jobs j ON j.job_id = l.job_id
-                WHERE l.reason_code <> 'expired_by_cleanup'"""
-            if deliveries and {"subject_id", "job_kind"} <= job_columns else
-            """SELECT COALESCE(d.recipient, 'authority-job') AS recipient, l.created_at AS event_time,
-                l.reason_code AS reason_code, l.job_id AS job_id
-                FROM authority_dead_letters l
-                LEFT JOIN authority_deliveries d ON d.delivery_id = l.delivery_id
-                WHERE l.reason_code <> 'expired_by_cleanup'"""
-            if deliveries else
-            """SELECT 'authority-job' AS recipient, created_at AS event_time, reason_code, job_id
-                FROM authority_dead_letters WHERE reason_code <> 'expired_by_cleanup'"""
+        sources["dead_letters"] = _dead_letter_query(
+            deliveries=deliveries, job_columns=job_columns, message_recipient=message_recipient,
         )
     # The same UTC parser handles SQLite text and PostgreSQL lifecycle text.
     # Queries are literals plus the constant fragment above; no identifiers or values are interpolated.
-    cutoffs = {"24h": now - timedelta(days=1), "7d": now - timedelta(days=7)}
+    cutoffs = {label: observed_at - delta for label, delta in OBSERVATION_WINDOWS.items()}
     for metric, query in sources.items():
         lifetime[metric] = 0
+        recent_entries: dict[str, list[tuple[datetime, dict[str, str]]]] = {}
+        undated_dead_letters = 0
+        if metric == "dead_letters":
+            lifetime["dead_letters_excluded_cleanup"] = 0
         for label in cutoffs:
             windows[label][metric] = {"total": 0, "by_recipient": {}}
             if metric == "dead_letters":
                 windows[label][metric]["by_cause"] = dict.fromkeys(DEAD_LETTER_CAUSES, 0)
+                windows[label][metric]["excluded_cleanup"] = {
+                    "total": 0,
+                    "by_reason": dict.fromkeys(EXPECTED_CLEANUP_REASONS, 0),
+                }
+                windows[label][metric]["recent"] = []
+                recent_entries[label] = []
         for row in conn.execute(query):
-            lifetime[metric] += 1
+            if metric == "dead_letters":
+                reason_code = str(row["reason_code"])
+                is_cleanup = reason_code in _EXPECTED_CLEANUP_SET
+                if is_cleanup:
+                    lifetime["dead_letters_excluded_cleanup"] += 1
+                else:
+                    lifetime[metric] += 1
+            else:
+                reason_code = ""
+                is_cleanup = False
+                lifetime[metric] += 1
             event_time = _parse_timestamp(row["event_time"])
             if event_time is None:
+                if metric == "dead_letters" and not is_cleanup:
+                    undated_dead_letters += 1
                 continue
             for label, cutoff in cutoffs.items():
-                if cutoff <= event_time <= now:
+                if cutoff <= event_time <= observed_at:
                     bucket = windows[label][metric]
+                    if is_cleanup:
+                        excluded = bucket["excluded_cleanup"]
+                        excluded["total"] += 1
+                        excluded["by_reason"][reason_code] += 1
+                        continue
                     bucket["total"] += 1
                     recipient = str(row["recipient"])
                     grouped = bucket["by_recipient"]
                     grouped[recipient] = grouped.get(recipient, 0) + 1
                     if "by_cause" in bucket:
-                        cause = dead_letter_cause(row["reason_code"], is_job=row["job_id"] is not None)
+                        is_job = row["job_id"] is not None
+                        cause = dead_letter_cause(reason_code, is_job=is_job)
                         bucket["by_cause"][cause] += 1
+                        recent_entries[label].append((
+                            event_time,
+                            {
+                                "dead_letter_id": str(row["dead_letter_id"] or ""),
+                                "dead_lettered_at": format_utc_z(event_time),
+                                "cause": cause,
+                                "recipient": recipient,
+                                "state": str(row["subject_state"] or "unknown"),
+                                "subject_kind": "job" if is_job else "delivery",
+                            },
+                        ))
+        if metric == "dead_letters":
+            for label, entries in recent_entries.items():
+                entries.sort(
+                    key=lambda item: (item[0], item[1]["dead_letter_id"]),
+                    reverse=True,
+                )
+                recent_slice = [item[1] for item in entries[:RECENT_DEAD_LETTERS_LIMIT]]
+                windows[label][metric]["recent"] = recent_slice
+                total_window = int(windows[label][metric]["total"])
+                omitted = max(0, total_window - len(recent_slice))
+                if omitted > 0:
+                    coverage_reason = "truncated_recent_sample"
+                elif undated_dead_letters > 0:
+                    coverage_reason = "undated_dead_letters_excluded"
+                else:
+                    coverage_reason = "complete"
+                windows[label][metric]["recent_coverage"] = {
+                    "returned": len(recent_slice),
+                    "total": total_window,
+                    "omitted": omitted,
+                    "truncated": omitted > 0,
+                    "undated_excluded": undated_dead_letters,
+                    "event_set_version": event_set_version([item[1]["dead_letter_id"] for item in entries]),
+                    "reason": coverage_reason,
+                    "owner": "none" if coverage_reason == "complete" else "fleet-comms",
+                }
     return {"failure_windows": windows, "failure_lifetime": lifetime}
+
+
+def collect_dead_letter_events_authority(
+    plane_db: Path,
+    *,
+    since: str = "7d",
+    now: datetime | None = None,
+    include_cleanup: bool = False,
+    subject_kind: str | None = None,
+    cause: str | None = None,
+    recipients: Collection[str] | None = None,
+    exclude_recipients: Collection[str] | None = None,
+    expected_event_set_version: str | None = None,
+    limit: int = RECENT_DEAD_LETTERS_LIMIT,
+    offset: int = 0,
+) -> dict[str, Any]:
+    """Page body-free dead-letter events (both delivery and job) over exact metric bounds."""
+    if since != "all" and since not in OBSERVATION_WINDOWS:
+        raise ValueError(f"unknown_since: {since}")
+    if limit < 0 or offset < 0:
+        raise ValueError("limit and offset must be non-negative")
+    if since != "all":
+        cutoff, observed_at = observation_window_bounds(since, now=now)
+    else:
+        cutoff = None
+        observed_at = normalize_observation_time(now)
+    window_meta = {
+        "since": format_utc_z(cutoff) if cutoff is not None else None,
+        "until": format_utc_z(observed_at),
+        "bounds": "[since,until]" if cutoff is not None else "(all,until]",
+    }
+    empty_cleanup = {
+        "total": 0,
+        "by_reason": dict.fromkeys(EXPECTED_CLEANUP_REASONS, 0),
+    }
+    if _authority_file_missing(plane_db):
+        return {
+            "availability": "db_missing",
+            "observed_at": format_utc_z(observed_at),
+            "window": window_meta,
+            "total": None,
+            "rows": [],
+            "excluded_cleanup": empty_cleanup,
+            "coverage": {
+                "complete": False,
+                "reason": "db_missing",
+                "owner": "fleet-comms",
+                "undated_excluded": 0,
+            },
+        }
+    recipient_allow = frozenset(recipients) if recipients is not None else None
+    recipient_deny = frozenset(exclude_recipients) if exclude_recipients is not None else None
+    with _connect_ro(plane_db) as conn, _read_snapshot(conn):
+        if not _table_exists(conn, "authority_dead_letters"):
+            return {
+                "availability": "table_missing",
+                "observed_at": format_utc_z(observed_at),
+                "window": window_meta,
+                "total": None,
+                "rows": [],
+                "excluded_cleanup": empty_cleanup,
+                "coverage": {
+                    "complete": False,
+                    "reason": "table_missing",
+                    "owner": "fleet-comms",
+                    "undated_excluded": 0,
+                },
+            }
+        deliveries = _table_exists(conn, "authority_deliveries")
+        jobs = _table_exists(conn, "authority_jobs")
+        job_columns = _column_names(conn, "authority_jobs") if jobs else set()
+        message_recipient = (
+            _REQUEST_MESSAGE_RECIPIENT if _table_exists(conn, "comms_messages") else "NULL"
+        )
+        query = _dead_letter_query(
+            deliveries=deliveries, job_columns=job_columns, message_recipient=message_recipient,
+        )
+        matched: list[tuple[datetime, dict[str, Any]]] = []
+        excluded_total = 0
+        excluded_by_reason: dict[str, int] = dict.fromkeys(EXPECTED_CLEANUP_REASONS, 0)
+        undated_excluded = 0
+        min_dt = datetime.min.replace(tzinfo=UTC)
+        for row in conn.execute(query):
+            reason_code = str(row["reason_code"])
+            is_cleanup = reason_code in _EXPECTED_CLEANUP_SET
+            is_job = row["job_id"] is not None
+            row_subject_kind = "job" if is_job else "delivery"
+            recipient = str(row["recipient"])
+            if recipient_allow is not None and recipient not in recipient_allow:
+                continue
+            if recipient_deny is not None and recipient in recipient_deny:
+                continue
+            if subject_kind is not None and row_subject_kind != subject_kind:
+                continue
+            event_time = _parse_timestamp(row["event_time"])
+            if cutoff is not None:
+                if event_time is None:
+                    if not is_cleanup or include_cleanup:
+                        undated_excluded += 1
+                    continue
+                if not (cutoff <= event_time <= observed_at):
+                    continue
+            elif event_time is not None and event_time > observed_at:
+                continue
+            if is_cleanup:
+                excluded_total += 1
+                excluded_by_reason[reason_code] += 1
+                if not include_cleanup:
+                    continue
+            row_cause = (
+                reason_code if is_cleanup else dead_letter_cause(reason_code, is_job=is_job)
+            )
+            if cause is not None and row_cause != cause:
+                continue
+            dead_letter_id = str(row["dead_letter_id"] or "")
+            matched.append((
+                event_time if event_time is not None else min_dt,
+                {
+                    "dead_letter_id": dead_letter_id,
+                    "dead_lettered_at": format_utc_z(event_time) if event_time is not None else None,
+                    "cause": row_cause,
+                    "is_cleanup": is_cleanup,
+                    "recipient": recipient,
+                    "state": str(row["subject_state"] or "unknown"),
+                    "subject_kind": row_subject_kind,
+                    "delivery_id": str(row["delivery_id"]) if row["delivery_id"] is not None else None,
+                    "message_id": (
+                        str(row["delivery_message_id"])
+                        if row["delivery_message_id"] is not None
+                        else None
+                    ),
+                    "job_id": str(row["job_id"]) if row["job_id"] is not None else None,
+                    "job_kind": str(row["job_kind"]) if row["job_kind"] is not None else None,
+                },
+            ))
+        matched.sort(key=lambda item: (item[0], item[1]["dead_letter_id"]), reverse=True)
+        current_version = event_set_version([item[1]["dead_letter_id"] for item in matched])
+        excluded_payload = {
+            "total": excluded_total,
+            "by_reason": excluded_by_reason,
+        }
+        if expected_event_set_version is not None and current_version != expected_event_set_version:
+            return {
+                "availability": "available",
+                "observed_at": format_utc_z(observed_at),
+                "window": window_meta,
+                "event_set_version": current_version,
+                "expected_event_set_version": expected_event_set_version,
+                "total": None,
+                "rows": [],
+                "excluded_cleanup": excluded_payload,
+                "coverage": {
+                    "complete": False,
+                    "reason": "event_set_changed",
+                    "owner": "fleet-comms",
+                    "undated_excluded": undated_excluded,
+                },
+            }
+        total = len(matched)
+        page = [item[1] for item in matched[offset : offset + limit]]
+        return {
+            "availability": "available",
+            "observed_at": format_utc_z(observed_at),
+            "window": window_meta,
+            "event_set_version": current_version,
+            "total": total,
+            "rows": page,
+            "excluded_cleanup": excluded_payload,
+            "coverage": {
+                "complete": undated_excluded == 0,
+                "reason": (
+                    "undated_dead_letters_excluded" if undated_excluded > 0 else "complete"
+                ),
+                "owner": "fleet-comms" if undated_excluded > 0 else "none",
+                "undated_excluded": undated_excluded,
+            },
+        }
 
 
 DEAD_LETTER_CAUSES = (
@@ -417,6 +816,13 @@ def dead_letter_cause(reason_code: object, *, is_job: bool) -> str:
     if is_job:
         return "job_expired" if reason_code == "deadline_expired" else "other"
     return _DELIVERY_DEAD_LETTER_CAUSES.get(str(reason_code), "other")
+
+
+def delivery_dead_letter_cause(reason_code: object) -> str:
+    """Map a delivery dead-letter ``reason_code`` to its closed display cause, preserving cleanup expiry."""
+    if str(reason_code) == CLEANUP_EXPIRY_REASON:
+        return CLEANUP_EXPIRY_REASON
+    return dead_letter_cause(reason_code, is_job=False)
 
 
 def _parse_timestamp(value: object) -> datetime | None:
