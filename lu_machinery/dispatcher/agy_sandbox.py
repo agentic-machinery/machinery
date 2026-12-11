@@ -372,27 +372,28 @@ def _host_projections(env: Mapping[str, str]) -> tuple[list[str], list[int]]:
             raise Refused("fleet_selector_unprojectable")
         overlays[selector.parent] = ({selector.name: data}, True, "fleet_selector_unprojectable")
 
+    binding_target: Path | None = None
     if host_context.CONTEXT_ENV not in env:
         try:
             binding = host_context.default_binding_bytes()
         except host_context.HostContextError as exc:
             raise Refused(f"host_binding_unprojectable: {exc.code}") from None
         if binding is not None:
-            target = host_context.DEFAULT_PATH
-            if target.parent == target.parent.parent:
+            binding_target = host_context.DEFAULT_PATH
+            if binding_target.parent == binding_target.parent.parent:
                 raise Refused("host_binding_unprojectable: invalid_parent")
-            if target.parent in overlays:
-                files, _, _ = overlays[target.parent]
-                if target.name in files:
+            if binding_target.parent in overlays:
+                files, _, _ = overlays[binding_target.parent]
+                if binding_target.name in files:
                     raise Refused("host_binding_unprojectable: path_collision")
-                files[target.name] = binding
+                files[binding_target.name] = binding
             else:
-                overlays[target.parent] = (
-                    {target.name: binding},
+                overlays[binding_target.parent] = (
+                    {binding_target.name: binding},
                     True,
                     "host_binding_unprojectable: parent_unreadable",
                 )
-            env_vars.append((host_context.CONTEXT_ENV, str(target)))
+            env_vars.append((host_context.CONTEXT_ENV, str(binding_target)))
 
     if not env.get(CONFIG_DIR_ENV):
         try:
@@ -403,10 +404,18 @@ def _host_projections(env: Mapping[str, str]) -> tuple[list[str], list[int]]:
             config_dir, config_entries = config_projection
             if config_dir == config_dir.parent:
                 raise Refused("config_override_unprojectable: invalid_config_dir")
-            if any(other.is_relative_to(config_dir) for other in overlays):
-                raise Refused("config_override_unprojectable: directory_collision")
+            if binding_target is not None and (
+                binding_target == config_dir or binding_target.is_relative_to(config_dir)
+            ):
+                raise Refused("config_override_unprojectable: invalid_config_dir")
+            # When the selector lives in config_dir (accepted by both host readers), combine the
+            # validated config entries and selector bytes in one read-only tmpfs without exposing
+            # unvalidated host siblings inside LU_CONFIG_DIR.
+            merged = dict(config_entries)
+            if config_dir in overlays:
+                merged.update(overlays[config_dir][0])
             overlays[config_dir] = (
-                dict(config_entries),
+                merged,
                 False,
                 "config_override_unprojectable: parent_unreadable",
             )

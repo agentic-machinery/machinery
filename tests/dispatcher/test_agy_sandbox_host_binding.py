@@ -6,6 +6,8 @@ Defect classes these tests fail on:
   Linux VFS mount detachment and exposes the replacement host file (overflow uid / untrusted_context).
 - A shared selector/host-binding directory that ``--dev-bind``s the host binding underneath ``--ro-bind-data``
   or remounts a parent read-only before mounting a nested ``config_dir`` tmpfs.
+- A supported selector/config-override co-location (selector inside ``config_dir`` or a hidden subdirectory of
+  ``config_dir``) rejected as a directory collision instead of combined cleanly onto read-only tmpfs mounts.
 - Fail-open host projections accepting untrusted/colliding sources, leaking memfds on refusal, or aborting
   launch when an unrelated temp file vanishes during sibling scanning.
 """
@@ -226,6 +228,76 @@ def test_shared_selector_and_host_binding_dir_uses_single_tmpfs_without_dev_bind
             os.close(fd)
 
 
+def test_selector_colocated_in_config_dir_or_hidden_subdir_combines_cleanly(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Defect class (F1): selector placed in runtime config_dir or a hidden subdir of config_dir is refused
+    instead of projected cleanly without exposing unvalidated siblings in LU_CONFIG_DIR."""
+    machinery_dir = tmp_path / "etc-machinery"
+    machinery_dir.mkdir()
+    binding = machinery_dir / "host.v1.json"
+    binding.write_bytes(b'{"schema":"machinery.host.v1"}\n')
+    config_dir = machinery_dir / "config"
+    config_dir.mkdir()
+    unvalidated = config_dir / ".unvalidated-sibling"
+    unvalidated.write_bytes(b"ignored")
+
+    selector = config_dir / "fleet-selector.yaml"
+    selector_bytes = b"version: 1\nactive_slugs: {}\n"
+    cfg_bytes = b"schema_version: pool-pace.v1\n"
+    binding_bytes = b'{"schema":"machinery.host.v1","v":1}\n'
+
+    monkeypatch.setattr(host_context, "DEFAULT_PATH", binding)
+    monkeypatch.setattr(host_context, "default_binding_bytes", lambda: binding_bytes)
+    monkeypatch.setattr(git_credentials, "trusted_selector_bytes", lambda _env: (selector, selector_bytes))
+    monkeypatch.setattr(
+        config_layer,
+        "default_override_files",
+        lambda: (config_dir, (("fleet-selector.yaml", b"stale-config-copy\n"), ("pool_pace.yaml", cfg_bytes))),
+    )
+
+    argv, descriptors = agy_sandbox._host_projections({git_credentials.SELECTOR_ENV: str(selector)})
+    try:
+        ops = _mount_ops(argv)
+        tmpfs_targets = [op[1] for op in ops if op[0] == "--tmpfs"]
+        dev_binds = {op[1] for op in ops if op[0] in ("--dev-bind", "--dev-bind-try")}
+        bind_data = {op[2]: int(op[1]) for op in ops if op[0] == "--ro-bind-data"}
+        # One tmpfs for machinery_dir and one combined tmpfs for config_dir; unvalidated sibling is not dev-bound.
+        assert tmpfs_targets == [str(machinery_dir), str(config_dir)]
+        assert str(unvalidated) not in dev_binds
+        assert str(config_dir) not in dev_binds
+        assert set(bind_data) == {
+            str(binding),
+            str(config_dir / "pool_pace.yaml"),
+            str(selector),
+        }
+        # Selector bytes come from trusted_selector_bytes(), not a duplicate or stale config copy.
+        assert os.pread(bind_data[str(selector)], 4096, 0) == selector_bytes
+        assert os.pread(bind_data[str(config_dir / "pool_pace.yaml")], 4096, 0) == cfg_bytes
+    finally:
+        for fd in descriptors:
+            os.close(fd)
+
+    # Also accepted: selector inside a hidden subdirectory of config_dir (skipped by default_override_files).
+    hidden_dir = config_dir / ".selector"
+    hidden_dir.mkdir()
+    hidden_selector = hidden_dir / "selector.yaml"
+    hidden_selector.write_bytes(selector_bytes)
+    monkeypatch.setattr(git_credentials, "trusted_selector_bytes", lambda _env: (hidden_selector, selector_bytes))
+    monkeypatch.setattr(config_layer, "default_override_files", lambda: (config_dir, (("pool_pace.yaml", cfg_bytes),)))
+    argv, descriptors = agy_sandbox._host_projections({git_credentials.SELECTOR_ENV: str(hidden_selector)})
+    try:
+        ops = _mount_ops(argv)
+        tmpfs_targets = [op[1] for op in ops if op[0] == "--tmpfs"]
+        remount_targets = [op[1] for op in ops if op[0] == "--remount-ro"]
+        assert tmpfs_targets == [str(machinery_dir), str(config_dir), str(hidden_dir)]
+        assert remount_targets == [str(hidden_dir), str(config_dir), str(machinery_dir)]
+    finally:
+        for fd in descriptors:
+            os.close(fd)
+
+
 def test_host_projections_fail_closed_and_tolerate_vanished_temp_sibling(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -253,16 +325,15 @@ def test_host_projections_fail_closed_and_tolerate_vanished_temp_sibling(
     with pytest.raises(agy_sandbox.Refused, match="host_binding_unprojectable: path_collision"):
         agy_sandbox._host_projections({git_credentials.SELECTOR_ENV: str(binding)})
 
-    # config_dir colliding with selector.parent refuses instead of exposing unvalidated siblings.
+    # config_dir containing host_context.DEFAULT_PATH refuses (matches host_context.py and config_layer/loader.py).
+    monkeypatch.setattr(config_layer, "default_override_files", lambda: (machinery_dir, ()))
+    with pytest.raises(agy_sandbox.Refused, match="config_override_unprojectable: invalid_config_dir"):
+        agy_sandbox._host_projections({})
+
+    # Error mid-projection closes all already-created memfds (no FD leak).
     selector = machinery_dir / "selector.yaml"
     selector.write_bytes(b"version: 1\n")
     monkeypatch.setattr(git_credentials, "trusted_selector_bytes", lambda _env: (selector, b"version: 1\n"))
-    monkeypatch.setattr(host_context, "default_binding_bytes", lambda: None)
-    monkeypatch.setattr(config_layer, "default_override_files", lambda: (machinery_dir, ()))
-    with pytest.raises(agy_sandbox.Refused, match="config_override_unprojectable: directory_collision"):
-        agy_sandbox._host_projections({git_credentials.SELECTOR_ENV: str(selector)})
-
-    # Error mid-projection closes all already-created memfds (no FD leak).
     monkeypatch.setattr(config_layer, "default_override_files", lambda: None)
     monkeypatch.setattr(host_context, "default_binding_bytes", lambda: b'{"schema":"machinery.host.v1"}')
     created_fds: list[int] = []
@@ -309,14 +380,15 @@ def test_host_projections_fail_closed_and_tolerate_vanished_temp_sibling(
             os.close(fd)
 
 
-@pytest.mark.parametrize("shared_parent", [False, True])
+@pytest.mark.parametrize("layout", ["separate", "shared_selector_binding", "selector_in_config_dir"])
 def test_live_bwrap_host_binding_and_fleet_comms_survive_host_atomic_replace(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
-    shared_parent: bool,
+    layout: str,
 ) -> None:
     """AC-02 (#2518): host-side atomic replace of host.v1.json, selector.yaml, or config overrides must not
-    detach the sandbox's projected read-only mounts or break host_context / fleet_comms reads mid-run.
+    detach the sandbox's projected read-only mounts or break host_context / Fleet Comms (publish, pending,
+    receive/claim, ack) mid-run across separate, shared-binding, and selector-in-config_dir layouts.
     """
     if not _bwrap_usable():
         if os.environ.get("CI", "").lower() == "true":
@@ -325,19 +397,27 @@ def test_live_bwrap_host_binding_and_fleet_comms_survive_host_atomic_replace(
 
     state_root = tmp_path / "state"
     state_root.mkdir(mode=0o700)
-    fleet_root = state_root / "batch_state" / "fleet-comms" / "v1"
-    with AuthorityService(root=fleet_root):
-        pass
+    live_fleet = state_root / "batch_state" / "fleet-comms" / "v1"
+    with AuthorityService(root=live_fleet) as service:
+        service.create_channel("cto")
+    scratch_fleet = tmp_path / "scratch-fleet"
+    with AuthorityService(root=scratch_fleet) as service:
+        service.create_channel("cto")
 
     machinery_dir = tmp_path / "etc-machinery"
     machinery_dir.mkdir()
-    selector_dir = machinery_dir if shared_parent else (tmp_path / "etc-selector")
-    selector_dir.mkdir(exist_ok=True)
+    config_dir = machinery_dir / "config"
+    config_dir.mkdir()
+    if layout == "shared_selector_binding":
+        selector_dir = machinery_dir
+    elif layout == "selector_in_config_dir":
+        selector_dir = config_dir
+    else:
+        selector_dir = tmp_path / "etc-selector"
+        selector_dir.mkdir()
 
     binding = machinery_dir / "host.v1.json"
     selector = selector_dir / "selector.yaml"
-    config_dir = machinery_dir / "config"
-    config_dir.mkdir()
     cfg_file = config_dir / "pool_pace.yaml"
     sibling = machinery_dir / "placement.v1.json"
     link = machinery_dir / "placement.link"
@@ -355,10 +435,14 @@ def test_live_bwrap_host_binding_and_fleet_comms_survive_host_atomic_replace(
     sibling.write_bytes(b'{"sibling":"ok"}\n')
     link.symlink_to("placement.v1.json")
 
+    cfg_entries: tuple[tuple[str, bytes], ...] = (("pool_pace.yaml", launch_cfg),)
+    if layout == "selector_in_config_dir":
+        cfg_entries = (("pool_pace.yaml", launch_cfg), (selector.name, launch_selector))
+
     monkeypatch.setattr(host_context, "DEFAULT_PATH", binding)
     monkeypatch.setattr(host_context, "default_binding_bytes", lambda: launch_binding)
     monkeypatch.setattr(git_credentials, "trusted_selector_bytes", lambda _env: (selector, launch_selector))
-    monkeypatch.setattr(config_layer, "default_override_files", lambda: (config_dir, (("pool_pace.yaml", launch_cfg),)))
+    monkeypatch.setattr(config_layer, "default_override_files", lambda: (config_dir, cfg_entries))
 
     argv, descriptors = agy_sandbox._host_projections({git_credentials.SELECTOR_ENV: str(selector)})
     bwrap = _resolve_fixed_system_executable("bwrap", reject_roots=())
@@ -376,23 +460,44 @@ binding = Path(sys.argv[2])
 selector = Path(sys.argv[3])
 cfg_file = Path(sys.argv[4])
 sibling_link = Path(sys.argv[5])
+scratch_fleet = sys.argv[6]
 host_context.DEFAULT_PATH = binding
 
-def snapshot():
+def run_fc(*args, stdin_text=None):
+    return subprocess.run(
+        [sys.executable, "-I", "-c",
+         "import sys; sys.path.insert(0, sys.argv[1]); "
+         "from lu_machinery.fleet_comms.cli import main; "
+         "raise SystemExit(main(sys.argv[2:]))",
+         sys.argv[1], *args],
+        input=stdin_text, capture_output=True, text=True, timeout=30, check=False,
+    )
+
+def snapshot(phase):
     st = os.lstat(binding)
     rdonly = bool(os.statvfs(binding).f_flag & os.ST_RDONLY)
     raw = host_context._read_bytes(binding, override=True).decode()
     ctx = host_context.load_host_context(role="state")
     sel = git_credentials._read_host_selector_bytes(selector).decode()
     cfg = cfg_file.read_text(encoding="utf-8")
-    fc = subprocess.run(
-        [sys.executable, "-I", "-c",
-         "import sys; sys.path.insert(0, sys.argv[1]); "
-         "from lu_machinery.fleet_comms.cli import main; "
-         "raise SystemExit(main(sys.argv[2:]))",
-         sys.argv[1], "deliveries", "pending", "--recipient", "claude-cto"],
-        capture_output=True, text=True, timeout=30, check=False,
+    # Default-root pending resolves state_root directly from LU_HOST_CONTEXT.
+    pend_default = run_fc("deliveries", "pending", "--recipient", "claude-cto")
+    # Full publish -> pending -> receive (claim+read) -> ack cycle; write guard still validates LU_HOST_CONTEXT.
+    pub = run_fc(
+        "channel", "publish", "cto", "-", "--root", scratch_fleet,
+        "--sender", "claude-cto", "--source", "cto", "--recipient", "claude-cto",
+        "--idempotency-key", f"msg-{phase}",
+        stdin_text=f"body-{phase}\\n",
     )
+    pend_scratch = run_fc("deliveries", "pending", "--root", scratch_fleet, "--recipient", "claude-cto")
+    recv = run_fc("deliveries", "receive", "--root", scratch_fleet, "--recipient", "claude-cto", "--worker-id", "claude-cto")
+    recv_data = json.loads(recv.stdout) if recv.returncode == 0 else {}
+    delivery = recv_data.get("delivery") or {}
+    ack = run_fc(
+        "deliveries", "ack", str(delivery.get("delivery_id", "")),
+        "--root", scratch_fleet, "--worker-id", "claude-cto",
+        "--fence-token", str(delivery.get("fence_token", "")),
+    ) if delivery else None
     return {
         "dev_ino": [st.st_dev, st.st_ino],
         "uid_ok": st.st_uid == os.geteuid(),
@@ -402,16 +507,23 @@ def snapshot():
         "state_root": str(ctx.state_root),
         "sel": sel,
         "cfg": cfg,
-        "fc_rc": fc.returncode,
-        "fc_out": fc.stdout.strip(),
-        "fc_err": fc.stderr.strip(),
+        "pend_default_rc": pend_default.returncode,
+        "pend_default_out": pend_default.stdout.strip(),
+        "pub_rc": pub.returncode,
+        "pub_err": pub.stderr.strip(),
+        "pend_scratch_rc": pend_scratch.returncode,
+        "pend_scratch_out": pend_scratch.stdout.strip(),
+        "recv_rc": recv.returncode,
+        "recv_body": delivery.get("body", "").strip(),
+        "ack_rc": ack.returncode if ack is not None else -1,
+        "ack_out": ack.stdout.strip() if ack is not None else "",
     }
 
-before = snapshot()
+before = snapshot("before")
 print("READY", flush=True)
 if sys.stdin.readline().strip() != "GO":
     raise SystemExit(9)
-after = snapshot()
+after = snapshot("after")
 erofs = []
 for target in (binding, binding.with_name("new"), selector, cfg_file.with_name("new")):
     try:
@@ -438,7 +550,7 @@ print(json.dumps({
             str(bwrap), "--dev-bind", "/", "/", *argv,
             "--unshare-pid", "--proc", "/proc", "--die-with-parent",
             "--", sys.executable, "-I", "-c", probe, repo_root,
-            str(binding), str(selector), str(cfg_file), str(link),
+            str(binding), str(selector), str(cfg_file), str(link), str(scratch_fleet),
         ],
         env=child_env,
         stdin=subprocess.PIPE,
@@ -489,8 +601,15 @@ print(json.dumps({
         assert snap["state_root"] == str(state_root)
         assert snap["sel"] == launch_selector.decode("utf-8")
         assert snap["cfg"] == launch_cfg.decode("utf-8")
-        assert snap["fc_rc"] == 0, snap["fc_err"]
-        assert json.loads(snap["fc_out"])["count"] == 0
+        assert snap["pend_default_rc"] == 0, snap["pend_default_out"]
+        assert json.loads(snap["pend_default_out"])["count"] == 0
+        assert snap["pub_rc"] == 0, snap["pub_err"]
+        assert snap["pend_scratch_rc"] == 0, snap["pend_scratch_out"]
+        assert json.loads(snap["pend_scratch_out"])["count"] == 1
+        assert snap["recv_rc"] == 0
+        assert snap["recv_body"] == f"body-{phase}"
+        assert snap["ack_rc"] == 0, snap["ack_out"]
+        assert json.loads(snap["ack_out"])["state"] == "acknowledged"
     assert result["before"]["dev_ino"] == result["after"]["dev_ino"]
     assert result["sibling"] == '{"sibling":"ok"}'
     assert result["erofs"] == ["EROFS", "EROFS", "EROFS", "EROFS"]
