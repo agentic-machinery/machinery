@@ -564,7 +564,7 @@ def _resolve_role(
             )
             if has_explicit_pin:
                 codex_account = invocation_codex_account(route["invocation"], resolve_default=False)
-            elif has_sibling_b_sub:
+            elif fallback_chain and has_sibling_b_sub:
                 codex_account = "sub"
             elif health is not None:
                 codex_account = invocation_codex_account(route["invocation"], resolve_default=True)
@@ -605,6 +605,8 @@ def _resolve_role(
                 resolved_python = _launch_project_interpreter()
                 if resolved_python is not None:
                     argv[0] = resolved_python
+                elif fallback_chain:
+                    exclusions.append("project_interpreter_unavailable")
             if (
                 fallback_chain
                 and route["route"] == "codex"

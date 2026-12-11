@@ -110,14 +110,25 @@ def test_authorities_have_one_native_holder_per_family():
         assert eligible_families == expected_families, excluded_family
 
 
-def test_astra63_advisor_and_council_fallback_resolves_to_latest_sol_never_astra62(catalog):
+def test_astra63_advisor_and_council_fallback_resolves_to_latest_sol_never_astra62(catalog, tmp_path, monkeypatch):
     """Defect class (#2542, C-10673): gpt-6.3-astra advisor/council fallback resolving to gpt-6.2-astra or nothing,
-    or skipping a healthy gpt-6.3-astra seat."""
+    skipping a healthy gpt-6.3-astra seat, or orchestrator escalation triggers still routing advisory/architecture to Sol."""
+    import os
+
+    fake_python = tmp_path / "fake-python"
+    fake_python.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    os.chmod(fake_python, 0o700)
+    monkeypatch.delenv("LEARN_UKRAINIAN_PYTHON", raising=False)
+    monkeypatch.setenv("LU_PYTHON", str(fake_python))
+
     # Explicit catalog routing data pins fallback to openai_frontier (latest Sol), never gpt-6.2-astra.
     assert catalog["seats"]["openai_advisor"]["fallback_seat"] == "openai_frontier"
     assert catalog["seats"]["openai_frontier"]["model_id"] == CURRENT_SOL
     assert catalog["budget_substitution_models"]["codex"]["gpt-6.3-astra"] == CURRENT_SOL
     assert catalog["budget_substitution_models"]["codex"]["gpt-6.3-astra"] != "gpt-6.2-astra"
+    # F6: orchestrator_seats escalation triggers stay narrowed to Sol execution work, not advisory/architecture.
+    assert catalog["orchestrator_seats"]["claude"]["escalate_when"] == "deep_single_shot_execution"
+    assert catalog["orchestrator_seats"]["codex"]["escalate_when"] == "driver_and_bounded_execution"
 
     # Healthy or partially healthy Astra 6.3 must NEVER be skipped in favour of its fallback.
     for role in ("designated_authorities", "openai_advisor"):
@@ -226,8 +237,9 @@ def test_astra63_advisor_and_council_fallback_resolves_to_latest_sol_never_astra
 
 
 def test_advisor_routes_pin_account_a_under_b_sub_default_and_use_project_interpreter(catalog, tmp_path, monkeypatch):
-    """Defect classes (#2542 F2 & F5): unpinned Codex native advisor/fallback routes shadowing account a when
-    b-sub is the configured default, or launch argv emitting checkout-relative .venv/bin/python."""
+    """Defect classes (#2542 F2, F5 & F7): unpinned Codex native advisor/fallback routes shadowing account a when
+    b-sub is the configured default, standalone Sol routes diverging from their dispatch account under b-sub,
+    or advisor launch returning eligible relative .venv/bin/python when no project interpreter is available."""
     import os
 
     from lu_machinery.agent_runtime import codex_accounts
@@ -269,6 +281,40 @@ def test_advisor_routes_pin_account_a_under_b_sub_default_and_use_project_interp
     assert sol_by_route["native"].health_provenance["normalized_key"] == "codex:a"
     assert sol_by_route["native"].argv[0] == str(fake_python)
     assert sol_by_route["native"].argv[sol_by_route["native"].argv.index("--codex-account") + 1] == "sub"
+
+    # F7: Standalone unpinned Sol routes (outside fallback chains) stay aligned with the configured b-sub default
+    # so health evaluation matches their unpinned dispatch command.
+    standalone_res = resolve_role("code_review_critical", catalog=catalog, purpose="launch", health=snap)
+    standalone_sol = {row.route_name: row for row in standalone_res.candidates if row.seat == "openai_frontier"}
+    assert standalone_sol["native"].health == "unhealthy"
+    assert standalone_sol["native"].health_provenance["normalized_key"] == "codex:b"
+    assert "--codex-account" not in standalone_sol["native"].argv
+
+    # F5: When no project interpreter is available (unset or missing binding and no primary .venv/bin/python),
+    # advisor-chain launch candidates fail closed with an explicit exclusion while inspect mode stays intact.
+    empty_root = tmp_path / "no-venv-root"
+    empty_root.mkdir()
+    monkeypatch.setenv("LU_PRIMARY_REPO_ROOT", str(empty_root))
+    for bad_python in (None, str(tmp_path / "missing-python"), ".venv/bin/python"):
+        if bad_python is None:
+            monkeypatch.delenv("LU_PYTHON", raising=False)
+        else:
+            monkeypatch.setenv("LU_PYTHON", bad_python)
+        no_interp_launch = resolve_role("openai_advisor", catalog=catalog, purpose="launch")
+        assert no_interp_launch.candidates
+        assert all("project_interpreter_unavailable" in row.exclusion_reasons for row in no_interp_launch.candidates)
+        assert [row for row in no_interp_launch.candidates if not row.exclusion_reasons] == []
+        no_interp_fallback = resolve_role(
+            "openai_advisor",
+            catalog=catalog,
+            purpose="launch",
+            context={"unavailable_models": ["gpt-6.3-astra"]},
+        )
+        assert all("project_interpreter_unavailable" in row.exclusion_reasons for row in no_interp_fallback.candidates)
+        assert [row for row in no_interp_fallback.candidates if not row.exclusion_reasons] == []
+        inspect_res = resolve_role("openai_advisor", catalog=catalog, purpose="inspect")
+        assert all(row.exclusion_reasons == () for row in inspect_res.candidates)
+        assert all(row.argv[0] == ".venv/bin/python" for row in inspect_res.candidates)
 
 
 def test_seat_fallback_validation_rejects_cycles_cross_family_unqualified_and_unknown(catalog):

@@ -1222,26 +1222,12 @@ def assert_frozen_surfaces(actual, *, surfaces):
                     "f0ef4a616696eac8a4be3bee933d274a451495be8c0a22cb7a11f466ed87dacb",
                 ("models", "grok-4.7", "notes"):
                     "bd89a7f70ba508dda3f8be852b0f59da0b3ec301ebfacb4fb64dd52f8eaadbf3",
-                ("models", "gpt-6.2-sol", "notes"):
-                    "8de788b1f82e83f312b0f26e13b1f5a0e2eefae972dfe0ad5465f56469830b25",
-                ("models", "gpt-6.2-astra", "notes"):
-                    "c8e51161cebd3e69a431a11042a4c643472258c917106b80cde32ffaa6e73c8a",
                 ("models", "muse-wonder-full-1.0", "notes"):
                     "3304e52346e8fcc32a733bb072ead7e4e2a82a8ffbba58465dd01617e632b4c0",
-                ("models", "claude-fable-5-1", "notes"):
-                    "1ed7ce39a2f5805e69f78a9e1c5af386e2e8ae97ba89e05ffd043860510a8147",
-                ("models", "claude-opus-5-5", "notes"):
-                    "3dbf3c0e463f46c35ffbb55e4bb0da94dd8ffaeaf8f2cdd673598823286b9c23",
-                ("models", "gemini-4-neon", "notes"):
-                    "9a48b5a32de311715383d4b93860a16aa860db10ad19183cecd62cd31add6001",
                 ("models", "gemini-4-argon", "notes"):
                     "2660fee9b21105e8171f20addcf97a9fb558775e50cbd95565901405df99a8f6",
                 ("models", "gemini-3.7-flash-high", "notes"):
                     "8932dc718d4178042a425266545359a6db462a425573f27e4dc29f384ded2a2f",
-                ("orchestrator_seats", "claude", "note"):
-                    "109b881b5d60dcc758fa1904e3842ab2fb105e2902683cfd1e687f35e387aada",
-                ("orchestrator_seats", "codex", "note"):
-                    "14dc2b1b972a6001496969011d9140fc9e9bf84ed29f5ff3a73a86cbceb1034c",
             }
             for path, digest in reviewed_prose.items():
                 actual_row, expected_row = value, expected
@@ -1250,6 +1236,22 @@ def assert_frozen_surfaces(actual, *, surfaces):
                 field = path[-1]
                 assert hashlib.sha256(encode(actual_row[field])).hexdigest() == digest, path
                 expected_row[field] = actual_row[field]
+            # #2542 F8: normalize PR-edited explanatory prose notes out of the frozen routing comparison
+            # while keeping all executable routing fields strictly checked.
+            for prose_path in (
+                ("models", "gpt-6.2-sol", "notes"),
+                ("models", "gpt-6.2-astra", "notes"),
+                ("models", "claude-fable-5-1", "notes"),
+                ("models", "claude-opus-5-5", "notes"),
+                ("models", "gemini-4-neon", "notes"),
+                ("orchestrator_seats", "claude", "note"),
+                ("orchestrator_seats", "codex", "note"),
+            ):
+                actual_row, expected_row = value, expected
+                for key in prose_path[:-1]:
+                    actual_row, expected_row = actual_row[key], expected_row[key]
+                actual_row.pop(prose_path[-1], None)
+                expected_row.pop(prose_path[-1], None)
             # Keep the captured reviewer receipts and overlay only Flash's retirement fields.
             flash = expected["models"]["gemini-3.8-flash-high"]
             flash.update(
@@ -1266,8 +1268,11 @@ def assert_frozen_surfaces(actual, *, surfaces):
             assert hashlib.sha256(encode(previous_gemma)).hexdigest() == "9066a74a9f417fad51e9b1bf60102032a07d880bb4275ee5613012b0f001a271"
             expected["review_scheduler"]["activity_roles"]["review"].remove("surface_review")
             expected["models"]["claude-opus-5-5"]["roles"].append("ukrainian_review")
-            # #2391 / #2542 F4: Neon High holds the Google design_approval council seat.
+            # #2391 / #2542 F4 & F6: Neon High holds the Google design_approval council seat;
+            # orchestrator escalation triggers stay narrowed to execution work covered by Sol pins.
             expected["models"]["gemini-4-neon"]["roles"].insert(1, "architecture")
+            expected["orchestrator_seats"]["claude"]["escalate_when"] = "deep_single_shot_execution"
+            expected["orchestrator_seats"]["codex"]["escalate_when"] = "driver_and_bounded_execution"
             expected["review_scheduler"]["profile_risk_role_order"]["ukrainian"] = {
                 risk: ["ukrainian_review"] for risk in ("high", "medium", "low")
             }

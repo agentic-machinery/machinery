@@ -1450,7 +1450,7 @@ orchestrator_seats:
     effort: high
     escalate_model_id: {role: openai_frontier_coder}
     escalate_effort: high
-    escalate_when: deep_single_shot_or_architecture
+    escalate_when: deep_single_shot_execution
     note: >-
       Opus 5.5 is the Claude authority seat and executes advanced
       work in architecture, hard coding and deep code review. The Claude CTO
@@ -1473,7 +1473,7 @@ orchestrator_seats:
     effort: high
     escalate_model_id: {role: openai_frontier_coder}
     escalate_effort: high
-    escalate_when: consequential_advisory
+    escalate_when: driver_and_bounded_execution
     note: >
       Operator 2026-11-17: GPT-6.2 Sol @ high (replacing 6.1, #9230) is the Codex orchestrator,
       coder, reviewer and driver-execution escalation pin; consequential advice, architecture,
