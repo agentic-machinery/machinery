@@ -1445,6 +1445,44 @@ def test_stale_spawn_recovery_rechecks_process_before_terminalizing(tmp_path, mo
     assert store.read("racing-spawn")["status"] == "running"
 
 
+@pytest.mark.parametrize("command", ["status", "wait"])
+def test_foreign_pid_namespace_observer_never_crashes_invisible_live_supervisor(tmp_path, monkeypatch, capsys,
+                                                                                command):
+    """Defect class: a record rewritten to crashed because its supervisor is invisible from another PID namespace.
+
+    In an AGY sandbox (bwrap --unshare-pid, its own /proc) the host supervisor's /proc entry is absent, so its
+    identity reads as gone although it still runs (#2502). Status and wait must leave the record untouched and
+    report liveness unknown, once per run.
+    """
+    from lu_machinery.orchestration import dead_worker_state
+
+    monkeypatch.setenv("LU_TASKS_DIR", str(tmp_path))
+    monkeypatch.delenv(worker.write_boundary.BROKER_ENV, raising=False)
+    record = dict(schema_version=2, task_id="nested-observer", run_nonce="live-run", status="running",
+                  agent="agy", mode="workspace-write", pid=os.getpid(),
+                  process_start=worker._identity(os.getpid()), started_at=store.now())
+    store.replace(record)
+    path = store.record_path("nested-observer")
+    before = path.read_bytes()
+    nested = "pid:[4026532999]"  # any namespace but the initial one
+    monkeypatch.setattr(dead_worker_state, "_pid_namespace", lambda process="self": nested)
+    monkeypatch.setattr(dead_worker_state, "_proc_pid_namespace", lambda: nested)
+    monkeypatch.setattr(worker, "_identity", lambda _pid: None)  # /proc/<host pid> is absent in the nested view
+    # Settlement side effects need a real worktree; stub them so a wrongful settlement shows as a crashed write.
+    monkeypatch.setattr(worker, "_spec", lambda *_args: None)
+    monkeypatch.setattr(worker.git, "snapshot_delivery", lambda *_args: {})
+    monkeypatch.setattr(worker, "_reap_settled", lambda *_args, **_kwargs: None)
+    worker._LIVENESS_UNKNOWN.discard(("nested-observer", "live-run"))
+    if command == "status":
+        observed, code = worker._observe(store.read("nested-observer", "live-run")), 0
+    else:
+        observed, code = worker.wait("nested-observer", "live-run", timeout=0.2, poll_interval=0.01)
+    assert observed["status"] == "running"
+    assert code == (0 if command == "status" else 124)
+    assert path.read_bytes() == before
+    assert capsys.readouterr().err.count("supervisor liveness unknown") == 1
+
+
 @pytest.mark.parametrize("mode", ["read-only", "workspace-write"])
 def test_dispatch_prompt_destination_collision_settles_failed_spawn(sandbox, mode):
     """A prompt file that already holds the submission is that task's prompt, not a failed spawn.
