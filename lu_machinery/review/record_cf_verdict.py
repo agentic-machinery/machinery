@@ -632,7 +632,7 @@ def _completion_refusal(reply: str, *, allow_p3_only: bool = False, carry_p2: bo
     if (
         allow_p3_only
         and verdict == "CHANGES_REQUESTED"
-        and payload["overall"]["correctness"] == "incorrect"
+        and payload["overall"]["correctness"] in {"correct", "incorrect"}
         and attests_completion(payload)
         and "BLOCKED" not in _explanation_rejections(payload)
         and _follow_up_residuals(reply, carry_p2=carry_p2)

@@ -527,6 +527,74 @@ def test_explicit_approve_with_carried_p2_and_follow_up_keeps_all_residuals(
 
 
 @pytest.mark.usefixtures("configured_roots", "recorder_matcher", "agent_runtime_roots")
+def test_explicit_approve_with_carried_p2_and_p1_follow_up_publishes_approval(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    """Defect class: a complete explicit approval (overall.correctness='correct') combining an eligible carried P2
+    with a P1-rated follow-up (origin=null) normalizes to CHANGES_REQUESTED and is refused by _completion_refusal's
+    correctness=='incorrect' check, publishing CHANGES_REQUESTED without residuals instead of APPROVED (#2540 F2)."""
+    tasks, comments, _ = _setup_p2_carry_record(monkeypatch, tmp_path)
+    carried_p2 = _p2_finding("F1", priority="P2", path="lu_machinery/common/helper.py")
+    p1_follow_up = {
+        **_p2_finding("F2", priority="P1", path="lu_machinery/common/helper.py"),
+        "origin": None,
+    }
+    reply = _p2_reply(
+        [carried_p2, p1_follow_up],
+        correctness="correct",
+        explanation="Carrying eligible P2 F1 alongside P1-rated follow-up F2 without origin evidence.",
+    )
+    write_task(tasks, reply=reply, review_profile="code", pr=42)
+
+    result = recorder.record("review-one", pr_number=42, task_root=tasks, lock_root=tmp_path / "locks")
+    assert result["verdict"] == "APPROVED"
+    assert result["residuals"] == ["F1", "F2"]
+    assert result["follow_ups"] == ["F2"]
+    assert "Residuals: F1 (P2), F2 (P1)\n" in comments[0]["body"]
+    assert recorder.published_verdicts("CHANGES_REQUESTED", reply, {"review_profile": "code"}) == frozenset({
+        "CHANGES_REQUESTED",
+        "APPROVED",
+    })
+
+    # Negative controls: uncertain, incomplete, or blocking P1 on a correct reply must still stay CHANGES_REQUESTED.
+    for case_id, bad_reply in [
+        (
+            "uncertain",
+            _p2_reply(
+                [carried_p2, p1_follow_up],
+                correctness="uncertain",
+                explanation="Uncertain review with only non-blocking findings must not approve.",
+            ),
+        ),
+        (
+            "incomplete",
+            _p2_reply(
+                [carried_p2, p1_follow_up],
+                correctness="correct",
+                review_complete=False,
+                explanation="Incomplete review with P1 follow-up must not approve.",
+            ),
+        ),
+        (
+            "blocking-p1",
+            _p2_reply(
+                [carried_p2, _p2_finding("F2", priority="P1", path="lu_machinery/common/helper.py")],
+                correctness="correct",
+                explanation="Blocking P1 with full trigger and origin must never approve.",
+            ),
+        ),
+    ]:
+        case_tasks, case_comments, _ = _setup_p2_carry_record(monkeypatch, tmp_path / case_id)
+        write_task(case_tasks, task_id=f"review-{case_id}", reply=bad_reply, review_profile="code", pr=42)
+        bad_result = recorder.record(
+            f"review-{case_id}", pr_number=42, task_root=case_tasks, lock_root=tmp_path / case_id / "locks",
+        )
+        assert bad_result["verdict"] == "CHANGES_REQUESTED", case_id
+        assert "residuals" not in bad_result, case_id
+        assert "Residuals:" not in case_comments[0]["body"], case_id
+
+
+@pytest.mark.usefixtures("configured_roots", "recorder_matcher", "agent_runtime_roots")
 def test_historical_blocking_p2_readback_and_outcome_honor_recorded_disposition(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
 ) -> None:
