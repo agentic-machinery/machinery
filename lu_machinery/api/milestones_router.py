@@ -10,7 +10,7 @@ from typing import Any, cast
 from fastapi import APIRouter, Depends
 from fastapi.responses import JSONResponse
 
-from lu_machinery.github_rest_cache import GitHubRestError, GitHubRestTimeout, shared_cache
+from lu_machinery.github_rest_cache import GitHubRestError, GitHubRestRateLimited, GitHubRestTimeout, shared_cache
 from lu_machinery.orchestration.fleet_repos import (
     FleetRepo,
     FleetRepoError,
@@ -41,6 +41,10 @@ HISTORY_FRESHNESS = (
     "Refreshes at most hourly or at the UTC day change; covers the last 14 completed UTC days. "
     "Reopened issues are not tracked."
 )
+
+
+class _StaleMilestonePages(GitHubRestError):
+    """The adapter supplied cached pages without a fresh upstream reading."""
 
 
 def _utc_now() -> datetime:
@@ -131,10 +135,12 @@ def _read_pages(
             raise GitHubRestTimeout(timeout_seconds)
         stats["rest_reads"] += 1
         result = cache.get_json(path, timeout=min(5.0, remaining))
-        if result.status == 404 or not isinstance(result.body, list) or result.stale:
-            raise GitHubRestError("milestone source unavailable")
-        if any(not isinstance(row, dict) for row in result.body):
-            raise GitHubRestError("invalid milestone source")
+        if result.status == 404:
+            raise GitHubRestError("milestone source not found", status=404)
+        if result.stale:
+            raise _StaleMilestonePages("milestone source is stale")
+        if not isinstance(result.body, list) or any(not isinstance(row, dict) for row in result.body):
+            raise ValueError("invalid milestone source")
         rows.extend(result.body)
         if not result.link_next:
             return rows, True
@@ -287,8 +293,28 @@ def _history_repository(
             max_pages=HISTORY_MAX_PAGES,
             timeout_seconds=HISTORY_REPOSITORY_TIMEOUT_SECONDS,
         )
-    except (GitHubRestError, GitHubRestTimeout, OSError, ValueError):
-        return {**entry, "status": "unknown", "reason": "github_unavailable"}
+    except GitHubRestRateLimited:
+        return {**entry, "reason": GitHubRestRateLimited.code}
+    except (GitHubRestTimeout, TimeoutError):
+        return {**entry, "reason": "github_timeout"}
+    except _StaleMilestonePages:
+        return {**entry, "reason": "github_stale_snapshot"}
+    except ValueError:
+        return {**entry, "reason": "invalid_history_source"}
+    except GitHubRestError as exc:
+        if exc.status is None and exc.args == ("invalid GitHub JSON",):
+            return {**entry, "reason": "invalid_history_source"}
+        reason = {
+            401: "github_authentication_failed",
+            403: "github_permission_denied",
+            404: "github_not_found",
+            408: "github_timeout",
+            429: GitHubRestRateLimited.code,
+            504: "github_timeout",
+        }.get(exc.status or 0, "github_unavailable")
+        return {**entry, "reason": reason}
+    except OSError:
+        return {**entry, "reason": "github_unavailable"}
 
     # Coverage is earned: a day counts as covered only when paging finished inside cap and deadline.
     if not complete:

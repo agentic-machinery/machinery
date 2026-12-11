@@ -15,7 +15,13 @@ from lu_machinery.api import git_hygiene_router, state_helpers
 from lu_machinery.api import milestones_router as milestones
 from lu_machinery.api.monitor_context import fixture_context
 from lu_machinery.common import git_credentials, github_client
-from lu_machinery.github_rest_cache import GitHubRestCache
+from lu_machinery.github_rest_cache import (
+    GitHubRestCache,
+    GitHubRestError,
+    GitHubRestRateLimited,
+    GitHubRestTimeout,
+    RestResult,
+)
 from lu_machinery.orchestration.fleet_repos import FleetRepo
 
 
@@ -184,9 +190,9 @@ def test_milestone_percent_and_private_counts_only(tmp_path, monkeypatch, public
     assert "unknown" in rendered
 
 
-def _run_milestones_node(body: str) -> str:
+def _run_milestones_node(body: str, *, dashboard: str = "milestones") -> str:
     dashboards = Path(milestones.__file__).with_name("dashboards")
-    page = dashboards.joinpath("milestones.html").read_text()
+    page = dashboards.joinpath(f"{dashboard}.html").read_text()
     marker = '<script src="/machinery.js"></script>'
     after = page.split(marker, 1)[1]
     script = after.split("<script>", 1)[1].split("const PANELS = [", 1)[0]
@@ -205,6 +211,83 @@ def _run_milestones_node(body: str) -> str:
         check=True,
         timeout=10,
     ).stdout
+
+
+def test_history_interruptions_are_typed_without_changing_current_milestones(tmp_path, monkeypatch) -> None:
+    """Defect class: upstream history failures lose their reasons or appear as empty current milestones."""
+    scenarios = {
+        "covered": (RestResult(200, [], None, None, False), None),
+        "held": (GitHubRestRateLimited(None, "fixture"), "github_rate_limited"),
+        "auth": (GitHubRestError("internal detail", status=401), "github_authentication_failed"),
+        "missing": (RestResult(404, None, None, None, False), "github_not_found"),
+        "timeout": (GitHubRestTimeout(5), "github_timeout"),
+        "invalid": (None, "invalid_history_source"),
+        "page-cap": (RestResult(200, [], None, "repos/fixture/page-cap/issues?page=2", False), "history_page_limit"),
+        "stale": (RestResult(200, [], None, None, False, stale=True), "github_stale_snapshot"),
+    }
+    repos = {
+        key: FleetRepo(key, f"fixture/{key}", key, "private" if key == "missing" else "public-sibling")
+        for key in scenarios
+    }
+    confirmed = frozenset((key, f"fixture/{key}") for key in scenarios if key != "missing")
+    invalid_json_cache = GitHubRestCache(github_client.GitHubClient(
+        cache_dir=tmp_path / "github", env={"GH_CONFIG_DIR": str(tmp_path)},
+        transport=lambda *_args: github_client.Response(200, {}, b"{invalid history"),
+    ))
+
+    class FixtureCache:
+        def get_json(self, path, *, timeout):
+            key = path.split("/")[2]
+            if "state=closed" in path:
+                reading = scenarios[key][0]
+                if key == "invalid":
+                    return invalid_json_cache.get_json(path, timeout=timeout)
+                if isinstance(reading, Exception):
+                    raise reading
+                return reading
+            rows = []
+            if "/milestones?" in path:
+                rows = [{"number": 1, "state": "open", "title": f"Milestone {key}",
+                         "open_issues": list(scenarios).index(key) + 1, "closed_issues": 2}]
+            return RestResult(200, rows, None, None, False)
+
+    monkeypatch.setattr(milestones, "load_fleet_repos", lambda: repos)
+    monkeypatch.setattr(milestones, "_confirmed", lambda ctx: confirmed)
+    monkeypatch.setattr(milestones, "shared_cache", FixtureCache)
+    monkeypatch.setattr(milestones, "HISTORY_MAX_PAGES", 1)
+    monkeypatch.setattr(milestones, "schedule_cache_refresh", lambda key, ttl, compute: state_helpers.cache_set(key, compute()))
+    app = FastAPI()
+    app.state.ctx = fixture_context(tmp_path)
+    app.include_router(milestones.router, prefix="/api/milestones")
+    client = TestClient(app)
+    client.get("/api/milestones")  # The first response schedules the history snapshot.
+    response = client.get("/api/milestones")
+    assert response.status_code == 200
+    data = response.json()
+    history = data["history"]["repositories"]
+    assert [(row["key"], row["reason"]) for row in history] == [(key, reason) for key, (_, reason) in scenarios.items()]
+    assert [row["covered"] for row in history] == [True] + [False] * 7
+    assert all(day["issues_closed"] is None and day["prs_merged"] is None for row in history[1:] for day in row["days"])
+    assert [(row["status"], row["milestones"][0]["open_issues"]) for row in data["repositories"]] == [
+        ("ok", number) for number in range(1, 9)
+    ]
+    assert data["repositories"][3]["milestones"][0]["issues_status"] == "withheld"
+    assert history[3]["repository"] is None and history[3]["landed_status"] == "withheld"
+    assert "internal detail" not in response.text
+
+    fixture = "const data = " + json.dumps(data) + "; const clock = Date.parse(data.observed_at);\n"
+    milestone_html = _run_milestones_node(fixture + "process.stdout.write(renderMilestones(data, null, clock));")
+    projects_html = _run_milestones_node(
+        fixture + "process.stdout.write(renderProjectsOverview(data, analyzePlanning(null), clock).html);",
+        dashboard="projects",
+    )
+    for html in (milestone_html, projects_html):
+        assert "github rate limited" in html
+        assert "github authentication failed" in html
+        assert "github not found" in html
+        assert "github timeout" in html
+        assert data["history"]["window_start"] in html and data["history"]["window_end"] in html
+        assert "Milestone missing" not in html
 
 
 def test_milestones_page_sorts_overdue_first_and_joins_blockers():
