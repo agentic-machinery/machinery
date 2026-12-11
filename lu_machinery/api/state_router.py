@@ -1574,16 +1574,34 @@ def _compute_dispatch_routing_budget(
     cb_stale_sources: dict[str, float | None] = {}
     cb_had_any_before_notebook = False
     # ``codex`` refreshes account a (stored with ``codex:a``). ``codex:b`` is the other subscription.
+    agy_b_configured = agy_accounts_configured()
     refreshed_codexbar = refresh_provider_usage_data(
-        (*SUBSCRIPTION_LANES, "codex:b", *((AGY_ACCOUNT_USAGE_KEYS["b"],) if agy_accounts_configured() else ()))
+        (*SUBSCRIPTION_LANES, "codex:b", *((AGY_ACCOUNT_USAGE_KEYS["b"],) if agy_b_configured else ()))
     ) if fresh_codexbar else {}
+    # Snapshot every provider probe before capturing the post-probe clock so a refresh
+    # (blocking ``fresh_codexbar`` or concurrent background refresh) never stamps
+    # ``fetched_at`` later than ``current_time`` (#2552).
+    lane_probes = {
+        lane: (
+            get_cursor_lane_usage()
+            if lane == "cursor"
+            else refreshed_codexbar.get(lane) or get_provider_usage_data(lane)
+        )
+        for lane in SUBSCRIPTION_LANES
+    }
+    codex_b_probe = refreshed_codexbar.get("codex:b") or get_provider_usage_data("codex:b")
+    agy_b_probe = (
+        (refreshed_codexbar.get(AGY_ACCOUNT_USAGE_KEYS["b"]) or get_provider_usage_data(AGY_ACCOUNT_USAGE_KEYS["b"]))
+        if agy_b_configured
+        else None
+    )
+    if now is None:
+        current_time = datetime.now(UTC)
+        today = current_time.date()
 
     for lane in SUBSCRIPTION_LANES:
-        if lane == "cursor":
-            cb_data = get_cursor_lane_usage()
-        else:
-            cb_data = refreshed_codexbar.get(lane) or get_provider_usage_data(lane)
-        credits = _lane_reset_credits(_RESET_POOL_BY_LANE[lane], cb_data, current_time if now else datetime.now(UTC))
+        cb_data = lane_probes[lane]
+        credits = _lane_reset_credits(_RESET_POOL_BY_LANE[lane], cb_data, current_time)
         agents[lane]["reset_credits"] = credits
         if isinstance(cb_data, dict):
             cb_data = {**cb_data, "reset_credits": credits}
@@ -2163,7 +2181,8 @@ def _compute_dispatch_routing_budget(
         current_time=current_time,
         usage_dir=usage_dir,
         in_flight=in_flight_by_agent,
-        fresh_probe=refreshed_codexbar.get("codex:b") if fresh_codexbar else None,
+        fresh_probe=codex_b_probe,
+        probe_supplied=True,
         is_stale=is_stale,
         project_root=project_root,
         account_a_reserve=reset_reserve,
@@ -2178,7 +2197,8 @@ def _compute_dispatch_routing_budget(
         usage_dir=usage_dir,
         is_stale=is_stale,
         in_flight=pool_flight,
-        fresh_probe=refreshed_codexbar.get(AGY_ACCOUNT_USAGE_KEYS["b"]) if fresh_codexbar else None,
+        fresh_probe=agy_b_probe,
+        probe_supplied=True,
         formal_review=(
             health_records.formal_review_pools.get(AGY_ACCOUNT_POOLS["b"])
             if isinstance(health_records, LaneHealthScan) else None
@@ -2472,6 +2492,7 @@ def _codex_subscription_rows(
     is_stale: bool,
     project_root: Path | None,
     account_a_reserve: dict[str, Any],
+    probe_supplied: bool = False,
 ) -> tuple[dict[str, Any], int]:
     """``codex:a`` mirrors account a (the ``codex`` key). ``codex:b`` is account b's own row.
 
@@ -2485,7 +2506,10 @@ def _codex_subscription_rows(
         "reset_reserve": account_a_reserve,
     }
     b_spent, b_missing = _sum_agent_spend(records, agent="codex", since=window_start, codex_account="b-sub")
-    probe = fresh_probe if isinstance(fresh_probe, dict) else get_provider_usage_data("codex:b")
+    if probe_supplied:
+        probe = fresh_probe if isinstance(fresh_probe, dict) else None
+    else:
+        probe = fresh_probe if isinstance(fresh_probe, dict) else get_provider_usage_data("codex:b")
     b_count = None if in_flight is None else in_flight.get("codex:b", 0)
     b_row = _codex_account_probe_row(
         probe if isinstance(probe, dict) else None,
@@ -2520,6 +2544,7 @@ def _agy_account_rows(
     in_flight: Mapping[str, int | None] | None,
     fresh_probe: dict[str, Any] | None,
     formal_review: Mapping[str, bool | int] | None = None,
+    probe_supplied: bool = False,
 ) -> dict[str, Any] | None:
     """AGY account b's Gemini and Claude/GPT rows, keyed by their pools; None while the fleet has one AGY account.
 
@@ -2532,7 +2557,10 @@ def _agy_account_rows(
     """
     if not agy_accounts_configured():
         return None
-    probe = fresh_probe if isinstance(fresh_probe, dict) else get_provider_usage_data(AGY_ACCOUNT_USAGE_KEYS["b"])
+    if probe_supplied:
+        probe = fresh_probe if isinstance(fresh_probe, dict) else None
+    else:
+        probe = fresh_probe if isinstance(fresh_probe, dict) else get_provider_usage_data(AGY_ACCOUNT_USAGE_KEYS["b"])
 
     def row_of(pool: str, reading: dict[str, Any] | None, lane: str) -> dict[str, Any]:
         row: dict[str, Any] = {

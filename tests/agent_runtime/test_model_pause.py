@@ -655,3 +655,56 @@ def test_headroom_read_waits_out_a_whole_measured_restart_window(monkeypatch) ->
     monkeypatch.setattr(mp.urllib.request, "urlopen", held_until_ready)
     policy = {"headroom": [{"lane": "claude", "pattern": "claude-*", "max_weekly_used_pct": 90}]}
     assert mp.refusal_reason("claude-opus-5-5", policy=policy, used_pct=mp.account_used_pct(HOST_ACCOUNT)) is None
+
+
+def test_agy_claude_window_headroom_isolates_account_a_and_b_from_snapshot_view(monkeypatch) -> None:
+    """Defect class (#2552 AC-02): AGY account b Claude headroom reads account a's window or hits live Monitor
+    instead of evaluating ``agy_claude:b`` from the supplied snapshot view, in either direction."""
+    monkeypatch.setattr(
+        mp, "routing_budget_used_pct", getattr(mp.routing_budget_used_pct, "__wrapped__", mp.routing_budget_used_pct),
+    )
+
+    def boom(*_a, **_k):
+        raise AssertionError("snapshot-backed headroom check must not perform a live HTTP request")
+
+    monkeypatch.setattr(mp.urllib.request, "urlopen", boom)
+    future = (datetime.now(UTC) + timedelta(days=3)).isoformat().replace("+00:00", "Z")
+
+    def row(five_hour: float, weekly: float) -> dict:
+        windows = {
+            "five_hour": {"used_pct": five_hour, "remaining_pct": 100.0 - five_hour, "resets_at": future},
+            "weekly": {"used_pct": weekly, "remaining_pct": 100.0 - weekly, "resets_at": future},
+        }
+        return {
+            "status": "cool",
+            "claude_gpt_windows": windows,
+            "codexbar": {"stale": False, "freshness": "fresh", "claude_gpt_windows": windows},
+        }
+
+    # Account a exhausted (100% weekly), account b healthy (21% 5h, 10.5% weekly).
+    view_a_exhausted = {
+        "agents": {"gemini": row(0.0, 100.0)},
+        "agy_accounts": {"agy:claude_gpt:b": row(21.0, 10.5)},
+    }
+    policy_b = mp.policy_for_seat("agy", review=True, agy_account="b")
+    policy_a = mp.policy_for_seat("agy", review=True, agy_account="a")
+    assert any(entry.get("lane") == mp.AGY_B_CLAUDE_WINDOW_LANE for entry in policy_b["headroom"])
+    assert any(entry.get("lane") == mp.AGY_CLAUDE_WINDOW_LANE for entry in policy_a["headroom"])
+    reader = mp.account_used_pct(HOST_ACCOUNT, view=view_a_exhausted)
+    assert mp.refusal_reason("claude-opus-5-5-high", policy=policy_b, now=NOW, used_pct=reader) is None
+    assert "MODEL_HEADROOM:" in (mp.refusal_reason("claude-opus-5-5-high", policy=policy_a, now=NOW, used_pct=reader) or "")
+
+    # Reverse direction: account a healthy (10%), account b exhausted (100%) or missing.
+    view_b_exhausted = {
+        "agents": {"gemini": row(5.0, 10.0)},
+        "agy_accounts": {"agy:claude_gpt:b": row(5.0, 100.0)},
+    }
+    reader_rev = mp.account_used_pct(HOST_ACCOUNT, view=view_b_exhausted)
+    assert "MODEL_HEADROOM:" in (mp.refusal_reason("claude-opus-5-5-high", policy=policy_b, now=NOW, used_pct=reader_rev) or "")
+    assert mp.refusal_reason("claude-opus-5-5-high", policy=policy_a, now=NOW, used_pct=reader_rev) is None
+
+    view_b_missing = {"agents": {"gemini": row(5.0, 10.0)}, "agy_accounts": {}}
+    reader_missing = mp.account_used_pct(HOST_ACCOUNT, view=view_b_missing)
+    assert "MODEL_HEADROOM_USAGE_UNKNOWN:" in (
+        mp.refusal_reason("claude-opus-5-5-high", policy=policy_b, now=NOW, used_pct=reader_missing) or ""
+    )

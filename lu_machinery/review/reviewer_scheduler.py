@@ -77,24 +77,56 @@ def agy_account_key(candidate: Any) -> str | None:
     return None if label == DEFAULT_AGY_ACCOUNT else agy_pool(label, candidate.concrete_model)
 
 
+def bind_codex_review_account(candidate: Any, snapshot: Mapping[str, object] | None) -> Any:
+    """Pin an unpinned Codex review candidate's invocation to the account judged in a multi-account snapshot.
+
+    In a routing-budget snapshot carrying ``codex_accounts`` (where both ``codex:a`` and ``codex:b`` are
+    tracked), the returned invocation explicitly names ``--codex-account <label>`` (``sub`` for account a,
+    ``b-sub`` for account b) so dispatch runs on the exact account whose allowance or prepaid credits the
+    resolver evaluated (#2552). Snapshot-blind and single-account callers keep the catalog invocation unchanged.
+    """
+    if (
+        candidate.route != "codex"
+        or "--codex-account" in getattr(candidate, "invocation", "")
+        or not isinstance(snapshot, Mapping)
+        or not isinstance(snapshot.get("codex_accounts"), Mapping)
+        or not snapshot["codex_accounts"]
+    ):
+        return candidate
+    from lu_machinery.review.role_resolution import invocation_codex_account
+
+    label = invocation_codex_account(getattr(candidate, "invocation", ""), resolve_default=True)
+    return replace(candidate, invocation=f"{candidate.invocation} --codex-account {label}")
+
+
 def bind_agy_review_account(candidate: Any, snapshot: Mapping[str, object] | None) -> Any:
     """``candidate`` on AGY account b when b's own fresh reading has more room than account a's, else unchanged.
 
-    Only a Gemini model on an unpinned AGY route moves, as an unpinned Claude or GPT dispatch keeps account a
-    (agy_accounts.py): the published account a reading of those models is not per account. The choice reads the
-    routing-budget snapshot only: b needs its ``agy_accounts`` row (published only while the fleet has two AGY
-    accounts), a fresh reading, a pool its drain plan keeps open, and more remaining allowance than a's fresh
-    reading (any when a's is unknown). The bound candidate's invocation names ``--agy-account b``, so the dispatch
-    runs where its capacity was judged. This is an account choice for one seat, not a seat selection signal.
+    Both Gemini and Claude/GPT models on an unpinned AGY route compare account b's own ``agy_accounts`` pool row
+    (``agy:gemini:b`` or ``agy:claude_gpt:b``) against account a's corresponding meter (``agents.gemini`` for
+    Gemini, or ``agents.gemini.claude_gpt_windows`` for Claude/GPT). The choice reads the routing-budget snapshot
+    only: b needs its ``agy_accounts`` row (published only while the fleet has two AGY accounts), a fresh reading,
+    a pool its drain plan keeps open, and more remaining allowance than a's fresh reading (any when a's is
+    unknown). The bound candidate's invocation names ``--agy-account b``, so the dispatch runs where its capacity
+    was judged. This is an account choice for one seat, not a seat selection signal.
     """
-    from lu_machinery.agent_runtime.agy_accounts import AGY_ACCOUNT_POOLS, is_claude_gpt_model
+    from datetime import UTC, datetime
 
-    if (candidate.route != "agy" or is_claude_gpt_model(candidate.concrete_model)
+    from lu_machinery.agent_runtime.agy_accounts import agy_pool, is_claude_gpt_model
+    from lu_machinery.agent_runtime.model_pause import (
+        AGY_B_CLAUDE_WINDOW_LANE,
+        AGY_CLAUDE_WINDOW_LANE,
+        _agy_claude_windows_used_pct,
+        _reading_window_passed,
+    )
+
+    if (candidate.route != "agy"
             or "--agy-account" in getattr(candidate, "invocation", "")
             or agy_account_key(candidate) is not None
             or not isinstance(snapshot, Mapping) or not isinstance(snapshot.get("agents"), Mapping)):
         return candidate
-    pool = AGY_ACCOUNT_POOLS["b"]
+    claude_gpt = is_claude_gpt_model(candidate.concrete_model)
+    pool = agy_pool("b", candidate.concrete_model)
     accounts, pools = snapshot.get("agy_accounts"), snapshot.get("pools")
     account_b = accounts.get(pool) if isinstance(accounts, Mapping) else None
     pace = pools.get(pool) if isinstance(pools, Mapping) else None
@@ -104,12 +136,28 @@ def bind_agy_review_account(candidate: Any, snapshot: Mapping[str, object] | Non
     diagnostics = snapshot.get("diagnostics")
     diagnostics = diagnostics if isinstance(diagnostics, Mapping) else None
 
-    def room(record: Mapping[str, object]) -> float | None:
-        freshness, _ = credit_lane.observation_freshness(record, diagnostics, credit_lane.probe_max_age_s())
-        return credit_lane.plan_remaining_pct(record) if freshness == credit_lane.FRESH else None
+    if claude_gpt:
+        now = datetime.now(UTC)
 
-    room_b = room(account_b)
-    room_a = room(_route_record(candidate, snapshot, prefer_route=True))
+        def claude_room(lane: str, record: Mapping[str, object]) -> float | None:
+            freshness, _ = credit_lane.observation_freshness(record, diagnostics, credit_lane.probe_max_age_s())
+            if freshness != credit_lane.FRESH or _reading_window_passed(snapshot, lane, None, now):
+                return None
+            used = _agy_claude_windows_used_pct(snapshot, lane=lane)
+            return max(0.0, 100.0 - used) if used is not None else None
+
+        agents = snapshot.get("agents")
+        gemini_a = agents.get("gemini") if isinstance(agents, Mapping) else None
+        room_b = claude_room(AGY_B_CLAUDE_WINDOW_LANE, account_b)
+        room_a = claude_room(AGY_CLAUDE_WINDOW_LANE, gemini_a) if isinstance(gemini_a, Mapping) else None
+    else:
+        def room(record: Mapping[str, object]) -> float | None:
+            freshness, _ = credit_lane.observation_freshness(record, diagnostics, credit_lane.probe_max_age_s())
+            return credit_lane.plan_remaining_pct(record) if freshness == credit_lane.FRESH else None
+
+        room_b = room(account_b)
+        room_a = room(_route_record(candidate, snapshot, prefer_route=True))
+
     if room_b is None or (room_a is not None and room_b <= room_a):
         return candidate
     return replace(candidate, invocation=f"{candidate.invocation} --agy-account b")

@@ -359,6 +359,20 @@ def _agy_claude_record(view: Mapping[str, Any], lane: str) -> Mapping[str, Any]:
     return claude_account_lane.other_lane_record(view, _AGY_CLAUDE_PROBE_LANE)
 
 
+def _has_agy_claude_probe(view: Mapping[str, Any], lane: str) -> bool:
+    """Whether ``view`` supplies AGY Claude/GPT window data (for either account), vs a minimal non-AGY stub."""
+    for check_lane in (lane, AGY_CLAUDE_WINDOW_LANE, AGY_B_CLAUDE_WINDOW_LANE):
+        info = _agy_claude_record(view, check_lane)
+        if not info:
+            continue
+        if isinstance(info.get("claude_gpt_windows"), Mapping):
+            return True
+        probe = info.get("codexbar")
+        if isinstance(probe, Mapping) and isinstance(probe.get("claude_gpt_windows"), Mapping):
+            return True
+    return False
+
+
 def _fresh_probe_record(info: Mapping[str, Any] | None) -> Mapping[str, Any] | None:
     """The lane's codexbar block when the probe is fresh, else None.
 
@@ -594,15 +608,20 @@ def _bound_routing_view(account: ClaudeAccount | None, *, ready_wait: bool = Tru
 
 
 def routing_budget_used_pct(
-    lane: str, *, account: ClaudeAccount | None, now: datetime | None = None
+    lane: str,
+    *,
+    account: ClaudeAccount | None,
+    now: datetime | None = None,
+    view: Mapping[str, Any] | None = None,
 ) -> float | None:
-    """Weekly plan usage for ``lane`` from the Monitor routing-budget, or None.
+    """Weekly plan usage for ``lane`` from the Monitor routing-budget (or an already-fetched ``view``), or None.
 
     ``account`` is required: the ``claude`` lane is that account's meter
     (``claude_account_lane.account_weekly_used_pct``), and None (no account
     named, for a structural check) reads the ``claude`` lane as unknown. Other
     lanes ignore it. ``agy_claude`` reads the fresh AGY Claude windows on the
-    gemini lane. Only a fresh probe reading counts, and a reading whose window
+    gemini lane; ``agy_claude:b`` reads account b's ``agy:claude_gpt:b`` row.
+    Only a fresh probe reading counts, and a reading whose window
     ``resets_at`` is earlier than ``now`` (default: the current time) is the
     old window's and reads as unknown (#12467). A Monitor that does not
     answer raises :class:`MonitorUnavailable` instead of reading as unknown.
@@ -613,10 +632,15 @@ def routing_budget_used_pct(
         claude_account_lane.require_account(account)
     elif lane == "claude":
         return None
-    view = _bound_routing_view(account)
     if view is None:
+        bound_view = _bound_routing_view(account)
+    else:
+        bound_view = claude_account_lane.bind_snapshot(
+            view, account=account or claude_account_lane.no_claude_account()
+        )
+    if bound_view is None:
         return None
-    return _used_pct_from_view(view, lane, account, now or datetime.now(UTC))
+    return _used_pct_from_view(bound_view, lane, account, now or datetime.now(UTC))
 
 
 def _used_pct_from_view(
@@ -676,15 +700,23 @@ def weekly_used_pct_reading(lane: str, *, account: ClaudeAccount | None) -> floa
     return _used_pct_from_view(view, lane, account, datetime.now(UTC), agy_keys=("weekly",))
 
 
-def account_used_pct(account: ClaudeAccount | None) -> Callable[[str], float | None]:
+def account_used_pct(
+    account: ClaudeAccount | None,
+    *,
+    view: Mapping[str, Any] | None = None,
+) -> Callable[[str], float | None]:
     """The usage reader for work whose claude seat runs as ``account`` (#10619, #10630).
 
     Required: None names no account, so the claude lane then reads as unknown.
+    When ``view`` is supplied (an already-fetched routing-budget snapshot),
+    reads that snapshot directly instead of performing a live Monitor request.
     """
     if account is not None:
         from lu_machinery.fleet.claude_account_lane import require_account
 
         require_account(account)
+    if view is not None:
+        return functools.partial(routing_budget_used_pct, account=account, view=view)
     return functools.partial(routing_budget_used_pct, account=account)
 
 

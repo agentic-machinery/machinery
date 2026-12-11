@@ -1502,3 +1502,68 @@ def test_two_token_estimate_pools_on_one_route_are_refused(tmp_path):
     path.write_text(yaml.safe_dump(data), encoding="utf-8")
     with pytest.raises(subscriptions.PaceConfigError):
         subscriptions.read_pace_config(path)
+
+
+def test_post_entry_provider_probe_timestamp_not_rejected_by_stale_clock(monkeypatch, tmp_path):
+    """Defect class (#2552): stale clock captured before the provider probe rejects a fresh reading.
+
+    When ``compute_routing_budget`` runs with ``now=None`` and a provider probe (via ``fresh_codexbar=True``
+    or a concurrent background refresh) finishes after compute entry, ``fetched_at`` is later than the
+    pre-probe ``current_time``; ``_fresh_at`` then rejects both ``codex:a`` and ``codex:b`` credit balances
+    as ``credits_unverified`` and stamps ``generated_at`` earlier than ``fetched_at``.
+    """
+    budget_path = _configure_base(monkeypatch, tmp_path)
+    t0 = datetime(2026, 12, 11, 22, 54, 32, 323000, tzinfo=UTC)
+    clock = [t0]
+
+    class _AdvancingDatetime(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            current = clock[0]
+            return current if tz is None else current.astimezone(tz)
+
+    def _probe(lane: str) -> dict | None:
+        if lane not in {"codex", "codex:b"}:
+            return None
+        # Probe completes ~1.1s after compute entry (same race as ?fresh_codexbar=true).
+        clock[0] = clock[0] + timedelta(seconds=1.14)
+        return {
+            "lane": lane,
+            "source": "codex_oauth",
+            "freshness": "fresh",
+            "stale": False,
+            "age_s": 0.1,
+            "weekly_used_pct": 100.0,
+            "weekly_remaining_pct": 0.0,
+            "secondary_used_pct": 100.0,
+            "secondary_remaining_pct": 0.0,
+            "credit_balance": 48252.98,
+            "fetched_at": clock[0].isoformat().replace("+00:00", "Z"),
+            "weekly_resets_at": "2026-12-14T09:36:31Z",
+        }
+
+    monkeypatch.setattr(state_router, "datetime", _AdvancingDatetime)
+    monkeypatch.setattr(state_router, "get_provider_usage_data", _probe)
+    monkeypatch.setattr(state_router, "get_cursor_lane_usage", lambda: None)
+    monkeypatch.setattr(state_router, "summarize_fleet_burn", lambda *_a, **_k: {"windows": {}})
+    monkeypatch.setattr(
+        credit_lane,
+        "read_recent_rate_limits",
+        lambda *_a, **_k: {"count": 0, "last_rate_limited_at": None, "unreadable": {"total": 0}},
+    )
+    data = state_router.compute_routing_budget(
+        None,
+        budget_config_path=budget_path,
+        tasks_dir=tmp_path / "tasks",
+        project_root=tmp_path,
+        curriculum_root=tmp_path,
+        batch_state_dir=tmp_path,
+    )
+    generated_at = datetime.fromisoformat(data["generated_at"].replace("Z", "+00:00"))
+    for key in ("codex:a", "codex:b"):
+        row = data["codex_accounts"][key]
+        fetched_at = datetime.fromisoformat(row["codexbar"]["fetched_at"].replace("Z", "+00:00"))
+        assert generated_at >= fetched_at, (key, data["generated_at"], row["codexbar"]["fetched_at"])
+        assert row["credit"]["state"] == credit_lane.CREDIT_BALANCE_PRESENT, (key, row["credit"])
+        assert row["credit"]["allowlist_applies"] is True, (key, row["credit"])
+        assert row["credit"]["credit_balance"] == pytest.approx(48252.98)

@@ -2665,6 +2665,233 @@ def test_cursor_family_reviewer_cannot_certify_cursor_author():
     assert evaluate_candidate(candidate, ResolverInputs(author_model="cursor:auto", claude_account=HOST_ACCOUNT)).status == "excluded"
 
 
+@pytest.mark.usefixtures('configured_roots')
+@pytest.mark.parametrize("has_credit", [True, False], ids=["a-prepaid-credits", "a-no-credits-fallback-b"])
+def test_codex_a_prepaid_credits_selects_sub_over_b_sub_and_falls_back_without_credits(monkeypatch, has_credit):
+    """Defect class (#2552 AC-01): credit-backed Codex account a at 0% weekly is dropped or outranked
+    by plan-backed account b, or omits ``--codex-account sub``; without verified credits on account a,
+    selection must still fall back to account b (``--codex-account b-sub``)."""
+    now = datetime.now(UTC)
+    fetched = (now - timedelta(seconds=30)).isoformat().replace("+00:00", "Z")
+    monkeypatch.setattr(
+        credit_lane,
+        "read_recent_rate_limits",
+        lambda *_a, **_k: {"count": 0, "last_rate_limited_at": None, "unreadable": {"total": 0}},
+    )
+    balance = 48264.1 if has_credit else 0.0
+    a_credit = (
+        {
+            "state": credit_lane.CREDIT_BALANCE_PRESENT,
+            "allowlist_applies": True,
+            "allowed_models": [CURRENT_SOL, "gpt-6-luna"],
+            "credit_balance": balance,
+            "plan_remaining_pct": 0.0,
+            "evidence": {"credit_balance": balance, "credit_fetched_at": fetched, "rate_limited_count": 0},
+        }
+        if has_credit
+        else {
+            "state": credit_lane.CREDITS_EXHAUSTED,
+            "allowlist_applies": False,
+            "allowed_models": [CURRENT_SOL, "gpt-6-luna"],
+            "credit_balance": 0.0,
+            "plan_remaining_pct": 0.0,
+            "evidence": {"credit_balance": 0.0, "credit_fetched_at": fetched, "rate_limited_count": 0},
+        }
+    )
+    a_row = {
+        "codex_account": "sub",
+        "status": "near_cap",
+        "status_source": "weekly_pace",
+        "freshness": "fresh",
+        "stale": False,
+        "age_s": 30.0,
+        "remaining_pct": 0.0,
+        "credit_balance": balance,
+        "health": {"healthy": True, "formal_review_healthy": True},
+        "codexbar": {
+            "fetched_at": fetched,
+            "freshness": "fresh",
+            "stale": False,
+            "age_s": 30.0,
+            "weekly_remaining_pct": 0.0,
+            "secondary_remaining_pct": 0.0,
+            "credit_balance": balance,
+        },
+        "credit": a_credit,
+    }
+    b_row = {
+        "codex_account": "b-sub",
+        "status": "cool",
+        "status_source": "weekly_pace",
+        "freshness": "fresh",
+        "stale": False,
+        "age_s": 30.0,
+        "remaining_pct": 33.0,
+        "credit_balance": 0.0,
+        "codexbar": {
+            "fetched_at": fetched,
+            "freshness": "fresh",
+            "stale": False,
+            "age_s": 30.0,
+            "weekly_remaining_pct": 33.0,
+            "secondary_remaining_pct": 33.0,
+            "credit_balance": 0.0,
+        },
+        "credit": {"state": credit_lane.PLAN_HEALTHY, "allowlist_applies": False},
+    }
+    snapshot = {
+        "diagnostics": {"stale": False, "data_age_s": 30.0, "stale_threshold_s": 900},
+        "agents": {"codex": a_row},
+        "codex_accounts": {"codex:a": a_row, "codex:b": b_row},
+    }
+    inputs = ResolverInputs(
+        author_model="claude-opus-5-5",
+        review_profile="infra",
+        risk="critical",
+        domain="infra",
+        routing_snapshot=snapshot,
+        claude_account=HOST_ACCOUNT,
+    )
+    ladder = ((REVIEW_CANDIDATES["openai_frontier_b"], REVIEW_CANDIDATES["openai_frontier"]),)
+    resolution = resolve_reviewer(inputs, ladder=ladder)
+    assert resolution.selected is not None
+    if has_credit:
+        assert resolution.selected.name == "openai_frontier"
+        assert resolution.selected.quota_bucket == "codex:a"
+        assert "--codex-account sub" in resolution.selected.invocation
+        assert resolution.selected.credit is not None
+        assert resolution.selected.credit["state"] == credit_lane.CREDIT_BALANCE_PRESENT
+    else:
+        assert resolution.selected.name == "openai_frontier_b"
+        assert resolution.selected.quota_bucket == "codex:b"
+        assert "--codex-account b-sub" in resolution.selected.invocation
+        a_trace = next(entry for entry in resolution.trace if entry.name == "openai_frontier")
+        assert a_trace.status == "excluded"
+
+
+@pytest.mark.usefixtures('configured_roots')
+@pytest.mark.parametrize(
+    ("seat_name", "risk"),
+    [("claude-opus-5-5-agy", "critical"), ("claude-sonnet-5-5-agy", "medium")],
+)
+def test_agy_claude_review_seat_judged_only_on_account_b_claude_window_both_directions(
+    monkeypatch, request, tmp_path, seat_name, risk,
+):
+    """Defect class (#2552 AC-02): AGY Claude-model review seat on account b is excluded by account a's
+    exhausted Claude window instead of judged only on ``agy_claude:b``, or conversely admitted on account b
+    when ``agy_claude:b`` is exhausted/missing because account a has headroom."""
+    from lu_machinery.agent_runtime import agy_accounts, usage
+    from lu_machinery.agent_runtime import model_pause as mp
+
+    monkeypatch.setattr(
+        mp, "routing_budget_used_pct", getattr(mp.routing_budget_used_pct, "__wrapped__", mp.routing_budget_used_pct)
+    )
+    monkeypatch.setattr(agy_accounts, "agy_account_env", lambda _label, env: dict(env))
+    usage._reset_rate_limit_cache_for_tests()
+    request.addfinalizer(usage._reset_rate_limit_cache_for_tests)
+    monkeypatch.delenv("LU_BYPASS_RATE_LIMIT", raising=False)
+    monkeypatch.setattr(usage, "_usage_dir", lambda: tmp_path)
+
+    future = (datetime.now(UTC) + timedelta(days=2)).isoformat().replace("+00:00", "Z")
+
+    def window_row(five_hour_used: float, weekly_used: float, *, account: str | None = None) -> dict:
+        windows = {
+            "five_hour": {
+                "used_pct": five_hour_used,
+                "remaining_pct": max(0.0, 100.0 - five_hour_used),
+                "resets_at": future,
+            },
+            "weekly": {
+                "used_pct": weekly_used,
+                "remaining_pct": max(0.0, 100.0 - weekly_used),
+                "resets_at": future,
+            },
+        }
+        row = {
+            "status": "near_cap" if max(five_hour_used, weekly_used) >= 100.0 else "cool",
+            "remaining_pct": max(0.0, 100.0 - weekly_used),
+            "freshness": "fresh",
+            "stale": False,
+            "age_s": 20.0,
+            "claude_gpt_windows": windows,
+            "codexbar": {
+                "freshness": "fresh",
+                "stale": False,
+                "age_s": 20.0,
+                "weekly_used_pct": weekly_used,
+                "weekly_remaining_pct": max(0.0, 100.0 - weekly_used),
+                "primary_used_pct": five_hour_used,
+                "primary_remaining_pct": max(0.0, 100.0 - five_hour_used),
+                "claude_gpt_windows": windows,
+            },
+        }
+        if account is not None:
+            row["agy_account"] = account
+        return row
+
+    candidate = REVIEW_CANDIDATES[seat_name]
+    pinned_b = replace(candidate, invocation=f"{candidate.invocation} --agy-account b")
+
+    # Direction 1: account a Claude window at 0% left (100% used), account b under cap (10.5% weekly / 21% 5h).
+    snap_a_empty_b_ok = {
+        "diagnostics": {"stale": False},
+        "agents": {"gemini": window_row(0.0, 100.0)},
+        "agy_accounts": {"agy:claude_gpt:b": window_row(21.0, 10.5, account="b")},
+        "pools": {"agy:claude_gpt:b": {"conserve": False}},
+    }
+    inputs_1 = ResolverInputs(
+        author_model="gemini-4-neon-high",
+        review_profile="infra",
+        risk=risk,
+        domain="infra",
+        routing_snapshot=snap_a_empty_b_ok,
+        claude_account=HOST_ACCOUNT,
+    )
+    res_unpinned = evaluate_candidate(candidate, inputs_1)
+    assert res_unpinned.status == "eligible", res_unpinned.reason
+    assert "--agy-account b" in res_unpinned.invocation
+    res_pinned = evaluate_candidate(pinned_b, inputs_1)
+    assert res_pinned.status == "eligible", res_pinned.reason
+
+    # Direction 2: account a Claude window healthy (90% left), account b exhausted (100% used).
+    snap_a_ok_b_empty = {
+        "diagnostics": {"stale": False},
+        "agents": {"gemini": window_row(5.0, 10.0)},
+        "agy_accounts": {"agy:claude_gpt:b": window_row(10.0, 100.0, account="b")},
+        "pools": {"agy:claude_gpt:b": {"conserve": False}},
+    }
+    inputs_2 = replace(inputs_1, routing_snapshot=snap_a_ok_b_empty)
+    res_pinned_b_empty = evaluate_candidate(pinned_b, inputs_2)
+    assert res_pinned_b_empty.status == "excluded"
+    assert "MODEL_HEADROOM" in (res_pinned_b_empty.reason or "")
+    # Unpinned stays on account a (more room than b) and remains eligible on a.
+    res_unpinned_2 = evaluate_candidate(candidate, inputs_2)
+    assert res_unpinned_2.status == "eligible"
+    assert "--agy-account" not in res_unpinned_2.invocation
+
+    # Direction 2b: account a healthy, account b Claude row missing -> pinned b fails closed.
+    snap_b_missing = {
+        "diagnostics": {"stale": False},
+        "agents": {"gemini": window_row(5.0, 10.0)},
+        "agy_accounts": {},
+        "pools": {},
+    }
+    res_pinned_b_missing = evaluate_candidate(pinned_b, replace(inputs_1, routing_snapshot=snap_b_missing))
+    assert res_pinned_b_missing.status == "excluded"
+    assert "MODEL_HEADROOM_USAGE_UNKNOWN" in (res_pinned_b_missing.reason or "")
+
+    # Direction 3: both account a and account b exhausted -> unpinned excluded.
+    snap_both_empty = {
+        "diagnostics": {"stale": False},
+        "agents": {"gemini": window_row(0.0, 100.0)},
+        "agy_accounts": {"agy:claude_gpt:b": window_row(0.0, 100.0, account="b")},
+        "pools": {"agy:claude_gpt:b": {"conserve": False}},
+    }
+    res_both_empty = evaluate_candidate(candidate, replace(inputs_1, routing_snapshot=snap_both_empty))
+    assert res_both_empty.status == "excluded"
+    assert "MODEL_HEADROOM" in (res_both_empty.reason or "")
+
+
 # The xAI seat's whole-ladder contracts hold once its one catalog switch is on (#2133); the shipped,
 # switched-off catalog is pinned by the frozen receipts in test_model_catalog_roles.py.
 pytestmark = pytest.mark.usefixtures("grok_review_on")
