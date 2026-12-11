@@ -23,7 +23,7 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
-from lu_machinery import agent_identity, state_paths
+from lu_machinery import state_paths
 from lu_machinery.common import json_depth
 from lu_machinery.common.repo_root import MachineryConfigError
 from lu_machinery.common.task_store_paths import TaskRecordReadRefusal, read_cached_task_record
@@ -43,7 +43,6 @@ from lu_machinery.fleet_comms.authority import (
 )
 from lu_machinery.fleet_comms.opsec_store import batch_tasks_store, comms_plane_store
 from lu_machinery.lib.readonly_sqlite import is_sqlite_connection, open_readonly
-from lu_machinery.ops import driver_lanes
 from lu_machinery.orchestration.task_record_store import ARCHIVE_DIR_NAME
 
 # Alert thresholds are intentionally reported, not enforced here. #5646 owns
@@ -395,6 +394,11 @@ class FleetSeat:
 
 def load_fleet_seat_roster() -> tuple[list[FleetSeat], str, str]:
     """Load driver and external seats once so metrics and delivery routes share canonical seat keys."""
+    # Lazy imports: fleet_comms CLI imports this module at startup under ``python -I``,
+    # and driver_lanes mutates sys.path on import; only Monitor API routes call this roster helper.
+    from lu_machinery import agent_identity
+    from lu_machinery.ops import driver_lanes
+
     seats: list[FleetSeat] = []
     driver_roster = "available"
     try:
