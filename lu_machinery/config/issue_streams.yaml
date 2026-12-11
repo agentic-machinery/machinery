@@ -31,7 +31,7 @@ repos:
 streams:
   epics:
     title: "Epic coordination"
-    epics: [10453, 12239, 12504, 13276, 13452, 13588, 13668]  # The first six roots reached GitHub's 100 native sub-issue limit; #13668 is the overflow root.
+    epics: [10453, 12239, 12504, 13276, 13452, 13588, 13668, 13882]  # The first seven roots reached GitHub's 100 native sub-issue limit; #13882 is the overflow root.
   atlas-practice:
     title: "Word Atlas + Practice Hub product"
     epics: [4387, 12166]  # umbrella (closed #4700 UX-quality + intake #4220/#4378/#5224 folded into #4387; closed #5331 removed); #12166 overflow epic for the existing stream (#4387 is at GitHub's 100 native sub-issue limit)
