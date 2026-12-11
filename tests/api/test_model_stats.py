@@ -5552,10 +5552,11 @@ def test_concurrent_collects_keep_isolated_pinned_catalog_readings(tmp_path, mon
     assert first_identities["claude-opus-5-5"] == "catalog"
 
 
-@pytest.mark.parametrize("request_timeout", ["0.4", "0.1"])
-def test_cold_request_returns_pending_within_request_timeout_instead_of_504(tmp_path, monkeypatch, request_timeout):
+def test_cold_request_returns_pending_within_request_timeout_instead_of_504(tmp_path, monkeypatch):
     """Defect class: COLD_WAIT_SECONDS (or a 0.1 s floor matching the middleware minimum) exceeding the
     Monitor HTTP request timeout middleware so cold /api/fleet/model-stats requests return 504 instead of pending."""
+    import asyncio as asyncio_mod
+
     from lu_machinery.api import resilience
 
     release = threading.Event()
@@ -5569,8 +5570,22 @@ def test_cold_request_returns_pending_within_request_timeout_instead_of_504(tmp_
         assert release.wait(10)
         return {"schema_version": stats.SCHEMA_VERSION, "windows": {"7d": {"records": calls}}, "metrics": {}}
 
-    monkeypatch.setenv("API_REQUEST_TIMEOUT_S", request_timeout)
+    # Verify wait stays strictly below request_timeout_s() across both default and supported 0.1 s minimum.
+    monkeypatch.setenv("API_REQUEST_TIMEOUT_S", "10.0")
+    assert stats._cold_wait_seconds() < resilience.request_timeout_s()
+    monkeypatch.setenv("API_REQUEST_TIMEOUT_S", "0.1")
+    assert stats._cold_wait_seconds() == pytest.approx(0.05)
+    assert stats._cold_wait_seconds() < resilience.request_timeout_s()
+
+    # Drive the real middleware deterministically without racing the real 100 ms wall clock.
+    observed_timeouts: list[float] = []
+
+    async def deterministic_timeout_wait(fs, *, timeout=None):
+        observed_timeouts.append(timeout)
+        return set(), set(fs)
+
     monkeypatch.setattr(stats, "collect", slow_collect)
+    monkeypatch.setattr(stats.asyncio, "wait", deterministic_timeout_wait)
     ctx = fixture_context(tmp_path)
     app = FastAPI()
     app.middleware("http")(resilience.resilience_middleware)
@@ -5582,12 +5597,14 @@ def test_cold_request_returns_pending_within_request_timeout_instead_of_504(tmp_
             assert pending.status_code == 200
             assert pending.json() == {"status": "pending", "schema_version": stats.SCHEMA_VERSION}
             assert pending.headers["Retry-After"] == "1"
+            assert observed_timeouts == [pytest.approx(0.05)]
             assert started.wait(5)
             release.set()
             # Wait for the single flight to settle into the cache without polling sleeps.
             key = stats._cache_key(ctx)
             done_val = cache_get_or_compute(key, stats.REFRESH_SECONDS, slow_collect)
             assert done_val["windows"]["7d"]["records"] == 1
+            monkeypatch.setattr(stats.asyncio, "wait", asyncio_mod.wait)
             warm = client.get("/api/fleet/model-stats")
             assert warm.status_code == 200
             assert warm.json()["status"] == "ok" and warm.json()["records"] == 1
@@ -5604,31 +5621,46 @@ def test_cold_request_returns_pending_within_request_timeout_instead_of_504(tmp_
 
 def test_cold_failure_after_pending_returns_503_on_next_poll(tmp_path, monkeypatch, caplog):
     """Defect class: a cold collection failing after GET /api/fleet/model-stats answered pending disappears
-    before the dashboard's next Retry-After poll, causing repeated pending retries instead of 503 unavailable."""
+    (or is consumed by the dashboard's auxiliary view=samples fetch) before view=page polls, causing repeated
+    pending retries instead of 503 unavailable."""
     entered = threading.Event()
     release = threading.Event()
     settled = threading.Event()
     calls = 0
+    should_fail = True
 
-    def failing_collect(*_args, **_kwargs):
+    def controlled_collect(*_args, **_kwargs):
         nonlocal calls
         calls += 1
         entered.set()
         assert release.wait(10)
-        raise PermissionError("ruff ledger unreadable")
+        if should_fail:
+            raise PermissionError("ruff ledger unreadable")
+        return {
+            "schema_version": stats.SCHEMA_VERSION,
+            "windows": {"7d": {"records": calls}},
+            "page_windows": {"7d": {"records": calls}},
+            "sample_windows": {"7d": {"models": []}},
+            "weeks": [],
+            "coverage": {"landing": {"trailer_task_ids_by_repository": {}}},
+            "metrics": {},
+        }
 
-    orig_finish = stats._finish_cold_flight
+    orig_settle = stats._settle_cold_flight
 
-    def observing_finish(key, tracker, *, exc, delivered=False):
+    def observing_settle(key, flight, *, exc):
         try:
-            orig_finish(key, tracker, exc=exc, delivered=delivered)
+            orig_settle(key, flight, exc=exc)
         finally:
-            if exc is not None and not delivered:
+            if exc is not None:
                 settled.set()
 
-    monkeypatch.setattr(stats, "COLD_WAIT_SECONDS", 0.05)
-    monkeypatch.setattr(stats, "collect", failing_collect)
-    monkeypatch.setattr(stats, "_finish_cold_flight", observing_finish)
+    async def immediate_pending_wait(fs, *, timeout=None):
+        del timeout
+        return set(), set(fs)
+
+    monkeypatch.setattr(stats, "collect", controlled_collect)
+    monkeypatch.setattr(stats, "_settle_cold_flight", observing_settle)
     ctx = fixture_context(tmp_path)
     full_key = stats._cache_key(ctx)
     public_key = stats._public_cache_key(ctx)
@@ -5637,30 +5669,124 @@ def test_cold_failure_after_pending_returns_503_on_next_poll(tmp_path, monkeypat
     app.dependency_overrides[get_ctx] = lambda: ctx
     try:
         with caplog.at_level(logging.INFO, logger=stats._log.name), TestClient(app) as client:
+            real_wait = stats.asyncio.wait
+            monkeypatch.setattr(stats.asyncio, "wait", immediate_pending_wait)
             first = client.get("/api/fleet/model-stats?view=page")
             assert first.status_code == 200
             assert first.json() == {"status": "pending", "schema_version": stats.SCHEMA_VERSION}
             assert first.headers["Retry-After"] == "1"
             assert entered.wait(5)
+            monkeypatch.setattr(stats.asyncio, "wait", real_wait)
 
             release.set()
             assert settled.wait(5)
 
-            # Next dashboard poll must observe the settled failure as 503 without starting a second collect.
-            second = client.get("/api/fleet/model-stats?view=page")
-            assert second.status_code == 503
-            assert second.json() == {
+            # Dashboard fires view=samples before view=page: both must see 503 without starting a second collect.
+            samples_poll = client.get("/api/fleet/model-stats?view=samples")
+            assert samples_poll.status_code == 503
+            assert samples_poll.json() == {
                 "status": "unavailable", "schema_version": stats.SCHEMA_VERSION, "error": "PermissionError",
             }
-            assert "Retry-After" not in second.headers
+            page_poll = client.get("/api/fleet/model-stats?view=page")
+            assert page_poll.status_code == 503
+            assert page_poll.json() == {
+                "status": "unavailable", "schema_version": stats.SCHEMA_VERSION, "error": "PermissionError",
+            }
+            assert "Retry-After" not in page_poll.headers
             assert calls == 1
             assert stats._refresh_counts_snapshot(full_key)[("failed", "os_error")] == 1
+            assert stats._refresh_counts_snapshot(full_key)[("failed", "thread_start_failed")] == 0
             assert stats._refresh_counts_snapshot(public_key)[("failed", "os_error")] == 0
             assert any(
                 r.levelno == logging.WARNING and "scope=full reason=os_error" in r.message for r in caplog.records
             )
+
+            # Once the failure TTL expires, a subsequent request retries cleanly and succeeds.
+            with stats._refreshing_lock:
+                failed_at, err_name = stats._cold_failures[full_key]
+                stats._cold_failures[full_key] = (failed_at - stats.COLD_FAILURE_TTL_SECONDS - 1.0, err_name)
+            should_fail = False
+            recovered = client.get("/api/fleet/model-stats?view=page")
+            assert recovered.status_code == 200
+            assert recovered.json()["status"] == "ok" and calls == 2
     finally:
         release.set()
+        cache_invalidate(str(tmp_path.resolve()))
+        with stats._refreshing_lock:
+            stats._refresh_counts.pop(full_key, None)
+            stats._cold_flights.pop(full_key, None)
+            stats._cold_failures.pop(full_key, None)
+
+
+def test_overlapping_requests_during_cold_failure_count_failure_once(tmp_path, monkeypatch):
+    """Defect class: overlapping GET /api/fleet/model-stats requests arriving while a failing cold
+    collection settles recording duplicate failure counts (such as os_error plus bogus thread_start_failed)."""
+    entered = threading.Event()
+    release = threading.Event()
+    log_entered = threading.Event()
+    log_release = threading.Event()
+    calls = 0
+
+    def failing_collect(*_args, **_kwargs):
+        nonlocal calls
+        calls += 1
+        entered.set()
+        assert release.wait(10)
+        raise OSError("disk read failed")
+
+    orig_log_refresh = stats._log_refresh
+
+    def pausing_log_refresh(**kwargs):
+        if kwargs.get("outcome") == "failed":
+            log_entered.set()
+            assert log_release.wait(10)
+        orig_log_refresh(**kwargs)
+
+    monkeypatch.setattr(stats, "collect", failing_collect)
+    monkeypatch.setattr(stats, "_log_refresh", pausing_log_refresh)
+    ctx = fixture_context(tmp_path)
+    full_key = stats._cache_key(ctx)
+    public_key = stats._public_cache_key(ctx)
+    app = FastAPI()
+    app.include_router(stats.router, prefix="/api/fleet/model-stats")
+    app.dependency_overrides[get_ctx] = lambda: ctx
+    responses: list[int] = []
+    errors: list[BaseException] = []
+    try:
+        with TestClient(app) as client:
+
+            def hit(url: str) -> None:
+                try:
+                    responses.append(client.get(url).status_code)
+                except BaseException as exc:
+                    errors.append(exc)
+
+            t1 = threading.Thread(target=hit, args=("/api/fleet/model-stats?view=page",), daemon=True)
+            t1.start()
+            assert entered.wait(5)
+            # Start an overlapping view=samples request while the first cold flight is still running.
+            t2 = threading.Thread(target=hit, args=("/api/fleet/model-stats?view=samples",), daemon=True)
+            t2.start()
+            release.set()
+            assert log_entered.wait(5)
+            # Send a third request while the warning log is held, then release the log.
+            t3 = threading.Thread(target=hit, args=("/api/fleet/model-stats?view=page",), daemon=True)
+            t3.start()
+            log_release.set()
+            for th in (t1, t2, t3):
+                th.join(timeout=10)
+
+            assert not errors, errors
+            assert responses == [503, 503, 503]
+            assert calls == 1
+            full_counts = stats._refresh_counts_snapshot(full_key)
+            assert full_counts[("failed", "os_error")] == 1
+            assert full_counts[("failed", "thread_start_failed")] == 0
+            assert sum(full_counts.values()) == 1
+            assert sum(stats._refresh_counts_snapshot(public_key).values()) == 0
+    finally:
+        release.set()
+        log_release.set()
         cache_invalidate(str(tmp_path.resolve()))
         with stats._refreshing_lock:
             stats._refresh_counts.pop(full_key, None)
