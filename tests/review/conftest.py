@@ -53,10 +53,11 @@ def _replace_review_candidate(monkeypatch: pytest.MonkeyPatch, seat) -> None:
 
 @pytest.fixture
 def neon_code_review_on(monkeypatch: pytest.MonkeyPatch) -> None:
-    """The resolver with Neon's code and infra review profiles, as the catalog ships them outside the #2356 pause.
+    """The resolver with Neon's one pre-#2356 review seat: account a's code and infra profiles, no account b seat.
 
-    The catalog pauses them until the Gemini pool reset (2026-12-12T21:51Z); pinned, so the frozen receipts and the
-    four-peer rotation tests keep their meaning while the pause is on and after it is lifted.
+    The catalog pauses account a's code and infra review until the Gemini pool reset (2026-12-12T21:51Z) and adds a
+    second Neon seat pinned to AGY account b for code and infra (#2356 AC-04). Both are pinned back here, so the
+    frozen receipts and the four-peer rotation tests keep their meaning while the pause is on and after it is lifted.
     """
     from dataclasses import replace
 
@@ -64,6 +65,13 @@ def neon_code_review_on(monkeypatch: pytest.MonkeyPatch) -> None:
 
     neon = reviewer_resolver.REVIEW_CANDIDATES["gemini-4-neon-high"]
     _replace_review_candidate(monkeypatch, replace(neon, review_profiles=neon.review_profiles | {"code", "infra"}))
+    monkeypatch.delitem(reviewer_resolver.REVIEW_CANDIDATES, NEON_ACCOUNT_B_SEAT)
+    for risk, ladder in list(reviewer_resolver.REVIEW_LADDERS.items()):
+        kept = tuple(tuple(seat for seat in rung if seat.name != NEON_ACCOUNT_B_SEAT) for rung in ladder)
+        monkeypatch.setitem(reviewer_resolver.REVIEW_LADDERS, risk, kept)
+
+
+NEON_ACCOUNT_B_SEAT = "gemini-4-neon-high-b"
 
 
 @pytest.fixture

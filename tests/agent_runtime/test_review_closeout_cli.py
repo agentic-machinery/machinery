@@ -401,7 +401,7 @@ def test_resolve_reviewer_seats_an_explicit_api_key_without_a_plan_meter(tmp_pat
     monkeypatch.setenv("LU_MODEL_PAUSE_FILE", str(policy_path))
     monkeypatch.setattr(model_pause, "routing_budget_used_pct", lambda _lane, *, account: None)
     snapshot = tmp_path / "routing.json"
-    snapshot.write_text(json.dumps({"claude": "healthy", "agy": "unhealthy", "grok": "unhealthy"}))
+    snapshot.write_text(json.dumps({"claude": "healthy", "agy": "unhealthy", "agy:gemini:b": "unhealthy", "grok": "unhealthy"}))
     state_file = tmp_path / "state.json"
     args = ("resolve-reviewer", "--author-model", CURRENT_SOL, "--review-profile", "infra", "--risk", "critical",
             "--owned-path", "feature.py", "--routing-snapshot-file", str(snapshot))
@@ -1382,6 +1382,7 @@ def test_resolver_cli_threads_red_team_and_labels_limitation(tmp_path, outside_a
                 "grok": "unhealthy",
                 "cursor": "unhealthy",
                 "agy": "unhealthy",
+                "agy:gemini:b": "unhealthy",
             }
         )
     )

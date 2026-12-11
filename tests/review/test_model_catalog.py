@@ -1268,6 +1268,17 @@ def assert_frozen_surfaces(actual, *, surfaces):
             # #2356 (operator 2026-12-09): Neon reviews only Ukrainian until the Gemini pool reset
             # (2026-12-12T21:51Z); the restore removes this overlay with the catalog line.
             expected["review_candidates"]["gemini-4-neon-high"]["review_profiles"] = ["ukrainian"]
+            # #2356 AC-04: the pause covers AGY account a only; Neon reviews code and infra on a second seat pinned
+            # to AGY account b, beside the account a seat in every ladder's first rung.
+            expected["review_candidates"]["gemini-4-neon-high-b"] = {
+                "review_profiles": ["code", "infra"], "capabilities": ["code_review"], "route": "agy",
+                "transport": "agy", "model_id": "gemini-4-neon",
+                "invocation": ".venv/bin/python scripts/dispatch.py dispatch --agent agy --agy-account b "
+                              "--model gemini-4-neon-high --effort high",
+            }
+            for ladder in expected["review_ladders"].values():
+                rung = ladder[0]
+                rung.insert(rung.index("gemini-4-neon-high") + 1, "gemini-4-neon-high-b")
             # #2457: the 2026-12-10 routing hold turns off the native Grok review seat.
             expected["review_scheduler"]["endpoints"]["grok"].update(
                 formal_review_eligible=False,

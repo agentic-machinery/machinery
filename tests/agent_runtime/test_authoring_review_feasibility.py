@@ -536,7 +536,7 @@ def test_shared_commit_without_eligible_outsider_names_refusal(repo, tasks, goog
     fact = facts(repo, tasks)
     resolution = resolve_reviewer(fact.resolver_inputs(
         risk="critical", review_profile="infra", claude_account=HOST_ACCOUNT, structural=True,
-        routing_snapshot={"agy": "unhealthy", "cursor": "unhealthy", "grok": "unhealthy"},
+        routing_snapshot={"agy": "unhealthy", "agy:gemini:b": "unhealthy", "cursor": "unhealthy", "grok": "unhealthy"},
     ))
     assert resolution.selected is None and not resolution.quorum
     reason = resolution.fail_closed_reason

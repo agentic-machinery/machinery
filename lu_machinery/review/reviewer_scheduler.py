@@ -177,7 +177,11 @@ def _lane_record(
     agents = snapshot.get("agents")
     if agy_pool_key := agy_account_key(candidate):
         # AGY account b reads only its own row, never account a's meter or flat health alias.
-        accounts = snapshot.get("agy_accounts") if isinstance(agents, Mapping) else None
+        if not isinstance(agents, Mapping):
+            # A legacy flat map labels account b only under its own pool key, as codex:b below.
+            status = snapshot.get(agy_pool_key)
+            return {"status": status.strip().lower()} if isinstance(status, str) else {}
+        accounts = snapshot.get("agy_accounts")
         record = accounts.get(agy_pool_key) if isinstance(accounts, Mapping) else None
         return record if isinstance(record, Mapping) else {}
     if not isinstance(agents, Mapping):
