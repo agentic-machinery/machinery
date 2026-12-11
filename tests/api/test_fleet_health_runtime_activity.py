@@ -653,7 +653,9 @@ def test_fleet_deliveries_is_body_free_and_queued_totals_include_older_and_orpha
     assert queue.headers["X-Snapshot-Age-S"] == "0.000"
     assert queue.json()["total"] == 3
     assert queue.json()["next_offset"] == 2
-    assert queue.json()["filters"] == {"seat": "cto", "state": "queued", "since": "all"}
+    assert queue.json()["filters"] == {
+        "seat": "cto", "state": "queued", "since": "all", "window_by": "created",
+    }
     first, second = queue.json()["deliveries"]
     assert first == {
         "message_id": listed_id, "sender": "cto", "recipient": "cto", "kind": "message", "state": "queued",
@@ -701,6 +703,8 @@ def test_fleet_deliveries_is_body_free_and_queued_totals_include_older_and_orpha
         ("seat", "cto' OR 1=1 --", "unknown_seat"),
         ("state", "not-a-state", "unknown_state"),
         ("since", "14d", "unknown_since"),
+        ("window_by", "bogus", "unknown_window_by"),
+        ("until", "not-a-timestamp", "invalid_until"),
     ):
         response = client.get("/api/fleet/deliveries", params={name: value})
         assert response.status_code == 422
@@ -742,7 +746,7 @@ def test_fleet_panels_failed_plane_reads_have_null_totals(fleet_panels, monkeypa
 
 
 def test_fleet_deliveries_exposes_dead_letter_date_cause_and_reconciles_event_windows(fleet_panels):
-    """Defect class: deliveries omit dead-letter date/cause, drop non-roster failures, or disagree with event-time windows (#2524)."""
+    """Defect class (F3+F4): deliveries either break default creation-time cohorts or disagree with event-time reconciliation windows (#2524)."""
     client, _ctx, _roster, db = fleet_panels
     now = datetime.now(UTC).replace(microsecond=0)
     created_old = isoformat_z(now - timedelta(days=10))
@@ -750,20 +754,24 @@ def test_fleet_deliveries_exposes_dead_letter_date_cause_and_reconciles_event_wi
     dl_older_in_week = isoformat_z(now - timedelta(days=3))
     dl_future = isoformat_z(now + timedelta(hours=1))
 
-    # 1. Created 10d ago, dead-lettered 2h ago to registered external seat -> in 24h & 7d by event time.
+    # 1. Created 10d ago, dead-lettered 2h ago to registered external seat ->
+    #    excluded from default creation-time 7d cohort (preserving dashboard contract),
+    #    included in explicit window_by=event 24h & 7d cohorts.
     m_old_dl = _add_delivery(
         db, 1, "eggbot", created_old, state="dead_lettered", completed=dl_recent, sender="claude-cto",
     )
-    # 2. Non-roster worker dead-lettered 3d ago -> visible when seat=None as recipient="other", hidden when seat="cto".
+    # 2. Non-roster worker dead-lettered 3d ago ->
+    #    excluded from default roster-only view, visible when window_by=event and seat=None as recipient="other".
     m_worker_dl = _add_delivery(
         db, 2, "worker-task-dead", dl_older_in_week, state="dead_lettered",
         completed=dl_older_in_week, sender="claude-cto",
     )
-    # 3. Future-dated dead letter -> excluded from rolling windows (matches failure_windows).
-    _add_delivery(
+    # 3. Future-dated dead letter created 2h ago to cto ->
+    #    included in default creation-time 7d cohort, excluded from rolling event-time windows.
+    m_future_dl = _add_delivery(
         db, 3, "claude-cto", dl_recent, state="dead_lettered", completed=dl_future, sender="eggbot",
     )
-    # 4. Non-roster worker expired by recipient_settled 2h ago -> visible under state=expired with cause.
+    # 4. Non-roster worker expired by recipient_settled 2h ago -> visible under window_by=event&state=expired with cause.
     m_settled = _add_delivery(
         db, 4, "worker-task-settled", dl_recent, state="expired", completed=dl_recent, sender="claude-cto",
     )
@@ -775,22 +783,36 @@ def test_fleet_deliveries_exposes_dead_letter_date_cause_and_reconciles_event_wi
         conn.executemany(
             "INSERT INTO authority_dead_letters VALUES (?, ?, NULL, ?, ?)",
             [
-                ("dl-1", "delivery-1", "attempts_exhausted", dl_recent),
-                ("dl-2", "delivery-2", "attempts_exhausted", dl_older_in_week),
-                ("dl-3", "delivery-3", "attempts_exhausted", dl_future),
-                ("dl-4", "delivery-4", "recipient_settled", dl_recent),
-                ("dl-5", "delivery-5", "unvetted-secret-reason", dl_recent),
+                ("authority-dead-letter_" + "1" * 32, "delivery-1", "attempts_exhausted", dl_recent),
+                ("authority-dead-letter_" + "2" * 32, "delivery-2", "attempts_exhausted", dl_older_in_week),
+                ("authority-dead-letter_" + "3" * 32, "delivery-3", "attempts_exhausted", dl_future),
+                ("authority-dead-letter_" + "4" * 32, "delivery-4", "recipient_settled", dl_recent),
+                ("authority-dead-letter_" + "5" * 32, "delivery-5", "unvetted-secret-reason", dl_recent),
             ],
         )
 
-    day_dl = client.get("/api/fleet/deliveries", params={"state": "dead_lettered", "since": "24h"}).json()
+    # F3: default creation-time cohort preserves comms.html contract (created in last 7d, roster seats only).
+    default_week = client.get("/api/fleet/deliveries", params={"state": "dead_lettered", "since": "7d"}).json()
+    assert default_week["filters"]["window_by"] == "created"
+    assert default_week["total"] == 1
+    assert [row["message_id"] for row in default_week["deliveries"]] == [m_future_dl]
+    assert default_week["deliveries"][0]["dead_lettered_at"] == dl_future
+    assert default_week["deliveries"][0]["dead_letter_cause"] == "attempts_exhausted"
+
+    # Explicit window_by=event switches to event-time reconciliation bounds matching /api/comms/v1/metrics.
+    day_dl = client.get(
+        "/api/fleet/deliveries", params={"state": "dead_lettered", "since": "24h", "window_by": "event"},
+    ).json()
+    assert day_dl["filters"]["window_by"] == "event"
     assert day_dl["total"] == 1
     assert day_dl["deliveries"][0]["message_id"] == m_old_dl
     assert day_dl["deliveries"][0]["recipient"] == "eggbot"
     assert day_dl["deliveries"][0]["dead_lettered_at"] == dl_recent
     assert day_dl["deliveries"][0]["dead_letter_cause"] == "attempts_exhausted"
 
-    week_dl = client.get("/api/fleet/deliveries", params={"state": "dead_lettered", "since": "7d"}).json()
+    week_dl = client.get(
+        "/api/fleet/deliveries", params={"state": "dead_lettered", "since": "7d", "window_by": "event"},
+    ).json()
     assert week_dl["total"] == 2
     assert [row["message_id"] for row in week_dl["deliveries"]] == [m_old_dl, m_worker_dl]
     assert week_dl["deliveries"][1]["recipient"] == "other"
@@ -798,23 +820,29 @@ def test_fleet_deliveries_exposes_dead_letter_date_cause_and_reconciles_event_wi
     assert week_dl["deliveries"][1]["dead_letter_cause"] == "attempts_exhausted"
     assert "worker-task-dead" not in json.dumps(week_dl)
 
-    cto_dl = client.get("/api/fleet/deliveries", params={"seat": "cto", "state": "dead_lettered", "since": "7d"}).json()
+    cto_dl = client.get(
+        "/api/fleet/deliveries", params={"seat": "cto", "state": "dead_lettered", "since": "7d", "window_by": "event"},
+    ).json()
     assert cto_dl["total"] == 0
 
-    day_expired = client.get("/api/fleet/deliveries", params={"state": "expired", "since": "24h"}).json()
+    day_expired = client.get(
+        "/api/fleet/deliveries", params={"state": "expired", "since": "24h", "window_by": "event"},
+    ).json()
     assert day_expired["total"] == 1
     assert day_expired["deliveries"][0]["message_id"] == m_settled
     assert day_expired["deliveries"][0]["recipient"] == "other"
     assert day_expired["deliveries"][0]["dead_lettered_at"] == dl_recent
     assert day_expired["deliveries"][0]["dead_letter_cause"] == "recipient_settled"
 
-    day_failed = client.get("/api/fleet/deliveries", params={"state": "failed", "since": "24h"}).json()
+    day_failed = client.get(
+        "/api/fleet/deliveries", params={"state": "failed", "since": "24h", "window_by": "event"},
+    ).json()
     assert day_failed["total"] == 1
     assert day_failed["deliveries"][0]["message_id"] == m_failed
     assert day_failed["deliveries"][0]["dead_letter_cause"] == "other"
     assert "unvetted-secret-reason" not in json.dumps(day_failed)
 
-    # Cross-endpoint reconciliation: /api/comms/v1/metrics, /api/fleet/deliveries, and /api/fleet/health agree.
+    # Cross-endpoint reconciliation: /api/comms/v1/metrics, /api/comms/v1/dead-letters, /api/fleet/deliveries, and /api/fleet/health agree.
     from lu_machinery.api import comms_router, state_helpers
 
     state_helpers.cache_invalidate()
@@ -824,6 +852,10 @@ def test_fleet_deliveries_exposes_dead_letter_date_cause_and_reconciles_event_wi
     reconcile_app.include_router(fleet_router.router, prefix="/api/fleet")
     reconcile_client = TestClient(reconcile_app)
     metrics_payload = reconcile_client.get("/api/comms/v1/metrics").json()
+    observed_at = metrics_payload["observed_at"]
+    dl_detail_7d = reconcile_client.get(
+        "/api/comms/v1/dead-letters", params={"since": "7d", "until": observed_at},
+    ).json()
     health_payload = reconcile_client.get("/api/fleet/health").json()
     # 24h genuine dead letters: dl-1 (attempts_exhausted) + dl-5 (failed/other); dl-4 is recipient_settled cleanup; dl-3 is future.
     assert metrics_payload["failure_windows"]["24h"]["dead_letters"]["total"] == 2
@@ -831,18 +863,31 @@ def test_fleet_deliveries_exposes_dead_letter_date_cause_and_reconciles_event_wi
         "expired_by_cleanup": 0, "recipient_settled": 1,
     }
     assert metrics_payload["failure_windows"]["24h"]["failed_deliveries"]["total"] == day_failed["total"] == 1
-    assert metrics_payload["failure_windows"]["7d"]["dead_letters"]["total"] == 3
+    assert metrics_payload["failure_windows"]["7d"]["dead_letters"]["total"] == dl_detail_7d["total"] == 3
     assert metrics_payload["failure_windows"]["7d"]["dead_letters"]["by_cause"]["attempts_exhausted"] == week_dl["total"] == 2
     assert metrics_payload["failure_windows"]["7d"]["dead_letters"]["by_recipient"] == {"eggbot": 1, "other": 2}
+    assert metrics_payload["failure_windows"]["7d"]["dead_letters"]["by_seat"] == {"eggbot": 1, "other": 2}
     # /api/fleet/health counts recent authority_dead_letters excluding expected cleanup (note: health has no upper bound so dl-3 is 3rd in 24h).
     assert health_payload["authority_health"]["dead_letters"] >= 2
 
     # Graceful fallback when an older store lacks authority_dead_letters.
     with closing(sqlite3.connect(db)) as conn, conn:
         conn.execute("DROP TABLE authority_dead_letters")
-    fallback = client.get("/api/fleet/deliveries", params={"state": "dead_lettered", "since": "24h"}).json()
+    fallback = client.get(
+        "/api/fleet/deliveries", params={"state": "dead_lettered", "since": "24h", "window_by": "event"},
+    ).json()
     assert fallback["availability"] == "available"
     assert fallback["total"] == 1
     assert fallback["deliveries"][0]["message_id"] == m_old_dl
     assert fallback["deliveries"][0]["dead_lettered_at"] is None
     assert fallback["deliveries"][0]["dead_letter_cause"] is None
+    missing_detail = reconcile_client.get("/api/comms/v1/dead-letters").json()
+    assert missing_detail["availability"] == "table_missing"
+    assert missing_detail["total"] is None
+    assert missing_detail["coverage"] == {
+        "complete": False,
+        "reason": "table_missing",
+        "owner": "fleet-comms",
+        "undated_excluded": 0,
+        "unrecognized_event_ids": 0,
+    }

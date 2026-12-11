@@ -10,7 +10,7 @@ from fastapi.testclient import TestClient
 from lu_machinery.api import main as api_main
 from lu_machinery.api.monitor_context import fixture_context
 
-_ROUTES = ("/api/comms/v1/metrics",)
+_ROUTES = ("/api/comms/v1/metrics", "/api/comms/v1/dead-letters")
 
 
 def _client(tmp_path: Path) -> TestClient:

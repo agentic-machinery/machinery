@@ -10,6 +10,7 @@ Endpoints:
   GET /api/comms/live-activity         Module-level live feed
   GET /api/comms/inbox                 Queued Fleet Comms deliveries for one agent (body-free)
   GET /api/comms/v1/metrics            Authority failure metrics
+  GET /api/comms/v1/dead-letters       Paginated body-free dead-letter events (delivery + job)
 
 Retired with the legacy broker and channel stores (#515), each a 410 naming
 its replacement: the /channels/{name} reads, /by-module, POST /cleanup,
@@ -27,21 +28,29 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import cast
 
-from fastapi import APIRouter, Depends, Query, Request
+from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel
 
-from lu_machinery import agent_identity
 from lu_machinery.common import json_depth
 from lu_machinery.common.repo_root import MachineryConfigError
-from lu_machinery.control_plane.storage import ControlPlaneError
+from lu_machinery.control_plane.storage import Authority, ControlPlaneError, StoreId, resolve_authority
 from lu_machinery.fleet_comms.agent_success_metrics import collect_agent_success
-from lu_machinery.fleet_comms.authority import load_external_recipients
+from lu_machinery.fleet_comms.authority import AUTHORITY_MESSAGE_ID_RE, CLEANUP_EXPIRY_REASON
 from lu_machinery.fleet_comms.efficiency_metrics import (
+    AUTHORITY_DEAD_LETTER_ID_RE,
+    AUTHORITY_DELIVERY_ID_RE,
+    AUTHORITY_JOB_ID_RE,
     DEAD_LETTER_CAUSES,
     EXPECTED_CLEANUP_REASONS,
+    OBSERVATION_WINDOWS,
     RECENT_DEAD_LETTERS_LIMIT,
+    collect_dead_letter_events_authority,
     collect_efficiency_metrics_authority,
+    format_utc_z,
+    load_fleet_seat_roster,
+    normalize_observation_time,
+    recipient_seat_map,
 )
 from lu_machinery.fleet_comms.message_plane import read_plane_status
 from lu_machinery.fleet_comms.opsec_store import (
@@ -49,7 +58,7 @@ from lu_machinery.fleet_comms.opsec_store import (
     comms_plane_store,
 )
 from lu_machinery.fleet_comms.paths import PlaneRootAnchorError, default_plane_root
-from lu_machinery.ops import driver_lanes
+from lu_machinery.session_streams.model import parse_timestamp
 
 from . import panel_values
 from .monitor_context import MonitorContext, get_ctx
@@ -541,34 +550,45 @@ _FAILURE_METRICS = ("dead_letters", "failed_deliveries", "failed_jobs")
 _FAILURE_LIFETIME_FIELDS = (*_FAILURE_METRICS, "dead_letters_excluded_cleanup")
 _PUBLIC_RECIPIENTS = panel_values.AGENTS | {"claude-cto", "kimi", "authority-job"}
 _DEAD_LETTER_CAUSES_SET = frozenset(DEAD_LETTER_CAUSES)
+_DEAD_LETTER_DETAIL_CAUSES_SET = _DEAD_LETTER_CAUSES_SET | {CLEANUP_EXPIRY_REASON}
 _SUBJECT_KINDS = frozenset({"delivery", "job"})
+_JOB_KINDS = frozenset({"request", "discussion", "formal_review"})
+_DEAD_LETTER_DETAIL_ROUTE = "/api/comms/v1/dead-letters"
 
 
-def _public_recipients() -> frozenset[str]:
-    """Closed public recipient labels: built-ins plus configured driver and external seats."""
+def _public_recipient_context() -> tuple[frozenset[str], dict[str, str], str, str]:
+    """Resolve public recipient buckets and canonical seat keys from the shared seat roster."""
+    seats, driver_roster, external_roster = load_fleet_seat_roster()
     allowed = set(_PUBLIC_RECIPIENTS)
-    try:
-        lanes = driver_lanes.load_registry().lanes
-    except (OSError, ValueError, RuntimeError):
-        lanes = ()
-    for lane in lanes:
-        if isinstance(lane.sender, str) and lane.sender:
-            allowed.add(lane.sender)
-    try:
-        assignments_path = agent_identity.default_assignments_path()
-    except (OSError, ValueError, RuntimeError):
-        external: tuple[str, ...] = ()
-        status = "unavailable"
-    else:
-        external, status = load_external_recipients(assignments_path)
-    if status == "available":
-        allowed.update(external)
-    return frozenset(allowed)
+    for seat in seats:
+        allowed.update(seat.recipients)
+    return frozenset(allowed), recipient_seat_map(seats), driver_roster, external_roster
 
 
-def _public_failure_windows(raw: object) -> dict:
+def _valid_authority_id(value: object, pattern) -> str | None:
+    return value if isinstance(value, str) and pattern.fullmatch(value) else None
+
+
+def _parse_until_param(until: str | None) -> datetime | None:
+    if until is None:
+        return None
+    if len(until) > 40:
+        raise HTTPException(status_code=422, detail="invalid_until")
+    try:
+        parsed = parse_timestamp(until)
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail="invalid_until") from exc
+    return normalize_observation_time(parsed)
+
+
+def _public_failure_windows(
+    raw: object,
+    *,
+    public_recipients: frozenset[str],
+    seat_ids: dict[str, str],
+    roster_available: bool,
+) -> dict:
     out: dict[str, dict] = {}
-    public_recipients = _public_recipients()
     for label in ("24h", "7d"):
         window = panel_values.mapping(panel_values.mapping(raw).get(label))
         out[label] = {}
@@ -577,15 +597,19 @@ def _public_failure_windows(raw: object) -> dict:
                 continue
             row = panel_values.mapping(window[metric])
             grouped: dict[str, int | float] = {}
+            grouped_by_seat: dict[str, int | float] = {}
             for recipient, count in panel_values.mapping(row.get("by_recipient")).items():
                 count = panel_values.number(count)
                 if count is None or count < 0:
                     continue
                 bucket = recipient if recipient in public_recipients else "other"
                 grouped[bucket] = grouped.get(bucket, 0) + count
+                seat_bucket = seat_ids.get(recipient, "other")
+                grouped_by_seat[seat_bucket] = grouped_by_seat.get(seat_bucket, 0) + count
             entry: dict[str, object] = {
                 "total": panel_values.number(row.get("total")),
                 "by_recipient": grouped,
+                "by_seat": grouped_by_seat,
             }
             if metric == "dead_letters":
                 if "by_cause" in row:
@@ -620,11 +644,18 @@ def _public_failure_windows(raw: object) -> dict:
                     }
                 if "recent" in row and isinstance(row.get("recent"), list):
                     recent_out: list[dict[str, object]] = []
+                    unrecognized_ids = 0
                     for item in row["recent"][:RECENT_DEAD_LETTERS_LIMIT]:
                         if not isinstance(item, dict):
                             continue
                         raw_recipient = item.get("recipient")
+                        dl_id = _valid_authority_id(
+                            item.get("dead_letter_id"), AUTHORITY_DEAD_LETTER_ID_RE
+                        )
+                        if dl_id is None:
+                            unrecognized_ids += 1
                         recent_out.append({
+                            "dead_letter_id": dl_id,
                             "dead_lettered_at": panel_values.timestamp(item.get("dead_lettered_at")),
                             "cause": panel_values.choice(
                                 item.get("cause"), _DEAD_LETTER_CAUSES_SET, "other"
@@ -634,22 +665,70 @@ def _public_failure_windows(raw: object) -> dict:
                                 if isinstance(raw_recipient, str) and raw_recipient in public_recipients
                                 else "other"
                             ),
+                            "seat": (
+                                seat_ids.get(raw_recipient, "other")
+                                if isinstance(raw_recipient, str)
+                                else "other"
+                            ),
                             "state": panel_values.choice(item.get("state"), _METRIC_STATES, "unknown"),
                             "subject_kind": panel_values.choice(
                                 item.get("subject_kind"), _SUBJECT_KINDS, "unknown"
                             ),
                         })
                     entry["recent"] = recent_out
+                    raw_coverage = panel_values.mapping(row.get("recent_coverage"))
+                    raw_undated = panel_values.number(raw_coverage.get("undated_excluded"))
+                    undated_excluded = (
+                        int(raw_undated) if raw_undated is not None and raw_undated >= 0 else 0
+                    )
+                    total_num = entry["total"]
+                    total_int = (
+                        int(total_num)
+                        if isinstance(total_num, (int, float)) and total_num >= 0
+                        else None
+                    )
+                    omitted = (
+                        max(0, total_int - len(recent_out)) if total_int is not None else None
+                    )
+                    if omitted is not None and omitted > 0:
+                        coverage_reason = "truncated_recent_sample"
+                    elif undated_excluded > 0:
+                        coverage_reason = "undated_dead_letters_excluded"
+                    elif unrecognized_ids > 0:
+                        coverage_reason = "unrecognized_event_id"
+                    elif not roster_available:
+                        coverage_reason = "roster_unavailable"
+                    else:
+                        coverage_reason = "complete"
+                    entry["recent_coverage"] = {
+                        "returned": len(recent_out),
+                        "total": total_int,
+                        "omitted": omitted,
+                        "truncated": bool(omitted is not None and omitted > 0),
+                        "undated_excluded": undated_excluded,
+                        "unrecognized_event_ids": unrecognized_ids,
+                        "detail_route": _DEAD_LETTER_DETAIL_ROUTE,
+                        "reason": coverage_reason,
+                        "owner": "none" if coverage_reason == "complete" else "fleet-comms",
+                    }
             out[label][metric] = entry
     return out
 
 
 def _public_comms_metrics(raw: object) -> dict:
     row = panel_values.mapping(raw)
+    public_recipients, seat_ids, driver_roster, external_roster = _public_recipient_context()
+    roster_available = driver_roster == external_roster == "available"
     out = {"response_schema_version": COMMS_RESPONSE_SCHEMA_VERSION, "content_included": False,
-           **panel_values.scalars(row, numbers=("dead_letters",), flags=("db_missing",))}
+           **panel_values.scalars(row, numbers=("dead_letters",), flags=("db_missing",), times=("observed_at",)),
+           "driver_roster": driver_roster, "external_roster": external_roster}
     if "failure_windows" in row:
-        out["failure_windows"] = _public_failure_windows(row["failure_windows"])
+        out["failure_windows"] = _public_failure_windows(
+            row["failure_windows"],
+            public_recipients=public_recipients,
+            seat_ids=seat_ids,
+            roster_available=roster_available,
+        )
     if "failure_lifetime" in row:
         out["failure_lifetime"] = panel_values.scalars(
             panel_values.mapping(row["failure_lifetime"]), numbers=_FAILURE_LIFETIME_FIELDS
@@ -676,6 +755,33 @@ def _public_comms_metrics(raw: object) -> dict:
     if "agent_success" in row:
         out["agent_success"] = _public_agent_success(row["agent_success"])
     return out
+
+
+def _public_dead_letter_item(
+    raw: dict,
+    *,
+    public_recipients: frozenset[str],
+    seat_ids: dict[str, str],
+) -> dict[str, object]:
+    raw_recipient = raw.get("recipient")
+    return {
+        "dead_letter_id": _valid_authority_id(raw.get("dead_letter_id"), AUTHORITY_DEAD_LETTER_ID_RE),
+        "dead_lettered_at": panel_values.timestamp(raw.get("dead_lettered_at")),
+        "cause": panel_values.choice(raw.get("cause"), _DEAD_LETTER_DETAIL_CAUSES_SET, "other"),
+        "is_cleanup": raw.get("is_cleanup") is True,
+        "recipient": (
+            raw_recipient
+            if isinstance(raw_recipient, str) and raw_recipient in public_recipients
+            else "other"
+        ),
+        "seat": seat_ids.get(raw_recipient, "other") if isinstance(raw_recipient, str) else "other",
+        "state": panel_values.choice(raw.get("state"), _METRIC_STATES, "unknown"),
+        "subject_kind": panel_values.choice(raw.get("subject_kind"), _SUBJECT_KINDS, "unknown"),
+        "delivery_id": _valid_authority_id(raw.get("delivery_id"), AUTHORITY_DELIVERY_ID_RE),
+        "message_id": _valid_authority_id(raw.get("message_id"), AUTHORITY_MESSAGE_ID_RE),
+        "job_id": _valid_authority_id(raw.get("job_id"), AUTHORITY_JOB_ID_RE),
+        "job_kind": panel_values.choice(raw.get("job_kind"), _JOB_KINDS),
+    }
 
 
 COMMS_METRICS_TTL_S = 30.0
@@ -745,3 +851,192 @@ async def comms_v1_metrics(ctx: MonitorContext = Depends(get_ctx), include_agent
         panel_values.observation_age_s(observed_at), COMMS_METRICS_TTL_S + 90.0,
         unavailable=bool(payload.get("db_missing") or payload.get("db_error")),
     ))
+
+
+@router.get("/v1/dead-letters")
+def comms_v1_dead_letters(
+    seat: str | None = Query(default=None),
+    since: str = Query(default="7d"),
+    until: str | None = Query(default=None),
+    subject_kind: str | None = Query(default=None),
+    cause: str | None = Query(default=None),
+    include_cleanup: bool = Query(default=False),
+    limit: int = Query(default=RECENT_DEAD_LETTERS_LIMIT, ge=1, le=100),
+    offset: int = Query(default=0, ge=0, le=2_147_483_647),
+    ctx: MonitorContext = Depends(get_ctx),
+) -> JSONResponse:
+    """Paginated body-free dead-letter events (delivery + job) reconciled to /api/comms/v1/metrics."""
+    if since != "all" and since not in OBSERVATION_WINDOWS:
+        raise HTTPException(status_code=422, detail="unknown_since")
+    parsed_until = _parse_until_param(until)
+    if subject_kind is not None and subject_kind not in _SUBJECT_KINDS:
+        raise HTTPException(status_code=422, detail="unknown_subject_kind")
+    if cause is not None and cause not in _DEAD_LETTER_DETAIL_CAUSES_SET:
+        raise HTTPException(status_code=422, detail="unknown_cause")
+
+    seats, driver_roster, external_roster = load_fleet_seat_roster()
+    roster_available = driver_roster == external_roster == "available"
+    selected = next((item for item in seats if item.seat == seat), None)
+    if seat is not None and seat != "other" and selected is None:
+        raise HTTPException(status_code=422, detail="unknown_seat")
+
+    public_recipients = frozenset(_PUBLIC_RECIPIENTS | {r for item in seats for r in item.recipients})
+    seat_ids = recipient_seat_map(seats)
+    observed_at = normalize_observation_time(parsed_until)
+    cutoff = observed_at - OBSERVATION_WINDOWS[since] if since != "all" else None
+    window_meta = {
+        "since": format_utc_z(cutoff) if cutoff is not None else None,
+        "until": format_utc_z(observed_at),
+        "bounds": "[since,until]" if cutoff is not None else "(all,until]",
+    }
+    filters = {
+        "seat": selected.seat if selected is not None else seat,
+        "since": since,
+        "until": format_utc_z(observed_at),
+        "subject_kind": subject_kind,
+        "cause": cause,
+        "include_cleanup": include_cleanup,
+    }
+    empty_cleanup = {
+        "total": 0,
+        "by_reason": dict.fromkeys(EXPECTED_CLEANUP_REASONS, 0),
+    }
+
+    def fail_closed(
+        availability: str,
+        *,
+        reachable: bool,
+        db_missing: bool = False,
+        db_error: str | None = None,
+    ) -> JSONResponse:
+        body: dict[str, object] = {
+            "response_schema_version": COMMS_RESPONSE_SCHEMA_VERSION,
+            "content_included": False,
+            "read_only": True,
+            "source": "authority",
+            "store": comms_plane_store(reachable=reachable),
+            "availability": availability,
+            "driver_roster": driver_roster,
+            "external_roster": external_roster,
+            "observed_at": format_utc_z(observed_at),
+            "window": window_meta,
+            "dead_letters": [],
+            "total": None,
+            "limit": limit,
+            "offset": offset,
+            "next_offset": None,
+            "excluded_cleanup": empty_cleanup,
+            "coverage": {
+                "complete": False,
+                "reason": availability,
+                "owner": "fleet-comms",
+                "undated_excluded": 0,
+                "unrecognized_event_ids": 0,
+            },
+            "filters": filters,
+        }
+        if db_missing:
+            body["db_missing"] = True
+        if db_error is not None:
+            body["db_error"] = db_error
+            body["reason_code"] = db_error
+        return JSONResponse(
+            content=body,
+            headers=panel_values.snapshot_headers(None, COMMS_METRICS_TTL_S, unavailable=True),
+        )
+
+    if selected is None and not roster_available:
+        return fail_closed("roster_unavailable", reachable=False)
+
+    try:
+        db_path = _authority_plane_db(ctx)
+    except Exception:
+        return fail_closed("plane_root_unavailable", reachable=False, db_missing=True)
+
+    is_pg = resolve_authority(StoreId.FLEET_COMMS) is Authority.PG
+    if not is_pg and not db_path.is_file():
+        return fail_closed("db_missing", reachable=False, db_missing=True)
+
+    recipients_filter = selected.recipients if selected is not None else None
+    exclude_recipients = tuple(seat_ids) if seat == "other" else None
+    try:
+        raw = collect_dead_letter_events_authority(
+            db_path,
+            since=since,
+            now=observed_at,
+            include_cleanup=include_cleanup,
+            subject_kind=subject_kind,
+            cause=cause,
+            recipients=recipients_filter,
+            exclude_recipients=exclude_recipients,
+            limit=limit,
+            offset=offset,
+        )
+    except (OSError, sqlite3.Error, ValueError, ControlPlaneError) as exc:
+        logger.warning("comms dead-letter detail unavailable: %s", type(exc).__name__)
+        return fail_closed(
+            "collector_unavailable",
+            reachable=is_pg or db_path.is_file(),
+            db_error="collector_unavailable",
+        )
+
+    availability = str(raw.get("availability") or "collector_unavailable")
+    if availability != "available":
+        return fail_closed(
+            availability,
+            reachable=is_pg or db_path.is_file(),
+            db_missing=(availability == "db_missing"),
+        )
+
+    items = [
+        _public_dead_letter_item(item, public_recipients=public_recipients, seat_ids=seat_ids)
+        for item in raw.get("rows", [])
+        if isinstance(item, dict)
+    ]
+    unrecognized_ids = sum(1 for item in items if item["dead_letter_id"] is None)
+    raw_cov = panel_values.mapping(raw.get("coverage"))
+    undated_excluded = int(raw_cov.get("undated_excluded") or 0)
+    if undated_excluded > 0:
+        cov_reason = "undated_dead_letters_excluded"
+    elif unrecognized_ids > 0:
+        cov_reason = "unrecognized_event_id"
+    elif not roster_available:
+        cov_reason = "roster_unavailable"
+    else:
+        cov_reason = "complete"
+    total = int(raw["total"])
+    next_offset = offset + len(items) if offset + len(items) < total else None
+    payload: dict[str, object] = {
+        "response_schema_version": COMMS_RESPONSE_SCHEMA_VERSION,
+        "content_included": False,
+        "read_only": True,
+        "source": "authority",
+        "store": comms_plane_store(reachable=True),
+        "availability": "available",
+        "driver_roster": driver_roster,
+        "external_roster": external_roster,
+        "observed_at": raw["observed_at"],
+        "window": raw["window"],
+        "dead_letters": items,
+        "total": total,
+        "limit": limit,
+        "offset": offset,
+        "next_offset": next_offset,
+        "excluded_cleanup": raw["excluded_cleanup"],
+        "coverage": {
+            "complete": cov_reason == "complete",
+            "reason": cov_reason,
+            "owner": "none" if cov_reason == "complete" else "fleet-comms",
+            "undated_excluded": undated_excluded,
+            "unrecognized_event_ids": unrecognized_ids,
+        },
+        "filters": filters,
+    }
+    return JSONResponse(
+        content=payload,
+        headers=panel_values.snapshot_headers(
+            None if not roster_available else 0.0,
+            COMMS_METRICS_TTL_S,
+            unavailable=not roster_available,
+        ),
+    )

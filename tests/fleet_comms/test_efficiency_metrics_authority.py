@@ -241,10 +241,14 @@ def authority_db(request, tmp_path, monkeypatch):
 
 
 def test_authority_metrics_engine_parity(authority_db):
+    from datetime import UTC, datetime
+
     plane_db, _ = authority_db
-    metrics = collect_efficiency_metrics_authority(plane_db)
+    fixed_now = datetime(2026, 9, 1, 12, 0, 0, 500000, tzinfo=UTC)
+    metrics = collect_efficiency_metrics_authority(plane_db, now=fixed_now)
     assert metrics == {
         "content_included": False,
+        "observed_at": "2026-09-01T12:00:00Z",
         "deliveries": {"queued": 2, "running": 1, "acknowledged": 1},
         "jobs": {"queued": 1},
         "dead_letters": 1,
@@ -269,6 +273,15 @@ def test_authority_metrics_engine_parity(authority_db):
                         "by_reason": dict.fromkeys(EXPECTED_CLEANUP_REASONS, 0),
                     },
                     "recent": [],
+                    "recent_coverage": {
+                        "returned": 0,
+                        "total": 0,
+                        "omitted": 0,
+                        "truncated": False,
+                        "undated_excluded": 0,
+                        "reason": "complete",
+                        "owner": "none",
+                    },
                 },
                 **{metric: {"total": 0, "by_recipient": {}} for metric in ("failed_deliveries", "failed_jobs")},
             } for label in ("24h", "7d")
@@ -482,12 +495,17 @@ def test_recent_failures_exclude_old_events_and_group_recipients(tmp_path: Path,
             'by_cause': {**dict.fromkeys(DEAD_LETTER_CAUSES, 0), 'other': 1},
             'excluded_cleanup': {'total': 1, 'by_reason': {'expired_by_cleanup': 1, 'recipient_settled': 0}},
             'recent': [{
+                'dead_letter_id': 'new',
                 'dead_lettered_at': '2026-11-13T10:00:00Z',
                 'cause': 'other',
                 'recipient': 'claude',
                 'state': 'failed',
                 'subject_kind': 'delivery',
             }],
+            'recent_coverage': {
+                'returned': 1, 'total': 1, 'omitted': 0, 'truncated': False,
+                'undated_excluded': 0, 'reason': 'complete', 'owner': 'none',
+            },
         },
         'failed_deliveries': {'total': 1, 'by_recipient': {'claude': 1}},
         'failed_jobs': {'total': 1, 'by_recipient': {'claude': 1}},
@@ -533,12 +551,16 @@ def test_recent_failures_exclude_old_events_and_group_recipients(tmp_path: Path,
             'total': 1, 'by_reason': {'expired_by_cleanup': 1, 'recipient_settled': 0},
         }
         assert public['failure_windows']['24h']['dead_letters']['recent'] == [{
+            'dead_letter_id': None,
             'dead_lettered_at': '2026-11-13T10:00:00Z',
             'cause': 'other',
             'recipient': 'other',
+            'seat': 'other',
             'state': 'failed',
             'subject_kind': 'delivery',
         }]
+        assert public['failure_windows']['24h']['dead_letters']['recent_coverage']['reason'] == 'unrecognized_event_id'
+        assert public['failure_windows']['24h']['dead_letters']['recent_coverage']['owner'] == 'fleet-comms'
         app.state.metrics_snapshot.refresh()
         scrape = client.get('/metrics')
         assert scrape.status_code == 200
@@ -571,6 +593,10 @@ def test_recipient_settled_excluded_from_failure_windows_and_reconciled_with_cau
     roster.write_text("external_recipients: [external-bot]\n", encoding="utf-8")
     monkeypatch.setattr(agent_identity, "ASSIGNMENTS_PATH", roster)
 
+    dl_settled_id = "authority-dead-letter_" + "1" * 32
+    dl_exhausted_id = "authority-dead-letter_" + "2" * 32
+    dl_cleanup_id = "authority-dead-letter_" + "3" * 32
+    dl_job_exp_id = "authority-dead-letter_" + "4" * 32
     with sqlite3.connect(db) as conn:
         # 24h: only expected settlement cleanup (expired delivery to settled worker) -> 0 genuine dead letters.
         conn.execute(
@@ -579,8 +605,8 @@ def test_recipient_settled_excluded_from_failure_windows_and_reconciled_with_cau
             "'2026-12-11T09:00:00Z','2026-12-11T10:00:00Z','2026-12-11T10:00:00Z')"
         )
         conn.execute(
-            "INSERT INTO authority_dead_letters VALUES "
-            "('dl-settled','d-settled',NULL,'recipient_settled','2026-12-11T10:00:00Z')"
+            "INSERT INTO authority_dead_letters VALUES (?, 'd-settled', NULL, 'recipient_settled', '2026-12-11T10:00:00Z')",
+            (dl_settled_id,),
         )
         # 7d (outside 24h): genuine attempts_exhausted to configured external seat + deadline_expired job.
         conn.execute(
@@ -589,8 +615,8 @@ def test_recipient_settled_excluded_from_failure_windows_and_reconciled_with_cau
             "'2026-12-07T10:00:00Z','2026-12-08T04:46:49Z','2026-12-08T04:46:49Z')"
         )
         conn.execute(
-            "INSERT INTO authority_dead_letters VALUES "
-            "('dl-exhausted','d-exhausted',NULL,'attempts_exhausted','2026-12-08T04:46:49Z')"
+            "INSERT INTO authority_dead_letters VALUES (?, 'd-exhausted', NULL, 'attempts_exhausted', '2026-12-08T04:46:49Z')",
+            (dl_exhausted_id,),
         )
         conn.execute(
             "INSERT INTO authority_jobs VALUES "
@@ -598,12 +624,12 @@ def test_recipient_settled_excluded_from_failure_windows_and_reconciled_with_cau
             "'2026-12-06T00:00:00Z','2026-12-07T00:00:00Z','2026-12-07T00:00:00Z')"
         )
         conn.execute(
-            "INSERT INTO authority_dead_letters VALUES "
-            "('dl-job','NULL-unused',NULL,'expired_by_cleanup','2026-12-07T01:00:00Z')"
+            "INSERT INTO authority_dead_letters VALUES (?, 'NULL-unused', NULL, 'expired_by_cleanup', '2026-12-07T01:00:00Z')",
+            (dl_cleanup_id,),
         )
         conn.execute(
-            "INSERT INTO authority_dead_letters VALUES "
-            "('dl-job-exp',NULL,'j-expired','deadline_expired','2026-12-07T00:00:00Z')"
+            "INSERT INTO authority_dead_letters VALUES (?, NULL, 'j-expired', 'deadline_expired', '2026-12-07T00:00:00Z')",
+            (dl_job_exp_id,),
         )
 
     now = datetime(2026, 12, 11, 12, 0, tzinfo=UTC)
@@ -637,6 +663,7 @@ def test_recipient_settled_excluded_from_failure_windows_and_reconciled_with_cau
     }
     assert week["recent"] == [
         {
+            "dead_letter_id": dl_exhausted_id,
             "dead_lettered_at": "2026-12-08T04:46:49Z",
             "cause": "attempts_exhausted",
             "recipient": "external-bot",
@@ -644,6 +671,7 @@ def test_recipient_settled_excluded_from_failure_windows_and_reconciled_with_cau
             "subject_kind": "delivery",
         },
         {
+            "dead_letter_id": dl_job_exp_id,
             "dead_lettered_at": "2026-12-07T00:00:00Z",
             "cause": "job_expired",
             "recipient": "claude",
@@ -663,6 +691,7 @@ def test_recipient_settled_excluded_from_failure_windows_and_reconciled_with_cau
     app = create_app(fixture_context(tmp_path), product=ProductContribution())
     with TestClient(app) as client:
         public = client.get("/api/comms/v1/metrics").json()
+        assert public["observed_at"] == "2026-12-11T12:00:00Z"
         assert public["failure_windows"]["24h"]["dead_letters"]["total"] == 0
         assert public["failure_windows"]["24h"]["dead_letters"]["excluded_cleanup"]["by_reason"] == {
             "expired_by_cleanup": 0, "recipient_settled": 1,
@@ -670,9 +699,24 @@ def test_recipient_settled_excluded_from_failure_windows_and_reconciled_with_cau
         pub_week = public["failure_windows"]["7d"]["dead_letters"]
         assert pub_week["total"] == 2
         assert pub_week["by_recipient"] == {"external-bot": 1, "claude": 1}
+        assert pub_week["by_seat"] == {"external-bot": 1, "other": 1}
         assert pub_week["by_cause"]["attempts_exhausted"] == 1
         assert pub_week["by_cause"]["job_expired"] == 1
-        assert pub_week["recent"] == week["recent"]
+        assert pub_week["recent"] == [
+            {**week["recent"][0], "seat": "external-bot"},
+            {**week["recent"][1], "seat": "other"},
+        ]
+        assert pub_week["recent_coverage"] == {
+            "returned": 2,
+            "total": 2,
+            "omitted": 0,
+            "truncated": False,
+            "undated_excluded": 0,
+            "unrecognized_event_ids": 0,
+            "detail_route": "/api/comms/v1/dead-letters",
+            "reason": "complete",
+            "owner": "none",
+        }
         assert "worker-task-1" not in json.dumps(public)
 
     # Cap check: recent list never exceeds RECENT_DEAD_LETTERS_LIMIT while total stays exact.
@@ -681,8 +725,445 @@ def test_recipient_settled_excluded_from_failure_windows_and_reconciled_with_cau
             ts = f"2026-12-11T11:{idx:02d}:00Z" if idx < 60 else "2026-12-11T11:59:59Z"
             conn.execute(
                 "INSERT INTO authority_dead_letters VALUES (?, NULL, NULL, 'attempts_exhausted', ?)",
-                (f"dl-cap-{idx}", ts),
+                (f"authority-dead-letter_{idx:032x}", ts),
             )
     capped = collect_efficiency_metrics_authority(db, now=now)["failure_windows"]["24h"]["dead_letters"]
     assert capped["total"] == RECENT_DEAD_LETTERS_LIMIT + 5
     assert len(capped["recent"]) == RECENT_DEAD_LETTERS_LIMIT
+    assert capped["recent_coverage"] == {
+        "returned": RECENT_DEAD_LETTERS_LIMIT,
+        "total": RECENT_DEAD_LETTERS_LIMIT + 5,
+        "omitted": 5,
+        "truncated": True,
+        "undated_excluded": 0,
+        "reason": "truncated_recent_sample",
+        "owner": "fleet-comms",
+    }
+
+
+def test_dead_letter_events_reconcile_identical_timestamp_jobs_and_pagination(
+    tmp_path: Path, monkeypatch,
+) -> None:
+    """Defect class (F1): same-second job dead letters collide or drop from the 50-row sample with no paginated detail or coverage metadata."""
+    from datetime import UTC, datetime
+
+    from fastapi.testclient import TestClient
+
+    from lu_machinery import agent_identity
+    from lu_machinery.api.main import create_app
+    from lu_machinery.api.monitor_context import fixture_context
+    from lu_machinery.api.product_contribution import ProductContribution
+    from lu_machinery.fleet_comms import efficiency_metrics
+
+    db = _seed_authority_plane(tmp_path / "plane")
+    roster = tmp_path / "area_assignments.yaml"
+    roster.write_text("external_recipients: [external-bot]\n", encoding="utf-8")
+    monkeypatch.setattr(agent_identity, "ASSIGNMENTS_PATH", roster)
+
+    job_id_a = "authority-job_" + "a" * 32
+    job_id_b = "authority-job_" + "b" * 32
+    dl_job_a = "authority-dead-letter_" + "a" * 32
+    dl_job_b = "authority-dead-letter_" + "b" * 32
+    same_ts = "2026-12-11T08:00:00Z"
+
+    with sqlite3.connect(db) as conn:
+        # Two distinct expired jobs for the same recipient at the exact same second with the same cause.
+        conn.execute(
+            "INSERT INTO authority_jobs VALUES (?, 'request', 'auth-m1', 'art-a', 'expired', "
+            "?, NULL, NULL, 0, 1, NULL, NULL, 'k-a', '2026-12-11T07:00:00Z', ?, ?)",
+            (job_id_a, same_ts, same_ts, same_ts),
+        )
+        conn.execute(
+            "INSERT INTO authority_jobs VALUES (?, 'request', 'auth-m1', 'art-b', 'expired', "
+            "?, NULL, NULL, 0, 1, NULL, NULL, 'k-b', '2026-12-11T07:00:00Z', ?, ?)",
+            (job_id_b, same_ts, same_ts, same_ts),
+        )
+        conn.execute(
+            "INSERT INTO authority_dead_letters VALUES (?, NULL, ?, 'deadline_expired', ?)",
+            (dl_job_a, job_id_a, same_ts),
+        )
+        conn.execute(
+            "INSERT INTO authority_dead_letters VALUES (?, NULL, ?, 'deadline_expired', ?)",
+            (dl_job_b, job_id_b, same_ts),
+        )
+        # Push both job dead letters out of the 50-row recent sample with 52 newer delivery dead letters.
+        for idx in range(52):
+            deliv_id = f"authority-delivery_{idx:032x}"
+            msg_id = f"message_{idx:032x}"
+            dl_id = f"authority-dead-letter_{idx:032x}"
+            ts = f"2026-12-11T10:{idx:02d}:00Z"
+            conn.execute(
+                "INSERT INTO authority_deliveries VALUES (?, ?, 'external-bot', 'dead_lettered', "
+                "NULL, NULL, NULL, 0, 20, NULL, NULL, ?, ?, ?)",
+                (deliv_id, msg_id, ts, ts, ts),
+            )
+            conn.execute(
+                "INSERT INTO authority_dead_letters VALUES (?, ?, NULL, 'attempts_exhausted', ?)",
+                (dl_id, deliv_id, ts),
+            )
+        # Add one expected cleanup row in window to verify include_cleanup separation.
+        conn.execute(
+            "INSERT INTO authority_dead_letters VALUES (?, NULL, NULL, 'recipient_settled', '2026-12-11T11:30:00Z')",
+            ("authority-dead-letter_" + "c" * 32,),
+        )
+
+    now = datetime(2026, 12, 11, 12, 0, tzinfo=UTC)
+
+    class FrozenDatetime(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return now
+
+    monkeypatch.setattr(efficiency_metrics, "datetime", FrozenDatetime)
+    monkeypatch.setenv("FLEET_COMMS_ROOT", str(db.parent))
+    monkeypatch.setenv("FLEET_COMMS_MESSAGE_PLANE", "authority")
+    app = create_app(fixture_context(tmp_path), product=ProductContribution())
+    with TestClient(app) as client:
+        metrics_payload = client.get("/api/comms/v1/metrics").json()
+        day_dl = metrics_payload["failure_windows"]["24h"]["dead_letters"]
+        assert day_dl["total"] == 54
+        assert len(day_dl["recent"]) == RECENT_DEAD_LETTERS_LIMIT
+        assert day_dl["recent_coverage"] == {
+            "returned": 50,
+            "total": 54,
+            "omitted": 4,
+            "truncated": True,
+            "undated_excluded": 0,
+            "unrecognized_event_ids": 0,
+            "detail_route": "/api/comms/v1/dead-letters",
+            "reason": "truncated_recent_sample",
+            "owner": "fleet-comms",
+        }
+        # Neither job event fits in the 50-row sample, so paginated detail must recover both cleanly.
+        assert all(item["subject_kind"] == "delivery" for item in day_dl["recent"])
+
+        observed_at = metrics_payload["observed_at"]
+        seen_ids: list[str] = []
+        seen_jobs: list[dict] = []
+        offset = 0
+        while True:
+            page = client.get(
+                "/api/comms/v1/dead-letters",
+                params={"since": "24h", "until": observed_at, "limit": 20, "offset": offset},
+            ).json()
+            assert page["availability"] == "available"
+            assert page["total"] == day_dl["total"] == 54
+            assert page["excluded_cleanup"]["by_reason"]["recipient_settled"] == 1
+            assert page["coverage"]["complete"] is True
+            assert page["coverage"]["owner"] == "none"
+            for row in page["dead_letters"]:
+                seen_ids.append(row["dead_letter_id"])
+                if row["subject_kind"] == "job":
+                    seen_jobs.append(row)
+            if page["next_offset"] is None:
+                break
+            offset = page["next_offset"]
+
+        assert len(seen_ids) == len(set(seen_ids)) == 54
+        assert [(row["dead_letter_id"], row["job_id"], row["dead_lettered_at"], row["cause"]) for row in seen_jobs] == [
+            (dl_job_b, job_id_b, same_ts, "job_expired"),
+            (dl_job_a, job_id_a, same_ts, "job_expired"),
+        ]
+
+        # Direct filter for job dead letters and for cleanup history.
+        jobs_only = client.get(
+            "/api/comms/v1/dead-letters",
+            params={"since": "24h", "until": observed_at, "subject_kind": "job", "cause": "job_expired"},
+        ).json()
+        assert jobs_only["total"] == 2
+        assert {row["dead_letter_id"] for row in jobs_only["dead_letters"]} == {dl_job_a, dl_job_b}
+
+        with_cleanup = client.get(
+            "/api/comms/v1/dead-letters",
+            params={"since": "24h", "until": observed_at, "include_cleanup": "true", "limit": 100},
+        ).json()
+        assert with_cleanup["total"] == 55
+        assert sum(1 for row in with_cleanup["dead_letters"] if row["is_cleanup"]) == 1
+
+        # Fail-closed 422 on invalid query parameters.
+        for param, value, detail in (
+            ("since", "14d", "unknown_since"),
+            ("until", "not-a-timestamp", "invalid_until"),
+            ("subject_kind", "bogus", "unknown_subject_kind"),
+            ("cause", "bogus", "unknown_cause"),
+            ("seat", "nonexistent-seat", "unknown_seat"),
+        ):
+            bad = client.get("/api/comms/v1/dead-letters", params={param: value})
+            assert bad.status_code == 422
+            assert bad.json()["detail"] == detail
+
+
+def test_dead_letter_raw_and_classified_totals_stay_consistent_under_concurrent_write(
+    tmp_path: Path, monkeypatch,
+) -> None:
+    """Defect class (F2): concurrent writer committing between separate count and scan queries splits raw dead_letters from failure_lifetime."""
+    from datetime import UTC, datetime
+
+    from lu_machinery.fleet_comms import efficiency_metrics
+
+    db = _seed_authority_plane(tmp_path / "plane")
+    with sqlite3.connect(db) as conn:
+        conn.execute("PRAGMA journal_mode=WAL")
+        conn.execute(
+            "UPDATE authority_deliveries SET state='failed', completed_at='2026-12-11T10:00:00Z' WHERE delivery_id='auth-d1'"
+        )
+        conn.commit()
+
+    real_open = efficiency_metrics.open_readonly
+    interleaved = {"done": False}
+
+    class InterleavingConnection:
+        def __init__(self, inner: sqlite3.Connection) -> None:
+            self._inner = inner
+
+        @property
+        def row_factory(self):
+            return self._inner.row_factory
+
+        @row_factory.setter
+        def row_factory(self, value) -> None:
+            self._inner.row_factory = value
+
+        def execute(self, sql: str, params=()):
+            cursor = self._inner.execute(sql, params)
+            # Right after the first authority_deliveries read, commit a concurrent terminal failure
+            # and its worker_failed dead letter on a separate writer connection.
+            if not interleaved["done"] and "FROM authority_deliveries GROUP BY state" in sql:
+                interleaved["done"] = True
+                with sqlite3.connect(db) as writer:
+                    writer.execute(
+                        "UPDATE authority_deliveries SET state='failed', completed_at='2026-12-11T11:00:00Z' "
+                        "WHERE delivery_id='auth-d2'"
+                    )
+                    writer.execute(
+                        "INSERT INTO authority_dead_letters VALUES (?, 'auth-d2', NULL, 'worker_failed', '2026-12-11T11:00:00Z')",
+                        ("authority-dead-letter_" + "f" * 32,),
+                    )
+                    writer.commit()
+            return cursor
+
+        def __getattr__(self, name: str):
+            return getattr(self._inner, name)
+
+    monkeypatch.setattr(efficiency_metrics, "open_readonly", lambda path: InterleavingConnection(real_open(path)))
+    monkeypatch.setattr(
+        efficiency_metrics,
+        "is_sqlite_connection",
+        lambda conn: isinstance(conn, (sqlite3.Connection, InterleavingConnection)),
+    )
+
+    metrics = collect_efficiency_metrics_authority(db, now=datetime(2026, 12, 11, 12, 0, tzinfo=UTC))
+    assert interleaved["done"] is True
+    # Single-snapshot read + single-scan raw total keep all lifetime breakdowns internally consistent.
+    assert (
+        metrics["dead_letters"]
+        == metrics["failure_lifetime"]["dead_letters"]
+        + metrics["failure_lifetime"]["dead_letters_excluded_cleanup"]
+    )
+    assert metrics["deliveries"]["failed"] == metrics["failure_lifetime"]["failed_deliveries"] == 1
+    assert metrics["dead_letters"] == 1
+
+
+def test_metrics_and_detail_share_whole_second_cutoff_precision(
+    tmp_path: Path, monkeypatch,
+) -> None:
+    """Defect class (F4): sub-second observation instant causes metrics to exclude a lower-bound event that detail includes."""
+    from datetime import UTC, datetime
+
+    from fastapi.testclient import TestClient
+
+    from lu_machinery import agent_identity
+    from lu_machinery.api import fleet_router, state_helpers
+    from lu_machinery.api.main import create_app
+    from lu_machinery.api.monitor_context import fixture_context
+    from lu_machinery.api.product_contribution import ProductContribution
+    from lu_machinery.fleet_comms import efficiency_metrics
+    from lu_machinery.ops import driver_lanes
+
+    db = _seed_authority_plane(tmp_path / "plane")
+    lanes_path = tmp_path / "driver_lanes.json"
+    lane_defaults = {
+        "kind": "claude", "goal": "driver.md", "launcher": "launch.sh",
+        "model": "test-model", "effort": "high",
+    }
+    lanes_path.write_text(
+        json.dumps({
+            "schema_version": 1,
+            "guard_sender": "guard",
+            **dict.fromkeys(driver_lanes.SETTINGS, 1),
+            "lanes": [dict(lane_defaults, session="cto", name="cto", epic="epics", sender="claude-epics", lead=True)],
+        }),
+        encoding="utf-8",
+    )
+    roster = tmp_path / "area_assignments.yaml"
+    roster.write_text("external_recipients: [external-bot]\n", encoding="utf-8")
+    monkeypatch.setattr(driver_lanes, "DATA_FILE", lanes_path)
+    monkeypatch.setattr(agent_identity, "ASSIGNMENTS_PATH", roster)
+
+    # Exact lower bound for 24h at 2026-12-11T12:00:00.500Z (truncated to 12:00:00Z -> cutoff 12:00:00Z previous day).
+    on_cutoff = "2026-12-10T12:00:00Z"
+    before_cutoff = "2026-12-10T11:59:59Z"
+    dl_on = "authority-dead-letter_" + "1" * 32
+    dl_before = "authority-dead-letter_" + "2" * 32
+    with sqlite3.connect(db) as conn:
+        conn.execute(
+            "INSERT INTO authority_deliveries VALUES "
+            "('authority-delivery_" + "1" * 32 + "', 'message_" + "1" * 32 + "', 'claude-cto', 'dead_lettered', "
+            "NULL, NULL, NULL, 0, 20, NULL, NULL, '2026-12-01T00:00:00Z', ?, ?)",
+            (on_cutoff, on_cutoff),
+        )
+        conn.execute(
+            "INSERT INTO authority_dead_letters VALUES (?, 'authority-delivery_" + "1" * 32 + "', NULL, 'attempts_exhausted', ?)",
+            (dl_on, on_cutoff),
+        )
+        conn.execute(
+            "INSERT INTO authority_deliveries VALUES "
+            "('authority-delivery_" + "2" * 32 + "', 'message_" + "2" * 32 + "', 'claude-cto', 'dead_lettered', "
+            "NULL, NULL, NULL, 0, 20, NULL, NULL, '2026-12-01T00:00:00Z', ?, ?)",
+            (before_cutoff, before_cutoff),
+        )
+        conn.execute(
+            "INSERT INTO authority_dead_letters VALUES (?, 'authority-delivery_" + "2" * 32 + "', NULL, 'attempts_exhausted', ?)",
+            (dl_before, before_cutoff),
+        )
+
+    subsecond_now = datetime(2026, 12, 11, 12, 0, 0, 500000, tzinfo=UTC)
+
+    class SubsecondDatetime(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return subsecond_now
+
+    monkeypatch.setattr(efficiency_metrics, "datetime", SubsecondDatetime)
+    monkeypatch.setattr(fleet_router, "datetime", SubsecondDatetime)
+    monkeypatch.setenv("FLEET_COMMS_ROOT", str(db.parent))
+    monkeypatch.setenv("FLEET_COMMS_MESSAGE_PLANE", "authority")
+    state_helpers.cache_invalidate()
+    app = create_app(fixture_context(tmp_path), product=ProductContribution())
+    with TestClient(app) as client:
+        metrics_payload = client.get("/api/comms/v1/metrics").json()
+        detail_payload = client.get(
+            "/api/comms/v1/dead-letters",
+            params={"since": "24h", "until": "2026-12-11T12:00:00.500Z"},
+        ).json()
+        deliveries_payload = client.get(
+            "/api/fleet/deliveries",
+            params={"state": "dead_lettered", "since": "24h", "window_by": "event", "until": "2026-12-11T12:00:00.500Z"},
+        ).json()
+
+    assert metrics_payload["observed_at"] == "2026-12-11T12:00:00Z"
+    assert metrics_payload["failure_windows"]["24h"]["dead_letters"]["total"] == 1
+    assert detail_payload["total"] == 1
+    assert detail_payload["dead_letters"][0]["dead_letter_id"] == dl_on
+    assert deliveries_payload["total"] == 1
+    assert deliveries_payload["deliveries"][0]["dead_lettered_at"] == on_cutoff
+
+
+def test_metrics_and_detail_share_canonical_seat_keys_while_preserving_prometheus_labels(
+    tmp_path: Path, monkeypatch,
+) -> None:
+    """Defect class (F5): metrics emit sender aliases while delivery detail filters only by canonical seat keys (returning 422)."""
+    from datetime import UTC, datetime
+
+    from fastapi.testclient import TestClient
+
+    from lu_machinery import agent_identity
+    from lu_machinery.api import state_helpers
+    from lu_machinery.api.main import create_app
+    from lu_machinery.api.monitor_context import fixture_context
+    from lu_machinery.api.product_contribution import ProductContribution
+    from lu_machinery.fleet_comms import efficiency_metrics
+    from lu_machinery.ops import driver_lanes
+
+    db = _seed_authority_plane(tmp_path / "plane")
+    lanes_path = tmp_path / "driver_lanes.json"
+    lane_defaults = {
+        "kind": "claude", "goal": "driver.md", "launcher": "launch.sh",
+        "model": "test-model", "effort": "high",
+    }
+    lanes_path.write_text(
+        json.dumps({
+            "schema_version": 1,
+            "guard_sender": "guard",
+            **dict.fromkeys(driver_lanes.SETTINGS, 1),
+            "lanes": [
+                dict(lane_defaults, session="cto", name="cto", epic="epics", sender="claude-epics", lead=True),
+                dict(lane_defaults, session="infra-s", name="infra", epic="infra", sender="claude-infra"),
+            ],
+        }),
+        encoding="utf-8",
+    )
+    roster = tmp_path / "area_assignments.yaml"
+    roster.write_text("external_recipients: [eggbot]\n", encoding="utf-8")
+    monkeypatch.setattr(driver_lanes, "DATA_FILE", lanes_path)
+    monkeypatch.setattr(agent_identity, "ASSIGNMENTS_PATH", roster)
+
+    ts = "2026-12-11T11:00:00Z"
+    rows = [
+        ("1", "claude-cto"),
+        ("2", "claude-infra"),
+        ("3", "eggbot"),
+        ("4", "worker-task-unlisted"),
+    ]
+    with sqlite3.connect(db) as conn:
+        for hexch, recip in rows:
+            deliv_id = "authority-delivery_" + hexch * 32
+            msg_id = "message_" + hexch * 32
+            dl_id = "authority-dead-letter_" + hexch * 32
+            conn.execute(
+                "INSERT INTO authority_deliveries VALUES (?, ?, ?, 'dead_lettered', "
+                "NULL, NULL, NULL, 0, 20, NULL, NULL, ?, ?, ?)",
+                (deliv_id, msg_id, recip, ts, ts, ts),
+            )
+            conn.execute(
+                "INSERT INTO authority_dead_letters VALUES (?, ?, NULL, 'attempts_exhausted', ?)",
+                (dl_id, deliv_id, ts),
+            )
+
+    now = datetime(2026, 12, 11, 12, 0, tzinfo=UTC)
+
+    class FrozenDatetime(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return now
+
+    monkeypatch.setattr(efficiency_metrics, "datetime", FrozenDatetime)
+    monkeypatch.setenv("FLEET_COMMS_ROOT", str(db.parent))
+    monkeypatch.setenv("FLEET_COMMS_MESSAGE_PLANE", "authority")
+    state_helpers.cache_invalidate()
+    app = create_app(fixture_context(tmp_path), product=ProductContribution())
+    app.state.metrics_snapshot.interval = float("inf")
+    with TestClient(app) as client:
+        metrics_payload = client.get("/api/comms/v1/metrics").json()
+        day_dl = metrics_payload["failure_windows"]["24h"]["dead_letters"]
+        # Prometheus-compatible recipient labels are preserved alongside canonical seat keys.
+        assert day_dl["by_recipient"] == {
+            "claude-cto": 1, "claude-infra": 1, "eggbot": 1, "other": 1,
+        }
+        assert day_dl["by_seat"] == {"cto": 1, "infra": 1, "eggbot": 1, "other": 1}
+
+        app.state.metrics_snapshot.refresh()
+        scrape = client.get("/metrics").text
+        assert 'lu_fleet_comms_dead_letters_recent_by_recipient{recipient="claude-cto",window="24h"} 1.0' in scrape
+        assert 'lu_fleet_comms_dead_letters_recent_by_recipient{recipient="claude-infra",window="24h"} 1.0' in scrape
+
+        # Every by_seat key reconciles directly to /api/comms/v1/dead-letters?seat=<key>.
+        observed_at = metrics_payload["observed_at"]
+        for seat_key, expected_count in day_dl["by_seat"].items():
+            resp = client.get(
+                "/api/comms/v1/dead-letters",
+                params={"seat": seat_key, "since": "24h", "until": observed_at},
+            )
+            assert resp.status_code == 200
+            assert resp.json()["total"] == expected_count
+            assert all(row["seat"] == seat_key for row in resp.json()["dead_letters"])
+
+        # Configured seats also reconcile directly to /api/fleet/deliveries?seat=<key>&window_by=event.
+        for seat_key in ("cto", "infra", "eggbot"):
+            resp = client.get(
+                "/api/fleet/deliveries",
+                params={"seat": seat_key, "state": "dead_lettered", "since": "24h", "window_by": "event", "until": observed_at},
+            )
+            assert resp.status_code == 200
+            assert resp.json()["total"] == 1
+            assert resp.json()["deliveries"][0]["recipient"] == seat_key

@@ -31,7 +31,7 @@ DIRTY = (TOKEN, "/fixture-private/home/config", "account@example.invalid", "host
 ROUTES = (
     "/api/delegate/active", "/api/delegate/recent", "/api/runtime/subscriptions",
     "/api/state/routing-budget", "/api/runtime/logins", "/api/git/pull-requests",
-    "/api/ops/v1/alerts", "/api/comms/v1/metrics",
+    "/api/ops/v1/alerts", "/api/comms/v1/metrics", "/api/comms/v1/dead-letters",
 )
 
 
@@ -141,6 +141,7 @@ def _inputs(monkeypatch, ctx, dirty):
                                "by_reason": {"recipient_settled": 2, dirty: 5},
                            },
                            "recent": [{
+                               "dead_letter_id": dirty,
                                "dead_lettered_at": dirty,
                                "cause": dirty,
                                "recipient": dirty,
@@ -154,6 +155,36 @@ def _inputs(monkeypatch, ctx, dirty):
                "latency_seconds": {dirty: dirty, "delivery_dispatch_to_done": {"n": 2, "avg": 3}},
                "store": {"kind": dirty, "reachable": True, "path": dirty}}
     monkeypatch.setattr(comms_router, "_authority_metrics_payload", lambda *_args, **_kwargs: dict(metrics))
+    plane_db = ctx.roots.batch_state_dir / "fleet-comms" / "v1" / "comms.sqlite3"
+    plane_db.parent.mkdir(parents=True, exist_ok=True)
+    plane_db.touch()
+    monkeypatch.setattr(comms_router, "_authority_plane_db", lambda _ctx: plane_db)
+    monkeypatch.setattr(
+        comms_router,
+        "collect_dead_letter_events_authority",
+        lambda *_args, **_kwargs: {
+            "availability": "available",
+            "observed_at": STAMP,
+            "window": {"since": STAMP, "until": STAMP, "bounds": "[since,until]"},
+            "total": 1,
+            "rows": [{
+                "dead_letter_id": dirty,
+                "dead_lettered_at": dirty,
+                "cause": dirty,
+                "is_cleanup": False,
+                "recipient": dirty,
+                "state": dirty,
+                "subject_kind": dirty,
+                "delivery_id": dirty,
+                "message_id": dirty,
+                "job_id": dirty,
+                "job_kind": dirty,
+                dirty: dirty,
+            }],
+            "excluded_cleanup": {"total": 0, "by_reason": {"expired_by_cleanup": 0, "recipient_settled": 0}},
+            "coverage": {"complete": True, "reason": "complete", "owner": "none", "undated_excluded": 0},
+        },
+    )
     return metrics
 
 
@@ -203,19 +234,33 @@ def test_panel_response_never_echoes_unvetted_provider_values(panel_client, monk
     elif route.endswith("alerts"):
         assert data["status"] == "ok" and len(data["alerts"]) == 1
         assert data["alerts"][0]["alertname"] == "UnrecognizedAlert"
+    elif route.endswith("dead-letters"):
+        assert data["total"] == 1
+        assert data["dead_letters"] == [{
+            "dead_letter_id": None, "dead_lettered_at": None, "cause": "other",
+            "is_cleanup": False, "recipient": "other", "seat": "other",
+            "state": "unknown", "subject_kind": "unknown",
+            "delivery_id": None, "message_id": None, "job_id": None, "job_kind": None,
+        }]
+        assert data["coverage"]["reason"] == "unrecognized_event_id"
+        assert data["coverage"]["owner"] == "fleet-comms"
     else:
         assert data["deliveries"] == {"queued": 2, "unknown": 3}
         dl_window = data["failure_windows"]["24h"]["dead_letters"]
         assert dl_window["by_recipient"] == {"other": 1}
+        assert dl_window["by_seat"] == {"other": 1}
         assert dl_window["by_cause"]["attempts_exhausted"] == 1
         assert dl_window["by_cause"]["other"] == 2
         assert dl_window["excluded_cleanup"] == {
             "total": 2, "by_reason": {"expired_by_cleanup": 0, "recipient_settled": 2},
         }
         assert dl_window["recent"] == [{
-            "dead_lettered_at": None, "cause": "other", "recipient": "other",
+            "dead_letter_id": None, "dead_lettered_at": None, "cause": "other",
+            "recipient": "other", "seat": "other",
             "state": "unknown", "subject_kind": "unknown",
         }]
+        assert dl_window["recent_coverage"]["reason"] == "unrecognized_event_id"
+        assert dl_window["recent_coverage"]["owner"] == "fleet-comms"
 
 
 def test_metrics_optional_model_groups_cannot_echo_dirty_keys(panel_client, monkeypatch):
