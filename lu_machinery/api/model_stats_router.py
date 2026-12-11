@@ -77,13 +77,16 @@ from lu_machinery.telemetry.emit import record_visibility
 
 from . import planning
 from .model_stats_rows import (
+    DELIVERABLE_WRITE_CATEGORIES,
     NATIVE_ALIASES,
     NO_DELIVERABLE_CAUSES,
     POOLS,
+    REVIEW_WORK_CATEGORIES,
     RUFF_BUCKETS,
     UNKNOWN_EFFORT,
     UNPARSED_REASONS,
     VERDICTS,
+    WORK_CATEGORY_GROUP,
     catalog_reading_epoch,
     classify_ruff_attempt,
     comparison_effort,
@@ -102,6 +105,7 @@ from .model_stats_rows import (
     retired_subscription_model,
     timestamp,
     variant_effort,
+    work_category,
 )
 from .monitor_context import MonitorContext, get_ctx
 from .panel_values import snapshot_headers
@@ -484,6 +488,8 @@ class _Row:
     published_pr: int | None = None
     # The author model a review names, whether or not its row names a PR (``author`` needs the row's own PR).
     review_author: str | None = None
+    # Closed public work category (#2516): what the work actually was.
+    work_category: str = "other"
 
     @property
     def landed(self) -> bool:
@@ -612,6 +618,7 @@ def _rows(raw_rows: Iterable[Mapping[str, Any]], landing: Landing,
             published=None if publication is None else str(publication["verdict"]),
             published_pr=None if publication is None else int(publication["pr"]),
             review_author=review_author,
+            work_category=work_category(raw),
         )
 
 
@@ -1159,19 +1166,43 @@ def _author_risks(record_prs: Iterable[Mapping[str, Any]], prs: Iterable[Mapping
             for author in sorted(set(cells) | set(without_record), key=lambda a: (-total(a), a))]
 
 
+def _is_code_pr_class(cls: object) -> bool:
+    """True when a PR review class belongs to the code/infra cohort (never Ukrainian/content reviews)."""
+    value = str(cls or "").strip().lower()
+    return value.startswith(("code/", "infra/")) or value in {"code", "infra", "code-review"}
+
+
+def _is_ukrainian_pr_class(cls: object) -> bool:
+    """True when a PR review class identifies Ukrainian/curriculum content."""
+    value = str(cls or "").strip().lower()
+    return value.startswith("ukrainian/") or "ukrainian" in value
+
+
 def _merge_outcomes(landing: Landing, rows: Iterable[_Row], record_prs: Iterable[Mapping[str, Any]],
-                    until: datetime) -> list[tuple[str, datetime, bool]]:
+                    until: datetime, *, code_only: bool = False,
+                    published_ukrainian_prs: Iterable[tuple[str, str]] = ()) -> list[tuple[str, datetime, bool]]:
     """One observation per attributed merge with a full seven days of local follow-up."""
+    excluded_prs = frozenset(published_ukrainian_prs) if code_only else frozenset()
     writers = {}
     deliveries: dict[tuple[str, str], set[str]] = defaultdict(set)
     for row in rows:
         if row.role != "write":
             continue
+        if code_only and row.work_category not in {"code_writing", "infra_engineering"}:
+            continue
         repo = row.raw.get("repo") or "public"
         writers[repo, row.task_id] = row.model
         if delivery := row.raw.get("landing"):
             deliveries[repo, delivery["merge_sha"]].add(row.model)
-    reviewed_authors = {pr["key"]: pr["author"] for pr in record_prs}
+    recorded_classes = {
+        pr["key"]: str(pr.get("class") or "")
+        for pr in record_prs
+    }
+    reviewed_authors = {
+        pr["key"]: pr["author"]
+        for pr in record_prs
+        if not code_only or _is_code_pr_class(pr.get("class"))
+    }
     by_sha = {(repo, pr.sha): number for (repo, number), pr in landing.prs.items()}
     reworked: set[tuple[str, str]] = set()
     earlier: dict[tuple[str, str], _MergedPR] = {}
@@ -1186,6 +1217,12 @@ def _merge_outcomes(landing: Landing, rows: Iterable[_Row], record_prs: Iterable
         earlier[repo, own_number] = followup
     outcomes = []
     for (repo, number), pr in landing.prs.items():
+        if code_only:
+            if (repo, number) in excluded_prs:
+                continue
+            rec_cls = recorded_classes.get((repo, number))
+            if rec_cls is not None and not _is_code_pr_class(rec_cls):
+                continue
         eligible_at = pr.at + _REWORK_WINDOW
         if eligible_at >= until or repo not in landing.observed_through or eligible_at > landing.observed_through[repo]:
             continue
@@ -1740,15 +1777,36 @@ def _charts(models: list[dict[str, Any]], prs: list[dict[str, Any]], rows: list[
     for point in pareto:
         del point["approval_raw"], point["hours_raw"], point["recorded_hours"], point["approvals"]
 
-    waste = []
-    for model in writes:
-        rate = model["landed_rate"]
-        if model["tasks"] < LOW_SAMPLE or rate["value"] is None or rate["value"] >= 0.15:
-            continue
-        waste.append({"model": model["model"], "tasks": model["tasks"], "landed": model["landed"],
-                      "efforts": model.get("efforts", []),
-                      "rate": rate["value"], "ci": _wilson(model["landed"], model["tasks"]),
-                      "low_sample": False})
+    waste: list[dict[str, Any]] = []
+    if rows:
+        deliv_tasks: Counter[str] = Counter()
+        deliv_landed: Counter[str] = Counter()
+        deliv_efforts: dict[str, set[str]] = defaultdict(set)
+        for row in rows:
+            if row.role == "write" and row.work_category in DELIVERABLE_WRITE_CATEGORIES:
+                deliv_tasks[row.model] += 1
+                deliv_landed[row.model] += int(row.landed)
+                deliv_efforts[row.model].add(row.effort)
+        for model_name, count in deliv_tasks.items():
+            landed_n = deliv_landed[model_name]
+            landed_ratio = landed_n / count
+            if count < LOW_SAMPLE or landed_ratio >= 0.15:
+                continue
+            waste.append({
+                "model": model_name, "tasks": count, "landed": landed_n,
+                "efforts": sorted(deliv_efforts[model_name]),
+                "rate": round(landed_ratio, 3), "ci": _wilson(landed_n, count),
+                "low_sample": False,
+            })
+    else:
+        for model in writes:
+            rate = model["landed_rate"]
+            if model["tasks"] < LOW_SAMPLE or rate["value"] is None or rate["value"] >= 0.15:
+                continue
+            waste.append({"model": model["model"], "tasks": model["tasks"], "landed": model["landed"],
+                          "efforts": model.get("efforts", []),
+                          "rate": rate["value"], "ci": _wilson(model["landed"], model["tasks"]),
+                          "low_sample": False})
     waste.sort(key=lambda item: (-item["tasks"], item["model"]))
 
     class_models: dict[str, list[dict[str, Any]]] = defaultdict(list)
@@ -1950,12 +2008,436 @@ def _charts(models: list[dict[str, Any]], prs: list[dict[str, Any]], rows: list[
     }
 
 
+def _work_categories(rows: Sequence[_Row]) -> dict[str, Any]:
+    """Breakdown of settled tasks by what the work actually was (#2516).
+
+    Every string leaf stays in the closed ``WORK_CATEGORIES`` / ``WORK_CATEGORY_GROUP`` /
+    model-identity vocabulary so ``view=page`` never leaks task ids, repos or free prose.
+    """
+    total = len(rows)
+    by_cat: dict[str, list[_Row]] = defaultdict(list)
+    for row in rows:
+        cat = row.work_category if row.work_category in WORK_CATEGORY_GROUP else "other"
+        by_cat[cat].append(row)
+
+    def _cat_order(cat: str) -> tuple[int, int, str]:
+        if cat == "other":
+            return (1, -len(by_cat[cat]), cat)
+        if cat == "admission_refused":
+            return (2, -len(by_cat[cat]), cat)
+        return (0, -len(by_cat[cat]), cat)
+
+    categories: list[dict[str, Any]] = []
+    for cat in sorted(by_cat, key=_cat_order):
+        cat_rows = by_cat[cat]
+        cat_tasks = len(cat_rows)
+        is_deliverable = cat in DELIVERABLE_WRITE_CATEGORIES
+        is_review = cat in REVIEW_WORK_CATEGORIES
+        is_refused = cat == "admission_refused"
+        cat_done = sum(1 for r in cat_rows if r.status == "done")
+        cat_landed = sum(1 for r in cat_rows if r.landed) if is_deliverable else None
+        cat_rev_ok = 0
+        cat_rev_n = 0
+        if is_review:
+            for r in cat_rows:
+                if r.review is not None and r.review[0] in VERDICTS[:3]:
+                    cat_rev_n += 1
+                    cat_rev_ok += int(r.review[0] == "correct")
+        token_counts = [sum(r.tokens) for r in cat_rows if _has_token_reading(r)]
+        cat_tokens = sum(token_counts) if token_counts else None
+
+        by_model: dict[str, list[_Row]] = defaultdict(list)
+        for r in cat_rows:
+            by_model[r.model].append(r)
+
+        model_rows: list[dict[str, Any]] = []
+        for model_name, m_rows in by_model.items():
+            m_tasks = len(m_rows)
+            m_done = sum(1 for r in m_rows if r.status == "done")
+            m_efforts = sorted({r.effort for r in m_rows if r.effort != UNKNOWN_EFFORT})
+            m_landed: int | None = None
+            m_hours: float | None = None
+            m_rev_n: int | None = None
+            m_rate: float | None = None
+            m_ci: list[float] | None = None
+            if is_deliverable:
+                m_landed = sum(1 for r in m_rows if r.landed)
+                m_rate = round(m_landed / m_tasks, 3) if m_tasks else None
+                m_ci = _wilson(m_landed, m_tasks)
+                timed = [r.duration for r in m_rows if r.duration is not None]
+                untimed = m_tasks - len(timed)
+                if m_landed > 0 and timed and untimed <= max(1, int(m_tasks * 0.01)):
+                    total_s = sum(timed)
+                    if total_s > 0:
+                        m_hours = total_s / 3600 / m_landed
+                low_sample = m_tasks < LOW_SAMPLE
+            elif is_review:
+                rev_ok = sum(1 for r in m_rows if r.review is not None and r.review[0] == "correct")
+                rev_n = sum(1 for r in m_rows if r.review is not None and r.review[0] in VERDICTS[:3])
+                m_rev_n = rev_n
+                m_rate = round(rev_ok / rev_n, 3) if rev_n else None
+                m_ci = _wilson(rev_ok, rev_n) if rev_n else None
+                low_sample = rev_n < LOW_SAMPLE if rev_n else m_tasks < LOW_SAMPLE
+            elif is_refused:
+                low_sample = m_tasks < LOW_SAMPLE
+            else:
+                m_rate = round(m_done / m_tasks, 3) if m_tasks else None
+                m_ci = _wilson(m_done, m_tasks)
+                low_sample = m_tasks < LOW_SAMPLE
+
+            model_rows.append({
+                "model": model_name,
+                "identity": identity(model_name),
+                "efforts": m_efforts,
+                "tasks": m_tasks,
+                "done": m_done,
+                "landed": m_landed,
+                "rate": m_rate,
+                "ci": m_ci,
+                "hours": round(m_hours, 2) if m_hours is not None else None,
+                "hours_exact": m_hours,
+                "approve_n": m_rev_n,
+                "low_sample": low_sample,
+            })
+        model_rows.sort(key=lambda item: (
+            item["low_sample"],
+            -(item["rate"] if item["rate"] is not None else -1.0),
+            -item["tasks"],
+            item["model"],
+        ))
+        categories.append({
+            "category": cat,
+            "group": WORK_CATEGORY_GROUP[cat],
+            "deliverable": is_deliverable,
+            "tasks": cat_tasks,
+            "share": round(cat_tasks / total, 4) if total else None,
+            "done": cat_done,
+            "landed": cat_landed,
+            "landed_rate": round(cat_landed / cat_tasks, 3) if (cat_landed is not None and cat_tasks) else None,
+            "review_results": cat_rev_n if is_review else None,
+            "approve_rate": round(cat_rev_ok / cat_rev_n, 3) if (is_review and cat_rev_n) else None,
+            "tokens": cat_tokens,
+            "models": model_rows,
+        })
+
+    refused_tasks = len(by_cat.get("admission_refused", ()))
+    work_tasks = total - refused_tasks
+    other_tasks = len(by_cat.get("other", ()))
+    return {
+        "total_tasks": total,
+        "work_tasks": work_tasks,
+        "refused_tasks": refused_tasks,
+        "other_tasks": other_tasks,
+        "other_share": round(other_tasks / total, 4) if total else None,
+        "other_work_share": round(other_tasks / work_tasks, 4) if work_tasks else None,
+        "categories": categories,
+    }
+
+
+def _pinned_head(row: _Row) -> str | None:
+    head = row.raw.get("pinned_head")
+    if isinstance(head, str):
+        cleaned = head.strip()
+        if cleaned:
+            return cleaned
+    return None
+
+
+def _scorecard_pr_key(row: _Row) -> tuple[str, int] | None:
+    """Resolve a review row's PR key from its raw ``pr`` field or matched ``published_pr``."""
+    repo = str(row.raw.get("repo") or "public")
+    raw_pr = row.raw.get("pr")
+    if type(raw_pr) is int and raw_pr > 0:
+        return (repo, raw_pr)
+    if type(row.published_pr) is int and row.published_pr > 0:
+        return (repo, row.published_pr)
+    return None
+
+
+def _reviewer_refusals(
+    rows: Sequence[_Row],
+    author_name: Callable[[str], str] = str,
+    history: Sequence[_Row] | None = None,
+) -> list[dict[str, Any]]:
+    """Review outcomes by (reviewer, author) and round, plus suggested-fix share when recorded (#2516).
+
+    Rounds are numbered per ``(repo, pr, pinned_head)`` across the full PR review history ordered by
+    each head's earliest review start, resolving the PR number from either the raw row or matched
+    publication record (``published_pr``) so branch-only reviews join their PR cleanly. Repeated
+    reviews of the same head share one round and window boundaries never promote a later head to
+    round 1. Rows without an established PR and pinned head leave round unknown. Rows without
+    ``blocking_total``/``blocking_with_fix`` leave ``suggested_fix_share`` as ``None`` (unknown).
+    """
+    full_history = rows if history is None else history
+    never = datetime.max.replace(tzinfo=UTC)
+    head_first_seen: dict[tuple[str, int], dict[str, tuple[datetime, str]]] = defaultdict(dict)
+    for row in full_history:
+        if row.role != "review" or row.review is None or row.review[0] not in VERDICTS[:3]:
+            continue
+        pr_key = _scorecard_pr_key(row)
+        head = _pinned_head(row)
+        if pr_key is None or head is None:
+            continue
+        seen_at = (row.started or row.moment or never, row.task_id)
+        prev = head_first_seen[pr_key].get(head)
+        if prev is None or seen_at < prev:
+            head_first_seen[pr_key][head] = seen_at
+
+    round_of: dict[tuple[str, int, str], int] = {}
+    for pr_key, heads in head_first_seen.items():
+        ordered = sorted(heads.items(), key=lambda item: (item[1][0], item[1][1], item[0]))
+        for idx, (head, _) in enumerate(ordered, start=1):
+            round_of[(pr_key[0], pr_key[1], head)] = idx
+
+    pairs: dict[tuple[str, str], list[_Row]] = defaultdict(list)
+    for row in rows:
+        if row.role != "review" or row.review is None or row.review[0] not in VERDICTS[:3]:
+            continue
+        author = row.author or row.review_author
+        if not author:
+            continue
+        pairs[(row.model, author_name(author))].append(row)
+
+    out: list[dict[str, Any]] = []
+    for (reviewer, author), items in pairs.items():
+        approved = sum(1 for r in items if r.review is not None and r.review[0] == "correct")
+        changes = sum(1 for r in items if r.review is not None and r.review[0] == "incorrect")
+        blocked = sum(1 for r in items if r.review is not None and r.review[0] == "uncertain")
+        total = approved + changes + blocked
+        if not total:
+            continue
+
+        r1_app = r1_chg = r1_blk = 0
+        r2_app = r2_chg = r2_blk = 0
+        has_round = False
+        fix_total = 0
+        fix_with = 0
+        for r in items:
+            verdict = r.review[0] if r.review is not None else None
+            pr_key = _scorecard_pr_key(r)
+            head = _pinned_head(r)
+            rd = round_of.get((pr_key[0], pr_key[1], head)) if (pr_key is not None and head is not None) else None
+            if rd == 1:
+                has_round = True
+                r1_app += int(verdict == "correct")
+                r1_chg += int(verdict == "incorrect")
+                r1_blk += int(verdict == "uncertain")
+            elif rd is not None and rd >= 2:
+                has_round = True
+                r2_app += int(verdict == "correct")
+                r2_chg += int(verdict == "incorrect")
+                r2_blk += int(verdict == "uncertain")
+            raw_rev = r.raw.get("review")
+            if isinstance(raw_rev, Mapping):
+                bt = raw_rev.get("blocking_total")
+                bf = raw_rev.get("blocking_with_fix")
+                if type(bt) is int and bt > 0 and type(bf) is int and 0 <= bf <= bt:
+                    fix_total += bt
+                    fix_with += bf
+
+        out.append({
+            "reviewer": reviewer,
+            "author": author,
+            "rounds": total,
+            "approved": approved,
+            "changes_requested": changes,
+            "blocked": blocked,
+            "approve_rate": round(approved / total, 3),
+            "refusal_rate": round(changes / total, 3),
+            "round_1": {"approved": r1_app, "changes_requested": r1_chg, "blocked": r1_blk} if has_round else None,
+            "round_2_plus": {"approved": r2_app, "changes_requested": r2_chg, "blocked": r2_blk} if has_round else None,
+            "blocking_total": fix_total if fix_total > 0 else None,
+            "blocking_with_fix": fix_with if fix_total > 0 else None,
+            "suggested_fix_share": round(fix_with / fix_total, 3) if fix_total > 0 else None,
+            "low_sample": total < LOW_SAMPLE,
+        })
+    out.sort(key=lambda item: (item["low_sample"], -item["refusal_rate"], -item["rounds"], item["reviewer"], item["author"]))
+    return out
+
+
+def _quality_leaders(
+    rows: Sequence[_Row],
+    models: Sequence[Mapping[str, Any]],
+    authors: Sequence[Mapping[str, Any]],
+    reviewer_accuracy: Mapping[str, Any],
+    rework: Sequence[Mapping[str, Any]] | None = None,
+    author_name: Callable[[str], str] = str,
+    history: Sequence[_Row] | None = None,
+) -> dict[str, list[dict[str, Any]]]:
+    """Quality-first leaderboards for writing code, giving reviews, and producing content (#2516)."""
+    rework_by_model = {item["model"]: item for item in (rework or ())}
+    author_by_model = {item["model"]: item for item in authors}
+
+    code_rows_by_model: dict[str, list[_Row]] = defaultdict(list)
+    content_write_by_model: dict[str, list[_Row]] = defaultdict(list)
+    content_rev_by_model: dict[str, list[_Row]] = defaultdict(list)
+    for row in rows:
+        if row.work_category in {"code_writing", "infra_engineering"} and row.role == "write":
+            code_rows_by_model[row.model].append(row)
+        elif row.work_category == "content_writing" and row.role == "write":
+            content_write_by_model[row.model].append(row)
+        elif row.work_category == "content_review":
+            content_rev_by_model[row.model].append(row)
+
+    # 1. Code writing quality (first-round approval, 7-day rework rate, code/infra merge rate).
+    code_models: list[dict[str, Any]] = []
+    for model_name in sorted(set(author_by_model) | set(code_rows_by_model)):
+        author = author_by_model.get(model_name)
+        c_rows = code_rows_by_model.get(model_name, [])
+        c_tasks = len(c_rows)
+        c_landed = sum(1 for r in c_rows if r.landed)
+        c_efforts = sorted({r.effort for r in c_rows if r.effort != UNKNOWN_EFFORT})
+        timed = [r.duration for r in c_rows if r.duration is not None]
+        untimed = c_tasks - len(timed)
+        hours_per_merge: float | None = None
+        if c_landed > 0 and timed and untimed <= max(1, int(c_tasks * 0.01)):
+            total_s = sum(timed)
+            if total_s > 0:
+                hours_per_merge = round(total_s / 3600 / c_landed, 2)
+        prs_n = int(author["prs"]) if author else 0
+        first_round = author["first_round_approved"]["value"] if author else None
+        first_ci = _wilson(
+            round(first_round * prs_n), prs_n,
+        ) if (first_round is not None and prs_n > 0) else None
+        rounds_per_pr = author["rounds_per_pr"]["value"] if author else None
+        rw = rework_by_model.get(model_name)
+        rw_rate = rw["rate"]["value"] if rw and rw.get("rate") else None
+        rw_n = rw["rate"]["n"] if rw and rw.get("rate") else 0
+        ident = identity(model_name)
+        code_models.append({
+            "model": model_name,
+            "identity": ident,
+            "efforts": c_efforts,
+            "prs": prs_n,
+            "first_round_approved": first_round,
+            "first_round_ci": first_ci,
+            "rounds_per_pr": rounds_per_pr,
+            "rework_rate": rw_rate,
+            "rework_merges": rw_n,
+            "code_tasks": c_tasks,
+            "code_landed": c_landed,
+            "code_landed_rate": round(c_landed / c_tasks, 3) if c_tasks else None,
+            "hours_per_merge": hours_per_merge,
+            "low_sample": prs_n < LOW_SAMPLE and c_tasks < LOW_SAMPLE,
+        })
+    code_models.sort(key=lambda item: (
+        item["identity"] != "catalog",
+        item["prs"] < LOW_SAMPLE,
+        -(item["first_round_approved"] if item["first_round_approved"] is not None else -1.0),
+        item["rework_rate"] if item["rework_rate"] is not None else 1.0,
+        -(item["code_landed_rate"] if item["code_landed_rate"] is not None else -1.0),
+        -item["prs"],
+        item["model"],
+    ))
+
+    # 2. Review quality (real precision, file precision, readable verdict rate — NOT review volume).
+    labels_by_model = {item["model"]: item for item in reviewer_accuracy.get("labels", ())}
+    findings_by_model = {item["model"]: item for item in reviewer_accuracy.get("findings", ())}
+    review_models: list[dict[str, Any]] = []
+    for m in models:
+        if m.get("role") != "review" or not m.get("tasks"):
+            continue
+        model_name = m["model"]
+        tasks_n = int(m["tasks"])
+        verdicts = m.get("verdicts") or {}
+        readable = sum(int(verdicts.get(v, 0)) for v in VERDICTS[:3])
+        readable_rate = round(readable / tasks_n, 3) if tasks_n else None
+        lbl = labels_by_model.get(model_name)
+        real_prec = lbl["real_precision"]["value"] if lbl and lbl.get("real_precision") else None
+        real_n = int(lbl["real_precision"]["n"]) if lbl and lbl.get("real_precision") else 0
+        fnd = findings_by_model.get(model_name)
+        file_prec = fnd["precision"]["value"] if fnd and fnd.get("precision") else None
+        file_n = int(fnd["precision"]["n"]) if fnd and fnd.get("precision") else 0
+        app = m.get("approve_rate") or {}
+        p02 = m.get("p0_p2_per_review") or {}
+        review_models.append({
+            "model": model_name,
+            "identity": m.get("identity", identity(model_name)),
+            "efforts": list(m.get("efforts", ())),
+            "reviews": tasks_n,
+            "readable_rate": readable_rate,
+            "real_precision": real_prec,
+            "real_n": real_n,
+            "file_precision": file_prec,
+            "file_n": file_n,
+            "approve_rate": app.get("value"),
+            "approve_n": int(app.get("n") or 0),
+            "p0_p2_per_review": p02.get("value"),
+            "low_sample": int(app.get("n") or 0) < LOW_SAMPLE,
+        })
+
+    def _review_quality_key(item: Mapping[str, Any]) -> tuple[Any, ...]:
+        prec = (
+            item["real_precision"] if item["real_precision"] is not None and item["real_n"] >= LOW_SAMPLE
+            else item["file_precision"] if item["file_precision"] is not None and item["file_n"] >= LOW_SAMPLE
+            else item["real_precision"] if item["real_precision"] is not None
+            else item["file_precision"]
+        )
+        return (
+            item["identity"] != "catalog",
+            item["low_sample"],
+            prec is None,
+            -(prec if prec is not None else -1.0),
+            -(item["readable_rate"] if item["readable_rate"] is not None else -1.0),
+            item["model"],
+        )
+
+    review_models.sort(key=_review_quality_key)
+
+    # 3. Content quality (content writing delivery & completion + content review & verification).
+    content_models: list[dict[str, Any]] = []
+    for model_name in sorted(set(content_write_by_model) | set(content_rev_by_model)):
+        w_rows = content_write_by_model.get(model_name, [])
+        r_rows = content_rev_by_model.get(model_name, [])
+        w_tasks = len(w_rows)
+        w_done = sum(1 for r in w_rows if r.status == "done")
+        w_landed = sum(1 for r in w_rows if r.landed)
+        r_tasks = len(r_rows)
+        r_done = sum(1 for r in r_rows if r.status == "done")
+        r_verdict_rows = [r for r in r_rows if r.review is not None and r.review[0] in VERDICTS[:3]]
+        r_verdicts = len(r_verdict_rows)
+        r_approved = sum(1 for r in r_verdict_rows if r.review is not None and r.review[0] == "correct")
+        efforts = sorted({r.effort for r in (*w_rows, *r_rows) if r.effort != UNKNOWN_EFFORT})
+        content_models.append({
+            "model": model_name,
+            "identity": identity(model_name),
+            "efforts": efforts,
+            "writing_tasks": w_tasks,
+            "writing_done": w_done,
+            "writing_done_rate": round(w_done / w_tasks, 3) if w_tasks else None,
+            "writing_landed": w_landed,
+            "writing_landed_rate": round(w_landed / w_tasks, 3) if w_tasks else None,
+            "review_tasks": r_tasks,
+            "review_done": r_done,
+            "review_results": r_verdicts,
+            "review_approve_rate": round(r_approved / r_verdicts, 3) if r_verdicts else None,
+            "low_sample": (w_tasks + r_tasks) < LOW_SAMPLE,
+        })
+    content_models.sort(key=lambda item: (
+        item["identity"] != "catalog",
+        item["low_sample"],
+        -(item["writing_done_rate"] if item["writing_done_rate"] is not None else -1.0),
+        -(item["writing_tasks"] + item["review_tasks"]),
+        item["model"],
+    ))
+
+    return {
+        "code_writing": code_models,
+        "reviews": review_models,
+        "content": content_models,
+        "reviewer_refusals": _reviewer_refusals(rows, author_name, history=history),
+    }
+
+
 def summarize(rows: Iterable[_Row], fine: _Fine | None = None,
               prs: list[dict[str, Any]] | None = None, *, history: list[_Row] | None = None,
               touched: Mapping[_HeadPair, frozenset[str]] | None = None,
               accuracy_rows: list[_Row] | None = None, reviewer_name: Callable[[str], str] = str,
               record_prs: list[dict[str, Any]] | None = None,
-              label_outcomes: list[dict[str, Any]] | None = None) -> dict[str, Any]:
+              label_outcomes: list[dict[str, Any]] | None = None,
+              rework: Sequence[Mapping[str, Any]] | None = None,
+              code_rework: Sequence[Mapping[str, Any]] | None = None,
+              author_name: Callable[[str], str] = str) -> dict[str, Any]:
     """Every figure of one window's rows. ``touched`` is ``scan_touched`` over these rows' head pairs. Reviewer
     accuracy settles findings on ``accuracy_rows`` (default: these rows), whose reviewer ids must be the recorded
     ones, and groups them under ``reviewer_name``. ``record_prs`` is the window's published cohort
@@ -1970,15 +2452,31 @@ def summarize(rows: Iterable[_Row], fine: _Fine | None = None,
     catalog_model_ids = current_catalog_model_ids(model_catalog_reading())
     used = {model for model, *_ in fine}
     known = [row for row in selected if row.effort != UNKNOWN_EFFORT]
+    authors = _authors(prs)
+    code_authors = _authors([pr for pr in prs if _is_code_pr_class(pr.get("class"))])
+    reviewer_accuracy = {
+        "findings": _finding_outcomes(selected if accuracy_rows is None else accuracy_rows,
+                                      touched or {}, reviewer_name),
+        "labels": [] if label_outcomes is None else label_outcomes,
+        "planted_defect_recall": PLANTED_DEFECT_RECALL,
+    }
+    charts = _charts(models, prs, known)
+    charts["work_categories"] = _work_categories(selected)
+    charts["quality_leaders"] = _quality_leaders(
+        selected,
+        models,
+        code_authors,
+        reviewer_accuracy,
+        rework if code_rework is None else code_rework,
+        author_name,
+        history=selected if history is None else history,
+    )
     return {
-        "models": models, "authors": _authors(prs), "author_risks": _author_risks(record_prs, prs),
+        "models": models, "authors": authors, "author_risks": _author_risks(record_prs, prs),
         "first_round_matrix": _matrix(prs),
-        "reviewer_accuracy": {"findings": _finding_outcomes(selected if accuracy_rows is None else accuracy_rows,
-                                                            touched or {}, reviewer_name),
-                              "labels": [] if label_outcomes is None else label_outcomes,
-                              "planted_defect_recall": PLANTED_DEFECT_RECALL},
+        "reviewer_accuracy": reviewer_accuracy,
         "review_levels": _review_levels(selected, models, selected if history is None else history),
-        "allowance": _allowance_rows(selected), "charts": _charts(models, prs, known), "records": len(selected),
+        "allowance": _allowance_rows(selected), "charts": charts, "records": len(selected),
         "idle_catalog_models": sorted(catalog_model_ids - used) if catalog_model_ids is not None else None,
         # Which evidence landed each landed write task: its X-Agent trailer, its own merged delivery, or both.
         "landed_by": dict(sorted(Counter(
@@ -2174,6 +2672,14 @@ def collect(batch_state_dir: Path, primary_root: Path, now: datetime | None = No
     first = min(moments, default=until)
     rows = [row for row in _rows(raw_rows, landing or Landing(), alias_resolver(raw_rows), publications, keys)
             if row.moment < until]
+    # Build published Ukrainian PR identities before _prs() applies the effort filter and retired-model filter,
+    # so matched curriculum publications with unknown effort stay excluded from code-only rework attribution.
+    published_ukrainian_prs = frozenset(
+        (str(row.raw.get("repo") or "public"), str(row.published_pr))
+        for row in rows
+        if row.review is not None and row.published is not None and row.published_pr is not None
+        and _is_ukrainian_pr_class(row.task_class)
+    )
     all_prs, all_record_prs = _prs(rows), _prs(rows, of_record=True)
     if landing is None:
         delivery_numbers = {(row.raw.get("repo") or "public", delivery["merge_sha"]): str(delivery["pr"])
@@ -2197,6 +2703,10 @@ def collect(batch_state_dir: Path, primary_root: Path, now: datetime | None = No
             if row.review_author and retired_subscription_model(row.review_author) else row
             for row in rows if not retired_subscription_model(row.model)]
     merge_outcomes = _merge_outcomes(landing, rows, all_record_prs, until)
+    code_merge_outcomes = _merge_outcomes(
+        landing, rows, all_record_prs, until,
+        code_only=True, published_ukrainian_prs=published_ukrainian_prs,
+    )
     pairs = head_pairs(rows)
     touched = scan_touched(primary_root, pairs, catalog)
     # Group on page labels so tables and charts have one row per bucket. The raw repository remains the PR join key.
@@ -2218,25 +2728,31 @@ def collect(batch_state_dir: Path, primary_root: Path, now: datetime | None = No
                                              merged_prs, include_metrics=name in TOKEN_METRIC_WINDOWS)
         if name in TOKEN_METRIC_WINDOWS:
             token_windows[name] = {"rows": token_metrics, "merged_prs": merged_prs}
+        rework = _post_merge_rework(merge_outcomes, rework_since)
+        code_rework = _post_merge_rework(code_merge_outcomes, rework_since)
         windows[name] = {"window": window, **summarize(
             selected, fine, prs, history=rows, touched=touched, record_prs=record_prs,
-            label_outcomes=_label_outcomes(outcomes, since=rework_since, until=until)),
+            label_outcomes=_label_outcomes(outcomes, since=rework_since, until=until),
+            rework=rework, code_rework=code_rework),
                          "token_use": token_use,
-                         "post_merge_rework_proxy": _post_merge_rework(merge_outcomes, rework_since)}
+                         "post_merge_rework_proxy": rework}
         # Bound each member of the author id after deriving PR outcomes: a joint author stays joint, never a known model.
         page_prs, page_record_prs = (
             [{**pr, "author": _page_author(pr["author"]), "reviewer": _page_model(pr["reviewer"]),
               "class": _page_class(pr["class"])} for pr in cohort]
             for cohort in (prs, record_prs))
         page_selected = [row for row in page_rows if since <= row.moment]
+        page_rework = _post_merge_rework(merge_outcomes, rework_since, _page_author)
+        page_code_rework = _post_merge_rework(code_merge_outcomes, rework_since, _page_author)
         page_summary = summarize(
             page_selected, prs=page_prs, record_prs=page_record_prs, history=page_rows,
             touched=touched, accuracy_rows=selected, reviewer_name=_page_model,
-            label_outcomes=_label_outcomes(outcomes, since=rework_since, until=until, name=_page_model))
+            label_outcomes=_label_outcomes(outcomes, since=rework_since, until=until, name=_page_model),
+            rework=page_rework, code_rework=page_code_rework, author_name=_page_author)
         sample_windows[name] = {"window": window, "models": _sample_models(page_summary["models"])}
         page_windows[name] = {"window": window, **page_window(page_summary),
                               "token_use": token_use,
-                              "post_merge_rework_proxy": _post_merge_rework(merge_outcomes, rework_since, _page_author)}
+                              "post_merge_rework_proxy": page_rework}
         # /metrics labels come from a finite set: a model outside the catalog's known values is "other".
         # 24h stays off this label set.
         if name in METRIC_WINDOWS:

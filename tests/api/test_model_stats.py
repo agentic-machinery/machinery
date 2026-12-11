@@ -92,12 +92,12 @@ def test_model_value_sections_ask_a_question_answer_it_and_explain_the_figures()
     html = machinery_path("api/dashboards/model-stats.html").read_text()
     sections = dict(re.findall(r'<section\b[^>]*\bid="([^"]+)"[^>]*>(.*?)</section>', html, re.DOTALL))
     assert len(sections) == html.count("<section"), "every section has an id"
-    # The top answers the four questions people ask, each filled by the page script.
+    # The top answers the four quality-first questions people ask, each filled by the page script.
     summary = sections.pop("summary")
-    for question, answer in (("Which model should do which job?", "glance-choose"),
-                             ("What does each pool have left?", "glance-pools"),
-                             ("Where do the work and the tokens go?", "glance-work"),
-                             ("How strict and accurate are reviewers?", "glance-review")):
+    for question, answer in (("Writing good code", "glance-code"),
+                             ("Giving good reviews", "glance-review"),
+                             ("Producing high-quality content", "glance-content"),
+                             ("What work was done?", "glance-work")):
         assert question in summary and f'id="{answer}"' in summary, question
         assert f'setAnswer("{answer}"' in html, answer
     # Every other section has a question title and a one-sentence answer the script computes from the data.
@@ -110,17 +110,20 @@ def test_model_value_sections_ask_a_question_answer_it_and_explain_the_figures()
         assert answer, section_id
         assert f'setAnswer("{answer.group(1)}"' in html, section_id
     explanations = {
+        "quality-code": ("first-round PR approval", "7-day post-merge rework"),
+        "quality-review": ("blocking-finding precision", "not review volume"),
+        "quality-refusals": ("approve vs changes requested per reviewer and author", "unknown stays unknown"),
+        "quality-content": ("curriculum and lab content writing", "source-verification content reviews"),
+        "work-mix": ("grouped by what the work actually was", "pre-start admission refusals separated"),
         "about": ("Merged share divides those merges by all write tasks", "Low sample means"),
         "token-use": ("Codex fresh input is input minus cache reads", "Cache hit is cached input divided by fresh plus cached input"),
         "frontier-section": ("first-round approval with recorded hours per merged task", "Look toward the upper left"),
         "jobs": ("Compare merged share within each job class", "A star marks the highest positive share"),
         "failures-section": ("how many write tasks settled", "A larger Done share"),
         "trends-section": ("Higher points mean a larger share of that UTC week's write tasks merged", "Use full weeks with enough tasks"),
-        "neon-section": ("write merges, reviewer approvals and typical runtime", "Use the counts"),
         "strictness-section": ("points farther right report more serious (P0–P2) findings", "Compare similar assignments"),
         "durations-section": ("box spans the middle half of timed writes", "Shorter times are better"),
         "ukrainian-section": ("report merged writes and how often reviewers approved", "Prefer a higher merged share"),
-        "pools-section": ("Remaining allowance, reset time and pace", "Cool means more headroom", "Projected unused allowance"),
         "allowance-section": ("Lower points per merged task",),
         "matrix-section": ("approved first time", "Read down one reviewer column"),
         "write-section": ("includes settled writes", "higher merged share"),
@@ -1182,7 +1185,7 @@ def test_page_view_string_leaves_stay_closed_for_every_window(tmp_path, monkeypa
         stats.ALL_EFFORTS, *rows.POOLS, *stats.FINDING_OUTCOMES, *stats.AFTER_BLOCK, *stats._RISK_ORDER,
         *stats.VALID_RISKS, *stats._SIZE_ORDER, *stats.START_REFUSAL_CODES, *{v for v in stats._NOT_CONCRETE.values()},
         "catalog", "joint", "not_in_catalog", "write", "review", *repo_keys, "read", "unavailable",
-        "registry_unavailable",
+        "registry_unavailable", *rows.WORK_CATEGORIES, *rows.WORK_CATEGORY_GROUPS,
     }
     assert not _page_label_ok(_LEAK, labels, models)
     assert not _page_label_ok("worker.example.invalid", labels, models)
@@ -1571,11 +1574,11 @@ def test_model_version_and_effort_are_never_collapsed_or_defaulted(tmp_path, mon
     assert "unparsed_reasons" in html and "unparsed_samples" in html
     assert "output_tokens_per_landed" not in html and "p0_p2 || 0" not in html
     assert all(token in html for token in ("pareto-class", "pareto-x", "trends-metric",
-                                           "Not enough data", "pool_pace", "/subscriptions",
-                                           "landed_ci"))
+                                           "Not enough data", "/subscriptions",
+                                           "landed_ci", "work-mix", "quality-code"))
     assert "quota-alerts" not in html and "Cached snapshot fallback:" not in html
-    assert all(token not in html for token in ("planning-blockers", "planning-ready", "planning-blocked"))
-    assert "planning-pools" in html and 'href="/milestones"' in html
+    assert all(token not in html for token in ("planning-blockers", "planning-ready", "planning-blocked",
+                                               "planning-pools", "pools-section", "neon-section"))
     # Ten short tasks must stay eligible, and the score is approvals over recorded hours.
     rank_root = tmp_path / "value"
     rank_tasks = rank_root / "tasks"
@@ -4852,3 +4855,533 @@ def test_precision_reports_denominator_and_excludes_unlabelled_findings(tmp_path
     }
     s_null = planted_defects.score_results(code_cases[:1], [unadj_row], seat=sol_seat, adjudications=null_adj)["overall"]
     assert s_null["cases_scored"] == 1 and s_null["defects_found"] == 0 and s_null["precision"] == {"value": 0.0, "n": 1, "low_sample": True}
+
+
+def test_summary_row_persists_mode_and_research_role(tmp_path):
+    """Defect class: dropping mode and research_role at settlement so read-only recon/advisory runs are later miscategorized as writes."""
+    _, tasks = _state(tmp_path)
+    _record(tasks, "recon-task-1", mode="read-only", research_role="recon", model="claude-haiku-5-5")
+    path = tasks / "recon-task-1.json"
+    row = rows.summary_row(path, json.loads(path.read_text()), path.stat().st_mtime_ns)
+    assert row is not None
+    assert row["mode"] == "read-only"
+    assert row["research_role"] == "recon"
+    assert rows.work_category(row) == "recon_and_triage"
+
+
+def test_work_category_classifies_structured_and_legacy_tasks_without_other_flood():
+    """Defect class: collapsing active task families, pre-start refusals, or read-only/content tasks into 'other' or 'unclassified'."""
+    cases = [
+        ({"role": "review", "class": "code/medium", "status": "done"}, "code_review"),
+        ({"role": "review", "class": "infra/critical", "status": "done"}, "infra_review"),
+        ({"role": "review", "class": "ukrainian/medium", "status": "done"}, "content_review"),
+        ({"role": "write", "class": "unclassified", "status": "never_started"}, "admission_refused"),
+        ({"role": "write", "class": "source-verification", "status": "done"}, "content_review"),
+        ({"role": "write", "class": "curriculum", "status": "done"}, "content_writing"),
+        ({"role": "write", "class": "documentation", "status": "done"}, "documentation"),
+        ({"role": "write", "class": "monitor-api", "status": "done"}, "infra_engineering"),
+        ({"role": "write", "class": "unclassified", "mode": "read-only", "research_role": "advisory", "status": "done"}, "design_and_advisory"),
+        ({"role": "write", "class": "unclassified", "mode": "read-only", "status": "done"}, "recon_and_triage"),
+        ({"role": "write", "class": "unclassified", "repo": "machinery", "credited_commits": ["a" * 40], "status": "done"}, "infra_engineering"),
+        ({"role": "write", "class": "unclassified", "task_id": "turn-kd-45-cka16fix3", "repo": "kube-dojo", "status": "done"}, "content_writing"),
+        ({"role": "write", "class": "unclassified", "task_id": "turn-kd-46b-cka13-census-a1", "repo": "kube-dojo", "status": "done"}, "content_review"),
+        ({"role": "write", "class": "unclassified", "task_id": "cto-1234-something-unknown", "repo": "public", "status": "done"}, "other"),
+    ]
+    for raw, expected in cases:
+        assert rows.work_category(raw) == expected, raw
+
+
+def test_waste_alerts_exclude_read_only_and_refused_tasks(tmp_path):
+    """Defect class: flagging read-only recon/advisory models or admission-refused runs as wasteful PR writers with 0% merged."""
+    batch_state, tasks = _state(tmp_path)
+    for i in range(12):
+        _record(tasks, f"haiku-recon-{i}", agent="claude", model="claude-haiku-5-5",
+                mode="read-only", research_role="recon", status="done", duration_s=60)
+    for i in range(12):
+        _record(tasks, f"sol-code-fail-{i}", agent="codex", model="gpt-6.2-sol",
+                mode="workspace-write", research_role="implementation", research_task_family="code",
+                status="no_deliverable", duration_s=120)
+    rows.backfill(tasks, batch_state)
+    snap = stats.collect(batch_state, tmp_path, NOW, landing=stats.Landing())
+    waste_models = [item["model"] for item in snap["windows"]["7d"]["charts"]["waste"]]
+    assert "claude-haiku-5-5" not in waste_models
+    assert "gpt-6.2-sol" in waste_models
+
+
+def test_quality_leaders_rank_code_review_and_content_without_review_volume_bias(tmp_path):
+    """Defect class: letting raw review volume outrank finding precision, or letting non-deliverable tasks pollute code quality leaders."""
+    batch_state, tasks = _state(tmp_path)
+    # Two reviewers: opus has 25 reviews with low file precision; neon has 12 reviews with higher file precision.
+    # Both have >= LOW_SAMPLE (10) verdicts.
+    for i in range(12):
+        _record(tasks, f"code-sol-{i}", agent="codex", model="gpt-6.2-sol", research_task_family="code",
+                mode="workspace-write", research_role="implementation", duration_s=600)
+        _review(tasks, f"rev-neon-{i}", "correct", [], pr=100 + i, agent="agy",
+                model="gemini-4-neon-high", resolved_model="gemini-4-neon-high",
+                review_author_model="gpt-6.2-sol")
+    for i in range(25):
+        _review(tasks, f"rev-opus-{i}", "incorrect" if i < 20 else "correct", [], pr=200 + i,
+                agent="claude", model="claude-opus-5-5", review_author_model="claude-sonnet-5-5")
+    for i in range(11):
+        _record(tasks, f"content-neon-{i}", agent="agy", model="gemini-4-neon-high",
+                research_task_family="curriculum", mode="workspace-write", status="done", duration_s=300)
+    rows.backfill(tasks, batch_state)
+    snap = stats.collect(batch_state, tmp_path, NOW, landing=stats.Landing(
+        task_ids={f"code-sol-{i}" for i in range(11)},
+    ))
+    charts = snap["page_windows"]["7d"]["charts"]
+    wc = charts["work_categories"]
+    assert wc["total_tasks"] == 12 + 12 + 25 + 11
+    assert wc["other_tasks"] == 0
+    assert wc["other_share"] == 0.0
+    ql = charts["quality_leaders"]
+    assert ql["code_writing"][0]["model"] == "gpt-6.2-sol"
+    assert ql["code_writing"][0]["first_round_approved"] == 1.0
+    assert ql["content"][0]["model"] == "gemini-4-neon"
+    assert ql["content"][0]["writing_tasks"] == 11
+    # Every model-stats.html human-facing string uses Gemini rather than AGY.
+    html = machinery_path("api/dashboards/model-stats.html").read_text()
+    assert "AGY reports fresh input" not in html
+    assert "Gemini reports fresh input" in html
+
+
+def test_reviewer_refusals_report_outcomes_per_round_and_unknown_fix_share(tmp_path):
+    """Defect class: hiding reviewer refusal rates per author/round or showing 0% suggested-fix share when fix data is absent."""
+    batch_state, tasks = _state(tmp_path)
+    # Round 1: structured v1 finding with smallest_fix recorded -> changes requested.
+    rec1 = {
+        "schema_version": 2, "task_id": "rev-r1", "agent": "claude", "model": "claude-opus-5-5",
+        "resolved_model": "claude-opus-5-5", "resolved_model_known": True, "effort": "high",
+        "mode": "read-only", "status": "done", "review_profile": "code", "review_risk": "medium",
+        "pr": 55, "pinned_head": "a" * 40, "review_author_model": "gpt-6.2-sol",
+        "started_at": (NOW - timedelta(hours=3)).isoformat(),
+        "finished_at": (NOW - timedelta(hours=2)).isoformat(),
+    }
+    (tasks / "rev-r1.json").write_text(json.dumps(rec1))
+    v1_payload = {
+        "schema_version": "code-review-findings.v1",
+        "overall": {"correctness": "incorrect", "explanation": "One P1 bug.", "confidence": 0.9},
+        "findings": [{
+            "id": "F1", "title": "Bug", "body": "Null deref", "priority": "P1", "confidence": 0.9,
+            "category": "bug",
+            "location": {"path": "lu_machinery/api/x.py", "start_line": 10, "end_line": 12, "claim_type": "present"},
+            "verbatim": "x.foo()", "why_wrong": "x can be None", "smallest_fix": "guard if x is None",
+            "sources": ["none"],
+        }],
+    }
+    (tasks / "rev-r1.result").write_text(json.dumps(v1_payload))
+    # Round 2 on same PR (new head): approved.
+    _review(tasks, "rev-r2", "correct", [], pr=55, pinned_head="b" * 40, agent="claude", model="claude-opus-5-5",
+            resolved_model="claude-opus-5-5", review_author_model="gpt-6.2-sol",
+            started_at=(NOW - timedelta(hours=1, minutes=30)).isoformat(),
+            finished_at=(NOW - timedelta(hours=1)).isoformat())
+    # Separate pair using legacy unversioned reply without smallest_fix -> suggested_fix_share stays None (unknown).
+    _review(tasks, "rev-legacy", "incorrect", ["P1"], pr=56, agent="codex", model="gpt-6.2-sol",
+            resolved_model="gpt-6.2-sol", review_author_model="gemini-4-neon")
+    rows.backfill(tasks, batch_state)
+    snap = stats.collect(batch_state, tmp_path, NOW, landing=stats.Landing())
+    refusals = {
+        (item["reviewer"], item["author"]): item
+        for item in snap["page_windows"]["7d"]["charts"]["quality_leaders"]["reviewer_refusals"]
+    }
+    opus_sol = refusals[("claude-opus-5-5", "gpt-6.2-sol")]
+    assert (opus_sol["rounds"], opus_sol["approved"], opus_sol["changes_requested"]) == (2, 1, 1)
+    assert opus_sol["round_1"] == {"approved": 0, "changes_requested": 1, "blocked": 0}
+    assert opus_sol["round_2_plus"] == {"approved": 1, "changes_requested": 0, "blocked": 0}
+    assert opus_sol["blocking_total"] == 1 and opus_sol["blocking_with_fix"] == 1
+    assert opus_sol["suggested_fix_share"] == 1.0
+
+    sol_neon = refusals[("gpt-6.2-sol", "gemini-4-neon")]
+    assert sol_neon["blocking_total"] is None and sol_neon["suggested_fix_share"] is None
+
+    # F5: populated round cells always show all three values (app / chg / blk), including zero blocked;
+    # empty rounds keep "—" and unknown rounds keep "unknown".
+    rendered = subprocess.run(
+        ["node", "-e", """
+const fs = require("node:fs");
+const html = fs.readFileSync("model-stats.html", "utf8");
+const script = html.split('<script src="/machinery.js"></script>')[1].split("<script>")[1].split("</script>")[0];
+const start = script.indexOf("function renderQualityRefusals(");
+const end = script.indexOf("function qualityRefusalsAnswer(");
+const fnSrc = script.slice(start, end);
+const elems = {"quality-refusals-meta": {textContent: ""}};
+const run = new Function("document", "current", "$", "esc", "num", "cell", "nOf", "share", "table", "keepModel", "keepAuthor",
+  fnSrc + "\\nreturn renderQualityRefusals;");
+const esc = (v) => String(v ?? "");
+const num = (v) => v === null || v === undefined ? "—" : String(v);
+const cell = (v) => `<td>${v}</td>`;
+const nOf = (r) => String(r.n);
+const share = (v) => `${Math.round(v * 100)}%`;
+const table = (head, body) => head.join("|") + "\\n" + body.join("\\n");
+const render = run({}, {data: {low_sample_below: 10}}, (id) => elems[id], esc, num, cell, nOf, share, table, () => true, () => true);
+const payload = JSON.parse(fs.readFileSync(0, "utf8"));
+process.stdout.write(render(payload));
+"""],
+        cwd=machinery_path("api/dashboards"),
+        input=json.dumps({
+            "charts": {"quality_leaders": {"reviewer_refusals": [
+                {
+                    "reviewer": "claude-opus-5-5", "author": "gpt-6.2-sol",
+                    "rounds": 4, "approved": 1, "changes_requested": 1, "blocked": 2,
+                    "refusal_rate": 0.25, "low_sample": True,
+                    "round_1": {"approved": 0, "changes_requested": 1, "blocked": 2},
+                    "round_2_plus": {"approved": 1, "changes_requested": 0, "blocked": 0},
+                    "suggested_fix_share": None, "blocking_total": None, "blocking_with_fix": None,
+                },
+                {
+                    "reviewer": "gpt-6.2-sol", "author": "gemini-4-neon",
+                    "rounds": 1, "approved": 1, "changes_requested": 0, "blocked": 0,
+                    "refusal_rate": 0.0, "low_sample": True,
+                    "round_1": {"approved": 0, "changes_requested": 0, "blocked": 0},
+                    "round_2_plus": None,
+                    "suggested_fix_share": None, "blocking_total": None, "blocking_with_fix": None,
+                },
+            ]}},
+        }),
+        check=True, capture_output=True, text=True, timeout=15,
+    ).stdout
+    assert "<td>0 / 1 / 2</td><td>1 / 0 / 0</td>" in rendered, rendered
+    assert "<td>—</td><td>unknown</td>" in rendered, rendered
+
+
+def test_refused_review_and_readonly_classification_do_not_inflate_writes_or_waste(tmp_path):
+    """Defect class (F1): NEVER_STARTED review refusals counted as code_review and read-only
+    mechanical_classification tasks misclassified into infra_engineering, creating false waste alerts."""
+    batch_state, tasks = _state(tmp_path)
+    # 1. Typed review setup refusal (role=review, status=never_started) -> admission_refused, NOT code_review.
+    (tasks / "refused-rev.json").write_text(json.dumps({
+        "schema_version": 2, "task_id": "refused-rev", "agent": "codex", "model": "gpt-6.2-sol",
+        "resolved_model": "gpt-6.2-sol", "resolved_model_known": True, "effort": "high",
+        "mode": "read-only", "status": rows.NEVER_STARTED, "never_started_reason": "review_setup_refusal",
+        "review_profile": "code", "review_risk": "medium", "pr": 88,
+        "started_at": (NOW - timedelta(hours=2)).isoformat(),
+        "finished_at": (NOW - timedelta(hours=2)).isoformat(),
+    }))
+    # 2. Batch of 10 read-only mechanical classification tasks -> recon_and_triage, zero delivery waste.
+    for idx in range(10):
+        (tasks / f"cls-{idx}.json").write_text(json.dumps({
+            "schema_version": 2, "task_id": f"cls-{idx}", "agent": "claude", "model": "claude-haiku-5-5",
+            "resolved_model": "claude-haiku-5-5", "resolved_model_known": True, "effort": "high",
+            "mode": "read-only", "status": "done", "repo": "machinery",
+            "task_class": "mechanical_classification", "research_role": "classification",
+            "started_at": (NOW - timedelta(hours=3, minutes=idx)).isoformat(),
+            "finished_at": (NOW - timedelta(hours=2, minutes=idx)).isoformat(),
+        }))
+    rows.backfill(tasks, batch_state)
+    snap = stats.collect(batch_state, tmp_path, NOW, landing=stats.Landing())
+    w7 = snap["page_windows"]["7d"]
+    wc = w7["charts"]["work_categories"]
+    cats = {item["category"]: item["tasks"] for item in wc["categories"]}
+    assert wc["refused_tasks"] == 1
+    assert wc["work_tasks"] == 10
+    assert cats.get("admission_refused") == 1
+    assert cats.get("code_review", 0) == 0
+    assert cats.get("recon_and_triage") == 10
+    assert cats.get("infra_engineering", 0) == 0
+    assert w7["charts"]["waste"] == []
+
+
+def test_backfill_refreshes_existing_rows_missing_mode_and_research_role(tmp_path):
+    """Defect class (F2): backfill leaves pre-change summary rows without mode/research_role when source
+    mtime_ns is unchanged, so read-only tasks stay misclassified as Other."""
+    batch_state, tasks = _state(tmp_path)
+    src = tasks / "opaque-ro-task.json"
+    src.write_text(json.dumps({
+        "schema_version": 2, "task_id": "opaque-ro-task", "agent": "codex", "model": "gpt-6.2-sol",
+        "resolved_model": "gpt-6.2-sol", "resolved_model_known": True, "effort": "high",
+        "mode": "read-only", "research_role": "recon", "status": "done", "repo": "machinery",
+        "started_at": (NOW - timedelta(hours=4)).isoformat(),
+        "finished_at": (NOW - timedelta(hours=3)).isoformat(),
+    }))
+    rows.backfill(tasks, batch_state)
+    # Simulate a pre-change summary row with identical source_mtime_ns but without mode/research_role.
+    rows_path = rows.rows_path(batch_state)
+    existing = [json.loads(line) for line in rows_path.read_text().splitlines() if line.strip()]
+    assert len(existing) == 1
+    stale_row = {k: v for k, v in existing[0].items() if k not in {"mode", "research_role"}}
+    rows_path.write_text(json.dumps(stale_row) + "\n")
+
+    res = rows.backfill(tasks, batch_state)
+    assert res["refreshed"] == 1 and res["already_present"] == 0
+    snap = stats.collect(batch_state, tmp_path, NOW, landing=stats.Landing())
+    wc = snap["page_windows"]["all"]["charts"]["work_categories"]
+    cats = {item["category"]: item["tasks"] for item in wc["categories"]}
+    assert wc["other_tasks"] == 0
+    assert cats.get("recon_and_triage") == 1
+
+
+def test_reviewer_refusals_number_rounds_by_distinct_head_across_full_history(tmp_path):
+    """Defect class (F3): same-head quorum/retry reviews increment rounds, or a window boundary promotes
+    a second head to round 1 when the first head sits outside the 7d window."""
+    batch_state, tasks = _state(tmp_path)
+    # Head 1 reviewed 10 days ago (outside 7d window, inside 30d/all).
+    _review(tasks, "rev-h1", "incorrect", ["P1"], pr=91, pinned_head="1" * 40,
+            agent="claude", model="claude-opus-5-5", resolved_model="claude-opus-5-5",
+            review_author_model="gpt-6.2-sol",
+            started_at=(NOW - timedelta(days=10, hours=1)).isoformat(),
+            finished_at=(NOW - timedelta(days=10)).isoformat())
+    # Head 2 reviewed twice inside 7d window (retry/quorum on same head) -> BOTH are round 2+, NEVER round 1.
+    _review(tasks, "rev-h2-a", "correct", [], pr=91, pinned_head="2" * 40,
+            agent="claude", model="claude-opus-5-5", resolved_model="claude-opus-5-5",
+            review_author_model="gpt-6.2-sol",
+            started_at=(NOW - timedelta(hours=4)).isoformat(),
+            finished_at=(NOW - timedelta(hours=3)).isoformat())
+    _review(tasks, "rev-h2-b", "correct", [], pr=91, pinned_head="2" * 40,
+            agent="claude", model="claude-opus-5-5", resolved_model="claude-opus-5-5",
+            review_author_model="gpt-6.2-sol",
+            started_at=(NOW - timedelta(hours=2)).isoformat(),
+            finished_at=(NOW - timedelta(hours=1)).isoformat())
+    rows.backfill(tasks, batch_state)
+    snap = stats.collect(batch_state, tmp_path, NOW, landing=stats.Landing())
+    r7 = {
+        (item["reviewer"], item["author"]): item
+        for item in snap["page_windows"]["7d"]["charts"]["quality_leaders"]["reviewer_refusals"]
+    }[("claude-opus-5-5", "gpt-6.2-sol")]
+    assert r7["rounds"] == 2
+    assert r7["round_1"] == {"approved": 0, "changes_requested": 0, "blocked": 0}
+    assert r7["round_2_plus"] == {"approved": 2, "changes_requested": 0, "blocked": 0}
+
+
+def test_code_quality_leaderboard_excludes_ukrainian_content_prs(tmp_path):
+    """Defect class (F4): approved Ukrainian content PRs enter quality_leaders.code_writing and outrank
+    models with actual code-review outcomes."""
+    batch_state, tasks = _state(tmp_path)
+    # 10 approved Ukrainian content PRs authored by gemini-4-neon (0 code tasks).
+    for idx in range(10):
+        _review(tasks, f"uk-rev-{idx}", "correct", [], pr=200 + idx, pinned_head=f"{idx:040x}",
+                agent="codex", model="gpt-6.2-sol", resolved_model="gpt-6.2-sol",
+                review_profile="ukrainian", review_risk="medium",
+                review_author_model="gemini-4-neon",
+                started_at=(NOW - timedelta(hours=20, minutes=idx)).isoformat(),
+                finished_at=(NOW - timedelta(hours=19, minutes=idx)).isoformat())
+    # 10 code PRs authored by gpt-6.2-sol (8 first-round approvals, 2 changes requested).
+    for idx in range(10):
+        verdict = "correct" if idx < 8 else "incorrect"
+        _review(tasks, f"code-rev-{idx}", verdict, ([] if verdict == "correct" else ["P1"]),
+                pr=300 + idx, pinned_head=f"{100 + idx:040x}",
+                agent="claude", model="claude-opus-5-5", resolved_model="claude-opus-5-5",
+                review_profile="code", review_risk="medium",
+                review_author_model="gpt-6.2-sol",
+                started_at=(NOW - timedelta(hours=10, minutes=idx)).isoformat(),
+                finished_at=(NOW - timedelta(hours=9, minutes=idx)).isoformat())
+    rows.backfill(tasks, batch_state)
+    snap = stats.collect(batch_state, tmp_path, NOW, landing=stats.Landing())
+    w7 = snap["page_windows"]["7d"]
+    code_leaders = w7["charts"]["quality_leaders"]["code_writing"]
+    # Only gpt-6.2-sol has code PRs; gemini-4-neon (content-only) must NOT appear as a code-writing leader.
+    assert [row["model"] for row in code_leaders] == ["gpt-6.2-sol"]
+    assert code_leaders[0]["prs"] == 10 and code_leaders[0]["first_round_approved"] == 0.8
+    # The existing all-profile authors table still retains both authors.
+    all_authors = {row["model"]: row["prs"] for row in w7["authors"]}
+    assert all_authors["gemini-4-neon"] == 10 and all_authors["gpt-6.2-sol"] == 10
+
+
+def test_branch_only_published_review_joins_explicit_pr_round_index(tmp_path):
+    """Defect class (F3 R2): a first-head rejection dispatched by branch only (no raw pr) and bound via
+    publication ledger is skipped by the round index, promoting the second-head approval to round 1."""
+    batch_state, tasks = _state(tmp_path)
+    # Round 1: branch-only review (no pr field on task record), published to PR #77 at head 1.
+    _review(tasks, "rev-branch-r1", "incorrect", ["P1"], repo="machinery", pinned_head="a" * 40,
+            agent="claude", model="claude-opus-5-5", resolved_model="claude-opus-5-5",
+            review_author_model="gpt-6.2-sol",
+            started_at=(NOW - timedelta(hours=5)).isoformat(),
+            finished_at=(NOW - timedelta(hours=4)).isoformat())
+    _publish(batch_state, ("rev-branch-r1", 77, "a" * 40, "CHANGES_REQUESTED"),
+             repository="agentic-machinery/machinery")
+    # Round 2: explicit PR #77 review on new head -> must be round 2+, NOT round 1.
+    _review(tasks, "rev-pr-r2", "correct", [], repo="machinery", pr=77, pinned_head="b" * 40,
+            agent="claude", model="claude-opus-5-5", resolved_model="claude-opus-5-5",
+            review_author_model="gpt-6.2-sol",
+            started_at=(NOW - timedelta(hours=2)).isoformat(),
+            finished_at=(NOW - timedelta(hours=1)).isoformat())
+    rows.backfill(tasks, batch_state)
+    snap = stats.collect(batch_state, tmp_path, NOW, landing=stats.Landing())
+    for view in ("windows", "page_windows"):
+        pair = {
+            (item["reviewer"], item["author"]): item
+            for item in snap[view]["7d"]["charts"]["quality_leaders"]["reviewer_refusals"]
+        }[("claude-opus-5-5", "gpt-6.2-sol")]
+        assert pair["round_1"] == {"approved": 0, "changes_requested": 1, "blocked": 0}, view
+        assert pair["round_2_plus"] == {"approved": 1, "changes_requested": 0, "blocked": 0}, view
+
+
+def test_code_rework_excludes_legacy_public_merges_with_published_ukrainian_review(tmp_path):
+    """Defect class (F4 R3): a legacy write in the public monorepo (no task family) entering code rework via
+    trailer or merge-SHA attribution whose merged PR has a matched published Ukrainian review with unknown effort
+    drops out of the effort-filtered PR cohort, inflates code rework, and reverses the code-quality ranking."""
+    batch_state, tasks = _state(tmp_path)
+    merged_at = NOW - timedelta(days=10)
+    followup_at = NOW - timedelta(days=9)
+    recent_at = NOW - timedelta(days=2)
+    landing_prs: dict[tuple[str, str], stats._MergedPR] = {}
+
+    # Model A (gpt-6.2-sol): 10 eligible code merges (1 reworked -> 1/10 = 10%) and 10 code PR reviews (80% R1).
+    # PRs 400..407 are current code tasks with published code reviews; PR 408 is a legacy trailer-attributed code
+    # delivery without a published review; PR 409 is a legacy merge-SHA code delivery without a published review
+    # (proving the writer-category fallback is retained for unreviewed code merges).
+    for idx in range(10):
+        pr_num = str(400 + idx)
+        sha = f"{400 + idx:040x}"
+        if idx < 8:
+            _record(tasks, f"code-sol-{idx}", repo="public", agent="codex", model="gpt-6.2-sol",
+                    resolved_model="gpt-6.2-sol", mode="workspace-write", research_role="implementation",
+                    research_task_family="code", status="done",
+                    started_at=(merged_at - timedelta(hours=2)).isoformat(),
+                    finished_at=(merged_at - timedelta(hours=1)).isoformat())
+            landing_prs[("public", pr_num)] = stats._MergedPR(
+                sha=sha, at=merged_at, task_ids={f"code-sol-{idx}"}, references=set(), reverted_shas=set(),
+            )
+            verdict = "correct" if idx < 6 else "incorrect"
+            _review(tasks, f"code-rev-sol-{idx}", verdict, [] if verdict == "correct" else ["P1"],
+                    repo="public", pr=400 + idx, pinned_head=sha, agent="claude", model="claude-opus-5-5",
+                    resolved_model="claude-opus-5-5", effort="high", review_profile="code", review_risk="medium",
+                    review_author_model="gpt-6.2-sol",
+                    started_at=(merged_at - timedelta(hours=1, minutes=30)).isoformat(),
+                    finished_at=(merged_at - timedelta(hours=1)).isoformat())
+            _publish(batch_state, (f"code-rev-sol-{idx}", 400 + idx, sha,
+                                   "APPROVED" if verdict == "correct" else "CHANGES_REQUESTED"),
+                     repository="learn-ukrainian/learn-ukrainian.github.io")
+        elif idx == 8:
+            # Legacy trailer-attributed code write with no task_family and no published review -> retained.
+            _record(tasks, "code-sol-legacy-trailer", repo="public", agent="codex", model="gpt-6.2-sol",
+                    resolved_model="gpt-6.2-sol", mode="workspace-write", research_role="implementation",
+                    status="done",
+                    started_at=(merged_at - timedelta(hours=2)).isoformat(),
+                    finished_at=(merged_at - timedelta(hours=1)).isoformat())
+            landing_prs[("public", pr_num)] = stats._MergedPR(
+                sha=sha, at=merged_at, task_ids={"code-sol-legacy-trailer"}, references=set(), reverted_shas=set(),
+            )
+        else:
+            # Legacy merge-SHA code write with no task_family, no research_role, and no published review -> retained.
+            _record(tasks, "code-sol-legacy-sha", repo="public", agent="codex", model="gpt-6.2-sol",
+                    resolved_model="gpt-6.2-sol", mode="workspace-write", status="done",
+                    delivery_pr=f"learn-ukrainian/learn-ukrainian.github.io#{400 + idx}",
+                    delivery_merge_sha=sha,
+                    started_at=(merged_at - timedelta(hours=2)).isoformat(),
+                    finished_at=(merged_at - timedelta(hours=1)).isoformat())
+            landing_prs[("public", pr_num)] = stats._MergedPR(
+                sha=sha, at=merged_at, task_ids=set(), references=set(), reverted_shas=set(),
+            )
+    # 2 recent code PR reviews (merged within 2 days, not yet rework-eligible) bring Model A to 10 PRs (8/10 = 80%).
+    for idx in range(2):
+        pr_num = str(410 + idx)
+        sha = f"{410 + idx:040x}"
+        _review(tasks, f"code-rev-sol-recent-{idx}", "correct", [],
+                repo="public", pr=410 + idx, pinned_head=sha, agent="claude", model="claude-opus-5-5",
+                resolved_model="claude-opus-5-5", effort="high", review_profile="code", review_risk="medium",
+                review_author_model="gpt-6.2-sol",
+                started_at=(recent_at - timedelta(hours=1)).isoformat(),
+                finished_at=recent_at.isoformat())
+        _publish(batch_state, (f"code-rev-sol-recent-{idx}", 410 + idx, sha, "APPROVED"),
+                 repository="learn-ukrainian/learn-ukrainian.github.io")
+    # Rework follow-up on 1 of Model A's 10 code merges (PR #400 -> 1/10 = 10% code rework).
+    landing_prs = {
+        ("public", "450"): stats._MergedPR(
+            sha=f"{450:040x}", at=followup_at, task_ids=set(), references={"400"}, reverted_shas=set(),
+        ),
+        **landing_prs,
+    }
+
+    # Model A also has 5 legacy public-repo curriculum merges (all 5 reworked):
+    # - 3 attributed via trailer path (research_role="implementation" + landing task_ids)
+    # - 2 attributed via merge-SHA path (delivery_pr + delivery_merge_sha, empty task_ids)
+    # Each has a matched published Ukrainian review with MISSING review effort (effort=None, bare model id),
+    # including one branch-only review (pr=None on task record).
+    uk_landing_prs: dict[tuple[str, str], stats._MergedPR] = {}
+    for idx in range(5):
+        pr_num = str(500 + idx)
+        fix_num = str(600 + idx)
+        sha = f"{500 + idx:040x}"
+        fix_sha = f"{600 + idx:040x}"
+        if idx < 3:
+            _record(tasks, f"legacy-uk-{idx}", repo="public", agent="codex", model="gpt-6.2-sol",
+                    resolved_model="gpt-6.2-sol", mode="workspace-write", research_role="implementation",
+                    status="done",
+                    started_at=(merged_at - timedelta(hours=3)).isoformat(),
+                    finished_at=(merged_at - timedelta(hours=2)).isoformat())
+            uk_task_ids: set[str] = {f"legacy-uk-{idx}"}
+        else:
+            _record(tasks, f"legacy-uk-{idx}", repo="public", agent="codex", model="gpt-6.2-sol",
+                    resolved_model="gpt-6.2-sol", mode="workspace-write", status="done",
+                    delivery_pr=f"learn-ukrainian/learn-ukrainian.github.io#{500 + idx}",
+                    delivery_merge_sha=sha,
+                    started_at=(merged_at - timedelta(hours=3)).isoformat(),
+                    finished_at=(merged_at - timedelta(hours=2)).isoformat())
+            uk_task_ids = set()
+        _review(tasks, f"uk-pub-{idx}", "correct", [], repo="public",
+                pr=(None if idx == 4 else 500 + idx), pinned_head=sha,
+                agent="agy", model="gemini-4-neon", resolved_model="gemini-4-neon", effort=None,
+                review_profile="ukrainian", review_risk="medium", review_author_model="gpt-6.2-sol",
+                started_at=(merged_at - timedelta(hours=1, minutes=30)).isoformat(),
+                finished_at=(merged_at - timedelta(hours=1)).isoformat())
+        _publish(batch_state, (f"uk-pub-{idx}", 500 + idx, sha, "APPROVED"),
+                 repository="learn-ukrainian/learn-ukrainian.github.io")
+        uk_landing_prs[("public", fix_num)] = stats._MergedPR(
+            sha=fix_sha, at=followup_at, task_ids=set(), references={pr_num}, reverted_shas=set(),
+        )
+        uk_landing_prs[("public", pr_num)] = stats._MergedPR(
+            sha=sha, at=merged_at, task_ids=uk_task_ids, references=set(), reverted_shas=set(),
+        )
+
+    # Model B (claude-opus-5-5): 10 code merges (2 reworked -> 2/10 = 20%) and 10 code PR reviews (80% R1).
+    # Tied with Model A on first-round approval; Model A (10% rework) must rank ahead of Model B (20% rework).
+    peer_landing_prs: dict[tuple[str, str], stats._MergedPR] = {}
+    for idx in range(2):
+        peer_landing_prs[("public", str(750 + idx))] = stats._MergedPR(
+            sha=f"{750 + idx:040x}", at=followup_at, task_ids=set(), references={str(700 + idx)}, reverted_shas=set(),
+        )
+    for idx in range(10):
+        pr_num = str(700 + idx)
+        sha = f"{700 + idx:040x}"
+        _record(tasks, f"code-opus-{idx}", repo="public", agent="claude", model="claude-opus-5-5",
+                resolved_model="claude-opus-5-5", mode="workspace-write", research_role="implementation",
+                research_task_family="code", status="done",
+                started_at=(merged_at - timedelta(hours=2)).isoformat(),
+                finished_at=(merged_at - timedelta(hours=1)).isoformat())
+        peer_landing_prs[("public", pr_num)] = stats._MergedPR(
+            sha=sha, at=merged_at, task_ids={f"code-opus-{idx}"}, references=set(), reverted_shas=set(),
+        )
+        verdict = "correct" if idx < 8 else "incorrect"
+        _review(tasks, f"code-rev-opus-{idx}", verdict, [] if verdict == "correct" else ["P1"],
+                repo="public", pr=700 + idx, pinned_head=sha, agent="codex", model="gpt-6.2-sol",
+                resolved_model="gpt-6.2-sol", effort="high", review_profile="code", review_risk="medium",
+                review_author_model="claude-opus-5-5",
+                started_at=(merged_at - timedelta(hours=1, minutes=30)).isoformat(),
+                finished_at=(merged_at - timedelta(hours=1)).isoformat())
+        _publish(batch_state, (f"code-rev-opus-{idx}", 700 + idx, sha,
+                               "APPROVED" if verdict == "correct" else "CHANGES_REQUESTED"),
+                 repository="learn-ukrainian/learn-ukrainian.github.io")
+
+    rows.backfill(tasks, batch_state)
+    persisted, _ = rows.read_rows(batch_state)
+    by_id = {row["task_id"]: row for row in persisted}
+    for idx in range(5):
+        assert rows.comparison_effort(by_id[f"uk-pub-{idx}"]["effort"]) == rows.UNKNOWN_EFFORT
+        assert rows.work_category(by_id[f"legacy-uk-{idx}"]) == "code_writing"
+
+    landing = stats.Landing(
+        task_ids=(
+            {f"code-sol-{i}" for i in range(8)}
+            | {"code-sol-legacy-trailer"}
+            | {f"legacy-uk-{i}" for i in range(3)}
+            | {f"code-opus-{i}" for i in range(10)}
+        ),
+        prs={**landing_prs, **uk_landing_prs, **peer_landing_prs},
+        observed_through={"public": NOW},
+    )
+    snap = stats.collect(batch_state, tmp_path, NOW, landing=landing)
+    for view in ("windows", "page_windows"):
+        w30 = snap[view]["30d"]
+        # All-domain post-merge rework still counts all 15 Model A merges (1 code + 5 Ukrainian = 6 reworked).
+        all_rw = {r["model"]: r for r in w30["post_merge_rework_proxy"]}["gpt-6.2-sol"]
+        assert all_rw["rate"]["n"] == 15 and all_rw["reworked"] == 6, view
+        # Code-quality leaderboard excludes all 5 unknown-effort Ukrainian PRs (both trailer and merge-SHA paths),
+        # retains both legacy code merges without published reviews (10 total, 1 reworked -> 0.1), and keeps
+        # gpt-6.2-sol ranked ahead of claude-opus-5-5 (2/10 = 0.2).
+        code_list = w30["charts"]["quality_leaders"]["code_writing"]
+        code_by_model = {r["model"]: r for r in code_list}
+        sol_row = code_by_model["gpt-6.2-sol"]
+        opus_row = code_by_model["claude-opus-5-5"]
+        assert sol_row["rework_merges"] == 10 and sol_row["rework_rate"] == 0.1, (view, sol_row)
+        assert opus_row["rework_merges"] == 10 and opus_row["rework_rate"] == 0.2, (view, opus_row)
+        assert [r["model"] for r in code_list[:2]] == ["gpt-6.2-sol", "claude-opus-5-5"], view
