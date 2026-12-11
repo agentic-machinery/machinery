@@ -66,6 +66,7 @@ in every model call, plus instructions to run `lu-driver-state render --lane cto
   standing orders: when an operator order in force already covers that step (never an old
   issue GO, core.md P6), act on it and send the
   operator a heads-up instead of a question.
+- When an owner order and a CTO safety or design preference conflict, ask the owner one yes/no question; never choose a design that avoids the ask.
 - Never wait for a quota reset: seat the next eligible reviewer the resolver returns.
 - Write to the operator in plain, simple English: lead with what changed and what they must
   know or do, say what each piece of work is for in everyday words, and keep it short. No
