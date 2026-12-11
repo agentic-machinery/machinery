@@ -161,7 +161,7 @@ function diskRow(row) {
   ];
 }
 
-const manualOpenDiskKeys = new Set();
+const manualDiskState = new Map();
 
 function recordDiskDisclosureToggle(event) {
   const details = event?.target;
@@ -173,8 +173,7 @@ function recordDiskDisclosureToggle(event) {
   if (Boolean(details.open) === expected) return;
   if (details.dataset) details.dataset.renderedState = details.open ? "1" : "0";
   else details.setAttribute?.("data-rendered-state", details.open ? "1" : "0");
-  if (details.open) manualOpenDiskKeys.add(key);
-  else manualOpenDiskKeys.delete(key);
+  manualDiskState.set(key, Boolean(details.open));
 }
 
 if (typeof document === "object" && document && typeof document.addEventListener === "function") {
@@ -195,7 +194,10 @@ function diskFilesystem(server, fs) {
     : "";
   const hasProblem = server.status === "stale" || !fs.complete || overLimit.length > 0;
   const diskKey = `${server.server}::${fs.filesystem}`;
-  const isOpen = hasProblem || manualOpenDiskKeys.has(diskKey);
+  if (!hasProblem && manualDiskState.get(diskKey) === false) {
+    manualDiskState.delete(diskKey);
+  }
+  const isOpen = manualDiskState.has(diskKey) ? manualDiskState.get(diskKey) : hasProblem;
   return `<h3>${escapeHtml(server.server)} · ${escapeHtml(fs.filesystem)}</h3>`
     + `<p>${escapeHtml(used)}; ${escapeHtml(gap)}; ${verdict}${overNote}.</p>`
     + `<details data-disk-key="${escapeHtml(diskKey)}" data-rendered-state="${isOpen ? "1" : "0"}"${isOpen ? " open" : ""}><summary class="muted">Category breakdown (${categories.length} categor${categories.length === 1 ? "y" : "ies"})</summary>`

@@ -13,6 +13,7 @@ from fastapi import FastAPI, HTTPException
 from fastapi.testclient import TestClient
 
 import lu_machinery.api.delegate_router as delegate_router
+import lu_machinery.api.state_helpers as state_helpers
 from lu_machinery.api.main import app
 
 client = TestClient(app, raise_server_exceptions=False)
@@ -707,6 +708,7 @@ def test_accounting_projection_survives_task_cache_restart_and_upgrade(tmp_path,
     _write_task(tasks_dir / "legacy.json", _task_payload("legacy", model="legacy-model"))
 
     def assert_rows():
+        state_helpers.cache_invalidate(f"delegate-tasks:{ctx.roots!r}:")
         response = client.get("/api/delegate/tasks")
         assert response.status_code == 200
         rows = {row["task_id"]: row for row in response.json()["tasks"]}

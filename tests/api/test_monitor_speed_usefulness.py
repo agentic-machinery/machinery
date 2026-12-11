@@ -1304,6 +1304,17 @@ userEl.open = false;
 recordDiskDisclosureToggle({target: userEl});
 assert.doesNotMatch(renderDisk(healthyPayload), /<details\b[^>]*\bopen\b/);
 
+// Recovery sequence 3 (F15): manually closing an auto-expanded stale disclosure keeps it closed across stale refreshes and outages,
+// while recovering to healthy clears the manual-close override so a future problem auto-expands again.
+assert.match(renderDisk(stalePayload), /<details\b[^>]*\bopen\b/);
+const staleCloseEl = {tagName: 'DETAILS', open: false, closest: sel => sel === '#disk-content', dataset: {diskKey: 'server-a::/data', renderedState: '1'}};
+recordDiskDisclosureToggle({target: staleCloseEl});
+assert.doesNotMatch(renderDisk(stalePayload), /<details\b[^>]*\bopen\b/);
+assert.match(renderDisk({status: 'unknown', reason_code: 'disk_census_unavailable'}), /Unknown/);
+assert.doesNotMatch(renderDisk(stalePayload), /<details\b[^>]*\bopen\b/);
+assert.doesNotMatch(renderDisk(healthyPayload), /<details\b[^>]*\bopen\b/);
+assert.match(renderDisk(stalePayload), /<details\b[^>]*\bopen\b/);
+
 const problemDisk = renderDisk({
   status: 'ok',
   servers: [{
@@ -1316,8 +1327,46 @@ assert.match(problemDisk, /<details\b[^>]*\bopen\b/);
 assert.match(stripTags(problemDisk), /1 category over limit/);
 """)
 
-    # Routing: Gemini pool labels + missing counts stay unknown (never 0).
-    _node(_DOM + _machinery_js_prelude() + _page_script("routing.html", until="\nfunction paintAges(") + cell_helpers + r"""
+    # Routing: Gemini pool labels, unspecified-account preservation (F14) fed from real _routing_decision,
+    # and missing counts stay unknown (never 0).
+    from datetime import UTC, datetime
+
+    from lu_machinery.api import runtime_router
+
+    now = datetime(2026, 12, 11, 10, 0, tzinfo=UTC)
+    routing_rows = [
+        runtime_router._routing_decision(
+            {"task_id": "t-unlabelled", "agent": "agy", "model": "gemini-4-neon", "mode": "workspace-write",
+             "status": "done", "started_at": "2026-12-11T09:50:00Z"},
+            now=now,
+        ),
+        runtime_router._routing_decision(
+            {"task_id": "t-explicit-a", "agent": "agy", "agy_account": "a", "model": "gemini-4-neon", "mode": "workspace-write",
+             "status": "done", "started_at": "2026-12-11T09:51:00Z"},
+            now=now,
+        ),
+        runtime_router._routing_decision(
+            {"task_id": "t-unlabelled-cg", "agent": "agy", "model": "claude-opus-5-5", "mode": "workspace-write",
+             "status": "done", "started_at": "2026-12-11T09:52:00Z"},
+            now=now,
+        ),
+        runtime_router._routing_decision(
+            {"task_id": "t-explicit-b", "agent": "agy", "agy_account": "b", "model": "claude-opus-5-5", "mode": "workspace-write",
+             "status": "done", "started_at": "2026-12-11T09:53:00Z"},
+            now=now,
+        ),
+    ]
+    assert all(row is not None for row in routing_rows)
+    routing_brief_counts = runtime_router._routing_lane_counts(routing_rows)
+
+    _node(
+        _DOM
+        + _machinery_js_prelude()
+        + _page_script("routing.html", until="\nfunction paintAges(")
+        + cell_helpers
+        + f"const projectedRoutingRows = {json.dumps(routing_rows)};\n"
+        + f"const projectedBriefCounts = {json.dumps(routing_brief_counts)};\n"
+        + r"""
 const flowHtml = renderFlow({
   recent: {
     status: 'ok', as_of: '2026-12-11T10:00:00Z', window_s: 86400, total: null,
@@ -1334,6 +1383,30 @@ assert.match(flowText, /unknown dispatches/);
 assert.match(flowText, /unknown deferred/);
 assert.match(flowText, /unknown refused/);
 assert.match(flowText, /unknown decisions started/);
+
+// F14: unlabelled AGY records (account_by: single_account) keep unspecified account in both rows and flow counts.
+const unlabelledRowText = stripTags(decisionRow(projectedRoutingRows[0]).join(' '));
+assert.match(unlabelledRowText, /on Gemini \(unspecified account\)/);
+assert.doesNotMatch(unlabelledRowText, /Gemini account a/);
+const explicitARowText = stripTags(decisionRow(projectedRoutingRows[1]).join(' '));
+assert.match(explicitARowText, /on Gemini account a \(Gemini\)/);
+const unlabelledCgRowText = stripTags(decisionRow(projectedRoutingRows[2]).join(' '));
+assert.match(unlabelledCgRowText, /on Gemini \(Claude\/GPT, unspecified account\)/);
+assert.doesNotMatch(unlabelledCgRowText, /Gemini account a/);
+const explicitBRowText = stripTags(decisionRow(projectedRoutingRows[3]).join(' '));
+assert.match(explicitBRowText, /on Gemini account b \(Claude\/GPT\)/);
+
+const liveFlowText = stripTags(renderFlow({
+  recent: {
+    status: 'ok', as_of: '2026-12-11T10:00:00Z', window_s: 86400, total: projectedRoutingRows.length,
+    counts: {brief: projectedBriefCounts, resolver: {total: 0, live: 0, by_pool: {}, admission: {}}},
+    decisions: projectedRoutingRows,
+  },
+}));
+assert.match(liveFlowText, /Gemini \(unspecified account\) 1/);
+assert.match(liveFlowText, /Gemini account a \(Gemini\) 1/);
+assert.match(liveFlowText, /Gemini \(Claude\/GPT, unspecified account\) 1/);
+assert.match(liveFlowText, /Gemini account b \(Claude\/GPT\) 1/);
 """)
 
     # Fleet: Gemini display in workers fed by real delegate_router projection + missing comms window renders '?' (never 0).

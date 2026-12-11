@@ -160,24 +160,44 @@ function admissionSplit(adm) {
   return parts.join(" · ");
 }
 
-function laneRow(name, chooser, counts) {
+function decisionPoolLabel(row) {
+  if (!row || !row.pool_label) return null;
+  const unlabelled = !row.account_by || row.account_by === "single_account" || row.account_by === "not_recorded";
+  if (unlabelled) {
+    if (row.pool === "agy:gemini" || row.pool_label === "AGY Gemini") return "Gemini (unspecified account)";
+    if (row.pool === "agy:claude_gpt" || row.pool_label === "AGY Claude/GPT") return "Gemini (Claude/GPT, unspecified account)";
+  }
+  return poolDisplayLabel(row.pool_label);
+}
+
+function laneRow(name, chooser, counts, laneRows = null) {
   const adm = counts.admission || {};
   const chooserSplit = Object.entries(counts.by_account_chooser || {})
     .map(([key, n]) => `${escapeHtml(ACCOUNT_BY[key] || key.replaceAll("_", " "))} ${n}`).join(" · ") || "no subscription account";
   const checked = (adm.admitted || 0) + (adm.deferred || 0) + (adm.refused || 0) + (adm.forced || 0) + (adm.unknown || 0);
   const totalCount = countOrUnknown(counts.total);
-  const poolValues = counts.by_pool && typeof counts.by_pool === "object" && !Array.isArray(counts.by_pool)
-    ? Object.values(counts.by_pool)
-    : null;
+  const byPoolValid = Boolean(counts.by_pool && typeof counts.by_pool === "object" && !Array.isArray(counts.by_pool));
+  const poolValues = byPoolValid ? Object.values(counts.by_pool) : null;
   const poolTotal = poolValues && poolValues.every(v => typeof v === "number" && Number.isFinite(v))
     ? poolValues.reduce((n, v) => n + v, 0)
     : "unknown";
+  let poolSplit;
+  if (byPoolValid && Array.isArray(laneRows) && typeof counts.total === "number" && laneRows.length === counts.total) {
+    const displayCounts = {};
+    for (const row of laneRows) {
+      const label = decisionPoolLabel(row) || "pool not recorded";
+      displayCounts[label] = (displayCounts[label] || 0) + 1;
+    }
+    poolSplit = topCounts(displayCounts, 4);
+  } else {
+    poolSplit = topCounts(counts.by_pool, 4, poolDisplayLabel);
+  }
   const admittedCount = countOrUnknown(adm.admitted);
   const liveCount = countOrUnknown(counts.live);
   return [
     `<div class="lane">${name}<small>${totalCount} dispatches</small></div>`,
     stage(chooser, totalCount, topCounts(counts.by_model)),
-    stage(`Account: ${chooserSplit}`, poolTotal, topCounts(counts.by_pool, 4, poolDisplayLabel)),
+    stage(`Account: ${chooserSplit}`, poolTotal, poolSplit),
     stage("Admission: host and pool limits", `${admittedCount} <small class="ok">admitted</small>`, admissionSplit(adm),
       checked ? "" : "unchecked"),
     stage("Ran", `${liveCount} <small>running or starting</small>`,
@@ -204,11 +224,14 @@ function renderFlow(data) {
     return `<p class="warn">Recent decisions are ${escapeHtml(unknownSince(recent.as_of, recent.reason))}; no counts are shown.</p>`;
   }
   const counts = recent.counts || {};
+  const decisions = Array.isArray(recent.decisions) ? recent.decisions : null;
+  const briefRows = decisions ? decisions.filter(row => row && row.kind !== "review") : null;
+  const resolverRows = decisions ? decisions.filter(row => row && row.kind === "review") : null;
   const flow = '<div class="flow" role="group" aria-label="Routing flow for writes and for reviews: who picks the model, which account pays, admission, what ran">'
     + '<div class="flow-head"></div><div class="flow-head">1 · Who picks the model</div><div class="flow-head">2 · Which account pays</div>'
     + '<div class="flow-head">3 · Admission (writes only)</div><div class="flow-head">4 · What ran</div>'
-    + laneRow("Writes and other work", "The brief (CTO or lead) names the model", counts.brief || {})
-    + laneRow("Reviews", "The dispatch names the reviewer (the resolver's pick is not recorded on the task)", counts.resolver || {})
+    + laneRow("Writes and other work", "The brief (CTO or lead) names the model", counts.brief || {}, briefRows)
+    + laneRow("Reviews", "The dispatch names the reviewer (the resolver's pick is not recorded on the task)", counts.resolver || {}, resolverRows)
     + "</div>";
   const windowNote = `<p class="muted">${countOrUnknown(recent.total)} decisions started since ${escapeHtml(utc(Date.parse(recent.as_of) - (recent.window_s || 86400) * 1000))}.</p>`;
   return recentNote(data) + flow + windowNote;
@@ -243,8 +266,9 @@ function decisionRow(row) {
   const status = row.live ? "running" : row.status;
   const admission = row.admission || {};
   const statusClass = row.live ? "ok" : ["failed", "crashed", "timeout", "no_deliverable", "rate_limited"].includes(row.status) ? "bad" : "";
+  const chosenPool = decisionPoolLabel(row);
   const chosen = `${escapeHtml(row.model || "unknown model")}${row.effort ? ` <span class="muted">(${escapeHtml(row.effort)})</span>` : ""}`
-    + `<span class="why">${row.pool_label ? `on ${escapeHtml(poolDisplayLabel(row.pool_label))}` : "pool not recorded"}</span>`;
+    + `<span class="why">${chosenPool ? `on ${escapeHtml(chosenPool)}` : "pool not recorded"}</span>`;
   const by = `model: ${escapeHtml(MODEL_BY[row.model_by] || row.model_by)}`
     + `<span class="why">account: ${escapeHtml(ACCOUNT_BY[row.account_by] || (row.pool ? "not recorded" : "—"))}</span>`;
   const why = [admission.reason, row.substitution ? `substitution: ${row.substitution}` : null].filter(Boolean);
