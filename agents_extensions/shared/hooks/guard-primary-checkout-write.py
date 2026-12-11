@@ -81,10 +81,21 @@ no ``|``/``&`` follows it. The first element of an ``&&``/``||`` chain
 ``export``/``declare``/``typeset``/``readonly NAME=literal`` count as assignments.
 A value with whitespace is not known (an unquoted use would word-split).
 
+A top-level literal assignment between two ``&&`` operators (``a && S=/tmp/x && cp f "$S/"``)
+is known for the rest of that ``&&`` chain, pipelines included (#2497): a later element runs
+only after the assignment ran. It becomes unknown again at the first other control operator
+(``||``, ``;``, a newline, ``&``, a parenthesis), because a later statement may run after the
+chain stopped short of it.
+
+A command word whose expansion is fully known is classified exactly like its literal
+spelling (#2497): ``P=/usr/bin/python3; "$P" …`` runs a program, as ``/usr/bin/python3 …``
+would, while ``E=export; $E X=1`` binds X. A command word holding an unknown expansion or a
+pattern may name ``export``, ``source`` or any builtin, so it makes every variable unknown.
+
 Everything else makes the variable UNKNOWN for the rest of the command, and
 UNKNOWN shadows the inherited environment (no fallback — ``HOME``, ``TMPDIR`` and
 ``LU_TASK_SCRATCH`` included):
-an assignment inside an ``&&``/``||`` branch, ``if``/``case``/loop body, ``{ }``
+any other assignment inside an ``&&``/``||`` branch, ``if``/``case``/loop body, ``{ }``
 group, subshell / ``$(...)``, pipeline stage, background job or function;
 ``NAME+=``, ``NAME[i]=``, ``S=x cmd`` prefix assignments, ``${NAME:=x}``; a
 value from ``$(...)``/backticks/another unknown; ``read``, ``for``/``select``,
@@ -97,7 +108,8 @@ one literal value in the whole command.
 
 A path containing any unknown expansion is BLOCKED as
 ``unresolved_shell_variable``: the unknown value may be absolute, empty or hold
-``..``, so no literal prefix proves it stays out of the primary. ``git -C``
+``..``, so no literal prefix proves it stays out of the primary. The refusal names the
+first unknown expansion and an accepted way to write the same file (#2497). ``git -C``
 directories and git pathspecs follow the same rule. Inherited variables that the
 command never assigns (other than ``HOME``, ``TMPDIR`` and ``LU_TASK_SCRATCH``) are
 unknown too.
@@ -844,6 +856,9 @@ _STATEMENT_START = frozenset({"", ";", "\n"})
 _STATEMENT_END = frozenset({";", "\n", "&&", "||"})
 # After these a newline continues the list rather than starting a new statement.
 _CONTINUING_OPS = frozenset({"&&", "||", "|", "|&"})
+# Operators that keep an ``&&`` chain going: a command after them runs only if every
+# earlier ``&&`` element of the chain succeeded (a pipeline binds tighter than ``&&``).
+_CHAIN_OPS = frozenset({"&&", "|", "|&"})
 
 
 class ShellWord(str):
@@ -984,6 +999,8 @@ class _Expander:
         self.bindings: Bindings = {}
         self.values: dict[str, set[str]] = {}
         self.tainted: set[str] = set()
+        # Names bound by a literal assignment inside the current ``&&`` chain (#2497).
+        self.chain_bound: set[str] = set()
         self.frames: list[str] = []  # "paren" | "compound" | "case"
         self.paren_serial = 0
         self.poisoned = False  # unbalanced scope: nothing after is unconditional
@@ -1038,10 +1055,11 @@ class _Expander:
             self.bindings[name] = None
             self.tainted.add(name)
 
-    def _assign(self, token: str, *, unconditional: bool) -> None:
+    def _assign(self, token: str, *, unconditional: bool, chained: bool = False) -> None:
+        """Bind ``token``'s literal value when it always runs, or for the rest of its ``&&`` chain."""
         match = _ASSIGN_RE.match(token)
         name = match.group(1)
-        if match.group(2) or match.group(3) or not unconditional or self.ifs_changed:
+        if match.group(2) or match.group(3) or not (unconditional or chained) or self.ifs_changed:
             self._forget(name)
             return
         word = self._expand(token[match.end() :])
@@ -1053,6 +1071,18 @@ class _Expander:
             return
         self.values.setdefault(name, set()).add(str(word))
         self.bindings[name] = str(word)
+        if not unconditional:
+            self.chain_bound.add(name)
+
+    def _end_chain(self) -> None:
+        """A chain-scoped value is unknown once the chain ends: later code may run without it.
+
+        Not a taint: the value never changes inside the chain, and every later read already
+        sees the cleared binding (`_lookup` returns the current binding for stable names).
+        """
+        for name in self.chain_bound:
+            self.bindings[name] = None
+        self.chain_bound.clear()
 
     def _forget_leading_names(self, tokens: list[str]) -> None:
         for tok in tokens:
@@ -1133,9 +1163,10 @@ class _Expander:
         self.refusal = None
         if not body:
             return []
-        unconditional = (
-            not self.frames and not self.poisoned and prev_op in _STATEMENT_START and next_op in _STATEMENT_END
-        )
+        top_level = not self.frames and not self.poisoned
+        unconditional = top_level and prev_op in _STATEMENT_START and next_op in _STATEMENT_END
+        # ``a && S=x && b``: every later element of this ``&&`` chain runs only after S=x ran.
+        chained = top_level and prev_op == "&&" and next_op == "&&"
         lead = 0
         while lead < len(body) and _ASSIGN_RE.match(body[lead]):
             lead += 1
@@ -1147,7 +1178,7 @@ class _Expander:
             words = []
             for tok in body:
                 words.append(self._expand(tok))
-                self._assign(tok, unconditional=unconditional)
+                self._assign(tok, unconditional=unconditional, chained=chained)
             return words
 
         # Expansion sees the state from before this command's own effects.
@@ -1161,17 +1192,22 @@ class _Expander:
             self._forget(_ASSIGN_RE.match(tok).group(1))
         if any(frame.startswith("paren:") for frame in self.frames):
             self._forget_leading_names(body[lead:])
-        self._command_effects(body, unconditional=unconditional)
+        self._command_effects(body, words, unconditional=unconditional, chained=chained)
         return words
 
-    def _command_effects(self, body: list[str], *, unconditional: bool) -> None:
+    def _command_effects(self, body: list[str], words: list[ShellWord], *, unconditional: bool, chained: bool) -> None:
         cmd, idx = _command_word(body)
         args = body[idx + 1 :]
         if idx < len(body) and _DYNAMIC_NAME_RE.search(body[idx]):
-            # ``E=export; command $E X=1``: the raw command word is an expansion or a
-            # pattern, so it may name ``export``, ``source`` or any builtin that binds.
-            self._opaque()
-            return
+            word = words[idx]
+            if word.unresolved_at is not None or not word or _DYNAMIC_NAME_RE.search(word):
+                # ``command $E X=1`` with an unknown E: the raw command word is an expansion
+                # or a pattern, so it may name ``export``, ``source`` or any builtin that binds.
+                self._opaque()
+                return
+            # ``P=/usr/bin/python3; "$P" …`` (#2497): a fully known command word is classified
+            # exactly like its literal spelling, so ``E=export; $E X=1`` still binds X.
+            cmd = "." if word == "." else Path(word).name
         if _command_position(body)[2]:
             return
         if cmd in _OPAQUE_ASSIGNERS:
@@ -1182,7 +1218,8 @@ class _Expander:
                 return
             for tok in args:
                 if _ASSIGN_RE.match(tok):
-                    self._assign(tok, unconditional=unconditional and cmd in _BINDING_DECLARATIONS)
+                    binding = cmd in _BINDING_DECLARATIONS
+                    self._assign(tok, unconditional=unconditional and binding, chained=chained and binding)
                     continue
                 # A computed operand (``"$N=value"``) binds the name it expands to; an unknown
                 # one may bind any name.
@@ -1227,6 +1264,10 @@ class _Expander:
             elif tok == "\n" and prev_op in _CONTINUING_OPS:
                 continue
             self._operator(tok)
+            # A compound command or subshell opened inside the chain is one element of it:
+            # only an operator back at the top level ends the chain.
+            if self.poisoned or (not self.frames and tok not in _CHAIN_OPS and tok not in ("(", ")")):
+                self._end_chain()
             prev_op = tok
         return segments
 
@@ -3379,11 +3420,13 @@ def bash_git_write_intents(
     return intents
 
 
-def _block_git_mediated(summary: str, main_root: Path, reason: str) -> int:
+def _block_git_mediated(summary: str, main_root: Path, reason: str, word: str = "") -> int:
     if reason == _UnresolvedWrite.reason or reason.startswith("undecidable_"):
+        hint = _unresolved_hint(word)
         sys.stderr.write(
             f"BLOCKED by guard-primary-checkout-write: cannot resolve the Git write target "
             f"[{reason}] (issue #5396). Use a literal target and a known working directory.\n"
+            + (f"\n{hint}\n" if hint else "")
         )
         return 2
     sys.stderr.write(
@@ -3408,16 +3451,53 @@ def _block_git_mediated(summary: str, main_root: Path, reason: str) -> int:
 # ---------------------------------------------------------------------------
 
 
+_PARSE_FAILURE = "$__UNDECIDABLE_SHELL_PARSE__"  # `_tokenize` could not read the command
+_UNRESOLVED_REF_RE = re.compile(r"\$\{[^}]*\}?|\$[A-Za-z_][A-Za-z0-9_]*|\$[0-9@*#?$!-]|\$\(|`|\$\[|~[^/]*")
+
+
+def _unresolved_hint(word: str) -> str:
+    """Name a word's first unknown expansion and one accepted way to write the same file (#2497)."""
+    text = str(word)
+    at = getattr(word, "unresolved_at", None)
+    if at is None:
+        return ""
+    rest = text[at:]
+    if rest.startswith(_PARSE_FAILURE):
+        return (
+            "The guard could not parse this command (an unbalanced quote, or nesting deeper than it "
+            "reads), so it cannot tell which file the command writes. Fix the quoting or split the "
+            "command, and write to a literal path inside your task worktree or task scratch."
+        )
+    match = _UNRESOLVED_REF_RE.match(rest)
+    ref = match.group(0) if match else rest[:2]
+    if ref in ("$", "$(", "`", "$["):
+        # The parser keeps only a bare ``$`` for a quoted ``"$(...)"`` it reads separately.
+        ref = "a command substitution ($(...) or backticks) or another computed value"
+        example = ""
+    else:
+        name = re.match(r"\$\{?([A-Za-z_][A-Za-z0-9_]*)", ref)
+        value = f"<value of ${name.group(1)}>" if name else f"<value of {ref}>"
+        example = f", for example '{text[:at]}{value}{rest[len(ref) :]}'"
+    return (
+        f"The guard cannot resolve {ref} in this write target, so it cannot prove the file stays "
+        "outside the protected primary checkout. It knows a variable only after this same command "
+        'assigns it a literal value as its own statement (S=/abs/dir; ... > "$S/out") or earlier in '
+        'one && chain (S=/abs/dir && ... > "$S/out"), and $LU_TASK_SCRATCH, $TMPDIR and $HOME while '
+        "the command leaves them unchanged. Loop variables, $(...) output, conditional assignments, "
+        "other inherited variables, and every variable after eval, source or a command named by an "
+        "unknown variable stay unknown.\n"
+        f"Accepted: spell the path literally inside your task worktree or task scratch{example}."
+    )
+
+
 class _UnresolvedWrite:
     """Decision for a path whose location depends on an unknown shell value."""
 
     allowed = False
     reason = "unresolved_shell_variable"
-    message = (
-        "The write target depends on a shell value the guard cannot resolve. "
-        "Assign it with a literal value earlier in the same command "
-        '(S=/tmp/scratch; echo x > "$S/out.txt") or use a literal path.'
-    )
+
+    def __init__(self, word: str) -> None:
+        self.message = _unresolved_hint(word)
 
 
 class _UndecidableWrite:
@@ -3476,7 +3556,7 @@ def _bash_path_decision(word: str, base: str, wc, main_root: Path) -> object:
     path stays out of the primary checkout.
     """
     if getattr(word, "unresolved_at", None) is not None:
-        return _UnresolvedWrite()
+        return _UnresolvedWrite(word)
     reason = getattr(word, "decision_reason", None)
     if reason is not None:
         return _UndecidableWrite(reason, "Use a literal target and a known working directory.")
@@ -3788,8 +3868,11 @@ def _main(payload: dict | None) -> int:
                     return _block_uncertain("undecidable_git_global_option")
                 if intent.get("unsafe_paths"):
                     return _block_uncertain("undecidable_git_apply_unsafe_paths")
-                if any(getattr(option, "unresolved_at", None) is not None for option in options):
-                    return _block_git_mediated(summary, protected_roots[0], reason="unresolved_shell_variable")
+                unresolved = [option for option in options if getattr(option, "unresolved_at", None) is not None]
+                if unresolved:
+                    return _block_git_mediated(
+                        summary, protected_roots[0], reason="unresolved_shell_variable", word=unresolved[0]
+                    )
                 segment_cwd = intent.get("segment_cwd", cwd)
                 if not isinstance(segment_cwd, str):
                     return _block_uncertain("undecidable_git_cwd_after_cd")
@@ -3812,14 +3895,14 @@ def _main(payload: dict | None) -> int:
                         for base in output_bases:
                             decision = _bash_path_decision(raw, base, wc, intent_root)
                             if not decision.allowed:
-                                return _block_git_mediated(summary, intent_root, reason=decision.reason)
+                                return _block_git_mediated(summary, intent_root, reason=decision.reason, word=raw)
                     if not wc.is_protected_branch(intent_root):
                         continue
                     if intent.get("kind") == "worktree_remove":
                         for raw in intent.get("paths") or []:
                             decision = _bash_path_decision(raw, str(git_cwd), wc, intent_root)
                             if not decision.allowed:
-                                return _block_git_mediated(summary, intent_root, reason=decision.reason)
+                                return _block_git_mediated(summary, intent_root, reason=decision.reason, word=raw)
                         continue
                     # Git mutates the work tree, not its cwd: a cwd inside a dispatch
                     # worktree can still select the primary (`--work-tree`), and a
@@ -3857,7 +3940,7 @@ def _main(payload: dict | None) -> int:
                             return _block_git_mediated(summary, intent_root, reason="git_pathspec_magic")
                         decision = _bash_path_decision(raw, str(git_cwd), wc, intent_root)
                         if not decision.allowed:
-                            return _block_git_mediated(summary, intent_root, reason=decision.reason)
+                            return _block_git_mediated(summary, intent_root, reason=decision.reason, word=raw)
         except Exception:
             return _block_uncertain("undecidable_git_target")
 
