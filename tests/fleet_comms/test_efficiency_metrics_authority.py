@@ -1242,9 +1242,11 @@ def test_metrics_and_detail_share_canonical_seat_keys_while_preserving_prometheu
             assert resp.json()["filters"]["seat"] == seat_key
             assert all(row["recipient"] == seat_key for row in resp.json()["deliveries"])
 
-        # F11 & F12: when the external roster disappears, /api/comms/v1/dead-letters must fail closed
-        # with roster_unavailable before checking unknown_seat (for both saved external and surviving
-        # driver seat filters), and /api/comms/v1/metrics must report owned roster_unavailable coverage.
+        # F11, F12 & F15: when the external roster disappears, both /api/comms/v1/dead-letters
+        # and /api/fleet/deliveries reconciliation modes (window_by=dead_letter, window_by=event)
+        # must fail closed with roster_unavailable and fleet-comms coverage before checking
+        # unknown_seat (for both saved external and surviving driver seat filters), and
+        # /api/comms/v1/metrics must report owned roster_unavailable coverage.
         roster.unlink()
         for saved_seat in ("eggbot", "cto", "other", None):
             params = {"since": "24h", "until": observed_at}
@@ -1259,6 +1261,21 @@ def test_metrics_and_detail_share_canonical_seat_keys_while_preserving_prometheu
             assert outage_body["coverage"]["complete"] is False, saved_seat
             assert outage_body["coverage"]["reason"] == "roster_unavailable", saved_seat
             assert outage_body["coverage"]["owner"] == "fleet-comms", saved_seat
+            for mode in ("dead_letter", "event"):
+                fleet_outage = client.get(
+                    "/api/fleet/deliveries",
+                    params={**params, "window_by": mode},
+                )
+                assert fleet_outage.status_code == 200, (mode, saved_seat)
+                fleet_body = fleet_outage.json()
+                assert fleet_body["availability"] == "roster_unavailable", (mode, saved_seat)
+                assert fleet_body["total"] is None, (mode, saved_seat)
+                assert fleet_body["deliveries"] == [], (mode, saved_seat)
+                assert fleet_body["coverage"] == {
+                    "complete": False,
+                    "reason": "roster_unavailable",
+                    "owner": "fleet-comms",
+                }, (mode, saved_seat)
         state_helpers.cache_invalidate()
         metrics_outage = client.get("/api/comms/v1/metrics").json()
         assert metrics_outage["coverage"] == {

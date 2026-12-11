@@ -136,26 +136,41 @@ errors fail closed with `total: null`, `dead_letters: []`,
 unrecognized IDs similarly set `coverage.complete: false` with
 `undated_dead_letters_excluded` or `unrecognized_event_id`.
 
+To reconcile unresolved delivery dead-letter totals on **both SQLite and
+PostgreSQL**, query `GET /api/comms/v1/dead-letters` with
+`subject_kind=delivery`, the metric's exact `since` (`24h` or `7d`),
+`until=<observed_at>`, and `include_cleanup=false` (default), starting at
+`offset=0` without `event_set_version` and reusing page 0's returned
+`event_set_version` on subsequent pages (`offset > 0`). Always pass `since`
+explicitly (because `since` defaults to `7d`, omitting it when reconciling the
+`24h` metric selects a wider 7-day window).
+
 To cross-check delivery rows under **SQLite only** (`GET /api/fleet/deliveries`
 disables PostgreSQL reads and returns `availability:
-"authority_unsupported_component"` with `total: null` under PostgreSQL):
+"authority_unsupported_component"`, `total: null`, and in reconciliation modes
+`coverage.owner: "fleet-comms"` under PostgreSQL):
 
 - Default `window_by=created` preserves the dashboard creation-cohort view
   while exposing `dead_lettered_at` and `dead_letter_cause` on every row.
-- Pass `window_by=dead_letter` with matching `since`, `until` and optional
-  `seat` (including `seat=other`) to filter linked delivery dead letters —
-  including `worker_failed` rows in state `failed` — strictly on
-  `authority_dead_letters.created_at` (matching `/api/comms/v1/metrics` and
-  `/api/comms/v1/dead-letters`). If `authority_dead_letters` is absent,
-  `window_by=dead_letter` fails closed with `availability: "table_missing"`.
+- Pass `window_by=dead_letter` with matching `since` (`24h` or `7d`), `until`
+  and optional `seat` (including `seat=other`) as a raw delivery row
+  cross-check filtered strictly on `authority_dead_letters.created_at`
+  (including `worker_failed` rows in state `failed`). Its raw `total`
+  **includes both expected cleanup causes** (`expired_by_cleanup` and
+  `recipient_settled`), so it reconciles against
+  `GET /api/comms/v1/dead-letters?subject_kind=delivery&since=<window>&until=<observed_at>&include_cleanup=true`
+  (not against unresolved `include_cleanup=false` totals when expected cleanup
+  rows are present). If `authority_dead_letters` is absent,
+  `window_by=dead_letter` fails closed with `availability: "table_missing"`,
+  `total: null` and `coverage.owner: "fleet-comms"`.
 - Pass `window_by=event&state=failed` with matching `since` and `until` to
   reconcile `failed_deliveries` on delivery completion time (`completed_at` /
   `updated_at`).
-
-Under **PostgreSQL**, reconcile delivery dead letters via
-`GET /api/comms/v1/dead-letters?subject_kind=delivery` starting at `offset=0`
-with `until=<observed_at>` and paging with that filtered query's returned
-`event_set_version`.
+- In both reconciliation modes (`window_by=dead_letter` and `window_by=event`),
+  roster unavailability is checked before validating `seat`, failing closed
+  with HTTP 200, `availability: "roster_unavailable"`, `total: null` and
+  `coverage: {"complete": false, "reason": "roster_unavailable", "owner":
+  "fleet-comms"}` for every seat filter.
 
 ## Alert integration
 
