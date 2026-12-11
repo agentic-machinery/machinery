@@ -2667,43 +2667,6 @@ def _meter_rate_limited(record: Mapping[str, Any], meter: str, now: datetime) ->
     return {subscription_meter("agy", model=model) for model in models} == {meter}
 
 
-_CODEX_CREDIT_LANES: dict[str, str] = {"codex:a": "codex", "codex:b": "codex:b"}
-
-
-def _codex_credit_relief(
-    meter: str,
-    record: Mapping[str, Any],
-    budget: Mapping[str, Any],
-    now: datetime,
-    *,
-    model: str | None = None,
-) -> bool:
-    """True when a Codex subscription meter's verified credit balance covers an exhausted or near-cap plan window."""
-    lane = _CODEX_CREDIT_LANES.get(meter)
-    if lane is None:
-        return False
-    from lu_machinery.fleet import credit_lane
-
-    published = record.get("credit")
-    if not isinstance(published, Mapping) or published.get("state") != credit_lane.CREDIT_BALANCE_PRESENT:
-        return False
-    published_dict = dict(published)
-    if not credit_lane.allowlist_applies(published_dict):
-        return False
-    snapshot_stale = credit_lane.snapshot_freshness(_mapping(budget.get("diagnostics")))[0] == credit_lane.STALE
-    relief = credit_lane.published_credit_relief(
-        lane,
-        published_dict,
-        model,
-        now=now,
-        record=record,
-        snapshot_stale=snapshot_stale,
-    )
-    if relief is None or relief.get("state") != credit_lane.CREDIT_BALANCE_PRESENT:
-        return False
-    return bool(relief.get("model_allowed"))
-
-
 def _meter_defer(
     meter: str,
     budget: Mapping[str, Any] | None,
@@ -2821,7 +2784,7 @@ def _meter_reading(
         return "fresh", runtime_defer
     status = record.get("status")
     if status in ("exhausted", "pool_exhausted") or remaining == 0:
-        if _codex_credit_relief(meter, record, budget, now, model=model):
+        if credit_lane.codex_credit_relief(meter, record, _mapping(budget.get("diagnostics")), model=model, now=now):
             return "fresh", None
         return "fresh", MeterDefer.EXHAUSTED
     pool = _pool_verdict(meter, budget)
@@ -2831,7 +2794,7 @@ def _meter_reading(
         return "fresh", MeterDefer.CTO_RESERVE
     # The producer's near_cap label is advisory. Admission uses the measured allowance.
     if remaining < credit_lane.CODING_ADMISSION_MIN_REMAINING_PCT:
-        if _codex_credit_relief(meter, record, budget, now, model=model):
+        if credit_lane.codex_credit_relief(meter, record, _mapping(budget.get("diagnostics")), model=model, now=now):
             return "fresh", None
         return "fresh", MeterDefer.NEAR_CAP
     return "fresh", None

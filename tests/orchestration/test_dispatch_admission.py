@@ -865,6 +865,100 @@ def _codex_credit_budget(
     }
 
 
+@pytest.mark.parametrize(
+    ("credit_case", "eligible"),
+    [
+        ("verified", True),
+        ("scheduler_exhausted", True),
+        ("verified_second_account", True),
+        ("other_accounts_credit", False),
+        ("stale_fetch", False),
+        ("stale_raw_fetch", False),
+        ("missing_publication", False),
+        ("missing_balance", False),
+        ("unverified", False),
+        ("zero_balance", False),
+        ("negative_balance", False),
+        ("inactive_allowlist", False),
+        ("recent_rate_limit", False),
+    ],
+)
+def test_exhausted_codex_review_and_dispatch_agree_on_credit_evidence(
+    credit_case, eligible, tmp_path, probe, monkeypatch,
+):
+    """Rejecting verified credits, trusting unusable credits, or bypassing a reserved review bucket."""
+    from lu_machinery.fleet import credit_lane
+    from lu_machinery.review.capacity import review_capacity_action
+    from lu_machinery.review.reviewer_resolver import REVIEW_CANDIDATES, ResolverInputs, resolve_reviewer
+    from tests.claude_route_accounts import HOST_ACCOUNT
+
+    now = datetime.now(UTC)
+    second_account = credit_case in {"verified_second_account", "other_accounts_credit"}
+    meter = "codex:b" if second_account else "codex:a"
+    candidate = REVIEW_CANDIDATES["openai_frontier_b" if second_account else "openai_frontier"]
+    model = candidate.concrete_model
+    budget = _codex_credit_budget(now, meter=meter)
+    row = budget["codex_accounts"][meter]
+    match credit_case:
+        case "scheduler_exhausted":
+            row["scheduler"] = {"quota_remaining_pct": 0.0, "quota_stale": False}
+            budget["review_capacity_exclusions"] = {
+                candidate.name: "Codex subscription allowance exhausted (0% scheduler quota remaining)",
+            }
+        case "other_accounts_credit":
+            del row["credit"]
+            budget["agents"] = _codex_credit_budget(now)["agents"]
+        case "stale_fetch":
+            row["credit"]["evidence"]["credit_fetched_at"] = (now - timedelta(hours=1)).isoformat()
+        case "stale_raw_fetch":
+            row["codexbar"]["fetched_at"] = (now - timedelta(hours=1)).isoformat()
+        case "missing_publication":
+            del row["credit"]
+        case "missing_balance" | "zero_balance" | "negative_balance":
+            balance = {"missing_balance": None, "zero_balance": 0.0, "negative_balance": -1.0}[credit_case]
+            row["credit_balance"] = row["codexbar"]["credit_balance"] = balance
+        case "unverified":
+            row["credit"]["state"] = "credits_unverified"
+        case "inactive_allowlist":
+            row["credit"]["allowlist_applies"] = False
+
+    rate_limited = credit_case == "recent_rate_limit"
+    monkeypatch.setattr(credit_lane, "read_recent_rate_limits", lambda *_a, **_k: {
+        "count": int(rate_limited),
+        "last_rate_limited_at": now.isoformat() if rate_limited else None,
+        "unreadable": {"total": 0},
+    })
+    decision = adm.evaluate(
+        "workspace-write", tmp_path / "tasks", thresholds=_LIMITS, pid_alive=lambda _pid: True,
+        meter=meter, meter_budget=budget, agent="codex", model=model, now=now,
+    )
+    inputs = ResolverInputs(
+        author_model="claude-opus-5-5", risk="medium", review_profile="code",
+        routing_snapshot=budget, claude_account=HOST_ACCOUNT,
+    )
+    ladder = ((candidate,),)
+    result = resolve_reviewer(inputs, ladder=ladder)
+    blocked, _ = review_capacity_action("codex", row, budget["diagnostics"], model, codex_meter=meter)
+    assert decision.admitted is eligible
+    assert blocked is not eligible
+    assert (result.selected is not None) is eligible
+    if eligible:
+        assert result.selected.name == candidate.name
+        assert result.selected.quota_bucket == meter
+        assert result.selected.credit["state"] == "credit_balance_present"
+        assert result.selected.credit["model_allowed"] is True
+        assert result.selected.credit["draw"] == credit_lane.DRAW_NOT_VERIFIED
+    else:
+        assert decision.meter.defer == adm.MeterDefer.EXHAUSTED
+        assert "allowance exhausted" in result.trace[0].reason
+        assert result.trace[0].credit is None
+    if credit_case == "scheduler_exhausted":
+        reserved = resolve_reviewer(inputs, ladder=ladder, excluded_quota_buckets=frozenset({meter}))
+        assert reserved.selected is None
+        assert reserved.fail_closed_reason is None
+        assert "already reserved by an active formal review" in reserved.trace[0].reason
+
+
 def test_codex_credit_balance_admits_exhausted_and_near_cap_and_defers_other_credit_states(
     tmp_path, probe, monkeypatch,
 ):
