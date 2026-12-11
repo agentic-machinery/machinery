@@ -741,6 +741,7 @@ def test_accounting_projection_survives_task_cache_restart_and_upgrade(tmp_path,
     conn.commit()
     conn.close()
     delegate_router._TASK_STATE_CACHE.clear()
+    monkeypatch.setattr(delegate_router, "_LAST_TASKS_DIR_STR", "")
     assert_rows()
     # Entries from the old schema lack projections and must reload real tasks.
     conn = delegate_router._init_task_cache_db(delegate_router._task_cache_db_path(str(tasks_dir)), ctx)
@@ -749,6 +750,7 @@ def test_accounting_projection_survives_task_cache_restart_and_upgrade(tmp_path,
     conn.close()
     assert delegate_router._load_task_cache_from_db(str(tasks_dir), ctx) == {}
     delegate_router._TASK_STATE_CACHE.clear()
+    monkeypatch.setattr(delegate_router, "_LAST_TASKS_DIR_STR", "")
     assert_rows()
 
 
@@ -769,6 +771,7 @@ def test_agy_account_allowlisted_on_task_list_and_rebuilt_from_v3_index(tmp_path
         "status": "done", "started_at": "2026-12-11T10:01:00Z", "finished_at": "2026-12-11T10:06:00Z",
     }), encoding="utf-8")
     delegate_router._TASK_STATE_CACHE.clear()
+    monkeypatch.setattr(delegate_router, "_LAST_TASKS_DIR_STR", "")
 
     def _rows_by_id():
         _, listed = delegate_router._delegate_task_rows(ctx=ctx)
@@ -798,6 +801,7 @@ def test_agy_account_allowlisted_on_task_list_and_rebuilt_from_v3_index(tmp_path
     conn.commit()
     conn.close()
     delegate_router._TASK_STATE_CACHE.clear()
+    monkeypatch.setattr(delegate_router, "_LAST_TASKS_DIR_STR", "")
 
     upgraded_tasks, upgraded_recent = _rows_by_id()
     assert upgraded_tasks["agy-b"]["agy_account"] == "b"
