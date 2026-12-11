@@ -498,6 +498,81 @@ def test_a_dispatched_replacement_blocks_a_second_recovery(crash_budget, status)
         assert "provider_crash_recovery" not in admit(H3)
 
 
+# Editorial, gate and audit pins on unpushed candidate heads are not reviews of record (#2493).
+
+PINS = tuple(f"{index:040x}" for index in range(0x100, 0x105))
+
+
+def editorial_pin(tasks, index, head, **updates):
+    """A KubeDojo-style pin: read-only, the branch and an unpushed head, typed only by the author model."""
+    write_task(tasks, task_id=f"editorial-{index}", schema_version=2, mode="read-only", review_branch=BRANCH,
+               pinned_head=head, worktree_base_sha=head, review_author_model=CURRENT_SOL,
+               reply="Editorial pass: two citations need fixes.", **updates)
+
+
+def test_editorial_pins_on_unpushed_heads_leave_the_review_of_record_its_budget(crash_budget, monkeypatch, tmp_path):
+    """Defect class (#2493): seat-only editorial pins on unpushed heads spend the branch's review-of-record budget."""
+    tasks = tmp_path / "tasks"
+    for index, head in enumerate(PINS, start=1):
+        editorial_pin(tasks, index, head)
+    # The PR's review of record at its head: the two recorded rounds are its only charged heads.
+    admission = crash_budget.check(NEXT)
+    assert (admission["reviewed_heads"], admission["unrecorded_rounds"], admission["rounds_used"]) == (2, [], 2)
+    assert crash_budget.admit(NEXT) is None
+    # One more editorial on the branch while it has no open PR: the refusal that stopped turn-kd-44.
+    monkeypatch.setattr(recorder, "_run_json", lambda *_: [])
+    assert recorder.dispatch_budget_check(REPOSITORY, number=None, branch=BRANCH, head="6" * 40,
+                                          task_root=tasks) is None
+
+
+@pytest.mark.parametrize("research_role", [None, "review", "reviewer"])
+def test_a_review_of_record_still_charges_its_head_beside_the_author_model(crash_budget, tmp_path, research_role):
+    """Defect class (#2493): dropping the author model from review typing also uncharges a real review of record."""
+    tasks = tmp_path / "tasks"
+    write_task(tasks, task_id="round-3", schema_version=2, mode="read-only", review_branch=BRANCH, pinned_head=H3,
+               worktree_base_sha=H3, review_author_model=CURRENT_SOL, review_profile="code",
+               research_role=research_role, reply="VERDICT: REQUEST_CHANGES")
+    for check in (crash_budget.check, crash_budget.admit):
+        with pytest.raises(recorder.RecordError, match="REVIEW_BUDGET_EXHAUSTED"):
+            check(NEXT)
+
+
+def test_the_pr_refusal_names_reviews_of_record_and_uncharged_runs_of_other_roles(crash_budget, tmp_path):
+    """Defect class (#2493): a budget refusal hides which charged heads were reviews of record and which runs were not."""
+    tasks = tmp_path / "tasks"
+    write_task(tasks, task_id="round-3", worktree_base_sha=H3, review_mode="cross_family",
+               reply="VERDICT: REQUEST_CHANGES", started_at="2026-09-23T09:03:00+00:00")
+    editorial_pin(tasks, 1, PINS[0])
+    editorial_pin(tasks, 2, PINS[1], research_role="review")
+    for check in (crash_budget.check, crash_budget.admit):
+        with pytest.raises(recorder.ReviewBudgetExhausted) as refused:
+            check(NEXT)
+        message = str(refused.value)
+        assert message.startswith("REVIEW_BUDGET_EXHAUSTED: PR #42 already has verdicts at 3 heads")
+        assert (f"charged heads, each by a review of record: {H1[:12]} (round-1); {H2[:12]} (round-2); "
+                f"{H3[:12]} (round-3); runs of other roles, not charged: "
+                f"editorial-1 at {PINS[0][:12]}, editorial-2 at {PINS[1][:12]}") in message
+
+
+def test_the_branch_refusal_names_reviews_of_record_and_uncharged_runs_of_other_roles(monkeypatch, tmp_path):
+    """Defect class (#2493): a branch-only refusal counts pins as rounds or does not name the charged reviews."""
+    tasks = tmp_path / "tasks"
+    for index, head in enumerate((H1, H2, H3), start=1):
+        write_task(tasks, task_id=f"round-{index}", schema_version=2, mode="read-only", review_branch=BRANCH,
+                   pinned_head=head, worktree_base_sha=head, review_author_model=CURRENT_SOL, review_profile="code",
+                   reply="VERDICT: REQUEST_CHANGES")
+    for index, head in enumerate(PINS, start=1):
+        editorial_pin(tasks, index, head)
+    monkeypatch.setattr(recorder, "_run_json", lambda *_: [])
+    with pytest.raises(recorder.RecordError) as refused:
+        recorder.dispatch_budget_check(REPOSITORY, number=None, branch=BRANCH, head=NEXT, task_root=tasks)
+    message = str(refused.value)
+    assert message.startswith(f"REVIEW_BUDGET_EXHAUSTED: branch {BRANCH} has 3 charged or reserved heads and no open PR")
+    pins = ", ".join(f"editorial-{index} at {head[:12]}" for index, head in enumerate(PINS, start=1))
+    assert (f"charged heads, each by a review of record: {H1[:12]} (round-1); {H2[:12]} (round-2); "
+            f"{H3[:12]} (round-3); runs of other roles, not charged: {pins}; budget end is never approval") in message
+
+
 # 4. Security refusals.
 
 

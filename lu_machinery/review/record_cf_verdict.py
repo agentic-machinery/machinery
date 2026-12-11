@@ -3217,23 +3217,31 @@ def review_dispatch_typed(record: Mapping[str, Any]) -> bool:
     )
 
 
+# Review flags that only choose a seat: the author model a cross-family reader must avoid. Editorial, gate
+# and audit pins on unpushed candidate heads pass it alone to get a cross-family reader (#2493).
+SEAT_ONLY_REVIEW_FLAGS = frozenset({"review_author_model"})
+
+
 def is_pr_review_dispatch(record: Mapping[str, Any]) -> bool:
     """Whether a review task record is a PR review dispatch, which charges or reserves a PR review round.
 
     The role is the dispatch's own review typing (:func:`review_dispatch_typed`), never its text: a version 2
     record (the dispatcher's) stores each review flag it was given (#2404). A version 2 run typed as a review
     by research metadata alone (``research_role`` reviewer, as a lesson check dispatched against a PR head)
-    is not a PR review round (#2400). A run whose explicit role is not a review (:func:`review_role_excluded`)
-    is not one at any version, whatever flags it carries, because the lineage ledger never selects it. A record
-    of any other version cannot prove it lacks a role, so it stays a round (fail closed). :func:`record`
-    publishes no verdict for a run that is not one, so such a run never becomes a review of record and the
-    lineage gate may skip it while nothing of its own is published (#2404).
+    is not a PR review round (#2400), and neither is one typed only by a seat-choosing flag
+    (:data:`SEAT_ONLY_REVIEW_FLAGS`), as an editorial pin on an unpushed head (#2493). A review of record
+    names its PR or review settings (``pr``, ``review_profile``, ``review_mode``, ``require_review_verdict``
+    and the others :func:`review_dispatch_typed` reads). A run whose explicit role is not a review
+    (:func:`review_role_excluded`) is not one at any version, whatever flags it carries, because the lineage
+    ledger never selects it. A record of any other version cannot prove it lacks a role, so it stays a round
+    (fail closed). :func:`record` publishes no verdict for a run that is not one, so such a run never becomes
+    a review of record and the lineage gate may skip it while nothing of its own is published (#2404).
     """
     if review_role_excluded(record):
         return False
     if record.get("schema_version") != 2:
         return True
-    return review_dispatch_typed(record)
+    return review_dispatch_typed({name: value for name, value in record.items() if name not in SEAT_ONLY_REVIEW_FLAGS})
 
 
 def _budget_review_records(task_root: Path, repository: str) -> list[tuple[Path, dict[str, Any]]]:
@@ -3245,13 +3253,48 @@ def _budget_review_records(task_root: Path, repository: str) -> list[tuple[Path,
     """
     from lu_machinery.review.review_lineage import review_records
 
-    return [
-        (path, record)
-        for path, record in review_records(task_root, repository=repository)
-        if record.get("mode") != "workspace-write"
+    return [(path, record) for path, record in review_records(task_root, repository=repository)
+            if _charges_budget(record)]
+
+
+def _charges_budget(record: Mapping[str, Any]) -> bool:
+    """Whether a lineage review record can charge or reserve a round (:func:`_budget_review_records`)."""
+    return (
+        record.get("mode") != "workspace-write"
         and record.get("review_mode", "cross_family") in {"cross_family", "red_team"}
         and is_pr_review_dispatch(record)
-    ]
+    )
+
+
+# Uncharged runs a refusal names before it summarizes the rest as a count.
+_UNCHARGED_LISTED = 10
+
+
+def _budget_roles(
+    task_root: Path, repository: str, *, number: int | None, branch: str | None, charged: Mapping[str, Sequence[str]]
+) -> str:
+    """Name a refused lineage's charged heads (reviews of record) and its uncharged runs of other roles (#2493).
+
+    The uncharged runs are the ones the lineage reader selects for this PR or branch that
+    :func:`_charges_budget` does not count: editorial, gate and audit pins, census and verifier runs typed
+    as reviews, and write runs. An unreadable ledger names them as unknown; the refusal stands either way.
+    """
+    from lu_machinery.review.review_lineage import LineageRefused, lineage_member, review_records
+
+    rounds = "; ".join(f"{head[:12]} ({', '.join(tasks)})" for head, tasks in sorted(charged.items())) or "none"
+    try:
+        records = review_records(task_root, repository=repository)
+    except LineageRefused:
+        others = "unknown (task ledger unreadable)"
+    else:
+        found = sorted(
+            f"{record.get('task_id') or path.stem} at {str(record.get('worktree_base_sha') or 'unknown')[:12]}"
+            for path, record in records
+            if lineage_member(record, number=number, branch=branch) and not _charges_budget(record)
+        )
+        extra = len(found) - _UNCHARGED_LISTED
+        others = (", ".join(found[:_UNCHARGED_LISTED]) + (f" and {extra} more" if extra > 0 else "")) or "none"
+    return f"charged heads, each by a review of record: {rounds}; runs of other roles, not charged: {others}"
 
 
 def _charging(
@@ -4876,7 +4919,7 @@ def record(
         # The lineage gate skips such a run while it has nothing published (review_lineage._pr_review_runs).
         raise RecordError(
             f"{NOT_A_PR_REVIEW_DISPATCH}: task {task_id} was not dispatched as a PR review (no PR or review "
-            "flag on its version 2 record); only a PR review dispatch records a verdict"
+            "flag other than the author model on its version 2 record); only a PR review dispatch records a verdict"
         )
     review_mode = review_mode if review_mode is not None else task.get("review_mode", "cross_family")
     if not isinstance(review_mode, str) or review_mode not in {"cross_family", "red_team"}:
@@ -5337,19 +5380,29 @@ def budget_check(
             sha=sha,
         )
     )
-    receipt = budget_admission(
-        repository=repository,
-        number=number,
-        branch=branch,
-        sha=sha,
-        budget=budget,
-        comments=comments,
-        login=login,
-        task_root=task_root,
-        review_root=review_root,
-        fetch=False,
-        charging=charging,
-    )
+    try:
+        receipt = budget_admission(
+            repository=repository,
+            number=number,
+            branch=branch,
+            sha=sha,
+            budget=budget,
+            comments=comments,
+            login=login,
+            task_root=task_root,
+            review_root=review_root,
+            fetch=False,
+            charging=charging,
+        )
+    except ReviewBudgetExhausted as exc:
+        exempt = charging().exemption
+        exempt_run = (exempt["task"], exempt["started"]) if exempt is not None else None
+        charged: dict[str, list[str]] = {head: list(tasks) for head, tasks in charging().rounds.items()}
+        for _, marker in _trusted_markers(comments, login):
+            if (marker["task"], marker["started"]) != exempt_run and marker["task"] not in charged.get(marker["sha"], []):
+                charged.setdefault(marker["sha"], []).append(marker["task"])
+        roles = _budget_roles(task_root, repository, number=number, branch=branch, charged=charged)
+        raise ReviewBudgetExhausted(f"{exc}; {roles}") from None
     _require_prior_outcomes(
         task_root, repository=repository, number=number, head=sha, comments=comments, login=login,
     )
@@ -5460,9 +5513,10 @@ def dispatch_budget_check(
     if head in heads and (number is None or not capability_candidates_only(runs, head)):
         return None
     if number is None:
+        roles = _budget_roles(task_root, repository, number=None, branch=branch, charged=heads)
         raise RecordError(
             f"REVIEW_BUDGET_EXHAUSTED: branch {branch} has {len(heads)} charged or reserved heads and no open PR; "
-            f"its budget is {budget} rounds; budget end is never approval, escalate instead"
+            f"its budget is {budget} rounds; {roles}; budget end is never approval, escalate instead"
         )
     return budget_check(repository, number, task_root=task_root, head=head)
 
