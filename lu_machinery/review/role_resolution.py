@@ -37,6 +37,25 @@ _ROUTE_FIELDS = frozenset({
     "requires_data_egress_policy", "domain_excluded_from", "advisory_only_for_author_families",
     "excluded_author_families_by_profile",
 })
+_BLOCKING_HEALTH: dict[str, int] = {"near_cap": 1, "unhealthy": 2}
+
+
+def _has_explicit_codex_account(invocation: str) -> bool:
+    return any(
+        token == "--codex-account" or token.startswith("--codex-account=")
+        for token in shell_split(invocation)
+    )
+
+
+def _launch_project_interpreter() -> str | None:
+    try:
+        from lu_machinery.common.repo_root import MachineryConfigError, project_interpreter
+    except ModuleNotFoundError:
+        return None
+    try:
+        return str(project_interpreter())
+    except (FileNotFoundError, MachineryConfigError):
+        return None
 
 
 def invocation_codex_account(invocation: str, *, resolve_default: bool = False) -> str:
@@ -218,7 +237,7 @@ def validate_role_catalog(catalog: dict[str, Any]) -> None:
         if not isinstance(name, str) or not _STABLE_NAME.fullmatch(name):
             raise ModelCatalogError("seat names must be stable functional identifiers")
         seat = _mapping(raw, f"seats.{name}")
-        if set(seat) - {"model_id", "bindings", "priority", "routes", "decision_reference", "qualification"}:
+        if set(seat) - {"model_id", "bindings", "priority", "routes", "decision_reference", "qualification", "fallback_seat"}:
             raise ModelCatalogError(f"seats.{name} contains unsupported fields")
         model_id = seat.get("model_id")
         if not isinstance(model_id, str) or model_id not in models:
@@ -290,6 +309,25 @@ def validate_role_catalog(catalog: dict[str, Any]) -> None:
                     raise ModelCatalogError(f"seats.{name}.{route_name} changes the legacy candidate {label!r}")
     if legacy_names != set(catalog["review_candidates"]):
         raise ModelCatalogError("seats must cover every legacy review candidate")
+    for name, seat in seats.items():
+        if "fallback_seat" not in seat:
+            continue
+        fallback_name = seat["fallback_seat"]
+        if not isinstance(fallback_name, str) or not fallback_name or fallback_name not in seats:
+            raise ModelCatalogError(f"seats.{name}.fallback_seat references unknown seat {fallback_name!r}")
+    for name, seat in seats.items():
+        if "fallback_seat" not in seat:
+            continue
+        primary_family = models[seat["model_id"]]["family"]
+        seen_chain = {name}
+        cur_fallback: str | None = seat["fallback_seat"]
+        while cur_fallback is not None:
+            if cur_fallback in seen_chain:
+                raise ModelCatalogError(f"seats.{name}.fallback_seat contains a cycle")
+            seen_chain.add(cur_fallback)
+            if models[seats[cur_fallback]["model_id"]]["family"] != primary_family:
+                raise ModelCatalogError(f"seats.{name}.fallback_seat must stay in the {primary_family!r} family")
+            cur_fallback = seats[cur_fallback].get("fallback_seat")
     for role, spec in roles.items():
         if not isinstance(role, str) or not _STABLE_NAME.fullmatch(role):
             raise ModelCatalogError("routing role names must be stable functional identifiers")
@@ -309,7 +347,16 @@ def validate_role_catalog(catalog: dict[str, Any]) -> None:
         risk = spec.get("risk")
         if risk is not None and (not isinstance(risk, str) or risk not in VALID_RISKS):
             raise ModelCatalogError(f"roles.{role} has unsupported risk")
-        for seat_name, route_name in selected:
+        selected_with_fallbacks = list(selected)
+        seen_role_seats = set(holders)
+        for seat_name in sorted(holders):
+            cur_fb: str | None = seats[seat_name].get("fallback_seat")
+            while cur_fb is not None:
+                if cur_fb not in seen_role_seats:
+                    seen_role_seats.add(cur_fb)
+                    selected_with_fallbacks.extend((cur_fb, fb_route) for fb_route in seats[cur_fb]["routes"])
+                cur_fb = seats[cur_fb].get("fallback_seat")
+        for seat_name, route_name in selected_with_fallbacks:
             seat = seats[seat_name]
             model_id = seat["model_id"]
             model = models[model_id]
@@ -420,9 +467,10 @@ def _resolve_role(
         "excluded_families",
         "pinned_model",
         "data_egress_policy",
+        "unavailable_models",
     }:
         raise ModelCatalogError("unsupported role context")
-    for key in ("required_capabilities", "excluded_seats", "excluded_families"):
+    for key in ("required_capabilities", "excluded_seats", "excluded_families", "unavailable_models"):
         if key in context:
             _strings(context[key], f"context.{key}", empty=True)
     if "isolation_required" in context and not isinstance(context["isolation_required"], bool):
@@ -432,6 +480,12 @@ def _resolve_role(
     pinned = context.get("pinned_model")
     if pinned is not None and canonical_model_id(pinned, catalog) is None:
         raise ModelCatalogError("context.pinned_model must name a concrete catalog identity")
+    unavailable_models: set[str] = set()
+    for raw_model in context.get("unavailable_models", []):
+        resolved_model = canonical_model_id(raw_model, catalog)
+        if resolved_model is None:
+            raise ModelCatalogError("context.unavailable_models must name concrete catalog identities")
+        unavailable_models.add(resolved_model)
     if health is None:
         normalized = {}
     else:
@@ -452,8 +506,7 @@ def _resolve_role(
     spec = catalog["roles"].get(role, {})
     while "role" in spec:
         spec = catalog["roles"][spec["role"]]
-    candidates = []
-    for seat_name, route_name in _select_routes(role, catalog):
+    def _build_candidate(seat_name: str, route_name: str, *, fallback_chain: bool = False) -> RoleCandidate:
         seat = catalog["seats"][seat_name]
         route = seat["routes"][route_name]
         model_id = seat["model_id"]
@@ -467,6 +520,8 @@ def _resolve_role(
             exclusions.append("subject_seat_excluded")
         if model["family"] in context.get("excluded_families", []):
             exclusions.append("subject_family_excluded")
+        if model_id in unavailable_models:
+            exclusions.append("model_unavailable")
         if not set(context.get("required_capabilities", [])) <= set(route.get("capabilities", [])):
             exclusions.append("required_capability_missing")
         if context.get("isolation_required") and "isolation" not in route.get("capabilities", []):
@@ -497,12 +552,27 @@ def _resolve_role(
             model["family"],
             *sorted(route.get("health_keys", [])),
         ]
-        if route["route"] == "codex" and health is not None:
-            account = invocation_codex_account(route["invocation"], resolve_default=True)
-            if account == "b-sub":
-                keys = [route.get("legacy_name"), "codex:b"]
-            elif account == "sub" and "codex:a" in normalized:
-                keys = [route.get("legacy_name"), "codex:a", *keys]
+        codex_account: str | None = None
+        if route["route"] == "codex":
+            has_explicit_pin = _has_explicit_codex_account(route["invocation"])
+            has_sibling_b_sub = any(
+                sibling["route"] == "codex"
+                and _has_explicit_codex_account(sibling["invocation"])
+                and invocation_codex_account(sibling["invocation"], resolve_default=False) == "b-sub"
+                for sibling_name, sibling in seat["routes"].items()
+                if sibling_name != route_name
+            )
+            if has_explicit_pin:
+                codex_account = invocation_codex_account(route["invocation"], resolve_default=False)
+            elif fallback_chain and has_sibling_b_sub:
+                codex_account = "sub"
+            elif health is not None:
+                codex_account = invocation_codex_account(route["invocation"], resolve_default=True)
+            if health is not None:
+                if codex_account == "b-sub":
+                    keys = [route.get("legacy_name"), "codex:b"]
+                elif codex_account == "sub" and "codex:a" in normalized:
+                    keys = [route.get("legacy_name"), "codex:a", *keys]
         elif route["route"] == "agy" and health is not None:
             from lu_machinery.agent_runtime.agy_accounts import DEFAULT_AGY_ACCOUNT, agy_pool
 
@@ -512,35 +582,95 @@ def _resolve_role(
                 keys = [route.get("legacy_name"), agy_pool(account, model_id)]
         health_key = next((key for key in keys if key in normalized), None)
         observed = normalized.get(health_key)
+        if health is not None and model_id in normalized:
+            model_observed = normalized[model_id]
+            if observed is None or (
+                _BLOCKING_HEALTH.get(model_observed, 0),
+                _role_health_rank(model_observed),
+            ) > (
+                _BLOCKING_HEALTH.get(observed, 0),
+                _role_health_rank(observed),
+            ):
+                health_key = model_id
+                observed = model_observed
+        if fallback_chain:
+            if observed == "unhealthy":
+                exclusions.append("route_unhealthy")
+            elif observed == "near_cap":
+                exclusions.append("route_near_cap")
         wire_id = model["routing_wire_ids"][route["transport"]]
         argv = shell_split(_expanded_route(seat, route, catalog["models"])["invocation"])
-        if purpose == "launch" and invocation_model(shell_join(argv)) is None:
-            argv.extend(["--model", wire_id])
+        if purpose == "launch":
+            if argv and argv[0] == ".venv/bin/python":
+                resolved_python = _launch_project_interpreter()
+                if resolved_python is not None:
+                    argv[0] = resolved_python
+                elif fallback_chain:
+                    exclusions.append("project_interpreter_unavailable")
+            if (
+                fallback_chain
+                and route["route"] == "codex"
+                and codex_account is not None
+                and not _has_explicit_codex_account(route["invocation"])
+            ):
+                insert_at = argv.index("--model") if "--model" in argv else len(argv)
+                argv[insert_at:insert_at] = ["--codex-account", codex_account]
+            if invocation_model(shell_join(argv)) is None:
+                argv.extend(["--model", wire_id])
         qualification = seat.get("qualification", {})
-        candidates.append(
-            RoleCandidate(
-                seat=seat_name,
-                route_name=route_name,
-                model_id=model_id,
-                family=model["family"],
-                route=route["route"],
-                transport=route["transport"],
-                wire_id=wire_id,
-                effort=route["effort"],
-                argv=tuple(argv),
-                legacy_label=route.get("legacy_name"),
-                decision_reference=seat["decision_reference"],
-                qualification_reference=qualification.get("reference"),
-                health=observed or "unknown",
-                health_rank=_role_health_rank(observed),
-                health_provenance={
-                    "snapshot_supplied": health is not None,
-                    "normalized_key": health_key,
-                    "diagnostic": "HEALTH_UNKNOWN" if observed is None else None,
-                },
-                exclusion_reasons=tuple(exclusions),
-            )
+        return RoleCandidate(
+            seat=seat_name,
+            route_name=route_name,
+            model_id=model_id,
+            family=model["family"],
+            route=route["route"],
+            transport=route["transport"],
+            wire_id=wire_id,
+            effort=route["effort"],
+            argv=tuple(argv),
+            legacy_label=route.get("legacy_name"),
+            decision_reference=seat["decision_reference"],
+            qualification_reference=qualification.get("reference"),
+            health=observed or "unknown",
+            health_rank=_role_health_rank(observed),
+            health_provenance={
+                "snapshot_supplied": health is not None,
+                "normalized_key": health_key,
+                "diagnostic": "HEALTH_UNKNOWN" if observed is None else None,
+            },
+            exclusion_reasons=tuple(exclusions),
         )
+
+    def _seat_unavailable(rows: list[RoleCandidate]) -> bool:
+        return bool(rows) and all(
+            "model_unavailable" in row.exclusion_reasons or row.health in {"unhealthy", "near_cap"}
+            for row in rows
+        )
+
+    selected_routes = _select_routes(role, catalog)
+    last_index = {seat_name: idx for idx, (seat_name, _) in enumerate(selected_routes)}
+    emitted_seats = {seat_name for seat_name, _ in selected_routes}
+    by_seat: dict[str, list[RoleCandidate]] = {}
+    candidates: list[RoleCandidate] = []
+    for idx, (seat_name, route_name) in enumerate(selected_routes):
+        has_fallback = bool(catalog["seats"][seat_name].get("fallback_seat"))
+        candidate = _build_candidate(seat_name, route_name, fallback_chain=has_fallback)
+        candidates.append(candidate)
+        by_seat.setdefault(seat_name, []).append(candidate)
+        if idx == last_index[seat_name]:
+            cur_rows = by_seat[seat_name]
+            fb_name: str | None = catalog["seats"][seat_name].get("fallback_seat")
+            while fb_name is not None and _seat_unavailable(cur_rows):
+                if fb_name in emitted_seats:
+                    break
+                emitted_seats.add(fb_name)
+                fb_rows = [
+                    _build_candidate(fb_name, fb_route, fallback_chain=True)
+                    for fb_route in catalog["seats"][fb_name]["routes"]
+                ]
+                candidates.extend(fb_rows)
+                cur_rows = fb_rows
+                fb_name = catalog["seats"][fb_name].get("fallback_seat")
     digest = hashlib.sha256(
         json.dumps(catalog, sort_keys=True, separators=(",", ":"), default=str).encode()
     ).hexdigest()

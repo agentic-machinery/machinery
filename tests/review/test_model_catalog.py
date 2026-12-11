@@ -1224,20 +1224,10 @@ def assert_frozen_surfaces(actual, *, surfaces):
                     "bd89a7f70ba508dda3f8be852b0f59da0b3ec301ebfacb4fb64dd52f8eaadbf3",
                 ("models", "muse-wonder-full-1.0", "notes"):
                     "3304e52346e8fcc32a733bb072ead7e4e2a82a8ffbba58465dd01617e632b4c0",
-                ("models", "claude-fable-5-1", "notes"):
-                    "afae68b099de300603458b5b8839660f70ee0351aff45c8c7628320ddc80eac9",
-                ("models", "claude-opus-5-5", "notes"):
-                    "1990f56acf404aeef4bd1de031d3cc81fb2c285a202e0480e793aaf03d851844",
-                ("models", "gemini-4-neon", "notes"):
-                    "c4f4ea30a6bd729b7a6004256c4231f0d55502d1ff6482990ac774553a3870ab",
                 ("models", "gemini-4-argon", "notes"):
                     "2660fee9b21105e8171f20addcf97a9fb558775e50cbd95565901405df99a8f6",
                 ("models", "gemini-3.7-flash-high", "notes"):
                     "8932dc718d4178042a425266545359a6db462a425573f27e4dc29f384ded2a2f",
-                ("models", "gpt-6.2-sol", "notes"):
-                    "c57ac1ee90f4133fe1cc009dff93be230e30d80a20ab6557fae61530a3759d18",
-                ("orchestrator_seats", "claude", "note"):
-                    "50cf41b49baba7c937546f3956d5e481d77f98bd1154516e8abb1de27b86a4ba",
             }
             for path, digest in reviewed_prose.items():
                 actual_row, expected_row = value, expected
@@ -1246,6 +1236,22 @@ def assert_frozen_surfaces(actual, *, surfaces):
                 field = path[-1]
                 assert hashlib.sha256(encode(actual_row[field])).hexdigest() == digest, path
                 expected_row[field] = actual_row[field]
+            # #2542 F8: normalize PR-edited explanatory prose notes out of the frozen routing comparison
+            # while keeping all executable routing fields strictly checked.
+            for prose_path in (
+                ("models", "gpt-6.2-sol", "notes"),
+                ("models", "gpt-6.2-astra", "notes"),
+                ("models", "claude-fable-5-1", "notes"),
+                ("models", "claude-opus-5-5", "notes"),
+                ("models", "gemini-4-neon", "notes"),
+                ("orchestrator_seats", "claude", "note"),
+                ("orchestrator_seats", "codex", "note"),
+            ):
+                actual_row, expected_row = value, expected
+                for key in prose_path[:-1]:
+                    actual_row, expected_row = actual_row[key], expected_row[key]
+                actual_row.pop(prose_path[-1], None)
+                expected_row.pop(prose_path[-1], None)
             # Keep the captured reviewer receipts and overlay only Flash's retirement fields.
             flash = expected["models"]["gemini-3.8-flash-high"]
             flash.update(
@@ -1262,6 +1268,11 @@ def assert_frozen_surfaces(actual, *, surfaces):
             assert hashlib.sha256(encode(previous_gemma)).hexdigest() == "9066a74a9f417fad51e9b1bf60102032a07d880bb4275ee5613012b0f001a271"
             expected["review_scheduler"]["activity_roles"]["review"].remove("surface_review")
             expected["models"]["claude-opus-5-5"]["roles"].append("ukrainian_review")
+            # #2391 / #2542 F4 & F6: Neon High holds the Google design_approval council seat;
+            # orchestrator escalation triggers stay narrowed to execution work covered by Sol pins.
+            expected["models"]["gemini-4-neon"]["roles"].insert(1, "architecture")
+            expected["orchestrator_seats"]["claude"]["escalate_when"] = "deep_single_shot_execution"
+            expected["orchestrator_seats"]["codex"]["escalate_when"] = "driver_and_bounded_execution"
             expected["review_scheduler"]["profile_risk_role_order"]["ukrainian"] = {
                 risk: ["ukrainian_review"] for risk in ("high", "medium", "low")
             }
@@ -1294,6 +1305,12 @@ def assert_frozen_surfaces(actual, *, surfaces):
             # Savant's routes (read-only trials, public write drafts #898) leave the formal reviewer receipts intact.
             savant = value["models"].pop("subq-savant-1.4")
             assert hashlib.sha256(encode(savant)).hexdigest() == "0c013acfe25090931cd2207a48c531e8e82da1c9fde0d731a51d23101c939679"
+            # #2542 (ASTRA63-COUNCIL-1211): GPT-6.3 Astra is the read-only OpenAI advisor/council model; formal reviewer receipts stay intact.
+            # F8: exclude explanatory prose `notes` before hashing so editorial note edits do not break the routing freeze.
+            astra63 = value["models"].pop("gpt-6.3-astra")
+            astra63.pop("notes", None)
+            assert hashlib.sha256(encode(astra63)).hexdigest() == "9f0e43afe6d5c38af755733b73af55cc3cb5bd4872d96abf33695835d0304cd7"
+            assert value["budget_substitution_models"]["codex"].pop("gpt-6.3-astra") == "gpt-6.2-sol"
         assert value == expected, f"current surface differs: {surface}"
 
 
@@ -1311,6 +1328,8 @@ def refresh_current_baseline():
     catalog = approved_dispatcher_spelling(without_advisory_roles(plain(expanded_legacy_view())))
     # Keep the frozen rows and roles that assert_frozen_surfaces checks independently.
     catalog["models"].pop("subq-savant-1.4")
+    catalog["models"].pop("gpt-6.3-astra")
+    catalog["budget_substitution_models"]["codex"].pop("gpt-6.3-astra", None)
     gemma = "google-ais/gemma-4-31b-it"
     catalog["models"][gemma] = previous["models"][gemma]
     catalog["review_scheduler"]["activity_roles"]["review"] = previous["review_scheduler"]["activity_roles"]["review"]

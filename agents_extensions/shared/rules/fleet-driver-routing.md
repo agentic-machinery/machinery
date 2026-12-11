@@ -17,7 +17,7 @@ attach tool-backed breadth evidence on handoff; missing card is a process defect
 only, PATH/tool outage already substituted) is allowed; silent single-seat
 marathons are not.
 
-**Escape:** The operator, or designated approval by the Opus 5.5, Sol 6.2 and Neon High council (`operator-expectations.md` item 12), may waive breadth for one named
+**Escape:** The operator, or designated approval by the Opus 5.5, GPT-6.3 Astra and Neon High council (`operator-expectations.md` item 12), may waive breadth for one named
 session with a written NOTE on the issue/handoff. Cannot become the default.
 
 **Review trigger:** when breadth report shows median driver breadth ≥3 agents
@@ -29,20 +29,23 @@ and ≥2 tiers for 14 consecutive days. A review does not expire the standing ru
 
 | Operator name | Catalog tier | Role | Examples (confirm live ids in `model_catalog.yaml`) |
 | --- | --- | --- | --- |
-| **Big brain / advisor** | `frontier_authority` | One-shot judgment, **briefs**, contested design; high-stakes CF of record only on an eligible route, never from an advisory turn | **claude-opus-5-5** (Opus 5.5) / **gpt-6.2-sol** (Sol 6.2 @ high); bounded envelopes use Sol only (§2) |
+| **Big brain / advisor** | `frontier_authority` | One-shot judgment, **briefs**, contested design; high-stakes CF of record only on an eligible route, never from an advisory turn | **claude-opus-5-5** (Opus 5.5) / **gpt-6.3-astra** (GPT-6.3 Astra @ high, #2542); bounded envelopes use Sol 6.2 only (§2) |
 | **Hard implement / practical** | `frontier_practical` | Autonomous multi-file when scope is clear; standard CF | **GPT-6.2 Sol @ high** (Codex coding/review), Claude Opus 5.5 for hard Claude-lane coding, Gemini 4 Hydrogen for well-defined work |
 | **Heap / volume** | `economical` / strong_efficient | Bounded routine implementation, scouting, and recon | **GPT-6 Luna @ high**, Flash-class, other volume seats |
 
-**Codex role boundary:** GPT-6.2 Sol (`gpt-6.2-sol`) @ `high` is the only Sol: the coding and
-review seat and, since operator 2026-09-29 (#9230), took over the former Astra advisory seat at `high`.
-Ordinary advice uses Opus 5.5 / Sol 6.2; Fable and the former Astra seat hold no advisory role (#9583).
+**Codex role boundary:** GPT-6.2 Sol (`gpt-6.2-sol`) @ `high` is the only Sol: the coding,
+review, Ukrainian and bounded-envelope seat. GPT-6.3 Astra (`gpt-6.3-astra`) @ `high` holds the
+OpenAI advisory, tough-problem/design and council seat (ASTRA63-COUNCIL-1211, #2542; read-only
+only, no formal review role; falls back to `gpt-6.2-sol` @ `high` when unavailable, never
+`gpt-6.2-astra`). Ordinary advice and design input use Opus 5.5 / GPT-6.3 Astra; Fable, retired `gpt-6-astra`
+and pin-only `gpt-6.2-astra` hold no advisory or council role (#9583, #2542).
 Luna @ `high` handles routine bounded work and scouting under the driver-brief or Sol-envelope contract (§2).
-`gpt-6-sol` remains retired and is not routable. Astra (`gpt-6-astra`) is routable only for the Codex red-team code-review exception for Sol-authored PRs until 2026-11-04T00:00Z (#10437). Designated approval remains separate
+`gpt-6-sol` remains retired and is not routable. Astra (`gpt-6-astra`) is retired and not routable. Designated approval remains separate
 from ordinary advice; do not spend advisory turns on ordinary implementation or review.
 
-**Standing routing preference (#9583, operator decision 2026-10-03):** advice, critique, review and
-design input use Opus 5.5 / Sol 6.2. Designated approval is given by the operator, or by
-the council of `claude-opus-5-5`, `gpt-6.2-sol` and `gemini-4-neon-high` (`operator-expectations.md` item 12) (#9616, #2391). Fable and the former Astra seat are not a last resort for any of these.
+**Standing routing preference (#9583, #2542):** advice and design input use Opus 5.5 / GPT-6.3 Astra;
+formal review stays on the review rotation (Opus 5.5 / Sol 6.2 / Neon High). Designated approval is given by the operator, or by
+the council of `claude-opus-5-5`, `gpt-6.3-astra` and `gemini-4-neon-high` (`operator-expectations.md` item 12) (#9616, #2391, #2542). Fable, retired `gpt-6-astra` and pin-only `gpt-6.2-astra` are not a last resort for any of these.
 
 Do **not** use an advisory seat on lockfiles, pointer publishes, rsync gates, or smoke
 `--limit 5` jobs.
@@ -98,7 +101,7 @@ stampede one hot lane.
 | **DeepSeek V4.1 Flash** | Latest `deepseek-v4.1-flash` coding through opencode | Direct DeepSeek API or OpenRouter with a named US provider allow-list; never private-repository content or secrets. Pro and older are retired. Review-of-record and Ukrainian work need measured evidence first. `lu_machinery/ai_agent_bridge/routing_guard.py` still refuses `openrouter/deepseek` until a named US provider allow-list exists. `ask-deepseek` remains consult-only for non-language work. |
 | **Kimi** | retired (OO-58, #11327) | do not dispatch; every Kimi id is refused |
 | **AGY Gemini** | agentic scripts; Ukrainian review uses `gemini-4-neon-high` with Sources MCP and VESUM | `gemini-4-hydrogen-medium` (work default, HYDROGEN-REPLACES-38) |
-| **Claude Sonnet** | routine judgment/CF | Opus 5.5 / Sol 6.2 for hard judgment; ~1 Claude driver |
+| **Claude Sonnet** | routine judgment/CF | Opus 5.5 / GPT-6.3 Astra for hard advice (Sol 6.2 for hard coding/review); ~1 Claude driver |
 
 **OpenRouter:** use only active catalog routes with their data and provider restrictions.
 
@@ -130,7 +133,7 @@ longer recommends the lane. Nothing is gated with a healthy plan window, with no
 balance (near cap without credits: unchanged), or on other lanes. Dispatch v2 requires an explicit `--model`. A broken policy file restricts only Codex, to the built-in copy of that allowlist; other
 lanes are unaffected. The reset advice is text only: spending a free full reset stays an operator
 decision, and no tool consumes credits or resets.
-Luna handles bounded work under the driver-brief or Sol-envelope contract (§2); hard advice uses Opus 5.5 / Sol 6.2.
+Luna handles bounded work under the driver-brief or Sol-envelope contract (§2); hard advice uses Opus 5.5 / GPT-6.3 Astra.
 
 The operator records a shared assertion at `batch_state/routing_budget/operator_reset_reserve.json`
 in the primary checkout. Its exact JSON fields are `schema_version` (`operator-reset-reserve.v1`),
@@ -266,7 +269,7 @@ Trivial one-shot (typo, single-file comment) is exempt if labeled
 | VPS launcher scripts, health probes, rsync gates | practical |
 | Residual lemma EN strategy, morphology policy | **authority brief** → heap fill |
 | Routine formal CF | practical cross-family |
-| Contested CF / architecture / process | Opus 5.5 / Sol 6.2; designated approval is the Opus 5.5, Sol 6.2 and Neon High council (`operator-expectations.md` item 12; #9583, #9616, #2391); operator escalation unchanged; formal CF remains independent and task-qualified |
+| Contested CF / architecture / process | Opus 5.5 / GPT-6.3 Astra; designated approval is the Opus 5.5, GPT-6.3 Astra and Neon High council (`operator-expectations.md` item 12; #9583, #9616, #2391, #2542); operator escalation unchanged; formal CF remains independent and task-qualified |
 | UK content authoring | language-lane only (existing model-assignment) |
 
 ---

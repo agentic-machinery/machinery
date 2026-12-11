@@ -53,6 +53,10 @@ dispatch_fallbacks:
 # alongside bounded_worker (Luna still needs its Sol envelope). Haiku is never a
 # replacement for review, language, design/approval, security, driver or bounded code.
 substitutions:
+  - currently_uses: "OpenAI advisor, council and tough-problem/design seats (gpt-6.3-astra)"
+    fallback: "Resolve catalog roles designated_authorities / openai_advisor: fallback_seat openai_frontier (gpt-6.2-sol @ high), never gpt-6.2-astra"
+    budget_bucket: "codex:b (b-sub) first, then codex:a (sub); triggers when gpt-6.3-astra is unavailable, unhealthy, or out of capacity"
+
   - currently_uses: "routine lockfile, pointer and smoke tasks"
     fallback: "Resolve catalog role routine_mechanical: Haiku 5.5 first, Sonnet 5.5 fallback"
     budget_bucket: "Claude; provider health and quota must admit the selected route"
@@ -118,8 +122,11 @@ substitutions:
 # (2026-10-27) sets the default pairs.
 worker_resource_policy: |
   Codex routine non-security coding defaults to gpt-6.1-terra at high effort,
-  including Codex multi_agent_v2 subagents. Use explicit gpt-6.2-sol at high for
-  advisory work, hard tasks, security tooling, destructive cleanup and drivers.
+  including Codex multi_agent_v2 subagents. Use explicit gpt-6.3-astra at high for
+  OpenAI advisory, council and tough-problem/design work (falling back to
+  gpt-6.2-sol at high when unavailable, never gpt-6.2-astra); use explicit
+  gpt-6.2-sol at high for hard coding, security tooling, destructive cleanup,
+  reviews and drivers.
   Terra has no driver, orchestration, formal-review, critique, designated-approval
   or Ukrainian-content judgment authority. Give it a complete bounded brief,
   owned paths and verification command; it returns blockers to its lead.
