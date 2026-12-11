@@ -455,14 +455,17 @@ def lineage_runs(
             else:
                 for path, record in records:
                     _require_record_shape(_record_task_id(record, path.stem), record)
-            return [
-                _read_run(path, record)
-                for path, record in records
-                if (number is not None and record.get("pr") == number)
-                or (record.get("pr") is None and branch in _review_branches(record))
-            ]
+            return [_read_run(path, record) for path, record in records
+                    if lineage_member(record, number=number, branch=branch)]
     except OSError as exc:
         raise LineageRefused(f"task ledger unavailable: {exc}") from None
+
+
+def lineage_member(record: Mapping[str, Any], *, number: int | None, branch: str | None) -> bool:
+    """Whether a review record belongs to the PR ``number`` or, with no recorded PR, to ``branch`` (:func:`lineage_runs`)."""
+    return (number is not None and record.get("pr") == number) or (
+        record.get("pr") is None and branch in _review_branches(record)
+    )
 
 
 def _trusted_markers(
