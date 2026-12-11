@@ -1018,8 +1018,8 @@ def _tasks_summary(
         "page_until": window[1].isoformat(),
         "observability": observability_links_config(read.caller),
     }
-    considered = sum(1 for flag in in_window_mask if flag)
-    return read.envelope("tasks", result, window=window, considered=considered)
+    window_events = [event for event, flag in zip(all_events, in_window_mask, strict=True) if flag]
+    return read.envelope("tasks", result, window=window, considered=len(window_events), dataset_events=window_events)
 
 
 @router.get("/v1/tasks")

@@ -402,9 +402,16 @@ function ageFromTimestamp(ts, nowMs = Date.now()) {
   return plainAge(ageS);
 }
 
+function datasetLatestTs(doc) {
+  const freshness = doc?.freshness;
+  if (!freshness || typeof freshness !== "object") return null;
+  if (Object.hasOwn(freshness, "dataset_last_ts")) return freshness.dataset_last_ts || null;
+  return freshness.events_last_ts || null;
+}
+
 function sectionAgeLabel(doc, fallback = "No reading", nowMs = Date.now()) {
   if (!doc) return fallback;
-  const latestTs = doc.freshness?.events_last_ts || null;
+  const latestTs = datasetLatestTs(doc);
   if (latestTs) {
     const ageText = ageFromTimestamp(latestTs, nowMs);
     return `Latest event ${utc(latestTs)}${ageText ? ` (${ageText})` : ""}`;
@@ -430,7 +437,7 @@ function renderSourceMeta(doc, extraDocs = [], nowMs = Date.now(), labelPrefix =
   if (typeof considered === "number" && Number.isFinite(considered)) {
     parts.push(`Considered: ${considered.toLocaleString()} event${considered === 1 ? "" : "s"}`);
   }
-  const latestTs = doc.freshness?.events_last_ts;
+  const latestTs = datasetLatestTs(doc);
   if (latestTs) {
     const age = ageFromTimestamp(latestTs, nowMs);
     parts.push(`Latest event: ${utc(latestTs)}${age ? ` (${age})` : ""}`);
@@ -453,7 +460,7 @@ function datasetAgeSummary(label, doc, err, nowMs = Date.now()) {
   if (err) return `${label}: unavailable`;
   if (!doc) return `${label}: loading`;
   const src = formatSourceList([doc]);
-  const latestTs = doc.freshness?.events_last_ts || null;
+  const latestTs = datasetLatestTs(doc);
   if (latestTs) {
     const age = ageFromTimestamp(latestTs, nowMs);
     return `${label}: ${src} · latest event ${utc(latestTs)}${age ? ` (${age})` : ""}`;
@@ -476,6 +483,8 @@ const state = {
   tasksLoadingMore: false,
   errorsDoc: null,
   errorsError: null,
+  errorsFilterError: null,
+  errorsFilterLoading: false,
   capacityDoc: null,
   capacityError: null,
   serversDoc: null,
@@ -1271,6 +1280,12 @@ function renderErrors(errorsDoc, errorsError, capacityDoc, capacityError, filter
       + `<span class="muted">${escapeHtml(filterSummary)}</span>`
       + `<button type="button" class="retry" data-clear-failure-filter>Clear filter</button></div>`
     : "";
+  const filterError = filter.error !== undefined ? filter.error : state.errorsFilterError;
+  const filterErrorBanner = filterError
+    ? `<div class="callout warn">${escapeHtml(describeApiError(filterError, "Failure filter"))} Showing previously loaded failures.`
+      + ` <button type="button" class="retry" data-retry-failure-filter>Retry filter</button>`
+      + `${hasFilter ? "" : ' <button type="button" class="retry" data-clear-failure-filter>Clear filter</button>'}</div>`
+    : "";
   const heading = countTotal > visibleFailures.length && (!hasFilter || serverFiltered)
     ? `Recent ${serverFiltered ? "matching " : ""}failures (showing newest ${visibleFailures.length} of ${countTotal})`
     : `Recent ${serverFiltered ? "matching " : ""}failures (${serverFiltered ? countTotal : (totalFailures ?? failures.length)})`;
@@ -1294,6 +1309,7 @@ function renderErrors(errorsDoc, errorsError, capacityDoc, capacityError, filter
     + `<h3>${escapeHtml(heading)}</h3>`
     + truncatedNote
     + filterBar
+    + filterErrorBanner
     + table(["Time (UTC)", "Server", "Stage", "Event", "Task", "Details"], rows, true);
 }
 
@@ -1412,11 +1428,17 @@ function renderServers(serversDoc, serversError, tasksDoc, capacityDoc, errorsDo
     const notice = serversDoc.availability !== "ok"
       ? `<div class="callout warn">Server metrics unavailable (${escapeHtml(String(serversDoc.reason || "unknown").replaceAll("_", " "))}); missing figures are shown as unknown.</div>`
       : "";
+    const tasksScopeHost = typeof tasksDoc?.host_id === "string" && tasksDoc.host_id ? tasksDoc.host_id : null;
+    const taskCountForHost = hid => {
+      if (!loadedTaskCounts) return null;
+      if (tasksScopeHost && tasksScopeHost !== hid) return null;
+      return loadedTaskCounts.get(hid) || 0;
+    };
     cardsHtml = promMeta + notice + (serverList.length
       ? `<div class="server-grid">${serverList.map(srv => {
         const hid = typeof srv?.host_id === "string" && srv.host_id ? srv.host_id : null;
         const attr = hid ? {
-          tasks: loadedTaskCounts ? (loadedTaskCounts.get(hid) || 0) : null,
+          tasks: taskCountForHost(hid),
           settlements: settlementsByHost && Object.hasOwn(settlementsByHost, hid) ? settlementsByHost[hid] : null,
           events: eventsByHost && Object.hasOwn(eventsByHost, hid) ? eventsByHost[hid] : null,
           truncated: Boolean(tasksDoc?.result?.tasks_truncated),
@@ -1438,12 +1460,13 @@ function renderServers(serversDoc, serversError, tasksDoc, capacityDoc, errorsDo
     attrHtml = `<h3>Tasks &amp; settlements by server</h3>${attrMeta}<p class="muted">Unknown (no server-attributed task events in this window).</p>`;
   } else {
     const taskColLabel = tasksDoc?.result?.tasks_truncated ? "Tasks (loaded page)" : "Tasks in window";
+    const tasksScopeHost = typeof tasksDoc?.host_id === "string" && tasksDoc.host_id ? tasksDoc.host_id : null;
     const rows = hosts.map(hid => {
       const matchedLabel = serverLabelByHost.get(hid) || null;
       const display = hid === "unknown"
         ? "unknown (unattributed)"
         : matchedLabel ? `${hid} (${matchedLabel})` : `${hid} (unmapped server)`;
-      const tCount = loadedTaskCounts ? (loadedTaskCounts.get(hid) || 0) : null;
+      const tCount = !loadedTaskCounts || (tasksScopeHost && tasksScopeHost !== hid) ? null : (loadedTaskCounts.get(hid) || 0);
       const sCount = settlementsByHost && Object.hasOwn(settlementsByHost, hid) ? settlementsByHost[hid] : null;
       const eCount = eventsByHost && Object.hasOwn(eventsByHost, hid) ? eventsByHost[hid] : null;
       const active = state.hostId === hid;
@@ -1798,17 +1821,28 @@ async function loadFilteredErrors() {
   const params = {hours: state.hours};
   if (state.failureStage) params.stage = state.failureStage;
   if (state.failureCode) params.failure_code = state.failureCode;
+  state.errorsFilterLoading = true;
+  state.errorsFilterError = null;
   paintAll();
   try {
     state.errorsDoc = await fetchTelemetry(serverFilteredUrl(API_ERRORS, params), signal);
     if (signal.aborted) return;
     state.errorsError = null;
+    state.errorsFilterError = null;
   } catch (err) {
     if (err?.name === "AbortError" || signal.aborted) return;
-    state.errorsError = err;
+    if (state.errorsDoc) {
+      state.errorsFilterError = err;
+    } else {
+      state.errorsError = err;
+    }
+  } finally {
+    if (!signal.aborted) {
+      state.errorsFilterLoading = false;
+      state.lastRefreshAt = Date.now();
+      paintAll();
+    }
   }
-  state.lastRefreshAt = Date.now();
-  paintAll();
 }
 
 async function loadWindow() {
@@ -1819,6 +1853,8 @@ async function loadWindow() {
   const hours = state.hours;
   state.tasksLoadingMore = false;
   state.tasksPageError = null;
+  state.errorsFilterError = null;
+  state.errorsFilterLoading = false;
   state.failureStage = "";
   state.failureCode = "";
   state.tasksDoc = null;
@@ -2175,6 +2211,18 @@ function bindTelemetryPage() {
       if (target.closest("button[data-clear-failure-filter]")) {
         state.failureStage = "";
         state.failureCode = "";
+        state.errorsFilterError = null;
+        const activeFilter = state.errorsDoc?.result?.filter;
+        if (state.errorsDoc && !activeFilter?.stage && !activeFilter?.failure_code) {
+          if (errorsFilterController) errorsFilterController.abort();
+          state.errorsFilterLoading = false;
+          paintAll();
+        } else {
+          loadFilteredErrors();
+        }
+        return;
+      }
+      if (target.closest("button[data-retry-failure-filter]")) {
         loadFilteredErrors();
         return;
       }

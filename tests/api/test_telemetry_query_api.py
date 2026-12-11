@@ -742,14 +742,64 @@ def test_telemetry_page_failure_first_source_age_unknown_and_gemini_labels() -> 
     picker_pos = html.index('id="picker"')
     tasks_pos = html.index('id="tasks"')
     assert errors_pos < picker_pos < tasks_pos
-    assert "repeat(6, minmax(0, 1fr))" in html
-    assert "repeat(5, minmax(0, 1fr))" not in html
     assert "Slice 4" not in html
-    # F7: Narrow viewports keep all 6 pipeline stages on one horizontal row with overflow scrolling.
-    media_block = html[html.index("@media (max-width: 960px)"):html.index("</style>")]
-    assert "repeat(6," in media_block
-    assert "overflow-x: auto" in media_block
-    assert "grid-template-columns: 1fr" not in media_block
+
+    # F7/F10: Parse the <style> rules (whitespace- and comment-insensitive) to verify the 6-stage
+    # pipeline keeps 6 columns at both desktop and narrow (<=960px) viewports with horizontal scrolling.
+    style_match = re.search(r"<style\b[^>]*>([\s\S]*?)</style>", html, re.IGNORECASE)
+    assert style_match is not None
+    css = re.sub(r"/\*[\s\S]*?\*/", "", style_match.group(1))
+
+    def _declarations(block: str) -> dict[str, str]:
+        out: dict[str, str] = {}
+        for part in block.split(";"):
+            if ":" not in part:
+                continue
+            prop, val = part.split(":", 1)
+            out[prop.strip().lower()] = re.sub(r"\s+", " ", val.strip().lower())
+        return out
+
+    def _split_top_level_rules(src: str) -> list[tuple[str, str]]:
+        rules: list[tuple[str, str]] = []
+        idx, n = 0, len(src)
+        while idx < n:
+            brace = src.find("{", idx)
+            if brace == -1:
+                break
+            prelude = re.sub(r"\s+", " ", src[idx:brace]).strip()
+            depth, pos = 1, brace + 1
+            while pos < n and depth > 0:
+                if src[pos] == "{":
+                    depth += 1
+                elif src[pos] == "}":
+                    depth -= 1
+                pos += 1
+            rules.append((prelude, src[brace + 1 : pos - 1]))
+            idx = pos
+        return rules
+
+    def _pipeline_decls(rules: list[tuple[str, str]]) -> dict[str, str]:
+        merged: dict[str, str] = {}
+        for sel_list, body in rules:
+            if sel_list.startswith("@"):
+                continue
+            selectors = [s.strip() for s in sel_list.split(",")]
+            if ".pipeline" in selectors:
+                merged.update(_declarations(body))
+        return merged
+
+    top_rules = _split_top_level_rules(css)
+    base_pipeline = _pipeline_decls(top_rules)
+    assert re.search(r"repeat\(\s*6\s*,", base_pipeline.get("grid-template-columns", ""))
+    assert not re.search(r"repeat\(\s*5\s*,", base_pipeline.get("grid-template-columns", ""))
+
+    narrow_pipeline = dict(base_pipeline)
+    for prelude, body in top_rules:
+        media_max = re.search(r"@media\b[\s\S]*?\(\s*max-width\s*:\s*(\d+)px\s*\)", prelude, re.IGNORECASE)
+        if media_max and int(media_max.group(1)) >= 600:
+            narrow_pipeline.update(_pipeline_decls(_split_top_level_rules(body)))
+    assert re.search(r"repeat\(\s*6\s*,", narrow_pipeline.get("grid-template-columns", ""))
+    assert narrow_pipeline.get("overflow-x") == "auto"
 
     node_script = r"""
 const assert = require('node:assert/strict');
@@ -1155,9 +1205,188 @@ assert.match(rendered, /Tasks: telemetry-event\.v2:public · latest event 2026-1
 assert.match(rendered, /Settlements: telemetry-event\.v2:public · latest event 2026-12-11 10:02Z/);
 assert.match(rendered, /Events: telemetry-event\.v2:public · latest event 2026-12-11 10:03Z/);
 assert.match(rendered, /Observation age unknown/);
+
+// F4: When tasksDoc is scoped to one host, any excluded host must report unknown (never 0) on both cards and table.
+const scopedTasksDoc = {
+  host_id: 'host-main',
+  provenance: {source: ['telemetry-event.v2:public']},
+  freshness: {events_last_ts: '2026-12-11T10:01:00+00:00', dataset_last_ts: '2026-12-11T10:01:00+00:00'},
+  result: {host_ids: ['host-main', 'host-second'], tasks_truncated: false, tasks: [
+    {task_id: 't1', host_id: 'host-main'},
+  ]},
+};
+const scopedCapDoc = {
+  host_id: 'host-main',
+  provenance: {source: ['telemetry-event.v2:public']},
+  freshness: {events_last_ts: '2026-12-11T10:02:00+00:00', dataset_last_ts: '2026-12-11T10:02:00+00:00'},
+  result: {settlements_by_host: {'host-main': 1}},
+};
+const scopedErrDoc = {
+  host_id: 'host-main',
+  provenance: {source: ['telemetry-event.v2:public']},
+  freshness: {events_last_ts: '2026-12-11T10:03:00+00:00', dataset_last_ts: '2026-12-11T10:03:00+00:00'},
+  result: {events_by_host: {'host-main': 2}},
+};
+const stripTags = s => String(s).replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim();
+const scopedRendered = ui.renderServers(serversDoc, null, scopedTasksDoc, scopedCapDoc, scopedErrDoc);
+const cardChunks = scopedRendered.split('<div class="server-card">').slice(1);
+assert.equal(cardChunks.length, 2);
+const mainCardText = stripTags(cardChunks.find(c => c.includes('Main server')));
+const secondCardText = stripTags(cardChunks.find(c => c.includes('Second server')));
+assert.match(mainCardText, /\btasks:\s*1\b/);
+assert.match(secondCardText, /\btasks:\s*unknown\b/);
+assert.doesNotMatch(secondCardText, /\btasks:\s*0\b/);
+const secondRowMatch = [...scopedRendered.matchAll(/<tr\b[^>]*>([\s\S]*?)<\/tr>/g)]
+  .find(m => m[1].includes('host-second (Second server)'));
+assert.ok(secondRowMatch, 'expected host-second table row');
+const taskTd = [...secondRowMatch[1].matchAll(/<td\b([^>]*)>([\s\S]*?)<\/td>/g)]
+  .find(m => /\bdata-label="Tasks in window"/.test(m[1]));
+assert.ok(taskTd, 'expected Tasks in window cell');
+assert.equal(stripTags(taskTd[2]), 'unknown');
 """
     ran = subprocess.run(
         ["node", "-e", node_script, str(dashboards / "machinery.js"), json.dumps(body)],
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=30,
+    )
+    assert ran.returncode == 0, ran.stdout + ran.stderr
+
+
+def test_telemetry_dataset_freshness_isolation_and_filter_error_recovery(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Defect class: unrelated newer stream events advance capacity/dataset freshness timestamps (F6),
+    or a transient 503 during failure-filter fetching wipes already loaded failures, admission counts,
+    and the Clear filter button (F9)."""
+    monkeypatch.setattr(emit_mod, "load_fleet_repos", lambda: fixtures.REPOS)
+    monkeypatch.setattr(emit_mod, "_utcnow", lambda: NOW)
+    monkeypatch.setattr(emit_mod, "_emitter_host_id", lambda: "srv-main")
+    context = fixture_context(tmp_path)
+    batch_state = context.roots.batch_state_dir
+    batch_state.mkdir(parents=True, exist_ok=True)
+    settlement_ts = NOW - timedelta(hours=2)
+    newer_ci_ts = NOW - timedelta(minutes=1)
+    monkeypatch.setattr(telemetry_query, "_now", lambda: NOW)
+    fixtures._settle(
+        batch_state,
+        settlement_ts,
+        task_id="t-cap-old",
+        run_nonce="c" * 32,
+        repo="pub",
+        agent="codex",
+        model="gpt-6.2-sol",
+        status="done",
+        finished_at=settlement_ts.isoformat(),
+    )
+    fixtures._ci(
+        batch_state,
+        newer_ci_ts,
+        repo="pub",
+        pr=99,
+        head="a" * 40,
+        run_id=9901,
+        attempt=1,
+        conclusion="success",
+        host_id="srv-main",
+    )
+    app = create_app(context, lifespan=_no_lifespan, product=ProductContribution())
+    with _client(app) as client:
+        win_cap = client.get("/api/telemetry/v1/capacity", params={"hours": 24}).json()
+        task_cap = client.get("/api/telemetry/v1/capacity", params={"task_id": "t-cap-old"}).json()
+        # F6: stream freshness stays at newer_ci_ts, while dataset_last_ts reflects only the settlement.
+        expected_stream = newer_ci_ts.strftime("%Y-%m-%dT%H:%M:%S")
+        expected_settle = settlement_ts.strftime("%Y-%m-%dT%H:%M:%S")
+        for doc in (win_cap, task_cap):
+            assert doc["freshness"]["events_last_ts"].startswith(expected_stream)
+            assert doc["freshness"]["dataset_last_ts"].startswith(expected_settle)
+        # Empty capacity window with a newer unrelated CI event has dataset_last_ts=None (never newer_ci_ts).
+        empty_cap = client.get("/api/telemetry/v1/capacity", params={"hours": 1}).json()
+        assert empty_cap["denominators"]["events_considered"] == 0
+        assert empty_cap["freshness"]["events_last_ts"].startswith(expected_stream)
+        assert empty_cap["freshness"]["dataset_last_ts"] is None
+
+    dashboards = machinery_path("api/dashboards")
+    expected_settle_ui = settlement_ts.strftime("%Y-%m-%d %H:%MZ")
+    expected_stream_ui = newer_ci_ts.strftime("%Y-%m-%d %H:%MZ")
+    node_script = r"""
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const path = require('node:path');
+const M = require(process.argv[1]);
+const html = fs.readFileSync(path.join(path.dirname(process.argv[1]), 'telemetry.html'), 'utf8');
+const marker = '<script src="/machinery.js"></script>';
+const after = html.slice(html.indexOf(marker) + marker.length);
+const inline = after.slice(after.indexOf('<script>') + '<script>'.length, after.indexOf('</script>'));
+const body = inline.slice(0, inline.indexOf('\nbindTelemetryPage();'));
+
+const winCap = JSON.parse(process.argv[2]);
+const emptyCap = JSON.parse(process.argv[3]);
+const expectedSettleUi = process.argv[4];
+const expectedStreamUi = process.argv[5];
+const painted = {};
+globalThis.document = {
+  getElementById(id) {
+    if (!painted[id]) painted[id] = {innerHTML: '', textContent: '', value: ''};
+    return painted[id];
+  },
+  querySelectorAll() { return []; },
+};
+globalThis.fetch = async () => ({
+  ok: false,
+  status: 503,
+  headers: {get() { return null; }},
+  text: async () => JSON.stringify({detail: 'telemetry_unavailable'}),
+});
+
+const ui = new Function('Machinery', body + '\nreturn {state, renderErrors, renderSourceMeta, loadFilteredErrors, paintAll};')(M);
+
+// F6: renderSourceMeta uses dataset_last_ts rather than newer unrelated stream events_last_ts.
+const capMeta = ui.renderSourceMeta(winCap);
+assert.ok(capMeta.includes(expectedSettleUi), capMeta);
+assert.ok(!capMeta.includes(expectedStreamUi), capMeta);
+const emptyMeta = ui.renderSourceMeta(emptyCap);
+assert.match(emptyMeta, /No events in window/);
+assert.ok(!emptyMeta.includes(expectedStreamUi), emptyMeta);
+
+// F9: a 503 on loadFilteredErrors preserves previously loaded failures, Admission & constraints, Clear + Retry.
+(async () => {
+  ui.state.errorsDoc = {
+    caller_scope: 'trusted',
+    provenance: {source: ['telemetry-event.v2:public']},
+    freshness: {events_last_ts: '2026-11-12T11:59:00+00:00', dataset_last_ts: '2026-11-12T11:59:00+00:00'},
+    denominators: {events_considered: 2, log_complete: true},
+    result: {
+      failures_by_stage: {ci: 1},
+      failures_by_code: {'ci:failure': 1},
+      unknown_by_stage: {},
+      unknown_by_reason: {},
+      review_outcomes: {approved: 0, changes_requested: 0, unrecorded: 0},
+      delegated: 0,
+      failures_total: 1,
+      filter: {stage: null, failure_code: null},
+      failures: [{ts: '2026-11-12T11:50:00+00:00', host_id: 'host-main', stage: 'ci', event_type: 'ci.result', task_id: 't-existing', conclusion: 'failure'}],
+    },
+  };
+  ui.state.capacityDoc = winCap;
+  ui.state.failureStage = 'ci';
+  await ui.loadFilteredErrors();
+  const out = painted['errors-content'].innerHTML;
+  assert.ok(ui.state.errorsDoc, 'loaded errorsDoc must remain preserved');
+  assert.equal(ui.state.errorsError, null, 'full-panel errorsError must remain null');
+  assert.match(out, /Admission &amp; constraints/);
+  assert.match(out, /t-existing/);
+  assert.match(out, /data-clear-failure-filter/);
+  assert.match(out, /data-retry-failure-filter/);
+  assert.match(out, /Showing previously loaded failures/);
+})().catch(err => { console.error(err); process.exit(1); });
+"""
+    ran = subprocess.run(
+        [
+            "node", "-e", node_script, str(dashboards / "machinery.js"),
+            json.dumps(win_cap), json.dumps(empty_cap), expected_settle_ui, expected_stream_ui,
+        ],
         capture_output=True,
         text=True,
         check=False,

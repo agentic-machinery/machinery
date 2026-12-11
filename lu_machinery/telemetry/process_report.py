@@ -512,7 +512,8 @@ def build(read: query._Read, *, until: str | None = None, junit: Path | None = N
         "events_by_host": query.event_counts_by_host(report_events),
         "anomaly": _anomaly(read, trusted, inputs, end, withheld_reason, pool_pace),
     }
-    document = read.envelope("process-report", result, window=report_window, considered=len(report_events))
+    document = read.envelope("process-report", result, window=report_window, considered=len(report_events),
+                             dataset_events=report_events)
     if inputs is not None:
         document["freshness"]["model_stats_read_at"] = _iso(inputs.read_at)
     result["bottleneck"] = _bottleneck(metrics, settings, log_complete=document["denominators"]["log_complete"])
