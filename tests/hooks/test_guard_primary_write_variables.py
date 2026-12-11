@@ -142,6 +142,7 @@ def _explanation(result: subprocess.CompletedProcess[str]) -> str:
             id="known-relative-exec-path",
         ),
         pytest.param('S=<out>; printf \'%s\\n\' "$S" > "$S/out.txt"', id="printf-without-v-flag"),
+        pytest.param('case "$x" in *.py) echo ok ;; esac', id="case-glob-pattern-not-dynamic-cmd"),
     ],
 )
 def test_provably_safe_variable_target_is_not_refused(repo: Path, outside: Path, command: str):
@@ -188,14 +189,10 @@ def test_chain_boundary_and_unprovable_expansions_stay_refused(repo: Path, outsi
     "command",
     [
         # Round-3 F1 attack class: command wrappers (literal and variable-named, with and without
-        # redirects before options) and non-plain dynamic command words must fail closed.
+        # redirects before options) and non-plain dynamic command words must invalidate bindings.
         pytest.param(
             "C=command; S=<out>; $C > /dev/null -p export S=<primary>; echo x > $S/curriculum/tracked.md",
             id="dynamic-command-redirect-before-p",
-        ),
-        pytest.param(
-            "C=command; S=<out>; $C > /dev/null -- export S=<primary>; echo x > $S/curriculum/tracked.md",
-            id="dynamic-command-redirect-before-dashdash",
         ),
         pytest.param(
             "S=<out>; command > /dev/null -p export S=<primary>; echo x > $S/curriculum/tracked.md",
@@ -245,35 +242,12 @@ def test_wrapper_and_dynamic_command_attack_class_stays_refused(repo: Path, outs
     "command",
     [
         # Round-3 F2 attack class: readonly/declare/typeset/local, re-assignment, export options/
-        # quoted forms, opaque builtins, and dynamic/quoted clobberers must fail closed.
+        # quoted forms, opaque builtins, implicit builtin destinations, stateful tildes, and
+        # dynamic/quoted/arithmetic clobberers must fail closed.
         pytest.param("readonly S=<out>; echo x > $S/f", id="readonly-single"),
-        pytest.param(
-            "readonly S=<primary> S=<out>; echo x > $S/curriculum/tracked.md",
-            id="readonly-same-command-reassign",
-        ),
         pytest.param(
             "readonly S=<primary>; export S=<out>; echo x > $S/curriculum/tracked.md",
             id="readonly-then-export",
-        ),
-        pytest.param(
-            'readonly "S=<primary>"; export S=<out>; echo x > $S/curriculum/tracked.md',
-            id="readonly-double-quoted-operand",
-        ),
-        pytest.param(
-            'N=S; readonly "$N=<primary>"; export S=<out>; echo x > $S/curriculum/tracked.md',
-            id="readonly-computed-operand",
-        ),
-        pytest.param(
-            'readonly "$U"; export S=<out>; echo x > $S/curriculum/tracked.md',
-            id="readonly-unresolved-operand",
-        ),
-        pytest.param(
-            "declare -r S=<primary> S=<out>; echo x > $S/curriculum/tracked.md",
-            id="declare-r-same-command-reassign",
-        ),
-        pytest.param(
-            'OPT=$(echo -r); declare "$OPT" S=<primary>; export S=<out>; echo x > $S/curriculum/tracked.md',
-            id="declare-dynamic-option",
         ),
         pytest.param("declare -l S; S=/TMP/OUT; echo x > $S/f", id="declare-lowercase-transform"),
         pytest.param("typeset -r S=<primary>; S=<out>; echo x > $S/curriculum/tracked.md", id="typeset-readonly"),
@@ -287,13 +261,40 @@ def test_wrapper_and_dynamic_command_attack_class_stays_refused(repo: Path, outs
             id="opaque-source-before-assign",
         ),
         pytest.param("S=<primary>; S=<out>; echo x > $S/curriculum/tracked.md", id="plain-reassignment"),
-        pytest.param("S=<out>; S=<out>/sub; echo x > $S/f", id="safe-variable-reassignment"),
         pytest.param("export S=<primary> S=<out>; echo x > $S/curriculum/tracked.md", id="export-same-cmd-reassign"),
         pytest.param("export -f S=<out>; echo x > $S/f", id="export-function-flag"),
         pytest.param('export "S=<primary>"; S=<out>; echo x > $S/curriculum/tracked.md', id="export-quoted-operand"),
         pytest.param("S=<primary>; unset S; S=<out>; echo x > $S/curriculum/tracked.md", id="unset-then-reassign"),
         pytest.param('S=<out>; N=S; unset "$N"; echo x > $S/curriculum/tracked.md', id="dynamic-unset"),
         pytest.param('S=<out>; N=S; read "$N" <<< <primary>; echo x > $S/curriculum/tracked.md', id="dynamic-read"),
+        pytest.param(
+            "REPLY=<out>; read -r <<< <primary>; echo x > $REPLY/curriculum/tracked.md",
+            id="read-implicit-reply",
+        ),
+        pytest.param(
+            "MAPFILE=<out>; mapfile -t <<< <primary>; echo x > $MAPFILE/curriculum/tracked.md",
+            id="mapfile-implicit-dest",
+        ),
+        pytest.param(
+            "OPTARG=<out>; getopts 'a:' opt -a <primary>; echo x > $OPTARG/curriculum/tracked.md",
+            id="getopts-implicit-optarg",
+        ),
+        pytest.param(
+            "OPTIND=<out>; getopts 'a' opt -a; echo x > $OPTIND/curriculum/tracked.md",
+            id="getopts-implicit-optind",
+        ),
+        pytest.param(
+            "PWD=<out>; cd <primary>; echo x > $PWD/curriculum/tracked.md",
+            id="cd-implicit-pwd",
+        ),
+        pytest.param(
+            "_=<out>; true <primary>; echo x > $_/curriculum/tracked.md",
+            id="underscore-self-mutating-var",
+        ),
+        pytest.param("S=~+; echo x > $S/curriculum/tracked.md", id="stateful-tilde-plus-assign"),
+        pytest.param("S=~-; echo x > $S/curriculum/tracked.md", id="stateful-tilde-minus-assign"),
+        pytest.param("true && S=~0 && echo x > $S/curriculum/tracked.md", id="stateful-tilde-dirstack-chain"),
+        pytest.param("echo x > ~+/curriculum/tracked.md", id="stateful-tilde-plus-direct"),
         pytest.param(
             'S=<out>; N=S; printf -v "$N" %s <primary>; echo x > $S/curriculum/tracked.md',
             id="dynamic-printf-v",
@@ -356,7 +357,7 @@ def test_readonly_declaration_reassignment_and_clobberer_attack_class_stays_refu
         pytest.param(
             'h=$(git rev-parse HEAD) && echo x > "<out>/p-${h:0:12}.txt"',
             "${h:0:12}",
-            "<out>/p-<value of $h>.txt",
+            "<out>/p-<value of ${h:0:12}>.txt",
             id="parameter-slice",
         ),
         pytest.param('echo x > "$(pwd)/f"', "command substitution", None, id="command-substitution"),

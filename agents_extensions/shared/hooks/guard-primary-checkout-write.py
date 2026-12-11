@@ -865,6 +865,35 @@ def _has_arith_mutation(text: str) -> bool:
     """Whether ``text`` contains a Bash arithmetic/parameter mutation operator."""
     return "=" in text or "++" in text or "--" in text
 
+# Builtins that mutate implicit shell variables in addition to (or without) explicit operands (#2497).
+_IMPLICIT_DESTINATIONS: dict[str, tuple[str, ...]] = {
+    "read": ("REPLY",),
+    "mapfile": ("MAPFILE",),
+    "readarray": ("MAPFILE",),
+    "getopts": ("OPTARG", "OPTIND"),
+    "coproc": ("COPROC",),
+    "cd": ("PWD", "OLDPWD"),
+    "pushd": ("PWD", "OLDPWD", "DIRSTACK"),
+    "popd": ("PWD", "OLDPWD", "DIRSTACK"),
+}
+# Bash dynamic/special variables that change spontaneously on commands or reads; never bind as literals.
+_UNBINDABLE_SHELL_VARS = frozenset(
+    {
+        "_",
+        "IFS",
+        "PIPESTATUS",
+        "RANDOM",
+        "SRANDOM",
+        "SECONDS",
+        "LINENO",
+        "EPOCHSECONDS",
+        "EPOCHREALTIME",
+        "HISTCMD",
+    }
+)
+# Bash directory-state tilde prefixes (~+, ~-, ~0, ~+0, ~-1, ...) depend on shell PWD/OLDPWD/DIRSTACK.
+_STATEFUL_TILDE_RE = re.compile(r"[+-][0-9]*|[0-9]+")
+
 # Builtins whose ``NAME=value`` operands assign in the current shell.
 _DECLARATION_BUILTINS = frozenset({"export", "declare", "typeset", "local", "readonly"})
 # Declaration builtins that always fail closed in ``_Expander``: ``readonly``/``declare``/
@@ -1030,6 +1059,10 @@ def _expand_word(token: str, lookup: Lookup) -> ShellWord:
                 return ShellWord(raw, 0, raw, shell_redirect=shell_redirect)
             out.append(home)
             i = end
+        elif _STATEFUL_TILDE_RE.fullmatch(user):
+            # ``~+`` ($PWD), ``~-`` ($OLDPWD), ``~0``/``~+N``/``~-N`` (DIRSTACK) depend on live
+            # shell directory state and can never be treated as literal relative paths (#2497).
+            return ShellWord(raw, 0, raw, shell_redirect=shell_redirect)
         elif re.fullmatch(r"[A-Za-z0-9._-]+", user):
             home = os.path.expanduser(token[:end])
             if home != token[:end]:  # unknown user: bash keeps ~user literal
@@ -1169,7 +1202,7 @@ class _Expander:
         if word.unresolved_at is not None:
             self._forget(name)
             return
-        if name == "IFS":
+        if name in _UNBINDABLE_SHELL_VARS:
             self._forget(name)
             return
         self.values.setdefault(name, set()).add(str(word))
@@ -1246,8 +1279,10 @@ class _Expander:
                 self.negated = True
             if tok in _COMPOUND_OPENERS:
                 self.frames.append("case" if tok == "case" else "compound")
-                if tok in ("for", "select"):
+                if tok in ("for", "select", "case"):
                     header = tok
+                    if tok == "select":
+                        self._forget("REPLY")
             elif tok in _COMPOUND_CLOSERS:
                 if self.frames and self.frames[-1] in ("compound", "case"):
                     self.frames.pop()
@@ -1339,11 +1374,12 @@ class _Expander:
         ]
         if self.timed:
             self.refusal = _timed_refusal(words)
-        if header:
+        if header in ("for", "select"):
             self._forget_leading_names(argv_raw)
         for tok in argv_raw[:lead]:  # ``S=x cmd``: cmd's environment, never a binding
             self._forget(_ASSIGN_RE.match(tok).group(1))
-        if any(frame.startswith("arith:") for frame in self.frames):
+        in_arith = any(frame.startswith("arith:") for frame in self.frames)
+        if in_arith:
             unmasked_body = [tok.translate(_UNMASK) for tok in body]
             if any(_has_arith_mutation(tok) for tok in unmasked_body):
                 for tok in unmasked_body:
@@ -1351,12 +1387,16 @@ class _Expander:
                         self._forget(match.group(0))
         if any(frame.startswith(("paren:", "arith:")) for frame in self.frames):
             self._forget_leading_names(argv_raw[lead:])
+        is_non_command = bool(header) or in_arith or (
+            bool(self.frames) and self.frames[-1] == "case" and next_op == ")"
+        )
         can_bind = lead == 0 and not has_redirects
         self._command_effects(
             argv_raw[lead:],
             [words[idx] for idx in argv_indices[lead:]],
             unconditional=unconditional and can_bind,
             chained=chained and can_bind,
+            is_non_command=is_non_command,
         )
         return words
 
@@ -1367,6 +1407,7 @@ class _Expander:
         *,
         unconditional: bool,
         chained: bool,
+        is_non_command: bool = False,
     ) -> None:
         """Apply a command's variable side-effects on redirect-free, prefix-free argv (#2497).
 
@@ -1374,7 +1415,7 @@ class _Expander:
         ``typeset``/``local``, every opaque builtin, and every dynamic command word that does not
         resolve to a known plain executable path containing ``/`` whose basename is not a wrapper.
         """
-        if not argv_raw:
+        if not argv_raw or is_non_command:
             return
         if self.timed:
             self._opaque()
@@ -1402,6 +1443,8 @@ class _Expander:
             return
         if "/" in raw_cmd:
             return
+        for implicit_name in _IMPLICIT_DESTINATIONS.get(raw_cmd, ()):
+            self._forget(implicit_name)
         if raw_cmd in _OPAQUE_ASSIGNERS or raw_cmd in _OPAQUE_DECLARATIONS:
             self._opaque()
         elif raw_cmd == "export":
@@ -3822,8 +3865,8 @@ def _unresolved_hint(word: str) -> str:
     if ref != raw_ref:
         example = ""
     else:
-        name = re.match(r"\$\{?([A-Za-z_][A-Za-z0-9_]*)", ref)
-        value = f"<value of ${name.group(1)}>" if name else f"<value of {ref}>"
+        plain = _VAR_REF_RE.fullmatch(ref)
+        value = f"<value of ${plain.group(1) or plain.group(2)}>" if plain else f"<value of {ref}>"
         example = f", for example '{text[:at]}{value}{rest[len(ref) :]}'"
     return (
         f"The guard cannot resolve {ref} in this write target, so it cannot prove the file stays "
