@@ -470,7 +470,7 @@ def _findings_object_start(reply: str) -> int:
     return start
 
 
-def _mask_finding_ids(reply: str, *, structured: tuple[dict[str, Any], Any] | None = None) -> str:
+def _mask_finding_ids(reply: str, *, structured: tuple[Mapping[str, Any], Any] | None = None) -> str:
     """Mask schema-validated ``_RESIDUAL_ID`` finding IDs in a schema-valid reply's raw JSON text.
 
     Used for the raw text and prose scanners in :func:`_security_signals` / :func:`_security_sensitive`
