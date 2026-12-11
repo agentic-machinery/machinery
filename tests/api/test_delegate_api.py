@@ -13,6 +13,7 @@ from fastapi import FastAPI, HTTPException
 from fastapi.testclient import TestClient
 
 import lu_machinery.api.delegate_router as delegate_router
+import lu_machinery.api.state_helpers as state_helpers
 from lu_machinery.api.main import app
 
 client = TestClient(app, raise_server_exceptions=False)
@@ -707,6 +708,7 @@ def test_accounting_projection_survives_task_cache_restart_and_upgrade(tmp_path,
     _write_task(tasks_dir / "legacy.json", _task_payload("legacy", model="legacy-model"))
 
     def assert_rows():
+        state_helpers.cache_invalidate(f"delegate-tasks:{ctx.roots!r}:")
         response = client.get("/api/delegate/tasks")
         assert response.status_code == 200
         rows = {row["task_id"]: row for row in response.json()["tasks"]}
@@ -735,12 +737,13 @@ def test_accounting_projection_survives_task_cache_restart_and_upgrade(tmp_path,
     conn = delegate_router._init_task_cache_db(delegate_router._task_cache_db_path(str(tasks_dir)), ctx)
     for path, fingerprint in conn.execute("SELECT path, fingerprint FROM task_cache").fetchall():
         old = json.loads(fingerprint)
-        old[0] = old[0].replace("record-v3:", "record-v2:")
+        old[0] = old[0].replace("record-v4:", "record-v3:")
         conn.execute("UPDATE task_cache SET fingerprint=?, observations=? WHERE path=?",
                      (json.dumps(old), '{"schema_version": 2}', path))
     conn.commit()
     conn.close()
     delegate_router._TASK_STATE_CACHE.clear()
+    monkeypatch.setattr(delegate_router, "_LAST_TASKS_DIR_STR", "")
     assert_rows()
     # Entries from the old schema lack projections and must reload real tasks.
     conn = delegate_router._init_task_cache_db(delegate_router._task_cache_db_path(str(tasks_dir)), ctx)
@@ -749,7 +752,62 @@ def test_accounting_projection_survives_task_cache_restart_and_upgrade(tmp_path,
     conn.close()
     assert delegate_router._load_task_cache_from_db(str(tasks_dir), ctx) == {}
     delegate_router._TASK_STATE_CACHE.clear()
+    monkeypatch.setattr(delegate_router, "_LAST_TASKS_DIR_STR", "")
     assert_rows()
+
+
+def test_agy_account_allowlisted_on_task_list_and_rebuilt_from_v3_index(tmp_path, monkeypatch):
+    """Defect class: /api/delegate/tasks leaks unallowlisted agy_account values, or an in-place upgrade
+    from a record-v3 SQLite cache drops agy_account for unchanged task files."""
+    tasks_dir = tmp_path / "tasks"
+    tasks_dir.mkdir()
+    ctx = _pin_tasks_dir(monkeypatch, tasks_dir)
+    valid_path = tasks_dir / "agy-b.json"
+    valid_path.write_text(json.dumps({
+        "task_id": "agy-b", "agent": "agy", "model": "claude-opus-5-5", "agy_account": "b",
+        "status": "done", "started_at": "2026-12-11T10:00:00Z", "finished_at": "2026-12-11T10:05:00Z",
+    }), encoding="utf-8")
+    bad_path = tasks_dir / "agy-bad.json"
+    bad_path.write_text(json.dumps({
+        "task_id": "agy-bad", "agent": "agy", "model": "gemini-4-neon", "agy_account": "unexpected-evil",
+        "status": "done", "started_at": "2026-12-11T10:01:00Z", "finished_at": "2026-12-11T10:06:00Z",
+    }), encoding="utf-8")
+    delegate_router._TASK_STATE_CACHE.clear()
+    monkeypatch.setattr(delegate_router, "_LAST_TASKS_DIR_STR", "")
+
+    def _rows_by_id():
+        _, listed = delegate_router._delegate_task_rows(ctx=ctx)
+        tasks_rows = {row["task_id"]: row for row in listed}
+        recent_rows = {
+            row["task_id"]: row
+            for row in delegate_router._panel_tasks(delegate_router.recent_finished_tasks(ctx=ctx))["tasks"]
+        }
+        return tasks_rows, recent_rows
+
+    # Fresh scan allowlists agy_account on both /api/delegate/tasks and /api/delegate/recent.
+    tasks_rows, recent_rows = _rows_by_id()
+    assert tasks_rows["agy-b"]["agy_account"] == "b"
+    assert tasks_rows["agy-bad"]["agy_account"] is None
+    assert recent_rows["agy-b"]["agy_account"] == "b"
+    assert recent_rows["agy-bad"]["agy_account"] is None
+
+    # Simulate an existing record-v3 SQLite index whose stored observations omit agy_account.
+    conn = delegate_router._init_task_cache_db(delegate_router._task_cache_db_path(str(tasks_dir)), ctx)
+    for path, fingerprint in conn.execute("SELECT path, fingerprint FROM task_cache").fetchall():
+        old = json.loads(fingerprint)
+        old[0] = old[0].replace("record-v4:", "record-v3:")
+        conn.execute(
+            "UPDATE task_cache SET fingerprint=?, observations=? WHERE path=?",
+            (json.dumps(old), '{"finished_at": "2026-12-11T10:05:00Z"}', path),
+        )
+    conn.commit()
+    conn.close()
+    delegate_router._TASK_STATE_CACHE.clear()
+    monkeypatch.setattr(delegate_router, "_LAST_TASKS_DIR_STR", "")
+
+    upgraded_tasks, upgraded_recent = _rows_by_id()
+    assert upgraded_tasks["agy-b"]["agy_account"] == "b"
+    assert upgraded_recent["agy-b"]["agy_account"] == "b"
 
 
 def test_recent_finished_tasks_orders_instants_and_excludes_unsettled(tmp_path, monkeypatch):

@@ -112,8 +112,10 @@ function renderOverview(data, statuses) {
   const rows = data.retros.map(retro => {
     const date = escapeHtml(retro.date);
     const link = `<a href="?date=${encodeURIComponent(retro.date)}"${retro.date === data.selected ? ' aria-current="true"' : ""}>${date}</a>`;
-    const documents = Array.isArray(retro.documents) ? retro.documents.length : 0;
-    return [td(link), text(String(documents), "num"), decisionsCell(retro.decisions), ...countCells(retro.decisions, statuses)];
+    const docCell = Array.isArray(retro.documents)
+      ? text(String(retro.documents.length), "num")
+      : text("unknown", "muted");
+    return [td(link), docCell, decisionsCell(retro.decisions), ...countCells(retro.decisions, statuses)];
   });
   return table(["Retro", "Documents", "Decisions", ...statuses.map(statusLabel)], rows);
 }
@@ -124,7 +126,8 @@ function linkOrText(label, url) {
 }
 
 function renderDocuments(retro) {
-  const documents = Array.isArray(retro.documents) ? retro.documents : [];
+  if (!Array.isArray(retro.documents)) return '<h4>Documents</h4><p class="muted">Documents list is unknown.</p>';
+  const documents = retro.documents;
   if (!documents.length) return '<p class="muted">No documents in this retro folder.</p>';
   const items = documents.map(doc => `<li>${linkOrText(doc.name, doc.url)}</li>`).join("");
   const more = retro.documents_truncated ? '<p class="warn">More documents exist than are listed.</p>' : "";

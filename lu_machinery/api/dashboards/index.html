@@ -69,7 +69,7 @@
 const {
   HEADROOM_MATERIAL_PCT, HEADROOM_URGENT_DAYS,
   escapeHtml, toDate, utc, span, plainAge, ageSpan, table, td, text, unknown, chip,
-  readingState, windowLeft, resetsInSeconds, headroomCell, taskAccountPool, readingCell, signInCell,
+  readingState, windowLeft, resetsInSeconds, headroomCell, displayAgent, poolDisplayLabel, taskAccountPool, readingCell, signInCell,
   liveAccounts, summarizeSubscriptions, subscriptionChips,
   ciLabel, reviewLabel, prLink, projectDisplayName, projectAnchorId,
   repoCoverageIncomplete, repoOpenCount, prChips, panelAgeSeconds, panelBoundSeconds,
@@ -86,7 +86,8 @@ function alertLabel(group) {
   // without text shows its raw name, and any subject still shows.
   const raw = group.alertname && group.alertname !== "UnrecognizedAlert" ? `: ${group.alertname}` : "";
   const head = group.title ? String(group.title) : `Unknown alert (name not listed)${raw}`;
-  return group.subject ? `${head}: ${group.subject}` : head;
+  const subject = group.subject ? poolDisplayLabel(String(group.subject)) : "";
+  return subject ? `${head}: ${subject}` : head;
 }
 
 // One group per alert and subject. Severity varies per instance (it is a label), so it is not
@@ -160,16 +161,55 @@ function diskRow(row) {
   ];
 }
 
+const manualDiskState = new Map();
+
+function recordDiskDisclosureToggle(event) {
+  const details = event?.target;
+  if (!details || details.tagName?.toLowerCase?.() !== "details") return;
+  if (typeof details.closest === "function" && !details.closest("#disk-content")) return;
+  const key = details.dataset?.diskKey ?? details.getAttribute?.("data-disk-key");
+  if (!key) return;
+  const expected = (details.dataset?.renderedState ?? details.getAttribute?.("data-rendered-state")) === "1";
+  if (Boolean(details.open) === expected) return;
+  if (details.dataset) details.dataset.renderedState = details.open ? "1" : "0";
+  else details.setAttribute?.("data-rendered-state", details.open ? "1" : "0");
+  const hasProblem = (details.dataset?.diskProblem ?? details.getAttribute?.("data-disk-problem")) === "1";
+  if (details.open) {
+    manualDiskState.set(key, true);
+  } else if (hasProblem) {
+    manualDiskState.set(key, false);
+  } else {
+    manualDiskState.delete(key);
+  }
+}
+
+if (typeof document === "object" && document && typeof document.addEventListener === "function") {
+  document.addEventListener("toggle", recordDiskDisclosureToggle, true);
+}
+
 function diskFilesystem(server, fs) {
   const used = `${gib(fs.used_bytes) || "?"} used of ${gib(fs.size_bytes) || "?"}`;
   const gap = `${gib(fs.unmeasured_bytes) || "?"} (${share(fs.unmeasured_share) || "?"}) unmeasured`;
+  const categories = Array.isArray(fs.categories) ? fs.categories : [];
+  const overLimit = categories.filter(c => typeof c.over_limit_bytes === "number" && c.over_limit_bytes > 0);
   const verdict = fs.complete
-    ? `<span class="ok">categories add up within ${share(fs.tolerance)}</span>`
+    ? `<span class="ok">categories add up within ${share(fs.tolerance) || "?"}</span>`
     : `<span class="warn">incomplete: ${escapeHtml(String(fs.incomplete_reason || "unknown").replaceAll("_", " "))}`
       + `${fs.unreadable_dirs ? `, ${fs.unreadable_dirs} unreadable directories` : ""}</span>`;
+  const overNote = overLimit.length
+    ? ` · <span class="warn">${overLimit.length} categor${overLimit.length === 1 ? "y" : "ies"} over limit</span>`
+    : "";
+  const hasProblem = server.status === "stale" || !fs.complete || overLimit.length > 0;
+  const diskKey = `${server.server}::${fs.filesystem}`;
+  if (!hasProblem && manualDiskState.get(diskKey) === false) {
+    manualDiskState.delete(diskKey);
+  }
+  const isOpen = manualDiskState.has(diskKey) ? manualDiskState.get(diskKey) : hasProblem;
   return `<h3>${escapeHtml(server.server)} · ${escapeHtml(fs.filesystem)}</h3>`
-    + `<p>${escapeHtml(used)}; ${escapeHtml(gap)}; ${verdict}.</p>`
-    + table(DISK_HEAD, (fs.categories || []).map(diskRow), true);
+    + `<p>${escapeHtml(used)}; ${escapeHtml(gap)}; ${verdict}${overNote}.</p>`
+    + `<details data-disk-key="${escapeHtml(diskKey)}" data-disk-problem="${hasProblem ? "1" : "0"}" data-rendered-state="${isOpen ? "1" : "0"}"${isOpen ? " open" : ""}><summary class="muted">Category breakdown (${categories.length} categor${categories.length === 1 ? "y" : "ies"})</summary>`
+    + table(DISK_HEAD, categories.map(diskRow), true)
+    + `</details>`;
 }
 
 function renderDisk(disk) {
@@ -219,7 +259,7 @@ function renderCapacitySummary(subs, logins, now = Date.now()) {
     const fresh = readingState(row.reading?.status, row.reading?.age_s, staleAfter) === "fresh";
     const usage = fresh ? row : {};
     return [
-      text(row.account),
+      text(poolDisplayLabel(row.account)),
       headroomCell(row, staleAfter, now),
       windowLeft(usage.weekly || {}),
       resetSummaryCell(usage.weekly || {}, now),
@@ -250,7 +290,7 @@ function renderWorkingNow(active) {
     const ageVal = hasAge ? span(task.age_s) : ageSpan(task.started_at);
     const ageCls = hasAge ? (task.age_s > 3 * 3600 ? "num bad" : task.age_s > 2 * 3600 ? "num warn" : "num") : "num";
     return [
-      text(task.agent || "unknown"),
+      text(displayAgent(task.agent) || "unknown"),
       text(task.observed_model || task.model || null),
       text(taskAccountPool(task)),
       text(task.repo || null),

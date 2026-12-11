@@ -3,24 +3,33 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Releases | Machinery</title>
+<title>Releases — Machinery</title>
 <link rel="icon" href="data:,">
 <link rel="stylesheet" href="/machinery.css">
 <style>
   .release-identity { overflow-wrap: anywhere; }
   .release-pages:not([hidden]) { display: flex; gap: .75rem; align-items: center; margin-top: 1rem; }
   #release-picker { max-width: 100%; font: inherit; }
+  #release-list tbody tr { cursor: pointer; }
+  #release-list tbody tr:hover { background: var(--soft); }
+  #release-list tbody tr.selected { background: var(--soft); font-weight: 600; }
 </style>
 </head>
 <body>
 <a class="skip" href="#main">Skip to main content</a>
 <header>
   <div class="header-top">
-    <div class="title"><h1>Releases</h1></div>
+    <div class="title">
+      <h1>Releases</h1>
+      <p class="purpose">Recent machinery releases and each stage from release cut through rehearsal to host install.</p>
+    </div>
     <div class="header-utils">
       <nav class="sites" id="machinery-sites" aria-label="Sites"></nav>
       <button type="button" class="theme-toggle" id="theme-toggle">Theme: Auto</button>
-      <button type="button" class="retry" id="refresh-releases">Refresh</button>
+      <div class="refresh">
+        <span class="muted" id="last-refresh">Loading…</span>
+        <button type="button" class="retry" id="refresh-releases">Refresh</button>
+      </div>
     </div>
   </div>
   <div class="header-nav">
@@ -29,7 +38,7 @@
 </header>
 <main id="main" tabindex="-1">
   <section class="wide stacked" aria-labelledby="release-list-title">
-    <h2 id="release-list-title">Release list</h2>
+    <h2 id="release-list-title">Release list <span class="age" id="release-age">Loading…</span></h2>
     <p id="release-status" role="status">Loading releases…</p>
     <div id="release-list"></div>
     <div class="release-pages" id="release-pages" hidden>
@@ -45,7 +54,7 @@
 <script src="/machinery.js"></script>
 <script>
 "use strict";
-const {escapeHtml, labelled, safeHttpUrl, fetchJson, td, text} = Machinery;
+const {escapeHtml, labelled, safeHttpUrl, fetchJson, td, text, clockUtc, plainAge, panelAgeSeconds, displayAgent, initChrome} = Machinery;
 const API = "/api/releases/v1";
 const STAGES = {
   cut: "Release cut",
@@ -73,7 +82,7 @@ function showPipeline(release) {
     ], headers)}</tr>`;
   }).join("");
   const canaries = Object.entries(release.contract_canary).map(([route, result]) =>
-    `<li>${escapeHtml(route)}: ${escapeHtml(CANARIES[result] || "Unknown")}</li>`).join("");
+    `<li>${escapeHtml(displayAgent(route) || route)}: ${escapeHtml(CANARIES[result] || "Unknown")}</li>`).join("");
   return `<h3>v${escapeHtml(release.version)}</h3>
     <dl class="release-identity">
       <dt>Source commit</dt><dd><code>${escapeHtml(release.source_commit || "Unknown")}</code></dd>
@@ -86,7 +95,7 @@ function showPipeline(release) {
 
 function showReleases(releases) {
   const headers = ["Version", "Published (UTC)", "Release cut"];
-  const body = releases.map(release => `<tr>${labelled([
+  const body = releases.map(release => `<tr tabindex="0" data-release-version="${escapeHtml(release.version)}">${labelled([
     text(`v${release.version}`), text(release.published_at || "Unknown"),
     text(STATES[release.stages.cut.state] || "Unknown"),
   ], headers)}</tr>`).join("");
@@ -110,32 +119,80 @@ async function loadReleases(requestedPage) {
   byId("release-pages").hidden = true;
   status.textContent = "Loading releases…";
   try {
-    const {data} = await fetchJson(`${API}?page=${requestedPage}`);
+    const reading = await fetchJson(`${API}?page=${requestedPage}`);
+    const {data} = reading;
     if (data.availability !== "ok") throw new Error("Releases unavailable");
     page = requestedPage;
     byId("release-pages").hidden = page === 1 && !data.next_page;
     newer.disabled = page === 1;
     older.disabled = !data.next_page;
     status.textContent = data.releases.length ? "" : "No published releases on this page.";
+    const nowClock = clockUtc();
+    const ageS = panelAgeSeconds(reading);
+    const ageEl = byId("release-age");
+    if (ageEl) {
+      ageEl.textContent = ageS !== null
+        ? `Snapshot ${plainAge(ageS)} · checked ${nowClock}`
+        : `Live read · checked ${nowClock}`;
+    }
+    const refreshEl = byId("last-refresh");
+    if (refreshEl) refreshEl.textContent = `Checked ${nowClock}`;
     if (!data.releases.length) return;
-    byId("release-list").innerHTML = showReleases(data.releases);
+    const listBox = byId("release-list");
+    listBox.innerHTML = showReleases(data.releases);
     const picker = byId("release-picker");
     if (data.releases.some(release => release.version === selected)) picker.value = selected;
     const selectRelease = () => {
       selected = picker.value;
       const release = data.releases.find(item => item.version === selected);
       byId("pipeline").innerHTML = showPipeline(release);
+      if (typeof listBox.querySelectorAll === "function") {
+        for (const row of listBox.querySelectorAll("tbody tr")) {
+          const ver = row.dataset?.releaseVersion || (row.cells?.[0]?.textContent || "").replace(/^v/, "").trim();
+          const active = ver === selected;
+          row.classList.toggle("selected", active);
+          row.setAttribute?.("aria-selected", active ? "true" : "false");
+        }
+      }
+    };
+    const chooseRow = row => {
+      if (!row) return;
+      const ver = row.dataset?.releaseVersion || (row.cells?.[0]?.textContent || "").replace(/^v/, "").trim();
+      const activePicker = byId("release-picker");
+      if (ver && activePicker && activePicker.value !== ver) {
+        activePicker.value = ver;
+        activePicker.dispatchEvent?.(new Event("change"));
+      }
     };
     picker.addEventListener("change", selectRelease);
+    if (typeof listBox.addEventListener === "function" && !listBox.dataset?.rowClickBound) {
+      if (listBox.dataset) listBox.dataset.rowClickBound = "1";
+      listBox.addEventListener("click", event => {
+        if (event.target?.closest?.("a")) return;
+        chooseRow(event.target?.closest?.("tbody tr"));
+      });
+      listBox.addEventListener("keydown", event => {
+        if (event.key !== "Enter" && event.key !== " ") return;
+        const row = event.target?.closest?.("tbody tr");
+        if (!row) return;
+        event.preventDefault?.();
+        chooseRow(row);
+      });
+    }
     selectRelease();
     byId("release-detail").hidden = false;
   } catch {
+    const ageEl = byId("release-age");
+    if (ageEl) ageEl.textContent = "Unavailable";
+    const refreshEl = byId("last-refresh");
+    if (refreshEl) refreshEl.textContent = `Couldn't refresh, ${clockUtc()}`;
     status.textContent = "Release data is unavailable. Use Refresh to try again.";
   } finally {
     refresh.disabled = false;
   }
 }
 
+initChrome();
 byId("refresh-releases").addEventListener("click", () => loadReleases(page));
 byId("newer").addEventListener("click", () => loadReleases(page - 1));
 byId("older").addEventListener("click", () => loadReleases(page + 1));

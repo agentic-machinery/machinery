@@ -255,7 +255,7 @@ assert.match(problems, /2026-11-05 00:00Z/);
 // A listed name without text keeps its subject.
 assert.match(problems, /Unknown alert \(name not listed\): SubscriptionPoolRunsOutBeforeReset: Claude b/);
 assert.match(problems, /Subscription pool will run out early: Codex b</);
-assert.match(problems, /Subscription pool will run out early: AGY Claude\/GPT \(2 firing\)/);
+assert.match(problems, /Subscription pool will run out early: Gemini account a \(Claude\/GPT\) \(2 firing\)/);
 assert.equal((problems.match(/Approved change not merged/g) || []).length, 1);
 assert.equal((problems.match(/Subscription pool will run out early/g) || []).length, 2);
 assert.match(problems, /2026-11-11 00:00Z \(/);
@@ -653,7 +653,7 @@ const workingHtml = renderWorkingNow({
     {task_id: 'native-grok-review', agent: 'grok', model: 'grok-4.7', observed_model: 'grok-4.7-build', repo: 'machinery', age_s: 60},
   ],
 });
-assert.match(workingHtml, /<td>agy<\/td>.*gemini-4-neon.*AGY Gemini.*machinery.*2m.*cto-c3e4-overview-neon/);
+assert.match(workingHtml, /<td>Gemini<\/td>.*gemini-4-neon.*Gemini \(unspecified account\).*machinery.*2m.*cto-c3e4-overview-neon/);
 assert.match(workingHtml, /<td>codex<\/td>.*gpt-6\.2-sol.*Codex b.*learn-ukrainian.*1h 1m.*cto-c3e4-aud3944-sol/);
 assert.match(workingHtml, /<td>claude<\/td>.*claude-opus-5-5.*Claude a.*—.*1m.*rev-123-r1/);
 assert.match(workingHtml, /<td>grok<\/td><td data-label="Model">grok-4\.7-build<\/td><td data-label="Account \/ pool">Grok\+Cursor<\/td>.*native-grok-review/);
@@ -1227,4 +1227,331 @@ partialList.repositories[0].milestones[0].issues_status = 'partial';
 const html = renderProjects(partialList, null, planningWith(40), null, now);
 assert.doesNotMatch(html, /known blocker/);
 assert.match(html, /<span class="warn">1 known blocked<\/span>/);
+""")
+
+
+def test_slice3_gemini_labels_unknown_vs_zero_disk_collapse_and_pr_priority():
+    """Defect class: dashboards print raw 'AGY' labels or misattribute unspecified Gemini accounts,
+    coerce missing counts to 0 on routing/comms/retros/pull-requests, drop healthy disk open state on
+    refresh, bypass PR filters for private repos or omit unknown summary counters on outage, or leave
+    failing PRs unsorted below drafts."""
+    dashboards = machinery_path("api/dashboards")
+    fleet_html = (dashboards / "fleet.html").read_text(encoding="utf-8")
+    assert 'href="/model-stats#token-use"' in fleet_html
+
+    cell_helpers = r"""
+function stripTags(s) { return String(s).replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim(); }
+function labelledCells(fragment, label) {
+  const out = [];
+  for (const m of fragment.matchAll(/<td\b([^>]*)>([\s\S]*?)<\/td>/g)) {
+    const lbl = m[1].match(/\bdata-label="([^"]*)"/);
+    if (lbl && lbl[1] === label) out.push(stripTags(m[2]));
+  }
+  return out;
+}
+function tableRows(fragment) {
+  const rows = [];
+  for (const rm of fragment.matchAll(/<tr\b[^>]*>([\s\S]*?)<\/tr>/g)) {
+    const cells = [...rm[1].matchAll(/<td\b[^>]*>([\s\S]*?)<\/td>/g)].map(cm => stripTags(cm[1]));
+    if (cells.length) rows.push(cells);
+  }
+  return rows;
+}
+"""
+
+    # Shared Gemini naming + account a/b mapping + Overview healthy/unhealthy disk disclosure.
+    _node(_DOM + _machinery_js_prelude() + _page_script("index.html", until="\nconst PANELS = [") + cell_helpers + r"""
+assert.equal(Machinery.displayAgent('agy'), 'Gemini');
+assert.equal(Machinery.displayAgent('codex'), 'codex');
+assert.equal(Machinery.poolDisplayLabel('agy:gemini'), 'Gemini account a (Gemini)');
+assert.equal(Machinery.poolDisplayLabel('agy:claude_gpt:b'), 'Gemini account b (Claude/GPT)');
+assert.equal(Machinery.taskAccountPool({agent: 'agy', agy_account: 'b', model: 'claude-opus-5-5'}), 'Gemini account b (Claude/GPT)');
+assert.equal(Machinery.taskAccountPool({agent: 'agy', agy_account: 'a', model: 'gemini-4-neon'}), 'Gemini account a (Gemini)');
+assert.equal(Machinery.taskAccountPool({agent: 'agy', model: 'gemini-4-neon'}), 'Gemini (unspecified account)');
+assert.equal(Machinery.taskAccountPool({agent: 'agy', model: 'claude-opus-5-5'}), 'Gemini (Claude/GPT, unspecified account)');
+
+const healthyPayload = {
+  status: 'ok',
+  servers: [{
+    server: 'server-a', status: 'ok', census_age_s: 60,
+    filesystems: [{filesystem: '/data', used_bytes: 10e9, size_bytes: 100e9, unmeasured_bytes: 0, unmeasured_share: 0,
+      complete: true, tolerance: 0.05, categories: [{category: 'logs', bytes: 1e9, share: 0.1, change_7d_bytes: 0, oldest_item_age_s: 3600, retention_days: 7, over_limit_bytes: 0, complete: true}]}],
+  }],
+};
+const healthyDisk = renderDisk(healthyPayload);
+assert.match(healthyDisk, /<details\b[^>]*>/);
+assert.doesNotMatch(healthyDisk, /<details\b[^>]*\bopen\b/);
+assert.match(stripTags(healthyDisk), /Category breakdown \(1 category\)/);
+
+// Recovery sequence 1 (F4): stale auto-open collapses again when a healthy reading arrives with no user click.
+const stalePayload = {
+  status: 'ok',
+  servers: [{...healthyPayload.servers[0], status: 'stale'}],
+};
+assert.match(renderDisk(stalePayload), /<details\b[^>]*\bopen\b/);
+// Browser toggle matching rendered data-rendered-state="1" is ignored (not a user choice).
+recordDiskDisclosureToggle({
+  target: {tagName: 'DETAILS', open: true, closest: sel => sel === '#disk-content', dataset: {diskKey: 'server-a::/data', diskProblem: '1', renderedState: '1'}},
+});
+assert.doesNotMatch(renderDisk(healthyPayload), /<details\b[^>]*\bopen\b/);
+
+// Recovery sequence 2 (F4 + F16): manually opened healthy disclosure survives a transient outage,
+// closing it clears the manual-open override, and an immediate stale reading auto-expands.
+const userEl = {tagName: 'DETAILS', open: true, closest: sel => sel === '#disk-content', dataset: {diskKey: 'server-a::/data', diskProblem: '0', renderedState: '0'}};
+recordDiskDisclosureToggle({target: userEl});
+assert.match(renderDisk({status: 'unknown', reason_code: 'disk_census_unavailable'}), /Unknown/);
+assert.match(renderDisk(healthyPayload), /<details\b[^>]*\bopen\b/);
+userEl.open = false;
+recordDiskDisclosureToggle({target: userEl});
+assert.match(renderDisk(stalePayload), /<details\b[^>]*\bopen\b/);
+
+// Recovery sequence 3 (F15): manually closing an auto-expanded stale disclosure keeps it closed across stale refreshes and outages,
+// while recovering to healthy clears the manual-close override so a future problem auto-expands again.
+const staleCloseEl = {tagName: 'DETAILS', open: false, closest: sel => sel === '#disk-content', dataset: {diskKey: 'server-a::/data', diskProblem: '1', renderedState: '1'}};
+recordDiskDisclosureToggle({target: staleCloseEl});
+assert.doesNotMatch(renderDisk(stalePayload), /<details\b[^>]*\bopen\b/);
+assert.match(renderDisk({status: 'unknown', reason_code: 'disk_census_unavailable'}), /Unknown/);
+assert.doesNotMatch(renderDisk(stalePayload), /<details\b[^>]*\bopen\b/);
+assert.doesNotMatch(renderDisk(healthyPayload), /<details\b[^>]*\bopen\b/);
+assert.match(renderDisk(stalePayload), /<details\b[^>]*\bopen\b/);
+
+const problemDisk = renderDisk({
+  status: 'ok',
+  servers: [{
+    server: 'server-a', status: 'ok', census_age_s: 60,
+    filesystems: [{filesystem: '/data', used_bytes: 90e9, size_bytes: 100e9, unmeasured_bytes: 0, unmeasured_share: 0,
+      complete: true, tolerance: 0.05, categories: [{category: 'logs', bytes: 50e9, share: 0.55, change_7d_bytes: 10e9, oldest_item_age_s: 3600, retention_days: 7, over_limit_bytes: 5e9, complete: true}]}],
+  }],
+});
+assert.match(problemDisk, /<details\b[^>]*\bopen\b/);
+assert.match(stripTags(problemDisk), /1 category over limit/);
+""")
+
+    # Routing: Gemini pool labels, unspecified-account preservation (F14) fed from real _routing_decision,
+    # and missing counts stay unknown (never 0).
+    from datetime import UTC, datetime
+
+    from lu_machinery.api import runtime_router
+
+    now = datetime(2026, 12, 11, 10, 0, tzinfo=UTC)
+    routing_rows = [
+        runtime_router._routing_decision(
+            {"task_id": "t-unlabelled", "agent": "agy", "model": "gemini-4-neon", "mode": "workspace-write",
+             "status": "done", "started_at": "2026-12-11T09:50:00Z"},
+            now=now,
+        ),
+        runtime_router._routing_decision(
+            {"task_id": "t-explicit-a", "agent": "agy", "agy_account": "a", "model": "gemini-4-neon", "mode": "workspace-write",
+             "status": "done", "started_at": "2026-12-11T09:51:00Z"},
+            now=now,
+        ),
+        runtime_router._routing_decision(
+            {"task_id": "t-unlabelled-cg", "agent": "agy", "model": "claude-opus-5-5", "mode": "workspace-write",
+             "status": "done", "started_at": "2026-12-11T09:52:00Z"},
+            now=now,
+        ),
+        runtime_router._routing_decision(
+            {"task_id": "t-explicit-b", "agent": "agy", "agy_account": "b", "model": "claude-opus-5-5", "mode": "workspace-write",
+             "status": "done", "started_at": "2026-12-11T09:53:00Z"},
+            now=now,
+        ),
+    ]
+    assert all(row is not None for row in routing_rows)
+    routing_brief_counts = runtime_router._routing_lane_counts(routing_rows)
+
+    _node(
+        _DOM
+        + _machinery_js_prelude()
+        + _page_script("routing.html", until="\nfunction paintAges(")
+        + cell_helpers
+        + f"const projectedRoutingRows = {json.dumps(routing_rows)};\n"
+        + f"const projectedBriefCounts = {json.dumps(routing_brief_counts)};\n"
+        + r"""
+const flowHtml = renderFlow({
+  recent: {
+    status: 'ok', as_of: '2026-12-11T10:00:00Z', window_s: 86400, total: null,
+    counts: {
+      brief: {total: null, live: null, by_pool: {'agy:gemini': 4, 'agy:claude_gpt:b': 2}, admission: {}},
+      resolver: {total: 1, live: 0, by_pool: null, admission: {admitted: 1}},
+    },
+  },
+});
+const flowText = stripTags(flowHtml);
+assert.match(flowText, /Gemini account a \(Gemini\) 4/);
+assert.match(flowText, /Gemini account b \(Claude\/GPT\) 2/);
+assert.match(flowText, /unknown dispatches/);
+assert.match(flowText, /unknown deferred/);
+assert.match(flowText, /unknown refused/);
+assert.match(flowText, /unknown decisions started/);
+
+// F14: unlabelled AGY records (account_by: single_account) keep unspecified account in both rows and flow counts.
+const unlabelledRowText = stripTags(decisionRow(projectedRoutingRows[0]).join(' '));
+assert.match(unlabelledRowText, /on Gemini \(unspecified account\)/);
+assert.doesNotMatch(unlabelledRowText, /Gemini account a/);
+const explicitARowText = stripTags(decisionRow(projectedRoutingRows[1]).join(' '));
+assert.match(explicitARowText, /on Gemini account a \(Gemini\)/);
+const unlabelledCgRowText = stripTags(decisionRow(projectedRoutingRows[2]).join(' '));
+assert.match(unlabelledCgRowText, /on Gemini \(Claude\/GPT, unspecified account\)/);
+assert.doesNotMatch(unlabelledCgRowText, /Gemini account a/);
+const explicitBRowText = stripTags(decisionRow(projectedRoutingRows[3]).join(' '));
+assert.match(explicitBRowText, /on Gemini account b \(Claude\/GPT\)/);
+
+const liveFlowText = stripTags(renderFlow({
+  recent: {
+    status: 'ok', as_of: '2026-12-11T10:00:00Z', window_s: 86400, total: projectedRoutingRows.length,
+    counts: {brief: projectedBriefCounts, resolver: {total: 0, live: 0, by_pool: {}, admission: {}}},
+    decisions: projectedRoutingRows,
+  },
+}));
+assert.match(liveFlowText, /Gemini \(unspecified account\) 1/);
+assert.match(liveFlowText, /Gemini account a \(Gemini\) 1/);
+assert.match(liveFlowText, /Gemini \(Claude\/GPT, unspecified account\) 1/);
+assert.match(liveFlowText, /Gemini account b \(Claude\/GPT\) 1/);
+""")
+
+    # Fleet: Gemini display in workers fed by real delegate_router projection + missing comms window renders '?' (never 0).
+    from pathlib import Path
+
+    from lu_machinery.api import delegate_router
+
+    projected_active = delegate_router._panel_tasks(
+        {
+            "total": 2,
+            "tasks": [
+                delegate_router._task_summary(
+                    Path("t1.json"),
+                    {"task_id": "t1", "agent": "agy", "agy_account": "b", "model": "claude-opus-5-5", "status": "running"},
+                ),
+                delegate_router._task_summary(
+                    Path("t2.json"),
+                    {"task_id": "t2", "agent": "agy", "model": "gemini-4-neon", "status": "running"},
+                ),
+                delegate_router._task_summary(
+                    Path("t3.json"),
+                    {"task_id": "t3", "agent": "agy", "agy_account": "unexpected-evil", "model": "gemini-4-neon", "status": "running"},
+                ),
+            ],
+        }
+    )
+    assert [t["agy_account"] for t in projected_active["tasks"]] == ["b", None, None]
+
+    _node(
+        _DOM
+        + _machinery_js_prelude()
+        + _page_script("fleet.html", until="\nconst PANELS = [")
+        + cell_helpers
+        + f"const projectedActive = {json.dumps(projected_active)};\n"
+        + r"""
+const wHtml = renderWorkers(
+  {hosts: [{host_id: 'worker-a', freshness: 'fresh', workers_status: 'reported', workers: [
+    {id: 't1', agent: 'agy', kind: 'delegate', source: 'delegate', state: 'live', age_s: 30},
+    {id: 't2', agent: 'agy', kind: 'delegate', source: 'delegate', state: 'live', age_s: 20},
+  ]}]},
+  projectedActive,
+  'fresh',
+  null,
+);
+assert.deepEqual(labelledCells(wHtml, 'Agent'), ['Gemini', 'Gemini']);
+assert.deepEqual(labelledCells(wHtml, 'Account'), ['Gemini account b (Claude/GPT)', 'Gemini (unspecified account)']);
+
+const commsHtml = renderComms({
+  store: {reachable: true}, source: 'authority', deliveries: {queued: 0}, jobs: {queued: 0},
+  failure_windows: {'7d': {dead_letters: {total: 2, by_recipient: {cto: 2}}, failed_deliveries: {total: 0, by_recipient: {}}, failed_jobs: {total: 0, by_recipient: {}}}},
+  failure_lifetime: {dead_letters: 2, failed_deliveries: 0, failed_jobs: 0},
+});
+const ctoRow = tableRows(commsHtml).find(cells => cells[0] === 'cto');
+assert.ok(ctoRow, 'expected cto recipient row in comms table');
+assert.equal(ctoRow[2], '?');
+assert.equal(ctoRow[3], '2');
+""")
+
+    # Pull requests: summary strip + CI red sorted ahead of queued ahead of ready ahead of draft + filter works.
+    _node(_DOM + _machinery_js_prelude() + _page_script("pull-requests.html", until="\nconst PANELS = [") + cell_helpers + r"""
+const prsData = {
+  status: 'ok',
+  repositories: [{
+    name: 'machinery', private: false, status: 'ok', open_total: 4,
+    pull_requests: [
+      {number: 10, title: 'Draft PR', draft: true, ci: 'success', review: 'none', queue: null},
+      {number: 11, title: 'Ready PR', draft: false, ci: 'success', review: 'none', queue: null},
+      {number: 12, title: 'Queued PR', draft: false, ci: 'success', review: 'success', queue: {position: 1, state: 'queued'}},
+      {number: 13, title: 'Red CI PR', draft: false, ci: 'failure', review: 'none', queue: null},
+    ],
+  }],
+};
+const allHtml = renderPrs(prsData, 'fresh', 'all');
+const allText = stripTags(allHtml);
+assert.match(allText, /\b4 open\b/);
+assert.match(allText, /\b1 CI red\b/);
+assert.match(allText, /\b1 queued\b/);
+assert.ok(allHtml.indexOf('#13') < allHtml.indexOf('#12'));
+assert.ok(allHtml.indexOf('#12') < allHtml.indexOf('#11'));
+assert.ok(allHtml.indexOf('#11') < allHtml.indexOf('#10'));
+const redHtml = renderPrs(prsData, 'fresh', 'red');
+assert.match(redHtml, /#13/);
+assert.doesNotMatch(redHtml, /#12|#11|#10/);
+
+// Private repositories respect PR filter pills without leaking identities (F2),
+// and qualify the empty-match message when the row list is truncated (F9).
+const privateOnlyGreen = {
+  status: 'ok',
+  repositories: [{
+    name: 'private-repo', private: true, status: 'ok', open_total: 1,
+    pull_requests: [{number: null, title: null, draft: false, ci: 'success', review: 'none', queue: null}],
+  }],
+};
+const privateRedHtml = renderPrs(privateOnlyGreen, 'fresh', 'red');
+assert.match(stripTags(privateRedHtml), /No open PRs match this filter\./);
+assert.doesNotMatch(stripTags(privateRedHtml), /1 green/);
+
+const truncatedPrivateGreen = {
+  status: 'ok',
+  repositories: [{
+    name: 'private-repo', private: true, status: 'ok', open_total: 51,
+    pull_requests: [{number: null, title: null, draft: false, ci: 'success', review: 'none', queue: null}],
+  }],
+};
+const truncPrivateRedText = stripTags(renderPrs(truncatedPrivateGreen, 'fresh', 'red'));
+assert.match(truncPrivateRedText, /Showing newest 1 of 51 open PRs\./);
+assert.match(truncPrivateRedText, /No returned PRs match this filter\./);
+assert.doesNotMatch(truncPrivateRedText, /No open PRs match this filter\./);
+
+// Outage paths through renderPrs still display unknown summary counters (never 0+) (F3).
+for (const outage of [
+  {status: 'unknown', reason: 'github_unavailable', repositories: []},
+  {status: 'ok', repositories: [{name: 'machinery', private: false, status: 'unknown', reason: 'timeout'}]},
+]) {
+  const outText = stripTags(renderPrs(outage, 'unavailable', 'all'));
+  assert.match(outText, /\bunknown open\b/);
+  assert.match(outText, /\bunknown CI red\b/);
+  assert.match(outText, /\bunknown queued\b/);
+  assert.match(outText, /\bunknown waiting review\b/);
+  assert.doesNotMatch(outText, /\b0\+/);
+}
+
+// Truncated row list keeps exact open_total while marking status breakdowns with '+' (F8).
+const truncatedPrs = {
+  status: 'ok',
+  repositories: [{
+    name: 'machinery', private: false, status: 'ok', open_total: 53,
+    pull_requests: [{number: 99, title: 'Red', draft: false, ci: 'failure', review: 'none', queue: null}],
+  }],
+};
+const truncText = stripTags(renderPrs(truncatedPrs, 'fresh', 'all'));
+assert.match(truncText, /\b53 open\b/);
+assert.doesNotMatch(truncText, /\b53\+ open\b/);
+assert.match(truncText, /\b1\+ CI red\b/);
+""")
+
+    # Retros: missing documents renders unknown (never 0 or empty) in both overview and detail.
+    _node(_DOM + _machinery_js_prelude() + _page_script("retros.html", until="\nconst PANELS = [") + cell_helpers + r"""
+const retrosHtml = renderRetros({
+  status: 'ok',
+  statuses: ['done'],
+  retros: [{date: '2026-12-08', documents: null, decisions: {status: 'ok', total: 1, summary: {done: 1}}}],
+});
+const retroRows = tableRows(retrosHtml);
+assert.equal(retroRows.length, 1);
+assert.equal(retroRows[0][1], 'unknown');
+assert.match(stripTags(renderDocuments({date: '2026-12-08', documents: null})), /Documents list is unknown/);
 """)

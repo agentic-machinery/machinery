@@ -6,6 +6,11 @@
 <title>Pull requests — Machinery</title>
 <link rel="icon" href="data:,">
 <link rel="stylesheet" href="/machinery.css">
+<style>
+  .pr-summary { display: flex; flex-wrap: wrap; gap: 10px 18px; margin: 4px 0 10px; font-size: 13px; }
+  .pr-filters { display: flex; flex-wrap: wrap; gap: 6px; margin: 0 0 10px; }
+  .pr-filters button.active { background: var(--soft); color: var(--link); border-color: var(--link); font-weight: 600; }
+</style>
 </head>
 <body>
 <a class="skip" href="#main">Skip to main content</a>
@@ -33,6 +38,13 @@
   <section class="wide" id="prs">
     <h2>Pull requests and merge queue <span class="age" id="prs-age">Loading…</span></h2>
     <p id="prs-status" class="visually-hidden" aria-live="polite" aria-atomic="true"></p>
+    <div class="pr-filters" id="pr-filters" role="group" aria-label="Filter pull requests">
+      <button type="button" class="retry active" data-pr-filter="all" aria-pressed="true">All</button>
+      <button type="button" class="retry" data-pr-filter="red" aria-pressed="false">CI red</button>
+      <button type="button" class="retry" data-pr-filter="queued" aria-pressed="false">Queued</button>
+      <button type="button" class="retry" data-pr-filter="needs_review" aria-pressed="false">Needs review</button>
+      <button type="button" class="retry" data-pr-filter="ready" aria-pressed="false">Approved &amp; green</button>
+    </div>
     <div id="prs-content">Loading…</div>
   </section>
 </main>
@@ -64,10 +76,94 @@ function statusMix(pullRequests, labelFor) {
   return Array.from(counts, ([label, count]) => `${count} ${escapeHtml(label)}`).join(", ");
 }
 
-function renderPrs(prs, prState = null) {
+let activePrFilter = "all";
+let lastPrsData = null;
+let lastPrsState = null;
+
+function isCiRed(pr) {
+  return pr?.ci === "failure" || pr?.ci === "error";
+}
+
+function isNeedsReview(pr) {
+  return !pr?.draft && pr?.review !== "success";
+}
+
+function isApprovedGreen(pr) {
+  return !pr?.draft && pr?.ci === "success" && pr?.review === "success";
+}
+
+function prPriority(pr) {
+  if (isCiRed(pr)) return 0;
+  if (pr?.queue) return 1;
+  if (!pr?.draft) return 2;
+  return 3;
+}
+
+function matchesPrFilter(pr, mode) {
+  if (mode === "red") return isCiRed(pr);
+  if (mode === "queued") return Boolean(pr?.queue);
+  if (mode === "needs_review") return isNeedsReview(pr);
+  if (mode === "ready") return isApprovedGreen(pr);
+  return true;
+}
+
+function renderSummaryStrip(repos, expired, forceUnavailable = false) {
+  let openTotal = 0, queued = 0, red = 0, waitingReview = 0;
+  let readableRepos = 0;
+  let openIncomplete = false;
+  let rowsIncomplete = false;
+  for (const repo of repos) {
+    if (!repo || repo.status !== "ok") {
+      openIncomplete = true;
+      rowsIncomplete = true;
+      continue;
+    }
+    readableRepos += 1;
+    const list = Array.isArray(repo.pull_requests) ? repo.pull_requests : [];
+    const total = Number.isSafeInteger(repo.open_total) && repo.open_total >= list.length ? repo.open_total : null;
+    if (total === null) {
+      openIncomplete = true;
+      rowsIncomplete = true;
+    } else if (total > list.length) {
+      rowsIncomplete = true;
+    }
+    openTotal += total !== null ? total : list.length;
+    for (const pr of list) {
+      if (pr?.queue) queued += 1;
+      if (isCiRed(pr)) red += 1;
+      if (isNeedsReview(pr)) waitingReview += 1;
+    }
+  }
+  const noneReadable = forceUnavailable || (readableRepos === 0 && openIncomplete);
+  const openLabel = noneReadable || (openIncomplete && openTotal === 0)
+    ? "unknown"
+    : `${openTotal}${openIncomplete ? "+" : ""}`;
+  const rowSuffix = rowsIncomplete ? "+" : "";
+  const formatRowCount = n => (noneReadable ? "unknown" : `${n}${rowSuffix}`);
+  const redLabel = formatRowCount(red);
+  const queuedLabel = formatRowCount(queued);
+  const waitingLabel = formatRowCount(waitingReview);
+  const staleTag = !noneReadable && expired ? ' <span class="warn">(cached)</span>' : "";
+  const partialNote = noneReadable
+    ? ""
+    : openIncomplete
+      ? '<span class="muted">(partial — some repositories unavailable or total unknown)</span>'
+      : rowsIncomplete
+        ? '<span class="muted">(status breakdown partial — some repositories truncated)</span>'
+        : "";
+  return `<div class="pr-summary">`
+    + `<span><b>${escapeHtml(openLabel)}</b> open${staleTag}</span>`
+    + `<span class="${!noneReadable && red ? "bad" : ""}"><b>${escapeHtml(redLabel)}</b> CI red</span>`
+    + `<span class="${!noneReadable && queued ? "ok" : ""}"><b>${escapeHtml(queuedLabel)}</b> queued</span>`
+    + `<span class="${!noneReadable && waitingReview ? "warn" : ""}"><b>${escapeHtml(waitingLabel)}</b> waiting review</span>`
+    + partialNote
+    + `</div>`;
+}
+
+function renderPrs(prs, prState = null, filterMode = activePrFilter) {
   const repos = Array.isArray(prs.repositories) ? prs.repositories : [];
   // A failed whole read still lists every registered project, each unknown since its first failure.
-  if (prs.status !== "ok" && !repos.length) return unknown(prs.reason);
+  if (prs.status !== "ok" && !repos.length) return renderSummaryStrip([], false, true) + unknown(prs.reason);
   const allUnknown = repos.length > 0 && !repos.some(repo => repo && repo.status === "ok");
   const unavailable = prState === "unavailable" || allUnknown;
   const ageUnknown = !unavailable && prState === "unknown";
@@ -83,11 +179,12 @@ function renderPrs(prs, prState = null) {
           ? '<p class="warn">Freshness unknown. The snapshot age is known, and the freshness bound is not, so CI, review, and queue positions are not confirmed as current.</p>'
           : "";
   if (unavailable) {
-    return stateNote + repos.map(repo => {
+    return stateNote + renderSummaryStrip(repos, expired, true) + repos.map(repo => {
       const reason = repo && repo.status !== "ok" ? repo.reason : "snapshot unavailable";
       return `<h3>${repositoryName(repo)}</h3>` + unreadable(repo, reason);
     }).join("");
   }
+  const summaryStrip = renderSummaryStrip(repos, expired, false);
   const sections = repos.map(repo => {
     const name = repositoryName(repo);
     if (repo?.status !== "ok") return `<h3>${name}</h3>` + unreadable(repo, repo?.reason);
@@ -100,14 +197,24 @@ function renderPrs(prs, prState = null) {
       : total > list.length
         ? `<p class="warn">Showing newest ${list.length} of ${total} open PRs.</p>`
         : "";
+    const visible = [...list]
+      .filter(pr => matchesPrFilter(pr, filterMode))
+      .sort((a, b) => prPriority(a) - prPriority(b) || (Number(b.number) || 0) - (Number(a.number) || 0));
+    if (!visible.length && filterMode !== "all") {
+      const rowListIncomplete = total === null || total > list.length;
+      const emptyMsg = rowListIncomplete
+        ? "No returned PRs match this filter."
+        : "No open PRs match this filter.";
+      return title + truncatedNote + `<p class="muted">${emptyMsg}</p>`;
+    }
     if (repo.private !== false) {
-      const summary = list.length
-        ? `<p><strong>CI</strong> ${statusMix(list, pr => ciLabel(pr.ci)[0].replace(/^CI /, ""))}</p>`
-          + `<p><strong>Review</strong> ${statusMix(list, pr => reviewLabel(pr.review)[0])}</p>`
+      const summary = visible.length
+        ? `<p><strong>CI</strong> ${statusMix(visible, pr => ciLabel(pr.ci)[0].replace(/^CI /, ""))}</p>`
+          + `<p><strong>Review</strong> ${statusMix(visible, pr => reviewLabel(pr.review)[0])}</p>`
         : '<p class="muted">No CI or review statuses returned.</p>';
       return title + truncatedNote + summary;
     }
-    const rows = list.map(pr => {
+    const rows = visible.map(pr => {
       const [ci, ciClass] = ciLabel(pr.ci);
       const [review, reviewClass] = reviewLabel(pr.review);
       const name = text(pr.draft ? "draft" : "ready for review");
@@ -125,7 +232,7 @@ function renderPrs(prs, prState = null) {
     });
     return title + truncatedNote + table(["PR", "Title", "Age", "State", "CI", "Review", "Queue"], rows);
   }).join("");
-  return stateNote + (sections || '<p class="muted">No open pull requests.</p>');
+  return stateNote + summaryStrip + (sections || '<p class="muted">No open pull requests.</p>');
 }
 
 const PANELS = [
@@ -134,21 +241,42 @@ const PANELS = [
     label: "Pull requests",
     urls: ["/api/git/pull-requests"],
     withReadings: true,
-    render: (prs, readings, now) => renderPrs(prs, prSnapshotState(readings?.[0], now).status),
+    render: (prs, readings, now) => {
+      const st = prSnapshotState(readings?.[0], now).status;
+      lastPrsData = prs;
+      lastPrsState = st;
+      return renderPrs(prs, st, activePrFilter);
+    },
     onData: (_data, latest, readings, now) => { latest.prsStatus = prSnapshotState(readings?.[0], now).status; },
-    onError: latest => { latest.prsStatus = null; },
+    onError: latest => { latest.prsStatus = null; lastPrsData = null; lastPrsState = null; },
     onTick: (panel, latest, updateChips, now) => {
       if (!panel.ok) return;
       const reading = panel.readings?.[0];
       const next = prSnapshotState(reading, now);
       if (next.status === latest.prsStatus) return;
       latest.prsStatus = next.status;
+      lastPrsState = next.status;
       const box = document.getElementById("prs-content");
-      if (box && reading && reading.data) box.innerHTML = renderPrs(reading.data, next.status);
+      if (box && reading && reading.data) box.innerHTML = renderPrs(reading.data, next.status, activePrFilter);
       updateChips();
     },
   },
 ];
+
+if (typeof document === "object" && document && typeof document.addEventListener === "function") {
+  document.addEventListener("click", event => {
+    const btn = event.target?.closest?.("button[data-pr-filter]");
+    if (!btn) return;
+    activePrFilter = btn.dataset.prFilter || "all";
+    for (const el of document.querySelectorAll("button[data-pr-filter]")) {
+      const active = el.dataset.prFilter === activePrFilter;
+      el.classList.toggle("active", active);
+      el.setAttribute("aria-pressed", active ? "true" : "false");
+    }
+    const box = document.getElementById("prs-content");
+    if (box && lastPrsData) box.innerHTML = renderPrs(lastPrsData, lastPrsState, activePrFilter);
+  });
+}
 
 const runner = createPanelRunner({
   panels: PANELS,

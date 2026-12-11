@@ -406,7 +406,6 @@ def test_machinery_split_pages_contracts_shared_assets_and_scoped_reads():
             "/api/comms/v1/metrics",
             "/api/git/pull-requests",
             "/api/fleet/seats",
-            "/api/fleet/model-stats",
             "/api/fleet/acp/conversations",
             "/api/runtime/acp/conversations",
         },

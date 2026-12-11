@@ -82,13 +82,13 @@ def _document_url_base() -> str | None:
     return f"https://github.com/{slug}/blob/main/{'/'.join(RETROS_REL)}"
 
 
-def _documents(folder: Path, url_base: str | None, retro: str) -> tuple[list[dict[str, Any]], bool]:
+def _documents(folder: Path, url_base: str | None, retro: str) -> tuple[list[dict[str, Any]] | None, bool]:
     documents: list[dict[str, Any]] = []
     try:
         with os.scandir(folder) as iterator:
             entries = sorted(iterator, key=lambda entry: entry.name)
     except OSError:
-        return [], False
+        return None, False
     for entry in entries:
         # A name the OPSEC scanner or the secret redactor would flag is not listed at all.
         if not _DOCUMENT_NAME_RE.fullmatch(entry.name) or scan_text(entry.name) or redact_text(entry.name) != entry.name:
