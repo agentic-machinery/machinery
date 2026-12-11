@@ -730,12 +730,17 @@ assert.match(xssHtml, /&lt;img src=x onerror=alert\(1\)&gt;/);
     assert ran.returncode == 0, ran.stdout + ran.stderr
 
 
-def test_telemetry_page_failure_first_source_age_unknown_and_gemini_labels(tmp_path: Path) -> None:
+def test_telemetry_page_failure_first_source_age_unknown_and_gemini_labels() -> None:
     """Defect class: telemetry.html buries failures below a blank picker, wraps 6 pipeline stages onto
-    multiple rows or drops horizontal scrolling at mobile widths, hides per-dataset source/age metadata,
-    conflates missing event timestamps with empty windows, coerces missing counts to 0, or prints raw
-    'agy' / 'Slice 4' labels."""
+    multiple rows or drops horizontal scrolling at mobile widths (F10), hides per-dataset source/age metadata,
+    conflates missing telemetry coverage with healthy zero counts (F13), omits model-stats provenance on weekly
+    process report metrics/bottlenecks (F14), omits clickable filters beyond 10 failure codes (F15), coerces
+    missing counts to 0, or prints raw 'agy' / 'Slice 4' labels."""
+    import http.server
+    import os
     import shutil
+    import tempfile
+    import threading
 
     dashboards = machinery_path("api/dashboards")
     html = (dashboards / "telemetry.html").read_text(encoding="utf-8")
@@ -747,8 +752,9 @@ def test_telemetry_page_failure_first_source_age_unknown_and_gemini_labels(tmp_p
     assert errors_pos < picker_pos < tasks_pos
     assert "Slice 4" not in html
 
-    # F7/F10: Measure actual browser-computed .pipeline layout at desktop (1280px) and mobile (390px)
-    # viewports using headless Chrome — zero CSS selector or syntax pinning.
+    # F7/F10: Render the ACTUAL production telemetry.html (real renderTrace(), machinery.css, machinery.js)
+    # in headless Chrome inside real 1280px and 390px iframes using a short isolated temp dir so Chrome
+    # runs reliably under deep managed pytest scratch paths without socket-path overflow.
     chrome = (
         shutil.which("google-chrome")
         or shutil.which("chromium")
@@ -756,59 +762,187 @@ def test_telemetry_page_failure_first_source_age_unknown_and_gemini_labels(tmp_p
         or ("/opt/google/chrome/chrome" if Path("/opt/google/chrome/chrome").is_file() else None)
     )
     assert chrome is not None, "headless browser binary required for computed pipeline layout check"
-    style_match = re.search(r"<style\b[^>]*>([\s\S]*?)</style>", html, re.IGNORECASE)
-    assert style_match is not None
-    base_css = (dashboards / "machinery.css").read_text(encoding="utf-8")
-    stage_divs = "".join(
-        f'<div class="stage ok"><div class="stage-name">{name}</div><span class="badge ok">ok</span></div>'
-        for name in ("Admission", "Run", "Review", "CI", "Merge queue", "Landing")
+
+    telemetry_bytes = html.replace("__MACHINERY_NAV__", "").encode("utf-8")
+    css_bytes = (dashboards / "machinery.css").read_bytes()
+    js_bytes = (dashboards / "machinery.js").read_bytes()
+    trace_payload = json.dumps({
+        "caller_scope": "trusted",
+        "provenance": {"source": ["telemetry-event.v2:public"]},
+        "freshness": {"events_last_ts": "2026-12-11T10:00:00+00:00", "dataset_last_ts": "2026-12-11T10:00:00+00:00"},
+        "denominators": {"events_considered": 6, "log_complete": True},
+        "result": {
+            "task_id": "t-layout",
+            "stages": {
+                "admission": "ok", "run": "ok", "review": "ok",
+                "ci": "ok", "merge_group": "ok", "landing": "ok",
+            },
+            "failed_stage": None,
+            "unknown_stages": [],
+            "unknown_reasons": {},
+            "prs": [],
+            "timeline": [],
+            "timeline_total": 0,
+            "runs": [],
+            "records": None,
+        },
+    }).encode("utf-8")
+    empty_errors = json.dumps({
+        "caller_scope": "trusted",
+        "provenance": {"source": ["telemetry-event.v2:public"]},
+        "freshness": {"events_last_ts": None, "dataset_last_ts": None},
+        "denominators": {"events_considered": 0, "events_read": 0, "log_complete": True, "log_loss": {}},
+        "result": {
+            "failures_by_stage": {}, "failures_by_code": {}, "unknown_by_stage": {}, "unknown_by_reason": {},
+            "review_outcomes": {"approved": 0, "changes_requested": 0, "unrecorded": 0}, "delegated": 0,
+            "failures": [], "failures_total": 0, "filter": {"stage": None, "failure_code": None}, "events_by_host": {},
+        },
+    }).encode("utf-8")
+    empty_cap = json.dumps({
+        "caller_scope": "trusted",
+        "provenance": {"source": ["telemetry-event.v2:public"]},
+        "freshness": {"events_last_ts": None, "dataset_last_ts": None},
+        "denominators": {"events_considered": 0, "log_complete": True},
+        "result": {"state": "unknown", "settlements_by_host": {}},
+    }).encode("utf-8")
+    empty_servers = json.dumps({
+        "availability": "ok",
+        "provenance": {"source": ["prometheus:node"]},
+        "result": {"servers": []},
+    }).encode("utf-8")
+    empty_tasks = json.dumps({
+        "caller_scope": "trusted",
+        "provenance": {"source": ["telemetry-event.v2:public"]},
+        "freshness": {"events_last_ts": None, "dataset_last_ts": None},
+        "denominators": {"events_considered": 0, "log_complete": True},
+        "result": {"tasks": [], "host_ids": [], "total_tasks": 0, "tasks_truncated": False},
+    }).encode("utf-8")
+    probe_host = (
+        b"<!doctype html><html><head><meta charset='utf-8'></head><body style='margin:0'>"
+        b"<iframe id='desktop' src='/telemetry?task_id=t-layout' style='width:1280px;height:900px;border:0'></iframe>"
+        b"<iframe id='mobile' src='/telemetry?task_id=t-layout' style='width:390px;height:900px;border:0'></iframe>"
+        b"<pre id='probe-out'></pre>"
+        b"<script>"
+        b"function measure(id) {"
+        b"  const f = document.getElementById(id);"
+        b"  const win = f && f.contentWindow;"
+        b"  const doc = f && f.contentDocument;"
+        b"  if (!win || !doc) return null;"
+        b"  const p = doc.querySelector('.pipeline');"
+        b"  const stages = p ? Array.from(p.querySelectorAll('.pstage')) : [];"
+        b"  if (!p || !stages.length) return null;"
+        b"  const cs = win.getComputedStyle(p);"
+        b"  return {"
+        b"    innerWidth: win.innerWidth,"
+        b"    count: stages.length,"
+        b"    tops: stages.map(el => Math.round(el.getBoundingClientRect().top)),"
+        b"    overflowX: cs.overflowX,"
+        b"    scrollWidth: p.scrollWidth,"
+        b"    clientWidth: p.clientWidth"
+        b"  };"
+        b"}"
+        b"function tryFinish() {"
+        b"  const d = measure('desktop');"
+        b"  const m = measure('mobile');"
+        b"  if (d && m) {"
+        b"    document.getElementById('probe-out').textContent = JSON.stringify({desktop: d, mobile: m});"
+        b"    return true;"
+        b"  }"
+        b"  return false;"
+        b"}"
+        b"function watchFrame(id) {"
+        b"  const f = document.getElementById(id);"
+        b"  const attach = () => {"
+        b"    if (tryFinish()) return;"
+        b"    const doc = f.contentDocument;"
+        b"    if (doc && doc.body) {"
+        b"      const obs = new MutationObserver(() => { if (tryFinish()) obs.disconnect(); });"
+        b"      obs.observe(doc.body, {childList: true, subtree: true});"
+        b"    }"
+        b"  };"
+        b"  f.addEventListener('load', attach);"
+        b"  if (f.contentDocument && f.contentDocument.readyState === 'complete') attach();"
+        b"}"
+        b"watchFrame('desktop');"
+        b"watchFrame('mobile');"
+        b"</script></body></html>"
     )
-    probe_html = (
-        "<!doctype html><html lang='en'><head><meta charset='utf-8'>"
-        "<meta name='viewport' content='width=device-width, initial-scale=1'>"
-        f"<style>{base_css}\n{style_match.group(1)}</style></head><body>"
-        f"<main><section class='wide stacked'><div class='pipeline'>{stage_divs}</div></section></main>"
-        "<pre id='probe-out'></pre>"
-        "<script>"
-        "const p = document.querySelector('.pipeline');"
-        "const stages = Array.from(p.querySelectorAll('.stage'));"
-        "const cs = getComputedStyle(p);"
-        "document.getElementById('probe-out').textContent = JSON.stringify({"
-        "  count: stages.length,"
-        "  tops: stages.map(el => Math.round(el.getBoundingClientRect().top)),"
-        "  overflowX: cs.overflowX,"
-        "  scrollWidth: p.scrollWidth,"
-        "  clientWidth: p.clientWidth"
-        "});"
-        "</script></body></html>"
-    )
-    probe_file = tmp_path / "pipeline_layout_probe.html"
-    probe_file.write_text(probe_html, encoding="utf-8")
-    for width_px in (1280, 390):
-        dom_run = subprocess.run(
-            [
-                chrome,
-                "--headless=new",
-                "--disable-gpu",
-                "--no-sandbox",
-                f"--window-size={width_px},900",
-                "--dump-dom",
-                probe_file.as_uri(),
-            ],
-            capture_output=True,
-            text=True,
-            check=False,
-            timeout=30,
-        )
-        assert dom_run.returncode == 0, dom_run.stderr
-        out_match = re.search(r"<pre[^>]*id=\"probe-out\"[^>]*>([\s\S]*?)</pre>", dom_run.stdout)
-        assert out_match is not None, dom_run.stdout
-        measured = json.loads(out_match.group(1))
-        assert measured["count"] == 6, f"width={width_px}: {measured}"
-        assert max(measured["tops"]) - min(measured["tops"]) <= 1, f"width={width_px}: {measured}"
-        if width_px <= 480:
-            assert measured["scrollWidth"] > measured["clientWidth"], f"width={width_px}: {measured}"
-            assert measured["overflowX"] in {"auto", "scroll"}, f"width={width_px}: {measured}"
+
+    class _FixtureHandler(http.server.BaseHTTPRequestHandler):
+        def do_GET(self) -> None:
+            path = self.path.split("?", 1)[0]
+            routes: dict[str, tuple[str, bytes]] = {
+                "/probe": ("text/html; charset=utf-8", probe_host),
+                "/telemetry": ("text/html; charset=utf-8", telemetry_bytes),
+                "/machinery.css": ("text/css; charset=utf-8", css_bytes),
+                "/machinery.js": ("application/javascript; charset=utf-8", js_bytes),
+                "/api/telemetry/v1/trace": ("application/json", trace_payload),
+                "/api/telemetry/v1/errors": ("application/json", empty_errors),
+                "/api/telemetry/v1/capacity": ("application/json", empty_cap),
+                "/api/telemetry/v1/servers": ("application/json", empty_servers),
+                "/api/telemetry/v1/tasks": ("application/json", empty_tasks),
+                "/api/telemetry/v1/tests": ("application/json", b"{}"),
+                "/api/telemetry/v1/triggers": ("application/json", b"{}"),
+                "/api/ops/v1/owner-waits": ("application/json", b'{"items":[]}'),
+                "/api/meta": ("application/json", b"{}"),
+            }
+            if path.startswith("/api/telemetry/v1/trace/"):
+                path = "/api/telemetry/v1/trace"
+            if path in routes:
+                ctype, payload = routes[path]
+                self.send_response(200)
+                self.send_header("Content-Type", ctype)
+                self.send_header("Content-Length", str(len(payload)))
+                self.end_headers()
+                self.wfile.write(payload)
+            else:
+                self.send_response(404)
+                self.end_headers()
+
+        def log_message(self, format: str, *args: object) -> None:
+            return
+
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _FixtureHandler)
+    port = server.server_address[1]
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        with tempfile.TemporaryDirectory(dir="/tmp", prefix="ct_") as short_dir:
+            chrome_env = {**os.environ, "TMPDIR": short_dir, "XDG_CONFIG_HOME": short_dir, "XDG_CACHE_HOME": short_dir}
+            dom_run = subprocess.run(
+                [
+                    chrome,
+                    "--headless=new",
+                    "--disable-gpu",
+                    "--no-sandbox",
+                    f"--user-data-dir={short_dir}/u",
+                    "--window-size=1400,1900",
+                    "--virtual-time-budget=5000",
+                    "--dump-dom",
+                    f"http://127.0.0.1:{port}/probe",
+                ],
+                capture_output=True,
+                text=True,
+                env=chrome_env,
+                check=False,
+                timeout=30,
+            )
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=5)
+    assert dom_run.returncode == 0, dom_run.stderr
+    out_match = re.search(r"<pre[^>]*id=\"probe-out\"[^>]*>([\s\S]*?)</pre>", dom_run.stdout)
+    assert out_match is not None and out_match.group(1).strip(), dom_run.stdout
+    measured = json.loads(out_match.group(1))
+    desktop, mobile = measured["desktop"], measured["mobile"]
+    assert desktop["innerWidth"] == 1280, desktop
+    assert mobile["innerWidth"] == 390, mobile
+    for label, view in (("desktop", desktop), ("mobile", mobile)):
+        assert view["count"] == 6, f"{label}: {view}"
+        assert max(view["tops"]) - min(view["tops"]) <= 1, f"{label}: {view}"
+    assert mobile["scrollWidth"] > mobile["clientWidth"], mobile
+    assert mobile["overflowX"] in {"auto", "scroll"}, mobile
 
     node_script = r"""
 const assert = require('node:assert/strict');
@@ -820,7 +954,7 @@ const marker = '<script src="/machinery.js"></script>';
 const after = html.slice(html.indexOf(marker) + marker.length);
 const inline = after.slice(after.indexOf('<script>') + '<script>'.length, after.indexOf('</script>'));
 const body = inline.slice(0, inline.indexOf('\nbindTelemetryPage();'));
-const ui = new Function('Machinery', body + '\nreturn {state, sectionAgeLabel, renderTrace, renderTasks, renderErrors, renderDeployCheck, displayAgent};')(M);
+const ui = new Function('Machinery', body + '\nreturn {state, sectionAgeLabel, renderTrace, renderTasks, renderErrors, renderDeployCheck, renderProcessReport, displayAgent};')(M);
 
 function cellsByLabel(fragment, label) {
   const results = [];
@@ -981,6 +1115,88 @@ const deployUnknownHtml = ui.renderDeployCheck({
 assert.match(deployUnknownHtml, /Source: telemetry-event\.v2:public/);
 assert.deepEqual(cellsByLabel(deployUnknownHtml, 'Judged').map(c => c.text), ['unknown', 'unknown']);
 assert.deepEqual(cellsByLabel(deployUnknownHtml, 'Failed').map(c => c.text), ['unknown', 'unknown']);
+
+// F13: Missing telemetry coverage (empty store, log_complete=false, no loss counters) stays unknown (never green 0).
+const missingCovHtml = ui.renderErrors({
+  caller_scope: 'trusted',
+  provenance: {source: ['telemetry-event.v2:public']},
+  freshness: {events_last_ts: null, dataset_last_ts: null},
+  denominators: {events_read: 0, events_considered: 0, log_complete: false, log_loss: {public: null}},
+  result: {
+    failures_by_stage: {}, failures_by_code: {}, unknown_by_stage: {}, unknown_by_reason: {},
+    review_outcomes: {approved: 0, changes_requested: 0, unrecorded: 0}, delegated: 0,
+    failures_total: 0, filter: {stage: null, failure_code: null}, failures: [],
+  },
+}, null, null, null);
+assert.doesNotMatch(missingCovHtml, /kpi-card ok/);
+assert.doesNotMatch(missingCovHtml, /All outcomes classified/);
+assert.match(missingCovHtml, /Telemetry coverage unknown/);
+
+// F13b: Incomplete log with observed events labels counts as observed (never green ok / All outcomes classified).
+const partialCovHtml = ui.renderErrors({
+  caller_scope: 'trusted',
+  provenance: {source: ['telemetry-event.v2:public']},
+  freshness: {events_last_ts: '2026-12-11T10:00:00+00:00', dataset_last_ts: '2026-12-11T10:00:00+00:00'},
+  denominators: {events_read: 5, events_considered: 5, log_complete: false, log_loss: {public: {dropped: {busy: 1}, emit_errors: 0, last_loss_at: '2026-12-11T09:50:00+00:00'}}},
+  result: {
+    failures_by_stage: {}, failures_by_code: {}, unknown_by_stage: {}, unknown_by_reason: {},
+    review_outcomes: {approved: 0, changes_requested: 0, unrecorded: 0}, delegated: 0,
+    failures_total: 0, filter: {stage: null, failure_code: null}, failures: [],
+  },
+}, null, null, null);
+assert.doesNotMatch(partialCovHtml, /All outcomes classified/);
+assert.match(partialCovHtml, /0 observed/);
+
+// F14: Process report shows model_stats read time on header, model_stats metric rows, and model_stats bottleneck.
+const procHtml = ui.renderProcessReport({
+  caller_scope: 'trusted',
+  provenance: {source: ['telemetry-event.v2:public']},
+  freshness: {events_last_ts: null, dataset_last_ts: null, model_stats_read_at: '2026-12-11T11:30:00+00:00'},
+  denominators: {events_read: 0, events_considered: 0, log_complete: true},
+  result: {
+    weeks: {this_week: {since: '2026-12-04T12:00:00+00:00', until: '2026-12-11T12:00:00+00:00'}, last_week: {since: '2026-11-27T12:00:00+00:00', until: '2026-12-04T12:00:00+00:00'}},
+    event_log_retained_since: '2026-12-01T00:00:00+00:00',
+    bottleneck: {metric: 'worker_done_rate', title: 'Worker outcomes: done', this_week: 0.8, last_week: 0.95, adverse_score: 0.15, basis: 'full_weeks'},
+    gaps: {},
+    events_by_host: {},
+    metrics: [
+      {id: 'worker_done_rate', title: 'Worker outcomes: done', unit: 'rate', source: 'model_stats', definition: 'done share',
+       this_week: {value: 0.8, denominator: 20, known: 20, unknown_share: 0}, last_week: {value: 0.95, denominator: 20, known: 20, unknown_share: 0},
+       change: {state: 'worse', adverse_score: 0.15, basis: 'full_weeks'}},
+      {id: 'ci_failure_rate', title: 'PR CI failure rate', unit: 'rate', source: 'telemetry', definition: 'ci fail share',
+       this_week: {value: null, reason: 'no_events'}, last_week: {value: null, reason: 'no_events'},
+       change: {state: 'unknown', adverse_score: null, basis: 'full_weeks'}},
+    ],
+  },
+}, null, null);
+assert.match(procHtml, /Model stats — Source: model_stats · read time 2026-12-11 11:30Z/);
+assert.match(procHtml, /Top bottleneck:[\s\S]*Source: model_stats · read time 2026-12-11 11:30Z/);
+const provCells = cellsByLabel(procHtml, 'Source &amp; age');
+assert.equal(provCells.length, 2);
+assert.match(provCells[0].text, /model_stats · read time 2026-12-11 11:30Z/);
+assert.match(provCells[1].text, /telemetry-event\.v2:public · no events in window/);
+
+// F15: Failure codes beyond top 10 remain clickable inside expandable <details> filter buttons.
+const twelveCodes = {};
+for (let i = 1; i <= 10; i++) twelveCodes[`admission:reason_${String(i).padStart(2, '0')}`] = 20 - i;
+twelveCodes['ci:failure'] = 2;
+twelveCodes['ci:timed_out'] = 1;
+const manyCodesHtml = ui.renderErrors({
+  caller_scope: 'trusted',
+  provenance: {source: ['telemetry-event.v2:public']},
+  freshness: {events_last_ts: '2026-12-11T10:00:00+00:00', dataset_last_ts: '2026-12-11T10:00:00+00:00'},
+  denominators: {events_read: 50, events_considered: 50, log_complete: true},
+  result: {
+    failures_by_stage: {admission: 145, ci: 3},
+    failures_by_code: twelveCodes,
+    unknown_by_stage: {}, unknown_by_reason: {},
+    review_outcomes: {approved: 0, changes_requested: 0, unrecorded: 0}, delegated: 0,
+    failures_total: 148, filter: {stage: null, failure_code: null}, failures: [],
+  },
+}, null, null, null);
+assert.match(manyCodesHtml, /data-filter-failure-code="ci:failure"/);
+assert.match(manyCodesHtml, /data-filter-failure-code="ci:timed_out"/);
+assert.match(manyCodesHtml, /<details[^>]*class="more-filters"/);
 """
     ran = subprocess.run(
         ["node", "-e", node_script, str(dashboards / "machinery.js")],

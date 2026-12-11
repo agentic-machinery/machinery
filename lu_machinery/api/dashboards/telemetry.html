@@ -1111,7 +1111,8 @@ function renderFilterableKvCard(title, obj, options = {}) {
   const maxVal = Math.max(1, entries[0][1]);
   const totalVal = entries.reduce((acc, [, v]) => acc + v, 0);
   const shown = entries.slice(0, maxItems);
-  const items = shown.map(([k, v]) => {
+  const rest = entries.slice(maxItems);
+  const renderEntry = ([k, v]) => {
     const pct = totalVal > 0 ? Math.round((v / totalVal) * 100) : 0;
     const width = Math.max(4, Math.round((v / maxVal) * 100));
     const isActive = active === k;
@@ -1123,8 +1124,12 @@ function renderFilterableKvCard(title, obj, options = {}) {
       + `<span class="kv-btn-row"><span>${escapeHtml(display)}</span><span class="val">${escapeHtml(v)} <small class="muted">(${pct}%)</small></span></span>`
       + `<span class="kv-bar"><span style="width:${width}%"></span></span>`
       + `</button></li>`;
-  }).join("");
-  const extra = entries.length > maxItems ? `<p class="muted">+${entries.length - maxItems} more</p>` : "";
+  };
+  const items = shown.map(renderEntry).join("");
+  const activeInRest = Boolean(active && rest.some(([k]) => k === active));
+  const extra = rest.length
+    ? `<details class="more-filters"${activeInRest ? " open" : ""}><summary class="muted">Show +${rest.length} more</summary><ul class="kv-list">${rest.map(renderEntry).join("")}</ul></details>`
+    : "";
   return `<div class="summary-card"><h3>${escapeHtml(title)}</h3><ul class="kv-list">${items}</ul>${extra}</div>`;
 }
 
@@ -1172,27 +1177,67 @@ function renderErrors(errorsDoc, errorsError, capacityDoc, capacityError, filter
   const capKnown = Boolean(capRes && capRes.state !== "unknown" && typeof capRes.constraint_recorded === "number");
   const tasksTotal = state.tasksDoc?.result?.total_tasks;
   const delegatedVal = typeof errRes.delegated === "number" && Number.isFinite(errRes.delegated) ? errRes.delegated : null;
+  const logIncomplete = errorsDoc.denominators?.log_complete === false;
+  const logLoss = errorsDoc.denominators?.log_loss && typeof errorsDoc.denominators.log_loss === "object"
+    ? errorsDoc.denominators.log_loss
+    : null;
+  const hasCoverageSignal = Boolean(
+    (typeof errorsDoc.denominators?.events_read === "number" && errorsDoc.denominators.events_read > 0)
+    || (logLoss && Object.values(logLoss).some(v => v !== null)),
+  );
+  const coverageMissing = logIncomplete && !hasCoverageSignal;
+
+  const failCardTone = (totalFailures === null || coverageMissing)
+    ? "warn"
+    : totalFailures > 0 ? "bad" : (logIncomplete ? "warn" : "ok");
+  const failCardVal = (totalFailures === null || coverageMissing)
+    ? "unknown"
+    : (logIncomplete ? `${totalFailures.toLocaleString()} observed` : totalFailures.toLocaleString());
+  const failCardSub = coverageMissing
+    ? "Telemetry coverage unknown (no events or loss counters)"
+    : topStage
+      ? `Top stage: ${escapeHtml(STAGE_LABELS[topStage[0]] || topStage[0])} (${escapeHtml(topStage[1])})${logIncomplete ? " · log incomplete" : ""}`
+      : (totalFailures === 0 ? (logIncomplete ? "Observed only — telemetry log incomplete" : "No failures observed") : "Stage breakdown unavailable");
+
+  const unknownCardTone = (unknownTotal === null || coverageMissing || logIncomplete || unknownTotal > 0) ? "warn" : "ok";
+  const unknownCardVal = (unknownTotal === null || coverageMissing)
+    ? "unknown"
+    : (logIncomplete ? `${unknownTotal.toLocaleString()} observed` : unknownTotal.toLocaleString());
+  const unknownCardSub = coverageMissing
+    ? "Telemetry coverage unknown (log incomplete)"
+    : topUnknownReason
+      ? `Top reason: ${escapeHtml(topUnknownReason[0])} (${escapeHtml(topUnknownReason[1])})${logIncomplete ? " · log incomplete" : ""}`
+      : (unknownTotal === 0 ? (logIncomplete ? "Observed only — telemetry log incomplete" : "All outcomes classified") : "Reason unavailable");
+
+  const topCauseVal = topCode
+    ? escapeHtml(topCode[0])
+    : (coverageMissing ? "unknown" : logIncomplete ? "unknown (log incomplete)" : (totalFailures === 0 ? "None" : "unknown"));
+  const topCauseSub = topCode
+    ? `${escapeHtml(topCode[1])} occurrence${topCode[1] === 1 ? "" : "s"}${logIncomplete ? " (observed)" : ""}`
+    : (coverageMissing
+      ? "Telemetry coverage unknown"
+      : (typeof tasksTotal === "number" ? `${escapeHtml(tasksTotal.toLocaleString())} tasks in window` : "Task total unknown"));
 
   const kpiStrip = `<div class="kpi-strip">`
-    + `<div class="kpi-card ${totalFailures === null ? "warn" : totalFailures > 0 ? "bad" : "ok"}">`
+    + `<div class="kpi-card ${failCardTone}">`
     + `<div class="kpi-label">Failures in window</div>`
-    + `<div class="kpi-val">${escapeHtml(totalFailures === null ? "unknown" : totalFailures.toLocaleString())}</div>`
-    + `<div class="kpi-sub">${topStage ? `Top stage: ${escapeHtml(STAGE_LABELS[topStage[0]] || topStage[0])} (${escapeHtml(topStage[1])})` : (totalFailures === 0 ? "No failures observed" : "Stage breakdown unavailable")}</div>`
+    + `<div class="kpi-val">${escapeHtml(failCardVal)}</div>`
+    + `<div class="kpi-sub">${failCardSub}</div>`
     + `</div>`
     + `<div class="kpi-card ${!capKnown ? "warn" : capRes.constraint_recorded > 0 ? "warn" : "ok"}">`
     + `<div class="kpi-label">Admission refusals</div>`
     + `<div class="kpi-val">${escapeHtml(capKnown ? capRes.constraint_recorded.toLocaleString() : "unknown")}</div>`
     + `<div class="kpi-sub">${capKnown && typeof capRes.settlements === "number" ? `of ${escapeHtml(capRes.settlements.toLocaleString())} settlements` : (capacityError ? "Capacity endpoint unavailable" : "No settlements observed")}</div>`
     + `</div>`
-    + `<div class="kpi-card ${unknownTotal === null || unknownTotal > 0 ? "warn" : "ok"}">`
+    + `<div class="kpi-card ${unknownCardTone}">`
     + `<div class="kpi-label">Unknown outcomes</div>`
-    + `<div class="kpi-val">${escapeHtml(unknownTotal === null ? "unknown" : unknownTotal.toLocaleString())}</div>`
-    + `<div class="kpi-sub">${topUnknownReason ? `Top reason: ${escapeHtml(topUnknownReason[0])} (${escapeHtml(topUnknownReason[1])})` : (unknownTotal === 0 ? "All outcomes classified" : "Reason unavailable")}</div>`
+    + `<div class="kpi-val">${escapeHtml(unknownCardVal)}</div>`
+    + `<div class="kpi-sub">${unknownCardSub}</div>`
     + `</div>`
     + `<div class="kpi-card">`
     + `<div class="kpi-label">Top failure cause</div>`
-    + `<div class="kpi-val" style="font-size:15px">${topCode ? escapeHtml(topCode[0]) : (totalFailures === 0 ? "None" : "unknown")}</div>`
-    + `<div class="kpi-sub">${topCode ? `${escapeHtml(topCode[1])} occurrence${topCode[1] === 1 ? "" : "s"}` : (typeof tasksTotal === "number" ? `${escapeHtml(tasksTotal.toLocaleString())} tasks in window` : "Task total unknown")}</div>`
+    + `<div class="kpi-val" style="font-size:15px">${topCauseVal}</div>`
+    + `<div class="kpi-sub">${topCauseSub}</div>`
     + `</div>`
     + `</div>`;
 
@@ -1557,6 +1602,27 @@ function formatProcessCounts(block) {
   return `n=${block.denominator} · known ${block.known} · unknown ${share}${held}`;
 }
 
+function processMetricProvenance(source, doc, nowMs = Date.now()) {
+  if (source === "model_stats") {
+    const readAt = doc?.freshness?.model_stats_read_at || null;
+    if (readAt) {
+      const age = ageFromTimestamp(readAt, nowMs);
+      return `model_stats · read time ${utc(readAt)}${age ? ` (${age})` : ""}`;
+    }
+    return "model_stats · read time unknown";
+  }
+  const telSrc = formatSourceList([doc]);
+  const latestTs = datasetLatestTs(doc);
+  if (latestTs) {
+    const age = ageFromTimestamp(latestTs, nowMs);
+    return `${telSrc} · latest event ${utc(latestTs)}${age ? ` (${age})` : ""}`;
+  }
+  if (doc?.denominators?.events_considered === 0) {
+    return `${telSrc} · no events in window`;
+  }
+  return `${telSrc} · event age unknown`;
+}
+
 function renderProcessReport(doc, err, observability = null) {
   if (err) {
     return `<div class="callout bad">${escapeHtml(describeApiError(err, "Process report"))}</div>`;
@@ -1564,12 +1630,16 @@ function renderProcessReport(doc, err, observability = null) {
   if (!doc || !doc.result) {
     return '<p class="muted">The weekly process report (#1880): flow metrics for the 7 days ending now against the 7 days before, each with its denominator and unknown share, and the top bottleneck. Building it reads the ledgers and takes a few seconds.</p>';
   }
+  const nowMs = Date.now();
   const r = doc.result;
   const metrics = Array.isArray(r.metrics) ? r.metrics : [];
+  const metricsById = Object.fromEntries(metrics.map(metric => [metric.id, metric]));
   const units = Object.fromEntries(metrics.map(metric => [metric.id, metric.unit]));
   const b = r.bottleneck || {};
+  const bMetric = b.metric ? metricsById[b.metric] : null;
+  const bProv = bMetric ? ` · Source: ${processMetricProvenance(bMetric.source, doc, nowMs)}` : "";
   const bottleneck = b.metric
-    ? `<div class="callout warn">Top bottleneck: <b>${escapeHtml(b.title)}</b> ${escapeHtml(formatProcessValue(b.last_week, units[b.metric]))} → ${escapeHtml(formatProcessValue(b.this_week, units[b.metric]))} (adverse change ${escapeHtml(Number(b.adverse_score).toFixed(2))}${b.basis === "matched_retained_window" ? ", on matched retained windows" : ""})</div>`
+    ? `<div class="callout warn">Top bottleneck: <b>${escapeHtml(b.title)}</b> ${escapeHtml(formatProcessValue(b.last_week, units[b.metric]))} → ${escapeHtml(formatProcessValue(b.this_week, units[b.metric]))} (adverse change ${escapeHtml(Number(b.adverse_score).toFixed(2))}${b.basis === "matched_retained_window" ? ", on matched retained windows" : ""})${escapeHtml(bProv)}</div>`
     : `<div class="callout">Top bottleneck: none (${escapeHtml(b.reason || "unknown")})</div>`;
   const tone = {worse: "bad", better: "ok", same: "info", unknown: "warn"};
   const rows = metrics.map(metric => {
@@ -1586,6 +1656,7 @@ function renderProcessReport(doc, err, observability = null) {
       `<td><span class="badge ${tone[change.state] || "warn"}">${escapeHtml(moved || "unknown")}</span></td>`,
       text(formatProcessCounts(metric.this_week)),
       text(formatProcessCounts(metric.last_week)),
+      text(processMetricProvenance(metric.source, doc, nowMs), "muted"),
     ];
   });
   const built = buildGrafanaLinks(observability);
@@ -1595,7 +1666,12 @@ function renderProcessReport(doc, err, observability = null) {
   const series = doc.host_id ? "" : seriesUrl
     ? `<div class="links-row"><a href="${escapeHtml(seriesUrl)}" target="_blank" rel="noopener noreferrer">Grafana: Process metrics over time ↗</a></div>`
     : '<p class="muted">Weekly series of these metrics (the <code>lu_process_*</code> gauges) open in Grafana for trusted local callers when <code>LU_GRAFANA_URL</code> is configured.</p>';
-  return renderSourceMeta(doc)
+  const hasModelStats = Boolean(doc.freshness?.model_stats_read_at) || metrics.some(m => m.source === "model_stats");
+  const modelStatsMeta = hasModelStats
+    ? `<p class="source-meta">${escapeHtml(`Model stats — Source: ${processMetricProvenance("model_stats", doc, nowMs)}`)}</p>`
+    : "";
+  return renderSourceMeta(doc, [], nowMs, "Telemetry")
+    + modelStatsMeta
     + renderLogCompletenessNote(doc)
     + bottleneck
     + series
@@ -1603,7 +1679,7 @@ function renderProcessReport(doc, err, observability = null) {
     + `<span>Event log holds data from ${escapeHtml(utc(r.event_log_retained_since))}</span>`
     + `<span>Scope: ${escapeHtml(doc.caller_scope)}</span></div>`
     + renderKvCard("Events by server", r.events_by_host, "No events in either week.")
-    + table(["Metric", "This week", "Last week", "Change", "This week items", "Last week items"], rows, true)
+    + table(["Metric", "This week", "Last week", "Change", "This week items", "Last week items", "Source & age"], rows, true)
     + `<p class="muted">Unknown is never zero or success. Gaps (no denominator or no recorded source): ${escapeHtml(Object.keys(r.gaps || {}).join(", ") || "none")}. Hover a metric for its definition.</p>`;
 }
 
@@ -1617,9 +1693,17 @@ function renderChips() {
   if (typeof totalTasks === "number") {
     chips.push(chip("#tasks", totalTasks, `task${totalTasks === 1 ? "" : "s"}`));
   }
+  const errDenom = state.errorsDoc?.denominators;
+  const errIncomplete = errDenom?.log_complete === false;
+  const errHasSignal = Boolean(
+    (typeof errDenom?.events_read === "number" && errDenom.events_read > 0)
+    || (errDenom?.log_loss && Object.values(errDenom.log_loss).some(v => v !== null)),
+  );
   const totalFailures = totalFailureCount(state.errorsDoc?.result);
-  if (typeof totalFailures === "number") {
-    chips.push(chip("#errors", totalFailures, `failure${totalFailures === 1 ? "" : "s"}`, totalFailures ? "bad" : ""));
+  if (errIncomplete && !errHasSignal) {
+    chips.push(chip("#errors", "unknown", "failures", "warn"));
+  } else if (typeof totalFailures === "number") {
+    chips.push(chip("#errors", totalFailures, `failure${totalFailures === 1 ? "" : "s"}`, totalFailures ? "bad" : (errIncomplete ? "warn" : "")));
   }
   const capRes = state.capacityDoc?.result;
   if (capRes) {
