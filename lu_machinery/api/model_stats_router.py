@@ -2928,12 +2928,27 @@ def ruff_quality(batch_state_dir: Path, rows: Sequence[Mapping[str, Any]]) -> di
     }
 
 
+def _scoped_key(ctx: MonitorContext, name: str) -> str:
+    """Resolve and memoize the canonical model-stats cache key on ``ctx.runtime`` without using the default executor."""
+    derived_name = f"model-stats-key:{name}:{SCHEMA_VERSION}:{ctx.roots.project_root}"
+    runtime = getattr(ctx, "runtime", None)
+    if runtime is not None:
+        cached = runtime._derived.get(derived_name)
+        if isinstance(cached, str):
+            return cached
+        return cast(
+            str,
+            runtime.get_or_create_derived(derived_name, lambda: ctx_scoped_ttl_key(ctx, name, SCHEMA_VERSION)),
+        )
+    return ctx_scoped_ttl_key(ctx, name, SCHEMA_VERSION)
+
+
 def _cache_key(ctx: MonitorContext) -> str:
-    return ctx_scoped_ttl_key(ctx, "model-stats", SCHEMA_VERSION)
+    return _scoped_key(ctx, "model-stats")
 
 
 def _public_cache_key(ctx: MonitorContext) -> str:
-    return ctx_scoped_ttl_key(ctx, "model-stats-public", SCHEMA_VERSION)
+    return _scoped_key(ctx, "model-stats-public")
 
 
 def _compute(ctx: MonitorContext, *, public_only: bool = False) -> Callable[[], dict[str, Any]]:
@@ -2964,6 +2979,7 @@ class _Flight:
 
 
 _log = logging.getLogger(__name__)
+_monotonic: Callable[[], float] = time.monotonic
 _flights: dict[str, _Flight] = {}
 _refresh_counts: dict[str, Counter[tuple[str, str]]] = defaultdict(Counter)
 _cold_failures: dict[str, tuple[float, str]] = {}
@@ -3039,13 +3055,13 @@ def _run_flight(key: str, flight: _Flight, compute: Callable[[], dict[str, Any]]
         value = compute()
         cache_set(key, value)
     except Exception as exc:
-        duration_s = max(0.0, time.monotonic() - flight.started_at)
+        duration_s = max(0.0, _monotonic() - flight.started_at)
         reason = _failure_reason(exc)
         is_cold = flight.scope == "full" and cache_get_stored(key) is None
         with _refreshing_lock:
             _refresh_counts[key][("failed", reason)] += 1
             if is_cold:
-                _cold_failures[key] = (time.monotonic(), type(exc).__name__)
+                _cold_failures[key] = (_monotonic(), type(exc).__name__)
             if _flights.get(key) is flight:
                 _flights.pop(key, None)
         _log_refresh(
@@ -3063,7 +3079,7 @@ def _run_flight(key: str, flight: _Flight, compute: Callable[[], dict[str, Any]]
             flight.future.set_exception(exc)
         raise
 
-    duration_s = max(0.0, time.monotonic() - flight.started_at)
+    duration_s = max(0.0, _monotonic() - flight.started_at)
     with _refreshing_lock:
         _cold_failures.pop(key, None)
         _refresh_counts[key][("succeeded", "ok")] += 1
@@ -3093,7 +3109,7 @@ def _ensure_flight(
     - Otherwise registers one ``_Flight`` and starts its dedicated daemon thread directly (never queuing into a
       shared ``ThreadPoolExecutor`` that could run an orphaned callable after a failed thread start).
     """
-    now = time.monotonic()
+    now = _monotonic()
     skip_reason: str | None = None
     in_flight_s: float | None = None
     cached_value: dict[str, Any] | None = None
@@ -3138,14 +3154,14 @@ def _ensure_flight(
             name="model-stats-refresh", daemon=True,
         ).start()
     except Exception as exc:
-        duration_s = max(0.0, time.monotonic() - flight.started_at)
+        duration_s = max(0.0, _monotonic() - flight.started_at)
         is_cold = scope == "full" and cache_get_stored(key) is None
         with _refreshing_lock:
             if _flights.get(key) is flight:
                 _flights.pop(key, None)
             _refresh_counts[key][("failed", "thread_start_failed")] += 1
             if is_cold:
-                _cold_failures[key] = (time.monotonic(), type(exc).__name__)
+                _cold_failures[key] = (_monotonic(), type(exc).__name__)
         _log_refresh(
             scope=scope, outcome="failed", reason="thread_start_failed",
             duration_s=duration_s, exc_info=exc,
@@ -3185,6 +3201,14 @@ def _wait_future(flight: _Flight) -> asyncio.Future[dict[str, Any]]:
 
     flight.future.add_done_callback(_copy)
     return waiter
+
+
+def _discard_waiter(waiter: asyncio.Future[dict[str, Any]]) -> None:
+    """Cancel a pending request-local waiter or consume a settled exception without touching the shared flight."""
+    if not waiter.done():
+        waiter.cancel()
+    elif not waiter.cancelled():
+        waiter.exception()
 
 
 def _refresh_off_loop(key: str, compute: Callable[[], dict[str, Any]], *, scope: str = "full") -> None:
@@ -3251,7 +3275,7 @@ async def model_stats(
     background refresh beside it), waits for it up to ``COLD_WAIT_SECONDS`` and is answered as soon as it finishes,
     so the first page load waits for the collect itself, never a poll interval.
     """
-    key = await asyncio.to_thread(_cache_key, ctx)
+    key = _cache_key(ctx)
     stored = cache_get_stored(key)
     if stored is not None and stored[1] >= REFRESH_SECONDS:
         _refresh_off_loop(key, _compute(ctx), scope="full")
@@ -3278,11 +3302,10 @@ async def model_stats(
                 try:
                     done, _ = await asyncio.wait({waiter}, timeout=_cold_wait_seconds())
                 except BaseException:
-                    if not waiter.done():
-                        waiter.cancel()
+                    _discard_waiter(waiter)
                     raise
                 if not done:  # only this request's wait expired: the shared flight keeps running and the page asks again
-                    waiter.cancel()
+                    _discard_waiter(waiter)
                     return JSONResponse({"status": "pending", "schema_version": SCHEMA_VERSION},
                                         headers={**snapshot_headers(None, FRESHNESS_BOUND_SECONDS, unavailable=True),
                                                  "Retry-After": "1"})

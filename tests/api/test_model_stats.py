@@ -5692,6 +5692,8 @@ def test_cold_failure_after_pending_returns_503_on_next_poll(tmp_path, monkeypat
         del timeout
         return set(), set(fs)
 
+    now = [1000.0]
+    monkeypatch.setattr(stats, "_monotonic", lambda: now[0])
     monkeypatch.setattr(stats, "_cold_wait_seconds", lambda: None)
     monkeypatch.setattr(stats, "collect", controlled_collect)
     ctx = fixture_context(tmp_path)
@@ -5736,10 +5738,8 @@ def test_cold_failure_after_pending_returns_503_on_next_poll(tmp_path, monkeypat
                 r.levelno == logging.WARNING and "scope=full reason=os_error" in r.message for r in caplog.records
             )
 
-            # Once the failure TTL expires, a subsequent request retries cleanly and succeeds.
-            with stats._refreshing_lock:
-                failed_at, err_name = stats._cold_failures[full_key]
-                stats._cold_failures[full_key] = (failed_at - stats.COLD_FAILURE_TTL_SECONDS - 1.0, err_name)
+            # Once the controlled failure TTL clock advances past expiry, a subsequent request retries and succeeds.
+            now[0] += stats.COLD_FAILURE_TTL_SECONDS + 1.0
             should_fail = False
             recovered = client.get("/api/fleet/model-stats?view=page")
             assert recovered.status_code == 200
@@ -5790,7 +5790,8 @@ def test_overlapping_requests_during_cold_failure_count_failure_once(tmp_path, m
             assert log_release.wait(10)
         orig_log_refresh(**kwargs)
 
-    # Make the route wait deterministically for test-controlled settlement while keeping bounded deadlock guards.
+    # Hold the failure-TTL clock fixed and disable the route wait deadline while keeping bounded deadlock guards.
+    monkeypatch.setattr(stats, "_monotonic", lambda: 1000.0)
     monkeypatch.setattr(stats, "_cold_wait_seconds", lambda: None)
     monkeypatch.setattr(stats, "collect", failing_collect)
     monkeypatch.setattr(stats, "_wait_future", observing_wait_future)
@@ -5859,7 +5860,8 @@ def test_cold_and_background_warmup_overlap_counts_each_flight_once(tmp_path, mo
     app = FastAPI()
     app.include_router(stats.router, prefix="/api/fleet/model-stats")
     app.dependency_overrides[get_ctx] = lambda: ctx
-    # Make the route wait deterministically for test-controlled settlement while keeping bounded deadlock guards.
+    # Hold the failure-TTL clock fixed and disable the route wait deadline while keeping bounded deadlock guards.
+    monkeypatch.setattr(stats, "_monotonic", lambda: 1000.0)
     monkeypatch.setattr(stats, "_cold_wait_seconds", lambda: None)
 
     def join_refresh_threads() -> None:
@@ -6022,6 +6024,7 @@ def test_cold_worker_submission_failure_logged_and_counted_as_thread_start_faile
             raise RuntimeError("can't start new thread")
         orig_start(self)
 
+    monkeypatch.setattr(stats, "_monotonic", lambda: 1000.0)
     monkeypatch.setattr(stats, "collect", fake_collect)
     monkeypatch.setattr(threading.Thread, "start", maybe_fail_start)
 
@@ -6079,6 +6082,209 @@ def test_cold_worker_submission_failure_logged_and_counted_as_thread_start_faile
         )
     finally:
         release_worker.set()
+        cache_invalidate(str(tmp_path.resolve()))
+        with stats._refreshing_lock:
+            stats._flights.pop(full_key, None)
+            stats._refresh_counts.pop(full_key, None)
+            stats._cold_failures.pop(full_key, None)
+
+
+def test_cold_request_returns_pending_when_default_executor_is_saturated(tmp_path, monkeypatch):
+    """Defect class: cold GET /api/fleet/model-stats queuing _cache_key onto a saturated default
+    ThreadPoolExecutor before reaching _cold_wait_seconds(), causing resilience_middleware to return 504
+    instead of 200 pending (F7)."""
+    import asyncio as asyncio_mod
+    import concurrent.futures as cf_mod
+
+    import httpx
+
+    from lu_machinery.api import resilience
+
+    worker_busy = threading.Event()
+    release_worker = threading.Event()
+    collect_started = threading.Event()
+    release_collect = threading.Event()
+    observed_timeouts: list[float | None] = []
+
+    def hold_worker() -> None:
+        worker_busy.set()
+        assert release_worker.wait(10)
+
+    def slow_collect(*_args, **_kwargs):
+        collect_started.set()
+        assert release_collect.wait(10)
+        return {"schema_version": stats.SCHEMA_VERSION, "windows": {"7d": {"records": 1}}, "metrics": {}}
+
+    async def deterministic_timeout_wait(fs, *, timeout=None):
+        observed_timeouts.append(timeout)
+        return set(), set(fs)
+
+    monkeypatch.setenv("API_REQUEST_TIMEOUT_S", "0.5")
+    monkeypatch.setattr(stats, "collect", slow_collect)
+    monkeypatch.setattr(stats.asyncio, "wait", deterministic_timeout_wait)
+    ctx = fixture_context(tmp_path)
+    app = FastAPI()
+    app.middleware("http")(resilience.resilience_middleware)
+    app.include_router(stats.router, prefix="/api/fleet/model-stats")
+    app.dependency_overrides[get_ctx] = lambda: ctx
+    key: str | None = None
+
+    async def exercise() -> tuple[int, dict, str | None, bool]:
+        nonlocal key
+        executor = cf_mod.ThreadPoolExecutor(max_workers=1, thread_name_prefix="f7-saturated")
+        loop = asyncio_mod.get_running_loop()
+        loop.set_default_executor(executor)
+        try:
+            executor.submit(hold_worker)
+            assert worker_busy.wait(5)
+            transport = httpx.ASGITransport(app=app)
+            async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+                resp = await client.get("/api/fleet/model-stats")
+            still_held = not release_worker.is_set()
+            assert collect_started.wait(5)
+            key = stats._cache_key(ctx)
+            flight = stats._flights.get(key)
+            release_collect.set()
+            if flight is not None:
+                flight.future.result(timeout=10)
+            return resp.status_code, resp.json(), resp.headers.get("retry-after"), still_held
+        finally:
+            release_collect.set()
+            release_worker.set()
+            executor.shutdown(wait=True)
+
+    try:
+        status_code, body, retry_after, still_held = asyncio_mod.run(exercise())
+        assert still_held
+        assert status_code == 200
+        assert body == {"status": "pending", "schema_version": stats.SCHEMA_VERSION}
+        assert retry_after == "1"
+        assert observed_timeouts == [pytest.approx(0.25)]
+        assert key is not None
+        assert any(
+            k.startswith(f"model-stats-key:model-stats:{stats.SCHEMA_VERSION}:")
+            for k in ctx.runtime._derived
+        )
+    finally:
+        release_collect.set()
+        release_worker.set()
+        cache_invalidate(str(tmp_path.resolve()))
+        if key is not None:
+            with stats._refreshing_lock:
+                stats._flights.pop(key, None)
+                stats._refresh_counts.pop(key, None)
+                stats._cold_failures.pop(key, None)
+
+
+def test_cancelled_cold_waiter_retrieves_settled_exception_without_cancelling_flight(tmp_path, monkeypatch):
+    """Defect class: a cancelled cold GET /api/fleet/model-stats handler skipping exception retrieval on a
+    request-local waiter whose failure arrived just before cancellation resumes, emitting 'Future exception
+    was never retrieved', or cancelling the shared flight for sibling waiters (F8)."""
+    import asyncio as asyncio_mod
+    import gc
+
+    ctx = fixture_context(tmp_path)
+    full_key = stats._cache_key(ctx)
+    monkeypatch.setattr(stats, "_monotonic", lambda: 1000.0)
+    monkeypatch.setattr(stats, "_cold_wait_seconds", lambda: None)
+
+    # 1. Settle-then-cancel: flight raises OSError onto waiter before CancelledError unwinds model_stats.
+    release_fail = threading.Event()
+
+    def failing_collect(*_args, **_kwargs):
+        assert release_fail.wait(10)
+        raise OSError("ledger unreadable")
+
+    async def exercise_settle_then_cancel() -> list[str]:
+        unhandled: list[str] = []
+        loop = asyncio_mod.get_running_loop()
+        loop.set_exception_handler(lambda _loop, context: unhandled.append(str(context.get("message", ""))))
+        orig_wait = stats.asyncio.wait
+
+        async def cancel_after_waiter_settled(fs, *, timeout=None):
+            del timeout
+            waiter = next(iter(fs))
+            settled = asyncio_mod.Event()
+            if waiter.done():
+                settled.set()
+            else:
+                waiter.add_done_callback(lambda _fut: settled.set())
+            release_fail.set()
+            await asyncio_mod.wait_for(settled.wait(), timeout=5.0)
+            raise asyncio_mod.CancelledError()
+
+        monkeypatch.setattr(stats, "collect", failing_collect)
+        monkeypatch.setattr(stats.asyncio, "wait", cancel_after_waiter_settled)
+        try:
+            with pytest.raises(asyncio_mod.CancelledError):
+                await stats.model_stats(window="7d", view="full", ctx=ctx)
+        finally:
+            monkeypatch.setattr(stats.asyncio, "wait", orig_wait)
+        gc.collect()
+        return unhandled
+
+    # 2. Cancel-before-settle: cancelling one waiter leaves the shared flight intact for a sibling waiter.
+    entered_ok = threading.Event()
+    release_ok = threading.Event()
+
+    def succeeding_collect(*_args, **_kwargs):
+        entered_ok.set()
+        assert release_ok.wait(10)
+        return {
+            "schema_version": stats.SCHEMA_VERSION,
+            "windows": {"7d": {"records": 7}},
+            "metrics": {},
+        }
+
+    async def exercise_cancel_keeps_flight_alive() -> tuple[int, dict]:
+        monkeypatch.setattr(stats, "collect", succeeding_collect)
+        first_waiter_attached = asyncio_mod.Event()
+        second_waiter_attached = asyncio_mod.Event()
+        orig_wait_future = stats._wait_future
+        attached = 0
+
+        def observing_wait_future(flight):
+            nonlocal attached
+            waiter = orig_wait_future(flight)
+            attached += 1
+            if attached == 1:
+                first_waiter_attached.set()
+            elif attached == 2:
+                second_waiter_attached.set()
+            return waiter
+
+        monkeypatch.setattr(stats, "_wait_future", observing_wait_future)
+        try:
+            t1 = asyncio_mod.create_task(stats.model_stats(window="7d", view="full", ctx=ctx))
+            await asyncio_mod.wait_for(first_waiter_attached.wait(), timeout=5.0)
+            t2 = asyncio_mod.create_task(stats.model_stats(window="7d", view="full", ctx=ctx))
+            await asyncio_mod.wait_for(second_waiter_attached.wait(), timeout=5.0)
+            assert entered_ok.wait(5)
+            t1.cancel()
+            with pytest.raises(asyncio_mod.CancelledError):
+                await t1
+            release_ok.set()
+            resp = await asyncio_mod.wait_for(t2, timeout=5.0)
+            parsed = json.loads(resp.body)
+            assert isinstance(parsed, dict)
+            return resp.status_code, parsed
+        finally:
+            monkeypatch.setattr(stats, "_wait_future", orig_wait_future)
+
+    try:
+        unhandled = asyncio_mod.run(exercise_settle_then_cancel())
+        assert unhandled == []
+        assert stats._refresh_counts_snapshot(full_key)[("failed", "os_error")] == 1
+
+        with stats._refreshing_lock:
+            stats._cold_failures.pop(full_key, None)
+        status_code, body = asyncio_mod.run(exercise_cancel_keeps_flight_alive())
+        assert status_code == 200
+        assert body["status"] == "ok" and body["records"] == 7
+        assert stats._refresh_counts_snapshot(full_key)[("succeeded", "ok")] == 1
+    finally:
+        release_fail.set()
+        release_ok.set()
         cache_invalidate(str(tmp_path.resolve()))
         with stats._refreshing_lock:
             stats._flights.pop(full_key, None)
