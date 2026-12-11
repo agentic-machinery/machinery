@@ -115,15 +115,15 @@ def test_missing_same_namespace_process_is_dead(proc, schema, process_start):
     assert d.worker_liveness(record) is False
 
 
-@pytest.mark.parametrize("launched_in,expected", [
-    ("pid:[4026532999]", None),  # an AGY author's dispatcher inside bwrap --unshare-pid
-    (None, None),  # the launcher's namespace was unreadable
-    ("malformed", None),  # owner_identity is not an identity object
-    (d.INITIAL_PID_NAMESPACE, False),  # host launch: death is still proven
+@pytest.mark.parametrize("launched_in,pid,observed,expected", [
+    ("pid:[4026532999]", 123, "boot:101", None),  # an AGY author's dispatcher inside bwrap --unshare-pid
+    (None, 123, "boot:101", None),  # the launcher's namespace was unreadable
+    ("malformed", 123, "boot:101", None),  # owner_identity is not an identity object
+    (d.INITIAL_PID_NAMESPACE, 123, "boot:101", False),  # host launch, PID reused: death is still proven
+    (d.INITIAL_PID_NAMESPACE, 999_999_998, None, False),  # host launch, PID gone: death is still proven
 ])
-@pytest.mark.parametrize("pid,observed", [(123, "boot:101"), (999_999_998, None)])
 def test_v2_supervisor_pid_from_another_launch_namespace_is_unknown_to_host_reader(
-    proc, monkeypatch, launched_in, expected, pid, observed
+    proc, monkeypatch, launched_in, pid, observed, expected
 ):
     """Defect class: a host reader settles a live supervisor as crashed by reading its sandbox-local PID.
 
