@@ -307,7 +307,7 @@ def test_account_write_shows_host_binding_and_selector_as_checked_read_only_copi
     from lu_machinery.review.isolation import _resolve_fixed_system_executable
 
     monkeypatch.delenv("LU_CONFIG_DIR", raising=False)
-    # The selector shares its directory with the binding and another file, which stay in view inside.
+    # The selector shares its directory with the binding; unvalidated host siblings (other, link) are absent inside (#2518).
     (selector_dir := tmp_path / "selector").mkdir()
     default = selector_dir / "host.v1.json"
     default.write_text(json.dumps({"schema": host_context.SCHEMA}))
@@ -328,9 +328,18 @@ def test_account_write_shows_host_binding_and_selector_as_checked_read_only_copi
     monkeypatch.setattr(host_context, "DEFAULT_PATH", tmp_path / "absent.json")
     with pytest.raises(agy_sandbox.Refused, match="fleet_selector_unprojectable"):
         agy_sandbox._host_projections(env)
-    # No binding on the host and no selector named, or a binding the caller names itself: nothing is projected.
+    # No binding on the host and no selector named: nothing is projected.
     assert agy_sandbox._host_projections({}) == ([], [])
-    assert agy_sandbox._host_projections({host_context.CONTEXT_ENV: str(default)}) == ([], [])
+    # An explicit binding named by the caller is projected read-only onto a private tmpfs without host siblings (#2518).
+    explicit_argv, explicit_fds = agy_sandbox._host_projections({host_context.CONTEXT_ENV: str(default)})
+    try:
+        assert "--tmpfs" in explicit_argv and str(selector_dir) in explicit_argv
+        assert "--remount-ro" in explicit_argv and "--ro-bind-data" in explicit_argv
+        assert str(default) in explicit_argv
+        assert all(flag not in explicit_argv for flag in ("--dev-bind", "--dev-bind-try", "--bind", "--ro-bind", "--symlink"))
+    finally:
+        for fd in explicit_fds:
+            os.close(fd)
 
     # Bytes that passed the root checks (faked here: a test cannot own a root file) are bound read-only, and the
     # unchanged readers accept them inside the namespace.
@@ -347,7 +356,7 @@ def test_account_write_shows_host_binding_and_selector_as_checked_read_only_copi
              "print(write_boundary._config_override_projection(os.environ))\n"
              "print(path == Path(sys.argv[2]), host_context._read_bytes(path, override=True).decode())\n"
              "print(git_credentials._read_host_selector_bytes(Path(sys.argv[3])).decode().strip())\n"
-             "print(Path(sys.argv[3]).with_name('link').read_text())\n"
+             "print(Path(sys.argv[3]).with_name('other').exists(), Path(sys.argv[3]).with_name('link').is_symlink())\n"
              "for target in (path, Path(sys.argv[3]), Path(sys.argv[3]).with_name('new')):\n"
              "    try: open(target, 'w')\n"
              "    except OSError as exc: print(errno.errorcode[exc.errno])\n")
@@ -363,7 +372,7 @@ def test_account_write_shows_host_binding_and_selector_as_checked_read_only_copi
             os.close(descriptor)
     assert run.returncode == 0, run.stderr
     assert run.stdout.splitlines() == [
-        "(None, [], [])", f"True {binding.decode()}", "version: 1", "sibling", "EROFS", "EROFS", "EROFS",
+        "(None, [], [])", f"True {binding.decode()}", "version: 1", "False False", "EROFS", "EROFS", "EROFS",
     ]
 
 
