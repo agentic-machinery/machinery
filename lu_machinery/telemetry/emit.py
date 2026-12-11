@@ -112,33 +112,49 @@ def valid_event_host_id(value: object) -> bool:
 
 
 def _emitter_host_id() -> str:
-    """Use the protected host binding, with legacy lookup for hosts without an ID."""
+    """Use the protected host binding, else the Fleet launcher identity (``resolve_launcher_host_id``).
+
+    A host binding without an ID falls back to the identity driver launchers and the Monitor already use, so a
+    dispatcher, worker or service emits the same server ID as the session that started it. A placed run on the
+    placement server exports its own server name (``hands_serve``) before anything there can emit.
+    """
     try:
         if host_id := host_context.load_host_id():
             return host_id
     except host_context.HostContextError as exc:
         _logger.debug("telemetry host binding refused: %s", exc.code)
         return UNKNOWN_HOST_ID
-
-    explicit = os.environ.get("LU_MONITOR_HOST_ID")
-    if explicit is not None:
-        return explicit if valid_event_host_id(explicit) else UNKNOWN_HOST_ID
     try:
-        from lu_machinery.api.occupancy_local import ENV_DRIVER_HOST_ID  # lazy-ok: occupancy imports telemetry callers
+        from lu_machinery.api.occupancy_local import resolve_launcher_host_id  # lazy-ok: occupancy imports emitters
 
-        driver_id = os.environ.get(ENV_DRIVER_HOST_ID, "").strip().lower()
-        if valid_event_host_id(driver_id):
-            return driver_id
-        if os.environ.get("MONITOR_OCCUPANCY_HOST_IDS", "").strip():
-            from lu_machinery.api.occupancy import parse_host_id_map  # lazy-ok: occupancy imports telemetry callers
-            from lu_machinery.api.occupancy_local import self_host_opaque_ids  # lazy-ok: same occupancy cycle
-
-            ids = self_host_opaque_ids(parse_host_id_map()) - {"local", UNKNOWN_HOST_ID}
-            if len(ids) == 1:
-                return ids.pop()
+        host_id = resolve_launcher_host_id()
     except Exception as exc:
         _logger.debug("telemetry host id unavailable: %s", type(exc).__name__)
-    return UNKNOWN_HOST_ID
+        return UNKNOWN_HOST_ID
+    return host_id if valid_event_host_id(host_id) else UNKNOWN_HOST_ID
+
+
+def record_server(record: Mapping[str, Any]) -> str | None:
+    """The server a dispatched task record ran on: its placement decision, else its ``server`` field."""
+    placement = record.get("placement")
+    server = placement.get("server") if isinstance(placement, Mapping) else None
+    if server is None:
+        server = record.get("server")
+    return server if isinstance(server, str) else None
+
+
+def run_host_id(record: Mapping[str, Any]) -> str | None:
+    """The host ID of a task placed on a placement server, or None for a main run (its emitter is that server).
+
+    A placed run's settlement and review events are written on main; they name the placement server they ran on.
+    A server name that is no valid opaque ID reads as unknown, never as main.
+    """
+    from lu_machinery.dispatcher.placement import MAIN  # lazy-ok: placement imports dispatcher modules
+
+    server = record_server(record)
+    if server is None or server == MAIN:
+        return None
+    return server if valid_event_host_id(server) else UNKNOWN_HOST_ID
 
 
 def _current_or_new_env_id(env_name: str, prefix: str) -> str:
@@ -650,6 +666,8 @@ def settlement_event(record: Mapping[str, Any], *, now: datetime | None = None,
             event["pr_source"] = None
     if invalid:
         event["invalid_fields"] = invalid
+    if (host_id := run_host_id(record)) is not None:
+        event["host_id"] = host_id
     return event
 
 
@@ -1218,6 +1236,8 @@ def review_round_event(record: Mapping[str, Any], *, pr: int, reviewed_sha: str,
     event["span_id"] = trace["span_id"] if trace else None
     event["trace_id"] = trace["trace_id"] if trace and (private or not inherited_linkage(record)) else None
     event["review_author_span_id"] = _review_author_span_id(record, visibility)
+    if (host_id := run_host_id(record)) is not None:
+        event["host_id"] = host_id
     return event
 
 
@@ -1575,10 +1595,14 @@ def emit_v2(event: Mapping[str, Any], batch_state: Path | None = None, *,
             unique_key: tuple[str, ...] | None = None) -> str:
     """Append one built v2 event beside the task store (default: the configured one); never raises.
 
+    The event's own ``host_id`` (a placed run's server, ``run_host_id``) is kept; otherwise the emitter's is used.
+
     ``unique_key`` makes the write once-only (``append_event``)."""
     try:
+        host_id = event.get("host_id")
         return append_event(default_batch_state() if batch_state is None else batch_state,
-                            {**event, "host_id": _emitter_host_id()}, unique_key=unique_key)
+                            {**event, "host_id": host_id if valid_event_host_id(host_id) else _emitter_host_id()},
+                            unique_key=unique_key)
     except Exception as exc:
         _logger.warning("telemetry %s event not written: %s", event.get("event_type"), type(exc).__name__)
         return "error"

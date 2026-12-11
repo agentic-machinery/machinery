@@ -991,6 +991,8 @@ def _dispatch(args) -> int:
     if args.allow_open_dependency and not args.task_card:
         raise ValueError("--allow-open-dependency requires --task-card")
     gate_fields: dict[str, object] = {"ticket": _dispatch_ticket(args.task_card, brief, github)}
+    # The server the task runs on: the placement decision, else main (placement off runs everything on main).
+    gate_fields["server"] = placement_decision.server if placement_decision is not None else placement.MAIN
     if placement_decision is not None:
         gate_fields["placement"] = placement_decision.to_record()
     if args.task_card:
