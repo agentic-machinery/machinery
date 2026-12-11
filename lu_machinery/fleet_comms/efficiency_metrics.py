@@ -34,6 +34,7 @@ from lu_machinery.control_plane.storage import (
     resolve_authority,
 )
 from lu_machinery.control_plane.storage import connect as cp_connect
+from lu_machinery.fleet_comms.authority import CLEANUP_EXPIRY_REASON, RECIPIENT_SETTLED_REASON
 from lu_machinery.fleet_comms.opsec_store import batch_tasks_store, comms_plane_store
 from lu_machinery.lib.readonly_sqlite import is_sqlite_connection, open_readonly
 from lu_machinery.orchestration.task_record_store import ARCHIVE_DIR_NAME
@@ -310,6 +311,12 @@ _REQUEST_MESSAGE_RECIPIENT = (
     "(SELECT m.recipient FROM comms_messages m WHERE m.message_id = j.subject_id AND j.job_kind = 'request')"
 )
 
+EXPECTED_CLEANUP_REASONS: tuple[str, ...] = (CLEANUP_EXPIRY_REASON, RECIPIENT_SETTLED_REASON)
+"""Dead-letter reasons written by designed cleanup (operator expiry or settled worker), not faults."""
+
+_EXPECTED_CLEANUP_SET = frozenset(EXPECTED_CLEANUP_REASONS)
+RECENT_DEAD_LETTERS_LIMIT = 50
+
 
 def _authority_failure_windows(conn: Any, *, now: datetime | None = None) -> dict[str, Any]:
     """Count terminal events, not creation cohorts; never read message bodies.
@@ -317,8 +324,11 @@ def _authority_failure_windows(conn: Any, *, now: datetime | None = None) -> dic
     Jobs with exactly one message recipient inherit it (a request message names
     it and has no delivery since #594; older ones also had one). Other jobs use the
     explicit authority-job bucket, keeping each event in exactly one group.
-    Dead letters with reason ``expired_by_cleanup`` (``authority.CLEANUP_EXPIRY_REASON``)
-    record a deliberate operator cleanup, not a failure, and are not counted.
+    Dead letters with an expected-cleanup reason (``expired_by_cleanup`` or
+    ``recipient_settled``) record designed cleanup, not an unresolved fault: they
+    are excluded from failure totals and reported under ``excluded_cleanup`` and
+    ``failure_lifetime.dead_letters_excluded_cleanup`` so every stored row
+    reconciles without inflating failure counts.
     """
     now = now or datetime.now(UTC)
     windows: dict[str, Any] = {label: {} for label in ("24h", "7d")}
@@ -350,50 +360,96 @@ def _authority_failure_windows(conn: Any, *, now: datetime | None = None) -> dic
                 FROM authority_jobs WHERE state = 'failed'"""
         )
     if _table_exists(conn, "authority_dead_letters"):
+        job_state_expr = "j.state" if "state" in job_columns else "NULL"
         sources["dead_letters"] = (
             f"""SELECT COALESCE(d.recipient, {message_recipient},
                 (SELECT CASE WHEN COUNT(DISTINCT recipient) = 1 THEN MIN(recipient)
                     ELSE 'authority-job' END FROM authority_deliveries
                     WHERE message_id = j.subject_id AND j.job_kind = 'request')) AS recipient,
-                l.created_at AS event_time, l.reason_code AS reason_code, l.job_id AS job_id
+                l.created_at AS event_time, l.reason_code AS reason_code, l.job_id AS job_id,
+                COALESCE(d.state, {job_state_expr}, 'unknown') AS subject_state
                 FROM authority_dead_letters l
                 LEFT JOIN authority_deliveries d ON d.delivery_id = l.delivery_id
-                LEFT JOIN authority_jobs j ON j.job_id = l.job_id
-                WHERE l.reason_code <> 'expired_by_cleanup'"""
+                LEFT JOIN authority_jobs j ON j.job_id = l.job_id"""
             if deliveries and {"subject_id", "job_kind"} <= job_columns else
             """SELECT COALESCE(d.recipient, 'authority-job') AS recipient, l.created_at AS event_time,
-                l.reason_code AS reason_code, l.job_id AS job_id
+                l.reason_code AS reason_code, l.job_id AS job_id,
+                COALESCE(d.state, 'unknown') AS subject_state
                 FROM authority_dead_letters l
-                LEFT JOIN authority_deliveries d ON d.delivery_id = l.delivery_id
-                WHERE l.reason_code <> 'expired_by_cleanup'"""
+                LEFT JOIN authority_deliveries d ON d.delivery_id = l.delivery_id"""
             if deliveries else
-            """SELECT 'authority-job' AS recipient, created_at AS event_time, reason_code, job_id
-                FROM authority_dead_letters WHERE reason_code <> 'expired_by_cleanup'"""
+            """SELECT 'authority-job' AS recipient, created_at AS event_time, reason_code, job_id,
+                'unknown' AS subject_state
+                FROM authority_dead_letters"""
         )
     # The same UTC parser handles SQLite text and PostgreSQL lifecycle text.
     # Queries are literals plus the constant fragment above; no identifiers or values are interpolated.
     cutoffs = {"24h": now - timedelta(days=1), "7d": now - timedelta(days=7)}
     for metric, query in sources.items():
         lifetime[metric] = 0
+        recent_entries: dict[str, list[tuple[datetime, dict[str, str]]]] = {}
+        if metric == "dead_letters":
+            lifetime["dead_letters_excluded_cleanup"] = 0
         for label in cutoffs:
             windows[label][metric] = {"total": 0, "by_recipient": {}}
             if metric == "dead_letters":
                 windows[label][metric]["by_cause"] = dict.fromkeys(DEAD_LETTER_CAUSES, 0)
+                windows[label][metric]["excluded_cleanup"] = {
+                    "total": 0,
+                    "by_reason": dict.fromkeys(EXPECTED_CLEANUP_REASONS, 0),
+                }
+                windows[label][metric]["recent"] = []
+                recent_entries[label] = []
         for row in conn.execute(query):
-            lifetime[metric] += 1
+            if metric == "dead_letters":
+                reason_code = str(row["reason_code"])
+                is_cleanup = reason_code in _EXPECTED_CLEANUP_SET
+                if is_cleanup:
+                    lifetime["dead_letters_excluded_cleanup"] += 1
+                else:
+                    lifetime[metric] += 1
+            else:
+                reason_code = ""
+                is_cleanup = False
+                lifetime[metric] += 1
             event_time = _parse_timestamp(row["event_time"])
             if event_time is None:
                 continue
             for label, cutoff in cutoffs.items():
                 if cutoff <= event_time <= now:
                     bucket = windows[label][metric]
+                    if is_cleanup:
+                        excluded = bucket["excluded_cleanup"]
+                        excluded["total"] += 1
+                        excluded["by_reason"][reason_code] += 1
+                        continue
                     bucket["total"] += 1
                     recipient = str(row["recipient"])
                     grouped = bucket["by_recipient"]
                     grouped[recipient] = grouped.get(recipient, 0) + 1
                     if "by_cause" in bucket:
-                        cause = dead_letter_cause(row["reason_code"], is_job=row["job_id"] is not None)
+                        is_job = row["job_id"] is not None
+                        cause = dead_letter_cause(reason_code, is_job=is_job)
                         bucket["by_cause"][cause] += 1
+                        recent_entries[label].append((
+                            event_time,
+                            {
+                                "dead_lettered_at": event_time.astimezone(UTC).isoformat().replace("+00:00", "Z"),
+                                "cause": cause,
+                                "recipient": recipient,
+                                "state": str(row["subject_state"] or "unknown"),
+                                "subject_kind": "job" if is_job else "delivery",
+                            },
+                        ))
+        if metric == "dead_letters":
+            for label, entries in recent_entries.items():
+                entries.sort(
+                    key=lambda item: (item[0], item[1]["recipient"], item[1]["cause"], item[1]["subject_kind"]),
+                    reverse=True,
+                )
+                windows[label][metric]["recent"] = [
+                    item[1] for item in entries[:RECENT_DEAD_LETTERS_LIMIT]
+                ]
     return {"failure_windows": windows, "failure_lifetime": lifetime}
 
 
@@ -417,6 +473,13 @@ def dead_letter_cause(reason_code: object, *, is_job: bool) -> str:
     if is_job:
         return "job_expired" if reason_code == "deadline_expired" else "other"
     return _DELIVERY_DEAD_LETTER_CAUSES.get(str(reason_code), "other")
+
+
+def delivery_dead_letter_cause(reason_code: object) -> str:
+    """Map a delivery dead-letter ``reason_code`` to its closed display cause, preserving cleanup expiry."""
+    if str(reason_code) == CLEANUP_EXPIRY_REASON:
+        return CLEANUP_EXPIRY_REASON
+    return dead_letter_cause(reason_code, is_job=False)
 
 
 def _parse_timestamp(value: object) -> datetime | None:

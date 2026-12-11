@@ -129,6 +129,28 @@ def _inputs(monkeypatch, ctx, dirty):
     monkeypatch.setattr(ops_router.http.client, "HTTPConnection", lambda *_args, **_kwargs: connection)
     metrics = {"deliveries": {"queued": 2, dirty: 3}, "jobs": {dirty: 1}, "requests": {dirty: 2},
                "dead_letters": 1, "db_error": dirty, "source": dirty,
+               "failure_lifetime": {"dead_letters": 1, "dead_letters_excluded_cleanup": 2, dirty: 9},
+               "failure_windows": {
+                   "24h": {
+                       "dead_letters": {
+                           "total": 1,
+                           "by_recipient": {dirty: 1},
+                           "by_cause": {"attempts_exhausted": 1, dirty: 2},
+                           "excluded_cleanup": {
+                               "total": 2,
+                               "by_reason": {"recipient_settled": 2, dirty: 5},
+                           },
+                           "recent": [{
+                               "dead_lettered_at": dirty,
+                               "cause": dirty,
+                               "recipient": dirty,
+                               "state": dirty,
+                               "subject_kind": dirty,
+                               dirty: dirty,
+                           }],
+                       },
+                   },
+               },
                "latency_seconds": {dirty: dirty, "delivery_dispatch_to_done": {"n": 2, "avg": 3}},
                "store": {"kind": dirty, "reachable": True, "path": dirty}}
     monkeypatch.setattr(comms_router, "_authority_metrics_payload", lambda *_args, **_kwargs: dict(metrics))
@@ -183,6 +205,17 @@ def test_panel_response_never_echoes_unvetted_provider_values(panel_client, monk
         assert data["alerts"][0]["alertname"] == "UnrecognizedAlert"
     else:
         assert data["deliveries"] == {"queued": 2, "unknown": 3}
+        dl_window = data["failure_windows"]["24h"]["dead_letters"]
+        assert dl_window["by_recipient"] == {"other": 1}
+        assert dl_window["by_cause"]["attempts_exhausted"] == 1
+        assert dl_window["by_cause"]["other"] == 2
+        assert dl_window["excluded_cleanup"] == {
+            "total": 2, "by_reason": {"expired_by_cleanup": 0, "recipient_settled": 2},
+        }
+        assert dl_window["recent"] == [{
+            "dead_lettered_at": None, "cause": "other", "recipient": "other",
+            "state": "unknown", "subject_kind": "unknown",
+        }]
 
 
 def test_metrics_optional_model_groups_cannot_echo_dirty_keys(panel_client, monkeypatch):

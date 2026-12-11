@@ -31,11 +31,16 @@ from fastapi import APIRouter, Depends, Query, Request
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel
 
+from lu_machinery import agent_identity
 from lu_machinery.common import json_depth
 from lu_machinery.common.repo_root import MachineryConfigError
 from lu_machinery.control_plane.storage import ControlPlaneError
 from lu_machinery.fleet_comms.agent_success_metrics import collect_agent_success
+from lu_machinery.fleet_comms.authority import load_external_recipients
 from lu_machinery.fleet_comms.efficiency_metrics import (
+    DEAD_LETTER_CAUSES,
+    EXPECTED_CLEANUP_REASONS,
+    RECENT_DEAD_LETTERS_LIMIT,
     collect_efficiency_metrics_authority,
 )
 from lu_machinery.fleet_comms.message_plane import read_plane_status
@@ -44,6 +49,7 @@ from lu_machinery.fleet_comms.opsec_store import (
     comms_plane_store,
 )
 from lu_machinery.fleet_comms.paths import PlaneRootAnchorError, default_plane_root
+from lu_machinery.ops import driver_lanes
 
 from . import panel_values
 from .monitor_context import MonitorContext, get_ctx
@@ -532,11 +538,37 @@ def _public_agent_success(raw: object) -> dict:
 
 
 _FAILURE_METRICS = ("dead_letters", "failed_deliveries", "failed_jobs")
+_FAILURE_LIFETIME_FIELDS = (*_FAILURE_METRICS, "dead_letters_excluded_cleanup")
 _PUBLIC_RECIPIENTS = panel_values.AGENTS | {"claude-cto", "kimi", "authority-job"}
+_DEAD_LETTER_CAUSES_SET = frozenset(DEAD_LETTER_CAUSES)
+_SUBJECT_KINDS = frozenset({"delivery", "job"})
+
+
+def _public_recipients() -> frozenset[str]:
+    """Closed public recipient labels: built-ins plus configured driver and external seats."""
+    allowed = set(_PUBLIC_RECIPIENTS)
+    try:
+        lanes = driver_lanes.load_registry().lanes
+    except (OSError, ValueError, RuntimeError):
+        lanes = ()
+    for lane in lanes:
+        if isinstance(lane.sender, str) and lane.sender:
+            allowed.add(lane.sender)
+    try:
+        assignments_path = agent_identity.default_assignments_path()
+    except (OSError, ValueError, RuntimeError):
+        external: tuple[str, ...] = ()
+        status = "unavailable"
+    else:
+        external, status = load_external_recipients(assignments_path)
+    if status == "available":
+        allowed.update(external)
+    return frozenset(allowed)
 
 
 def _public_failure_windows(raw: object) -> dict:
     out: dict[str, dict] = {}
+    public_recipients = _public_recipients()
     for label in ("24h", "7d"):
         window = panel_values.mapping(panel_values.mapping(raw).get(label))
         out[label] = {}
@@ -549,9 +581,66 @@ def _public_failure_windows(raw: object) -> dict:
                 count = panel_values.number(count)
                 if count is None or count < 0:
                     continue
-                bucket = recipient if recipient in _PUBLIC_RECIPIENTS else "other"
+                bucket = recipient if recipient in public_recipients else "other"
                 grouped[bucket] = grouped.get(bucket, 0) + count
-            out[label][metric] = {"total": panel_values.number(row.get("total")), "by_recipient": grouped}
+            entry: dict[str, object] = {
+                "total": panel_values.number(row.get("total")),
+                "by_recipient": grouped,
+            }
+            if metric == "dead_letters":
+                if "by_cause" in row:
+                    causes: dict[str, int | float] = dict.fromkeys(DEAD_LETTER_CAUSES, 0)
+                    for cause, count in panel_values.mapping(row.get("by_cause")).items():
+                        count = panel_values.number(count)
+                        if count is None or count < 0:
+                            continue
+                        cause_bucket = panel_values.choice(cause, _DEAD_LETTER_CAUSES_SET, "other")
+                        causes[cause_bucket] = min(1e15, causes.get(cause_bucket, 0) + count)
+                    entry["by_cause"] = causes
+                if "excluded_cleanup" in row:
+                    excluded = panel_values.mapping(row.get("excluded_cleanup"))
+                    raw_reasons = panel_values.mapping(excluded.get("by_reason"))
+                    by_reason: dict[str, int | float | None] = {}
+                    for reason in EXPECTED_CLEANUP_REASONS:
+                        if reason not in raw_reasons:
+                            by_reason[reason] = 0
+                            continue
+                        reason_count = panel_values.number(raw_reasons.get(reason))
+                        by_reason[reason] = (
+                            reason_count if reason_count is not None and reason_count >= 0 else None
+                        )
+                    excluded_total = panel_values.number(excluded.get("total"))
+                    entry["excluded_cleanup"] = {
+                        "total": (
+                            excluded_total
+                            if excluded_total is not None and excluded_total >= 0
+                            else None
+                        ),
+                        "by_reason": by_reason,
+                    }
+                if "recent" in row and isinstance(row.get("recent"), list):
+                    recent_out: list[dict[str, object]] = []
+                    for item in row["recent"][:RECENT_DEAD_LETTERS_LIMIT]:
+                        if not isinstance(item, dict):
+                            continue
+                        raw_recipient = item.get("recipient")
+                        recent_out.append({
+                            "dead_lettered_at": panel_values.timestamp(item.get("dead_lettered_at")),
+                            "cause": panel_values.choice(
+                                item.get("cause"), _DEAD_LETTER_CAUSES_SET, "other"
+                            ),
+                            "recipient": (
+                                raw_recipient
+                                if isinstance(raw_recipient, str) and raw_recipient in public_recipients
+                                else "other"
+                            ),
+                            "state": panel_values.choice(item.get("state"), _METRIC_STATES, "unknown"),
+                            "subject_kind": panel_values.choice(
+                                item.get("subject_kind"), _SUBJECT_KINDS, "unknown"
+                            ),
+                        })
+                    entry["recent"] = recent_out
+            out[label][metric] = entry
     return out
 
 
@@ -562,7 +651,9 @@ def _public_comms_metrics(raw: object) -> dict:
     if "failure_windows" in row:
         out["failure_windows"] = _public_failure_windows(row["failure_windows"])
     if "failure_lifetime" in row:
-        out["failure_lifetime"] = panel_values.scalars(panel_values.mapping(row["failure_lifetime"]), numbers=_FAILURE_METRICS)
+        out["failure_lifetime"] = panel_values.scalars(
+            panel_values.mapping(row["failure_lifetime"]), numbers=_FAILURE_LIFETIME_FIELDS
+        )
     if "source" in row:
         out["source"] = panel_values.choice(row["source"], {"authority"}, "unknown")
     if row.get("db_error"):

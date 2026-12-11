@@ -42,12 +42,14 @@ from lu_machinery.fleet_comms.artifacts import (
 )
 from lu_machinery.fleet_comms.authority import (
     AUTHORITY_MESSAGE_ID_RE,
-    CLEANUP_EXPIRY_REASON,
     DURABLE_CTO_RECIPIENT,
-    RECIPIENT_SETTLED_REASON,
     AuthorityDeliveryState,
     is_session_cto_recipient,
     load_external_recipients,
+)
+from lu_machinery.fleet_comms.efficiency_metrics import (
+    EXPECTED_CLEANUP_REASONS,
+    delivery_dead_letter_cause,
 )
 from lu_machinery.fleet_comms.endpoints import load_endpoint_registry
 from lu_machinery.fleet_comms.message_plane import read_plane_status
@@ -510,7 +512,8 @@ BOARD_PR_LIST_TTL_S = 30.0
 
 # Dead letters the authority writes while cleaning up as designed (an operator's expire-stale
 # run, or mail to a task that has settled) are not faults. Both health projections skip them.
-_EXPECTED_CLEANUP_REASONS = (CLEANUP_EXPIRY_REASON, RECIPIENT_SETTLED_REASON)
+_EXPECTED_CLEANUP_REASONS = EXPECTED_CLEANUP_REASONS
+_TERMINAL_FAILURE_STATES = frozenset({"dead_lettered", "failed", "expired"})
 
 
 def _count_by_state(connection: Any, table: str, column: str) -> dict[str, int]:
@@ -1506,6 +1509,12 @@ def _delivery_item(row: sqlite3.Row, seat_ids: dict[str, str], now: datetime) ->
     created = _panel_datetime(row["created_at"])
     completed = _panel_datetime(row["completed_at"])
     end = now if row["completed_at"] is None else completed
+    raw_reason = row["dead_letter_reason"]
+    cause = (
+        delivery_dead_letter_cause(raw_reason)
+        if isinstance(raw_reason, str) and raw_reason.strip()
+        else None
+    )
     return {
         "message_id": message_id if isinstance(message_id, str) and AUTHORITY_MESSAGE_ID_RE.fullmatch(message_id) else None,
         "sender": "cto" if is_session_cto_recipient(sender) else seat_ids.get(sender, "other"),
@@ -1515,6 +1524,8 @@ def _delivery_item(row: sqlite3.Row, seat_ids: dict[str, str], now: datetime) ->
         "attempt_count": panel_values.number(row["attempt_count"]),
         "created_at": panel_values.timestamp(row["created_at"]),
         "completed_at": panel_values.timestamp(row["completed_at"]),
+        "dead_lettered_at": panel_values.timestamp(row["dead_lettered_at"]),
+        "dead_letter_cause": cause,
         "waited_s": (end - created).total_seconds() if created is not None and end is not None else None,
     }
 
@@ -1549,15 +1560,6 @@ def fleet_deliveries(
         if recipient_counts[name] == 1
     }
     now = datetime.now(UTC)
-    clauses = ["d.recipient IN (SELECT value FROM json_each(?))"]
-    params = [json.dumps(selected.recipients if selected is not None else list(recipient_counts))]
-    if state is not None:
-        clauses.append("d.state = ?")
-        params.append(state)
-    if since != "all":
-        clauses.append("d.created_at >= ?")
-        params.append(isoformat_z(now - _DELIVERY_WINDOWS[since]))
-    where_sql = " WHERE " + " AND ".join(clauses)
 
     total = None
     items: list[dict[str, Any]] = []
@@ -1567,19 +1569,58 @@ def fleet_deliveries(
                 availability = "roster_unavailable"
             elif connection is not None:
                 connection.execute("BEGIN")
+                has_dead_letters = _table_exists(connection, "authority_dead_letters")
+                clauses: list[str] = []
+                params: list[Any] = []
+                if selected is not None:
+                    clauses.append("d.recipient IN (SELECT value FROM json_each(?))")
+                    params.append(json.dumps(selected.recipients))
+                elif state not in _TERMINAL_FAILURE_STATES:
+                    clauses.append("d.recipient IN (SELECT value FROM json_each(?))")
+                    params.append(json.dumps(list(recipient_counts)))
+                if state is not None:
+                    clauses.append("d.state = ?")
+                    params.append(state)
+                if state in {"dead_lettered", "expired"} and has_dead_letters:
+                    event_time_sql = "COALESCE(dl.created_at, d.completed_at, d.updated_at, d.created_at)"
+                elif state in _TERMINAL_FAILURE_STATES:
+                    event_time_sql = "COALESCE(d.completed_at, d.updated_at, d.created_at)"
+                else:
+                    event_time_sql = "d.created_at"
+                if since != "all":
+                    cutoff_iso = isoformat_z(now - _DELIVERY_WINDOWS[since])
+                    if state in _TERMINAL_FAILURE_STATES:
+                        clauses.append(f"{event_time_sql} >= ? AND {event_time_sql} <= ?")
+                        params.extend((cutoff_iso, isoformat_z(now)))
+                    else:
+                        clauses.append("d.created_at >= ?")
+                        params.append(cutoff_iso)
+                where_sql = (" WHERE " + " AND ".join(clauses)) if clauses else ""
+                dl_select = (
+                    "dl.created_at AS dead_lettered_at, dl.reason_code AS dead_letter_reason"
+                    if has_dead_letters
+                    else "NULL AS dead_lettered_at, NULL AS dead_letter_reason"
+                )
+                dl_join = (
+                    " LEFT JOIN authority_dead_letters AS dl ON dl.delivery_id = d.delivery_id"
+                    if has_dead_letters
+                    else ""
+                )
                 rows = connection.execute(
-                    """
+                    f"""
                     SELECT d.message_id, d.recipient, d.state, d.attempt_count,
-                           d.created_at, d.completed_at, m.sender, m.kind
+                           d.created_at, d.completed_at, m.sender, m.kind,
+                           {dl_select}
                     FROM authority_deliveries AS d
                     LEFT JOIN comms_messages AS m ON m.message_id = d.message_id
+                    {dl_join}
                     """
                     + where_sql
-                    + " ORDER BY d.created_at DESC, d.message_id, d.recipient LIMIT ? OFFSET ?",
+                    + f" ORDER BY {event_time_sql} DESC, d.message_id, d.recipient LIMIT ? OFFSET ?",
                     (*params, limit, offset),
                 ).fetchall()
                 count = connection.execute(
-                    "SELECT COUNT(*) FROM authority_deliveries AS d" + where_sql, params,
+                    f"SELECT COUNT(*) FROM authority_deliveries AS d{dl_join}" + where_sql, params,
                 ).fetchone()[0]
                 items = [_delivery_item(row, seat_ids, now) for row in rows]
                 total = count
