@@ -852,6 +852,18 @@ _WHITESPACE_RE = re.compile(r"[ \t\n]")
 # path containing ``/`` (never starting with ``-``, never a bare builtin/wrapper/keyword name,
 # and never holding quotes, expansions, patterns, assignments or tilde) (#2497).
 _PLAIN_EXEC_PATH_RE = re.compile(r"[A-Za-z0-9_./@%+,:][A-Za-z0-9_./@%+,:-]*")
+_PLAIN_BRACE_VAR_RE = re.compile(r"\$\{[A-Za-z_][A-Za-z0-9_]*\}")
+_COND_ARITH_OPS = frozenset({"-eq", "-ne", "-lt", "-le", "-gt", "-ge", "-v"})
+
+
+def _is_dynamic_word(token: str) -> bool:
+    """Whether ``token`` undergoes expansion/globbing/ANSI-C/tilde that decides its value."""
+    return _DYNAMIC_NAME_RE.search(token) is not None or token.startswith("~")
+
+
+def _has_arith_mutation(text: str) -> bool:
+    """Whether ``text`` contains a Bash arithmetic/parameter mutation operator."""
+    return "=" in text or "++" in text or "--" in text
 
 # Builtins whose ``NAME=value`` operands assign in the current shell.
 _DECLARATION_BUILTINS = frozenset({"export", "declare", "typeset", "local", "readonly"})
@@ -863,7 +875,7 @@ _OPAQUE_DECLARATIONS = frozenset({"declare", "typeset", "local", "readonly"})
 # Of those, the ones that bind a variable in the current (top-level) shell (used by CDPATH check).
 _BINDING_DECLARATIONS = frozenset({"export", "declare", "typeset", "readonly"})
 # Commands that can reassign any variable or alter builtin/alias resolution behind the parser's back.
-_OPAQUE_ASSIGNERS = frozenset({"source", ".", "eval", "trap", "alias", "enable", "shopt"})
+_OPAQUE_ASSIGNERS = frozenset({"source", ".", "eval", "trap", "alias", "enable", "shopt", "fc"})
 # Commands whose operands name the variables they overwrite.
 _CLOBBERERS = frozenset({"read", "unset", "mapfile", "readarray", "getopts", "printf", "let", "wait", "coproc"})
 # Command wrappers (shell builtins and external command launchers). In ``_Expander``, every
@@ -1068,7 +1080,7 @@ class _Expander:
         # Names bound in the current top-level AND-OR list; a trailing ``&`` runs the whole
         # list in a background subshell, so those bindings never reach later commands (#2497).
         self.list_bound: set[str] = set()
-        self.frames: list[str] = []  # "paren" | "compound" | "case"
+        self.frames: list[str] = []  # "paren:N" | "arith:N" | "compound" | "case"
         self.paren_serial = 0
         self.poisoned = False  # unbalanced scope: nothing after is unconditional
         self.ifs_changed = False  # unquoted values may split anywhere: none is known
@@ -1123,7 +1135,14 @@ class _Expander:
             self.bindings[name] = None
             self.tainted.add(name)
 
-    def _assign(self, token: str, *, unconditional: bool, chained: bool = False) -> None:
+    def _assign(
+        self,
+        token: str,
+        *,
+        unconditional: bool,
+        chained: bool = False,
+        pre_expanded: Optional[ShellWord] = None,  # noqa: UP045
+    ) -> None:
         """Bind ``token``'s literal value once when it always runs or sits in an ``&&`` chain.
 
         Single-assignment and opaque-barrier invariants (#2497): never re-bind a name that
@@ -1133,6 +1152,7 @@ class _Expander:
         match = _ASSIGN_RE.match(token)
         assert match is not None
         name = match.group(1)
+        rhs = token[match.end() :]
         if (
             self.opaque_seen
             or self.ifs_changed
@@ -1140,11 +1160,12 @@ class _Expander:
             or name in self.tainted
             or match.group(2)
             or match.group(3)
+            or ":~" in rhs
             or not (unconditional or chained)
         ):
             self._forget(name)
             return
-        word = self._expand(token[match.end() :])
+        word = self._expand(rhs) if pre_expanded is None else pre_expanded
         if word.unresolved_at is not None:
             self._forget(name)
             return
@@ -1180,10 +1201,14 @@ class _Expander:
         unmasked_eq = token.replace(_LITERAL_SENTINELS["="], "=")
         for match in _ASSIGNING_EXPANSION_RE.finditer(unmasked_eq):
             self._forget(match.group(1))
-        # Double-quoted arithmetic expansions ``"$((S=1))"`` / ``"$[S=1]"`` evaluate assignments
-        # without splitting on ``(``; forget every identifier inside them (#2497).
-        if "$((" in token or "$[" in token:
-            for match in _IDENT_RE.finditer(token.translate(_UNMASK)):
+        # Double-quoted arithmetic expansions (``"$((S=1))"`` / ``"$[S=1]"``) and complex parameter
+        # expansions with arithmetic/assignment operators (``${a[S=1]}``, ``${a[++S]}``,
+        # ``${x:S=1:1}``) can mutate any named variable (#2497).
+        unmasked = token.translate(_UNMASK)
+        if "$((" in token or "$[" in token or (
+            "${" in _PLAIN_BRACE_VAR_RE.sub("", token) and _has_arith_mutation(unmasked)
+        ):
+            for match in _IDENT_RE.finditer(unmasked):
                 self._forget(match.group(0))
         # A quoted command string may contain spaces. Other uses of such a
         # binding are undecidable because unquoted expansion may word-split.
@@ -1198,12 +1223,13 @@ class _Expander:
 
     # -- scope tracking ------------------------------------------------------
 
-    def _operator(self, op: str) -> None:
+    def _operator(self, op: str, *, consecutive_paren: bool = False) -> None:
         if op == "(":
             self.paren_serial += 1
-            self.frames.append(f"paren:{self.paren_serial}")
+            kind = "arith" if consecutive_paren else "paren"
+            self.frames.append(f"{kind}:{self.paren_serial}")
         elif op == ")":
-            if self.frames and self.frames[-1].startswith("paren:"):
+            if self.frames and self.frames[-1].startswith(("paren:", "arith:")):
                 self.frames.pop()
             elif not self.frames or self.frames[-1] != "case":  # ``pattern)`` is fine
                 self.poisoned = True
@@ -1317,7 +1343,13 @@ class _Expander:
             self._forget_leading_names(argv_raw)
         for tok in argv_raw[:lead]:  # ``S=x cmd``: cmd's environment, never a binding
             self._forget(_ASSIGN_RE.match(tok).group(1))
-        if any(frame.startswith("paren:") for frame in self.frames):
+        if any(frame.startswith("arith:") for frame in self.frames):
+            unmasked_body = [tok.translate(_UNMASK) for tok in body]
+            if any(_has_arith_mutation(tok) for tok in unmasked_body):
+                for tok in unmasked_body:
+                    for match in _IDENT_RE.finditer(tok):
+                        self._forget(match.group(0))
+        if any(frame.startswith(("paren:", "arith:")) for frame in self.frames):
             self._forget_leading_names(argv_raw[lead:])
         can_bind = lead == 0 and not has_redirects
         self._command_effects(
@@ -1349,7 +1381,7 @@ class _Expander:
             return
         raw_cmd, word_cmd = argv_raw[0], argv_words[0]
         args = argv_raw[1:]
-        if _DYNAMIC_NAME_RE.search(raw_cmd):
+        if _is_dynamic_word(raw_cmd):
             resolved_name = Path(word_cmd).name
             if (
                 word_cmd.unresolved_at is not None
@@ -1374,14 +1406,23 @@ class _Expander:
             self._opaque()
         elif raw_cmd == "export":
             self._export(args, unconditional=unconditional, chained=chained)
+        elif raw_cmd == "[[":
+            if "=~" in args:
+                self._forget("BASH_REMATCH")
+            if any(tok in _COND_ARITH_OPS for tok in args):
+                for tok in args:
+                    unmasked = tok.translate(_UNMASK)
+                    if _has_arith_mutation(unmasked):
+                        for match in _IDENT_RE.finditer(unmasked):
+                            self._forget(match.group(0))
         elif raw_cmd == "printf":
-            # Only ``printf -v VAR ...`` (or a dynamic option word) writes a shell variable.
+            # Only ``printf -v VAR ...`` (or a dynamic/tilde option word) writes a shell variable.
             if args and (
-                _DYNAMIC_NAME_RE.search(args[0]) or (args[0].startswith("-") and args[0] != "--")
+                _is_dynamic_word(args[0]) or (args[0].startswith("-") and args[0] != "--")
             ):
                 self._opaque()
         elif raw_cmd in _CLOBBERERS:
-            if any(_DYNAMIC_NAME_RE.search(tok) for tok in args):
+            if any(_is_dynamic_word(tok) for tok in args):
                 self._opaque()
                 return
             if raw_cmd == "let":
@@ -1389,22 +1430,43 @@ class _Expander:
                     for match in _IDENT_RE.finditer(tok.translate(_UNMASK)):
                         self._forget(match.group(0))
             else:
-                self._forget_leading_names(args)
+                for tok in args:
+                    unmasked = tok.translate(_UNMASK)
+                    if unmasked.startswith("-"):
+                        if unmasked.startswith(("-a", "-p", "-v")) and len(unmasked) > 2:
+                            for match in _IDENT_RE.finditer(unmasked[2:]):
+                                self._forget(match.group(0))
+                        continue
+                    for match in _IDENT_RE.finditer(unmasked):
+                        self._forget(match.group(0))
 
     def _export(self, args: list[str], *, unconditional: bool, chained: bool) -> None:
-        """Apply plain ``export NAME=value`` operands; fail closed on options or computed forms."""
+        """Apply plain ``export NAME=value`` operands; fail closed on options or computed forms.
+
+        Bash expands every ``export`` operand before mutating any variable, so all RHS values
+        are expanded against the pre-``export`` state before any binding is committed (#2497).
+        """
+        planned: list[tuple[str, str, Optional[ShellWord]]] = []  # noqa: UP045
         for tok in args:
             if tok.startswith("-"):
                 self._opaque()
                 return
-            if _ASSIGN_RE.match(tok):
-                self._assign(tok, unconditional=unconditional, chained=chained)
+            match = _ASSIGN_RE.match(tok)
+            if match:
+                rhs = tok[match.end() :]
+                expanded = None if ":~" in rhs else self._expand(rhs)
+                planned.append(("assign", tok, expanded))
                 continue
             if _IDENT_RE.fullmatch(tok):
-                self._forget(tok)
+                planned.append(("forget", tok, None))
                 continue
             self._opaque()
             return
+        for kind, tok, expanded in planned:
+            if kind == "assign":
+                self._assign(tok, unconditional=unconditional, chained=chained, pre_expanded=expanded)
+            else:
+                self._forget(tok)
 
     def run(self) -> list[ShellSegment]:
         segments: list[ShellSegment] = []
@@ -1414,12 +1476,17 @@ class _Expander:
             if tok not in _CONTROL_OPS:
                 current.append(tok)
                 continue
+            had_current = bool(current)
             if current:
                 # Reserved words and compound frames can defer or repeat this command.
                 simple_command = not self.frames and not self.poisoned
                 words = self._segment(current, prev_op, tok)
                 if words:
-                    scope = tuple(int(frame.split(":", 1)[1]) for frame in self.frames if frame.startswith("paren:"))
+                    scope = tuple(
+                        int(frame.split(":", 1)[1])
+                        for frame in self.frames
+                        if frame.startswith(("paren:", "arith:"))
+                    )
                     segments.append(
                         ShellSegment(
                             words,
@@ -1435,7 +1502,16 @@ class _Expander:
                 current = []
             elif tok == "\n" and prev_op in _CONTINUING_OPS:
                 continue
-            self._operator(tok)
+            self._operator(
+                tok,
+                consecutive_paren=(
+                    tok == "("
+                    and prev_op == "("
+                    and not had_current
+                    and bool(self.frames)
+                    and self.frames[-1].startswith(("paren:", "arith:"))
+                ),
+            )
             # A compound command or subshell opened inside the chain is one element of it:
             # only an operator back at the top level ends the chain.
             if self.poisoned or (not self.frames and tok not in _CHAIN_OPS and tok not in ("(", ")")):
@@ -1611,8 +1687,8 @@ _PATH_WRAPPERS = frozenset({"env", "nice", "nohup", "stdbuf", "sudo", "time", "t
 
 # A pathname pattern (``*``, ``?``, ``[...]``) or a brace expansion (``{a,b}``, ``{1..3}``).
 _PATTERN_RE = re.compile(r"[*?]|\[[^\]]*\]|\{[^}]*(?:,|\.\.)[^}]*\}")
-# A raw (unexpanded) command word whose name the expansion decides.
-_DYNAMIC_NAME_RE = re.compile(r"[$`*?]|\[[^\]]*\]|\{[^}]*(?:,|\.\.)[^}]*\}")
+# A raw (unexpanded) command word whose name the expansion decides (including ANSI-C ``$'...'``).
+_DYNAMIC_NAME_RE = re.compile(rf"[$`*?{_ANSI_C_OPENER}]|\[[^\]]*\]|\{{[^}}]*(?:,|\.\.)[^}}]*\}}")
 
 
 def _unclassifiable(word: str) -> bool:

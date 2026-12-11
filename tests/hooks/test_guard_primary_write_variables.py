@@ -225,6 +225,10 @@ def test_chain_boundary_and_unprovable_expansions_stay_refused(repo: Path, outsi
             id="tilde-expands-to-wrapper",
         ),
         pytest.param(
+            "HOME=export; S=<out>; ~ S=<primary>; echo x > $S/curriculum/tracked.md",
+            id="tilde-expands-to-export",
+        ),
+        pytest.param(
             "S=<out>; > /dev/null S=<primary>; echo x > $S/curriculum/tracked.md",
             id="redirect-before-pure-assignment",
         ),
@@ -301,6 +305,26 @@ def test_wrapper_and_dynamic_command_attack_class_stays_refused(repo: Path, outs
         pytest.param('S=<out>; let "S=1"; echo x > $S/curriculum/tracked.md', id="quoted-let"),
         pytest.param('S=<out>; echo "$((S=1))"; echo x > $S/curriculum/tracked.md', id="quoted-arith-assign"),
         pytest.param('S=<out>; echo "${S=1}"; echo x > $S/curriculum/tracked.md', id="quoted-param-assign"),
+        pytest.param("S=<out>; echo $((++S)); echo x > $S/curriculum/tracked.md", id="arith-preinc"),
+        pytest.param("S=<out>; (( 0 < ++S )); echo x > $S/curriculum/tracked.md", id="arith-cmd-redirect-like-preinc"),
+        pytest.param("S=<out>; echo ${a[S=1]}; echo x > $S/curriculum/tracked.md", id="array-subscript-arith-assign"),
+        pytest.param("S=<out>; [[ ++S -ge 0 ]]; echo x > $S/curriculum/tracked.md", id="cond-expr-arith-preinc"),
+        pytest.param(
+            "HOME=-v; S=<out>; printf ~ S %s <primary>; echo x > $S/curriculum/tracked.md",
+            id="tilde-printf-v",
+        ),
+        pytest.param(
+            "HOME=S; S=<out>; unset ~; echo x > $S/curriculum/tracked.md",
+            id="tilde-unset",
+        ),
+        pytest.param(
+            "export FOO=<out> B=$FOO; echo x > $B/curriculum/tracked.md",
+            id="export-multi-operand-order",
+        ),
+        pytest.param(
+            "S=<out>:~; echo x > $S/curriculum/tracked.md",
+            id="colon-tilde-assignment",
+        ),
         pytest.param(
             "f() { S=<primary>; }; S=<out>; f; echo x > $S/curriculum/tracked.md",
             id="function-defined-before-assign",
@@ -448,3 +472,18 @@ def test_unparsable_command_refusal_says_so(repo: Path, outside: Path):
     body = _explanation(result)
     assert "could not parse" in body
     assert "__UNDECIDABLE_SHELL_PARSE__" not in body
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        pytest.param("S=/out; $'export' S=/primary; echo x > $S/f", id="ansi-c-export"),
+        pytest.param("S=/out; printf $'-v' S %s /primary; echo x > $S/f", id="ansi-c-printf-v"),
+        pytest.param("S=/out; unset $'S'; echo x > $S/f", id="ansi-c-unset"),
+    ],
+)
+def test_ansi_c_words_fail_closed_in_expander(command: str):
+    """Defect class: ANSI-C quoted command or clobberer words bypass _Expander dynamic-word detection."""
+    segments = hook._expanded_segments(command, inherit=False)
+    target = segments[-1][-1]
+    assert target.unresolved_at == 0, str(target)

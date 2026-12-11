@@ -695,8 +695,8 @@ def test_grok_hook_bridge_primary_checkout_write_guard(agent_runtime_roots, monk
         # names a relative target as written.
         ("run_terminal_command", {"command": f"uv run --no-sync tee {probe}"}, True),
         ("run_terminal_command", {"command": f"uv run --directory {primary} tee {probe.name}"}, True, f"'{probe.name}'"),
-        # A builtin after a redirect binds in this shell; a quoted name still sets uv's directory.
-        ("run_terminal_command", {"command": f"D=/tmp/; < /usr/bin/env export D={primary}/; tee ${{D}}{probe.name}"}, True),
+        # A builtin after a redirect still invalidates D (not masked by `< /usr/bin/env`); a quoted name sets uv's directory.
+        ("run_terminal_command", {"command": f"D=/tmp/; < /usr/bin/env export D={primary}/; tee ${{D}}{probe.name}"}, True, "unresolved_shell_variable"),
         (
             "run_terminal_command",
             {"command": f'export UV_WORKING_""DIR={primary}; uv run tee {probe.name}'},
