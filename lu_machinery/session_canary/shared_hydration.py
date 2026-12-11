@@ -29,8 +29,10 @@ from jsonschema import Draft202012Validator, FormatChecker
 
 from lu_machinery.common import json_depth
 from lu_machinery.common.repo_root import state_root
+from lu_machinery.dispatcher.ownership import TASK_ID_ENV
 from lu_machinery.session_streams.hooks import lease_from_environment
-from lu_machinery.session_streams.model import parse_timestamp, validate_stream_id
+from lu_machinery.session_streams.model import Lease, parse_timestamp, validate_stream_id
+from lu_machinery.session_streams.store import TURN_HOLDER_HARNESS
 from lu_machinery.session_supervisor.remote import RemoteEpicClient, lease_digest, monitor_url
 
 # Per-attempt monotonic budget. 0.5 s was too tight for a real Monitor read
@@ -337,12 +339,44 @@ def _fetch_remote_stream(stream_id: str, *, deadline: float) -> dict[str, Any]:
         connection.close()
 
 
+def _dispatch_turn_lease(stream_id: str, task_id: str, inbox_worker: str) -> Lease:
+    """Read the exact envelope the dispatcher recorded for this running turn."""
+    from lu_machinery.dispatcher import store
+    from lu_machinery.dispatcher.host_admission import TURN_LEASE_KEY, _turn_lease
+    from lu_machinery.orchestration.dispatch_admission import orchestrator_stream
+
+    prefix = f"{task_id}-"
+    run_nonce = inbox_worker.removeprefix(prefix)
+    if run_nonce == inbox_worker or not run_nonce:
+        raise LookupError("dispatch turn run identity missing")
+    record = store.read(task_id, run_nonce)
+    if (
+        record is None
+        or record.get("task_id") != task_id
+        or record.get("status") != "running"
+        or record.get("settling_at") is not None
+        or orchestrator_stream(record) != stream_id
+    ):
+        raise LookupError("dispatch turn record mismatch")
+    lease: Lease
+    base, lease = _turn_lease(record.get(TURN_LEASE_KEY), stream=stream_id, task_id=task_id, run_nonce=run_nonce)
+    if base != monitor_url() or lease.holder.agent != record.get("agent"):
+        raise LookupError("dispatch turn lease identity mismatch")
+    return lease
+
+
 def _collect_stream_evidence(stream_id: str, *, deadline: float) -> dict[str, Any]:
-    """Read the authoritative Monitor stream and reconcile the exact launcher lease."""
+    """Reconcile the process's exact lease with the authoritative Monitor stream."""
     canonical_stream_id = validate_stream_id(stream_id)
-    lease = lease_from_environment()
-    if lease.stream_id != canonical_stream_id:
-        raise LookupError("launcher stream mismatch")
+    task_id = os.environ.get(TASK_ID_ENV)
+    inbox_worker = os.environ.get("LU_INBOX_WORKER")
+    if task_id and inbox_worker is not None:
+        lease = _dispatch_turn_lease(canonical_stream_id, task_id, inbox_worker)
+    else:
+        lease = lease_from_environment()
+        if lease.stream_id != canonical_stream_id or lease.holder.harness == TURN_HOLDER_HARNESS:
+            raise LookupError("launcher lease identity mismatch")
+
     response = _fetch_remote_stream(canonical_stream_id, deadline=deadline)
     current = response.get("lease")
     # Monitor publishes the exact envelope only as its digest, never the envelope itself.
@@ -354,10 +388,31 @@ def _collect_stream_evidence(stream_id: str, *, deadline: float) -> dict[str, An
         or current.get("session_state") not in ("open", "rolling")
         or current.get("lease_digest") != lease_digest(lease)
     ):
-        raise LookupError("launcher lease mismatch")
+        raise LookupError("Monitor lease mismatch")
     expires_at = current.get("expires_at")
     if not isinstance(expires_at, str) or datetime.now(UTC) >= parse_timestamp(expires_at):
-        raise LookupError("launcher lease expired")
+        raise LookupError("Monitor lease expired")
+
+    lease_state = {"lease": "active", "session": current["session_state"]}
+    if lease.holder.harness == TURN_HOLDER_HARNESS:
+        # The digest binds the hidden run nonce. Check that the public projection
+        # also agrees with the recorded identity, fence, and heartbeat-free expiry.
+        if (
+            current.get("holder") != {
+                "agent": lease.holder.agent,
+                "harness": TURN_HOLDER_HARNESS,
+                "task_id": lease.holder.task_id,
+                "holder_kind": lease.holder.holder_kind.value,
+                "host_id": lease.holder.host_id,
+            }
+            or type(current.get("generation")) is not int
+            or current["generation"] != lease.generation
+            or type(current.get("fencing_token")) is not int
+            or current["fencing_token"] != lease.fencing_token
+            or expires_at != lease.expires_at
+        ):
+            raise LookupError("dispatch turn lease projection mismatch")
+        lease_state["kind"] = TURN_HOLDER_HARNESS
 
     try:
         digest = RemoteEpicClient.digest_from_response(response)
@@ -381,7 +436,7 @@ def _collect_stream_evidence(stream_id: str, *, deadline: float) -> dict[str, An
             "harness": lease.holder.harness,
             "instance_id": lease.holder.instance_id,
         },
-        "lease_state": {"lease": "active", "session": current["session_state"]},
+        "lease_state": lease_state,
         "fencing_token": lease.fencing_token,
         "next_drive_boundary": next_drive_boundary,
     }
