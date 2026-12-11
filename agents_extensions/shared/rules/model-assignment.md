@@ -451,7 +451,7 @@ code and infra profiles, regardless of case.
 authoring of security-sensitive code goes to Opus 5.5, Codex Sol, Gemini 4 Neon High,
 or `grok-4.7` on xAI's Grok CLI at high effort. Ukrainian curriculum
 content stays with sanctioned language lanes (Opus 5.5 for Claude).
-Ordinary advice uses Opus 5.5 / Sol 6.2 @ `high`.*
+Ordinary advice uses Opus 5.5 / GPT-6.3 Astra @ `high` (falling back to Sol 6.2 @ `high` when Astra is unavailable, never Astra 6.2).*
 
 **Three-role boundary (operator directive 2026-07-31):** advisory consultation is
 non-binding model input (Anthropic → Opus); designated approval authority is the current
@@ -508,7 +508,7 @@ or count as a formal review.
 | --- | --- |
 | Inline code edit ≤5 LOC, fixing a CI failure I just caused | Me, current model |
 | Claude-side ROUTINE work — formulaic reviews, config/fixture edits, monitoring-only sessions, mechanical English wiki fixes, mechanical PR babysitting; polished English reports, runbooks, write-ups, PR/issue prose, decks, spreadsheets, and design review of pages/artifacts | **Sonnet 5.5** (user 2026-07-07: "use Sonnet more often for routine work") — dispatch `--model sonnet` / Sonnet session. Route authoring of security-sensitive code (hooks/guards, launchers, credentials/secrets, dispatch admission, sandbox/permissions) to Opus 5.5, Codex Sol, Gemini 4 Neon High, or `grok-4.7` on xAI's Grok CLI at high effort. Sonnet 5.5 is barred from security work; Claude-lane Ukrainian curriculum uses **Opus 5.5**. Reserve the frontier Claude tier (Opus 5.5 / whatever frontier model is active) for judgment work: architecture, adversarial review, pedagogy, hard bugs. **Route by TIER-FIT, not model name — the Claude lane rotates**. **Motive = SAVE THE FRONTIER WINDOW** (user-confirmed 2026-07-07): if Sonnet is busy, QUEUE routine work or reroute to agy/codex — do not burn the frontier window on it. |
-| Code change >5 LOC, mechanical / pattern-applying / fixtures | use **Codex Terra 6.1 @ `high`** for routine non-security coding and **Sol 6.2 @ `high`**, **Claude Opus 5.5 @ `high`** or **Gemini 4 Neon High** for hard tasks (NEON-SOLTIER-1120). For security tasks, those three seats and `grok-4.7` on xAI's Grok CLI at high effort are eligible. Terra is the default Codex coder, including `multi_agent_v2`; the Terra boundary above binds; the C-2903 paragraph at the top of this file sets the default code author (a Claude author; Codex coding when the routing card says why). Explicit **Luna @ `high`** bounded implementation uses exact owned paths and the #10919 driver brief or a bound Sol envelope; read-only recon/classification accepts the same brief; other Luna work needs that envelope. For Grok coding, run `dispatch --agent grok --model grok-4.7 --effort high`. Escalate consequential ambiguity to Opus / Sol @ `high` for advice while Sol retains disposition. |
+| Code change >5 LOC, mechanical / pattern-applying / fixtures | use **Codex Terra 6.1 @ `high`** for routine non-security coding and **Sol 6.2 @ `high`**, **Claude Opus 5.5 @ `high`** or **Gemini 4 Neon High** for hard tasks (NEON-SOLTIER-1120). For security tasks, those three seats and `grok-4.7` on xAI's Grok CLI at high effort are eligible. Terra is the default Codex coder, including `multi_agent_v2`; the Terra boundary above binds; the C-2903 paragraph at the top of this file sets the default code author (a Claude author; Codex coding when the routing card says why). Explicit **Luna @ `high`** bounded implementation uses exact owned paths and the #10919 driver brief or a bound Sol envelope; read-only recon/classification accepts the same brief; other Luna work needs that envelope. For Grok coding, run `dispatch --agent grok --model grok-4.7 --effort high`. Escalate consequential ambiguity to Opus 5.5 / GPT-6.3 Astra @ `high` (resolve `openai_advisor`; falls back to `gpt-6.2-sol` @ `high` when unavailable, never `gpt-6.2-astra`) for advice while Sol retains disposition. |
 | Code Review (PR diff) | Reviewer order and eligibility follow the review rotation above at every risk. Resolve the target first with `closeout_cli target` in the same state file (or supply `--owned-path`); code-profile resolution without either refuses. Resolve with `.venv/bin/python -m lu_machinery.review.closeout_cli ... resolve-reviewer --author-model <exact-model> --review-profile <profile> --risk <low\|medium\|high\|critical>`, deriving `<profile>` from the target as the `review-loop` skill (step 2) does. When the diff governs a seat's adapter or reviewer hooks, also pass repeatable `--owned-path` (inferred when unambiguous) or `--subject-seat` / `--subject-family`; that seat is excluded and the trace records why. Ambiguous paths require the explicit argument. The resolver applies hard filters first, then suitability for the review profile and risk, then the #5293 quality prior within equally suitable candidates, then the review rotation at the top of this file. A lower tier can precede an eligible higher tier when it is more suitable. Execute the returned `invocation`; preserve its concrete model, family, `route`, `transport`, health trace, and `requires_silence_timeout` receipt. Use the reviewer the resolver returns. |
 | Content review with VESUM verification | Follow the `review-loop` Ukrainian seat policy. Use `verify-ukrainian` and Sources MCP tools `verify_words`, `query_cefr_level` and `check_russian_shadow`. Grok holds no Ukrainian seat (C-5307). |
 | Wiki and content work on AGY | Dispatch Hydrogen Medium for writing, except fresh-build lessons use Neon High (UK-WRITER-NEON-1121). Dispatch Neon High with the Sources MCP for content, pedagogy, and factual review, subject to LANGUAGE-LANES. Use `ask-agy` for consultation. |
@@ -633,8 +633,8 @@ Machine-readable pins: `lu_machinery/config/model_catalog.yaml` → `orchestrato
 
   | Seat | Default (loop) | Escalate (deep) | Notes |
   | --- | --- | --- | --- |
-  | **claude** | `claude-opus-5-5` @ high (operator 2026-09-22; launcher pins `claude-opus-5-5[1m]`). Opus 5.5 executes hard Claude-lane coding, architecture, and deep code review where relevant | **`gpt-6.2-sol` @ high** | Escalation is CROSS-FAMILY: Claude is a target, not an escalator. Opus 5.5 and GPT-6.3 Astra take advice (#2542). Sol takes Ukrainian judgment; Claude takes no Ukrainian review or judging seat. Orchestration alone does not confer approval authority |
-  | **codex** | `gpt-6.2-sol` @ high | **`gpt-6.2-sol` @ high** | GPT-6.2 Sol orchestrates, does advanced work and handles Luna bounded envelopes (#9275); GPT-6.3 Astra @ high takes general advice and council duties (#2542). Luna @ high scouts. Never co-owns a live lease |
+  | **claude** | `claude-opus-5-5` @ high (operator 2026-09-22; launcher pins `claude-opus-5-5[1m]`). Opus 5.5 executes hard Claude-lane coding, architecture, and deep code review where relevant | **`gpt-6.2-sol` @ high** (driver/coding execution); `openai_advisor` (`gpt-6.3-astra` @ high, fallback `gpt-6.2-sol` @ high) for consequential advice/design | Escalation is CROSS-FAMILY: Claude is a target, not an escalator. Opus 5.5 and GPT-6.3 Astra take advice (#2542). Sol takes Ukrainian judgment; Claude takes no Ukrainian review or judging seat. Orchestration alone does not confer approval authority |
+  | **codex** | `gpt-6.2-sol` @ high | **`gpt-6.2-sol` @ high** (driver/coding/bounded-envelope execution); `openai_advisor` (`gpt-6.3-astra` @ high, fallback `gpt-6.2-sol` @ high) for consequential advice/design | GPT-6.2 Sol orchestrates, does advanced work and handles Luna bounded envelopes (#9275); GPT-6.3 Astra @ high takes general advice, tough problems/design and council duties (#2542; falls back to `gpt-6.2-sol` @ high when unavailable, never `gpt-6.2-astra`). Luna @ high scouts. Never co-owns a live lease |
   | **agy** | `gemini-4-hydrogen-medium` | `gemini-4-hydrogen-medium` | Certified pin through `start-gemini-driver.sh`. |
 
   <!-- fleet-roster-projection:begin orchestrator_seats -->
@@ -646,9 +646,13 @@ Machine-readable pins: `lu_machinery/config/model_catalog.yaml` → `orchestrato
   <!-- fleet-roster-projection:end orchestrator_seats -->
   *The projection lists only `orchestrator_seats`.*
 
-  **Escalate when:** deep single-shot, architecture, hard multi-file judgment, high-stakes synthesis —
-  not for routine queue grind. Machine fields: `escalate_model_id` / `escalate_effort` /
-  `escalate_when` on each seat in `model_catalog.yaml`.
+  **Escalate when:** deep single-shot coding, hard multi-file execution, and bounded-envelope
+  work use `orchestrator_seats.escalate_model_id` (`gpt-6.2-sol` @ `high`); consequential advice,
+  architecture, tough-problem design, and high-stakes synthesis resolve `openai_advisor` /
+  `designated_authorities` (`gpt-6.3-astra` @ `high`, falling back to `gpt-6.2-sol` @ `high` when
+  unavailable, never `gpt-6.2-astra`) alongside `claude-opus-5-5` — not for routine queue grind.
+  Machine fields: `orchestrator_seats.<seat>.escalate_*`, `roles.openai_advisor`, and
+  `roles.designated_authorities` in `model_catalog.yaml`.
 
 ### Cursor dispatch and attribution (#6952 / #6955)
 

@@ -84,16 +84,30 @@ def test_roles_and_identity_aliases_remain_distinct():
 
 def test_authorities_have_one_native_holder_per_family():
     # D-129 (#10464): no Claude model reviews or holds authority through Cursor.
-    # #2542 (ASTRA63-COUNCIL-1211): GPT-6.3 Astra holds the OpenAI design_approval seat.
+    # #2391 / #2542 (ASTRA63-COUNCIL-1211): three-member council — OpenAI (gpt-6.3-astra),
+    # Anthropic (claude-opus-5-5), and Google (gemini-4-neon).
     result = resolve_role("designated_authorities", purpose="inspect")
     assert [(row.model_id, row.family, row.transport) for row in result.candidates] == [
         ("gpt-6.3-astra", "openai", "native_codex"),
         ("gpt-6.3-astra", "openai", "native_codex"),
         ("claude-opus-5-5", "anthropic", "native_claude"),
         ("claude-opus-5-5", "anthropic", "agy"),
+        ("gemini-4-neon", "google", "agy"),
+        ("gemini-4-neon", "google", "agy"),
     ]
     assert [row.route_name for row in result.candidates if row.family == "openai"] == ["native_b", "native"]
     assert all(row.decision_reference and row.qualification_reference is None for row in result.candidates)
+    # Excluding any council member's author family must still leave the other two independent families eligible.
+    for excluded_family, expected_families in (
+        ("openai", {"anthropic", "google"}),
+        ("anthropic", {"openai", "google"}),
+        ("google", {"openai", "anthropic"}),
+    ):
+        scoped = resolve_role(
+            "designated_authorities", purpose="inspect", context={"excluded_families": [excluded_family]}
+        )
+        eligible_families = {row.family for row in scoped.candidates if not row.exclusion_reasons}
+        assert eligible_families == expected_families, excluded_family
 
 
 def test_astra63_advisor_and_council_fallback_resolves_to_latest_sol_never_astra62(catalog):
@@ -139,24 +153,39 @@ def test_astra63_advisor_and_council_fallback_resolves_to_latest_sol_never_astra
             ]
 
         # 2. Unhealthy or out of capacity (near_cap / hot)
-        for snap, expected_health in (
-            ({"gpt-6.3-astra": "unhealthy", "codex:b": "healthy"}, "unhealthy"),
-            ({"gpt-6.3-astra": "need_login", "codex:b": "healthy"}, "unhealthy"),
-            ({"gpt-6.3-astra": "near_cap", "codex:b": "healthy"}, "near_cap"),
+        for snap, expected_health, expected_excl in (
+            ({"gpt-6.3-astra": "unhealthy", "codex:b": "healthy"}, "unhealthy", "route_unhealthy"),
+            ({"gpt-6.3-astra": "need_login", "codex:b": "healthy"}, "unhealthy", "route_unhealthy"),
+            ({"gpt-6.3-astra": "near_cap", "codex:b": "healthy"}, "near_cap", "route_near_cap"),
             (
                 {"agents": {"gpt-6.3-astra": {"status": "hot"}}, "codex_accounts": {"codex:b": {"status": "cool"}}},
                 "near_cap",
+                "route_near_cap",
+            ),
+            # F1: degraded_telemetry on account a must NOT erase a confirmed hot/near_cap model limit.
+            (
+                {
+                    "agents": {
+                        "gpt-6.3-astra": {"status": "hot"},
+                        "codex": {"status": "unavailable", "health": {"healthy": True}},
+                    },
+                    "codex_accounts": {"codex:b": {"status": "cool"}},
+                },
+                "near_cap",
+                "route_near_cap",
             ),
         ):
             res = resolve_role(role, catalog=catalog, purpose="launch", health=snap)
             primary_rows = [row for row in res.candidates if row.seat == "openai_advisor"]
             fallback_rows = [row for row in res.candidates if row.seat == "openai_frontier"]
             assert len(primary_rows) == 2 and all(row.health == expected_health for row in primary_rows)
+            assert all(expected_excl in row.exclusion_reasons for row in primary_rows)
             assert [(row.route_name, row.model_id, row.effort) for row in fallback_rows] == [
                 ("native_b", CURRENT_SOL, "high"),
                 ("native", CURRENT_SOL, "high"),
             ]
             assert fallback_rows[0].health == "healthy" and fallback_rows[0].health_rank == 0
+            assert fallback_rows[0].exclusion_reasons == ()
             assert fallback_rows[0].health_rank < primary_rows[0].health_rank
             assert "gpt-6.2-astra" not in {row.model_id for row in res.candidates}
 
@@ -170,6 +199,22 @@ def test_astra63_advisor_and_council_fallback_resolves_to_latest_sol_never_astra
     assert [row for row in both_down.candidates if not row.exclusion_reasons] == []
     assert "gpt-6.2-astra" not in {row.model_id for row in both_down.candidates}
 
+    # F3: both Codex subscriptions hot or unhealthy leaves zero eligible OpenAI routes (health-driven fail closed),
+    # while unrelated roles (bounded_advisor) preserve observation-only health without new exclusions.
+    for snap, expected_excl in (
+        ({"agents": {}, "codex_accounts": {"codex:b": {"status": "hot"}, "codex:a": {"status": "hot"}}}, "route_near_cap"),
+        (
+            {"agents": {}, "codex_accounts": {"codex:b": {"status": "unhealthy"}, "codex:a": {"status": "unhealthy"}}},
+            "route_unhealthy",
+        ),
+    ):
+        health_down = resolve_role("openai_advisor", catalog=catalog, purpose="launch", health=snap)
+        assert len(health_down.candidates) == 4
+        assert all(expected_excl in row.exclusion_reasons for row in health_down.candidates)
+        assert [row for row in health_down.candidates if not row.exclusion_reasons] == []
+        unrelated = resolve_role("bounded_advisor", catalog=catalog, purpose="launch", health=snap)
+        assert all(row.exclusion_reasons == () for row in unrelated.candidates)
+
     # Model-level healthy must not hide an unhealthy Codex account.
     acct_down = resolve_role(
         "openai_advisor",
@@ -178,6 +223,52 @@ def test_astra63_advisor_and_council_fallback_resolves_to_latest_sol_never_astra
         health={"gpt-6.3-astra": "healthy", "codex:b": "unhealthy", "codex:a": "unhealthy"},
     )
     assert all(row.health == "unhealthy" for row in acct_down.candidates if row.seat == "openai_advisor")
+
+
+def test_advisor_routes_pin_account_a_under_b_sub_default_and_use_project_interpreter(catalog, tmp_path, monkeypatch):
+    """Defect classes (#2542 F2 & F5): unpinned Codex native advisor/fallback routes shadowing account a when
+    b-sub is the configured default, or launch argv emitting checkout-relative .venv/bin/python."""
+    import os
+
+    from lu_machinery.agent_runtime import codex_accounts
+
+    # F2: Even when the configured Codex default is b-sub, native must evaluate against codex:a and launch pinned to sub.
+    monkeypatch.setattr(codex_accounts, "resolve_dispatch_codex_account", lambda _acct=None: ("b-sub", "config-override"))
+
+    # F5: Configure LU_PYTHON to a real executable in tmp_path so launch argv resolves it instead of .venv/bin/python.
+    fake_python = tmp_path / "fake-python"
+    fake_python.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    os.chmod(fake_python, 0o755)
+    monkeypatch.delenv("LEARN_UKRAINIAN_PYTHON", raising=False)
+    monkeypatch.setenv("LU_PYTHON", str(fake_python))
+
+    # Account b unhealthy, account a healthy -> Astra native (sub) stays healthy and must NOT be skipped.
+    snap = {"agents": {}, "codex_accounts": {"codex:b": {"status": "unhealthy"}, "codex:a": {"status": "cool"}}}
+    astra_res = resolve_role("openai_advisor", catalog=catalog, purpose="launch", health=snap)
+    assert [row.seat for row in astra_res.candidates] == ["openai_advisor", "openai_advisor"]
+    by_route = {row.route_name: row for row in astra_res.candidates}
+    assert by_route["native_b"].health == "unhealthy" and "route_unhealthy" in by_route["native_b"].exclusion_reasons
+    assert by_route["native"].health == "healthy" and by_route["native"].exclusion_reasons == ()
+    assert by_route["native"].health_provenance["normalized_key"] == "codex:a"
+    assert by_route["native"].argv[0] == str(fake_python)
+    assert by_route["native"].argv[by_route["native"].argv.index("--codex-account") + 1] == "sub"
+    assert by_route["native_b"].argv[by_route["native_b"].argv.index("--codex-account") + 1] == "b-sub"
+
+    # When Astra is not entitled and b-sub is unhealthy while account a is healthy, Sol fallback native must evaluate
+    # against codex:a (healthy, eligible) and launch explicitly pinned to --codex-account sub with project interpreter.
+    sol_res = resolve_role(
+        "openai_advisor",
+        catalog=catalog,
+        purpose="launch",
+        context={"unavailable_models": ["gpt-6.3-astra"]},
+        health=snap,
+    )
+    sol_by_route = {row.route_name: row for row in sol_res.candidates if row.seat == "openai_frontier"}
+    assert sol_by_route["native_b"].health == "unhealthy" and "route_unhealthy" in sol_by_route["native_b"].exclusion_reasons
+    assert sol_by_route["native"].health == "healthy" and sol_by_route["native"].exclusion_reasons == ()
+    assert sol_by_route["native"].health_provenance["normalized_key"] == "codex:a"
+    assert sol_by_route["native"].argv[0] == str(fake_python)
+    assert sol_by_route["native"].argv[sol_by_route["native"].argv.index("--codex-account") + 1] == "sub"
 
 
 def test_seat_fallback_validation_rejects_cycles_cross_family_unqualified_and_unknown(catalog):

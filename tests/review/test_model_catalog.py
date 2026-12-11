@@ -1239,9 +1239,9 @@ def assert_frozen_surfaces(actual, *, surfaces):
                 ("models", "gemini-3.7-flash-high", "notes"):
                     "8932dc718d4178042a425266545359a6db462a425573f27e4dc29f384ded2a2f",
                 ("orchestrator_seats", "claude", "note"):
-                    "99a3991ce3fdbbfaf3128fddc7b2cb9c38be42f5696992bc47fe7ee599f7257b",
+                    "97355e9c937b8c8c3935e6a377c483635119a13c98602f52dc71009831216c5e",
                 ("orchestrator_seats", "codex", "note"):
-                    "b5bd0a5715689d38d686b8854b3bdaa468177bbb0499de04d26719a88c62ae57",
+                    "5639aab20961098b8614b93ed6377e4a7f496c80d593f7a3cf1a2b4390d12ae3",
             }
             for path, digest in reviewed_prose.items():
                 actual_row, expected_row = value, expected
@@ -1266,6 +1266,8 @@ def assert_frozen_surfaces(actual, *, surfaces):
             assert hashlib.sha256(encode(previous_gemma)).hexdigest() == "9066a74a9f417fad51e9b1bf60102032a07d880bb4275ee5613012b0f001a271"
             expected["review_scheduler"]["activity_roles"]["review"].remove("surface_review")
             expected["models"]["claude-opus-5-5"]["roles"].append("ukrainian_review")
+            # #2391 / #2542 F4: Neon High holds the Google design_approval council seat.
+            expected["models"]["gemini-4-neon"]["roles"].insert(1, "architecture")
             expected["review_scheduler"]["profile_risk_role_order"]["ukrainian"] = {
                 risk: ["ukrainian_review"] for risk in ("high", "medium", "low")
             }

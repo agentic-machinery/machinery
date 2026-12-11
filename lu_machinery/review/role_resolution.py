@@ -37,6 +37,25 @@ _ROUTE_FIELDS = frozenset({
     "requires_data_egress_policy", "domain_excluded_from", "advisory_only_for_author_families",
     "excluded_author_families_by_profile",
 })
+_BLOCKING_HEALTH: dict[str, int] = {"near_cap": 1, "unhealthy": 2}
+
+
+def _has_explicit_codex_account(invocation: str) -> bool:
+    return any(
+        token == "--codex-account" or token.startswith("--codex-account=")
+        for token in shell_split(invocation)
+    )
+
+
+def _launch_project_interpreter() -> str | None:
+    try:
+        from lu_machinery.common.repo_root import MachineryConfigError, project_interpreter
+    except ModuleNotFoundError:
+        return None
+    try:
+        return str(project_interpreter())
+    except (FileNotFoundError, MachineryConfigError):
+        return None
 
 
 def invocation_codex_account(invocation: str, *, resolve_default: bool = False) -> str:
@@ -487,7 +506,7 @@ def _resolve_role(
     spec = catalog["roles"].get(role, {})
     while "role" in spec:
         spec = catalog["roles"][spec["role"]]
-    def _build_candidate(seat_name: str, route_name: str) -> RoleCandidate:
+    def _build_candidate(seat_name: str, route_name: str, *, fallback_chain: bool = False) -> RoleCandidate:
         seat = catalog["seats"][seat_name]
         route = seat["routes"][route_name]
         model_id = seat["model_id"]
@@ -533,12 +552,27 @@ def _resolve_role(
             model["family"],
             *sorted(route.get("health_keys", [])),
         ]
-        if route["route"] == "codex" and health is not None:
-            account = invocation_codex_account(route["invocation"], resolve_default=True)
-            if account == "b-sub":
-                keys = [route.get("legacy_name"), "codex:b"]
-            elif account == "sub" and "codex:a" in normalized:
-                keys = [route.get("legacy_name"), "codex:a", *keys]
+        codex_account: str | None = None
+        if route["route"] == "codex":
+            has_explicit_pin = _has_explicit_codex_account(route["invocation"])
+            has_sibling_b_sub = any(
+                sibling["route"] == "codex"
+                and _has_explicit_codex_account(sibling["invocation"])
+                and invocation_codex_account(sibling["invocation"], resolve_default=False) == "b-sub"
+                for sibling_name, sibling in seat["routes"].items()
+                if sibling_name != route_name
+            )
+            if has_explicit_pin:
+                codex_account = invocation_codex_account(route["invocation"], resolve_default=False)
+            elif has_sibling_b_sub:
+                codex_account = "sub"
+            elif health is not None:
+                codex_account = invocation_codex_account(route["invocation"], resolve_default=True)
+            if health is not None:
+                if codex_account == "b-sub":
+                    keys = [route.get("legacy_name"), "codex:b"]
+                elif codex_account == "sub" and "codex:a" in normalized:
+                    keys = [route.get("legacy_name"), "codex:a", *keys]
         elif route["route"] == "agy" and health is not None:
             from lu_machinery.agent_runtime.agy_accounts import DEFAULT_AGY_ACCOUNT, agy_pool
 
@@ -550,13 +584,37 @@ def _resolve_role(
         observed = normalized.get(health_key)
         if health is not None and model_id in normalized:
             model_observed = normalized[model_id]
-            if observed is None or _role_health_rank(model_observed) > _role_health_rank(observed):
+            if observed is None or (
+                _BLOCKING_HEALTH.get(model_observed, 0),
+                _role_health_rank(model_observed),
+            ) > (
+                _BLOCKING_HEALTH.get(observed, 0),
+                _role_health_rank(observed),
+            ):
                 health_key = model_id
                 observed = model_observed
+        if fallback_chain:
+            if observed == "unhealthy":
+                exclusions.append("route_unhealthy")
+            elif observed == "near_cap":
+                exclusions.append("route_near_cap")
         wire_id = model["routing_wire_ids"][route["transport"]]
         argv = shell_split(_expanded_route(seat, route, catalog["models"])["invocation"])
-        if purpose == "launch" and invocation_model(shell_join(argv)) is None:
-            argv.extend(["--model", wire_id])
+        if purpose == "launch":
+            if argv and argv[0] == ".venv/bin/python":
+                resolved_python = _launch_project_interpreter()
+                if resolved_python is not None:
+                    argv[0] = resolved_python
+            if (
+                fallback_chain
+                and route["route"] == "codex"
+                and codex_account is not None
+                and not _has_explicit_codex_account(route["invocation"])
+            ):
+                insert_at = argv.index("--model") if "--model" in argv else len(argv)
+                argv[insert_at:insert_at] = ["--codex-account", codex_account]
+            if invocation_model(shell_join(argv)) is None:
+                argv.extend(["--model", wire_id])
         qualification = seat.get("qualification", {})
         return RoleCandidate(
             seat=seat_name,
@@ -593,7 +651,8 @@ def _resolve_role(
     by_seat: dict[str, list[RoleCandidate]] = {}
     candidates: list[RoleCandidate] = []
     for idx, (seat_name, route_name) in enumerate(selected_routes):
-        candidate = _build_candidate(seat_name, route_name)
+        has_fallback = bool(catalog["seats"][seat_name].get("fallback_seat"))
+        candidate = _build_candidate(seat_name, route_name, fallback_chain=has_fallback)
         candidates.append(candidate)
         by_seat.setdefault(seat_name, []).append(candidate)
         if idx == last_index[seat_name]:
@@ -603,7 +662,10 @@ def _resolve_role(
                 if fb_name in emitted_seats:
                     break
                 emitted_seats.add(fb_name)
-                fb_rows = [_build_candidate(fb_name, fb_route) for fb_route in catalog["seats"][fb_name]["routes"]]
+                fb_rows = [
+                    _build_candidate(fb_name, fb_route, fallback_chain=True)
+                    for fb_route in catalog["seats"][fb_name]["routes"]
+                ]
                 candidates.extend(fb_rows)
                 cur_rows = fb_rows
                 fb_name = catalog["seats"][fb_name].get("fallback_seat")
