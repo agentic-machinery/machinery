@@ -1304,8 +1304,10 @@ def assert_frozen_surfaces(actual, *, surfaces):
             savant = value["models"].pop("subq-savant-1.4")
             assert hashlib.sha256(encode(savant)).hexdigest() == "0c013acfe25090931cd2207a48c531e8e82da1c9fde0d731a51d23101c939679"
             # #2542 (ASTRA63-COUNCIL-1211): GPT-6.3 Astra is the read-only OpenAI advisor/council model; formal reviewer receipts stay intact.
+            # F8: exclude explanatory prose `notes` before hashing so editorial note edits do not break the routing freeze.
             astra63 = value["models"].pop("gpt-6.3-astra")
-            assert hashlib.sha256(encode(astra63)).hexdigest() == "40883d6f9ea035d04d0bfe5b8e9302dd16fbb3aab3893ef737f4254ac77755af"
+            astra63.pop("notes", None)
+            assert hashlib.sha256(encode(astra63)).hexdigest() == "9f0e43afe6d5c38af755733b73af55cc3cb5bd4872d96abf33695835d0304cd7"
             assert value["budget_substitution_models"]["codex"].pop("gpt-6.3-astra") == "gpt-6.2-sol"
         assert value == expected, f"current surface differs: {surface}"
 

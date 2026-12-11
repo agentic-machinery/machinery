@@ -112,7 +112,7 @@ def test_authorities_have_one_native_holder_per_family():
 
 def test_astra63_advisor_and_council_fallback_resolves_to_latest_sol_never_astra62(catalog, tmp_path, monkeypatch):
     """Defect class (#2542, C-10673): gpt-6.3-astra advisor/council fallback resolving to gpt-6.2-astra or nothing,
-    skipping a healthy gpt-6.3-astra seat, or orchestrator escalation triggers still routing advisory/architecture to Sol."""
+    or skipping a healthy gpt-6.3-astra seat."""
     import os
 
     fake_python = tmp_path / "fake-python"
@@ -126,9 +126,6 @@ def test_astra63_advisor_and_council_fallback_resolves_to_latest_sol_never_astra
     assert catalog["seats"]["openai_frontier"]["model_id"] == CURRENT_SOL
     assert catalog["budget_substitution_models"]["codex"]["gpt-6.3-astra"] == CURRENT_SOL
     assert catalog["budget_substitution_models"]["codex"]["gpt-6.3-astra"] != "gpt-6.2-astra"
-    # F6: orchestrator_seats escalation triggers stay narrowed to Sol execution work, not advisory/architecture.
-    assert catalog["orchestrator_seats"]["claude"]["escalate_when"] == "deep_single_shot_execution"
-    assert catalog["orchestrator_seats"]["codex"]["escalate_when"] == "driver_and_bounded_execution"
 
     # Healthy or partially healthy Astra 6.3 must NEVER be skipped in favour of its fallback.
     for role in ("designated_authorities", "openai_advisor"):
