@@ -2041,7 +2041,11 @@ def _review_candidates(task: Mapping[str, Any], model: str) -> list[Any]:
     # #2356 AC-04: a seat pinned to an AGY account qualifies only a review that ran on that account, so an
     # account a review never borrows account b's eligibility. An unpinned seat keeps every account the resolver's
     # dynamic binding may choose. A record without an account label ran on the default account.
-    from lu_machinery.agent_runtime.agy_accounts import DEFAULT_AGY_ACCOUNT, AgyAccountRefused, resolve_agy_account_label
+    from lu_machinery.agent_runtime.agy_accounts import (
+        DEFAULT_AGY_ACCOUNT,
+        AgyAccountRefused,
+        resolve_agy_account_label,
+    )
     from lu_machinery.review.role_resolution import invocation_agy_account
 
     raw = task.get("agy_account")
