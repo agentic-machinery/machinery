@@ -255,7 +255,7 @@ assert.match(problems, /2026-11-05 00:00Z/);
 // A listed name without text keeps its subject.
 assert.match(problems, /Unknown alert \(name not listed\): SubscriptionPoolRunsOutBeforeReset: Claude b/);
 assert.match(problems, /Subscription pool will run out early: Codex b</);
-assert.match(problems, /Subscription pool will run out early: AGY Claude\/GPT \(2 firing\)/);
+assert.match(problems, /Subscription pool will run out early: Gemini account a \(Claude\/GPT\) \(2 firing\)/);
 assert.equal((problems.match(/Approved change not merged/g) || []).length, 1);
 assert.equal((problems.match(/Subscription pool will run out early/g) || []).length, 2);
 assert.match(problems, /2026-11-11 00:00Z \(/);
@@ -653,7 +653,7 @@ const workingHtml = renderWorkingNow({
     {task_id: 'native-grok-review', agent: 'grok', model: 'grok-4.7', observed_model: 'grok-4.7-build', repo: 'machinery', age_s: 60},
   ],
 });
-assert.match(workingHtml, /<td>agy<\/td>.*gemini-4-neon.*AGY Gemini.*machinery.*2m.*cto-c3e4-overview-neon/);
+assert.match(workingHtml, /<td>Gemini<\/td>.*gemini-4-neon.*Gemini account a \(Gemini\).*machinery.*2m.*cto-c3e4-overview-neon/);
 assert.match(workingHtml, /<td>codex<\/td>.*gpt-6\.2-sol.*Codex b.*learn-ukrainian.*1h 1m.*cto-c3e4-aud3944-sol/);
 assert.match(workingHtml, /<td>claude<\/td>.*claude-opus-5-5.*Claude a.*—.*1m.*rev-123-r1/);
 assert.match(workingHtml, /<td>grok<\/td><td data-label="Model">grok-4\.7-build<\/td><td data-label="Account \/ pool">Grok\+Cursor<\/td>.*native-grok-review/);
@@ -1227,4 +1227,127 @@ partialList.repositories[0].milestones[0].issues_status = 'partial';
 const html = renderProjects(partialList, null, planningWith(40), null, now);
 assert.doesNotMatch(html, /known blocker/);
 assert.match(html, /<span class="warn">1 known blocked<\/span>/);
+""")
+
+
+def test_slice3_gemini_labels_unknown_vs_zero_disk_collapse_and_pr_priority():
+    """Defect class: dashboards print raw 'AGY' labels, coerce missing counts to 0 on routing/comms/retros,
+    dump healthy disk tables uncollapsed on Overview, keep removed #token-use-content on Fleet, or leave
+    failing PRs unsorted below drafts."""
+    dashboards = machinery_path("api/dashboards")
+    fleet_html = (dashboards / "fleet.html").read_text(encoding="utf-8")
+    assert 'id="token-use-content"' not in fleet_html
+    assert "/api/fleet/model-stats" not in fleet_html
+    assert 'href="/model-stats#token-use"' in fleet_html
+
+    releases_html = (dashboards / "releases.html").read_text(encoding="utf-8")
+    assert "<title>Releases — Machinery</title>" in releases_html
+    assert "initChrome();" in releases_html
+
+    # Shared Gemini naming + account a/b mapping + Overview healthy/unhealthy disk disclosure.
+    _node(_DOM + _machinery_js_prelude() + _page_script("index.html", until="\nconst PANELS = [") + r"""
+assert.equal(Machinery.displayAgent('agy'), 'Gemini');
+assert.equal(Machinery.displayAgent('codex'), 'codex');
+assert.equal(Machinery.poolDisplayLabel('agy:gemini'), 'Gemini account a (Gemini)');
+assert.equal(Machinery.poolDisplayLabel('agy:claude_gpt:b'), 'Gemini account b (Claude/GPT)');
+assert.equal(Machinery.taskAccountPool({agent: 'agy', agy_account: 'b', model: 'claude-opus-5-5'}), 'Gemini account b (Claude/GPT)');
+assert.equal(Machinery.taskAccountPool({agent: 'agy', model: 'gemini-4-neon'}), 'Gemini account a (Gemini)');
+
+const healthyDisk = renderDisk({
+  status: 'ok',
+  servers: [{
+    server: 'server-a', status: 'ok', census_age_s: 60,
+    filesystems: [{filesystem: '/data', used_bytes: 10e9, size_bytes: 100e9, unmeasured_bytes: 0, unmeasured_share: 0,
+      complete: true, tolerance: 0.05, categories: [{category: 'logs', bytes: 1e9, share: 0.1, change_7d_bytes: 0, oldest_item_age_s: 3600, retention_days: 7, over_limit_bytes: 0, complete: true}]}],
+  }],
+});
+assert.match(healthyDisk, /<details><summary class="muted">Category breakdown \(1 category\)<\/summary>/);
+assert.doesNotMatch(healthyDisk, /<details open>/);
+
+const problemDisk = renderDisk({
+  status: 'ok',
+  servers: [{
+    server: 'server-a', status: 'ok', census_age_s: 60,
+    filesystems: [{filesystem: '/data', used_bytes: 90e9, size_bytes: 100e9, unmeasured_bytes: 0, unmeasured_share: 0,
+      complete: true, tolerance: 0.05, categories: [{category: 'logs', bytes: 50e9, share: 0.55, change_7d_bytes: 10e9, oldest_item_age_s: 3600, retention_days: 7, over_limit_bytes: 5e9, complete: true}]}],
+  }],
+});
+assert.match(problemDisk, /<details open><summary class="muted">Category breakdown/);
+assert.match(problemDisk, /1 category over limit/);
+""")
+
+    # Routing: Gemini pool labels + missing counts stay unknown (never 0).
+    _node(_DOM + _machinery_js_prelude() + _page_script("routing.html", until="\nfunction paintAges(") + r"""
+const flowHtml = renderFlow({
+  recent: {
+    status: 'ok', as_of: '2026-12-11T10:00:00Z', window_s: 86400, total: null,
+    counts: {
+      brief: {total: null, live: null, by_pool: {'agy:gemini': 4, 'agy:claude_gpt:b': 2}, admission: {}},
+      resolver: {total: 1, live: 0, by_pool: null, admission: {admitted: 1}},
+    },
+  },
+});
+assert.match(flowHtml, /Gemini account a \(Gemini\) 4/);
+assert.match(flowHtml, /Gemini account b \(Claude\/GPT\) 2/);
+assert.match(flowHtml, /unknown dispatches/);
+assert.match(flowHtml, /unknown deferred/);
+assert.match(flowHtml, /unknown refused/);
+assert.match(flowHtml, /unknown decisions started/);
+""")
+
+    # Fleet: Gemini display in workers + missing comms window renders '?' (never 0).
+    _node(_DOM + _machinery_js_prelude() + _page_script("fleet.html", until="\nconst PANELS = [") + r"""
+const wHtml = renderWorkers(
+  {hosts: [{host_id: 'worker-a', freshness: 'fresh', workers_status: 'reported', workers: [
+    {id: 't1', agent: 'agy', kind: 'delegate', source: 'delegate', state: 'live', age_s: 30},
+  ]}]},
+  {tasks: [{task_id: 't1', agent: 'agy', agy_account: 'b', model: 'claude-opus-5-5', status: 'running'}]},
+  'fresh',
+  null,
+);
+assert.match(wHtml, /<td data-label="Agent">Gemini<\/td>/);
+assert.match(wHtml, /<td data-label="Account">Gemini account b \(Claude\/GPT\)<\/td>/);
+
+const commsHtml = renderComms({
+  store: {reachable: true}, source: 'authority', deliveries: {queued: 0}, jobs: {queued: 0},
+  failure_windows: {'7d': {dead_letters: {total: 2, by_recipient: {cto: 2}}, failed_deliveries: {total: 0, by_recipient: {}}, failed_jobs: {total: 0, by_recipient: {}}}},
+  failure_lifetime: {dead_letters: 2, failed_deliveries: 0, failed_jobs: 0},
+});
+assert.match(commsHtml, /<td>  cto<\/td><td>—<\/td><td class="num muted">\?<\/td><td class="num">2<\/td>/);
+""")
+
+    # Pull requests: summary strip + CI red sorted ahead of queued ahead of ready ahead of draft + filter works.
+    _node(_DOM + _machinery_js_prelude() + _page_script("pull-requests.html", until="\nconst PANELS = [") + r"""
+const prsData = {
+  status: 'ok',
+  repositories: [{
+    name: 'machinery', private: false, status: 'ok', open_total: 4,
+    pull_requests: [
+      {number: 10, title: 'Draft PR', draft: true, ci: 'success', review: 'none', queue: null},
+      {number: 11, title: 'Ready PR', draft: false, ci: 'success', review: 'none', queue: null},
+      {number: 12, title: 'Queued PR', draft: false, ci: 'success', review: 'success', queue: {position: 1, state: 'queued'}},
+      {number: 13, title: 'Red CI PR', draft: false, ci: 'failure', review: 'none', queue: null},
+    ],
+  }],
+};
+const allHtml = renderPrs(prsData, 'fresh', 'all');
+assert.match(allHtml, /<b>4<\/b> open/);
+assert.match(allHtml, /<b>1<\/b> CI red/);
+assert.match(allHtml, /<b>1<\/b> queued/);
+assert.ok(allHtml.indexOf('#13') < allHtml.indexOf('#12'));
+assert.ok(allHtml.indexOf('#12') < allHtml.indexOf('#11'));
+assert.ok(allHtml.indexOf('#11') < allHtml.indexOf('#10'));
+const redHtml = renderPrs(prsData, 'fresh', 'red');
+assert.match(redHtml, /#13/);
+assert.doesNotMatch(redHtml, /#12|#11|#10/);
+""")
+
+    # Retros: missing documents renders unknown (never 0).
+    _node(_DOM + _machinery_js_prelude() + _page_script("retros.html", until="\nconst PANELS = [") + r"""
+const retrosHtml = renderRetros({
+  status: 'ok',
+  statuses: ['done'],
+  retros: [{date: '2026-12-08', documents: null, decisions: {status: 'ok', total: 1, summary: {done: 1}}}],
+});
+assert.match(retrosHtml, /<td class="muted">unknown<\/td>/);
 """)

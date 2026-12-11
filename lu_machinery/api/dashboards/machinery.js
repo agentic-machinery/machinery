@@ -12,6 +12,27 @@
   const HEADROOM_URGENT_S = HEADROOM_URGENT_DAYS * 86400;
   const CLAUDE_ACCOUNTS = {a: "Claude a", b: "Claude b"};
   const CODEX_ACCOUNTS = {sub: "Codex a", "b-sub": "Codex b", api: "Codex API", "b-api": "Codex b API"};
+  const GEMINI_POOL_LABELS = Object.freeze({
+    "agy:gemini": "Gemini account a (Gemini)",
+    "agy:gemini:b": "Gemini account b (Gemini)",
+    "agy:claude_gpt": "Gemini account a (Claude/GPT)",
+    "agy:claude_gpt:b": "Gemini account b (Claude/GPT)",
+    "AGY Gemini": "Gemini account a (Gemini)",
+    "AGY b Gemini": "Gemini account b (Gemini)",
+    "AGY Claude/GPT": "Gemini account a (Claude/GPT)",
+    "AGY b Claude/GPT": "Gemini account b (Claude/GPT)",
+    AGY: "Gemini",
+  });
+
+  function displayAgent(agent) {
+    if (typeof agent !== "string" || !agent) return agent ?? null;
+    return agent.trim().toLowerCase() === "agy" ? "Gemini" : agent;
+  }
+
+  function poolDisplayLabel(label) {
+    if (typeof label !== "string" || !label) return label ?? null;
+    return Object.hasOwn(GEMINI_POOL_LABELS, label) ? GEMINI_POOL_LABELS[label] : label;
+  }
   const PROJECT_DISPLAY_NAMES = Object.freeze({
     public: "Learn Ukrainian",
     "kube-dojo": "KubeDojo",
@@ -425,10 +446,12 @@
       return Object.hasOwn(CODEX_ACCOUNTS, task.codex_account) ? CODEX_ACCOUNTS[task.codex_account] : "Codex, other account";
     }
     if (task.agent === "agy") {
+      const acctRaw = typeof task.agy_account === "string" && task.agy_account.trim() ? task.agy_account.trim() : "a";
+      const acctLabel = `Gemini account ${acctRaw}`;
       const model = String(task.observed_model || task.model || "").toLowerCase();
-      if (model.startsWith("gemini")) return "AGY Gemini";
-      if (model.startsWith("claude") || model.startsWith("gpt")) return "AGY Claude/GPT";
-      return "AGY";
+      if (model.startsWith("gemini")) return `${acctLabel} (Gemini)`;
+      if (model.startsWith("claude") || model.startsWith("gpt")) return `${acctLabel} (Claude/GPT)`;
+      return acctLabel;
     }
     if (task.agent === "cursor" || task.agent === "grok") return "Grok+Cursor";
     if (task.agent === "opencode") return "OpenCode";
@@ -443,10 +466,12 @@
     return freshnessCell(state, reading?.age_s);
   }
 
-  // Both AGY quota rows share one sign-in. The Grok probe covers Grok in the shared quota row.
+  // Both Gemini quota rows share one sign-in. The Grok probe covers Grok in the shared quota row.
   const SIGN_IN_ACCOUNTS = new Map([
     ["AGY Gemini", "AGY"],
     ["AGY Claude/GPT", "AGY"],
+    ["Gemini account a (Gemini)", "AGY"],
+    ["Gemini account a (Claude/GPT)", "AGY"],
     ["Grok+Cursor", "Grok"],
   ]);
 
@@ -1138,6 +1163,8 @@
     poolHeadroomStatus,
     paceCell,
     headroomCell,
+    displayAgent,
+    poolDisplayLabel,
     taskAccountPool,
     readingCell,
     signInCell,

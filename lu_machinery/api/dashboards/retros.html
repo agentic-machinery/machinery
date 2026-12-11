@@ -112,8 +112,10 @@ function renderOverview(data, statuses) {
   const rows = data.retros.map(retro => {
     const date = escapeHtml(retro.date);
     const link = `<a href="?date=${encodeURIComponent(retro.date)}"${retro.date === data.selected ? ' aria-current="true"' : ""}>${date}</a>`;
-    const documents = Array.isArray(retro.documents) ? retro.documents.length : 0;
-    return [td(link), text(String(documents), "num"), decisionsCell(retro.decisions), ...countCells(retro.decisions, statuses)];
+    const docCell = Array.isArray(retro.documents)
+      ? text(String(retro.documents.length), "num")
+      : text("unknown", "muted");
+    return [td(link), docCell, decisionsCell(retro.decisions), ...countCells(retro.decisions, statuses)];
   });
   return table(["Retro", "Documents", "Decisions", ...statuses.map(statusLabel)], rows);
 }

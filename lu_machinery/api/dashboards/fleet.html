@@ -57,8 +57,7 @@
     <div id="recent-content">Loading…</div>
   </section>
   <div class="wide">
-    <div id="token-use-content"><a href="/model-stats#token-use">Tokens, last 7 days</a> · Loading…</div>
-    <small class="age" id="token-use-age"></small>
+    <p class="muted">Token use, avoidable waste, and model quality live on <a href="/model-stats#token-use">Model statistics →</a></p>
   </div>
   <section class="wide" id="discussions">
     <details id="discussions-disclosure">
@@ -78,12 +77,10 @@
 "use strict";
 const {
   escapeHtml, fetchJson, span, utc, relative, table, td, text, unknown, chip,
-  ciLabel, prLink, prSnapshotFresh, panelAgeSeconds, panelBoundSeconds, DEFAULT_OPTIONAL, createPanelRunner,
+  displayAgent, taskAccountPool, ciLabel, prLink, prSnapshotFresh, panelAgeSeconds, panelBoundSeconds, DEFAULT_OPTIONAL, createPanelRunner,
 } = Machinery;
 
 const ACTIVE = new Set(["spawning", "running", "settling", "needs_finalize"]);
-const CLAUDE_ACCOUNTS = {a: "Claude a", b: "Claude b"};
-const CODEX_ACCOUNTS = {sub: "Codex a", "b-sub": "Codex b", api: "Codex API", "b-api": "Codex b API"};
 
 let latestPrsReading = null;
 let latestWorkerInputs = null;
@@ -93,9 +90,7 @@ function currentPrs(now = Date.now()) {
 }
 
 function account(task) {
-  if (task.claude_account) return Object.hasOwn(CLAUDE_ACCOUNTS, task.claude_account) ? CLAUDE_ACCOUNTS[task.claude_account] : "Claude, other account";
-  if (task.codex_account) return Object.hasOwn(CODEX_ACCOUNTS, task.codex_account) ? CODEX_ACCOUNTS[task.codex_account] : "Codex, other account";
-  return task.agent === "agy" ? "AGY" : null;
+  return taskAccountPool(task);
 }
 
 function modelOf(task) {
@@ -179,7 +174,7 @@ function renderWorkers(fleet, active, snapshotState, prs = currentPrs()) {
       const doingNow = task ? doing(task) : `${worker.kind} · ${worker.state}`;
       rows.push([
         text(worker.task_id || worker.epic || worker.id),
-        text(worker.agent),
+        text(displayAgent(worker.agent)),
         text(server),
         text(task && modelOf(task)),
         text(task && account(task)),
@@ -202,7 +197,7 @@ function renderRecent(list) {
   const tasks = (Array.isArray(list.tasks) ? list.tasks : []).filter(task => !ACTIVE.has(task.status));
   return table(["Task", "Model", "Outcome", "Finished", "Took", "PR"], tasks.map(task => [
     text(task.task_id),
-    text(modelOf(task) || task.agent),
+    text(modelOf(task) || displayAgent(task.agent)),
     text(task.status, OUTCOME_CLASS[task.status] || "bad"),
     text(task.finished_at ? relative(task.finished_at) : null, "num"),
     text(span(task.duration_s), "num"),
@@ -219,7 +214,7 @@ function renderDecisions(list) {
   const pending = Array.isArray(attention.tasks) ? attention.tasks : [];
   return `<p class="warn">${escapeHtml(total)} unfinished task records need a keep/close decision. Showing up to ${pending.length}.</p>`
     + table(["Task", "Model", "State"], pending.map(task => [text(task.task_id),
-      text(modelOf(task) || task.agent), text(task.status, "bad")]));
+      text(modelOf(task) || displayAgent(task.agent)), text(task.status, "bad")]));
 }
 
 // One line when a section has nothing to act on; the same data stays one click away.
@@ -246,7 +241,13 @@ function renderComms(metrics) {
     const day = windows["24h"]?.[key], week = windows["7d"]?.[key];
     rows.push([text(label), text(""), text(day?.total ?? "?", day?.total ? "num warn" : "num"), text(week?.total ?? "?", week?.total ? "num warn" : "num"), text(lifetime[key] ?? "?", "num")]);
     const recipients = new Set([...Object.keys(day?.by_recipient || {}), ...Object.keys(week?.by_recipient || {})]);
-    for (const recipient of [...recipients].sort()) rows.push([text(`  ${recipient}`), text(""), text(day?.by_recipient?.[recipient] ?? 0, "num"), text(week?.by_recipient?.[recipient] ?? 0, "num"), text("")]);
+    const dayMap = day?.by_recipient && typeof day.by_recipient === "object" ? day.by_recipient : null;
+    const weekMap = week?.by_recipient && typeof week.by_recipient === "object" ? week.by_recipient : null;
+    for (const recipient of [...recipients].sort()) {
+      const dayVal = dayMap ? (Object.hasOwn(dayMap, recipient) ? dayMap[recipient] : 0) : "?";
+      const weekVal = weekMap ? (Object.hasOwn(weekMap, recipient) ? weekMap[recipient] : 0) : "?";
+      rows.push([text(`  ${recipient}`), text(""), text(dayVal, dayVal === "?" ? "num muted" : "num"), text(weekVal, weekVal === "?" ? "num muted" : "num"), text("")]);
+    }
   }
   const full = table(["Measure", "Current", "24 h", "7 d", "Lifetime"], rows);
   const healthy = reachable === true
@@ -434,18 +435,6 @@ function expireWorkerReadings(_panel, _latest, updateChips, now = Date.now()) {
   if (changed) updateChips();
 }
 
-function renderTokenUse(payload) {
-  const link = '<a href="/model-stats#token-use">Tokens, last 7 days</a>';
-  if (payload?.status === "pending") return `${link} · Collecting…`;
-  const totals = payload?.token_use?.totals;
-  const compact = new Intl.NumberFormat(undefined, {notation: "compact", maximumFractionDigits: 2});
-  const number = (value) => Number.isFinite(value) ? compact.format(value) : "unknown";
-  const share = payload?.token_use?.avoidable_share;
-  const waste = Number.isFinite(share)
-    ? share.toLocaleString(undefined, {style: "percent", maximumFractionDigits: 2}) : "unknown";
-  return `${link} · ${number(totals?.fresh_input)} fresh / ${number(totals?.cached_input)} cached / ${number(totals?.output)} out · Avoidable waste ${waste}`;
-}
-
 const PANELS = [
   {id: "workers", label: "Agent fleet", urls: ["/api/fleet/workers/v1", "/api/delegate/active"],
     sourceLabels: ["Servers", "Dispatch details"], withReadings: true,
@@ -460,8 +449,6 @@ const PANELS = [
   {id: "decisions", label: "Keep/close decisions", urls: ["/api/delegate/recent"], render: renderDecisions},
   {id: "comms", label: "Fleet Comms", urls: ["/api/comms/v1/metrics"], render: renderComms},
   {id: "seats", label: "Seats", urls: [SEATS_URL], render: renderSeats},
-  {id: "token-use", label: "Token use", urls: ["/api/fleet/model-stats?window=7d&view=tokens"],
-    render: renderTokenUse, retry: (payload) => payload?.status === "pending"},
 ];
 
 const runner = createPanelRunner({
