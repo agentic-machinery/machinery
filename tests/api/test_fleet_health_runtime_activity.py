@@ -925,6 +925,20 @@ def test_fleet_deliveries_exposes_dead_letter_date_cause_and_reconciles_event_wi
     assert fallback["deliveries"][0]["message_id"] == m_old_dl
     assert fallback["deliveries"][0]["dead_lettered_at"] is None
     assert fallback["deliveries"][0]["dead_letter_cause"] is None
+    # F17: event-mode fallback without authority_dead_letters keeps rows but marks coverage incomplete.
+    assert fallback["coverage"] == {
+        "complete": False,
+        "reason": "table_missing",
+        "owner": "fleet-comms",
+    }
+    fallback_failed = client.get(
+        "/api/fleet/deliveries", params={"state": "failed", "since": "24h", "window_by": "event"},
+    ).json()
+    assert fallback_failed["coverage"] == {
+        "complete": True,
+        "reason": "complete",
+        "owner": "none",
+    }
     dl_mode_missing = client.get(
         "/api/fleet/deliveries", params={"since": "24h", "window_by": "dead_letter"},
     ).json()

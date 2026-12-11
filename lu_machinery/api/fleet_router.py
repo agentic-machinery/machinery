@@ -1558,6 +1558,7 @@ def fleet_deliveries(
 
     total = None
     items: list[dict[str, Any]] = []
+    event_dl_fallback = False
     if reconcile_mode and not roster_available:
         availability = "roster_unavailable"
     else:
@@ -1571,6 +1572,8 @@ def fleet_deliveries(
                     if dead_letter_mode and not has_dead_letters:
                         availability = "table_missing"
                     else:
+                        if event_mode and not has_dead_letters and state in (None, "dead_lettered", "expired"):
+                            event_dl_fallback = True
                         clauses: list[str] = []
                         params: list[Any] = []
                         if selected is not None:
@@ -1692,10 +1695,16 @@ def fleet_deliveries(
     )
     payload.update(driver_roster=driver_roster, external_roster=external_roster)
     if reconcile_mode:
+        if availability != "available":
+            cov_reason = availability
+        elif event_dl_fallback:
+            cov_reason = "table_missing"
+        else:
+            cov_reason = "complete"
         payload["coverage"] = {
-            "complete": availability == "available",
-            "reason": "complete" if availability == "available" else availability,
-            "owner": "none" if availability == "available" else "fleet-comms",
+            "complete": cov_reason == "complete",
+            "reason": cov_reason,
+            "owner": "none" if cov_reason == "complete" else "fleet-comms",
         }
     return _fleet_panel(payload, unavailable=not roster_available or availability != "available")
 

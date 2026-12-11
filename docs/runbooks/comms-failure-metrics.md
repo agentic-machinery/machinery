@@ -159,13 +159,20 @@ disables PostgreSQL reads and returns `availability:
   **includes both expected cleanup causes** (`expired_by_cleanup` and
   `recipient_settled`), so it reconciles against
   `GET /api/comms/v1/dead-letters?subject_kind=delivery&since=<window>&until=<observed_at>&include_cleanup=true`
-  (not against unresolved `include_cleanup=false` totals when expected cleanup
-  rows are present). If `authority_dead_letters` is absent,
-  `window_by=dead_letter` fails closed with `availability: "table_missing"`,
-  `total: null` and `coverage.owner: "fleet-comms"`.
-- Pass `window_by=event&state=failed` with matching `since` and `until` to
-  reconcile `failed_deliveries` on delivery completion time (`completed_at` /
-  `updated_at`).
+  with the **exact same `seat` filter** (pass `&seat=<seat>`, including
+  `seat=other`, on both requests when filtering by seat, or omit `seat` on both
+  requests for the whole-fleet total), and not against unresolved
+  `include_cleanup=false` totals when expected cleanup rows are present. If
+  `authority_dead_letters` is absent, `window_by=dead_letter` fails closed with
+  `availability: "table_missing"`, `total: null` and `coverage.owner:
+  "fleet-comms"`.
+- Pass `window_by=event&state=failed` with matching `since`, `until` and
+  optional `seat` to reconcile `failed_deliveries` on delivery completion time
+  (`completed_at` / `updated_at`). If `authority_dead_letters` is absent on an
+  older SQLite store, `window_by=event` queries that depend on dead-letter
+  timestamps (`state` omitted, `dead_lettered` or `expired`) preserve fallback
+  delivery rows while reporting `coverage: {"complete": false, "reason":
+  "table_missing", "owner": "fleet-comms"}`.
 - In both reconciliation modes (`window_by=dead_letter` and `window_by=event`),
   roster unavailability is checked before validating `seat`, failing closed
   with HTTP 200, `availability: "roster_unavailable"`, `total: null` and
