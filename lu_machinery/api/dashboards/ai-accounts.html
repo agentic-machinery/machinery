@@ -1,0 +1,116 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Machinery — AI Accounts</title>
+<link rel="icon" href="data:,">
+<link rel="stylesheet" href="/machinery.css">
+</head>
+<body>
+<a class="skip" href="#main">Skip to main content</a>
+<header>
+  <div class="header-top">
+    <div class="title"><h1>AI Accounts</h1></div>
+    <div class="header-utils">
+      <nav class="sites" id="machinery-sites" aria-label="Sites"></nav>
+      <button type="button" class="theme-toggle" id="theme-toggle">Theme: Auto</button>
+      <button type="button" class="theme-toggle" id="refresh-accounts">Refresh</button>
+    </div>
+  </div>
+  <div class="header-nav">
+    <nav class="pages" id="machinery-nav" aria-label="Pages">__MACHINERY_NAV__</nav>
+  </div>
+</header>
+<main id="main" tabindex="-1">
+  <p class="visually-hidden" id="accounts-status" role="status">Loading AI accounts…</p>
+  <section class="wide stacked" aria-labelledby="credits-heading">
+    <h2 id="credits-heading">Prepaid API credits</h2>
+    <p id="credits-status" class="muted" hidden></p>
+    <div id="credits">Loading…</div>
+  </section>
+  <section class="wide stacked" aria-labelledby="quota-heading">
+    <h2 id="quota-heading">Subscription quota <a class="more" href="/subscriptions">Subscription details →</a></h2>
+    <div id="quotas">Loading…</div>
+  </section>
+  <section class="wide stacked" id="usage-panel" aria-labelledby="usage-heading" hidden>
+    <h2 id="usage-heading">Gemini project usage</h2>
+    <p class="muted">Last complete 24-hour reporting window</p>
+    <div id="usage"></div>
+  </section>
+</main>
+<script src="/machinery.js"></script>
+<script>
+"use strict";
+const {escapeHtml, fetchJson, plainAge, table, td, text, utc} = Machinery;
+const refresh = document.getElementById("refresh-accounts");
+const status = document.getElementById("accounts-status");
+const credits = document.getElementById("credits");
+const creditsStatus = document.getElementById("credits-status");
+const quotas = document.getElementById("quotas");
+const usage = document.getElementById("usage");
+const usagePanel = document.getElementById("usage-panel");
+const numbers = new Intl.NumberFormat(undefined, {maximumFractionDigits: 2});
+const sources = {provider: "Provider", estimate: "Estimate"};
+
+function figureCell(figure, format, note = "") {
+  const age = plainAge(figure?.age_s);
+  if (figure?.value == null || !Object.hasOwn(sources, figure.source) || age == null) {
+    return text("Unknown", "muted");
+  }
+  return td(escapeHtml(format(figure.value)) +
+    '<br><span class="muted">' + escapeHtml([sources[figure.source], age, note].filter(Boolean).join(" · ")) + "</span>");
+}
+
+function dateLabel(value) {
+  return typeof value === "string" && value.length === 10 ? value + " UTC" : utc(value);
+}
+
+function render(data) {
+  creditsStatus.hidden = data.pool_configuration_readable === true;
+  creditsStatus.textContent = creditsStatus.hidden ? "" : "The prepaid pool configuration is unreadable.";
+  credits.innerHTML = table(["Account", "Granted", "Spent", "Left", "Expires"], data.credit_pools.map(row => {
+    const money = value => [numbers.format(value), row.unit].filter(Boolean).join(" ");
+    const account = row.kind === "plan_credits" ? row.account + " plan credits" : row.account;
+    const spendNote = row.spent_lower_bound ? "Lower bound"
+      : row.spend_since ? "Since " + row.spend_since : row.spend_scope || "";
+    return [
+      text(account), figureCell(row.granted, money), figureCell(row.spent, money, spendNote),
+      figureCell(row.left, money), figureCell(row.expires_at, dateLabel),
+    ];
+  }), true);
+  quotas.innerHTML = table(["Account", "Window", "Quota left", "Resets"],
+    data.subscriptions.flatMap(row => row.windows.map(window => [
+      text(row.account), text(window.window), figureCell(window.quota_left_pct, value => numbers.format(value) + "%"),
+      figureCell(window.resets_at, dateLabel),
+    ])), true);
+  const projects = data.credit_pools.filter(row => row.project_usage_24h);
+  usagePanel.hidden = projects.length === 0;
+  usage.innerHTML = usagePanel.hidden ? "" : table(["Account", "Requests", "Input tokens"], projects.map(row => [
+    text(row.account), figureCell(row.project_usage_24h.requests, value => numbers.format(value)),
+    figureCell(row.project_usage_24h.input_tokens, value => numbers.format(value)),
+  ]), true);
+}
+
+async function load() {
+  refresh.disabled = true;
+  try {
+    const {data} = await fetchJson("/api/ai-accounts/v1");
+    render(data);
+    status.textContent = "AI accounts refreshed.";
+  } catch {
+    credits.textContent = "Could not load credit figures. Retry with Refresh.";
+    quotas.textContent = "Could not load subscription quotas.";
+    creditsStatus.hidden = true;
+    usagePanel.hidden = true;
+    status.textContent = "Could not load AI accounts.";
+  } finally {
+    refresh.disabled = false;
+  }
+}
+
+refresh.addEventListener("click", load);
+load();
+</script>
+</body>
+</html>
