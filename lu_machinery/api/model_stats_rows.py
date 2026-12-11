@@ -216,11 +216,13 @@ _INFRA_CLASSES = frozenset({
     "opsec", "secret-inventory", "observability", "routing", "review-routing",
     "review-budget", "review-tooling", "review-calibration", "issue-streams",
     "issue-cards", "github-rate", "context-exclusion", "constrained-resolution",
-    "difficulty-gate", "routine_mechanical", "mechanical_classification",
+    "difficulty-gate", "routine_mechanical",
     "fleet-evaluation",
 })
 _DOCS_CLASSES = frozenset({"docs", "documentation", "docs-rules"})
-_RECON_CLASSES = frozenset({"readonly_recon", "recon", "scouting", "audit", "triage"})
+_RECON_CLASSES = frozenset({
+    "readonly_recon", "recon", "scouting", "audit", "triage", "mechanical_classification",
+})
 _ADVISORY_CLASSES = frozenset({"designated-approval", "advisory", "council", "design"})
 _CODE_REVIEW_CLASSES = frozenset({"review", "code-review"})
 _INFRA_REPOS = frozenset({"machinery", "infra-private"})
@@ -253,11 +255,17 @@ def _domain_write_category(repo: str) -> str:
 def work_category(raw: Mapping[str, Any]) -> str:
     """Classify a summary row by the work performed, into the closed ``WORK_CATEGORIES`` set.
 
-    Uses structured metadata first (role, pre-start refusal status, normalized task class,
-    mode and research_role, delivery/commit proof and repository domain) and falls back to
-    bounded legacy task-id conventions only for historical rows that lack those fields.
+    Precedence:
+    1. Pre-start refusal (``status == NEVER_STARTED``) -> ``admission_refused`` (even when role is review).
+    2. Executed review role (``role == "review"``) -> content / infra / code review.
+    3. Explicit non-write classes, research roles, or ``mode == "read-only"`` -> review / advisory / recon
+       (never misclassified into deliverable write categories).
+    4. Explicit write classes, delivery/commit proof, and bounded legacy task-id conventions.
     Never returns a task id, repository name or free-text label.
     """
+    if raw.get("status") == NEVER_STARTED:
+        return "admission_refused"
+
     role = raw.get("role")
     raw_cls = str(raw.get("class") or "unclassified").strip().lower()
     if role == "review":
@@ -266,39 +274,41 @@ def work_category(raw: Mapping[str, Any]) -> str:
         if raw_cls.startswith("infra/"):
             return "infra_review"
         return "code_review"
-    if raw.get("status") == NEVER_STARTED:
-        return "admission_refused"
 
-    if raw_cls in _CONTENT_WRITING_CLASSES:
-        return "content_writing"
-    if raw_cls in _CONTENT_REVIEW_CLASSES:
-        return "content_review"
-    if raw_cls in _CODE_WRITING_CLASSES:
-        return "code_writing"
-    if raw_cls in _INFRA_CLASSES:
-        return "infra_engineering"
-    if raw_cls in _DOCS_CLASSES:
-        return "documentation"
-    if raw_cls in _RECON_CLASSES:
-        return "recon_and_triage"
-    if raw_cls in _ADVISORY_CLASSES:
-        return "design_and_advisory"
-    if raw_cls in _CODE_REVIEW_CLASSES:
-        return "code_review"
-
-    if raw_cls not in {"unclassified", "other", "unknown", ""}:
-        return "other"
-
-    repo = str(raw.get("repo") or "").strip().lower()
     research_role = str(raw.get("research_role") or "").strip().lower()
     mode = str(raw.get("mode") or "").strip().lower()
+
+    if raw_cls in _CONTENT_REVIEW_CLASSES:
+        return "content_review"
+    if raw_cls in _CODE_REVIEW_CLASSES:
+        return "code_review"
+    if raw_cls in _ADVISORY_CLASSES:
+        return "design_and_advisory"
+    if raw_cls in _RECON_CLASSES:
+        return "recon_and_triage"
+
     if research_role in {"recon", "scouting", "triage", "classification"}:
         return "recon_and_triage"
     if research_role in {"advisory", "council", "design"}:
         return "design_and_advisory"
     if research_role == "review":
         return "code_review"
+    if mode == "read-only":
+        return "recon_and_triage"
 
+    if raw_cls in _CONTENT_WRITING_CLASSES:
+        return "content_writing"
+    if raw_cls in _CODE_WRITING_CLASSES:
+        return "code_writing"
+    if raw_cls in _INFRA_CLASSES:
+        return "infra_engineering"
+    if raw_cls in _DOCS_CLASSES:
+        return "documentation"
+
+    if raw_cls not in {"unclassified", "other", "unknown", ""}:
+        return "other"
+
+    repo = str(raw.get("repo") or "").strip().lower()
     has_delivery = (
         raw.get("implementation") is True
         or research_role == "implementation"
@@ -307,8 +317,6 @@ def work_category(raw: Mapping[str, Any]) -> str:
     )
     if has_delivery:
         return _domain_write_category(repo)
-    if mode == "read-only":
-        return "recon_and_triage"
 
     # Bounded legacy fallback for historical rows recorded before mode/research_role were stored.
     tid = str(raw.get("task_id") or "")
@@ -2368,7 +2376,8 @@ def _stale(present: Mapping[str, Any] | None, candidate: Mapping[str, Any]) -> b
     if not isinstance(stored, int) or stored < source:
         return True
     return stored == source and any(present.get(key) != candidate.get(key) for key in (
-        "role", "class", "review", "effort", "pinned_head", "never_started_reason", "no_deliverable_cause",
+        "role", "class", "mode", "research_role", "review", "effort", "pinned_head",
+        "never_started_reason", "no_deliverable_cause",
         "review_evidence_absent", "usage_known", "implementation", "tokens", "credited_commits",
     ))
 

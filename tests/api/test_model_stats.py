@@ -4953,7 +4953,7 @@ def test_reviewer_refusals_report_outcomes_per_round_and_unknown_fix_share(tmp_p
         "schema_version": 2, "task_id": "rev-r1", "agent": "claude", "model": "claude-opus-5-5",
         "resolved_model": "claude-opus-5-5", "resolved_model_known": True, "effort": "high",
         "mode": "read-only", "status": "done", "review_profile": "code", "review_risk": "medium",
-        "pr": 55, "review_author_model": "gpt-6.2-sol",
+        "pr": 55, "pinned_head": "a" * 40, "review_author_model": "gpt-6.2-sol",
         "started_at": (NOW - timedelta(hours=3)).isoformat(),
         "finished_at": (NOW - timedelta(hours=2)).isoformat(),
     }
@@ -4970,8 +4970,8 @@ def test_reviewer_refusals_report_outcomes_per_round_and_unknown_fix_share(tmp_p
         }],
     }
     (tasks / "rev-r1.result").write_text(json.dumps(v1_payload))
-    # Round 2 on same PR: approved.
-    _review(tasks, "rev-r2", "correct", [], pr=55, agent="claude", model="claude-opus-5-5",
+    # Round 2 on same PR (new head): approved.
+    _review(tasks, "rev-r2", "correct", [], pr=55, pinned_head="b" * 40, agent="claude", model="claude-opus-5-5",
             resolved_model="claude-opus-5-5", review_author_model="gpt-6.2-sol",
             started_at=(NOW - timedelta(hours=1, minutes=30)).isoformat(),
             finished_at=(NOW - timedelta(hours=1)).isoformat())
@@ -4993,3 +4993,135 @@ def test_reviewer_refusals_report_outcomes_per_round_and_unknown_fix_share(tmp_p
 
     sol_neon = refusals[("gpt-6.2-sol", "gemini-4-neon")]
     assert sol_neon["blocking_total"] is None and sol_neon["suggested_fix_share"] is None
+
+
+def test_refused_review_and_readonly_classification_do_not_inflate_writes_or_waste(tmp_path):
+    """Defect class (F1): NEVER_STARTED review refusals counted as code_review and read-only
+    mechanical_classification tasks misclassified into infra_engineering, creating false waste alerts."""
+    batch_state, tasks = _state(tmp_path)
+    # 1. Typed review setup refusal (role=review, status=never_started) -> admission_refused, NOT code_review.
+    (tasks / "refused-rev.json").write_text(json.dumps({
+        "schema_version": 2, "task_id": "refused-rev", "agent": "codex", "model": "gpt-6.2-sol",
+        "resolved_model": "gpt-6.2-sol", "resolved_model_known": True, "effort": "high",
+        "mode": "read-only", "status": rows.NEVER_STARTED, "never_started_reason": "review_setup_refusal",
+        "review_profile": "code", "review_risk": "medium", "pr": 88,
+        "started_at": (NOW - timedelta(hours=2)).isoformat(),
+        "finished_at": (NOW - timedelta(hours=2)).isoformat(),
+    }))
+    # 2. Batch of 10 read-only mechanical classification tasks -> recon_and_triage, zero delivery waste.
+    for idx in range(10):
+        (tasks / f"cls-{idx}.json").write_text(json.dumps({
+            "schema_version": 2, "task_id": f"cls-{idx}", "agent": "claude", "model": "claude-haiku-5-5",
+            "resolved_model": "claude-haiku-5-5", "resolved_model_known": True, "effort": "high",
+            "mode": "read-only", "status": "done", "repo": "machinery",
+            "task_class": "mechanical_classification", "research_role": "classification",
+            "started_at": (NOW - timedelta(hours=3, minutes=idx)).isoformat(),
+            "finished_at": (NOW - timedelta(hours=2, minutes=idx)).isoformat(),
+        }))
+    rows.backfill(tasks, batch_state)
+    snap = stats.collect(batch_state, tmp_path, NOW, landing=stats.Landing())
+    w7 = snap["page_windows"]["7d"]
+    wc = w7["charts"]["work_categories"]
+    cats = {item["category"]: item["tasks"] for item in wc["categories"]}
+    assert wc["refused_tasks"] == 1
+    assert wc["work_tasks"] == 10
+    assert cats.get("admission_refused") == 1
+    assert cats.get("code_review", 0) == 0
+    assert cats.get("recon_and_triage") == 10
+    assert cats.get("infra_engineering", 0) == 0
+    assert w7["charts"]["waste"] == []
+
+
+def test_backfill_refreshes_existing_rows_missing_mode_and_research_role(tmp_path):
+    """Defect class (F2): backfill leaves pre-change summary rows without mode/research_role when source
+    mtime_ns is unchanged, so read-only tasks stay misclassified as Other."""
+    batch_state, tasks = _state(tmp_path)
+    src = tasks / "opaque-ro-task.json"
+    src.write_text(json.dumps({
+        "schema_version": 2, "task_id": "opaque-ro-task", "agent": "codex", "model": "gpt-6.2-sol",
+        "resolved_model": "gpt-6.2-sol", "resolved_model_known": True, "effort": "high",
+        "mode": "read-only", "research_role": "recon", "status": "done", "repo": "machinery",
+        "started_at": (NOW - timedelta(hours=4)).isoformat(),
+        "finished_at": (NOW - timedelta(hours=3)).isoformat(),
+    }))
+    rows.backfill(tasks, batch_state)
+    # Simulate a pre-change summary row with identical source_mtime_ns but without mode/research_role.
+    rows_path = rows.rows_path(batch_state)
+    existing = [json.loads(line) for line in rows_path.read_text().splitlines() if line.strip()]
+    assert len(existing) == 1
+    stale_row = {k: v for k, v in existing[0].items() if k not in {"mode", "research_role"}}
+    rows_path.write_text(json.dumps(stale_row) + "\n")
+
+    res = rows.backfill(tasks, batch_state)
+    assert res["refreshed"] == 1 and res["already_present"] == 0
+    snap = stats.collect(batch_state, tmp_path, NOW, landing=stats.Landing())
+    wc = snap["page_windows"]["all"]["charts"]["work_categories"]
+    cats = {item["category"]: item["tasks"] for item in wc["categories"]}
+    assert wc["other_tasks"] == 0
+    assert cats.get("recon_and_triage") == 1
+
+
+def test_reviewer_refusals_number_rounds_by_distinct_head_across_full_history(tmp_path):
+    """Defect class (F3): same-head quorum/retry reviews increment rounds, or a window boundary promotes
+    a second head to round 1 when the first head sits outside the 7d window."""
+    batch_state, tasks = _state(tmp_path)
+    # Head 1 reviewed 10 days ago (outside 7d window, inside 30d/all).
+    _review(tasks, "rev-h1", "incorrect", ["P1"], pr=91, pinned_head="1" * 40,
+            agent="claude", model="claude-opus-5-5", resolved_model="claude-opus-5-5",
+            review_author_model="gpt-6.2-sol",
+            started_at=(NOW - timedelta(days=10, hours=1)).isoformat(),
+            finished_at=(NOW - timedelta(days=10)).isoformat())
+    # Head 2 reviewed twice inside 7d window (retry/quorum on same head) -> BOTH are round 2+, NEVER round 1.
+    _review(tasks, "rev-h2-a", "correct", [], pr=91, pinned_head="2" * 40,
+            agent="claude", model="claude-opus-5-5", resolved_model="claude-opus-5-5",
+            review_author_model="gpt-6.2-sol",
+            started_at=(NOW - timedelta(hours=4)).isoformat(),
+            finished_at=(NOW - timedelta(hours=3)).isoformat())
+    _review(tasks, "rev-h2-b", "correct", [], pr=91, pinned_head="2" * 40,
+            agent="claude", model="claude-opus-5-5", resolved_model="claude-opus-5-5",
+            review_author_model="gpt-6.2-sol",
+            started_at=(NOW - timedelta(hours=2)).isoformat(),
+            finished_at=(NOW - timedelta(hours=1)).isoformat())
+    rows.backfill(tasks, batch_state)
+    snap = stats.collect(batch_state, tmp_path, NOW, landing=stats.Landing())
+    r7 = {
+        (item["reviewer"], item["author"]): item
+        for item in snap["page_windows"]["7d"]["charts"]["quality_leaders"]["reviewer_refusals"]
+    }[("claude-opus-5-5", "gpt-6.2-sol")]
+    assert r7["rounds"] == 2
+    assert r7["round_1"] == {"approved": 0, "changes_requested": 0, "blocked": 0}
+    assert r7["round_2_plus"] == {"approved": 2, "changes_requested": 0, "blocked": 0}
+
+
+def test_code_quality_leaderboard_excludes_ukrainian_content_prs(tmp_path):
+    """Defect class (F4): approved Ukrainian content PRs enter quality_leaders.code_writing and outrank
+    models with actual code-review outcomes."""
+    batch_state, tasks = _state(tmp_path)
+    # 10 approved Ukrainian content PRs authored by gemini-4-neon (0 code tasks).
+    for idx in range(10):
+        _review(tasks, f"uk-rev-{idx}", "correct", [], pr=200 + idx, pinned_head=f"{idx:040x}",
+                agent="codex", model="gpt-6.2-sol", resolved_model="gpt-6.2-sol",
+                review_profile="ukrainian", review_risk="medium",
+                review_author_model="gemini-4-neon",
+                started_at=(NOW - timedelta(hours=20, minutes=idx)).isoformat(),
+                finished_at=(NOW - timedelta(hours=19, minutes=idx)).isoformat())
+    # 10 code PRs authored by gpt-6.2-sol (8 first-round approvals, 2 changes requested).
+    for idx in range(10):
+        verdict = "correct" if idx < 8 else "incorrect"
+        _review(tasks, f"code-rev-{idx}", verdict, ([] if verdict == "correct" else ["P1"]),
+                pr=300 + idx, pinned_head=f"{100 + idx:040x}",
+                agent="claude", model="claude-opus-5-5", resolved_model="claude-opus-5-5",
+                review_profile="code", review_risk="medium",
+                review_author_model="gpt-6.2-sol",
+                started_at=(NOW - timedelta(hours=10, minutes=idx)).isoformat(),
+                finished_at=(NOW - timedelta(hours=9, minutes=idx)).isoformat())
+    rows.backfill(tasks, batch_state)
+    snap = stats.collect(batch_state, tmp_path, NOW, landing=stats.Landing())
+    w7 = snap["page_windows"]["7d"]
+    code_leaders = w7["charts"]["quality_leaders"]["code_writing"]
+    # Only gpt-6.2-sol has code PRs; gemini-4-neon (content-only) must NOT appear as a code-writing leader.
+    assert [row["model"] for row in code_leaders] == ["gpt-6.2-sol"]
+    assert code_leaders[0]["prs"] == 10 and code_leaders[0]["first_round_approved"] == 0.8
+    # The existing all-profile authors table still retains both authors.
+    all_authors = {row["model"]: row["prs"] for row in w7["authors"]}
+    assert all_authors["gemini-4-neon"] == 10 and all_authors["gpt-6.2-sol"] == 10
