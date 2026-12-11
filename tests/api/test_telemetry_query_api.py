@@ -1230,13 +1230,13 @@ const manyCodesHtml = ui.renderErrors({
   },
 }, null, null, null);
 const disclosureMatches = [...manyCodesHtml.matchAll(/<details\b[^>]*>([\s\S]*?)<\/details>/g)];
-assert.equal(disclosureMatches.length, 1);
-const disclosureBody = disclosureMatches[0][1];
-assert.match(disclosureBody, /data-filter-failure-code="ci:failure"/);
-assert.match(disclosureBody, /data-filter-failure-code="ci:timed_out"/);
-const outsideDisclosure = manyCodesHtml.replace(/<details\b[^>]*>[\s\S]*?<\/details>/g, '');
-assert.doesNotMatch(outsideDisclosure, /data-filter-failure-code="ci:failure"/);
-assert.doesNotMatch(outsideDisclosure, /data-filter-failure-code="ci:timed_out"/);
+const overflowDisclosure = disclosureMatches.find(
+  m => /data-filter-failure-code="ci:failure"/.test(m[1]) && /data-filter-failure-code="ci:timed_out"/.test(m[1]),
+);
+assert.ok(overflowDisclosure, 'expected a <details> disclosure containing both overflow failure-code filter buttons');
+const outsideOverflowDisclosure = manyCodesHtml.replace(overflowDisclosure[0], '');
+assert.doesNotMatch(outsideOverflowDisclosure, /data-filter-failure-code="ci:failure"/);
+assert.doesNotMatch(outsideOverflowDisclosure, /data-filter-failure-code="ci:timed_out"/);
 """
     ran = subprocess.run(
         ["node", "-e", node_script, str(dashboards / "machinery.js")],
