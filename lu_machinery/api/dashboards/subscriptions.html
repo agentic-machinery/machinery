@@ -134,6 +134,19 @@ function weeklyLeftCell(weekly, pool, snapshotStale, subFresh) {
   return appendSubline(base, `<span class="muted">target ${escapeHtml(pct(pool.target_used_pct))} used</span>`);
 }
 
+const WEEKLY_EQUIVALENT_REASONS = new Set(["on_pace", "lasts_to_reset", "runs_out_before_reset", "too_early_in_window"]);
+
+function routingVerdictDiffers(pace, pool) {
+  if (planBindingNote(pool)) return true;
+  if (pool.status === "near_cap" || pool.status === "unknown") return true;
+  const reason = pool.pace_reason;
+  if (!reason) return false;
+  if (!WEEKLY_EQUIVALENT_REASONS.has(reason)) return true;
+  if (reason === "runs_out_before_reset" && pace.lasts_to_reset !== false) return true;
+  if ((reason === "on_pace" || reason === "lasts_to_reset") && pace.lasts_to_reset === false) return true;
+  return false;
+}
+
 function paceAndVerdictCell(pace, weekly, pool, snapshotStale, subFresh) {
   const hasPool = Boolean(pool && (pool.status || pool.pace_reason || pool.target_reason || pool.stale === true));
   const base = paceCell(pace, weekly);
@@ -143,12 +156,9 @@ function paceAndVerdictCell(pace, weekly, pool, snapshotStale, subFresh) {
     return appendSubline(base, '<span class="warn">routing verdict withheld (stale)</span>');
   }
   if (!subFresh || !pace || pace.status !== "ok") return poolVerdictCell(pool);
-  const binding = planBindingNote(pool);
-  if (binding || pool.status === "near_cap") {
-    const reason = POOL_VERDICTS[pool.pace_reason] || String(pool.pace_reason || "no reason given").replaceAll("_", " ");
-    const detail = binding ? `${pool.status === "near_cap" ? `${reason} · ` : ""}${binding}` : reason;
-    const cls = pool.status === "near_cap" ? "bad" : "warn";
-    return appendSubline(base, `<span class="${cls}">${escapeHtml(detail)}</span>`);
+  if (routingVerdictDiffers(pace, pool)) {
+    const {label, cls} = poolVerdictParts(pool);
+    return appendSubline(base, `<span class="${cls}">${escapeHtml(label)}</span>`);
   }
   return base;
 }
@@ -192,14 +202,15 @@ function subscriptionRows(subs, budget, logins) {
         const poolId = POOL_IDS_BY_LABEL[row.account];
         if (poolId) seenPools.add(poolId);
         const pool = poolId && pools ? pools[poolId] : null;
+        const poolStale = snapshotStale || pool?.stale === true;
         return `<tr>${labelled([
           text(labelAccount(row.account)),
           weeklyResetCell(weekly),
           weeklyLeftCell(weekly, pool, snapshotStale, subFresh),
           paceAndVerdictCell(usage.pace, weekly, pool, snapshotStale, subFresh),
           sessionCell(usage.session),
-          inFlightCell(pool, snapshotStale),
-          resetCreditsCell(pool?.reset_credits, snapshotStale),
+          inFlightCell(pool, poolStale),
+          resetCreditsCell(pool?.reset_credits, poolStale),
           extraAndCreditsCell(usage),
           planCell(row.plan),
           signInCell(row.account, logins),
@@ -221,8 +232,8 @@ function subscriptionRows(subs, budget, logins) {
           stale ? hiddenCell : poolPaceCell(pool),
           stale ? text("stale reading · verdict withheld", "warn") : poolVerdictCell(pool),
           stale ? hiddenCell : poolSessionCell(pool?.session),
-          inFlightCell(pool, snapshotStale),
-          resetCreditsCell(pool?.reset_credits, snapshotStale),
+          inFlightCell(pool, stale),
+          resetCreditsCell(pool?.reset_credits, stale),
           text("unknown", "muted"),
           text("plan · renewal unknown", "muted"),
           signInCell(label, logins),
@@ -356,20 +367,25 @@ function planBindingNote(pool) {
   return "";
 }
 
-function poolVerdictCell(pool) {
+function poolVerdictParts(pool) {
   const reason = POOL_VERDICTS[pool.pace_reason] || String(pool.pace_reason || "no reason given").replaceAll("_", " ");
   const binding = planBindingNote(pool);
   if (binding) {
     const shown = pool.status === "unknown" ? `unknown · ${reason}` : reason;
-    return text(`${shown} · ${binding}`, pool.status === "near_cap" ? "bad" : "warn");
+    return {label: `${shown} · ${binding}`, cls: pool.status === "near_cap" ? "bad" : "warn"};
   }
-  if (pool.status === "near_cap") return text(reason, "bad");
+  if (pool.status === "near_cap") return {label: reason, cls: "bad"};
   if (pool.status === "hot") {
     const when = pool.runs_out_at ? ` ${utc(pool.runs_out_at)} (${relative(pool.runs_out_at)})` : "";
-    return text(`${reason}${when}`, "warn");
+    return {label: `${reason}${when}`, cls: "warn"};
   }
-  if (pool.status === "cool") return text(reason, "ok");
-  return text(`unknown · ${reason}`, "muted");
+  if (pool.status === "cool") return {label: reason, cls: "ok"};
+  return {label: `unknown · ${reason}`, cls: "muted"};
+}
+
+function poolVerdictCell(pool) {
+  const {label, cls} = poolVerdictParts(pool);
+  return text(label, cls);
 }
 
 function poolPaceCell(pool) {
@@ -401,11 +417,12 @@ function burnPlan(budget) {
   const hidden = text("hidden (stale reading)", "muted");
   const rows = Object.entries(POOL_LABELS).filter(([id]) => !OPTIONAL_POOLS.has(id) || Object.hasOwn(pools, id)).map(([id, label]) => {
     const pool = pools[id] || {status: "unknown", pace_reason: "no_account_row"};
-    const freeResets = resetCreditsCell(pool.reset_credits, snapshotStale);
-    const flight = snapshotStale ? hidden
+    const rowStale = snapshotStale || pool.stale === true;
+    const freeResets = resetCreditsCell(pool.reset_credits, rowStale);
+    const flight = rowStale ? hidden
       : text(typeof pool.in_flight === "number" && Number.isFinite(pool.in_flight) ? String(pool.in_flight) : "unknown",
         typeof pool.in_flight === "number" && Number.isFinite(pool.in_flight) ? "" : "muted");
-    if (snapshotStale || pool.stale === true) {
+    if (rowStale) {
       return [text(label), text("stale reading · verdict withheld", "warn"), hidden, hidden, hidden, freeResets, flight];
     }
     return [text(label), poolVerdictCell(pool), poolPaceCell(pool), poolResetCell(pool), poolSessionCell(pool.session), freeResets, flight];

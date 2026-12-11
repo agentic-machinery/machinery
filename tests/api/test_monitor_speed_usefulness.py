@@ -1643,5 +1643,63 @@ assert.match(stalePlain, /hidden \(stale reading\)/);
 assert.match(stalePlain, /stale inventory/);
 assert.doesNotMatch(stalePlain, /target 40% used/);
 assert.doesNotMatch(stalePlain, /2030-01-06T00:00:00Z/);
+
+// F1: an individually stale pool in a fresh budget withholds its own in-flight count and reset expiry
+// while leaving a fresh peer row intact (both in consolidated rows and Burn Plan fallback).
+const mixedSubs = {
+  ...subs,
+  providers: [{
+    provider: 'codex', label: 'Codex', accounts: [
+      freshRow('Codex a'),
+      freshRow('Codex b', {
+        pace: {status: 'ok', state: 'deficit', headroom_pct: 0, lasts_to_reset: false, runs_out_at: '2030-01-03T12:00:00Z'},
+      }),
+    ],
+  }],
+};
+const mixedBudget = {
+  diagnostics: {stale: false, stale_threshold_s: 900},
+  unattributed_in_flight: 0,
+  pools: {
+    'codex:a': {
+      status: 'unknown', stale: true, pace_reason: 'reading_stale', used_pct: 36, target_used_pct: 40, in_flight: 3,
+      reset_credits: {status: 'ok', available_count: 1, expires_at: ['2030-01-02T12:00:00Z']},
+    },
+    // F2: fresh Codex b with active bound drain plan yielding behind_target despite weekly run-out projection.
+    'codex:b': {
+      status: 'cool', stale: false, pace_reason: 'behind_target', used_pct: 36, target_used_pct: 31.4, in_flight: 2,
+      target_reason: 'plan',
+      reset_credits: {status: 'ok', available_count: 1, expires_at: ['2030-01-09T00:00:00Z']},
+    },
+  },
+  api_accounts: {},
+};
+const mixedHtml = renderUsage(mixedSubs, mixedBudget, logins);
+const rowByAccount = (fragment, acct) => {
+  const rows = [...fragment.matchAll(/<tr\b[^>]*>([\s\S]*?)<\/tr>/g)].map(m => stripTags(m[1]));
+  return rows.find(r => r.startsWith(acct));
+};
+const staleCodexA = rowByAccount(mixedHtml, 'Codex a');
+assert.ok(staleCodexA, 'expected Codex a row');
+assert.match(staleCodexA, /routing verdict withheld \(stale\)/);
+assert.match(staleCodexA, /hidden \(stale reading\)/);
+assert.match(staleCodexA, /stale inventory/);
+assert.doesNotMatch(staleCodexA, /2030-01-02T12:00:00Z/);
+assert.doesNotMatch(staleCodexA, /target 40% used/);
+
+const freshCodexB = rowByAccount(mixedHtml, 'Codex b');
+assert.ok(freshCodexB, 'expected Codex b row');
+assert.match(freshCodexB, /target 31% used/);
+assert.match(freshCodexB, /runs out 2030-01-03 12:00Z/);
+assert.match(freshCodexB, /behind target/);
+assert.match(freshCodexB, /2030-01-09T00:00:00Z/);
+
+// Burn Plan fallback (when subscriptions snapshot is unavailable) also withholds individually stale pool's in-flight and expiry.
+const fallbackHtml = renderUsage(null, mixedBudget, logins);
+const fallbackCodexA = rowByAccount(fallbackHtml, 'Codex a');
+assert.ok(fallbackCodexA, 'expected Codex a fallback row');
+assert.match(fallbackCodexA, /stale inventory/);
+assert.match(fallbackCodexA, /hidden \(stale reading\)/);
+assert.doesNotMatch(fallbackCodexA, /2030-01-02T12:00:00Z/);
 """
     )
