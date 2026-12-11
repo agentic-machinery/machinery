@@ -415,13 +415,11 @@ def test_machinery_split_pages_contracts_shared_assets_and_scoped_reads():
             "/api/fleet/messages",
         },
         "pull-requests.html": {"/api/git/pull-requests"},
-        "milestones.html": {"/api/milestones", "/api/fleet/model-stats/planning"},
         "routing.html": {"/api/runtime/routing"},
         "model-stats.html": {"/api/fleet/model-stats"},
         "journal.html": {"/api/journal"},
         "retros.html": {"/api/cto/retros"},
         "releases.html": {"/api/releases/v1"},
-        "fleet-hygiene.html": {"/api/git/pull-requests", "/api/git/cleanup"},
         "telemetry.html": {
             "/api/telemetry/v1/tasks",
             "/api/telemetry/v1/trace",

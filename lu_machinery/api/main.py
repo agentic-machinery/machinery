@@ -2114,6 +2114,10 @@ def serve_static(path: str, request: Request, ctx: MonitorContext = Depends(get_
     built from the request path; ``//`` stays the home.
     """
     dashboards_dir = ctx.roots.dashboards_dir
+    if path in {"milestones", "milestones.html"}:
+        query = request.url.query
+        target = f"/projects?{query}" if query else "/projects"
+        return RedirectResponse(url=target, status_code=308)
     product = getattr(request.app.state, "product", None)
     dashboard = _dashboard_file(dashboards_dir, path, product)
     if dashboard is not None:
