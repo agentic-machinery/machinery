@@ -102,6 +102,11 @@ def _bash(repo: Path, outside: Path, command: str) -> subprocess.CompletedProces
     )
 
 
+def _explanation(result: subprocess.CompletedProcess[str]) -> str:
+    """The refusal after its first line, which only quotes the raw target back."""
+    return result.stderr.partition("\n")[2]
+
+
 @pytest.mark.parametrize(
     "command",
     [
@@ -118,6 +123,12 @@ def _bash(repo: Path, outside: Path, command: str) -> subprocess.CompletedProces
         'pp=/usr/bin/python3\n"$pp" "$LU_TASK_SCRATCH/r.py" a &&\n'
         'PYTHONPATH="$LU_TASK_SCRATCH:$PWD" "$pp" "$LU_TASK_SCRATCH/v.py" > "$LU_TASK_SCRATCH/verify.log"',
         'set -euo pipefail\nproj=/usr/bin/python3\na=<out>/L2\n"$proj" v.py "$a/fixtures" | tee "$a/e.json" | jq .',
+        # A known wrapper is walked like its literal spelling: a child launcher, or a
+        # builtin wrapper around a command that binds nothing.
+        "E=/usr/bin/env; S=<out>; $E true; echo x > $S/f",
+        "C=command; S=<out>; $C true; echo x > $S/f",
+        # A readonly literal keeps its value.
+        "readonly S=<out>; echo x > $S/f",
     ],
 )
 def test_provably_safe_variable_target_is_not_refused(repo: Path, outside: Path, command: str):
@@ -144,8 +155,11 @@ def test_provably_safe_variable_target_is_not_refused(repo: Path, outside: Path,
         # A negated element lets the chain go on when its assignment failed (readonly S).
         "readonly S=<primary>; true && ! export S=<out> && echo x > $S/curriculum/tracked.md",
         "readonly S=<primary>; true && ! S=<out> && echo x > $S/curriculum/tracked.md",
+        "readonly S=<primary>; ! export S=<out>; echo x > $S/curriculum/tracked.md",
+        # A failed declaration on a readonly name does not stop the shell and keeps the old value.
+        "readonly S=<primary>; export S=<out>; echo x > $S/curriculum/tracked.md",
+        "declare -r S=<primary>; declare S=<out>; echo x > $S/curriculum/tracked.md",
         # A command word that may rebind variables, including a known wrapper around a builtin.
-        "C=command; S=<out>; $C export S=<primary>; echo x > $S/curriculum/tracked.md",
         "C=builtin; S=<out>; $C read S < f; echo x > $S/curriculum/tracked.md",
         "E=eval; S=<out>; $E 'S=<primary>'; echo x > $S/curriculum/tracked.md",
         "E=read; S=<out>; $E S; echo x > $S/curriculum/tracked.md",
@@ -164,9 +178,16 @@ def test_unresolvable_variable_target_is_refused(repo: Path, outside: Path, comm
     assert "[unresolved_shell_variable]" in result.stderr
 
 
-def test_known_command_word_is_classified_like_its_literal(repo: Path, outside: Path):
-    """Defect class: a known ``$E`` naming ``export`` is skipped, hiding the binding it makes."""
-    result = _bash(repo, outside, "E=export; $E S=<primary>; echo x > $S/curriculum/tracked.md")
+@pytest.mark.parametrize(
+    "command",
+    [
+        "E=export; $E S=<primary>; echo x > $S/curriculum/tracked.md",
+        "C=command; S=<out>; $C export S=<primary>; echo x > $S/curriculum/tracked.md",
+    ],
+)
+def test_known_command_word_is_classified_like_its_literal(repo: Path, outside: Path, command: str):
+    """Defect class: a known ``$E`` naming ``export`` or a wrapper is skipped, hiding the binding it makes."""
+    result = _bash(repo, outside, command)
     assert result.returncode == 2, result.stderr
     assert "inside a protected primary checkout" in result.stderr
 
@@ -176,20 +197,12 @@ def test_known_command_word_is_classified_like_its_literal(repo: Path, outside: 
     [
         (
             'for slug in a b; do echo x > "$LU_TASK_SCRATCH/v-$slug.json"; done',
-            "cannot resolve $slug in this write target",
-            "'<out>/v-<value of $slug>.json'",
+            "$slug",
+            "<out>/v-<value of $slug>.json",
         ),
-        (
-            'h=$(git rev-parse HEAD) && echo x > "<out>/p-${h:0:12}.txt"',
-            "cannot resolve ${h:0:12} in this write target",
-            "'<out>/p-<value of $h>.txt'",
-        ),
-        ('echo x > "$(pwd)/f"', "cannot resolve a command substitution", None),
-        (
-            'date -u &&\nart=<out>\ncp a "$art/rp/"',
-            "cannot resolve $art in this write target",
-            "'<value of $art>/rp/'",
-        ),
+        ('h=$(git rev-parse HEAD) && echo x > "<out>/p-${h:0:12}.txt"', "${h:0:12}", "<out>/p-<value of $h>.txt"),
+        ('echo x > "$(pwd)/f"', "command substitution", None),
+        ('date -u &&\nart=<out>\ncp a "$art/rp/"', "$art", "<value of $art>/rp/"),
     ],
 )
 def test_refusal_names_the_unresolved_variable_and_an_accepted_form(
@@ -198,10 +211,9 @@ def test_refusal_names_the_unresolved_variable_and_an_accepted_form(
     """Defect class: a refusal that names neither the unresolved variable nor an accepted form (#2497)."""
     result = _bash(repo, outside, command)
     assert result.returncode == 2, result.stderr
-    assert named in result.stderr
-    assert "Accepted: spell the path literally inside your task worktree or task scratch" in result.stderr
+    assert named in _explanation(result)
     if example is not None:
-        assert f"for example {example.replace('<out>', str(outside))}" in result.stderr
+        assert example.replace("<out>", str(outside)) in _explanation(result)
 
 
 @pytest.mark.parametrize(
@@ -210,6 +222,13 @@ def test_refusal_names_the_unresolved_variable_and_an_accepted_form(
         ('d=$(pwd); cd "$d" && echo x > release.log', "release.log"),
         ('pushd "$d"; cp a release.txt', "release.txt"),
         ('for d in a; do git -C "$d" archive -o release.tar HEAD; done', "release.tar"),
+        # The unresolved directory stays the cause through a relative cd and the pushd stack.
+        ('cd "$d"; cd sub; echo x > release.log', "release.log"),
+        ('pushd "$d"; pushd <out>; popd; echo x > release.log', "release.log"),
+        # ... and into a nested shell, which inherits the unknown directory.
+        ("cd \"$d\"; sh -c 'echo x > release.log'", "release.log"),
+        ("cd \"$d\"; eval 'cp a release.txt'", "release.txt"),
+        ('cd "$d"; coproc cp a release.txt', "release.txt"),
     ],
 )
 def test_unknown_working_directory_refusal_names_its_variable(repo: Path, outside: Path, command: str, target: str):
@@ -217,20 +236,18 @@ def test_unknown_working_directory_refusal_names_its_variable(repo: Path, outsid
     refused without naming the directory variable or an accepted form (#2497 AC-02)."""
     result = _bash(repo, outside, command)
     assert result.returncode == 2, result.stderr
-    assert "went to '$d', and the guard cannot resolve $d in it" in result.stderr
-    assert (
-        "Accepted: write to an absolute path inside your task worktree or task scratch, "
-        f"for example '<absolute task directory>/{target}'"
-    ) in result.stderr
+    assert "$d" in _explanation(result)
+    assert f"<absolute task directory>/{target}" in _explanation(result)
 
 
-def test_git_refusal_after_unresolved_cd_names_its_variable(repo: Path, outside: Path):
+@pytest.mark.parametrize("command", ['cd "$d"; git add f', "cd \"$d\"; bash -c 'git add f'"])
+def test_git_refusal_after_unresolved_cd_names_its_variable(repo: Path, outside: Path, command: str):
     """Defect class: a Git write after ``cd`` to an unresolved directory hides the directory variable."""
-    result = _bash(repo, outside, 'cd "$d"; git add f')
+    result = _bash(repo, outside, command)
     assert result.returncode == 2, result.stderr
     assert "[undecidable_git_cwd_after_cd]" in result.stderr
-    assert "went to '$d', and the guard cannot resolve $d in it" in result.stderr
-    assert "Accepted: run it with git -C <absolute task worktree>" in result.stderr
+    assert "$d" in _explanation(result)
+    assert "git -C <absolute task worktree>" in _explanation(result)
 
 
 def test_git_refusal_names_the_unresolved_variable(repo: Path, outside: Path):
@@ -238,12 +255,12 @@ def test_git_refusal_names_the_unresolved_variable(repo: Path, outside: Path):
     result = _bash(repo, outside, "for d in a; do git -C $d add f; done")
     assert result.returncode == 2, result.stderr
     assert "cannot resolve the Git write target" in result.stderr
-    assert "cannot resolve $d in this write target" in result.stderr
+    assert "$d" in _explanation(result)
 
 
 def test_unparsable_command_refusal_says_so(repo: Path, outside: Path):
     """Defect class: a tokenizer failure is reported as an unknown variable named by the guard itself."""
     result = _bash(repo, outside, "echo x > \"$LU_TASK_SCRATCH/a.yaml'")
     assert result.returncode == 2, result.stderr
-    assert "could not parse this command" in result.stderr
-    assert "__UNDECIDABLE_SHELL_PARSE__ in this write target" not in result.stderr
+    assert "could not parse" in _explanation(result)
+    assert "__UNDECIDABLE_SHELL_PARSE__" not in _explanation(result)

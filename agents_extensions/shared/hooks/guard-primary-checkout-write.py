@@ -90,10 +90,11 @@ goes on exactly when the assignment failed.
 
 A command word whose expansion is fully known is classified exactly like its literal
 spelling (#2497): ``P=/usr/bin/python3; "$P" …`` runs a program, as ``/usr/bin/python3 …``
-would, while ``E=export; $E X=1`` binds X. A command word holding an unknown expansion or a
-pattern may name ``export``, ``source`` or any builtin, and a known one naming a wrapper
-(``command``, ``builtin``, ``exec``, ``env`` …) runs a command the walk did not reach, so
-either makes every variable unknown.
+would, ``E=export; $E X=1`` binds X and ``C=command; $C export X=1`` walks the wrapper to
+the ``export``. A command word holding an unknown expansion or a pattern may name
+``export``, ``source`` or any builtin, so it makes every variable unknown. A name a
+``readonly`` or ``declare -r`` may have frozen never takes a later value: the failed
+assignment can leave the old one in place without stopping the shell.
 
 Everything else makes the variable UNKNOWN for the rest of the command, and
 UNKNOWN shadows the inherited environment (no fallback — ``HOME``, ``TMPDIR`` and
@@ -840,6 +841,9 @@ _LEADING_NAME_RE = re.compile(r"([A-Za-z_][A-Za-z0-9_]*)(?=$|[ \t\n=+\[\-*/%<>^|
 # ``${NAME=x}`` / ``${NAME:=x}`` assign as a side effect of expanding.
 _ASSIGNING_EXPANSION_RE = re.compile(r"\$\{([A-Za-z_][A-Za-z0-9_]*):?=")
 _WHITESPACE_RE = re.compile(r"[ \t\n]")
+# A known value substituted into a command before its wrapper walk: no quoting, expansion,
+# pattern, assignment or tilde can hide in it (#2497).
+_PLAIN_WORD_RE = re.compile(r"[A-Za-z0-9_./@%+,:-]+")
 
 # Builtins whose ``NAME=value`` operands assign in the current shell.
 _DECLARATION_BUILTINS = frozenset({"export", "declare", "typeset", "local", "readonly"})
@@ -1010,6 +1014,9 @@ class _Expander:
         self.tainted: set[str] = set()
         # Names bound by a literal assignment inside the current ``&&`` chain (#2497).
         self.chain_bound: set[str] = set()
+        # Names a ``readonly`` / ``declare -r`` may have frozen: a later assignment to one can
+        # fail without stopping the shell (``export S=x``) and leave the old value (#2497).
+        self.readonly: set[str] = set()
         self.frames: list[str] = []  # "paren" | "compound" | "case"
         self.paren_serial = 0
         self.poisoned = False  # unbalanced scope: nothing after is unconditional
@@ -1069,6 +1076,9 @@ class _Expander:
         """Bind ``token``'s literal value when it always runs, or for the rest of its ``&&`` chain."""
         match = _ASSIGN_RE.match(token)
         name = match.group(1)
+        if name in self.readonly:
+            self._forget(name)
+            return
         if match.group(2) or match.group(3) or not (unconditional or chained) or self.ifs_changed:
             self._forget(name)
             return
@@ -1177,11 +1187,12 @@ class _Expander:
         if not body:
             return []
         top_level = not self.frames and not self.poisoned
+        # A negated element (``! export S=x``) succeeds exactly when its assignment failed, for
+        # example on a readonly S, so it never proves a value.
+        top_level = top_level and not self.negated
         unconditional = top_level and prev_op in _STATEMENT_START and next_op in _STATEMENT_END
         # ``a && S=x && b``: every later element of this ``&&`` chain runs only after S=x ran.
-        # A negated element (``! export S=x``) lets the chain go on exactly when it failed,
-        # for example on a readonly S, so it proves nothing about S.
-        chained = top_level and not self.negated and prev_op == "&&" and next_op == "&&"
+        chained = top_level and prev_op == "&&" and next_op == "&&"
         lead = 0
         while lead < len(body) and _ASSIGN_RE.match(body[lead]):
             lead += 1
@@ -1211,25 +1222,22 @@ class _Expander:
         return words
 
     def _command_effects(self, body: list[str], words: list[ShellWord], *, unconditional: bool, chained: bool) -> None:
+        # (#2497) A command is classified exactly as its known spelling: every expansion whose
+        # value is a known plain word is substituted before the wrapper walk, so
+        # ``P=/usr/bin/python3; "$P" …`` runs a program, ``C=command; $C export X=1`` binds X
+        # and ``E=/usr/bin/env; $E …`` runs a child.
+        body = [
+            str(word) if _DYNAMIC_NAME_RE.search(tok) and word.unresolved_at is None and _PLAIN_WORD_RE.fullmatch(word)
+            else tok
+            for tok, word in zip(body, words, strict=True)
+        ]
         cmd, idx = _command_word(body)
         args = body[idx + 1 :]
         if idx < len(body) and _DYNAMIC_NAME_RE.search(body[idx]):
-            word = words[idx]
-            if (
-                word.unresolved_at is not None
-                or not word
-                or _DYNAMIC_NAME_RE.search(word)
-                or Path(word).name in _PATH_WRAPPERS | {"builtin", "command", "exec"}
-            ):
-                # ``command $E X=1`` with an unknown E: the raw command word is an expansion
-                # or a pattern, so it may name ``export``, ``source`` or any builtin that binds.
-                # A known wrapper (``C=command; $C export X=1``) runs a command this walk did
-                # not reach, possibly a builtin in this shell, so it is just as opaque.
-                self._opaque()
-                return
-            # ``P=/usr/bin/python3; "$P" …`` (#2497): a fully known command word is classified
-            # exactly like its literal spelling, so ``E=export; $E X=1`` still binds X.
-            cmd = "." if word == "." else Path(word).name
+            # ``E=export; command $E X=1`` with an unknown or non-plain E: the command word is
+            # an expansion or a pattern, so it may name ``export``, ``source`` or any builtin.
+            self._opaque()
+            return
         if _command_position(body)[2]:
             return
         if cmd in _OPAQUE_ASSIGNERS:
@@ -1238,23 +1246,34 @@ class _Expander:
             if cmd != "export" and any(t.startswith("-") and "n" in t[1:] for t in args):
                 self._opaque()  # namerefs alias an arbitrary variable
                 return
-            for tok in args:
-                if _ASSIGN_RE.match(tok):
-                    binding = cmd in _BINDING_DECLARATIONS
-                    self._assign(tok, unconditional=unconditional and binding, chained=chained and binding)
-                    continue
-                # A computed operand (``"$N=value"``) binds the name it expands to; an unknown
-                # one may bind any name.
-                word = self._expand(tok)
-                if word.unresolved_at is not None:
-                    self._opaque()
-                    return
-                if word != tok and (match := _ASSIGN_RE.match(word)):
-                    self._forget(match.group(1))
-                elif cmd != "export":
-                    self._forget_leading_names([tok])
+            if cmd == "readonly" or any(t.startswith("-") and "r" in t[1:] for t in args):
+                frozen = [m.group(1) for t in args if not t.startswith("-") and (m := _LEADING_NAME_RE.match(t))]
+                try:
+                    self._declare(cmd, args, unconditional=unconditional, chained=chained)
+                finally:
+                    self.readonly.update(frozen)
+                return
+            self._declare(cmd, args, unconditional=unconditional, chained=chained)
         elif cmd in _CLOBBERERS:
             self._forget_leading_names(args)
+
+    def _declare(self, cmd: str, args: list[str], *, unconditional: bool, chained: bool) -> None:
+        """Apply a declaration builtin's ``NAME=value`` and ``NAME`` operands."""
+        for tok in args:
+            if _ASSIGN_RE.match(tok):
+                binding = cmd in _BINDING_DECLARATIONS
+                self._assign(tok, unconditional=unconditional and binding, chained=chained and binding)
+                continue
+            # A computed operand (``"$N=value"``) binds the name it expands to; an unknown
+            # one may bind any name.
+            word = self._expand(tok)
+            if word.unresolved_at is not None:
+                self._opaque()
+                return
+            if word != tok and (match := _ASSIGN_RE.match(word)):
+                self._forget(match.group(1))
+            elif cmd != "export":
+                self._forget_leading_names([tok])
 
     def run(self) -> list[ShellSegment]:
         segments: list[ShellSegment] = []
@@ -2474,6 +2493,8 @@ def _writer_targets(
     refused = getattr(segment, "refusal", None)
     if refused is not None:
         raise _UndecidableWrapper(refused)
+    # The unresolved cd word behind an unknown cwd, inherited by a nested shell (#2497).
+    nested_source = getattr(segment, "cwd_source", None) if cwd is None else None
     # GNU tar also reads options from TAR_OPTIONS (a --checkpoint-action can run a program), so
     # list mode is proven read-only only where nothing can have set it: the command's first
     # simple top-level segment, outside compound syntax, nested shells or templates,
@@ -2557,6 +2578,7 @@ def _writer_targets(
                     main_root=main_root,
                     depth=depth + 1,
                     uv_env=_UV_DIR_ENV_FILE if cmd == "trap" else uv_env,
+                    cwd_source=None if cmd == "trap" else nested_source,
                 )
             )
     elif cmd == "eval":
@@ -2567,7 +2589,14 @@ def _writer_targets(
             targets.append(unknown)
         else:
             targets.extend(
-                bash_write_targets(" ".join(args), cwd=cwd, main_root=main_root, depth=depth + 1, uv_env=uv_env)
+                bash_write_targets(
+                    " ".join(args),
+                    cwd=cwd,
+                    main_root=main_root,
+                    depth=depth + 1,
+                    uv_env=uv_env,
+                    cwd_source=nested_source,
+                )
             )
     elif cmd in {"sh", "bash", "zsh", "dash"}:
         script = _shell_command_script(segment[idx + 1 :])
@@ -2578,7 +2607,14 @@ def _writer_targets(
                 targets.append(unknown)
             else:
                 targets.extend(
-                    bash_write_targets(str(script), cwd=cwd, main_root=main_root, depth=depth + 1, uv_env=uv_env)
+                    bash_write_targets(
+                        str(script),
+                        cwd=cwd,
+                        main_root=main_root,
+                        depth=depth + 1,
+                        uv_env=uv_env,
+                        cwd_source=nested_source,
+                    )
                 )
     elif cmd == "find":
         targets.extend(_find_targets(segment[idx + 1 :], cwd=cwd, main_root=main_root, depth=depth, uv_env=uv_env))
@@ -2747,19 +2783,29 @@ def _cdpath_binding(segment: list[str]) -> bool | None:
     return None
 
 
-def _segments_with_cwd(command: str, cwd: str | None, uv_env: object = _UV_DIR_INHERITED, *, inherit: bool):
+def _segments_with_cwd(
+    command: str,
+    cwd: str | None,
+    uv_env: object = _UV_DIR_INHERITED,
+    *,
+    inherit: bool,
+    cwd_source: ShellWord | None = None,
+):
     """Yield expanded segments with the cwd they execute from.
 
     ``uv_env`` is the ``UV_WORKING_DIR`` the shell inherits. Each segment records the
     value its command inherits as ``command_uv_env``. By default the shell inherits the
-    hook's own environment.
+    hook's own environment. ``cwd_source`` is the unresolved word behind an unknown ``cwd``
+    that a nested shell inherits; it only shapes refusal messages.
     """
     if uv_env is _UV_DIR_INHERITED:
         uv_env = _inherited_uv_env()
     scope_cwds: dict[tuple[int, ...], str | None] = {(): cwd}
     scope_dirs: dict[tuple[int, ...], list[str | None]] = {(): []}
     scope_cdpath_empty: dict[tuple[int, ...], bool] = {(): False}
-    scope_sources: dict[tuple[int, ...], ShellWord | None] = {(): None}  # for refusal messages only
+    # For refusal messages only: the unresolved word behind each unknown cwd, and the pushd stack's.
+    scope_sources: dict[tuple[int, ...], ShellWord | None] = {(): cwd_source if cwd is None else None}
+    scope_dir_sources: dict[tuple[int, ...], list[ShellWord | None]] = {(): []}
     for segment in _expanded_segments(command, inherit=inherit):
         scope = segment.scope
         if scope not in scope_cwds:
@@ -2767,6 +2813,7 @@ def _segments_with_cwd(command: str, cwd: str | None, uv_env: object = _UV_DIR_I
             scope_dirs[scope] = list(scope_dirs.get(scope[:-1], []))
             scope_cdpath_empty[scope] = scope_cdpath_empty.get(scope[:-1], False)
             scope_sources[scope] = scope_sources.get(scope[:-1])
+            scope_dir_sources[scope] = list(scope_dir_sources.get(scope[:-1], []))
         effective_cwd = scope_cwds[scope]
         segment.cwd_source = scope_sources[scope] if effective_cwd is None else None
         argv = _without_redirects(segment)
@@ -2780,6 +2827,7 @@ def _segments_with_cwd(command: str, cwd: str | None, uv_env: object = _UV_DIR_I
             path = args[0] if args else None
             if cmd == "pushd":
                 scope_dirs[scope].append(path if stack_only else effective_cwd)
+                scope_dir_sources[scope].append(None if stack_only else scope_sources[scope])
             if stack_only:
                 pass  # pushd -n changes the stack, never the process cwd.
             elif (
@@ -2790,14 +2838,18 @@ def _segments_with_cwd(command: str, cwd: str | None, uv_env: object = _UV_DIR_I
                 or (not Path(path).is_absolute() and not str(path).startswith(("./", "../")) and not cdpath_empty_here)
             ):
                 scope_cwds[scope] = None
-                scope_sources[scope] = path if path is not None and path.unresolved_at is not None else None
+                if path is not None and path.unresolved_at is not None:
+                    scope_sources[scope] = path
+                elif effective_cwd is not None:
+                    scope_sources[scope] = None  # a relative move from an unknown cwd keeps its source
             else:
                 scope_cwds[scope] = str(_resolve(path, effective_cwd or "/", expand_user=False).resolve())
         elif cmd == "popd" and not isolated:
             popped = scope_dirs[scope].pop() if scope_dirs[scope] else None
+            popped_source = scope_dir_sources[scope].pop() if scope_dir_sources[scope] else None
             if not stack_only:
                 scope_cwds[scope] = popped
-                scope_sources[scope] = None
+                scope_sources[scope] = popped_source if popped is None else None
         # Prefix assignments (``CDPATH= cmd``) affect only that command.
         # Conditional assignment may not run, so it can only invalidate a
         # known-empty binding; it cannot establish one for later commands.
@@ -2825,6 +2877,7 @@ def bash_write_targets(
     main_root: Path | None = None,
     depth: int = 0,
     uv_env: object = _UV_DIR_INHERITED,
+    cwd_source: ShellWord | None = None,
 ) -> list[str]:
     """Best-effort list of files a Bash command would create/modify.
 
@@ -2832,6 +2885,7 @@ def bash_write_targets(
     vectors are intentionally out of scope (see module docstring); they rely on
     physical worktree isolation and the monitor/git-shim layers. ``uv_env`` is the
     ``UV_WORKING_DIR`` the command's shell inherits; by default the hook's environment.
+    ``cwd_source`` names the unresolved word behind an unknown ``cwd`` (messages only).
     """
     if uv_env is _UV_DIR_INHERITED:
         uv_env = _inherited_uv_env()
@@ -2842,7 +2896,9 @@ def bash_write_targets(
         return [unknown]
     targets: list[str] = []
     pipeline: list[str] = []
-    for segment, effective_cwd, shell_cwd in _segments_with_cwd(command, cwd, uv_env, inherit=depth == 0):
+    for segment, effective_cwd, shell_cwd in _segments_with_cwd(
+        command, cwd, uv_env, inherit=depth == 0, cwd_source=cwd_source
+    ):
         if segment.prev_op not in {"|", "|&"}:
             pipeline = []
         pipeline.extend(segment)
@@ -3056,7 +3112,12 @@ def _is_plain_foreign_git_write(command: str) -> bool:
 
 
 def bash_git_write_intents(
-    command: str, *, cwd: str | None = None, depth: int = 0, git_environment: frozenset[str] = frozenset()
+    command: str,
+    *,
+    cwd: str | None = None,
+    depth: int = 0,
+    git_environment: frozenset[str] = frozenset(),
+    cwd_source: ShellWord | None = None,
 ) -> list[dict[str, object]]:
     """Parse Bash for git-mediated working-tree mutations (issue #5396).
 
@@ -3079,7 +3140,7 @@ def bash_git_write_intents(
     """
     _refuse_nested_ansi_c_quoting(command, depth)
     intents: list[dict[str, object]] = []
-    segments = list(_segments_with_cwd(command, cwd, inherit=depth == 0))
+    segments = list(_segments_with_cwd(command, cwd, inherit=depth == 0, cwd_source=cwd_source))
     # The target probe sees neither the command's own environment nor its Git
     # configuration, so record every override the command names at any scope.
     words = [word for segment, _, _ in segments for word in segment]
@@ -3121,6 +3182,7 @@ def bash_git_write_intents(
                         cwd=None if cmd == "trap" else effective_cwd,
                         depth=depth + 1,
                         git_environment=git_environment,
+                        cwd_source=None if cmd == "trap" else cwd_source,
                     )
                 )
             continue
@@ -3128,14 +3190,22 @@ def bash_git_write_intents(
             args = segment[idx + 1 :]
             if all(getattr(arg, "unresolved_at", None) is None for arg in args):
                 intents.extend(bash_git_write_intents(
-                    " ".join(args), cwd=effective_cwd, depth=depth + 1, git_environment=git_environment
+                    " ".join(args),
+                    cwd=effective_cwd,
+                    depth=depth + 1,
+                    git_environment=git_environment,
+                    cwd_source=cwd_source,
                 ))
             continue
         if cmd in {"sh", "bash", "zsh", "dash"} and depth < _MAX_SHELL_DEPTH:
             script = _shell_command_script(segment[idx + 1 :])
             if script is not None and getattr(script, "unresolved_at", None) is None:
                 intents.extend(bash_git_write_intents(
-                    str(script), cwd=effective_cwd, depth=depth + 1, git_environment=git_environment
+                    str(script),
+                    cwd=effective_cwd,
+                    depth=depth + 1,
+                    git_environment=git_environment,
+                    cwd_source=cwd_source,
                 ))
             continue
         if not _is_git_binary(cmd):
