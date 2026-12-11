@@ -1570,6 +1570,7 @@ def test_subscriptions_page_consolidates_tables_drops_clutter_and_uses_gemini_la
         + _machinery_js_prelude()
         + _page_script("subscriptions.html", until="\nconst PANELS = [")
         + r"""
+Date.now = () => Date.parse('2030-01-01T12:00:00Z');
 function stripTags(s) { return String(s).replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim(); }
 const freshRow = (account, extra = {}) => ({
   account,
