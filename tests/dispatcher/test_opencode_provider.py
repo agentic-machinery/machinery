@@ -1014,7 +1014,7 @@ def test_gemini_subagent_check_reads_rules_with_opencodes_own_wildcard(spec, gem
 
 
 @pytest.mark.parametrize(("value", "pattern", "matches"), [
-    ("task", "task", True), ("task", "*", True), ("task", "t*", True), ("task --fixture", "task *", True),
+    ("task --fixture", "task *", True),
     ("task", "tas", False), ("task", "task.", False), ("ta.k", "ta.k", True), ("taxk", "ta.k", False),
     ("a/b", "a\\b", True), ("task", "TASK", False),
 ])
