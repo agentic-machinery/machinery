@@ -10,6 +10,7 @@ never fine.
    (`lu_cto_source_ok == 0`) is an attention item. Use hand-run commands (`gh`, usage
    meters) only for what no metric covers; a missing or wrong metric is a monitoring task,
    not a reason to keep measuring by hand.
+   Use Monitor AI Accounts (/ai-accounts or GET /api/ai-accounts/v1) to check subscription quota, prepaid credits, and the source and age of each figure.
    Read the Monitor steering snapshot once per cycle with
    `"$LEARN_UKRAINIAN_PYTHON" -I -m lu_machinery.api.orient_steering --seat cto` before reading
    individual sources by hand. It is a pointer, not evidence: read a `stale` or `unknown` section

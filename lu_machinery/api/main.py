@@ -66,6 +66,7 @@ from . import delegate_router as delegate_api
 from . import runtime_router as runtime_api
 from . import state_router as state_api
 from ._signal_log import install_signal_logging
+from .ai_accounts import router as ai_accounts_router
 from .cluster_router import router as cluster_router
 from .codexbar_usage import scheduler_status, start_periodic_refresh, stop_periodic_refresh
 from .comms_prometheus import CommsCollector
@@ -2526,6 +2527,7 @@ def create_app(
     factory_app.include_router(session_streams_router, prefix="/api/session-streams", tags=["session-streams"])
     factory_app.include_router(coordination_router, prefix="/api/coordination")
     factory_app.include_router(cto_retros_router, prefix="/api/cto/retros", tags=["cto"])
+    factory_app.include_router(ai_accounts_router, tags=["ai-accounts"])
     factory_app.include_router(cluster_router, prefix="/api/cluster", tags=["cluster"])
     factory_app.include_router(delegate_router, prefix="/api/delegate")
     factory_app.include_router(docs_router, prefix="/artifacts")
