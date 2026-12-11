@@ -289,10 +289,14 @@ def account_write_launcher(spec, agy_argv: list[str]) -> list[str]:
     Every check runs at launch, in the launched process (:func:`account_main`); this builds no state.
     """
     interpreter = configured_interpreter() or Path(sys.executable)
-    return [
+    argv = [
         str(interpreter), "-I", "-c", _ACCOUNT_BOOTSTRAP, str(machinery_path("dispatcher/agy_sandbox.py").parent.parent.parent),
-        "--agy-account", spec.agy_account, "--", *agy_argv,
+        "--agy-account", spec.agy_account,
     ]
+    if getattr(spec, "worktree", None) is not None:
+        argv += ["--worktree", str(spec.worktree)]
+    argv += ["--", *agy_argv]
+    return argv
 
 
 def account_unavailable() -> str | None:
@@ -323,19 +327,132 @@ def _data_descriptor(data: bytes) -> int:
 
 # Top-level system roots that must never be replaced by a private empty tmpfs overlay.
 _UNOVERLAYABLE_DIRS = frozenset({
-    Path("/"), Path("/bin"), Path("/dev"), Path("/etc"), Path("/home"),
-    Path("/lib"), Path("/lib64"), Path("/proc"), Path("/root"), Path("/run"),
-    Path("/sbin"), Path("/sys"), Path("/tmp"), Path("/usr"), Path("/var"),
+    Path("/"), Path("/bin"), Path("/boot"), Path("/dev"), Path("/etc"), Path("/home"),
+    Path("/lib"), Path("/lib32"), Path("/lib64"), Path("/media"), Path("/mnt"), Path("/opt"),
+    Path("/proc"), Path("/root"), Path("/run"), Path("/sbin"), Path("/srv"), Path("/sys"),
+    Path("/tmp"), Path("/usr"), Path("/var"), Path("/var/lib"), Path("/var/log"),
     Path("/var/run"), Path("/var/tmp"),
 })
+_UNOVERLAYABLE_TREES = (Path("/proc"), Path("/sys"), Path("/dev"))
+
+
+def _is_unoverlayable_dir(directory: Path) -> bool:
+    """True when ``directory`` is a system root or virtual kernel filesystem that cannot be overmounted."""
+    return directory in _UNOVERLAYABLE_DIRS or any(directory.is_relative_to(root) for root in _UNOVERLAYABLE_TREES)
+
+
+def _expand_path_variants(path: Path) -> tuple[Path, ...]:
+    """Return deduplicated absolute lexical and resolved forms of ``path`` for symlink-safe overlap checks."""
+    variants: list[Path] = []
+    if path.is_absolute():
+        variants.append(path)
+    try:
+        resolved = path.resolve(strict=False)
+    except (OSError, RuntimeError):
+        resolved = None
+    if resolved is not None and resolved.is_absolute() and resolved not in variants:
+        variants.append(resolved)
+    return tuple(variants)
+
+
+def _paths_overlap(first: Path, second: Path) -> bool:
+    """True when ``first`` and ``second`` are equal or either is a descendant of the other."""
+    return first == second or first.is_relative_to(second) or second.is_relative_to(first)
+
+
+def _masks_path(overlay: Path, target: Path) -> bool:
+    """True when mounting a private tmpfs at ``overlay`` would hide ``target``."""
+    return target == overlay or target.is_relative_to(overlay)
+
+
+def _worktree_git_dirs(worktree: Path) -> tuple[Path, ...]:
+    """Discover ``.git``, linked worktree ``gitdir``, and shared ``commondir`` without spawning git."""
+    found: list[Path] = []
+
+    def _add(candidate: Path) -> None:
+        for variant in _expand_path_variants(candidate):
+            if variant not in found:
+                found.append(variant)
+
+    for root in _expand_path_variants(worktree):
+        for ancestor in (root, *root.parents):
+            dot_git = ancestor / ".git"
+            try:
+                st = os.lstat(dot_git)
+            except OSError:
+                continue
+            if stat.S_ISDIR(st.st_mode):
+                _add(dot_git)
+            elif stat.S_ISREG(st.st_mode):
+                _add(dot_git)
+                try:
+                    raw_lines = dot_git.read_bytes()[:4096].decode("utf-8", errors="strict").splitlines()
+                except (OSError, UnicodeDecodeError):
+                    break
+                if raw_lines and raw_lines[0].startswith("gitdir:"):
+                    target_str = raw_lines[0].removeprefix("gitdir:").strip()
+                    if target_str:
+                        git_dir = Path(target_str)
+                        if not git_dir.is_absolute():
+                            git_dir = ancestor / git_dir
+                        _add(git_dir)
+                        common_file = git_dir / "commondir"
+                        try:
+                            common_lines = common_file.read_bytes()[:4096].decode("utf-8", errors="strict").splitlines()
+                        except (OSError, UnicodeDecodeError):
+                            common_lines = []
+                        if common_lines and common_lines[0].strip():
+                            common = Path(common_lines[0].strip())
+                            if not common.is_absolute():
+                                common = git_dir / common
+                            _add(common)
+            break
+    return tuple(found)
+
+
+def _command_flag_paths(command: list[str], flag: str, *, base_dir: Path) -> list[Path]:
+    """Extract path values passed via ``--flag VALUE`` or ``--flag=VALUE`` before ``--``."""
+    paths: list[Path] = []
+    index = 0
+    while index < len(command):
+        arg = command[index]
+        if arg == "--":
+            break
+        value: str | None = None
+        if arg == flag and index + 1 < len(command):
+            value = command[index + 1]
+            index += 2
+        elif arg.startswith(f"{flag}="):
+            value = arg.split("=", 1)[1]
+            index += 1
+        else:
+            index += 1
+            continue
+        if value:
+            candidate = Path(value)
+            paths.append(candidate if candidate.is_absolute() else (base_dir / candidate))
+    return paths
+
+
+def _binding_repo_roots(raw_binding: Mapping[str, object]) -> tuple[Path, ...]:
+    """Extract validated repository checkout paths declared on a ``machinery.host.v1`` binding, if any."""
+    if "repos" not in raw_binding:
+        return ()
+    raw_repos = raw_binding["repos"]
+    if not isinstance(raw_repos, dict):
+        raise host_context.HostContextError("invalid_schema", "repos must be an object")
+    roots: list[Path] = []
+    for value in raw_repos.values():
+        roots.append(host_context._path(value, "repos path"))
+    return tuple(roots)
 
 
 def _validated_explicit_binding(
     env: Mapping[str, str],
-) -> tuple[Path, Path, bytes, Path | None, Path | None, int]:
+) -> tuple[Path, Path, bytes, Path | None, Path | None, tuple[Path, ...]]:
     """Validate and read caller-selected ``LU_HOST_CONTEXT`` under ``host_context``'s own override checks.
 
-    Returns ``(explicit_path, resolved_path, raw_bytes, config_dir, state_root, owner_uid)``.
+    Returns ``(explicit_path, resolved_path, raw_bytes, config_dir, state_root, repo_roots)``.
     Raises :class:`Refused` with ``host_binding_unprojectable: <code>`` on any trust or schema failure.
     """
     try:
@@ -347,11 +464,13 @@ def _validated_explicit_binding(
         schema = raw_binding.get("schema")
         binding_config_dir: Path | None = None
         binding_state_root: Path | None = None
+        binding_repo_roots: tuple[Path, ...] = ()
         if schema == host_context.SCHEMA:
             if "config_dir" in raw_binding:
                 binding_config_dir = host_context._path(raw_binding["config_dir"], "config_dir")
             if "state_root" in raw_binding:
                 binding_state_root = host_context._path(raw_binding["state_root"], "state_root")
+            binding_repo_roots = _binding_repo_roots(raw_binding)
         elif schema == host_context._SANDBOX_STATE_SCHEMA:
             row = host_context._sandbox_state_row(raw_binding, override=True)
             binding_state_root = host_context._path(row["state_root"], "state_root")
@@ -363,10 +482,9 @@ def _validated_explicit_binding(
         raise Refused(f"host_binding_unprojectable: {exc.code}") from None
     try:
         resolved_ctx = explicit_ctx.resolve(strict=True)
-        owner_uid = os.lstat(explicit_ctx).st_uid
     except (OSError, RuntimeError):
         raise Refused("host_binding_unprojectable: unreadable_context") from None
-    return explicit_ctx, resolved_ctx, explicit_bytes, binding_config_dir, binding_state_root, owner_uid
+    return explicit_ctx, resolved_ctx, explicit_bytes, binding_config_dir, binding_state_root, binding_repo_roots
 
 
 def _validated_override_files(
@@ -447,10 +565,11 @@ def _plan_host_projections(env: Mapping[str, str]) -> tuple[list[str], list[int]
 
     Unprivileged bwrap maps only the user's own ID, so inside the namespace root's files belong to the overflow
     user and every reader that trusts root refuses them: the worker could not push, publish, dispatch or message.
-    Each source is resolved and validated here, outside, under its production reader's own checks before any
-    overlay is built, and bound read-only from an anonymous memfd onto a private ``0555`` tmpfs remounted
+    Every validated source — default or explicit host binding, Fleet selector, and default or explicit config
+    override directory — is resolved and validated here, outside, under its production reader's own checks before
+    any overlay is built, and bound read-only from an anonymous memfd onto a private ``0555`` tmpfs remounted
     read-only (never directly onto a host directory dentry, so a host-side atomic replace cannot detach the
-    mount via Linux VFS ``detach_mounts()`` and expose the replacement file as the overflow user, #2518).
+    mount via Linux VFS ``detach_mounts()`` or swap ownership/content underneath the worker, #2518).
     No host sibling bind (``--dev-bind``, ``--dev-bind-try``, ``--symlink``) is emitted anywhere at or below
     the effective config directory, host-binding directory, or selector directory: anything not validated is
     simply absent. Any overlap that cannot be projected safely is refused fail-closed with a typed reason.
@@ -466,18 +585,16 @@ def _plan_host_projections(env: Mapping[str, str]) -> tuple[list[str], list[int]
             selector, selector_bytes = trusted_selector_bytes(env)
         except (SelectorError, OSError):
             raise Refused("fleet_selector_unprojectable") from None
-        if not selector.is_absolute() or ".." in selector.parts or selector.parent in _UNOVERLAYABLE_DIRS:
+        if not selector.is_absolute() or ".." in selector.parts or _is_unoverlayable_dir(selector.parent):
             raise Refused("fleet_selector_unprojectable")
 
+    is_explicit_binding = host_context.CONTEXT_ENV in env
     binding_target: Path | None = None
     binding_bytes: bytes | None = None
     binding_config_dir: Path | None = None
     binding_state_root: Path | None = None
-    explicit_ctx: Path | None = None
-    resolved_explicit_ctx: Path | None = None
-    explicit_bytes: bytes | None = None
-    explicit_uid: int | None = None
-    if host_context.CONTEXT_ENV not in env:
+    binding_repo_roots: tuple[Path, ...] = ()
+    if not is_explicit_binding:
         try:
             binding_bytes = host_context.default_binding_bytes()
         except host_context.HostContextError as exc:
@@ -487,7 +604,7 @@ def _plan_host_projections(env: Mapping[str, str]) -> tuple[list[str], list[int]
             if (
                 not binding_target.is_absolute()
                 or ".." in binding_target.parts
-                or binding_target.parent in _UNOVERLAYABLE_DIRS
+                or _is_unoverlayable_dir(binding_target.parent)
             ):
                 raise Refused("host_binding_unprojectable: invalid_parent")
             try:
@@ -497,6 +614,7 @@ def _plan_host_projections(env: Mapping[str, str]) -> tuple[list[str], list[int]
                         binding_config_dir = host_context._path(raw_binding["config_dir"], "config_dir")
                     if "state_root" in raw_binding:
                         binding_state_root = host_context._path(raw_binding["state_root"], "state_root")
+                    binding_repo_roots = _binding_repo_roots(raw_binding)
             except host_context.HostContextError as exc:
                 raise Refused(f"host_binding_unprojectable: {exc.code}") from None
     else:
@@ -506,16 +624,26 @@ def _plan_host_projections(env: Mapping[str, str]) -> tuple[list[str], list[int]
             explicit_bytes,
             binding_config_dir,
             binding_state_root,
-            explicit_uid,
+            binding_repo_roots,
         ) = _validated_explicit_binding(env)
+        if resolved_explicit_ctx != explicit_ctx:
+            raise Refused("host_binding_unprojectable: symlink_ancestor")
+        if (
+            not explicit_ctx.is_absolute()
+            or ".." in explicit_ctx.parts
+            or _is_unoverlayable_dir(explicit_ctx.parent)
+        ):
+            raise Refused("host_binding_unprojectable: invalid_parent")
+        binding_target = explicit_ctx
+        binding_bytes = explicit_bytes
 
     excluded_config_files: list[Path] = []
     if selector is not None:
         excluded_config_files.append(selector)
-    if explicit_ctx is not None and resolved_explicit_ctx == explicit_ctx:
-        excluded_config_files.append(explicit_ctx)
+    if is_explicit_binding and binding_target is not None:
+        excluded_config_files.append(binding_target)
 
-    is_explicit_config = bool(env.get(CONFIG_DIR_ENV)) or host_context.CONTEXT_ENV in env
+    is_explicit_config = bool(env.get(CONFIG_DIR_ENV)) or is_explicit_binding
     config_dir: Path | None = None
     config_entries: tuple[tuple[str, bytes], ...] = ()
     try:
@@ -526,13 +654,14 @@ def _plan_host_projections(env: Mapping[str, str]) -> tuple[list[str], list[int]
         raise Refused("config_override_unprojectable: unreadable_config_dir") from None
     if config_projection is not None:
         config_dir, config_entries = config_projection
-        if not config_dir.is_absolute() or ".." in config_dir.parts or config_dir in _UNOVERLAYABLE_DIRS:
+        if not config_dir.is_absolute() or ".." in config_dir.parts or _is_unoverlayable_dir(config_dir):
             raise Refused("config_override_unprojectable: invalid_config_dir")
         if (
             config_dir == host_context.DEFAULT_PATH
             or host_context.DEFAULT_PATH.is_relative_to(config_dir)
             or (
-                binding_target is not None
+                not is_explicit_binding
+                and binding_target is not None
                 and (binding_target == config_dir or binding_target.is_relative_to(config_dir))
             )
         ):
@@ -571,68 +700,93 @@ def _plan_host_projections(env: Mapping[str, str]) -> tuple[list[str], list[int]
         env_vars.append((host_context.CONTEXT_ENV, str(binding_target)))
 
     if config_dir is not None:
-        # When the selector is co-located directly inside config_dir (accepted by both host readers),
-        # combine validated config entries with the selector bytes from trusted_selector_bytes().
+        # When the selector or explicit binding is co-located directly inside config_dir (accepted by both
+        # host readers), combine validated config entries with the authoritative validated bytes.
         merged = dict(config_entries)
         if config_dir in overlays:
             merged.update(overlays[config_dir][0])
         overlays[config_dir] = (merged, "config_override_unprojectable: overlay_conflict")
         env_vars.append((CONFIG_DIR_ENV, str(config_dir)))
 
-    # A caller-selected LU_HOST_CONTEXT passes through unchanged when separate and owned by the service user.
-    # When an overlay tmpfs would mask it (e.g. sitting beside the selector or under an explicit config dir),
-    # or when it is root-owned (overflow UID inside the user namespace), project its validated bytes into the
-    # private read-only overlay while preserving path-collision and symlink-ancestor refusals.
-    if explicit_ctx is not None and explicit_bytes is not None and resolved_explicit_ctx is not None:
-        candidates = [explicit_ctx]
-        if resolved_explicit_ctx != explicit_ctx:
-            candidates.append(resolved_explicit_ctx)
-        overlaps_overlay = any(
-            candidate == directory or candidate.is_relative_to(directory)
-            for candidate in candidates
-            for directory in overlays
-        )
-        needs_root_projection = explicit_uid == 0 and os.geteuid() != 0
-        if overlaps_overlay or needs_root_projection:
-            if resolved_explicit_ctx != explicit_ctx:
-                raise Refused("host_binding_unprojectable: overlay_overlap")
-            if (
-                not explicit_ctx.is_absolute()
-                or ".." in explicit_ctx.parts
-                or explicit_ctx.parent in _UNOVERLAYABLE_DIRS
-            ):
-                raise Refused("host_binding_unprojectable: invalid_parent")
-            if selector is not None and explicit_ctx == selector:
-                raise Refused("host_binding_unprojectable: path_collision")
-            if explicit_ctx.parent in overlays:
-                files, _ = overlays[explicit_ctx.parent]
-                if explicit_ctx.name in files:
-                    raise Refused("host_binding_unprojectable: path_collision")
-                files[explicit_ctx.name] = explicit_bytes
-            else:
-                overlays[explicit_ctx.parent] = (
-                    {explicit_ctx.name: explicit_bytes},
-                    "host_binding_unprojectable: overlay_conflict",
-                )
-
     if not overlays:
         return [], [], ()
 
+    overlay_variants: list[Path] = [
+        variant for directory in overlays for variant in _expand_path_variants(directory)
+    ]
+
     protected_state_paths: list[Path] = []
     if binding_state_root is not None:
-        protected_state_paths.append(binding_state_root)
-    for state_var in ("LU_STATE_ROOT", "LEARN_UKRAINIAN_STATE_ROOT", "FLEET_COMMS_ROOT", "LU_TASKS_DIR"):
+        protected_state_paths.extend(_expand_path_variants(binding_state_root))
+    for state_var in (
+        "LU_STATE_ROOT",
+        "LEARN_UKRAINIAN_STATE_ROOT",
+        "LEARN_UKRAINIAN_BATCH_STATE_DIR",
+        "FLEET_COMMS_ROOT",
+        "LU_TASKS_DIR",
+    ):
         raw_state = env.get(state_var)
         if raw_state:
             candidate_state = Path(raw_state)
             if candidate_state.is_absolute():
-                protected_state_paths.append(candidate_state)
+                protected_state_paths.extend(_expand_path_variants(candidate_state))
     if any(
-        state_path == directory or state_path.is_relative_to(directory)
+        _paths_overlap(directory, state_path)
         for state_path in protected_state_paths
-        for directory in overlays
+        for directory in overlay_variants
     ):
         raise Refused("host_projection_overlaps_state_root")
+
+    protected_worktree_paths: list[Path] = [
+        variant for root in binding_repo_roots for variant in _expand_path_variants(root)
+    ]
+    protected_git_paths: list[Path] = []
+    for wt_var in (
+        "LU_PLACED_WORKTREE",
+        "LU_PRODUCT_ROOT",
+        "LEARN_UKRAINIAN_PRIMARY_REPO_ROOT",
+        "LU_PRIMARY_REPO_ROOT",
+        "GIT_WORK_TREE",
+    ):
+        raw_wt = env.get(wt_var)
+        if raw_wt:
+            candidate_wt = Path(raw_wt)
+            if candidate_wt.is_absolute():
+                protected_worktree_paths.extend(_expand_path_variants(candidate_wt))
+                if wt_var in ("LU_PLACED_WORKTREE", "GIT_WORK_TREE"):
+                    protected_git_paths.extend(_worktree_git_dirs(candidate_wt))
+    for git_var in ("GIT_DIR", "GIT_COMMON_DIR"):
+        raw_git = env.get(git_var)
+        if raw_git:
+            candidate_git = Path(raw_git)
+            if candidate_git.is_absolute():
+                protected_git_paths.extend(_expand_path_variants(candidate_git))
+    if any(
+        _paths_overlap(directory, wt_path)
+        for wt_path in protected_worktree_paths
+        for directory in overlay_variants
+    ):
+        raise Refused("host_projection_overlaps_worktree")
+    if any(
+        _paths_overlap(directory, git_path)
+        for git_path in protected_git_paths
+        for directory in overlay_variants
+    ):
+        raise Refused("host_projection_overlaps_git_dir")
+
+    protected_runtime_paths: list[Path] = []
+    for rt_var in ("TMPDIR", "LU_TASK_SCRATCH"):
+        raw_rt = env.get(rt_var)
+        if raw_rt:
+            candidate_rt = Path(raw_rt)
+            if candidate_rt.is_absolute():
+                protected_runtime_paths.extend(_expand_path_variants(candidate_rt))
+    if any(
+        _masks_path(directory, rt_path)
+        for rt_path in protected_runtime_paths
+        for directory in overlay_variants
+    ):
+        raise Refused("host_projection_overlaps_runtime")
 
     # Mount parent directories before child directories so child mountpoints are created while parents are RW.
     ordered = sorted(overlays, key=lambda directory: (len(directory.parts), str(directory)))
@@ -695,24 +849,41 @@ def _reject_account_projection_overlaps(
     target: Path,
     real_target: Path,
     interpreter: Path,
+    worktrees: tuple[Path, ...] = (),
+    git_dirs: tuple[Path, ...] = (),
+    runtime_paths: tuple[Path, ...] = (),
 ) -> None:
-    """Refuse any host-projection tmpfs that overlaps account_home, AGY state target, or the canary interpreter."""
-    for directory in overlay_dirs:
-        if any(
-            directory == home or directory.is_relative_to(home) or home.is_relative_to(directory)
-            for home in (account_home, real_home)
-        ):
-            raise Refused("host_projection_overlaps_account_home")
-        if any(
-            directory == agy_dir or directory.is_relative_to(agy_dir) or agy_dir.is_relative_to(directory)
-            for agy_dir in (target, real_target)
-        ):
-            raise Refused("host_projection_overlaps_agy_state")
-        if interpreter == directory or interpreter.is_relative_to(directory):
-            raise Refused("host_projection_overlaps_runtime")
+    """Refuse any host-projection tmpfs that overlaps launcher binds, the dispatched worktree, git dirs, or runtime."""
+    home_variants = tuple(dict.fromkeys((*_expand_path_variants(account_home), *_expand_path_variants(real_home))))
+    target_variants = tuple(dict.fromkeys((*_expand_path_variants(target), *_expand_path_variants(real_target))))
+    worktree_variants = tuple(dict.fromkeys(v for wt in worktrees for v in _expand_path_variants(wt)))
+    git_variants = tuple(dict.fromkeys(v for gd in git_dirs for v in _expand_path_variants(gd)))
+    runtime_variants = tuple(
+        dict.fromkeys(v for rt in (interpreter, *runtime_paths) for v in _expand_path_variants(rt))
+    )
+    for overlay in overlay_dirs:
+        overlay_variants = _expand_path_variants(overlay) or (overlay,)
+        for directory in overlay_variants:
+            if any(_paths_overlap(directory, home) for home in home_variants):
+                raise Refused("host_projection_overlaps_account_home")
+            if any(_paths_overlap(directory, agy_dir) for agy_dir in target_variants):
+                raise Refused("host_projection_overlaps_agy_state")
+            if any(_paths_overlap(directory, wt) for wt in worktree_variants):
+                raise Refused("host_projection_overlaps_worktree")
+            if any(_paths_overlap(directory, gd) for gd in git_variants):
+                raise Refused("host_projection_overlaps_git_dir")
+            if any(_masks_path(directory, rt) for rt in runtime_variants):
+                raise Refused("host_projection_overlaps_runtime")
 
 
-def _account_argv(label: str, command: list[str], env: Mapping[str, str]) -> tuple[list[str], list[int]]:
+def _account_argv(
+    label: str,
+    command: list[str],
+    env: Mapping[str, str],
+    *,
+    worktree: Path | None = None,
+    cwd: Path | None = None,
+) -> tuple[list[str], list[int]]:
     """The bwrap argv that projects ``label``'s AGY state over ``$HOME``'s, and the descriptors it binds.
 
     Refuses (``AgyAccountRefused``/``Refused``) before anything starts. The caller owns the descriptors.
@@ -750,6 +921,32 @@ def _account_argv(label: str, command: list[str], env: Mapping[str, str]) -> tup
         interpreter = os.path.realpath(sys.executable)
         projections, data, overlay_dirs = _plan_host_projections(env)
         descriptors += data
+
+        effective_cwd = cwd if cwd is not None else Path.cwd()
+        worktrees: list[Path] = []
+        if worktree is not None:
+            worktrees.append(worktree if worktree.is_absolute() else (effective_cwd / worktree))
+        worktrees.append(effective_cwd)
+        worktrees.extend(_command_flag_paths(command, "--add-dir", base_dir=effective_cwd))
+        if placed_wt := env.get("LU_PLACED_WORKTREE"):
+            candidate_wt = Path(placed_wt)
+            if candidate_wt.is_absolute():
+                worktrees.append(candidate_wt)
+
+        git_dirs: list[Path] = []
+        for wt in worktrees:
+            for gd in _worktree_git_dirs(wt):
+                if gd not in git_dirs:
+                    git_dirs.append(gd)
+
+        runtime_paths: list[Path] = [Path(sys.executable), Path(__file__).resolve().parents[2]]
+        runtime_paths.extend(_command_flag_paths(command, "--log-file", base_dir=effective_cwd))
+        cmd_candidate = Path(command[0])
+        if cmd_candidate.is_absolute():
+            runtime_paths.append(cmd_candidate)
+        elif found_cmd := shutil.which(command[0], path=env.get("PATH")):
+            runtime_paths.append(Path(found_cmd))
+
         _reject_account_projection_overlaps(
             overlay_dirs,
             account_home=account_home,
@@ -757,6 +954,9 @@ def _account_argv(label: str, command: list[str], env: Mapping[str, str]) -> tup
             target=target,
             real_target=real_target,
             interpreter=Path(interpreter),
+            worktrees=tuple(worktrees),
+            git_dirs=tuple(git_dirs),
+            runtime_paths=tuple(runtime_paths),
         )
         argv = [
             str(bwrap), "--dev-bind", "/", "/", *projections,
@@ -784,13 +984,16 @@ def account_main(argv: list[str]) -> int:
     )
     parser.add_argument("--agy-account", required=True, choices=("b",),
                         help="The bound AGY account (agy_accounts.json) whose state AGY runs on")
+    parser.add_argument("--worktree", default=None,
+                        help="The dispatched worktree path that host projections must never shadow")
     parser.add_argument("command", nargs=argparse.REMAINDER)
     args = parser.parse_args(argv)
     command = args.command[1:] if args.command[:1] == ["--"] else args.command
     from lu_machinery.agent_runtime.agy_accounts import ACCOUNTS_FILE_ENV, AgyAccountRefused
 
     try:
-        bwrap_argv, descriptors = _account_argv(args.agy_account, command, os.environ)
+        worktree = Path(args.worktree) if args.worktree else None
+        bwrap_argv, descriptors = _account_argv(args.agy_account, command, os.environ, worktree=worktree)
     except AgyAccountRefused as exc:
         print(f"agy_account_write_refused: {exc.code}", file=sys.stderr)
         return REFUSED

@@ -599,12 +599,16 @@ def test_explicit_host_context_beside_selector_and_under_overlays_projects_witho
         for fd in descriptors:
             os.close(fd)
 
-    # 4. Separate user-owned explicit LU_HOST_CONTEXT passes through without overmounting its directory.
+    # 4. Separate user-owned explicit LU_HOST_CONTEXT is ALSO projected read-only onto a private tmpfs
+    # with zero host siblings (R2 F2: never left writable on the base host mount).
     separate_ctx_dir = tmp_path / "separate-ctx"
     separate_ctx_dir.mkdir(mode=0o755)
     separate_ctx = separate_ctx_dir / "host.v1.json"
-    separate_ctx.write_bytes(json.dumps({"schema": host_context.SCHEMA, "state_root": str(state_root)}).encode("utf-8"))
+    separate_ctx_bytes = json.dumps({"schema": host_context.SCHEMA, "state_root": str(state_root)}).encode("utf-8")
+    separate_ctx.write_bytes(separate_ctx_bytes)
     separate_ctx.chmod(0o644)
+    (separate_ctx_dir / "sibling.json").write_bytes(b"{}\n")
+    (separate_ctx_dir / ".host.v1.json.staged").write_bytes(b"staged\n")
     argv, descriptors = agy_sandbox._host_projections({
         host_context.CONTEXT_ENV: str(separate_ctx),
         git_credentials.SELECTOR_ENV: str(selector),
@@ -612,8 +616,11 @@ def test_explicit_host_context_beside_selector_and_under_overlays_projects_witho
     try:
         ops = _mount_ops(argv)
         _assert_zero_host_sibling_binds(ops)
-        assert [op[1] for op in ops if op[0] == "--tmpfs"] == [str(shared)]
-        assert {op[2] for op in ops if op[0] == "--ro-bind-data"} == {str(selector)}
+        assert set(op[1] for op in ops if op[0] == "--tmpfs") == {str(shared), str(separate_ctx_dir)}
+        assert set(op[1] for op in ops if op[0] == "--remount-ro") == {str(shared), str(separate_ctx_dir)}
+        bind_data = {op[2]: int(op[1]) for op in ops if op[0] == "--ro-bind-data"}
+        assert set(bind_data) == {str(selector), str(separate_ctx)}
+        assert os.pread(bind_data[str(separate_ctx)], 4096, 0) == separate_ctx_bytes
     finally:
         for fd in descriptors:
             os.close(fd)
@@ -765,13 +772,17 @@ def test_fail_closed_refusals_for_untrusted_sources_unsafe_overlaps_and_fd_leaks
         })
     bad_schema_ctx.unlink()
 
-    # Explicit LU_HOST_CONTEXT traversing a symlink ancestor into an overlay refuses with overlay_overlap.
+    # Explicit LU_HOST_CONTEXT traversing a symlink ancestor refuses fail-closed with symlink_ancestor.
     dir_link = tmp_path / "machinery-link"
     dir_link.symlink_to(machinery_dir)
-    with pytest.raises(agy_sandbox.Refused, match="host_binding_unprojectable: overlay_overlap"):
+    with pytest.raises(agy_sandbox.Refused, match="host_binding_unprojectable: symlink_ancestor"):
         agy_sandbox._host_projections({
             host_context.CONTEXT_ENV: str(dir_link / "explicit-host.v1.json"),
             git_credentials.SELECTOR_ENV: str(selector_in_machinery),
+        })
+    with pytest.raises(agy_sandbox.Refused, match="host_binding_unprojectable: symlink_ancestor"):
+        agy_sandbox._host_projections({
+            host_context.CONTEXT_ENV: str(dir_link / "explicit-host.v1.json"),
         })
     dir_link.unlink()
 
@@ -886,6 +897,9 @@ def test_fail_closed_refusals_for_untrusted_sources_unsafe_overlaps_and_fd_leaks
         "explicit_config_dir_deep_ordinary_selector_subdir",
         "explicit_binding_beside_selector",
         "explicit_binding_separate",
+        "explicit_binding_in_config_dir",
+        "explicit_binding_in_config_subdir",
+        "explicit_binding_in_selector_subdir",
     ],
 )
 def test_live_bwrap_all_layouts_survive_host_atomic_replace_and_hide_staged_siblings(
@@ -893,20 +907,24 @@ def test_live_bwrap_all_layouts_survive_host_atomic_replace_and_hide_staged_sibl
     monkeypatch: pytest.MonkeyPatch,
     layout: str,
 ) -> None:
-    """AC-02 (#2518): across implicit and explicit config_dir and host-binding layouts (separate,
-    shared binding/selector, co-located selector, hidden and ordinary subdirs — direct or deeply nested —
-    and explicit LU_HOST_CONTEXT beside the selector or separate), live bwrap workers keep working
-    production readers (config_layer.load_config, git_credentials.load_selector, host_context, and Fleet
-    Comms publish/claim/receive/ack) before and after host os.replace, with zero host siblings exposed.
+    """AC-02 (#2518): across every supported implicit and explicit config_dir and host-binding layout
+    (separate, shared binding/selector, co-located selector or binding, hidden and ordinary subdirs —
+    direct or deeply nested — and explicit LU_HOST_CONTEXT separate, beside the selector, in/under
+    config_dir, or under selector_dir), live bwrap workers keep working production readers
+    (config_layer.load_config, git_credentials.load_selector, host_context, and Fleet Comms
+    publish/claim/receive/ack) before and after distinguishable host os.replace, with EROFS on writes
+    and zero host siblings exposed in EVERY projected directory.
 
-    Defect classes this fails on (including on main and 83df15be):
+    Defect classes this fails on (including on main, 83df15be, and df537c30):
     - Mount detachment on host os.replace of host.v1.json, selector.yaml, or config override file.
     - Host sibling leakage (staged temp files, unvalidated files, symlinks) under config_dir, selector_dir,
-      or host-binding dir.
+      or host-binding dir (including separate service-user-owned explicit LU_HOST_CONTEXT, R2 F2).
+    - Separate service-user-owned explicit LU_HOST_CONTEXT left writable on the base mount instead of
+      projected onto a private read-only tmpfs (R2 F2).
     - Explicit LU_CONFIG_DIR unprojected, leaking siblings, or refusing a trusted selector in an ordinary
-      (non-hidden) subdirectory (F1).
-    - Valid explicit LU_HOST_CONTEXT sitting beside a trusted Fleet selector refused as overlay_overlap
-      instead of projected read-only without host siblings (F2).
+      (non-hidden) subdirectory (R1 F1).
+    - Valid explicit LU_HOST_CONTEXT sitting beside a trusted Fleet selector or inside/under config_dir
+      or selector_dir refused instead of projected read-only without host siblings (R1 F2).
     """
     if not _bwrap_usable():
         if os.environ.get("CI", "").lower() == "true":
@@ -915,7 +933,6 @@ def test_live_bwrap_all_layouts_survive_host_atomic_replace_and_hide_staged_sibl
 
     explicit_binding = layout.startswith("explicit_binding_")
     explicit_config = layout.startswith("explicit_config_dir_") or explicit_binding
-    binding_projected = layout != "explicit_binding_separate"
     state_root = tmp_path / "state"
     state_root.mkdir(mode=0o700)
     live_fleet = state_root / "batch_state" / "fleet-comms" / "v1"
@@ -952,20 +969,32 @@ def test_live_bwrap_all_layouts_survive_host_atomic_replace_and_hide_staged_sibl
         selector_dir = tmp_path / "etc-selector"
         selector_dir.mkdir(mode=0o755)
 
-    binding = machinery_dir / ("explicit-host.v1.json" if explicit_binding else "host.v1.json")
+    if layout == "explicit_binding_in_config_dir":
+        binding_dir = config_dir
+    elif layout == "explicit_binding_in_config_subdir":
+        binding_dir = config_dir / "ctx_sub"
+        binding_dir.mkdir(mode=0o755)
+    elif layout == "explicit_binding_in_selector_subdir":
+        binding_dir = selector_dir / "ctx_sub"
+        binding_dir.mkdir(mode=0o755)
+    else:
+        binding_dir = machinery_dir
+
+    binding = binding_dir / ("explicit-host.v1.json" if explicit_binding else "host.v1.json")
     selector = selector_dir / "fleet-selector.yaml"
     cfg_file = config_dir / "review_budget_policy.yaml"
 
-    # Unvalidated host siblings that MUST all be absent inside the sandbox (for every projected directory).
+    # Unvalidated host siblings that MUST all be absent inside the sandbox (for EVERY projected directory).
     absent_paths: list[Path] = []
-    if binding_projected:
-        binding_sibling = machinery_dir / "placement.v1.json"
+    if binding_dir != config_dir:
+        binding_sibling = binding_dir / "placement.v1.json"
         binding_sibling.write_bytes(b'{"placement":1}\n')
-        binding_link = machinery_dir / "placement.link"
+        binding_link = binding_dir / "placement.link"
         binding_link.symlink_to("placement.v1.json")
-        binding_staged = machinery_dir / f".{binding.name}.staged"
-        binding_staged.write_bytes(b"staged-binding\n")
-        absent_paths.extend([binding_sibling, binding_link, binding_staged])
+        absent_paths.extend([binding_sibling, binding_link])
+    binding_staged = binding_dir / f".{binding.name}.staged"
+    binding_staged.write_bytes(b"staged-binding\n")
+    absent_paths.append(binding_staged)
 
     cfg_staged = config_dir / ".review_budget_policy.yaml.staged"
     cfg_staged.write_bytes(b"default_review_rounds: 2\n")
@@ -992,16 +1021,13 @@ def test_live_bwrap_all_layouts_survive_host_atomic_replace_and_hide_staged_sibl
         mid_sibling.write_bytes(b"mid-unchecked\n")
         absent_paths.append(mid_sibling)
 
-    # Also assert post-replace staged artifacts stay absent in every projected directory.
+    # Also assert post-replace staged artifacts stay absent in EVERY projected directory.
     post_replace_staged = [
-        machinery_dir / f".{binding.name}.post-replace-staged",
+        binding_dir / f".{binding.name}.post-replace-staged",
         config_dir / ".review_budget_policy.yaml.post-replace-staged",
         selector_dir / ".fleet-selector.yaml.post-replace-staged",
     ]
-    if binding_projected:
-        absent_paths.extend(post_replace_staged)
-    else:
-        absent_paths.extend(post_replace_staged[1:])
+    absent_paths.extend(post_replace_staged)
 
     launch_binding = _binding_payload(tmp_path, state_root, selector, config_dir=config_dir)
     binding.write_bytes(launch_binding)
@@ -1038,9 +1064,14 @@ def test_live_bwrap_all_layouts_survive_host_atomic_replace_and_hide_staged_sibl
     repo_root = str(Path(agy_sandbox.__file__).resolve().parents[2])
     expected_selector_sha = hashlib.sha256(_LAUNCH_SELECTOR).hexdigest()
 
-    erofs_targets = [selector, selector.with_name("new"), cfg_file, cfg_file.with_name("new")]
-    if binding_projected:
-        erofs_targets = [binding, binding.with_name("new"), *erofs_targets]
+    erofs_targets = [
+        binding,
+        binding.with_name("new-binding"),
+        selector,
+        selector.with_name("new-selector"),
+        cfg_file,
+        cfg_file.with_name("new-cfg"),
+    ]
     if layout == "explicit_config_dir_deep_ordinary_selector_subdir":
         erofs_targets.append(config_dir / "selector_sub" / "new")
 
@@ -1199,24 +1230,18 @@ print(json.dumps({"before": before, "after": after, "erofs": erofs}))
             stderr_text = _abort_and_collect_stderr(proc, timeout_s=10)
             pytest.fail(f"unexpected sandbox handshake {ready!r}: {stderr_text}")
 
-        # Atomically replace every projected host file with group-writable (0664) different content,
-        # and also leave unvalidated staged siblings behind on the host. For unprojected separate
-        # explicit LU_HOST_CONTEXT, replace with a valid 0644 user-owned binding to confirm no mount
-        # detachment occurs and live reads keep working.
-        replacement_binding = (
-            _binding_payload(tmp_path, state_root, selector, config_dir=config_dir)
-            if not binding_projected
-            else b'{"schema":"machinery.host.v1","marker":"replaced-on-host"}\n'
-        )
-        binding_replace_mode = 0o644 if not binding_projected else 0o664
-        for target, replacement_bytes, replace_mode, leftover_staged in (
-            (binding, replacement_binding, binding_replace_mode, post_replace_staged[0]),
-            (cfg_file, _REPLACED_CFG, 0o664, post_replace_staged[1]),
-            (selector, _REPLACED_SELECTOR, 0o664, post_replace_staged[2]),
+        # Atomically replace EVERY projected host file — including separate explicit LU_HOST_CONTEXT —
+        # with distinguishable, group-writable (0664) different content, and leave unvalidated staged
+        # siblings behind on the host. Inside the sandbox, exact launch bytes and dev/ino must persist.
+        replacement_binding = b'{"schema":"machinery.host.v1","marker":"replaced-on-host"}\n'
+        for target, replacement_bytes, leftover_staged in (
+            (binding, replacement_binding, post_replace_staged[0]),
+            (cfg_file, _REPLACED_CFG, post_replace_staged[1]),
+            (selector, _REPLACED_SELECTOR, post_replace_staged[2]),
         ):
             staged = target.with_name(f".{target.name}.next")
             staged.write_bytes(replacement_bytes)
-            staged.chmod(replace_mode)
+            staged.chmod(0o664)
             os.replace(staged, target)
             leftover_staged.write_bytes(b"post-replace-unvalidated-sibling\n")
             leftover_staged.chmod(0o664)
@@ -1239,8 +1264,7 @@ print(json.dumps({"before": before, "after": after, "erofs": erofs}))
         snap = result[phase]
         assert isinstance(snap, dict)
         assert snap["uid_ok"] is True
-        if binding_projected:
-            assert snap["rdonly"] is True
+        assert snap["rdonly"] is True
         assert snap["agy_projected"] is (not explicit_binding)
         assert snap["raw"] == launch_binding.decode("utf-8")
         assert snap["state_root"] == str(state_root)
@@ -1269,6 +1293,943 @@ print(json.dumps({"before": before, "after": after, "erofs": erofs}))
         ack_data = json.loads(snap["ack_out"])
         assert isinstance(ack_data, dict) and ack_data["state"] == "acknowledged"
         assert snap["unexpected_present"] == []
-    if binding_projected:
-        assert result["before"]["dev_ino"] == result["after"]["dev_ino"]
+    assert result["before"]["dev_ino"] == result["after"]["dev_ino"]
     assert result["erofs"] == ["EROFS"] * len(erofs_targets)
+
+
+def _stat_with(st: os.stat_result, *, uid: int | None = None, mode: int | None = None) -> os.stat_result:
+    """Clone ``os.stat_result`` with overridden ``st_uid`` and/or ``st_mode``."""
+    return os.stat_result((
+        st.st_mode if mode is None else mode,
+        st.st_ino,
+        st.st_dev,
+        st.st_nlink,
+        st.st_uid if uid is None else uid,
+        st.st_gid,
+        st.st_size,
+        st.st_atime,
+        st.st_mtime,
+        st.st_ctime,
+    ))
+
+
+def _install_stat_simulator(
+    monkeypatch: pytest.MonkeyPatch,
+    overrides: dict[tuple[int, int], tuple[int | None, int | None]],
+) -> None:
+    """Simulate kernel ``st_uid`` / ``st_mode`` per ``(st_dev, st_ino)`` across real readers.
+
+    Exercises real ``host_context._read_bytes``, ``config_layer.loader``, and
+    ``git_credentials.trusted_selector_bytes`` without stubbing their validation logic.
+    """
+    real_lstat = os.lstat
+    real_fstat = os.fstat
+    real_stat = os.stat
+    real_access = os.access
+
+    def _rewrite(st: os.stat_result) -> os.stat_result:
+        spec = overrides.get((st.st_dev, st.st_ino))
+        if spec is None:
+            return st
+        return _stat_with(st, uid=spec[0], mode=spec[1])
+
+    def sim_lstat(path, *, dir_fd=None):
+        st = real_lstat(path) if dir_fd is None else real_lstat(path, dir_fd=dir_fd)
+        return _rewrite(st)
+
+    def sim_fstat(fd):
+        return _rewrite(real_fstat(fd))
+
+    def sim_stat(path, *, dir_fd=None, follow_symlinks=True):
+        if dir_fd is None:
+            st = real_stat(path, follow_symlinks=follow_symlinks)
+        else:
+            st = real_stat(path, dir_fd=dir_fd, follow_symlinks=follow_symlinks)
+        return _rewrite(st)
+
+    def sim_access(path, mode, *, dir_fd=None, effective_ids=False, follow_symlinks=True):
+        if mode == os.W_OK:
+            try:
+                st = real_stat(path, follow_symlinks=follow_symlinks) if dir_fd is None else real_stat(
+                    path, dir_fd=dir_fd, follow_symlinks=follow_symlinks
+                )
+            except OSError:
+                return False
+            spec = overrides.get((st.st_dev, st.st_ino))
+            if spec is not None and spec[0] is not None and spec[0] != os.geteuid():
+                eff_mode = st.st_mode if spec[1] is None else spec[1]
+                return bool(eff_mode & 0o002)
+        return real_access(path, mode, dir_fd=dir_fd, effective_ids=effective_ids, follow_symlinks=follow_symlinks)
+
+    monkeypatch.setattr(os, "lstat", sim_lstat)
+    monkeypatch.setattr(os, "fstat", sim_fstat)
+    monkeypatch.setattr(os, "stat", sim_stat)
+    monkeypatch.setattr(os, "access", sim_access)
+
+
+def _root_ancestor_overrides(path: Path) -> dict[tuple[int, int], tuple[int | None, int | None]]:
+    """Mark every ancestor directory of ``path`` as simulated root-owned and non-group/world-writable."""
+    overrides: dict[tuple[int, int], tuple[int | None, int | None]] = {}
+    for ancestor in path.parents:
+        try:
+            st = os.lstat(ancestor)
+        except OSError:
+            continue
+        overrides[(st.st_dev, st.st_ino)] = (0, st.st_mode & ~0o022)
+    return overrides
+
+
+def _owner_uid(ownership: str) -> int:
+    if ownership == "root":
+        return 0
+    if ownership == "service_user":
+        return os.geteuid()
+    if ownership == "other":
+        return 65534 if os.geteuid() != 65534 else 65533
+    raise AssertionError(f"unknown ownership {ownership!r}")
+
+
+_SOURCE_OWNERSHIP_TYPE_CASES: list[tuple[str, str, str, str, str | None]] = [
+    # Default host binding (host_context.DEFAULT_PATH, LU_HOST_CONTEXT unset)
+    ("default_binding", "root", "regular", "projected", None),
+    ("default_binding", "service_user", "regular", "refused", "host_binding_unprojectable: untrusted_context"),
+    ("default_binding", "other", "regular", "refused", "host_binding_unprojectable: untrusted_context"),
+    ("default_binding", "root", "regular_writable", "refused", "host_binding_unprojectable: untrusted_context"),
+    ("default_binding", "root", "untrusted_ancestor", "refused", "host_binding_unprojectable: untrusted_context"),
+    ("default_binding", "root", "directory", "refused", "host_binding_unprojectable: (?:unreadable_context|untrusted_context)"),
+    ("default_binding", "root", "symlink", "refused", "host_binding_unprojectable: unreadable_context"),
+    ("default_binding", "root", "fifo", "refused", "host_binding_unprojectable: untrusted_context"),
+    ("default_binding", "root", "missing", "noop", None),
+    # Explicit host binding (LU_HOST_CONTEXT set) — BOTH root and service_user project read-only (R2 F2)
+    ("explicit_binding", "root", "regular", "projected", None),
+    ("explicit_binding", "service_user", "regular", "projected", None),
+    ("explicit_binding", "service_user", "sandbox_state", "projected", None),
+    ("explicit_binding", "root", "sandbox_state", "projected", None),
+    ("explicit_binding", "other", "regular", "refused", "host_binding_unprojectable: untrusted_context"),
+    ("explicit_binding", "service_user", "regular_writable", "refused", "host_binding_unprojectable: untrusted_context"),
+    ("explicit_binding", "root", "regular_writable", "refused", "host_binding_unprojectable: untrusted_context"),
+    ("explicit_binding", "service_user", "invalid_schema", "refused", "host_binding_unprojectable: invalid_schema"),
+    ("explicit_binding", "service_user", "directory", "refused", "host_binding_unprojectable: (?:unreadable_context|untrusted_context)"),
+    ("explicit_binding", "service_user", "symlink", "refused", "host_binding_unprojectable: unreadable_context"),
+    ("explicit_binding", "service_user", "symlink_ancestor", "refused", "host_binding_unprojectable: symlink_ancestor"),
+    ("explicit_binding", "root", "symlink_ancestor", "refused", "host_binding_unprojectable: symlink_ancestor"),
+    ("explicit_binding", "service_user", "fifo", "refused", "host_binding_unprojectable: untrusted_context"),
+    ("explicit_binding", "service_user", "missing", "refused", "host_binding_unprojectable: missing_context"),
+    # Fleet selector (LU_FLEET_REPO_SELECTOR_FILE)
+    ("selector", "root", "regular", "projected", None),
+    ("selector", "service_user", "regular", "refused", "fleet_selector_unprojectable"),
+    ("selector", "service_user", "ro_mount", "projected", None),
+    ("selector", "other", "regular", "refused", "fleet_selector_unprojectable"),
+    ("selector", "root", "regular_writable", "refused", "fleet_selector_unprojectable"),
+    ("selector", "root", "directory", "refused", "fleet_selector_unprojectable"),
+    ("selector", "root", "symlink", "refused", "fleet_selector_unprojectable"),
+    ("selector", "root", "symlink_ancestor", "refused", "fleet_selector_unprojectable"),
+    ("selector", "root", "fifo", "refused", "fleet_selector_unprojectable"),
+    ("selector", "root", "missing", "refused", "fleet_selector_unprojectable"),
+    # Default config override dir (implicit DEFAULT_CONFIG_DIR)
+    ("default_config", "root", "directory", "projected", None),
+    ("default_config", "root", "empty_directory", "projected", None),
+    ("default_config", "service_user", "directory", "refused", "config_override_unprojectable: untrusted_config_dir"),
+    ("default_config", "other", "directory", "refused", "config_override_unprojectable: untrusted_config_dir"),
+    ("default_config", "root", "file_owned_by_user", "refused", "config_override_unprojectable: untrusted_override_file"),
+    ("default_config", "root", "file_owned_by_other", "refused", "config_override_unprojectable: untrusted_override_file"),
+    ("default_config", "root", "file_instead_of_dir", "refused", "config_override_unprojectable: (?:unreadable_config_dir|symlink_config_dir)"),
+    ("default_config", "root", "symlink_dir", "refused", "config_override_unprojectable: symlink_config_dir"),
+    ("default_config", "root", "symlink_entry", "refused", "config_override_unprojectable: symlink_override_file"),
+    ("default_config", "root", "unrelated_subdir", "refused", "config_override_unprojectable: (?:non_regular_override_file|unreadable_override_file)"),
+    ("default_config", "root", "fifo_entry", "refused", "config_override_unprojectable: non_regular_override_file"),
+    ("default_config", "root", "missing", "noop", None),
+    # Explicit config override dir (LU_CONFIG_DIR)
+    ("explicit_config", "root", "directory", "projected", None),
+    ("explicit_config", "service_user", "directory", "projected", None),
+    ("explicit_config", "service_user", "empty_directory", "projected", None),
+    ("explicit_config", "other", "directory", "refused", "config_override_unprojectable: untrusted_config_dir"),
+    ("explicit_config", "service_user", "file_owned_by_other", "refused", "config_override_unprojectable: untrusted_override_file"),
+    ("explicit_config", "service_user", "dir_writable", "refused", "config_override_unprojectable: untrusted_config_dir"),
+    ("explicit_config", "service_user", "file_writable", "refused", "config_override_unprojectable: untrusted_override_file"),
+    ("explicit_config", "service_user", "file_instead_of_dir", "refused", "config_override_unprojectable: (?:unreadable_config_dir|symlink_config_dir)"),
+    ("explicit_config", "service_user", "symlink_dir", "refused", "config_override_unprojectable: symlink_config_dir"),
+    ("explicit_config", "service_user", "symlink_ancestor", "refused", "config_override_unprojectable: symlink_config_dir"),
+    ("explicit_config", "service_user", "symlink_entry", "refused", "config_override_unprojectable: symlink_override_file"),
+    ("explicit_config", "service_user", "unrelated_subdir", "refused", "config_override_unprojectable: (?:non_regular_override_file|unreadable_override_file)"),
+    ("explicit_config", "service_user", "fifo_entry", "refused", "config_override_unprojectable: non_regular_override_file"),
+    ("explicit_config", "service_user", "missing", "refused", "config_override_unprojectable: missing_config_dir"),
+]
+
+
+@pytest.mark.parametrize(
+    ("source", "ownership", "entry_kind", "expected_outcome", "expected_error"),
+    _SOURCE_OWNERSHIP_TYPE_CASES,
+    ids=[f"{s}-{o}-{k}" for s, o, k, _, _ in _SOURCE_OWNERSHIP_TYPE_CASES],
+)
+def test_projection_source_ownership_and_type_matrix(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    source: str,
+    ownership: str,
+    entry_kind: str,
+    expected_outcome: str,
+    expected_error: str | None,
+) -> None:
+    """Defect class (CLASS-FIRST input space): any cell in (source x ownership x entry type) either
+    fails open on an untrusted owner/mode/file-type/symlink, or fails to project a valid cell onto a
+    private read-only tmpfs without host siblings (e.g. separate service-user-owned LU_HOST_CONTEXT, R2 F2)."""
+    if os.geteuid() == 0 and ownership == "service_user":
+        pytest.skip("service_user ownership differs from root only under non-root euid")
+
+    uid = _owner_uid(ownership)
+    absent_default = tmp_path / "absent" / "host.v1.json"
+    monkeypatch.setattr(host_context, "DEFAULT_PATH", absent_default)
+    env: dict[str, str] = {}
+    overrides: dict[tuple[int, int], tuple[int | None, int | None]] = {}
+    expected_tmpfs_dir: Path | None = None
+    expected_bound_files: dict[Path, bytes] = {}
+    chmod_restore: list[Path] = []
+
+    if source in ("default_binding", "explicit_binding"):
+        base_dir = tmp_path / "binding-dir"
+        base_dir.mkdir(mode=0o755)
+        (base_dir / "host-sibling.json").write_bytes(b"sibling\n")
+        (base_dir / ".host.v1.json.staged").write_bytes(b"staged\n")
+        target = base_dir / "host.v1.json"
+        if entry_kind == "sandbox_state":
+            state_dir = tmp_path / "state"
+            state_dir.mkdir(mode=0o700)
+            payload = json.dumps({
+                "schema": host_context._SANDBOX_STATE_SCHEMA,
+                "state_root": str(state_dir),
+            }).encode("utf-8")
+        elif entry_kind == "invalid_schema":
+            payload = b'{"schema":"unknown.v1"}\n'
+        else:
+            payload = b'{"schema":"machinery.host.v1","marker":"matrix"}\n'
+
+        if entry_kind == "directory":
+            target.mkdir(mode=0o755)
+        elif entry_kind == "symlink":
+            real_f = base_dir / "real.json"
+            real_f.write_bytes(payload)
+            real_f.chmod(0o644)
+            target.symlink_to(real_f)
+        elif entry_kind == "symlink_ancestor":
+            target.write_bytes(payload)
+            target.chmod(0o644)
+            link_dir = tmp_path / "binding-link"
+            link_dir.symlink_to(base_dir)
+            target = link_dir / "host.v1.json"
+        elif entry_kind == "fifo":
+            os.mkfifo(target, 0o644)
+        elif entry_kind != "missing":
+            target.write_bytes(payload)
+            target.chmod(0o664 if entry_kind == "regular_writable" else 0o644)
+
+        if source == "default_binding":
+            monkeypatch.setattr(host_context, "DEFAULT_PATH", target)
+            if entry_kind != "untrusted_ancestor":
+                overrides.update(_root_ancestor_overrides(target))
+        else:
+            env[host_context.CONTEXT_ENV] = str(target)
+
+        if target.exists() or target.is_symlink():
+            st = os.lstat(target)
+            overrides[(st.st_dev, st.st_ino)] = (uid, None)
+            if entry_kind == "symlink_ancestor":
+                real_st = os.lstat(base_dir / "host.v1.json")
+                overrides[(real_st.st_dev, real_st.st_ino)] = (uid, None)
+
+        expected_tmpfs_dir = base_dir
+        expected_bound_files = {target: payload}
+
+    elif source == "selector":
+        sel_dir = tmp_path / "selector-dir"
+        sel_dir.mkdir(mode=0o755)
+        (sel_dir / "sibling.yaml").write_bytes(b"sibling\n")
+        sel = sel_dir / "selector.yaml"
+        if entry_kind == "directory":
+            sel.mkdir(mode=0o755)
+        elif entry_kind == "symlink":
+            real_s = sel_dir / "real.yaml"
+            real_s.write_bytes(_LAUNCH_SELECTOR)
+            real_s.chmod(0o444)
+            sel.symlink_to(real_s)
+        elif entry_kind == "symlink_ancestor":
+            sel.write_bytes(_LAUNCH_SELECTOR)
+            sel.chmod(0o444)
+            link_dir = tmp_path / "selector-link"
+            link_dir.symlink_to(sel_dir)
+            sel = link_dir / "selector.yaml"
+        elif entry_kind == "fifo":
+            os.mkfifo(sel, 0o444)
+        elif entry_kind != "missing":
+            sel.write_bytes(_LAUNCH_SELECTOR)
+            sel.chmod(0o664 if entry_kind == "regular_writable" else 0o444)
+
+        env[git_credentials.SELECTOR_ENV] = str(sel)
+        overrides.update(_root_ancestor_overrides(sel_dir / "selector.yaml"))
+        if ownership == "service_user":
+            sel_dir.chmod(0o555)
+            chmod_restore.append(sel_dir)
+            dir_st = os.lstat(sel_dir)
+            overrides[(dir_st.st_dev, dir_st.st_ino)] = (uid, 0o040555)
+            if entry_kind == "ro_mount":
+                monkeypatch.setattr(git_credentials, "_is_readonly_mount", lambda _fd: True)
+        if sel.exists() or sel.is_symlink():
+            st = os.lstat(sel)
+            overrides[(st.st_dev, st.st_ino)] = (uid, None)
+
+        expected_tmpfs_dir = sel_dir
+        expected_bound_files = {sel: _LAUNCH_SELECTOR}
+
+    elif source in ("default_config", "explicit_config"):
+        parent_dir = tmp_path / "etc-parent"
+        parent_dir.mkdir(mode=0o755)
+        cfg_dir = parent_dir / "config"
+        if source == "default_config":
+            monkeypatch.setattr(host_context, "DEFAULT_PATH", parent_dir / "host.v1.json")
+
+        cfg_file = cfg_dir / "review_budget_policy.yaml"
+        if entry_kind == "file_instead_of_dir":
+            cfg_dir.write_bytes(b"not-a-dir\n")
+            cfg_dir.chmod(0o644)
+        elif entry_kind == "symlink_dir":
+            real_cfg = tmp_path / "real-cfg"
+            real_cfg.mkdir(mode=0o755)
+            cfg_dir.symlink_to(real_cfg)
+        elif entry_kind == "symlink_ancestor":
+            real_parent = tmp_path / "real-parent"
+            (real_parent / "config").mkdir(parents=True, mode=0o755)
+            link_parent = tmp_path / "link-parent"
+            link_parent.symlink_to(real_parent)
+            cfg_dir = link_parent / "config"
+        elif entry_kind != "missing":
+            cfg_dir.mkdir(mode=0o775 if entry_kind == "dir_writable" else 0o755)
+            if entry_kind == "dir_writable":
+                cfg_dir.chmod(0o775)
+            (cfg_dir / ".staged-sibling").write_bytes(b"staged\n")
+            if entry_kind != "empty_directory":
+                cfg_file.write_bytes(_LAUNCH_CFG)
+                cfg_file.chmod(0o664 if entry_kind == "file_writable" else 0o644)
+            if entry_kind == "symlink_entry":
+                (cfg_dir / "bad-link.yaml").symlink_to(cfg_file)
+            elif entry_kind == "unrelated_subdir":
+                (cfg_dir / "extra_sub").mkdir(mode=0o755)
+            elif entry_kind == "fifo_entry":
+                os.mkfifo(cfg_dir / "pipe.yaml", 0o644)
+
+        if source == "explicit_config":
+            env[config_layer.CONFIG_DIR_ENV] = str(cfg_dir)
+        else:
+            overrides.update(_root_ancestor_overrides(cfg_dir))
+
+        if cfg_dir.exists() or cfg_dir.is_symlink():
+            dir_st = os.lstat(cfg_dir)
+            overrides[(dir_st.st_dev, dir_st.st_ino)] = (uid, None)
+        if cfg_file.exists():
+            file_uid = uid
+            if entry_kind == "file_owned_by_user":
+                file_uid = os.geteuid()
+            elif entry_kind == "file_owned_by_other":
+                file_uid = _owner_uid("other")
+            f_st = os.lstat(cfg_file)
+            overrides[(f_st.st_dev, f_st.st_ino)] = (file_uid, None)
+
+        expected_tmpfs_dir = cfg_dir
+        expected_bound_files = {} if entry_kind == "empty_directory" else {cfg_file: _LAUNCH_CFG}
+
+    _install_stat_simulator(monkeypatch, overrides)
+
+    try:
+        if expected_outcome == "refused":
+            assert expected_error is not None
+            with pytest.raises(agy_sandbox.Refused, match=expected_error):
+                agy_sandbox._host_projections(env)
+            return
+
+        argv, descriptors = agy_sandbox._host_projections(env)
+        try:
+            if expected_outcome == "noop":
+                assert argv == []
+                assert descriptors == []
+                return
+            assert expected_outcome == "projected"
+            assert expected_tmpfs_dir is not None
+            ops = _mount_ops(argv)
+            _assert_zero_host_sibling_binds(ops)
+            assert [op[1] for op in ops if op[0] == "--tmpfs"] == [str(expected_tmpfs_dir)]
+            assert [op[1] for op in ops if op[0] == "--remount-ro"] == [str(expected_tmpfs_dir)]
+            bind_data = {op[2]: int(op[1]) for op in ops if op[0] == "--ro-bind-data"}
+            assert set(bind_data) == {str(path) for path in expected_bound_files}
+            for path, expected_bytes in expected_bound_files.items():
+                assert os.pread(bind_data[str(path)], 65536, 0) == expected_bytes
+        finally:
+            for fd in descriptors:
+                os.close(fd)
+    finally:
+        for path in chmod_restore:
+            if path.exists():
+                path.chmod(0o755)
+
+
+_LOCATION_CASES: list[tuple[str, str, str | None]] = [
+    ("separate_default", "projected", None),
+    ("separate_explicit_binding_user", "projected", None),
+    ("separate_explicit_binding_root", "projected", None),
+    ("separate_explicit_config", "projected", None),
+    ("selector_beside_default_binding", "projected", None),
+    ("selector_beside_explicit_binding", "projected", None),
+    ("selector_in_default_config", "projected", None),
+    ("selector_in_explicit_config", "projected", None),
+    ("explicit_binding_in_explicit_config", "projected", None),
+    ("all_three_colocated_in_explicit_config", "projected", None),
+    ("default_binding_in_default_config", "refused", "config_override_unprojectable: invalid_config_dir"),
+    ("default_binding_in_explicit_config", "refused", "config_override_unprojectable: invalid_config_dir"),
+    ("default_binding_nested_in_config", "refused", "config_override_unprojectable: invalid_config_dir"),
+    ("config_below_default_binding_1level", "projected", None),
+    ("config_below_default_binding_2levels", "projected", None),
+    ("config_below_explicit_binding_2levels", "projected", None),
+    ("selector_hidden_subdir_default_config", "projected", None),
+    ("selector_deep_hidden_subdir_default_config", "projected", None),
+    ("selector_hidden_subdir_explicit_config", "projected", None),
+    ("selector_ordinary_subdir_explicit_config", "projected", None),
+    ("selector_deep_ordinary_subdir_explicit_config", "projected", None),
+    ("selector_ordinary_subdir_default_config", "refused", "config_override_unprojectable: non_regular_override_file"),
+    ("explicit_binding_hidden_subdir_explicit_config", "projected", None),
+    ("explicit_binding_ordinary_subdir_explicit_config", "projected", None),
+    ("explicit_binding_deep_subdir_explicit_config", "projected", None),
+    ("selector_below_binding_dir", "projected", None),
+    ("explicit_binding_below_selector_dir", "projected", None),
+    ("config_below_selector_dir", "projected", None),
+    ("collision_default_binding_eq_selector", "refused", "host_binding_unprojectable: path_collision"),
+    ("collision_explicit_binding_eq_selector", "refused", "host_binding_unprojectable: path_collision"),
+    ("conflict_explicit_config_vs_default_binding", "refused", "config_override_unprojectable: config_dir_conflict"),
+    ("conflict_explicit_config_vs_explicit_binding", "refused", "config_override_unprojectable: config_dir_conflict"),
+    ("collision_file_vs_descendant_dir", "refused", "config_override_unprojectable: overlay_conflict"),
+    ("unoverlayable_system_root_binding", "refused", "host_binding_unprojectable: invalid_parent"),
+    ("unoverlayable_system_root_selector", "refused", "fleet_selector_unprojectable"),
+    ("unoverlayable_system_root_config", "refused", "config_override_unprojectable: invalid_config_dir"),
+    ("unoverlayable_proc_subtree", "refused", "fleet_selector_unprojectable"),
+]
+
+
+@pytest.mark.parametrize(
+    ("case_id", "expected_outcome", "expected_error"),
+    _LOCATION_CASES,
+    ids=[case_id for case_id, _, _ in _LOCATION_CASES],
+)
+def test_projection_location_matrix(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    case_id: str,
+    expected_outcome: str,
+    expected_error: str | None,
+) -> None:
+    """Defect class (CLASS-FIRST location matrix): supported co-located/nested/separate layouts refused
+    or mis-ordered around ``--dir`` / ``--remount-ro``, or colliding/conflicting/system-root layouts
+    accepted instead of refused fail-closed."""
+    binding_dir = tmp_path / "etc-machinery"
+    binding_dir.mkdir(mode=0o755)
+    selector_dir = tmp_path / "etc-selector"
+    selector_dir.mkdir(mode=0o755)
+    config_dir: Path | None = tmp_path / "explicit-config"
+    assert config_dir is not None
+    config_dir.mkdir(mode=0o755)
+
+    explicit_binding = False
+    explicit_config = True
+    root_explicit_binding = False
+    binding_name = "host.v1.json"
+    selector_name = "fleet-selector.yaml"
+    binding_declared_cfg: Path | None = None
+    extra_config_entries: tuple[tuple[str, bytes], ...] = (("review_budget_policy.yaml", _LAUNCH_CFG),)
+
+    if case_id == "separate_default":
+        explicit_config = False
+        config_dir = binding_dir / "config"
+        config_dir.mkdir(mode=0o755)
+    elif case_id == "separate_explicit_binding_user":
+        explicit_binding = True
+    elif case_id == "separate_explicit_binding_root":
+        explicit_binding = True
+        root_explicit_binding = True
+    elif case_id == "separate_explicit_config":
+        explicit_config = True
+    elif case_id == "selector_beside_default_binding":
+        selector_dir = binding_dir
+        explicit_config = False
+        config_dir = None
+    elif case_id == "selector_beside_explicit_binding":
+        explicit_binding = True
+        selector_dir = binding_dir
+        config_dir = None
+    elif case_id == "selector_in_default_config":
+        explicit_config = False
+        config_dir = binding_dir / "config"
+        config_dir.mkdir(mode=0o755)
+        selector_dir = config_dir
+    elif case_id == "selector_in_explicit_config":
+        selector_dir = config_dir
+    elif case_id == "explicit_binding_in_explicit_config":
+        explicit_binding = True
+        binding_dir = config_dir
+        binding_name = "explicit-host.v1.json"
+    elif case_id == "all_three_colocated_in_explicit_config":
+        explicit_binding = True
+        binding_dir = config_dir
+        selector_dir = config_dir
+        binding_name = "explicit-host.v1.json"
+    elif case_id == "default_binding_in_default_config":
+        explicit_config = False
+        config_dir = binding_dir
+    elif case_id == "default_binding_in_explicit_config":
+        config_dir = binding_dir
+    elif case_id == "default_binding_nested_in_config":
+        explicit_config = False
+        binding_dir = config_dir / ".nested"
+        binding_dir.mkdir(mode=0o755)
+    elif case_id == "config_below_default_binding_1level":
+        explicit_config = False
+        config_dir = binding_dir / "config"
+        config_dir.mkdir(mode=0o755)
+    elif case_id == "config_below_default_binding_2levels":
+        explicit_config = False
+        config_dir = binding_dir / "sub" / "config"
+        config_dir.mkdir(parents=True, mode=0o755)
+    elif case_id == "config_below_explicit_binding_2levels":
+        explicit_binding = True
+        config_dir = binding_dir / "sub" / "config"
+        config_dir.mkdir(parents=True, mode=0o755)
+    elif case_id == "selector_hidden_subdir_default_config":
+        explicit_config = False
+        config_dir = binding_dir / "config"
+        config_dir.mkdir(mode=0o755)
+        selector_dir = config_dir / ".selector"
+        selector_dir.mkdir(mode=0o755)
+    elif case_id == "selector_deep_hidden_subdir_default_config":
+        explicit_config = False
+        config_dir = binding_dir / "config"
+        config_dir.mkdir(mode=0o755)
+        selector_dir = config_dir / ".selector" / "nested"
+        selector_dir.mkdir(parents=True, mode=0o755)
+    elif case_id == "selector_hidden_subdir_explicit_config":
+        selector_dir = config_dir / ".selector"
+        selector_dir.mkdir(mode=0o755)
+    elif case_id == "selector_ordinary_subdir_explicit_config":
+        selector_dir = config_dir / "selector_sub"
+        selector_dir.mkdir(mode=0o755)
+    elif case_id == "selector_deep_ordinary_subdir_explicit_config":
+        selector_dir = config_dir / "selector_sub" / "nested"
+        selector_dir.mkdir(parents=True, mode=0o755)
+    elif case_id == "selector_ordinary_subdir_default_config":
+        explicit_config = False
+        config_dir = binding_dir / "config"
+        config_dir.mkdir(mode=0o755)
+        selector_dir = config_dir / "selector_sub"
+        selector_dir.mkdir(mode=0o755)
+    elif case_id == "explicit_binding_hidden_subdir_explicit_config":
+        explicit_binding = True
+        binding_dir = config_dir / ".ctx"
+        binding_dir.mkdir(mode=0o755)
+        binding_name = "explicit-host.v1.json"
+    elif case_id == "explicit_binding_ordinary_subdir_explicit_config":
+        explicit_binding = True
+        binding_dir = config_dir / "ctx_sub"
+        binding_dir.mkdir(mode=0o755)
+        binding_name = "explicit-host.v1.json"
+    elif case_id == "explicit_binding_deep_subdir_explicit_config":
+        explicit_binding = True
+        binding_dir = config_dir / "ctx_sub" / "deep"
+        binding_dir.mkdir(parents=True, mode=0o755)
+        binding_name = "explicit-host.v1.json"
+    elif case_id == "selector_below_binding_dir":
+        selector_dir = binding_dir / "sel_sub" / "nested"
+        selector_dir.mkdir(parents=True, mode=0o755)
+    elif case_id == "explicit_binding_below_selector_dir":
+        explicit_binding = True
+        binding_dir = selector_dir / "ctx_sub" / "nested"
+        binding_dir.mkdir(parents=True, mode=0o755)
+    elif case_id == "config_below_selector_dir":
+        config_dir = selector_dir / "sub" / "config"
+        config_dir.mkdir(parents=True, mode=0o755)
+    elif case_id == "collision_default_binding_eq_selector":
+        selector_dir = binding_dir
+        selector_name = binding_name
+        config_dir = None
+    elif case_id == "collision_explicit_binding_eq_selector":
+        explicit_binding = True
+        selector_dir = binding_dir
+        selector_name = binding_name
+        config_dir = None
+    elif case_id == "conflict_explicit_config_vs_default_binding":
+        binding_declared_cfg = tmp_path / "other-config"
+    elif case_id == "conflict_explicit_config_vs_explicit_binding":
+        explicit_binding = True
+        binding_declared_cfg = tmp_path / "other-config"
+    elif case_id == "collision_file_vs_descendant_dir":
+        explicit_config = False
+        config_dir = binding_dir / "config"
+        config_dir.mkdir(mode=0o755)
+        selector_dir = config_dir / ".selector" / "nested"
+        selector_dir.mkdir(parents=True, mode=0o755)
+        extra_config_entries = ((".selector", b"file-collides-with-subdir"),)
+    elif case_id == "unoverlayable_system_root_binding":
+        monkeypatch.setattr(host_context, "DEFAULT_PATH", Path("/etc/host.v1.json"))
+        monkeypatch.setattr(host_context, "default_binding_bytes", lambda: b'{"schema":"machinery.host.v1"}')
+        monkeypatch.setattr(config_layer, "default_override_files", lambda: None)
+        with pytest.raises(agy_sandbox.Refused, match=expected_error):
+            agy_sandbox._host_projections({})
+        return
+    elif case_id == "unoverlayable_system_root_selector":
+        monkeypatch.setattr(host_context, "DEFAULT_PATH", tmp_path / "absent.json")
+        monkeypatch.setattr(config_layer, "default_override_files", lambda: None)
+        monkeypatch.setattr(git_credentials, "trusted_selector_bytes", lambda _e: (Path("/tmp/s.yaml"), _LAUNCH_SELECTOR))
+        with pytest.raises(agy_sandbox.Refused, match=expected_error):
+            agy_sandbox._host_projections({git_credentials.SELECTOR_ENV: "/tmp/s.yaml"})
+        return
+    elif case_id == "unoverlayable_system_root_config":
+        monkeypatch.setattr(host_context, "DEFAULT_PATH", tmp_path / "absent.json")
+        monkeypatch.setattr(config_layer, "default_override_files", lambda: (Path("/var/lib"), ()))
+        with pytest.raises(agy_sandbox.Refused, match=expected_error):
+            agy_sandbox._host_projections({})
+        return
+    elif case_id == "unoverlayable_proc_subtree":
+        monkeypatch.setattr(host_context, "DEFAULT_PATH", tmp_path / "absent.json")
+        monkeypatch.setattr(config_layer, "default_override_files", lambda: None)
+        monkeypatch.setattr(
+            git_credentials,
+            "trusted_selector_bytes",
+            lambda _e: (Path("/proc/self/selector.yaml"), _LAUNCH_SELECTOR),
+        )
+        with pytest.raises(agy_sandbox.Refused, match=expected_error):
+            agy_sandbox._host_projections({git_credentials.SELECTOR_ENV: "/proc/self/selector.yaml"})
+        return
+
+    binding_path = binding_dir / binding_name
+    selector_path = selector_dir / selector_name
+    payload_dict: dict[str, object] = {"schema": host_context.SCHEMA, "case": case_id}
+    if binding_declared_cfg is not None:
+        payload_dict["config_dir"] = str(binding_declared_cfg)
+    elif config_dir is not None and not case_id.startswith("default_binding_"):
+        payload_dict["config_dir"] = str(config_dir)
+    binding_bytes = json.dumps(payload_dict, sort_keys=True).encode("utf-8")
+
+    binding_path.write_bytes(binding_bytes)
+    binding_path.chmod(0o644)
+    if selector_path != binding_path:
+        selector_path.write_bytes(_LAUNCH_SELECTOR)
+        selector_path.chmod(0o444)
+    if config_dir is not None and explicit_config:
+        for name, data in extra_config_entries:
+            entry_path = config_dir / name
+            entry_path.write_bytes(data)
+            entry_path.chmod(0o644)
+
+    monkeypatch.setattr(git_credentials, "trusted_selector_bytes", lambda _e: (selector_path, _LAUNCH_SELECTOR))
+    env: dict[str, str] = {git_credentials.SELECTOR_ENV: str(selector_path)}
+    if explicit_binding:
+        monkeypatch.setattr(host_context, "DEFAULT_PATH", tmp_path / "absent-default.json")
+        env[host_context.CONTEXT_ENV] = str(binding_path)
+        if root_explicit_binding:
+            st = os.lstat(binding_path)
+            _install_stat_simulator(monkeypatch, {(st.st_dev, st.st_ino): (0, None)})
+    else:
+        monkeypatch.setattr(host_context, "DEFAULT_PATH", binding_path)
+        monkeypatch.setattr(host_context, "default_binding_bytes", lambda: binding_bytes)
+
+    if config_dir is not None and explicit_config:
+        env[config_layer.CONFIG_DIR_ENV] = str(config_dir)
+    elif config_dir is not None:
+        monkeypatch.setattr(config_layer, "default_override_files", lambda: (config_dir, extra_config_entries))
+    else:
+        monkeypatch.setattr(config_layer, "default_override_files", lambda: None)
+
+    if expected_outcome == "refused":
+        assert expected_error is not None
+        with pytest.raises(agy_sandbox.Refused, match=expected_error):
+            agy_sandbox._host_projections(env)
+        return
+
+    argv, descriptors = agy_sandbox._host_projections(env)
+    try:
+        ops = _mount_ops(argv)
+        _assert_zero_host_sibling_binds(ops)
+        tmpfs_targets = [Path(op[1]) for op in ops if op[0] == "--tmpfs"]
+        remount_targets = [Path(op[1]) for op in ops if op[0] == "--remount-ro"]
+        bind_data = {op[2]: int(op[1]) for op in ops if op[0] == "--ro-bind-data"}
+
+        expected_dirs = {binding_dir, selector_dir}
+        if config_dir is not None:
+            expected_dirs.add(config_dir)
+        assert set(tmpfs_targets) == expected_dirs
+        assert set(remount_targets) == expected_dirs
+
+        # Invariant: every ancestor tmpfs precedes its descendant tmpfs, and every descendant remount-ro
+        # precedes its ancestor remount-ro; all mounts precede all remount-ro operations.
+        last_mount = max(i for i, op in enumerate(ops) if op[0] in ("--tmpfs", "--dir", "--ro-bind-data"))
+        first_remount = min(i for i, op in enumerate(ops) if op[0] == "--remount-ro")
+        assert last_mount < first_remount
+        for anc in tmpfs_targets:
+            for desc in tmpfs_targets:
+                if anc != desc and desc.is_relative_to(anc):
+                    assert tmpfs_targets.index(anc) < tmpfs_targets.index(desc)
+                    assert remount_targets.index(desc) < remount_targets.index(anc)
+
+        assert os.pread(bind_data[str(binding_path)], 65536, 0) == binding_bytes
+        assert os.pread(bind_data[str(selector_path)], 65536, 0) == _LAUNCH_SELECTOR
+        if config_dir is not None:
+            assert os.pread(bind_data[str(config_dir / "review_budget_policy.yaml")], 65536, 0) == _LAUNCH_CFG
+    finally:
+        for fd in descriptors:
+            os.close(fd)
+
+
+_ACCOUNT_OVERLAP_CASES: list[tuple[str, str | None]] = [
+    # Worktree & Git directory overlaps (R2 F4 + full worktree/git class)
+    ("separate_root_binding_parent_contains_worktree", "host_projection_overlaps_worktree"),
+    ("separate_user_binding_parent_contains_worktree", "host_projection_overlaps_worktree"),
+    ("binding_parent_equals_worktree", "host_projection_overlaps_worktree"),
+    ("binding_inside_worktree", "host_projection_overlaps_worktree"),
+    ("worktree_via_symlink_under_binding_parent", "host_projection_overlaps_worktree"),
+    ("binding_parent_contains_cwd_without_worktree_arg", "host_projection_overlaps_worktree"),
+    ("binding_parent_contains_add_dir_flag", "host_projection_overlaps_worktree"),
+    ("binding_parent_contains_placed_worktree_env", "host_projection_overlaps_worktree"),
+    ("binding_parent_contains_linked_worktree_commondir", "host_projection_overlaps_git_dir"),
+    ("binding_parent_equals_linked_worktree_gitdir", "host_projection_overlaps_git_dir"),
+    ("binding_parent_inside_git_dir", "host_projection_overlaps_git_dir"),
+    ("binding_parent_contains_product_root_env", "host_projection_overlaps_worktree"),
+    ("binding_parent_contains_binding_repo_root", "host_projection_overlaps_worktree"),
+    # State root overlaps
+    ("binding_parent_contains_state_root", "host_projection_overlaps_state_root"),
+    ("binding_parent_inside_state_root", "host_projection_overlaps_state_root"),
+    # Account-home & AGY state target overlaps (mount-order collision with --tmpfs account_home / --bind-fd target)
+    ("binding_parent_contains_account_home", "host_projection_overlaps_account_home"),
+    ("binding_parent_inside_account_home", "host_projection_overlaps_account_home"),
+    ("binding_parent_equals_user_home_masking_agy_target", "host_projection_overlaps_agy_state"),
+    ("binding_parent_inside_agy_state_target", "host_projection_overlaps_agy_state"),
+    # Runtime paths (canary interpreter, command binary, --log-file, TMPDIR, LU_TASK_SCRATCH)
+    ("binding_parent_contains_canary_interpreter", "host_projection_overlaps_runtime"),
+    ("binding_parent_contains_command_binary", "host_projection_overlaps_runtime"),
+    ("binding_parent_contains_log_file", "host_projection_overlaps_runtime"),
+    ("binding_parent_contains_tmpdir", "host_projection_overlaps_runtime"),
+    ("binding_parent_contains_task_scratch", "host_projection_overlaps_runtime"),
+    # Positive control: disjoint layout succeeds with safe mount order in _account_argv
+    ("disjoint_valid_layout_launches_with_safe_mount_order", None),
+]
+
+
+@pytest.mark.parametrize(
+    ("case_id", "expected_error"),
+    _ACCOUNT_OVERLAP_CASES,
+    ids=[case_id for case_id, _ in _ACCOUNT_OVERLAP_CASES],
+)
+def test_account_projection_overlap_matrix(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    case_id: str,
+    expected_error: str | None,
+) -> None:
+    """Defect class (R2 F4 + invariant (b)): a host-projection tmpfs in ``_account_argv`` masks the
+    dispatched worktree, its linked/shared Git dirs, repo roots, state root, account home, AGY state
+    target, canary interpreter, command binary, log file, or scratch dirs, or leaks descriptors on
+    refusal, or emits unsafe mount order relative to ``--bind-fd`` / ``--tmpfs account_home``."""
+    from types import SimpleNamespace
+
+    # Set up a real bound account b home + login so real _account_argv runs end-to-end.
+    home_a = tmp_path / "home-a"
+    (home_a / ".gemini" / "antigravity-cli").mkdir(parents=True)
+    acct_b = home_a / "agy-b"
+    acct_b_state = acct_b / ".gemini" / "antigravity-cli"
+    acct_b_state.mkdir(parents=True)
+    acct_b.chmod(0o700)
+    login = acct_b_state / "antigravity-oauth-token"
+    login.write_bytes(b"fixture-login-b")
+    login.chmod(0o600)
+    accounts_file = tmp_path / "agy_accounts.json"
+    accounts_file.write_text(
+        json.dumps({"schema_version": 1, "accounts": {"b": {"agy_home": str(acct_b)}}}),
+        encoding="utf-8",
+    )
+    accounts_file.chmod(0o600)
+
+    # Set up a real primary repo + linked git worktree structure (no subprocess needed).
+    primary_repo = tmp_path / "primary-repo"
+    common_git = primary_repo / ".git"
+    linked_gitdir = common_git / "worktrees" / "wt1"
+    linked_gitdir.mkdir(parents=True)
+    (linked_gitdir / "commondir").write_text("../..\n", encoding="utf-8")
+    (linked_gitdir / "HEAD").write_text("ref: refs/heads/main\n", encoding="utf-8")
+
+    deploy_dir = tmp_path / "deploy"
+    deploy_dir.mkdir(mode=0o755)
+    worktree: Path | None = deploy_dir / "worktree"
+    assert worktree is not None
+    worktree.mkdir(mode=0o755)
+    (worktree / ".git").write_text(f"gitdir: {linked_gitdir}\n", encoding="utf-8")
+
+    state_root = tmp_path / "state"
+    state_root.mkdir(mode=0o700)
+    safe_cwd = tmp_path / "safe-cwd"
+    safe_cwd.mkdir(mode=0o755)
+    log_dir = tmp_path / "logs"
+    log_dir.mkdir(mode=0o755)
+    fake_bin_dir = tmp_path / "bin-root"
+    fake_bin_dir.mkdir(mode=0o755)
+    fake_bin = fake_bin_dir / "agy"
+    fake_bin.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    fake_bin.chmod(0o755)
+
+    monkeypatch.setattr(host_context, "DEFAULT_PATH", tmp_path / "absent-default.json")
+    monkeypatch.setattr(agy_sandbox, "account_unavailable", lambda: None)
+
+    env: dict[str, str] = {
+        "HOME": str(home_a),
+        "LU_AGY_ACCOUNTS_FILE": str(accounts_file),
+        "PATH": os.environ.get("PATH", os.defpath),
+    }
+    command: list[str] = [str(fake_bin), "--log-file", str(log_dir / "task.log")]
+    cwd: Path = safe_cwd
+    binding_dir = tmp_path / "separate-binding"
+    binding_dir.mkdir(mode=0o755)
+    binding_payload: dict[str, object] = {"schema": host_context.SCHEMA, "state_root": str(state_root)}
+    simulate_root_binding = False
+
+    if case_id == "separate_root_binding_parent_contains_worktree":
+        binding_dir = deploy_dir
+        simulate_root_binding = True
+    elif case_id == "separate_user_binding_parent_contains_worktree":
+        binding_dir = deploy_dir
+    elif case_id == "binding_parent_equals_worktree":
+        binding_dir = worktree
+    elif case_id == "binding_inside_worktree":
+        binding_dir = worktree / "nested-cfg"
+        binding_dir.mkdir(mode=0o755)
+    elif case_id == "worktree_via_symlink_under_binding_parent":
+        binding_dir = deploy_dir
+        wt_link = tmp_path / "wt-link"
+        wt_link.symlink_to(worktree)
+        worktree = wt_link
+    elif case_id == "binding_parent_contains_cwd_without_worktree_arg":
+        binding_dir = deploy_dir
+        cwd = worktree
+        worktree = None
+    elif case_id == "binding_parent_contains_add_dir_flag":
+        binding_dir = deploy_dir
+        command = [str(fake_bin), "--add-dir", str(worktree)]
+        worktree = None
+    elif case_id == "binding_parent_contains_placed_worktree_env":
+        binding_dir = deploy_dir
+        env["LU_PLACED_WORKTREE"] = str(worktree)
+        worktree = None
+    elif case_id == "binding_parent_contains_linked_worktree_commondir":
+        binding_dir = primary_repo
+    elif case_id == "binding_parent_equals_linked_worktree_gitdir":
+        binding_dir = linked_gitdir
+    elif case_id == "binding_parent_inside_git_dir":
+        binding_dir = common_git / "custom-sub"
+        binding_dir.mkdir(mode=0o755)
+    elif case_id == "binding_parent_contains_product_root_env":
+        prod_parent = tmp_path / "prod-parent"
+        prod_dir = prod_parent / "product"
+        prod_dir.mkdir(parents=True, mode=0o755)
+        env["LU_PRODUCT_ROOT"] = str(prod_dir)
+        binding_dir = prod_parent
+    elif case_id == "binding_parent_contains_binding_repo_root":
+        repo_parent = tmp_path / "repo-parent"
+        repo_dir = repo_parent / "machinery"
+        repo_dir.mkdir(parents=True, mode=0o755)
+        binding_payload["repos"] = {"machinery": str(repo_dir)}
+        binding_dir = repo_parent
+    elif case_id == "binding_parent_contains_state_root":
+        state_parent = tmp_path / "state-parent"
+        nested_state = state_parent / "state"
+        nested_state.mkdir(parents=True, mode=0o755)
+        binding_payload["state_root"] = str(nested_state)
+        binding_dir = state_parent
+    elif case_id == "binding_parent_inside_state_root":
+        binding_dir = state_root / "sub"
+        binding_dir.mkdir(mode=0o755)
+    elif case_id == "binding_parent_contains_account_home":
+        binding_dir = home_a
+    elif case_id == "binding_parent_inside_account_home":
+        binding_dir = acct_b / "sub"
+        binding_dir.mkdir(mode=0o755)
+    elif case_id == "binding_parent_equals_user_home_masking_agy_target":
+        binding_dir = home_a / ".gemini"
+    elif case_id == "binding_parent_inside_agy_state_target":
+        binding_dir = home_a / ".gemini" / "antigravity-cli" / "sub"
+        binding_dir.mkdir(mode=0o755)
+    elif case_id == "binding_parent_contains_canary_interpreter":
+        fake_venv_parent = tmp_path / "venv-parent"
+        fake_py = fake_venv_parent / "venv" / "bin" / "python"
+        fake_py.parent.mkdir(parents=True, mode=0o755)
+        fake_py.write_text("", encoding="utf-8")
+        monkeypatch.setattr(sys, "executable", str(fake_py))
+        binding_dir = fake_venv_parent
+    elif case_id == "binding_parent_contains_command_binary":
+        binding_dir = fake_bin_dir
+    elif case_id == "binding_parent_contains_log_file":
+        binding_dir = log_dir
+    elif case_id == "binding_parent_contains_tmpdir":
+        scratch_parent = tmp_path / "tmp-parent"
+        scratch_dir = scratch_parent / "tmpdir"
+        scratch_dir.mkdir(parents=True, mode=0o755)
+        env["TMPDIR"] = str(scratch_dir)
+        binding_dir = scratch_parent
+    elif case_id == "binding_parent_contains_task_scratch":
+        scratch_parent = tmp_path / "task-scratch-parent"
+        scratch_dir = scratch_parent / "scratch"
+        scratch_dir.mkdir(parents=True, mode=0o755)
+        env["LU_TASK_SCRATCH"] = str(scratch_dir)
+        binding_dir = scratch_parent
+
+    binding = binding_dir / "host.v1.json"
+    binding.write_bytes(json.dumps(binding_payload, sort_keys=True).encode("utf-8"))
+    binding.chmod(0o644)
+    env[host_context.CONTEXT_ENV] = str(binding)
+
+    if simulate_root_binding:
+        st = os.lstat(binding)
+        _install_stat_simulator(monkeypatch, {(st.st_dev, st.st_ino): (0, None)})
+
+    # Track every descriptor opened during _account_argv to prove zero leaks on refusal.
+    created_fds: list[int] = []
+    real_data_descriptor = agy_sandbox._data_descriptor
+
+    def tracking_data_descriptor(data: bytes) -> int:
+        fd = real_data_descriptor(data)
+        created_fds.append(fd)
+        return fd
+
+    monkeypatch.setattr(agy_sandbox, "_data_descriptor", tracking_data_descriptor)
+
+    if expected_error is not None:
+        with pytest.raises(agy_sandbox.Refused, match=expected_error):
+            agy_sandbox._account_argv("b", command, env, worktree=worktree, cwd=cwd)
+        for fd in created_fds:
+            with pytest.raises(OSError) as closed_err:
+                os.fstat(fd)
+            assert closed_err.value.errno == errno.EBADF
+        return
+
+    # Positive control: verify account_write_launcher passes --worktree and _account_argv mount order is safe.
+    launcher_argv = agy_sandbox.account_write_launcher(
+        SimpleNamespace(agy_account="b", worktree=worktree),
+        command,
+    )
+    assert "--worktree" in launcher_argv
+    assert launcher_argv[launcher_argv.index("--worktree") + 1] == str(worktree)
+
+    bwrap_argv, descriptors = agy_sandbox._account_argv("b", command, env, worktree=worktree, cwd=cwd)
+    try:
+        dev_bind_idx = bwrap_argv.index("--dev-bind")
+        proj_tmpfs_idx = bwrap_argv.index("--tmpfs")
+        proj_remount_idx = bwrap_argv.index("--remount-ro")
+        bind_fd_idx = bwrap_argv.index("--bind-fd")
+        acct_tmpfs_idx = bwrap_argv.index("--tmpfs", bind_fd_idx)
+        proc_idx = bwrap_argv.index("--proc")
+        assert dev_bind_idx < proj_tmpfs_idx < proj_remount_idx < bind_fd_idx < acct_tmpfs_idx < proc_idx
+        assert bwrap_argv[proj_tmpfs_idx + 1] == str(binding_dir)
+        assert bwrap_argv[acct_tmpfs_idx + 1] == str(acct_b)
+        assert bwrap_argv[bind_fd_idx + 2] == str(home_a / ".gemini" / "antigravity-cli")
+    finally:
+        for fd in descriptors:
+            os.close(fd)

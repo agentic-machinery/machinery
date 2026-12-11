@@ -328,9 +328,18 @@ def test_account_write_shows_host_binding_and_selector_as_checked_read_only_copi
     monkeypatch.setattr(host_context, "DEFAULT_PATH", tmp_path / "absent.json")
     with pytest.raises(agy_sandbox.Refused, match="fleet_selector_unprojectable"):
         agy_sandbox._host_projections(env)
-    # No binding on the host and no selector named, or a binding the caller names itself: nothing is projected.
+    # No binding on the host and no selector named: nothing is projected.
     assert agy_sandbox._host_projections({}) == ([], [])
-    assert agy_sandbox._host_projections({host_context.CONTEXT_ENV: str(default)}) == ([], [])
+    # An explicit binding named by the caller is projected read-only onto a private tmpfs without host siblings (#2518).
+    explicit_argv, explicit_fds = agy_sandbox._host_projections({host_context.CONTEXT_ENV: str(default)})
+    try:
+        assert "--tmpfs" in explicit_argv and str(selector_dir) in explicit_argv
+        assert "--remount-ro" in explicit_argv and "--ro-bind-data" in explicit_argv
+        assert str(default) in explicit_argv
+        assert all(flag not in explicit_argv for flag in ("--dev-bind", "--dev-bind-try", "--bind", "--ro-bind", "--symlink"))
+    finally:
+        for fd in explicit_fds:
+            os.close(fd)
 
     # Bytes that passed the root checks (faked here: a test cannot own a root file) are bound read-only, and the
     # unchanged readers accept them inside the namespace.
