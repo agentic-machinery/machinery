@@ -1279,7 +1279,7 @@ class _Expander:
                 self.negated = True
             if tok in _COMPOUND_OPENERS:
                 self.frames.append("case" if tok == "case" else "compound")
-                if tok in ("for", "select", "case"):
+                if tok in ("for", "select"):
                     header = tok
                     if tok == "select":
                         self._forget("REPLY")
@@ -1374,12 +1374,11 @@ class _Expander:
         ]
         if self.timed:
             self.refusal = _timed_refusal(words)
-        if header in ("for", "select"):
+        if header:
             self._forget_leading_names(argv_raw)
         for tok in argv_raw[:lead]:  # ``S=x cmd``: cmd's environment, never a binding
             self._forget(_ASSIGN_RE.match(tok).group(1))
-        in_arith = any(frame.startswith("arith:") for frame in self.frames)
-        if in_arith:
+        if any(frame.startswith("arith:") for frame in self.frames):
             unmasked_body = [tok.translate(_UNMASK) for tok in body]
             if any(_has_arith_mutation(tok) for tok in unmasked_body):
                 for tok in unmasked_body:
@@ -1387,16 +1386,12 @@ class _Expander:
                         self._forget(match.group(0))
         if any(frame.startswith(("paren:", "arith:")) for frame in self.frames):
             self._forget_leading_names(argv_raw[lead:])
-        is_non_command = bool(header) or in_arith or (
-            bool(self.frames) and self.frames[-1] == "case" and next_op == ")"
-        )
         can_bind = lead == 0 and not has_redirects
         self._command_effects(
             argv_raw[lead:],
             [words[idx] for idx in argv_indices[lead:]],
             unconditional=unconditional and can_bind,
             chained=chained and can_bind,
-            is_non_command=is_non_command,
         )
         return words
 
@@ -1407,7 +1402,6 @@ class _Expander:
         *,
         unconditional: bool,
         chained: bool,
-        is_non_command: bool = False,
     ) -> None:
         """Apply a command's variable side-effects on redirect-free, prefix-free argv (#2497).
 
@@ -1415,7 +1409,7 @@ class _Expander:
         ``typeset``/``local``, every opaque builtin, and every dynamic command word that does not
         resolve to a known plain executable path containing ``/`` whose basename is not a wrapper.
         """
-        if not argv_raw or is_non_command:
+        if not argv_raw:
             return
         if self.timed:
             self._opaque()

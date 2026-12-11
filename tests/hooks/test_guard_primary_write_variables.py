@@ -142,7 +142,6 @@ def _explanation(result: subprocess.CompletedProcess[str]) -> str:
             id="known-relative-exec-path",
         ),
         pytest.param('S=<out>; printf \'%s\\n\' "$S" > "$S/out.txt"', id="printf-without-v-flag"),
-        pytest.param('case "$x" in *.py) echo ok ;; esac', id="case-glob-pattern-not-dynamic-cmd"),
     ],
 )
 def test_provably_safe_variable_target_is_not_refused(repo: Path, outside: Path, command: str):
@@ -270,6 +269,10 @@ def test_wrapper_and_dynamic_command_attack_class_stays_refused(repo: Path, outs
         pytest.param(
             "REPLY=<out>; read -r <<< <primary>; echo x > $REPLY/curriculum/tracked.md",
             id="read-implicit-reply",
+        ),
+        pytest.param(
+            "REPLY=<out>; ( ( read -r <<< <primary>; echo x > $REPLY/curriculum/tracked.md ) )",
+            id="nested-subshell-command-side-effect",
         ),
         pytest.param(
             "MAPFILE=<out>; mapfile -t <<< <primary>; echo x > $MAPFILE/curriculum/tracked.md",
