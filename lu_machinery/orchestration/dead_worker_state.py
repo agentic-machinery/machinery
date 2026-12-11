@@ -118,6 +118,13 @@ def worker_liveness(
 
         if namespace != INITIAL_PID_NAMESPACE or view != namespace:
             return None
+        # The dispatcher that captured the admission hold spawned the supervisor in place, so pid and
+        # process_start come from its PID view; from any other view they name another process (#2502).
+        hold = record.get("admission_hold")
+        if isinstance(hold, dict) and "owner_identity" in hold:
+            launcher = hold["owner_identity"]
+            if not isinstance(launcher, dict) or launcher.get("pid_namespace") != namespace:
+                return None
         expected = record.get("process_start")
         actual = _identity(pid)
         if isinstance(expected, str) and expected and actual is not None:

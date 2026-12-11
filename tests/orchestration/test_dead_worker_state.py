@@ -115,6 +115,32 @@ def test_missing_same_namespace_process_is_dead(proc, schema, process_start):
     assert d.worker_liveness(record) is False
 
 
+@pytest.mark.parametrize("launched_in,expected", [
+    ("pid:[4026532999]", None),  # an AGY author's dispatcher inside bwrap --unshare-pid
+    (None, None),  # the launcher's namespace was unreadable
+    ("malformed", None),  # owner_identity is not an identity object
+    (d.INITIAL_PID_NAMESPACE, False),  # host launch: death is still proven
+])
+@pytest.mark.parametrize("pid,observed", [(123, "boot:101"), (999_999_998, None)])
+def test_v2_supervisor_pid_from_another_launch_namespace_is_unknown_to_host_reader(
+    proc, monkeypatch, launched_in, expected, pid, observed
+):
+    """Defect class: a host reader settles a live supervisor as crashed by reading its sandbox-local PID.
+
+    A review dispatched from inside a PID-namespaced sandbox records the supervisor's PID and start as that
+    sandbox sees them (#2502). In the host's /proc that PID is absent or another process, which must not
+    count as proof of death.
+    """
+    from lu_machinery.dispatcher import worker
+
+    monkeypatch.setattr(worker, "_identity", lambda _pid: observed)
+    owner = "unverifiable" if launched_in == "malformed" else {**_record()["worker_identity"],
+                                                               "pid_namespace": launched_in}
+    record = {"schema_version": 2, "pid": pid, "process_start": "boot:100",
+              "admission_hold": {"run_nonce": "run", "owner_pid": 7, "owner_identity": owner}}
+    assert d.worker_liveness(record) is expected
+
+
 def test_legacy_record_is_unknown_in_foreign_namespace(proc):
     link = proc / "self" / "ns" / "pid"
     link.unlink()
