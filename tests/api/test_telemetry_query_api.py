@@ -865,3 +865,106 @@ assert.match(deployUnknownHtml, /data-label="Failed" class="muted">unknown<\/td>
         timeout=30,
     )
     assert ran.returncode == 0, ran.stdout + ran.stderr
+
+
+def test_telemetry_servers_endpoint_and_ui_isolate_fixtures_redact_instances_and_keep_unknown(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Defect class: /api/telemetry/v1/servers leaks raw Prometheus instance/host labels, contacts live
+    Prometheus from a fixture context, drops the second server slot, or coerces missing host metrics to 0."""
+    # 1. Fixture context without monkeypatch never contacts live Prometheus and returns unknown slots.
+    app = create_app(fixture_context(tmp_path), lifespan=_no_lifespan, product=ProductContribution())
+    with _client(app) as client:
+        iso = client.get("/api/telemetry/v1/servers")
+        assert iso.status_code == 200
+        assert iso.headers["cache-control"] == "no-store"
+        iso_body = iso.json()
+        assert iso_body["availability"] == "unknown"
+        assert iso_body["reason"] == "isolated_context"
+        assert [s["server_key"] for s in iso_body["result"]["servers"]] == ["main", "second"]
+        assert all(s["load_1m"] is None and s["memory"] is None and s["disk_root"] is None for s in iso_body["result"]["servers"])
+
+    # 2. Live Prometheus vector with node + node_remote: populates main and second server, drops raw instance/host.
+    ts = 1796985000.0
+    sample_metrics = [
+        {"metric": {"__name__": "up", "job": "node", "instance": "secret-main.internal:9100"}, "value": [ts, "1"]},
+        {"metric": {"__name__": "node_load1", "job": "node", "instance": "secret-main.internal:9100"}, "value": [ts, "2.5"]},
+        {"metric": {"__name__": "node_load5", "job": "node", "instance": "secret-main.internal:9100"}, "value": [ts, "2.1"]},
+        {"metric": {"__name__": "node_memory_MemTotal_bytes", "job": "node", "instance": "secret-main.internal:9100"}, "value": [ts, str(32 * 1024**3)]},
+        {"metric": {"__name__": "node_memory_MemAvailable_bytes", "job": "node", "instance": "secret-main.internal:9100"}, "value": [ts, str(24 * 1024**3)]},
+        {"metric": {"__name__": "up", "job": "node_remote", "instance": "10.99.88.77:9100", "host": "secret-second"}, "value": [ts, "1"]},
+        {"metric": {"__name__": "node_load1", "job": "node_remote", "instance": "10.99.88.77:9100", "host": "secret-second"}, "value": [ts, "0.15"]},
+        {"metric": {"__name__": "node_memory_MemTotal_bytes", "job": "node_remote", "instance": "10.99.88.77:9100", "host": "secret-second"}, "value": [ts, str(32 * 1024**3)]},
+        {"metric": {"__name__": "node_memory_MemAvailable_bytes", "job": "node_remote", "instance": "10.99.88.77:9100", "host": "secret-second"}, "value": [ts, str(30 * 1024**3)]},
+    ]
+    sample_fs = [
+        {"metric": {"__name__": "node_filesystem_size_bytes", "job": "node", "instance": "secret-main.internal:9100", "mountpoint": "/"}, "value": [ts, str(300 * 1024**3)]},
+        {"metric": {"__name__": "node_filesystem_avail_bytes", "job": "node", "instance": "secret-main.internal:9100", "mountpoint": "/"}, "value": [ts, str(75 * 1024**3)]},
+        # Second server missing avail -> disk_root stays None (unknown), never 0.
+        {"metric": {"__name__": "node_filesystem_size_bytes", "job": "node_remote", "instance": "10.99.88.77:9100", "mountpoint": "/"}, "value": [ts, str(300 * 1024**3)]},
+    ]
+    sample_cpus = [
+        {"metric": {"job": "node", "instance": "secret-main.internal:9100"}, "value": [ts, "16"]},
+        {"metric": {"job": "node_remote", "instance": "10.99.88.77:9100"}, "value": [ts, "16"]},
+    ]
+
+    def fake_prom(query: str) -> list[dict[str, object]]:
+        if "node_cpu_seconds_total" in query:
+            return sample_cpus
+        if "node_filesystem_" in query:
+            return sample_fs
+        return sample_metrics
+
+    monkeypatch.setattr(telemetry_router, "_prometheus_vector", fake_prom)
+    with _client(app) as client:
+        resp = client.get("/api/telemetry/v1/servers")
+        assert resp.status_code == 200
+        raw_text = resp.text
+        for secret in ("secret-main", "secret-second", "10.99.88.77"):
+            assert secret not in raw_text
+        body = resp.json()
+        assert body["availability"] == "ok"
+        main_s, second_s = body["result"]["servers"]
+        assert main_s["label"] == "Main server" and main_s["load_1m"] == 2.5 and main_s["cpus"] == 16
+        assert main_s["memory"]["used_pct"] == 25.0
+        assert main_s["disk_root"]["used_pct"] == 75.0
+        assert second_s["label"] == "Second server" and second_s["load_1m"] == 0.15 and second_s["load_5m"] is None
+        assert second_s["disk_root"] is None
+
+    # 3. UI renderServers renders both servers side-by-side, keeps missing disk as unknown, and attributes tasks per host.
+    dashboards = machinery_path("api/dashboards")
+    node_script = r"""
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const path = require('node:path');
+const M = require(process.argv[1]);
+const html = fs.readFileSync(path.join(path.dirname(process.argv[1]), 'telemetry.html'), 'utf8');
+const marker = '<script src="/machinery.js"></script>';
+const after = html.slice(html.indexOf(marker) + marker.length);
+const inline = after.slice(after.indexOf('<script>') + '<script>'.length, after.indexOf('</script>'));
+const body = inline.slice(0, inline.indexOf('\nbindTelemetryPage();'));
+const ui = new Function('Machinery', body + '\nreturn {renderServers};')(M);
+const serversDoc = JSON.parse(process.argv[2]);
+const tasksDoc = {result: {host_ids: ['host-main', 'host-second'], tasks_truncated: false, tasks: [
+  {task_id: 't1', host_id: 'host-main'}, {task_id: 't2', host_id: 'host-second'}, {task_id: 't3', host_id: 'unknown'},
+]}};
+const capDoc = {result: {settlements_by_host: {'host-main': 10, 'host-second': 2, unknown: 4}}};
+const errDoc = {result: {events_by_host: {'host-main': 40, 'host-second': 6}}};
+const rendered = ui.renderServers(serversDoc, null, tasksDoc, capDoc, errDoc);
+assert.match(rendered, /Main server/);
+assert.match(rendered, /Second server/);
+assert.match(rendered, /prometheus:node_remote/);
+assert.match(rendered, /2\.50 \(1m\) \/ 2\.10 \(5m\) · 16 CPUs/);
+assert.match(rendered, /Root disk \(\/\)<\/span><span class="muted">unknown<\/span>/);
+assert.match(rendered, /host-second/);
+assert.match(rendered, /unknown \(unattributed\)/);
+assert.match(rendered, /data-filter-host="host-second"/);
+"""
+    ran = subprocess.run(
+        ["node", "-e", node_script, str(dashboards / "machinery.js"), json.dumps(body)],
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=30,
+    )
+    assert ran.returncode == 0, ran.stdout + ran.stderr
