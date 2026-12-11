@@ -92,7 +92,7 @@ def _row(budget: dict, lane: str = "codex") -> dict:
 
 def test_policy_reads_codex_allowlist_from_config():
     assert POLICY.path.name == "credit_lanes.yaml"
-    assert POLICY.lane_models("codex") == (CURRENT_SOL, "gpt-6-luna")
+    assert POLICY.lane_models("codex") == (CURRENT_SOL, "gpt-6-luna", "gpt-6.3-astra")
     assert POLICY.lane_models("codex:b") == (CURRENT_SOL, "gpt-6-luna")
     assert POLICY.allowed_models == credit_lane.DEFAULT_ALLOWED_MODELS
     assert POLICY.lane_models("claude") is None
@@ -102,6 +102,25 @@ def test_policy_reads_codex_allowlist_from_config():
         POLICY.rate_limit_window_s,
         POLICY.reset_hold_hours,
     ) == (10.0, 900.0, 3600.0, 48.0)
+
+
+def test_astra63_credit_allowlist_is_scoped_to_codex_account_a_only():
+    """Defect class (#2542): gpt-6.3-astra missing from codex:a credit allowlist or leaked onto unconfirmed codex:b."""
+    assert "gpt-6.3-astra" in POLICY.lane_models("codex")
+    assert "gpt-6.3-astra" not in POLICY.lane_models("codex:b")
+    assert "gpt-6.2-astra" not in POLICY.lane_models("codex")
+    assert "gpt-6.2-astra" not in POLICY.lane_models("codex:b")
+    codex_a_state = credit_lane.lane_credit_state("codex", _codex(), POLICY, now=NOW)
+    codex_b_state = credit_lane.lane_credit_state("codex:b", _codex(), POLICY, now=NOW)
+    assert credit_lane.published_credit_relief("codex", codex_a_state, "gpt-6.3-astra", policy=POLICY, now=NOW)[
+        "model_allowed"
+    ] is True
+    assert credit_lane.published_credit_relief("codex:b", codex_b_state, "gpt-6.3-astra", policy=POLICY, now=NOW)[
+        "model_allowed"
+    ] is False
+    assert credit_lane.published_credit_relief("codex", codex_a_state, "gpt-6.2-astra", policy=POLICY, now=NOW)[
+        "model_allowed"
+    ] is False
 
 
 def test_policy_allowlist_names_active_catalog_models():
@@ -202,7 +221,7 @@ def test_missing_policy_file_raises(tmp_path):
 def test_state_machine(overrides, expected):
     state = credit_lane.lane_credit_state("codex", _codex(**overrides), POLICY, now=NOW)
     assert state["state"] == expected, state
-    assert state["allowed_models"] == [CURRENT_SOL, "gpt-6-luna"]
+    assert state["allowed_models"] == [CURRENT_SOL, "gpt-6-luna", "gpt-6.3-astra"]
     if expected == credit_lane.CREDIT_BALANCE_PRESENT:
         assert state["reason"].endswith("draw not verified by the router")
         assert state["credit_balance"] == 62500.0
@@ -614,7 +633,7 @@ def test_credit_balance_codex_is_usable_and_labelled_without_claiming_a_draw():
     assert row["status"] == credit_lane.CREDIT_BALANCE_PRESENT
     assert row["remaining_pct"] == 1.0
     assert (
-        f"credit balance present (62500; draw not verified by the router; models {CURRENT_SOL}, gpt-6-luna only)"
+        f"credit balance present (62500; draw not verified by the router; models {CURRENT_SOL}, gpt-6-luna, gpt-6.3-astra only)"
         in row["notes"]
     )
     assert row["credit"]["evidence"] == {
@@ -787,15 +806,15 @@ def test_bad_policy_keeps_other_router_rows_and_codex_plan_state(bad_policy):
     codex = rows["codex"]
     assert (codex["status"], codex["avoid"]) == ("near_cap", True)
     assert codex["credit"]["state"] == credit_lane.POLICY_ERROR
-    assert codex["credit"]["allowed_models"] == [CURRENT_SOL, "gpt-6-luna"]
+    assert codex["credit"]["allowed_models"] == [CURRENT_SOL, "gpt-6-luna", "gpt-6.3-astra"]
     assert "policy_error: credit-lane policy unreadable" in codex["notes"]
     warning = next(w for w in report["recommendation"]["warnings"] if "credit-lane policy unreadable" in w)
     assert str(bad_policy) in warning
-    assert f"codex keeps its plan state and dispatch admits only {CURRENT_SOL}, gpt-6-luna" in warning
+    assert f"codex keeps its plan state and dispatch admits only {CURRENT_SOL}, gpt-6-luna, gpt-6.3-astra" in warning
     assert warning.endswith("other lanes unaffected")
     human = capacity_pick.format_human(report)
     assert "credit lane codex: policy_error (credit-lane policy unreadable" in human
-    assert f"| dispatch admits only {CURRENT_SOL}, gpt-6-luna" in human
+    assert f"| dispatch admits only {CURRENT_SOL}, gpt-6-luna, gpt-6.3-astra" in human
     assert "cursor" in report["cooler_lanes"] and "codex" not in report["cooler_lanes"]
     assert "grok" not in report["cooler_lanes"]
 
@@ -1163,7 +1182,7 @@ def test_published_credit_relief_receipt_for_a_fresh_present_state():
     receipt = credit_lane.published_credit_relief("codex", _published(), CURRENT_SOL, policy=POLICY, now=NOW)
     assert receipt["state"] == _PRESENT
     assert receipt["model_allowed"] is True
-    assert receipt["allowed_models"] == [CURRENT_SOL, "gpt-6-luna"]
+    assert receipt["allowed_models"] == [CURRENT_SOL, "gpt-6-luna", "gpt-6.3-astra"]
     assert receipt["draw"] == credit_lane.DRAW_NOT_VERIFIED
     assert receipt["evidence"]["credit_fetched_at"] == "2026-10-02T16:59:00Z"
     off = credit_lane.published_credit_relief("codex", _published(), "gpt-5.5", policy=POLICY, now=NOW)
@@ -1507,7 +1526,7 @@ def test_model_change_against_identical_credit_evidence():
     allowed = _facts(info, model=CURRENT_SOL)
     forbidden = _facts(info, model="gpt-5-codex")
     assert inventory.covered_by == allowed.covered_by == ("credits",)
-    assert inventory.credit_models == (CURRENT_SOL, "gpt-6-luna")
+    assert inventory.credit_models == (CURRENT_SOL, "gpt-6-luna", "gpt-6.3-astra")
     assert inventory.model_permission is None
     assert forbidden.covered_by == () and forbidden.uncovered is True
     assert forbidden.capacity == credit_lane.CAPACITY_AVOID
