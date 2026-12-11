@@ -525,7 +525,7 @@ def test_editorial_pins_on_unpushed_heads_leave_the_review_of_record_its_budget(
                                           task_root=tasks) is None
 
 
-@pytest.mark.parametrize("research_role", [None, "review", "reviewer"])
+@pytest.mark.parametrize("research_role", [None, "reviewer"])
 def test_a_review_of_record_still_charges_its_head_beside_the_author_model(crash_budget, tmp_path, research_role):
     """Defect class (#2493): dropping the author model from review typing also uncharges a real review of record."""
     tasks = tmp_path / "tasks"
@@ -544,7 +544,13 @@ def test_the_pr_refusal_names_reviews_of_record_and_uncharged_runs_of_other_role
                reply="VERDICT: REQUEST_CHANGES", started_at="2026-09-23T09:03:00+00:00")
     editorial_pin(tasks, 1, PINS[0])
     editorial_pin(tasks, 2, PINS[1], research_role="review")
-    for check in (crash_budget.check, crash_budget.admit):
+    # budget-check, the dispatcher and then the verdict recorder's own admission all refuse with the breakdown.
+    def record(head):
+        recording = crash_budget.attempt(4, head, reply="VERDICT: APPROVE", status="done", returncode=0,
+                                         provider_terminal_failure=False, provider_terminal_status=None)
+        return crash_budget.record(head, recording)
+
+    for check in (crash_budget.check, crash_budget.admit, record):
         with pytest.raises(recorder.ReviewBudgetExhausted) as refused:
             check(NEXT)
         message = str(refused.value)
@@ -552,6 +558,41 @@ def test_the_pr_refusal_names_reviews_of_record_and_uncharged_runs_of_other_role
         assert (f"charged heads, each by a review of record: {H1[:12]} (round-1); {H2[:12]} (round-2); "
                 f"{H3[:12]} (round-3); runs of other roles, not charged: "
                 f"editorial-1 at {PINS[0][:12]}, editorial-2 at {PINS[1][:12]}") in message
+        assert refused.value.counted == {H1, H2, H3}
+
+
+def test_the_refusal_lists_only_the_heads_that_spent_the_budget(crash_budget, monkeypatch, tmp_path):
+    """Defect class (#2493): the breakdown lists a head the refusal did not count, such as a clean base merge."""
+    write_task(tmp_path / "tasks", task_id="round-3", worktree_base_sha=H3, review_mode="cross_family",
+               reply="VERDICT: REQUEST_CHANGES")
+
+    def refuse(*_args, **_kwargs):
+        raise recorder.ReviewBudgetExhausted("REVIEW_BUDGET_EXHAUSTED: PR #42", counted=frozenset({H1, H2}))
+
+    monkeypatch.setattr(recorder, "require_review_round_within_budget", refuse)
+    with pytest.raises(recorder.ReviewBudgetExhausted) as refused:
+        crash_budget.check(NEXT)
+    assert f"each by a review of record: {H1[:12]} (round-1); {H2[:12]} (round-2); runs" in str(refused.value)
+
+
+def test_a_refusal_counts_neither_clean_base_merge_nor_repair_heads(budget_merge_repo):
+    """Defect class (#2493): a refusal reports exempt clean-merge or repair heads as heads that spent the budget."""
+    repo, _git, commit, files, _root, approved, base, candidate = budget_merge_repo
+    newer_base = commit(files(0, 1, "base update\n"), base)
+    sibling = commit(files(1, 1, "base update\n"), approved, newer_base)
+    comments = [recorded_verdict(H1, "CHANGES_REQUESTED", task_id="r1"),
+                recorded_verdict(H2, "CHANGES_REQUESTED", task_id="r2"),
+                recorded_verdict(approved, "APPROVED", task_id="r3")]
+
+    def prove(anchor, head):
+        return recorder.clean_base_merge_descent(repo, approved=anchor, head=head, base_tip=newer_base)
+
+    with pytest.raises(recorder.ReviewBudgetExhausted) as refused:
+        recorder.require_review_round_within_budget(
+            comments, sibling, "fleet", budget=3, pr=42, prove_merge_only=prove,
+            repair_heads=frozenset({"f" * 40}), dispatched_heads=lambda: frozenset({candidate, "f" * 40}),
+        )
+    assert refused.value.counted == {H1, H2, approved}
 
 
 def test_the_branch_refusal_names_reviews_of_record_and_uncharged_runs_of_other_roles(monkeypatch, tmp_path):

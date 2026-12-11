@@ -3104,7 +3104,11 @@ def require_review_round_within_budget(
 
 
 class ReviewBudgetExhausted(RecordError):
-    """This PR has spent its review round budget."""
+    """This PR has spent its review round budget; ``counted`` holds the heads that spent it."""
+
+    def __init__(self, message: str, *, counted: frozenset[str] = frozenset()) -> None:
+        super().__init__(message)
+        self.counted = counted
 
 
 def _round_decision(
@@ -3155,10 +3159,10 @@ def _round_decision(
         try:
             receipt = repair()
         except RecordError as exc:
-            raise ReviewBudgetExhausted(f"{exhausted}; {exc}") from None
+            raise ReviewBudgetExhausted(f"{exhausted}; {exc}", counted=frozenset(counted)) from None
         if receipt is not None:
             return {"repair_round": receipt}
-    raise ReviewBudgetExhausted(exhausted)
+    raise ReviewBudgetExhausted(exhausted, counted=frozenset(counted))
 
 
 def _repair_round(**kwargs: Any) -> dict[str, Any] | None:
@@ -3442,33 +3446,45 @@ def budget_admission(
         # A live recovery blocks a duplicate dispatch even at an already reviewed head.
         charged_heads()
     receipts = _repair_receipts(task_root)
-    receipt = require_review_round_within_budget(
-        comments,
-        sha,
-        login,
-        budget=budget,
-        pr=number,
-        prove_merge_only=_clean_merge_descent_prover(review_root, sha, fetch=fetch),
-        approval_context=cache(partial(head_approval_context, review_root, repository=repository, fetch=fetch)),
-        repair=partial(
-            _repair_round,
-            repository=repository,
-            number=number,
-            branch=branch,
-            head=sha,
-            comments=comments,
-            login=login,
-            task_root=task_root,
-            repo_root=review_root,
-            receipt_root=receipts,
-            fetch=fetch,
-        ),
-        repair_heads=repair_heads(receipts, repository=repository, number=number, branch=branch),
-        dispatched_heads=charged_heads,
-        exemption=lambda: rounds().exemption,
-        recording_seat=recording_seat,
-        recording_run=recording_run,
-    )
+    try:
+        receipt = require_review_round_within_budget(
+            comments,
+            sha,
+            login,
+            budget=budget,
+            pr=number,
+            prove_merge_only=_clean_merge_descent_prover(review_root, sha, fetch=fetch),
+            approval_context=cache(partial(head_approval_context, review_root, repository=repository, fetch=fetch)),
+            repair=partial(
+                _repair_round,
+                repository=repository,
+                number=number,
+                branch=branch,
+                head=sha,
+                comments=comments,
+                login=login,
+                task_root=task_root,
+                repo_root=review_root,
+                receipt_root=receipts,
+                fetch=fetch,
+            ),
+            repair_heads=repair_heads(receipts, repository=repository, number=number, branch=branch),
+            dispatched_heads=charged_heads,
+            exemption=lambda: rounds().exemption,
+            recording_seat=recording_seat,
+            recording_run=recording_run,
+        )
+    except ReviewBudgetExhausted as exc:
+        # The counted heads, each with the review-of-record runs or verdicts that charge it (#2493, AC-03).
+        exempt = rounds().exemption
+        exempt_run = (exempt["task"], exempt["started"]) if exempt is not None else None
+        charged: dict[str, list[str]] = {head: list(tasks) for head, tasks in rounds().rounds.items()}
+        for _, marker in _trusted_markers(comments, login):
+            if (marker["task"], marker["started"]) != exempt_run and marker["task"] not in charged.get(marker["sha"], []):
+                charged.setdefault(marker["sha"], []).append(marker["task"])
+        counted = {head: tasks for head, tasks in charged.items() if head in exc.counted}
+        roles = _budget_roles(task_root, repository, number=number, branch=branch, charged=counted)
+        raise ReviewBudgetExhausted(f"{exc}; {roles}", counted=exc.counted) from None
     if extension is not None:
         receipt["review_round_extension"] = extension.receipt()
     if recovery is not None:
@@ -5380,29 +5396,19 @@ def budget_check(
             sha=sha,
         )
     )
-    try:
-        receipt = budget_admission(
-            repository=repository,
-            number=number,
-            branch=branch,
-            sha=sha,
-            budget=budget,
-            comments=comments,
-            login=login,
-            task_root=task_root,
-            review_root=review_root,
-            fetch=False,
-            charging=charging,
-        )
-    except ReviewBudgetExhausted as exc:
-        exempt = charging().exemption
-        exempt_run = (exempt["task"], exempt["started"]) if exempt is not None else None
-        charged: dict[str, list[str]] = {head: list(tasks) for head, tasks in charging().rounds.items()}
-        for _, marker in _trusted_markers(comments, login):
-            if (marker["task"], marker["started"]) != exempt_run and marker["task"] not in charged.get(marker["sha"], []):
-                charged.setdefault(marker["sha"], []).append(marker["task"])
-        roles = _budget_roles(task_root, repository, number=number, branch=branch, charged=charged)
-        raise ReviewBudgetExhausted(f"{exc}; {roles}") from None
+    receipt = budget_admission(
+        repository=repository,
+        number=number,
+        branch=branch,
+        sha=sha,
+        budget=budget,
+        comments=comments,
+        login=login,
+        task_root=task_root,
+        review_root=review_root,
+        fetch=False,
+        charging=charging,
+    )
     _require_prior_outcomes(
         task_root, repository=repository, number=number, head=sha, comments=comments, login=login,
     )
