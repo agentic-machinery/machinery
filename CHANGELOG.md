@@ -9,6 +9,23 @@ this file.
 
 ## [Unreleased]
 
+<a id="v0.1.114"></a>
+## [0.1.114] - 2026-12-11
+
+### Added
+
+- Show AI account quota and credits ([#2509](https://github.com/agentic-machinery/machinery/pull/2509))
+
+### Changed
+
+- Ask the owner when a CTO preference conflicts with an order ([#2513](https://github.com/agentic-machinery/machinery/pull/2513))
+- Keep the second AGY account in Monitor subscriptions ([#2508](https://github.com/agentic-machinery/machinery/pull/2508))
+
+### Fixed
+
+- Hydrate Codex dispatch turns ([#2512](https://github.com/agentic-machinery/machinery/pull/2512))
+- Honor verified Codex credits at zero plan allowance ([#2514](https://github.com/agentic-machinery/machinery/pull/2514))
+
 <a id="v0.1.113"></a>
 ## [0.1.113] - 2026-12-11
 
@@ -2723,7 +2740,8 @@ First release: the machinery extracted from learn-ukrainian as the installable `
 - Rollover confirms replacement bindings without a self-answered quiz. ([#65](https://github.com/learn-ukrainian/machinery/pull/65))
 - Deploy derives release identity from packaged bytes. ([#145](https://github.com/learn-ukrainian/machinery/pull/145))
 
-[Unreleased]: https://github.com/agentic-machinery/machinery/compare/v0.1.113...HEAD
+[Unreleased]: https://github.com/agentic-machinery/machinery/compare/v0.1.114...HEAD
+[0.1.114]: https://github.com/agentic-machinery/machinery/compare/v0.1.113...v0.1.114
 [0.1.113]: https://github.com/agentic-machinery/machinery/compare/v0.1.112...v0.1.113
 [0.1.112]: https://github.com/agentic-machinery/machinery/compare/v0.1.111...v0.1.112
 [0.1.111]: https://github.com/agentic-machinery/machinery/compare/v0.1.110...v0.1.111
