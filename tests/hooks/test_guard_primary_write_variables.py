@@ -331,6 +331,10 @@ def test_wrapper_and_dynamic_command_attack_class_stays_refused(repo: Path, outs
             id="case-arm-body-optparen-side-effect",
         ),
         pytest.param(
+            'S=<out>; case a in "a") "unset" S; echo x > $S/curriculum/tracked.md;; esac',
+            id="case-arm-body-quoted-builtin-side-effect",
+        ),
+        pytest.param(
             "S=<out>; case a in a) echo A;& b) unset S; echo x > $S/curriculum/tracked.md;; esac",
             id="case-fallthrough-arm-body-side-effect",
         ),
@@ -392,6 +396,24 @@ def test_wrapper_and_dynamic_command_attack_class_stays_refused(repo: Path, outs
         pytest.param("S=<out>; (( a[S|=1]=0 )); echo x > $S/curriculum/tracked.md", id="arith-bitor-assign-subscript"),
         pytest.param("S=<out>; (( S <<= 1 )); echo x > $S/curriculum/tracked.md", id="arith-lshift-assign"),
         pytest.param("S=<out>; (( 1 + $(( S = 1 )) )); echo x > $S/curriculum/tracked.md", id="nested-dollar-arith-assign"),
+        pytest.param('S=<out>; a="S=0"; (( a > 0 )); echo x > $S/curriculum/tracked.md', id="arith-indirect-var-eval"),
+        pytest.param("S=<out>; (( UNKNOWN_ARITH > 0 )); echo x > $S/curriculum/tracked.md", id="arith-unknown-var-eval"),
+        pytest.param('S=<out>; a="S=0"; echo $(( a )); echo x > $S/curriculum/tracked.md', id="dollar-arith-indirect-var-eval"),
+        pytest.param(
+            'S=<out>; a="S=0"; echo "$(( a ))"; echo x > $S/curriculum/tracked.md',
+            id="quoted-dollar-arith-indirect-var-eval",
+        ),
+        pytest.param('S=<out>; a="S=0"; echo "$[ a ]"; echo x > $S/curriculum/tracked.md', id="bracket-arith-indirect-var-eval"),
+        pytest.param('S=<out>; a="S=0"; let a; echo x > $S/curriculum/tracked.md', id="let-indirect-var-eval"),
+        pytest.param('S=<out>; a="S=0"; [[ a -eq 0 ]]; echo x > $S/curriculum/tracked.md', id="cond-expr-indirect-var-eval"),
+        pytest.param(
+            'S=<out>; a="S=0"; echo "${x:a:1}"; echo x > $S/curriculum/tracked.md',
+            id="param-slice-indirect-var-eval",
+        ),
+        pytest.param(
+            'S=<out>; a="S=0"; echo "${arr[a]}"; echo x > $S/curriculum/tracked.md',
+            id="param-subscript-indirect-var-eval",
+        ),
         pytest.param("S=<out>; echo ${a[S=1]}; echo x > $S/curriculum/tracked.md", id="array-subscript-arith-assign"),
         pytest.param("S=<out>; [[ ++S -ge 0 ]]; echo x > $S/curriculum/tracked.md", id="cond-expr-arith-preinc"),
         pytest.param(
@@ -487,6 +509,9 @@ def test_refusal_names_the_unresolved_expansion_and_an_accepted_form(
         pytest.param("cd \"$d\"; sh -c 'echo x > release.log'", "release.log", id="nested-sh"),
         pytest.param("cd \"$d\"; eval 'cp a release.txt'", "release.txt", id="nested-eval"),
         pytest.param('cd "$d"; coproc cp a release.txt', "release.txt", id="nested-coproc"),
+        pytest.param('UV_WORKING_DIR="$d" uv run tee report.log', "report.log", id="uv-working-dir-inline"),
+        pytest.param('export UV_WORKING_DIR="$d"; uv run tee report.log', "report.log", id="uv-working-dir-export"),
+        pytest.param('UV_WORKING_DIR="$d" uv run bash -c "tee report.log"', "report.log", id="uv-working-dir-nested-sh"),
     ],
 )
 def test_unknown_working_directory_refusal_names_its_variable(repo: Path, outside: Path, command: str, target: str):
@@ -586,29 +611,36 @@ def test_split_operator_run_keeps_all_bash_case_terminators_intact():
 @pytest.mark.parametrize(
     "command",
     [
-        # F11: arithmetic comparisons, shifts, assignments and $((...)) from protected primary cwd.
+        # F11/F19: pure arithmetic comparisons, shifts, and quoted/unquoted $((...)) from protected primary cwd.
         pytest.param(
-            'S=<out>; (( a > 0 && a >> 1 && a << 1 && (a + 1) > 0 && (a & 1) )); (( a=1 > 0 )); '
-            '(( ${#S} >= 1 && ${#S} <= 999 && ${#S} == 10 && ${#S} != 0 )); (((a+1) > 0)); echo x > "$S/out.txt"',
+            'n=5; S=<out>; (( n > 0 && n >> 1 && n << 1 && (n + 1) > 0 && (n & 1) )); '
+            '(( ${#S} >= 1 && ${#S} <= 999 && ${#S} == 10 && ${#S} != 0 )); (((n+1) > 0)); '
+            '[[ ${#TMPDIR} -gt 0 ]]; echo x > "$S/out.txt"',
             id="primary-cwd-arith-comparisons-and-shifts",
         ),
         pytest.param(
-            'S=<out>; echo $(( a > 0 )) $(( ${#S} >= 1 )); echo x > "$S/out.txt"',
+            'n=5; S=<out>; echo $(( n > 0 )) $(( ${#S} >= 1 )) "$(( ${#TMPDIR} > 0 ))"; '
+            'echo x > "$S/out.txt" && echo y > "$TMPDIR/arith.log"',
             id="primary-cwd-dollar-arith-comparisons",
         ),
         pytest.param(
             'for (( i=2; i>0; i-- )); do echo ok; done; '
-            'for (( i=0; i <= ${#LU_TASK_SCRATCH}; i++ )) do echo ok; done; '
-            'for ((;;)); do break; done; echo x > "$LU_TASK_SCRATCH/out.txt"',
-            id="primary-cwd-for-arith-forms",
+            'for (( i=0; i <= ${#LU_TASK_SCRATCH}; i++ )) do echo ok; done; echo x > "<out>/for-arith.txt"',
+            id="primary-cwd-for-arith-no-spurious-redirect",
         ),
-        # F11: case selectors, writer-named/assignment-like patterns, empty inline case, multiline in.
+        pytest.param(
+            'for ((;;)); do break; done; echo x > "$LU_TASK_SCRATCH/out.txt"',
+            id="primary-cwd-for-arith-empty-clauses",
+        ),
+        # F11/F14: case selectors, writer-named/assignment-like/keyword/quoted-esac patterns, empty inline case.
         pytest.param(
             'S=<out>; case tee in tee|rm|cp|git|cd) echo ok; esac; '
             'case tee in esac; case in\nin\n  in) echo ok;;\nesac\n'
             'case "$arg" in\n  S=*|LU_TASK_SCRATCH=*) echo ok;;\nesac\n'
+            'case "$w" in\n  "esac"|\'esac\'|\\esac) echo q;;\n  (esac) echo p;;\n  a|esac) echo alt;;\n'
+            '  if|for|while|case|do|done|fi|then|else|time|!|{|}) echo kw;;\nesac\n'
             'echo x > "$S/out.txt"',
-            id="primary-cwd-case-writer-assign-and-empty-forms",
+            id="primary-cwd-case-writer-assign-and-keyword-forms",
         ),
         # F12: quoted and backslash-escaped operator characters inside case patterns.
         pytest.param(
@@ -626,20 +658,20 @@ def test_split_operator_run_keeps_all_bash_case_terminators_intact():
             'S=<out>; echo x > "$S/out.txt"',
             id="primary-cwd-case-all-terminators",
         ),
-        # F14: for/select headers preserve literal list values (inherited/bound vars) and writer names.
+        # F14: for/select headers preserve literal list values (inherited/bound vars, writer names, literal 'do').
         pytest.param(
             'S=<out>; for name in LU_TASK_SCRATCH TMPDIR HOME S tee rm git; do echo "$name"; done; '
             'select tee in LU_TASK_SCRATCH TMPDIR HOME rm; do echo "$tee"; break; done; '
             'for name\nin LU_TASK_SCRATCH TMPDIR; do echo "$name"; done; '
             'for name; do echo "$name"; done; '
-            'for x in $(echo a) $(echo b); do echo "$x"; done; '
+            'for x in $(echo a) do tee preview.log $(echo b); do echo "$x"; done; '
             'for in in LU_TASK_SCRATCH; do echo "$in"; done; '
             'echo x > "$S/out.txt" && echo y > "$LU_TASK_SCRATCH/out2.txt"',
             id="primary-cwd-for-and-select-header-forms",
         ),
         # Real safe redirects on compound closers remain allowed from primary cwd.
         pytest.param(
-            '(( a > 0 )) > "$LU_TASK_SCRATCH/a.txt"; '
+            'n=5; (( n > 0 )) > "$LU_TASK_SCRATCH/a.txt"; '
             'case a in a) echo ok;; esac > "$LU_TASK_SCRATCH/b.txt"; '
             'case a in esac > "$LU_TASK_SCRATCH/c.txt"; '
             'for x in a; do echo ok; done > "$LU_TASK_SCRATCH/d.txt"',
@@ -651,6 +683,21 @@ def test_non_command_syntax_from_primary_cwd_is_not_refused(repo: Path, outside:
     """Defect class: non-command Bash syntax leaks into write/cwd scanners or poisons bindings (#2497 F11-F14)."""
     result = _bash(repo, outside, command, from_primary=True)
     assert result.returncode == 0, result.stderr
+
+
+def test_literal_private_use_characters_round_trip_verbatim(repo: Path, outside: Path):
+    """Defect class: internal quote sentinels collide with literal PUA characters in filenames (#2497 F17)."""
+    for codepoint in sorted(hook._ALL_SENTINELS):
+        filename = f"file-{codepoint}-end.txt"
+        for quoted in (f'"{filename}"', f"'{filename}'", filename, f"file-\\{codepoint}-end.txt"):
+            targets = hook.bash_write_targets(f"echo x > {quoted}", cwd=str(outside))
+            assert len(targets) == 1, (hex(ord(codepoint)), quoted, targets)
+            assert str(targets[0]) == filename, (hex(ord(codepoint)), quoted, repr(str(targets[0])))
+            assert targets[0].unresolved_at is None, (hex(ord(codepoint)), quoted)
+    # End-to-end containment: a PUA filename in scratch is allowed; one in primary checkout is refused.
+    sample = "f-\ue00a\ue00b\ue00c\ue00d\ue00f.txt"
+    assert _bash(repo, outside, f'echo x > "$LU_TASK_SCRATCH/{sample}"', from_primary=True).returncode == 0
+    assert _bash(repo, outside, f'echo x > "{sample}"', from_primary=True).returncode == 2
 
 
 @pytest.mark.parametrize(
