@@ -328,10 +328,27 @@ def test_recon_models_consult_but_never_review():
 
     assert activity_role_refusal("gpt-6-luna", "consult") is None
     assert activity_role_refusal("gemini-4-neon-high", "consult") is None
+    assert activity_role_refusal("gpt-6.3-astra", "consult") is None
+    assert "holds no review" in activity_role_refusal("gpt-6.3-astra", "review")
     assert "holds no review" in activity_role_refusal("gemini-4-hydrogen-medium", "review")
     assert "is retired" in activity_role_refusal("gemini-3.8-flash-high", "review")
     assert "is retired" in activity_role_refusal("gemini-4-carbon-medium", "consult")
     assert "holds no review" in activity_role_refusal("gpt-6-luna", "review")
+    # #2542: GPT-6.3 Astra is read-only advisor/council only (never write or formal review, never in review ladders).
+    catalog = load_model_catalog()
+    astra63 = catalog["models"]["gpt-6.3-astra"]
+    assert astra63["lifecycle"] == "active" and astra63["transports"] == ["native_codex"]
+    assert astra63["efforts"] == ["low", "medium", "high", "xhigh", "max"]
+    assert astra63["modes"] == ["read-only"]
+    assert all(c["model_id"] != "gpt-6.3-astra" for c in catalog["review_candidates"].values())
+    assert catalog["execution_routing"]["sol_advised_bounded"]["advisor"]["model_id"] == CURRENT_SOL
+    for effort in ("low", "medium", "high", "xhigh", "max", None):
+        checks.check_model_admission("codex", "gpt-6.3-astra", "read-only", {"effort": effort}, b"")
+    for mode in ("workspace-write", "danger"):
+        with pytest.raises(ValueError, match="does not run in mode"):
+            checks.check_model_admission("codex", "gpt-6.3-astra", mode, {"effort": "high"}, b"")
+    with pytest.raises(ValueError, match="holds no review"):
+        checks.check_model_admission("codex", "gpt-6.3-astra", "read-only", {"effort": "high", "risk": "medium"}, b"")
 
 
 def test_unknown_activity_and_unknown_model():
