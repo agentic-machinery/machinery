@@ -34,10 +34,13 @@ catalog) can spend those credits through OpenCode's built-in `openai` provider (
 - Supports `--mode read-only` and `--mode workspace-write` (with owned paths enforced as for other
   OpenCode routes). Any other mode is refused (`openai_api_mode_refused`).
 - On `--mode read-only`, OpenCode tool permissions deny `bash`, `external_directory`, `edit`, and
-  `task` (verified against `opencode debug agent build`, refusing with `openai_api_config_refused`
-  if any inherited rule allows them). Because the mounted key file must lie outside the workspace
-  (`openai_api_key_in_workspace` refusal otherwise), model tools (`read`, `grep`, `glob`) cannot
-  reach it while OpenCode's config loader resolves `{file:...}` at startup.
+  `task` (verified against `opencode debug agent build`, checking `external_directory` against every
+  ancestor directory glob OpenCode evaluates and refusing with `openai_api_config_refused` if any
+  unexpected rule allows access). Because the mounted key file must lie outside the workspace
+  (`openai_api_key_in_workspace` refusal otherwise) and both `opencode.py` and `write_boundary.py`
+  refuse any symlink inside the read-only checkout that resolves outside the worktree or loops
+  (`openai_api_workspace_symlink_escape`), model tools (`read`, `grep`, `glob`) cannot reach the
+  mounted key file while OpenCode's config loader resolves `{file:...}` at startup.
 - Not eligible for review of record, advice or driving until a measured canary (separate decision).
   Any review, advisory or driving typing is refused (`openai_api_role_refused`).
 - The binding and key files exist only on the main host, so dispatch never places an OpenAI API
@@ -110,11 +113,12 @@ The private `openai_api_accounts.json` sits in the user's learn-ukrainian config
   prints the same fields without printing the key or key path.
 - `lu_machinery.fleet.prepaid_status.openai_api_credit_estimate` estimates remaining credit from
   `budget_usd` minus per-request (per-step) priced OpenCode tokens since `observed_at` (using the
-  OpenAI API price table for `gpt-6.2-sol`: USD 2 input / 0.10 cached input / 10 output per million
-  tokens for steps up to 272K total input, and 2x input / 2x cached input / 1.5x output for steps
-  above 272K). Historical flat-total records above 272K without `step_usage` read incomplete rather
-  than undercounting spend. Account `a` also includes `codex --codex-account api` runs since
-  `observed_at` because both routes draw `codex:a:api_credit`.
+  OpenAI API price table for `gpt-6.2-sol`: USD 2 input / 0.10 cached read / 2.50 cache write / 10
+  output per million tokens for steps up to 272K total input, and USD 4 input / 0.20 cached read /
+  5 cache write / 15 output per million tokens for steps above 272K). Historical flat-total records
+  above 272K without `step_usage` read incomplete rather than undercounting spend. Account `a` also
+  includes `codex --codex-account api` runs since `observed_at` because both routes draw
+  `codex:a:api_credit`.
 - Monitor's `credit_pools` (`pool_pace.yaml` + `api_credit_cycle_spends`) attributes settled
   `openai-a` spend to `codex:a:api_credit` and settled `openai-b` spend to `codex:b:api_credit`.
 - Admission and spawn both refuse when the estimated remaining credit is unknown

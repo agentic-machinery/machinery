@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import errno
 import json
 import logging
 import math
@@ -304,6 +305,45 @@ def _key_outside_workspace(key_file: Path, *roots: Path | None, prefix: str) -> 
         resolved_root = Path(os.path.realpath(root))
         if resolved_key == resolved_root or resolved_key.is_relative_to(resolved_root):
             raise ValueError(f"{prefix}_refused: {prefix}_key_in_workspace")
+
+
+def worktree_escaping_symlink(worktree: Path) -> Path | None:
+    """Return the first symlink inside ``worktree`` that resolves outside it or loops, else ``None``.
+
+    OpenCode 1.19.6 checks workspace containment lexically on Linux, so a symlink in a read-only
+    checkout pointing outside the worktree would bypass ``external_directory: deny``. Failing closed
+    on any escaping, cyclic or unreadable symlink closes that path before OpenCode starts.
+    """
+    root = Path(os.path.realpath(worktree))
+
+    def _raise(exc: OSError) -> None:
+        raise exc
+
+    for dirpath, dirnames, filenames in os.walk(root, followlinks=False, onerror=_raise):
+        for name in (*dirnames, *filenames):
+            entry = Path(dirpath) / name
+            if not entry.is_symlink():
+                continue
+            try:
+                target = Path(os.path.realpath(entry, strict=True))
+            except OSError as exc:
+                if exc.errno != errno.ENOENT:
+                    return entry  # symlink loop (ELOOP), EACCES, etc.: fail closed
+                target = Path(os.path.realpath(entry, strict=False))
+            if target != root and not target.is_relative_to(root):
+                return entry
+    return None
+
+
+def _refuse_worktree_escaping_symlinks(worktree: Path | None, *, prefix: str) -> None:
+    if worktree is None or not worktree.is_dir():
+        return
+    try:
+        escaped = worktree_escaping_symlink(worktree)
+    except OSError:
+        raise ValueError(f"{prefix}_refused: {prefix}_workspace_symlink_escape") from None
+    if escaped is not None:
+        raise ValueError(f"{prefix}_refused: {prefix}_workspace_symlink_escape")
 def _resolved_key_file(binding: ApiKeyBinding, *, prefix: str) -> Path:
     """Canonical path to a validated key file, safe for OpenCode ``{file:...}`` and read-only binds."""
     resolved = Path(os.path.realpath(binding.key_file))
@@ -805,6 +845,8 @@ def endpoint_refusal(
             _key_outside_workspace(
                 key_file, worktree, repo, spec.worktree if spec is not None else None, prefix="openai_api",
             )
+            if spec is not None and spec.mode == "read-only":
+                _refuse_worktree_escaping_symlinks(worktree or spec.worktree, prefix="openai_api")
         except ValueError as exc:
             return f"opencode_endpoint_no_access: {selected}: {exc}"
         if spec is not None and key.encode("ascii") in spec.prompt_file.read_bytes():
@@ -945,13 +987,47 @@ def _subagent_refusal(
     if not isinstance(last_task, dict) or last_task.get("action") != "deny" or last_task.get("pattern") != "*":
         return f"{prefix}_config_refused: an inherited OpenCode permission can start subagents, whose usage is not metered"
     if read_only_key_file is not None:
-        last_bash = _last_matching_rule(rules, "bash")
-        if not isinstance(last_bash, dict) or last_bash.get("action") != "deny" or last_bash.get("pattern") != "*":
-            return f"{prefix}_config_refused: read-only API-key runs must deny bash tool access"
-        for probe_path in (str(read_only_key_file), str(read_only_key_file.parent)):
-            last_ext = _last_matching_rule(rules, "external_directory", probe_path)
+        for denied_tool in ("bash", "edit"):
+            last_tool = _last_matching_rule(rules, denied_tool)
+            if not isinstance(last_tool, dict) or last_tool.get("action") != "deny" or last_tool.get("pattern") != "*":
+                return f"{prefix}_config_refused: read-only API-key runs must deny {denied_tool} tool access"
+        # OpenCode 1.19.6 external-directory.ts evaluates Permission.ask on path.join(dir, "*") globs,
+        # so probe every ancestor glob from key_file.parent up to "/" plus the literal paths.
+        ancestors = (read_only_key_file.parent, *read_only_key_file.parent.parents)
+        ext_probes = (
+            str(read_only_key_file),
+            str(read_only_key_file.parent),
+            *("/*" if str(anc) == "/" else f"{anc}/*" for anc in ancestors),
+        )
+        for probe_pattern in ext_probes:
+            last_ext = _last_matching_rule(rules, "external_directory", probe_pattern)
             if not isinstance(last_ext, dict) or last_ext.get("action") != "deny":
                 return f"{prefix}_config_refused: read-only API-key runs must deny external_directory access to the key path"
+        # Also refuse any non-deny rule matching external_directory after our global deny *,
+        # except OpenCode's single built-in trailing allow for */opencode/tool-output/*.
+        last_global_deny = -1
+        for idx, rule in enumerate(rules):
+            if (
+                isinstance(rule, dict)
+                and isinstance(rule.get("permission"), str)
+                and _opencode_wildcard("external_directory", rule["permission"])
+                and rule.get("action") == "deny"
+                and rule.get("pattern") == "*"
+            ):
+                last_global_deny = idx
+        if last_global_deny < 0:
+            return f"{prefix}_config_refused: read-only API-key runs must set external_directory deny *"
+        for rule in rules[last_global_deny + 1 :]:
+            if not isinstance(rule, dict):
+                continue
+            perm = rule.get("permission")
+            if not isinstance(perm, str) or not _opencode_wildcard("external_directory", perm):
+                continue
+            if rule.get("action") == "deny":
+                continue
+            pat = rule.get("pattern")
+            if not (isinstance(pat, str) and pat.replace("\\", "/").endswith("/opencode/tool-output/*")):
+                return f"{prefix}_config_refused: read-only API-key runs must not allow unexpected external_directory rules"
     return None
 
 
@@ -1094,6 +1170,8 @@ def build(spec: TaskSpec, env: dict[str, str]) -> Invocation:
             raise ValueError("openai_api_prompt_refused: prompt contains the configured OpenAI API credential")
         key_file = _resolved_key_file(binding, prefix="openai_api")
         _key_outside_workspace(key_file, spec.worktree, prefix="openai_api")
+        if spec.mode == "read-only":
+            _refuse_worktree_escaping_symlinks(spec.worktree, prefix="openai_api")
         # Only the selected account's key reaches OpenCode, as a file reference in its config; no key is in the
         # environment, which OpenCode's shell tool and every command it runs inherit.
         config = _openai_config_dict(wire_route, key_file)

@@ -1993,6 +1993,15 @@ class _Boundary:
                 _write_private(copy / _LOGIN_FILE, original, 0o600)
                 logins[resolved] = (copy, original)
             credentials.append(resolved)
+        if opencode and credentials and self.manifest is None:
+            from lu_machinery.dispatcher.providers.opencode import worktree_escaping_symlink
+
+            try:
+                escaped = worktree_escaping_symlink(self.worktree)
+            except OSError:
+                raise Refused("read-only OpenCode worktree symlink check failed") from None
+            if escaped is not None:
+                raise Refused("read-only OpenCode worktree contains a symlink resolving outside the worktree")
 
         if _under(_interpreter_root(), _MASKED_ROOTS):
             # Those roots stay writable inside, so a worker could move the installation's parent aside and plant

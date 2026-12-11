@@ -1692,7 +1692,8 @@ def test_openai_read_only_route_denies_bash_external_directory_and_in_workspace_
     )
 
     # OpenCode 1.19.6 appends a built-in external_directory allow for tool-output/* after OPENCODE_PERMISSION;
-    # a key outside that directory still passes, while any rule re-enabling bash or allowing the key path refuses.
+    # a key outside that directory still passes, while any rule re-enabling bash/edit/task or allowing the key's
+    # external_directory glob (or any ancestor glob, or an unexpected external_directory rule) refuses.
     tool_output_rule = {
         "permission": "external_directory",
         "pattern": f"{tmp_path}/xdg/opencode/tool-output/*",
@@ -1704,15 +1705,76 @@ def test_openai_read_only_route_denies_bash_external_directory_and_in_workspace_
     key_file = Path(openai_bound.accounts["b"]["key_file"]).resolve()
     for bad_rule in (
         {"permission": "bash", "pattern": "*", "action": "allow"},
+        {"permission": "edit", "pattern": "*", "action": "allow"},
         {"permission": "external_directory", "pattern": "*", "action": "allow"},
         {"permission": "external_directory", "pattern": f"{key_file.parent}/*", "action": "allow"},
+        {"permission": "external_directory", "pattern": f"{key_file.parent.parent}/*", "action": "allow"},
+        {"permission": "external_directory", "pattern": "/*", "action": "allow"},
+        {"permission": "external_directory", "pattern": "/unexpected/external/*", "action": "allow"},
+        {"permission": "external_directory", "pattern": str(key_file), "action": "allow"},
     ):
         monkeypatch.setattr(opencode, "_agent_rules", lambda env, cwd, r=bad_rule: _launch_rules(env, cwd, [r]))
         with pytest.raises(ValueError, match="openai_api_config_refused"):
             opencode.build(ro_spec, {})
 
-    # A key placed inside the worktree or repository is refused at admission and at build.
+    # Even OpenCode's built-in tool-output/* allow is refused if the key itself resides under tool-output/.
+    key_as_tool_output = {
+        "permission": "external_directory",
+        "pattern": f"{key_file.parent}/opencode/tool-output/*",
+        "action": "allow",
+    }
+    tool_output_dir = key_file.parent / "opencode" / "tool-output"
+    tool_output_dir.mkdir(parents=True)
+    trapped_key = tool_output_dir / "trapped.key"
+    trapped_key.write_text(openai_bound.keys["b"] + "\n", encoding="ascii")
+    trapped_key.chmod(0o600)
+    _bind_openai(openai_bound, account="b", key_file=str(trapped_key))
+    monkeypatch.setattr(opencode, "_agent_rules", lambda env, cwd: _launch_rules(env, cwd, [key_as_tool_output]))
+    with pytest.raises(ValueError, match="openai_api_config_refused"):
+        opencode.build(ro_spec, {})
+    _bind_openai(openai_bound, account="b", key_file=str(key_file))
+
+    # Internal in-worktree symlinks stay admitted, while any symlink escaping the worktree (direct file,
+    # relative escape, directory symlink, dangling outside symlink, or symlink loop) is refused before launch.
     monkeypatch.setattr(opencode, "_agent_rules", _launch_rules)
+    ok_link = spec.worktree / "internal.link"
+    ok_link.symlink_to(spec.prompt_file.name)
+    assert opencode.endpoint_refusal("openai-b", worktree=spec.worktree, spec=ro_spec) is None
+    assert opencode.build(ro_spec, {}).argv
+    ok_link.unlink()
+
+    nested = spec.worktree / "sub"
+    nested.mkdir()
+    cases = [
+        (spec.worktree / "direct.link", key_file),
+        (nested / "rel.link", Path(os.path.relpath(key_file, nested))),
+        (spec.worktree / "dir.link", key_file.parent),
+        (spec.worktree / "dangling.link", Path("/proc/self/environ")),
+    ]
+    for link_path, target in cases:
+        link_path.symlink_to(target)
+        try:
+            refusal = opencode.endpoint_refusal("openai-b", worktree=spec.worktree, spec=ro_spec)
+            assert refusal is not None and "openai_api_workspace_symlink_escape" in refusal, link_path
+            with pytest.raises(ValueError, match="openai_api_workspace_symlink_escape"):
+                opencode.build(ro_spec, {})
+        finally:
+            link_path.unlink()
+
+    loop_a = spec.worktree / "loop_a"
+    loop_b = spec.worktree / "loop_b"
+    loop_a.symlink_to("loop_b")
+    loop_b.symlink_to("loop_a")
+    try:
+        refusal = opencode.endpoint_refusal("openai-b", worktree=spec.worktree, spec=ro_spec)
+        assert refusal is not None and "openai_api_workspace_symlink_escape" in refusal
+        with pytest.raises(ValueError, match="openai_api_workspace_symlink_escape"):
+            opencode.build(ro_spec, {})
+    finally:
+        loop_a.unlink()
+        loop_b.unlink()
+
+    # A key placed inside the worktree or repository is refused at admission and at build.
     in_wt_key = spec.worktree / "leaked.key"
     in_wt_key.write_text(openai_bound.keys["b"] + "\n", encoding="ascii")
     in_wt_key.chmod(0o600)
@@ -1789,6 +1851,25 @@ def test_opencode_parse_records_step_usage_and_openai_prices_long_context_per_st
     # Cache reads count toward the 272k input threshold: 100k uncached + 200k cached = 300k -> $4 / $0.20 = $0.44.
     cached_long = {"input": 100_000, "output": 0, "reasoning": 0, "cache": {"read": 200_000, "write": 0}}
     assert prepaid_status._openai_api_run_cost({**base_record, "usage": cached_long, "step_usage": [cached_long]}) == Decimal("0.44")
+
+    # Nonzero OpenAI cache writes (review F3 round 2): short tier $2.50/M, long tier $5/M; Gemini stays input rate.
+    short_cw = {"input": 80_000, "output": 0, "reasoning": 0, "cache": {"read": 0, "write": 100_000}}
+    assert prepaid_status._openai_api_run_cost({**base_record, "usage": short_cw, "step_usage": [short_cw]}) == Decimal("0.41")
+    long_cw_events = [
+        OC_TEXT_EVENT,
+        {"type": "step_finish", "part": {"reason": "stop", "tokens": {
+            "input": 80_000, "output": 0, "reasoning": 0, "cache": {"read": 0, "write": 200_000}}}},
+    ]
+    parsed_cw = opencode.parse("\n".join(json.dumps(e) for e in long_cw_events), "", 0, None)
+    assert prepaid_status._openai_api_run_cost({
+        **base_record, "usage": parsed_cw.usage, "step_usage": list(parsed_cw.step_usage or ()),
+    }) == Decimal("1.32")
+    gemini_cw = {
+        "agent": "opencode", "provider": "gemini-a", "model": "gemini-4-neon-high",
+        "status": "done", "provider_terminal_failure": False,
+        "usage": {"input": 100_000, "output": 0, "reasoning": 0, "cache": {"read": 0, "write": 200_000}},
+    }
+    assert prepaid_status._gemini_api_run_cost(gemini_cw) == Decimal("0.90")
 
     # Historical record without step_usage: <=272k prices at standard tier; >272k reads incomplete (fail closed).
     small_flat = {"input": 272_000, "output": 0, "reasoning": 0, "cache": {"read": 0, "write": 0}}

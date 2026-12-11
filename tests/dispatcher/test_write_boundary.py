@@ -1690,3 +1690,87 @@ def test_a_cursor_run_whose_build_changed_while_it_ran_cannot_settle(tmp_path, b
     assert summary["cli_build"] == build
     assert refusal == ("write_boundary_unproven: the provider CLI build changed while the run set up or ran"
                        if refused else None)
+
+
+def test_read_only_opencode_boundary_refuses_escaping_worktree_symlink_and_in_worktree_credential(primary, capsys):
+    """Defect class (review F1): a read-only OpenCode run with a mounted API key executes on a worktree
+    containing a symlink that escapes the worktree (or a credential inside the worktree), letting lexical
+    file-tool checks read the key file."""
+    _, worktree, _receipt = primary
+    home = Path(write_boundary.os.environ["HOME"])
+    secrets = home / ".secrets"
+    secrets.mkdir(mode=0o700)
+    secret_val = "synthetic-boundary-openai-key-987654"
+    key_file = secrets / "openai-b.key"
+    key_file.write_text(secret_val + "\n", encoding="ascii")
+    key_file.chmod(0o600)
+
+    for name, setup in (
+        ("file-symlink", lambda: (worktree / "escape.link").symlink_to(key_file)),
+        ("dir-symlink", lambda: (worktree / "dir.link").symlink_to(secrets)),
+        ("loop-symlink", lambda: (
+            (worktree / "loop_a").symlink_to("loop_b"),
+            (worktree / "loop_b").symlink_to("loop_a"),
+        )),
+    ):
+        setup()
+        try:
+            code, data = _run(primary, "exit 0", "--sources-mcp", "opencode", "--credential", str(key_file))
+            assert code == 125 and data["status"] == "refused", (name, data)
+            assert "symlink resolving outside the worktree" in (data.get("reason") or ""), (name, data)
+            out = capsys.readouterr()
+            assert secret_val not in (json.dumps(data) + out.out + out.err)
+        finally:
+            for item in ("escape.link", "dir.link", "loop_a", "loop_b"):
+                candidate = worktree / item
+                if candidate.is_symlink():
+                    candidate.unlink()
+
+    in_wt_key = worktree / "inside.key"
+    in_wt_key.write_text(secret_val + "\n", encoding="ascii")
+    in_wt_key.chmod(0o600)
+    try:
+        code, data = _run(primary, "exit 0", "--sources-mcp", "opencode", "--credential", str(in_wt_key))
+        assert code == 125 and data["status"] == "refused", data
+        assert "outside the primary and worktree" in (data.get("reason") or ""), data
+        out = capsys.readouterr()
+        assert secret_val not in (json.dumps(data) + out.out + out.err)
+    finally:
+        in_wt_key.unlink()
+
+
+def test_read_only_opencode_boundary_isolates_synthetic_openai_key_in_bwrap(primary, capsys):
+    """Defect class (#2549 AC-01, AC-03, review F1): inside the real read-only boundary, the selected OpenAI
+    key is writable or exposed alongside the other account's key or saved auth.json, or leaks into receipt/logs."""
+    _, _worktree, _receipt = primary
+    home = Path(write_boundary.os.environ["HOME"])
+    secrets = home / ".secrets"
+    secrets.mkdir(mode=0o700)
+    key_a_val = "synthetic-boundary-openai-a-111111"
+    key_b_val = "synthetic-boundary-openai-b-222222"
+    key_a = secrets / "openai-a.key"
+    key_b = secrets / "openai-b.key"
+    key_a.write_text(key_a_val + "\n", encoding="ascii")
+    key_b.write_text(key_b_val + "\n", encoding="ascii")
+    key_a.chmod(0o600)
+    key_b.chmod(0o600)
+    saved_auth = home / ".local" / "share" / "opencode" / "auth.json"
+    saved_auth.parent.mkdir(parents=True)
+    saved_auth.write_text('{"openai":{"type":"api","key":"synthetic-saved-login"}}', encoding="utf-8")
+
+    script = (
+        f'test -r "{key_b}"'
+        f' && ! (echo tamper >> "{key_b}") 2>/dev/null'
+        f' && test ! -e "{key_a}"'
+        f' && test ! -e "{saved_auth}"'
+    )
+    code, data = _run(primary, script, "--sources-mcp", "opencode", "--credential", str(key_b))
+    assert code == 0 and data["status"] == "ran", data
+    assert any(
+        p["op"] == "write_open" and p["path"] == str(key_b.resolve()) and p["outcome"] == "EROFS"
+        for p in data["canary"]["probes"]
+    ), data["canary"]
+    out = capsys.readouterr()
+    combined = json.dumps(data) + out.out + out.err
+    for secret in (key_a_val, key_b_val, "synthetic-saved-login"):
+        assert secret not in combined

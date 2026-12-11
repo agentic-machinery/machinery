@@ -34,11 +34,18 @@ _CODEX_API_PRICES = {
     "gpt-6.2-astra": (Decimal("8"), Decimal("0.40"), Decimal("40")),
     "gpt-6-luna": (Decimal("0.10"), Decimal("0.01"), Decimal("0.50")),
 }
-# Per-request long-context threshold (total input tokens) and long-context prices
-# (2x input / 2x cached input / 1.5x output for gpt-6.2-sol over 272K input tokens).
-_OPENAI_LONG_CONTEXT_TIERS: dict[str, tuple[int, tuple[Decimal, Decimal, Decimal]]] = {
-    "gpt-6.2-sol": (272_000, (Decimal("4"), Decimal("0.20"), Decimal("15"))),
+# https://developers.openai.com/api/docs/models/gpt-6.2-sol and
+# https://developers.openai.com/api/docs/guides/prompt-caching (default retention):
+# USD per million uncached input, cached read, output (incl. reasoning), and cache-write tokens.
+_OPENAI_STEP_PRICES: dict[str, tuple[Decimal, Decimal, Decimal, Decimal]] = {
+    "gpt-6.2-sol": (Decimal("2"), Decimal("0.10"), Decimal("10"), Decimal("2.50")),
 }
+# Per-request long-context threshold (total input tokens: uncached + cache read + cache write)
+# and long-context prices (2x input / 2x cached read / 1.5x output / 2x cache write over 272K).
+_OPENAI_LONG_CONTEXT_TIERS: dict[str, tuple[int, tuple[Decimal, Decimal, Decimal, Decimal]]] = {
+    "gpt-6.2-sol": (272_000, (Decimal("4"), Decimal("0.20"), Decimal("15"), Decimal("5"))),
+}
+_StepPrices = tuple[Decimal, Decimal, Decimal] | tuple[Decimal, Decimal, Decimal, Decimal]
 _CODEX_API_TOKENS = ("input_tokens", "cached_input_tokens", "output_tokens")
 # Gemini API credits (owner order 2026-12-10). https://aistudio.google.com/docs/pricing, Gemini 4 Neon,
 # standard paid tier: USD per million input, cached (implicit caching) input, and output tokens, thinking included.
@@ -79,8 +86,8 @@ def _token_count(value: object) -> int | None:
 
 def _opencode_step_cost(
     step: object,
-    prices: tuple[Decimal, Decimal, Decimal],
-    long_tier: tuple[int, tuple[Decimal, Decimal, Decimal]] | None = None,
+    prices: _StepPrices,
+    long_tier: tuple[int, _StepPrices] | None = None,
 ) -> tuple[Decimal, int] | None:
     """Price one OpenCode token map and return ``(usd, total_input_tokens)``, or ``None`` if malformed."""
     if not isinstance(step, dict):
@@ -96,8 +103,14 @@ def _opencode_step_cost(
     uncached, output, reasoning, cache_read, cache_write = cast("tuple[int, int, int, int, int]", tokens)
     total_input = uncached + cache_read + cache_write
     active = long_tier[1] if long_tier is not None and total_input > long_tier[0] else prices
-    # A cache write is billed as input; the price table's output price includes thinking/reasoning.
-    cost = ((uncached + cache_write) * active[0] + cache_read * active[1] + (output + reasoning) * active[2]) / 1_000_000
+    # Gemini bills cache writes at the input rate (3-tuple); OpenAI bills them at a separate rate (4-tuple).
+    cache_write_rate = active[3] if len(active) == 4 else active[0]
+    cost = (
+        uncached * active[0]
+        + cache_write * cache_write_rate
+        + cache_read * active[1]
+        + (output + reasoning) * active[2]
+    ) / 1_000_000
     return cost, total_input
 
 
@@ -140,7 +153,7 @@ def _openai_api_run_cost(record: Mapping[str, Any]) -> Decimal | None:
         return None
     model = record.get("resolved_model") if record.get("resolved_model_known") is True else record.get("model")
     key = model.removeprefix("openai/") if isinstance(model, str) else None
-    prices = _CODEX_API_PRICES.get(key) if isinstance(key, str) else None
+    prices = _OPENAI_STEP_PRICES.get(key) if isinstance(key, str) else None
     if prices is None or key is None:
         return None
     long_tier = _OPENAI_LONG_CONTEXT_TIERS.get(key)
