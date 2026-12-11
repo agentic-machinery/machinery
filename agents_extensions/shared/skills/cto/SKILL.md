@@ -70,7 +70,10 @@ in every model call, plus instructions to run `lu-driver-state render --lane cto
 - Write to the operator in plain, simple English: lead with what changed and what they must
   know or do, say what each piece of work is for in everyday words, and keep it short. No
   task ids, tracker ids, hashes, nonces or abbreviations unless asked; a PR number only next
-  to a plain description. The codes stay in driver state and worker messages.
+  to a plain description. The codes stay in driver state and worker messages. Messages to the
+  operator through a bot go only through the CTO send helper kept in the private infra
+  repository (for eggbot it publishes and fires the wake), never a raw Fleet publish to the bot,
+  which skips the wake.
 - Timestamps come only from `date -u`, in the same command that uses them.
 
 ## Routing

@@ -105,7 +105,9 @@ same-day fix, with a short weekly summary for the owner on Sunday.
       is stated; never through grep.
 - [ ] New tracks, priorities and claimed gates cite the governing operator order in the
       tracker and binding rule. Remove an artificial gate under approved authority;
-      an existing check alone does not establish a required gate.
+      an existing check alone does not establish a required gate. A claim about a gate's breadth
+      ("blocks every PR", "all lanes") is relayed only after one counter-example check run now
+      (for example the same check's result on an unrelated PR).
 - [ ] Proposed experiments state their cost and whether a rule already decides the question.
       Drop an experiment if a rule settles it.
 - [ ] Localization claims trace locale selection in the rendering consumer or cite a test
