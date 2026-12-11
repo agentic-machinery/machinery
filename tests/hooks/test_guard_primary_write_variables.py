@@ -30,6 +30,7 @@ from unittest.mock import patch
 
 import pytest
 
+from agents_extensions.shared.hooks.shell_shlex import split_operator_run
 from lu_machinery.common.repo_root import machinery_path
 from lu_machinery.common.scratch import ensure_scratch_root
 
@@ -82,10 +83,13 @@ def outside() -> Iterator[Path]:
         yield Path(path).resolve()
 
 
-def _bash(repo: Path, outside: Path, command: str) -> subprocess.CompletedProcess[str]:
-    """Run the hook's real ``main`` on a Bash payload from the dispatch worktree."""
+def _bash(
+    repo: Path, outside: Path, command: str, *, from_primary: bool = False
+) -> subprocess.CompletedProcess[str]:
+    """Run the hook's real ``main`` on a Bash payload from the dispatch worktree or primary checkout."""
     command = command.replace("<out>", str(outside)).replace("<primary>", str(repo))
-    payload = {"tool_name": "Bash", "cwd": str(repo / WORKTREE), "tool_input": {"command": command}}
+    cwd = repo if from_primary else repo / WORKTREE
+    payload = {"tool_name": "Bash", "cwd": str(cwd), "tool_input": {"command": command}}
     stdout, stderr = io.StringIO(), io.StringIO()
     env = {
         **_clean_env(),
@@ -295,8 +299,20 @@ def test_wrapper_and_dynamic_command_attack_class_stays_refused(repo: Path, outs
             id="nested-subshell-command-side-effect",
         ),
         pytest.param(
-            "REPLY=<out>; ((true); (read -r <<< <primary>; echo x > $REPLY/curriculum/tracked.md))",
+            "REPLY=<out>; ((read -r <<< <primary>; echo x > $REPLY/curriculum/tracked.md); true)",
             id="adjacent-dparen-backtrack-subshell",
+        ),
+        pytest.param(
+            "REPLY=<out>; ((read -r <<< <primary>; echo x > $REPLY/curriculum/tracked.md) && true)",
+            id="adjacent-dparen-and-backtrack-subshell",
+        ),
+        pytest.param(
+            "REPLY=<out>; echo $((read -r <<< <primary>; echo x > $REPLY/curriculum/tracked.md); true)",
+            id="dollar-dparen-backtrack-subshell",
+        ),
+        pytest.param(
+            "REPLY=<out>; (((read -r <<< <primary>; echo x > $REPLY/curriculum/tracked.md); true); true)",
+            id="triple-paren-outer-backtrack-subshell",
         ),
         pytest.param(
             'REPLY=<out>; (( read -r <<< <primary> && echo "))" && echo x > $REPLY/curriculum/tracked.md ); true)',
@@ -307,12 +323,32 @@ def test_wrapper_and_dynamic_command_attack_class_stays_refused(repo: Path, outs
             id="arith-cmdsubst-side-effect",
         ),
         pytest.param(
-            "REPLY=<out>; case x in a) read -r <<< <primary>; echo x > $REPLY/curriculum/tracked.md;; esac",
+            "S=<out>; case a in a) unset S; echo x > $S/curriculum/tracked.md;; esac",
             id="case-arm-body-side-effect",
+        ),
+        pytest.param(
+            "S=<out>; case a in (a|b) unset S; echo x > $S/curriculum/tracked.md;; esac",
+            id="case-arm-body-optparen-side-effect",
+        ),
+        pytest.param(
+            "S=<out>; case a in a) echo A;& b) unset S; echo x > $S/curriculum/tracked.md;; esac",
+            id="case-fallthrough-arm-body-side-effect",
+        ),
+        pytest.param(
+            "S=<out>; case a in a) echo A;;& a) unset S; echo x > $S/curriculum/tracked.md;; esac",
+            id="case-resume-arm-body-side-effect",
         ),
         pytest.param(
             "REPLY=<out>; case x in $(read -r <<< <primary>; echo x > $REPLY/curriculum/tracked.md)) echo ok;; esac",
             id="case-pattern-cmdsubst-side-effect",
+        ),
+        pytest.param(
+            'S=<out>; for name in "${S:=<primary>}"; do echo ok; done; echo x > $S/curriculum/tracked.md',
+            id="for-list-param-assign-side-effect",
+        ),
+        pytest.param(
+            "REPLY=<out>; select name in a b; do echo x > $REPLY/curriculum/tracked.md; done",
+            id="select-implicit-reply",
         ),
         pytest.param(
             "MAPFILE=<out>; mapfile -t <<< <primary>; echo x > $MAPFILE/curriculum/tracked.md",
@@ -351,6 +387,11 @@ def test_wrapper_and_dynamic_command_attack_class_stays_refused(repo: Path, outs
         pytest.param('S=<out>; echo "${S=1}"; echo x > $S/curriculum/tracked.md', id="quoted-param-assign"),
         pytest.param("S=<out>; echo $((++S)); echo x > $S/curriculum/tracked.md", id="arith-preinc"),
         pytest.param("S=<out>; (( 0 < ++S )); echo x > $S/curriculum/tracked.md", id="arith-cmd-redirect-like-preinc"),
+        pytest.param("S=<out>; (( a=++S )); echo x > $S/curriculum/tracked.md", id="arith-assign-rhs-preinc"),
+        pytest.param("S=<out>; (( a=1,S=2 )); echo x > $S/curriculum/tracked.md", id="arith-comma-assign"),
+        pytest.param("S=<out>; (( a[S|=1]=0 )); echo x > $S/curriculum/tracked.md", id="arith-bitor-assign-subscript"),
+        pytest.param("S=<out>; (( S <<= 1 )); echo x > $S/curriculum/tracked.md", id="arith-lshift-assign"),
+        pytest.param("S=<out>; (( 1 + $(( S = 1 )) )); echo x > $S/curriculum/tracked.md", id="nested-dollar-arith-assign"),
         pytest.param("S=<out>; echo ${a[S=1]}; echo x > $S/curriculum/tracked.md", id="array-subscript-arith-assign"),
         pytest.param("S=<out>; [[ ++S -ge 0 ]]; echo x > $S/curriculum/tracked.md", id="cond-expr-arith-preinc"),
         pytest.param(
@@ -531,3 +572,112 @@ def test_ansi_c_words_fail_closed_in_expander(command: str):
     segments = hook._expanded_segments(command, inherit=False)
     target = segments[-1][-1]
     assert target.unresolved_at == 0, str(target)
+
+
+def test_split_operator_run_keeps_all_bash_case_terminators_intact():
+    """Defect class: shared operator splitter breaks Bash case fall-through terminators ;& and ;;& (#2497 F13)."""
+    assert split_operator_run(";;") == [";;"]
+    assert split_operator_run(";&") == [";&"]
+    assert split_operator_run(";;&") == [";;&"]
+    assert split_operator_run(");;&(") == [")", ";;&", "("]
+    assert split_operator_run(");&(") == [")", ";&", "("]
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        # F11: arithmetic comparisons, shifts, assignments and $((...)) from protected primary cwd.
+        pytest.param(
+            'S=<out>; (( a > 0 && a >> 1 && a << 1 && (a + 1) > 0 && (a & 1) )); (( a=1 > 0 )); '
+            '(( ${#S} >= 1 && ${#S} <= 999 && ${#S} == 10 && ${#S} != 0 )); (((a+1) > 0)); echo x > "$S/out.txt"',
+            id="primary-cwd-arith-comparisons-and-shifts",
+        ),
+        pytest.param(
+            'S=<out>; echo $(( a > 0 )) $(( ${#S} >= 1 )); echo x > "$S/out.txt"',
+            id="primary-cwd-dollar-arith-comparisons",
+        ),
+        pytest.param(
+            'for (( i=2; i>0; i-- )); do echo ok; done; '
+            'for (( i=0; i <= ${#LU_TASK_SCRATCH}; i++ )) do echo ok; done; '
+            'for ((;;)); do break; done; echo x > "$LU_TASK_SCRATCH/out.txt"',
+            id="primary-cwd-for-arith-forms",
+        ),
+        # F11: case selectors, writer-named/assignment-like patterns, empty inline case, multiline in.
+        pytest.param(
+            'S=<out>; case tee in tee|rm|cp|git|cd) echo ok; esac; '
+            'case tee in esac; case in\nin\n  in) echo ok;;\nesac\n'
+            'case "$arg" in\n  S=*|LU_TASK_SCRATCH=*) echo ok;;\nesac\n'
+            'echo x > "$S/out.txt"',
+            id="primary-cwd-case-writer-assign-and-empty-forms",
+        ),
+        # F12: quoted and backslash-escaped operator characters inside case patterns.
+        pytest.param(
+            'case "$x" in "||"|";"|"&&"|"&"|"<"|">"|"("|")"|\n'
+            "  '|'|';;'|';&'|';;&'|\\||\\;|\\(|\\)) echo ok;;\n"
+            '  (";;"|";&"|";;&"|"||"|"&&"|"&"|";"|"|"|"<"|">"|"("|")") echo ok2;;\n'
+            '  "\n") echo nl;;\n'
+            'esac; S=<out>; echo x > "$S/out.txt"',
+            id="primary-cwd-case-quoted-and-escaped-operators",
+        ),
+        # F13: all three Bash case terminators (;;, ;&, ;;&), including optional-(pat), no-space, empty arm.
+        pytest.param(
+            'case a in a) echo A;& (b) echo B;;& (a|c) echo A2;; esac; '
+            'case a in a)echo A;&(b);;a);;&c)echo C;;esac; '
+            'S=<out>; echo x > "$S/out.txt"',
+            id="primary-cwd-case-all-terminators",
+        ),
+        # F14: for/select headers preserve literal list values (inherited/bound vars) and writer names.
+        pytest.param(
+            'S=<out>; for name in LU_TASK_SCRATCH TMPDIR HOME S tee rm git; do echo "$name"; done; '
+            'select tee in LU_TASK_SCRATCH TMPDIR HOME rm; do echo "$tee"; break; done; '
+            'for name\nin LU_TASK_SCRATCH TMPDIR; do echo "$name"; done; '
+            'for name; do echo "$name"; done; '
+            'for x in $(echo a) $(echo b); do echo "$x"; done; '
+            'for in in LU_TASK_SCRATCH; do echo "$in"; done; '
+            'echo x > "$S/out.txt" && echo y > "$LU_TASK_SCRATCH/out2.txt"',
+            id="primary-cwd-for-and-select-header-forms",
+        ),
+        # Real safe redirects on compound closers remain allowed from primary cwd.
+        pytest.param(
+            '(( a > 0 )) > "$LU_TASK_SCRATCH/a.txt"; '
+            'case a in a) echo ok;; esac > "$LU_TASK_SCRATCH/b.txt"; '
+            'case a in esac > "$LU_TASK_SCRATCH/c.txt"; '
+            'for x in a; do echo ok; done > "$LU_TASK_SCRATCH/d.txt"',
+            id="primary-cwd-safe-compound-closer-redirects",
+        ),
+    ],
+)
+def test_non_command_syntax_from_primary_cwd_is_not_refused(repo: Path, outside: Path, command: str):
+    """Defect class: non-command Bash syntax leaks into write/cwd scanners or poisons bindings (#2497 F11-F14)."""
+    result = _bash(repo, outside, command, from_primary=True)
+    assert result.returncode == 0, result.stderr
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        pytest.param("(( a > 0 )) > curriculum/tracked.md", id="arith-closer-redirect-blocked"),
+        pytest.param("(( $(echo x > curriculum/tracked.md) > 0 ))", id="arith-cmdsubst-write-blocked"),
+        pytest.param("case a in a) echo ok;; esac > curriculum/tracked.md", id="case-esac-redirect-blocked"),
+        pytest.param("case a in esac > curriculum/tracked.md", id="case-empty-esac-redirect-blocked"),
+        pytest.param(
+            'case "$(echo x > curriculum/tracked.md)" in *) echo ok;; esac',
+            id="case-selector-cmdsubst-write-blocked",
+        ),
+        pytest.param(
+            "case a in $(echo x > curriculum/tracked.md)) echo ok;; esac",
+            id="case-pattern-cmdsubst-write-blocked",
+        ),
+        pytest.param("for x in a; do echo ok; done > curriculum/tracked.md", id="for-done-redirect-blocked"),
+        pytest.param(
+            "for x in $(echo x > curriculum/tracked.md); do echo ok; done",
+            id="for-list-cmdsubst-write-blocked",
+        ),
+    ],
+)
+def test_real_writes_on_non_command_constructs_stay_refused_from_primary_cwd(
+    repo: Path, outside: Path, command: str
+):
+    """Defect class: suppressing non-command syntax hides real compound-closer redirects or $(...) writes (#2497 F11)."""
+    result = _bash(repo, outside, command, from_primary=True)
+    assert result.returncode == 2, result.stderr

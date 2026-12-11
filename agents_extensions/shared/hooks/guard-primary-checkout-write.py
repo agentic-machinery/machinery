@@ -424,8 +424,9 @@ def write_tool_targets(tool_input: dict) -> list[str]:
 # target extraction — write-capable Bash
 # ---------------------------------------------------------------------------
 
+_CASE_TERMINATORS = frozenset({";;", ";&", ";;&"})
 # Control operators that separate one logical command from the next.
-_CONTROL_OPS = frozenset({"&&", "||", ";", ";;", "|", "|&", "&", "(", ")", "\n"})
+_CONTROL_OPS = frozenset({"&&", "||", ";", "|", "|&", "&", "(", ")", "\n"}) | _CASE_TERMINATORS
 
 # ``>&`` duplicates a descriptor only for a numeric operand (or closes it for
 # ``-``); otherwise it opens a file. ``<>`` opens read-write and can create.
@@ -605,6 +606,9 @@ _LITERAL_SENTINELS = {
     "&": "",
     "(": "\ue008",
     ")": "\ue009",
+    "|": "\ue00a",
+    ";": "\ue00b",
+    "\n": "\ue00c",
 }
 # The ``$`` of an unquoted ANSI-C ``$'`` opener (#10633): the span stays
 # undecoded literal text, and ``_expand_word`` marks its value unknown there.
@@ -693,7 +697,7 @@ def _mask_quoted_literals(command: str) -> str:
         char = command[i]
         if char == "\\" and not in_single and i + 1 < len(command):
             following = command[i + 1]
-            if following in "$`<>&" or (not in_double and following in "~=()"):
+            if following in "$`<>&" or (not in_double and following in "~=()|;"):
                 out.append(_LITERAL_SENTINELS[following])
             else:
                 out.extend((char, following))
@@ -705,7 +709,7 @@ def _mask_quoted_literals(command: str) -> str:
             in_double = not in_double
         elif char == "$" and not in_single and not in_double and command.startswith("'", i + 1):
             char = _ANSI_C_OPENER
-        elif char in _LITERAL_SENTINELS and (in_single or (in_double and char in "~=<>&()")):
+        elif char in _LITERAL_SENTINELS and (in_single or (in_double and char in "~=<>&()|;\n")):
             char = _LITERAL_SENTINELS[char]
         out.append(char)
         i += 1
@@ -805,8 +809,40 @@ class _AdjacentOp(str):
     """A parenthesis operator adjacent to an identical operator in one punctuation run."""
 
 
-def _find_arith_openers(tokens: list[str]) -> set[int]:
-    """Return token indices of the second ``(`` in positively matched ``(( ... ))`` forms.
+def _arith_tokens_mutate(tokens: list[str]) -> bool:
+    """Whether an arithmetic token sequence contains a Bash assignment or inc/dec operator."""
+    prev = ""
+    for tok in tokens:
+        if "++" in tok or "--" in tok:
+            return True
+        pos = tok.find("=")
+        while pos != -1:
+            is_eq = (
+                tok[pos : pos + 2] == "=="
+                and (pos == 0 or tok[pos - 1] != "=")
+                and tok[pos + 2 : pos + 3] != "="
+            ) or (
+                pos > 0
+                and tok[pos - 1 : pos + 1] == "=="
+                and (pos < 2 or tok[pos - 2] != "=")
+                and tok[pos + 1 : pos + 2] != "="
+            )
+            is_ne = pos > 0 and tok[pos - 1] == "!" and tok[pos + 1 : pos + 2] != "="
+            is_cmp = (pos == 0 and prev in ("<", ">") and tok[pos + 1 : pos + 2] != "=") or (
+                pos > 0
+                and tok[pos - 1] in ("<", ">")
+                and (pos < 2 or tok[pos - 2] != tok[pos - 1])
+                and tok[pos + 1 : pos + 2] != "="
+            )
+            if not (is_eq or is_ne or is_cmp):
+                return True
+            pos = tok.find("=", pos + 1)
+        prev = tok
+    return False
+
+
+def _find_arith_openers(tokens: list[str]) -> tuple[set[int], set[int]]:
+    """Return matched ``(( ... ))`` opener indices and token indices in mutating clauses.
 
     Bash parses ``((`` as arithmetic only when the first ``)`` closing its inner ``(`` is
     immediately adjacent to a second ``)`` (``))``); otherwise Bash backtracks and runs nested
@@ -815,6 +851,7 @@ def _find_arith_openers(tokens: list[str]) -> set[int]:
     nested subshells are never misclassified as arithmetic (#2497).
     """
     arith_openers: set[int] = set()
+    mutating_arith_tokens: set[int] = set()
     n = len(tokens)
     i = 0
     while i < n - 1:
@@ -843,12 +880,43 @@ def _find_arith_openers(tokens: list[str]) -> set[int]:
                             and tokens[j + 1] == ")"
                         ):
                             arith_openers.add(i + 1)
+                            # Mark token indices in each `;`-separated arithmetic clause that mutates
+                            # a variable (including `|=` / `&=` split across control ops), skipping
+                            # nested `$(...)` / `$((...))` spans which are evaluated separately.
+                            clause: list[tuple[int, str]] = []
+                            paren_depth = 0
+                            subst_depth = 0
+                            for k in range(i + 2, j):
+                                ctok = tokens[k]
+                                if subst_depth > 0:
+                                    if ctok == "(":
+                                        subst_depth += 1
+                                    elif ctok == ")":
+                                        subst_depth -= 1
+                                    continue
+                                if ctok == "(" and k > i + 2 and tokens[k - 1].endswith("$"):
+                                    subst_depth = 1
+                                    continue
+                                if ctok == "(":
+                                    paren_depth += 1
+                                    clause.append((k, ctok))
+                                elif ctok == ")":
+                                    paren_depth -= 1
+                                    clause.append((k, ctok))
+                                elif paren_depth == 0 and ctok == ";":
+                                    if _arith_tokens_mutate([t for _, t in clause]):
+                                        mutating_arith_tokens.update(idx for idx, _ in clause)
+                                    clause = []
+                                else:
+                                    clause.append((k, ctok.translate(_UNMASK)))
+                            if _arith_tokens_mutate([t for _, t in clause]):
+                                mutating_arith_tokens.update(idx for idx, _ in clause)
                         break
-                elif depth == 0 and tok in (";", ";;") and not is_for_arith:
+                elif depth == 0 and tok in (";", ";;", ";&", ";;&") and not is_for_arith:
                     has_top_semi = True
                 j += 1
         i += 1
-    return arith_openers
+    return arith_openers, mutating_arith_tokens
 
 
 def _tokenize(command: str) -> list[str]:
@@ -1172,7 +1240,7 @@ class _Expander:
         self, tokens: list[str], first: Optional[_Expander] = None, *, inherit: bool  # noqa: UP045
     ) -> None:
         self.tokens = tokens
-        self.arith_openers = _find_arith_openers(tokens)
+        self.arith_openers, self.mutating_arith_tokens = _find_arith_openers(tokens)
         self.inherit = inherit  # the shell inherits the hook's environment (top level only)
         self.bindings: Bindings = {}
         self.values: dict[str, set[str]] = {}
@@ -1182,8 +1250,9 @@ class _Expander:
         # Names bound in the current top-level AND-OR list; a trailing ``&`` runs the whole
         # list in a background subshell, so those bindings never reach later commands (#2497).
         self.list_bound: set[str] = set()
-        self.frames: list[str] = []  # "paren:N" | "arith:N" | "compound" | "case:selector|pattern|pattern_paren|body"
+        self.frames: list[str] = []  # "paren:N" | "subst:N" | "arith:N" | "compound" | "loop:var|list|expect_do" | "case:selector|pattern|pattern_paren|body"
         self.paren_serial = 0
+        self.after_subst = False  # immediately after closing a $(...) or $((...)) argument substitution
         self.poisoned = False  # unbalanced scope: nothing after is unconditional
         self.ifs_changed = False  # unquoted values may split anywhere: none is known
         self.assigned: Optional[set[str]] = None  # noqa: UP045
@@ -1328,23 +1397,34 @@ class _Expander:
 
     def _operator(self, op: str, *, is_arith_open: bool = False, last_raw: str = "") -> None:
         top = self.frames[-1] if self.frames else ""
+        if op not in ("(", ")"):
+            self.after_subst = False
         if op == "(":
+            self.after_subst = False
             # Optional POSIX ``case`` pattern opener ``(pat)`` only directly after ``in``/``;;``/newline.
             if top == "case:pattern" and not is_arith_open and last_raw in ("", "in"):
                 self.frames[-1] = "case:pattern_paren"
                 return
             self.paren_serial += 1
             in_arith_group = top.startswith("arith:") and not last_raw.endswith("$")
-            kind = "arith" if (is_arith_open or in_arith_group) else "paren"
+            if is_arith_open or in_arith_group:
+                kind = "arith"
+            elif last_raw.endswith("$"):
+                kind = "subst"
+            else:
+                kind = "paren"
             self.frames.append(f"{kind}:{self.paren_serial}")
         elif op == ")":
-            if top.startswith(("paren:", "arith:")):
-                self.frames.pop()
+            if top.startswith(("paren:", "subst:", "arith:")):
+                popped = self.frames.pop()
+                self.after_subst = popped.startswith("subst:")
             elif top in ("case:pattern", "case:pattern_paren"):
                 self.frames[-1] = "case:body"
+                self.after_subst = False
             else:
                 self.poisoned = True
-        elif op == ";;":
+                self.after_subst = False
+        elif op in _CASE_TERMINATORS:
             if top == "case:body":
                 self.frames[-1] = "case:pattern"
             elif top.startswith("case:"):
@@ -1354,6 +1434,11 @@ class _Expander:
             top in ("case:pattern", "case:pattern_paren") and op not in ("|", "\n")
         ):
             self.frames[-1] = "case:body"
+            self.poisoned = True
+        elif (top == "loop:var" and op == ";") or (top == "loop:list" and op in (";", "\n")):
+            self.frames[-1] = "loop:expect_do"
+        elif top in ("loop:var", "loop:list", "loop:expect_do") and op != "\n":
+            self.frames[-1] = "compound"
             self.poisoned = True
 
     def _strip_reserved(self, tokens: list[str]) -> tuple[list[str], str]:
@@ -1367,13 +1452,21 @@ class _Expander:
             if tok == "!":
                 self.negated = True
             if tok in _COMPOUND_OPENERS:
-                self.frames.append("case:selector" if tok == "case" else "compound")
+                if tok == "case":
+                    self.frames.append("case:selector")
+                elif tok in ("for", "select"):
+                    self.frames.append("loop:var")
+                else:
+                    self.frames.append("compound")
                 if tok in ("for", "select", "case"):
                     header = tok
                     if tok == "select":
                         self._forget("REPLY")
                     i += 1
                     break
+            elif tok == "do":
+                if self.frames and self.frames[-1].startswith("loop:"):
+                    self.frames[-1] = "compound"
             elif tok in _COMPOUND_CLOSERS:
                 if self.frames and (
                     self.frames[-1].startswith("case:") if tok == "esac" else self.frames[-1] == "compound"
@@ -1404,7 +1497,9 @@ class _Expander:
 
     # -- segments ------------------------------------------------------------
 
-    def _segment(self, tokens: list[str], prev_op: str, next_op: str) -> list[ShellWord]:
+    def _segment(
+        self, tokens: list[str], prev_op: str, next_op: str, *, arith_mutates: bool = False
+    ) -> list[ShellWord]:
         body, header = self._strip_reserved(tokens)
         self.uv_dir_bound = self._bound("UV_WORKING_DIR")
         # ``UV_ENV_FILE`` names a dotenv file a nested uv reads ``UV_WORKING_DIR`` from.
@@ -1429,6 +1524,75 @@ class _Expander:
                 i += 1
         argv_raw = [body[idx] for idx in argv_indices]
         has_redirects = len(argv_indices) != len(body)
+
+        top_frame = self.frames[-1] if self.frames else ""
+        in_arith = top_frame.startswith("arith:")
+        in_case_header = False
+        if top_frame == "case:selector":
+            in_case_header = True
+            search_in = argv_raw[1:] if header == "case" else argv_raw
+            if "in" in search_in:
+                self.frames[-1] = "case:pattern"
+                top_frame = "case:pattern"
+                after_in = search_in[search_in.index("in") + 1 :]
+                if after_in == ["esac"] and next_op != ")":
+                    self.frames.pop()
+                    top_frame = self.frames[-1] if self.frames else ""
+                    if has_redirects:
+                        # ``case x in esac > out`` has real redirects on the closed compound command.
+                        in_case_header = False
+                        for idx in argv_indices:
+                            self._expand(body[idx])
+                        argv_set = set(argv_indices)
+                        body = [tok for idx, tok in enumerate(body) if idx not in argv_set]
+                        argv_indices = []
+                        argv_raw = []
+        elif top_frame in ("case:pattern", "case:pattern_paren"):
+            in_case_header = True
+
+        in_loop_header = False
+        if header in ("for", "select"):
+            in_loop_header = True
+            if "in" in argv_raw[1:] and self.frames and self.frames[-1] == "loop:var":
+                self.frames[-1] = "loop:list"
+                top_frame = "loop:list"
+        elif top_frame == "loop:var" and argv_raw and argv_raw[0] == "in":
+            in_loop_header = True
+            self.frames[-1] = "loop:list"
+            top_frame = "loop:list"
+        elif top_frame == "loop:list":
+            in_loop_header = True
+
+        # A chained ``$(...)`` / ``$((...))`` argument prefix immediately after a closed
+        # substitution belongs to the enclosing command's argument list, not a new command.
+        is_subst_arg_opener = (
+            self.after_subst
+            and next_op == "("
+            and not has_redirects
+            and len(argv_raw) == 1
+            and argv_raw[0].endswith("$")
+            and not _ASSIGN_RE.match(argv_raw[0])
+        )
+        self.after_subst = False
+        # Non-command syntax (arithmetic spans, case selectors/patterns, and for/select headers)
+        # still runs expansion and mutation side-effects, but emits no command segment so
+        # comparison operators or writer-named words never reach the write/cwd/Git scanners (#2497).
+        is_non_command = not self.timed and (
+            in_arith or is_subst_arg_opener or ((in_loop_header or in_case_header) and not has_redirects)
+        )
+        if is_non_command:
+            for tok in body:
+                self._expand(tok)
+            if header in ("for", "select"):
+                self._forget_leading_names(argv_raw[:1])
+            if in_arith:
+                unmasked_body = [tok.translate(_UNMASK) for tok in body]
+                if arith_mutates or _arith_tokens_mutate(unmasked_body):
+                    for tok in unmasked_body:
+                        for match in _IDENT_RE.finditer(tok):
+                            self._forget(match.group(0))
+                self._forget_leading_names(argv_raw)
+            return []
 
         lead = 0
         while lead < len(argv_raw) and _ASSIGN_RE.match(argv_raw[lead]):
@@ -1468,39 +1632,18 @@ class _Expander:
         if self.timed:
             self.refusal = _timed_refusal(words)
         if header in ("for", "select"):
-            self._forget_leading_names(argv_raw)
+            self._forget_leading_names(argv_raw[:1])
         for tok in argv_raw[:lead]:  # ``S=x cmd``: cmd's environment, never a binding
             self._forget(_ASSIGN_RE.match(tok).group(1))
-        if any(frame.startswith("arith:") for frame in self.frames):
-            unmasked_body = [tok.translate(_UNMASK) for tok in body]
-            if any(_has_arith_mutation(tok) for tok in unmasked_body):
-                for tok in unmasked_body:
-                    for match in _IDENT_RE.finditer(tok):
-                        self._forget(match.group(0))
-        if any(frame.startswith(("paren:", "arith:")) for frame in self.frames):
+        if any(frame.startswith(("paren:", "subst:", "arith:")) for frame in self.frames):
             self._forget_leading_names(argv_raw[lead:])
-        top_frame = self.frames[-1] if self.frames else ""
-        in_case_header = False
-        if top_frame == "case:selector":
-            in_case_header = True
-            search_in = argv_raw[1:] if header == "case" else argv_raw
-            if "in" in search_in:
-                self.frames[-1] = "case:pattern"
-                top_frame = "case:pattern"
-        elif top_frame in ("case:pattern", "case:pattern_paren"):
-            in_case_header = True
-        is_non_command = not self.timed and (
-            top_frame.startswith("arith:")
-            or ((header in ("for", "select") or in_case_header) and not has_redirects)
-        )
         can_bind = lead == 0 and not has_redirects
-        if not is_non_command:
-            self._command_effects(
-                argv_raw[lead:],
-                [words[idx] for idx in argv_indices[lead:]],
-                unconditional=unconditional and can_bind,
-                chained=chained and can_bind,
-            )
+        self._command_effects(
+            argv_raw[lead:],
+            [words[idx] for idx in argv_indices[lead:]],
+            unconditional=unconditional and can_bind,
+            chained=chained and can_bind,
+        )
         return words
 
     def _command_effects(
@@ -1625,12 +1768,18 @@ class _Expander:
             if current:
                 # Reserved words and compound frames can defer or repeat this command.
                 simple_command = not self.frames and not self.poisoned
-                words = self._segment(current, prev_op, tok)
+                seg_start = idx - len(current)
+                words = self._segment(
+                    current,
+                    prev_op,
+                    tok,
+                    arith_mutates=any(k in self.mutating_arith_tokens for k in range(seg_start, idx)),
+                )
                 if words:
                     scope = tuple(
                         int(frame.split(":", 1)[1])
                         for frame in self.frames
-                        if frame.startswith(("paren:", "arith:"))
+                        if frame.startswith(("paren:", "subst:", "arith:"))
                     )
                     segments.append(
                         ShellSegment(

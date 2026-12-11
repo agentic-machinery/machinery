@@ -1534,6 +1534,12 @@
     },
     {
       "guard": "primary_checkout_write",
+      "command_index": 71,
+      "before": true,
+      "after": false
+    },
+    {
+      "guard": "primary_checkout_write",
       "command_index": 455,
       "before": false,
       "after": true
