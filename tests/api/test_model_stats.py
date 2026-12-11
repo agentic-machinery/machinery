@@ -112,6 +112,7 @@ def test_model_value_sections_ask_a_question_answer_it_and_explain_the_figures()
     explanations = {
         "quality-code": ("first-round PR approval", "7-day post-merge rework"),
         "quality-review": ("blocking-finding precision", "not review volume"),
+        "quality-refusals": ("approve vs changes requested per reviewer and author", "unknown stays unknown"),
         "quality-content": ("curriculum and lab content writing", "source-verification content reviews"),
         "work-mix": ("grouped by what the work actually was", "pre-start admission refusals separated"),
         "about": ("Merged share divides those merges by all write tasks", "Low sample means"),
@@ -4942,3 +4943,53 @@ def test_quality_leaders_rank_code_review_and_content_without_review_volume_bias
     html = machinery_path("api/dashboards/model-stats.html").read_text()
     assert "AGY reports fresh input" not in html
     assert "Gemini reports fresh input" in html
+
+
+def test_reviewer_refusals_report_outcomes_per_round_and_unknown_fix_share(tmp_path):
+    """Defect class: hiding reviewer refusal rates per author/round or showing 0% suggested-fix share when fix data is absent."""
+    batch_state, tasks = _state(tmp_path)
+    # Round 1: structured v1 finding with smallest_fix recorded -> changes requested.
+    rec1 = {
+        "schema_version": 2, "task_id": "rev-r1", "agent": "claude", "model": "claude-opus-5-5",
+        "resolved_model": "claude-opus-5-5", "resolved_model_known": True, "effort": "high",
+        "mode": "read-only", "status": "done", "review_profile": "code", "review_risk": "medium",
+        "pr": 55, "review_author_model": "gpt-6.2-sol",
+        "started_at": (NOW - timedelta(hours=3)).isoformat(),
+        "finished_at": (NOW - timedelta(hours=2)).isoformat(),
+    }
+    (tasks / "rev-r1.json").write_text(json.dumps(rec1))
+    v1_payload = {
+        "schema_version": "code-review-findings.v1",
+        "overall": {"correctness": "incorrect", "explanation": "One P1 bug.", "confidence": 0.9},
+        "findings": [{
+            "id": "F1", "title": "Bug", "body": "Null deref", "priority": "P1", "confidence": 0.9,
+            "category": "bug",
+            "location": {"path": "lu_machinery/api/x.py", "start_line": 10, "end_line": 12, "claim_type": "present"},
+            "verbatim": "x.foo()", "why_wrong": "x can be None", "smallest_fix": "guard if x is None",
+            "sources": ["none"],
+        }],
+    }
+    (tasks / "rev-r1.result").write_text(json.dumps(v1_payload))
+    # Round 2 on same PR: approved.
+    _review(tasks, "rev-r2", "correct", [], pr=55, agent="claude", model="claude-opus-5-5",
+            resolved_model="claude-opus-5-5", review_author_model="gpt-6.2-sol",
+            started_at=(NOW - timedelta(hours=1, minutes=30)).isoformat(),
+            finished_at=(NOW - timedelta(hours=1)).isoformat())
+    # Separate pair using legacy unversioned reply without smallest_fix -> suggested_fix_share stays None (unknown).
+    _review(tasks, "rev-legacy", "incorrect", ["P1"], pr=56, agent="codex", model="gpt-6.2-sol",
+            resolved_model="gpt-6.2-sol", review_author_model="gemini-4-neon")
+    rows.backfill(tasks, batch_state)
+    snap = stats.collect(batch_state, tmp_path, NOW, landing=stats.Landing())
+    refusals = {
+        (item["reviewer"], item["author"]): item
+        for item in snap["page_windows"]["7d"]["charts"]["quality_leaders"]["reviewer_refusals"]
+    }
+    opus_sol = refusals[("claude-opus-5-5", "gpt-6.2-sol")]
+    assert (opus_sol["rounds"], opus_sol["approved"], opus_sol["changes_requested"]) == (2, 1, 1)
+    assert opus_sol["round_1"] == {"approved": 0, "changes_requested": 1, "blocked": 0}
+    assert opus_sol["round_2_plus"] == {"approved": 1, "changes_requested": 0, "blocked": 0}
+    assert opus_sol["blocking_total"] == 1 and opus_sol["blocking_with_fix"] == 1
+    assert opus_sol["suggested_fix_share"] == 1.0
+
+    sol_neon = refusals[("gpt-6.2-sol", "gemini-4-neon")]
+    assert sol_neon["blocking_total"] is None and sol_neon["suggested_fix_share"] is None

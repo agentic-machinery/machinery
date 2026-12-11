@@ -1033,7 +1033,22 @@ def review_summary(raw: bytes, *, allow_sample: bool = False, allow_markdown: bo
             # From the same findings as the counts, so the reader's check (one path per P0-P1 finding) always holds.
             paths = sorted(path_digest(finding.path) for finding in evidence.findings
                            if finding.priority in BLOCKING_PRIORITIES)
-            return {"verdict": _RECORDED_VERDICTS[decision], "priorities": dict(counts), "blocking_paths": paths}
+            raw_findings = payload.get("findings") if isinstance(payload.get("findings"), list) else []
+            blocking_raw = [
+                f for f in raw_findings
+                if isinstance(f, Mapping) and f.get("priority") in BLOCKING_PRIORITIES
+            ]
+            blocking_with_fix = sum(
+                1 for f in blocking_raw
+                if isinstance(f.get("smallest_fix"), str) and bool(f["smallest_fix"].strip())
+            )
+            return {
+                "verdict": _RECORDED_VERDICTS[decision],
+                "priorities": dict(counts),
+                "blocking_paths": paths,
+                "blocking_total": len(blocking_raw),
+                "blocking_with_fix": blocking_with_fix,
+            }
         if "verdict" in payload and "overall" not in payload and "schema_version" not in payload:
             recorded = _recorded_review(payload["verdict"])
             return recorded if recorded is not None else fail("bad_fields")
@@ -2209,11 +2224,22 @@ def _review_ok(review: object, *, role: object, status: object, repo: object, da
         return False
     if review.keys() == {"verdict", "priorities"}:
         return True
-    if review.keys() == {"verdict", "priorities", "blocking_paths"}:
+    if review.keys() in (
+        {"verdict", "priorities", "blocking_paths"},
+        {"verdict", "priorities", "blocking_paths", "blocking_total", "blocking_with_fix"},
+    ):
         paths = review["blocking_paths"]
-        return (verdict != "unparsed" and isinstance(priorities, dict) and isinstance(paths, list)
-                and all(isinstance(p, str) and _PATH_DIGEST.fullmatch(p) for p in paths)
-                and len(paths) == sum(priorities.get(p, 0) for p in BLOCKING_PRIORITIES))
+        blocking_count = sum(priorities.get(p, 0) for p in BLOCKING_PRIORITIES) if isinstance(priorities, dict) else -1
+        base_ok = (verdict != "unparsed" and isinstance(priorities, dict) and isinstance(paths, list)
+                   and all(isinstance(p, str) and _PATH_DIGEST.fullmatch(p) for p in paths)
+                   and len(paths) == blocking_count)
+        if not base_ok:
+            return False
+        if "blocking_total" in review:
+            bt = review["blocking_total"]
+            bf = review["blocking_with_fix"]
+            return _count_value(bt) and _count_value(bf) and bf <= bt and bt == blocking_count
+        return True
     if verdict != "unparsed" or priorities is not None or review.keys() != {
         "verdict", "priorities", "unparsed_reason", "unparsed_sample",
     }:
@@ -2252,6 +2278,8 @@ def _well_formed(row: Mapping[str, Any], *, check_sample_visibility: bool = True
         isinstance(tokens_, dict) and tokens_.keys() == {"fresh_input", "cached_input", "output"}
         and all(_count_value(v) for v in tokens_.values()),
         _optional(row.get("usage_known"), lambda v: type(v) is bool),
+        _optional(row.get("mode"), lambda v: isinstance(v, str) and _LABEL.fullmatch(v) is not None and ".." not in v),
+        _optional(row.get("research_role"), lambda v: isinstance(v, str) and _LABEL.fullmatch(v) is not None and ".." not in v),
         _optional(row.get("implementation"), lambda v: type(v) is bool and (not v or row.get("role") == "write")),
         _optional(allowance, lambda a: isinstance(a, dict) and a.keys() == {"pool", "start", "finish"}
                   and (a["pool"] is None or (isinstance(a["pool"], str) and a["pool"] in POOLS))

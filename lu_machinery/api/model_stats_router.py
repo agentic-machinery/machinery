@@ -2104,12 +2104,96 @@ def _work_categories(rows: Sequence[_Row]) -> dict[str, Any]:
     }
 
 
+def _reviewer_refusals(rows: Sequence[_Row], author_name: Callable[[str], str] = str) -> list[dict[str, Any]]:
+    """Review outcomes by (reviewer, author) and round, plus suggested-fix share when recorded (#2516).
+
+    Rows without ``blocking_total``/``blocking_with_fix`` leave ``suggested_fix_share`` as ``None``
+    (unknown, never 0).
+    """
+    # Assign 1-based review round per (repo, pr) in chronological order for parsed review rows.
+    pr_rows: dict[tuple[str, int], list[_Row]] = defaultdict(list)
+    for row in rows:
+        if row.role == "review" and row.review is not None and row.review[0] in VERDICTS[:3]:
+            pr_key = _reviewed_pr(row)
+            if pr_key is not None:
+                pr_rows[pr_key].append(row)
+    round_of: dict[str, int] = {}
+    for bucket in pr_rows.values():
+        bucket.sort(key=lambda r: (r.moment, r.task_id))
+        for idx, r in enumerate(bucket, start=1):
+            round_of[r.task_id] = idx
+
+    pairs: dict[tuple[str, str], list[_Row]] = defaultdict(list)
+    for row in rows:
+        if row.role != "review" or row.review is None or row.review[0] not in VERDICTS[:3]:
+            continue
+        author = row.author or row.review_author
+        if not author:
+            continue
+        pairs[(row.model, author_name(author))].append(row)
+
+    out: list[dict[str, Any]] = []
+    for (reviewer, author), items in pairs.items():
+        approved = sum(1 for r in items if r.review is not None and r.review[0] == "correct")
+        changes = sum(1 for r in items if r.review is not None and r.review[0] == "incorrect")
+        blocked = sum(1 for r in items if r.review is not None and r.review[0] == "uncertain")
+        total = approved + changes + blocked
+        if not total:
+            continue
+
+        r1_app = r1_chg = r1_blk = 0
+        r2_app = r2_chg = r2_blk = 0
+        has_round = False
+        fix_total = 0
+        fix_with = 0
+        for r in items:
+            verdict = r.review[0] if r.review is not None else None
+            rd = round_of.get(r.task_id)
+            if rd == 1:
+                has_round = True
+                r1_app += int(verdict == "correct")
+                r1_chg += int(verdict == "incorrect")
+                r1_blk += int(verdict == "uncertain")
+            elif rd is not None and rd >= 2:
+                has_round = True
+                r2_app += int(verdict == "correct")
+                r2_chg += int(verdict == "incorrect")
+                r2_blk += int(verdict == "uncertain")
+            raw_rev = r.raw.get("review")
+            if isinstance(raw_rev, Mapping):
+                bt = raw_rev.get("blocking_total")
+                bf = raw_rev.get("blocking_with_fix")
+                if type(bt) is int and bt > 0 and type(bf) is int and 0 <= bf <= bt:
+                    fix_total += bt
+                    fix_with += bf
+
+        out.append({
+            "reviewer": reviewer,
+            "author": author,
+            "rounds": total,
+            "approved": approved,
+            "changes_requested": changes,
+            "blocked": blocked,
+            "approve_rate": round(approved / total, 3),
+            "refusal_rate": round(changes / total, 3),
+            "round_1": {"approved": r1_app, "changes_requested": r1_chg, "blocked": r1_blk} if has_round else None,
+            "round_2_plus": {"approved": r2_app, "changes_requested": r2_chg, "blocked": r2_blk} if has_round else None,
+            "blocking_total": fix_total if fix_total > 0 else None,
+            "blocking_with_fix": fix_with if fix_total > 0 else None,
+            "suggested_fix_share": round(fix_with / fix_total, 3) if fix_total > 0 else None,
+            "low_sample": total < LOW_SAMPLE,
+        })
+    out.sort(key=lambda item: (item["low_sample"], -item["refusal_rate"], -item["rounds"], item["reviewer"], item["author"]))
+    return out
+
+
 def _quality_leaders(
     rows: Sequence[_Row],
     models: Sequence[Mapping[str, Any]],
     authors: Sequence[Mapping[str, Any]],
     reviewer_accuracy: Mapping[str, Any],
     rework: Sequence[Mapping[str, Any]] | None = None,
+    author_name: Callable[[str], str] = str,
 ) -> dict[str, list[dict[str, Any]]]:
     """Quality-first leaderboards for writing code, giving reviews, and producing content (#2516)."""
     rework_by_model = {item["model"]: item for item in (rework or ())}
@@ -2272,6 +2356,7 @@ def _quality_leaders(
         "code_writing": code_models,
         "reviews": review_models,
         "content": content_models,
+        "reviewer_refusals": _reviewer_refusals(rows, author_name),
     }
 
 
@@ -2281,7 +2366,8 @@ def summarize(rows: Iterable[_Row], fine: _Fine | None = None,
               accuracy_rows: list[_Row] | None = None, reviewer_name: Callable[[str], str] = str,
               record_prs: list[dict[str, Any]] | None = None,
               label_outcomes: list[dict[str, Any]] | None = None,
-              rework: Sequence[Mapping[str, Any]] | None = None) -> dict[str, Any]:
+              rework: Sequence[Mapping[str, Any]] | None = None,
+              author_name: Callable[[str], str] = str) -> dict[str, Any]:
     """Every figure of one window's rows. ``touched`` is ``scan_touched`` over these rows' head pairs. Reviewer
     accuracy settles findings on ``accuracy_rows`` (default: these rows), whose reviewer ids must be the recorded
     ones, and groups them under ``reviewer_name``. ``record_prs`` is the window's published cohort
@@ -2305,7 +2391,7 @@ def summarize(rows: Iterable[_Row], fine: _Fine | None = None,
     }
     charts = _charts(models, prs, known)
     charts["work_categories"] = _work_categories(selected)
-    charts["quality_leaders"] = _quality_leaders(selected, models, authors, reviewer_accuracy, rework)
+    charts["quality_leaders"] = _quality_leaders(selected, models, authors, reviewer_accuracy, rework, author_name)
     return {
         "models": models, "authors": authors, "author_risks": _author_risks(record_prs, prs),
         "first_round_matrix": _matrix(prs),
@@ -2569,7 +2655,7 @@ def collect(batch_state_dir: Path, primary_root: Path, now: datetime | None = No
             page_selected, prs=page_prs, record_prs=page_record_prs, history=page_rows,
             touched=touched, accuracy_rows=selected, reviewer_name=_page_model,
             label_outcomes=_label_outcomes(outcomes, since=rework_since, until=until, name=_page_model),
-            rework=page_rework)
+            rework=page_rework, author_name=_page_author)
         sample_windows[name] = {"window": window, "models": _sample_models(page_summary["models"])}
         page_windows[name] = {"window": window, **page_window(page_summary),
                               "token_use": token_use,

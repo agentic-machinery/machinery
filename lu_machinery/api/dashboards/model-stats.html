@@ -178,6 +178,10 @@
     <p class="answer" id="quality-review-answer">Loading…</p>
     <p class="note">Ranked by blocking-finding precision (author-labelled real rate, then file-change precision) and readable-verdict rate, not review volume. Review count is shown last as sample context.</p>
     <div id="quality-review-body">Loading…</div></section>
+  <section class="wide" id="quality-refusals"><h3>How often does each reviewer request changes by author and round? <span class="meta" id="quality-refusals-meta"></span></h3>
+    <p class="answer" id="quality-refusals-answer">Loading…</p>
+    <p class="note">Shows approve vs changes requested per reviewer and author pair, split by round 1 and round 2+, plus the share of blocking findings that carried a suggested fix when recorded (unknown stays unknown, never 0).</p>
+    <div id="quality-refusals-body">Loading…</div></section>
   <section class="wide" id="quality-content"><h3>Which models produce and verify the best content? <span class="meta" id="quality-content-meta"></span></h3>
     <p class="answer" id="quality-content-answer">Loading…</p>
     <p class="note">Covers curriculum and lab content writing alongside Ukrainian and source-verification content reviews. Compare completion, merges, and readable review verdicts with sample sizes in mind.</p>
@@ -1498,6 +1502,41 @@ function qualityReviewAnswer(data) {
   return `${esc(top.model)} leads review accuracy with ${prec}${readable} (${plural(top.reviews, "review")}).`;
 }
 
+function renderQualityRefusals(data) {
+  const rows = (data.charts?.quality_leaders?.reviewer_refusals || []).filter((r) => keepModel(r.reviewer) || keepAuthor(r.author));
+  $("quality-refusals-meta").textContent = `${num(rows.reduce((s, r) => s + (r.rounds || 0), 0))} attributed review rounds across ${num(rows.length)} pairs`;
+  if (!rows.length) return '<p class="muted">No reviewer-author review rounds recorded in this selection.</p>';
+  const fmtRound = (rd) => {
+    if (!rd) return "unknown";
+    const total = (rd.approved || 0) + (rd.changes_requested || 0) + (rd.blocked || 0);
+    if (!total) return "—";
+    return `${num(rd.approved)} / ${num(rd.changes_requested)}${rd.blocked ? ` / ${num(rd.blocked)}` : ""}`;
+  };
+  const body = rows.map((r) => {
+    const fixShare = r.suggested_fix_share === null || r.suggested_fix_share === undefined
+      ? '<span class="muted">unknown</span>'
+      : `${share(r.suggested_fix_share, r.blocking_total)} <span class="muted">(${num(r.blocking_with_fix)}/${num(r.blocking_total)})</span>`;
+    return `<tr><td><b>${esc(r.reviewer)}</b></td><td>${esc(r.author)}</td>`
+      + cell(nOf({n: r.rounds, low_sample: r.low_sample}))
+      + cell(`${num(r.approved)} / ${num(r.changes_requested)} / ${num(r.blocked)}`)
+      + cell(share(r.refusal_rate, r.rounds), r.refusal_rate >= 0.5 && !r.low_sample ? "warn" : "")
+      + cell(fmtRound(r.round_1))
+      + cell(fmtRound(r.round_2_plus))
+      + cell(fixShare) + "</tr>";
+  });
+  return table(["Reviewer", "Author", "Rounds", "Approve / changes / block", "Changes requested %", "Round 1 (app / chg)", "Round 2+ (app / chg)", "Blocking with suggested fix"], body, [0, 1]);
+}
+function qualityRefusalsAnswer(data) {
+  const rows = (data.charts?.quality_leaders?.reviewer_refusals || []).filter((r) => keepModel(r.reviewer) || keepAuthor(r.author));
+  const eligible = rows.filter((r) => !r.low_sample);
+  if (!eligible.length) return `No reviewer-author pair has ${lowBelow()} or more attributed review rounds in this selection.`;
+  const top = eligible[0];
+  const fixTxt = top.suggested_fix_share !== null && top.suggested_fix_share !== undefined
+    ? `; ${pc(top.suggested_fix_share)} of blocking findings carried a suggested fix (${num(top.blocking_with_fix)}/${num(top.blocking_total)})`
+    : "; suggested-fix share is unknown for these rows";
+  return `${esc(top.reviewer)} reviewing ${esc(top.author)} requested changes most often: ${pc(top.refusal_rate)} across ${plural(top.rounds, "round")} (${num(top.approved)} approved, ${num(top.changes_requested)} changes requested)${fixTxt}.`;
+}
+
 function renderQualityContent(data) {
   const rows = (data.charts?.quality_leaders?.content || []).filter((r) => keepModel(r.model));
   const catalogRows = rows.filter((r) => r.identity === "catalog");
@@ -1637,6 +1676,8 @@ function render() {
   setAnswer("quality-code-answer", qualityCodeAnswer(data));
   $("quality-review-body").innerHTML = renderQualityReview(data);
   setAnswer("quality-review-answer", qualityReviewAnswer(data));
+  $("quality-refusals-body").innerHTML = renderQualityRefusals(data);
+  setAnswer("quality-refusals-answer", qualityRefusalsAnswer(data));
   $("quality-content-body").innerHTML = renderQualityContent(data);
   setAnswer("quality-content-answer", qualityContentAnswer(data));
   $("work-mix-body").innerHTML = renderWorkMix(data);
