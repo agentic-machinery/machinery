@@ -222,6 +222,7 @@ tests/api/opsec_sweep/test_opsec_scan.py
 tests/api/test_account_logins.py
 tests/api/test_acp_routing_budget.py
 tests/api/test_agent_success_metrics.py
+tests/api/test_ai_accounts.py
 tests/api/test_api_router_split.py
 tests/api/test_api_session_telemetry.py
 tests/api/test_api_telemetry_footer.py

@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import asyncio
 import http.client
-import json
 import os
 import re
 from collections.abc import Callable, Iterator
@@ -20,6 +19,7 @@ from urllib.request import HTTPErrorProcessor, ProxyHandler, Request, build_open
 from fastapi import APIRouter, Depends
 from fastapi.responses import JSONResponse
 
+from lu_machinery.common import json_depth
 from lu_machinery.common.safe_open import safe_open_below
 from lu_machinery.fleet.prepaid_status import gemini_api_credit_estimates
 
@@ -130,7 +130,7 @@ def _read_reporting(ctx: MonitorContext) -> tuple[dict[str, Any] | None, str]:
             raw = stream.read(_REPORTING_FILE_LIMIT + 1)
         if len(raw) > _REPORTING_FILE_LIMIT:
             return None, ""
-        settings = json.loads(raw)
+        settings = json_depth.loads(raw, max_depth=4)
     except (OSError, ValueError, RecursionError):
         return None, ""
     if not isinstance(settings, dict):
@@ -152,7 +152,7 @@ def _get_report(
         raw = response.read(_REPORT_BODY_LIMIT + 1)
     if len(raw) > _REPORT_BODY_LIMIT:
         raise UnreadableReport
-    result = json.loads(raw)
+    result = json_depth.loads(raw, max_depth=16)
     if not isinstance(result, dict):
         raise UnreadableReport
     return result
