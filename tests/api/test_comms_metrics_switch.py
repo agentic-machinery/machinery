@@ -20,14 +20,56 @@ def _client(tmp_path: Path) -> TestClient:
 def test_authority_mode_reads_plane_not_legacy_broker(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
+    """Defect class (F12): missing authority store or collector error omits owned coverage metadata on metrics/detail."""
+    from lu_machinery.api import comms_router, state_helpers
+
     monkeypatch.setenv("FLEET_COMMS_MESSAGE_PLANE", "authority")
+    state_helpers.cache_invalidate()
     client = _client(tmp_path)
     for route in _ROUTES:
         payload = client.get(route).json()
         assert payload["source"] == "authority", route
-        # Fixture has no plane db — fail-open db_missing, never legacy data.
+        # Fixture has no plane db — fail-open db_missing with owned coverage, never legacy data.
         assert payload.get("db_missing") is True, route
         assert payload["store"]["kind"] == "comms-plane", route
+        assert payload["coverage"]["complete"] is False, route
+        assert payload["coverage"]["reason"] in {"db_missing", "plane_root_unavailable"}, route
+        assert payload["coverage"]["owner"] == "fleet-comms", route
+
+    # Explicit empty plane root hits db_missing with owned coverage.
+    empty_plane = tmp_path / "empty-plane"
+    empty_plane.mkdir(parents=True, exist_ok=True)
+    monkeypatch.setenv("FLEET_COMMS_ROOT", str(empty_plane))
+    state_helpers.cache_invalidate()
+    missing_metrics = client.get("/api/comms/v1/metrics").json()
+    assert missing_metrics.get("db_missing") is True
+    assert missing_metrics["coverage"] == {
+        "complete": False,
+        "reason": "db_missing",
+        "owner": "fleet-comms",
+        "detail_route": "/api/comms/v1/dead-letters",
+    }
+
+    # Collector error branch must also emit typed, owned coverage alongside db_error.
+    db_file = tmp_path / "plane" / "comms.sqlite3"
+    db_file.parent.mkdir(parents=True, exist_ok=True)
+    db_file.write_bytes(b"")
+    monkeypatch.setenv("FLEET_COMMS_ROOT", str(db_file.parent))
+    monkeypatch.setattr(
+        comms_router,
+        "collect_efficiency_metrics_authority",
+        lambda *_args, **_kwargs: (_ for _ in ()).throw(OSError("boom")),
+    )
+    state_helpers.cache_invalidate()
+    err_payload = client.get("/api/comms/v1/metrics").json()
+    assert err_payload["db_error"] == "collector_unavailable"
+    assert err_payload["store"]["reachable"] is False
+    assert err_payload["coverage"] == {
+        "complete": False,
+        "reason": "collector_unavailable",
+        "owner": "fleet-comms",
+        "detail_route": "/api/comms/v1/dead-letters",
+    }
 
 
 def test_exporter_refresh_never_blocks_scrape_or_exports_expired_counts(monkeypatch, tmp_path):

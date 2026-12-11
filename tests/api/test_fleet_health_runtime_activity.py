@@ -778,8 +778,14 @@ def test_fleet_deliveries_exposes_dead_letter_date_cause_and_reconciles_event_wi
         db, 4, "worker-task-settled", dl_recent, state="expired", completed=dl_recent, sender="claude-cto",
     )
     # 5. Non-roster worker failed with dirty/unlisted dead-letter reason -> cause collapses to "other".
+    #    F10: completed_at is 2h ago while its linked worker_failed dead letter is stamped 5s later,
+    #    proving window_by=dead_letter filters strictly on dl.created_at while window_by=event&state=failed
+    #    retains completion-time selection for failed_deliveries.
+    dl_failed_completed = isoformat_z(now - timedelta(hours=2))
+    dl_failed_at = isoformat_z(now - timedelta(hours=2) + timedelta(seconds=5))
+    dl_between = isoformat_z(now - timedelta(hours=2) + timedelta(seconds=2))
     m_failed = _add_delivery(
-        db, 5, "worker-task-failed", created_old, state="failed", completed=dl_recent, sender="claude-cto",
+        db, 5, "worker-task-failed", created_old, state="failed", completed=dl_failed_completed, sender="claude-cto",
     )
     with closing(sqlite3.connect(db)) as conn, conn:
         conn.executemany(
@@ -789,7 +795,7 @@ def test_fleet_deliveries_exposes_dead_letter_date_cause_and_reconciles_event_wi
                 ("authority-dead-letter_" + "2" * 32, "delivery-2", "attempts_exhausted", dl_older_in_week),
                 ("authority-dead-letter_" + "3" * 32, "delivery-3", "attempts_exhausted", dl_future),
                 ("authority-dead-letter_" + "4" * 32, "delivery-4", "recipient_settled", dl_recent),
-                ("authority-dead-letter_" + "5" * 32, "delivery-5", "unvetted-secret-reason", dl_recent),
+                ("authority-dead-letter_" + "5" * 32, "delivery-5", "unvetted-secret-reason", dl_failed_at),
             ],
         )
 
@@ -860,6 +866,26 @@ def test_fleet_deliveries_exposes_dead_letter_date_cause_and_reconciles_event_wi
     assert day_failed["deliveries"][0]["dead_letter_cause"] == "other"
     assert "unvetted-secret-reason" not in json.dumps(day_failed)
 
+    # F10: pinned between d.completed_at and dl.created_at, window_by=dead_letter excludes m_failed
+    # (matching /api/comms/v1/dead-letters), whereas window_by=event&state=failed keeps completion time.
+    dl_mode_between = client.get(
+        "/api/fleet/deliveries",
+        params={"since": "24h", "window_by": "dead_letter", "until": dl_between},
+    ).json()
+    assert dl_mode_between["filters"]["window_by"] == "dead_letter"
+    assert m_failed not in [row["message_id"] for row in dl_mode_between["deliveries"]]
+    assert set(row["message_id"] for row in dl_mode_between["deliveries"]) == {m_old_dl, m_settled}
+    dl_mode_after = client.get(
+        "/api/fleet/deliveries",
+        params={"since": "24h", "window_by": "dead_letter", "until": dl_failed_at},
+    ).json()
+    assert m_failed in [row["message_id"] for row in dl_mode_after["deliveries"]]
+    failed_between = client.get(
+        "/api/fleet/deliveries",
+        params={"state": "failed", "since": "24h", "window_by": "event", "until": dl_between},
+    ).json()
+    assert [row["message_id"] for row in failed_between["deliveries"]] == [m_failed]
+
     # Cross-endpoint reconciliation: /api/comms/v1/metrics, /api/comms/v1/dead-letters, /api/fleet/deliveries, and /api/fleet/health agree.
     from lu_machinery.api import comms_router, state_helpers
 
@@ -899,6 +925,19 @@ def test_fleet_deliveries_exposes_dead_letter_date_cause_and_reconciles_event_wi
     assert fallback["deliveries"][0]["message_id"] == m_old_dl
     assert fallback["deliveries"][0]["dead_lettered_at"] is None
     assert fallback["deliveries"][0]["dead_letter_cause"] is None
+    dl_mode_missing = client.get(
+        "/api/fleet/deliveries", params={"since": "24h", "window_by": "dead_letter"},
+    ).json()
+    assert dl_mode_missing["availability"] == "table_missing"
+    assert dl_mode_missing["total"] is None
+    state_helpers.cache_invalidate()
+    missing_metrics = reconcile_client.get("/api/comms/v1/metrics").json()
+    assert missing_metrics["coverage"] == {
+        "complete": False,
+        "reason": "table_missing",
+        "owner": "fleet-comms",
+        "detail_route": "/api/comms/v1/dead-letters",
+    }
     missing_detail = reconcile_client.get("/api/comms/v1/dead-letters").json()
     assert missing_detail["availability"] == "table_missing"
     assert missing_detail["total"] is None

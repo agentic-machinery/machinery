@@ -70,7 +70,12 @@ its seat key (such as `cto`, `infra`, `eggbot` or `other`) so metrics and
 detail endpoints share one owner key. Both `/api/comms/v1/metrics` and
 `/api/comms/v1/dead-letters` honor the configured Fleet Comms authority (SQLite
 or PostgreSQL), skipping the local SQLite file-existence gate under PostgreSQL
-and deriving `store.reachable` from the collector outcome. Legacy mode retains
+and deriving `store.reachable` from the collector outcome. `/api/comms/v1/metrics`
+also always includes a top-level `coverage` object (`complete`, `reason`,
+`owner` and `detail_route`), so missing stores, unresolvable plane roots,
+collector errors, missing tables or unavailable rosters report
+`coverage.complete: false` and `coverage.owner: "fleet-comms"` alongside the
+existing `db_missing` / `db_error` compatibility fields. Legacy mode retains
 its older metrics; recent authority measurements are unavailable there.
 
 ## Dead-letter detail and reconciliation (`GET /api/comms/v1/dead-letters`)
@@ -85,14 +90,25 @@ Query parameters:
 - `until`: optional ISO-8601 UTC timestamp (truncated to whole seconds; pass
   `observed_at` from `/api/comms/v1/metrics` to pin the same window). Invalid
   timestamps or windows that underflow `datetime.min` return `422 invalid_until`.
-- `event_set_version`: optional 64-hex SHA-256 fingerprint from
-  `failure_windows.<window>.dead_letters.recent_coverage.event_set_version` or
-  a prior page (`422 invalid_event_set_version` if malformed). Pass it on every
-  page when `offset > 0` so pagination stays pinned to one event set:
-  - Drift returns `dead_letters: []`, `total: null`, `next_offset: null`,
-    `coverage.complete: false`, `coverage.reason: "event_set_changed"`,
-    `coverage.owner: "fleet-comms"`, `expected_event_set_version` and the
-    current `event_set_version` so callers can restart from `offset=0`.
+- `event_set_version`: optional 64-hex SHA-256 fingerprint (`422
+  invalid_event_set_version` if malformed). Pass it on every page when
+  `offset > 0` so pagination stays pinned to one event set:
+  - The fingerprint in `/api/comms/v1/metrics`
+    (`failure_windows.<window>.dead_letters.recent_coverage.event_set_version`)
+    hashes the **unfiltered** unresolved window (`since=24h` or `7d`,
+    `until=<observed_at>`, `include_cleanup=false`, no `seat`, `subject_kind`
+    or `cause` filter). Reuse it only on that matching unfiltered detail query.
+  - For any filtered query (`seat`, `subject_kind`, `cause`,
+    `include_cleanup=true` or `since=all`), start at `offset=0` without
+    `event_set_version` (pinning `until=<observed_at>`), then pass the
+    `event_set_version` returned by page 0 on all subsequent pages
+    (`offset > 0`) with the identical bounds and filters.
+  - Drift (or supplying the unfiltered metrics fingerprint on a filtered query
+    whose membership differs) returns `dead_letters: []`, `total: null`,
+    `next_offset: null`, `coverage.complete: false`,
+    `coverage.reason: "event_set_changed"`, `coverage.owner: "fleet-comms"`,
+    `expected_event_set_version` and the current `event_set_version` so callers
+    can restart from `offset=0`.
   - Omitting `event_set_version` with `offset > 0` sets
     `coverage.complete: false` and
     `coverage.reason: "unpinned_pagination_offset"`.
@@ -110,19 +126,36 @@ Query parameters:
 Each item carries `dead_letter_id`, `dead_lettered_at`, `cause`, `is_cleanup`,
 `recipient`, `seat`, `state`, `subject_kind`, `delivery_id`, `message_id`,
 `job_id` and `job_kind`, with `content_included: false` and `read_only: true`.
-Unavailable rosters, missing databases/tables or collector errors fail closed
-with `total: null`, `dead_letters: []`, `coverage.complete: false`, a typed
-`coverage.reason` (`roster_unavailable`, `plane_root_unavailable`, `db_missing`,
-`table_missing` or `collector_unavailable`) and `coverage.owner: "fleet-comms"`.
-Undated rows or unrecognized IDs similarly set `coverage.complete: false` with
+Unavailable rosters (checked before validating `seat`, so a saved seat filter
+during a partial or full roster outage returns `roster_unavailable` rather than
+`422 unknown_seat` or a partial total), missing databases/tables or collector
+errors fail closed with `total: null`, `dead_letters: []`,
+`coverage.complete: false`, a typed `coverage.reason` (`roster_unavailable`,
+`plane_root_unavailable`, `db_missing`, `table_missing` or
+`collector_unavailable`) and `coverage.owner: "fleet-comms"`. Undated rows or
+unrecognized IDs similarly set `coverage.complete: false` with
 `undated_dead_letters_excluded` or `unrecognized_event_id`.
 
-To cross-check delivery rows on `GET /api/fleet/deliveries`, note that it keeps
-default `window_by=created` for the dashboard creation-cohort view while
-exposing `dead_lettered_at` and `dead_letter_cause` on every row. Pass
-`window_by=event` with matching `since`, `until` and optional `seat` (including
-`seat=other`) to reconcile delivery rows on the same event-time bounds as
-`/api/comms/v1/metrics` and `/api/comms/v1/dead-letters`.
+To cross-check delivery rows under **SQLite only** (`GET /api/fleet/deliveries`
+disables PostgreSQL reads and returns `availability:
+"authority_unsupported_component"` with `total: null` under PostgreSQL):
+
+- Default `window_by=created` preserves the dashboard creation-cohort view
+  while exposing `dead_lettered_at` and `dead_letter_cause` on every row.
+- Pass `window_by=dead_letter` with matching `since`, `until` and optional
+  `seat` (including `seat=other`) to filter linked delivery dead letters —
+  including `worker_failed` rows in state `failed` — strictly on
+  `authority_dead_letters.created_at` (matching `/api/comms/v1/metrics` and
+  `/api/comms/v1/dead-letters`). If `authority_dead_letters` is absent,
+  `window_by=dead_letter` fails closed with `availability: "table_missing"`.
+- Pass `window_by=event&state=failed` with matching `since` and `until` to
+  reconcile `failed_deliveries` on delivery completion time (`completed_at` /
+  `updated_at`).
+
+Under **PostgreSQL**, reconcile delivery dead letters via
+`GET /api/comms/v1/dead-letters?subject_kind=delivery` starting at `offset=0`
+with `until=<observed_at>` and paging with that filtered query's returned
+`event_set_version`.
 
 ## Alert integration
 

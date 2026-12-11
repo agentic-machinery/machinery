@@ -115,7 +115,7 @@ AUTHORITY_HEALTH_WINDOW_HOURS = 24
 
 _DELIVERY_STATES = frozenset(get_args(AuthorityDeliveryState))
 _DELIVERY_WINDOWS = OBSERVATION_WINDOWS
-_DELIVERY_WINDOW_BY = frozenset({"created", "event"})
+_DELIVERY_WINDOW_BY = frozenset({"created", "event", "dead_letter"})
 _DELIVERY_KINDS = frozenset({
     "message", "request", "system", "supervisory-request", "delivery-error", "discussion",
     "discussion-root", "discussion-result", "ownership_requeue",
@@ -1515,8 +1515,10 @@ def fleet_deliveries(
     if window_by not in _DELIVERY_WINDOW_BY:
         raise HTTPException(status_code=422, detail="unknown_window_by")
     event_mode = window_by == "event"
+    dead_letter_mode = window_by == "dead_letter"
+    reconcile_mode = event_mode or dead_letter_mode
     selected = next((item for item in seats if item.seat == seat), None)
-    if seat is not None and selected is None and not (event_mode and seat == "other"):
+    if seat is not None and selected is None and not (reconcile_mode and seat == "other"):
         raise HTTPException(status_code=422, detail="unknown_seat")
     if state is not None and state not in _DELIVERY_STATES:
         raise HTTPException(status_code=422, detail="unknown_state")
@@ -1554,98 +1556,109 @@ def fleet_deliveries(
             elif connection is not None:
                 connection.execute("BEGIN")
                 has_dead_letters = _table_exists(connection, "authority_dead_letters")
-                clauses: list[str] = []
-                params: list[Any] = []
-                if selected is not None:
-                    clauses.append("d.recipient IN (SELECT value FROM json_each(?))")
-                    params.append(json.dumps(selected.recipients))
-                elif event_mode and seat == "other":
-                    if seat_ids:
-                        clauses.append("d.recipient NOT IN (SELECT value FROM json_each(?))")
-                        params.append(json.dumps(sorted(seat_ids)))
-                elif event_mode and state in _TERMINAL_FAILURE_STATES:
-                    pass
-                elif event_mode and state is None:
-                    clauses.append(
-                        "(d.recipient IN (SELECT value FROM json_each(?))"
-                        " OR d.state IN ('dead_lettered', 'failed', 'expired'))"
+                if dead_letter_mode and not has_dead_letters:
+                    availability = "table_missing"
+                else:
+                    clauses: list[str] = []
+                    params: list[Any] = []
+                    if selected is not None:
+                        clauses.append("d.recipient IN (SELECT value FROM json_each(?))")
+                        params.append(json.dumps(selected.recipients))
+                    elif reconcile_mode and seat == "other":
+                        if seat_ids:
+                            clauses.append("d.recipient NOT IN (SELECT value FROM json_each(?))")
+                            params.append(json.dumps(sorted(seat_ids)))
+                    elif dead_letter_mode or (event_mode and state in _TERMINAL_FAILURE_STATES):
+                        pass
+                    elif event_mode and state is None:
+                        clauses.append(
+                            "(d.recipient IN (SELECT value FROM json_each(?))"
+                            " OR d.state IN ('dead_lettered', 'failed', 'expired'))"
+                        )
+                        params.append(json.dumps(list(recipient_counts)))
+                    else:
+                        clauses.append("d.recipient IN (SELECT value FROM json_each(?))")
+                        params.append(json.dumps(list(recipient_counts)))
+                    if state is not None:
+                        clauses.append("d.state = ?")
+                        params.append(state)
+                    if dead_letter_mode:
+                        event_time_sql = "dl.created_at"
+                        clauses.append("dl.created_at IS NOT NULL AND dl.created_at <> ''")
+                    elif event_mode:
+                        if has_dead_letters:
+                            event_time_sql = (
+                                "CASE "
+                                "WHEN d.state IN ('dead_lettered', 'expired') "
+                                "THEN COALESCE(dl.created_at, d.completed_at, d.updated_at, d.created_at) "
+                                "WHEN d.state IN ('failed', 'acknowledged') "
+                                "THEN COALESCE(d.completed_at, d.updated_at, d.created_at) "
+                                "ELSE d.created_at END"
+                            )
+                        else:
+                            event_time_sql = (
+                                "CASE "
+                                "WHEN d.state IN ('dead_lettered', 'expired', 'failed', 'acknowledged') "
+                                "THEN COALESCE(d.completed_at, d.updated_at, d.created_at) "
+                                "ELSE d.created_at END"
+                            )
+                    else:
+                        event_time_sql = "d.created_at"
+                    if cutoff_dt is not None:
+                        cutoff_iso = format_utc_z(cutoff_dt)
+                        if reconcile_mode:
+                            clauses.append(f"{event_time_sql} >= ? AND {event_time_sql} <= ?")
+                            params.extend((cutoff_iso, format_utc_z(observed_at)))
+                        else:
+                            clauses.append("d.created_at >= ?")
+                            params.append(cutoff_iso)
+                            if parsed_until is not None:
+                                clauses.append("d.created_at <= ?")
+                                params.append(format_utc_z(observed_at))
+                    elif dead_letter_mode or parsed_until is not None:
+                        clauses.append(f"{event_time_sql} <= ?")
+                        params.append(format_utc_z(observed_at))
+                    where_sql = (" WHERE " + " AND ".join(clauses)) if clauses else ""
+                    dl_select = (
+                        "dl.created_at AS dead_lettered_at, dl.reason_code AS dead_letter_reason"
+                        if has_dead_letters
+                        else "NULL AS dead_lettered_at, NULL AS dead_letter_reason"
                     )
-                    params.append(json.dumps(list(recipient_counts)))
-                else:
-                    clauses.append("d.recipient IN (SELECT value FROM json_each(?))")
-                    params.append(json.dumps(list(recipient_counts)))
-                if state is not None:
-                    clauses.append("d.state = ?")
-                    params.append(state)
-                if event_mode:
-                    if has_dead_letters:
-                        event_time_sql = (
-                            "CASE "
-                            "WHEN d.state IN ('dead_lettered', 'expired') "
-                            "THEN COALESCE(dl.created_at, d.completed_at, d.updated_at, d.created_at) "
-                            "WHEN d.state IN ('failed', 'acknowledged') "
-                            "THEN COALESCE(d.completed_at, d.updated_at, d.created_at) "
-                            "ELSE d.created_at END"
-                        )
+                    if dead_letter_mode:
+                        dl_join = " INNER JOIN authority_dead_letters AS dl ON dl.delivery_id = d.delivery_id"
+                        order_sql = " ORDER BY dl.created_at DESC, dl.dead_letter_id DESC, d.message_id, d.recipient LIMIT ? OFFSET ?"
                     else:
-                        event_time_sql = (
-                            "CASE "
-                            "WHEN d.state IN ('dead_lettered', 'expired', 'failed', 'acknowledged') "
-                            "THEN COALESCE(d.completed_at, d.updated_at, d.created_at) "
-                            "ELSE d.created_at END"
+                        dl_join = (
+                            " LEFT JOIN authority_dead_letters AS dl ON dl.delivery_id = d.delivery_id"
+                            if has_dead_letters
+                            else ""
                         )
-                else:
-                    event_time_sql = "d.created_at"
-                if cutoff_dt is not None:
-                    cutoff_iso = format_utc_z(cutoff_dt)
-                    if event_mode:
-                        clauses.append(f"{event_time_sql} >= ? AND {event_time_sql} <= ?")
-                        params.extend((cutoff_iso, format_utc_z(observed_at)))
-                    else:
-                        clauses.append("d.created_at >= ?")
-                        params.append(cutoff_iso)
-                        if parsed_until is not None:
-                            clauses.append("d.created_at <= ?")
-                            params.append(format_utc_z(observed_at))
-                elif parsed_until is not None:
-                    clauses.append(f"{event_time_sql} <= ?")
-                    params.append(format_utc_z(observed_at))
-                where_sql = (" WHERE " + " AND ".join(clauses)) if clauses else ""
-                dl_select = (
-                    "dl.created_at AS dead_lettered_at, dl.reason_code AS dead_letter_reason"
-                    if has_dead_letters
-                    else "NULL AS dead_lettered_at, NULL AS dead_letter_reason"
-                )
-                dl_join = (
-                    " LEFT JOIN authority_dead_letters AS dl ON dl.delivery_id = d.delivery_id"
-                    if has_dead_letters
-                    else ""
-                )
-                rows = connection.execute(
-                    f"""
-                    SELECT d.message_id, d.recipient, d.state, d.attempt_count,
-                           d.created_at, d.completed_at, m.sender, m.kind,
-                           {dl_select}
-                    FROM authority_deliveries AS d
-                    LEFT JOIN comms_messages AS m ON m.message_id = d.message_id
-                    {dl_join}
-                    """
-                    + where_sql
-                    + f" ORDER BY {event_time_sql} DESC, d.message_id, d.recipient LIMIT ? OFFSET ?",
-                    (*params, limit, offset),
-                ).fetchall()
-                count = connection.execute(
-                    f"SELECT COUNT(*) FROM authority_deliveries AS d{dl_join}" + where_sql, params,
-                ).fetchone()[0]
-                items = [_delivery_item(row, seat_ids, now) for row in rows]
-                total = count
+                        order_sql = f" ORDER BY {event_time_sql} DESC, d.message_id, d.recipient LIMIT ? OFFSET ?"
+                    rows = connection.execute(
+                        f"""
+                        SELECT d.message_id, d.recipient, d.state, d.attempt_count,
+                               d.created_at, d.completed_at, m.sender, m.kind,
+                               {dl_select}
+                        FROM authority_deliveries AS d
+                        LEFT JOIN comms_messages AS m ON m.message_id = d.message_id
+                        {dl_join}
+                        """
+                        + where_sql
+                        + order_sql,
+                        (*params, limit, offset),
+                    ).fetchall()
+                    count = connection.execute(
+                        f"SELECT COUNT(*) FROM authority_deliveries AS d{dl_join}" + where_sql, params,
+                    ).fetchone()[0]
+                    items = [_delivery_item(row, seat_ids, now) for row in rows]
+                    total = count
     except PlaneRootAnchorError:
         availability = "plane_root_unavailable"
     except (sqlite3.Error, storage.ControlPlaneError, OSError, ValueError):
         availability = "db_unavailable"
 
     response_filters: dict[str, Any] = {
-        "seat": selected.seat if selected is not None else (seat if event_mode and seat == "other" else None),
+        "seat": selected.seat if selected is not None else (seat if reconcile_mode and seat == "other" else None),
         "state": state,
         "since": since,
         "window_by": window_by,

@@ -469,6 +469,7 @@ def _authority_metrics_payload(
                 "content_included": False,
                 "source": "authority",
                 "store": comms_plane_store(reachable=False),
+                "availability": "plane_root_unavailable",
                 "db_missing": True,
                 **zero,
             }
@@ -482,7 +483,7 @@ def _authority_metrics_payload(
     if not is_pg and not db_path.is_file():
         # #7505 CF r1: keep the legacy zero-value shape fields so consumers
         # of the configured-default authority mode see a stable schema.
-        return {**base, "db_missing": True, **zero}
+        return {**base, "availability": "db_missing", "db_missing": True, **zero}
     try:
         payload = collector(db_path, **kwargs)
     except (OSError, sqlite3.Error, ValueError, ControlPlaneError) as exc:
@@ -490,6 +491,7 @@ def _authority_metrics_payload(
         return {
             **base,
             "store": comms_plane_store(reachable=False),
+            "availability": "collector_unavailable",
             "db_error": type(exc).__name__,
             **zero,
         }
@@ -770,6 +772,36 @@ def _public_comms_metrics(raw: object) -> dict:
             for key in ("delivery_dispatch_to_done", "delivery_created_to_done") if key in latency}
     if "agent_success" in row:
         out["agent_success"] = _public_agent_success(row["agent_success"])
+    if row.get("db_error"):
+        metrics_coverage_reason = "collector_unavailable"
+    elif row.get("db_missing"):
+        metrics_coverage_reason = panel_values.choice(
+            row.get("availability"), {"plane_root_unavailable", "db_missing"}, "db_missing"
+        )
+    elif "failure_windows" not in out:
+        metrics_coverage_reason = "metrics_unavailable"
+    elif not all(
+        "dead_letters" in panel_values.mapping(out["failure_windows"].get(lbl))
+        for lbl in ("24h", "7d")
+    ):
+        metrics_coverage_reason = "table_missing"
+    elif not roster_available:
+        metrics_coverage_reason = "roster_unavailable"
+    else:
+        metrics_coverage_reason = "complete"
+        for lbl in ("7d", "24h"):
+            win_reason = panel_values.mapping(
+                panel_values.mapping(out["failure_windows"].get(lbl)).get("dead_letters")
+            ).get("recent_coverage", {}).get("reason")
+            if isinstance(win_reason, str) and win_reason != "complete":
+                metrics_coverage_reason = win_reason
+                break
+    out["coverage"] = {
+        "complete": metrics_coverage_reason == "complete",
+        "reason": metrics_coverage_reason,
+        "owner": "none" if metrics_coverage_reason == "complete" else "fleet-comms",
+        "detail_route": _DEAD_LETTER_DETAIL_ROUTE,
+    }
     return out
 
 
@@ -895,9 +927,7 @@ def comms_v1_dead_letters(
 
     seats, driver_roster, external_roster = load_fleet_seat_roster()
     roster_available = driver_roster == external_roster == "available"
-    selected = next((item for item in seats if item.seat == seat), None)
-    if seat is not None and seat != "other" and selected is None:
-        raise HTTPException(status_code=422, detail="unknown_seat")
+    selected = next((item for item in seats if item.seat == seat), None) if roster_available else None
 
     public_recipients = frozenset(_PUBLIC_RECIPIENTS | {r for item in seats for r in item.recipients})
     seat_ids = recipient_seat_map(seats)
@@ -915,7 +945,7 @@ def comms_v1_dead_letters(
         "bounds": "[since,until]" if cutoff is not None else "(all,until]",
     }
     filters = {
-        "seat": selected.seat if selected is not None else seat,
+        "seat": selected.seat if selected is not None else (seat if roster_available else None),
         "since": since,
         "until": format_utc_z(observed_at),
         "event_set_version": event_set_version,
@@ -972,8 +1002,10 @@ def comms_v1_dead_letters(
             headers=panel_values.snapshot_headers(None, COMMS_METRICS_TTL_S, unavailable=True),
         )
 
-    if selected is None and not roster_available:
+    if not roster_available:
         return fail_closed("roster_unavailable", reachable=False)
+    if seat is not None and seat != "other" and selected is None:
+        raise HTTPException(status_code=422, detail="unknown_seat")
 
     is_pg = resolve_authority(StoreId.FLEET_COMMS) is Authority.PG
     try:
@@ -1067,8 +1099,6 @@ def comms_v1_dead_letters(
         cov_reason = "undated_dead_letters_excluded"
     elif unrecognized_ids > 0:
         cov_reason = "unrecognized_event_id"
-    elif not roster_available:
-        cov_reason = "roster_unavailable"
     else:
         cov_reason = "complete"
     total = int(raw["total"])
@@ -1102,9 +1132,5 @@ def comms_v1_dead_letters(
     }
     return JSONResponse(
         content=payload,
-        headers=panel_values.snapshot_headers(
-            None if not roster_available else 0.0,
-            COMMS_METRICS_TTL_S,
-            unavailable=not roster_available,
-        ),
+        headers=panel_values.snapshot_headers(0.0, COMMS_METRICS_TTL_S, unavailable=False),
     )

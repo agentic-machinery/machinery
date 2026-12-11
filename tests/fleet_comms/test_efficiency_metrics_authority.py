@@ -1241,3 +1241,29 @@ def test_metrics_and_detail_share_canonical_seat_keys_while_preserving_prometheu
             assert resp.json()["total"] == expected_count
             assert resp.json()["filters"]["seat"] == seat_key
             assert all(row["recipient"] == seat_key for row in resp.json()["deliveries"])
+
+        # F11 & F12: when the external roster disappears, /api/comms/v1/dead-letters must fail closed
+        # with roster_unavailable before checking unknown_seat (for both saved external and surviving
+        # driver seat filters), and /api/comms/v1/metrics must report owned roster_unavailable coverage.
+        roster.unlink()
+        for saved_seat in ("eggbot", "cto", "other", None):
+            params = {"since": "24h", "until": observed_at}
+            if saved_seat is not None:
+                params["seat"] = saved_seat
+            outage = client.get("/api/comms/v1/dead-letters", params=params)
+            assert outage.status_code == 200, saved_seat
+            outage_body = outage.json()
+            assert outage_body["availability"] == "roster_unavailable", saved_seat
+            assert outage_body["total"] is None, saved_seat
+            assert outage_body["dead_letters"] == [], saved_seat
+            assert outage_body["coverage"]["complete"] is False, saved_seat
+            assert outage_body["coverage"]["reason"] == "roster_unavailable", saved_seat
+            assert outage_body["coverage"]["owner"] == "fleet-comms", saved_seat
+        state_helpers.cache_invalidate()
+        metrics_outage = client.get("/api/comms/v1/metrics").json()
+        assert metrics_outage["coverage"] == {
+            "complete": False,
+            "reason": "roster_unavailable",
+            "owner": "fleet-comms",
+            "detail_route": "/api/comms/v1/dead-letters",
+        }
