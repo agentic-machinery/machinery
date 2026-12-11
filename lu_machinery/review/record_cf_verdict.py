@@ -2368,7 +2368,14 @@ def build_comment(
     if residual_items:
         residual_line = "Residuals: " + ", ".join(f"{item} ({priority})" for item, priority in residual_items) + "\n\n"
     if withheld_findings is not None:
-        return prefix + f"Withheld findings: {withheld_findings}\n" + "Findings are held privately.\n\n" + marker
+        withheld_residuals = residual_line if verdict == "APPROVED" else ""
+        return (
+            prefix
+            + f"Withheld findings: {withheld_findings}\n"
+            + "Findings are held privately.\n\n"
+            + withheld_residuals
+            + marker
+        )
     prefix += "<details><summary>Reviewer's reply</summary>\n\n"
     repair_note = f"{REPAIR_WITHHELD}\n\n" if repair_withheld else ""
     suffix = f"\n\n</details>\n\n{residual_line}{repair_note}{marker}"
@@ -5735,9 +5742,10 @@ def republish_withheld(
         comment = build_comment(**comment_fields)
         withheld_forms = [_withheld_comment(comment_fields, review.finding_count)]
         full_forms = [comment]
+        if residuals:
+            withheld_forms.append(_withheld_comment({**comment_fields, "residuals": ()}, review.finding_count))
         if verdict == review.verdict:
             if residuals:
-                withheld_forms.append(_withheld_comment({**comment_fields, "residuals": ()}, review.finding_count))
                 full_forms.append(build_comment(**{**comment_fields, "residuals": ()}))
             elif verdict != "APPROVED":
                 full_forms.append(build_comment(**comment_fields, repair_withheld=True))

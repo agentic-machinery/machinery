@@ -165,10 +165,13 @@ LEGACY_TRAILER_CUTOFF = datetime(2026, 10, 20, 6, 0, 20, tzinfo=UTC)
 # older records lack it. Its value is sorted, unique family tokens joined by ", ".
 AUTHOR_FAMILIES_LABEL = "Author families: "
 AUTHOR_FAMILY_TOKEN = r"[a-z][a-z0-9_-]{0,63}"
+RESIDUALS_LABEL = "Residuals: "
+RESIDUAL_ITEM_TOKEN = r"[A-Za-z0-9][A-Za-z0-9._:-]{0,63} \(P[0-3]\)"
 # Readable record lines whose value the trailer does not carry.
 FREE_RECORD_LINES = re.compile(
     r"Review score: (?:\d+/10|absent)|Authored by: [^\s,]+(?:, [^\s,]+)*|Withheld findings: (?:\d+|unknown)"
     rf"|{AUTHOR_FAMILIES_LABEL}{AUTHOR_FAMILY_TOKEN}(?:, {AUTHOR_FAMILY_TOKEN})*"
+    rf"|{RESIDUALS_LABEL}{RESIDUAL_ITEM_TOKEN}(?:, {RESIDUAL_ITEM_TOKEN})*"
 )
 REQUIRED_CHECKS = ("CI Gate",)
 DEFAULT_GH_TIMEOUT_SECONDS = 60.0
@@ -493,6 +496,11 @@ def parse_marker(body: str) -> dict[str, Any] | None:
         *([f"Sources MCP calls: {item['sources_calls']}"] if sources is not None else []),
     }
     if any(line not in fixed and not FREE_RECORD_LINES.fullmatch(line) for line in readable):
+        return None
+    residuals_lines = [line for line in readable if line.startswith(RESIDUALS_LABEL)]
+    if len(residuals_lines) > 1 or (
+        residuals_lines and (opened or VERDICT_ALIASES.get(item["verdict"], item["verdict"]) != "APPROVED")
+    ):
         return None
     authored = [line for line in readable if line.startswith("Authored by: ")]
     if len(authored) > 1:

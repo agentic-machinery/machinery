@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import re
 from pathlib import Path
@@ -372,14 +373,26 @@ def test_security_path_pr_p2_carry_respects_path_and_security_verdict_gate(
         lambda *_a, **_k: facts_for({"xai"}, changed_paths=("lu_machinery/review/record_cf_verdict.py",)),
     )
     reply = _p2_reply([_p2_finding("F1", priority="P2", path=finding_path)], explanation=explanation)
-    write_task(tasks, reply=reply, review_profile="infra", review_risk="critical", pr=42)
+    write_task(
+        tasks,
+        reply=reply,
+        review_profile="infra",
+        review_risk="critical",
+        pr=42,
+        result_sha256=hashlib.sha256(reply.encode("utf-8")).hexdigest(),
+    )
 
     result = recorder.record("review-one", pr_number=42, task_root=tasks, lock_root=tmp_path / "locks")
     assert result["verdict"] == sweep.lookup_verdict(comments, SHA, "fleet").state == expected_verdict
     if expected_verdict == "APPROVED":
         assert result["residuals"] == ["F1"]
+        assert "Withheld findings: 1\n" in comments[0]["body"]
+        assert "Findings are held privately.\n" in comments[0]["body"]
+        assert "Residuals: F1 (P2)\n" in comments[0]["body"]
+        assert "<details>" not in comments[0]["body"]
     else:
         assert "residuals" not in result
+        assert "Residuals:" not in comments[0]["body"]
         if finding_path == "lu_machinery/common/helper.py":
             requirements = [row for row in _p2_outcomes(tmp_path) if row["kind"] == "verdict_requirement"]
             assert requirements[-1]["finding_ids"] == []
@@ -592,6 +605,63 @@ def test_explicit_approve_with_carried_p2_and_p1_follow_up_publishes_approval(
         assert bad_result["verdict"] == "CHANGES_REQUESTED", case_id
         assert "residuals" not in bad_result, case_id
         assert "Residuals:" not in case_comments[0]["body"], case_id
+
+
+@pytest.mark.usefixtures("configured_roots", "recorder_matcher", "agent_runtime_roots")
+def test_critical_withheld_approval_posts_residuals_and_keeps_reply_private(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    """Defect class: a security-sensitive or critical APPROVED review with carried P2 and P1 follow-up residuals
+    publishes a withheld comment that omits the public Residuals: line required by AC-01, or fails parse_marker /
+    republish_withheld round-trips (#2540 F5)."""
+    tasks, comments, _ = _setup_p2_carry_record(monkeypatch, tmp_path)
+    monkeypatch.setattr(
+        recorder,
+        "pr_review_facts",
+        lambda *_a, **_k: facts_for({"xai"}, changed_paths=("lu_machinery/review/record_cf_verdict.py",)),
+    )
+    carried_p2 = _p2_finding("F1", priority="P2", path="lu_machinery/common/helper.py")
+    p1_follow_up = {
+        **_p2_finding("F2", priority="P1", path="lu_machinery/common/helper.py"),
+        "origin": None,
+    }
+    reply = _p2_reply(
+        [carried_p2, p1_follow_up],
+        correctness="correct",
+        explanation=f"{recorder.SECURITY_ATTESTATION}\nCritical approval carrying P2 F1 and P1 follow-up F2.",
+    )
+    write_task(
+        tasks,
+        reply=reply,
+        review_profile="infra",
+        review_risk="critical",
+        pr=42,
+        result_sha256=hashlib.sha256(reply.encode("utf-8")).hexdigest(),
+    )
+
+    result = recorder.record("review-one", pr_number=42, task_root=tasks, lock_root=tmp_path / "locks")
+    assert result["verdict"] == "APPROVED"
+    assert result["residuals"] == ["F1", "F2"]
+    assert result["follow_ups"] == ["F2"]
+    body = comments[0]["body"]
+    assert "Withheld findings: 2\n" in body
+    assert "Findings are held privately.\n" in body
+    assert "Residuals: F1 (P2), F2 (P1)\n" in body
+    assert "<details>" not in body
+    assert "Medium-severity defect body." not in body
+    assert sweep.lookup_verdict(comments, SHA, "fleet").state == "APPROVED"
+
+    # republish_withheld accepts both the new withheld comment (with Residuals:) and a legacy one without it.
+    republished = recorder.republish_withheld("review-one", pr_number=42, task_root=tasks, lock_root=tmp_path / "locks")
+    assert republished["comment"] == "posted"
+    assert "Residuals: F1 (P2), F2 (P1)\n" in comments[-1]["body"] and "<details>" in comments[-1]["body"]
+
+    legacy_comments = [{**comments[0], "body": body.replace("Residuals: F1 (P2), F2 (P1)\n\n", "")}]
+    monkeypatch.setattr(recorder.GitHubAdapter, "comments", lambda _self, _repo, _pr: legacy_comments)
+    legacy_republished = recorder.republish_withheld(
+        "review-one", pr_number=42, task_root=tasks, lock_root=tmp_path / "locks",
+    )
+    assert legacy_republished["comment"] == "posted"
 
 
 @pytest.mark.usefixtures("configured_roots", "recorder_matcher", "agent_runtime_roots")

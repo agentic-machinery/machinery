@@ -397,3 +397,63 @@ def test_unknown_repo_fails_closed_to_ukrainian_quorum(monkeypatch, tmp_path):
     approve = comment(family="anthropic")
     learner = sweep.changes_learner_content(paths, repository="unknown/repo")
     assert sweep.lookup_verdict([approve], SHA, "fleet", learner_content=learner, low_tier=False).state == sweep.NEEDS_SEAT
+
+
+def test_parse_marker_accepts_withheld_approved_residuals_and_refuses_misplaced_ones():
+    """Defect class: integration_sweep.parse_marker either rejects valid Residuals: lines on withheld APPROVED
+    comments (breaking critical approvals with carried P2s) or admits Residuals: lines injected into rejections,
+    non-withheld header prefixes, duplicate lines, or malformed text (#2540 F5)."""
+    withheld_approved = record(
+        task="review-withheld-ok",
+        verdict="APPROVED",
+        withheld_findings=2,
+        residuals=(("F1", "P2"), ("F2", "P1")),
+    )
+    assert "Residuals: F1 (P2), F2 (P1)\n" in withheld_approved["body"]
+    assert sweep.parse_marker(withheld_approved["body"]) is not None
+    assert sweep.lookup_verdict([withheld_approved], SHA, "fleet").state == "APPROVED"
+
+    # Negative controls: Residuals: is never accepted on a withheld rejection, in a non-withheld header prefix,
+    # repeated twice, or carrying arbitrary prose / invalid priorities.
+    withheld_rejected = record(
+        task="review-withheld-rej",
+        verdict="CHANGES_REQUESTED",
+        withheld_findings=1,
+    )
+    injected_rejected = {
+        **withheld_rejected,
+        "body": withheld_rejected["body"].replace(
+            "Findings are held privately.\n\n",
+            "Findings are held privately.\n\nResiduals: F1 (P2)\n\n",
+        ),
+    }
+    assert sweep.parse_marker(injected_rejected["body"]) is None
+    assert sweep.lookup_verdict([injected_rejected], SHA, "fleet").state == "unknown"
+
+    non_withheld = record(task="review-full", verdict="APPROVED")
+    injected_prefix = {
+        **non_withheld,
+        "body": non_withheld["body"].replace(
+            "Task id: review-full\n\n",
+            "Task id: review-full\nResiduals: F1 (P2)\n\n",
+        ),
+    }
+    assert sweep.parse_marker(injected_prefix["body"]) is None
+
+    duplicate_residuals = {
+        **withheld_approved,
+        "body": withheld_approved["body"].replace(
+            "Residuals: F1 (P2), F2 (P1)\n\n",
+            "Residuals: F1 (P2), F2 (P1)\nResiduals: F3 (P3)\n\n",
+        ),
+    }
+    assert sweep.parse_marker(duplicate_residuals["body"]) is None
+
+    malformed_residuals = {
+        **withheld_approved,
+        "body": withheld_approved["body"].replace(
+            "Residuals: F1 (P2), F2 (P1)\n\n",
+            "Residuals: F1 (P9)\n\n",
+        ),
+    }
+    assert sweep.parse_marker(malformed_residuals["body"]) is None
