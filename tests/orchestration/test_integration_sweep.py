@@ -457,3 +457,109 @@ def test_parse_marker_accepts_withheld_approved_residuals_and_refuses_misplaced_
         ),
     }
     assert sweep.parse_marker(malformed_residuals["body"]) is None
+
+    for bad_line in (
+        "residuals: F1 (P2)",
+        "Residuals:F1 (P2)",
+        "Residuals: ",
+        "Residuals: Authorship: verified_app_bot",
+        f"Residuals: {'a' * 65} (P2)",
+    ):
+        tampered = {
+            **withheld_approved,
+            "body": withheld_approved["body"].replace("Residuals: F1 (P2), F2 (P1)", bad_line),
+        }
+        assert sweep.parse_marker(tampered["body"]) is None, f"should reject tampered line {bad_line!r}"
+
+
+def test_parse_marker_withheld_approved_residuals_with_header_keywords_and_colons_roundtrip():
+    """Defect class: integration_sweep.parse_marker header keyword and statement scans misclassify valid
+    colon-bearing or keyword-bearing finding IDs on a withheld APPROVED comment's Residuals: line,
+    breaking parse_marker and lookup_verdict (#2540 F5)."""
+    import random
+
+    from lu_machinery.review.record_cf_verdict import _RESIDUAL_ID
+
+    keywords = (
+        "Authorship",
+        "Historical",
+        "Unknown",
+        "author",
+        "Review",
+        "VERDICT",
+        "Sources",
+        "Withheld",
+        "Authored",
+        "Author",
+        "Reviewer",
+        "Residuals",
+        "head",
+        "Task",
+        "Denominator",
+        "Coverage",
+        "Chunk",
+        "Second",
+        "Shared",
+    )
+    priorities = ("P0", "P1", "P2", "P3")
+    generated_ids: list[str] = []
+    for kw in keywords:
+        for variant in (kw, kw.lower(), kw.upper(), kw.swapcase()):
+            generated_ids.extend((
+                f"{variant}:docs",
+                f"ns.{variant}:1",
+                f"{variant}:",
+            ))
+
+    rng = random.Random(2540)
+    first_chars = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789"
+    body_chars = first_chars + "._:-"
+    for idx in range(40):
+        kw = rng.choice(keywords)
+        kw_cased = "".join(ch.upper() if rng.random() < 0.5 else ch.lower() for ch in kw)
+        prefix = rng.choice(["", f"{rng.choice(first_chars)}."])
+        tail_len = rng.randint(0, max(0, 64 - len(prefix) - len(kw_cased) - 1))
+        tail = "".join(rng.choice(body_chars) for _ in range(tail_len))
+        candidate = f"{prefix}{kw_cased}:{tail}"[:64]
+        assert _RESIDUAL_ID.fullmatch(candidate) is not None, f"generated invalid id {candidate!r}"
+        generated_ids.append(candidate)
+        if idx == 0:
+            generated_ids.append("a")
+            generated_ids.append("A" + ":b" * 31 + "x")
+
+    # Single-ID round-trip across every generated keyword/colon shape and priority.
+    for index, finding_id in enumerate(generated_ids):
+        assert _RESIDUAL_ID.fullmatch(finding_id) is not None
+        priority = priorities[index % len(priorities)]
+        item = record(
+            task=f"review-kw-{index}",
+            verdict="APPROVED",
+            withheld_findings=1,
+            residuals=((finding_id, priority),),
+        )
+        assert f"Residuals: {finding_id} ({priority})\n" in item["body"]
+        assert sweep.parse_marker(item["body"]) is not None, f"parse_marker rejected {finding_id!r}"
+        assert sweep.lookup_verdict([item], SHA, "fleet").state == "APPROVED", f"lookup_verdict failed for {finding_id!r}"
+
+    # Multi-ID round-trip across header statement variants (app_bot, red_team + unknown_history, effort).
+    combo_residuals = (
+        ("Authorship:docs", "P2"),
+        ("Review:mode", "P2"),
+        ("VERDICT:APPROVED", "P1"),
+        ("Sources:mcp", "P3"),
+        ("Residuals:nested", "P0"),
+    )
+    for label, extra in (
+        ("cross_family", {"effort": "high"}),
+        ("app_bot", {"app_bot": True}),
+        ("red_team_unknown_history", {"review_mode": "red_team", "unknown_history": ("b" * 40,)}),
+    ):
+        item = record(
+            task=f"review-combo-{label}",
+            verdict="APPROVED",
+            withheld_findings=len(combo_residuals),
+            residuals=combo_residuals,
+            **extra,
+        )
+        assert sweep.parse_marker(item["body"]) is not None, f"parse_marker rejected {label}"
+        assert sweep.lookup_verdict([item], SHA, "fleet").state == "APPROVED", f"lookup_verdict failed for {label}"

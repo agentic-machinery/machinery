@@ -166,12 +166,16 @@ LEGACY_TRAILER_CUTOFF = datetime(2026, 10, 20, 6, 0, 20, tzinfo=UTC)
 AUTHOR_FAMILIES_LABEL = "Author families: "
 AUTHOR_FAMILY_TOKEN = r"[a-z][a-z0-9_-]{0,63}"
 RESIDUALS_LABEL = "Residuals: "
-RESIDUAL_ITEM_TOKEN = r"[A-Za-z0-9][A-Za-z0-9._:-]{0,63} \(P[0-3]\)"
+RESIDUAL_ITEM_TOKEN = rf"{_ITEM_ID} \(P[0-3]\)"
+# Validated and stripped from withheld APPROVED prefixes before header keyword scans
+# so valid colon-bearing or keyword-bearing finding IDs cannot collide with headers.
+RESIDUALS_LINE_RE = re.compile(
+    rf"\A{RESIDUALS_LABEL}{RESIDUAL_ITEM_TOKEN}(?:, {RESIDUAL_ITEM_TOKEN})*\Z"
+)
 # Readable record lines whose value the trailer does not carry.
 FREE_RECORD_LINES = re.compile(
     r"Review score: (?:\d+/10|absent)|Authored by: [^\s,]+(?:, [^\s,]+)*|Withheld findings: (?:\d+|unknown)"
     rf"|{AUTHOR_FAMILIES_LABEL}{AUTHOR_FAMILY_TOKEN}(?:, {AUTHOR_FAMILY_TOKEN})*"
-    rf"|{RESIDUALS_LABEL}{RESIDUAL_ITEM_TOKEN}(?:, {RESIDUAL_ITEM_TOKEN})*"
 )
 REQUIRED_CHECKS = ("CI Gate",)
 DEFAULT_GH_TIMEOUT_SECONDS = 60.0
@@ -412,6 +416,19 @@ def parse_marker(body: str) -> dict[str, Any] | None:
     prefix, opened, _ = body.partition(REPLY_OPENER)
     if not opened:
         prefix = body.rstrip("\n").rsplit("\n", 1)[0]
+    all_lines = prefix.split("\n")
+    residuals_lines = [line for line in all_lines if line.startswith(RESIDUALS_LABEL)]
+    if len(residuals_lines) > 1 or (
+        residuals_lines
+        and (
+            opened
+            or VERDICT_ALIASES.get(item["verdict"], item["verdict"]) != "APPROVED"
+            or RESIDUALS_LINE_RE.fullmatch(residuals_lines[0]) is None
+        )
+    ):
+        return None
+    readable = [line for line in all_lines if not line.startswith(RESIDUALS_LABEL)]
+    header_prefix = "\n".join(readable)
     # These readable statements must agree with the terminal marker exactly,
     # once each. Substrings also admit negation, prefixed labels and conflicts.
     authorship = item.pop("authorship")
@@ -425,7 +442,7 @@ def parse_marker(body: str) -> dict[str, Any] | None:
     for label, expected in statements.items():
         lines = [
             line
-            for line in prefix.split("\n")
+            for line in readable
             if label.casefold() in line.casefold()
             and not (label == "Authorship:" and "historical authorship:" in line.casefold())
         ]
@@ -433,7 +450,7 @@ def parse_marker(body: str) -> dict[str, Any] | None:
             return None
     if is_ukrainian_review(item) and (item["sources_calls"] is None or item["sources_calls"] <= 0):
         return None
-    if sources is not None and f"Sources MCP calls: {item['sources_calls']}\n" not in prefix:
+    if sources is not None and f"Sources MCP calls: {item['sources_calls']}\n" not in header_prefix:
         return None
     mode = item.pop("review_mode")
     if history is not None:
@@ -448,13 +465,12 @@ def parse_marker(body: str) -> dict[str, Any] | None:
         item["review_mode"] = mode
         if not body.startswith("### Adversarial red-team review\nReview mode: red_team\n"):
             return None
-    elif not body.startswith("### Cross-family review\n") or "Review mode:" in prefix:
+    elif not body.startswith("### Cross-family review\n") or "Review mode:" in header_prefix:
         return None
     if not re.fullmatch(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{6}(?:Z|\+00:00)", item["started"]):
         return None
     if _timestamp(item["started"]) is None:
         return None
-    readable = prefix.split("\n")
     identity = [
         f"head: {item['sha']}",
         f"Reviewer family: {item['family']}",
@@ -496,11 +512,6 @@ def parse_marker(body: str) -> dict[str, Any] | None:
         *([f"Sources MCP calls: {item['sources_calls']}"] if sources is not None else []),
     }
     if any(line not in fixed and not FREE_RECORD_LINES.fullmatch(line) for line in readable):
-        return None
-    residuals_lines = [line for line in readable if line.startswith(RESIDUALS_LABEL)]
-    if len(residuals_lines) > 1 or (
-        residuals_lines and (opened or VERDICT_ALIASES.get(item["verdict"], item["verdict"]) != "APPROVED")
-    ):
         return None
     authored = [line for line in readable if line.startswith("Authored by: ")]
     if len(authored) > 1:

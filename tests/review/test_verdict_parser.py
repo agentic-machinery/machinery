@@ -620,15 +620,18 @@ def test_critical_withheld_approval_posts_residuals_and_keeps_reply_private(
         "pr_review_facts",
         lambda *_a, **_k: facts_for({"xai"}, changed_paths=("lu_machinery/review/record_cf_verdict.py",)),
     )
-    carried_p2 = _p2_finding("F1", priority="P2", path="lu_machinery/common/helper.py")
+    carried_p2 = _p2_finding("Authorship:docs", priority="P2", path="lu_machinery/common/helper.py")
     p1_follow_up = {
-        **_p2_finding("F2", priority="P1", path="lu_machinery/common/helper.py"),
+        **_p2_finding("Review:follow-up", priority="P1", path="lu_machinery/common/helper.py"),
         "origin": None,
     }
     reply = _p2_reply(
         [carried_p2, p1_follow_up],
         correctness="correct",
-        explanation=f"{recorder.SECURITY_ATTESTATION}\nCritical approval carrying P2 F1 and P1 follow-up F2.",
+        explanation=(
+            f"{recorder.SECURITY_ATTESTATION}\n"
+            "Critical approval carrying P2 Authorship:docs and P1 follow-up Review:follow-up."
+        ),
     )
     write_task(
         tasks,
@@ -641,22 +644,28 @@ def test_critical_withheld_approval_posts_residuals_and_keeps_reply_private(
 
     result = recorder.record("review-one", pr_number=42, task_root=tasks, lock_root=tmp_path / "locks")
     assert result["verdict"] == "APPROVED"
-    assert result["residuals"] == ["F1", "F2"]
-    assert result["follow_ups"] == ["F2"]
+    assert result["residuals"] == ["Authorship:docs", "Review:follow-up"]
+    assert result["follow_ups"] == ["Review:follow-up"]
     body = comments[0]["body"]
     assert "Withheld findings: 2\n" in body
     assert "Findings are held privately.\n" in body
-    assert "Residuals: F1 (P2), F2 (P1)\n" in body
+    assert "Residuals: Authorship:docs (P2), Review:follow-up (P1)\n" in body
     assert "<details>" not in body
     assert "Medium-severity defect body." not in body
+    assert sweep.parse_marker(body) is not None
     assert sweep.lookup_verdict(comments, SHA, "fleet").state == "APPROVED"
 
     # republish_withheld accepts both the new withheld comment (with Residuals:) and a legacy one without it.
     republished = recorder.republish_withheld("review-one", pr_number=42, task_root=tasks, lock_root=tmp_path / "locks")
     assert republished["comment"] == "posted"
-    assert "Residuals: F1 (P2), F2 (P1)\n" in comments[-1]["body"] and "<details>" in comments[-1]["body"]
+    assert (
+        "Residuals: Authorship:docs (P2), Review:follow-up (P1)\n" in comments[-1]["body"]
+        and "<details>" in comments[-1]["body"]
+    )
 
-    legacy_comments = [{**comments[0], "body": body.replace("Residuals: F1 (P2), F2 (P1)\n\n", "")}]
+    legacy_comments = [
+        {**comments[0], "body": body.replace("Residuals: Authorship:docs (P2), Review:follow-up (P1)\n\n", "")}
+    ]
     monkeypatch.setattr(recorder.GitHubAdapter, "comments", lambda _self, _repo, _pr: legacy_comments)
     legacy_republished = recorder.republish_withheld(
         "review-one", pr_number=42, task_root=tasks, lock_root=tmp_path / "locks",
