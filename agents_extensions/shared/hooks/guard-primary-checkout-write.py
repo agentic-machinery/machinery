@@ -616,11 +616,16 @@ _ANSI_C_OPENER = "\ue007"
 # Zero-width quote provenance marker injected inside non-empty quoted/escaped
 # words so reserved-word matching distinguishes ``"esac"`` from ``esac`` (#2497).
 _QUOTED_WORD_MARKER = "\ue00d"
+# Marker injected directly after a bare ``)`` when no whitespace/operator separates it
+# from the following token, distinguishing word-attached substitution suffixes
+# (``< "$(echo /dev/null)/sub" tee f``, ``X=a$(echo 1)b tee f``) from a new command word (#2497 F21).
+_SUBST_SUFFIX_MARKER = "\ue00e"
 # Reversible escape prefix so literal PUA input characters never collide with
 # internal sentinels through tokenization and containment checks (#2497 F17).
 _SENTINEL_ESC = "\ue00f"
 _SENTINEL_TO_CHAR = {**{v: k for k, v in _LITERAL_SENTINELS.items()}, _ANSI_C_OPENER: "$"}
-_ALL_SENTINELS = frozenset(_SENTINEL_TO_CHAR) | {_QUOTED_WORD_MARKER, _SENTINEL_ESC}
+_WORD_MARKERS = frozenset({_QUOTED_WORD_MARKER, _SUBST_SUFFIX_MARKER})
+_ALL_SENTINELS = frozenset(_SENTINEL_TO_CHAR) | _WORD_MARKERS | {_SENTINEL_ESC}
 _ESCAPED_SENTINEL_RE = re.compile(rf"{_SENTINEL_ESC}.", re.DOTALL)
 
 
@@ -637,7 +642,7 @@ def _unmask(text: str) -> str:
             out.append(text[i + 1])
             i += 2
             continue
-        if ch == _QUOTED_WORD_MARKER:
+        if ch in _WORD_MARKERS:
             i += 1
             continue
         out.append(_SENTINEL_TO_CHAR.get(ch, ch))
@@ -645,9 +650,9 @@ def _unmask(text: str) -> str:
     return "".join(out)
 
 
-def _strip_quote_marker(text: str) -> str:
-    """Remove bare quote-provenance markers while keeping escaped PUA input and sentinels."""
-    if _QUOTED_WORD_MARKER not in text:
+def _strip_quote_marker(text: str, *, markers: frozenset[str] = _WORD_MARKERS) -> str:
+    """Remove bare internal word markers while keeping escaped PUA input and sentinels."""
+    if not any(m in text for m in markers):
         return text
     out: list[str] = []
     i = 0
@@ -658,7 +663,7 @@ def _strip_quote_marker(text: str) -> str:
             out.append(text[i : i + 2])
             i += 2
             continue
-        if ch == _QUOTED_WORD_MARKER:
+        if ch in markers:
             i += 1
             continue
         out.append(ch)
@@ -908,25 +913,84 @@ _PLAIN_INT_RE = re.compile(r"[+-]?[0-9]+")
 # (`=`, `++`, `--`, compound assignments, subscripts) and indirect variable evaluation:
 # only whitespace, pure read-only operators, integer literals, `${#NAME}` length reads,
 # and variables whose current binding is a known plain decimal integer (#2497 F11/F19).
-_PURE_ARITH_TOKEN_RE = re.compile(
-    r"[ \t\n]+"
-    r"|==|!=|<=|>=|<<|>>|&&|\|\||\*\*|[+\-*/%<>!&|^~?:()]"
-    r"|0[xX][0-9A-Fa-f]+|[0-9]+"
+_PURE_ARITH_SPACE_RE = re.compile(r"[ \t\n]+")
+_PURE_ARITH_OP_RE = re.compile(r"==|!=|<=|>=|<<|>>|&&|\|\||\*\*|[+\-*/%<>!&|^~?:(),]")
+_PURE_ARITH_OPERAND_RE = re.compile(
+    r"0[xX][0-9A-Fa-f]+|[0-9]+"
     r"|\$\{#(?:[A-Za-z_][A-Za-z0-9_]*|[@*])\}"
     r"|\$(?:([A-Za-z_][A-Za-z0-9_]*)|\{([A-Za-z_][A-Za-z0-9_]*)\})"
     r"|([A-Za-z_][A-Za-z0-9_]*)"
 )
 
 
-def _is_pure_arith_expr(text: str, lookup: Lookup) -> bool:
-    """Whether ``text`` is a Bash arithmetic expression proven free of direct or indirect side effects."""
-    if "++" in text or "--" in text:
+def _is_pure_arith_expr(text: str, lookup: Lookup, _depth: int = 0) -> bool:
+    """Whether ``text`` is a Bash arithmetic expression proven free of direct or indirect side effects.
+
+    Validates nested ``$((...))`` and ``$[...]`` recursively and rejects adjacent operands without
+    whitespace or an operator (preventing expansion token-pasting such as ``n$((0))`` or ``n$n``
+    from synthesizing an indirect variable name) (#2497 F11/F19/F20).
+    """
+    if _depth > _MAX_SHELL_DEPTH or "++" in text or "--" in text:
         return False
     pos = 0
     length = len(text)
+    prev_operand = False
     while pos < length:
-        match = _PURE_ARITH_TOKEN_RE.match(text, pos)
-        if match is None:
+        if space := _PURE_ARITH_SPACE_RE.match(text, pos):
+            pos = space.end()
+            prev_operand = False
+            continue
+        if op := _PURE_ARITH_OP_RE.match(text, pos):
+            pos = op.end()
+            prev_operand = False
+            continue
+        if text.startswith("$((", pos):
+            if prev_operand:
+                return False
+            start = pos + 3
+            j = start
+            pdepth = 0
+            closed = False
+            while j < length:
+                cj = text[j]
+                if cj == "(":
+                    pdepth += 1
+                elif cj == ")":
+                    if pdepth > 0:
+                        pdepth -= 1
+                    elif j + 1 < length and text[j + 1] == ")":
+                        if not _is_pure_arith_expr(text[start:j], lookup, _depth + 1):
+                            return False
+                        pos = j + 2
+                        prev_operand = True
+                        closed = True
+                        break
+                    else:
+                        return False
+                j += 1
+            if not closed:
+                return False
+            continue
+        if text.startswith("$[", pos):
+            if prev_operand:
+                return False
+            start = pos + 2
+            j = start
+            bdepth = 1
+            while j < length and bdepth > 0:
+                cj = text[j]
+                if cj == "[":
+                    bdepth += 1
+                elif cj == "]":
+                    bdepth -= 1
+                j += 1
+            if bdepth != 0 or not _is_pure_arith_expr(text[start : j - 1], lookup, _depth + 1):
+                return False
+            pos = j
+            prev_operand = True
+            continue
+        match = _PURE_ARITH_OPERAND_RE.match(text, pos)
+        if match is None or prev_operand:
             return False
         name = match.group(1) or match.group(2) or match.group(3)
         if name is not None:
@@ -934,6 +998,7 @@ def _is_pure_arith_expr(text: str, lookup: Lookup) -> bool:
             if value is None or _PLAIN_INT_RE.fullmatch(value) is None:
                 return False
         pos = match.end()
+        prev_operand = True
     return True
 
 
@@ -1009,11 +1074,65 @@ def _extract_quoted_arith_bodies(token: str) -> list[str] | None:
     return bodies
 
 
-def _extract_brace_arith_exprs(token: str) -> list[str] | None:
-    """Extract arithmetic subscript/slice expressions inside ``${...}`` in a masked token, or None if unclosed."""
+_BRACE_PARAM_HEAD_RE = re.compile(r"([#!])?(?:([A-Za-z_][A-Za-z0-9_]*)|([0-9]+|[@*#?$!-]))")
+_SAFE_INDIRECT_RE = re.compile(r"!(?:[A-Za-z_][A-Za-z0-9_]*[*@]|[A-Za-z_][A-Za-z0-9_]*\[[@*]\])")
+_SAFE_PARAM_TRANSFORM_OPS = frozenset({"Q", "E", "U", "u", "L", "A", "a", "K", "k"})
+
+
+def _find_balanced_bracket_end(text: str, start: int) -> int:
+    """Return index of the matching ``]`` for ``text[start] == '['``, or -1 if unclosed."""
+    bdepth = 1
+    brace_depth = 0
+    paren_depth = 0
+    j = start + 1
+    n = len(text)
+    lparen = _LITERAL_SENTINELS["("]
+    rparen = _LITERAL_SENTINELS[")"]
+    while j < n and bdepth > 0:
+        cj = text[j]
+        if cj == _SENTINEL_ESC and j + 1 < n:
+            j += 2
+            continue
+        if cj == "{":
+            brace_depth += 1
+        elif cj == "}":
+            brace_depth = max(0, brace_depth - 1)
+        elif cj in ("(", lparen):
+            paren_depth += 1
+        elif cj in (")", rparen):
+            paren_depth = max(0, paren_depth - 1)
+        elif brace_depth == 0 and paren_depth == 0:
+            if cj == "[":
+                bdepth += 1
+            elif cj == "]":
+                bdepth -= 1
+                if bdepth == 0:
+                    return j
+        j += 1
+    return -1
+
+
+def _extract_brace_arith_exprs(
+    token: str,
+    _depth: int = 0,
+    *,
+    assigned_names: set[str] | None = None,
+) -> list[str] | None:
+    """Extract arithmetic expressions inside ``${...}`` recursively in a masked token, or None if unsafe/unclosed.
+
+    Inspects outer array subscripts, substring slices, and every nested parameter expansion inside
+    defaults/alternates/patterns/subscripts/slices; records any parameter name assigned by
+    ``=``/``:=`` (including balanced nested subscripts such as ``${S[$[0]]:=x}``) in
+    ``assigned_names``; fails closed (``None``) on unclosed braces, excessive nesting, indirect
+    dereferences (``${!ref}``), and prompt transforms (``${var@P}``) (#2497 F19).
+    """
+    if _depth > _MAX_SHELL_DEPTH:
+        return None
     exprs: list[str] = []
     i = 0
     n = len(token)
+    lparen = _LITERAL_SENTINELS["("]
+    rparen = _LITERAL_SENTINELS[")"]
     while i < n:
         ch = token[i]
         if ch == _SENTINEL_ESC and i + 1 < n:
@@ -1035,45 +1154,94 @@ def _extract_brace_arith_exprs(token: str) -> list[str] | None:
                 j += 1
             if depth != 0:
                 return None
-            raw_inner = _unmask(token[start : j - 1])
-            # Plain `${NAME}` and length `${#NAME}` / `${#@}` / `${#*}` perform no arithmetic.
-            if not re.fullmatch(r"#?(?:[A-Za-z_][A-Za-z0-9_]*|[@*])", raw_inner):
-                # Check optional leading `#` then identifier name.
-                m = re.match(r"([#!])?([A-Za-z_][A-Za-z0-9_]*)", raw_inner)
-                if m is not None:
-                    rest = raw_inner[m.end() :]
+            inner_masked = token[start : j - 1]
+            # Strip bare word markers when inspecting the outer parameter head while preserving
+            # escaped literal PUA characters and active/masked `$` sentinels.
+            inner_clean = _strip_quote_marker(inner_masked)
+            inner_eq = _replace_bare_sentinel(inner_clean, _LITERAL_SENTINELS["="], "=")
+            # Plain `${NAME}` / `${1}` / `${@}` and plain length `${#NAME}` / `${#@}` / `${#*}` / `${#1}`.
+            if not re.fullmatch(r"#?(?:[A-Za-z_][A-Za-z0-9_]*|[0-9]+|[@*#?$!-])", inner_eq):
+                if inner_eq.startswith("!"):
+                    if not _SAFE_INDIRECT_RE.fullmatch(inner_eq):
+                        return None
+                else:
+                    m = _BRACE_PARAM_HEAD_RE.match(inner_eq)
+                    if m is None:
+                        return None
+                    prefix, ident, _special = m.groups()
+                    rest = inner_eq[m.end() :]
                     if rest.startswith("["):
-                        close_b = rest.find("]")
+                        if ident is None:
+                            return None
+                        close_b = _find_balanced_bracket_end(rest, 0)
                         if close_b < 0:
                             return None
-                        sub = rest[1:close_b]
-                        if sub not in ("@", "*"):
-                            exprs.append(sub)
+                        sub_masked = rest[1:close_b]
+                        sub_unmasked = _unmask(sub_masked)
+                        if sub_unmasked not in ("@", "*"):
+                            exprs.append(sub_unmasked)
+                            nested_sub = _extract_brace_arith_exprs(
+                                sub_masked, _depth + 1, assigned_names=assigned_names
+                            )
+                            if nested_sub is None:
+                                return None
+                            exprs.extend(nested_sub)
                         rest = rest[close_b + 1 :]
-                    # Slice `${var:offset[:length]}` evaluates offset and length in arithmetic context.
-                    if rest.startswith(":") and (len(rest) == 1 or rest[1] not in "-+=?"):
+                    if prefix == "#" and rest:
+                        return None
+                    if assigned_names is not None and ident is not None and rest.startswith((":=", "=")):
+                        assigned_names.add(ident)
+                    if rest.startswith("@"):
+                        if len(rest) != 2 or rest[1] not in _SAFE_PARAM_TRANSFORM_OPS:
+                            return None
+                    elif rest.startswith(":") and (len(rest) == 1 or rest[1] not in "-+=?"):
+                        # Slice `${var:offset[:length]}` evaluates offset and length in arithmetic context.
                         slice_body = rest[1:]
-                        # Split top-level `:` outside nested `${...}` / `(...)`.
                         parts: list[str] = []
                         buf: list[str] = []
                         bdepth = 0
                         pdepth = 0
-                        for sc in slice_body:
+                        k = 0
+                        sn = len(slice_body)
+                        while k < sn:
+                            sc = slice_body[k]
+                            if sc == _SENTINEL_ESC and k + 1 < sn:
+                                buf.append(slice_body[k : k + 2])
+                                k += 2
+                                continue
                             if sc == "{":
                                 bdepth += 1
                             elif sc == "}":
                                 bdepth = max(0, bdepth - 1)
-                            elif sc == "(":
+                            elif sc in ("(", lparen):
                                 pdepth += 1
-                            elif sc == ")":
+                            elif sc in (")", rparen):
                                 pdepth = max(0, pdepth - 1)
                             elif sc == ":" and bdepth == 0 and pdepth == 0:
                                 parts.append("".join(buf))
                                 buf = []
+                                k += 1
                                 continue
                             buf.append(sc)
+                            k += 1
                         parts.append("".join(buf))
-                        exprs.extend(parts)
+                        for part_masked in parts:
+                            nested_part = _extract_brace_arith_exprs(
+                                part_masked, _depth + 1, assigned_names=assigned_names
+                            )
+                            if nested_part is None:
+                                return None
+                            exprs.extend(nested_part)
+                            exprs.append(_unmask(part_masked))
+                    elif rest:
+                        # Default/alternate/assign/error/pattern/case operands are expanded by Bash:
+                        # recursively inspect every nested `${...}` they contain.
+                        nested = _extract_brace_arith_exprs(
+                            rest, _depth + 1, assigned_names=assigned_names
+                        )
+                        if nested is None:
+                            return None
+                        exprs.extend(nested)
             i = j
             continue
         i += 1
@@ -1126,6 +1294,31 @@ def _find_arith_openers(tokens: list[str]) -> set[int]:
     return arith_openers
 
 
+def _mark_post_paren_attachments(masked: str) -> str:
+    """Insert ``_SUBST_SUFFIX_MARKER`` immediately after a bare ``)`` attached to the next word.
+
+    Preserves whether the token following a closed substitution was adjacent to ``)`` (such as
+    ``< "$(echo /dev/null)/sub" tee f`` or ``X=a$(echo 1)b tee f``) rather than a whitespace-
+    separated command word (#2497 F21).
+    """
+    if ")" not in masked:
+        return masked
+    out: list[str] = []
+    i = 0
+    n = len(masked)
+    while i < n:
+        ch = masked[i]
+        if ch == _SENTINEL_ESC and i + 1 < n:
+            out.append(masked[i : i + 2])
+            i += 2
+            continue
+        out.append(ch)
+        if ch == ")" and i + 1 < n and masked[i + 1] not in " \t\n();<>|&":
+            out.append(_SUBST_SUFFIX_MARKER)
+        i += 1
+    return "".join(out)
+
+
 def _tokenize(command: str) -> list[str]:
     """Quote-aware tokens with redirection/control operators kept separate.
 
@@ -1139,10 +1332,12 @@ def _tokenize(command: str) -> list[str]:
     """
     try:
         lexer = shlex.shlex(
-            _mask_quoted_literals(
-                normalize_io_descriptors(
-                    _normalize_quoted_command_substitutions(
-                        _normalize_backtick_substitutions(preprocess_shell_command(command))
+            _mark_post_paren_attachments(
+                _mask_quoted_literals(
+                    normalize_io_descriptors(
+                        _normalize_quoted_command_substitutions(
+                            _normalize_backtick_substitutions(preprocess_shell_command(command))
+                        )
                     )
                 )
             ),
@@ -1409,24 +1604,24 @@ def _expand_word(token: str, lookup: Lookup) -> ShellWord:
     while i < len(token):
         char = token[i]
         if char == _SENTINEL_ESC and i + 1 < len(token):
-            out.append(token[i : i + 2])
+            out.append(token[i + 1])
             i += 2
             continue
-        if char == _QUOTED_WORD_MARKER:
+        if char in _WORD_MARKERS:
             i += 1
             continue
         if char in "$`" or char == _ANSI_C_OPENER:
             match = _VAR_REF_RE.match(token, i) if char == "$" else None
             value = lookup(match.group(1) or match.group(2)) if match else None
             if match is None or value is None:
-                prefix = _unmask("".join(out))
+                prefix = "".join(out)
                 return ShellWord(prefix + _unmask(token[i:]), len(prefix), raw, shell_redirect=shell_redirect)
             out.append(value)
             i = match.end()
             continue
-        out.append(char)
+        out.append(_SENTINEL_TO_CHAR.get(char, char))
         i += 1
-    return ShellWord(_unmask("".join(out)), None, raw, shell_redirect=shell_redirect)
+    return ShellWord("".join(out), None, raw, shell_redirect=shell_redirect)
 
 
 class _Expander:
@@ -1461,7 +1656,11 @@ class _Expander:
         self.list_bound: set[str] = set()
         self.frames: list[str] = []  # "paren:N" | "subst:N" | "arith:N" | "compound" | "loop:var|list|expect_do" | "case:selector|pattern|pattern_paren|body"
         self.paren_serial = 0
-        self.after_subst = False  # immediately after closing a $(...) or $((...)) argument substitution
+        # 1:1 with open ``subst:`` frames: whether the enclosing simple command already had a
+        # real non-wrapper, non-dynamic command word before ``$(`` / ``$((`` opened (#2497 F21).
+        self.subst_has_cmd: list[bool] = []
+        self.after_subst_has_cmd: Optional[bool] = None  # noqa: UP045
+        self.segment_has_cmd = False
         self.poisoned = False  # unbalanced scope: nothing after is unconditional
         self.ifs_changed = False  # unquoted values may split anywhere: none is known
         self.assigned: Optional[set[str]] = None  # noqa: UP045
@@ -1588,7 +1787,10 @@ class _Expander:
         arith_bodies = _extract_quoted_arith_bodies(token)
         if arith_bodies is None or any(not _is_pure_arith_expr(expr, self._lookup) for expr in arith_bodies):
             self._opaque()
-        brace_exprs = _extract_brace_arith_exprs(token)
+        assigned_in_brace: set[str] = set()
+        brace_exprs = _extract_brace_arith_exprs(token, assigned_names=assigned_in_brace)
+        for name in assigned_in_brace:
+            self._forget(name)
         if brace_exprs is None or any(not _is_pure_arith_expr(expr, self._lookup) for expr in brace_exprs):
             self._opaque()
         # A quoted command string may contain spaces. Other uses of such a
@@ -1604,12 +1806,19 @@ class _Expander:
 
     # -- scope tracking ------------------------------------------------------
 
-    def _operator(self, op: str, *, is_arith_open: bool = False, last_raw: str = "") -> None:
+    def _operator(
+        self,
+        op: str,
+        *,
+        is_arith_open: bool = False,
+        last_raw: str = "",
+        subst_has_cmd: bool = False,
+    ) -> None:
         top = self.frames[-1] if self.frames else ""
         if op not in ("(", ")"):
-            self.after_subst = False
+            self.after_subst_has_cmd = None
         if op == "(":
-            self.after_subst = False
+            self.after_subst_has_cmd = None
             # Optional POSIX ``case`` pattern opener ``(pat)`` only directly after ``in``/``;;``/newline.
             if top == "case:pattern" and not is_arith_open and last_raw in ("", "in"):
                 self.frames[-1] = "case:pattern_paren"
@@ -1620,19 +1829,23 @@ class _Expander:
                 kind = "arith"
             elif last_raw.endswith("$"):
                 kind = "subst"
+                self.subst_has_cmd.append(subst_has_cmd)
             else:
                 kind = "paren"
             self.frames.append(f"{kind}:{self.paren_serial}")
         elif op == ")":
             if top.startswith(("paren:", "subst:", "arith:")):
                 popped = self.frames.pop()
-                self.after_subst = popped.startswith("subst:")
+                if popped.startswith("subst:"):
+                    self.after_subst_has_cmd = self.subst_has_cmd.pop() if self.subst_has_cmd else False
+                else:
+                    self.after_subst_has_cmd = None
             elif top in ("case:pattern", "case:pattern_paren"):
                 self.frames[-1] = "case:body"
-                self.after_subst = False
+                self.after_subst_has_cmd = None
             else:
                 self.poisoned = True
-                self.after_subst = False
+                self.after_subst_has_cmd = None
         elif op in _CASE_TERMINATORS:
             if top == "case:body":
                 self.frames[-1] = "case:pattern"
@@ -1705,8 +1918,31 @@ class _Expander:
 
     # -- segments ------------------------------------------------------------
 
-    def _segment(self, tokens: list[str], prev_op: str, next_op: str) -> list[ShellWord]:
+    def _segment(
+        self,
+        tokens: list[str],
+        prev_op: str,
+        next_op: str,
+        *,
+        next_is_arith_subst: bool = False,
+    ) -> list[ShellWord]:
+        was_after_subst_has_cmd = self.after_subst_has_cmd
+        self.after_subst_has_cmd = None
+        self.segment_has_cmd = False
         pre_top = self.frames[-1] if self.frames else ""
+        # When a substitution closed before any command word (e.g. ``< "$(echo /dev/null)/sub" tee f``
+        # or ``X=a$(echo 1)b tee f``), a leading attached suffix token belongs to that redirect/assignment
+        # word rather than the command word: expand it for side effects, then drop it before parsing the
+        # real command that follows (#2497 F21).
+        if was_after_subst_has_cmd is False and tokens and tokens[0].startswith(_SUBST_SUFFIX_MARKER):
+            self._expand(tokens[0])
+            tokens = tokens[1:]
+        tokens = [_strip_quote_marker(tok, markers=frozenset({_SUBST_SUFFIX_MARKER})) for tok in tokens]
+        if not tokens:
+            self.uv_dir_bound = self._bound("UV_WORKING_DIR")
+            self.uv_env_file_bound = self._bound("UV_ENV_FILE")
+            self.refusal = None
+            return []
         # Classify active non-command grammar phases BEFORE stripping reserved words so literal
         # ``do``/``done``/``for``/``if`` inside ``for``/``select`` lists and quoted/alternated
         # ``esac`` or keyword patterns inside ``case`` are kept as data (#2497 F14).
@@ -1784,11 +2020,6 @@ class _Expander:
         elif top_frame == "loop:list":
             in_loop_header = True
 
-        # A word tail immediately after a closed ``$(...)`` / ``$((...))`` substitution belongs
-        # to the enclosing command's argument list (not a new command word), so keep expansion
-        # side-effects, assignment invalidations, and redirects while skipping ``_command_effects``.
-        was_after_subst = self.after_subst
-        self.after_subst = False
         # Non-command syntax (arithmetic spans, case selectors/patterns, and for/select headers)
         # still runs expansion and side-effect checks, but emits no command segment so
         # comparison operators or writer-named words never reach the write/cwd/Git scanners (#2497).
@@ -1802,12 +2033,27 @@ class _Expander:
                 self._forget_leading_names(argv_raw[:1])
             if in_arith:
                 unmasked_body = [_unmask(tok) for tok in body]
+                # A bare trailing ``$`` before a positively matched nested ``$((...))`` (with no
+                # identifier character immediately preceding ``$``) is the nested arithmetic opener,
+                # not an invalid operand; the inner arithmetic segment is checked separately (#2497 F11).
+                if next_is_arith_subst and unmasked_body and unmasked_body[-1].endswith("$"):
+                    last = unmasked_body[-1]
+                    if len(last) == 1 or not (last[-2].isalnum() or last[-2] == "_"):
+                        stripped = last[:-1]
+                        if stripped:
+                            unmasked_body[-1] = stripped
+                        else:
+                            unmasked_body.pop()
                 # Bash arithmetic recursively evaluates variable operands; preserve bindings only
                 # when the expression and all its operands are proven read-only (#2497 F19).
                 if not _is_pure_arith_tokens(unmasked_body, self._lookup):
                     self._opaque()
             return []
-        if was_after_subst and not self.timed:
+        # A word tail immediately after a closed ``$(...)`` / ``$((...))`` belongs to the enclosing
+        # command's argument list ONLY when that command already had a real non-wrapper, non-dynamic
+        # command word before the substitution opened (#2497 F21).
+        if was_after_subst_has_cmd is True and not self.timed:
+            self.segment_has_cmd = True
             words = [self._expand(tok) for tok in body]
             for tok in argv_raw:
                 if _ASSIGN_RE.match(tok):
@@ -1843,6 +2089,24 @@ class _Expander:
             for tok in argv_raw:
                 self._assign(tok, unconditional=False, chained=False)
             return words
+
+        # Determine whether this simple command already has a real, non-wrapper, non-dynamic command
+        # word before any trailing ``$(`` / ``$((`` substitution (#2497 F21).
+        if not self.timed:
+            last_is_argv = bool(argv_indices) and argv_indices[-1] == len(body) - 1
+            has_complete_cmd = (lead < len(argv_raw) - 1) if (next_op == "(" and last_is_argv) else (lead < len(argv_raw))
+            if has_complete_cmd:
+                cmd_tok = _strip_quote_marker(argv_raw[lead])
+                cmd_base = "." if cmd_tok == "." else Path(cmd_tok).name
+                if (
+                    not _is_dynamic_word(cmd_tok)
+                    and cmd_tok not in _COMMAND_WRAPPERS
+                    and cmd_base not in _COMMAND_WRAPPERS
+                    and cmd_tok not in _OPAQUE_ASSIGNERS
+                    and cmd_tok not in _OPAQUE_DECLARATIONS
+                    and cmd_tok != "export"
+                ):
+                    self.segment_has_cmd = True
 
         # Expansion sees the state from before this command's own effects.
         cmd_for_eval, cmd_argv_idx = _command_word(argv_raw)
@@ -1913,8 +2177,13 @@ class _Expander:
             return
         for implicit_name in _IMPLICIT_DESTINATIONS.get(raw_cmd, ()):
             self._forget(implicit_name)
-        if raw_cmd in _OPAQUE_ASSIGNERS or raw_cmd in _OPAQUE_DECLARATIONS or raw_cmd == "let":
+        if raw_cmd in _OPAQUE_ASSIGNERS or raw_cmd in _OPAQUE_DECLARATIONS:
             self._opaque()
+        elif raw_cmd == "let":
+            # Apply the shared arithmetic purity checker to ``let`` operands (#2497 F20).
+            let_args = args[1:] if args and args[0] == "--" else args
+            if any(not _is_pure_arith_expr(_unmask(tok), self._lookup) for tok in let_args):
+                self._opaque()
         elif raw_cmd == "export":
             self._export(args, unconditional=unconditional, chained=chained)
         elif raw_cmd == "[[":
@@ -1988,10 +2257,13 @@ class _Expander:
                 current.append(tok)
                 continue
             last_raw = current[-1] if current else ""
+            next_is_arith_subst = tok == "(" and (idx + 1) in self.arith_openers and last_raw.endswith("$")
+            subst_has_cmd = False
             if current:
                 # Reserved words and compound frames can defer or repeat this command.
                 simple_command = not self.frames and not self.poisoned
-                words = self._segment(current, prev_op, tok)
+                words = self._segment(current, prev_op, tok, next_is_arith_subst=next_is_arith_subst)
+                subst_has_cmd = self.segment_has_cmd
                 if words:
                     scope = tuple(
                         int(frame.split(":", 1)[1])
@@ -2017,6 +2289,7 @@ class _Expander:
                 tok,
                 is_arith_open=idx in self.arith_openers,
                 last_raw=last_raw,
+                subst_has_cmd=subst_has_cmd,
             )
             # A compound command or subshell opened inside the chain is one element of it:
             # only an operator back at the top level ends the chain.
@@ -3476,11 +3749,15 @@ def _command_context(
             if match and match.group(1) == "UV_ENV_FILE":
                 uv_env = _UV_DIR_ENV_FILE  # a nested uv reads its directory from that file
             elif match and match.group(1) == "UV_WORKING_DIR" and uv_env is not _UV_DIR_ENV_FILE:
-                # ``+=`` and an array index build on a value the guard does not track.
+                # ``+=`` and an array index build on a value the guard does not track; retain an
+                # unresolved RHS operand so refusals still name the unknown variable (#2497 F18).
                 start = match.end()
                 exact = not (match.group(2) or match.group(3))
                 value = payload.tail(start) if isinstance(payload, ShellWord) else str(payload)[start:]
-                uv_env = value if exact else _UV_DIR_UNKNOWN
+                if exact or (isinstance(value, ShellWord) and value.unresolved_at is not None):
+                    uv_env = value
+                else:
+                    uv_env = _UV_DIR_UNKNOWN
         elif kind == "sudo":
             if uv_env is not None and uv_env is not _UV_DIR_ENV_FILE:
                 uv_env = _UV_DIR_UNKNOWN
@@ -3519,22 +3796,37 @@ def _command_context(
     return cwd, uv_env, cwd_source
 
 
-def _uv_dir_assignment_source(segment: list[str]) -> tuple[bool, ShellWord | None]:
-    """Return ``(touched, unresolved_value)`` for a persistent ``UV_WORKING_DIR=`` binding."""
+def _uv_dir_assignment_source(segment: list[str]) -> tuple[bool, bool, ShellWord | None]:
+    """Return ``(touched, appended, unresolved_value)`` for a persistent ``UV_WORKING_DIR`` binding.
+
+    Preserves an unresolved right-hand operand even for ``+=`` / subscript assignments so AC-02
+    refusals name the variable that left ``UV_WORKING_DIR`` unknown (#2497 F18).
+    """
     touched = False
+    appended = False
     source: ShellWord | None = None
     for word in _without_redirects(segment):
         match = _ASSIGN_RE.match(word)
         if not match or match.group(1) != "UV_WORKING_DIR":
             continue
         touched = True
-        exact = not (match.group(2) or match.group(3))
-        if exact and isinstance(word, ShellWord):
+        is_append = bool(match.group(3)) and not match.group(2)
+        if isinstance(word, ShellWord):
             value = word.tail(match.end())
-            source = value if value.unresolved_at is not None else None
-        else:
+            if value.unresolved_at is not None:
+                source = value
+                appended = False
+            elif not is_append:
+                source = None
+                appended = False
+            else:
+                appended = True
+        elif not is_append:
             source = None
-    return touched, source
+            appended = False
+        else:
+            appended = True
+    return touched, appended, source
 
 
 def _cdpath_binding(segment: list[str]) -> bool | None:
@@ -3629,9 +3921,12 @@ def _segments_with_cwd(
             elif not cdpath_binding:
                 scope_cdpath_empty[scope] = False
         if persists and not isolated:
-            uv_touched, uv_src = _uv_dir_assignment_source(segment)
-            if uv_touched:
-                scope_uv_sources[scope] = uv_src
+            if cmd == "unset" and "UV_WORKING_DIR" in argv[idx + 1 :]:
+                scope_uv_sources[scope] = None
+            else:
+                uv_touched, uv_appended, uv_src = _uv_dir_assignment_source(segment)
+                if uv_touched and (uv_src is not None or not uv_appended):
+                    scope_uv_sources[scope] = uv_src
         # Once the command may have bound the variable, the shell's value is unknown.
         if uv_env is _UV_DIR_ENV_FILE or segment.uv_env_file_bound:
             shell_uv_env = _UV_DIR_ENV_FILE

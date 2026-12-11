@@ -414,6 +414,46 @@ def test_wrapper_and_dynamic_command_attack_class_stays_refused(repo: Path, outs
             'S=<out>; a="S=0"; echo "${arr[a]}"; echo x > $S/curriculum/tracked.md',
             id="param-subscript-indirect-var-eval",
         ),
+        pytest.param(
+            'S=<out>; echo "${UNSET:-${a[S=1]}}"; echo x > $S/curriculum/tracked.md',
+            id="nested-default-array-subscript",
+        ),
+        pytest.param(
+            'S=<out>; a="S=1"; echo "${x:-${y:-${z:a:1}}}"; echo x > $S/curriculum/tracked.md',
+            id="depth3-nested-parameter-slice",
+        ),
+        pytest.param(
+            'S=<out>; echo "${a[b[S=1]]}"; echo x > $S/curriculum/tracked.md',
+            id="nested-bracket-array-subscript",
+        ),
+        pytest.param(
+            'S=<out>; echo "${S[$[0]]:=<primary>}"; echo x > $S/curriculum/tracked.md',
+            id="nested-bracket-assign-expansion",
+        ),
+        pytest.param(
+            'S=<out>; ref="a[S=1]"; echo "${!ref}"; echo x > $S/curriculum/tracked.md',
+            id="indirect-dereference-subscript",
+        ),
+        pytest.param(
+            'S=<out>; p="\\$((S=1))"; echo "${p@P}"; echo x > $S/curriculum/tracked.md',
+            id="prompt-transform-arith",
+        ),
+        pytest.param(
+            'S=<out>; echo "${@:S=1:1}"; echo x > $S/curriculum/tracked.md',
+            id="positional-param-slice",
+        ),
+        pytest.param(
+            'S=<out>; n=1; n0="S=1"; echo "$(( n$((0)) ))"; echo x > $S/curriculum/tracked.md',
+            id="arith-token-paste-expansion",
+        ),
+        pytest.param(
+            'S=<out>; let -- "1 + 1" "S=1"; echo x > $S/curriculum/tracked.md',
+            id="let-second-operand-mutates",
+        ),
+        pytest.param(
+            'S=<out>; let "1 + $(( S = 1 ))"; echo x > $S/curriculum/tracked.md',
+            id="let-nested-arith-mutates",
+        ),
         pytest.param("S=<out>; echo ${a[S=1]}; echo x > $S/curriculum/tracked.md", id="array-subscript-arith-assign"),
         pytest.param("S=<out>; [[ ++S -ge 0 ]]; echo x > $S/curriculum/tracked.md", id="cond-expr-arith-preinc"),
         pytest.param(
@@ -511,6 +551,13 @@ def test_refusal_names_the_unresolved_expansion_and_an_accepted_form(
         pytest.param('cd "$d"; coproc cp a release.txt', "release.txt", id="nested-coproc"),
         pytest.param('UV_WORKING_DIR="$d" uv run tee report.log', "report.log", id="uv-working-dir-inline"),
         pytest.param('export UV_WORKING_DIR="$d"; uv run tee report.log', "report.log", id="uv-working-dir-export"),
+        pytest.param('export UV_WORKING_DIR+="$d"; uv run tee report.log', "report.log", id="uv-working-dir-export-append"),
+        pytest.param(
+            'export UV_WORKING_DIR="$d"; export UV_WORKING_DIR+="/sub"; uv run tee report.log',
+            "report.log",
+            id="uv-working-dir-set-then-literal-append",
+        ),
+        pytest.param('UV_WORKING_DIR+="$d" uv run tee report.log', "report.log", id="uv-working-dir-inline-append"),
         pytest.param('UV_WORKING_DIR="$d" uv run bash -c "tee report.log"', "report.log", id="uv-working-dir-nested-sh"),
     ],
 )
@@ -560,6 +607,13 @@ def test_unknown_working_directory_refusal_names_its_variable(repo: Path, outsid
             "$CMD",
             "Accepted:",
             id="bash-c-unresolved-script",
+        ),
+        pytest.param(
+            'export UV_WORKING_DIR+="$d"; uv run git add f',
+            "[undecidable_git_cwd_after_cd]",
+            "$d",
+            "git -C <absolute task worktree>",
+            id="uv-working-dir-append-git",
         ),
     ],
 )
@@ -622,6 +676,17 @@ def test_split_operator_run_keeps_all_bash_case_terminators_intact():
             'n=5; S=<out>; echo $(( n > 0 )) $(( ${#S} >= 1 )) "$(( ${#TMPDIR} > 0 ))"; '
             'echo x > "$S/out.txt" && echo y > "$TMPDIR/arith.log"',
             id="primary-cwd-dollar-arith-comparisons",
+        ),
+        pytest.param(
+            'S=<out>; echo "$(( 1 + $(( 2 )) ))" "$[ 1 + $[ 2 ] ]" $(( 1 + $(( 2 )) )); '
+            '(( 1 + $(( 2 )) > 0 )); echo "${UNSET:-${a[1 + 2]}}"; echo x > "$S/out.txt"',
+            id="primary-cwd-nested-readonly-arith",
+        ),
+        pytest.param(
+            'n=5; S=<out>; let "1 + 1"; let 1+1; let -- "n + ${#TMPDIR} > 0"; '
+            'let "1 + $(( 2 ))"; echo $(echo a) env foo; < $(echo /dev/null) wc -l; '
+            'echo x > "$S/out.txt"',
+            id="primary-cwd-readonly-let-and-subst-tails",
         ),
         pytest.param(
             'for (( i=2; i>0; i-- )); do echo ok; done; '
@@ -695,9 +760,65 @@ def test_literal_private_use_characters_round_trip_verbatim(repo: Path, outside:
             assert str(targets[0]) == filename, (hex(ord(codepoint)), quoted, repr(str(targets[0])))
             assert targets[0].unresolved_at is None, (hex(ord(codepoint)), quoted)
     # End-to-end containment: a PUA filename in scratch is allowed; one in primary checkout is refused.
-    sample = "f-\ue00a\ue00b\ue00c\ue00d\ue00f.txt"
+    sample = "f-\ue00a\ue00b\ue00c\ue00d\ue00e\ue00f.txt"
     assert _bash(repo, outside, f'echo x > "$LU_TASK_SCRATCH/{sample}"', from_primary=True).returncode == 0
     assert _bash(repo, outside, f'echo x > "{sample}"', from_primary=True).returncode == 2
+
+
+def test_resolved_variable_values_with_private_use_characters_bypass_sentinel_decoder(repo: Path, outside: Path):
+    """Defect class: resolved variable or inherited path values enter _unmask and corrupt PUA paths (#2497 F17)."""
+    for codepoint in sorted(hook._ALL_SENTINELS):
+        pua_dir = f"{outside}/dir-{codepoint}-v"
+        # Same-command variable binding.
+        t_var = hook.bash_write_targets(f'S="{pua_dir}"; echo x > "$S/out.txt"', cwd=str(outside))
+        assert len(t_var) == 1 and str(t_var[0]) == f"{pua_dir}/out.txt" and t_var[0].unresolved_at is None
+        # Chained variable binding.
+        t_chain = hook.bash_write_targets(f'S="{pua_dir}"; T="$S/sub"; echo x > "$T/out.txt"', cwd=str(outside))
+        assert len(t_chain) == 1 and str(t_chain[0]) == f"{pua_dir}/sub/out.txt" and t_chain[0].unresolved_at is None
+        # Inherited $LU_TASK_SCRATCH and tilde ($HOME) bindings.
+        with patch.dict(os.environ, {"LU_TASK_SCRATCH": pua_dir, "HOME": pua_dir}):
+            t_env = hook.bash_write_targets('echo x > "$LU_TASK_SCRATCH/out.txt"', cwd=str(outside))
+            t_tilde = hook.bash_write_targets("echo x > ~/out.txt", cwd=str(outside))
+        assert len(t_env) == 1 and str(t_env[0]) == f"{pua_dir}/out.txt" and t_env[0].unresolved_at is None
+        assert len(t_tilde) == 1 and str(t_tilde[0]) == f"{pua_dir}/out.txt" and t_tilde[0].unresolved_at is None
+        # Unresolved suffix offset matches decoded prefix length verbatim.
+        t_unres = hook.bash_write_targets(f'S="{pua_dir}"; echo x > "$S/$UNRES"', cwd=str(outside))
+        assert len(t_unres) == 1 and str(t_unres[0]) == f"{pua_dir}/$UNRES"
+        assert t_unres[0].unresolved_at == len(pua_dir) + 1
+    # End-to-end hook containment with PUA characters inside a same-command bound path.
+    pua_seg = "pua-\ue00a\ue00c\ue00d\ue00e\ue00f"
+    assert _bash(repo, outside, f'S="<out>/{pua_seg}"; echo x > "$S/out.txt"', from_primary=True).returncode == 0
+    assert _bash(repo, outside, f'S="<primary>/{pua_seg}"; echo x > "$S/out.txt"', from_primary=True).returncode == 2
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        pytest.param("< $(echo /dev/null) tee curriculum/tracked.md", id="leading-in-redir-subst-tee"),
+        pytest.param('< "$(echo /dev/null)/sub" tee curriculum/tracked.md', id="leading-quoted-redir-suffix-tee"),
+        pytest.param("< $((1)) tee curriculum/tracked.md", id="leading-arith-redir-tee"),
+        pytest.param("X=a$(echo 1)b tee curriculum/tracked.md", id="leading-assign-subst-suffix-tee"),
+        pytest.param(
+            'S=<out>; < "$(echo /dev/null)" unset S; echo x > "$S/curriculum/tracked.md"',
+            id="leading-redir-subst-unset",
+        ),
+        pytest.param("< $(echo /dev/null) cd <primary>; echo x > curriculum/tracked.md", id="leading-redir-subst-cd"),
+        pytest.param("< $(echo /dev/null) git add curriculum/tracked.md", id="leading-redir-subst-git"),
+        pytest.param("xargs $(echo -n1) tee curriculum/tracked.md", id="wrapper-subst-preserves-wrapped-tee"),
+    ],
+)
+def test_command_after_leading_redirect_or_assignment_substitution_stays_refused(
+    repo: Path, outside: Path, command: str
+):
+    """Defect class: post-substitution tail suppression drops a real command after a leading redirect/assignment (#2497 F21)."""
+    result = _bash(repo, outside, command, from_primary=True)
+    assert result.returncode == 2, result.stderr
+
+
+def test_leading_redirect_substitution_preserves_readonly_command_segment():
+    """Defect class: leading redirected substitution drops the following read-only command segment (#2497 F21)."""
+    segments = [[str(w) for w in seg] for seg in hook._expanded_segments("< $(echo /dev/null) wc -l", inherit=False)]
+    assert ["wc", "-l"] in segments
 
 
 @pytest.mark.parametrize(
