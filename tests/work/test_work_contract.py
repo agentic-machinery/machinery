@@ -7,6 +7,7 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 import pytest
+
 from lu_machinery.work.attention import (
     _pr_check_state,
     apply_health_and_actions,
@@ -29,6 +30,7 @@ from lu_machinery.work.sources_public import (
     SectionResult,
     fetch_fleet_reviews,
 )
+
 pytestmark = pytest.mark.usefixtures("monitor_roots")
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -200,6 +202,7 @@ def test_saved_view_rejects_free_text_and_private_keys():
 def test_public_repository_identity_ignores_env_override(monkeypatch):
     """WORK_PUBLIC_REPOSITORY must not repoint source, query, cache, or projection."""
     from fastapi.testclient import TestClient
+
     from lu_machinery.api.main import create_app
     from lu_machinery.api.monitor_context import production_context
     from lu_machinery.api.state_helpers import cache_invalidate
@@ -1023,22 +1026,20 @@ def test_delegate_injected_loader_is_untrusted_without_public_claim():
 
 
 def test_delegate_production_loader_scopes_before_page(tmp_path, monkeypatch):
-    """End-to-end: production list/active loaders filter by public repo before limit."""
+    """Work scans once, scopes before the history cap, and keeps older active rows."""
     import lu_machinery.api.delegate_router as delegate_router
-    from lu_machinery.work.sources_public import (
-        DELEGATE_TASK_LIMIT,
-        fetch_delegate_active,
-        fetch_delegate_tasks,
-    )
+    from lu_machinery.work.sources_public import DELEGATE_TASK_LIMIT, collect_public_sections
 
     tasks_dir = tmp_path / "tasks"
     tasks_dir.mkdir()
+    archive = tasks_dir / "archive"
+    archive.mkdir()
     monkeypatch.setattr(delegate_router, "_tasks_dir", lambda ctx=None: tasks_dir)
     monkeypatch.setattr(delegate_router.os, "kill", lambda pid, sig: None)
     private_repo = "other-org/other-private-repo"
     now = datetime.now(UTC)
 
-    def _write(task_id: str, **overrides):
+    def _write(task_id: str, *, directory=tasks_dir, **overrides):
         payload = {
             "task_id": task_id,
             "agent": "codex",
@@ -1049,7 +1050,7 @@ def test_delegate_production_loader_scopes_before_page(tmp_path, monkeypatch):
             "duration_s": 1.0,
         }
         payload.update(overrides)
-        (tasks_dir / f"{task_id}.json").write_text(json.dumps(payload), encoding="utf-8")
+        (directory / f"{task_id}.json").write_text(json.dumps(payload), encoding="utf-8")
 
     for i in range(DELEGATE_TASK_LIMIT + 40):
         _write(
@@ -1058,12 +1059,19 @@ def test_delegate_production_loader_scopes_before_page(tmp_path, monkeypatch):
             repository=private_repo,
             cwd=f"/Users/private/{private_repo}",
         )
-    for i in range(5):
+    for i in range(DELEGATE_TASK_LIMIT - 1):
         _write(
             f"public-old-{i:04d}",
             started_at=(now - timedelta(days=2, minutes=i)).isoformat().replace("+00:00", "Z"),
             repository=REPO,
         )
+    _write(
+        "archived-active-status",
+        directory=archive,
+        status="spawning",
+        started_at=(now - timedelta(days=1)).isoformat().replace("+00:00", "Z"),
+        repository=REPO,
+    )
     _write(
         "public-running",
         status="running",
@@ -1081,9 +1089,23 @@ def test_delegate_production_loader_scopes_before_page(tmp_path, monkeypatch):
         duration_s=None,
     )
 
-    # Production path: no injectable loader — uses scoped active/list helpers.
-    active = fetch_delegate_active(repository_id=REPO)
-    tasks = fetch_delegate_tasks(repository_id=REPO)
+    scans = []
+    original_scan = delegate_router.iter_task_record_stats
+
+    def track_scan(path, *, include_archive, **kwargs):
+        scans.append(include_archive)
+        return original_scan(path, include_archive=include_archive, **kwargs)
+
+    monkeypatch.setattr(delegate_router, "iter_task_record_stats", track_scan)
+    sections = collect_public_sections(
+        repository_id=REPO,
+        gh_runner=lambda *args: (0, "[]", ""),
+        streams_loader=lambda: {},
+        fleet_reviews_loader=lambda *args: {"reviews": [], "total": 0},
+    )
+    assert scans == [True]
+    active = sections["delegate_active"]
+    tasks = sections["delegate_tasks"]
 
     assert active.status == "ok"
     assert active.payload["total"] == 2
@@ -1091,13 +1113,13 @@ def test_delegate_production_loader_scopes_before_page(tmp_path, monkeypatch):
         "public-running",
         "public-spawning",
     }
-    assert tasks.status == "ok"
-    assert tasks.truncated is False
-    assert tasks.payload["total"] == 7
+    assert tasks.status == "truncated"
+    assert tasks.truncated is True
+    assert tasks.count == DELEGATE_TASK_LIMIT
+    assert tasks.payload["total"] == DELEGATE_TASK_LIMIT + 2
     assert {t["task_id"] for t in tasks.payload["tasks"]} == {
-        *(f"public-old-{i:04d}" for i in range(5)),
-        "public-running",
-        "public-spawning",
+        *(f"public-old-{i:04d}" for i in range(DELEGATE_TASK_LIMIT - 1)),
+        "archived-active-status",
     }
     blob = json.dumps({"active": active.payload, "tasks": tasks.payload})
     assert private_repo not in blob
@@ -1470,9 +1492,10 @@ def test_work_projection_single_flight_under_concurrent_load(monkeypatch):
     import asyncio
     import time
 
+    from httpx2 import ASGITransport, AsyncClient
+
     import lu_machinery.api.main as api_main
     import lu_machinery.api.work_router as work_router
-    from httpx2 import ASGITransport, AsyncClient
     from lu_machinery.api.monitor_context import production_context
     from lu_machinery.api.state_helpers import cache_invalidate
 
