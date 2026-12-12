@@ -3,12 +3,13 @@
 import hashlib
 import io
 import json
+import os
 import subprocess
 from types import SimpleNamespace
 
 import pytest
 
-from lu_machinery.dispatcher import cli, git, worker
+from lu_machinery.dispatcher import cli, git, ownership, worker
 from lu_machinery.fleet_comms import peer_relay
 from lu_machinery.orchestration import fleet_repos, pr_ownership
 from lu_machinery.review import record_cf_verdict
@@ -167,3 +168,33 @@ def test_budget_check_keeps_the_pin_on_its_second_forge_read(authority, tmp_path
     request = {"verb": "review-budget", "task": TASK, "nonce": NONCE, "repo": REPO, "pr": 17, "head": HEAD}
     assert peer_relay.serve("test-peer", json.dumps(request), io.BytesIO()) == 1
     assert json.loads(capsys.readouterr().out)["refusal"] == "PR head changed"
+
+
+@pytest.mark.parametrize("pushed_fix", [False, True])
+def test_finding_outcome_binds_the_placed_author_and_prior_review(authority, tmp_path, monkeypatch, capsys, pushed_fix):
+    """Defect class: rejection disposition loses author attribution or blocks the next round after a fix push."""
+    task = "review-child"
+    child = {
+        "schema_version": 2, "mode": "read-only", "require_review_verdict": True, "status": "done",
+        "task_id": task, "run_nonce": "e" * 32, "parent_task_id": TASK, "parent_run_nonce": NONCE,
+        "repository": REPO, "pr": 17, "review_branch": BRANCH, "pinned_head": HEAD,
+    }
+    (tmp_path / f"{task}.json").write_text(json.dumps(child), encoding="utf-8")
+    if pushed_fix:
+        authority["headRefOid"] = "c" * 40
+    monkeypatch.setattr(git, "resolve_repo", lambda key: (tmp_path, {}))
+    monkeypatch.setenv(ownership.TASK_ID_ENV, "authority-caller")
+
+    def record(task_id, *, pr_number, finding_id, label, evidence):
+        assert os.environ.get(ownership.TASK_ID_ENV) == TASK
+        assert (task_id, pr_number, finding_id, label, evidence) == (task, 17, "F1", "fixed", "Regression passed.")
+        return {"status": "recorded"}
+
+    monkeypatch.setattr(record_cf_verdict, "record_finding_outcome", record)
+    request = {
+        "verb": "review-finding", "task": TASK, "nonce": NONCE, "review_task": task,
+        "pr": 17, "finding": "F1", "label": "fixed",
+    }
+    assert peer_relay.serve("test-peer", json.dumps(request), io.BytesIO(b"Regression passed.")) == 0
+    assert json.loads(capsys.readouterr().out) == {"status": "recorded"}
+    assert os.environ.get(ownership.TASK_ID_ENV) == "authority-caller"

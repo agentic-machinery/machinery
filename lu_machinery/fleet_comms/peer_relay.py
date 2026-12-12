@@ -384,7 +384,9 @@ def _review_operation(request: dict[str, Any], record: dict[str, Any], body: str
         raise Refused("relay_review_pr_not_open")
     if pr.get("headRefName") != branch:
         raise Refused("relay_review_branch_mismatch")
-    if pr.get("headRefOid") != head:
+    # A finding labels the child's published rejection on its reviewed head.
+    # The recorder verifies that prior publication when the PR advances.
+    if verb != "review-finding" and pr.get("headRefOid") != head:
         raise Refused("relay_review_head_moved")
 
     if verb == "review-resolve":
@@ -435,7 +437,7 @@ def _review_author(request: Mapping[str, Any], record: Mapping[str, Any]) -> str
 def _dispatch_review(
     request: Mapping[str, Any], record: Mapping[str, Any], body: str, repo: str, pr: int, head: str, branch: str,
 ) -> int:
-    from lu_machinery.dispatcher import cli, ownership
+    from lu_machinery.dispatcher import cli
 
     if not body.strip() or body == "-":
         raise Refused("relay_review_brief_missing")
@@ -453,16 +455,8 @@ def _dispatch_review(
     if request.get("dry_run"):
         argv.append("--dry-run")
     out, err = io.StringIO(), io.StringIO()
-    previous = os.environ.get(ownership.TASK_ID_ENV)
-    os.environ[ownership.TASK_ID_ENV] = record["task_id"]
-    try:
-        with redirect_stdout(out), redirect_stderr(err):
-            code = cli.main(argv, initialize_process=True)
-    finally:
-        if previous is None:
-            os.environ.pop(ownership.TASK_ID_ENV, None)
-        else:
-            os.environ[ownership.TASK_ID_ENV] = previous
+    with redirect_stdout(out), redirect_stderr(err):
+        code = cli.main(argv, initialize_process=True)
     if code != 0:
         reason = re.search(r"\bMODEL_(?:HEADROOM_MONITOR_UNAVAILABLE|HEADROOM_USAGE_UNKNOWN|HEADROOM|PAUSED)\b",
                            err.getvalue())
@@ -533,12 +527,21 @@ def serve(server: str, raw: str | None, stdin: BinaryIO) -> int:
                 sys.stdout.write(json.dumps({"scope": _scope(record), "content_included": False}) + "\n")
                 code = 0
             elif request["verb"] in _REVIEW_FIELDS:
+                from lu_machinery.dispatcher.ownership import TASK_ID_ENV
+
+                previous = os.environ.get(TASK_ID_ENV)
+                os.environ[TASK_ID_ENV] = request["task"]
                 try:
                     code = _review_operation(request, record, body)
                 except Refused as exc:
                     code = _refusal(exc.code)
                 except (OSError, ValueError, subprocess.SubprocessError, SystemExit):
                     code = _refusal("relay_review_operation_unavailable")
+                finally:
+                    if previous is None:
+                        os.environ.pop(TASK_ID_ENV, None)
+                    else:
+                        os.environ[TASK_ID_ENV] = previous
             else:
                 sys.stdin = io.StringIO(body)
                 try:
