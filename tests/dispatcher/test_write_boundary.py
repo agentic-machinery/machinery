@@ -2,6 +2,7 @@
 
 import fcntl
 import hashlib
+import io
 import ipaddress
 import json
 import os
@@ -20,8 +21,8 @@ import pytest
 from lu_machinery import host_context
 from lu_machinery.common import test_slots
 from lu_machinery.dispatcher import write_boundary
-from tests.host_context.conftest import host_layout as host_layout
 from tests.helpers.product_tree import configured_roots as configured_roots
+from tests.host_context.conftest import host_layout as host_layout
 from tests.opsec.test_git_push_scan import push_sandbox  # noqa: F401
 
 _ALL_DATA_ROOTS = write_boundary._DATA_ROOTS
@@ -330,6 +331,73 @@ def test_broker_refuses_forged_or_replayed_requests(primary, monkeypatch, tmp_pa
     results = json.loads(report.read_text())
     assert results == {"other_repo": 2, "bad_sha": 2, "extra_field": 2, "unknown_verb": 2, "good": 0, "replay": 2}
     assert host_steps == [("publish.github", ["read", "pull", "--repo", "owner/repo", "--number", "7"])]
+
+
+class _BrokerTestConnection:
+    """An in-memory request and reply, with no live socket or host subprocess."""
+
+    def __init__(self, request):
+        self.request = io.BytesIO(json.dumps(request).encode())
+        self.reply = None
+
+    def settimeout(self, _timeout):
+        pass
+
+    def recv(self, size):
+        return self.request.read(size)
+
+    def sendall(self, data):
+        self.reply = json.loads(data)
+
+
+_REQUEST_MARKER = "fixture-only"
+_FIXTURE_REQUEST_ID = "a" * 32
+
+
+@pytest.mark.parametrize(("verb", "request_id", "payload"), [
+    (_REQUEST_MARKER, _REQUEST_MARKER, {}),
+    ({_REQUEST_MARKER: None}, _FIXTURE_REQUEST_ID, {}),
+    ("github-read", {_REQUEST_MARKER: None}, {}),
+    ("github-read", _REQUEST_MARKER, {}),
+    ("github-read", _FIXTURE_REQUEST_ID, [_REQUEST_MARKER]),
+    ("github-read", _FIXTURE_REQUEST_ID, {"name": {_REQUEST_MARKER: None}}),
+    ("github-read", _FIXTURE_REQUEST_ID, {"name": "issue", "paginate": [_REQUEST_MARKER]}),
+    ("github-read", _FIXTURE_REQUEST_ID, {"name": "issue", _REQUEST_MARKER: None}),
+    ("github-read", _FIXTURE_REQUEST_ID, {"name": "issue", "repo": [_REQUEST_MARKER]}),
+    ("github-read", _FIXTURE_REQUEST_ID, {"name": _REQUEST_MARKER * (1 << 17)}),
+], ids=["unknown-verb", "non-string-verb", "nested-id", "invalid-id", "non-object-payload", "non-string-name",
+        "non-boolean-paginate", "extra-key", "non-string-repo", "oversize"])
+def test_write_boundary_broker_refuses_malformed_requests_without_echo_and_serves_next(
+    monkeypatch, verb, request_id, payload,
+):
+    """Defect class: invalid broker inputs escape validation or become part of a host receipt."""
+    broker = write_boundary._Broker.__new__(write_boundary._Broker)
+    broker.state, broker.serial = threading.Lock(), threading.Lock()
+    broker.records, broker.seen, broker.closed = [], set(), False
+    broker.launch_repository = ("owner/repo", False)
+    monkeypatch.setattr(broker, "_peer_inside", lambda _connection: True)
+    calls = []
+
+    def run_module(*args):
+        calls.append(args)
+        return {"returncode": 0, "stdout": "{}", "stderr": ""}
+
+    monkeypatch.setattr(broker, "_module", run_module)
+    refused = _BrokerTestConnection({"verb": verb, "request_id": request_id, "payload": payload})
+    broker._handle(refused)
+    assert refused.reply["returncode"] == 2 and refused.reply["stdout"] == ""
+    assert len(broker.records) == 1 and broker.records[0]["refused"]
+    assert _REQUEST_MARKER not in json.dumps([refused.reply, broker.records])
+    assert _FIXTURE_REQUEST_ID not in json.dumps(broker.records)
+    assert calls == []
+
+    accepted = _BrokerTestConnection({
+        "verb": "github-read", "request_id": "b" * 32, "payload": {"name": "issue", "number": 7},
+    })
+    broker._handle(accepted)
+    assert accepted.reply == {"returncode": 0, "stdout": "{}", "stderr": ""}
+    assert calls == [("publish.github", ["read", "issue", "--repo", "owner/repo", "--number", "7"], "gh")]
+    assert broker.records[-1]["request_id"] == hashlib.sha256(b"b" * 32).hexdigest()
 
 
 # -- publication through the broker (decision PUBLISH-CRED-1113, #434) ------------------------------------------------
@@ -1872,3 +1940,535 @@ def test_read_only_opencode_saved_login_with_venv_link_succeeds_in_bwrap(primary
     finally:
         if (worktree / ".venv").is_symlink():
             (worktree / ".venv").unlink()
+
+
+# -- read relays for read-only workers: Monitor reads and GitHub issue search (#2468) -----------------------------------
+
+_PUBLIC = "owner/public"
+
+
+@pytest.fixture
+def gh_registry(monkeypatch):
+    """One registered public repository; every other repository is private or unregistered."""
+    from lu_machinery.dispatcher import agy_sandbox
+
+    monkeypatch.setattr(agy_sandbox, "public_repository", lambda slug: slug.casefold() == _PUBLIC)
+    monkeypatch.setattr(agy_sandbox, "origin_repository", lambda checkout: _PUBLIC)
+    return agy_sandbox
+
+
+@pytest.mark.parametrize("argv", [
+    ["issue", "list", "-R", _PUBLIC, "--search", "relay monitor"],
+    ["issue", "list", "--repo", _PUBLIC, "-S", "is:open label:bug -label:wontfix relay"],
+    ["issue", "list", "--search=author:@me in:title sandbox", "--state", "all", "-L", "5", "--json", "number,title"],
+    ["issue", "list", "-S=is:open relay", "-L=5", "-s=all"],
+    ["issue", "list", "-l", "good first issue", "--jq", ".[] | select(.number > 1) | .title"],
+    ["issue", "list", "--milestone", "v0.4.0", "--assignee", "probe", "--type", "Bug", "-t", "{{.title}}"],
+    ["search", "issues", "relay", "monitor", "-R", _PUBLIC],
+    ["search", "issues", "--repo", _PUBLIC, "sandbox", "created:>2026-01-01", "--state", "open", "--sort", "updated"],
+    ["search", "issues", "відмова", "--include-prs", "--match", "title", "--limit", "10", "--json", "number,url"],
+])
+def test_gh_relay_admits_issue_list_and_issue_search_in_the_one_registered_repository(gh_registry, tmp_path, argv):
+    """Defect class (#2468): a read-only worker cannot list or search a registered public repository's issues, so
+    the coordinator stages issue lists by hand. Each form runs with that one repository named first."""
+    command, selected = gh_registry.gh_selection(argv, tmp_path)
+    assert selected == _PUBLIC, selected
+    assert command == [argv[0], argv[1], "--repo", _PUBLIC, *argv[2:]]
+
+
+@pytest.mark.parametrize(("argv", "reason"), [
+    # Every write and every other gh form stays refused.
+    *[(["issue", verb, "1"], "relayed")
+      for verb in ("create", "comment", "edit", "close", "reopen", "delete", "transfer", "lock", "pin", "develop")],
+    (["search", "prs", "relay"], "relayed"),
+    (["search", "repos", "relay"], "relayed"),
+    (["search", "code", "relay"], "relayed"),
+    (["api", "search/issues?q=repo:other/private"], "relayed"),
+    # Search text that widens the listing past the one repository, in every place gh reads search words.
+    (["issue", "list", "--search", "repo:other/private"], "qualifiers"),
+    (["issue", "list", "--search", "relay REPO:other/private"], "qualifiers"),
+    (["issue", "list", "--search", "-repo:owner/public"], "qualifiers"),
+    (["issue", "list", "--search", "org:other"], "qualifiers"),
+    (["issue", "list", "--search", "user:other"], "qualifiers"),
+    (["issue", "list", "--search", "owner:other"], "qualifiers"),
+    (["issue", "list", "--search=repo:other/private"], "qualifiers"),
+    (["issue", "list", "-Srepo:other/private"], "qualifiers"),
+    (["issue", "list", "-S", "is:open repo:other/private"], "qualifiers"),
+    (["issue", "list", "-S=repo:other/private"], "qualifiers"),
+    (["issue", "list", "-L5", "-S=relay OR is:open"], "OR, AND, NOT"),
+    (["issue", "list", "--label", "repo:other/private"], "qualifiers"),
+    (["issue", "list", "-l", "bug", "--author", "x org:other"], "qualifiers"),
+    (["search", "issues", "relay", "repo:other/private"], "qualifiers"),
+    (["search", "issues", "--label", "org:other", "relay"], "qualifiers"),
+    (["issue", "list", "--search", "relay OR is:open"], "OR, AND, NOT"),
+    (["issue", "list", "--search", "relay or is:open"], "OR, AND, NOT"),
+    (["issue", "list", "--search", "NOT relay"], "OR, AND, NOT"),
+    (["search", "issues", "relay", "AND", "monitor"], "OR, AND, NOT"),
+    (["issue", "list", "--search", "(is:open)"], "qualifiers"),
+    (["issue", "list", "--search", 'relay "repo:other/private"'], "qualifiers"),
+    (["issue", "list", "--search", "relay (monitor)"], "OR, AND, NOT"),
+    (["issue", "list", "--search", "relay\\ monitor"], "OR, AND, NOT"),
+    (["issue", "list", "--search", "repo\uff1aother/private"], "OR, AND, NOT"),
+    (["issue", "list", "--search", "is:open:closed"], "OR, AND, NOT"),
+    (["issue", "list", "--search", "label:"], "OR, AND, NOT"),
+    (["issue", "list", "--search", " "], "1 to 32 words"),
+    (["search", "issues", "--include-prs=repo:other/private", "relay"], "takes no value"),
+    # Flags that select repositories, owners, a browser on the host, or operands where gh takes none.
+    (["search", "issues", "relay", "--owner", "other"], "unlisted long flag"),
+    (["search", "issues", "relay", "--visibility", "private"], "unlisted long flag"),
+    (["issue", "list", "--web"], "unlisted long flag"),
+    (["search", "issues", "relay", "-w"], "unlisted shorthand"),
+    (["issue", "list", "relay"], "takes no operand"),
+    # The repository selector stays the GitHub read relay's: one registered public repository on github.com.
+    (["issue", "list", "-R", "other/private", "--search", "relay"], "registered public repository"),
+    (["search", "issues", "relay", "-R", "other/private"], "registered public repository"),
+    (["issue", "list", "-R", _PUBLIC, "--repo", "other/private"], "more than one repository"),
+    (["search", "issues", "relay", "--repo", f"{_PUBLIC},other/private"], "OWNER/REPO on github.com"),
+    (["search", "issues", "relay", "-R", "ghe.example/owner/public"], "OWNER/REPO on github.com"),
+    (["issue", "list", "-RX"], "-R stands alone"),
+    (["search", "issues", "--", "-label:bug"], "bare -- is refused"),
+])
+def test_gh_relay_refuses_issue_writes_and_search_text_that_widens_the_repository(gh_registry, tmp_path, argv, reason):
+    """Defect class (#2468): the issue search relay becomes a write path or a cross-repository read through the host
+    login: a write verb, a ``repo:``/``org:``/``user:`` qualifier (any case, negated, in --search, a shorthand cluster,
+    a flag value or an operand), OR/AND/NOT or parentheses that regroup the query, quotes or lookalike punctuation that
+    hide a qualifier, a repository-selecting flag, or another repository named directly."""
+    command, refusal = gh_registry.gh_selection(argv, tmp_path)
+    assert command is None and reason in refusal, refusal
+
+
+def test_gh_relay_refusal_and_receipt_never_carry_the_workers_own_text(gh_registry, tmp_path):
+    """Defect class (#2567 F3): a refused gh request echoes worker-controlled text (an unlisted flag's name, a
+    shorthand letter, an unrelayed command) into the reply and the host-side receipt record."""
+    import socket
+
+    plant = "planted2468"
+    broker = gh_registry._GhBroker(tmp_path / "gh.sock", tmp_path)
+    try:
+        for argv in (["issue", "list", f"--{plant}"], ["search", "issues", f"--{plant}=x", "relay"],
+                     ["issue", "list", f"-\u0416{plant}"], ["pr", "view", f"--{plant}"], [plant, "list"]):
+            directory = os.open(tmp_path, os.O_RDONLY | os.O_DIRECTORY)
+            try:
+                with socket.socket(socket.AF_UNIX) as client:
+                    client.settimeout(30)
+                    client.connect(f"/proc/self/fd/{directory}/gh.sock")
+                    client.sendall(json.dumps({"argv": argv}).encode())
+                    client.shutdown(socket.SHUT_WR)
+                    reply = json.loads(b"".join(iter(lambda: client.recv(65536), b"")))
+            finally:
+                os.close(directory)
+            assert reply["returncode"] == 1 and reply["stderr"].startswith("review boundary: "), reply
+            assert plant not in json.dumps(reply), (argv, reply)
+    finally:
+        broker.cleanup()
+    assert len(broker.records) == 5 and all(row["refused"] for row in broker.records)
+    assert plant not in json.dumps(broker.records), broker.records
+
+
+@pytest.mark.parametrize("request_data", [
+    [_REQUEST_MARKER],
+    {"argv": _REQUEST_MARKER},
+    {"argv": ["issue", 5]},
+    {"argv": ["issue", {_REQUEST_MARKER: None}]},
+    {"argv": ["issue", "list", [_REQUEST_MARKER]]},
+    {"argv": ["issue", "list"], "environment": {"GH_REPO": [_REQUEST_MARKER]}},
+    {"argv": ["issue", "list"], _REQUEST_MARKER: None},
+    {"argv": ["issue", "list", _REQUEST_MARKER * (1 << 17)]},
+], ids=["non-object", "non-list", "non-string-command", "nested-command", "nested-arg", "nested-env", "extra-key",
+        "oversize"])
+def test_gh_broker_refuses_malformed_requests_without_echo_and_serves_next(
+    gh_registry, monkeypatch, tmp_path, request_data,
+):
+    """Defect class: malformed argv or framing drops the reply or corrupts the host receipt."""
+    broker = gh_registry._GhBroker.__new__(gh_registry._GhBroker)
+    broker.cwd, broker.records, broker.gh, broker.env = tmp_path, [], "fake-gh", {}
+    calls = []
+
+    def fake_gh(argv, **kwargs):
+        calls.append(argv)
+        return SimpleNamespace(returncode=0, communicate=lambda **kwargs: (b"[]\n", None))
+
+    monkeypatch.setattr(gh_registry.subprocess, "Popen", fake_gh)
+    refused = _BrokerTestConnection(request_data)
+    broker._handle(refused)
+    assert refused.reply["returncode"] == 1 and refused.reply["stdout"] == ""
+    assert len(broker.records) == 1 and broker.records[0]["refused"]
+    assert _REQUEST_MARKER not in json.dumps([refused.reply, broker.records])
+    assert calls == []
+
+    accepted = _BrokerTestConnection({"argv": ["issue", "list"]})
+    broker._handle(accepted)
+    assert accepted.reply == {"returncode": 0, "stdout": "[]\n", "stderr": ""}
+    assert calls == [["fake-gh", "issue", "list", "--repo", _PUBLIC]]
+
+
+@pytest.mark.parametrize("failure", ["exit", "launch", "timeout"])
+def test_gh_broker_child_failures_return_fixed_diagnostics(gh_registry, monkeypatch, tmp_path, failure):
+    """Defect class: a host subprocess failure reflects request text or drops the reply."""
+    broker = gh_registry._GhBroker.__new__(gh_registry._GhBroker)
+    broker.cwd, broker.records, broker.gh, broker.env = tmp_path, [], "fake-gh", {}
+
+    def communicate(timeout=None):
+        if failure == "timeout" and timeout is not None:
+            raise subprocess.TimeoutExpired("fake-gh", timeout)
+        return _REQUEST_MARKER.encode(), None
+
+    def fake_gh(argv, **kwargs):
+        if failure == "launch":
+            raise OSError(_REQUEST_MARKER)
+        return SimpleNamespace(returncode=1, communicate=communicate, kill=lambda: None)
+
+    monkeypatch.setattr(gh_registry.subprocess, "Popen", fake_gh)
+    connection = _BrokerTestConnection({"argv": ["issue", "list"]})
+    broker._handle(connection)
+    assert connection.reply["returncode"] == (124 if failure == "timeout" else 1)
+    assert connection.reply["stdout"] == "" and connection.reply["stderr"].startswith("review boundary: ")
+    assert _REQUEST_MARKER not in json.dumps([connection.reply, broker.records])
+
+
+def test_write_boundary_github_child_failure_returns_fixed_diagnostic(monkeypatch):
+    """Defect class: the publisher's diagnostic or partial output is reflected across the broker."""
+    broker = write_boundary._Broker.__new__(write_boundary._Broker)
+    broker.launch_repository = ("owner/repo", False)
+    monkeypatch.setattr(broker, "_module", lambda *args: {
+        "returncode": 2, "stdout": _REQUEST_MARKER, "stderr": _REQUEST_MARKER,
+    })
+    reply = broker._github_read({"name": "issue", "number": 7})
+    assert reply["returncode"] == 2 and reply["stdout"] == "" and reply["stderr"]
+    assert _REQUEST_MARKER not in json.dumps(reply)
+
+
+@pytest.mark.parametrize(("agent", "claude", "codex", "eligible"), [
+    ("claude", None, None, True), ("claude", "a", None, True), ("claude", "b", None, True),
+    ("claude", "kk", None, False), ("claude", "szb", None, False), ("claude", "zz", None, False),
+    ("codex", None, None, True), ("codex", None, "sub", True), ("codex", None, "b-sub", True),
+    ("codex", None, "a-sub", True), ("codex", None, "b", True),
+    ("codex", None, "api", False), ("codex", None, "b-api", False), ("codex", None, "a-api", False),
+    ("codex", None, "zz", False),
+    ("cursor", None, None, False), ("opencode", None, None, False), ("grok", None, None, False),
+    ("agy", None, None, False),
+])
+def test_monitor_reads_go_only_to_claude_and_codex_subscription_logins(agent, claude, codex, eligible):
+    """Defect class (#2567 F1): the launcher grants Monitor reads by harness alone, so a native Claude API-key account
+    (kk, szb) or a Codex API account (api, b-api, alias a-api), an unknown label, or a third-party route reads the
+    journal that covers private projects."""
+    spec = SimpleNamespace(agent=agent, claude_account=claude, codex_account=codex)
+    assert write_boundary.monitor_reads_eligible(spec) is eligible
+
+
+def _monitor_request(egress, data: bytes) -> bytes:
+    """One raw request on the egress socket, as the in-namespace forwarder relays a client's proxy request."""
+    import socket
+
+    directory = os.open(egress.endpoint.parent, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        with socket.socket(socket.AF_UNIX) as client:
+            client.settimeout(30)
+            client.connect(f"/proc/self/fd/{directory}/{egress.endpoint.name}")  # below the sockaddr_un limit
+            client.sendall(data)
+            chunks = []
+            while chunk := client.recv(65536):
+                chunks.append(chunk)
+            return b"".join(chunks)
+    finally:
+        os.close(directory)
+
+
+@pytest.fixture
+def fake_monitor(monkeypatch):
+    """A local HTTP server standing in for the Monitor API (DELEGATE_MONITOR_API); it records each request."""
+    import http.server
+
+    seen: list[dict] = []
+    reply = {"body": b'{"entries": ["fixture-journal-row"]}'}
+
+    class Handler(http.server.BaseHTTPRequestHandler):
+        def _record(self):
+            seen.append({"method": self.command, "path": self.path, "headers": dict(self.headers)})
+
+        def do_GET(self):
+            self._record()
+            self.send_response(200)
+            for name, value in (("Content-Type", "application/json"), ("X-Snapshot-Age-S", "1.500"),
+                                ("Set-Cookie", "session=fixture"), ("Content-Length", str(len(reply["body"])))):
+                self.send_header(name, value)
+            self.end_headers()
+            self.wfile.write(reply["body"])
+
+        def _write(self):
+            self._record()
+            self.send_error(500)
+
+        do_POST = do_PUT = do_PATCH = do_DELETE = do_HEAD = do_OPTIONS = _write
+
+        def log_message(self, *_args):
+            pass
+
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    monkeypatch.setenv("DELEGATE_MONITOR_API", f"http://127.0.0.1:{server.server_port}")
+    try:
+        yield SimpleNamespace(port=server.server_port, seen=seen, reply=reply, server=server)
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(30)
+
+
+@pytest.fixture
+def monitor_egress(tmp_path, fake_monitor):
+    from lu_machinery.dispatcher import agy_sandbox
+
+    egress = agy_sandbox.MonitorReadEgress(tmp_path / "egress.sock", monitor=True)
+    try:
+        yield egress
+    finally:
+        egress.cleanup()
+
+
+@pytest.mark.parametrize(("authority", "target"), [
+    ("127.0.0.1", "/api/journal?since=24h"),
+    ("127.0.0.1", "/api/ops/v1/alerts"),
+    ("localhost", "/api/milestones"),
+    ("[::1]", "/api/state/routing-budget?transport=acp"),
+    ("LOCALHOST", "/api/ops/v1/alerts"),
+    ("127.0.0.1", "/api/delegate/active"),
+    ("127.0.0.1", "/api/delegate/recent"),
+    ("127.0.0.1", "/api/journal?project=fleet&type=handoff&since=2026-12-11T00:00:00Z&after_id=1&limit=5&offset=0"),
+])
+def test_monitor_read_route_answers_through_the_egress_proxy(monitor_egress, fake_monitor, authority, target):
+    """Defect class (#2468): a read-only worker's ``curl http://127.0.0.1:8765/api/journal`` gets 403 from the
+    sandbox proxy, so it cannot read the Monitor's journal, alerts, milestones, routing budget or task rows. The
+    proxy must answer with the Monitor's status and body, sending a fresh GET of exactly that route and query and
+    none of the worker's own headers (no Origin, cookie, credential or forwarding header reaches the Monitor)."""
+    response = _monitor_request(monitor_egress, (
+        f"GET http://{authority}:{fake_monitor.port}{target} HTTP/1.1\r\nHost: {authority.lower()}:{fake_monitor.port}"
+        "\r\nOrigin: http://attacker.example\r\nCookie: worker=1\r\nAuthorization: Bearer worker\r\n"
+        "X-Forwarded-For: 203.0.113.9\r\nProxy-Connection: Keep-Alive\r\n\r\n").encode())
+    head, _, body = response.partition(b"\r\n\r\n")
+    assert head.startswith(b"HTTP/1.1 200 OK\r\n") and body == fake_monitor.reply["body"], response[:300]
+    assert b"X-Snapshot-Age-S: 1.500" in head and b"Set-Cookie" not in head
+    assert [(row["method"], row["path"]) for row in fake_monitor.seen] == [("GET", target)]
+    sent = {name.lower(): value for name, value in fake_monitor.seen[0]["headers"].items()}
+    assert sent["host"] == f"127.0.0.1:{fake_monitor.port}"
+    assert not {"origin", "cookie", "authorization", "x-forwarded-for", "proxy-connection"} & set(sent)
+    assert monitor_egress.monitor_evidence() == {
+        "relayed": True, "reads": [{"route": target.partition("?")[0], "status": 200, "refused": None}],
+        "overflow_count": 0}
+
+
+_PLANT = "planted-marker-2468"
+
+
+def _monitor_refusals(port: int) -> list[bytes]:
+    """Every request family the Monitor relay must refuse, each carrying a marker the refusal must not echo."""
+    origin = f"127.0.0.1:{port}"
+    url = f"http://{origin}"
+
+    def get(target: str, version: str = "HTTP/1.1", headers: str = f"Host: {origin}\r\n") -> bytes:
+        return f"GET {target} {version}\r\n{headers}\r\n".encode()
+
+    return [
+        # Write verbs, other methods and method spellings.
+        *[f"{method} {url}/api/journal?since=24h HTTP/1.1\r\nHost: {origin}\r\n\r\n".encode()
+          for method in ("POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS", "TRACE", "get", "Get")],
+        f"POST {url}/api/journal HTTP/1.1\r\nHost: {origin}\r\nContent-Length: 2\r\n\r\n{{}}".encode(),
+        # Another service, host, scheme or request form.
+        get(f"http://127.0.0.1:{port + 1}/api/journal"), get("http://127.0.0.1:8766/api/journal"),
+        get(f"http://example.org:{port}/api/journal"), get(f"http://{_PLANT}@{origin}/api/journal"),
+        get(f"https://{origin}/api/journal"), get(f"HTTP://{origin}/api/journal"), get("/api/journal"),
+        get("http://127.0.0.1/api/journal"), get(f"http://{origin}"), get(f"http://{origin}?since=24h"),
+        f"CONNECT {origin} HTTP/1.1\r\nHost: {origin}\r\n\r\n".encode(),
+        # Routes off the list: every encoded, case-varied, traversal and parameter spelling of a listed one.
+        *[get(f"{url}{path}") for path in (
+            "/api/runtime/routing", "/api/delegate/tasks", f"/api/delegate/tasks/{_PLANT}", "/API/journal", "/api/Journal", "/api/journal/",
+            "//api/journal", "/api//journal", "/api/./journal", "/api/journal/.", "/api/x/../journal",
+            "/api/journal/../runtime/routing", "/api/%6aournal", "/api%2Fjournal", "/api/journal%2F..%2Fruntime",
+            "/api/journal%00", "/api/journal;since=24h", "/api/journal\\..\\runtime", "/api/ops/v1/alerts/../../journal",
+            f"/api/journal/{_PLANT}", "/api/journal%3Fsince=24h")],
+        # Query parameters off the route's list, repeated, encoded, empty, or smuggling another target.
+        *[get(f"{url}{target}") for target in (
+            "/api/state/routing-budget?fresh_codexbar=true", "/api/state/routing-budget?include_subscriptions=true",
+            "/api/journal?since=24h&since=all", "/api/journal?since=%32%34h", "/api/journal?since=24h#frag",
+            "/api/journal?since=24h?x=1", "/api/journal?since=../runtime", "/api/journal?since=",
+            "/api/journal?", "/api/journal?Since=24h", "/api/journal?since=24h&", "/api/journal?since=24h;x=1",
+            f"/api/journal?{_PLANT}=1", "/api/ops/v1/alerts?since=24h", "/api/journal?since=24h+00:00",
+            "/api/journal?since=http://example.org/", "/api/delegate/tasks?status=running&limit=3")],
+        # Headers and framing: a body, another Host, two Hosts, a malformed line, non-ASCII, another version.
+        get(f"{url}/api/journal", headers=f"Host: {origin}\r\nContent-Length: 0\r\n"),
+        get(f"{url}/api/journal", headers=f"Host: {origin}\r\nTransfer-Encoding: chunked\r\n"),
+        get(f"{url}/api/journal", headers="Host: 127.0.0.1:8766\r\n"),
+        get(f"{url}/api/journal", headers=f"Host: {origin}\r\nHost: {origin}\r\n"),
+        get(f"{url}/api/journal", headers=f"Host: {origin}\r\n bad: folded\r\n"),
+        get(f"{url}/api/journal", headers=f"Host: {origin}\r\nX: \x7f\r\n"),
+        get(f"{url}/api/journal", version="HTTP/2"),
+        f"GET  {url}/api/journal HTTP/1.1\r\n\r\n".encode(),
+        f"GET {url}/api/journal?since=24h HTTP/1.1\r\nX: \u00e9\r\n\r\n".encode(),
+        f"GET {url}/api/jo\u0443rnal HTTP/1.1\r\n\r\n".encode(),
+    ]
+
+
+def test_monitor_relay_refuses_every_write_verb_and_route_spelling_off_its_list(monitor_egress, fake_monitor):
+    """Defect class (#2468): the Monitor relay becomes a write path or a read of a route that holds secrets: a
+    POST/PUT/PATCH/DELETE (or any other method or method case), a request body, another service or host behind the
+    same proxy (Sources on 8766, userinfo, HTTPS, origin form), a route off the list in any encoded, case-varied,
+    dot-segment, traversal or matrix spelling, a query that smuggles another target or a side-effect parameter, or
+    framing a server reads differently. Each is answered 403 with a fixed reason, never reaches the Monitor, and no
+    refusal or receipt echoes the request's bytes."""
+    requests = _monitor_refusals(fake_monitor.port)
+    for request in requests:
+        response = _monitor_request(monitor_egress, request)
+        assert response.startswith(b"HTTP/1.1 403 Forbidden\r\n"), (request, response[:200])
+        assert _PLANT.encode() not in response, request
+    assert fake_monitor.seen == []
+    evidence = monitor_egress.monitor_evidence()
+    # The CONNECT goes to the parent proxy, which refuses an IP literal and records no Monitor read.
+    assert len(evidence["reads"]) == len(requests) - 1
+    assert all(row["status"] == 403 and row["route"] is None and row["refused"] for row in evidence["reads"])
+    assert _PLANT not in json.dumps(evidence)
+
+
+def test_monitor_reads_off_for_a_route_without_them_and_failures_say_why(tmp_path, fake_monitor, monkeypatch):
+    """Defect class (#2468): a launch whose route may not read the Monitor (``monitor=False``) still reaches it, an
+    unusable DELEGATE_MONITOR_API silently falls back to another address, or a Monitor that is down or answers more
+    than the cap reads as a success, a hang or an unbounded body."""
+    from lu_machinery.dispatcher import agy_sandbox
+
+    journal = f"GET http://127.0.0.1:{fake_monitor.port}/api/journal HTTP/1.1\r\n\r\n".encode()
+    cases = [(False, None, b"403 Forbidden", b"not relayed for this run's route"),
+             (True, "https://127.0.0.1:8765", b"403 Forbidden", b"DELEGATE_MONITOR_API is unusable"),
+             (True, "http://127.0.0.1:8765/api", b"403 Forbidden", b"DELEGATE_MONITOR_API is unusable"),
+             (True, "http://user@127.0.0.1:8765", b"403 Forbidden", b"DELEGATE_MONITOR_API is unusable")]
+    for index, (monitor, base, status, reason) in enumerate(cases):
+        if base is not None:
+            monkeypatch.setenv("DELEGATE_MONITOR_API", base)
+        egress = agy_sandbox.MonitorReadEgress(tmp_path / f"off-{index}.sock", monitor=monitor)
+        try:
+            response = _monitor_request(egress, journal)
+        finally:
+            egress.cleanup()
+        assert status in response.split(b"\r\n")[0] and reason in response, (index, response[:200])
+    assert fake_monitor.seen == []
+    monkeypatch.setenv("DELEGATE_MONITOR_API", f"http://127.0.0.1:{fake_monitor.port}")
+    monkeypatch.setattr(agy_sandbox, "_MONITOR_MAX_BYTES", 8)
+    egress = agy_sandbox.MonitorReadEgress(tmp_path / "cap.sock", monitor=True)
+    try:
+        response = _monitor_request(egress, journal)
+        assert response.startswith(b"HTTP/1.1 502 Bad Gateway") and b"exceeds 8 bytes" in response, response[:200]
+        assert fake_monitor.reply["body"] not in response
+        fake_monitor.server.shutdown()
+        fake_monitor.server.server_close()
+        response = _monitor_request(egress, journal)
+        assert response.startswith(b"HTTP/1.1 502 Bad Gateway") and b"did not answer" in response, response[:200]
+    finally:
+        egress.cleanup()
+
+
+def test_monitor_read_egress_still_tunnels_connect_unchanged(monitor_egress, monkeypatch):
+    """Defect class (#2468): reading the request header for the Monitor relay consumes or reorders a CONNECT's bytes,
+    so HTTPS egress (model APIs, web reads) breaks, or a refused destination is no longer recorded."""
+    import asyncio
+    import ipaddress
+    import socket
+
+    listener = socket.socket()
+    listener.bind(("127.0.0.1", 0))
+    listener.listen()
+    stopped = threading.Event()
+
+    def echo():
+        with listener.accept()[0] as connection:
+            connection.sendall(connection.recv(1024))
+            stopped.wait(30)
+
+    thread = threading.Thread(target=echo)
+    thread.start()
+
+    async def resolve(host):
+        return ["8.8.8.8"]
+
+    async def connect(addresses):
+        assert addresses == [ipaddress.ip_address("8.8.8.8")]
+        return await asyncio.open_connection(*listener.getsockname())
+
+    monkeypatch.setattr(monitor_egress, "_resolve", resolve)
+    monkeypatch.setattr(monitor_egress, "_connect", connect)
+    directory = os.open(monitor_egress.endpoint.parent, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        with socket.socket(socket.AF_UNIX) as client:
+            client.settimeout(30)
+            client.connect(f"/proc/self/fd/{directory}/{monitor_egress.endpoint.name}")
+            client.sendall(b"CONNECT api.provider.example:443 HTTP/1.1\r\nHost: api.provider.example:443\r\n\r\n")
+            assert client.recv(1024).startswith(b"HTTP/1.1 200")
+            client.sendall(b"TUNNEL_PAYLOAD")
+            assert client.recv(1024) == b"TUNNEL_PAYLOAD"
+        assert _monitor_request(monitor_egress, b"CONNECT 127.0.0.1:443 HTTP/1.1\r\n\r\n").startswith(b"HTTP/1.1 403")
+    finally:
+        os.close(directory)
+        stopped.set()
+        listener.close()
+        thread.join(30)
+    assert {row["destination"] for row in monitor_egress.records} >= {"api.provider.example:443"}
+    assert monitor_egress.monitor_evidence()["reads"] == []
+
+
+@pytest.mark.parametrize("extra", [["--no-github-relays"], ["--mode", "workspace-write"]])
+def test_monitor_reads_flag_is_refused_where_no_read_relay_runs(primary, extra):
+    """Defect class (#2468): a Savant, write or relay-less launch is given Monitor reads its route never holds."""
+    _, worktree, receipt = primary
+    with pytest.raises(SystemExit) as refused:
+        write_boundary.main(["--task-id", "wb-test", "--worktree", str(worktree), "--scratch",
+                             str(write_boundary.scratch("wb-test")), "--receipt", str(receipt), "--monitor-reads",
+                             *extra, "--", "/bin/true"])
+    assert refused.value.code == 2
+
+
+_MONITOR_PROBE = """
+import json, os, socket, sys
+port, expect_reads = int(sys.argv[1]), sys.argv[2] == "1"
+proxy = os.environ["HTTP_PROXY"].removeprefix("http://").rstrip("/")
+host, _, proxy_port = proxy.partition(":")
+
+def ask(request):
+    with socket.create_connection((host, int(proxy_port)), timeout=60) as connection:
+        connection.sendall(request.encode())
+        return b"".join(iter(lambda: connection.recv(65536), b""))
+
+journal = ask(f"GET http://127.0.0.1:{port}/api/journal?since=24h HTTP/1.1\\r\\nHost: 127.0.0.1:{port}\\r\\n\\r\\n")
+alerts = ask(f"GET http://localhost:{port}/api/ops/v1/alerts HTTP/1.1\\r\\n\\r\\n")
+cells = {
+    "journal": journal.startswith(b"HTTP/1.1 200") and journal.endswith(b"fixture-journal-row\\"]}")
+    if expect_reads else journal.startswith(b"HTTP/1.1 403"),
+    "alerts": alerts.startswith(b"HTTP/1.1 200" if expect_reads else b"HTTP/1.1 403"),
+    "post": ask(f"POST http://127.0.0.1:{port}/api/journal HTTP/1.1\\r\\n\\r\\n").startswith(b"HTTP/1.1 403"),
+    "route": ask(f"GET http://127.0.0.1:{port}/api/runtime/routing HTTP/1.1\\r\\n\\r\\n").startswith(b"HTTP/1.1 403"),
+    "sources": ask("GET http://127.0.0.1:8766/mcp HTTP/1.1\\r\\n\\r\\n").startswith(b"HTTP/1.1 403"),
+}
+for name in ("127.0.0.1", "localhost"):  # still no direct route to any loopback service
+    try:
+        socket.create_connection((name, port), timeout=5).close()
+        cells["direct:" + name] = False
+    except OSError:
+        cells["direct:" + name] = True
+print(json.dumps(cells), file=sys.stderr)
+sys.exit(0 if all(cells.values()) else 1)
+"""
+
+
+@pytest.mark.parametrize("reads", [True, False])
+def test_read_only_boundary_reads_the_monitor_only_through_the_relay(primary, fake_monitor, tmp_path, reads):
+    """Defect class (#2468): from inside a real read-only boundary, the Monitor's journal and alerts answer 403, a
+    POST or a route off the list reaches the Monitor, the relay opens a direct loopback route, or a launch without
+    --monitor-reads reads it anyway. The containment canary still passes with the relay on."""
+    probe = tmp_path / "monitor_probe.py"
+    probe.write_text(_MONITOR_PROBE)
+    code, result = _run(primary, f"python3 -I {probe} {fake_monitor.port} {int(reads)}",
+                        *(["--monitor-reads"] if reads else []))
+    assert code == 0 and result["status"] == "ran", result
+    assert result["canary"]["passed"] is True
+    assert [(row["method"], row["path"]) for row in fake_monitor.seen] == (
+        [("GET", "/api/journal?since=24h"), ("GET", "/api/ops/v1/alerts")] if reads else [])
+    assert result["monitor_reads"]["relayed"] is reads
+    assert [row["status"] for row in result["monitor_reads"]["reads"]] == ([200, 200, 403, 403, 403] if reads
+                                                                           else [403] * 5)

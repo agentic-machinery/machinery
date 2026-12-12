@@ -2320,11 +2320,6 @@
     {
       "path": "lu_machinery/dispatcher/agy_sandbox.py",
       "code": "assignment",
-      "message": "Incompatible types in assignment (expression has type \"AttemptEgress\", variable has type \"None\")"
-    },
-    {
-      "path": "lu_machinery/dispatcher/agy_sandbox.py",
-      "code": "assignment",
       "message": "Incompatible types in assignment (expression has type \"Path\", variable has type \"None\")"
     },
     {
@@ -2345,32 +2340,7 @@
     {
       "path": "lu_machinery/dispatcher/agy_sandbox.py",
       "code": "attr-defined",
-      "message": "\"None\" has no attribute \"communicate\""
-    },
-    {
-      "path": "lu_machinery/dispatcher/agy_sandbox.py",
-      "code": "attr-defined",
-      "message": "\"None\" has no attribute \"communicate\""
-    },
-    {
-      "path": "lu_machinery/dispatcher/agy_sandbox.py",
-      "code": "attr-defined",
-      "message": "\"None\" has no attribute \"kill\""
-    },
-    {
-      "path": "lu_machinery/dispatcher/agy_sandbox.py",
-      "code": "attr-defined",
-      "message": "\"None\" has no attribute \"returncode\""
-    },
-    {
-      "path": "lu_machinery/dispatcher/agy_sandbox.py",
-      "code": "attr-defined",
       "message": "\"None\" has no attribute \"wait\""
-    },
-    {
-      "path": "lu_machinery/dispatcher/agy_sandbox.py",
-      "code": "list-item",
-      "message": "List item 0 has incompatible type \"None | str\"; expected \"PathLike[bytes] | PathLike[str] | bytes | str\""
     },
     {
       "path": "lu_machinery/dispatcher/agy_sandbox.py",

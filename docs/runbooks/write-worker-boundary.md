@@ -81,10 +81,17 @@ tasks when required Sources setup fails. Native `webfetch` uses the boundary's p
 OpenCode denies edit and task tools and disables project config and sharing.
 
 Both paths withhold the host's GitHub login and refuse direct GitHub egress. The existing read-only
-`gh` relay admits `pr view`, `pr diff`, `pr checks`, `pr list`, `issue view` and `run view`, each with its
+`gh` relay admits `pr view`, `pr diff`, `pr checks`, `pr list`, `issue view`, `issue list`, `search issues`
+and `run view`, each with its
 own listed flags read at that form's arity (a flag that is a boolean in one form and takes a value in another
-cannot hide a later `-R`); any other flag, arbitrary `gh api` requests, including repository permission
-queries, and search queries (`--search`/`-S`, whose `repo:` qualifiers would widen a listing) are refused.
+cannot hide a later `-R`); any other flag (`--web`, `--owner`, `--visibility` among them), arbitrary `gh api`
+requests, including repository permission queries, and every issue write are refused. In `issue list` and
+`search issues` every flag value except output formatting, and every `search issues` operand, is search text
+(#2468): only plain words and the qualifiers `assignee`, `author`, `closed`, `commenter`, `comments`, `created`,
+`in`, `interactions`, `involves`, `is`, `label`, `linked`, `mentions`, `milestone`, `no`, `reactions`, `reason`,
+`sort`, `state`, `type` and `updated` are admitted, each optionally negated, so the query stays one conjunction
+with the relay's `repo:`. `repo:`, `org:`, `user:` and `owner:` in any case, OR, AND, NOT, quotes, parentheses
+and backslashes are refused.
 Native read-only Claude, Codex, Cursor and OpenCode use `publish read` through `github-read`.
 The host login reads only a registered repository with a `public-` role in `config/fleet_repos.yaml`
 (decision A6): the relay resolves the repository on the host (`--repo`/`-R` in any form and the shell's
@@ -205,8 +212,21 @@ One bubblewrap invocation per launch, built in full by the launcher:
   ranges GitHub publishes for its web, API, Git and package hosts (read with the host login at
   launch; the launch refuses when they cannot be read). Downloads served from those ranges are
   unavailable inside. Loopback, private and host addresses are refused, so no host service (Monitor
-  API, Sources, SSH, databases) is reachable.
+  API, Sources, SSH, databases) is reachable directly.
   `NODE_USE_ENV_PROXY=1` makes Node's own `fetch` use the proxy.
+- Monitor reads (#2468): for read-only Claude and Codex on their subscription logins (`--monitor-reads`;
+  never their API-key accounts) and read-only AGY, the
+  same proxy answers a plain-HTTP `GET` of the Monitor API's read routes (`agy_sandbox.MONITOR_READS`:
+  `/api/journal`, `/api/ops/v1/alerts`, `/api/milestones`, `/api/state/routing-budget`,
+  `/api/delegate/active` and `/api/delegate/recent`, each with its listed query
+  parameters), so `curl http://127.0.0.1:8765/api/journal?since=24h` works inside. The launcher sends its
+  own `GET` to `DELEGATE_MONITOR_API` (else the Monitor client's default) and returns only the status, the
+  content type, the Monitor's snapshot age headers and at most 8 MiB of body; none of the worker's headers
+  reach the Monitor. Every other method, route, encoded or case-varied spelling, query parameter, body
+  and host gets HTTP 403 with the reason. `/api/delegate/tasks` and a task's detail route (unprojected
+  records with other runs' nonces, error text or result text) and
+  `fresh_codexbar` (it starts provider probes) are not relayed. API-key, third-party, Savant and placed
+  routes get no Monitor reads: the journal covers private projects too.
 - No GitHub credential: the provider's environment carries no GitHub credential variable, and the
   host login's known credential stores read empty inside.
 
@@ -228,8 +248,9 @@ Sources interpreter installed below `/tmp`, `/run` or `/dev/shm`, which stay wri
 launcher compares every outcome before it lets the provider start.
 
 The receipt `<task>.write-boundary.json` beside the task record holds the bwrap path, the argv digest,
-every canary outcome, the egress destinations, the provider's exit status and every broker request
-(`broker`: verb, request id, return code and refusal). `write_boundary.verify` fails the run unless the
+every canary outcome, the egress destinations, the Monitor reads (`monitor_reads`: route, status and refusal
+of each), the provider's exit status and every broker request
+(`broker`: verb, SHA-256 of a validated request id, return code and refusal). `write_boundary.verify` fails the run unless the
 receipt shows `ran`, a passed canary and an import status of `unchanged`.
 
 ## Host Git and worker hooks
@@ -305,8 +326,9 @@ startup failure. Other reviews can proceed if the relay is unavailable. The boun
 
 These apply to the read-only review dispatches the boundary still contains.
 
-- The Monitor API is a host loopback service and stays unreachable. `closeout_cli resolve-reviewer`
-  inside falls back to its no-snapshot route, and the host dispatcher's own admission checks the pick.
+- The Monitor API is a host loopback service with no direct route inside; read-only Claude and Codex
+  subscription logins and AGY read only its listed read routes through the egress proxy (above). `closeout_cli resolve-reviewer`
+  inside can read the routing budget there, and the host dispatcher's own admission checks the pick.
 - Decision A4 changes what a reviewer sees. It no longer reads the real provider configuration beyond the
   selected login's guard-bound state (no plugins, session history or other account), other tasks' records
   (stage a brief's inputs in `<task>.inputs`), private data roots such as `LU_SENSE_PROOF_DIR`, or driver
