@@ -189,14 +189,15 @@ class LaneHealthScan:
 
 def _claude_pre_model_refusal(record: dict[str, Any]) -> bool:
     usage = record.get("usage")
+    total_cost = usage.get("total_cost_usd") if isinstance(usage, dict) else None
     return (
         record.get("provider_terminal_error_code") in tuple(ClaudeProviderRefusal)
         and normalize_agent_name(record.get("agent")) == "claude"
         and record.get("resolved_model_known") is False
         and record.get("resolved_model") in (None, "unknown")
         and isinstance(usage, dict)
-        and not usage.get("modelUsage")
-        and usage.get("total_cost_usd") in (None, 0)
+        and usage.get("modelUsage", {}) == {}
+        and (total_cost is None or (type(total_cost) in (int, float) and total_cost == 0))
         and all(type(usage.get(key)) is int and usage[key] == 0 for key in _CLAUDE_TOKEN_FIELDS)
     )
 
@@ -360,11 +361,13 @@ def scan_lane_health(
 
         # Count consecutive spawn failures walking backward from the newest task
         observed_outcome = False
+        saw_spawn_task = False
         for record in reversed(tasks):
             # Claude formal reviews already have an account-local outcome below.
             # A short review failure must not also trip the shared spawn streak.
             if lane == "claude" and record.get("schema_version") == 2 and record.get("require_review_verdict") is True:
                 continue
+            saw_spawn_task = True
             # Active or incomplete records provide no settled lane outcome.
             duration = record.get("duration_s")
             if (
@@ -387,7 +390,9 @@ def scan_lane_health(
                 # Preserve the existing settled-outcome streak rule.
                 break
 
-        is_healthy = consecutive_failures < failures_threshold if observed_outcome else None
+        # A review-only window is idle for coding, unlike an active, unsettled coding window.
+        coding_health_observed = observed_outcome or not saw_spawn_task
+        is_healthy = consecutive_failures < failures_threshold if coding_health_observed else None
 
         span_minutes = 0
         if not is_healthy and streak_tasks:
@@ -428,8 +433,8 @@ def scan_lane_health(
 
         health_data[lane] = {
             "healthy": is_healthy,
-            "consecutive_failures": consecutive_failures if observed_outcome else None,
-            "span_minutes": span_minutes if observed_outcome else None,
+            "consecutive_failures": consecutive_failures if coding_health_observed else None,
+            "span_minutes": span_minutes if coding_health_observed else None,
             "last_error": last_error,
             **formal_review,
         }

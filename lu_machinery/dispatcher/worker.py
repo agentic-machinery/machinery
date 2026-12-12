@@ -3024,6 +3024,8 @@ def _settle_placed_provider(run: placement.PlacementRun, spec: TaskSpec, record:
         return
     text = parsed.text
     if code != 0 or parsed.error:
+        if code >= 0 and not parsed.incomplete and parsed.provider_terminal_error_code is not None:
+            record["provider_terminal_error_code"] = parsed.provider_terminal_error_code
         run.abandon("crashed" if code < 0 else "failed", parsed.error or "provider exited unsuccessfully")
         return
     if not text or not text.strip():

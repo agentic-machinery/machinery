@@ -169,6 +169,27 @@ _CODEX_HOME = "codex-home"
 _SOURCES_MCP = "sources-mcp.json"
 _CURSOR_MCP_HOME = ".cursor/mcp.json"
 _SOURCES_MCP_ROUTES = ("claude", "codex", "cursor", "opencode")
+# A read-only route's egress proxy answers GET reads of the Monitor API's read routes (``agy_sandbox.MONITOR_READS``,
+# #2468) only when this says so; read-only AGY's own boundary always does. The journal covers every registered
+# project, private ones included, so only the Claude and Codex subscription logins read it: never their API-key
+# accounts, OpenCode's DeepSeek, OpenRouter, Gemini and OpenAI key routes, Cursor Auto or Grok (rules core P8,
+# classify route and data).
+def monitor_reads_eligible(spec) -> bool:
+    """Whether ``spec``'s route reads the Monitor: a Claude or Codex subscription login (an unknown label: no)."""
+    from lu_machinery.agent_runtime.attempt_boundary import (
+        CLAUDE_SUBSCRIPTION_ACCOUNT_LABELS,
+        resolve_claude_account_label,
+    )
+    from lu_machinery.agent_runtime.codex_accounts import CODEX_SUBSCRIPTION_ACCOUNTS, resolve_codex_account_label
+
+    try:  # each resolver refuses an unknown label with a ValueError (ClaudeAccountRefused, CodexAccountRefused)
+        if spec.agent == "claude":
+            return resolve_claude_account_label(spec.claude_account) in CLAUDE_SUBSCRIPTION_ACCOUNT_LABELS
+        if spec.agent == "codex":
+            return resolve_codex_account_label(spec.codex_account) in CODEX_SUBSCRIPTION_ACCOUNTS
+    except ValueError:
+        return False
+    return False
 # A public Savant run's tools read only this read-only snapshot of the published start commit (designated
 # approval, Savant tool conditions C1-C4): regular files, none of whose path components names Git metadata, an
 # environment file, a key or credential store, or an instruction or config file OpenCode loads by itself.
@@ -539,6 +560,8 @@ def launcher(spec, invocation, task_file: Path, draft_fd: int | None = None, *,
         argv += ["--codex-auth", str(Path(invocation.env.get("CODEX_HOME") or home / ".codex") / "auth.json")]
     if spec.mode == "read-only" and not savant and placement_launch is None and spec.agent in _SOURCES_MCP_ROUTES:
         argv += ["--sources-mcp", spec.agent]
+    if spec.mode == "read-only" and not savant and placement_launch is None and monitor_reads_eligible(spec):
+        argv.append("--monitor-reads")
     if spec.agent == "cursor":
         from lu_machinery.dispatcher.providers.cursor import formal_review
 
@@ -603,7 +626,7 @@ def verify(task_file: Path, task_id: str, mode: str = "read-only") -> tuple[dict
         return {"status": "missing"}, "write_boundary_unproven: the boundary receipt is not an object"
     summary = {key: receipt.get(key) for key in (
         "status", "reason", "mode", "argv_sha256", "bwrap", "returncode", "import", "cleanup", "broker",
-        "sources", "test_slots", "codex_policy")}
+        "sources", "test_slots", "codex_policy", "monitor_reads")}
     canary = receipt.get("canary")
     # Only the launcher's Boolean true proves containment; any other value, however truthy, does not.
     summary["canary_passed"] = isinstance(canary, dict) and canary.get("passed") is True
@@ -1444,18 +1467,22 @@ class _Broker:
             # Checked before the request is even parsed; read first so the refusal reaches the client.
             if not self._peer_inside(connection):
                 raise _BrokerRefusal("the peer is not a process of this write boundary")
+            if size > _MAX_REQUEST:
+                raise _BrokerRefusal("the request is too large")
             try:
                 request = json_depth.loads(b"".join(chunks), max_depth=512)
-            except ValueError:
+            except (ValueError, RecursionError):
                 request = None
             if not isinstance(request, dict) or set(request) != {"verb", "request_id", "payload"}:
                 raise _BrokerRefusal("the request is malformed")
-            verb, request_id, payload = request["verb"], request["request_id"], request["payload"]
-            if verb not in _BROKER_VERBS:
-                verb = str(verb)[:40]
+            raw_verb, raw_request_id, payload = request["verb"], request["request_id"], request["payload"]
+            if not isinstance(raw_verb, str) or raw_verb not in _BROKER_VERBS:
                 raise _BrokerRefusal("the verb is not one of " + ", ".join(_BROKER_VERBS))
-            if not (isinstance(request_id, str) and _REQUEST_ID.fullmatch(request_id)) or not isinstance(payload, dict):
+            verb = raw_verb
+            if not (isinstance(raw_request_id, str) and _REQUEST_ID.fullmatch(raw_request_id)) or not isinstance(payload, dict):
                 raise _BrokerRefusal("the request is malformed")
+            # Keep replay detection and receipt correlation without storing caller text.
+            request_id = hashlib.sha256(raw_request_id.encode("ascii")).hexdigest()
             with self.state:
                 if request_id in self.seen:
                     raise _BrokerRefusal("the request id was already used: a request runs once")
@@ -1467,12 +1494,13 @@ class _Broker:
                 reply = step(payload)
         except _BrokerRefusal as exc:
             reply["stderr"] = f"write boundary broker refused: {exc}\n"
+        except TimeoutError:
+            reply["stderr"] = "write boundary broker refused: the request timed out\n"
         except Exception as exc:  # a host step that fails is reported, never retried
             reply.update(returncode=1, stderr=f"write boundary broker failed: {type(exc).__name__}\n")
         with self.state:
             self.records.append({"verb": verb, "request_id": request_id, "returncode": reply["returncode"],
                                  "refused": reply["stderr"][:200] if reply["returncode"] == 2 else None})
-        connection.settimeout(None)
         connection.sendall(json.dumps(reply).encode())
 
     # -- launch-bound facts --------------------------------------------------------------------------------------
@@ -1625,7 +1653,8 @@ class _Broker:
             raise _BrokerRefusal("fleet-publish takes channel, body, sender and one recipient")
         recipient, key = self.final_delivery
         task_id = self.boundary.args.task_id
-        if payload["sender"] != task_id or payload["recipient"] != recipient:
+        sender, target = payload["sender"], payload["recipient"]
+        if not (isinstance(sender, str) and sender == task_id and isinstance(target, str) and target == recipient):
             raise _BrokerRefusal("the sender must be this task and the recipient must be its dispatcher")
         channel, body = payload["channel"], payload["body"]
         if not isinstance(channel, str) or not _FLEET_CHANNEL.fullmatch(channel):
@@ -1654,15 +1683,15 @@ class _Broker:
         return reply
 
     def _github_read(self, payload: dict) -> dict:
+        """A named read of this repository through the publisher's fixed GET templates."""
         if getattr(self, "deferred_delivery", None) is not None:
             raise _BrokerRefusal("GitHub relays are disabled for placed runs")
-        """A named read of this repository through the publisher's fixed GET templates (no write is possible)."""
         if not set(payload) <= {"name", "number", "sha", "repo", "paginate"} or "name" not in payload:
             raise _BrokerRefusal("github-read takes name, number, sha, repo and paginate")
         name, paginate = payload["name"], payload.get("paginate", False)
         if type(paginate) is not bool:
             raise _BrokerRefusal("paginate must be true or false")
-        if name not in GITHUB_READS:
+        if not isinstance(name, str) or name not in GITHUB_READS:
             raise _BrokerRefusal("name must be one of " + ", ".join(sorted(GITHUB_READS)))
         fields = []
         if (number := payload.get("number")) is not None:
@@ -1677,8 +1706,11 @@ class _Broker:
         self._claimed({"repo": payload.get("repo")}, slug)
         if self._private():
             self._private_read_scope(name, number, sha)
-        return self._module("publish.github", ["read", name, "--repo", slug, *fields,
+        reply = self._module("publish.github", ["read", name, "--repo", slug, *fields,
                                                *(["--paginate"] if paginate else [])], "gh")
+        if reply["returncode"] != 0:
+            return {"returncode": reply["returncode"], "stdout": "", "stderr": "GitHub read did not return success\n"}
+        return reply
 
     def _private_read_scope(self, name: str, number: int | None, sha: str | None) -> None:
         """Refuse a private repository's read that is not the authorized PR or its checks (C-5541).
@@ -1833,8 +1865,6 @@ class _Boundary:
         self.left_out: list[str] = []
 
     def run(self) -> int:
-        from lu_machinery.agent_runtime.attempt_network import AttemptEgress
-
         if reason := unavailable():
             raise Refused(reason)
         from lu_machinery.review.isolation import ReviewIsolationError, _resolve_fixed_system_executable
@@ -2282,8 +2312,9 @@ class _Boundary:
                 raise Refused("read-only OpenAI API worktree contains a symlink resolving outside the worktree")
 
         networks = github_networks() if placement_launch is None else tuple(self.args.placement_github_network)
-        self.egress = AttemptEgress(boundary / "egress.sock", refused_domains=GITHUB_DOMAINS,
-                                    refused_networks=networks, upload_ceiling=self.args.upload_ceiling)
+        self.egress = agy_sandbox.MonitorReadEgress(
+            boundary / "egress.sock", monitor=self.args.monitor_reads, refused_domains=GITHUB_DOMAINS,
+            refused_networks=networks, upload_ceiling=self.args.upload_ceiling)
         report_read, report_write = os.pipe()
         go_read, go_write = os.pipe()
         _write_private(boundary / "plan.json", json.dumps(
@@ -3012,6 +3043,8 @@ class _Boundary:
                 self.egress.cleanup()
             self.receipt["egress"] = list(self.egress.records)
             self.receipt["egress_overflow_count"] = self.egress.overflow_count
+            if isinstance(self.egress, agy_sandbox.MonitorReadEgress):
+                self.receipt["monitor_reads"] = self.egress.monitor_evidence()
             if self.egress.upload_ceiling is not None:
                 self.receipt["upload_ceiling"] = {"limit": self.egress.upload_ceiling, "sent": self.egress.uploaded,
                                                   "reached": self.egress.ceiling_reached}
@@ -3144,6 +3177,9 @@ def main(argv: list[str]) -> int:
                         help="Start neither GitHub read relay nor the gh shim inside (default: both start)")
     parser.add_argument("--no-sources-relay", action="store_true",
                         help="Start no Sources relay, so its socket is absent inside (default: it starts)")
+    parser.add_argument("--monitor-reads", action="store_true",
+                        help="Let the egress proxy answer GET reads of the Monitor API's read routes for a local "
+                             "read-only launch with GitHub relays (default: every Monitor read is refused)")
     parser.add_argument("--snapshot-bytes", type=_positive_bytes,
                         help="Write a read-only snapshot of the published start commit at most this large, e.g. "
                         f"67108864, at {SNAPSHOT_INSIDE} (default: none)")
@@ -3167,6 +3203,8 @@ def main(argv: list[str]) -> int:
         parser.error("--placement-github-network and --placement-state require --placement-launch")
     if args.task_artifacts and (write or args.no_github_relays):
         parser.error("--task-artifacts requires read-only mode and the host broker")
+    if args.monitor_reads and (write or args.no_github_relays):
+        parser.error("--monitor-reads requires a local read-only launch with GitHub relays (not Savant or placed)")
     if args.openai_api_key and (
             write or args.placement_launch is not None or args.snapshot_bytes is not None
             or args.sources_mcp != "opencode" or len(args.credential or ()) != 1):

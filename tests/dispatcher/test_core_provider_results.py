@@ -456,15 +456,29 @@ def test_provider_capacity_ends_rate_limited(sandbox):
     assert record["status"] == "rate_limited"
 
 
-def test_worker_persists_typed_provider_refusal_at_settlement(settle_claude):
-    """Defect: the generic exit error overwrites the parser's typed provider refusal."""
+@pytest.mark.parametrize("placed", [False, True])
+def test_worker_persists_typed_provider_refusal_at_settlement(settle_claude, tmp_path, placed):
+    """Defect: local or placed settlement loses the parser's typed provider refusal."""
     usage = dict.fromkeys(("input_tokens", "output_tokens", "cache_read_input_tokens", "cache_creation_input_tokens"), 0)
-    record = settle_claude([
+    events = [
         {"type": "assistant", "parent_tool_use_id": None, "error": "billing_error",
          "message": {"model": "<synthetic>", "content": []}},
         {"type": "result", "subtype": "success", "is_error": True, "api_error_status": 400, "usage": usage},
-    ])
-    assert record["status"] == "failed", record["error"]
+    ]
+    if placed:
+        run = Mock()
+        run.imported_output.side_effect = lambda _, name: (
+            "\n".join(map(json.dumps, events)).encode() if name == "stdout" else None
+        )
+        child = Mock(n=1, returncode=1)
+        spec = TaskSpec("placed-refusal", "claude", "claude-opus-5-5", None, "read-only", tmp_path,
+                        tmp_path / "prompt", tmp_path / "result")
+        record = {}
+        worker._settle_placed_provider(run, spec, record, child, tmp_path / "stdout", tmp_path / "stderr", None)
+        assert run.abandon.call_args.args[0] == "failed"
+    else:
+        record = settle_claude(events)
+        assert record["status"] == "failed", record["error"]
     assert record["resolved_model_known"] is False
     assert record["provider_terminal_error_code"] == "billing_error"
     assert {key: record["usage"][key] for key in usage} == usage

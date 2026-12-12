@@ -350,8 +350,8 @@ def _meter_seal(label: str | None, evidence: Mapping[str, Any], data: Mapping[st
     """The keyed digest of ``label``, ``evidence`` and every claude meter in ``data``.
 
     The meter is every ``agents`` record of a Claude seat (canonical or alias), the
-    claude rows of ``ranked_by_headroom``, ``claude_accounts`` and
-    ``preferred_claude_account``. Another top-level field (a decision's
+    claude rows of ``ranked_by_headroom``, account data, and formal-review health.
+    Another top-level field (a decision's
     ``review_capacity_exclusions``) or another lane's record is not part of it.
     """
     agents = data.get("agents")
@@ -370,7 +370,7 @@ def _meter_seal(label: str | None, evidence: Mapping[str, Any], data: Mapping[st
         ]
         if isinstance(ranked, list | tuple)
         else ranked,
-        **{field: data[field] for field in ("claude_accounts", "preferred_claude_account") if field in data},
+        **{field: data[field] for field in METER_FIELDS - {"agents", "ranked_by_headroom"} if field in data},
     }
     material = json.dumps(
         _material({"label": label, "evidence": evidence, "meter": meter}),

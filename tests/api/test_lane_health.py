@@ -18,7 +18,12 @@ from lu_machinery.api.lane_health import (
     sanitize_error_excerpt,
     scan_lane_health,
 )
-from lu_machinery.fleet.claude_account_lane import account_from_record
+from lu_machinery.fleet.claude_account_lane import (
+    CLAUDE_FORMAL_REVIEW_HEALTH,
+    AccountRequired,
+    account_from_record,
+    bind_snapshot,
+)
 from lu_machinery.review.reviewer_resolver import ResolverInputs, evaluate_candidate, review_candidates
 from lu_machinery.telemetry.cost_report import CostRecord
 
@@ -760,7 +765,9 @@ def test_short_formal_review_failures_cannot_exclude_another_claude_account(monk
 @pytest.mark.parametrize("evidence", [
     {"usage": {**_ZERO_CLAUDE_TOKENS, "cache_read_input_tokens": 1}},
     {"usage": {**_ZERO_CLAUDE_TOKENS, "modelUsage": {"claude-opus-5-5": {"inputTokens": 1}}}},
+    {"usage": {**_ZERO_CLAUDE_TOKENS, "modelUsage": []}},
     {"usage": {**_ZERO_CLAUDE_TOKENS, "total_cost_usd": 0.001}},
+    {"usage": {**_ZERO_CLAUDE_TOKENS, "total_cost_usd": False}},
     {"resolved_model_known": True, "resolved_model": "claude-opus-5-5"},
     {"usage": {}},
     {"usage": {**_ZERO_CLAUDE_TOKENS, "output_tokens": False}},
@@ -771,3 +778,21 @@ def test_provider_refusal_code_requires_proof_no_model_ran(monkeypatch, tmp_path
         _settle_claude_review(tmp_path, ago, provider_terminal_error_code="billing_error", **evidence)
     _settle_claude_review(tmp_path, 1, status="done", returncode=0, claude_account="kk")
     assert _claude_review_result(monkeypatch, tmp_path, "szb").reason == "formal_review_failure_streak"
+
+
+@pytest.mark.parametrize("active_coding_task", [False, True])
+def test_review_only_window_keeps_observed_idle_coding_health(tmp_path, active_coding_task):
+    """Defect: a review-only window is mistaken for coding activity without a settled outcome."""
+    _settle_claude_review(tmp_path, 2, status="done", returncode=0)
+    if active_coding_task:
+        _settle_claude_review(tmp_path, 1, status="running", returncode=None, require_review_verdict=False)
+    health = scan_lane_health(tmp_path).health_for("claude")
+    assert health["healthy"] is (None if active_coding_task else True)
+
+
+def test_claude_formal_review_health_cannot_be_replaced_after_binding():
+    """Defect: a derived account view allows adding foreign formal-review health after sealing."""
+    account = account_from_record({"claude_account": "kk"}, agent="claude")
+    bound = bind_snapshot({"agents": {"claude": {"status": "unknown"}}}, account=account)
+    with pytest.raises(AccountRequired):
+        bound.evolve(**{CLAUDE_FORMAL_REVIEW_HEALTH: {"claude:szb": {"formal_review_healthy": False}}})

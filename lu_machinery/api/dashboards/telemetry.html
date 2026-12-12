@@ -5,6 +5,7 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Telemetry — Machinery</title>
 <link rel="icon" href="data:,">
+<script src="/machinery.js"></script>
 <link rel="stylesheet" href="/machinery.css">
 <style>
   .controls { display: flex; flex-wrap: wrap; gap: 10px 14px; align-items: end; margin: 6px 0 10px; }
@@ -233,7 +234,7 @@
     </div>
     <div class="header-utils">
       <nav class="sites" id="machinery-sites" aria-label="Sites"></nav>
-      <button type="button" class="theme-toggle" id="theme-toggle">Theme: Auto</button>
+      <div id="theme-toggle"></div>
       <div class="refresh">
         <span class="muted" id="last-refresh">Loading…</span>
         <button type="button" class="retry" id="refresh-retry" aria-label="Refresh telemetry">Refresh</button>
@@ -331,10 +332,9 @@
     <div id="process-content"><p class="muted">The weekly process report (#1880): flow metrics for the 7 days ending now against the 7 days before, each with its denominator and unknown share, and the top bottleneck. Building it reads the ledgers and takes a few seconds.</p></div>
   </section>
 </main>
-<script src="/machinery.js"></script>
 <script>
 "use strict";
-const {API_TIMEOUT_MS, escapeHtml, toDate, utc, plainAge, relative, table, td, text, chip, clockUtc, initChrome} = Machinery;
+const {API_TIMEOUT_MS, escapeHtml, toDate, utc, plainAge, relative, table, td, text, chip, clockUtc} = Machinery;
 
 const API_TASKS = "/api/telemetry/v1/tasks";
 const API_TRACE = "/api/telemetry/v1/trace";
@@ -2235,7 +2235,6 @@ async function loadProcessReport() {
 
 function bindTelemetryPage() {
   if (typeof document !== "object" || !document) return;
-  initChrome();
 
   const initial = readUrlState();
   state.hours = initial.hours;
