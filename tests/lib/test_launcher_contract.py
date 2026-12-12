@@ -80,7 +80,7 @@ def _install_claude_usage_fixture(root: Path) -> None:
 
 
 def test_package_codex_cto_requires_opt_in_and_runs_only_with_the_fenced_lease(tmp_path: Path) -> None:
-    """Defect classes: unguarded CTO startup, foreign hook routing and contended identity reads."""
+    """Defect classes: unguarded CTO startup, receipt drift, and compact context that bypasses recall."""
     from lu_machinery.orchestration.issue_stream_audit import load_registry
     from lu_machinery.session_supervisor.remote import RemoteEpicClient
     from tests.lib.test_launcher_driver_scope import scope_sandbox
@@ -94,6 +94,13 @@ def test_package_codex_cto_requires_opt_in_and_runs_only_with_the_fenced_lease(t
     launcher = package / "start-codex-cto.sh"
     role = tmp_path / "role.txt"
     role.write_text("Test CTO role marker.\n")
+    tracker = tmp_path / "tracker-fixture"
+    tracker.write_text(
+        "#!/bin/sh\n"
+        "printf '%s\\n' '[{\"id\":\"C-707\",\"lane\":\"cto\",\"kind\":\"handoff_note\",\"status\":\"open\","
+        "\"created_utc\":\"2026-12-12T10:00:00Z\",\"statement\":\"fixture continuity\"}]'\n"
+    )
+    tracker.chmod(0o755)
     pointer = workspace / ".claude/epics-epic/DRIVER-STATE.md"
     pointer.parent.mkdir(parents=True)
     pointer.write_text("## Pinned Facts\nTest CTO pointer marker.\n")
@@ -172,8 +179,15 @@ assert "CODEX CTO STARTUP VERIFIED" in context.get("hookSpecificOutput", {}).get
 event["source"] = "compact"
 compact, = json.loads((workspace / ".codex/hooks.json").read_text())["hooks"]["SessionStart"][1]["hooks"]
 result = subprocess.run(compact["command"], shell=True, input=json.dumps(event), text=True,
-                        env=hook_env, capture_output=True, timeout=16)
+                        env={**hook_env, "LU_DRIVER_STATE_CLI": ""}, capture_output=True, timeout=16)
 assert result.returncode == 0 and json.loads(result.stdout)["stopReason"].endswith("missing_exact_stream_or_cto_note")
+tracker = Path(__file__).parent.parent / "tracker-fixture"
+result = subprocess.run(compact["command"], shell=True, input=json.dumps(event), text=True,
+                        env={**hook_env, "LU_DRIVER_STATE_CLI": str(tracker)}, capture_output=True, timeout=16)
+assert result.returncode == 0, result.stderr
+compact_context = json.loads(result.stdout)["hookSpecificOutput"]["additionalContext"]
+assert "CODEX CTO COMPACTION VERIFIED" in compact_context, compact_context
+assert "score from recall before rereading" in compact_context and "C-707" not in compact_context
 inbox = Path(__file__).parent.parent / "installed/agents_extensions/shared/hooks/check-agent-inbox.sh"
 result = subprocess.run(["bash", inbox], input=json.dumps(event), text=True, capture_output=True, timeout=12,
                         env={**hook_env, "LEARN_UK_HOOK_RECIPIENT": "claude-cto", "LU_INBOX_WORKER": ""})
@@ -256,6 +270,10 @@ print("NATIVE_CTO_STARTED")
             assert store.lease_projection(stream_id) == (claude_lease, "active")
         finally:
             supervisor.close_driver(role=LaunchRole.DRIVER, lease=claude_lease)
+        refused = launch(CTO_START_EXPECTED_RECEIPT="d" * 64)
+        assert refused.returncode == 1 and "CTO_ROLLOVER_RECEIPT_MISMATCH" in refused.stderr, refused
+        projection = store.lease_projection(stream_id)
+        assert projection is not None and projection[0].generation == claude_lease.generation and projection[1] == "released"
         started = launch(CLAUDE_NON_INTERACTIVE="1", LEARN_UKRAINIAN_PIPELINE="1", GEMINI_SESSION="1", GROK_AGENT="1",
                          SESSION_BOUNDED_RUNNER="unused", CLAUDE_PROFILE_RESOLVER_SH="unused",
                          CLAUDE_HANDOFF_IDENTITY_SH="unused")

@@ -27,6 +27,7 @@ import json
 import os
 import subprocess
 import sys
+from collections.abc import Callable
 from datetime import UTC, datetime
 from pathlib import Path
 
@@ -178,6 +179,7 @@ def cmd_mint(args: argparse.Namespace) -> int:
     repo = Path(args.repo).resolve()
     epic = args.epic.strip().lower()
     stream_id = _stream_id(args)
+    state_lane = getattr(args, "state_lane", None)
 
     db_handoff = getattr(args, "db_handoff", False)
     explicit = None if db_handoff else _resolve_handoff_override(repo, getattr(args, "handoff", None))
@@ -191,10 +193,11 @@ def cmd_mint(args: argparse.Namespace) -> int:
         stream_entries=stream_entries,
         candidates=loaded,
         explicit=explicit,
+        state_lane=state_lane,
     )
     if not selected.reason or selected.anchor_count < handoff_select.N_ANCHORS:
         if db_handoff and selected.attempts[0][0] == handoff_select.NO_HANDOFF_LABEL:
-            print(f"error: no readable active DB handoff note for lane {epic}", file=sys.stderr)
+            print(f"error: no readable active DB handoff note for lane {state_lane or epic}", file=sys.stderr)
             return 1
         print(handoff_select.format_anchor_shortfall(list(selected.attempts)), file=sys.stderr)
         return 1
@@ -207,6 +210,7 @@ def cmd_mint(args: argparse.Namespace) -> int:
         handoff_text=selected.text,
         handoff_rel=selected.reason,
         raise_on_shortfall=False,
+        handoff_note_id=selected.note_id,
     )
     if len(facts) < handoff_select.N_ANCHORS:
         next_n, hands_n = handoff_select.handoff_section_counts(selected.text)
@@ -261,6 +265,9 @@ def cmd_mint(args: argparse.Namespace) -> int:
     }
     if db_handoff:
         meta["handoff_source"] = selected.reason
+    if state_lane is not None:
+        meta["state_lane"] = state_lane
+        meta["handoff_note_id"] = selected.note_id
     meta_path.write_text(json.dumps(meta, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
 
     # Always refresh questions view (no answers)
@@ -305,7 +312,7 @@ def _score_stream_id(args: argparse.Namespace, out_dir: Path, epic: str) -> str:
     return handoff_select.resolve_stream_id(epic, stream_id)
 
 
-def cmd_score(args: argparse.Namespace) -> int:
+def cmd_score(args: argparse.Namespace, *, check_pass: Callable[[], int] | None = None) -> int:
     repo = Path(args.repo).resolve()
     epic = args.epic.strip().lower()
     out_dir = Path(args.out_dir) if args.out_dir else _canary_dir(repo, epic)
@@ -355,6 +362,8 @@ def cmd_score(args: argparse.Namespace) -> int:
     for line in (stdout or "").splitlines():
         if line.startswith("SCORE "):
             score_line = line
+    if returncode == 0 and check_pass is not None:
+        returncode = check_pass()
     verdict = "PASS" if returncode == 0 else "FAIL-HANDOFF"
     db_handoff = getattr(args, "db_handoff", False)
     payload = {
@@ -371,7 +380,8 @@ def cmd_score(args: argparse.Namespace) -> int:
         "action_if_fail": [
             "Read the lane's DB handoff note for the next session"
             if db_handoff else "Append STATE AT HANDBACK to dual-write handoff",
-            "Use /quit; launcher owns fenced lease close",
+            "Signal handback to the keeper; supervisor owns lease close"
+            if getattr(args, "state_lane", None) == "cto" else "Use /quit; launcher owns fenced lease close",
             "Do NOT keep driving after FAIL-HANDOFF",
             "Never claim, renew, release, or recover the stream lease; successor uses the launcher",
         ],

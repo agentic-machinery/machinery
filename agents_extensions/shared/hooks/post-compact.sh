@@ -208,7 +208,7 @@ Do not select the next queue action until the stream lease or the DB note is rep
         CONTEXT="$SNAPSHOT
 CODEX CTO COMPACTION VERIFIED
 Current lease: $HYDRATION_STREAM generation $SESSION_STREAM_GENERATION. Fleet recipient claude-cto. Set LU_INBOX_WORKER=$CTO_INBOX_WORKER for each registered inbox or tracker invocation.
-Read CTO handoff note $NOTE_ID in the driver-state database. Run lu-driver-state render --lane cto and check --lane cto before continuing."
+Follow thread-rollover references/health.md: run Codex CTO canary questions and score from recall before rereading the handoff or stream. Continue only after a pass. Signal handback to the keeper on failure."
         COMPACT_RESULT=$(printf '%s' "$CONTEXT" | jq -Rs '{hookSpecificOutput:{hookEventName:"SessionStart",additionalContext:.}}') \
           || _codex_cto_compact_stop compact_context_unavailable
         printf '%s\n' "$COMPACT_RESULT"

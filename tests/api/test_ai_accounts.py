@@ -18,7 +18,7 @@ from urllib.response import addinfourl
 import pytest
 from fastapi.testclient import TestClient
 
-from lu_machinery.api import ai_accounts, resilience, subscriptions
+from lu_machinery.api import ai_accounts, resilience, state_helpers, subscriptions
 from lu_machinery.api.main import create_app
 from lu_machinery.api.monitor_context import fixture_context
 from lu_machinery.api.product_contribution import EMPTY
@@ -86,10 +86,22 @@ def _reporting(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, values: dict[str
     return path
 
 
-def _credit_rows(client: TestClient) -> dict[str, Any]:
+def _accounts_payload(client: TestClient) -> dict[str, Any]:
+    # Data assertions start from a ready cache. The cold-request test calls the
+    # route directly to exercise its bounded wait before using this helper.
+    ctx = client.app.state.ctx
+    state_helpers.cache_get_or_compute(
+        state_helpers.ctx_scoped_ttl_key(ctx, ai_accounts._SCHEMA),
+        ai_accounts._LOCAL_TTL_S,
+        lambda: ai_accounts._read_local(ctx),
+    )
     response = client.get(_ROUTE)
     assert response.status_code == 200 and response.headers["Cache-Control"] == "no-store"
-    return {row["id"]: row for row in response.json()["credit_pools"]}
+    return response.json()
+
+
+def _credit_rows(client: TestClient) -> dict[str, Any]:
+    return {row["id"]: row for row in _accounts_payload(client)["credit_pools"]}
 
 
 def _figure_is(figure: dict[str, Any], value: float, source: str) -> None:
@@ -110,7 +122,7 @@ def _priced_claude_run(tasks: Path) -> None:
 def test_account_route_keeps_unreadable_figures_unknown(monitor):
     """Defect class: an absent store or unverified reading becomes a zero, or a configured pool disappears."""
     client, _ = monitor
-    result = client.get(_ROUTE).json()
+    result = _accounts_payload(client)
     assert result["schema_version"] == "ai-accounts.v1"
     rows = {row["id"]: row for row in result["subscriptions"]}
     assert set(rows) == _ACCOUNT_IDS

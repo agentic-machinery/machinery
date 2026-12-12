@@ -721,7 +721,7 @@ HANDOFF_WARNINGS=""
 # task UUID, so bind and resume only that exported identity here. Re-run the
 # lane-scoped preflight immediately before mutation to catch ambiguity or
 # replacement drift that appeared while Codex was starting.
-if [ "${CODEX_SESSION:-0}" = "1" ] \
+if [ "$_SS_CODEX_CTO" = 0 ] && [ "${CODEX_SESSION:-0}" = "1" ] \
   && [ -n "${CODEX_LAUNCHER_ROLLOVER_AGENT:-}${CODEX_LAUNCHER_ROLLOVER_LINEAGE_ID:-}${CODEX_LAUNCHER_ROLLOVER_ID:-}" ]; then
   ROLLOVER_LINK_HELPER="$MACHINERY_DIR/lu_machinery/lib/thread_rollover_link.sh"
   if [ -z "${CODEX_LAUNCHER_ROLLOVER_AGENT:-}" ] \
@@ -971,9 +971,19 @@ Latest next action: ${fields[6]}"
 # session id that context-monitor.sh reads the session record back by. Keep
 # these two args separate even though they usually coincide for Claude
 # sessions (CF review on #6414 finding 1).
+GATE_AGENT="$HANDOFF_AGENT"
+if [ "$_SS_CODEX_CTO" = 1 ]; then
+  # Bind the official identity under PR 2's lease/capsule checks before the
+  # gate can touch a native thread lease.
+  if ! CTO_INBOX_WORKER=$(printf '%s' "$STDIN_JSON" | run_bounded 3 "${PROJECT_PYTHON_COMMAND[@]}" \
+    -m lu_machinery.driver_state codex-cto-identity SessionStart --bind); then
+    _codex_cto_stop native_identity_or_lease_unverified
+  fi
+  GATE_AGENT=codex-epics
+fi
 GATE_ARGS=(
   --repo-root "$CANONICAL_ROOT" --project-dir "$(pwd -P)"
-  --agent "$HANDOFF_AGENT" --session-id "$CURRENT_THREAD_ID"
+  --agent "$GATE_AGENT" --session-id "$CURRENT_THREAD_ID"
   --record-session-id "$SESSION_ID"
 )
 if [ -n "$PRIMARY_CHECKOUT" ]; then
@@ -984,11 +994,17 @@ fi
 [ -n "$OBSERVED_MODEL" ] && GATE_ARGS+=(--observed-model "$OBSERVED_MODEL")
 [ -n "$AGENT_TYPE" ] && GATE_ARGS+=(--agent-type "$AGENT_TYPE")
 [ -n "$REQUESTED_PROFILE_ID" ] && GATE_ARGS+=(--profile-id "$REQUESTED_PROFILE_ID")
-case "$HANDOFF_AGENT" in
+case "$GATE_AGENT" in
   claude|claude-*) GATE_ARGS+=(--claim-lease) ;;
 esac
-if [ "$CODEX_NORMAL_TASK" = "0" ] && [ -z "$HANDOFF_CONTEXT" ]; then
+if [ "$_SS_CODEX_CTO" = 1 ]; then
+  GATE_ARGS+=(--claim-lease --detect --cto-target codex)
+elif [ "$CODEX_NORMAL_TASK" = "0" ] && [ -z "$HANDOFF_CONTEXT" ]; then
   GATE_ARGS+=(--detect)
+  if [ "${SESSION_SEAT:-}" = cto ] && [ "${SESSION_STREAM_HARNESS:-}" = claude-code ] \
+    && [ -n "$WORKSPACE_PROJECT" ] && [ "$SOURCE" = startup ]; then
+    GATE_ARGS+=(--cto-target claude)
+  fi
 fi
 if [ ${#TASK_FAMILY_ARGS[@]} -gt 0 ]; then
   GATE_ARGS+=("${TASK_FAMILY_ARGS[@]}")
@@ -1030,15 +1046,18 @@ if [ "$GATE_RC" -eq 0 ] && [ -n "$GATE_JSON" ]; then
 fi
 
 if [ "$_SS_CODEX_CTO" = 1 ]; then
+  if [[ "${GATE_FIELDS[11]:-}" =~ ^ERROR:\ (CTO_ROLLOVER_[A-Z_]+)\.\ Stop\.$ ]]; then
+    _codex_cto_stop "${BASH_REMATCH[1]}"
+  fi
   if [ "$GATE_RC" -ne 0 ] || [ "${GATE_FIELDS[0]:-}" != ok ] || [ "${GATE_FIELDS[2]:-}" != ok ] \
-    || [ "${GATE_FIELDS[4]:-}" != ok ] || [ "${GATE_FIELDS[6]:-}" != skipped ] \
-    || [ "${GATE_FIELDS[10]:-}" != ok ] || [ "${GATE_FIELDS[12]:-}" != none ] || [ "$SESSION_EPIC_VALID" != 1 ]; then
+    || [ "${GATE_FIELDS[4]:-}" != ok ] || [ "${GATE_FIELDS[6]:-}" != ok ] \
+    || [ "${GATE_FIELDS[10]:-}" != ok ] || [ "$SESSION_EPIC_VALID" != 1 ]; then
     _codex_cto_stop startup_gate_unverified
   fi
-  if ! CTO_INBOX_WORKER=$(printf '%s' "$STDIN_JSON" | run_bounded 3 "${PROJECT_PYTHON_COMMAND[@]}" \
-    -m lu_machinery.driver_state codex-cto-identity SessionStart --bind); then
-    _codex_cto_stop native_identity_or_lease_unverified
-  fi
+  case "${GATE_FIELDS[12]:-}" in
+    none|directed) ;;
+    *) _codex_cto_stop startup_gate_unverified ;;
+  esac
 fi
 
 GATE_DETECT_STATUS=""
@@ -1505,6 +1524,10 @@ if [ "$_SS_CODEX_CTO" = 1 ]; then
 Native SessionStart ID $SESSION_ID. Profile native_codex_cto. Lease $SESSION_STREAM_ID generation $SESSION_STREAM_GENERATION.
 Fleet recipient claude-cto. Set LU_INBOX_WORKER=$CTO_INBOX_WORKER for each registered inbox or tracker invocation.
 Load .agents/skills/cto/SKILL.md. Run lu-driver-state render --lane cto, check --lane cto and show the newest handoff_note by ID. Read the CTO board, Work projection, next list and Fleet plane as directed there."
+  if [ "$GATE_DETECT_STATUS" = directed ]; then
+    CONTEXT="$GATE_DETECT_CONTEXT
+$CONTEXT"
+  fi
   _session_start_add_snapshot cto "$_SS_CODEX_CTO"
 elif [ -n "$_SS_CLAUDE_SEAT" ] && [ "${SESSION_EPIC_VALID:-0}" = "1" ]; then
   _session_start_add_snapshot "$_SS_CLAUDE_SEAT"

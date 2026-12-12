@@ -3,11 +3,12 @@
 from __future__ import annotations
 
 import argparse
+import json
 from pathlib import Path
 
 import pytest
 
-from lu_machinery.session_canary import codex_lane
+from lu_machinery.session_canary import codex_lane, diary
 from tests.helpers.product_tree import configured_roots  # noqa: F401
 
 pytestmark = pytest.mark.usefixtures("configured_roots")
@@ -51,6 +52,70 @@ def test_score_fail_handoff_closes_exact_lease_and_exits(
 
     assert codex_lane.main(["score", "--epic", "harness", "--answers", "answers.json"]) == 2
     assert "FAIL-HANDOFF — exact lease closed" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize(
+    ("failure", "reason"),
+    [
+        ("wrong-note-id", "CTO_CANARY_CRITICAL_ID_MISMATCH"),
+        ("low-recall", "CTO_CANARY_RECALL_FAILED"),
+        ("tracker", "CTO_CANARY_TRACKER_UNVERIFIED"),
+        ("hydration", "CTO_CANARY_HYDRATION_BLOCKED"),
+        ("", ""),
+    ],
+)
+def test_cto_canary_uses_db_lane_and_stops_without_closing_lease(
+    tmp_path, monkeypatch, capsys, failure, reason,
+):
+    """Defect class: successful fuzzy recall hides wrong identity, or a failing canary releases the CTO lease."""
+    selector = codex_lane.handoff_select
+    note = {
+        "id": "C-300", "created_utc": "2026-12-12T10:00:00Z", "owner": "cto",
+        "statement": "1. Reconcile C-301.\n2. Read C-302.\n3. Settle C-303.",
+    }
+    lanes = []
+    monkeypatch.setattr(selector, "read_newest_handoff_note", lambda lane: lanes.append(lane) or note)
+    monkeypatch.setattr(selector, "launcher_stream_id", lambda epic: "epic:10453" if epic == "epics" else "")
+    monkeypatch.setattr(selector, "load_stream_entries", lambda stream, **_: [
+        {"type": "binding_order", "body": f"Binding order number {index}"} for index in range(1, 5)
+    ] + [{"type": "negative_constraint", "body": "Respect the operator scope."}])
+    monkeypatch.setattr(selector, "_driver_state_cli", lambda: "test-driver-state")
+    monkeypatch.setattr(selector, "_read_driver_state", lambda cli, *args: [{"flag": "STALE"}] if failure == "tracker" else [])
+    monkeypatch.setattr(
+        codex_lane.shared_hydration, "build_hydration_capsule_with_retry",
+        lambda stream, lane: ({"execution_allowed": failure != "hydration"}, 1),
+    )
+    monkeypatch.setattr(diary, "try_stream_state_note", lambda *args, **kwargs: None)
+    monkeypatch.setattr(codex_lane, "_close_exact_lease", lambda *_: pytest.fail("the canary closed a CTO lease"))
+    monkeypatch.delenv("SESSION_STREAM_ID", raising=False)
+    monkeypatch.setenv("SESSION_STREAM_AGENT", "codex")
+    directory = tmp_path / "canary"
+    common = ["--epic", "epics", "--lane", "cto", "--out-dir", str(directory)]
+    base = ["--repo", str(tmp_path)]
+    assert codex_lane.main([*base, "mint", *common]) == 0
+    assert lanes == ["cto"]
+    assert codex_lane.main([*base, "questions", *common]) == 0
+    assert json.loads((directory / "questions.json").read_text())["handoff-note-id"]
+    facts = json.loads((directory / "facts.json").read_text())
+    answers = {fact["id"]: fact["a"] for fact in facts}
+    if failure == "wrong-note-id":
+        answers["handoff-note-id"] = "C-301"
+    elif failure == "low-recall":
+        for key in [key for key in answers if key.startswith(("bind-", "workset-"))][:3]:
+            answers[key] = "wrong"
+    path = tmp_path / "answers.json"
+    path.write_text(json.dumps(answers))
+    result = codex_lane.main([*base, "score", *common, "--answers", str(path), "--model", "gpt-6.3-astra"])
+    output = capsys.readouterr().out
+    assert lanes == (["cto"] if failure == "low-recall" else ["cto", "cto"])
+    verdict = json.loads((directory / "last_verdict.json").read_text())
+    if failure:
+        assert result == 2 and f"FAIL-HANDOFF ({reason})" in output
+        assert verdict["verdict"] == "FAIL-HANDOFF"
+        assert "continue the current driver" not in output
+    else:
+        assert result == 0 and "continue the current driver" in output
+        assert verdict["verdict"] == "PASS"
 
 
 def test_hydrate_refuses_to_continue_when_capsule_is_blocked(

@@ -58,6 +58,8 @@ def plans(registry: Registry, repo_root: Path, local: dict) -> list[tuple[Lane, 
     """Each lane in relaunch order with its launch plan, or the reason its local entry was refused."""
     out: list[tuple[Lane, LaunchPlan | LaneConfigError]] = []
     for lane in relaunch_order(registry):
+        if lane.restart_owner == "keeper":
+            continue
         try:
             out.append((lane, launch_plan(lane, repo_root=repo_root, local=local)))
         except LaneConfigError as exc:
@@ -125,7 +127,7 @@ def _settle(tmux: Tmux, session: str, settle_s: float, log: Callable[[str], None
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         description=(
-            "Recreate missing tmux driver lane sessions and start their launchers (CTO last).\n"
+            "Recreate missing tmux driver lane sessions assigned to the boot relaunch.\n"
             "Use at boot (learn-ukrainian-lane-relaunch.service) or after a tmux server loss; existing sessions are skipped."
         ),
         formatter_class=argparse.RawDescriptionHelpFormatter,
@@ -142,7 +144,7 @@ def main(argv: list[str] | None = None) -> int:
             "  docs/runbooks/maintenance-window.md, issue #10814."
         ),
     )
-    parser.add_argument("--dry-run", action="store_true", help="Print the relaunch plan for all lanes; start nothing.")
+    parser.add_argument("--dry-run", action="store_true", help="Print plans for boot-owned lanes; start nothing.")
     parser.add_argument(
         "--data", type=Path, default=None, help=f"Lane data file (default: {_MACHINERY}/config/driver_lanes.json)."
     )
