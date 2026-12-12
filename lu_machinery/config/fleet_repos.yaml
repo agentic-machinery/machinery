@@ -30,6 +30,9 @@
 # `lu_machinery.security scan` watches GitHub code-scanning, Dependabot and
 # secret-scanning alerts for this repository. Set `security_alerts: false` to
 # opt a repository out of scanning and metrics.
+# `monitor` optionally declares a public display key, name, accent, selected sources
+# and order. Use `monitor: {visible: false}` to hide the row in human Monitor views.
+# This block does not select or authorize repositories for collection or routing.
 #
 # `release_milestone` (optional, non-blank single-line string) names the open
 # milestone title (or milestone number) attached by `lu_machinery.release_cut`
@@ -103,6 +106,7 @@ repos:
     sources_server: .mcp/servers/sources/server.py
     admission_policy: scripts/curriculum/admission_policy.v1.json
     release_issue: agentic-machinery/machinery#1705
+    monitor: {key: lu, name: Learn Ukrainian, accent: "#e7ac32", sources: [owner_waits, journal], order: 20}
   infra-private:
     github: agentic-machinery/machinery-infra
     alternate_github: learn-ukrainian/learn-ukrainian-infra-private
@@ -139,6 +143,7 @@ repos:
     transport: https
     role: public-content
     verdict_recorder: true
+    monitor: {key: kd, name: KubeDojo, accent: "#4198db", sources: [pull_requests, journal], order: 10}
     # The four workflows kube-dojo's main branch requires; a failure of any one is repair evidence.
     required_workflow:
       - .github/workflows/incident-dedup.yml

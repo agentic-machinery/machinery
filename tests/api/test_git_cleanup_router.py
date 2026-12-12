@@ -11,10 +11,51 @@ from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
 from lu_machinery.api import delegate_router, git_hygiene_router, git_prometheus, state_helpers
+from lu_machinery.api.config import MonitorProjects
 from lu_machinery.api.main import app
 from lu_machinery.api.monitor_context import fixture_context
 from lu_machinery.common import git_credentials
-from lu_machinery.orchestration.fleet_repos import FleetRepo
+from lu_machinery.orchestration.fleet_repos import FleetRepo, MonitorProject
+
+
+def test_monitor_pull_requests_omit_hidden_empty_groups_and_keep_private_counts(tmp_path, monkeypatch):
+    """Display names and filtered empty groups must never come from the agent inventory response."""
+    ctx = fixture_context(tmp_path)
+    test_app = FastAPI()
+    test_app.state.ctx = ctx
+    test_app.include_router(git_hygiene_router.router, prefix="/api/git")
+    monitor = MonitorProjects(
+        {"int-visible": MonitorProject("nv", "North View", "#316abc", ("pull_requests",), 0)},
+        frozenset({"int-hidden"}), frozenset({"fixture/hidden"}), {"int-visible": "fixture/visible"},
+        {"int-private": "private-1", "int-visible": "private-2"},
+    )
+    rows = [
+        {"key": "int-hidden", "repository": "fixture/hidden", "name": "Hidden empty group",
+         "private": False, "status": "ok", "open_total": 0, "pull_requests": []},
+        {"key": "int-visible", "repository": "fixture/visible", "name": "Old label",
+         "private": False, "status": "ok", "open_total": 0, "pull_requests": []},
+        {"key": "int-private", "repository": "fixture/private", "name": "Private raw label",
+         "private": True, "status": "ok", "open_total": 2, "pull_requests": [{"title": None}, {"title": None}]},
+        {"key": "int-removed", "repository": "fixture/old", "name": "Removed repository",
+         "private": True, "status": "ok", "open_total": 0, "pull_requests": []},
+    ]
+    payload = {"status": "ok", "observed_at": "2030-01-01T00:00:00Z", "repositories": rows}
+    state_helpers.cache_set(git_hygiene_router._pull_requests_cache_key(ctx), payload)
+    monkeypatch.setattr(git_hygiene_router, "stored_pull_requests", lambda _: (payload, 0.0))
+    monkeypatch.setattr(git_hygiene_router, "_live_workers", lambda _: None)
+    monkeypatch.setattr(git_hygiene_router, "monitor_projects", lambda: monitor)
+    with TestClient(test_app) as client:
+        response = client.get("/api/git/pull-requests?view=monitor")
+        default = client.get("/api/git/pull-requests").json()
+    assert response.status_code == 200
+    visible, private = response.json()["repositories"]
+    assert (visible["name"], visible["project_key"], visible["open_total"]) == ("North View", "nv", 0)
+    assert (private["name"], private["repository"], private["open_total"]) == ("Private project", None, 2)
+    for text in ("Old label", "int-visible", "int-hidden", "Hidden empty group", "Private raw label", "fixture/private",
+                 "Removed repository", "int-removed"):
+        assert text not in response.text
+    assert [row["key"] for row in default["repositories"]] == ["int-hidden", "int-visible", "int-private", "int-removed"]
+    assert "monitor" not in default
 
 
 def _git(repo: Path, *args: str) -> str:

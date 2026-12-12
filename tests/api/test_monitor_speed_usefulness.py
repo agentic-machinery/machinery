@@ -652,10 +652,11 @@ const workingHtml = renderWorkingNow({
     {task_id: 'native-grok-review', agent: 'grok', model: 'grok-4.7', observed_model: 'grok-4.7-build', repo: 'machinery', age_s: 60},
   ],
 });
-assert.match(workingHtml, /<td>Gemini<\/td>.*gemini-4-neon.*Gemini \(unspecified account\).*machinery.*2m.*cto-c3e4-overview-neon/);
-assert.match(workingHtml, /<td>codex<\/td>.*gpt-6\.2-sol.*Codex b.*learn-ukrainian.*1h 1m.*cto-c3e4-aud3944-sol/);
-assert.match(workingHtml, /<td>claude<\/td>.*claude-opus-5-5.*Claude a.*—.*1m.*rev-123-r1/);
-assert.match(workingHtml, /<td>grok<\/td><td data-label="Model">grok-4\.7-build<\/td><td data-label="Account \/ pool">Grok\+Cursor<\/td>.*native-grok-review/);
+assert.match(workingHtml, /<td>Gemini<\/td>.*gemini-4-neon.*Gemini \(unspecified account\).*2m/);
+assert.match(workingHtml, /<td>codex<\/td>.*gpt-6\.2-sol.*Codex b.*1h 1m/);
+assert.match(workingHtml, /<td>claude<\/td>.*claude-opus-5-5.*Claude a.*1m/);
+assert.match(workingHtml, /<td>grok<\/td><td data-label="Model">grok-4\.7-build<\/td><td data-label="Account \/ pool">Grok\+Cursor<\/td>.*1m/);
+assert.doesNotMatch(workingHtml, /machinery|learn-ukrainian|cto-c3e4|rev-123-r1|native-grok-review/);
 assert.match(renderChips({working: {total: 1, tasks: [{task_id: 't1'}]}}), /<b>1<\/b> agent working/);
 assert.match(renderChips({working: {total: 0, tasks: []}}), /<b>0<\/b> agents working/);
 """
@@ -943,10 +944,10 @@ globalThis.fetch = async (url) => {
     '/api/ops/v1/disk': {age: '0', bound: '120', state: 'fresh', body: {status: 'ok', servers: [], unreported_servers: 0}},
     '/api/runtime/subscriptions': {age: '600', bound: '900', state: 'fresh', body: {stale_after_s: 900, providers: []}},
     '/api/runtime/logins': {age: '200', bound: '900', state: 'fresh', body: {state: 'ok', accounts: []}},
-    '/api/delegate/active': {age: '5', bound: '60', state: 'fresh', body: {tasks: []}},
-    '/api/milestones': {age: msAge, bound: '420', state: msState, body: {status: 'ok', age_seconds: Number(msAge), stale: msState === 'stale', repositories: [{key: 'machinery', name: 'machinery', repository: 'agentic-machinery/machinery', private: false, status: 'ok', stale: msState === 'stale', age_seconds: Number(msAge), milestones: []}]}},
-    '/api/fleet/model-stats/planning': {age: null, bound: null, state: null, body: {issues: {status: 'ok', age_s: 30, workers: 'ok', coverage: {dependency_unknown: 0}, blocked: [], ready: []}}},
-    '/api/git/pull-requests': {age: prAge, bound: '210', state: prState, body: {status: 'ok', repositories: [{name: 'machinery', status: 'ok', open_total: 16, pull_requests: [], default_branch: {ci: 'success'}, live_workers: 1}]}},
+    '/api/delegate/active?view=monitor': {age: '5', bound: '60', state: 'fresh', body: {tasks: []}},
+    '/api/milestones?view=monitor': {age: msAge, bound: '420', state: msState, body: {status: 'ok', age_seconds: Number(msAge), stale: msState === 'stale', repositories: [{key: 'machinery', name: 'machinery', repository: 'agentic-machinery/machinery', private: false, status: 'ok', stale: msState === 'stale', age_seconds: Number(msAge), milestones: []}]}},
+    '/api/fleet/model-stats/planning?view=monitor': {age: null, bound: null, state: null, body: {issues: {status: 'ok', age_s: 30, workers: 'ok', coverage: {dependency_unknown: 0}, blocked: [], ready: []}}},
+    '/api/git/pull-requests?view=monitor': {age: prAge, bound: '210', state: prState, body: {status: 'ok', repositories: [{name: 'machinery', status: 'ok', open_total: 16, pull_requests: [], default_branch: {ci: 'success'}, live_workers: 1}]}},
   };
   const entry = map[String(url)];
   return {
@@ -968,8 +969,8 @@ globalThis.fetch = async (url) => {
     for (const id of ['alerts-age', 'usage-age', 'working-age', 'projects-age', 'prs-age']) {
       assert.equal(document.getElementById(id).textContent, '', `${id} must stay quiet when fresh`);
     }
-    assert.equal(fetches.filter(url => url === '/api/git/pull-requests').length, 1);
-    assert.equal(fetches.filter(url => url === '/api/milestones').length, 1);
+    assert.equal(fetches.filter(url => url === '/api/git/pull-requests?view=monitor').length, 1);
+    assert.equal(fetches.filter(url => url === '/api/milestones?view=monitor').length, 1);
 
     // When PRs and milestones exceed their freshness bounds, both header and affected panel headings flag staleness plainly.
     prAge = '441';
@@ -1041,9 +1042,12 @@ const ms = {
   status: 'ok',
   age_seconds: 120,
   stale: false,
+  monitor: {status: 'ok', projects: [
+    {key: 'lu', name: 'Learn Ukrainian', accent: '#e7ac32', sources: ['milestones', 'planning']},
+  ]},
   repositories: [
     {
-      key: 'public', name: 'learn-ukrainian', repository: 'learn-ukrainian/learn-ukrainian.github.io',
+      key: 'lu', monitor_key: 'lu', project_key: 'lu', name: 'Learn Ukrainian', repository: 'learn-ukrainian/learn-ukrainian.github.io',
       private: false, status: 'ok', stale: false, age_seconds: 120,
       milestones: [{
         number: 1, title: 'Course build', due_on: '2030-01-20T00:00:00Z',
@@ -1072,7 +1076,7 @@ const planning = {
 };
 const freshHtml = renderProjects(ms, {stale: false, ageS: 120, elapsedS: 0}, planning, null, now);
 assert.doesNotMatch(freshHtml, /lu-machinery pin|cached \(expired\)|>self</);
-assert.match(freshHtml, /href="\/projects#project-public"[^>]*>Learn Ukrainian<\/a>/);
+assert.match(freshHtml, /href="\/projects#project-lu"[^>]*>Learn Ukrainian<\/a>/);
 assert.match(freshHtml, /Course build/);
 assert.match(freshHtml, /8 of 12 closed/);
 assert.match(freshHtml, /1 blocked/);
@@ -1080,7 +1084,7 @@ assert.match(freshHtml, /href="\/projects#project-infra-private"[^>]*>Private in
 assert.match(freshHtml, /Private goal/);
 assert.match(freshHtml, /6 of 8 closed/);
 assert.match(freshHtml, /private · counts only/);
-assert.match(freshHtml, /href="\/projects#project-machinery"[^>]*>Machinery<\/a>/);
+assert.match(freshHtml, /href="\/projects#project-machinery"[^>]*>machinery<\/a>/);
 assert.match(freshHtml, /No open goals/);
 
 const staleHtml = renderProjects({...ms, stale: true, age_seconds: 441}, {stale: true, ageS: 441, elapsedS: 0}, planning, null, now);

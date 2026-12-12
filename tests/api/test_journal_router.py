@@ -14,8 +14,9 @@ from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
 from lu_machinery.api import journal_router, runtime_router
+from lu_machinery.api.config import MonitorProjects
 from lu_machinery.api.route_contracts import contract_for_page, contract_for_route
-from lu_machinery.orchestration.fleet_repos import FleetRepo
+from lu_machinery.orchestration.fleet_repos import FleetRepo, MonitorProject
 
 _FIXTURE_REPOS = {
     "public": FleetRepo("public", "fixture/public", "learn-ukrainian", "public-monorepo", default=True),
@@ -95,6 +96,43 @@ def _build_client(*, client: tuple[str, int] = ("127.0.0.1", 50000), base_url: s
     app = FastAPI()
     app.include_router(journal_router.router, prefix="/api/journal")
     return TestClient(app, base_url=base_url, client=client)
+
+
+def test_monitor_journal_selects_display_key_and_keeps_a_filtered_page_navigable(tmp_path, monkeypatch):
+    """Hidden and private entries must never reappear through the picker, paging or raw query key."""
+    monitor = MonitorProjects(
+        {"machinery": MonitorProject("nv", "North View", "#316abc", ("journal",), 0)},
+        frozenset({"public"}), frozenset({"fixture/public"}), {"machinery": "fixture/machinery"}, {},
+    )
+    monkeypatch.setattr(journal_router, "load_fleet_repos", lambda: _FIXTURE_REPOS)
+    monkeypatch.setattr(journal_router, "monitor_projects", lambda: monitor)
+    argv = tmp_path / "argv.json"
+    payload = {"schema": "journal.v1", "total": 7, "latest_id": 7, "entries": [
+        _sample_entry(7, project="infra-private", headline="Private fixture entry"),
+        _sample_entry(6, project="public", headline="Hidden fixture entry"),
+        _sample_entry(5, project="machinery", headline="North View shipped"),
+    ]}
+    cli = _make_fake_cli(tmp_path, stdout=json.dumps(payload), argv_log=argv)
+    monkeypatch.setenv("LU_DRIVER_STATE_CLI", str(cli))
+
+    with _build_client() as client:
+        response = client.get("/api/journal?view=monitor&limit=3")
+        body = response.json()
+        assert body["total"] is None and body["coverage_partial"]
+        assert body["next_offset"] == 3 and body["latest_id"] == 5
+        assert [(row["project"], row["project_key"]) for row in body["entries"]] == [("nv", "nv")]
+        assert [(row["key"], row["label"]) for row in body["projects"]] == [("nv", "North View"), ("fleet", "Fleet")]
+        for text in ("Private fixture entry", "Hidden fixture entry", "learn-ukrainian", "infra-private"):
+            assert text not in response.text
+        assert client.get("/api/journal?view=monitor&project=public").status_code == 422
+        assert client.get("/api/journal?view=monitor&project=nv").status_code == 200
+        args = json.loads(argv.read_text(encoding="utf-8"))
+        assert args[args.index("--project") + 1] == "machinery"
+
+        default = client.get("/api/journal?limit=3").json()
+        assert default["total"] == 7
+        assert [row["project"] for row in default["entries"]] == ["infra-private", "public", "machinery"]
+        assert "monitor" not in default
 
 
 def test_journal_route_and_page_contracts_registered() -> None:
@@ -882,22 +920,22 @@ for (const state of ['cli_unavailable', 'db_unavailable', 'invalid_payload']) {
   };
   global.location = {search: '', pathname: '/journal'};
   const firstLoad = runner.loadPanel(PANELS[0]);
-  assert.deepEqual(calls, ['/api/journal']);
-  assert.equal(activeRequestUrl, '/api/journal');
+  assert.deepEqual(calls, ['/api/journal?view=monitor']);
+  assert.equal(activeRequestUrl, '/api/journal?view=monitor');
   // (a) Changing URL during in-flight fetch aborts and supersedes.
   global.location.search = '?type=decision';
   reloadForCurrentUrl();
   await firstLoad;
-  assert.deepEqual(calls, ['/api/journal', '/api/journal?type=decision']);
+  assert.deepEqual(calls, ['/api/journal?view=monitor', '/api/journal?type=decision&view=monitor']);
   assert.equal(PANELS[0].ok, true);
-  assert.equal(PANELS[0].readings[0].url, '/api/journal?type=decision');
+  assert.equal(PANELS[0].readings[0].url, '/api/journal?type=decision&view=monitor');
   assert.equal(runner.latest.journal.filters.type, 'decision');
 
   // (b) Same-URL reload (e.g. Clear filters while unfiltered load is pending) must NOT abort.
   global.location.search = '';
   const sameUrlLoad = runner.loadPanel(PANELS[0]);
   assert.equal(calls.length, 3);
-  assert.equal(activeRequestUrl, '/api/journal');
+  assert.equal(activeRequestUrl, '/api/journal?view=monitor');
   reloadForCurrentUrl();
   assert.equal(activeController.signal.aborted, false);
   releaseSameUrl();
@@ -972,6 +1010,45 @@ def test_owner_waits_projection_withholds_private_refs_and_unlisted_fields(
     assert "infra-private" not in response.text and "owner said" not in response.text
     assert "private words" not in response.text and "private-subject" not in response.text
     assert "top-level extra" not in response.text
+
+
+def test_monitor_owner_waits_carry_only_confirmed_refs_and_keep_global_waits(tmp_path, monkeypatch):
+    """A lane or historic repository spelling must not turn a global wait into project evidence."""
+    from lu_machinery.api.monitor_context import fixture_context
+
+    monitor = MonitorProjects(
+        {"machinery": MonitorProject("mc", "Tooling", "#316abc", ("owner_waits",), 0)},
+        frozenset({"public"}), frozenset({"fixture/public"}), {"machinery": "fixture/machinery"}, {},
+    )
+    monkeypatch.setattr(journal_router, "load_fleet_repos", lambda: _FIXTURE_REPOS)
+    monkeypatch.setattr(journal_router, "monitor_projects", lambda: monitor)
+    monkeypatch.setattr(journal_router, "confirmed_public_by_key",
+                        lambda _: frozenset({("machinery", "fixture/machinery"), ("public", "fixture/public")}))
+    payload = {
+        "schema": "owner_wait.v1", "as_of": "2026-11-30T12:00:00Z",
+        "items": [
+            _owner_wait_row("C-0001", "machinery", "2026-11-30T08:18:00Z", []),
+            {**_owner_wait_row("C-0002", "public", "2026-11-30T08:19:00Z", ["public#2"]),
+             "what": "Hidden project title"},
+            _owner_wait_row("C-0003", "infra", "2026-11-30T08:20:00Z", ["machinery#3"]),
+        ],
+    }
+    cli = _make_fake_cli(tmp_path, stdout=json.dumps(payload))
+    monkeypatch.setenv("LU_DRIVER_STATE_CLI", str(cli))
+    with _owner_waits_client() as client:
+        client.app.state.ctx = fixture_context(tmp_path)
+        url = "/api/state/owner-waits/v1"
+        monitor_response = client.get(url + "?view=monitor")
+        default = client.get(url).json()
+    result = monitor_response.json()
+    assert result["total"] == default["total"] == 3
+    global_wait, hidden_wait, linked_wait = result["items"]
+    assert global_wait["blocks"]["public"] == []
+    assert hidden_wait["blocks"]["withheld_count"] == 1
+    assert hidden_wait["lane"] == "Withheld" and hidden_wait["what"] == "Details withheld"
+    assert "Hidden project title" not in monitor_response.text and "fixture/public" not in monitor_response.text
+    assert linked_wait["blocks"]["public"][0]["project_key"] == "mc"
+    assert result["covered_project_keys"] == ["mc"]
 
 
 def test_owner_waits_outage_or_refusal_is_never_an_empty_feed(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

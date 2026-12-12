@@ -55,6 +55,31 @@ def panel_client(tmp_path, monkeypatch, synthetic_opsec):
     state_helpers.cache_invalidate()
 
 
+def test_monitor_working_now_keeps_workers_without_repository_or_task_identifiers(panel_client, monkeypatch):
+    """A project hidden from Monitor must not leak via the home worker payload."""
+    client, _ = panel_client
+    active = {"total": 1, "tasks": [{
+        "repo": "unlisted-raw-project", "task_id": "unlisted-raw-project-task",
+        "agent": "codex", "age_s": 12, "model": "gpt-6.1-sol",
+    }]}
+    monkeypatch.setattr(delegate_router, "_fleet_catalog", lambda: {
+        "unlisted": FleetRepo("unlisted", "example/unlisted", "unlisted-raw-project", "public-labs"),
+    })
+    monkeypatch.setattr(delegate_router, "active_snapshot", lambda _: SimpleNamespace(read=lambda: (active, 0)))
+
+    url = "/api/delegate/active"
+    original = client.get(url)
+    monitor = client.get(url + "?view=monitor")
+    assert monitor.json()["total"] == 1
+    assert monitor.json()["tasks"][0]["agent"] == "codex"
+    assert monitor.json()["tasks"][0]["age_s"] == 12
+    assert "unlisted-raw-project" not in monitor.text
+    assert "task_id" not in monitor.text and '"repo"' not in monitor.text
+    assert original.json()["tasks"][0]["repo"] == "unlisted-raw-project"
+    assert original.json()["tasks"][0]["task_id"] == "unlisted-raw-project-task"
+    assert client.get(url).content == original.content
+
+
 def _inputs(monkeypatch, ctx, dirty):
     task = {"task_id": "unvetted " + dirty, "agent": "codex", "model": "gpt-6.1-sol", "status": "running",
             "observed_model": dirty, "started_at": STAMP, "finished_at": dirty, "duration_s": 17,

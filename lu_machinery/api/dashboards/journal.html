@@ -147,8 +147,9 @@ function journalQuery() {
 }
 
 function journalUrl() {
-  const text = journalQuery().toString();
-  return text ? `${JOURNAL_URL}?${text}` : JOURNAL_URL;
+  const query = journalQuery();
+  query.set("view", "monitor");
+  return `${JOURNAL_URL}?${query}`;
 }
 
 function highestEntryId(payload) {
@@ -331,7 +332,8 @@ function renderJournal(payload, lastSeenId = readLastSeenId()) {
     return journalNotice(message);
   }
   const entries = payload.entries;
-  if (!Array.isArray(entries) || !Number.isInteger(payload.total) || payload.total < entries.length
+  const partial = payload.coverage_partial === true && payload.total === null;
+  if (!Array.isArray(entries) || (!partial && (!Number.isInteger(payload.total) || payload.total < entries.length))
     || entries.some(entry => !entry || typeof entry !== "object" || parsePositiveId(entry.id) === null
       || typeof entry.headline !== "string" || typeof entry.occurred_at !== "string"
       || typeof entry.project !== "string" || typeof entry.type !== "string"
@@ -356,12 +358,14 @@ function renderJournal(payload, lastSeenId = readLastSeenId()) {
     next ? `<a href="${escapeHtml(next)}" data-journal-page="${payload.next_offset}">Next</a>` : "",
   ].filter(Boolean);
   const pager = pagerItems.length ? `<p class="pager">${pagerItems.join(" ")}</p>` : "";
+  const notice = Machinery.monitorCatalogNotice(payload.monitor)
+    + (partial ? '<p class="muted">Showing public entries in this page. The visible total is unavailable.</p>' : "");
 
   if (payload.total === 0) {
-    return `<p class="muted">No journal entries match the current filters. ${CLEAR_FILTERS_BUTTON}</p>`;
+    return notice + `<p class="muted">No journal entries match the current filters. ${CLEAR_FILTERS_BUTTON}</p>`;
   }
   if (!entries.length) {
-    return `<p class="muted">No entries on this page.</p>${pager}`;
+    return notice + `<p class="muted">No entries on this page.</p>${pager}`;
   }
 
   const parts = ['<div class="journal-list">'];
@@ -378,7 +382,7 @@ function renderJournal(payload, lastSeenId = readLastSeenId()) {
     parts.push(renderEntry(entry, projectMap, isNew));
   }
   parts.push("</div>");
-  return parts.join("") + pager;
+  return notice + parts.join("") + pager;
 }
 
 function renderChips(latest, lastSeenId = readLastSeenId()) {

@@ -157,6 +157,54 @@ class FleetRepoError(ValueError):
     """Unknown key, bad or unreadable catalog, invalid selector, or missing sibling checkout."""
 
 
+MONITOR_SOURCES = frozenset({"pull_requests", "journal", "milestones", "owner_waits", "planning"})
+_MONITOR_FIELDS = frozenset({"key", "name", "accent", "sources", "order", "visible"})
+
+
+@dataclass(frozen=True)
+class MonitorProject:
+    key: str
+    name: str
+    accent: str
+    sources: tuple[str, ...]
+    order: int
+
+
+class MonitorProjectError(ValueError):
+    """A presentation declaration failed validation; routing can still use the registry."""
+
+
+def parse_monitor_project(block: object, registry_order: int) -> MonitorProject | None:
+    """Parse a present Monitor block. None means explicitly hidden."""
+    if not isinstance(block, dict) or block.keys() - _MONITOR_FIELDS:
+        raise MonitorProjectError("invalid_monitor_block")
+    visible = block.get("visible", True)
+    if type(visible) is not bool:
+        raise MonitorProjectError("invalid_monitor_visibility")
+    if not visible and block.keys() == {"visible"}:
+        return None
+    key, name, accent, sources = (block.get(field) for field in ("key", "name", "accent", "sources"))
+    order = block.get("order", registry_order)
+    if not isinstance(key, str) or re.fullmatch(r"[a-z][a-z0-9]{1,7}", key) is None:
+        raise MonitorProjectError("invalid_monitor_key")
+    if not isinstance(name, str) or not 1 <= len(name) <= 64 or name != name.strip() or not name.isprintable():
+        raise MonitorProjectError("invalid_monitor_name")
+    if not isinstance(accent, str) or re.fullmatch(r"#[a-fA-F0-9]{6}", accent) is None:
+        raise MonitorProjectError("invalid_monitor_accent")
+    if not isinstance(sources, list) or not sources or any(
+        not isinstance(source, str) or source not in MONITOR_SOURCES for source in sources
+    ) or len(set(sources)) != len(sources):
+        raise MonitorProjectError("invalid_monitor_sources")
+    if type(order) is not int or order < 0:
+        raise MonitorProjectError("invalid_monitor_order")
+    return MonitorProject(key, name, accent, tuple(sources), order) if visible else None
+
+
+def monitor_declarations(path: Path) -> dict[str, object]:
+    """Read only the optional presentation blocks from the same cached registry as routing."""
+    return {key: body["monitor"] for key, body in repository_registry(path).items() if "monitor" in body}
+
+
 class MissingFleetCheckout(FleetRepoError):
     """The catalog checkout is not present.
 

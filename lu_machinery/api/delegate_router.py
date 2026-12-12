@@ -1258,9 +1258,17 @@ def _panel_tasks(raw: object) -> dict[str, Any]:
 # Sync handlers run in the thread pool: a read that wakes a dormant snapshot
 # may wait for its fresh collection, which must never block the event loop.
 @router.get("/active")
-def delegate_active(ctx: MonitorContext = Depends(get_ctx)):
+def delegate_active(ctx: MonitorContext = Depends(get_ctx), view: str | None = None):
     payload, age = active_snapshot(ctx).read()
-    return JSONResponse(content=_panel_tasks(payload), headers=panel_values.snapshot_headers(age, 60.0))
+    panel = _panel_tasks(payload)
+    if view == "monitor":
+        fields = ("agent", "model", "observed_model", "claude_account", "codex_account", "agy_account",
+                  "age_s", "started_at")
+        # Home summarizes workers. Fleet keeps the task and repository inventory.
+        panel = {"total": panel["total"], "tasks": [
+            {field: task[field] for field in fields if field in task} for task in panel["tasks"]
+        ]}
+    return JSONResponse(content=panel, headers=panel_values.snapshot_headers(age, 60.0))
 
 
 @router.get("/recent")

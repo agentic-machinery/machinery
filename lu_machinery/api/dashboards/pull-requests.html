@@ -161,9 +161,11 @@ function renderSummaryStrip(repos, expired, forceUnavailable = false) {
 }
 
 function renderPrs(prs, prState = null, filterMode = activePrFilter) {
+  const notice = Machinery.monitorCatalogNotice(prs.monitor)
+    + (prs.coverage_partial ? '<p class="warn">Pull request coverage is incomplete.</p>' : "");
   const repos = Array.isArray(prs.repositories) ? prs.repositories : [];
   // A failed whole read still lists every registered project, each unknown since its first failure.
-  if (prs.status !== "ok" && !repos.length) return renderSummaryStrip([], false, true) + unknown(prs.reason);
+  if (prs.status !== "ok" && !repos.length) return notice + renderSummaryStrip([], false, true) + unknown(prs.reason);
   const allUnknown = repos.length > 0 && !repos.some(repo => repo && repo.status === "ok");
   const unavailable = prState === "unavailable" || allUnknown;
   const ageUnknown = !unavailable && prState === "unknown";
@@ -179,7 +181,7 @@ function renderPrs(prs, prState = null, filterMode = activePrFilter) {
           ? '<p class="warn">Freshness unknown. The snapshot age is known, and the freshness bound is not, so CI, review, and queue positions are not confirmed as current.</p>'
           : "";
   if (unavailable) {
-    return stateNote + renderSummaryStrip(repos, expired, true) + repos.map(repo => {
+    return notice + stateNote + renderSummaryStrip(repos, expired, true) + repos.map(repo => {
       const reason = repo && repo.status !== "ok" ? repo.reason : "snapshot unavailable";
       return `<h3>${repositoryName(repo)}</h3>` + unreadable(repo, reason);
     }).join("");
@@ -232,14 +234,14 @@ function renderPrs(prs, prState = null, filterMode = activePrFilter) {
     });
     return title + truncatedNote + table(["PR", "Title", "Age", "State", "CI", "Review", "Queue"], rows);
   }).join("");
-  return stateNote + summaryStrip + (sections || '<p class="muted">No open pull requests.</p>');
+  return notice + stateNote + summaryStrip + (sections || '<p class="muted">No open pull requests.</p>');
 }
 
 const PANELS = [
   {
     id: "prs",
     label: "Pull requests",
-    urls: ["/api/git/pull-requests"],
+    urls: ["/api/git/pull-requests?view=monitor"],
     withReadings: true,
     render: (prs, readings, now) => {
       const st = prSnapshotState(readings?.[0], now).status;

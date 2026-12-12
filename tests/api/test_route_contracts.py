@@ -393,7 +393,7 @@ def test_machinery_split_pages_contracts_shared_assets_and_scoped_reads():
             "/api/fleet/model-stats/planning",
             "/api/git/pull-requests",
         },
-        "projects.html": {"/api/milestones", "/api/fleet/model-stats/planning"},
+        "projects.html": {"/api/milestones", "/api/fleet/model-stats/planning", "/api/git/pull-requests", "/api/journal"},
         "subscriptions.html": {
             "/api/state/routing-budget",
             "/api/runtime/logins",

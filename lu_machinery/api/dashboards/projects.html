@@ -52,18 +52,28 @@
   <section class="wide stacked" id="projects">
     <h2>Project goals and activity <span class="age" id="projects-age"></span></h2>
     <p id="projects-status" class="visually-hidden" aria-live="polite" aria-atomic="true"></p>
+    <nav id="project-picker" class="monitor-project-nav" aria-label="Named projects"></nav>
+    <details id="project-sources" class="monitor-project-detail" hidden>
+      <summary>Monitor sources</summary>
+      <div id="project-source-readings"></div>
+    </details>
     <div id="projects-content">Loading…</div>
   </section>
 </main>
 <script>
 "use strict";
 const {
-  escapeHtml, safeHttpUrl, toDate, span, plainAge, labelled, td, chip,
+  escapeHtml, safeHttpUrl, toDate, utc, span, plainAge, labelled, td, chip,
   fetchJson, snapshotClockStamp, panelAgeSeconds, panelBoundSeconds, createPanelRunner,
   projectDisplayName, projectAnchorId,
+  monitorCatalogNotice, projectAccent, panelFreshness,
 } = Machinery;
 
-const PLANNING_URL = "/api/fleet/model-stats/planning";
+const PLANNING_URL = "/api/fleet/model-stats/planning?view=monitor";
+const PROJECT_SOURCE_LABELS = {
+  pull_requests: "Pull requests", journal: "Journal", milestones: "Milestones",
+  owner_waits: "Owner waits", planning: "Planning",
+};
 const MILESTONES_STALE_AFTER_S = 420;
 const PLANNING_STALE_AFTER_S = 420;
 const HISTORY_STALE_AFTER_S = 5400;
@@ -136,13 +146,16 @@ function anchorSlug(label) {
 
 function shortRepoMap(repos) {
   const counts = new Map();
+  const named = new Map();
   for (const repo of repos) {
     if (!repo || repo.private || typeof repo.repository !== "string" || !repo.repository) continue;
     const short = repo.repository.includes("/") ? repo.repository.split("/").pop() : repo.repository;
     counts.set(short.toLowerCase(), (counts.get(short.toLowerCase()) || 0) + 1);
+    if (repo.monitor_key) named.set(repo.repository.toLowerCase(), projectDisplayName(repo));
   }
   return slug => {
     if (typeof slug !== "string" || !slug) return "(unknown repo)";
+    if (named.has(slug.toLowerCase())) return named.get(slug.toLowerCase());
     const short = slug.includes("/") ? slug.split("/").pop() : slug;
     return (counts.get(short.toLowerCase()) || 0) > 1 ? slug : short;
   };
@@ -357,23 +370,12 @@ function completeMilestoneRepos(data, milestoneReading = null, now = Date.now(),
   return complete;
 }
 
-function findHistoryForRepo(history, repo, repoIndex) {
-  if (!history || typeof history !== "object" || !Array.isArray(history.repositories)) return null;
-  if (typeof repo.key === "string" && repo.key) {
-    const byKey = history.repositories.find(item => item && item.key === repo.key);
-    if (byKey) return byKey;
-  }
-  if (!repo.private && typeof repo.repository === "string" && repo.repository) {
-    const slug = repo.repository.toLowerCase();
-    const bySlug = history.repositories.find(item => item && !item.private && typeof item.repository === "string"
-      && item.repository.toLowerCase() === slug);
-    if (bySlug) return bySlug;
-  }
-  const atIndex = history.repositories[repoIndex];
-  if (atIndex && typeof atIndex === "object" && Boolean(atIndex.private) === Boolean(repo.private)) {
-    return atIndex;
-  }
-  return null;
+function findHistoryForRepo(history, repo) {
+  if (!repo.key || !Array.isArray(history?.repositories)) return null;
+  return history.repositories.find(item => item && item.key === repo.key
+    && Boolean(item.private) === Boolean(repo.private)
+    && (repo.private || (typeof repo.repository === "string" && typeof item.repository === "string"
+      && item.repository.toLowerCase() === repo.repository.toLowerCase()))) ?? null;
 }
 
 function collectProjects(data, globalPlan, now, milestoneReading = null, captured = null) {
@@ -517,7 +519,7 @@ function collectProjects(data, globalPlan, now, milestoneReading = null, capture
       expired,
       ageS,
       goals,
-      historyRow: findHistoryForRepo(data?.history, repo, repoIndex),
+      historyRow: findHistoryForRepo(data?.history, repo),
     });
   }
 
@@ -846,7 +848,7 @@ function renderProjectLanded(project, history, histFresh) {
   return out.join("");
 }
 
-function renderProjectCard(project, history, histFresh) {
+function renderProjectCard(project, history, histFresh, metadata = null) {
   const badges = [];
   if (project.isPrivate) badges.push('<span class="ms-badge muted">Private · counts only</span>');
   if (project.expired) {
@@ -862,7 +864,7 @@ function renderProjectCard(project, history, histFresh) {
   const cardCls = project.expired ? "project-card is-stale" : "project-card";
   const parts = [
     `<article class="${cardCls}" id="${escapeHtml(project.anchorId)}">`,
-    `<div class="project-card-head"><h3>${escapeHtml(project.displayName)}</h3><div>${badges.join(" ")}</div></div>`,
+    `<div class="project-card-head"><h3${projectAccent(metadata)}>${escapeHtml(project.displayName)}</h3><div>${badges.join(" ")}</div></div>`,
   ];
 
   if (!project.readable) {
@@ -1056,7 +1058,7 @@ function renderProjectsOverview(data, plan, now, milestoneReading = null, captur
       timeKey: "",
     };
   }
-  if (data.status === "pending") {
+  if (data.status === "pending" && !data.monitor) {
     return {
       html: '<p class="muted">Loading projects from GitHub…</p>',
       shownRefs: new Set(),
@@ -1066,9 +1068,27 @@ function renderProjectsOverview(data, plan, now, milestoneReading = null, captur
   }
   const fresh = capturedFresh ?? milestoneFreshness(data, milestoneReading, now);
   const {projects, entries, repos, histFresh} = collectProjects(data, plan, now, milestoneReading, fresh);
-  const out = [renderFreshnessBanner(data, plan, fresh, histFresh)];
+  const out = [monitorCatalogNotice(data.monitor), renderFreshnessBanner(data, plan, fresh, histFresh)];
 
-  if (!repos.length) {
+  if (data.monitor?.status === "ok") {
+    const catalog = Array.isArray(data.monitor.projects) ? data.monitor.projects : [];
+    const byKey = new Map(catalog.map(project => [project.key, project]));
+    const selection = selectedMonitorProject(data.monitor);
+    const fragment = currentHashId();
+    const cards = rows => `<div class="project-cards">${rows.map(project =>
+      renderProjectCard(project, data.history, histFresh, byKey.get(project.repo.monitor_key))).join("")}</div>`;
+    if (selection) {
+      out.push(cards(projects.filter(project => project.repo.monitor_key === selection.key)));
+    } else {
+      const named = projects.filter(project => byKey.has(project.repo.monitor_key));
+      const others = projects.filter(project => !byKey.has(project.repo.monitor_key));
+      if (fragment.startsWith("project-") && !others.some(project => project.anchorId === fragment)) {
+        out.push('<p class="warn" role="status">This project is unavailable. <a href="/projects#projects">See all projects</a>.</p>');
+      }
+      out.push(named.length ? cards(named) : '<p class="muted">No named projects configured.</p>');
+      if (others.length) out.push("<h3>Other repositories</h3>" + cards(others));
+    }
+  } else if (!repos.length) {
     const why = data.reason ? ` (${String(data.reason).replaceAll("_", " ")})` : "";
     out.push(`<p class="warn">Project milestone data is unavailable${escapeHtml(why)}.</p>`);
   } else {
@@ -1159,6 +1179,9 @@ let initialProjectsSettled = false;
 let initialPlanningSettled = false;
 let fragmentLocked = false;
 let fragmentRafId = null;
+let projectSourceSelection = null;
+const projectSourceReadings = new Map();
+let projectSourceRequests = new Set();
 
 function currentHashId() {
   if (typeof window !== "object" || !window || !window.location || !window.location.hash) return "";
@@ -1167,12 +1190,144 @@ function currentHashId() {
   try { return decodeURIComponent(raw); } catch { return raw; }
 }
 
+function selectedMonitorProject(monitor, fragment = currentHashId()) {
+  const projects = Array.isArray(monitor?.projects) ? monitor.projects : [];
+  return projects.find(project => fragment === `project-${project.key}` || fragment === project.legacy_anchor);
+}
+
+function renderProjectPicker(monitor, selected) {
+  const catalog = Array.isArray(monitor?.projects) ? monitor.projects : [];
+  if (!catalog.length) return "";
+  if (catalog.length > 6) {
+    return '<label for="project-select">Project</label><select id="project-select">'
+      + `<option value=""${selected ? "" : " selected"}>All projects</option>`
+      + catalog.map(project => `<option value="${escapeHtml(project.key)}"${project.key === selected?.key ? " selected" : ""}>`
+        + `${escapeHtml(project.name)}</option>`).join("") + "</select>";
+  }
+  return `<a href="#projects"${selected ? "" : ' aria-current="page"'}>All projects</a>`
+    + catalog.map(project => `<a${projectAccent(project)} href="#project-${escapeHtml(project.key)}"`
+      + `${project.key === selected?.key ? ' aria-current="page"' : ""}>${escapeHtml(project.name)}</a>`).join("");
+}
+
+function readProjectSources() {
+  const selected = projectSourceSelection;
+  if (!selected) return;
+  const requests = projectSourceRequests;
+  for (const source of selected.sources) {
+    const url = source === "journal" ? `/api/journal?view=monitor&project=${encodeURIComponent(selected.key)}&since=24h&limit=5`
+      : source === "pull_requests" ? "/api/git/pull-requests?view=monitor" : null;
+    if (!url || requests.has(source)) continue;
+    requests.add(source);
+    fetchJson(url).then(reading => {
+      if (requests === projectSourceRequests) projectSourceReadings.set(source, reading);
+    }).catch(error => {
+      if (requests === projectSourceRequests) {
+        projectSourceReadings.set(source, {state: Machinery.isRefusal(error) ? "refused" : "unavailable"});
+      }
+    }).finally(() => {
+      requests.delete(source);
+      if (requests === projectSourceRequests) paintProjectSources();
+    });
+  }
+}
+
+function projectSourceValue(source, key, now) {
+  const unknown = '<span class="warn">Reading unknown</span>';
+  const stale = '<span class="warn">Reading stale</span>';
+  if (source === "milestones") {
+    const data = runner.latest.projects;
+    const row = data?.repositories?.find(item => item.project_key === key);
+    if (!row || row.status !== "ok") return unknown;
+    return repoExpired(row, milestoneFreshness(data, latestMilestoneReading, now)) ? stale
+      : plural(row.milestones.length, "open goal", "open goals");
+  }
+  if (source === "planning") {
+    const planning = runner.latest.planning;
+    const plan = analyzePlanning(planning, latestPlanningReading, now);
+    if (plan.status === "stale") return stale;
+    if (!plan.usable || !planning.issues.covered_project_keys?.includes(key)) return unknown;
+    return plural(planning.issues.blocked.filter(row => row.project_key === key).length, "blocked issue", "blocked issues");
+  }
+  if (source === "owner_waits") {
+    const sample = Machinery.latestOwnerWaitReading();
+    const {state} = Machinery.ownerWaitClocks(sample ?? {state: "loading"}, now);
+    if (state === "source-stale" || state === "snapshot-stale") return stale;
+    if (state === "refused") return '<span class="warn">Read refused</span>';
+    if (state !== "fresh" || !sample.reading.data.covered_project_keys?.includes(key)) return unknown;
+    const count = sample.items.filter(item => item.blocks.public.some(ref => ref.project_key === key)).length;
+    return plural(count, "linked owner wait", "linked owner waits");
+  }
+  const reading = projectSourceReadings.get(source);
+  if (reading?.state === "refused") return '<span class="warn">Read refused</span>';
+  if (source === "pull_requests") {
+    const status = Machinery.prSnapshotState(reading, now).status;
+    if (status === "expired") return stale;
+    const row = reading?.data?.repositories?.find(item => item.project_key === key);
+    if (status !== "fresh" || row?.status !== "ok" || !isNonNegInt(row.open_total)) return unknown;
+    return `${plural(row.open_total, "open pull request", "open pull requests")} · <a href="/pull-requests">Pull requests</a>`;
+  }
+  const journal = reading?.data;
+  const state = panelFreshness(reading, now).state;
+  if (state === "stale") return stale;
+  if (state !== "fresh" || journal?.availability !== "available" || journal.coverage_partial
+    || !journal.projects?.some(project => project.project_key === key)) return unknown;
+  const entries = journal.entries.filter(entry => entry.project_key === key);
+  const history = entries.length
+    ? `<ul>${entries.map(entry => `<li><time datetime="${escapeHtml(entry.occurred_at)}">`
+      + `${escapeHtml(utc(entry.occurred_at))}</time> ${escapeHtml(entry.headline)}</li>`).join("")}</ul>`
+    : '<p class="muted">No changes in the last 24 hours.</p>';
+  return history + `<a href="/journal?project=${encodeURIComponent(key)}&amp;since=24h">Project journal</a>`;
+}
+
+function paintProjectSources(now = Date.now()) {
+  if (!projectSourceSelection) return;
+  const box = document.getElementById("project-source-readings");
+  if (!box) return;
+  const {key, sources} = projectSourceSelection;
+  const html = sources.map(source => `<div><h3>${escapeHtml(PROJECT_SOURCE_LABELS[source])}</h3>`
+    + projectSourceValue(source, key, now) + "</div>").join("");
+  if (box.innerHTML !== html && !box.contains(document.activeElement)) box.innerHTML = html;
+}
+
+function updateProjectSelection(monitor) {
+  const picker = document.getElementById("project-picker");
+  const disclosure = document.getElementById("project-sources");
+  if (!picker || !disclosure) return;
+  const selected = selectedMonitorProject(monitor);
+  const html = renderProjectPicker(monitor, selected);
+  if (picker.innerHTML !== html) {
+    const keepFocus = document.activeElement?.id === "project-select";
+    picker.innerHTML = html;
+    const select = picker.querySelector("select");
+    if (select) {
+      select.addEventListener("change", () => {
+        window.history.pushState(null, "", select.value ? `#project-${select.value}` : "#projects");
+        fragmentLocked = true;
+        repaintProjects();
+      });
+      if (keepFocus) select.focus({preventScroll: true});
+    }
+  }
+  disclosure.hidden = !selected;
+  if (JSON.stringify(projectSourceSelection) !== JSON.stringify(selected ?? null)) {
+    projectSourceSelection = selected ?? null;
+    projectSourceReadings.clear();
+    projectSourceRequests = new Set();
+    disclosure.open = false;
+    const box = document.getElementById("project-source-readings");
+    if (box) box.innerHTML = "";
+    readProjectSources();
+  }
+  paintProjectSources();
+}
+
 function alignFragmentNow() {
   if (fragmentLocked) return false;
   if (typeof document !== "object" || !document || typeof document.getElementById !== "function") return false;
   const id = currentHashId();
   if (!id) { fragmentLocked = true; return false; }
-  const target = document.getElementById(id);
+  const selected = selectedMonitorProject(runner.latest.projects?.monitor, id);
+  const target = document.getElementById(selected ? `project-${selected.key}` : id);
   if (!target || target.hidden) return false;
   updateStickyOffset();
   if (typeof target.scrollIntoView === "function") target.scrollIntoView({block: "start"});
@@ -1274,6 +1429,7 @@ function repaintProjects(now = Date.now(), captured = null) {
     latestTimeKey = "";
   }
   updatePlanningDom(paint.now, paint);
+  updateProjectSelection(runner.latest.projects?.monitor);
 }
 
 function loadPlanning(isRetry = false) {
@@ -1303,6 +1459,7 @@ function loadPlanning(isRetry = false) {
 }
 
 function expireSnapshotsIfStale(_panel, latest, _updateChips, now = Date.now()) {
+  paintProjectSources(now);
   let shouldRepaint = false;
   let plan = null;
   if (runner.latest.planning && latestPlanningReading) {
@@ -1336,7 +1493,7 @@ function updateStickyOffset() {
 const PANELS = [{
   id: "projects",
   label: "Projects",
-  urls: ["/api/milestones"],
+  urls: ["/api/milestones?view=monitor"],
   withReadings: true,
   render: (data, readings, renderNow) => {
     latestMilestoneReading = (Array.isArray(readings) && readings[0]) || null;
@@ -1355,6 +1512,7 @@ const PANELS = [{
     if (data?.[0]?.status !== "pending") initialProjectsSettled = true;
     const paint = latestPaint && latestPaint.projects === (data?.[0] ?? null) ? latestPaint : null;
     updatePlanningDom(renderNow, paint);
+    updateProjectSelection(data?.[0]?.monitor);
   },
   onTick: expireSnapshotsIfStale,
   onError: () => {
@@ -1367,6 +1525,7 @@ const PANELS = [{
     const paint = capturePaint(null, runner.latest.planning, now);
     latestPaint = paint;
     updatePlanningDom(now, paint);
+    updateProjectSelection(null);
   },
   retry: data => data?.status === "pending" || data?.history?.status === "pending",
 }];
@@ -1401,12 +1560,13 @@ if (typeof window === "object" && window && typeof window.addEventListener === "
   });
   window.addEventListener("hashchange", () => {
     fragmentLocked = false;
-    scheduleFragmentAlignment();
+    repaintProjects();
   });
 }
 runner.start();
 loadPlanning(false);
 setInterval(() => loadPlanning(false), Machinery.REFRESH_MS);
+setInterval(readProjectSources, Machinery.REFRESH_MS);
 </script>
 </body>
 </html>

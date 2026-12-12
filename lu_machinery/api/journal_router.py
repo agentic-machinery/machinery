@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import os
 import re
@@ -17,6 +18,9 @@ from fastapi import APIRouter, Query, Request
 from fastapi.responses import JSONResponse
 
 from lu_machinery.api import panel_values, state_helpers
+from lu_machinery.api.config import MonitorProjects, monitor_projects
+from lu_machinery.api.git_hygiene_router import confirmed_public_by_key
+from lu_machinery.api.monitor_context import get_ctx
 from lu_machinery.api.panel_values import isoformat_z as _isoformat_z
 from lu_machinery.api.runtime_router import local_body_read_refusal_response
 from lu_machinery.api.state_helpers import (
@@ -307,7 +311,7 @@ def _parse_cli_payload(stdout: str) -> tuple[int, int | None, list[dict[str, Any
     return total, latest_id, entries
 
 
-def _build_response(
+def _journal_payload(
     *,
     availability: str,
     observed_at: str,
@@ -318,8 +322,7 @@ def _build_response(
     filters: dict[str, Any],
     projects: list[dict[str, Any]],
     entries: list[dict[str, Any]],
-    age_s: float | None = 0.0,
-) -> JSONResponse:
+) -> dict[str, Any]:
     unavailable = availability != "available"
     if unavailable:
         total = None
@@ -329,7 +332,7 @@ def _build_response(
     else:
         next_offset = offset + len(entries) if entries and total is not None and offset + len(entries) < total else None
 
-    payload: dict[str, Any] = {
+    return {
         "response_schema_version": RESPONSE_SCHEMA_VERSION,
         "availability": availability,
         "observed_at": observed_at,
@@ -342,12 +345,55 @@ def _build_response(
         "projects": projects,
         "entries": entries,
     }
-    headers = panel_values.snapshot_headers(
-        None if unavailable else age_s,
-        JOURNAL_FRESHNESS_BOUND_S,
-        unavailable=unavailable,
-    )
-    return JSONResponse(content=payload, headers=headers)
+
+
+def _monitor_journal_projects(
+    projects: list[dict[str, Any]], monitor: MonitorProjects,
+) -> dict[str, dict[str, Any]]:
+    named_keys = {project.key for project in monitor.named.values()}
+    result = {}
+    for row in projects:
+        key = row["key"]
+        if row["private"] or key in monitor.hidden:
+            continue
+        if project := monitor.named.get(key):
+            projected = {**row, "key": project.key, "label": project.name}
+            if "journal" in project.sources:
+                projected["project_key"] = project.key
+        else:
+            projected = {**row, "key": f"repo:{key}" if key in named_keys else key}
+        result[key] = projected
+    order = {key: index for index, key in enumerate(monitor.named)}
+    return dict(sorted(result.items(), key=lambda item: order.get(item[0], len(order))))
+
+
+def _journal_response(payload: dict[str, Any], age: float, monitor: MonitorProjects | None) -> JSONResponse:
+    unavailable = payload["availability"] != "available"
+    if monitor is not None:
+        projects = _monitor_journal_projects(payload["projects"], monitor)
+        scoped = payload["filters"]["project"]
+        entries = [
+            {**entry, "project": project["key"], "project_key": project.get("project_key")}
+            for entry in payload["entries"]
+            if (scoped is None or entry["project"] == scoped)
+            and (project := projects.get(entry["project"])) is not None
+        ]
+        # The CLI paginates before presentation. Keep its cursor, but withhold the
+        # all-repository total and watermark when they include excluded projects.
+        partial = not unavailable and (
+            len(entries) != len(payload["entries"])
+            or (scoped is None and payload["total"] != 0 and len(projects) != len(payload["projects"]))
+        )
+        payload = {
+            **payload, "monitor": monitor.catalog(), "projects": list(projects.values()), "entries": entries,
+            "filters": {**payload["filters"], "project": projects[scoped]["key"] if scoped in projects else None},
+            "coverage_partial": partial,
+            "total": None if partial else payload["total"],
+            "latest_id": max((entry["id"] for entry in entries), default=None) if partial else payload["latest_id"],
+        }
+    return JSONResponse(content=payload, headers=panel_values.snapshot_headers(
+        None if unavailable else age, JOURNAL_FRESHNESS_BOUND_S, unavailable=unavailable,
+    ))
 
 
 @router.get("")
@@ -359,13 +405,14 @@ def get_journal(
     after_id: str | None = Query(default=None),
     limit: str | None = Query(default=None),
     offset: str | None = Query(default=None),
+    view: str | None = None,
 ) -> JSONResponse:
     """Read newest-first project journal entries via the configured driver-state CLI."""
     refusal = local_body_read_refusal_response(request)
     if refusal is not None:
         return refusal
 
-    for param_name in ("project", "type", "since", "after_id", "limit", "offset"):
+    for param_name in ("project", "type", "since", "after_id", "limit", "offset", "view"):
         if len(request.query_params.getlist(param_name)) > 1:
             return JSONResponse(
                 status_code=422,
@@ -374,7 +421,9 @@ def get_journal(
             )
 
     projects = _project_catalog()
-    allowed_projects: dict[str, str] = {item["key"]: item["key"] for item in projects}
+    monitor = monitor_projects() if view == "monitor" else None
+    allowed_projects = ({row["key"]: key for key, row in _monitor_journal_projects(projects, monitor).items()}
+                        if monitor is not None else {item["key"]: item["key"] for item in projects})
 
     canonical_project: str | None = None
     if project is not None:
@@ -426,19 +475,15 @@ def get_journal(
         "after_id": parsed_after_id,
     }
 
+    def respond(availability: str) -> JSONResponse:
+        return _journal_response(_journal_payload(
+            availability=availability, observed_at=observed_at, total=None, latest_id=None,
+            limit=parsed_limit, offset=parsed_offset, filters=filters, projects=projects, entries=[],
+        ), 0.0, monitor)
+
     cli = _resolve_cli()
     if cli is None:
-        return _build_response(
-            availability="cli_unavailable",
-            observed_at=observed_at,
-            total=None,
-            latest_id=None,
-            limit=parsed_limit,
-            offset=parsed_offset,
-            filters=filters,
-            projects=projects,
-            entries=[],
-        )
+        return respond("cli_unavailable")
 
     cacheable = (
         subprocess.run is _ORIG_SUBPROCESS_RUN
@@ -462,8 +507,7 @@ def get_journal(
             if cached is not None and (now_mono - cached[0]) < JOURNAL_HTTP_TTL_S:
                 _JOURNAL_HTTP_CACHE.move_to_end(cache_key)
                 age_s = max(0.0, now_mono - cached[0])
-                headers = panel_values.snapshot_headers(age_s, JOURNAL_FRESHNESS_BOUND_S, unavailable=False)
-                return JSONResponse(content=cached[1], headers=headers)
+                return _journal_response(cached[1], age_s, monitor)
 
     cmd = [cli, "journal", "list", "--json", "--limit", str(parsed_limit), "--offset", str(parsed_offset)]
     if canonical_project is not None:
@@ -485,60 +529,20 @@ def get_journal(
             check=False,
         )
     except (OSError, ValueError, subprocess.TimeoutExpired):
-        return _build_response(
-            availability="cli_unavailable",
-            observed_at=observed_at,
-            total=None,
-            latest_id=None,
-            limit=parsed_limit,
-            offset=parsed_offset,
-            filters=filters,
-            projects=projects,
-            entries=[],
-        )
+        return respond("cli_unavailable")
 
     if completed.returncode == 3:
-        return _build_response(
-            availability="db_unavailable",
-            observed_at=observed_at,
-            total=None,
-            latest_id=None,
-            limit=parsed_limit,
-            offset=parsed_offset,
-            filters=filters,
-            projects=projects,
-            entries=[],
-        )
+        return respond("db_unavailable")
 
     if completed.returncode != 0:
-        return _build_response(
-            availability="cli_unavailable",
-            observed_at=observed_at,
-            total=None,
-            latest_id=None,
-            limit=parsed_limit,
-            offset=parsed_offset,
-            filters=filters,
-            projects=projects,
-            entries=[],
-        )
+        return respond("cli_unavailable")
 
     parsed_payload = _parse_cli_payload(completed.stdout)
     if parsed_payload is None:
-        return _build_response(
-            availability="invalid_payload",
-            observed_at=observed_at,
-            total=None,
-            latest_id=None,
-            limit=parsed_limit,
-            offset=parsed_offset,
-            filters=filters,
-            projects=projects,
-            entries=[],
-        )
+        return respond("invalid_payload")
 
     total, latest_id, entries = parsed_payload
-    response = _build_response(
+    payload = _journal_payload(
         availability="available",
         observed_at=observed_at,
         total=total,
@@ -550,27 +554,13 @@ def get_journal(
         entries=entries,
     )
     if cache_key is not None:
-        next_offset = parsed_offset + len(entries) if entries and parsed_offset + len(entries) < total else None
-        cached_payload = {
-            "response_schema_version": RESPONSE_SCHEMA_VERSION,
-            "availability": "available",
-            "observed_at": observed_at,
-            "total": total,
-            "latest_id": latest_id,
-            "limit": parsed_limit,
-            "offset": parsed_offset,
-            "next_offset": next_offset,
-            "filters": filters,
-            "projects": projects,
-            "entries": entries,
-        }
         now_mono = state_helpers._ttl_clock()
         with _JOURNAL_HTTP_CACHE_LOCK:
-            _JOURNAL_HTTP_CACHE[cache_key] = (now_mono, cached_payload)
+            _JOURNAL_HTTP_CACHE[cache_key] = (now_mono, payload)
             _JOURNAL_HTTP_CACHE.move_to_end(cache_key)
             while len(_JOURNAL_HTTP_CACHE) > _JOURNAL_HTTP_CACHE_MAX:
                 _JOURNAL_HTTP_CACHE.popitem(last=False)
-    return response
+    return _journal_response(payload, 0.0, monitor)
 
 
 # ---- Owner waits (#1753): decisions and actions waiting on the owner ----
@@ -674,28 +664,63 @@ def _owner_waits_payload(
     }
 
 
+def _monitor_owner_waits(
+    payload: dict[str, Any], monitor: MonitorProjects, confirmed: frozenset[tuple[str, str]],
+) -> dict[str, Any]:
+    items = []
+    for item in payload["items"]:
+        blocks = item["blocks"]
+        refs = []
+        withheld = 0
+        for ref in blocks["public"]:
+            key = ref["repo"]
+            slug = ref["url"].removeprefix("https://github.com/").rsplit("/issues/", 1)[0].lower()
+            if key in monitor.hidden or slug in monitor.hidden_slugs or (key, slug) not in confirmed:
+                withheld += 1
+                continue
+            project = monitor.named.get(key)
+            refs.append({**ref, "repo": project.name if project is not None else key,
+                         "project_key": monitor.public_key(key, slug, "owner_waits")})
+        items.append({
+            **item, "lane": "Withheld" if withheld or item["lane"] in monitor.hidden else item["lane"],
+            "what": "Details withheld" if withheld or item["lane"] in monitor.hidden else item["what"],
+            "blocks": {**blocks, "public": refs, "withheld_count": withheld},
+        })
+    return {
+        **payload, "items": items, "monitor": monitor.catalog(),
+        "covered_project_keys": sorted({
+            display_key for key, slug in confirmed if (display_key := monitor.public_key(key, slug, "owner_waits"))
+        }),
+    }
+
+
 @owner_waits_router.get("")
-async def get_owner_waits(request: Request) -> JSONResponse:
+async def get_owner_waits(request: Request, view: str | None = None) -> JSONResponse:
     """Read open owner waits on every lane, oldest first, via the configured driver-state CLI."""
     refusal = local_body_read_refusal_response(request)
     if refusal is not None:
         return refusal
+
+    async def respond(payload: dict[str, Any], age: float | None) -> JSONResponse:
+        unavailable = payload["availability"] != "available"
+        if view == "monitor":
+            ctx = getattr(request.app.state, "ctx", None)
+            confirmed = await asyncio.to_thread(confirmed_public_by_key, get_ctx(request)) if ctx is not None else frozenset()
+            payload = _monitor_owner_waits(payload, await asyncio.to_thread(monitor_projects), confirmed)
+        return JSONResponse(content=payload, headers=panel_values.snapshot_headers(
+            None if unavailable else age, JOURNAL_FRESHNESS_BOUND_S, unavailable=unavailable,
+        ))
+
     cli = _resolve_cli()
     if cli is None or subprocess.run is not _ORIG_SUBPROCESS_RUN:
-        payload = owner_waits_reading()
-        unavailable = payload["availability"] != "available"
-        headers = panel_values.snapshot_headers(
-            None if unavailable else 0.0, JOURNAL_FRESHNESS_BOUND_S, unavailable=unavailable
-        )
-        return JSONResponse(content=payload, headers=headers)
+        return await respond(owner_waits_reading(), 0.0)
     prefix, cache_key = _owner_waits_http_cache_key(request, cli)
     cache_retain(prefix, cache_key)
     cached = cache_get_with_age(cache_key, OWNER_WAITS_HTTP_TTL_S)
     if cached is not None:
         cached_payload, age = cached
         assert isinstance(cached_payload, dict)
-        headers = panel_values.snapshot_headers(age, JOURNAL_FRESHNESS_BOUND_S, unavailable=False)
-        return JSONResponse(content=cached_payload, headers=headers)
+        return await respond(cached_payload, age)
 
     def _compute() -> dict[str, Any]:
         result = owner_waits_reading()
@@ -707,11 +732,9 @@ async def get_owner_waits(request: Request) -> JSONResponse:
         payload = await cache_get_or_compute_async(cache_key, OWNER_WAITS_HTTP_TTL_S, _compute)
         stored = cache_get_stored(cache_key)
         age = 0.0 if stored is None else stored[1]
-        headers = panel_values.snapshot_headers(age, JOURNAL_FRESHNESS_BOUND_S, unavailable=False)
-        return JSONResponse(content=payload, headers=headers)
+        return await respond(payload, age)
     except _UnstorablePayload as failed:
-        headers = panel_values.snapshot_headers(None, JOURNAL_FRESHNESS_BOUND_S, unavailable=True)
-        return JSONResponse(content=failed.payload, headers=headers)
+        return await respond(failed.payload, None)
 
 
 # The steering warmer keeps this reading current; the HTTP route caches available reads for OWNER_WAITS_HTTP_TTL_S.
