@@ -16,7 +16,7 @@
 # tests/orchestration/test_curriculum_coordinator.py read the Codex credit
 # allowlist from lu_machinery.fleet.credit_lane.load_policy() instead of a
 # hardcoded two-model list). Product merge-group CI passed in run 48891236245.
-commit 5b97ea85cc6786ced2fad8876c9d8848695331b1
+commit 394d7923cfd33779e9def69248af1bdd83bf9dee
 # Key consumer tests: product tests that run the installed lu-machinery at
 # runtime across the seams collection only imports.
 test tests/api/test_installed_monitor_drill_routes.py

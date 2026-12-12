@@ -9,6 +9,25 @@ this file.
 
 ## [Unreleased]
 
+<a id="v0.1.116"></a>
+## [0.1.116] - 2026-12-12
+
+### Added
+
+- Allow gpt-6.3-astra on the Codex credit lanes ([#2557](https://github.com/agentic-machinery/machinery/pull/2557))
+- OpenCode route for OpenAI API-key endpoints (#2549) ([#2551](https://github.com/agentic-machinery/machinery/pull/2551))
+
+### Changed
+
+- Parallelize PR invariants and narrow Semgrep scans ([#2560](https://github.com/agentic-machinery/machinery/pull/2560))
+- Parser differential spike and packaging plan (#2553) ([#2555](https://github.com/agentic-machinery/machinery/pull/2555))
+
+### Fixed
+
+- Read per-account headroom and Codex credits in resolver ([#2554](https://github.com/agentic-machinery/machinery/pull/2554))
+- Bind ownership checks and preserve refused placed bundles ([#2562](https://github.com/agentic-machinery/machinery/pull/2562))
+- Accept AGY account pins in reviewer dispatch ([#2561](https://github.com/agentic-machinery/machinery/pull/2561))
+
 <a id="v0.1.115"></a>
 ## [0.1.115] - 2026-12-12
 
@@ -2767,7 +2786,8 @@ First release: the machinery extracted from learn-ukrainian as the installable `
 - Rollover confirms replacement bindings without a self-answered quiz. ([#65](https://github.com/learn-ukrainian/machinery/pull/65))
 - Deploy derives release identity from packaged bytes. ([#145](https://github.com/learn-ukrainian/machinery/pull/145))
 
-[Unreleased]: https://github.com/agentic-machinery/machinery/compare/v0.1.115...HEAD
+[Unreleased]: https://github.com/agentic-machinery/machinery/compare/v0.1.116...HEAD
+[0.1.116]: https://github.com/agentic-machinery/machinery/compare/v0.1.115...v0.1.116
 [0.1.115]: https://github.com/agentic-machinery/machinery/compare/v0.1.114...v0.1.115
 [0.1.114]: https://github.com/agentic-machinery/machinery/compare/v0.1.113...v0.1.114
 [0.1.113]: https://github.com/agentic-machinery/machinery/compare/v0.1.112...v0.1.113
