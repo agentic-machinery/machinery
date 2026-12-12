@@ -185,8 +185,10 @@ def _sections_with_canary() -> dict[str, SectionResult]:
 
 
 def test_projection_endpoint_with_injected_sources(monkeypatch):
-    """A healthy cold projection returns the newly built board within the HTTP wait."""
-    from lu_machinery.work import normalize
+    """A cold board keeps its live issue data if delegate authority expires during validation."""
+    from datetime import UTC, datetime, timedelta
+
+    from lu_machinery.work import normalize, sources_public
 
     cache_invalidate("work:v1:projection")
     sections = _sections_with_canary()
@@ -216,6 +218,29 @@ def test_projection_endpoint_with_injected_sources(monkeypatch):
     assert "open_issue_numbers" not in blob
     assert "open_issue_titles" not in blob
     assert "sealed_verdict_blob" not in blob
+
+    sections = _next_sections()
+    sections["prs"] = SectionResult("prs", "ok", payload=[])
+    now = datetime(2026, 8, 2, tzinfo=UTC)
+    observed_at = (now - timedelta(seconds=sources_public.WORK_PROJECTION_FRESHNESS_S - 1)).isoformat()
+    for name in ("delegate_active", "delegate_tasks"):
+        sections[name].observed_at = observed_at
+    monkeypatch.setattr(sources_public, "_utc_now", lambda: now)
+    validate = work_router.validate_projection
+
+    def cross_delegate_expiry(payload):
+        nonlocal now
+        now += timedelta(seconds=2)
+        return validate(payload)
+
+    monkeypatch.setattr(work_router, "validate_projection", cross_delegate_expiry)
+    response = local_client.get("/api/work/v1/projection?fresh=true&stream=infra-harness")
+    assert response.status_code == 200, response.text
+    data = response.json()
+    assert data["cache_age_s"] == 0.0
+    assert data["denominator"]["streams_complete"] is True
+    assert any(item["work_id"] == _wid(6004) and item["health"] == "OFF_TRACK" for item in data["items"])
+    assert data["sources"][0]["sections"]["delegate_tasks"]["reason"] == sources_public.DELEGATE_SNAPSHOT_EXPIRED
 
 
 def test_projection_rejects_private_filter_keys(monkeypatch):
@@ -565,14 +590,21 @@ def test_next_cold_cache_503_never_builds(monkeypatch):
 
 
 def test_next_stale_cache_served_with_background_refresh(monkeypatch):
-    """Expired-but-present cache is served honestly and kicks the single-flight refresh."""
+    """An expired delegate observation must leave the actionable issue queue intact."""
     import time
+    from datetime import UTC, datetime, timedelta
 
     from lu_machinery.api.state_helpers import _ttl_cache
     from lu_machinery.api.work_router import projection_cache_key
+    from lu_machinery.work import sources_public
 
     _patch_known_streams(monkeypatch)
     payload = _warm_next_cache()
+    now = datetime(2026, 8, 2, tzinfo=UTC)
+    observed_at = (now - timedelta(seconds=sources_public.WORK_PROJECTION_FRESHNESS_S + 1)).isoformat()
+    monkeypatch.setattr(sources_public, "_utc_now", lambda: now)
+    for name in ("delegate_active", "delegate_tasks"):
+        payload["sources"][0]["sections"][name]["observed_at"] = observed_at
     key = projection_cache_key({})
     _ttl_cache[key] = (time.monotonic() - 45.0, payload)
 
@@ -588,6 +620,10 @@ def test_next_stale_cache_served_with_background_refresh(monkeypatch):
     data = response.json()
     assert data["cache_age_s"] >= 30.0
     assert [r["work_id"] for r in data["queue"]] == [_wid(6004), _wid(6001)]
+    assert data["denominator"]["streams_complete"] is True
+    expired = [row["class"] for row in data["denominator"]["omissions"]
+               if row["reason"] == sources_public.DELEGATE_SNAPSHOT_EXPIRED]
+    assert sorted(expired) == ["delegate_active", "delegate_tasks"]
     # The shared single-flight refresh was scheduled (it may or may not have
     # completed and popped itself by the time the response returns).
     assert called or key in app.state.ctx.stores.work_in_flight
@@ -1408,6 +1444,8 @@ def test_periodic_refresh_keeps_idle_next_warm(monkeypatch, tmp_path, hung_first
     real_refresh = work_router.refresh_projection_cache_periodically
     refresh_prs = Mock()
     monkeypatch.setattr(work_router, "fetch_open_prs", refresh_prs)
+    refresh_delegate = Mock()
+    monkeypatch.setattr(work_router, "fetch_delegate_inventory", refresh_delegate)
 
     def build(**_kwargs):
         builds.append(time.monotonic())
@@ -1496,6 +1534,8 @@ def test_periodic_refresh_keeps_idle_next_warm(monkeypatch, tmp_path, hung_first
         cache_invalidate(key)
     assert timer_stopped.is_set(), "lifespan leaked the refresh timer"
     assert refresh_prs.call_count > 0
+    assert refresh_delegate.call_count > 0
+    assert all(call.kwargs == {"wait": False} for call in refresh_delegate.call_args_list)
 
 
 def _issue_row(number: int, title: str, *, body: str = "") -> dict:
@@ -1754,7 +1794,7 @@ def test_work_next_counts_in_stream_unknown_source(monkeypatch):
 def test_projection_timeout_fallback_downgrades_decision_fields(monkeypatch):
     """A delayed collector keeps its build slot and the caller sees typed stale data."""
     import threading
-    from datetime import datetime, timedelta
+    from datetime import UTC, datetime, timedelta
 
     import lu_machinery.api.delegate_router as delegate_router
     from lu_machinery.api import state_helpers
@@ -1817,6 +1857,11 @@ def test_projection_timeout_fallback_downgrades_decision_fields(monkeypatch):
     started = threading.Event()
     release = threading.Event()
     snapshot_ready = threading.Event()
+    issues_started = threading.Event()
+    release_issues = threading.Event()
+    now = datetime(2026, 8, 2, tzinfo=UTC)
+    monkeypatch.setattr(sources_public, "_utc_now", lambda: now)
+    monkeypatch.setattr(state_helpers, "DORMANT_READ_WAIT_S", 0.01)
 
     def held_delegate_inventory(*, repository, limit, ctx):
         started.set()
@@ -1829,6 +1874,11 @@ def test_projection_timeout_fallback_downgrades_decision_fields(monkeypatch):
         if key.startswith("work:v1:delegate-inventory:"):
             snapshot_ready.set()
 
+    def held_github(*args):
+        issues_started.set()
+        assert release_issues.wait(10.0), "test did not release GitHub"
+        return 0, "[]", ""
+
     monkeypatch.setattr(state_helpers, "cache_set", observe_snapshot)
     monkeypatch.setattr(delegate_router, "work_delegate_inventory", held_delegate_inventory)
     monkeypatch.setattr(
@@ -1836,7 +1886,7 @@ def test_projection_timeout_fallback_downgrades_decision_fields(monkeypatch):
         "collect_public_sections",
         lambda **kwargs: sources_public.collect_public_sections(
             **kwargs,
-            gh_runner=lambda *args: (0, "[]", ""),
+            gh_runner=held_github,
             streams_loader=lambda: {},
             fleet_reviews_loader=lambda *args: {"reviews": [], "total": 0},
         ),
@@ -1847,9 +1897,11 @@ def test_projection_timeout_fallback_downgrades_decision_fields(monkeypatch):
             caller.setattr(work_router, "cache_get_with_age", aged)
             caller.setattr(work_router, "TIMEOUT_S", 0.01)
             response = client.get("/api/work/v1/projection?stream=infra-harness")
-            assert started.wait(5.0)
+            assert issues_started.wait(5.0)
             assert not app.state.ctx.stores.work_in_flight[key].done()
 
+        release_issues.set()
+        assert started.wait(5.0)
         pending = local_client.get("/api/work/v1/projection?fresh=true&stream=infra-harness")
         assert pending.status_code == 200, pending.text
         pending_sections = pending.json()["sources"][0]["sections"]
@@ -1858,14 +1910,16 @@ def test_projection_timeout_fallback_downgrades_decision_fields(monkeypatch):
             assert pending_sections[name]["reason"] == sources_public.DELEGATE_SNAPSHOT_MISSING
             assert pending_sections[name]["observed_at"] is None
     finally:
+        release_issues.set()
         release.set()
     assert snapshot_ready.wait(5.0)
+    now += timedelta(seconds=3)
     recovered = client.get("/api/work/v1/projection?stream=infra-harness")
     assert recovered.status_code == 200, recovered.text
     recovered_sections = recovered.json()["sources"][0]["sections"]
     assert recovered_sections["delegate_active"]["status"] == "ok"
     assert recovered_sections["delegate_tasks"]["status"] == "ok"
-    assert recovered_sections["delegate_active"]["age_s"] >= state_helpers.DORMANT_READ_WAIT_S
+    assert recovered_sections["delegate_active"]["age_s"] == 3.0
     assert recovered_sections["delegate_active"]["observed_at"] == recovered_sections["delegate_tasks"]["observed_at"]
 
     # Age the snapshot without ageing the board itself. A stuck refresh
@@ -1876,21 +1930,19 @@ def test_projection_timeout_fallback_downgrades_decision_fields(monkeypatch):
     release.clear()
     started.clear()
     snapshot_ready.clear()
-    with monkeypatch.context() as overdue:
-        overdue.setattr(sources_public, "_utc_now", lambda: overdue_at)
-        overdue.setattr(state_helpers, "DORMANT_READ_WAIT_S", 0.01)
-        try:
-            aged_board = client.get("/api/work/v1/projection?stream=infra-harness")
-            assert started.wait(5.0)
-            assert aged_board.status_code == 200, aged_board.text
-            aged_section = aged_board.json()["sources"][0]["sections"]["delegate_active"]
-            assert aged_section["status"] == "unavailable"
-            assert aged_section["reason"] == sources_public.DELEGATE_SNAPSHOT_EXPIRED
-            assert aged_section["age_s"] == overdue_age
-            assert aged_section["observed_at"] == observed_at
-        finally:
-            release.set()
-        assert snapshot_ready.wait(5.0)
+    now = overdue_at
+    try:
+        aged_board = client.get("/api/work/v1/projection?stream=infra-harness")
+        assert started.wait(5.0)
+        assert aged_board.status_code == 200, aged_board.text
+        aged_section = aged_board.json()["sources"][0]["sections"]["delegate_active"]
+        assert aged_section["status"] == "unavailable"
+        assert aged_section["reason"] == sources_public.DELEGATE_SNAPSHOT_EXPIRED
+        assert aged_section["age_s"] == overdue_age
+        assert aged_section["observed_at"] == observed_at
+    finally:
+        release.set()
+    assert snapshot_ready.wait(5.0)
 
     assert response.status_code == 200, response.text
     data = response.json()

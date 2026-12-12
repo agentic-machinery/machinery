@@ -1123,23 +1123,25 @@ def delegate_inventory_refreshed(observed_at: str | None) -> bool:
     )
 
 
-def _collect_delegate_inventory(repo: str) -> tuple[SectionResult, SectionResult]:
+def fetch_delegate_inventory(repo: str, *, wait: bool = True) -> tuple[SectionResult, SectionResult]:
+    """Read the scoped snapshot while its independent refresh runs."""
     from lu_machinery.api.monitor_context import resolve_context
     from lu_machinery.api.state_helpers import DORMANT_READ_WAIT_S, cache_get_or_refresh, cache_get_stored
 
+    repo = admit_public_repository_id(repo)
     ctx = resolve_context()
     key = _delegate_inventory_key(repo, ctx)
-    refresh_after = WORK_PROJECTION_FRESHNESS_S / 2
-    previous = cache_get_stored(key)
+    refresh_after = WORK_PROJECTION_FRESHNESS_S / 2 if wait else 0.0
+    previous = cache_get_stored(key) if wait else None
     if previous is not None:
         previous_active, _ = cast(tuple[SectionResult, SectionResult], previous[0])
-        if previous_active.observed_at and work_observation_age(previous_active.observed_at) >= WORK_PROJECTION_FRESHNESS_S:
+        if previous_active.observed_at and work_observation_age(previous_active.observed_at) >= refresh_after:
             refresh_after = 0.0
     entry = cache_get_or_refresh(
         key,
         refresh_after,
         lambda: _scan_delegate_inventory(repo, ctx),
-        wait_s=DORMANT_READ_WAIT_S,
+        wait_s=DORMANT_READ_WAIT_S if wait else 0.0,
     )
     if entry is None:
         return (
@@ -1278,7 +1280,7 @@ def collect_public_sections(
         ("fleet_reviews",): lambda: fetch_fleet_reviews(loader=fleet_reviews_loader, repository_id=repo),
     }
     if delegate_active_loader is None and delegate_tasks_loader is None:
-        jobs["delegate_active", "delegate_tasks"] = lambda: _collect_delegate_inventory(repo)
+        jobs["delegate_active", "delegate_tasks"] = lambda: fetch_delegate_inventory(repo)
     else:
         jobs["delegate_active",] = lambda: fetch_delegate_active(loader=delegate_active_loader, repository_id=repo)
         jobs["delegate_tasks",] = lambda: fetch_delegate_tasks(loader=delegate_tasks_loader, repository_id=repo)

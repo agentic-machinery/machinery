@@ -1023,6 +1023,8 @@ def work_delegate_inventory(
     The active inventory only includes hot records and is independent of the
     history page limit. Both views apply repository attribution before counting.
     """
+    if _normalize_repository_predicate(repository) is None:
+        raise ValueError("Work delegate inventory requires a repository")
     active_matches: list[_TaskMatch] = []
     total, rows = _delegate_task_rows(
         repository=repository, ctx=ctx, row_limit=min(max(1, limit), DELEGATE_PAGE_LIMIT), active_matches=active_matches,

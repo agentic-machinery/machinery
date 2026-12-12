@@ -32,7 +32,7 @@ from lu_machinery.orchestration.issue_stream_audit import load_registry
 from lu_machinery.orchestration.launcher_aliases import load_launcher_aliases
 from lu_machinery.orientation_packet import cap_projection
 from lu_machinery.work import SOURCE_PUBLIC
-from lu_machinery.work.attention import is_actionable
+from lu_machinery.work.attention import assign_attention, derive_health, derive_safe_next_action, is_actionable
 from lu_machinery.work.normalize import build_public_projection, downgrade_expired_projection, qualify_pr_snapshot_age
 from lu_machinery.work.schema import (
     SchemaValidationError,
@@ -46,6 +46,7 @@ from lu_machinery.work.sources_public import (
     DELEGATE_SNAPSHOT_MISSING,
     WORK_PROJECTION_FRESHNESS_S,
     delegate_inventory_refreshed,
+    fetch_delegate_inventory,
     fetch_open_prs,
     private_capability_seam,
     public_repository_id,
@@ -522,19 +523,13 @@ def _qualify_projection_age(
 ) -> dict[str, Any]:
     active, delegate_age = _delegate_observation(payload)
     expired = _delegate_observation_expired(active, delegate_age)
-    if expired and delegate_age is not None:
-        # If the delegate observation expired before the board, preserve the
-        # board's real age while removing its decision-bearing fields.
-        observation_lag = delegate_age - cache_age
-        payload = downgrade_expired_projection(
-            payload, age_s=cache_age, freshness_s=WORK_PROJECTION_FRESHNESS_S - observation_lag
-        )
-    elif timed_out:
+    if timed_out:
         payload = downgrade_expired_projection(payload, age_s=cache_age, freshness_s=CACHE_TTL_S)
     out = qualify_pr_snapshot_age(payload)
     out["cache_age_s"] = cache_age
     if delegate_age is None:
         return out
+    denominator = out.get("denominator", {})
     for source in out.get("sources", []):
         if source.get("source_id") != SOURCE_PUBLIC:
             continue
@@ -544,6 +539,11 @@ def _qualify_projection_age(
                 section["age_s"] = delegate_age
                 if expired:
                     section.update(status="stale", reason=DELEGATE_SNAPSHOT_EXPIRED)
+                    omissions = denominator.setdefault("omissions", [])
+                    if not any(o.get("class") == name and o.get("reason") == DELEGATE_SNAPSHOT_EXPIRED for o in omissions):
+                        omissions.append(
+                            {"class": name, "reason": DELEGATE_SNAPSHOT_EXPIRED, "count": section.get("count", 0)}
+                        )
         if expired and source.get("status") in {"ok", "truncated"}:
             source["status"] = "stale"
         freshness = source.get("freshness")
@@ -553,8 +553,29 @@ def _qualify_projection_age(
         for authority in item.get("authority", []):
             if authority.get("domain") == "delegate" and authority.get("observed_at") == active.get("observed_at"):
                 authority["age_s"] = delegate_age
+                if expired:
+                    authority["stale"] = True
+        if not expired or (timed_out and cache_age > CACHE_TTL_S):
+            continue
+        projections = item.get("projections") or {}
+        dispatch = projections.get("dispatch") or {}
+        if isinstance(dispatch.get("alive"), list):
+            dispatch["alive"] = [None] * len(dispatch["alive"])
+        flags = item.setdefault("flags", {})
+        if item.get("resource_kind") == "task":
+            flags["source_ok"] = False
+        elif item.get("resource_kind") != "issue" or not dispatch.get("statuses"):
+            continue
+        # Derive the action from the remaining current authorities. Keep the
+        # delegate statuses available as history alongside their stale stamp.
+        current = {**item, "projections": {**projections, "dispatch": {}}}
+        item["health"] = current["health"] = derive_health(current, source_ok=bool(flags.get("source_ok")))
+        item["safe_next_action"] = derive_safe_next_action(current)
+        flags["attention"] = is_actionable(item)
     if expired:
-        out.get("denominator", {}).get("class4", {}).update(delegate_active=False, delegate_tasks=False)
+        denominator.get("class4", {}).update(delegate_active=False, delegate_tasks=False)
+        if not (timed_out and cache_age > CACHE_TTL_S):
+            out["attention"] = assign_attention(out.get("items") or [])
     return out
 
 
@@ -581,10 +602,11 @@ async def refresh_projection_cache_periodically(ctx: MonitorContext) -> None:
         if not _work_demand(ctx).active():
             continue
         fetch_open_prs()  # nonblocking single-flight snapshot refresh
-        cached = cache_get_with_age(key, CACHE_TTL_S)
-        if cached is not None and isinstance(payload := cached[0], dict) and not _delegate_needs_refresh(payload):
-            continue
         try:
+            await asyncio.to_thread(fetch_delegate_inventory, public_repository_id(), wait=False)
+            cached = cache_get_with_age(key, CACHE_TTL_S)
+            if cached is not None and isinstance(payload := cached[0], dict) and not _delegate_needs_refresh(payload):
+                continue
             # Stop waiting at the caller bound. The shield leaves the build
             # running, and the next tick joins that same handle.
             await asyncio.wait_for(
