@@ -8,7 +8,7 @@ import io
 import json
 from contextlib import redirect_stderr, redirect_stdout
 from copy import deepcopy
-from dataclasses import asdict, is_dataclass
+from dataclasses import asdict, is_dataclass, replace
 from datetime import UTC, datetime
 from pathlib import Path
 from unittest.mock import patch
@@ -85,6 +85,36 @@ def test_critical_resolver_admits_grok_when_other_seats_excluded(tmp_path, monke
     seat = resolution["selected"]
     assert (seat["name"], seat["family"], seat["transport"]) == ("grok-4.7-native", "xai", "native_grok")
     assert seat["invocation"].endswith("--agent grok --model grok-4.7 --effort high")
+
+
+@pytest.mark.parametrize("profile", ["code", "infra"])
+@pytest.mark.parametrize("risk", ["low", "medium", "high", "critical"])
+@pytest.mark.usefixtures("neon_code_review_on")
+def test_browser_requirement_routes_around_a_browserless_review_boundary(profile, risk):
+    """Defect class: a UI review is sent to AGY or gets an untyped refusal."""
+    from lu_machinery.review.reviewer_resolver import REVIEW_CANDIDATES, ResolverInputs, resolve_reviewer
+    from tests.claude_route_accounts import HOST_ACCOUNT
+    from tests.helpers import current_sol
+
+    neon = REVIEW_CANDIDATES["gemini-4-neon-high"]
+    inputs = ResolverInputs(
+        author_model=current_sol(), review_profile=profile, risk=risk,
+        structural=True, claude_account=HOST_ACCOUNT,
+    )
+    ordinary = resolve_reviewer(inputs, ((neon,),))
+    assert ordinary.selected is not None and ordinary.selected.name == neon.name
+
+    browser = replace(inputs, required_capabilities=frozenset({"browser"}))
+    selected = resolve_reviewer(browser)
+    assert selected.selected is not None
+    assert "browser" in REVIEW_CANDIDATES[selected.selected.name].capabilities
+    neon_result = next(candidate for candidate in selected.trace if candidate.name == neon.name)
+    assert (neon_result.status, neon_result.reason) == ("excluded", "missing required capabilities: ['browser']")
+
+    refused = resolve_reviewer(browser, ((neon,),))
+    assert refused.selected is None
+    assert refused.reason_code == "REVIEW_BROWSER_UNAVAILABLE"
+    assert "required browser capability" in refused.fail_closed_reason
 
 
 def observed(call):
@@ -1279,6 +1309,9 @@ def assert_frozen_surfaces(actual, *, surfaces):
             }
             for candidate in UKRAINIAN_REVIEW_CANDIDATES:
                 expected["review_candidates"][candidate]["review_profiles"].append("ukrainian")
+            # #2608: the native read-only boundary exposes the installed browser package.
+            for candidate in ("openai_frontier", "openai_frontier_b", "claude-opus-5-5", "claude-sonnet-5-5"):
+                expected["review_candidates"][candidate]["capabilities"].append("browser")
             # #2356 (operator 2026-12-09): Neon reviews only Ukrainian until the Gemini pool reset
             # (2026-12-12T21:51Z); the restore removes this overlay with the catalog line.
             expected["review_candidates"]["gemini-4-neon-high"]["review_profiles"] = ["ukrainian"]
