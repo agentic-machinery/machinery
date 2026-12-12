@@ -9,6 +9,33 @@ this file.
 
 ## [Unreleased]
 
+<a id="v0.1.115"></a>
+## [0.1.115] - 2026-12-12
+
+### Added
+
+- Categorize model stats by work type and lead with quality ([#2517](https://github.com/agentic-machinery/machinery/pull/2517))
+- Polish Overview, Routing, Fleet, PRs, Releases, and Retros (#2516 slice 3, supersedes #2534) ([#2538](https://github.com/agentic-machinery/machinery/pull/2538))
+- Consolidate Subscriptions table, use Gemini labels, drop SubQ/catalog clutter (#2516 slice 5) ([#2547](https://github.com/agentic-machinery/machinery/pull/2547))
+- Add gpt-6.3-astra as OpenAI advisor, council and tough-problem seat ([#2544](https://github.com/agentic-machinery/machinery/pull/2544))
+- Carry non-security P2 findings in every round (C-10586 part 1) ([#2550](https://github.com/agentic-machinery/machinery/pull/2550))
+
+### Changed
+
+- Telemetry: failure-first layout, server health & attribution, dataset freshness (#2516 slice 2) ([#2522](https://github.com/agentic-machinery/machinery/pull/2522))
+
+### Fixed
+
+- Explain unknown Fleet worker freshness ([#2532](https://github.com/agentic-machinery/machinery/pull/2532))
+- Project validated host configs on private tmpfs without host siblings ([#2523](https://github.com/agentic-machinery/machinery/pull/2523))
+- Explain incomplete milestone history ([#2537](https://github.com/agentic-machinery/machinery/pull/2537))
+- Keep model-stats token snapshot fresh, unify single-flight accounting, and prevent cold 504s ([#2541](https://github.com/agentic-machinery/machinery/pull/2541))
+- Reconcile Comms failure counts, dead-letter detail, and runbook (#2524) ([#2539](https://github.com/agentic-machinery/machinery/pull/2539))
+
+### Removed
+
+- Remove milestones.html (308 to /projects) and fleet-hygiene.html (#2516 slice 4) ([#2545](https://github.com/agentic-machinery/machinery/pull/2545))
+
 <a id="v0.1.114"></a>
 ## [0.1.114] - 2026-12-11
 
@@ -2740,7 +2767,8 @@ First release: the machinery extracted from learn-ukrainian as the installable `
 - Rollover confirms replacement bindings without a self-answered quiz. ([#65](https://github.com/learn-ukrainian/machinery/pull/65))
 - Deploy derives release identity from packaged bytes. ([#145](https://github.com/learn-ukrainian/machinery/pull/145))
 
-[Unreleased]: https://github.com/agentic-machinery/machinery/compare/v0.1.114...HEAD
+[Unreleased]: https://github.com/agentic-machinery/machinery/compare/v0.1.115...HEAD
+[0.1.115]: https://github.com/agentic-machinery/machinery/compare/v0.1.114...v0.1.115
 [0.1.114]: https://github.com/agentic-machinery/machinery/compare/v0.1.113...v0.1.114
 [0.1.113]: https://github.com/agentic-machinery/machinery/compare/v0.1.112...v0.1.113
 [0.1.112]: https://github.com/agentic-machinery/machinery/compare/v0.1.111...v0.1.112
