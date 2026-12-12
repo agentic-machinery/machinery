@@ -2,6 +2,7 @@
 
 import fcntl
 import hashlib
+import io
 import ipaddress
 import json
 import os
@@ -330,6 +331,73 @@ def test_broker_refuses_forged_or_replayed_requests(primary, monkeypatch, tmp_pa
     results = json.loads(report.read_text())
     assert results == {"other_repo": 2, "bad_sha": 2, "extra_field": 2, "unknown_verb": 2, "good": 0, "replay": 2}
     assert host_steps == [("publish.github", ["read", "pull", "--repo", "owner/repo", "--number", "7"])]
+
+
+class _BrokerTestConnection:
+    """An in-memory request and reply, with no live socket or host subprocess."""
+
+    def __init__(self, request):
+        self.request = io.BytesIO(json.dumps(request).encode())
+        self.reply = None
+
+    def settimeout(self, _timeout):
+        pass
+
+    def recv(self, size):
+        return self.request.read(size)
+
+    def sendall(self, data):
+        self.reply = json.loads(data)
+
+
+_REQUEST_MARKER = "fixture-only"
+_FIXTURE_REQUEST_ID = "a" * 32
+
+
+@pytest.mark.parametrize(("verb", "request_id", "payload"), [
+    (_REQUEST_MARKER, _REQUEST_MARKER, {}),
+    ({_REQUEST_MARKER: None}, _FIXTURE_REQUEST_ID, {}),
+    ("github-read", {_REQUEST_MARKER: None}, {}),
+    ("github-read", _REQUEST_MARKER, {}),
+    ("github-read", _FIXTURE_REQUEST_ID, [_REQUEST_MARKER]),
+    ("github-read", _FIXTURE_REQUEST_ID, {"name": {_REQUEST_MARKER: None}}),
+    ("github-read", _FIXTURE_REQUEST_ID, {"name": "issue", "paginate": [_REQUEST_MARKER]}),
+    ("github-read", _FIXTURE_REQUEST_ID, {"name": "issue", _REQUEST_MARKER: None}),
+    ("github-read", _FIXTURE_REQUEST_ID, {"name": "issue", "repo": [_REQUEST_MARKER]}),
+    ("github-read", _FIXTURE_REQUEST_ID, {"name": _REQUEST_MARKER * (1 << 17)}),
+], ids=["unknown-verb", "non-string-verb", "nested-id", "invalid-id", "non-object-payload", "non-string-name",
+        "non-boolean-paginate", "extra-key", "non-string-repo", "oversize"])
+def test_write_boundary_broker_refuses_malformed_requests_without_echo_and_serves_next(
+    monkeypatch, verb, request_id, payload,
+):
+    """Defect class: invalid broker inputs escape validation or become part of a host receipt."""
+    broker = write_boundary._Broker.__new__(write_boundary._Broker)
+    broker.state, broker.serial = threading.Lock(), threading.Lock()
+    broker.records, broker.seen, broker.closed = [], set(), False
+    broker.launch_repository = ("owner/repo", False)
+    monkeypatch.setattr(broker, "_peer_inside", lambda _connection: True)
+    calls = []
+
+    def run_module(*args):
+        calls.append(args)
+        return {"returncode": 0, "stdout": "{}", "stderr": ""}
+
+    monkeypatch.setattr(broker, "_module", run_module)
+    refused = _BrokerTestConnection({"verb": verb, "request_id": request_id, "payload": payload})
+    broker._handle(refused)
+    assert refused.reply["returncode"] == 2 and refused.reply["stdout"] == ""
+    assert len(broker.records) == 1 and broker.records[0]["refused"]
+    assert _REQUEST_MARKER not in json.dumps([refused.reply, broker.records])
+    assert _FIXTURE_REQUEST_ID not in json.dumps(broker.records)
+    assert calls == []
+
+    accepted = _BrokerTestConnection({
+        "verb": "github-read", "request_id": "b" * 32, "payload": {"name": "issue", "number": 7},
+    })
+    broker._handle(accepted)
+    assert accepted.reply == {"returncode": 0, "stdout": "{}", "stderr": ""}
+    assert calls == [("publish.github", ["read", "issue", "--repo", "owner/repo", "--number", "7"], "gh")]
+    assert broker.records[-1]["request_id"] == hashlib.sha256(b"b" * 32).hexdigest()
 
 
 # -- publication through the broker (decision PUBLISH-CRED-1113, #434) ------------------------------------------------
@@ -1995,6 +2063,79 @@ def test_gh_relay_refusal_and_receipt_never_carry_the_workers_own_text(gh_regist
         broker.cleanup()
     assert len(broker.records) == 5 and all(row["refused"] for row in broker.records)
     assert plant not in json.dumps(broker.records), broker.records
+
+
+@pytest.mark.parametrize("request_data", [
+    [_REQUEST_MARKER],
+    {"argv": _REQUEST_MARKER},
+    {"argv": ["issue", 5]},
+    {"argv": ["issue", {_REQUEST_MARKER: None}]},
+    {"argv": ["issue", "list", [_REQUEST_MARKER]]},
+    {"argv": ["issue", "list"], "environment": {"GH_REPO": [_REQUEST_MARKER]}},
+    {"argv": ["issue", "list"], _REQUEST_MARKER: None},
+    {"argv": ["issue", "list", _REQUEST_MARKER * (1 << 17)]},
+], ids=["non-object", "non-list", "non-string-command", "nested-command", "nested-arg", "nested-env", "extra-key",
+        "oversize"])
+def test_gh_broker_refuses_malformed_requests_without_echo_and_serves_next(
+    gh_registry, monkeypatch, tmp_path, request_data,
+):
+    """Defect class: malformed argv or framing drops the reply or corrupts the host receipt."""
+    broker = gh_registry._GhBroker.__new__(gh_registry._GhBroker)
+    broker.cwd, broker.records, broker.gh, broker.env = tmp_path, [], "fake-gh", {}
+    calls = []
+
+    def fake_gh(argv, **kwargs):
+        calls.append(argv)
+        return SimpleNamespace(returncode=0, communicate=lambda **kwargs: (b"[]\n", None))
+
+    monkeypatch.setattr(gh_registry.subprocess, "Popen", fake_gh)
+    refused = _BrokerTestConnection(request_data)
+    broker._handle(refused)
+    assert refused.reply["returncode"] == 1 and refused.reply["stdout"] == ""
+    assert len(broker.records) == 1 and broker.records[0]["refused"]
+    assert _REQUEST_MARKER not in json.dumps([refused.reply, broker.records])
+    assert calls == []
+
+    accepted = _BrokerTestConnection({"argv": ["issue", "list"]})
+    broker._handle(accepted)
+    assert accepted.reply == {"returncode": 0, "stdout": "[]\n", "stderr": ""}
+    assert calls == [["fake-gh", "issue", "list", "--repo", _PUBLIC]]
+
+
+@pytest.mark.parametrize("failure", ["exit", "launch", "timeout"])
+def test_gh_broker_child_failures_return_fixed_diagnostics(gh_registry, monkeypatch, tmp_path, failure):
+    """Defect class: a host subprocess failure reflects request text or drops the reply."""
+    broker = gh_registry._GhBroker.__new__(gh_registry._GhBroker)
+    broker.cwd, broker.records, broker.gh, broker.env = tmp_path, [], "fake-gh", {}
+
+    def communicate(timeout=None):
+        if failure == "timeout" and timeout is not None:
+            raise subprocess.TimeoutExpired("fake-gh", timeout)
+        return _REQUEST_MARKER.encode(), None
+
+    def fake_gh(argv, **kwargs):
+        if failure == "launch":
+            raise OSError(_REQUEST_MARKER)
+        return SimpleNamespace(returncode=1, communicate=communicate, kill=lambda: None)
+
+    monkeypatch.setattr(gh_registry.subprocess, "Popen", fake_gh)
+    connection = _BrokerTestConnection({"argv": ["issue", "list"]})
+    broker._handle(connection)
+    assert connection.reply["returncode"] == (124 if failure == "timeout" else 1)
+    assert connection.reply["stdout"] == "" and connection.reply["stderr"].startswith("review boundary: ")
+    assert _REQUEST_MARKER not in json.dumps([connection.reply, broker.records])
+
+
+def test_write_boundary_github_child_failure_returns_fixed_diagnostic(monkeypatch):
+    """Defect class: the publisher's diagnostic or partial output is reflected across the broker."""
+    broker = write_boundary._Broker.__new__(write_boundary._Broker)
+    broker.launch_repository = ("owner/repo", False)
+    monkeypatch.setattr(broker, "_module", lambda *args: {
+        "returncode": 2, "stdout": _REQUEST_MARKER, "stderr": _REQUEST_MARKER,
+    })
+    reply = broker._github_read({"name": "issue", "number": 7})
+    assert reply["returncode"] == 2 and reply["stdout"] == "" and reply["stderr"]
+    assert _REQUEST_MARKER not in json.dumps(reply)
 
 
 @pytest.mark.parametrize(("agent", "claude", "codex", "eligible"), [

@@ -1467,18 +1467,22 @@ class _Broker:
             # Checked before the request is even parsed; read first so the refusal reaches the client.
             if not self._peer_inside(connection):
                 raise _BrokerRefusal("the peer is not a process of this write boundary")
+            if size > _MAX_REQUEST:
+                raise _BrokerRefusal("the request is too large")
             try:
                 request = json_depth.loads(b"".join(chunks), max_depth=512)
-            except ValueError:
+            except (ValueError, RecursionError):
                 request = None
             if not isinstance(request, dict) or set(request) != {"verb", "request_id", "payload"}:
                 raise _BrokerRefusal("the request is malformed")
-            verb, request_id, payload = request["verb"], request["request_id"], request["payload"]
-            if verb not in _BROKER_VERBS:
-                verb = None  # the receipt never carries a worker's own verb text
+            raw_verb, raw_request_id, payload = request["verb"], request["request_id"], request["payload"]
+            if not isinstance(raw_verb, str) or raw_verb not in _BROKER_VERBS:
                 raise _BrokerRefusal("the verb is not one of " + ", ".join(_BROKER_VERBS))
-            if not (isinstance(request_id, str) and _REQUEST_ID.fullmatch(request_id)) or not isinstance(payload, dict):
+            verb = raw_verb
+            if not (isinstance(raw_request_id, str) and _REQUEST_ID.fullmatch(raw_request_id)) or not isinstance(payload, dict):
                 raise _BrokerRefusal("the request is malformed")
+            # Keep replay detection and receipt correlation without storing caller text.
+            request_id = hashlib.sha256(raw_request_id.encode("ascii")).hexdigest()
             with self.state:
                 if request_id in self.seen:
                     raise _BrokerRefusal("the request id was already used: a request runs once")
@@ -1490,12 +1494,13 @@ class _Broker:
                 reply = step(payload)
         except _BrokerRefusal as exc:
             reply["stderr"] = f"write boundary broker refused: {exc}\n"
+        except TimeoutError:
+            reply["stderr"] = "write boundary broker refused: the request timed out\n"
         except Exception as exc:  # a host step that fails is reported, never retried
             reply.update(returncode=1, stderr=f"write boundary broker failed: {type(exc).__name__}\n")
         with self.state:
             self.records.append({"verb": verb, "request_id": request_id, "returncode": reply["returncode"],
                                  "refused": reply["stderr"][:200] if reply["returncode"] == 2 else None})
-        connection.settimeout(None)
         connection.sendall(json.dumps(reply).encode())
 
     # -- launch-bound facts --------------------------------------------------------------------------------------
@@ -1648,7 +1653,8 @@ class _Broker:
             raise _BrokerRefusal("fleet-publish takes channel, body, sender and one recipient")
         recipient, key = self.final_delivery
         task_id = self.boundary.args.task_id
-        if payload["sender"] != task_id or payload["recipient"] != recipient:
+        sender, target = payload["sender"], payload["recipient"]
+        if not (isinstance(sender, str) and sender == task_id and isinstance(target, str) and target == recipient):
             raise _BrokerRefusal("the sender must be this task and the recipient must be its dispatcher")
         channel, body = payload["channel"], payload["body"]
         if not isinstance(channel, str) or not _FLEET_CHANNEL.fullmatch(channel):
@@ -1677,15 +1683,15 @@ class _Broker:
         return reply
 
     def _github_read(self, payload: dict) -> dict:
+        """A named read of this repository through the publisher's fixed GET templates."""
         if getattr(self, "deferred_delivery", None) is not None:
             raise _BrokerRefusal("GitHub relays are disabled for placed runs")
-        """A named read of this repository through the publisher's fixed GET templates (no write is possible)."""
         if not set(payload) <= {"name", "number", "sha", "repo", "paginate"} or "name" not in payload:
             raise _BrokerRefusal("github-read takes name, number, sha, repo and paginate")
         name, paginate = payload["name"], payload.get("paginate", False)
         if type(paginate) is not bool:
             raise _BrokerRefusal("paginate must be true or false")
-        if name not in GITHUB_READS:
+        if not isinstance(name, str) or name not in GITHUB_READS:
             raise _BrokerRefusal("name must be one of " + ", ".join(sorted(GITHUB_READS)))
         fields = []
         if (number := payload.get("number")) is not None:
@@ -1700,8 +1706,11 @@ class _Broker:
         self._claimed({"repo": payload.get("repo")}, slug)
         if self._private():
             self._private_read_scope(name, number, sha)
-        return self._module("publish.github", ["read", name, "--repo", slug, *fields,
+        reply = self._module("publish.github", ["read", name, "--repo", slug, *fields,
                                                *(["--paginate"] if paginate else [])], "gh")
+        if reply["returncode"] != 0:
+            return {"returncode": reply["returncode"], "stdout": "", "stderr": "GitHub read did not return success\n"}
+        return reply
 
     def _private_read_scope(self, name: str, number: int | None, sha: str | None) -> None:
         """Refuse a private repository's read that is not the authorized PR or its checks (C-5541).

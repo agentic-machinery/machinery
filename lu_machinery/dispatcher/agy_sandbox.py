@@ -167,6 +167,7 @@ _GH_QUALIFIERS = frozenset({
 _GH_SEARCH_WORD = re.compile(r"[\w.#@/*+=<>,-]{1,256}")
 _GH_SEARCH_OPERATORS = frozenset({"or", "and", "not"})
 _GH_TIMEOUT = 300
+_GH_MAX_REQUEST = 1 << 20
 # A number, #number or branch name: never a host, URL or OWNER/REPO#N selector.
 _GH_OPERAND = re.compile(r"#?[A-Za-z0-9._/-]+")
 # The one value --repo/-R accepts: OWNER/REPO on github.com. HOST/OWNER/REPO and URLs name another host.
@@ -2136,36 +2137,49 @@ class _GhBroker:
 
     def _handle(self, connection: socket.socket) -> None:
         connection.settimeout(30)
-        chunks, size = [], 0
-        while size <= 1 << 20 and (chunk := connection.recv(65536)):
-            chunks.append(chunk)
-            size += len(chunk)
+        argv = environment = None
         try:
-            request = json_depth.loads(b"".join(chunks), max_depth=512)
-            argv, environment = request["argv"], request.get("environment")
-        except (ValueError, KeyError, TypeError, AttributeError, RecursionError):
-            argv = environment = None
+            chunks, size = [], 0
+            while size <= _GH_MAX_REQUEST and (chunk := connection.recv(65536)):
+                chunks.append(chunk)
+                size += len(chunk)
+            if size <= _GH_MAX_REQUEST:
+                request = json_depth.loads(b"".join(chunks), max_depth=512)
+                if isinstance(request, dict) and set(request) <= {"argv", "environment"}:
+                    argv, environment = request.get("argv"), request.get("environment")
+        except (ValueError, RecursionError, TimeoutError):
+            pass
         command, selected = gh_selection(argv, self.cwd, environment)
         refusal = (selected if command is None else None) or (None if self.gh else "gh is not installed on the host")
-        reply = {"returncode": 1, "stdout": "", "stderr": f"review boundary: {refusal}\n"}
-        if refusal is None and command is not None:
-            argv = command  # the admitted argv, with its repository named first
-            self.process = subprocess.Popen([self.gh, *argv], cwd=self.cwd, env=self.env, stdin=subprocess.DEVNULL,
-                                            stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        relayed = (argv[:2] if (isinstance(argv, list) and len(argv) >= 2
+                              and isinstance(argv[0], str) and isinstance(argv[1], str)
+                              and (argv[0], argv[1]) in _GH_READS) else None)
+        reply = {"returncode": 1, "stdout": "", "stderr": ""}
+        if refusal is None and command is not None and self.gh:
+            argv = command  # The admitted argv names its repository first.
             try:
-                out, err = self.process.communicate(timeout=_GH_TIMEOUT)
-                returncode = self.process.returncode
-            except subprocess.TimeoutExpired:
-                self.process.kill()
-                out, err = self.process.communicate()
-                returncode, err = 124, err + b"\nreview boundary: gh timed out\n"
-            reply = {"returncode": returncode, "stdout": out[:_MAX_LINE].decode("utf-8", "replace"),
-                     "stderr": err[:_MAX_LINE].decode("utf-8", "replace")}
-        self.records.append({"command": argv[:2] if isinstance(argv, list) and tuple(argv[:2]) in _GH_READS else None,
+                process = subprocess.Popen([self.gh, *argv], cwd=self.cwd, env=self.env, stdin=subprocess.DEVNULL,
+                                            stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+                self.process = process
+                try:
+                    out, _ = process.communicate(timeout=_GH_TIMEOUT)
+                except subprocess.TimeoutExpired:
+                    process.kill()
+                    process.communicate()
+                    reply.update(returncode=124, stderr="review boundary: gh timed out\n")
+                else:
+                    if process.returncode == 0:
+                        reply.update(returncode=0, stdout=out[:_MAX_LINE].decode("utf-8", "replace"))
+                    else:
+                        reply.update(returncode=process.returncode, stderr="review boundary: gh did not succeed\n")
+            except (OSError, UnicodeError):
+                reply["stderr"] = "review boundary: gh could not run on the host\n"
+        if refusal is not None:
+            reply["stderr"] = f"review boundary: {refusal}\n"
+        self.records.append({"command": relayed,
                              "refused": refusal,
-                             "repository": selected if command is not None else None,
+                             "repository": selected.casefold() if command is not None else None,
                              "returncode": reply["returncode"]})
-        connection.settimeout(None)
         connection.sendall(json.dumps(reply).encode())
 
     def cleanup(self) -> None:

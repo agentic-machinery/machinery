@@ -250,7 +250,7 @@ launcher compares every outcome before it lets the provider start.
 The receipt `<task>.write-boundary.json` beside the task record holds the bwrap path, the argv digest,
 every canary outcome, the egress destinations, the Monitor reads (`monitor_reads`: route, status and refusal
 of each), the provider's exit status and every broker request
-(`broker`: verb, request id, return code and refusal). `write_boundary.verify` fails the run unless the
+(`broker`: verb, SHA-256 of a validated request id, return code and refusal). `write_boundary.verify` fails the run unless the
 receipt shows `ran`, a passed canary and an import status of `unchanged`.
 
 ## Host Git and worker hooks
