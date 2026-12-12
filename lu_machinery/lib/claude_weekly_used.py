@@ -32,6 +32,7 @@ from urllib.parse import urlsplit
 
 # File-path and isolated callers use this release's helper, never an installed copy.
 _json_loads = runpy.run_path(str(Path(__file__).resolve().parents[1] / "common" / "json_depth.py"))["loads"]
+_config_file = runpy.run_path(str(Path(__file__).resolve().parents[1] / "common" / "user_config.py"))["config_file"]
 DEFAULT_ACCOUNT = "a"
 _BINDINGS_MAX_BYTES = 65536
 
@@ -58,14 +59,9 @@ def _monitor_target() -> str:
 
 
 def _bindings_file() -> Path | None:
-    """``LU_CLAUDE_ACCOUNTS_FILE`` if set (empty means none), else the user's learn-ukrainian bindings file."""
-    if "LU_CLAUDE_ACCOUNTS_FILE" in os.environ:
-        value = os.environ["LU_CLAUDE_ACCOUNTS_FILE"]
-        return Path(value) if value else None
-    base = os.environ.get("XDG_CONFIG_HOME")
-    if not base or not Path(base).is_absolute():
-        base = str(Path.home() / ".config")
-    return Path(base) / "learn-ukrainian" / "claude_accounts.json"
+    """``LU_CLAUDE_ACCOUNTS_FILE`` if set (empty means none), else the user's machinery bindings file."""
+    path: Path | None = _config_file(None, "LU_CLAUDE_ACCOUNTS_FILE", "claude_accounts.json")
+    return path
 
 
 def _bound_labels() -> dict[str, str]:

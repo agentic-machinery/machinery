@@ -77,6 +77,28 @@ def test_missing_policy_file_means_no_pauses(tmp_path, monkeypatch) -> None:
     mp.refuse_paused_models(["claude-opus-5-5"], used_pct=mp.account_used_pct(HOST_ACCOUNT))
 
 
+@pytest.mark.parametrize("policy", ["pause", "roles"])
+def test_dangling_new_policy_entry_beside_an_old_copy_reads_as_no_policy(tmp_path, monkeypatch, policy) -> None:
+    """Defect class: a present but unreadable policy entry (a dangling link in the machinery directory)
+    reads as no policy, so pauses and role bans that still sit in the old directory lift (#2405)."""
+    monkeypatch.delenv("LU_MODEL_PAUSE_FILE", raising=False)
+    monkeypatch.delenv("LU_MODEL_ROLES_FILE", raising=False)
+    monkeypatch.setattr(mp.Path, "home", staticmethod(lambda: tmp_path))
+    name, load, refused, code = {
+        "pause": (mp.POLICY_FILE_NAME, mp.load_policy, mp.ModelPausedRefused, "MODEL_PAUSE_POLICY_UNREADABLE"),
+        "roles": (mp.ROLE_POLICY_FILE_NAME, mp.load_role_policy, mp.ModelRoleRefused, "MODEL_ROLE_POLICY_INVALID"),
+    }[policy]
+    future = (datetime.now(UTC) + timedelta(days=1)).isoformat()
+    legacy = tmp_path / ".config" / "learn-ukrainian" / name
+    legacy.parent.mkdir(parents=True)
+    legacy.write_text(json.dumps({"pauses": [{"pattern": "claude-opus-*", "until": future}]}))
+    current = tmp_path / ".config" / "machinery" / name
+    current.parent.mkdir(parents=True)
+    current.symlink_to(tmp_path / "gone.json")
+    with pytest.raises(refused, match=code):
+        load()
+
+
 def test_policy_file_is_read(tmp_path, monkeypatch) -> None:
     path = tmp_path / "pause.json"
     future = (datetime.now(UTC) + timedelta(days=1)).isoformat()

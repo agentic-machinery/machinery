@@ -20,7 +20,7 @@ unreadable and left unwalked.
 
 Category paths are host configuration, read from a host-local settings file
 (``--settings``, else ``$LU_DISK_CENSUS_SETTINGS``, else
-``$XDG_CONFIG_HOME/learn-ukrainian/disk-census.json``) and never written anywhere:
+``disk-census.json`` in the machinery user config directory) and never written anywhere:
 the Prometheus textfile and the JSON summary carry only the server, filesystem and
 category names, which must match :data:`NAME_PATTERN`. Nothing is deleted.
 
@@ -58,7 +58,7 @@ from prometheus_client import CollectorRegistry, Gauge, generate_latest
 
 from lu_machinery.api.occupancy_sanitize import opaque_host_id
 from lu_machinery.cli_health.check import CliHealthConfigError, write_atomic_text
-from lu_machinery.common import json_depth
+from lu_machinery.common import json_depth, user_config
 from lu_machinery.common.task_scratch import fd_mount_id, mount_points
 
 SETTINGS_SCHEMA = "disk-census.settings.v1"
@@ -161,13 +161,12 @@ class FilesystemResult:
 
 
 def default_settings_path(env: dict[str, str] | None = None) -> Path:
-    """``$LU_DISK_CENSUS_SETTINGS``, else ``$XDG_CONFIG_HOME/learn-ukrainian/disk-census.json``."""
+    """``$LU_DISK_CENSUS_SETTINGS``, else ``disk-census.json`` in the user config directory (``user_config``)."""
     environ = os.environ if env is None else env
     explicit = environ.get(SETTINGS_ENV, "").strip()
     if explicit:
         return Path(explicit)
-    base = environ.get("XDG_CONFIG_HOME", "").strip() or str(Path.home() / ".config")
-    return Path(base) / "learn-ukrainian" / SETTINGS_NAME
+    return user_config.config_path(SETTINGS_NAME, environ)
 
 
 def _exact_keys(raw: object, required: set[str], optional: set[str], where: str) -> dict[str, Any]:
@@ -731,7 +730,7 @@ def main(argv: list[str] | None = None) -> int:
         description="Measure disk use by category on this server and write a Prometheus textfile. Deletes nothing.",
         formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog=(
-            f"Settings: --settings, else ${SETTINGS_ENV}, else $XDG_CONFIG_HOME/learn-ukrainian/{SETTINGS_NAME}\n"
+            f"Settings: --settings, else ${SETTINGS_ENV}, else $XDG_CONFIG_HOME/machinery/{SETTINGS_NAME}\n"
             f"(schema {SETTINGS_SCHEMA}; host configuration, never committed).\n"
             "Examples:\n  <python> -m lu_machinery.hygiene.disk_census\n"
             "  <python> -m lu_machinery.hygiene.disk_census --json --no-write\n"

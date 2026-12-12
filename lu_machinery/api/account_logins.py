@@ -21,7 +21,7 @@ snapshot is missing or older than ``TTL_S``. Until the first snapshot exists,
 
 ``plan_facts`` reads the plan facts no tool can read (plan name, monthly
 renewal, banked resets, the end date of a cancelled plan) from
-``subscription_ends.json`` in the user's learn-ukrainian config directory
+``subscription_ends.json`` in the machinery user config directory
 (``LU_SUBSCRIPTION_ENDS_FILE`` overrides; empty means none). Each top-level key
 is a pool (``claude_a``, ``claude_b``, ``codex_a``, ``codex_b``, ``agy``,
 ``grok``). Its value is either the old form, an end date or
@@ -66,7 +66,6 @@ from lu_machinery.agent_runtime.attempt_boundary import (
     ClaudeAccountRefused,
     _open_claude_directory,
     _refuse_claude_launch,
-    _user_config_file,
 )
 from lu_machinery.agent_runtime.codex_accounts import (
     CODEX_SUBSCRIPTION_ACCOUNTS,
@@ -74,7 +73,7 @@ from lu_machinery.agent_runtime.codex_accounts import (
     CodexAccountRefused,
     codex_account_home,
 )
-from lu_machinery.common import json_depth
+from lu_machinery.common import json_depth, user_config
 from lu_machinery.common.scratch import ensure_scratch_root
 
 from .claude_account_usage import _await_exit, _ProbeFailed, account_binding, child_env
@@ -469,7 +468,7 @@ def _pool_facts(value: Any, today: date) -> dict[str, Any]:
 
 def plan_facts(today: date | None = None) -> dict[str, Any]:
     """The operator's per-pool plan facts; a missing or invalid file yields none and a reason, never a guess."""
-    path = _user_config_file(None, "LU_SUBSCRIPTION_ENDS_FILE", _SUBSCRIPTION_ENDS_FILE)
+    path = user_config.config_file(None, "LU_SUBSCRIPTION_ENDS_FILE", _SUBSCRIPTION_ENDS_FILE)
     if path is None:
         return {"pools": {}, "reason": "not_configured"}
     try:
