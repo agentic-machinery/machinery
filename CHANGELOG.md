@@ -9,6 +9,20 @@ this file.
 
 ## [Unreleased]
 
+<a id="v0.1.118"></a>
+## [0.1.118] - 2026-12-12
+
+### Added
+
+- Let GPT-6.3 Astra write complex code and content ([#2634](https://github.com/agentic-machinery/machinery/pull/2634))
+- Show Claude Code worker request usage ([#2617](https://github.com/agentic-machinery/machinery/pull/2617))
+
+### Fixed
+
+- Exclude planned cache waits from slow-request warnings ([#2628](https://github.com/agentic-machinery/machinery/pull/2628))
+- Show worker slots per placement server ([#2625](https://github.com/agentic-machinery/machinery/pull/2625))
+- Register machinery overflow root #2631 ([#2633](https://github.com/agentic-machinery/machinery/pull/2633))
+
 <a id="v0.1.117"></a>
 ## [0.1.117] - 2026-12-12
 
@@ -2822,7 +2836,8 @@ First release: the machinery extracted from learn-ukrainian as the installable `
 - Rollover confirms replacement bindings without a self-answered quiz. ([#65](https://github.com/learn-ukrainian/machinery/pull/65))
 - Deploy derives release identity from packaged bytes. ([#145](https://github.com/learn-ukrainian/machinery/pull/145))
 
-[Unreleased]: https://github.com/agentic-machinery/machinery/compare/v0.1.117...HEAD
+[Unreleased]: https://github.com/agentic-machinery/machinery/compare/v0.1.118...HEAD
+[0.1.118]: https://github.com/agentic-machinery/machinery/compare/v0.1.117...v0.1.118
 [0.1.117]: https://github.com/agentic-machinery/machinery/compare/v0.1.116...v0.1.117
 [0.1.116]: https://github.com/agentic-machinery/machinery/compare/v0.1.115...v0.1.116
 [0.1.115]: https://github.com/agentic-machinery/machinery/compare/v0.1.114...v0.1.115
