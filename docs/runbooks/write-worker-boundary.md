@@ -92,6 +92,10 @@ requests, including repository permission queries, and every issue write are ref
 `sort`, `state`, `type` and `updated` are admitted, each optionally negated, so the query stays one conjunction
 with the relay's `repo:`. `repo:`, `org:`, `user:` and `owner:` in any case, OR, AND, NOT, quotes, parentheses
 and backslashes are refused.
+Read `gh pr checks` output when it exits 8 for pending checks or 1 for failed checks.
+`gh run view --exit-status` can likewise return a report with exit 1 for a failed run or job.
+The relay preserves those reports and exit codes when the child answers with bounded stdout and no stderr.
+Execution failures return a fixed diagnostic.
 Native read-only Claude, Codex, Cursor and OpenCode use `publish read` through `github-read`.
 The host login reads only a registered repository with a `public-` role in `config/fleet_repos.yaml`
 (decision A6): the relay resolves the repository on the host (`--repo`/`-R` in any form and the shell's
@@ -220,9 +224,10 @@ One bubblewrap invocation per launch, built in full by the launcher:
   `/api/journal`, `/api/ops/v1/alerts`, `/api/milestones`, `/api/state/routing-budget`,
   `/api/delegate/active` and `/api/delegate/recent`, each with its listed query
   parameters), so `curl http://127.0.0.1:8765/api/journal?since=24h` works inside. The launcher sends its
-  own `GET` to `DELEGATE_MONITOR_API` (else the Monitor client's default) and returns only the status, the
-  content type, the Monitor's snapshot age headers and at most 8 MiB of body; none of the worker's headers
-  reach the Monitor. Every other method, route, encoded or case-varied spelling, query parameter, body
+  own `GET` to `DELEGATE_MONITOR_API` (else the Monitor client's default). It returns the upstream status,
+  content type, snapshot age and retry headers, and at most 8 MiB of body, including a routing budget's HTTP 503
+  warming response and its retry hint. The Monitor receives only the relay's headers.
+  Every other method, route, encoded or case-varied spelling, query parameter, body
   and host gets HTTP 403 with the reason. `/api/delegate/tasks` and a task's detail route (unprojected
   records with other runs' nonces, error text or result text) and
   `fresh_codexbar` (it starts provider probes) are not relayed. API-key, third-party, Savant and placed

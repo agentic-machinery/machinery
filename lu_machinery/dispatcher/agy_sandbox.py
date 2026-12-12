@@ -2162,16 +2162,21 @@ class _GhBroker:
                                             stdout=subprocess.PIPE, stderr=subprocess.PIPE)
                 self.process = process
                 try:
-                    out, _ = process.communicate(timeout=_GH_TIMEOUT)
+                    out, err = process.communicate(timeout=_GH_TIMEOUT)
                 except subprocess.TimeoutExpired:
                     process.kill()
                     process.communicate()
                     reply.update(returncode=124, stderr="review boundary: gh timed out\n")
                 else:
-                    if process.returncode == 0:
-                        reply.update(returncode=0, stdout=out[:_MAX_LINE].decode("utf-8", "replace"))
+                    returncode = process.returncode
+                    # gh emits these status exits without stderr after rendering the check table (1 or 8),
+                    # or the failed run or job when --exit-status is enabled (1).
+                    checks_status = argv[:2] == ["pr", "checks"] and returncode in (1, 8)
+                    run_status = argv[:2] == ["run", "view"] and returncode == 1
+                    if returncode == 0 or ((checks_status or run_status) and not err and 0 < len(out) <= _MAX_LINE):
+                        reply.update(returncode=returncode, stdout=out[:_MAX_LINE].decode("utf-8", "replace"))
                     else:
-                        reply.update(returncode=process.returncode, stderr="review boundary: gh did not succeed\n")
+                        reply.update(returncode=returncode, stderr="review boundary: gh did not succeed\n")
             except (OSError, UnicodeError):
                 reply["stderr"] = "review boundary: gh could not run on the host\n"
         if refusal is not None:

@@ -2104,26 +2104,54 @@ def test_gh_broker_refuses_malformed_requests_without_echo_and_serves_next(
 
 @pytest.mark.parametrize("failure", ["exit", "launch", "timeout"])
 def test_gh_broker_child_failures_return_fixed_diagnostics(gh_registry, monkeypatch, tmp_path, failure):
-    """Defect class: a host subprocess failure reflects request text or drops the reply."""
+    """Defect class: a failed child leaks diagnostics, or a CI status exit loses its report."""
     broker = gh_registry._GhBroker.__new__(gh_registry._GhBroker)
     broker.cwd, broker.records, broker.gh, broker.env = tmp_path, [], "fake-gh", {}
+    marker = _REQUEST_MARKER.encode()
+    cases = [(["issue", "list"], 1, marker, marker, False)]
+    if failure == "exit":
+        cases = [
+            (["pr", "checks", "7"], 8, b"CI Gate\tpending\t0\n", b"", True),
+            (["pr", "checks", "7"], 1, b"CI Gate\tfail\t5s\n", b"", True),
+            (["run", "view", "42", "--exit-status"], 1, b"X CI Gate\n", b"", True),
+            (["pr", "view", "7"], 1, marker, b"", False),
+            (["pr", "diff", "7"], 1, marker, b"", False),
+            (["pr", "list"], 1, marker, b"", False),
+            (["issue", "view", "7"], 1, marker, b"", False),
+            (["issue", "list"], 1, marker, b"", False),
+            (["search", "issues", "fixture"], 1, marker, b"", False),
+            (["pr", "checks", "7"], 1, marker, marker, False),
+            (["pr", "checks", "7"], 1, b"", marker, False),
+            (["pr", "checks", "7"], 8, marker * 8, b"", False),
+            (["pr", "checks", "7"], 4, marker, b"", False),
+            (["run", "view", "42", "--exit-status"], 1, marker, marker, False),
+        ]
+    monkeypatch.setattr(gh_registry, "_MAX_LINE", 64)
 
-    def communicate(timeout=None):
-        if failure == "timeout" and timeout is not None:
-            raise subprocess.TimeoutExpired("fake-gh", timeout)
-        return _REQUEST_MARKER.encode(), None
+    def fake_child(returncode, stdout, stderr):
+        def communicate(timeout=None):
+            if failure == "timeout" and timeout is not None:
+                raise subprocess.TimeoutExpired("fake-gh", timeout)
+            return stdout, stderr
 
-    def fake_gh(argv, **kwargs):
-        if failure == "launch":
-            raise OSError(_REQUEST_MARKER)
-        return SimpleNamespace(returncode=1, communicate=communicate, kill=lambda: None)
+        def launch(argv, **kwargs):
+            if failure == "launch":
+                raise OSError(_REQUEST_MARKER)
+            return SimpleNamespace(returncode=returncode, communicate=communicate, kill=lambda: None)
 
-    monkeypatch.setattr(gh_registry.subprocess, "Popen", fake_gh)
-    connection = _BrokerTestConnection({"argv": ["issue", "list"]})
-    broker._handle(connection)
-    assert connection.reply["returncode"] == (124 if failure == "timeout" else 1)
-    assert connection.reply["stdout"] == "" and connection.reply["stderr"].startswith("review boundary: ")
-    assert _REQUEST_MARKER not in json.dumps([connection.reply, broker.records])
+        return launch
+
+    for argv, returncode, stdout, stderr, status_result in cases:
+        monkeypatch.setattr(gh_registry.subprocess, "Popen", fake_child(returncode, stdout, stderr))
+        connection = _BrokerTestConnection({"argv": argv})
+        broker._handle(connection)
+        assert connection.reply["returncode"] == (124 if failure == "timeout" else returncode), argv
+        if status_result:
+            assert connection.reply["stdout"] == stdout.decode() and connection.reply["stderr"] == "", argv
+        else:
+            assert connection.reply["stdout"] == "", argv
+            assert connection.reply["stderr"].startswith("review boundary: "), argv
+        assert _REQUEST_MARKER not in json.dumps([connection.reply, broker.records])
 
 
 def test_write_boundary_github_child_failure_returns_fixed_diagnostic(monkeypatch):
@@ -2180,7 +2208,7 @@ def fake_monitor(monkeypatch):
     import http.server
 
     seen: list[dict] = []
-    reply = {"body": b'{"entries": ["fixture-journal-row"]}'}
+    reply = {"status": 200, "body": b'{"entries": ["fixture-journal-row"]}', "headers": {}}
 
     class Handler(http.server.BaseHTTPRequestHandler):
         def _record(self):
@@ -2188,9 +2216,10 @@ def fake_monitor(monkeypatch):
 
         def do_GET(self):
             self._record()
-            self.send_response(200)
+            self.send_response(reply["status"])
             for name, value in (("Content-Type", "application/json"), ("X-Snapshot-Age-S", "1.500"),
-                                ("Set-Cookie", "session=fixture"), ("Content-Length", str(len(reply["body"])))):
+                                ("Set-Cookie", "session=fixture"), ("Content-Length", str(len(reply["body"]))),
+                                *reply["headers"].items()):
                 self.send_header(name, value)
             self.end_headers()
             self.wfile.write(reply["body"])
@@ -2242,10 +2271,11 @@ def test_monitor_read_route_answers_through_the_egress_proxy(monitor_egress, fak
     sandbox proxy, so it cannot read the Monitor's journal, alerts, milestones, routing budget or task rows. The
     proxy must answer with the Monitor's status and body, sending a fresh GET of exactly that route and query and
     none of the worker's own headers (no Origin, cookie, credential or forwarding header reaches the Monitor)."""
-    response = _monitor_request(monitor_egress, (
+    request = (
         f"GET http://{authority}:{fake_monitor.port}{target} HTTP/1.1\r\nHost: {authority.lower()}:{fake_monitor.port}"
         "\r\nOrigin: http://attacker.example\r\nCookie: worker=1\r\nAuthorization: Bearer worker\r\n"
-        "X-Forwarded-For: 203.0.113.9\r\nProxy-Connection: Keep-Alive\r\n\r\n").encode())
+        "X-Forwarded-For: 203.0.113.9\r\nProxy-Connection: Keep-Alive\r\n\r\n").encode()
+    response = _monitor_request(monitor_egress, request)
     head, _, body = response.partition(b"\r\n\r\n")
     assert head.startswith(b"HTTP/1.1 200 OK\r\n") and body == fake_monitor.reply["body"], response[:300]
     assert b"X-Snapshot-Age-S: 1.500" in head and b"Set-Cookie" not in head
@@ -2256,6 +2286,19 @@ def test_monitor_read_route_answers_through_the_egress_proxy(monitor_egress, fak
     assert monitor_egress.monitor_evidence() == {
         "relayed": True, "reads": [{"route": target.partition("?")[0], "status": 200, "refused": None}],
         "overflow_count": 0}
+
+    for route, status, data, headers in (
+        ("/api/journal", 422, b'{"detail":"invalid_since"}', {}),
+        ("/api/state/routing-budget", 503, b'{"detail":"routing budget warming"}', {"Retry-After": "3"}),
+    ):
+        if target.partition("?")[0] != route:
+            continue
+        fake_monitor.reply.update(status=status, body=data, headers=headers)
+        response = _monitor_request(monitor_egress, request)
+        head, _, body = response.partition(b"\r\n\r\n")
+        assert head.startswith(f"HTTP/1.1 {status} ".encode()) and body == data
+        assert all(f"{name}: {value}".encode() in head for name, value in headers.items())
+        assert monitor_egress.monitor_evidence()["reads"][-1] == {"route": route, "status": status, "refused": None}
 
 
 _PLANT = "planted-marker-2468"
