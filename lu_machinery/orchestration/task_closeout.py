@@ -1471,8 +1471,9 @@ Related: task-lifecycle-closeout.md; takeover skill; #12844.
     evidence.add_argument(
         "--details",
         help=(
-            "JSON object. For merged closeout, test and CI rows must use the exact merge-group job --url "
-            'and a nonempty "step_names" list of successful criterion steps. Review rows record model families and verdict.'
+            "JSON object. For merged closeout, map test rows to the exact merge-group job --url "
+            'and a nonempty "step_names" list of successful criterion steps. Closeout records verified required CI '
+            "and cleanup. Review rows record model families and verdict."
         ),
     )
     evidence.add_argument("--now", help='UTC observation timestamp in ISO 8601; defaults to current UTC.')

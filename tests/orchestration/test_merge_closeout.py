@@ -933,12 +933,20 @@ def test_apply_keeps_same_tree_divergent_commit(
     assert result.ok is False
 
 
-def test_cleanup_report_keeps_criterion_eligibility_separate(bound_case, tmp_path, monkeypatch):
+def test_closeout_records_gate_and_cleanup_without_inventing_criterion_tests(bound_case, tmp_path, monkeypatch):
+    """Defect class: successful merged CI and cleanup leave typed lifecycle evidence missing."""
     from lu_machinery.orchestration import task_closeout
 
     repo = tmp_path
     ledger, observation, pull, *_ = bound_case
-    observation["github"]["issue"]["body"] = observation["github"]["issue"]["body"].replace("[x]", "[ ]")
+    issue = observation["github"]["issue"]
+    checked_body = issue["body"]
+    ledger["ac_snapshot"] = tl.build_ac_snapshot(
+        checked_body, {"AC-RUN": {"due_state": "MERGED", "required_evidence": ["test", "ci", "review", "cleanup"]}},
+        finalized_at=NOW,
+    )
+    test_evidence, = [row for row in ledger["evidence"] if row["type"] == "test"]
+    ledger["evidence"].remove(test_evidence)
     path = tl.issue_lifecycle_path(tmp_path, "org/repo", ledger["identity"]["github_issue_number"])
     tl.write_lifecycle(path, ledger)
     original = path.read_bytes()
@@ -950,6 +958,17 @@ def test_cleanup_report_keeps_criterion_eligibility_separate(bound_case, tmp_pat
     monkeypatch.setattr(mc, "_closeout_api", closeout_fixtures.closeout_reads(bound_case, repo))
     closeout_fixtures.fleet_row(monkeypatch)
 
+    incomplete = mc.run_merge_closeout(repo, 77, repo="org/repo")
+    assert incomplete.ok is True
+    missing, = incomplete.criterion_receipts
+    assert missing["criteria"][0]["missing"] == ["test"]
+    assert missing["closure_ready"] is False
+    assert path.read_bytes() == original
+
+    issue["body"] = checked_body.replace("[x]", "[ ]")
+    ledger["evidence"].append(test_evidence)
+    tl.write_lifecycle(path, ledger)
+    original = path.read_bytes()
     preview = mc.run_merge_closeout(repo, 77, repo="org/repo")
     assert preview.ok is True
     report, = mc._result_to_dict(preview)["criterion_receipts"]
@@ -966,13 +985,24 @@ def test_cleanup_report_keeps_criterion_eligibility_separate(bound_case, tmp_pat
     saved_ledger = tl.load_lifecycle(path)
     saved = saved_ledger["observation_receipts"][-1]
     assert captured["receipt_id"] == saved["id"]
-    assert saved_ledger["evidence"][:-1] == ledger["evidence"]
-    assert saved_ledger["evidence"][-1]["type"] == "ci"
+    assert saved_ledger["evidence"][:-2] == ledger["evidence"]
+    ci, cleanup = saved_ledger["evidence"][-2:]
+    assert ci["type"] == "ci"
+    assert ci["url"] == captured["run_url"]
+    assert ci["details"]["run_id"] == captured["run_id"]
+    assert cleanup["type"] == "cleanup"
+    assert all(row["details"]["merge_sha"] == captured["merge_sha"] for row in (ci, cleanup))
     assert saved["observation"]["github"]["closeout_run"]["unchecked_criteria"] == ["AC-RUN"]
 
     applied = mc.run_merge_closeout(repo, 77, repo="org/repo", apply=True)
     assert applied.ok is True
     assert applied.criterion_receipts[0]["receipt_id"] == saved["id"]
+    assert tl.load_lifecycle(path)["evidence"] == saved_ledger["evidence"]
+
+    issue["body"] = checked_body
+    ready = mc.run_merge_closeout(repo, 77, repo="org/repo", apply=True)
+    assert ready.criterion_receipts[0]["closure_ready"] is True
+    assert "mutate close-issue" in ready.criterion_receipts[0]["next_command"]
 
 
 def test_criterion_receipts_skip_non_ledger_files(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

@@ -1005,7 +1005,8 @@ def build_parser() -> argparse.ArgumentParser:
   .venv/bin/python -m {_MODULE} 123 --repo owner/name --json
   .venv/bin/python -m {_MODULE} 123 --repo-root /path/to/checkout --apply
 Outputs: Cleanup report and fresh criterion receipts for bound ledgers.
-         Apply persists receipts and deletes branches. Issue mutations are explicit.
+         Apply persists verified CI and cleanup evidence and receipts, and deletes branches.
+         Issue mutations are explicit.
 Exit codes: 0 = clean report; 1 = residual; 2 = PR state unavailable, or no checkout selected.
 Related: docs/runbooks/worktree-cleanup.md § Immediate cleanup after merge.
 """,

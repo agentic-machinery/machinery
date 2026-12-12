@@ -764,11 +764,11 @@ def merged_run_evidence(
     jobs: list[dict[str, Any]],
     now: str,
 ) -> tuple[dict[str, Any], dict[str, Any]]:
-    """Derive CI receipts only from explicitly mapped, executed job steps.
+    """Derive delivery evidence from the verified run and live cleanup.
 
-    Existing typed test/CI rows map by their exact job URL and details.step_names.
-    The immutable AC policy decides evidence kinds; no check can supply product,
-    deployment, review, checkout history or author/reviewer attestation.
+    Criterion tests still map by their exact job URL and details.step_names.
+    The frozen AC policy decides evidence kinds. The gate and cleanup cannot
+    supply test, behavior, deployment, review or author/reviewer attestation.
     """
     updated = tl.validate_lifecycle(ledger)
     repository = updated["identity"]["repository"]
@@ -826,10 +826,20 @@ def merged_run_evidence(
             or not _matches_repository_url(job.get("html_url"), repository, f"actions/runs/{run_id}/job/{job_id}")
         ):
             raise ObservationRefusal("CLOSEOUT_JOB_RUN_MISMATCH")
+    required_jobs = []
     for name in updated["required_checks"]:
         required = [job for job in jobs if job.get("name") == name]
         if not required or not all(_execution_succeeded(job, merged_at=merged_at, not_before=run["run_started_at"]) for job in required):
             raise ObservationRefusal("CLOSEOUT_REQUIRED_CHECK_NOT_EXECUTED")
+        required_jobs.extend(required)
+    ci_details = {
+        "run_id": run_id, "run_attempt": attempt, "merge_sha": merge,
+        "required_job_ids": sorted(job["id"] for job in required_jobs),
+    }
+    cleanup = {key: observation["local"].get(key) for key in (
+        "worktree_present", "local_branch_present", "remote_branch_present",
+    )}
+    cleanup_residual = any(present is not False for present in cleanup.values())
 
     execution = {
         "pull": {
@@ -865,6 +875,10 @@ def merged_run_evidence(
         if record["id"] not in valid_ids:
             continue
         kind = record["type"]
+        if (kind == "ci" and required_jobs and record["details"] == ci_details
+                and _matches_repository_url(record["url"], repository, f"actions/runs/{run_id}")):
+            valid.setdefault(record["ac_id"], set()).add(kind)
+            continue
         if kind in {"test", "ci"}:
             names = record["details"].get("step_names")
             # Evidence recorded before a transfer names the other baked slug of the same job URL.
@@ -896,27 +910,23 @@ def merged_run_evidence(
         if not criterion["applicable"] or tl.STATE_RANK[criterion["due_state"]] > tl.STATE_RANK["CLEANED_UP"]:
             continue
         ac_id = criterion["id"]
-        executed = mapped.get(ac_id, [])
-        # An existing criterion-specific test mapping may supply CI execution,
-        # but can never supply another required evidence kind.
-        if executed and "ci" in criterion["required_evidence"] and "ci" not in valid.get(ac_id, set()):
-            source = executed[0]
-            updated, evidence = tl.add_evidence(
-                updated, ac_id=ac_id, evidence_type="ci", summary="Exact merged-run execution of mapped criterion steps",
-                url=source["url"], commit=head, recorded_at=now,
-                details={"step_names": source["step_names"], "source_evidence_id": source["evidence_id"],
-                         "run_id": run_id, "run_attempt": attempt, "merge_sha": merge,
-                         "execution_sha256": tl.digest(execution)},
+        required_types = set(criterion["required_evidence"])
+        valid_types = valid.setdefault(ac_id, set())
+        if required_jobs and "ci" in required_types - valid_types:
+            updated, _ = tl.add_evidence(
+                updated, ac_id=ac_id, evidence_type="ci", summary="Verified required merge-group CI checks",
+                url=run_url, commit=head, recorded_at=now, details=ci_details,
             )
-            valid.setdefault(ac_id, set()).add("ci")
-            executed.append({**source, "type": "ci", "evidence_id": evidence["id"]})
-        missing = sorted(set(criterion["required_evidence"]) - valid.get(ac_id, set()))
-        criteria.append({"ac_id": ac_id, "passed": not missing, "missing": missing, "executed": executed})
+            valid_types.add("ci")
+        if not cleanup_residual and "cleanup" in required_types - valid_types:
+            updated, _ = tl.add_evidence(
+                updated, ac_id=ac_id, evidence_type="cleanup", summary="Verified merged PR worktree and branches are gone",
+                url=pull["html_url"], commit=head, recorded_at=now, details={"merge_sha": merge, **cleanup},
+            )
+            valid_types.add("cleanup")
+        missing = sorted(required_types - valid_types)
+        criteria.append({"ac_id": ac_id, "passed": not missing, "missing": missing, "executed": mapped.get(ac_id, [])})
     evaluation = tl.evaluate(updated, observation)
-    cleanup = observation["local"]
-    cleanup_residual = any(cleanup.get(key, True) for key in (
-        "worktree_present", "local_branch_present", "remote_branch_present",
-    ))
     report = {
         "observed_at": observation["observed_at"],
         "repository": repository, "issue": updated["identity"]["github_issue_number"], "pr": pr_number,
@@ -937,9 +947,9 @@ def merged_run_evidence(
             report["next_mutation"] = "sync-acs"
         elif github["issue"].get("state") == "OPEN":
             report["next_mutation"] = "close-issue"
-    if any({"test", "ci"}.intersection(item["missing"]) for item in criteria):
+    if any("test" in item["missing"] for item in criteria):
         report["execution_required"] = (
-            "For each missing test or CI proof, use task_closeout add-evidence with the current PR head, "
+            "For each missing test proof, use task_closeout add-evidence with the current PR head, "
             "the exact successful job URL from run_url, and details.step_names naming the successful criterion steps."
         )
     github["closeout_run"] = report
