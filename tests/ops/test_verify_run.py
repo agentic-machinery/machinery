@@ -12,6 +12,7 @@ import zipfile
 from contextlib import closing
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from urllib.parse import parse_qs, urlsplit
 
 import pytest
 
@@ -449,8 +450,7 @@ class _HomeFixtureServer:
         self.probe_headers: list[str | None] = []
         self._alerts_count = 0
         self._lock = threading.Lock()
-        self._overlap_second_seen = threading.Event()
-        self._overlap_second_sent = threading.Event()
+        self._overlap_new_acked = threading.Event()
         self._server: ThreadingHTTPServer | None = None
         self._thread: threading.Thread | None = None
 
@@ -459,7 +459,9 @@ class _HomeFixtureServer:
 
         class _PageHandler(BaseHTTPRequestHandler):
             def do_GET(self) -> None:
-                path = self.path.split("?", 1)[0]
+                parsed = urlsplit(self.path)
+                path = parsed.path
+                query = parse_qs(parsed.query)
                 with owner._lock:
                     owner.hits.append(path)
                     owner.probe_headers.append(self.headers.get("X-LU-Probe"))
@@ -474,22 +476,25 @@ class _HomeFixtureServer:
                 if path == "/":
                     self._send(200, "text/html; charset=utf-8", owner.product_html)
                     return
+                if path == "/api/ops/v1/ack":
+                    if query.get("req") == ["3"]:
+                        owner._overlap_new_acked.set()
+                    self._send(200, "application/json", b'{"acked":true}')
+                    return
                 if path == "/api/ops/v1/alerts":
+                    req_tag = query.get("req", [""])[0]
+                    if owner.overlap_payloads is not None and req_tag in ("2", "3"):
+                        old_doc, new_doc = owner.overlap_payloads
+                        if req_tag == "2":
+                            # Hold browser-sequenced req=2 until the page confirms it rendered req=3.
+                            owner._overlap_new_acked.wait(timeout=5.0)
+                            self._send(200, "application/json", json.dumps(old_doc).encode("utf-8"))
+                            return
+                        self._send(200, "application/json", json.dumps(new_doc).encode("utf-8"))
+                        return
                     with owner._lock:
                         owner._alerts_count += 1
                         call_num = owner._alerts_count
-                    if owner.overlap_payloads is not None and call_num in (2, 3):
-                        old_doc, new_doc = owner.overlap_payloads
-                        if call_num == 2:
-                            # Hold the older refresh request until the newer request has been sent.
-                            owner._overlap_second_seen.wait(timeout=5.0)
-                            owner._overlap_second_sent.wait(timeout=5.0)
-                            self._send(200, "application/json", json.dumps(old_doc).encode("utf-8"))
-                            return
-                        owner._overlap_second_seen.set()
-                        self._send(200, "application/json", json.dumps(new_doc).encode("utf-8"))
-                        owner._overlap_second_sent.set()
-                        return
                     status = (
                         owner.refresh_alerts_status
                         if owner.refresh_alerts_status is not None and call_num >= 2
@@ -528,8 +533,7 @@ class _HomeFixtureServer:
         return f"http://127.0.0.1:{self._server.server_port}"
 
     def __exit__(self, exc_type: object, exc: object, tb: object) -> None:
-        self._overlap_second_seen.set()
-        self._overlap_second_sent.set()
+        self._overlap_new_acked.set()
         if self._server is not None:
             self._server.shutdown()
             self._server.server_close()
@@ -613,9 +617,11 @@ def test_pages_cli_passes_both_fixture_homes_with_valid_zero_and_safe_diagnostic
         ("duplicate", "duplicate_row", "alert:HighLoad", "title", False),
         ("blank", "blank_cell", "alert:HighLoad", "title", False),
         ("hidden", "hidden_cell", "alert:HighLoad", "title", False),
+        ("ancestor-clipped", "hidden_cell", "alert:HighLoad", "title", False),
         ("known-to-unknown", "known_to_unknown", "alert:HighLoad", "title", False),
         ("zero-to-empty", "zero_to_empty", "pool:claude-a", "blocked_count", False),
         ("stale-boundary", "stale_boundary", "alerts", "freshness", False),
+        ("never-ready", "page_timeout", "alert:HighLoad", "title", True),
         ("missing-source", "missing_source", "pool:claude-a", "weekly_left", True),
     ],
 )
@@ -632,7 +638,33 @@ def test_pages_detects_each_dom_and_source_defect_with_exact_coordinates(
     manifest_doc = _load_fixture_manifest()
     specs, budgets, _policy = verify_pages.parse_manifest(manifest_doc)
     machinery_spec = specs[0]
-    if fault == "missing-source":
+    if fault == "ancestor-clipped":
+        machinery_spec = verify_pages.PageFactSpec(
+            application=machinery_spec.application,
+            page=machinery_spec.page,
+            template=machinery_spec.template,
+            ready_selector=machinery_spec.ready_selector,
+            facts=tuple(
+                verify_pages.FactExpectation(
+                    row=f.row,
+                    fact=f.fact,
+                    source_endpoint=f.source_endpoint,
+                    source_pointer=f.source_pointer,
+                    row_selector=f.row_selector,
+                    cell_selector="[data-fact='title']" if f.fact == "title" else f.cell_selector,
+                    value_type=f.value_type,
+                    enum_map=f.enum_map,
+                    allow_unknown=f.allow_unknown,
+                    freshness=f.freshness,
+                    format_template=f.format_template,
+                    expected_status=f.expected_status,
+                )
+                for f in machinery_spec.facts
+            ),
+            budgets=machinery_spec.budgets,
+            source_fixtures=machinery_spec.source_fixtures,
+        )
+    if fault in ("missing-source", "never-ready"):
         budgets = verify_pages.PageBudgets(
             total_s=10.0, per_page_s=5.0, settle_s=0.4, max_redirects=2, max_response_bytes=1_048_576
         )
@@ -775,6 +807,34 @@ def test_pages_detects_failed_refresh_and_stale_response_overwrite_vs_controls(
     assert bad_title["reason_code"] == "failed_refresh"
     assert bad_title["status"] == 503
 
+    # Missing refresh button, no-request refresh click, and initial mismatch healed by refresh all fail.
+    missing_btn_spec = verify_pages.PageFactSpec(
+        application=base_spec.application,
+        page=base_spec.page,
+        template=base_spec.template,
+        ready_selector=base_spec.ready_selector,
+        facts=base_spec.facts,
+        budgets=budgets,
+        refresh=verify_pages.RefreshAction(click_selector="#does-not-exist", repeat_clicks=1, wait_endpoints=("/api/ops/v1/alerts",)),
+    )
+    with _HomeFixtureServer() as srv_nobtn:
+        nobtn_res = verify_run.run(["pages"], base_url=srv_nobtn.base_url, pages_specs=[missing_btn_spec], pages_budgets=budgets)
+    assert nobtn_res["ok"] is False
+    assert next(c for c in nobtn_res["areas"][0]["checks"] if c["row"] == "alert:HighLoad" and c["fact"] == "title")["reason_code"] == "failed_refresh"
+
+    short_budgets = verify_pages.PageBudgets(
+        total_s=10.0, per_page_s=5.0, settle_s=0.4, max_redirects=2, max_response_bytes=1_048_576
+    )
+    with _HomeFixtureServer(machinery_fault="no-refresh-fetch") as srv_nofetch:
+        nofetch_res = verify_run.run(["pages"], base_url=srv_nofetch.base_url, pages_specs=[refresh_spec], pages_budgets=short_budgets, page_budget_s=5.0)
+    assert nofetch_res["ok"] is False
+    assert next(c for c in nofetch_res["areas"][0]["checks"] if c["row"] == "alert:HighLoad" and c["fact"] == "title")["reason_code"] == "failed_refresh"
+
+    with _HomeFixtureServer(machinery_fault="initial-mismatch-healed-on-refresh") as srv_healed:
+        healed_res = verify_run.run(["pages"], base_url=srv_healed.base_url, pages_specs=[refresh_spec], pages_budgets=budgets)
+    assert healed_res["ok"] is False
+    assert next(c for c in healed_res["areas"][0]["checks"] if c["row"] == "alert:HighLoad" and c["fact"] == "title")["reason_code"] == "value_mismatch"
+
     # Paired overlapping-refresh control (guarded page passes) vs buggy page (old response overwrites newer).
     overlap_spec = verify_pages.PageFactSpec(
         application=base_spec.application,
@@ -869,10 +929,33 @@ def test_pages_enforces_loopback_redirects_and_redirect_limits(monkeypatch: pyte
     loop_nav = next(c for c in loop_res["areas"][0]["checks"] if c["fact"] == "_navigation")
     assert loop_nav["reason_code"] == "redirect_limit_exceeded"
 
-    # Non-loopback base URL fails closed immediately without launching a browser.
-    remote_res = verify_run.run(["pages"], base_url="http://example.invalid:8765", pages_specs=[base_spec], pages_budgets=budgets)
+    # Non-loopback or credential-bearing base URL fails closed immediately without echoing userinfo.
+    cred_marker = "userinfo-marker-xyz"
+    auth_url = "".join(("http", "://", "alice", ":", cred_marker, "@", "127.0.0.1:8765"))
+    remote_res = verify_run.run(
+        ["pages"], base_url=auth_url, pages_specs=[base_spec], pages_budgets=budgets
+    )
     assert remote_res["ok"] is False
     assert remote_res["areas"][0]["checks"][0]["reason_code"] == "non_loopback_navigation"
+    assert remote_res["areas"][0]["base_url"] is None
+    assert cred_marker not in json.dumps(remote_res)
+
+    # Malformed nonnumeric loopback port produces a typed JSON failure receipt rather than ValueError.
+    bad_port_res = verify_run.run(
+        ["pages"], base_url="http://127.0.0.1:notaport", pages_specs=[base_spec], pages_budgets=budgets
+    )
+    assert bad_port_res["ok"] is False
+    assert bad_port_res["areas"][0]["checks"][0]["reason_code"] == "non_loopback_navigation"
+    assert bad_port_res["areas"][0]["base_url"] is None
+
+    # Child WebWorker target trying to leave loopback is blocked by browser-wide egress + Target.setAutoAttach.
+    with _HomeFixtureServer(machinery_fault="worker-egress") as worker_srv:
+        worker_res = verify_run.run(
+            ["pages"], base_url=worker_srv.base_url, pages_specs=[base_spec], pages_budgets=budgets
+        )
+    assert worker_res["ok"] is False
+    worker_nav = next(c for c in worker_res["areas"][0]["checks"] if c["fact"] == "_navigation")
+    assert worker_nav["reason_code"] == "non_loopback_navigation"
 
 
 def test_pages_contract_failures_and_full_coverage_activation_interface(
@@ -974,6 +1057,59 @@ def test_pages_contract_failures_and_full_coverage_activation_interface(
     assert cov_gap["areas"][0]["counts"]["unobserved"] == 1
     assert any(c["reason_code"] == "uncovered_contract_page" and c["page"] == "/fleet" for c in cov_gap["areas"][0]["checks"])
     assert cov_exempt["ok"] is True
+
+    # 6. Mixed matching + unmatched --page selection reports every missing requested page as an unobserved gap.
+    with _HomeFixtureServer() as srv_sel:
+        sel_res = verify_run.run(
+            ["pages"],
+            base_url=srv_sel.base_url,
+            pages_specs=[machinery_spec],
+            pages_budgets=budgets,
+            pages_selected=["/machinery", "/nonexistent-page"],
+        )
+    assert sel_res["ok"] is False
+    assert sel_res["areas"][0]["counts"]["unobserved"] == 1
+    assert any(
+        c["page"] == "/nonexistent-page" and c["reason_code"] == "missing_source" and c["outcome"] == "unobserved"
+        for c in sel_res["areas"][0]["checks"]
+    )
+
+    # 7. CLI budget overrides take precedence over manifest per-page budgets and bound browser startup.
+    tiny_budget_res = verify_run.run(
+        ["pages"],
+        base_url="http://127.0.0.1:8765",
+        pages_specs=[machinery_spec],
+        pages_budgets=budgets,
+        page_budget_s=0.001,
+        pages_total_budget_s=0.001,
+    )
+    assert tiny_budget_res["ok"] is False
+    assert tiny_budget_res["areas"][0]["budgets"]["per_page_s"] == 0.001
+    assert tiny_budget_res["areas"][0]["budgets"]["total_s"] == 0.001
+    assert any(c["reason_code"] in ("budget_exceeded", "page_timeout") for c in tiny_budget_res["areas"][0]["checks"])
+
+    # 8. Malformed JSON booleans ("false" string), out-of-float-range integers, and over-digit JSON fail closed.
+    bad_bool_doc = json.loads(json.dumps(manifest_doc))
+    bad_bool_doc["coverage"]["expect_product"] = "false"
+    bad_bool_path = tmp_path / "bad-bool.json"
+    bad_bool_path.write_text(json.dumps(bad_bool_doc), encoding="utf-8")
+    res_bad_bool = verify_run.run(["pages"], base_url="http://127.0.0.1:8765", pages_manifest=bad_bool_path)
+    assert res_bad_bool["ok"] is False
+    assert res_bad_bool["areas"][0]["checks"][0]["reason_code"] == "invalid_manifest"
+
+    huge_budget_path = tmp_path / "huge-budget.json"
+    huge_doc = json.loads(json.dumps(manifest_doc))
+    huge_doc["budgets"]["per_page_s"] = 10**400
+    huge_budget_path.write_text(json.dumps(huge_doc), encoding="utf-8")
+    res_huge = verify_run.run(["pages"], base_url="http://127.0.0.1:8765", pages_manifest=huge_budget_path)
+    assert res_huge["ok"] is False
+    assert res_huge["areas"][0]["checks"][0]["reason_code"] == "invalid_budget"
+
+    huge_digits_path = tmp_path / "huge-digits.json"
+    huge_digits_path.write_text('{"schema_version":"verify-pages-manifest.v1","x":' + ("9" * 5000) + "}", encoding="utf-8")
+    res_digits = verify_run.run(["pages"], base_url="http://127.0.0.1:8765", pages_manifest=huge_digits_path)
+    assert res_digits["ok"] is False
+    assert res_digits["areas"][0]["checks"][0]["reason_code"] == "invalid_manifest"
 
 
 def test_api_only_behavior_requests_and_budgets_remain_unchanged() -> None:

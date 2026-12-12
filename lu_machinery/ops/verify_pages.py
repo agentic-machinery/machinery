@@ -146,7 +146,13 @@ class PageBudgets:
             val = getattr(self, name)
             if val is None:
                 raise PageVerifyError("missing_budget", f"missing budget field {name}")
-            if isinstance(val, bool) or not isinstance(val, (int, float)) or not math.isfinite(val) or val <= 0:
+            if isinstance(val, bool) or not isinstance(val, (int, float)):
+                raise PageVerifyError("invalid_budget", f"budget {name} must be a finite positive number")
+            try:
+                fval = float(val)
+            except OverflowError as exc:
+                raise PageVerifyError("invalid_budget", f"budget {name} out of float range") from exc
+            if not math.isfinite(fval) or fval <= 0:
                 raise PageVerifyError("invalid_budget", f"budget {name} must be a finite positive number")
         for name in ("max_redirects", "max_response_bytes"):
             val = getattr(self, name)
@@ -297,6 +303,9 @@ class ObservedPage:
     refresh_cells: tuple[DomCellObservation, ...] | None = None
     blocked_requests: tuple[BlockedRequest, ...] = ()
     redirect_count: int = 0
+    initial_settled: bool = True
+    refresh_clicked: bool = False
+    refresh_settled: bool = True
     error_code: str = ""
     error_detail: str = ""
 
@@ -318,15 +327,44 @@ class BrowserAdapter(Protocol):
 
 def require_loopback_http(url: str) -> tuple[str, int, str]:
     """Validate an ``http`` loopback URL with no credentials."""
-    parts = urlsplit(url)
-    host = parts.hostname
+    if not isinstance(url, str):
+        raise PageVerifyError("non_loopback_navigation", "URL must be an http loopback origin")
+    try:
+        parts = urlsplit(url)
+        host = parts.hostname
+        port = parts.port or 80
+    except ValueError as exc:
+        raise PageVerifyError("non_loopback_navigation", "URL must be a valid http loopback origin") from exc
     if parts.scheme != "http" or host not in _LOOPBACK or parts.username or parts.password:
         raise PageVerifyError("non_loopback_navigation", "URL must be an http loopback origin")
-    port = parts.port or 80
     path = parts.path or "/"
     if parts.query:
         path = f"{path}?{parts.query}"
     return host, port, path
+
+
+def _safe_origin(host: str, port: int) -> str:
+    formatted_host = f"[{host}]" if ":" in host else host
+    return f"http://{formatted_host}:{port}"
+
+
+def _require_bool(raw: Mapping[str, Any], key: str, *, default: bool, label: str) -> bool:
+    if key not in raw:
+        return default
+    val = raw[key]
+    if not isinstance(val, bool):
+        raise PageVerifyError("invalid_manifest", f"{label}.{key} must be a boolean")
+    return val
+
+
+def _finite_float(val: Any) -> float | None:
+    if isinstance(val, bool) or not isinstance(val, (int, float)):
+        return None
+    try:
+        fval = float(val)
+    except OverflowError:
+        return None
+    return fval if math.isfinite(fval) else None
 
 
 def _is_allowed_browser_url(url: str) -> bool:
@@ -340,7 +378,10 @@ def _is_allowed_browser_url(url: str) -> bool:
 
 
 def _url_path_and_query(url: str) -> tuple[str, str]:
-    parts = urlsplit(url)
+    try:
+        parts = urlsplit(url)
+    except ValueError:
+        return "", ""
     path = parts.path or "/"
     full = f"{path}?{parts.query}" if parts.query else path
     return path, full
@@ -372,15 +413,10 @@ def _parse_freshness(raw: Any) -> FreshnessSpec | None:
     if not isinstance(raw, Mapping):
         raise PageVerifyError("invalid_manifest", "freshness must be an object")
     age_pointer = raw.get("age_pointer")
-    stale_after_s = raw.get("stale_after_s")
+    stale_after_s = _finite_float(raw.get("stale_after_s"))
     if not isinstance(age_pointer, str) or not age_pointer:
         raise PageVerifyError("invalid_manifest", "freshness.age_pointer must be a non-empty string")
-    if (
-        isinstance(stale_after_s, bool)
-        or not isinstance(stale_after_s, (int, float))
-        or not math.isfinite(stale_after_s)
-        or stale_after_s < 0
-    ):
+    if stale_after_s is None or stale_after_s < 0:
         raise PageVerifyError("invalid_manifest", "freshness.stale_after_s must be finite and >= 0")
     raw_stale_markers = raw.get("stale_markers", ["stale"])
     raw_fresh_markers = raw.get("fresh_markers", ["updated", "fresh", "ok"])
@@ -390,12 +426,12 @@ def _parse_freshness(raw: Any) -> FreshnessSpec | None:
         raise PageVerifyError("invalid_manifest", "freshness.fresh_markers must be a list of strings")
     return FreshnessSpec(
         age_pointer=age_pointer,
-        stale_after_s=float(stale_after_s),
+        stale_after_s=stale_after_s,
         stale_flag_pointer=str(raw.get("stale_flag_pointer", "")),
         stale_attr=str(raw.get("stale_attr", "stale")),
         stale_markers=tuple(raw_stale_markers),
         fresh_markers=tuple(raw_fresh_markers),
-        inclusive=bool(raw.get("inclusive", False)),
+        inclusive=_require_bool(raw, "inclusive", default=False, label="freshness"),
     )
 
 
@@ -475,7 +511,7 @@ def parse_manifest(
                     cell_selector=str(rf["cell_selector"]),
                     value_type=vtype,
                     enum_map=MappingProxyType({str(k): str(v) for k, v in raw_enum.items()}),
-                    allow_unknown=bool(rf.get("allow_unknown", False)),
+                    allow_unknown=_require_bool(rf, "allow_unknown", default=False, label="fact"),
                     freshness=_parse_freshness(rf.get("freshness")),
                     format_template=fmt,
                     expected_status=exp_status,
@@ -524,7 +560,7 @@ def parse_manifest(
         raise PageVerifyError("invalid_manifest", "coverage.exempt_pages must map page paths to strings")
     policy = CoveragePolicy(
         mode=mode,
-        expect_product=bool(raw_cov.get("expect_product", False)),
+        expect_product=_require_bool(raw_cov, "expect_product", default=False, label="coverage"),
         expected_product_application=str(raw_cov.get("expected_product_application", "product")),
         expected_product_pages=tuple(raw_exp_pages),
         selected_pages=tuple(raw_sel_pages),
@@ -543,7 +579,7 @@ def load_manifest(path: Path) -> tuple[tuple[PageFactSpec, ...], PageBudgets, Co
         raise PageVerifyError("invalid_manifest", "page manifest exceeds size limit")
     try:
         document = json_depth.loads(raw.decode("utf-8"), max_depth=512)
-    except (UnicodeDecodeError, json.JSONDecodeError, RecursionError) as exc:
+    except (UnicodeDecodeError, ValueError, RecursionError) as exc:
         raise PageVerifyError("invalid_manifest", "page manifest is not valid JSON") from exc
     return parse_manifest(document)
 
@@ -642,18 +678,24 @@ class _LoopbackWebSocket:
     """Minimal RFC 6455 client restricted to loopback DevTools endpoints."""
 
     def __init__(self, ws_url: str, *, deadline: float, max_message_bytes: int = DEFAULT_MAX_WS_MESSAGE_BYTES) -> None:
-        parts = urlsplit(ws_url)
-        if parts.scheme != "ws" or parts.hostname != "127.0.0.1" or not parts.port:
+        try:
+            parts = urlsplit(ws_url)
+            ws_port = parts.port
+        except ValueError as exc:
+            raise PageVerifyError("browser_error", "DevTools URL is malformed") from exc
+        if parts.scheme != "ws" or parts.hostname != "127.0.0.1" or not ws_port:
             raise PageVerifyError("browser_error", "DevTools URL is not loopback")
         self._max_bytes = max_message_bytes
-        remaining = max(0.05, deadline - time.monotonic())
-        self._sock = socket.create_connection(("127.0.0.1", parts.port), timeout=remaining)
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise PageVerifyError("budget_exceeded", "total budget exhausted before DevTools connect")
+        self._sock = socket.create_connection(("127.0.0.1", ws_port), timeout=remaining)
         self._buf = bytearray()
         key = base64.b64encode(os.urandom(16)).decode("ascii")
         path = parts.path or "/"
         req = (
             f"GET {path} HTTP/1.1\r\n"
-            f"Host: 127.0.0.1:{parts.port}\r\n"
+            f"Host: 127.0.0.1:{ws_port}\r\n"
             "Upgrade: websocket\r\n"
             "Connection: Upgrade\r\n"
             f"Sec-WebSocket-Key: {key}\r\n"
@@ -758,8 +800,20 @@ class _LoopbackWebSocket:
 
 
 _DOM_MEASURE_JS = """(facts) => {
+  function isClipping(cs) {
+    const ov = [cs.overflow, cs.overflowX, cs.overflowY];
+    return ov.some(v => v === "hidden" || v === "clip" || v === "scroll" || v === "auto")
+      || (cs.clip && cs.clip !== "auto")
+      || (cs.clipPath && cs.clipPath !== "none");
+  }
   function isVisible(el, rawText) {
     if (!el || !el.isConnected) return false;
+    const rect = el.getBoundingClientRect();
+    let visLeft = rect.left;
+    let visRight = rect.right;
+    let visTop = rect.top;
+    let visBottom = rect.bottom;
+    const hasText = rawText.trim().length > 0;
     let node = el;
     while (node && node.nodeType === 1) {
       if (node.hidden) return false;
@@ -768,16 +822,25 @@ _DOM_MEASURE_JS = """(facts) => {
       const cs = window.getComputedStyle(node);
       if (!cs || cs.display === "none" || cs.visibility === "hidden" || cs.visibility === "collapse") return false;
       if (parseFloat(cs.opacity) === 0) return false;
+      if (node !== el && isClipping(cs)) {
+        const aRect = node.getBoundingClientRect();
+        if (aRect.width <= 0 || aRect.height <= 0) return false;
+        visLeft = Math.max(visLeft, aRect.left);
+        visRight = Math.min(visRight, aRect.right);
+        visTop = Math.max(visTop, aRect.top);
+        visBottom = Math.min(visBottom, aRect.bottom);
+        if (hasText && (visRight <= visLeft || visBottom <= visTop)) return false;
+      }
       node = node.parentElement;
     }
-    const rect = el.getBoundingClientRect();
     const cs = window.getComputedStyle(el);
-    if (rect.width <= 1 && rect.height <= 1 && (cs.overflow === "hidden" || cs.clip !== "auto" || cs.clipPath !== "none")) {
+    if (rect.width <= 1 && rect.height <= 1 && isClipping(cs)) {
       return false;
     }
-    if (rawText.trim().length > 0) {
+    if (hasText) {
       if (rect.width <= 0 || rect.height <= 0) return false;
-      if (rect.right <= 0 || rect.bottom <= 0) return false;
+      if (visRight <= visLeft || visBottom <= visTop) return false;
+      if (visRight <= 0 || visBottom <= 0) return false;
     }
     return true;
   }
@@ -818,12 +881,30 @@ def _drain_stream(stream: Any) -> None:
         pass
 
 
-class ChromeCdpAdapter:
-    """Real headless Chrome CDP driver enforcing loopback-only requests and redirects."""
+_PROXY_ENV_KEYS = frozenset({"HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY", "http_proxy", "https_proxy", "all_proxy", "no_proxy"})
+_TEARDOWN_GRACE_S = 0.5
 
-    def __init__(self, *, browser_bin: str | None = None, startup_timeout_s: float = 15.0) -> None:
+
+class ChromeCdpAdapter:
+    """Real sandboxed headless Chrome CDP driver with process-wide loopback egress restriction.
+
+    Enforces loopback-only traffic across all targets/workers via Chrome's
+    host-resolver rules, blackhole proxy for non-loopback destinations, scrubbed
+    proxy environment, and CDP ``Fetch.enable`` + ``Target.setAutoAttach``.
+    Startup is bounded by the run's total deadline; process teardown uses a
+    bounded ``_TEARDOWN_GRACE_S`` SIGTERM/SIGKILL grace window.
+    """
+
+    def __init__(
+        self,
+        *,
+        browser_bin: str | None = None,
+        startup_timeout_s: float = 15.0,
+        deadline: float | None = None,
+    ) -> None:
         self._browser_bin = browser_bin or _find_browser_binary()
         self._startup_timeout_s = startup_timeout_s
+        self._startup_deadline = deadline
         self._tmp: tempfile.TemporaryDirectory[str] | None = None
         self._proc: subprocess.Popen[bytes] | None = None
         self._ws: _LoopbackWebSocket | None = None
@@ -833,27 +914,41 @@ class ChromeCdpAdapter:
     def __enter__(self) -> ChromeCdpAdapter:
         if not self._browser_bin:
             raise PageVerifyError("browser_unavailable", "headless browser binary not found")
+        now = time.monotonic()
+        deadline = now + self._startup_timeout_s
+        if self._startup_deadline is not None:
+            deadline = min(deadline, self._startup_deadline)
+        if deadline <= now:
+            raise PageVerifyError("budget_exceeded", "total budget exhausted before browser startup")
         tmp_base = "/tmp" if Path("/tmp").is_dir() and len(tempfile.gettempdir()) > 40 else None
         self._tmp = tempfile.TemporaryDirectory(dir=tmp_base, prefix="lu_vp_")
         udir = Path(self._tmp.name) / "u"
         env = {
-            **os.environ,
-            "TMPDIR": self._tmp.name,
-            "XDG_CONFIG_HOME": self._tmp.name,
-            "XDG_CACHE_HOME": self._tmp.name,
+            k: v
+            for k, v in os.environ.items()
+            if k not in _PROXY_ENV_KEYS
         }
+        env.update(
+            {
+                "TMPDIR": self._tmp.name,
+                "XDG_CONFIG_HOME": self._tmp.name,
+                "XDG_CACHE_HOME": self._tmp.name,
+            }
+        )
         try:
             self._proc = subprocess.Popen(  # nosemgrep: python.lang.security.audit.dangerous-subprocess-use-audit
                 [
                     self._browser_bin,
                     "--headless=new",
                     "--disable-gpu",
-                    "--no-sandbox",
                     "--disable-background-networking",
                     "--disable-component-update",
                     "--disable-sync",
                     "--no-first-run",
                     "--no-default-browser-check",
+                    "--host-resolver-rules=MAP * ~NOTFOUND , EXCLUDE 127.0.0.1 , EXCLUDE localhost , EXCLUDE ::1",
+                    "--proxy-server=http://127.0.0.1:0",
+                    "--proxy-bypass-list=127.0.0.1;localhost;[::1]",
                     f"--user-data-dir={udir}",
                     "--remote-debugging-port=0",
                 ],
@@ -864,14 +959,16 @@ class ChromeCdpAdapter:
             )
         except OSError as exc:
             self.__exit__(None, None, None)
-            raise PageVerifyError("browser_unavailable", "failed to launch headless browser") from exc
+            raise PageVerifyError("browser_unavailable", "failed to launch sandboxed headless browser") from exc
 
-        deadline = time.monotonic() + self._startup_timeout_s
         ws_url = self._read_devtools_url(deadline)
         if self._proc.stderr is not None:
             threading.Thread(target=_drain_stream, args=(self._proc.stderr,), daemon=True).start()
         try:
             self._ws = _LoopbackWebSocket(ws_url, deadline=deadline)
+        except TimeoutError as exc:
+            self.__exit__(None, None, None)
+            raise PageVerifyError("budget_exceeded", "total budget exhausted during browser startup") from exc
         except Exception:
             self.__exit__(None, None, None)
             raise
@@ -882,10 +979,15 @@ class ChromeCdpAdapter:
         fd = self._proc.stderr.fileno()
         buf = b""
         pattern = re.compile(rb"DevTools listening on (ws://127\.0\.0\.1:\d+/devtools/browser/\S+)")
-        while time.monotonic() < deadline:
-            remaining = max(0.01, deadline - time.monotonic())
+        timed_out = False
+        while True:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                timed_out = True
+                break
             ready, _, _ = select.select([fd], [], [], remaining)
             if not ready:
+                timed_out = True
                 break
             chunk = os.read(fd, 4096)
             if not chunk:
@@ -895,7 +997,9 @@ class ChromeCdpAdapter:
             if match:
                 return match.group(1).decode("ascii")
         self.__exit__(None, None, None)
-        raise PageVerifyError("browser_error", "headless browser did not expose loopback DevTools")
+        if timed_out:
+            raise PageVerifyError("budget_exceeded", "total budget exhausted waiting for browser DevTools")
+        raise PageVerifyError("browser_unavailable", "sandboxed headless browser exited before exposing DevTools")
 
     def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
         if self._ws is not None:
@@ -904,11 +1008,11 @@ class ChromeCdpAdapter:
         if self._proc is not None:
             try:
                 os.killpg(self._proc.pid, signal.SIGTERM)
-                self._proc.wait(timeout=3)
+                self._proc.wait(timeout=_TEARDOWN_GRACE_S)
             except (OSError, subprocess.TimeoutExpired):
                 try:
                     os.killpg(self._proc.pid, signal.SIGKILL)
-                    self._proc.wait(timeout=2)
+                    self._proc.wait(timeout=_TEARDOWN_GRACE_S)
                 except (OSError, subprocess.TimeoutExpired):
                     pass
             self._proc = None
@@ -938,7 +1042,7 @@ class ChromeCdpAdapter:
             raw = self._ws.recv_text(deadline=deadline)
             try:
                 msg = json_depth.loads(raw, max_depth=512)
-            except (json.JSONDecodeError, RecursionError) as exc:
+            except (ValueError, RecursionError) as exc:
                 raise PageVerifyError("browser_error", "DevTools frame was not valid JSON") from exc
             if not isinstance(msg, dict):
                 raise PageVerifyError("browser_error", "DevTools frame was not a JSON object")
@@ -964,7 +1068,7 @@ class ChromeCdpAdapter:
             return False
         try:
             msg = json_depth.loads(raw, max_depth=512)
-        except (json.JSONDecodeError, RecursionError) as exc:
+        except (ValueError, RecursionError) as exc:
             raise PageVerifyError("browser_error", "DevTools event was not valid JSON") from exc
         if isinstance(msg, dict) and "method" in msg:
             on_event(msg)
@@ -1001,6 +1105,7 @@ class ChromeCdpAdapter:
 
         target_id: str | None = None
         session_id: str | None = None
+        child_sessions: set[str] = set()
         blocked: list[BlockedRequest] = []
         seen_network_ids: set[str] = set()
         redirect_counts: dict[str, int] = {}
@@ -1024,11 +1129,24 @@ class ChromeCdpAdapter:
         def handle_event(msg: dict[str, Any]) -> None:
             nonlocal total_redirects, start_seq, arrival_seq, load_fired, nav_failed
             nonlocal document_request_id, document_status, final_url
-            if session_id is not None and msg.get("sessionId") != session_id:
-                return
+            msg_sid = msg.get("sessionId")
             method = msg.get("method")
             params = msg.get("params") or {}
+            if method == "Target.attachedToTarget":
+                child_sid = params.get("sessionId")
+                if isinstance(child_sid, str) and child_sid and child_sid != session_id:
+                    child_sessions.add(child_sid)
+                    self._send_async(
+                        "Fetch.enable",
+                        {"patterns": [{"urlPattern": "*", "requestStage": "Request"}]},
+                        child_sid,
+                    )
+                    self._send_async("Runtime.runIfWaitingForDebugger", {}, child_sid)
+                return
             if method == "Fetch.requestPaused":
+                if msg_sid != session_id and msg_sid not in child_sessions:
+                    return
+                active_sid = msg_sid if isinstance(msg_sid, str) else session_id
                 fetch_id = str(params.get("requestId", ""))
                 req = params.get("request") or {}
                 url = str(req.get("url", ""))
@@ -1040,7 +1158,7 @@ class ChromeCdpAdapter:
                 if not _is_allowed_browser_url(url):
                     reason = "non_loopback_redirect" if is_redirect else "non_loopback_navigation"
                     blocked.append(BlockedRequest(reason_code=reason, is_redirect=is_redirect))
-                    self._send_async("Fetch.failRequest", {"requestId": fetch_id, "errorReason": "BlockedByClient"}, session_id)
+                    self._send_async("Fetch.failRequest", {"requestId": fetch_id, "errorReason": "BlockedByClient"}, active_sid)
                     return
                 if is_redirect:
                     key = net_id or fetch_id
@@ -1048,9 +1166,12 @@ class ChromeCdpAdapter:
                     total_redirects += 1
                     if redirect_counts[key] > budgets.max_redirects:
                         blocked.append(BlockedRequest(reason_code="redirect_limit_exceeded", is_redirect=True))
-                        self._send_async("Fetch.failRequest", {"requestId": fetch_id, "errorReason": "TooManyRedirects"}, session_id)
+                        self._send_async("Fetch.failRequest", {"requestId": fetch_id, "errorReason": "TooManyRedirects"}, active_sid)
                         return
-                self._send_async("Fetch.continueRequest", {"requestId": fetch_id}, session_id)
+                self._send_async("Fetch.continueRequest", {"requestId": fetch_id}, active_sid)
+                return
+            if session_id is not None and msg_sid != session_id:
+                return
             elif method == "Network.requestWillBeSent":
                 req_id = str(params.get("requestId", ""))
                 req = params.get("request") or {}
@@ -1266,6 +1387,13 @@ class ChromeCdpAdapter:
                 on_event=handle_event,
             )
             self._send(
+                "Target.setAutoAttach",
+                {"autoAttach": True, "waitForDebuggerOnStart": True, "flatten": True},
+                session_id=session_id,
+                deadline=page_deadline,
+                on_event=handle_event,
+            )
+            self._send(
                 "Page.navigate",
                 {"url": target_url},
                 session_id=session_id,
@@ -1275,7 +1403,7 @@ class ChromeCdpAdapter:
 
             required_paths = {f.source_endpoint.split("?", 1)[0] for f in spec.facts}
             initial_settle_deadline = min(page_deadline, time.monotonic() + budgets.settle_s)
-            wait_settled(settle_deadline=initial_settle_deadline, required_paths=required_paths)
+            initial_settled = wait_settled(settle_deadline=initial_settle_deadline, required_paths=required_paths)
             if blocked:
                 return ObservedPage(
                     page=spec.page,
@@ -1286,6 +1414,7 @@ class ChromeCdpAdapter:
                     initial_cells=(),
                     blocked_requests=tuple(blocked),
                     redirect_count=total_redirects,
+                    initial_settled=initial_settled,
                 )
             if nav_failed and document_status is None:
                 return ObservedPage(
@@ -1297,28 +1426,34 @@ class ChromeCdpAdapter:
                     initial_cells=(),
                     blocked_requests=tuple(blocked),
                     redirect_count=total_redirects,
+                    initial_settled=initial_settled,
                     error_code="browser_error",
                     error_detail="page navigation failed",
                 )
             initial_cells = measure_facts(measure_deadline=page_deadline)
 
             refresh_cells: tuple[DomCellObservation, ...] | None = None
+            refresh_clicked = False
+            refresh_settled = True
             if spec.refresh is not None and not blocked and (document_status or 0) < 400:
                 current_phase = "refresh"
                 click_expr = (
                     f"(() => {{ const el = document.querySelector({json.dumps(spec.refresh.click_selector)});"
                     f" if (!el) return false; for (let i = 0; i < {spec.refresh.repeat_clicks}; i++) el.click(); return true; }})()"
                 )
-                clicked = eval_js(click_expr, eval_deadline=page_deadline)
-                if clicked:
+                refresh_clicked = bool(eval_js(click_expr, eval_deadline=page_deadline))
+                if refresh_clicked:
                     wait_eps = set(spec.refresh.wait_endpoints) or required_paths
                     refresh_deadline = min(page_deadline, time.monotonic() + budgets.settle_s)
-                    # Wait until at least repeat_clicks refresh responses arrive per waited endpoint and none remain in flight.
+                    refresh_settled = False
                     while time.monotonic() < refresh_deadline:
+                        if blocked:
+                            break
                         harvest_finished(harvest_deadline=refresh_deadline)
                         post = [r for r in responses_by_id.values() if r.phase == "refresh"]
                         done_counts = {ep: sum(1 for r in post if r.path == ep) for ep in wait_eps}
                         if not in_flight and all(c >= spec.refresh.repeat_clicks for c in done_counts.values()):
+                            refresh_settled = True
                             break
                         self._pump_once(
                             deadline=min(refresh_deadline, time.monotonic() + 0.05),
@@ -1331,6 +1466,8 @@ class ChromeCdpAdapter:
                         eval_deadline=page_deadline,
                     )
                     refresh_cells = measure_facts(measure_deadline=page_deadline)
+                else:
+                    refresh_settled = False
 
             return ObservedPage(
                 page=spec.page,
@@ -1342,6 +1479,9 @@ class ChromeCdpAdapter:
                 refresh_cells=refresh_cells,
                 blocked_requests=tuple(blocked),
                 redirect_count=total_redirects,
+                initial_settled=initial_settled,
+                refresh_clicked=refresh_clicked,
+                refresh_settled=refresh_settled,
             )
         except TimeoutError:
             return ObservedPage(
@@ -1358,8 +1498,10 @@ class ChromeCdpAdapter:
             )
         finally:
             if target_id is not None and self._ws is not None:
-                with contextlib.suppress(Exception):
-                    self._send("Target.closeTarget", {"targetId": target_id}, deadline=time.monotonic() + 2.0)
+                close_deadline = min(deadline, time.monotonic() + _TEARDOWN_GRACE_S)
+                if close_deadline > time.monotonic():
+                    with contextlib.suppress(Exception):
+                        self._send("Target.closeTarget", {"targetId": target_id}, deadline=close_deadline)
 
     def _send_async(self, method: str, params: Mapping[str, Any], session_id: str | None) -> None:
         if self._ws is None:
@@ -1403,7 +1545,7 @@ def _decode_json_body(body: str | None) -> tuple[bool, Any]:
         return False, None
     try:
         return True, json_depth.loads(body, max_depth=512)
-    except (json.JSONDecodeError, RecursionError):
+    except (ValueError, RecursionError):
         return False, None
 
 
@@ -1422,9 +1564,10 @@ def _format_expected(fact: FactExpectation, value: Any) -> tuple[str | None, str
             return None, "unmapped_enum"
         return _visible_text(fact.enum_map[key]), ""
     if fact.value_type in ("integer", "zero_or_positive"):
-        if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value):
+        fval = _finite_float(value)
+        if fval is None:
             return None, "missing_source"
-        numeric = int(value) if isinstance(value, int) or float(value).is_integer() else value
+        numeric: int | float = int(value) if isinstance(value, int) or fval.is_integer() else fval
         rendered = fact.format_template.format(value=numeric) if fact.format_template else str(numeric)
         return _visible_text(rendered), ""
     if value is None:
@@ -1452,12 +1595,8 @@ def _evaluate_freshness(
     spec = fact.freshness
     if spec is None:
         return "unobserved", "missing_source", "freshness fact is missing FreshnessSpec"
-    if (
-        isinstance(spec.stale_after_s, bool)
-        or not isinstance(spec.stale_after_s, (int, float))
-        or not math.isfinite(spec.stale_after_s)
-        or spec.stale_after_s < 0
-    ):
+    stale_after = _finite_float(spec.stale_after_s)
+    if stale_after is None or stale_after < 0:
         return "failed", "invalid_budget", "freshness stale_after_s must be finite and >= 0"
     age_found, raw_age = resolve_pointer(doc, spec.age_pointer)
     flag_found, raw_flag = (
@@ -1465,16 +1604,14 @@ def _evaluate_freshness(
     )
     if not age_found and not flag_found:
         return "unobserved", "missing_source", "freshness source pointer not found"
-    age_s: float | None = None
-    if isinstance(raw_age, (int, float)) and not isinstance(raw_age, bool) and math.isfinite(raw_age):
-        age_s = float(raw_age)
-    stale_flag = bool(raw_flag) if flag_found else False
+    age_s = _finite_float(raw_age)
+    stale_flag = raw_flag is True if flag_found else False
     if age_s is None:
         expected_stale = True
     elif spec.inclusive:
-        expected_stale = stale_flag or age_s >= spec.stale_after_s
+        expected_stale = stale_flag or age_s >= stale_after
     else:
-        expected_stale = stale_flag or age_s > spec.stale_after_s
+        expected_stale = stale_flag or age_s > stale_after
     if not shown:
         return "failed", "blank_cell", "freshness cell is blank"
     low = shown.casefold()
@@ -1534,102 +1671,95 @@ def evaluate_page(spec: PageFactSpec, obs: ObservedPage) -> list[dict[str, Any]]
         msg = f"page returned HTTP {obs.document_status}" if obs.document_status else "page status missing"
         return [emit(f.row, f.fact, "failed", "unexpected_http_status", msg, obs.document_status) for f in spec.facts]
 
-    active_cells = obs.refresh_cells if obs.refresh_cells is not None else obs.initial_cells
-    checks: list[dict[str, Any]] = []
-    for index, fact in enumerate(spec.facts):
-        dom = active_cells[index] if index < len(active_cells) else None
-        ep_responses = _matching_responses(obs.responses, fact.source_endpoint)
+    def eval_single_fact(
+        fact: FactExpectation,
+        dom: DomCellObservation | None,
+        ep_responses: Sequence[ObservedResponse],
+        *,
+        check_fixtures: bool,
+        settled: bool,
+        phase_label: Literal["initial", "refresh"],
+    ) -> dict[str, Any]:
         if not ep_responses:
-            checks.append(emit(fact.row, fact.fact, "unobserved", "missing_source", "source endpoint was not observed"))
-            continue
+            if phase_label == "refresh":
+                return emit(fact.row, fact.fact, "failed", "failed_refresh", "refresh did not issue expected source request")
+            return emit(fact.row, fact.fact, "unobserved", "missing_source", "source endpoint was not observed")
 
         expected_status = spec.expected_statuses.get(fact.source_endpoint, fact.expected_status)
-        failed_refresh = [
-            r for r in ep_responses if r.phase == "refresh" and (r.status is None or r.status != expected_status or r.failed_reason)
-        ]
-        if failed_refresh:
-            bad = failed_refresh[-1]
-            detail = f"refresh returned HTTP {bad.status}" if bad.status is not None else "refresh failed"
-            checks.append(emit(fact.row, fact.fact, "failed", "failed_refresh", detail, bad.status))
-            continue
+        if phase_label == "refresh":
+            failed_refresh = [
+                r for r in ep_responses if r.status is None or r.status != expected_status or r.failed_reason
+            ]
+            if failed_refresh:
+                bad = failed_refresh[-1]
+                detail = f"refresh returned HTTP {bad.status}" if bad.status is not None else "refresh failed"
+                return emit(fact.row, fact.fact, "failed", "failed_refresh", detail, bad.status)
 
         newest = max(ep_responses, key=lambda r: r.start_seq)
         if newest.status == 404 and expected_status != 404:
-            checks.append(emit(fact.row, fact.fact, "failed", "unexpected_404", "source endpoint returned HTTP 404", 404))
-            continue
+            return emit(fact.row, fact.fact, "failed", "unexpected_404", "source endpoint returned HTTP 404", 404)
         if newest.status != expected_status or newest.failed_reason:
             detail = f"source endpoint returned HTTP {newest.status}" if newest.status else "source request failed"
-            checks.append(emit(fact.row, fact.fact, "failed", "unexpected_http_status", detail, newest.status))
-            continue
+            return emit(fact.row, fact.fact, "failed", "unexpected_http_status", detail, newest.status)
+        if not settled:
+            detail = (
+                "refresh did not settle within budget"
+                if phase_label == "refresh"
+                else "page did not reach ready_selector within settle budget"
+            )
+            return emit(fact.row, fact.fact, "unobserved", "page_timeout", detail, newest.status)
 
         decoded_ok, doc = _decode_json_body(newest.body_text)
         if not decoded_ok:
-            checks.append(emit(fact.row, fact.fact, "unobserved", "missing_source", "source response was not JSON", newest.status))
-            continue
+            return emit(fact.row, fact.fact, "unobserved", "missing_source", "source response was not JSON", newest.status)
 
-        if fact.source_endpoint in spec.source_fixtures:
+        if check_fixtures and fact.source_endpoint in spec.source_fixtures:
             fixture_doc = spec.source_fixtures[fact.source_endpoint]
             if fixture_doc is None:
-                checks.append(emit(fact.row, fact.fact, "unobserved", "missing_source", "declared source fixture is missing", newest.status))
-                continue
+                return emit(fact.row, fact.fact, "unobserved", "missing_source", "declared source fixture is missing", newest.status)
             if fact.value_type == "freshness" and fact.freshness is not None:
                 ptrs = [fact.freshness.age_pointer, *([fact.freshness.stale_flag_pointer] if fact.freshness.stale_flag_pointer else [])]
                 if any(resolve_pointer(fixture_doc, p) != resolve_pointer(doc, p) for p in ptrs):
-                    checks.append(emit(fact.row, fact.fact, "failed", "source_response_mismatch", "observed HTTP response disagreed with source fixture", newest.status))
-                    continue
+                    return emit(fact.row, fact.fact, "failed", "source_response_mismatch", "observed HTTP response disagreed with source fixture", newest.status)
             elif fact.value_type != "freshness":
                 fix_found, fix_val = resolve_pointer(fixture_doc, fact.source_pointer)
                 obs_found, obs_val = resolve_pointer(doc, fact.source_pointer)
                 if not fix_found or not obs_found:
-                    checks.append(emit(fact.row, fact.fact, "unobserved", "missing_source", "source pointer absent from fixture or response", newest.status))
-                    continue
+                    return emit(fact.row, fact.fact, "unobserved", "missing_source", "source pointer absent from fixture or response", newest.status)
                 if fix_val != obs_val:
-                    checks.append(emit(fact.row, fact.fact, "failed", "source_response_mismatch", "observed HTTP response disagreed with source fixture", newest.status))
-                    continue
+                    return emit(fact.row, fact.fact, "failed", "source_response_mismatch", "observed HTTP response disagreed with source fixture", newest.status)
 
         is_zero = False
         expected_text: str | None = None
         if fact.value_type != "freshness":
             obs_found, obs_val = resolve_pointer(doc, fact.source_pointer)
             if not obs_found:
-                checks.append(emit(fact.row, fact.fact, "unobserved", "missing_source", "source pointer not found in observed response", newest.status))
-                continue
+                return emit(fact.row, fact.fact, "unobserved", "missing_source", "source pointer not found in observed response", newest.status)
             expected_text, fmt_err = _format_expected(fact, obs_val)
             if fmt_err:
                 outcome_err: Literal["failed", "unobserved"] = "failed" if fmt_err == "unmapped_enum" else "unobserved"
                 detail_err = "source enum value is unmapped" if fmt_err == "unmapped_enum" else "source value missing"
-                checks.append(emit(fact.row, fact.fact, outcome_err, fmt_err, detail_err, newest.status))
-                continue
-            is_zero = (
-                fact.value_type in ("integer", "zero_or_positive")
-                and not isinstance(obs_val, bool)
-                and isinstance(obs_val, (int, float))
-                and obs_val == 0
-            )
+                return emit(fact.row, fact.fact, outcome_err, fmt_err, detail_err, newest.status)
+            fval = _finite_float(obs_val)
+            is_zero = fact.value_type in ("integer", "zero_or_positive") and fval is not None and fval == 0
 
         if dom is None or dom.row_count == 0:
-            checks.append(emit(fact.row, fact.fact, "failed" if is_zero else "unobserved", "zero_to_empty" if is_zero else "missing_row", "valid zero omitted from page" if is_zero else "row not found in DOM", newest.status))
-            continue
+            return emit(fact.row, fact.fact, "failed" if is_zero else "unobserved", "zero_to_empty" if is_zero else "missing_row", "valid zero omitted from page" if is_zero else "row not found in DOM", newest.status)
         if dom.row_count > 1:
-            checks.append(emit(fact.row, fact.fact, "failed", "duplicate_row", f"matched {dom.row_count} rows (expected 1)", newest.status))
-            continue
+            return emit(fact.row, fact.fact, "failed", "duplicate_row", f"matched {dom.row_count} rows (expected 1)", newest.status)
         if dom.cell_count != 1:
-            checks.append(emit(fact.row, fact.fact, "failed", "zero_to_empty" if is_zero else "missing_cell", "valid zero cell omitted" if is_zero else "cell not found in row", newest.status))
-            continue
+            return emit(fact.row, fact.fact, "failed", "zero_to_empty" if is_zero else "missing_cell", "valid zero cell omitted" if is_zero else "cell not found in row", newest.status)
         if not dom.visible:
-            checks.append(emit(fact.row, fact.fact, "failed", "hidden_cell", "cell is hidden", newest.status))
-            continue
+            return emit(fact.row, fact.fact, "failed", "hidden_cell", "cell is hidden", newest.status)
 
         shown = _visible_text(dom.text)
         if fact.value_type == "freshness":
             outcome, code, detail = _evaluate_freshness(fact, doc, dom, shown)
-            checks.append(emit(fact.row, fact.fact, outcome, code, detail, newest.status))
-            continue
+            return emit(fact.row, fact.fact, outcome, code, detail, newest.status)
 
         assert expected_text is not None
         if shown == expected_text:
-            checks.append(emit(fact.row, fact.fact, "passed", status=newest.status))
-            continue
+            return emit(fact.row, fact.fact, "passed", status=newest.status)
 
         overwrote = False
         for old_resp in ep_responses:
@@ -1646,8 +1776,7 @@ def evaluate_page(spec: PageFactSpec, obs: ObservedPage) -> list[dict[str, Any]]
                 overwrote = True
                 break
         if overwrote:
-            checks.append(emit(fact.row, fact.fact, "failed", "stale_response_overwrite", "older response overwrote a newer response", newest.status))
-            continue
+            return emit(fact.row, fact.fact, "failed", "stale_response_overwrite", "older response overwrote a newer response", newest.status)
 
         if is_zero and shown.casefold() in _EMPTY_ZERO_TOKENS:
             reason, detail = "zero_to_empty", "valid zero rendered as empty or placeholder"
@@ -1657,14 +1786,76 @@ def evaluate_page(spec: PageFactSpec, obs: ObservedPage) -> list[dict[str, Any]]
             reason, detail = "known_to_unknown", "known source value rendered as unknown"
         else:
             reason, detail = "value_mismatch", "visible cell disagreed with source"
-        checks.append(emit(fact.row, fact.fact, "failed", reason, detail, newest.status))
+        return emit(fact.row, fact.fact, "failed", reason, detail, newest.status)
+
+    refresh_wait_eps = (
+        set(spec.refresh.wait_endpoints) or {f.source_endpoint.split("?", 1)[0] for f in spec.facts}
+        if spec.refresh is not None
+        else set()
+    )
+    checks: list[dict[str, Any]] = []
+    for index, fact in enumerate(spec.facts):
+        init_dom = obs.initial_cells[index] if index < len(obs.initial_cells) else None
+        ep_all = _matching_responses(obs.responses, fact.source_endpoint)
+        ep_initial = [r for r in ep_all if r.phase == "initial"]
+        initial_result = eval_single_fact(
+            fact,
+            init_dom,
+            ep_initial,
+            check_fixtures=True,
+            settled=obs.initial_settled,
+            phase_label="initial",
+        )
+        if spec.refresh is None or not initial_result["ok"]:
+            checks.append(initial_result)
+            continue
+
+        ep_path = fact.source_endpoint.split("?", 1)[0]
+        ref_dom = obs.refresh_cells[index] if obs.refresh_cells is not None and index < len(obs.refresh_cells) else None
+        if ep_path in refresh_wait_eps:
+            if not obs.refresh_clicked:
+                checks.append(emit(fact.row, fact.fact, "failed", "failed_refresh", "refresh control was not found"))
+                continue
+            ep_refresh = [r for r in ep_all if r.phase == "refresh"]
+            if len(ep_refresh) < spec.refresh.repeat_clicks:
+                failed_r = [r for r in ep_refresh if r.status is None or r.status != spec.expected_statuses.get(fact.source_endpoint, fact.expected_status) or r.failed_reason]
+                if failed_r:
+                    bad = failed_r[-1]
+                    detail = f"refresh returned HTTP {bad.status}" if bad.status is not None else "refresh failed"
+                    checks.append(emit(fact.row, fact.fact, "failed", "failed_refresh", detail, bad.status))
+                else:
+                    checks.append(emit(fact.row, fact.fact, "failed", "failed_refresh", "refresh did not issue expected source requests"))
+                continue
+            checks.append(
+                eval_single_fact(
+                    fact,
+                    ref_dom,
+                    ep_refresh,
+                    check_fixtures=False,
+                    settled=obs.refresh_settled,
+                    phase_label="refresh",
+                )
+            )
+        elif ref_dom is not None:
+            checks.append(
+                eval_single_fact(
+                    fact,
+                    ref_dom,
+                    ep_initial,
+                    check_fixtures=False,
+                    settled=obs.refresh_settled,
+                    phase_label="initial",
+                )
+            )
+        else:
+            checks.append(initial_result)
     return checks
 
 
 def _build_pages_area(
     checks: list[dict[str, Any]],
     *,
-    base_url: str,
+    base_url: str | None,
     product_contracts: bool,
     coverage_mode: str,
     budgets: PageBudgets | None,
@@ -1717,13 +1908,16 @@ def run_pages(
 
         contracts_loader = joined_contracts
 
+    run_started = time.monotonic()
     active_policy = policy or CoveragePolicy()
     active_budgets = budgets
     active_specs: tuple[PageFactSpec, ...]
     contract_pages, _route_contracts, product_loaded = contracts_loader()
+    sanitized_base: str | None = None
 
     try:
-        require_loopback_http(base_url)
+        host, port, _path = require_loopback_http(base_url)
+        sanitized_base = _safe_origin(host, port)
         if manifest_path is not None:
             m_specs, m_budgets, m_policy = load_manifest(manifest_path)
             active_specs = m_specs if specs is None else tuple(specs)
@@ -1743,7 +1937,7 @@ def run_pages(
             active_budgets = PageBudgets(
                 total_s=active_budgets.total_s if total_budget_s is None else total_budget_s,
                 per_page_s=active_budgets.per_page_s if page_budget_s is None else page_budget_s,
-                settle_s=active_budgets.settle_s,
+                settle_s=min(active_budgets.settle_s, active_budgets.per_page_s if page_budget_s is None else page_budget_s),
                 max_redirects=active_budgets.max_redirects,
                 max_response_bytes=active_budgets.max_response_bytes,
             )
@@ -1774,7 +1968,7 @@ def run_pages(
         )
         return _build_pages_area(
             [gap],
-            base_url=base_url,
+            base_url=sanitized_base,
             product_contracts=product_loaded,
             coverage_mode=active_policy.mode,
             budgets=None,
@@ -1784,6 +1978,7 @@ def run_pages(
     contract_set = set(contract_pages)
     checks: list[dict[str, Any]] = []
     pages_summary: list[dict[str, Any]] = []
+    accounted_pages: set[str] = set()
 
     selected_filter = set(active_policy.selected_pages)
     spec_pages = {s.page for s in active_specs if not selected_filter or s.page in selected_filter}
@@ -1794,6 +1989,7 @@ def run_pages(
             for missing_page in target_pages:
                 if missing_page in spec_pages and missing_page not in contract_set:
                     continue
+                accounted_pages.add(missing_page)
                 checks.append(
                     _page_check(
                         application=active_policy.expected_product_application,
@@ -1815,8 +2011,8 @@ def run_pages(
             continue
         covered_pages.add(spec.page)
         if spec.page not in contract_set:
-            # Skip non-selected product pages quietly only if product wasn't expected; otherwise surface gap.
             if active_policy.expect_product or selected_filter or spec.application == "machinery":
+                accounted_pages.add(spec.page)
                 for fact in spec.facts:
                     checks.append(
                         _page_check(
@@ -1836,7 +2032,26 @@ def run_pages(
                         )
                     )
             continue
+        accounted_pages.add(spec.page)
         runnable_specs.append(spec)
+
+    # Surface every explicitly selected page that matched neither a runnable spec nor a page-specific gap.
+    for req_page in active_policy.selected_pages:
+        if req_page not in accounted_pages:
+            accounted_pages.add(req_page)
+            checks.append(
+                _page_check(
+                    application="pages",
+                    page=req_page,
+                    row="_coverage",
+                    fact="selected_page",
+                    outcome="unobserved",
+                    status=None,
+                    elapsed_s=0.0,
+                    reason_code="missing_source",
+                    detail="selected page has no matching contract or fact specification",
+                )
+            )
 
     if active_policy.mode == "enforce_full_inventory":
         for page_url in sorted(contract_set):
@@ -1885,13 +2100,33 @@ def run_pages(
             }
         )
 
-    total_deadline = time.monotonic() + active_budgets.total_s
+    total_deadline = run_started + active_budgets.total_s
+
+    def effective_page_budget(spec: PageFactSpec) -> PageBudgets:
+        base_b = spec.budgets or active_budgets
+        assert base_b is not None and active_budgets is not None
+        # Explicit CLI overrides take precedence over manifest per-page budgets.
+        eff_total = active_budgets.total_s if total_budget_s is not None else min(base_b.total_s, active_budgets.total_s)
+        eff_per_page = active_budgets.per_page_s if page_budget_s is not None else base_b.per_page_s
+        eff_settle = min(base_b.settle_s, eff_per_page)
+        return PageBudgets(
+            total_s=eff_total,
+            per_page_s=eff_per_page,
+            settle_s=eff_settle,
+            max_redirects=base_b.max_redirects,
+            max_response_bytes=base_b.max_response_bytes,
+        )
+
     if valid_specs:
-        factory = adapter_factory or ChromeCdpAdapter
+        factory: Callable[[], BrowserAdapter] = (
+            adapter_factory
+            if adapter_factory is not None
+            else (lambda: ChromeCdpAdapter(deadline=total_deadline))
+        )
         try:
             with factory() as browser:
                 for spec in valid_specs:
-                    page_budget = spec.budgets or active_budgets
+                    page_budget = effective_page_budget(spec)
                     if time.monotonic() >= total_deadline:
                         obs = ObservedPage(
                             page=spec.page,
@@ -1917,6 +2152,7 @@ def run_pages(
                             "template": spec.template,
                             "status": obs.document_status,
                             "elapsed_s": round(obs.elapsed_s, 3),
+                            "budget_s": page_budget.per_page_s,
                             "ok": p_failed == 0 and p_unobs == 0 and len(page_checks) > 0,
                             "counts": {
                                 "expected": len(page_checks),
@@ -1962,7 +2198,7 @@ def run_pages(
 
     return _build_pages_area(
         checks,
-        base_url=base_url,
+        base_url=sanitized_base,
         product_contracts=product_loaded,
         coverage_mode=active_policy.mode,
         budgets=active_budgets,

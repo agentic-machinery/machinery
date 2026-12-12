@@ -38,9 +38,15 @@ function renderAlerts(data) {
     if (FAULT === "known-to-unknown" && item.alertname === "HighLoad") {
       title = "unknown";
     }
+    if (FAULT === "initial-mismatch-healed-on-refresh" && item.alertname === "HighLoad" && appliedSeq <= 1) {
+      title = "Wrong initial title";
+    }
     const hiddenAttr = (FAULT === "hidden" && item.alertname === "HighLoad") ? ' style="display:none"' : "";
+    const titleCell = (FAULT === "ancestor-clipped" && item.alertname === "HighLoad")
+      ? `<td><div style="width:0;height:0;overflow:hidden"><span data-fact="title">${title}</span></div></td>`
+      : `<td data-fact="title"${hiddenAttr}>${title}</td>`;
     const rowHtml = `<tr data-row="alert:${item.alertname}">`
-      + `<td data-fact="title"${hiddenAttr}>${title}</td>`
+      + titleCell
       + `<td data-fact="severity">${sev}</td>`
       + `</tr>`;
     rows.push(rowHtml);
@@ -79,27 +85,37 @@ function renderUsage(data) {
 
 async function loadAlerts() {
   const mySeq = ++reqSeq;
-  const res = await fetch("/api/ops/v1/alerts", {cache: "no-store"});
+  const res = await fetch(`/api/ops/v1/alerts?req=${mySeq}`, {cache: "no-store"});
   if (!res.ok) return;
   const data = await res.json();
   if (FAULT !== "stale-overwrite" && mySeq < appliedSeq) return;
   appliedSeq = Math.max(appliedSeq, mySeq);
   renderAlerts(data);
+  if (mySeq === 3) {
+    fetch("/api/ops/v1/ack?req=3", {cache: "no-store"}).then(r => r.text()).catch(() => {});
+  }
 }
 
 async function loadAll() {
   if (FAULT === "non-loopback-fetch") {
     fetch("http://example.invalid/leak").catch(() => {});
   }
+  if (FAULT === "worker-egress") {
+    const blob = new Blob(["fetch('http://example.invalid/worker-leak').catch(() => {});"], {type: "application/javascript"});
+    new Worker(URL.createObjectURL(blob));
+  }
   await loadAlerts();
   if (FAULT !== "missing-source") {
     const res = await fetch("/api/runtime/subscriptions");
     if (res.ok) renderUsage(await res.json());
   }
-  document.body.dataset.ready = "true";
+  if (FAULT !== "never-ready") {
+    document.body.dataset.ready = "true";
+  }
 }
 
 document.getElementById("refresh-retry").addEventListener("click", () => {
+  if (FAULT === "no-refresh-fetch") return;
   loadAlerts();
 });
 
