@@ -48,7 +48,6 @@ from pathlib import Path
 from typing import Literal
 
 from lu_machinery import host_context
-from lu_machinery.agent_runtime.agy_accounts import AGY_ACCOUNT_LABELS
 from lu_machinery.common import json_depth, task_scratch, test_slots
 from lu_machinery.common.git_context import sanitized_git_env
 from lu_machinery.common.repo_root import (
@@ -220,6 +219,9 @@ def _resolve_release_review_repo(repo_spec: str) -> tuple[str, str, Path]:
 
 def _parse_reviewer_invocation(invocation: str) -> list[str]:
     """Extract and allowlist reviewer flags from ``resolve_reviewer``'s invocation string."""
+    # The check-changelog command runs without the review runtime dependencies.
+    from lu_machinery.agent_runtime.agy_accounts import AGY_ACCOUNT_LABELS
+
     if not isinstance(invocation, str) or not invocation.strip():
         raise CutError("RELEASE_REVIEW_INVOCATION_REFUSED: resolver returned an empty invocation")
     try:
