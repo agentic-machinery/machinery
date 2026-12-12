@@ -342,7 +342,7 @@ def test_deployed_skill_stale_bytes(release):
             assert hashlib.sha256((consumer / target).read_bytes()).hexdigest() == released, target
 
 
-def _deploy_consumer(release, name, providers, *, codex_cto=False):
+def _deploy_consumer(release, name, providers, *, codex_cto=False, codex_session_end_timeout=None):
     """Deploy the installed wheel into a fresh consumer with one product skill."""
     scratch, wheel, executable, env = release
     consumer = scratch / name
@@ -377,6 +377,10 @@ def _deploy_consumer(release, name, providers, *, codex_cto=False):
                     {**requirement["group"], "hooks": [
                         {**hook, "statusMessage": "Checking consumer session state"}
                         for hook in requirement["hooks"]]})
+            if provider == "codex" and codex_session_end_timeout is not None:
+                session_end, = data["hooks"]["SessionEnd"]
+                release_hook, = session_end["hooks"]
+                release_hook["timeout"] = codex_session_end_timeout
             path = source / "settings.json" if provider == "claude" else consumer / "agents_extensions/codex/hooks.json"
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_text(json.dumps(data))
@@ -392,9 +396,11 @@ def _deploy_consumer(release, name, providers, *, codex_cto=False):
 
 
 def test_wheel_only_deployer_isolation_idempotency_and_false_green(release):
-    """The installed wheel detects deployment drift and renders CTO hooks within Codex timeout limits."""
+    """The wheel detects drift, upgrades legacy Codex timeouts and renders valid CTO hooks."""
     scratch, _, executable, _ = release
-    consumer, command, first, env = _deploy_consumer(release, "agent-consumer", ["claude", "codex", "agy"])
+    consumer, command, first, env = _deploy_consumer(
+        release, "agent-consumer", ["claude", "codex", "agy"], codex_session_end_timeout=5,
+    )
     assert first.returncode == 0, first.stdout + first.stderr
     assert (consumer / ".agents/skills/consumer/SKILL.md").read_text() == "---\nname: consumer\ndescription: Consumer example\n---\nRead this example.\n"
     assert not (consumer / ".claude/rules/core.md").exists()
@@ -402,6 +408,19 @@ def test_wheel_only_deployer_isolation_idempotency_and_false_green(release):
     codex_hooks = json.loads((consumer / ".codex/hooks.json").read_text())["hooks"]
     assert all(hook["statusMessage"] == "Checking consumer session state"
                for groups in codex_hooks.values() for group in groups for hook in group["hooks"])
+    assert codex_hooks["SessionEnd"][0]["hooks"][0]["timeout"] == 3
+    codex_source = consumer / "agents_extensions/codex/hooks.json"
+    source_bytes = codex_source.read_bytes()
+    source_hooks = json.loads(source_bytes)
+    source_release_hook = source_hooks["hooks"]["SessionEnd"][0]["hooks"][0]
+    assert source_release_hook["timeout"] == 5
+    for unsupported_timeout in (0, 10):
+        source_release_hook["timeout"] = unsupported_timeout
+        codex_source.write_text(json.dumps(source_hooks))
+        refused = _run([*command, "--check"], cwd=scratch, env=env)
+        assert refused.returncode == 2, refused.stdout + refused.stderr
+        assert "missing mandatory hook delegator: .codex/hooks.json" in refused.stderr
+    codex_source.write_bytes(source_bytes)
     workspace, _, deployed, _ = _deploy_consumer(release, "codex-cto", ["claude", "codex"], codex_cto=True)
     assert deployed.returncode == 0, deployed.stdout + deployed.stderr
     cto_hooks = json.loads((workspace / ".codex/hooks.json").read_text())["hooks"]
