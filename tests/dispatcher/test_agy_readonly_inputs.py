@@ -561,4 +561,37 @@ def test_tool_results_survive_scratch_delete(tmp_path: Path) -> None:
     assert not export.exists()
 
 
+def test_agy_terminal_not_found_reports_the_last_step_and_unknown_operation():
+    """Defect class: a missing resource is reduced to an unclassified terminal error."""
+    message = "NOT_FOUND (code 404): Requested entity was not found."
+    events = [
+        {"event": "step_update", "step_update": {
+            "step_type": "tool", "step_index": 16, "state": "ACTIVE", "tool_name": "run_command",
+        }},
+        {"event": "step_update", "step_update": {
+            "step_type": "tool", "step_index": 16, "state": "DONE", "tool_name": "run_command",
+        }},
+        {"event": "step_update", "step_update": {
+            "step_type": "error_message", "step_index": 17, "state": "DONE",
+        }},
+        {"event": "result", "result": {"status": "ERROR", "error": message, "finished_reason": "error"}},
+    ]
+    diagnostic = {
+        "status": "NOT_FOUND", "error_code": 404, "code_kind": "http", "retryable": False,
+        "error_id": "redacted-id", "short_error": message,
+    }
+    stdout = "\n".join(map(json.dumps, events)) + "\n"
+    stderr = f"error: {message}\nAGY_ERROR: {json.dumps(diagnostic)}\n"
+
+    parsed = agy_provider.parse(stdout, stderr, 3, None)
+
+    error = parsed.error or ""
+    assert error.startswith("agy:")
+    assert "NOT_FOUND" in error and "HTTP 404" in error
+    assert "error_message" in error and "operation unknown" in error
+    assert "redacted-id" not in error
+    assert not parsed.rate_limited
+    assert parsed.start_refusal is None
+
+
 pytestmark = pytest.mark.usefixtures("configured_roots")
