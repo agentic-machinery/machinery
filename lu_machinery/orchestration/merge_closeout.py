@@ -22,6 +22,7 @@ import hashlib
 import json
 import os
 import re
+import shlex
 import subprocess
 import sys
 from dataclasses import asdict, dataclass, field
@@ -569,8 +570,10 @@ def collect_merged_run_evidence(
     )
 
 
-def collect_criterion_receipts(repo_root: Path, pr: PullRequestInfo, *, repo: str | None) -> list[dict[str, Any]]:
-    """Enrich existing bound ledgers, without manufacturing historical task facts.
+def collect_criterion_receipts(
+    repo_root: Path, pr: PullRequestInfo, *, repo: str | None, apply: bool = False,
+) -> list[dict[str, Any]]:
+    """Report fresh proof for bound ledgers and persist it only on apply.
 
     This supplies evidence to the existing explicit issue-close workflow. It
     performs no remote mutation and leaves the cleanup CLI's exit contract intact.
@@ -596,7 +599,8 @@ def collect_criterion_receipts(repo_root: Path, pr: PullRequestInfo, *, repo: st
         if not re.fullmatch(r"issue-[0-9]+\.json", path.name):
             continue
         try:
-            with lifecycle_observation.repository_context(repo_root), tl.lifecycle_lock(path):
+            lock = tl.lifecycle_lock(path) if apply else contextlib.nullcontext()
+            with lifecycle_observation.repository_context(repo_root), lock:
                 ledger = tl.load_lifecycle(path)
                 if ledger["pr"]["number"] != pr.number:
                     continue
@@ -611,9 +615,18 @@ def collect_criterion_receipts(repo_root: Path, pr: PullRequestInfo, *, repo: st
                 if observation["github"]["pr"].get("head_sha") != pr.head_sha:
                     raise MergeCloseoutError("CLOSEOUT_PR_HEAD_MOVED")
                 updated, report = collect_merged_run_evidence(repo_root, ledger, observation, now=now)
-                updated, receipt, _ = tl.reconcile(updated, observation, now=now)
-                tl.write_lifecycle(path, updated)
-                reports.append({**report, "receipt_id": receipt["id"]})
+                entry = dict(report)
+                if apply:
+                    updated, receipt, _ = tl.reconcile(updated, observation, now=now)
+                    tl.write_lifecycle(path, updated)
+                    entry["receipt_id"] = receipt["id"]
+                if action := report.get("next_mutation"):
+                    command = shlex.join([
+                        sys.executable, "-m", task_closeout.__name__, "--repo-root", str(repo_root),
+                        "mutate", action, "--state-file", str(path), "--authorize", "--actor",
+                    ])
+                    entry["next_command"] = command + ' "${CLOSEOUT_ACTOR:?Set CLOSEOUT_ACTOR to your identity}"'
+                reports.append(entry)
         except (OSError, ValueError, KeyError, TypeError, RuntimeError) as exc:
             reports.append({"closure_ready": False, "error": str(exc)})
     return reports
@@ -674,7 +687,7 @@ def run_merge_closeout(
         apply and branch_status is not None and not (branch_status.remote_gone and branch_status.local_gone)
     )
 
-    criterion_receipts = collect_criterion_receipts(repo_root, pr, repo=repo) if apply else []
+    criterion_receipts = collect_criterion_receipts(repo_root, pr, repo=repo, apply=apply)
     return CloseoutResult(
         pr=pr,
         apply=apply,
@@ -991,7 +1004,8 @@ def build_parser() -> argparse.ArgumentParser:
         epilog=f"""Examples:
   .venv/bin/python -m {_MODULE} 123 --repo owner/name --json
   .venv/bin/python -m {_MODULE} 123 --repo-root /path/to/checkout --apply
-Outputs: Cleanup report; apply records lifecycle observations and deletes branches.
+Outputs: Cleanup report and fresh criterion receipts for bound ledgers.
+         Apply persists receipts and deletes branches. Issue mutations are explicit.
 Exit codes: 0 = clean report; 1 = residual; 2 = PR state unavailable, or no checkout selected.
 Related: docs/runbooks/worktree-cleanup.md § Immediate cleanup after merge.
 """,
