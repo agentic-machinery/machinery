@@ -1839,32 +1839,48 @@ def test_watcher_exit_recovery_preserves_provider_and_rejects_false_wakes(
     watcher_exit: int,
     notify: bool,
 ) -> None:
+    """Detect watcher exits that kill a recoverable provider or accept an unprepared wake."""
     completed = tmp_path / "provider-completed"
     restarted = tmp_path / "watcher-restarted"
     first = tmp_path / "watcher-first"
-    # The provider outlives the first watcher by up to one second, as before, but
-    # finishes as soon as a recovered watcher has restarted.
+    resume = tmp_path / "resume-provider"
+    os.mkfifo(resume)
     launcher, _, closed, _ = _core_driver_exit_fixture(
         tmp_path,
         provider_body=(
-            f"for _ in $(seq 100); do [ -f {str(restarted)!r} ] && break; sleep 0.01; done\n"
-            f"touch {str(completed)!r}\nexit 0"
+            f"set -e\nread -r _ < {shlex.quote(str(resume))}\n"
+            f"touch {shlex.quote(str(completed))}"
         ),
     )
-    watcher = launcher.parent / "lu_machinery/ai_agent_bridge/inbox_watch.sh"
+    root = launcher.parent
+    watcher = root / "lu_machinery/ai_agent_bridge/inbox_watch.sh"
     watcher.write_text(
         "#!/usr/bin/env bash\n"
-        f"if [ -f {str(first)!r} ]; then touch {str(restarted)!r}; exec sleep 300; fi\n"
-        f"touch {str(first)!r}\n" + ('kill -USR1 "$PPID"\n' if notify else "") + f"exit {watcher_exit}\n",
+        f"if [ -f {shlex.quote(str(first))} ]; then\n"
+        f"  touch {shlex.quote(str(restarted))}\n"
+        f"  printf 'resume\\n' > {shlex.quote(str(resume))}\n"
+        "  exec sleep 300\n"
+        "fi\n"
+        f"touch {shlex.quote(str(first))}\n" + ('kill -USR1 "$PPID"\n' if notify else "") + f"exit {watcher_exit}\n",
     )
+    # Start with a claimed fixture lease. Cold-start admission and scope setup
+    # can consume the supervision watchdog before the watcher even starts.
+    script = """
+set -euo pipefail
+source lu_machinery/lib/launcher_core.sh
+source lu_machinery/lib/session_supervisor.sh
+LC_MODE=driver LC_PROVIDER=claude LC_HARNESS=claude-code LC_DRY_RUN=0 LC_DRIVER_LEASE_CLAIMED=1
+launcher_exec_command ./provider.sh
+"""
     result = _run_launcher_process(
-        ["bash", str(launcher), "--epic", "devops"],
-        cwd=launcher.parent,
+        ["bash", "-c", script],
+        cwd=root,
         timeout=10,
-        env=launcher_environment(),
+        env=launcher_environment(LU_PYTHON=str(root / ".venv/bin/python")),
     )
     # Even 75 without a delivery is not a valid prepared wake.
     assert result.returncode == (0 if watcher_exit == 76 else 1), result.stdout + result.stderr
+    assert first.exists()
     assert restarted.exists() is (watcher_exit == 76)
     assert completed.exists() is (watcher_exit == 76)
     assert closed.exists()
