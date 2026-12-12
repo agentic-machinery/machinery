@@ -726,6 +726,21 @@ def test_agy_claude_window_headroom_isolates_account_a_and_b_from_snapshot_view(
         mp.refusal_reason("claude-opus-5-5-high", policy=policy_b, now=NOW, used_pct=reader_expired) or ""
     )
 
+    # Unavailable AGY Claude windows on both accounts (F5, e.g. Monitor cache miss saved to file):
+    # must fail closed as MODEL_HEADROOM_USAGE_UNKNOWN directly from view without any live Monitor read.
+    unavailable_row = {"status": "unknown", "freshness": "unavailable", "stale": True, "codexbar": {"freshness": "unavailable", "stale": True}}
+    view_both_unavailable = {
+        "agents": {"gemini": unavailable_row},
+        "agy_accounts": {"agy:claude_gpt:b": unavailable_row},
+    }
+    reader_unavail = mp.account_used_pct(HOST_ACCOUNT, view=view_both_unavailable)
+    assert "MODEL_HEADROOM_USAGE_UNKNOWN:" in (
+        mp.refusal_reason("claude-opus-5-5-high", policy=policy_a, now=NOW, used_pct=reader_unavail) or ""
+    )
+    assert "MODEL_HEADROOM_USAGE_UNKNOWN:" in (
+        mp.refusal_reason("claude-opus-5-5-high", policy=policy_b, now=NOW, used_pct=reader_unavail) or ""
+    )
+
 
 def test_account_used_pct_with_view_compatible_with_two_arg_routing_budget_monkeypatch(monkeypatch) -> None:
     """Defect class (PR #2554 F1): downstream consumer fixtures monkeypatch ``routing_budget_used_pct``

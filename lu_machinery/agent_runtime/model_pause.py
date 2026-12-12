@@ -786,11 +786,9 @@ def account_used_pct(
         return functools.partial(routing_budget_used_pct, account=account)
 
     def _read(lane: str, *, now: datetime | None = None) -> float | None:
-        if lane in _AGY_CLAUDE_LANES:
-            if _has_agy_claude_probe(view, lane):
-                return _routing_budget_used_pct_from_view(lane, account=account, view=view, now=now)
-            return routing_budget_used_pct(lane, account=account)
         if routing_budget_used_pct is _DEFAULT_ROUTING_BUDGET_USED_PCT:
+            return _routing_budget_used_pct_from_view(lane, account=account, view=view, now=now)
+        if lane in _AGY_CLAUDE_LANES and _has_agy_claude_probe(view, lane):
             return _routing_budget_used_pct_from_view(lane, account=account, view=view, now=now)
         return routing_budget_used_pct(lane, account=account)
 

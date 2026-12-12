@@ -2927,6 +2927,31 @@ def test_agy_claude_review_seat_judged_only_on_account_b_claude_window_both_dire
     neon_bound = bind_agy_review_account(REVIEW_CANDIDATES["gemini-4-neon-high"], snap_b_expired)
     assert "--agy-account b" not in neon_bound.invocation
 
+    # Direction 5 (F5): saved snapshot with unavailable AGY Claude windows on both accounts
+    # must fail closed directly from the supplied snapshot without any live Monitor read.
+    def boom(*_a, **_k):
+        raise AssertionError("saved routing snapshot must not trigger live Monitor HTTP read")
+
+    monkeypatch.setattr(mp.urllib.request, "urlopen", boom)
+    unavailable_row = {
+        "status": "unknown",
+        "freshness": "unavailable",
+        "stale": True,
+        "codexbar": {"freshness": "unavailable", "stale": True},
+    }
+    snap_both_unavailable = {
+        "diagnostics": {"stale": False},
+        "agents": {"gemini": unavailable_row},
+        "agy_accounts": {"agy:claude_gpt:b": unavailable_row},
+        "pools": {"agy:claude_gpt:b": {"conserve": False}},
+    }
+    res_unavail_a = evaluate_candidate(candidate, replace(inputs_1, routing_snapshot=snap_both_unavailable))
+    assert res_unavail_a.status == "excluded"
+    assert "MODEL_HEADROOM_USAGE_UNKNOWN" in (res_unavail_a.reason or "")
+    res_unavail_b = evaluate_candidate(pinned_b, replace(inputs_1, routing_snapshot=snap_both_unavailable))
+    assert res_unavail_b.status == "excluded"
+    assert "MODEL_HEADROOM_USAGE_UNKNOWN" in (res_unavail_b.reason or "")
+
 
 # The xAI seat's whole-ladder contracts hold once its one catalog switch is on (#2133); the shipped,
 # switched-off catalog is pinned by the frozen receipts in test_model_catalog_roles.py.
