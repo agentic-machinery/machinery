@@ -863,8 +863,18 @@ def test_telemetry_page_failure_first_source_age_unknown_and_gemini_labels() -> 
             "unknown_stages": [],
             "unknown_reasons": {},
             "prs": [],
-            "timeline": [],
-            "timeline_total": 0,
+            "timeline": [{
+                "task_id": "t-layout",
+                "ts": "2026-12-11T10:00:00+00:00",
+                "stage": "run",
+                "event_type": "task.settled",
+                "status": "done",
+                "agent": "claude",
+                "canonical_model": "claude-sonnet-5-5",
+                "vendor_cost_usd": 0.1875,
+                "context_window_tokens": 1_000_000,
+            }],
+            "timeline_total": 1,
             "runs": [],
             "records": None,
         },
@@ -911,16 +921,21 @@ def test_telemetry_page_failure_first_source_age_unknown_and_gemini_labels() -> 
         b"  const doc = f && f.contentDocument;"
         b"  if (!win || !doc) return null;"
         b"  const p = doc.querySelector('.pipeline');"
+        b"  const details = doc.querySelector('#trace-content td[data-label=Details]');"
         b"  const stages = p ? Array.from(p.querySelectorAll('.pstage')) : [];"
-        b"  if (!p || !stages.length) return null;"
+        b"  if (!p || !stages.length || !details) return null;"
         b"  const cs = win.getComputedStyle(p);"
+        b"  const bounds = details.getBoundingClientRect();"
         b"  return {"
         b"    innerWidth: win.innerWidth,"
         b"    count: stages.length,"
         b"    tops: stages.map(el => Math.round(el.getBoundingClientRect().top)),"
         b"    overflowX: cs.overflowX,"
         b"    scrollWidth: p.scrollWidth,"
-        b"    clientWidth: p.clientWidth"
+        b"    clientWidth: p.clientWidth,"
+        b"    traceDetails: details.textContent,"
+        b"    detailsOnScreen: bounds.left >= 0 && bounds.right <= doc.documentElement.clientWidth"
+        b"      && details.scrollWidth <= details.clientWidth"
         b"  };"
         b"}"
         b"function tryFinish() {"
@@ -1025,6 +1040,10 @@ def test_telemetry_page_failure_first_source_age_unknown_and_gemini_labels() -> 
         assert max(view["tops"]) - min(view["tops"]) <= 1, f"{label}: {view}"
     assert mobile["scrollWidth"] > mobile["clientWidth"], mobile
     assert mobile["overflowX"] in {"auto", "scroll"}, mobile
+    assert mobile["detailsOnScreen"], mobile
+    assert "Canonical model: claude-sonnet-5-5" in mobile["traceDetails"]
+    assert "Worker cost estimate (USD): $0.1875" in mobile["traceDetails"]
+    assert "Context window: 1,000,000 tokens" in mobile["traceDetails"]
 
     node_script = r"""
 const assert = require('node:assert/strict');

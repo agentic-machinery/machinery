@@ -990,7 +990,7 @@ function renderTrace(traceDoc, traceError, options = {}) {
     tasksError: options.tasksError ?? state.tasksError,
   });
   const timelineHtml = `<h3>Timeline (${timeline.length} event${timeline.length === 1 ? "" : "s"})</h3>`
-    + table(["Time (UTC)", "Server", "Stage", "Event", "Outcome", "Details", "Trace / Span"], rows, true);
+    + `<div class="stacked">${table(["Time (UTC)", "Server", "Stage", "Event", "Outcome", "Details", "Trace / Span"], rows, true)}</div>`;
 
   return renderSourceMeta(traceDoc)
     + meta
