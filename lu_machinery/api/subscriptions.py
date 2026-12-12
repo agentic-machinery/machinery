@@ -994,9 +994,8 @@ class PaceReadings:
     """The last fresh readings per pool, kept by the Monitor process that serves pool verdicts.
 
     They detect what one reading cannot say: an early reset under an unmoved anchor (the used
-    percent drops) and a credit balance's burn over time. A restart forgets both. The window then
-    starts at the anchor and says so (``anchor_fallback``), and the credit burn stays unmeasured
-    until a new baseline is an hour old.
+    percent drops) and burn for credit pools without a stored spend history. A restart forgets
+    these observations. Claude credit burn uses settled dispatch records independently of them.
     """
 
     def __init__(self) -> None:
@@ -1129,8 +1128,8 @@ def credit_pool_status(
     as ``usage_usd`` and ``spend_lower_bound``, and its balance is the amount less it (``None``: the
     task store was unreadable, so the balance is unmeasured). A measured burn below the burn required
     to spend the balance by the target is the typed ``credit_expiring_unspent`` reason: at that pace
-    credit is lost at renewal. The burn is measured within one cycle only, and only from exact spend:
-    a lower bound's balance and its change over time bound nothing, so its burn stays unmeasured.
+    credit is lost at renewal. Claude's burn averages exact settled spend since the cycle began.
+    A lower bound leaves burn unmeasured.
     """
     cycle = _credit_cycle(_dict(row.get("plan")), model["renewal_anchor"], now)
     renewal = cycle[1] if cycle else None
@@ -1161,8 +1160,12 @@ def credit_pool_status(
     if balance == 0:
         result.update(status="near_cap", pace_reason="credit_used_up")
         return result
-    burn = (readings.credit_burn(pool, balance, read_at, cycle=renewal)
-            if readings is not None and result["spend_lower_bound"] is not True else None)
+    burn = None
+    if model["reading"] == "dispatch_token_estimate" and _dict(model["route"]).get("agent") == "claude":
+        if cycle is not None and spend is not None and not spend[1]:
+            burn = credit_lane.credit_cycle_burn(spend[0], cycle[0], read_at)
+    elif readings is not None and result["spend_lower_bound"] is not True:
+        burn = readings.credit_burn(pool, balance, read_at, cycle=renewal)
     required = 100.0 / ((renewal - now).total_seconds() / 3600.0)
     result["required_burn_pct_per_hour"] = required
     if burn is None:
