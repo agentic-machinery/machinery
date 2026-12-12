@@ -739,6 +739,7 @@
     const snapState = normalizedState(state ?? (readingOrData && Object.hasOwn(readingOrData, "state") ? readingOrData.state : null));
     if (!data || data.status !== "ok" || snapState === "unavailable") return true;
     const repos = Array.isArray(data.repositories) ? data.repositories : null;
+    if (data.coverage_partial && !repos?.length) return true;
     return Boolean(repos && repos.length > 0 && !repos.some(repo => repo && repo.status === "ok"));
   }
 
@@ -760,11 +761,13 @@
     if (ageUnknown) caveats.push("age unknown");
     if (unbounded) caveats.push("freshness unknown");
     if (partial) caveats.push("a repository is unknown");
+    else if (prs.coverage_partial) caveats.push("coverage incomplete");
     if (truncated) caveats.push("not all PRs listed");
     const parens = ageText ? [ageText, ...caveats] : caveats;
     const openWord = open === 1 ? "open PR" : "open PRs";
     const suffix = parens.length ? ` (${parens.join(", ")})` : "";
-    return [chip(href, open, `${openWord}, ${queued} queued${suffix}`, caveats.length ? "warn" : "")];
+    return [chip(href, prs.coverage_partial && open === 0 ? "?" : open,
+      `${openWord}, ${queued} queued${suffix}`, caveats.length ? "warn" : "")];
   }
 
   // ---- Panel age: one helper for every page ----

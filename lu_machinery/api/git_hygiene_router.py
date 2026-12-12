@@ -1966,8 +1966,11 @@ async def pull_requests(ctx: MonitorContext = Depends(get_ctx), view: str | None
     usable = [repo for repo in rows if isinstance(repo, dict) and repo.get("status") == "ok"]
     if view == "monitor":
         monitor = await asyncio.to_thread(monitor_projects)
-        payload = {**payload, "repositories": monitor.repository_rows(rows, "pull_requests"),
-                   "monitor": monitor.catalog(), "coverage_partial": len(usable) != len(rows)}
+        visible = monitor.repository_rows(rows, "pull_requests")
+        incomplete = len(usable) != len(rows) or monitor.reason is not None
+        payload = {**payload, "repositories": visible, "monitor": monitor.catalog(), "coverage_partial": incomplete}
+        rows = visible
+        usable = [repo for repo in visible if repo.get("status") == "ok"]
     return JSONResponse(content=payload, headers=panel_values.snapshot_headers(
         # Periodic 120 s background refresh keeps stored age within the TTL;
         # allow two 30 s page cycles and collection/HTTP margin in the bound.

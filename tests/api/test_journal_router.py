@@ -100,12 +100,16 @@ def _build_client(*, client: tuple[str, int] = ("127.0.0.1", 50000), base_url: s
 
 def test_monitor_journal_selects_display_key_and_keeps_a_filtered_page_navigable(tmp_path, monkeypatch):
     """Hidden and private entries must never reappear through the picker, paging or raw query key."""
+    from lu_machinery.api.monitor_context import fixture_context
+
     monitor = MonitorProjects(
         {"machinery": MonitorProject("nv", "North View", "#316abc", ("journal",), 0)},
         frozenset({"public"}), frozenset({"fixture/public"}), {"machinery": "fixture/machinery"}, {},
     )
     monkeypatch.setattr(journal_router, "load_fleet_repos", lambda: _FIXTURE_REPOS)
     monkeypatch.setattr(journal_router, "monitor_projects", lambda: monitor)
+    confirmed = {("machinery", "fixture/machinery")}
+    monkeypatch.setattr(journal_router, "confirmed_public_by_key", lambda _: frozenset(confirmed))
     argv = tmp_path / "argv.json"
     payload = {"schema": "journal.v1", "total": 7, "latest_id": 7, "entries": [
         _sample_entry(7, project="infra-private", headline="Private fixture entry"),
@@ -116,6 +120,7 @@ def test_monitor_journal_selects_display_key_and_keeps_a_filtered_page_navigable
     monkeypatch.setenv("LU_DRIVER_STATE_CLI", str(cli))
 
     with _build_client() as client:
+        client.app.state.ctx = fixture_context(tmp_path)
         response = client.get("/api/journal?view=monitor&limit=3")
         body = response.json()
         assert body["total"] is None and body["coverage_partial"]
@@ -133,6 +138,18 @@ def test_monitor_journal_selects_display_key_and_keeps_a_filtered_page_navigable
         assert default["total"] == 7
         assert [row["project"] for row in default["entries"]] == ["infra-private", "public", "machinery"]
         assert "monitor" not in default
+
+        # A fresh-looking cached Journal page must not survive the loss of public authority.
+        confirmed.clear()
+        confirmed.add(("machinery", "fixture/former-slug"))
+        recently_private = client.get("/api/journal?view=monitor&limit=3").json()
+        assert recently_private["entries"] == []
+        assert [row["key"] for row in recently_private["projects"]] == ["fleet"]
+        assert client.get("/api/journal?view=monitor&project=nv").status_code == 422
+        # A selector refusal has no active slug, even beside prior positive visibility evidence.
+        confirmed.add(("machinery", "fixture/machinery"))
+        monitor.active_slugs.clear()
+        assert client.get("/api/journal?view=monitor&project=nv").status_code == 422
 
 
 def test_journal_route_and_page_contracts_registered() -> None:
@@ -1018,12 +1035,12 @@ def test_monitor_owner_waits_carry_only_confirmed_refs_and_keep_global_waits(tmp
 
     monitor = MonitorProjects(
         {"machinery": MonitorProject("mc", "Tooling", "#316abc", ("owner_waits",), 0)},
-        frozenset({"public"}), frozenset({"fixture/public"}), {"machinery": "fixture/machinery"}, {},
+        frozenset({"public"}), frozenset({"fixture/public"}), {"machinery": "transfer-target/machinery"}, {},
     )
     monkeypatch.setattr(journal_router, "load_fleet_repos", lambda: _FIXTURE_REPOS)
     monkeypatch.setattr(journal_router, "monitor_projects", lambda: monitor)
     monkeypatch.setattr(journal_router, "confirmed_public_by_key",
-                        lambda _: frozenset({("machinery", "fixture/machinery"), ("public", "fixture/public")}))
+                        lambda _: frozenset({("machinery", "transfer-target/machinery"), ("public", "fixture/public")}))
     payload = {
         "schema": "owner_wait.v1", "as_of": "2026-11-30T12:00:00Z",
         "items": [
@@ -1048,6 +1065,8 @@ def test_monitor_owner_waits_carry_only_confirmed_refs_and_keep_global_waits(tmp
     assert hidden_wait["lane"] == "Withheld" and hidden_wait["what"] == "Details withheld"
     assert "Hidden project title" not in monitor_response.text and "fixture/public" not in monitor_response.text
     assert linked_wait["blocks"]["public"][0]["project_key"] == "mc"
+    assert linked_wait["blocks"]["public"][0]["url"] == "https://github.com/transfer-target/machinery/issues/3"
+    assert default["items"][2]["blocks"]["public"][0]["url"] == "https://github.com/fixture/machinery/issues/3"
     assert result["covered_project_keys"] == ["mc"]
 
 

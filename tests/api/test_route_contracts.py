@@ -1259,6 +1259,13 @@ assert.doesNotMatch(staleChip, /observed|cached/);
 const staleSummary = renderQueueSummary(sixteenPrs, 'expired', 441);
 assert.match(staleSummary, /<b>16<\/b> open PRs, <b>0<\/b> queued \(7 min old, stale\)/);
 assert.doesNotMatch(staleSummary, /observed|cached|snapshot is expired/i);
+
+// A healthy collector cannot establish zero after the Monitor configuration removed its rows.
+const unreadable = {status: 'ok', repositories: [], coverage_partial: true,
+  monitor: {status: 'configuration_error', reason: 'invalid_monitor_accent'}};
+assert.match(M.prChips(unreadable, '/pull-requests', 'fresh', 0).join(''), /PRs unknown/);
+const partial = {...sixteenPrs, coverage_partial: true};
+assert.match(M.prChips(partial, '/pull-requests', 'fresh', 125).join(''), /coverage incomplete/);
 """
     ran = subprocess.run(
         ["node", "-e", node_script, str(dashboards / "machinery.js")],

@@ -47,6 +47,9 @@ def test_monitor_pull_requests_omit_hidden_empty_groups_and_keep_private_counts(
     with TestClient(test_app) as client:
         response = client.get("/api/git/pull-requests?view=monitor")
         default = client.get("/api/git/pull-requests").json()
+        monkeypatch.setattr(git_hygiene_router, "monitor_projects",
+                            lambda: MonitorProjects({}, frozenset(), frozenset(), {}, {}, "monitor_registry_unavailable"))
+        unavailable = client.get("/api/git/pull-requests?view=monitor")
     assert response.status_code == 200
     visible, private = response.json()["repositories"]
     assert (visible["name"], visible["project_key"], visible["open_total"]) == ("North View", "nv", 0)
@@ -56,6 +59,9 @@ def test_monitor_pull_requests_omit_hidden_empty_groups_and_keep_private_counts(
         assert text not in response.text
     assert [row["key"] for row in default["repositories"]] == ["int-hidden", "int-visible", "int-private", "int-removed"]
     assert "monitor" not in default
+    assert unavailable.json()["coverage_partial"] is True
+    assert unavailable.json()["repositories"] == []
+    assert unavailable.headers["x-snapshot-state"] == "unavailable"
 
 
 def _git(repo: Path, *args: str) -> str:

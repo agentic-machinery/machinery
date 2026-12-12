@@ -1200,8 +1200,8 @@ function renderProjectPicker(monitor, selected) {
   if (!catalog.length) return "";
   if (catalog.length > 6) {
     return '<label for="project-select">Project</label><select id="project-select">'
-      + `<option value=""${selected ? "" : " selected"}>All projects</option>`
-      + catalog.map(project => `<option value="${escapeHtml(project.key)}"${project.key === selected?.key ? " selected" : ""}>`
+      + `<option value=""${selected ? "" : ' selected=""'}>All projects</option>`
+      + catalog.map(project => `<option value="${escapeHtml(project.key)}"${project.key === selected?.key ? ' selected=""' : ""}>`
         + `${escapeHtml(project.name)}</option>`).join("") + "</select>";
   }
   return `<a href="#projects"${selected ? "" : ' aria-current="page"'}>All projects</a>`

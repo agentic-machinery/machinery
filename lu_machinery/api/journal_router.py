@@ -348,18 +348,24 @@ def _journal_payload(
 
 
 def _monitor_journal_projects(
-    projects: list[dict[str, Any]], monitor: MonitorProjects,
+    projects: list[dict[str, Any]], monitor: MonitorProjects, confirmed: frozenset[tuple[str, str]],
 ) -> dict[str, dict[str, Any]]:
     named_keys = {project.key for project in monitor.named.values()}
     result = {}
     for row in projects:
         key = row["key"]
+        if key == "fleet":
+            result[key] = {"key": "repo:fleet" if key in named_keys else key, "label": "Fleet", "private": False}
+            continue
         if row["private"] or key in monitor.hidden:
+            continue
+        slug = monitor.active_slugs.get(key)
+        if slug is None or (key, slug) not in confirmed:
             continue
         if project := monitor.named.get(key):
             projected = {**row, "key": project.key, "label": project.name}
-            if "journal" in project.sources:
-                projected["project_key"] = project.key
+            if project_key := monitor.public_key(key, slug, "journal"):
+                projected["project_key"] = project_key
         else:
             projected = {**row, "key": f"repo:{key}" if key in named_keys else key}
         result[key] = projected
@@ -367,10 +373,11 @@ def _monitor_journal_projects(
     return dict(sorted(result.items(), key=lambda item: order.get(item[0], len(order))))
 
 
-def _journal_response(payload: dict[str, Any], age: float, monitor: MonitorProjects | None) -> JSONResponse:
+def _journal_response(
+    payload: dict[str, Any], age: float, monitor: MonitorProjects | None, projects: dict[str, dict[str, Any]] | None,
+) -> JSONResponse:
     unavailable = payload["availability"] != "available"
-    if monitor is not None:
-        projects = _monitor_journal_projects(payload["projects"], monitor)
+    if monitor is not None and projects is not None:
         scoped = payload["filters"]["project"]
         entries = [
             {**entry, "project": project["key"], "project_key": project.get("project_key")}
@@ -422,8 +429,13 @@ def get_journal(
 
     projects = _project_catalog()
     monitor = monitor_projects() if view == "monitor" else None
-    allowed_projects = ({row["key"]: key for key, row in _monitor_journal_projects(projects, monitor).items()}
-                        if monitor is not None else {item["key"]: item["key"] for item in projects})
+    visible_projects = None
+    if monitor is not None:
+        ctx = getattr(request.app.state, "ctx", None)
+        confirmed = confirmed_public_by_key(ctx) if ctx is not None else frozenset()
+        visible_projects = _monitor_journal_projects(projects, monitor, confirmed)
+    allowed_projects = ({row["key"]: key for key, row in visible_projects.items()}
+                        if visible_projects is not None else {item["key"]: item["key"] for item in projects})
 
     canonical_project: str | None = None
     if project is not None:
@@ -479,7 +491,7 @@ def get_journal(
         return _journal_response(_journal_payload(
             availability=availability, observed_at=observed_at, total=None, latest_id=None,
             limit=parsed_limit, offset=parsed_offset, filters=filters, projects=projects, entries=[],
-        ), 0.0, monitor)
+        ), 0.0, monitor, visible_projects)
 
     cli = _resolve_cli()
     if cli is None:
@@ -507,7 +519,7 @@ def get_journal(
             if cached is not None and (now_mono - cached[0]) < JOURNAL_HTTP_TTL_S:
                 _JOURNAL_HTTP_CACHE.move_to_end(cache_key)
                 age_s = max(0.0, now_mono - cached[0])
-                return _journal_response(cached[1], age_s, monitor)
+                return _journal_response(cached[1], age_s, monitor, visible_projects)
 
     cmd = [cli, "journal", "list", "--json", "--limit", str(parsed_limit), "--offset", str(parsed_offset)]
     if canonical_project is not None:
@@ -560,7 +572,7 @@ def get_journal(
             _JOURNAL_HTTP_CACHE.move_to_end(cache_key)
             while len(_JOURNAL_HTTP_CACHE) > _JOURNAL_HTTP_CACHE_MAX:
                 _JOURNAL_HTTP_CACHE.popitem(last=False)
-    return _journal_response(payload, 0.0, monitor)
+    return _journal_response(payload, 0.0, monitor, visible_projects)
 
 
 # ---- Owner waits (#1753): decisions and actions waiting on the owner ----
@@ -674,12 +686,15 @@ def _monitor_owner_waits(
         withheld = 0
         for ref in blocks["public"]:
             key = ref["repo"]
-            slug = ref["url"].removeprefix("https://github.com/").rsplit("/issues/", 1)[0].lower()
-            if key in monitor.hidden or slug in monitor.hidden_slugs or (key, slug) not in confirmed:
+            # The CLI supplied an exact registry key and number. Its default v1 URL
+            # may name the older slug of that same repository during a transfer.
+            slug = monitor.active_slugs.get(key)
+            if slug is None or key in monitor.hidden or (key, slug) not in confirmed:
                 withheld += 1
                 continue
             project = monitor.named.get(key)
             refs.append({**ref, "repo": project.name if project is not None else key,
+                         "url": f"https://github.com/{slug}/issues/{ref['number']}",
                          "project_key": monitor.public_key(key, slug, "owner_waits")})
         items.append({
             **item, "lane": "Withheld" if withheld or item["lane"] in monitor.hidden else item["lane"],
