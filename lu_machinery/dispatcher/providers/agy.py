@@ -31,9 +31,10 @@ _BACKGROUND_TERMINATED_RE = re.compile(r"terminating (?P<count>\d+) background t
 _PRINT_TIMEOUT_PARTIAL_RE = re.compile(r"print timeout after \S+ with turn in progress")
 # The model RPC is logged before it returns any conversation stream events.
 _MODEL_REQUEST_RE = re.compile(rb"\bstreamGenerateContent\b")
-# The retained request line identifies the RPC. A bare name in an error payload does not.
-_MODEL_REQUEST_ENDPOINT_RE = re.compile(
-    r"\bPOST[ \t]+(?:https://[^/\s]+)?/v1internal:streamGenerateContent(?=[?\s]|$)"
+# The provider log records the RPC in a glog record from its HTTP helper.
+_MODEL_REQUEST_LOG_RE = re.compile(
+    rb"(?m)^I[0-9]{4} [0-9]{2}:[0-9]{2}:[0-9]{2}\.[0-9]{6}[ \t]+[0-9]+"
+    rb"[ \t]+http_helpers\.go:[0-9]+\] URL: https://[^/\s]+/v1internal:streamGenerateContent\?alt=sse[ \t]+Trace: "
 )
 # One structured diagnostic line the CLI writes beside the terminal result.
 # Status and code are the provider's own classification, the same role as
@@ -232,7 +233,7 @@ def invocation_log_path(argv: list[str]) -> Path | None:
     return Path(argv[argv.index("--log-file") + 1])
 
 
-def model_request_observer(argv: list[str]) -> Callable[[], bool] | None:
+def model_request_observer(argv: list[str], *, structured: bool = False) -> Callable[[], bool] | None:
     """Observe complete model-request lines appended to this AGY invocation's log."""
     path = invocation_log_path(argv)
     if path is None:
@@ -242,6 +243,7 @@ def model_request_observer(argv: list[str]) -> Callable[[], bool] | None:
     except OSError:
         offset = 0
     last_size = offset
+    pattern = _MODEL_REQUEST_LOG_RE if structured else _MODEL_REQUEST_RE
 
     def observed() -> bool:
         nonlocal offset, last_size
@@ -257,7 +259,7 @@ def model_request_observer(argv: list[str]) -> Callable[[], bool] | None:
         last_size = size
         complete, newline, _ = chunk.rpartition(b"\n")
         offset += len(complete) + len(newline)
-        return _MODEL_REQUEST_RE.search(complete) is not None
+        return pattern.search(complete) is not None
 
     return observed
 
@@ -456,6 +458,7 @@ def _unsuccessful(result: dict) -> str:
 
 def parse(
     stdout: str, stderr: str, returncode: int, final_text: str | None, *, output_schema: dict | None = None,
+    observe_model_request: Callable[[], bool] | None = None,
 ) -> ParsedResult:
     if returncode and not stdout.strip() and _schema_refused(stderr):
         return ParsedResult(None, None, _SCHEMA_REFUSAL, start_refusal=StartRefusal.SETUP)
@@ -541,11 +544,11 @@ def parse(
             and last_step_type == "error_message"
             and terminal_error.startswith("NOT_FOUND (code 404):")
         ):
-            operation = "model generation (streamGenerateContent)" if any(
-                _MODEL_REQUEST_ENDPOINT_RE.search(line)
-                for line in stderr.split("\n")
-                if not line.lstrip().startswith((_AGY_ERROR_PREFIX, "error:"))
-            ) else "operation unknown"
+            operation = (
+                "model generation (streamGenerateContent)"
+                if observe_model_request is not None and observe_model_request()
+                else "operation unknown"
+            )
             error = f"agy: NOT_FOUND (HTTP 404), last step error_message, {operation}"
         elif capacity := _stderr_capacity(diagnostic):
             # The provider's message and reset hint stay in the retained stream.

@@ -3529,6 +3529,14 @@ def supervise(path: Path, options: dict | None = None, hard_timeout: float | Non
                         if child is None:
                             start_refusal = StartRefusal.BOUNDARY
                         return
+                provider_log = None
+                observe_agy_model_request = None
+                if spec.agent == "agy":
+                    from lu_machinery.dispatcher.providers.agy import invocation_log_path, model_request_observer
+
+                    provider_log = invocation_log_path(invocation.argv)
+                    # Capture the previous log size before the child can write this invocation's request.
+                    observe_agy_model_request = model_request_observer(invocation.argv, structured=True)
                 # A fixed argv list from the provider's builder (and the boundary launcher), no shell.
                 child = subprocess.Popen(  # nosemgrep: python.lang.security.audit.dangerous-subprocess-use-audit
                     invocation.argv,
@@ -3543,9 +3551,6 @@ def supervise(path: Path, options: dict | None = None, hard_timeout: float | Non
                 if record.get("provider_started_at") is None:
                     record["provider_started_at"] = store.now()
                 if spec.agent == "agy":
-                    from lu_machinery.dispatcher.providers.agy import invocation_log_path
-
-                    provider_log = invocation_log_path(invocation.argv)
                     record["log_paths"]["provider"] = (
                         str((spec.worktree / provider_log).absolute()) if provider_log is not None else None
                     )
@@ -3597,9 +3602,11 @@ def supervise(path: Path, options: dict | None = None, hard_timeout: float | Non
             final_text = final.read_text(errors="replace") if final and final.exists() else None
             stdout = stdout_path.read_text(errors="replace")
             stderr = stderr_path.read_text(errors="replace")
-            parse_options = (
+            parse_options: dict[str, object] = (
                 {"output_schema": schema} if spec.agent in {"agy", "claude", "codex"} and schema is not None else {}
             )
+            if observe_agy_model_request is not None:
+                parse_options["observe_model_request"] = observe_agy_model_request
             parsed = provider.parse(stdout, stderr, exit_code, final_text, **parse_options)
             if spec.agent == "codex" and (reasons := getattr(parsed, "exec_rejection_reasons", ())):
                 record["codex_exec_rejection_reasons"] = list(reasons)

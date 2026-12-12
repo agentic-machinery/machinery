@@ -16,6 +16,7 @@ import pytest
 from lu_machinery.common.repo_root import machinery_root
 from lu_machinery.dispatcher import agy_sandbox, cli, git, store, worker
 from lu_machinery.dispatcher.providers import agy as agy_provider
+from lu_machinery.dispatcher.types import Invocation, TaskSpec
 from tests.dispatcher.test_providers_b import _bind_agy_test_host, _github_meta_path
 from tests.helpers.product_tree import configured_roots  # noqa: F401
 from tests.host_context.conftest import host_layout as host_layout
@@ -584,46 +585,104 @@ def agy_not_found_stream():
     return events, diagnostic
 
 
-@pytest.mark.parametrize(("request_line", "diagnostic_detail", "operation"), [
+_AGY_MODEL_REQUEST = (
+    "I0102 03:04:05.123456     123 http_helpers.go:824] URL: "
+    "https://provider.example/v1internal:streamGenerateContent?alt=sse "
+    "Trace: redacted-trace ResponseID: redacted-response\n"
+)
+
+
+@pytest.mark.parametrize(("provider_log", "error_detail", "operation"), [
     pytest.param(
-        "POST /v1internal:streamGenerateContent?request=redacted-request\n",
-        "",
-        "model generation (streamGenerateContent)",
-        id="recognized-rpc",
-    ),
-    pytest.param(
-        "POST https://provider.example/v1internal:streamGenerateContent\n",
-        "",
-        "model generation (streamGenerateContent)",
-        id="recognized-url",
+        _AGY_MODEL_REQUEST, "", "model generation (streamGenerateContent)", id="recognized-provider-log",
     ),
     pytest.param("", "", "operation unknown", id="no-request"),
     pytest.param(
-        "POST /v1internal:streamGenerateContentOther\n", "", "operation unknown", id="unrecognized-rpc",
+        _AGY_MODEL_REQUEST.replace("http_helpers.go", "errorreport.go"), "", "operation unknown", id="wrong-log-source",
+    ),
+    pytest.param(_AGY_MODEL_REQUEST.rstrip("\n"), "", "operation unknown", id="incomplete-log-record"),
+    pytest.param("", _AGY_MODEL_REQUEST, "operation unknown", id="log-shaped-stderr"),
+    pytest.param(
+        "", "  POST /v1internal:streamGenerateContent\n", "operation unknown", id="multiline-error-payload",
     ),
     pytest.param(
-        "", " POST /v1internal:streamGenerateContent", "operation unknown", id="request-in-payload",
+        "", "Error: POST /v1internal:streamGenerateContent\n", "operation unknown", id="capitalized-error-payload",
     ),
 ])
 def test_agy_terminal_not_found_reports_only_an_allowlisted_operation(
-    agy_not_found_stream, request_line, diagnostic_detail, operation,
+    tmp_path, agy_not_found_stream, provider_log, error_detail, operation,
 ):
     """Defect class: a missing resource loses its operation or leaks a provider identifier."""
     events, diagnostic = agy_not_found_stream
-    diagnostic["short_error"] += diagnostic_detail
     stdout = "\n".join(map(json.dumps, events)) + "\n"
-    stderr = f"{request_line}error: {diagnostic['short_error']}\nAGY_ERROR: {json.dumps(diagnostic)}\n"
+    stderr = f"error: {diagnostic['short_error']}\n{error_detail}AGY_ERROR: {json.dumps(diagnostic)}\n"
+    log = tmp_path / "provider.log"
+    observe = agy_provider.model_request_observer(["--log-file", str(log)], structured=True)
+    if provider_log:
+        log.write_text(provider_log)
 
-    parsed = agy_provider.parse(stdout, stderr, 3, None)
+    parsed = agy_provider.parse(stdout, stderr, 3, None, observe_model_request=observe)
 
     error = parsed.error or ""
     assert error.startswith("agy:")
     assert "NOT_FOUND" in error and "HTTP 404" in error
     assert "error_message" in error and operation in error
-    assert "redacted-id" not in error and "redacted-request" not in error
+    assert "redacted-id" not in error and "redacted-trace" not in error and "redacted-response" not in error
     assert "POST" not in error and "provider.example" not in error
     assert not parsed.rate_limited
     assert parsed.start_refusal is None
+
+
+@pytest.mark.parametrize("fresh_request", [True, False], ids=["current-launch", "previous-launch-only"])
+def test_agy_worker_attributes_only_a_request_from_this_launch(
+    tmp_path, monkeypatch, agy_not_found_stream, fresh_request,
+):
+    """Defect class: settlement loses the provider-log signal or attributes a stale request."""
+    events, diagnostic = agy_not_found_stream
+    repo, _ = _linked_worktree(tmp_path)
+    tasks = tmp_path / "tasks"
+    (tasks / "logs").mkdir(parents=True)
+    monkeypatch.setenv("LU_TASKS_DIR", str(tasks))
+    monkeypatch.setenv("LEARN_UKRAINIAN_PYTHON", sys.executable)
+    monkeypatch.setattr(worker, "_reap_settled", lambda *_args, **_kwargs: None)
+    monkeypatch.setattr(worker.headroom, "check_plan", lambda *_args, **_kwargs: None)
+    monkeypatch.setattr(worker.headroom, "check_runtime", lambda *_args, **_kwargs: None)
+    monkeypatch.setattr(agy_sandbox, "verify", lambda *_args: ({}, None, None))
+    monkeypatch.setattr(agy_sandbox, "unavailable", lambda: None)
+    monkeypatch.setattr(agy_sandbox, "scratch", lambda _task_id: tmp_path / "provider-scratch")
+    log = tmp_path / "provider.log"
+    log.write_text(_AGY_MODEL_REQUEST)
+    stream = "\n".join(map(json.dumps, events)) + "\n"
+    diagnostic_line = f"AGY_ERROR: {json.dumps(diagnostic)}\n"
+    request_line = _AGY_MODEL_REQUEST if fresh_request else "housekeeping\n"
+    code = (
+        "import sys\n"
+        "with open(sys.argv[2], 'a') as log:\n"
+        f"    log.write({request_line!r})\n"
+        f"sys.stdout.write({stream!r})\n"
+        f"sys.stderr.write({diagnostic_line!r})\n"
+        "sys.exit(3)\n"
+    )
+    monkeypatch.setattr(worker.runtime_context, "build", lambda _spec, env: Invocation(
+        [sys.executable, "-c", code, "--log-file", str(log)], None, env, None,
+    ))
+    spec = TaskSpec(
+        "agy-missing-resource", "agy", "gemini-4-neon-high", None, "read-only", repo,
+        tmp_path / "source.prompt", tasks / "agy-missing-resource.result",
+    )
+    spec.prompt_file.write_bytes(b"Replay the fixture.")
+    record = store.new_record(spec, {"key": "public", "github": "example/fixture"}, "main",
+                              _git(repo, "rev-parse", "HEAD"), {"research_owned_path": []})
+    record["prompt_file"] = str(tasks / "agy-missing-resource.prompt")
+    path = store.create(record, b"Replay the fixture.")
+
+    worker.supervise(path)
+
+    settled = json.loads(path.read_text())
+    assert settled["status"] == "failed"
+    assert "NOT_FOUND (HTTP 404)" in settled["error"]
+    operation = "model generation (streamGenerateContent)" if fresh_request else "operation unknown"
+    assert operation in settled["error"]
 
 
 @pytest.mark.parametrize(("section", "field", "value"), [
