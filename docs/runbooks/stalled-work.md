@@ -64,18 +64,20 @@ CTO inbox as `request` mail, even if an unrelated scan error prevents ordinary
 packets from being sent. An empty report sends no mail. Packet keys include cycle, lane and
 the digest of the sorted row set, excluding changing age values. Retries in
 one cycle deduplicate; the next cycle repeats unresolved work. No tmux input,
-push, rebase, deletion or task-record write occurs. Missing Git or GitHub
-evidence produces errors, exit 1 and no routing from that report. The same
+push, rebase, deletion or task-record write occurs. Scan-wide failures to read
+Git or GitHub evidence produce errors, exit 1 and suppress ordinary routing. The same
 applies if a registered checkout is missing or a task with a branch or PR
 has missing, unregistered or conflicting repository fields. A terminal
 read-only record that never had a worktree, dispatch branch or recorded commit
 (for example a review that failed before it started) has no work to deliver;
 its repository refusal is counted by code under `unbound_terminal_records`
-instead. Evidence reads never fetch objects. A remote head the checkout has
-not fetched yet is an error only when the work is not already reachable from
-a fetched head; GitHub merge-queue candidates (`gh-readonly-queue/`) are not
-used as publication evidence, because the base and the queued PR head they are
-built from are listed on their own. An unknown
+instead. Evidence reads never fetch objects. When a task's ancestry check still
+needs an advertised remote object absent from the checkout, the JSON report
+maps that task's ID to `missing_remote_object` in `needs_git_evidence`.
+The task's stall status stays unresolved and independently proven stalls still
+route. A fetched head that already contains the commit establishes publication.
+GitHub merge-queue candidates (`gh-readonly-queue/`) add no publication evidence
+because the base and queued PR head are listed on their own. An unknown
 PR verdict instead produces a `verdict_unknown` row for `claude-cto`, with the
 reason and unknown age, while other rows continue routing. The keeper's
 post-step ignores the observer's exit status so a scan failure does not mark
