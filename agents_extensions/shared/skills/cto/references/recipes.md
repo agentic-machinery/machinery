@@ -3,12 +3,34 @@
 Ways of working earlier CTO sessions settled on. Each procedure lives with its owner; this
 file only points there and adds what the CTO seat learned on top.
 
+## Keep tool results small
+
+Set `$scratch` to the session scratch directory. Save large replies there before they
+reach Bash, REPL or Poll output.
+Read selected fields or a bounded preview. Keep the whole reply for follow-up, and verify
+the command's exit code before trusting any projection. For asynchronous commands, redirect
+at launch so Poll returns a verdict, a count or a path. Keep commands and generated files
+small in the tool arguments too. Reuse a scratch script for a repeated query.
+
+```bash
+"$LEARN_UKRAINIAN_PYTHON" -I -m lu_machinery.dispatch status "$task" \
+    --run-nonce "$nonce" > "$scratch/task-status.json" &&
+  jq -c '{task_id,run_nonce,status,head_sha,delivery_merge_sha,worktree_disposition}' "$scratch/task-status.json"
+```
+
+For a predecessor task without a known nonce, omit `--run-nonce` on discovery and
+record the full nonce for later reads. Select `error`, receipt fields or nested provenance
+from the saved JSON on demand. A command failure or a missing required field is unknown.
+For long ID lists, count all matching rows and extract the fields for each candidate.
+For logs, start with the stage and typed errors (see [Cycle telemetry](#cycle-telemetry)),
+then read matching lines with `rg -n` or ranges with `sed -n`. A bounded preview cannot
+establish that a record is absent. Use the complete body and fence for authority deliveries.
+
 ## Which Monitor read answers which question
 
 Read fleet state from the Monitor; run `gh` by hand only for what no row below covers (one PR's
 diff or checks, an issue's comments). Every route is on the loopback Monitor
 (`http://127.0.0.1:8765`); an `unknown` or `stale` answer is unknown, never zero.
-Before listing owner waits, check each item live with a command, file read, or API read and close any wait already satisfied. List all candidates in the relevant source before claiming an item is missing.
 
 | Question | Read |
 | --- | --- |
@@ -21,6 +43,123 @@ Before listing owner waits, check each item live with a command, file read, or A
 | Failures by stage and code | `/api/telemetry/v1/errors?hours=6` |
 | Lane activity | `/api/journal?since=24h&limit=100` |
 | A stream's pick list | `/api/work/v1/next?stream=<stream>` |
+
+## Journal and owner promises
+
+Save every page from `/api/journal?since=24h&limit=100`, then repeat for
+`type=decision&since=7d&limit=100` and `type=note&since=7d&limit=100`. Follow
+`next_offset` with `offset=<next_offset>` until it is null. The journal accepts `24h`,
+`7d`, `30d`, `all` or an RFC3339 instant ending in `Z`, a limit of 1–100, and a
+`project=<key>` from `projects`. For example:
+
+```bash
+curl -fsS 'http://127.0.0.1:8765/api/journal?since=24h&limit=100' > "$scratch/journal-page.json" &&
+  jq -c '{availability,total,next_offset}, (.entries[] | {id,type,project,headline: .headline[:160]})' "$scratch/journal-page.json"
+```
+
+Treat failed reads, `availability` other than `available`, `status` other than `ok` or
+`heartbeat: false` as unknown. Read the bodies of incidents, daily digests and candidates
+for owner promises. Search all saved decision and note bodies for commitments to the owner
+(for example “next”, “for owner review”, or “decisions I need from you”) and open those entries.
+
+Read firing alerts at `/api/ops/v1/alerts`; even an `UnrecognizedAlert` needs an owner.
+Save `lu-driver-state owner-wait list --json` and project `.items[] | {id,lane,what}`.
+Verify every candidate live and close satisfied waits. Find each promise's delivery or give
+it an owner and date. Before asking the owner, inspect the subject's tracker histories,
+related journal entries and owner replies (Jean and Fleet Comms). Record an existing answer
+with `lu-driver-state owner-wait answer <ID> --answer '<paraphrase>'`. Take any authorized
+action that resolves the wait. If a decision remains, put options needing no owner action
+first. Reuse the stable subject key with `owner-wait add --subject`
+(for example `machinery#12/merge-grant`) and use any existing open ask the command names.
+
+## Inbox scope and worker questions
+
+Once per session use `"$LEARN_UKRAINIAN_PYTHON" -I -m lu_machinery.fleet_comms backlog`
+to locate and drain legacy `claude-cto-<id>` recipients with your session worker ID. Report
+them as producer defects. The durable recipient is `claude-cto`; the authority refuses
+publication to per-session names.
+
+Inspect the `claude-epics` slot (see `area_assignments.yaml`, `epics.slots`) in backlog.
+Check the epics lease at `/api/session-streams/v1/status/{stream_id}`
+(`docs/runbooks/session-streams-monitor-api.md`). Drain that slot as an ordinary consumer
+only while no other epics driver holds the lease. Return the drain to that driver when
+it resumes. The authority filters legacy supervisory mail out of ordinary claim and replay
+and refuses new supervisory mail for ordinary recipients.
+
+Before deciding a worker's request, use `fleet_comms fleet exchange --recipient <task-id>
+--since <dispatch time>` with the bare task ID and time from its task record. It lists
+sender, time, state and digest across sessions. An empty list or a failed read gives no
+proof that no order was sent. If the seat lacks the text of a listed `claude-cto` order,
+ask the worker (the reader of that text) to quote it by `created_at` and wait for the quote.
+Check `/api/fleet/deliveries?state=dead_lettered`, then `state=failed` (Monitor `/comms`).
+
+## Cycle telemetry
+
+Use `"$LEARN_UKRAINIAN_PYTHON" -I -m lu_machinery.telemetry.query --scope all` with
+`errors --hours 6`, `capacity --hours 6` and `trace <task-id>` for stage timelines.
+`--host-id <opaque-id>` focuses the first two on an emitter and `--host-id unknown`
+shows events without server attribution. See `docs/runbooks/agent-telemetry.md`.
+When telemetry misses the task, stage, attempt or head, check task records, failed logs or
+JUnit. This includes failed commands, missing/unknown stages, incomplete logs, missing
+coverage or JUnit, unbound attempts, unknown or null fields and empty lists.
+
+## Lane keeper
+
+The private operations doc names the host units and logs. Verify a clean tick, its wake
+and every running lane pane. Fix a failed or empty tick before nudging lanes. For a keeper
+alert, inspect the pane's process tree and confirm it can restart via the launcher child.
+After a keeper config edit, verify one tick before nudging. Claude waits for the tokened
+prompt. For live Codex drivers count `"type":"compacted"` events under
+`$CODEX_HOME/sessions`. Order handoff from the fourth, before the eighth, and at seven
+restart after `HANDOFF-DONE`. Measure each new lane rule against every lane this cycle
+and name its enforcement control.
+
+## Queue and ownership
+
+Compare candidate ancestry via
+`gh api repos/<owner>/<repo>/compare/<fix-sha>...<candidate-sha>` (`ahead` or `identical`).
+Check keeper reasons for approved green PRs outside the queue. Name each hold, its tracker
+owner and release condition, and clear it when satisfied.
+
+Run `"$LEARN_UKRAINIAN_PYTHON" -I -m lu_machinery.orchestration.pr_ownership check`.
+It prints one JSON row per PR it cannot treat as owned. Exit 1 means at least one is
+ownerless, even if other rows are unknown. Exit 2 means all rows are unknown or the
+observation failed (`UNKNOWN` on stderr). An unobservable supervisor is unknown. A live
+task on the branch or named by the head's `X-Agent`, an accepted handoff or recorded
+custody can establish ownership. The keeper checks every five minutes and alerts after
+15 minutes ownerless, then hourly. Assign a successor to each ownerless PR or keeper
+alert this cycle, using the integration owner for queue work in CTO-only mode.
+Begin the brief with `lu_machinery.orchestration.pr_ownership accept --pr <N> --repo <owner/name>`.
+
+Read `pr_ownership status` before using custody. Unknown `custody.evidence` means the
+last tick failed to observe or is missing. A delivery failure can leave known evidence
+with `last_tick.ok` false. `waiting_for_grace` means no action yet. `recorded_custody`
+names an assigned owner (by keeper or coordinator). `unknown_evidence` is unclassified.
+`alert_outstanding` means an alert without recorded custody.
+
+- If the prior worker is live and waiting in the merge queue, its successor runs
+  `accept --pr <N> --repo <owner/name> --custody --from <predecessor-task>` and owns
+  ejection, stale approval, merge confirmation and closeout
+  ([queue custody](../../full-send/references/pr-watch.md#queue-custody)).
+- For an open ownerless PR or an explicit hold for a decision, the CTO records
+  `accept --pr <N> --repo <owner/name> --reason "<why>" --decision-owner "<who>"`.
+  The keeper can also record custody after grace when it can verify the head and ownerlessness.
+  Acceptance, custody or closure clears the alert. Release via `--release` restarts grace.
+
+The forms are mutually exclusive and leave review, CI, enqueue and merge gates in force.
+A successor inherits the review budget and any remaining single infrastructure rerun.
+
+## Retro ledger
+
+You are the sole writer of the infra checkout's `docs/cto/retros/<date>/decisions.yaml`.
+Read `/api/cto/retros` (one retro `/api/cto/retros/<YYYY-MM-DD>`, UI `/retros`).
+Each Sunday land one infra PR adding the documents and ledger, one cited row per change.
+Give every due row a disposition (`status`, `status_reason`, `evidence`, `updated`)
+or a supported new `review_by`. CI refuses open rows due by the newest retro folder.
+At the first Monday UTC cycle, verify the infra checkout's head against remote main and run
+`"$LEARN_UKRAINIAN_PYTHON" -I -m lu_machinery.retro_ledger validate docs/cto/retros --as-of <today>`.
+Record the SHA and exit. On `retro_missed`/1 or exit 2, add one CTO blocker naming the
+typed reason. Carry it until a clean run with evidence.
 
 ## Writes and merging
 
