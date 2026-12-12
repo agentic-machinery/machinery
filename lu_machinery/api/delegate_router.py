@@ -34,6 +34,7 @@ from lu_machinery.orchestration.fleet_repos import FleetRepo, FleetRepoError, lo
 from lu_machinery.orchestration.task_record_store import ARCHIVE_DIR_NAME as TASK_ARCHIVE_DIR_NAME
 from lu_machinery.orchestration.task_record_store import iter_task_record_stats
 from lu_machinery.orchestration.worktree_claims import RELEASED_TASK_STATUSES
+from lu_machinery.telemetry.emit import record_server
 from lu_machinery.work.sources_public import public_repository_id
 
 from . import config, panel_values
@@ -764,8 +765,7 @@ def _active_snapshot_tasks(ctx: MonitorContext) -> dict[str, Any]:
             row["repo"] = repo_name
         rows.append(row)
         live_by_repository[claimed] = live_by_repository.get(claimed, 0) + 1
-        server = task.get("server")
-        server = server if isinstance(server, str) else ""
+        server = record_server(task) or ""
         live_by_server[server] = live_by_server.get(server, 0) + 1
         if task is None or task.get("mode") != "read-only":
             paths = []

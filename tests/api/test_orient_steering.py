@@ -250,25 +250,38 @@ def test_steering_guards_bad_params_and_default_orient_compat(tmp_path):
     assert set(layout.lean) <= set(lean) and {"generated_at", "meta"} <= set(lean)
 
 
-@pytest.mark.parametrize(("servers", "age", "limit", "expected"), [
-    pytest.param(("main", "main"), 1, 4, "live=2; main live=2 free=unknown; host-peer live=0 free=4", id="idle-peer"),
-    pytest.param(("main", "host-peer"), 1, 4, "live=2; main live=1 free=unknown; host-peer live=1 free=3", id="both-live"),
+@pytest.mark.parametrize(("task_fields", "age", "limit", "expected"), [
     pytest.param(
-        ("main", None, ["host-peer"], "unconfigured"), 1, 4,
+        ({"server": "main"}, {"server": "main"}), 1, 4,
+        "live=2; main live=2 free=unknown; host-peer live=0 free=4", id="idle-peer",
+    ),
+    pytest.param(
+        ({"server": "main"}, {"server": "host-peer"}), 1, 4,
+        "live=2; main live=1 free=unknown; host-peer live=1 free=3", id="both-live",
+    ),
+    pytest.param(
+        ({"placement": {"server": "host-peer"}}, {"placement": {"server": "main"}, "server": "host-peer"},
+         {"placement": {}, "server": "main"}), 1, 4,
+        "live=3; main live=2 free=unknown; host-peer live=1 free=3", id="admission-holds",
+    ),
+    pytest.param(
+        ({"server": "main"}, {}, {"server": ["host-peer"]}, {"server": "unconfigured"}), 1, 4,
         "live=4; main live>=1 free=unknown; host-peer live=unknown free=unknown; unknown_attribution=3",
         id="unknown-attribution",
     ),
     pytest.param(
-        ("main",), 61, 4, "live=?; main live=unknown free=unknown; host-peer live=unknown free=unknown",
+        ({"server": "main"},), 61, 4, "live=?; main live=unknown free=unknown; host-peer live=unknown free=unknown",
         id="expired-observation",
     ),
-    pytest.param(("host-peer",), 1, 0, "live=1; main live=0 free=unknown; host-peer live=1 free=0", id="over-limit"),
     pytest.param(
-        ("main",), 1, "bad", "live=1; main live=1 free=unknown; placement=unknown", id="invalid-settings",
+        ({"server": "host-peer"},), 1, 0, "live=1; main live=0 free=unknown; host-peer live=1 free=0", id="over-limit",
+    ),
+    pytest.param(
+        ({"server": "main"},), 1, "bad", "live=1; main live=1 free=unknown; placement=unknown", id="invalid-settings",
     ),
 ])
-def test_steering_workers_exposes_idle_peer_and_unknown_attribution(tmp_path, monkeypatch, servers, age, limit, expected):
-    """Defect class: hiding idle configured servers or claiming spare slots from incomplete attribution."""
+def test_steering_workers_exposes_idle_peer_and_unknown_attribution(tmp_path, monkeypatch, task_fields, age, limit, expected):
+    """Defect class: hiding idle servers or misstating capacity across task record shapes and incomplete inputs."""
     settings = tmp_path / "placement.json"
     settings.write_text(json.dumps({
         "settings": {"enabled": True}, "protocol_version": 1, "wheel_sha256": "a" * 64,
@@ -283,11 +296,9 @@ def test_steering_workers_exposes_idle_peer_and_unknown_attribution(tmp_path, mo
     ctx = fixture_context(tmp_path)
     tasks = ctx.roots.batch_state_dir / "tasks"
     tasks.mkdir(parents=True)
-    for index, server in enumerate(servers):
+    for index, fields in enumerate(task_fields):
         task_id = f"worker-{index}"
-        record = {"schema_version": 2, "task_id": task_id, "status": "spawning"}
-        if server is not None:
-            record["server"] = server
+        record = {"schema_version": 2, "task_id": task_id, "status": "spawning", **fields}
         (tasks / f"{task_id}.json").write_text(json.dumps(record))
     (tasks / "finished.json").write_text(json.dumps({
         "schema_version": 2, "task_id": "finished", "status": "done", "server": "host-peer",
