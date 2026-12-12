@@ -2922,3 +2922,128 @@ def test_trap_coproc_primary_write_bypass_refused(repo: Path, command: str, expe
     payload = {"tool_name": "Bash", "cwd": str(repo), "tool_input": {"command": command}}
     result = _run(repo, payload)
     assert result.returncode == expected, result.stderr
+
+
+@pytest.mark.parametrize(
+    ("command", "where", "expected_var"),
+    [
+        pytest.param("$UNSET AGENTS.md", "primary", "$UNSET", id="bare-unset-var"),
+        pytest.param("${UNSET:-tee} curriculum/tracked.md", "primary", "${UNSET:-tee}", id="braced-param-expansion"),
+        pytest.param("T=tee; X=foo; $X; $T AGENTS.md", "primary", "$T", id="tainted-after-dynamic-cmd"),
+        pytest.param("$(echo tee) AGENTS.md", "primary", "$(...)", id="command-substitution-exec"),
+        pytest.param("$(echo tee) $(echo AGENTS.md)", "dispatch", "$(...)", id="command-substitution-exec-and-arg"),
+        pytest.param("`echo tee` AGENTS.md", "primary", "$(...)", id="backtick-substitution-exec"),
+        pytest.param("/usr/bin/te? AGENTS.md", "primary", "/usr/bin/te?", id="glob-pattern-exec"),
+        pytest.param("EMPTY=; $EMPTY tee AGENTS.md", "primary", "$EMPTY", id="empty-expansion-shift"),
+        pytest.param("$UNSET <primary>/AGENTS.md", "dispatch", "$UNSET", id="dispatch-absolute-primary-arg"),
+        pytest.param("$UNSET --output=<primary>/AGENTS.md", "dispatch", "$UNSET", id="long-option-equals-primary"),
+        pytest.param("$UNSET of=<primary>/AGENTS.md", "dispatch", "$UNSET", id="dd-style-equals-primary"),
+        pytest.param("$UNSET -oAGENTS.md", "primary", "$UNSET", id="attached-short-option-primary"),
+        pytest.param("$UNSET -c 'tee <primary>/AGENTS.md'", "dispatch", "$UNSET", id="quoted-script-primary-arg"),
+        pytest.param("echo <primary>/AGENTS.md | xargs $UNSET", "dispatch", "$UNSET", id="xargs-unresolved-exec"),
+        pytest.param("find . -exec $UNSET {} \\;", "primary", "$UNSET", id="find-exec-unresolved-exec"),
+        pytest.param("case $x in a) $UNSET AGENTS.md;; esac", "primary", "$UNSET", id="case-arm-unresolved-exec"),
+        pytest.param("T=tee; F=AGENTS.md; X=foo; $X; $T $F", "dispatch", "$T", id="unresolved-exec-and-arg"),
+    ],
+)
+def test_issue_2506_unresolved_executable_naming_primary_path_refused(
+    repo: Path, command: str, where: str, expected_var: str
+):
+    """Defect class: an unresolved or dynamic executable word writing a protected primary path is allowed (#2506)."""
+    cwd = repo if where == "primary" else repo / ".worktrees/dispatch/claude/task-1"
+    result = _bash(repo, command.replace("<primary>", str(repo)), cwd=cwd)
+    assert result.returncode == 2, result.stderr
+    assert "unresolved_executable_word" in result.stderr
+    assert expected_var in result.stderr
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        pytest.param('"$LU_PYTHON" -I -m pytest curriculum/tracked.md', id="lu-python-direct"),
+        pytest.param(
+            '"$LEARN_UKRAINIAN_PYTHON" -I -m lu_machinery.api.orient_steering --seat cto',
+            id="learn-ukrainian-python-direct",
+        ),
+        pytest.param(
+            'PY="$LU_PYTHON"; "$PY" -c pass; "$PY" -I -m pytest curriculum/tracked.md',
+            id="alias-and-multi-statement",
+        ),
+        pytest.param(
+            'if true; then "$LU_PYTHON" -I -m pytest curriculum/tracked.md; fi',
+            id="inside-compound-block",
+        ),
+        pytest.param(
+            'env -u CLAUDE_CONFIG_DIR "$LEARN_UKRAINIAN_PYTHON" -I -m lu_machinery.dispatch status foo',
+            id="behind-env-wrapper",
+        ),
+    ],
+)
+def test_issue_2506_documented_interpreter_variables_allowed(repo: Path, outside_dir: Path, command: str):
+    """Defect class: a documented interpreter variable ($LU_PYTHON, $LEARN_UKRAINIAN_PYTHON) is refused (#2506)."""
+    fake_python = str(outside_dir / "python")
+    env = {"LU_PYTHON": fake_python, "LEARN_UKRAINIAN_PYTHON": fake_python}
+    result = _bash(repo, command, cwd=repo, env=env)
+    assert result.returncode == 0, result.stderr
+
+
+@pytest.mark.parametrize(
+    ("command", "env_override", "expected_text"),
+    [
+        pytest.param('"$LU_PYTHON" AGENTS.md', {"LU_PYTHON": ""}, "$LU_PYTHON", id="empty-lu-python"),
+        pytest.param('"$LU_PYTHON" AGENTS.md', {"LU_PYTHON": "python3"}, "$LU_PYTHON", id="relative-lu-python"),
+        pytest.param('"$LU_PYTHON" AGENTS.md', {"LU_PYTHON": "/usr/bin/tee"}, "AGENTS.md", id="writer-lu-python"),
+        pytest.param(
+            'LU_PYTHON=$(which tee); "$LU_PYTHON" AGENTS.md',
+            {"LU_PYTHON": "/opt/venv/bin/python"},
+            "$LU_PYTHON",
+            id="tainted-rebound-lu-python",
+        ),
+        pytest.param(
+            'export LU_PYTHON=tee; bash -c \'"$LU_PYTHON" AGENTS.md\'',
+            {"LU_PYTHON": "/opt/venv/bin/python"},
+            "$LU_PYTHON",
+            id="nested-rebound-lu-python",
+        ),
+    ],
+)
+def test_issue_2506_interpreter_variable_security_controls_fail_closed(
+    repo: Path, command: str, env_override: dict[str, str], expected_text: str
+):
+    """Defect class: an unset, relative, writer-valued, or rebound interpreter variable bypasses protection (#2506)."""
+    result = _bash(repo, command, cwd=repo, env=env_override)
+    assert result.returncode == 2, result.stderr
+    assert expected_text in result.stderr
+
+
+@pytest.mark.parametrize(
+    ("command", "where"),
+    [
+        pytest.param("$UNSET /tmp/safe.txt", "primary", id="outside-repo-target"),
+        pytest.param("$UNSET local_state/log.txt", "primary", id="gitignored-target"),
+        pytest.param("$UNSET curriculum/tracked.md", "dispatch", id="dispatch-relative-target"),
+        pytest.param('case "$f" in AGENTS.md) echo ok;; *.md) echo ok;; esac', "primary", id="case-header-and-pattern"),
+        pytest.param('rg $(echo foo) "$PATTERN" AGENTS.md', "primary", id="trailing-arg-after-cmd-subst"),
+        pytest.param('diff <(echo a) "$OTHER" AGENTS.md', "primary", id="trailing-arg-after-proc-subst"),
+    ],
+)
+def test_issue_2506_non_primary_and_shell_syntax_controls_allowed(repo: Path, command: str, where: str):
+    """Defect class: unresolved-executable check refuses non-primary paths, case patterns, or subst continuations (#2506)."""
+    cwd = repo if where == "primary" else repo / ".worktrees/dispatch/claude/task-1"
+    result = _bash(repo, command, cwd=cwd)
+    assert result.returncode == 0, result.stderr
+
+
+def test_issue_2506_unresolved_executable_agy_payload_denies_with_variable_name(repo: Path):
+    """Defect class: AGY run_command payload with an unresolved executable omits the refusal or variable name (#2506)."""
+    payload = {
+        "hookEventName": "PreToolUse",
+        "cwd": str(repo),
+        "toolCall": {"id": "t-2506", "name": "run_command", "args": {"CommandLine": "$UNSET AGENTS.md"}},
+    }
+    result = _run(repo, payload)
+    assert result.returncode == 0, result.stderr
+    decision = json.loads(result.stdout)
+    assert decision["decision"] == "deny"
+    assert "unresolved_executable_word" in decision["reason"]
+    assert "$UNSET" in decision["reason"]
