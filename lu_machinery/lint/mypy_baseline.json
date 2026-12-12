@@ -875,22 +875,7 @@
     {
       "path": "lu_machinery/api/delegate_router.py",
       "code": "arg-type",
-      "message": "Argument 1 to \"__delitem__\" of \"dict\" has incompatible type \"Path\"; expected \"str\""
-    },
-    {
-      "path": "lu_machinery/api/delegate_router.py",
-      "code": "arg-type",
       "message": "Argument 1 to \"_delegate_task_rows\" has incompatible type \"None | set[Literal['cancelled', 'crashed', 'done', 'dry_run', 'failed', 'needs_finalize', 'no_deliverable', 'rate_limited', 'running', 'spawning', 'timeout']]\"; expected \"None | set[str]\""
-    },
-    {
-      "path": "lu_machinery/api/delegate_router.py",
-      "code": "assignment",
-      "message": "Incompatible types in assignment (expression has type \"str\", variable has type \"Path\")"
-    },
-    {
-      "path": "lu_machinery/api/delegate_router.py",
-      "code": "no-any-return",
-      "message": "Returning Any from function declared to return \"None | SQLiteConnection\""
     },
     {
       "path": "lu_machinery/api/delegate_router.py",
