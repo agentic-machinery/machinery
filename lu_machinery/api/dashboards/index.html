@@ -5,9 +5,10 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Machinery — Overview</title>
 <link rel="icon" href="data:,">
+<script src="/machinery.js"></script>
 <link rel="stylesheet" href="/machinery.css">
 </head>
-<body>
+<body data-monitor-home>
 <a class="skip" href="#main">Skip to main content</a>
 <header>
   <div class="header-top">
@@ -18,7 +19,7 @@
     </div>
     <div class="header-utils">
       <nav class="sites" id="machinery-sites" aria-label="Sites"></nav>
-      <button type="button" class="theme-toggle" id="theme-toggle">Theme: Auto</button>
+      <div id="theme-toggle"></div>
       <div class="refresh">
         <span class="muted" id="last-refresh">Loading…</span>
         <button type="button" class="retry" id="refresh-retry" hidden aria-label="Retry refresh">Retry</button>
@@ -63,7 +64,6 @@
     <div id="prs-content">Loading…</div>
   </section>
 </main>
-<script src="/machinery.js"></script>
 <script>
 "use strict";
 const {
