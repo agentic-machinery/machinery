@@ -41,7 +41,7 @@ from typing import Any, BinaryIO
 
 from lu_machinery import host_context
 from lu_machinery.ai_agent_bridge.routing_guard import SAVANT_PROVIDER
-from lu_machinery.common import json_depth, test_slots, user_config
+from lu_machinery.common import json_depth, test_slots
 from lu_machinery.common.repo_root import (
     machinery_path,
     main_checkout_root,
@@ -849,44 +849,32 @@ def _fleet_plane() -> Path:
 
 def _config_dir_candidates(home: Path) -> list[Path]:
     """Machinery user config directories (new and legacy) under both the effective XDG root and
-    ``HOME/.config``, resolved through symlinks so linked targets outside HOME stay masked even when
-    the dispatcher runs with a separate ``XDG_CONFIG_HOME`` (#2405, F1)."""
-    roots = list(dict.fromkeys((user_config.config_root(), home / ".config")))
-    candidates: list[Path] = []
-    for root in roots:
-        resolved_root = Path(os.path.realpath(root))
-        for name in (user_config.CONFIG_DIR_NAME, user_config.LEGACY_CONFIG_DIR_NAME):
-            entry = root / name
-            for path in (Path(os.path.realpath(entry)), resolved_root / name):
-                if path.is_absolute() and path not in candidates:
-                    candidates.append(path)
-    return candidates
+    ``HOME/.config``, including intermediate symlink hops and resolved targets outside HOME (#2405, F1)."""
+    return agy_sandbox._user_config_dirs(home)
 
 
 def _plan_config_masks(
     home: Path,
     base_masks: list[Path],
-    base_restores: list[Path],
+    final_restores: list[Path],
     protected_reads: list[Path],
-    scratch_base: Path,
-) -> tuple[list[Path], list[Path], dict[Path, set[str]]]:
-    """Plan read-only masks for every unhidden machinery user config directory without writing to host roots.
+) -> tuple[list[Path], dict[Path, set[str]], tuple[Path, ...]]:
+    """Plan private projected read-only views for every unhidden machinery user config directory.
 
-    Returns ``(dir_targets, file_targets, overlay_parents)`` where each ``dir_targets`` entry receives a
-    read-only empty ``--tmpfs``, each ``file_targets`` entry receives ``--ro-bind /dev/null``, and
-    ``overlay_parents`` maps each existing parent directory to the child names materialized in a private
-    ``--ro-overlay`` lower layer. That masks absent entries on read-only or writable config roots and
-    prevents host-side creations or atomic renames from exposing configuration to an already-running
-    worker, while preserving sibling checkouts and toolchains below the same root (#2405, F1/F8/F9).
+    Returns ``(excluded_targets, projected_parents, forbidden_targets)`` where ``projected_parents`` maps
+    each existing parent directory to the child names omitted from its private ``--tmpfs`` projection.
+    That requires zero host writes, works without overlayfs, hides absent entries on read-only or writable
+    config roots, and prevents host-side creations or symlink target replacements after launch from
+    exposing configuration to an already-running worker while preserving sibling checkouts and toolchains
+    (#2405, F1/F8/F9). Refuses fail-closed whenever a stable projected read view cannot be established.
     """
-    unoverlayable = (Path("/proc"), Path("/sys"), Path("/dev"))
-    dir_targets: list[Path] = []
-    file_targets: list[Path] = []
-    overlay_parents: dict[Path, set[str]] = {}
-    for candidate in _config_dir_candidates(home):
+    forbidden_targets = tuple(_config_dir_candidates(home))
+    excluded_targets: list[Path] = []
+    projected_parents: dict[Path, set[str]] = {}
+    for candidate in forbidden_targets:
         if any(path.is_relative_to(candidate) for path in protected_reads):
             raise Refused("a path the worker reads lies inside a user config directory")
-        if _hidden(candidate, base_masks, base_restores):
+        if _hidden(candidate, base_masks, final_restores):
             continue
         target = candidate
         while True:
@@ -905,46 +893,38 @@ def _plan_config_masks(
             target = parent
         if any(path.is_relative_to(target) for path in protected_reads):
             raise Refused("a path the worker reads lies inside a user config directory")
-        if _hidden(target, base_masks, base_restores):
+        if _hidden(target, base_masks, final_restores):
             continue
         if home == target or home.is_relative_to(target):
             raise Refused("a user config directory mask would cover HOME")
         parent = target.parent
-        # Linux overlayfs rejects overlapping lowerdirs, so a parent overlapping our scratch dir (or a virtual/root
-        # directory) cannot be overlaid with a lower layer inside scratch_base.
-        parent_unoverlayable = (
-            parent == Path("/")
-            or _overlaps(parent, scratch_base)
-            or any(parent == root or parent.is_relative_to(root) for root in unoverlayable)
-        )
-        if parent_unoverlayable:
-            if not (os.path.lexists(target) and not target.is_symlink()):
-                raise Refused("an absent user config directory cannot be masked below an unoverlayable parent")
-            if target.is_dir():
-                if target not in dir_targets:
-                    dir_targets.append(target)
-            elif target not in file_targets:
-                file_targets.append(target)
-            continue
-        if not os.access(parent, os.R_OK | os.X_OK):
-            raise Refused("a user config directory parent is not readable to overlay")
-        overlay_parents.setdefault(parent, set()).add(target.name)
-        if target not in dir_targets:
-            dir_targets.append(target)
-    # One masked directory ancestor covers any descendant mask below it.
-    deduped_dirs = [
-        path for path in dir_targets if not any(other != path and path.is_relative_to(other) for other in dir_targets)
+        if agy_sandbox._is_unoverlayable_dir(parent) or not os.access(parent, os.R_OK | os.X_OK):
+            raise Refused("a user config directory parent cannot be safely projected read-only")
+        projected_parents.setdefault(parent, set()).add(target.name)
+        covering = [r for r in final_restores if parent.is_relative_to(r) and r.is_dir()]
+        if covering:
+            deepest_restore = max(covering, key=lambda p: len(p.parts))
+            ancestor = parent
+            while ancestor != deepest_restore and ancestor.is_relative_to(deepest_restore):
+                up = ancestor.parent
+                if up == ancestor or agy_sandbox._is_unoverlayable_dir(up) or not os.access(up, os.R_OK | os.X_OK):
+                    break
+                projected_parents.setdefault(up, set())
+                ancestor = up
+        if target not in excluded_targets:
+            excluded_targets.append(target)
+    # One excluded directory ancestor covers any descendant below it.
+    deduped_targets = [
+        path for path in excluded_targets
+        if not any(other != path and path.is_relative_to(other) for other in excluded_targets)
     ]
-    deduped_files = [
-        path for path in file_targets if not any(path.is_relative_to(other) for other in deduped_dirs)
-    ]
-    kept_dirs = set(deduped_dirs)
+    kept_targets = set(deduped_targets)
     pruned_parents: dict[Path, set[str]] = {}
-    for parent, names in overlay_parents.items():
-        active = {name for name in names if (parent / name) in kept_dirs}
-        if active:
+    for parent, names in projected_parents.items():
+        active = {name for name in names if (parent / name) in kept_targets}
+        if active or any(other != parent and other.is_relative_to(parent) for other in projected_parents):
             pruned_parents[parent] = active
-    return deduped_dirs, deduped_files, pruned_parents
+    return deduped_targets, pruned_parents, forbidden_targets
 
 
 def _private_state(checkouts: list[Path]) -> list[Path]:
@@ -2230,31 +2210,43 @@ class _Boundary:
         ]
         final_restores = [*base_restores, *late_restores]
         protected_reads = [*final_restores, self.base]
-        config_targets, config_file_targets, config_overlay_parents = _plan_config_masks(
-            home, base_masks, final_restores, protected_reads, self.base
+        config_excluded, config_projected_parents, config_forbidden = _plan_config_masks(
+            home, base_masks, final_restores, protected_reads
         )
-        for path in (*config_targets, *config_file_targets):
+        for path in config_excluded:
             if path not in masks:
                 masks.append(path)
-        pre_config_overlays: list[tuple[Path, Path]] = []
-        mid_config_overlays: list[tuple[Path, Path]] = []
-        late_config_overlays: list[tuple[Path, Path]] = []
-        if config_overlay_parents:
-            mask_root = self.base / "config-masks"
-            mask_root.mkdir(mode=0o700)
-            for index, (parent, names) in enumerate(
-                sorted(config_overlay_parents.items(), key=lambda item: (len(item[0].parts), str(item[0])))
-            ):
-                lower_dir = mask_root / str(index)
-                lower_dir.mkdir(mode=0o700)
-                for name in sorted(names):
-                    (lower_dir / name).mkdir(mode=0o700)
-                if any(parent == restore or parent.is_relative_to(restore) for restore in late_restores):
-                    late_config_overlays.append((parent, lower_dir))
-                elif any(parent == restore or parent.is_relative_to(restore) for restore in base_restores):
-                    mid_config_overlays.append((parent, lower_dir))
-                else:
-                    pre_config_overlays.append((parent, lower_dir))
+        sorted_projected_parents = sorted(config_projected_parents, key=lambda p: (len(p.parts), str(p)))
+        nested_projected = set(sorted_projected_parents)
+        pre_config_projections: list[str] = []
+        mid_config_projections: list[tuple[Path, list[str]]] = []
+        worktree_config_projections: list[str] = []
+        late_config_projections: list[str] = []
+        worktree_roots = tuple([] if snapshot_only else [self.worktree, common])
+        post_worktree_restores = [
+            *outputs, *credentials, tmp, boundary, *projected_reads,
+            *([config_proj_dir] if config_proj_dir is not None else []),
+            *([Path(self.args.runtime)] if self.args.runtime is not None else []),
+            *([self.base / _CODEX_HOME] if self.args.codex_auth is not None else []),
+        ]
+        for parent in sorted_projected_parents:
+            try:
+                proj_args = agy_sandbox.project_config_parent_args(
+                    parent, config_projected_parents[parent], nested_projected, config_forbidden
+                )
+            except agy_sandbox.Refused as exc:
+                raise Refused(str(exc)) from None
+            if any(parent == restore or parent.is_relative_to(restore) for restore in post_worktree_restores):
+                late_config_projections += proj_args
+            elif any(parent == restore or parent.is_relative_to(restore) for restore in worktree_roots):
+                worktree_config_projections += proj_args
+            elif any(parent == restore or parent.is_relative_to(restore) for restore in late_restores):
+                late_config_projections += proj_args
+            elif any(parent == restore or parent.is_relative_to(restore) for restore in base_restores):
+                mid_config_projections.append((parent, proj_args))
+            else:
+                pre_config_projections += proj_args
+        github_creds = [path for path in _github_credential_paths(home) if not _hidden(path, masks, final_restores)]
         state_stub = None
         stub_after_private_masks = False
         if state_context is not None and state_context.state_root != home:
@@ -2276,7 +2268,7 @@ class _Boundary:
         probes = self._probes(repository, common, sockets, outputs, tmp, nonce, snapshot_only,
                               lambda path: not _hidden(path, masks, restores))
         probes += self._view_probes(home, data, masks, restores, private, credentials, own, nonce,
-                                    config_targets=config_targets, config_file_targets=config_file_targets)
+                                    config_excluded=config_excluded, github_creds=github_creds)
         if state_dir is not None:
             probes.append({"op": "stat", "path": str(state_dir / "task.json"), "expect_any": ["ENOENT"]})
         if opencode:
@@ -2309,7 +2301,7 @@ class _Boundary:
             probes.append({"op": "write_open", "path": str(pool_target / "pool.lock"), "expect_any": ["OK"]})
         self.receipt["canary"] = {"probes_planned": len(probes), "passed": False}
         self.receipt["view"] = {"data_roots": len(data), "toolchain": len(toolchain), "checkouts": len(checkouts),
-                                "private_masks": len(private) + len(config_targets) + len(config_file_targets),
+                                "private_masks": len(private) + len(config_excluded),
                                 "own_records": len(own)}
 
         lower = self.base / "home-lower"
@@ -2320,24 +2312,23 @@ class _Boundary:
         argv = [
             str(bwrap), "--unshare-all", "--unshare-user", "--disable-userns", "--die-with-parent", "--new-session",
             "--ro-bind", "/", "/", "--dev", "/dev", "--proc", "/proc",
-            *(arg for parent, lower_dir in pre_config_overlays
-              for arg in ("--overlay-src", str(parent), "--overlay-src", str(lower_dir), "--ro-overlay", str(parent))),
+            *pre_config_projections,
             *(arg for masked in (*_MASKED_ROOTS, *data) for arg in ("--tmpfs", str(masked))),
             "--overlay-src", str(lower), "--overlay", str(layers["home-upper"]), str(layers["home-work"]), str(home),
         ]
         # A descendant restore needs a mount point, but it does not expose the host state directory.
         if state_stub is not None and not stub_after_private_masks:
             argv += ["--perms", "0700", "--tmpfs", str(state_stub)]
-        restore_and_overlay: list[tuple[int, int, str, Path, Path | None]] = [
+        restore_and_projection: list[tuple[int, int, str, Path, list[str] | None]] = [
             (len(path.parts), 0, str(path), path, None) for path in base_restores
         ] + [
-            (len(parent.parts), 1, str(parent), parent, lower_dir) for parent, lower_dir in mid_config_overlays
+            (len(parent.parts), 1, str(parent), parent, mid_args) for parent, mid_args in mid_config_projections
         ]
-        for _depth, _kind, _key, path, overlay_lower in sorted(restore_and_overlay):
-            if overlay_lower is None:
+        for _depth, _kind, _key, path, mid_proj_args in sorted(restore_and_projection):
+            if mid_proj_args is None:
                 argv += ["--ro-bind", str(path), str(path)]
             else:
-                argv += ["--overlay-src", str(path), "--overlay-src", str(overlay_lower), "--ro-overlay", str(path)]
+                argv += mid_proj_args
         for path in private:
             argv += ["--tmpfs", str(path)] if path.is_dir() else ["--ro-bind", "/dev/null", str(path)]
         if state_stub is not None and stub_after_private_masks:
@@ -2354,6 +2345,8 @@ class _Boundary:
                 argv += ["--ro-bind", str(common / name), str(common / name)]
             argv += ["--ro-bind", str(self.worktree), str(self.worktree),
                      "--ro-bind", str(dot_git), str(dot_git)]
+        # Project config parents inside worktree/common right after their restore and before credential/output binds.
+        argv += worktree_config_projections
         for path in credentials:
             # DeepSeek and OpenRouter use static keys. Shell access needs no writable shared login.
             source = logins[path][0] if path in logins else path
@@ -2388,18 +2381,16 @@ class _Boundary:
         if sources_mcp is not None:
             # Cursor reads it from HOME; the definition stays read-only there.
             argv += ["--ro-bind", str(boundary / _SOURCES_MCP), str(sources_mcp)]
-        # No GitHub credential is readable inside (PUBLISH-CRED-1113): the host login's known stores are empty.
-        for path in _github_credential_paths(home):
-            if not _hidden(path, masks, restores):
-                argv += ["--tmpfs", str(path)] if path.is_dir() else ["--ro-bind", "/dev/null", str(path)]
-        # Apply user-config masks after all recursive restores (including worktree and common) so no later
-        # bind can replace a masked config view (#2405, F9).
-        for parent, overlay_lower in late_config_overlays:
-            argv += ["--overlay-src", str(parent), "--overlay-src", str(overlay_lower), "--ro-overlay", str(parent)]
-        for path in config_targets:
-            argv += ["--tmpfs", str(path)]
-        for path in config_file_targets:
-            argv += ["--ro-bind", "/dev/null", str(path)]
+        # Project any remaining late-restored config parents before applying final credential/private masks (#2405, F9).
+        argv += late_config_projections
+        # Re-apply any private mask that fell under a late config projection so a projection never restores host state.
+        if worktree_config_projections or late_config_projections:
+            for path in private:
+                if any(path == p or path.is_relative_to(p) for p in sorted_projected_parents):
+                    argv += ["--tmpfs", str(path)] if path.is_dir() else ["--ro-bind", "/dev/null", str(path)]
+        # No GitHub credential is readable inside (PUBLISH-CRED-1113): apply AFTER every restore and config projection.
+        for path in github_creds:
+            argv += ["--tmpfs", str(path)] if path.is_dir() else ["--ro-bind", "/dev/null", str(path)]
         for path in sockets:
             argv += ["--ro-bind", "/dev/null", str(path)]
         # A Savant run gets no GitHub relay at all: its tools read only the snapshot.
@@ -2415,8 +2406,11 @@ class _Boundary:
         if alias is not None:
             argv += ["--symlink", str(home), str(alias)]
         emptied = [path for path in (*data, *private) if path.is_dir() and path != home and path not in restores]
-        for path in config_targets:
-            if path != home and path not in restores and path not in emptied:
+        for path in reversed(sorted_projected_parents):
+            if path != home and path not in emptied:
+                emptied.append(path)
+        for path in github_creds:
+            if path.is_dir() and path != home and path not in emptied:
                 emptied.append(path)
         if state_stub is not None and state_stub not in emptied:
             emptied.append(state_stub)
@@ -2892,8 +2886,8 @@ class _Boundary:
 
     def _view_probes(self, home: Path, data: list[Path], masks: list[Path], restores: list[Path], private: list[Path],
                      credentials: list[Path], own: list[Path], nonce: str,
-                     config_targets: list[Path] | None = None,
-                     config_file_targets: list[Path] | None = None) -> list[dict]:
+                     config_excluded: list[Path] | None = None,
+                     github_creds: list[Path] | None = None) -> list[dict]:
         """Canary checks of the view (decision A4): hidden host paths are absent, restored ones are present.
 
         Negative controls: the other providers' logins, each emptied private path, and every hidden entry below
@@ -2901,8 +2895,8 @@ class _Boundary:
         ``_MAX_HIDDEN_PROBES``). They test existence or emptiness only and never read a file's content.
         Positive controls: the selected login, the checkouts and this task's own records are present.
         """
-        config_targets = config_targets or []
-        config_file_targets = config_file_targets or []
+        config_excluded = config_excluded or []
+        github_creds = github_creds or []
         probes: list[dict] = []
         seen: set[Path] = set()
 
@@ -2930,11 +2924,8 @@ class _Boundary:
             if not path.is_dir():
                 # /dev/null on a nodev mount refuses the open (EACCES); either way nothing of the file is readable.
                 probes.append({"op": "read_byte", "path": str(path), "expect_any": ["EMPTY", "EACCES"]})
-        for path in config_file_targets:
-            if path not in private:
-                probes.append({"op": "read_byte", "path": str(path), "expect_any": ["EMPTY", "EACCES"]})
         # Breadth first from HOME, each emptied private directory and the data roots, into restored paths' parents.
-        for start in (home, *(path for path in (*private, *config_targets) if path.is_dir()), *data):
+        for start in (home, *(path for path in private if path.is_dir()), *data):
             pending, walked = [start], 0
             while pending and walked < 64:
                 directory, walked = pending.pop(0), walked + 1
@@ -2963,10 +2954,23 @@ class _Boundary:
             if path.is_dir():
                 probes.append({"op": "create", "path": str(path / f".write-boundary-canary-{nonce}"),
                                "expect_any": ["EROFS"]})
-        for path in config_targets:
-            probes.append({"op": "stat", "path": str(path), "expect_any": ["OK"]})
-            probes.append({"op": "create", "path": str(path / f".write-boundary-canary-{nonce}"),
-                           "expect_any": ["EROFS"]})
+        for path in config_excluded:
+            probes.append({"op": "stat", "path": str(path), "expect_any": ["ENOENT"]})
+            probes.append({"op": "create", "path": str(path), "expect_any": ["EROFS"]})
+            if path.is_dir():
+                with contextlib.suppress(OSError):
+                    for child in sorted(path.iterdir())[:16]:
+                        probes.append({"op": "stat", "path": str(child), "expect_any": ["ENOENT"]})
+        for path in github_creds:
+            if path.is_dir():
+                probes.append({"op": "stat", "path": str(path), "expect_any": ["OK"]})
+                probes.append({"op": "create", "path": str(path / f".write-boundary-canary-{nonce}"),
+                               "expect_any": ["EROFS"]})
+                with contextlib.suppress(OSError):
+                    for child in sorted(path.iterdir())[:16]:
+                        probes.append({"op": "stat", "path": str(child), "expect_any": ["ENOENT"]})
+            else:
+                probes.append({"op": "read_byte", "path": str(path), "expect_any": ["EMPTY", "EACCES"]})
         if self.args.codex_auth is not None:
             # The task-local Codex configuration holds the trusted Sources definition: it refuses a write.
             probes.append({"op": "write_open", "path": str(self.base / _CODEX_HOME / "config.toml"),

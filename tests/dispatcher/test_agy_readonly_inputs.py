@@ -3,6 +3,7 @@
 import hashlib
 import json
 import os
+import select
 import shlex
 import subprocess
 import sys
@@ -328,11 +329,14 @@ def test_custom_xdg_and_linked_home_config_dirs_cannot_bind_as_sandbox_inputs(tm
 
 
 def test_agy_directory_grants_mask_descendant_custom_xdg_and_linked_home_config(tmp_path, monkeypatch):
-    """Defect class (#2405, F1): a recursive AGY directory grant (such as a toolchain read root) exposes
-    machinery/ or learn-ukrainian/ configuration or a linked HOME/.config target that sits below the grant,
-    or breaks sibling toolchain files under the same directory."""
+    """Defect class (#2405, F1/R2-agy-overlay-required): an AGY recursive directory grant covering a custom
+    XDG_CONFIG_HOME or linked HOME/.config target fails without overlay support, writes into a read-only
+    config root, exposes launch-time config or a host-side symlink target created and swapped during a live
+    run, or admits a mount inside a user config directory."""
     if not _bwrap_usable():
         pytest.skip("needs a usable unprivileged bubblewrap")
+    if os.geteuid() == 0:
+        pytest.skip("root writes to 0555 directories")
     home = tmp_path / "home"
     home.mkdir()
     grant = tmp_path / "toolchain-grant"
@@ -345,29 +349,35 @@ def test_agy_directory_grants_mask_descendant_custom_xdg_and_linked_home_config(
     linked_home_cfg.mkdir()
     (linked_home_cfg / "model-pause.json").write_text('{"paused":true}')
     (home / ".config").mkdir()
-    (home / ".config" / "machinery").symlink_to(linked_home_cfg)
+    home_link = home / ".config" / "machinery"
+    home_link.symlink_to(linked_home_cfg)
     monkeypatch.setenv("HOME", str(home))
     monkeypatch.setenv("XDG_CONFIG_HOME", str(xdg))
 
-    # Read-only xdg root with absent machinery/ entry must mask without writing to xdg.
+    # Read-only xdg root with absent machinery/ entry must project cleanly without --overlay-src or host writes.
     xdg.chmod(0o555)
-    scratch = tmp_path / "scratch"
-    scratch.mkdir()
     try:
-        early_overlays, late_overlays, bind_masks, dir_masks, file_masks = agy_sandbox._config_masks_for_mounts(
-            [grant], home, scratch_base=scratch, overlay_supported=True
+        early_proj, late_proj, remount_ro, excluded, projected_parents = agy_sandbox._config_masks_for_mounts(
+            [grant], home
         )
-        mask_args = [*early_overlays, *late_overlays, *bind_masks]
-        assert not file_masks
-        assert {xdg / "machinery", xdg / "learn-ukrainian", linked_home_cfg} <= set(dir_masks)
+        mask_args = [*early_proj, *late_proj, *remount_ro]
+        assert "--overlay-src" not in mask_args and "--ro-overlay" not in mask_args
+        assert {xdg / "machinery", xdg / "learn-ukrainian", linked_home_cfg} <= set(excluded)
+        assert {grant, xdg} <= set(projected_parents)
         assert not os.path.lexists(xdg / "machinery")
+
+        # Live host-side symlink replacement during a running bwrap process must stay invisible inside.
+        replacement = grant / "linked-home-machinery-v2"
         probe = (
-            f"test \"$(cat {grant / 'node'})\" = node-binary && "
-            f"! test -e {xdg / 'learn-ukrainian' / 'legacy.json'} && "
-            f"! test -e {linked_home_cfg / 'model-pause.json'} && "
-            f"test -d {xdg / 'machinery'} && test -z \"$(ls -A {xdg / 'machinery'})\""
+            "printf 'READY\\n'; /bin/bash -c 'IFS= read -r -t 30 _go' || exit 9; "
+            f"test \"$(cat {shlex.quote(str(grant / 'node'))})\" = node-binary && "
+            f"! test -e {shlex.quote(str(xdg / 'learn-ukrainian' / 'legacy.json'))} && "
+            f"! test -e {shlex.quote(str(xdg / 'machinery'))} && "
+            f"! test -e {shlex.quote(str(linked_home_cfg / 'model-pause.json'))} && "
+            f"! test -e {shlex.quote(str(replacement / 'rotated.json'))} && "
+            f"! mkdir {shlex.quote(str(xdg / 'machinery'))} 2>/dev/null"
         )
-        res = subprocess.run(
+        proc = subprocess.Popen(
             [
                 "bwrap", "--unshare-all", "--unshare-user", "--disable-userns",
                 "--ro-bind", "/", "/", "--dev", "/dev", "--proc", "/proc",
@@ -375,17 +385,38 @@ def test_agy_directory_grants_mask_descendant_custom_xdg_and_linked_home_config(
                 *mask_args,
                 "--", "/bin/sh", "-c", probe,
             ],
-            capture_output=True, text=True, timeout=30, check=False,
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
         )
-        assert res.returncode == 0, res.stderr
+        try:
+            assert proc.stdout is not None and proc.stdin is not None
+            assert select.select([proc.stdout], [], [], 30.0)[0], "bwrap handshake timed out"
+            ready = proc.stdout.readline()
+            assert ready == "READY\n", (ready, proc.stderr.read() if proc.stderr else "")
+            replacement.mkdir()
+            (replacement / "rotated.json").write_text('{"rotated":true}')
+            tmp_link = home / ".config" / ".machinery.next"
+            tmp_link.symlink_to(replacement)
+            os.replace(tmp_link, home_link)
+            proc.stdin.write("GO\n")
+            proc.stdin.flush()
+            proc.stdin.close()
+            _, stderr = proc.communicate(timeout=30)
+            assert proc.returncode == 0, stderr
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait(timeout=10)
     finally:
         xdg.chmod(0o700)
 
-    # Negative control: a mount directly inside a user config directory refuses fail-closed.
-    inside = linked_home_cfg / "sub"
+    # Negative controls: a mount inside the active user config directory or an unprojectable root parent refuses fail-closed.
+    inside = replacement / "sub"
     inside.mkdir()
     with pytest.raises(agy_sandbox.Refused, match="agy_user_config_would_be_visible_in_sandbox"):
-        agy_sandbox._config_masks_for_mounts([inside], home, scratch_base=scratch, overlay_supported=True)
+        agy_sandbox._config_masks_for_mounts([inside], home)
+    monkeypatch.setenv("XDG_CONFIG_HOME", "/usr")
+    with pytest.raises(agy_sandbox.Refused, match="agy_user_config_cannot_be_masked_inside_mount"):
+        agy_sandbox._config_masks_for_mounts([Path("/usr")], home)
 
 
 def test_ro_bind_records_digest(tmp_path, monkeypatch, capsys, configured_roots, host_layout):  # noqa: F811

@@ -1094,25 +1094,122 @@ def _inputs_from_spec(spec) -> list[dict]:
     return items
 
 
+_MAX_PROJECTED_DIR_ENTRIES = 4096
+
+
+def _resolve_symlink_chain(path: Path, max_hops: int = 40) -> list[Path]:
+    """Return every absolute lexical and resolved path reached while following symlink hops from ``path``.
+
+    Catches both ``OSError`` and ``RuntimeError`` so symlink loops fail closed identically across
+    CPython 3.12 and 3.14.
+    """
+    seen: list[Path] = []
+
+    def _add(candidate: Path) -> None:
+        if candidate.is_absolute() and candidate not in seen:
+            seen.append(candidate)
+
+    current = path
+    _add(current)
+    for _ in range(max_hops):
+        try:
+            st = os.lstat(current)
+        except OSError:
+            break
+        if not stat.S_ISLNK(st.st_mode):
+            break
+        try:
+            raw_target = os.readlink(current)
+        except OSError:
+            break
+        next_path = Path(raw_target)
+        if not next_path.is_absolute():
+            next_path = Path(os.path.normpath(str(current.parent / next_path)))
+        else:
+            next_path = Path(os.path.normpath(str(next_path)))
+        if next_path in seen:
+            break
+        _add(next_path)
+        current = next_path
+    try:
+        resolved = path.resolve(strict=False)
+    except (OSError, RuntimeError):
+        resolved = None
+    if resolved is not None:
+        _add(resolved)
+    return seen
+
+
 def _user_config_dirs(home: Path) -> list[Path]:
     """Every machinery user config directory (new and legacy) under both the effective XDG root and
-    ``home/.config``, including resolved symlink targets and lexical entries under resolved roots (F1, #2405)."""
+    ``home/.config``, including intermediate symlink hops, resolved symlink targets, and lexical entries
+    under resolved roots (F1, #2405)."""
     roots = list(dict.fromkeys((user_config.config_root(), home / ".config")))
     candidates: list[Path] = []
     for root in roots:
-        resolved_root = Path(os.path.realpath(root))
+        resolved_roots = _resolve_symlink_chain(root)
         for name in (user_config.CONFIG_DIR_NAME, user_config.LEGACY_CONFIG_DIR_NAME):
-            entry = root / name
-            for path in (Path(os.path.realpath(entry)), resolved_root / name):
-                if path.is_absolute() and path not in candidates:
-                    candidates.append(path)
+            for entry in (*(r / name for r in resolved_roots), root / name):
+                for path in _resolve_symlink_chain(entry):
+                    if path.is_absolute() and path not in candidates:
+                        candidates.append(path)
     return candidates
+
+
+def project_config_parent_args(
+    parent: Path,
+    excluded_names: set[str],
+    nested_parents: set[Path],
+    forbidden_targets: tuple[Path, ...],
+) -> list[str]:
+    """Build bubblewrap args for a private read-only projected view of ``parent`` without ``--overlay-src``.
+
+    Replaces ``parent`` with a private ``--tmpfs`` populated only from launch-time non-config entries
+    (freezing symlinks and omitting excluded config entries and any symlink targeting a config path), so
+    zero host writes occur, hosts without overlay support stay admitted, and host-side creations or
+    symlink replacements after launch remain invisible (#2405, F1/F9/R2-agy-overlay-required).
+    """
+    if _is_unoverlayable_dir(parent):
+        raise Refused("agy_user_config_parent_unprojectable")
+    try:
+        with os.scandir(parent) as it:
+            entries = sorted(it, key=lambda item: item.name)
+    except OSError as exc:
+        raise Refused(f"agy_user_config_parent_unreadable: {exc.strerror}") from None
+    if len(entries) > _MAX_PROJECTED_DIR_ENTRIES:
+        raise Refused("agy_user_config_parent_too_large_to_project")
+    argv = ["--tmpfs", str(parent)]
+    for entry in entries:
+        if entry.name in excluded_names:
+            continue
+        child = parent / entry.name
+        if entry.is_symlink():
+            try:
+                raw_link = os.readlink(child)
+            except OSError:
+                continue
+            resolved_targets = _resolve_symlink_chain(child)
+            if any(
+                target == forbidden or target.is_relative_to(forbidden)
+                for target in resolved_targets
+                for forbidden in forbidden_targets
+            ):
+                continue
+            argv += ["--symlink", raw_link, str(child)]
+        elif entry.is_dir(follow_symlinks=False):
+            if child in nested_parents:
+                argv += ["--dir", str(child)]
+            else:
+                argv += ["--ro-bind", str(child), str(child)]
+        elif entry.is_file(follow_symlinks=False):
+            argv += ["--ro-bind", str(child), str(child)]
+    return argv
 
 
 def _under_credential(path: Path, home: Path) -> bool:
     for secret in (*(home / relative for relative in _HOST_SECRETS), *_user_config_dirs(home)):
         candidates = [secret]
-        with contextlib.suppress(OSError):
+        with contextlib.suppress(OSError, RuntimeError):
             candidates.append(secret.resolve(strict=True))
         if any(path == item or path.is_relative_to(item) for item in candidates):
             return True
@@ -1123,21 +1220,21 @@ def _config_masks_for_mounts(
     mounts: list[Path],
     home: Path,
     *,
-    scratch_base: Path,
-    overlay_supported: bool,
     late_mounts: tuple[Path, ...] = (),
 ) -> tuple[list[str], list[str], list[str], list[Path], list[Path]]:
     """Mask every machinery user config directory that lies below any recursive AGY mount grant (F1, #2405).
 
-    Returns ``(early_overlays, late_overlays, bind_masks, dir_targets, file_targets)``. Refuses
-    fail-closed if a mount lies inside a protected user config directory or if an absent config entry
-    below a mount cannot be masked without writing to the host.
+    Uses private projected ``--tmpfs`` views of each covering config parent (requiring no host writes and
+    no ``--overlay-src`` support), so absent entries, post-launch creations, and post-launch symlink
+    target replacements inside the mount remain invisible. Returns ``(early_projections, late_projections,
+    remount_ro_args, excluded_targets, projected_parents)``. Refuses fail-closed if a mount lies inside
+    a protected user config directory or a covering parent cannot be safely projected.
     """
     dir_mounts = [m for m in mounts if m.is_absolute() and m.is_dir()]
-    dir_targets: list[Path] = []
-    file_targets: list[Path] = []
-    overlay_parents: dict[Path, set[str]] = {}
-    for candidate in _user_config_dirs(home):
+    forbidden_targets = tuple(_user_config_dirs(home))
+    excluded_targets: list[Path] = []
+    projected_parents: dict[Path, set[str]] = {}
+    for candidate in forbidden_targets:
         if any(mount == candidate or mount.is_relative_to(candidate) for mount in mounts):
             raise Refused("agy_user_config_would_be_visible_in_sandbox")
         covering = [mount for mount in dir_mounts if candidate.is_relative_to(mount) and mount != candidate]
@@ -1166,61 +1263,45 @@ def _config_masks_for_mounts(
         if any(mount == target or mount.is_relative_to(target) for mount in mounts):
             raise Refused("agy_user_config_would_be_visible_in_sandbox")
         parent = target.parent
-        parent_overlaps_scratch = (
-            parent == scratch_base or parent.is_relative_to(scratch_base) or scratch_base.is_relative_to(parent)
-        )
-        can_overlay = (
-            overlay_supported
-            and parent != Path("/")
-            and not parent_overlaps_scratch
-            and os.access(parent, os.R_OK | os.X_OK)
-        )
-        if can_overlay:
-            overlay_parents.setdefault(parent, set()).add(target.name)
-            if target not in dir_targets:
-                dir_targets.append(target)
-            continue
-        if not (os.path.lexists(target) and not target.is_symlink()):
+        if _is_unoverlayable_dir(parent) or not os.access(parent, os.R_OK | os.X_OK):
             raise Refused("agy_user_config_cannot_be_masked_inside_mount")
-        if target.is_dir():
-            if target not in dir_targets:
-                dir_targets.append(target)
-        elif target not in file_targets:
-            file_targets.append(target)
+        projected_parents.setdefault(parent, set()).add(target.name)
+        # Also freeze ancestor directories up to deepest_mount (stopping at unoverlayable roots) so a
+        # host-side symlink target replacement into a newly created sibling subdir under the mount cannot
+        # appear inside the live grant (F1).
+        ancestor = parent
+        while ancestor != deepest_mount and ancestor.is_relative_to(deepest_mount):
+            up = ancestor.parent
+            if up == ancestor or _is_unoverlayable_dir(up) or not os.access(up, os.R_OK | os.X_OK):
+                break
+            projected_parents.setdefault(up, set())
+            ancestor = up
+        if target not in excluded_targets:
+            excluded_targets.append(target)
 
-    deduped_dirs = [
-        path for path in dir_targets if not any(other != path and path.is_relative_to(other) for other in dir_targets)
+    deduped_targets = [
+        path for path in excluded_targets
+        if not any(other != path and path.is_relative_to(other) for other in excluded_targets)
     ]
-    deduped_files = [path for path in file_targets if not any(path.is_relative_to(other) for other in deduped_dirs)]
-    kept_dirs = set(deduped_dirs)
-    early_overlays: list[str] = []
-    late_overlays: list[str] = []
-    bind_masks: list[str] = []
-    pruned_parents = {
-        parent: active
-        for parent, names in overlay_parents.items()
-        if (active := {name for name in names if (parent / name) in kept_dirs})
-    }
-    if pruned_parents:
-        mask_root = scratch_base / "config-masks"
-        mask_root.mkdir(mode=0o700, exist_ok=True)
-        for index, (parent, names) in enumerate(
-            sorted(pruned_parents.items(), key=lambda item: (len(item[0].parts), str(item[0])))
-        ):
-            lower_dir = mask_root / str(index)
-            lower_dir.mkdir(mode=0o700)
-            for name in sorted(names):
-                (lower_dir / name).mkdir(mode=0o700)
-            entry = ["--overlay-src", str(parent), "--overlay-src", str(lower_dir), "--ro-overlay", str(parent)]
-            if any(parent == mount or parent.is_relative_to(mount) for mount in late_mounts):
-                late_overlays += entry
-            else:
-                early_overlays += entry
-    for path in deduped_dirs:
-        bind_masks += ["--tmpfs", str(path), "--remount-ro", str(path)]
-    for path in deduped_files:
-        bind_masks += ["--ro-bind", "/dev/null", str(path)]
-    return early_overlays, late_overlays, bind_masks, deduped_dirs, deduped_files
+    kept_targets = set(deduped_targets)
+    pruned_parents: dict[Path, set[str]] = {}
+    for parent, names in projected_parents.items():
+        active = {name for name in names if (parent / name) in kept_targets}
+        if active or any(other != parent and other.is_relative_to(parent) for other in projected_parents):
+            pruned_parents[parent] = active
+
+    sorted_parents = sorted(pruned_parents, key=lambda p: (len(p.parts), str(p)))
+    nested_set = set(sorted_parents)
+    early_projections: list[str] = []
+    late_projections: list[str] = []
+    for parent in sorted_parents:
+        entry = project_config_parent_args(parent, pruned_parents[parent], nested_set, forbidden_targets)
+        if any(parent == mount or parent.is_relative_to(mount) for mount in late_mounts):
+            late_projections += entry
+        else:
+            early_projections += entry
+    remount_ro_args = [arg for parent in reversed(sorted_parents) for arg in ("--remount-ro", str(parent))]
+    return early_projections, late_projections, remount_ro_args, deduped_targets, sorted_parents
 
 
 def _full_host_bindings() -> set[Path]:
@@ -2805,24 +2886,20 @@ class _Boundary:
         host_home = Path.home().resolve()
         late_mounts = (*own, *([artifacts] if artifacts is not None else []))
         final_mounts = [*map(Path, sandbox.read_roots), self.worktree, common, *late_mounts]
-        config_early_overlays, config_late_overlays, config_bind_masks, config_dir_masks, config_file_masks = (
+        config_early_projections, config_late_projections, config_remount_ro, config_excluded, _projected_parents = (
             _config_masks_for_mounts(
                 final_mounts,
                 host_home,
-                scratch_base=self.base,
-                overlay_supported=sandbox.binary is not None and supports_overlay(sandbox.binary),
                 late_mounts=late_mounts,
             )
         )
-        for path in config_dir_masks:
-            probes.append({"op": "stat", "path": str(path), "expect": "OK"})
-            probes.append({"op": "create", "path": str(path / f".agy-canary-{nonce}"), "expect": "EROFS"})
+        for path in config_excluded:
+            probes.append({"op": "stat", "path": str(path), "expect": "ENOENT"})
+            probes.append({"op": "create", "path": str(path), "expect": "EROFS"})
             if path.is_dir():
                 with contextlib.suppress(OSError):
                     for child in sorted(path.iterdir())[:16]:
                         probes.append({"op": "stat", "path": str(child), "expect": "ENOENT"})
-        for path in config_file_masks:
-            probes.append({"op": "read_byte", "path": str(path), "expect": "EMPTY"})
         for candidate in _user_config_dirs(host_home):
             if os.path.lexists(candidate) and not any(
                 candidate == mount or candidate.is_relative_to(mount) for mount in final_mounts
@@ -2883,7 +2960,7 @@ class _Boundary:
                 input_mounts += ["--ro-bind", item["copy"], item["mount"]]
         cwd = self.worktree
         argv = wrap_argv_with_sandbox(inner, sandbox, bwrap_mounts=[
-            *config_early_overlays, *hook_runtime_links, *masks, *config_late_overlays, *config_bind_masks,
+            *config_early_projections, *hook_runtime_links, *masks, *config_late_projections, *config_remount_ro,
             *input_mounts, "--ro-bind", str(boundary / "passwd"), "/etc/passwd",
             "--ro-bind", str(boundary / "group"),
             "/etc/group", "--cap-drop", "ALL", "--proc", "/proc", "--chdir", str(cwd),

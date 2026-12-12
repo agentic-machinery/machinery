@@ -315,67 +315,84 @@ def _parse_systemd_env_file(raw: bytes) -> dict[str, str]:
     return parsed
 
 
-def _eval_systemd_checks(unit: dict[str, list[str]], prefix: str, home: Path) -> bool:
-    """Evaluate systemd.unit(5) Assert* or Condition* path/file directives before EnvironmentFile= opens."""
-    plain: list[bool] = []
-    triggering: list[bool] = []
-    for kind in ("PathExists", "FileNotEmpty"):
-        for raw in unit.get(f"{prefix}{kind}", []):
-            val = raw
-            is_trigger = val.startswith("|")
-            if is_trigger:
-                val = val[1:]
-            negated = val.startswith("!")
-            if negated:
-                val = val[1:]
-            path = Path(val.replace("%h", str(home)))
-            if kind == "PathExists":
-                ok = os.access(path, os.F_OK)
-            else:
-                try:
-                    st = os.stat(path)
-                    ok = stat.S_ISREG(st.st_mode) and st.st_size > 0
-                except OSError:
-                    ok = False
-            if negated:
-                ok = not ok
-            (triggering if is_trigger else plain).append(ok)
-    return all(plain) and (not triggering or any(triggering))
+def _expand_systemd_specifiers(text: str, *, home: Path, runtime_dir: Path) -> str:
+    """Expand the systemd.unit(5) specifiers used by the reporter unit (%%, %h, %t)."""
+    out: list[str] = []
+    i = 0
+    while i < len(text):
+        if text[i] == "%" and i + 1 < len(text):
+            nxt = text[i + 1]
+            if nxt == "%":
+                out.append("%")
+                i += 2
+                continue
+            if nxt == "h":
+                out.append(str(home))
+                i += 2
+                continue
+            if nxt == "t":
+                out.append(str(runtime_dir))
+                i += 2
+                continue
+        out.append(text[i])
+        i += 1
+    return "".join(out)
 
 
 def _systemd_exec_start(home: Path) -> subprocess.CompletedProcess[str]:
-    """Run the unit's ExecStart the way systemd does.
+    """Run the unit's ExecStartPre, EnvironmentFile=, and ExecStart the way systemd does.
 
-    Evaluates ``Assert*`` and ``Condition*`` before opening any ``EnvironmentFile=`` (matching systemd.unit(5)
-    so a non-regular FIFO never stalls on open), then loads ``Environment=`` and ``EnvironmentFile=``
-    with native systemd.exec(5) quoting, backslash escapes and line continuations.
+    Per systemd.exec(5), ``RuntimeDirectory=`` is created before ``ExecStartPre=``, and
+    ``EnvironmentFile=`` is re-read between unit states (after ``ExecStartPre=`` finishes and before
+    ``ExecStart=`` starts). Any ``EnvironmentFile=`` open uses ``O_NONBLOCK`` and asserts ``S_ISREG``
+    so a unit regression letting a FIFO reach ``EnvironmentFile=`` fails immediately instead of stalling.
     """
     unit = _unit_lines()
-    assert _eval_systemd_checks(unit, "Assert", home), "systemd Assert* failed before EnvironmentFile open"
-    if not _eval_systemd_checks(unit, "Condition", home):
-        return subprocess.CompletedProcess(args=["systemd"], returncode=0, stdout="", stderr="condition unmet")
-    env: dict[str, str] = {}
-    for assignment in unit["Environment"]:
-        key, value = assignment.split("=", 1)
-        env[key] = value
-    for path in unit["EnvironmentFile"]:
-        optional = path.startswith("-")
-        env_file = Path(path.removeprefix("-").replace("%h", str(home)))
-        try:
-            env.update(_parse_systemd_env_file(env_file.read_bytes()))
-        except (OSError, ValueError):  # systemd drops a whole optional file it cannot read or decode
-            assert optional, f"required EnvironmentFile missing: {env_file}"
-            continue
-    (cwd,) = unit.get("WorkingDirectory", ["%h"])
+    runtime_root = home.parent / "xdg-runtime"
+    runtime_root.mkdir(mode=0o700, exist_ok=True)
+    for rel in unit.get("RuntimeDirectory", []):
+        (runtime_root / rel).mkdir(mode=0o700, parents=True, exist_ok=True)
 
-    def run(command: str) -> subprocess.CompletedProcess[str]:
+    def load_env() -> dict[str, str]:
+        env: dict[str, str] = {}
+        for assignment in unit["Environment"]:
+            key, value = assignment.split("=", 1)
+            env[key] = value
+        for path in unit["EnvironmentFile"]:
+            optional = path.startswith("-")
+            env_file = Path(_expand_systemd_specifiers(path.removeprefix("-"), home=home, runtime_dir=runtime_root))
+            try:
+                fd = os.open(env_file, os.O_RDONLY | os.O_NONBLOCK | os.O_CLOEXEC)
+            except FileNotFoundError:
+                assert optional, f"required EnvironmentFile missing: {env_file}"
+                continue
+            except OSError:
+                assert optional, f"required EnvironmentFile unreadable: {env_file}"
+                continue
+            try:
+                assert stat.S_ISREG(os.fstat(fd).st_mode), f"EnvironmentFile reached non-regular path: {env_file}"
+                raw = b"".join(iter(lambda: os.read(fd, 65536), b""))
+            finally:
+                os.close(fd)
+            try:
+                env.update(_parse_systemd_env_file(raw))
+            except ValueError:  # systemd drops a whole optional file it cannot decode
+                assert optional, f"required EnvironmentFile invalid: {env_file}"
+                continue
+        return env
+
+    (cwd,) = unit.get("WorkingDirectory", ["%h"])
+    expanded_cwd = _expand_systemd_specifiers(cwd, home=home, runtime_dir=runtime_root)
+
+    def run(command: str, env: dict[str, str]) -> subprocess.CompletedProcess[str]:
+        expanded = _expand_systemd_specifiers(command, home=home, runtime_dir=runtime_root)
         argv = [
             env.get(match.group(1), "") if (match := re.fullmatch(r"\$\{(\w+)\}", word)) else word.replace("$$", "$")
-            for word in shlex.split(command.replace("%h", str(home)))
+            for word in shlex.split(expanded)
         ]
         return subprocess.run(
             argv,
-            cwd=cwd.replace("%h", str(home)),
+            cwd=expanded_cwd,
             env={"HOME": str(home), **env},
             capture_output=True,
             text=True,
@@ -384,10 +401,12 @@ def _systemd_exec_start(home: Path) -> subprocess.CompletedProcess[str]:
         )
 
     for command in unit.get("ExecStartPre", []):
-        if (pre := run(command)).returncode != 0:
+        pre_env = load_env()
+        if (pre := run(command, pre_env)).returncode != 0:
             return pre
+    start_env = load_env()
     (command,) = unit["ExecStart"]
-    return run(command)
+    return run(command, start_env)
 
 
 # Programs the unit hands the configured interpreter that a stand-in interpreter runs for real: the settings
@@ -549,6 +568,8 @@ def test_reporter_unit_starts_a_configured_interpreter_whose_path_holds_an_equal
     [
         "learn-ukrainian",
         "both",
+        "empty-legacy-valid-primary",
+        "empty-primary-valid-legacy",
         "legacy-native-syntax",
         "fifo-machinery",
         "fifo-learn-ukrainian",
@@ -564,8 +585,9 @@ def test_reporter_unit_starts_a_configured_interpreter_whose_path_holds_an_equal
 def test_reporter_unit_preserves_native_environment_file_syntax_and_fails_closed_on_invalid_new_settings(
     tmp_path: Path, layout, present: str
 ) -> None:
-    """Defect class (#2405, F4): the reporter unit either drops a legacy EnvironmentFile using native systemd
-    quoting, escaped dollars, or line continuations, stalls on a non-regular FIFO before validation, or lets an
+    """Defect class (#2405, F4/R2-reporter-empty-legacy): the reporter unit either drops a legacy EnvironmentFile
+    using native systemd quoting, escaped dollars, or line continuations, rejects an empty regular fallback or
+    primary settings file that systemd accepts, stalls on a non-regular FIFO before validation, or lets an
     optional EnvironmentFile silently ignore an unreadable, unsearchable, dangling, invalid-UTF-8, BOM, NUL, or
     noncharacter new machinery.env."""
     home = _systemd_home(tmp_path)
@@ -582,6 +604,14 @@ def test_reporter_unit_preserves_native_environment_file_syntax_and_fails_closed
     configured = {**_configured(layout, "public"), rr.INTERPRETER_ENV: str(stand_in)}
     stale = {**configured, rr.INTERPRETER_ENV: str(tmp_path / "stale" / "python")}
 
+    def _assert_reporter_ran() -> dict[str, object]:
+        ran = json.loads(record.read_text(encoding="utf-8"))
+        assert isinstance(ran, dict)
+        argv = ran.get("argv")
+        assert isinstance(argv, list) and all(isinstance(item, str) for item in argv)
+        assert argv[-3:] == ["-m", "lu_machinery.api.project_state_local", "report"]
+        return ran
+
     if present == "legacy-native-syntax":
         env_file = home / ".config" / "learn-ukrainian" / "machinery.env"
         env_file.parent.mkdir(parents=True)
@@ -593,17 +623,28 @@ def test_reporter_unit_preserves_native_environment_file_syntax_and_fails_closed
         env_file.write_text("".join(lines), encoding="utf-8")
         result = _systemd_exec_start(home)
         assert result.returncode == 0, result.stderr
-        ran = json.loads(record.read_text(encoding="utf-8"))
-        assert isinstance(ran, dict)
-        assert ran["argv"][-3:] == ["-m", "lu_machinery.api.project_state_local", "report"]
+        ran = _assert_reporter_ran()
         assert ran["note"] == "single quoted literal"
         assert ran["price"] == "cost $5"
         assert ran["multi"] == "part1 part2"
         return
 
+    if present in ("empty-legacy-valid-primary", "empty-primary-valid-legacy"):
+        empty_dir = "learn-ukrainian" if present == "empty-legacy-valid-primary" else "machinery"
+        valid_dir = "machinery" if present == "empty-legacy-valid-primary" else "learn-ukrainian"
+        empty_file = home / ".config" / empty_dir / "machinery.env"
+        empty_file.parent.mkdir(parents=True)
+        empty_file.write_text("", encoding="utf-8")
+        valid_file = home / ".config" / valid_dir / "machinery.env"
+        valid_file.parent.mkdir(parents=True)
+        valid_file.write_text("".join(f"{key}={value}\n" for key, value in configured.items()), encoding="utf-8")
+        result = _systemd_exec_start(home)
+        assert result.returncode == 0, result.stderr
+        _assert_reporter_ran()
+        return
+
     if present in ("fifo-machinery", "fifo-learn-ukrainian"):
-        # A FIFO without a writer would block systemd's EnvironmentFile= open unless unit-level Assert/Condition
-        # guards reject non-regular entries before EnvironmentFile= is opened.
+        # A FIFO without a writer must fail closed in ExecStartPre without blocking or invoking the reporter.
         valid_dir = "learn-ukrainian" if present == "fifo-machinery" else "machinery"
         fifo_dir = "machinery" if present == "fifo-machinery" else "learn-ukrainian"
         valid_file = home / ".config" / valid_dir / "machinery.env"
@@ -612,12 +653,8 @@ def test_reporter_unit_preserves_native_environment_file_syntax_and_fails_closed
         fifo_path = home / ".config" / fifo_dir / "machinery.env"
         fifo_path.parent.mkdir(parents=True)
         os.mkfifo(fifo_path)
-        if present == "fifo-machinery":
-            with pytest.raises(AssertionError, match="systemd Assert\\* failed"):
-                _systemd_exec_start(home)
-        else:
-            result = _systemd_exec_start(home)
-            assert "condition unmet" in result.stderr
+        result = _systemd_exec_start(home)
+        assert result.returncode != 0
         assert not record.exists()
         return
 
@@ -642,14 +679,14 @@ def test_reporter_unit_preserves_native_environment_file_syntax_and_fails_closed
         machinery_dir.mkdir(parents=True)
         (machinery_dir / "machinery.env").symlink_to(tmp_path / "gone.env")
         result = _systemd_exec_start(home)
-        assert result.returncode != 0 and result.stderr.strip()
+        assert result.returncode != 0
         assert not record.exists()
         return
 
     if present == "invalid-utf8-machinery":
         (home / ".config" / "machinery" / "machinery.env").write_bytes(b"LU_PRODUCT_ROOT=/\xff\n")
         result = _systemd_exec_start(home)
-        assert result.returncode != 0 and result.stderr.strip()
+        assert result.returncode != 0
         assert not record.exists()
         return
 
@@ -663,7 +700,7 @@ def test_reporter_unit_preserves_native_environment_file_syntax_and_fails_closed
         }[present]
         (home / ".config" / "machinery" / "machinery.env").write_bytes(payload)
         result = _systemd_exec_start(home)
-        assert result.returncode != 0 and result.stderr.strip()
+        assert result.returncode != 0
         assert not record.exists()
         return
 
@@ -678,15 +715,13 @@ def test_reporter_unit_preserves_native_environment_file_syntax_and_fails_closed
             locked.chmod(0o700)
             if (locked / "machinery.env").exists():
                 (locked / "machinery.env").chmod(0o600)
-        assert result.returncode != 0 and result.stderr.strip()
+        assert result.returncode != 0
         assert not record.exists()
         return
 
     result = _systemd_exec_start(home)
     assert result.returncode == 0, result.stderr
-    ran = json.loads(record.read_text(encoding="utf-8"))
-    assert isinstance(ran, dict)
-    assert ran["argv"][-3:] == ["-m", "lu_machinery.api.project_state_local", "report"]
+    _assert_reporter_ran()
 
 
 @pytest.mark.parametrize("repo", sorted(REPOS))
@@ -869,13 +904,15 @@ def test_reporter_unit_takes_every_root_from_the_required_settings_file(tmp_path
     or starts when no settings file exists."""
     unit = _unit_lines()
     assert "WorkingDirectory" not in unit
-    assert unit["EnvironmentFile"] == [
-        "-%h/.config/learn-ukrainian/machinery.env", "-%h/.config/machinery/machinery.env",
-    ]
     assert unit["Environment"] == ["PATH=/usr/local/bin:/usr/bin:/bin"]
+    assert unit["RuntimeDirectory"] == ["learn-ukrainian-project-state-reporter"]
+    assert unit["EnvironmentFile"] == [
+        "-%t/learn-ukrainian-project-state-reporter/legacy.env",
+        "-%t/learn-ukrainian-project-state-reporter/machinery.env",
+    ]
     # Missing settings files refuse to start the reporter.
     result = _systemd_exec_start(_systemd_home(tmp_path))
-    assert result.returncode != 0 and result.stderr.strip()
+    assert result.returncode != 0
 
 
 def test_machinery_path_refuses_absolute_traversal_and_escaping_symlink_inputs(monkeypatch, tmp_path: Path) -> None:

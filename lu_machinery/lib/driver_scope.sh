@@ -85,20 +85,6 @@ driver_scope_python() {
   printf '%s' "$python"
 }
 
-driver_scope_config_file() {
-  # LU_DRIVER_SCOPE_CONFIG, else driver-scope.env resolved by the shared stdlib
-  # lu_machinery/common/user_config.py via the bound LU_PYTHON interpreter (#2405).
-  if [ -n "${LU_DRIVER_SCOPE_CONFIG:-}" ]; then
-    printf '%s' "$LU_DRIVER_SCOPE_CONFIG"
-    return 0
-  fi
-  local python resolver
-  python="$(driver_scope_python)" || return 1
-  resolver="${DS_LIB_DIR%/*}/common/user_config.py"
-  [ -f "$resolver" ] || return 1
-  "$python" -I -c 'import runpy, sys; mod = runpy.run_path(sys.argv[1]); sys.stdout.write(str(mod["config_path"]("driver-scope.env")))' "$resolver"
-}
-
 driver_scope_load_config() {
   # KEY=VALUE lines, parsed and never sourced; the environment wins. Uses the shared stdlib
   # lu_machinery/common/user_config.py through the bound LU_PYTHON interpreter so only kernel

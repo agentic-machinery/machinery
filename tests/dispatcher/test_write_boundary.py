@@ -33,7 +33,9 @@ _GITHUB_RANGE = "140.82.112.0/20"
 
 
 def _git(cwd: Path, *args: str) -> str:
-    return subprocess.run(["git", "-C", str(cwd), *args], check=True, capture_output=True, text=True).stdout.strip()
+    return subprocess.run(
+        ["git", "-C", str(cwd), *args], check=True, capture_output=True, text=True, timeout=30
+    ).stdout.strip()
 
 
 @pytest.fixture
@@ -2533,8 +2535,9 @@ def test_read_only_boundary_reads_the_monitor_only_through_the_relay(primary, fa
 
 def test_linked_home_config_targets_masked_even_with_separate_xdg_root(primary, tmp_path, monkeypatch):
     """Defect class (#2405, F1): a native read-only worker masks only XDG_CONFIG_HOME/{machinery,learn-ukrainian}
-    and leaves a symlinked HOME/.config/{machinery,learn-ukrainian} target outside HOME readable when the dispatcher
-    has a separate XDG_CONFIG_HOME, or hides sibling files under XDG_CONFIG_HOME."""
+    and leaves a symlinked HOME/.config/{machinery,learn-ukrainian} target outside HOME—or a replacement target
+    created and swapped during a live run—readable when the dispatcher has a separate XDG_CONFIG_HOME, or hides
+    sibling files under XDG_CONFIG_HOME."""
     home = Path(os.environ["HOME"])
     xdg = tmp_path / "xdg"
     (xdg / "machinery").mkdir(parents=True)
@@ -2550,19 +2553,67 @@ def test_linked_home_config_targets_masked_even_with_separate_xdg_root(primary, 
     (linked_new / "model-pause.json").write_text('{"paused":true}')
     (linked_old / "model-roles.json").write_text('{"roles":{}}')
     (home / ".config").mkdir(parents=True)
-    (home / ".config" / "machinery").symlink_to(linked_new)
+    home_new_link = home / ".config" / "machinery"
+    home_new_link.symlink_to(linked_new)
     (home / ".config" / "learn-ukrainian").symlink_to(linked_old)
     monkeypatch.setenv("XDG_CONFIG_HOME", str(xdg))
 
+    # Host-side symlink target replacement while the worker is already running must remain invisible inside.
+    replacement = tmp_path / "linked-home-machinery-v2"
+    real_popen = write_boundary.subprocess.Popen
+    errors: list[BaseException] = []
+    threads: list[threading.Thread] = []
+
+    def hooked_popen(argv, *args, **kwargs):
+        if not argv or Path(str(argv[0])).name != "bwrap" or "--unshare-all" not in argv:
+            return real_popen(argv, *args, **kwargs)
+        proc = real_popen(argv, *args, stdin=subprocess.PIPE, stdout=subprocess.PIPE, **kwargs)
+
+        def swap_link_while_running():
+            try:
+                assert proc.stdout is not None and proc.stdin is not None
+                assert write_boundary._readable(proc.stdout.fileno(), 30.0), "worker handshake timed out"
+                assert proc.stdout.readline() == b"READY\n"
+                replacement.mkdir()
+                (replacement / "rotated.json").write_text('{"rotated":true}')
+                staged = home / ".config" / ".machinery.next"
+                staged.symlink_to(replacement)
+                os.replace(staged, home_new_link)
+                proc.stdin.write(b"GO\n")
+                proc.stdin.flush()
+            except BaseException as exc:  # pragma: no cover - surfaced by assertion below
+                errors.append(exc)
+            finally:
+                if proc.stdin is not None:
+                    with contextlib.suppress(OSError):
+                        proc.stdin.close()
+                if proc.stdout is not None:
+                    with contextlib.suppress(OSError):
+                        proc.stdout.read()
+
+        thread = threading.Thread(target=swap_link_while_running, daemon=True)
+        thread.start()
+        threads.append(thread)
+        return proc
+
     probe = (
+        "printf 'READY\\n'; /bin/bash -c 'IFS= read -r -t 30 _go' || exit 9; "
         f"! test -e {shlex.quote(str(linked_new / 'model-pause.json'))} && "
+        f"! test -e {shlex.quote(str(replacement / 'rotated.json'))} && "
         f"! test -e {shlex.quote(str(linked_old / 'model-roles.json'))} && "
         f"! test -e {shlex.quote(str(xdg / 'machinery' / 'xdg-secret.json'))} && "
         f"! test -e {shlex.quote(str(xdg / 'learn-ukrainian' / 'xdg-legacy.json'))} && "
         f"test \"$(cat {shlex.quote(str(xdg / 'sibling.txt'))})\" = sibling-ok"
     )
-    code, receipt = _run(primary, probe)
+    with monkeypatch.context() as branch:
+        branch.setattr(write_boundary.subprocess, "Popen", hooked_popen)
+        code, receipt = _run(primary, probe)
+    for thread in threads:
+        thread.join(30)
+        assert not thread.is_alive(), "live symlink-swap thread timed out"
+    assert not errors, errors
     assert code == 0 and receipt["status"] == "ran" and receipt["canary"]["passed"] is True, receipt
+    assert (replacement / "rotated.json").is_file()
 
 
 def test_readonly_config_root_absent_entries_and_live_host_creation_stay_masked(primary, tmp_path, monkeypatch):
@@ -2597,10 +2648,10 @@ def test_readonly_config_root_absent_entries_and_live_host_creation_stay_masked(
         probe = (
             f"test \"$(cat {shlex.quote(str(sibling_tool / 'tool.txt'))})\" = tool-ok && "
             f"test \"$(cat {shlex.quote(str(sibling_checkout / 'readme.txt'))})\" = checkout-ok && "
-            f"test -d {shlex.quote(str(ro_xdg / 'machinery'))} && "
-            f"test -z \"$(ls -A {shlex.quote(str(ro_xdg / 'machinery'))})\" && "
-            f"test -d {shlex.quote(str(ro_xdg / 'learn-ukrainian'))} && "
-            f"test -z \"$(ls -A {shlex.quote(str(ro_xdg / 'learn-ukrainian'))})\""
+            f"! test -e {shlex.quote(str(ro_xdg / 'machinery'))} && "
+            f"! mkdir {shlex.quote(str(ro_xdg / 'machinery'))} 2>/dev/null && "
+            f"! test -e {shlex.quote(str(ro_xdg / 'learn-ukrainian'))} && "
+            f"! mkdir {shlex.quote(str(ro_xdg / 'learn-ukrainian'))} 2>/dev/null"
         )
         code, receipt = _run(primary, probe)
         assert code == 0 and receipt["status"] == "ran" and receipt["canary"]["passed"] is True, receipt
@@ -2611,7 +2662,7 @@ def test_readonly_config_root_absent_entries_and_live_host_creation_stay_masked(
     finally:
         ro_xdg.chmod(0o700)
 
-    def _run_live_creation_probe(target_xdg: Path, sibling_file: Path) -> None:
+    def _run_live_creation_probe(target_xdg: Path, sibling_file: Path, *, gh_hosts: Path | None = None) -> None:
         real_popen = write_boundary.subprocess.Popen
         threads: list[threading.Thread] = []
         errors: list[BaseException] = []
@@ -2651,11 +2702,12 @@ def test_readonly_config_root_absent_entries_and_live_host_creation_stay_masked(
         monkeypatch.setenv("XDG_CONFIG_HOME", str(target_xdg))
         with monkeypatch.context() as branch:
             branch.setattr(write_boundary.subprocess, "Popen", hooked_popen)
+            gh_check = f" && ! test -e {shlex.quote(str(gh_hosts))}" if gh_hosts is not None else ""
             live_probe = (
                 "printf 'READY\\n'; /bin/bash -c 'IFS= read -r -t 30 _go' || exit 9; "
                 f"! test -e {shlex.quote(str(target_xdg / 'machinery' / 'agy_accounts.json'))} && "
                 f"! test -e {shlex.quote(str(target_xdg / 'learn-ukrainian' / 'legacy.json'))} && "
-                f"test \"$(cat {shlex.quote(str(sibling_file))})\" = live-sibling-ok"
+                f"test \"$(cat {shlex.quote(str(sibling_file))})\" = live-sibling-ok{gh_check}"
             )
             code, receipt = _run(primary, live_probe)
         for thread in threads:
@@ -2671,12 +2723,16 @@ def test_readonly_config_root_absent_entries_and_live_host_creation_stay_masked(
     (live_xdg / "sibling.txt").write_text("live-sibling-ok")
     _run_live_creation_probe(live_xdg, live_xdg / "sibling.txt")
 
-    # 3. Late worktree restore covering XDG_CONFIG_HOME still keeps config masks effective after launch (F9).
+    # 3. Late worktree restore covering XDG_CONFIG_HOME keeps both config masks and sibling GitHub credential
+    #    masks effective after launch (F9).
     _, worktree, _ = primary
     wt_xdg = worktree / "nested-xdg"
     wt_xdg.mkdir()
     (wt_xdg / "sibling.txt").write_text("live-sibling-ok")
-    _run_live_creation_probe(wt_xdg, wt_xdg / "sibling.txt")
+    wt_gh_hosts = wt_xdg / "gh" / "hosts.yml"
+    wt_gh_hosts.parent.mkdir()
+    wt_gh_hosts.write_text("github.com:\n  oauth_token: fixture-only-token\n")
+    _run_live_creation_probe(wt_xdg, wt_xdg / "sibling.txt", gh_hosts=wt_gh_hosts)
 
     # 4. Negative control (F8): a read or output path inside a user config directory refuses launch fail-closed.
     monkeypatch.setenv("XDG_CONFIG_HOME", str(live_xdg))
@@ -2689,4 +2745,4 @@ def test_readonly_config_root_absent_entries_and_live_host_creation_stay_masked(
     assert "inside a user config directory" in receipt["reason"]
     home = Path(os.environ["HOME"])
     with pytest.raises(write_boundary.Refused, match="inside a user config directory"):
-        write_boundary._plan_config_masks(home, [home], [inside_tool], [inside_tool], tmp_path / "scratch")
+        write_boundary._plan_config_masks(home, [home], [inside_tool], [inside_tool])
