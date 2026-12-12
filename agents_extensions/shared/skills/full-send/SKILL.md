@@ -249,8 +249,14 @@ procedure in [delivery](references/delivery.md#release-pause) to settle within 1
     cleanup timer deletes.
 11. **Dispose of the linked issues.** The worker reports the evidence it has on the merged
     SHA before it exits. The driver or custodian closes each named issue as completed once
-    it has the step-10 receipt and the remaining acceptance evidence. If evidence is
-    missing, record the remaining work, owner and dependency (rules core P4).
+    it has the step-10 receipt and the remaining acceptance evidence. For a bound ledger,
+    run `task_closeout reconcile` against the ledger. Test and CI evidence for merged closeout
+    uses the exact merge-group job URL, the PR head, and successful criterion step names in
+    `add-evidence --details '{"step_names":["<step name>"]}'`. Read `merge_closeout --json`
+    for the criterion receipt and its next command. Use `task_closeout mutate sync-acs` for
+    evidenced unchecked criteria, then `task_closeout mutate close-issue` once `closure_ready`
+    is true. Set `CLOSEOUT_ACTOR` to your identity when running the printed command. If evidence
+    is missing, record the remaining work, owner and dependency (rules core P4).
 
 ## Optional DeepSeek author pre-check (DS-PRECHECK-1101)
 

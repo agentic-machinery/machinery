@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import os
 import subprocess
+from copy import deepcopy
 from pathlib import Path
 from typing import Any
 
@@ -932,17 +933,46 @@ def test_apply_keeps_same_tree_divergent_commit(
     assert result.ok is False
 
 
-def test_cleanup_report_keeps_criterion_eligibility_separate(tmp_path, monkeypatch):
-    repo = init_repo(tmp_path)
-    pr = mc.PullRequestInfo(77, "MERGED", None, "a" * 40)
-    report = {"closure_ready": False, "error": "CLOSEOUT_CRITERION_EXECUTION_OR_PROOF_MISSING"}
+def test_cleanup_report_keeps_criterion_eligibility_separate(bound_case, tmp_path, monkeypatch):
+    from lu_machinery.orchestration import task_closeout
+
+    repo = tmp_path
+    ledger, observation, pull, *_ = bound_case
+    observation["github"]["issue"]["body"] = observation["github"]["issue"]["body"].replace("[x]", "[ ]")
+    path = tl.issue_lifecycle_path(tmp_path, "org/repo", ledger["identity"]["github_issue_number"])
+    tl.write_lifecycle(path, ledger)
+    original = path.read_bytes()
+    pr = mc.PullRequestInfo(77, "MERGED", None, pull["head"]["sha"])
     monkeypatch.setattr(mc, "fetch_pr_info", lambda *a, **k: pr)
-    monkeypatch.setattr(mc, "collect_criterion_receipts", lambda *a, **k: [report])
-    result = mc.run_merge_closeout(repo, 77, apply=True)
-    assert result.ok is True  # Existing exit status proves cleanup only.
-    assert mc._result_to_dict(result)["criterion_receipts"] == [report]
-    assert '"closure_ready": false' in mc._format_text(result)
-    assert mc.run_merge_closeout(repo, 77, apply=False).criterion_receipts == []
+    monkeypatch.setattr(mc, "find_matching_worktrees", lambda *a, **k: [])
+    monkeypatch.setattr(tl, "canonical_state_root", lambda _: tmp_path)
+    monkeypatch.setattr(task_closeout.GhGitHubAdapter, "observe", lambda *a, **k: deepcopy(observation))
+    monkeypatch.setattr(mc, "_closeout_api", closeout_fixtures.closeout_reads(bound_case, repo))
+    closeout_fixtures.fleet_row(monkeypatch)
+
+    preview = mc.run_merge_closeout(repo, 77, repo="org/repo")
+    assert preview.ok is True
+    report, = mc._result_to_dict(preview)["criterion_receipts"]
+    assert report["criteria"][0]["executed"]
+    assert report["closure_ready"] is False
+    assert report["unchecked_criteria"] == ["AC-RUN"]
+    assert "mutate sync-acs" in report["next_command"]
+    assert str(path) in report["next_command"]
+    assert "receipt_id" not in report
+    assert path.read_bytes() == original
+    assert '"closure_ready": false' in mc._format_text(preview)
+
+    captured, = mc.collect_criterion_receipts(repo, pr, repo="org/repo")
+    saved_ledger = tl.load_lifecycle(path)
+    saved = saved_ledger["observation_receipts"][-1]
+    assert captured["receipt_id"] == saved["id"]
+    assert saved_ledger["evidence"][:-1] == ledger["evidence"]
+    assert saved_ledger["evidence"][-1]["type"] == "ci"
+    assert saved["observation"]["github"]["closeout_run"]["unchecked_criteria"] == ["AC-RUN"]
+
+    applied = mc.run_merge_closeout(repo, 77, repo="org/repo", apply=True)
+    assert applied.ok is True
+    assert applied.criterion_receipts[0]["receipt_id"] == saved["id"]
 
 
 def test_criterion_receipts_skip_non_ledger_files(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
