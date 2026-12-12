@@ -342,12 +342,13 @@ def test_deployed_skill_stale_bytes(release):
             assert hashlib.sha256((consumer / target).read_bytes()).hexdigest() == released, target
 
 
-def _deploy_consumer(release, name, providers):
-    """Deploy the installed wheel into a fresh Git consumer that has one product skill."""
+def _deploy_consumer(release, name, providers, *, codex_cto=False):
+    """Deploy the installed wheel into a fresh consumer with one product skill."""
     scratch, wheel, executable, env = release
     consumer = scratch / name
     consumer.mkdir()
-    subprocess.run(["git", "init", "-q", str(consumer)], check=True)
+    if not codex_cto:
+        subprocess.run(["git", "init", "-q", str(consumer)], check=True)
     source = consumer / "agents_extensions/shared"
     skill = source / "skills/consumer/SKILL.md"
     skill.parent.mkdir(parents=True)
@@ -357,10 +358,15 @@ def _deploy_consumer(release, name, providers):
     descriptor = {"providers": providers, "sources": {
         "shared": {"path": "agents_extensions/shared", "required": True},
         "codex": {"path": "agents_extensions/codex", "required": True}}, "preserve": []}
+    if codex_cto:
+        descriptor["codex_cto"] = True
+        del descriptor["sources"]["codex"]
     (consumer / "agents_extensions/deployment.v1.json").write_text(json.dumps(descriptor))
     # Configurations are input fixtures. Independent assertions below never use
     # the inventory to derive expected output paths, bytes, modes, or counts.
     for provider, configs in inventory["required_hooks"].items():
+        if codex_cto and provider == "codex":
+            continue
         for _destination, requirements in configs.items():
             data = {}
             for requirement in requirements:
@@ -380,11 +386,13 @@ def _deploy_consumer(release, name, providers):
     bound_env = {name: env[name] for name in ("PATH", "HOME", "TMPDIR", "LANG") if name in env}
     bound_env.update(host.env)
     command = [str(executable), "-I", "-m", "lu_machinery.agent_deploy", "--project-root", str(consumer)]
+    if codex_cto:
+        command.append("--workspace")
     return consumer, command, _run(command, cwd=scratch, env=bound_env), bound_env
 
 
 def test_wheel_only_deployer_isolation_idempotency_and_false_green(release):
-    """A real installed wheel deploys a non-curriculum consumer and detects tampering."""
+    """The installed wheel detects deployment drift and renders CTO hooks within Codex timeout limits."""
     scratch, _, executable, _ = release
     consumer, command, first, env = _deploy_consumer(release, "agent-consumer", ["claude", "codex", "agy"])
     assert first.returncode == 0, first.stdout + first.stderr
@@ -394,6 +402,18 @@ def test_wheel_only_deployer_isolation_idempotency_and_false_green(release):
     codex_hooks = json.loads((consumer / ".codex/hooks.json").read_text())["hooks"]
     assert all(hook["statusMessage"] == "Checking consumer session state"
                for groups in codex_hooks.values() for group in groups for hook in group["hooks"])
+    workspace, _, deployed, _ = _deploy_consumer(release, "codex-cto", ["claude", "codex"], codex_cto=True)
+    assert deployed.returncode == 0, deployed.stdout + deployed.stderr
+    cto_hooks = json.loads((workspace / ".codex/hooks.json").read_text())["hooks"]
+    assert cto_hooks.keys() == {"PostToolUse", "PreToolUse", "SessionEnd", "SessionStart", "Stop", "UserPromptSubmit"}
+    # Codex rust-v0.177.1: normalize_command_hook caps SessionEnd at 3 s.
+    # The other rendered events have no event cap beyond the timeout's u64 type.
+    for event, groups in cto_hooks.items():
+        max_timeout = 3 if event == "SessionEnd" else 2**64 - 1
+        for group in groups:
+            for entry in group["hooks"]:
+                seconds = entry["timeout"]
+                assert type(seconds) is int and 1 <= seconds <= max_timeout, (event, seconds)
     hook = consumer / ".claude/hooks/enforce-venv.sh"
     assert hook.stat().st_mode & 0o777 == 0o755
     assert (consumer / ".agent/rules/core-part-01.md").read_text().startswith("---\ntrigger: always_on\n")

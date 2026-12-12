@@ -79,6 +79,13 @@ unset SESSION_MARKER_PID
 HANDOFF_AGENT="${SESSION_HANDOFF_AGENT:-claude}"
 case "$HANDOFF_AGENT" in
   claude|claude-*) ;;
+  codex-epics)
+    # Match the native CTO SessionStart gate that claims this handoff slot.
+    if [ "${SESSION_SEAT:-}" != cto ] || [ "${CODEX_SESSION:-0}" != 1 ] \
+      || [ "${SESSION_STREAM_HARNESS:-}" != codex-cli ] || [ -n "${LEARN_UKRAINIAN_DISPATCH_TASK_ID:-}" ]; then
+      exit 0
+    fi
+    ;;
   *) exit 0 ;;
 esac
 

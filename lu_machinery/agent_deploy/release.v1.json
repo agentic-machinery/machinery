@@ -2395,7 +2395,7 @@
             {
               "command": "lu-machinery-hook-v2 codex-release-thread-lease",
               "statusMessage": "Releasing learn-ukrainian session state",
-              "timeout": 5,
+              "timeout": 3,
               "type": "command"
             }
           ],
