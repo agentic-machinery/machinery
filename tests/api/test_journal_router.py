@@ -1027,11 +1027,21 @@ const now = Date.parse('2026-11-30T09:00:00Z');
 const data = {response_schema_version: 'owner_waits.v1', availability: 'available',
   as_of: '2026-11-30T08:59:40Z', total: 1, items: [item]};
 const makeReading = (overrides = {}) =>
-  ({data, state: 'fresh', receivedAt: now, ageHeader: '2', boundHeader: '60', ...overrides});
+  ({data, state: 'fresh', receivedAt: now, ageHeader: '2', boundHeader: '60',
+    dateHeader: new Date(now).toUTCString(), ...overrides});
 const sample = M.ownerWaitReading(makeReading());
 assert.deepEqual(M.ownerWaitClocks(sample, now), {state: 'fresh', sourceAge: 20});
+for (const offset of [-120_000, 120_000]) {
+  const skew = M.ownerWaitReading(makeReading({receivedAt: now + offset}));
+  assert.deepEqual(M.ownerWaitClocks(skew, now + offset), {state: 'fresh', sourceAge: 20});
+  assert.equal(M.ownerWaitClocks(skew, now + offset + 41_000).state, 'source-stale');
+}
+const withinDateSecond = M.ownerWaitReading(makeReading({data: {...data, as_of: '2026-11-30T09:00:00.500Z'}}));
+assert.deepEqual(M.ownerWaitClocks(withinDateSecond, now), {state: 'fresh', sourceAge: 0});
 assert.equal(M.ownerWaitClocks(sample, now + 41_000).state, 'source-stale');
-const cached = M.ownerWaitReading(makeReading({receivedAt: now + 41_000, ageHeader: '0'}));
+const cached = M.ownerWaitReading(makeReading({
+  receivedAt: now + 41_000, dateHeader: new Date(now + 41_000).toUTCString(), ageHeader: '0',
+}));
 assert.deepEqual(M.ownerWaitClocks(cached, now + 41_000), {state: 'source-stale', sourceAge: 61});
 const httpOld = M.ownerWaitReading(makeReading({ageHeader: '50'}));
 assert.deepEqual(M.ownerWaitClocks(httpOld, now + 11_000), {state: 'snapshot-stale', sourceAge: 31});
@@ -1045,6 +1055,9 @@ for (const malformed of [
   {...data, items: [{...item, since: '2026-11-30T08:59:41Z'}]},
   {...data, items: [{...item, resolved_at: data.as_of}]},
 ]) assert.equal(M.ownerWaitReading(makeReading({data: malformed})).state, 'invalid');
+for (const dateHeader of [null, 'unavailable']) {
+  assert.equal(M.ownerWaitReading(makeReading({dateHeader})).state, 'invalid');
+}
 for (const invalid of [{ageHeader: ''}, {boundHeader: '0'}, {state: null}]) {
   const sample = M.ownerWaitReading(makeReading(invalid));
   assert.equal(M.ownerWaitClocks(sample, now).state, 'invalid');

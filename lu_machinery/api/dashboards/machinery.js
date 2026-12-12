@@ -158,8 +158,10 @@
     if (data?.availability === "invalid_payload") return {state: "invalid"};
     if (reading?.state === "unavailable") return {state: "unavailable"};
     const asOf = ownerWaitInstant(data?.as_of);
+    // Both timestamps come from the server. HTTP Date uses whole seconds.
+    const responseAt = Date.parse(reading?.dateHeader);
     if (data?.response_schema_version !== "owner_waits.v1" || data.availability !== "available"
-      || asOf === null || !Number.isFinite(reading.receivedAt) || asOf > reading.receivedAt
+      || asOf === null || !Number.isFinite(reading.receivedAt) || !Number.isFinite(responseAt) || asOf >= responseAt + 1000
       || !Array.isArray(data.items) || data.total !== data.items.length
       || data.items.some(item => {
         const since = ownerWaitInstant(item?.since);
@@ -167,19 +169,21 @@
           || typeof item.what !== "string" || !item.what.trim() || typeof item.lane !== "string" || !item.lane.trim();
       })) return {state: "invalid"};
     // The v1 projection validates the complete list and orders it by since, then by ID.
-    return {reading, asOf, items: data.items, fingerprint: JSON.stringify(data.items)};
+    return {reading, asOf, responseAt, items: data.items, fingerprint: JSON.stringify(data.items)};
   }
 
   function ownerWaitClocks(sample, now) {
     if (!sample.reading) return {state: sample.state, sourceAge: null};
-    const {reading, asOf} = sample;
+    const {reading, asOf, responseAt} = sample;
     const snapshot = panelFreshness(reading, now);
     const headerAge = parseSnapshotSeconds(headerRaw(reading, "ageHeader", "age"));
     const elapsed = snapshot.age === null ? 0 : snapshot.age - headerAge;
-    const sourceAge = Math.max(now - asOf, reading.receivedAt - asOf + elapsed * 1000) / 1000;
+    const sourceAgeLowerBound = (responseAt - asOf) / 1000 + elapsed;
+    const sourceAge = Math.max(0, sourceAgeLowerBound);
     if (snapshot.bound === null || snapshot.age === null || !Number.isFinite(sourceAge)
       || !["fresh", "stale"].includes(reading.state)) return {state: "invalid", sourceAge};
-    if (sourceAge > snapshot.bound) return {state: "source-stale", sourceAge};
+    // Use the end of Date's second for the expiry check.
+    if (sourceAgeLowerBound + 1 > snapshot.bound) return {state: "source-stale", sourceAge};
     if (snapshot.state === "stale") return {state: "snapshot-stale", sourceAge};
     return {state: "fresh", sourceAge};
   }
@@ -344,6 +348,7 @@
         data,
         ageHeader: headers ? headers.get("X-Snapshot-Age-S") : null,
         boundHeader: headers ? headers.get("X-Snapshot-Stale-After-S") : null,
+        dateHeader: headers ? headers.get("Date") : null,
         state,
         snapshot: true,
         receivedAt,

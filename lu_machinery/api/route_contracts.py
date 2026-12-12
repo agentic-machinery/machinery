@@ -694,7 +694,8 @@ ROUTE_CONTRACTS: tuple[RouteContract, ...] = (
         "(`owner-wait list --json`); never imports control_plane_pg.",
         "Bounded 15 s cache of available responses (keyed by CLI metadata stamp with single-flight coalescing, "
         "Cache-Control: no-store, age in X-Snapshot-Age-S). as_of is the unchanged source observation time. "
-        "Monitor applies X-Snapshot-Stale-After-S independently to source and snapshot ages. Unavailable CLI, DB, "
+        "Monitor ages as_of against HTTP Date and applies X-Snapshot-Stale-After-S independently to source and "
+        "snapshot ages. Unavailable CLI, DB, "
         "or invalid CLI payload is never cached and returns typed availability with items [] and total null, never an empty feed.",
         ("machinery.js", "operators"),
         "Oldest decision and full list on Monitor home, compact section on other Monitor pages, via one shared refresh. "
