@@ -571,7 +571,7 @@ def collect_merged_run_evidence(
 
 
 def collect_criterion_receipts(
-    repo_root: Path, pr: PullRequestInfo, *, repo: str | None, apply: bool = False,
+    repo_root: Path, pr: PullRequestInfo, *, repo: str | None, apply: bool = True,
 ) -> list[dict[str, Any]]:
     """Report fresh proof for bound ledgers and persist it only on apply.
 

@@ -962,11 +962,17 @@ def test_cleanup_report_keeps_criterion_eligibility_separate(bound_case, tmp_pat
     assert path.read_bytes() == original
     assert '"closure_ready": false' in mc._format_text(preview)
 
+    captured, = mc.collect_criterion_receipts(repo, pr, repo="org/repo")
+    saved_ledger = tl.load_lifecycle(path)
+    saved = saved_ledger["observation_receipts"][-1]
+    assert captured["receipt_id"] == saved["id"]
+    assert saved_ledger["evidence"][:-1] == ledger["evidence"]
+    assert saved_ledger["evidence"][-1]["type"] == "ci"
+    assert saved["observation"]["github"]["closeout_run"]["unchecked_criteria"] == ["AC-RUN"]
+
     applied = mc.run_merge_closeout(repo, 77, repo="org/repo", apply=True)
     assert applied.ok is True
-    saved = tl.load_lifecycle(path)["observation_receipts"][-1]
     assert applied.criterion_receipts[0]["receipt_id"] == saved["id"]
-    assert saved["observation"]["github"]["closeout_run"]["unchecked_criteria"] == ["AC-RUN"]
 
 
 def test_criterion_receipts_skip_non_ledger_files(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
