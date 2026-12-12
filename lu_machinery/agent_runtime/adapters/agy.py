@@ -805,10 +805,9 @@ _AGY_GENERAL_MODEL_SLUGS: tuple[str, ...] = (
 )
 _AGY_MODEL_SLUGS: tuple[str, ...] = (
     *_AGY_GENERAL_MODEL_SLUGS,
-    "claude-sonnet-5-5-high",
     "claude-opus-5-5-high",
 )
-_AGY_CLAUDE_SLUGS = frozenset({"claude-sonnet-5-5-high", "claude-opus-5-5-high"})
+_AGY_CLAUDE_SLUGS = frozenset({"claude-opus-5-5-high"})
 
 # Recognize legacy display labels for active selection or retired-model refusal.
 _AGY_MODEL_LEGACY_LABELS: tuple[str, ...] = (
@@ -1080,7 +1079,7 @@ class AgyAdapter:
             ), {})
             security_scope = tc.get("risk") == "critical" or is_security_sensitive_change((), tc.get("owned_paths") or ())
             if security_scope and "security_review" not in model_spec.get("roles", ()):
-                raise ValueError("agy_sonnet_security_refused: Sonnet cannot implement security-sensitive work")
+                raise ValueError("agy_claude_security_refused: model cannot implement security-sensitive work")
 
         max_budget_usd = (tool_config or {}).get("max_budget_usd")
         if max_budget_usd is not None:

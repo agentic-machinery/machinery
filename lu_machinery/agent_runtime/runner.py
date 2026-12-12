@@ -3944,6 +3944,8 @@ def _refuse_retired_launch_model(agent_name: str, model: str | None, tool_config
     use their default; other adapter defaults are admitted during planning.
     Target admission still runs first.
     """
+    from .registry import AGENTS
+
     if agent_name == "muse":
         from .adapters.muse import MuseAdapter
 
@@ -3951,7 +3953,6 @@ def _refuse_retired_launch_model(agent_name: str, model: str | None, tool_config
     elif str(model or "").strip():
         effective_model = str(model).strip()
     else:
-        from .registry import AGENTS
         from .retired_seat_admission import is_kimi_seat
 
         default_model = AGENTS.get(agent_name, {}).get("default_model")
@@ -3960,7 +3961,18 @@ def _refuse_retired_launch_model(agent_name: str, model: str | None, tool_config
         effective_model = default_model
     from lu_machinery.review.model_catalog import retired_model_refusal
 
-    refusal = retired_model_refusal(effective_model)
+    from .model_pause import _NATIVE_CLAUDE_ALIASES, _newest_claude
+
+    check_model = effective_model
+    alias = effective_model.strip().casefold().split("[", 1)[0].strip()
+    entry = AGENTS.get(agent_name)
+    adapter = entry["adapter"] if entry is not None else ""
+    if alias in _NATIVE_CLAUDE_ALIASES and (agent_name == "claude" or adapter.endswith(":ClaudeAdapter")):
+        resolved = _newest_claude(alias)
+        if resolved is None:
+            raise ValueError(f"Agent {agent_name!r}: cannot resolve native Claude model alias {effective_model!r}")
+        check_model = resolved
+    refusal = retired_model_refusal(check_model)
     if refusal:
         raise ValueError(f"Agent {agent_name!r}: {refusal}")
     if agent_name == "muse":

@@ -46,7 +46,7 @@ RECEIPT = json.dumps({
 
 MODELS = {
     "agy": "gemini-4-neon-high",
-    "claude": "claude-sonnet-5-5",
+    "claude": "claude-opus-5-5",
     "codex": CURRENT_SOL,
     "grok": "grok-4.7",
     "muse": "muse-wonder-full-1.0",

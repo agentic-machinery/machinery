@@ -111,7 +111,7 @@ def test_too_old_host_claude_code_is_a_typed_readable_refusal_for_opus_only(host
     assert refusal.failure_code == "acp_adapter_incompatible"
     assert "2.1.279" in str(refusal) and "2.1.280" in str(refusal) and "claude update" in str(refusal)
     # The same executable still serves a model without the Opus floor.
-    assert acpx_module._require_host_claude_code(model="claude-sonnet-5-5", adapter_label="X")
+    assert acpx_module._require_host_claude_code(model="claude-haiku-5-5", adapter_label="X")
 
 
 @pytest.mark.parametrize(
@@ -412,7 +412,8 @@ def test_too_old_host_refuses_the_opus_launch_before_any_plan(worktree_dir, host
     with pytest.raises(ClaudeCodeExecutableRefusal, match=r"older than 2\.1\.280") as raised:
         _build(tmp_path, model="claude-opus-5-5")
     assert raised.value.reason == "too_old"
-    assert _build(tmp_path, model="claude-sonnet-5-5").metadata["claude_code_version"] == "2.1.279"
+    with pytest.raises(AcpxShadowRefusalError, match="claude-sonnet-5-5"):
+        _build(tmp_path, model="claude-sonnet-5-5")
 
 
 # --- post-run attestation and vanish (conditions 3, 5) ---------------------

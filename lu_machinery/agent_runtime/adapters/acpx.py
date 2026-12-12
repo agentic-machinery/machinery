@@ -178,7 +178,7 @@ _AGY_REQUIRED_FLAGS: tuple[str, ...] = (
 )
 _OPENCODE_REQUIRED_ACP_FLAGS: tuple[str, ...] = ("--pure",)
 AGY_ACP_MODEL = "gemini-4-neon-high"
-CLAUDE_ACP_MODEL = "claude-sonnet-5-5"
+CLAUDE_ACP_MODEL = "claude-opus-5-5"
 # Opus 5.5 is the Claude authority pin for advice and review; Fable holds no
 # advisory or review role (operator decision 2026-10-03, #9583).
 CLAUDE_ACP_OPUS_MODEL = "claude-opus-5-5"
