@@ -710,6 +710,7 @@ def _active_snapshot_tasks(ctx: MonitorContext) -> dict[str, Any]:
     # counts: it may be a live worker. Only running and spawning are live; any other string status is a
     # writer-declared non-live state, not unknown. A foreign file is no record.
     live_by_repository: dict[str, int] = {}
+    live_by_server: dict[str, int] = {}
     incomplete = False
 
     def mark_incomplete(_path: Path, _error: OSError) -> None:
@@ -763,6 +764,9 @@ def _active_snapshot_tasks(ctx: MonitorContext) -> dict[str, Any]:
             row["repo"] = repo_name
         rows.append(row)
         live_by_repository[claimed] = live_by_repository.get(claimed, 0) + 1
+        server = task.get("server")
+        server = server if isinstance(server, str) else ""
+        live_by_server[server] = live_by_server.get(server, 0) + 1
         if task is None or task.get("mode") != "read-only":
             paths = []
             if task and isinstance(task.get("owned_paths"), list):
@@ -773,10 +777,11 @@ def _active_snapshot_tasks(ctx: MonitorContext) -> dict[str, Any]:
     store_readable = store_readable and os.access(tasks_dir, os.R_OK | os.X_OK)
     prior_settled.clear()
     prior_settled.update(settled)
-    # The HTTP /active projection omits these internal claims, including grants.
+    # The HTTP /active projection omits these internal counts and claims, including grants.
     return {
         "total": len(rows), "tasks": _sort_public_task_rows(rows), "planning_claims": claims,
         "live_by_repository": live_by_repository if store_readable and not incomplete else None,
+        "live_by_server": live_by_server if store_readable and not incomplete else None,
     }
 
 
