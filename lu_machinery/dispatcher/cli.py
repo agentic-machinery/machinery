@@ -356,7 +356,9 @@ def build_parser() -> argparse.ArgumentParser:
                                   "child's stdout silence timeout, so keepalives do not keep a silent run alive; 0 disables (default: 60)")
             sub.add_argument("--reply", action="store_true",
                              help="Add the sealed reply of a done review this task dispatched, as result, or a typed "
-                                  "result_unavailable (needs --run-nonce; default: the record only)")
+                                  "result_unavailable. Placed authors use this for their own exact-head PR reviews "
+                                  "through the main dispatcher "
+                                  "(needs --run-nonce; default: the record only)")
     sof = subs.add_parser(
         "status-or-fail",
         help="Exit 0 only for a confirmed running task",
@@ -1720,6 +1722,39 @@ def _initialize_process_roots() -> None:
                        if os.environ.get(name) != value})
 
 
+def _placed_review_dispatch(args) -> int:
+    from lu_machinery.fleet_comms import peer_relay
+
+    fields = {
+        "repo": args.repo, "pr": args.pr, "branch": args.branch, "head": args.pinned_head,
+        "agent": args.agent, "model": args.model, "effort": args.effort, "review_task": args.task_id,
+        "profile": args.review_profile, "risk": args.risk, "author_model": args.review_author_model,
+    }
+    option_fields = ("dry_run", "hard_timeout", "silence_timeout", "claude_account", "codex_account", "agy_account",
+                     "owned_path", "subject_seat", "subject_family")
+    fields.update({key: getattr(args, key) for key in option_fields})
+    allowed = {*option_fields, "command", "repo", "pr", "branch", "pinned_head", "agent", "model", "effort",
+               "task_id", "review_profile", "risk", "review_author_model", "mode", "worktree",
+               "require_review_verdict", "review_mode", "prompt", "prompt_file"}
+    defaults = vars(build_parser().parse_args(["dispatch", "--agent", args.agent, "--model", args.model]))
+    if (args.mode != "read-only" or not args.require_review_verdict or args.worktree not in (None, "")
+            or args.review_mode not in (None, "cross_family") or not all((args.pr, args.repo, args.branch, args.pinned_head))
+            or any(value != defaults.get(key) for key, value in vars(args).items() if key not in allowed)
+            or (args.prompt is None) == (args.prompt_file is None)):
+        raise ValueError("relay_review_options_unsupported: an own-branch exact-head PR review is required")
+    source = args.prompt if args.prompt is not None else args.prompt_file
+    if source == "-":
+        raw = sys.stdin.buffer.read(peer_relay.BODY_MAX_BYTES + 1)
+    elif args.prompt is not None:
+        raw = args.prompt.encode()
+    else:
+        with Path(source).open("rb") as stream:
+            raw = stream.read(peer_relay.BODY_MAX_BYTES + 1)
+    if len(raw) > peer_relay.BODY_MAX_BYTES:
+        raise ValueError("relay_body_too_large")
+    return peer_relay.print_review_call("review-dispatch", fields, raw.decode("utf-8"))
+
+
 def main(argv=None, *, initialize_process: bool = False) -> int:
     """Run one dispatcher command; ``initialize_process`` is the executable entry's (``dispatch.py``)."""
     args = build_parser().parse_args(argv)
@@ -1728,11 +1763,14 @@ def main(argv=None, *, initialize_process: bool = False) -> int:
     import subprocess
 
     from lu_machinery.dispatcher import host_admission, store, worker
+    from lu_machinery.fleet_comms import peer_relay
 
     try:
         if args.command == "status-or-fail":
             return _status_or_fail(args)
         if args.command == "dispatch":
+            if peer_relay.placed_review() and (args.pr is not None or args.require_review_verdict):
+                return _placed_review_dispatch(args)
             if initialize_process:
                 _initialize_process_roots()
             from lu_machinery.agent_runtime.agy_accounts import pin_accounts_override
@@ -1769,6 +1807,13 @@ def main(argv=None, *, initialize_process: bool = False) -> int:
                     or not math.isfinite(args.keepalive_interval)
                     or args.timeout < 0 or args.poll_interval <= 0 or args.keepalive_interval < 0):
                 raise ValueError("timeout and keepalive interval must be finite nonnegative and poll interval finite positive")
+            if args.reply and peer_relay.placed_review():
+                if not args.run_nonce:
+                    raise ValueError("relay_review_run_nonce_required")
+                return peer_relay.print_review_call(
+                    "review-wait", {"review_task": args.task_id, "review_nonce": args.run_nonce},
+                    wait_seconds=args.timeout,
+                )
             result, code = worker.wait(
                 args.task_id, args.run_nonce, args.timeout, args.poll_interval,
                 reply=args.reply, keepalive_interval=args.keepalive_interval,
