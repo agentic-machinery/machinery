@@ -53,8 +53,8 @@ The `handoff_note` contains:
   and repeats by ledger item ID. A repeat names its source fix.
 - Parked item IDs, locations, state and condition to resume, or none.
 - Owner answers from the last 24 hours, with the original ask IDs, and the IDs of still-open
-  owner waits. Use the `Owner answers` section from `lu-driver-state render --lane cto`
-  and `lu-driver-state owner-wait list --json`. Use `show <ID>` for the item's full history.
+  owner waits. Use the render's `Owner answers` section and the
+  [owner-wait projection](recipes.md#journal-and-owner-promises). Use `show <ID>` for history.
 - The next three actions by item ID.
 - Startup: record the keeper's launcher argv, exact lineage and rollover IDs to resume
   with `thread-rollover`, and the scratch helper path. The keeper restarts the seat.
