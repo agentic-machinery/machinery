@@ -137,7 +137,7 @@ def _read_reporting(ctx: MonitorContext) -> tuple[dict[str, Any] | None, str]:
         if len(raw) > _REPORTING_FILE_LIMIT:
             return None, ""
         settings = json_depth.loads(raw, max_depth=4)
-    except (OSError, ValueError, RecursionError):
+    except (OSError, RuntimeError, ValueError):
         return None, ""
     if not isinstance(settings, dict):
         return None, ""

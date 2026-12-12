@@ -342,6 +342,38 @@ def test_configured_credential_file_with_unsafe_mode_stays_unknown(monitor, tmp_
     assert row["spent"] == _UNKNOWN and row["left"] == _UNKNOWN
 
 
+@pytest.mark.parametrize("loop_error", ["oserror", "runtime_error"])
+def test_reporting_path_symlink_loop_stays_unknown(monitor, tmp_path, monkeypatch, loop_error):
+    """Defect class: a symlink-loop error during fixture reporting resolution escapes or falls back to estimates."""
+    client, tasks = monitor
+    _priced_claude_run(tasks)
+    hits = 0
+    if loop_error == "oserror":
+        loop_a = tmp_path / "reporting-a.json"
+        loop_b = tmp_path / "reporting-b.json"
+        loop_a.symlink_to(loop_b)
+        loop_b.symlink_to(loop_a)
+        monkeypatch.setenv(ai_accounts._REPORTING_FILE_ENV, str(loop_a))
+    else:
+        target = _reporting(tmp_path, monkeypatch, {_CLAUDE_POOL: {"token": "fixture", "api_key_id": "expected"}})
+        real_resolve = Path.resolve
+
+        def raise_loop(self: Path, strict: bool = False):
+            nonlocal hits
+            if self == target:
+                hits += 1
+                raise RuntimeError(f"Symlink loop from {self}")
+            return real_resolve(self, strict=strict)
+
+        monkeypatch.setattr(Path, "resolve", raise_loop)
+
+    rows = _credit_rows(client)
+    for pool in (_CLAUDE_POOL, _CODEX_POOL):
+        assert rows[pool]["spent"] == _UNKNOWN and rows[pool]["left"] == _UNKNOWN
+    if loop_error == "runtime_error":
+        assert hits == 1
+
+
 @pytest.mark.parametrize("status", [200, 302, 500])
 def test_report_transport_does_not_follow_redirects_or_use_env_proxy(monkeypatch, status):
     """Defect class: a redirect or environment proxy sends a reporting token to another host."""
