@@ -29,7 +29,7 @@ from collections.abc import Callable, Mapping
 from copy import deepcopy
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 from lu_machinery.common import json_depth, profile
 from lu_machinery.common.repo_root import machinery_path, state_root
@@ -44,7 +44,7 @@ from lu_machinery.publish.github import Request, request_run
 _PACKAGE = f"{Path(os.path.abspath(__file__)).parents[1].name}.{Path(os.path.abspath(__file__)).parent.name}"
 _MODULE = f"{_PACKAGE}.{Path(__file__).stem}"
 
-Runner = Callable[[list[str], str | None], str]
+Runner = Callable[[list[str] | Request, str | None], str]
 
 
 def utc_now() -> str:
@@ -70,7 +70,7 @@ DEFAULT_COMMAND_TIMEOUT_SECONDS = 60.0
 
 def _default_runner(repo_root: Path) -> Runner:
     @publication_boundary(task_lifecycle.LifecycleError)
-    def run(args: list[str], stdin: str | None = None) -> str:
+    def run(args: list[str] | Request, stdin: str | None = None) -> str:
         try:
             completed = request_run(
                 args,
@@ -92,7 +92,7 @@ def _default_runner(repo_root: Path) -> Runner:
             )
         return completed.stdout
 
-    return run
+    return cast(Runner, run)
 
 
 _TERMINAL_CONCLUSIONS = frozenset(
@@ -198,7 +198,7 @@ class GhGitHubAdapter:
         self.repo_root = repo_root.resolve()
         self._run = _default_runner(self.repo_root)
 
-    def _json(self, args: list[str], stdin: str | None = None) -> Any:
+    def _json(self, args: list[str] | Request, stdin: str | None = None) -> Any:
         raw = self._run(args, stdin)
         try:
             return json_depth.loads(raw or "null", max_depth=512)
@@ -209,7 +209,7 @@ class GhGitHubAdapter:
 
     def registered_stream_epics(self, repository: str) -> tuple[str, list[int]]:
         """Return the fleet registry's repository and its active epic numbers."""
-        document = self._json(["gh", "repo", "view", "--json", "nameWithOwner"])
+        document = self._json(["gh", "repo", "view", repository, "--json", "nameWithOwner"])
         failure = task_lifecycle.repository_evidence_refusal(
             repository, document.get("nameWithOwner") if isinstance(document, dict) else None,
             source="issue-stream registry",
@@ -1189,9 +1189,14 @@ def cmd_bind_successor(args: argparse.Namespace) -> int:
             raise task_lifecycle.LifecycleError(f"cannot read lifecycle ledger {path}: {exc}") from exc
         if not isinstance(predecessor, dict):
             raise task_lifecycle.LifecycleError("lifecycle ledger must contain a JSON object")
+        prior = task_lifecycle.validate_lifecycle(predecessor)
+        bound_pr = prior["pr"]["number"]
+        predecessor_pr = None
+        if args.pr is not None and bound_pr is not None and args.pr != bound_pr:
+            predecessor_pr = adapter._json(Request("read-pull", repo=identity["repository"], number=bound_pr))
         archive_path, archive_sha256 = task_lifecycle.predecessor_archive_path(path, raw)
         ledger = task_lifecycle.bind_successor(
-            predecessor,
+            prior,
             identity=identity,
             author_family=args.author_family,
             ac_snapshot=snapshot,
@@ -1200,6 +1205,7 @@ def cmd_bind_successor(args: argparse.Namespace) -> int:
             archive_path=archive_path,
             archive_sha256=archive_sha256,
             now=now,
+            predecessor_pr=predecessor_pr,
         )
         _assert_live_memberships(
             adapter, ledger, registered_epics=registered_epics,
@@ -1424,7 +1430,7 @@ Related: task-lifecycle-closeout.md; #10752.
 
     successor = sub.add_parser(
         "bind-successor", help="Archive an issue's existing ledger byte for byte and bind a successor identity.",
-        description="Bind a successor thread to an issue whose lifecycle ledger another identity created.\nUnder a non-blocking ledger lock it stores the predecessor's exact bytes under predecessors/,\nthen writes a fresh ledger with the same AC snapshot, policy and PR that records the archive path and sha256.\nEvidence starts empty: re-record current-head evidence. Nothing is deleted.",
+        description="Bind a successor thread to an issue whose lifecycle ledger another identity created.\nUnder a non-blocking ledger lock it stores the predecessor's exact bytes under predecessors/,\nthen writes a fresh ledger with the same AC snapshot and policy and records the archive path and sha256.\nA different --pr is allowed only if GitHub confirms the predecessor PR is closed unmerged.\nEvidence starts empty: re-record current-head evidence. Nothing is deleted.",
         formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog=f"""Example:
   .venv/bin/python -m {_MODULE} bind-successor --identity-file identity.json --ac-policy ac-policy.json --author-family codex --required-check 'CI Gate'
