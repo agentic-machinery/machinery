@@ -30,14 +30,14 @@ and ≥2 tiers for 14 consecutive days. A review does not expire the standing ru
 | Operator name | Catalog tier | Role | Examples (confirm live ids in `model_catalog.yaml`) |
 | --- | --- | --- | --- |
 | **Big brain / advisor** | `frontier_authority` | One-shot judgment, **briefs**, contested design; high-stakes CF of record only on an eligible route, never from an advisory turn | **claude-opus-5-5** (Opus 5.5) / **gpt-6.3-astra** (GPT-6.3 Astra @ high, #2542); bounded envelopes use Sol 6.2 only (§2) |
-| **Hard implement / practical** | `frontier_practical` | Autonomous multi-file when scope is clear; standard CF | **GPT-6.2 Sol @ high** (Codex coding/review), Claude Opus 5.5 for hard Claude-lane coding, Gemini 4 Hydrogen for well-defined work |
+| **Hard implement / practical** | `frontier_practical` and qualified frontier seats | Autonomous multi-file when scope is clear; standard CF | **GPT-6.3 Astra @ high** for complex or accountable Codex work, **GPT-6.2 Sol** for everyday Codex coding and review, Claude Opus 5.5 for hard Claude-lane coding, Gemini 4 Hydrogen for well-defined work |
 | **Heap / volume** | `economical` / strong_efficient | Bounded routine implementation, scouting, and recon | **GPT-6 Luna @ high**, Flash-class, other volume seats |
 
-**Codex role boundary:** GPT-6.2 Sol (`gpt-6.2-sol`) @ `high` is the only Sol: the coding,
-review, Ukrainian and bounded-envelope seat. GPT-6.3 Astra (`gpt-6.3-astra`) @ `high` holds the
-OpenAI advisory, tough-problem/design and council seat (ASTRA63-COUNCIL-1211, #2542; read-only
-only, no formal review role; falls back to `gpt-6.2-sol` @ `high` when unavailable, never
-`gpt-6.2-astra`). Ordinary advice and design input use Opus 5.5 / GPT-6.3 Astra; Fable, retired `gpt-6-astra`
+**Codex role boundary:** GPT-6.2 Sol (`gpt-6.2-sol`) handles everyday coding,
+review, Ukrainian work and bounded envelopes. GPT-6.3 Astra (`gpt-6.3-astra`) @ `high`
+uses workspace-write for complex or accountable code and content (#2630), and read-only
+for OpenAI advisory, design and council work (#2542). Astra has no formal review role.
+Its advisory and council fallback is `gpt-6.2-sol` @ `high`. Ordinary advice and design input use Opus 5.5 / GPT-6.3 Astra; Fable, retired `gpt-6-astra`
 and pin-only `gpt-6.2-astra` hold no advisory or council role (#9583, #2542).
 Luna @ `high` handles routine bounded work and scouting under the driver-brief or Sol-envelope contract (§2).
 `gpt-6-sol` remains retired and is not routable. Astra (`gpt-6-astra`) is retired and not routable. Designated approval remains separate
@@ -101,7 +101,7 @@ stampede one hot lane.
 | **DeepSeek V4.1 Flash** | Latest `deepseek-v4.1-flash` coding through opencode | Direct DeepSeek API or OpenRouter with a named US provider allow-list; never private-repository content or secrets. Pro and older are retired. Review-of-record and Ukrainian work need measured evidence first. `lu_machinery/ai_agent_bridge/routing_guard.py` still refuses `openrouter/deepseek` until a named US provider allow-list exists. `ask-deepseek` remains consult-only for non-language work. |
 | **Kimi** | retired (OO-58, #11327) | do not dispatch; every Kimi id is refused |
 | **AGY Gemini** | agentic scripts; Ukrainian review uses `gemini-4-neon-high` with Sources MCP and VESUM | `gemini-4-hydrogen-medium` (work default, HYDROGEN-REPLACES-38) |
-| **Claude Sonnet** | routine judgment/CF | Opus 5.5 / GPT-6.3 Astra for hard advice (Sol 6.2 for hard coding/review); ~1 Claude driver |
+| **Claude Sonnet** | routine judgment/CF | Opus 5.5 / GPT-6.3 Astra for hard advice, Astra 6.3 for complex Codex coding, Sol 6.2 for eligible review |
 
 **OpenRouter:** use only active catalog routes with their data and provider restrictions.
 

@@ -326,7 +326,7 @@ def test_opus_sol_and_reviewers_are_admitted_every_activity(model, activity):
 
 
 def test_recon_models_consult_but_never_review():
-    """The CTO exception must not leak into ordinary driving, write dispatch or review."""
+    """Defect class (#2630): Astra loses write admission or gains ordinary driver or review authority."""
 
     assert activity_role_refusal("gpt-6-luna", "consult") is None
     assert activity_role_refusal("gemini-4-neon-high", "consult") is None
@@ -336,7 +336,7 @@ def test_recon_models_consult_but_never_review():
     assert "is retired" in activity_role_refusal("gemini-3.8-flash-high", "review")
     assert "is retired" in activity_role_refusal("gemini-4-carbon-medium", "consult")
     assert "holds no review" in activity_role_refusal("gpt-6-luna", "review")
-    # #2570: interactive CTO admission leaves the #2542 dispatch and review boundaries intact.
+    # #2570: the interactive CTO seat leaves ordinary driver admission intact.
     catalog = load_model_catalog()
     codex = catalog["orchestrator_seats"]["codex"]
     assert codex["model_id"] == CURRENT_SOL
@@ -357,16 +357,17 @@ def test_recon_models_consult_but_never_review():
     astra63 = catalog["models"]["gpt-6.3-astra"]
     assert astra63["lifecycle"] == "active" and astra63["transports"] == ["native_codex"]
     assert astra63["efforts"] == ["low", "medium", "high", "xhigh", "max"]
-    assert astra63["modes"] == ["read-only"]
+    assert astra63["modes"] == ["read-only", "workspace-write"]
+    assert {"implementation", "document_authoring"} <= set(astra63["roles"])
     assert all(c["model_id"] != "gpt-6.3-astra" for c in catalog["review_candidates"].values())
     assert catalog["execution_routing"]["sol_advised_bounded"]["advisor"]["model_id"] == CURRENT_SOL
-    for effort in ("low", "medium", "high", "xhigh", "max", None):
-        checks.check_model_admission("codex", "gpt-6.3-astra", "read-only", {"effort": effort}, b"")
-    for mode in ("workspace-write", "danger"):
-        with pytest.raises(ValueError, match="does not run in mode"):
-            checks.check_model_admission("codex", "gpt-6.3-astra", mode, {"effort": "high"}, b"")
-    with pytest.raises(ValueError, match="holds no review"):
-        checks.check_model_admission("codex", "gpt-6.3-astra", "read-only", {"effort": "high", "risk": "medium"}, b"")
+    for mode in ("read-only", "workspace-write"):
+        for effort in ("low", "medium", "high", "xhigh", "max", None):
+            checks.check_model_admission("codex", "gpt-6.3-astra", mode, {"effort": effort}, b"")
+        with pytest.raises(ValueError, match="holds no review"):
+            checks.check_model_admission("codex", "gpt-6.3-astra", mode, {"effort": "high", "risk": "medium"}, b"")
+    with pytest.raises(ValueError, match="does not run in mode"):
+        checks.check_model_admission("codex", "gpt-6.3-astra", "danger", {"effort": "high"}, b"")
 
 
 def test_unknown_activity_and_unknown_model():
