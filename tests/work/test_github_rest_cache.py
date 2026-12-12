@@ -5,8 +5,8 @@ from __future__ import annotations
 import json
 import subprocess
 import threading
-import time
 from datetime import UTC, datetime, timedelta
+from types import SimpleNamespace
 
 import pytest
 from fastapi.testclient import TestClient
@@ -67,7 +67,11 @@ local_client = _Lazy(
 
 
 @pytest.fixture
-def make_cache(tmp_path):
+def make_cache(tmp_path, monkeypatch):
+    # Scripted responses own the outcome of each read. Runner scheduling must
+    # not spend the adapter's collection budget between them.
+    monkeypatch.setattr(github_rest, "time", SimpleNamespace(monotonic=lambda: 0.0))
+
     def make(transport, *, credential="fixture-token", **options):
         def send(method, path, headers, body, timeout):
             assert method == "GET"
@@ -520,19 +524,23 @@ def test_check_run_error_keeps_pr_membership_with_unknown_details(make_cache):
 
 @pytest.mark.parametrize("error", [OSError("unavailable"), subprocess.TimeoutExpired("gh", 2)])
 def test_one_failed_pr_detail_does_not_discard_other_prs(make_cache, error):
+    """A per-PR transport failure must not invalidate a sibling's complete details."""
     resources = _scripted_repo()
     pull_list = f"repos/{REPO}/pulls?state=open&per_page=100&sort=created&direction=desc"
     etag, pulls = resources[pull_list]
     resources[pull_list] = (etag, [pulls[0], {**pulls[0], "number": 78}])
+    failed_reads = []
 
     def transport(path, headers, timeout):
         if path.endswith("/pulls/78"):
+            failed_reads.append(path)
             raise error
         tag, body = resources[path]
         return 200, {"etag": tag}, json.dumps(body).encode()
 
     cache = make_cache(transport)
     result = github_rest.list_open_prs(REPO, limit=10, timeout=2, cache=cache)
+    assert failed_reads == [f"repos/{REPO}/pulls/78"]
     assert [pr["number"] for pr in result] == [77, 78]
     assert result.truncated is False
     assert result[0]["detailReadComplete"] is True
@@ -1051,7 +1059,7 @@ def _check_run_page(make_cache, body: dict, link: str | None = None) -> tuple[li
         cache,
         REPO,
         SHA,
-        deadline=time.monotonic() + 2,
+        deadline=github_rest.time.monotonic() + 2,
         timeout=2.0,
     )
 
