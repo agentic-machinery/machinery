@@ -15,6 +15,7 @@ from pathlib import Path
 import pytest
 
 _CHECKER = Path(__file__).resolve().parents[2] / ".github" / "workflows" / "semgrep_baseline.py"
+_SCAN = _CHECKER.with_name("semgrep-check.sh")
 _META = ["--semgrep-version", "1.183.0", "--rules-commit", "0" * 40, "--configs", "bash/lang"]
 _PATH = "lib/scope.sh"
 _BASE_TEXT = "".join(
@@ -102,6 +103,47 @@ def _check(tmp: Path, repo: Path, base: str, baseline: Path, results: Path) -> i
     ).stdout)  # fmt: skip
     argv = ["check", "--results", str(results), "--root", str(repo), "--rules-dir", str(tmp / "rules")]
     return _run([*argv, "--baseline", str(baseline), "--changed", str(changed), "--base", base, *_META])
+
+
+def test_pr_selection_keeps_changed_and_renamed_python_and_excludes_deletions(tmp_path: Path, repo: Path) -> None:
+    """Defect class: the PR target list drops a changed Python file or sends a deletion to Semgrep."""
+    config = repo / ".github/workflows/pins.txt"
+    config.parent.mkdir(parents=True)
+    config.write_text("SEMGREP_VERSION=1.183.0\n", encoding="utf-8")
+    for path in ("changed [x]*?.py", "deleted.py", "old.py", "untouched.py"):
+        (repo / path).write_text("value = 1\n", encoding="utf-8")
+    base = _commit(repo, _BASE_TEXT)
+    changed = tmp_path / "changed.z"
+
+    def scan_args(mode: str = "--pull-request") -> list[bytes]:
+        command = [
+            "bash", "-euo", "pipefail", "-c", 'source "$1"; scan_args_for_diff "$2" "$3" "$4"',
+            "bash", str(_SCAN), base, str(changed), mode,
+        ]  # fmt: skip
+        return subprocess.check_output(command, cwd=repo, timeout=15).split(b"\0")[:-1]
+
+    (repo / "deleted.py").unlink()
+    _commit(repo, _BASE_TEXT)
+    assert scan_args() == [b"changed-files", b"--exclude=*", b"."]
+
+    (repo / "old.py").rename(repo / "renamed.py")
+    _commit(repo, _BASE_TEXT)
+    assert scan_args() == [b"changed-files", b"--include=/renamed.py", b"."]
+
+    (repo / "changed [x]*?.py").write_text("value = 2\n", encoding="utf-8")
+    _commit(repo, _BASE_TEXT)
+    assert scan_args() == [b"changed-files", rb"--include=/changed \[x]\*\?.py", b"--include=/renamed.py", b"."]
+    assert set(changed.read_bytes().split(b"\0")[:-1]) == {
+        b"changed [x]*?.py",
+        b"deleted.py",
+        b"old.py",
+        b"renamed.py",
+    }
+    assert scan_args("") == [b"full", b"."]
+
+    config.unlink()
+    _commit(repo, _BASE_TEXT)
+    assert scan_args() == [b"full", b"."]
 
 
 def test_recorded_error_in_untouched_lines_of_a_changed_file_passes(tmp_path: Path, repo: Path) -> None:

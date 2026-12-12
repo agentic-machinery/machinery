@@ -8,9 +8,9 @@
 # lists no [run] file, or leaves any tracked tests/**/test_*.py unlisted.
 #
 # On pull_request, a planning job uses the base commit's affected-test selector
-# to partition the selection into up to six shards. The first shard also
-# runs the repo_wide invariants. CI Gate requires the narrower run on
-# pull_request and the full six-shard suite on merge_group.
+# to partition the selection into up to six shards. A separate job collects
+# and runs the repo_wide invariants in parallel with planning. CI Gate
+# requires both on pull_request and the full six-shard suite on merge_group.
 #
 # - The job is a matrix of shards. Each shard gives the validated [run] list
 #   to lu_machinery.ci.split_tests (the source repository's ci.yml pattern):
@@ -241,11 +241,10 @@ jobs:
     if: ${{ !cancelled() && (github.event_name != 'pull_request' || needs.plan-pr.result == 'success') }}
     runs-on: ubuntu-26.04
     # About 6 minutes per shard at the measured suite (see the header).
-    # The pull_request shard also collects repository invariants.
     timeout-minutes: ${{ github.event_name == 'pull_request' && 40 || 20 }}
     permissions:
       contents: read
-    env:
+    env: &test_env
       # The runner's PostgreSQL 18 cluster, started below. Fleet Comms tests
       # marked `postgres` self-skip without a usable DSN; the guard step fails
       # the job if any did.
@@ -261,14 +260,16 @@ jobs:
       matrix:
         shard: ${{ fromJSON(needs.plan-pr.outputs.matrix || '[1, 2, 3, 4, 5, 6]') }}
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - &checkout_tests
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
           # The affected-test plan diffs the pull_request merge commit against
           # its first parent. '0' is truthy, so a falsy numeric 0 cannot be used.
           fetch-depth: ${{ github.event_name == 'pull_request' && '0' || '1' }}
 
-      - name: Restore pinned bubblewrap package
+      - &restore_bubblewrap
+        name: Restore pinned bubblewrap package
         id: cache-bubblewrap
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
@@ -277,17 +278,20 @@ jobs:
 
       # Native setup overlaps the Python installs below. It verifies the
       # package even on a cache hit and checks the PostgreSQL test DSN.
-      - run: bash lu_machinery/ci/test_env.sh start postgres
+      - &start_test_env
+        run: bash lu_machinery/ci/test_env.sh start postgres
         env:
           BUBBLEWRAP_CACHE_HIT: ${{ steps.cache-bubblewrap.outputs.cache-hit }}
 
-      - uses: ./.github/actions/uv-python # zizmor: ignore[self-repository] -- actionlint 1.7.12 does not support $/ syntax.
+      - &setup_python
+        uses: ./.github/actions/uv-python # zizmor: ignore[self-repository] -- actionlint 1.7.12 does not support $/ syntax.
         id: python
         with:
           uv-version: ${{ env.UV_VERSION }}
           uv-sha256: ${{ env.UV_LINUX_X86_64_SHA256 }}
 
-      - name: Install test dependencies (uv.lock)
+      - &install_pytest_deps
+        name: Install test dependencies (uv.lock)
         env:
           EXPECTED: ${{ steps.python.outputs.version }}
         run: |
@@ -305,7 +309,8 @@ jobs:
             exit 1
           fi
 
-      - name: Build sdist and wheel with pinned tools
+      - &build_test_wheel
+        name: Build sdist and wheel with pinned tools
         run: |
           set -euo pipefail
           work="$RUNNER_TEMP/installed-wheel"
@@ -336,7 +341,8 @@ jobs:
             exit 1
           fi
 
-      - name: Install the built wheel
+      - &install_test_wheel
+        name: Install the built wheel
         run: |
           set -euo pipefail
           work="$RUNNER_TEMP/installed-wheel"
@@ -353,7 +359,8 @@ jobs:
             --no-index --find-links dist --no-deps --require-hashes --requirement wheel.lock
           "$RUNNER_TEMP/test-venv/bin/python" -I -m pip check --disable-pip-version-check
 
-      - name: Read exact Node and npm pins
+      - &read_node_pins
+        name: Read exact Node and npm pins
         id: node-pins
         run: |
           set -euo pipefail
@@ -374,13 +381,15 @@ jobs:
             exit 1
           fi
 
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+      - &setup_node
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
           node-version: ${{ steps.node-pins.outputs.node }}
           check-latest: false
           package-manager-cache: false
 
-      - name: Verify the CI toolchain
+      - &verify_toolchain
+        name: Verify the CI toolchain
         env:
           NODE_VERSION: ${{ steps.node-pins.outputs.node }}
           NPM_VERSION: ${{ steps.node-pins.outputs.npm }}
@@ -395,7 +404,8 @@ jobs:
             exit 1
           fi
 
-      - name: Provision and seal the release Node dependencies
+      - &provision_node
+        name: Provision and seal the release Node dependencies
         run: |
           set -euo pipefail
           umask 022
@@ -501,7 +511,8 @@ jobs:
               print(f"  {path}")
           PY
 
-      - run: bash lu_machinery/ci/test_env.sh wait
+      - &wait_for_test_env
+        run: bash lu_machinery/ci/test_env.sh wait
 
       - name: Save verified bubblewrap package
         if: steps.cache-bubblewrap.outputs.cache-hit != 'true' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
@@ -926,15 +937,70 @@ jobs:
           if-no-files-found: error
           retention-days: 14
 
+      - name: Postgres tests must not skip
+        if: ${{ !cancelled() }}
+        run: |
+          set -euo pipefail
+          work="$RUNNER_TEMP/pytest"
+          args=()
+          if [ -f "$work/pytest.xml" ]; then
+            args+=("$work/pytest.xml")
+          fi
+          if [ "${#args[@]}" -eq 0 ]; then
+            echo "::error::no JUnit report to check for Postgres skips"
+            exit 1
+          fi
+          "$RUNNER_TEMP/test-venv/bin/python" -I -B -m lu_machinery.ci.pg_skip_guard "${args[@]}" \
+            --title pytest | tee -a "$GITHUB_STEP_SUMMARY"
+
+      # Input for refreshing lu_machinery/ci/pytest-file-durations.json (see the header).
+      # It also runs after a failed test, so a slow failing shard is still measured.
+      - name: Per-file seconds
+        if: ${{ !cancelled() }}
+        run: |
+          set -euo pipefail
+          report="$RUNNER_TEMP/pytest/pytest.xml"
+          if [ ! -f "$report" ]; then
+            echo "pytest wrote no JUnit report; no seconds to print"
+            exit 0
+          fi
+          "$RUNNER_TEMP/test-venv/bin/python" -I -B -m lu_machinery.ci.split_tests durations "$report"
+
+      - &remove_test_files
+        name: Remove test files
+        if: always()
+        run: rm -rf "$RUNNER_TEMP/pytest" "$RUNNER_TEMP/test-venv" "$RUNNER_TEMP/installed-wheel" "$RUNNER_TEMP/trufflehog" "$RUNNER_TEMP/semgrep-venv" "$RUNNER_TEMP/semgrep-rules" "$RUNNER_TEMP/acp-npm-cache"
+
+  repository-invariants:
+    name: Repository invariants
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-26.04
+    timeout-minutes: 40
+    permissions:
+      contents: read
+    env: *test_env
+    steps:
+      - *checkout_tests
+      - *restore_bubblewrap
+      - *start_test_env
+      - *setup_python
+      - *install_pytest_deps
+      - *build_test_wheel
+      - *install_test_wheel
+      - *read_node_pins
+      - *setup_node
+      - *verify_toolchain
+      - *provision_node
+      - *wait_for_test_env
+
       - name: Repository invariants
         id: repository-invariants
-        if: ${{ !cancelled() && github.event_name == 'pull_request' && matrix.shard == 1 }}
         run: |
           set -euo pipefail
           work="$RUNNER_TEMP/pytest"
           venv="$RUNNER_TEMP/test-venv"
-          # The selected-file step removes the checkout package so imports come
-          # from the wheel. Remove it here too when that step stopped first.
+          mkdir -p "$work/home" "$work/tmp"
+          # Resolve imports from the installed wheel, as the shards do.
           rm -rf lu_machinery "$RUNNER_TEMP/installed-wheel/src"
           LU_TEST_WHEEL="$(find "$RUNNER_TEMP/installed-wheel/dist" -name '*.whl')"
           toolchain="$work/toolchain"
@@ -1036,57 +1102,36 @@ jobs:
           if-no-files-found: error
           retention-days: 14
 
-      - name: Postgres tests must not skip
+      - name: Repository invariant Postgres tests must not skip
         if: ${{ !cancelled() }}
         run: |
           set -euo pipefail
-          work="$RUNNER_TEMP/pytest"
-          args=()
-          if [ -f "$work/pytest.xml" ]; then
-            args+=("$work/pytest.xml")
-          fi
-          if [ -f "$work/repo-wide.xml" ]; then
-            args+=("$work/repo-wide.xml")
-          fi
-          if [ "${#args[@]}" -eq 0 ]; then
-            echo "::error::no JUnit report to check for Postgres skips"
-            exit 1
-          fi
-          "$RUNNER_TEMP/test-venv/bin/python" -I -B -m lu_machinery.ci.pg_skip_guard "${args[@]}" \
-            --title pytest | tee -a "$GITHUB_STEP_SUMMARY"
+          "$RUNNER_TEMP/test-venv/bin/python" -I -B -m lu_machinery.ci.pg_skip_guard \
+            "$RUNNER_TEMP/pytest/repo-wide.xml" --title pytest | tee -a "$GITHUB_STEP_SUMMARY"
 
-      # Input for refreshing lu_machinery/ci/pytest-file-durations.json (see the header).
-      # It also runs after a failed test, so a slow failing shard is still measured.
-      - name: Per-file seconds
-        if: ${{ !cancelled() }}
-        run: |
-          set -euo pipefail
-          report="$RUNNER_TEMP/pytest/pytest.xml"
-          if [ ! -f "$report" ]; then
-            echo "pytest wrote no JUnit report; no seconds to print"
-            exit 0
-          fi
-          "$RUNNER_TEMP/test-venv/bin/python" -I -B -m lu_machinery.ci.split_tests durations "$report"
-
-      - name: Remove test files
-        if: always()
-        run: rm -rf "$RUNNER_TEMP/pytest" "$RUNNER_TEMP/test-venv" "$RUNNER_TEMP/installed-wheel" "$RUNNER_TEMP/trufflehog" "$RUNNER_TEMP/semgrep-venv" "$RUNNER_TEMP/semgrep-rules" "$RUNNER_TEMP/acp-npm-cache"
+      - *remove_test_files
 
   pytest-shards:
     name: pytest shards
-    needs: [pytest]
-    # always(): a skipped or cancelled matrix must fail here, not pass unseen.
+    needs: [pytest, repository-invariants]
+    # always(): a skipped or cancelled required job must fail here.
     if: always()
     runs-on: ubuntu-26.04
     timeout-minutes: 5
     permissions: {}
     steps:
-      - name: Require every shard to succeed
+      - name: Require every shard and the PR repository invariants to succeed
         env:
           RESULT: ${{ needs.pytest.result }}
+          INVARIANTS: ${{ needs.repository-invariants.result }}
+          EVENT_NAME: ${{ github.event_name }}
         run: |
           echo "pytest shards: ${RESULT}"
           if [ "$RESULT" != "success" ]; then
             echo "::error::The pytest matrix finished with result ${RESULT}; every shard must succeed"
+            exit 1
+          fi
+          if [[ "$EVENT_NAME" == pull_request && "$INVARIANTS" != success ]]; then
+            echo "::error::The repository invariants finished with result ${INVARIANTS}; they must succeed on pull requests"
             exit 1
           fi
