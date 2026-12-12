@@ -1398,9 +1398,9 @@ _ss_bytes() {
 # added, and past 8000 bytes it goes first with the gate's stop line, inside
 # Claude's 2000-character preview.
 _session_start_add_snapshot() {
-  local seat="$1" combined addon allowance cap text="" rc=0 stop=""
+  local seat="$1" codex_cto="${2:-0}" combined addon allowance cap text="" rc=0 stop=""
   if [ "$seat" = cto ]; then combined=6000 addon=3000; else combined=4500 addon=1500; fi
-  if [ "$_SS_CODEX_CTO" = 1 ]; then combined=2750 addon=2000; fi
+  if [ "$codex_cto" = 1 ]; then combined=2750 addon=2000; fi
   if [[ "${LU_SESSION_START_MAX_BYTES:-}" =~ ^[1-9][0-9]{0,5}$ ]] && (( LU_SESSION_START_MAX_BYTES < combined )); then
     combined=$LU_SESSION_START_MAX_BYTES
     (( addon > combined )) && addon=$combined
@@ -1409,7 +1409,7 @@ _session_start_add_snapshot() {
   _ss_bytes "$CONTEXT"
   if (( _SS_BYTES > allowance )); then
     text="MONITOR SNAPSHOT: unknown(reason=context_over_budget)"
-    if [ "$_SS_CODEX_CTO" = 1 ] || (( _SS_BYTES > 8000 )); then
+    if [ "$codex_cto" = 1 ] || (( _SS_BYTES > 8000 )); then
       [[ "${HANDOFF_CONTEXT:-}" == ERROR:* ]] && stop="${HANDOFF_CONTEXT%%$'\n'*}
 "
       CONTEXT="$stop$text
@@ -1446,7 +1446,7 @@ $text"
       text="MONITOR SNAPSHOT: unknown(reason=over_budget)"
     fi
   fi
-  if [ "$_SS_CODEX_CTO" = 1 ] && [[ "$text" == 'MONITOR SNAPSHOT: unknown'* ]]; then
+  if [ "$codex_cto" = 1 ] && [[ "$text" == 'MONITOR SNAPSHOT: unknown'* ]]; then
     CONTEXT="$text
 
 $CONTEXT"
@@ -1504,7 +1504,7 @@ if [ "$_SS_CODEX_CTO" = 1 ]; then
 Native SessionStart ID $SESSION_ID. Profile native_codex_cto. Lease $SESSION_STREAM_ID generation $SESSION_STREAM_GENERATION.
 Fleet recipient claude-cto. Set LU_INBOX_WORKER=$CTO_INBOX_WORKER for each registered inbox or tracker invocation.
 Load .agents/skills/cto/SKILL.md. Run lu-driver-state render --lane cto, check --lane cto and show the newest handoff_note by ID. Read the CTO board, Work projection, next list and Fleet plane as directed there."
-  _session_start_add_snapshot cto
+  _session_start_add_snapshot cto "$_SS_CODEX_CTO"
 elif [ -n "$_SS_CLAUDE_SEAT" ] && [ "${SESSION_EPIC_VALID:-0}" = "1" ]; then
   _session_start_add_snapshot "$_SS_CLAUDE_SEAT"
 fi

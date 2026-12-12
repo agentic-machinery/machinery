@@ -157,12 +157,18 @@ def verify_cto_codex(binary: str, workspace: Path, cli_config: list[str]) -> Non
             or config.get("service_tier") != "default"
         ):
             raise CtoCodexRefused("cto-codex-config-conflict")
+        if (
+            config.get("chatgpt_base_url") not in ("https://chatgpt.com/backend-api/", "https://chatgpt.com/backend-api")
+            or config.get("openai_base_url") is not None
+            or "openai" in (config.get("model_providers") or {})
+        ):
+            raise CtoCodexRefused("cto-codex-provider-endpoint-conflict")
         # These CLI settings must take effect exactly as passed, including on an
         # installed CLI that silently ignores an unrecognized -c key.
         for flag, assignment in zip(cli_config[::2], cli_config[1::2], strict=True):
             if flag == "-c":
                 key, raw = assignment.split("=", 1)
-                if config.get(key) != json.loads(raw):
+                if config.get(key) != json_depth.loads(raw, max_depth=4):
                     raise CtoCodexRefused("cto-codex-config-mismatch")
         (inventory,) = results[1]["data"]
         if inventory["cwd"] != str(workspace) or inventory["errors"] or inventory["warnings"]:

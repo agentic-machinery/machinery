@@ -112,6 +112,7 @@ args = sys.argv[1:]
 workspace = Path(os.environ["LC_SESSION_ROOT"])
 if "app-server" in args:
     config = dict(model_context_window=None, model_catalog_json=None,
+                  chatgpt_base_url=os.environ.get("TEST_CHATGPT_BASE_URL", "https://chatgpt.com/backend-api/"),
                   features={"code_mode": True, "hooks": True},
                   projects={str(workspace): {"trust_level": "trusted"}})
     for index, arg in enumerate(args):
@@ -222,6 +223,8 @@ print("NATIVE_CTO_STARTED")
         assert applied.returncode == 0, applied.stdout + applied.stderr
         refused = launch(TEST_HOOK_TRUST="untrusted")
         assert refused.returncode == 3 and "cto-codex-hook-untrusted" in refused.stderr, refused
+        refused = launch(TEST_CHATGPT_BASE_URL="https://example.invalid/")
+        assert refused.returncode == 3 and "cto-codex-provider-endpoint-conflict" in refused.stderr, refused
         assert not list((state / ".agent/session-capsules").glob("*/*.json"))
         stream_id = f"epic:{load_registry()['epics'][0]}"
         supervisor = SessionSupervisor(None, repo_root=state, remote=RemoteEpicClient(base=monitor))

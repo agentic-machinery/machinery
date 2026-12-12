@@ -168,15 +168,15 @@ source "$1" && launcher_selector_stream "$2"
         HYDRATION_RC=0
         # Hydrate retries timeout-class failures up to 3 times (500 ms each plus
         # interpreter start-up), so it needs more than the 2 s used elsewhere here.
-        if [ "$CTO_COMPACT" = 1 ]; then
-          HYDRATION=$(run_bounded_python 6 "$BOUNDED_PYTHON" \
-            -m lu_machinery.session_canary.codex_lane hydrate --epic "$SESSION_EPIC" --stream "$HYDRATION_STREAM" 2>/dev/null) \
-            || HYDRATION_RC=$?
-        else
-          HYDRATION=$(run_bounded_python 6 "$BOUNDED_PYTHON" \
-            -m lu_machinery.session_canary.codex_lane hydrate --epic "$SESSION_EPIC" --stream "$HYDRATION_STREAM" 2>&1) \
-            || HYDRATION_RC=$?
-        fi
+        HYDRATION=$(
+          if [ "$CTO_COMPACT" = 1 ]; then
+            exec 2>/dev/null
+          else
+            exec 2>&1
+          fi
+          run_bounded_python 6 "$BOUNDED_PYTHON" \
+            -m lu_machinery.session_canary.codex_lane hydrate --epic "$SESSION_EPIC" --stream "$HYDRATION_STREAM"
+        ) || HYDRATION_RC=$?
       fi
       if [ "$HYDRATION_RC" -eq 0 ]; then
         # A stream boundary can lag behind the DB note, so the note wins when the two disagree.
