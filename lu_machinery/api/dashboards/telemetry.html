@@ -735,6 +735,17 @@ function renderEntryDetails(entry) {
   if (entry.agent || entry.model) {
     parts.push([displayAgent(entry.agent), entry.model].filter(Boolean).join(" / "));
   }
+  if (entry.event_type === "task.settled" && entry.agent === "claude") {
+    const cost = Number.isFinite(entry.vendor_cost_usd)
+      ? `$${entry.vendor_cost_usd}` : "unknown";
+    const capacity = Number.isInteger(entry.context_window_tokens)
+      ? `${entry.context_window_tokens.toLocaleString("en-US")} tokens` : "unknown";
+    parts.push(
+      `Canonical model: ${entry.canonical_model ?? "unknown"}`,
+      `Worker cost estimate (USD): ${cost}`,
+      `Context window: ${capacity}`,
+    );
+  }
   if (entry.review_round !== undefined && entry.review_round !== null) {
     parts.push(`round R${entry.review_round}`);
   }

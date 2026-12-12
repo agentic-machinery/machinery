@@ -320,6 +320,14 @@ def _field_ok(name: str, value: object) -> bool:
         return isinstance(value, str) and value in _start_refusals()
     if name in {"agent", "model", "effort", "mode", "repo"}:
         return isinstance(value, str) and bool(_LABEL_VALUE.match(value))
+    if name == "canonical_model":
+        return isinstance(value, str) and value.startswith("claude-") and bool(_LABEL_VALUE.fullmatch(value))
+    if name == "vendor_cost_usd":
+        return isinstance(value, (int, float)) and not isinstance(value, bool) and 0 <= value < 2**53
+    if name == "context_window_tokens":
+        return _int_in(value, 1, 2**31 - 1)
+    if name == "claude_model_usage":
+        return _claude_usage_ok(value)
     if name == "duration_s":
         return (isinstance(value, (int, float)) and not isinstance(value, bool)
                 and math.isfinite(value) and value >= 0)
@@ -467,6 +475,50 @@ _COMMON_REQUIRED = ("schema", "event_type", "ts", "visibility")
 STAGE_TIMES = ("requested_at", "admitted_at", "running_at", "provider_exited_at", "finished_at")
 DISPATCH_START_TIMES = ("requested_at", "worktree_reserved_at", "provider_started_at", "first_output_at")
 _SETTLEMENT_TIMES = tuple(dict.fromkeys((*STAGE_TIMES, *DISPATCH_START_TIMES)))
+CLAUDE_REQUEST_FIELDS = ("vendor_cost_usd", "claude_model_usage")
+_CLAUDE_MODEL_FIELDS = {
+    "canonical_model": "canonicalModel",
+    "vendor_cost_usd": "costUSD",
+    "context_window_tokens": "contextWindow",
+}
+_CLAUDE_USAGE_MODEL_LIMIT = 8  # Leave room for the rest of the bounded settlement event.
+
+
+def _claude_usage_ok(value: object) -> bool:
+    return isinstance(value, list) and len(value) <= _CLAUDE_USAGE_MODEL_LIMIT and all(
+        isinstance(row, dict)
+        and row.keys() == {"main_thread", *_CLAUDE_MODEL_FIELDS}
+        and isinstance(row["main_thread"], bool)
+        and all(row[name] is None or _field_ok(name, row[name]) for name in _CLAUDE_MODEL_FIELDS)
+        for row in value
+    )
+
+
+def _claude_request_fields(record: Mapping[str, Any]) -> dict[str, Any]:
+    usage = record.get("usage")
+    if not isinstance(usage, dict):
+        return {}
+    cost = usage.get("total_cost_usd")
+    models = usage.get("modelUsage")
+    if cost == 0 and not models and usage.get("claude_usage_unknown_reason") == "unsuccessful_terminal_result":
+        cost = None  # The crash result can contain a zeroed usage ledger.
+    reported: list[dict[str, Any]] | None = None
+    if isinstance(models, dict) and len(models) <= _CLAUDE_USAGE_MODEL_LIMIT:
+        primary = record.get("resolved_model") if record.get("resolved_model_known") is True else None
+        reported = []
+        for raw_model, stats in models.items():
+            if not isinstance(stats, dict) or not isinstance(raw_model, str):
+                continue
+            model = stats.get("canonicalModel", raw_model)
+            row: dict[str, Any] = {"main_thread": isinstance(model, str) and model.split("[", 1)[0] == primary}
+            for name, key in _CLAUDE_MODEL_FIELDS.items():
+                value = stats.get(key)
+                row[name] = value if _field_ok(name, value) else None
+            reported.append(row)
+    return {
+        "vendor_cost_usd": cost if _field_ok("vendor_cost_usd", cost) else None,
+        "claude_model_usage": reported,
+    }
 # ``parent_*``: the dispatching task's run (private scope only); ``delivery_prs``: the merged PRs the dispatcher
 # verified as this run's delivery (#1752); ``opened_prs``: the PRs (any state) the task opened from its own branch
 # (#1786). ``pr`` is the PR the task was dispatched for (``--pr``), else its verified merged delivery, else the one PR
@@ -476,7 +528,7 @@ _SETTLEMENT_TIMES = tuple(dict.fromkeys((*STAGE_TIMES, *DISPATCH_START_TIMES)))
 _SETTLEMENT_OPTIONAL = ("never_started_reason", "agent", "model", "effort", "mode", "repo", "duration_s", "pr", "ticket",
                         "pinned_head", "trace_id", "span_id", *_SETTLEMENT_TIMES, "parent_task_id", "parent_run_nonce",
                         "delivery_prs", "opened_prs", "pr_source", "requested_task_id", "delegated_children",
-                        "settle_cause", "timeout_code", "review_author_span_id", "invalid_fields")
+                        "settle_cause", "timeout_code", "review_author_span_id", *CLAUDE_REQUEST_FIELDS, "invalid_fields")
 # Required and optional members of each event type. A required member is present and never null; an optional
 # one may be absent or null.
 _SCHEMAS: dict[str, tuple[tuple[str, ...], tuple[str, ...]]] = {
@@ -530,6 +582,10 @@ def validate_event(event: object) -> str | None:
         return "unallowlisted_key"
     if any(name not in event for name in required):
         return "missing_field"
+    if event["event_type"] == SETTLEMENT_EVENT and event.get("agent") != "claude" and any(
+        name in event for name in CLAUDE_REQUEST_FIELDS
+    ):
+        return "claude_request_wrong_agent"
     for name, value in event.items():
         check = _EVENT_FIELD_CHECKS.get((event["event_type"], name), partial(_field_ok, name))
         if not (name in optional if value is None else check(value)):
@@ -630,6 +686,8 @@ def settlement_event(record: Mapping[str, Any], *, now: datetime | None = None,
     redacted = ({"parent_task_id", "parent_run_nonce", *(("trace_id",) if inherited_linkage(record) else ())}
                 if event["visibility"] == PUBLIC else set())
     for name in _OPTIONAL_FIELDS[:-1]:
+        if name in CLAUDE_REQUEST_FIELDS:
+            continue
         if name in redacted:
             event[name] = None
             continue
@@ -666,6 +724,8 @@ def settlement_event(record: Mapping[str, Any], *, now: datetime | None = None,
             event["pr_source"] = None
     if invalid:
         event["invalid_fields"] = invalid
+    if record.get("agent") == "claude":
+        event.update(_claude_request_fields(record))
     if (host_id := run_host_id(record)) is not None:
         event["host_id"] = host_id
     return event

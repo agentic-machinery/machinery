@@ -203,8 +203,21 @@ def _usage_models(result: dict) -> set[str]:
     }
 
 
+def _accounting_model_usage(entry: dict) -> dict:
+    usage = {key: entry[key] for key in (
+        "inputTokens", "outputTokens", "cacheReadInputTokens", "cacheCreationInputTokens",
+        "webSearchRequests", "costUSD",
+    ) if type(entry.get(key)) in (int, float) and 0 <= entry[key] < 2**53}
+    if model := _reported_model(entry.get("canonicalModel")):
+        usage["canonicalModel"] = model
+    capacity = entry.get("contextWindow")
+    if type(capacity) is int and 0 < capacity < 2**31:
+        usage["contextWindow"] = capacity
+    return usage
+
+
 def _accounting_usage(result: dict, *, trustworthy: bool) -> dict | None:
-    """Keep the CLI's monetary totals alongside the existing aggregate token counters."""
+    """Keep CLI totals and per-model usage alongside the aggregate token counters."""
     aggregate = result.get("usage")
     usage = dict(aggregate) if isinstance(aggregate, dict) else {}
     for key in ("total_cost_usd", "modelUsage", "claude_usage_unknown_reason"):
@@ -219,14 +232,8 @@ def _accounting_usage(result: dict, *, trustworthy: bool) -> dict | None:
         re.fullmatch(r"claude-[a-zA-Z0-9._-]{1,80}(?:\[[a-z0-9]{1,8}\])?", name) and isinstance(entry, dict)
         for name, entry in models.items()
     ):
-        # Persist only accounting fields. Keep every model even when one has no numeric cost.
-        usage["modelUsage"] = {
-            name: {key: entry[key] for key in (
-                "inputTokens", "outputTokens", "cacheReadInputTokens", "cacheCreationInputTokens",
-                "webSearchRequests", "costUSD",
-            ) if type(entry.get(key)) in (int, float) and 0 <= entry[key] < 2**53}
-            for name, entry in models.items()
-        }
+        # Keep each model even when some of its usage fields are absent.
+        usage["modelUsage"] = {name: _accounting_model_usage(entry) for name, entry in models.items()}
     if usage and (result.get("is_error") or result.get("subtype") != "success"):
         usage["claude_usage_unknown_reason"] = "unsuccessful_terminal_result"
     elif ("total_cost_usd" in result or "modelUsage" in result) and not {"total_cost_usd", "modelUsage"} & usage.keys():

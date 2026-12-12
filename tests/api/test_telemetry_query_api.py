@@ -26,6 +26,7 @@ from lu_machinery.api.main import PublicTelemetryCollector, create_app
 from lu_machinery.api.monitor_context import fixture_context
 from lu_machinery.api.product_contribution import ProductContribution
 from lu_machinery.common.repo_root import machinery_path
+from lu_machinery.dispatcher.providers import claude
 from lu_machinery.telemetry import emit as emit_mod
 from lu_machinery.telemetry import query as telemetry_query
 from tests.telemetry import heldout_fixtures as fixtures
@@ -64,6 +65,63 @@ def app(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> FastAPI:
 
 def _client(app: FastAPI, *, peer: str = "127.0.0.1", base_url: str = "http://127.0.0.1:8765") -> TestClient:
     return TestClient(app, base_url=base_url, client=(peer, 50000))
+
+
+@pytest.mark.parametrize(
+    ("model_fields", "result_fields", "expected"),
+    [
+        ({"canonicalModel": "claude-sonnet-5-5"}, {}, {"canonical_model": "claude-sonnet-5-5"}),
+        (
+            {"canonicalModel": "claude-sonnet-5-5", "costUSD": 0.125, "contextWindow": 1_000_000},
+            {"total_cost_usd": 0.25},
+            {"vendor_cost_usd": 0.25, "context_window_tokens": 1_000_000, "claude_model_usage": [
+                {"main_thread": False, "canonical_model": "claude-haiku-5-5", "vendor_cost_usd": 0.125,
+                 "context_window_tokens": 200_000},
+                {"main_thread": True, "canonical_model": "claude-sonnet-5-5", "vendor_cost_usd": 0.125,
+                 "context_window_tokens": 1_000_000},
+            ]},
+        ),
+        ({"contextWindow": 1_000_000}, {}, {"context_window_tokens": 1_000_000}),
+        ({}, {}, {"canonical_model": None, "vendor_cost_usd": None, "context_window_tokens": None}),
+        (
+            {"canonicalModel": "invalid provider value", "contextWindow": 0},
+            {"total_cost_usd": True},
+            {"canonical_model": None, "vendor_cost_usd": None, "context_window_tokens": None},
+        ),
+        ({}, {"total_cost_usd": 0}, {"vendor_cost_usd": 0}),
+        ({}, {"subtype": "error_during_execution", "is_error": True, "modelUsage": {}, "total_cost_usd": 0},
+         {"vendor_cost_usd": None}),
+    ],
+    ids=["canonical-model-lost", "worker-cost-lost", "context-capacity-lost", "missing-values-coerced",
+         "invalid-values-published", "explicit-zero-lost", "crash-placeholder-published"],
+)
+def test_claude_worker_result_fields_reach_trace(app: FastAPI, model_fields, result_fields, expected) -> None:
+    """Defect class: terminal Claude telemetry is discarded, confused with usage, or rendered as a default."""
+    model = "claude-sonnet-5-5"
+    model_usage = {
+        "claude-haiku-5-5": {"canonicalModel": "claude-haiku-5-5", "costUSD": 0.125, "contextWindow": 200_000},
+        model: model_fields,
+    }
+    stdout = "\n".join(map(json.dumps, [
+        {"type": "assistant", "parent_tool_use_id": None, "message": {"model": model}},
+        {"type": "result", "subtype": "success", "result": "finished",
+         "usage": {"input_tokens": 123}, "modelUsage": model_usage, **result_fields},
+    ]))
+    parsed = claude.parse(stdout, "", 0, None)
+    record = {
+        "task_id": "claude-telemetry-fixture", "run_nonce": "a" * 32, "agent": "claude",
+        "status": "failed" if parsed.error else "done", "model": model, "repo": "pub",
+        "usage": parsed.usage, "resolved_model": parsed.resolved_model,
+        "resolved_model_known": parsed.resolved_model is not None,
+    }
+    event = emit_mod.settlement_event(record, now=NOW)
+    batch_state = app.state.ctx.roots.batch_state_dir
+    assert emit_mod.emit_v2(event, batch_state) == "written"
+    with _client(app, peer="203.0.113.9") as client:
+        response = client.get("/api/telemetry/v1/trace/claude-telemetry-fixture")
+    assert response.status_code == 200
+    (settlement,) = response.json()["result"]["timeline"]
+    assert {field: settlement[field] for field in expected} == expected
 
 
 SELF_ASSERTED = [
@@ -478,6 +536,17 @@ def test_telemetry_page_renders_timeline_refusals_and_opsec_clean(
     context = replace(context, roots=replace(context.roots, dashboards_dir=dashboards))
     fixtures.build(context.roots.batch_state_dir.parent, NOW)
     app = create_app(context, lifespan=_no_lifespan, product=ProductContribution())
+    claude_run = {"run_nonce": "b" * 32, "agent": "claude", "status": "done", "repo": "pub", "model": "sonnet"}
+    model = "claude-sonnet-5-5"
+    reported = emit_mod.settlement_event({
+        **claude_run, "task_id": "claude-reported", "resolved_model": model, "resolved_model_known": True,
+        "usage": {"total_cost_usd": 0.125, "modelUsage": {
+            model: {"canonicalModel": model, "costUSD": 0.125, "contextWindow": 1_000_000},
+        }},
+    }, now=NOW)
+    legacy = emit_mod.settlement_event({**claude_run, "task_id": "claude-legacy"}, now=NOW)
+    for event in (reported, legacy):
+        assert emit_mod.emit_v2(event, context.roots.batch_state_dir) == "written"
 
     with _client(app) as trusted, _client(app, peer="203.0.113.9") as public:
         page_resp = trusted.get("/telemetry")
@@ -492,6 +561,8 @@ def test_telemetry_page_renders_timeline_refusals_and_opsec_clean(
         tasks_trusted = trusted.get("/api/telemetry/v1/tasks?hours=24").json()
         trace_public_task = trusted.get("/api/telemetry/v1/trace/heldout-fix-1").json()
         trace_private_task = trusted.get("/api/telemetry/v1/trace/heldout-capacity-1").json()
+        claude_reported = public.get("/api/telemetry/v1/trace/claude-reported").json()
+        claude_legacy = public.get("/api/telemetry/v1/trace/claude-legacy").json()
         cap_private_task = trusted.get("/api/telemetry/v1/capacity?task_id=heldout-capacity-1").json()
         triggers_pub = trusted.get("/api/telemetry/v1/triggers?repo=pub&pr=101").json()
         errors_trusted = trusted.get("/api/telemetry/v1/errors?hours=24").json()
@@ -503,6 +574,8 @@ def test_telemetry_page_renders_timeline_refusals_and_opsec_clean(
         "tasksTrusted": tasks_trusted,
         "tracePublicTask": trace_public_task,
         "tracePrivateTask": trace_private_task,
+        "claudeReported": claude_reported,
+        "claudeLegacy": claude_legacy,
         "capPrivateTask": cap_private_task,
         "triggersPub": triggers_pub,
         "errorsTrusted": errors_trusted,
@@ -533,6 +606,15 @@ assert.match(pubTraceHtml, /https:\/\/grafana\.example\.invalid\/d\/lu-model-sta
 assert.match(pubTraceHtml, /https:\/\/grafana\.example\.invalid\/explore\?schemaVersion=1&amp;panes=/);
 assert.match(pubTraceHtml, /heldout-fix-1/);
 assert.match(pubTraceHtml, /rel="noopener noreferrer"/);
+
+const claudeReported = ui.renderTrace(data.claudeReported, null, {taskId: 'claude-reported'});
+assert.match(claudeReported, /Canonical model: claude-sonnet-5-5/);
+assert.match(claudeReported, /Worker cost estimate \(USD\): \$0\.125/);
+assert.match(claudeReported, /Context window: 1,000,000 tokens/);
+const claudeLegacy = ui.renderTrace(data.claudeLegacy, null, {taskId: 'claude-legacy'});
+assert.match(claudeLegacy, /Canonical model: unknown/);
+assert.match(claudeLegacy, /Worker cost estimate \(USD\): unknown/);
+assert.match(claudeLegacy, /Context window: unknown/);
 
 // Trusted caller viewing private refusal task: private badge and admission_capacity refusal shown.
 const privTraceHtml = ui.renderTrace(data.tracePrivateTask, null, {
