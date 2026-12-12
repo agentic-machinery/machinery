@@ -325,6 +325,7 @@ def test_opus_sol_and_reviewers_are_admitted_every_activity(model, activity):
 
 
 def test_recon_models_consult_but_never_review():
+    """The CTO exception must not leak into ordinary driving, write dispatch or review."""
 
     assert activity_role_refusal("gpt-6-luna", "consult") is None
     assert activity_role_refusal("gemini-4-neon-high", "consult") is None
@@ -334,8 +335,24 @@ def test_recon_models_consult_but_never_review():
     assert "is retired" in activity_role_refusal("gemini-3.8-flash-high", "review")
     assert "is retired" in activity_role_refusal("gemini-4-carbon-medium", "consult")
     assert "holds no review" in activity_role_refusal("gpt-6-luna", "review")
-    # #2542: GPT-6.3 Astra is read-only advisor/council only (never write or formal review, never in review ladders).
+    # #2570: interactive CTO admission leaves the #2542 dispatch and review boundaries intact.
     catalog = load_model_catalog()
+    codex = catalog["orchestrator_seats"]["codex"]
+    assert codex["model_id"] == CURRENT_SOL
+    assert codex["escalate_model_id"] == CURRENT_SOL
+    assert codex["cto"]["model_id"] == "gpt-6.3-astra"
+    launcher = Path(__file__).resolve().parents[2] / "lu_machinery/launchers/codex.sh"
+    driver = subprocess.run(
+        [
+            "bash", "-c",
+            'source "$1"; launcher_error() { echo "$*" >&2; }; '
+            'LC_MODE=driver LC_MODEL=gpt-6.3-astra launcher_adapter_validate',
+            "codex-driver-admission", str(launcher),
+        ],
+        capture_output=True, text=True, timeout=30,
+    )
+    assert driver.returncode == 2
+    assert "Codex model gpt-6.3-astra rejected" in driver.stderr
     astra63 = catalog["models"]["gpt-6.3-astra"]
     assert astra63["lifecycle"] == "active" and astra63["transports"] == ["native_codex"]
     assert astra63["efforts"] == ["low", "medium", "high", "xhigh", "max"]

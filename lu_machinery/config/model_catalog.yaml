@@ -413,8 +413,7 @@ models:
     lifecycle: active
     # ASTRA63-COUNCIL-1211 (2026-12-11, #2542): OpenAI advisor, approval-council
     # member, and model for tough problems and design work in place of gpt-6.2-sol.
-    # Read-only only (coding, orchestration, reviews of record, Ukrainian work, and
-    # Luna bounded-execution envelopes stay on Sol 6.2).
+    # Dispatch stays read-only. Interactive CTO admission is scoped below.
     # Official model docs: fixed reasoning efforts low, medium, high, xhigh, max (none rejected).
     efforts: [low, medium, high, xhigh, max]
     modes: [read-only]
@@ -428,14 +427,12 @@ models:
     notes: >-
       Project decision ASTRA63-COUNCIL-1211 (2026-12-11, #2542): GPT-6.3 Astra is the
       OpenAI advisor, approval-council member (with claude-opus-5-5 and
-      gemini-4-neon-high), and model for tough problems and design work (architecture,
-      advisory, council) in place of gpt-6.2-sol. Because it is 4x Sol's price, only
-      advisory, design, tough-problem and council work moves here; gpt-6.2-sol keeps
-      reviews of record, coding, orchestration, Ukrainian work, and the Luna
-      bounded-execution envelope (execution_routing.sol_advised_bounded). Read-only
-      only: dispatch refuses workspace-write and danger, and it holds no formal review
-      role. Whenever gpt-6.3-astra is unavailable (not entitled on the account,
-      unhealthy, or out of capacity), its seats fall back explicitly to gpt-6.2-sol
+      gemini-4-neon-high), and model for tough problems and design work. GPT-6.2 Sol
+      keeps reviews of record, coding, ordinary Codex driving, Ukrainian work, and
+      the Luna bounded-execution envelope (execution_routing.sol_advised_bounded).
+      Astra dispatch is read-only and the model has no formal review role. The native
+      interactive CTO seat is the sole orchestration exception (#2570). When the
+      Astra advisory route is unavailable, it falls back explicitly to gpt-6.2-sol
       @ high (via seats.openai_advisor.fallback_seat: openai_frontier), never
       gpt-6.2-astra. API id gpt-6.3-astra (official model page and announcement, 2026-12-11):
       context window 1,050,000 tokens, max input 922,000, max output 128,000; knowledge
@@ -1479,6 +1476,15 @@ orchestrator_seats:
     escalate_model_id: {role: openai_frontier_coder}
     escalate_effort: high
     escalate_when: driver_and_bounded_execution
+    # Scoped to the native CTO starter. Live selection stays disabled through the trial.
+    cto:
+      model_id: gpt-6.3-astra
+      transport: native_codex
+      effort: high
+      context_profile: native_codex_cto
+      auto_compact_limit_scope: total
+      planning_limit_tokens: 500000
+      early_handoff_tokens: 425000
     note: >
       Operator 2026-11-17: GPT-6.2 Sol @ high (replacing 6.1, #9230) is the Codex orchestrator,
       coder, reviewer and driver-execution escalation pin; consequential advice, architecture,

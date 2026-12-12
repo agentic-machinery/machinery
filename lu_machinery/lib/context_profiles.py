@@ -59,6 +59,11 @@ def validate_profile(profile: dict[str, Any], *, key: str | None = None) -> list
     elif key is not None and profile_id != key:
         errors.append(f"profile_id {profile_id!r} does not match registry key {key!r}")
 
+    if "required_seat" in profile and (
+        profile["required_seat"] != "cto" or profile["transport"] != "native_codex" or key == "fallback"
+    ):
+        errors.append("required_seat can only scope a native Codex profile to the CTO seat")
+
     if profile["transport"] not in {
         "claudex",
         "glmcc",
@@ -183,6 +188,7 @@ def resolve_profile(
     profile_id: str | None = None,
     model_id: str | None = None,
     *,
+    seat: str | None = None,
     config_path: Path = CONFIG_PATH,
 ) -> dict[str, Any]:
     """Resolve an explicit route contract; absent, unknown, or mismatched routes fail closed."""
@@ -192,10 +198,16 @@ def resolve_profile(
     requested_model_id = model_id.strip() if isinstance(model_id, str) and model_id.strip() else None
 
     expected = profiles.get(requested_profile_id) if requested_profile_id else None
+    model_mismatch = False
     if expected is None:
         effective = fallback
         reason = "missing-profile" if requested_profile_id is None else "unknown-profile"
-        model_mismatch = False
+    elif expected.get("required_seat") != seat:
+        effective = fallback
+        reason = "seat-mismatch"
+    elif seat is not None and requested_model_id is None:
+        effective = fallback
+        reason = "missing-model"
     else:
         match = profile_matches_model(expected, requested_model_id)
         model_mismatch = match is False
@@ -244,13 +256,16 @@ def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--profile", help="Explicit main-session profile id")
     parser.add_argument("--model", help="Observed or requested main model id")
+    parser.add_argument("--seat", help="Explicit seat for a scoped profile")
     parser.add_argument("--config", type=Path, default=CONFIG_PATH)
     parser.add_argument("--format", choices=("json", "env0"), default="json")
     args = parser.parse_args()
     try:
-        profile = resolve_profile(args.profile, args.model, config_path=args.config)
+        profile = resolve_profile(args.profile, args.model, seat=args.seat, config_path=args.config)
     except ContextProfileError as exc:
         parser.error(str(exc))
+    if args.seat is not None and not profile["trusted"]:
+        parser.error(f"context-profile refusal: {profile['resolution_reason']}")
 
     if args.format == "json":
         print(json.dumps(profile, sort_keys=True))

@@ -186,6 +186,9 @@ Every epic driver session (any harness) MUST:
   the generated cold-start board is injected automatically. Infra uses `epic:4707`;
   DevOps independently uses `epic:5703`. Codex never concurrently co-owns a same-stream
   lease and remains a formal-CF **review** + coding lane.
+- The native Codex CTO exception (#2570) is for the single `cto` seat on `epics`,
+  using `gpt-6.3-astra` at `high`. The existing CTO lease and inbox apply to both
+  launch routes. Claude remains the live route through the trial and until cutover approval.
 
 ## Ownership pointer (do not invent a second design)
 
