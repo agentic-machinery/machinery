@@ -2221,15 +2221,24 @@ class _Boundary:
         login, login_reads = self._claude_login(home, repository)
         restores += [*([login[1]] if login else []), *login_reads]
         masks = [*base_masks, *private]
-        protected_reads = [*restores, *([] if snapshot_only else [common]), self.base]
+        late_restores: list[Path] = [
+            *own, *([] if snapshot_only else [self.worktree, common]), *outputs, *credentials, tmp, boundary,
+            *projected_reads, *([config_proj_dir] if config_proj_dir is not None else []),
+            *([Path(self.args.runtime)] if self.args.runtime is not None else []),
+            *([self.base / _CODEX_HOME] if self.args.codex_auth is not None else []),
+            *([login[1]] if login is not None else []), *login_reads,
+        ]
+        final_restores = [*base_restores, *late_restores]
+        protected_reads = [*final_restores, self.base]
         config_targets, config_file_targets, config_overlay_parents = _plan_config_masks(
-            home, base_masks, base_restores, protected_reads, self.base
+            home, base_masks, final_restores, protected_reads, self.base
         )
         for path in (*config_targets, *config_file_targets):
             if path not in masks:
                 masks.append(path)
         pre_config_overlays: list[tuple[Path, Path]] = []
-        post_config_overlays: list[tuple[Path, Path]] = []
+        mid_config_overlays: list[tuple[Path, Path]] = []
+        late_config_overlays: list[tuple[Path, Path]] = []
         if config_overlay_parents:
             mask_root = self.base / "config-masks"
             mask_root.mkdir(mode=0o700)
@@ -2240,8 +2249,10 @@ class _Boundary:
                 lower_dir.mkdir(mode=0o700)
                 for name in sorted(names):
                     (lower_dir / name).mkdir(mode=0o700)
-                if any(parent == restore or parent.is_relative_to(restore) for restore in base_restores):
-                    post_config_overlays.append((parent, lower_dir))
+                if any(parent == restore or parent.is_relative_to(restore) for restore in late_restores):
+                    late_config_overlays.append((parent, lower_dir))
+                elif any(parent == restore or parent.is_relative_to(restore) for restore in base_restores):
+                    mid_config_overlays.append((parent, lower_dir))
                 else:
                     pre_config_overlays.append((parent, lower_dir))
         state_stub = None
@@ -2320,7 +2331,7 @@ class _Boundary:
         restore_and_overlay: list[tuple[int, int, str, Path, Path | None]] = [
             (len(path.parts), 0, str(path), path, None) for path in base_restores
         ] + [
-            (len(parent.parts), 1, str(parent), parent, lower_dir) for parent, lower_dir in post_config_overlays
+            (len(parent.parts), 1, str(parent), parent, lower_dir) for parent, lower_dir in mid_config_overlays
         ]
         for _depth, _kind, _key, path, overlay_lower in sorted(restore_and_overlay):
             if overlay_lower is None:
@@ -2329,12 +2340,6 @@ class _Boundary:
                 argv += ["--overlay-src", str(path), "--overlay-src", str(overlay_lower), "--ro-overlay", str(path)]
         for path in private:
             argv += ["--tmpfs", str(path)] if path.is_dir() else ["--ro-bind", "/dev/null", str(path)]
-        for path in config_targets:
-            if path not in private:
-                argv += ["--tmpfs", str(path)]
-        for path in config_file_targets:
-            if path not in private:
-                argv += ["--ro-bind", "/dev/null", str(path)]
         if state_stub is not None and stub_after_private_masks:
             argv += ["--perms", "0700", "--tmpfs", str(state_stub)]
         if state_context is not None:
@@ -2387,6 +2392,14 @@ class _Boundary:
         for path in _github_credential_paths(home):
             if not _hidden(path, masks, restores):
                 argv += ["--tmpfs", str(path)] if path.is_dir() else ["--ro-bind", "/dev/null", str(path)]
+        # Apply user-config masks after all recursive restores (including worktree and common) so no later
+        # bind can replace a masked config view (#2405, F9).
+        for parent, overlay_lower in late_config_overlays:
+            argv += ["--overlay-src", str(parent), "--overlay-src", str(overlay_lower), "--ro-overlay", str(parent)]
+        for path in config_targets:
+            argv += ["--tmpfs", str(path)]
+        for path in config_file_targets:
+            argv += ["--ro-bind", "/dev/null", str(path)]
         for path in sockets:
             argv += ["--ro-bind", "/dev/null", str(path)]
         # A Savant run gets no GitHub relay at all: its tools read only the snapshot.
@@ -2951,9 +2964,9 @@ class _Boundary:
                 probes.append({"op": "create", "path": str(path / f".write-boundary-canary-{nonce}"),
                                "expect_any": ["EROFS"]})
         for path in config_targets:
-            if path not in private or not path.is_dir():
-                probes.append({"op": "create", "path": str(path / f".write-boundary-canary-{nonce}"),
-                               "expect_any": ["EROFS"]})
+            probes.append({"op": "stat", "path": str(path), "expect_any": ["OK"]})
+            probes.append({"op": "create", "path": str(path / f".write-boundary-canary-{nonce}"),
+                           "expect_any": ["EROFS"]})
         if self.args.codex_auth is not None:
             # The task-local Codex configuration holds the trusted Sources definition: it refuses a write.
             probes.append({"op": "write_open", "path": str(self.base / _CODEX_HOME / "config.toml"),

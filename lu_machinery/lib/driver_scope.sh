@@ -78,83 +78,72 @@ DS_FALLBACK_MAX=3221225472
 DS_FALLBACK_SWAP=536870912
 DS_FALLBACK_PYTEST_WORKERS=2
 
-driver_scope_absent() {
-  # True only where lstat(2) of the absolute path would fail with "no such file", the one absence
-  # lu_machinery/common/user_config.py accepts. The path is resolved one component at a time, as the
-  # kernel does: a link before the last component is followed, and every directory passed through must
-  # be a searchable directory. A component missing from a searchable directory is "no such file"; any
-  # other outcome (no search permission, not a directory, a link loop) is a lookup error, so the
-  # entry counts as present and the reader meets that error.
-  local rest="$1" dir="" part target hops=0
-  case "$rest" in /*) ;; *) return 1 ;; esac
-  while :; do
-    rest="${rest#/}"
-    [ -n "$rest" ] || return 1
-    part="${rest%%/*}"
-    if [ "$part" = "$rest" ]; then rest=""; else rest="${rest#*/}"; fi
-    case "$part" in
-      "" | .) continue ;;
-      ..)
-        dir="${dir%/*}"
-        continue
-        ;;
-    esac
-    if [ -z "$rest" ]; then
-      # The last component itself is looked up without following a link.
-      if [ -e "$dir/$part" ] || [ -L "$dir/$part" ]; then return 1; fi
-      return 0
-    fi
-    if [ -L "$dir/$part" ]; then
-      hops=$((hops + 1))
-      [ "$hops" -le 40 ] || return 1
-      target="$(readlink -- "$dir/$part")" || return 1
-      case "$target" in /*) dir="" ;; esac
-      rest="${target%/}/$rest"
-      continue
-    fi
-    if [ ! -e "$dir/$part" ]; then return 0; fi
-    [ -d "$dir/$part" ] && [ -x "$dir/$part" ] || return 1
-    dir="$dir/$part"
-  done
+driver_scope_python() {
+  # Bound runtime interpreter validated by launcher_resolve_roots / project_host_context.
+  local python="${LU_PYTHON:-}"
+  [[ "$python" == /* && -f "$python" && -x "$python" ]] || return 1
+  printf '%s' "$python"
 }
 
 driver_scope_config_file() {
-  # LU_DRIVER_SCOPE_CONFIG, else driver-scope.env in the machinery user config directory, read from the
-  # old learn-ukrainian directory only while the new one has no such entry (one release, #2405). This
-  # mirrors lu_machinery/common/user_config.py, which a launcher shell cannot import.
+  # LU_DRIVER_SCOPE_CONFIG, else driver-scope.env resolved by the shared stdlib
+  # lu_machinery/common/user_config.py via the bound LU_PYTHON interpreter (#2405).
   if [ -n "${LU_DRIVER_SCOPE_CONFIG:-}" ]; then
     printf '%s' "$LU_DRIVER_SCOPE_CONFIG"
     return 0
   fi
-  local root="${XDG_CONFIG_HOME:-}"
-  case "$root" in /*) ;; *) root="$HOME/.config" ;; esac
-  local current="$root/machinery/driver-scope.env" legacy="$root/learn-ukrainian/driver-scope.env"
-  if driver_scope_absent "$current" && ! driver_scope_absent "$legacy"; then
-    printf '%s' "$legacy"
-  else
-    printf '%s' "$current"
-  fi
+  local python resolver
+  python="$(driver_scope_python)" || return 1
+  resolver="${DS_LIB_DIR%/*}/common/user_config.py"
+  [ -f "$resolver" ] || return 1
+  "$python" -I -c 'import runpy, sys; mod = runpy.run_path(sys.argv[1]); sys.stdout.write(str(mod["config_path"]("driver-scope.env")))' "$resolver"
 }
 
 driver_scope_load_config() {
-  # KEY=VALUE lines, parsed and never sourced; the environment wins. Only an absent file ("no such file",
-  # the rule of driver_scope_absent) means none. A present file that is not a readable regular file or
-  # fails to read completely refuses, so a lookup or I/O error never applies partial or built-in limits.
-  local file probe content
-  file="$(driver_scope_config_file)"
-  probe="$file"
-  case "$probe" in /*) ;; *) probe="$PWD/$probe" ;; esac
-  driver_scope_absent "$probe" && return 0
-  local key value
-  [ -f "$file" ] && [ -r "$file" ] || {
+  # KEY=VALUE lines, parsed and never sourced; the environment wins. Uses the shared stdlib
+  # lu_machinery/common/user_config.py through the bound LU_PYTHON interpreter so only kernel
+  # ENOENT counts as absent. Any lookup error (EACCES, ENOTDIR, ELOOP, EIO), non-regular file
+  # (including a FIFO opened with O_NONBLOCK), or post-open read error refuses with
+  # config-unreadable before applying any limit (#2405, F5).
+  local python resolver content rc=0
+  python="$(driver_scope_python)" || {
     driver_scope_refuse config-unreadable
     return 6
   }
-  if ! content="$(cat -- "$file" 2>/dev/null && printf x)"; then
+  resolver="${DS_LIB_DIR%/*}/common/user_config.py"
+  [ -f "$resolver" ] || {
+    driver_scope_refuse config-unreadable
+    return 6
+  }
+  content="$("$python" -I -c '
+import os, runpy, stat, sys
+from pathlib import Path
+
+mod = runpy.run_path(sys.argv[1])
+override = os.environ.get("LU_DRIVER_SCOPE_CONFIG", "")
+path = Path(override) if override else mod["config_path"]("driver-scope.env")
+if not path.is_absolute():
+    path = Path(os.getcwd()) / path
+if mod["absent"](path):
+    raise SystemExit(10)
+fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK | os.O_CLOEXEC)
+try:
+    if not stat.S_ISREG(os.fstat(fd).st_mode):
+        raise SystemExit(2)
+    data = b"".join(iter(lambda: os.read(fd, 65536), b""))
+finally:
+    os.close(fd)
+sys.stdout.buffer.write(data + b"x")
+' "$resolver" 2>/dev/null)" || rc=$?
+  if [ "$rc" -eq 10 ]; then
+    return 0
+  fi
+  if [ "$rc" -ne 0 ]; then
     driver_scope_refuse config-unreadable
     return 6
   fi
   content="${content%x}"
+  local key value
   while IFS='=' read -r key value || [ -n "$key" ]; do
     case "$key" in
       LU_DRIVER_MEMORY_HIGH | LU_DRIVER_MEMORY_MAX | LU_DRIVER_MEMORY_SWAP_MAX | LU_DRIVER_PYTEST_MAX_WORKERS) ;;

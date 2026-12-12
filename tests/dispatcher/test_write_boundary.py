@@ -1,5 +1,6 @@
 """Read-only isolation against real bubblewrap and a disposable primary with one linked worktree."""
 
+import contextlib
 import fcntl
 import hashlib
 import io
@@ -2567,19 +2568,29 @@ def test_linked_home_config_targets_masked_even_with_separate_xdg_root(primary, 
 def test_readonly_config_root_absent_entries_and_live_host_creation_stay_masked(primary, tmp_path, monkeypatch):
     """Defect class (#2405, F8/F9): launching a native read-only worker requires host writes into a read-only
     config root when machinery/ or learn-ukrainian/ is absent, exposes newly created config to an already-running
-    worker, hides sibling toolchains/checkouts under the same root, or admits a read path inside a config dir."""
+    worker (including below a late worktree restore), hides sibling toolchains or real restored checkouts under
+    the same root, or admits a read path inside a config dir."""
     if os.geteuid() == 0:
         pytest.skip("root writes to 0555 directories")
 
-    # 1. Read-only (0555) config root with absent machinery/ and learn-ukrainian/, plus sibling toolchain & checkout.
+    # 1. Read-only (0555) config root with absent machinery/ and learn-ukrainian/, plus sibling toolchain
+    #    and a real git product checkout restored via LU_PRODUCT_ROOT (F8).
     ro_xdg = tmp_path / "ro-xdg"
     sibling_tool = ro_xdg / "sibling-tool"
-    sibling_checkout = ro_xdg / "sibling-checkout"
+    sibling_checkout = ro_xdg / "sibling-product"
     sibling_tool.mkdir(parents=True)
     sibling_checkout.mkdir(parents=True)
     (sibling_tool / "tool.txt").write_text("tool-ok")
+    _git(sibling_checkout, "init", "-q", "-b", "main")
+    _git(sibling_checkout, "config", "user.email", "probe@example.invalid")
+    _git(sibling_checkout, "config", "user.name", "Probe")
+    (sibling_checkout / "curriculum" / "l2-uk-en").mkdir(parents=True)
+    (sibling_checkout / "curriculum" / "l2-uk-en" / "curriculum.yaml").write_text("levels: {}\n")
     (sibling_checkout / "readme.txt").write_text("checkout-ok")
+    _git(sibling_checkout, "add", ".")
+    _git(sibling_checkout, "commit", "-qm", "init")
     monkeypatch.setenv("PATH", os.pathsep.join((str(sibling_tool), os.environ["PATH"])))
+    monkeypatch.setenv("LU_PRODUCT_ROOT", str(sibling_checkout))
     monkeypatch.setenv("XDG_CONFIG_HOME", str(ro_xdg))
     ro_xdg.chmod(0o555)
     try:
@@ -2593,63 +2604,82 @@ def test_readonly_config_root_absent_entries_and_live_host_creation_stay_masked(
         )
         code, receipt = _run(primary, probe)
         assert code == 0 and receipt["status"] == "ran" and receipt["canary"]["passed"] is True, receipt
+        assert receipt["view"]["checkouts"] >= 2
         # Host root was never written to.
         assert not os.path.lexists(ro_xdg / "machinery")
         assert not os.path.lexists(ro_xdg / "learn-ukrainian")
     finally:
         ro_xdg.chmod(0o700)
 
+    def _run_live_creation_probe(target_xdg: Path, sibling_file: Path) -> None:
+        real_popen = write_boundary.subprocess.Popen
+        threads: list[threading.Thread] = []
+        errors: list[BaseException] = []
+
+        def hooked_popen(argv, *args, **kwargs):
+            if not argv or Path(str(argv[0])).name != "bwrap" or "--unshare-all" not in argv:
+                return real_popen(argv, *args, **kwargs)
+            proc = real_popen(argv, *args, stdin=subprocess.PIPE, stdout=subprocess.PIPE, **kwargs)
+
+            def create_while_running():
+                try:
+                    assert proc.stdout is not None and proc.stdin is not None
+                    assert write_boundary._readable(proc.stdout.fileno(), 30.0), "worker handshake timed out"
+                    line = proc.stdout.readline()
+                    assert line == b"READY\n", f"unexpected worker handshake: {line!r}"
+                    (target_xdg / "machinery").mkdir()
+                    (target_xdg / "machinery" / "agy_accounts.json").write_text('{"secret":"live"}')
+                    (target_xdg / "learn-ukrainian").mkdir()
+                    (target_xdg / "learn-ukrainian" / "legacy.json").write_text('{"secret":"legacy"}')
+                    proc.stdin.write(b"GO\n")
+                    proc.stdin.flush()
+                except BaseException as exc:  # pragma: no cover - surfaced by assertion below
+                    errors.append(exc)
+                finally:
+                    if proc.stdin is not None:
+                        with contextlib.suppress(OSError):
+                            proc.stdin.close()
+                    if proc.stdout is not None:
+                        with contextlib.suppress(OSError):
+                            proc.stdout.read()
+
+            thread = threading.Thread(target=create_while_running, daemon=True)
+            thread.start()
+            threads.append(thread)
+            return proc
+
+        monkeypatch.setenv("XDG_CONFIG_HOME", str(target_xdg))
+        with monkeypatch.context() as branch:
+            branch.setattr(write_boundary.subprocess, "Popen", hooked_popen)
+            live_probe = (
+                "printf 'READY\\n'; /bin/bash -c 'IFS= read -r -t 30 _go' || exit 9; "
+                f"! test -e {shlex.quote(str(target_xdg / 'machinery' / 'agy_accounts.json'))} && "
+                f"! test -e {shlex.quote(str(target_xdg / 'learn-ukrainian' / 'legacy.json'))} && "
+                f"test \"$(cat {shlex.quote(str(sibling_file))})\" = live-sibling-ok"
+            )
+            code, receipt = _run(primary, live_probe)
+        for thread in threads:
+            thread.join(30)
+            assert not thread.is_alive(), "live host-creation thread timed out"
+        assert not errors, errors
+        assert code == 0 and receipt["status"] == "ran" and receipt["canary"]["passed"] is True, receipt
+        assert (target_xdg / "machinery" / "agy_accounts.json").is_file()
+
     # 2. Absent entries created on the host while a worker is already running never become visible inside.
     live_xdg = tmp_path / "live-xdg"
     live_xdg.mkdir()
     (live_xdg / "sibling.txt").write_text("live-sibling-ok")
+    _run_live_creation_probe(live_xdg, live_xdg / "sibling.txt")
+
+    # 3. Late worktree restore covering XDG_CONFIG_HOME still keeps config masks effective after launch (F9).
+    _, worktree, _ = primary
+    wt_xdg = worktree / "nested-xdg"
+    wt_xdg.mkdir()
+    (wt_xdg / "sibling.txt").write_text("live-sibling-ok")
+    _run_live_creation_probe(wt_xdg, wt_xdg / "sibling.txt")
+
+    # 4. Negative control (F8): a read or output path inside a user config directory refuses launch fail-closed.
     monkeypatch.setenv("XDG_CONFIG_HOME", str(live_xdg))
-    real_popen = write_boundary.subprocess.Popen
-    threads: list[threading.Thread] = []
-    errors: list[BaseException] = []
-
-    def hooked_popen(argv, *args, **kwargs):
-        if not argv or Path(str(argv[0])).name != "bwrap" or "--unshare-all" not in argv:
-            return real_popen(argv, *args, **kwargs)
-        proc = real_popen(argv, *args, stdin=subprocess.PIPE, stdout=subprocess.PIPE, **kwargs)
-
-        def create_while_running():
-            try:
-                assert proc.stdout is not None and proc.stdin is not None
-                line = proc.stdout.readline()
-                assert line == b"READY\n", f"unexpected worker handshake: {line!r}"
-                (live_xdg / "machinery").mkdir()
-                (live_xdg / "machinery" / "agy_accounts.json").write_text('{"secret":"live"}')
-                (live_xdg / "learn-ukrainian").mkdir()
-                (live_xdg / "learn-ukrainian" / "legacy.json").write_text('{"secret":"legacy"}')
-                proc.stdin.write(b"GO\n")
-                proc.stdin.flush()
-                proc.stdin.close()
-                proc.stdout.read()
-            except BaseException as exc:  # pragma: no cover - surfaced by assertion below
-                errors.append(exc)
-
-        thread = threading.Thread(target=create_while_running, daemon=True)
-        thread.start()
-        threads.append(thread)
-        return proc
-
-    with monkeypatch.context() as branch:
-        branch.setattr(write_boundary.subprocess, "Popen", hooked_popen)
-        live_probe = (
-            "printf 'READY\\n'; IFS= read -r _go; "
-            f"! test -e {shlex.quote(str(live_xdg / 'machinery' / 'agy_accounts.json'))} && "
-            f"! test -e {shlex.quote(str(live_xdg / 'learn-ukrainian' / 'legacy.json'))} && "
-            f"test \"$(cat {shlex.quote(str(live_xdg / 'sibling.txt'))})\" = live-sibling-ok"
-        )
-        code, receipt = _run(primary, live_probe)
-    for thread in threads:
-        thread.join(30)
-    assert not errors, errors
-    assert code == 0 and receipt["status"] == "ran" and receipt["canary"]["passed"] is True, receipt
-    assert (live_xdg / "machinery" / "agy_accounts.json").is_file()
-
-    # 3. Negative control (F8): a read or output path inside a user config directory refuses launch fail-closed.
     inside_tool = live_xdg / "machinery" / "tool"
     inside_tool.mkdir()
     inside_out = live_xdg / "machinery" / "out.txt"

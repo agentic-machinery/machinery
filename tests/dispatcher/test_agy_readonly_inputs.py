@@ -327,6 +327,67 @@ def test_custom_xdg_and_linked_home_config_dirs_cannot_bind_as_sandbox_inputs(tm
     assert [item["path"] for item in bound] == [str(sibling.resolve())]
 
 
+def test_agy_directory_grants_mask_descendant_custom_xdg_and_linked_home_config(tmp_path, monkeypatch):
+    """Defect class (#2405, F1): a recursive AGY directory grant (such as a toolchain read root) exposes
+    machinery/ or learn-ukrainian/ configuration or a linked HOME/.config target that sits below the grant,
+    or breaks sibling toolchain files under the same directory."""
+    if not _bwrap_usable():
+        pytest.skip("needs a usable unprivileged bubblewrap")
+    home = tmp_path / "home"
+    home.mkdir()
+    grant = tmp_path / "toolchain-grant"
+    grant.mkdir()
+    (grant / "node").write_text("node-binary\n")
+    xdg = grant / "xdg"
+    (xdg / "learn-ukrainian").mkdir(parents=True)
+    (xdg / "learn-ukrainian" / "legacy.json").write_text('{"secret":"old"}')
+    linked_home_cfg = grant / "linked-home-machinery"
+    linked_home_cfg.mkdir()
+    (linked_home_cfg / "model-pause.json").write_text('{"paused":true}')
+    (home / ".config").mkdir()
+    (home / ".config" / "machinery").symlink_to(linked_home_cfg)
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(xdg))
+
+    # Read-only xdg root with absent machinery/ entry must mask without writing to xdg.
+    xdg.chmod(0o555)
+    scratch = tmp_path / "scratch"
+    scratch.mkdir()
+    try:
+        early_overlays, late_overlays, bind_masks, dir_masks, file_masks = agy_sandbox._config_masks_for_mounts(
+            [grant], home, scratch_base=scratch, overlay_supported=True
+        )
+        mask_args = [*early_overlays, *late_overlays, *bind_masks]
+        assert not file_masks
+        assert {xdg / "machinery", xdg / "learn-ukrainian", linked_home_cfg} <= set(dir_masks)
+        assert not os.path.lexists(xdg / "machinery")
+        probe = (
+            f"test \"$(cat {grant / 'node'})\" = node-binary && "
+            f"! test -e {xdg / 'learn-ukrainian' / 'legacy.json'} && "
+            f"! test -e {linked_home_cfg / 'model-pause.json'} && "
+            f"test -d {xdg / 'machinery'} && test -z \"$(ls -A {xdg / 'machinery'})\""
+        )
+        res = subprocess.run(
+            [
+                "bwrap", "--unshare-all", "--unshare-user", "--disable-userns",
+                "--ro-bind", "/", "/", "--dev", "/dev", "--proc", "/proc",
+                "--ro-bind", str(grant), str(grant),
+                *mask_args,
+                "--", "/bin/sh", "-c", probe,
+            ],
+            capture_output=True, text=True, timeout=30, check=False,
+        )
+        assert res.returncode == 0, res.stderr
+    finally:
+        xdg.chmod(0o700)
+
+    # Negative control: a mount directly inside a user config directory refuses fail-closed.
+    inside = linked_home_cfg / "sub"
+    inside.mkdir()
+    with pytest.raises(agy_sandbox.Refused, match="agy_user_config_would_be_visible_in_sandbox"):
+        agy_sandbox._config_masks_for_mounts([inside], home, scratch_base=scratch, overlay_supported=True)
+
+
 def test_ro_bind_records_digest(tmp_path, monkeypatch, capsys, configured_roots, host_layout):  # noqa: F811
     """Defect class: the host directory is mounted, the mount is writable, or the digest is not the file bytes."""
     if not _bwrap_usable():

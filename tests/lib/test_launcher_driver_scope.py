@@ -188,6 +188,9 @@ def scope_sandbox(root: Path, tmp_path: Path) -> dict[str, str]:
     """Copy the real helper, replacing only kernel reads with test-owned files."""
     helper = root / machinery_package() / "lib/driver_scope.sh"
     helper.parent.mkdir(parents=True, exist_ok=True)
+    resolver = root / machinery_package() / "common/user_config.py"
+    resolver.parent.mkdir(parents=True, exist_ok=True)
+    shutil.copy2(machinery_path("common/user_config.py"), resolver)
     body = (machinery_path('lib/driver_scope.sh')).read_text()
     assert body.count('"/proc/$$/cgroup"') == 1
     body = body.replace('"/proc/$$/cgroup"', '"$FAKE_CGROUP"')
@@ -1145,7 +1148,7 @@ def _direct_entry(
     )
     result = subprocess.run(
         ["bash", str(entry)],
-        env={**launcher_environment(), **env},
+        env={**launcher_environment(LU_PYTHON=sys.executable), **env},
         capture_output=True,
         text=True,
         timeout=15,
@@ -1431,27 +1434,32 @@ def test_driver_scope_caps_pytest_auto_workers(
 @pytest.mark.parametrize(
     "present",
     ["neither", "machinery", "learn-ukrainian", "both", "relative-xdg", "machinery-unsearchable", "machinery-not-a-dir",
-     "machinery-link-to-unsearchable", "machinery-dangling-link"],
+     "machinery-link-to-unsearchable", "machinery-symlink-loop", "machinery-dangling-link"],
 )
 def test_bash_config_file_drifts_from_the_python_user_config_rule(tmp_path: Path, present: str) -> None:
-    """Defect class: the launcher's bash reader of driver-scope.env picks another file than user_config (#2405).
+    """Defect class: the launcher's driver-scope.env lookup drifts from user_config.py (#2405, R1-driver-lookup).
 
-    ``machinery-unsearchable`` and ``machinery-not-a-dir``, defect class: a lookup error on the new entry
-    (EACCES, ENOTDIR) is read as absence, so the old directory's file is used.
-    ``machinery-link-to-unsearchable``, defect class: a lookup error behind a directory link is read as
-    absence. ``machinery-dangling-link`` keeps the real absence through a broken directory link.
-    For the three lookup-error layouts, defect class: driver_scope_load_config takes the selected but
-    unreadable new entry for absent and silently applies built-in defaults where the old directory's
-    settings applied before the rename.
+    ``machinery-unsearchable``, ``machinery-not-a-dir``, ``machinery-link-to-unsearchable``, and
+    ``machinery-symlink-loop``, defect class: a kernel lookup error on the new entry (EACCES, ENOTDIR, ELOOP)
+    is collapsed into absence, so the old directory's file or built-in defaults are silently applied instead
+    of refusing with config-unreadable. ``machinery-dangling-link`` keeps real ENOENT absence through a
+    broken directory link.
     """
     from lu_machinery.common import user_config
 
-    lookup_error = present in ("machinery-unsearchable", "machinery-not-a-dir", "machinery-link-to-unsearchable")
+    lookup_error = present in (
+        "machinery-unsearchable", "machinery-not-a-dir", "machinery-link-to-unsearchable", "machinery-symlink-loop",
+    )
 
     if present in ("machinery-unsearchable", "machinery-link-to-unsearchable") and os.geteuid() == 0:
         pytest.skip("root searches any directory")
     home, xdg = tmp_path / "home", tmp_path / "xdg"
-    env = {"PATH": os.defpath, "HOME": str(home), "XDG_CONFIG_HOME": "relative" if present == "relative-xdg" else str(xdg)}
+    env = {
+        "PATH": os.defpath,
+        "HOME": str(home),
+        "LU_PYTHON": sys.executable,
+        "XDG_CONFIG_HOME": "relative" if present == "relative-xdg" else str(xdg),
+    }
     root = home / ".config" if present == "relative-xdg" else xdg
     written = {
         "neither": (),
@@ -1462,6 +1470,7 @@ def test_bash_config_file_drifts_from_the_python_user_config_rule(tmp_path: Path
         "machinery-unsearchable": ("machinery", "learn-ukrainian"),
         "machinery-not-a-dir": ("learn-ukrainian",),
         "machinery-link-to-unsearchable": ("learn-ukrainian",),
+        "machinery-symlink-loop": ("learn-ukrainian",),
         "machinery-dangling-link": ("learn-ukrainian",),
     }[present]
     for directory in written:
@@ -1474,6 +1483,8 @@ def test_bash_config_file_drifts_from_the_python_user_config_rule(tmp_path: Path
         (locked / "real").mkdir(parents=True)
         (locked / "real" / "driver-scope.env").write_text("LU_DRIVER_PYTEST_MAX_WORKERS=3\n", encoding="utf-8")
         (root / "machinery").symlink_to(locked / "real")
+    if present == "machinery-symlink-loop":
+        (root / "machinery").symlink_to(root / "machinery")
     if present == "machinery-dangling-link":
         (root / "machinery").symlink_to(tmp_path / "gone")
     script = f'. {shlex.quote(str(machinery_path("lib/driver_scope.sh")))} && driver_scope_config_file'
@@ -1503,15 +1514,15 @@ def test_bash_config_file_drifts_from_the_python_user_config_rule(tmp_path: Path
     assert Path(result.stdout).parent.name == expected
 
 
-@pytest.mark.parametrize("case", ["valid-no-trailing-newline", "kernel-eio-after-open", "partial-read-io-error"])
+@pytest.mark.parametrize("case", ["valid-no-trailing-newline", "kernel-eio-after-open", "fifo-non-regular", "partial-read-io-error"])
 def test_driver_scope_refuses_config_io_error_after_successful_open(tmp_path: Path, case: str) -> None:
-    """Defect class (#2405, F5): a bash while-read loop ignores read(2) I/O errors after a successful open
-    and returns 0, applying partial or built-in default limits instead of refusing with config-unreadable."""
+    """Defect class (#2405, F5): driver_scope_load_config ignores read(2) I/O errors after a successful open,
+    blocks on a FIFO, or applies partial or built-in default limits instead of refusing with config-unreadable."""
     home, xdg = tmp_path / "home", tmp_path / "xdg"
     cfg_dir = xdg / "machinery"
     cfg_dir.mkdir(parents=True)
     cfg_file = cfg_dir / "driver-scope.env"
-    env = {"PATH": os.defpath, "HOME": str(home), "XDG_CONFIG_HOME": str(xdg)}
+    env = {"PATH": os.defpath, "HOME": str(home), "LU_PYTHON": sys.executable, "XDG_CONFIG_HOME": str(xdg)}
 
     if case == "valid-no-trailing-newline":
         cfg_file.write_text(
@@ -1521,22 +1532,25 @@ def test_driver_scope_refuses_config_io_error_after_successful_open(tmp_path: Pa
     elif case == "kernel-eio-after-open":
         # /proc/self/mem is a readable regular file whose open(2) succeeds and read(2) fails with EIO.
         cfg_file.symlink_to("/proc/self/mem")
+    elif case == "fifo-non-regular":
+        os.mkfifo(cfg_file)
     else:
         cfg_file.write_text(
             "LU_DRIVER_MEMORY_HIGH=1073741824\nLU_DRIVER_MEMORY_MAX=2147483648\n",
             encoding="utf-8",
         )
-        fake_bin = tmp_path / "fake-bin"
-        fake_bin.mkdir()
-        fake_cat = fake_bin / "cat"
-        fake_cat.write_text(
-            "#!/usr/bin/env bash\n"
-            "printf 'LU_DRIVER_MEMORY_HIGH=1073741824\\n'\n"
-            "exit 1\n",
+        # Wrapper interpreter simulating a mid-read I/O failure after emitting one valid line.
+        failing_py = tmp_path / "failing-python"
+        failing_py.write_text(
+            f"#!{sys.executable}\n"
+            "import sys\n"
+            "sys.stdout.write('LU_DRIVER_MEMORY_HIGH=1073741824\\n')\n"
+            "sys.stdout.flush()\n"
+            "raise SystemExit(1)\n",
             encoding="utf-8",
         )
-        fake_cat.chmod(0o755)
-        env["PATH"] = f"{fake_bin}:{os.defpath}"
+        failing_py.chmod(0o755)
+        env["LU_PYTHON"] = str(failing_py)
 
     script = (
         f'. {shlex.quote(str(machinery_path("lib/driver_scope.sh")))}; '

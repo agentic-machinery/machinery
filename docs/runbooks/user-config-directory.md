@@ -4,9 +4,10 @@ Machinery reads its private per-user configuration from the `machinery` director
 config root: `$XDG_CONFIG_HOME` when it is an absolute path, else `$HOME/.config`. The old directory
 name, `learn-ukrainian`, is a read fallback for one release. The next release drops it.
 
-The Python readers share `lu_machinery/common/user_config.py`. The launcher's
-`driver-scope.env` reader mirrors the same rule in bash, the project-state
-reporter unit asserts either settings file and loads `machinery/` last with
+The Python readers and the launcher's `driver-scope.env` reader share
+`lu_machinery/common/user_config.py` (invoked via `LU_PYTHON` from
+`lu_machinery/lib/driver_scope.sh`), the project-state reporter unit guards
+non-regular files before loading `learn-ukrainian/` then `machinery/` with
 native systemd `EnvironmentFile=` syntax, and the AGY and native read-only
 worker boundaries mask both directories (including symlink targets and absent
 entries on read-only config roots).

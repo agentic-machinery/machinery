@@ -47,8 +47,8 @@ settings file `~/.config/machinery/machinery.env` and does not start
 without it. For one release the unit also accepts the file in the old
 `~/.config/learn-ukrainian` directory; when both exist, a value set in the
 machinery file wins, native systemd `EnvironmentFile=` syntax is preserved,
-and any present settings file that cannot be read or decoded as valid UTF-8
-without NUL, BOM, or Unicode noncharacters stops the start
+and any present settings file that is empty, non-regular, unreadable, or not
+valid UTF-8 without NUL, BOM, or Unicode noncharacters stops the start
 ([user config directory](user-config-directory.md)). Set at least:
 
 ```bash
