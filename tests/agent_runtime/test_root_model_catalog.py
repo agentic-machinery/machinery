@@ -12,6 +12,7 @@ from pathlib import Path
 import pytest
 
 from lu_machinery.agent_runtime.registry import AGENTS
+from lu_machinery.common.repo_root import machinery_path
 from lu_machinery.dispatcher import checks
 from lu_machinery.review.model_catalog import (
     ModelCatalogError,
@@ -341,7 +342,7 @@ def test_recon_models_consult_but_never_review():
     assert codex["model_id"] == CURRENT_SOL
     assert codex["escalate_model_id"] == CURRENT_SOL
     assert codex["cto"]["model_id"] == "gpt-6.3-astra"
-    launcher = Path(__file__).resolve().parents[2] / "lu_machinery/launchers/codex.sh"
+    launcher = machinery_path("launchers/codex.sh")
     driver = subprocess.run(
         [
             "bash", "-c",
