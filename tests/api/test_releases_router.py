@@ -170,6 +170,9 @@ def test_monitor_switches_pipeline_to_selected_release(release_monitor):
     page = client.get("/releases")
     assert page.status_code == 200
     assert '<a href="/releases" aria-current="page">Releases</a>' in page.text
+    shared_script = '<script src="/machinery.js"></script>'
+    assert page.text.count(shared_script) == 1
+    assert page.text.index(shared_script) < page.text.index('<link rel="stylesheet" href="/machinery.css">')
     data = client.get("/api/releases/v1").json()
     browser_test = subprocess.run(
         ["node", "-e", r"""
@@ -188,13 +191,11 @@ elements["release-picker"] = {
 };
 const scripts = html.split('<script src="/machinery.js"></script>')[1].split("<script>")[1].split("</script>")[0];
 const requested = [];
-let chromeInitialized = false;
 const fetchJson = async url => { requested.push(url); return {data}; };
 async function checkPage() {
   const run = new Function("Machinery", "document", scripts);
-  run({...machinery, fetchJson, initChrome: () => { chromeInitialized = true; }}, {getElementById: id => elements[id]});
+  run({...machinery, fetchJson}, {getElementById: id => elements[id]});
   await new Promise(resolve => setImmediate(resolve));
-  assert.equal(chromeInitialized, true);
   assert.deepEqual(requested, ["/api/releases/v1?page=1"]);
   const row112 = elements["release-list"].innerHTML.match(/<tr\b([^>]*)><td>v0\.1\.112<\/td><td[^>]*>2026-12-10T22:35:57Z<\/td>/);
   assert.ok(row112, "expected 0.1.112 release row");
