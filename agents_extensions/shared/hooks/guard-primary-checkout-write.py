@@ -69,8 +69,9 @@ Shell values in Bash paths (issues #5404 / #8500)
 -------------------------------------------------
 Every Bash word is expanded before classification, in command order.
 ``$NAME`` / ``${NAME}`` take a value only when the variable is **known**, and
-``~`` / ``$HOME`` expand as the shell would; ``$TMPDIR`` and ``$LU_TASK_SCRATCH`` take the
-hook's own value when it is an absolute path (#2111). Quoted or backslash-escaped ``$``/``~``
+``~`` / ``$HOME`` expand as the shell would; ``$TMPDIR``, ``$LU_TASK_SCRATCH``,
+``$LU_PYTHON`` and ``$LEARN_UKRAINIAN_PYTHON`` take the hook's own value when
+it is an absolute path (#2111, #2506). Quoted or backslash-escaped ``$``/``~``
 stay literal.
 
 A variable is KNOWN only when its last assignment before the use is an
@@ -98,9 +99,13 @@ one literal value in the whole command.
 A path containing any unknown expansion is BLOCKED as
 ``unresolved_shell_variable``: the unknown value may be absolute, empty or hold
 ``..``, so no literal prefix proves it stays out of the primary. ``git -C``
-directories and git pathspecs follow the same rule. Inherited variables that the
-command never assigns (other than ``HOME``, ``TMPDIR`` and ``LU_TASK_SCRATCH``) are
-unknown too.
+directories and git pathspecs follow the same rule. A command whose executable
+word is unresolved (or a dynamic pattern/empty expansion) and whose arguments
+may reach a protected primary-checkout path is BLOCKED as
+``unresolved_executable_word``, naming the unresolved variable (#2506).
+Inherited variables that the command never assigns (other than ``HOME``,
+``TMPDIR``, ``LU_TASK_SCRATCH``, ``LU_PYTHON`` and ``LEARN_UKRAINIAN_PYTHON``)
+are unknown too.
 
 ANSI-C quoting is refused, not decoded (#10633). This guard does not model how
 Bash expands ``$'...'`` escapes, so a Bash command holding an unquoted marker
@@ -810,11 +815,12 @@ def _tokenize(command: str) -> list[str]:
 # ---------------------------------------------------------------------------
 
 # Variables the guard reads from its own environment while the command never binds them:
-# ``HOME`` as the shell would, and the session's temp roots (#2111) only as absolute paths.
+# ``HOME`` as the shell would, the session's temp roots (#2111), and the documented
+# interpreter variables (#2506), each only as an absolute path (except ``HOME``).
 # Only the hook's own shell inherits them; a nested script (``sh -c``, ``eval``, ``find -exec``,
 # ``xargs``) may run under rebound values, so there they are unknown. The containment check
-# still decides every expanded path.
-_INHERITED_VARIABLES = ("HOME", "TMPDIR", "LU_TASK_SCRATCH")
+# still decides every expanded path, and a resolved executable still goes through the writer checks.
+_INHERITED_VARIABLES = ("HOME", "TMPDIR", "LU_TASK_SCRATCH", "LU_PYTHON", "LEARN_UKRAINIAN_PYTHON")
 _VAR_REF_RE = re.compile(r"\$(?:([A-Za-z_][A-Za-z0-9_]*)|\{([A-Za-z_][A-Za-z0-9_]*)\})")
 # ``NAME=``, ``NAME+=`` and ``NAME[i]=`` (group 2 subscript, group 3 ``+``).
 _ASSIGN_RE = re.compile(r"([A-Za-z_][A-Za-z0-9_]*)(\[[^\]]*\])?(\+?)=", re.DOTALL)
@@ -862,6 +868,7 @@ class ShellWord(str):
     base: str | None
     decision_reason: str | None
     shell_redirect: bool
+    unresolved_executable: str | None
 
     def __new__(
         cls,
@@ -876,6 +883,7 @@ class ShellWord(str):
         word.base = None
         word.decision_reason = None
         word.shell_redirect = shell_redirect
+        word.unresolved_executable = None
         return word
 
     def tail(self, start: int) -> ShellWord:
@@ -898,12 +906,14 @@ class ShellSegment(list):
         refusal: Optional[str] = None,  # noqa: UP045 - Python 3.9 parser
         *,
         simple_command: bool = False,
+        header_segment: bool = False,
     ) -> None:
         super().__init__(words)
         self.scope = scope
         self.prev_op = prev_op
         self.next_op = next_op
         self.simple_command = simple_command
+        self.header_segment = header_segment
         # The command may have bound ``UV_WORKING_DIR`` or ``UV_ENV_FILE`` before this segment runs.
         self.uv_dir_bound = uv_dir_bound
         self.uv_env_file_bound = uv_env_file_bound
@@ -984,8 +994,9 @@ class _Expander:
         self.bindings: Bindings = {}
         self.values: dict[str, set[str]] = {}
         self.tainted: set[str] = set()
-        self.frames: list[str] = []  # "paren" | "compound" | "case"
+        self.frames: list[str] = []  # "paren:N" | "compound" | "case:pattern" | "case:body"
         self.paren_serial = 0
+        self.case_pattern_parens: set[str] = set()  # paren frames opened as POSIX ``case x in (pat)``
         self.poisoned = False  # unbalanced scope: nothing after is unconditional
         self.ifs_changed = False  # unquoted values may split anywhere: none is known
         self.assigned: Optional[set[str]] = None  # noqa: UP045
@@ -995,6 +1006,7 @@ class _Expander:
         self.uv_dir_bound = False  # the segment being built may see a bound UV_WORKING_DIR
         self.uv_env_file_bound = False  # ... or a bound UV_ENV_FILE
         self.timed = False  # the segment being built started with a ``time`` the expander removed
+        self.header_segment = False  # the segment is a ``for``/``select``/``case`` header or pattern
         self.refusal: Optional[str] = None  # noqa: UP045 - why that segment is undecidable
         if first is not None:
             self.first_opaque = first.opaque_seen
@@ -1076,15 +1088,26 @@ class _Expander:
 
     # -- scope tracking ------------------------------------------------------
 
-    def _operator(self, op: str) -> None:
+    def _operator(self, op: str, *, case_pattern_paren: bool = False) -> None:
         if op == "(":
             self.paren_serial += 1
-            self.frames.append(f"paren:{self.paren_serial}")
+            frame = f"paren:{self.paren_serial}"
+            self.frames.append(frame)
+            if case_pattern_paren:
+                self.case_pattern_parens.add(frame)
         elif op == ")":
             if self.frames and self.frames[-1].startswith("paren:"):
-                self.frames.pop()
-            elif not self.frames or self.frames[-1] != "case":  # ``pattern)`` is fine
+                frame = self.frames.pop()
+                if frame in self.case_pattern_parens:
+                    self.case_pattern_parens.discard(frame)
+                    if self.frames and self.frames[-1] == "case:pattern":
+                        self.frames[-1] = "case:body"
+            elif self.frames and self.frames[-1] in ("case:pattern", "case:body"):  # ``pattern)`` is fine
+                self.frames[-1] = "case:body"
+            else:
                 self.poisoned = True
+        elif op == ";;" and self.frames and self.frames[-1] == "case:body":
+            self.frames[-1] = "case:pattern"
 
     def _strip_reserved(self, tokens: list[str]) -> tuple[list[str], str]:
         """Drop leading reserved words (tracking scope); return rest + loop header."""
@@ -1094,11 +1117,11 @@ class _Expander:
         while i < len(tokens):
             tok = tokens[i]
             if tok in _COMPOUND_OPENERS:
-                self.frames.append("case" if tok == "case" else "compound")
-                if tok in ("for", "select"):
+                self.frames.append("case:pattern" if tok == "case" else "compound")
+                if tok in ("for", "select", "case"):
                     header = tok
             elif tok in _COMPOUND_CLOSERS:
-                if self.frames and self.frames[-1] in ("compound", "case"):
+                if self.frames and self.frames[-1] in ("compound", "case:pattern", "case:body"):
                     self.frames.pop()
                 else:
                     self.poisoned = True
@@ -1130,6 +1153,7 @@ class _Expander:
         self.uv_dir_bound = self._bound("UV_WORKING_DIR")
         # ``UV_ENV_FILE`` names a dotenv file a nested uv reads ``UV_WORKING_DIR`` from.
         self.uv_env_file_bound = self._bound("UV_ENV_FILE")
+        self.header_segment = bool(header) or (bool(self.frames) and self.frames[-1] == "case:pattern")
         self.refusal = None
         if not body:
             return []
@@ -1155,19 +1179,29 @@ class _Expander:
         words = [self._expand(tok, eval_arg=cmd == "eval" and i > cmd_index) for i, tok in enumerate(body)]
         if self.timed:
             self.refusal = _timed_refusal(words)
-        if header:
+        if header in ("for", "select"):
             self._forget_leading_names(body)
         for tok in body[:lead]:  # ``S=x cmd``: cmd's environment, never a binding
             self._forget(_ASSIGN_RE.match(tok).group(1))
         if any(frame.startswith("paren:") for frame in self.frames):
             self._forget_leading_names(body[lead:])
-        self._command_effects(body, unconditional=unconditional)
+        self._command_effects(body, words, unconditional=unconditional)
         return words
 
-    def _command_effects(self, body: list[str], *, unconditional: bool) -> None:
+    def _command_effects(self, body: list[str], words: list[ShellWord], *, unconditional: bool) -> None:
         cmd, idx = _command_word(body)
         args = body[idx + 1 :]
         if idx < len(body) and _DYNAMIC_NAME_RE.search(body[idx]):
+            expanded = words[idx] if idx < len(words) else None
+            if (
+                expanded is not None
+                and expanded.unresolved_at is None
+                and expanded.startswith("/")
+                and _PATTERN_RE.search(expanded) is None
+            ):
+                # A resolved absolute path runs an external binary in a child process;
+                # it cannot invoke a shell builtin or mutate parent shell variables (#2506).
+                return
             # ``E=export; command $E X=1``: the raw command word is an expansion or a
             # pattern, so it may name ``export``, ``source`` or any builtin that binds.
             self._opaque()
@@ -1209,6 +1243,13 @@ class _Expander:
                 # Reserved words and compound frames can defer or repeat this command.
                 simple_command = not self.frames and not self.poisoned
                 words = self._segment(current, prev_op, tok)
+                case_pattern_paren = (
+                    tok == "("
+                    and bool(self.frames)
+                    and self.frames[-1] == "case:pattern"
+                    and bool(current)
+                    and not current[-1].endswith("$")
+                )
                 if words:
                     scope = tuple(int(frame.split(":", 1)[1]) for frame in self.frames if frame.startswith("paren:"))
                     segments.append(
@@ -1221,12 +1262,17 @@ class _Expander:
                             self.uv_env_file_bound,
                             self.refusal,
                             simple_command=simple_command and not self.frames and len(words) == len(current),
+                            header_segment=self.header_segment,
                         )
                     )
                 current = []
+                self._operator(tok, case_pattern_paren=case_pattern_paren)
+                prev_op = tok
+                continue
             elif tok == "\n" and prev_op in _CONTINUING_OPS:
                 continue
-            self._operator(tok)
+            case_pattern_paren = tok == "(" and bool(self.frames) and self.frames[-1] == "case:pattern"
+            self._operator(tok, case_pattern_paren=case_pattern_paren)
             prev_op = tok
         return segments
 
@@ -2392,6 +2438,128 @@ def _trap_coproc_script(segment: list[str]) -> str | None:
     return shlex.join(args)
 
 
+def _unresolved_token(word: str) -> str:
+    """First unresolved shell expansion in ``word``, for refusal messages (#2506)."""
+    at = getattr(word, "unresolved_at", None)
+    text = str(word)
+    if at is None:
+        return getattr(word, "raw", "") or text or '""'
+    tail = text[at:]
+    if tail.startswith("${"):
+        depth = 0
+        for idx, char in enumerate(tail):
+            if char == "{":
+                depth += 1
+            elif char == "}":
+                depth -= 1
+                if depth == 0:
+                    return tail[: idx + 1]
+        return tail
+    if tail.startswith("$(") or tail == "$":
+        return "$(...)"
+    match = _VAR_REF_RE.match(tail)
+    if match:
+        return match.group(0)
+    if tail.startswith("$") and len(tail) >= 2 and tail[1] in "0123456789@#?*$-!":
+        return tail[:2]
+    if tail.startswith("~"):
+        return "~"
+    return tail or text
+
+
+def _unresolved_exec_token(segment: list[str]) -> str | None:
+    """Unresolved or dynamic executable label for a redirect-stripped segment, else None (#2506)."""
+    walk = _command_walk(segment)
+    if walk.undecidable is not None or walk.index >= len(segment):
+        return None
+    cmd_word = segment[walk.index]
+    if getattr(cmd_word, "unresolved_at", None) is not None:
+        return _unresolved_token(cmd_word)
+    if _PATTERN_RE.search(str(cmd_word)) is not None:
+        return str(cmd_word)
+    if not str(cmd_word) and getattr(cmd_word, "raw", "") and walk.index + 1 < len(segment):
+        return getattr(cmd_word, "raw", "")
+    return None
+
+
+def _unresolved_exec_args(args: list[str], exec_token: str) -> list[ShellWord]:
+    """Candidate path arguments passed to an unresolved executable word (#2506)."""
+    raw_candidates: list[str] = []
+    options_done = False
+    for arg in args:
+        text = str(arg)
+        if not text:
+            continue
+        if not options_done and text == "--":
+            options_done = True
+            continue
+        if options_done or not text.startswith("-"):
+            raw_candidates.append(arg)
+            if "=" in text:
+                eq = text.index("=")
+                value = arg.tail(eq + 1) if isinstance(arg, ShellWord) else text[eq + 1 :]
+                if value:
+                    raw_candidates.append(value)
+        elif text == "-":
+            continue
+        elif text.startswith("--"):
+            if "=" in text:
+                eq = text.index("=")
+                value = arg.tail(eq + 1) if isinstance(arg, ShellWord) else text[eq + 1 :]
+                if value:
+                    raw_candidates.append(value)
+            elif getattr(arg, "unresolved_at", None) is not None:
+                raw_candidates.append(arg)
+        else:
+            if getattr(arg, "unresolved_at", None) is not None:
+                raw_candidates.append(arg)
+            else:
+                for match in re.finditer(r"(?:^|[ \t\n]|=|>|-[A-Za-z]+)(/[^ \t\n]+)", text):
+                    raw_candidates.append(ShellWord(match.group(1), None, getattr(arg, "raw", text)))
+                rel_match = re.match(r"-[A-Za-z]+(\.{1,2}/.+)", text)
+                if rel_match:
+                    raw_candidates.append(
+                        arg.tail(rel_match.start(1)) if isinstance(arg, ShellWord) else rel_match.group(1)
+                    )
+                if len(text) > 2 and ("/" in text or "." in text):
+                    raw_candidates.append(arg.tail(2) if isinstance(arg, ShellWord) else text[2:])
+                    if len(text) > 3 and text[1:3].isalpha():
+                        raw_candidates.append(arg.tail(3) if isinstance(arg, ShellWord) else text[3:])
+    out: list[ShellWord] = []
+    for candidate in raw_candidates:
+        words: list[str] = [candidate]
+        cand_text = str(candidate)
+        for match in re.finditer(r"(?:^|[ \t\n]|=|>|-[A-Za-z]+)(/[^ \t\n]+)", cand_text):
+            words.append(
+                ShellWord(
+                    match.group(1),
+                    0 if getattr(candidate, "unresolved_at", None) is not None else None,
+                    getattr(candidate, "raw", cand_text),
+                )
+            )
+        if any(char in " \t\n" for char in cand_text):
+            words.extend(
+                ShellWord(
+                    part,
+                    0 if getattr(candidate, "unresolved_at", None) is not None else None,
+                    getattr(candidate, "raw", cand_text),
+                )
+                for part in re.split(r"[ \t\n]+", cand_text)
+                if part
+            )
+        for item in words:
+            if not str(item) or (not options_done and str(item) == "-"):
+                continue
+            word = (
+                ShellWord(str(item), item.unresolved_at, item.raw)
+                if isinstance(item, ShellWord)
+                else ShellWord(str(item))
+            )
+            word.unresolved_executable = exec_token
+            out.append(word)
+    return out
+
+
 def _writer_targets(
     segment: list[str],
     *,
@@ -2401,6 +2569,7 @@ def _writer_targets(
     depth: int,
     uv_env: str | None = None,
     template: bool = False,
+    skip_unresolved_exec: bool = False,
 ) -> list[str]:
     """Targets of the writer in one expanded segment, including exec wrappers.
 
@@ -2424,6 +2593,7 @@ def _writer_targets(
         and getattr(segment, "next_op", None) != "("  # ``tar tf A @(x)``: an extended glob
         and "TAR_OPTIONS" not in os.environ
     )
+    header_segment = getattr(segment, "header_segment", False)
     targets = _redirect_targets(segment)
     for target in targets:
         if isinstance(target, ShellWord):
@@ -2441,7 +2611,14 @@ def _writer_targets(
     if refused is not None:
         raise _UndecidableWrapper(refused)
     cmd, idx = _command_word(segment)
-    if cmd == "tar" and idx == 0 and tar_environment_fixed and _tar_lists_only(segment[1:]):
+    exec_token = (
+        None
+        if skip_unresolved_exec or main_root is None or header_segment
+        else _unresolved_exec_token(segment)
+    )
+    if exec_token is not None:
+        targets.extend(_unresolved_exec_args(segment[idx + 1 :], exec_token))
+    elif cmd == "tar" and idx == 0 and tar_environment_fixed and _tar_lists_only(segment[1:]):
         pass  # List mode reads the archive and writes nothing; -x/-c/-r/-u/-A stay below.
     elif cmd in _LONG_TAIL_WRITERS:
         targets.extend(_long_tail_targets(segment[idx + 1 :], cmd))
@@ -2772,21 +2949,57 @@ def bash_write_targets(
         return [unknown]
     targets: list[str] = []
     pipeline: list[str] = []
+    # Track ``$(...)`` continuations per paren scope: ``$(echo tee) AGENTS.md`` keeps
+    # ``AGENTS.md`` attached to the unresolved executable, while ``rg $(echo x) $F AGENTS.md``
+    # keeps trailing words attached to the resolved command ``rg`` (#2506).
+    pending_cmd: dict[tuple[int, ...], tuple[str, str | None]] = {}
     for segment, effective_cwd, shell_cwd in _segments_with_cwd(command, cwd, uv_env, inherit=depth == 0):
         if segment.prev_op not in {"|", "|&"}:
             pipeline = []
         pipeline.extend(segment)
-        segment_targets = _writer_targets(
-            segment,
-            cwd=effective_cwd,
-            redirect_cwd=shell_cwd,
-            main_root=main_root,
-            depth=depth,
-            uv_env=segment.command_uv_env,
-        )
+        pending = pending_cmd.get(segment.scope) if segment.prev_op == ")" else None
+        if pending is None or segment.next_op != "(":
+            pending_cmd.pop(segment.scope, None)
+
+        if pending is not None and pending[0] == "unresolved" and main_root is not None:
+            segment_targets = _redirect_targets(segment)
+            for target in segment_targets:
+                if isinstance(target, ShellWord):
+                    target.base = shell_cwd
+                    if shell_cwd is None and not Path(target).is_absolute():
+                        target.decision_reason = "undecidable_write_target_after_cd"
+            tail_argv = _without_redirects(segment)
+            if pending[1] is not None:
+                segment_targets.extend(_unresolved_exec_args(tail_argv, pending[1]))
+        else:
+            segment_targets = _writer_targets(
+                segment,
+                cwd=effective_cwd,
+                redirect_cwd=shell_cwd,
+                main_root=main_root,
+                depth=depth,
+                uv_env=segment.command_uv_env,
+                skip_unresolved_exec=pending is not None and pending[0] == "resolved",
+            )
+            if (
+                pending is None
+                and main_root is not None
+                and segment.next_op == "("
+                and not getattr(segment, "header_segment", False)
+            ):
+                argv = _without_redirects(segment)
+                exec_token = _unresolved_exec_token(argv)
+                if exec_token is not None:
+                    pending_cmd[segment.scope] = ("unresolved", exec_token)
+                elif argv and (
+                    (str(argv[-1]).endswith("$") and getattr(argv[-1], "unresolved_at", None) is not None)
+                    or (segment and str(segment[-1]) in {"<", ">"} and getattr(segment[-1], "shell_redirect", False))
+                ):
+                    pending_cmd[segment.scope] = ("resolved", None)
         template = _xargs_template(segment)
+        xargs_unresolved = _unresolved_exec_token(template) if (template and main_root is not None) else None
         if (
-            _xargs_writer(template)
+            (_xargs_writer(template) or xargs_unresolved is not None)
             and main_root is not None
             and (
                 _names_primary_literal(".", effective_cwd or "/", main_root)
@@ -2799,6 +3012,8 @@ def bash_write_targets(
         ):
             unknown = ShellWord("xargs stdin write target")
             unknown.decision_reason = "undecidable_xargs_stdin_target"
+            if xargs_unresolved is not None:
+                unknown.unresolved_executable = xargs_unresolved
             segment_targets.append(unknown)
         if template:
             segment_targets.extend(
@@ -3880,6 +4095,18 @@ def _main(payload: dict | None) -> int:
 
     for raw, decision in decisions:
         if not decision.allowed:
+            exec_token = getattr(raw, "unresolved_executable", None)
+            if exec_token is not None:
+                sys.stderr.write(
+                    f"BLOCKED by guard-primary-checkout-write: cannot resolve the command executable "
+                    f"'{exec_token}' for {tool_name} while its argument '{_label(raw)}' may reach a "
+                    f"protected primary checkout [unresolved_executable_word].\n\n"
+                    "Use a literal command name, a documented interpreter variable "
+                    "($LU_PYTHON / $LEARN_UKRAINIAN_PYTHON), or run inside a dispatch worktree.\n"
+                    "Hook source: agents_extensions/shared/hooks/"
+                    "guard-primary-checkout-write.py\n"
+                )
+                return 2
             if isinstance(decision, (_UnresolvedWrite, _UndecidableWrite)):
                 sys.stderr.write(
                     f"BLOCKED by guard-primary-checkout-write: cannot resolve the write target "
