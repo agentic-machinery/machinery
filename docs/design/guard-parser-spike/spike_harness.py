@@ -2031,13 +2031,16 @@ def _run_shfmt_json(shfmt_bin: str, raw: bytes, *, timeout: float = 2.0) -> dict
             reason="malformed_json_inconclusive",
             parse_error=str(exc),
         )
-    if not isinstance(ast, dict) or (ast.get("Stmts") is not None and not isinstance(ast.get("Stmts"), list)):
+    stmts = ast.get("Stmts") if isinstance(ast, dict) else None
+    if not isinstance(ast, dict) or (
+        stmts is not None and (not isinstance(stmts, list) or any(not isinstance(stmt, dict) for stmt in stmts))
+    ):
         return PolicyOutcome(
             parse_ok=False,
             parse_status="parser_exec_error",
             decision="inconclusive",
             reason="malformed_json_inconclusive",
-            parse_error="unexpected JSON root or Stmts type",
+            parse_error="expected a JSON object with Stmts absent, null, or a list of objects",
         )
     return ast
 
@@ -2848,6 +2851,9 @@ def main() -> int:
         shfmt_ver = _run_argv([args.shfmt_bin, "--version"], check=True).stdout.decode("utf-8", errors="replace").strip()
     except (OSError, subprocess.SubprocessError) as exc:
         print(f"ERROR: failed to query binary version: {exc}", file=sys.stderr)
+        return 2
+    if not shfmt_ver:
+        print("ERROR: shfmt --version returned no version.", file=sys.stderr)
         return 2
 
     rows: list[dict[str, Any]] = []
