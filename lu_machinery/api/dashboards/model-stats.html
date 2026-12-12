@@ -5,6 +5,7 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Model statistics — Machinery</title>
 <link rel="icon" href="data:,">
+<script src="/machinery.js"></script>
 <link rel="stylesheet" href="/machinery.css">
 <style>
   :root {
@@ -128,7 +129,7 @@
     </div>
     <div class="header-utils">
       <nav class="sites" id="machinery-sites" aria-label="Sites"></nav>
-      <button type="button" class="theme-toggle" id="theme-toggle">Theme: Auto</button>
+      <div id="theme-toggle"></div>
     </div>
   </div>
   <div class="header-nav">
@@ -321,10 +322,8 @@
     <details><summary>What the records can tell you</summary><div id="limits" class="note"></div></details>
     <p class="note" id="idle"></p></section>
 </main>
-<script src="/machinery.js"></script>
 <script>
 "use strict";
-Machinery.initChrome();
 const $ = (id) => document.getElementById(id);
 const esc = (v) => String(v ?? "").replace(/[&<>"']/g, (c) => ({"&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;"}[c]));
 const LOW = '<span class="low">Low sample</span>';

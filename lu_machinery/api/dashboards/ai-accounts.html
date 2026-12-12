@@ -5,6 +5,7 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Machinery — AI Accounts</title>
 <link rel="icon" href="data:,">
+<script src="/machinery.js"></script>
 <link rel="stylesheet" href="/machinery.css">
 </head>
 <body>
@@ -14,8 +15,8 @@
     <div class="title"><h1>AI Accounts</h1></div>
     <div class="header-utils">
       <nav class="sites" id="machinery-sites" aria-label="Sites"></nav>
-      <button type="button" class="theme-toggle" id="theme-toggle">Theme: Auto</button>
-      <button type="button" class="theme-toggle" id="refresh-accounts">Refresh</button>
+      <div id="theme-toggle"></div>
+      <button type="button" class="retry" id="refresh-accounts">Refresh</button>
     </div>
   </div>
   <div class="header-nav">
@@ -39,7 +40,6 @@
     <div id="usage"></div>
   </section>
 </main>
-<script src="/machinery.js"></script>
 <script>
 "use strict";
 const {escapeHtml, fetchJson, plainAge, table, td, text, utc} = Machinery;

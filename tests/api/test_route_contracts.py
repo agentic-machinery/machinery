@@ -436,7 +436,9 @@ def test_machinery_split_pages_contracts_shared_assets_and_scoped_reads():
     for filename, allowed in expected_apis.items():
         text = (dashboards / filename).read_text(encoding="utf-8")
         assert '<link rel="stylesheet" href="/machinery.css">' in text, filename
-        assert '<script src="/machinery.js"></script>' in text, filename
+        chrome_script = '<script src="/machinery.js"></script>'
+        assert text.count(chrome_script) == 1, filename
+        assert text.index(chrome_script) < text.index('<link rel="stylesheet" href="/machinery.css">'), filename
         assert 'class="skip" href="#main"' in text, filename
         assert '<main id="main" tabindex="-1">' in text, filename
         assert 'id="machinery-nav"' in text, filename

@@ -6,7 +6,7 @@
   const OPTIONAL_WAIT_MS = 1500;
   const RETRY_LIMIT = 10;
   const THEME_KEY = "machinery-theme";
-  const THEMES = ["auto", "light", "dark"];
+  const THEMES = {auto: "System", light: "Light", dark: "Dark"};
   const HEADROOM_MATERIAL_PCT = 10;
   const HEADROOM_URGENT_DAYS = 3;
   const HEADROOM_URGENT_S = HEADROOM_URGENT_DAYS * 86400;
@@ -62,40 +62,50 @@
 
   function readStoredTheme() {
     try {
-      const saved = typeof localStorage === "object" && localStorage ? localStorage.getItem(THEME_KEY) : null;
-      return THEMES.includes(saved) ? saved : "auto";
+      const saved = localStorage.getItem(THEME_KEY);
+      return {mode: Object.hasOwn(THEMES, saved) ? saved : "auto", saved: true};
     } catch {
-      return "auto";
+      return {mode: "auto", saved: false};
     }
   }
 
   function writeStoredTheme(mode) {
     try {
-      if (typeof localStorage !== "object" || !localStorage) return;
       if (mode === "auto") localStorage.removeItem(THEME_KEY);
       else localStorage.setItem(THEME_KEY, mode);
+      return true;
     } catch {
-      // Storage unavailable (private mode or restricted iframe); keep in-memory state.
+      return false;
     }
   }
 
   function applyTheme(mode) {
-    const valid = THEMES.includes(mode) ? mode : "auto";
-    const docEl = typeof document === "object" && document ? document.documentElement : null;
-    if (docEl && docEl.dataset) {
-      if (valid === "auto") delete docEl.dataset.theme;
-      else docEl.dataset.theme = valid;
+    // With no override, the stylesheet follows live changes to prefers-color-scheme.
+    if (mode === "auto") delete document.documentElement.dataset.theme;
+    else document.documentElement.dataset.theme = mode;
+  }
+
+  function mountTheme(preference) {
+    const control = document.getElementById("theme-toggle");
+    if (!control) return;
+    control.innerHTML = '<div class="theme-options" role="group" aria-label="Color theme">'
+      + Object.entries(THEMES).map(([mode, label]) =>
+        `<button type="button" data-mode="${mode}">${label}</button>`).join("")
+      + '</div><span class="theme-memory muted" role="status"></span>';
+    const buttons = control.querySelectorAll("button");
+    const memory = control.querySelector(".theme-memory");
+    function paint() {
+      for (const button of buttons) button.setAttribute("aria-pressed", String(button.dataset.mode === preference.mode));
+      const notice = preference.saved ? "" : "Storage unavailable. Theme applies to this page.";
+      if (memory.textContent !== notice) memory.textContent = notice;
     }
-    const button = typeof document === "object" && document && document.getElementById
-      ? document.getElementById("theme-toggle") : null;
-    if (button) {
-      const label = valid === "auto" ? "Auto" : valid === "light" ? "Light" : "Dark";
-      const next = THEMES[(THEMES.indexOf(valid) + 1) % THEMES.length];
-      button.textContent = `Theme: ${label}`;
-      button.dataset.themeMode = valid;
-      button.setAttribute("aria-label", `Color theme: ${label}. Switch to ${next}`);
-    }
-    return valid;
+    for (const button of buttons) button.addEventListener("click", () => {
+      preference.mode = button.dataset.mode;
+      preference.saved = writeStoredTheme(preference.mode);
+      applyTheme(preference.mode);
+      paint();
+    });
+    paint();
   }
 
   function renderVersion(version, repository) {
@@ -123,7 +133,7 @@
   const GITHUB_ISSUE_URL = /^https:\/\/github\.com\/[A-Za-z0-9-]{1,39}\/[A-Za-z0-9._-]{1,100}\/issues\/[1-9][0-9]{0,9}$/;
 
   function ownerWaitBlocks(blocks) {
-    if (!blocks || typeof blocks !== "object") return "";
+    if (!blocks || typeof blocks !== "object") return "Details withheld";
     const parts = [];
     for (const id of Array.isArray(blocks.items) ? blocks.items : []) parts.push(escapeHtml(id));
     for (const ref of Array.isArray(blocks.public) ? blocks.public : []) {
@@ -134,25 +144,52 @@
     }
     const hidden = Number.isInteger(blocks.private_count) && blocks.private_count > 0 ? blocks.private_count : 0;
     if (hidden) parts.push(`${hidden} private`);
-    return parts.length ? ` · blocks ${parts.join(", ")}` : "";
+    return parts.length ? parts.join(", ") : "Details withheld";
   }
 
-  // state: "ready" with an API reading, "refused" for a 401/403, anything else is unavailable.
-  // An empty feed collapses to one line; a failure never reads as "nothing waiting".
-  function renderOwnerWaits(state, data, now = Date.now()) {
-    const heading = '<h2 id="owner-waits-title">Needs the owner</h2>';
-    if (state === "refused") return `${heading}<p class="muted">Not permitted in this view.</p>`;
-    if (state !== "ready" || !data || data.availability !== "available" || !Array.isArray(data.items)) {
-      return `${heading}<p class="error">Unavailable: the owner-wait list could not be read.</p>`;
-    }
-    if (!data.items.length) return '<p class="muted" id="owner-waits-title">Needs the owner: nothing is waiting.</p>';
-    const rows = data.items.map(item => {
-      const since = toDate(item && item.since);
-      const age = since ? span((now - since.getTime()) / 1000) : "—";
-      return `<li><b>${escapeHtml(item.what)}</b> <span class="muted">(${escapeHtml(item.lane)})</span>`
-        + ` · waiting ${escapeHtml(age)} since ${escapeHtml(utc(item.since))}${ownerWaitBlocks(item.blocks)}</li>`;
-    }).join("");
-    return `<h2 id="owner-waits-title">Needs the owner (${data.items.length})</h2><ol class="owner-waits">${rows}</ol>`;
+  function ownerWaitInstant(value) {
+    if (typeof value !== "string" || !/^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d{1,6})?Z$/.test(value)) return null;
+    const time = toDate(value);
+    return time && time.toISOString().slice(0, 19) === value.slice(0, 19) ? time.getTime() : null;
+  }
+
+  function ownerWaitReading(reading) {
+    const data = reading?.data;
+    if (data?.availability === "invalid_payload") return {state: "invalid"};
+    if (reading?.state === "unavailable") return {state: "unavailable"};
+    const asOf = ownerWaitInstant(data?.as_of);
+    if (data?.response_schema_version !== "owner_waits.v1" || data.availability !== "available"
+      || asOf === null || !Number.isFinite(reading.receivedAt) || asOf > reading.receivedAt
+      || !Array.isArray(data.items) || data.total !== data.items.length
+      || data.items.some(item => {
+        const since = ownerWaitInstant(item?.since);
+        return since === null || since > asOf || item.resolved_at !== null
+          || typeof item.what !== "string" || !item.what.trim() || typeof item.lane !== "string" || !item.lane.trim();
+      })) return {state: "invalid"};
+    // The v1 projection validates the complete list and orders it by since, then by ID.
+    return {reading, asOf, items: data.items, fingerprint: JSON.stringify(data.items)};
+  }
+
+  function ownerWaitClocks(sample, now) {
+    if (!sample.reading) return {state: sample.state, sourceAge: null};
+    const {reading, asOf} = sample;
+    const snapshot = panelFreshness(reading, now);
+    const headerAge = parseSnapshotSeconds(headerRaw(reading, "ageHeader", "age"));
+    const elapsed = snapshot.age === null ? 0 : snapshot.age - headerAge;
+    const sourceAge = Math.max(now - asOf, reading.receivedAt - asOf + elapsed * 1000) / 1000;
+    if (snapshot.bound === null || snapshot.age === null || !Number.isFinite(sourceAge)
+      || !["fresh", "stale"].includes(reading.state)) return {state: "invalid", sourceAge};
+    if (sourceAge > snapshot.bound) return {state: "source-stale", sourceAge};
+    if (snapshot.state === "stale") return {state: "snapshot-stale", sourceAge};
+    return {state: "fresh", sourceAge};
+  }
+
+  function renderOwnerWait(item, lead = false) {
+    const tag = lead ? "h3" : "strong";
+    return `<${tag}>${escapeHtml(item.what)}</${tag}><div class="owner-wait-meta">`
+      + `<p><b>${escapeHtml(item.lane)}</b> is waiting · <time datetime="${escapeHtml(item.since)}" data-wait-since></time>`
+      + ` <span class="muted">since ${escapeHtml(utc(item.since))}</span></p>`
+      + `<p><b>Blocks</b> · ${ownerWaitBlocks(item.blocks)}</p></div>`;
   }
 
   function mountOwnerWaits(fetchImpl = fetchJson) {
@@ -162,35 +199,116 @@
     if (!main || document.getElementById("owner-waits")) return null;
     const section = document.createElement("section");
     section.id = "owner-waits";
-    section.className = "wide owner-waits";
+    const home = document.body.hasAttribute("data-monitor-home");
+    section.className = home ? "wide owner-waits owner-waits-home" : "wide owner-waits";
     section.setAttribute("aria-labelledby", "owner-waits-title");
-    section.setAttribute("aria-live", "polite");
+    section.innerHTML = '<h2 id="owner-waits-title">Needs the owner</h2>'
+      + '<div class="owner-waits-lead"></div>'
+      + '<div class="owner-waits-evidence"><p class="owner-waits-state">Reading owner waits…</p>'
+      + '<p class="owner-waits-age muted"></p></div>'
+      + '<p class="visually-hidden" role="status"></p>'
+      + (home ? '<details id="owner-waits-list" hidden><summary></summary><ol></ol></details>'
+        : '<a class="owner-waits-link" href="/machinery#owner-waits-list" hidden>All owner waits</a>');
     main.insertBefore(section, main.firstChild);
-    async function load() {
-      try {
-        const reading = await fetchImpl(OWNER_WAITS_URL);
-        section.innerHTML = renderOwnerWaits("ready", reading && reading.data);
-      } catch (error) {
-        section.innerHTML = renderOwnerWaits(isRefusal(error) ? "refused" : "unavailable", null);
+    const lead = section.querySelector(".owner-waits-lead");
+    const status = section.querySelector(".owner-waits-state");
+    const age = section.querySelector(".owner-waits-age");
+    const live = section.querySelector("[role=status]");
+    const details = section.querySelector("details");
+    const summary = details?.querySelector("summary");
+    const list = details?.querySelector("ol");
+    const link = section.querySelector(".owner-waits-link");
+    if (details) details.open = location.hash === "#owner-waits-list";
+    let latest = {state: "loading"};
+    let confirmed = null;
+    let shown = null;
+    let busy = false;
+    let lastAnnouncement = "";
+
+    function paint() {
+      const now = Date.now();
+      const clocks = ownerWaitClocks(latest, now);
+      const changed = shown?.fingerprint !== confirmed?.fingerprint;
+      let deferred = false;
+      if (changed) {
+        const selection = document.getSelection();
+        const range = selection?.rangeCount && !selection.isCollapsed ? selection.getRangeAt(0) : null;
+        deferred = [lead, details ?? link].some(node =>
+          node.contains(document.activeElement) || range?.intersectsNode(node));
+        if (!deferred) {
+          const next = confirmed.items;
+          lead.innerHTML = next.length ? renderOwnerWait(next[0], home) : "";
+          if (home && next.length) lead.querySelector(".owner-wait-meta").insertAdjacentHTML(
+            "beforeend", '<p class="muted">Reply through the CTO.</p>');
+          const listLabel = `All owner waits (${next.length})`;
+          if (details) {
+            details.hidden = !next.length;
+            summary.textContent = listLabel;
+            list.innerHTML = next.map(item => `<li>${renderOwnerWait(item)}</li>`).join("");
+          } else {
+            link.hidden = !next.length;
+            link.textContent = listLabel;
+          }
+        }
       }
+      if (!deferred) shown = confirmed;
+      const count = shown?.items.length ?? 0;
+      const message = {
+        loading: "Reading owner waits…",
+        fresh: count ? `${count} waiting for the owner` : "Nothing is waiting for the owner.",
+        "source-stale": "Owner waits are stale. The source observation expired.",
+        "snapshot-stale": "Owner waits are stale. The HTTP snapshot expired.",
+        invalid: "Owner waits could not be verified.",
+        unavailable: "The owner-wait feed is unavailable.",
+        refused: "The current owner-wait read was refused.",
+      }[clocks.state];
+      const deferredNotice = "A newer reading is ready. It will appear when you leave the wait details.";
+      const caption = clocks.state === "fresh" ? (deferred ? deferredNotice : message)
+        : [message, count ? "Showing the last confirmed waits." : "", deferred ? deferredNotice : ""]
+          .filter(Boolean).join(" ");
+      if (status.textContent !== caption) status.textContent = caption;
+      section.dataset.waitState = clocks.state;
+      const announcement = count ? `${caption} Oldest: ${shown.items[0].what}.` : caption;
+      const announcementKey = JSON.stringify([caption, shown?.fingerprint, deferred && confirmed?.fingerprint]);
+      if (lastAnnouncement !== announcementKey) {
+        live.textContent = live.textContent === announcement ? `${announcement} Wait details updated.` : announcement;
+        lastAnnouncement = announcementKey;
+      }
+      const source = count && shown !== latest ? ownerWaitClocks(shown, now) : clocks;
+      const sourceAge = source.sourceAge;
+      const ageLabel = Number.isFinite(sourceAge)
+        ? `${count && shown !== latest ? "Last confirmed source" : "Source"} observed ${sourceAge < 60
+          ? `${Math.floor(sourceAge)} s old` : plainAge(sourceAge)}`
+        : "Source age unknown";
+      if (age.textContent !== ageLabel) age.textContent = ageLabel;
+      for (const time of section.querySelectorAll("[data-wait-since]")) {
+        const waitAge = span(sourceAge + (shown.asOf - Date.parse(time.dateTime)) / 1000);
+        if (time.textContent !== waitAge) time.textContent = waitAge;
+      }
+    }
+
+    async function load() {
+      if (busy) return;
+      busy = true;
+      try {
+        const sample = ownerWaitReading(await fetchImpl(OWNER_WAITS_URL));
+        latest = sample.asOf < confirmed?.asOf ? {state: "invalid"} : sample;
+        if (ownerWaitClocks(latest, Date.now()).state === "fresh") confirmed = latest;
+      } catch (error) {
+        latest = {state: isRefusal(error) ? "refused" : String(error).includes(": Invalid JSON") ? "invalid" : "unavailable"};
+      } finally {
+        busy = false;
+      }
+      paint();
     }
     load();
     setInterval(load, REFRESH_MS);
+    setInterval(paint, 1000);
     return section;
   }
 
-  function initChrome() {
-    if (typeof document !== "object" || !document || !document.getElementById) return;
-    let mode = applyTheme(readStoredTheme());
-    const toggle = document.getElementById("theme-toggle");
-    if (toggle && !toggle.dataset.bound && typeof toggle.addEventListener === "function") {
-      toggle.dataset.bound = "1";
-      toggle.addEventListener("click", () => {
-        mode = THEMES[(THEMES.indexOf(mode) + 1) % THEMES.length];
-        writeStoredTheme(mode);
-        applyTheme(mode);
-      });
-    }
+  function initChrome(preference) {
+    mountTheme(preference);
     loadVersion();
     mountOwnerWaits();
   }
@@ -1105,7 +1223,6 @@
     }
 
     function start() {
-      initChrome();
       bindEvents();
       refreshAll();
       setInterval(refreshAll, REFRESH_MS);
@@ -1135,11 +1252,11 @@
     DEFAULT_OPTIONAL,
     escapeHtml,
     safeHttpUrl,
-    applyTheme,
     renderVersion,
     loadVersion,
-    initChrome,
-    renderOwnerWaits,
+    ownerWaitReading,
+    ownerWaitClocks,
+    renderOwnerWait,
     mountOwnerWaits,
     fetchJson,
     toDate,
@@ -1205,4 +1322,9 @@
 
   if (typeof root === "object" && root) root.Machinery = Machinery;
   if (typeof module !== "undefined" && module.exports) module.exports = Machinery;
+  else if (typeof document === "object") {
+    const preference = readStoredTheme();
+    applyTheme(preference.mode);
+    document.addEventListener("DOMContentLoaded", () => initChrome(preference), {once: true});
+  }
 })(typeof globalThis !== "undefined" ? globalThis : this);

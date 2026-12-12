@@ -5,6 +5,7 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Releases — Machinery</title>
 <link rel="icon" href="data:,">
+<script src="/machinery.js"></script>
 <link rel="stylesheet" href="/machinery.css">
 <style>
   .release-identity { overflow-wrap: anywhere; }
@@ -25,7 +26,7 @@
     </div>
     <div class="header-utils">
       <nav class="sites" id="machinery-sites" aria-label="Sites"></nav>
-      <button type="button" class="theme-toggle" id="theme-toggle">Theme: Auto</button>
+      <div id="theme-toggle"></div>
       <div class="refresh">
         <span class="muted" id="last-refresh">Loading…</span>
         <button type="button" class="retry" id="refresh-releases">Refresh</button>
@@ -51,10 +52,9 @@
     <div id="pipeline" aria-live="polite"></div>
   </section>
 </main>
-<script src="/machinery.js"></script>
 <script>
 "use strict";
-const {escapeHtml, labelled, safeHttpUrl, fetchJson, td, text, clockUtc, plainAge, panelAgeSeconds, displayAgent, initChrome} = Machinery;
+const {escapeHtml, labelled, safeHttpUrl, fetchJson, td, text, clockUtc, plainAge, panelAgeSeconds, displayAgent} = Machinery;
 const API = "/api/releases/v1";
 const STAGES = {
   cut: "Release cut",
@@ -192,7 +192,6 @@ async function loadReleases(requestedPage) {
   }
 }
 
-initChrome();
 byId("refresh-releases").addEventListener("click", () => loadReleases(page));
 byId("newer").addEventListener("click", () => loadReleases(page - 1));
 byId("older").addEventListener("click", () => loadReleases(page + 1));

@@ -693,10 +693,12 @@ ROUTE_CONTRACTS: tuple[RouteContract, ...] = (
         "Read-only subprocess seam to the driver-state CLI configured by LU_DRIVER_STATE_CLI "
         "(`owner-wait list --json`); never imports control_plane_pg.",
         "Bounded 15 s cache of available responses (keyed by CLI metadata stamp with single-flight coalescing, "
-        "Cache-Control: no-store, age in X-Snapshot-Age-S). Unavailable CLI, DB, "
+        "Cache-Control: no-store, age in X-Snapshot-Age-S). as_of is the unchanged source observation time. "
+        "Monitor applies X-Snapshot-Stale-After-S independently to source and snapshot ages. Unavailable CLI, DB, "
         "or invalid CLI payload is never cached and returns typed availability with items [] and total null, never an empty feed.",
         ("machinery.js", "operators"),
-        "First section on every Monitor page through the shared script; driver-state render shows the same items.",
+        "Oldest decision and full list on Monitor home, compact section on other Monitor pages, via one shared refresh. "
+        "Only a fresh complete empty reading says no waits; other states keep the last confirmed waits.",
         "low; uses the shared local body-read guard (403 is shown as not permitted), read-only, no-store. The "
         "projection is allowlisted: summaries are checked at write time, private-repository refs become a count.",
         "keep as the owner-wait read contract",

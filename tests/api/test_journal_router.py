@@ -1001,13 +1001,13 @@ def test_owner_waits_outage_or_refusal_is_never_an_empty_feed(tmp_path: Path, mo
 
 
 def test_owner_waits_section_escapes_text_and_keeps_states_distinct() -> None:
-    """Defect class: HTML injection from item text, or empty, refused and unavailable rendering alike."""
+    """Defect class: HTML injection or an incomplete, stale or invalid read masquerading as fresh."""
     dashboards = Path(journal_router.__file__).with_name("dashboards")
     item = {
         "id": "C-0003",
         "lane": "<i>infra</i>",
         "what": "Approve <img src=x onerror=alert(1)>",
-        "since": "2026-11-30T09:00:00Z",
+        "since": "2026-11-30T08:18:00Z",
         "blocks": {
             "items": ["C-0002"],
             "public": [
@@ -1023,39 +1023,38 @@ def test_owner_waits_section_escapes_text_and_keeps_states_distinct() -> None:
         f"const M = require({json.dumps(str(dashboards / 'machinery.js'))});\n"
         f"const item = {json.dumps(item)};\n"
         r"""
-const now = Date.parse('2026-11-30T12:00:00Z');
-const html = M.renderOwnerWaits('ready', {availability: 'available', items: [item]}, now);
+const now = Date.parse('2026-11-30T09:00:00Z');
+const data = {response_schema_version: 'owner_waits.v1', availability: 'available',
+  as_of: '2026-11-30T08:59:40Z', total: 1, items: [item]};
+const makeReading = (overrides = {}) =>
+  ({data, state: 'fresh', receivedAt: now, ageHeader: '2', boundHeader: '60', ...overrides});
+const sample = M.ownerWaitReading(makeReading());
+assert.deepEqual(M.ownerWaitClocks(sample, now), {state: 'fresh', sourceAge: 20});
+assert.equal(M.ownerWaitClocks(sample, now + 41_000).state, 'source-stale');
+const cached = M.ownerWaitReading(makeReading({receivedAt: now + 41_000, ageHeader: '0'}));
+assert.deepEqual(M.ownerWaitClocks(cached, now + 41_000), {state: 'source-stale', sourceAge: 61});
+const httpOld = M.ownerWaitReading(makeReading({ageHeader: '50'}));
+assert.deepEqual(M.ownerWaitClocks(httpOld, now + 11_000), {state: 'snapshot-stale', sourceAge: 31});
+const empty = M.ownerWaitReading(makeReading({data: {...data, total: 0, items: []}}));
+assert.deepEqual(empty.items, []);
+assert.equal(M.ownerWaitClocks(empty, now).state, 'fresh');
+for (const malformed of [
+  {...data, items: []},
+  {...data, as_of: '2026-02-31T08:59:40Z'},
+  {...data, as_of: '2026-11-30T09:00:01Z'},
+  {...data, items: [{...item, since: '2026-11-30T08:59:41Z'}]},
+  {...data, items: [{...item, resolved_at: data.as_of}]},
+]) assert.equal(M.ownerWaitReading(makeReading({data: malformed})).state, 'invalid');
+for (const invalid of [{ageHeader: ''}, {boundHeader: '0'}, {state: null}]) {
+  const sample = M.ownerWaitReading(makeReading(invalid));
+  assert.equal(M.ownerWaitClocks(sample, now).state, 'invalid');
+}
+assert.equal(M.ownerWaitReading(makeReading({state: 'unavailable', data: null})).state, 'unavailable');
+const html = M.renderOwnerWait(item, true);
 assert.doesNotMatch(html, /<img|<i>|javascript:/);
 assert.match(html, /Approve &lt;img src=x onerror=alert\(1\)&gt;/);
-assert.match(html, /waiting 3h 0m since 2026-11-30 09:00Z/);
-assert.match(html, /blocks C-0002, <a href="https:\/\/github\.com\/fixture\/machinery\/issues\/12">machinery#12<\/a>, x#1, 2 private/);
-const empty = M.renderOwnerWaits('ready', {availability: 'available', items: []}, now);
-const down = M.renderOwnerWaits('ready', {availability: 'db_unavailable', items: []}, now);
-const failed = M.renderOwnerWaits('unavailable', null, now);
-const refused = M.renderOwnerWaits('refused', null, now);
-assert.match(empty, /nothing is waiting/);
-for (const view of [down, failed, refused]) assert.doesNotMatch(view, /nothing is waiting/);
-assert.match(down, /Unavailable/);
-assert.equal(down, failed);
-assert.match(refused, /Not permitted/);
-assert.doesNotMatch(refused, /Unavailable/);
-
-// Mounted once, as the first child of <main>, from the shared script.
-const inserted = [];
-const main = {firstChild: 'existing', insertBefore: (node, ref) => inserted.push([node, ref])};
-let mounted = null;
-global.document = {
-  querySelector: sel => (sel === 'main' ? main : null),
-  getElementById: id => (id === 'owner-waits' ? mounted : null),
-  createElement: () => ({setAttribute() {}}),
-};
-const realSetInterval = global.setInterval;
-global.setInterval = () => 0;
-mounted = M.mountOwnerWaits(() => Promise.reject(new Error('/api/state/owner-waits/v1: HTTP 403')));
-assert.equal(M.mountOwnerWaits(() => Promise.reject(new Error('second mount'))), null);
-global.setInterval = realSetInterval;
-assert.deepEqual(inserted.map(([node, ref]) => [node.id, ref]), [['owner-waits', 'existing']]);
-setImmediate(() => assert.match(mounted.innerHTML, /Not permitted/));
+assert.match(html, /since 2026-11-30 08:18Z/);
+assert.match(html, /Blocks<\/b> · C-0002, <a href="https:\/\/github\.com\/fixture\/machinery\/issues\/12">machinery#12<\/a>, x#1, 2 private/);
 """
     )
     subprocess.run(["node", "-e", node_code], check=True, timeout=15)
