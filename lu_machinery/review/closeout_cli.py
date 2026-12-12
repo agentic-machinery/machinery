@@ -508,7 +508,7 @@ def _resolve_on_authority(args: argparse.Namespace) -> int:
     target_args = _target_args_from_state(state)
     if (target_args.get("mode") not in {"pr", "branch"} or state.get("target") is None
             or args.review_mode != "cross_family" or not args.author_model or args.author_family
-            or any((args.routing_snapshot_file, args.task_root, args.first_seat_model, args.language_lane,
+            or any((args.task_root, args.first_seat_model, args.language_lane,
                     args.required_capability, args.data_egress_policy, args.isolation_required))):
         raise CloseoutStateError("relay_review_options_unsupported: an own-branch code or infra PR review is required")
     target = _target_from_dict(state["target"])
@@ -594,6 +594,8 @@ def _cmd_resolve_reviewer(args: argparse.Namespace) -> int:
     from lu_machinery.fleet_comms import peer_relay
 
     if peer_relay.placed_review():
+        if args.routing_snapshot_file:
+            raise CloseoutStateError("relay_review_options_unsupported: the authority supplies the routing snapshot")
         return _resolve_on_authority(args)
     automation = args.author_family == "automation"
     if automation and args.author_model is not None:

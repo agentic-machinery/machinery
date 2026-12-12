@@ -8,9 +8,10 @@ from types import SimpleNamespace
 
 import pytest
 
-from lu_machinery.dispatcher import cli
+from lu_machinery.dispatcher import cli, git, worker
 from lu_machinery.fleet_comms import peer_relay
 from lu_machinery.orchestration import fleet_repos, pr_ownership
+from lu_machinery.review import record_cf_verdict
 
 TASK = "placed-writer"
 NONCE = "a" * 32
@@ -128,3 +129,41 @@ def test_peer_wait_returns_only_its_exact_childs_sealed_reply(authority, tmp_pat
     else:
         assert code == 0 and result["result"] == reply.decode()
         assert result["result_sha256"] == sealed and "unrelated_state" not in result
+
+
+def test_wait_refuses_a_head_that_moves_during_settlement(authority, tmp_path, monkeypatch, capsys):
+    """Defect class: the live head check precedes a wait that can outlast the reviewed head."""
+    task, nonce = "review-child", "e" * 32
+    child = {
+        "schema_version": 2, "mode": "read-only", "require_review_verdict": True, "status": "running",
+        "task_id": task, "run_nonce": nonce, "parent_task_id": TASK, "parent_run_nonce": NONCE,
+        "repository": REPO, "pr": 17, "review_branch": BRANCH, "pinned_head": HEAD,
+    }
+    (tmp_path / f"{task}.json").write_text(json.dumps(child), encoding="utf-8")
+
+    def finish_review(*args):
+        authority["headRefOid"] = "c" * 40
+        return {**child, "status": "done"}, 0
+
+    monkeypatch.setattr(worker, "wait", finish_review)
+    request = {
+        "verb": "review-wait", "task": TASK, "nonce": NONCE, "review_task": task, "review_nonce": nonce, "timeout": 1,
+    }
+    assert peer_relay.serve("test-peer", json.dumps(request), io.BytesIO()) == 3
+    assert json.loads(capsys.readouterr().out)["error"] == "relay_review_head_moved"
+
+
+def test_budget_check_keeps_the_pin_on_its_second_forge_read(authority, tmp_path, monkeypatch, capsys):
+    """Defect class: the budget command judges a newer head after the earlier relay check."""
+    monkeypatch.setattr(git, "resolve_repo", lambda key: (tmp_path, {}))
+
+    def budget(repo, pr, *, head=None):
+        authority["headRefOid"] = "c" * 40
+        if head == HEAD:
+            raise record_cf_verdict.RecordError("PR head changed")
+        return {"admitted": True}
+
+    monkeypatch.setattr(record_cf_verdict, "budget_check", budget)
+    request = {"verb": "review-budget", "task": TASK, "nonce": NONCE, "repo": REPO, "pr": 17, "head": HEAD}
+    assert peer_relay.serve("test-peer", json.dumps(request), io.BytesIO()) == 1
+    assert json.loads(capsys.readouterr().out)["refusal"] == "PR head changed"

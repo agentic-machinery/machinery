@@ -5700,7 +5700,7 @@ RECORDER_EXAMPLES = (
 )
 
 
-def budget_check_main(argv: list[str]) -> int:
+def budget_check_main(argv: list[str], *, head: str | None = None) -> int:
     parser = argparse.ArgumentParser(
         prog="record_cf_verdict.py budget-check",
         description="Ask the verdict recorder whether a review round at the PR's current head would be admitted.\n"
@@ -5723,7 +5723,7 @@ def budget_check_main(argv: list[str]) -> int:
             return peer_relay.print_review_call("review-budget", {
                 "repo": args.repository, "pr": args.pr, "head": peer_relay.placed_head(),
             })
-        result = budget_check(args.repository, args.pr)
+        result = budget_check(args.repository, args.pr, head=head)
     except (RecordError, SweepError, ValueError) as exc:
         print(json.dumps({"pr": args.pr, "admitted": False, "refusal": str(exc)}, sort_keys=True))
         return 1

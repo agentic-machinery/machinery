@@ -325,6 +325,7 @@ def _review_receipt(record: Mapping[str, Any], verb: str, pr: int, head: str) ->
 
 
 def _review_operation(request: dict[str, Any], record: dict[str, Any], body: str) -> int:
+    from lu_machinery.dispatcher import store, worker
     from lu_machinery.orchestration import pr_ownership
     from lu_machinery.orchestration.fleet_repos import (
         FleetRepoError,
@@ -367,6 +368,10 @@ def _review_operation(request: dict[str, Any], record: dict[str, Any], body: str
         raise Refused("relay_review_repository_unavailable") from None
     if not same_repository(active, repository):
         raise Refused("relay_review_cross_repository")
+    # A reply is authorized against the forge head after the wait, so a
+    # worker finishing during a push cannot expose a stale result.
+    if child is not None and verb == "review-wait" and child["status"] in store.ACTIVE and request.get("timeout"):
+        child, _ = worker.wait(child["task_id"], child["run_nonce"], min(request["timeout"], 15))
     try:
         pr = pr_ownership._gh_pr(repository, number, fields="number,state,headRefOid,headRefName,isCrossRepository")
     except (OSError, subprocess.SubprocessError, pr_ownership.OwnershipError):
@@ -386,7 +391,10 @@ def _review_operation(request: dict[str, Any], record: dict[str, Any], body: str
         from lu_machinery.review import closeout_cli
 
         model = _review_author(request, record)
-        code, result = closeout_cli.resolve_placed_pr(repo, repository, number, head, model, request)
+        try:
+            code, result = closeout_cli.resolve_placed_pr(repo, repository, number, head, model, request)
+        except closeout_cli.CloseoutStateError:
+            raise Refused("relay_review_resolution_unavailable") from None
         print(json.dumps(result))
         return code
     if verb == "review-dispatch":
@@ -394,14 +402,14 @@ def _review_operation(request: dict[str, Any], record: dict[str, Any], body: str
     if verb == "review-wait":
         if child is None:
             raise Refused("relay_review_child_not_owned")
-        return _wait_review(child, request.get("timeout", 0))
+        return _review_reply(child)
 
     from lu_machinery.dispatcher import git
 
     root, _ = git.resolve_repo(repo)
     with chdir(root):
         if verb == "review-budget":
-            return recorder.budget_check_main(["--repository", repository, "--pr", str(number)])
+            return recorder.budget_check_main(["--repository", repository, "--pr", str(number)], head=head)
         if child is None:
             raise Refused("relay_review_child_not_owned")
         args = [f"--task-id={child['task_id']}", f"--pr={number}"]
@@ -469,13 +477,11 @@ def _dispatch_review(
     return 0
 
 
-def _wait_review(child: dict[str, Any], timeout: int) -> int:
-    from lu_machinery.dispatcher import store, worker
+def _review_reply(child: dict[str, Any]) -> int:
+    from lu_machinery.dispatcher import store
     from lu_machinery.review import record_cf_verdict as recorder
 
     task, nonce = child["task_id"], child["run_nonce"]
-    if timeout:
-        child, _ = worker.wait(task, nonce, min(timeout, 15))
     fields = ("task_id", "run_nonce", "status", "agent", "model", "resolved_model", "resolved_model_known",
               "pinned_head", "pr", "result_sha256")
     reply = {key: child.get(key) for key in fields}
