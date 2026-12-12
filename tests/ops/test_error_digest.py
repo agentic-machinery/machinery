@@ -1,14 +1,21 @@
 """Exercise the daily report with a journalctl fake and a private task store."""
 
 import json
+import logging
 import os
 import subprocess
 import sys
+from collections import deque
 from pathlib import Path
 
 import pytest
+from fastapi import FastAPI, Response
+from fastapi.testclient import TestClient
 
 from lu_machinery import state_paths
+from lu_machinery.api import resilience
+from lu_machinery.common.journal_severity import JournalSeverityFormatter
+from lu_machinery.common.repo_root import machinery_path
 from lu_machinery.dispatcher import store
 from lu_machinery.ops import error_digest as digest
 
@@ -67,8 +74,8 @@ def _run(directory: Path) -> int:
     return digest.main(["--day", _DAY, "--report-dir", str(directory)])
 
 
-def test_signature_ignores_ids_times_paths(journal):
-    """Volatile details and later traceback lines can split one kind."""
+def test_signature_ignores_ids_times_paths(journal, destinations, monkeypatch, caplog):
+    """Masking volatile details can also erase a slow request's route and status class."""
     first = (
         "2025-02-01T03:44:55.666+00:00 Failed #41 uuid b69be3b9-cad2-45aa-863e-8e83db33104d "
         "at /var/log/c59bda71/run with 20ms from 192.0.2.5:8100 via https://example.org/#41 "
@@ -97,6 +104,62 @@ def test_signature_ignores_ids_times_paths(journal):
     report = (directory / f"error-digest-{_DAY}.json").read_text()
     assert "Ab2C" not in report
     assert slack_tail not in report
+
+    monkeypatch.setenv("API_SLOW_REQUEST_MS", "0")
+    monkeypatch.setattr(resilience, "_slow_requests", deque())
+    app = FastAPI()
+    app.middleware("http")(resilience.resilience_middleware)
+    app.get("/api/health-detail")(lambda: Response(status_code=200))
+    task_statuses = {"fixture-ok": 200, "fixture-task": 500, "private-task": 503}
+
+    @app.get("/api/tasks/{task_id}")
+    def task(task_id: str) -> Response:
+        return Response(status_code=task_statuses[task_id])
+
+    requests = (
+        ("/api/health-detail", 200),
+        ("/api/tasks/fixture-ok", 200),
+        ("/api/tasks/fixture-task", 500),
+        ("/api/tasks/private-task?lookup=private-query", 503),
+        ("/api/unknown-task", 404),
+    )
+    with TestClient(app) as client:
+        for path, status in requests:
+            assert client.get(path).status_code == status
+
+    log_config = json.loads(machinery_path("api/logging.json").read_text(encoding="utf-8"))
+    log_format = log_config["formatters"]["default"]
+    formatter = JournalSeverityFormatter(log_format["format"], datefmt=log_format["datefmt"])
+    messages = [formatter.format(record).removeprefix("<4>") for record in caplog.records
+                if record.name == resilience.__name__ and record.levelno == logging.WARNING]
+    assert len(messages) == len(requests)
+    unavailable = next(message for message in messages if " status=503 " in message)
+    route_field = "path=/api/tasks/{task_id}"
+    messages += [
+        unavailable.split(" planned_wait_ms=", 1)[0].replace(route_field, "path=/api/tasks/legacy-task"),
+        unavailable.replace(route_field, "path=https://example.invalid/api/tasks/unsafe-task?lookup=unsafe-query"),
+        unavailable.replace("status=503", "status=700"),
+    ]
+    journal([_entry(PRIORITY="4", MESSAGE=message) for message in messages])
+    slow_directory = directory.with_name("slow-request-reports")
+    result = _publish(slow_directory)
+    assert result.returncode == 0, result.stderr
+    body = _journal_body(_journal_parts(destinations("journal"), _DAY))
+    rendered = (slow_directory / f"error-digest-{_DAY}.json").read_text()
+    expected = {
+        "slow_api_request route=/api/health-detail status=2xx": 1,
+        "slow_api_request route=/api/tasks/{task_id} status=2xx": 1,
+        "slow_api_request route=/api/tasks/{task_id} status=5xx": 2,
+        "slow_api_request route=unmatched status=4xx": 1,
+        "slow_api_request <invalid-fields>": 2,
+        "<ts> [WARNING] lu_machinery.api.resilience: slow_api_request method=GET "
+        "path=<path> status=<n> duration_ms=<n>": 1,
+    }
+    assert {line.rsplit(" - ", 1)[1] for line in body.splitlines() if " - " in line} == set(expected)
+    assert {item["template"]: item["count"] for item in json.loads(rendered)["kinds"]} == expected
+    for sensitive in ("fixture-ok", "fixture-task", "private-task", "lookup=", "private-query",
+                      "unknown-task", "legacy-task", "example.invalid", "unsafe-task", "unsafe-query"):
+        assert sensitive not in body and sensitive not in rendered
 
 
 def test_task_ids_normalised_by_exact_set():
