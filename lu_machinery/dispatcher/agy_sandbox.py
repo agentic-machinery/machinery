@@ -12,9 +12,10 @@ launches AGY directly. ``providers/agy.py`` returns this module's launcher, whic
   read-only (``sources_read_only``) and counts completed calls by matching call and result ids;
 * lets AGY reach the network only through the CONNECT-only egress proxy of formal review attempts:
   any public host over HTTPS (operator decision 2026-11-10), each destination recorded in the
-  receipt, host, loopback and private addresses refused;
+  receipt, host, loopback and private addresses refused. The same proxy answers plain-HTTP GET reads
+  of the Monitor API's read routes (``MonitorReadEgress``, #2468) by sending its own GET from the host;
 * runs the read-only ``gh`` forms on the host through ``_GhBroker`` (argv only, no shell, no token
-  inside), so AGY can read GitHub issues, pull requests and runs;
+  inside), so AGY can read, list and search GitHub issues, pull requests and runs;
 * runs AGY under bubblewrap (``review.isolation``). The root is empty except for read-only binds of
   the system runtime, the AGY binary, the task worktree, its Git metadata, the project virtual environment
   (exposed as the worktree's untracked ``.venv`` link so reviews can run the interpreter and tests) and the selected primary databases and their existing sidecars. PID, IPC, UTS and network namespaces and procfs are private, every capability is
@@ -42,9 +43,11 @@ prevented.
 from __future__ import annotations
 
 import argparse
+import asyncio
 import contextlib
 import errno
 import hashlib
+import http.client
 import json
 import os
 import platform
@@ -58,12 +61,14 @@ import subprocess
 import sys
 import threading
 import time
+import urllib.parse
 import uuid
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import TYPE_CHECKING
 
 from lu_machinery import host_context
+from lu_machinery.agent_runtime.attempt_network import AttemptEgress
 from lu_machinery.common import json_depth
 from lu_machinery.common.repo_root import (
     ProductRootError,
@@ -121,7 +126,7 @@ MAX_INPUT_BYTES = 8 << 20
 # differs between forms (``-a`` is run view's --attempt, pr list's --assignee and run list's boolean --all);
 # reading a boolean as valued would skip the check of the word after it (a ``-R``). Any flag not listed is
 # refused, so a flag gh adds later cannot change what the relay reads. --repo/-R is handled apart; --web/-w (a
-# browser on the host) and --search/-S (``repo:`` qualifiers widen a listing) are never listed. run list is not
+# browser on the host), --owner and --visibility (they select repositories) are never listed. run list is not
 # relayed: pr checks gives a PR's runs, and the full-send chain reads no other listing.
 _GH_JSON = {"--json": True, "--jq": True, "-q": True, "--template": True, "-t": True, "--help": False}
 _GH_READS = {
@@ -134,9 +139,33 @@ _GH_READS = {
                      "--base": True, "-B": True, "--draft": False, "-d": False, "--head": True, "-H": True,
                      "--label": True, "-l": True, "--limit": True, "-L": True, "--state": True, "-s": True},
     ("issue", "view"): {**_GH_JSON, "--comments": False, "-c": False},
+    ("issue", "list"): {**_GH_JSON, "--app": True, "--assignee": True, "-a": True, "--author": True, "-A": True,
+                        "--label": True, "-l": True, "--limit": True, "-L": True, "--mention": True,
+                        "--milestone": True, "-m": True, "--search": True, "-S": True, "--state": True, "-s": True,
+                        "--type": True},
+    ("search", "issues"): {**_GH_JSON, "--app": True, "--assignee": True, "--author": True, "--closed": True,
+                           "--commenter": True, "--comments": True, "--created": True, "--include-prs": False,
+                           "--interactions": True, "--involves": True, "--label": True, "--limit": True, "-L": True,
+                           "--locked": False, "--match": True, "--mentions": True, "--milestone": True,
+                           "--no-assignee": False, "--no-label": False, "--no-milestone": False, "--order": True,
+                           "--reactions": True, "--sort": True, "--state": True, "--updated": True},
     ("run", "view"): {**_GH_JSON, "--attempt": True, "-a": True, "--exit-status": False, "--job": True, "-j": True,
                       "--log": False, "--log-failed": False, "--verbose": False, "-v": False},
 }
+# The forms whose words become a GitHub search query (#2468). gh adds ``repo:OWNER/REPO`` for the one repository
+# the relay names, and GitHub ORs a second ``repo:`` and lets OR, NOT and parentheses regroup the query, so a
+# listing could reach every repository the host login reads. In these forms every flag value (output formatting
+# aside) and every operand is search text, and :func:`_gh_search_refusal` admits only a plain conjunction: words and
+# the qualifiers below, each optionally negated, none of which names another repository, owner or user.
+_GH_SEARCHES = frozenset({("issue", "list"), ("search", "issues")})
+_GH_FORMATTING = frozenset({"--json", "--jq", "-q", "--template", "-t"})
+_GH_QUALIFIERS = frozenset({
+    "assignee", "author", "closed", "commenter", "comments", "created", "in", "interactions", "involves", "is",
+    "label", "linked", "mentions", "milestone", "no", "reactions", "reason", "sort", "state", "type", "updated",
+})
+# One search word: letters (any script), digits and a few ASCII marks; never a colon, quote, parenthesis or backslash.
+_GH_SEARCH_WORD = re.compile(r"[\w.#@/*+=<>,-]{1,256}")
+_GH_SEARCH_OPERATORS = frozenset({"or", "and", "not"})
 _GH_TIMEOUT = 300
 # A number, #number or branch name: never a host, URL or OWNER/REPO#N selector.
 _GH_OPERAND = re.compile(r"#?[A-Za-z0-9._/-]+")
@@ -1250,7 +1279,7 @@ def verify(final_file: Path, task_id: str, record: dict) -> tuple[dict, int | No
         return {}, None, "agy_read_only_boundary: receipt invalid"
     summary = {key: receipt.get(key) for key in (
         "status", "reason", "wrapper_sha256", "argv_sha256", "bwrap", "input", "canary", "sources", "egress",
-        "egress_overflow_count",
+        "egress_overflow_count", "monitor_reads",
     )}
     if receipt.get("status") != "ran":
         return summary, None, f"agy_read_only_boundary: refused: {receipt.get('reason') or 'unknown'}"
@@ -1971,7 +2000,9 @@ def _gh_parse(argv, environment=None) -> tuple[str | None, list[str]]:
         return "the gh request is malformed", []
     flags = _GH_READS.get((argv[0], argv[1]))
     if flags is None:
-        return "only gh pr view, gh pr diff, gh pr checks, gh pr list, gh issue view and gh run view are relayed", []
+        return ("only gh pr view, gh pr diff, gh pr checks, gh pr list, gh issue view, gh issue list, gh search issues "
+                "and gh run view are relayed"), []
+    search = (argv[0], argv[1]) in _GH_SEARCHES
     environment = {} if environment is None else environment
     if not (isinstance(environment, dict) and set(environment) <= {"GH_REPO", "GH_HOST"}
             and all(isinstance(value, str) and "\0" not in value for value in environment.values())):
@@ -2003,8 +2034,15 @@ def _gh_parse(argv, environment=None) -> tuple[str | None, list[str]]:
                 named.append(value)
             elif name not in flags:
                 return f"gh {argv[0]} {argv[1]} {name} is refused", []
-            elif flags[name] and not equals and next(args, None) is None:
-                return f"gh {name} needs a value", []
+            elif flags[name]:
+                value = value if equals else next(args, None)
+                if value is None:
+                    return f"gh {name} needs a value", []
+                if search and name not in _GH_FORMATTING and (refusal := _gh_search_refusal(value)):
+                    return f"gh {argv[0]} {argv[1]} {name}: {refusal}", []
+            elif equals and search:  # a boolean's =VALUE is gh's own true/false, never search text
+                if value not in ("true", "false"):
+                    return f"gh {name} takes no value here", []
         elif arg.startswith("-") and len(arg) > 1:
             for position, letter in enumerate(arg[1:], 2):  # a cluster of shorthands, such as -cq EXPR
                 if letter == "R":
@@ -2019,12 +2057,44 @@ def _gh_parse(argv, environment=None) -> tuple[str | None, list[str]]:
                 if valued is None:
                     return f"gh {argv[0]} {argv[1]} -{letter} is refused", []
                 if valued:  # the rest of the cluster is the value, else the next argument is
-                    if position == len(arg) and next(args, None) is None:
+                    value = arg[position:] if position < len(arg) else next(args, None)
+                    if value is None:
                         return f"gh -{letter} needs a value", []
+                    if search and "-" + letter not in _GH_FORMATTING and (refusal := _gh_search_refusal(value)):
+                        return f"gh {argv[0]} {argv[1]} -{letter}: {refusal}", []
                     break
+        elif search:
+            if argv[:2] != ["search", "issues"]:
+                return f"gh {argv[0]} {argv[1]} takes no operand; search with --search", []
+            if refusal := _gh_search_refusal(arg):
+                return f"gh search issues: {refusal}", []
         elif not _GH_OPERAND.fullmatch(arg):
             return "an operand naming another repository or host is refused", []
     return None, named
+
+
+def _gh_search_refusal(text: str) -> str | None:
+    """Why ``text`` is not search text that stays inside the one repository the relay names, or None.
+
+    Admitted: whitespace-separated words of :data:`_GH_SEARCH_WORD`, each optionally negated with ``-``, and
+    ``QUALIFIER:WORD`` for a qualifier of :data:`_GH_QUALIFIERS`. Refused: any other qualifier (``repo:``, ``org:``,
+    ``user:``, ``owner:`` in any case), OR, AND and NOT in any case, quotes, parentheses, backslashes and every
+    other mark, so GitHub reads the whole query as one conjunction with the relay's ``repo:``.
+    """
+    words = text.split()
+    if not words or len(words) > 32:
+        return "search text is 1 to 32 words"
+    for word in words:
+        name, colon, value = word.removeprefix("-").partition(":")
+        if colon:
+            if name not in _GH_QUALIFIERS:
+                return ("search text admits only the qualifiers " + ", ".join(sorted(_GH_QUALIFIERS))
+                        + "; repository, owner and user qualifiers are refused")
+            name = value
+        if not _GH_SEARCH_WORD.fullmatch(name) or name.casefold() in _GH_SEARCH_OPERATORS:
+            return ("search text admits only plain words (letters, digits and . # @ / * + = < > , -) and "
+                    "QUALIFIER:WORD; OR, AND, NOT, quotes, parentheses and backslashes are refused")
+    return None
 
 
 class _GhBroker:
@@ -2105,6 +2175,223 @@ class _GhBroker:
                 self.process.kill()
 
 
+# The Monitor API's read routes a sandboxed worker may GET through its egress proxy (#2468): each exact path with the
+# query parameters it takes. None returns a credential: the project journal, the firing alerts (allow-listed
+# fields), the milestones, the routing budget and the sanitized task rows (``delegate_router._panel_task``). A task's
+# detail route is not one, because it returns another task's whole result text; routing-budget's ``fresh_codexbar``
+# is not admitted, because it starts provider probes.
+MONITOR_READS: dict[str, frozenset[str]] = {
+    "/api/journal": frozenset({"project", "type", "since", "after_id", "limit", "offset"}),
+    "/api/ops/v1/alerts": frozenset(),
+    "/api/milestones": frozenset(),
+    "/api/state/routing-budget": frozenset({"transport"}),
+    "/api/delegate/tasks": frozenset({"status", "limit"}),
+    "/api/delegate/active": frozenset(),
+    "/api/delegate/recent": frozenset(),
+}
+# An absolute-form request target, as an HTTP client sends it to a proxy: authority, path and optional query.
+_MONITOR_TARGET = re.compile(r"http://([^/?#]+)(/[^?#]*)(?:\?([^#]*))?")
+_MONITOR_PARAMETER = re.compile(r"([a-z_]{1,32})=([A-Za-z0-9._:-]{1,64})")
+_HEADER_NAME = re.compile(r"[!#$%&'*+.^_`|~0-9A-Za-z-]+")
+_LOOPBACK_NAMES = ("127.0.0.1", "localhost", "[::1]")
+_MONITOR_TIMEOUT = 30
+_MONITOR_MAX_BYTES = 8 << 20
+# The answer's headers that go back besides the proxy's own: its type and the Monitor's age and retry hints.
+_MONITOR_HEADERS = ("Content-Type", "Retry-After", "X-Snapshot-Age-S", "X-Snapshot-Stale-After-S", "X-Snapshot-State")
+_MAX_MONITOR_RECORDS = 256
+
+
+def monitor_origin(base: str) -> tuple[str, int, frozenset[str]]:
+    """The configured Monitor's host and port and every authority a proxy request may name it by.
+
+    ``base`` must be ``http://HOST:PORT`` (a trailing slash allowed). For a loopback host, each loopback alias with
+    that port names it, as the Monitor's own guard accepts them. Raises ValueError with the reason otherwise.
+    """
+    parts = urllib.parse.urlsplit(base)
+    try:
+        port = parts.port
+    except ValueError:
+        port = None
+    if (parts.scheme != "http" or not parts.hostname or port is None or parts.username is not None
+            or parts.password is not None or parts.path not in ("", "/") or parts.query or parts.fragment):
+        raise ValueError("the Monitor URL is not http://HOST:PORT")
+    host = parts.hostname
+    named = f"[{host}]" if ":" in host else host
+    authorities = {f"{named}:{port}"}
+    if named in _LOOPBACK_NAMES:
+        authorities |= {f"{name}:{port}" for name in _LOOPBACK_NAMES}
+    return host, port, frozenset(authorities)
+
+
+def monitor_read_target(header: bytes, authorities: frozenset[str]) -> tuple[str, str]:
+    """The route and origin-form target of a proxy request that reads the Monitor, or ValueError with the refusal.
+
+    Admitted only: ``GET http://AUTHORITY/ROUTE[?NAME=VALUE&...] HTTP/1.x``, the authority one of ``authorities``,
+    the route exactly a key of :data:`MONITOR_READS` (so no percent-encoding, case variant, trailing slash, dot or
+    empty segment matches), each query parameter one the route takes, at most once, with a plain value, no request
+    body and no Host header naming another service. The refusals are fixed texts that echo nothing of the request.
+    """
+    try:
+        text = header.decode("ascii")
+    except UnicodeDecodeError:
+        raise ValueError("the request is not ASCII") from None
+    lines = text.split("\r\n")
+    request = lines[0].split(" ")
+    if len(lines) < 3 or lines[-2:] != ["", ""] or len(request) != 3 or request[2] not in ("HTTP/1.0", "HTTP/1.1"):
+        raise ValueError("the request is malformed")
+    method, target, _version = request
+    if method != "GET":
+        raise ValueError("only CONNECT to a public HTTPS host and GET reads of the Monitor API are relayed")
+    match = _MONITOR_TARGET.fullmatch(target)
+    if not target.isprintable() or match is None or match.group(1).lower() not in authorities:
+        raise ValueError("plain HTTP reaches only the Monitor API, as http://" + " or http://".join(sorted(authorities)))
+    route, query = match.group(2), match.group(3)
+    parameters = MONITOR_READS.get(route)
+    if parameters is None:
+        raise ValueError("the Monitor route is not relayed; the read routes are " + ", ".join(MONITOR_READS))
+    if query is not None:
+        seen: set[str] = set()
+        for pair in query.split("&"):
+            parameter = _MONITOR_PARAMETER.fullmatch(pair)
+            if parameter is None or parameter.group(1) not in parameters or parameter.group(1) in seen:
+                raise ValueError(f"{route} takes only the query parameters {', '.join(sorted(parameters)) or 'none'}, "
+                                 "each at most once, as NAME=VALUE with letters, digits and . _ : - in the value")
+            seen.add(parameter.group(1))
+    hosts = []
+    for line in lines[1:-2]:
+        name, colon, value = line.partition(":")
+        if not colon or not _HEADER_NAME.fullmatch(name) or any(ord(c) < 32 or ord(c) == 127 for c in value):
+            raise ValueError("the request is malformed")
+        if name.lower() in ("content-length", "transfer-encoding"):
+            raise ValueError("a Monitor read carries no request body")
+        if name.lower() == "host":
+            hosts.append(value.strip().lower())
+    if len(hosts) > 1 or (hosts and hosts[0] not in authorities):
+        raise ValueError("the Host header names another service than the Monitor API")
+    return route, target[len("http://") + len(match.group(1)):]
+
+
+class _MonitorAnswerTooLarge(http.client.HTTPException):
+    """The Monitor answered with more than :data:`_MONITOR_MAX_BYTES` bytes of body."""
+
+
+class _HeaderReplay:
+    """The reader ``AttemptEgress._serve`` reads a CONNECT from: first the header already read here, then the stream."""
+
+    def __init__(self, header: bytes, reader: asyncio.StreamReader):
+        self.header: bytes | None = header
+        self.reader = reader
+
+    async def readuntil(self, separator: bytes = b"\n") -> bytes:
+        header, self.header = self.header, None
+        return header if header is not None else await self.reader.readuntil(separator)
+
+    async def read(self, n: int = -1) -> bytes:
+        return await self.reader.read(n)
+
+
+class MonitorReadEgress(AttemptEgress):
+    """The sandbox's CONNECT-only egress proxy, which also answers GET reads of the Monitor API's read routes (#2468).
+
+    Inside, the network namespace has no route and the forwarder points every client's HTTP proxy at this socket, so
+    ``curl http://127.0.0.1:8765/api/journal`` arrives here as an absolute-form GET. A CONNECT goes to
+    ``AttemptEgress`` unchanged. The worker's bytes are never forwarded: a GET that :func:`monitor_read_target`
+    admits becomes a new GET this host process sends to the configured Monitor (``DELEGATE_MONITOR_API``, else the
+    Monitor client's default), and only the answer's status, :data:`_MONITOR_HEADERS` and at most 8 MiB of its body
+    go back. Every other request is answered 403 with the reason. With ``monitor=False`` (a route that may not read
+    the Monitor) every Monitor read is refused, saying so. ``monitor_records`` holds each read's route, status and
+    refusal for the receipt.
+    """
+
+    def __init__(self, endpoint: Path, *, monitor: bool, **kwargs):
+        self.monitor_records: list[dict] = []
+        self.monitor_overflow_count = 0
+        self.monitor: tuple[str, int, frozenset[str]] | None = None
+        self.monitor_refusal = "GET reads of the Monitor API are not relayed for this run's route"
+        if monitor:
+            from lu_machinery.ai_agent_bridge.monitor_client import DEFAULT_BASE_URL
+
+            try:
+                self.monitor = monitor_origin(os.environ.get("DELEGATE_MONITOR_API") or DEFAULT_BASE_URL)
+            except ValueError as exc:
+                self.monitor_refusal = f"DELEGATE_MONITOR_API is unusable: {exc}"
+        super().__init__(endpoint, **kwargs)
+
+    async def _serve(self, reader, writer):
+        try:
+            header = await asyncio.wait_for(reader.readuntil(b"\r\n\r\n"), self.limits.header_seconds)
+        except (OSError, ValueError, TimeoutError, asyncio.IncompleteReadError, asyncio.LimitOverrunError):
+            header = b""
+        if header.startswith(b"CONNECT "):
+            await super()._serve(_HeaderReplay(header, reader), writer)
+            return
+        try:
+            status, headers, body = await self._monitor_reply(header)
+            lines = [f"HTTP/1.1 {status} {http.client.responses.get(status, 'Status')}",
+                     *(f"{name}: {value}" for name, value in headers),
+                     f"Content-Length: {len(body)}", "Cache-Control: no-store", "Connection: close", "", ""]
+            writer.write("\r\n".join(lines).encode("ascii") + body)
+            await asyncio.wait_for(writer.drain(), self.limits.idle_seconds)
+        except (OSError, TimeoutError):
+            pass
+        finally:
+            writer.close()
+            with contextlib.suppress(OSError, TimeoutError):
+                await asyncio.wait_for(writer.wait_closed(), 1)
+
+    async def _monitor_reply(self, header: bytes) -> tuple[int, list[tuple[str, str]], bytes]:
+        if not header:  # no whole header arrived (the forwarder's start probe, a timeout, an oversized one)
+            return 403, [], b""
+        route = refused = None
+        try:
+            if len(header) > self.limits.header_bytes:
+                raise ValueError("the request header is too large")
+            if self.monitor is None:
+                raise ValueError(self.monitor_refusal)
+            route, target = monitor_read_target(header, self.monitor[2])
+            status, headers, body = await asyncio.wait_for(asyncio.to_thread(self._monitor_get, target),
+                                                           _MONITOR_TIMEOUT + 5)
+        except ValueError as exc:
+            refused = str(exc)
+            status, headers, body = 403, [], b""
+        except _MonitorAnswerTooLarge:
+            refused = f"the Monitor's answer exceeds {_MONITOR_MAX_BYTES} bytes"
+            status, headers, body = 502, [], b""
+        except (OSError, TimeoutError, http.client.HTTPException):
+            refused = "the Monitor API did not answer"
+            status, headers, body = 502, [], b""
+        if refused is not None:
+            headers, body = [("Content-Type", "text/plain; charset=utf-8")], f"sandbox egress: {refused}\n".encode()
+        if len(self.monitor_records) < _MAX_MONITOR_RECORDS:
+            self.monitor_records.append({"route": route, "status": status, "refused": refused})
+        else:
+            self.monitor_overflow_count += 1
+        return status, headers, body
+
+    def monitor_evidence(self) -> dict:
+        """The receipt's ``monitor_reads``: whether reads were relayed, each read and the uncounted overflow."""
+        return {"relayed": self.monitor is not None, "reads": list(self.monitor_records),
+                "overflow_count": self.monitor_overflow_count}
+
+    def _monitor_get(self, target: str) -> tuple[int, list[tuple[str, str]], bytes]:
+        """One GET of ``target`` from the configured Monitor: no proxy, no redirect followed, at most 8 MiB read."""
+        if self.monitor is None:
+            raise ValueError(self.monitor_refusal)
+        host, port, _authorities = self.monitor
+        connection = http.client.HTTPConnection(host, port, timeout=_MONITOR_TIMEOUT)
+        try:
+            connection.request("GET", target, headers={"Accept": "application/json"})
+            response = connection.getresponse()
+            body = response.read(_MONITOR_MAX_BYTES + 1)
+            if len(body) > _MONITOR_MAX_BYTES:
+                raise _MonitorAnswerTooLarge
+            headers = [(name, value) for name in _MONITOR_HEADERS
+                       if (value := response.getheader(name)) is not None and value.isascii() and value.isprintable()]
+            return response.status, headers, body
+        finally:
+            connection.close()
+
+
 def _readable(descriptor: int, timeout: float) -> bool:
     """Whether ``descriptor`` turns readable (data or end of file) within ``timeout`` seconds; <= 0 polls once.
 
@@ -2119,6 +2406,7 @@ def _readable(descriptor: int, timeout: float) -> bool:
 class _Boundary:
     created_interpreter = False  # set by run() once it links the project venv into the worktree
     gh: _GhBroker | None = None
+    egress: MonitorReadEgress | None = None
 
     def __init__(self, args: argparse.Namespace, receipt: dict):
         if not _TASK_ID.fullmatch(args.task_id):
@@ -2161,7 +2449,6 @@ class _Boundary:
 
     def run(self) -> int:
         from lu_machinery.agent_runtime.attempt_boundary import full_review_reads, runtime_files
-        from lu_machinery.agent_runtime.attempt_network import AttemptEgress
         from lu_machinery.agent_runtime.review_mcp import _real_agy_token
         from lu_machinery.agent_runtime.sources_read_only import sources_tool_sets
         from lu_machinery.dispatcher import runtime_context
@@ -2355,8 +2642,8 @@ class _Boundary:
         # GitHub egress refusal as every other dispatched seat, without nesting two OS boundaries.
         from lu_machinery.dispatcher.write_boundary import GITHUB_DOMAINS, github_networks
 
-        self.egress = AttemptEgress(boundary / "egress.sock", refused_domains=GITHUB_DOMAINS,
-                                    refused_networks=github_networks())
+        self.egress = MonitorReadEgress(boundary / "egress.sock", monitor=True, refused_domains=GITHUB_DOMAINS,
+                                        refused_networks=github_networks())
         env_keep = {name: os.environ[name] for name in ("PATH", "HOME", "LANG", "TMPDIR") if name in os.environ}
         self.relay = SourcesRelay(boundary / "sources.sock", frozenset(readers), env_keep)
         interpreter_aliases: dict[Path, Path] = {}
@@ -2563,6 +2850,8 @@ class _Boundary:
         if self.egress is not None:
             self.receipt["egress"] = list(self.egress.records)
             self.receipt["egress_overflow_count"] = self.egress.overflow_count
+            if isinstance(self.egress, MonitorReadEgress):
+                self.receipt["monitor_reads"] = self.egress.monitor_evidence()
         if self.fixture is not None:
             with contextlib.suppress(FileNotFoundError):
                 self.fixture.unlink()

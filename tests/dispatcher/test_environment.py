@@ -81,6 +81,10 @@ def test_child_env_carries_sense_proof_dir_and_strips_logins(tmp_path, monkeypat
             read_only = argv[:argv.index("--")]
             projected = read_only[read_only.index("--sources-mcp") + 1] if "--sources-mcp" in read_only else None
             assert projected == (agent if agent in ("claude", "codex", "cursor", "opencode") else None)
+            # Defect class (#2468): the Monitor read relay reaches a route whose provider may not receive private
+            # projects' journal and task rows (API-key, third-party and write routes), or misses Claude and Codex.
+            assert ("--monitor-reads" in read_only) == (agent in ("claude", "codex"))
+            assert "--monitor-reads" not in write_argv[:write_argv.index("--")]
             # Defect class: the launcher's host GitHub reads inherit a provider's private config root (the Savant
             # route's), so gh reads anonymously and the boundary refuses. They keep the dispatcher's login.
             monkeypatch.delenv("GH_CONFIG_DIR", raising=False)

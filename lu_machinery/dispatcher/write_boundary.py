@@ -169,6 +169,11 @@ _CODEX_HOME = "codex-home"
 _SOURCES_MCP = "sources-mcp.json"
 _CURSOR_MCP_HOME = ".cursor/mcp.json"
 _SOURCES_MCP_ROUTES = ("claude", "codex", "cursor", "opencode")
+# The read-only routes whose egress proxy answers GET reads of the Monitor API's read routes
+# (``agy_sandbox.MONITOR_READS``, #2468); read-only AGY's own boundary always does. The journal and task rows cover
+# every registered project, private ones included, so the API-key and third-party routes (OpenCode's DeepSeek,
+# OpenRouter, Gemini and OpenAI key routes, Cursor Auto, Grok) never read them (rules core P8, classify route and data).
+MONITOR_READ_ROUTES = ("claude", "codex")
 # A public Savant run's tools read only this read-only snapshot of the published start commit (designated
 # approval, Savant tool conditions C1-C4): regular files, none of whose path components names Git metadata, an
 # environment file, a key or credential store, or an instruction or config file OpenCode loads by itself.
@@ -539,6 +544,8 @@ def launcher(spec, invocation, task_file: Path, draft_fd: int | None = None, *,
         argv += ["--codex-auth", str(Path(invocation.env.get("CODEX_HOME") or home / ".codex") / "auth.json")]
     if spec.mode == "read-only" and not savant and placement_launch is None and spec.agent in _SOURCES_MCP_ROUTES:
         argv += ["--sources-mcp", spec.agent]
+    if spec.mode == "read-only" and not savant and placement_launch is None and spec.agent in MONITOR_READ_ROUTES:
+        argv.append("--monitor-reads")
     if spec.agent == "cursor":
         from lu_machinery.dispatcher.providers.cursor import formal_review
 
@@ -603,7 +610,7 @@ def verify(task_file: Path, task_id: str, mode: str = "read-only") -> tuple[dict
         return {"status": "missing"}, "write_boundary_unproven: the boundary receipt is not an object"
     summary = {key: receipt.get(key) for key in (
         "status", "reason", "mode", "argv_sha256", "bwrap", "returncode", "import", "cleanup", "broker",
-        "sources", "test_slots", "codex_policy")}
+        "sources", "test_slots", "codex_policy", "monitor_reads")}
     canary = receipt.get("canary")
     # Only the launcher's Boolean true proves containment; any other value, however truthy, does not.
     summary["canary_passed"] = isinstance(canary, dict) and canary.get("passed") is True
@@ -1833,8 +1840,6 @@ class _Boundary:
         self.left_out: list[str] = []
 
     def run(self) -> int:
-        from lu_machinery.agent_runtime.attempt_network import AttemptEgress
-
         if reason := unavailable():
             raise Refused(reason)
         from lu_machinery.review.isolation import ReviewIsolationError, _resolve_fixed_system_executable
@@ -2282,8 +2287,9 @@ class _Boundary:
                 raise Refused("read-only OpenAI API worktree contains a symlink resolving outside the worktree")
 
         networks = github_networks() if placement_launch is None else tuple(self.args.placement_github_network)
-        self.egress = AttemptEgress(boundary / "egress.sock", refused_domains=GITHUB_DOMAINS,
-                                    refused_networks=networks, upload_ceiling=self.args.upload_ceiling)
+        self.egress = agy_sandbox.MonitorReadEgress(
+            boundary / "egress.sock", monitor=self.args.monitor_reads, refused_domains=GITHUB_DOMAINS,
+            refused_networks=networks, upload_ceiling=self.args.upload_ceiling)
         report_read, report_write = os.pipe()
         go_read, go_write = os.pipe()
         _write_private(boundary / "plan.json", json.dumps(
@@ -3012,6 +3018,8 @@ class _Boundary:
                 self.egress.cleanup()
             self.receipt["egress"] = list(self.egress.records)
             self.receipt["egress_overflow_count"] = self.egress.overflow_count
+            if isinstance(self.egress, agy_sandbox.MonitorReadEgress):
+                self.receipt["monitor_reads"] = self.egress.monitor_evidence()
             if self.egress.upload_ceiling is not None:
                 self.receipt["upload_ceiling"] = {"limit": self.egress.upload_ceiling, "sent": self.egress.uploaded,
                                                   "reached": self.egress.ceiling_reached}
@@ -3144,6 +3152,9 @@ def main(argv: list[str]) -> int:
                         help="Start neither GitHub read relay nor the gh shim inside (default: both start)")
     parser.add_argument("--no-sources-relay", action="store_true",
                         help="Start no Sources relay, so its socket is absent inside (default: it starts)")
+    parser.add_argument("--monitor-reads", action="store_true",
+                        help="Let the egress proxy answer GET reads of the Monitor API's read routes for a local "
+                             "read-only launch with GitHub relays (default: every Monitor read is refused)")
     parser.add_argument("--snapshot-bytes", type=_positive_bytes,
                         help="Write a read-only snapshot of the published start commit at most this large, e.g. "
                         f"67108864, at {SNAPSHOT_INSIDE} (default: none)")
@@ -3167,6 +3178,8 @@ def main(argv: list[str]) -> int:
         parser.error("--placement-github-network and --placement-state require --placement-launch")
     if args.task_artifacts and (write or args.no_github_relays):
         parser.error("--task-artifacts requires read-only mode and the host broker")
+    if args.monitor_reads and (write or args.no_github_relays):
+        parser.error("--monitor-reads requires a local read-only launch with GitHub relays (not Savant or placed)")
     if args.openai_api_key and (
             write or args.placement_launch is not None or args.snapshot_bytes is not None
             or args.sources_mcp != "opencode" or len(args.credential or ()) != 1):

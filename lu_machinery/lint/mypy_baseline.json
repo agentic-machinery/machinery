@@ -2320,11 +2320,6 @@
     {
       "path": "lu_machinery/dispatcher/agy_sandbox.py",
       "code": "assignment",
-      "message": "Incompatible types in assignment (expression has type \"AttemptEgress\", variable has type \"None\")"
-    },
-    {
-      "path": "lu_machinery/dispatcher/agy_sandbox.py",
-      "code": "assignment",
       "message": "Incompatible types in assignment (expression has type \"Path\", variable has type \"None\")"
     },
     {
