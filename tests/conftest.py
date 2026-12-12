@@ -4388,10 +4388,12 @@ def _hermetic_agy_claude_window(monkeypatch):
 
     real = mp.routing_budget_used_pct
 
-    def wrapped(lane, *, account):
-        if lane == mp.AGY_CLAUDE_WINDOW_LANE:
+    def wrapped(lane, *, account, now=None, view=None):
+        if lane in mp._AGY_CLAUDE_LANES:
+            if view is not None and mp._has_agy_claude_probe(view, lane):
+                return real(lane, account=account, now=now, view=view)
             return 0.0
-        return real(lane, account=account)
+        return real(lane, account=account, now=now, view=view)
 
     wrapped.__wrapped__ = real
     monkeypatch.setattr(mp, "routing_budget_used_pct", wrapped)
