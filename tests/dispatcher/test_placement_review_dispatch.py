@@ -1,0 +1,130 @@
+"""A placed worker can spend review rounds only on its own pinned pull request."""
+
+import hashlib
+import io
+import json
+import subprocess
+from types import SimpleNamespace
+
+import pytest
+
+from lu_machinery.dispatcher import cli
+from lu_machinery.fleet_comms import peer_relay
+from lu_machinery.orchestration import fleet_repos, pr_ownership
+
+TASK = "placed-writer"
+NONCE = "a" * 32
+HEAD = "b" * 40
+BRANCH = "codex/placed-writer"
+REPO = "example/machinery"
+
+
+@pytest.fixture
+def authority(tmp_path, monkeypatch):
+    monkeypatch.setenv("LU_TASKS_DIR", str(tmp_path))
+    (tmp_path / f"{TASK}.json").write_text(json.dumps({
+        "task_id": TASK, "run_nonce": NONCE, "status": "running", "mode": "workspace-write",
+        "placement": {"server": "test-peer"}, "repo": "machinery", "repository": REPO,
+        "worktree_branch": BRANCH, "model": "gpt-6.2-sol",
+    }), encoding="utf-8")
+    pr = {"number": 17, "headRefOid": HEAD, "headRefName": BRANCH, "state": "OPEN", "isCrossRepository": False}
+    monkeypatch.setattr(pr_ownership, "_gh_pr", lambda repo, number, **_: dict(pr))
+    monkeypatch.setattr(fleet_repos, "resolve_active_fleet_repo", lambda key: SimpleNamespace(active_github=REPO))
+    return pr
+
+
+@pytest.mark.parametrize(("changes", "code"), [
+    ({"number": 18}, "relay_review_pr_mismatch"),
+    ({"headRefOid": "c" * 40}, "relay_review_head_moved"),
+    ({"headRefName": "codex/another-writer"}, "relay_review_branch_mismatch"),
+    ({"isCrossRepository": True}, "relay_review_cross_repository"),
+])
+def test_review_relay_refuses_unowned_or_moved_pr(authority, changes, code, capsys):
+    """Defect class: the placed task can spend a review on a PR or head outside its binding."""
+    authority.update(changes)
+    request = {
+        "verb": "review-dispatch", "task": TASK, "nonce": NONCE, "pr": 17, "head": HEAD,
+        "repo": "machinery", "branch": BRANCH, "agent": "agy", "model": "claude-opus-5-5",
+        "effort": "high", "profile": "infra", "risk": "critical", "dry_run": True,
+    }
+    assert peer_relay.serve("test-peer", json.dumps(request), io.BytesIO(b"Review brief")) == 3
+    assert json.loads(capsys.readouterr().out)["error"] == code
+
+
+def test_placed_worker_dry_run_uses_main_dispatch_and_audits_the_binding(authority, tmp_path, monkeypatch, capsys):
+    """Defect class: the peer dry-run uses its own task store and provider binding."""
+    monkeypatch.setenv("LU_PLACED_WORKTREE", str(tmp_path))
+    monkeypatch.setenv("LEARN_UKRAINIAN_DISPATCH_TASK_ID", TASK)
+    monkeypatch.setenv(peer_relay.RELAY_ENV, "test-authority")
+    monkeypatch.setattr(peer_relay, "task_scope", lambda *_: {"run_nonce": NONCE})
+    monkeypatch.setattr(cli, "_initialize_process_roots", lambda: None)
+
+    def admit(args):
+        assert cli._parent_linkage("review-child")["parent_run_nonce"] == NONCE
+        assert args.repo == "machinery" and args.branch == BRANCH and args.pr == 17
+        assert args.mode == "read-only" and args.require_review_verdict and args.dry_run
+        assert args.review_author_model == "gpt-6.2-sol"
+        assert args.prompt == "Read-only review brief."
+        print(json.dumps({"start_sha": args.pinned_head, "argv": ["/main-only/path"]}))
+        return 0
+
+    def ssh(alias, request, body):
+        with monkeypatch.context() as context:
+            context.delenv("LU_PLACED_WORKTREE")
+            context.delenv("LEARN_UKRAINIAN_DISPATCH_TASK_ID")
+            # The production relay and the peer are separate processes.
+            context.setenv(peer_relay.RELAY_ENV, alias)
+            code = peer_relay.serve("test-peer", json.dumps(request), io.BytesIO(body.encode()))
+            output = capsys.readouterr()
+        return subprocess.CompletedProcess([], code, output.out.encode(), output.err.encode())
+
+    monkeypatch.setattr(cli, "_dispatch", admit)
+    monkeypatch.setattr(peer_relay, "_ssh", ssh)
+    assert cli.main([
+        "dispatch", "--agent", "agy", "--model", "claude-opus-5-5", "--effort", "high", "--worktree",
+        "--mode", "read-only", "--require-review-verdict", "--review-profile", "infra", "--risk", "critical",
+        "--repo", "machinery", "--pr", "17", "--pinned-head", HEAD, "--branch", BRANCH,
+        "--prompt", "Read-only review brief.", "--dry-run",
+    ]) == 0
+    assert json.loads(capsys.readouterr().out) == {"admitted": True, "start_sha": HEAD, "pr": 17}
+    receipt = json.loads((tmp_path / f"{TASK}.artifacts" / "peer-review.jsonl").read_text())
+    assert {key: receipt[key] for key in ("task", "nonce", "verb", "pr", "head")} == {
+        "task": TASK, "nonce": NONCE, "verb": "review-dispatch", "pr": 17, "head": HEAD,
+    }
+
+
+@pytest.mark.parametrize("defect", [None, "other_parent", "other_nonce", "unsealed", "changed_reply"])
+def test_peer_wait_returns_only_its_exact_childs_sealed_reply(authority, tmp_path, defect, capsys):
+    """Defect class: the relay exposes another writer's reply or returns unsealed result bytes."""
+    task = "review-child"
+    nonce = "e" * 32
+    reply = b"VERDICT: APPROVE\n"
+    sealed = hashlib.sha256(reply).hexdigest()
+    child = {
+        "schema_version": 2, "mode": "read-only", "require_review_verdict": True, "status": "done",
+        "task_id": task, "run_nonce": nonce, "parent_task_id": TASK, "parent_run_nonce": NONCE,
+        "repository": REPO, "pr": 17, "review_branch": BRANCH, "pinned_head": HEAD,
+        "result_sha256": sealed, "unrelated_state": "main-only",
+    }
+    if defect == "other_parent":
+        child["parent_task_id"] = "unrelated-writer"
+    if defect == "other_nonce":
+        child["parent_run_nonce"] = "f" * 32
+    if defect == "unsealed":
+        del child["result_sha256"]
+    (tmp_path / f"{task}.json").write_text(json.dumps(child), encoding="utf-8")
+    (tmp_path / f"{task}.result").write_bytes(reply if defect != "changed_reply" else b"altered")
+    request = {"verb": "review-wait", "task": TASK, "nonce": NONCE, "review_task": task, "review_nonce": nonce}
+    code = peer_relay.serve("test-peer", json.dumps(request), io.BytesIO())
+    result = json.loads(capsys.readouterr().out)
+    if defect:
+        assert code == 3 and "result" not in result
+        assert result["error"] == {
+            "other_parent": "relay_review_child_not_owned",
+            "other_nonce": "relay_review_child_not_owned",
+            "unsealed": "relay_review_reply_unsealed",
+            "changed_reply": "relay_review_reply_unavailable",
+        }[defect]
+    else:
+        assert code == 0 and result["result"] == reply.decode()
+        assert result["result_sha256"] == sealed and "unrelated_state" not in result

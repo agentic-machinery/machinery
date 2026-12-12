@@ -501,7 +501,100 @@ def _checkout_repository(repo_root: Path) -> str:
     return origin
 
 
+def _resolve_on_authority(args: argparse.Namespace) -> int:
+    from lu_machinery.fleet_comms import peer_relay
+
+    state = _load_state(args.state_file)
+    target_args = _target_args_from_state(state)
+    if (target_args.get("mode") not in {"pr", "branch"} or state.get("target") is None
+            or args.review_mode != "cross_family" or not args.author_model or args.author_family
+            or any((args.routing_snapshot_file, args.task_root, args.first_seat_model, args.language_lane,
+                    args.required_capability, args.data_egress_policy, args.isolation_required))):
+        raise CloseoutStateError("relay_review_options_unsupported: an own-branch code or infra PR review is required")
+    target = _target_from_dict(state["target"])
+    repository = args.repository
+    if repository is None:
+        root = target_args.get("repo_root")
+        if not isinstance(root, str) or not root:
+            raise CloseoutStateError("target_repo_root_missing")
+        repository = _checkout_repository(Path(root))
+    fields = {
+        "repo": repository, "head": target.head_sha, "pr": target_args.get("pr"),
+        "branch": target_args.get("branch"), "author_model": args.author_model,
+        "profile": args.review_profile, "risk": args.risk, "domain": args.domain,
+        "claude_account": args.claude_account, "owned_path": args.owned_path,
+        "subject_seat": args.subject_seat, "subject_family": args.subject_family,
+    }
+    try:
+        code, output = peer_relay.review_call("review-resolve", fields)
+        result = json_depth.loads(output, max_depth=64)
+        if not isinstance(result, dict):
+            raise ValueError("relay_review_reply_invalid")
+    except ValueError as exc:
+        raise CloseoutStateError(str(exc)) from None
+    state["resolved_reviewer"] = result
+    _save_state(args.state_file, state)
+    print(json.dumps(result, indent=2))
+    return code
+
+
+def resolve_placed_pr(
+    repo: str, repository: str, number: int, head: str, author_model: str, fields: Mapping[str, Any],
+) -> tuple[int, dict[str, Any]]:
+    """Run the usual resolver against an authority-verified PR using main's own bindings and meters."""
+    import io
+    from contextlib import redirect_stdout
+    from tempfile import TemporaryDirectory
+
+    from lu_machinery.dispatcher import git
+
+    try:
+        root, _ = git.resolve_repo(repo)
+        target = resolve_review_target("pr", root, pr_number=number, expected_head_sha=head)
+        if target.head_sha != head:
+            return 1, {"selected": None, "reason_code": "relay_review_head_moved"}
+    except (OSError, ValueError, TargetResolutionError, subprocess.SubprocessError):
+        return 1, {"selected": None, "reason_code": "relay_review_target_unavailable"}
+    with TemporaryDirectory(prefix="peer-review-") as directory:
+        state_file = Path(directory) / "state.json"
+        _save_state(state_file, {"target": asdict(target), "target_args": {
+            "repo_root": str(root), "mode": "pr", "pr": number, "base": target.base_ref_name,
+        }})
+        argv = ["--state-file", str(state_file), "resolve-reviewer", f"--repository={repository}",
+                f"--author-model={author_model}"]
+        for key in ("profile", "domain", "risk", "claude_account"):
+            if key in fields:
+                flag = "review-profile" if key == "profile" else key.replace("_", "-")
+                argv.append(f"--{flag}={fields[key]}")
+        for key in ("owned_path", "subject_seat", "subject_family"):
+            argv.extend(f"--{key.replace('_', '-')}={item}" for item in fields.get(key, ()))
+        with redirect_stdout(io.StringIO()):
+            code = main(argv)
+        result = _load_state(state_file).get("resolved_reviewer")
+    if not isinstance(result, dict):
+        return 1, {"selected": None, "reason_code": "relay_review_resolution_unavailable"}
+    snapshot = result.get("routing_snapshot")
+    if not isinstance(snapshot, dict):  # pre-routing failure may contain the location of main's task store
+        return code or 1, {
+            "selected": None, "reason_code": result.get("reason_code") or "relay_review_resolution_unavailable",
+        }
+    if snapshot.get("freshness") != "fresh":
+        return 1, {"selected": None, "reason_code": "relay_review_routing_unavailable", "routing_snapshot": snapshot}
+    # Only the decision and its policy trace cross the relay. The meters and
+    # credit-account data stay with the routing authority.
+    for candidate in [result.get("selected"), *result.get("quorum", []), *result.get("advisory", []), *result.get("trace", [])]:
+        if isinstance(candidate, dict):
+            for key in ("capacity", "credit", "selection_score"):
+                candidate.pop(key, None)
+    result.pop("claude_account", None)
+    return code, result
+
+
 def _cmd_resolve_reviewer(args: argparse.Namespace) -> int:
+    from lu_machinery.fleet_comms import peer_relay
+
+    if peer_relay.placed_review():
+        return _resolve_on_authority(args)
     automation = args.author_family == "automation"
     if automation and args.author_model is not None:
         raise CloseoutStateError("--author-family automation cannot be combined with --author-model")
