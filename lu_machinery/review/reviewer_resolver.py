@@ -74,9 +74,11 @@ from lu_machinery.review.reviewer_scheduler import (
     _route_record,
     agy_account_key,
     bind_agy_review_account,
+    bind_codex_review_account,
     circuit_exclusion_reason,
     codex_account_key,
 )
+from lu_machinery.review.role_resolution import invocation_agy_account, invocation_codex_account
 from lu_machinery.review.security_paths import effective_review_risk, is_security_sensitive_change
 from lu_machinery.review.subject_seat import prepare_subject_exclusion, subject_exclusion_reason
 from lu_machinery.review.ukrainian_seats import UKRAINIAN_SEAT_FAMILIES
@@ -1393,6 +1395,8 @@ def _hard_exclusion_reason(candidate: ReviewerCandidate, inputs: ResolverInputs)
     ):
         return restricted
 
+    snapshot = inputs.routing_snapshot
+    view = snapshot if isinstance(snapshot, Mapping) and isinstance(snapshot.get("agents"), Mapping) else None
     paused = refusal_reason(
         candidate_dispatch_model(candidate),
         policy=policy_for_seat(
@@ -1400,8 +1404,18 @@ def _hard_exclusion_reason(candidate: ReviewerCandidate, inputs: ResolverInputs)
             review=True,
             check_headroom=not inputs.structural,
             plan_metered=not (candidate.route == "claude" and account.api_key),
+            codex_account=(
+                invocation_codex_account(candidate.invocation, resolve_default=True)
+                if candidate.route == "codex"
+                else None
+            ),
+            agy_account=(
+                invocation_agy_account(candidate.invocation, resolve_default=True)
+                if candidate.route == "agy"
+                else None
+            ),
         ),
-        used_pct=account_used_pct(account),
+        used_pct=account_used_pct(account, view=view),
     )
     if paused:
         return paused
@@ -1660,11 +1674,12 @@ def _evaluate_candidate(
     )
     bound = bind_agy_review_account(candidate, inputs.routing_snapshot)
     if bound is not candidate and _agy_account_usable(bound):
-        # A Gemini seat on AGY runs on account b when b has more room and every gate passes it on b's own reading;
-        # otherwise it is judged on account a as before.
+        # An AGY seat (Gemini or Claude/GPT) runs on account b when b has more room and every gate passes it
+        # on b's own reading; otherwise it is judged on account a as before.
         on_b = _evaluate_candidate(bound, inputs, author_family=author_family, review_mode=review_mode)
         if on_b.status != "excluded":
             return on_b
+    candidate = bind_codex_review_account(candidate, inputs.routing_snapshot)
     normalized_snapshot = normalize_routing_snapshot(inputs.routing_snapshot)
     codex_meter = codex_account_key(candidate)
     if codex_meter == "codex:b" or agy_account_key(candidate):
@@ -2103,8 +2118,14 @@ def _best_eligible(
         for fit_key, entries in filtered.items()
         if (kept := [item for item in entries if item[0].transport_fallback_for not in primary_names])
     }
-    # Same-model Codex accounts: an account with observed allowance outranks one
-    # without, and account b drains first among those with allowance.
+    # Same-model Codex accounts: credit-backed account a (prepaid credits) outranks
+    # account b to pace b's plan window (#2552); otherwise an account with observed
+    # plan allowance outranks one without, and account b drains first among those.
+    credit_codex_a = {
+        candidate.concrete_model
+        for entries in filtered.values() for candidate, result, _ in entries
+        if codex_account_key(candidate) == "codex:a" and result.credit is not None
+    }
     funded = {
         (candidate.concrete_model, codex_account_key(candidate))
         for entries in filtered.values() for candidate, result, _ in entries
@@ -2115,6 +2136,10 @@ def _best_eligible(
     def yields(candidate: ReviewerCandidate, result: CandidateResult) -> bool:
         account = codex_account_key(candidate)
         if not account:
+            return False
+        if account == "codex:b" and candidate.concrete_model in credit_codex_a:
+            return True
+        if account == "codex:a" and candidate.concrete_model in credit_codex_a:
             return False
         if account == "codex:a" and (candidate.concrete_model, "codex:b") in funded:
             return True
@@ -2485,7 +2510,7 @@ def resolve_reviewer(
                     0 if prioritized else (1 if tier_for_candidate[candidate.name] <= 2 else 2),
                     result.suitability_rank or 0,
                     tier_for_candidate[candidate.name],
-                    result.credit is not None,
+                    result.credit is not None and codex_account_key(candidate) != "codex:a",
                 )
                 eligible_by_fit_and_tier.setdefault(fit_key, []).append((candidate, result, rung_index))
 

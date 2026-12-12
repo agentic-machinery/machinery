@@ -655,3 +655,134 @@ def test_headroom_read_waits_out_a_whole_measured_restart_window(monkeypatch) ->
     monkeypatch.setattr(mp.urllib.request, "urlopen", held_until_ready)
     policy = {"headroom": [{"lane": "claude", "pattern": "claude-*", "max_weekly_used_pct": 90}]}
     assert mp.refusal_reason("claude-opus-5-5", policy=policy, used_pct=mp.account_used_pct(HOST_ACCOUNT)) is None
+
+
+def test_agy_claude_window_headroom_isolates_account_a_and_b_from_snapshot_view(monkeypatch) -> None:
+    """Defect class (#2552 AC-02): AGY account b Claude headroom reads account a's window or hits live Monitor
+    instead of evaluating ``agy_claude:b`` from the supplied snapshot view, in either direction."""
+    monkeypatch.setattr(
+        mp, "routing_budget_used_pct", getattr(mp.routing_budget_used_pct, "__wrapped__", mp.routing_budget_used_pct),
+    )
+
+    def boom(*_a, **_k):
+        raise AssertionError("snapshot-backed headroom check must not perform a live HTTP request")
+
+    monkeypatch.setattr(mp.urllib.request, "urlopen", boom)
+    future = (datetime.now(UTC) + timedelta(days=3)).isoformat().replace("+00:00", "Z")
+
+    def row(five_hour: float, weekly: float) -> dict:
+        windows = {
+            "five_hour": {"used_pct": five_hour, "remaining_pct": 100.0 - five_hour, "resets_at": future},
+            "weekly": {"used_pct": weekly, "remaining_pct": 100.0 - weekly, "resets_at": future},
+        }
+        return {
+            "status": "cool",
+            "claude_gpt_windows": windows,
+            "codexbar": {"stale": False, "freshness": "fresh", "claude_gpt_windows": windows},
+        }
+
+    # Account a exhausted (100% weekly), account b healthy (21% 5h, 10.5% weekly).
+    view_a_exhausted = {
+        "agents": {"gemini": row(0.0, 100.0)},
+        "agy_accounts": {"agy:claude_gpt:b": row(21.0, 10.5)},
+    }
+    policy_b = mp.policy_for_seat("agy", review=True, agy_account="b")
+    policy_a = mp.policy_for_seat("agy", review=True, agy_account="a")
+    assert any(entry.get("lane") == mp.AGY_B_CLAUDE_WINDOW_LANE for entry in policy_b["headroom"])
+    assert any(entry.get("lane") == mp.AGY_CLAUDE_WINDOW_LANE for entry in policy_a["headroom"])
+    reader = mp.account_used_pct(HOST_ACCOUNT, view=view_a_exhausted)
+    assert mp.refusal_reason("claude-opus-5-5-high", policy=policy_b, now=NOW, used_pct=reader) is None
+    assert "MODEL_HEADROOM:" in (mp.refusal_reason("claude-opus-5-5-high", policy=policy_a, now=NOW, used_pct=reader) or "")
+
+    # Reverse direction: account a healthy (10%), account b exhausted (100%) or missing.
+    view_b_exhausted = {
+        "agents": {"gemini": row(5.0, 10.0)},
+        "agy_accounts": {"agy:claude_gpt:b": row(5.0, 100.0)},
+    }
+    reader_rev = mp.account_used_pct(HOST_ACCOUNT, view=view_b_exhausted)
+    assert "MODEL_HEADROOM:" in (mp.refusal_reason("claude-opus-5-5-high", policy=policy_b, now=NOW, used_pct=reader_rev) or "")
+    assert mp.refusal_reason("claude-opus-5-5-high", policy=policy_a, now=NOW, used_pct=reader_rev) is None
+
+    view_b_missing = {"agents": {"gemini": row(5.0, 10.0)}, "agy_accounts": {}}
+    reader_missing = mp.account_used_pct(HOST_ACCOUNT, view=view_b_missing)
+    assert "MODEL_HEADROOM_USAGE_UNKNOWN:" in (
+        mp.refusal_reason("claude-opus-5-5-high", policy=policy_b, now=NOW, used_pct=reader_missing) or ""
+    )
+
+    # Saved-snapshot expiry (F2): fetched_at older than credit_max_age_s fails closed
+    # even when stored age_s=0.1, freshness="fresh", stale=False, and resets_at is in the future.
+    expired_fetched = (datetime.now(UTC) - timedelta(minutes=20)).isoformat().replace("+00:00", "Z")
+    expired_row = row(10.0, 10.5)
+    expired_row["age_s"] = 0.1
+    expired_row["fetched_at"] = expired_fetched
+    expired_row["codexbar"]["age_s"] = 0.1
+    expired_row["codexbar"]["fetched_at"] = expired_fetched
+    view_b_expired = {
+        "agents": {"gemini": row(0.0, 100.0)},
+        "agy_accounts": {"agy:claude_gpt:b": expired_row},
+    }
+    reader_expired = mp.account_used_pct(HOST_ACCOUNT, view=view_b_expired)
+    assert "MODEL_HEADROOM_USAGE_UNKNOWN:" in (
+        mp.refusal_reason("claude-opus-5-5-high", policy=policy_b, now=NOW, used_pct=reader_expired) or ""
+    )
+
+    # Unavailable AGY Claude windows on both accounts (F5, e.g. Monitor cache miss saved to file):
+    # must fail closed as MODEL_HEADROOM_USAGE_UNKNOWN directly from view without any live Monitor read.
+    unavailable_row = {"status": "unknown", "freshness": "unavailable", "stale": True, "codexbar": {"freshness": "unavailable", "stale": True}}
+    view_both_unavailable = {
+        "agents": {"gemini": unavailable_row},
+        "agy_accounts": {"agy:claude_gpt:b": unavailable_row},
+    }
+    reader_unavail = mp.account_used_pct(HOST_ACCOUNT, view=view_both_unavailable)
+    assert "MODEL_HEADROOM_USAGE_UNKNOWN:" in (
+        mp.refusal_reason("claude-opus-5-5-high", policy=policy_a, now=NOW, used_pct=reader_unavail) or ""
+    )
+    assert "MODEL_HEADROOM_USAGE_UNKNOWN:" in (
+        mp.refusal_reason("claude-opus-5-5-high", policy=policy_b, now=NOW, used_pct=reader_unavail) or ""
+    )
+
+
+def test_account_used_pct_with_view_compatible_with_two_arg_routing_budget_monkeypatch(monkeypatch) -> None:
+    """Defect class (PR #2554 F1): downstream consumer fixtures monkeypatch ``routing_budget_used_pct``
+    with a 2-arg ``(lane, *, account, now=None)`` signature that does not accept ``view=``; passing
+    ``view`` to ``account_used_pct`` must not raise ``TypeError`` on either minimal stubs or AGY snapshots."""
+    calls: list[str] = []
+
+    def legacy_consumer_stub(lane: str, *, account, now=None):
+        calls.append(lane)
+        if lane == mp.AGY_CLAUDE_WINDOW_LANE:
+            return 0.0
+        return 10.0
+
+    monkeypatch.setattr(mp, "routing_budget_used_pct", legacy_consumer_stub)
+    policy_a = mp.policy_for_seat("agy", review=True, agy_account="a")
+    policy_b = mp.policy_for_seat("agy", review=True, agy_account="b")
+
+    # Minimal synthetic routing snapshot (no claude_gpt_windows): delegates to legacy 2-arg stub without TypeError.
+    minimal_snapshot = {"agents": {"gemini": {"status": "cool"}, "codex": {"status": "cool"}}}
+    reader_min = mp.account_used_pct(HOST_ACCOUNT, view=minimal_snapshot)
+    assert mp.refusal_reason("claude-opus-5-5-high", policy=policy_a, now=NOW, used_pct=reader_min) is None
+    assert calls == [mp.AGY_CLAUDE_WINDOW_LANE]
+
+    # AGY-window-bearing snapshot: reads account a/b directly from view without raising TypeError.
+    future = (datetime.now(UTC) + timedelta(days=3)).isoformat().replace("+00:00", "Z")
+    fresh_fetched = (datetime.now(UTC) - timedelta(seconds=10)).isoformat().replace("+00:00", "Z")
+
+    def agy_row(used: float) -> dict:
+        windows = {
+            "five_hour": {"used_pct": used, "remaining_pct": 100.0 - used, "resets_at": future},
+            "weekly": {"used_pct": used, "remaining_pct": 100.0 - used, "resets_at": future},
+        }
+        return {
+            "status": "cool",
+            "claude_gpt_windows": windows,
+            "codexbar": {"stale": False, "freshness": "fresh", "age_s": 10.0, "fetched_at": fresh_fetched, "claude_gpt_windows": windows},
+        }
+
+    agy_snapshot = {
+        "agents": {"gemini": agy_row(100.0)},
+        "agy_accounts": {"agy:claude_gpt:b": agy_row(10.5)},
+    }
+    reader_agy = mp.account_used_pct(HOST_ACCOUNT, view=agy_snapshot)
+    assert mp.refusal_reason("claude-opus-5-5-high", policy=policy_b, now=NOW, used_pct=reader_agy) is None
+    assert "MODEL_HEADROOM:" in (mp.refusal_reason("claude-opus-5-5-high", policy=policy_a, now=NOW, used_pct=reader_agy) or "")
