@@ -21,6 +21,7 @@ from lu_machinery.orchestration import thread_handoff as th
 from lu_machinery.session_canary import handoff_select
 from lu_machinery.session_streams.hooks import lease_from_environment
 from lu_machinery.session_supervisor.remote import RemoteEpicClient, lease_digest
+from tests.host_context.conftest import git
 from tests.launcher_sandbox import launcher_environment
 from tests.orchestration.test_thread_handoff import sample_snapshot
 
@@ -28,8 +29,19 @@ REPO = Path(__file__).resolve().parents[2]
 
 
 def test_directed_cto_round_trip_binds_each_provider_and_rejects_receipt_drift(tmp_path, monkeypatch, capsys):
-    """Defect class: a CTO packet binds to a wrong provider, note, session, or lease generation."""
+    """Defect classes: stale CTO transfers and recovery against the wrong checkout."""
+    gather_git = th.gather_git_state
     _rollover_fixture(monkeypatch)
+    primary, product = tmp_path / "primary", tmp_path / "product"
+    for checkout in (primary, product):
+        checkout.mkdir()
+        git(checkout, "init", "--template=")
+        git(checkout, "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid",
+            "commit", "--allow-empty", "-m", checkout.name)
+    monkeypatch.setattr(th, "primary_root", lambda: primary)
+    monkeypatch.setattr(th, "product_root", lambda: product)
+    monkeypatch.setattr(th, "shared_state_root", lambda: tmp_path)
+    monkeypatch.setattr(th, "gather_git_state", gather_git)
     stream = th.cto_rollover_stream()
     note = {}
     native_thread = ""
@@ -63,14 +75,14 @@ def test_directed_cto_round_trip_binds_each_provider_and_rejects_receipt_drift(t
         monkeypatch.setenv("LEARN_UKRAINIAN_SESSION_ID", thread)
         monitor.update({
             "state": "active", "lease_digest": lease_digest(lease_from_environment()),
-            "expires_at": "2026-11-03T12:00:00Z", "stream_id": stream,
+            "expires_at": "2026-11-03T12:00:00Z", "stream_id": stream, "generation": generation,
         })
         th.write_json_atomic(tmp_path / th.default_thread_lease_path(slot), {
             "state": "held", "owner_thread_id": thread, "agent": slot, "generation": generation,
         })
 
     def invoke(*args, rc=0):
-        assert th.main(["--repo-root", str(tmp_path), *args]) == rc
+        assert th.main(list(args)) == rc
         return json.loads(capsys.readouterr().out)
 
     def detect(provider, *args, rc=0):
@@ -79,21 +91,28 @@ def test_directed_cto_round_trip_binds_each_provider_and_rejects_receipt_drift(t
             *args, rc=rc,
         )
 
-    select("claude", "claude-first", 1)
-    paths = []
-    for generation, source, target, predecessor, successor in (
-        (1, "claude", "codex", "claude-first", "codex-next"),
-        (2, "codex", "claude", "codex-next", "claude-return"),
-    ):
+    def prepare(generation, source, target, predecessor):
+        select(source, predecessor, generation)
         note.update(
             id=f"C-{generation}", created_utc="2026-11-02T20:22:30Z",
             statement=f"1. Reconcile C-201.\nHandoff token: keeper-{generation}\n"
             f"Predecessor thread: {predecessor}\nStream generation: {generation}\nDestination provider: {target}\n",
         )
-        prepared = invoke(
+        return invoke(
             "prepare", "--agent", f"{source}-epics", "--active-thread-id", predecessor,
             "--cto-target", target, "--cto-note", note["id"],
         )
+
+    def packet_args_for(prepared):
+        return ("--agent", prepared["agent"], "--lineage-id", prepared["lineage_id"],
+                "--rollover-id", prepared["rollover_id"])
+
+    paths = []
+    for generation, source, target, predecessor, successor in (
+        (1, "claude", "codex", "claude-first", "codex-next"),
+        (2, "codex", "claude", "codex-next", "claude-return"),
+    ):
+        prepared = prepare(generation, source, target, predecessor)
         packet = tmp_path / prepared["state_file"]
         paths.append(packet)
         pending = packet.read_bytes()
@@ -107,8 +126,7 @@ def test_directed_cto_round_trip_binds_each_provider_and_rejects_receipt_drift(t
         )
         assert gate.phase_rollover_detect(start)["detect_status"] == "directed"
         select(target, successor, generation + 1)
-        packet_args = ("--agent", f"{source}-epics", "--lineage-id", prepared["lineage_id"],
-                       "--rollover-id", prepared["rollover_id"])
+        packet_args = packet_args_for(prepared)
         advance = ("advance-cto", *packet_args, "--thread-id", successor)
         assert invoke(*advance, "--confirm", rc=2)["error_code"] == "CTO_ROLLOVER_RESUME_REQUIRED"
         assert invoke("confirm-started", *packet_args, "--new-thread-id", successor, rc=2)["error_code"] == (
@@ -120,15 +138,71 @@ def test_directed_cto_round_trip_binds_each_provider_and_rejects_receipt_drift(t
         note["statement"] = statement
         assert packet.read_bytes() == pending
         assert invoke(*advance)["status"] == "resumed"
+        cancel = ("cancel-cto", *packet_args, "--generation", str(th.load_state(packet)["replacement"]["generation"]))
+        assert invoke(*cancel, rc=2)["error_code"] == "CTO_ROLLOVER_ALREADY_BOUND"
         select(target, successor, generation + 2)
         assert invoke(*advance, "--confirm", rc=2)["error_code"] == "CTO_ROLLOVER_DESTINATION_CHANGED"
         select(target, successor, generation + 1)
         assert invoke(*advance, "--confirm")["status"] == "started"
         confirmed = packet.read_bytes()
+        assert invoke(*cancel, rc=2)["error_code"] == "CTO_ROLLOVER_ALREADY_BOUND"
         assert invoke(*advance, "--confirm")["status"] == "started"
         assert packet.read_bytes() == confirmed
     assert paths[0] != paths[1]
     assert [th.load_state(path)["replacement"]["status"] for path in paths] == ["started", "started"]
+
+    for generation, source, target in ((4, "claude", "codex"), (6, "codex", "claude")):
+        predecessor, successor = f"{source}-before-cancel", f"{source}-after-cancel"
+        prepared = prepare(generation, source, target, predecessor)
+        packet = tmp_path / prepared["state_file"]
+        pending = packet.read_bytes()
+        replacement = th.load_state(packet)["replacement"]
+        assert replacement["source_checkout"]["full_head"] == git(primary, "rev-parse", "HEAD").stdout.decode().strip()
+        packet_args = packet_args_for(prepared)
+        cancel = ("cancel-cto", *packet_args, "--generation", str(replacement["generation"]))
+        old_receipt = detect(target)["cto_receipt"]
+        for flag, wrong in (("--agent", f"{target}-epics"), ("--lineage-id", "lineage-missing"),
+                            ("--rollover-id", "rollover-missing"), ("--generation", "99")):
+            assert invoke(*cancel, flag, wrong, rc=2)["error_code"] == "CTO_ROLLOVER_PACKET_INVALID"
+        with monkeypatch.context() as patch:
+            patch.setattr(RemoteEpicClient, "stream", lambda *_args, **_kwargs: {"lease": None})
+            assert invoke(*cancel, rc=2)["error_code"] == "CTO_ROLLOVER_STATE_UNVERIFIED"
+        source_lease = monitor.copy()
+        monitor.update(state="released", generation=generation + 1)
+        assert invoke(*cancel, rc=2)["error_code"] == "CTO_ROLLOVER_STREAM_ADVANCED"
+        monitor.update(source_lease, state="released")
+        assert packet.read_bytes() == pending
+
+        bound = th.load_state(packet)
+        bound["replacement"]["thread_id"] = "bound-before-resume"
+        th.write_json_atomic(packet, bound)
+        assert invoke(*cancel, rc=2)["error_code"] == "CTO_ROLLOVER_ALREADY_BOUND"
+        packet.write_bytes(pending)
+
+        cancelled = invoke(*cancel)
+        assert cancelled["status"] == "cancelled"
+        assert th.load_state(packet)["replacement"]["cto_cancellation"] == cancelled["receipt"]
+        assert cancelled["receipt"]["transfer_receipt"] == old_receipt
+        assert invoke(*cancel, rc=2)["error_code"] == "CTO_ROLLOVER_ALREADY_CANCELLED"
+        assert detect(target, "--cto-receipt", old_receipt, "--current-thread-id", "late-target", rc=2)[
+            "error_code"
+        ] == "CTO_ROLLOVER_WRONG_DESTINATION"
+
+        detected = detect(source)
+        assert detected["rollover_id"] == prepared["rollover_id"]
+        assert detected["cto_receipt"] != old_receipt
+        monkeypatch.setenv(th.CTO_ROLLOVER_RECEIPT_ENV, detected["cto_receipt"])
+        select(source, successor, generation + 1)
+        start = gate.phase_rollover_detect(SimpleNamespace(
+            detect=True, repo_root=str(tmp_path), agent=f"{source}-epics",
+            session_id=successor, stream=stream, cto_target=source, task_family="",
+        ))
+        assert start["detect_status"] == "directed"
+        assert "bootstrap-replacement" in start["context"] and "confirm-replacement" in start["context"]
+        assert invoke("bootstrap-replacement", *packet_args, "-t", successor, "-e", "SessionStart")["status"] == "resumed"
+        assert invoke("confirm-replacement", *packet_args)["status"] == "started"
+        final = th.load_state(packet)["replacement"]
+        assert final["thread_id"] == successor and final["cto_cancellation"] == cancelled["receipt"]
 
 
 @pytest.fixture(params=["codex-infra", "codex-devops"])

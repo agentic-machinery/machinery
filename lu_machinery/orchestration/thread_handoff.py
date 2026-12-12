@@ -3915,15 +3915,17 @@ def _cmd_resume_locked(args: argparse.Namespace) -> int:
 
 def _wrapper_packet_context(
     args: argparse.Namespace,
-) -> tuple[Path, Path, str, Path, dict[str, Any], dict[str, Any]] | None:
+) -> tuple[Path, str, Path, dict[str, Any], dict[str, Any]] | None:
     """Load one exact rollover packet for the compact replacement wrappers."""
     try:
-        repo_root, state_root = resolve_roots(args.repo_root)
+        # A canonical packet lives in shared state. Its resume path owns the checkout check.
+        repo_root, state_root = (resolve_roots(args.repo_root) if args.repo_root or args.state_file
+                                 else (None, shared_state_root()))
         agent = normalize_agent_name(args.agent)
         if not args.lineage_id and not args.state_file:
             raise ValueError("--lineage-id or --state-file is required to locate an isolated rollover")
         state_path = resolve_state_path(
-            repo_root=repo_root,
+            repo_root=repo_root if repo_root is not None else state_root,
             state_root=state_root,
             supplied_state_file=args.state_file,
             default_path=default_state_path(agent, args.lineage_id) if args.lineage_id else None,
@@ -3941,7 +3943,7 @@ def _wrapper_packet_context(
     except (OSError, ValueError) as exc:
         print(json.dumps({"error": str(exc)}, indent=2))
         return None
-    return repo_root, state_root, agent, state_path, state, replacement
+    return state_root, agent, state_path, state, replacement
 
 
 def _derived_namespace(args: argparse.Namespace, **overrides: Any) -> argparse.Namespace:
@@ -3956,7 +3958,11 @@ def cmd_bootstrap_replacement(args: argparse.Namespace) -> int:
     packet = _wrapper_packet_context(args)
     if packet is None:
         return 2
-    _repo_root, _state_root, _agent, _state_path, state, replacement = packet
+    _state_root, _agent, _state_path, state, replacement = packet
+    if "cto_cancellation" in replacement:
+        return cmd_advance_cto(_derived_namespace(
+            args, lineage_id=state["lineage_id"], thread_id=args.replacement_thread_id, confirm=False,
+        ))
     identity = replacement.get("identity") or {}
     already_resumed = (
         replacement.get("status") in {"resumed", "started"}
@@ -3992,7 +3998,7 @@ def cmd_bootstrap_replacement(args: argparse.Namespace) -> int:
     packet = _wrapper_packet_context(args)
     if packet is None:
         return 2
-    _repo_root, state_root, agent, state_path, state, replacement = packet
+    state_root, agent, state_path, state, replacement = packet
     print(
         json.dumps(
             {
@@ -4015,7 +4021,7 @@ def cmd_confirm_replacement(args: argparse.Namespace) -> int:
     packet = _wrapper_packet_context(args)
     if packet is None:
         return 2
-    _repo_root, _state_root, agent, _state_path, _state, replacement = packet
+    _state_root, agent, _state_path, state, replacement = packet
     if replacement.get("status") not in {"resumed", "started"}:
         print(json.dumps({"error": "bootstrap-replacement must resume this packet before confirmation"}, indent=2))
         return 2
@@ -4034,6 +4040,10 @@ def cmd_confirm_replacement(args: argparse.Namespace) -> int:
             )
         )
         return 2
+    if "cto_cancellation" in replacement:
+        return cmd_advance_cto(_derived_namespace(
+            args, lineage_id=state["lineage_id"], thread_id=replacement_thread_id, confirm=True,
+        ))
     confirm_args = _derived_namespace(
         args,
         repo_root=args.repo_root,
@@ -4747,7 +4757,23 @@ def _cto_transfer_receipt(state: dict[str, Any], replacement: dict[str, Any], ag
         replacement["lineage_id"], replacement["rollover_id"], replacement["generation"],
         replacement["source_checkout"]["full_head"], transfer,
     ]
+    receipt = hashlib.sha256(json.dumps(binding, sort_keys=True).encode()).hexdigest()
+    if "cto_cancellation" not in replacement:
+        return receipt
+    cancellation = replacement["cto_cancellation"]
+    if (
+        not isinstance(cancellation, dict) or cancellation.get("transfer_receipt") != receipt
+        or parse_iso_datetime(cancellation.get("cancelled_at")) is None
+    ):
+        raise ValueError("CTO_ROLLOVER_CANCELLATION_INVALID")
+    binding.append(cancellation)
     return hashlib.sha256(json.dumps(binding, sort_keys=True).encode()).hexdigest()
+
+
+def _cto_destination(replacement: dict[str, Any]) -> tuple[str, str]:
+    transfer = replacement["cto_transfer"]
+    prefix = "source" if "cto_cancellation" in replacement else "target"
+    return transfer[f"{prefix}_slot"], transfer[f"{prefix}_harness"]
 
 
 def _pending_cto_rollovers(
@@ -4791,7 +4817,8 @@ def _pending_cto_rollovers(
     return candidates
 
 
-def _check_cto_note(transfer: dict[str, Any], provider: str) -> None:
+def _check_cto_note(transfer: dict[str, Any]) -> None:
+    provider = "codex" if transfer["target_harness"] == "codex-cli" else "claude"
     note = _require_cto_note(
         transfer["note_id"], transfer["predecessor_thread_id"], transfer["source_generation"], provider,
     )
@@ -4818,7 +4845,7 @@ def _detect_cto_transfer(args: argparse.Namespace, state_root: Path) -> int | No
             raise ValueError("CTO_ROLLOVER_AMBIGUOUS" if candidates else "CTO_ROLLOVER_RECEIPT_MISMATCH")
         source, state, replacement, receipt = candidates[0]
         transfer = replacement["cto_transfer"]
-        if transfer["target_slot"] != slot:
+        if _cto_destination(replacement)[0] != slot:
             raise ValueError("CTO_ROLLOVER_WRONG_DESTINATION")
         if (expected or args.current_thread_id) and expected != receipt:
             raise ValueError("CTO_ROLLOVER_RECEIPT_MISMATCH")
@@ -4829,7 +4856,7 @@ def _detect_cto_transfer(args: argparse.Namespace, state_root: Path) -> int | No
             raise ValueError("CTO_ROLLOVER_THREAD_MISMATCH")
         if replacement["status"] == "resumed" and not args.current_thread_id:
             raise ValueError("CTO_ROLLOVER_ALREADY_BOUND")
-        _check_cto_note(transfer, args.cto_target)
+        _check_cto_note(transfer)
         require_durable_handoff(replacement, state_root)
     except (KeyError, OSError, RuntimeError, TypeError, ValueError) as exc:
         return _cto_refusal(exc)
@@ -4838,17 +4865,77 @@ def _detect_cto_transfer(args: argparse.Namespace, state_root: Path) -> int | No
         "rollover_id": replacement["rollover_id"], "generation": replacement["generation"],
         "cto_receipt": receipt, "note_id": transfer["note_id"],
     }
+    if "cto_cancellation" in replacement:
+        payload["cto_cancelled"] = True
     print(render_cto_session_start(payload, args.current_thread_id) if args.format == "session-start" else json.dumps(payload))
     return 0
 
 
 def render_cto_session_start(payload: Mapping[str, Any], thread_id: str) -> str:
-    return (
+    selector = (f"--agent {payload['packet_agent']} --lineage-id {payload['lineage_id']} "
+                f"--rollover-id {payload['rollover_id']}")
+    thread = shlex.quote(thread_id) if thread_id else "<SessionStart-ID>"
+    handoff = (
         f"CTO DIRECTED ROLLOVER {payload['lineage_id']} / {payload['rollover_id']}.\n"
         f"Read tracker handoff_note {payload['note_id']} and follow thread-rollover before driving.\n"
-        f"Use advance-cto --agent {payload['packet_agent']} --lineage-id {payload['lineage_id']} "
-        f"--rollover-id {payload['rollover_id']} --thread-id {thread_id or '<SessionStart-ID>'}."
     )
+    if payload.get("cto_cancelled"):
+        command = f'"$LEARN_UKRAINIAN_PYTHON" -I -m {_PACKAGE}.thread_handoff'
+        return (handoff + "Transfer cancelled. Resume from the source provider's admitted session.\n"
+                f"{command} bootstrap-replacement {selector} -t {thread} -e SessionStart\n"
+                f"{command} confirm-replacement {selector}")
+    return handoff + f"Use advance-cto {selector} --thread-id {thread}."
+
+
+def cmd_cancel_cto(args: argparse.Namespace) -> int:
+    from lu_machinery.session_supervisor.remote import RemoteEpicClient
+
+    try:
+        _, state_root = _resolve_cto_roots(args.repo_root)
+        path = repo_local_path(state_root, default_state_path(args.agent, args.lineage_id))
+        if not path.is_file():
+            raise ValueError("CTO_ROLLOVER_PACKET_INVALID")
+        with (
+            task_family_advisory_lock(state_root / ".agent" / "thread-rollovers" / ".cto-rollover.lock"),
+            task_family_advisory_lock(path.parent / ".native-intent.lock"),
+        ):
+            state = load_state(path)
+            replacement, error = validate_live_lease(state, agent=args.agent, state_path=path)
+            if (
+                error or replacement is None or replacement["lineage_id"] != args.lineage_id
+                or replacement["rollover_id"] != args.rollover_id or replacement["generation"] != args.generation
+            ):
+                raise ValueError("CTO_ROLLOVER_PACKET_INVALID")
+            if "cto_transfer" not in replacement:
+                raise ValueError("CTO_ROLLOVER_TRANSFER_INVALID")
+            if replacement["status"] != "pending_start" or any(
+                replacement.get(key) is not None for key in ("thread_id", "resumed_thread_id", "cto_destination")
+            ) or replacement["identity"]["replacement_task_id"] is not None:
+                raise ValueError("CTO_ROLLOVER_ALREADY_BOUND")
+            receipt = _cto_transfer_receipt(state, replacement, args.agent)
+            if "cto_cancellation" in replacement:
+                raise ValueError("CTO_ROLLOVER_ALREADY_CANCELLED")
+            transfer = replacement["cto_transfer"]
+            current = RemoteEpicClient().stream(transfer["stream"], digest_limit=0)["lease"]
+            if current["stream_id"] != transfer["stream"] or type(current["generation"]) is not int:
+                raise ValueError("CTO_ROLLOVER_STATE_UNVERIFIED")
+            if current["generation"] > transfer["source_generation"]:
+                raise ValueError("CTO_ROLLOVER_STREAM_ADVANCED")
+            if (current["generation"] != transfer["source_generation"]
+                    or current["lease_digest"] != transfer["source_lease_digest"]
+                    or current["state"] not in {"active", "released", "expired"}):
+                raise ValueError("CTO_ROLLOVER_STATE_UNVERIFIED")
+            cancellation = {"cancelled_at": isoformat_z(utc_now()), "transfer_receipt": receipt}
+            replacement["cto_cancellation"] = cancellation
+            state["replacement"] = replacement
+            write_json_atomic(path, state)
+    except (KeyError, OSError, RuntimeError, TypeError, ValueError) as exc:
+        return _cto_refusal(exc)
+    print(json.dumps({
+        "status": "cancelled", "agent": args.agent, "lineage_id": args.lineage_id,
+        "rollover_id": args.rollover_id, "generation": args.generation, "receipt": cancellation,
+    }))
+    return 0
 
 
 def cmd_advance_cto(args: argparse.Namespace) -> int:
@@ -4864,9 +4951,9 @@ def cmd_advance_cto(args: argparse.Namespace) -> int:
             if receipt != os.environ.get(CTO_ROLLOVER_RECEIPT_ENV):
                 raise ValueError("CTO_ROLLOVER_RECEIPT_MISMATCH")
             transfer = replacement["cto_transfer"]
-            harness = transfer["target_harness"]
+            slot, harness = _cto_destination(replacement)
             provider = "codex" if harness == "codex-cli" else "claude"
-            _check_cto_note(transfer, provider)
+            _check_cto_note(transfer)
             require_checkout_continuity(replacement, repo_root)
             require_durable_handoff(replacement, state_root)
             lease = _current_cto_stream_lease(harness)
@@ -4876,7 +4963,7 @@ def cmd_advance_cto(args: argparse.Namespace) -> int:
             if transfer["predecessor_thread_id"] == thread_id:
                 raise ValueError("CTO_ROLLOVER_THREAD_MISMATCH")
             _require_cto_native_identity(harness, thread_id)
-            thread_generation = _require_cto_thread_lease(state_root, transfer["target_slot"], thread_id)
+            thread_generation = _require_cto_thread_lease(state_root, slot, thread_id)
             destination = {
                 "thread_id": thread_id, "thread_generation": thread_generation,
                 "stream_generation": lease.generation, "stream_lease_id": lease.lease_id,
@@ -5619,6 +5706,24 @@ def build_parser() -> argparse.ArgumentParser:
     advance_cto.add_argument("--thread-id", required=True)
     advance_cto.add_argument("--confirm", action="store_true", help="Confirm after reading and reconciling the exact CTO note.")
     advance_cto.set_defaults(func=cmd_advance_cto)
+
+    cancel_cto = subparsers.add_parser(
+        "cancel-cto", help="Cancel an unstarted CTO transfer and admit recovery by its source provider.",
+        description="Record a cancellation receipt for one exact unstarted directed CTO transfer.",
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog=(
+            "Example:\n  .venv/bin/python -m lu_machinery.orchestration.thread_handoff cancel-cto "
+            "--agent claude-epics --lineage-id lineage-a1 --rollover-id rollover-b2 --generation 1\n"
+            "Outputs: a cancellation receipt in the rollover packet and on stdout.\n"
+            "Exit codes: 0 on cancellation, 2 on refusal.\nRelated: detect, bootstrap-replacement, confirm-replacement."
+        ),
+    )
+    cancel_cto.add_argument("--agent", required=True, choices=[slot for slot, _ in CTO_ROLLOVER_SLOTS.values()],
+                            help="Exact source slot (packet_agent from detect).")
+    cancel_cto.add_argument("--lineage-id", required=True, type=argparse_lineage_id, help="Exact packet lineage ID.")
+    cancel_cto.add_argument("--rollover-id", required=True, type=argparse_rollover_id, help="Exact packet rollover ID.")
+    cancel_cto.add_argument("--generation", required=True, type=int, help="Exact packet generation from detect.")
+    cancel_cto.set_defaults(func=cmd_cancel_cto)
 
     claim_thread_lease_parser = subparsers.add_parser(
         "claim-thread-lease",
