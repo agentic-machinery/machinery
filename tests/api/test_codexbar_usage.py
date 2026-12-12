@@ -2679,6 +2679,56 @@ def test_private_outcome_keeps_public_normalization(monkeypatch, provider):
         assert result["fetched_at"] == "2026-11-13T00:00:00Z"
     else:
         assert seen == [(provider, 3, None)]
+        _assert_grok_subscription_row_recovers(monkeypatch, module, outcome)
+
+
+def _assert_grok_subscription_row_recovers(monkeypatch, module, healthy):
+    """The subscriptions row must not hide a Grok usage HTTP 503 behind a cache miss."""
+    from lu_machinery.api import runtime_router, state_helpers, subscriptions
+
+    monitor_reader = subscriptions._monitor_reading
+    pools = {}
+    monkeypatch.setattr(subscriptions, "_read_cache", lambda: (pools, {"status": "ok"}))
+    monkeypatch.setattr(subscriptions, "_monitor_reading", lambda key: monitor_reader(key) if key == "grok" else None)
+    monkeypatch.setattr(subscriptions.account_logins, "plan_facts", lambda _today: {"reason": "not_configured"})
+    monkeypatch.setattr(state_helpers, "_ttl_cache", {})
+    monkeypatch.setattr(subscription_usage_mod, "_last_good_data", {})
+    monkeypatch.setattr(subscription_usage_mod, "_last_failure_data", {})
+
+    def row():
+        payload = json.loads(runtime_router.runtime_subscriptions().body)
+        group = next(group for group in payload["providers"] if group["provider"] == "grok")
+        return group["accounts"][0], payload
+
+    secret = "SYNTHETIC_PROBE_PAYLOAD"
+    module.probe_subscription = lambda *args, **kwargs: {
+        "outcome": "error", "error": {"kind": "fetch_error", "code": 503, "message": secret},
+    }
+    assert subscription_usage_mod.refresh_provider_usage_data(["grok"], timeout_s=3) == {}
+    failed, payload = row()
+    assert failed["reading"] == {
+        "status": "unknown", "read_at": None, "age_s": None, "reason_code": "grok_usage_http_503",
+    }
+    assert failed["weekly"]["status"] == "unknown" and failed["weekly"].get("used_pct") is None
+    assert secret not in json.dumps(payload)
+    assert "NO READING (grok usage http 503)" in _home_row(_render_home_usage(payload), "Grok+Cursor")
+
+    cache_entry = {"usage": healthy["record"]}
+    pools["Grok+Cursor"] = cache_entry
+    cache_entry["read_at"] = (datetime.now(UTC) - timedelta(minutes=30)).isoformat()
+    assert row()[0]["reading"] == failed["reading"]
+    cache_entry["read_at"] = datetime.now(UTC).isoformat()
+    cached, _ = row()
+    assert cached["source"] == "usage_cache" and cached["reading"]["status"] == "fresh"
+    assert cached["weekly"]["used_pct"] == 37.5
+
+    pools.clear()
+    module.probe_subscription = lambda *args, **kwargs: healthy
+    assert "grok" in subscription_usage_mod.refresh_provider_usage_data(["grok"], timeout_s=3)
+    recovered, payload = row()
+    assert recovered["source"] == "monitor" and recovered["reading"]["status"] == "fresh"
+    assert recovered["reading"]["reason_code"] is None and recovered["weekly"]["used_pct"] == 37.5
+    assert "63%</td>" in _home_row(_render_home_usage(payload), "Grok+Cursor")
 
 
 def test_path_loaded_private_module_normalizes_data(private_binding, capsys):
