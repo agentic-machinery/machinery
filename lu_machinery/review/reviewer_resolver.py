@@ -1403,6 +1403,7 @@ def _hard_exclusion_reason(candidate: ReviewerCandidate, inputs: ResolverInputs)
     if candidate.route == "claude" and not account.resolved:
         return f"claude account unresolved: {account.refusal}"
     from lu_machinery.agent_runtime.model_pause import (
+        ModelPausedRefused,
         account_used_pct,
         policy_for_seat,
         refusal_reason,
@@ -1417,26 +1418,29 @@ def _hard_exclusion_reason(candidate: ReviewerCandidate, inputs: ResolverInputs)
 
     snapshot = inputs.routing_snapshot
     view = snapshot if isinstance(snapshot, Mapping) and isinstance(snapshot.get("agents"), Mapping) else None
-    paused = refusal_reason(
-        candidate_dispatch_model(candidate),
-        policy=policy_for_seat(
-            candidate.route,
-            review=True,
-            check_headroom=not inputs.structural,
-            plan_metered=not (candidate.route == "claude" and account.api_key),
-            codex_account=(
-                invocation_codex_account(candidate.invocation, resolve_default=True)
-                if candidate.route == "codex"
-                else None
+    try:
+        paused = refusal_reason(
+            candidate_dispatch_model(candidate),
+            policy=policy_for_seat(
+                candidate.route,
+                review=True,
+                check_headroom=not inputs.structural,
+                plan_metered=not (candidate.route == "claude" and account.api_key),
+                codex_account=(
+                    invocation_codex_account(candidate.invocation, resolve_default=True)
+                    if candidate.route == "codex"
+                    else None
+                ),
+                agy_account=(
+                    invocation_agy_account(candidate.invocation, resolve_default=True)
+                    if candidate.route == "agy"
+                    else None
+                ),
             ),
-            agy_account=(
-                invocation_agy_account(candidate.invocation, resolve_default=True)
-                if candidate.route == "agy"
-                else None
-            ),
-        ),
-        used_pct=account_used_pct(account, view=view),
-    )
+            used_pct=account_used_pct(account, view=view),
+        )
+    except ModelPausedRefused as exc:
+        return str(exc)
     if paused:
         return paused
     # Custom ladders and pins cannot fabricate review authority for a

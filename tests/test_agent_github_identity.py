@@ -21,7 +21,7 @@ def rescue_app(tmp_path, monkeypatch):
 
     from lu_machinery.agent_runtime import agent_github_identity as module
 
-    directory = tmp_path / "config" / "learn-ukrainian" / "agent-github-app"
+    directory = tmp_path / "config" / "machinery" / "agent-github-app"
     directory.mkdir(parents=True, mode=0o700)
     material = (
         rsa.generate_private_key(public_exponent=65537, key_size=2048)

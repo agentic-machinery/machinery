@@ -36,6 +36,7 @@ import yaml
 from lu_machinery import state_paths
 from lu_machinery.common import json_depth
 from lu_machinery.common.repo_root import configured_primary_root, machinery_path, machinery_root, main_checkout_root
+from lu_machinery.common.user_config import config_file as _user_config_file
 
 from .attempt_safe_read import (
     MAX_ATTEMPT_READ_BYTES as MAX_ATTEMPT_READ_BYTES,
@@ -307,18 +308,6 @@ def resolve_claude_budget_usd(label: str | None, requested: object = None) -> fl
     if isinstance(requested, bool) or not 0 < amount <= cap or round(amount, 2) != amount:
         raise ClaudeAccountRefused("claude_account_budget_cap_invalid")
     return amount
-
-
-def _user_config_file(environ: Mapping[str, str] | None, override: str, name: str) -> Path | None:
-    """``override`` if set (empty means none), else ``name`` in the user's learn-ukrainian config directory."""
-    env = os.environ if environ is None else environ
-    if override in env:
-        value = env[override]
-        return Path(value) if value else None
-    base = env.get("XDG_CONFIG_HOME")
-    if not base or not Path(base).is_absolute():
-        base = str(Path.home() / ".config")
-    return Path(base) / "learn-ukrainian" / name
 
 
 def claude_accounts_file(environ: Mapping[str, str] | None = None) -> Path | None:

@@ -30,7 +30,7 @@ from pathlib import Path
 from stat import S_ISREG
 from typing import Any, Literal, TypeGuard
 
-from lu_machinery.common import json_depth
+from lu_machinery.common import json_depth, user_config
 from lu_machinery.common.jsonl import jsonl_lines
 
 
@@ -204,7 +204,7 @@ def timestamp(value) -> datetime | None:
 
 
 def config_path() -> Path:
-    return Path(os.environ.get("XDG_CONFIG_HOME", Path.home() / ".config")) / "learn-ukrainian" / "budget_pools.json"
+    return user_config.config_path("budget_pools.json")
 
 
 def read_policy(path: Path | None = None) -> Policy:

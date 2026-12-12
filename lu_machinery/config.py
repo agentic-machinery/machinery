@@ -19,7 +19,7 @@ from __future__ import annotations
 
 from typing import Any
 
-from lu_machinery.common import json_depth
+from lu_machinery.common import json_depth, user_config
 from lu_machinery.common.repo_root import machinery_path
 from lu_machinery.config_layer.loader import MAX_DEPTH
 from lu_machinery.config_layer.schemas import validate_config
@@ -133,7 +133,10 @@ DISPATCH_RELEASE_HOLD_S: float
 # CTO seat safe mode (lu_machinery/cto_safe_mode.py). The CTO supervisor writes this file after two
 # consecutive fast deaths of the CTO seat and clears it only with its own clear command. While it
 # exists, new write dispatches and pr-merge from the CTO seat are refused; dispatched workers are not.
-CTO_SAFE_MODE_FILE = "~/.config/learn-ukrainian/cto-seat/safe-mode.json"
+CTO_SAFE_MODE_ENTRY = "cto-seat/safe-mode.json"
+# Keep the supervisor's published path for this release. The reader resolves the entry separately.
+CTO_SAFE_MODE_DEFAULT = f"~/.config/{user_config.LEGACY_CONFIG_DIR_NAME}/{CTO_SAFE_MODE_ENTRY}"
+CTO_SAFE_MODE_FILE = CTO_SAFE_MODE_DEFAULT
 
 _DISPATCH_CONSTANT_NAMES = frozenset({
     "DISPATCH_MAX_LIVE_WRITE_WORKERS",
