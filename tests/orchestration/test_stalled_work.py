@@ -334,9 +334,9 @@ def test_a_cleared_task_with_a_removed_worktree_is_not_an_error(host):
 def test_a_live_task_with_unreadable_git_evidence_is_still_an_error(host):
     """Defect class: the fix hides a real stall.
 
-    A live, branch-holding or writable record without a repository, an unpushed
-    commit that only an unfetched remote head might contain, and a malformed
-    object listing all stay errors.
+    A live, branch-holding or writable record without a repository and a malformed
+    object listing stay scan errors. A local commit that an unfetched remote head
+    might contain stays unresolved.
     """
     host.record("live", repository=None, repo=None, status="running", worktree_branch="codex/live", pr=7)
     host.record("branch", repository=None, repo=None, status="failed", worktree_branch="codex/other")
@@ -352,8 +352,8 @@ def test_a_live_task_with_unreadable_git_evidence_is_still_an_error(host):
         "live: task_repository_missing",
         "reviewtree: task_repository_missing",
         "writer: task_repository_missing",
-        "one: git evidence unavailable: unfetched remote head",
     ]
+    assert report["needs_git_evidence"] == {"one": "missing_remote_object"}
     assert report["rows"] == []
     assert report["unbound_terminal_records"] == {}
     host.unfetched.clear()
@@ -372,6 +372,34 @@ def test_a_live_task_with_unreadable_git_evidence_is_still_an_error(host):
     assert host.scan()["errors"][-1] == "one: git evidence unavailable: rev-list"
 
 
+def test_missing_remote_object_does_not_block_independent_stall_routing(host):
+    """Defect class: one task's missing remote Git object suppresses independently proven stalls."""
+    host.record("uncertain", worktree_branch="codex/uncertain")
+    host.record("proven", status="done", worktree_disposition="removed", final_branch_head_commit=REMOTE)
+    host.facts.local_branches["codex/uncertain"] = LOCAL
+    host.facts.remote_heads.update({"codex/uncertain": UNFETCHED, "codex/fix": REMOTE})
+    host.unfetched.add(UNFETCHED)
+
+    report = host.scan()
+    plane = host.tmp_path / "fleet"
+    host.monkeypatch.setattr(mod, "load_fleet_repos", lambda: {})
+    host.monkeypatch.setattr(mod, "state_root", lambda: host.tmp_path)
+    host.monkeypatch.setattr(mod, "scan", lambda *args, **kwargs: report)
+    host.monkeypatch.setattr(mod, "AuthorityService", lambda *, root: AuthorityService(root=plane))
+    routed = mod.run(argparse.Namespace(tasks_dir=host.tasks, route=True, cadence_seconds=1800), now=NOW)
+
+    assert len(routed.get("messages", [])) == 2
+    assert routed["errors"] == []
+    assert routed["needs_git_evidence"] == {"uncertain": "missing_remote_object"}
+    assert [(row["task_id"], row["kind"]) for row in routed["rows"]] == [("proven", "no_open_pr")]
+    with AuthorityService(root=plane) as service:
+        lane_id, summary_id = routed["messages"]
+        assert [service.get_message(mid).recipient for mid in (lane_id, summary_id)] == ["codex-devops", "claude-cto"]
+        for mid in (lane_id, summary_id):
+            payload = json.loads(service.read_message_body(mid).split("\n", 1)[1])
+            assert [(row["task_id"], row["kind"]) for row in payload] == [("proven", "no_open_pr")]
+
+
 def test_settled_task_with_deleted_branch_has_no_stalled_error(host):
     """Defect class: a gone ref of a settled task reported as a stalled-work error."""
     host.record(status="failed")
@@ -388,11 +416,11 @@ def test_settled_task_with_deleted_branch_has_no_stalled_error(host):
 
 
 @pytest.mark.parametrize(
-    ("status", "disposition", "expected"),
-    [("done", "removed", []), ("running", None, ["one"])],
+    ("status", "disposition"),
+    [("done", "removed"), ("running", None)],
     ids=["settled-removed", "live-missing"],
 )
-def test_missing_git_evidence_respects_task_settlement(host, capsys, status, disposition, expected):
+def test_missing_git_evidence_respects_task_settlement(host, capsys, status, disposition):
     """Defect class: a settled task's removed Git evidence reported as an error."""
     host.record(status=status, worktree_disposition=disposition)
     if disposition == "removed":
@@ -407,14 +435,15 @@ def test_missing_git_evidence_respects_task_settlement(host, capsys, status, dis
     )
     args = ["stalled", "--tasks-dir", str(host.tasks), "--state-file", str(host.tmp_path / "state.json")]
     tick_args = [*args, "--tick"]
-    unknown_lines = [f"<6>stalled-work: unknown: {task}: git evidence unavailable" for task in expected]
+    unknown_lines = ["<6>stalled-work: unknown: one: git evidence unavailable"]
 
     assert mod.main(tick_args) == 0
     assert capsys.readouterr().out.splitlines() == unknown_lines
     assert mod.main(args) == 0
     report = json.loads(capsys.readouterr().out)
     assert report["errors"] == report["rows"] == []
-    assert report["unknown_tasks"] == expected
+    assert report["unknown_tasks"] == ["one"]
+    assert report["needs_git_evidence"] == {"one": "missing_remote_object"}
 
     checked_at += timedelta(hours=1)
     assert mod.main(tick_args) == 0
