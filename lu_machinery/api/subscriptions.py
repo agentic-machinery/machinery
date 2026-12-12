@@ -17,7 +17,8 @@ provider can be compared side by side. The reader takes its data only from:
   A process without the Monitor's scheduler, such as the console command,
   has none, and those accounts show as unknown. The existing Monitor scheduler
   owns Claude refresh; the page never reads the Claude rows of the
-  external usage-cache writer;
+  external usage-cache writer. The Monitor also supplies Grok usage or a
+  probe failure when the file has no fresh Grok quota reading;
 * the operator's plan-facts file (``account_logins.plan_facts``).
 
 It never calls CodexBar, a provider or the HTTP API. The fields follow
@@ -32,8 +33,8 @@ Free text from the cache that looks like an email address is dropped.
 
 Each section carries a ``status``: ``ok``, ``none`` (the provider has no such
 thing) or ``unknown`` with a ``reason``. A missing number is ``null``, never
-zero. A reading older than ``STALE_AFTER_S`` is ``stale``; its numbers stay,
-marked as such.
+zero. A reading older than ``STALE_AFTER_S`` is ``stale`` and retains its numbers.
+For Grok, a Monitor probe failure supplies the reason when no fresh reading is available.
 """
 
 from __future__ import annotations
@@ -111,6 +112,7 @@ PROVIDERS: tuple[tuple[str, str, tuple[tuple[str, str, str, str], ...]], ...] = 
 
 
 NO_MONITOR_READING = "no_monitor_reading"
+GROK_USAGE_HTTP_503 = "grok_usage_http_503"
 # A pool with quota groups: each account reads its group's titled "<group> weekly" and "<group> 5-hour" windows.
 _CACHE_GROUPS = {"AGY Gemini": "Gemini", "AGY Claude/GPT": "Claude/GPT"}
 # Providers without a real 5-hour window (CodexBar 0.69's "Session" mirrored the weekly percent).
@@ -514,6 +516,21 @@ def _monitor_account(record: Mapping[str, Any] | None, now: datetime, *, provide
     return {"reading": reading, **result}
 
 
+def _grok_monitor_usage(reader: MonitorReader, now: datetime) -> dict[str, Any] | None:
+    """Use the Monitor's existing Grok observation when the file has no fresh quota."""
+    try:
+        record = reader("grok")
+    except Exception:
+        return None
+    if record and record.get("last_failure_at"):
+        reason = GROK_USAGE_HTTP_503 if record.get("last_failure_code") == 503 else PROVIDER_ERROR
+        return {"reading": {**_reading(None, now), "reason": reason}, **_blank_usage(reason)}
+    usage = _monitor_account(record, now, provider="grok")
+    if usage["reading"]["status"] == "fresh" and usage["weekly"]["status"] == "ok":
+        return usage
+    return None
+
+
 # --- plan facts and the snapshot --------------------------------------------------------------------
 
 
@@ -556,6 +573,7 @@ def subscriptions_snapshot(*, now: datetime | None = None, monitor_reader: Monit
         for account, key, source, source_key in accounts:
             if not agy_b_configured and account in _AGY_B_ROWS:
                 continue
+            usage_source = "usage_cache" if source == "cache" else "monitor"
             if source != "cache" and source_key not in monitor:
                 try:
                     monitor[source_key] = reader(source_key)
@@ -565,7 +583,15 @@ def subscriptions_snapshot(*, now: datetime | None = None, monitor_reader: Monit
                 if source == "cache":
                     usage = _cache_account(cache.get(source_key), now, provider=provider,
                                            group=_CACHE_GROUPS.get(account))
-                    if cache_status["status"] != "ok" and usage["reading"]["status"] == "unknown":
+                    if provider == "grok" and (usage["reading"]["status"] != "fresh" or usage["weekly"]["status"] != "ok"):
+                        fallback = _grok_monitor_usage(reader, now)
+                        if fallback is not None:
+                            usage, usage_source = fallback, "monitor"
+                        elif usage["reading"]["status"] == "fresh":
+                            reason = "no_weekly_window"
+                            usage = {"reading": {**_reading(None, now), "reason": reason}, **_blank_usage(reason)}
+                    if (usage_source == "usage_cache" and cache_status["status"] != "ok"
+                            and usage["reading"]["status"] == "unknown"):
                         usage["reading"]["reason"] = f"usage_cache_{cache_status['status']}"
                 else:
                     usage = _monitor_account(monitor[source_key], now, provider=provider,
@@ -580,8 +606,7 @@ def subscriptions_snapshot(*, now: datetime | None = None, monitor_reader: Monit
             if key in _CREDITS_RENEW_WITH_PLAN and usage["credits"].get("status") == "ok":
                 usage["credits"]["renews_on"] = plan.get("next_renewal_on")
             rows.append({
-                "account": account, "plan_key": key,
-                "source": "usage_cache" if source == "cache" else "monitor",
+                "account": account, "plan_key": key, "source": usage_source,
                 **usage, "plan": plan, "note": _ACCOUNT_NOTES.get(account),
             })
         providers.append({"provider": provider, "label": label, "accounts": rows})
@@ -638,7 +663,7 @@ POOL_TARGET_VERDICTS = ("behind", "on_target", "exhausted", "unknown")
 POOL_PACE_REASONS = frozenset({
     "lasts_to_reset", "on_pace", "too_early_in_window", "runs_out_before_reset",
     "weekly_used_up", "session_used_up", "cto_reserve", "conserve",
-    "no_reading", "read_time_in_future", NO_MONITOR_READING, PROVIDER_ERROR, "unreadable_reading",
+    "no_reading", "read_time_in_future", NO_MONITOR_READING, PROVIDER_ERROR, GROK_USAGE_HTTP_503, "unreadable_reading",
     "usage_cache_missing", "usage_cache_not_configured", "usage_cache_unreadable", "usage_cache_invalid",
     "no_weekly_window", "not_reported", "no_pace", "last_to_reset_unknown", "no_account_row", "stale_reading",
     "runs_out_before_target", "behind_target", "on_target",
@@ -969,9 +994,8 @@ class PaceReadings:
     """The last fresh readings per pool, kept by the Monitor process that serves pool verdicts.
 
     They detect what one reading cannot say: an early reset under an unmoved anchor (the used
-    percent drops) and a credit balance's burn over time. A restart forgets both. The window then
-    starts at the anchor and says so (``anchor_fallback``), and the credit burn stays unmeasured
-    until a new baseline is an hour old.
+    percent drops) and burn for credit pools without a stored spend history. A restart forgets
+    these observations. Claude credit burn uses settled dispatch records independently of them.
     """
 
     def __init__(self) -> None:
@@ -1104,8 +1128,8 @@ def credit_pool_status(
     as ``usage_usd`` and ``spend_lower_bound``, and its balance is the amount less it (``None``: the
     task store was unreadable, so the balance is unmeasured). A measured burn below the burn required
     to spend the balance by the target is the typed ``credit_expiring_unspent`` reason: at that pace
-    credit is lost at renewal. The burn is measured within one cycle only, and only from exact spend:
-    a lower bound's balance and its change over time bound nothing, so its burn stays unmeasured.
+    credit is lost at renewal. Claude's burn averages exact settled spend since the cycle began.
+    A lower bound leaves burn unmeasured.
     """
     cycle = _credit_cycle(_dict(row.get("plan")), model["renewal_anchor"], now)
     renewal = cycle[1] if cycle else None
@@ -1136,8 +1160,12 @@ def credit_pool_status(
     if balance == 0:
         result.update(status="near_cap", pace_reason="credit_used_up")
         return result
-    burn = (readings.credit_burn(pool, balance, read_at, cycle=renewal)
-            if readings is not None and result["spend_lower_bound"] is not True else None)
+    burn = None
+    if model["reading"] == "dispatch_token_estimate" and _dict(model["route"]).get("agent") == "claude":
+        if cycle is not None and spend is not None and not spend[1]:
+            burn = credit_lane.credit_cycle_burn(spend[0], cycle[0], read_at)
+    elif readings is not None and result["spend_lower_bound"] is not True:
+        burn = readings.credit_burn(pool, balance, read_at, cycle=renewal)
     required = 100.0 / ((renewal - now).total_seconds() / 3600.0)
     result["required_burn_pct_per_hour"] = required
     if burn is None:

@@ -4,9 +4,11 @@ from __future__ import annotations
 
 import io
 import json
+from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime, timedelta
 from email.message import Message
 from pathlib import Path
+from threading import Event
 from time import monotonic
 from typing import Any
 from urllib.request import HTTPSHandler
@@ -19,6 +21,7 @@ from lu_machinery.api import ai_accounts, subscriptions
 from lu_machinery.api.main import create_app
 from lu_machinery.api.monitor_context import fixture_context
 from lu_machinery.api.product_contribution import EMPTY
+from lu_machinery.fleet import prepaid_status
 
 _ROUTE = "/api/ai-accounts/v1"
 _UNKNOWN = {"value": None, "source": "unknown", "age_s": None}
@@ -144,6 +147,44 @@ def test_unconfigured_reporting_reads_dispatch_spend_estimate(monitor):
     _figure_is(rows[_CODEX_POOL]["spent"], 0, "estimate")
 
 
+def test_cold_accounts_request_does_not_wait_for_task_inventory(monitor, monkeypatch):
+    """Defect class: the first spend read blocks on a cold inventory walk."""
+    client, tasks = monitor
+    _priced_claude_run(tasks)
+    advised = json.loads((tasks / "priced-run.json").read_text())
+    advised.update(task_id="advised-run", claude_account="szb", model="claude-sonnet-5-5", mode="workspace-write",
+                   usage={"total_cost_usd": 9, "modelUsage": {
+                       "claude-sonnet-5-5": {"costUSD": 3}, "claude-opus-5-5": {"costUSD": 6},
+                   }})
+    (tasks / "advised-run.json").write_text(json.dumps(advised), encoding="utf-8")
+    entered, release = Event(), Event()
+    original = prepaid_status.iter_task_record_stats
+
+    def blocked(*args, **kwargs):
+        entered.set()
+        assert release.wait(5)
+        yield from original(*args, **kwargs)
+
+    monkeypatch.setattr(prepaid_status, "iter_task_record_stats", blocked)
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        future = pool.submit(client.get, _ROUTE)
+        try:
+            assert entered.wait(5)
+            response = future.result(timeout=0.9)
+            assert response.status_code == 503
+            assert response.headers["Retry-After"] == "2"
+        finally:
+            release.set()
+
+    credits = _credit_rows(client)
+    for pool_id, spend in ((_CLAUDE_POOL, 6), ("claude:b:api_credit", 9)):
+        row = credits[pool_id]
+        _figure_is(row["spent"], spend, "estimate")
+        assert row["spend_lower_bound"] is False
+        assert row["pace_reason"] == "credit_expiring_unspent"
+        assert row["pace_deficit_pct_per_hour"] > 0
+
+
 def test_unpriced_run_cannot_turn_into_zero_spend_or_full_balance(monitor):
     """Defect class: a missing task cost yields an apparent zero and full balance."""
     client, tasks = monitor
@@ -199,6 +240,9 @@ def test_cost_reports_replace_estimate_and_follow_cursor(monitor, tmp_path, monk
     _figure_is(rows[_CLAUDE_POOL]["spent"], 3.255, "provider")
     assert rows[_CLAUDE_POOL]["spent"]["age_s"] >= 7200
     _figure_is(rows[_CLAUDE_POOL]["left"], rows[_CLAUDE_POOL]["granted"]["value"] - 3.255, "estimate")
+    assert rows[_CLAUDE_POOL]["spend_lower_bound"] is False
+    assert rows[_CLAUDE_POOL]["pace_reason"] == "credit_expiring_unspent"
+    assert rows[_CLAUDE_POOL]["pace_deficit_pct_per_hour"] > 0
     _figure_is(rows[_CODEX_POOL]["spent"], 12.9, "provider")
     assert sorted(cursor or "" for host, cursor in calls if host == "api.anthropic.com") == ["", "fixture-cursor"]
     assert calls.count(("api.openai.com", None)) == 1

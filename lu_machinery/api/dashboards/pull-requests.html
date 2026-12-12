@@ -5,6 +5,7 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Pull requests — Machinery</title>
 <link rel="icon" href="data:,">
+<script src="/machinery.js"></script>
 <link rel="stylesheet" href="/machinery.css">
 <style>
   .pr-summary { display: flex; flex-wrap: wrap; gap: 10px 18px; margin: 4px 0 10px; font-size: 13px; }
@@ -22,7 +23,7 @@
     </div>
     <div class="header-utils">
       <nav class="sites" id="machinery-sites" aria-label="Sites"></nav>
-      <button type="button" class="theme-toggle" id="theme-toggle">Theme: Auto</button>
+      <div id="theme-toggle"></div>
       <div class="refresh">
         <span class="muted" id="last-refresh">Loading…</span>
         <button type="button" class="retry" id="refresh-retry" hidden aria-label="Retry refresh">Retry</button>
@@ -48,7 +49,6 @@
     <div id="prs-content">Loading…</div>
   </section>
 </main>
-<script src="/machinery.js"></script>
 <script>
 "use strict";
 const {
