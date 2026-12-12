@@ -196,6 +196,40 @@ def test_malformed_json_in_corpus_and_benchmark_preserves_json_out_and_exits_non
     assert "malformed_json_inconclusive" in summary["latency_error"]
 
 
+def test_non_dict_shfmt_statement_is_classified_as_parser_exec_error(tmp_path: Path) -> None:
+    harness = _load_harness()
+    fake_shfmt = _write_executable(
+        tmp_path / "shfmt-bad-statement",
+        '#!/usr/bin/bash\nprintf \'%s\\n\' \'{"Type":"File","Stmts":[{},null]}\'\n',
+    )
+
+    outcome = harness.evaluate_shfmt(_benign_case(harness), str(fake_shfmt))
+
+    assert outcome.parse_status == "parser_exec_error"
+    assert outcome.decision == "inconclusive"
+    assert outcome.reason == "malformed_json_inconclusive"
+    assert "Stmts" in outcome.parse_error
+
+
+def test_blank_shfmt_version_exits_before_evaluation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    harness = _load_harness()
+    _install_fake_treesitter(monkeypatch)
+    monkeypatch.setattr(harness, "ALL_CASES", [])
+    monkeypatch.setattr(harness, "run_latency_benchmark", lambda *_args: {})
+    for version_answer in ("", " \\t\\n"):
+        fake_shfmt = _write_executable(
+            tmp_path / "shfmt-blank-version", f"#!/usr/bin/bash\nprintf '%b' '{version_answer}'\n"
+        )
+        monkeypatch.setattr(sys, "argv", ["spike_harness.py", "--shfmt-bin", str(fake_shfmt)])
+
+        assert harness.main() == 2
+        captured = capsys.readouterr()
+        assert "shfmt --version returned no version" in captured.err
+        assert captured.out == ""
+
+
 def test_timeout_in_benchmark_and_oracle_bash_n_preserves_json_out_and_excludes_from_score(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
