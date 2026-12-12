@@ -11,6 +11,11 @@ follow-up cap. Briefed workers deliver through merge and closeout. You land only
 without a brief. Use the lane mechanics in `drive-epic` and the delivery skills
 `full-send`, `full-stop`, `takeover`, `modernize` and `review-loop` as applicable.
 
+Claude is the default CTO. The native Codex CTO uses GPT-6.3 Astra at high effort
+with Code Mode when the host selector is authorized after the isolated trial.
+Both launchers use the same stream, tracker lane and durable CTO inbox. The
+keeper owns CTO restarts.
+
 | When | Read |
 | --- | --- |
 | Start or resume | [Startup](references/startup.md), then the first [cycle](references/cycle.md) |

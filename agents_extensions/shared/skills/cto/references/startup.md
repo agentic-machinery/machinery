@@ -1,12 +1,16 @@
 # Startup
 
-Confirm the host launcher `lu-start-cto [a|b] [--here]` and its account. If launched another
+Confirm the host launcher, selected provider and account. `lu-start-cto [a|b] [--here]`
+selects Claude by default. Once authorized on this host, `lu-start-cto --provider codex`
+selects native Codex with GPT-6.3 Astra, high effort and Code Mode. If launched another
 way, write the handoff, record a [ledger](learning.md) item and relaunch or request relaunch
 through that launcher. Refer to the host launcher in messages and handoffs so account choice
 is preserved. Before dispatch, load the served core and task:driver rules via
 `/api/rules?scope=core&format=markdown` and `/api/rules?scope=task:driver&format=markdown`
 (offline: `_load-via-api.md`) and `model-assignment.md` from the installed shared rules.
 Use the launcher-exported `$LEARN_UKRAINIAN_PYTHON` and session scratch.
+For Codex, require the verified SessionStart banner, official native ID, trusted
+`native_codex_cto` profile and current stream lease. Stop on gate or hydration refusal.
 
 ## 2. Read the handoff and the mistakes ledger
 
@@ -37,14 +41,18 @@ The first cycle report states the three reads.
 
 ## 3. Resume exactly the named rollover
 
-Resume only the lineage and rollover named by the launch prompt or newest handoff via
-`thread-rollover` (`references/resume.md`). Stop and reread the handoff if confirmation fails.
-Use that skill for archival and leave other candidates alone.
+Resume only the lineage and rollover named by SessionStart. For a directed CTO
+transfer, use [native CTO resume and confirmation](../../thread-rollover/references/resume.md#native-cto-resume-and-confirmation).
+Complete the reconciliation below before confirming. For an existing undirected Claude
+packet, use the standard resume procedure in the same skill. Stop on confirmation
+failure. After Codex confirmation, mint the [CTO recall canary](../../thread-rollover/references/health.md#codex-cto-recall).
 
 ## 4. Identity and inbox
 
-Drain `cto`, `epics` and the durable recipient `claude-cto`. Pass
-`claude-cto-<session id>` as your consumer `--worker-id`. Publish lane orders through
+Drain `cto`, `epics` and the durable recipient `claude-cto`. Reconcile both provider
+slots during a transfer. For every registered inbox or tracker invocation set
+`LU_INBOX_WORKER=claude-cto-<own native SessionStart ID>` and use that identity
+as consumer `--worker-id` or tracker actor. Publish lane orders through
 Fleet Comms to their registered slot. Claim, read, reconcile, apply or refuse, record and
 ack each delivery with its fence, even if no work launches. Use
 `docs/runbooks/driver-seat-cli-move.md` § 5. The launcher's watcher owns supervisory
@@ -61,5 +69,6 @@ root is `LU_STATE_ROOT`, else `LEARN_UKRAINIAN_PRIMARY_REPO_ROOT`. Reconcile eve
 against the handoff using the [compact status read](recipes.md#keep-tool-results-small).
 Read the latest notes on the top operator order. Task records outrank the handoff snapshot.
 Re-arm `"$LEARN_UKRAINIAN_PYTHON" -I -m lu_machinery.dispatch wait <task-id> --run-nonce <nonce>`
-in the background for every live worker, re-arm the named PR watchers and run the first
-[cycle](cycle.md).
+for every live worker and re-arm the named PR watchers. In Codex, use the
+launcher-supervised watchers and keeper wake path. Confirm any directed transfer,
+mint the Codex canary when applicable, and run the first [cycle](cycle.md).

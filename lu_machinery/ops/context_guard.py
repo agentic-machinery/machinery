@@ -711,6 +711,11 @@ class Guard:
 
     # ---- one lane ------------------------------------------------------
     def tick(self, lane: Lane, st: dict[str, Any]) -> None:
+        if lane.restart_owner == "keeper":
+            # Drop a pending legacy handoff so it cannot inhibit keeper wakes.
+            st.pop(lane.session, None)
+            self.log(f"{lane.name}: restart owned by keeper")
+            return
         s = st.setdefault(lane.session, {"phase": "watch"})
         s.setdefault("watch_since", iso(self.now()))
         present, error = self.tmux.has_session(lane.session)
@@ -1427,19 +1432,20 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
     state_dir = args.state_dir or default_state_dir()
     state_path = state_dir / "state.json"
+    try:
+        registry = load_registry(args.data)
+    except LaneConfigError as exc:
+        print(f"invalid lane data: {exc}", file=sys.stderr)
+        return 1
     if args.command == "handoff-sessions":
-        print(json.dumps(sessions_in_handoff(load_state(state_path))))
+        managed = {lane.session for lane in registry.lanes if lane.restart_owner == "lane-tools"}
+        print(json.dumps(sorted(managed.intersection(sessions_in_handoff(load_state(state_path))))))
         return 0
     try:
         repo = state_root()
-    except MachineryConfigError as exc:
-        print(str(exc), file=sys.stderr)
-        return 1
-    try:
-        registry = load_registry(args.data)
         local = load_local_config(default_local_config_path())
-    except LaneConfigError as exc:
-        print(f"invalid lane data: {exc}", file=sys.stderr)
+    except (MachineryConfigError, LaneConfigError) as exc:
+        print(str(exc), file=sys.stderr)
         return 1
     state_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
     log = file_logger(state_dir / "guard.log")

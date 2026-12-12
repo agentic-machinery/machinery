@@ -13,14 +13,122 @@ from types import SimpleNamespace
 
 import pytest
 
+from lu_machinery import session_supervisor
 from lu_machinery.common.repo_root import machinery_path
 from lu_machinery.hooks import session_start_gate as gate
 from lu_machinery.orchestration import process_identity
 from lu_machinery.orchestration import thread_handoff as th
+from lu_machinery.session_canary import handoff_select
+from lu_machinery.session_streams.hooks import lease_from_environment
+from lu_machinery.session_supervisor.remote import RemoteEpicClient, lease_digest
 from tests.launcher_sandbox import launcher_environment
 from tests.orchestration.test_thread_handoff import sample_snapshot
 
 REPO = Path(__file__).resolve().parents[2]
+
+
+def test_directed_cto_round_trip_binds_each_provider_and_rejects_receipt_drift(tmp_path, monkeypatch, capsys):
+    """Defect class: a CTO packet binds to a wrong provider, note, session, or lease generation."""
+    _rollover_fixture(monkeypatch)
+    stream = th.cto_rollover_stream()
+    note = {}
+    native_thread = ""
+    monitor = {}
+    monkeypatch.setattr(handoff_select, "read_newest_handoff_note", lambda lane: note if lane == "cto" else None)
+    monkeypatch.setattr(RemoteEpicClient, "stream", lambda self, key, **_: {"lease": monitor} if key == stream else {})
+    monkeypatch.setenv("SESSION_SEAT", "cto")
+    monkeypatch.setenv("SESSION_EPIC", "epics")
+    monkeypatch.delenv("LEARN_UKRAINIAN_DISPATCH_TASK_ID", raising=False)
+
+    def native_identity(payload, event):
+        assert event == payload["hook_event_name"] == "PreToolUse"
+        if payload["session_id"] != native_thread:
+            raise ValueError("unverified native ID")
+        return "claude-cto-" + native_thread
+
+    monkeypatch.setattr(session_supervisor, "codex_cto_hook_identity", native_identity)
+
+    def select(provider, thread, generation):
+        nonlocal native_thread
+        native_thread = thread
+        slot, harness = th.CTO_ROLLOVER_SLOTS[provider]
+        for key, value in {
+            "ID": stream, "SESSION_ID": f"launcher-{thread}", "LEASE_ID": f"lease-{generation}",
+            "GENERATION": str(generation), "FENCING_TOKEN": str(generation), "AGENT": provider,
+            "INSTANCE_ID": f"instance-{generation}", "HARNESS": harness,
+            "TASK_ID": f"launcher-{provider}-cto", "PROCESS_ID": "42",
+        }.items():
+            monkeypatch.setenv(f"SESSION_STREAM_{key}", value)
+        monkeypatch.setenv("SESSION_HANDOFF_AGENT", slot)
+        monkeypatch.setenv("LEARN_UKRAINIAN_SESSION_ID", thread)
+        monitor.update({
+            "state": "active", "lease_digest": lease_digest(lease_from_environment()),
+            "expires_at": "2026-11-03T12:00:00Z", "stream_id": stream,
+        })
+        th.write_json_atomic(tmp_path / th.default_thread_lease_path(slot), {
+            "state": "held", "owner_thread_id": thread, "agent": slot, "generation": generation,
+        })
+
+    def invoke(*args, rc=0):
+        assert th.main(["--repo-root", str(tmp_path), *args]) == rc
+        return json.loads(capsys.readouterr().out)
+
+    def detect(provider, *args, rc=0):
+        return invoke(
+            "detect", "--agent", f"{provider}-epics", "--stream", stream, "--cto-target", provider,
+            *args, rc=rc,
+        )
+
+    select("claude", "claude-first", 1)
+    paths = []
+    for generation, source, target, predecessor, successor in (
+        (1, "claude", "codex", "claude-first", "codex-next"),
+        (2, "codex", "claude", "codex-next", "claude-return"),
+    ):
+        note.update(
+            id=f"C-{generation}", created_utc="2026-11-02T20:22:30Z",
+            statement=f"1. Reconcile C-201.\nHandoff token: keeper-{generation}\n"
+            f"Predecessor thread: {predecessor}\nStream generation: {generation}\nDestination provider: {target}\n",
+        )
+        prepared = invoke(
+            "prepare", "--agent", f"{source}-epics", "--active-thread-id", predecessor,
+            "--cto-target", target, "--cto-note", note["id"],
+        )
+        packet = tmp_path / prepared["state_file"]
+        paths.append(packet)
+        pending = packet.read_bytes()
+        assert detect(source, rc=2)["error_code"] == "CTO_ROLLOVER_WRONG_DESTINATION"
+        receipt = detect(target)["cto_receipt"]
+        assert detect(target, "--current-thread-id", successor, rc=2)["error_code"] == "CTO_ROLLOVER_RECEIPT_MISMATCH"
+        monkeypatch.setenv(th.CTO_ROLLOVER_RECEIPT_ENV, receipt)
+        start = SimpleNamespace(
+            detect=True, repo_root=str(tmp_path), agent=f"{target}-epics",
+            session_id=successor, stream=stream, cto_target=target, task_family="",
+        )
+        assert gate.phase_rollover_detect(start)["detect_status"] == "directed"
+        select(target, successor, generation + 1)
+        packet_args = ("--agent", f"{source}-epics", "--lineage-id", prepared["lineage_id"],
+                       "--rollover-id", prepared["rollover_id"])
+        advance = ("advance-cto", *packet_args, "--thread-id", successor)
+        assert invoke(*advance, "--confirm", rc=2)["error_code"] == "CTO_ROLLOVER_RESUME_REQUIRED"
+        assert invoke("confirm-started", *packet_args, "--new-thread-id", successor, rc=2)["error_code"] == (
+            "CTO_ROLLOVER_REQUIRES_DIRECTED_ADVANCE"
+        )
+        statement = note["statement"]
+        note["statement"] += "\nLater edit"
+        assert invoke(*advance, rc=2)["error_code"] == "CTO_ROLLOVER_NOTE_CHANGED"
+        note["statement"] = statement
+        assert packet.read_bytes() == pending
+        assert invoke(*advance)["status"] == "resumed"
+        select(target, successor, generation + 2)
+        assert invoke(*advance, "--confirm", rc=2)["error_code"] == "CTO_ROLLOVER_DESTINATION_CHANGED"
+        select(target, successor, generation + 1)
+        assert invoke(*advance, "--confirm")["status"] == "started"
+        confirmed = packet.read_bytes()
+        assert invoke(*advance, "--confirm")["status"] == "started"
+        assert packet.read_bytes() == confirmed
+    assert paths[0] != paths[1]
+    assert [th.load_state(path)["replacement"]["status"] for path in paths] == ["started", "started"]
 
 
 @pytest.fixture(params=["codex-infra", "codex-devops"])
