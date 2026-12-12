@@ -1404,16 +1404,6 @@
     },
     {
       "path": "lu_machinery/api/work_router.py",
-      "code": "arg-type",
-      "message": "Argument 1 to \"qualify_pr_snapshot_age\" has incompatible type \"object\"; expected \"dict[str, Any]\""
-    },
-    {
-      "path": "lu_machinery/api/work_router.py",
-      "code": "arg-type",
-      "message": "Argument 1 to \"qualify_pr_snapshot_age\" has incompatible type \"object\"; expected \"dict[str, Any]\""
-    },
-    {
-      "path": "lu_machinery/api/work_router.py",
       "code": "assignment",
       "message": "Incompatible types in assignment (expression has type \"None | list[str]\", variable has type \"list[str]\")"
     },

@@ -20,22 +20,28 @@ import time
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from copy import deepcopy
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime, timedelta
 from functools import lru_cache
-from typing import Any
+from typing import TYPE_CHECKING, Any, cast
 
 import lu_machinery.github_rest_cache as github_rest
 from lu_machinery.common import github_client, json_depth
 from lu_machinery.work import SOURCE_PRIVATE, SOURCE_PUBLIC
+
+if TYPE_CHECKING:
+    from lu_machinery.api.monitor_context import MonitorContext
 
 GH_ENUM_LIMIT = 1000
 DELEGATE_TASK_LIMIT = 500
 FLEET_REVIEW_PAGE = 100
 FLEET_REVIEW_HARD_CAP = 2000
 SECTION_TIMEOUT_S = 4.5  # leave headroom under the 5s typed-degradation budget
-PR_SNAPSHOT_FRESHNESS_S = 30.0  # same bound as the Work projection cache
+WORK_PROJECTION_FRESHNESS_S = 30.0
+PR_SNAPSHOT_FRESHNESS_S = WORK_PROJECTION_FRESHNESS_S
 PR_REFRESH_TIMEOUT_S = 60.0  # background reads do not consume the request budget
+DELEGATE_SNAPSHOT_MISSING = "delegate_inventory_refresh_pending"
+DELEGATE_SNAPSHOT_EXPIRED = "delegate_inventory_snapshot_expired"
 # Sole public repository for the Work projection. Closed identity: not overridable
 # by environment, config, or free-form caller input (privacy boundary).
 DEFAULT_PUBLIC_REPOSITORY = "learn-ukrainian/learn-ukrainian.github.io"
@@ -946,6 +952,33 @@ def fetch_streams_projection(
     )
 
 
+def _delegate_section(
+    name: str,
+    payload: dict[str, Any],
+    *,
+    repository_id: str,
+    trusted_scoped: bool,
+    limit: int | None = None,
+) -> SectionResult:
+    tasks = payload.get("tasks") if isinstance(payload, dict) else None
+    if not isinstance(tasks, list):
+        return SectionResult(name, "degraded", reason=f"{name}_shape")
+    summary, total, truncated = filter_public_delegate_tasks(
+        tasks,
+        repository_id=repository_id,
+        limit=limit,
+        trusted_scoped=trusted_scoped,
+        upstream_total=payload.get("total") if trusted_scoped else None,
+    )
+    return SectionResult(
+        name,
+        "truncated" if truncated else "ok",
+        payload={"total": total, "tasks": summary},
+        count=total if limit is None else len(summary),
+        truncated=truncated,
+    )
+
+
 def fetch_delegate_active(
     loader: Callable[[str], dict[str, Any]] | None = None,
     *,
@@ -988,31 +1021,7 @@ def fetch_delegate_active(
             "unavailable",
             reason=f"delegate_active_error:{type(exc).__name__}",
         )
-    tasks = payload.get("tasks") if isinstance(payload, dict) else None
-    if not isinstance(tasks, list):
-        return SectionResult("delegate_active", "degraded", reason="delegate_active_shape")
-    # Active inventory is complete (no page budget). Preserve trusted upstream
-    # scoped total; never invent truncation. Injected loaders derive total only
-    # from admitted rows.
-    upstream_total: int | None = None
-    if trusted_scoped and isinstance(payload, dict) and payload.get("total") is not None:
-        try:
-            upstream_total = int(payload["total"])
-        except (TypeError, ValueError):
-            upstream_total = None
-    summary, total, truncated = filter_public_delegate_tasks(
-        tasks,
-        repository_id=allowed,
-        trusted_scoped=trusted_scoped,
-        upstream_total=upstream_total,
-    )
-    return SectionResult(
-        "delegate_active",
-        "ok",
-        payload={"total": total, "tasks": summary},
-        count=total,
-        truncated=truncated,
-    )
+    return _delegate_section("delegate_active", payload, repository_id=allowed, trusted_scoped=trusted_scoped)
 
 
 def fetch_delegate_tasks(
@@ -1058,30 +1067,97 @@ def fetch_delegate_tasks(
             "unavailable",
             reason=f"delegate_tasks_error:{type(exc).__name__}",
         )
-    tasks = payload.get("tasks") if isinstance(payload, dict) else None
-    if not isinstance(tasks, list):
-        return SectionResult("delegate_tasks", "degraded", reason="delegate_tasks_shape")
-    # Trusted production: keep the scoped loader's public total. Injected
-    # loaders: recompute total from admitted rows only (ignore payload total).
-    upstream_total: int | None = None
-    if trusted_scoped and isinstance(payload, dict) and payload.get("total") is not None:
-        try:
-            upstream_total = int(payload["total"])
-        except (TypeError, ValueError):
-            upstream_total = None
-    summary, total, truncated = filter_public_delegate_tasks(
-        tasks,
-        repository_id=allowed,
-        limit=DELEGATE_TASK_LIMIT,
-        trusted_scoped=trusted_scoped,
-        upstream_total=upstream_total,
-    )
-    return SectionResult(
+    return _delegate_section(
         "delegate_tasks",
-        "truncated" if truncated else "ok",
-        payload={"total": total, "tasks": summary},
-        count=len(summary),
-        truncated=truncated,
+        payload,
+        repository_id=allowed,
+        trusted_scoped=trusted_scoped,
+        limit=DELEGATE_TASK_LIMIT,
+    )
+
+
+def _delegate_inventory_key(repo: str, ctx: MonitorContext) -> str:
+    from lu_machinery.api.delegate_router import _tasks_dir
+
+    return f"work:v1:delegate-inventory:{_tasks_dir(ctx)}:{repo}"
+
+
+def _scan_delegate_inventory(repo: str, ctx: MonitorContext) -> tuple[SectionResult, SectionResult]:
+    from lu_machinery.api.delegate_router import work_delegate_inventory
+
+    observed_at = _iso_now()
+    active, history = work_delegate_inventory(repository=repo, limit=DELEGATE_TASK_LIMIT, ctx=ctx)
+    return (
+        replace(
+            _delegate_section("delegate_active", active, repository_id=repo, trusted_scoped=True),
+            observed_at=observed_at,
+        ),
+        replace(
+            _delegate_section(
+                "delegate_tasks", history, repository_id=repo, trusted_scoped=True, limit=DELEGATE_TASK_LIMIT
+            ),
+            observed_at=observed_at,
+        ),
+    )
+
+
+def work_observation_age(observed_at: str) -> float:
+    return max(0.0, (_utc_now() - datetime.fromisoformat(observed_at)).total_seconds())
+
+
+def delegate_inventory_refreshed(observed_at: str | None) -> bool:
+    """Whether a newer usable delegate observation can replace a pending board."""
+    from lu_machinery.api.monitor_context import resolve_context
+    from lu_machinery.api.state_helpers import cache_get_stored
+
+    stored = cache_get_stored(_delegate_inventory_key(public_repository_id(), resolve_context()))
+    if stored is None:
+        return False
+    active, history = cast(tuple[SectionResult, SectionResult], stored[0])
+    return (
+        active.status == "ok"
+        and history.status in {"ok", "truncated"}
+        and active.observed_at is not None
+        and active.observed_at != observed_at
+        and work_observation_age(active.observed_at) < WORK_PROJECTION_FRESHNESS_S
+    )
+
+
+def _collect_delegate_inventory(repo: str) -> tuple[SectionResult, SectionResult]:
+    from lu_machinery.api.monitor_context import resolve_context
+    from lu_machinery.api.state_helpers import DORMANT_READ_WAIT_S, cache_get_or_refresh, cache_get_stored
+
+    ctx = resolve_context()
+    key = _delegate_inventory_key(repo, ctx)
+    refresh_after = WORK_PROJECTION_FRESHNESS_S / 2
+    previous = cache_get_stored(key)
+    if previous is not None:
+        previous_active, _ = cast(tuple[SectionResult, SectionResult], previous[0])
+        if previous_active.observed_at and work_observation_age(previous_active.observed_at) >= WORK_PROJECTION_FRESHNESS_S:
+            refresh_after = 0.0
+    entry = cache_get_or_refresh(
+        key,
+        refresh_after,
+        lambda: _scan_delegate_inventory(repo, ctx),
+        wait_s=DORMANT_READ_WAIT_S,
+    )
+    if entry is None:
+        return (
+            SectionResult("delegate_active", "unavailable", reason=DELEGATE_SNAPSHOT_MISSING, age_s=None, observed_at=None),
+            SectionResult("delegate_tasks", "unavailable", reason=DELEGATE_SNAPSHOT_MISSING, age_s=None, observed_at=None),
+        )
+    active, history = cast(tuple[SectionResult, SectionResult], entry[0])
+    assert active.observed_at is not None
+    age = work_observation_age(active.observed_at)
+    if age < WORK_PROJECTION_FRESHNESS_S:
+        return replace(active, age_s=age), replace(history, age_s=age)
+    return (
+        SectionResult(
+            "delegate_active", "unavailable", reason=DELEGATE_SNAPSHOT_EXPIRED, age_s=age, observed_at=active.observed_at,
+        ),
+        SectionResult(
+            "delegate_tasks", "unavailable", reason=DELEGATE_SNAPSHOT_EXPIRED, age_s=age, observed_at=active.observed_at,
+        ),
     )
 
 
@@ -1194,33 +1270,38 @@ def collect_public_sections(
 ) -> dict[str, SectionResult]:
     """Collect all public sections with independent typed degradation."""
     repo = admit_public_repository_id(repository_id)
-    jobs: dict[str, Callable[[], SectionResult]] = {
-        "issues": lambda: fetch_open_issues(repo, runner=gh_runner),
-        "prs": lambda: fetch_open_prs(repo, runner=gh_runner),
-        "prs_merged": lambda: fetch_merged_prs(repo, runner=gh_runner),
-        "streams": lambda: fetch_streams_projection(loader=streams_loader),
-        "delegate_active": lambda: fetch_delegate_active(loader=delegate_active_loader, repository_id=repo),
-        "delegate_tasks": lambda: fetch_delegate_tasks(loader=delegate_tasks_loader, repository_id=repo),
-        "fleet_reviews": lambda: fetch_fleet_reviews(loader=fleet_reviews_loader, repository_id=repo),
+    jobs: dict[tuple[str, ...], Callable[[], SectionResult | tuple[SectionResult, SectionResult]]] = {
+        ("issues",): lambda: fetch_open_issues(repo, runner=gh_runner),
+        ("prs",): lambda: fetch_open_prs(repo, runner=gh_runner),
+        ("prs_merged",): lambda: fetch_merged_prs(repo, runner=gh_runner),
+        ("streams",): lambda: fetch_streams_projection(loader=streams_loader),
+        ("fleet_reviews",): lambda: fetch_fleet_reviews(loader=fleet_reviews_loader, repository_id=repo),
     }
+    if delegate_active_loader is None and delegate_tasks_loader is None:
+        jobs["delegate_active", "delegate_tasks"] = lambda: _collect_delegate_inventory(repo)
+    else:
+        jobs["delegate_active",] = lambda: fetch_delegate_active(loader=delegate_active_loader, repository_id=repo)
+        jobs["delegate_tasks",] = lambda: fetch_delegate_tasks(loader=delegate_tasks_loader, repository_id=repo)
+
     results: dict[str, SectionResult] = {}
     with ThreadPoolExecutor(max_workers=max_workers) as pool:
-        futures = {pool.submit(fn): name for name, fn in jobs.items()}
+        futures = {pool.submit(fn): names for names, fn in jobs.items()}
         for future in as_completed(futures):
-            name = futures[future]
             try:
-                results[name] = future.result(timeout=SECTION_TIMEOUT_S + 0.5)
+                result = future.result()
             except Exception as exc:
-                results[name] = SectionResult(
-                    name,
-                    "timeout" if "timeout" in type(exc).__name__.lower() else "unavailable",
-                    reason=f"{name}_collect_error:{type(exc).__name__}",
-                )
-    for name in jobs:
-        results.setdefault(
-            name,
-            SectionResult(name, "unavailable", reason=f"{name}_missing"),
-        )
+                for name in futures[future]:
+                    results[name] = SectionResult(
+                        name,
+                        "timeout" if "timeout" in type(exc).__name__.lower() else "unavailable",
+                        reason=f"{name}_collect_error:{type(exc).__name__}",
+                    )
+            else:
+                sections = (result,) if isinstance(result, SectionResult) else result
+                results.update((section.name, section) for section in sections)
+    for names in jobs:
+        for name in names:
+            results.setdefault(name, SectionResult(name, "unavailable", reason=f"{name}_missing"))
     return results
 
 

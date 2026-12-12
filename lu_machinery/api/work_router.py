@@ -31,6 +31,7 @@ from lu_machinery.orchestration.fleet_taxonomy import FleetTaxonomyError, Unknow
 from lu_machinery.orchestration.issue_stream_audit import load_registry
 from lu_machinery.orchestration.launcher_aliases import load_launcher_aliases
 from lu_machinery.orientation_packet import cap_projection
+from lu_machinery.work import SOURCE_PUBLIC
 from lu_machinery.work.attention import is_actionable
 from lu_machinery.work.normalize import build_public_projection, downgrade_expired_projection, qualify_pr_snapshot_age
 from lu_machinery.work.schema import (
@@ -40,7 +41,16 @@ from lu_machinery.work.schema import (
     schema_digest_sha256,
     validate_projection,
 )
-from lu_machinery.work.sources_public import fetch_open_prs, private_capability_seam, public_repository_id
+from lu_machinery.work.sources_public import (
+    DELEGATE_SNAPSHOT_EXPIRED,
+    DELEGATE_SNAPSHOT_MISSING,
+    WORK_PROJECTION_FRESHNESS_S,
+    delegate_inventory_refreshed,
+    fetch_open_prs,
+    private_capability_seam,
+    public_repository_id,
+    work_observation_age,
+)
 
 from .load_samples import sample as sample_host_load
 from .monitor_context import (
@@ -55,7 +65,7 @@ log = logging.getLogger(__name__)
 router = APIRouter(tags=["work"])
 
 CACHE_KEY = "work:v1:projection"
-CACHE_TTL_S = 30.0
+CACHE_TTL_S = WORK_PROJECTION_FRESHNESS_S
 WARM_TARGET_S = 2.0
 TIMEOUT_S = 5.0
 
@@ -485,6 +495,69 @@ def _work_demand(ctx: MonitorContext) -> Demand:
     return demand
 
 
+def _delegate_observation(payload: dict[str, Any]) -> tuple[dict[str, Any], float | None]:
+    for source in payload.get("sources", []):
+        if source.get("source_id") == SOURCE_PUBLIC:
+            active = (source.get("sections") or {}).get("delegate_active") or {}
+            observed_at = active.get("observed_at")
+            return active, work_observation_age(observed_at) if observed_at else None
+    return {}, None
+
+
+def _delegate_observation_expired(active: dict[str, Any], age: float | None) -> bool:
+    return age is not None and age > WORK_PROJECTION_FRESHNESS_S and active.get("status") == "ok"
+
+
+def _delegate_needs_refresh(payload: dict[str, Any]) -> bool:
+    active, age = _delegate_observation(payload)
+    if _delegate_observation_expired(active, age):
+        return True
+    return active.get("reason") in {DELEGATE_SNAPSHOT_MISSING, DELEGATE_SNAPSHOT_EXPIRED} and (
+        delegate_inventory_refreshed(active.get("observed_at"))
+    )
+
+
+def _qualify_projection_age(
+    payload: dict[str, Any], *, cache_age: float, timed_out: bool = False,
+) -> dict[str, Any]:
+    active, delegate_age = _delegate_observation(payload)
+    expired = _delegate_observation_expired(active, delegate_age)
+    if expired and delegate_age is not None:
+        # If the delegate observation expired before the board, preserve the
+        # board's real age while removing its decision-bearing fields.
+        observation_lag = delegate_age - cache_age
+        payload = downgrade_expired_projection(
+            payload, age_s=cache_age, freshness_s=WORK_PROJECTION_FRESHNESS_S - observation_lag
+        )
+    elif timed_out:
+        payload = downgrade_expired_projection(payload, age_s=cache_age, freshness_s=CACHE_TTL_S)
+    out = qualify_pr_snapshot_age(payload)
+    out["cache_age_s"] = cache_age
+    if delegate_age is None:
+        return out
+    for source in out.get("sources", []):
+        if source.get("source_id") != SOURCE_PUBLIC:
+            continue
+        for name in ("delegate_active", "delegate_tasks"):
+            section = (source.get("sections") or {}).get(name)
+            if section is not None:
+                section["age_s"] = delegate_age
+                if expired:
+                    section.update(status="stale", reason=DELEGATE_SNAPSHOT_EXPIRED)
+        if expired and source.get("status") in {"ok", "truncated"}:
+            source["status"] = "stale"
+        freshness = source.get("freshness")
+        if freshness is not None:
+            freshness["age_s"] = max(freshness.get("age_s") or 0.0, delegate_age)
+    for item in out.get("items", []):
+        for authority in item.get("authority", []):
+            if authority.get("domain") == "delegate" and authority.get("observed_at") == active.get("observed_at"):
+                authority["age_s"] = delegate_age
+    if expired:
+        out.get("denominator", {}).get("class4", {}).update(delegate_active=False, delegate_tasks=False)
+    return out
+
+
 async def refresh_projection_cache_periodically(ctx: MonitorContext) -> None:
     """Keep the default public queue warm between the polls of its readers.
 
@@ -508,7 +581,8 @@ async def refresh_projection_cache_periodically(ctx: MonitorContext) -> None:
         if not _work_demand(ctx).active():
             continue
         fetch_open_prs()  # nonblocking single-flight snapshot refresh
-        if cache_get_with_age(key, CACHE_TTL_S) is not None:
+        cached = cache_get_with_age(key, CACHE_TTL_S)
+        if cached is not None and isinstance(payload := cached[0], dict) and not _delegate_needs_refresh(payload):
             continue
         try:
             # Stop waiting at the caller bound. The shield leaves the build
@@ -654,9 +728,8 @@ async def work_projection(
         cached = cache_get_with_age(key, CACHE_TTL_S)
         if cached is not None:
             payload, age = cached
-            if isinstance(payload, dict):
-                out = qualify_pr_snapshot_age(payload)
-                out["cache_age_s"] = float(age)
+            if isinstance(payload, dict) and not _delegate_needs_refresh(payload):
+                out = _qualify_projection_age(payload, cache_age=float(age))
                 # Refresh an aged PR observation independently of projection TTL.
                 if any(
                     (s.get("sections", {}).get("prs") or {}).get("status") == "stale" for s in out.get("sources", [])
@@ -669,22 +742,16 @@ async def work_projection(
 
     handle = await asyncio.to_thread(_get_or_create_build_task, key, filters, ctx)
     try:
-        payload = await asyncio.wait_for(asyncio.shield(_follow_cfuture(handle)), timeout=TIMEOUT_S)
+        built_payload = await asyncio.wait_for(asyncio.shield(_follow_cfuture(handle)), timeout=TIMEOUT_S)
     except TimeoutError as exc:
         log.warning(
             "work projection request stopped waiting at the %.1fs caller bound; build continues and caches its result",
             TIMEOUT_S,
         )
         stale = cache_get_with_age(key, float("inf"))
-        if stale is not None and isinstance(stale[0], dict):
-            # Past the freshness bound, decision-bearing fields are unknown.
-            # A just-built cache (age within CACHE_TTL_S) stays as stored.
-            out = downgrade_expired_projection(
-                stale[0],
-                age_s=float(stale[1]),
-                freshness_s=CACHE_TTL_S,
-            )
-            return JSONResponse(content=_lane_view(qualify_pr_snapshot_age(out), stream))
+        if stale is not None and isinstance(stale_payload := stale[0], dict):
+            out = _qualify_projection_age(stale_payload, cache_age=float(stale[1]), timed_out=True)
+            return JSONResponse(content=_lane_view(out, stream))
         # Typed degradation envelope — never a bare 500 hide of healthy sources.
         raise HTTPException(
             status_code=504,
@@ -707,7 +774,7 @@ async def work_projection(
 
     # The builder already validates JSON-native data. Avoid FastAPI walking
     # every nested value again through jsonable_encoder on this large response.
-    out = qualify_pr_snapshot_age(payload)
+    out = _qualify_projection_age(built_payload, cache_age=0.0)
     return JSONResponse(content=_lane_view(out, stream))
 
 
@@ -869,7 +936,7 @@ def work_next(
     _work_demand(ctx).touch()
     key = projection_cache_key({}, ctx)
     cached = cache_get_with_age(key, float("inf"))
-    if cached is None or not isinstance(cached[0], dict):
+    if cached is None or not isinstance(payload := cached[0], dict):
         return _next_error(
             503,
             {
@@ -879,7 +946,7 @@ def work_next(
             },
             headers={"Retry-After": str(int(NEXT_RETRY_AFTER_S))},
         )
-    payload, age = cached
+    age = cached[1]
     if age >= NEXT_MAX_STALE_S:
         _get_or_create_build_task(key, {}, ctx)
         return _next_error(
@@ -893,10 +960,10 @@ def work_next(
             },
             headers={"Retry-After": str(int(NEXT_RETRY_AFTER_S))},
         )
-    if age >= CACHE_TTL_S:
+    if age >= CACHE_TTL_S or _delegate_needs_refresh(payload):
         _get_or_create_build_task(key, {}, ctx)
 
-    payload = qualify_pr_snapshot_age(payload)
+    payload = _qualify_projection_age(payload, cache_age=float(age))
     if any((s.get("sections", {}).get("prs") or {}).get("status") == "stale" for s in payload.get("sources", [])):
         _get_or_create_build_task(key, {}, ctx)
     items = [i for i in payload.get("items") or [] if isinstance(i, dict)]

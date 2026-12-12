@@ -546,6 +546,7 @@ def _delegate_task_rows(
     task_generation: list[str] | None = None,
     tasks_dir: Path | None = None,
     row_limit: int | None = None,
+    active_matches: list[_TaskMatch] | None = None,
 ) -> tuple[int, list[dict[str, Any]]]:
     """Return the matching count and public-safe task summaries in start order.
 
@@ -571,7 +572,7 @@ def _delegate_task_rows(
     with _TASK_SCAN_LOCK:
         return _delegate_task_rows_locked(
             statuses, repository=repository, ctx=ctx, task_generation=task_generation, tasks_dir=tasks_dir,
-            row_limit=row_limit,
+            row_limit=row_limit, active_matches=active_matches,
         )
 
 
@@ -787,6 +788,7 @@ def _delegate_task_rows_locked(
     task_generation: list[str] | None = None,
     tasks_dir: Path | None = None,
     row_limit: int | None = None,
+    active_matches: list[_TaskMatch] | None = None,
 ) -> tuple[int, list[dict[str, Any]]]:
     global _TASK_STATE_CACHE, _LAST_TASKS_DIR_STR
 
@@ -963,7 +965,10 @@ def _delegate_task_rows_locked(
         ):
             continue
 
-        rows.append((summary, derived_status, alive, file_stat.st_mtime))
+        match = (summary, derived_status, alive, file_stat.st_mtime)
+        rows.append(match)
+        if active_matches is not None and derived_status in ACTIVE_TASK_STATUSES and path.parent == tasks_dir:
+            active_matches.append(match)
 
     if task_generation is not None and gen_newest_mtime_ns is not None:
         task_generation.append(_format_inventory_token(gen_stamps, gen_newest_mtime_ns))
@@ -1008,6 +1013,24 @@ def list_delegate_tasks(
     statuses = None if status == "all" else {status}
     total, rows = _delegate_task_rows(statuses, repository=repository, ctx=ctx, row_limit=task_limit)
     return {"total": total, "tasks": rows}
+
+
+def work_delegate_inventory(
+    *, repository: str, limit: int, ctx: MonitorContext,
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    """Return repository-scoped active and history pages from the same scan.
+
+    The active inventory only includes hot records and is independent of the
+    history page limit. Both views apply repository attribution before counting.
+    """
+    active_matches: list[_TaskMatch] = []
+    total, rows = _delegate_task_rows(
+        repository=repository, ctx=ctx, row_limit=min(max(1, limit), DELEGATE_PAGE_LIMIT), active_matches=active_matches,
+    )
+    return (
+        {"total": len(active_matches), "tasks": _newest_public_rows(active_matches, None)},
+        {"total": total, "tasks": rows},
+    )
 
 
 def _public_task_metadata(task: dict[str, Any]) -> dict[str, Any]:
