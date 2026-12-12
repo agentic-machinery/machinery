@@ -43,6 +43,7 @@ MANIFEST_SCHEMA_VERSION = "verify-pages-manifest.v1"
 DEFAULT_PAGES_TOTAL_BUDGET_S = 60.0
 DEFAULT_PAGE_BUDGET_S = 15.0
 DEFAULT_PAGE_SETTLE_S = 3.0
+MAX_BUDGET_S = 3600.0
 DEFAULT_MAX_REDIRECTS = 5
 DEFAULT_MAX_RESPONSE_BYTES = 2_000_000
 DEFAULT_MAX_WS_MESSAGE_BYTES = 8_000_000
@@ -79,6 +80,7 @@ REASON_CODES = frozenset(
         "duplicate_row",
         "missing_cell",
         "hidden_cell",
+        "clip_unobservable",
         "blank_cell",
         "known_to_unknown",
         "zero_to_empty",
@@ -152,8 +154,11 @@ class PageBudgets:
                 fval = float(val)
             except OverflowError as exc:
                 raise PageVerifyError("invalid_budget", f"budget {name} out of float range") from exc
-            if not math.isfinite(fval) or fval <= 0:
-                raise PageVerifyError("invalid_budget", f"budget {name} must be a finite positive number")
+            if not math.isfinite(fval) or fval <= 0 or fval > MAX_BUDGET_S:
+                raise PageVerifyError(
+                    "invalid_budget",
+                    f"budget {name} must be a finite positive number <= {MAX_BUDGET_S:g}s",
+                )
         for name in ("max_redirects", "max_response_bytes"):
             val = getattr(self, name)
             if val is None:
@@ -288,6 +293,7 @@ class DomCellObservation:
     visible: bool
     text: str
     dataset: Mapping[str, str]
+    visibility_unknown: bool = False
 
 
 @dataclass(frozen=True)
@@ -306,6 +312,7 @@ class ObservedPage:
     initial_settled: bool = True
     refresh_clicked: bool = False
     refresh_settled: bool = True
+    refresh_error: str = ""
     error_code: str = ""
     error_detail: str = ""
 
@@ -686,7 +693,7 @@ class _LoopbackWebSocket:
         if parts.scheme != "ws" or parts.hostname != "127.0.0.1" or not ws_port:
             raise PageVerifyError("browser_error", "DevTools URL is not loopback")
         self._max_bytes = max_message_bytes
-        remaining = deadline - time.monotonic()
+        remaining = min(deadline - time.monotonic(), MAX_BUDGET_S)
         if remaining <= 0:
             raise PageVerifyError("budget_exceeded", "total budget exhausted before DevTools connect")
         self._sock = socket.create_connection(("127.0.0.1", ws_port), timeout=remaining)
@@ -720,7 +727,7 @@ class _LoopbackWebSocket:
             self._sock.close()
 
     def _fill(self, deadline: float) -> None:
-        remaining = deadline - time.monotonic()
+        remaining = min(deadline - time.monotonic(), MAX_BUDGET_S)
         if remaining <= 0:
             raise TimeoutError("deadline expired")
         ready, _, _ = select.select([self._sock], [], [], remaining)
@@ -800,61 +807,138 @@ class _LoopbackWebSocket:
 
 
 _DOM_MEASURE_JS = """(facts) => {
-  function isClipping(cs) {
+  function isOverflowClipping(cs) {
     const ov = [cs.overflow, cs.overflowX, cs.overflowY];
-    return ov.some(v => v === "hidden" || v === "clip" || v === "scroll" || v === "auto")
-      || (cs.clip && cs.clip !== "auto")
-      || (cs.clipPath && cs.clipPath !== "none");
+    return ov.some(v => v === "hidden" || v === "clip" || v === "scroll" || v === "auto");
   }
-  function isVisible(el, rawText) {
-    if (!el || !el.isConnected) return false;
+  function parseClipLen(raw, refPx) {
+    const s = String(raw || "").trim();
+    if (s === "0") return 0;
+    if (s.endsWith("px")) {
+      const v = Number(s.slice(0, -2));
+      return Number.isFinite(v) ? v : null;
+    }
+    if (s.endsWith("%")) {
+      const v = Number(s.slice(0, -1));
+      return Number.isFinite(v) ? (v / 100) * refPx : null;
+    }
+    return null;
+  }
+  function evalClipPath(cpRaw, box) {
+    const cp = String(cpRaw || "none").trim();
+    if (!cp || cp === "none") return {kind: "none"};
+    const insetMatch = cp.match(/^inset\\(\\s*([^)]+?)(?:\\s+round\\s+[^)]+)?\\s*\\)$/i);
+    if (insetMatch) {
+      const parts = insetMatch[1].trim().split(/\\s+/);
+      if (parts.length < 1 || parts.length > 4) return {kind: "unknown"};
+      const topS = parts[0];
+      const rightS = parts.length >= 2 ? parts[1] : parts[0];
+      const bottomS = parts.length >= 3 ? parts[2] : parts[0];
+      const leftS = parts.length === 4 ? parts[3] : rightS;
+      const t = parseClipLen(topS, box.height);
+      const r = parseClipLen(rightS, box.width);
+      const b = parseClipLen(bottomS, box.height);
+      const l = parseClipLen(leftS, box.width);
+      if (t === null || r === null || b === null || l === null) return {kind: "unknown"};
+      const left = box.left + l;
+      const right = box.right - r;
+      const top = box.top + t;
+      const bottom = box.bottom - b;
+      if (right <= left || bottom <= top) return {kind: "empty"};
+      return {kind: "rect", left, right, top, bottom};
+    }
+    if (/^(?:circle|ellipse)\\(\\s*0(?:px|%|em|rem|vw|vh)?(?:\\s+0(?:px|%|em|rem|vw|vh)?)?(?:\\s+at\\s+[^)]+)?\\s*\\)$/i.test(cp)) {
+      return {kind: "empty"};
+    }
+    return {kind: "unknown"};
+  }
+  function evalLegacyClip(clipRaw, pos, box) {
+    const c = String(clipRaw || "auto").trim();
+    if (!c || c === "auto") return {kind: "none"};
+    if (pos !== "absolute" && pos !== "fixed") return {kind: "none"};
+    const m = c.match(/^rect\\(\\s*([^,]+),\\s*([^,]+),\\s*([^,]+),\\s*([^)]+)\\s*\\)$/i);
+    if (!m) return {kind: "unknown"};
+    const t = m[1].trim() === "auto" ? 0 : parseClipLen(m[1], box.height);
+    const r = m[2].trim() === "auto" ? box.width : parseClipLen(m[2], box.width);
+    const b = m[3].trim() === "auto" ? box.height : parseClipLen(m[3], box.height);
+    const l = m[4].trim() === "auto" ? 0 : parseClipLen(m[4], box.width);
+    if (t === null || r === null || b === null || l === null) return {kind: "unknown"};
+    const left = box.left + l;
+    const right = box.left + r;
+    const top = box.top + t;
+    const bottom = box.top + b;
+    if (right <= left || bottom <= top) return {kind: "empty"};
+    return {kind: "rect", left, right, top, bottom};
+  }
+  function measureVisibility(el, rawText) {
+    if (!el || !el.isConnected) return {visible: false, visibility_unknown: false};
     const rect = el.getBoundingClientRect();
     let visLeft = rect.left;
     let visRight = rect.right;
     let visTop = rect.top;
     let visBottom = rect.bottom;
+    let indeterminate = false;
     const hasText = rawText.trim().length > 0;
     let node = el;
     while (node && node.nodeType === 1) {
-      if (node.hidden) return false;
-      if (node.getAttribute("aria-hidden") === "true") return false;
-      if (node.tagName === "DETAILS" && !node.open && !el.closest("summary")) return false;
+      if (node.hidden) return {visible: false, visibility_unknown: false};
+      if (node.getAttribute("aria-hidden") === "true") return {visible: false, visibility_unknown: false};
+      if (node.tagName === "DETAILS" && !node.open && !el.closest("summary")) return {visible: false, visibility_unknown: false};
       const cs = window.getComputedStyle(node);
-      if (!cs || cs.display === "none" || cs.visibility === "hidden" || cs.visibility === "collapse") return false;
-      if (parseFloat(cs.opacity) === 0) return false;
-      if (node !== el && isClipping(cs)) {
-        const aRect = node.getBoundingClientRect();
-        if (aRect.width <= 0 || aRect.height <= 0) return false;
+      if (!cs || cs.display === "none" || cs.visibility === "hidden" || cs.visibility === "collapse") {
+        return {visible: false, visibility_unknown: false};
+      }
+      if (parseFloat(cs.opacity) === 0) return {visible: false, visibility_unknown: false};
+      const aRect = node.getBoundingClientRect();
+      if (node !== el && isOverflowClipping(cs)) {
+        if (aRect.width <= 0 || aRect.height <= 0) return {visible: false, visibility_unknown: false};
         visLeft = Math.max(visLeft, aRect.left);
         visRight = Math.min(visRight, aRect.right);
         visTop = Math.max(visTop, aRect.top);
         visBottom = Math.min(visBottom, aRect.bottom);
-        if (hasText && (visRight <= visLeft || visBottom <= visTop)) return false;
+        if (hasText && (visRight <= visLeft || visBottom <= visTop)) {
+          return {visible: false, visibility_unknown: false};
+        }
+      }
+      for (const res of [evalClipPath(cs.clipPath, aRect), evalLegacyClip(cs.clip, cs.position, aRect)]) {
+        if (res.kind === "empty") return {visible: false, visibility_unknown: false};
+        if (res.kind === "unknown") {
+          indeterminate = true;
+        } else if (res.kind === "rect") {
+          visLeft = Math.max(visLeft, res.left);
+          visRight = Math.min(visRight, res.right);
+          visTop = Math.max(visTop, res.top);
+          visBottom = Math.min(visBottom, res.bottom);
+          if (hasText && (visRight <= visLeft || visBottom <= visTop)) {
+            return {visible: false, visibility_unknown: false};
+          }
+        }
       }
       node = node.parentElement;
     }
     const cs = window.getComputedStyle(el);
-    if (rect.width <= 1 && rect.height <= 1 && isClipping(cs)) {
-      return false;
+    if (rect.width <= 1 && rect.height <= 1 && (isOverflowClipping(cs) || (cs.clip && cs.clip !== "auto") || (cs.clipPath && cs.clipPath !== "none"))) {
+      return {visible: false, visibility_unknown: false};
     }
     if (hasText) {
-      if (rect.width <= 0 || rect.height <= 0) return false;
-      if (visRight <= visLeft || visBottom <= visTop) return false;
-      if (visRight <= 0 || visBottom <= 0) return false;
+      if (rect.width <= 0 || rect.height <= 0) return {visible: false, visibility_unknown: false};
+      if (visRight <= visLeft || visBottom <= visTop) return {visible: false, visibility_unknown: false};
+      if (visRight <= 0 || visBottom <= 0) return {visible: false, visibility_unknown: false};
     }
-    return true;
+    if (indeterminate) return {visible: false, visibility_unknown: true};
+    return {visible: true, visibility_unknown: false};
   }
   return facts.map((item) => {
     const rows = Array.from(document.querySelectorAll(item.row_selector));
     if (rows.length !== 1) {
-      return {row_count: rows.length, cell_count: 0, visible: false, text: "", dataset: {}};
+      return {row_count: rows.length, cell_count: 0, visible: false, visibility_unknown: false, text: "", dataset: {}};
     }
     const row = rows[0];
     const cells = item.cell_selector === ":self"
       ? [row]
       : Array.from(row.querySelectorAll(item.cell_selector));
     if (cells.length !== 1) {
-      return {row_count: 1, cell_count: cells.length, visible: false, text: "", dataset: {}};
+      return {row_count: 1, cell_count: cells.length, visible: false, visibility_unknown: false, text: "", dataset: {}};
     }
     const cell = cells[0];
     const ds = {};
@@ -862,10 +946,12 @@ _DOM_MEASURE_JS = """(facts) => {
       for (const [k, v] of Object.entries(cell.dataset)) ds[k] = String(v);
     }
     const rawText = String(cell.innerText ?? cell.textContent ?? "");
+    const vis = measureVisibility(cell, rawText);
     return {
       row_count: 1,
       cell_count: 1,
-      visible: isVisible(cell, rawText),
+      visible: vis.visible,
+      visibility_unknown: vis.visibility_unknown,
       text: rawText,
       dataset: ds,
     };
@@ -949,6 +1035,8 @@ class ChromeCdpAdapter:
                     "--host-resolver-rules=MAP * ~NOTFOUND , EXCLUDE 127.0.0.1 , EXCLUDE localhost , EXCLUDE ::1",
                     "--proxy-server=http://127.0.0.1:0",
                     "--proxy-bypass-list=127.0.0.1;localhost;[::1]",
+                    "--force-webrtc-ip-handling-policy=disable_non_proxied_udp",
+                    "--disable-quic",
                     f"--user-data-dir={udir}",
                     "--remote-debugging-port=0",
                 ],
@@ -981,7 +1069,7 @@ class ChromeCdpAdapter:
         pattern = re.compile(rb"DevTools listening on (ws://127\.0\.0\.1:\d+/devtools/browser/\S+)")
         timed_out = False
         while True:
-            remaining = deadline - time.monotonic()
+            remaining = min(deadline - time.monotonic(), MAX_BUDGET_S)
             if remaining <= 0:
                 timed_out = True
                 break
@@ -1051,7 +1139,7 @@ class ChromeCdpAdapter:
                     raise PageVerifyError("browser_error", f"CDP {method} failed")
                 result = msg.get("result")
                 return result if isinstance(result, dict) else {}
-            if "method" in msg:
+            if "method" in msg or "id" in msg:
                 if on_event is not None:
                     on_event(msg)
                 else:
@@ -1070,7 +1158,7 @@ class ChromeCdpAdapter:
             msg = json_depth.loads(raw, max_depth=512)
         except (ValueError, RecursionError) as exc:
             raise PageVerifyError("browser_error", "DevTools event was not valid JSON") from exc
-        if isinstance(msg, dict) and "method" in msg:
+        if isinstance(msg, dict) and ("method" in msg or "id" in msg):
             on_event(msg)
         return True
 
@@ -1106,8 +1194,11 @@ class ChromeCdpAdapter:
         target_id: str | None = None
         session_id: str | None = None
         child_sessions: set[str] = set()
+        pending_child_init: dict[str, set[int]] = {}
+        child_init_cmds: dict[int, str] = {}
         blocked: list[BlockedRequest] = []
         seen_network_ids: set[str] = set()
+        redirect_roots: dict[str, str] = {}
         redirect_counts: dict[str, int] = {}
         total_redirects = 0
         start_seq = 0
@@ -1129,19 +1220,41 @@ class ChromeCdpAdapter:
         def handle_event(msg: dict[str, Any]) -> None:
             nonlocal total_redirects, start_seq, arrival_seq, load_fired, nav_failed
             nonlocal document_request_id, document_status, final_url
+            if "method" not in msg:
+                resp_id = msg.get("id")
+                if isinstance(resp_id, int) and resp_id in child_init_cmds:
+                    sid = child_init_cmds.pop(resp_id)
+                    waiting = pending_child_init.get(sid)
+                    if waiting is not None:
+                        waiting.discard(resp_id)
+                        if not waiting:
+                            pending_child_init.pop(sid, None)
+                            self._send_async("Runtime.runIfWaitingForDebugger", {}, sid)
+                return
             msg_sid = msg.get("sessionId")
             method = msg.get("method")
             params = msg.get("params") or {}
             if method == "Target.attachedToTarget":
                 child_sid = params.get("sessionId")
-                if isinstance(child_sid, str) and child_sid and child_sid != session_id:
+                if isinstance(child_sid, str) and child_sid and child_sid != session_id and child_sid not in child_sessions:
                     child_sessions.add(child_sid)
-                    self._send_async(
+                    auto_cmd_id = self._send_async(
+                        "Target.setAutoAttach",
+                        {"autoAttach": True, "waitForDebuggerOnStart": True, "flatten": True},
+                        child_sid,
+                    )
+                    fetch_cmd_id = self._send_async(
                         "Fetch.enable",
                         {"patterns": [{"urlPattern": "*", "requestStage": "Request"}]},
                         child_sid,
                     )
-                    self._send_async("Runtime.runIfWaitingForDebugger", {}, child_sid)
+                    init_ids = {cid for cid in (auto_cmd_id, fetch_cmd_id) if cid is not None}
+                    if init_ids:
+                        pending_child_init[child_sid] = init_ids
+                        for cid in init_ids:
+                            child_init_cmds[cid] = child_sid
+                    else:
+                        self._send_async("Runtime.runIfWaitingForDebugger", {}, child_sid)
                 return
             if method == "Fetch.requestPaused":
                 if msg_sid != session_id and msg_sid not in child_sessions:
@@ -1151,20 +1264,29 @@ class ChromeCdpAdapter:
                 req = params.get("request") or {}
                 url = str(req.get("url", ""))
                 net_id = str(params.get("networkId", ""))
+                prev_id = str(params.get("redirectedRequestId", ""))
                 seen_before = bool(net_id and net_id in seen_network_ids)
                 if net_id:
                     seen_network_ids.add(net_id)
-                is_redirect = bool(seen_before or params.get("redirectedRequestId") or params.get("responseStatusCode"))
+                sid_prefix = active_sid or ""
+                if net_id:
+                    chain_key = f"{sid_prefix}:net:{net_id}"
+                elif prev_id:
+                    chain_key = redirect_roots.get(f"{sid_prefix}:req:{prev_id}", f"{sid_prefix}:req:{prev_id}")
+                else:
+                    chain_key = f"{sid_prefix}:req:{fetch_id}"
+                if fetch_id:
+                    redirect_roots[f"{sid_prefix}:req:{fetch_id}"] = chain_key
+                is_redirect = bool(seen_before or prev_id or params.get("responseStatusCode"))
                 if not _is_allowed_browser_url(url):
                     reason = "non_loopback_redirect" if is_redirect else "non_loopback_navigation"
                     blocked.append(BlockedRequest(reason_code=reason, is_redirect=is_redirect))
                     self._send_async("Fetch.failRequest", {"requestId": fetch_id, "errorReason": "BlockedByClient"}, active_sid)
                     return
                 if is_redirect:
-                    key = net_id or fetch_id
-                    redirect_counts[key] = redirect_counts.get(key, 0) + 1
+                    redirect_counts[chain_key] = redirect_counts.get(chain_key, 0) + 1
                     total_redirects += 1
-                    if redirect_counts[key] > budgets.max_redirects:
+                    if redirect_counts[chain_key] > budgets.max_redirects:
                         blocked.append(BlockedRequest(reason_code="redirect_limit_exceeded", is_redirect=True))
                         self._send_async("Fetch.failRequest", {"requestId": fetch_id, "errorReason": "TooManyRedirects"}, active_sid)
                         return
@@ -1327,6 +1449,7 @@ class ChromeCdpAdapter:
                         visible=bool(item.get("visible", False)),
                         text=str(item.get("text", "")),
                         dataset=MappingProxyType(ds),
+                        visibility_unknown=bool(item.get("visibility_unknown", False)),
                     )
                 )
             return tuple(out)
@@ -1435,39 +1558,44 @@ class ChromeCdpAdapter:
             refresh_cells: tuple[DomCellObservation, ...] | None = None
             refresh_clicked = False
             refresh_settled = True
+            refresh_error = ""
             if spec.refresh is not None and not blocked and (document_status or 0) < 400:
                 current_phase = "refresh"
-                click_expr = (
-                    f"(() => {{ const el = document.querySelector({json.dumps(spec.refresh.click_selector)});"
-                    f" if (!el) return false; for (let i = 0; i < {spec.refresh.repeat_clicks}; i++) el.click(); return true; }})()"
-                )
-                refresh_clicked = bool(eval_js(click_expr, eval_deadline=page_deadline))
-                if refresh_clicked:
-                    wait_eps = set(spec.refresh.wait_endpoints) or required_paths
-                    refresh_deadline = min(page_deadline, time.monotonic() + budgets.settle_s)
-                    refresh_settled = False
-                    while time.monotonic() < refresh_deadline:
-                        if blocked:
-                            break
-                        harvest_finished(harvest_deadline=refresh_deadline)
-                        post = [r for r in responses_by_id.values() if r.phase == "refresh"]
-                        done_counts = {ep: sum(1 for r in post if r.path == ep) for ep in wait_eps}
-                        if not in_flight and all(c >= spec.refresh.repeat_clicks for c in done_counts.values()):
-                            refresh_settled = True
-                            break
-                        self._pump_once(
-                            deadline=min(refresh_deadline, time.monotonic() + 0.05),
-                            on_event=handle_event,
-                        )
-                    harvest_finished(harvest_deadline=min(page_deadline, time.monotonic() + 0.5))
-                    # Yield a macrotask turn inside the browser so resolved fetch handlers finish updating the DOM.
-                    eval_js(
-                        "new Promise(r => { const c = new MessageChannel(); c.port1.onmessage = () => r(true); c.port2.postMessage(0); })",
-                        eval_deadline=page_deadline,
+                try:
+                    click_expr = (
+                        f"(() => {{ const el = document.querySelector({json.dumps(spec.refresh.click_selector)});"
+                        f" if (!el) return false; for (let i = 0; i < {spec.refresh.repeat_clicks}; i++) el.click(); return true; }})()"
                     )
-                    refresh_cells = measure_facts(measure_deadline=page_deadline)
-                else:
+                    refresh_clicked = bool(eval_js(click_expr, eval_deadline=page_deadline))
+                    if refresh_clicked:
+                        wait_eps = set(spec.refresh.wait_endpoints) or required_paths
+                        refresh_deadline = min(page_deadline, time.monotonic() + budgets.settle_s)
+                        refresh_settled = False
+                        while time.monotonic() < refresh_deadline:
+                            if blocked:
+                                break
+                            harvest_finished(harvest_deadline=refresh_deadline)
+                            post = [r for r in responses_by_id.values() if r.phase == "refresh"]
+                            done_counts = {ep: sum(1 for r in post if r.path == ep) for ep in wait_eps}
+                            if not in_flight and all(c >= spec.refresh.repeat_clicks for c in done_counts.values()):
+                                refresh_settled = True
+                                break
+                            self._pump_once(
+                                deadline=min(refresh_deadline, time.monotonic() + 0.05),
+                                on_event=handle_event,
+                            )
+                        harvest_finished(harvest_deadline=min(page_deadline, time.monotonic() + 0.5))
+                        # Yield a macrotask turn inside the browser so resolved fetch handlers finish updating the DOM.
+                        eval_js(
+                            "new Promise(r => { const c = new MessageChannel(); c.port1.onmessage = () => r(true); c.port2.postMessage(0); })",
+                            eval_deadline=page_deadline,
+                        )
+                        refresh_cells = measure_facts(measure_deadline=page_deadline)
+                    else:
+                        refresh_settled = False
+                except TimeoutError:
                     refresh_settled = False
+                    refresh_error = "page_timeout"
 
             return ObservedPage(
                 page=spec.page,
@@ -1482,6 +1610,7 @@ class ChromeCdpAdapter:
                 initial_settled=initial_settled,
                 refresh_clicked=refresh_clicked,
                 refresh_settled=refresh_settled,
+                refresh_error=refresh_error,
             )
         except TimeoutError:
             return ObservedPage(
@@ -1503,14 +1632,16 @@ class ChromeCdpAdapter:
                     with contextlib.suppress(Exception):
                         self._send("Target.closeTarget", {"targetId": target_id}, deadline=close_deadline)
 
-    def _send_async(self, method: str, params: Mapping[str, Any], session_id: str | None) -> None:
+    def _send_async(self, method: str, params: Mapping[str, Any], session_id: str | None) -> int | None:
         if self._ws is None:
-            return
+            return None
         self._next_id += 1
-        payload: dict[str, Any] = {"id": self._next_id, "method": method, "params": dict(params)}
+        call_id = self._next_id
+        payload: dict[str, Any] = {"id": call_id, "method": method, "params": dict(params)}
         if session_id is not None:
             payload["sessionId"] = session_id
         self._ws.send_text(json.dumps(payload))
+        return call_id
 
 
 def _page_check(
@@ -1749,6 +1880,15 @@ def evaluate_page(spec: PageFactSpec, obs: ObservedPage) -> list[dict[str, Any]]
             return emit(fact.row, fact.fact, "failed", "duplicate_row", f"matched {dom.row_count} rows (expected 1)", newest.status)
         if dom.cell_count != 1:
             return emit(fact.row, fact.fact, "failed", "zero_to_empty" if is_zero else "missing_cell", "valid zero cell omitted" if is_zero else "cell not found in row", newest.status)
+        if dom.visibility_unknown:
+            return emit(
+                fact.row,
+                fact.fact,
+                "unobserved",
+                "clip_unobservable",
+                "cell clip-path shape could not be evaluated",
+                newest.status,
+            )
         if not dom.visible:
             return emit(fact.row, fact.fact, "failed", "hidden_cell", "cell is hidden", newest.status)
 
@@ -1794,6 +1934,7 @@ def evaluate_page(spec: PageFactSpec, obs: ObservedPage) -> list[dict[str, Any]]
         else set()
     )
     checks: list[dict[str, Any]] = []
+    refresh_failure_reported = False
     for index, fact in enumerate(spec.facts):
         init_dom = obs.initial_cells[index] if index < len(obs.initial_cells) else None
         ep_all = _matching_responses(obs.responses, fact.source_endpoint)
@@ -1814,10 +1955,16 @@ def evaluate_page(spec: PageFactSpec, obs: ObservedPage) -> list[dict[str, Any]]
         ref_dom = obs.refresh_cells[index] if obs.refresh_cells is not None and index < len(obs.refresh_cells) else None
         if ep_path in refresh_wait_eps:
             if not obs.refresh_clicked:
+                refresh_failure_reported = True
                 checks.append(emit(fact.row, fact.fact, "failed", "failed_refresh", "refresh control was not found"))
+                continue
+            if obs.refresh_error:
+                refresh_failure_reported = True
+                checks.append(emit(fact.row, fact.fact, "failed", "failed_refresh", "refresh timed out before completing"))
                 continue
             ep_refresh = [r for r in ep_all if r.phase == "refresh"]
             if len(ep_refresh) < spec.refresh.repeat_clicks:
+                refresh_failure_reported = True
                 failed_r = [r for r in ep_refresh if r.status is None or r.status != spec.expected_statuses.get(fact.source_endpoint, fact.expected_status) or r.failed_reason]
                 if failed_r:
                     bad = failed_r[-1]
@@ -1826,16 +1973,21 @@ def evaluate_page(spec: PageFactSpec, obs: ObservedPage) -> list[dict[str, Any]]
                 else:
                     checks.append(emit(fact.row, fact.fact, "failed", "failed_refresh", "refresh did not issue expected source requests"))
                 continue
-            checks.append(
-                eval_single_fact(
-                    fact,
-                    ref_dom,
-                    ep_refresh,
-                    check_fixtures=False,
-                    settled=obs.refresh_settled,
-                    phase_label="refresh",
-                )
+            if not obs.refresh_settled:
+                refresh_failure_reported = True
+                checks.append(emit(fact.row, fact.fact, "failed", "failed_refresh", "refresh did not settle before budget expired"))
+                continue
+            ref_res = eval_single_fact(
+                fact,
+                ref_dom,
+                ep_refresh,
+                check_fixtures=False,
+                settled=obs.refresh_settled,
+                phase_label="refresh",
             )
+            if ref_res["reason_code"] == "failed_refresh":
+                refresh_failure_reported = True
+            checks.append(ref_res)
         elif ref_dom is not None:
             checks.append(
                 eval_single_fact(
@@ -1843,12 +1995,41 @@ def evaluate_page(spec: PageFactSpec, obs: ObservedPage) -> list[dict[str, Any]]
                     ref_dom,
                     ep_initial,
                     check_fixtures=False,
-                    settled=obs.refresh_settled,
+                    settled=obs.initial_settled,
                     phase_label="initial",
                 )
             )
         else:
             checks.append(initial_result)
+
+    if spec.refresh is not None and not refresh_failure_reported:
+        page_refresh_err: tuple[str, int | None] | None = None
+        if not obs.refresh_clicked:
+            page_refresh_err = ("refresh control was not found", None)
+        elif obs.refresh_error:
+            page_refresh_err = ("refresh timed out before completing", None)
+        else:
+            for wait_ep in sorted(refresh_wait_eps):
+                ep_ref = [r for r in _matching_responses(obs.responses, wait_ep) if r.phase == "refresh"]
+                bad_ref = [
+                    r
+                    for r in ep_ref
+                    if r.status is None
+                    or r.status != spec.expected_statuses.get(wait_ep, 200)
+                    or r.failed_reason
+                ]
+                if bad_ref:
+                    bad = bad_ref[-1]
+                    detail = f"refresh returned HTTP {bad.status}" if bad.status is not None else "refresh failed"
+                    page_refresh_err = (detail, bad.status)
+                    break
+                if len(ep_ref) < spec.refresh.repeat_clicks:
+                    page_refresh_err = ("refresh did not issue expected source requests", None)
+                    break
+            if page_refresh_err is None and not obs.refresh_settled:
+                page_refresh_err = ("refresh did not settle before budget expired", None)
+        if page_refresh_err is not None:
+            checks.append(emit("_refresh", "_refresh", "failed", "failed_refresh", page_refresh_err[0], page_refresh_err[1]))
     return checks
 
 

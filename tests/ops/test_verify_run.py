@@ -427,6 +427,7 @@ class _HomeFixtureServer:
         refresh_alerts_status: int | None = None,
         overlap_payloads: tuple[dict[str, object], dict[str, object]] | None = None,
         redirect_map: dict[str, str] | None = None,
+        stall_refresh: bool = False,
     ) -> None:
         manifest = _load_fixture_manifest()
         pages = manifest["pages"]
@@ -446,11 +447,13 @@ class _HomeFixtureServer:
         self.refresh_alerts_status = refresh_alerts_status
         self.overlap_payloads = overlap_payloads
         self.redirect_map = dict(redirect_map or {})
+        self.stall_refresh = stall_refresh
         self.hits: list[str] = []
         self.probe_headers: list[str | None] = []
         self._alerts_count = 0
         self._lock = threading.Lock()
         self._overlap_new_acked = threading.Event()
+        self._release_stall = threading.Event()
         self._server: ThreadingHTTPServer | None = None
         self._thread: threading.Thread | None = None
 
@@ -495,6 +498,8 @@ class _HomeFixtureServer:
                     with owner._lock:
                         owner._alerts_count += 1
                         call_num = owner._alerts_count
+                    if owner.stall_refresh and call_num >= 2:
+                        owner._release_stall.wait(timeout=10.0)
                     status = (
                         owner.refresh_alerts_status
                         if owner.refresh_alerts_status is not None and call_num >= 2
@@ -534,6 +539,7 @@ class _HomeFixtureServer:
 
     def __exit__(self, exc_type: object, exc: object, tb: object) -> None:
         self._overlap_new_acked.set()
+        self._release_stall.set()
         if self._server is not None:
             self._server.shutdown()
             self._server.server_close()
@@ -618,6 +624,8 @@ def test_pages_cli_passes_both_fixture_homes_with_valid_zero_and_safe_diagnostic
         ("blank", "blank_cell", "alert:HighLoad", "title", False),
         ("hidden", "hidden_cell", "alert:HighLoad", "title", False),
         ("ancestor-clipped", "hidden_cell", "alert:HighLoad", "title", False),
+        ("clip-path-inset", "hidden_cell", "alert:HighLoad", "title", False),
+        ("clip-path-polygon", "clip_unobservable", "alert:HighLoad", "title", True),
         ("known-to-unknown", "known_to_unknown", "alert:HighLoad", "title", False),
         ("zero-to-empty", "zero_to_empty", "pool:claude-a", "blocked_count", False),
         ("stale-boundary", "stale_boundary", "alerts", "freshness", False),
@@ -638,7 +646,7 @@ def test_pages_detects_each_dom_and_source_defect_with_exact_coordinates(
     manifest_doc = _load_fixture_manifest()
     specs, budgets, _policy = verify_pages.parse_manifest(manifest_doc)
     machinery_spec = specs[0]
-    if fault == "ancestor-clipped":
+    if fault in ("ancestor-clipped", "clip-path-inset", "clip-path-polygon"):
         machinery_spec = verify_pages.PageFactSpec(
             application=machinery_spec.application,
             page=machinery_spec.page,
@@ -835,6 +843,33 @@ def test_pages_detects_failed_refresh_and_stale_response_overwrite_vs_controls(
     assert healed_res["ok"] is False
     assert next(c for c in healed_res["areas"][0]["checks"] if c["row"] == "alert:HighLoad" and c["fact"] == "title")["reason_code"] == "value_mismatch"
 
+    # Page-scope refresh failure: refresh wait_endpoints disjoint from fact sources still fails when button is missing.
+    disjoint_refresh_spec = verify_pages.PageFactSpec(
+        application=base_spec.application,
+        page=base_spec.page,
+        template=base_spec.template,
+        ready_selector=base_spec.ready_selector,
+        facts=base_spec.facts,
+        budgets=budgets,
+        refresh=verify_pages.RefreshAction(click_selector="#does-not-exist", repeat_clicks=1, wait_endpoints=("/api/ops/v1/ack",)),
+    )
+    with _HomeFixtureServer() as srv_disjoint:
+        disjoint_res = verify_run.run(["pages"], base_url=srv_disjoint.base_url, pages_specs=[disjoint_refresh_spec], pages_budgets=budgets)
+    assert disjoint_res["ok"] is False
+    assert any(c["fact"] == "_refresh" and c["reason_code"] == "failed_refresh" for c in disjoint_res["areas"][0]["checks"])
+
+    # Refresh timeout after initial observation preserves completed initial fact failures instead of dropping them.
+    tight_refresh_budgets = verify_pages.PageBudgets(
+        total_s=10.0, per_page_s=2.0, settle_s=0.6, max_redirects=2, max_response_bytes=1_048_576
+    )
+    with _HomeFixtureServer(machinery_fault="wrong-row", stall_refresh=True) as srv_stall:
+        stall_res = verify_run.run(
+            ["pages"], base_url=srv_stall.base_url, pages_specs=[refresh_spec], pages_budgets=tight_refresh_budgets, page_budget_s=2.0
+        )
+    assert stall_res["ok"] is False
+    assert next(c for c in stall_res["areas"][0]["checks"] if c["row"] == "alert:HighLoad" and c["fact"] == "title")["reason_code"] == "value_mismatch"
+    assert any(c["reason_code"] == "failed_refresh" for c in stall_res["areas"][0]["checks"])
+
     # Paired overlapping-refresh control (guarded page passes) vs buggy page (old response overwrites newer).
     overlap_spec = verify_pages.PageFactSpec(
         application=base_spec.application,
@@ -956,6 +991,15 @@ def test_pages_enforces_loopback_redirects_and_redirect_limits(monkeypatch: pyte
     assert worker_res["ok"] is False
     worker_nav = next(c for c in worker_res["areas"][0]["checks"] if c["fact"] == "_navigation")
     assert worker_nav["reason_code"] == "non_loopback_navigation"
+
+    # Nested child target (worker inside worker) respects max_redirects via recursive Target.setAutoAttach + Fetch.enable.
+    with _HomeFixtureServer(machinery_fault="nested-worker-redirect", redirect_map={"/nested-loop": "/nested-loop"}) as nested_srv:
+        nested_res = verify_run.run(
+            ["pages"], base_url=nested_srv.base_url, pages_specs=[base_spec], pages_budgets=budgets
+        )
+    assert nested_res["ok"] is False
+    nested_nav = next(c for c in nested_res["areas"][0]["checks"] if c["fact"] == "_navigation")
+    assert nested_nav["reason_code"] == "redirect_limit_exceeded"
 
 
 def test_pages_contract_failures_and_full_coverage_activation_interface(
@@ -1110,6 +1154,19 @@ def test_pages_contract_failures_and_full_coverage_activation_interface(
     res_digits = verify_run.run(["pages"], base_url="http://127.0.0.1:8765", pages_manifest=huge_digits_path)
     assert res_digits["ok"] is False
     assert res_digits["areas"][0]["checks"][0]["reason_code"] == "invalid_manifest"
+
+    # 9. Oversized finite durations outside select() timeout range fail closed in both manifest/API and CLI validators.
+    oversized_res = verify_run.run(
+        ["pages"],
+        base_url="http://127.0.0.1:8765",
+        pages_specs=[machinery_spec],
+        pages_budgets=verify_pages.PageBudgets(total_s=1e30, per_page_s=1e30, settle_s=3.0),
+    )
+    assert oversized_res["ok"] is False
+    assert oversized_res["areas"][0]["checks"][0]["reason_code"] == "invalid_budget"
+    with pytest.raises(SystemExit) as cli_exc:
+        verify_run.main(["--area", "pages", "--page-budget-seconds", "1e30"])
+    assert cli_exc.value.code == 2
 
 
 def test_api_only_behavior_requests_and_budgets_remain_unchanged() -> None:

@@ -830,6 +830,14 @@ def main(argv: list[str] | None = None) -> int:
     ):
         if value is not None and (not math.isfinite(value) or value <= 0):
             parser.error(f"{flag_name} must be a finite positive number")
+    for flag_name, value in (
+        ("--page-budget-seconds", args.page_budget_seconds),
+        ("--pages-total-budget-seconds", args.pages_total_budget_seconds),
+    ):
+        if value is not None and value > 3600.0:
+            parser.error(f"{flag_name} must be <= 3600 seconds")
+    if "pages" in args.area and args.budget_seconds is not None and args.budget_seconds > 3600.0:
+        parser.error("--budget-seconds for --area pages must be <= 3600 seconds")
     if not args.word.strip():
         parser.error("--word must be non-empty")
     try:
