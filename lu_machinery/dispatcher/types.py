@@ -27,6 +27,12 @@ class StartRefusal(StrEnum):
     MODEL_UNAVAILABLE = "model_unavailable"
 
 
+class ClaudeProviderRefusal(StrEnum):
+    BILLING = "billing_error"
+    RATE_LIMIT = "rate_limit_error"
+    OVERLOADED = "overloaded_error"
+
+
 class ReviewAttempt(TypedDict):
     review_id: str
     attempt_id: str
@@ -72,3 +78,4 @@ class ParsedResult:
     incomplete: bool = False  # the run ended with its work still open, whatever error the message reports
     start_refusal: StartRefusal | None = None
     step_usage: tuple[dict, ...] | None = None  # per-request token counts when a provider emits step events
+    provider_terminal_error_code: ClaudeProviderRefusal | None = None

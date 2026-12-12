@@ -15,7 +15,7 @@ from lu_machinery.common.jsonl import jsonl_lines
 from lu_machinery.common.repo_root import product_root
 from lu_machinery.dispatcher.providers import is_ukrainian_content_task
 from lu_machinery.dispatcher.providers.stream_json import SOURCES_SERVER, one_model
-from lu_machinery.dispatcher.types import Invocation, ParsedResult, TaskSpec
+from lu_machinery.dispatcher.types import ClaudeProviderRefusal, Invocation, ParsedResult, TaskSpec
 from lu_machinery.dispatcher.write_boundary import PLACEMENT_HOST_CONTEXT_ENV, sources_command
 from lu_machinery.lib import rules_core
 
@@ -328,6 +328,8 @@ def parse(
 ) -> ParsedResult:
     result, error, overloaded = {}, None, False
     stream_clean, terminals = True, 0
+    synthetic_billing_error = False
+    saw_model_activity = False
     models: set[str] = set()
     final: list[tuple[object, list[str]]] = []  # (message id, text blocks) of each message after the last tool call
     # Runtime evidence for Ukrainian reviews: Sources tool calls whose result came back without error.
@@ -356,15 +358,23 @@ def parse(
             overloaded = event.get("is_error") is True and event.get("api_error_status") == 529
         elif event.get("type") == "error":
             error = "claude: terminal error"
+        elif event.get("type") in ("stream_event", "tool_progress"):
+            saw_model_activity = True
         elif event.get("type") in ("assistant", "user"):
-            if event["type"] == "assistant" and "parent_tool_use_id" in event and event["parent_tool_use_id"] is None:
+            if event["type"] == "assistant":
                 message = event.get("message")
                 model = message.get("model") if isinstance(message, dict) else None
-                if model != "<synthetic>":
-                    models.add(_reported_model(model))
+                saw_model_activity |= model != "<synthetic>"
+                if "parent_tool_use_id" in event and event["parent_tool_use_id"] is None:
+                    if model != "<synthetic>":
+                        models.add(_reported_model(model))
+                    synthetic_billing_error = (
+                        model == "<synthetic>" and event.get("error") == ClaudeProviderRefusal.BILLING
+                    )
             _final_turn(event, final)
             for item in _content(event):
                 name, call_id, result_id = item.get("name"), item.get("id"), item.get("tool_use_id")
+                saw_model_activity |= item.get("type") in ("tool_use", "tool_result")
                 if item.get("type") == "tool_use" and isinstance(name, str) and isinstance(call_id, str):
                     if name.startswith(f"mcp__{_SOURCES_SERVER}__"):
                         sources_calls.add(call_id)
@@ -398,9 +408,27 @@ def parse(
     resolved_model = one_model(models) if stream_clean and terminals == 1 else None
     if not resolved_model or resolved_model not in _usage_models(result):
         resolved_model = None
+    error_code = None
+    # Check the raw accounting fields before normalization can discard malformed values.
+    raw_cost = result.get("total_cost_usd")
+    api_error_status = result.get("api_error_status")
+    if (
+        stream_clean and terminals == 1 and result.get("is_error") is True
+        and type(api_error_status) is int
+        and not saw_model_activity and result.get("modelUsage", {}) == {}
+        and (raw_cost is None or (type(raw_cost) in (int, float) and raw_cost == 0))
+    ):
+        match api_error_status:
+            case 400 if synthetic_billing_error:
+                error_code = ClaudeProviderRefusal.BILLING
+            case 429:
+                error_code = ClaudeProviderRefusal.RATE_LIMIT
+            case 529:
+                error_code = ClaudeProviderRefusal.OVERLOADED
     return ParsedResult(
         text, usage, error or (None if text else "claude: missing final text"),
         resolved_model=resolved_model, sources_mcp_call_count=len(sources_calls & completed),
+        provider_terminal_error_code=error_code,
     )
 
 
