@@ -147,3 +147,13 @@ changed, hold and reconcile with the keeper.
 Verify the prepared lineage, rollover and packet generation. The keeper
 preflights the destination, manages the predecessor exit, and starts the
 admitted launcher. Preserve the source namespace and native history.
+
+If the destination never starts, cancel using the exact packet coordinates from directed `detect`.
+
+```bash
+"$LEARN_UKRAINIAN_PYTHON" -I -m lu_machinery.orchestration.thread_handoff cancel-cto \
+  --agent "$packet_agent" --lineage-id "$lineage_id" --rollover-id "$rollover_id" --generation "$generation"
+```
+
+After cancellation, the source launch's SessionStart card gives the `bootstrap-replacement` and
+`confirm-replacement` commands for the same rollover.
