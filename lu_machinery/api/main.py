@@ -67,6 +67,7 @@ from . import runtime_router as runtime_api
 from . import state_router as state_api
 from ._signal_log import install_signal_logging
 from .ai_accounts import router as ai_accounts_router
+from .ai_accounts import warm_ai_accounts
 from .cluster_router import router as cluster_router
 from .codexbar_usage import scheduler_status, start_periodic_refresh, stop_periodic_refresh
 from .comms_prometheus import CommsCollector
@@ -206,6 +207,7 @@ async def _lifespan(_app: FastAPI):
         except Exception as exc:
             logger.warning("State scan warmup schedule on startup failed: %s", exc)
         await wait_for_routing_budget_startup(ctx)
+        warm_ai_accounts(ctx)
         warm_panel_metrics(ctx)
         warm_pull_requests(ctx)
         try:

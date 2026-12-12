@@ -12,7 +12,7 @@ from decimal import Decimal, InvalidOperation
 from functools import partial
 from pathlib import Path
 from time import monotonic
-from typing import Any, Literal, TypedDict
+from typing import Any, Literal, TypedDict, cast
 from urllib.parse import urlencode
 from urllib.request import HTTPErrorProcessor, ProxyHandler, Request, build_opener
 
@@ -26,7 +26,13 @@ from lu_machinery.fleet.prepaid_status import gemini_api_credit_estimates
 from . import panel_values, subscriptions
 from .monitor_context import MonitorContext, get_ctx
 from .runtime_router import _WINDOW_LABELS
-from .state_helpers import cache_get_or_compute_async, ctx_scoped_ttl_key
+from .state_helpers import (
+    SWR_DORMANT_READ_WAIT_S,
+    cache_get_or_compute_async,
+    cache_get_or_refresh,
+    ctx_scoped_ttl_key,
+    schedule_cache_refresh,
+)
 from .subscription_usage import get_api_accounts_snapshot
 
 router = APIRouter()
@@ -347,6 +353,7 @@ async def _monthly_credit(
     expired = expiry_at is not None and expiry_at <= now
     estimated_spend = _nonnegative(data.get("usage_usd"))
     lower_bound = data.get("spend_lower_bound") is True
+    pace = data
     reading = panel_values.mapping(account.get("reading"))
     credits = panel_values.mapping(account.get("credits"))
     if model["reading"] == "plan_credits":
@@ -369,6 +376,11 @@ async def _monthly_credit(
         left = _figure(None)
         if amount is not None and charged is not None:
             left = {"value": round(max(0, amount - charged), 6), "source": "estimate", "age_s": spent["age_s"]}
+        pace = {}
+        if provider == "claude" and cycle is not None and charged is not None and spent["age_s"] is not None:
+            observed_at = datetime.now(UTC) - timedelta(seconds=spent["age_s"])
+            if cycle[0] < observed_at < cycle[1]:
+                pace = subscriptions.credit_pool_status(pool, model, account, now=observed_at, spend=(charged, False))
         lower_bound = False
     else:
         # The existing reader returns zero even if every matching task was unpriced.
@@ -384,6 +396,10 @@ async def _monthly_credit(
         row["kind"] = "plan_credits"
     if lower_bound and not expired and spent["value"] is not None:
         row["spent_lower_bound"] = True
+    if provider == "claude" and model["reading"] == "dispatch_token_estimate":
+        row["spend_lower_bound"] = None if expired else pace.get("spend_lower_bound")
+        row["pace_reason"] = "unmeasured" if expired else pace.get("pace_reason", "unmeasured")
+        row["pace_deficit_pct_per_hour"] = None if expired else panel_values.number(pace.get("pace_deficit_pct_per_hour"))
     return row
 
 
@@ -432,6 +448,11 @@ def _read_local(ctx: MonitorContext) -> dict[str, Any]:
     }
 
 
+def warm_ai_accounts(ctx: MonitorContext) -> None:
+    """Start the first local collection before requests arrive."""
+    schedule_cache_refresh(ctx_scoped_ttl_key(ctx, _SCHEMA), _LOCAL_TTL_S, partial(_read_local, ctx))
+
+
 def _other_credits(api_accounts: dict[str, dict[str, Any]]) -> list[dict[str, Any]]:
     result = []
     for agent, name in (("openrouter", "OpenRouter"), ("deepseek", "DeepSeek")):
@@ -454,7 +475,14 @@ def _other_credits(api_accounts: dict[str, dict[str, Any]]) -> list[dict[str, An
 @router.get("/api/ai-accounts/v1")
 async def ai_accounts(ctx: MonitorContext = Depends(get_ctx)) -> JSONResponse:
     """List subscription windows and prepaid credit figures with their provenance and age."""
-    local = await cache_get_or_compute_async(ctx_scoped_ttl_key(ctx, _SCHEMA), _LOCAL_TTL_S, lambda: _read_local(ctx))
+    cached = await asyncio.to_thread(
+        cache_get_or_refresh, ctx_scoped_ttl_key(ctx, _SCHEMA), _LOCAL_TTL_S, partial(_read_local, ctx),
+        wait_s=SWR_DORMANT_READ_WAIT_S,
+    )
+    if cached is None:
+        return JSONResponse({"detail": "AI account figures warming"}, status_code=503,
+                            headers={"Retry-After": "2", "Cache-Control": "no-store"})
+    local = cast("dict[str, Any]", cached[0])
     reporting, revision = _read_reporting(ctx)
     now = datetime.now(UTC)
     rows = local["accounts"]
