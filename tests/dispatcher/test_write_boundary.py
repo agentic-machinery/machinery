@@ -11,6 +11,7 @@ import subprocess
 import sys
 import threading
 import time
+import urllib.parse
 import uuid
 from datetime import UTC, datetime
 from pathlib import Path
@@ -2270,7 +2271,7 @@ def test_monitor_read_route_answers_through_the_egress_proxy(monitor_egress, fak
     """Defect class (#2468): a read-only worker's ``curl http://127.0.0.1:8765/api/journal`` gets 403 from the
     sandbox proxy, so it cannot read the Monitor's journal, alerts, milestones, routing budget or task rows. The
     proxy must answer with the Monitor's status and body, sending a fresh GET of exactly that route and query and
-    none of the worker's own headers (no Origin, cookie, credential or forwarding header reaches the Monitor)."""
+    none of the worker's own headers. It must also admit RFC3339 journal filters produced by a query encoder."""
     request = (
         f"GET http://{authority}:{fake_monitor.port}{target} HTTP/1.1\r\nHost: {authority.lower()}:{fake_monitor.port}"
         "\r\nOrigin: http://attacker.example\r\nCookie: worker=1\r\nAuthorization: Bearer worker\r\n"
@@ -2286,6 +2287,16 @@ def test_monitor_read_route_answers_through_the_egress_proxy(monitor_egress, fak
     assert monitor_egress.monitor_evidence() == {
         "relayed": True, "reads": [{"route": target.partition("?")[0], "status": 200, "refused": None}],
         "overflow_count": 0}
+
+    # A client encoding an RFC3339 filter must reach the same journal route and preserve the timestamp.
+    if target == "/api/journal?since=24h":
+        for timestamp in ("2026-12-11T00:00:00Z", "2026-12-11T00:00:00+02:00", "2026-12-11T00:00:00.123-04:00"):
+            query = urllib.parse.urlencode({"since": timestamp})
+            encoded_target = f"/api/journal?{query}"
+            response = _monitor_request(monitor_egress, request.replace(target.encode(), encoded_target.encode(), 1))
+            assert response.startswith(b"HTTP/1.1 200 OK\r\n"), timestamp
+            assert fake_monitor.seen[-1]["path"] == encoded_target
+            assert response.partition(b"\r\n\r\n")[2] == fake_monitor.reply["body"]
 
     for route, status, data, headers in (
         ("/api/journal", 422, b'{"detail":"invalid_since"}', {}),
@@ -2334,6 +2345,8 @@ def _monitor_refusals(port: int) -> list[bytes]:
         *[get(f"{url}{target}") for target in (
             "/api/state/routing-budget?fresh_codexbar=true", "/api/state/routing-budget?include_subscriptions=true",
             "/api/journal?since=24h&since=all", "/api/journal?since=%32%34h", "/api/journal?since=24h#frag",
+            "/api/journal?since=2026-12-11T00%20Z", "/api/journal?project=2026-12-11T00%3A00Z",
+            "/api/journal?since=2026-12-11T00%3A00%3A00Z&since=24h", "/api/state/routing-budget?transport=acp%3A",
             "/api/journal?since=24h?x=1", "/api/journal?since=../runtime", "/api/journal?since=",
             "/api/journal?", "/api/journal?Since=24h", "/api/journal?since=24h&", "/api/journal?since=24h;x=1",
             f"/api/journal?{_PLANT}=1", "/api/ops/v1/alerts?since=24h", "/api/journal?since=24h+00:00",

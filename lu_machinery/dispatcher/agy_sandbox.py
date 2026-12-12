@@ -2213,6 +2213,8 @@ MONITOR_READS: dict[str, frozenset[str]] = {
 # An absolute-form request target, as an HTTP client sends it to a proxy: authority, path and optional query.
 _MONITOR_TARGET = re.compile(r"http://([^/?#]+)(/[^?#]*)(?:\?([^#]*))?")
 _MONITOR_PARAMETER = re.compile(r"([a-z_]{1,32})=([A-Za-z0-9._:-]{1,64})")
+# Query encoders escape ':' and '+' in otherwise plain RFC3339 timestamps. The journal validates the date itself.
+_MONITOR_JOURNAL_SINCE = re.compile(r"(since)=(?:[0-9TtZz.:-]|%3[Aa]|%2[Bb]){1,64}")
 _HEADER_NAME = re.compile(r"[!#$%&'*+.^_`|~0-9A-Za-z-]+")
 _LOOPBACK_NAMES = ("127.0.0.1", "localhost", "[::1]")
 _MONITOR_TIMEOUT = 30
@@ -2249,8 +2251,9 @@ def monitor_read_target(header: bytes, authorities: frozenset[str]) -> tuple[str
 
     Admitted only: ``GET http://AUTHORITY/ROUTE[?NAME=VALUE&...] HTTP/1.x``, the authority one of ``authorities``,
     the route exactly a key of :data:`MONITOR_READS` (so no percent-encoding, case variant, trailing slash, dot or
-    empty segment matches), each query parameter one the route takes, at most once, with a plain value, no request
-    body and no Host header naming another service. The refusals are fixed texts that echo nothing of the request.
+    empty segment matches), and each query parameter one the route takes, at most once. Values are plain except
+    for encoded timestamp punctuation in the journal's ``since``. The request has no body or Host header naming
+    another service. Refusals are fixed texts that echo nothing of the request.
     """
     try:
         text = header.decode("ascii")
@@ -2274,9 +2277,11 @@ def monitor_read_target(header: bytes, authorities: frozenset[str]) -> tuple[str
         seen: set[str] = set()
         for pair in query.split("&"):
             parameter = _MONITOR_PARAMETER.fullmatch(pair)
+            if parameter is None and route == "/api/journal":
+                parameter = _MONITOR_JOURNAL_SINCE.fullmatch(pair)
             if parameter is None or parameter.group(1) not in parameters or parameter.group(1) in seen:
                 raise ValueError(f"{route} takes only the query parameters {', '.join(sorted(parameters)) or 'none'}, "
-                                 "each at most once, as NAME=VALUE with letters, digits and . _ : - in the value")
+                                 "each at most once as NAME=VALUE with an admitted value")
             seen.add(parameter.group(1))
     hosts = []
     for line in lines[1:-2]:

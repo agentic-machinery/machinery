@@ -224,8 +224,9 @@ One bubblewrap invocation per launch, built in full by the launcher:
   `/api/journal`, `/api/ops/v1/alerts`, `/api/milestones`, `/api/state/routing-budget`,
   `/api/delegate/active` and `/api/delegate/recent`, each with its listed query
   parameters), so `curl http://127.0.0.1:8765/api/journal?since=24h` works inside. The launcher sends its
-  own `GET` to `DELEGATE_MONITOR_API` (else the Monitor client's default). It returns the upstream status,
-  content type, snapshot age and retry headers, and at most 8 MiB of body, including a routing budget's HTTP 503
+  own `GET` to `DELEGATE_MONITOR_API` (else the Monitor client's default). Standard query encoding works for
+  RFC3339 timestamps in the journal's `since` filter, including positive time zone offsets. The relay returns the
+  upstream status, content type, snapshot age and retry headers, and at most 8 MiB of body, including a routing budget's HTTP 503
   warming response and its retry hint. The Monitor receives only the relay's headers.
   Every other method, route, encoded or case-varied spelling, query parameter, body
   and host gets HTTP 403 with the reason. `/api/delegate/tasks` and a task's detail route (unprojected
