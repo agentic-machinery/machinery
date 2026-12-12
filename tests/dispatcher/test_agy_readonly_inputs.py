@@ -290,6 +290,43 @@ def test_refuses_unusable_input_before_spawn(tmp_path, monkeypatch, capsys):
     assert not tasks.exists() or not list(tasks.glob("*.json"))
 
 
+@pytest.mark.parametrize("directory", ["machinery", "learn-ukrainian"])
+def test_custom_xdg_and_linked_home_config_dirs_cannot_bind_as_sandbox_inputs(tmp_path, monkeypatch, directory):
+    """Defect class (#2405, F1): the AGY credential-directory refusal checks only the default home config root,
+    letting a machinery user config file under a custom XDG_CONFIG_HOME or a linked home config target bind as an
+    explicit read-only input, or wrongly blocking a sibling file under XDG_CONFIG_HOME."""
+    checkout = tmp_path / "checkout"
+    checkout.mkdir()
+    home, xdg, linked_target = tmp_path / "home", tmp_path / "xdg", tmp_path / "linked-home-config"
+    home.mkdir()
+    linked_target.mkdir()
+    monkeypatch.setattr(agy_sandbox.Path, "home", staticmethod(lambda: home))
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(xdg))
+
+    # Negative 1: file under custom XDG_CONFIG_HOME/{machinery,learn-ukrainian} is refused.
+    xdg_secret = xdg / directory / "agy_accounts.json"
+    xdg_secret.parent.mkdir(parents=True)
+    xdg_secret.write_text("{}")
+    with pytest.raises(ValueError, match="agy_input_refused: path is under a credential directory"):
+        agy_sandbox.bind_inputs([str(xdg_secret)], repo_root=checkout)
+
+    # Negative 2 (F1): linked HOME/.config/{machinery,learn-ukrainian} target outside HOME is still refused
+    # even when XDG_CONFIG_HOME points to a separate root.
+    (home / ".config").mkdir(exist_ok=True)
+    (home / ".config" / directory).symlink_to(linked_target)
+    linked_secret = linked_target / "model-pause.json"
+    linked_secret.write_text("{}")
+    with pytest.raises(ValueError, match="agy_input_refused: path is under a credential directory"):
+        agy_sandbox.bind_inputs([str(linked_secret)], repo_root=checkout)
+
+    # Positive control: sibling file directly under XDG_CONFIG_HOME outside the two config directories binds.
+    sibling = xdg / "sibling-input.txt"
+    sibling.write_text("public-input\n")
+    bound = agy_sandbox.bind_inputs([str(sibling)], repo_root=checkout)
+    assert [item["path"] for item in bound] == [str(sibling.resolve())]
+
+
 def test_ro_bind_records_digest(tmp_path, monkeypatch, capsys, configured_roots, host_layout):  # noqa: F811
     """Defect class: the host directory is mounted, the mount is writable, or the digest is not the file bytes."""
     if not _bwrap_usable():

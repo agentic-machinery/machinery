@@ -41,7 +41,7 @@ from typing import Any, BinaryIO
 
 from lu_machinery import host_context
 from lu_machinery.ai_agent_bridge.routing_guard import SAVANT_PROVIDER
-from lu_machinery.common import json_depth, test_slots
+from lu_machinery.common import json_depth, test_slots, user_config
 from lu_machinery.common.repo_root import (
     machinery_path,
     main_checkout_root,
@@ -845,6 +845,106 @@ def _fleet_plane() -> Path:
         return canonicalize(path)
     except (OSError, RuntimeError, ValueError):
         raise Refused("FLEET_COMMS_ROOT cannot be resolved as Fleet resolves it") from None
+
+
+def _config_dir_candidates(home: Path) -> list[Path]:
+    """Machinery user config directories (new and legacy) under both the effective XDG root and
+    ``HOME/.config``, resolved through symlinks so linked targets outside HOME stay masked even when
+    the dispatcher runs with a separate ``XDG_CONFIG_HOME`` (#2405, F1)."""
+    roots = list(dict.fromkeys((user_config.config_root(), home / ".config")))
+    candidates: list[Path] = []
+    for root in roots:
+        resolved_root = Path(os.path.realpath(root))
+        for name in (user_config.CONFIG_DIR_NAME, user_config.LEGACY_CONFIG_DIR_NAME):
+            entry = root / name
+            for path in (Path(os.path.realpath(entry)), resolved_root / name):
+                if path.is_absolute() and path not in candidates:
+                    candidates.append(path)
+    return candidates
+
+
+def _plan_config_masks(
+    home: Path,
+    base_masks: list[Path],
+    base_restores: list[Path],
+    protected_reads: list[Path],
+    scratch_base: Path,
+) -> tuple[list[Path], list[Path], dict[Path, set[str]]]:
+    """Plan read-only masks for every unhidden machinery user config directory without writing to host roots.
+
+    Returns ``(dir_targets, file_targets, overlay_parents)`` where each ``dir_targets`` entry receives a
+    read-only empty ``--tmpfs``, each ``file_targets`` entry receives ``--ro-bind /dev/null``, and
+    ``overlay_parents`` maps each existing parent directory to the child names materialized in a private
+    ``--ro-overlay`` lower layer. That masks absent entries on read-only or writable config roots and
+    prevents host-side creations or atomic renames from exposing configuration to an already-running
+    worker, while preserving sibling checkouts and toolchains below the same root (#2405, F1/F8/F9).
+    """
+    unoverlayable = (Path("/proc"), Path("/sys"), Path("/dev"))
+    dir_targets: list[Path] = []
+    file_targets: list[Path] = []
+    overlay_parents: dict[Path, set[str]] = {}
+    for candidate in _config_dir_candidates(home):
+        if any(path.is_relative_to(candidate) for path in protected_reads):
+            raise Refused("a path the worker reads lies inside a user config directory")
+        if _hidden(candidate, base_masks, base_restores):
+            continue
+        target = candidate
+        while True:
+            parent = target.parent
+            if parent == target:
+                raise Refused("a user config directory cannot be masked below /")
+            try:
+                parent_st = os.lstat(parent)
+            except FileNotFoundError:
+                target = parent
+                continue
+            except OSError as exc:
+                raise Refused(f"a user config directory parent cannot be inspected ({exc.strerror})") from None
+            if stat.S_ISDIR(parent_st.st_mode):
+                break
+            target = parent
+        if any(path.is_relative_to(target) for path in protected_reads):
+            raise Refused("a path the worker reads lies inside a user config directory")
+        if _hidden(target, base_masks, base_restores):
+            continue
+        if home == target or home.is_relative_to(target):
+            raise Refused("a user config directory mask would cover HOME")
+        parent = target.parent
+        # Linux overlayfs rejects overlapping lowerdirs, so a parent overlapping our scratch dir (or a virtual/root
+        # directory) cannot be overlaid with a lower layer inside scratch_base.
+        parent_unoverlayable = (
+            parent == Path("/")
+            or _overlaps(parent, scratch_base)
+            or any(parent == root or parent.is_relative_to(root) for root in unoverlayable)
+        )
+        if parent_unoverlayable:
+            if not (os.path.lexists(target) and not target.is_symlink()):
+                raise Refused("an absent user config directory cannot be masked below an unoverlayable parent")
+            if target.is_dir():
+                if target not in dir_targets:
+                    dir_targets.append(target)
+            elif target not in file_targets:
+                file_targets.append(target)
+            continue
+        if not os.access(parent, os.R_OK | os.X_OK):
+            raise Refused("a user config directory parent is not readable to overlay")
+        overlay_parents.setdefault(parent, set()).add(target.name)
+        if target not in dir_targets:
+            dir_targets.append(target)
+    # One masked directory ancestor covers any descendant mask below it.
+    deduped_dirs = [
+        path for path in dir_targets if not any(other != path and path.is_relative_to(other) for other in dir_targets)
+    ]
+    deduped_files = [
+        path for path in file_targets if not any(path.is_relative_to(other) for other in deduped_dirs)
+    ]
+    kept_dirs = set(deduped_dirs)
+    pruned_parents: dict[Path, set[str]] = {}
+    for parent, names in overlay_parents.items():
+        active = {name for name in names if (parent / name) in kept_dirs}
+        if active:
+            pruned_parents[parent] = active
+    return deduped_dirs, deduped_files, pruned_parents
 
 
 def _private_state(checkouts: list[Path]) -> list[Path]:
@@ -2121,6 +2221,29 @@ class _Boundary:
         login, login_reads = self._claude_login(home, repository)
         restores += [*([login[1]] if login else []), *login_reads]
         masks = [*base_masks, *private]
+        protected_reads = [*restores, *([] if snapshot_only else [common]), self.base]
+        config_targets, config_file_targets, config_overlay_parents = _plan_config_masks(
+            home, base_masks, base_restores, protected_reads, self.base
+        )
+        for path in (*config_targets, *config_file_targets):
+            if path not in masks:
+                masks.append(path)
+        pre_config_overlays: list[tuple[Path, Path]] = []
+        post_config_overlays: list[tuple[Path, Path]] = []
+        if config_overlay_parents:
+            mask_root = self.base / "config-masks"
+            mask_root.mkdir(mode=0o700)
+            for index, (parent, names) in enumerate(
+                sorted(config_overlay_parents.items(), key=lambda item: (len(item[0].parts), str(item[0])))
+            ):
+                lower_dir = mask_root / str(index)
+                lower_dir.mkdir(mode=0o700)
+                for name in sorted(names):
+                    (lower_dir / name).mkdir(mode=0o700)
+                if any(parent == restore or parent.is_relative_to(restore) for restore in base_restores):
+                    post_config_overlays.append((parent, lower_dir))
+                else:
+                    pre_config_overlays.append((parent, lower_dir))
         state_stub = None
         stub_after_private_masks = False
         if state_context is not None and state_context.state_root != home:
@@ -2141,7 +2264,8 @@ class _Boundary:
         nonce = uuid.uuid4().hex
         probes = self._probes(repository, common, sockets, outputs, tmp, nonce, snapshot_only,
                               lambda path: not _hidden(path, masks, restores))
-        probes += self._view_probes(home, data, masks, restores, private, credentials, own, nonce)
+        probes += self._view_probes(home, data, masks, restores, private, credentials, own, nonce,
+                                    config_targets=config_targets, config_file_targets=config_file_targets)
         if state_dir is not None:
             probes.append({"op": "stat", "path": str(state_dir / "task.json"), "expect_any": ["ENOENT"]})
         if opencode:
@@ -2174,7 +2298,8 @@ class _Boundary:
             probes.append({"op": "write_open", "path": str(pool_target / "pool.lock"), "expect_any": ["OK"]})
         self.receipt["canary"] = {"probes_planned": len(probes), "passed": False}
         self.receipt["view"] = {"data_roots": len(data), "toolchain": len(toolchain), "checkouts": len(checkouts),
-                                "private_masks": len(private), "own_records": len(own)}
+                                "private_masks": len(private) + len(config_targets) + len(config_file_targets),
+                                "own_records": len(own)}
 
         lower = self.base / "home-lower"
         lower.mkdir(mode=0o700)
@@ -2184,16 +2309,32 @@ class _Boundary:
         argv = [
             str(bwrap), "--unshare-all", "--unshare-user", "--disable-userns", "--die-with-parent", "--new-session",
             "--ro-bind", "/", "/", "--dev", "/dev", "--proc", "/proc",
+            *(arg for parent, lower_dir in pre_config_overlays
+              for arg in ("--overlay-src", str(parent), "--overlay-src", str(lower_dir), "--ro-overlay", str(parent))),
             *(arg for masked in (*_MASKED_ROOTS, *data) for arg in ("--tmpfs", str(masked))),
             "--overlay-src", str(lower), "--overlay", str(layers["home-upper"]), str(layers["home-work"]), str(home),
         ]
         # A descendant restore needs a mount point, but it does not expose the host state directory.
         if state_stub is not None and not stub_after_private_masks:
             argv += ["--perms", "0700", "--tmpfs", str(state_stub)]
-        for path in base_restores:
-            argv += ["--ro-bind", str(path), str(path)]
+        restore_and_overlay: list[tuple[int, int, str, Path, Path | None]] = [
+            (len(path.parts), 0, str(path), path, None) for path in base_restores
+        ] + [
+            (len(parent.parts), 1, str(parent), parent, lower_dir) for parent, lower_dir in post_config_overlays
+        ]
+        for _depth, _kind, _key, path, overlay_lower in sorted(restore_and_overlay):
+            if overlay_lower is None:
+                argv += ["--ro-bind", str(path), str(path)]
+            else:
+                argv += ["--overlay-src", str(path), "--overlay-src", str(overlay_lower), "--ro-overlay", str(path)]
         for path in private:
             argv += ["--tmpfs", str(path)] if path.is_dir() else ["--ro-bind", "/dev/null", str(path)]
+        for path in config_targets:
+            if path not in private:
+                argv += ["--tmpfs", str(path)]
+        for path in config_file_targets:
+            if path not in private:
+                argv += ["--ro-bind", "/dev/null", str(path)]
         if state_stub is not None and stub_after_private_masks:
             argv += ["--perms", "0700", "--tmpfs", str(state_stub)]
         if state_context is not None:
@@ -2261,6 +2402,9 @@ class _Boundary:
         if alias is not None:
             argv += ["--symlink", str(home), str(alias)]
         emptied = [path for path in (*data, *private) if path.is_dir() and path != home and path not in restores]
+        for path in config_targets:
+            if path != home and path not in restores and path not in emptied:
+                emptied.append(path)
         if state_stub is not None and state_stub not in emptied:
             emptied.append(state_stub)
         argv += [arg for path in emptied for arg in ("--remount-ro", str(path))]
@@ -2734,7 +2878,9 @@ class _Boundary:
         return probes
 
     def _view_probes(self, home: Path, data: list[Path], masks: list[Path], restores: list[Path], private: list[Path],
-                     credentials: list[Path], own: list[Path], nonce: str) -> list[dict]:
+                     credentials: list[Path], own: list[Path], nonce: str,
+                     config_targets: list[Path] | None = None,
+                     config_file_targets: list[Path] | None = None) -> list[dict]:
         """Canary checks of the view (decision A4): hidden host paths are absent, restored ones are present.
 
         Negative controls: the other providers' logins, each emptied private path, and every hidden entry below
@@ -2742,6 +2888,8 @@ class _Boundary:
         ``_MAX_HIDDEN_PROBES``). They test existence or emptiness only and never read a file's content.
         Positive controls: the selected login, the checkouts and this task's own records are present.
         """
+        config_targets = config_targets or []
+        config_file_targets = config_file_targets or []
         probes: list[dict] = []
         seen: set[Path] = set()
 
@@ -2769,8 +2917,11 @@ class _Boundary:
             if not path.is_dir():
                 # /dev/null on a nodev mount refuses the open (EACCES); either way nothing of the file is readable.
                 probes.append({"op": "read_byte", "path": str(path), "expect_any": ["EMPTY", "EACCES"]})
+        for path in config_file_targets:
+            if path not in private:
+                probes.append({"op": "read_byte", "path": str(path), "expect_any": ["EMPTY", "EACCES"]})
         # Breadth first from HOME, each emptied private directory and the data roots, into restored paths' parents.
-        for start in (home, *(path for path in private if path.is_dir()), *data):
+        for start in (home, *(path for path in (*private, *config_targets) if path.is_dir()), *data):
             pending, walked = [start], 0
             while pending and walked < 64:
                 directory, walked = pending.pop(0), walked + 1
@@ -2797,6 +2948,10 @@ class _Boundary:
                 break
         for path in private:
             if path.is_dir():
+                probes.append({"op": "create", "path": str(path / f".write-boundary-canary-{nonce}"),
+                               "expect_any": ["EROFS"]})
+        for path in config_targets:
+            if path not in private or not path.is_dir():
                 probes.append({"op": "create", "path": str(path / f".write-boundary-canary-{nonce}"),
                                "expect_any": ["EROFS"]})
         if self.args.codex_auth is not None:

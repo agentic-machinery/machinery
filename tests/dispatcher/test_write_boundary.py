@@ -2528,3 +2528,135 @@ def test_read_only_boundary_reads_the_monitor_only_through_the_relay(primary, fa
     assert result["monitor_reads"]["relayed"] is reads
     assert [row["status"] for row in result["monitor_reads"]["reads"]] == ([200, 200, 403, 403, 403] if reads
                                                                            else [403] * 5)
+
+
+def test_linked_home_config_targets_masked_even_with_separate_xdg_root(primary, tmp_path, monkeypatch):
+    """Defect class (#2405, F1): a native read-only worker masks only XDG_CONFIG_HOME/{machinery,learn-ukrainian}
+    and leaves a symlinked HOME/.config/{machinery,learn-ukrainian} target outside HOME readable when the dispatcher
+    has a separate XDG_CONFIG_HOME, or hides sibling files under XDG_CONFIG_HOME."""
+    home = Path(os.environ["HOME"])
+    xdg = tmp_path / "xdg"
+    (xdg / "machinery").mkdir(parents=True)
+    (xdg / "learn-ukrainian").mkdir(parents=True)
+    (xdg / "machinery" / "xdg-secret.json").write_text('{"k":"xdg-new"}')
+    (xdg / "learn-ukrainian" / "xdg-legacy.json").write_text('{"k":"xdg-old"}')
+    (xdg / "sibling.txt").write_text("sibling-ok")
+
+    linked_new = tmp_path / "linked-home-machinery"
+    linked_old = tmp_path / "linked-home-legacy"
+    linked_new.mkdir()
+    linked_old.mkdir()
+    (linked_new / "model-pause.json").write_text('{"paused":true}')
+    (linked_old / "model-roles.json").write_text('{"roles":{}}')
+    (home / ".config").mkdir(parents=True)
+    (home / ".config" / "machinery").symlink_to(linked_new)
+    (home / ".config" / "learn-ukrainian").symlink_to(linked_old)
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(xdg))
+
+    probe = (
+        f"! test -e {shlex.quote(str(linked_new / 'model-pause.json'))} && "
+        f"! test -e {shlex.quote(str(linked_old / 'model-roles.json'))} && "
+        f"! test -e {shlex.quote(str(xdg / 'machinery' / 'xdg-secret.json'))} && "
+        f"! test -e {shlex.quote(str(xdg / 'learn-ukrainian' / 'xdg-legacy.json'))} && "
+        f"test \"$(cat {shlex.quote(str(xdg / 'sibling.txt'))})\" = sibling-ok"
+    )
+    code, receipt = _run(primary, probe)
+    assert code == 0 and receipt["status"] == "ran" and receipt["canary"]["passed"] is True, receipt
+
+
+def test_readonly_config_root_absent_entries_and_live_host_creation_stay_masked(primary, tmp_path, monkeypatch):
+    """Defect class (#2405, F8/F9): launching a native read-only worker requires host writes into a read-only
+    config root when machinery/ or learn-ukrainian/ is absent, exposes newly created config to an already-running
+    worker, hides sibling toolchains/checkouts under the same root, or admits a read path inside a config dir."""
+    if os.geteuid() == 0:
+        pytest.skip("root writes to 0555 directories")
+
+    # 1. Read-only (0555) config root with absent machinery/ and learn-ukrainian/, plus sibling toolchain & checkout.
+    ro_xdg = tmp_path / "ro-xdg"
+    sibling_tool = ro_xdg / "sibling-tool"
+    sibling_checkout = ro_xdg / "sibling-checkout"
+    sibling_tool.mkdir(parents=True)
+    sibling_checkout.mkdir(parents=True)
+    (sibling_tool / "tool.txt").write_text("tool-ok")
+    (sibling_checkout / "readme.txt").write_text("checkout-ok")
+    monkeypatch.setenv("PATH", os.pathsep.join((str(sibling_tool), os.environ["PATH"])))
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(ro_xdg))
+    ro_xdg.chmod(0o555)
+    try:
+        probe = (
+            f"test \"$(cat {shlex.quote(str(sibling_tool / 'tool.txt'))})\" = tool-ok && "
+            f"test \"$(cat {shlex.quote(str(sibling_checkout / 'readme.txt'))})\" = checkout-ok && "
+            f"test -d {shlex.quote(str(ro_xdg / 'machinery'))} && "
+            f"test -z \"$(ls -A {shlex.quote(str(ro_xdg / 'machinery'))})\" && "
+            f"test -d {shlex.quote(str(ro_xdg / 'learn-ukrainian'))} && "
+            f"test -z \"$(ls -A {shlex.quote(str(ro_xdg / 'learn-ukrainian'))})\""
+        )
+        code, receipt = _run(primary, probe)
+        assert code == 0 and receipt["status"] == "ran" and receipt["canary"]["passed"] is True, receipt
+        # Host root was never written to.
+        assert not os.path.lexists(ro_xdg / "machinery")
+        assert not os.path.lexists(ro_xdg / "learn-ukrainian")
+    finally:
+        ro_xdg.chmod(0o700)
+
+    # 2. Absent entries created on the host while a worker is already running never become visible inside.
+    live_xdg = tmp_path / "live-xdg"
+    live_xdg.mkdir()
+    (live_xdg / "sibling.txt").write_text("live-sibling-ok")
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(live_xdg))
+    real_popen = write_boundary.subprocess.Popen
+    threads: list[threading.Thread] = []
+    errors: list[BaseException] = []
+
+    def hooked_popen(argv, *args, **kwargs):
+        if not argv or Path(str(argv[0])).name != "bwrap" or "--unshare-all" not in argv:
+            return real_popen(argv, *args, **kwargs)
+        proc = real_popen(argv, *args, stdin=subprocess.PIPE, stdout=subprocess.PIPE, **kwargs)
+
+        def create_while_running():
+            try:
+                assert proc.stdout is not None and proc.stdin is not None
+                line = proc.stdout.readline()
+                assert line == b"READY\n", f"unexpected worker handshake: {line!r}"
+                (live_xdg / "machinery").mkdir()
+                (live_xdg / "machinery" / "agy_accounts.json").write_text('{"secret":"live"}')
+                (live_xdg / "learn-ukrainian").mkdir()
+                (live_xdg / "learn-ukrainian" / "legacy.json").write_text('{"secret":"legacy"}')
+                proc.stdin.write(b"GO\n")
+                proc.stdin.flush()
+                proc.stdin.close()
+                proc.stdout.read()
+            except BaseException as exc:  # pragma: no cover - surfaced by assertion below
+                errors.append(exc)
+
+        thread = threading.Thread(target=create_while_running, daemon=True)
+        thread.start()
+        threads.append(thread)
+        return proc
+
+    with monkeypatch.context() as branch:
+        branch.setattr(write_boundary.subprocess, "Popen", hooked_popen)
+        live_probe = (
+            "printf 'READY\\n'; IFS= read -r _go; "
+            f"! test -e {shlex.quote(str(live_xdg / 'machinery' / 'agy_accounts.json'))} && "
+            f"! test -e {shlex.quote(str(live_xdg / 'learn-ukrainian' / 'legacy.json'))} && "
+            f"test \"$(cat {shlex.quote(str(live_xdg / 'sibling.txt'))})\" = live-sibling-ok"
+        )
+        code, receipt = _run(primary, live_probe)
+    for thread in threads:
+        thread.join(30)
+    assert not errors, errors
+    assert code == 0 and receipt["status"] == "ran" and receipt["canary"]["passed"] is True, receipt
+    assert (live_xdg / "machinery" / "agy_accounts.json").is_file()
+
+    # 3. Negative control (F8): a read or output path inside a user config directory refuses launch fail-closed.
+    inside_tool = live_xdg / "machinery" / "tool"
+    inside_tool.mkdir()
+    inside_out = live_xdg / "machinery" / "out.txt"
+    inside_out.write_text("x")
+    code, receipt = _run(primary, "true", "--output", str(inside_out))
+    assert code == write_boundary.REFUSED and receipt["status"] != "ran", receipt
+    assert "inside a user config directory" in receipt["reason"]
+    home = Path(os.environ["HOME"])
+    with pytest.raises(write_boundary.Refused, match="inside a user config directory"):
+        write_boundary._plan_config_masks(home, [home], [inside_tool], [inside_tool], tmp_path / "scratch")
