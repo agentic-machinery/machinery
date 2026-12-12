@@ -156,6 +156,38 @@ def test_alerts_route_emits_only_allowlisted_fields(client: TestClient, monkeypa
     assert by_name["PROpenOver60m"][0]["title"] and by_name["PROpenOver60m"][0]["next_step"]
     assert body["stale_after_s"] == 60.0
     assert "leak" not in response.text and "ForeignAlert" not in response.text
+
+    rule_names = (Path(__file__).parent / "fixtures" / "alert_rule_names.txt").read_text(
+        encoding="utf-8"
+    ).splitlines()
+    assert len(rule_names) == len(set(rule_names)) == 132
+    names = [name.replace("*", "Example") for name in rule_names]
+    names.append("StateRootDiskGrowthPrivateSuffix")
+    alerts[:] = [
+        {"labels": {"alertname": name, "severity": "warning"}, "status": {"state": "active"},
+         "annotations": {}}
+        for name in names
+    ]
+    response = client.get("/api/ops/v1/alerts")
+    cache_invalidate()
+    assert response.status_code == 200
+    body = response.json()
+    assert body["status"] == "ok" and body["heartbeat"] is True
+    expected_names = (set(rule_names) - {"Watchdog", "StateRootDiskGrowth*"}) | {"StateRootDiskGrowth"}
+    by_name = {}
+    for row in body["alerts"]:
+        by_name.setdefault(row["alertname"], []).append(row)
+    assert set(by_name) == expected_names
+    assert len(body["alerts"]) == len(names) - 1
+    assert all(row[field] for row in body["alerts"] for field in ("title", "meaning", "next_step"))
+    [secret_age] = by_name["SecretAgeUnknown"]
+    assert secret_age["subject"] is None
+    first_root, second_root = by_name["StateRootDiskGrowth"]
+    assert first_root == second_root
+    assert first_root["subject"] is None
+    assert "StateRootDiskGrowthExample" not in response.text
+    assert "StateRootDiskGrowthPrivateSuffix" not in response.text
+
     # One malformed item makes the whole reading unknown, never a healthy "nothing firing".
     for bad in ({}, None, {"labels": {"alertname": "X"}}, {"labels": {"alertname": "X"}, "status": {}},
                 {"labels": {"alertname": "X"}, "status": {"state": None}},
