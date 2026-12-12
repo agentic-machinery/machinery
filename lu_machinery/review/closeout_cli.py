@@ -509,7 +509,7 @@ def _resolve_on_authority(args: argparse.Namespace) -> int:
     if (target_args.get("mode") not in {"pr", "branch"} or state.get("target") is None
             or args.review_mode != "cross_family" or not args.author_model or args.author_family
             or any((args.task_root, args.first_seat_model, args.language_lane,
-                    args.required_capability, args.data_egress_policy, args.isolation_required))):
+                    args.data_egress_policy, args.isolation_required))):
         raise CloseoutStateError("relay_review_options_unsupported: an own-branch code or infra PR review is required")
     target = _target_from_dict(state["target"])
     repository = args.repository
@@ -524,6 +524,7 @@ def _resolve_on_authority(args: argparse.Namespace) -> int:
         "profile": args.review_profile, "risk": args.risk, "domain": args.domain,
         "claude_account": args.claude_account, "owned_path": args.owned_path,
         "subject_seat": args.subject_seat, "subject_family": args.subject_family,
+        "required_capability": args.required_capability,
     }
     try:
         code, output = peer_relay.review_call("review-resolve", fields)
@@ -566,7 +567,7 @@ def resolve_placed_pr(
             if key in fields:
                 flag = "review-profile" if key == "profile" else key.replace("_", "-")
                 argv.append(f"--{flag}={fields[key]}")
-        for key in ("owned_path", "subject_seat", "subject_family"):
+        for key in ("owned_path", "subject_seat", "subject_family", "required_capability"):
             argv.extend(f"--{key.replace('_', '-')}={item}" for item in fields.get(key, ()))
         with redirect_stdout(io.StringIO()):
             code = main(argv)
@@ -801,6 +802,8 @@ def _cmd_resolve_reviewer(args: argparse.Namespace) -> int:
         "resolved_risk": resolution.resolved_risk,
         "fail_closed_reason": resolution.fail_closed_reason,
     }
+    if resolution.reason_code:
+        payload["reason_code"] = resolution.reason_code
     if resolution.review_scopes:
         scopes = {scope.reviewer_family: asdict(scope) for scope in resolution.review_scopes}
         payload["quorum"] = [{**asdict(seat), "scope": scopes[seat.family]} for seat in resolution.quorum]
@@ -2094,7 +2097,7 @@ def _build_parser() -> argparse.ArgumentParser:
         action="append",
         help=(
             "Capability the reviewer must advertise (repeatable). Default: none. "
-            "Example: --required-capability isolation"
+            "Example: --required-capability browser"
         ),
     )
     p_reviewer.add_argument(

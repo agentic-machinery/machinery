@@ -2484,10 +2484,71 @@ def test_copied_rows_cannot_mutate_merged_issue(merged_mutation, action):
     assert adapter.observation["github"]["issue"]["state"] == "OPEN"
 
 
+def test_reconcile_counts_recorded_exact_merged_execution(merged_mutation, monkeypatch, capsys):
+    """Defect class: merged reconcile omits executed steps and treats unmapped rows as sufficient."""
+    path, adapter, (original, observation, _, run, _) = merged_mutation
+    body = observation["github"]["issue"]["body"]
+    snapshot = task_lifecycle.build_ac_snapshot(
+        body, {"AC-RUN": {"due_state": "MERGED", "required_evidence": ["test", "ci", "review", "cleanup"]}},
+        finalized_at=NOW,
+    )
+    ledger = task_lifecycle.build_lifecycle(
+        original["identity"], author_family="codex", ac_snapshot=snapshot,
+        required_checks=["CI Gate"], now=NOW, pr_number=77,
+    )
+    ledger, _, _ = task_lifecycle.reconcile(ledger, _observation(body=body), now=NOW)
+    ledger = run_evidence.evidence(ledger, "review", url=REVIEW_URL, details={
+        "author_family": "codex", "reviewer_family": "claude", "verdict": "pass",
+    })
+    ledger = run_evidence.evidence(ledger, "cleanup", url=None)
+    ledger = run_evidence.evidence(ledger, "test", url=None, details={"note": "local pytest"})
+    ledger = run_evidence.evidence(ledger, "ci", url="https://github.com/org/repo/actions/runs/100/job/1")
+    task_lifecycle.write_lifecycle(path, ledger)
+    monkeypatch.setattr(task_closeout, "_adapter", lambda *_: adapter)
+    args = ["--repo-root", str(adapter.repo_root), "reconcile", "--state-file", str(path), "--now", NOW]
+
+    assert task_closeout.main(args) == 0
+    receipt = json.loads(capsys.readouterr().out)["receipt"]
+    report = receipt["observation"]["github"]["closeout_run"]
+    assert report["criteria"][0] == {
+        "ac_id": "AC-RUN", "passed": False, "missing": ["ci", "test"], "executed": [],
+    }
+    assert "details.step_names" in report["execution_required"]
+    assert "next_mutation" not in report
+    assert "sync evidenced AC checkboxes, then explicitly close the issue" not in receipt["next_actions"]
+
+    ledger = task_lifecycle.load_lifecycle(path)
+    for kind in ("test", "ci"):
+        ledger = run_evidence.evidence(ledger, kind, details={"step_names": ["Run criterion tests"]})
+    task_lifecycle.write_lifecycle(path, ledger)
+    assert task_closeout.main(args) == 0
+    receipt = json.loads(capsys.readouterr().out)["receipt"]
+    report = receipt["observation"]["github"]["closeout_run"]
+    assert [row["type"] for row in report["criteria"][0]["executed"]] == ["test", "ci"]
+    assert report["criteria"][0]["missing"] == []
+    assert report["closure_ready"] is True
+    assert report["next_mutation"] == "close-issue"
+    assert task_lifecycle.load_lifecycle(path)["observation_receipts"][-1] == receipt
+
+    run["head_sha"] = "c" * 40
+    assert task_closeout.main(args) == 0
+    receipt = json.loads(capsys.readouterr().out)["receipt"]
+    assert receipt["state"] == "BLOCKED_WITH_RECEIPT"
+    assert receipt["hard_blockers"] == [
+        "GitHub observation failed: merged execution observation failed: CLOSEOUT_MERGE_RUN_MISSING",
+    ]
+    assert adapter.calls == []
+
+
 def test_mapped_merged_criterion_syncs_then_closes(merged_mutation):
     path, adapter, _ = merged_mutation
     adapter.observation["github"]["issue"]["body"] = adapter.observation["github"]["issue"]["body"].replace("[x]", "[ ]")
-    assert _mutate_merged(path, adapter, "sync-acs")["remote_mutation_performed"] is True
+    sync = _mutate_merged(path, adapter, "sync-acs")
+    assert sync["remote_mutation_performed"] is True
+    synced_report = sync["observation_receipt"]["observation"]["github"]["closeout_run"]
+    assert synced_report["closure_ready"] is True
+    assert synced_report["unchecked_criteria"] == []
+    assert synced_report["next_mutation"] == "close-issue"
     assert adapter.observation["github"]["issue"]["body"].startswith("- [x] **AC-RUN**")
     replay = _mutate_merged(path, adapter, "sync-acs")
     assert replay["replayed"] is True

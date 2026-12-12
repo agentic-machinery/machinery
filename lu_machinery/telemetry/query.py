@@ -373,7 +373,8 @@ _ENTRY_FIELDS = ("status", "never_started_reason", "agent", "model", "repo", "pr
                  "conclusion", "failed_jobs", "attribution", "blamed_pr", "receipt_state", "trace_id", "span_id",
                  "delivery_prs", "opened_prs", "pr_source", "review_author_span_id",
                  "head_sha", "merged_at", "timeline_state", "ci_state", "binding", "binding_reason",
-                 "requested_task_id", "settle_cause", *dict.fromkeys((*emit.STAGE_TIMES, *emit.DISPATCH_START_TIMES)))
+                 "requested_task_id", "settle_cause", "codex_exec_rejection_reasons",
+                 *dict.fromkeys((*emit.STAGE_TIMES, *emit.DISPATCH_START_TIMES)))
 # A run's stages: each lasts from one stage time to the next (emit.STAGE_TIMES order).
 RUN_STAGES = ("admission", "setup", "execution", "closeout")
 _DISPATCH_START_STAGES = ("request_to_reserve", "reserve_to_start", "start_to_first_output")
