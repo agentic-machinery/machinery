@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import io
 import json
+import logging
 from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime, timedelta
 from email.message import Message
@@ -17,7 +18,7 @@ from urllib.response import addinfourl
 import pytest
 from fastapi.testclient import TestClient
 
-from lu_machinery.api import ai_accounts, subscriptions
+from lu_machinery.api import ai_accounts, resilience, subscriptions
 from lu_machinery.api.main import create_app
 from lu_machinery.api.monitor_context import fixture_context
 from lu_machinery.api.product_contribution import EMPTY
@@ -147,9 +148,11 @@ def test_unconfigured_reporting_reads_dispatch_spend_estimate(monitor):
     _figure_is(rows[_CODEX_POOL]["spent"], 0, "estimate")
 
 
-def test_cold_accounts_request_does_not_wait_for_task_inventory(monitor, monkeypatch):
-    """Defect class: the first spend read blocks on a cold inventory walk."""
+def test_cold_accounts_request_does_not_wait_for_task_inventory(monitor, monkeypatch, caplog):
+    """Defect classes: cache waits block or look slow, or genuinely slow work is hidden."""
     client, tasks = monitor
+    monkeypatch.setenv("API_SLOW_REQUEST_MS", "500")
+    previous_slow = client.get("/api/health").json()["resilience"]["recent_slow_requests"]
     _priced_claude_run(tasks)
     advised = json.loads((tasks / "priced-run.json").read_text())
     advised.update(task_id="advised-run", claude_account="szb", model="claude-sonnet-5-5", mode="workspace-write",
@@ -165,16 +168,32 @@ def test_cold_accounts_request_does_not_wait_for_task_inventory(monitor, monkeyp
         assert release.wait(5)
         yield from original(*args, **kwargs)
 
+    def read_during_blocked_inventory():
+        entered.clear()
+        release.clear()
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            future = pool.submit(client.get, _ROUTE)
+            try:
+                assert entered.wait(5)
+                response = future.result(timeout=0.9)
+                assert float(response.headers["X-Request-Duration-Ms"]) >= 500
+                return response
+            finally:
+                release.set()
+
+    def slow_warnings() -> list[logging.LogRecord]:
+        return [
+            record for record in caplog.records
+            if record.name == resilience.__name__ and record.levelno == logging.WARNING
+            and "slow_api_request" in record.getMessage() and f"path={_ROUTE} " in record.getMessage()
+        ]
+
     monkeypatch.setattr(prepaid_status, "iter_task_record_stats", blocked)
-    with ThreadPoolExecutor(max_workers=1) as pool:
-        future = pool.submit(client.get, _ROUTE)
-        try:
-            assert entered.wait(5)
-            response = future.result(timeout=0.9)
-            assert response.status_code == 503
-            assert response.headers["Retry-After"] == "2"
-        finally:
-            release.set()
+    cold = read_during_blocked_inventory()
+    assert cold.status_code == 503
+    assert cold.headers["Retry-After"] == "2"
+    assert slow_warnings() == []
+    assert client.get("/api/health").json()["resilience"]["recent_slow_requests"] == previous_slow
 
     credits = _credit_rows(client)
     for pool_id, spend in ((_CLAUDE_POOL, 6), ("claude:b:api_credit", 9)):
@@ -183,6 +202,28 @@ def test_cold_accounts_request_does_not_wait_for_task_inventory(monitor, monkeyp
         assert row["spend_lower_bound"] is False
         assert row["pace_reason"] == "credit_expiring_unspent"
         assert row["pace_deficit_pct_per_hour"] > 0
+
+    with monkeypatch.context() as stale:
+        stale.setattr(ai_accounts, "_LOCAL_TTL_S", 0.0)
+        refreshing = read_during_blocked_inventory()
+    assert refreshing.status_code == 200
+    stale_credits = {row["id"]: row for row in refreshing.json()["credit_pools"]}
+    _figure_is(stale_credits[_CLAUDE_POOL]["spent"], 6, "estimate")
+    assert slow_warnings() == []
+    assert client.get("/api/health").json()["resilience"]["recent_slow_requests"] == previous_slow
+
+    read_reporting = ai_accounts._read_reporting
+    never = Event()
+
+    def unplanned_reporting_delay(ctx):
+        assert not never.wait(0.55)
+        return read_reporting(ctx)
+
+    monkeypatch.setattr(ai_accounts, "_read_reporting", unplanned_reporting_delay)
+    assert client.get(_ROUTE).status_code == 200
+    assert len(slow_warnings()) == 1
+    newest = client.get("/api/health").json()["resilience"]["recent_slow_requests"][-1]
+    assert (newest["path"], newest["status"], newest["event"]) == (_ROUTE, 200, "slow_request")
 
 
 def test_unpriced_run_cannot_turn_into_zero_spend_or_full_balance(monitor):
