@@ -677,17 +677,13 @@ def scan(
             except (SweepError, RuntimeError, OSError, ValueError) as exc:
                 errors.append(f"{slug} PR #{pr['number']}: comments unavailable ({type(exc).__name__})")
     if stream_fetcher is not None:
-        has_turn_records = any(isinstance(c.record.get("orchestrator"), dict) for c in candidates)
         try:
             streams = stream_fetcher()
-        except RemoteUnreachableError:
-            if has_turn_records:
-                errors.append("monitor: turn lease state unavailable (RemoteUnreachableError)")
-            streams = None
+        except RemoteUnreachableError as exc:
+            errors.append(f"monitor: turn lease state unavailable ({exc.reason_code})")
         except (RemoteSupervisorError, RuntimeError, OSError, ValueError) as exc:
             errors.append(f"monitor: turn lease state unavailable ({type(exc).__name__})")
-            streams = None
-        if streams is not None:
+        else:
             rows.extend(_held_turn_lease_rows(candidates, streams, now=now, errors=errors))
     rows.sort(key=lambda row: (row["lane"], row["task_id"], row["kind"]))
     return {
