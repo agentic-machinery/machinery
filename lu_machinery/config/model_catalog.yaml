@@ -366,6 +366,7 @@ models:
   gpt-6.2-sol:
     routing_wire_ids:
       native_codex: gpt-6.2-sol
+      opencode: openai/gpt-6.2-sol
     family: openai
     tier: frontier_authority
     lifecycle: active
@@ -383,7 +384,7 @@ models:
       - bounded_advisory_envelope
       - consequential_advisory
       - ukrainian_review
-    transports: [native_codex]
+    transports: [native_codex, opencode]
     strengths: [agentic_coding, demanding_reasoning, frontier_technical_judgment, near_astra_at_lower_cost]
     weaknesses: [not_independent_from_openai_authors]
     notes: >-
@@ -391,7 +392,11 @@ models:
       only Sol and the Codex orchestrator, coder, reviewer, Ukrainian seat and
       Luna bounded-envelope advisor (ASTRA63-COUNCIL-1211, #2542 moves general
       advisory and council duties to gpt-6.3-astra). GPT-6 Luna stays the
-      scouting and bounded-work seat. API id gpt-6.2-sol (official model page): "our go-to
+      scouting and bounded-work seat. Owner 2026-12-11 (#2549): also served
+      through OpenCode API-key endpoints (--agent opencode --provider
+      openai-a|openai-b) to spend monthly OpenAI API credits that Codex CLI
+      refuses; not eligible for review of record, advice or driving until a
+      measured canary. API id gpt-6.2-sol (official model page): "our go-to
       model for everyday work, from coding to powering agents at scale". Context
       window 1,050,000 tokens, max input 922,000, max output 128,000; knowledge
       cutoff 2026-06-01; reasoning effort none is rejected. Standard price $2

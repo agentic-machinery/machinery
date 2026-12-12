@@ -89,8 +89,8 @@ subscription_pools:
 # measured from exact spend only: a spend_lower_bound pool reports its burn unmeasured.
 # A pool without a renewal date reports an unmeasured target and its alert gauge fires.
 credit_pools:
-  # The API-key dispatch labels kk (Claude a), szb (Claude b) and api (Codex a) spend these credits
-  # (decided 2026-12-10). Codex b has no API-key route.
+  # The API-key dispatch labels kk (Claude a), szb (Claude b), api (Codex a, shared with OpenCode
+  # openai-a) and openai-b (OpenCode on Codex b's API credits, #2549) spend these credits.
   "claude:a:api_credit":
     account: Claude a
     use: dispatch
@@ -121,12 +121,12 @@ credit_pools:
     renewal_anchor: null
   "codex:b:api_credit":
     account: Codex b
-    use: api_batch
-    route: null
+    use: dispatch
+    route: {agent: opencode, account: b}
     enabled: true
     amount: 200
     unit: USD
-    reading: null
+    reading: dispatch_token_estimate
     renewal_anchor: null
   # Codex plan credits on account a. Codex spends them once the weekly window is used up, so
   # they extend codex:a.

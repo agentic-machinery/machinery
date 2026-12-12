@@ -1,7 +1,8 @@
-"""Native OpenCode routes for DeepSeek V4.1 Flash and SubQ Savant trials."""
+"""Native OpenCode routes for DeepSeek V4.1 Flash, SubQ Savant, Gemini API and OpenAI API credits."""
 
 from __future__ import annotations
 
+import errno
 import json
 import logging
 import math
@@ -108,9 +109,34 @@ GEMINI_DISPATCH_FLOOR_USD = Decimal("5")
 # Environment names any Google client reads a key from; none reaches a Gemini run (its key is a file reference).
 _GOOGLE_KEY_NAMES = ("GEMINI_API_KEY", "GOOGLE_API_KEY", "GOOGLE_GENERATIVE_AI_API_KEY", "GOOGLE_APPLICATION_CREDENTIALS")
 
+# OpenAI API endpoints (owner order 2026-12-11, #2549): OpenAI models (gpt-6.2-sol first; gpt-6.3-astra
+# once in the catalog) on one account's paid OpenAI API key, spending the monthly API credit benefit that
+# Codex CLI refuses (codex_byok_restricted_by_api_credit_promo). One endpoint per account, never pooled.
+# OpenCode's built-in ``openai`` provider (@ai-sdk/openai) serves the model with tools and reasoning
+# variants (medium, high); an explicit model definition lets OpenCode 1.19.6 serve gpt-6.2-sol.
+# Not a review-of-record, advisory or driving seat until a measured canary (separate decision).
+OPENAI_ENDPOINTS = {"openai-a": "a", "openai-b": "b"}
+OPENAI_CREDIT_POOLS = {"openai-a": "codex:a:api_credit", "openai-b": "codex:b:api_credit"}
+OPENAI_MODEL_SPECS: dict[str, dict[str, Any]] = {
+    "gpt-6.2-sol": {
+        "name": "GPT-6.2 Sol",
+        "limit": {"context": 1_050_000, "output": 128_000},
+        "variants": ("medium", "high"),
+        "default_variant": "high",
+    },
+}
+_OPENAI_PROVIDER = "openai"
+_OPENAI_DEFAULT_MODEL_ID = "gpt-6.2-sol"
+_OPENAI_ACCOUNTS_FILE_ENV = "LU_OPENAI_API_ACCOUNTS_FILE"
+_OPENAI_ACCOUNTS_FILE = "openai_api_accounts.json"
+_OPENAI_KEY_MAX_BYTES = 4096
+OPENAI_DISPATCH_FLOOR_USD = Decimal("5")
+# Environment names any OpenAI/Codex/OpenRouter client reads a key from; none reaches an OpenAI API run.
+_OPENAI_KEY_NAMES = ("OPENAI_API_KEY", "CODEX_API_KEY", "OPENROUTER_API_KEY")
+
 
 @dataclass(frozen=True)
-class GeminiApiBinding:
+class ApiKeyBinding:
     """One account's private binding: where its key is and how much credit it has claimed since when."""
 
     key_file: Path = field(repr=False)
@@ -119,18 +145,96 @@ class GeminiApiBinding:
     valid_until: date
 
 
+GeminiApiBinding = ApiKeyBinding
+OpenAiApiBinding = ApiKeyBinding
+
+
 def is_gemini_endpoint(selected: str | None) -> bool:
     return selected in GEMINI_ENDPOINTS
 
 
+def is_openai_endpoint(selected: str | None) -> bool:
+    return selected in OPENAI_ENDPOINTS
+
+
+def openai_account(selected: str | None) -> str | None:
+    return OPENAI_ENDPOINTS.get(selected) if selected is not None else None
+
+
+def openai_credit_pool(selected: str | None) -> str | None:
+    return OPENAI_CREDIT_POOLS.get(selected) if selected is not None else None
+
+
 def main_only_endpoint(provider: str | None) -> bool:
-    """Whether ``--provider`` (or, when absent, the configured default) selects a Gemini API endpoint, whose
-    binding and key exist only on main. An endpoint that cannot be resolved is kept on main too; admission
-    refuses it there."""
+    """Whether ``--provider`` (or, when absent, the configured default) selects a host-bound API-key endpoint
+    (Gemini or OpenAI), whose binding and key exist only on main. An endpoint that cannot be resolved is kept
+    on main too; admission refuses it there."""
     try:
-        return is_gemini_endpoint(endpoint(provider))
+        selected = endpoint(provider)
+        return is_gemini_endpoint(selected) or is_openai_endpoint(selected)
     except ValueError:
         return True
+
+
+def _valid_file_ref_path(raw_path: str) -> bool:
+    return (
+        bool(raw_path)
+        and Path(raw_path).is_absolute()
+        and not any(ord(char) < 32 or ord(char) == 127 or char in '"\\{}' for char in raw_path)
+    )
+
+
+def _api_key_binding(
+    account: str,
+    *,
+    env_var: str,
+    filename: str,
+    valid_accounts: Mapping[str, str],
+    prefix: str,
+    environ: Mapping[str, str] | None = None,
+) -> ApiKeyBinding:
+    from lu_machinery.agent_runtime.attempt_boundary import (
+        ClaudeAccountRefused,
+        _read_private_json,
+        _user_config_file,
+    )
+
+    path = _user_config_file(environ, env_var, filename)
+    try:
+        # The reader's codes are registered under the Claude binding's name (as for codex_accounts.json).
+        data = None if path is None else _read_private_json(path, limit=16384, code="claude_account_binding")
+    except ClaudeAccountRefused as exc:
+        raise ValueError(f"{prefix}_refused: {exc.code.replace('claude_account', prefix)}") from None
+    if data is None:
+        raise ValueError(f"{prefix}_refused: {prefix}_binding_missing")
+    try:
+        if (not isinstance(data, dict) or set(data) != {"schema_version", "accounts"}
+                or type(data["schema_version"]) is not int or data["schema_version"] != 1
+                or not isinstance(data["accounts"], dict)
+                or not set(data["accounts"]) <= set(valid_accounts.values())):
+            raise ValueError
+        entry = data["accounts"].get(account)
+        if entry is None:
+            raise LookupError
+        if not isinstance(entry, dict) or set(entry) != {"key_file", "budget_usd", "observed_at", "valid_until"}:
+            raise ValueError
+        key_file, budget = entry["key_file"], entry["budget_usd"]
+        observed, valid = entry["observed_at"], entry["valid_until"]
+        if (not isinstance(key_file, str) or not _valid_file_ref_path(key_file)
+                or type(budget) not in (int, float) or not isinstance(observed, str) or not isinstance(valid, str)):
+            raise ValueError
+        amount = Decimal(str(budget))
+        if not amount.is_finite() or not 0 < amount <= Decimal("1e9"):
+            raise ValueError
+        observed_at = datetime.fromisoformat(observed.replace("Z", "+00:00"))
+        valid_until = date.fromisoformat(valid)
+        if observed_at.tzinfo is None or valid_until < observed_at.astimezone(UTC).date():
+            raise ValueError
+        return ApiKeyBinding(Path(key_file), amount, observed_at.astimezone(UTC), valid_until)
+    except LookupError:
+        raise ValueError(f"{prefix}_refused: account {account} is not bound") from None
+    except (TypeError, ValueError, InvalidOperation):
+        raise ValueError(f"{prefix}_refused: {prefix}_binding_invalid") from None
 
 
 def gemini_api_binding(account: str, environ: Mapping[str, str] | None = None) -> GeminiApiBinding:
@@ -144,83 +248,183 @@ def gemini_api_binding(account: str, environ: Mapping[str, str] | None = None) -
     ``{file:...}`` config reference, so it may not hold a quote, backslash or brace.
     LU_GEMINI_API_ACCOUNTS_FILE overrides the location.
     """
-    from lu_machinery.agent_runtime.attempt_boundary import (
-        ClaudeAccountRefused,
-        _read_private_json,
-        _user_config_file,
+    return _api_key_binding(
+        account, env_var=_GEMINI_ACCOUNTS_FILE_ENV, filename=_GEMINI_ACCOUNTS_FILE,
+        valid_accounts=GEMINI_ENDPOINTS, prefix="gemini_api", environ=environ,
     )
 
-    path = _user_config_file(environ, _GEMINI_ACCOUNTS_FILE_ENV, _GEMINI_ACCOUNTS_FILE)
-    try:
-        # The reader's codes are registered under the Claude binding's name (as for codex_accounts.json).
-        data = None if path is None else _read_private_json(path, limit=16384, code="claude_account_binding")
-    except ClaudeAccountRefused as exc:
-        raise ValueError(f"gemini_api_refused: {exc.code.replace('claude_account', 'gemini_api')}") from None
-    if data is None:
-        raise ValueError("gemini_api_refused: gemini_api_binding_missing")
-    try:
-        if (not isinstance(data, dict) or set(data) != {"schema_version", "accounts"}
-                or type(data["schema_version"]) is not int or data["schema_version"] != 1
-                or not isinstance(data["accounts"], dict)
-                or not set(data["accounts"]) <= set(GEMINI_ENDPOINTS.values())):
-            raise ValueError
-        entry = data["accounts"].get(account)
-        if entry is None:
-            raise LookupError
-        if not isinstance(entry, dict) or set(entry) != {"key_file", "budget_usd", "observed_at", "valid_until"}:
-            raise ValueError
-        key_file, budget = entry["key_file"], entry["budget_usd"]
-        observed, valid = entry["observed_at"], entry["valid_until"]
-        if (not isinstance(key_file, str) or not Path(key_file).is_absolute()
-                or any(ord(char) < 32 or ord(char) == 127 or char in '"\\{}' for char in key_file)
-                or type(budget) not in (int, float) or not isinstance(observed, str) or not isinstance(valid, str)):
-            raise ValueError
-        amount = Decimal(str(budget))
-        if not amount.is_finite() or not 0 < amount <= Decimal("1e9"):
-            raise ValueError
-        observed_at = datetime.fromisoformat(observed.replace("Z", "+00:00"))
-        valid_until = date.fromisoformat(valid)
-        if observed_at.tzinfo is None or valid_until < observed_at.astimezone(UTC).date():
-            raise ValueError
-        return GeminiApiBinding(Path(key_file), amount, observed_at.astimezone(UTC), valid_until)
-    except LookupError:
-        raise ValueError(f"gemini_api_refused: account {account} is not bound") from None
-    except (TypeError, ValueError, InvalidOperation):
-        raise ValueError("gemini_api_refused: gemini_api_binding_invalid") from None
+
+def openai_api_binding(account: str, environ: Mapping[str, str] | None = None) -> OpenAiApiBinding:
+    """The account's entry of the private ``openai_api_accounts.json``; a value-free ValueError otherwise.
+
+    Format: {"schema_version": 1, "accounts": {"a": {"key_file": "<absolute path>", "budget_usd": 200,
+    "observed_at": "YYYY-MM-DDTHH:MM:SSZ", "valid_until": "YYYY-MM-DD"}, "b": {...}}}. ``budget_usd`` is the
+    credit left as OpenAI's billing page showed it at ``observed_at`` (an exact UTC instant; spend counts from
+    it), and ``valid_until`` the last UTC day before the current monthly grant expires: after it the credit
+    reads unknown until the binding is refreshed. The key file path is handed to OpenCode as a ``{file:...}``
+    config reference, so it may not hold a quote, backslash or brace.
+    LU_OPENAI_API_ACCOUNTS_FILE overrides the location.
+    """
+    return _api_key_binding(
+        account, env_var=_OPENAI_ACCOUNTS_FILE_ENV, filename=_OPENAI_ACCOUNTS_FILE,
+        valid_accounts=OPENAI_ENDPOINTS, prefix="openai_api", environ=environ,
+    )
 
 
-def _gemini_api_key(binding: GeminiApiBinding) -> str:
+def _read_api_key(binding: ApiKeyBinding, *, max_bytes: int, prefix: str) -> str:
     """The bound key file's one raw key. Keep the path and value out of diagnostics and task records."""
     from lu_machinery.agent_runtime.attempt_boundary import ClaudeAccountRefused, _read_private_bytes
 
     try:
-        raw = _read_private_bytes(binding.key_file, limit=_GEMINI_KEY_MAX_BYTES, code="claude_account_binding")
+        raw = _read_private_bytes(binding.key_file, limit=max_bytes, code="claude_account_binding")
     except ClaudeAccountRefused as exc:
-        raise ValueError(f"gemini_api_refused: {exc.code.replace('claude_account_binding', 'gemini_api_key')}") from None
+        raise ValueError(f"{prefix}_refused: {exc.code.replace('claude_account_binding', f'{prefix}_key')}") from None
     try:
         key = (raw or b"").removesuffix(b"\n").removesuffix(b"\r").decode("ascii")
     except UnicodeDecodeError:
         key = ""
     if not key or any(not 33 <= ord(char) <= 126 for char in key):
-        raise ValueError("gemini_api_refused: gemini_api_key_missing_or_malformed")
+        raise ValueError(f"{prefix}_refused: {prefix}_key_missing_or_malformed")
     return key
+
+
+def _gemini_api_key(binding: GeminiApiBinding) -> str:
+    return _read_api_key(binding, max_bytes=_GEMINI_KEY_MAX_BYTES, prefix="gemini_api")
+
+
+def _openai_api_key(binding: OpenAiApiBinding) -> str:
+    return _read_api_key(binding, max_bytes=_OPENAI_KEY_MAX_BYTES, prefix="openai_api")
+
+
+def _key_outside_workspace(key_file: Path, *roots: Path | None, prefix: str) -> None:
+    """Refuse a key file located inside the checkout or worktree, where in-workspace tools can read it."""
+    resolved_key = Path(os.path.realpath(key_file))
+    for root in roots:
+        if root is None:
+            continue
+        resolved_root = Path(os.path.realpath(root))
+        if resolved_key == resolved_root or resolved_key.is_relative_to(resolved_root):
+            raise ValueError(f"{prefix}_refused: {prefix}_key_in_workspace")
+
+
+def worktree_escaping_symlink(worktree: Path) -> Path | None:
+    """Return the first symlink inside ``worktree`` that resolves outside it or loops, else ``None``.
+
+    OpenCode 1.19.6 checks workspace containment lexically on Linux, so a symlink in a read-only
+    checkout pointing outside the worktree would bypass ``external_directory: deny``. Failing closed
+    on any escaping, cyclic or unreadable symlink closes that path before OpenCode starts.
+    """
+    root = Path(os.path.realpath(worktree))
+
+    def _raise(exc: OSError) -> None:
+        raise exc
+
+    for dirpath, dirnames, filenames in os.walk(root, followlinks=False, onerror=_raise):
+        for name in (*dirnames, *filenames):
+            entry = Path(dirpath) / name
+            if not entry.is_symlink():
+                continue
+            try:
+                target = Path(os.path.realpath(entry, strict=True))
+            except OSError as exc:
+                if exc.errno != errno.ENOENT:
+                    return entry  # symlink loop (ELOOP), EACCES, etc.: fail closed
+                target = Path(os.path.realpath(entry, strict=False))
+            if target != root and not target.is_relative_to(root):
+                return entry
+    return None
+
+
+def _refuse_worktree_escaping_symlinks(worktree: Path | None, *, prefix: str) -> None:
+    if worktree is None or not worktree.is_dir():
+        return
+    try:
+        escaped = worktree_escaping_symlink(worktree)
+    except OSError:
+        raise ValueError(f"{prefix}_refused: {prefix}_workspace_symlink_escape") from None
+    if escaped is not None:
+        raise ValueError(f"{prefix}_refused: {prefix}_workspace_symlink_escape")
+def _resolved_key_file(binding: ApiKeyBinding, *, prefix: str) -> Path:
+    """Canonical path to a validated key file, safe for OpenCode ``{file:...}`` and read-only binds."""
+    resolved = Path(os.path.realpath(binding.key_file))
+    if not _valid_file_ref_path(str(resolved)):
+        raise ValueError(f"{prefix}_refused: {prefix}_binding_invalid")
+    return resolved
+
+
+def openai_api_key_file(provider: str | None, environ: Mapping[str, str] | None = None) -> Path:
+    """Validated canonical key-file path for an OpenAI OpenCode endpoint (for read-only boundary binds)."""
+    selected = endpoint(provider)
+    if not is_openai_endpoint(selected):
+        raise ValueError(f"openai_api_refused: {selected} is not an OpenAI API endpoint")
+    binding = openai_api_binding(OPENAI_ENDPOINTS[selected], environ)
+    _openai_api_key(binding)
+    return _resolved_key_file(binding, prefix="openai_api")
+
+
+def _dispatch_roles_for_spec(spec: TaskSpec) -> frozenset[str]:
+    from lu_machinery.agent_runtime.model_pause import dispatch_roles
+    from lu_machinery.review.language_lane import language_lane_enabled
+
+    # Stored options carry an unused repeatable selector as "[]" (checks._REPEATABLE_SELECTORS)
+    # and boolean flags may arrive as False/"False".
+    typed: dict[str, Any] = {
+        key: value for key, value in spec.options.items()
+        if value not in ([], "[]", "", None, "None")
+        and not (key == "require_review_verdict" and value in (False, "False"))
+    }
+    if "language_lane" in typed:
+        typed["language_lane"] = language_lane_enabled(typed["language_lane"])
+    return dispatch_roles({**typed, "mode": spec.mode})
 
 
 def _gemini_role_refusal(spec: TaskSpec) -> str | None:
     """The route is author work only: a review or advisory typing, or another model, is refused."""
-    from lu_machinery.agent_runtime.model_pause import dispatch_roles
     from lu_machinery.review.model_catalog import canonical_model_id, load_model_catalog
 
     if canonical_model_id(spec.model, load_model_catalog()) != GEMINI_MODEL_ID:
         return f"gemini_api_model_refused: the Gemini API endpoints serve only {GEMINI_MODEL_ID}"
-    # Stored options carry an unused repeatable selector as "[]" (checks._REPEATABLE_SELECTORS).
-    typed = {key: value for key, value in spec.options.items() if value not in ([], "[]", "", None, "None")}
-    roles = dispatch_roles({**typed, "mode": spec.mode})
+    roles = _dispatch_roles_for_spec(spec)
     if roles & {"review", "advice", "driving"}:
         return "gemini_api_role_refused: the Gemini API route takes author work only, never review or advice"
     if spec.mode != "workspace-write":
         # OpenCode reads the key file itself (``_gemini_config_dict``); the read-only view hides the host home.
         return "gemini_api_mode_refused: the Gemini API route runs workspace-write author work only"
+    return None
+
+
+def _openai_model_id(model: str | None) -> str | None:
+    if not model:
+        return None
+    from lu_machinery.review.model_catalog import canonical_model_id, load_model_catalog
+
+    identity = canonical_model_id(model, load_model_catalog())
+    return identity if identity in OPENAI_MODEL_SPECS else None
+
+
+def _openai_role_refusal(spec: TaskSpec) -> str | None:
+    """Admit only supported OpenAI models in read-only or workspace-write, never review of record, advice or driving."""
+    if _openai_model_id(spec.model) is None:
+        allowed = ", ".join(sorted(OPENAI_MODEL_SPECS))
+        return f"openai_api_model_refused: the OpenAI API endpoints serve only {allowed}"
+    roles = _dispatch_roles_for_spec(spec)
+    if roles & {"review", "advice", "driving"}:
+        return (
+            "openai_api_role_refused: the OpenAI API route is not eligible for review of record, "
+            "advice or driving"
+        )
+    if spec.mode not in ("read-only", "workspace-write"):
+        return "openai_api_mode_refused: the OpenAI API route supports read-only and workspace-write modes only"
+    return None
+
+
+def _credit_floor_refusal(selected: str, reading: Mapping[str, Any], floor: Decimal) -> str | None:
+    remaining = reading.get("estimated_remaining_usd")
+    if type(remaining) is not float or not math.isfinite(remaining):
+        return f"opencode_endpoint_balance_unknown: {selected} estimated credit could not be read"
+    if remaining < floor:
+        return (f"opencode_endpoint_below_floor: {selected} estimated credit ${remaining:.2f} is below the "
+                f"${floor:.2f} floor")
     return None
 
 
@@ -241,13 +445,23 @@ def gemini_credit_refusal(
                                              launching_task_id=launching_task_id)
     except Exception:  # any failure leaves the balance unknown, which refuses
         reading = {}
-    remaining = reading.get("estimated_remaining_usd")
-    if type(remaining) is not float or not math.isfinite(remaining):
-        return f"opencode_endpoint_balance_unknown: {selected} estimated credit could not be read"
-    if remaining < GEMINI_DISPATCH_FLOOR_USD:
-        return (f"opencode_endpoint_below_floor: {selected} estimated credit ${remaining:.2f} is below the "
-                f"${GEMINI_DISPATCH_FLOOR_USD:.2f} floor")
-    return None
+    return _credit_floor_refusal(selected, reading, GEMINI_DISPATCH_FLOOR_USD)
+
+
+def openai_credit_refusal(
+    selected: str, environ: Mapping[str, str] | None = None, *, launching_task_id: str | None = None,
+) -> str | None:
+    """Refuse unless the OpenAI account's estimated credit left is known and at least the floor."""
+    from lu_machinery.common.task_store_paths import tasks_dir
+    from lu_machinery.fleet.prepaid_status import openai_api_credit_estimate
+
+    account = OPENAI_ENDPOINTS[selected]
+    try:
+        reading = openai_api_credit_estimate(tasks_dir(), now=datetime.now(UTC), account=account, environ=environ,
+                                             launching_task_id=launching_task_id)
+    except Exception:  # any failure leaves the balance unknown, which refuses
+        reading = {}
+    return _credit_floor_refusal(selected, reading, OPENAI_DISPATCH_FLOOR_USD)
 
 
 class OpenCodeEffortRefused(ValueError):
@@ -302,20 +516,26 @@ def endpoint(provider: str | None) -> str:
     return selected
 
 
-def _deepseek_variant(selected: str, effort: str | None) -> str:
+def _deepseek_variant(selected: str, effort: str | None, *, model: str | None = None) -> str:
     from lu_machinery.config_layer.agent_defaults import opencode_settings
 
     or_variant = str(opencode_settings()["openrouter_variant"])
     # Direct variants come from OpenCode's deepseek-flash model metadata. Only the pinned
     # OpenRouter variant carries the provider allow-list when OpenCode applies variant options.
-    # OpenCode 1.19.6 maps gemini-4-neon's variants to the Gemini API thinking level of the same name.
-    allowed_variants: tuple[str, ...] = (
-        _GEMINI_VARIANTS if is_gemini_endpoint(selected)
-        else ("low", "high", "max") if selected == "deepseek" else (or_variant,)
-    )
-    default_variant = (
-        _GEMINI_DEFAULT_VARIANT if is_gemini_endpoint(selected) else "high" if selected == "deepseek" else or_variant
-    )
+    # OpenCode 1.19.6 maps gemini-4-neon's variants to the Gemini API thinking level of the same name,
+    # and maps OpenAI reasoning models' variants to reasoningEffort.
+    if is_openai_endpoint(selected):
+        model_spec = OPENAI_MODEL_SPECS[model or _OPENAI_DEFAULT_MODEL_ID]
+        allowed_variants: tuple[str, ...] = tuple(model_spec["variants"])
+        default_variant = str(model_spec["default_variant"])
+    else:
+        allowed_variants = (
+            _GEMINI_VARIANTS if is_gemini_endpoint(selected)
+            else ("low", "high", "max") if selected == "deepseek" else (or_variant,)
+        )
+        default_variant = (
+            _GEMINI_DEFAULT_VARIANT if is_gemini_endpoint(selected) else "high" if selected == "deepseek" else or_variant
+        )
     variant = default_variant if effort is None else effort
     if variant not in allowed_variants:
         raise OpenCodeEffortRefused(
@@ -582,33 +802,77 @@ def endpoint_refusal(
     worktree: Path | None = None,
     repo: Path | None = None,
     sha: str | None = None,
+    spec: TaskSpec | None = None,
 ) -> str | None:
     """The typed refusal for the selected endpoint before spawn, or None when it may run.
 
-    An unsupported DeepSeek variant is refused before probing the endpoint.
+    An unsupported variant is refused before probing the endpoint.
     An endpoint with no configured access, an unreadable balance or a balance below its
-    ``dispatch_floor_usd`` is refused; the other endpoint is never tried instead. The OpenRouter
-    endpoint is also refused when the checkout carries OpenCode config or the resolved config
-    could still route a call off the pinned model or provider allow-list.
+    ``dispatch_floor_usd`` is refused; the other endpoint is never tried instead. The OpenRouter,
+    Gemini API and OpenAI API endpoints are also refused when the checkout carries OpenCode config
+    or the resolved config could still route a call off the pinned model or provider block.
     """
     selected = endpoint(provider)
     if selected == SAVANT_PROVIDER:
         if refusal := _savant_runtime_refusal(env or {}):
             return refusal
         try:
-            _savant_api_key()
+            key = _savant_api_key()
         except ValueError as exc:
             return str(exc)
+        if spec is not None and key.encode("ascii") in spec.prompt_file.read_bytes():
+            return "savant_prompt_refused: prompt contains the configured SubQ credential"
         return None
+    if is_openai_endpoint(selected):
+        if spec is not None and (refusal := _openai_role_refusal(spec)):
+            return refusal
+        model_id = (
+            _openai_model_id(spec.model)
+            if spec is not None
+            else _opencode_models()[selected].removeprefix(f"{_OPENAI_PROVIDER}/")
+        )
+        if model_id is None or model_id not in OPENAI_MODEL_SPECS:
+            allowed = ", ".join(sorted(OPENAI_MODEL_SPECS))
+            return f"openai_api_model_refused: the OpenAI API endpoints serve only {allowed}"
+        try:
+            _deepseek_variant(selected, effort, model=model_id)
+        except OpenCodeEffortRefused as exc:
+            return str(exc)
+        try:
+            binding = openai_api_binding(OPENAI_ENDPOINTS[selected])
+            key = _openai_api_key(binding)
+            key_file = _resolved_key_file(binding, prefix="openai_api")
+            _key_outside_workspace(
+                key_file, worktree, repo, spec.worktree if spec is not None else None, prefix="openai_api",
+            )
+            if spec is not None and spec.mode == "read-only":
+                _refuse_worktree_escaping_symlinks(worktree or spec.worktree, prefix="openai_api")
+        except ValueError as exc:
+            return f"opencode_endpoint_no_access: {selected}: {exc}"
+        if spec is not None and key.encode("ascii") in spec.prompt_file.read_bytes():
+            return "openai_api_prompt_refused: prompt contains the configured OpenAI API credential"
+        if worktree is not None:
+            project = _project_config(worktree, repo, sha)
+            if project is None:
+                return f"opencode_endpoint_config_conflict: {selected}: the checkout's OpenCode config could not be read"
+            if project:
+                return f"opencode_endpoint_config_conflict: {selected}: the checkout carries OpenCode config {', '.join(project)}"
+        route = f"{_OPENAI_PROVIDER}/{model_id}"
+        resolved = _resolved_config(env or {}, json.dumps(_openai_config_dict(route), separators=(",", ":")))
+        if conflict := _config_conflict(resolved, _OPENAI_PROVIDER, _openai_provider_block(model_id), route):
+            return f"opencode_endpoint_config_conflict: {selected}: {conflict}"
+        return openai_credit_refusal(selected)
     try:
         _deepseek_variant(selected, effort)
     except OpenCodeEffortRefused as exc:
         return str(exc)
     if is_gemini_endpoint(selected):
         try:
-            _gemini_api_key(gemini_api_binding(GEMINI_ENDPOINTS[selected]))
+            key = _gemini_api_key(gemini_api_binding(GEMINI_ENDPOINTS[selected]))
         except ValueError as exc:
             return f"opencode_endpoint_no_access: {selected}: {exc}"
+        if spec is not None and key.encode("ascii") in spec.prompt_file.read_bytes():
+            return "gemini_api_prompt_refused: prompt contains the configured Gemini API credential"
         if worktree is not None:
             project = _project_config(worktree, repo, sha)
             if project is None:
@@ -656,9 +920,10 @@ def _agent_rules(env: dict[str, str], cwd: Path) -> object:
     agent, whose rules were never read, when the named one is missing or configured as a subagent; and a
     configured ``name`` renames it, so the model turn resolves the agent by that other name.
     """
+    run_cwd = cwd if cwd.is_dir() else Path(env.get("HOME") or Path.home())
     try:
         done = subprocess.run(
-            ["opencode", "debug", "agent", _GEMINI_AGENT], env=env, cwd=cwd, capture_output=True, text=True,
+            ["opencode", "debug", "agent", _GEMINI_AGENT], env=env, cwd=run_cwd, capture_output=True, text=True,
             timeout=_CONFIG_TIMEOUT_S, check=False,
         )
     except (OSError, subprocess.SubprocessError):
@@ -683,23 +948,91 @@ def _opencode_wildcard(value: str, pattern: str) -> bool:
     return re.fullmatch(escaped, value, re.DOTALL) is not None
 
 
-def _gemini_subagent_refusal(env: dict[str, str], cwd: Path) -> str | None:
-    """Refuse unless every subagent start is denied in the run's effective permissions.
+def _last_matching_rule(rules: list[object], permission_name: str, target: str | None = None) -> dict[str, Any] | None:
+    """The last effective OpenCode permission rule matching ``permission_name`` (and ``target`` if given)."""
+    last: dict[str, Any] | None = None
+    for rule in rules:
+        if not isinstance(rule, dict):
+            continue
+        perm = rule.get("permission")
+        pattern = rule.get("pattern")
+        if not isinstance(perm, str) or not _opencode_wildcard(permission_name, perm):
+            continue
+        if target is not None and (not isinstance(pattern, str) or not _opencode_wildcard(target, pattern)):
+            continue
+        last = rule
+    return last
+
+
+def _subagent_refusal(
+    env: dict[str, str],
+    cwd: Path,
+    *,
+    prefix: str = "gemini_api",
+    read_only_key_file: Path | None = None,
+) -> str | None:
+    """Refuse unless effective permissions deny subagents (and, for read-only OpenAI runs, bash and external reads).
 
     OpenCode appends agent-level rules (an operator's included) after the launch's own, and the last rule
     matching a permission decides, by OpenCode's own wildcard match. So the last rule matching ``task`` must
-    deny every subagent, as OpenCode's own tool-disabling check reads it.
+    deny every subagent, as OpenCode's own tool-disabling check reads it. For a read-only OpenAI API run,
+    the last rule matching ``bash`` must also deny ``*``, and the last rule matching ``external_directory``
+    against the mounted key file and its parent directory must deny access (OpenCode's own trailing allow rule
+    for ``tool-output/*`` does not match a key outside that directory).
     """
     rules = _agent_rules(env, cwd)
     if not isinstance(rules, list):
-        return "gemini_api_config_refused: OpenCode's pinned agent or its effective permissions could not be confirmed"
-    last: object = None
-    for rule in rules:
-        if isinstance(rule, dict) and isinstance(rule.get("permission"), str) and _opencode_wildcard("task", rule["permission"]):
-            last = rule
-    if not isinstance(last, dict) or last.get("action") != "deny" or last.get("pattern") != "*":
-        return "gemini_api_config_refused: an inherited OpenCode permission can start subagents, whose usage is not metered"
+        return f"{prefix}_config_refused: OpenCode's pinned agent or its effective permissions could not be confirmed"
+    last_task = _last_matching_rule(rules, "task")
+    if not isinstance(last_task, dict) or last_task.get("action") != "deny" or last_task.get("pattern") != "*":
+        return f"{prefix}_config_refused: an inherited OpenCode permission can start subagents, whose usage is not metered"
+    if read_only_key_file is not None:
+        for denied_tool in ("bash", "edit"):
+            last_tool = _last_matching_rule(rules, denied_tool)
+            if not isinstance(last_tool, dict) or last_tool.get("action") != "deny" or last_tool.get("pattern") != "*":
+                return f"{prefix}_config_refused: read-only API-key runs must deny {denied_tool} tool access"
+        # OpenCode 1.19.6 external-directory.ts evaluates Permission.ask on path.join(dir, "*") globs,
+        # so probe every ancestor glob from key_file.parent up to "/" plus the literal paths.
+        ancestors = (read_only_key_file.parent, *read_only_key_file.parent.parents)
+        ext_probes = (
+            str(read_only_key_file),
+            str(read_only_key_file.parent),
+            *("/*" if str(anc) == "/" else f"{anc}/*" for anc in ancestors),
+        )
+        for probe_pattern in ext_probes:
+            last_ext = _last_matching_rule(rules, "external_directory", probe_pattern)
+            if not isinstance(last_ext, dict) or last_ext.get("action") != "deny":
+                return f"{prefix}_config_refused: read-only API-key runs must deny external_directory access to the key path"
+        # Also refuse any non-deny rule matching external_directory after our global deny *,
+        # except OpenCode's single built-in trailing allow for */opencode/tool-output/*.
+        last_global_deny = -1
+        for idx, rule in enumerate(rules):
+            if (
+                isinstance(rule, dict)
+                and isinstance(rule.get("permission"), str)
+                and _opencode_wildcard("external_directory", rule["permission"])
+                and rule.get("action") == "deny"
+                and rule.get("pattern") == "*"
+            ):
+                last_global_deny = idx
+        if last_global_deny < 0:
+            return f"{prefix}_config_refused: read-only API-key runs must set external_directory deny *"
+        for rule in rules[last_global_deny + 1 :]:
+            if not isinstance(rule, dict):
+                continue
+            perm = rule.get("permission")
+            if not isinstance(perm, str) or not _opencode_wildcard("external_directory", perm):
+                continue
+            if rule.get("action") == "deny":
+                continue
+            pat = rule.get("pattern")
+            if not (isinstance(pat, str) and pat.replace("\\", "/").endswith("/opencode/tool-output/*")):
+                return f"{prefix}_config_refused: read-only API-key runs must not allow unexpected external_directory rules"
     return None
+
+
+def _gemini_subagent_refusal(env: dict[str, str], cwd: Path) -> str | None:
+    return _subagent_refusal(env, cwd, prefix="gemini_api")
 
 
 def _gemini_provider_block(route: str, key_file: Path | None = None) -> dict[str, object]:
@@ -718,6 +1051,38 @@ def _gemini_config_dict(route: str, key_file: Path | None = None) -> dict[str, o
         "small_model": route,
         "agent": {name: {"model": route} for name in _PINNED_AGENTS},
         "provider": {_GEMINI_PROVIDER: _gemini_provider_block(route, key_file)},
+    }
+
+
+def _openai_provider_block(model_id: str, key_file: Path | None = None) -> dict[str, object]:
+    model_spec = OPENAI_MODEL_SPECS[model_id]
+    block: dict[str, object] = {
+        "whitelist": [model_id],
+        "models": {
+            model_id: {
+                "id": model_id,
+                "name": model_spec["name"],
+                "reasoning": True,
+                "tool_call": True,
+                "limit": dict(model_spec["limit"]),
+            },
+        },
+    }
+    if key_file is not None:
+        # OpenCode substitutes the file's content itself, so the key is in no environment a tool inherits.
+        block["options"] = {"apiKey": f"{{file:{key_file}}}"}
+    return block
+
+
+def _openai_config_dict(route: str, key_file: Path | None = None) -> dict[str, object]:
+    """Pin every agent, the title call included, to the one OpenAI model on the one provider the key pays for."""
+    model_id = route.removeprefix(f"{_OPENAI_PROVIDER}/")
+    return {
+        "enabled_providers": [_OPENAI_PROVIDER],
+        "model": route,
+        "small_model": route,
+        "agent": {name: {"model": route} for name in _PINNED_AGENTS},
+        "provider": {_OPENAI_PROVIDER: _openai_provider_block(model_id, key_file)},
     }
 
 
@@ -764,12 +1129,22 @@ def build(spec: TaskSpec, env: dict[str, str]) -> Invocation:
     selected = endpoint(spec.provider)
     if selected == SAVANT_PROVIDER:
         return _savant_build(spec, env)
-    variant = _deepseek_variant(selected, spec.effort)
-    models = _opencode_models()
-    argv = ["opencode", "run", "--model", models[selected], "--format", "json", "--variant", variant]
+    openai_route = is_openai_endpoint(selected)
+    openai_model_id: str | None = None
+    if openai_route:
+        if refusal := _openai_role_refusal(spec) or openai_credit_refusal(selected, launching_task_id=spec.task_id):
+            raise ValueError(refusal)
+        openai_model_id = _openai_model_id(spec.model)
+        assert openai_model_id is not None
+        variant = _deepseek_variant(selected, spec.effort, model=openai_model_id)
+        wire_route = f"{_OPENAI_PROVIDER}/{openai_model_id}"
+    else:
+        variant = _deepseek_variant(selected, spec.effort)
+        wire_route = _opencode_models()[selected]
+    argv = ["opencode", "run", "--model", wire_route, "--format", "json", "--variant", variant]
     child_env = env.copy()
-    config = _openrouter_config_dict() if selected == "openrouter" else {}
-    assert isinstance(config, dict)
+    config: dict[str, object] = _openrouter_config_dict() if selected == "openrouter" else {}
+    probe_config: dict[str, object] | None = None
     if is_gemini_endpoint(selected):
         if refusal := _gemini_role_refusal(spec) or gemini_credit_refusal(selected, launching_task_id=spec.task_id):
             raise ValueError(refusal)
@@ -779,7 +1154,7 @@ def build(spec: TaskSpec, env: dict[str, str]) -> Invocation:
             raise ValueError("gemini_api_prompt_refused: prompt contains the configured Gemini API credential")
         # Only the selected account's key reaches OpenCode, as a file reference in its config; no key is in the
         # environment, which OpenCode's shell tool and every command it runs inherit.
-        config = _gemini_config_dict(models[selected], binding.key_file)
+        config = _gemini_config_dict(wire_route, binding.key_file)
         child_env = {name: value for name, value in env.items()
                      if name != "DEEPSEEK_API_KEY" and name not in _GOOGLE_KEY_NAMES}
         # No saved OpenCode login applies: an empty auth map replaces auth.json, so a saved Google key cannot
@@ -788,11 +1163,30 @@ def build(spec: TaskSpec, env: dict[str, str]) -> Invocation:
         # A fixed title skips the first-turn title request, whose usage never reaches the step events. The
         # build agent is pinned, so its effective permissions are the ones checked below.
         argv += ["--title", "Gemini API run", "--agent", _GEMINI_AGENT]
+    elif openai_route:
+        binding = openai_api_binding(OPENAI_ENDPOINTS[selected])
+        key = _openai_api_key(binding)
+        if key.encode("ascii") in spec.prompt_file.read_bytes():
+            raise ValueError("openai_api_prompt_refused: prompt contains the configured OpenAI API credential")
+        key_file = _resolved_key_file(binding, prefix="openai_api")
+        _key_outside_workspace(key_file, spec.worktree, prefix="openai_api")
+        if spec.mode == "read-only":
+            _refuse_worktree_escaping_symlinks(spec.worktree, prefix="openai_api")
+        # Only the selected account's key reaches OpenCode, as a file reference in its config; no key is in the
+        # environment, which OpenCode's shell tool and every command it runs inherit.
+        config = _openai_config_dict(wire_route, key_file)
+        probe_config = _openai_config_dict(wire_route)
+        child_env = {name: value for name, value in env.items()
+                     if name != "DEEPSEEK_API_KEY" and name not in _OPENAI_KEY_NAMES}
+        # No saved OpenCode login applies: an empty auth map replaces auth.json, so a saved OpenAI key cannot
+        # bill another account than the selected one (OpenCode 1.19.6 reads OPENCODE_AUTH_CONTENT first).
+        child_env["OPENCODE_AUTH_CONTENT"] = "{}"
+        argv += ["--title", "OpenAI API run", "--agent", _GEMINI_AGENT]
     if spec.mode == "workspace-write":
         argv.append("--auto")
         sources_entry = _workspace_sources_entry(spec)
         permission = _sources_permission(*sources_tool_sets())
-        if is_gemini_endpoint(selected):
+        if is_gemini_endpoint(selected) or openai_route:
             # A subagent's child session bills the same key, but its steps never reach this run's usage events.
             permission["task"] = "deny"
     elif spec.mode == "read-only":
@@ -807,21 +1201,38 @@ def build(spec: TaskSpec, env: dict[str, str]) -> Invocation:
             readers, writers = (), ()
         sources_entry = {"type": "local", "command": sources_command(), "enabled": bool(readers)}
         # The OS boundary contains shell commands. ``edit`` covers edit, write and patch.
-        permission = {"bash": "allow", "webfetch": "allow", "edit": "deny", "task": "deny",
-                      **_sources_permission(readers, writers)}
+        # Read-only OpenAI API-key runs also deny bash and external_directory so model tools cannot read the
+        # mounted key file (which lies outside the workspace) while OpenCode's config loader reads {file:...}.
+        permission = {
+            "bash": "deny" if openai_route else "allow",
+            **({"external_directory": "deny"} if openai_route else {}),
+            "webfetch": "allow",
+            "edit": "deny",
+            "task": "deny",
+            **_sources_permission(readers, writers),
+        }
         # Checkout config could replace the relay or override tool permissions at agent level.
         # Keep OpenCode's background plugin dependency setup offline to leave proxy capacity for webfetch.
         child_env.update(OPENCODE_DISABLE_PROJECT_CONFIG="1", OPENCODE_PURE="1", npm_config_offline="true")
         config["share"] = "disabled"
+        if probe_config is not None:
+            probe_config["share"] = "disabled"
     else:
         raise ValueError(f"opencode: unsupported mode {spec.mode!r}")
     if sources_entry is not None:
         config["mcp"] = {SOURCES_SERVER: sources_entry}
+        if probe_config is not None:
+            probe_config["mcp"] = {SOURCES_SERVER: sources_entry}
     if config:
         child_env["OPENCODE_CONFIG_CONTENT"] = json.dumps(config, separators=(",", ":"))
     child_env["OPENCODE_PERMISSION"] = json.dumps(permission, separators=(",", ":"))
     if is_gemini_endpoint(selected) and (refusal := _gemini_subagent_refusal(child_env, spec.worktree)):
         raise ValueError(refusal)
+    if openai_route:
+        probe_env = {**child_env, "OPENCODE_CONFIG_CONTENT": json.dumps(probe_config, separators=(",", ":"))}
+        ro_key = key_file if spec.mode == "read-only" else None
+        if refusal := _subagent_refusal(probe_env, spec.worktree, prefix="openai_api", read_only_key_file=ro_key):
+            raise ValueError(refusal)
     argv += ["--", spec.prompt_file.read_text(encoding="utf-8")]
     return Invocation(argv, None, child_env, None)
 
@@ -838,6 +1249,7 @@ def _sum_tokens(total: Any, step: Any) -> Any:
 
 def parse(stdout: str, stderr: str, returncode: int, final_text: str | None) -> ParsedResult:
     text, chunks, usage, reason = None, [], None, None
+    steps: list[dict[str, Any]] = []
     error = f"opencode exited with code {returncode}" if returncode else None
     for line in jsonl_lines(stdout):
         try:
@@ -861,7 +1273,8 @@ def parse(stdout: str, stderr: str, returncode: int, final_text: str | None) -> 
             if reason not in ("stop", "completed", "tool-calls"):
                 error = error or "opencode terminal failure"
             if isinstance(part.get("tokens"), dict):
-                # Each step reports its own tokens: the run's usage is their sum.
+                # Keep per-step tokens for request-threshold pricing (e.g. >272k context tiers) and sum for totals.
+                steps.append(part["tokens"])
                 usage = part["tokens"] if usage is None else _sum_tokens(usage, part["tokens"])
         state = part.get("state")
         rejected = ("rejected", "cancelled", "permission_denied", "permission_rejected")
@@ -870,4 +1283,7 @@ def parse(stdout: str, stderr: str, returncode: int, final_text: str | None) -> 
     text = "".join(chunks).strip() if chunks else text
     if reason is not None and reason not in ("stop", "completed"):
         error = error or "opencode incomplete terminal outcome"
-    return ParsedResult(text or None, usage, error or (None if text else "opencode missing final response"))
+    return ParsedResult(
+        text or None, usage, error or (None if text else "opencode missing final response"),
+        step_usage=tuple(steps) if steps else None,
+    )

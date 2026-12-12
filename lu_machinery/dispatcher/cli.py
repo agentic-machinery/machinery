@@ -1236,7 +1236,8 @@ def _dispatch(args) -> int:
     with record_refusal(args, agent, StartRefusal.ELIGIBILITY):
         checks.check_private_input(spec, info["key"])
         if agent == "opencode" and (refusal := opencode.endpoint_refusal(
-            spec.provider, probe_env(spec), effort=spec.effort, worktree=worktree, repo=None if args.cwd else repo, sha=sha,
+            spec.provider, probe_env(spec), effort=spec.effort, worktree=worktree, repo=None if args.cwd else repo,
+            sha=sha, spec=spec,
         )):
             raise ValueError(refusal)
     spec_env: dict[str, str] | None = None
@@ -1378,6 +1379,17 @@ def _dispatch(args) -> int:
         if spec.provider == SAVANT_PROVIDER:
             plan.update(provider=spec.provider, model=spec.model, effort=spec.effort, data_class=args.data_class,
                         max_tokens=args.max_tokens)
+        elif spec.agent == "opencode":
+            from lu_machinery.dispatcher.providers import opencode
+
+            if opencode.is_openai_endpoint(spec.provider):
+                plan.update(
+                    provider=spec.provider,
+                    openai_account=opencode.openai_account(spec.provider),
+                    credit_pool=opencode.openai_credit_pool(spec.provider),
+                    model=spec.model,
+                    effort=spec.effort,
+                )
         if binding:
             plan.update(review_attempt=binding, review_access=args.review_access or "isolated")
         if orchestrator is not None:

@@ -539,6 +539,19 @@ until the CTO says so. Admission refuses an account whose routing-budget `gemini
 below USD 5. Runbook: `docs/runbooks/gemini-api-credits.md`. No other direct Gemini key, Gemini CLI
 or Code Assist route exists.
 
+**OpenAI API-key route through OpenCode (owner order 2026-12-11, #2549).** `--agent opencode
+--provider openai-a|openai-b --model gpt-6.2-sol` runs OpenAI models (`gpt-6.2-sol` first;
+`gpt-6.3-astra` once in the catalog) through OpenCode's built-in `openai` provider (`@ai-sdk/openai`)
+using one account's bound OpenAI API key, so monthly API credits refused by Codex CLI
+(`codex_byok_restricted_by_api_credit_promo`) can be spent by ordinary dispatches. Each account is
+its own pool (`openai-a` -> `codex:a:api_credit`, `openai-b` -> `codex:b:api_credit`), never pooled
+and never offered to peers. Supports `--mode read-only` (denies `bash`, `edit`, `task` and
+`external_directory` to isolate the mounted out-of-workspace key file from model tools) and
+`--mode workspace-write`, efforts `medium` and `high` (default `high`). Not eligible for review of
+record, advice or driving until a measured canary (separate decision). Admission refuses an unbound
+account, a key inside the workspace, a prompt carrying the key, or an estimated credit balance
+unknown or below USD 5. Runbook: `docs/runbooks/openai-api-credits.md`.
+
 **Read-only dispatch cwd:** `dispatch.py dispatch --mode read-only` uses a dispatch
 worktree. `--cwd` selects an existing valid dispatch checkout, never the primary
 checkout. Read-only mode does not grant protected review isolation.

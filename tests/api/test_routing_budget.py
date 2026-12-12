@@ -1274,6 +1274,20 @@ def test_api_credit_pools_report_route_and_cycle_spend_from_dispatch_tokens(monk
     _api_credit_run(tasks, "codex-a-api", hour_ago, account="a-api")  # account a's key, recorded as a-api
     _api_credit_run(tasks, "codex-sub", hour_ago, account="sub")
     _api_credit_run(tasks, "codex-running", hour_ago, status="running", usage=None)
+    # OpenCode openai-a shares account a's pool; openai-b spends codex:b:api_credit (#2549).
+    # 5 short-context steps (240k total input each <= 272k): 1M uncached ($2) + 200k cached ($0.02) + 100k output ($1) = $3.02.
+    opencode_step = {"input": 200_000, "output": 10_000, "reasoning": 10_000,
+                     "cache": {"read": 40_000, "write": 0}}
+    opencode_usage = {"input": 1_000_000, "output": 50_000, "reasoning": 50_000,
+                      "cache": {"read": 200_000, "write": 0}}
+    opencode_usd = 3.02
+    for name, provider in (("opencode-openai-a", "openai-a"), ("opencode-openai-b", "openai-b")):
+        (tasks / f"{name}.json").write_text(json.dumps({
+            "schema_version": 2, "task_id": name, "run_nonce": f"fixture-{name}", "status": "done",
+            "agent": "opencode", "provider": provider, "model": "gpt-6.2-sol", "started_at": hour_ago.isoformat(),
+            "usage": opencode_usage, "step_usage": [dict(opencode_step) for _ in range(5)],
+            "provider_terminal_failure": False,
+        }), encoding="utf-8")
     # Renewal is in 10 days, so this cycle began about 20 days ago; this run belongs to the last cycle.
     _api_credit_run(tasks, "codex-last-cycle", now - timedelta(days=25))
     _api_credit_run(tasks, "kk-opus", hour_ago, agent="claude", account="kk")
@@ -1289,7 +1303,8 @@ def test_api_credit_pools_report_route_and_cycle_spend_from_dispatch_tokens(monk
         _api_credit_snapshot(now), config, now=now, readings=subscriptions.PaceReadings(), tasks=tasks)
 
     expected = {
-        "codex:a:api_credit": ({"agent": "codex", "account": "api"}, 2 * _CODEX_USD, False),
+        "codex:a:api_credit": ({"agent": "codex", "account": "api"}, 2 * _CODEX_USD + opencode_usd, False),
+        "codex:b:api_credit": ({"agent": "opencode", "account": "b"}, opencode_usd, False),
         # 0.904 standard plus 0.904 x 2 (fast) x 1.1 (US inference).
         "claude:a:api_credit": ({"agent": "claude", "account": "kk"}, _OPUS_USD * (1 + 2 * 1.1), False),
         # Sonnet 5.5 at $2/$4 (1-hour write)/$0.10/$10; the cancelled run reported no usage: a lower bound.
@@ -1303,8 +1318,6 @@ def test_api_credit_pools_report_route_and_cycle_spend_from_dispatch_tokens(monk
         public = state_router._public_credit_pool(row)
         assert (public["route"], public["usage_usd"], public["spend_lower_bound"]) == (
             route, pytest.approx(spent), lower_bound), pool
-    # Codex b has no API-key route: it stays a plain unmeasured report.
-    assert (pools["codex:b:api_credit"]["route"], pools["codex:b:api_credit"]["unmeasured"]) == (None, ["balance"])
 
     # Haiku's long-prompt price is per request, which run totals cannot show: its base price is a lower bound.
     _api_credit_run(tasks, "kk-haiku", hour_ago, agent="claude", account="kk", model="claude-haiku-5-5",

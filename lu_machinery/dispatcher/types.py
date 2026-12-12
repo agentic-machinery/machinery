@@ -71,3 +71,4 @@ class ParsedResult:
     sources_mcp_call_count: int | None = None  # completed Sources MCP calls; None when the provider cannot tell
     incomplete: bool = False  # the run ended with its work still open, whatever error the message reports
     start_refusal: StartRefusal | None = None
+    step_usage: tuple[dict, ...] | None = None  # per-request token counts when a provider emits step events

@@ -1690,3 +1690,185 @@ def test_a_cursor_run_whose_build_changed_while_it_ran_cannot_settle(tmp_path, b
     assert summary["cli_build"] == build
     assert refusal == ("write_boundary_unproven: the provider CLI build changed while the run set up or ran"
                        if refused else None)
+
+
+def test_read_only_opencode_boundary_refuses_escaping_worktree_symlink_and_in_worktree_credential(
+    primary, capsys, monkeypatch,
+):
+    """Defect class (review F1): a read-only OpenAI API-key run executes on a worktree containing a pre-existing
+    or launcher-projected escaping symlink (including .venv), or accepts an in-worktree/directory credential or
+    malformed --openai-api-key flags, letting lexical file-tool checks read the key file."""
+    _, worktree, receipt = primary
+    home = Path(write_boundary.os.environ["HOME"])
+    key_dir = home / ".openai-fixture"
+    key_dir.mkdir(mode=0o700)
+    fixture_marker = "synthetic-boundary-openai-fixture-987654"
+    key_file = key_dir / "openai-b.txt"
+    key_file.write_text(fixture_marker + "\n", encoding="ascii")
+    key_file.chmod(0o600)
+
+    for name, setup in (
+        ("file-symlink", lambda: (worktree / "escape.link").symlink_to(key_file)),
+        ("dir-symlink", lambda: (worktree / "dir.link").symlink_to(key_dir)),
+        ("venv-symlink", lambda: (worktree / ".venv").symlink_to(write_boundary.agy_sandbox._venv())),
+        ("loop-symlink", lambda: (
+            (worktree / "loop_a").symlink_to("loop_b"),
+            (worktree / "loop_b").symlink_to("loop_a"),
+        )),
+    ):
+        setup()
+        try:
+            code, data = _run(
+                primary, "exit 0", "--sources-mcp", "opencode", "--openai-api-key", "--credential", str(key_file),
+            )
+            assert code == 125 and data["status"] == "refused", (name, data)
+            assert "symlink resolving outside the worktree" in (data.get("reason") or ""), (name, data)
+            out = capsys.readouterr()
+            assert fixture_marker not in (json.dumps(data) + out.out + out.err)
+        finally:
+            for item in ("escape.link", "dir.link", ".venv", "loop_a", "loop_b"):
+                candidate = worktree / item
+                if candidate.is_symlink():
+                    candidate.unlink()
+
+    # Post-projection check: even a launcher-added escaping alias planted during mount setup must be refused
+    # before bubblewrap launches.
+    real_home_lower = write_boundary._home_lower
+
+    def plant_alias_during_projection(lower: Path, home_dir: Path, argv: list[str]) -> None:
+        real_home_lower(lower, home_dir, argv)
+        (worktree / ".venv").symlink_to(write_boundary.agy_sandbox._venv())
+
+    monkeypatch.setattr(write_boundary, "_home_lower", plant_alias_during_projection)
+    try:
+        code, data = _run(
+            primary, "exit 0", "--sources-mcp", "opencode", "--openai-api-key", "--credential", str(key_file),
+        )
+        assert code == 125 and data["status"] == "refused", data
+        assert "symlink resolving outside the worktree" in (data.get("reason") or ""), data
+        out = capsys.readouterr()
+        assert fixture_marker not in (json.dumps(data) + out.out + out.err)
+    finally:
+        monkeypatch.setattr(write_boundary, "_home_lower", real_home_lower)
+        if (worktree / ".venv").is_symlink():
+            (worktree / ".venv").unlink()
+
+    in_wt_key = worktree / "inside.txt"
+    in_wt_key.write_text(fixture_marker + "\n", encoding="ascii")
+    in_wt_key.chmod(0o600)
+    try:
+        code, data = _run(
+            primary, "exit 0", "--sources-mcp", "opencode", "--openai-api-key", "--credential", str(in_wt_key),
+        )
+        assert code == 125 and data["status"] == "refused", data
+        assert "outside the primary and worktree" in (data.get("reason") or ""), data
+        out = capsys.readouterr()
+        assert fixture_marker not in (json.dumps(data) + out.out + out.err)
+    finally:
+        in_wt_key.unlink()
+
+    # OpenAI API-key mode requires a regular file credential, never a login directory.
+    (key_dir / "auth.json").write_text('{"token":"synthetic"}', encoding="utf-8")
+    code, data = _run(
+        primary, "exit 0", "--sources-mcp", "opencode", "--openai-api-key", "--credential", str(key_dir),
+    )
+    assert code == 125 and data["status"] == "refused", data
+    assert "outside the primary and worktree" in (data.get("reason") or ""), data
+
+    # Malformed --openai-api-key flag combinations fail closed at CLI parsing.
+    for bad_flags in (
+        ("--openai-api-key", "--credential", str(key_file)),
+        ("--sources-mcp", "opencode", "--openai-api-key"),
+        ("--sources-mcp", "opencode", "--openai-api-key", "--credential", str(key_file), "--credential", str(key_file)),
+        ("--sources-mcp", "opencode", "--openai-api-key", "--credential", str(key_file), "--snapshot-bytes", "1024"),
+    ):
+        with pytest.raises(SystemExit) as exc:
+            write_boundary.main([
+                "--task-id", "wb-test", "--worktree", str(worktree),
+                "--scratch", str(write_boundary.scratch("wb-test")),
+                "--receipt", str(receipt), *bad_flags, "--", "/bin/sh", "-c", "exit 0",
+            ])
+        assert exc.value.code == 2, bad_flags
+    capsys.readouterr()
+
+
+def test_read_only_opencode_boundary_isolates_synthetic_openai_key_in_bwrap(primary, capsys):
+    """Defect class (#2549 AC-01, AC-03, review F1): inside the real read-only boundary, the selected OpenAI
+    key is writable or exposed alongside the other account's key or saved auth.json, the launcher projects an
+    escaping .venv interpreter alias into the worktree, or synthetic markers leak into receipt/logs."""
+    _, worktree, _receipt = primary
+    home = Path(write_boundary.os.environ["HOME"])
+    key_dir = home / ".openai-fixture"
+    key_dir.mkdir(mode=0o700)
+    marker_a = "synthetic-boundary-openai-a-111111"
+    marker_b = "synthetic-boundary-openai-b-222222"
+    file_a = key_dir / "openai-a.txt"
+    file_b = key_dir / "openai-b.txt"
+    file_a.write_text(marker_a + "\n", encoding="ascii")
+    file_b.write_text(marker_b + "\n", encoding="ascii")
+    file_a.chmod(0o600)
+    file_b.chmod(0o600)
+    saved_auth = home / ".local" / "share" / "opencode" / "auth.json"
+    saved_auth.parent.mkdir(parents=True)
+    saved_auth.write_text('{"openai":{"type":"api","key":"synthetic-saved-login"}}', encoding="utf-8")
+
+    script = (
+        f'test -r "{file_b}"'
+        f' && ! (echo tamper >> "{file_b}") 2>/dev/null'
+        f' && test ! -e "{file_a}"'
+        f' && test ! -e "{saved_auth}"'
+        f' && test ! -e "{worktree}/.venv"'
+        f' && test ! -L "{worktree}/.venv"'
+    )
+    code, data = _run(
+        primary, script, "--sources-mcp", "opencode", "--openai-api-key", "--credential", str(file_b),
+    )
+    assert code == 0 and data["status"] == "ran", data
+    assert any(
+        p["op"] == "write_open" and p["path"] == str(file_b.resolve()) and p["outcome"] == "EROFS"
+        for p in data["canary"]["probes"]
+    ), data["canary"]
+    assert not any(
+        p["path"] == str(worktree / ".venv/bin/python") for p in data["canary"]["probes"]
+    ), data["canary"]
+    assert not os.path.lexists(worktree / ".venv")
+    out = capsys.readouterr()
+    combined = json.dumps(data) + out.out + out.err
+    for marker in (marker_a, marker_b, "synthetic-saved-login"):
+        assert marker not in combined
+
+
+def test_read_only_opencode_saved_login_with_venv_link_succeeds_in_bwrap(primary, capsys):
+    """Defect class (review F4): the OpenAI symlink-escape scan fires on non-OpenAI read-only OpenCode routes
+    (DeepSeek/OpenRouter) carrying a saved auth.json login and refuses a checkout with the standard .venv link."""
+    _, worktree, _receipt = primary
+    home = Path(write_boundary.os.environ["HOME"])
+    saved_auth = home / ".local" / "share" / "opencode" / "auth.json"
+    saved_auth.parent.mkdir(parents=True)
+    saved_marker = "synthetic-saved-deepseek-openrouter-login"
+    saved_auth.write_text(json.dumps({"openrouter": {"type": "api", "key": saved_marker}}), encoding="utf-8")
+    saved_auth.chmod(0o600)
+    (worktree / ".venv").symlink_to(write_boundary.agy_sandbox._venv())
+    try:
+        script = (
+            f'test -r "{saved_auth}"'
+            f' && ! (echo tamper >> "{saved_auth}") 2>/dev/null'
+            f' && test -L "{worktree}/.venv"'
+            f' && test -x "{worktree}/.venv/bin/python"'
+        )
+        code, data = _run(primary, script, "--sources-mcp", "opencode", "--credential", str(saved_auth))
+        assert code == 0 and data["status"] == "ran", data
+        assert any(
+            p["op"] == "stat" and p["path"] == str(worktree / ".venv/bin/python") and p["outcome"] == "OK"
+            for p in data["canary"]["probes"]
+        ), data["canary"]
+        assert any(
+            p["op"] == "write_open" and p["path"] == str(saved_auth.resolve()) and p["outcome"] == "EROFS"
+            for p in data["canary"]["probes"]
+        ), data["canary"]
+        assert (worktree / ".venv").is_symlink()
+        out = capsys.readouterr()
+        assert saved_marker not in (json.dumps(data) + out.out + out.err)
+    finally:
+        if (worktree / ".venv").is_symlink():
+            (worktree / ".venv").unlink()
