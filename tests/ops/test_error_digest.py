@@ -15,6 +15,7 @@ from fastapi.testclient import TestClient
 from lu_machinery import state_paths
 from lu_machinery.api import resilience
 from lu_machinery.common.journal_severity import JournalSeverityFormatter
+from lu_machinery.common.repo_root import machinery_path
 from lu_machinery.dispatcher import store
 from lu_machinery.ops import error_digest as digest
 
@@ -126,7 +127,7 @@ def test_signature_ignores_ids_times_paths(journal, destinations, monkeypatch, c
         for path, status in requests:
             assert client.get(path).status_code == status
 
-    log_config = json.loads((_REPO / "lu_machinery/api/logging.json").read_text())
+    log_config = json.loads(machinery_path("api/logging.json").read_text(encoding="utf-8"))
     log_format = log_config["formatters"]["default"]
     formatter = JournalSeverityFormatter(log_format["format"], datefmt=log_format["datefmt"])
     messages = [formatter.format(record).removeprefix("<4>") for record in caplog.records
