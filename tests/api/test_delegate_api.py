@@ -253,6 +253,7 @@ def test_active_refresh_completes_while_large_history_is_writing(tmp_path, monke
         finally:
             release.set()
         assert history.result(timeout=5)["total"] == 17_490
+    delegate_router._TASK_CACHE_WRITER.submit(lambda: None).result(timeout=5)
 
 
 def test_task_state_path_stays_under_tasks_dir(tmp_path, monkeypatch):
@@ -363,6 +364,7 @@ def test_task_cache_drops_records_that_left_the_hot_directory(tmp_path, monkeypa
     assert delegate_router.list_delegate_tasks(status="all")["total"] == 2
     assert gone_path not in delegate_router._TASK_STATE_CACHE
     assert archived_path in delegate_router._TASK_STATE_CACHE
+    delegate_router._TASK_CACHE_WRITER.submit(lambda: None).result(timeout=5)
     cached = delegate_router._load_task_cache_from_db(str(tasks_dir))
     assert gone_path not in cached
     assert {str(tasks_dir / "keep.json"), archived_path} <= set(cached)
@@ -721,6 +723,7 @@ def test_accounting_projection_survives_task_cache_restart_and_upgrade(tmp_path,
             "observed_model": None,
             "identity_state": "unknown", "observed_model_source": None, "observed_model_provenance": None,
         }
+        delegate_router._TASK_CACHE_WRITER.submit(lambda: None).result(timeout=5)
 
     assert_rows()
 
@@ -790,6 +793,7 @@ def test_agy_account_allowlisted_on_task_list_and_rebuilt_from_v3_index(tmp_path
     assert tasks_rows["agy-bad"]["agy_account"] is None
     assert recent_rows["agy-b"]["agy_account"] == "b"
     assert recent_rows["agy-bad"]["agy_account"] is None
+    delegate_router._TASK_CACHE_WRITER.submit(lambda: None).result(timeout=5)
 
     # Simulate an existing record-v3 SQLite index whose stored observations omit agy_account.
     conn = delegate_router._init_task_cache_db(delegate_router._task_cache_db_path(str(tasks_dir)), ctx)
@@ -1124,14 +1128,14 @@ def test_snapshot_age_includes_collection_and_failed_refresh(tmp_path, monkeypat
         def fail():
             raise OSError("fixture refresh failed")
         snapshot.compute = fail
-        async def failed_startup():
+        async def failed_startup(snapshot=snapshot):
             async with snapshot.lifespan():
                 with pytest.raises(HTTPException) as unavailable:
                     snapshot.read()
                 assert unavailable.value.status_code == 503
                 assert unavailable.value.headers["X-Snapshot-Age-S"] == "unknown"
         asyncio.run(failed_startup())
-        def compute():
+        def compute(payload=payload):
             clock[0] += 3
             return payload
         snapshot.compute = compute
