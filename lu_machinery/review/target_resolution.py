@@ -217,9 +217,10 @@ def resolve_review_repository(
     except OSError as exc:
         raise repository_target_error(canonical, exc) from None
     if catalog_origin is None or not catalog_origin.isascii() or catalog_origin.casefold() != active.casefold():
-        raise TargetResolutionError(
-            f"--repo {resolved.key} checkout origin does not match catalog repository {active}"
-        )
+        message = f"--repo {resolved.key} checkout origin does not match catalog repository {active}"
+        if resolved.key == "public":
+            message += f" (actual: {catalog_origin or 'no GitHub owner/name'})"
+        raise TargetResolutionError(message)
     return checkout
 
 

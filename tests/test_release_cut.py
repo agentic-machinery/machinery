@@ -9,6 +9,7 @@ import shlex
 import shutil
 import subprocess
 import sys
+import sysconfig
 import time
 import zipfile
 from dataclasses import replace
@@ -4250,10 +4251,9 @@ def _grok_review_off(mp: pytest.MonkeyPatch) -> None:
     ],
 )
 def test_release_review_dispatches_real_resolver_seat_and_refuses_unrecordable_seats(
-    tmp_path, monkeypatch, kind, fleet_key, slug, pr_num, branch, risk, paths,
+    tmp_path, monkeypatch, capsys, kind, fleet_key, slug, pr_num, branch, risk, paths,
 ):
-    """Defect class: a release review is dispatched to a seat record_cf_verdict refuses (cursor grok-4.7-high,
-    non-formal native grok, a below-floor/same-family/non-review seat, or account-a Neon during its infra pause)."""
+    """An adopt review resolves the wrong checkout or dispatches to an unrecordable review seat."""
     from lu_machinery.review import closeout_cli, record_cf_verdict, reviewer_resolver
 
     state = tmp_path / "state"
@@ -4281,14 +4281,29 @@ def test_release_review_dispatches_real_resolver_seat_and_refuses_unrecordable_s
         "-m", f"chore(release): {kind} fixture\n\nX-Agent: claude/claude-opus-5-5",
     )
     head_sha = _git(checkout, "rev-parse", "HEAD")
-    repo_map = {fleet_key: (fleet_key, slug, checkout), slug: (fleet_key, slug, checkout)}
-    monkeypatch.setattr(release_cut, "_resolve_release_review_repo", lambda spec: repo_map[spec])
 
-    # Run the real closeout_cli.main resolver with our isolated routing snapshot (zero live host reads).
-    candidate_py = tmp_path / "candidate-venv" / "bin" / "python"
+    # Adopt builds run with a machinery primary and a separate configured product checkout.
+    primary = checkout
     host_runtime_py = tmp_path / "host-runtime" / "bin" / "python"
     work = tmp_path / "work"
     work.mkdir()
+    accept = work / "accept"
+    candidate_py = accept / "bin" / "python"
+    if kind == "adopt":
+        primary = checkout.parent / "machinery"
+        _init_repo(primary)
+        _git(primary, "remote", "add", "origin", "https://github.com/agentic-machinery/machinery.git")
+        monkeypatch.setenv("LU_PRIMARY_REPO_ROOT", str(primary))
+        monkeypatch.setenv("LU_PRODUCT_ROOT", str(checkout))
+        monkeypatch.setenv("LU_REPOS_ROOT", str(checkout.parent))
+        monkeypatch.setenv("GIT_ALLOW_PROTOCOL", "file")
+        origin_url = f"https://github.com/{slug}.git"
+        _git(checkout, "remote", "add", "origin", origin_url)
+        _git(checkout, "config", f"url.{checkout.as_uri()}.insteadOf", origin_url)
+        subprocess.run([sys.executable, "-I", "-m", "venv", "--without-pip", accept], check=True, timeout=30)
+        site = next(accept.glob("lib/python*/site-packages"))
+    else:
+        monkeypatch.setattr(release_cut, "_resolve_release_review_repo", lambda _spec: (fleet_key, slug, checkout))
 
     pr_payload = {
         "number": pr_num, "state": "OPEN", "isDraft": False,
@@ -4298,6 +4313,22 @@ def test_release_review_dispatches_real_resolver_seat_and_refuses_unrecordable_s
         "url": f"https://github.com/{slug}/pull/{pr_num}",
         "isCrossRepository": False,
     }
+    if kind == "adopt":
+        # Substitute the GitHub read inside the child, leaving target resolution and Git real.
+        source_root = Path(release_cut.__file__).resolve().parents[1]
+        (site / "fixture.pth").write_text(
+            f"{source_root}\n{sysconfig.get_path('purelib')}\nimport adopt_fixture\n", encoding="utf-8",
+        )
+        (site / "adopt_fixture.py").write_text(
+            "from subprocess import CompletedProcess\n"
+            "from lu_machinery.review import target_resolution\n"
+            "def run_gh(args, cwd):\n"
+            f"    assert args[:5] == ['pr', 'view', '{pr_num}', '--repo', '{slug}']\n"
+            f"    assert str(cwd) == {str(checkout)!r}\n"
+            f"    return CompletedProcess(args, 0, {json.dumps(pr_payload)!r}, '')\n"
+            "target_resolution._run_gh = run_gh\n",
+            encoding="utf-8",
+        )
     # First query closeout_cli resolve-reviewer directly for this PR, risk and profile to get the ground truth.
     ref_state = tmp_path / f"ref-{fleet_key}.closeout.json"
     ref_state.write_text(json.dumps({
@@ -4334,17 +4365,20 @@ def test_release_review_dispatches_real_resolver_seat_and_refuses_unrecordable_s
         work=work, dry_run=False, machinery_remote="", product_remote="",
         machinery_repo="agentic-machinery/machinery", product_repo="learn-ukrainian/learn-ukrainian.github.io",
         host_python=host_runtime_py, runtime_python=host_runtime_py,
-        publisher_python=candidate_py, primary=checkout, alert=False,
+        publisher_python=candidate_py, primary=primary, alert=False,
         x_agent="claude/claude-opus-5-5",
     )
     seen_interpreters: dict[str, Path] = {}
     dispatched: list[list[str]] = []
+    real_run = cut.run
 
     def fake_run(argv, **kwargs):
         cmd = [str(part) for part in argv]
         if cmd[:3] == ["gh", "pr", "view"]:
             return subprocess.CompletedProcess(cmd, 0, json.dumps(pr_payload), "")
         if cmd[:2] == ["git", "-C"] and "fetch" in cmd:
+            if kind == "adopt":
+                return real_run(argv, **kwargs)
             return subprocess.CompletedProcess(cmd, 0, "", "")
         if "-m" in cmd:
             mod = cmd[cmd.index("-m") + 1]
@@ -4354,6 +4388,9 @@ def test_release_review_dispatches_real_resolver_seat_and_refuses_unrecordable_s
             if mod == "lu_machinery.review.closeout_cli":
                 state_arg = Path(cmd[cmd.index("--state-file") + 1])
                 if "target" in cmd:
+                    if kind == "adopt":
+                        assert state_arg.is_relative_to(work / "release-reviews")
+                        return real_run(argv, **kwargs)
                     state_arg.write_text(ref_state.read_text(encoding="utf-8"), encoding="utf-8")
                     return subprocess.CompletedProcess(
                         cmd, 0, json.dumps(json.loads(ref_state.read_text(encoding="utf-8"))["target"]), "",
@@ -4423,6 +4460,19 @@ def test_release_review_dispatches_real_resolver_seat_and_refuses_unrecordable_s
     assert verdict.sha == head_sha
     assert verdict.verdict == "APPROVED"
     assert verdict.family == expected_selected["family"]
+
+    if kind == "adopt":
+        capsys.readouterr()
+        dispatched.clear()
+        wrong_slug = "example/wrong-product"
+        _git(checkout, "remote", "set-url", "origin", f"https://github.com/{wrong_slug}.git")
+        cut._dispatch_cut_pr_review(repo_spec=slug, pr_number=pr_num, kind=kind)
+        summary = capsys.readouterr().out
+        assert "automatic review dispatch for adopt PR" in summary and "FAILED" in summary
+        assert slug in summary.split("FAILED", maxsplit=1)[1]
+        assert wrong_slug in summary
+        assert dispatched == []
+        _git(checkout, "remote", "set-url", "origin", origin_url)
 
     # Unrecordable seats from a stale or bad resolver are refused fail-closed and NEVER dispatched.
     bad_selections: list[tuple[dict[str, object], str]] = [

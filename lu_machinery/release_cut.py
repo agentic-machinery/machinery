@@ -3312,13 +3312,6 @@ class Cut:
                 reviewer_family=existing_family,
             )
 
-        # Keep origin/<base_branch> fresh so closeout_cli target and budget-check see the live default-branch tip.
-        self.git(
-            repo_root, "fetch", "--quiet", "--no-tags", "--no-write-fetch-head", "origin",
-            f"+refs/heads/{base_branch}:refs/remotes/origin/{base_branch}",
-            timeout=120,
-        )
-
         review_dir = self.work / "release-reviews"
         review_dir.mkdir(parents=True, exist_ok=True)
         attempt = prior_attempts + 1
@@ -3332,16 +3325,21 @@ class Cut:
 
         target_argv, target_env = self._module_invocation(
             "lu_machinery.review.closeout_cli", "--state-file", state_file,
-            "target", "--mode", "pr", "--pr", str(pr_number), "--repo", fleet_repo,
+            "target", "--mode", "pr", "--pr", str(pr_number), "--repo", fleet_repo, "--repo-root", repo_root,
         )
-        target_out = self.run(
+        target_proc = self.run(
             target_argv,
             cwd=self.primary,
             env=target_env,
             timeout=180,
-        ).stdout
+            check=False,
+        )
+        if target_proc.returncode:
+            lines = (target_proc.stderr or target_proc.stdout).strip().splitlines()
+            detail = lines[-1] if lines else f"closeout target exited {target_proc.returncode}"
+            raise CutError(f"RELEASE_REVIEW_TARGET_REFUSED: {detail}")
         try:
-            target_data = json_depth.loads(target_out, max_depth=256)
+            target_data = json_depth.loads(target_proc.stdout, max_depth=256)
         except ValueError as exc:
             raise CutError(f"RELEASE_REVIEW_TARGET_REFUSED: invalid target JSON: {exc}") from None
         if not isinstance(target_data, dict):
@@ -3356,6 +3354,13 @@ class Cut:
             raise CutError(f"RELEASE_REVIEW_TARGET_REFUSED: invalid merge-base SHA {base_sha!r}")
         raw_paths = target_data.get("changed_paths")
         changed_paths = [str(p) for p in raw_paths] if isinstance(raw_paths, list) else []
+
+        # Refresh the base for budget-check after target validates the checkout's origin.
+        self.git(
+            repo_root, "fetch", "--quiet", "--no-tags", "--no-write-fetch-head", "origin",
+            f"+refs/heads/{base_branch}:refs/remotes/origin/{base_branch}",
+            timeout=120,
+        )
 
         budget_argv, budget_env = self._module_invocation(
             "lu_machinery.review.record_cf_verdict",
@@ -3564,7 +3569,7 @@ class Cut:
                     f"review {outcome.review_status} (custody={outcome.custody_status})"
                 )
         except (CutError, OSError, RuntimeError, subprocess.SubprocessError, ValueError) as exc:
-            detail = (str(exc) or type(exc).__name__).splitlines()[0][:240]
+            detail = (str(exc) or type(exc).__name__).splitlines()[0][:512]
             self.review_outcomes[kind] = f"FAILED: {detail}"
             self.say(f"automatic review dispatch for {kind} PR {repo_spec}#{pr_number} FAILED: {detail}")
 
