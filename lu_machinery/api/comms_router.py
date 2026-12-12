@@ -880,7 +880,7 @@ async def refresh_panel_metrics_periodically(ctx: MonitorContext) -> None:
 @router.get("/v1/metrics")
 async def comms_v1_metrics(ctx: MonitorContext = Depends(get_ctx), include_agent_success: bool = False) -> JSONResponse:
     """Local durable metrics, cached for 30 s; warm reads never wait for a scan."""
-    key = await asyncio.to_thread(_metrics_cache_key, ctx, include_agent_success)
+    key = _metrics_cache_key(ctx, include_agent_success)
 
     def compute() -> tuple[str, dict]:
         return _collect_panel_metrics(ctx, include_agent_success)

@@ -751,16 +751,14 @@ try {
 
 def _swr_app(monkeypatch, tmp_path, handler_factory, *, ttl: float = 10.0, vary: tuple[str, ...] = ()):
     """A one-route app on ``state_helpers.swr_route`` with a fake cache clock."""
-    from types import SimpleNamespace
-
     from fastapi import APIRouter, Depends, FastAPI
 
     from lu_machinery.api import state_helpers
-    from lu_machinery.api.monitor_context import MonitorRuntime
+    from lu_machinery.api.monitor_context import fixture_context
 
     now = [1000.0]
     monkeypatch.setattr(state_helpers, "_ttl_clock", lambda: now[0])
-    ctx = SimpleNamespace(roots=SimpleNamespace(project_root=tmp_path), runtime=MonitorRuntime())
+    ctx = fixture_context(tmp_path)
     router = APIRouter()
     router.get("/probe")(state_helpers.swr_route("probe", ttl, vary=vary)(handler_factory(Depends(lambda: ctx))))
     probe_app = FastAPI()
@@ -865,16 +863,14 @@ def test_swr_route_caches_only_default_or_varied_parameters(monkeypatch, tmp_pat
     assert len(calls) == 4
 
 
-def test_swr_route_cached_hit_ignores_saturated_default_executor(tmp_path):
-    """Defect class: cached routes wait for a saturated executor or mix cache scopes."""
+def test_swr_route_cached_hit_needs_no_executor_for_a_new_context(tmp_path, monkeypatch):
+    """Defect class: a warm snapshot lookup waits for a cache-key executor hop or uses another cache scope."""
     import asyncio
-    import concurrent.futures
-    import threading
-    from types import SimpleNamespace
+    from dataclasses import replace
 
     from fastapi import Response
 
-    from lu_machinery.api.monitor_context import MonitorRuntime
+    from lu_machinery.api.monitor_context import MonitorRuntime, fixture_context
     from lu_machinery.api.state_helpers import swr_route
 
     calls = []
@@ -885,39 +881,25 @@ def test_swr_route_cached_hit_ignores_saturated_default_executor(tmp_path):
         return str(ctx.roots.project_root), choice
 
     async def exercise():
-        loop = asyncio.get_running_loop()
-        executor = concurrent.futures.ThreadPoolExecutor(max_workers=1)
-        loop.set_default_executor(executor)
-        release = threading.Event()
-        started = threading.Event()
-        contexts = [
-            SimpleNamespace(roots=SimpleNamespace(project_root=tmp_path / name), runtime=MonitorRuntime())
-            for name in ("one", "two")
-        ]
+        contexts = [fixture_context(tmp_path / name) for name in ("one", "two")]
         combinations = [(contexts[0], "a"), (contexts[0], "b"), (contexts[1], "a")]
-        blocked = None
-        try:
+        for ctx, choice in combinations:
+            assert await route(ctx=ctx, choice=choice, _swr_response=Response()) == (
+                str(ctx.roots.project_root), choice
+            )
+
+        def unexpected_executor(*_args, **_kwargs):
+            pytest.fail("cached route submitted work to an executor")
+
+        with monkeypatch.context() as patched:
+            patched.setattr(asyncio.get_running_loop(), "run_in_executor", unexpected_executor)
             for ctx, choice in combinations:
-                assert await route(ctx=ctx, choice=choice, _swr_response=Response()) == (
+                # The snapshot is warm even when this runtime has never computed a route key.
+                fresh_context = replace(ctx, runtime=MonitorRuntime())
+                assert await route(ctx=fresh_context, choice=choice, _swr_response=Response()) == (
                     str(ctx.roots.project_root), choice
                 )
-
-            def block_worker():
-                started.set()
-                release.wait(timeout=5)
-
-            blocked = loop.run_in_executor(None, block_worker)
-            assert started.wait(1)
-            for ctx, choice in combinations:
-                assert await asyncio.wait_for(
-                    route(ctx=ctx, choice=choice, _swr_response=Response()), timeout=0.5
-                ) == (str(ctx.roots.project_root), choice)
-            assert len(calls) == len(combinations)
-        finally:
-            release.set()
-            if blocked is not None:
-                await blocked
-            executor.shutdown(wait=True)
+        assert len(calls) == len(combinations)
 
     asyncio.run(exercise())
 

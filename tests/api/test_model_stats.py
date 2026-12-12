@@ -1038,8 +1038,7 @@ def test_page_buckets_unknown_labels_before_grouping(tmp_path, monkeypatch):
     landing = stats.Landing(task_ids={"w0", "w10", "known0"})
     landing.by_repository.update({"public": 1, repo: 2, "second-repository.example.invalid": 3})
     snapshot = stats.collect(batch_state, tmp_path, NOW, landing=landing)
-    ctx = SimpleNamespace(roots=SimpleNamespace(project_root=tmp_path, batch_state_dir=batch_state,
-                                                live_repo_root=tmp_path))
+    ctx = fixture_context(tmp_path).with_roots(batch_state_dir=batch_state)
     monkeypatch.setattr(stats, "_compute", lambda _ctx: lambda: snapshot)
     app = FastAPI()
     app.include_router(stats.router, prefix="/api/fleet/model-stats")
@@ -1130,8 +1129,7 @@ def _leaky_snapshot(tmp_path: Path) -> dict:
 
 
 def _serve(snapshot: dict, tmp_path: Path, monkeypatch) -> TestClient:
-    ctx = SimpleNamespace(roots=SimpleNamespace(project_root=tmp_path, batch_state_dir=tmp_path / "batch_state",
-                                                live_repo_root=tmp_path))
+    ctx = fixture_context(tmp_path).with_roots(batch_state_dir=tmp_path / "batch_state")
     monkeypatch.setattr(stats, "_compute", lambda _ctx: lambda: snapshot)
     app = FastAPI()
     app.include_router(stats.router, prefix="/api/fleet/model-stats")
@@ -1949,8 +1947,7 @@ def test_cold_request_waits_for_the_collect_instead_of_a_poll(tmp_path, monkeypa
 
     monkeypatch.setattr(stats, "collect", fake_collect)
     monkeypatch.setattr(stats, "_cold_wait_seconds", lambda: None)
-    ctx = SimpleNamespace(roots=SimpleNamespace(project_root=tmp_path, batch_state_dir=tmp_path,
-                                                live_repo_root=tmp_path))
+    ctx = fixture_context(tmp_path).with_roots(batch_state_dir=tmp_path)
     full_key = stats._cache_key(ctx)
     app = FastAPI()
     app.include_router(stats.router, prefix="/model-stats")
