@@ -33,19 +33,6 @@
     if (typeof label !== "string" || !label) return label ?? null;
     return Object.hasOwn(GEMINI_POOL_LABELS, label) ? GEMINI_POOL_LABELS[label] : label;
   }
-  const PROJECT_DISPLAY_NAMES = Object.freeze({
-    public: "Learn Ukrainian",
-    "kube-dojo": "KubeDojo",
-    machinery: "Machinery",
-  });
-  const PROJECT_LOCAL_DISPLAY_NAMES = Object.freeze({
-    "learn-ukrainian": "Learn Ukrainian",
-    "learn-ukrainian.github.io": "Learn Ukrainian",
-    "kube-dojo": "KubeDojo",
-    "kube-dojo.github.io": "KubeDojo",
-    machinery: "Machinery",
-  });
-
   // The page navigation is rendered by the server from the page contracts (main.py), so it is
   // in the HTML before this script runs.
 
@@ -129,7 +116,8 @@
 
   // ---- Needs the owner (#1753): shown first on every page that loads this script ----
 
-  const OWNER_WAITS_URL = "/api/state/owner-waits/v1";
+  const OWNER_WAITS_URL = "/api/state/owner-waits/v1?view=monitor";
+  let latestOwnerWaitReading = null;
   const GITHUB_ISSUE_URL = /^https:\/\/github\.com\/[A-Za-z0-9-]{1,39}\/[A-Za-z0-9._-]{1,100}\/issues\/[1-9][0-9]{0,9}$/;
 
   function ownerWaitBlocks(blocks) {
@@ -144,6 +132,7 @@
     }
     const hidden = Number.isInteger(blocks.private_count) && blocks.private_count > 0 ? blocks.private_count : 0;
     if (hidden) parts.push(`${hidden} private`);
+    if (Number.isInteger(blocks.withheld_count) && blocks.withheld_count > 0) parts.push("Details withheld");
     return parts.length ? parts.join(", ") : "Details withheld";
   }
 
@@ -303,6 +292,7 @@
       } finally {
         busy = false;
       }
+      latestOwnerWaitReading = latest;
       paint();
     }
     load();
@@ -688,18 +678,9 @@
         ? `Private project ${privateIndex}`
         : "Private project";
     }
-    if (typeof repo.key === "string" && Object.hasOwn(PROJECT_DISPLAY_NAMES, repo.key)) {
-      return PROJECT_DISPLAY_NAMES[repo.key];
-    }
-    if (typeof repo.name === "string" && repo.name.trim()) {
-      const cleaned = repo.name.trim();
-      const lowered = cleaned.toLowerCase();
-      return Object.hasOwn(PROJECT_LOCAL_DISPLAY_NAMES, lowered) ? PROJECT_LOCAL_DISPLAY_NAMES[lowered] : cleaned;
-    }
+    if (typeof repo.name === "string" && repo.name.trim()) return repo.name.trim();
     if (typeof repo.repository === "string" && repo.repository.trim()) {
-      const short = repo.repository.includes("/") ? repo.repository.split("/").pop() : repo.repository;
-      const lowered = short.toLowerCase();
-      return Object.hasOwn(PROJECT_LOCAL_DISPLAY_NAMES, lowered) ? PROJECT_LOCAL_DISPLAY_NAMES[lowered] : short;
+      return repo.repository.split("/").pop();
     }
     return typeof repo.key === "string" && repo.key.trim() ? repo.key.trim() : "Unknown project";
   }
@@ -707,6 +688,7 @@
   function projectAnchorId(repo, index = 0) {
     const fallback = `repo-${index + 1}`;
     if (!repo || typeof repo !== "object") return `project-${fallback}`;
+    if (repo.monitor_key) return `project-${repo.monitor_key}`;
     if (repo.private) {
       if (repo.key === "infra-private") return "project-infra-private";
       return `project-private-${index + 1}`;
@@ -717,6 +699,18 @@
       || fallback;
     const cleaned = String(raw).toLowerCase().replace(/[^a-z0-9_-]+/g, "-").replace(/^-+|-+$/g, "");
     return `project-${cleaned || fallback}`;
+  }
+
+  function monitorCatalogNotice(monitor) {
+    return monitor?.status === "configuration_error"
+      ? '<p class="warn">Project configuration unavailable (' + escapeHtml(monitor.reason) + ").</p>"
+      : "";
+  }
+
+  function projectAccent(project, className = "") {
+    if (!/^#[\da-f]{6}$/i.test(project?.accent ?? "")) return className ? ` class="${escapeHtml(className)}"` : "";
+    const classes = className ? `${className} monitor-project-accent` : "monitor-project-accent";
+    return ` class="${escapeHtml(classes)}" style="--project-accent:${project.accent}"`;
   }
 
   function repoCoverageIncomplete(repo) {
@@ -745,6 +739,7 @@
     const snapState = normalizedState(state ?? (readingOrData && Object.hasOwn(readingOrData, "state") ? readingOrData.state : null));
     if (!data || data.status !== "ok" || snapState === "unavailable") return true;
     const repos = Array.isArray(data.repositories) ? data.repositories : null;
+    if (data.coverage_partial && !repos?.length) return true;
     return Boolean(repos && repos.length > 0 && !repos.some(repo => repo && repo.status === "ok"));
   }
 
@@ -766,11 +761,13 @@
     if (ageUnknown) caveats.push("age unknown");
     if (unbounded) caveats.push("freshness unknown");
     if (partial) caveats.push("a repository is unknown");
+    else if (prs.coverage_partial) caveats.push("coverage incomplete");
     if (truncated) caveats.push("not all PRs listed");
     const parens = ageText ? [ageText, ...caveats] : caveats;
     const openWord = open === 1 ? "open PR" : "open PRs";
     const suffix = parens.length ? ` (${parens.join(", ")})` : "";
-    return [chip(href, open, `${openWord}, ${queued} queued${suffix}`, caveats.length ? "warn" : "")];
+    return [chip(href, prs.coverage_partial && open === 0 ? "?" : open,
+      `${openWord}, ${queued} queued${suffix}`, caveats.length ? "warn" : "")];
   }
 
   // ---- Panel age: one helper for every page ----
@@ -1261,6 +1258,7 @@
     loadVersion,
     ownerWaitReading,
     ownerWaitClocks,
+    latestOwnerWaitReading: () => latestOwnerWaitReading,
     renderOwnerWait,
     mountOwnerWaits,
     fetchJson,
@@ -1303,12 +1301,15 @@
     prLink,
     projectDisplayName,
     projectAnchorId,
+    monitorCatalogNotice,
+    projectAccent,
     repoCoverageIncomplete,
     repoOpenCount,
     prChips,
     snapshotClockStamp,
     panelAgeSeconds,
     panelBoundSeconds,
+    panelFreshness,
     prSnapshotState,
     prSnapshotFresh,
     prSnapshotExpired,

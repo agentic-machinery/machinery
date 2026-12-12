@@ -31,6 +31,7 @@ from fastapi import APIRouter, Depends, HTTPException, Response
 from fastapi.responses import JSONResponse
 from pydantic import AfterValidator, BaseModel
 
+from lu_machinery.api.config import monitor_projects
 from lu_machinery.common import github_client, json_depth
 from lu_machinery.common.git_context import sanitized_git_env
 from lu_machinery.common.task_store_paths import read_cached_task_record
@@ -1931,7 +1932,7 @@ async def refresh_pull_requests_periodically(ctx: MonitorContext) -> None:
 
 
 @router.get("/pull-requests")
-async def pull_requests(ctx: MonitorContext = Depends(get_ctx)) -> JSONResponse:
+async def pull_requests(ctx: MonitorContext = Depends(get_ctx), view: str | None = None) -> JSONResponse:
     """Open PRs, CI rollup, cross-family review status and merge-queue position per fleet repository.
 
     One GraphQL call refreshed at most every two minutes. An expired reading is
@@ -1963,6 +1964,13 @@ async def pull_requests(ctx: MonitorContext = Depends(get_ctx)) -> JSONResponse:
     raw_repositories = payload.get("repositories")
     rows = raw_repositories if isinstance(raw_repositories, list) else []
     usable = [repo for repo in rows if isinstance(repo, dict) and repo.get("status") == "ok"]
+    if view == "monitor":
+        monitor = await asyncio.to_thread(monitor_projects)
+        visible = monitor.repository_rows(rows, "pull_requests")
+        incomplete = len(usable) != len(rows) or monitor.reason is not None
+        payload = {**payload, "repositories": visible, "monitor": monitor.catalog(), "coverage_partial": incomplete}
+        rows = visible
+        usable = [repo for repo in visible if repo.get("status") == "ok"]
     return JSONResponse(content=payload, headers=panel_values.snapshot_headers(
         # Periodic 120 s background refresh keeps stored age within the TTL;
         # allow two 30 s page cycles and collection/HTTP margin in the bound.

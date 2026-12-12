@@ -374,7 +374,8 @@ ROUTE_CONTRACTS: tuple[RouteContract, ...] = (
         "Context-owned snapshot of task JSON and process liveness, warmed during startup.",
         "One background writer waits 5 seconds between collections. Snapshot headers expose age including collection time, a 60-second bound and fresh/stale state. Before the first successful collection: 503, unknown age, Retry-After 2. A read that wakes the writer waits up to 2 seconds for a fresh dispatch inventory, then can return the last observation with its true age.",
         ("index.html", "fleet.html", "agents"),
-        "Active view of /api/delegate/tasks.",
+        "Active view of /api/delegate/tasks. The opt-in view=monitor shows worker activity without repository "
+        "or task identifiers.",
         "Observation can lag by the refresh delay plus collection time; inspect the age header.",
         "keep",
     ),
@@ -648,7 +649,8 @@ ROUTE_CONTRACTS: tuple[RouteContract, ...] = (
         "evidence) fail closed and return aggregate counts only for milestones and history: titles, descriptions, "
         "dates, issue details, URLs, and recent merges are withheld.",
         "medium if a stale, partial, or uncovered collection is mistaken for complete live progress",
-        "keep as the projects and milestones progress and history reading",
+        "Keep as the projects and milestones progress and history reading. The opt-in view=monitor adds the ordered "
+        "public project catalog even when pending, applies presentation visibility, and reports typed configuration errors.",
         response_schema_version="milestones.v1",
     ),
     RouteContract(
@@ -658,10 +660,11 @@ ROUTE_CONTRACTS: tuple[RouteContract, ...] = (
         "Loopback-only project journal: newest-first operator-facing decisions, merges, and operational events per project.",
         "Read-only subprocess seam to the driver-state CLI configured by LU_DRIVER_STATE_CLI (`journal list --json`); never imports control_plane_pg.",
         "Bounded 15 s cache of available responses for bucketed offset-0 queries (keyed by CLI metadata stamp and filter tuple, Cache-Control: no-store, age in X-Snapshot-Age-S); arbitrary RFC3339 since, after_id, or non-zero offset reads live with bounded timeout. Unavailable CLI, DB, or invalid CLI payload is never cached and returns typed availability with entries [] and total null.",
-        ("journal.html", "operators"),
+        ("journal.html", "projects.html", "operators"),
         "Complements Fleet Comms deliveries and driver-state handoffs with an append-only plain-English project log.",
         "low; uses the shared local body-read guard (loopback listener and peer, exact Host/Origin, Sec-Fetch-Site in {same-origin, none}, no Forwarded/X-Forwarded-* headers), read-only, no-store",
-        "keep as the local journal read contract",
+        "Keep as the local journal read contract. The opt-in view=monitor accepts configured project keys and "
+        "projects public entries and labels. The paging cursor stays usable when a visible total is unavailable.",
         locality="cluster_authoritative",
         mutates=False,
         response_schema_version="journal.v1",
@@ -701,7 +704,8 @@ ROUTE_CONTRACTS: tuple[RouteContract, ...] = (
         "Oldest decision and full list on Monitor home, compact section on other Monitor pages, via one shared refresh. "
         "Only a fresh complete empty reading says no waits; other states keep the last confirmed waits.",
         "low; uses the shared local body-read guard (403 is shown as not permitted), read-only, no-store. The "
-        "projection is allowlisted: summaries are checked at write time, private-repository refs become a count.",
+        "projection is allowlisted: summaries are checked at write time, private-repository refs become a count. "
+        "The opt-in view=monitor associates only confirmed public blocked references with selected project sources.",
         "keep as the owner-wait read contract",
         locality="cluster_authoritative",
         mutates=False,
@@ -760,7 +764,8 @@ ROUTE_CONTRACTS: tuple[RouteContract, ...] = (
         "Ready-now requires an explicit path list in the card's scope. Files may use an extension and directories "
         "may use a trailing slash. The ./ prefix explicitly marks a repository-relative path.",
         "medium if incomplete inputs are mistaken for complete planning data",
-        "keep as a read-only planning view",
+        "Keep as a read-only planning view. The opt-in view=monitor keeps global coverage and demand, withholds hidden "
+        "repository references, and annotates exact public references for projects selecting planning.",
         response_schema_version="model-planning.v1",
     ),
     RouteContract(
@@ -770,10 +775,11 @@ ROUTE_CONTRACTS: tuple[RouteContract, ...] = (
         "Open pull requests and project status for every repository in the fleet registry: number, draft, age, CI rollup, cross-family review status and merge-queue position, plus per project the default-branch CI result, the lu-machinery version in the uv.lock at the default branch head (self for machinery; unknown when the lock is missing, cut short, malformed or has no single lu-machinery entry), and the count of live workers.",
         "One GitHub GraphQL read through the shared GitHub client over every registry repository, and the local live-worker snapshot for the worker counts.",
         "Startup warmup and a shared 120-second cache kept warm by a periodic 120-second background refresh (plus on-demand refresh if expired). The 210-second display bound allows two 30-second page cycles plus collection/HTTP margin without extra GitHub reads. Age, bound and state are exposed in snapshot headers. A failed read is unknown, never an empty list: an unreadable project stays listed with status unknown, a reason and unknown_since (the first consecutive failed reading since this Monitor started), and one unreadable project never hides the others.",
-        ("index.html", "pull-requests.html", "fleet.html", "operators"),
+        ("index.html", "pull-requests.html", "projects.html", "fleet.html", "operators"),
         "A private repository returns counts and states only: PR numbers, links and creation times, titles, branch names and the lu-machinery pin are withheld.",
         "medium if a two-minute-old queue position is read as live",
-        "keep as the pull-requests and overview merge-queue reading",
+        "Keep as the pull-requests and overview merge-queue reading. The opt-in view=monitor uses configured public "
+        "labels and omits hidden repository groups, including empty groups.",
     ),
     RouteContract(
         "/api/git",
@@ -972,7 +978,9 @@ PAGE_CONTRACTS: tuple[PageContract, ...] = (
         "index.html",
         "/machinery",
         "Machinery overview: firing alerts and Alertmanager heartbeat, unspent subscription headroom per pool, live working agents, a compact Projects progress card per registry project (first attention-worthy goal, done/total counts, blocker or stale status, and link to /projects), and merge queue status with per-repository open PRs, default-branch CI, and live workers across fleet repositories.",
-        "GET /api/ops/v1/alerts, /api/runtime/subscriptions, /api/runtime/logins, /api/delegate/active, /api/milestones, /api/fleet/model-stats/planning, and /api/git/pull-requests.",
+        "GET /api/ops/v1/alerts, /api/ops/v1/disk, /api/runtime/subscriptions, and /api/runtime/logins. "
+        "GET /api/delegate/active, /api/milestones, /api/fleet/model-stats/planning, and /api/git/pull-requests "
+        "with view=monitor.",
         "HTTP reads every 30 seconds; the header shows one honest 'as of' observation time derived from server snapshot ages, and a local one-second clock advances ages and marks any stale or unavailable panel in plain English. No model calls or agent polling.",
         ("humans", "operators"),
         "The machinery overview; area pages carry the full per-area tables and product pages belong to the product.",
@@ -988,7 +996,8 @@ PAGE_CONTRACTS: tuple[PageContract, ...] = (
         "overdue and blocked work first, stale-data warnings, a 14-day completed UTC activity strip (issues closed and "
         "PRs merged in CSS bars with accessible daily counts), up to three recent public merges, and planning details below; "
         "private repositories show counts only.",
-        "GET /api/milestones (including its hourly history key) and GET /api/fleet/model-stats/planning.",
+        "GET /api/milestones and GET /api/fleet/model-stats/planning with view=monitor. A selected project requests "
+        "GET /api/journal or GET /api/git/pull-requests with view=monitor when configured for those sources.",
         "HTTP reads every 30 seconds against the 300-second shared GitHub milestones cache (420-second display bound), "
         "its hourly / UTC-day-rollover history cache (5400-second bound), and the 300-second planning issue snapshot "
         "(420-second bound); stale, partial, or uncovered readings are marked explicitly and never shown as zero.",

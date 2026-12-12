@@ -72,6 +72,7 @@ const {
   readingState, windowLeft, resetsInSeconds, headroomCell, displayAgent, poolDisplayLabel, taskAccountPool, readingCell, signInCell,
   liveAccounts, summarizeSubscriptions, subscriptionChips,
   ciLabel, reviewLabel, prLink, projectDisplayName, projectAnchorId,
+  monitorCatalogNotice, projectAccent,
   repoCoverageIncomplete, repoOpenCount, prChips, panelAgeSeconds, panelBoundSeconds,
   prSnapshotState, fetchJson, snapshotClockStamp, createPanelRunner,
 } = Machinery;
@@ -293,12 +294,10 @@ function renderWorkingNow(active) {
       text(displayAgent(task.agent) || "unknown"),
       text(task.observed_model || task.model || null),
       text(taskAccountPool(task)),
-      text(task.repo || null),
       text(ageVal, ageCls),
-      text(task.task_id || null),
     ];
   });
-  return table(["Agent", "Model", "Account / pool", "Repo", "Age", "Task ID"], rows, true);
+  return table(["Agent", "Model", "Account / pool", "Age"], rows, true);
 }
 
 function renderQueueSummary(prs, prState = null, ageS = null) {
@@ -377,7 +376,7 @@ function renderQueueSummary(prs, prState = null, ageS = null) {
       ]);
     }
   }
-  const incomplete = repos.length === 0 || unknownRepos > 0 || truncatedRepos > 0;
+  const incomplete = repos.length === 0 || unknownRepos > 0 || truncatedRepos > 0 || prs.coverage_partial;
   const expiredNote = expired
     ? `<p class="warn">Pull request data is stale${ageText ? ` (${escapeHtml(ageText)})` : ""}; counts, queue positions, and default-branch CI below may be out of date.</p>`
     : ageUnknown
@@ -431,7 +430,7 @@ function renderQueueSummary(prs, prState = null, ageS = null) {
   const workerNote = typeof unattributed === "number" && unattributed > 0
     ? `<p class="muted">${escapeHtml(`${unattributed} live worker${unattributed === 1 ? "" : "s"} not counted above: no repository, or one outside the registry.`)}</p>`
     : "";
-  return expiredNote
+  return monitorCatalogNotice(prs.monitor) + expiredNote
     + `<div class="summary-stats">${stats.join("")}</div>`
     + queueBlock
     + "<h3>By repository</h3>"
@@ -442,7 +441,7 @@ function renderQueueSummary(prs, prState = null, ageS = null) {
 // Compact Projects progress card: one line per visible project with a project link, its first
 // attention-worthy goal, its done/total text, and a short blocker or stale label.
 const PROJECTS_STALE_AFTER_S = 420;
-const OVERVIEW_PLANNING_URL = "/api/fleet/model-stats/planning";
+const OVERVIEW_PLANNING_URL = "/api/fleet/model-stats/planning?view=monitor";
 const OVERVIEW_DAY_MS = 86400000;
 
 function overviewIsNonNegInt(value) {
@@ -555,23 +554,57 @@ function pickAttentionGoal(repo, expired, plan, now) {
   return scored[0];
 }
 
-function renderProjects(data, msFresh = null, planning = null, planningReading = null, now = Date.now()) {
+function overviewProjectSourceValues(monitor, planning, prReading, now) {
+  const counts = new Map();
+  for (const project of monitor?.projects ?? []) {
+    const values = [];
+    if (project.sources.includes("pull_requests") && prSnapshotState(prReading, now).status === "fresh") {
+      const pr = prReading.data.repositories?.find(repo => repo.project_key === project.key);
+      if (pr?.status === "ok" && overviewIsNonNegInt(pr.open_total)) values.push(`${pr.open_total} open PRs`);
+    }
+    if (project.sources.includes("planning") && planning?.usable
+      && planning.issues?.covered_project_keys?.includes(project.key)) {
+      const blocked = planning.issues.blocked.filter(row => row.project_key === project.key).length;
+      values.push(`${blocked} blocked issues`);
+    }
+    const sample = Machinery.latestOwnerWaitReading();
+    if (project.sources.includes("owner_waits") && sample && Machinery.ownerWaitClocks(sample, now).state === "fresh"
+      && sample.reading.data.covered_project_keys?.includes(project.key)) {
+      const waits = sample.items.filter(item => item.blocks.public.some(ref => ref.project_key === project.key)).length;
+      values.push(`${waits} linked owner waits`);
+    }
+    counts.set(project.key, values.join(" · "));
+  }
+  return counts;
+}
+
+function renderProjects(data, msFresh = null, planning = null, planningReading = null, now = Date.now(), sourceValues = null) {
   if (!data || typeof data !== "object") return unknown("project milestones unavailable");
-  if (data.status === "pending") return '<p class="muted">Loading projects…</p>';
+  if (data.status === "pending" && !data.monitor) return '<p class="muted">Loading projects…</p>';
   const repos = Array.isArray(data.repositories) ? data.repositories.filter(repo => repo && typeof repo === "object") : [];
-  if (!repos.length) return unknown(data.reason || "no projects reported");
+  if (!repos.length && !data.monitor) return unknown(data.reason || "no projects reported");
+  const catalog = Array.isArray(data.monitor?.projects) ? data.monitor.projects : [];
+  const projects = new Map(catalog.map(project => [project.key, project]));
   const fresh = msFresh ?? overviewMilestoneState(data, null, now);
   const plan = overviewPlanningSummary(planning, planningReading, now);
+  const values = sourceValues ?? overviewProjectSourceValues(data.monitor, {...plan, issues: planning?.issues}, null, now);
   const nonInfraPrivateCount = repos.filter(r => r.private && r.key !== "infra-private").length;
   let otherPrivateSeen = 0;
 
-  const rows = repos.map((repo, index) => {
+  const row = (repo, index) => {
     const isPrivate = Boolean(repo.private);
     const privateIdx = isPrivate && repo.key !== "infra-private"
       ? (otherPrivateSeen += 1, nonInfraPrivateCount > 1 ? otherPrivateSeen : null)
       : null;
     const name = projectDisplayName(repo, privateIdx);
     const href = `/projects#${projectAnchorId(repo, index)}`;
+    const project = projects.get(repo.monitor_key);
+    const link = `<a${projectAccent(project, "overview-project-link")} href="${escapeHtml(href)}">${escapeHtml(name)}</a>`;
+    if (project && !project.sources.includes("milestones")) {
+      const value = values.get(project.key);
+      return `<li class="overview-project-row">${link}`
+        + (value ? `<span>${escapeHtml(value)}</span>` : '<span class="warn">Reading unknown</span>') + "</li>";
+    }
     const readable = repo.status === "ok" || repo.status === "partial";
     const expired = fresh.stale || Boolean(repo.stale)
       || (overviewIsFiniteNonNeg(repo.age_seconds) && (repo.age_seconds + fresh.elapsedS) > PROJECTS_STALE_AFTER_S);
@@ -582,12 +615,13 @@ function renderProjects(data, msFresh = null, planning = null, planningReading =
     if (!readable) {
       const reason = repo.reason ? String(repo.reason).replaceAll("_", " ") : "unavailable";
       return `<li class="overview-project-row">`
-        + `<div class="overview-project-main"><a class="overview-project-link" href="${escapeHtml(href)}">${escapeHtml(name)}</a></div>`
+        + `<div class="overview-project-main">${link}</div>`
         + `<div class="overview-project-right"><span class="warn">${escapeHtml(reason)}</span></div>`
         + `</li>`;
     }
 
-    const goal = pickAttentionGoal(repo, expired, plan, now);
+    const goal = pickAttentionGoal(repo, expired,
+      project && !project.sources.includes("planning") ? {...plan, usable: false} : plan, now);
     if (!goal) {
       const statusHtml = expired
         ? `<span class="warn">stale${ageText ? ` (${escapeHtml(ageText)})` : ""}</span>`
@@ -595,7 +629,7 @@ function renderProjects(data, msFresh = null, planning = null, planningReading =
           ? '<span class="warn">partial</span>'
           : '<span class="muted">No open goals</span>';
       return `<li class="overview-project-row">`
-        + `<div class="overview-project-main"><a class="overview-project-link" href="${escapeHtml(href)}">${escapeHtml(name)}</a></div>`
+        + `<div class="overview-project-main">${link}</div>`
         + `<div class="overview-project-right">${statusHtml}</div>`
         + `</li>`;
     }
@@ -643,18 +677,32 @@ function renderProjects(data, msFresh = null, planning = null, planningReading =
 
     return `<li class="overview-project-row">`
       + `<div class="overview-project-main">`
-      + `<a class="overview-project-link" href="${escapeHtml(href)}">${escapeHtml(name)}</a>`
+      + link
       + `<span class="overview-project-goal">${escapeHtml(goal.title)}</span>`
       + `</div>`
       + `<div class="overview-project-right">${countHtml}${labelHtml}</div>`
       + `</li>`;
-  });
+  };
 
-  return `<ul class="overview-projects-list">${rows.join("")}</ul>`;
+  const list = rows => `<ul class="overview-projects-list">${rows.join("")}</ul>`;
+  if (!data.monitor) return list(repos.map(row));
+  const named = repos.filter(repo => projects.has(repo.monitor_key));
+  const other = repos.map((repo, index) => projects.has(repo.monitor_key) ? "" : row(repo, index)).filter(Boolean);
+  const notice = monitorCatalogNotice(data.monitor);
+  const empty = notice ? "" : '<p class="muted">No named projects configured.</p>';
+  const more = named.length > 6 ? `<p><a href="/projects">All ${named.length} projects</a></p>` : "";
+  return notice + (named.length ? list(named.slice(0, 6).map(row)) + more : empty)
+    + (other.length ? "<h3>Other repositories</h3>" + list(other) : "");
 }
 
 let overviewPlanning = null;
 let overviewPlanningReading = null;
+
+function currentProjectSourceValues(monitor, now) {
+  const plan = overviewPlanningSummary(overviewPlanning, overviewPlanningReading, now);
+  const pr = PANELS.find(panel => panel.id === "prs").readings?.[0];
+  return overviewProjectSourceValues(monitor, {...plan, issues: overviewPlanning?.issues}, pr, now);
+}
 
 function loadOverviewPlanning() {
   fetchJson(OVERVIEW_PLANNING_URL).then(reading => {
@@ -665,7 +713,8 @@ function loadOverviewPlanning() {
       const box = document.getElementById("projects-content");
       const now = Date.now();
       const fresh = overviewMilestoneState(runner.latest.projects, panel.readings?.[0], now);
-      if (box) box.innerHTML = renderProjects(runner.latest.projects, fresh, overviewPlanning, overviewPlanningReading, now);
+      if (box) box.innerHTML = renderProjects(runner.latest.projects, fresh, overviewPlanning, overviewPlanningReading, now,
+        currentProjectSourceValues(runner.latest.projects.monitor, now));
     }
   }).catch(() => {
     overviewPlanning = null;
@@ -707,13 +756,13 @@ const PANELS = [
   {
     id: "working",
     label: "Working now",
-    urls: ["/api/delegate/active"],
+    urls: ["/api/delegate/active?view=monitor"],
     render: renderWorkingNow,
   },
   {
     id: "prs",
     label: "Merge queue",
-    urls: ["/api/git/pull-requests"],
+    urls: ["/api/git/pull-requests?view=monitor"],
     withReadings: true,
     render: (prs, readings, now) => renderQueueSummary(prs, prSnapshotState(readings?.[0], now).status, panelAgeSeconds(readings?.[0], now)),
     onData: (_data, latest, readings, now) => {
@@ -741,14 +790,16 @@ const PANELS = [
   {
     id: "projects",
     label: "Projects",
-    urls: ["/api/milestones"],
+    urls: ["/api/milestones?view=monitor"],
     withReadings: true,
-    render: (ms, readings, now) => renderProjects(ms, overviewMilestoneState(ms, readings?.[0], now), overviewPlanning, overviewPlanningReading, now),
+    render: (ms, readings, now) => renderProjects(ms, overviewMilestoneState(ms, readings?.[0], now),
+      overviewPlanning, overviewPlanningReading, now, currentProjectSourceValues(ms.monitor, now)),
     onData: (data, latest, readings, now) => {
       const fresh = overviewMilestoneState(data?.[0], readings?.[0], now);
       latest.projectsStale = fresh.stale;
       latest.projectsAgeLabel = plainAge(fresh.ageS);
       latest.projectsPlanUsable = overviewPlanningSummary(overviewPlanning, overviewPlanningReading, now).usable;
+      latest.projectSourceValues = JSON.stringify([...currentProjectSourceValues(data?.[0]?.monitor, now)]);
     },
     onError: latest => { latest.projectsStale = null; latest.projectsAgeLabel = null; latest.projectsPlanUsable = null; },
     onTick: (panel, latest, _updateChips, now) => {
@@ -758,14 +809,18 @@ const PANELS = [
       const fresh = overviewMilestoneState(reading.data, reading, now);
       const nextAgeLabel = plainAge(fresh.ageS);
       const nextPlanUsable = overviewPlanningSummary(overviewPlanning, overviewPlanningReading, now).usable;
+      const sourceValues = currentProjectSourceValues(reading.data.monitor, now);
+      const sourceValuesKey = JSON.stringify([...sourceValues]);
       if (fresh.stale === latest.projectsStale
         && nextPlanUsable === latest.projectsPlanUsable
+        && sourceValuesKey === latest.projectSourceValues
         && (!fresh.stale || nextAgeLabel === latest.projectsAgeLabel)) return;
       latest.projectsStale = fresh.stale;
       latest.projectsAgeLabel = nextAgeLabel;
       latest.projectsPlanUsable = nextPlanUsable;
+      latest.projectSourceValues = sourceValuesKey;
       const box = document.getElementById("projects-content");
-      if (box) box.innerHTML = renderProjects(reading.data, fresh, overviewPlanning, overviewPlanningReading, now);
+      if (box) box.innerHTML = renderProjects(reading.data, fresh, overviewPlanning, overviewPlanningReading, now, sourceValues);
     },
     retry: data => data?.status === "pending",
   },

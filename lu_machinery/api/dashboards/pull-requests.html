@@ -107,11 +107,11 @@ function matchesPrFilter(pr, mode) {
   return true;
 }
 
-function renderSummaryStrip(repos, expired, forceUnavailable = false) {
+function renderSummaryStrip(repos, expired, forceUnavailable = false, forcePartial = false) {
   let openTotal = 0, queued = 0, red = 0, waitingReview = 0;
   let readableRepos = 0;
-  let openIncomplete = false;
-  let rowsIncomplete = false;
+  let openIncomplete = forcePartial;
+  let rowsIncomplete = forcePartial;
   for (const repo of repos) {
     if (!repo || repo.status !== "ok") {
       openIncomplete = true;
@@ -161,11 +161,13 @@ function renderSummaryStrip(repos, expired, forceUnavailable = false) {
 }
 
 function renderPrs(prs, prState = null, filterMode = activePrFilter) {
+  const notice = Machinery.monitorCatalogNotice(prs.monitor)
+    + (prs.coverage_partial ? '<p class="warn">Pull request coverage is incomplete.</p>' : "");
   const repos = Array.isArray(prs.repositories) ? prs.repositories : [];
   // A failed whole read still lists every registered project, each unknown since its first failure.
-  if (prs.status !== "ok" && !repos.length) return renderSummaryStrip([], false, true) + unknown(prs.reason);
+  if (prs.status !== "ok" && !repos.length) return notice + renderSummaryStrip([], false, true) + unknown(prs.reason);
   const allUnknown = repos.length > 0 && !repos.some(repo => repo && repo.status === "ok");
-  const unavailable = prState === "unavailable" || allUnknown;
+  const unavailable = prState === "unavailable" || allUnknown || (prs.coverage_partial && !repos.length);
   const ageUnknown = !unavailable && prState === "unknown";
   const unbounded = !unavailable && prState === "unbounded";
   const expired = !unavailable && !ageUnknown && !unbounded && (prState === "expired" || prState === true);
@@ -179,12 +181,12 @@ function renderPrs(prs, prState = null, filterMode = activePrFilter) {
           ? '<p class="warn">Freshness unknown. The snapshot age is known, and the freshness bound is not, so CI, review, and queue positions are not confirmed as current.</p>'
           : "";
   if (unavailable) {
-    return stateNote + renderSummaryStrip(repos, expired, true) + repos.map(repo => {
+    return notice + stateNote + renderSummaryStrip(repos, expired, true) + repos.map(repo => {
       const reason = repo && repo.status !== "ok" ? repo.reason : "snapshot unavailable";
       return `<h3>${repositoryName(repo)}</h3>` + unreadable(repo, reason);
     }).join("");
   }
-  const summaryStrip = renderSummaryStrip(repos, expired, false);
+  const summaryStrip = renderSummaryStrip(repos, expired, false, prs.coverage_partial);
   const sections = repos.map(repo => {
     const name = repositoryName(repo);
     if (repo?.status !== "ok") return `<h3>${name}</h3>` + unreadable(repo, repo?.reason);
@@ -232,14 +234,15 @@ function renderPrs(prs, prState = null, filterMode = activePrFilter) {
     });
     return title + truncatedNote + table(["PR", "Title", "Age", "State", "CI", "Review", "Queue"], rows);
   }).join("");
-  return stateNote + summaryStrip + (sections || '<p class="muted">No open pull requests.</p>');
+  const empty = prs.coverage_partial ? "No open pull requests reported in the visible rows." : "No open pull requests.";
+  return notice + stateNote + summaryStrip + (sections || `<p class="muted">${empty}</p>`);
 }
 
 const PANELS = [
   {
     id: "prs",
     label: "Pull requests",
-    urls: ["/api/git/pull-requests"],
+    urls: ["/api/git/pull-requests?view=monitor"],
     withReadings: true,
     render: (prs, readings, now) => {
       const st = prSnapshotState(readings?.[0], now).status;
