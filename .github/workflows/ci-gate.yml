@@ -697,8 +697,8 @@ jobs:
   #   the same error (path, error type, span text hash), at most as many times
   #   as recorded; a timeout, an error without spans and any span on an added
   #   or modified line fail. A missing or mismatched baseline or rules
-  #   checkout, unparsable output, any exit other than 0 or 1, and a scan that
-  #   covered no Python file fail closed. Scan errors in untouched files are
+  #   checkout, unparsable output, any exit other than 0 or 1, and a full scan
+  #   that covered no Python file fail closed. Scan errors in untouched files are
   #   warnings. --timeout 30 and --jobs 2 are explicit; --strict is not used
   #   because the checker judges every error.
   # - Exclusions: Semgrep's built-in ignore list applies while the repository
@@ -709,6 +709,8 @@ jobs:
   # - The scanner runs with PYTHONSAFEPATH=1, so no Python module in the
   #   checkout is imported. Suppressions (.semgrepignore, nosemgrep comments)
   #   are repository content and are reviewed in the diff, like this workflow.
+  # - Pull requests with unchanged scanner inputs narrow the scan to changed
+  #   files. Other events and changes to scanner inputs use the full tree.
   sast:
     needs: [main-proof]
     if: always() && !cancelled() && needs.main-proof.outputs.reuse != 'true'
@@ -733,7 +735,7 @@ jobs:
         env:
           SEMGREP_RULES_TOKEN: ${{ github.token }}
           EVENT_NAME: ${{ github.event_name }}
-          PR_BASE: ${{ github.event.pull_request.base.sha }}
+          PR_HEAD: ${{ github.event.pull_request.head.sha }}
           MQ_BASE: ${{ github.event.merge_group.base_sha }}
           PUSH_BASE: ${{ github.event.before }}
         run: |
@@ -742,14 +744,25 @@ jobs:
             echo "::error::Missing token for the Semgrep rules fetch"
             exit 1
           fi
+          mode=()
           case "$EVENT_NAME" in
-            pull_request) base="$PR_BASE" ;;
+            pull_request)
+              # Match the affected-test planner's base-to-tested-merge diff.
+              parents="$(git show -s --format=%P HEAD)"
+              read -r base head extra <<< "$parents"
+              if [[ -z "$base" || -z "$head" || "$head" != "$PR_HEAD" || -n "$extra" ||
+                    "$(git rev-parse HEAD)" != "$GITHUB_SHA" ]]; then
+                echo "::error::Expected the tested PR merge commit and its two parents"
+                exit 1
+              fi
+              mode=(--pull-request)
+              ;;
             merge_group) base="$MQ_BASE" ;;
             push) base="$PUSH_BASE" ;;
             workflow_dispatch) base="" ;;
             *) echo "::error::Unsupported event ${EVENT_NAME}"; exit 1 ;;
           esac
-          bash .github/workflows/semgrep-check.sh "$base"
+          bash .github/workflows/semgrep-check.sh "$base" "${mode[@]}"
 
   # Blocking vulnerability audit of the release inputs, as the source
   # repository's dependency-audit job does it (pip-audit, then npm audit at
@@ -1490,12 +1503,11 @@ jobs:
       contents: read
     uses: ./.github/workflows/tests.yml # zizmor: ignore[self-repository] -- actionlint 1.7.12 does not support $/ syntax.
 
-  # Changed tests, importers, text readers, guards and repo_wide invariants.
-  # The workflow run shows this job's time. merge_group does not run it.
+  # tests.yml requires both the affected-test matrix and the independent
+  # repository invariants job. Both start their work when this call starts.
   pr-affected:
     name: PR changed tests and guards
-    needs: [main-proof]
-    if: always() && !cancelled() && github.event_name == 'pull_request' && needs.main-proof.outputs.reuse != 'true'
+    if: ${{ !cancelled() && github.event_name == 'pull_request' }}
     permissions:
       contents: read
     uses: ./.github/workflows/tests.yml # zizmor: ignore[self-repository] -- actionlint 1.7.12 does not support $/ syntax.
