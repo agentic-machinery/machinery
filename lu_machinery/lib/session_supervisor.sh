@@ -375,6 +375,11 @@ session_supervisor_start_inbox_watch() {
     # and cause the launcher to stop a live provider.
     unset LC_SUPERVISORY_ORIGINAL_ARGS_FD
     exec 214>&- 215<&-
+    if [ "${LC_CODEX_CTO:-0}" = 1 ]; then
+      # The Codex wrapper has only a subscription label and role filename.
+      # Replay verification runs before the watcher spends the wake attempt.
+      export LC_CTO_ACCOUNT LC_CTO_ROLE_FILE LC_CTO_REPLAY_SIGNATURE
+    fi
     if [ "${0##*/}" = start-claude-cto.sh ]; then
       local capture_python
       if capture_python="$(launcher_project_python 2>/dev/null)"; then
@@ -511,6 +516,35 @@ except (supervisor.SupervisorError, UnicodeError):
 ' "$LC_ROOT" "$LC_CTO_SUCCESSOR_WRAPPER" "$0" "$SESSION_SUPERVISOR_PACKAGE.session_supervisor" 2>/dev/null
 }
 
+session_supervisor_codex_cto_signature() {
+  project_python_run "$LU_PYTHON" -c '
+import sys
+from pathlib import Path
+from lu_machinery.session_supervisor import SupervisorError, codex_cto_wrapper_signature
+
+try:
+    print(codex_cto_wrapper_signature(Path(sys.argv[1]), Path(sys.argv[2]), sys.argv[4:], Path(sys.argv[3])))
+except SupervisorError:
+    raise SystemExit(3)
+' "$LC_SESSION_ROOT" "$0" "$CODEX_HOME" "${LC_DRIVER_ORIGINAL_ARGS[@]}"
+}
+
+session_supervisor_codex_cto_match_replay() {
+  local signature
+  if [ -z "${LC_CTO_REPLAY_SIGNATURE:-}" ] \
+    || ! signature="$(session_supervisor_codex_cto_signature)" \
+    || [ "$signature" != "$LC_CTO_REPLAY_SIGNATURE" ]; then
+    printf '%s\n' 'CTO_CODEX_REPLAY_REFUSED: package launch intent changed.' >&2
+    return 3
+  fi
+}
+
+session_supervisor_codex_cto_verify_replay() {
+  session_supervisor_codex_cto_match_replay \
+    && launcher_codex_cto_workspace_check \
+    && launcher_codex_cto_verify_native
+}
+
 session_supervisor_preflight_successor() {
   if [ "${0##*/}" = start-claude-cto.sh ]; then
     LC_CTO_SUCCESSOR_WRAPPER="$HOME/.local/bin/lu-start-cto"
@@ -521,6 +555,14 @@ session_supervisor_preflight_successor() {
       echo 'Error: cto-wrapper-unsupported: executable wrapper and source-equivalent intent required. Predecessor retained.' >&2
       return 3
     fi
+  fi
+  if [ "${LC_CODEX_CTO:-0}" = 1 ]; then
+    session_supervisor_codex_cto_verify_replay || return 3
+  elif [ "$0" = "$SESSION_SUPERVISOR_PACKAGE_DIR/start-codex-cto.sh" ]; then
+    # The watcher's independent preflight sees the captured wrapper arguments,
+    # without the parent shell's route functions or private role content.
+    local LC_DRIVER_ORIGINAL_ARGS=(--account "${LC_CTO_ACCOUNT:-}" --role-file "${LC_CTO_ROLE_FILE:-}")
+    session_supervisor_codex_cto_match_replay || return 3
   fi
   local binary="${LC_DRIVER_PROVIDER_COMMAND:-}" candidate directory
   candidate="${LC_DRIVER_PROVIDER_EXECUTABLE:-}"
@@ -565,6 +607,9 @@ session_supervisor_exec_successor() {
     signature="$(session_supervisor_cto_wrapper_signature)" || return 3
     [ "$signature" = "$LC_CTO_SUCCESSOR_SIGNATURE" ] || return 3
   fi
+  if [ "${LC_CODEX_CTO:-0}" = 1 ]; then
+    session_supervisor_codex_cto_verify_replay || return 3
+  fi
   export SESSION_SUPERVISOR_WAKE_DELIVERY="$LC_SUPERVISORY_DELIVERY"
   export SESSION_SUPERVISOR_WAKE_STREAM="$SESSION_STREAM_ID"
   export LC_SUPERVISORY_PREDECESSOR_GENERATION="${SESSION_STREAM_GENERATION:-}"
@@ -576,6 +621,10 @@ session_supervisor_exec_successor() {
   # Omit a|b so the wrapper retains ownership of its saved-selection policy.
   if [ "${0##*/}" = start-claude-cto.sh ]; then
     exec "$LC_CTO_SUCCESSOR_WRAPPER" --here
+  fi
+  if [ "${LC_CODEX_CTO:-0}" = 1 ]; then
+    export LC_CTO_EXPECTED_REPLAY_SIGNATURE="$LC_CTO_REPLAY_SIGNATURE"
+    exec "$0" "${LC_DRIVER_ORIGINAL_ARGS[@]}"
   fi
   # Other seats replay original argv without the one-shot --force, then make
   # a fresh Monitor TTL/CAS claim through their existing entrypoint: a product

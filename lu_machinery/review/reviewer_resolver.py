@@ -100,6 +100,7 @@ _RECENT_REVIEW_MAX_LINE_BYTES = 1024 * 1024
 _CODE_INFRA_REVIEW_CLASSES = frozenset(
     f"{profile}/{risk}" for profile in VALID_REVIEW_PROFILES for risk in (*VALID_RISKS, "unknown")
 )
+_BROWSER_UNAVAILABLE = "REVIEW_BROWSER_UNAVAILABLE"
 
 
 def _reject_duplicate_members(pairs: list[tuple[str, object]]) -> dict[str, object]:
@@ -1297,6 +1298,14 @@ class ReviewerResolution:
     quorum_rule: str | None = None
 
     @property
+    def reason_code(self) -> str | None:
+        # Typed refusals use a prefix in the existing receipt field. Ordinary
+        # resolutions keep the same serialized fields as historical receipts.
+        if self.fail_closed_reason and self.fail_closed_reason.startswith(f"{_BROWSER_UNAVAILABLE}:"):
+            return _BROWSER_UNAVAILABLE
+        return None
+
+    @property
     def review_scopes(self) -> tuple[CommitReviewScope, ...]:
         return ()
 
@@ -1318,6 +1327,17 @@ _DUAL_FAMILY_QUORUM_RULE = (
     "formal-review-eligible families; whichever family the hidden author actually "
     "was, at least one verdict is necessarily cross-family"
 )
+
+
+def _browser_requirement_refusal(
+    resolution: ReviewerResolution, required: frozenset[str],
+) -> ReviewerResolution:
+    if "browser" not in required:
+        return resolution
+    detail = f"{_BROWSER_UNAVAILABLE}: no eligible review plan satisfies the required browser capability"
+    if resolution.fail_closed_reason:
+        detail = f"{detail}; {resolution.fail_closed_reason}"
+    return replace(resolution, fail_closed_reason=detail)
 
 
 def _health_of(candidate: ReviewerCandidate, health: Mapping[str, str] | None) -> str | None:
@@ -2554,7 +2574,7 @@ def resolve_reviewer(
                 else None
             )
         if quorum_failure is not None:
-            return resolution_type(
+            resolution = resolution_type(
                 selected=None,
                 advisory=tuple(advisory),
                 trace=tuple(trace),
@@ -2564,6 +2584,7 @@ def resolve_reviewer(
                 resolved_risk=risk,
                 fail_closed_reason=quorum_failure,
             )
+            return _browser_requirement_refusal(resolution, inputs.required_capabilities)
         quorum_results: list[CandidateResult] = []
         for _, seat_result, _ in (first, second):
             promoted = replace(seat_result, status="selected")
@@ -2608,7 +2629,7 @@ def resolve_reviewer(
             if item[0].name == inputs.pinned_candidate
         ]
         if not pinned:
-            return resolution_type(
+            resolution = resolution_type(
                 selected=None,
                 advisory=tuple(advisory),
                 trace=tuple(trace),
@@ -2618,6 +2639,7 @@ def resolve_reviewer(
                 resolved_risk=risk,
                 fail_closed_reason=f"explicit reviewer pin {inputs.pinned_candidate!r} failed a hard eligibility gate",
             )
+            return _browser_requirement_refusal(resolution, inputs.required_capabilities)
         candidate, best, selected_rung_index = pinned[0]
         selected = best
     elif eligible_by_fit_and_tier:
@@ -2733,7 +2755,7 @@ def resolve_reviewer(
             + (failure or "; ".join(f"{row.name}: {row.reason or row.status}" for row in trace))
         )
 
-    return resolution_type(
+    resolution = resolution_type(
         selected=selected,
         advisory=tuple(advisory),
         trace=tuple(trace),
@@ -2743,3 +2765,6 @@ def resolve_reviewer(
         resolved_risk=risk,
         fail_closed_reason=failure,
     )
+    if selected is None:
+        return _browser_requirement_refusal(resolution, inputs.required_capabilities)
+    return resolution

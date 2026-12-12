@@ -197,7 +197,16 @@
       "properties": {
         "archive_path": {"type": "string", "minLength": 1, "maxLength": 4096, "pattern": "^/"},
         "sha256": {"type": "string", "pattern": "^sha256:[0-9a-f]{64}$"},
-        "bound_at": {"type": "string", "format": "date-time"}
+        "bound_at": {"type": "string", "format": "date-time"},
+        "pr_replacement": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["predecessor_pr", "reason"],
+          "properties": {
+            "predecessor_pr": {"type": "integer", "minimum": 1},
+            "reason": {"const": "predecessor_closed_unmerged"}
+          }
+        }
       }
     }
   },

@@ -73,7 +73,7 @@ _REVIEW_TARGET = frozenset({"repo", "pr", "branch", "head"})
 _REVIEW_POLICY = frozenset({"profile", "risk", "author_model", "owned_path", "subject_seat", "subject_family"})
 _ACCOUNT_FLAGS = ("claude_account", "codex_account", "agy_account")
 _REVIEW_FIELDS = {
-    "review-resolve": _REVIEW_TARGET | _REVIEW_POLICY | {"domain", "claude_account"},
+    "review-resolve": _REVIEW_TARGET | _REVIEW_POLICY | {"domain", "claude_account", "required_capability"},
     "review-dispatch": _REVIEW_TARGET | _REVIEW_POLICY | {
         "agent", "model", "effort", "review_task", "dry_run", "hard_timeout", "silence_timeout", *_ACCOUNT_FLAGS,
     },
@@ -181,6 +181,12 @@ def _validate_review_fields(request: Mapping[str, Any]) -> None:
             if (not isinstance(items, list) or not all(isinstance(item, str) and item.isprintable()
                                                       and 0 < len(item) <= 256 for item in items)):
                 raise Refused("relay_request_invalid")
+    if "required_capability" in request:
+        capabilities = request["required_capability"]
+        if not isinstance(capabilities, list):
+            raise Refused("relay_request_invalid")
+        for item in capabilities:
+            _token(item)
     if "dry_run" in request and type(request["dry_run"]) is not bool:
         raise Refused("relay_request_invalid")
     for key in ("timeout", "silence_timeout"):

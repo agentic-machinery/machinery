@@ -14,8 +14,9 @@ from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
 from lu_machinery.api import journal_router, runtime_router
+from lu_machinery.api.config import MonitorProjects
 from lu_machinery.api.route_contracts import contract_for_page, contract_for_route
-from lu_machinery.orchestration.fleet_repos import FleetRepo
+from lu_machinery.orchestration.fleet_repos import FleetRepo, MonitorProject
 
 _FIXTURE_REPOS = {
     "public": FleetRepo("public", "fixture/public", "learn-ukrainian", "public-monorepo", default=True),
@@ -95,6 +96,60 @@ def _build_client(*, client: tuple[str, int] = ("127.0.0.1", 50000), base_url: s
     app = FastAPI()
     app.include_router(journal_router.router, prefix="/api/journal")
     return TestClient(app, base_url=base_url, client=client)
+
+
+def test_monitor_journal_selects_display_key_and_keeps_a_filtered_page_navigable(tmp_path, monkeypatch):
+    """Hidden and private entries must never reappear through the picker, paging or raw query key."""
+    from lu_machinery.api.monitor_context import fixture_context
+
+    monitor = MonitorProjects(
+        {"machinery": MonitorProject("nv", "North View", "#316abc", ("journal",), 0)},
+        frozenset({"public"}), frozenset({"fixture/public"}), {"machinery": "fixture/machinery"}, {},
+    )
+    monkeypatch.setattr(journal_router, "load_fleet_repos", lambda: _FIXTURE_REPOS)
+    monkeypatch.setattr(journal_router, "monitor_projects", lambda: monitor)
+    confirmed = {("machinery", "fixture/machinery")}
+    monkeypatch.setattr(journal_router, "confirmed_public_by_key", lambda _: frozenset(confirmed))
+    argv = tmp_path / "argv.json"
+    payload = {"schema": "journal.v1", "total": 7, "latest_id": 7, "entries": [
+        _sample_entry(7, project="infra-private", headline="Private fixture entry"),
+        _sample_entry(6, project="public", headline="Hidden fixture entry"),
+        _sample_entry(5, project="machinery", headline="North View shipped"),
+    ]}
+    cli = _make_fake_cli(tmp_path, stdout=json.dumps(payload), argv_log=argv)
+    monkeypatch.setenv("LU_DRIVER_STATE_CLI", str(cli))
+
+    with _build_client() as client:
+        client.app.state.ctx = fixture_context(tmp_path)
+        response = client.get("/api/journal?view=monitor&limit=3")
+        body = response.json()
+        assert body["total"] is None and body["coverage_partial"]
+        assert body["next_offset"] == 3 and body["latest_id"] == 5
+        assert [(row["project"], row["project_key"]) for row in body["entries"]] == [("nv", "nv")]
+        assert [(row["key"], row["label"]) for row in body["projects"]] == [("nv", "North View"), ("fleet", "Fleet")]
+        for text in ("Private fixture entry", "Hidden fixture entry", "learn-ukrainian", "infra-private"):
+            assert text not in response.text
+        assert client.get("/api/journal?view=monitor&project=public").status_code == 422
+        assert client.get("/api/journal?view=monitor&project=nv").status_code == 200
+        args = json.loads(argv.read_text(encoding="utf-8"))
+        assert args[args.index("--project") + 1] == "machinery"
+
+        default = client.get("/api/journal?limit=3").json()
+        assert default["total"] == 7
+        assert [row["project"] for row in default["entries"]] == ["infra-private", "public", "machinery"]
+        assert "monitor" not in default
+
+        # A fresh-looking cached Journal page must not survive the loss of public authority.
+        confirmed.clear()
+        confirmed.add(("machinery", "fixture/former-slug"))
+        recently_private = client.get("/api/journal?view=monitor&limit=3").json()
+        assert recently_private["entries"] == []
+        assert [row["key"] for row in recently_private["projects"]] == ["fleet"]
+        assert client.get("/api/journal?view=monitor&project=nv").status_code == 422
+        # A selector refusal has no active slug, even beside prior positive visibility evidence.
+        confirmed.add(("machinery", "fixture/machinery"))
+        monitor.active_slugs.clear()
+        assert client.get("/api/journal?view=monitor&project=nv").status_code == 422
 
 
 def test_journal_route_and_page_contracts_registered() -> None:
@@ -882,22 +937,22 @@ for (const state of ['cli_unavailable', 'db_unavailable', 'invalid_payload']) {
   };
   global.location = {search: '', pathname: '/journal'};
   const firstLoad = runner.loadPanel(PANELS[0]);
-  assert.deepEqual(calls, ['/api/journal']);
-  assert.equal(activeRequestUrl, '/api/journal');
+  assert.deepEqual(calls, ['/api/journal?view=monitor']);
+  assert.equal(activeRequestUrl, '/api/journal?view=monitor');
   // (a) Changing URL during in-flight fetch aborts and supersedes.
   global.location.search = '?type=decision';
   reloadForCurrentUrl();
   await firstLoad;
-  assert.deepEqual(calls, ['/api/journal', '/api/journal?type=decision']);
+  assert.deepEqual(calls, ['/api/journal?view=monitor', '/api/journal?type=decision&view=monitor']);
   assert.equal(PANELS[0].ok, true);
-  assert.equal(PANELS[0].readings[0].url, '/api/journal?type=decision');
+  assert.equal(PANELS[0].readings[0].url, '/api/journal?type=decision&view=monitor');
   assert.equal(runner.latest.journal.filters.type, 'decision');
 
   // (b) Same-URL reload (e.g. Clear filters while unfiltered load is pending) must NOT abort.
   global.location.search = '';
   const sameUrlLoad = runner.loadPanel(PANELS[0]);
   assert.equal(calls.length, 3);
-  assert.equal(activeRequestUrl, '/api/journal');
+  assert.equal(activeRequestUrl, '/api/journal?view=monitor');
   reloadForCurrentUrl();
   assert.equal(activeController.signal.aborted, false);
   releaseSameUrl();
@@ -974,6 +1029,47 @@ def test_owner_waits_projection_withholds_private_refs_and_unlisted_fields(
     assert "top-level extra" not in response.text
 
 
+def test_monitor_owner_waits_carry_only_confirmed_refs_and_keep_global_waits(tmp_path, monkeypatch):
+    """A lane or historic repository spelling must not turn a global wait into project evidence."""
+    from lu_machinery.api.monitor_context import fixture_context
+
+    monitor = MonitorProjects(
+        {"machinery": MonitorProject("mc", "Tooling", "#316abc", ("owner_waits",), 0)},
+        frozenset({"public"}), frozenset({"fixture/public"}), {"machinery": "transfer-target/machinery"}, {},
+    )
+    monkeypatch.setattr(journal_router, "load_fleet_repos", lambda: _FIXTURE_REPOS)
+    monkeypatch.setattr(journal_router, "monitor_projects", lambda: monitor)
+    monkeypatch.setattr(journal_router, "confirmed_public_by_key",
+                        lambda _: frozenset({("machinery", "transfer-target/machinery"), ("public", "fixture/public")}))
+    payload = {
+        "schema": "owner_wait.v1", "as_of": "2026-11-30T12:00:00Z",
+        "items": [
+            _owner_wait_row("C-0001", "machinery", "2026-11-30T08:18:00Z", []),
+            {**_owner_wait_row("C-0002", "public", "2026-11-30T08:19:00Z", ["public#2"]),
+             "what": "Hidden project title"},
+            _owner_wait_row("C-0003", "infra", "2026-11-30T08:20:00Z", ["machinery#3"]),
+        ],
+    }
+    cli = _make_fake_cli(tmp_path, stdout=json.dumps(payload))
+    monkeypatch.setenv("LU_DRIVER_STATE_CLI", str(cli))
+    with _owner_waits_client() as client:
+        client.app.state.ctx = fixture_context(tmp_path)
+        url = "/api/state/owner-waits/v1"
+        monitor_response = client.get(url + "?view=monitor")
+        default = client.get(url).json()
+    result = monitor_response.json()
+    assert result["total"] == default["total"] == 3
+    global_wait, hidden_wait, linked_wait = result["items"]
+    assert global_wait["blocks"]["public"] == []
+    assert hidden_wait["blocks"]["withheld_count"] == 1
+    assert hidden_wait["lane"] == "Withheld" and hidden_wait["what"] == "Details withheld"
+    assert "Hidden project title" not in monitor_response.text and "fixture/public" not in monitor_response.text
+    assert linked_wait["blocks"]["public"][0]["project_key"] == "mc"
+    assert linked_wait["blocks"]["public"][0]["url"] == "https://github.com/transfer-target/machinery/issues/3"
+    assert default["items"][2]["blocks"]["public"][0]["url"] == "https://github.com/fixture/machinery/issues/3"
+    assert result["covered_project_keys"] == ["mc"]
+
+
 def test_owner_waits_outage_or_refusal_is_never_an_empty_feed(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """Defect class: false empty on outage - a failed, refused or malformed read looks like nothing is waiting."""
     monkeypatch.setattr(journal_router, "load_fleet_repos", lambda: _FIXTURE_REPOS)
@@ -1001,13 +1097,13 @@ def test_owner_waits_outage_or_refusal_is_never_an_empty_feed(tmp_path: Path, mo
 
 
 def test_owner_waits_section_escapes_text_and_keeps_states_distinct() -> None:
-    """Defect class: HTML injection from item text, or empty, refused and unavailable rendering alike."""
+    """Defect class: HTML injection or an incomplete, stale or invalid read masquerading as fresh."""
     dashboards = Path(journal_router.__file__).with_name("dashboards")
     item = {
         "id": "C-0003",
         "lane": "<i>infra</i>",
         "what": "Approve <img src=x onerror=alert(1)>",
-        "since": "2026-11-30T09:00:00Z",
+        "since": "2026-11-30T08:18:00Z",
         "blocks": {
             "items": ["C-0002"],
             "public": [
@@ -1023,39 +1119,51 @@ def test_owner_waits_section_escapes_text_and_keeps_states_distinct() -> None:
         f"const M = require({json.dumps(str(dashboards / 'machinery.js'))});\n"
         f"const item = {json.dumps(item)};\n"
         r"""
-const now = Date.parse('2026-11-30T12:00:00Z');
-const html = M.renderOwnerWaits('ready', {availability: 'available', items: [item]}, now);
+const now = Date.parse('2026-11-30T09:00:00Z');
+const data = {response_schema_version: 'owner_waits.v1', availability: 'available',
+  as_of: '2026-11-30T08:59:40Z', total: 1, items: [item]};
+const makeReading = (overrides = {}) =>
+  ({data, state: 'fresh', receivedAt: now, ageHeader: '2', boundHeader: '60',
+    dateHeader: new Date(now).toUTCString(), ...overrides});
+const sample = M.ownerWaitReading(makeReading());
+assert.deepEqual(M.ownerWaitClocks(sample, now), {state: 'fresh', sourceAge: 20});
+for (const offset of [-120_000, 120_000]) {
+  const skew = M.ownerWaitReading(makeReading({receivedAt: now + offset}));
+  assert.deepEqual(M.ownerWaitClocks(skew, now + offset), {state: 'fresh', sourceAge: 20});
+  assert.equal(M.ownerWaitClocks(skew, now + offset + 41_000).state, 'source-stale');
+}
+const withinDateSecond = M.ownerWaitReading(makeReading({data: {...data, as_of: '2026-11-30T09:00:00.500Z'}}));
+assert.deepEqual(M.ownerWaitClocks(withinDateSecond, now), {state: 'fresh', sourceAge: 0});
+assert.equal(M.ownerWaitClocks(sample, now + 41_000).state, 'source-stale');
+const cached = M.ownerWaitReading(makeReading({
+  receivedAt: now + 41_000, dateHeader: new Date(now + 41_000).toUTCString(), ageHeader: '0',
+}));
+assert.deepEqual(M.ownerWaitClocks(cached, now + 41_000), {state: 'source-stale', sourceAge: 61});
+const httpOld = M.ownerWaitReading(makeReading({ageHeader: '50'}));
+assert.deepEqual(M.ownerWaitClocks(httpOld, now + 11_000), {state: 'snapshot-stale', sourceAge: 31});
+const empty = M.ownerWaitReading(makeReading({data: {...data, total: 0, items: []}}));
+assert.deepEqual(empty.items, []);
+assert.equal(M.ownerWaitClocks(empty, now).state, 'fresh');
+for (const malformed of [
+  {...data, items: []},
+  {...data, as_of: '2026-02-31T08:59:40Z'},
+  {...data, as_of: '2026-11-30T09:00:01Z'},
+  {...data, items: [{...item, since: '2026-11-30T08:59:41Z'}]},
+  {...data, items: [{...item, resolved_at: data.as_of}]},
+]) assert.equal(M.ownerWaitReading(makeReading({data: malformed})).state, 'invalid');
+for (const dateHeader of [null, 'unavailable']) {
+  assert.equal(M.ownerWaitReading(makeReading({dateHeader})).state, 'invalid');
+}
+for (const invalid of [{ageHeader: ''}, {boundHeader: '0'}, {state: null}]) {
+  const sample = M.ownerWaitReading(makeReading(invalid));
+  assert.equal(M.ownerWaitClocks(sample, now).state, 'invalid');
+}
+assert.equal(M.ownerWaitReading(makeReading({state: 'unavailable', data: null})).state, 'unavailable');
+const html = M.renderOwnerWait(item, true);
 assert.doesNotMatch(html, /<img|<i>|javascript:/);
 assert.match(html, /Approve &lt;img src=x onerror=alert\(1\)&gt;/);
-assert.match(html, /waiting 3h 0m since 2026-11-30 09:00Z/);
-assert.match(html, /blocks C-0002, <a href="https:\/\/github\.com\/fixture\/machinery\/issues\/12">machinery#12<\/a>, x#1, 2 private/);
-const empty = M.renderOwnerWaits('ready', {availability: 'available', items: []}, now);
-const down = M.renderOwnerWaits('ready', {availability: 'db_unavailable', items: []}, now);
-const failed = M.renderOwnerWaits('unavailable', null, now);
-const refused = M.renderOwnerWaits('refused', null, now);
-assert.match(empty, /nothing is waiting/);
-for (const view of [down, failed, refused]) assert.doesNotMatch(view, /nothing is waiting/);
-assert.match(down, /Unavailable/);
-assert.equal(down, failed);
-assert.match(refused, /Not permitted/);
-assert.doesNotMatch(refused, /Unavailable/);
-
-// Mounted once, as the first child of <main>, from the shared script.
-const inserted = [];
-const main = {firstChild: 'existing', insertBefore: (node, ref) => inserted.push([node, ref])};
-let mounted = null;
-global.document = {
-  querySelector: sel => (sel === 'main' ? main : null),
-  getElementById: id => (id === 'owner-waits' ? mounted : null),
-  createElement: () => ({setAttribute() {}}),
-};
-const realSetInterval = global.setInterval;
-global.setInterval = () => 0;
-mounted = M.mountOwnerWaits(() => Promise.reject(new Error('/api/state/owner-waits/v1: HTTP 403')));
-assert.equal(M.mountOwnerWaits(() => Promise.reject(new Error('second mount'))), null);
-global.setInterval = realSetInterval;
-assert.deepEqual(inserted.map(([node, ref]) => [node.id, ref]), [['owner-waits', 'existing']]);
-setImmediate(() => assert.match(mounted.innerHTML, /Not permitted/));
+assert.match(html, /since 2026-11-30 08:18Z/);
+assert.match(html, /Blocks<\/b> · C-0002, <a href="https:\/\/github\.com\/fixture\/machinery\/issues\/12">machinery#12<\/a>, x#1, 2 private/);
 """
     )
     subprocess.run(["node", "-e", node_code], check=True, timeout=15)

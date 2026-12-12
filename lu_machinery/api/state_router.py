@@ -46,6 +46,7 @@ from lu_machinery.agent_runtime.agy_accounts import (
     agy_pool,
 )
 from lu_machinery.agent_runtime.attempt_boundary import (
+    CLAUDE_ACCOUNT_LABELS,
     CLAUDE_API_KEY_ACCOUNT_LABELS,
     CLAUDE_SUBSCRIPTION_ACCOUNT_LABELS,
     ClaudeAccountRefused,
@@ -61,6 +62,7 @@ from lu_machinery.common.repo_root import machinery_path, product_root, state_ro
 from lu_machinery.common.task_store_paths import read_cached_task_record
 from lu_machinery.dispatcher import pool_pace as dispatch_pace
 from lu_machinery.fleet import capacity_pick, credit_lane
+from lu_machinery.fleet.claude_account_lane import CLAUDE_FORMAL_REVIEW_HEALTH, FORMAL_REVIEW_HEALTH_FIELDS
 from lu_machinery.fleet.prepaid_status import (
     CODEX_API_ESTIMATE_SOURCE,
     codex_api_credit_estimate,
@@ -92,7 +94,7 @@ from .codexbar_usage import (
     refresh_provider_usage_data,
     trigger_background_refresh,
 )
-from .lane_health import AGY_GEMINI_POOL, FORMAL_REVIEW_HEALTH_FIELDS, LaneHealthScan, scan_lane_health
+from .lane_health import AGY_GEMINI_POOL, LaneHealthScan, scan_lane_health
 from .model_stats_rows import retired_subscription_model
 from .monitor_context import MonitorContext, get_ctx
 from .panel_values import isoformat_z as _isoformat_z
@@ -2205,10 +2207,17 @@ def _compute_dispatch_routing_budget(
         ),
     )
 
+    formal_review_pools = health_records.formal_review_pools if isinstance(health_records, LaneHealthScan) else {}
+    claude_review_health = {
+        pool: formal_review_pools[pool]
+        for label in CLAUDE_ACCOUNT_LABELS
+        if (pool := f"claude:{label}") in formal_review_pools
+    }
     return {
         "generated_at": _isoformat_z(current_time),
         "agents": agents,
         "codex_accounts": codex_accounts,
+        **({CLAUDE_FORMAL_REVIEW_HEALTH: claude_review_health} if claude_review_health else {}),
         # Only while the fleet has two AGY accounts (agy_accounts.json): account a stays agents.gemini.
         **({"agy_accounts": agy_accounts} if agy_accounts is not None else {}),
         "reset_reserve": reset_reserve,
@@ -3403,6 +3412,16 @@ def _public_routing_budget(
     if _depth == 0 and isinstance(row.get("credit_pools"), dict):
         out["credit_pools"] = {key: _public_credit_pool(value) for key, value in list(row["credit_pools"].items())[:32]
                                if isinstance(key, str) and subscriptions.is_credit_pool_id(key)}
+    if _depth == 0 and isinstance(review_health := row.get(CLAUDE_FORMAL_REVIEW_HEALTH), dict):
+        out[CLAUDE_FORMAL_REVIEW_HEALTH] = {
+            pool: panel_values.scalars(
+                panel_values.mapping(review_health[pool]),
+                numbers=("formal_review_consecutive_failures",),
+                flags=("formal_review_healthy",),
+            )
+            for label in CLAUDE_ACCOUNT_LABELS
+            if (pool := f"claude:{label}") in review_health
+        }
     if "ranked_by_headroom" in row:
         out["ranked_by_headroom"] = [_public_routing_budget(item, _depth=_depth + 1, _model_name=model_name)
                                      for item in panel_values.rows(row["ranked_by_headroom"], 32)]

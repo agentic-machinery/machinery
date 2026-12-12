@@ -259,6 +259,25 @@ def test_planning_ranks_product_blocker_and_withholds_colliding_cards(tmp_path, 
         assert private not in response.text
         assert "src/owned" not in response.text
 
+        # A hidden dependency is still a shared risk, without its identity or a named project join.
+        from lu_machinery.api.config import MonitorProjects
+        from lu_machinery.orchestration.fleet_repos import MonitorProject
+
+        projection = MonitorProjects(
+            {"machinery": MonitorProject("mc", "Tooling", "#a14bcd", ("planning",), 0)},
+            frozenset({product}), frozenset({product}), {"machinery": machinery}, {},
+        )
+        monkeypatch.setattr(stats, "monitor_projects", lambda: projection)
+        monitor = client.get("/api/fleet/model-stats/planning?view=monitor")
+        displayed = monitor.json()["issues"]
+        assert product_ref not in monitor.text
+        assert displayed["coverage"]["open_issues"] == 19
+        assert displayed["blocked"][0] == {
+            "ref": f"{machinery}#503", "blocked_by": [], "private_blockers": 1, "project_key": "mc",
+        }
+        assert displayed["covered_project_keys"] == ["mc"]
+        assert client.get("/api/fleet/model-stats/planning").json()["issues"]["blocked"] == result["blocked"]
+
         inventories[product] = []
         cache_invalidate(key)
         cache_get_or_compute(key, 300, planning.collect_issues)

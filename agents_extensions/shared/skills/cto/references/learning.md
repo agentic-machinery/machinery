@@ -36,10 +36,11 @@ Reopen it with `status` and fix the cause again at the source; there is no escal
 
 ## 4. Read it
 
-At session start use `lu-driver-state list --lane cto --kind commitment --all` to locate
-the `ML-` items, then `show <id>` for every open entry and the last ten done ones. The
-pre-post self-audit ([decisions](decisions.md#before-posting)) lists the open entries as
-known traps.
+At session start save `lu-driver-state list --lane cto --kind commitment --all --json` to
+scratch. Use `jq` to read `id`, `alias`, `status`, `statement` and `done_when` for every
+open `ML-` entry and the last ten done entries. Use `show <ID>` for evidence and recurrence
+notes when acting on an entry. The pre-post self-audit ([decisions](decisions.md#before-posting))
+lists the open entries as known traps.
 
 ## 5. Measure it
 

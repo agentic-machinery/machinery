@@ -32,6 +32,61 @@ def _observed_now() -> str:
     return datetime.now(UTC).isoformat().replace("+00:00", "Z")
 
 
+def test_monitor_projects_are_listed_before_any_milestone_read(tmp_path, monkeypatch):
+    """A missing source or hidden repository must not erase the public catalog or expose hidden goals."""
+    from lu_machinery.orchestration import fleet_repos
+
+    registry = tmp_path / "fleet.yaml"
+    registry.write_text("""
+repos:
+  sample-internal-key:
+    default: true
+    role: public-labs
+    local_name: Previous name
+    github: fixture/visible
+    monitor: {key: nv, name: North View, accent: "#345abc", sources: [milestones]}
+  hidden-internal-key:
+    role: public-labs
+    local_name: Hidden project
+    github: fixture/hidden
+    monitor: {visible: false}
+""", encoding="utf-8")
+    monkeypatch.setattr(fleet_repos, "_CONFIG_PATH", registry)
+    raw: dict = {"status": "pending", "repositories": [], "history": {"repositories": []}}
+    monkeypatch.setattr(milestones, "stored_milestones", lambda _: raw)
+    app = FastAPI()
+    app.state.ctx = fixture_context(tmp_path)
+    app.include_router(milestones.router, prefix="/api/milestones")
+    client = TestClient(app)
+    url = "/api/milestones?view=monitor"
+    pending = client.get(url).json()
+    assert pending["status"] == "pending"
+    assert pending["monitor"]["projects"] == [
+        {"key": "nv", "name": "North View", "accent": "#345abc", "sources": ["milestones"]},
+    ]
+    assert pending["repositories"][0]["status"] == "unknown"
+    assert pending["repositories"][0]["monitor_key"] == "nv"
+    assert client.get("/api/milestones").json() == raw
+
+    visible = {"key": "sample-internal-key", "repository": "fixture/visible", "name": "Previous name",
+               "private": False, "status": "ok", "milestones": []}
+    hidden = {"key": "hidden-internal-key", "repository": "fixture/hidden", "name": "Hidden project",
+              "private": False, "status": "ok", "milestones": [{"title": "Secret fixture milestone"}]}
+    raw.update(status="ok", age_seconds=0, stale=False, repositories=[hidden, visible],
+               history={"repositories": [visible, hidden]})
+    response = client.get(url)
+    data = response.json()
+    assert response.headers["x-snapshot-state"] == "fresh"
+    assert data["repositories"] == [
+        {**visible, "key": "nv", "name": "North View", "monitor_key": "nv", "project_key": "nv"},
+    ]
+    assert data["history"]["repositories"] == data["repositories"]
+    for text in ("Previous name", "Hidden project", "hidden-internal-key", "Secret fixture milestone",
+                 "sample-internal-key"):
+        assert text not in response.text
+    assert client.get("/api/milestones").json() == raw
+
+
 @pytest.mark.parametrize("active", ["learn-ukrainian/machinery", "agentic-machinery/machinery"])
 def test_machinery_page_renders_the_active_changelog_repository(tmp_path, monkeypatch, active):
     """Defect class: the dashboard links to the baked repository after a selector flip."""

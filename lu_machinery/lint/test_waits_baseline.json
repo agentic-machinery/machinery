@@ -556,13 +556,6 @@
     },
     {
       "path": "tests/work/test_work_api.py",
-      "kind": "sleep",
-      "scope": "test_projection_timeout_fallback_downgrades_decision_fields",
-      "fingerprint": "23ad923543e1dd1e2b8bc805ea8abf22c163f1d1790b570dc1f0292ec2300977",
-      "occurrence": 0
-    },
-    {
-      "path": "tests/work/test_work_api.py",
       "kind": "timer-poll",
       "scope": "test_periodic_refresh_keeps_idle_next_warm",
       "fingerprint": "9dc9815d3efae707cc3d93b6db18997fd32e0ee5f00d7af94ad60d10ae671a94",

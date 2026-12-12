@@ -371,7 +371,7 @@ models:
     tier: frontier_authority
     lifecycle: active
     # Operator 2026-11-17: high for reviews, accountable driving, advisory and
-    # approval and hard coding; medium for well-specified bounded coding.
+    # approval and accountable coding; medium for well-specified bounded coding.
     # xhigh and max are refused, never mapped.
     efforts: [medium, high]
     roles:
@@ -389,7 +389,7 @@ models:
     weaknesses: [not_independent_from_openai_authors]
     notes: >-
       Operator 2026-11-17: Sol 6.2 replaces Sol 6.1 in every live role. It is the
-      only Sol and the Codex orchestrator, coder, reviewer, Ukrainian seat and
+      only Sol and the Codex orchestrator, everyday coder, reviewer, Ukrainian seat and
       Luna bounded-envelope advisor (ASTRA63-COUNCIL-1211, #2542 moves general
       advisory and council duties to gpt-6.3-astra). GPT-6 Luna stays the
       scouting and bounded-work seat. Owner 2026-12-11 (#2549): also served
@@ -413,29 +413,31 @@ models:
     lifecycle: active
     # ASTRA63-COUNCIL-1211 (2026-12-11, #2542): OpenAI advisor, approval-council
     # member, and model for tough problems and design work in place of gpt-6.2-sol.
-    # Read-only only (coding, orchestration, reviews of record, Ukrainian work, and
-    # Luna bounded-execution envelopes stay on Sol 6.2).
+    # ASTRA-WRITER-1212 (#2630): native workspace-write for complex or accountable
+    # code and content. Interactive CTO admission is scoped below.
     # Official model docs: fixed reasoning efforts low, medium, high, xhigh, max (none rejected).
     efforts: [low, medium, high, xhigh, max]
-    modes: [read-only]
+    modes: [read-only, workspace-write]
     roles:
       - architecture
       - consequential_advisory
       - advisory
+      - implementation
+      - document_authoring
     transports: [native_codex]
     strengths: [frontier_technical_judgment, demanding_reasoning, architectural_design, tough_problem_solving]
     weaknesses: [not_independent_from_openai_authors, four_times_sol_price, review_qualification_pending]
     notes: >-
       Project decision ASTRA63-COUNCIL-1211 (2026-12-11, #2542): GPT-6.3 Astra is the
       OpenAI advisor, approval-council member (with claude-opus-5-5 and
-      gemini-4-neon-high), and model for tough problems and design work (architecture,
-      advisory, council) in place of gpt-6.2-sol. Because it is 4x Sol's price, only
-      advisory, design, tough-problem and council work moves here; gpt-6.2-sol keeps
-      reviews of record, coding, orchestration, Ukrainian work, and the Luna
-      bounded-execution envelope (execution_routing.sol_advised_bounded). Read-only
-      only: dispatch refuses workspace-write and danger, and it holds no formal review
-      role. Whenever gpt-6.3-astra is unavailable (not entitled on the account,
-      unhealthy, or out of capacity), its seats fall back explicitly to gpt-6.2-sol
+      gemini-4-neon-high), and model for tough problems and design work. Operator
+      decision ASTRA-WRITER-1212 (2026-12-12, #2630) adds workspace-write for complex
+      or accountable coding and content writing. GPT-6.2 Sol keeps everyday coding,
+      reviews of record, ordinary Codex driving, Ukrainian work, and
+      the Luna bounded-execution envelope (execution_routing.sol_advised_bounded).
+      Advisory and council dispatches use read-only. Astra has no formal review role. The native
+      interactive CTO seat is the sole orchestration exception (#2570). When the
+      Astra advisory route is unavailable, it falls back explicitly to gpt-6.2-sol
       @ high (via seats.openai_advisor.fallback_seat: openai_frontier), never
       gpt-6.2-astra. API id gpt-6.3-astra (official model page and announcement, 2026-12-11):
       context window 1,050,000 tokens, max input 922,000, max output 128,000; knowledge
@@ -527,9 +529,11 @@ models:
     strengths: [scoped_code_fixes, balanced_quality_cost]
     weaknesses: [not_a_formal_reviewer, no_driver_authority, no_security_tool_work, no_destructive_cleanup]
     notes: >-
-      Default routine non-security coder through native Codex and Codex multi_agent_v2
-      at high effort. Use explicit Sol 6.2 for hard tasks, advisory work, drivers,
-      security tooling and destructive cleanup. No review-of-record, critique,
+      Scoped routine non-security coder and Codex home default, including
+      Codex multi_agent_v2 children, at high effort. Use Sol 6.2 for everyday Codex worker dispatches,
+      driving, security tooling and destructive cleanup. Use GPT-6.3 Astra for
+      complex or accountable non-security coding and content writing (#2630).
+      Terra has no review-of-record, critique,
       designated approval or Ukrainian-content judgment role. The codex formal-review
       endpoint and authority seats remain Sol; this entry adds no reviewer candidate.
       Standard API price per million tokens: $1 input, $0.05 cached input,
@@ -1479,6 +1483,15 @@ orchestrator_seats:
     escalate_model_id: {role: openai_frontier_coder}
     escalate_effort: high
     escalate_when: driver_and_bounded_execution
+    # Scoped to the native CTO starter. Live selection stays disabled through the trial.
+    cto:
+      model_id: gpt-6.3-astra
+      transport: native_codex
+      effort: high
+      context_profile: native_codex_cto
+      auto_compact_limit_scope: total
+      planning_limit_tokens: 500000
+      early_handoff_tokens: 425000
     note: >
       Operator 2026-11-17: GPT-6.2 Sol @ high (replacing 6.1, #9230) is the Codex orchestrator,
       coder, reviewer and driver-execution escalation pin; consequential advice, architecture,
@@ -1639,6 +1652,7 @@ seats:
         - code_review
         - isolation
         - sealed_evidence
+        - browser
         advisory_only_for_author_families:
         - openai
         # C-10093/C-10094 (operator 2026-12-08, #2315): Sol never reviews Google (Neon) code or infra.
@@ -1658,6 +1672,7 @@ seats:
         - code_review
         - isolation
         - sealed_evidence
+        - browser
         advisory_only_for_author_families:
         - openai
         excluded_author_families_by_profile: {code: [google], infra: [google]}
@@ -1683,6 +1698,7 @@ seats:
         - code_review
         - isolation
         - sealed_evidence
+        - browser
       agy:
         legacy_name: claude-opus-5-5-agy
         effort: high
@@ -1715,6 +1731,7 @@ seats:
         - code_review
         - isolation
         - sealed_evidence
+        - browser
       agy:
         legacy_name: claude-sonnet-5-5-agy
         effort: high

@@ -25,6 +25,7 @@ from fastapi.testclient import TestClient
 import lu_machinery.api.main as api_main
 from lu_machinery import github_rest_cache as github
 from lu_machinery.api import (
+    delegate_router,
     git_hygiene_router,
     journal_router,
     milestones_router,
@@ -38,6 +39,7 @@ from lu_machinery.api import (
 from lu_machinery.api.monitor_context import fixture_context
 from lu_machinery.common import git_credentials
 from lu_machinery.common.repo_root import machinery_root
+from lu_machinery.dispatcher import placement
 from lu_machinery.orchestration.fleet_repos import FleetRepo
 
 _REPO_ROOT = machinery_root().parent
@@ -246,6 +248,70 @@ def test_steering_guards_bad_params_and_default_orient_compat(tmp_path):
     layout = api_main._orient_layout(app.state.product)
     assert "schema" not in lean and "sections" not in lean
     assert set(layout.lean) <= set(lean) and {"generated_at", "meta"} <= set(lean)
+
+
+@pytest.mark.parametrize(("task_fields", "age", "limit", "expected"), [
+    pytest.param(
+        ({"server": "main"}, {"server": "main"}), 1, 4,
+        "live=2; main live=2 free=unknown; host-peer live=0 free=4", id="idle-peer",
+    ),
+    pytest.param(
+        ({"server": "main"}, {"server": "host-peer"}), 1, 4,
+        "live=2; main live=1 free=unknown; host-peer live=1 free=3", id="both-live",
+    ),
+    pytest.param(
+        ({"placement": {"server": "host-peer"}}, {"placement": {"server": "main"}, "server": "host-peer"},
+         {"placement": {}, "server": "main"}), 1, 4,
+        "live=3; main live=2 free=unknown; host-peer live=1 free=3", id="admission-holds",
+    ),
+    pytest.param(
+        ({"server": "main"}, {}, {"server": ["host-peer"]}, {"server": "unconfigured"}), 1, 4,
+        "live=4; main live>=1 free=unknown; host-peer live=unknown free=unknown; unknown_attribution=3",
+        id="unknown-attribution",
+    ),
+    pytest.param(
+        ({"server": "main"},), 61, 4, "live=?; main live=unknown free=unknown; host-peer live=unknown free=unknown",
+        id="expired-observation",
+    ),
+    pytest.param(
+        ({"server": "host-peer"},), 1, 0, "live=1; main live=0 free=unknown; host-peer live=1 free=0", id="over-limit",
+    ),
+    pytest.param(
+        ({"server": "main"},), 1, "bad", "live=1; main live=1 free=unknown; placement=unknown", id="invalid-settings",
+    ),
+])
+def test_steering_workers_exposes_idle_peer_and_unknown_attribution(tmp_path, monkeypatch, task_fields, age, limit, expected):
+    """Defect class: hiding idle servers or misstating capacity across task record shapes and incomplete inputs."""
+    settings = tmp_path / "placement.json"
+    settings.write_text(json.dumps({
+        "settings": {"enabled": True}, "protocol_version": 1, "wheel_sha256": "a" * 64,
+        "bind_address": "192.168.10.1", "private_network_subnet_cidr": "192.168.10.0/24", "classes": {},
+        "servers": {"host-peer": {
+            "address": "192.168.10.2", "host_key_alias": "fixture-peer", "identity_file": "/fixture/key",
+            "known_hosts_file": "/fixture/known-hosts", "weight": "normal", "worker_limit": limit,
+            "classes": [], "runner_reserve_bytes": 0,
+        }},
+    }))
+    monkeypatch.setenv(placement.SETTINGS_ENV, str(settings))
+    ctx = fixture_context(tmp_path)
+    tasks = ctx.roots.batch_state_dir / "tasks"
+    tasks.mkdir(parents=True)
+    for index, fields in enumerate(task_fields):
+        task_id = f"worker-{index}"
+        record = {"schema_version": 2, "task_id": task_id, "status": "spawning", **fields}
+        (tasks / f"{task_id}.json").write_text(json.dumps(record))
+    (tasks / "finished.json").write_text(json.dumps({
+        "schema_version": 2, "task_id": "finished", "status": "done", "server": "host-peer",
+    }))
+    snapshot = delegate_router.active_snapshot(ctx)
+    snapshot._entry = (state_helpers._ttl_clock() - age, snapshot.compute())
+    response = _local(api_main.create_app(ctx)).get(orient_steering.ROUTE)
+    assert response.status_code == 200
+    packet = response.json()
+    for profile in ("cto", "driver"):
+        rendered = orient_steering.render_steering_text(packet, profile=profile, max_bytes=orient_steering.SEAT_BYTES[profile])
+        line = next(line for line in rendered.splitlines() if line.startswith("workers ["))
+        assert line.partition("]: ")[2] == expected
 
 
 def _registry(*, visibility: str = "public") -> dict[str, FleetRepo]:

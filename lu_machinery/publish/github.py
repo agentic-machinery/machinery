@@ -205,6 +205,7 @@ SCHEMAS = {
 # name is a PATTERNS key (coverage-ref's sha, deploy-pages' run_id and run_attempt). Any other declared input makes
 # that workflow refuse every dispatch.
 _NO_INPUT_WORKFLOWS = frozenset({
+    "publish-machinery-shfmt.yml",
     "rebind-smoke-report.yml",
     "security.yml",
     "test-prune-evidence.yml",

@@ -29,6 +29,7 @@ from types import SimpleNamespace
 from typing import Any
 from urllib.parse import urlsplit
 
+from lu_machinery.api.occupancy_sanitize import opaque_host_id
 from lu_machinery.common import json_depth
 
 SCHEMA = "orient-steering.v1"
@@ -243,19 +244,47 @@ def _milestones_section(ctx: Any, now: datetime) -> dict[str, Any]:
                     withheld=withheld)
 
 
-def _pull_requests_section(ctx: Any, now: datetime) -> tuple[dict[str, Any], dict[str, Any]]:
+def _workers_section(ctx: Any, now: datetime) -> dict[str, Any]:
+    from lu_machinery.dispatcher import placement  # noqa: PLC0415 - server reader only
+
     readers = _readers()
-    prs = readers.prs
+    bound = readers.prs.LIVE_WORKERS_MAX_AGE_S
+    reading = readers.delegate.active_snapshot(ctx).read_stored(wake=True)
+    payload, age = reading if reading is not None else ({}, 0.0)
+    counts = payload.get("live_by_server")
+    if not isinstance(counts, dict) or age > bound:
+        counts = None
+
+    # Placement configures limits for peers. Main has no all-worker slot limit.
+    limits: dict[str, int | None] = {placement.MAIN: None}
+    placement_complete = False
+    try:
+        peers = placement.PlacementConfiguration.load().servers
+    except placement.PlacementError:
+        pass
+    else:
+        limits.update((server, peers[server].worker_limit) for server in sorted(peers) if opaque_host_id(server))
+        placement_complete = len(limits) == len(peers) + 1
+
+    unknown = None if counts is None else sum(n for server, n in counts.items() if server not in limits)
+    servers = {}
+    for server, limit in limits.items():
+        live = None if counts is None else counts.get(server, 0)
+        # An unattributed worker could be on any server, so assigned counts are only lower bounds.
+        free = max(0, limit - live) if limit is not None and live is not None and not unknown else None
+        servers[server] = {"live": live if live or not unknown else None, "free": free}
+    observed = (now - timedelta(seconds=age)).isoformat() if counts is not None else None
+    return _section(observed, bound, now, reason=None if counts is not None else "worker_snapshot_not_live",
+                    live=None if counts is None else sum(counts.values()), servers=servers,
+                    unknown_attribution=unknown, placement_complete=placement_complete)
+
+
+def _pull_requests_section(ctx: Any, now: datetime) -> dict[str, Any]:
+    prs = _readers().prs
     counts = prs._live_workers(ctx, cache_only=True)
-    # The observation's own age, so a woken writer's old reading is labelled by when it was taken.
-    reading = readers.delegate.active_snapshot(ctx).read_stored(wake=False)
-    observed = (now - timedelta(seconds=reading[1])).isoformat() if counts is not None and reading else None
-    workers = _section(observed, prs.LIVE_WORKERS_MAX_AGE_S, now,
-                       reason=None if observed is not None else "worker_snapshot_not_live",
-                       live=None if counts is None else sum(counts.values()))
     stored = prs.stored_pull_requests(ctx, schedule_refresh=False)
     if stored is None:
-        return _section(None, 0, now, reason="pull_requests_pending"), workers
+        return _section(None, 0, now, reason="pull_requests_pending")
     payload = prs._with_live_workers(stored[0], counts)
     repos = []
     for row in payload.get("repositories") or []:
@@ -279,9 +308,8 @@ def _pull_requests_section(ctx: Any, now: datetime) -> tuple[dict[str, Any], dic
         entry.update(ci_failing=failing, queued=queued, blocked=blocked, refs=refs[:5])
         repos.append(entry)
     reason = None if payload.get("status") == "ok" else f"pull_requests_{_token(payload.get('reason')) or 'unknown'}"
-    section = _section(payload.get("observed_at"), prs.PULL_REQUESTS_FRESHNESS_BOUND_S, now, reason=reason,
-                       repositories=repos, unattributed_workers=_count(payload.get("live_workers_unattributed")))
-    return section, workers
+    return _section(payload.get("observed_at"), prs.PULL_REQUESTS_FRESHNESS_BOUND_S, now, reason=reason,
+                    repositories=repos, unattributed_workers=_count(payload.get("live_workers_unattributed")))
 
 
 def _owner_waits_section(ctx: Any, now: datetime) -> dict[str, Any]:
@@ -358,7 +386,8 @@ def build_packet(ctx: Any, *, now: datetime | None = None) -> dict[str, Any]:
 
     run(("planning", "pools"), lambda: _planning_section(ctx, now))
     run(("milestones",), lambda: _milestones_section(ctx, now))
-    run(("pull_requests", "workers"), lambda: _pull_requests_section(ctx, now))
+    run(("pull_requests",), lambda: _pull_requests_section(ctx, now))
+    run(("workers",), lambda: _workers_section(ctx, now))
     run(("owner_waits",), lambda: _owner_waits_section(ctx, now))
     run(("alerts",), lambda: _alerts_section(ctx, now))
     run(("telemetry",), lambda: _telemetry_section(ctx, now))
@@ -471,7 +500,20 @@ def _lines(packet: Mapping[str, Any], *, detail: int, profile: str, include_free
     lines.append(f"pull_requests [{_state(prs)}]: " + ("; ".join(parts) if parts else "none read"))
 
     workers, waits, alerts = get("workers"), get("owner_waits"), get("alerts")
-    lines.append(f"workers [{_state(workers)}]: live={_n(workers.get('live'))}")
+    worker_parts = [f"live={_n(workers.get('live'))}"]
+    unattributed = _count(workers.get("unknown_attribution"))
+    for server, values in _map(workers.get("servers")).items():
+        if not isinstance(server, str) or not opaque_host_id(server):
+            continue
+        row = _map(values)
+        live, free = _count(row.get("live")), _count(row.get("free"))
+        live_text = "=unknown" if live is None else f"{'>=' if unattributed else '='}{live}"
+        worker_parts.append(f"{server} live{live_text} free={free if free is not None else 'unknown'}")
+    if unattributed:
+        worker_parts.append(f"unknown_attribution={unattributed}")
+    if workers.get("placement_complete") is False:
+        worker_parts.append("placement=unknown")
+    lines.append(f"workers [{_state(workers)}]: " + "; ".join(worker_parts))
     lanes = _map(waits.get("lanes"))
     lane_text = ", ".join(f"{lane} {_n(count)}" for lane, count in lanes.items() if _token(lane)) if detail else ""
     lines.append(f"owner_waits [{_state(waits)}]: open={_n(waits.get('total'))}"

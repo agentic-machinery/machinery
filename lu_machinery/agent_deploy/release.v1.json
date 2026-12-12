@@ -18,6 +18,53 @@
     "rules/fleet-shared-doctrine.md",
     "rules/storage-topology.md"
   ],
+  "codex_cto_hooks": {
+    "PostToolUse": [
+      {
+        "hooks": [
+          {
+            "command": "lu-machinery-hook-v2 codex-post-tool-use",
+            "timeout": 15,
+            "type": "command"
+          }
+        ]
+      }
+    ],
+    "PreToolUse": [
+      {
+        "hooks": [
+          {
+            "command": "lu-machinery-hook-v2 codex-pre-tool-use",
+            "timeout": 35,
+            "type": "command"
+          }
+        ]
+      }
+    ],
+    "SessionStart": [
+      {
+        "hooks": [
+          {
+            "command": "lu-machinery-hook-v2 codex-session-setup",
+            "timeout": 15,
+            "type": "command"
+          }
+        ],
+        "matcher": "^fork$"
+      }
+    ],
+    "UserPromptSubmit": [
+      {
+        "hooks": [
+          {
+            "command": "lu-machinery-hook-v2 codex-user-prompt-submit",
+            "timeout": 15,
+            "type": "command"
+          }
+        ]
+      }
+    ]
+  },
   "files": {
     "contracts/rollover-registry.md": {
       "mode": 420,

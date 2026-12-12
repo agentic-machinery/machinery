@@ -3040,7 +3040,7 @@ _SUBSCRIPTION_REASONS = frozenset({
     "not_reported", "no_weekly_window", "balance_not_read", "no_monitor_reading",
     "unreadable_reading", "read_time_in_future", "usage_cache_missing",
     "usage_cache_invalid", "usage_cache_unreadable", "usage_cache_not_configured",
-    "provider_error", "expired", "not_probed", "too_early_in_window",
+    "provider_error", subscriptions.GROK_USAGE_HTTP_503, "expired", "not_probed", "too_early_in_window",
 })
 _LOGIN_REASON_CODES = CLAUDE_ACCOUNT_REFUSAL_CODES | {
     code.replace("claude_account", "codex_account") for code in CLAUDE_ACCOUNT_REFUSAL_CODES

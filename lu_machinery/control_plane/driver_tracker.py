@@ -10,8 +10,10 @@ import os
 import re
 import shlex
 import sys
+from collections import Counter
 from datetime import UTC, datetime
 from importlib.resources import files  # nosemgrep: python.lang.compatibility.python37-compatibility-importlib2
+from itertools import batched
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, cast
 from urllib.parse import urlsplit
@@ -431,8 +433,40 @@ def text(value: Any) -> str:
     return " ".join(str(value or "-").splitlines())
 
 
+def check_text(flags: list[dict], *, summary: bool) -> str:
+    lines = []
+    if summary and flags:
+        counts = Counter(flag["flag"] for flag in flags)
+        lines.append("Tracker flags: " + ", ".join(f"{flag}={count}" for flag, count in sorted(counts.items())))
+        lines.append("Use check --all or check --json for every row.")
+        flags = [flag for flag in flags if flag["flag"] in {"UNOWNED", "OVERDUE"}]
+    lines.extend(f"{text(f['id'])} {text(f['lane'])} {text(f['owner'])} {f['flag']}" for f in flags)
+    return "\n".join(lines)
+
+
+def startup_items(active: list[dict]) -> list[bytes]:
+    """Keep live references without copying every item's statement into the prompt."""
+    lines = []
+    for kind in ("owner_wait", "inflight", "blocker", "goal", "operator_order", "standing_order"):
+        group = [item for item in active if item["kind"] == kind]
+        if not group:
+            continue
+        lines.append(f"\n## {kind} ({len(group)} active)\n".encode())
+        if kind == "owner_wait":
+            lines.extend(f"- {text(item['id'])}: {text(item['statement'])}\n".encode() for item in group)
+        else:
+            ids = (text(item["id"]) for item in group)
+            lines.extend((" ".join(batch) + "\n").encode() for batch in batched(ids, 24, strict=False))
+    return lines
+
+
 def render(
-    items: list[dict], lane: str, *, all_items: bool = False, owner_answers: list[dict] | None = None
+    items: list[dict],
+    lane: str,
+    *,
+    all_items: bool = False,
+    verbose: bool = False,
+    owner_answers: list[dict] | None = None,
 ) -> str:
     if all_items:
         return render_all(items, lane)
@@ -441,11 +475,15 @@ def render(
         key=lambda i: (i.get("created_utc", datetime.min.replace(tzinfo=UTC)), i["id"]),
         reverse=True,
     )
-    header = (
+    compact = lane == "cto" and not verbose
+    header_text = (
         f"# Driver state: {text(lane)[:200]}\n\nGenerated from Postgres. Do not edit.\n"
         "Startup view. Use render --all for the full view. Decisions and actions waiting "
         "on the owner are owner_wait items; owner-wait list --json lists them for every lane.\n"
-    ).encode()
+    )
+    if compact:
+        header_text += "Use show <ID> for details, list --kind for a full group, or render --verbose for previews.\n"
+    header = header_text.encode()
     newest = next((i for i in active if i["kind"] == "handoff_note"), None)
     handoff = b""
     if newest:
@@ -467,22 +505,27 @@ def render(
     if answers:
         answers[0] = b"\n## Owner answers (last 24 hours)\n\n" + answers[0]
     lines = list(answers)
-    for item in active:
-        if item is newest:
-            continue
-        kind = item["kind"]
-        if kind == "handoff_note":
-            lines.append(f"- {text(item['id'])} (older open handoff note)\n".encode())
-        elif kind in {"owner_wait", "operator_order", "standing_order", "inflight"} or (
-            item.get("alias") or ""
-        ).startswith("ML-"):
-            prefix = f"- {text(item['id'])} {text(item['alias'])} [{item['status']}] {kind}: "
-            excerpt = text(item["statement"]).encode()[:200].decode("utf-8", errors="ignore")
-            lines.append(f"{prefix}{excerpt}\n".encode())
-    if answers and len(lines) > len(answers):
-        lines[len(answers)] = b"\n## Open items\n\n" + lines[len(answers)]
+    if compact:
+        lines.extend(startup_items(active))
+    else:
+        for item in active:
+            if item is newest:
+                continue
+            kind = item["kind"]
+            if kind == "handoff_note":
+                lines.append(f"- {text(item['id'])} (older open handoff note)\n".encode())
+            elif kind in {"owner_wait", "operator_order", "standing_order", "inflight"} or (
+                item.get("alias") or ""
+            ).startswith("ML-"):
+                prefix = f"- {text(item['id'])} {text(item['alias'])} [{item['status']}] {kind}: "
+                excerpt = text(item["statement"]).encode()[:200].decode("utf-8", errors="ignore")
+                lines.append(f"{prefix}{excerpt}\n".encode())
+        if answers and len(lines) > len(answers):
+            lines[len(answers)] = b"\n## Open items\n\n" + lines[len(answers)]
 
     def footer(count: int) -> bytes:
+        if count and compact:
+            return b"Output trimmed. Use render --verbose for previews, list --kind for complete groups, and show <ID>.\n"
         if count and answers:
             return f"{count} more entries omitted; use render --all for open items and show <ID> for history\n".encode()
         return f"{count} more open items omitted; use render --all\n".encode() if count else b""
@@ -1092,8 +1135,8 @@ def parser() -> argparse.ArgumentParser:
         "note": "Append a note to item history.",
         "list": "Retrieve items, newest first. Terminal items are hidden by default.",
         "show": "Retrieve an item with every link, evidence row, and event.",
-        "check": "Settle explicitly task-linked inflight items, then report tracker flags.",
-        "render": "Print startup context, at most 40,000 UTF-8 bytes; --all restores full view.",
+        "check": "Settle explicitly task-linked inflight items, then report tracker flags. CTO text is summarized.",
+        "render": "Print startup context, at most 40,000 UTF-8 bytes. CTO text uses an item index by default.",
     }
 
     def epilog(example: str) -> str:
@@ -1171,8 +1214,11 @@ def parser() -> argparse.ArgumentParser:
             sub.add_argument("--all", action="store_true", help="Include terminal items; default false")
             sub.add_argument("--overdue", action="store_true", help="Only overdue active items; default false")
         if name == "render":
-            sub.add_argument("--all", action="store_true", help="Use the previous full open-item view")
+            view = sub.add_mutually_exclusive_group()
+            view.add_argument("--all", action="store_true", help="Use the full open-item view")
+            view.add_argument("--verbose", action="store_true", help="Use the detailed startup view with item previews")
         if name == "check":
+            sub.add_argument("--all", action="store_true", help="Print all flag rows in text mode")
             sub.add_argument(
                 "--tasks-dir",
                 type=_tasks_dir,
@@ -1234,7 +1280,7 @@ def execute(conn: psycopg.Connection[DictRow], args: argparse.Namespace) -> tupl
         items = list_items(conn, args)
         if verb == "render":
             answers = None if full_view else recent_owner_answers(conn)
-            return render(items, args.lane, all_items=full_view, owner_answers=answers), 0
+            return render(items, args.lane, all_items=full_view, verbose=args.verbose, owner_answers=answers), 0
         return items if args.json else "\n".join(
             f"{text(i['id'])} {text(i['alias'])} {text(i['lane'])} {i['kind']} {i['status']} {text(i['owner'])} | {text(i['statement'])}"
             for i in items
@@ -1245,7 +1291,7 @@ def execute(conn: psycopg.Connection[DictRow], args: argparse.Namespace) -> tupl
         return (
             flags
             if args.json
-            else "\n".join(f"{text(f['id'])} {text(f['lane'])} {text(f['owner'])} {f['flag']}" for f in flags)
+            else check_text(flags, summary=args.lane == "cto" and not args.all)
         ), 3 if flags else 0
     ident = resolve(conn, args.id)
     if verb == "show":

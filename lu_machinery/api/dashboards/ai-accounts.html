@@ -5,6 +5,7 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Machinery — AI Accounts</title>
 <link rel="icon" href="data:,">
+<script src="/machinery.js"></script>
 <link rel="stylesheet" href="/machinery.css">
 </head>
 <body>
@@ -14,8 +15,8 @@
     <div class="title"><h1>AI Accounts</h1></div>
     <div class="header-utils">
       <nav class="sites" id="machinery-sites" aria-label="Sites"></nav>
-      <button type="button" class="theme-toggle" id="theme-toggle">Theme: Auto</button>
-      <button type="button" class="theme-toggle" id="refresh-accounts">Refresh</button>
+      <div id="theme-toggle"></div>
+      <button type="button" class="retry" id="refresh-accounts">Refresh</button>
     </div>
   </div>
   <div class="header-nav">
@@ -39,10 +40,9 @@
     <div id="usage"></div>
   </section>
 </main>
-<script src="/machinery.js"></script>
 <script>
 "use strict";
-const {escapeHtml, fetchJson, plainAge, table, td, text, utc} = Machinery;
+const {RETRY_LIMIT, escapeHtml, fetchJson, plainAge, table, td, text, utc} = Machinery;
 const refresh = document.getElementById("refresh-accounts");
 const status = document.getElementById("accounts-status");
 const credits = document.getElementById("credits");
@@ -74,9 +74,10 @@ function render(data) {
     const account = row.kind === "plan_credits" ? row.account + " plan credits" : row.account;
     const spendNote = row.spent_lower_bound ? "Lower bound"
       : row.spend_since ? "Since " + row.spend_since : row.spend_scope || "";
+    const expiryNote = row.pace_reason === "credit_expiring_unspent" ? "Expiring unspent" : "";
     return [
       text(account), figureCell(row.granted, money), figureCell(row.spent, money, spendNote),
-      figureCell(row.left, money), figureCell(row.expires_at, dateLabel),
+      figureCell(row.left, money), figureCell(row.expires_at, dateLabel, expiryNote),
     ];
   }), true);
   quotas.innerHTML = table(["Account", "Window", "Quota left", "Resets"],
@@ -92,13 +93,20 @@ function render(data) {
   ]), true);
 }
 
-async function load() {
+let warmingRetry;
+async function load(attempt = 0) {
+  clearTimeout(warmingRetry);
   refresh.disabled = true;
   try {
     const {data} = await fetchJson("/api/ai-accounts/v1");
     render(data);
     status.textContent = "AI accounts refreshed.";
-  } catch {
+  } catch (error) {
+    if (error?.message === "/api/ai-accounts/v1: HTTP 503" && attempt < RETRY_LIMIT) {
+      status.textContent = "Reading AI account figures…";
+      warmingRetry = setTimeout(() => load(attempt + 1), 2000);
+      return;
+    }
     credits.textContent = "Could not load credit figures. Retry with Refresh.";
     quotas.textContent = "Could not load subscription quotas.";
     creditsStatus.hidden = true;
@@ -109,7 +117,7 @@ async function load() {
   }
 }
 
-refresh.addEventListener("click", load);
+refresh.addEventListener("click", () => load());
 load();
 </script>
 </body>

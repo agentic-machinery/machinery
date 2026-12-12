@@ -97,8 +97,11 @@ For a successor PR ordered for a separate reason, bind its scope to the verified
 and preserve unresolved findings by source PR and ID. Verify their disposition on the new
 head and run its own CI.
 
-If the predecessor has a lifecycle ledger bound to its PR, keep it intact. `bind-successor`
-keeps that PR binding. The CTO uses the existing
+If the predecessor has a lifecycle ledger bound to its PR, use
+[`bind-successor`](../../../contracts/task-lifecycle-closeout.md#binding-a-successor-identity)
+to archive it and preserve the binding by default. Supply `--pr` for an authorized
+replacement when GitHub confirms the predecessor PR is closed unmerged.
+Otherwise the CTO uses the existing
 [remaining-scope transfer](../../../contracts/task-lifecycle-closeout.md#remaining-scope)
 to a linked issue with a fresh ledger and names it in the replacement brief. If that transfer
 is unavailable, record the lifecycle blocker in the hand-off and wait for the CTO.

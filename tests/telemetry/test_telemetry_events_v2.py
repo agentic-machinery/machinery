@@ -15,7 +15,7 @@ from lu_machinery.dispatcher import store
 from lu_machinery.dispatcher.types import StartRefusal
 from lu_machinery.orchestration.fleet_repos import FleetRepo
 from lu_machinery.telemetry import emit as emit_mod
-from lu_machinery.telemetry import reader
+from lu_machinery.telemetry import query, reader
 
 NOW = datetime(2026, 11, 28, 12, 0, 0, tzinfo=UTC)
 REPOS = {
@@ -226,11 +226,21 @@ def test_terminal_write_emits_settlement_and_active_write_does_not(
     for mode in ("read-only", "workspace-write"):
         path = store.record_path(mode)
         record = json.loads(path.read_text())
+        if mode == "read-only":
+            record.update(agent="codex", codex_exec_rejection_reasons=[
+                "exec_launch_failed_os_error_7", "exec_policy_rejected",
+            ])
         store._write(path, {**record, "status": "done"})
     events = reader.settlements(batch_state, "public", today=NOW, repos=REPOS)
     assert [(e["task_id"], e["status"], e["model"], e["host_id"]) for e in events] == [
         (mode, "done", "claude-opus-5-5", "host-alpha") for mode in ("read-only", "workspace-write")
     ]
+    read = query.open_read(batch_state, query.PUBLIC_CALLER, repos=REPOS)
+    timeline = query.trace(read, "read-only")["result"]["timeline"]
+    assert [(entry["outcome"], entry["codex_exec_rejection_reasons"]) for entry in timeline] == [
+        ("ok", ["exec_launch_failed_os_error_7", "exec_policy_rejected"]),
+    ]
+    assert "codex_exec_rejection_reasons" not in query.trace(read, "workspace-write")["result"]["timeline"][0]
 
 
 def test_unallowlisted_key_is_rejected_and_counted(batch_state: Path) -> None:
@@ -245,6 +255,12 @@ def test_unallowlisted_key_is_rejected_and_counted(batch_state: Path) -> None:
     assert _counters(batch_state, "private")["dropped"]["invalid"] == 1
     assert emit_mod.validate_event(event) == "unallowlisted_key"
     assert emit_mod.validate_event(emit_mod.settlement_event(_record(), repos=REPOS)) is None
+    invalid_reason = emit_mod.settlement_event(_record(
+        agent="codex", codex_exec_rejection_reasons=["fixture-private-command"],
+    ), repos=REPOS)
+    assert invalid_reason["codex_exec_rejection_reasons"] is None
+    assert invalid_reason["invalid_fields"] == ["codex_exec_rejection_reasons"]
+    assert "fixture-private-command" not in json.dumps(invalid_reason)
 
 
 @pytest.mark.parametrize(("field", "value"), [

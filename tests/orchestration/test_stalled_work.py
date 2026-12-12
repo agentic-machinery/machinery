@@ -6,6 +6,8 @@ import argparse
 import copy
 import json
 import subprocess
+import urllib.error
+import urllib.request
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
@@ -688,6 +690,7 @@ def test_empty_scan_sends_no_lane_request_or_cto_summary(host):
         (checkout / ".git").mkdir(parents=True)
     host.monkeypatch.setattr(mod, "load_fleet_repos", lambda: REPOS)
     host.monkeypatch.setattr(mod, "state_root", lambda: primary)
+    host.monkeypatch.setattr(mod, "_fetch_remote_streams", list)
     gh_repos = []
     scan = mod.scan
 
@@ -803,6 +806,45 @@ def test_tick_cadence_and_retry(host):
     host.monkeypatch.setattr(mod, "run", lambda *a, **k: {"errors": ["other"]})
     assert mod.tick(args, now=NOW + timedelta(hours=1, minutes=1))["errors"] == ["other"]
     assert args.journal_lines == ["stalled-work: error: other", "stalled-work: cleared: unknown"]
+
+
+@pytest.mark.parametrize(
+    ("failure", "reason", "has_turn_record"),
+    [
+        (TimeoutError("socket detail"), "timeout", True),
+        (urllib.error.URLError(TimeoutError("socket detail")), "timeout", False),
+        (ConnectionResetError("socket detail"), "connection_failure", False),
+        (urllib.error.URLError(ConnectionRefusedError("socket detail")), "connection_failure", True),
+    ],
+)
+def test_tick_reports_monitor_transport_failure_without_lease_routing(host, failure, reason, has_turn_record):
+    """Defect class: a failed Monitor read loses its cause or silently skips orphaned lease checks."""
+    if has_turn_record:
+        host.record(mode="orchestrator", orchestrator={"stream": "epic:11151"}, worktree_branch=None)
+    requests = []
+
+    def offline(request, *, timeout):
+        requests.append((request.get_method(), request.selector))
+        raise failure
+
+    def unexpected_routing(*, root):
+        pytest.fail("a scan with unreadable lease state must not route")
+
+    host.monkeypatch.setattr(urllib.request, "urlopen", offline)
+    host.monkeypatch.setattr(mod, "load_fleet_repos", dict)
+    host.monkeypatch.setattr(mod, "state_root", lambda: host.tmp_path)
+    host.monkeypatch.setattr(mod, "AuthorityService", unexpected_routing)
+    args = argparse.Namespace(
+        tasks_dir=host.tasks, state_file=host.tmp_path / "cadence.json", route=True, cadence_seconds=1800
+    )
+
+    report = mod.tick(args, now=NOW)
+
+    error = f"monitor: turn lease state unavailable ({reason})"
+    assert report["errors"] == [error]
+    assert args.journal_lines == [f"stalled-work: error: {error}"]
+    assert report["rows"] == [] and "messages" not in report
+    assert requests == [("GET", "/api/epics/v1")]
 
 
 def test_untrusted_copy_cannot_delay_a_trusted_rejection(host):

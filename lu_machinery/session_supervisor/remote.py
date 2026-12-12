@@ -9,7 +9,7 @@ import urllib.error
 import urllib.request
 import uuid
 from collections.abc import Callable, Mapping
-from typing import Any
+from typing import Any, Literal
 from urllib.parse import urlencode, urlparse
 
 from lu_machinery.common import json_depth
@@ -37,6 +37,12 @@ class RemoteUnavailableError(RemoteSupervisorError):
 
 class RemoteUnreachableError(RemoteUnavailableError):
     """The Monitor API could not be reached; no claim is inferred."""
+
+    def __init__(
+        self, message: str, *, reason_code: Literal["timeout", "connection_failure", "unknown"] = "unknown"
+    ) -> None:
+        super().__init__(message)
+        self.reason_code = reason_code
 
 
 class RemoteLeaseLostError(RemoteSupervisorError):
@@ -148,8 +154,12 @@ class RemoteEpicClient:
                     "deploy a Monitor build that includes /api/epics/v1"
                 ) from None
             raise RemoteSupervisorError(f"Monitor API refused request ({exc.code}): {detail}") from None
-        except (urllib.error.URLError, TimeoutError, OSError) as exc:
-            raise RemoteUnreachableError("Monitor API unreachable; no remote claim was made") from exc
+        except OSError as exc:
+            cause = exc.reason if isinstance(exc, urllib.error.URLError) else exc
+            raise RemoteUnreachableError(
+                "Monitor API unreachable; no remote claim was made",
+                reason_code="timeout" if isinstance(cause, TimeoutError) else "connection_failure",
+            ) from exc
         if status >= 500:
             raise RemoteUnavailableError(f"Monitor API temporarily unavailable ({status})")
         if status >= 400:

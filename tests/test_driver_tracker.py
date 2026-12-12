@@ -232,6 +232,72 @@ def test_render_unicode_cannot_exceed_pin_byte_budget():
     assert "Omitted items by kind: goal=" in result
 
 
+def test_cto_startup_check_counts_stale_history_without_echoing_rows(tmp_path, monkeypatch, capsys):
+    """Catch the startup check growing by one line per stale or closed historical item."""
+    overdue = {"id": "C-0001", "lane": "cto", "owner": "cto", "flag": "OVERDUE"}
+    unowned = {"id": "C-0002", "lane": "cto", "owner": None, "flag": "UNOWNED"}
+    history = [
+        {"id": f"C-{n:04d}", "lane": "cto", "owner": "cto", "flag": "STALE" if n % 2 else "DONE_WITHOUT_EVIDENCE"}
+        for n in range(3, 403)
+    ]
+    flags = [overdue, *history, unowned]
+    monkeypatch.setattr(tracker, "connect", MagicMock())
+    monkeypatch.setattr(tracker, "settle_inflight", lambda *_: None)
+    monkeypatch.setattr(tracker, "check", lambda _, lane: flags)
+    command = ["check", "--lane", "cto", "--tasks-dir", str(tmp_path)]
+
+    assert tracker.main(command) == 3
+    output = capsys.readouterr().out
+    assert len(output.splitlines()) <= 4
+    counts = {"DONE_WITHOUT_EVIDENCE": 200, "STALE": 200, "OVERDUE": 1, "UNOWNED": 1}
+    assert all(f"{flag}={count}" in output for flag, count in counts.items())
+    assert "C-0001 cto cto OVERDUE" in output and "C-0002 cto - UNOWNED" in output
+    assert tracker.main([*command, "--all"]) == 3
+    assert len(capsys.readouterr().out.splitlines()) == len(flags)
+    assert tracker.main([*command, "--json"]) == 3
+    assert json.loads(capsys.readouterr().out) == flags
+
+
+def test_cto_startup_render_preserves_current_state_without_order_history():
+    """A growing order backlog should cost IDs, with old notes and closed orders omitted."""
+    now = datetime(2026, 12, 12, tzinfo=UTC)
+    template = {
+        "alias": None,
+        "status": "open",
+        "owner": "cto",
+        "target_utc": None,
+        "done_when": "proof",
+        "created_utc": now,
+    }
+    rows = [
+        {**template, "id": f"C-{n:04d}", "kind": kind, "statement": statement}
+        for n, (kind, statement) in enumerate(
+            [
+                ("handoff_note", "Handoff body"),
+                ("owner_wait", "Blocking decision"),
+                ("inflight", "Task details"),
+                ("blocker", "Blocker details"),
+                ("goal", "Program goal"),
+                ("standing_order", "Standing direction"),
+            ]
+            + [("operator_order", "Order details " + "ї" * 150)] * 300,
+            start=1,
+        )
+    ]
+    closed = {**rows[-1], "id": "C-0900", "status": "done"}
+    old_note = {**rows[0], "id": "C-0901", "created_utc": now - timedelta(days=1)}
+    answers = [{"id": "C-0902", "lane": "infra", "statement": "Prior ask", "utc": now, "answer": "Go"}]
+    startup = tracker.render([*rows, closed, old_note], "cto", owner_answers=answers)
+
+    assert startup == tracker.render(rows, "cto", owner_answers=answers)
+    assert len(startup.encode()) < 4_000
+    assert "Handoff body" in startup and "Blocking decision" in startup
+    assert "C-0902" in startup and "Go" in startup
+    assert {row["id"] for row in rows} <= set(startup.replace(":", " ").split())
+    assert "Order details" not in startup
+    assert "Order details" in tracker.render(rows, "cto", verbose=True, owner_answers=answers)
+
+
 def test_continuity_items_hidden_by_render_truncation():
     """A backlog larger than the startup byte budget must still render."""
     order = (

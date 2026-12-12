@@ -393,7 +393,7 @@ def test_machinery_split_pages_contracts_shared_assets_and_scoped_reads():
             "/api/fleet/model-stats/planning",
             "/api/git/pull-requests",
         },
-        "projects.html": {"/api/milestones", "/api/fleet/model-stats/planning"},
+        "projects.html": {"/api/milestones", "/api/fleet/model-stats/planning", "/api/git/pull-requests", "/api/journal"},
         "subscriptions.html": {
             "/api/state/routing-budget",
             "/api/runtime/logins",
@@ -436,7 +436,9 @@ def test_machinery_split_pages_contracts_shared_assets_and_scoped_reads():
     for filename, allowed in expected_apis.items():
         text = (dashboards / filename).read_text(encoding="utf-8")
         assert '<link rel="stylesheet" href="/machinery.css">' in text, filename
-        assert '<script src="/machinery.js"></script>' in text, filename
+        chrome_script = '<script src="/machinery.js"></script>'
+        assert text.count(chrome_script) == 1, filename
+        assert text.index(chrome_script) < text.index('<link rel="stylesheet" href="/machinery.css">'), filename
         assert 'class="skip" href="#main"' in text, filename
         assert '<main id="main" tabindex="-1">' in text, filename
         assert 'id="machinery-nav"' in text, filename
@@ -1257,6 +1259,13 @@ assert.doesNotMatch(staleChip, /observed|cached/);
 const staleSummary = renderQueueSummary(sixteenPrs, 'expired', 441);
 assert.match(staleSummary, /<b>16<\/b> open PRs, <b>0<\/b> queued \(7 min old, stale\)/);
 assert.doesNotMatch(staleSummary, /observed|cached|snapshot is expired/i);
+
+// A healthy collector cannot establish zero after the Monitor configuration removed its rows.
+const unreadable = {status: 'ok', repositories: [], coverage_partial: true,
+  monitor: {status: 'configuration_error', reason: 'invalid_monitor_accent'}};
+assert.match(M.prChips(unreadable, '/pull-requests', 'fresh', 0).join(''), /PRs unknown/);
+const partial = {...sixteenPrs, coverage_partial: true};
+assert.match(M.prChips(partial, '/pull-requests', 'fresh', 125).join(''), /coverage incomplete/);
 """
     ran = subprocess.run(
         ["node", "-e", node_script, str(dashboards / "machinery.js")],

@@ -1,4 +1,6 @@
 graft lu_machinery
+# The detached CTO launchers are package entrypoints, including in the sdist.
+include lu_machinery/start-codex-cto.sh
 # CI census inputs belong to the selected checkout, including this repository's.
 # components.json stays bundled for component_shadow's release fingerprint;
 # stack_pins.yaml stays for ops.host_stack_drift, not the CI report.

@@ -210,11 +210,22 @@ binds itself explicitly, with the same identity and policy arguments as `init`:
 Under a non-blocking ledger lock the command copies the predecessor's exact bytes
 to `predecessors/issue-<N>.<first 16 hex of sha256>.json` beside the ledger, then
 writes a successor ledger with the predecessor's AC snapshot, evidence-type
-correction history, required checks, terminal goal, author family, remaining
-scope and PR binding (a `--pr` binds only an unbound predecessor). The optional `predecessor_ledger`
-object records `archive_path`, `sha256` (`sha256:<hex>` of the archived bytes) and
-`bound_at`. Evidence and receipts start empty; re-record them for the current head.
-Nothing is deleted, and `init` and `init --reuse` are unchanged.
+correction history, required checks, terminal goal, author family and remaining
+scope. The `predecessor_ledger` object records `archive_path`, `sha256`
+(`sha256:<hex>` of the archived bytes) and `bound_at`. Evidence and receipts
+start empty. Re-record them for the current head. Nothing is deleted.
+
+The command keeps the existing PR binding by default. Supply `--pr <number>`
+to bind an unbound ledger or to name a replacement PR. For a replacement, a
+repository-qualified GitHub read must confirm that the exact predecessor PR
+is closed with `merged: false` and `merged_at: null`. The archive record then
+includes `pr_replacement`, with the original PR number in `predecessor_pr`
+and `reason: predecessor_closed_unmerged`. An open or merged predecessor, or
+a read that fails to establish its exact closed-unmerged status, blocks the
+replacement. Older archive records remain valid without `pr_replacement`.
+
+GitHub reads use the ledger identity's repository explicitly. These reads
+work with the default shared-state anchor outside a Git checkout.
 
 It exits 2 without writing either file on `LIFECYCLE_LOCK_HELD`,
 `PREDECESSOR_LEDGER_MISSING`, `SUCCESSOR_IDENTITY_UNCHANGED` (use `init --reuse`),

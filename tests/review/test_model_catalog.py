@@ -8,7 +8,7 @@ import io
 import json
 from contextlib import redirect_stderr, redirect_stdout
 from copy import deepcopy
-from dataclasses import asdict, is_dataclass
+from dataclasses import asdict, is_dataclass, replace
 from datetime import UTC, datetime
 from pathlib import Path
 from unittest.mock import patch
@@ -23,7 +23,6 @@ from lu_machinery.review.model_catalog import (
     require_execution_model,
 )
 from tests.helpers import machinery_package
-
 from tests.helpers.product_tree import configured_roots  # noqa: F401
 
 FIXTURE = Path(__file__).resolve().parents[1] / "fixtures/routing_baseline"
@@ -82,9 +81,40 @@ def test_critical_resolver_admits_grok_when_other_seats_excluded(tmp_path, monke
     assert resolution["branch_facts"]["existing_families"] == ["anthropic", "google"]
     assert resolution["branch_facts"]["subject_seats"] == ["codex"]
     assert resolution["resolved_risk"] == "critical"
+    assert all(row["concrete_model"] != "gpt-6.3-astra" for row in resolution["trace"])
     seat = resolution["selected"]
     assert (seat["name"], seat["family"], seat["transport"]) == ("grok-4.7-native", "xai", "native_grok")
     assert seat["invocation"].endswith("--agent grok --model grok-4.7 --effort high")
+
+
+@pytest.mark.parametrize("profile", ["code", "infra"])
+@pytest.mark.parametrize("risk", ["low", "medium", "high", "critical"])
+@pytest.mark.usefixtures("neon_code_review_on")
+def test_browser_requirement_routes_around_a_browserless_review_boundary(profile, risk):
+    """Defect class: a UI review is sent to AGY or gets an untyped refusal."""
+    from lu_machinery.review.reviewer_resolver import REVIEW_CANDIDATES, ResolverInputs, resolve_reviewer
+    from tests.claude_route_accounts import HOST_ACCOUNT
+    from tests.helpers import current_sol
+
+    neon = REVIEW_CANDIDATES["gemini-4-neon-high"]
+    inputs = ResolverInputs(
+        author_model=current_sol(), review_profile=profile, risk=risk,
+        structural=True, claude_account=HOST_ACCOUNT,
+    )
+    ordinary = resolve_reviewer(inputs, ((neon,),))
+    assert ordinary.selected is not None and ordinary.selected.name == neon.name
+
+    browser = replace(inputs, required_capabilities=frozenset({"browser"}))
+    selected = resolve_reviewer(browser)
+    assert selected.selected is not None
+    assert "browser" in REVIEW_CANDIDATES[selected.selected.name].capabilities
+    neon_result = next(candidate for candidate in selected.trace if candidate.name == neon.name)
+    assert (neon_result.status, neon_result.reason) == ("excluded", "missing required capabilities: ['browser']")
+
+    refused = resolve_reviewer(browser, ((neon,),))
+    assert refused.selected is None
+    assert refused.reason_code == "REVIEW_BROWSER_UNAVAILABLE"
+    assert "required browser capability" in refused.fail_closed_reason
 
 
 def observed(call):
@@ -887,7 +917,8 @@ def test_retirement_11327_overlay_is_limited_to_fable_kimi_and_the_shared_meter(
 
 
 @pytest.mark.parametrize("configuration", ("host-cli", "no-cli"))
-def test_sources_tool_overlay_adds_only_approved_read_only_grants(configuration, configured_roots):
+@pytest.mark.usefixtures("configured_roots")
+def test_sources_tool_overlay_adds_only_approved_read_only_grants(configuration):
     """Only the approved word-card and cached Wikipedia grants alter the captured argv."""
     from lu_machinery.agent_runtime.sources_read_only import sources_tool_sets
 
@@ -1228,6 +1259,8 @@ def assert_frozen_surfaces(actual, *, surfaces):
                     "2660fee9b21105e8171f20addcf97a9fb558775e50cbd95565901405df99a8f6",
                 ("models", "gemini-3.7-flash-high", "notes"):
                     "8932dc718d4178042a425266545359a6db462a425573f27e4dc29f384ded2a2f",
+                ("models", "gpt-6.1-terra", "notes"):
+                    "c4f8fc34d71443a4530f43d4cf69845cfaf1d9f837a3278706b93a33f96b441a",
             }
             for path, digest in reviewed_prose.items():
                 actual_row, expected_row = value, expected
@@ -1278,6 +1311,9 @@ def assert_frozen_surfaces(actual, *, surfaces):
             }
             for candidate in UKRAINIAN_REVIEW_CANDIDATES:
                 expected["review_candidates"][candidate]["review_profiles"].append("ukrainian")
+            # #2608: the native read-only boundary exposes the installed browser package.
+            for candidate in ("openai_frontier", "openai_frontier_b", "claude-opus-5-5", "claude-sonnet-5-5"):
+                expected["review_candidates"][candidate]["capabilities"].append("browser")
             # #2356 (operator 2026-12-09): Neon reviews only Ukrainian until the Gemini pool reset
             # (2026-12-12T21:51Z); the restore removes this overlay with the catalog line.
             expected["review_candidates"]["gemini-4-neon-high"]["review_profiles"] = ["ukrainian"]
@@ -1305,12 +1341,27 @@ def assert_frozen_surfaces(actual, *, surfaces):
             # Savant's routes (read-only trials, public write drafts #898) leave the formal reviewer receipts intact.
             savant = value["models"].pop("subq-savant-1.4")
             assert hashlib.sha256(encode(savant)).hexdigest() == "0c013acfe25090931cd2207a48c531e8e82da1c9fde0d731a51d23101c939679"
-            # #2542 (ASTRA63-COUNCIL-1211): GPT-6.3 Astra is the read-only OpenAI advisor/council model; formal reviewer receipts stay intact.
+            # #2542 adds the OpenAI advisor/council model. #2630 adds two authoring roles
+            # and workspace-write mode. Keep the original advisor row and reviewer receipts frozen.
             # F8: exclude explanatory prose `notes` before hashing so editorial note edits do not break the routing freeze.
             astra63 = value["models"].pop("gpt-6.3-astra")
             astra63.pop("notes", None)
+            assert astra63["modes"] == ["read-only", "workspace-write"]
+            astra63["modes"].remove("workspace-write")
+            for role in ("implementation", "document_authoring"):
+                astra63["roles"].remove(role)
             assert hashlib.sha256(encode(astra63)).hexdigest() == "9f0e43afe6d5c38af755733b73af55cc3cb5bd4872d96abf33695835d0304cd7"
             assert value["budget_substitution_models"]["codex"].pop("gpt-6.3-astra") == "gpt-6.2-sol"
+            # #2570 admits the nested CTO policy only. Keep the ordinary driver row frozen.
+            assert value["orchestrator_seats"]["codex"].pop("cto") == {
+                "model_id": "gpt-6.3-astra",
+                "transport": "native_codex",
+                "effort": "high",
+                "context_profile": "native_codex_cto",
+                "auto_compact_limit_scope": "total",
+                "planning_limit_tokens": 500_000,
+                "early_handoff_tokens": 425_000,
+            }
         assert value == expected, f"current surface differs: {surface}"
 
 
@@ -1330,6 +1381,7 @@ def refresh_current_baseline():
     catalog["models"].pop("subq-savant-1.4")
     catalog["models"].pop("gpt-6.3-astra")
     catalog["budget_substitution_models"]["codex"].pop("gpt-6.3-astra", None)
+    catalog["orchestrator_seats"]["codex"].pop("cto")
     gemma = "google-ais/gemma-4-31b-it"
     catalog["models"][gemma] = previous["models"][gemma]
     catalog["review_scheduler"]["activity_roles"]["review"] = previous["review_scheduler"]["activity_roles"]["review"]

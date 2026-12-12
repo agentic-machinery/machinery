@@ -26,6 +26,7 @@ from lu_machinery.guardrails.delegate_ownership import ClaimKind, PathClaim, cla
 from lu_machinery.orchestration.fleet_repos import FleetRepoError, load_fleet_repos, resolve_active_fleet_repo
 
 from . import subscriptions
+from .config import MonitorProjects
 from .delegate_router import active_snapshot
 from .git_hygiene_router import confirmed_public_by_key, registry_public
 from .monitor_context import MonitorContext
@@ -825,7 +826,9 @@ def _served_public(snap: IssueSnapshot, confirmed: frozenset[tuple[str, str]]) -
         slug for slug in snap.public if (key := snap.key_by_slug.get(slug)) is not None and (key, slug) in confirmed))
 
 
-def stored_payload(ctx: MonitorContext, rates: Mapping[str, Any], *, cache_only: bool = False) -> dict[str, Any]:
+def stored_payload(
+    ctx: MonitorContext, rates: Mapping[str, Any], *, cache_only: bool = False, monitor: MonitorProjects | None = None,
+) -> dict[str, Any]:
     """The planning payload from stored collections; ``cache_only`` schedules nothing and never waits."""
     stored_issues = _cached(ctx, "issues", ISSUE_REFRESH_S, collect_issues, schedule=not cache_only)
     stored_meters = _cached(ctx, "meters", METER_REFRESH_S, collect_meters, schedule=not cache_only)
@@ -834,12 +837,29 @@ def stored_payload(ctx: MonitorContext, rates: Mapping[str, Any], *, cache_only:
         age = stored_issues[1]
         stale = age > ISSUE_STALE_S
         snap = _served_public(snap, confirmed_public_by_key(ctx))
+        if monitor is not None:
+            snap = replace(snap, public=snap.public - monitor.hidden_slugs)
         issues = project_issues(
             snap, _workers(ctx, snap.aliases, cache_only=cache_only) if not stale else None, stale=stale)
+        if monitor is not None:
+            for group in ("blocked", "ready", "ready_now", "blockers"):
+                for row in issues[group]:
+                    if row["ref"] is not None:
+                        slug = row["ref"].partition("#")[0]
+                        if key := monitor.public_key(snap.key_by_slug.get(slug, ""), slug, "planning"):
+                            row["project_key"] = key
+            issues["covered_project_keys"] = sorted({
+                key for slug in snap.public
+                if (key := monitor.public_key(snap.key_by_slug.get(slug, ""), slug, "planning"))
+            }) if issues["status"] == "ok" else []
         issues["age_s"] = round(age, 2)
         issues["observed_at"] = snap.observed_at
         issues["forge_reads"] = dict(snap.forge_reads)
     meters = MeterSnapshot({}, {}, {})
     if stored_meters is not None and stored_meters[1] <= METER_STALE_S and isinstance(stored_meters[0], MeterSnapshot):
         meters = stored_meters[0]
-    return {"schema_version": SCHEMA_VERSION, "issues": issues, "capacity": forecast(meters, rates, now=datetime.now(UTC))}
+    result = {"schema_version": SCHEMA_VERSION, "issues": issues,
+              "capacity": forecast(meters, rates, now=datetime.now(UTC))}
+    if monitor is not None:
+        result["monitor"] = monitor.catalog()
+    return result

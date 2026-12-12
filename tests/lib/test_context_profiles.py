@@ -149,6 +149,21 @@ def test_resolution_fails_closed_without_trusted_route_metadata() -> None:
     assert mismatch["model_mismatch"]
     assert mismatch["expected_main_context_window_tokens"] == 1_000_000
 
+    # An Astra profile can only bind an explicitly scoped CTO session.
+    astra = "gpt-6.3-astra"
+    for profile, model, seat, reason in (
+        ("native_codex", astra, None, "model-mismatch"),
+        ("native_codex", astra, "cto", "seat-mismatch"),
+        ("native_codex_cto", astra, None, "seat-mismatch"),
+        ("native_codex_cto", astra, "driver", "seat-mismatch"),
+        ("native_codex_cto", None, "cto", "missing-model"),
+        ("native_codex_cto", CURRENT_SOL, "cto", "model-mismatch"),
+    ):
+        refused = resolve_profile(profile, model, seat=seat)
+        assert (refused["profile_id"], refused["resolution_reason"], refused["trusted"]) == (
+            "fallback", reason, False,
+        )
+
 
 @pytest.mark.parametrize(
     ("model_id", "expected_profile"),
@@ -226,7 +241,9 @@ def test_shell_resolver_exports_only_project_private_fields() -> None:
         env | LC_ALL=C sort
         printf '%s\n' '__AFTER_PROFILE_RESOLUTION__'
         source {shlex.quote(os.fspath(SHELL_RESOLVER))}
-        resolve_context_profile sol_lead {CURRENT_SOL}
+        if resolve_context_profile native_codex_cto gpt-6.3-astra driver; then exit 23; fi
+        [[ ! -v LEARN_UKRAINIAN_PROFILE_ID ]]
+        CLAUDE_PROFILE_RESOLVER_PY=/dev/null resolve_context_profile native_codex_cto gpt-6.3-astra cto
         env | LC_ALL=C sort
     """
     result = subprocess.run(
@@ -262,8 +279,13 @@ def test_shell_resolver_exports_only_project_private_fields() -> None:
 
     assert set(after) - set(before) == set(exported)
     assert set(exported) == {f"LEARN_UKRAINIAN_{key}" for key in EXPECTED_ENV0_KEYS}
-    assert exported["LEARN_UKRAINIAN_PROFILE_ID"] == "sol_lead"
-    assert exported["LEARN_UKRAINIAN_MAIN_CONTEXT_WINDOW_TOKENS"] == "272000"
+    assert "context-profile refusal: seat-mismatch" in result.stderr
+    assert exported["LEARN_UKRAINIAN_PROFILE_ID"] == "native_codex_cto"
+    assert exported["LEARN_UKRAINIAN_MAIN_MODEL_ID"] == "gpt-6.3-astra"
+    assert exported["LEARN_UKRAINIAN_MAIN_CONTEXT_WINDOW_TOKENS"] == "1050000"
+    assert exported["LEARN_UKRAINIAN_AUTO_COMPACT_CAPACITY_TOKENS"] == "450000"
+    assert exported["LEARN_UKRAINIAN_COLD_START_BUDGET_TOKENS"] == "100000"
+    assert exported["LEARN_UKRAINIAN_TRUSTED"] == "1"
     assert "eval " not in SHELL_RESOLVER.read_text(encoding="utf-8")
 
 

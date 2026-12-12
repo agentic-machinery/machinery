@@ -428,6 +428,10 @@ def test_invalid_schema_result_cannot_settle_done(dispatch, monkeypatch, output,
             kw["stdout"].write(("\n".join(json.dumps(event) for event in events) + "\n").encode())
         else:
             kw["stdout"].write(b'{"type":"turn.completed"}\n')
+            kw["stderr"].write(
+                br'CreateProcess { message: "Rejected(\"Failed to create unified exec process: '
+                br'fixture-private-command (os error 7)\")" }' + b"\n"
+            )
         return SimpleNamespace(pid=None, returncode=0, wait=lambda *a, **kw: 0)
 
     monkeypatch.setattr(worker.write_boundary, "launcher", lambda _spec, invocation, _task: list(invocation.argv))
@@ -436,6 +440,9 @@ def test_invalid_schema_result_cannot_settle_done(dispatch, monkeypatch, output,
     worker.supervise(path, spec.options, 10)
     settled = json.loads(path.read_text())
     assert settled["status"] == status
+    if agent == "sol":
+        assert settled["codex_exec_rejection_reasons"] == ["exec_launch_failed_os_error_7"]
+        assert "fixture-private-command" not in json.dumps(settled)
     if status == "failed":
         assert settled["error"] == "review_structured_reply_invalid"
         detail = "structured output does not match schema (required)" if output == "{}" else (

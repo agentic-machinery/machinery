@@ -932,6 +932,16 @@ def merged_run_evidence(
         report["criteria_passed"] and not cleanup_residual and evaluation["goal_reached"]
         and not evaluation["hard_blockers"] and not report["unchecked_criteria"]
     )
+    if report["criteria_passed"] and not cleanup_residual and evaluation["goal_reached"] and not report["blockers"]:
+        if report["unchecked_criteria"]:
+            report["next_mutation"] = "sync-acs"
+        elif github["issue"].get("state") == "OPEN":
+            report["next_mutation"] = "close-issue"
+    if any({"test", "ci"}.intersection(item["missing"]) for item in criteria):
+        report["execution_required"] = (
+            "For each missing test or CI proof, use task_closeout add-evidence with the current PR head, "
+            "the exact successful job URL from run_url, and details.step_names naming the successful criterion steps."
+        )
     github["closeout_run"] = report
     if not report["criteria_passed"]:
         github["error"] = "CLOSEOUT_CRITERION_EXECUTION_OR_PROOF_MISSING"

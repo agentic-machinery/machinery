@@ -7,8 +7,8 @@ formal-review health tracks consecutive failed or crashed receipt-gated reviews
 regardless of duration. Two failures by default make a lane unavailable for
 reviewer selection. A done review, including a successful contract canary run,
 clears the streak. Pre-launch refusals, Ukrainian verdicts, timeouts,
-cancellations, and non-review tasks leave the streak unchanged. Each AGY
-account's Gemini pool keeps its own formal-review streak.
+cancellations, and non-review tasks leave the streak unchanged. Each Claude
+account and AGY Gemini pool keeps its own formal-review streak.
 """
 
 import logging
@@ -22,8 +22,11 @@ from typing import Any
 
 from lu_machinery.agent_identity import normalize_seat, seat_read_aliases
 from lu_machinery.agent_runtime.agy_accounts import AGY_ACCOUNT_POOLS, DEFAULT_AGY_ACCOUNT, agy_account_of_record
+from lu_machinery.agent_runtime.attempt_boundary import DEFAULT_CLAUDE_ACCOUNT
 from lu_machinery.api.lane_health_redaction import REDACTION_PLACEHOLDER_RE, redact_lane_health_diagnostics
 from lu_machinery.common.task_store_paths import read_cached_task_record
+from lu_machinery.dispatcher.types import ClaudeProviderRefusal
+from lu_machinery.fleet.claude_account_lane import account_from_record
 from lu_machinery.orchestration.dispatch_admission import subscription_meter
 from lu_machinery.orchestration.task_record_store import ARCHIVE_DIR_NAME, iter_task_record_stats
 from lu_machinery.review.language_lane import is_ukrainian_review
@@ -131,7 +134,7 @@ BASIS_RECENT_TASKS = "recent_tasks"
 BASIS_SCAN_OBSERVED_IDLE = "scan_observed_idle"
 BASIS_SCAN_UNAVAILABLE = "scan_unavailable"
 AGY_GEMINI_POOL = AGY_ACCOUNT_POOLS[DEFAULT_AGY_ACCOUNT]
-FORMAL_REVIEW_HEALTH_FIELDS = ("formal_review_healthy", "formal_review_consecutive_failures")
+_CLAUDE_TOKEN_FIELDS = ("input_tokens", "output_tokens", "cache_read_input_tokens", "cache_creation_input_tokens")
 
 
 @dataclass(frozen=True)
@@ -184,10 +187,23 @@ class LaneHealthScan:
         }
 
 
-def _formal_review_streak(
-    tasks: list[dict[str, Any]], *, agy_gemini_only: bool = False, agy_account: str | None = None,
-) -> int | None:
-    """Consecutive failed formal reviews, newest first; ``agy_account`` keeps only that AGY account's records."""
+def _claude_pre_model_refusal(record: dict[str, Any]) -> bool:
+    usage = record.get("usage")
+    total_cost = usage.get("total_cost_usd") if isinstance(usage, dict) else None
+    return (
+        record.get("provider_terminal_error_code") in tuple(ClaudeProviderRefusal)
+        and normalize_agent_name(record.get("agent")) == "claude"
+        and record.get("resolved_model_known") is False
+        and record.get("resolved_model") in (None, "unknown")
+        and isinstance(usage, dict)
+        and usage.get("modelUsage", {}) == {}
+        and (total_cost is None or (type(total_cost) in (int, float) and total_cost == 0))
+        and all(type(usage.get(key)) is int and usage[key] == 0 for key in _CLAUDE_TOKEN_FIELDS)
+    )
+
+
+def _formal_review_streak(tasks: list[dict[str, Any]], *, agy_gemini_only: bool = False) -> int | None:
+    """Consecutive failed formal reviews, newest first."""
     failures = 0
     for record in reversed(tasks):
         status = record.get("status")
@@ -197,6 +213,7 @@ def _formal_review_streak(
             or record.get("never_started_reason")
             or is_ukrainian_review(record)
             or status not in ("done", "failed", "crashed")
+            or (status == "failed" and _claude_pre_model_refusal(record))
         ):
             continue
         if agy_gemini_only:
@@ -209,12 +226,6 @@ def _formal_review_streak(
                 or not model_id.startswith("gemini-")
                 or subscription_meter("agy", model=model_id) != AGY_GEMINI_POOL
             ):
-                continue
-        if agy_account is not None:
-            # #2356 AC-04: one account's failures or successes never decide another account's seat. An
-            # unlabelled record ran on the default account; an unknown label belongs to no account.
-            label = DEFAULT_AGY_ACCOUNT if record.get("agy_account") is None else agy_account_of_record(record)
-            if label != agy_account:
                 continue
         if status == "done":
             return failures
@@ -350,7 +361,13 @@ def scan_lane_health(
 
         # Count consecutive spawn failures walking backward from the newest task
         observed_outcome = False
+        saw_spawn_task = False
         for record in reversed(tasks):
+            # Claude formal reviews already have an account-local outcome below.
+            # A short review failure must not also trip the shared spawn streak.
+            if lane == "claude" and record.get("schema_version") == 2 and record.get("require_review_verdict") is True:
+                continue
+            saw_spawn_task = True
             # Active or incomplete records provide no settled lane outcome.
             duration = record.get("duration_s")
             if (
@@ -373,7 +390,9 @@ def scan_lane_health(
                 # Preserve the existing settled-outcome streak rule.
                 break
 
-        is_healthy = consecutive_failures < failures_threshold if observed_outcome else None
+        # A review-only window is idle for coding, unlike an active, unsettled coding window.
+        coding_health_observed = observed_outcome or not saw_spawn_task
+        is_healthy = consecutive_failures < failures_threshold if coding_health_observed else None
 
         span_minutes = 0
         if not is_healthy and streak_tasks:
@@ -390,18 +409,34 @@ def scan_lane_health(
             else newest_failure.get("stderr_excerpt")
         )
 
-        if lane == "agy":
-            for account, pool in AGY_ACCOUNT_POOLS.items():
-                gemini_failures = _formal_review_streak(tasks, agy_gemini_only=True, agy_account=account)
-                if gemini_failures is not None:
-                    formal_review_pools[pool] = _formal_review_fields(gemini_failures, failures_threshold)
+        if lane in {"agy", "claude"}:
+            account_tasks: dict[str, list[dict[str, Any]]] = {}
+            for record in tasks:
+                if lane == "agy":
+                    label = DEFAULT_AGY_ACCOUNT if record.get("agy_account") is None else agy_account_of_record(record)
+                    pool = AGY_ACCOUNT_POOLS.get(label) if label is not None else None
+                else:
+                    label = account_from_record(record, agent=lane).label
+                    pool = f"claude:{label}" if label is not None else None
+                if pool is not None:
+                    account_tasks.setdefault(pool, []).append(record)
+            for pool, account_records in account_tasks.items():
+                failures = _formal_review_streak(account_records, agy_gemini_only=lane == "agy")
+                if failures is not None:
+                    formal_review_pools[pool] = _formal_review_fields(failures, failures_threshold)
+
+        formal_review = (
+            formal_review_pools.get(f"claude:{DEFAULT_CLAUDE_ACCOUNT}", _formal_review_fields(0, failures_threshold))
+            if lane == "claude"
+            else _formal_review_fields(_formal_review_streak(tasks) or 0, failures_threshold)
+        )
 
         health_data[lane] = {
             "healthy": is_healthy,
-            "consecutive_failures": consecutive_failures if observed_outcome else None,
-            "span_minutes": span_minutes if observed_outcome else None,
+            "consecutive_failures": consecutive_failures if coding_health_observed else None,
+            "span_minutes": span_minutes if coding_health_observed else None,
             "last_error": last_error,
-            **_formal_review_fields(_formal_review_streak(tasks) or 0, failures_threshold),
+            **formal_review,
         }
 
     return LaneHealthScan(

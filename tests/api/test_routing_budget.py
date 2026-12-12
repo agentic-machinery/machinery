@@ -1314,7 +1314,10 @@ def test_api_credit_pools_report_route_and_cycle_spend_from_dispatch_tokens(monk
         row = pools[pool]
         assert (row["route"], row["use"], row["spend_lower_bound"]) == (route, "dispatch", lower_bound), pool
         assert row["usage_usd"] == pytest.approx(spent) and row["balance"] == pytest.approx(200 - spent), pool
-        assert row["unmeasured"] == ["burn"], pool  # one reading: no burn yet, never a guessed pace
+        if pool == "claude:a:api_credit":
+            assert row["unmeasured"] == [] and row["burn_pct_per_hour"] > 0
+        else:
+            assert row["unmeasured"] == ["burn"], pool
         public = state_router._public_credit_pool(row)
         assert (public["route"], public["usage_usd"], public["spend_lower_bound"]) == (
             route, pytest.approx(spent), lower_bound), pool
@@ -1428,7 +1431,8 @@ def test_lower_bound_or_unreadable_spend_never_raises_credit_expiring_unspent(mo
     snapshot = _api_credit_snapshot(now)
     first = subscriptions.credit_pool_statuses(snapshot, config, now=now - timedelta(hours=2), readings=readings,
                                                tasks=tasks)["claude:b:api_credit"]
-    assert (first["usage_usd"], first["spend_lower_bound"], first["unmeasured"]) == (0, False, ["burn"])
+    assert (first["usage_usd"], first["spend_lower_bound"], first["unmeasured"]) == (0, False, [])
+    assert first["burn_pct_per_hour"] == 0
     # A run cancelled before it reported usage settles between the two readings: its spend is unknown.
     _api_credit_run(tasks, "szb-cancelled", now - timedelta(hours=1), agent="claude", account="szb",
                     status="cancelled", usage=None)

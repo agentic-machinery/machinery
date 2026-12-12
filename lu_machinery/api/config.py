@@ -5,10 +5,140 @@ code in ``scripts.project_api.config`` (Monitor split, C-4687).
 """
 
 import os
+from dataclasses import dataclass
+from functools import cache
 from pathlib import Path
+from typing import Any
 
 from lu_machinery import state_paths
-from lu_machinery.common.repo_root import StateRootError, machinery_path, product_root, state_root
+from lu_machinery.common.repo_root import MachineryConfigError, StateRootError, machinery_path, product_root, state_root
+from lu_machinery.orchestration import fleet_repos
+
+# These two anchors predate Monitor project keys and already have public bookmarks.
+_LEGACY_PROJECT_ANCHORS = {"public": "project-public", "kube-dojo": "project-kube-dojo"}
+
+
+@dataclass(frozen=True)
+class MonitorProjects:
+    """Public presentation metadata, kept apart from the cached source observations."""
+
+    named: dict[str, fleet_repos.MonitorProject]
+    hidden: frozenset[str]
+    hidden_slugs: frozenset[str]
+    active_slugs: dict[str, str]
+    aggregate_keys: dict[str, str]
+    reason: str | None = None
+
+    def catalog(self) -> dict[str, Any]:
+        return {
+            "status": "configuration_error" if self.reason else "ok",
+            "reason": self.reason,
+            "projects": [
+                {"key": project.key, "name": project.name, "accent": project.accent, "sources": project.sources,
+                 **({"legacy_anchor": legacy} if (legacy := _LEGACY_PROJECT_ANCHORS.get(key)) else {})}
+                for key, project in self.named.items()
+            ],
+        }
+
+    def public_key(self, registry_key: str, slug: str, source: str) -> str | None:
+        project = self.named.get(registry_key)
+        if project is not None and source in project.sources and self.active_slugs.get(registry_key) == slug.lower():
+            return project.key
+        return None
+
+    def repository_rows(self, rows: list[dict[str, Any]], source: str) -> list[dict[str, Any]]:
+        """Apply presentation after the source has made its own authorization decision."""
+        if self.reason == "monitor_registry_unavailable":
+            return []
+        result = []
+        for row in rows:
+            key, slug = row.get("key"), row.get("repository")
+            if key in self.hidden or (isinstance(slug, str) and slug.lower() in self.hidden_slugs):
+                continue
+            if key not in self.aggregate_keys:
+                # The cached reading may still contain a removed registry entry.
+                continue
+            project = self.named.get(key)
+            if project is not None:
+                if row.get("private") is False and isinstance(slug, str) and self.active_slugs.get(key) == slug.lower():
+                    row = {**row, "key": project.key, "name": project.name, "monitor_key": project.key,
+                           "project_key": self.public_key(key, slug, source)}
+                    result.append(row)
+                    continue
+                if row["status"] == "unknown" and source == "pull_requests":
+                    result.append({**row, "key": project.key, "name": project.name, "repository": None,
+                                   "private": False, "monitor_key": project.key, "project_key": None})
+                    continue
+                if row.get("private") is False:
+                    # A different slug under the same key cannot carry evidence into the selected project.
+                    continue
+            if row.get("private") is True or key not in self.active_slugs or project is not None:
+                # Source readers already redact private content. Hide its identifying row fields too.
+                private_key = self.aggregate_keys[key]
+                name = "Private infrastructure" if private_key == "infra-private" else "Private project"
+                row = {**row, "key": private_key, "name": name, "repository": None, "private": True}
+            result.append(row)
+        return result
+
+
+@cache
+def _monitor_projects(path: Path) -> MonitorProjects:
+    try:
+        declared = fleet_repos.monitor_declarations(path)
+        repos = fleet_repos.load_fleet_repos(path)
+    except (ValueError, OSError, RuntimeError):
+        return MonitorProjects({}, frozenset(), frozenset(), {}, {}, "monitor_registry_unavailable")
+    named: dict[str, fleet_repos.MonitorProject] = {}
+    hidden: set[str] = set()
+    used: set[str] = set()
+    reason = None
+    for index, key in enumerate(repos):
+        if key not in declared:
+            continue
+        try:
+            project = fleet_repos.parse_monitor_project(declared[key], index)
+            if project is None:
+                hidden.add(key)
+                continue
+            if project.key in used:
+                raise fleet_repos.MonitorProjectError("duplicate_monitor_key")
+            used.add(project.key)
+            if repos[key].authorized_visibility == "public":
+                named[key] = project
+        except fleet_repos.MonitorProjectError as exc:
+            reason = reason or str(exc)
+    if reason:
+        # A bad declaration cannot accidentally reveal a project meant to be hidden.
+        named.clear()
+        hidden.update(declared)
+
+    active = {}
+    for key, repo in repos.items():
+        if key in hidden or repo.authorized_visibility != "public":
+            continue
+        try:
+            active[key] = fleet_repos.resolve_active_fleet_repo(key, repos=repos).active_github.lower()
+        except fleet_repos.FleetRepoError:
+            continue
+    aggregate_keys = {key: ("infra-private" if key == "infra-private" else f"private-{index + 1}")
+                      for index, key in enumerate(repos)}
+    return MonitorProjects(
+        dict(sorted(named.items(), key=lambda item: item[1].order)),
+        frozenset(hidden),
+        frozenset(slug.lower() for key in hidden for slug in repos[key].slugs),
+        active,
+        aggregate_keys,
+        reason,
+    )
+
+
+def monitor_projects() -> MonitorProjects:
+    """Read the active profile's registry with the existing restart boundary."""
+    try:
+        path = fleet_repos.default_config_path()
+    except MachineryConfigError:
+        return MonitorProjects({}, frozenset(), frozenset(), {}, {}, "monitor_registry_unavailable")
+    return _monitor_projects(path)
 
 
 def _live_repo_root() -> Path:

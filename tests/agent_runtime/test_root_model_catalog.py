@@ -12,6 +12,7 @@ from pathlib import Path
 import pytest
 
 from lu_machinery.agent_runtime.registry import AGENTS
+from lu_machinery.common.repo_root import machinery_path
 from lu_machinery.dispatcher import checks
 from lu_machinery.review.model_catalog import (
     ModelCatalogError,
@@ -325,6 +326,7 @@ def test_opus_sol_and_reviewers_are_admitted_every_activity(model, activity):
 
 
 def test_recon_models_consult_but_never_review():
+    """Defect class (#2630): Astra loses write admission or gains ordinary driver or review authority."""
 
     assert activity_role_refusal("gpt-6-luna", "consult") is None
     assert activity_role_refusal("gemini-4-neon-high", "consult") is None
@@ -334,21 +336,38 @@ def test_recon_models_consult_but_never_review():
     assert "is retired" in activity_role_refusal("gemini-3.8-flash-high", "review")
     assert "is retired" in activity_role_refusal("gemini-4-carbon-medium", "consult")
     assert "holds no review" in activity_role_refusal("gpt-6-luna", "review")
-    # #2542: GPT-6.3 Astra is read-only advisor/council only (never write or formal review, never in review ladders).
+    # #2570: the interactive CTO seat leaves ordinary driver admission intact.
     catalog = load_model_catalog()
+    codex = catalog["orchestrator_seats"]["codex"]
+    assert codex["model_id"] == CURRENT_SOL
+    assert codex["escalate_model_id"] == CURRENT_SOL
+    assert codex["cto"]["model_id"] == "gpt-6.3-astra"
+    launcher = machinery_path("launchers/codex.sh")
+    driver = subprocess.run(
+        [
+            "bash", "-c",
+            'source "$1"; launcher_error() { echo "$*" >&2; }; '
+            'LC_MODE=driver LC_MODEL=gpt-6.3-astra launcher_adapter_validate',
+            "codex-driver-admission", str(launcher),
+        ],
+        capture_output=True, text=True, timeout=30,
+    )
+    assert driver.returncode == 2
+    assert "Codex model gpt-6.3-astra rejected" in driver.stderr
     astra63 = catalog["models"]["gpt-6.3-astra"]
     assert astra63["lifecycle"] == "active" and astra63["transports"] == ["native_codex"]
     assert astra63["efforts"] == ["low", "medium", "high", "xhigh", "max"]
-    assert astra63["modes"] == ["read-only"]
+    assert astra63["modes"] == ["read-only", "workspace-write"]
+    assert {"implementation", "document_authoring"} <= set(astra63["roles"])
     assert all(c["model_id"] != "gpt-6.3-astra" for c in catalog["review_candidates"].values())
     assert catalog["execution_routing"]["sol_advised_bounded"]["advisor"]["model_id"] == CURRENT_SOL
-    for effort in ("low", "medium", "high", "xhigh", "max", None):
-        checks.check_model_admission("codex", "gpt-6.3-astra", "read-only", {"effort": effort}, b"")
-    for mode in ("workspace-write", "danger"):
-        with pytest.raises(ValueError, match="does not run in mode"):
-            checks.check_model_admission("codex", "gpt-6.3-astra", mode, {"effort": "high"}, b"")
-    with pytest.raises(ValueError, match="holds no review"):
-        checks.check_model_admission("codex", "gpt-6.3-astra", "read-only", {"effort": "high", "risk": "medium"}, b"")
+    for mode in ("read-only", "workspace-write"):
+        for effort in ("low", "medium", "high", "xhigh", "max", None):
+            checks.check_model_admission("codex", "gpt-6.3-astra", mode, {"effort": effort}, b"")
+        with pytest.raises(ValueError, match="holds no review"):
+            checks.check_model_admission("codex", "gpt-6.3-astra", mode, {"effort": "high", "risk": "medium"}, b"")
+    with pytest.raises(ValueError, match="does not run in mode"):
+        checks.check_model_admission("codex", "gpt-6.3-astra", "danger", {"effort": "high"}, b"")
 
 
 def test_unknown_activity_and_unknown_model():

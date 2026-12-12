@@ -680,13 +680,17 @@ def build(tree: Tree, inputs: Tree | CommitInputs | None = None, *, workspace: b
         raise Invalid("missing " + DESCRIPTOR)
     input_digests = {DESCRIPTOR: digest(entry[0])} if workspace else {}
     descriptor = decode(entry[0])
-    if not isinstance(descriptor, dict) or set(descriptor) != {"providers", "sources", "preserve"}:
-        raise Invalid("descriptor requires only providers, sources and preserve")
+    required_keys = {"providers", "sources", "preserve"}
+    if not isinstance(descriptor, dict) or not required_keys <= set(descriptor) <= required_keys | {"codex_cto"}:
+        raise Invalid("descriptor requires providers, sources and preserve, with optional workspace codex_cto")
     providers, sources, preserve = (descriptor[key] for key in ("providers", "sources", "preserve"))
     if not isinstance(providers, list) or not providers or any(p not in TARGETS for p in providers) or len(set(providers)) != len(providers):
         raise Invalid("invalid enabled providers")
     if workspace and "claude" not in providers:
         raise Invalid("a workspace target must enable the claude provider")
+    codex_cto = "codex_cto" in descriptor
+    if codex_cto and (descriptor["codex_cto"] is not True or not workspace or "codex" not in providers):
+        raise Invalid("workspace_codex_cto_invalid: codex_cto requires a workspace enabling Codex")
     if not isinstance(sources, dict) or set(sources) - {"shared", *providers}:
         raise Invalid("invalid source groups")
     roots = {TARGETS[p] for p in providers}
@@ -822,6 +826,20 @@ def build(tree: Tree, inputs: Tree | CommitInputs | None = None, *, workspace: b
         add(".agent", "rules.json", Output(encoded({"exclude": ["core.md", "model-assignment.md", "workflow.md"]}), 0o644, "fleet", "generated:agy-excludes"))
     hook_python = None
     native_configs = {"claude": ".claude/settings.json", "agy": ".agents/hooks.json", "codex": ".codex/hooks.json"}
+    if codex_cto:
+        codex_hooks = native_configs["codex"]
+        if codex_hooks in outputs or ".codex/config.toml" in outputs or tree.has_entry(".codex/config.toml"):
+            raise Invalid("workspace_codex_config_refused: Codex workspace hook configuration is release-owned")
+        # The workspace has no product hook source to trust. Render exactly the
+        # installed release's lifecycle hooks plus its native tool guards.
+        events: dict[str, list[dict]] = {}
+        for requirement in inventory["required_hooks"]["codex"][codex_hooks]:
+            events.setdefault(requirement["path"][1], []).append({
+                **requirement["group"], "hooks": requirement["hooks"],
+            })
+        for event, extra_groups in inventory["codex_cto_hooks"].items():
+            events.setdefault(event, []).extend(extra_groups)
+        add(".codex", "hooks.json", Output(encoded({"hooks": events}), 0o644, "fleet", "generated:workspace-codex"))
     for provider in providers:
         required_configs = inventory["required_hooks"].get(provider, {})
         hook_configs = dict(required_configs)
@@ -1101,9 +1119,16 @@ def report_check(plan: Plan, print_manifest: bool) -> int:
 
 
 def deploy(tree: Tree, *, check: bool, print_manifest: bool = False, inputs_commit: str | None = None,
-           workspace: str | None = None) -> int:
+           workspace: str | None = None, require_codex_cto: bool = False) -> int:
     plan = build(tree, CommitInputs(tree, inputs_commit) if inputs_commit is not None else None,
                  workspace=workspace is not None)
+    if require_codex_cto:
+        hooks = plan.files.get(".codex/hooks.json")
+        if (
+            workspace is None or not check or hooks is None or hooks.source != "generated:workspace-codex"
+            or ".agents/skills/cto/SKILL.md" not in plan.files
+        ):
+            raise Invalid("workspace_codex_cto_unavailable: verified Codex CTO policy is required")
     if workspace is not None:
         return deploy_workspace(tree, plan, workspace, check=check, print_manifest=print_manifest)
     old = old_state(tree)

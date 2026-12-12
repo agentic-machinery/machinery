@@ -6,6 +6,8 @@ import errno
 import json
 import os
 import sqlite3
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
 
 import pytest
 from fastapi import FastAPI
@@ -220,6 +222,7 @@ def test_restored_mtime_does_not_label_stale_in_flight_counts_with_fresh_generat
     task.write_text(json.dumps({"task_id": "task", "agent": "codex", "status": "spawning"}))
     before = task.stat()
     assert delegate_router.list_delegate_tasks(ctx=ctx)["tasks"][0]["status"] == "spawning"
+    delegate_router._TASK_CACHE_WRITER.submit(lambda: None).result(timeout=5)
 
     read_calls = []
     real_read = delegate_router._read_task_state
@@ -264,6 +267,7 @@ def test_restored_mtime_does_not_label_stale_in_flight_counts_with_fresh_generat
     assert delegate_router.list_delegate_tasks(ctx=ctx)["tasks"][0]["status"] == "done"
     assert delegate_router.active_delegate_tasks(ctx=ctx)["total"] == 0
     assert read_calls == [str(task), str(task)]
+    delegate_router._TASK_CACHE_WRITER.submit(lambda: None).result(timeout=5)
     assert state_router._in_flight_by_agent(tasks_dir, task_generation=[])["codex"] == 0
     assert read_calls == [str(task), str(task)]
 
@@ -278,6 +282,7 @@ def test_restored_mtime_does_not_label_stale_in_flight_counts_with_fresh_generat
     assert read_calls == [str(task), str(task), str(task)]
 
     # Rows written before fingerprints were stored are misses, not fresh rows.
+    delegate_router._TASK_CACHE_WRITER.submit(lambda: None).result(timeout=5)
     with sqlite3.connect(tasks_dir / ".task_cache.sqlite3") as db:
         db.execute("UPDATE task_cache SET fingerprint = NULL")
     delegate_router._TASK_STATE_CACHE.clear()
@@ -286,6 +291,7 @@ def test_restored_mtime_does_not_label_stale_in_flight_counts_with_fresh_generat
     assert read_calls == [str(task), str(task), str(task), str(task)]
 
     # Version and delivery observations survive a real SQLite cache restart.
+    delegate_router._TASK_CACHE_WRITER.submit(lambda: None).result(timeout=5)
     delegate_router._TASK_STATE_CACHE.clear()
     monkeypatch.setattr(delegate_router, "_LAST_TASKS_DIR_STR", "")
     row = delegate_router.list_delegate_tasks(ctx=ctx)["tasks"][0]
@@ -340,6 +346,7 @@ def test_db_skipping_scan_does_not_suppress_persistence_or_vanished_row_deletion
     vanished = tasks_dir / "vanished.json"
     vanished.write_text(json.dumps({"task_id": "vanished", "status": "done"}))
     assert delegate_router.list_delegate_tasks(ctx=ctx)["total"] == 1
+    delegate_router._TASK_CACHE_WRITER.submit(lambda: None).result(timeout=5)
     db_path = tasks_dir / ".task_cache.sqlite3"
     with sqlite3.connect(db_path.as_uri() + "?mode=ro", uri=True) as db:
         assert db.execute("SELECT task_id FROM task_cache").fetchall() == [("vanished",)]
@@ -357,10 +364,51 @@ def test_db_skipping_scan_does_not_suppress_persistence_or_vanished_row_deletion
         assert db.execute("SELECT task_id FROM task_cache").fetchall() == [("vanished",)]
 
     assert delegate_router.list_delegate_tasks(ctx=ctx)["tasks"][0]["task_id"] == "added"
+    delegate_router._TASK_CACHE_WRITER.submit(lambda: None).result(timeout=5)
     with sqlite3.connect(db_path.as_uri() + "?mode=ro", uri=True) as db:
         assert db.execute("SELECT task_id, status FROM task_cache ORDER BY task_id").fetchall() == [
             ("added", "done"),
         ]
+
+
+@pytest.mark.parametrize("warm", [False, True], ids=["cold-schema", "dirty-batch"])
+def test_task_inventory_reads_current_rows_while_sqlite_writer_is_locked(tmp_path, warm):
+    """Defect class: schema setup or dirty batch writes block current inventory responses."""
+    ctx = fixture_context(tmp_path)
+    tasks = ctx.roots.batch_state_dir / "tasks"
+    tasks.mkdir(parents=True)
+    db_path = tasks / ".task_cache.sqlite3"
+    task = tasks / "changing.json"
+    task.write_text('{"task_id":"changing","status":"spawning"}')
+    if warm:
+        assert delegate_router.list_delegate_tasks(ctx=ctx)["total"] == 1
+        delegate_router._TASK_CACHE_WRITER.submit(lambda: None).result(timeout=5)
+        task.write_text('{"task_id":"changing","status":"done"}')
+    status = "done" if warm else "spawning"
+
+    app = FastAPI()
+    app.state.ctx = ctx
+    app.include_router(delegate_router.router, prefix="/api/delegate")
+    client = TestClient(app)
+    with ThreadPoolExecutor(max_workers=1) as readers, closing(sqlite3.connect(db_path)) as lock:
+        lock.execute("BEGIN EXCLUSIVE")
+        try:
+            response = readers.submit(client.get, f"/api/delegate/tasks?status={status}").result(timeout=2)
+            assert response.status_code == 200
+            assert [(row["task_id"], row["status"]) for row in response.json()["tasks"]] == [("changing", status)]
+
+            # Another scan can retire the first file before its queued insert is committed.
+            task.unlink()
+            (tasks / "replacement.json").write_text('{"task_id":"replacement","status":"spawning"}')
+            latest = readers.submit(client.get, "/api/delegate/tasks?status=all").result(timeout=2)
+            assert latest.status_code == 200
+            assert [row["task_id"] for row in latest.json()["tasks"]] == ["replacement"]
+        finally:
+            lock.rollback()
+
+    delegate_router._TASK_CACHE_WRITER.submit(lambda: None).result(timeout=5)
+    with closing(sqlite3.connect(db_path.as_uri() + "?mode=ro", uri=True)) as db:
+        assert db.execute("SELECT task_id, status FROM task_cache").fetchall() == [("replacement", "spawning")]
 
 
 def test_directory_only_scan_computes_generation_in_one_pass_without_copying_persisted_cache(tmp_path, monkeypatch):
@@ -377,6 +425,7 @@ def test_directory_only_scan_computes_generation_in_one_pass_without_copying_per
     live_path.write_text(json.dumps({"schema_version": 2, "task_id": "live", "agent": "codex", "status": "spawning"}))
     # Populate persisted cache first.
     assert delegate_router.list_delegate_tasks(ctx=ctx)["total"] == 2
+    delegate_router._TASK_CACHE_WRITER.submit(lambda: None).result(timeout=5)
 
     scan_calls = 0
     real_iter = delegate_router.iter_task_record_stats

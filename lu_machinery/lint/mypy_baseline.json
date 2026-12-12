@@ -875,22 +875,7 @@
     {
       "path": "lu_machinery/api/delegate_router.py",
       "code": "arg-type",
-      "message": "Argument 1 to \"__delitem__\" of \"dict\" has incompatible type \"Path\"; expected \"str\""
-    },
-    {
-      "path": "lu_machinery/api/delegate_router.py",
-      "code": "arg-type",
       "message": "Argument 1 to \"_delegate_task_rows\" has incompatible type \"None | set[Literal['cancelled', 'crashed', 'done', 'dry_run', 'failed', 'needs_finalize', 'no_deliverable', 'rate_limited', 'running', 'spawning', 'timeout']]\"; expected \"None | set[str]\""
-    },
-    {
-      "path": "lu_machinery/api/delegate_router.py",
-      "code": "assignment",
-      "message": "Incompatible types in assignment (expression has type \"str\", variable has type \"Path\")"
-    },
-    {
-      "path": "lu_machinery/api/delegate_router.py",
-      "code": "no-any-return",
-      "message": "Returning Any from function declared to return \"None | SQLiteConnection\""
     },
     {
       "path": "lu_machinery/api/delegate_router.py",
@@ -1401,16 +1386,6 @@
       "path": "lu_machinery/api/telemetry_router.py",
       "code": "no-any-return",
       "message": "Returning Any from function declared to return \"SQLiteConnection\""
-    },
-    {
-      "path": "lu_machinery/api/work_router.py",
-      "code": "arg-type",
-      "message": "Argument 1 to \"qualify_pr_snapshot_age\" has incompatible type \"object\"; expected \"dict[str, Any]\""
-    },
-    {
-      "path": "lu_machinery/api/work_router.py",
-      "code": "arg-type",
-      "message": "Argument 1 to \"qualify_pr_snapshot_age\" has incompatible type \"object\"; expected \"dict[str, Any]\""
     },
     {
       "path": "lu_machinery/api/work_router.py",
@@ -2320,11 +2295,6 @@
     {
       "path": "lu_machinery/dispatcher/agy_sandbox.py",
       "code": "assignment",
-      "message": "Incompatible types in assignment (expression has type \"AttemptEgress\", variable has type \"None\")"
-    },
-    {
-      "path": "lu_machinery/dispatcher/agy_sandbox.py",
-      "code": "assignment",
       "message": "Incompatible types in assignment (expression has type \"Path\", variable has type \"None\")"
     },
     {
@@ -2345,32 +2315,7 @@
     {
       "path": "lu_machinery/dispatcher/agy_sandbox.py",
       "code": "attr-defined",
-      "message": "\"None\" has no attribute \"communicate\""
-    },
-    {
-      "path": "lu_machinery/dispatcher/agy_sandbox.py",
-      "code": "attr-defined",
-      "message": "\"None\" has no attribute \"communicate\""
-    },
-    {
-      "path": "lu_machinery/dispatcher/agy_sandbox.py",
-      "code": "attr-defined",
-      "message": "\"None\" has no attribute \"kill\""
-    },
-    {
-      "path": "lu_machinery/dispatcher/agy_sandbox.py",
-      "code": "attr-defined",
-      "message": "\"None\" has no attribute \"returncode\""
-    },
-    {
-      "path": "lu_machinery/dispatcher/agy_sandbox.py",
-      "code": "attr-defined",
       "message": "\"None\" has no attribute \"wait\""
-    },
-    {
-      "path": "lu_machinery/dispatcher/agy_sandbox.py",
-      "code": "list-item",
-      "message": "List item 0 has incompatible type \"None | str\"; expected \"PathLike[bytes] | PathLike[str] | bytes | str\""
     },
     {
       "path": "lu_machinery/dispatcher/agy_sandbox.py",
@@ -5626,66 +5571,6 @@
       "path": "lu_machinery/orchestration/stalled_work.py",
       "code": "no-any-return",
       "message": "Returning Any from function declared to return \"bool\""
-    },
-    {
-      "path": "lu_machinery/orchestration/task_closeout.py",
-      "code": "arg-type",
-      "message": "Argument 1 has incompatible type \"Request\"; expected \"list[str]\""
-    },
-    {
-      "path": "lu_machinery/orchestration/task_closeout.py",
-      "code": "arg-type",
-      "message": "Argument 1 has incompatible type \"Request\"; expected \"list[str]\""
-    },
-    {
-      "path": "lu_machinery/orchestration/task_closeout.py",
-      "code": "arg-type",
-      "message": "Argument 1 has incompatible type \"Request\"; expected \"list[str]\""
-    },
-    {
-      "path": "lu_machinery/orchestration/task_closeout.py",
-      "code": "arg-type",
-      "message": "Argument 1 to \"_json\" of \"GhGitHubAdapter\" has incompatible type \"Request\"; expected \"list[str]\""
-    },
-    {
-      "path": "lu_machinery/orchestration/task_closeout.py",
-      "code": "arg-type",
-      "message": "Argument 1 to \"_json\" of \"GhGitHubAdapter\" has incompatible type \"Request\"; expected \"list[str]\""
-    },
-    {
-      "path": "lu_machinery/orchestration/task_closeout.py",
-      "code": "arg-type",
-      "message": "Argument 1 to \"_json\" of \"GhGitHubAdapter\" has incompatible type \"Request\"; expected \"list[str]\""
-    },
-    {
-      "path": "lu_machinery/orchestration/task_closeout.py",
-      "code": "arg-type",
-      "message": "Argument 1 to \"_json\" of \"GhGitHubAdapter\" has incompatible type \"Request\"; expected \"list[str]\""
-    },
-    {
-      "path": "lu_machinery/orchestration/task_closeout.py",
-      "code": "arg-type",
-      "message": "Argument 1 to \"_json\" of \"GhGitHubAdapter\" has incompatible type \"Request\"; expected \"list[str]\""
-    },
-    {
-      "path": "lu_machinery/orchestration/task_closeout.py",
-      "code": "arg-type",
-      "message": "Argument 1 to \"_json\" of \"GhGitHubAdapter\" has incompatible type \"Request\"; expected \"list[str]\""
-    },
-    {
-      "path": "lu_machinery/orchestration/task_closeout.py",
-      "code": "arg-type",
-      "message": "Argument 1 to \"_json\" of \"GhGitHubAdapter\" has incompatible type \"Request\"; expected \"list[str]\""
-    },
-    {
-      "path": "lu_machinery/orchestration/task_closeout.py",
-      "code": "arg-type",
-      "message": "Argument 1 to \"_json\" of \"GhGitHubAdapter\" has incompatible type \"Request\"; expected \"list[str]\""
-    },
-    {
-      "path": "lu_machinery/orchestration/task_closeout.py",
-      "code": "no-any-return",
-      "message": "Returning Any from function declared to return \"Callable[[list[str], None | str], str]\""
     },
     {
       "path": "lu_machinery/orchestration/task_closeout.py",

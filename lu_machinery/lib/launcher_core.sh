@@ -815,11 +815,13 @@ launcher_resolve_product_root() {
 # a physical directory outside Git so the CLI and driver state share one cwd.
 launcher_resolve_workspace_root() {
   local workspace="$LC_WORKSPACE_ROOT" physical wrapper_dir cwd
-  if [ "${0##*/}" != start-claude-cto.sh ] || [ "${LC_PROVIDER:-}" != claude ] || [ "${LC_MODE:-}" != driver ] \
-    || ! wrapper_dir="$(CDPATH='' cd -P -- "$(dirname -- "$0")" 2>/dev/null && pwd -P)" \
-    || [ "$wrapper_dir" != "$LC_MACHINERY_DIR" ]; then
-    launcher_error "LC_WORKSPACE_ROOT_UNSUPPORTED: only the installed package's start-claude-cto.sh runs from a workspace; unset LC_WORKSPACE_ROOT for ${0##*/}."
-    return 1
+  if [ "${LC_CODEX_CTO:-0}" != 1 ]; then
+    if [ "${0##*/}" != start-claude-cto.sh ] || [ "${LC_PROVIDER:-}" != claude ] || [ "${LC_MODE:-}" != driver ] \
+      || ! wrapper_dir="$(CDPATH='' cd -P -- "$(dirname -- "$0")" 2>/dev/null && pwd -P)" \
+      || [ "$wrapper_dir" != "$LC_MACHINERY_DIR" ]; then
+      launcher_error "LC_WORKSPACE_ROOT_UNSUPPORTED: only the installed package's start-claude-cto.sh runs from a workspace; unset LC_WORKSPACE_ROOT for ${0##*/}."
+      return 1
+    fi
   fi
   case "$workspace" in
     /*) ;;
@@ -830,7 +832,9 @@ launcher_resolve_workspace_root() {
     return 1
   fi
   if ! cwd="$(_project_physical_dir .)" || [ "$cwd" != "$physical" ]; then
-    launcher_error "LC_WORKSPACE_ROOT_CWD: run the CTO from its workspace (cd $physical first); the working directory is Claude's project directory."
+    local project_provider=Claude
+    if [ "${LC_CODEX_CTO:-0}" = 1 ]; then project_provider=Codex; fi
+    launcher_error "LC_WORKSPACE_ROOT_CWD: run the CTO from its workspace (cd $physical first); the working directory is $project_provider's project directory."
     return 1
   fi
   LC_ROOT="$physical"
@@ -854,7 +858,7 @@ launcher_resolve_roots() {
 
   LC_SESSION_ROOT="$LC_ROOT"
   LC_DURABLE_HELPER_ROOT="$LU_PRIMARY_REPO_ROOT"
-  if [ "${LC_PROVIDER:-}" = codex ]; then
+  if [ "${LC_PROVIDER:-}" = codex ] && [ "${LC_CODEX_CTO:-0}" != 1 ]; then
     # Codex's canonical checkout is a property of its target, not its runtime.
     if [ -n "${CODEX_CANONICAL_REPO_ROOT:-}" ]; then
       LC_DURABLE_HELPER_ROOT="$(launcher_canonical_override_root "$CODEX_CANONICAL_REPO_ROOT")" || exit 1
@@ -867,7 +871,7 @@ launcher_resolve_roots() {
       launcher_error 'invalid_workspace: the state root is inside the workspace.'
       exit 3
     fi
-    if ! "$LU_PYTHON" -I -c '
+    if [ "${LC_CODEX_CTO:-0}" != 1 ] && ! "$LU_PYTHON" -I -c '
 import os
 import sys
 from pathlib import Path
@@ -1050,6 +1054,7 @@ launcher_validate_driver_certification() {
   launcher_refuse_uncertified_gemini_driver
   [ "$LC_MODE" = "driver" ] || return 0
   [ "$LC_GOVERNOR" = "0" ] || return 0
+  [ "${LC_CODEX_CTO:-0}" != 1 ] || return 0  # Verified against the catalog and profile by the CTO launcher.
   # Claude may omit --model so the CLI keeps its current selection.
   if [ "$LC_PROVIDER" = "claude" ] && [ -z "${LC_MODEL:-}" ]; then
     return 0
@@ -1078,7 +1083,7 @@ launcher_prepare_driver_identity() {
   export SESSION_EPIC="$LC_EPIC"
   export SESSION_HANDOFF_AGENT="$LC_DRIVER_HANDOFF"
   # SessionStart prints the CTO binding instead of the lane-driver banner (#12496).
-  if [ "${0##*/}" = start-claude-cto.sh ]; then
+  if [ "${0##*/}" = start-claude-cto.sh ] || [ "${LC_CODEX_CTO:-0}" = 1 ]; then
     export SESSION_SEAT=cto
   else
     unset SESSION_SEAT
@@ -1108,7 +1113,7 @@ launcher_seed_driver_state() {
 }
 
 launcher_claim_driver_lease() {
-  local stream task_id instance_id
+  local stream task_id instance_id entrypoint="start-${LC_PROVIDER}-driver.sh"
   stream="$(launcher_selector_stream "$LC_EPIC")"
   launcher_prepare_driver_identity
   if [ "$LC_DRY_RUN" = "1" ]; then
@@ -1124,7 +1129,12 @@ launcher_claim_driver_lease() {
   source "$LC_MACHINERY_DIR/lib/session_supervisor.sh"
   task_id="${SESSION_TASK_ID:-launcher-${LC_PROVIDER}-driver}"
   instance_id="${SESSION_INSTANCE_ID:-${LC_PROVIDER}-$$}"
-  claim_session_supervisor_env "$stream" "$LC_PROVIDER" "$LC_DRIVER_HARNESS" "$task_id" "$instance_id" "$LC_SESSION_ROOT" "start-${LC_PROVIDER}-driver.sh" "$LC_EPIC" || return 1
+  if [ "${LC_CODEX_CTO:-0}" = 1 ]; then
+    task_id=launcher-codex-cto
+    instance_id="codex-cto-$$"
+    entrypoint=start-codex-cto.sh
+  fi
+  claim_session_supervisor_env "$stream" "$LC_PROVIDER" "$LC_DRIVER_HARNESS" "$task_id" "$instance_id" "$LC_SESSION_ROOT" "$entrypoint" "$LC_EPIC" || return 1
   LC_DRIVER_LEASE_CLAIMED=1
 }
 
@@ -1322,7 +1332,10 @@ launcher_forward_driver_signal() {
 launcher_driver_wait_hook() { :; }
 
 launcher_exec_command() {
-  launcher_drop_unneeded_secrets || exit 1
+  if ! launcher_drop_unneeded_secrets; then
+    if [ "${LC_CODEX_CTO:-0}" = 1 ]; then launcher_close_failed_driver_lease; fi
+    exit 1
+  fi
   # Interactive sessions retain the direct exec contract. A lease-owning
   # driver keeps this small supervisor shell alive so normal exit and
   # termination signals can atomically close the exact fenced session.
@@ -1574,7 +1587,7 @@ launcher_bind_drive_epic() {
   # point is the cto skill, not drive-epic (#12496).
   local state_lane="$LC_EPIC" entry_skill=drive-epic
   local work_clause=' Consult the Work API projection (http://127.0.0.1:8765/api/work/v1/projection) for orientation and treat grok-bot QA-observer issues as a queue input — the skill covers both.'
-  if [ "${0##*/}" = start-claude-cto.sh ]; then
+  if [ "${0##*/}" = start-claude-cto.sh ] || [ "${LC_CODEX_CTO:-0}" = 1 ]; then
     state_lane=cto entry_skill=cto work_clause=''
   fi
   if [ -r "$LC_MACHINERY_DIR/lib/fleet_comms_cold_start.sh" ]; then
@@ -1753,6 +1766,10 @@ launcher_main() {
   LC_PROVIDER="$1"
   LC_MODE="$2"
   LC_PROVIDER_CANARY_RAN=0
+  LC_CODEX_CTO=0
+  if [ "$LC_PROVIDER:$LC_MODE:$0" = "codex:driver:$LC_MACHINERY_DIR/start-codex-cto.sh" ]; then
+    LC_CODEX_CTO=1
+  fi
   shift 2
   # The caller's argv, without the wrapper's fixed arguments, which the
   # replayed wrapper adds again. Consumed by session_supervisor_exec_successor.
@@ -1771,7 +1788,15 @@ launcher_main() {
   fi
   launcher_clear_foreign_route_state
   launcher_defaults
-  launcher_parse ${LC_WRAPPER_LAUNCHER_ARGS[@]+"${LC_WRAPPER_LAUNCHER_ARGS[@]}"} "$@"
+  if [ "$LC_CODEX_CTO" = 1 ]; then
+    LC_EPIC=epics
+    # shellcheck disable=SC2034 # Read by the Codex adapter.
+    LC_CTO_ACCOUNT="$2"
+    # shellcheck disable=SC2034 # Read by the Codex adapter.
+    LC_CTO_ROLE_FILE="$4"
+  else
+    launcher_parse ${LC_WRAPPER_LAUNCHER_ARGS[@]+"${LC_WRAPPER_LAUNCHER_ARGS[@]}"} "$@"
+  fi
   if [ -n "$LC_WRAPPER_FIXED_EPIC" ] && [ "$LC_EPIC" != "$LC_WRAPPER_FIXED_EPIC" ]; then
     launcher_error "${0##*/} fixes the lane '$LC_WRAPPER_FIXED_EPIC'; refusing the caller's lane '$LC_EPIC'."
     exit 2
@@ -1792,6 +1817,14 @@ launcher_main() {
   launcher_drop_force_from_successor_args
   launcher_normalize_effort
   launcher_resolve_roots
+  if [ "$LC_CODEX_CTO" = 1 ]; then
+    # Verify the Codex-specific workspace deployment before any account probe,
+    # scope entry, or lease. A live Claude-only workspace cannot select Codex.
+    # shellcheck disable=SC1090
+    source "$LC_MACHINERY_DIR/launchers/codex.sh"
+    launcher_codex_cto_workspace_check || exit 3
+    launcher_codex_cto_route || exit 4
+  fi
   launcher_publication_path
   launcher_normalize_model
   # shellcheck source=scripts/lib/handoff_identity.sh
@@ -1835,7 +1868,7 @@ launcher_main() {
   # setting now, so a refusal cannot follow a deploy, lease or canary.
   if [ "$LC_HARNESS" = claude-code ]; then
     launcher_claude_system_prompt
-  elif [ "$LC_HARNESS" = codex ]; then
+  elif [ "$LC_HARNESS" = codex ] && [ "$LC_CODEX_CTO" != 1 ]; then
     launcher_codex_developer_instructions
   fi
   launcher_adapter_preflight
@@ -1848,7 +1881,9 @@ launcher_main() {
 
   # Refuse stale hooks and rules. Only enrolled checkouts still deploy at launch.
   # Dry-run reports the planned operation without needing a deployment.
-  if [ "$LC_DRY_RUN" = "1" ]; then
+  if [ "$LC_CODEX_CTO" = 1 ]; then
+    : # Already verified above, before probing the route.
+  elif [ "$LC_DRY_RUN" = "1" ]; then
     if [ -n "${LC_WORKSPACE_ROOT:-}" ]; then
       echo "LAUNCHER_DRY_RUN=1: would verify agent extensions (workspace $LC_ROOT)"
     else
@@ -1879,6 +1914,10 @@ launcher_main() {
       launcher_adapter_prelease || exit 1
     fi
     if [ "${LC_DRIVER_LEASE_ENABLED:-1}" != "1" ]; then
+      if [ "$LC_CODEX_CTO" = 1 ]; then
+        launcher_error 'CTO_CODEX_LEASE_REQUIRED: refusing an unleased CTO session.'
+        exit 3
+      fi
       printf 'Skipping stream lease and provider canary (untrusted %s route).\n' "$LC_PROVIDER" >&2
       launcher_adapter_exec
       return
@@ -1890,7 +1929,7 @@ launcher_main() {
       launcher_close_failed_driver_lease
       exit "$canary_rc"
     fi
-    launcher_seed_driver_state
+    if [ "$LC_CODEX_CTO" != 1 ]; then launcher_seed_driver_state; fi
     if ! launcher_bind_drive_epic; then
       launcher_close_failed_driver_lease
       exit 2

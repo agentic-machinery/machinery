@@ -28,6 +28,7 @@ from lu_machinery.common import json_depth
 from lu_machinery.common.task_store_paths import require_not_direct_task_store_path
 from lu_machinery.dispatcher import store
 from lu_machinery.dispatcher.pool_selector import provider_error_events
+from lu_machinery.dispatcher.providers.codex import UNKNOWN_EXEC_REJECTION, exec_rejection_reason
 from lu_machinery.secret_redactor import iter_url_matches, redact_text
 
 _UNIT_FIELDS = "_SYSTEMD_USER_UNIT,_SYSTEMD_UNIT,_COMM,_UID,_PID,USER_UNIT,SYSLOG_IDENTIFIER"
@@ -70,12 +71,6 @@ _SLOW_REQUEST_LOG = " [WARNING] lu_machinery.api.resilience: slow_api_request "
 _SLOW_REQUEST_FIELDS = ("method=", "path=", "status=", "duration_ms=", "planned_wait_ms=", "source=")
 _ROUTE_TEMPLATE = re.compile(r"/(?!/)(?:[A-Za-z0-9._~/-]|\{[A-Za-z_]\w*(?::[A-Za-z_]\w*)?\})*", re.ASCII)
 _HTTP_STATUS = re.compile(r"[1-5][0-9]{2}")
-# The command is the final field. Use the wrapper's closing delimiters so
-# parentheses and braces inside the command do not terminate the match.
-_CREATE_PROCESS_REJECTION = re.compile(
-    r"""\s*CreateProcess\s*\{\s*message\s*:\s*Rejected\s*"""
-    r"""(?:\(.*\)|"(?:[^"\\]|\\.)*+"|'(?:[^'\\]|\\.)*+')\s*\}\s*"""
-)
 # During normalization a replacement can be inside a URL or path that a
 # later step removes. Keep markers out of those token delimiters until done.
 _MARKERS = {name: chr(0xE000 + index) for index, name in enumerate(
@@ -133,9 +128,13 @@ def _replace_emails(text: str) -> str:
 
 def normalise(message: str, task_ids: set[str], agent_names: set[str]) -> str:
     """Return the first-line v1 template with exact dispatcher identity replacement."""
-    text = message.partition("\n")[0].partition("\r")[0].translate(_CLEAR_MARKERS)
-    if _CREATE_PROCESS_REJECTION.fullmatch(text):
-        return "CreateProcess { message: Rejected(<cmd>) }"
+    first_line = message.partition("\n")[0].partition("\r")[0]
+    if reason := exec_rejection_reason(first_line):
+        if reason == UNKNOWN_EXEC_REJECTION:
+            return "CreateProcess { message: Rejected(<cmd>) }"
+        return f"CreateProcess {{ reason_code: {reason} }}"
+    # Redact intact credentials before replacing numeric fields or clipping the template.
+    text = (redact_text(first_line) or "").translate(_CLEAR_MARKERS)
     text = _TIMESTAMP.sub(_MARKERS["ts"], text)
 
     def replace_id(match: re.Match[str]) -> str:
@@ -298,10 +297,7 @@ class Digest:
     def add(self, source: str, group: tuple[str, ...], severity: str, message: str, *, literal: bool = False) -> None:
         template = message
         if not literal:
-            first_line = message.partition("\n")[0].partition("\r")[0]
-            # The redactor needs intact credentials before normalise replaces
-            # numeric fields and clips the rendered template.
-            template = normalise(redact_text(first_line) or "", self.task_ids, self.agent_names)
+            template = normalise(message, self.task_ids, self.agent_names)
         template, withheld = _safe_text(template)
         self.withheld += int(withheld)
         self.kinds[source, group, severity, template] += 1

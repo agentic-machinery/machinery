@@ -78,6 +78,7 @@ from lu_machinery.review.model_catalog import (
 from lu_machinery.telemetry.emit import record_visibility
 
 from . import planning
+from .config import monitor_projects
 from .model_stats_rows import (
     DELIVERABLE_WRITE_CATEGORIES,
     NATIVE_ALIASES,
@@ -3339,18 +3340,21 @@ async def model_stats(
 
 
 @router.get("/planning")
-def model_planning(ctx: MonitorContext = Depends(get_ctx)) -> JSONResponse:
+def model_planning(ctx: MonitorContext = Depends(get_ctx), view: str | None = None) -> JSONResponse:
     """Planning data is independent of the selected model-statistics window.
 
     Issue references are public only while GitHub confirms their exact repository public now.
     """
-    return JSONResponse(stored_planning(ctx), headers={"Cache-Control": "no-store"})
+    payload = stored_planning(ctx, monitor=True) if view == "monitor" else stored_planning(ctx)
+    return JSONResponse(payload, headers={"Cache-Control": "no-store"})
 
 
-def stored_planning(ctx: MonitorContext, *, cache_only: bool = False) -> dict[str, Any]:
+def stored_planning(ctx: MonitorContext, *, cache_only: bool = False, monitor: bool = False) -> dict[str, Any]:
     """The planning payload the route serves; ``cache_only`` starts no collection and never waits."""
     snapshot = cached_snapshot(ctx, schedule_refresh=False) if cache_only else cached_snapshot(ctx)
     rates = snapshot[0].get("worker_allowance", {}) if snapshot and snapshot[1] <= FRESHNESS_BOUND_SECONDS else {}
+    if monitor:
+        return planning.stored_payload(ctx, rates, cache_only=cache_only, monitor=monitor_projects())
     return planning.stored_payload(ctx, rates, cache_only=cache_only)
 
 

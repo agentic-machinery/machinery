@@ -236,6 +236,7 @@ tests/api/test_codexbar_usage.py
 tests/api/test_comms_metrics_switch.py
 tests/api/test_comms_plane_status_api.py
 tests/api/test_context_cost.py
+tests/api/test_credit_spend_reader.py
 tests/api/test_cto_retros_router.py
 tests/api/test_delegate_api.py
 tests/api/test_delegate_router_cache.py
@@ -588,6 +589,7 @@ tests/packaging/test_backup_timer_units.py
 tests/packaging/test_data_tier_timer_units.py
 tests/packaging/test_driver_lane_units.py
 tests/packaging/test_issue_quality_report_timer_units.py
+tests/packaging/test_machinery_shfmt.py
 tests/packaging/test_release_resources.py
 tests/packaging/test_systemd_templates.py
 tests/pre_commit/test_check_no_bare_python.py
@@ -667,6 +669,7 @@ tests/dispatcher/test_agy_accounts.py
 tests/dispatcher/test_agy_canary.py
 tests/dispatcher/test_agy_readonly_inputs.py
 tests/dispatcher/test_agy_sandbox_host_binding.py
+tests/dispatcher/test_claude_usage_record.py
 tests/dispatcher/test_codex_accounts.py
 tests/dispatcher/test_codex_read_only_scratch.py
 tests/dispatcher/test_core.py

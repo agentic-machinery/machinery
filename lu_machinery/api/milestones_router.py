@@ -10,6 +10,7 @@ from typing import Any, cast
 from fastapi import APIRouter, Depends
 from fastapi.responses import JSONResponse
 
+from lu_machinery.api.config import monitor_projects
 from lu_machinery.github_rest_cache import GitHubRestError, GitHubRestRateLimited, GitHubRestTimeout, shared_cache
 from lu_machinery.orchestration.fleet_repos import (
     FleetRepo,
@@ -600,9 +601,26 @@ def stored_milestones(ctx: MonitorContext, *, schedule_refresh: bool = True) -> 
 
 
 @router.get("")
-def milestones(ctx: MonitorContext = Depends(get_ctx)) -> JSONResponse:
+def milestones(ctx: MonitorContext = Depends(get_ctx), view: str | None = None) -> JSONResponse:
     """Serve one snapshot and its hourly history key, refreshing off-loop via single-flight TTL caches."""
     payload = stored_milestones(ctx)
+    if view == "monitor":
+        monitor = monitor_projects()
+        observed = monitor.repository_rows(payload["repositories"], "milestones")
+        observed_by_key = {row["monitor_key"]: row for row in observed if "monitor_key" in row}
+        named = [
+            observed_by_key.get(project.key, {
+                "key": project.key, "monitor_key": project.key, "name": project.name, "private": False,
+                "status": "unknown", "reason": "milestone_source_unavailable", "milestones": [],
+            })
+            for project in monitor.named.values()
+        ]
+        history = payload["history"]
+        payload = {
+            **payload, "monitor": monitor.catalog(),
+            "repositories": named + [row for row in observed if "monitor_key" not in row],
+            "history": {**history, "repositories": monitor.repository_rows(history["repositories"], "milestones")},
+        }
     if payload["status"] == "pending":
         return JSONResponse(
             payload,

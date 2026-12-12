@@ -26,6 +26,23 @@ project_host_context || exit 2
 PYTHON_BIN="$LU_PYTHON"
 CANONICAL_ROOT="$LU_PRIMARY_REPO_ROOT"
 
+if [ "${SESSION_SEAT:-}" = cto ] && [ "${CODEX_SESSION:-0}" = 1 ]; then
+  case "$MODE" in
+    pre-tool-use) cto_event=PreToolUse ;;
+    user-prompt-submit) cto_event=UserPromptSubmit ;;
+    *) cto_event='' ;;
+  esac
+  if [ -n "$cto_event" ]; then
+    project_python_command "$PYTHON_BIN" || exit 2
+    if ! LU_INBOX_WORKER=$(printf '%s' "$PAYLOAD" | timeout 4 "${PROJECT_PYTHON_COMMAND[@]}" \
+      -m lu_machinery.driver_state codex-cto-identity "$cto_event"); then
+      printf '%s\n' 'CTO_CODEX_HOOK_REFUSED: official native session or current CTO lease could not be verified.' >&2
+      exit 2
+    fi
+    export LU_INBOX_WORKER
+  fi
+fi
+
 case "$MODE" in
   pre-tool-use)
     # Codex blocks only exit 2. The policy allows with exit 0 and no stdout;
@@ -79,9 +96,11 @@ case "$MODE" in
     ;;
 
   user-prompt-submit)
+    recipient=codex
+    if [ "${SESSION_SEAT:-}" = cto ] && [ "${CODEX_SESSION:-0}" = 1 ]; then recipient=claude-cto; fi
     printf '%s' "$PAYLOAD" \
       | CLAUDE_PROJECT_DIR="$CANONICAL_ROOT" \
-        LEARN_UK_HOOK_RECIPIENT=codex \
+        LEARN_UK_HOOK_RECIPIENT="$recipient" \
         bash "$HOOKS_DIR/check-agent-inbox.sh"
     ;;
 

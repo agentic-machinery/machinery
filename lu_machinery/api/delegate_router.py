@@ -12,6 +12,7 @@ import sqlite3
 import threading
 import time
 from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager, closing, suppress
 from datetime import UTC, datetime
 from functools import cache
@@ -34,6 +35,7 @@ from lu_machinery.orchestration.fleet_repos import FleetRepo, FleetRepoError, lo
 from lu_machinery.orchestration.task_record_store import ARCHIVE_DIR_NAME as TASK_ARCHIVE_DIR_NAME
 from lu_machinery.orchestration.task_record_store import iter_task_record_stats
 from lu_machinery.orchestration.worktree_claims import RELEASED_TASK_STATUSES
+from lu_machinery.telemetry.emit import record_server
 from lu_machinery.work.sources_public import public_repository_id
 
 from . import config, panel_values
@@ -96,6 +98,8 @@ ACTIVE_SNAPSHOT_INTERVAL_S = 5.0
 RECENT_SNAPSHOT_INTERVAL_S = 30.0
 RECENT_FINISHED_LIMIT = 20
 _TASK_SCAN_LOCK = threading.Lock()
+# Submit in scan order, so an older batch cannot overwrite or resurrect a newer row.
+_TASK_CACHE_WRITER = ThreadPoolExecutor(max_workers=1, thread_name_prefix="delegate-task-cache")
 # Authoritative repository-attribution fields on task state. Paths, branch names,
 # cwd, worktree, and task_id are never used for repository matching.
 DELEGATE_REPOSITORY_ATTR_FIELDS = ("repository_id", "repository")
@@ -297,6 +301,7 @@ def _task_cache_db_path(tasks_dir_str: str) -> Path:
 
 
 def _init_task_cache_db(db_path: Path, ctx: MonitorContext | None = None) -> SQLiteConnection | None:
+    conn: SQLiteConnection | None = None
     try:
         conn = resolve_context(ctx)._open_db(db_path)
         conn.execute(
@@ -339,23 +344,22 @@ def _init_task_cache_db(db_path: Path, ctx: MonitorContext | None = None) -> SQL
         conn.commit()
         return conn
     except (OSError, sqlite3.Error):
+        if conn is not None:
+            conn.close()
         return None
 
 
 def _load_task_cache_from_db(
     tasks_dir_str: str,
     ctx: MonitorContext | None = None,
-    *,
-    read_only: bool = False,
 ) -> dict[str, tuple[_TaskFileFingerprint, dict[str, Any], str, bool, str | None, int | None]]:
     db_path = _task_cache_db_path(tasks_dir_str)
     if not db_path.exists():
         return {}
     try:
-        conn = resolve_context(ctx)._open_db(db_path, read_only=True) if read_only else _init_task_cache_db(db_path, ctx)
-        if conn is None:
-            return {}
-        with closing(conn):
+        with closing(resolve_context(ctx)._open_db(db_path, read_only=True)) as conn:
+            # The index is optional. Read the task files if a writer has the database locked.
+            conn.execute("PRAGMA busy_timeout = 0")
             rows = conn.execute(
                 """
                 SELECT path, fingerprint, task_id, status, derived_status, pid, alive,
@@ -439,40 +443,28 @@ def _load_task_cache_from_db(
 def _save_task_cache_entries(
     tasks_dir_str: str,
     records: list[tuple],
+    vanished: list[str],
     ctx: MonitorContext | None = None,
 ) -> None:
+    """Apply one scan's cache changes together on the writer thread."""
     db_path = _task_cache_db_path(tasks_dir_str)
-    try:
-        conn = _init_task_cache_db(db_path, ctx)
-        if conn is None:
-            return
-        conn.executemany(
-            """
-            INSERT OR REPLACE INTO task_cache VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
-            """,
-            records,
-        )
-        conn.commit()
-        conn.close()
-    except (OSError, sqlite3.Error):
-        pass
-
-
-def _delete_task_cache_entries(
-    tasks_dir_str: str,
-    paths: list[str],
-    ctx: MonitorContext | None = None,
-) -> None:
-    db_path = _task_cache_db_path(tasks_dir_str)
-    if not db_path.exists():
+    if not records and not db_path.exists():
         return
     try:
         conn = _init_task_cache_db(db_path, ctx)
         if conn is None:
             return
-        conn.executemany("DELETE FROM task_cache WHERE path = ?", [(path,) for path in paths])
-        conn.commit()
-        conn.close()
+        with closing(conn):
+            if records:
+                conn.executemany(
+                    """
+                    INSERT OR REPLACE INTO task_cache VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+                    """,
+                    records,
+                )
+            if vanished:
+                conn.executemany("DELETE FROM task_cache WHERE path = ?", [(path,) for path in vanished])
+            conn.commit()
     except (OSError, sqlite3.Error):
         pass
 
@@ -546,6 +538,7 @@ def _delegate_task_rows(
     task_generation: list[str] | None = None,
     tasks_dir: Path | None = None,
     row_limit: int | None = None,
+    active_matches: list[_TaskMatch] | None = None,
 ) -> tuple[int, list[dict[str, Any]]]:
     """Return the matching count and public-safe task summaries in start order.
 
@@ -565,13 +558,11 @@ def _delegate_task_rows(
     horizon after task-store retention. Active queries (running, spawning, ``needs_finalize``) read the
     hot directory only: nothing in the archive can match them.
     """
-    # One scan mutates the process-wide task cache and the sidecar index.
-    # Concurrent scans used to interleave those updates and pile SQLite writes
-    # on the same file until the request timeout fired.
+    # One scan at a time mutates the in-memory cache and queues its sidecar updates.
     with _TASK_SCAN_LOCK:
         return _delegate_task_rows_locked(
             statuses, repository=repository, ctx=ctx, task_generation=task_generation, tasks_dir=tasks_dir,
-            row_limit=row_limit,
+            row_limit=row_limit, active_matches=active_matches,
         )
 
 
@@ -709,6 +700,7 @@ def _active_snapshot_tasks(ctx: MonitorContext) -> dict[str, Any]:
     # counts: it may be a live worker. Only running and spawning are live; any other string status is a
     # writer-declared non-live state, not unknown. A foreign file is no record.
     live_by_repository: dict[str, int] = {}
+    live_by_server: dict[str, int] = {}
     incomplete = False
 
     def mark_incomplete(_path: Path, _error: OSError) -> None:
@@ -762,6 +754,8 @@ def _active_snapshot_tasks(ctx: MonitorContext) -> dict[str, Any]:
             row["repo"] = repo_name
         rows.append(row)
         live_by_repository[claimed] = live_by_repository.get(claimed, 0) + 1
+        server = record_server(task) or ""
+        live_by_server[server] = live_by_server.get(server, 0) + 1
         if task is None or task.get("mode") != "read-only":
             paths = []
             if task and isinstance(task.get("owned_paths"), list):
@@ -772,10 +766,11 @@ def _active_snapshot_tasks(ctx: MonitorContext) -> dict[str, Any]:
     store_readable = store_readable and os.access(tasks_dir, os.R_OK | os.X_OK)
     prior_settled.clear()
     prior_settled.update(settled)
-    # The HTTP /active projection omits these internal claims, including grants.
+    # The HTTP /active projection omits these internal counts and claims, including grants.
     return {
         "total": len(rows), "tasks": _sort_public_task_rows(rows), "planning_claims": claims,
         "live_by_repository": live_by_repository if store_readable and not incomplete else None,
+        "live_by_server": live_by_server if store_readable and not incomplete else None,
     }
 
 
@@ -787,6 +782,7 @@ def _delegate_task_rows_locked(
     task_generation: list[str] | None = None,
     tasks_dir: Path | None = None,
     row_limit: int | None = None,
+    active_matches: list[_TaskMatch] | None = None,
 ) -> tuple[int, list[dict[str, Any]]]:
     global _TASK_STATE_CACHE, _LAST_TASKS_DIR_STR
 
@@ -817,7 +813,7 @@ def _delegate_task_rows_locked(
             # The app can reuse an existing index on its first routing read.
             # A missing or older index leaves the task files as the source.
             if resolved is not None and tasks_dir_str != _LAST_TASKS_DIR_STR:
-                directory_cache.update(_load_task_cache_from_db(tasks_dir_str, resolved, read_only=True))
+                directory_cache.update(_load_task_cache_from_db(tasks_dir_str, resolved))
         # Sparse overlay over _TASK_STATE_CACHE: avoids copying all persisted
         # summaries on every directory-only scan while keeping SQLite untouched.
         write_cache = directory_cache
@@ -963,24 +959,24 @@ def _delegate_task_rows_locked(
         ):
             continue
 
-        rows.append((summary, derived_status, alive, file_stat.st_mtime))
+        match = (summary, derived_status, alive, file_stat.st_mtime)
+        rows.append(match)
+        if active_matches is not None and derived_status in ACTIVE_TASK_STATUSES and path.parent == tasks_dir:
+            active_matches.append(match)
 
     if task_generation is not None and gen_newest_mtime_ns is not None:
         task_generation.append(_format_inventory_token(gen_stamps, gen_newest_mtime_ns))
 
-    if dirty_records and persist_cache:
-        _save_task_cache_entries(tasks_dir_str, dirty_records, resolved)
     # Records archived (#8625) or removed since the last scan leave the cache too.
     # Only directories this query scanned are judged, so a hot-only query never
     # evicts the archive entries an all-history query cached.
     vanished = [
         path for path in write_cache if path not in seen_paths and os.path.dirname(path) in scanned_dirs
     ]
-    if vanished:
-        for path in vanished:
-            del write_cache[path]
-        if persist_cache:
-            _delete_task_cache_entries(tasks_dir_str, vanished, resolved)
+    for vanished_path in vanished:
+        del write_cache[vanished_path]
+    if persist_cache and (dirty_records or vanished):
+        _TASK_CACHE_WRITER.submit(_save_task_cache_entries, tasks_dir_str, dirty_records, vanished, resolved)
 
     return len(rows), _newest_public_rows(rows, row_limit)
 
@@ -1008,6 +1004,26 @@ def list_delegate_tasks(
     statuses = None if status == "all" else {status}
     total, rows = _delegate_task_rows(statuses, repository=repository, ctx=ctx, row_limit=task_limit)
     return {"total": total, "tasks": rows}
+
+
+def work_delegate_inventory(
+    *, repository: str, limit: int, ctx: MonitorContext,
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    """Return repository-scoped active and history pages from the same scan.
+
+    The active inventory only includes hot records and is independent of the
+    history page limit. Both views apply repository attribution before counting.
+    """
+    if _normalize_repository_predicate(repository) is None:
+        raise ValueError("Work delegate inventory requires a repository")
+    active_matches: list[_TaskMatch] = []
+    total, rows = _delegate_task_rows(
+        repository=repository, ctx=ctx, row_limit=min(max(1, limit), DELEGATE_PAGE_LIMIT), active_matches=active_matches,
+    )
+    return (
+        {"total": len(active_matches), "tasks": _newest_public_rows(active_matches, None)},
+        {"total": total, "tasks": rows},
+    )
 
 
 def _public_task_metadata(task: dict[str, Any]) -> dict[str, Any]:
@@ -1233,9 +1249,17 @@ def _panel_tasks(raw: object) -> dict[str, Any]:
 # Sync handlers run in the thread pool: a read that wakes a dormant snapshot
 # may wait for its fresh collection, which must never block the event loop.
 @router.get("/active")
-def delegate_active(ctx: MonitorContext = Depends(get_ctx)):
+def delegate_active(ctx: MonitorContext = Depends(get_ctx), view: str | None = None):
     payload, age = active_snapshot(ctx).read()
-    return JSONResponse(content=_panel_tasks(payload), headers=panel_values.snapshot_headers(age, 60.0))
+    panel = _panel_tasks(payload)
+    if view == "monitor":
+        fields = ("agent", "model", "observed_model", "claude_account", "codex_account", "agy_account",
+                  "age_s", "started_at")
+        # Home summarizes workers. Fleet keeps the task and repository inventory.
+        panel = {"total": panel["total"], "tasks": [
+            {field: task[field] for field in fields if field in task} for task in panel["tasks"]
+        ]}
+    return JSONResponse(content=panel, headers=panel_values.snapshot_headers(age, 60.0))
 
 
 @router.get("/recent")

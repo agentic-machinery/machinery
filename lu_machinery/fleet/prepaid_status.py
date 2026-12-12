@@ -522,33 +522,63 @@ def _never_started(record: Mapping[str, Any]) -> bool:
     return record.get("usage") is None and isinstance(reason, str) and bool(reason)
 
 
-def _claude_api_run_cost(record: Mapping[str, Any]) -> Decimal | None:
-    """One Claude run's cost from its summed request usage, or ``None`` when it cannot be priced."""
+def _reported_claude_cost(usage: Mapping[str, Any]) -> Decimal | None:
+    """Prefer the CLI's total, or sum its USD costs when it priced every model."""
+    total = usage.get("total_cost_usd")
+    if isinstance(total, (int, float)) and not isinstance(total, bool) and 0 <= total < 2**53:
+        return Decimal(str(total))
+    models = usage.get("modelUsage")
+    if not isinstance(models, dict) or not models:
+        return None
+    costs = []
+    for model in models.values():
+        cost = model.get("costUSD") if isinstance(model, dict) else None
+        if not isinstance(cost, (int, float)) or isinstance(cost, bool) or not 0 <= cost < 2**53:
+            return None
+        costs.append(Decimal(str(cost)))
+    return sum(costs, Decimal(0))
+
+
+def _claude_api_run_cost(record: Mapping[str, Any]) -> tuple[Decimal | None, bool]:
+    """A Claude run's USD cost and whether the known cost covers only part of the run."""
     usage = record.get("usage")
     if _never_started(record):
-        return Decimal(0)
+        return Decimal(0), False
     if not isinstance(usage, dict):
-        return None
+        return None, True
+    partial = "claude_usage_unknown_reason" in usage
+    if (reported := _reported_claude_cost(usage)) is not None:
+        return reported, partial
+    # Historical records carry only the main model's token counters. Retain the estimated
+    # subtotal while the advisor, Haiku's long-context tier, or an interruption may add cost.
     model = record.get("resolved_model") if record.get("resolved_model_known") is True else record.get("model")
-    prices = _CLAUDE_API_PRICES.get(model) if isinstance(model, str) else None
-    speed = _CLAUDE_SPEED.get(usage.get("speed", "standard"))
-    geo = _CLAUDE_GEO.get(usage.get("inference_geo", "global"))
+    if not isinstance(model, str):
+        return None, True
+    prices = _CLAUDE_API_PRICES.get(model)
+    speed_name, geo_name = usage.get("speed", "standard"), usage.get("inference_geo", "global")
+    speed = _CLAUDE_SPEED.get(speed_name) if isinstance(speed_name, str) else None
+    geo = _CLAUDE_GEO.get(geo_name) if isinstance(geo_name, str) else None
     if prices is None or speed is None or geo is None or (speed != 1 and model not in _CLAUDE_FAST_MODELS):
-        return None
+        return None, True
     split = usage.get("cache_creation", {})
     if not isinstance(split, dict):
-        return None
+        return None, True
     counts = (usage.get("input_tokens"), split.get("ephemeral_5m_input_tokens", 0),
               split.get("ephemeral_1h_input_tokens", 0), usage.get("cache_read_input_tokens", 0),
               usage.get("output_tokens"), usage.get("cache_creation_input_tokens", 0))
     if any(type(count) is not int or not 0 <= count < 2**53 for count in counts):
-        return None
+        return None, True
     uncached, write_5m, write_1h, read, output, written = cast("tuple[int, int, int, int, int, int]", counts)
     if write_5m + write_1h != written:
-        return None  # the cache write split does not account for every written token
+        return None, True  # the cache write split does not account for every written token
     priced = (uncached * prices[0] + write_5m * prices[1] + write_1h * prices[2] + read * prices[3]
               + output * prices[4])
-    return priced * speed * geo / 1_000_000
+    partial = (
+        partial or "modelUsage" in usage or "total_cost_usd" in usage or record.get("status") != "done"
+        or record.get("provider_terminal_failure") is True or model in _CLAUDE_TIERED_MODELS
+        or (record.get("mode") == "workspace-write" and model in _CLAUDE_ADVISED_MODELS)
+    )
+    return priced * speed * geo / 1_000_000, partial
 
 
 def _credit_run(path: Path, record: Mapping[str, Any] | None) -> _CreditRun:
@@ -575,10 +605,8 @@ def _credit_run(path: Path, record: Mapping[str, Any] | None) -> _CreditRun:
         return None  # another route, or a settled run that never started and spent nothing
     run = (str(record.get("task_id") or path.stem), str(record.get("run_nonce") or started.isoformat()))
     if agent == "claude":
-        model = record.get("resolved_model") if record.get("resolved_model_known") is True else record.get("model")
-        partial = not _never_started(record) and (model in _CLAUDE_TIERED_MODELS or (
-            record.get("mode") == "workspace-write" and model in _CLAUDE_ADVISED_MODELS))
-        return cast(str, agent), label, started, run, _claude_api_run_cost(record), partial
+        cost, partial = _claude_api_run_cost(record)
+        return agent, label, started, run, cost, partial
     return cast(str, agent), label, started, run, _codex_api_run_cost(record), False
 
 
@@ -589,10 +617,11 @@ def api_credit_cycle_spends(
 
     ``starts`` maps a pool's route (agent, dispatch label) to its cycle's first UTC day. The result
     maps it to (USD spent by its settled runs that started from that day to ``now``, lower bound).
-    Each run is priced from its token usage. A settled run that cannot be priced, an unreadable
-    record or a run dated after ``now`` counts as zero and marks the spend a lower bound, as does a
-    Claude model priced at its base tier or a Claude run that may have consulted the advisor. A run still in flight counts once it settles. A store whose
-    own directory cannot be listed (missing or unreadable) raises its ``OSError``: no spend is known.
+    Claude's reported USD amounts take precedence over token estimates. A partial settled run
+    contributes the amount it is known to have spent and makes the spend a lower bound.
+    An unpriced run, an unreadable record or a run dated after ``now`` makes it a lower bound
+    with no known contribution. A run still in flight counts once it settles. A store whose
+    own directory cannot be listed (missing or unreadable) raises its ``OSError``.
     """
     global _last_credit_runs
     now = now.astimezone(UTC)
@@ -635,7 +664,7 @@ def api_credit_cycle_spends(
         current[key] = (stamp, credit_run)
         if credit_run is None:
             continue
-        agent, label, started, run, cost, tiered = credit_run
+        agent, label, started, run, cost, partial = credit_run
         route = (agent, label)
         if route not in starts or started.date() < starts[route] or run in seen:
             continue
@@ -644,7 +673,7 @@ def api_credit_cycle_spends(
             lower[route] = True
             continue
         totals[route] += cost
-        lower[route] = lower[route] or tiered
+        lower[route] = lower[route] or partial
     if root_error is not None:
         raise root_error
     _last_credit_runs = (directory_key, current)

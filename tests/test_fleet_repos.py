@@ -46,6 +46,66 @@ def transferred_catalog(
     return row
 
 
+@pytest.mark.parametrize(
+    ("block", "reason"),
+    [
+        ({"key": "x"}, "invalid_monitor_key"),
+        ({"name": "North\nview"}, "invalid_monitor_name"),
+        ({"accent": "#abc"}, "invalid_monitor_accent"),
+        ({"sources": ["journal", "journal"]}, "invalid_monitor_sources"),
+        ({"sources": ["fleet"]}, "invalid_monitor_sources"),
+        ({"order": True}, "invalid_monitor_order"),
+    ],
+)
+def test_monitor_declaration_refuses_invalid_presentation_fields(block, reason):
+    """Malformed display fields must fail closed instead of changing routing or accepted evidence."""
+    valid = {"key": "nv", "name": "North View", "accent": "#41a8cd", "sources": ["journal"]}
+    with pytest.raises(fleet_repos.MonitorProjectError, match=reason):
+        fleet_repos.parse_monitor_project({**valid, **block}, 4)
+
+
+def test_monitor_projection_uses_registry_order_and_exact_active_identity(tmp_path, monkeypatch):
+    """Ordering and source attribution follow declarations even after a repository identity changes."""
+    from lu_machinery.api.config import monitor_projects
+
+    registry = tmp_path / "fleet.yaml"
+    block = {"name": "North View", "accent": "#41a8cd", "sources": ["journal", "planning"]}
+    repos = {
+        "first": {"default": True, "role": "public-content", "local_name": "north",
+                  "github": "fixture/old", "alternate_github": "new/north", "visibility": "public",
+                  "repository_id": 11, "monitor": {**block, "key": "nv", "order": 2}},
+        "second": {"role": "public-labs", "local_name": "two", "github": "fixture/two",
+                   "monitor": {**block, "key": "tw", "order": 0}},
+        "third": {"role": "public-labs", "local_name": "three", "github": "fixture/three",
+                  "monitor": {**block, "key": "th"}},
+        "hidden": {"role": "public-labs", "local_name": "do-not-list", "github": "fixture/hidden",
+                   "monitor": {"visible": False}},
+        "private": {"role": "private-labs", "local_name": "confidential", "github": "fixture/private",
+                    "monitor": {**block, "key": "pv"}},
+    }
+    registry.write_text(yaml.safe_dump({"repos": repos}, sort_keys=False), encoding="utf-8")
+    monkeypatch.setattr(fleet_repos, "_CONFIG_PATH", registry)
+    monkeypatch.setattr(git_credentials, "load_selector",
+                        lambda **_: git_credentials.SelectorState({"first": "new/north"}, "d" * 64))
+    monitor = monitor_projects()
+    assert [row["key"] for row in monitor.catalog()["projects"]] == ["tw", "nv", "th"]
+    assert monitor.public_key("first", "NEW/north", "planning") == "nv"
+    assert monitor.public_key("first", "fixture/old", "planning") is None
+    assert monitor.public_key("second", "new/north", "planning") is None
+    assert monitor.public_key("first", "new/north", "milestones") is None
+    assert monitor.hidden_slugs == {"fixture/hidden"}
+    assert set(load_fleet_repos()) == set(repos)
+
+    duplicate = tmp_path / "duplicate.yaml"
+    repos["third"]["monitor"] = {**block, "key": "nv"}
+    duplicate.write_text(yaml.safe_dump({"repos": repos}, sort_keys=False), encoding="utf-8")
+    monkeypatch.setattr(fleet_repos, "_CONFIG_PATH", duplicate)
+    assert monitor_projects().catalog() == {
+        "status": "configuration_error", "reason": "duplicate_monitor_key", "projects": [],
+    }
+    assert set(load_fleet_repos()) == set(repos)
+
+
 BOTH = ("org/repo", "neworg/repo")
 
 
