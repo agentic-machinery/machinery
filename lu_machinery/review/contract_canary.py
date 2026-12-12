@@ -397,7 +397,7 @@ def dispatch_when_admitted(
 
 _RUN_MODELS = {
     "codex": "gpt-6.2-sol",
-    "claude": "claude-sonnet-5-5",
+    "claude": "claude-opus-5-5",
     "agy": "gemini-4-neon-high",
 }
 ACCOUNTS_CONFIG = "contract_canary_accounts.yaml"

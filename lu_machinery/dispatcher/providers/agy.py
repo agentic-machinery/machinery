@@ -131,7 +131,7 @@ def _agy_model_ids() -> frozenset[str]:
 def transport_model(model: str) -> str:
     """The catalog's AGY wire id for a catalog model; any other request is unchanged.
 
-    ``claude-sonnet-5-5`` is the catalog id and ``claude-sonnet-5-5-high`` is the id
+    ``claude-opus-5-5`` is the catalog id and ``claude-opus-5-5-high`` is the id
     ``agy --model`` lists. They are not the same model. A request that is already the
     wire id stays that id.
     """

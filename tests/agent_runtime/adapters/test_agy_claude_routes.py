@@ -26,9 +26,9 @@ from tests.claude_route_accounts import HOST_ACCOUNT
 
 pytestmark = pytest.mark.usefixtures("agent_runtime_roots", "bind_registration_runtime")
 
-SLUGS = ("claude-sonnet-5-5-high", "claude-opus-5-5-high")
-LABELS = ("Claude Sonnet 5.5 (High)", "Claude Opus 5.5 (High)")
-BACKEND_IDS = ("claude-sonnet-5-5-high", "claude-opus-5-5-high")
+SLUGS = ("claude-opus-5-5-high",)
+LABELS = ("Claude Opus 5.5 (High)",)
+BACKEND_IDS = ("claude-opus-5-5-high",)
 
 
 @pytest.fixture(autouse=True)
@@ -113,6 +113,8 @@ def test_reported_forms_use_agy_slug_map(slug, label, backend):
     "model",
     [
         "claude-sonnet-5-5",
+        "claude-sonnet-5-5-high",
+        "Claude Sonnet 5.5 (High)",
         "claude-opus-5-5",
         "claude-sonnet-5-5-low",
         "claude-opus-5-5-low",
@@ -179,11 +181,12 @@ def test_out_of_tree_scratch_guard_never_reads_the_product_overlay(tmp_path, mon
     assert plan.cmd[plan.cmd.index("--model") + 1] == SLUGS[0]
 
 
-@pytest.mark.parametrize("owned", [["scripts/delegate.py"], ["lu_machinery/agent_runtime/"], ["scripts/"]])
-def test_sonnet_worker_security_floor_precedes_hooks_and_cli(tmp_path, monkeypatch, owned):
-    monkeypatch.setattr(agy, "require_hook_config", lambda *a, **k: pytest.fail("hooks ran before security refusal"))
-    with pytest.raises(ValueError, match="agy_sonnet_security_refused"):
-        build(tmp_path, SLUGS[0], "danger", {"owned_paths": owned})
+@pytest.mark.parametrize("model", ["claude-sonnet-5-5-high", "Claude Sonnet 5.5 (High)"])
+def test_sonnet_agy_pin_refusal_precedes_hooks_and_cli(tmp_path, monkeypatch, model):
+    """Defect class: retired AGY Sonnet slugs or display labels remain routable on AGY."""
+    monkeypatch.setattr(agy, "require_hook_config", lambda *a, **k: pytest.fail("hooks ran before model refusal"))
+    with pytest.raises(ValueError, match="Unsupported AGY model"):
+        build(tmp_path, model, "danger", {"owned_paths": ["scripts/delegate.py"]})
 
 
 @pytest.mark.parametrize("model", [*SLUGS, *LABELS])
@@ -457,7 +460,7 @@ def mock_agy_provider(monkeypatch, tmp_path, runner, *, stdout, exit_kind="compl
 
     monkeypatch.setattr(agy, "require_hook_config", lambda *a, **k: None)
     monkeypatch.setattr(agy, "_require_background_wait_support", lambda *a: None)
-    plan, _ = _identity_stream_plan(tmp_path, SLUGS[1])
+    plan, _ = _identity_stream_plan(tmp_path, SLUGS[0])
     monkeypatch.setenv("AGY_APP_DATA_DIR", str(tmp_path / "agy-data"))
     monkeypatch.setattr(agy, "_agy_app_data", lambda overrides: tmp_path / "agy-data")
     monkeypatch.setattr(agy, "_build_log_path", lambda *a: tmp_path / "agy.log")
@@ -514,9 +517,9 @@ def mock_agy_provider(monkeypatch, tmp_path, runner, *, stdout, exit_kind="compl
 
 @pytest.mark.parametrize("source", ["requested", "configuration", {"provider-init": True}])
 def test_request_or_configuration_init_cannot_qualify(tmp_path, source):
-    plan, terminal = _identity_stream_plan(tmp_path, SLUGS[1])
+    plan, terminal = _identity_stream_plan(tmp_path, SLUGS[0])
     stdout = "\n".join(map(json.dumps, [
-        {"event": "init", "init": {"model": SLUGS[1], "source": source}}, terminal,
+        {"event": "init", "init": {"model": SLUGS[0], "source": source}}, terminal,
     ]))
     result = agy.AgyAdapter().parse_response(stdout=stdout, stderr="", returncode=0, output_file=None, plan=plan)
     assert result.ok is False
@@ -526,11 +529,11 @@ def test_request_or_configuration_init_cannot_qualify(tmp_path, source):
 
 @pytest.mark.parametrize("position", ["duplicate", "after-tool", "after-result"])
 def test_init_is_one_initial_observation(tmp_path, position):
-    plan, terminal = _identity_stream_plan(tmp_path, SLUGS[1])
-    init = {"event": "init", "model": SLUGS[1]}
+    plan, terminal = _identity_stream_plan(tmp_path, SLUGS[0])
+    init = {"event": "init", "model": SLUGS[0]}
     events = {
         "duplicate": [init, init, terminal],
-        "after-tool": [{"event": "step_update", "model": SLUGS[1]}, init, terminal],
+        "after-tool": [{"event": "step_update", "model": SLUGS[0]}, init, terminal],
         "after-result": [terminal, init],
     }[position]
     result = agy.AgyAdapter().parse_response(
@@ -547,8 +550,8 @@ def test_init_is_one_initial_observation(tmp_path, position):
     {"conversation_id": "stale-session"},
 ])
 def test_provider_session_must_bind_to_this_stream(tmp_path, identifiers):
-    plan, terminal = _identity_stream_plan(tmp_path, SLUGS[1])
-    init = {"event": "init", "model": SLUGS[1], **identifiers}
+    plan, terminal = _identity_stream_plan(tmp_path, SLUGS[0])
+    init = {"event": "init", "model": SLUGS[0], **identifiers}
     result = agy.AgyAdapter().parse_response(
         stdout="\n".join(map(json.dumps, [init, terminal])), stderr="", returncode=0, output_file=None, plan=plan,
     )
@@ -558,7 +561,6 @@ def test_provider_session_must_bind_to_this_stream(tmp_path, identifiers):
 
 @pytest.mark.parametrize("model", [
     "claude-opus-5-5-high",
-    "claude-sonnet-5-5-high",
     "gemini-4-hydrogen-high",
     "gemini-4-hydrogen-xhigh",
     "gemini-4-neon-high",
@@ -577,8 +579,7 @@ def test_identity_survives_provider_failure_without_claiming_success(tmp_path, m
 
 
 @pytest.mark.parametrize("pin,other", [
-    ("claude-sonnet-5-5-high", "claude-opus-5-5-high"),
-    ("claude-opus-5-5-high", "claude-sonnet-5-5-high"),
+    ("claude-opus-5-5-high", "gemini-4-neon-high"),
     ("gemini-4-hydrogen-high", "gemini-4-hydrogen-medium"),
     ("gemini-4-hydrogen-xhigh", "gemini-3.8-flash-high"),
     ("gemini-4-neon-high", "gemini-4-neon-medium"),
@@ -615,8 +616,8 @@ def test_opus_security_worker_keeps_its_existing_catalog_role(tmp_path, monkeypa
     monkeypatch.setattr(agy, "require_hook_config", lambda *a, **k: None)
     monkeypatch.setattr(agy, "_require_background_wait_support", lambda *a: None)
     monkeypatch.setattr(agy, "_build_log_path", lambda *a: tmp_path / "agy.log")
-    plan = build(tmp_path, SLUGS[1], "workspace-write", config)
-    assert plan.cmd[plan.cmd.index("--model") + 1] == SLUGS[1]
+    plan = build(tmp_path, SLUGS[0], "workspace-write", config)
+    assert plan.cmd[plan.cmd.index("--model") + 1] == SLUGS[0]
     assert "--dangerously-skip-permissions" in plan.cmd
 
 
@@ -730,14 +731,14 @@ def test_duplicate_later_event_revokes_matching_identity(tmp_path, monkeypatch, 
 
 def consistency_stream(slug, case):
     """Frozen author inputs; expectations live in the consuming tests."""
-    other = "claude-opus-5-5-high" if "sonnet" in slug else "claude-sonnet-5-5-high"
+    other = "gemini-4-neon-high" if slug == "claude-opus-5-5-high" else "claude-opus-5-5-high"
     init = {"event": "init", "model": slug, "session_id": "7cd3ba85-817f-4a03-8223-1ff39ca42419"}
     terminal = {"event": "result", "result": {
         "status": "SUCCESS", "response": "READY", "conversation_id": "7cd3ba85-817f-4a03-8223-1ff39ca42419",
     }}
     events = [init]
     if case == "display":
-        init["model"] = "Claude Sonnet 5.5 (High)" if "sonnet" in slug else "Claude Opus 5.5 (High)"
+        init["model"] = "Claude Opus 5.5 (High)"
     elif case in {"other-pin", "mismatch-then-duplicate", "mismatch-then-session"}:
         init["model"] = other
     elif case == "other-family":

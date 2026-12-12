@@ -103,7 +103,7 @@ def build_parser() -> argparse.ArgumentParser:
         f"  .venv/bin/python {_DISPATCH} grant-paths TASK --run-nonce NONCE --owned-path tests/fix.py "
         "--reason 'Approved fixture change' --approval-ref message-id\n"
         f"  .venv/bin/python {_DISPATCH} retain-worktree TASK --set\n"
-        f"  .venv/bin/python {_DISPATCH} dispatch --agent claude --model claude-sonnet-5-5 --mode orchestrator "
+        f"  .venv/bin/python {_DISPATCH} dispatch --agent claude --model claude-opus-5-5 --mode orchestrator "
         "--stream epic:1122 --initiator claude-cto --prompt-file turn.md --worktree\n"
         "Outputs: task JSON, prompt, result and logs; new branch/worktree on dispatch.\n"
         "Exit codes: 0 success, 1 terminal failure, 2 invalid/refused request,\n"
@@ -120,7 +120,7 @@ def build_parser() -> argparse.ArgumentParser:
         f"  .venv/bin/python {_DISPATCH} dispatch --agent muse --model muse-wonder-full-1.0 "
         "--prompt 'Explain X' --contributor-mode on --dry-run\n"
         f"  .venv/bin/python {_DISPATCH} dispatch --agent grok --model grok-4.7 --effort high --prompt 'Explain X'\n"
-        f"  .venv/bin/python {_DISPATCH} dispatch --agent claude --model claude-sonnet-5-5 --mode workspace-write "
+        f"  .venv/bin/python {_DISPATCH} dispatch --agent claude --model claude-opus-5-5 --mode workspace-write "
         "--prompt-file brief.md --owned-path docs/x.md --task-card '#583' --allow-open-dependency '#575' "
         "--refuse-on-overlap --dry-run\n"
         "Outputs: task ID and nonce; task JSON, prompt, result, logs and dispatch worktree.\n"
@@ -190,8 +190,8 @@ def build_parser() -> argparse.ArgumentParser:
     dispatch.add_argument(
         "--advisor",
         choices=("opus",),
-        help="Ask for the Opus 5.5 advisor on a workspace-write Claude Haiku 5.5 run; a Sonnet 5.5 "
-        "workspace-write run always has it, any other run never does (default: omitted)",
+        help="Ask for the Opus 5.5 advisor on a workspace-write Claude Haiku 5.5 run; "
+        "any other run never gets it (default: omitted)",
     )
     dispatch.add_argument(
         "--mode",
