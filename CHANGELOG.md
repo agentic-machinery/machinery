@@ -9,6 +9,13 @@ this file.
 
 ## [Unreleased]
 
+<a id="v0.1.119"></a>
+## [0.1.119] - 2026-12-12
+
+### Added
+
+- Bind native provider handoff and recovery ([#2632](https://github.com/agentic-machinery/machinery/pull/2632))
+
 <a id="v0.1.118"></a>
 ## [0.1.118] - 2026-12-12
 
@@ -2836,7 +2843,8 @@ First release: the machinery extracted from learn-ukrainian as the installable `
 - Rollover confirms replacement bindings without a self-answered quiz. ([#65](https://github.com/learn-ukrainian/machinery/pull/65))
 - Deploy derives release identity from packaged bytes. ([#145](https://github.com/learn-ukrainian/machinery/pull/145))
 
-[Unreleased]: https://github.com/agentic-machinery/machinery/compare/v0.1.118...HEAD
+[Unreleased]: https://github.com/agentic-machinery/machinery/compare/v0.1.119...HEAD
+[0.1.119]: https://github.com/agentic-machinery/machinery/compare/v0.1.118...v0.1.119
 [0.1.118]: https://github.com/agentic-machinery/machinery/compare/v0.1.117...v0.1.118
 [0.1.117]: https://github.com/agentic-machinery/machinery/compare/v0.1.116...v0.1.117
 [0.1.116]: https://github.com/agentic-machinery/machinery/compare/v0.1.115...v0.1.116
