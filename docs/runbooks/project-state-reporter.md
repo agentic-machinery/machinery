@@ -42,12 +42,17 @@ Templates live in `packaging/systemd/`:
 
 ### Operator install
 
-The service names no checkout. It loads its host settings with systemd's native
-optional `EnvironmentFile=-` directives — `~/.config/learn-ukrainian/machinery.env`
-first for one release, then `~/.config/machinery/machinery.env` so values in
-the `machinery` file win per variable — and fails closed when neither file
-supplies `LEARN_UKRAINIAN_PYTHON`
-([user config directory](user-config-directory.md)). Set at least:
+The service names no checkout. It clears any inherited `LEARN_UKRAINIAN_PYTHON`
+and loads its host settings with systemd's native optional `EnvironmentFile=-`
+directives — `~/.config/learn-ukrainian/machinery.env` first for one release,
+then `~/.config/machinery/machinery.env` so values in the `machinery` file win
+per variable — and fails closed when neither file supplies
+`LEARN_UKRAINIAN_PYTHON` ([user config directory](user-config-directory.md)).
+Because systemd merges both files per variable, retiring an assignment during
+the fallback release requires removing it from the legacy file too. Sandbox
+masking of `~/.config/machinery` in the AGY and native worker boundaries lands
+separately; wait for that release before moving host files into
+`~/.config/machinery`. Set at least:
 
 ```bash
 LEARN_UKRAINIAN_PYTHON=<interpreter whose environment has lu_machinery installed>

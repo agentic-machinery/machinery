@@ -5,6 +5,8 @@ After=network.target
 [Service]
 Type=oneshot
 Environment=PATH=/usr/local/bin:/usr/bin:/bin
+# Clear any inherited manager value so ExecStart fails closed unless a settings file sets it.
+Environment=LEARN_UKRAINIAN_PYTHON=
 # Required host settings file with the machinery roots (lu_machinery.common.repo_root):
 # LEARN_UKRAINIAN_PYTHON (the interpreter whose environment has lu_machinery installed; the unit
 # and the wrapper both start it), LU_PRODUCT_ROOT (the product checkout the reporter reads) and

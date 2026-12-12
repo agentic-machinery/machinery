@@ -61,8 +61,13 @@ Copy each file into `machinery/` as follows.
    found the old copy just before the rename still reads it, so no reader falls back to built-in
    defaults or treats a policy as off during the move.
 
-A host can move file by file: each one is found wherever it is. Edit only the new copy after the move;
-the new one wins and the old one is ignored.
+A host can move file by file: each one is found wherever it is. For resolver-backed files
+(everything read through `lu_machinery/common/user_config.py`), edit only the new copy after the
+move: the new file wins as a whole and the old copy is ignored. The project-state reporter's
+`machinery.env` is an exception: systemd merges both optional `EnvironmentFile=-` directives in
+order (`learn-ukrainian/` first, then `machinery/`), so any assignment present only in the legacy
+file stays active during the fallback release. Retiring a reporter variable before the next release
+drops the legacy directive requires removing it from both copies.
 
 Do not copy `cto-seat/safe-mode.json` until the supervisor that writes it writes the new path. Once a
 new copy exists, the supervisor's updates to the old path are ignored, and the CTO seat would not see
