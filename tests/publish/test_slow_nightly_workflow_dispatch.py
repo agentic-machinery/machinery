@@ -58,6 +58,26 @@ def test_missing_registration_or_wrong_dispatch_request(dispatch_calls):
     ]
 
 
+def test_missing_shfmt_registration_wrong_repo_or_unexpected_inputs(dispatch_calls, monkeypatch, capsys):
+    """The shfmt publisher must send only an input-free dispatch to the explicit machinery target."""
+    calls, sender = dispatch_calls
+    monkeypatch.setenv("GH_REPO", "unit/public")
+    args = [
+        "workflow-run", "--repo", "agentic-machinery/machinery",
+        "--workflow", "publish-machinery-shfmt.yml", "--ref", "main",
+    ]
+    assert pub.main(args, runner=sender) == 0
+    assert calls == [[
+        "gh", "workflow", "run", "publish-machinery-shfmt.yml",
+        "--repo", "agentic-machinery/machinery", "--ref=main",
+    ]]
+
+    calls.clear()
+    assert pub.main([*args, "--inputs", '{"force": true}'], runner=sender) == 2
+    assert capsys.readouterr().err == "OPSEC: invalid publisher field inputs.\n"
+    assert calls == []
+
+
 def test_repo_fork_scans_source_and_sends_only_the_authenticated_user_request(
     monkeypatch, synthetic_opsec, tmp_path, capsys,
 ):
@@ -83,13 +103,18 @@ def test_repo_fork_scans_source_and_sends_only_the_authenticated_user_request(
     assert capsys.readouterr().out == "https://github.com/fleet/source\n"
 
 
-@pytest.mark.parametrize("workflow", ["pytest-slow-nightly.yaml", "security.yaml"])
-def test_unknown_workflow_cannot_reach_dispatch(dispatch_calls, capsys, workflow):
-    """A near-match filename must not bypass the exact workflow allowlist."""
+@pytest.mark.parametrize(("repo", "workflow"), [
+    ("unit/public", "pytest-slow-nightly.yaml"),
+    ("unit/public", "security.yaml"),
+    ("agentic-machinery/machinery", "publish-machinery-shfmt.yaml"),
+    ("agentic-machinery/machinery", "ci-gate.yml"),
+])
+def test_unknown_workflow_cannot_reach_dispatch(dispatch_calls, capsys, repo, workflow):
+    """Neither a near match nor an existing unlisted workflow may reach the transport."""
     calls, sender = dispatch_calls
     with pytest.raises(SystemExit) as error:
         pub.main([
-            "workflow-run", "--repo", "unit/public",
+            "workflow-run", "--repo", repo,
             "--workflow", workflow, "--ref", "main",
         ], runner=sender)
     assert error.value.code == 2
