@@ -4807,10 +4807,16 @@ def finding_outcome_main(argv: list[str]) -> int:
     parser.add_argument("--label", required=True, choices=tuple(FINDING_OUTCOME_LABELS), help="The outcome label")
     parser.add_argument("--evidence", help="One line backing the label. Required for verdict labels and non-fixed labels")
     args = parser.parse_args(argv)
+    from lu_machinery.fleet_comms import peer_relay
+
     try:
+        if peer_relay.placed_review():
+            return peer_relay.print_review_call("review-finding", {
+                "review_task": args.task_id, "pr": args.pr, "finding": args.finding, "label": args.label,
+            }, args.evidence or "")
         result = record_finding_outcome(args.task_id, pr_number=args.pr, finding_id=args.finding, label=args.label,
                                         evidence=args.evidence)
-    except RecordError as exc:
+    except (RecordError, ValueError) as exc:
         print(f"finding outcome refused: {exc}")
         return 1
     print(json.dumps(result, sort_keys=True))
@@ -5694,7 +5700,7 @@ RECORDER_EXAMPLES = (
 )
 
 
-def budget_check_main(argv: list[str]) -> int:
+def budget_check_main(argv: list[str], *, head: str | None = None) -> int:
     parser = argparse.ArgumentParser(
         prog="record_cf_verdict.py budget-check",
         description="Ask the verdict recorder whether a review round at the PR's current head would be admitted.\n"
@@ -5710,8 +5716,14 @@ def budget_check_main(argv: list[str]) -> int:
     parser.add_argument("--repository", required=True, help="GitHub owner/name of the PR")
     parser.add_argument("--pr", type=int, required=True, help="Open PR number")
     args = parser.parse_args(argv)
+    from lu_machinery.fleet_comms import peer_relay
+
     try:
-        result = budget_check(args.repository, args.pr)
+        if peer_relay.placed_review():
+            return peer_relay.print_review_call("review-budget", {
+                "repo": args.repository, "pr": args.pr, "head": peer_relay.placed_head(),
+            })
+        result = budget_check(args.repository, args.pr, head=head)
     except (RecordError, SweepError, ValueError) as exc:
         print(json.dumps({"pr": args.pr, "admitted": False, "refusal": str(exc)}, sort_keys=True))
         return 1
@@ -5969,6 +5981,12 @@ def main(argv: list[str] | None = None) -> int:
     )
     args = parser.parse_args(argv)
     try:
+        from lu_machinery.fleet_comms import peer_relay
+
+        if peer_relay.placed_review():
+            if args.review_mode not in (None, "cross_family") or args.red_team_prompt:
+                raise RecordError("relay_review_options_unsupported: an own-branch cross-family PR review is required")
+            return peer_relay.print_review_call("review-record", {"review_task": args.task_id, "pr": args.pr})
         result = record(
             args.task_id, pr_number=args.pr, review_mode=args.review_mode, red_team_prompt=args.red_team_prompt,
         )

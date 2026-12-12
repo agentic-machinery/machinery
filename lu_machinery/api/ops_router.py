@@ -123,14 +123,16 @@ ALERTS_STALE_AFTER_S = 60.0
 HEARTBEAT_ALERTNAMES = frozenset({"Watchdog"})
 # Alertmanager v2 alert states; anything else is a malformed reading.
 ALERT_STATES = frozenset({"active", "suppressed", "unprocessed"})
-# One plain-English entry per alert our own rules define: (title, what it means,
-# what happens next, subject kind). It is the allowlist too: a name not listed here is
-# reported as UnrecognizedAlert, and neither labels nor annotation text are passed
-# through (the rule text lives in a private repository). A rule added without its entry
-# here reads as an unknown alert, so a new rule adds its entry in the same change.
+_STATE_ROOT_DISK_GROWTH = "StateRootDiskGrowth"
+# Public names and copy for firing alert rows: (title, meaning, next step, subject kind).
+# The disk growth family uses one public name so its per-root suffixes stay server-side.
+# Unlisted names become UnrecognizedAlert. Rule annotations stay server-side.
 # Subject kind "pool" or "cli" names the one fixed-set label that identifies what the
 # alert is about; any other label stays server-side.
 _ALERT_TEXT: dict[str, tuple[str, str, str, str | None]] = {
+    "AlloyScrapeDown": (
+        "Collector metrics unavailable", "The monitoring system cannot read the collector's metrics.",
+        "The infrastructure lane checks the collector and restores metrics collection.", None),
     "ApprovedNotLanded30m": (
         "Approved change not merged", "A change has had its approval for over 30 minutes but has not merged.",
         "The owning worker or the CTO lands it, or says why it is held.", None),
@@ -164,6 +166,27 @@ _ALERT_TEXT: dict[str, tuple[str, str, str, str | None]] = {
     "CliHealthTextfileStale": (
         "Tool health report is stale", "The tool health report has not been refreshed recently.",
         "The infrastructure lane restarts the report job.", None),
+    "ControlPlanePgBackupTelemetryStale": (
+        "Database backup report is stale", "The database backup report has not been refreshed in time.",
+        "The infrastructure lane checks and restores backup reporting.", None),
+    "ControlPlanePgRepo2BackupOverdue": (
+        "Secondary database backup overdue", "The secondary database backup is older than allowed.",
+        "The infrastructure lane checks the last backup and runs a fresh one.", None),
+    "ControlPlanePgRepo2FullBackupOverdue": (
+        "Full secondary database backup overdue", "The last full secondary database backup is older than allowed.",
+        "The infrastructure lane checks the backup schedule and runs a full backup.", None),
+    "ControlPlanePgRepoArchiveBehind": (
+        "Backup archive falling behind", "The database backup archive is behind the latest changes.",
+        "The infrastructure lane checks the archive status and clears the backlog.", None),
+    "ControlPlanePgRepoUnhealthy": (
+        "Database backup check failed", "A database backup store failed its health check.",
+        "The infrastructure lane checks the failed reading and restores backup health.", None),
+    "ControlPlanePgWalArchiveFailing": (
+        "Database change log archive failing", "The database cannot finish archiving its change logs.",
+        "The infrastructure lane checks the archive errors and restores archiving.", None),
+    "ControlPlanePgWalArchiveLagging": (
+        "Database change log archive delayed", "Database change logs are taking too long to archive.",
+        "The infrastructure lane finds the delay and checks that archiving catches up.", None),
     "CtoNoLiveCli": (
         "No live coordinator session", "The coordinating agent has no running session.",
         "The launcher restarts it; the infrastructure lane checks if it does not return.", None),
@@ -209,6 +232,21 @@ _ALERT_TEXT: dict[str, tuple[str, str, str, str | None]] = {
     "DriverTextfileStale": (
         "Driver report is stale", "The driver status report has not been refreshed recently.",
         "The infrastructure lane restarts the report job.", None),
+    "EvidenceStoreCheckFailed": (
+        "Evidence storage check failed", "A check of stored evidence returned an error.",
+        "The infrastructure lane reads the failed check and fixes the cause.", None),
+    "EvidenceStoreCheckStale": (
+        "Evidence storage check is stale", "The evidence storage check has not reported in time.",
+        "The infrastructure lane checks the scheduled run and restores reporting.", None),
+    "EvidenceStoreCopyFailed": (
+        "Evidence copy failed", "A copy of stored evidence did not complete successfully.",
+        "The infrastructure lane checks the failed run and retries the copy.", None),
+    "EvidenceStoreUnexpectedBucket": (
+        "Unexpected evidence storage container", "The evidence check detected a storage container it did not expect.",
+        "The infrastructure lane checks whether the container belongs in the inventory.", None),
+    "EvidenceStoreUsageJump": (
+        "Evidence storage use rose quickly", "Evidence storage use increased much faster than expected.",
+        "The infrastructure lane checks what caused the increase.", None),
     "FleetCommsCollectionFailed": (
         "Messaging status unavailable", "The agent messaging status could not be collected.",
         "The infrastructure lane checks the messaging service.", None),
@@ -224,6 +262,18 @@ _ALERT_TEXT: dict[str, tuple[str, str, str, str | None]] = {
     "GitHubActionsRunQueuedTooLong": (
         "A CI run has waited too long", "A GitHub Actions run has been queued far longer than usual.",
         "It starts when a runner frees up; the infrastructure lane checks runner capacity.", None),
+    "GoatCounterExporterStale": (
+        "Visit metrics are stale", "The collector has not refreshed the website visit metrics in time.",
+        "The infrastructure lane checks the collector and restores the readings.", None),
+    "GoatCounterSiteZeroVisits": (
+        "No website visits reported", "The visit metrics show zero visits for a site.",
+        "The infrastructure lane checks whether visits are being recorded.", None),
+    "GoatCounterSourceDown": (
+        "Visit metrics source unavailable", "The collector cannot read the source of the website visit metrics.",
+        "The infrastructure lane checks the source and restores the readings.", None),
+    "HostCpuPressure": (
+        "Processor under pressure", "Work is waiting too long for processor time.",
+        "The infrastructure lane finds the work using the most processor time.", None),
     "HostMemoryPressure": (
         "Memory is running low", "The machine is short of free memory.",
         "Heavy jobs finish or are stopped; the infrastructure lane finds the cause.", None),
@@ -233,12 +283,36 @@ _ALERT_TEXT: dict[str, tuple[str, str, str, str | None]] = {
     "ListenerEvidenceUnavailable": (
         "Cannot check open network ports", "The check for unexpected open network ports could not run.",
         "The infrastructure lane restores the check.", None),
+    "LitestreamReplicaLag": (
+        "Database copy is behind", "A replica has fallen behind the latest database changes.",
+        "The infrastructure lane checks replication and confirms the copy catches up.", None),
+    "LokiDailyIntakeNearCap": (
+        "Log intake nearing its daily limit", "The volume of logs received today is close to its daily limit.",
+        "The infrastructure lane checks which sources are sending the most logs.", None),
+    "LokiDiskUsageOverBudget": (
+        "Logs exceed their storage budget", "Stored logs are using more space than planned.",
+        "The infrastructure lane checks log volume and retention.", None),
+    "LokiDiskUsageTelemetryStale": (
+        "Log storage reading is stale", "Log storage usage has not been measured recently.",
+        "The infrastructure lane restores the storage usage reading.", None),
+    "LokiIngestionRateLimited": (
+        "Log intake is being throttled", "Logs are arriving faster than the service will accept them.",
+        "The infrastructure lane checks which sources are sending too many logs.", None),
+    "LokiRulerEvaluationFailed": (
+        "Log rule evaluation failed", "The log service could not evaluate a rule.",
+        "The infrastructure lane checks the evaluation error and fixes the cause.", None),
+    "LokiScrapeDown": (
+        "Log service metrics unavailable", "The monitoring system cannot read the log service's metrics.",
+        "The infrastructure lane restores the metrics reading.", None),
     "LuApiProbeDown": (
         "Monitor API is not answering", "The Monitor API failed its health probe.",
         "The infrastructure lane restarts it.", None),
     "LuApiProbeSlow": (
         "Monitor API is slow", "The Monitor API answers its health probe slowly.",
         "The infrastructure lane finds the slow route.", None),
+    "LuFleetRepositoryGrowth": (
+        "Repository storage is growing", "A Fleet repository is using more storage than expected.",
+        "The infrastructure lane checks what is driving the growth.", None),
     "LuPaceStale": (
         "Usage pace reading is stale", "The subscription pace reading has not been refreshed recently.",
         "The infrastructure lane restarts the usage reader.", None),
@@ -281,15 +355,96 @@ _ALERT_TEXT: dict[str, tuple[str, str, str, str | None]] = {
     "PRBacklogRising3Days": (
         "Open changes keep piling up", "The number of open changes in a repository has risen for three days.",
         "The CTO reviews what is blocking merges.", None),
+    "PRNeedsOwner": (
+        "Open change needs an owner", "An open change has no recorded owner.",
+        "The CTO assigns someone to take it through review and landing.", None),
     "PROpenOver60m": (
         "Change open over an hour", "A change has stayed open for over an hour without landing.",
         "Its owner pushes it through review or reports the blocker.", None),
+    "PublicTelemetryEmitOrDropActive": (
+        "Public telemetry emission or drops detected", "The telemetry counters show events being emitted or dropped.",
+        "The infrastructure lane checks whether the event activity is expected.", None),
+    "PublicTelemetryEventsMissing": (
+        "Public telemetry events missing", "The expected public telemetry events are missing.",
+        "The infrastructure lane checks the event source and restores reporting.", None),
+    "PublicTelemetryEventsStale": (
+        "Public telemetry events are stale", "Public telemetry events have not been refreshed in time.",
+        "The infrastructure lane checks whether the event feed is still updating.", None),
+    "PublicTelemetryScrapeDown": (
+        "Public telemetry metrics unavailable", "The monitoring system cannot read the public telemetry metrics.",
+        "The infrastructure lane restores metrics collection.", None),
+    "ReleaseRehearsalFailed": (
+        "Release rehearsal failed", "The release rehearsal did not complete successfully.",
+        "The release owner checks the failed step and fixes the cause.", None),
+    "ReleaseRehearsalMissed": (
+        "Release rehearsal missed", "The scheduled release rehearsal did not report in time.",
+        "The release owner checks the schedule and runs the rehearsal.", None),
+    "RemoteHostDiskAlmostFull": (
+        "Remote storage is almost full", "Free storage on a remote machine is running low.",
+        "The infrastructure lane checks usage and plans cleanup before it fills.", None),
+    "RemoteHostDiskCritical": (
+        "Remote storage is critically full", "A remote machine is nearly out of free storage.",
+        "The infrastructure lane checks what can be cleared safely and frees space.", None),
+    "RemoteHostListenerEvidenceUnavailable": (
+        "Remote port check unavailable", "The remote check for unexpected open network ports produced no result.",
+        "The infrastructure lane restores the check.", None),
+    "RemoteHostLogHeartbeatProbeFailed": (
+        "Remote log heartbeat check failed", "The check for a remote logging heartbeat failed.",
+        "The infrastructure lane checks the heartbeat probe and its result.", None),
+    "RemoteHostLogShippingStopped": (
+        "Remote log delivery stopped", "Logs from a remote machine are no longer arriving.",
+        "The infrastructure lane checks the log sender and restores delivery.", None),
+    "RemoteHostMemoryPressure": (
+        "Remote machine is low on memory", "A remote machine is short of available memory.",
+        "The infrastructure lane checks which workloads are using the memory.", None),
+    "RemoteHostPatchingTelemetryStale": (
+        "Remote update report is stale", "The status of remote system updates has not been refreshed in time.",
+        "The infrastructure lane checks the update report job and restores it.", None),
+    "RemoteHostRebootRequired": (
+        "Remote machine needs a restart", "A remote machine reports that it needs a restart.",
+        "The operator schedules the restart and checks that the machine returns.", None),
+    "RemoteHostSystemdUnitCrashLooping": (
+        "Remote service keeps crashing", "A service on a remote machine is repeatedly restarting.",
+        "The infrastructure lane checks the service errors and fixes the cause.", None),
+    "RemoteHostSystemdUnitFailed": (
+        "Remote service has failed", "A service on a remote machine stopped with an error.",
+        "The infrastructure lane finds the cause and restores the service.", None),
+    "RemoteHostTargetDown": (
+        "Remote monitoring target unavailable", "The monitoring system cannot read metrics from a remote target.",
+        "The infrastructure lane checks the target and restores the reading.", None),
+    "RemoteHostUnattendedUpgradeFailed": (
+        "Automatic remote update failed", "An automatic system update on a remote machine failed.",
+        "The operator checks the failed update and schedules a retry.", None),
     "ReviewRoundsOver2": (
         "Change needs more than two review rounds", "A change has needed more than two review rounds.",
         "The CTO checks whether the brief or the change should be reshaped.", None),
     "ScorecardSourceDown": (
         "Scorecard data unavailable", "The data behind the scorecard cannot be read.",
         "The infrastructure lane restores the source.", None),
+    "SecretAgeUnknown": (
+        "Secret age unknown", "The age of a secret cannot be determined.",
+        "The operator checks and restores the secret age record.", None),
+    "SecretFileUnsafe": (
+        "Secret file needs attention", "A secret file failed its safety check.",
+        "The operator checks the file and corrects the unsafe condition.", None),
+    "SecretInventoryUntrackedFile": (
+        "Secret file missing from inventory", "A secret file has no matching inventory entry.",
+        "The operator verifies the file and reconciles the inventory.", None),
+    "SecretRetiredStillPresent": (
+        "Retired secret still present", "A secret marked retired is still present.",
+        "The operator checks that it is no longer needed and removes it.", None),
+    "SecretRotationDue": (
+        "Secret rotation due soon", "A secret is approaching its rotation deadline.",
+        "The operator schedules the rotation.", None),
+    "SecretRotationOverdue": (
+        "Secret rotation overdue", "A secret is past its rotation deadline.",
+        "The operator rotates the secret and updates the record.", None),
+    "SecretStalenessSourceDown": (
+        "Secret age readings unavailable", "The monitoring system cannot read the secret age reports.",
+        "The infrastructure lane restores reporting.", None),
+    "SecretStalenessTextfileStale": (
+        "Secret age report is stale", "The secret age report has not been refreshed in time.",
+        "The infrastructure lane checks the report job and restores it.", None),
     "SecurityAlertsOpen": (
         "Security alerts are open", "A repository has open security alerts.",
         "The owning lane fixes or dismisses each with a reason.", None),
@@ -299,15 +454,36 @@ _ALERT_TEXT: dict[str, tuple[str, str, str, str | None]] = {
     "SecurityAlertsTextfileStale": (
         "Security alert report is stale", "The security alert report has not been refreshed recently.",
         "The infrastructure lane restarts the report job.", None),
+    "ServiceLogErrorBurst": (
+        "Service errors increased suddenly", "A service logged an unusually large number of errors.",
+        "The service owner checks the errors and fixes the cause.", None),
     "ShutDownUnitBecameActive": (
         "A shut-down service restarted", "A service that was turned off on purpose is running again.",
         "The infrastructure lane stops it again and finds what restarted it.", None),
+    "SourcesSelectionVerificationFailed": (
+        "Sources data selection check failed", "The selected Sources data failed verification.",
+        "The infrastructure lane checks the reported failure and corrects the selection.", None),
+    "SourcesSelectionVerificationMissing": (
+        "Sources data selection check missing", "There is no result for the Sources data selection check.",
+        "The infrastructure lane runs the selection check and restores reporting.", None),
+    "SourcesSelectionVerificationStale": (
+        "Sources data selection check is stale", "The Sources data selection check has not reported in time.",
+        "The infrastructure lane checks its schedule and runs it again.", None),
     "SreWatchTimerMissed": (
         "Reliability check did not run", "The scheduled reliability check missed its run.",
         "The infrastructure lane runs it and fixes the schedule.", None),
     "StalePRsIdleOver24h": (
         "Changes idle for over a day", "Open changes in a repository have seen no activity for over 24 hours.",
         "Their owners continue or close them.", None),
+    _STATE_ROOT_DISK_GROWTH: (
+        "Stored state is growing quickly", "An area used to keep application state is growing faster than expected.",
+        "The infrastructure lane checks what is writing the data and whether retention is working.", None),
+    "StateRootUsageCollectionDown": (
+        "State storage readings unavailable", "The monitoring system cannot collect state storage usage.",
+        "The infrastructure lane restores usage collection.", None),
+    "StateRootUsageTelemetryStale": (
+        "State storage readings are stale", "State storage usage has not been measured in time.",
+        "The infrastructure lane checks the usage collector and restores fresh readings.", None),
     "SubscriptionPoolDrainPlanStale": (
         "Pool drain plan no longer applies",
         "This pool's drain plan entry is bound to a different reset than the meter shows, is unreadable or past its deadline, or the reset tolerance setting is invalid, so the entry does not steer the pool.",
@@ -333,12 +509,30 @@ _ALERT_TEXT: dict[str, tuple[str, str, str, str | None]] = {
     "TeacherApiScrapeDown": (
         "Teacher API metrics missing", "The teacher API metrics cannot be read.",
         "The infrastructure lane restores the reading.", None),
+    "TempHygieneStale": (
+        "Temporary storage check is stale", "The temporary storage check has not reported in time.",
+        "The infrastructure lane checks the cleanup job and restores reporting.", None),
+    "TempHygieneUnreadable": (
+        "Temporary storage check unreadable", "The temporary storage check could not be read.",
+        "The infrastructure lane checks the report and restores access to it.", None),
+    "TempRootBytesHigh": (
+        "Temporary storage use is high", "Temporary data is taking up more space than allowed.",
+        "The infrastructure lane finds what is using the space and clears expired temporary data.", None),
     "ThroughputReportTimerMissed": (
         "Throughput report did not run", "The scheduled throughput report missed its run.",
         "The infrastructure lane runs it and fixes the schedule.", None),
+    "TokenDataStale": (
+        "Token usage readings are stale", "Token usage data has not been updated in time.",
+        "The infrastructure lane checks the usage collector and restores reporting.", None),
+    "TokenWasteShareHigh": (
+        "Token waste is high", "A larger than expected share of tokens is counted as waste.",
+        "The CTO checks which work is driving the waste and addresses the cause.", None),
     "UsageCacheStale": (
         "Usage data is stale", "The cached subscription usage data has not been refreshed recently.",
         "The infrastructure lane restarts the usage reader.", None),
+    "UsageFleetAvailabilityLow": (
+        "Fleet capacity is low", "Too little agent capacity is available across the fleet.",
+        "The CTO checks which pools can take work and adjusts dispatches.", None),
     "UsagePoolExpiringUnspent": (
         "Pool allowance may go unused", "This pool is on course to reset with allowance left over.",
         "Informational: more work can be routed to it.", "pool"),
@@ -352,7 +546,6 @@ _ALERT_TEXT: dict[str, tuple[str, str, str, str | None]] = {
         "Pool allowance is back", "This pool had run low and has recovered.",
         "Informational: no action needed; it is available for work again.", "pool"),
 }
-_ALERT_NAMES = frozenset(_ALERT_TEXT)
 
 # Fixed sets for the one subject label an alert may pass through. A value outside its set
 # is dropped, never echoed. Pools carry two id schemes (routing ids and usage-series ids).
@@ -424,10 +617,13 @@ def _alerts_reading() -> dict:
                     "heartbeat": None, "alerts": []}
         if state != "active":
             continue
-        if labels["alertname"] in HEARTBEAT_ALERTNAMES:
+        alertname = labels["alertname"]
+        if alertname in HEARTBEAT_ALERTNAMES:
             heartbeat = True
             continue
-        alertname = panel_values.choice(labels.get("alertname"), _ALERT_NAMES, "UnrecognizedAlert")
+        if alertname.startswith(_STATE_ROOT_DISK_GROWTH):
+            alertname = _STATE_ROOT_DISK_GROWTH
+        alertname = panel_values.choice(alertname, _ALERT_TEXT, "UnrecognizedAlert")
         title, meaning, next_step, subject_kind = _ALERT_TEXT.get(alertname, (None, None, None, None))
         # Only the label the table names for this alert is read, and only as a fixed-set value.
         subject = None

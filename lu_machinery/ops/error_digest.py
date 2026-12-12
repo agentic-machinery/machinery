@@ -66,6 +66,10 @@ _IPV6 = re.compile(r"(?<![\w:])(?:\[[0-9a-fA-F:.]+(?:%[\w.-]+)?\](?::\d+)?"
 _PATH = re.compile(r"""(?<![\w/])(?:~[\w\ue000-\ue009.-]*)?/[^\s<>"'`]+""")
 _NUMBER = re.compile(r"(?<!\w)[+-]?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?")
 _REASON = re.compile(r"[A-Za-z][A-Za-z0-9_-]{0,63}")
+_SLOW_REQUEST_LOG = " [WARNING] lu_machinery.api.resilience: slow_api_request "
+_SLOW_REQUEST_FIELDS = ("method=", "path=", "status=", "duration_ms=", "planned_wait_ms=", "source=")
+_ROUTE_TEMPLATE = re.compile(r"/(?!/)(?:[A-Za-z0-9._~/-]|\{[A-Za-z_]\w*(?::[A-Za-z_]\w*)?\})*", re.ASCII)
+_HTTP_STATUS = re.compile(r"[1-5][0-9]{2}")
 # The command is the final field. Use the wrapper's closing delimiters so
 # parentheses and braces inside the command do not terminate the match.
 _CREATE_PROCESS_REJECTION = re.compile(
@@ -160,6 +164,24 @@ def normalise(message: str, task_ids: set[str], agent_names: set[str]) -> str:
     text = _PATH.sub(_MARKERS["path"], text)
     text = _NUMBER.sub(_MARKERS["n"], text)
     return " ".join(text.translate(_EXPAND_MARKERS).split())[:200]
+
+
+def _slow_request_template(message: str) -> str | None:
+    timestamp, marker, payload = message.partition(_SLOW_REQUEST_LOG)
+    if not marker or not _TIMESTAMP.fullmatch(timestamp):
+        return None
+    fields = payload.split(maxsplit=len(_SLOW_REQUEST_FIELDS))
+    if len(fields) != len(_SLOW_REQUEST_FIELDS) or not all(
+        field.startswith(key) for field, key in zip(fields, _SLOW_REQUEST_FIELDS, strict=True)
+    ):
+        # Older records without planned waits could log a raw request path.
+        return None
+    # This producer's path field comes from the matched route, not the URL.
+    route = fields[1].removeprefix("path=")
+    status = fields[2].removeprefix("status=")
+    if not (route == "unmatched" or _ROUTE_TEMPLATE.fullmatch(route)) or not _HTTP_STATUS.fullmatch(status):
+        return "slow_api_request <invalid-fields>"
+    return f"slow_api_request route={route} status={status[0]}xx"
 
 
 def signature(source: str, family: str, severity: str, template: str) -> str:
@@ -354,7 +376,11 @@ class Digest:
                 continue
             counts[severity] += 1
             message = "unit-failed" if unit_failed else (_text(row, "MESSAGE") or "<unparsed-message>")
-            self.add("host" if host else "journal", (family,), severity, message, literal=unit_failed)
+            template = None
+            if not host and severity == "warning" and row.get("_TRANSPORT") == "stdout":
+                template = _slow_request_template(message)
+            self.add("host" if host else "journal", (family,), severity, template or message,
+                     literal=unit_failed or template is not None)
 
         if _journal_edge(deadline, head=True) > first:
             raise PartialJournalError("journal: partial (head_moved_into_window)")

@@ -196,6 +196,10 @@ def load_records(tasks: Path, now: datetime) -> tuple[list[stale.Candidate], lis
     return records, errors
 
 
+class _MissingRemoteObject(Exception):
+    """An advertised remote head needed for a task's ancestry check is absent locally."""
+
+
 def _local_git(checkout: Path, args: list[str], *, stdin: str | None = None) -> str:
     """Raw stdout of a local evidence read; a partial clone must not fetch missing objects for it."""
     result = stale._git(["--no-lazy-fetch", *args], cwd=checkout, timeout=30, stdin=stdin)
@@ -428,6 +432,7 @@ def scan(
     lanes = owner_lanes()
     rows: list[dict[str, Any]] = []
     unknown_tasks: set[str] = set()
+    needs_git_evidence: set[str] = set()
     groups: dict[str, list[stale.Candidate]] = defaultdict(list)
     unbound: Counter[str] = Counter()
     for candidate in candidates:
@@ -529,7 +534,7 @@ def scan(
                 )
                 # Reachable from a fetched head is proof; otherwise an unfetched head may still hold it.
                 if commit and len(known) != len(exclusions):
-                    raise RuntimeError("git evidence unavailable: unfetched remote head")
+                    raise _MissingRemoteObject
                 reachability[key] = commit
             return reachability[key]
 
@@ -540,14 +545,18 @@ def scan(
                 continue  # Some live dispatches have no worktree at all.
             if isinstance(tree, str) and (Path(tree) / ".git").exists():
                 continue
-            live_tips = tuple(sha for sha in (branches.get(branch), remote_heads.get(branch)) if sha) if branch else ()
+            local_tip, remote_tip = (branches.get(branch), remote_heads.get(branch)) if branch else (None, None)
+            live_tips = tuple(sha for sha in (local_tip, remote_tip) if sha)
             try:
                 read_objects(live_tips)
             except RuntimeError as exc:
                 errors.append(f"{c.task_id}: {exc}")
                 continue
             if not any(held[sha] for sha in live_tips):
-                unknown_tasks.add(c.task_id)
+                if remote_tip:
+                    needs_git_evidence.add(c.task_id)
+                else:
+                    unknown_tasks.add(c.task_id)
 
         for c in terminal:
             branch = stale._normalize_branch(c.record.get("worktree_branch"))
@@ -600,14 +609,18 @@ def scan(
                     main = remote_heads.get("main")
                     if main is None:
                         raise RuntimeError("remote_main_unavailable")
-                    if settled and worktree is None:
-                        # A settled task without a worktree needs both remote commits
-                        # locally to prove its branch is still ahead of main.
-                        read_objects((remote, main))
-                        if not (held[remote] and held[main]):
-                            continue
+                    if remote == main:
+                        continue
+                    read_objects((remote, main))
+                    if not held[remote]:
+                        raise _MissingRemoteObject
+                    if settled and worktree is None and not held[main]:
+                        continue
                     if ahead(remote, (main,)):
                         pending_prs.append((c, remote, since))
+            except _MissingRemoteObject:
+                # This task's ancestry is unresolved. Other tasks can still have complete evidence.
+                needs_git_evidence.add(c.task_id)
             except RuntimeError as exc:
                 errors.append(f"{c.task_id}: {exc}")
 
@@ -680,7 +693,8 @@ def scan(
     return {
         "rows": rows,
         "errors": errors,
-        "unknown_tasks": sorted(unknown_tasks),
+        "unknown_tasks": sorted(unknown_tasks | needs_git_evidence),
+        "needs_git_evidence": dict.fromkeys(sorted(needs_git_evidence), "missing_remote_object"),
         "terminal_records": terminal_count,
         "open_prs": open_count,
         "unbound_terminal_records": dict(sorted(unbound.items())),
@@ -986,7 +1000,8 @@ def main(argv: list[str] | None = None) -> int:
   .venv/bin/python -m {_MODULE} stalled
   .venv/bin/python -m {_MODULE} stalled --route
   .venv/bin/python -m {_MODULE} stalled --tick
-Outputs: JSON on stdout. --tick prints each live task with missing Git evidence once per episode.
+Outputs: JSON on stdout. needs_git_evidence maps task IDs to reasons for missing local Git evidence.
+--tick prints each task with missing Git evidence once per episode.
 It prints each new or changed error at once, repeats a summary once an hour, and still exits 1 on errors.
 It prints nothing on a cadence skip or an unchanged error-free report.
 --tick prefixes each line with its sd-daemon priority: <3> for an error or summary, <6> for a

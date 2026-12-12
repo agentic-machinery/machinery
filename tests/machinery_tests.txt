@@ -692,6 +692,7 @@ tests/dispatcher/test_lineage.py
 tests/dispatcher/test_opencode_provider.py
 tests/dispatcher/test_orchestrator_mode.py
 tests/dispatcher/test_placement_dispatch.py
+tests/dispatcher/test_placement_review_dispatch.py
 tests/dispatcher/test_placement_faults.py
 tests/dispatcher/test_pool_selector.py
 tests/dispatcher/test_providers_b.py
@@ -738,6 +739,7 @@ tests/orchestration/test_imported_rollover_detection.py
 tests/orchestration/test_reaper_regenerable_round3.py
 tests/orchestration/test_thread_handoff_reconcile.py
 tests/review/test_review_capacity_rule.py
+tests/review/test_peer_reviewer_resolution.py
 tests/test_agent_runtime_env_sanitize.py
 tests/test_ci_recovery.py
 tests/test_claude_account_bound_snapshot.py
