@@ -27,13 +27,14 @@ cto_start_codex_launcher() {
 }
 
 cto_start_rollover() {
-  local start_python=${LU_PYTHON:-${LEARN_UKRAINIAN_PYTHON:-}} preflight
+  local provider=$1 start_python=${LU_PYTHON:-${LEARN_UKRAINIAN_PYTHON:-}} preflight
+  shift
   [[ "$start_python" == /* ]] && [ -x "$start_python" ] \
     || { echo CTO_PROVIDER_PREFLIGHT_UNAVAILABLE >&2; return 4; }
-  preflight=$(env -u SESSION_STREAM_ID timeout --foreground -k 2s 10s "$start_python" -IB \
-    -m lu_machinery.orchestration.thread_handoff detect --agent "$1-epics" \
-    --cto-target "$1" --format json) || { echo CTO_PROVIDER_PREFLIGHT_REFUSED >&2; return 4; }
-  jq -er --arg provider "$1" '
+  preflight=$(env -u SESSION_STREAM_ID timeout --foreground -k 2s 10s "$start_python" -I "$@" \
+    -m lu_machinery.orchestration.thread_handoff detect --agent "$provider-epics" \
+    --cto-target "$provider" --format json) || { echo CTO_PROVIDER_PREFLIGHT_REFUSED >&2; return 4; }
+  jq -er --arg provider "$provider" '
     if .status == "directed" and (.cto_receipt | type == "string" and test("^[0-9a-f]{64}$")) then .cto_receipt
     elif .status == "none" or ($provider == "claude" and (.status == "pending_start" or .status == "resumed")) then "none"
     else error("CTO_PROVIDER_PREFLIGHT_REFUSED")

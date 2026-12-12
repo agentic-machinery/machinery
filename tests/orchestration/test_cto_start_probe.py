@@ -4,15 +4,14 @@ import json
 import re
 import shlex
 import subprocess
-from pathlib import Path
 
 import pytest
 
+from lu_machinery.common.repo_root import machinery_path
 from lu_machinery.orchestration import cto_start_probe as probe
 from lu_machinery.session_supervisor import cto_start_policy
 
-_PACKAGE = Path(__file__).resolve().parents[2] / "lu_machinery"
-_WORKSPACE_START = _PACKAGE / "lib/lu-start-cto.workspace.sh"
+_WORKSPACE_START = machinery_path("lib/lu-start-cto.workspace.sh")
 _CODEX_CODES = {
     "cto-codex-account-unverified", "cto-codex-auth-conflict", "cto-codex-config-conflict",
     "cto-codex-config-mismatch", "cto-codex-executable-unverified", "cto-codex-extra-hook",
@@ -33,7 +32,7 @@ _LAUNCH_CONTEXT_ONLY = {
 
 
 def test_census_fails_for_uncovered_start_refusal():
-    source = ast.parse((_PACKAGE / "agent_runtime/codex_hook_probe.py").read_text())
+    source = ast.parse(machinery_path("agent_runtime/codex_hook_probe.py").read_text())
     codex = {
         node.args[0].value for node in ast.walk(source)
         if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id == "CtoCodexRefused"
@@ -42,7 +41,7 @@ def test_census_fails_for_uncovered_start_refusal():
     workspace -= {"CTO_LAUNCHER_ROLLOVER_RECEIPT", "CTO_START_EXPECTED_RECEIPT"}
     assert codex == _CODEX_CODES
     assert workspace == _WORKSPACE_CODES | _LAUNCH_CONTEXT_ONLY
-    assert 'launcher_error "Claude weekly usage is ' in (_PACKAGE / "lib/launcher_core.sh").read_text()
+    assert 'launcher_error "Claude weekly usage is ' in machinery_path("lib/launcher_core.sh").read_text()
 
 
 @pytest.mark.parametrize("code", sorted(_CODEX_CODES | _WORKSPACE_CODES))
@@ -83,10 +82,10 @@ def test_rendered_wrapper_requires_a_physical_file_and_preserves_literal_account
 def test_shared_rollover_gate_preserves_provider_status_rules(tmp_path, monkeypatch, provider, status, code, ok):
     fake_python = tmp_path / "checkout-python"
     if status is not None:
-        fake_python.write_text(f"#!/bin/bash\n echo '{{\"status\":\"{status}\"}}'\n")
+        fake_python.write_text(f"#!/bin/bash\n [ \"$1 $2\" = '-I -B' ] || exit 4\n echo '{{\"status\":\"{status}\"}}'\n")
         fake_python.chmod(0o700)
     monkeypatch.setenv("LU_PYTHON", str(fake_python))
-    result = probe._check(tmp_path, "CTO_PROVIDER_PREFLIGHT_REFUSED", "cto_start_rollover", provider)
+    result = probe._check(tmp_path, "CTO_PROVIDER_PREFLIGHT_REFUSED", "cto_start_rollover", provider, "-B")
     assert (result["code"], result["ok"]) == (code, ok)
 
 
@@ -108,7 +107,7 @@ def test_usage_error_and_ready_exit_are_distinct(tmp_path, monkeypatch, capsys):
 ])
 def test_claude_weekly_stop_or_missing_usage_prevents_ready(tmp_path, monkeypatch, usage, detail):
     fake_python = tmp_path / "checkout-python"
-    fake_python.write_text(f"#!/bin/bash\n echo {shlex.quote(usage)}\n")
+    fake_python.write_text(f"#!/bin/bash\n [ \"$1 $2\" = '-I -B' ] || exit 4\n echo {shlex.quote(usage)}\n")
     fake_python.chmod(0o700)
     monkeypatch.setenv("LU_PYTHON", str(fake_python))
     monkeypatch.delenv("LU_CLAUDE_CAP_OVERRIDE", raising=False)

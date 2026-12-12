@@ -1702,7 +1702,7 @@ launcher_claude_weekly_gate() {
   fi
   local py pct
   py="$(launcher_project_python 2>/dev/null || true)"
-  pct=unknown; [ -n "$py" ] && pct="$("$py" -IB "$LC_MACHINERY_DIR/lib/claude_weekly_used.py" 2>/dev/null || echo unknown)"
+  pct=unknown; [ -n "$py" ] && pct="$("$py" -I "$@" "$LC_MACHINERY_DIR/lib/claude_weekly_used.py" 2>/dev/null || echo unknown)"
   # Any non-negative decimal is usage; overshoot above 100% still stops.
   if ! [[ "$pct" =~ ^[0-9]+([.][0-9]+)?$ ]] || ! awk -v p="$pct" 'BEGIN{exit !(p>=0)}'; then
     printf 'launcher: warning: Claude weekly usage unknown or invalid; allowing launch without a usage check.\n' >&2

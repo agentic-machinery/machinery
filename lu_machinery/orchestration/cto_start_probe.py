@@ -28,7 +28,7 @@ project_python_run() {
 }
 probe_claude_weekly() {
   export CLAUDE_CONFIG_DIR=$1
-  launcher_claude_weekly_gate || return
+  launcher_claude_weekly_gate -B || return
   printf '%s\n' "$LC_CLAUDE_WEEKLY_PCT"
 }
 probe_codex() {
@@ -135,7 +135,7 @@ def probe(provider: str, workspace: Path | None) -> list[Check]:
                    policy["CODEX_ACCOUNT"], policy["CODEX_LAUNCHER"]),
         ))
     if policy["CODEX_ENABLED"] == "1":
-        checks.append(_check(root, "CTO_PROVIDER_PREFLIGHT_REFUSED", "cto_start_rollover", provider))
+        checks.append(_check(root, "CTO_PROVIDER_PREFLIGHT_REFUSED", "cto_start_rollover", provider, "-B"))
 
     if provider == "codex" and all(check["ok"] for check in checks[:2]):
         checks.append(_check(root, "cto-codex-native", "probe_codex", policy["CODEX_ACCOUNT"]))
