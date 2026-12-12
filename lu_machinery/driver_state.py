@@ -349,6 +349,26 @@ def render_injection(text: str, path: Path) -> str:
     return message
 
 
+def codex_cto_pinned_facts(workspace: Path) -> str:
+    """Render the existing CTO pointer through the same bounded policy envelope."""
+    path = state_path(CTO_EPIC, workspace)
+    if path is None:
+        raise ValueError("cto-pinned-facts-missing")
+    try:
+        directory = open_unit_dir(path.parent)
+        if directory is None:
+            raise ValueError("cto-pinned-facts-missing")
+        try:
+            entry = read_unit(directory, path.name, max_bytes=4096)
+            if entry is None:
+                raise ValueError("cto-pinned-facts-missing")
+            return render_injection(entry[0].decode(), path)
+        finally:
+            os.close(directory)
+    except (InstallError, OSError) as exc:
+        raise ValueError("cto-pinned-facts-unreadable") from exc
+
+
 def _payload(stdin_text: str) -> dict:
     try:
         payload = json_depth.loads(stdin_text, max_depth=_JSON_MAX_DEPTH) if stdin_text.strip() else {}
@@ -1002,7 +1022,27 @@ Related: {_MACHINERY}/agy_hooks/driver_state_inject.sh; #10201, #10297.
     sub.add_parser("agy-pretool-hook", help="AGY PreToolUse hook: deny ask_question for drivers.")
     sub.add_parser("claude-hook", help="Claude Code SessionStart/UserPromptSubmit hook: additionalContext JSON.")
     sub.add_parser("claude-stop-hook", help="Claude Code Stop hook: block when the turn ends against policy.")
+    p_codex = sub.add_parser("codex-cto-identity", help="Check the official Codex CTO hook identity from stdin.")
+    p_codex.add_argument("event", choices=("SessionStart", "PreToolUse", "UserPromptSubmit"))
+    p_codex.add_argument("--bind", action="store_true", help="Bind a validated startup event to its current lease.")
     args = parser.parse_args(argv)
+    if args.cmd == "codex-cto-identity":
+        from lu_machinery.session_supervisor import SupervisorError, codex_cto_hook_identity
+
+        payload = sys.stdin.read(1_048_577)
+        if len(payload) > 1_048_576:
+            print("cto-codex-hook-payload-too-large", file=sys.stderr)
+            return 2
+        try:
+            configure_native_hook_roots(Path.cwd())
+            print(codex_cto_hook_identity(_payload(payload), args.event, bind=args.bind))
+            return 0
+        except SupervisorError as exc:
+            print(str(exc), file=sys.stderr)
+            return 2
+        except (MachineryConfigError, OSError, ValueError):
+            print("cto-codex-hook-host-context-unverified", file=sys.stderr)
+            return 2
     if getattr(args, "epic", None) is not None:
         try:
             validate_epic(args.epic)

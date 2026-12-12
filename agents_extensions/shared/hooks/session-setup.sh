@@ -23,7 +23,12 @@ _SS_CLOCK_MARGIN_MS=0
 
 # Who this is, from the raw environment only, so even the earliest failure can
 # answer. A dispatched worker (or a write-boundary child) is never a seat.
-if [ -n "${SESSION_HANDOFF_AGENT:-}" ]; then
+_SS_CODEX_CTO=0
+if [ "${SESSION_SEAT:-}" = cto ] && [ "${CODEX_SESSION:-0}" = 1 ] \
+  && [ "${SESSION_STREAM_HARNESS:-}" = codex-cli ] && [ -z "${LEARN_UKRAINIAN_DISPATCH_TASK_ID:-}" ]; then
+  _SS_CODEX_CTO=1
+  HANDOFF_AGENT=codex
+elif [ -n "${SESSION_HANDOFF_AGENT:-}" ]; then
   HANDOFF_AGENT="$SESSION_HANDOFF_AGENT"
 elif [[ "${0:-}" == *"/.codex/"* ]]; then
   HANDOFF_AGENT="codex"
@@ -91,6 +96,11 @@ _ss_clamp() {
 # answers for a Claude CTO or lane-driver seat (raw environment), in pure bash.
 _SESSION_START_EMITTED=0
 _SESSION_START_FAIL_REASON=""
+_codex_cto_stop() {
+  printf '{"continue":false,"stopReason":"CTO_CODEX_START_REFUSED: %s"}\n' "$1"
+  _SESSION_START_EMITTED=1
+  exit 0
+}
 _codex_gate_failure() {
   local rc="$1" reason=unavailable
   case "$rc" in
@@ -107,6 +117,9 @@ _session_start_on_exit() {
   case "$HANDOFF_AGENT" in
     codex|codex-*) _codex_gate_failure "$rc" ;;
   esac
+  if [ "$_SS_CODEX_CTO" = 1 ]; then
+    _codex_cto_stop "${_SESSION_START_FAIL_REASON:-startup_gate_unavailable}"
+  fi
   [ -n "$_SS_CLAUDE_SEAT" ] || return 0
   reason="${_SESSION_START_FAIL_REASON:-early_exit_rc_$rc}"
   printf '{"hookSpecificOutput":{"hookEventName":"SessionStart","additionalContext":"%s\\n%s"}}\n' \
@@ -208,7 +221,13 @@ context_machinery_bootstrap "${LU_PRODUCT_ROOT:-${CLAUDE_PROJECT_DIR:-}}" || exi
 _SESSION_START_FAIL_REASON=""
 
 WORKSPACE_PROJECT=""
-if context_outside_checkouts "${CLAUDE_PROJECT_DIR:-$PROJECT_DIR}"; then
+if [ "$_SS_CODEX_CTO" = 1 ]; then
+  WORKSPACE_PROJECT="${LC_SESSION_ROOT:-}"
+  if [ -z "$WORKSPACE_PROJECT" ] || [ "$WORKSPACE_PROJECT" != "$(pwd -P)" ] \
+    || ! context_outside_checkouts "$WORKSPACE_PROJECT"; then
+    _codex_cto_stop workspace_unbound
+  fi
+elif context_outside_checkouts "${CLAUDE_PROJECT_DIR:-$PROJECT_DIR}"; then
   WORKSPACE_PROJECT="${CLAUDE_PROJECT_DIR:-$PROJECT_DIR}"
 fi
 # A workspace is never deployed at launch: the launcher only checks it, and its
@@ -244,7 +263,7 @@ if [ "$_SS_CODEX_WORKER" = "0" ]; then
 fi
 
 # Skip in non-interactive (headless) mode
-if [ -n "$CLAUDE_NON_INTERACTIVE" ] || [ -n "$LEARN_UKRAINIAN_PIPELINE" ] || [ -n "$GEMINI_SESSION" ]; then
+if [ "$_SS_CODEX_CTO" = 0 ] && { [ -n "$CLAUDE_NON_INTERACTIVE" ] || [ -n "$LEARN_UKRAINIAN_PIPELINE" ] || [ -n "$GEMINI_SESSION" ]; }; then
   exit 0
 fi
 
@@ -279,6 +298,13 @@ OBSERVED_MODEL="${HOOK_FIELDS[3]:-}"
 AGENT_TYPE="${HOOK_FIELDS[4]:-}"
 unset HOOK_FIELDS _hook_field
 
+if [ "$_SS_CODEX_CTO" = 1 ]; then
+  if [ "$SOURCE" != startup ] || ! [[ "$SESSION_ID" =~ ^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$ ]] \
+    || [ "$OBSERVED_MODEL" != gpt-6.3-astra ] || [ "${SESSION_EPIC:-}" != epics ]; then
+    _codex_cto_stop native_startup_identity_invalid
+  fi
+fi
+
 if [ -z "$SESSION_ID" ]; then
   SESSION_ID="${CODEX_THREAD_ID:-${CODEX_SESSION_ID:-}}"
 fi
@@ -306,6 +332,7 @@ project_python_command "$BOUNDED_PYTHON" || exit 1
 _SESSION_START_FAIL_REASON=""
 BOUNDED_RUNNER_DEFAULT="$MACHINERY_DIR/lu_machinery/agent_runtime/bounded_command.py"
 BOUNDED_RUNNER="${SESSION_BOUNDED_RUNNER:-$BOUNDED_RUNNER_DEFAULT}"
+if [ "$_SS_CODEX_CTO" = 1 ]; then BOUNDED_RUNNER="$BOUNDED_RUNNER_DEFAULT"; fi
 clamp_bounded_timeout() {
   if ! _ss_clamp "$1"; then
     echo "SessionStart aggregate ${_SS_CMD_BUDGET_MS} ms command budget exhausted." >&2
@@ -364,6 +391,7 @@ if [ "$IS_CODEX_SESSION" = "1" ] && [ -z "$REQUESTED_PROFILE_ID" ]; then
 fi
 PROFILE_RESOLVER_DEFAULT="$MACHINERY_DIR/lu_machinery/lib/profile_resolver.sh"
 PROFILE_RESOLVER_SH="${CLAUDE_PROFILE_RESOLVER_SH:-$PROFILE_RESOLVER_DEFAULT}"
+if [ "$_SS_CODEX_CTO" = 1 ]; then PROFILE_RESOLVER_SH="$PROFILE_RESOLVER_DEFAULT"; fi
 if [ ! -f "$PROFILE_RESOLVER_SH" ]; then
   echo "Error: context-profile resolver not found." >&2
   _SESSION_START_FAIL_REASON=profile_resolver_missing
@@ -372,11 +400,16 @@ fi
 # shellcheck disable=SC1090
 source "$PROFILE_RESOLVER_SH"
 # The contract is this release's; the interpreter is the product checkout's.
+_profile_seat=()
+if [ "$_SS_CODEX_CTO" = 1 ]; then _profile_seat=(cto); fi
 if ! CLAUDE_PROFILE_RESOLVER_PY="$MACHINERY_DIR/lu_machinery/lib/context_profiles.py" \
-  resolve_context_profile "$REQUESTED_PROFILE_ID" "$OBSERVED_MODEL"; then
+  resolve_context_profile "$REQUESTED_PROFILE_ID" "$OBSERVED_MODEL" ${_profile_seat[@]+"${_profile_seat[@]}"}; then
   echo "Error: main-session context-profile resolution failed." >&2
   _SESSION_START_FAIL_REASON=profile_resolution_failed
   exit 1
+fi
+if [ "$_SS_CODEX_CTO" = 1 ] && { [ "$LEARN_UKRAINIAN_TRUSTED" != 1 ] || [ "$LEARN_UKRAINIAN_PROFILE_ID" != native_codex_cto ]; }; then
+  _codex_cto_stop native_profile_untrusted
 fi
 if [ "$LEARN_UKRAINIAN_TRUSTED" != "1" ]; then
   ISSUES+=("CONTEXT PROFILE UNTRUSTED: $LEARN_UKRAINIAN_RESOLUTION_REASON. Compact startup is active without a trusted context denominator or forced auto-compaction.")
@@ -817,6 +850,7 @@ EOF
 # Validate SESSION_EPIC if set against fleet taxonomy selectors.
 HANDOFF_IDENTITY_DEFAULT="$MACHINERY_DIR/lu_machinery/lib/handoff_identity.sh"
 HANDOFF_IDENTITY_SH="${CLAUDE_HANDOFF_IDENTITY_SH:-$HANDOFF_IDENTITY_DEFAULT}"
+if [ "$_SS_CODEX_CTO" = 1 ]; then HANDOFF_IDENTITY_SH="$HANDOFF_IDENTITY_DEFAULT"; fi
 if [ -f "$HANDOFF_IDENTITY_SH" ]; then
   # shellcheck disable=SC1090
   source "$HANDOFF_IDENTITY_SH"
@@ -993,6 +1027,18 @@ if [ "$GATE_RC" -eq 0 ] && [ -n "$GATE_JSON" ]; then
       (.rollover_detect.detect_status // "")
     ] | .[] | tostring, ([0] | implode)' 2>/dev/null)
   unset _gate_field
+fi
+
+if [ "$_SS_CODEX_CTO" = 1 ]; then
+  if [ "$GATE_RC" -ne 0 ] || [ "${GATE_FIELDS[0]:-}" != ok ] || [ "${GATE_FIELDS[2]:-}" != ok ] \
+    || [ "${GATE_FIELDS[4]:-}" != ok ] || [ "${GATE_FIELDS[6]:-}" != skipped ] \
+    || [ "${GATE_FIELDS[10]:-}" != ok ] || [ "${GATE_FIELDS[12]:-}" != none ] || [ "$SESSION_EPIC_VALID" != 1 ]; then
+    _codex_cto_stop startup_gate_unverified
+  fi
+  if ! CTO_INBOX_WORKER=$(printf '%s' "$STDIN_JSON" | run_bounded 3 "${PROJECT_PYTHON_COMMAND[@]}" \
+    -m lu_machinery.driver_state codex-cto-identity SessionStart --bind); then
+    _codex_cto_stop native_identity_or_lease_unverified
+  fi
 fi
 
 GATE_DETECT_STATUS=""
@@ -1233,7 +1279,7 @@ fi
 CODEX_COLD_START_BOARD=""
 case "$HANDOFF_AGENT" in
   codex|codex-*)
-    if [ -n "${SESSION_EPIC:-}" ] && [ "$SESSION_EPIC_VALID" = "1" ]; then
+    if [ "$_SS_CODEX_CTO" = 0 ] && [ -n "${SESSION_EPIC:-}" ] && [ "$SESSION_EPIC_VALID" = "1" ]; then
       CODEX_COLD_START_PATH="$PROJECT_DIR/.claude/${SESSION_EPIC}-epic/CODEX-COLD-START.md"
       if [ -f "$CODEX_COLD_START_PATH" ]; then
         CODEX_COLD_START_BOARD=$(<"$CODEX_COLD_START_PATH")
@@ -1353,8 +1399,9 @@ _ss_bytes() {
 # added, and past 8000 bytes it goes first with the gate's stop line, inside
 # Claude's 2000-character preview.
 _session_start_add_snapshot() {
-  local seat="$1" combined addon allowance cap text="" rc=0 stop=""
+  local seat="$1" codex_cto="${2:-0}" combined addon allowance cap text="" rc=0 stop=""
   if [ "$seat" = cto ]; then combined=6000 addon=3000; else combined=4500 addon=1500; fi
+  if [ "$codex_cto" = 1 ]; then combined=2750 addon=2000; fi
   if [[ "${LU_SESSION_START_MAX_BYTES:-}" =~ ^[1-9][0-9]{0,5}$ ]] && (( LU_SESSION_START_MAX_BYTES < combined )); then
     combined=$LU_SESSION_START_MAX_BYTES
     (( addon > combined )) && addon=$combined
@@ -1363,7 +1410,7 @@ _session_start_add_snapshot() {
   _ss_bytes "$CONTEXT"
   if (( _SS_BYTES > allowance )); then
     text="MONITOR SNAPSHOT: unknown(reason=context_over_budget)"
-    if (( _SS_BYTES > 8000 )); then
+    if [ "$codex_cto" = 1 ] || (( _SS_BYTES > 8000 )); then
       [[ "${HANDOFF_CONTEXT:-}" == ERROR:* ]] && stop="${HANDOFF_CONTEXT%%$'\n'*}
 "
       CONTEXT="$stop$text
@@ -1400,9 +1447,15 @@ $text"
       text="MONITOR SNAPSHOT: unknown(reason=over_budget)"
     fi
   fi
-  CONTEXT="$CONTEXT
+  if [ "$codex_cto" = 1 ] && [[ "$text" == 'MONITOR SNAPSHOT: unknown'* ]]; then
+    CONTEXT="$text
+
+$CONTEXT"
+  else
+    CONTEXT="$CONTEXT
 
 $text"
+  fi
 }
 
 # JSON string body for $1 in pure bash, no subprocess: escapes backslash,
@@ -1447,7 +1500,13 @@ _emit_session_start_json() {
   printf '%s\n' "$out" && _SESSION_START_EMITTED=1
 }
 
-if [ -n "$_SS_CLAUDE_SEAT" ] && [ "${SESSION_EPIC_VALID:-0}" = "1" ]; then
+if [ "$_SS_CODEX_CTO" = 1 ]; then
+  CONTEXT="CODEX CTO STARTUP VERIFIED
+Native SessionStart ID $SESSION_ID. Profile native_codex_cto. Lease $SESSION_STREAM_ID generation $SESSION_STREAM_GENERATION.
+Fleet recipient claude-cto. Set LU_INBOX_WORKER=$CTO_INBOX_WORKER for each registered inbox or tracker invocation.
+Load .agents/skills/cto/SKILL.md. Run lu-driver-state render --lane cto, check --lane cto and show the newest handoff_note by ID. Read the CTO board, Work projection, next list and Fleet plane as directed there."
+  _session_start_add_snapshot cto "$_SS_CODEX_CTO"
+elif [ -n "$_SS_CLAUDE_SEAT" ] && [ "${SESSION_EPIC_VALID:-0}" = "1" ]; then
   _session_start_add_snapshot "$_SS_CLAUDE_SEAT"
 fi
 _emit_session_start_json "$CONTEXT"

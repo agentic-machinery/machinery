@@ -12,9 +12,9 @@
 # advance past a required machinery adoption. The pin change's CI proves
 # collection and execution with the candidate wheel.
 #
-# Pinned 2026-12-12: product PR #13893 waits for queued delegate task-cache
-# writes before testing restart. Product merge-group CI passed in run 48954316401.
-commit 48d40463022d0ea9ac9f1560ee0fa56313c8136d
+# Pinned 2026-12-12: product PR #13894 covers the installed Codex CTO starter.
+# Product merge-group CI passed in run 48956253570.
+commit 0aa9446afdf08fe0ef8d3084c52f7d15d3b738b2
 # Key consumer tests: product tests that run the installed lu-machinery at
 # runtime across the seams collection only imports.
 test tests/api/test_installed_monitor_drill_routes.py

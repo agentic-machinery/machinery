@@ -9,6 +9,7 @@ not put lease actions in the capsule or allow workers to receive lease state.
 from __future__ import annotations
 
 import argparse
+import fcntl
 import hashlib
 import json
 import os
@@ -18,6 +19,7 @@ import shlex
 import stat
 import sys
 import time
+import uuid
 from collections.abc import Mapping
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime
@@ -30,6 +32,8 @@ if __package__ in (None, ""):  # run as a file: put the repository root on sys.p
     __package__ = "lu_machinery.session_supervisor"
 
 from lu_machinery.common import json_depth
+from lu_machinery.common.safe_open import safe_open_below
+from lu_machinery.common.safe_unit_install import InstallError, open_unit_dir, write_unit
 from lu_machinery.session_streams.db import SessionStreamDatabase, SessionStreamDatabaseError
 from lu_machinery.session_streams.handoff import diagnose_handoff, remote_lease_reason
 from lu_machinery.session_streams.hooks import clean_exit_hook, lease_from_environment
@@ -74,6 +78,8 @@ class SupervisorError(ValueError):
 _CTO_CHECKOUT_TEMPLATE = "44dedafd91b354e31b9fcd8a4948518b57dc9f41cce9f34fd02e5cae36157280"
 _CTO_WORKSPACE_TEMPLATE = "e64182413ab76da9e542aac358f4bc1eb5d9e6f3d15fea325c6a64b1e403157c"
 _CTO_PACKAGE_WRAPPER = Path(__file__).resolve().parents[1] / "start-claude-cto.sh"
+_CODEX_CTO_PACKAGE_WRAPPER = _CTO_PACKAGE_WRAPPER.with_name("start-codex-cto.sh")
+_MAX_CTO_ROLE_BYTES = 16_384
 
 
 def _has_git_marker(directory: str) -> bool:
@@ -193,6 +199,133 @@ def cto_wrapper_signature(wrapper: Path, root: Path, entrypoint: Path, args: lis
         return hashlib.sha256(source + b"\0" + json.dumps(expected).encode()).hexdigest()
     except (OSError, UnicodeError, ValueError, KeyError) as exc:
         raise SupervisorError("cto-wrapper-unsupported: predecessor retained") from exc
+
+
+def codex_cto_role(path: Path, workspace: Path) -> str:
+    """Read the operator's bounded, physical role file outside the agent workspace."""
+    try:
+        if not path.is_absolute() or path.resolve(strict=True) != path or path.is_relative_to(workspace):
+            raise ValueError
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
+        with os.fdopen(fd, "rb") as role_file:
+            info = os.fstat(role_file.fileno())
+            if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o022:
+                raise ValueError
+            raw = role_file.read(_MAX_CTO_ROLE_BYTES + 1)
+        value = raw.decode().rstrip("\n")
+        if len(raw) > _MAX_CTO_ROLE_BYTES or not value.strip() or "\0" in value:
+            raise ValueError
+        return value
+    except (OSError, RuntimeError, ValueError) as exc:
+        raise SupervisorError("cto-codex-role-invalid") from exc
+
+
+def codex_cto_wrapper_signature(root: Path, entrypoint: Path, args: list[str], home: Path) -> str:
+    """Fence replay to the same executable, detached workspace, account and role."""
+    try:
+        if (
+            entrypoint != _CODEX_CTO_PACKAGE_WRAPPER
+            or entrypoint.resolve(strict=True) != entrypoint
+            or not entrypoint.is_file()
+            or not os.access(entrypoint, os.X_OK)
+            or str(root) != os.environ.get("LC_WORKSPACE_ROOT")
+            or root != Path.cwd()
+            or any(_has_git_marker(str(ancestor)) for ancestor in (root, *root.parents))
+            or len(args) != 4
+            or args[0] != "--account"
+            or not args[1]
+            or args[2] != "--role-file"
+            or home.resolve(strict=True) != home
+            or not home.is_dir()
+        ):
+            raise ValueError
+        role = codex_cto_role(Path(args[3]), root)
+        intent = json.dumps([str(root), str(home), args, role]).encode()
+        return hashlib.sha256(entrypoint.read_bytes() + b"\0" + intent).hexdigest()
+    except (OSError, RuntimeError, ValueError) as exc:
+        raise SupervisorError("cto-codex-wrapper-unsupported: predecessor retained") from exc
+
+
+def codex_cto_hook_identity(payload: Mapping[str, Any], event: str, *, bind: bool = False) -> str:
+    """Relate Codex's official hook identity to one current launcher generation."""
+    from lu_machinery.orchestration.issue_stream_audit import load_registry
+
+    try:
+        session_id = payload["session_id"]
+        workspace = os.environ["LC_SESSION_ROOT"]
+        if (
+            not isinstance(session_id, str)
+            or str(uuid.UUID(session_id)) != session_id
+            or payload.get("hook_event_name") != event
+            or payload.get("cwd") != workspace
+            or payload.get("model") != "gpt-6.3-astra"
+            or not Path(workspace).is_absolute()
+            or Path(workspace).resolve(strict=True) != Path(workspace)
+            or os.environ.get("SESSION_EPIC") != "epics"
+            or os.environ.get("SESSION_SEAT") != "cto"
+            or os.environ.get("CODEX_SESSION") != "1"
+            or os.environ.get("LEARN_UKRAINIAN_DISPATCH_TASK_ID")
+            or os.environ.get("LU_WRITE_BOUNDARY_BROKER")
+            or (bind and (event != "SessionStart" or payload.get("source") != "startup"))
+        ):
+            raise ValueError
+    except (AttributeError, KeyError, OSError, RuntimeError, TypeError, ValueError) as exc:
+        raise SupervisorError("cto-codex-hook-identity-invalid") from exc
+    try:
+        lease = lease_from_environment()
+        if (
+            lease.stream_id != f"epic:{load_registry()['epics'][0]}"
+            or lease.holder.agent != "codex"
+            or lease.holder.harness != "codex-cli"
+            or lease.holder.task_id != "launcher-codex-cto"
+        ):
+            raise ValueError
+        current = RemoteEpicClient().stream(lease.stream_id, digest_limit=1)["lease"]
+        if (
+            current["state"] != "active"
+            or current["stream_id"] != lease.stream_id
+            or current["lease_digest"] != lease_digest(lease)
+            or parse_timestamp(current["expires_at"]) <= datetime.now(UTC)
+        ):
+            raise ValueError
+    except (IndexError, KeyError, OSError, RuntimeError, TypeError, ValueError) as exc:
+        raise SupervisorError("cto-codex-hook-lease-unverified") from exc
+    try:
+        directory = Path(os.environ["LU_STATE_ROOT"]) / ".agent/session-capsules" / lease.stream_id.replace(":", "-")
+        capsule = Path(os.environ["SESSION_SUPERVISOR_CAPSULE_PATH"])
+        if capsule.parent != directory or capsule.suffix != ".json":
+            raise ValueError
+        fd = open_unit_dir(directory)
+        if fd is None:
+            raise ValueError
+        try:
+            with os.fdopen(safe_open_below(fd, capsule.name, os.O_RDONLY, blocking=False), "rb") as file:
+                # Hook callers bound the wait. Readers can overlap, while the
+                # startup binder alone may replace the capsule.
+                fcntl.flock(file, fcntl.LOCK_EX if bind else fcntl.LOCK_SH)
+                held = os.fstat(file.fileno())
+                current_file = os.stat(capsule.name, dir_fd=fd, follow_symlinks=False)
+                if (held.st_dev, held.st_ino) != (current_file.st_dev, current_file.st_ino):
+                    raise ValueError
+                record = json_depth.loads(file.read(4096), max_depth=8)
+                if (
+                    record["launcher"] != _CODEX_CTO_PACKAGE_WRAPPER.name
+                    or record["session_id"] != lease.session_id
+                    or record["lease_id"] != lease.lease_id
+                    or record["process_id"] != lease.holder.process_id
+                ):
+                    raise ValueError
+                stored = record.get("native_session_id")
+                if bind and stored is None:
+                    record["native_session_id"] = session_id
+                    write_unit(fd, capsule.name, canonical_json(record).encode() + b"\n", mode=0o600)
+                elif stored != session_id:
+                    raise ValueError
+        finally:
+            os.close(fd)
+    except (InstallError, KeyError, OSError, TypeError, ValueError) as exc:
+        raise SupervisorError("cto-codex-native-id-unbound") from exc
+    return f"claude-cto-{session_id}"
 
 
 # Claude Code's folder trust. An interactive start in an untrusted folder waits at the "do you

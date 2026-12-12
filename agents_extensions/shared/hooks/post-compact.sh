@@ -4,8 +4,20 @@
 # model-visible additionalContext. Inject a concise context reminder so the agent
 # doesn't lose track.
 
+_codex_cto_compact_stop() {
+  printf '{"continue":false,"stopReason":"CTO_CODEX_COMPACT_REFUSED: %s"}\n' "$1"
+  exit 0
+}
+
+CTO_COMPACT=0
+if [ "${SESSION_SEAT:-}" = cto ] && [ "${CODEX_SESSION:-0}" = 1 ] && [ -z "${LEARN_UKRAINIAN_DISPATCH_TASK_ID:-}" ] \
+  && { [ "${SESSION_STREAM_HARNESS:-}" = codex-cli ] || [ "${CODEX_COMPACT_SESSION_START:-0}" = 1 ]; }; then
+  CTO_COMPACT=1
+  trap 'if [ "$?" -ne 0 ]; then _codex_cto_compact_stop compact_hook_unavailable; fi' EXIT
+fi
+
 # Skip in non-interactive mode
-if [ -n "$CLAUDE_NON_INTERACTIVE" ] || [ -n "$LEARN_UKRAINIAN_PIPELINE" ] || [ -n "$GEMINI_SESSION" ]; then
+if [ "$CTO_COMPACT" = 0 ] && { [ -n "$CLAUDE_NON_INTERACTIVE" ] || [ -n "$LEARN_UKRAINIAN_PIPELINE" ] || [ -n "$GEMINI_SESSION" ]; }; then
   exit 0
 fi
 
@@ -44,7 +56,10 @@ post_compact_bootstrap() {
   context_machinery_bootstrap "${LU_PRODUCT_ROOT:-${CLAUDE_PROJECT_DIR:-}}" || exit 1
   CANONICAL_ROOT=$(context_canonical_root "$PROJECT_DIR" git_common_dir) || exit 1
   BOUNDED_PYTHON="$CONTEXT_PROJECT_PYTHON"
-  BOUNDED_RUNNER="${SESSION_BOUNDED_RUNNER:-$MACHINERY_DIR/lu_machinery/agent_runtime/bounded_command.py}"
+  BOUNDED_RUNNER="$MACHINERY_DIR/lu_machinery/agent_runtime/bounded_command.py"
+  if [ "$CTO_COMPACT" = 0 ]; then
+    BOUNDED_RUNNER="${SESSION_BOUNDED_RUNNER:-$BOUNDED_RUNNER}"
+  fi
 }
 run_bounded() {
   local timeout_seconds="$1"
@@ -78,8 +93,8 @@ emit_context() {
 # Grok (native TUI / build): skip the Claude curriculum in_progress scan entirely
 # (hook audit 2026-08-06). Epic-bound Grok still gets a short reminder; native
 # compaction remains authoritative. Do not run multi-second find/grep over curriculum/.
-if [ -n "${GROK_AGENT:-}" ] || [ "${SESSION_HANDOFF_AGENT:-}" = "grok" ] \
-  || [ "${SESSION_HANDOFF_AGENT:-}" = "grok-build" ]; then
+if [ "$CTO_COMPACT" = 0 ] && { [ -n "${GROK_AGENT:-}" ] || [ "${SESSION_HANDOFF_AGENT:-}" = "grok" ] \
+  || [ "${SESSION_HANDOFF_AGENT:-}" = "grok-build" ]; }; then
   _grok_ctx="KEY REMINDERS (Grok post-compact, thin path):
   - Fleet driver: dispatch with ROUTING_CARD_V1; default code author = Claude (Sonnet 5.5; Opus 5.5 for hard or security work), reviewed by Sol 6.2; Ukrainian content authored by Sol 6.2; use the review-loop Ukrainian profile for independent Sources-backed review by Neon High, Sol or native Opus 5.5; Sol at high is an eligible code worker only when the routing card says why; explicit Luna/Flash bounded routes require a Sol advisory envelope.
   - Heavy atlas compute on VPS (atlas-runner), not the Mac.
@@ -99,19 +114,31 @@ fi
 # exception: hydrate only its exact stream and point at the durable shadow
 # diary instead of scanning every rollover or curriculum artifact.
 POST_COMPACT_AGENT="${SESSION_HANDOFF_AGENT:-}"
-if [ -z "$POST_COMPACT_AGENT" ] \
+if [ "$CTO_COMPACT" = 1 ]; then
+  POST_COMPACT_AGENT=codex
+elif [ -z "$POST_COMPACT_AGENT" ] \
   && { [[ "${0:-}" == *"/.codex/"* ]] || [ -n "${CODEX_THREAD_ID:-}${CODEX_SESSION_ID:-}${CODEX_SESSION:-}" ]; }; then
   POST_COMPACT_AGENT="codex"
 fi
 case "$POST_COMPACT_AGENT" in
   codex|codex-*)
     if [ -z "${SESSION_EPIC:-}" ]; then
+      [ "$CTO_COMPACT" = 0 ] || _codex_cto_compact_stop missing_exact_stream_or_cto_note
       # Native Codex compaction is self-contained for non-driver tasks. This
       # includes explicitly tagged Codex sessions: they must never fall through
       # into the shared Claude-oriented replay below.
       exit 0
     else
       post_compact_bootstrap
+      if [ "$CTO_COMPACT" = 1 ]; then
+        if [ "${CODEX_COMPACT_SESSION_START:-0}" != 1 ] \
+          || ! CTO_PAYLOAD=$(run_bounded 2 cat) \
+          || ! printf '%s' "$CTO_PAYLOAD" | jq -e '.source == "compact"' >/dev/null \
+          || ! CTO_INBOX_WORKER=$(printf '%s' "$CTO_PAYLOAD" | run_bounded_python 3 "$BOUNDED_PYTHON" \
+            -m lu_machinery.driver_state codex-cto-identity SessionStart); then
+          _codex_cto_compact_stop unverified_native_identity_or_stream
+        fi
+      fi
       # The handoff content is the lane's DB note (#511), read through the one
       # machinery reader; markdown handoffs are never selected here.
       NOTE_LANE="$(context_handoff_note_lane)"
@@ -127,6 +154,9 @@ if note is not None:
 ' lu_machinery.session_canary.handoff_select "$NOTE_LANE" 2>/dev/null) || NOTE_ID=""
       fi
       HYDRATION_STREAM="${SESSION_STREAM_ID:-}"
+      if [ "$CTO_COMPACT" = 1 ] && { [ "$NOTE_LANE" != cto ] || [ -z "$NOTE_ID" ] || [ -z "$HYDRATION_STREAM" ]; }; then
+        _codex_cto_compact_stop missing_exact_stream_or_cto_note
+      fi
       if [ -z "$HYDRATION_STREAM" ]; then
         # Positional arguments expand in the bounded child shell.
         # shellcheck disable=SC2016
@@ -145,9 +175,15 @@ source "$1" && launcher_selector_stream "$2"
         HYDRATION_RC=0
         # Hydrate retries timeout-class failures up to 3 times (500 ms each plus
         # interpreter start-up), so it needs more than the 2 s used elsewhere here.
-        HYDRATION=$(run_bounded_python 6 "$BOUNDED_PYTHON" \
-          -m lu_machinery.session_canary.codex_lane hydrate --epic "$SESSION_EPIC" --stream "$HYDRATION_STREAM" 2>&1) \
-          || HYDRATION_RC=$?
+        HYDRATION=$(
+          if [ "$CTO_COMPACT" = 1 ]; then
+            exec 2>/dev/null
+          else
+            exec 2>&1
+          fi
+          run_bounded_python 6 "$BOUNDED_PYTHON" \
+            -m lu_machinery.session_canary.codex_lane hydrate --epic "$SESSION_EPIC" --stream "$HYDRATION_STREAM"
+        ) || HYDRATION_RC=$?
       fi
       if [ "$HYDRATION_RC" -eq 0 ]; then
         # A stream boundary can lag behind the DB note, so the note wins when the two disagree.
@@ -161,6 +197,22 @@ The DB note outranks the capsule's next_drive_boundary: where they conflict, fol
 ${HYDRATION:-Hydration helper unavailable.}
 DB note: ${NOTE_ID:-unavailable}
 Do not select the next queue action until the stream lease or the DB note is repaired."
+      fi
+      if [ "$CTO_COMPACT" = 1 ]; then
+        if [ "$HYDRATION_RC" -ne 0 ] || ! printf '%s\n' "${HYDRATION%%$'\n'*}" \
+          | jq -e '.execution_allowed == true' >/dev/null; then
+          _codex_cto_compact_stop hydration_unverified
+        fi
+        SNAPSHOT=$(run_bounded_python 2 "$BOUNDED_PYTHON" -m lu_machinery.api.orient_steering \
+          --seat cto --max-bytes 950 --timeout 1.5 2>/dev/null) || SNAPSHOT='MONITOR SNAPSHOT: unknown(reason=unavailable)'
+        CONTEXT="$SNAPSHOT
+CODEX CTO COMPACTION VERIFIED
+Current lease: $HYDRATION_STREAM generation $SESSION_STREAM_GENERATION. Fleet recipient claude-cto. Set LU_INBOX_WORKER=$CTO_INBOX_WORKER for each registered inbox or tracker invocation.
+Read CTO handoff note $NOTE_ID in the driver-state database. Run lu-driver-state render --lane cto and check --lane cto before continuing."
+        COMPACT_RESULT=$(printf '%s' "$CONTEXT" | jq -Rs '{hookSpecificOutput:{hookEventName:"SessionStart",additionalContext:.}}') \
+          || _codex_cto_compact_stop compact_context_unavailable
+        printf '%s\n' "$COMPACT_RESULT"
+        exit 0
       fi
       emit_context "$CONTEXT"
       exit 0

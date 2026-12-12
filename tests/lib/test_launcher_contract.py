@@ -79,6 +79,256 @@ def _install_claude_usage_fixture(root: Path) -> None:
     (root / "lu_machinery/lib/claude_weekly_used.py").write_text("print('0')\n", encoding="utf-8")
 
 
+def test_package_codex_cto_requires_opt_in_and_runs_only_with_the_fenced_lease(tmp_path: Path) -> None:
+    """Defect classes: unguarded CTO startup, foreign hook routing and contended identity reads."""
+    from lu_machinery.orchestration.issue_stream_audit import load_registry
+    from lu_machinery.session_supervisor.remote import RemoteEpicClient
+    from tests.lib.test_launcher_driver_scope import scope_sandbox
+    from tests.lib.test_start_cto_wrappers import _workspace_binding, _workspace_roots
+
+    workspace, state, primary = _workspace_roots(tmp_path)
+    runtime = tmp_path / "installed"
+    copy_launcher_sources(runtime)
+    scope = scope_sandbox(runtime, tmp_path)
+    package = runtime / "lu_machinery"
+    launcher = package / "start-codex-cto.sh"
+    role = tmp_path / "role.txt"
+    role.write_text("Test CTO role marker.\n")
+    pointer = workspace / ".claude/epics-epic/DRIVER-STATE.md"
+    pointer.parent.mkdir(parents=True)
+    pointer.write_text("## Pinned Facts\nTest CTO pointer marker.\n")
+    (primary / ".python-version").write_text(".".join(map(str, sys.version_info[:3])) + "\n")
+    bindir = tmp_path / "scope-bin"
+    codex = bindir / "codex"
+    codex.write_text(
+        f"#!{sys.executable}\n" + r'''
+import fcntl
+import json
+import os
+import subprocess
+import sys
+from pathlib import Path
+
+args = sys.argv[1:]
+workspace = Path(os.environ["LC_SESSION_ROOT"])
+if "app-server" in args:
+    config = dict(model_context_window=None, model_catalog_json=None,
+                  chatgpt_base_url=os.environ.get("TEST_CHATGPT_BASE_URL", "https://chatgpt.com/backend-api/"),
+                  features={"code_mode": True, "hooks": True},
+                  projects={str(workspace): {"trust_level": "trusted"}})
+    for index, arg in enumerate(args):
+        if arg == "-c":
+            key, raw = args[index + 1].split("=", 1)
+            config[key] = json.loads(raw)
+    hooks_path = workspace / ".codex/hooks.json"
+    hooks = [
+        {"sourcePath": str(hooks_path), "eventName": event[0].lower() + event[1:],
+         "matcher": group.get("matcher"), "command": hook["command"],
+         "timeoutSec": hook["timeout"], "additionalContextLimit": hook.get("additionalContextLimit"),
+         "enabled": True, "async": False, "trustStatus": os.environ.get("TEST_HOOK_TRUST", "trusted")}
+        for event, groups in json.loads(hooks_path.read_text())["hooks"].items()
+        for group in groups for hook in group["hooks"]
+    ]
+    results = [
+        {"codexHome": os.environ["CODEX_HOME"]},
+        {"data": [{"cwd": str(workspace), "hooks": hooks, "errors": [], "warnings": []}]},
+        {"config": config},
+        {"account": {"type": "chatgpt"}, "requiresOpenaiAuth": True},
+    ]
+    for line in sys.stdin:
+        message = json.loads(line)
+        if "id" in message:
+            print(json.dumps({"id": message["id"], "result": results[message["id"]]}), flush=True)
+    raise SystemExit(0)
+
+assert "--model" in args and args[args.index("--model") + 1] == "gpt-6.3-astra"
+assert 'model_reasoning_effort="high"' in args
+assert 'model_auto_compact_token_limit=450000' in args
+assert "--enable" in args and "code_mode" in args
+assert os.environ["SESSION_SEAT"] == "cto" and os.environ["SESSION_EPIC"] == "epics"
+assert os.environ["SESSION_STREAM_LEASE_ID"]
+assert os.environ["SESSION_STREAM_HARNESS"] == "codex-cli"
+foreign = {
+    "CLAUDE_NON_INTERACTIVE": "1", "LEARN_UKRAINIAN_PIPELINE": "1", "GEMINI_SESSION": "1", "GROK_AGENT": "1",
+    "SESSION_BOUNDED_RUNNER": str(workspace / "unused-bounded-runner"),
+    "CLAUDE_PROFILE_RESOLVER_SH": str(workspace / "unused-profile-resolver"),
+    "CLAUDE_HANDOFF_IDENTITY_SH": str(workspace / "unused-handoff-identity"),
+}
+assert not set(foreign) & os.environ.keys()
+hook_env = {**os.environ, **foreign, "SESSION_HANDOFF_AGENT": "grok"}
+instruction, = [arg for arg in args if arg.startswith("developer_instructions=")]
+text = json.loads(instruction.split("=", 1)[1])
+assert "Test CTO role marker." in text and "Test CTO pointer marker." in text
+assert "## P0" in text
+assert ".agents/skills/cto/SKILL.md" in args[-1] and "lu-driver-state render --lane cto" in args[-1]
+event = {"session_id": "0180b2f3-38b3-7900-8ff1-11f932f10dea", "source": "startup",
+         "model": "gpt-6.3-astra", "hook_event_name": "SessionStart", "cwd": str(workspace)}
+startup, = json.loads((workspace / ".codex/hooks.json").read_text())["hooks"]["SessionStart"][0]["hooks"]
+result = subprocess.run(startup["command"], shell=True, input=json.dumps(event), text=True,
+                        env=hook_env, capture_output=True, timeout=16)
+assert result.returncode == 0, result.stderr
+context = json.loads(result.stdout)
+assert "CODEX CTO STARTUP VERIFIED" in context.get("hookSpecificOutput", {}).get("additionalContext", ""), context
+event["source"] = "compact"
+compact, = json.loads((workspace / ".codex/hooks.json").read_text())["hooks"]["SessionStart"][1]["hooks"]
+result = subprocess.run(compact["command"], shell=True, input=json.dumps(event), text=True,
+                        env=hook_env, capture_output=True, timeout=16)
+assert result.returncode == 0 and json.loads(result.stdout)["stopReason"].endswith("missing_exact_stream_or_cto_note")
+inbox = Path(__file__).parent.parent / "installed/agents_extensions/shared/hooks/check-agent-inbox.sh"
+result = subprocess.run(["bash", inbox], input=json.dumps(event), text=True, capture_output=True, timeout=12,
+                        env={**hook_env, "LEARN_UK_HOOK_RECIPIENT": "claude-cto", "LU_INBOX_WORKER": ""})
+assert result.returncode == 2 and "CTO_CODEX_INBOX_REFUSED" in result.stderr, result
+event["hook_event_name"] = "PreToolUse"
+event["tool_name"] = "Read"
+guard, = json.loads((workspace / ".codex/hooks.json").read_text())["hooks"]["PreToolUse"][0]["hooks"]
+# Another reader already holds the capsule, as parallel native hooks can do.
+with open(os.environ["SESSION_SUPERVISOR_CAPSULE_PATH"], "rb") as capsule:
+    fcntl.flock(capsule, fcntl.LOCK_SH)
+    result = subprocess.run(guard["command"], shell=True, input=json.dumps(event), text=True, capture_output=True, timeout=36)
+assert result.returncode == 0, result.stderr
+event["session_id"] = "0180b2f3-38b3-7900-8ff1-11f932f10deb"
+result = subprocess.run(guard["command"], shell=True, input=json.dumps(event), text=True, capture_output=True, timeout=36)
+assert result.returncode == 2 and "cto-codex-native-id-unbound" in result.stderr, result.stderr
+print("NATIVE_CTO_STARTED")
+'''
+    )
+    codex.chmod(0o755)
+    # The paid transport and keeper wake integrations are beyond this fixture.
+    # Their normal paths are not called. The native config and Monitor lease
+    # checks, scope re-entry, rendering and hook commands remain real.
+    with (package / "launchers/codex.sh").open("a") as out:
+        out.write('\nlauncher_codex_transport_probe() { [ "$LC_EFFORT" = high ]; }\n')
+    with (package / "lib/session_supervisor.sh").open("a") as out:
+        out.write("\nsession_supervisor_start_inbox_watch() { return 0; }\n")
+    inventory = json.loads((package / "agent_deploy/release.v1.json").read_bytes())
+    settings: dict[str, list[dict]] = {}
+    for requirement in inventory["required_hooks"]["claude"][".claude/settings.json"]:
+        settings.setdefault(requirement["path"][-1], []).append({**requirement["group"], "hooks": requirement["hooks"]})
+    source = workspace / "agents_extensions"
+    (source / "claude").mkdir(parents=True)
+    (source / "claude/settings.json").write_text(json.dumps({"hooks": settings}))
+    descriptor = source / "deployment.v1.json"
+    deployment = {"providers": ["claude"], "sources": {"claude": {"path": "agents_extensions/claude", "required": True}},
+                  "preserve": []}
+    descriptor.write_text(json.dumps(deployment))
+
+    env = launcher_environment(scope, tmp_path=tmp_path, LC_WORKSPACE_ROOT=str(workspace))
+    (Path(env["HOME"]) / ".codex").mkdir(mode=0o700)
+    store = SessionStreamStore(SessionStreamDatabase(state / "test-monitor.sqlite"))
+    with epics_monitor_stub(store) as monitor:
+        env["LU_MONITOR_LOOPBACK"] = monitor
+        env["DELEGATE_MONITOR_API"] = monitor
+        layout = _workspace_binding(tmp_path, state, primary, env)
+
+        def launch(*extra: str, **overrides: str):
+            return subprocess.run([str(launcher), "--account", "sub", "--role-file", str(role), *extra],
+                                  cwd=workspace, env={**env, **overrides}, capture_output=True,
+                                  text=True, check=False, timeout=60)
+
+        refused = launch()
+        assert refused.returncode == 3 and "workspace_codex_cto_unavailable" in refused.stderr
+        refused = launch("--", "--model", "gpt-6.2-sol")
+        assert refused.returncode == 2 and "CTO_CODEX_ARGUMENTS_REFUSED" in refused.stderr
+        refused = launch(LAUNCHER_HARNESS="claude-code")
+        assert refused.returncode == 2 and "CTO_CODEX_ROUTE_CONFLICT" in refused.stderr
+        refused = launch(LC_DRIVER_LEASE_ENABLED="0")
+        assert refused.returncode == 2 and "CTO_CODEX_LEASE_REQUIRED" in refused.stderr
+        deployment["providers"].append("codex")
+        descriptor.write_text(json.dumps({**deployment, "codex_cto": True}))
+        applied = subprocess.run([str(layout.python), "-I", "-m", "lu_machinery.agent_deploy", "--workspace",
+                                  "--project-root", str(workspace)], cwd=workspace, env=env, capture_output=True,
+                                 text=True, check=False, timeout=60)
+        assert applied.returncode == 0, applied.stdout + applied.stderr
+        refused = launch(TEST_HOOK_TRUST="untrusted")
+        assert refused.returncode == 3 and "cto-codex-hook-untrusted" in refused.stderr, refused
+        refused = launch(TEST_CHATGPT_BASE_URL="https://example.invalid/")
+        assert refused.returncode == 3 and "cto-codex-provider-endpoint-conflict" in refused.stderr, refused
+        assert not list((state / ".agent/session-capsules").glob("*/*.json"))
+        stream_id = f"epic:{load_registry()['epics'][0]}"
+        supervisor = SessionSupervisor(None, repo_root=state, remote=RemoteEpicClient(base=monitor))
+        claude_lease = supervisor.open_driver(
+            role=LaunchRole.DRIVER, stream_id=stream_id, lineage_id="prior-cto-lineage", ttl_seconds=900,
+            holder=LeaseHolder("claude", "claude-code", "prior-cto", os.getpid(), host_id="fixture-host"),
+        )
+        try:
+            refused = launch()
+            assert refused.returncode == 1 and "already has live session" in refused.stderr, refused
+            assert store.lease_projection(stream_id) == (claude_lease, "active")
+        finally:
+            supervisor.close_driver(role=LaunchRole.DRIVER, lease=claude_lease)
+        started = launch(CLAUDE_NON_INTERACTIVE="1", LEARN_UKRAINIAN_PIPELINE="1", GEMINI_SESSION="1", GROK_AGENT="1",
+                         SESSION_BOUNDED_RUNNER="unused", CLAUDE_PROFILE_RESOLVER_SH="unused",
+                         CLAUDE_HANDOFF_IDENTITY_SH="unused")
+        assert started.returncode == 0 and "NATIVE_CTO_STARTED" in started.stdout, started.stdout + started.stderr
+        projection = store.lease_projection(stream_id)
+        assert projection is not None and projection[1] == "released"
+
+
+def test_codex_cto_inventory_refuses_a_relative_executable(tmp_path: Path, monkeypatch) -> None:
+    """Defect class: the config probe resolves an unbound relative executable at spawn."""
+    from lu_machinery.agent_runtime.codex_hook_probe import CtoCodexRefused, _app_server_inventory
+
+    codex = tmp_path / "codex"
+    codex.write_text("#!/bin/sh\nexit 42\n")
+    codex.chmod(0o755)
+    monkeypatch.setenv("PATH", str(tmp_path))
+    with pytest.raises(CtoCodexRefused, match="cto-codex-executable-unverified"):
+        _app_server_inventory("codex", tmp_path, [])
+
+
+@pytest.mark.parametrize("role_change", ["none", "before-preflight", "before-exec", "watcher-preflight"])
+def test_codex_cto_successor_replays_package_intent_or_refuses_role_drift(tmp_path: Path, role_change: str) -> None:
+    """Defect class: restart picks the checkout wrapper or loses its preflight role fence."""
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    home = tmp_path / "codex-home"
+    home.mkdir(mode=0o700)
+    role = tmp_path / "role.txt"
+    role.write_text("Exact role text.\n")
+    wrapper = machinery_path("start-codex-cto.sh")
+    args = ["--account", "sub", "--role-file", str(role)]
+    script = r'''
+set -euo pipefail
+source "$1"
+source "$2"
+LC_CODEX_CTO=1
+LC_SESSION_ROOT="$PWD"
+LC_DRIVER_PROVIDER_COMMAND=codex
+LC_DRIVER_PROVIDER_EXECUTABLE="$LU_PYTHON"
+LC_DRIVER_ORIGINAL_ARGS=("${@:4}")
+LC_CTO_REPLAY_SIGNATURE="$(session_supervisor_codex_cto_signature)"
+launcher_codex_cto_workspace_check() { :; }
+launcher_codex_cto_verify_native() { :; }
+if [ "$3" = watcher-preflight ]; then
+  unset LC_CODEX_CTO LC_DRIVER_ORIGINAL_ARGS
+  LC_CTO_ACCOUNT="$5"
+  LC_CTO_ROLE_FILE="$7"
+  printf 'changed\n' > "$7"
+elif [ "$3" = before-preflight ]; then
+  printf 'changed\n' > "$7"
+fi
+session_supervisor_preflight_successor
+if [ "$3" = before-exec ]; then printf 'changed\n' > "$7"; fi
+LC_DRIVER_LEASE_CLOSED=1
+LC_SUPERVISORY_DELIVERY=fixture-delivery
+SESSION_STREAM_ID=epic:1
+SESSION_STREAM_GENERATION=2
+exec() { printf '%s\0' "$@"; exit 0; }
+session_supervisor_exec_successor
+'''
+    env = launcher_environment(tmp_path=tmp_path, LC_WORKSPACE_ROOT=str(workspace),
+                               LU_PYTHON=sys.executable, CODEX_HOME=str(home))
+    result = subprocess.run(["bash", "-c", script, str(wrapper), str(machinery_path("lib/launcher_core.sh")),
+                             str(machinery_path("lib/session_supervisor.sh")), role_change, *args],
+                            cwd=workspace, env=env, capture_output=True, check=False, timeout=30)
+    if role_change == "none":
+        assert result.returncode == 0, result.stderr
+        assert result.stdout.split(b"\0")[:-1] == [os.fsencode(wrapper), *map(os.fsencode, args)]
+    else:
+        assert result.returncode == 3 and b"CTO_CODEX_REPLAY_REFUSED" in result.stderr, result.stderr
+        assert not result.stdout
+
+
 def _run_launcher_process(
     command: list[str],
     *,
