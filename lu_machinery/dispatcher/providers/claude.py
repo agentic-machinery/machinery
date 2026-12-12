@@ -3,6 +3,7 @@
 import json
 import os
 import platform
+import re
 import subprocess
 from collections.abc import Mapping
 from functools import cache
@@ -202,6 +203,37 @@ def _usage_models(result: dict) -> set[str]:
     }
 
 
+def _accounting_usage(result: dict, *, trustworthy: bool) -> dict | None:
+    """Keep the CLI's monetary totals alongside the existing aggregate token counters."""
+    aggregate = result.get("usage")
+    usage = dict(aggregate) if isinstance(aggregate, dict) else {}
+    for key in ("total_cost_usd", "modelUsage", "claude_usage_unknown_reason"):
+        usage.pop(key, None)  # Only the result envelope can supply accounting metadata.
+    if not trustworthy:
+        return {**usage, "claude_usage_unknown_reason": "unverified_terminal_result"} if usage else None
+    cost = result.get("total_cost_usd")
+    if isinstance(cost, (int, float)) and not isinstance(cost, bool) and 0 <= cost < 2**53:
+        usage["total_cost_usd"] = cost
+    models = result.get("modelUsage")
+    if isinstance(models, dict) and models and all(
+        re.fullmatch(r"claude-[a-zA-Z0-9._-]{1,80}(?:\[[a-z0-9]{1,8}\])?", name) and isinstance(entry, dict)
+        for name, entry in models.items()
+    ):
+        # Persist only accounting fields. Keep every model even when one has no numeric cost.
+        usage["modelUsage"] = {
+            name: {key: entry[key] for key in (
+                "inputTokens", "outputTokens", "cacheReadInputTokens", "cacheCreationInputTokens",
+                "webSearchRequests", "costUSD",
+            ) if type(entry.get(key)) in (int, float) and 0 <= entry[key] < 2**53}
+            for name, entry in models.items()
+        }
+    if usage and (result.get("is_error") or result.get("subtype") != "success"):
+        usage["claude_usage_unknown_reason"] = "unsuccessful_terminal_result"
+    elif ("total_cost_usd" in result or "modelUsage" in result) and not {"total_cost_usd", "modelUsage"} & usage.keys():
+        usage["claude_usage_unknown_reason"] = "malformed_cost_report"
+    return usage or None
+
+
 def identity_failure(requested: str, attested: str | None) -> str | None:
     """Refuse missing evidence and execution on a different model, including same-family fallbacks."""
     expected = model_id(requested)
@@ -348,9 +380,9 @@ def parse(
         # The result holds only the last message. At the output limit the CLI has the main thread resume where
         # it stopped, so the reply is every message after the last tool call, as streamed (#2015).
         text = "".join("".join(parts) for _, parts in final)
-    usage = result.get("usage")
+    usage = _accounting_usage(result, trustworthy=stream_clean and terminals == 1)
     if overloaded and stream_clean and terminals == 1 and error == "claude: terminal result unsuccessful" and isinstance(result.get("result"), str):
-        return ParsedResult(None, None, f"claude: {result['result']}", rate_limited=True)
+        return ParsedResult(None, usage, f"claude: {result['result']}", rate_limited=True)
     # A schema-bound run returns the receipt on structured_output. The result
     # string can be empty or a preamble; neither one is the receipt.
     if output_schema is not None and not stream_clean:
@@ -380,7 +412,7 @@ def parse(
             case 529:
                 error_code = ClaudeProviderRefusal.OVERLOADED
     return ParsedResult(
-        text, usage if isinstance(usage, dict) else None, error or (None if text else "claude: missing final text"),
+        text, usage, error or (None if text else "claude: missing final text"),
         resolved_model=resolved_model, sources_mcp_call_count=len(sources_calls & completed),
         provider_terminal_error_code=error_code,
     )

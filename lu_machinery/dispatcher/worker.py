@@ -3907,6 +3907,9 @@ def supervise(path: Path, options: dict | None = None, hard_timeout: float | Non
                     _settle_savant_patch(record, path, draft_fd)
                     if start_refusal is not None and record["status"] in {"failed", "rate_limited"}:
                         record["never_started_reason"] = start_refusal
+                    if (spec.agent == "claude" and record["usage"] is None
+                            and record["status"] in {"cancelled", "timeout", "crashed"}):
+                        record["usage"] = {"claude_usage_unknown_reason": "interrupted_before_usage_collection"}
                     if transport_warning and record["status"] == "done":
                         record["transport_warning"] = transport_warning
                     if ((children := record.get("orphaned_child_tasks")) and record["status"] != "done"

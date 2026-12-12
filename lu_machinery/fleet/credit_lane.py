@@ -61,6 +61,13 @@ POLICY_PATH = Path(__file__).resolve().parents[1] / "config" / "credit_lanes.yam
 REFUSAL_CODE = "CREDIT_PERIOD_MODEL_REFUSED"
 _MAX_WARMING_RETRY_DELAY_S = 2  # Monitor's routing-budget warming response advertises 2 seconds.
 
+
+def credit_cycle_burn(spent: float, start: datetime, observed_at: datetime) -> float | None:
+    """USD per hour since the cycle's known zero-spend baseline."""
+    elapsed_s = (observed_at - start).total_seconds()
+    return spent * 3600.0 / elapsed_s if elapsed_s > 0 else None
+
+
 # Hard-wired minimal policy for a policy file that cannot be read: only these
 # lanes stay restricted, to these models. A test pins it to the shipped yaml.
 DEFAULT_ALLOWED_MODELS: dict[str, tuple[str, ...]] = dict.fromkeys(

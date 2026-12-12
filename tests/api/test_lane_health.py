@@ -759,6 +759,8 @@ def test_short_formal_review_failures_cannot_exclude_another_claude_account(monk
 
 @pytest.mark.parametrize("evidence", [
     {"usage": {**_ZERO_CLAUDE_TOKENS, "cache_read_input_tokens": 1}},
+    {"usage": {**_ZERO_CLAUDE_TOKENS, "modelUsage": {"claude-opus-5-5": {"inputTokens": 1}}}},
+    {"usage": {**_ZERO_CLAUDE_TOKENS, "total_cost_usd": 0.001}},
     {"resolved_model_known": True, "resolved_model": "claude-opus-5-5"},
     {"usage": {}},
     {"usage": {**_ZERO_CLAUDE_TOKENS, "output_tokens": False}},
@@ -767,5 +769,5 @@ def test_provider_refusal_code_requires_proof_no_model_ran(monkeypatch, tmp_path
     """A refusal code alone must not hide an executed review or a failure with missing evidence."""
     for ago in (3, 2):
         _settle_claude_review(tmp_path, ago, provider_terminal_error_code="billing_error", **evidence)
-    _settle_claude_review(tmp_path, 1, status="done", claude_account="kk")
+    _settle_claude_review(tmp_path, 1, status="done", returncode=0, claude_account="kk")
     assert _claude_review_result(monkeypatch, tmp_path, "szb").reason == "formal_review_failure_streak"

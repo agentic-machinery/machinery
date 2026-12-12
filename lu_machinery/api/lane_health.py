@@ -195,6 +195,8 @@ def _claude_pre_model_refusal(record: dict[str, Any]) -> bool:
         and record.get("resolved_model_known") is False
         and record.get("resolved_model") in (None, "unknown")
         and isinstance(usage, dict)
+        and not usage.get("modelUsage")
+        and usage.get("total_cost_usd") in (None, 0)
         and all(type(usage.get(key)) is int and usage[key] == 0 for key in _CLAUDE_TOKEN_FIELDS)
     )
 

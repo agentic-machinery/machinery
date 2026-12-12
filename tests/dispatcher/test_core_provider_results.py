@@ -15,6 +15,7 @@ from lu_machinery.dispatcher import watchdog, worker
 from lu_machinery.dispatcher.types import Invocation, TaskSpec
 from lu_machinery.telemetry import query
 from tests.dispatcher.conftest import await_file, run_git
+from tests.dispatcher.test_claude_usage_record import settle_claude as settle_claude
 from tests.helpers.product_tree import configured_roots  # noqa: F401
 
 
@@ -455,24 +456,18 @@ def test_provider_capacity_ends_rate_limited(sandbox):
     assert record["status"] == "rate_limited"
 
 
-def test_worker_persists_typed_provider_refusal_at_settlement(sandbox):
+def test_worker_persists_typed_provider_refusal_at_settlement(settle_claude):
     """Defect: the generic exit error overwrites the parser's typed provider refusal."""
-    stub = sandbox.repo / "lu_machinery/dispatcher/providers/codex.py"
-    stub.write_text(stub.read_text() + """
-from lu_machinery.dispatcher.providers.claude import parse as parse_claude
-
-def parse(stdout, stderr, returncode, final_text, output_schema=None):
-    events = [
+    usage = dict.fromkeys(("input_tokens", "output_tokens", "cache_read_input_tokens", "cache_creation_input_tokens"), 0)
+    record = settle_claude([
         {"type": "assistant", "parent_tool_use_id": None, "error": "billing_error",
          "message": {"model": "<synthetic>", "content": []}},
-        {"type": "result", "subtype": "success", "is_error": True, "api_error_status": 400},
-    ]
-    return parse_claude("\\n".join(map(json.dumps, events)), stderr, returncode, final_text, output_schema)
-""")
-    record = sandbox.settle(sandbox.dispatch("fail"), expected=1)
-    assert record["status"] == "failed"
+        {"type": "result", "subtype": "success", "is_error": True, "api_error_status": 400, "usage": usage},
+    ])
+    assert record["status"] == "failed", record["error"]
     assert record["resolved_model_known"] is False
     assert record["provider_terminal_error_code"] == "billing_error"
+    assert {key: record["usage"][key] for key in usage} == usage
 
 
 def test_provider_capacity_is_rate_limited_when_an_output_schema_is_bound(sandbox):
