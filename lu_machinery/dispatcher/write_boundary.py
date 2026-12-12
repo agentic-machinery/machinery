@@ -169,11 +169,27 @@ _CODEX_HOME = "codex-home"
 _SOURCES_MCP = "sources-mcp.json"
 _CURSOR_MCP_HOME = ".cursor/mcp.json"
 _SOURCES_MCP_ROUTES = ("claude", "codex", "cursor", "opencode")
-# The read-only routes whose egress proxy answers GET reads of the Monitor API's read routes
-# (``agy_sandbox.MONITOR_READS``, #2468); read-only AGY's own boundary always does. The journal and task rows cover
-# every registered project, private ones included, so the API-key and third-party routes (OpenCode's DeepSeek,
-# OpenRouter, Gemini and OpenAI key routes, Cursor Auto, Grok) never read them (rules core P8, classify route and data).
-MONITOR_READ_ROUTES = ("claude", "codex")
+# A read-only route's egress proxy answers GET reads of the Monitor API's read routes (``agy_sandbox.MONITOR_READS``,
+# #2468) only when this says so; read-only AGY's own boundary always does. The journal covers every registered
+# project, private ones included, so only the Claude and Codex subscription logins read it: never their API-key
+# accounts, OpenCode's DeepSeek, OpenRouter, Gemini and OpenAI key routes, Cursor Auto or Grok (rules core P8,
+# classify route and data).
+def monitor_reads_eligible(spec) -> bool:
+    """Whether ``spec``'s route reads the Monitor: a Claude or Codex subscription login (an unknown label: no)."""
+    from lu_machinery.agent_runtime.attempt_boundary import (
+        CLAUDE_SUBSCRIPTION_ACCOUNT_LABELS,
+        resolve_claude_account_label,
+    )
+    from lu_machinery.agent_runtime.codex_accounts import CODEX_SUBSCRIPTION_ACCOUNTS, resolve_codex_account_label
+
+    try:  # each resolver refuses an unknown label with a ValueError (ClaudeAccountRefused, CodexAccountRefused)
+        if spec.agent == "claude":
+            return resolve_claude_account_label(spec.claude_account) in CLAUDE_SUBSCRIPTION_ACCOUNT_LABELS
+        if spec.agent == "codex":
+            return resolve_codex_account_label(spec.codex_account) in CODEX_SUBSCRIPTION_ACCOUNTS
+    except ValueError:
+        return False
+    return False
 # A public Savant run's tools read only this read-only snapshot of the published start commit (designated
 # approval, Savant tool conditions C1-C4): regular files, none of whose path components names Git metadata, an
 # environment file, a key or credential store, or an instruction or config file OpenCode loads by itself.
@@ -544,7 +560,7 @@ def launcher(spec, invocation, task_file: Path, draft_fd: int | None = None, *,
         argv += ["--codex-auth", str(Path(invocation.env.get("CODEX_HOME") or home / ".codex") / "auth.json")]
     if spec.mode == "read-only" and not savant and placement_launch is None and spec.agent in _SOURCES_MCP_ROUTES:
         argv += ["--sources-mcp", spec.agent]
-    if spec.mode == "read-only" and not savant and placement_launch is None and spec.agent in MONITOR_READ_ROUTES:
+    if spec.mode == "read-only" and not savant and placement_launch is None and monitor_reads_eligible(spec):
         argv.append("--monitor-reads")
     if spec.agent == "cursor":
         from lu_machinery.dispatcher.providers.cursor import formal_review
@@ -1459,7 +1475,7 @@ class _Broker:
                 raise _BrokerRefusal("the request is malformed")
             verb, request_id, payload = request["verb"], request["request_id"], request["payload"]
             if verb not in _BROKER_VERBS:
-                verb = str(verb)[:40]
+                verb = None  # the receipt never carries a worker's own verb text
                 raise _BrokerRefusal("the verb is not one of " + ", ".join(_BROKER_VERBS))
             if not (isinstance(request_id, str) and _REQUEST_ID.fullmatch(request_id)) or not isinstance(payload, dict):
                 raise _BrokerRefusal("the request is malformed")

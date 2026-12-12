@@ -2032,8 +2032,8 @@ def _gh_parse(argv, environment=None) -> tuple[str | None, list[str]]:
                 if value is None or not _GH_REPO.fullmatch(value):
                     return "--repo/-R accepts only OWNER/REPO on github.com", []
                 named.append(value)
-            elif name not in flags:
-                return f"gh {argv[0]} {argv[1]} {name} is refused", []
+            elif name not in flags:  # a fixed text: the receipt and reply never carry the worker's own flag text
+                return f"gh {argv[0]} {argv[1]} admits only its listed flags; an unlisted long flag is refused", []
             elif flags[name]:
                 value = value if equals else next(args, None)
                 if value is None:
@@ -2055,9 +2055,10 @@ def _gh_parse(argv, environment=None) -> tuple[str | None, list[str]]:
                     break
                 valued = flags.get("-" + letter)
                 if valued is None:
-                    return f"gh {argv[0]} {argv[1]} -{letter} is refused", []
-                if valued:  # the rest of the cluster is the value, else the next argument is
-                    value = arg[position:] if position < len(arg) else next(args, None)
+                    return f"gh {argv[0]} {argv[1]} admits only its listed flags; an unlisted shorthand is refused", []
+                if valued:  # the rest of the cluster is the value (pflag drops one '=' after the letter), else the next
+                    rest = arg[position:]
+                    value = (rest[1:] if len(rest) > 1 and rest[0] == "=" else rest) if rest else next(args, None)
                     if value is None:
                         return f"gh -{letter} needs a value", []
                     if search and "-" + letter not in _GH_FORMATTING and (refusal := _gh_search_refusal(value)):
@@ -2160,7 +2161,8 @@ class _GhBroker:
                 returncode, err = 124, err + b"\nreview boundary: gh timed out\n"
             reply = {"returncode": returncode, "stdout": out[:_MAX_LINE].decode("utf-8", "replace"),
                      "stderr": err[:_MAX_LINE].decode("utf-8", "replace")}
-        self.records.append({"command": argv[:2] if isinstance(argv, list) else None, "refused": refusal,
+        self.records.append({"command": argv[:2] if isinstance(argv, list) and tuple(argv[:2]) in _GH_READS else None,
+                             "refused": refusal,
                              "repository": selected if command is not None else None,
                              "returncode": reply["returncode"]})
         connection.settimeout(None)
@@ -2177,15 +2179,15 @@ class _GhBroker:
 
 # The Monitor API's read routes a sandboxed worker may GET through its egress proxy (#2468): each exact path with the
 # query parameters it takes. None returns a credential: the project journal, the firing alerts (allow-listed
-# fields), the milestones, the routing budget and the sanitized task rows (``delegate_router._panel_task``). A task's
-# detail route is not one, because it returns another task's whole result text; routing-budget's ``fresh_codexbar``
-# is not admitted, because it starts provider probes.
+# fields), the milestones, the routing budget and the task status rows that ``delegate_router._panel_task`` projects
+# (``/active``, ``/recent``). Not relayed: ``/api/delegate/tasks`` and a task's detail route, whose unprojected
+# records carry other runs' nonces, error text, linked issues or whole result text; routing-budget's
+# ``fresh_codexbar``, because it starts provider probes.
 MONITOR_READS: dict[str, frozenset[str]] = {
     "/api/journal": frozenset({"project", "type", "since", "after_id", "limit", "offset"}),
     "/api/ops/v1/alerts": frozenset(),
     "/api/milestones": frozenset(),
     "/api/state/routing-budget": frozenset({"transport"}),
-    "/api/delegate/tasks": frozenset({"status", "limit"}),
     "/api/delegate/active": frozenset(),
     "/api/delegate/recent": frozenset(),
 }

@@ -214,17 +214,19 @@ One bubblewrap invocation per launch, built in full by the launcher:
   unavailable inside. Loopback, private and host addresses are refused, so no host service (Monitor
   API, Sources, SSH, databases) is reachable directly.
   `NODE_USE_ENV_PROXY=1` makes Node's own `fetch` use the proxy.
-- Monitor reads (#2468): for read-only Claude and Codex (`--monitor-reads`) and read-only AGY, the
+- Monitor reads (#2468): for read-only Claude and Codex on their subscription logins (`--monitor-reads`;
+  never their API-key accounts) and read-only AGY, the
   same proxy answers a plain-HTTP `GET` of the Monitor API's read routes (`agy_sandbox.MONITOR_READS`:
   `/api/journal`, `/api/ops/v1/alerts`, `/api/milestones`, `/api/state/routing-budget`,
-  `/api/delegate/tasks`, `/api/delegate/active` and `/api/delegate/recent`, each with its listed query
+  `/api/delegate/active` and `/api/delegate/recent`, each with its listed query
   parameters), so `curl http://127.0.0.1:8765/api/journal?since=24h` works inside. The launcher sends its
   own `GET` to `DELEGATE_MONITOR_API` (else the Monitor client's default) and returns only the status, the
   content type, the Monitor's snapshot age headers and at most 8 MiB of body; none of the worker's headers
   reach the Monitor. Every other method, route, encoded or case-varied spelling, query parameter, body
-  and host gets HTTP 403 with the reason. A task's detail route (another task's result text) and
+  and host gets HTTP 403 with the reason. `/api/delegate/tasks` and a task's detail route (unprojected
+  records with other runs' nonces, error text or result text) and
   `fresh_codexbar` (it starts provider probes) are not relayed. API-key, third-party, Savant and placed
-  routes get no Monitor reads: the journal and task rows cover private projects too.
+  routes get no Monitor reads: the journal covers private projects too.
 - No GitHub credential: the provider's environment carries no GitHub credential variable, and the
   host login's known credential stores read empty inside.
 
@@ -324,8 +326,8 @@ startup failure. Other reviews can proceed if the relay is unavailable. The boun
 
 These apply to the read-only review dispatches the boundary still contains.
 
-- The Monitor API is a host loopback service with no direct route inside; read-only Claude, Codex and
-  AGY read only its listed read routes through the egress proxy (above). `closeout_cli resolve-reviewer`
+- The Monitor API is a host loopback service with no direct route inside; read-only Claude and Codex
+  subscription logins and AGY read only its listed read routes through the egress proxy (above). `closeout_cli resolve-reviewer`
   inside can read the routing budget there, and the host dispatcher's own admission checks the pick.
 - Decision A4 changes what a reviewer sees. It no longer reads the real provider configuration beyond the
   selected login's guard-bound state (no plugins, session history or other account), other tasks' records

@@ -1893,6 +1893,7 @@ def gh_registry(monkeypatch):
     ["issue", "list", "-R", _PUBLIC, "--search", "relay monitor"],
     ["issue", "list", "--repo", _PUBLIC, "-S", "is:open label:bug -label:wontfix relay"],
     ["issue", "list", "--search=author:@me in:title sandbox", "--state", "all", "-L", "5", "--json", "number,title"],
+    ["issue", "list", "-S=is:open relay", "-L=5", "-s=all"],
     ["issue", "list", "-l", "good first issue", "--jq", ".[] | select(.number > 1) | .title"],
     ["issue", "list", "--milestone", "v0.4.0", "--assignee", "probe", "--type", "Bug", "-t", "{{.title}}"],
     ["search", "issues", "relay", "monitor", "-R", _PUBLIC],
@@ -1909,13 +1910,12 @@ def test_gh_relay_admits_issue_list_and_issue_search_in_the_one_registered_repos
 
 @pytest.mark.parametrize(("argv", "reason"), [
     # Every write and every other gh form stays refused.
-    *[(["issue", verb, "1"], "gh issue list, gh search issues and gh run view are relayed")
+    *[(["issue", verb, "1"], "relayed")
       for verb in ("create", "comment", "edit", "close", "reopen", "delete", "transfer", "lock", "pin", "develop")],
-    (["issue", "create", "--title", "x", "--body", "y"], "are relayed"),
-    (["search", "prs", "relay"], "are relayed"),
-    (["search", "repos", "relay"], "are relayed"),
-    (["search", "code", "relay"], "are relayed"),
-    (["api", "search/issues?q=repo:other/private"], "are relayed"),
+    (["search", "prs", "relay"], "relayed"),
+    (["search", "repos", "relay"], "relayed"),
+    (["search", "code", "relay"], "relayed"),
+    (["api", "search/issues?q=repo:other/private"], "relayed"),
     # Search text that widens the listing past the one repository, in every place gh reads search words.
     (["issue", "list", "--search", "repo:other/private"], "qualifiers"),
     (["issue", "list", "--search", "relay REPO:other/private"], "qualifiers"),
@@ -1926,6 +1926,8 @@ def test_gh_relay_admits_issue_list_and_issue_search_in_the_one_registered_repos
     (["issue", "list", "--search=repo:other/private"], "qualifiers"),
     (["issue", "list", "-Srepo:other/private"], "qualifiers"),
     (["issue", "list", "-S", "is:open repo:other/private"], "qualifiers"),
+    (["issue", "list", "-S=repo:other/private"], "qualifiers"),
+    (["issue", "list", "-L5", "-S=relay OR is:open"], "OR, AND, NOT"),
     (["issue", "list", "--label", "repo:other/private"], "qualifiers"),
     (["issue", "list", "-l", "bug", "--author", "x org:other"], "qualifiers"),
     (["search", "issues", "relay", "repo:other/private"], "qualifiers"),
@@ -1944,10 +1946,10 @@ def test_gh_relay_admits_issue_list_and_issue_search_in_the_one_registered_repos
     (["issue", "list", "--search", " "], "1 to 32 words"),
     (["search", "issues", "--include-prs=repo:other/private", "relay"], "takes no value"),
     # Flags that select repositories, owners, a browser on the host, or operands where gh takes none.
-    (["search", "issues", "relay", "--owner", "other"], "--owner is refused"),
-    (["search", "issues", "relay", "--visibility", "private"], "--visibility is refused"),
-    (["issue", "list", "--web"], "--web is refused"),
-    (["search", "issues", "relay", "-w"], "-w is refused"),
+    (["search", "issues", "relay", "--owner", "other"], "unlisted long flag"),
+    (["search", "issues", "relay", "--visibility", "private"], "unlisted long flag"),
+    (["issue", "list", "--web"], "unlisted long flag"),
+    (["search", "issues", "relay", "-w"], "unlisted shorthand"),
     (["issue", "list", "relay"], "takes no operand"),
     # The repository selector stays the GitHub read relay's: one registered public repository on github.com.
     (["issue", "list", "-R", "other/private", "--search", "relay"], "registered public repository"),
@@ -1965,6 +1967,52 @@ def test_gh_relay_refuses_issue_writes_and_search_text_that_widens_the_repositor
     hide a qualifier, a repository-selecting flag, or another repository named directly."""
     command, refusal = gh_registry.gh_selection(argv, tmp_path)
     assert command is None and reason in refusal, refusal
+
+
+def test_gh_relay_refusal_and_receipt_never_carry_the_workers_own_text(gh_registry, tmp_path):
+    """Defect class (#2567 F3): a refused gh request echoes worker-controlled text (an unlisted flag's name, a
+    shorthand letter, an unrelayed command) into the reply and the host-side receipt record."""
+    import socket
+
+    plant = "planted2468"
+    broker = gh_registry._GhBroker(tmp_path / "gh.sock", tmp_path)
+    try:
+        for argv in (["issue", "list", f"--{plant}"], ["search", "issues", f"--{plant}=x", "relay"],
+                     ["issue", "list", f"-\u0416{plant}"], ["pr", "view", f"--{plant}"], [plant, "list"]):
+            directory = os.open(tmp_path, os.O_RDONLY | os.O_DIRECTORY)
+            try:
+                with socket.socket(socket.AF_UNIX) as client:
+                    client.settimeout(30)
+                    client.connect(f"/proc/self/fd/{directory}/gh.sock")
+                    client.sendall(json.dumps({"argv": argv}).encode())
+                    client.shutdown(socket.SHUT_WR)
+                    reply = json.loads(b"".join(iter(lambda: client.recv(65536), b"")))
+            finally:
+                os.close(directory)
+            assert reply["returncode"] == 1 and reply["stderr"].startswith("review boundary: "), reply
+            assert plant not in json.dumps(reply), (argv, reply)
+    finally:
+        broker.cleanup()
+    assert len(broker.records) == 5 and all(row["refused"] for row in broker.records)
+    assert plant not in json.dumps(broker.records), broker.records
+
+
+@pytest.mark.parametrize(("agent", "claude", "codex", "eligible"), [
+    ("claude", None, None, True), ("claude", "a", None, True), ("claude", "b", None, True),
+    ("claude", "kk", None, False), ("claude", "szb", None, False), ("claude", "zz", None, False),
+    ("codex", None, None, True), ("codex", None, "sub", True), ("codex", None, "b-sub", True),
+    ("codex", None, "a-sub", True), ("codex", None, "b", True),
+    ("codex", None, "api", False), ("codex", None, "b-api", False), ("codex", None, "a-api", False),
+    ("codex", None, "zz", False),
+    ("cursor", None, None, False), ("opencode", None, None, False), ("grok", None, None, False),
+    ("agy", None, None, False),
+])
+def test_monitor_reads_go_only_to_claude_and_codex_subscription_logins(agent, claude, codex, eligible):
+    """Defect class (#2567 F1): the launcher grants Monitor reads by harness alone, so a native Claude API-key account
+    (kk, szb) or a Codex API account (api, b-api, alias a-api), an unknown label, or a third-party route reads the
+    journal that covers private projects."""
+    spec = SimpleNamespace(agent=agent, claude_account=claude, codex_account=codex)
+    assert write_boundary.monitor_reads_eligible(spec) is eligible
 
 
 def _monitor_request(egress, data: bytes) -> bytes:
@@ -2043,7 +2091,7 @@ def monitor_egress(tmp_path, fake_monitor):
     ("127.0.0.1", "/api/ops/v1/alerts"),
     ("localhost", "/api/milestones"),
     ("[::1]", "/api/state/routing-budget?transport=acp"),
-    ("LOCALHOST", "/api/delegate/tasks?status=running&limit=3"),
+    ("LOCALHOST", "/api/ops/v1/alerts"),
     ("127.0.0.1", "/api/delegate/active"),
     ("127.0.0.1", "/api/delegate/recent"),
     ("127.0.0.1", "/api/journal?project=fleet&type=handoff&since=2026-12-11T00:00:00Z&after_id=1&limit=5&offset=0"),
@@ -2093,7 +2141,7 @@ def _monitor_refusals(port: int) -> list[bytes]:
         f"CONNECT {origin} HTTP/1.1\r\nHost: {origin}\r\n\r\n".encode(),
         # Routes off the list: every encoded, case-varied, traversal and parameter spelling of a listed one.
         *[get(f"{url}{path}") for path in (
-            "/api/runtime/routing", f"/api/delegate/tasks/{_PLANT}", "/API/journal", "/api/Journal", "/api/journal/",
+            "/api/runtime/routing", "/api/delegate/tasks", f"/api/delegate/tasks/{_PLANT}", "/API/journal", "/api/Journal", "/api/journal/",
             "//api/journal", "/api//journal", "/api/./journal", "/api/journal/.", "/api/x/../journal",
             "/api/journal/../runtime/routing", "/api/%6aournal", "/api%2Fjournal", "/api/journal%2F..%2Fruntime",
             "/api/journal%00", "/api/journal;since=24h", "/api/journal\\..\\runtime", "/api/ops/v1/alerts/../../journal",
@@ -2105,7 +2153,7 @@ def _monitor_refusals(port: int) -> list[bytes]:
             "/api/journal?since=24h?x=1", "/api/journal?since=../runtime", "/api/journal?since=",
             "/api/journal?", "/api/journal?Since=24h", "/api/journal?since=24h&", "/api/journal?since=24h;x=1",
             f"/api/journal?{_PLANT}=1", "/api/ops/v1/alerts?since=24h", "/api/journal?since=24h+00:00",
-            "/api/journal?since=http://example.org/", "/api/delegate/tasks?status=running&status=done")],
+            "/api/journal?since=http://example.org/", "/api/delegate/tasks?status=running&limit=3")],
         # Headers and framing: a body, another Host, two Hosts, a malformed line, non-ASCII, another version.
         get(f"{url}/api/journal", headers=f"Host: {origin}\r\nContent-Length: 0\r\n"),
         get(f"{url}/api/journal", headers=f"Host: {origin}\r\nTransfer-Encoding: chunked\r\n"),
