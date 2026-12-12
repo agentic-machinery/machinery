@@ -16,11 +16,12 @@ from pathlib import Path
 import pytest
 
 from lu_machinery.api.route_contracts import RouteContract
-from lu_machinery.ops import verify_run
+from lu_machinery.ops import verify_pages, verify_run
 from lu_machinery.storage import topology
 from tests.helpers.wheel import install_release, release_wheel
 
 _REPO = Path(__file__).resolve().parents[2]
+_FIXTURES = _REPO / "tests" / "ops" / "fixtures" / "verify_pages"
 _LOOPBACK = "lu_machinery/packaging/systemd/learn-ukrainian-loopback.target"
 _INSTALLED_PROBE = r"""
 import json
@@ -397,3 +398,629 @@ def test_installed_wheel_ships_loopback_target_inside_the_package(tmp_path: Path
         "learn-ukrainian-astro.service",
     ]
     assert located["path"].endswith("/lu_machinery/packaging/systemd/learn-ukrainian-loopback.target")
+
+
+def _load_fixture_manifest() -> dict[str, object]:
+    return json.loads((_FIXTURES / "manifest.json").read_text(encoding="utf-8"))
+
+
+def _inject_fault(html_text: str, fault: str) -> bytes:
+    if not fault:
+        return html_text.encode("utf-8")
+    tag = f"<script>window.__FAULT__ = {json.dumps(fault)};</script>"
+    return html_text.replace("<script>", f"{tag}\n<script>", 1).encode("utf-8")
+
+
+class _HomeFixtureServer:
+    """Loopback server serving both canonical home fixtures with deterministic fault hooks."""
+
+    def __init__(
+        self,
+        *,
+        machinery_fault: str = "",
+        product_fault: str = "",
+        alerts_payload: dict[str, object] | None = None,
+        subs_payload: dict[str, object] | None = None,
+        overview_payload: dict[str, object] | None = None,
+        alerts_status: int = 200,
+        refresh_alerts_status: int | None = None,
+        overlap_payloads: tuple[dict[str, object], dict[str, object]] | None = None,
+        redirect_map: dict[str, str] | None = None,
+    ) -> None:
+        manifest = _load_fixture_manifest()
+        pages = manifest["pages"]
+        assert isinstance(pages, list)
+        machinery_fixtures = pages[0]["source_fixtures"]
+        product_fixtures = pages[1]["source_fixtures"]
+        self.machinery_html = _inject_fault(
+            (_FIXTURES / "machinery_home.html").read_text(encoding="utf-8"), machinery_fault
+        )
+        self.product_html = _inject_fault(
+            (_FIXTURES / "product_home.html").read_text(encoding="utf-8"), product_fault
+        )
+        self.alerts_payload = alerts_payload if alerts_payload is not None else machinery_fixtures["/api/ops/v1/alerts"]
+        self.subs_payload = subs_payload if subs_payload is not None else machinery_fixtures["/api/runtime/subscriptions"]
+        self.overview_payload = overview_payload if overview_payload is not None else product_fixtures["/api/dashboard/overview"]
+        self.alerts_status = alerts_status
+        self.refresh_alerts_status = refresh_alerts_status
+        self.overlap_payloads = overlap_payloads
+        self.redirect_map = dict(redirect_map or {})
+        self.hits: list[str] = []
+        self.probe_headers: list[str | None] = []
+        self._alerts_count = 0
+        self._lock = threading.Lock()
+        self._overlap_second_seen = threading.Event()
+        self._overlap_second_sent = threading.Event()
+        self._server: ThreadingHTTPServer | None = None
+        self._thread: threading.Thread | None = None
+
+    def __enter__(self) -> _HomeFixtureServer:
+        owner = self
+
+        class _PageHandler(BaseHTTPRequestHandler):
+            def do_GET(self) -> None:
+                path = self.path.split("?", 1)[0]
+                with owner._lock:
+                    owner.hits.append(path)
+                    owner.probe_headers.append(self.headers.get("X-LU-Probe"))
+                if path in owner.redirect_map:
+                    self.send_response(302)
+                    self.send_header("Location", owner.redirect_map[path])
+                    self.end_headers()
+                    return
+                if path == "/machinery":
+                    self._send(200, "text/html; charset=utf-8", owner.machinery_html)
+                    return
+                if path == "/":
+                    self._send(200, "text/html; charset=utf-8", owner.product_html)
+                    return
+                if path == "/api/ops/v1/alerts":
+                    with owner._lock:
+                        owner._alerts_count += 1
+                        call_num = owner._alerts_count
+                    if owner.overlap_payloads is not None and call_num in (2, 3):
+                        old_doc, new_doc = owner.overlap_payloads
+                        if call_num == 2:
+                            # Hold the older refresh request until the newer request has been sent.
+                            owner._overlap_second_seen.wait(timeout=5.0)
+                            owner._overlap_second_sent.wait(timeout=5.0)
+                            self._send(200, "application/json", json.dumps(old_doc).encode("utf-8"))
+                            return
+                        owner._overlap_second_seen.set()
+                        self._send(200, "application/json", json.dumps(new_doc).encode("utf-8"))
+                        owner._overlap_second_sent.set()
+                        return
+                    status = (
+                        owner.refresh_alerts_status
+                        if owner.refresh_alerts_status is not None and call_num >= 2
+                        else owner.alerts_status
+                    )
+                    body = b'{"error":"not found"}' if status >= 400 else json.dumps(owner.alerts_payload).encode("utf-8")
+                    self._send(status, "application/json", body)
+                    return
+                if path == "/api/runtime/subscriptions":
+                    self._send(200, "application/json", json.dumps(owner.subs_payload).encode("utf-8"))
+                    return
+                if path == "/api/dashboard/overview":
+                    self._send(200, "application/json", json.dumps(owner.overview_payload).encode("utf-8"))
+                    return
+                self._send(404, "application/json", b'{"detail":"missing"}')
+
+            def _send(self, code: int, content_type: str, payload: bytes) -> None:
+                self.send_response(code)
+                self.send_header("Content-Type", content_type)
+                self.send_header("Content-Length", str(len(payload)))
+                self.send_header("Cache-Control", "no-store")
+                self.end_headers()
+                self.wfile.write(payload)
+
+            def log_message(self, fmt: str, *args: object) -> None:
+                return
+
+        self._server = ThreadingHTTPServer(("127.0.0.1", 0), _PageHandler)
+        self._thread = threading.Thread(target=self._server.serve_forever, daemon=True)
+        self._thread.start()
+        return self
+
+    @property
+    def base_url(self) -> str:
+        assert self._server is not None
+        return f"http://127.0.0.1:{self._server.server_port}"
+
+    def __exit__(self, exc_type: object, exc: object, tb: object) -> None:
+        self._overlap_second_seen.set()
+        self._overlap_second_sent.set()
+        if self._server is not None:
+            self._server.shutdown()
+            self._server.server_close()
+        if self._thread is not None:
+            self._thread.join(timeout=5)
+
+
+def test_pages_cli_passes_both_fixture_homes_with_valid_zero_and_safe_diagnostics(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Defect class: --area pages fails valid fixture homes, rejects valid zero, or leaks response bodies."""
+    monkeypatch.setattr(
+        verify_run,
+        "joined_contracts",
+        lambda: (["/machinery", "/"], [], True),
+    )
+    receipt_path = tmp_path / "pages-receipt.json"
+    with _HomeFixtureServer() as server:
+        code = verify_run.main(
+            [
+                "--area",
+                "pages",
+                "--base-url",
+                server.base_url,
+                "--pages-manifest",
+                str(_FIXTURES / "manifest.json"),
+                "--receipt",
+                str(receipt_path),
+            ]
+        )
+        assert "verify" in server.probe_headers
+
+    stdout_text = capsys.readouterr().out
+    assert code == 0
+    receipt = json.loads(stdout_text)
+    assert receipt == json.loads(receipt_path.read_text(encoding="utf-8"))
+    assert receipt["schema_version"] == "verify-run.v1"
+    assert receipt["ok"] is True
+    area = receipt["areas"][0]
+    assert area["area"] == "pages"
+    assert area["product_contracts"] is True
+    assert area["counts"] == {"expected": 9, "checked": 9, "failed": 0, "unobserved": 0}
+    assert {p["page"] for p in area["pages"]} == {"/machinery", "/"}
+    assert {p["application"] for p in area["pages"]} == {"machinery", "learn-ukrainian"}
+    # Safe diagnostics: raw response values never leak into the receipt JSON.
+    assert "High CPU load" not in stdout_text
+    assert "Disk nearing limit" not in stdout_text
+
+    # Product home failing control: valid zero turned empty fails with exact coordinates.
+    with _HomeFixtureServer(product_fault="zero-to-empty") as bad_prod:
+        bad_code = verify_run.main(
+            [
+                "--area",
+                "pages",
+                "--base-url",
+                bad_prod.base_url,
+                "--pages-manifest",
+                str(_FIXTURES / "manifest.json"),
+                "--page",
+                "/",
+            ]
+        )
+    bad_prod_receipt = json.loads(capsys.readouterr().out)
+    assert bad_code == 1
+    assert bad_prod_receipt["ok"] is False
+    prod_zero = next(
+        c
+        for c in bad_prod_receipt["areas"][0]["checks"]
+        if c["application"] == "learn-ukrainian"
+        and c["page"] == "/"
+        and c["row"] == "totals-plan"
+        and c["fact"] == "plan_reviewed"
+    )
+    assert prod_zero["reason_code"] == "zero_to_empty"
+
+
+@pytest.mark.parametrize(
+    ("fault", "expected_reason", "expected_row", "expected_fact", "expect_unobserved"),
+    [
+        ("wrong-row", "value_mismatch", "alert:HighLoad", "title", False),
+        ("duplicate", "duplicate_row", "alert:HighLoad", "title", False),
+        ("blank", "blank_cell", "alert:HighLoad", "title", False),
+        ("hidden", "hidden_cell", "alert:HighLoad", "title", False),
+        ("known-to-unknown", "known_to_unknown", "alert:HighLoad", "title", False),
+        ("zero-to-empty", "zero_to_empty", "pool:claude-a", "blocked_count", False),
+        ("stale-boundary", "stale_boundary", "alerts", "freshness", False),
+        ("missing-source", "missing_source", "pool:claude-a", "weekly_left", True),
+    ],
+)
+def test_pages_detects_each_dom_and_source_defect_with_exact_coordinates(
+    fault: str,
+    expected_reason: str,
+    expected_row: str,
+    expected_fact: str,
+    expect_unobserved: bool,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Defect class: visible DOM disagreements or omitted sources pass page verification undetected."""
+    monkeypatch.setattr(verify_run, "joined_contracts", lambda: (["/machinery", "/"], [], True))
+    manifest_doc = _load_fixture_manifest()
+    specs, budgets, _policy = verify_pages.parse_manifest(manifest_doc)
+    machinery_spec = specs[0]
+    if fault == "missing-source":
+        budgets = verify_pages.PageBudgets(
+            total_s=10.0, per_page_s=5.0, settle_s=0.4, max_redirects=2, max_response_bytes=1_048_576
+        )
+
+    with _HomeFixtureServer(machinery_fault=fault) as server:
+        receipt = verify_run.run(
+            ["pages"],
+            base_url=server.base_url,
+            pages_specs=[machinery_spec],
+            pages_budgets=budgets,
+        )
+
+    assert receipt["ok"] is False
+    area = receipt["areas"][0]
+    counts = area["counts"]
+    assert counts["expected"] == len(machinery_spec.facts)
+    assert counts["expected"] == counts["checked"] + counts["unobserved"]
+    if expect_unobserved:
+        assert counts["unobserved"] >= 1
+    else:
+        assert counts["failed"] >= 1
+    matching = [
+        item
+        for item in area["checks"]
+        if item["application"] == "machinery"
+        and item["page"] == "/machinery"
+        and item["row"] == expected_row
+        and item["fact"] == expected_fact
+    ]
+    assert len(matching) == 1
+    assert matching[0]["ok"] is False
+    assert matching[0]["reason_code"] == expected_reason
+    assert matching[0]["outcome"] == ("unobserved" if expect_unobserved else "failed")
+
+
+def test_pages_detects_unexpected_404_and_source_fixture_mismatch(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Defect class: an unexpected 404 or a server payload diverging from its source fixture passes."""
+    monkeypatch.setattr(verify_run, "joined_contracts", lambda: (["/machinery", "/"], [], True))
+    specs, budgets, _policy = verify_pages.parse_manifest(_load_fixture_manifest())
+    machinery_spec = specs[0]
+
+    with _HomeFixtureServer(alerts_status=404) as server_404:
+        res_404 = verify_run.run(
+            ["pages"], base_url=server_404.base_url, pages_specs=[machinery_spec], pages_budgets=budgets
+        )
+    assert res_404["ok"] is False
+    title_404 = next(c for c in res_404["areas"][0]["checks"] if c["row"] == "alert:HighLoad" and c["fact"] == "title")
+    assert title_404["reason_code"] == "unexpected_404"
+    assert title_404["status"] == 404
+
+    drifted_alerts = {
+        "status": "ok",
+        "meta": {"age_s": 60, "stale_after_s": 60, "stale": False},
+        "alerts": [
+            {"alertname": "HighLoad", "title": "Drifted live title", "severity": "critical"},
+            {"alertname": "DiskWarn", "title": "Disk nearing limit", "severity": "warning"},
+        ],
+    }
+    with _HomeFixtureServer(alerts_payload=drifted_alerts) as server_drift:
+        res_drift = verify_run.run(
+            ["pages"], base_url=server_drift.base_url, pages_specs=[machinery_spec], pages_budgets=budgets
+        )
+    assert res_drift["ok"] is False
+    title_drift = next(
+        c for c in res_drift["areas"][0]["checks"] if c["row"] == "alert:HighLoad" and c["fact"] == "title"
+    )
+    assert title_drift["reason_code"] == "source_response_mismatch"
+
+    # Over-threshold stale boundary (age_s=61 > stale_after_s=60): passing stale control vs stale-boundary fault.
+    stale_alerts = {
+        "status": "ok",
+        "meta": {"age_s": 61, "stale_after_s": 60, "stale": False},
+        "alerts": [
+            {"alertname": "HighLoad", "title": "High CPU load", "severity": "critical"},
+            {"alertname": "DiskWarn", "title": "Disk nearing limit", "severity": "warning"},
+        ],
+    }
+    live_spec = verify_pages.PageFactSpec(
+        application=machinery_spec.application,
+        page=machinery_spec.page,
+        template=machinery_spec.template,
+        ready_selector=machinery_spec.ready_selector,
+        facts=machinery_spec.facts,
+        budgets=budgets,
+    )
+    with _HomeFixtureServer(alerts_payload=stale_alerts) as stale_ok_srv:
+        stale_ok = verify_run.run(["pages"], base_url=stale_ok_srv.base_url, pages_specs=[live_spec], pages_budgets=budgets)
+    assert stale_ok["ok"] is True
+
+    with _HomeFixtureServer(machinery_fault="stale-boundary", alerts_payload=stale_alerts) as stale_bad_srv:
+        stale_bad = verify_run.run(["pages"], base_url=stale_bad_srv.base_url, pages_specs=[live_spec], pages_budgets=budgets)
+    assert stale_bad["ok"] is False
+    stale_check = next(c for c in stale_bad["areas"][0]["checks"] if c["row"] == "alerts" and c["fact"] == "freshness")
+    assert stale_check["reason_code"] == "stale_boundary"
+
+    # Missing JSON pointer in a 200 response surfaces as an unobserved missing_source gap.
+    missing_ptr_alerts = {"status": "ok", "meta": {"age_s": 10, "stale_after_s": 60, "stale": False}, "alerts": []}
+    with _HomeFixtureServer(alerts_payload=missing_ptr_alerts) as missing_ptr_srv:
+        missing_ptr = verify_run.run(
+            ["pages"], base_url=missing_ptr_srv.base_url, pages_specs=[live_spec], pages_budgets=budgets
+        )
+    assert missing_ptr["ok"] is False
+    assert missing_ptr["areas"][0]["counts"]["unobserved"] >= 1
+    missing_title = next(
+        c for c in missing_ptr["areas"][0]["checks"] if c["row"] == "alert:HighLoad" and c["fact"] == "title"
+    )
+    assert missing_title["reason_code"] == "missing_source"
+    assert missing_title["outcome"] == "unobserved"
+
+
+def test_pages_detects_failed_refresh_and_stale_response_overwrite_vs_controls(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Defect class: a failed refresh or an older response overwriting a newer one goes undetected."""
+    monkeypatch.setattr(verify_run, "joined_contracts", lambda: (["/machinery"], [], False))
+    manifest_doc = _load_fixture_manifest()
+    base_spec = verify_pages.parse_manifest(manifest_doc)[0][0]
+    budgets = verify_pages.PageBudgets(
+        total_s=20.0, per_page_s=8.0, settle_s=2.0, max_redirects=2, max_response_bytes=1_048_576
+    )
+
+    # Paired refresh control (200) vs failed refresh (503).
+    refresh_spec = verify_pages.PageFactSpec(
+        application=base_spec.application,
+        page=base_spec.page,
+        template=base_spec.template,
+        ready_selector=base_spec.ready_selector,
+        facts=base_spec.facts,
+        budgets=budgets,
+        refresh=verify_pages.RefreshAction(click_selector="#refresh-retry", repeat_clicks=1, wait_endpoints=("/api/ops/v1/alerts",)),
+    )
+    with _HomeFixtureServer(refresh_alerts_status=200) as ok_srv:
+        ok_res = verify_run.run(["pages"], base_url=ok_srv.base_url, pages_specs=[refresh_spec], pages_budgets=budgets)
+    assert ok_res["ok"] is True
+
+    with _HomeFixtureServer(refresh_alerts_status=503) as bad_srv:
+        bad_res = verify_run.run(["pages"], base_url=bad_srv.base_url, pages_specs=[refresh_spec], pages_budgets=budgets)
+    assert bad_res["ok"] is False
+    bad_title = next(c for c in bad_res["areas"][0]["checks"] if c["row"] == "alert:HighLoad" and c["fact"] == "title")
+    assert bad_title["reason_code"] == "failed_refresh"
+    assert bad_title["status"] == 503
+
+    # Paired overlapping-refresh control (guarded page passes) vs buggy page (old response overwrites newer).
+    overlap_spec = verify_pages.PageFactSpec(
+        application=base_spec.application,
+        page=base_spec.page,
+        template=base_spec.template,
+        ready_selector=base_spec.ready_selector,
+        facts=base_spec.facts,
+        budgets=budgets,
+        refresh=verify_pages.RefreshAction(click_selector="#refresh-retry", repeat_clicks=2, wait_endpoints=("/api/ops/v1/alerts",)),
+    )
+    old_doc = {
+        "status": "ok",
+        "meta": {"age_s": 10, "stale_after_s": 60, "stale": False},
+        "alerts": [
+            {"alertname": "HighLoad", "title": "Older response title", "severity": "critical"},
+            {"alertname": "DiskWarn", "title": "Disk nearing limit", "severity": "warning"},
+        ],
+    }
+    new_doc = {
+        "status": "ok",
+        "meta": {"age_s": 5, "stale_after_s": 60, "stale": False},
+        "alerts": [
+            {"alertname": "HighLoad", "title": "Newer response title", "severity": "critical"},
+            {"alertname": "DiskWarn", "title": "Disk nearing limit", "severity": "warning"},
+        ],
+    }
+    with _HomeFixtureServer(overlap_payloads=(old_doc, new_doc)) as guarded_srv:
+        guarded_res = verify_run.run(
+            ["pages"], base_url=guarded_srv.base_url, pages_specs=[overlap_spec], pages_budgets=budgets
+        )
+    assert guarded_res["ok"] is True
+
+    with _HomeFixtureServer(machinery_fault="stale-overwrite", overlap_payloads=(old_doc, new_doc)) as buggy_srv:
+        buggy_res = verify_run.run(
+            ["pages"], base_url=buggy_srv.base_url, pages_specs=[overlap_spec], pages_budgets=budgets
+        )
+    assert buggy_res["ok"] is False
+    overwrite_check = next(
+        c for c in buggy_res["areas"][0]["checks"] if c["row"] == "alert:HighLoad" and c["fact"] == "title"
+    )
+    assert overwrite_check["reason_code"] == "stale_response_overwrite"
+
+
+def test_pages_enforces_loopback_redirects_and_redirect_limits(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Defect class: browser follows a non-loopback redirect or unbounded redirect loop."""
+    monkeypatch.setattr(verify_run, "joined_contracts", lambda: (["/machinery", "/old-home", "/loop"], [], False))
+    base_spec = verify_pages.parse_manifest(_load_fixture_manifest())[0][0]
+    budgets = verify_pages.PageBudgets(
+        total_s=20.0, per_page_s=8.0, settle_s=2.0, max_redirects=2, max_response_bytes=1_048_576
+    )
+
+    # Loopback redirect /old-home -> /machinery succeeds.
+    loopback_spec = verify_pages.PageFactSpec(
+        application=base_spec.application,
+        page="/old-home",
+        template=base_spec.template,
+        ready_selector=base_spec.ready_selector,
+        facts=base_spec.facts,
+        budgets=budgets,
+        source_fixtures=base_spec.source_fixtures,
+    )
+    with _HomeFixtureServer(redirect_map={"/old-home": "/machinery"}) as ok_redir:
+        ok_res = verify_run.run(
+            ["pages"], base_url=ok_redir.base_url, pages_specs=[loopback_spec], pages_budgets=budgets
+        )
+    assert ok_res["ok"] is True
+
+    # Non-loopback redirect is blocked before leaving loopback.
+    with _HomeFixtureServer(redirect_map={"/machinery": "http://example.invalid/hijack"}) as bad_redir:
+        bad_res = verify_run.run(
+            ["pages"], base_url=bad_redir.base_url, pages_specs=[base_spec], pages_budgets=budgets
+        )
+    assert bad_res["ok"] is False
+    nav_check = next(c for c in bad_res["areas"][0]["checks"] if c["fact"] == "_navigation")
+    assert nav_check["reason_code"] == "non_loopback_redirect"
+    assert bad_res["areas"][0]["counts"]["unobserved"] == len(base_spec.facts)
+
+    # Loopback redirect exceeding max_redirects is blocked.
+    loop_spec = verify_pages.PageFactSpec(
+        application=base_spec.application,
+        page="/loop",
+        template=base_spec.template,
+        ready_selector=base_spec.ready_selector,
+        facts=base_spec.facts,
+        budgets=budgets,
+    )
+    with _HomeFixtureServer(redirect_map={"/loop": "/loop"}) as loop_srv:
+        loop_res = verify_run.run(
+            ["pages"], base_url=loop_srv.base_url, pages_specs=[loop_spec], pages_budgets=budgets
+        )
+    assert loop_res["ok"] is False
+    loop_nav = next(c for c in loop_res["areas"][0]["checks"] if c["fact"] == "_navigation")
+    assert loop_nav["reason_code"] == "redirect_limit_exceeded"
+
+    # Non-loopback base URL fails closed immediately without launching a browser.
+    remote_res = verify_run.run(["pages"], base_url="http://example.invalid:8765", pages_specs=[base_spec], pages_budgets=budgets)
+    assert remote_res["ok"] is False
+    assert remote_res["areas"][0]["checks"][0]["reason_code"] == "non_loopback_navigation"
+
+
+def test_pages_contract_failures_and_full_coverage_activation_interface(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """Defect class: missing product, unregistered template, unmapped enum, missing budget, or uncovered page passes."""
+    manifest_doc = _load_fixture_manifest()
+    specs, budgets, _policy = verify_pages.parse_manifest(manifest_doc)
+    machinery_spec, product_spec = specs
+
+    # 1. Expected product absent surfaces as an unobserved gap.
+    monkeypatch.setattr(verify_run, "joined_contracts", lambda: (["/machinery"], [], False))
+    with _HomeFixtureServer() as srv:
+        absent = verify_run.run(
+            ["pages"],
+            base_url=srv.base_url,
+            pages_specs=[machinery_spec],
+            pages_budgets=budgets,
+            pages_policy=verify_pages.CoveragePolicy(
+                mode="opt_in", expect_product=True, expected_product_application="learn-ukrainian", expected_product_pages=("/",)
+            ),
+        )
+    assert absent["ok"] is False
+    assert absent["areas"][0]["counts"]["unobserved"] == 1
+    assert any(c["reason_code"] == "expected_product_absent" and c["page"] == "/" for c in absent["areas"][0]["checks"])
+
+    # 2. Unregistered template fails closed.
+    bad_tpl_spec = verify_pages.PageFactSpec(
+        application="machinery",
+        page="/machinery",
+        template="nonexistent_template",
+        ready_selector="body",
+        facts=machinery_spec.facts,
+        budgets=budgets,
+    )
+    bad_tpl = verify_run.run(
+        ["pages"], base_url="http://127.0.0.1:8765", pages_specs=[bad_tpl_spec], pages_budgets=budgets
+    )
+    assert bad_tpl["ok"] is False
+    assert bad_tpl["areas"][0]["checks"][0]["reason_code"] == "unregistered_template"
+
+    # 3. Unmapped enum fails closed.
+    unmapped_alerts = {
+        "status": "ok",
+        "meta": {"age_s": 10, "stale_after_s": 60, "stale": False},
+        "alerts": [
+            {"alertname": "HighLoad", "title": "High CPU load", "severity": "mystery_tier"},
+            {"alertname": "DiskWarn", "title": "Disk nearing limit", "severity": "warning"},
+        ],
+    }
+    enum_spec = verify_pages.PageFactSpec(
+        application=machinery_spec.application,
+        page=machinery_spec.page,
+        template=machinery_spec.template,
+        ready_selector=machinery_spec.ready_selector,
+        facts=machinery_spec.facts,
+        budgets=budgets,
+    )
+    with _HomeFixtureServer(alerts_payload=unmapped_alerts) as srv_enum:
+        res_enum = verify_run.run(
+            ["pages"], base_url=srv_enum.base_url, pages_specs=[enum_spec], pages_budgets=budgets
+        )
+    assert res_enum["ok"] is False
+    sev_check = next(c for c in res_enum["areas"][0]["checks"] if c["row"] == "alert:HighLoad" and c["fact"] == "severity")
+    assert sev_check["reason_code"] == "unmapped_enum"
+
+    # 4. Missing budget in manifest or spec fails closed.
+    no_budget_doc = {k: v for k, v in manifest_doc.items() if k != "budgets"}
+    no_budget_path = tmp_path / "missing-budget.json"
+    no_budget_path.write_text(json.dumps(no_budget_doc), encoding="utf-8")
+    res_no_budget = verify_run.run(["pages"], base_url="http://127.0.0.1:8765", pages_manifest=no_budget_path)
+    assert res_no_budget["ok"] is False
+    assert res_no_budget["areas"][0]["checks"][0]["reason_code"] == "missing_budget"
+    assert res_no_budget["areas"][0]["counts"]["unobserved"] == 1
+
+    # 5. Published full-inventory coverage activation interface surfaces uncovered joined_contracts pages.
+    monkeypatch.setattr(verify_run, "joined_contracts", lambda: (["/machinery", "/", "/fleet"], [], True))
+    with _HomeFixtureServer() as srv_cov:
+        cov_gap = verify_run.run(
+            ["pages"],
+            base_url=srv_cov.base_url,
+            pages_specs=[machinery_spec, product_spec],
+            pages_budgets=budgets,
+            pages_policy=verify_pages.CoveragePolicy(mode="enforce_full_inventory", expect_product=True),
+        )
+        cov_exempt = verify_run.run(
+            ["pages"],
+            base_url=srv_cov.base_url,
+            pages_specs=[machinery_spec, product_spec],
+            pages_budgets=budgets,
+            pages_policy=verify_pages.CoveragePolicy(
+                mode="enforce_full_inventory",
+                expect_product=True,
+                exempt_pages={"/fleet": "covered in Monitor slice"},
+            ),
+        )
+    assert cov_gap["ok"] is False
+    assert cov_gap["areas"][0]["coverage_mode"] == "enforce_full_inventory"
+    assert cov_gap["areas"][0]["counts"]["unobserved"] == 1
+    assert any(c["reason_code"] == "uncovered_contract_page" and c["page"] == "/fleet" for c in cov_gap["areas"][0]["checks"])
+    assert cov_exempt["ok"] is True
+
+
+def test_api_only_behavior_requests_and_budgets_remain_unchanged() -> None:
+    """Defect class: adding --area pages alters --area api requests, headers, timeouts, or receipt shape."""
+    seen: list[tuple[str, str | None]] = []
+
+    class _ApiBaselineHandler(BaseHTTPRequestHandler):
+        def do_GET(self) -> None:
+            seen.append((self.path, self.headers.get("X-LU-Probe")))
+            self.send_response(200)
+            self.end_headers()
+            self.wfile.write(b"ok")
+
+        def log_message(self, fmt: str, *args: object) -> None:
+            return
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), _ApiBaselineHandler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    base = f"http://127.0.0.1:{server.server_port}"
+    try:
+        receipt = verify_run.run(["api"], base_url=base, api_paths=["/machinery", "/api/health"], product_contracts=False)
+    finally:
+        server.shutdown()
+        server.server_close()
+
+    assert seen == [("/machinery", "verify"), ("/api/health", "verify")]
+    assert receipt["schema_version"] == "verify-run.v1"
+    assert receipt["ok"] is True
+    assert len(receipt["areas"]) == 1
+    area = receipt["areas"][0]
+    assert set(area.keys()) == {
+        "area",
+        "ok",
+        "passed",
+        "failed",
+        "checks",
+        "base_url",
+        "budget_s",
+        "slow_threshold_s",
+        "slow",
+        "product_contracts",
+    }
+    assert area["area"] == "api"
+    assert area["budget_s"] == verify_run.DEFAULT_API_BUDGET_S == 10.0
+    assert area["slow_threshold_s"] == verify_run.DEFAULT_SLOW_THRESHOLD_S == 1.0
+    assert area["passed"] == 2
+    assert area["failed"] == []
+    assert area["product_contracts"] is False
+
