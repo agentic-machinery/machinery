@@ -589,6 +589,7 @@ tests/packaging/test_backup_timer_units.py
 tests/packaging/test_data_tier_timer_units.py
 tests/packaging/test_driver_lane_units.py
 tests/packaging/test_issue_quality_report_timer_units.py
+tests/packaging/test_machinery_shfmt.py
 tests/packaging/test_release_resources.py
 tests/packaging/test_systemd_templates.py
 tests/pre_commit/test_check_no_bare_python.py
