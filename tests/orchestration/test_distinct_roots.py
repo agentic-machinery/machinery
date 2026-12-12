@@ -375,7 +375,7 @@ def test_systemd_exec_start_runs_with_the_configured_roots(tmp_path: Path, layou
         f" open({str(record)!r}, 'w'))\n",
     )
     configured = {**_configured(layout, repo), rr.INTERPRETER_ENV: str(stand_in)}
-    env_file = home / ".config" / "learn-ukrainian" / "machinery.env"
+    env_file = home / ".config" / "machinery" / "machinery.env"
     env_file.parent.mkdir(parents=True)
     env_file.write_text(
         "".join(f"{key}={value}\n" for key, value in configured.items()),
@@ -410,13 +410,66 @@ def test_reporter_unit_starts_a_configured_interpreter_whose_path_holds_an_equal
         "    os.execv(sys.executable, [sys.executable, *sys.argv[1:]])\n"
         f"json.dump(sys.argv[1:], open({str(record)!r}, 'w'))\n",
     )
-    env_file = home / ".config" / "learn-ukrainian" / "machinery.env"
+    env_file = home / ".config" / "machinery" / "machinery.env"
     env_file.parent.mkdir(parents=True)
     configured = {**_configured(layout, "public"), rr.INTERPRETER_ENV: str(stand_in)}
     env_file.write_text("".join(f"{key}={value}\n" for key, value in configured.items()), encoding="utf-8")
     result = _systemd_exec_start(home)
     assert result.returncode == 0, result.stderr
     assert json.loads(record.read_text(encoding="utf-8"))[-3:] == ["-m", "lu_machinery.api.project_state_local", "report"]
+
+
+@pytest.mark.parametrize(
+    "present",
+    [
+        "learn-ukrainian",
+        "both",
+        "empty-legacy-valid-primary",
+        "empty-primary-valid-legacy",
+    ],
+)
+def test_reporter_unit_loads_machinery_over_legacy_environment_file(
+    tmp_path: Path, layout, present: str
+) -> None:
+    """Defect class (#2405): the reporter unit drops the one-release learn-ukrainian fallback,
+    lets legacy settings override machinery settings, or fails when either optional file is empty."""
+    home = _systemd_home(tmp_path)
+    record = tmp_path / "started.json"
+    stand_in = _executable(
+        tmp_path / "stand-in" / "python",
+        f"#!{sys.executable}\nimport json, os, sys\n"
+        "if 'run_project_state_reporter.sh' in ''.join(sys.argv[3:4]):\n"
+        "    os.execv(sys.executable, [sys.executable, *sys.argv[1:]])\n"
+        f"json.dump({{'argv': sys.argv[1:], 'primary': os.environ.get({rr.PRIMARY_ROOT_ENV!r}), "
+        f"'legacy_only': os.environ.get('REPORTER_LEGACY_ONLY')}}, open({str(record)!r}, 'w'))\n",
+    )
+    configured = {**_configured(layout, "public"), rr.INTERPRETER_ENV: str(stand_in)}
+    stale = {
+        **configured,
+        rr.INTERPRETER_ENV: str(tmp_path / "stale" / "python"),
+        "REPORTER_LEGACY_ONLY": "kept",
+    }
+    files: dict[str, dict[str, str]] = {
+        "learn-ukrainian": {"learn-ukrainian": configured},
+        "both": {"learn-ukrainian": stale, "machinery": configured},
+        "empty-legacy-valid-primary": {"learn-ukrainian": {}, "machinery": configured},
+        "empty-primary-valid-legacy": {"learn-ukrainian": configured, "machinery": {}},
+    }[present]
+    for directory, values in files.items():
+        env_file = home / ".config" / directory / "machinery.env"
+        env_file.parent.mkdir(parents=True)
+        env_file.write_text("".join(f"{key}={value}\n" for key, value in values.items()), encoding="utf-8")
+
+    result = _systemd_exec_start(home)
+    assert result.returncode == 0, result.stderr
+    ran = json.loads(record.read_text(encoding="utf-8"))
+    assert isinstance(ran, dict)
+    argv = ran.get("argv")
+    assert isinstance(argv, list) and all(isinstance(item, str) for item in argv)
+    assert argv[-3:] == ["-m", "lu_machinery.api.project_state_local", "report"]
+    assert ran["primary"] == str(layout["primary"])
+    if present == "both":
+        assert ran["legacy_only"] == "kept"
 
 
 @pytest.mark.parametrize("repo", sorted(REPOS))
@@ -595,20 +648,20 @@ def test_linked_worktree_entry_refuses_an_unresolvable_primary(
 
 
 def test_reporter_unit_takes_every_root_from_the_required_settings_file(tmp_path: Path) -> None:
-    """Defect class: a packaged unit that hardcodes where the product checkout or its interpreter lives."""
+    """Defect class: a packaged unit that hardcodes where the product checkout or its interpreter lives,
+    adds staging machinery, or starts when no settings file supplies LEARN_UKRAINIAN_PYTHON."""
     unit = _unit_lines()
-    assert unit["ExecStart"] == [
-        "/bin/sh -c 'exec \"$${LEARN_UKRAINIAN_PYTHON:?is not set}\" -I -c \"$$0\" \"$$@\"' "
-        "'import os,sys; from importlib.resources import files; "
-        'os.execvp("bash", ["bash", "--noprofile", "--norc", str(files("lu_machinery.orchestration")'
-        '.joinpath("run_project_state_reporter.sh")), *sys.argv[1:]])\''
-    ]
     assert "WorkingDirectory" not in unit
-    assert unit["EnvironmentFile"] == ["%h/.config/learn-ukrainian/machinery.env"]
+    assert "RuntimeDirectory" not in unit
+    assert "ExecStartPre" not in unit
     assert unit["Environment"] == ["PATH=/usr/local/bin:/usr/bin:/bin"]
-    # A missing settings file stops the unit before it starts anything.
-    with pytest.raises(AssertionError, match="required EnvironmentFile missing"):
-        _systemd_exec_start(_systemd_home(tmp_path))
+    assert unit["EnvironmentFile"] == [
+        "-%h/.config/learn-ukrainian/machinery.env",
+        "-%h/.config/machinery/machinery.env",
+    ]
+    # Without either settings file, ExecStart fails closed on unset LEARN_UKRAINIAN_PYTHON.
+    result = _systemd_exec_start(_systemd_home(tmp_path))
+    assert result.returncode != 0
 
 
 def test_machinery_path_refuses_absolute_traversal_and_escaping_symlink_inputs(monkeypatch, tmp_path: Path) -> None:

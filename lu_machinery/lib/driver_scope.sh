@@ -78,19 +78,66 @@ DS_FALLBACK_MAX=3221225472
 DS_FALLBACK_SWAP=536870912
 DS_FALLBACK_PYTEST_WORKERS=2
 
+driver_scope_python() {
+  # Bound runtime interpreter validated by launcher_resolve_roots / project_host_context.
+  local python="${LU_PYTHON:-}"
+  [[ "$python" == /* && -f "$python" && -x "$python" ]] || return 1
+  printf '%s' "$python"
+}
+
 driver_scope_load_config() {
-  # KEY=VALUE lines, parsed and never sourced; the environment wins.
-  local file="${LU_DRIVER_SCOPE_CONFIG:-${XDG_CONFIG_HOME:-$HOME/.config}/learn-ukrainian/driver-scope.env}"
+  # KEY=VALUE lines, parsed and never sourced; the environment wins. Uses the shared stdlib
+  # lu_machinery/common/user_config.py through the bound LU_PYTHON interpreter so only kernel
+  # ENOENT counts as absent. Any lookup error (EACCES, ENOTDIR, ELOOP, EIO), non-regular file
+  # (including a FIFO opened with O_NONBLOCK), or post-open read error refuses with
+  # config-unreadable before applying any limit (#2405, F5).
+  local python resolver content rc=0
+  python="$(driver_scope_python)" || {
+    driver_scope_refuse config-unreadable
+    return 6
+  }
+  resolver="${DS_LIB_DIR%/*}/common/user_config.py"
+  [ -f "$resolver" ] || {
+    driver_scope_refuse config-unreadable
+    return 6
+  }
+  content="$("$python" -I -c '
+import os, runpy, stat, sys
+from pathlib import Path
+
+mod = runpy.run_path(sys.argv[1])
+override = os.environ.get("LU_DRIVER_SCOPE_CONFIG", "")
+path = Path(override) if override else mod["config_path"]("driver-scope.env")
+if not path.is_absolute():
+    path = Path(os.getcwd()) / path
+if mod["absent"](path):
+    raise SystemExit(10)
+fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK | os.O_CLOEXEC)
+try:
+    if not stat.S_ISREG(os.fstat(fd).st_mode):
+        raise SystemExit(2)
+    data = b"".join(iter(lambda: os.read(fd, 65536), b""))
+finally:
+    os.close(fd)
+sys.stdout.buffer.write(data + b"x")
+' "$resolver" 2>/dev/null)" || rc=$?
+  if [ "$rc" -eq 10 ]; then
+    return 0
+  fi
+  if [ "$rc" -ne 0 ]; then
+    driver_scope_refuse config-unreadable
+    return 6
+  fi
+  content="${content%x}"
   local key value
-  [ -f "$file" ] && [ -r "$file" ] || return 0
   while IFS='=' read -r key value || [ -n "$key" ]; do
     case "$key" in
-      LU_DRIVER_MEMORY_HIGH|LU_DRIVER_MEMORY_MAX|LU_DRIVER_MEMORY_SWAP_MAX|LU_DRIVER_PYTEST_MAX_WORKERS) ;;
+      LU_DRIVER_MEMORY_HIGH | LU_DRIVER_MEMORY_MAX | LU_DRIVER_MEMORY_SWAP_MAX | LU_DRIVER_PYTEST_MAX_WORKERS) ;;
       *) continue ;;
     esac
     [[ "$value" =~ ^[0-9]{1,15}$ ]] || continue
     [ -n "${!key:-}" ] || printf -v "$key" '%s' "$value"
-  done < "$file"
+  done <<< "$content"
 }
 
 driver_scope_mem_total() {
@@ -105,7 +152,7 @@ driver_scope_mem_total() {
 driver_scope_config() {
   # One configuration point, byte values: environment, then config file, then
   # the generic fallbacks. High < Max <= MemTotal and swap <= Max.
-  driver_scope_load_config
+  driver_scope_load_config || return 6
   DS_HIGH="${LU_DRIVER_MEMORY_HIGH:-$DS_FALLBACK_HIGH}"
   DS_MAX="${LU_DRIVER_MEMORY_MAX:-$DS_FALLBACK_MAX}"
   DS_SWAP="${LU_DRIVER_MEMORY_SWAP_MAX:-$DS_FALLBACK_SWAP}"

@@ -4,8 +4,12 @@ Machinery reads its private per-user configuration from the `machinery` director
 config root: `$XDG_CONFIG_HOME` when it is an absolute path, else `$HOME/.config`. The old directory
 name, `learn-ukrainian`, is a read fallback for one release. The next release drops it.
 
-The Python readers share `lu_machinery/common/user_config.py`. The launcher and
-project-state reporter migrate in the companion change.
+The Python readers and the launcher's `driver-scope.env` reader share
+`lu_machinery/common/user_config.py` (invoked via `LU_PYTHON` from
+`lu_machinery/lib/driver_scope.sh`), and the project-state reporter unit loads
+`learn-ukrainian/` then `machinery/` with native optional systemd
+`EnvironmentFile=-` directives. Sandbox masking of the `machinery/` directory
+in the AGY and native worker boundaries lands separately.
 
 ## How a file is found
 
@@ -43,8 +47,9 @@ a private config root still sees the operator's pauses, role bans and the CTO se
 
 ## Moving a host
 
-Wait for a release with both the Python resolver and the companion sandbox, launcher and service
-changes before placing private files in `machinery/`. The CTO owns the host move.
+Wait for a release that includes both these changes and the separate sandbox
+masking of `machinery/` before placing private files in `machinery/`. The CTO
+owns the host move.
 
 Copy each file into `machinery/` as follows.
 

@@ -9,8 +9,10 @@ Environment=PATH=/usr/local/bin:/usr/bin:/bin
 # LEARN_UKRAINIAN_PYTHON (the interpreter whose environment has lu_machinery installed; the unit
 # and the wrapper both start it), LU_PRODUCT_ROOT (the product checkout the reporter reads) and
 # the state root (LEARN_UKRAINIAN_STATE_ROOT or LEARN_UKRAINIAN_PRIMARY_REPO_ROOT).
-# Without the file the unit does not start; without an interpreter or product root it fails.
-EnvironmentFile=%h/.config/learn-ukrainian/machinery.env
+# Legacy directory is loaded first for one release so ~/.config/machinery/machinery.env wins
+# per variable; without an interpreter or product root the unit fails closed.
+EnvironmentFile=-%h/.config/learn-ukrainian/machinery.env
+EnvironmentFile=-%h/.config/machinery/machinery.env
 # The wrapper is the installed package resource; it changes to LU_PRODUCT_ROOT itself. The shell
 # runs the interpreter by its quoted path, so any absolute path works (env would take a path
 # holding "=" for an assignment). "$$" is systemd's literal "$".

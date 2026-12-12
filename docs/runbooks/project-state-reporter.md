@@ -42,9 +42,12 @@ Templates live in `packaging/systemd/`:
 
 ### Operator install
 
-The service names no checkout. It reads every root from the required host
-settings file `~/.config/learn-ukrainian/machinery.env` and does not start
-without it. Set at least:
+The service names no checkout. It loads its host settings with systemd's native
+optional `EnvironmentFile=-` directives — `~/.config/learn-ukrainian/machinery.env`
+first for one release, then `~/.config/machinery/machinery.env` so values in
+the `machinery` file win per variable — and fails closed when neither file
+supplies `LEARN_UKRAINIAN_PYTHON`
+([user config directory](user-config-directory.md)). Set at least:
 
 ```bash
 LEARN_UKRAINIAN_PYTHON=<interpreter whose environment has lu_machinery installed>

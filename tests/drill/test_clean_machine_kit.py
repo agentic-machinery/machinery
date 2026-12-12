@@ -200,7 +200,7 @@ def test_origin_oracle_flags_machinery_code_outside_the_release(tmp_path, drill)
 HOST_PATTERNS = {
     "home or user directory path": re.compile(r"/home/[a-z]|/Users/|/root/"),
     "host user config directory": re.compile(
-        r"\.config/learn-ukrainian|ops-state|\.local/lib/lu-"
+        r"\.config/(?:machinery|learn-ukrainian)|ops-state|\.local/lib/lu-"
     ),
     "private repository": re.compile(r"infra-private"),
     "deployed unit name": re.compile(r"\blu-[a-z0-9-]+\.(service|timer)\b"),
