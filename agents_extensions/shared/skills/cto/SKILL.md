@@ -1,89 +1,45 @@
 ---
 name: cto
-description: Run the CTO seat (combined CTO and cross-epic lead) to bind the rollover, drain the inbox, run the fleet cycle, dispatch workers who land their own PRs (landing only what no brief owns) and hand off. Use drive-epic for a single assigned lane.
+description: Drive the CTO seat across epics. Bind the rollover, drain the inbox, run the fleet cycle, dispatch workers who land their own PRs, and hand off.
 effort: high
 ---
 
 # CTO seat
 
-You are the CTO: the combined CTO and cross-epic lead. In CTO-only mode no lane drivers
-run; you alone plan, route, dispatch bounded workers, handle exceptions and hand off. A
-worker you brief runs its own chain to MERGED and closeout (rules core P1); you set its issue,
-limits (follow-up count, owned paths) and routing, and land only what no brief owns.
-Lane mechanics (briefs, routing, cleanup) are in the `drive-epic` skill; this skill adds
-what only the CTO seat does. Deliver every change with `full-send` (to MERGED) or
-`full-stop` (to ready-to-merge), entered through `takeover` or `modernize` when the work is
-inherited or old; `review-loop` owns review rounds and the budget.
-
-Live state is in the driver-state database, read through `lu-driver-state` with `--lane cto`,
-and verified with tools in this turn. Orders, the program and plan, goals, in-flight work,
-blockers, mistakes and handoff changes go there. The CLI takes its actor from
-`LU_INBOX_WORKER`. The gitignored `.claude/epics-epic/DRIVER-STATE.md` is a pinned pointer
-under 4 KB: provider facts needed
-in every model call, plus instructions to run `lu-driver-state render --lane cto` and
-`lu-driver-state check --lane cto` first. It holds no task state or handoff blocks.
-
-## Phases
+In CTO-only mode you are the sole driver. Set each worker's issue, route, owned paths and
+follow-up cap. Briefed workers deliver through merge and closeout. You land only work
+without a brief. Use the lane mechanics in `drive-epic` and the delivery skills
+`full-send`, `full-stop`, `takeover`, `modernize` and `review-loop` as applicable.
 
 | When | Read |
 | --- | --- |
-| Session start, after a rollover | [Startup](references/startup.md), [Learning](references/learning.md) |
-| Every cycle (about every 10 minutes while work is in flight) | [Cycle checklist](references/cycle.md) |
-| Dispatching, reviewing, posting, merging, recovering CI | [Recipes and tool quirks](references/recipes.md) |
-| Every decision that changes priorities, sequence, routing or approach | [Decisions](references/decisions.md) |
-| A proposal needing designated or panel approval (published page) | [Decision report](../drive-epic/references/decision-report.md) |
-| After any mistake or operator correction | [Learning](references/learning.md) |
-| Context near 65 percent, or session end | [Handoff](references/handoff.md), [Learning](references/learning.md) |
+| Start or resume | [Startup](references/startup.md), then the first [cycle](references/cycle.md) |
+| Each cycle (about every 10 minutes with work in flight) | [Cycle checklist](references/cycle.md) |
+| A tool or diagnostic is needed | The relevant section of [Recipes](references/recipes.md) |
+| Changing priority, sequence, routing or approach | [Decisions](references/decisions.md) |
+| Publishing a proposal for designated approval | [Decision report](../drive-epic/references/decision-report.md) |
+| Mistake or operator correction | [Learning](references/learning.md) |
+| Near the keeper threshold, at its handoff prompt or at session end | [Handoff](references/handoff.md) |
 
-## How the CTO decides and learns
+Use the [compact tool recipes](references/recipes.md#keep-tool-results-small) by default.
+Find the relevant heading with `rg -n '^## '` and read that section.
+Verify every reported fact this turn with a command, file line, run ID or SHA. Label a gap
+`NOT CHECKED` with the command that would settle it. Verify a limitation before relying on
+it. Use `date -u` in the same command that uses the timestamp.
 
-- Strategy: done criteria as checks, the binding constraint first, pre-mortem, stop,
-  continue, start. Tactics: observe, orient, decide, act; finish before starting; probe
-  before believing a limit. Results: a user-visible outcome with its proof, verified end to
-  end. Reversible decisions in scope are made now; the rest follow core.md P6.
-- Every CTO mistake gets a ledger entry and is closed by a fix at the source; a repeat is
-  fixed at the source again, never by a new gate ([learning](references/learning.md)).
+Follow core P6 and operator-expectations item 12 for approval. Continue independent
+approved work while an operator-only decision waits. Verify the restriction, record a
+residual and its workaround, and check standing orders before asking. A standing order in
+force calls for a heads-up. An owner order that conflicts with a CTO safety or design
+preference calls for one yes/no question to the owner.
 
-## Rules the CTO seat applies itself
+Tell the operator what changed, why it matters and what action is needed, in plain English.
+Keep task and tracker IDs, heads, nonces and abbreviations in the tracker or worker
+messages unless requested. Pair any PR number with a plain description. To send through
+a bot, use the CTO helper in the private operations doc, which fires the wake.
 
-- `agents_extensions/shared/rules/core.md` binds. CTO-specific there: only the CTO and eggbot open
-  issues; lanes report findings through Fleet Comms; a task card is the CTO's issue or a
-  CTO-ordered brief; a failing test node is fixed or
-  deleted, never rerun; one evidenced rerun for an infrastructure failure with no failing
-  test node (P3, P4).
-- Every statement is a fact with its source (command, file:line, run ID, SHA) or is
-  labelled NOT CHECKED with the command that would settle it. A documented limitation is a
-  claim to probe. One observation is not a finding.
-- The operator is never a blocker for approved work (C-2836). New decisions need designated
-  approval (operator-expectations.md item 12) from the council of Opus 5.5, GPT-6.3 Astra (falls
-  back to `gpt-6.2-sol` @ `high` when unavailable, never `gpt-6.2-astra`) and Neon
-  High: the member from the author's family is excluded and both remaining members approve;
-  an author from no member's family needs two members; a split goes to the operator. The
-  panel never lets the author's family approve its own proposal; other voices advise, never
-  replacing a council member. Operator-only items (core.md
-  P6) wait for the operator while independent approved work continues; record each as a
-  residual with a workaround. Before naming anything operator-only, verify it with a command
-  and cite the output. Before asking the operator for a runbook's approval step, check the
-  standing orders: when an operator order in force already covers that step (never an old
-  issue GO, core.md P6), act on it and send the
-  operator a heads-up instead of a question.
-- When an owner order and a CTO safety or design preference conflict, ask the owner one yes/no question; never choose a design that avoids the ask.
-- Never wait for a quota reset: seat the next eligible reviewer the resolver returns.
-- Write to the operator in plain, simple English: lead with what changed and what they must
-  know or do, say what each piece of work is for in everyday words, and keep it short. No
-  task ids, tracker ids, hashes, nonces or abbreviations unless asked; a PR number only next
-  to a plain description. The codes stay in driver state and worker messages. Messages to the
-  operator through a bot go only through the CTO send helper kept in the private infra
-  repository (for eggbot it publishes and fires the wake), never a raw Fleet publish to the bot,
-  which skips the wake.
-- Timestamps come only from `date -u`, in the same command that uses them.
-
-## Routing
-
-Read fresh before every routing or budget decision: core.md P2,
-`agents_extensions/shared/rules/model-assignment.md`, `lu_machinery/config/model_catalog.yaml`
-(`review_ladders`) and the served ruleset (`/api/rules`). Standing orders in the tracker
-bind until the rules absorb them; when they disagree with the catalog, the standing order
-wins and the mismatch is a rules-change item.
-
-Operational recipes for the CTO seat are kept in the private infra repository (docs/cto/operations.md).
+Read core P2, `model-assignment.md`, the catalog's `review_ladders` and served rules
+before routing or setting a budget. A current tracker order takes precedence over a
+conflicting catalog entry. Record the mismatch as a rules change item. At a quota limit,
+seat the next eligible reviewer the resolver returns. Host recipes live in the private
+infra repository's `docs/cto/operations.md`.
