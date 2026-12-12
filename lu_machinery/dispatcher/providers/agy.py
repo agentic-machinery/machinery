@@ -31,6 +31,10 @@ _BACKGROUND_TERMINATED_RE = re.compile(r"terminating (?P<count>\d+) background t
 _PRINT_TIMEOUT_PARTIAL_RE = re.compile(r"print timeout after \S+ with turn in progress")
 # The model RPC is logged before it returns any conversation stream events.
 _MODEL_REQUEST_RE = re.compile(rb"\bstreamGenerateContent\b")
+# The retained request line identifies the RPC. A bare name in an error payload does not.
+_MODEL_REQUEST_ENDPOINT_RE = re.compile(
+    r"\bPOST[ \t]+(?:https://[^/\s]+)?/v1internal:streamGenerateContent(?=[?\s]|$)"
+)
 # One structured diagnostic line the CLI writes beside the terminal result.
 # Status and code are the provider's own classification, the same role as
 # Claude's api_error_status and Codex's terminal failure message.
@@ -537,7 +541,12 @@ def parse(
             and last_step_type == "error_message"
             and terminal_error.startswith("NOT_FOUND (code 404):")
         ):
-            error = "agy: NOT_FOUND (HTTP 404), last step error_message, operation unknown"
+            operation = "model generation (streamGenerateContent)" if any(
+                _MODEL_REQUEST_ENDPOINT_RE.search(line)
+                for line in stderr.split("\n")
+                if not line.lstrip().startswith((_AGY_ERROR_PREFIX, "error:"))
+            ) else "operation unknown"
+            error = f"agy: NOT_FOUND (HTTP 404), last step error_message, {operation}"
         elif capacity := _stderr_capacity(diagnostic):
             # The provider's message and reset hint stay in the retained stream.
             return ParsedResult(

@@ -561,8 +561,9 @@ def test_tool_results_survive_scratch_delete(tmp_path: Path) -> None:
     assert not export.exists()
 
 
-def test_agy_terminal_not_found_reports_the_last_step_and_unknown_operation():
-    """Defect class: a missing resource is reduced to an unclassified terminal error."""
+@pytest.fixture
+def agy_not_found_stream():
+    """Redacted AGY terminal failure after a completed command."""
     message = "NOT_FOUND (code 404): Requested entity was not found."
     events = [
         {"event": "step_update", "step_update": {
@@ -580,18 +581,82 @@ def test_agy_terminal_not_found_reports_the_last_step_and_unknown_operation():
         "status": "NOT_FOUND", "error_code": 404, "code_kind": "http", "retryable": False,
         "error_id": "redacted-id", "short_error": message,
     }
+    return events, diagnostic
+
+
+@pytest.mark.parametrize(("request_line", "diagnostic_detail", "operation"), [
+    pytest.param(
+        "POST /v1internal:streamGenerateContent?request=redacted-request\n",
+        "",
+        "model generation (streamGenerateContent)",
+        id="recognized-rpc",
+    ),
+    pytest.param(
+        "POST https://provider.example/v1internal:streamGenerateContent\n",
+        "",
+        "model generation (streamGenerateContent)",
+        id="recognized-url",
+    ),
+    pytest.param("", "", "operation unknown", id="no-request"),
+    pytest.param(
+        "POST /v1internal:streamGenerateContentOther\n", "", "operation unknown", id="unrecognized-rpc",
+    ),
+    pytest.param(
+        "", " POST /v1internal:streamGenerateContent", "operation unknown", id="request-in-payload",
+    ),
+])
+def test_agy_terminal_not_found_reports_only_an_allowlisted_operation(
+    agy_not_found_stream, request_line, diagnostic_detail, operation,
+):
+    """Defect class: a missing resource loses its operation or leaks a provider identifier."""
+    events, diagnostic = agy_not_found_stream
+    diagnostic["short_error"] += diagnostic_detail
     stdout = "\n".join(map(json.dumps, events)) + "\n"
-    stderr = f"error: {message}\nAGY_ERROR: {json.dumps(diagnostic)}\n"
+    stderr = f"{request_line}error: {diagnostic['short_error']}\nAGY_ERROR: {json.dumps(diagnostic)}\n"
 
     parsed = agy_provider.parse(stdout, stderr, 3, None)
 
     error = parsed.error or ""
     assert error.startswith("agy:")
     assert "NOT_FOUND" in error and "HTTP 404" in error
-    assert "error_message" in error and "operation unknown" in error
-    assert "redacted-id" not in error
+    assert "error_message" in error and operation in error
+    assert "redacted-id" not in error and "redacted-request" not in error
+    assert "POST" not in error and "provider.example" not in error
     assert not parsed.rate_limited
     assert parsed.start_refusal is None
+
+
+@pytest.mark.parametrize(("section", "field", "value"), [
+    pytest.param("result", "status", "FAILED", id="terminal-status"),
+    pytest.param("diagnostic", "status", "OTHER", id="diagnostic-status"),
+    pytest.param("diagnostic", "code_kind", "grpc", id="code-kind"),
+    pytest.param("diagnostic", "error_code", 403, id="code-value"),
+    pytest.param("diagnostic", "error_code", 404.0, id="code-type"),
+    pytest.param("step", "step_type", "tool", id="last-step"),
+    pytest.param("result", "error", "Different terminal failure", id="terminal-prefix"),
+])
+def test_agy_terminal_not_found_near_miss_stays_unclassified(agy_not_found_stream, section, field, value):
+    """Defect class: a different terminal failure is labeled HTTP 404."""
+    events, diagnostic = agy_not_found_stream
+    sections = {"step": events[-2]["step_update"], "result": events[-1]["result"], "diagnostic": diagnostic}
+    sections[section][field] = value
+    stdout = "\n".join(map(json.dumps, events)) + "\n"
+    parsed = agy_provider.parse(stdout, f"AGY_ERROR: {json.dumps(diagnostic)}\n", 3, None)
+
+    assert "terminal result unsuccessful" in (parsed.error or "")
+    assert "HTTP 404" not in (parsed.error or "")
+    assert not parsed.rate_limited
+
+
+def test_agy_terminal_not_found_does_not_override_capacity_code(agy_not_found_stream):
+    """Defect class: a rate-limited run is reported as an ordinary terminal failure."""
+    events, diagnostic = agy_not_found_stream
+    diagnostic["error_code"] = 429
+    stdout = "\n".join(map(json.dumps, events)) + "\n"
+    parsed = agy_provider.parse(stdout, f"AGY_ERROR: {json.dumps(diagnostic)}\n", 3, None)
+
+    assert parsed.rate_limited
+    assert "quota or capacity limit (429)" in (parsed.error or "")
 
 
 pytestmark = pytest.mark.usefixtures("configured_roots")
