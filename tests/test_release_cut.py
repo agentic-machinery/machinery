@@ -11,6 +11,7 @@ import subprocess
 import sys
 import time
 import zipfile
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
@@ -32,7 +33,6 @@ from lu_machinery.release_cut import (
     unreleased_must_be_empty,
 )
 from lu_machinery.review import contract_canary
-from tests.review.conftest import neon_code_review_on as neon_code_review_on  # Neon's code/infra review outside #2356
 
 HEAD = "a" * 40
 TAG_COMMIT = "b" * 40
@@ -3982,9 +3982,9 @@ def test_release_pr_created_without_review_dispatch_or_owner_custody(tmp_path, m
 
 
 def test_release_review_dispatch_refuses_landing_gate_bypass(tmp_path, monkeypatch):
-    """Defect class: automated release-PR review dispatch bypasses a landing gate (force-admission, merge verb,
-    budget/resolver/tier refusal bypass, fork/closed PR, or overwriting live owner/keeper custody)."""
+    """Defect classes: release review rejects a catalog route or admits invalid input or a gate bypass."""
     from lu_machinery.orchestration import pr_ownership
+    from lu_machinery.review.reviewer_resolver import review_ladders
 
     state = tmp_path / "state"
     tasks = state / "batch_state" / "tasks"
@@ -3998,7 +3998,21 @@ def test_release_review_dispatch_refuses_landing_gate_bypass(tmp_path, monkeypat
     head_sha = _git(repo_root, "rev-parse", "HEAD")
     machinery_repo = "agentic-machinery/machinery"
 
-    # 1. Resolver invocation parser refuses forbidden/landing-bypass flags and non-allowlisted flags.
+    # 1. Preserve every catalog review invocation and reject invalid or out-of-scope arguments.
+    for ladder in review_ladders().values():
+        for rung in ladder:
+            for candidate in rung:
+                tokens = shlex.split(candidate.invocation)
+                assert release_cut._parse_reviewer_invocation(candidate.invocation) == tokens[tokens.index("dispatch") + 1:]
+
+    agy_flags = ["--agent", "agy", "--model", "gemini-4-neon-high", "--agy-account"]
+    invocation_prefix = ".venv/bin/python -m lu_machinery.dispatch dispatch "
+    for account in ("a", "b"):
+        flags = [*agy_flags, account]
+        assert release_cut._parse_reviewer_invocation(invocation_prefix + shlex.join(flags)) == flags
+    with pytest.raises(CutError, match="RELEASE_REVIEW_INVOCATION_REFUSED: invalid value for '--agy-account'"):
+        release_cut._parse_reviewer_invocation(invocation_prefix + shlex.join([*agy_flags, "unknown"]))
+
     for bad in (
         ".venv/bin/python -m lu_machinery.dispatch dispatch --agent codex --model gpt-6.2-sol --force-admission urgent",
         ".venv/bin/python -m lu_machinery.dispatch dispatch --agent codex --model gpt-6.2-sol --admin yes",
@@ -4239,8 +4253,8 @@ def test_release_review_dispatches_real_resolver_seat_and_refuses_unrecordable_s
     tmp_path, monkeypatch, kind, fleet_key, slug, pr_num, branch, risk, paths,
 ):
     """Defect class: a release review is dispatched to a seat record_cf_verdict refuses (cursor grok-4.7-high,
-    non-formal native grok, a below-floor/same-family/non-review seat, or a stale host-runtime resolver)."""
-    from lu_machinery.review import closeout_cli, record_cf_verdict
+    non-formal native grok, a below-floor/same-family/non-review seat, or account-a Neon during its infra pause)."""
+    from lu_machinery.review import closeout_cli, record_cf_verdict, reviewer_resolver
 
     state = tmp_path / "state"
     tasks = state / "batch_state" / "tasks"
@@ -4473,9 +4487,22 @@ def test_release_review_dispatches_real_resolver_seat_and_refuses_unrecordable_s
             "resolved_risk": "critical", "fail_closed_reason": None,
         }, "RELEASE_REVIEW_SEAT_UNRECORDABLE"))
 
+    neon_b = reviewer_resolver.REVIEW_CANDIDATES["gemini-4-neon-high-b"]
+    account_a_invocation = neon_b.invocation.replace("--agy-account b", "--agy-account a")
+    bad_selections.append(({
+        "selected": {
+            "concrete_model": neon_b.concrete_model, "family": "google",
+            "invocation": account_a_invocation,
+            "requires_silence_timeout": False,
+        },
+        "resolved_risk": risk, "fail_closed_reason": None,
+    }, "RELEASE_REVIEW_SEAT_UNRECORDABLE: .*review profile exclusion"))
+
     for bad_payload, expected_error in bad_selections:
         refused_dispatches: list[list[str]] = []
-        grok_off = "--agent grok " in str(bad_payload["selected"].get("invocation", ""))
+        selection = bad_payload["selected"]
+        assert isinstance(selection, dict)
+        invocation = selection["invocation"]
 
         def bad_run(argv, *, _payload=bad_payload, _dispatches=refused_dispatches, **kwargs):
             cmd = [str(part) for part in argv]
@@ -4487,8 +4514,13 @@ def test_release_review_dispatches_real_resolver_seat_and_refuses_unrecordable_s
 
         cut.run = bad_run
         with monkeypatch.context() as mp, pytest.raises(CutError, match=expected_error):
-            if grok_off:
+            if "--agent grok " in invocation:
                 _grok_review_off(mp)
+            if invocation == account_a_invocation:
+                # The account-a infra pause is temporary. Keep the eligibility control deterministic.
+                neon_a = reviewer_resolver.REVIEW_CANDIDATES["gemini-4-neon-high"]
+                mp.setitem(reviewer_resolver.REVIEW_CANDIDATES, neon_a.name,
+                           replace(neon_a, review_profiles=frozenset({"ukrainian"})))
             cut.start_release_pr_review(
                 repo_spec=fleet_key, pr_number=pr_num, kind=kind,
                 ownership_path=ownership_path, task_root=tasks,
@@ -4503,13 +4535,15 @@ def test_release_review_dispatches_real_resolver_seat_and_refuses_unrecordable_s
         ("post-release", "machinery", "agentic-machinery/machinery", 2199, "release/start-0.1.99", "critical"),
     ],
 )
-@pytest.mark.usefixtures("neon_code_review_on")
 def test_release_review_ignores_unrecordable_completed_tasks_and_reuses_recordable_ones(
     tmp_path, monkeypatch, kind, fleet_key, slug, pr_num, branch, risk,
 ):
     """Defect class: already_completed (or already_in_flight) is reported for a release review task whose
-    verdict record_cf_verdict refuses to record (such as cursor grok-4.7-high on PR #2199)."""
-    from lu_machinery.review import record_cf_verdict
+    verdict record_cf_verdict refuses to record, or the account-b pin is dropped during fresh dispatch
+    or review reuse, skipping a valid AGY infra seat."""
+    from lu_machinery.review import record_cf_verdict, reviewer_resolver
+
+    neon_b = reviewer_resolver.REVIEW_CANDIDATES["gemini-4-neon-high-b"]
 
     state = tmp_path / "state"
     default_tasks = state / "batch_state" / "tasks"
@@ -4544,6 +4578,7 @@ def test_release_review_ignores_unrecordable_completed_tasks_and_reuses_recordab
             "status": "done",
             "agent": "agy",
             "model": "gemini-4-neon-high",
+            "agy_account": "b",
             "mode": "read-only",
             "repository": slug,
             "pr": pr_num,
@@ -4742,12 +4777,12 @@ def test_release_review_ignores_unrecordable_completed_tasks_and_reuses_recordab
                         requested_risk = cmd[cmd.index("--risk") + 1]
                         return subprocess.CompletedProcess(cmd, 0, json.dumps({
                             "selected": {
-                                "name": "gemini-4-neon-high",
-                                "concrete_model": "gemini-4-neon",
+                                "name": neon_b.name,
+                                "concrete_model": neon_b.concrete_model,
                                 "family": "google",
                                 "route": "agy",
                                 "transport": "agy",
-                                "invocation": ".venv/bin/python -m lu_machinery.dispatch dispatch --agent agy --model gemini-4-neon-high --effort high",
+                                "invocation": neon_b.invocation,
                                 "requires_silence_timeout": True,
                             },
                             "resolved_risk": requested_risk,
@@ -4777,6 +4812,8 @@ def test_release_review_ignores_unrecordable_completed_tasks_and_reuses_recordab
         assert outcome.reviewer_agent == "agy"
         assert outcome.reviewer_model == "gemini-4-neon"
         assert len(dispatched) == 1
+        dispatch = dispatched[0]
+        assert dispatch[dispatch.index("--agy-account") + 1] == "b"
 
     # Positive control: a genuinely recordable completed review IS returned as already_completed with 0 dispatches.
     good_tasks = tmp_path / f"tasks-{fleet_key}-recordable-done"
@@ -4996,12 +5033,12 @@ def test_release_review_ignores_unrecordable_completed_tasks_and_reuses_recordab
                         _resolver_risks.append(requested_risk)
                         return subprocess.CompletedProcess(cmd, 0, json.dumps({
                             "selected": {
-                                "name": "gemini-4-neon-high",
-                                "concrete_model": "gemini-4-neon",
+                                "name": neon_b.name,
+                                "concrete_model": neon_b.concrete_model,
                                 "family": "google",
                                 "route": "agy",
                                 "transport": "agy",
-                                "invocation": ".venv/bin/python -m lu_machinery.dispatch dispatch --agent agy --model gemini-4-neon-high --effort high",
+                                "invocation": neon_b.invocation,
                                 "requires_silence_timeout": True,
                             },
                             "resolved_risk": requested_risk,

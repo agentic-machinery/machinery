@@ -143,7 +143,8 @@ RELEASE_PR_KINDS = ("adopt", "post-release", "rehearsal-pin")
 _RELEASE_REVIEW_PROFILES = ("infra", "code")
 _RISK_ORDER: Mapping[str, int] = {"low": 0, "medium": 1, "high": 2, "critical": 3}
 _DISPATCH_REVIEWER_FLAGS = frozenset({
-    "--agent", "--model", "--effort", "--codex-account", "--claude-account", "--provider", "--contributor-mode",
+    "--agent", "--model", "--effort", "--codex-account", "--claude-account", "--agy-account",
+    "--provider", "--contributor-mode",
 })
 _DISPATCH_FORBIDDEN_FLAGS = frozenset({
     "--force-admission", "--admin", "--auto", "--delete-branch", "--expect-queue",
@@ -218,6 +219,9 @@ def _resolve_release_review_repo(repo_spec: str) -> tuple[str, str, Path]:
 
 def _parse_reviewer_invocation(invocation: str) -> list[str]:
     """Extract and allowlist reviewer flags from ``resolve_reviewer``'s invocation string."""
+    # The check-changelog command runs without the review runtime dependencies.
+    from lu_machinery.agent_runtime.agy_accounts import AGY_ACCOUNT_LABELS
+
     if not isinstance(invocation, str) or not invocation.strip():
         raise CutError("RELEASE_REVIEW_INVOCATION_REFUSED: resolver returned an empty invocation")
     try:
@@ -247,7 +251,7 @@ def _parse_reviewer_invocation(invocation: str) -> list[str]:
             raise CutError(f"RELEASE_REVIEW_INVOCATION_REFUSED: unsupported flag {flag!r} in resolver invocation")
         if flag in seen:
             raise CutError(f"RELEASE_REVIEW_INVOCATION_REFUSED: duplicate flag {flag!r} in resolver invocation")
-        if not value or value.startswith("-"):
+        if not value or value.startswith("-") or (flag == "--agy-account" and value not in AGY_ACCOUNT_LABELS):
             raise CutError(f"RELEASE_REVIEW_INVOCATION_REFUSED: invalid value for {flag!r}")
         seen.add(flag)
         flags.extend((flag, value))
@@ -289,6 +293,7 @@ def _validate_recordable_reviewer_seat(
     changed_paths: Sequence[str] = (),
     repository: str | None = None,
     claude_account: str | None = None,
+    agy_account: object = None,
     review_mode: str = "cross_family",
     low_tier: bool = False,
 ) -> tuple[str, str]:
@@ -298,7 +303,7 @@ def _validate_recordable_reviewer_seat(
     qualification rules; introduces no second selection rule. Returns
     ``(canonical_model, family)``.
     """
-    from lu_machinery.agent_runtime.attempt_boundary import CLAUDE_ACCOUNT_KEY
+    from lu_machinery.agent_runtime.attempt_boundary import AGY_ACCOUNT_KEY, CLAUDE_ACCOUNT_KEY
     from lu_machinery.fleet.claude_account_lane import account_from_record
     from lu_machinery.review.model_catalog import resolve_catalog_model_id
     from lu_machinery.review.record_cf_verdict import (
@@ -377,7 +382,12 @@ def _validate_recordable_reviewer_seat(
     }
     if claude_account:
         task_stub[CLAUDE_ACCOUNT_KEY] = claude_account
-    candidates = _review_candidates(task_stub, canonical_model)
+    if agy_account is not None:
+        task_stub[AGY_ACCOUNT_KEY] = agy_account
+    try:
+        candidates = _review_candidates(task_stub, canonical_model)
+    except RecordError as exc:
+        raise CutError(f"RELEASE_REVIEW_SEAT_UNRECORDABLE: {exc}") from None
     if not candidates:
         raise CutError(
             f"RELEASE_REVIEW_SEAT_UNRECORDABLE: {agent_norm}/{canonical_model} is not a catalog review candidate"
@@ -509,7 +519,7 @@ def _existing_head_review(
     Never reports ``already_completed`` (or ``already_in_flight``) for a review task whose seat or
     verdict ``record_cf_verdict`` refuses to record.
     """
-    from lu_machinery.agent_runtime.attempt_boundary import CLAUDE_ACCOUNT_KEY
+    from lu_machinery.agent_runtime.attempt_boundary import AGY_ACCOUNT_KEY, CLAUDE_ACCOUNT_KEY
     from lu_machinery.orchestration.task_record_store import task_archive_lock
     from lu_machinery.review import capability_failure
     from lu_machinery.review.language_lane import is_ukrainian_review
@@ -601,6 +611,7 @@ def _existing_head_review(
                     author_model=run_author,
                     repository=repository,
                     claude_account=_opt_str(run.record.get(CLAUDE_ACCOUNT_KEY)),
+                    agy_account=run.record.get(AGY_ACCOUNT_KEY),
                     review_mode=run_mode,
                     low_tier=low_tier,
                 )
@@ -706,6 +717,7 @@ def _existing_head_review(
                 author_model=run_author,
                 repository=repository,
                 claude_account=_opt_str(run.record.get(CLAUDE_ACCOUNT_KEY)),
+                agy_account=run.record.get(AGY_ACCOUNT_KEY),
                 review_mode=run_mode,
                 low_tier=low_tier,
             )
@@ -3452,13 +3464,9 @@ class Cut:
         else:
             resolved_risk = dispatch_risk
         requires_silence = bool(selected.get("requires_silence_timeout"))
-        reviewer_agent = reviewer_flags[reviewer_flags.index("--agent") + 1]
-        dispatch_model = reviewer_flags[reviewer_flags.index("--model") + 1]
-        claude_account = (
-            reviewer_flags[reviewer_flags.index("--claude-account") + 1]
-            if "--claude-account" in reviewer_flags
-            else None
-        )
+        reviewer_options = dict(zip(reviewer_flags[::2], reviewer_flags[1::2], strict=True))
+        reviewer_agent = reviewer_options["--agent"]
+        dispatch_model = reviewer_options["--model"]
         reviewer_model, reviewer_family = _validate_recordable_reviewer_seat(
             agent=reviewer_agent,
             model=dispatch_model,
@@ -3469,7 +3477,8 @@ class Cut:
             author_model=author_model,
             changed_paths=changed_paths,
             repository=repository,
-            claude_account=claude_account,
+            claude_account=reviewer_options.get("--claude-account"),
+            agy_account=reviewer_options.get("--agy-account"),
             review_mode="cross_family",
             low_tier=False,
         )
