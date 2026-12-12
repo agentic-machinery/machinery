@@ -1,0 +1,184 @@
+"""Report readiness of a configured CTO provider with read-only checks."""
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import re
+import subprocess
+from datetime import UTC, datetime
+from importlib.metadata import version
+from pathlib import Path
+from typing import TypedDict
+
+from lu_machinery.common.repo_root import machinery_path
+from lu_machinery.session_supervisor import cto_start_policy
+
+# The only scripts sourced here are the package's own function definitions.
+# The rendered workspace launcher and selector profile are executable inputs to
+# a real start. The probe reads the former as data and uses the caller's host binding.
+_SHELL = r'''
+package=$1; shift
+source "$package/lib/lu-start-cto.workspace.sh" || exit 3
+source "$package/lib/launcher_core.sh" || exit 3
+project_python_run() {
+  local interpreter=$1; shift
+  project_python_command "$interpreter" || return
+  "$interpreter" -B "${PROJECT_PYTHON_COMMAND[@]:1}" "$@"
+}
+probe_claude_weekly() {
+  export CLAUDE_CONFIG_DIR=$1
+  launcher_claude_weekly_gate || return
+  printf '%s\n' "$LC_CLAUDE_WEEKLY_PCT"
+}
+probe_codex() {
+  source "$package/launchers/codex.sh" || return 3
+  LC_CTO_ACCOUNT=$1 LC_SESSION_ROOT=$PWD
+  # Verify deployment with the same installed runtime the host start uses.
+  if ! "$LU_PYTHON" -IB -m lu_machinery.agent_deploy --workspace --project-root "$PWD" \
+      --check --require-codex-cto >/dev/null 2>&1; then
+    echo CTO_CODEX_WORKSPACE_UNVERIFIED >&2
+    return 3
+  fi
+  launcher_codex_cto_route || return
+  local profile
+  profile=$("$LU_PYTHON" -IB "$package/lib/context_profiles.py" \
+    --profile native_codex_cto --model "$LC_MODEL" --seat cto) || return 3
+  LEARN_UKRAINIAN_TRUSTED=$(jq -er 'if .trusted then "1" else "0" end' <<< "$profile") || return 3
+  LEARN_UKRAINIAN_AUTO_COMPACT_CAPACITY_TOKENS=$(jq -er .auto_compact_capacity_tokens <<< "$profile") || return 3
+  launcher_codex_cto_config && launcher_codex_cto_account_check && launcher_codex_cto_verify_native
+}
+"$@"
+'''
+_REFUSAL = re.compile(r"^(?:Error: |CODEX_ACCOUNT_REFUSED: )?"
+                      r"(CTO_[A-Z_]+|cto-codex-[a-z-]+|codex_account_[a-z_]+)(?=[:\s]|$)", re.MULTILINE)
+
+
+class Check(TypedDict):
+    code: str
+    ok: bool
+    detail: str
+
+
+def _parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        description="Check whether the selected CTO provider passes its read-only preflight.\n"
+        "Use in the configured host launch environment before a handoff or install readiness decision.",
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog="""Examples:
+  .venv/bin/python -m lu_machinery.orchestration.cto_start_probe --provider claude
+  .venv/bin/python -m lu_machinery.orchestration.cto_start_probe --provider codex --workspace /work/cto
+Outputs: One JSON object on stdout. No sessions are started and no leases or files are changed.
+Readiness covers the provider's read-only gates. Transport execution, Claude trust changes and launch
+coordination (including start locks) take place only during a real start.
+Exit codes: 0 ready; 3 a check failed; 2 invalid command usage.
+Related: lu_machinery/lib/lu-start-cto.workspace.sh; machinery #2649.""",
+    )
+    parser.add_argument("--provider", choices=("claude", "codex"), required=True, help="CTO provider to check.")
+    parser.add_argument("--workspace", type=Path, help="Absolute CTO workspace path, e.g. /work/cto. "
+                        "Defaults to the configured CTO workspace.")
+    parser.add_argument("--format", choices=("json",), default="json", help="Verdict format (default: json).")
+    return parser
+
+
+def _call(workspace: Path, function: str, *args: str) -> subprocess.CompletedProcess[str]:
+    env = {key: value for key, value in os.environ.items()
+           if key not in {"BASH_ENV", "ENV", "SHELLOPTS", "BASHOPTS"} and not key.startswith("BASH_FUNC_")}
+    return subprocess.run(  # nosemgrep: python.lang.security.audit.dangerous-subprocess-use-audit
+        ["bash", "--noprofile", "--norc", "-c", _SHELL, "cto-start-probe",
+         str(machinery_path("lib/launcher_core.sh").parents[1]), function, *args],
+        cwd=workspace, env=env, stdin=subprocess.DEVNULL, capture_output=True, text=True,
+        errors="replace", timeout=60, check=False,
+    )
+
+
+def _check(workspace: Path, code: str, function: str, *args: str) -> Check:
+    try:
+        result = _call(workspace, function, *args)
+    except (OSError, subprocess.SubprocessError):
+        return {"code": code, "ok": False, "detail": "Check could not complete."}
+    ok = result.returncode == 0
+    detail = "Passed." if ok else "Refused by the shared start check."
+    if code == "claude-weekly-usage" and ok:
+        usage = result.stdout.strip()
+        if usage == "unknown":
+            ok = False
+            detail = "Weekly usage unknown. The launcher can start with a warning."
+        elif usage == "override":
+            detail = "Weekly stop bypassed by the operator override."
+        elif re.fullmatch(r"[0-9]+(?:\.[0-9]+)?", usage):
+            detail = f"Weekly usage {usage}%."
+    elif code == "claude-weekly-usage" and result.returncode == 7:
+        detail = "The Claude weekly usage stop refused launch."
+    if not ok:
+        refused = _REFUSAL.search(result.stderr)
+        if refused:
+            code = refused[1]
+    return {"code": code, "ok": ok, "detail": detail}
+
+
+def probe(provider: str, workspace: Path | None) -> list[Check]:
+    try:
+        policy = cto_start_policy(Path.home() / ".local/bin/lu-start-cto")
+        root = Path(policy["REPO"])
+        if (not root.is_absolute() or str(root) != policy["REPO"] or root.resolve(strict=True) != root
+                or root == root.parent or not root.is_dir()
+                or any((path / ".git").exists(follow_symlinks=False) for path in (root, *root.parents))
+                or (workspace is not None and workspace != root)):
+            raise ValueError("unverified CTO workspace")
+    except (KeyError, OSError, RuntimeError, ValueError):
+        return [{"code": "cto-start-policy-unverified", "ok": False, "detail": "CTO workspace policy unavailable."}]
+
+    checks: list[Check] = []
+    if provider == "codex":
+        checks.extend((
+            _check(root, "CTO_CODEX_OPT_IN_REQUIRED", "cto_start_codex_opt_in", policy["CODEX_ENABLED"]),
+            _check(root, "CTO_CODEX_LAUNCHER_UNAVAILABLE", "cto_start_codex_launcher",
+                   policy["CODEX_ACCOUNT"], policy["CODEX_LAUNCHER"]),
+        ))
+    if policy["CODEX_ENABLED"] == "1":
+        checks.append(_check(root, "CTO_PROVIDER_PREFLIGHT_REFUSED", "cto_start_rollover", provider))
+
+    if provider == "codex" and all(check["ok"] for check in checks[:2]):
+        checks.append(_check(root, "cto-codex-native", "probe_codex", policy["CODEX_ACCOUNT"]))
+    checks.append(_check(root, "cto-role-readable", "cto_start_role", str(Path(policy["CFG"]) / "CTO-ROLE-PROMPT.txt")))
+    if provider == "claude":
+        launcher = Path(policy["LAUNCHER"])
+        available = launcher.is_absolute() and launcher.is_file() and os.access(launcher, os.X_OK)
+        checks.append({"code": "claude-launcher", "ok": available, "detail": "Package launcher availability."})
+        try:
+            selected = _call(root, "cto_start_saved_account", str(Path(policy["CFG"]) / "claude-account"))
+            account = selected.stdout.strip()
+            if selected.returncode != 0 or account not in {"a", "b"}:
+                raise ValueError("unverified account")
+            directory = policy["ACCOUNT_" + account.upper()]
+        except (KeyError, OSError, ValueError, subprocess.SubprocessError):
+            checks.append({"code": "claude-account", "ok": False, "detail": "Account selection unavailable."})
+        else:
+            checks.append(_check(root, "claude-account", "cto_start_claude_auth", account, directory))
+            checks.append(_check(root, "claude-weekly-usage", "probe_claude_weekly", directory))
+    return checks
+
+
+def _report(provider: str, checks: list[Check]) -> int:
+    ready = bool(checks) and all(check["ok"] for check in checks)
+    print(json.dumps({
+        "provider": provider,
+        "ready": ready,
+        "checks": checks,
+        "release": version("lu-machinery"),
+        "checked_at": datetime.now(UTC).isoformat(),
+    }))
+    return 0 if ready else 3
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = _parser()
+    args = parser.parse_args(argv)
+    if args.workspace is not None and not args.workspace.is_absolute():
+        parser.error("--workspace must be absolute")
+    return _report(args.provider, probe(args.provider, args.workspace))
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

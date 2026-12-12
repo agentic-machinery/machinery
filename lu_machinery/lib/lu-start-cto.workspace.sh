@@ -17,6 +17,51 @@
 # no ~, $, `, or \. REPO is the CTO workspace's physical path; LAUNCHER is the installed package's
 # start-claude-cto.sh by its physical path; SELECTOR_PROFILE is the deployed profile that sets
 # LU_FLEET_REPO_SELECTOR_FILE; ACCOUNT_A and ACCOUNT_B are the two Claude account directories.
+cto_start_codex_opt_in() {
+  [ "$1" = 1 ] || { echo CTO_CODEX_OPT_IN_REQUIRED >&2; return 4; }
+}
+
+cto_start_codex_launcher() {
+  [ -n "$1" ] && [[ "$2" == /* ]] && [ -x "$2" ] && [ ! -L "$2" ] \
+    || { echo CTO_CODEX_LAUNCHER_UNAVAILABLE >&2; return 4; }
+}
+
+cto_start_rollover() {
+  local start_python=${LU_PYTHON:-${LEARN_UKRAINIAN_PYTHON:-}} preflight
+  [[ "$start_python" == /* ]] && [ -x "$start_python" ] \
+    || { echo CTO_PROVIDER_PREFLIGHT_UNAVAILABLE >&2; return 4; }
+  preflight=$(env -u SESSION_STREAM_ID timeout --foreground -k 2s 10s "$start_python" -IB \
+    -m lu_machinery.orchestration.thread_handoff detect --agent "$1-epics" \
+    --cto-target "$1" --format json) || { echo CTO_PROVIDER_PREFLIGHT_REFUSED >&2; return 4; }
+  jq -er --arg provider "$1" '
+    if .status == "directed" and (.cto_receipt | type == "string" and test("^[0-9a-f]{64}$")) then .cto_receipt
+    elif .status == "none" or ($provider == "claude" and (.status == "pending_start" or .status == "resumed")) then "none"
+    else error("CTO_PROVIDER_PREFLIGHT_REFUSED")
+    end' <<< "$preflight" || { echo CTO_PROVIDER_PREFLIGHT_REFUSED >&2; return 4; }
+}
+
+cto_start_saved_account() {
+  local account
+  account=$(tr -d '[:space:]' < "$1" 2>/dev/null || true)
+  if [ "$account" = b ]; then echo b; else echo a; fi
+}
+
+cto_start_claude_auth() {
+  local auth
+  [ -s "$2/.credentials.json" ] || { echo "refused: account $1 is not logged in" >&2; return 4; }
+  # Read the whole bounded output so an early match cannot cause SIGPIPE.
+  auth=$(CLAUDE_CONFIG_DIR=$2 timeout --foreground -k 2s 10s claude auth status </dev/null 2>/dev/null) || auth=""
+  [[ "$auth" == *'"loggedIn": true'* ]] || { echo "refused: account $1 is not logged in" >&2; return 4; }
+}
+
+cto_start_role() {
+  [ -r "$1" ] || { echo "missing $1" >&2; return 4; }
+}
+
+# The probe sources these pure checks from the package template. Only direct
+# execution of the rendered file may enter the state-changing start path.
+if [ "${BASH_SOURCE[0]}" != "$0" ]; then return 0; fi
+
 set -euo pipefail
 REPO=@REPO@
 CFG=@CFG@
@@ -116,11 +161,9 @@ if [ "$RECOVER" = 1 ]; then
 fi
 PROVIDER=${PROVIDER:-claude}
 if [ "$PROVIDER" = codex ]; then
-  [ "$CODEX_ENABLED" = 1 ] || { echo CTO_CODEX_OPT_IN_REQUIRED >&2; exit 4; }
+  cto_start_codex_opt_in "$CODEX_ENABLED" || exit $?
   [ -z "$ACCT" ] || { echo CTO_CODEX_CLAUDE_ACCOUNT_CONFLICT >&2; exit 2; }
-  [ -n "$CODEX_ACCOUNT" ] && [[ "$CODEX_LAUNCHER" == /* ]] \
-    && [ -x "$CODEX_LAUNCHER" ] && [ ! -L "$CODEX_LAUNCHER" ] \
-    || { echo CTO_CODEX_LAUNCHER_UNAVAILABLE >&2; exit 4; }
+  cto_start_codex_launcher "$CODEX_ACCOUNT" "$CODEX_LAUNCHER" || exit $?
 fi
 if [ "$SUCCESSOR" = 1 ] && [ "$PROVIDER" != claude ]; then
   # Claude's supervisor calls --here; Codex replays its own signed argv.
@@ -128,7 +171,7 @@ if [ "$SUCCESSOR" = 1 ] && [ "$PROVIDER" != claude ]; then
   exit 3
 fi
 
-[ -r "$ROLE" ] || { echo "missing $ROLE" >&2; exit 4; }
+cto_start_role "$ROLE" || exit $?
 [[ "$SELECTOR_PROFILE" == /* && ! -L "$SELECTOR_PROFILE" && -f "$SELECTOR_PROFILE" && -r "$SELECTOR_PROFILE" ]] \
   || { echo "refused: missing or unreadable fleet repository selector profile $SELECTOR_PROFILE" >&2; exit 4; }
 unset LU_FLEET_REPO_SELECTOR_FILE
@@ -140,17 +183,7 @@ export LU_FLEET_REPO_SELECTOR_FILE
 
 unset CTO_LAUNCHER_ROLLOVER_RECEIPT
 if [ "$CODEX_ENABLED" = 1 ]; then
-  START_PYTHON=${LU_PYTHON:-${LEARN_UKRAINIAN_PYTHON:-}}
-  [[ "$START_PYTHON" == /* ]] && [ -x "$START_PYTHON" ] \
-    || { echo CTO_PROVIDER_PREFLIGHT_UNAVAILABLE >&2; exit 4; }
-  PREFLIGHT=$(env -u SESSION_STREAM_ID timeout --foreground -k 2s 10s "$START_PYTHON" -I \
-    -m lu_machinery.orchestration.thread_handoff detect --agent "$PROVIDER-epics" \
-    --cto-target "$PROVIDER" --format json) || { echo CTO_PROVIDER_PREFLIGHT_REFUSED >&2; exit 4; }
-  RECEIPT=$(jq -er --arg provider "$PROVIDER" '
-    if .status == "directed" and (.cto_receipt | type == "string" and test("^[0-9a-f]{64}$")) then .cto_receipt
-    elif .status == "none" or ($provider == "claude" and (.status == "pending_start" or .status == "resumed")) then "none"
-    else error("CTO_PROVIDER_PREFLIGHT_REFUSED")
-    end' <<< "$PREFLIGHT") || { echo CTO_PROVIDER_PREFLIGHT_REFUSED >&2; exit 4; }
+  RECEIPT=$(cto_start_rollover "$PROVIDER") || exit $?
   if [ "$PANE" = 1 ] && [ "${CTO_START_EXPECTED_RECEIPT:-}" != "$RECEIPT" ]; then
     echo CTO_PROVIDER_PREFLIGHT_CHANGED >&2
     exit 4
@@ -196,16 +229,12 @@ if tmux has-session -t =cto 2>/dev/null; then
 fi
 
 if [ "$PROVIDER" = claude ] && [ -z "$ACCT" ]; then
-  ACCT=$(tr -d '[:space:]' < "$ACCT_FILE" 2>/dev/null || true)
-  [ "$ACCT" = b ] || ACCT=a
+  ACCT=$(cto_start_saved_account "$ACCT_FILE")
 fi
 ACCOUNT_ARGS=()
 if [ "$PROVIDER" = claude ]; then
   if [ "$ACCT" = b ]; then DIR=@ACCOUNT_B@; else DIR=@ACCOUNT_A@; fi
-  [ -s "$DIR/.credentials.json" ] || { echo "refused: account $ACCT is not logged in" >&2; exit 4; }
-  # Read the whole bounded output so an early match cannot cause SIGPIPE.
-  AUTH=$(CLAUDE_CONFIG_DIR=$DIR timeout --foreground -k 2s 10s claude auth status </dev/null 2>/dev/null) || AUTH=""
-  [[ "$AUTH" == *'"loggedIn": true'* ]] || { echo "refused: account $ACCT is not logged in" >&2; exit 4; }
+  cto_start_claude_auth "$ACCT" "$DIR" || exit $?
   printf '%s\n' "$ACCT" > "$ACCT_FILE"
   export CLAUDE_CONFIG_DIR=$DIR
   export CLAUDE_CODE_EXPERIMENTAL_CODE_MODE=1

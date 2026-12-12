@@ -1691,6 +1691,29 @@ launcher_publication_path() {
   unset LU_OPSEC_OVERRIDE
 }
 
+# Shared read-only account meter check. The real start owns the cap handoff.
+launcher_claude_weekly_gate() {
+  LC_CLAUDE_WEEKLY_PCT=unknown
+  LC_CLAUDE_WEEKLY_STOP=99
+  if [ "${LU_CLAUDE_CAP_OVERRIDE:-0}" = 1 ]; then
+    LC_CLAUDE_WEEKLY_PCT=override
+    printf 'launcher: warning: Claude weekly 99%% stop bypassed by operator override; model restrictions still apply.\n' >&2
+    return 0
+  fi
+  local py pct
+  py="$(launcher_project_python 2>/dev/null || true)"
+  pct=unknown; [ -n "$py" ] && pct="$("$py" -IB "$LC_MACHINERY_DIR/lib/claude_weekly_used.py" 2>/dev/null || echo unknown)"
+  # Any non-negative decimal is usage; overshoot above 100% still stops.
+  if ! [[ "$pct" =~ ^[0-9]+([.][0-9]+)?$ ]] || ! awk -v p="$pct" 'BEGIN{exit !(p>=0)}'; then
+    printf 'launcher: warning: Claude weekly usage unknown or invalid; allowing launch without a usage check.\n' >&2
+    return 0
+  fi
+  LC_CLAUDE_WEEKLY_PCT="$pct"
+  if awk -v p="$pct" -v t="$LC_CLAUDE_WEEKLY_STOP" 'BEGIN{exit !(p>=t)}'; then
+    return 7
+  fi
+}
+
 # Claude weekly cap guard (operator policy, constants in code): every Claude
 # launch stops at 99% weekly used; only explicit CTO epics escalation admits Opus.
 # A defaulted Opus driver switches to Sonnet. The operator override bypasses only
@@ -1736,28 +1759,17 @@ launcher_claude_cap_guard() {
       fi
       ;;
   esac
-  if [ "${LU_CLAUDE_CAP_OVERRIDE:-0}" = 1 ]; then
-    printf 'launcher: warning: Claude weekly 99%% stop bypassed by operator override; model restrictions still apply.\n' >&2
-    return 0
-  fi
-  local pct
-  local -r stop=99
-  local py; py="$(launcher_project_python 2>/dev/null || true)"
-  pct=unknown; [ -n "$py" ] && pct="$("$py" -I "$LC_MACHINERY_DIR/lib/claude_weekly_used.py" 2>/dev/null || echo unknown)"
-  # Any non-negative decimal is usage; overshoot above 100% still stops.
-  if ! [[ "$pct" =~ ^[0-9]+([.][0-9]+)?$ ]] || ! awk -v p="$pct" 'BEGIN{exit !(p>=0)}'; then
-    printf 'launcher: warning: Claude weekly usage unknown or invalid; allowing launch without a usage check.\n' >&2
-    return 0
-  fi
-  if awk -v p="$pct" -v t="$stop" 'BEGIN{exit !(p>=t)}'; then
-    local handoff=""
+  local LC_CLAUDE_WEEKLY_PCT LC_CLAUDE_WEEKLY_STOP
+  if ! launcher_claude_weekly_gate; then
+    local handoff="" py
+    py="$(launcher_project_python 2>/dev/null || true)"
     if [ -n "$py" ] && [ -f "$LC_MACHINERY_DIR/fleet/routing_policy.py" ]; then
       handoff="$(project_python_run "$py" -m "$LC_MACHINERY_PACKAGE.fleet.routing_policy" --handoff 2>/dev/null || true)"
     fi
     if [ -n "$handoff" ]; then
       printf 'launcher: cap-handoff %s branch=%s task=%s\n' "$handoff" "${LC_BRANCH:-}" "${LC_TASK_ID:-}" >&2
     fi
-    launcher_error "Claude weekly usage is ${pct}% (stop at ${stop}%). No Claude launch until the weekly reset; use start-codex-driver.sh (Sol) or agy."
+    launcher_error "Claude weekly usage is ${LC_CLAUDE_WEEKLY_PCT}% (stop at ${LC_CLAUDE_WEEKLY_STOP}%). No Claude launch until the weekly reset; use start-codex-driver.sh (Sol) or agy."
     exit 7
   fi
 }
