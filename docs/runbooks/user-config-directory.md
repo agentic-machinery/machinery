@@ -6,10 +6,10 @@ name, `learn-ukrainian`, is a read fallback for one release. The next release dr
 
 The Python readers and the launcher's `driver-scope.env` reader share
 `lu_machinery/common/user_config.py` (invoked via `LU_PYTHON` from
-`lu_machinery/lib/driver_scope.sh`), the project-state reporter unit guards
-non-regular files before loading `learn-ukrainian/` then `machinery/` with
-native systemd `EnvironmentFile=` syntax, and the AGY and native read-only
-worker boundaries mask both directories (including symlink targets and absent
+`lu_machinery/lib/driver_scope.sh`), the project-state reporter unit loads
+`learn-ukrainian/` then `machinery/` with native optional systemd
+`EnvironmentFile=-` directives, and the AGY and native read-only worker
+boundaries mask both directories (including symlink targets and absent
 entries on read-only config roots).
 
 ## How a file is found

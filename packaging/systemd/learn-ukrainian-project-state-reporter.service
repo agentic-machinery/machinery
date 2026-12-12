@@ -4,29 +4,19 @@ After=network.target
 
 [Service]
 Type=oneshot
-RuntimeDirectory=learn-ukrainian-project-state-reporter
-RuntimeDirectoryMode=0700
 Environment=PATH=/usr/local/bin:/usr/bin:/bin
 # Required host settings file with the machinery roots (lu_machinery.common.repo_root):
 # LEARN_UKRAINIAN_PYTHON (the interpreter whose environment has lu_machinery installed; the unit
 # and the wrapper both start it), LU_PRODUCT_ROOT (the product checkout the reporter reads) and
 # the state root (LEARN_UKRAINIAN_STATE_ROOT or LEARN_UKRAINIAN_PRIMARY_REPO_ROOT).
-# ExecStartPre validates and stages any present regular settings files (including 0-byte regular
-# files) into this unit's private RuntimeDirectory using non-blocking I/O so systemd never opens
-# a user FIFO directly, while failing closed on FIFOs, dangling links, unreadable files,
-# unsearchable parents, or both files absent (#2405, F4).
-# Between ExecStartPre and ExecStart, systemd natively parses the staged EnvironmentFile= entries
-# (legacy first, machinery second so machinery wins) per systemd.exec(5) without a second parser.
-EnvironmentFile=-%t/learn-ukrainian-project-state-reporter/legacy.env
-EnvironmentFile=-%t/learn-ukrainian-project-state-reporter/machinery.env
-ExecStartPre=/bin/sh -c 'umask 077; rm -f "$$1/legacy.env" "$$1/machinery.env"; found=0; stage() { p="$$1"; dst="$$2"; d="$${p%/*}"; c="$${d%/*}"; for dir in "$$c" "$$d"; do if [ -e "$$dir" ] || [ -L "$$dir" ]; then [ -d "$$dir" ] && [ -x "$$dir" ] || exit 1; else return 0; fi; done; [ -e "$$p" ] || [ -L "$$p" ] || return 0; ft=$$(LC_ALL=C stat -L -c %%F -- "$$p") || exit 1; [ "$$ft" = "regular file" ] || [ "$$ft" = "regular empty file" ] || exit 1; dd if="$$p" of="$$dst" bs=65536 iflag=nonblock status=none || exit 1; found=1; }; stage "$$3" "$$1/legacy.env"; stage "$$2" "$$1/machinery.env"; [ "$$found" -eq 1 ]' -- %t/learn-ukrainian-project-state-reporter %h/.config/machinery/machinery.env %h/.config/learn-ukrainian/machinery.env
-# "-" also hides a file systemd cannot decode, which would leave the other file's values in force.
-# Without recreating systemd's EnvironmentFile parser, ExecStart validates that every staged file
-# is valid UTF-8 with no NUL (U+0000), BOM (U+FEFF), or Unicode noncharacter (systemd.exec(5)).
+# Legacy directory is loaded first for one release so ~/.config/machinery/machinery.env wins
+# per variable; without an interpreter or product root the unit fails closed.
+EnvironmentFile=-%h/.config/learn-ukrainian/machinery.env
+EnvironmentFile=-%h/.config/machinery/machinery.env
 # The wrapper is the installed package resource; it changes to LU_PRODUCT_ROOT itself. The shell
 # runs the interpreter by its quoted path, so any absolute path works (env would take a path
 # holding "=" for an assignment). "$$" is systemd's literal "$".
-ExecStart=/bin/sh -c 'exec "$${LEARN_UKRAINIAN_PYTHON:?is not set}" -I -c "$$0" "$$@"' 'exec(chr(10).join(["import os, stat, sys", "def check(p):", " try: os.lstat(p)", " except FileNotFoundError: return False", " fd = os.open(p, os.O_RDONLY | os.O_NONBLOCK | os.O_CLOEXEC)", " try:", "  if not stat.S_ISREG(os.fstat(fd).st_mode): raise ValueError", "  data = bytes().join(iter(lambda: os.read(fd, 65536), bytes()))", " finally: os.close(fd)", " text = data.decode()", " if any(ord(c) in (0, 0xfeff) or 0xfdd0 <= ord(c) <= 0xfdef or (ord(c) & 0xfffe) == 0xfffe for c in text): raise ValueError", " return True", "try:", " found = False", " for p in sys.argv[2:]: found = check(p) or found", " if not found: raise ValueError", "except (OSError, ValueError):", " sys.exit(sys.argv[1])"])); from importlib.resources import files; os.execvp("bash", ["bash", "--noprofile", "--norc", str(files("lu_machinery.orchestration").joinpath("run_project_state_reporter.sh"))])' "machinery.env is missing or not a readable regular valid UTF-8 file" %t/learn-ukrainian-project-state-reporter/machinery.env %t/learn-ukrainian-project-state-reporter/legacy.env
+ExecStart=/bin/sh -c 'exec "$${LEARN_UKRAINIAN_PYTHON:?is not set}" -I -c "$$0" "$$@"' 'import os,sys; from importlib.resources import files; os.execvp("bash", ["bash", "--noprofile", "--norc", str(files("lu_machinery.orchestration").joinpath("run_project_state_reporter.sh")), *sys.argv[1:]])'
 
 [Install]
 WantedBy=multi-user.target

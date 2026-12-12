@@ -42,16 +42,11 @@ Templates live in `packaging/systemd/`:
 
 ### Operator install
 
-The service names no checkout. It reads every root from the required host
-settings file `~/.config/machinery/machinery.env` and does not start
-without it. For one release the unit also accepts the file in the old
-`~/.config/learn-ukrainian` directory; when both exist, a value set in the
-machinery file wins, native systemd `EnvironmentFile=` syntax is preserved,
-and any present settings file that is non-regular, unreadable, or not valid
-UTF-8 without NUL, BOM, or Unicode noncharacters stops the start (empty regular
-files are accepted as zero assignments, matching native systemd semantics;
-`ExecStartPre` stages present regular files with non-blocking I/O into the
-unit's private `RuntimeDirectory` so systemd never opens a user FIFO directly)
+The service names no checkout. It loads its host settings with systemd's native
+optional `EnvironmentFile=-` directives — `~/.config/learn-ukrainian/machinery.env`
+first for one release, then `~/.config/machinery/machinery.env` so values in
+the `machinery` file win per variable — and fails closed when neither file
+supplies `LEARN_UKRAINIAN_PYTHON`
 ([user config directory](user-config-directory.md)). Set at least:
 
 ```bash
