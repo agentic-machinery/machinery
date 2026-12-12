@@ -194,6 +194,10 @@ class RefreshAction:
     wait_endpoints: tuple[str, ...] = ()
 
 
+def _empty_map() -> Mapping[str, Any]:
+    return MappingProxyType({})
+
+
 @dataclass(frozen=True)
 class FactExpectation:
     """One visible fact bound to its canonical row, cell selector, and JSON source."""
@@ -205,7 +209,7 @@ class FactExpectation:
     row_selector: str
     cell_selector: str
     value_type: str = "text"
-    enum_map: Mapping[str, str] = field(default_factory=lambda: MappingProxyType({}))
+    enum_map: Mapping[str, str] = field(default_factory=_empty_map)
     allow_unknown: bool = False
     freshness: FreshnessSpec | None = None
     format_template: str | None = None
@@ -222,8 +226,8 @@ class PageFactSpec:
     ready_selector: str
     facts: tuple[FactExpectation, ...]
     budgets: PageBudgets | None = None
-    source_fixtures: Mapping[str, Any] = field(default_factory=lambda: MappingProxyType({}))
-    expected_statuses: Mapping[str, int] = field(default_factory=lambda: MappingProxyType({}))
+    source_fixtures: Mapping[str, Any] = field(default_factory=_empty_map)
+    expected_statuses: Mapping[str, int] = field(default_factory=_empty_map)
     refresh: RefreshAction | None = None
 
 
@@ -242,7 +246,7 @@ class CoveragePolicy:
     expected_product_application: str = "product"
     expected_product_pages: tuple[str, ...] = ("/",)
     selected_pages: tuple[str, ...] = ()
-    exempt_pages: Mapping[str, str] = field(default_factory=lambda: MappingProxyType({}))
+    exempt_pages: Mapping[str, str] = field(default_factory=_empty_map)
 
 
 @dataclass(frozen=True)
@@ -661,7 +665,9 @@ class _LoopbackWebSocket:
         if not lines or " 101 " not in lines[0]:
             self.close()
             raise PageVerifyError("browser_error", "DevTools WebSocket handshake failed")
-        expected = base64.b64encode(hashlib.sha1((key + _WS_MAGIC).encode("ascii")).digest()).decode("ascii")
+        # RFC 6455 section 1.3 mandates SHA-1 for the Sec-WebSocket-Accept handshake header (non-cryptographic).
+        digest = hashlib.sha1((key + _WS_MAGIC).encode("ascii"), usedforsecurity=False).digest()  # nosemgrep: python.lang.security.insecure-hash-algorithm-sha1
+        expected = base64.b64encode(digest).decode("ascii")
         headers = {k.strip().lower(): v.strip() for line in lines[1:] if ":" in line for k, v in [line.split(":", 1)]}
         if headers.get("sec-websocket-accept") != expected:
             self.close()
@@ -837,7 +843,7 @@ class ChromeCdpAdapter:
             "XDG_CACHE_HOME": self._tmp.name,
         }
         try:
-            self._proc = subprocess.Popen(
+            self._proc = subprocess.Popen(  # nosemgrep: python.lang.security.audit.dangerous-subprocess-use-audit
                 [
                     self._browser_bin,
                     "--headless=new",
