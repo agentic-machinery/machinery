@@ -64,12 +64,10 @@ class AgyParsedResult(ParsedResult):
     schema_rejection: str | None = None
 
 
-def _stderr_capacity(stderr: str) -> str | None:
-    """The fixed quota class when stderr has exactly one AGY_ERROR naming a quota or capacity limit.
+def _stderr_diagnostic(stderr: str) -> dict | None:
+    """Read exactly one structured AGY_ERROR for the terminal failure.
 
-    A missing line, a malformed line, or more than one line is not that signal.
-    Prose on stderr is never read: only this structured diagnostic classifies. The class is
-    built from the closed status and code sets, never from the diagnostic's text.
+    Ignore stderr prose. Keep the payload private and report only fixed classifications.
     """
     payloads = []
     # Newline only. str.splitlines() also breaks on U+2028/U+2029/U+0085, which
@@ -86,9 +84,11 @@ def _stderr_capacity(stderr: str) -> str | None:
         if not isinstance(payload, dict):
             return None
         payloads.append(payload)
-    if len(payloads) != 1:
-        return None
-    status, code = payloads[0].get("status"), payloads[0].get("error_code")
+    return payloads[0] if len(payloads) == 1 else None
+
+
+def _stderr_capacity(diagnostic: dict) -> str | None:
+    status, code = diagnostic.get("status"), diagnostic.get("error_code")
     # bool is an int. A true/false code is malformed even when the status name
     # is a capacity status, so it must not classify.
     if isinstance(code, bool):
@@ -462,6 +462,7 @@ def parse(
     open_steps: set[int] = set()
     open_at_result: set[int] | None = None
     sources_calls: set[tuple[object, int]] = set()
+    last_step_type: object = None
     for line in jsonl_lines(stdout):
         if not line.strip():
             continue
@@ -476,13 +477,16 @@ def parse(
             stream_clean = False
             continue
         if terminal_seen:
-            # Anything after the terminal result makes a capacity classification untrustworthy.
+            # Anything after the terminal result makes the diagnostic classification untrustworthy.
             stream_clean = False
         models.update(_init_models(event))
         if event.get("event") != "result":
             started = True
         if not terminal_seen:
             _open_commands(event, open_steps)
+            if event.get("event") == "step_update":
+                step = event.get("step_update")
+                last_step_type = step.get("step_type") if isinstance(step, dict) else None
         if (call := _completed_sources_call(event)) is not None:
             sources_calls.add(call)
         if event.get("event") == "result":
@@ -522,17 +526,27 @@ def parse(
         and result.get("status") != "SUCCESS"
         and terminal_failed
         and terminal_error is not None
-        and (capacity := _stderr_capacity(stderr))
+        and (diagnostic := _stderr_diagnostic(stderr)) is not None
     ):
-        # Before the exit-status overwrite, as Claude and Codex do. The AGY_ERROR line is the
-        # classification; the provider's message and reset hint stay in the retained stream.
-        return ParsedResult(
-            None,
-            usage,
-            f"agy: quota or capacity limit ({capacity}); its text and reset hint are in the task's retained stream",
-            one_model(models),
-            rate_limited=True,
-        )
+        code = diagnostic.get("error_code")
+        if (
+            result.get("status") == "ERROR"
+            and diagnostic.get("status") == "NOT_FOUND"
+            and diagnostic.get("code_kind") == "http"
+            and type(code) is int and code == 404
+            and last_step_type == "error_message"
+            and terminal_error.startswith("NOT_FOUND (code 404):")
+        ):
+            error = "agy: NOT_FOUND (HTTP 404), last step error_message, operation unknown"
+        elif capacity := _stderr_capacity(diagnostic):
+            # The provider's message and reset hint stay in the retained stream.
+            return ParsedResult(
+                None,
+                usage,
+                f"agy: quota or capacity limit ({capacity}); its text and reset hint are in the task's retained stream",
+                one_model(models),
+                rate_limited=True,
+            )
     if (
         stream_clean
         and terminal_seen
