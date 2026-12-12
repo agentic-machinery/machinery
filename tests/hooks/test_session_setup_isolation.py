@@ -555,16 +555,17 @@ def _emit(tmp_path: Path, *, jq: str | None, python: str | None, msg: str) -> tu
 
 
 def test_session_setup_exit_trap_realtime_deadline_and_gate_stop_preservation(tmp_path: Path, host_layout) -> None:
-    """Defect class: a silent early exit that omits "session gate did not run; lease state UNKNOWN" for a Claude seat,
+    """Defect class: an inherited Codex marker or a silent exit suppressing the Claude lease-unknown stop,
     $SECONDS quantization or a jq-then-Python emit overrunning Claude's 10 s hook limit, partial serializer output
     in front of the fallback, or a fallback that drops the HANDOFF_CONTEXT lease-unknown stop text."""
     home = tmp_path / "home"
     home.mkdir()
     base = {"PATH": os.environ.get("PATH", "/usr/bin:/bin"), "HOME": str(home), "LU_PYTHON": str(tmp_path / "missing"),
             "SESSION_EPIC": "cto", "SESSION_SEAT": "cto"}
+    claude = {**base, "SESSION_HANDOFF_AGENT": "claude", "SESSION_STREAM_HARNESS": "claude-code", "CODEX_SESSION": "1"}
     for source in ("startup", "compact"):
         payload = json.dumps({"session_id": "trap-probe", "source": source, "model": "claude-opus-5-5"})
-        early = _invoke_session_setup(_HOOK, cwd=tmp_path, env=base, payload=payload)
+        early = _invoke_session_setup(_HOOK, cwd=tmp_path, env=claude, payload=payload)
         assert early.returncode == 1
         assert early.stdout.count("\n") == 1, early.stdout  # exactly one JSON object
         context = json.loads(early.stdout)["hookSpecificOutput"]["additionalContext"]

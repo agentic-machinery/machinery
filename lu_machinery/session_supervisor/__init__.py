@@ -300,9 +300,9 @@ def codex_cto_hook_identity(payload: Mapping[str, Any], event: str, *, bind: boo
             raise ValueError
         try:
             with os.fdopen(safe_open_below(fd, capsule.name, os.O_RDONLY, blocking=False), "rb") as file:
-                # The capsule is private to this generation. When replaced
-                # atomically, readers holding the old inode must fail closed.
-                fcntl.flock(file, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                # Hook callers bound the wait. Readers can overlap, while the
+                # startup binder alone may replace the capsule.
+                fcntl.flock(file, fcntl.LOCK_EX if bind else fcntl.LOCK_SH)
                 held = os.fstat(file.fileno())
                 current_file = os.stat(capsule.name, dir_fd=fd, follow_symlinks=False)
                 if (held.st_dev, held.st_ino) != (current_file.st_dev, current_file.st_ino):

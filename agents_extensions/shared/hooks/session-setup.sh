@@ -23,7 +23,12 @@ _SS_CLOCK_MARGIN_MS=0
 
 # Who this is, from the raw environment only, so even the earliest failure can
 # answer. A dispatched worker (or a write-boundary child) is never a seat.
-if [ -n "${SESSION_HANDOFF_AGENT:-}" ]; then
+_SS_CODEX_CTO=0
+if [ "${SESSION_SEAT:-}" = cto ] && [ "${CODEX_SESSION:-0}" = 1 ] \
+  && [ "${SESSION_STREAM_HARNESS:-}" = codex-cli ] && [ -z "${LEARN_UKRAINIAN_DISPATCH_TASK_ID:-}" ]; then
+  _SS_CODEX_CTO=1
+  HANDOFF_AGENT=codex
+elif [ -n "${SESSION_HANDOFF_AGENT:-}" ]; then
   HANDOFF_AGENT="$SESSION_HANDOFF_AGENT"
 elif [[ "${0:-}" == *"/.codex/"* ]]; then
   HANDOFF_AGENT="codex"
@@ -36,13 +41,9 @@ else
 fi
 _SS_CLAUDE_SEAT=""
 _SS_CODEX_WORKER=0
-_SS_CODEX_CTO=0
 case "$HANDOFF_AGENT" in
   codex|codex-*)
     [ -n "${LEARN_UKRAINIAN_DISPATCH_TASK_ID:-}" ] && _SS_CODEX_WORKER=1
-    if [ "$_SS_CODEX_WORKER" = 0 ] && [ "${SESSION_SEAT:-}" = cto ] && [ "${CODEX_SESSION:-0}" = 1 ]; then
-      _SS_CODEX_CTO=1
-    fi
     ;;
   claude|claude-*)
     if [ -n "${SESSION_EPIC:-}" ] && [ -z "${LEARN_UKRAINIAN_DISPATCH_TASK_ID:-}" ] \
@@ -262,7 +263,7 @@ if [ "$_SS_CODEX_WORKER" = "0" ]; then
 fi
 
 # Skip in non-interactive (headless) mode
-if [ -n "$CLAUDE_NON_INTERACTIVE" ] || [ -n "$LEARN_UKRAINIAN_PIPELINE" ] || [ -n "$GEMINI_SESSION" ]; then
+if [ "$_SS_CODEX_CTO" = 0 ] && { [ -n "$CLAUDE_NON_INTERACTIVE" ] || [ -n "$LEARN_UKRAINIAN_PIPELINE" ] || [ -n "$GEMINI_SESSION" ]; }; then
   exit 0
 fi
 

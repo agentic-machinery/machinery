@@ -80,7 +80,7 @@ def _install_claude_usage_fixture(root: Path) -> None:
 
 
 def test_package_codex_cto_requires_opt_in_and_runs_only_with_the_fenced_lease(tmp_path: Path) -> None:
-    """Defect class: the package admits an unprovisioned, overridden or unleased native CTO."""
+    """Defect classes: unguarded CTO startup, foreign hook routing and contended identity reads."""
     from lu_machinery.orchestration.issue_stream_audit import load_registry
     from lu_machinery.session_supervisor.remote import RemoteEpicClient
     from tests.lib.test_launcher_driver_scope import scope_sandbox
@@ -102,6 +102,7 @@ def test_package_codex_cto_requires_opt_in_and_runs_only_with_the_fenced_lease(t
     codex = bindir / "codex"
     codex.write_text(
         f"#!{sys.executable}\n" + r'''
+import fcntl
 import json
 import os
 import subprocess
@@ -147,6 +148,14 @@ assert "--enable" in args and "code_mode" in args
 assert os.environ["SESSION_SEAT"] == "cto" and os.environ["SESSION_EPIC"] == "epics"
 assert os.environ["SESSION_STREAM_LEASE_ID"]
 assert os.environ["SESSION_STREAM_HARNESS"] == "codex-cli"
+foreign = {
+    "CLAUDE_NON_INTERACTIVE": "1", "LEARN_UKRAINIAN_PIPELINE": "1", "GEMINI_SESSION": "1", "GROK_AGENT": "1",
+    "SESSION_BOUNDED_RUNNER": str(workspace / "unused-bounded-runner"),
+    "CLAUDE_PROFILE_RESOLVER_SH": str(workspace / "unused-profile-resolver"),
+    "CLAUDE_HANDOFF_IDENTITY_SH": str(workspace / "unused-handoff-identity"),
+}
+assert not set(foreign) & os.environ.keys()
+hook_env = {**os.environ, **foreign, "SESSION_HANDOFF_AGENT": "grok"}
 instruction, = [arg for arg in args if arg.startswith("developer_instructions=")]
 text = json.loads(instruction.split("=", 1)[1])
 assert "Test CTO role marker." in text and "Test CTO pointer marker." in text
@@ -155,18 +164,27 @@ assert ".agents/skills/cto/SKILL.md" in args[-1] and "lu-driver-state render --l
 event = {"session_id": "0180b2f3-38b3-7900-8ff1-11f932f10dea", "source": "startup",
          "model": "gpt-6.3-astra", "hook_event_name": "SessionStart", "cwd": str(workspace)}
 startup, = json.loads((workspace / ".codex/hooks.json").read_text())["hooks"]["SessionStart"][0]["hooks"]
-result = subprocess.run(startup["command"], shell=True, input=json.dumps(event), text=True, capture_output=True, timeout=16)
+result = subprocess.run(startup["command"], shell=True, input=json.dumps(event), text=True,
+                        env=hook_env, capture_output=True, timeout=16)
 assert result.returncode == 0, result.stderr
 context = json.loads(result.stdout)
 assert "CODEX CTO STARTUP VERIFIED" in context.get("hookSpecificOutput", {}).get("additionalContext", ""), context
 event["source"] = "compact"
 compact, = json.loads((workspace / ".codex/hooks.json").read_text())["hooks"]["SessionStart"][1]["hooks"]
-result = subprocess.run(compact["command"], shell=True, input=json.dumps(event), text=True, capture_output=True, timeout=16)
+result = subprocess.run(compact["command"], shell=True, input=json.dumps(event), text=True,
+                        env=hook_env, capture_output=True, timeout=16)
 assert result.returncode == 0 and json.loads(result.stdout)["stopReason"].endswith("missing_exact_stream_or_cto_note")
+inbox = Path(__file__).parent.parent / "installed/agents_extensions/shared/hooks/check-agent-inbox.sh"
+result = subprocess.run(["bash", inbox], input=json.dumps(event), text=True, capture_output=True, timeout=12,
+                        env={**hook_env, "LEARN_UK_HOOK_RECIPIENT": "claude-cto", "LU_INBOX_WORKER": ""})
+assert result.returncode == 2 and "CTO_CODEX_INBOX_REFUSED" in result.stderr, result
 event["hook_event_name"] = "PreToolUse"
 event["tool_name"] = "Read"
 guard, = json.loads((workspace / ".codex/hooks.json").read_text())["hooks"]["PreToolUse"][0]["hooks"]
-result = subprocess.run(guard["command"], shell=True, input=json.dumps(event), text=True, capture_output=True, timeout=36)
+# Another reader already holds the capsule, as parallel native hooks can do.
+with open(os.environ["SESSION_SUPERVISOR_CAPSULE_PATH"], "rb") as capsule:
+    fcntl.flock(capsule, fcntl.LOCK_SH)
+    result = subprocess.run(guard["command"], shell=True, input=json.dumps(event), text=True, capture_output=True, timeout=36)
 assert result.returncode == 0, result.stderr
 event["session_id"] = "0180b2f3-38b3-7900-8ff1-11f932f10deb"
 result = subprocess.run(guard["command"], shell=True, input=json.dumps(event), text=True, capture_output=True, timeout=36)
@@ -238,7 +256,9 @@ print("NATIVE_CTO_STARTED")
             assert store.lease_projection(stream_id) == (claude_lease, "active")
         finally:
             supervisor.close_driver(role=LaunchRole.DRIVER, lease=claude_lease)
-        started = launch()
+        started = launch(CLAUDE_NON_INTERACTIVE="1", LEARN_UKRAINIAN_PIPELINE="1", GEMINI_SESSION="1", GROK_AGENT="1",
+                         SESSION_BOUNDED_RUNNER="unused", CLAUDE_PROFILE_RESOLVER_SH="unused",
+                         CLAUDE_HANDOFF_IDENTITY_SH="unused")
         assert started.returncode == 0 and "NATIVE_CTO_STARTED" in started.stdout, started.stdout + started.stderr
         projection = store.lease_projection(stream_id)
         assert projection is not None and projection[1] == "released"

@@ -9,12 +9,15 @@ _codex_cto_compact_stop() {
   exit 0
 }
 
-if [ "${SESSION_SEAT:-}" = cto ] && [ "${CODEX_SESSION:-0}" = 1 ] && [ -z "${LEARN_UKRAINIAN_DISPATCH_TASK_ID:-}" ]; then
+CTO_COMPACT=0
+if [ "${SESSION_SEAT:-}" = cto ] && [ "${CODEX_SESSION:-0}" = 1 ] && [ -z "${LEARN_UKRAINIAN_DISPATCH_TASK_ID:-}" ] \
+  && { [ "${SESSION_STREAM_HARNESS:-}" = codex-cli ] || [ "${CODEX_COMPACT_SESSION_START:-0}" = 1 ]; }; then
+  CTO_COMPACT=1
   trap 'if [ "$?" -ne 0 ]; then _codex_cto_compact_stop compact_hook_unavailable; fi' EXIT
 fi
 
 # Skip in non-interactive mode
-if [ -n "$CLAUDE_NON_INTERACTIVE" ] || [ -n "$LEARN_UKRAINIAN_PIPELINE" ] || [ -n "$GEMINI_SESSION" ]; then
+if [ "$CTO_COMPACT" = 0 ] && { [ -n "$CLAUDE_NON_INTERACTIVE" ] || [ -n "$LEARN_UKRAINIAN_PIPELINE" ] || [ -n "$GEMINI_SESSION" ]; }; then
   exit 0
 fi
 
@@ -53,7 +56,10 @@ post_compact_bootstrap() {
   context_machinery_bootstrap "${LU_PRODUCT_ROOT:-${CLAUDE_PROJECT_DIR:-}}" || exit 1
   CANONICAL_ROOT=$(context_canonical_root "$PROJECT_DIR" git_common_dir) || exit 1
   BOUNDED_PYTHON="$CONTEXT_PROJECT_PYTHON"
-  BOUNDED_RUNNER="${SESSION_BOUNDED_RUNNER:-$MACHINERY_DIR/lu_machinery/agent_runtime/bounded_command.py}"
+  BOUNDED_RUNNER="$MACHINERY_DIR/lu_machinery/agent_runtime/bounded_command.py"
+  if [ "$CTO_COMPACT" = 0 ]; then
+    BOUNDED_RUNNER="${SESSION_BOUNDED_RUNNER:-$BOUNDED_RUNNER}"
+  fi
 }
 run_bounded() {
   local timeout_seconds="$1"
@@ -87,8 +93,8 @@ emit_context() {
 # Grok (native TUI / build): skip the Claude curriculum in_progress scan entirely
 # (hook audit 2026-08-06). Epic-bound Grok still gets a short reminder; native
 # compaction remains authoritative. Do not run multi-second find/grep over curriculum/.
-if [ -n "${GROK_AGENT:-}" ] || [ "${SESSION_HANDOFF_AGENT:-}" = "grok" ] \
-  || [ "${SESSION_HANDOFF_AGENT:-}" = "grok-build" ]; then
+if [ "$CTO_COMPACT" = 0 ] && { [ -n "${GROK_AGENT:-}" ] || [ "${SESSION_HANDOFF_AGENT:-}" = "grok" ] \
+  || [ "${SESSION_HANDOFF_AGENT:-}" = "grok-build" ]; }; then
   _grok_ctx="KEY REMINDERS (Grok post-compact, thin path):
   - Fleet driver: dispatch with ROUTING_CARD_V1; default code author = Claude (Sonnet 5.5; Opus 5.5 for hard or security work), reviewed by Sol 6.2; Ukrainian content authored by Sol 6.2; use the review-loop Ukrainian profile for independent Sources-backed review by Neon High, Sol or native Opus 5.5; Sol at high is an eligible code worker only when the routing card says why; explicit Luna/Flash bounded routes require a Sol advisory envelope.
   - Heavy atlas compute on VPS (atlas-runner), not the Mac.
@@ -108,22 +114,23 @@ fi
 # exception: hydrate only its exact stream and point at the durable shadow
 # diary instead of scanning every rollover or curriculum artifact.
 POST_COMPACT_AGENT="${SESSION_HANDOFF_AGENT:-}"
-if [ -z "$POST_COMPACT_AGENT" ] \
+if [ "$CTO_COMPACT" = 1 ]; then
+  POST_COMPACT_AGENT=codex
+elif [ -z "$POST_COMPACT_AGENT" ] \
   && { [[ "${0:-}" == *"/.codex/"* ]] || [ -n "${CODEX_THREAD_ID:-}${CODEX_SESSION_ID:-}${CODEX_SESSION:-}" ]; }; then
   POST_COMPACT_AGENT="codex"
 fi
 case "$POST_COMPACT_AGENT" in
   codex|codex-*)
     if [ -z "${SESSION_EPIC:-}" ]; then
+      [ "$CTO_COMPACT" = 0 ] || _codex_cto_compact_stop missing_exact_stream_or_cto_note
       # Native Codex compaction is self-contained for non-driver tasks. This
       # includes explicitly tagged Codex sessions: they must never fall through
       # into the shared Claude-oriented replay below.
       exit 0
     else
       post_compact_bootstrap
-      CTO_COMPACT=0
-      if [ "${SESSION_SEAT:-}" = cto ] && [ "${CODEX_SESSION:-0}" = 1 ]; then
-        CTO_COMPACT=1
+      if [ "$CTO_COMPACT" = 1 ]; then
         if [ "${CODEX_COMPACT_SESSION_START:-0}" != 1 ] \
           || ! CTO_PAYLOAD=$(run_bounded 2 cat) \
           || ! printf '%s' "$CTO_PAYLOAD" | jq -e '.source == "compact"' >/dev/null \

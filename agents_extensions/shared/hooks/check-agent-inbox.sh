@@ -9,8 +9,14 @@
 # PIPELINE GUARD: Skips during build_module / ai_agent_bridge runs
 # to prevent ping-pong between automated pipeline phases.
 
+CODEX_CTO_INBOX=0
+if [ "${SESSION_SEAT:-}" = cto ] && [ "${CODEX_SESSION:-0}" = 1 ] \
+  && [ "${SESSION_STREAM_HARNESS:-}" = codex-cli ] && [ -z "${LEARN_UKRAINIAN_DISPATCH_TASK_ID:-}" ]; then
+  CODEX_CTO_INBOX=1
+fi
+
 # Skip in pipeline/headless mode
-if [ "${GEMINI_SESSION:-}" = "1" ] || [ "${LEARN_UKRAINIAN_PIPELINE:-}" = "1" ]; then
+if [ "$CODEX_CTO_INBOX" = 0 ] && { [ "${GEMINI_SESSION:-}" = "1" ] || [ "${LEARN_UKRAINIAN_PIPELINE:-}" = "1" ]; }; then
   exit 0
 fi
 
@@ -29,7 +35,7 @@ fi
 RECIPIENT_LABEL=$(printf '%s' "$RECIPIENT" | tr '[:lower:]' '[:upper:]')
 INBOX_PYTHON="$CONTEXT_PROJECT_PYTHON"
 INBOX_WORKER="$RECIPIENT"
-if [ "$RECIPIENT" = claude-cto ] && [ "${CODEX_SESSION:-0}" = 1 ]; then
+if [ "$RECIPIENT" = claude-cto ] && [ "$CODEX_CTO_INBOX" = 1 ]; then
   if [ -z "${LU_INBOX_WORKER:-}" ]; then
     printf '%s\n' 'CTO_CODEX_INBOX_REFUSED: missing verified consumer identity.' >&2
     exit 2
