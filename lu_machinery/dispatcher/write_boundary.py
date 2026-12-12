@@ -2211,7 +2211,7 @@ class _Boundary:
         final_restores = [*base_restores, *late_restores]
         protected_reads = [*final_restores, self.base]
         config_excluded, config_projected_parents, config_forbidden = _plan_config_masks(
-            home, base_masks, final_restores, protected_reads
+            home, masks, final_restores, protected_reads
         )
         for path in config_excluded:
             if path not in masks:
