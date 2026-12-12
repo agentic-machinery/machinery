@@ -54,7 +54,7 @@
     <p id="projects-status" class="visually-hidden" aria-live="polite" aria-atomic="true"></p>
     <nav id="project-picker" class="monitor-project-nav" aria-label="Named projects"></nav>
     <details id="project-sources" class="monitor-project-detail" hidden>
-      <summary>Monitor sources</summary>
+      <summary id="project-sources-label">Monitor sources</summary>
       <div id="project-source-readings"></div>
     </details>
     <div id="projects-content">Loading…</div>
@@ -1310,6 +1310,8 @@ function updateProjectSelection(monitor) {
   }
   disclosure.hidden = !selected;
   if (JSON.stringify(projectSourceSelection) !== JSON.stringify(selected ?? null)) {
+    const label = document.getElementById("project-sources-label");
+    if (label) label.textContent = selected ? `Monitor sources for ${selected.name}` : "Monitor sources";
     projectSourceSelection = selected ?? null;
     projectSourceReadings.clear();
     projectSourceRequests = new Set();
