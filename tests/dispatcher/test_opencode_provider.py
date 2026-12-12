@@ -1651,8 +1651,9 @@ def test_openai_dispatch_is_never_offered_to_a_peer(openai_bound, funded, dispat
 
 
 def test_openai_write_boundary_launcher_mounts_only_selected_key_file(spec, openai_bound, tmp_path, monkeypatch):
-    """Defect classes (#2549 AC-01, AC-03): read-only boundary omits the bound key file, exposes opencode
-    auth.json or the other account's key file, leaks the raw key into launcher argv, or allows peer placement."""
+    """Defect classes (#2549 AC-01, AC-03, review F1/F4): read-only boundary omits --openai-api-key or the bound
+    key file, exposes opencode auth.json or the other account's key file, leaks the raw key into launcher argv,
+    leaks --openai-api-key onto saved-login DeepSeek/OpenRouter runs, or allows peer placement or write mode."""
     from lu_machinery.dispatcher import write_boundary
 
     fake_bin = tmp_path / "bin"
@@ -1667,12 +1668,22 @@ def test_openai_write_boundary_launcher_mounts_only_selected_key_file(spec, open
     ro_spec = _openai_spec(spec, account="b", mode="read-only")
     invocation = opencode.build(ro_spec, {"PATH": str(fake_bin), "HOME": str(tmp_path)})
     argv = write_boundary.launcher(ro_spec, invocation, tmp_path / "task.json")
+    assert "--openai-api-key" in argv
     creds = [argv[i + 1] for i, token in enumerate(argv[:-1]) if token == "--credential"]
     assert creds == [str(Path(openai_bound.accounts["b"]["key_file"]).resolve())]
     assert str(fake_auth) not in creds
     assert openai_bound.accounts["a"]["key_file"] not in creds
     for secret in openai_bound.keys.values():
         assert secret not in json.dumps(argv)
+    for other_provider in ("deepseek", "openrouter"):
+        other_spec = replace(spec, provider=other_provider, mode="read-only")
+        other_inv = opencode.build(other_spec, {"PATH": str(fake_bin), "HOME": str(tmp_path)})
+        other_argv = write_boundary.launcher(other_spec, other_inv, tmp_path / "task.json")
+        assert "--openai-api-key" not in other_argv
+        other_creds = [other_argv[i + 1] for i, token in enumerate(other_argv[:-1]) if token == "--credential"]
+        assert other_creds == [str(fake_auth)]
+    with pytest.raises(ValueError, match="OpenAI API boundary launch requires read-only mode"):
+        write_boundary.launcher(_openai_spec(spec, account="b", mode="workspace-write"), invocation, tmp_path / "task.json")
     with pytest.raises(ValueError, match="placement_boundary_unsupported"):
         write_boundary.launcher(
             ro_spec, invocation, tmp_path / "task.json",

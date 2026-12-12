@@ -519,11 +519,13 @@ def launcher(spec, invocation, task_file: Path, draft_fd: int | None = None, *,
         # Fleet delivery. Savant has no host broker, which the grant needs.
         argv.append("--task-artifacts")
     if openai_api:
+        if spec.mode != "read-only":
+            raise ValueError("write_boundary_refused: OpenAI API boundary launch requires read-only mode")
         from lu_machinery.dispatcher.providers import opencode
 
         # Only the selected account's validated key file enters the read-only view (read-only bind), never
         # ~/.local/share/opencode/auth.json or another account's key file.
-        argv += ["--credential", str(opencode.openai_api_key_file(spec.provider))]
+        argv += ["--openai-api-key", "--credential", str(opencode.openai_api_key_file(spec.provider))]
     elif not savant:
         for path in credential_files(spec.agent, invocation.env):
             argv += ["--credential", str(path)]
@@ -1949,6 +1951,7 @@ class _Boundary:
 
             record = task_store.read(self.args.task_id, missing_ok=True) or {}
         opencode = self.args.sources_mcp == "opencode"
+        openai_api = bool(self.args.openai_api_key)
         sources_required = is_ukrainian_content_task(record) if opencode else is_ukrainian_review(record)
         if sources_required and (self.args.sources_mcp is None or self.args.no_sources_relay
                                  or (self.args.sources_mcp == "codex" and self.args.codex_auth is None)):
@@ -1976,7 +1979,7 @@ class _Boundary:
             resolved = Path(os.path.realpath(path)) if path.is_absolute() else path
             # A login directory (credential_files) is bound whole so the CLI's rename-over save lands in it; it
             # must be a directory below HOME, never HOME or anything holding it.
-            login_directory = resolved.is_dir() and resolved != home and resolved.is_relative_to(home)
+            login_directory = (not openai_api) and resolved.is_dir() and resolved != home and resolved.is_relative_to(home)
             if (path.is_symlink() or not (resolved.is_file() or login_directory)
                     or _overlaps(resolved, repository) or _overlaps(resolved, self.worktree)):
                 raise Refused("a credential is not a regular file or a login directory below HOME outside the "
@@ -1993,15 +1996,6 @@ class _Boundary:
                 _write_private(copy / _LOGIN_FILE, original, 0o600)
                 logins[resolved] = (copy, original)
             credentials.append(resolved)
-        if opencode and credentials and self.manifest is None:
-            from lu_machinery.dispatcher.providers.opencode import worktree_escaping_symlink
-
-            try:
-                escaped = worktree_escaping_symlink(self.worktree)
-            except OSError:
-                raise Refused("read-only OpenCode worktree symlink check failed") from None
-            if escaped is not None:
-                raise Refused("read-only OpenCode worktree contains a symlink resolving outside the worktree")
 
         if _under(_interpreter_root(), _MASKED_ROOTS):
             # Those roots stay writable inside, so a worker could move the installation's parent aside and plant
@@ -2017,7 +2011,10 @@ class _Boundary:
         # A snapshot run sees no checkout, worktree or Git metadata at all: its tools read the snapshot only,
         # and the OS view, not just OpenCode's permission rules, keeps everything else out of reach.
         snapshot_only = self.args.snapshot_bytes is not None
-        if not snapshot_only:
+        # Read-only OpenAI API-key runs deny bash and never execute .venv/bin/python; omitting the alias prevents
+        # projecting an escaping symlink into the worktree (F1).
+        link_interpreter = not snapshot_only and not openai_api
+        if link_interpreter:
             try:
                 self.created_interpreter = agy_sandbox._link_interpreter(self.worktree)
             except (OSError, RuntimeError, ValueError) as exc:
@@ -2127,7 +2124,7 @@ class _Boundary:
                 "path": str(config_ro_probe / f".write-boundary-canary-{nonce}"),
                 "expect_any": ["EROFS", "EACCES"],
             })
-        if not snapshot_only:
+        if link_interpreter:
             probes.append({"op": "stat", "path": str(self.worktree / ".venv/bin/python"), "expect_any": ["OK"]})
         if state_context is not None:
             probes.extend([
@@ -2272,6 +2269,17 @@ class _Boundary:
             if sources_required:
                 raise Refused("sources_mcp_unavailable: the Ukrainian review's Sources relay could not start") from exc
         argv += ["--cap-drop", "ALL", "--chdir", SNAPSHOT_INSIDE if snapshot_only else str(self.worktree)]
+        if openai_api:
+            # Verify credential isolation against the final projected worktree after all projection and mount setup
+            # completes and before launching bubblewrap (F1).
+            from lu_machinery.dispatcher.providers.opencode import worktree_escaping_symlink
+
+            try:
+                escaped = worktree_escaping_symlink(self.worktree)
+            except OSError:
+                raise Refused("read-only OpenAI API worktree symlink check failed") from None
+            if escaped is not None:
+                raise Refused("read-only OpenAI API worktree contains a symlink resolving outside the worktree")
 
         networks = github_networks() if placement_launch is None else tuple(self.args.placement_github_network)
         self.egress = AttemptEgress(boundary / "egress.sock", refused_domains=GITHUB_DOMAINS,
@@ -3121,6 +3129,9 @@ def main(argv: list[str]) -> int:
                         "CODEX_HOME that holds only the Sources server")
     parser.add_argument("--sources-mcp", choices=_SOURCES_MCP_ROUTES,
                         help="Sources projection used by the read-only provider (default: none)")
+    parser.add_argument("--openai-api-key", action="store_true",
+                        help="Read-only OpenCode OpenAI API-key launch: omit the worktree .venv alias and refuse "
+                             "escaping symlinks in the final projected worktree (default: false)")
     parser.add_argument("--cursor-build", choices=("any", "legacy"),
                         help="Identify and record the cursor-agent build the provider is; legacy also refuses every "
                         "other build, for a run that can become a review of record (default: no check)")
@@ -3156,6 +3167,11 @@ def main(argv: list[str]) -> int:
         parser.error("--placement-github-network and --placement-state require --placement-launch")
     if args.task_artifacts and (write or args.no_github_relays):
         parser.error("--task-artifacts requires read-only mode and the host broker")
+    if args.openai_api_key and (
+            write or args.placement_launch is not None or args.snapshot_bytes is not None
+            or args.sources_mcp != "opencode" or len(args.credential or ()) != 1):
+        parser.error("--openai-api-key requires read-only --sources-mcp opencode with one --credential "
+                     "and no --placement-launch or --snapshot-bytes")
     if write != (args.draft_patch_fd is not None) or write != bool(args.owned_path) or (
             write and (args.snapshot_bytes is None or args.upload_ceiling is None or not args.no_github_relays
                        or not args.no_sources_relay or args.sources_mcp is not None)):
