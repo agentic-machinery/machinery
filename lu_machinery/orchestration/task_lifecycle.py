@@ -2521,7 +2521,8 @@ def evaluate(payload: Mapping[str, Any], observation: Mapping[str, Any]) -> dict
                 hard.extend(close_due)
     elif goal_reached:
         waiting.append("merged/deployed work is not yet reconciled to an actually closed issue")
-        actions.append("sync evidenced AC checkboxes, then explicitly close the issue")
+        if not github.get("error"):
+            actions.append("sync evidenced AC checkboxes, then explicitly close the issue")
 
     cleanup_ok = (
         not local.get("worktree_present")

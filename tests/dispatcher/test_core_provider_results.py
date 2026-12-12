@@ -15,6 +15,7 @@ from lu_machinery.dispatcher import watchdog, worker
 from lu_machinery.dispatcher.types import Invocation, TaskSpec
 from lu_machinery.telemetry import query
 from tests.dispatcher.conftest import await_file, run_git
+from tests.dispatcher.test_claude_usage_record import settle_claude as settle_claude
 from tests.helpers.product_tree import configured_roots  # noqa: F401
 
 
@@ -453,6 +454,34 @@ def test_provider_capacity_ends_rate_limited(sandbox):
     (sandbox.tasks / f"{record['task_id']}.json").write_text(json.dumps(record), encoding="utf-8")
     record = sandbox.settle(sandbox.dispatch("capacity-dirty", "--mode", "workspace-write"), expected=1)
     assert record["status"] == "rate_limited"
+
+
+@pytest.mark.parametrize("placed", [False, True])
+def test_worker_persists_typed_provider_refusal_at_settlement(settle_claude, tmp_path, placed):
+    """Defect: local or placed settlement loses the parser's typed provider refusal."""
+    usage = dict.fromkeys(("input_tokens", "output_tokens", "cache_read_input_tokens", "cache_creation_input_tokens"), 0)
+    events = [
+        {"type": "assistant", "parent_tool_use_id": None, "error": "billing_error",
+         "message": {"model": "<synthetic>", "content": []}},
+        {"type": "result", "subtype": "success", "is_error": True, "api_error_status": 400, "usage": usage},
+    ]
+    if placed:
+        run = Mock()
+        run.imported_output.side_effect = lambda _, name: (
+            "\n".join(map(json.dumps, events)).encode() if name == "stdout" else None
+        )
+        child = Mock(n=1, returncode=1)
+        spec = TaskSpec("placed-refusal", "claude", "claude-opus-5-5", None, "read-only", tmp_path,
+                        tmp_path / "prompt", tmp_path / "result")
+        record = {}
+        worker._settle_placed_provider(run, spec, record, child, tmp_path / "stdout", tmp_path / "stderr", None)
+        assert run.abandon.call_args.args[0] == "failed"
+    else:
+        record = settle_claude(events)
+        assert record["status"] == "failed", record["error"]
+    assert record["resolved_model_known"] is False
+    assert record["provider_terminal_error_code"] == "billing_error"
+    assert {key: record["usage"][key] for key in usage} == usage
 
 
 def test_provider_capacity_is_rate_limited_when_an_output_schema_is_bound(sandbox):

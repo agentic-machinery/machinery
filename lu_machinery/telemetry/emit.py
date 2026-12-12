@@ -382,6 +382,12 @@ def _field_ok(name: str, value: object) -> bool:
         return isinstance(value, str) and bool(_SETTLE_CAUSE.fullmatch(value))
     if name == "timeout_code":
         return isinstance(value, str) and value in _TIMEOUT_CODES
+    if name == "codex_exec_rejection_reasons":
+        from lu_machinery.dispatcher.providers.codex import EXEC_REJECTION_REASONS
+
+        return (isinstance(value, list) and 1 <= len(value) <= len(EXEC_REJECTION_REASONS)
+                and all(isinstance(item, str) and item in EXEC_REJECTION_REASONS for item in value)
+                and len(set(value)) == len(value))
     if name == "delegated_children":
         return (isinstance(value, list) and 1 <= len(value) <= MAX_GROUP_LINKS and len(set(value)) == len(value)
                 and all(isinstance(item, str) and _TASK_ID.match(item) for item in value))
@@ -528,7 +534,8 @@ def _claude_request_fields(record: Mapping[str, Any]) -> dict[str, Any]:
 _SETTLEMENT_OPTIONAL = ("never_started_reason", "agent", "model", "effort", "mode", "repo", "duration_s", "pr", "ticket",
                         "pinned_head", "trace_id", "span_id", *_SETTLEMENT_TIMES, "parent_task_id", "parent_run_nonce",
                         "delivery_prs", "opened_prs", "pr_source", "requested_task_id", "delegated_children",
-                        "settle_cause", "timeout_code", "review_author_span_id", *CLAUDE_REQUEST_FIELDS, "invalid_fields")
+                        "settle_cause", "timeout_code", "codex_exec_rejection_reasons", "review_author_span_id",
+                        *CLAUDE_REQUEST_FIELDS, "invalid_fields")
 # Required and optional members of each event type. A required member is present and never null; an optional
 # one may be absent or null.
 _SCHEMAS: dict[str, tuple[tuple[str, ...], tuple[str, ...]]] = {
@@ -704,6 +711,8 @@ def settlement_event(record: Mapping[str, Any], *, now: datetime | None = None,
             value = _settlement_timeout_code(record)
             if value is None:
                 continue
+        if name == "codex_exec_rejection_reasons" and (record.get("agent") != "codex" or value is None):
+            continue
         if name == "review_author_span_id":
             value = (_review_author_span_id(record, event["visibility"])
                      if event["pr_source"] == "dispatched" else None)

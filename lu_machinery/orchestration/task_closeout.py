@@ -1290,6 +1290,12 @@ def cmd_reconcile(args: argparse.Namespace) -> int:
         observation = adapter.observe(
             ledger, now=now, branch=args.branch, worktree=args.worktree
         )
+        github = observation["github"]
+        if not args.observation_file and not github.get("error") and github["pr"].get("state") == "MERGED":
+            try:
+                ledger, _ = adapter.merged_run_evidence(ledger, observation, now=now)
+            except task_lifecycle.LifecycleError as exc:
+                github["error"] = str(exc)
         ledger, receipt, replayed = task_lifecycle.reconcile(ledger, observation, now=now)
         return _write_and_print(
             path,
@@ -1462,7 +1468,13 @@ Related: task-lifecycle-closeout.md; takeover skill; #12844.
     evidence.add_argument("--summary", required=True, help='Evidence or remaining-scope description; remaining-scope defaults to empty.')
     evidence.add_argument("--url", help='Public supporting evidence URL; default omitted.')
     evidence.add_argument("--commit", help='Exact evidence commit SHA; default omitted.')
-    evidence.add_argument("--details", help="JSON object; review evidence records model families and verdict.")
+    evidence.add_argument(
+        "--details",
+        help=(
+            "JSON object. For merged closeout, test and CI rows must use the exact merge-group job --url "
+            'and a nonempty "step_names" list of successful criterion steps. Review rows record model families and verdict.'
+        ),
+    )
     evidence.add_argument("--now", help='UTC observation timestamp in ISO 8601; defaults to current UTC.')
     evidence.set_defaults(func=cmd_evidence)
 
@@ -1490,7 +1502,9 @@ Related: task-lifecycle-closeout.md; takeover skill; #12844.
     remaining.add_argument("--now", help='UTC observation timestamp in ISO 8601; defaults to current UTC.')
     remaining.set_defaults(func=cmd_remaining_scope)
 
-    reconcile = sub.add_parser("reconcile", help="Read GitHub/Git authority and append an idempotent receipt.")
+    reconcile = sub.add_parser(
+        "reconcile", help="Read GitHub/Git authority, including execution for merged PRs, and append an idempotent receipt.",
+    )
     reconcile.add_argument("--state-file", required=True, help='Lifecycle JSON ledger path; init defaults to the canonical shared issue path.')
     reconcile.add_argument("--branch", help='Exact implementation branch name; default inferred by the adapter.')
     reconcile.add_argument("--worktree", help='Implementation worktree path; default inferred by the adapter.')

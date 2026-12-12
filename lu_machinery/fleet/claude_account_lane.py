@@ -32,7 +32,7 @@ The routing-budget ``claude`` lane row is the Monitor host's default account
 (``a``). Another account is read from its ``claude_accounts`` row instead. The
 account view keeps the lane row's route facts, which no account owns
 (``SHARED_ROUTE_FACT_KEYS``): spawn-phase lane health (one streak over every
-account's claude tasks, so start-up, sandbox and CLI faults), route
+account's coding tasks, so start-up, sandbox and CLI faults), route
 eligibility, the route circuit, the review scheduler's concurrency state, and
 the runtime outcome counts. It drops everything that is one account's meter:
 the default account's usage windows, pace, credit, login and probe state, the
@@ -42,7 +42,7 @@ account's quota event, but runtime usage records carry no account label, so a
 rate-limit cluster cannot be attributed to an account; it is reported as
 unattributed evidence and never becomes another account's capacity verdict.
 An unresolved account's meter reads as unknown, and no claude seat is
-selected on it.
+selected on it. Formal-review health is bound to the account that ran the review.
 """
 
 from __future__ import annotations
@@ -58,6 +58,8 @@ from dataclasses import dataclass
 from typing import Any, NoReturn
 
 CLAUDE_LANE = "claude"
+CLAUDE_FORMAL_REVIEW_HEALTH = "claude_formal_review_health"
+FORMAL_REVIEW_HEALTH_FIELDS = ("formal_review_healthy", "formal_review_consecutive_failures")
 # The reserved entry of a bound snapshot that carries a claude meter: its account label, evidence and
 # meter seal. It survives ``dict(view)``, ``{**view}`` and a JSON round trip, so such a copy is bound
 # again only unaltered and only as its own account (#10770).
@@ -69,7 +71,8 @@ BINDING_KEY = "claude_account_binding"
 # are its raw payload's own and carry none; readers take a record's fields by name, so it is never displayed.
 STAMP_KEY = "claude_account_stamp"
 # The top-level fields that carry a Claude account's meter.
-METER_FIELDS = frozenset({"agents", "claude_accounts", "ranked_by_headroom", "preferred_claude_account"})
+METER_FIELDS = frozenset({"agents", "claude_accounts", "ranked_by_headroom", "preferred_claude_account",
+                          CLAUDE_FORMAL_REVIEW_HEALTH})
 # An ``agents`` key denoting a Claude seat's meter: ``claude``, a ``claude-<model>`` or other ``claude-<seat>``
 # key, a ``claude:<account>`` key, or the ``anthropic`` family key the reviewer scheduler also searches.
 _CLAUDE_LANE_KEY = re.compile(r"claude(?:$|[^a-z0-9])|anthropic$")
@@ -347,8 +350,8 @@ def _meter_seal(label: str | None, evidence: Mapping[str, Any], data: Mapping[st
     """The keyed digest of ``label``, ``evidence`` and every claude meter in ``data``.
 
     The meter is every ``agents`` record of a Claude seat (canonical or alias), the
-    claude rows of ``ranked_by_headroom``, ``claude_accounts`` and
-    ``preferred_claude_account``. Another top-level field (a decision's
+    claude rows of ``ranked_by_headroom``, account data, and formal-review health.
+    Another top-level field (a decision's
     ``review_capacity_exclusions``) or another lane's record is not part of it.
     """
     agents = data.get("agents")
@@ -367,7 +370,7 @@ def _meter_seal(label: str | None, evidence: Mapping[str, Any], data: Mapping[st
         ]
         if isinstance(ranked, list | tuple)
         else ranked,
-        **{field: data[field] for field in ("claude_accounts", "preferred_claude_account") if field in data},
+        **{field: data[field] for field in METER_FIELDS - {"agents", "ranked_by_headroom"} if field in data},
     }
     material = json.dumps(
         _material({"label": label, "evidence": evidence, "meter": meter}),
@@ -564,6 +567,8 @@ def route_facts(lane_row: Any) -> dict[str, Any]:
     """The lane row's route facts with every account meter field removed."""
     lane = lane_row if isinstance(lane_row, Mapping) else {}
     route = {key: lane[key] for key in SHARED_ROUTE_FACT_KEYS if key in lane}
+    if "health" in route:
+        route["health"] = _without(route["health"], frozenset(FORMAL_REVIEW_HEALTH_FIELDS))
     if "runtime" in route:
         route["runtime"] = _without(route["runtime"], ACCOUNT_RATE_LIMIT_FIELDS)
     if "scheduler" in route:
@@ -672,6 +677,8 @@ def _ranked_row(item: Any, record: Mapping[str, Any] | None, label: str | None) 
         return item
     lane = record or {}
     meter = {key: lane.get(key) for key in RANKED_METER_KEYS}
+    if "health" in lane:
+        meter["health"] = lane["health"]
     return _stamped({**item, **meter, "status": lane.get("status", "unknown")}, label)
 
 
@@ -726,6 +733,7 @@ def select_account(payload: Mapping[str, Any], *, account: ClaudeAccount) -> tup
         return _rebind_copy(payload, account)
     data = dict(payload)
     data.pop("preferred_claude_account", None)
+    review_health_by_account = data.pop(CLAUDE_FORMAL_REVIEW_HEALTH, None)
     if "claude_accounts" in data:
         rows = data["claude_accounts"]
         row_key = f"claude:{account.label}"
@@ -763,6 +771,15 @@ def select_account(payload: Mapping[str, Any], *, account: ClaudeAccount) -> tup
             rows.get(row_key) if isinstance(rows, Mapping) else None, lane_row,
             pool_pace={"pool": row_key, **pace} if isinstance(pace, Mapping) else None,
         )
+        review_health = (
+            review_health_by_account.get(row_key) if isinstance(review_health_by_account, Mapping) else None
+        )
+        if isinstance(review_health, Mapping):
+            shared = view.get("health")
+            view["health"] = {
+                **(shared if isinstance(shared, Mapping) else {}),
+                **{key: review_health[key] for key in FORMAL_REVIEW_HEALTH_FIELDS if key in review_health},
+            }
         evidence = {
             "label": account.label,
             "meter": f"claude_accounts.{row_key}",

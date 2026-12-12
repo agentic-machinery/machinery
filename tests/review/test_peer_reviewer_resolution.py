@@ -10,7 +10,8 @@ from lu_machinery.fleet_comms import peer_relay
 from lu_machinery.review import closeout_cli
 
 
-def test_placed_pr_resolution_uses_the_authority_reply(tmp_path, monkeypatch, capsys):
+@pytest.mark.parametrize("browser", [False, True])
+def test_placed_pr_resolution_uses_the_authority_reply(tmp_path, monkeypatch, capsys, browser):
     """Defect class: a placed author resolves against absent peer routing state."""
     state = tmp_path / "review.json"
     head = "b" * 40
@@ -29,13 +30,16 @@ def test_placed_pr_resolution_uses_the_authority_reply(tmp_path, monkeypatch, ca
 
     def ssh(alias, request, body):
         assert alias == "test-authority"
+        request = peer_relay.parse_request(json.dumps(request))
         assert request["verb"] == "review-resolve" and request["head"] == head and request["pr"] == 17
+        assert request.get("required_capability") == (["browser"] if browser else None)
         return subprocess.CompletedProcess([], 0, json.dumps(result).encode(), b"")
 
     monkeypatch.setattr(peer_relay, "_ssh", ssh)
     assert closeout_cli.main([
         "--state-file", str(state), "resolve-reviewer", "--author-model", "gpt-6.2-sol",
         "--review-profile", "infra", "--risk", "critical", "--repository", "example/machinery",
+        *(["--required-capability", "browser"] if browser else []),
     ]) == 0
     assert json.loads(capsys.readouterr().out) == result
     assert json.loads(state.read_text(encoding="utf-8"))["resolved_reviewer"] == result
@@ -54,6 +58,7 @@ def test_authority_requires_fresh_routing_before_returning_a_seat(tmp_path, monk
 
     def run_main(args):
         path = args[1]
+        assert "--required-capability=browser" in args
         with open(path, encoding="utf-8") as file:
             state = json.load(file)
         assert state["target"]["head_sha"] == head
@@ -67,10 +72,23 @@ def test_authority_requires_fresh_routing_before_returning_a_seat(tmp_path, monk
 
     monkeypatch.setattr(closeout_cli, "resolve_review_target", resolve_target)
     monkeypatch.setattr(closeout_cli, "main", run_main)
-    code, result = closeout_cli.resolve_placed_pr("machinery", "example/machinery", 17, head, "gpt-6.2-sol", {})
+    code, result = closeout_cli.resolve_placed_pr(
+        "machinery", "example/machinery", 17, head, "gpt-6.2-sol", {"required_capability": ["browser"]},
+    )
     if freshness == "fresh":
         assert code == 0
         assert result["selected"] == {"name": "authority-seat", "invocation": "dispatch --agent agy"}
     else:
         assert code == 1
         assert result["selected"] is None and result["reason_code"] == "relay_review_routing_unavailable"
+
+
+@pytest.mark.parametrize("capabilities", ["browser", ["--browser"]])
+def test_placed_resolution_refuses_malformed_capability_fields(capabilities):
+    """Defect class: malformed optional relay fields reach the authority's resolver."""
+    request = {
+        "verb": "review-resolve", "task": "placed-writer", "nonce": "a" * 32, "head": "b" * 40,
+        "required_capability": capabilities,
+    }
+    with pytest.raises(peer_relay.Refused, match="relay_request_invalid"):
+        peer_relay.parse_request(json.dumps(request))
