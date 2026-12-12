@@ -3719,6 +3719,10 @@ def supervise(path: Path, options: dict | None = None, hard_timeout: float | Non
             )
         if record["provider_terminal_failure"]:
             record.update(provider_terminal_status="failed", provider_terminal_error=error)
+            # Usage and attestation describe the final attempt only. A refusal on
+            # a correction cannot prove the original review never ran.
+            if parsed.provider_terminal_error_code is not None and not (continuations or correction_launches):
+                record["provider_terminal_error_code"] = parsed.provider_terminal_error_code
         validate = status == "done" or (spec.mode == "workspace-write" and record["provider_terminal_failure"])
         if validate and schema is not None and (spec.agent != "agy" or record["provider_terminal_failure"]):
             from lu_machinery.agent_runtime.adapters._output_schema import (

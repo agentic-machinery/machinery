@@ -455,6 +455,26 @@ def test_provider_capacity_ends_rate_limited(sandbox):
     assert record["status"] == "rate_limited"
 
 
+def test_worker_persists_typed_provider_refusal_at_settlement(sandbox):
+    """Defect: the generic exit error overwrites the parser's typed provider refusal."""
+    stub = sandbox.repo / "lu_machinery/dispatcher/providers/codex.py"
+    stub.write_text(stub.read_text() + """
+from lu_machinery.dispatcher.providers.claude import parse as parse_claude
+
+def parse(stdout, stderr, returncode, final_text, output_schema=None):
+    events = [
+        {"type": "assistant", "parent_tool_use_id": None, "error": "billing_error",
+         "message": {"model": "<synthetic>", "content": []}},
+        {"type": "result", "subtype": "success", "is_error": True, "api_error_status": 400},
+    ]
+    return parse_claude("\\n".join(map(json.dumps, events)), stderr, returncode, final_text, output_schema)
+""")
+    record = sandbox.settle(sandbox.dispatch("fail"), expected=1)
+    assert record["status"] == "failed"
+    assert record["resolved_model_known"] is False
+    assert record["provider_terminal_error_code"] == "billing_error"
+
+
 def test_provider_capacity_is_rate_limited_when_an_output_schema_is_bound(sandbox):
     schema = sandbox.repo / "schema.json"
     schema.write_text('{"type":"object","required":["verdict"]}')

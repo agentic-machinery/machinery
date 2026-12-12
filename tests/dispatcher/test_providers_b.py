@@ -765,6 +765,23 @@ def test_claude_529_result_is_rate_limited_and_other_errors_stay_failed():
         assert (other.rate_limited, other.error) == (False, "claude: exited with status 1")
 
 
+@pytest.mark.parametrize(("http_status", "synthetic_error", "expected"), [
+    (400, "billing_error", "billing_error"),
+    (400, "invalid_request", None),
+    (429, None, "rate_limit_error"),
+    (500, "billing_error", None),
+])
+def test_claude_failure_preserves_only_structured_terminal_refusal(http_status, synthetic_error, expected):
+    """Defect: settlement loses the provider's refusal type or infers billing from free text."""
+    assistant = json.dumps({
+        "type": "assistant", "parent_tool_use_id": None, "error": synthetic_error,
+        "message": {"model": "<synthetic>", "content": [{"type": "text", "text": "Credit balance is too low"}]},
+    })
+    terminal = _claude_result(api_error_status=http_status, result="Credit balance is too low")
+    parsed = load("claude").parse(f"{assistant}\n{terminal}", "", 1, None)
+    assert parsed.provider_terminal_error_code == expected
+
+
 def test_claude_too_deep_stream_line_is_refused_as_invalid_json():
     """Defect class: a bare json.loads accepts a 600-deep stream line (CPython 3.12 and 3.14 alike)."""
     deep_line = '{"type":"assistant","message":' + "[" * 599 + "]" * 599 + "}"

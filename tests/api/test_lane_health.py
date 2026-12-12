@@ -18,6 +18,8 @@ from lu_machinery.api.lane_health import (
     sanitize_error_excerpt,
     scan_lane_health,
 )
+from lu_machinery.fleet.claude_account_lane import account_from_record
+from lu_machinery.review.reviewer_resolver import ResolverInputs, evaluate_candidate, review_candidates
 from lu_machinery.telemetry.cost_report import CostRecord
 
 
@@ -701,3 +703,69 @@ def test_agy_gemini_formal_review_streak_is_kept_per_agy_account(monkeypatch, tm
     a_health, b_health = published()
     assert a_health["formal_review_healthy"] is True and a_health["formal_review_consecutive_failures"] == 0
     assert b_health == {"formal_review_healthy": False, "formal_review_consecutive_failures": 2}
+
+
+_ZERO_CLAUDE_TOKENS = dict.fromkeys(
+    ("input_tokens", "output_tokens", "cache_read_input_tokens", "cache_creation_input_tokens"), 0,
+)
+
+
+def _settle_claude_review(tmp_path, ago, **overrides):
+    task = {
+        "task_id": f"review-{ago}", "schema_version": 2, "agent": "claude", "model": "claude-opus-5-5",
+        "started_at": (datetime.now(UTC) - timedelta(minutes=ago)).isoformat(),
+        "status": "failed", "returncode": 1, "duration_s": 12,
+        "require_review_verdict": True, "review_profile": "infra",
+        "claude_account": "szb", "usage": _ZERO_CLAUDE_TOKENS,
+        "resolved_model_known": False, "resolved_model": "unknown",
+        **overrides,
+    }
+    (tmp_path / f"review-{ago}.json").write_text(json.dumps(task), encoding="utf-8")
+
+
+def _claude_review_result(monkeypatch, tmp_path, account):
+    budget_path = _configure_test_budgets(monkeypatch, tmp_path, [])
+    monkeypatch.setattr(state_router, "claude_account_routing_fields", dict)
+    budget = state_router.compute_routing_budget(
+        datetime.now(UTC), budget_config_path=budget_path, tasks_dir=tmp_path,
+        project_root=tmp_path, curriculum_root=tmp_path, batch_state_dir=tmp_path,
+    )
+    return evaluate_candidate(
+        review_candidates()["claude-opus-5-5"],
+        ResolverInputs(
+            author_model="gpt-6.2-sol", risk="critical", review_profile="infra",
+            routing_snapshot=state_router._public_routing_budget(budget),
+            claude_account=account_from_record({"claude_account": account}, agent="claude"),
+            structural=True,
+        ),
+    )
+
+
+@pytest.mark.parametrize("code", ["billing_error", "rate_limit_error", "overloaded_error"])
+def test_pre_model_provider_refusal_is_invisible_to_review_streak(monkeypatch, tmp_path, code):
+    """Two typed refusals with zero usage and no attested model cannot exclude the same reviewer."""
+    for ago in (2, 1):
+        _settle_claude_review(tmp_path, ago, provider_terminal_error_code=code)
+    assert _claude_review_result(monkeypatch, tmp_path, "szb").status == "eligible"
+
+
+def test_short_formal_review_failures_cannot_exclude_another_claude_account(monkeypatch, tmp_path):
+    """Historical untyped failures still trip their own circuit, even when both were short."""
+    for ago in (2, 1):
+        _settle_claude_review(tmp_path, ago)
+    assert _claude_review_result(monkeypatch, tmp_path, "kk").status == "eligible"
+    assert _claude_review_result(monkeypatch, tmp_path, "szb").reason == "formal_review_failure_streak"
+
+
+@pytest.mark.parametrize("evidence", [
+    {"usage": {**_ZERO_CLAUDE_TOKENS, "cache_read_input_tokens": 1}},
+    {"resolved_model_known": True, "resolved_model": "claude-opus-5-5"},
+    {"usage": {}},
+    {"usage": {**_ZERO_CLAUDE_TOKENS, "output_tokens": False}},
+])
+def test_provider_refusal_code_requires_proof_no_model_ran(monkeypatch, tmp_path, evidence):
+    """A refusal code alone must not hide an executed review or a failure with missing evidence."""
+    for ago in (3, 2):
+        _settle_claude_review(tmp_path, ago, provider_terminal_error_code="billing_error", **evidence)
+    _settle_claude_review(tmp_path, 1, status="done", claude_account="kk")
+    assert _claude_review_result(monkeypatch, tmp_path, "szb").reason == "formal_review_failure_streak"

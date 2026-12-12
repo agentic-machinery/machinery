@@ -14,7 +14,7 @@ from lu_machinery.common.jsonl import jsonl_lines
 from lu_machinery.common.repo_root import product_root
 from lu_machinery.dispatcher.providers import is_ukrainian_content_task
 from lu_machinery.dispatcher.providers.stream_json import SOURCES_SERVER, one_model
-from lu_machinery.dispatcher.types import Invocation, ParsedResult, TaskSpec
+from lu_machinery.dispatcher.types import ClaudeProviderRefusal, Invocation, ParsedResult, TaskSpec
 from lu_machinery.dispatcher.write_boundary import PLACEMENT_HOST_CONTEXT_ENV, sources_command
 from lu_machinery.lib import rules_core
 
@@ -296,6 +296,7 @@ def parse(
 ) -> ParsedResult:
     result, error, overloaded = {}, None, False
     stream_clean, terminals = True, 0
+    synthetic_billing_error = False
     models: set[str] = set()
     final: list[tuple[object, list[str]]] = []  # (message id, text blocks) of each message after the last tool call
     # Runtime evidence for Ukrainian reviews: Sources tool calls whose result came back without error.
@@ -330,6 +331,9 @@ def parse(
                 model = message.get("model") if isinstance(message, dict) else None
                 if model != "<synthetic>":
                     models.add(_reported_model(model))
+                synthetic_billing_error = (
+                    model == "<synthetic>" and event.get("error") == ClaudeProviderRefusal.BILLING
+                )
             _final_turn(event, final)
             for item in _content(event):
                 name, call_id, result_id = item.get("name"), item.get("id"), item.get("tool_use_id")
@@ -366,9 +370,19 @@ def parse(
     resolved_model = one_model(models) if stream_clean and terminals == 1 else None
     if not resolved_model or resolved_model not in _usage_models(result):
         resolved_model = None
+    error_code = None
+    if stream_clean and terminals == 1 and result.get("is_error") is True:
+        match result.get("api_error_status"):
+            case 400 if synthetic_billing_error:
+                error_code = ClaudeProviderRefusal.BILLING
+            case 429:
+                error_code = ClaudeProviderRefusal.RATE_LIMIT
+            case 529:
+                error_code = ClaudeProviderRefusal.OVERLOADED
     return ParsedResult(
         text, usage if isinstance(usage, dict) else None, error or (None if text else "claude: missing final text"),
         resolved_model=resolved_model, sources_mcp_call_count=len(sources_calls & completed),
+        provider_terminal_error_code=error_code,
     )
 
 
