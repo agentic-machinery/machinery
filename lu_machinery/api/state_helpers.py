@@ -532,7 +532,9 @@ async def cache_read_swr(  # noqa: UP047 — ruff pyflakes lacks PEP 695 type-pa
         stored = cache_get_stored(key)
         if stored is not None and stored[1] >= ttl + DEMAND_WINDOW_S:
             # This read starts or joins the refresh itself; nothing more to queue.
-            dormant = await asyncio.to_thread(_dormant_read, key, ttl, guarded)
+            dormant = await asyncio.to_thread(
+                cache_get_or_refresh, key, ttl, guarded, wait_s=SWR_DORMANT_READ_WAIT_S,
+            )
             if dormant is not None:
                 return dormant[0], dormant[1], True  # type: ignore[return-value]
             stored = None
@@ -545,12 +547,6 @@ async def cache_read_swr(  # noqa: UP047 — ruff pyflakes lacks PEP 695 type-pa
     if stored[1] >= ttl:
         _queue_swr_refresh(key, ttl, guarded)
     return stored[0], stored[1], True  # type: ignore[return-value]
-
-
-def _dormant_read(key: str, ttl: float, compute: Callable[[], object]) -> tuple[object, float] | None:
-    """The dormant SWR read: a planned wait, so it does not count as a slow request."""
-    with planned_wait():
-        return cache_get_or_refresh(key, ttl, compute, wait_s=SWR_DORMANT_READ_WAIT_S)
 
 
 def reports_failure(value: object) -> bool:
@@ -645,6 +641,7 @@ def cache_get_or_refresh(key: str, ttl: float, compute: Callable[[], object], *,
     returned with its real age (stale-while-revalidate); with no previous value
     a running flight returns ``None`` so the caller can report a warming state,
     and a failed flight raises. The flight keeps running and stores its result.
+    Only the bounded wait for the flight is excluded from slow-request timing.
     """
     stored = cache_get_stored(key)
     if stored is not None and stored[1] < ttl:
@@ -661,7 +658,8 @@ def cache_get_or_refresh(key: str, ttl: float, compute: Callable[[], object], *,
 
         threading.Thread(target=_lead, name="status-cache-refresh", daemon=True).start()
     try:
-        return fut.result(timeout=wait_s), 0.0
+        with planned_wait():
+            return fut.result(timeout=wait_s), 0.0
     except TimeoutError:
         # Re-read so the age includes the wait (or the flight finished just now).
         return cache_get_stored(key)
