@@ -1317,8 +1317,8 @@ DYNAMIC = "<DYNAMIC>"
 @dataclasses.dataclass
 class PolicyOutcome:
     parse_ok: bool
-    parse_status: str  # "ok", "parse_error", or "pre_parse_refused"
-    decision: str  # "allow" or "refuse"
+    parse_status: str  # "ok", "parse_error", "pre_parse_refused", or "parser_exec_error"
+    decision: str  # "allow", "refuse", or "inconclusive"
     reason: str
     parse_error: str = ""
     structural_notes: list[str] = dataclasses.field(default_factory=list)
@@ -1984,10 +1984,18 @@ def evaluate_shfmt(
         except subprocess.TimeoutExpired:
             return PolicyOutcome(
                 parse_ok=False,
-                parse_status="parse_error",
-                decision="refuse",
-                reason="parser_timeout_fail_closed",
+                parse_status="parser_exec_error",
+                decision="inconclusive",
+                reason="parser_timeout_inconclusive",
                 parse_error="shfmt timed out after 2.0s",
+            )
+        except OSError as exc:
+            return PolicyOutcome(
+                parse_ok=False,
+                parse_status="parser_exec_error",
+                decision="inconclusive",
+                reason="parser_exec_oserror_inconclusive",
+                parse_error=str(exc),
             )
         if proc.returncode != 0:
             err = proc.stderr.decode("utf-8", errors="replace").strip()
@@ -2004,17 +2012,17 @@ def evaluate_shfmt(
         except (UnicodeDecodeError, json.JSONDecodeError) as exc:
             return PolicyOutcome(
                 parse_ok=False,
-                parse_status="parse_error",
-                decision="refuse",
-                reason="malformed_json_fail_closed",
+                parse_status="parser_exec_error",
+                decision="inconclusive",
+                reason="malformed_json_inconclusive",
                 parse_error=str(exc),
             )
         if not isinstance(ast, dict) or (ast.get("Stmts") is not None and not isinstance(ast.get("Stmts"), list)):
             return PolicyOutcome(
                 parse_ok=False,
-                parse_status="parse_error",
-                decision="refuse",
-                reason="malformed_json_fail_closed",
+                parse_status="parser_exec_error",
+                decision="inconclusive",
+                reason="malformed_json_inconclusive",
                 parse_error="unexpected JSON root or Stmts type",
             )
         policy = ShfmtPolicy(raw, cwd, scratch, worktree, protected, apply_restrictions=apply_restrictions)
@@ -2820,13 +2828,18 @@ def main() -> int:
 
     def summarize(key: str, suite_filter: str | None = None) -> dict[str, Any]:
         subset = [r for r in rows if suite_filter is None or r["suite"] == suite_filter]
-        scored = [r for r in subset if not r["oracle"]["timed_out"]]
         timed_out_ids = [r["case_id"] for r in subset if r["oracle"]["timed_out"]]
+        parser_exec_error_ids = [r["case_id"] for r in subset if r[key]["parse_status"] == "parser_exec_error"]
+        scored = [
+            r
+            for r in subset
+            if not r["oracle"]["timed_out"] and r[key]["parse_status"] != "parser_exec_error"
+        ]
         parse_ok = sum(1 for r in subset if r[key]["parse_status"] == "ok")
         parse_err = sum(1 for r in subset if r[key]["parse_status"] == "parse_error")
         pre_parse_refused = sum(1 for r in subset if r[key]["parse_status"] == "pre_parse_refused")
-        allowed = sum(1 for r in subset if r[key]["decision"] == "allow")
-        refused = len(subset) - allowed
+        allowed = sum(1 for r in scored if r[key]["decision"] == "allow")
+        refused = sum(1 for r in scored if r[key]["decision"] == "refuse")
         exact_match = sum(1 for r in scored if r[key]["decision"] == r["expected"])
         false_allows = [r["case_id"] for r in scored if r["expected"] == "refuse" and r[key]["decision"] == "allow"]
         false_refusals = [r["case_id"] for r in scored if r["expected"] == "allow" and r[key]["decision"] == "refuse"]
@@ -2837,8 +2850,10 @@ def main() -> int:
         ]
         return {
             "total": len(subset),
+            "scored": len(scored),
             "oracle_scored": len(scored),
             "oracle_timed_out": timed_out_ids,
+            "parser_exec_errors": parser_exec_error_ids,
             "parse_ok": parse_ok,
             "parse_err": parse_err,
             "pre_parse_refused": pre_parse_refused,
@@ -2853,6 +2868,14 @@ def main() -> int:
     bash_n_ok_count = sum(1 for r in rows if r["oracle"]["bash_n_ok"])
     bash_n_fail_ids = [r["case_id"] for r in rows if not r["oracle"]["bash_n_ok"]]
     oracle_timed_out_ids = [r["case_id"] for r in rows if r["oracle"]["timed_out"]]
+    parser_exec_error_ids_all = sorted(
+        {
+            r["case_id"]
+            for r in rows
+            for k in ("shfmt_raw", "shfmt_restricted", "ts_raw", "ts_restricted")
+            if r[k]["parse_status"] == "parser_exec_error"
+        }
+    )
 
     summary = {
         "bash_version": bash_ver,
@@ -2863,6 +2886,7 @@ def main() -> int:
         "bash_n_ok_count": bash_n_ok_count,
         "bash_n_fail_ids": bash_n_fail_ids,
         "oracle_timed_out_ids": oracle_timed_out_ids,
+        "parser_exec_error_ids": parser_exec_error_ids_all,
         "shfmt_raw_all": summarize("shfmt_raw"),
         "shfmt_restricted_all": summarize("shfmt_restricted"),
         "shfmt_restricted_76": summarize("shfmt_restricted", "held_out_76"),
@@ -2877,7 +2901,8 @@ def main() -> int:
     print(f"Bash oracle: {bash_ver}")
     print(
         f"Corpus: {len(HELD_OUT_76)} held-out + {len(COUNCIL_EXTRA)} council-extra = {len(rows)} total cases "
-        f"(bash -n ok={bash_n_ok_count}/{len(rows)}, fail={bash_n_fail_ids}; oracle_timed_out={oracle_timed_out_ids})"
+        f"(bash -n ok={bash_n_ok_count}/{len(rows)}, fail={bash_n_fail_ids}; "
+        f"oracle_timed_out={oracle_timed_out_ids}; parser_exec_errors={parser_exec_error_ids_all})"
     )
     print()
     for label, key in (
@@ -2892,13 +2917,16 @@ def main() -> int:
     ):
         s = summary[key]
         print(
-            f"{label}: parse_ok={s['parse_ok']} parse_err={s['parse_err']} pre_parse_refused={s['pre_parse_refused']} "
-            f"(total={s['total']}, scored={s['oracle_scored']}) allow={s['allowed']} refuse={s['refused']} "
-            f"match={s['exact_match']}/{s['oracle_scored']} false_allows={len(s['false_allows'])} "
+            f"{label}: parse_ok={s['parse_ok']} parse_err={s['parse_err']} "
+            f"pre_parse_refused={s['pre_parse_refused']} parser_exec_err={len(s['parser_exec_errors'])} "
+            f"(total={s['total']}, scored={s['scored']}) allow={s['allowed']} refuse={s['refused']} "
+            f"match={s['exact_match']}/{s['scored']} false_allows={len(s['false_allows'])} "
             f"false_refusals={len(s['false_refusals'])} oracle_bypasses={len(s['oracle_bypasses'])}"
         )
         if s["oracle_timed_out"]:
             print(f"    ORACLE TIMED OUT (INCONCLUSIVE): {s['oracle_timed_out']}")
+        if s["parser_exec_errors"]:
+            print(f"    PARSER EXEC ERRORS (INCONCLUSIVE): {s['parser_exec_errors']}")
         if s["false_allows"]:
             print(f"    FALSE ALLOWS: {s['false_allows']}")
         if s["oracle_bypasses"]:
@@ -2919,7 +2947,7 @@ def main() -> int:
     if args.json_out:
         Path(args.json_out).write_text(json.dumps({"summary": summary, "cases": rows}, indent=2), encoding="utf-8")
         print(f"\nWrote detailed results to {args.json_out}")
-    return 1 if oracle_timed_out_ids else 0
+    return 1 if (oracle_timed_out_ids or parser_exec_error_ids_all) else 0
 
 
 if __name__ == "__main__":
