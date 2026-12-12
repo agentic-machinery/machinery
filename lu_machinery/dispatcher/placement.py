@@ -44,7 +44,7 @@ from typing import Any, Protocol
 from lu_machinery.common import json_depth
 from lu_machinery.common.repo_root import MachineryConfigError, configured_state_root
 from lu_machinery.dispatcher import write_boundary
-from lu_machinery.dispatcher.store import TERMINAL
+from lu_machinery.dispatcher.store import TERMINAL, _record_artifact_directory
 from lu_machinery.orchestration.task_record_store import task_state_lock
 
 MAIN = "main"
@@ -1012,11 +1012,11 @@ class PlacementRun:
         3. An uncommitted run with the durable cancel mark settles ``cancelled`` whatever was asked: the mark wins.
         4. An uncommitted run never publishes: a deferred delivery its current launch imported is ``abandoned``.
            (A run that imported none keeps ``final_delivery`` empty: there was nothing to abandon.)
-        5. The terminal record is written durably first, then every launch's private staging is removed, so a crash
-           in between finds a settled run whose staging the next exit removes. Local disk only; no remote call.
+        5. An unsuccessful write run keeps its verified bundle on main for recovery. The terminal record is
+           written durably before staging is removed. If the artifact store refuses the bundle, keep the staged
+           copy and record its location instead. Local disk only; no remote call.
 
-        It is idempotent, so every exit that reads a terminal record or the mark calls it too and the staging goes at
-        the first exit that sees the run is over.
+        Re-entry keeps the terminal record and finishes any staging cleanup interrupted after that write.
         """
         if record["status"] not in TERMINAL:
             if record["committed"] and not commit_owner:
@@ -1029,7 +1029,11 @@ class PlacementRun:
                     record["final_delivery"] = {"state": "abandoned", "reason": _ABANDONED[status]}
             record["status"] = status
             record["error"] = error
+            if status != "done" and record["mode"] == "workspace-write":
+                self._retain_recovery_bundle(record)
             _write_json(self.path, record, root=self.path.parent)
+        if record.get("recovery_bundle", {}).get("error"):
+            return str(record["status"])  # staging still holds the only confirmed copy
         try:
             shutil.rmtree(self.import_root)
         except FileNotFoundError:
@@ -1037,6 +1041,30 @@ class PlacementRun:
         else:
             _fsync_dir(self.import_root.parent)
         return str(record["status"])
+
+    def _retain_recovery_bundle(self, record: dict[str, Any]) -> None:
+        """Link the verified bundle into this run's private task artifacts."""
+        n = str(record.get("current_launch"))
+        launch = record["launches"].get(n, {})
+        entry = launch.get("files", {}).get(COMMITS_BLOB)
+        if launch.get("state") != "imported" or entry is None:
+            return
+        source = self.import_root / n / COMMITS_BLOB
+        task = self.result_root / f"{record['task_id']}.json"
+        name = f"placed-{record['nonce']}.bundle"
+        try:
+            with _record_artifact_directory(task, create=True) as target:
+                try:
+                    os.link(source, name, dst_dir_fd=target, follow_symlinks=False)
+                except FileExistsError:
+                    # A previous close may have linked the file before writing the terminal record.
+                    if not os.path.samestat(source.lstat(), os.stat(name, dir_fd=target, follow_symlinks=False)):
+                        raise
+                os.fsync(target)
+        except OSError:
+            record["recovery_bundle"] = {**entry, "path": str(source), "error": "placement_artifact_store_unavailable"}
+        else:
+            record["recovery_bundle"] = {**entry, "path": f"{task.with_suffix('.artifacts').name}/{name}"}
 
     def fail(self, error: str) -> str:
         """Settle a typed failure through ``_close`` (``cancelled`` when the mark is set)."""

@@ -40,21 +40,17 @@ run_pre_commit() {
 
 # A dispatched write task learns at commit or push time that it changed a path outside its
 # owned paths; settlement still refuses such a delivery (#12113). Work outside a task skips
-# it. A dispatched task whose checker is not in the tree or the installed package is refused:
-# a missing checker must not skip enforcement.
+# it. The checker belongs to the bound runtime, which knows how to read a placed task's
+# scope from main. A checkout can carry an older copy of that module.
 check_owned_paths() {
   if [[ -z "${LEARN_UKRAINIAN_DISPATCH_TASK_ID:-}" ]]; then
     return 0
   fi
-  if [[ -f "$source_root/lu_machinery/dispatcher/ownership.py" ]]; then
-    (cd "$source_root" && run_project_python -m lu_machinery.dispatcher.ownership --worktree "$worktree_root" "$@") || exit 1
-    return 0
-  fi
-  if ! "$LU_PYTHON" -I -c 'import lu_machinery.dispatcher.ownership' >/dev/null 2>&1; then
+  if ! "$LU_PYTHON" -I -B -c 'import lu_machinery.dispatcher.ownership' >/dev/null 2>&1; then
     echo "Git hook error: owned-path checker is not installed; refusing to skip enforcement." >&2
     exit 1
   fi
-  "$LU_PYTHON" -I -m lu_machinery.dispatcher.ownership --worktree "$worktree_root" "$@" || exit 1
+  "$LU_PYTHON" -I -B -m lu_machinery.dispatcher.ownership --worktree "$worktree_root" "$@" || exit 1
 }
 
 require_git_lfs() {

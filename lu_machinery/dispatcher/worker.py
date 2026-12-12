@@ -2962,6 +2962,8 @@ def _open_placed_run(path: Path, record: Mapping) -> placement.PlacementRun:
 def _project_placement(record: dict, outcome: dict) -> None:
     record.update(status=outcome["status"], error=outcome["error"])
     record["placement"]["final_delivery"] = outcome.get("final_delivery")
+    if bundle := outcome.get("recovery_bundle"):
+        record["placement"]["recovery_bundle"] = bundle
     if (result := outcome.get("result")) and result.get("state") == "promoted":
         record["result_sha256"] = result.get("sha256")
     if launch := outcome.get("launches", {}).get(str(outcome.get("current_launch"))):
