@@ -940,9 +940,14 @@ def test_closeout_records_gate_and_cleanup_without_inventing_criterion_tests(bou
     repo = tmp_path
     ledger, observation, pull, *_ = bound_case
     issue = observation["github"]["issue"]
-    checked_body = issue["body"]
+    checked_body = issue["body"] + "- [x] **AC-DELIVERY** — The merge-group gate and cleanup succeeded.\n"
+    issue["body"] = checked_body
     ledger["ac_snapshot"] = tl.build_ac_snapshot(
-        checked_body, {"AC-RUN": {"due_state": "MERGED", "required_evidence": ["test", "ci", "review", "cleanup"]}},
+        checked_body,
+        {
+            "AC-RUN": {"due_state": "MERGED", "required_evidence": ["test", "review"]},
+            "AC-DELIVERY": {"due_state": "MERGED", "required_evidence": ["ci", "cleanup"]},
+        },
         finalized_at=NOW,
     )
     test_evidence, = [row for row in ledger["evidence"] if row["type"] == "test"]
@@ -961,7 +966,9 @@ def test_closeout_records_gate_and_cleanup_without_inventing_criterion_tests(bou
     incomplete = mc.run_merge_closeout(repo, 77, repo="org/repo")
     assert incomplete.ok is True
     missing, = incomplete.criterion_receipts
-    assert missing["criteria"][0]["missing"] == ["test"]
+    assert {row["ac_id"]: row["missing"] for row in missing["criteria"]} == {
+        "AC-RUN": ["test"], "AC-DELIVERY": [],
+    }
     assert missing["closure_ready"] is False
     assert path.read_bytes() == original
 
@@ -974,7 +981,7 @@ def test_closeout_records_gate_and_cleanup_without_inventing_criterion_tests(bou
     report, = mc._result_to_dict(preview)["criterion_receipts"]
     assert report["criteria"][0]["executed"]
     assert report["closure_ready"] is False
-    assert report["unchecked_criteria"] == ["AC-RUN"]
+    assert report["unchecked_criteria"] == ["AC-RUN", "AC-DELIVERY"]
     assert "mutate sync-acs" in report["next_command"]
     assert str(path) in report["next_command"]
     assert "receipt_id" not in report
@@ -992,7 +999,7 @@ def test_closeout_records_gate_and_cleanup_without_inventing_criterion_tests(bou
     assert ci["details"]["run_id"] == captured["run_id"]
     assert cleanup["type"] == "cleanup"
     assert all(row["details"]["merge_sha"] == captured["merge_sha"] for row in (ci, cleanup))
-    assert saved["observation"]["github"]["closeout_run"]["unchecked_criteria"] == ["AC-RUN"]
+    assert saved["observation"]["github"]["closeout_run"]["unchecked_criteria"] == ["AC-RUN", "AC-DELIVERY"]
 
     applied = mc.run_merge_closeout(repo, 77, repo="org/repo", apply=True)
     assert applied.ok is True

@@ -763,12 +763,13 @@ def merged_run_evidence(
     run: Mapping[str, Any],
     jobs: list[dict[str, Any]],
     now: str,
+    record_delivery_evidence: bool = False,
 ) -> tuple[dict[str, Any], dict[str, Any]]:
-    """Derive delivery evidence from the verified run and live cleanup.
+    """Verify criterion execution against the exact merged run.
 
-    Criterion tests still map by their exact job URL and details.step_names.
-    The frozen AC policy decides evidence kinds. The gate and cleanup cannot
-    supply test, behavior, deployment, review or author/reviewer attestation.
+    The collector enables delivery evidence with fresh run and cleanup facts.
+    Receipt replay validates the evidence already collected. Criterion tests
+    still map by their exact job URL and details.step_names.
     """
     updated = tl.validate_lifecycle(ledger)
     repository = updated["identity"]["repository"]
@@ -857,6 +858,7 @@ def merged_run_evidence(
             "started_at", "completed_at", "steps",
         )} for job in jobs],
     }
+    execution_sha256 = tl.digest(execution)
     github = observation["github"]
     # Preserve the branch-head rollup while evaluating the verified merged run.
     github["pr"]["branch_checks"] = github["pr"].get("checks", [])
@@ -912,26 +914,39 @@ def merged_run_evidence(
         ac_id = criterion["id"]
         required_types = set(criterion["required_evidence"])
         valid_types = valid.setdefault(ac_id, set())
-        if required_jobs and "ci" in required_types - valid_types:
-            updated, _ = tl.add_evidence(
-                updated, ac_id=ac_id, evidence_type="ci", summary="Verified required merge-group CI checks",
-                url=run_url, commit=head, recorded_at=now, details=ci_details,
-            )
-            valid_types.add("ci")
-        if not cleanup_residual and "cleanup" in required_types - valid_types:
+        executed = mapped.get(ac_id, [])
+        if "ci" in required_types - valid_types:
+            if executed:
+                source = executed[0]
+                updated, evidence = tl.add_evidence(
+                    updated, ac_id=ac_id, evidence_type="ci", summary="Exact merged-run execution of mapped criterion steps",
+                    url=source["url"], commit=head, recorded_at=now,
+                    details={"step_names": source["step_names"], "source_evidence_id": source["evidence_id"],
+                             "run_id": run_id, "run_attempt": attempt, "merge_sha": merge,
+                             "execution_sha256": execution_sha256},
+                )
+                valid_types.add("ci")
+                executed.append({**source, "type": "ci", "evidence_id": evidence["id"]})
+            elif record_delivery_evidence and required_jobs:
+                updated, _ = tl.add_evidence(
+                    updated, ac_id=ac_id, evidence_type="ci", summary="Verified required merge-group CI checks",
+                    url=run_url, commit=head, recorded_at=now, details=ci_details,
+                )
+                valid_types.add("ci")
+        if record_delivery_evidence and not cleanup_residual and "cleanup" in required_types - valid_types:
             updated, _ = tl.add_evidence(
                 updated, ac_id=ac_id, evidence_type="cleanup", summary="Verified merged PR worktree and branches are gone",
                 url=pull["html_url"], commit=head, recorded_at=now, details={"merge_sha": merge, **cleanup},
             )
             valid_types.add("cleanup")
         missing = sorted(required_types - valid_types)
-        criteria.append({"ac_id": ac_id, "passed": not missing, "missing": missing, "executed": mapped.get(ac_id, [])})
+        criteria.append({"ac_id": ac_id, "passed": not missing, "missing": missing, "executed": executed})
     evaluation = tl.evaluate(updated, observation)
     report = {
         "observed_at": observation["observed_at"],
         "repository": repository, "issue": updated["identity"]["github_issue_number"], "pr": pr_number,
         "head_sha": head, "merge_sha": merge, "run_id": run_id, "run_attempt": attempt, "run_url": run_url,
-        "execution_sha256": tl.digest(execution), "execution": execution, "criteria": criteria,
+        "execution_sha256": execution_sha256, "execution": execution, "criteria": criteria,
         "criteria_passed": bool(criteria) and all(item["passed"] for item in criteria),
         "cleanup_residual": cleanup_residual, "blockers": evaluation["hard_blockers"],
     }

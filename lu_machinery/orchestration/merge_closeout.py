@@ -566,7 +566,7 @@ def collect_merged_run_evidence(
         repo_root, Request("read-jobs", repo=repository, number=run_id, paginate=True, slurp=True), "jobs",
     )
     return lifecycle_observation.merged_run_evidence(
-        ledger, observation, pull=pull, run=run, jobs=jobs, now=now,
+        ledger, observation, pull=pull, run=run, jobs=jobs, now=now, record_delivery_evidence=True,
     )
 
 
