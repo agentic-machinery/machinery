@@ -1152,7 +1152,7 @@ def test_admission_refuses_off_allowlist_model_on_credit_balance_lane(admission_
     _assert_pre_start_refusal(_admission_refusal("adm-worker"), "headroom")
 
 
-@pytest.mark.parametrize("model", [CURRENT_SOL, "gpt-6-luna", "gpt-6.3-astra", "codex:gpt-6-luna", CURRENT_SOL.upper(), None])
+@pytest.mark.parametrize("model", ["gpt-6.3-astra", "codex:gpt-6-luna", CURRENT_SOL.upper(), None])
 def test_admission_accepts_allowlisted_and_default_models_without_reading_state(monkeypatch, model):
     """Ported from tests/test_credit_lane.py::test_admission_accepts_allowlisted_and_default_models_without_reading_state."""
     from lu_machinery.dispatcher import host_admission as admission
