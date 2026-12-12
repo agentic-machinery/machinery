@@ -763,12 +763,13 @@ def merged_run_evidence(
     run: Mapping[str, Any],
     jobs: list[dict[str, Any]],
     now: str,
+    record_delivery_evidence: bool = False,
 ) -> tuple[dict[str, Any], dict[str, Any]]:
-    """Derive CI receipts only from explicitly mapped, executed job steps.
+    """Verify criterion execution against the exact merged run.
 
-    Existing typed test/CI rows map by their exact job URL and details.step_names.
-    The immutable AC policy decides evidence kinds; no check can supply product,
-    deployment, review, checkout history or author/reviewer attestation.
+    The collector enables delivery evidence with fresh run and cleanup facts.
+    Receipt replay validates the evidence already collected. Criterion tests
+    still map by their exact job URL and details.step_names.
     """
     updated = tl.validate_lifecycle(ledger)
     repository = updated["identity"]["repository"]
@@ -826,10 +827,20 @@ def merged_run_evidence(
             or not _matches_repository_url(job.get("html_url"), repository, f"actions/runs/{run_id}/job/{job_id}")
         ):
             raise ObservationRefusal("CLOSEOUT_JOB_RUN_MISMATCH")
+    required_jobs = []
     for name in updated["required_checks"]:
         required = [job for job in jobs if job.get("name") == name]
         if not required or not all(_execution_succeeded(job, merged_at=merged_at, not_before=run["run_started_at"]) for job in required):
             raise ObservationRefusal("CLOSEOUT_REQUIRED_CHECK_NOT_EXECUTED")
+        required_jobs.extend(required)
+    ci_details = {
+        "run_id": run_id, "run_attempt": attempt, "merge_sha": merge,
+        "required_job_ids": sorted(job["id"] for job in required_jobs),
+    }
+    cleanup = {key: observation["local"].get(key) for key in (
+        "worktree_present", "local_branch_present", "remote_branch_present",
+    )}
+    cleanup_residual = any(present is not False for present in cleanup.values())
 
     execution = {
         "pull": {
@@ -847,6 +858,7 @@ def merged_run_evidence(
             "started_at", "completed_at", "steps",
         )} for job in jobs],
     }
+    execution_sha256 = tl.digest(execution)
     github = observation["github"]
     # Preserve the branch-head rollup while evaluating the verified merged run.
     github["pr"]["branch_checks"] = github["pr"].get("checks", [])
@@ -865,6 +877,10 @@ def merged_run_evidence(
         if record["id"] not in valid_ids:
             continue
         kind = record["type"]
+        if (kind == "ci" and required_jobs and record["details"] == ci_details
+                and _matches_repository_url(record["url"], repository, f"actions/runs/{run_id}")):
+            valid.setdefault(record["ac_id"], set()).add(kind)
+            continue
         if kind in {"test", "ci"}:
             names = record["details"].get("step_names")
             # Evidence recorded before a transfer names the other baked slug of the same job URL.
@@ -896,32 +912,41 @@ def merged_run_evidence(
         if not criterion["applicable"] or tl.STATE_RANK[criterion["due_state"]] > tl.STATE_RANK["CLEANED_UP"]:
             continue
         ac_id = criterion["id"]
+        required_types = set(criterion["required_evidence"])
+        valid_types = valid.setdefault(ac_id, set())
         executed = mapped.get(ac_id, [])
-        # An existing criterion-specific test mapping may supply CI execution,
-        # but can never supply another required evidence kind.
-        if executed and "ci" in criterion["required_evidence"] and "ci" not in valid.get(ac_id, set()):
-            source = executed[0]
-            updated, evidence = tl.add_evidence(
-                updated, ac_id=ac_id, evidence_type="ci", summary="Exact merged-run execution of mapped criterion steps",
-                url=source["url"], commit=head, recorded_at=now,
-                details={"step_names": source["step_names"], "source_evidence_id": source["evidence_id"],
-                         "run_id": run_id, "run_attempt": attempt, "merge_sha": merge,
-                         "execution_sha256": tl.digest(execution)},
+        if "ci" in required_types - valid_types:
+            if executed:
+                source = executed[0]
+                updated, evidence = tl.add_evidence(
+                    updated, ac_id=ac_id, evidence_type="ci", summary="Exact merged-run execution of mapped criterion steps",
+                    url=source["url"], commit=head, recorded_at=now,
+                    details={"step_names": source["step_names"], "source_evidence_id": source["evidence_id"],
+                             "run_id": run_id, "run_attempt": attempt, "merge_sha": merge,
+                             "execution_sha256": execution_sha256},
+                )
+                valid_types.add("ci")
+                executed.append({**source, "type": "ci", "evidence_id": evidence["id"]})
+            elif record_delivery_evidence and required_jobs:
+                updated, _ = tl.add_evidence(
+                    updated, ac_id=ac_id, evidence_type="ci", summary="Verified required merge-group CI checks",
+                    url=run_url, commit=head, recorded_at=now, details=ci_details,
+                )
+                valid_types.add("ci")
+        if record_delivery_evidence and not cleanup_residual and "cleanup" in required_types - valid_types:
+            updated, _ = tl.add_evidence(
+                updated, ac_id=ac_id, evidence_type="cleanup", summary="Verified merged PR worktree and branches are gone",
+                url=pull["html_url"], commit=head, recorded_at=now, details={"merge_sha": merge, **cleanup},
             )
-            valid.setdefault(ac_id, set()).add("ci")
-            executed.append({**source, "type": "ci", "evidence_id": evidence["id"]})
-        missing = sorted(set(criterion["required_evidence"]) - valid.get(ac_id, set()))
+            valid_types.add("cleanup")
+        missing = sorted(required_types - valid_types)
         criteria.append({"ac_id": ac_id, "passed": not missing, "missing": missing, "executed": executed})
     evaluation = tl.evaluate(updated, observation)
-    cleanup = observation["local"]
-    cleanup_residual = any(cleanup.get(key, True) for key in (
-        "worktree_present", "local_branch_present", "remote_branch_present",
-    ))
     report = {
         "observed_at": observation["observed_at"],
         "repository": repository, "issue": updated["identity"]["github_issue_number"], "pr": pr_number,
         "head_sha": head, "merge_sha": merge, "run_id": run_id, "run_attempt": attempt, "run_url": run_url,
-        "execution_sha256": tl.digest(execution), "execution": execution, "criteria": criteria,
+        "execution_sha256": execution_sha256, "execution": execution, "criteria": criteria,
         "criteria_passed": bool(criteria) and all(item["passed"] for item in criteria),
         "cleanup_residual": cleanup_residual, "blockers": evaluation["hard_blockers"],
     }
@@ -937,9 +962,9 @@ def merged_run_evidence(
             report["next_mutation"] = "sync-acs"
         elif github["issue"].get("state") == "OPEN":
             report["next_mutation"] = "close-issue"
-    if any({"test", "ci"}.intersection(item["missing"]) for item in criteria):
+    if any("test" in item["missing"] for item in criteria):
         report["execution_required"] = (
-            "For each missing test or CI proof, use task_closeout add-evidence with the current PR head, "
+            "For each missing test proof, use task_closeout add-evidence with the current PR head, "
             "the exact successful job URL from run_url, and details.step_names naming the successful criterion steps."
         )
     github["closeout_run"] = report

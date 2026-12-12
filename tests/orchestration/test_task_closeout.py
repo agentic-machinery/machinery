@@ -2478,7 +2478,7 @@ def test_copied_rows_cannot_mutate_merged_issue(merged_mutation, action):
         assert result["remote_mutation_performed"] is False
     saved = task_lifecycle.load_lifecycle(path)
     report = saved["observation_receipts"][-1]["observation"]["github"]["closeout_run"]
-    assert report["criteria"][0]["missing"] == ["ci", "test"]
+    assert report["criteria"][0]["missing"] == ["test"]
     assert adapter.calls == []
     assert "[ ] **AC-RUN**" in adapter.observation["github"]["issue"]["body"]
     assert adapter.observation["github"]["issue"]["state"] == "OPEN"
@@ -2500,7 +2500,6 @@ def test_reconcile_counts_recorded_exact_merged_execution(merged_mutation, monke
     ledger = run_evidence.evidence(ledger, "review", url=REVIEW_URL, details={
         "author_family": "codex", "reviewer_family": "claude", "verdict": "pass",
     })
-    ledger = run_evidence.evidence(ledger, "cleanup", url=None)
     ledger = run_evidence.evidence(ledger, "test", url=None, details={"note": "local pytest"})
     ledger = run_evidence.evidence(ledger, "ci", url="https://github.com/org/repo/actions/runs/100/job/1")
     task_lifecycle.write_lifecycle(path, ledger)
@@ -2511,13 +2510,16 @@ def test_reconcile_counts_recorded_exact_merged_execution(merged_mutation, monke
     receipt = json.loads(capsys.readouterr().out)["receipt"]
     report = receipt["observation"]["github"]["closeout_run"]
     assert report["criteria"][0] == {
-        "ac_id": "AC-RUN", "passed": False, "missing": ["ci", "test"], "executed": [],
+        "ac_id": "AC-RUN", "passed": False, "missing": ["test"], "executed": [],
     }
     assert "details.step_names" in report["execution_required"]
     assert "next_mutation" not in report
     assert "sync evidenced AC checkboxes, then explicitly close the issue" not in receipt["next_actions"]
 
     ledger = task_lifecycle.load_lifecycle(path)
+    assert [(row["type"], row["url"]) for row in ledger["evidence"][-2:]] == [
+        ("ci", run["html_url"]), ("cleanup", observation["github"]["pr"]["url"]),
+    ]
     for kind in ("test", "ci"):
         ledger = run_evidence.evidence(ledger, kind, details={"step_names": ["Run criterion tests"]})
     task_lifecycle.write_lifecycle(path, ledger)
@@ -2626,7 +2628,7 @@ def test_mutation_consumers_reject_invalid_receipt(bound_case, failure):
                 consume(ledger, observation)
 
 
-@pytest.mark.parametrize("gap", ["behavior_proof", "deployment", "cleanup", "review", "terminal_deploy", "cleanup_residual"])
+@pytest.mark.parametrize("gap", ["behavior_proof", "deployment", "cleanup_unknown", "review", "terminal_deploy", "cleanup_residual"])
 def test_other_closure_requirements_survive_execution_enforcement(merged_mutation, gap):
     path, adapter, case = merged_mutation
     ledger = case[0]
@@ -2640,9 +2642,11 @@ def test_other_closure_requirements_survive_execution_enforcement(merged_mutatio
     elif gap == "review":
         ledger["evidence"] = [row for row in ledger["evidence"] if row["type"] != "review"]
     else:
+        if gap == "cleanup_unknown":
+            del adapter.observation["local"]["local_branch_present"]
         ledger["ac_snapshot"]["criteria"].append({
             "id": "AC-LATE", "text": "Late proof is required.", "applicable": True, "due_state": "CLEANED_UP",
-            "required_evidence": [gap], "behavior_proof_required": False,
+            "required_evidence": ["cleanup" if gap == "cleanup_unknown" else gap], "behavior_proof_required": False,
         })
         ledger["ac_snapshot"]["content_hash"] = task_lifecycle.ac_content_hash(ledger["ac_snapshot"]["criteria"])
         adapter.observation["github"]["issue"]["body"] += "- [x] **AC-LATE** — Late proof is required.\n"

@@ -156,6 +156,15 @@ the kind the gate was checked for: `pr-merge` refuses before any write when the 
 `full-stop` reports READY_TO_MERGE at the gate; in a merge-queue repository the future
 merge-group CI is not yet proven at that point.
 
+For a bound lifecycle ledger, record each required criterion's test evidence on the
+current PR head before enqueueing. Capture the workflow job and step names that
+exercise the criterion. Merged closeout matches test evidence to the exact successful
+merge-group job URL and `details.step_names`. When the queue creates that run, append
+the exact mapping through `task_closeout add-evidence --type test` before syncing
+checkboxes. The `merge_closeout --apply` receipt records required merge-group CI and
+branch and worktree cleanup in the ledger once it verifies them. Use the reported
+`sync-acs` command for evidenced unchecked criteria and read back `closure_ready`.
+
 ## Release pause
 
 During a release install, the CTO runs `lu_machinery.orchestration.release_pause send` (gated by
