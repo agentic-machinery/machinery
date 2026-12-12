@@ -2,13 +2,13 @@
 
 from copy import deepcopy
 from datetime import UTC, datetime, timedelta
-from types import SimpleNamespace
 
 import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
 from lu_machinery.api import state_router
+from lu_machinery.api.monitor_context import fixture_context
 from lu_machinery.fleet import capacity_pick
 
 
@@ -76,8 +76,8 @@ def test_acp_endpoint_passes_transport_and_excludes_unregistered_lanes(monkeypat
     monkeypatch.setattr(state_router, "probe_acp_health", lambda _cwd: {"codex": _health(True)})
     app = FastAPI()
     app.include_router(state_router.router, prefix="/api/state")
-    roots = SimpleNamespace(project_root=tmp_path, batch_state_dir=tmp_path, curriculum_root=tmp_path)
-    app.dependency_overrides[state_router.get_ctx] = lambda: SimpleNamespace(roots=roots)
+    ctx = fixture_context(tmp_path).with_roots(batch_state_dir=tmp_path, curriculum_root=tmp_path)
+    app.dependency_overrides[state_router.get_ctx] = lambda: ctx
     with TestClient(app) as client:
         response = client.get("/api/state/routing-budget?transport=acp")
         assert response.status_code == 200
