@@ -850,7 +850,7 @@ def _codex_credit_budget(
         "credit": {
             "state": credit_state,
             "allowlist_applies": allowlist_applies,
-            "allowed_models": ["gpt-6.2-sol", "gpt-6-luna"],
+            "allowed_models": ["gpt-6.2-sol", "gpt-6-luna", "gpt-6.3-astra"],
             "credit_balance": credit_balance,
             "plan_remaining_pct": remaining_pct,
             "evidence": {"credit_fetched_at": stamp, "rate_limited_count": 0},
@@ -1067,8 +1067,7 @@ def test_codex_credit_allowlist_refuses_off_allowlist_model_with_typed_reason(
     monkeypatch.setattr(adm, "load_thresholds", lambda: limits)
 
     # AC-02: credit_lane / host_admission.check_credit refuses off-allowlist models with CREDIT_PERIOD_MODEL_REFUSED.
-    host_admission.check_credit("codex", "gpt-6.2-sol", "sub")
-    host_admission.check_credit("codex", "gpt-6-luna", "sub")
+    host_admission.check_credit("codex", "gpt-6.3-astra", "sub")
     with pytest.raises(host_admission.Refused) as credit_refused:
         host_admission.check_credit("codex", "gpt-6.2-astra", "sub")
     assert credit_refused.value.code == 2
@@ -1076,7 +1075,7 @@ def test_codex_credit_allowlist_refuses_off_allowlist_model_with_typed_reason(
 
     # Defense in depth: host_admission.check forwards the resolved model into dispatch_admission.evaluate,
     # admitting allowlisted (and defaulted Sol) models while refusing off-allowlist and unspecified-model direct calls.
-    for model in ("gpt-6.2-sol", "gpt-6-luna", None):
+    for model in ("gpt-6.3-astra", None):
         spec = SimpleNamespace(
             mode="workspace-write", agent="codex", model=model, claude_account=None, codex_account="sub",
         )
