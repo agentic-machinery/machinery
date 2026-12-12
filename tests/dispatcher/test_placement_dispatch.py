@@ -4,6 +4,8 @@ import io
 import ipaddress
 import json
 import os
+import shlex
+import shutil
 import subprocess
 import sys
 import threading
@@ -21,6 +23,7 @@ from lu_machinery.review import review_lineage
 from lu_machinery.telemetry import reader
 from tests.dispatcher.conftest import CURRENT_SOL, run_git
 from tests.helpers.product_tree import configured_roots  # noqa: F401
+from tests.host_context.conftest import build_host_layout
 
 PEER = "review-peer"
 TASK = "placed-review"
@@ -507,9 +510,61 @@ def test_main_memory_refusal_does_not_replace_an_atomic_peer_worker_limit(world,
     assert world.index.count(PEER) == 1 and not world.hands.provider_execs
 
 
+@pytest.mark.parametrize(("path", "allowed"), [("owned.txt", True), ("outside.txt", False)])
+def test_placed_push_hook_uses_runtime_when_checkout_contains_an_old_checker(tmp_path, path, allowed):
+    """Defect class: the Hands checkout shadows the installed checker with one that cannot read placed scope."""
+    layout = build_host_layout(tmp_path / "host")
+    primary = Path(layout.data["repos"]["machinery"])
+    run_git(primary, "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid",
+            "commit", "-q", "--allow-empty", "-m", "base")
+    base = run_git(primary, "rev-parse", "HEAD")
+    checkout = tmp_path / "hands" / "runs" / placement.run_hash(TASK, "a" * 32) / "checkout"
+    run_git(primary, "worktree", "add", "--detach", str(checkout), base)
+    shutil.copytree(Path(__file__).resolve().parents[2] / ".githooks", checkout / ".githooks")
+    for name in ("lu_machinery", "lu_machinery/dispatcher"):
+        package = checkout / name
+        package.mkdir()
+        (package / "__init__.py").touch()
+    (checkout / "lu_machinery/dispatcher/ownership.py").write_text(
+        'raise SystemExit("fixture: task not found in peer store")\n'
+    )
+    (checkout / "lu_machinery/lib").mkdir()
+    (checkout / "lu_machinery/lib/project_interpreter.sh").touch()
+    (checkout / ".pre-commit-config.yaml").write_text("repos: []\n")
+
+    scope = dict.fromkeys(peer_relay.SCOPE_FIELDS)
+    scope.update(task_id=TASK, mode="workspace-write", owned_paths=["owned.txt"], owned_path_grants=[],
+                 worktree_base_sha=base, worktree_start_sha=base, worktree_base_ref="origin/main")
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    ssh = bin_dir / "ssh"
+    response = shlex.quote(json.dumps({"scope": scope}))
+    ssh.write_text(f"#!/bin/sh\nprintf '%s\\n' {response}\n")
+    ssh.chmod(0o700)
+
+    (checkout / path).write_text("placed change\n")
+    run_git(checkout, "add", path)
+    run_git(checkout, "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid",
+            "commit", "-q", "-m", "placed change")
+    head = run_git(checkout, "rev-parse", "HEAD")
+    result = subprocess.run(
+        ["bash", str(checkout / ".githooks/pre-push")], cwd=checkout,
+        env={**layout.env, "PATH": f"{bin_dir}:{os.defpath}", "HOME": str(tmp_path), "TMPDIR": str(tmp_path),
+             "GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_NOSYSTEM": "1", "LU_PYTHON": str(layout.python),
+             worker.ownership.TASK_ID_ENV: TASK, worker.ownership.PLACED_WORKTREE_ENV: str(checkout),
+             peer_relay.RELAY_ENV: PEER},
+        input=f"refs/heads/topic {head} refs/heads/topic {'0' * 40}\n",
+        capture_output=True, text=True, timeout=30,
+    )
+    assert result.returncode == (0 if allowed else 1), result.stderr
+    if not allowed:
+        assert "owned-path check refused this push" in result.stderr and path in result.stderr
+
+
 @pytest.mark.parametrize("case", ["lands", "granted_during_run", "cancel_during_landing", "remote_moved",
                                   "branch_deleted", "outside_owned_paths", "reverted_outside_owned_paths",
-                                  "pushed_then_deleted", "supervisor_dies_landing", "worker_pushed", "worker_merged"])
+                                  "pushed_then_deleted", "supervisor_dies_landing", "worker_pushed", "worker_merged",
+                                  "opsec_refused", "artifact_directory_refused"])
 def test_placed_write_run_lands_its_peer_commits_only_on_its_own_branch(world, tmp_path, monkeypatch, case):
     """Defect class: a placed workspace-write run had no path to deliver; its commits on the peer must reach the
     task branch through main's landing (one fast-forward and one gated push, inside the run's commit claim, under
@@ -542,6 +597,8 @@ def test_placed_write_run_lands_its_peer_commits_only_on_its_own_branch(world, t
 
     def gate(*args):
         gated.append(args[2:])
+        if case in {"opsec_refused", "artifact_directory_refused"}:
+            raise git._Kept("opsec_refused")
         if case == "cancel_during_landing":  # the claim is durable before the push: a cancel now is too late
             too_late.append(worker._open_placed_run(store.record_path(TASK), store.read(TASK)).cancel("c" * 32))
         if case == "supervisor_dies_landing":
@@ -643,8 +700,30 @@ def test_placed_write_run_lands_its_peer_commits_only_on_its_own_branch(world, t
         assert outcome["result"]["state"] == "promoting" and not Path(store.read(TASK)["result_file"]).exists()
         assert run_git(world.repo, "ls-remote", str(remote), f"refs/heads/{branch}") == ""
         return
+    if case == "artifact_directory_refused":
+        elsewhere = tmp_path / "elsewhere"
+        elsewhere.mkdir()
+        (world.tasks / f"{TASK}.artifacts").symlink_to(elsewhere, target_is_directory=True)
     record = world.supervise()
     advertised = run_git(world.repo, "ls-remote", str(remote), f"refs/heads/{branch}").split()
+    if case in {"opsec_refused", "artifact_directory_refused"}:
+        assert (record["status"], record["error"]) == ("failed", "placement_landing_refused:opsec")
+        assert not advertised and world.index.count(PEER) == 0
+        # Defect class: settlement erased the only recoverable copy of a refused bundle on main.
+        recovery = record["placement"]["recovery_bundle"]
+        bundle = world.tasks / recovery["path"]
+        if case == "artifact_directory_refused":
+            assert recovery["error"] == "placement_artifact_store_unavailable"
+            assert not list(elsewhere.iterdir())
+        else:
+            assert bundle.parent == world.tasks / f"{TASK}.artifacts"
+            assert not worker._open_placed_run(store.record_path(TASK), store.read(TASK)).import_root.exists()
+        assert store.digest(bundle.read_bytes()) == recovery["sha256"]
+        recovery_repo = tmp_path / "recovery"
+        run_git(tmp_path, "clone", "-q", str(world.repo), str(recovery_repo))
+        run_git(recovery_repo, "fetch", "-q", str(bundle), "HEAD")
+        assert run_git(recovery_repo, "log", "-1", "--format=%P %s", "FETCH_HEAD") == f"{start} Placed change"
+        return
     if case == "pushed_then_deleted":  # the remote took the tip: never a refusal, and the attempt is named
         assert (record["status"], record["error"]) == ("failed", "placement_landing_unknown:remote_differs")
         attempted = record["placement_landing_unconfirmed"]
@@ -676,6 +755,7 @@ def test_placed_write_run_lands_its_peer_commits_only_on_its_own_branch(world, t
         assert advertised == []
         return
     assert (record["status"], record["returncode"]) == ("done", 0), record.get("error")
+    assert "recovery_bundle" not in record["placement"]
     tip = record["placement_landed_commit"]
     assert advertised == [tip, f"refs/heads/{branch}"] and gated == [(f"refs/heads/{branch}", tip)]
     assert run_git(world.repo, "log", "-1", "--format=%P", tip) == start
