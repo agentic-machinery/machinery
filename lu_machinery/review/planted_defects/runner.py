@@ -53,7 +53,6 @@ REVIEW_ROLES = frozenset({"standard_review", "critical_review", "strong_review"}
 SEAT_ALIASES: dict[str, str] = {
     "sol": "gpt-6.2-sol",
     "opus": "claude-opus-5-5",
-    "sonnet": "claude-sonnet-5-5",
     "neon": "gemini-4-neon",
     "grok": "grok-4.7",
 }
@@ -1370,7 +1369,7 @@ def _parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--seat",
-        help="Reviewer seat alias (sol, opus, sonnet, neon, grok) or active catalog model ID (required unless --score-results).",
+        help="Reviewer seat alias (sol, opus, neon, grok) or active catalog model ID (required unless --score-results).",
     )
     parser.add_argument(
         "--judge",

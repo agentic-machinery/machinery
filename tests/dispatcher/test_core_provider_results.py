@@ -238,18 +238,18 @@ def test_agy_stream_from_another_model_family_settles_as_a_failure(sandbox, term
         executable.chmod(0o755)
         sandbox.env["PATH"] = str(binary_dir) + os.pathsep + os.defpath
         dispatched = sandbox.cli(
-            "dispatch", "--agent", "agy", "--model", "claude-sonnet-5-5", "--prompt", "Reply with one word.",
+            "dispatch", "--agent", "agy", "--model", "claude-opus-5-5", "--prompt", "Reply with one word.",
             "--mode", "workspace-write",
         )
         record = sandbox.settle(dispatched.stdout.splitlines(), expected=1)
         assert record["status"] == "failed"
-        assert record["model"] == "claude-sonnet-5-5-high"
+        assert record["model"] == "claude-opus-5-5-high"
         assert record["resolved_model"] == (attested_model or "unknown")
         assert record["resolved_model_known"] is (attested_model is not None)
         assert record["resolved_model_source"] == ("agy-stream-json" if attested_model else "pending")
         refusal = (
             "agy_model_identity_unverified: "
-            "requested claude-sonnet-5-5-high (anthropic), attested "
+            "requested claude-opus-5-5-high (anthropic), attested "
             + ("gemini-4-hydrogen-medium (google)" if attested_model else "none (unknown)")
         )
         if terminal == "ERROR":
@@ -359,7 +359,7 @@ def test_agy_terminal_error_settles_only_a_valid_read_only_review(supervise_agy,
     if response is not None:
         terminal["response"] = response
     model = "gemini-4-neon-high"
-    attested = "claude-sonnet-5-5-high" if failure == "wrong_model" else model
+    attested = "claude-opus-5-5-high" if failure == "wrong_model" else model
     events = [
         {"event": "init", "init": {"model": attested}},
         {"event": "result", "result": terminal},

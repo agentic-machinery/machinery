@@ -160,12 +160,12 @@ def test_check_plan_keeps_subscription_plan_headroom(tmp_path, monkeypatch, used
 @pytest.mark.parametrize(
     ("model", "mode", "options", "advised"),
     [
-        ("claude-sonnet-5-5", "workspace-write", {}, True),
+        ("claude-sonnet-5-5", "workspace-write", {}, False),
         ("claude-sonnet-5-5", "read-only", {}, False),
         ("claude-opus-5-5", "workspace-write", {}, False),
         ("claude-haiku-5-5", "workspace-write", {}, False),
         ("claude-haiku-5-5", "workspace-write", {"advisor": "opus"}, True),
-        ("sonnet[1m]", "workspace-write", {}, True),
+        ("sonnet[1m]", "workspace-write", {}, False),
         ("haiku", "workspace-write", {}, False),
         ("haiku", "workspace-write", {"advisor": "opus"}, True),
     ],
@@ -179,7 +179,7 @@ def test_claude_advisor_is_attached_only_to_the_approved_runs(tmp_path, model, m
         assert ("--advisor" in invocation.argv) is advised
         if advised:
             assert invocation.argv[invocation.argv.index("--advisor") + 1] == "opus"
-            assert invocation.argv[invocation.argv.index("--model") + 1].startswith(("claude-sonnet-5-5", "claude-haiku-5-5"))
+            assert invocation.argv[invocation.argv.index("--model") + 1].startswith("claude-haiku-5-5")
             assert "CLAUDE_CODE_DISABLE_ADVISOR_TOOL" not in invocation.env
             assert "DISABLE_TELEMETRY" not in invocation.env
         else:
@@ -1803,6 +1803,39 @@ def test_provider_setup_refusal_records_typed_code_and_falls_back_safely(tmp_pat
     prelaunch = run_supervise("prelaunch-typed-os", tmp_path)
     _assert_pre_start_refusal(prelaunch, "setup_refusal")
     assert prelaunch["error"] == "provider_setup_refused: exec_policy_refused (_TypedOSError)"
+
+
+def test_retired_native_claude_alias_is_refused_in_model_admission(monkeypatch):
+    """Defect class: native Claude alias bypasses retired_model_refusal in dispatcher checks.check_model_admission."""
+    from copy import deepcopy
+
+    from lu_machinery.dispatcher import checks
+    from lu_machinery.review import model_catalog
+
+    retired_catalog = deepcopy(model_catalog.load_model_catalog())
+    retired_catalog["models"]["claude-sonnet-5-5"]["lifecycle"] = "retired"
+    retired_catalog["models"]["claude-sonnet-5-5"]["replaced_by"] = "claude-opus-5-5"
+    monkeypatch.setattr(checks, "load_model_catalog", lambda: retired_catalog)
+
+    for alias in ("sonnet", "sonnet[1m]", "SONNET", " sonnet [1m] "):
+        with pytest.raises(ValueError, match="retired in the model catalog"):
+            checks.check_model_admission("claude", alias, "read-only", {}, b"")
+    # Control: an active native Claude alias remains admitted.
+    checks.check_model_admission("claude", "opus", "read-only", {}, b"")
+
+    # Also verify the red_team_only branch normalizes native aliases before retired_model_refusal.
+    rt_catalog = deepcopy(model_catalog.load_model_catalog())
+    rt_catalog["models"]["claude-sonnet-5-5"]["red_team_only"] = {
+        "expires_at": "2099-01-01T00:00:00Z",
+        "review_mode": "red_team",
+        "review_profile": "code",
+        "transport": "native_claude",
+        "author_model": "gpt-6.2-sol",
+        "role": "red_team_review",
+    }
+    monkeypatch.setattr(checks, "load_model_catalog", lambda: rt_catalog)
+    with pytest.raises(ValueError, match="restricted to red-team code review"):
+        checks.check_model_admission("claude", "sonnet[1m]", "read-only", {}, b"")
 
 
 pytestmark = pytest.mark.usefixtures("sources_product_root")

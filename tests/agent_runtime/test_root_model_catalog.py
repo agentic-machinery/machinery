@@ -1395,8 +1395,9 @@ def test_live_claude_caller_defaults_are_active_catalog_models():
     catalog = load_model_catalog()
     for model in (CLAUDE_ACP_MODEL, CLAUDE_ACP_OPUS_MODEL, ClaudeAdapter.default_model, *CLAUDE_MODEL_LADDER):
         assert catalog["models"][model]["lifecycle"] == "active"
-    assert CLAUDE_ACP_MODEL == ClaudeAdapter.default_model == "claude-sonnet-5-5"
+    assert CLAUDE_ACP_MODEL == ClaudeAdapter.default_model == "claude-opus-5-5"
     assert CLAUDE_ACP_OPUS_MODEL == "claude-opus-5-5"
+    assert CLAUDE_MODEL_LADDER == ("claude-opus-5-5",)
 
 
 def test_primary_cannot_follow_last_resort_even_if_quality_is_equal():

@@ -127,7 +127,7 @@ def test_non_agy_normal_execution_serializes_unknown_observation(tmp_path, monke
         assert {key: row[key] for key in expected} == expected
 
 
-@pytest.mark.parametrize("pin", ["claude-sonnet-5-5-high", "claude-opus-5-5-high"])
+@pytest.mark.parametrize("pin", ["claude-opus-5-5-high"])
 def test_observation_requires_current_task_and_nonce(tmp_path, pin):
     from lu_machinery.agent_runtime import runner
     from lu_machinery.agent_runtime.adapters.base import InvocationPlan
@@ -183,8 +183,7 @@ def test_observation_requires_current_task_and_nonce(tmp_path, pin):
 
 
 @pytest.mark.parametrize("pin,other", [
-    ("claude-sonnet-5-5-high", "claude-opus-5-5-high"),
-    ("claude-opus-5-5-high", "claude-sonnet-5-5-high"),
+    ("gemini-4-neon-high", "claude-opus-5-5-high"),
 ])
 def test_agy_real_route_failover_keeps_original_selector_and_attempt_provenance(tmp_path, monkeypatch, pin, other):
     from dataclasses import replace
