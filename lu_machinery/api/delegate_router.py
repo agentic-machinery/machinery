@@ -12,6 +12,7 @@ import sqlite3
 import threading
 import time
 from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager, closing, suppress
 from datetime import UTC, datetime
 from functools import cache
@@ -96,6 +97,8 @@ ACTIVE_SNAPSHOT_INTERVAL_S = 5.0
 RECENT_SNAPSHOT_INTERVAL_S = 30.0
 RECENT_FINISHED_LIMIT = 20
 _TASK_SCAN_LOCK = threading.Lock()
+# Submit in scan order, so an older batch cannot overwrite or resurrect a newer row.
+_TASK_CACHE_WRITER = ThreadPoolExecutor(max_workers=1, thread_name_prefix="delegate-task-cache")
 # Authoritative repository-attribution fields on task state. Paths, branch names,
 # cwd, worktree, and task_id are never used for repository matching.
 DELEGATE_REPOSITORY_ATTR_FIELDS = ("repository_id", "repository")
@@ -297,6 +300,7 @@ def _task_cache_db_path(tasks_dir_str: str) -> Path:
 
 
 def _init_task_cache_db(db_path: Path, ctx: MonitorContext | None = None) -> SQLiteConnection | None:
+    conn: SQLiteConnection | None = None
     try:
         conn = resolve_context(ctx)._open_db(db_path)
         conn.execute(
@@ -339,23 +343,22 @@ def _init_task_cache_db(db_path: Path, ctx: MonitorContext | None = None) -> SQL
         conn.commit()
         return conn
     except (OSError, sqlite3.Error):
+        if conn is not None:
+            conn.close()
         return None
 
 
 def _load_task_cache_from_db(
     tasks_dir_str: str,
     ctx: MonitorContext | None = None,
-    *,
-    read_only: bool = False,
 ) -> dict[str, tuple[_TaskFileFingerprint, dict[str, Any], str, bool, str | None, int | None]]:
     db_path = _task_cache_db_path(tasks_dir_str)
     if not db_path.exists():
         return {}
     try:
-        conn = resolve_context(ctx)._open_db(db_path, read_only=True) if read_only else _init_task_cache_db(db_path, ctx)
-        if conn is None:
-            return {}
-        with closing(conn):
+        with closing(resolve_context(ctx)._open_db(db_path, read_only=True)) as conn:
+            # The index is optional. Read the task files if a writer has the database locked.
+            conn.execute("PRAGMA busy_timeout = 0")
             rows = conn.execute(
                 """
                 SELECT path, fingerprint, task_id, status, derived_status, pid, alive,
@@ -439,40 +442,28 @@ def _load_task_cache_from_db(
 def _save_task_cache_entries(
     tasks_dir_str: str,
     records: list[tuple],
+    vanished: list[str],
     ctx: MonitorContext | None = None,
 ) -> None:
+    """Apply one scan's cache changes together on the writer thread."""
     db_path = _task_cache_db_path(tasks_dir_str)
-    try:
-        conn = _init_task_cache_db(db_path, ctx)
-        if conn is None:
-            return
-        conn.executemany(
-            """
-            INSERT OR REPLACE INTO task_cache VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
-            """,
-            records,
-        )
-        conn.commit()
-        conn.close()
-    except (OSError, sqlite3.Error):
-        pass
-
-
-def _delete_task_cache_entries(
-    tasks_dir_str: str,
-    paths: list[str],
-    ctx: MonitorContext | None = None,
-) -> None:
-    db_path = _task_cache_db_path(tasks_dir_str)
-    if not db_path.exists():
+    if not records and not db_path.exists():
         return
     try:
         conn = _init_task_cache_db(db_path, ctx)
         if conn is None:
             return
-        conn.executemany("DELETE FROM task_cache WHERE path = ?", [(path,) for path in paths])
-        conn.commit()
-        conn.close()
+        with closing(conn):
+            if records:
+                conn.executemany(
+                    """
+                    INSERT OR REPLACE INTO task_cache VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+                    """,
+                    records,
+                )
+            if vanished:
+                conn.executemany("DELETE FROM task_cache WHERE path = ?", [(path,) for path in vanished])
+            conn.commit()
     except (OSError, sqlite3.Error):
         pass
 
@@ -566,9 +557,7 @@ def _delegate_task_rows(
     horizon after task-store retention. Active queries (running, spawning, ``needs_finalize``) read the
     hot directory only: nothing in the archive can match them.
     """
-    # One scan mutates the process-wide task cache and the sidecar index.
-    # Concurrent scans used to interleave those updates and pile SQLite writes
-    # on the same file until the request timeout fired.
+    # One scan at a time mutates the in-memory cache and queues its sidecar updates.
     with _TASK_SCAN_LOCK:
         return _delegate_task_rows_locked(
             statuses, repository=repository, ctx=ctx, task_generation=task_generation, tasks_dir=tasks_dir,
@@ -819,7 +808,7 @@ def _delegate_task_rows_locked(
             # The app can reuse an existing index on its first routing read.
             # A missing or older index leaves the task files as the source.
             if resolved is not None and tasks_dir_str != _LAST_TASKS_DIR_STR:
-                directory_cache.update(_load_task_cache_from_db(tasks_dir_str, resolved, read_only=True))
+                directory_cache.update(_load_task_cache_from_db(tasks_dir_str, resolved))
         # Sparse overlay over _TASK_STATE_CACHE: avoids copying all persisted
         # summaries on every directory-only scan while keeping SQLite untouched.
         write_cache = directory_cache
@@ -973,19 +962,16 @@ def _delegate_task_rows_locked(
     if task_generation is not None and gen_newest_mtime_ns is not None:
         task_generation.append(_format_inventory_token(gen_stamps, gen_newest_mtime_ns))
 
-    if dirty_records and persist_cache:
-        _save_task_cache_entries(tasks_dir_str, dirty_records, resolved)
     # Records archived (#8625) or removed since the last scan leave the cache too.
     # Only directories this query scanned are judged, so a hot-only query never
     # evicts the archive entries an all-history query cached.
     vanished = [
         path for path in write_cache if path not in seen_paths and os.path.dirname(path) in scanned_dirs
     ]
-    if vanished:
-        for path in vanished:
-            del write_cache[path]
-        if persist_cache:
-            _delete_task_cache_entries(tasks_dir_str, vanished, resolved)
+    for vanished_path in vanished:
+        del write_cache[vanished_path]
+    if persist_cache and (dirty_records or vanished):
+        _TASK_CACHE_WRITER.submit(_save_task_cache_entries, tasks_dir_str, dirty_records, vanished, resolved)
 
     return len(rows), _newest_public_rows(rows, row_limit)
 
