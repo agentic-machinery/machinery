@@ -11,7 +11,9 @@ import re
 import time
 import unicodedata
 from collections.abc import Mapping
+from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
+from functools import partial
 from pathlib import Path
 from uuid import UUID
 
@@ -50,6 +52,19 @@ _SHELL_RULES = (
 _OUT_OF_CAPACITY = frozenset({"rate_limited", "provider_overloaded"})
 _POLICY_REFUSALS = frozenset({"cyber_policy", "bio_policy", "misalignment_policy_violation"})
 _STDERR_EXCERPT = 500
+_CREATE_PROCESS_REJECTION = re.compile(r'''\bCreateProcess\s*\{\s*message\s*:\s*(?P<message>["']?Rejected\b)''')
+UNKNOWN_EXEC_REJECTION = "exec_rejection_unknown"
+EXEC_REJECTION_REASONS = frozenset({
+    UNKNOWN_EXEC_REJECTION, "exec_policy_rejected", "exec_launch_failed",
+    "exec_launch_failed_os_error_2", "exec_launch_failed_os_error_7",
+})
+_EXEC_POLICY_REASONS = frozenset({
+    "blocked by policy",
+    "rm -f style commands are not permitted. Use a safer approach",
+    "approval required by policy, but AskForApproval is set to Never",
+    "approval required by policy, but AskForApproval::Granular.sandbox_approval is false",
+    "approval required by policy rule, but AskForApproval::Granular.rules is false",
+})
 # A terminal style prefix can end immediately before the first diagnostic word.
 _STDERR_CAUSE_START = r"(?:\b|(?:\x1b\[|\x9b)[0-9;:]*m)"
 _STDERR_CAUSE_PATTERNS = {
@@ -59,6 +74,52 @@ _STDERR_CAUSE_PATTERNS = {
     "permission": r"permission denied|operation not permitted|sandbox refused",
     "process_terminated": r"killed by signal|signal: 9 \(SIGKILL\)|signal: 15 \(SIGTERM\)",
 }
+
+
+@dataclass(frozen=True)
+class CodexParsedResult(ParsedResult):
+    exec_rejection_reasons: tuple[str, ...] = ()
+
+
+def exec_rejection_reason(line: str) -> str | None:
+    """Classify a Codex process rejection without returning its command or diagnostic text."""
+    match = _CREATE_PROCESS_REJECTION.search(line)
+    if match is None:
+        return None
+
+    wrapper = line[match.start("message"):].rstrip()
+    if not wrapper.endswith("}"):
+        return UNKNOWN_EXEC_REJECTION
+    wrapper = wrapper[:-1].rstrip()
+    # Rust Debug quotes the message and the Rejected payload independently.
+    # Unsupported escapes or a truncated diagnostic fall back to the safe unknown code.
+    try:
+        if wrapper.startswith('"'):
+            wrapper = json_depth.loads(wrapper, max_depth=1)
+        payload = wrapper.removeprefix("Rejected").strip()
+        if payload.startswith("(") and payload.endswith(")"):
+            payload = payload[1:-1].strip()
+        if payload.startswith('"'):
+            payload = json_depth.loads(payload, max_depth=1)
+    except (ValueError, RecursionError):
+        return UNKNOWN_EXEC_REJECTION
+
+    if payload.startswith("Failed to create unified exec process:"):
+        if payload.endswith(" (os error 2)"):
+            return "exec_launch_failed_os_error_2"
+        if payload.endswith(" (os error 7)"):
+            return "exec_launch_failed_os_error_7"
+        return "exec_launch_failed"
+    if payload.startswith("Command denied by sandbox:"):
+        return "exec_launch_failed"
+    command, delimiter, reason = payload.rpartition("` rejected: ")
+    if payload in _EXEC_POLICY_REASONS or (
+        delimiter and command.startswith("`")
+        and (reason in _EXEC_POLICY_REASONS
+             or (reason.startswith("policy forbids commands starting with `") and reason.endswith("`")))
+    ):
+        return "exec_policy_rejected"
+    return UNKNOWN_EXEC_REJECTION
 
 
 def _provider_literal_type(value: object) -> str:
@@ -517,15 +578,19 @@ def parse(
         # The last-message file holds only the last message; the reply is every message after the last tool
         # call, each its own paragraph as in Cursor's (#2015). A schema-bound reply stays the bound message.
         text = "\n\n".join(replies)
+    sanitized = stderr.strip()
+    exec_reasons = tuple(sorted({reason for line in jsonl_lines(sanitized) if (reason := exec_rejection_reason(line))}))
+    result = partial(CodexParsedResult, exec_rejection_reasons=exec_reasons) if exec_reasons else ParsedResult
     if capacity is not None and stream_clean:
-        return ParsedResult(text, usage, f"codex: {capacity}", rate_limited=True)
+        return result(text, usage, f"codex: {capacity}", rate_limited=True)
     if returncode:
         error = f"codex: exited with status {returncode}"
         from lu_machinery.orchestration.dispatch_admission import redact_paths
         from lu_machinery.secret_redactor import redact_text
 
-        sanitized = stderr.strip()
-        if any(unicodedata.category(char) in {"Cc", "Cf"} for char in sanitized):
+        if exec_reasons:
+            excerpt = " ".join(f"[stderr_cause={reason}]" for reason in exec_reasons)
+        elif any(unicodedata.category(char) in {"Cc", "Cf"} for char in sanitized):
             excerpt = "[stderr excerpt withheld: control or format characters]"
             causes = [
                 cause for cause, pattern in _STDERR_CAUSE_PATTERNS.items()
@@ -537,7 +602,7 @@ def parse(
             excerpt = " ".join(redact_paths(redact_text(sanitized) or "").split())
         if excerpt:
             error = f"{error}: {excerpt[:_STDERR_EXCERPT]}"
-    return ParsedResult(
+    return result(
         text, usage, error or (None if completed and text else "codex: missing completion or final text"),
         sources_mcp_call_count=len(sources_calls),
     )
