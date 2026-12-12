@@ -32,13 +32,19 @@ ASCII spaces or tabs around statements. Admission rejects other whitespace and
 C0/C1 controls before removing blank or comment lines, including CRLF source.
 The launcher rechecks the bound signature before successor exec;
 source drift or a subsequent wrapper refusal fails without direct-launch
-fallback. Codex CTO and other driver successors retain their existing routes.
+fallback. A native Codex CTO same-provider successor replays signed package
+launcher arguments. Cross-provider transfers use the CTO keeper.
 
 A CTO started from its non-Git workspace uses the released template
 `lu_machinery/lib/lu-start-cto.workspace.sh`. The host renders it by replacing
 each `@`-delimited name with one quoted literal. Admission pins its normalized
 statements; `SELECTOR_PROFILE` is a per-host policy value, like `REPO` and
-`CFG`, and must be absolute. No policy value may contain `~`, which Bash
+`CFG`, and must be absolute. The provider-aware template adds
+`CODEX_LAUNCHER`, `CODEX_ENABLED` and `CODEX_ACCOUNT`. The Codex opt-in is
+disabled until the isolated round-trip trial passes and deployment is
+authorized. Cold starts default to Claude. The keeper uses `--recover` to
+reuse `CFG/cto-provider` under the same lock. Missing or invalid intent holds
+recovery. No policy value may contain `~`, which Bash
 expands after a colon in an assignment. The template sources that deployed profile for
 `LU_FLEET_REPO_SELECTOR_FILE`. It then holds `CFG/start.lock` from before the
 process, session and bounded `claude auth status` checks through launch. A
@@ -50,7 +56,7 @@ ancestors, the scope waiter and any flock still holding the lock, do not count
 as another running CTO. Any other CTO process still refuses it. A new tmux
 session gets the selector, root and interpreter settings from the caller and
 clears any the caller left unset, so a reused tmux server's stale values never
-reach the pane. The pane runs the start again with the chosen account and
+reach the pane. The pane runs the start again with the pinned provider, any Claude account and
 `--pane`, a `--here` start that waits up to 30 seconds for the detached start to
 release `start.lock`. Its process, session and auth checks, its account save
 and its launch all run under the lock it then holds for its launcher's life.

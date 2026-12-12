@@ -13,12 +13,12 @@ import hashlib
 import json
 import subprocess
 from pathlib import Path
-from lu_machinery.common.repo_root import machinery_path
 
 import pytest
+
+from lu_machinery.common.repo_root import machinery_path
 from lu_machinery.ops import context_guard as cg
 from lu_machinery.session_canary import handoff_select
-
 from tests.ops.test_context_guard import Harness, codex_pane, codex_text
 
 REPO = Path(__file__).resolve().parents[2]
@@ -75,7 +75,7 @@ def _fixture_driver_state(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> No
         fixture = tmp_path / "driver-state-fixture.json"
         return json.loads(fixture.read_text(encoding="utf-8")) if lane == EPIC and fixture.is_file() else None
 
-    monkeypatch.setattr(handoff_select, "_read_newest_handoff_note", read)
+    monkeypatch.setattr(handoff_select, "read_newest_handoff_note", read)
 
 
 @pytest.fixture
@@ -144,7 +144,7 @@ def test_db_handoff_note_lets_a_lane_with_stale_markdown_exit(
     repo = lane_repo(tmp_path, handoff_note())
     (repo / ".claude/atlas-epic/CODEX-DRIVER-HANDOFF.md").write_text("# Stale handoff", encoding="utf-8")
     reads: list[str] = []
-    monkeypatch.setattr(handoff_select, "_read_newest_handoff_note", lambda lane: reads.append(lane) or handoff_note())
+    monkeypatch.setattr(handoff_select, "read_newest_handoff_note", lambda lane: reads.append(lane) or handoff_note())
     h = Harness(tmp_path, **{LANE: codex_pane(40)})
     lane = next(lane for lane in h.guard.registry.lanes if lane.session == LANE)
     assert "record a DB handoff_note for lane atlas" in h.guard._prompt(lane, "fixture rotation", 1)

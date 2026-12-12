@@ -127,6 +127,7 @@
       "name": "cto",
       "kind": "claude",
       "lead": true,
+      "restart_owner": "keeper",
       "epic": "epics",
       "sender": "claude-epics",
       "goal": ".claude/epics-epic/DRIVER-STATE.md",
@@ -134,7 +135,6 @@
       "model": "claude-opus-5-5",
       "effort": "high",
       "account_env": ["CLAUDE_CONFIG_DIR"],
-      "kick": "Resume as the combined CTO and cross-epic lead. Read .claude/epics-epic/DRIVER-STATE.md first (short and authoritative). Load core and Fleet Comms rules, drain recipients epics and cto, verify the tmux lanes are live and tasked in priority order, and continue the loop. Never run /compact; hand off before 70% context. Timestamps only from date -u.",
       "provider_args": ["--dangerously-skip-permissions"]
     }
   ]

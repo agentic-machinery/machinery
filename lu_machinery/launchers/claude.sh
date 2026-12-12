@@ -55,7 +55,16 @@ launcher_adapter_prelease() {
     fi
     return 0
   fi
-  "${trust[@]}"
+  "${trust[@]}" || return $?
+  if [ "${SESSION_SEAT:-}" = cto ]; then
+    local stream
+    stream="$(launcher_selector_stream "$LC_EPIC")" || return 1
+    # shellcheck source=lu_machinery/lib/thread_rollover_link.sh
+    source "$LC_MACHINERY_DIR/lib/thread_rollover_link.sh"
+    resolve_codex_pending_rollover "$LU_STATE_ROOT" "$SESSION_HANDOFF_AGENT" "$stream" claude \
+      && verify_cto_start_receipt
+    return $?
+  fi
 }
 launcher_adapter_canary() {
   if [ "$LC_DRY_RUN" = 1 ]; then echo 'claude adapter: provider canary: not run'; fi

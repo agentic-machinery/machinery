@@ -77,6 +77,7 @@ class SupervisorError(ValueError):
 # the caller's selector instead of a reused server's stale one.
 _CTO_CHECKOUT_TEMPLATE = "44dedafd91b354e31b9fcd8a4948518b57dc9f41cce9f34fd02e5cae36157280"
 _CTO_WORKSPACE_TEMPLATE = "e64182413ab76da9e542aac358f4bc1eb5d9e6f3d15fea325c6a64b1e403157c"
+_CTO_PROVIDER_WORKSPACE_TEMPLATE = "01cf0f1bea5bea43feeb3d6169acf28b9cb8e2d472421babaf3989f501e82427"
 _CTO_PACKAGE_WRAPPER = Path(__file__).resolve().parents[1] / "start-claude-cto.sh"
 _CODEX_CTO_PACKAGE_WRAPPER = _CTO_PACKAGE_WRAPPER.with_name("start-codex-cto.sh")
 _MAX_CTO_ROLE_BYTES = 16_384
@@ -118,7 +119,10 @@ def cto_wrapper_signature(wrapper: Path, root: Path, entrypoint: Path, args: lis
             line = line.strip(" \t")
             if not line or line.startswith("#"):
                 continue
-            match = re.fullmatch(r"(REPO|CFG|LAUNCHER|SELECTOR_PROFILE|MODEL|EFFORT|KICK)=(.*)", line)
+            match = re.fullmatch(
+                r"(REPO|CFG|LAUNCHER|CODEX_LAUNCHER|CODEX_ENABLED|CODEX_ACCOUNT|SELECTOR_PROFILE|MODEL|EFFORT|KICK)=(.*)",
+                line,
+            )
             if match:
                 key, value = match.groups()
                 lexer = shlex.shlex(value, posix=True, punctuation_chars=";&|<>()")
@@ -141,11 +145,13 @@ def cto_wrapper_signature(wrapper: Path, root: Path, entrypoint: Path, args: lis
                         raise ValueError("nonliteral selection policy")
                 line = re.sub(r"DIR=[^;]+", "DIR=<source-policy>", line)
             normalized.append(line)
-        # This binds executable statements, quoting, order and the existing
-        # a|b/--here grammar. It admits no custom wrapper code or passthrough.
+        # This binds executable statements, quoting, order and selector grammar.
         template = hashlib.sha256("\n".join(normalized).encode()).hexdigest()
         workspace = os.environ.get("LC_WORKSPACE_ROOT", "")
-        if template != (_CTO_WORKSPACE_TEMPLATE if workspace else _CTO_CHECKOUT_TEMPLATE):
+        allowed_templates = (
+            {_CTO_WORKSPACE_TEMPLATE, _CTO_PROVIDER_WORKSPACE_TEMPLATE} if workspace else {_CTO_CHECKOUT_TEMPLATE}
+        )
+        if template not in allowed_templates:
             raise ValueError("unsupported wrapper template")
         repository = Path(policy["REPO"])
         config = Path(policy["CFG"])
@@ -156,6 +162,7 @@ def cto_wrapper_signature(wrapper: Path, root: Path, entrypoint: Path, args: lis
             # physical workspace, still outside every checkout as the launcher requires.
             # The wrapper refuses a relative selector profile, so that refuses here first.
             repo = policy["REPO"]
+            native_codex = entrypoint == _CODEX_CTO_PACKAGE_WRAPPER
             if (
                 policy["LAUNCHER"] != str(_CTO_PACKAGE_WRAPPER)
                 or not Path(policy["SELECTOR_PROFILE"]).is_absolute()
@@ -164,10 +171,27 @@ def cto_wrapper_signature(wrapper: Path, root: Path, entrypoint: Path, args: lis
                 or repo != workspace
                 or repo != os.getcwd()
                 or any(_has_git_marker(ancestor) for ancestor in (repo, *map(str, Path(repo).parents)))
-                or entrypoint != _CTO_PACKAGE_WRAPPER
+                or (not native_codex and entrypoint != _CTO_PACKAGE_WRAPPER)
             ):
                 raise ValueError("unsupported workspace intent")
-            expected_entry = _CTO_PACKAGE_WRAPPER
+            if template == _CTO_PROVIDER_WORKSPACE_TEMPLATE:
+                from lu_machinery.agent_runtime.codex_accounts import CODEX_SUBSCRIPTION_ACCOUNTS
+
+                if (
+                    policy["CODEX_LAUNCHER"] != str(_CODEX_CTO_PACKAGE_WRAPPER)
+                    or policy["CODEX_ENABLED"] not in {"0", "1"}
+                    or policy["CODEX_ACCOUNT"] not in CODEX_SUBSCRIPTION_ACCOUNTS
+                ):
+                    raise ValueError("unsupported Codex selector policy")
+            if native_codex:
+                if template != _CTO_PROVIDER_WORKSPACE_TEMPLATE or policy["CODEX_ENABLED"] != "1":
+                    raise ValueError("Codex selector is unavailable")
+                if (
+                    entrypoint.resolve(strict=True) != entrypoint or not os.access(entrypoint, os.X_OK)
+                    or args != ["--account", policy["CODEX_ACCOUNT"], "--role-file", str(config / "CTO-ROLE-PROMPT.txt")]
+                ):
+                    raise ValueError("unsupported captured Codex intent")
+            expected_entry = entrypoint
         else:
             expected_entry = (repository / "start-claude-cto.sh").resolve()
         if (
@@ -178,6 +202,9 @@ def cto_wrapper_signature(wrapper: Path, root: Path, entrypoint: Path, args: lis
             or entrypoint.resolve() != expected_entry
         ):
             raise ValueError("unsupported repository intent")
+        if workspace and expected_entry == _CODEX_CTO_PACKAGE_WRAPPER:
+            role = codex_cto_role(config / "CTO-ROLE-PROMPT.txt", root)
+            return hashlib.sha256(source + b"\0" + json.dumps([args, role]).encode()).hexdigest()
         # Match shell command substitution, including removal of every trailing
         # newline. Never inspect credentials or the saved account selection.
         role = (config / "CTO-ROLE-PROMPT.txt").read_bytes().rstrip(b"\n").decode()

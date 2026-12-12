@@ -6,10 +6,12 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
 import sys
 from datetime import UTC, datetime
 from pathlib import Path
 
+from lu_machinery.common import json_depth
 from lu_machinery.common.epic_selector import validate_epic
 from lu_machinery.common.repo_root import state_root
 from lu_machinery.session_canary import gemini_lane as _gemini_lane
@@ -63,6 +65,14 @@ def _cold_start_body(
 
 
 def _stream_id(args: argparse.Namespace) -> str:
+    if getattr(args, "state_lane", None) == "cto":
+        stream = handoff_select.launcher_stream_id("epics")
+        if args.epic != "epics" or any(
+            supplied and supplied != stream
+            for supplied in (getattr(args, "stream", None), os.environ.get("SESSION_STREAM_ID"))
+        ):
+            raise ValueError("CTO_CANARY_STREAM_MISMATCH")
+        return stream
     return _gl._stream_id(args)
 
 
@@ -109,6 +119,8 @@ def cmd_hydrate(args: argparse.Namespace) -> int:
 def cmd_score(args: argparse.Namespace) -> int:
     """Score shared canary, then route PASS and FAIL-HANDOFF through their paths."""
     args.db_handoff = True
+    if getattr(args, "state_lane", None) == "cto":
+        return _score_cto(args)
     score_rc = _gl.cmd_score(args)
     if score_rc == 0:
         hydrate_rc = cmd_hydrate(args)
@@ -120,6 +132,76 @@ def cmd_score(args: argparse.Namespace) -> int:
         detail = "exact lease closed" if closed else "exact lease receipt unavailable"
         print(f"ACTION: FAIL-HANDOFF — {detail}; exit this Codex driver.")
     return score_rc
+
+
+_CTO_ITEM_ID = re.compile(r"\b[A-Z]+-\d+\b")
+
+
+def _read_canary_json(path: Path) -> object:
+    return json_depth.loads(path.read_text(encoding="utf-8"), max_depth=32)
+
+
+def _verify_cto_recall(args: argparse.Namespace, stream: str) -> None:
+    repo = Path(args.repo).resolve()
+    directory = Path(args.out_dir) if args.out_dir else _gl._canary_dir(repo, args.epic)
+    meta = _read_canary_json(directory / "mint_meta.json")
+    probe = _read_canary_json(directory / "probe.json")
+    answers = _read_canary_json(repo / args.answers)
+    if not isinstance(meta, dict) or not isinstance(probe, dict) or not isinstance(answers, dict):
+        raise ValueError("CTO_CANARY_ARTIFACT_INVALID")
+    note = handoff_select.read_newest_handoff_note("cto")
+    if (
+        note is None or meta.get("state_lane") != "cto" or meta.get("epic") != args.epic
+        or meta.get("stream_id") != stream or meta.get("handoff_note_id") != note["id"]
+        or meta.get("handoff_sha256") != handoff_select.text_sha256(str(note["statement"]))
+    ):
+        raise ValueError("CTO_CANARY_NOTE_MISMATCH")
+    exact = {"handoff-note-id": note["id"], "lane-stream": stream, "lane-epic": args.epic}
+    anchors = probe.get("anchors")
+    if not isinstance(anchors, list) or len(anchors) != handoff_select.N_ANCHORS:
+        raise ValueError("CTO_CANARY_ARTIFACT_INVALID")
+    by_id = {anchor.get("id"): anchor.get("a") for anchor in anchors if isinstance(anchor, dict)}
+    if len(by_id) != handoff_select.N_ANCHORS or any(
+        answers.get(key) != value or by_id.get(key) != value for key, value in exact.items()
+    ):
+        raise ValueError("CTO_CANARY_CRITICAL_ID_MISMATCH")
+    for key, truth in by_id.items():
+        if not isinstance(key, str) or not isinstance(truth, str):
+            raise ValueError("CTO_CANARY_ARTIFACT_INVALID")
+        if key.startswith("next-") and sorted(_CTO_ITEM_ID.findall(str(answers.get(key, "")))) != sorted(
+            _CTO_ITEM_ID.findall(truth)
+        ):
+            raise ValueError("CTO_CANARY_CRITICAL_ID_MISMATCH")
+
+
+def _score_cto(args: argparse.Namespace) -> int:
+    failure: Exception | None = None
+
+    def check_pass() -> int:
+        nonlocal failure
+        try:
+            _verify_cto_recall(args, args.stream)
+            cli = handoff_select._driver_state_cli()
+            if cli is None or handoff_select._read_driver_state(cli, "check", "--lane", "cto", "--json") != []:
+                raise ValueError("CTO_CANARY_TRACKER_UNVERIFIED")
+            if cmd_hydrate(args) != 0:
+                raise ValueError("CTO_CANARY_HYDRATION_BLOCKED")
+        except (KeyError, OSError, ValueError, TypeError) as exc:
+            failure = exc
+            return 2
+        return 0
+
+    try:
+        if args.model != "gpt-6.3-astra" or args.pass_ratio != _gl.DEFAULT_PASS_RATIO or args.threshold != _gl.DEFAULT_SIM_THRESHOLD:
+            raise ValueError("CTO_CANARY_SCORING_POLICY_MISMATCH")
+        args.stream = _stream_id(args)
+        if _gl.cmd_score(args, check_pass=check_pass) != 0:
+            raise failure or ValueError("CTO_CANARY_RECALL_FAILED")
+    except (KeyError, OSError, ValueError, TypeError) as exc:
+        reason = str(exc) if isinstance(exc, ValueError) and str(exc).startswith("CTO_CANARY_") else "CTO_CANARY_UNVERIFIED"
+        print(f"ACTION: FAIL-HANDOFF ({reason}). Stop driving and signal handback; the supervisor owns lease close.")
+        return 2
+    return 0
 
 
 def cmd_bootstrap(args: argparse.Namespace) -> int:
@@ -253,18 +335,24 @@ def build_parser() -> argparse.ArgumentParser:
     protocol.add_argument("--epic", required=True, help="Lane selector, for example devops.")
     protocol.add_argument("--stream", help="Stream ID. Default: resolve it from the lane.")
     protocol.set_defaults(func=cmd_protocol)
+    for command in (mint, questions, score, hydrate, status, protocol):
+        command.add_argument("--lane", dest="state_lane", choices=("cto",), help="Use the CTO DB lane with --epic epics.")
     return parser
 
 
 def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
     args.epic = args.epic.strip().lower()
+    if os.environ.get("SESSION_SEAT") == "cto":
+        args.state_lane = "cto"
     try:
         if args.repo is None:
             args.repo = state_root()
         # Hydration/protocol use routing aliases, without constructing epic paths.
         if args.subcommand not in {"hydrate", "protocol"}:
             validate_epic(args.epic)
+        if getattr(args, "state_lane", None) == "cto":
+            args.stream = _stream_id(args)
         return int(args.func(args))
     except (handoff_select.StreamResolutionError, ValueError) as exc:
         print(f"error: {exc}", file=sys.stderr)

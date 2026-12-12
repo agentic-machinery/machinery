@@ -392,7 +392,7 @@ def render_handoff_note(note: Mapping[str, object], *, lane: str) -> str:
     return "\n".join(lines) + "\n"
 
 
-def _read_newest_handoff_note(lane: str) -> dict[str, object] | None:
+def read_newest_handoff_note(lane: str) -> dict[str, object] | None:
     """Read the full note selected by the lane fence, including its current status."""
     listed = fetch_newest_handoff_note(lane)
     cli = _driver_state_cli()
@@ -491,6 +491,7 @@ class HandoffSelection:
     anchor_count: int
     reason: str
     attempts: tuple[tuple[str, int, int, int], ...]
+    note_id: str | None = None
 
 
 def _candidate_cache(
@@ -910,6 +911,7 @@ def build_facts(
     handoff_text: str,
     handoff_rel: str,
     raise_on_shortfall: bool = True,
+    handoff_note_id: str | None = None,
 ) -> list[dict[str, str]]:
     """Build exactly 10 unique {id,q,a} facts from durable sources only."""
     facts: list[dict[str, str]] = []
@@ -946,6 +948,22 @@ def build_facts(
         "What epic slug is this lane bound to?",
         epic,
     )
+    if handoff_note_id is not None:
+        add("handoff-note-id", "What is the exact ID of the active CTO handoff note?", handoff_note_id)
+
+    def add_next_actions() -> None:
+        next_bullets = _extract_handoff_bullets(handoff_text, heading_substrings=_NEXT_HEADING_MARKERS)
+        for i, bullet in enumerate(next_bullets[:3], start=1):
+            if not add(
+                f"next-handoff-{i}",
+                f"According to the handoff ({handoff_rel}), what is next-item #{i}?",
+                bullet,
+                reserve=workset_reserve,
+            ):
+                break
+
+    if handoff_note_id is not None:
+        add_next_actions()
 
     # 2) Pinned binding orders from stream (leave room for workset when present)
     pinned_orders = [e for e in stream_entries if e["type"] == "binding_order"]
@@ -970,18 +988,8 @@ def build_facts(
             break
 
     # 4) Handoff dual-write: Next Drive (reserve workset slots after these)
-    next_bullets = _extract_handoff_bullets(
-        handoff_text,
-        heading_substrings=_NEXT_HEADING_MARKERS,
-    )
-    for i, bullet in enumerate(next_bullets[:3], start=1):
-        if not add(
-            f"next-handoff-{i}",
-            f"According to the handoff ({handoff_rel}), what is next-item #{i}?",
-            bullet,
-            reserve=workset_reserve,
-        ):
-            break
+    if handoff_note_id is None:
+        add_next_actions()
 
     # 4b) Active Working Set — reserved slots (load-bearing mid-flight facts)
     for i, bullet in enumerate(working_set[:2], start=1):
@@ -1054,10 +1062,11 @@ def select_anchor_handoff(
     stream_entries: list[dict[str, str]],
     candidates: Sequence[LoadedCandidate | Path] | None = None,
     explicit: Path | None = None,
+    state_lane: str | None = None,
 ) -> HandoffSelection:
     """Measure facts from the DB note, or from a file-based caller's candidates."""
 
-    def measure(text: str, rel: str) -> tuple[int, int, int]:
+    def measure(text: str, rel: str, note_id: str | None = None) -> tuple[int, int, int]:
         next_n, hands_n = handoff_section_counts(text)
         built = build_facts(
             epic=epic,
@@ -1066,25 +1075,28 @@ def select_anchor_handoff(
             handoff_text=text,
             handoff_rel=rel,
             raise_on_shortfall=False,
+            handoff_note_id=note_id,
         )
         return len(built), next_n, hands_n
 
     if candidates is None:
-        note = _read_newest_handoff_note(epic)
+        lane = state_lane or epic
+        note = read_newest_handoff_note(lane)
         if note is None:
             return HandoffSelection(None, "", None, 0, "", ((NO_HANDOFF_LABEL, 0, 0, 0),))
 
-        full_text = render_handoff_note(note, lane=epic)
+        full_text = render_handoff_note(note, lane=lane)
         text = full_text[:SELECTION_TEXT_LIMIT]
         source = f"lu-driver-state show {note['id']}"
-        anchors, next_n, hands_n = measure(text, source)
+        anchors, next_n, hands_n = measure(text, source, str(note["id"]) if state_lane == "cto" else None)
         return HandoffSelection(
             path=None,
             text=text,
-            sha256=text_sha256(full_text),
+            sha256=text_sha256(str(note["statement"]) if state_lane == "cto" else full_text),
             anchor_count=anchors,
             reason=source if anchors >= N_ANCHORS else "",
             attempts=((source, anchors, next_n, hands_n),),
+            note_id=str(note["id"]) if state_lane == "cto" else None,
         )
 
     return select_handoff(

@@ -79,7 +79,8 @@ to locate and drain legacy `claude-cto-<id>` recipients with your session worker
 them as producer defects. The durable recipient is `claude-cto`; the authority refuses
 publication to per-session names.
 
-Inspect the `claude-epics` slot (see `area_assignments.yaml`, `epics.slots`) in backlog.
+Inspect both `claude-epics` and `codex-epics` (see `area_assignments.yaml`,
+`epics.slots`) during a provider transfer.
 Check the epics lease at `/api/session-streams/v1/status/{stream_id}`
 (`docs/runbooks/session-streams-monitor-api.md`). Drain that slot as an ordinary consumer
 only while no other epics driver holds the lease. Return the drain to that driver when
@@ -108,11 +109,12 @@ coverage or JUnit, unbound attempts, unknown or null fields and empty lists.
 The private operations doc names the host units and logs. Verify a clean tick, its wake
 and every running lane pane. Fix a failed or empty tick before nudging lanes. For a keeper
 alert, inspect the pane's process tree and confirm it can restart via the launcher child.
-After a keeper config edit, verify one tick before nudging. Claude waits for the tokened
-prompt. For live Codex drivers count `"type":"compacted"` events under
-`$CODEX_HOME/sessions`. Order handoff from the fourth, before the eighth, and at seven
-restart after `HANDOFF-DONE`. Measure each new lane rule against every lane this cycle
-and name its enforcement control.
+After a keeper config edit, verify one tick before nudging. The keeper sends
+the CTO a tokened handoff request. For Codex CTO, use the keeper's compact count
+for the exact current native thread. One request starts at four compactions.
+The keeper alerts at seven and holds before eight or whenever the count is
+unknown. A new native thread resets the count. The context guard and boot
+relaunch leave CTO restarts to the keeper.
 
 ## Queue and ownership
 

@@ -107,6 +107,7 @@ class Lane:
     provider_args: tuple[str, ...] = ()
     account_env: tuple[str, ...] = ()
     path_prepend: tuple[str, ...] = ()
+    restart_owner: str = "lane-tools"
 
     @property
     def target(self) -> str:
@@ -212,6 +213,11 @@ def parse_registry(data: Any) -> Registry:
         lead = raw.get("lead", False)
         if not isinstance(lead, bool):
             raise LaneConfigError(f"{where}: lead must be a boolean")
+        restart_owner = raw.get("restart_owner", "keeper" if session == "cto" else "lane-tools")
+        if restart_owner not in ("lane-tools", "keeper"):
+            raise LaneConfigError(f"{where}: RESTART_OWNER_INVALID")
+        if session == "cto" and restart_owner != "keeper":
+            raise LaneConfigError(f"{where}: CTO_RESTART_OWNER_REQUIRED")
         lanes.append(
             Lane(
                 session=session,
@@ -228,6 +234,7 @@ def parse_registry(data: Any) -> Registry:
                 provider_args=_strings(raw, "provider_args", where),
                 account_env=account_env,
                 path_prepend=tuple(_relative(p, where) for p in _strings(raw, "path_prepend", where)),
+                restart_owner=restart_owner,
             )
         )
     for attr in ("session", "name"):

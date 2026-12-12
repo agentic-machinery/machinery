@@ -1,14 +1,11 @@
 # Handoff
 
-Keep working until the keeper's handoff prompt; reply `HANDOFF-DONE` with its exact token.
-Claude uses that handoff; Codex compacts natively. Never stop early for a context percentage
-or ask the operator to restart. Watchers, waits and wake timers die with the session;
-the next one re-arms them from the tracker handoff.
-Before ending a turn that started a host unit, arm a wake on that unit.
-When the seat restarts itself rather than through the keeper, start the restart outside the
-seat's own process scope as the private operations doc describes: the launcher stops the seat's
-whole scope when its agent exits, so a child of the session dies with it. The restart counts
-only when its log shows the successor live.
+The keeper owns CTO restarts. On its handoff prompt, finish the current step,
+reconcile the tracker and prepare the requested destination. Codex uses native
+compaction and the [recall canary](../../thread-rollover/references/health.md#codex-cto-recall).
+Signal handback on canary failure and hold for the keeper's request. Keep the
+inbox and worker watchers armed through exit. Before ending a turn that started
+a host unit, arm a wake on that unit.
 
 1. Run a last [cycle](cycle.md) so every number is current. Check that every pool has queued work
    that will outlast the expected gap to the next session. Apply the cycle's queue step to any shortfall.
@@ -22,29 +19,36 @@ only when its log shows the successor live.
    Reconcile the open owner waits against tracker history and the owner's replies as described
    in [startup](startup.md#2a-read-the-journal-firing-alerts-and-owner-promises). Record each
    answer on its original ask with `owner-wait answer`, then rerun the render and open list.
-5. Prepare the rollover with the `thread-rollover` skill. Add one `handoff_note` item with
-   `lu-driver-state add --lane cto --kind handoff_note`, an owner and a done condition.
-   Include the details below in its statement and cite the work item IDs it names.
-   The keeper restarts the seat only when the lane has a `handoff_note` newer than the keeper's
-   handoff prompt (or the seat's own request-handoff call), so a note written earlier does not
-   count: write a fresh, full `handoff_note` after the prompt arrives.
+5. Add one fresh `handoff_note` after the keeper's request with
+   `lu-driver-state add --lane cto --kind handoff_note`, a unique request alias,
+   an owner and a done condition. Include the details below and read back the
+   full committed item with `show`. Look up the alias before retrying an
+   uncertain write. Prepare the directed rollover through
+   [thread-rollover](../../thread-rollover/references/prepare.md#native-cto-transfer)
+   using that exact note ID. Keep the resulting packet receipt outside the note.
    If the handoff names the Claude account the next seat must run on, set the CTO launcher's saved
    default Claude account to it (see the private operations doc) before the seat restarts, so a
    relaunch with no account argument starts on it. That setting is separate from the dispatch
    default account; both must name the same account when the handoff moves the seat.
-6. List every background Bash task and Monitor stream you started. Keep the inbox watcher
-   and the worker watchers armed after HANDOFF-DONE, and use `TaskStop` only on the other
-   background tasks before posting HANDOFF-DONE. A running task makes the TUI ask before exit;
-   the keeper's restart answers that prompt with "Exit and stop tasks", so the kept watchers
-   die when this session exits, before the successor starts. Nothing is lost: deliveries stay
-   queued in Fleet Comms, and the successor drains the inbox and re-arms the worker waits from
-   the handoff note first thing; the gap only delays the wake. Delegate workers are separate
-   processes and keep running.
-7. Write the durable brief (core.md P7) and drain the inbox one last time.
+6. List every background task and Monitor stream you started. In Claude, use
+   `TaskStop` for background tasks other than the retained inbox and worker
+   watchers. The keeper answers Claude's exit dialogue. In Codex, the
+   supervisor shuts down its watchers and the native process. The successor
+   drains durable deliveries and re-arms waits. Delegate workers keep running.
+7. Write the durable brief (core.md P7), drain the inbox one last time and
+   reconcile any late changes in their durable records. Then emit
+   `HANDOFF-DONE <exact keeper token>` and stop work. The keeper checks the
+   committed note's freshness, token, native thread and generation before exit.
 
 The `handoff_note` contains:
 
-- Timestamp, session ID and context percentage.
+- The next three actions by item ID, first as a numbered list.
+- Timestamp, native SessionStart ID and context. Put these exact field labels on
+  separate lines for the keeper's transfer check.
+  - `Handoff token: <exact keeper token>`
+  - `Predecessor thread: <native SessionStart ID>`
+  - `Stream generation: <SESSION_STREAM_GENERATION>`
+  - `Destination provider: <claude|codex>`
 - Mode: CTO-only or lanes running, worker cap and reviewer defaults in force.
 - Disk used and free, and what was cleaned this session.
 - Every open PR touched: repository, number, head SHA, verdict at that head, CI and queue state.
@@ -55,9 +59,7 @@ The `handoff_note` contains:
 - Owner answers from the last 24 hours, with the original ask IDs, and the IDs of still-open
   owner waits. Use the render's `Owner answers` section and the
   [owner-wait projection](recipes.md#journal-and-owner-promises). Use `show <ID>` for history.
-- The next three actions by item ID.
-- Startup: record the keeper's launcher argv, exact lineage and rollover IDs to resume
-  with `thread-rollover`, and the scratch helper path. The keeper restarts the seat.
+- Startup: record the keeper's launcher intent and scratch helper path.
 - Watcher IDs and what each watched, so the next session can re-arm them.
 
 Copy each worker's `run_nonce` whole: `dispatch.py wait --run-nonce` compares it exactly, so a

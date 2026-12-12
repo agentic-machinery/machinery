@@ -130,3 +130,20 @@ legacy intent `superseded_before_native_create`, and updates the lease last. It
 is idempotent for the same exact successor and refuses ambiguous, partial, or
 already-authorized native state. After success, begin again at `native-action
 --action create`; the repair command itself performs no native mutation.
+## Native CTO transfer
+
+Follow the [CTO handoff procedure](../../cto/references/handoff.md). Commit
+the fresh `cto` handoff note for the keeper's exact request and read back its
+full content. The note binds the request token, native predecessor thread,
+stream generation and admitted target provider. If a target is missing or
+changed, hold and reconcile with the keeper.
+
+```bash
+"$LEARN_UKRAINIAN_PYTHON" -I -m lu_machinery.orchestration.thread_handoff prepare \
+  --agent "$SESSION_HANDOFF_AGENT" --active-thread-id "$native_session_id" \
+  --cto-target "$destination_provider" --cto-note "$handoff_note_id"
+```
+
+Verify the prepared lineage, rollover and packet generation. The keeper
+preflights the destination, manages the predecessor exit, and starts the
+admitted launcher. Preserve the source namespace and native history.

@@ -16,7 +16,9 @@ for each line. Use the [compact tool recipes](recipes.md#keep-tool-results-small
 1. **Inbox.** Follow [startup](startup.md#4-identity-and-inbox) at cycle start, before dispatch,
    after workers settle and before handoff. Arm a wake when the `claude-cto` pending count goes
    above zero (`fleet_comms deliveries pending --recipient claude-cto`) as well as settle
-   wakes. A worker question waits at most one cycle. Use the
+   wakes. In Codex, use the keeper's verified idle wake via launcher-supervised
+   watchers. Defer while the seat is busy, paused or drafting. Check delivery
+   consumption and re-arm the wake. A worker question waits at most one cycle. Use the
    [inbox recipe](recipes.md#inbox-scope-and-worker-questions) to check prior orders before
    answering and inspect dead letters and failures.
 2. **Usage.** Read every catalog pool, including unused ones. Use the scorecard or the manual

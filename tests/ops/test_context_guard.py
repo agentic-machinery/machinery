@@ -8,15 +8,15 @@ import re
 import subprocess
 import sys
 from collections.abc import Callable
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
-from lu_machinery.common.repo_root import machinery_path
 
 import pytest
+
+from lu_machinery.common.repo_root import machinery_path
 from lu_machinery.ops import context_guard as cg
 from lu_machinery.ops.driver_lanes import EXIT_MARKER, PANE_SCRIPT, START_MARKER, load_registry
 from lu_machinery.session_canary import handoff_select
-
 from tests.helpers.product_tree import configured_roots  # noqa: F401
 from tests.ops._fake_tmux import BOOT, FakePane, FakeTmux
 
@@ -165,8 +165,11 @@ class Harness:
         for session, pane in panes.items():
             if pane.agent == "codex":
                 self.compactions(session, 0)
+        registry = load_registry()
+        # Exercise the existing guard state machine on a fixture lead lane.
+        legacy_lanes = tuple(replace(lane, restart_owner="lane-tools") for lane in registry.lanes)
         self.guard = cg.Guard(
-            registry=load_registry(),
+            registry=replace(registry, lanes=legacy_lanes),
             repo_root=tmp_path / "repo",
             tmux=cg.Tmux(
                 run=self.fake.run,
@@ -244,6 +247,17 @@ def test_missing_session_is_logged_and_skipped(tmp_path: Path) -> None:
     h.tick("infra-muse")
     assert h.logs == ["infra watch: tmux session infra-muse missing"]
     assert h.fake.typed() == []
+
+
+@pytest.mark.parametrize("provider", ["claude", "codex"])
+def test_context_guard_never_touches_keeper_owned_cto(tmp_path: Path, provider: str) -> None:
+    """Defect class: the legacy three-compact guard races the CTO keeper."""
+    h = Harness(tmp_path, cto=FakePane(agent=provider))
+    h.guard.registry = load_registry()
+    h.state["cto"] = {"phase": "handoff", "compactions": 8}
+    h.tick("cto")
+    assert "cto" not in h.state
+    assert h.fake.targets() == [] and h.sent == []
 
 
 def missing_lead_alert_times(h: Harness, minutes: int) -> list[int]:
@@ -1138,14 +1152,15 @@ def test_codex_compactions_trigger_handoff(tmp_path: Path) -> None:
     assert h.fake.typed("harness")[0].startswith("HANDOFF NOW")
 
 
-def test_tick_main_writes_state_and_log(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, configured_roots) -> None:
+@pytest.mark.usefixtures("configured_roots")
+def test_tick_main_writes_state_and_log(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     fake = FakeTmux()
     real = cg.Tmux
     monkeypatch.setattr(cg, "Tmux", lambda: real(run=fake.run, sleep=fake.sleep, clock=fake.clock))
     monkeypatch.setenv("LU_DRIVER_LANES_LOCAL", str(tmp_path / "absent.json"))
     assert cg.main(["tick", "--state-dir", str(tmp_path / "s")]) == 0
     assert (tmp_path / "s" / "state.json").is_file()
-    assert "tmux session cto missing" in (tmp_path / "s" / "guard.log").read_text(encoding="utf-8")
+    assert "cto: restart owned by keeper" in (tmp_path / "s" / "guard.log").read_text(encoding="utf-8")
 
 
 # ---- Fleet Comms adapters ----------------------------------------------------------

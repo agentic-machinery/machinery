@@ -316,14 +316,9 @@ launcher_adapter_prelease() {
   # shellcheck source=scripts/lib/thread_rollover_link.sh
   source "$LC_MACHINERY_DIR/lib/thread_rollover_link.sh"
   if [ "${LC_CODEX_CTO:-0}" = 1 ]; then
-    # This package PR supports a cold start. A pending transfer is owned by
-    # the subsequent directed-rollover change, never the generic replay path.
-    if ! resolve_codex_pending_rollover "$LU_STATE_ROOT" "$SESSION_HANDOFF_AGENT" "$stream" \
-      || [ -n "${CODEX_LAUNCHER_ROLLOVER_ID:-}" ]; then
-      launcher_error 'CTO_CODEX_CONTINUITY_UNAVAILABLE: a pending or unverifiable rollover requires directed transfer.'
-      return 1
-    fi
-    return 0
+    resolve_codex_pending_rollover "$LU_STATE_ROOT" "$SESSION_HANDOFF_AGENT" "$stream" codex \
+      && verify_cto_start_receipt
+    return $?
   fi
   if [ "$LC_DRY_RUN" = 1 ]; then
     # detect is read-only; a dry run reports the packet it would bind.
@@ -334,8 +329,7 @@ launcher_adapter_prelease() {
   resolve_codex_pending_rollover "$LC_CODEX_CANONICAL_ROOT" "$SESSION_HANDOFF_AGENT" "$stream"
 }
 launcher_adapter_canary() {
-  # The generic canary uses a product checkout board and lane, not the CTO
-  # database lane. Directed rollover supplies the CTO canary in the next PR.
+  # CTO mints from its DB note after native SessionStart and transfer confirmation.
   if [ "${LC_CODEX_CTO:-0}" = 1 ]; then return 0; fi
   local py stream
   py="$(launcher_project_python)" || exit 3

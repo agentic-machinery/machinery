@@ -946,7 +946,12 @@ _WORKSPACE_TEMPLATE = machinery_path("lib/lu-start-cto.workspace.sh").read_text(
 def _render_workspace_template(path: Path, **values: str) -> Path:
     """Render the released template the way a host does: each @NAME@ becomes one quoted literal."""
     source = _WORKSPACE_TEMPLATE
-    for key, value in values.items():
+    for key, value in {
+        "CODEX_LAUNCHER": str(machinery_path("start-codex-cto.sh")),
+        "CODEX_ENABLED": "0",
+        "CODEX_ACCOUNT": "sub",
+        **values,
+    }.items():
         source = source.replace("@" + key + "@", shlex.quote(value))
     assert re.search(r"@[A-Z_]+@", source) is None, "every placeholder is rendered"
     path.write_text(source)
@@ -1213,16 +1218,28 @@ def test_cto_successor_signature_binds_the_launch_mode(tmp_path: Path, monkeypat
 
     written = iter(range(1, 100))
 
-    def template(launcher: Path | str, repo: Path = workspace, selector: str = str(tmp_path / "selector profile.sh")) -> Path:
+    def template(
+        launcher: Path | str, repo: Path = workspace, selector: str = str(tmp_path / "selector profile.sh"),
+        *, codex_enabled: str = "0",
+    ) -> Path:
         """A wrapper file of its own per call, so each row is checked with its own contents."""
         return _render_workspace_template(
             tmp_path / f"lu-start-cto-{next(written)}", REPO=str(repo), CFG=str(config), LAUNCHER=str(launcher),
             SELECTOR_PROFILE=selector, MODEL="claude-opus-5-5", EFFORT="high",
-            KICK="kick", ACCOUNT_A=str(tmp_path / "account"), ACCOUNT_B=str(tmp_path / "account-b"))
+            KICK="kick", ACCOUNT_A=str(tmp_path / "account"), ACCOUNT_B=str(tmp_path / "account-b"),
+            CODEX_ENABLED=codex_enabled)
 
     monkeypatch.chdir(workspace)
     monkeypatch.setenv("LC_WORKSPACE_ROOT", str(workspace))
     assert len(cto_wrapper_signature(template(package_wrapper), workspace, package_wrapper, args)) == 64
+    codex_wrapper = machinery_path("start-codex-cto.sh")
+    codex_args = ["--account", "sub", "--role-file", str(config / "CTO-ROLE-PROMPT.txt")]
+    enabled_wrapper = template(package_wrapper, codex_enabled="1")
+    assert len(cto_wrapper_signature(enabled_wrapper, workspace, codex_wrapper, codex_args)) == 64
+    with pytest.raises(SupervisorError, match="cto-wrapper-unsupported"):
+        cto_wrapper_signature(template(package_wrapper), workspace, codex_wrapper, codex_args)
+    with pytest.raises(SupervisorError, match="cto-wrapper-unsupported"):
+        cto_wrapper_signature(enabled_wrapper, workspace, codex_wrapper, [*codex_args, "--resume"])
     stray = workspace / "start-claude-cto.sh"
     stray.write_text("#!/usr/bin/env bash\n")
     other = tmp_path / "other"
@@ -1270,7 +1287,9 @@ def test_cto_successor_signature_binds_the_launch_mode(tmp_path: Path, monkeypat
         cto_wrapper_signature(template(package_wrapper), workspace, package_wrapper, args)
 
 
-def _workspace_start_host(tmp_path: Path, launcher_body: str) -> tuple[Path, dict[str, str], Path]:
+def _workspace_start_host(
+    tmp_path: Path, launcher_body: str, *, codex_enabled: str = "0",
+) -> tuple[Path, dict[str, str], Path]:
     """A rendered workspace start with fake process, auth and launcher programs and a selector profile.
 
     The launcher stand-in records its working directory, argv and environment; the real flock and
@@ -1290,16 +1309,52 @@ def _workspace_start_host(tmp_path: Path, launcher_body: str) -> tuple[Path, dic
         "pgrep": "exit 1",
         "claude": f'printf "claude %s\\n" "$*" >> {shlex.quote(str(calls))}\nprintf \'%s\\n\' \'{{"loggedIn": true}}\'',
         "cto-launcher": launcher_body,
+        "codex-cto-launcher": launcher_body,
     }.items():
         (bindir / name).write_text("#!/bin/bash\n" + body + "\n")
         (bindir / name).chmod(0o755)
     wrapper = _render_workspace_template(
         tmp_path / "lu-start-cto", REPO=str(workspace), CFG=str(config), LAUNCHER=str(bindir / "cto-launcher"),
         SELECTOR_PROFILE=str(profile), MODEL="claude-opus-5-5", EFFORT="high", KICK="kick;",
-        ACCOUNT_A=str(account), ACCOUNT_B=str(tmp_path / "absent-account-b"))
+        ACCOUNT_A=str(account), ACCOUNT_B=str(tmp_path / "absent-account-b"),
+        CODEX_LAUNCHER=str(bindir / "codex-cto-launcher"), CODEX_ENABLED=codex_enabled)
     env = launcher_environment(tmp_path=tmp_path)
     env["PATH"] = f"{bindir}{os.pathsep}{env['PATH']}"
     return wrapper, env, config
+
+
+@pytest.mark.parametrize("enabled", ["0", "1"])
+def test_workspace_cto_recovery_pins_the_admitted_provider(tmp_path, enabled):
+    """Defect class: restart defaults to Claude or bypasses the Codex trial switch."""
+    record = tmp_path / "provider-argv"
+    wrapper, env, config = _workspace_start_host(
+        tmp_path, f'printf "%s\\n" "$@" > {shlex.quote(str(record))}', codex_enabled=enabled,
+    )
+    tmux = tmp_path / "bin/tmux"
+    tmux.write_text("#!/bin/sh\nexit 1\n")
+    tmux.chmod(0o755)
+    interpreter = tmp_path / "bin/start-python"
+    interpreter.write_text("#!/bin/sh\nprintf '%s\\n' '{\"status\":\"none\"}'\n")
+    interpreter.chmod(0o755)
+    env["LU_PYTHON"] = str(interpreter)
+
+    def start(*args):
+        return subprocess.run([str(wrapper), "--here", *args], env=env, capture_output=True, text=True, timeout=30)
+
+    assert "CTO_PROVIDER_INTENT_UNAVAILABLE" in start("--recover").stderr
+    result = start("--provider", "codex")
+    if enabled == "0":
+        assert result.returncode == 4 and "CTO_CODEX_OPT_IN_REQUIRED" in result.stderr
+        assert not record.exists() and not (config / "cto-provider").exists()
+        return
+    assert result.returncode == 0, result.stderr
+    expected = ["--account", "sub", "--role-file", str(config / "CTO-ROLE-PROMPT.txt")]
+    assert record.read_text().splitlines() == expected
+    assert (config / "cto-provider").read_text() == "codex\n"
+    assert start("--recover").returncode == 0
+    assert record.read_text().splitlines() == expected
+    assert start().returncode == 0
+    assert (config / "cto-provider").read_text() == "claude\n"
 
 
 def _recorded(path: Path) -> tuple[list[str], dict[str, str]]:
@@ -1356,7 +1411,7 @@ def test_cto_workspace_start_gives_the_pane_the_callers_selector_and_roots(tmp_p
     # The pane runs this start again (--pane): its checks, account save and launcher all run
     # under the start.lock its own flock holds, not on the detached client's earlier checks.
     session = tmux_argv.with_suffix(".session").read_bytes().split(b"\0")[:-1]
-    assert [arg.decode() for arg in session[-3:]] == [str(wrapper), "a", "--pane"]
+    assert [arg.decode() for arg in session[-5:]] == [str(wrapper), "--provider", "claude", "a", "--pane"]
     assert record.with_suffix(".lock").read_text().split() == ["held", "flock"]
     assert (tmp_path / "calls").read_text().count("claude auth status") == 2
     assert (tmp_path / "cto config/claude-account").read_text() == "a\n"

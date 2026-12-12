@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
-# lu-start-cto: start the combined CTO and cross-epic lead from the CTO workspace through the
-# installed package launcher (start-claude-cto.sh: lease claim, SessionStart, drive-epic binding).
+# lu-start-cto: start the CTO from its workspace through the installed native launcher.
 #
-# Usage:  lu-start-cto [a|b] [--here]
+# Usage: lu-start-cto [--provider claude|codex | --recover] [a|b] [--here]
+#   Cold starts default to Claude. The keeper uses --recover for the last admitted provider.
 #   a|b     Claude account for this start. Optional; it is also saved as the default, so
 #           automatic relaunches use it too. Omitted: the saved default in CFG/claude-account.
 #   --here  restart inside the current pane (a pane in session cto if that session exists);
@@ -21,6 +21,9 @@ set -euo pipefail
 REPO=@REPO@
 CFG=@CFG@
 LAUNCHER=@LAUNCHER@
+CODEX_LAUNCHER=@CODEX_LAUNCHER@
+CODEX_ENABLED=@CODEX_ENABLED@
+CODEX_ACCOUNT=@CODEX_ACCOUNT@
 SELECTOR_PROFILE=@SELECTOR_PROFILE@
 MODEL=@MODEL@
 EFFORT=@EFFORT@
@@ -28,6 +31,7 @@ KICK=@KICK@
 ROLE=$CFG/CTO-ROLE-PROMPT.txt
 ACCT_FILE=$CFG/claude-account
 LOCK=$CFG/start.lock
+PROVIDER_FILE=$CFG/cto-provider
 # This start's own path, before any cd, for the pane that runs it again.
 SELF="$(CDPATH='' cd -P -- "$(dirname -- "$0")" && pwd -P)/${0##*/}"
 # The selector, root and interpreter settings (lu_machinery.common.repo_root) a new pane takes
@@ -38,6 +42,7 @@ PANE_ENV_VARS=(
   LU_STATE_ROOT LEARN_UKRAINIAN_STATE_ROOT
   LU_PRODUCT_ROOT
   LU_PYTHON LEARN_UKRAINIAN_PYTHON
+  CTO_START_EXPECTED_RECEIPT
   LU_REPOS_ROOT LU_PROFILE_PATH
   LU_GITHUB_SLUG LEARN_UKRAINIAN_GITHUB_SLUG
 )
@@ -45,15 +50,34 @@ PANE_ENV_VARS=(
 HERE=0
 PANE=0
 ACCT=""
-for arg in "$@"; do
-  case "$arg" in
+PROVIDER=""
+RECOVER=0
+ORIGINAL_ARGS=("$@")
+while [ "$#" -gt 0 ]; do
+  case "$1" in
     --here) HERE=1 ;;
     --pane) HERE=1 PANE=1 ;;
-    a|b) ACCT=$arg ;;
+    --provider)
+      [ -z "$PROVIDER" ] && [ "$#" -ge 2 ] || { echo CTO_PROVIDER_ARGUMENT_INVALID >&2; exit 2; }
+      PROVIDER=$2
+      case "$PROVIDER" in claude|codex) ;; *) echo CTO_PROVIDER_ARGUMENT_INVALID >&2; exit 2 ;; esac
+      shift
+      ;;
+    --recover)
+      [ "$RECOVER" = 0 ] || { echo CTO_PROVIDER_ARGUMENT_INVALID >&2; exit 2; }
+      RECOVER=1
+      ;;
+    a|b) ACCT=$1 ;;
     -h|--help) sed -n '2,13p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
-    *) echo "unknown argument: $arg (usage: lu-start-cto [a|b] [--here])" >&2; exit 2 ;;
+    *) echo CTO_PROVIDER_ARGUMENT_INVALID >&2; exit 2 ;;
   esac
+  shift
 done
+if { [ "$RECOVER" = 1 ] && [ -n "$PROVIDER" ]; } \
+  || { [ "$PANE" = 1 ] && [ -z "$PROVIDER" ]; }; then
+  echo CTO_PROVIDER_ARGUMENT_INVALID >&2
+  exit 2
+fi
 
 # A supervised in-place successor is the predecessor's scoped launcher, which
 # session_supervisor_exec_successor replaces with `lu-start-cto --here` after it stopped the
@@ -80,8 +104,27 @@ if [ "$SUCCESSOR" = 0 ]; then
     [ "${HOLDER[index]-}" = "${LOCK_ARGV[index]}" ] || LOCKED=0
   done
   if [ "$LOCKED" = 0 ]; then
-    exec "${LOCK_ARGV[@]}" "$0" "$@"
+    exec "${LOCK_ARGV[@]}" "$0" "${ORIGINAL_ARGS[@]}"
   fi
+fi
+
+if [ "$RECOVER" = 1 ]; then
+  [ ! -L "$PROVIDER_FILE" ] && [ -f "$PROVIDER_FILE" ] \
+    && PROVIDER=$(< "$PROVIDER_FILE") || { echo CTO_PROVIDER_INTENT_UNAVAILABLE >&2; exit 4; }
+  case "$PROVIDER" in claude|codex) ;; *) echo CTO_PROVIDER_INTENT_INVALID >&2; exit 4 ;; esac
+fi
+PROVIDER=${PROVIDER:-claude}
+if [ "$PROVIDER" = codex ]; then
+  [ "$CODEX_ENABLED" = 1 ] || { echo CTO_CODEX_OPT_IN_REQUIRED >&2; exit 4; }
+  [ -z "$ACCT" ] || { echo CTO_CODEX_CLAUDE_ACCOUNT_CONFLICT >&2; exit 2; }
+  [ -n "$CODEX_ACCOUNT" ] && [[ "$CODEX_LAUNCHER" == /* ]] \
+    && [ -x "$CODEX_LAUNCHER" ] && [ ! -L "$CODEX_LAUNCHER" ] \
+    || { echo CTO_CODEX_LAUNCHER_UNAVAILABLE >&2; exit 4; }
+fi
+if [ "$SUCCESSOR" = 1 ] && [ "$PROVIDER" != claude ]; then
+  # Claude's supervisor calls --here; Codex replays its own signed argv.
+  echo CTO_SUPERVISOR_PROVIDER_MISMATCH >&2
+  exit 3
 fi
 
 [ -r "$ROLE" ] || { echo "missing $ROLE" >&2; exit 4; }
@@ -93,6 +136,28 @@ unset LU_FLEET_REPO_SELECTOR_FILE
 [[ -n "${LU_FLEET_REPO_SELECTOR_FILE:-}" && -n "${LU_FLEET_REPO_SELECTOR_FILE//[[:space:]]/}" ]] \
   || { echo "refused: $SELECTOR_PROFILE did not set LU_FLEET_REPO_SELECTOR_FILE" >&2; exit 4; }
 export LU_FLEET_REPO_SELECTOR_FILE
+
+unset CTO_LAUNCHER_ROLLOVER_RECEIPT
+if [ "$CODEX_ENABLED" = 1 ]; then
+  START_PYTHON=${LU_PYTHON:-${LEARN_UKRAINIAN_PYTHON:-}}
+  [[ "$START_PYTHON" == /* ]] && [ -x "$START_PYTHON" ] \
+    || { echo CTO_PROVIDER_PREFLIGHT_UNAVAILABLE >&2; exit 4; }
+  PREFLIGHT=$(env -u SESSION_STREAM_ID timeout --foreground -k 2s 10s "$START_PYTHON" -I \
+    -m lu_machinery.orchestration.thread_handoff detect --agent "$PROVIDER-epics" \
+    --cto-target "$PROVIDER" --format json) || { echo CTO_PROVIDER_PREFLIGHT_REFUSED >&2; exit 4; }
+  RECEIPT=$(jq -er --arg provider "$PROVIDER" '
+    if .status == "directed" and (.cto_receipt | type == "string" and test("^[0-9a-f]{64}$")) then .cto_receipt
+    elif .status == "none" or ($provider == "claude" and (.status == "pending_start" or .status == "resumed")) then "none"
+    else error("CTO_PROVIDER_PREFLIGHT_REFUSED")
+    end' <<< "$PREFLIGHT") || { echo CTO_PROVIDER_PREFLIGHT_REFUSED >&2; exit 4; }
+  if [ "$PANE" = 1 ] && [ "${CTO_START_EXPECTED_RECEIPT:-}" != "$RECEIPT" ]; then
+    echo CTO_PROVIDER_PREFLIGHT_CHANGED >&2
+    exit 4
+  fi
+  export CTO_START_EXPECTED_RECEIPT="$RECEIPT"
+else
+  unset CTO_START_EXPECTED_RECEIPT CTO_LAUNCHER_ROLLOVER_RECEIPT
+fi
 
 ANCESTORS=" "
 STAT_END=") "
@@ -129,28 +194,38 @@ if tmux has-session -t =cto 2>/dev/null; then
   fi
 fi
 
-if [ -z "$ACCT" ]; then
+if [ "$PROVIDER" = claude ] && [ -z "$ACCT" ]; then
   ACCT=$(tr -d '[:space:]' < "$ACCT_FILE" 2>/dev/null || true)
   [ "$ACCT" = b ] || ACCT=a
 fi
-if [ "$ACCT" = b ]; then DIR=@ACCOUNT_B@; else DIR=@ACCOUNT_A@; fi
-[ -s "$DIR/.credentials.json" ] || { echo "refused: account $ACCT ($DIR) is not logged in" >&2; exit 4; }
-# Bounded, and read whole: grep -q under pipefail could fail a logged-in status on SIGPIPE.
-AUTH=$(CLAUDE_CONFIG_DIR=$DIR timeout --foreground -k 2s 10s claude auth status </dev/null 2>/dev/null) || AUTH=""
-[[ "$AUTH" == *'"loggedIn": true'* ]] \
-  || { echo "refused: account $ACCT is not logged in; run: CLAUDE_CONFIG_DIR=$DIR claude, then /login" >&2; exit 4; }
-printf '%s\n' "$ACCT" > "$ACCT_FILE"
-echo "CTO seat: Claude account $ACCT ($DIR)"
-export CLAUDE_CONFIG_DIR=$DIR
-export CLAUDE_CODE_EXPERIMENTAL_CODE_MODE=1
-
-LAUNCH=("$LAUNCHER" --epic epics --model "$MODEL" --effort "$EFFORT" "$KICK" -- --dangerously-skip-permissions)
+ACCOUNT_ARGS=()
+if [ "$PROVIDER" = claude ]; then
+  if [ "$ACCT" = b ]; then DIR=@ACCOUNT_B@; else DIR=@ACCOUNT_A@; fi
+  [ -s "$DIR/.credentials.json" ] || { echo "refused: account $ACCT is not logged in" >&2; exit 4; }
+  # Read the whole bounded output so an early match cannot cause SIGPIPE.
+  AUTH=$(CLAUDE_CONFIG_DIR=$DIR timeout --foreground -k 2s 10s claude auth status </dev/null 2>/dev/null) || AUTH=""
+  [[ "$AUTH" == *'"loggedIn": true'* ]] || { echo "refused: account $ACCT is not logged in" >&2; exit 4; }
+  printf '%s\n' "$ACCT" > "$ACCT_FILE"
+  export CLAUDE_CONFIG_DIR=$DIR
+  export CLAUDE_CODE_EXPERIMENTAL_CODE_MODE=1
+  ACCOUNT_ARGS=("$ACCT")
+fi
 cd -- "$REPO"
 if [ "$HERE" = 1 ]; then
+  # Only the pane holding start.lock records the admitted launch intent.
+  umask 077
+  INTENT=$(mktemp "$CFG/.cto-provider.XXXXXX")
+  trap 'if [ -e "$INTENT" ]; then rm -- "$INTENT"; fi' EXIT
+  printf '%s\n' "$PROVIDER" > "$INTENT"
+  mv -T -- "$INTENT" "$PROVIDER_FILE"
+  if [ "$PROVIDER" = codex ]; then
+    LC_WORKSPACE_ROOT="$REPO" exec "$CODEX_LAUNCHER" --account "$CODEX_ACCOUNT" --role-file "$ROLE"
+  fi
   ROLE_TEXT=$(cat "$ROLE")
-  LC_WORKSPACE_ROOT="$REPO" exec "${LAUNCH[@]}" --append-system-prompt "$ROLE_TEXT"
+  LC_WORKSPACE_ROOT="$REPO" exec "$LAUNCHER" --epic epics --model "$MODEL" --effort "$EFFORT" "$KICK" \
+    -- --dangerously-skip-permissions --append-system-prompt "$ROLE_TEXT"
 fi
-TMUX_ARGS=(new-session -d -s cto -e "CLAUDE_CONFIG_DIR=$CLAUDE_CONFIG_DIR" -e "LC_WORKSPACE_ROOT=")
+TMUX_ARGS=(new-session -d -s cto -e "CLAUDE_CONFIG_DIR=${CLAUDE_CONFIG_DIR:-}" -e "LC_WORKSPACE_ROOT=")
 for var in "${PANE_ENV_VARS[@]}"; do
   TMUX_ARGS+=(-e "$var=${!var:-}")
 done
@@ -162,7 +237,7 @@ done
 # shellcheck disable=SC2016
 TMUX_ARGS+=(
   bash -c 'count=$1; shift; for v in "${@:1:count}"; do [ -n "${!v:-}" ] || unset "$v"; done; shift "$count"; unset LC_WORKSPACE_ROOT; "$@" || echo "lu-start-cto exited with status $?" >&2; exec bash'
-  lu-start-cto "${#PANE_ENV_VARS[@]}" "${PANE_ENV_VARS[@]}" "$SELF" "$ACCT" --pane
+  lu-start-cto "${#PANE_ENV_VARS[@]}" "${PANE_ENV_VARS[@]}" "$SELF" --provider "$PROVIDER" "${ACCOUNT_ARGS[@]}" --pane
 )
 # tmux reads an argument's trailing semicolon as a command separator.
 for index in "${!TMUX_ARGS[@]}"; do
