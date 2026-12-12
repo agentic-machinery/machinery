@@ -48,6 +48,7 @@ from pathlib import Path
 from typing import Literal
 
 from lu_machinery import host_context
+from lu_machinery.agent_runtime.agy_accounts import AGY_ACCOUNT_LABELS
 from lu_machinery.common import json_depth, task_scratch, test_slots
 from lu_machinery.common.git_context import sanitized_git_env
 from lu_machinery.common.repo_root import (
@@ -143,7 +144,8 @@ RELEASE_PR_KINDS = ("adopt", "post-release", "rehearsal-pin")
 _RELEASE_REVIEW_PROFILES = ("infra", "code")
 _RISK_ORDER: Mapping[str, int] = {"low": 0, "medium": 1, "high": 2, "critical": 3}
 _DISPATCH_REVIEWER_FLAGS = frozenset({
-    "--agent", "--model", "--effort", "--codex-account", "--claude-account", "--provider", "--contributor-mode",
+    "--agent", "--model", "--effort", "--codex-account", "--claude-account", "--agy-account",
+    "--provider", "--contributor-mode",
 })
 _DISPATCH_FORBIDDEN_FLAGS = frozenset({
     "--force-admission", "--admin", "--auto", "--delete-branch", "--expect-queue",
@@ -247,7 +249,7 @@ def _parse_reviewer_invocation(invocation: str) -> list[str]:
             raise CutError(f"RELEASE_REVIEW_INVOCATION_REFUSED: unsupported flag {flag!r} in resolver invocation")
         if flag in seen:
             raise CutError(f"RELEASE_REVIEW_INVOCATION_REFUSED: duplicate flag {flag!r} in resolver invocation")
-        if not value or value.startswith("-"):
+        if not value or value.startswith("-") or (flag == "--agy-account" and value not in AGY_ACCOUNT_LABELS):
             raise CutError(f"RELEASE_REVIEW_INVOCATION_REFUSED: invalid value for {flag!r}")
         seen.add(flag)
         flags.extend((flag, value))

@@ -3982,9 +3982,9 @@ def test_release_pr_created_without_review_dispatch_or_owner_custody(tmp_path, m
 
 
 def test_release_review_dispatch_refuses_landing_gate_bypass(tmp_path, monkeypatch):
-    """Defect class: automated release-PR review dispatch bypasses a landing gate (force-admission, merge verb,
-    budget/resolver/tier refusal bypass, fork/closed PR, or overwriting live owner/keeper custody)."""
+    """Defect classes: release review rejects a catalog route or admits invalid input or a gate bypass."""
     from lu_machinery.orchestration import pr_ownership
+    from lu_machinery.review.reviewer_resolver import review_ladders
 
     state = tmp_path / "state"
     tasks = state / "batch_state" / "tasks"
@@ -3998,7 +3998,21 @@ def test_release_review_dispatch_refuses_landing_gate_bypass(tmp_path, monkeypat
     head_sha = _git(repo_root, "rev-parse", "HEAD")
     machinery_repo = "agentic-machinery/machinery"
 
-    # 1. Resolver invocation parser refuses forbidden/landing-bypass flags and non-allowlisted flags.
+    # 1. Preserve every catalog review invocation and reject invalid or out-of-scope arguments.
+    for ladder in review_ladders().values():
+        for rung in ladder:
+            for candidate in rung:
+                tokens = shlex.split(candidate.invocation)
+                assert release_cut._parse_reviewer_invocation(candidate.invocation) == tokens[tokens.index("dispatch") + 1:]
+
+    agy_flags = ["--agent", "agy", "--model", "gemini-4-neon-high", "--agy-account"]
+    invocation_prefix = ".venv/bin/python -m lu_machinery.dispatch dispatch "
+    for account in ("a", "b"):
+        flags = [*agy_flags, account]
+        assert release_cut._parse_reviewer_invocation(invocation_prefix + shlex.join(flags)) == flags
+    with pytest.raises(CutError, match="RELEASE_REVIEW_INVOCATION_REFUSED: invalid value for '--agy-account'"):
+        release_cut._parse_reviewer_invocation(invocation_prefix + shlex.join([*agy_flags, "unknown"]))
+
     for bad in (
         ".venv/bin/python -m lu_machinery.dispatch dispatch --agent codex --model gpt-6.2-sol --force-admission urgent",
         ".venv/bin/python -m lu_machinery.dispatch dispatch --agent codex --model gpt-6.2-sol --admin yes",
