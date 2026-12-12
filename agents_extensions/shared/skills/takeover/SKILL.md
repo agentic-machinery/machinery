@@ -78,7 +78,8 @@ PY="$LU_PYTHON"
    For a fresh PR, use the lifecycle issue and ledger named in the replacement brief if a
    [scope transfer](../full-send/references/delivery.md#hand-off-record) was required.
    When the issue already has a task-lifecycle ledger from another identity (`init` refuses it
-   and `init --reuse` refuses the identity), bind your own identity for a same-PR successor
+   and `init --reuse` refuses the identity),
+   [bind your own identity](../../contracts/task-lifecycle-closeout.md#binding-a-successor-identity)
    with the same arguments as `init`. Never move or edit a ledger by hand:
 
    ```bash
@@ -87,8 +88,10 @@ PY="$LU_PYTHON"
    ```
 
    It archives the predecessor byte for byte under `predecessors/`, records the archive path
-   and sha256 in the new ledger, and refuses any AC, policy, author-family, issue, PR or stream
-   difference, or a held lock. Evidence starts empty: re-record it for the current head.
+   and sha256 in the new ledger, and refuses any AC, policy, author-family, issue or stream
+   difference, or a held lock. For an authorized replacement PR, add `--pr <number>` when
+   GitHub confirms the predecessor PR is closed unmerged. Evidence starts empty.
+   Re-record it for the current head.
 5. **Preserve credit.** Keep Git authorship and existing `Co-authored-by` trailers; use verified
    identities from the commits, never guessed emails:
 

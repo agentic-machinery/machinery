@@ -1455,13 +1455,14 @@ def bind_successor(
     archive_path: Path,
     archive_sha256: str,
     now: str,
+    predecessor_pr: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Build a successor ledger for the same issue task, refusing any policy drift.
 
     The successor starts with no evidence or receipts; the archived predecessor
-    keeps them. Only the thread identity changes, plus an optional PR binding
-    when the predecessor had none. A remaining-scope disposition is carried
-    unchanged so closure still sees it, unless it cites predecessor evidence.
+    keeps them. A new PR may bind an unbound ledger or replace a PR that a
+    repository-qualified GitHub read confirms is closed unmerged. A remaining-scope
+    disposition is carried unchanged unless it cites predecessor evidence.
     """
     prior = validate_lifecycle(predecessor)
     successor = task_identity.validate_identity(identity)
@@ -1488,9 +1489,21 @@ def bind_successor(
             "SUCCESSOR_IDENTITY_UNCHANGED", "the successor identity equals the predecessor's; use init --reuse"
         )
     bound_pr = prior["pr"]["number"]
-    if pr_number is not None and bound_pr is not None and pr_number != bound_pr:
+    replacing_pr = pr_number is not None and bound_pr is not None and pr_number != bound_pr
+    if replacing_pr and not (
+        isinstance(predecessor_pr, Mapping)
+        and type(predecessor_pr.get("number")) is int
+        and predecessor_pr["number"] == bound_pr
+        and _github_path(predecessor_pr.get("html_url"), previous["repository"]) == f"pull/{bound_pr}"
+        and predecessor_pr.get("state") == "closed"
+        and predecessor_pr.get("merged") is False
+        and "merged_at" in predecessor_pr
+        and predecessor_pr["merged_at"] is None
+    ):
         raise EvidencePolicyError(
-            "SUCCESSOR_PR_MISMATCH", f"successor PR #{pr_number} differs from the predecessor's PR #{bound_pr}"
+            "SUCCESSOR_PR_MISMATCH",
+            f"successor PR #{pr_number} differs from the predecessor's PR #{bound_pr}, "
+            "which GitHub did not confirm is closed unmerged",
         )
     if ac_snapshot["content_hash"] != prior["ac_snapshot"]["content_hash"]:
         raise EvidencePolicyError(
@@ -1520,9 +1533,9 @@ def bind_successor(
         ac_snapshot=prior["ac_snapshot"],
         required_checks=list(prior["required_checks"]),
         now=now,
-        pr_number=bound_pr if bound_pr is not None else pr_number,
+        pr_number=bound_pr if pr_number is None else pr_number,
     )
-    if bound_pr is not None:
+    if bound_pr is not None and not replacing_pr:
         ledger["pr"] = deepcopy(prior["pr"])
     ledger["remaining_scope"] = deepcopy(prior["remaining_scope"])
     if prior.get("evidence_type_corrections"):
@@ -1532,6 +1545,11 @@ def bind_successor(
         "sha256": archive_sha256,
         "bound_at": now,
     }
+    if replacing_pr:
+        ledger["predecessor_ledger"]["pr_replacement"] = {
+            "predecessor_pr": bound_pr,
+            "reason": "predecessor_closed_unmerged",
+        }
     return validate_lifecycle(ledger)
 
 

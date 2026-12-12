@@ -902,29 +902,21 @@ def _write_json(path: Path, payload: object) -> Path:
     return path
 
 
-def _init_args(tmp_path: Path, identity_path: Path) -> object:
+def _init_command(tmp_path: Path, identity_path: Path) -> list[str]:
     policy_path = _write_json(
         tmp_path / "policy.json",
         {"AC-IMPL": {"due_state": "IMPLEMENTATION_READY", "required_evidence": ["test"]}},
     )
+    return [
+        "init", "--identity-file", str(identity_path), "--ac-policy", str(policy_path),
+        "--author-family", "codex", "--required-check", "CI Gate",
+        "--state-file", str(tmp_path / "lifecycle.json"), "--now", NOW,
+    ]
+
+
+def _init_args(tmp_path: Path, identity_path: Path) -> object:
     return task_closeout.build_parser().parse_args(
-        [
-            "--repo-root",
-            str(tmp_path),
-            "init",
-            "--identity-file",
-            str(identity_path),
-            "--ac-policy",
-            str(policy_path),
-            "--author-family",
-            "codex",
-            "--required-check",
-            "CI Gate",
-            "--state-file",
-            str(tmp_path / "lifecycle.json"),
-            "--now",
-            NOW,
-        ]
+        ["--repo-root", str(tmp_path), *_init_command(tmp_path, identity_path)]
     )
 
 
@@ -1036,7 +1028,6 @@ def test_bind_successor_archives_predecessor_bytes_and_records_hash(
         ("repository", "SUCCESSOR_REPOSITORY_MISMATCH"),
         ("issue", "SUCCESSOR_ISSUE_MISMATCH"),
         ("stream", "SUCCESSOR_STREAM_MISMATCH"),
-        ("pr", "SUCCESSOR_PR_MISMATCH"),
         ("unchanged-identity", "SUCCESSOR_IDENTITY_UNCHANGED"),
         ("lock-held", "LIFECYCLE_LOCK_HELD"),
         ("missing-predecessor", "PREDECESSOR_LEDGER_MISSING"),
@@ -1085,8 +1076,6 @@ def test_bind_successor_refuses_mismatches_without_touching_ledgers(
         )
         successor = _with_option(successor, "--stream-epic", "11")
         successor = [*successor, "--state-file", str(path)]
-    elif mismatch == "pr":
-        successor = _with_option(successor, "--pr", "78")
     elif mismatch == "unchanged-identity":
         successor = _with_option(successor, "--fresh-task-id", "native-driver-42")
     elif mismatch == "missing-predecessor":
@@ -1100,6 +1089,63 @@ def test_bind_successor_refuses_mismatches_without_touching_ledgers(
     assert json.loads(capsys.readouterr().err)["error_code"] == code
     assert path.read_bytes() == before
     assert not (path.parent / "predecessors").exists()
+
+
+@pytest.mark.parametrize(
+    "pr_fields,allowed",
+    [
+        ({"state": "closed", "merged": False, "merged_at": None}, True),
+        ({"state": "open", "merged": False, "merged_at": None}, False),
+        ({"state": "closed", "merged": True, "merged_at": NOW}, False),
+        ({"state": "closed", "merged": False}, False),
+        ({"state": "closed", "merged": False, "merged_at": None, "number": 76}, False),
+    ],
+    ids=["closed-unmerged", "open", "merged", "missing-merge-time", "wrong-pr"],
+)
+def test_bind_successor_replaces_only_a_closed_unmerged_pr(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys, github_transport, pr_fields, allowed: bool,
+) -> None:
+    """Defect class: rejecting legitimate replacement PRs or accepting replacements without exact closure proof."""
+    from lu_machinery.common.github_client import Response
+
+    _stub_fresh_init(tmp_path, monkeypatch)
+    command = [*_fresh_init_command(tmp_path), "--pr", "77"]
+    assert task_closeout.main(command) == 0
+    path = Path(json.loads(capsys.readouterr().out)["state_file"])
+    predecessor, _ = task_lifecycle.add_evidence(
+        task_lifecycle.load_lifecycle(path), ac_id="AC-IMPL", evidence_type="test",
+        summary="Evidence on the predecessor PR", url=None, commit=HEAD, details={}, recorded_at=NOW,
+    )
+    task_lifecycle.write_lifecycle(path, predecessor)
+    before = path.read_bytes()
+
+    def read_pr(method, endpoint, headers, body, timeout):
+        assert (method, endpoint.split("?", 1)[0]) == ("GET", "repos/org/repo/pulls/77")
+        payload = {"number": 77, "html_url": "https://github.com/org/repo/pull/77", **pr_fields}
+        return Response(200, {}, json.dumps(payload).encode())
+
+    calls = github_transport(read_pr)
+    successor = _with_option(command, "--fresh-task-id", "native-successor-43")
+    successor = _with_option(successor, "--pr", "78")
+    successor[successor.index("init")] = "bind-successor"
+
+    status = task_closeout.main(successor)
+    output = capsys.readouterr()
+    if not allowed:
+        assert status == 2
+        assert json.loads(output.err)["error_code"] == "SUCCESSOR_PR_MISMATCH"
+        assert path.read_bytes() == before
+        assert not (path.parent / "predecessors").exists()
+    else:
+        assert status == 0, output.err
+        ledger = task_lifecycle.load_lifecycle(path)
+        record = ledger["predecessor_ledger"]
+        assert ledger["pr"] == {"number": 78, "url": "https://github.com/org/repo/pull/78"}
+        assert record["pr_replacement"] == {"predecessor_pr": 77, "reason": "predecessor_closed_unmerged"}
+        assert Path(record["archive_path"]).read_bytes() == before
+        assert record["sha256"] == "sha256:" + hashlib.sha256(before).hexdigest()
+        assert ledger["evidence"] == []
+    assert len(calls) == 1
 
 
 def test_evidence_type_correction_refused_after_criterion_checked(
@@ -1424,7 +1470,8 @@ def _stub_read_issue(*, parent_epic: int | None) -> object:
         ({"nameWithOwner": "org/repo"}, True, None),
     ],
 )
-def test_9852_init_binds_registry_to_identity_repository(tmp_path, monkeypatch, parent_epic, document, valid, reason):
+def test_9852_init_binds_registry_to_identity_repository(tmp_path, monkeypatch, capsys, parent_epic, document, valid, reason):
+    """Defect class: a repository read that depends on a Git checkout at the default state root."""
     identity_path = _write_json(tmp_path / "identity.json", _identity_dict())
     registry_path = tmp_path / "scripts" / "config" / "issue_streams.yaml"
     registry_path.parent.mkdir(parents=True)
@@ -1438,11 +1485,13 @@ def test_9852_init_binds_registry_to_identity_repository(tmp_path, monkeypatch, 
     })
     monkeypatch.setattr(task_closeout.GhGitHubAdapter, "read_issue", _stub_read_issue(parent_epic=parent_epic))
 
-    def repository_read(self, command, stdin=None):
-        assert command == ["gh", "repo", "view", "--json", "nameWithOwner"]
-        return document
+    def repository_read(command, *, cwd, **kwargs):
+        assert cwd == tmp_path
+        assert command == ["gh", "repo", "view", "org/repo", "--json", "nameWithOwner"]
+        return subprocess.CompletedProcess(command, 0, stdout=json.dumps(document))
 
-    monkeypatch.setattr(task_closeout.GhGitHubAdapter, "_json", repository_read)
+    monkeypatch.setattr(task_closeout, "repo_root_from_file", lambda: tmp_path)
+    monkeypatch.setattr(task_closeout, "request_run", repository_read)
     monkeypatch.setattr(
         task_closeout.GhGitHubAdapter, "membership_audit_report",
         lambda self, repository: _body_audit() if parent_epic is None else _native_chain_audit([10]),
@@ -1453,12 +1502,13 @@ def test_9852_init_binds_registry_to_identity_repository(tmp_path, monkeypatch, 
             "number": 30 if number == 42 and parent_epic == 30 else 10, "repository": repo,
         },
     )
+    args = _init_command(tmp_path, identity_path)
     if valid:
-        assert task_closeout.cmd_init(_init_args(tmp_path, identity_path)) == 0
+        assert task_closeout.main(args) == 0
         assert task_lifecycle.load_lifecycle(tmp_path / "lifecycle.json")["identity"]["repository"] == "org/repo"
     else:
-        with pytest.raises(task_lifecycle.LifecycleError, match=reason):
-            task_closeout.cmd_init(_init_args(tmp_path, identity_path))
+        assert task_closeout.main(args) == 2
+        assert reason in json.loads(capsys.readouterr().err)["error"]
         assert not (tmp_path / "lifecycle.json").exists()
 
 

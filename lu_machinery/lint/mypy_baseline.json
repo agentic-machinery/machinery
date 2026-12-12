@@ -1404,16 +1404,6 @@
     },
     {
       "path": "lu_machinery/api/work_router.py",
-      "code": "arg-type",
-      "message": "Argument 1 to \"qualify_pr_snapshot_age\" has incompatible type \"object\"; expected \"dict[str, Any]\""
-    },
-    {
-      "path": "lu_machinery/api/work_router.py",
-      "code": "arg-type",
-      "message": "Argument 1 to \"qualify_pr_snapshot_age\" has incompatible type \"object\"; expected \"dict[str, Any]\""
-    },
-    {
-      "path": "lu_machinery/api/work_router.py",
       "code": "assignment",
       "message": "Incompatible types in assignment (expression has type \"None | list[str]\", variable has type \"list[str]\")"
     },
@@ -5626,66 +5616,6 @@
       "path": "lu_machinery/orchestration/stalled_work.py",
       "code": "no-any-return",
       "message": "Returning Any from function declared to return \"bool\""
-    },
-    {
-      "path": "lu_machinery/orchestration/task_closeout.py",
-      "code": "arg-type",
-      "message": "Argument 1 has incompatible type \"Request\"; expected \"list[str]\""
-    },
-    {
-      "path": "lu_machinery/orchestration/task_closeout.py",
-      "code": "arg-type",
-      "message": "Argument 1 has incompatible type \"Request\"; expected \"list[str]\""
-    },
-    {
-      "path": "lu_machinery/orchestration/task_closeout.py",
-      "code": "arg-type",
-      "message": "Argument 1 has incompatible type \"Request\"; expected \"list[str]\""
-    },
-    {
-      "path": "lu_machinery/orchestration/task_closeout.py",
-      "code": "arg-type",
-      "message": "Argument 1 to \"_json\" of \"GhGitHubAdapter\" has incompatible type \"Request\"; expected \"list[str]\""
-    },
-    {
-      "path": "lu_machinery/orchestration/task_closeout.py",
-      "code": "arg-type",
-      "message": "Argument 1 to \"_json\" of \"GhGitHubAdapter\" has incompatible type \"Request\"; expected \"list[str]\""
-    },
-    {
-      "path": "lu_machinery/orchestration/task_closeout.py",
-      "code": "arg-type",
-      "message": "Argument 1 to \"_json\" of \"GhGitHubAdapter\" has incompatible type \"Request\"; expected \"list[str]\""
-    },
-    {
-      "path": "lu_machinery/orchestration/task_closeout.py",
-      "code": "arg-type",
-      "message": "Argument 1 to \"_json\" of \"GhGitHubAdapter\" has incompatible type \"Request\"; expected \"list[str]\""
-    },
-    {
-      "path": "lu_machinery/orchestration/task_closeout.py",
-      "code": "arg-type",
-      "message": "Argument 1 to \"_json\" of \"GhGitHubAdapter\" has incompatible type \"Request\"; expected \"list[str]\""
-    },
-    {
-      "path": "lu_machinery/orchestration/task_closeout.py",
-      "code": "arg-type",
-      "message": "Argument 1 to \"_json\" of \"GhGitHubAdapter\" has incompatible type \"Request\"; expected \"list[str]\""
-    },
-    {
-      "path": "lu_machinery/orchestration/task_closeout.py",
-      "code": "arg-type",
-      "message": "Argument 1 to \"_json\" of \"GhGitHubAdapter\" has incompatible type \"Request\"; expected \"list[str]\""
-    },
-    {
-      "path": "lu_machinery/orchestration/task_closeout.py",
-      "code": "arg-type",
-      "message": "Argument 1 to \"_json\" of \"GhGitHubAdapter\" has incompatible type \"Request\"; expected \"list[str]\""
-    },
-    {
-      "path": "lu_machinery/orchestration/task_closeout.py",
-      "code": "no-any-return",
-      "message": "Returning Any from function declared to return \"Callable[[list[str], None | str], str]\""
     },
     {
       "path": "lu_machinery/orchestration/task_closeout.py",
