@@ -66,6 +66,12 @@ _IPV6 = re.compile(r"(?<![\w:])(?:\[[0-9a-fA-F:.]+(?:%[\w.-]+)?\](?::\d+)?"
 _PATH = re.compile(r"""(?<![\w/])(?:~[\w\ue000-\ue009.-]*)?/[^\s<>"'`]+""")
 _NUMBER = re.compile(r"(?<!\w)[+-]?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?")
 _REASON = re.compile(r"[A-Za-z][A-Za-z0-9_-]{0,63}")
+# The command is the final field. Use the wrapper's closing delimiters so
+# parentheses and braces inside the command do not terminate the match.
+_CREATE_PROCESS_REJECTION = re.compile(
+    r"""\s*CreateProcess\s*\{\s*message\s*:\s*Rejected\s*"""
+    r"""(?:\(.*\)|"(?:[^"\\]|\\.)*+"|'(?:[^'\\]|\\.)*+')\s*\}\s*"""
+)
 # During normalization a replacement can be inside a URL or path that a
 # later step removes. Keep markers out of those token delimiters until done.
 _MARKERS = {name: chr(0xE000 + index) for index, name in enumerate(
@@ -124,6 +130,8 @@ def _replace_emails(text: str) -> str:
 def normalise(message: str, task_ids: set[str], agent_names: set[str]) -> str:
     """Return the first-line v1 template with exact dispatcher identity replacement."""
     text = message.partition("\n")[0].partition("\r")[0].translate(_CLEAR_MARKERS)
+    if _CREATE_PROCESS_REJECTION.fullmatch(text):
+        return "CreateProcess { message: Rejected(<cmd>) }"
     text = _TIMESTAMP.sub(_MARKERS["ts"], text)
 
     def replace_id(match: re.Match[str]) -> str:

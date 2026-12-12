@@ -111,6 +111,32 @@ def test_task_ids_normalised_by_exact_set():
     )
 
 
+def test_rejected_commands_do_not_split_worker_signature():
+    """Different rejected command text can split one worker error kind."""
+    templates = [
+        digest.normalise(f"CreateProcess {{ message: Rejected(printf {word}) }}", set(), set())
+        for word in ("alpha", "beta")
+    ]
+    assert len({digest.signature("worker", "codex", "error", template) for template in templates}) == 1
+
+
+def test_rejection_does_not_merge_other_error_kinds():
+    """Masking a payload can accidentally erase error class, source, family or severity."""
+    rejection = digest.normalise("CreateProcess { message: Rejected(echo denied) }", set(), set())
+    failure = digest.normalise("CreateProcess { message: Failed(echo denied) }", set(), set())
+    unrelated = digest.normalise("OtherProcess { message: Rejected(echo denied) }", set(), set())
+    assert failure == "CreateProcess { message: Failed(echo denied) }"
+    assert unrelated == "OtherProcess { message: Rejected(echo denied) }"
+    assert len({
+        digest.signature("worker", "codex", "error", rejection),
+        digest.signature("worker", "codex", "error", failure),
+        digest.signature("worker", "codex", "error", unrelated),
+        digest.signature("journal", "codex", "error", rejection),
+        digest.signature("worker", "other", "error", rejection),
+        digest.signature("worker", "codex", "warning", rejection),
+    }) == 6
+
+
 def test_missing_priority_is_unparsed_not_info(journal):
     """Missing and unparseable journal priority must remain visible."""
     directory = journal([
@@ -259,6 +285,35 @@ def _journal_body(parts):
     summary = parts[1].split("\n", 1)[1]
     details = (parts[index].split("\n", 1)[1] for index in range(2, len(parts) + 1))
     return summary + "\n" + "".join(details)
+
+
+def test_rejected_commands_count_as_repeats_in_next_digest(journal, destinations):
+    """Command variants can inflate NEW and hide recurrences across digest days."""
+    directory = journal([_entry(PRIORITY="3", MESSAGE="CreateProcess { message: Rejected(echo denied) }")])
+    first = _publish(directory)
+    assert first.returncode == 0, first.stderr
+    notes = destinations("journal")
+    assert "1 kinds (1 new)" in _journal_parts(notes, _DAY)[1].splitlines()[0]
+
+    later_day = "2025-02-02"
+    later_commands = (
+        "CreateProcess{\tmessage:\tRejected ( diff <(sort left) <(sort right) )}",
+        """CreateProcess { message: Rejected(printf '%s' 'literal ) and }') }""",
+        r'CreateProcess { message: Rejected "sed \"s/(old)/new/\" feed" }',
+        "CreateProcess { message: Rejected 'wc -l < notes' }",
+    )
+    journal([
+        _entry(PRIORITY="3", MESSAGE=message, __REALTIME_TIMESTAMP=str(_END))
+        for message in later_commands
+    ])
+    later = _publish(directory, later_day)
+    assert later.returncode == 0, later.stderr
+    notes = destinations("journal")
+    assert "4 errors, 0 warnings, 1 kinds (0 new)" in _journal_parts(notes, later_day)[1].splitlines()[0]
+    first_kind, = json.loads((directory / f"error-digest-{_DAY}.json").read_bytes())["kinds"]
+    later_kind, = json.loads((directory / f"error-digest-{later_day}.json").read_bytes())["kinds"]
+    assert later_kind == {**first_kind, "count": len(later_commands)}
+    assert _proposal_days(destinations("fleet")) == [_DAY]
 
 
 def test_second_run_same_day_adds_no_entry_or_message(journal, destinations, monkeypatch):
