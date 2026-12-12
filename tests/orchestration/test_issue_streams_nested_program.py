@@ -11,7 +11,8 @@ from __future__ import annotations
 import subprocess
 import time
 
-from tests.helpers.product_tree import configured_roots as configured_roots
+import pytest
+
 from lu_machinery.common.repo_root import machinery_path
 from lu_machinery.orchestration import task_lifecycle
 from lu_machinery.orchestration.issue_stream_audit import (
@@ -22,8 +23,7 @@ from lu_machinery.orchestration.issue_stream_audit import (
     make_membership_resolver,
 )
 from lu_machinery.orchestration.task_closeout import GhGitHubAdapter
-
-import pytest
+from tests.helpers.product_tree import configured_roots as configured_roots
 
 pytestmark = pytest.mark.usefixtures("configured_roots")
 
@@ -61,6 +61,7 @@ def _audit_report(edges: dict[int, list[int]], open_numbers: list[int]) -> dict:
 
 
 def test_registry_lists_both_epics_in_one_stream_and_no_epic_in_two_streams():
+    """Detect duplicate epics and missing active roots in either repository view."""
     registry = load_registry(REGISTRY_PATH)
     assert registry[STREAM] == [PARENT, PROGRAM, OVERFLOW]
     assert registry["docs-knowledge"] == [5535]
@@ -81,6 +82,9 @@ def test_registry_lists_both_epics_in_one_stream_and_no_epic_in_two_streams():
     assert set(CLOSED).isdisjoint(audit_roots)
     all_epics = [epic for epics in registry.values() for epic in epics]
     assert len(all_epics) == len(set(all_epics))
+
+    machinery_audit = load_registry(REGISTRY_PATH, repo="machinery", audit_only=True)
+    assert machinery_audit == {"epics": [1415, 1532, 1907, 2145, 2425, 2631]}
 
 
 def test_audit_assigns_program_child_to_exactly_one_epic_and_stream():
