@@ -9,6 +9,42 @@ this file.
 
 ## [Unreleased]
 
+<a id="v0.1.117"></a>
+## [0.1.117] - 2026-12-12
+
+### Added
+
+- Admit Astra for the native Codex CTO seat ([#2604](https://github.com/agentic-machinery/machinery/pull/2604))
+- Lead with the oldest owner decision and save theme ([#2603](https://github.com/agentic-machinery/machinery/pull/2603))
+- Relay Monitor reads and issue search to read-only workers ([#2575](https://github.com/agentic-machinery/machinery/pull/2575))
+- Build reproducible machinery-shfmt wheels ([#2622](https://github.com/agentic-machinery/machinery/pull/2622))
+- Gate native Codex CTO workspace startup ([#2619](https://github.com/agentic-machinery/machinery/pull/2619))
+- Configure named projects from the fleet registry ([#2623](https://github.com/agentic-machinery/machinery/pull/2623))
+
+### Fixed
+
+- Group Codex process rejections by error kind ([#2564](https://github.com/agentic-machinery/machinery/pull/2564))
+- Bind adopt reviews to the product checkout ([#2569](https://github.com/agentic-machinery/machinery/pull/2569))
+- Let orchestrators read child PR review replies ([#2568](https://github.com/agentic-machinery/machinery/pull/2568))
+- Make PR detail failure isolation tests deterministic ([#2574](https://github.com/agentic-machinery/machinery/pull/2574))
+- Describe all inventoried firing alerts ([#2583](https://github.com/agentic-machinery/machinery/pull/2583))
+- Keep proven stalls routing with missing Git evidence ([#2588](https://github.com/agentic-machinery/machinery/pull/2588))
+- Keep route and status class in slow request digests ([#2587](https://github.com/agentic-machinery/machinery/pull/2587))
+- Relay exact-head PR reviews for placed writers ([#2573](https://github.com/agentic-machinery/machinery/pull/2573))
+- Isolate watcher recovery from launcher cold start ([#2601](https://github.com/agentic-machinery/machinery/pull/2601))
+- Report Monitor lease read transport failures ([#2605](https://github.com/agentic-machinery/machinery/pull/2605))
+- Bound projection waits on delegate inventory ([#2602](https://github.com/agentic-machinery/machinery/pull/2602))
+- Bind successors to replacement pull requests ([#2606](https://github.com/agentic-machinery/machinery/pull/2606))
+- Surface Grok usage probe outages in subscriptions ([#2607](https://github.com/agentic-machinery/machinery/pull/2607))
+- Account for Claude credit spend and expiry ([#2571](https://github.com/agentic-machinery/machinery/pull/2571))
+- Require browser-capable reviewers for UI changes ([#2611](https://github.com/agentic-machinery/machinery/pull/2611))
+- Preserve safe Codex exec rejection reasons ([#2612](https://github.com/agentic-machinery/machinery/pull/2612))
+- Isolate Claude formal review health by account ([#2614](https://github.com/agentic-machinery/machinery/pull/2614))
+- Report criterion execution before issue closure ([#2618](https://github.com/agentic-machinery/machinery/pull/2618))
+- Reduce startup and routine tool output ([#2620](https://github.com/agentic-machinery/machinery/pull/2620))
+- Keep delegate task cache writes off the inventory read path ([#2616](https://github.com/agentic-machinery/machinery/pull/2616))
+- Admit the machinery-shfmt publish workflow ([#2627](https://github.com/agentic-machinery/machinery/pull/2627))
+
 <a id="v0.1.116"></a>
 ## [0.1.116] - 2026-12-12
 
@@ -2786,7 +2822,8 @@ First release: the machinery extracted from learn-ukrainian as the installable `
 - Rollover confirms replacement bindings without a self-answered quiz. ([#65](https://github.com/learn-ukrainian/machinery/pull/65))
 - Deploy derives release identity from packaged bytes. ([#145](https://github.com/learn-ukrainian/machinery/pull/145))
 
-[Unreleased]: https://github.com/agentic-machinery/machinery/compare/v0.1.116...HEAD
+[Unreleased]: https://github.com/agentic-machinery/machinery/compare/v0.1.117...HEAD
+[0.1.117]: https://github.com/agentic-machinery/machinery/compare/v0.1.116...v0.1.117
 [0.1.116]: https://github.com/agentic-machinery/machinery/compare/v0.1.115...v0.1.116
 [0.1.115]: https://github.com/agentic-machinery/machinery/compare/v0.1.114...v0.1.115
 [0.1.114]: https://github.com/agentic-machinery/machinery/compare/v0.1.113...v0.1.114
