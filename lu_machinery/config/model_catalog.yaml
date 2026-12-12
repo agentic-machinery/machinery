@@ -1645,6 +1645,7 @@ seats:
         - code_review
         - isolation
         - sealed_evidence
+        - browser
         advisory_only_for_author_families:
         - openai
         # C-10093/C-10094 (operator 2026-12-08, #2315): Sol never reviews Google (Neon) code or infra.
@@ -1664,6 +1665,7 @@ seats:
         - code_review
         - isolation
         - sealed_evidence
+        - browser
         advisory_only_for_author_families:
         - openai
         excluded_author_families_by_profile: {code: [google], infra: [google]}
@@ -1689,6 +1691,7 @@ seats:
         - code_review
         - isolation
         - sealed_evidence
+        - browser
       agy:
         legacy_name: claude-opus-5-5-agy
         effort: high
@@ -1721,6 +1724,7 @@ seats:
         - code_review
         - isolation
         - sealed_evidence
+        - browser
       agy:
         legacy_name: claude-sonnet-5-5-agy
         effort: high

@@ -89,9 +89,15 @@ hand off, push, open or update the draft PR, and settle per
    `infra` walks its own profile suitability order in `lu_machinery/config/model_catalog.yaml`
    (including native AGY Gemini 4 Neon High), so the same value goes to
    the resolver (`--review-profile` and `--domain`) and to the dispatch below.
+   When the review needs to exercise a browser-facing UI, freeze the browser step
+   and expected observation in the review brief, and pass `--required-capability browser`
+   to the resolver before dispatch. The resolver uses the catalog's review-boundary
+   capabilities. If it returns `REVIEW_BROWSER_UNAVAILABLE`, report the candidate trace
+   and escalate through the existing no-eligible-reviewer procedure.
 
    ```bash
    REVIEW_PROFILE=infra   # or code, as derived above
+   REVIEW_CAPABILITY_FLAGS=(--required-capability browser)  # use () when the review needs no browser
    "$PY" -m lu_machinery.review.closeout_cli --state-file "$STATE" \
      target --mode branch --branch "$BRANCH" --base "origin/$BASE"
    # Set CLAUDE_ACCOUNT to the account the review dispatch will run as (a, b, kk or szb),
@@ -100,6 +106,7 @@ hand off, push, open or update the draft PR, and settle per
    "$PY" -m lu_machinery.review.closeout_cli --state-file "$STATE" \
      resolve-reviewer --author-model "$AUTHOR_MODEL" --review-profile "$REVIEW_PROFILE" \
      --domain "$REVIEW_PROFILE" --risk "$RISK" \
+     "${REVIEW_CAPABILITY_FLAGS[@]}" \
      ${CLAUDE_ACCOUNT:+--claude-account "$CLAUDE_ACCOUNT"}
    ```
 
