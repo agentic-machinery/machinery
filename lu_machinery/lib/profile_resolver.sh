@@ -31,6 +31,12 @@ resolve_context_profile() {
   local project_dir="${PROJECT_DIR:-$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)}"
   local contract_py="$(dirname -- "${BASH_SOURCE[0]}")/context_profiles.py"
   local resolver_py="${CLAUDE_PROFILE_RESOLVER_PY:-$contract_py}"
+  local seat_args=()
+  if [ "$#" -ge 3 ]; then
+    # Explicit seats use this release's resolver and its seat checks.
+    resolver_py="$contract_py"
+    seat_args=(--seat "$3")
+  fi
   # shellcheck source=project_interpreter.sh
   source "$(dirname -- "${BASH_SOURCE[0]}")/project_interpreter.sh"
   # A launcher has already validated its primary (including the Codex canonical
@@ -65,7 +71,7 @@ resolve_context_profile() {
   # -I: the resolver imports only the stdlib and yaml, so the caller's
   # PYTHONPATH and cwd stay off its import path.
   if ! "$py_bin" -I "$resolver_py" \
-    --profile "$p_id" --model "$m_id" --format env0 >"$output_file"; then
+    --profile "$p_id" --model "$m_id" "${seat_args[@]}" --format env0 >"$output_file"; then
     rm -f "$output_file"
     echo "Error: Context-profile resolution failed" >&2
     return 1

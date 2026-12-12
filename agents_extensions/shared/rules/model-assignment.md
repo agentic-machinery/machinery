@@ -244,13 +244,19 @@ and the reviewer resolver for current routine and authority seat order; do not r
 from historical prose. The default routine Codex coder is **GPT-6.1 Terra (`gpt-6.1-terra`) @ high**, including `multi_agent_v2` children. The Codex orchestrator, hard coding, Ukrainian authoring, and red-team seats use **GPT-6.2 Sol (`gpt-6.2-sol`) @ high**.
 Explicit scouting and bounded repeatable routes use **GPT-6 Luna @ high** (max only for an unusually
 hard scouting task). Read-only recon/classification and workspace-write bounded implementation accept the #10919 driver brief;
-other Luna work needs the complete Sol envelope (#9275; see below). **ASTRA63-COUNCIL-1211 (2026-12-11, #2542):** GPT-6.3 Astra (`gpt-6.3-astra`) is the OpenAI advisor, approval-council member, and model for tough problems and design work (read-only only, `high` default, supports `low`–`max`, no formal review role); whenever `gpt-6.3-astra` is unavailable (not entitled, unhealthy, or out of capacity), its seats fall back explicitly to `gpt-6.2-sol` @ `high` via `seats.openai_advisor.fallback_seat: openai_frontier`, never `gpt-6.2-astra`. Sol 6.2 remains the only Sol and keeps reviews of record, coding, orchestration, Ukrainian work and the Luna bounded-execution envelope (#9275). Design input, tough-problem analysis and advice use
+other Luna work needs the complete Sol envelope (#9275; see below). **ASTRA63-COUNCIL-1211 (2026-12-11, #2542):** GPT-6.3 Astra (`gpt-6.3-astra`) is the OpenAI advisor, approval-council member, and model for tough problems and design work (read-only dispatch, `high` default, supports `low`–`max`, no formal review role); for advisory and council routing, whenever `gpt-6.3-astra` is unavailable (not entitled, unhealthy, or out of capacity), its seats fall back explicitly to `gpt-6.2-sol` @ `high` via `seats.openai_advisor.fallback_seat: openai_frontier`, never `gpt-6.2-astra`. Sol 6.2 remains the only Sol and keeps reviews of record, coding, orchestration, Ukrainian work and the Luna bounded-execution envelope (#9275). Design input, tough-problem analysis and advice use
 **Opus 5.5 / GPT-6.3 Astra**; formal review stays on the review rotation (Opus 5.5 / Sol 6.2 / Neon High). `gpt-6-sol` remains retired; `gpt-6.1-sol` is retired (replaced by
 `gpt-6.2-sol`, operator 2026-11-17) and stays readable in historical records only.
 **Effort (operator 2026-11-17, catalog `models.<id>.efforts`):** Sol 6.2 runs at `high` for reviews,
 accountable driving, Luna bounded envelopes and hard coding, and at `medium` for well-specified
 bounded coding. Astra 6.2 runs at `high` only. Dispatch and the Codex launcher refuse `xhigh` and
-`max` for Sol 6.2 and Astra 6.2; nothing maps them to another effort. GPT-6.3 Astra supports `low`, `medium`, `high`, `xhigh` and `max` (`high` default) in `read-only` mode only.
+`max` for Sol 6.2 and Astra 6.2; nothing maps them to another effort. GPT-6.3 Astra dispatch supports `low`, `medium`, `high`, `xhigh` and `max` (`high` default) in `read-only` mode only.
+
+**Native Codex CTO (#2570).** The `cto` seat on `epics` uses GPT-6.3 Astra at `high`
+with `native_codex_cto`. Its planning limit is 500k tokens with native compaction at
+450k total and an earlier 425k handoff when recovery needs the reserve. Startup must
+verify the effective model window without an override. The live route stays disabled
+through the round-trip trial and until cutover approval.
 When qualifying a run, record the effective model, reasoning effort, execution-mode
 toggles, and speed tier as separate fields. Claude Code's Ultracode toggle is
 independent of effort. Claude Fast and OpenAI Ultrafast are examples of premium
@@ -647,7 +653,7 @@ Machine-readable pins: `lu_machinery/config/model_catalog.yaml` → `orchestrato
   | Seat | Default (loop) | Escalate (deep) | Notes |
   | --- | --- | --- | --- |
   | **claude** | `claude-opus-5-5` @ high (operator 2026-09-22; launcher pins `claude-opus-5-5[1m]`). Opus 5.5 executes hard Claude-lane coding, architecture, and deep code review where relevant | **`gpt-6.2-sol` @ high** (driver/coding execution); `openai_advisor` (`gpt-6.3-astra` @ high, fallback `gpt-6.2-sol` @ high) for consequential advice/design | Escalation is CROSS-FAMILY: Claude is a target, not an escalator. Opus 5.5 and GPT-6.3 Astra take advice (#2542). Sol takes Ukrainian judgment; Claude takes no Ukrainian review or judging seat. Orchestration alone does not confer approval authority |
-  | **codex** | `gpt-6.2-sol` @ high | **`gpt-6.2-sol` @ high** (driver/coding/bounded-envelope execution); `openai_advisor` (`gpt-6.3-astra` @ high, fallback `gpt-6.2-sol` @ high) for consequential advice/design | GPT-6.2 Sol orchestrates, does advanced work and handles Luna bounded envelopes (#9275); GPT-6.3 Astra @ high takes general advice, tough problems/design and council duties (#2542; falls back to `gpt-6.2-sol` @ high when unavailable, never `gpt-6.2-astra`). Luna @ high scouts. Never co-owns a live lease |
+  | **codex** | `gpt-6.2-sol` @ high for stream drivers. Native `cto` uses `gpt-6.3-astra` @ high after trial and cutover approval (#2570). | **`gpt-6.2-sol` @ high** (driver/coding/bounded-envelope execution); `openai_advisor` (`gpt-6.3-astra` @ high, fallback `gpt-6.2-sol` @ high) for consequential advice/design | GPT-6.2 Sol orchestrates, does advanced work and handles Luna bounded envelopes (#9275); GPT-6.3 Astra @ high takes general advice, tough problems/design and council duties (#2542; falls back to `gpt-6.2-sol` @ high when unavailable, never `gpt-6.2-astra`). Luna @ high scouts. Never co-owns a live lease |
   | **agy** | `gemini-4-hydrogen-medium` | `gemini-4-hydrogen-medium` | Certified pin through `start-gemini-driver.sh`. |
 
   <!-- fleet-roster-projection:begin orchestrator_seats -->
@@ -696,7 +702,7 @@ the system until it returns) is broken by ROLE SPLIT, not by a better single dri
   dispatch-heavy discipline as below; it is not the advisor and holds no approval authority.
 * **Summoned judgment:** Opus 5.5 / GPT-6.3 Astra. Keep consultations bounded and read-only; ordinary
   review is independent exact-head work, not an advisory panel.
-* **Codex is a named alternate driver**, using Sol @ `high` for the loop and advanced coding.
+* **Codex is a named alternate stream driver**, using Sol @ `high` for the loop and advanced coding.
   Routine non-security implementation defaults to Terra 6.1 @ `high`; explicit Luna @ `high` uses a driver brief for read-only recon/classification or workspace-write bounded implementation, or a Sol envelope; hard coding and adversarial reviewer effort is Sol @ `high`.
   General advisory and council duties use GPT-6.3 Astra @ `high` (#2542). The #9275 envelope remains mandatory on Sol outside the #10919 driver-brief exception.
 * Kimi is retired (OO-58). Session-cadence seats stay unchanged for agy (compaction loses

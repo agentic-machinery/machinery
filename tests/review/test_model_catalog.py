@@ -23,7 +23,6 @@ from lu_machinery.review.model_catalog import (
     require_execution_model,
 )
 from tests.helpers import machinery_package
-
 from tests.helpers.product_tree import configured_roots  # noqa: F401
 
 FIXTURE = Path(__file__).resolve().parents[1] / "fixtures/routing_baseline"
@@ -82,6 +81,7 @@ def test_critical_resolver_admits_grok_when_other_seats_excluded(tmp_path, monke
     assert resolution["branch_facts"]["existing_families"] == ["anthropic", "google"]
     assert resolution["branch_facts"]["subject_seats"] == ["codex"]
     assert resolution["resolved_risk"] == "critical"
+    assert all(row["concrete_model"] != "gpt-6.3-astra" for row in resolution["trace"])
     seat = resolution["selected"]
     assert (seat["name"], seat["family"], seat["transport"]) == ("grok-4.7-native", "xai", "native_grok")
     assert seat["invocation"].endswith("--agent grok --model grok-4.7 --effort high")
@@ -887,7 +887,8 @@ def test_retirement_11327_overlay_is_limited_to_fable_kimi_and_the_shared_meter(
 
 
 @pytest.mark.parametrize("configuration", ("host-cli", "no-cli"))
-def test_sources_tool_overlay_adds_only_approved_read_only_grants(configuration, configured_roots):
+@pytest.mark.usefixtures("configured_roots")
+def test_sources_tool_overlay_adds_only_approved_read_only_grants(configuration):
     """Only the approved word-card and cached Wikipedia grants alter the captured argv."""
     from lu_machinery.agent_runtime.sources_read_only import sources_tool_sets
 
@@ -1311,6 +1312,16 @@ def assert_frozen_surfaces(actual, *, surfaces):
             astra63.pop("notes", None)
             assert hashlib.sha256(encode(astra63)).hexdigest() == "9f0e43afe6d5c38af755733b73af55cc3cb5bd4872d96abf33695835d0304cd7"
             assert value["budget_substitution_models"]["codex"].pop("gpt-6.3-astra") == "gpt-6.2-sol"
+            # #2570 admits the nested CTO policy only. Keep the ordinary driver row frozen.
+            assert value["orchestrator_seats"]["codex"].pop("cto") == {
+                "model_id": "gpt-6.3-astra",
+                "transport": "native_codex",
+                "effort": "high",
+                "context_profile": "native_codex_cto",
+                "auto_compact_limit_scope": "total",
+                "planning_limit_tokens": 500_000,
+                "early_handoff_tokens": 425_000,
+            }
         assert value == expected, f"current surface differs: {surface}"
 
 
@@ -1330,6 +1341,7 @@ def refresh_current_baseline():
     catalog["models"].pop("subq-savant-1.4")
     catalog["models"].pop("gpt-6.3-astra")
     catalog["budget_substitution_models"]["codex"].pop("gpt-6.3-astra", None)
+    catalog["orchestrator_seats"]["codex"].pop("cto")
     gemma = "google-ais/gemma-4-31b-it"
     catalog["models"][gemma] = previous["models"][gemma]
     catalog["review_scheduler"]["activity_roles"]["review"] = previous["review_scheduler"]["activity_roles"]["review"]
