@@ -77,7 +77,7 @@ class SupervisorError(ValueError):
 # the caller's selector instead of a reused server's stale one.
 _CTO_CHECKOUT_TEMPLATE = "44dedafd91b354e31b9fcd8a4948518b57dc9f41cce9f34fd02e5cae36157280"
 _CTO_WORKSPACE_TEMPLATE = "e64182413ab76da9e542aac358f4bc1eb5d9e6f3d15fea325c6a64b1e403157c"
-_CTO_PROVIDER_WORKSPACE_TEMPLATE = "01cf0f1bea5bea43feeb3d6169acf28b9cb8e2d472421babaf3989f501e82427"
+_CTO_PROVIDER_WORKSPACE_TEMPLATE = "01cd12e8314b4ab25a71da18f3e0a3a449bc1941d0b0e010e587eab1c6c783d2"
 _CTO_PACKAGE_WRAPPER = Path(__file__).resolve().parents[1] / "start-claude-cto.sh"
 _CODEX_CTO_PACKAGE_WRAPPER = _CTO_PACKAGE_WRAPPER.with_name("start-codex-cto.sh")
 _MAX_CTO_ROLE_BYTES = 16_384

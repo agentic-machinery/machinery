@@ -42,6 +42,7 @@ PANE_ENV_VARS=(
   LU_STATE_ROOT LEARN_UKRAINIAN_STATE_ROOT
   LU_PRODUCT_ROOT
   LU_PYTHON LEARN_UKRAINIAN_PYTHON
+  CLAUDE_CONFIG_DIR
   CTO_START_EXPECTED_RECEIPT
   LU_REPOS_ROOT LU_PROFILE_PATH
   LU_GITHUB_SLUG LEARN_UKRAINIAN_GITHUB_SLUG
@@ -209,11 +210,12 @@ if [ "$PROVIDER" = claude ]; then
   export CLAUDE_CONFIG_DIR=$DIR
   export CLAUDE_CODE_EXPERIMENTAL_CODE_MODE=1
   ACCOUNT_ARGS=("$ACCT")
+else
+  unset CLAUDE_CONFIG_DIR
 fi
 cd -- "$REPO"
 if [ "$HERE" = 1 ]; then
-  # Only the pane holding start.lock records the admitted launch intent.
-  umask 077
+  # The pane holding start.lock records the intent in a private mktemp file.
   INTENT=$(mktemp "$CFG/.cto-provider.XXXXXX")
   trap 'if [ -e "$INTENT" ]; then rm -- "$INTENT"; fi' EXIT
   printf '%s\n' "$PROVIDER" > "$INTENT"
@@ -225,7 +227,7 @@ if [ "$HERE" = 1 ]; then
   LC_WORKSPACE_ROOT="$REPO" exec "$LAUNCHER" --epic epics --model "$MODEL" --effort "$EFFORT" "$KICK" \
     -- --dangerously-skip-permissions --append-system-prompt "$ROLE_TEXT"
 fi
-TMUX_ARGS=(new-session -d -s cto -e "CLAUDE_CONFIG_DIR=${CLAUDE_CONFIG_DIR:-}" -e "LC_WORKSPACE_ROOT=")
+TMUX_ARGS=(new-session -d -s cto -e "LC_WORKSPACE_ROOT=")
 for var in "${PANE_ENV_VARS[@]}"; do
   TMUX_ARGS+=(-e "$var=${!var:-}")
 done

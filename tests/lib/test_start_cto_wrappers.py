@@ -1325,10 +1325,12 @@ def _workspace_start_host(
 
 @pytest.mark.parametrize("enabled", ["0", "1"])
 def test_workspace_cto_recovery_pins_the_admitted_provider(tmp_path, enabled):
-    """Defect class: restart defaults to Claude or bypasses the Codex trial switch."""
+    """Defect class: recovery loses the provider, opt-in, or caller's file-creation mask."""
     record = tmp_path / "provider-argv"
+    mask = tmp_path / "launcher-mask"
     wrapper, env, config = _workspace_start_host(
-        tmp_path, f'printf "%s\\n" "$@" > {shlex.quote(str(record))}', codex_enabled=enabled,
+        tmp_path, f'printf "%s\\n" "$@" > {shlex.quote(str(record))}\numask > {shlex.quote(str(mask))}',
+        codex_enabled=enabled,
     )
     tmux = tmp_path / "bin/tmux"
     tmux.write_text("#!/bin/sh\nexit 1\n")
@@ -1339,7 +1341,9 @@ def test_workspace_cto_recovery_pins_the_admitted_provider(tmp_path, enabled):
     env["LU_PYTHON"] = str(interpreter)
 
     def start(*args):
-        return subprocess.run([str(wrapper), "--here", *args], env=env, capture_output=True, text=True, timeout=30)
+        return subprocess.run(
+            [str(wrapper), "--here", *args], env=env, capture_output=True, text=True, timeout=30, umask=0o027,
+        )
 
     assert "CTO_PROVIDER_INTENT_UNAVAILABLE" in start("--recover").stderr
     result = start("--provider", "codex")
@@ -1351,10 +1355,13 @@ def test_workspace_cto_recovery_pins_the_admitted_provider(tmp_path, enabled):
     expected = ["--account", "sub", "--role-file", str(config / "CTO-ROLE-PROMPT.txt")]
     assert record.read_text().splitlines() == expected
     assert (config / "cto-provider").read_text() == "codex\n"
+    assert (config / "cto-provider").stat().st_mode & 0o777 == 0o600
+    assert mask.read_text().strip() == "0027"
     assert start("--recover").returncode == 0
     assert record.read_text().splitlines() == expected
     assert start().returncode == 0
     assert (config / "cto-provider").read_text() == "claude\n"
+    assert mask.read_text().strip() == "0027"
 
 
 def _recorded(path: Path) -> tuple[list[str], dict[str, str]]:
@@ -1363,22 +1370,28 @@ def _recorded(path: Path) -> tuple[list[str], dict[str, str]]:
     return [arg.decode() for arg in argv], {key.decode(): value.decode() for key, _, value in pairs}
 
 
-def test_cto_workspace_start_gives_the_pane_the_callers_selector_and_roots(tmp_path: Path) -> None:
+@pytest.mark.parametrize("provider", ["claude", "codex"])
+def test_cto_workspace_start_gives_the_pane_the_callers_selector_and_roots(tmp_path: Path, provider: str) -> None:
     """Defect class: a pane started from a reused tmux server running with that server's stale
     selector, state root, product root or interpreter instead of the configured ones. The new
     session takes the deployed profile's selector and the caller's roots, an unset caller root is
     cleared rather than inherited, the role text stays out of the tmux client argv, and the pane
-    runs the start again so its checks and launcher run under the start.lock it holds."""
+    runs the start again so its checks and launcher run under the start.lock it holds. Codex
+    must also clear the prior Claude account selector on both detached and in-place starts."""
     record, lock = tmp_path / "launch", tmp_path / "cto config/start.lock"
     wrapper, env, _config = _workspace_start_host(
         tmp_path, f'{{ printf "%s\\0" "$PWD" "$@"; }} > {shlex.quote(str(record))}.argv\n'
                   f'{{ flock -n {shlex.quote(str(lock))} true && echo free || echo held; cat "/proc/$PPID/comm"; }}'
                   f' > {shlex.quote(str(record))}.lock\n'
-                  f'env -0 > {shlex.quote(str(record))}.env')
+                  f'env -0 > {shlex.quote(str(record))}.env', codex_enabled="1" if provider == "codex" else "0")
+    interpreter = tmp_path / "bin/start-python"
+    interpreter.write_text("#!/bin/sh\nprintf '%s\\n' '{\"status\":\"none\"}'\n")
+    interpreter.chmod(0o755)
     tmux_argv = tmp_path / "tmux-argv"
     stale = ["LU_FLEET_REPO_SELECTOR_FILE=/stale/tmux/selector.yaml", "LU_STATE_ROOT=/stale/state",
              "LU_PRODUCT_ROOT=/stale/product", "LEARN_UKRAINIAN_PYTHON=/stale/python",
-             "LC_WORKSPACE_ROOT=/stale/workspace", f"PATH={env['PATH']}", f"HOME={env['HOME']}"]
+             "LC_WORKSPACE_ROOT=/stale/workspace", "CLAUDE_CONFIG_DIR=/stale/tmux/claude",
+             f"PATH={env['PATH']}", f"HOME={env['HOME']}"]
     # A reused server: the pane starts from the server's environment, overlaid by each -e, and
     # runs after new-session returns. Its inherited output pipes make the run below wait for it.
     (tmp_path / "bin/tmux").write_text(
@@ -1392,38 +1405,48 @@ def test_cto_workspace_start_gives_the_pane_the_callers_selector_and_roots(tmp_p
         '(cd / && exec env -i "${server[@]}" "${pane[@]}" </dev/null) &\n')
     (tmp_path / "bin/tmux").chmod(0o755)
     caller = {**env, "LU_FLEET_REPO_SELECTOR_FILE": "/stale/caller/selector.yaml", "LU_STATE_ROOT": "/configured/state",
-              "LEARN_UKRAINIAN_PYTHON": "/configured/python"}
+              "LEARN_UKRAINIAN_PYTHON": str(interpreter), "CLAUDE_CONFIG_DIR": "/stale/caller/claude"}
     caller.pop("LU_PRODUCT_ROOT", None)
+    provider_args = ["--provider", "codex"] if provider == "codex" else []
 
-    result = subprocess.run([str(wrapper)], cwd=tmp_path, env=caller, capture_output=True, text=True,
+    result = subprocess.run([str(wrapper), *provider_args], cwd=tmp_path, env=caller, capture_output=True, text=True,
                             check=False, timeout=60)
     assert result.returncode == 0, result.stdout + result.stderr
     argv, pane = _recorded(record)
     assert argv[0] == str(tmp_path / "cto-workspace")
-    assert argv[1:] == ["--epic", "epics", "--model", "claude-opus-5-5", "--effort", "high", "kick;", "--",
-                        "--dangerously-skip-permissions", "--append-system-prompt", "operator role text"]
     assert pane["LU_FLEET_REPO_SELECTOR_FILE"] == "/configured/host/selector.yaml"
-    assert pane["LU_STATE_ROOT"] == "/configured/state" and pane["LEARN_UKRAINIAN_PYTHON"] == "/configured/python"
+    assert pane["LU_STATE_ROOT"] == "/configured/state" and pane["LEARN_UKRAINIAN_PYTHON"] == str(interpreter)
     assert pane["LC_WORKSPACE_ROOT"] == str(tmp_path / "cto-workspace")
     assert "LU_PRODUCT_ROOT" not in pane and "LU_PYTHON" not in pane
-    assert pane["CLAUDE_CONFIG_DIR"] == str(tmp_path / "account a")
     assert b"operator role text" not in tmux_argv.read_bytes()
     # The pane runs this start again (--pane): its checks, account save and launcher all run
     # under the start.lock its own flock holds, not on the detached client's earlier checks.
     session = tmux_argv.with_suffix(".session").read_bytes().split(b"\0")[:-1]
-    assert [arg.decode() for arg in session[-5:]] == [str(wrapper), "--provider", "claude", "a", "--pane"]
     assert record.with_suffix(".lock").read_text().split() == ["held", "flock"]
-    assert (tmp_path / "calls").read_text().count("claude auth status") == 2
-    assert (tmp_path / "cto config/claude-account").read_text() == "a\n"
+    if provider == "claude":
+        assert argv[1:] == ["--epic", "epics", "--model", "claude-opus-5-5", "--effort", "high", "kick;", "--",
+                            "--dangerously-skip-permissions", "--append-system-prompt", "operator role text"]
+        assert pane["CLAUDE_CONFIG_DIR"] == str(tmp_path / "account a")
+        assert [arg.decode() for arg in session[-5:]] == [str(wrapper), "--provider", "claude", "a", "--pane"]
+        assert (tmp_path / "calls").read_text().count("claude auth status") == 2
+        assert (tmp_path / "cto config/claude-account").read_text() == "a\n"
+    else:
+        assert argv[1:] == ["--account", "sub", "--role-file", str(tmp_path / "cto config/CTO-ROLE-PROMPT.txt")]
+        assert "CLAUDE_CONFIG_DIR" not in pane
+        assert b"CLAUDE_CONFIG_DIR=" in session
+        assert [arg.decode() for arg in session[-4:]] == [str(wrapper), "--provider", "codex", "--pane"]
+        assert not (tmp_path / "calls").exists()
 
     # In place, the profile's selector also replaces a stale one the caller carries.
     (tmp_path / "bin/tmux").write_text("#!/bin/bash\nexit 1\n")
-    result = subprocess.run([str(wrapper), "--here"], cwd=tmp_path, env=caller, capture_output=True, text=True,
+    result = subprocess.run([str(wrapper), "--here", *provider_args], cwd=tmp_path, env=caller, capture_output=True, text=True,
                             check=False, timeout=60)
     assert result.returncode == 0, result.stdout + result.stderr
     _argv, here = _recorded(record)
     assert here["LU_FLEET_REPO_SELECTOR_FILE"] == "/configured/host/selector.yaml"
     assert here["LC_WORKSPACE_ROOT"] == str(tmp_path / "cto-workspace")
+    if provider == "codex":
+        assert "CLAUDE_CONFIG_DIR" not in here
 
 
 def test_cto_workspace_start_holds_start_lock_and_admits_its_supervised_successor(tmp_path: Path) -> None:
