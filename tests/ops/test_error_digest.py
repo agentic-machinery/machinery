@@ -17,6 +17,7 @@ from lu_machinery.api import resilience
 from lu_machinery.common.journal_severity import JournalSeverityFormatter
 from lu_machinery.common.repo_root import machinery_path
 from lu_machinery.dispatcher import store
+from lu_machinery.dispatcher.providers import codex
 from lu_machinery.ops import error_digest as digest
 
 _DAY = "2025-02-01"
@@ -175,29 +176,46 @@ def test_task_ids_normalised_by_exact_set():
 
 
 def test_rejected_commands_do_not_split_worker_signature():
-    """Different rejected command text can split one worker error kind."""
-    templates = [
-        digest.normalise(f"CreateProcess {{ message: Rejected(printf {word}) }}", set(), set())
-        for word in ("alpha", "beta")
-    ]
+    """Policy refusals must keep one reason without publishing the command."""
+    templates = []
+    for word in ("fixture-command-alpha", "fixture-command-beta"):
+        detail = json.dumps(f"`printf {word}` rejected: blocked by policy")
+        message = f"CreateProcess {{ message: {json.dumps(f'Rejected({detail})')} }}"
+        diagnostic = f"ERROR exec_command failed: {message}"
+        parsed = codex.parse("", f"another stderr line\n{diagnostic}\n", 1, None)
+        template = digest.normalise(diagnostic, set(), set())
+        assert parsed.error == "codex: exited with status 1: [stderr_cause=exec_policy_rejected]"
+        assert isinstance(parsed, codex.CodexParsedResult)
+        assert parsed.exec_rejection_reasons == ("exec_policy_rejected",)
+        assert template == "CreateProcess { reason_code: exec_policy_rejected }"
+        templates.append(template)
     assert len({digest.signature("worker", "codex", "error", template) for template in templates}) == 1
 
 
 def test_rejection_does_not_merge_other_error_kinds():
-    """Masking a payload can accidentally erase error class, source, family or severity."""
+    """A launch failure must stay distinct from a policy refusal and hide its details."""
     rejection = digest.normalise("CreateProcess { message: Rejected(echo denied) }", set(), set())
     failure = digest.normalise("CreateProcess { message: Failed(echo denied) }", set(), set())
     unrelated = digest.normalise("OtherProcess { message: Rejected(echo denied) }", set(), set())
+    detail = json.dumps("Failed to create unified exec process: fixture-command-gamma (os error 7)")
+    message = f"CreateProcess {{ message: {json.dumps(f'Rejected({detail})')} }}"
+    parsed = codex.parse("", message, 1, None)
+    launch = digest.normalise(message, set(), set())
+    assert parsed.error == "codex: exited with status 1: [stderr_cause=exec_launch_failed_os_error_7]"
+    assert isinstance(parsed, codex.CodexParsedResult)
+    assert parsed.exec_rejection_reasons == ("exec_launch_failed_os_error_7",)
+    assert launch == "CreateProcess { reason_code: exec_launch_failed_os_error_7 }"
     assert failure == "CreateProcess { message: Failed(echo denied) }"
     assert unrelated == "OtherProcess { message: Rejected(echo denied) }"
     assert len({
         digest.signature("worker", "codex", "error", rejection),
         digest.signature("worker", "codex", "error", failure),
+        digest.signature("worker", "codex", "error", launch),
         digest.signature("worker", "codex", "error", unrelated),
         digest.signature("journal", "codex", "error", rejection),
         digest.signature("worker", "other", "error", rejection),
         digest.signature("worker", "codex", "warning", rejection),
-    }) == 6
+    }) == 7
 
 
 def test_missing_priority_is_unparsed_not_info(journal):
@@ -365,18 +383,30 @@ def test_rejected_commands_count_as_repeats_in_next_digest(journal, destinations
         r'CreateProcess { message: Rejected "sed \"s/(old)/new/\" feed" }',
         "CreateProcess { message: Rejected 'wc -l < notes' }",
     )
+    typed = {
+        "CreateProcess { reason_code: exec_policy_rejected }": (
+            "CreateProcess { message: Rejected(`fixture-command-policy` rejected: blocked by policy) }"
+        ),
+        "CreateProcess { reason_code: exec_launch_failed_os_error_2 }": (
+            "CreateProcess { message: Rejected(Failed to create unified exec process: fixture-command-launch (os error 2)) }"
+        ),
+    }
     journal([
         _entry(PRIORITY="3", MESSAGE=message, __REALTIME_TIMESTAMP=str(_END))
-        for message in later_commands
+        for message in (*later_commands, *typed.values())
     ])
     later = _publish(directory, later_day)
     assert later.returncode == 0, later.stderr
     notes = destinations("journal")
-    assert "4 errors, 0 warnings, 1 kinds (0 new)" in _journal_parts(notes, later_day)[1].splitlines()[0]
+    assert "6 errors, 0 warnings, 3 kinds (2 new)" in _journal_parts(notes, later_day)[1].splitlines()[0]
     first_kind, = json.loads((directory / f"error-digest-{_DAY}.json").read_bytes())["kinds"]
-    later_kind, = json.loads((directory / f"error-digest-{later_day}.json").read_bytes())["kinds"]
-    assert later_kind == {**first_kind, "count": len(later_commands)}
-    assert _proposal_days(destinations("fleet")) == [_DAY]
+    later_report = (directory / f"error-digest-{later_day}.json").read_text()
+    later_kinds = {kind["template"]: kind for kind in json.loads(later_report)["kinds"]}
+    assert later_kinds.pop(first_kind["template"]) == {**first_kind, "count": len(later_commands)}
+    assert {template: kind["count"] for template, kind in later_kinds.items()} == dict.fromkeys(typed, 1)
+    assert "fixture-command-" not in later_report
+    assert "fixture-command-" not in _journal_body(_journal_parts(notes, later_day))
+    assert _proposal_days(destinations("fleet")) == [_DAY, later_day]
 
 
 def test_second_run_same_day_adds_no_entry_or_message(journal, destinations, monkeypatch):

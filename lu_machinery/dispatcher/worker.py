@@ -3011,6 +3011,8 @@ def _settle_placed_provider(run: placement.PlacementRun, spec: TaskSpec, record:
     parse_options = {"output_schema": schema} if spec.agent in {"claude", "codex"} and schema is not None else {}
     parsed = provider.parse(output.decode(errors="replace"), errors.decode(errors="replace"), code,
                             final.decode(errors="replace") if final is not None else None, **parse_options)
+    if spec.agent == "codex" and (reasons := getattr(parsed, "exec_rejection_reasons", ())):
+        record["codex_exec_rejection_reasons"] = list(reasons)
     if source := getattr(provider, "MODEL_SOURCE", None):
         record.update(_stream_attestation(source, parsed.resolved_model))
     record["usage"] = parsed.usage
@@ -3597,6 +3599,8 @@ def supervise(path: Path, options: dict | None = None, hard_timeout: float | Non
                 {"output_schema": schema} if spec.agent in {"agy", "claude", "codex"} and schema is not None else {}
             )
             parsed = provider.parse(stdout, stderr, exit_code, final_text, **parse_options)
+            if spec.agent == "codex" and (reasons := getattr(parsed, "exec_rejection_reasons", ())):
+                record["codex_exec_rejection_reasons"] = list(reasons)
             text, usage, step_usage, sources_calls = (
                 parsed.text, parsed.usage, parsed.step_usage, parsed.sources_mcp_call_count,
             )
