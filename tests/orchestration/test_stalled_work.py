@@ -690,6 +690,7 @@ def test_empty_scan_sends_no_lane_request_or_cto_summary(host):
         (checkout / ".git").mkdir(parents=True)
     host.monkeypatch.setattr(mod, "load_fleet_repos", lambda: REPOS)
     host.monkeypatch.setattr(mod, "state_root", lambda: primary)
+    host.monkeypatch.setattr(mod, "_fetch_remote_streams", list)
     gh_repos = []
     scan = mod.scan
 
