@@ -5,14 +5,39 @@ from __future__ import annotations
 import asyncio
 import threading
 import time
+from dataclasses import replace
 from pathlib import Path
 from unittest.mock import AsyncMock, Mock
 
+import pytest
 from fastapi.testclient import TestClient
 
 from lu_machinery.api import main as api_main
 from lu_machinery.api import work_router
 from lu_machinery.api.monitor_context import fixture_context
+from lu_machinery.api.state_helpers import ctx_scoped_ttl_key
+
+
+def test_monitor_roots_rejects_project_root_symlink_loop(tmp_path: Path) -> None:
+    """Direct MonitorRoots construction must reject a looping project root."""
+    roots = fixture_context(tmp_path).roots
+    loop = tmp_path / "loop"
+    loop.symlink_to(loop.name)
+
+    with pytest.raises(RuntimeError, match="Symlink loop"):
+        replace(roots, project_root=loop)
+
+
+def test_ttl_key_uses_project_root_canonicalized_at_context_setup(tmp_path: Path) -> None:
+    """Resolving the root again makes a live context's cache key change when its alias disappears."""
+    project = tmp_path / "project"
+    project.mkdir()
+    alias = tmp_path / "alias"
+    alias.symlink_to(project, target_is_directory=True)
+    context = fixture_context(tmp_path).with_roots(project_root=alias)
+    alias.unlink()
+
+    assert ctx_scoped_ttl_key(context, "panel", 1) == f"{project}:panel:1"
 
 
 def test_lifespan_closes_context_resources_for_repeated_apps(monkeypatch, tmp_path: Path) -> None:

@@ -18,6 +18,20 @@ from lu_machinery.common import git_credentials
 from lu_machinery.orchestration.fleet_repos import FleetRepo, MonitorProject
 
 
+def test_pull_requests_cache_key_uses_task_store_canonicalized_at_setup(tmp_path: Path) -> None:
+    """A task-store alias disappearing after setup must not change the PR cache key."""
+    tasks = tmp_path / "tasks"
+    tasks.mkdir()
+    batch = tmp_path / "batch_state"
+    batch.mkdir()
+    alias = batch / "tasks"
+    alias.symlink_to(tasks, target_is_directory=True)
+    ctx = fixture_context(tmp_path).with_roots(batch_state_dir=batch)
+    alias.unlink()
+
+    assert git_hygiene_router._pull_requests_cache_key(ctx) == f"{tmp_path}:git:pull-requests:{tasks}"
+
+
 def test_monitor_pull_requests_omit_hidden_empty_groups_and_keep_private_counts(tmp_path, monkeypatch):
     """Display names and filtered empty groups must never come from the agent inventory response."""
     ctx = fixture_context(tmp_path)

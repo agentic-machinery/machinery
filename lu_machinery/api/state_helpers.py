@@ -249,8 +249,7 @@ def ctx_scoped_ttl_key(ctx: MonitorContext, *parts: object) -> str:
     (e.g. the dashboard overview) always address the same entry within one
     app context, while two app instances with different roots stay isolated.
     """
-    root = str(ctx.roots.project_root.resolve())
-    return ":".join((root, *(str(p) for p in parts)))
+    return ":".join((ctx.roots.resolved_project_root, *(str(p) for p in parts)))
 
 
 def cache_get(key: str, ttl: float) -> object | None:
@@ -589,25 +588,16 @@ def swr_route(
             if param.name != "ctx" and param.name not in vary
         }
 
-        def scope_name(ctx: MonitorContext) -> str:
-            # Every root, not just the project root: two contexts never share a value.
-            return f"swr-key-scope:{name}:{ctx.roots!r}"
-
-        def make_scope(ctx: MonitorContext) -> str:
-            return ctx_scoped_ttl_key(ctx, "swr", name, repr(ctx.roots))
-
-        def cache_key(scope: str, kwargs: dict[str, Any]) -> str:
-            return ":".join((scope, *(f"{param}={kwargs.get(param)!r}" for param in vary)))
+        def cache_key(ctx: MonitorContext, kwargs: dict[str, Any]) -> str:
+            # Include every root so contexts backed by different stores use separate snapshots.
+            varied = (f"{param}={kwargs.get(param)!r}" for param in vary)
+            return ctx_scoped_ttl_key(ctx, "swr", name, repr(ctx.roots), *varied)
 
         @functools.wraps(handler)
         async def wrapper(*, _swr_response: Response, **kwargs: Any) -> T:
             if any(kwargs.get(param) != default for param, default in defaults.items()):
                 return await asyncio.to_thread(functools.partial(handler, **kwargs))
-            ctx = kwargs["ctx"]
-            scope = ctx.runtime._derived.get(scope_name(ctx))
-            if scope is None:
-                scope = await asyncio.to_thread(ctx.runtime.get_or_create_derived, scope_name(ctx), lambda: make_scope(ctx))
-            key = cache_key(scope, kwargs)
+            key = cache_key(kwargs["ctx"], kwargs)
             value, age, stored = await cache_read_swr(
                 key, ttl, functools.partial(handler, **kwargs), storable=lambda value: not reports_failure(value),
             )
@@ -615,12 +605,8 @@ def swr_route(
             return value
 
         def stored(ctx: MonitorContext, **kwargs: Any) -> tuple[object, float] | None:
-            """The value the route last stored for these ``vary`` values and its age, or None; never computes.
-
-            Blocking (it may resolve the project root once): call it off the event loop.
-            """
-            scope = ctx.runtime.get_or_create_derived(scope_name(ctx), lambda: make_scope(ctx))
-            return cache_get_stored(cache_key(scope, kwargs))
+            """Return the last stored value and its age for these ``vary`` values, if any."""
+            return cache_get_stored(cache_key(ctx, kwargs))
 
         response_param = inspect.Parameter("_swr_response", inspect.Parameter.KEYWORD_ONLY, annotation=Response)
         wrapper.__signature__ = signature.replace(  # type: ignore[attr-defined]

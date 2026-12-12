@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import asyncio
 import http.client
 import json
 import logging
@@ -651,7 +650,7 @@ async def firing_alerts(ctx: MonitorContext = Depends(get_ctx)) -> JSONResponse:
     ``status`` is ``unknown`` with a ``reason`` when Alertmanager cannot be read,
     so an outage never reads as "nothing firing".
     """
-    key = await asyncio.to_thread(ctx_scoped_ttl_key, ctx, "ops", "alerts")
+    key = ctx_scoped_ttl_key(ctx, "ops", "alerts")
     # This loopback read is cheap. Waiting for it on expiry avoids serving the
     # previous page refresh's reading on every 30-second UI cycle.
     reading = await cache_get_or_compute_async(key, ALERTS_TTL_S, _alerts_reading)
@@ -964,7 +963,7 @@ async def disk_census_reading(ctx: MonitorContext = Depends(get_ctx)) -> JSONRes
     series is refused; a server without census series is listed as ``unknown``, and
     ``unreported_servers`` counts node exporters that serve no census. No path is served.
     """
-    key = await asyncio.to_thread(ctx_scoped_ttl_key, ctx, "ops", "disk")
+    key = ctx_scoped_ttl_key(ctx, "ops", "disk")
     reading = await cache_get_or_compute_async(key, DISK_TTL_S, _disk_reading)
     payload = {**reading, "stale_after_s": DISK_STALE_AFTER_S}
     return JSONResponse(content=payload, headers=panel_values.snapshot_headers(

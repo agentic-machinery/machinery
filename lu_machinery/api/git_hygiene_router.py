@@ -1806,7 +1806,7 @@ def _with_live_workers(payload: dict[str, Any], counts: dict[str, int] | None) -
 
 
 def _pull_requests_cache_key(ctx: MonitorContext) -> str:
-    return ctx_scoped_ttl_key(ctx, "git", "pull-requests", (ctx.roots.batch_state_dir / "tasks").resolve())
+    return ctx_scoped_ttl_key(ctx, "git", "pull-requests", ctx.roots.resolved_tasks_dir)
 
 
 def registry_public(repo: FleetRepo) -> bool:
@@ -1892,7 +1892,7 @@ def stored_pull_requests(ctx: MonitorContext, *, schedule_refresh: bool = True) 
         return None
     value, age = stored
     if schedule_refresh and age >= PULL_REQUESTS_TTL_S:
-        project_root, records = ctx.roots.project_root, ctx.roots.batch_state_dir / "tasks"
+        project_root, records = ctx.roots.project_root, ctx.roots.resolved_tasks_dir
         schedule_cache_refresh(key, PULL_REQUESTS_TTL_S, lambda: compute_pull_requests(project_root, tasks_dir=records))
     payload = value if isinstance(value, dict) else _unknown_pull_requests(
         "cache_invalid", datetime.now(UTC).isoformat().replace("+00:00", "Z"))
@@ -1905,7 +1905,7 @@ def warm_pull_requests(ctx: MonitorContext) -> None:
     schedule_cache_refresh(
         key,
         PULL_REQUESTS_TTL_S,
-        lambda: compute_pull_requests(ctx.roots.project_root, tasks_dir=ctx.roots.batch_state_dir / "tasks"),
+        lambda: compute_pull_requests(ctx.roots.project_root, tasks_dir=ctx.roots.resolved_tasks_dir),
         should_refresh=lambda: cache_get(key, PULL_REQUESTS_TTL_S) is None,
     )
 
@@ -1917,7 +1917,7 @@ async def refresh_pull_requests_periodically(ctx: MonitorContext) -> None:
     scheduling the next background refresh, so the real cache refresh cadence
     matches ``PULL_REQUESTS_FRESHNESS_BOUND_S`` without redundant GitHub reads.
     """
-    key = await asyncio.to_thread(_pull_requests_cache_key, ctx)
+    key = _pull_requests_cache_key(ctx)
     while True:
         stored = cache_get_stored(key)
         if stored is not None and stored[1] < PULL_REQUESTS_TTL_S:
@@ -1945,11 +1945,11 @@ async def pull_requests(ctx: MonitorContext = Depends(get_ctx), view: str | None
     """
     # The record check reads this store. A key scoped only by project root
     # would reuse another context's authorization.
-    key = await asyncio.to_thread(_pull_requests_cache_key, ctx)
+    key = _pull_requests_cache_key(ctx)
     project_root = ctx.roots.project_root
 
     def compute() -> dict[str, Any]:
-        return compute_pull_requests(project_root, tasks_dir=ctx.roots.batch_state_dir / "tasks")
+        return compute_pull_requests(project_root, tasks_dir=ctx.roots.resolved_tasks_dir)
 
     if cache_get_stored(key) is None:
         await cache_get_or_compute_async(key, PULL_REQUESTS_TTL_S, compute)

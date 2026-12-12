@@ -20,6 +20,7 @@ from lu_machinery.common.repo_root import (
     configured_primary_root,
     configured_product_root,
     in_tree_source,
+    resolve_path,
     state_root,
 )
 
@@ -66,6 +67,7 @@ class MonitorRoots:
     session_streams_db_path: Path = Path()
     epics_db_path: Path = Path()
     resolved_project_root: str = field(init=False)
+    resolved_tasks_dir: Path = field(init=False, repr=False)
 
     def __post_init__(self) -> None:
         if not isinstance(self.effective_roots, MappingProxyType):
@@ -77,8 +79,9 @@ class MonitorRoots:
         object.__setattr__(
             self,
             "resolved_project_root",
-            str(self.project_root.resolve()),
+            str(resolve_path(self.project_root)),
         )
+        object.__setattr__(self, "resolved_tasks_dir", (self.batch_state_dir / "tasks").resolve())
 
 
 @dataclass(frozen=True)
