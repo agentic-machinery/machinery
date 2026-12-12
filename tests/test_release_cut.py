@@ -4297,9 +4297,13 @@ def test_release_review_dispatches_real_resolver_seat_and_refuses_unrecordable_s
         monkeypatch.setenv("LU_PRODUCT_ROOT", str(checkout))
         monkeypatch.setenv("LU_REPOS_ROOT", str(checkout.parent))
         monkeypatch.setenv("GIT_ALLOW_PROTOCOL", "file")
+        monkeypatch.delenv(host_context.CONTEXT_ENV, raising=False)
         origin_url = f"https://github.com/{slug}.git"
+        origin = tmp_path / "origin.git"
+        _git(tmp_path, "clone", "--bare", str(checkout), str(origin))
+        _git(origin, "symbolic-ref", "HEAD", "refs/heads/main")
         _git(checkout, "remote", "add", "origin", origin_url)
-        _git(checkout, "config", f"url.{checkout.as_uri()}.insteadOf", origin_url)
+        _git(checkout, "config", f"url.{origin.as_uri()}.insteadOf", origin_url)
         subprocess.run([sys.executable, "-I", "-m", "venv", "--without-pip", accept], check=True, timeout=30)
         site = next(accept.glob("lib/python*/site-packages"))
     else:
@@ -4314,18 +4318,32 @@ def test_release_review_dispatches_real_resolver_seat_and_refuses_unrecordable_s
         "isCrossRepository": False,
     }
     if kind == "adopt":
-        # Substitute the GitHub read inside the child, leaving target resolution and Git real.
+        # Substitute GitHub reads inside the child, leaving checkout resolution and Git real.
         source_root = Path(release_cut.__file__).resolve().parents[1]
         (site / "fixture.pth").write_text(
             f"{source_root}\n{sysconfig.get_path('purelib')}\nimport adopt_fixture\n", encoding="utf-8",
         )
         (site / "adopt_fixture.py").write_text(
+            "import json\n"
+            "from pathlib import Path\n"
             "from subprocess import CompletedProcess\n"
+            "from lu_machinery import host_context\n"
+            "from lu_machinery.publish import github\n"
             "from lu_machinery.review import target_resolution\n"
+            f"host_context.DEFAULT_PATH = Path({str(tmp_path / 'absent-host-context.json')!r})\n"
+            "def request_run(args, **kwargs):\n"
+            "    if isinstance(args, github.Request):\n"
+            "        responses = {'read-identity': {'login': 'fixture'}, 'read-comments': [[]],\n"
+            f"                     'read-commits': [[{{'sha': {head_sha!r}}}]]}}\n"
+            "        payload = responses[args.verb]\n"
+            "    else:\n"
+            f"        assert args[:6] == ['gh', 'pr', 'view', '{pr_num}', '--repo', '{slug}']\n"
+            f"        payload = {pr_payload!r}\n"
+            "    return CompletedProcess(args, 0, json.dumps(payload), '')\n"
             "def run_gh(args, cwd):\n"
-            f"    assert args[:5] == ['pr', 'view', '{pr_num}', '--repo', '{slug}']\n"
             f"    assert str(cwd) == {str(checkout)!r}\n"
-            f"    return CompletedProcess(args, 0, {json.dumps(pr_payload)!r}, '')\n"
+            "    return request_run(['gh', *args])\n"
+            "github.request_run = request_run\n"
             "target_resolution._run_gh = run_gh\n",
             encoding="utf-8",
         )
@@ -4407,10 +4425,13 @@ def test_release_review_dispatches_real_resolver_seat_and_refuses_unrecordable_s
                         code = closeout_cli.main(cli_args)
                     return subprocess.CompletedProcess(cmd, code, "\n".join(out_lines), "")
             if mod == "lu_machinery.review.record_cf_verdict" and "budget-check" in cmd:
+                if kind == "adopt":
+                    return real_run(argv, **kwargs)
                 return subprocess.CompletedProcess(
                     cmd, 0, json.dumps({"admitted": True, "rounds_used": 0, "budget": 3, "final_round": False}), "",
                 )
             if mod == "lu_machinery.dispatch" and "dispatch" in cmd:
+                assert kwargs["cwd"] == checkout
                 dispatched.append(cmd)
                 tid = cmd[cmd.index("--task-id") + 1]
                 return subprocess.CompletedProcess(cmd, 0, f"{tid}\nnonce-{fleet_key}\n", "")

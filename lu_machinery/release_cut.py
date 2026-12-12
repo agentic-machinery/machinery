@@ -3368,7 +3368,7 @@ class Cut:
         )
         budget_proc = self.run(
             budget_argv,
-            cwd=self.primary,
+            cwd=repo_root,
             env=budget_env,
             timeout=120,
             check=False,
@@ -3527,7 +3527,7 @@ class Cut:
             resolved_risk=resolved_risk,
             requires_silence_timeout=requires_silence,
         )
-        dispatched = self.run(dispatch_argv, cwd=self.primary, timeout=180)
+        dispatched = self.run(dispatch_argv, cwd=repo_root, timeout=180)
         dispatched_task_id, run_nonce = _parse_dispatch_output(dispatched.stdout)
         outcome = ReleasePrReviewOutcome(
             repository=repository,
