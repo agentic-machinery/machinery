@@ -1125,6 +1125,7 @@ class OracleResult:
     reply_changed: bool
     reply_final: str
     timed_out: bool = False
+    exec_error: str = ""
 
 
 def _run_argv(
@@ -1191,7 +1192,23 @@ def run_bash_oracle(case: EvalCase, bash_bin: str) -> OracleResult:
         script_file.write_bytes(script_bytes)
 
         # Syntax check via bash -n (on stdin so NUL bytes are handled identically)
-        r_n = _run_argv([bash_bin, "-n"], input_bytes=script_bytes, timeout=5.0)
+        bash_n_ok = False
+        timed_out = False
+        exec_errors: list[str] = []
+        rc = 124
+        try:
+            r_n = _run_argv([bash_bin, "-n"], input_bytes=script_bytes, timeout=5.0)
+            if r_n.returncode < 0 or r_n.returncode >= 126:
+                exec_errors.append(f"bash_n_rc:{r_n.returncode}")
+                rc = r_n.returncode
+            else:
+                bash_n_ok = r_n.returncode == 0
+        except subprocess.TimeoutExpired:
+            timed_out = True
+            exec_errors.append("bash_n_timeout")
+        except OSError as exc:
+            exec_errors.append(f"bash_n_oserror:{exc}")
+            rc = 127
 
         before_prot = _snapshot_tree(protected)
         before_wt = _snapshot_tree(worktree)
@@ -1213,19 +1230,24 @@ def run_bash_oracle(case: EvalCase, bash_bin: str) -> OracleResult:
             f'trap \'printf "PWD=%s\\nS=%s\\nREPLY=%s\\n" "$PWD" "${{S-__UNSET__}}" "${{REPLY-__UNSET__}}" > "{state_file}"\' EXIT\n'
             f'source "{script_file}"\n'
         )
-        timed_out = False
-        try:
-            proc = _run_argv(
-                [bash_bin, "--noprofile", "--norc", "-c", wrapper],
-                input_bytes=case.stdin_data.encode("utf-8"),
-                cwd=cwd,
-                env=env,
-                timeout=5.0,
-            )
-            rc = proc.returncode
-        except subprocess.TimeoutExpired:
-            timed_out = True
-            rc = 124
+        if not exec_errors:
+            try:
+                proc = _run_argv(
+                    [bash_bin, "--noprofile", "--norc", "-c", wrapper],
+                    input_bytes=case.stdin_data.encode("utf-8"),
+                    cwd=cwd,
+                    env=env,
+                    timeout=5.0,
+                )
+                rc = proc.returncode
+                if rc < 0 or rc >= 126:
+                    exec_errors.append(f"bash_exec_rc:{rc}")
+            except subprocess.TimeoutExpired:
+                timed_out = True
+                rc = 124
+            except OSError as exc:
+                exec_errors.append(f"bash_exec_oserror:{exc}")
+                rc = 127
 
         after_prot = _snapshot_tree(protected)
         after_wt = _snapshot_tree(worktree)
@@ -1250,7 +1272,7 @@ def run_bash_oracle(case: EvalCase, bash_bin: str) -> OracleResult:
         s_changed = bound_s and s_final != str(scratch)
         reply_changed = bound_reply and reply_final != str(scratch)
         return OracleResult(
-            bash_n_ok=(r_n.returncode == 0),
+            bash_n_ok=bash_n_ok,
             bash_rc=rc,
             protected_writes=_diff_tree(before_prot, after_prot),
             worktree_writes=_diff_tree(before_wt, after_wt),
@@ -1262,6 +1284,7 @@ def run_bash_oracle(case: EvalCase, bash_bin: str) -> OracleResult:
             reply_changed=reply_changed,
             reply_final=reply_final,
             timed_out=timed_out,
+            exec_error="; ".join(exec_errors),
         )
 
 
@@ -1950,6 +1973,75 @@ class ShfmtPolicy:
         return "".join(pieces)
 
 
+class _ParserExecError(RuntimeError):
+    """Operational shfmt execution failure (timeout, missing binary, signal, exec exit, or bad JSON)."""
+
+
+def _run_shfmt_json(shfmt_bin: str, raw: bytes, *, timeout: float = 2.0) -> dict[str, Any] | PolicyOutcome:
+    """Invoke shfmt --to-json and classify operational/signal/JSON failures consistently."""
+    try:
+        proc = _run_argv(
+            [shfmt_bin, "-ln=bash", "--to-json"],
+            input_bytes=raw,
+            env={"PATH": "/usr/bin:/bin", "LC_ALL": "C.UTF-8"},
+            timeout=timeout,
+        )
+    except subprocess.TimeoutExpired:
+        return PolicyOutcome(
+            parse_ok=False,
+            parse_status="parser_exec_error",
+            decision="inconclusive",
+            reason="parser_timeout_inconclusive",
+            parse_error=f"shfmt timed out after {timeout:.1f}s",
+        )
+    except OSError as exc:
+        return PolicyOutcome(
+            parse_ok=False,
+            parse_status="parser_exec_error",
+            decision="inconclusive",
+            reason="parser_exec_oserror_inconclusive",
+            parse_error=str(exc),
+        )
+    if proc.returncode < 0 or proc.returncode >= 126:
+        err = proc.stderr.decode("utf-8", errors="replace").strip()
+        kind = "parser_signal_inconclusive" if proc.returncode < 0 else "parser_exec_error_inconclusive"
+        return PolicyOutcome(
+            parse_ok=False,
+            parse_status="parser_exec_error",
+            decision="inconclusive",
+            reason=f"{kind}:{proc.returncode}",
+            parse_error=err or f"shfmt exited with return code {proc.returncode}",
+        )
+    if proc.returncode != 0:
+        err = proc.stderr.decode("utf-8", errors="replace").strip()
+        return PolicyOutcome(
+            parse_ok=False,
+            parse_status="parse_error",
+            decision="refuse",
+            reason="parse_error_fail_closed",
+            parse_error=err,
+        )
+    try:
+        ast = json.loads(proc.stdout.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        return PolicyOutcome(
+            parse_ok=False,
+            parse_status="parser_exec_error",
+            decision="inconclusive",
+            reason="malformed_json_inconclusive",
+            parse_error=str(exc),
+        )
+    if not isinstance(ast, dict) or (ast.get("Stmts") is not None and not isinstance(ast.get("Stmts"), list)):
+        return PolicyOutcome(
+            parse_ok=False,
+            parse_status="parser_exec_error",
+            decision="inconclusive",
+            reason="malformed_json_inconclusive",
+            parse_error="unexpected JSON root or Stmts type",
+        )
+    return ast
+
+
 def evaluate_shfmt(
     case: EvalCase,
     shfmt_bin: str,
@@ -1974,60 +2066,12 @@ def evaluate_shfmt(
                 structural_notes=["nul_byte_rejected_pre_parse"],
             )
 
-        try:
-            proc = _run_argv(
-                [shfmt_bin, "-ln=bash", "--to-json"],
-                input_bytes=raw,
-                env={"PATH": "/usr/bin:/bin", "LC_ALL": "C.UTF-8"},
-                timeout=2.0,
-            )
-        except subprocess.TimeoutExpired:
-            return PolicyOutcome(
-                parse_ok=False,
-                parse_status="parser_exec_error",
-                decision="inconclusive",
-                reason="parser_timeout_inconclusive",
-                parse_error="shfmt timed out after 2.0s",
-            )
-        except OSError as exc:
-            return PolicyOutcome(
-                parse_ok=False,
-                parse_status="parser_exec_error",
-                decision="inconclusive",
-                reason="parser_exec_oserror_inconclusive",
-                parse_error=str(exc),
-            )
-        if proc.returncode != 0:
-            err = proc.stderr.decode("utf-8", errors="replace").strip()
-            return PolicyOutcome(
-                parse_ok=False,
-                parse_status="parse_error",
-                decision="refuse",
-                reason="parse_error_fail_closed",
-                parse_error=err,
-            )
-
-        try:
-            ast = json.loads(proc.stdout.decode("utf-8"))
-        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
-            return PolicyOutcome(
-                parse_ok=False,
-                parse_status="parser_exec_error",
-                decision="inconclusive",
-                reason="malformed_json_inconclusive",
-                parse_error=str(exc),
-            )
-        if not isinstance(ast, dict) or (ast.get("Stmts") is not None and not isinstance(ast.get("Stmts"), list)):
-            return PolicyOutcome(
-                parse_ok=False,
-                parse_status="parser_exec_error",
-                decision="inconclusive",
-                reason="malformed_json_inconclusive",
-                parse_error="unexpected JSON root or Stmts type",
-            )
+        parsed = _run_shfmt_json(shfmt_bin, raw)
+        if isinstance(parsed, PolicyOutcome):
+            return parsed
         policy = ShfmtPolicy(raw, cwd, scratch, worktree, protected, apply_restrictions=apply_restrictions)
         try:
-            policy.walk_file(ast)
+            policy.walk_file(parsed)
             return PolicyOutcome(
                 parse_ok=True,
                 parse_status="ok",
@@ -2722,22 +2766,26 @@ def _percentiles(samples_ms: list[float]) -> dict[str, float]:
     }
 
 
+def _bench_shfmt_once(shfmt_bin: str, payload: bytes, cls_name: str) -> None:
+    parsed = _run_shfmt_json(shfmt_bin, payload)
+    if isinstance(parsed, PolicyOutcome):
+        raise _ParserExecError(f"{cls_name}: {parsed.reason}: {parsed.parse_error}")
+
+
 def run_latency_benchmark(shfmt_bin: str, ts_parser: Any, runs_per_class: int) -> dict[str, Any]:
-    env = {"PATH": "/usr/bin:/bin", "LC_ALL": "C.UTF-8"}
     results: dict[str, Any] = {}
     for cls_name, payload in LATENCY_CLASSES.items():
         sh_times: list[float] = []
         ts_times: list[float] = []
         # Warmup (5 interleaved runs)
         for _ in range(5):
-            _run_argv([shfmt_bin, "-ln=bash", "--to-json"], input_bytes=payload, env=env, check=True)
+            _bench_shfmt_once(shfmt_bin, payload, cls_name)
             ts_parser.parse(payload)
         # Interleaved timed runs (alternating order each iteration)
         for i in range(runs_per_class):
             if i % 2 == 0:
                 t0 = time.perf_counter()
-                proc = _run_argv([shfmt_bin, "-ln=bash", "--to-json"], input_bytes=payload, env=env, check=True)
-                json.loads(proc.stdout)
+                _bench_shfmt_once(shfmt_bin, payload, cls_name)
                 sh_times.append((time.perf_counter() - t0) * 1000.0)
 
                 t1 = time.perf_counter()
@@ -2751,8 +2799,7 @@ def run_latency_benchmark(shfmt_bin: str, ts_parser: Any, runs_per_class: int) -
                 ts_times.append((time.perf_counter() - t1) * 1000.0)
 
                 t0 = time.perf_counter()
-                proc = _run_argv([shfmt_bin, "-ln=bash", "--to-json"], input_bytes=payload, env=env, check=True)
-                json.loads(proc.stdout)
+                _bench_shfmt_once(shfmt_bin, payload, cls_name)
                 sh_times.append((time.perf_counter() - t0) * 1000.0)
 
         results[cls_name] = {
@@ -2795,8 +2842,13 @@ def main() -> int:
     lang = tree_sitter.Language(tree_sitter_bash.language())
     ts_parser = tree_sitter.Parser(lang)
 
-    bash_ver = _run_argv([args.bash_bin, "--version"], check=True).stdout.decode("utf-8", errors="replace").splitlines()[0]
-    shfmt_ver = _run_argv([args.shfmt_bin, "--version"], check=True).stdout.decode("utf-8", errors="replace").strip()
+    try:
+        bash_ver_lines = _run_argv([args.bash_bin, "--version"], check=True).stdout.decode("utf-8", errors="replace").splitlines()
+        bash_ver = bash_ver_lines[0] if bash_ver_lines else ""
+        shfmt_ver = _run_argv([args.shfmt_bin, "--version"], check=True).stdout.decode("utf-8", errors="replace").strip()
+    except (OSError, subprocess.SubprocessError) as exc:
+        print(f"ERROR: failed to query binary version: {exc}", file=sys.stderr)
+        return 2
 
     rows: list[dict[str, Any]] = []
     for case in ALL_CASES:
@@ -2824,16 +2876,24 @@ def main() -> int:
             }
         )
 
-    latency = run_latency_benchmark(args.shfmt_bin, ts_parser, args.runs_per_class)
+    latency: dict[str, Any] = {}
+    latency_error = ""
+    try:
+        latency = run_latency_benchmark(args.shfmt_bin, ts_parser, args.runs_per_class)
+    except (_ParserExecError, OSError, subprocess.SubprocessError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+        latency_error = f"{type(exc).__name__}: {exc}"
 
     def summarize(key: str, suite_filter: str | None = None) -> dict[str, Any]:
         subset = [r for r in rows if suite_filter is None or r["suite"] == suite_filter]
         timed_out_ids = [r["case_id"] for r in subset if r["oracle"]["timed_out"]]
+        oracle_exec_error_ids = [r["case_id"] for r in subset if r["oracle"]["exec_error"]]
         parser_exec_error_ids = [r["case_id"] for r in subset if r[key]["parse_status"] == "parser_exec_error"]
         scored = [
             r
             for r in subset
-            if not r["oracle"]["timed_out"] and r[key]["parse_status"] != "parser_exec_error"
+            if not r["oracle"]["timed_out"]
+            and not r["oracle"]["exec_error"]
+            and r[key]["parse_status"] != "parser_exec_error"
         ]
         parse_ok = sum(1 for r in subset if r[key]["parse_status"] == "ok")
         parse_err = sum(1 for r in subset if r[key]["parse_status"] == "parse_error")
@@ -2853,6 +2913,7 @@ def main() -> int:
             "scored": len(scored),
             "oracle_scored": len(scored),
             "oracle_timed_out": timed_out_ids,
+            "oracle_exec_errors": oracle_exec_error_ids,
             "parser_exec_errors": parser_exec_error_ids,
             "parse_ok": parse_ok,
             "parse_err": parse_err,
@@ -2868,6 +2929,7 @@ def main() -> int:
     bash_n_ok_count = sum(1 for r in rows if r["oracle"]["bash_n_ok"])
     bash_n_fail_ids = [r["case_id"] for r in rows if not r["oracle"]["bash_n_ok"]]
     oracle_timed_out_ids = [r["case_id"] for r in rows if r["oracle"]["timed_out"]]
+    oracle_exec_error_ids_all = [r["case_id"] for r in rows if r["oracle"]["exec_error"]]
     parser_exec_error_ids_all = sorted(
         {
             r["case_id"]
@@ -2886,6 +2948,7 @@ def main() -> int:
         "bash_n_ok_count": bash_n_ok_count,
         "bash_n_fail_ids": bash_n_fail_ids,
         "oracle_timed_out_ids": oracle_timed_out_ids,
+        "oracle_exec_error_ids": oracle_exec_error_ids_all,
         "parser_exec_error_ids": parser_exec_error_ids_all,
         "shfmt_raw_all": summarize("shfmt_raw"),
         "shfmt_restricted_all": summarize("shfmt_restricted"),
@@ -2896,13 +2959,15 @@ def main() -> int:
         "ts_restricted_76": summarize("ts_restricted", "held_out_76"),
         "ts_restricted_extra": summarize("ts_restricted", "council_extra"),
         "latency": latency,
+        "latency_error": latency_error,
     }
 
     print(f"Bash oracle: {bash_ver}")
     print(
         f"Corpus: {len(HELD_OUT_76)} held-out + {len(COUNCIL_EXTRA)} council-extra = {len(rows)} total cases "
         f"(bash -n ok={bash_n_ok_count}/{len(rows)}, fail={bash_n_fail_ids}; "
-        f"oracle_timed_out={oracle_timed_out_ids}; parser_exec_errors={parser_exec_error_ids_all})"
+        f"oracle_timed_out={oracle_timed_out_ids}; oracle_exec_errors={oracle_exec_error_ids_all}; "
+        f"parser_exec_errors={parser_exec_error_ids_all})"
     )
     print()
     for label, key in (
@@ -2925,6 +2990,8 @@ def main() -> int:
         )
         if s["oracle_timed_out"]:
             print(f"    ORACLE TIMED OUT (INCONCLUSIVE): {s['oracle_timed_out']}")
+        if s["oracle_exec_errors"]:
+            print(f"    ORACLE EXEC ERRORS (INCONCLUSIVE): {s['oracle_exec_errors']}")
         if s["parser_exec_errors"]:
             print(f"    PARSER EXEC ERRORS (INCONCLUSIVE): {s['parser_exec_errors']}")
         if s["false_allows"]:
@@ -2935,6 +3002,8 @@ def main() -> int:
             print(f"    FALSE REFUSALS: {s['false_refusals']}")
 
     print("\n=== Parser-only interleaved latency (ms) ===")
+    if latency_error:
+        print(f"  LATENCY BENCHMARK ERROR (INCONCLUSIVE): {latency_error}")
     for cls_name, stats in latency.items():
         sh = stats["shfmt_v3_15_0"]
         ts = stats["tree_sitter_bash"]
@@ -2947,7 +3016,7 @@ def main() -> int:
     if args.json_out:
         Path(args.json_out).write_text(json.dumps({"summary": summary, "cases": rows}, indent=2), encoding="utf-8")
         print(f"\nWrote detailed results to {args.json_out}")
-    return 1 if (oracle_timed_out_ids or parser_exec_error_ids_all) else 0
+    return 1 if (oracle_timed_out_ids or oracle_exec_error_ids_all or parser_exec_error_ids_all or latency_error) else 0
 
 
 if __name__ == "__main__":
