@@ -68,7 +68,7 @@ substitutions:
 
   - currently_uses: lu_machinery/dispatch.py dispatch --agent claude (code dispatch >50 LOC)
     fallback: |
-      (a) Routine non-security code: Codex via lu_machinery/dispatch.py dispatch --agent codex --model gpt-6.1-terra; reserved work uses explicit Sol 6.1, OR
+      (a) Everyday code: Codex via lu_machinery/dispatch.py dispatch --agent codex --model gpt-6.2-sol; pin gpt-6.3-astra for complex or accountable non-security code and content writing, OR
       (b) inline by orchestrator if context-continuity gives it an edge
     budget_bucket: "codex:b (b-sub) first for new Sol work; codex:a (sub) separately; OR interactive"
 
@@ -121,11 +121,12 @@ substitutions:
 # measurement rule and the Gemini 4 hold (#10835). Operator order C-2903
 # (2026-10-27) sets the default pairs.
 worker_resource_policy: |
-  Codex routine non-security coding defaults to gpt-6.1-terra at high effort,
-  including Codex multi_agent_v2 subagents. Use explicit gpt-6.3-astra at high for
-  OpenAI advisory, council and tough-problem/design work (falling back to
-  gpt-6.2-sol at high when unavailable, never gpt-6.2-astra); use explicit
-  gpt-6.2-sol at high for hard coding, security tooling, destructive cleanup,
+  Use gpt-6.2-sol for everyday Codex coding. Scoped Codex multi_agent_v2
+  children default to gpt-6.1-terra at high effort. Use gpt-6.3-astra at high
+  for complex or accountable non-security code and content writing (#2630),
+  and for read-only advisory, council and design work (#2542). Advisory
+  and council work fall back to gpt-6.2-sol at high when Astra is unavailable.
+  Use gpt-6.2-sol at high for security tooling, destructive cleanup, eligible
   reviews and drivers.
   Terra has no driver, orchestration, formal-review, critique, designated-approval
   or Ukrainian-content judgment authority. Give it a complete bounded brief,

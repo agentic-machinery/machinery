@@ -1259,6 +1259,8 @@ def assert_frozen_surfaces(actual, *, surfaces):
                     "2660fee9b21105e8171f20addcf97a9fb558775e50cbd95565901405df99a8f6",
                 ("models", "gemini-3.7-flash-high", "notes"):
                     "8932dc718d4178042a425266545359a6db462a425573f27e4dc29f384ded2a2f",
+                ("models", "gpt-6.1-terra", "notes"):
+                    "c4f8fc34d71443a4530f43d4cf69845cfaf1d9f837a3278706b93a33f96b441a",
             }
             for path, digest in reviewed_prose.items():
                 actual_row, expected_row = value, expected
@@ -1339,10 +1341,15 @@ def assert_frozen_surfaces(actual, *, surfaces):
             # Savant's routes (read-only trials, public write drafts #898) leave the formal reviewer receipts intact.
             savant = value["models"].pop("subq-savant-1.4")
             assert hashlib.sha256(encode(savant)).hexdigest() == "0c013acfe25090931cd2207a48c531e8e82da1c9fde0d731a51d23101c939679"
-            # #2542 (ASTRA63-COUNCIL-1211): GPT-6.3 Astra is the read-only OpenAI advisor/council model; formal reviewer receipts stay intact.
+            # #2542 adds the OpenAI advisor/council model. #2630 adds two authoring roles
+            # and workspace-write mode. Keep the original advisor row and reviewer receipts frozen.
             # F8: exclude explanatory prose `notes` before hashing so editorial note edits do not break the routing freeze.
             astra63 = value["models"].pop("gpt-6.3-astra")
             astra63.pop("notes", None)
+            assert astra63["modes"] == ["read-only", "workspace-write"]
+            astra63["modes"].remove("workspace-write")
+            for role in ("implementation", "document_authoring"):
+                astra63["roles"].remove(role)
             assert hashlib.sha256(encode(astra63)).hexdigest() == "9f0e43afe6d5c38af755733b73af55cc3cb5bd4872d96abf33695835d0304cd7"
             assert value["budget_substitution_models"]["codex"].pop("gpt-6.3-astra") == "gpt-6.2-sol"
             # #2570 admits the nested CTO policy only. Keep the ordinary driver row frozen.
