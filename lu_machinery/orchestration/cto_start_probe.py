@@ -85,7 +85,7 @@ def _call(workspace: Path, function: str, *args: str) -> subprocess.CompletedPro
     env = {key: value for key, value in os.environ.items()
            if key not in {"BASH_ENV", "ENV", "SHELLOPTS", "BASHOPTS"} and not key.startswith("BASH_FUNC_")}
     return subprocess.run(  # nosemgrep: python.lang.security.audit.dangerous-subprocess-use-audit
-        ["bash", "--noprofile", "--norc", "-c", _SHELL, "cto-start-probe",
+        ["timeout", "-k", "2s", "55s", "bash", "--noprofile", "--norc", "-c", _SHELL, "cto-start-probe",
          str(machinery_path("lib/launcher_core.sh").parents[1]), function, *args],
         cwd=workspace, env=env, stdin=subprocess.DEVNULL, capture_output=True, text=True,
         errors="replace", timeout=60, check=False,
@@ -110,10 +110,8 @@ def _check(workspace: Path, code: str, function: str, *args: str) -> Check:
             detail = f"Weekly usage {usage}%."
     elif code == "claude-weekly-usage" and result.returncode == 7:
         detail = "The Claude weekly usage stop refused launch."
-    if not ok:
-        refused = _REFUSAL.search(result.stderr)
-        if refused:
-            code = refused[1]
+    if not ok and (refused := _REFUSAL.search(result.stderr)):
+        code = refused[1]
     return {"code": code, "ok": ok, "detail": detail}
 
 

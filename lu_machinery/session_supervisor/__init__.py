@@ -82,6 +82,7 @@ _CTO_START_PROBE_TEMPLATE = "004498ab1f075eaab7f555516f8ca6e8cb5b7a810e782d97745
 _CTO_PACKAGE_WRAPPER = Path(__file__).resolve().parents[1] / "start-claude-cto.sh"
 _CODEX_CTO_PACKAGE_WRAPPER = _CTO_PACKAGE_WRAPPER.with_name("start-codex-cto.sh")
 _MAX_CTO_ROLE_BYTES = 16_384
+_MAX_CTO_WRAPPER_BYTES = 65_536
 
 
 def _has_git_marker(directory: str) -> bool:
@@ -145,7 +146,15 @@ def _parse_cto_wrapper(source: bytes) -> tuple[str, dict[str, str]]:
 
 def cto_start_policy(wrapper: Path) -> dict[str, str]:
     """Read the rendered provider-aware workspace policy without running the wrapper."""
-    template, policy = _parse_cto_wrapper(wrapper.read_bytes())
+    parent = os.open(wrapper.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
+    try:
+        with os.fdopen(safe_open_below(parent, wrapper.name, os.O_RDONLY), "rb") as handle:
+            source = handle.read(_MAX_CTO_WRAPPER_BYTES + 1)
+    finally:
+        os.close(parent)
+    if len(source) > _MAX_CTO_WRAPPER_BYTES:
+        raise ValueError("workspace template exceeds its read bound")
+    template, policy = _parse_cto_wrapper(source)
     if template not in {_CTO_PROVIDER_WORKSPACE_TEMPLATE, _CTO_START_PROBE_TEMPLATE}:
         raise ValueError("unsupported provider-aware workspace template")
     return policy

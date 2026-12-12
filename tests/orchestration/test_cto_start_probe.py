@@ -60,7 +60,7 @@ def test_json_preserves_each_applicable_start_refusal(tmp_path, monkeypatch, cap
     assert verdict["release"] and verdict["checked_at"]
 
 
-def test_rendered_wrapper_supports_literal_account_paths_without_running_start(tmp_path):
+def test_rendered_wrapper_requires_a_physical_file_and_preserves_literal_account_paths(tmp_path):
     source = _WORKSPACE_START.read_text()
     account_dir = tmp_path / "account with spaces"
     source = re.sub(r"@([A-Z_]+)@", lambda match: shlex.quote(str(account_dir))
@@ -69,6 +69,10 @@ def test_rendered_wrapper_supports_literal_account_paths_without_running_start(t
     wrapper.write_text(source)
     assert cto_start_policy(wrapper)["ACCOUNT_A"] == str(account_dir)
     assert sorted(tmp_path.iterdir()) == [wrapper]
+    link = tmp_path / "linked-start"
+    link.symlink_to(wrapper)
+    with pytest.raises(OSError):
+        cto_start_policy(link)
 
 
 @pytest.mark.parametrize(("provider", "status", "code", "ok"), [
