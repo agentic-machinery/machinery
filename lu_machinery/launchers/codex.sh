@@ -5,7 +5,139 @@
 # writes still belong in scoped dispatch worktrees.
 export GIT_OPTIONAL_LOCKS=0
 
+launcher_codex_cto_workspace_check() {
+  project_python_run "$LU_PYTHON" -m "$LC_MACHINERY_PACKAGE.agent_deploy" \
+    --workspace --project-root "$LC_ROOT" --check --require-codex-cto
+}
+
+launcher_codex_cto_route() {
+  local route
+  route="$(project_python_run "$LU_PYTHON" -c '
+import sys
+
+from lu_machinery.agent_runtime.codex_accounts import CODEX_SUBSCRIPTION_ACCOUNTS, resolve_codex_account_label
+from lu_machinery.review.model_catalog import load_model_catalog
+
+if resolve_codex_account_label(sys.argv[1]) not in CODEX_SUBSCRIPTION_ACCOUNTS:
+    raise SystemExit(2)
+route = load_model_catalog()["orchestrator_seats"]["codex"]["cto"]
+if (route["transport"], route["context_profile"], route["model_id"], route["effort"],
+        route["auto_compact_limit_scope"]) != ("native_codex", "native_codex_cto", "gpt-6.3-astra", "high", "total"):
+    raise SystemExit(2)
+print(route["model_id"], route["effort"], route["auto_compact_limit_scope"])
+' "$LC_CTO_ACCOUNT" 2>/dev/null)" || {
+    launcher_error 'CTO_CODEX_ROUTE_UNCERTIFIED: this release requires the native Astra route on an explicit subscription account.'
+    return 4
+  }
+  read -r LC_MODEL LC_EFFORT LC_CTO_COMPACT_SCOPE <<< "$route"
+}
+
+launcher_codex_cto_instructions() {
+  local instructions
+  instructions="$(project_python_run "$LU_PYTHON" -c '
+import sys
+from pathlib import Path
+
+from lu_machinery.driver_state import codex_cto_pinned_facts
+from lu_machinery.lib.rules_core import toml_basic_string
+from lu_machinery.session_supervisor import codex_cto_role, SupervisorError
+
+try:
+    workspace = Path(sys.argv[1])
+    role = codex_cto_role(Path(sys.argv[2]), workspace)
+    pinned = codex_cto_pinned_facts(workspace)
+except (SupervisorError, ValueError):
+    raise SystemExit(3)
+print(toml_basic_string("\n\n".join((sys.stdin.read(), role, pinned))))
+' "$LC_SESSION_ROOT" "$LC_CTO_ROLE_FILE" <<< "$LC_RULES_CORE")" || {
+    launcher_error 'CTO_CODEX_ROLE_UNVERIFIED: a validated role file and pinned facts are required.'
+    return 3
+  }
+  launcher_check_arg_length "developer_instructions=$instructions" 'CTO developer instructions'
+  LC_CODEX_DEVELOPER_INSTRUCTIONS_ARGS=(-c "developer_instructions=$instructions")
+  LC_CODEX_DEVELOPER_INSTRUCTIONS_READY=1
+}
+
+launcher_codex_cto_preflight() {
+  local account_home
+  LC_CODEX_CANONICAL_ROOT="$LC_DURABLE_HELPER_ROOT"
+  launcher_codex_assert_primary_on_main
+  export PROJECT_DIR="$LC_SESSION_ROOT"
+  # shellcheck source=scripts/lib/profile_resolver.sh
+  source "$LC_MACHINERY_DIR/lib/profile_resolver.sh"
+  if ! resolve_context_profile native_codex_cto "$LC_MODEL" cto \
+    || [ "${LEARN_UKRAINIAN_TRUSTED:-0}" != 1 ] \
+    || ! [[ "${LEARN_UKRAINIAN_AUTO_COMPACT_CAPACITY_TOKENS:-}" =~ ^[1-9][0-9]*$ ]]; then
+    launcher_error 'CTO_CODEX_PROFILE_UNTRUSTED: a trusted native CTO context profile is required.'
+    return 3
+  fi
+  LC_CODEX_CTO_CONFIG=(
+    -c "model=\"$LC_MODEL\""
+    -c "model_reasoning_effort=\"$LC_EFFORT\""
+    -c "model_auto_compact_token_limit=$LEARN_UKRAINIAN_AUTO_COMPACT_CAPACITY_TOKENS"
+    -c "model_auto_compact_token_limit_scope=\"$LC_CTO_COMPACT_SCOPE\""
+    -c 'model_provider="openai"'
+    -c 'service_tier="default"'
+    --enable code_mode --enable hooks
+  )
+  export CODEX_SESSION=1
+  LC_AUTH_SOURCE='codex-cli-oauth'
+  LC_DRIVER_LEASE_ENABLED=1
+  if [ "$LC_DRY_RUN" = 1 ]; then
+    launcher_codex_cto_instructions || return 3
+    printf '%s\n' 'LAUNCHER_DRY_RUN=1: would verify the selected Codex subscription and native hook trust'
+    return 0
+  fi
+  LC_CTO_CODEX_BINARY="$(type -P -- codex)" || {
+    launcher_error 'CTO_CODEX_CLI_UNAVAILABLE: native Codex is required.'
+    return 3
+  }
+  account_home="$(project_python_run "$LU_PYTHON" -c '
+import sys
+from pathlib import Path
+from lu_machinery.agent_runtime.codex_accounts import CodexAccountRefused
+from lu_machinery.agent_runtime.codex_hook_probe import CtoCodexRefused, cto_codex_home
+
+try:
+    print(cto_codex_home(sys.argv[1], Path(sys.argv[2])))
+except (CodexAccountRefused, CtoCodexRefused) as exc:
+    raise SystemExit(str(exc))
+' "$LC_CTO_ACCOUNT" "$LC_SESSION_ROOT")" || return 3
+  export CODEX_HOME="$account_home"
+  launcher_codex_cto_verify_native || return 3
+  # shellcheck source=scripts/lib/session_supervisor.sh
+  source "$LC_MACHINERY_DIR/lib/session_supervisor.sh"
+  # shellcheck disable=SC2034 # The supervisor checks this before replay.
+  LC_CTO_REPLAY_SIGNATURE="$(session_supervisor_codex_cto_signature)" || {
+    launcher_error 'CTO_CODEX_REPLAY_UNVERIFIED: the package launch intent could not be captured.'
+    return 3
+  }
+  launcher_codex_cto_instructions || return 3
+  local current_signature
+  if ! current_signature="$(session_supervisor_codex_cto_signature)" || [ "$current_signature" != "$LC_CTO_REPLAY_SIGNATURE" ] \
+    || { [ -n "${LC_CTO_EXPECTED_REPLAY_SIGNATURE:-}" ] && [ "$current_signature" != "$LC_CTO_EXPECTED_REPLAY_SIGNATURE" ]; }; then
+    launcher_error 'CTO_CODEX_REPLAY_UNVERIFIED: the role or package launch intent changed.'
+    return 3
+  fi
+  unset LC_CTO_EXPECTED_REPLAY_SIGNATURE
+  launcher_codex_transport_probe
+}
+
+launcher_codex_cto_verify_native() {
+  project_python_run "$LU_PYTHON" -c '
+import sys
+from pathlib import Path
+from lu_machinery.agent_runtime.codex_hook_probe import CtoCodexRefused, verify_cto_codex
+
+try:
+    verify_cto_codex(sys.argv[1], Path(sys.argv[2]), sys.argv[3:])
+except CtoCodexRefused as exc:
+    raise SystemExit(str(exc))
+' "$LC_CTO_CODEX_BINARY" "$LC_SESSION_ROOT" "${LC_CODEX_CTO_CONFIG[@]}"
+}
+
 launcher_adapter_validate() {
+  if [ "${LC_CODEX_CTO:-0}" = 1 ]; then return 0; fi
   case "$LC_MODEL" in
     gpt-6.2-sol|gpt-6-luna) ;;
     *)
@@ -146,9 +278,10 @@ launcher_codex_native_profile_preflight() {
 }
 
 launcher_codex_transport_probe() {
-  local py
+  local py effort=medium
+  if [ "${LC_CODEX_CTO:-0}" = 1 ]; then effort="$LC_EFFORT"; fi
   py="$(launcher_project_python)" || exit 3
-  local probe=("$py" -m lu_machinery.orchestration.codex_transport_health probe --ttl-seconds "${CODEX_TRANSPORT_PROBE_TTL_SECONDS:-900}" --timeout-seconds "${CODEX_TRANSPORT_PROBE_TIMEOUT_SECONDS:-120}" --model "$LC_MODEL" --effort medium --json)
+  local probe=("$py" -m lu_machinery.orchestration.codex_transport_health probe --ttl-seconds "${CODEX_TRANSPORT_PROBE_TTL_SECONDS:-900}" --timeout-seconds "${CODEX_TRANSPORT_PROBE_TIMEOUT_SECONDS:-120}" --model "$LC_MODEL" --effort "$effort" --json)
   if [ "$LC_DRY_RUN" = 1 ]; then printf 'codex adapter: would probe '; printf '%q ' "${probe[@]}"; printf '\n'; return 0; fi
   if ! "${probe[@]}"; then
     launcher_error 'Codex transport is degraded; do not retry Codex, route this cycle through the external fleet/epic roster.'
@@ -156,6 +289,7 @@ launcher_codex_transport_probe() {
   fi
 }
 launcher_adapter_preflight() {
+  if [ "${LC_CODEX_CTO:-0}" = 1 ]; then launcher_codex_cto_preflight; return $?; fi
   if [ "$LC_HARNESS" = codex ]; then
     launcher_codex_native_profile_preflight
     LC_AUTH_SOURCE='codex-cli-oauth'
@@ -181,6 +315,16 @@ launcher_adapter_prelease() {
   stream="$(launcher_selector_stream "$LC_EPIC")" || return 1
   # shellcheck source=scripts/lib/thread_rollover_link.sh
   source "$LC_MACHINERY_DIR/lib/thread_rollover_link.sh"
+  if [ "${LC_CODEX_CTO:-0}" = 1 ]; then
+    # This package PR supports a cold start. A pending transfer is owned by
+    # the subsequent directed-rollover change, never the generic replay path.
+    if ! resolve_codex_pending_rollover "$LU_STATE_ROOT" "$SESSION_HANDOFF_AGENT" "$stream" \
+      || [ -n "${CODEX_LAUNCHER_ROLLOVER_ID:-}" ]; then
+      launcher_error 'CTO_CODEX_CONTINUITY_UNAVAILABLE: a pending or unverifiable rollover requires directed transfer.'
+      return 1
+    fi
+    return 0
+  fi
   if [ "$LC_DRY_RUN" = 1 ]; then
     # detect is read-only; a dry run reports the packet it would bind.
     resolve_codex_pending_rollover "$LC_CODEX_CANONICAL_ROOT" "$SESSION_HANDOFF_AGENT" "$stream" \
@@ -190,6 +334,9 @@ launcher_adapter_prelease() {
   resolve_codex_pending_rollover "$LC_CODEX_CANONICAL_ROOT" "$SESSION_HANDOFF_AGENT" "$stream"
 }
 launcher_adapter_canary() {
+  # The generic canary uses a product checkout board and lane, not the CTO
+  # database lane. Directed rollover supplies the CTO canary in the next PR.
+  if [ "${LC_CODEX_CTO:-0}" = 1 ]; then return 0; fi
   local py stream
   py="$(launcher_project_python)" || exit 3
   local cmd=("$py" -m lu_machinery.session_canary.codex_lane)
@@ -211,6 +358,17 @@ launcher_adapter_exec() {
     # the one developer_instructions setting (launcher_codex_developer_instructions).
     [ "${LC_CODEX_DEVELOPER_INSTRUCTIONS_READY:-0}" = 1 ] || { launcher_error 'developer_instructions setting not prepared.'; exit 1; }
     cmd+=(${LC_CODEX_DEVELOPER_INSTRUCTIONS_ARGS[@]+"${LC_CODEX_DEVELOPER_INSTRUCTIONS_ARGS[@]}"})
+    if [ "${LC_CODEX_CTO:-0}" = 1 ]; then
+      cmd[0]="${LC_CTO_CODEX_BINARY:-codex}"
+      cmd=("${cmd[@]:0:1}" --strict-config --no-daemon "${LC_CODEX_CTO_CONFIG[@]}" "${cmd[@]:1}")
+      if [ "$LC_DRY_RUN" = 1 ]; then
+        # Neither stdout nor the generic exact-argv file may contain private role or pinned facts.
+        local i
+        for i in "${!cmd[@]}"; do
+          if [[ "${cmd[i]}" == developer_instructions=* ]]; then cmd[i]='developer_instructions=<CTO policy>'; fi
+        done
+      fi
+    fi
   else
     cmd=(claude --model "$LC_MODEL")
     # The one system-prompt addition, core first (launcher_claude_system_prompt).

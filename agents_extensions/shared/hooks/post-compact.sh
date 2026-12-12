@@ -4,6 +4,15 @@
 # model-visible additionalContext. Inject a concise context reminder so the agent
 # doesn't lose track.
 
+_codex_cto_compact_stop() {
+  printf '{"continue":false,"stopReason":"CTO_CODEX_COMPACT_REFUSED: %s"}\n' "$1"
+  exit 0
+}
+
+if [ "${SESSION_SEAT:-}" = cto ] && [ "${CODEX_SESSION:-0}" = 1 ] && [ -z "${LEARN_UKRAINIAN_DISPATCH_TASK_ID:-}" ]; then
+  trap 'if [ "$?" -ne 0 ]; then _codex_cto_compact_stop compact_hook_unavailable; fi' EXIT
+fi
+
 # Skip in non-interactive mode
 if [ -n "$CLAUDE_NON_INTERACTIVE" ] || [ -n "$LEARN_UKRAINIAN_PIPELINE" ] || [ -n "$GEMINI_SESSION" ]; then
   exit 0
@@ -112,6 +121,17 @@ case "$POST_COMPACT_AGENT" in
       exit 0
     else
       post_compact_bootstrap
+      CTO_COMPACT=0
+      if [ "${SESSION_SEAT:-}" = cto ] && [ "${CODEX_SESSION:-0}" = 1 ]; then
+        CTO_COMPACT=1
+        if [ "${CODEX_COMPACT_SESSION_START:-0}" != 1 ] \
+          || ! CTO_PAYLOAD=$(run_bounded 2 cat) \
+          || ! printf '%s' "$CTO_PAYLOAD" | jq -e '.source == "compact"' >/dev/null \
+          || ! CTO_INBOX_WORKER=$(printf '%s' "$CTO_PAYLOAD" | run_bounded_python 3 "$BOUNDED_PYTHON" \
+            -m lu_machinery.driver_state codex-cto-identity SessionStart); then
+          _codex_cto_compact_stop unverified_native_identity_or_stream
+        fi
+      fi
       # The handoff content is the lane's DB note (#511), read through the one
       # machinery reader; markdown handoffs are never selected here.
       NOTE_LANE="$(context_handoff_note_lane)"
@@ -127,6 +147,9 @@ if note is not None:
 ' lu_machinery.session_canary.handoff_select "$NOTE_LANE" 2>/dev/null) || NOTE_ID=""
       fi
       HYDRATION_STREAM="${SESSION_STREAM_ID:-}"
+      if [ "$CTO_COMPACT" = 1 ] && { [ "$NOTE_LANE" != cto ] || [ -z "$NOTE_ID" ] || [ -z "$HYDRATION_STREAM" ]; }; then
+        _codex_cto_compact_stop missing_exact_stream_or_cto_note
+      fi
       if [ -z "$HYDRATION_STREAM" ]; then
         # Positional arguments expand in the bounded child shell.
         # shellcheck disable=SC2016
@@ -145,9 +168,15 @@ source "$1" && launcher_selector_stream "$2"
         HYDRATION_RC=0
         # Hydrate retries timeout-class failures up to 3 times (500 ms each plus
         # interpreter start-up), so it needs more than the 2 s used elsewhere here.
-        HYDRATION=$(run_bounded_python 6 "$BOUNDED_PYTHON" \
-          -m lu_machinery.session_canary.codex_lane hydrate --epic "$SESSION_EPIC" --stream "$HYDRATION_STREAM" 2>&1) \
-          || HYDRATION_RC=$?
+        if [ "$CTO_COMPACT" = 1 ]; then
+          HYDRATION=$(run_bounded_python 6 "$BOUNDED_PYTHON" \
+            -m lu_machinery.session_canary.codex_lane hydrate --epic "$SESSION_EPIC" --stream "$HYDRATION_STREAM" 2>/dev/null) \
+            || HYDRATION_RC=$?
+        else
+          HYDRATION=$(run_bounded_python 6 "$BOUNDED_PYTHON" \
+            -m lu_machinery.session_canary.codex_lane hydrate --epic "$SESSION_EPIC" --stream "$HYDRATION_STREAM" 2>&1) \
+            || HYDRATION_RC=$?
+        fi
       fi
       if [ "$HYDRATION_RC" -eq 0 ]; then
         # A stream boundary can lag behind the DB note, so the note wins when the two disagree.
@@ -161,6 +190,22 @@ The DB note outranks the capsule's next_drive_boundary: where they conflict, fol
 ${HYDRATION:-Hydration helper unavailable.}
 DB note: ${NOTE_ID:-unavailable}
 Do not select the next queue action until the stream lease or the DB note is repaired."
+      fi
+      if [ "$CTO_COMPACT" = 1 ]; then
+        if [ "$HYDRATION_RC" -ne 0 ] || ! printf '%s\n' "${HYDRATION%%$'\n'*}" \
+          | jq -e '.execution_allowed == true' >/dev/null; then
+          _codex_cto_compact_stop hydration_unverified
+        fi
+        SNAPSHOT=$(run_bounded_python 2 "$BOUNDED_PYTHON" -m lu_machinery.api.orient_steering \
+          --seat cto --max-bytes 950 --timeout 1.5 2>/dev/null) || SNAPSHOT='MONITOR SNAPSHOT: unknown(reason=unavailable)'
+        CONTEXT="$SNAPSHOT
+CODEX CTO COMPACTION VERIFIED
+Current lease: $HYDRATION_STREAM generation $SESSION_STREAM_GENERATION. Fleet recipient claude-cto. Set LU_INBOX_WORKER=$CTO_INBOX_WORKER for each registered inbox or tracker invocation.
+Read CTO handoff note $NOTE_ID in the driver-state database. Run lu-driver-state render --lane cto and check --lane cto before continuing."
+        COMPACT_RESULT=$(printf '%s' "$CONTEXT" | jq -Rs '{hookSpecificOutput:{hookEventName:"SessionStart",additionalContext:.}}') \
+          || _codex_cto_compact_stop compact_context_unavailable
+        printf '%s\n' "$COMPACT_RESULT"
+        exit 0
       fi
       emit_context "$CONTEXT"
       exit 0

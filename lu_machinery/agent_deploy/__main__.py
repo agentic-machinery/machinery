@@ -35,6 +35,9 @@ run workspace apply explicitly. Restore modified files to their verified bytes a
 unexpected discovery entries before retrying. Apply recreates missing outputs and locks policy files
 and directories. Workspace mode refuses local Claude settings, workspace hooks, plugins, workflows,
 MCP configuration, and inline hooks or MCP servers in agent frontmatter.
+For explicitly provisioned Codex CTO targets, the workspace descriptor can specify "codex_cto": true
+with both providers. This deploys release-owned Codex hooks and refuses workspace Codex config overlays.
+--workspace --check --require-codex-cto verifies the deployed Codex CTO policy without writing.
 Exit codes: 0 verified/applied; 1 drift or application failure; 2 invalid/unsafe input.
 Recovery after an interrupted fresh apply followed by source edits:
   Keep a copy of the desired source edits. Restore the product sources and installed
@@ -51,6 +54,8 @@ Related: agents_extensions/deployment.v1.json; machinery #100.""",
                         help="With --check: print the recomposed, verified ownership manifest on stdout; default: a summary")
     parser.add_argument("--workspace", action="store_true",
                         help="Target a generated non-Git workspace (outside every checkout); default: a Git checkout root")
+    parser.add_argument("--require-codex-cto", action="store_true",
+                        help="With --workspace --check, require a deployed Codex CTO policy")
     parser.add_argument("--inputs-commit", default=None, metavar="OID",
                         help="Read the descriptor and product sources from this full commit id; "
                              "default: the checkout")
@@ -61,11 +66,14 @@ Related: agents_extensions/deployment.v1.json; machinery #100.""",
         parser.error("--workspace requires --project-root (LU_PRODUCT_ROOT names the product, not a workspace)")
     if args.workspace and args.inputs_commit is not None:
         parser.error("--workspace refuses --inputs-commit: a workspace has no commits")
+    if args.require_codex_cto and not (args.workspace and args.check):
+        parser.error("--require-codex-cto requires --workspace --check")
     try:
         selected = args.project_root if args.project_root is not None else os.environ.get("LU_PRODUCT_ROOT")
         with selected_tree(selected, args.check, workspace=args.workspace) as tree:
             return deploy(tree, check=args.check, print_manifest=args.print_manifest,
-                          inputs_commit=args.inputs_commit, workspace=selected if args.workspace else None)
+                          inputs_commit=args.inputs_commit, workspace=selected if args.workspace else None,
+                          require_codex_cto=args.require_codex_cto)
     except Invalid as exc:
         print(f"invalid deployment: {exc}", file=sys.stderr)
         return 2
