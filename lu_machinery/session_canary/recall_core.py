@@ -177,6 +177,19 @@ def _resolve_handoff_override(repo: Path, raw: str | None) -> Path | None:
 
 
 CTO_ITEM_ID = re.compile(r"\b[A-Z]+-\d+\b|#\d+\b")
+_CTO_TRANSFER_FIELDS = {"handoff token", "predecessor thread", "stream generation", "destination provider"}
+
+
+def _cto_metadata(value: str) -> bool:
+    """Recognize tracker and transfer fields by label, never by dates or IDs in work prose."""
+    text = value.lstrip("-* `").casefold().replace("_", " ")
+    label = text.partition(":")[0].strip(" *`")
+    if label in _CTO_TRANSFER_FIELDS or label in {
+        "newest driver-state handoff note", "done when", "answers order", "source ref",
+        "created", "created at", "created utc", "created on", "creation timestamp", "completion rule",
+    }:
+        return True
+    return bool(re.fullmatch(r"created(?: at| on)? \d{4}-\d{2}-\d{2}(?:[t ][\d:.+z-]+)?(?: utc)?[.*`]*", text))
 
 
 def _cto_operational_facts(statement: str, seen: set[str]) -> list[dict[str, str]]:
@@ -200,7 +213,7 @@ def _cto_operational_facts(statement: str, seen: set[str]) -> list[dict[str, str
         bullet = line.startswith(("- ", "* "))
         content = line[2:] if bullet else line.lstrip("# ")
         label, _, value = content.partition(":")
-        label = label.strip(" *").casefold()
+        label = label.strip(" *`").casefold().replace("_", " ")
         if label in work or label in limits:
             value = value.removeprefix("**").strip()
             # A named bullet labels only itself. Its siblings still belong to the heading.
@@ -208,13 +221,14 @@ def _cto_operational_facts(statement: str, seen: set[str]) -> list[dict[str, str
                 section = label
             elif not bullet:
                 section = ""
-        elif bullet and section and label not in {
-            "handoff token", "predecessor thread", "stream generation", "destination provider",
-        }:
+        elif bullet and section and label not in _CTO_TRANSFER_FIELDS:
             label = section
             value = content
         else:
             section = ""
+            continue
+        # A copied tracker bullet does not end the list or consume an item number.
+        if _cto_metadata(value):
             continue
         # A worker or PR entry can contain a full nonce or commit hash. Do
         # not ask the successor to recall opaque transfer or dispatch data.
@@ -252,7 +266,7 @@ def _cto_anchors(
     if (
         not re.fullmatch(r"C-[0-9]+", note_id)
         or len({a.casefold().rstrip(".") for a in actions}) != 3
-        or any(not CTO_ITEM_ID.search(action) or action.rstrip(".") == note_id for action in actions)
+        or any(_cto_metadata(a) or not CTO_ITEM_ID.search(a) or a.rstrip(".") == note_id for a in actions)
     ):
         raise ValueError("CTO recall requires a note ID and three distinct next actions with item IDs")
     # Keep the shared identity and pin questions. The generic DB render
@@ -271,7 +285,9 @@ def _cto_anchors(
         })
     seen = {fact["a"].casefold().rstrip(".") for fact in facts}
     facts.extend(_cto_operational_facts(current, seen)[:handoff_select.N_ANCHORS - len(facts)])
-    for fact in shared:
+    # Keep the original stream pin ordinals even when a tracker row is skipped.
+    pins = [fact for fact in shared if fact["id"] not in identity and not _cto_metadata(fact["a"])]
+    for fact in pins:
         if len(facts) == handoff_select.N_ANCHORS:
             break
         answer = fact["a"].casefold().rstrip(".")
@@ -279,7 +295,7 @@ def _cto_anchors(
             facts.append(fact)
             seen.add(answer)
     if (
-        len(facts) == handoff_select.N_ANCHORS and not stream_entries
+        len(facts) == handoff_select.N_ANCHORS and not pins
         and not {"workset-1", "constraint-1"}.issubset(fact["id"] for fact in facts)
     ):
         raise ValueError("CTO recall requires both active work and constraints in the handoff")
