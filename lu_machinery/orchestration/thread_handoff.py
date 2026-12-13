@@ -5459,6 +5459,15 @@ def set_cto_designation(
         ):
             raise ValueError("CTO_DESIGNATION_STALE_GENERATION")
         _assert_monitor_holder_matches_provider(current_lease, existing["provider"])
+        _verify_bootstrap_incumbent_tuple(
+            state_root=state_root,
+            policy=policy,
+            current_lease=current_lease,
+            provider=existing["provider"],
+            account=existing["account"],
+            model=existing["model"],
+            effort=existing["effort"],
+        )
 
         source_obj = {
             "provider": existing["provider"],
@@ -5598,11 +5607,22 @@ def _require_cto_note(
     provider: str,
     designation_revision: int,
     target_tuple_digest: str,
+    *,
+    require_newest: bool = True,
 ) -> dict[str, object]:
-    from lu_machinery.session_canary.handoff_select import read_newest_handoff_note
+    from lu_machinery.session_canary.handoff_select import (
+        read_handoff_note_by_id,
+        read_newest_handoff_note,
+    )
 
-    note = read_newest_handoff_note("cto")
-    if not _CTO_NOTE_ID.fullmatch(note_id) or note is None or note.get("id") != note_id:
+    if not _CTO_NOTE_ID.fullmatch(note_id):
+        raise ValueError("CTO_ROLLOVER_NOTE_UNVERIFIED")
+    note = (
+        read_newest_handoff_note("cto")
+        if require_newest
+        else read_handoff_note_by_id("cto", note_id, allow_superseded=True)
+    )
+    if note is None or note.get("id") != note_id:
         raise ValueError("CTO_ROLLOVER_NOTE_UNVERIFIED")
     lines = str(note["statement"]).splitlines()
     fields = {
@@ -5737,6 +5757,7 @@ def _check_cto_note(transfer: dict[str, Any]) -> None:
         provider,
         transfer["designation_revision"],
         transfer["target_tuple_digest"],
+        require_newest=False,
     )
     if _cto_note_sha(note) != transfer["note_sha256"]:
         raise ValueError("CTO_ROLLOVER_NOTE_CHANGED")

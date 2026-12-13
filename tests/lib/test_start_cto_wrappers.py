@@ -2216,7 +2216,12 @@ def test_cto_designation_e2e_probe_to_launch_and_pane_drift_zero_claims(tmp_path
         try:
             env["LU_MONITOR_LOOPBACK"] = monitor_url
             env["DELEGATE_MONITOR_API"] = monitor_url
+            config_dir = tmp_path / "config-dir"
+            config_dir.mkdir(mode=0o700)
+            env["LU_CONFIG_DIR"] = str(config_dir)
             layout = _workspace_binding(tmp_path, state, primary, env)
+            layout.data["config_dir"] = str(config_dir)
+            layout.write()
             selector.write_text(f"LU_FLEET_REPO_SELECTOR_FILE={layout.data['selector_file']}\n", encoding="utf-8")
             site = layout.python.parent.parent / f"lib/python{sys.version_info.major}.{sys.version_info.minor}/site-packages"
             (site / "lu_machinery").unlink()
@@ -2299,7 +2304,7 @@ def test_cto_designation_e2e_probe_to_launch_and_pane_drift_zero_claims(tmp_path
             pane_stderr_file = tmp_path / "pane-stderr"
             server_env = [
                 f"{k}={v}" for k, v in env.items()
-                if k in {"PATH", "HOME", "TMPDIR", "LU_HOST_CONTEXT"} or k.startswith("FAKE_")
+                if k in {"PATH", "HOME", "TMPDIR", "LU_HOST_CONTEXT", "LU_CONFIG_DIR"} or k.startswith("FAKE_")
             ]
             (bindir / "tmux").write_text(
                 "#!/bin/bash\n"
@@ -2331,6 +2336,9 @@ def test_cto_designation_e2e_probe_to_launch_and_pane_drift_zero_claims(tmp_path
             env.pop("CLAUDE_CONFIG_DIR", None)
 
             des = _write_cto_designation_record(cfg, provider=provider, revision=1, state="confirmed")
+            rollover_lock_file = state / ".agent" / "thread-rollovers" / ".cto-rollover.lock"
+            rollover_lock_file.parent.mkdir(parents=True, exist_ok=True)
+            rollover_lock_file.touch()
 
             def exec_count() -> int:
                 return len(exec_log.read_text(encoding="utf-8").splitlines()) if exec_log.exists() else 0
@@ -2353,6 +2361,35 @@ def test_cto_designation_e2e_probe_to_launch_and_pane_drift_zero_claims(tmp_path
             verdict = json.loads(probe_res.stdout)
             assert verdict["ready"] is True and verdict["start_permitted"] is True
             assert exec_count() == 0 and lease_gen() == initial_gen
+
+            # 1b. F7-monitor action-time fence proof: even after an advisory probe returned start_permitted=True,
+            # if another authorized holder claims the Monitor lease before launch, Monitor's atomic
+            # claim_remote_session refuses the launch with zero provider executions!
+            raced_lease = seed_sup.open_driver(
+                role=LaunchRole.DRIVER,
+                stream_id=EPICS_STREAM,
+                holder=LeaseHolder(
+                    agent="claude",
+                    harness="claude-code",
+                    instance_id="raced-incumbent-instance",
+                    process_id=os.getpid(),
+                    task_id="launcher-claude-cto",
+                ),
+                lineage_id="raced-lineage",
+                ttl_seconds=900,
+            )
+            try:
+                raced_gen = lease_gen()
+                assert raced_gen == initial_gen + 1
+                raced_launch = subprocess.run(
+                    [str(wrapper), "--here"],
+                    cwd=tmp_path, env=env, capture_output=True, text=True, check=False, timeout=30,
+                )
+                assert raced_launch.returncode != 0, raced_launch.stdout + raced_launch.stderr
+                assert exec_count() == 0 and lease_gen() == raced_gen
+            finally:
+                seed_sup.close_driver(role=LaunchRole.DRIVER, lease=raced_lease)
+            initial_gen = lease_gen()
 
             # 2. A06 negative control 1: change ONLY designation revision between pane creation and --pane admission.
             rev2_record = _write_cto_designation_record(cfg, provider=provider, revision=2, state="confirmed")
@@ -2404,7 +2441,7 @@ def test_cto_designation_e2e_probe_to_launch_and_pane_drift_zero_claims(tmp_path
                 assert bad.returncode != 0, (bad_args, bad_env, bad.stdout, bad.stderr)
             assert exec_count() == 0 and lease_gen() == initial_gen
 
-            # Direct package invocation with substituted role or wrong model refuses before lease claim.
+            # Direct package invocation with substituted role, wrong model, or forwarded effort refuses before lease claim.
             if provider == "claude":
                 bad_pkg = subprocess.run(
                     [str(claude_pkg), "--epic", "epics", "--model", "claude-sonnet-5-5", "--effort", "high",
@@ -2413,6 +2450,15 @@ def test_cto_designation_e2e_probe_to_launch_and_pane_drift_zero_claims(tmp_path
                     capture_output=True, text=True, check=False, timeout=30,
                 )
                 assert bad_pkg.returncode != 0
+                for bad_fwd in (["--effort", "low"], ["--effort=medium"], ["--ef=low"]):
+                    bad_eff = subprocess.run(
+                        [str(claude_pkg), "--epic", "epics", "--model", "claude-opus-5-5", "--effort", "high",
+                         "kick", "--", *bad_fwd, "--append-system-prompt", role_text],
+                        cwd=workspace, env={**env, "LC_WORKSPACE_ROOT": str(workspace), "CLAUDE_CONFIG_DIR": str(acct_a)},
+                        capture_output=True, text=True, check=False, timeout=30,
+                    )
+                    assert bad_eff.returncode == 2, (bad_fwd, bad_eff.stdout, bad_eff.stderr)
+                    assert "CTO_DESIGNATION_EFFORT_MISMATCH" in bad_eff.stderr, bad_eff.stderr
             else:
                 bad_role = tmp_path / "wrong-role.txt"
                 bad_role.write_text("other role\n", encoding="utf-8")

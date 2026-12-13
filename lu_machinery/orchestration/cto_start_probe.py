@@ -1,4 +1,10 @@
-"""Report candidate capability and admission readiness of a CTO provider with read-only checks."""
+"""Report candidate capability and advisory admission readiness of a CTO provider with read-only checks.
+
+The probe is strictly read-only (never starts a provider, creates files, or takes Monitor lease actions).
+Local rollover and designation state are fenced across the whole check window and CLI verdict emission
+under a shared read-only lock on ``.cto-rollover.lock``; Monitor's atomic ``claim_remote_session`` and
+``release_remote_session`` endpoints remain the authoritative action-time lease fence.
+"""
 from __future__ import annotations
 
 import argparse
@@ -16,7 +22,7 @@ import sys
 import time
 import urllib.error
 import urllib.request
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from datetime import UTC, datetime
 from importlib.metadata import version
 from pathlib import Path
@@ -26,7 +32,10 @@ from urllib.parse import urlsplit
 from lu_machinery.common import json_depth
 from lu_machinery.common.repo_root import machinery_path
 from lu_machinery.common.repo_root import state_root as shared_state_root
-from lu_machinery.orchestration.thread_handoff import cto_rollover_stream
+from lu_machinery.orchestration.thread_handoff import (
+    _verify_bootstrap_incumbent_tuple,
+    cto_rollover_stream,
+)
 from lu_machinery.session_canary.handoff_select import cto_driver_state_cli
 from lu_machinery.session_streams.model import parse_timestamp
 from lu_machinery.session_supervisor import (
@@ -468,6 +477,14 @@ class _RolloverReadLock:
         self._fd = fd
         self._identity = identity
 
+    @property
+    def state_root(self) -> Path:
+        return self._state_root
+
+    @property
+    def is_locked(self) -> bool:
+        return self._fd is not None and self._identity is not None
+
     def verify_unchanged(self) -> str | None:
         """Verify lock existence/inode did not change during the probe check window."""
         try:
@@ -802,8 +819,14 @@ def probe_report(
     expected_interpreter: Path | None = None,
     timeout_seconds: float = DEFAULT_PROBE_TIMEOUT_SECONDS,
     wrapper: Path | None = None,
+    on_verdict: Callable[[dict[str, Any]], None] | None = None,
 ) -> dict[str, Any]:
-    """Run read-only candidate capability and admission checks under one monotonic deadline."""
+    """Run read-only candidate capability and advisory admission checks under one monotonic deadline.
+
+    Holds ``LOCK_SH`` on the existing ``.cto-rollover.lock`` across the entire state-reading window
+    and any ``on_verdict`` emission callback; Monitor's atomic claim/release remains the authoritative
+    action-time lease fence.
+    """
     deadline = time.monotonic() + min(max(timeout_seconds, 0.1), _MAX_PROBE_TIMEOUT_SECONDS)
     release = version("lu-machinery")
     actual_interpreter = _canonical_interpreter(Path(sys.executable))
@@ -856,7 +879,7 @@ def probe_report(
             if safe_provider and safe_account and target_model and target_effort
             else None
         )
-        return {
+        verdict = {
             "schema_version": 2,
             "mode": mode,
             "provider": safe_provider,
@@ -877,6 +900,9 @@ def probe_report(
             "checks": checks,
             "checked_at": datetime.now(UTC).isoformat(),
         }
+        if on_verdict is not None:
+            on_verdict(verdict)
+        return verdict
 
     # 1. Bind release & interpreter.
     if expected_release is not None and expected_release != release:
@@ -1125,7 +1151,14 @@ def probe_report(
                             _check(root, "claude-weekly-usage", "probe_claude_weekly", directory, deadline=deadline)
                         )
 
-        # 8. Admission checks: designation match + rollover gate (unconditional, even with Codex disabled).
+        # 8. Admission checks: rollover lock required for actionable start/exit, designation match,
+        #    and rollover gate (unconditional, even with Codex disabled).
+        if not rollover_lock.is_locked:
+            adm_checks.append({
+                "code": "CTO_ROLLOVER_LOCK_ABSENT",
+                "ok": False,
+                "detail": "Rollover lock file is absent; read-only probe withholds start and exit permission.",
+            })
         if designation is None:
             adm_checks.append({
                 "code": designation_error or "CTO_DESIGNATION_MISSING",
@@ -1186,7 +1219,14 @@ def probe_report(
                         })
                     else:
                         receipt, pkt_src = parsed_rollover
-                        if _designation_drifted(cfg, policy, designation):
+                        lock_err = rollover_lock.verify_unchanged()
+                        if lock_err is not None:
+                            adm_checks.append({
+                                "code": lock_err,
+                                "ok": False,
+                                "detail": "Concurrent CTO rollover mutation detected during probe check window.",
+                            })
+                        elif _designation_drifted(cfg, policy, designation):
                             adm_checks.append({
                                 "code": "CTO_DESIGNATION_REVISION_CHANGED",
                                 "ok": False,
@@ -1200,35 +1240,44 @@ def probe_report(
                             })
                         else:
                             adm_checks.append({"code": "CTO_PROVIDER_PREFLIGHT_REFUSED", "ok": True, "detail": "Passed."})
-                            # All rollover packet reads completed above under the shared rollover lock;
-                            # now perform the final authoritative Monitor read, verify lock and designation
-                            # invariance, enforce the deadline, and derive the verdict strictly in memory.
+                            # Verify live CTO incumbent tuple evidence BEFORE the final Monitor read so that
+                            # _check_monitor below is the very last I/O operation before emitting the verdict
+                            # while LOCK_SH remains held. Monitor's atomic claim/release is the authoritative
+                            # action-time lease fence.
+                            verified_undirected_lease: tuple[int, str] | None = None
+                            if (
+                                pkt_src is None
+                                and designation is not None
+                                and designation["state"] == "confirmed"
+                                and receipt == "none"
+                                and live_lease is not None
+                                and live_lease.get("state") == "active"
+                                and isinstance(live_lease.get("generation"), int)
+                                and isinstance(live_lease.get("lease_digest"), str)
+                            ):
+                                try:
+                                    _verify_bootstrap_incumbent_tuple(
+                                        state_root=rollover_lock.state_root,
+                                        policy=policy,
+                                        current_lease=live_lease,
+                                        provider=designation["provider"],
+                                        account=designation["account"],
+                                        model=designation["model"],
+                                        effort=designation["effort"],
+                                    )
+                                except (OSError, ValueError):
+                                    verified_undirected_lease = None
+                                else:
+                                    verified_undirected_lease = (
+                                        int(live_lease["generation"]),
+                                        str(live_lease["lease_digest"]),
+                                    )
+
+                            # Final authoritative Monitor read (last I/O before in-memory verdict + stdout flush).
                             fresh_checks, fresh_lease = _check_monitor(deadline, designation)
                             fresh_failed = [c for c in fresh_checks if not c["ok"]]
-                            lock_err = rollover_lock.verify_unchanged()
-                            post_drifted = _designation_drifted(cfg, policy, designation)
                             if fresh_failed:
                                 adm_checks.extend(fresh_failed)
-                                lease_active = False
-                                lease_claimable = False
-                                exit_permitted = False
-                                emit_lease_status = False
-                            elif lock_err is not None:
-                                adm_checks.append({
-                                    "code": lock_err,
-                                    "ok": False,
-                                    "detail": "Concurrent CTO rollover mutation detected during probe check window.",
-                                })
-                                lease_active = False
-                                lease_claimable = False
-                                exit_permitted = False
-                                emit_lease_status = False
-                            elif post_drifted:
-                                adm_checks.append({
-                                    "code": "CTO_DESIGNATION_REVISION_CHANGED",
-                                    "ok": False,
-                                    "detail": "Designation changed before final probe verdict.",
-                                })
                                 lease_active = False
                                 lease_claimable = False
                                 exit_permitted = False
@@ -1257,8 +1306,8 @@ def probe_report(
                                             and _holder_matches_provider(live_lease, pkt_src[0])
                                         )
                                     elif designation["state"] == "confirmed" and receipt == "none":
-                                        # Confirmed undirected exit permission requires the designated incumbent holder
-                                        # at or above confirmed_generation (and exact digest if still on source generation).
+                                        # Confirmed undirected exit permission requires the exact lease-bound
+                                        # CTO tuple verified above at or above confirmed_generation.
                                         src = designation.get("source")
                                         src_map = src if isinstance(src, Mapping) else {}
                                         conf_gen = designation.get("confirmed_generation")
@@ -1267,7 +1316,10 @@ def probe_report(
                                             live_lease.get("lease_digest") == src_map.get("stream_lease_digest")
                                         )
                                         exit_permitted = (
-                                            isinstance(conf_gen, int)
+                                            verified_undirected_lease is not None
+                                            and live_lease.get("generation") == verified_undirected_lease[0]
+                                            and live_lease.get("lease_digest") == verified_undirected_lease[1]
+                                            and isinstance(conf_gen, int)
                                             and isinstance(live_lease.get("generation"), int)
                                             and live_lease["generation"] >= conf_gen
                                             and digest_ok
@@ -1371,8 +1423,8 @@ def main(argv: list[str] | None = None) -> int:
         expected_release=args.expected_release,
         expected_interpreter=args.expected_interpreter,
         timeout_seconds=args.timeout,
+        on_verdict=lambda payload: print(json.dumps(payload), flush=True),
     )
-    print(json.dumps(verdict))
     return 0 if verdict["ready"] else 3
 
 

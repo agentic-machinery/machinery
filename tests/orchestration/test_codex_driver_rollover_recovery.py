@@ -165,10 +165,23 @@ def test_directed_cto_round_trip_binds_each_provider_and_rejects_receipt_drift(t
     native_thread = ""
     monitor = {}
     monkeypatch.setattr(handoff_select, "read_newest_handoff_note", lambda lane: note if lane == "cto" else None)
+    monkeypatch.setattr(
+        handoff_select,
+        "read_handoff_note_by_id",
+        lambda lane, note_id, *, allow_superseded=False: (
+            note
+            if lane == "cto"
+            and note.get("id") == note_id
+            and (allow_superseded or note.get("status") not in ("done", "dropped"))
+            and note.get("status") != "dropped"
+            else None
+        ),
+    )
     monkeypatch.setattr(RemoteEpicClient, "stream", lambda self, key, **_: {"lease": monitor} if key == stream else {})
     monkeypatch.setenv("SESSION_SEAT", "cto")
     monkeypatch.setenv("SESSION_EPIC", "epics")
     monkeypatch.delenv("LEARN_UKRAINIAN_DISPATCH_TASK_ID", raising=False)
+    monkeypatch.delenv("CODEX_HOME", raising=False)
     monkeypatch.delenv("CTO_DESIGNATION_REVISION", raising=False)
     monkeypatch.delenv("CTO_DESIGNATION_DIGEST", raising=False)
     monkeypatch.delenv("CTO_DESIGNATION_ROLE_SHA256", raising=False)
@@ -685,10 +698,23 @@ def test_cto_rollover_lock_order_and_cancel_vs_advance_interleaving(tmp_path, mo
     note = {}
     monitor = {}
     monkeypatch.setattr(handoff_select, "read_newest_handoff_note", lambda lane: note if lane == "cto" else None)
+    monkeypatch.setattr(
+        handoff_select,
+        "read_handoff_note_by_id",
+        lambda lane, note_id, *, allow_superseded=False: (
+            note
+            if lane == "cto"
+            and note.get("id") == note_id
+            and (allow_superseded or note.get("status") not in ("done", "dropped"))
+            and note.get("status") != "dropped"
+            else None
+        ),
+    )
     monkeypatch.setattr(RemoteEpicClient, "stream", lambda self, key, **_: {"lease": monitor} if key == stream else {})
     monkeypatch.setenv("SESSION_SEAT", "cto")
     monkeypatch.setenv("SESSION_EPIC", "epics")
     monkeypatch.delenv("LEARN_UKRAINIAN_DISPATCH_TASK_ID", raising=False)
+    monkeypatch.delenv("CODEX_HOME", raising=False)
     monkeypatch.setattr(session_supervisor, "codex_cto_hook_identity", lambda payload, event: "claude-cto-" + payload["session_id"])
 
     lock_events: list[tuple[str, str]] = []
@@ -716,8 +742,10 @@ def test_cto_rollover_lock_order_and_cancel_vs_advance_interleaving(tmp_path, mo
         monkeypatch.setenv("LEARN_UKRAINIAN_SESSION_ID", thread)
         if provider == "claude":
             monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(acct_a))
+            monkeypatch.delenv("CODEX_HOME", raising=False)
         else:
             monkeypatch.delenv("CLAUDE_CONFIG_DIR", raising=False)
+            monkeypatch.setenv("CODEX_HOME", str(_home / ".codex"))
         monitor.update({
             "state": "active", "lease_digest": lease_digest(lease_from_environment()),
             "expires_at": "2026-11-03T12:00:00Z", "stream_id": stream, "generation": generation,
@@ -846,10 +874,23 @@ def test_cto_advance_confirm_recovers_after_partial_write(tmp_path, monkeypatch,
     note: dict[str, object] = {}
     monitor: dict[str, object] = {}
     monkeypatch.setattr(handoff_select, "read_newest_handoff_note", lambda lane: note if lane == "cto" else None)
+    monkeypatch.setattr(
+        handoff_select,
+        "read_handoff_note_by_id",
+        lambda lane, note_id, *, allow_superseded=False: (
+            note
+            if lane == "cto"
+            and note.get("id") == note_id
+            and (allow_superseded or note.get("status") not in ("done", "dropped"))
+            and note.get("status") != "dropped"
+            else None
+        ),
+    )
     monkeypatch.setattr(RemoteEpicClient, "stream", lambda self, key, **_: {"lease": monitor} if key == stream else {})
     monkeypatch.setenv("SESSION_SEAT", "cto")
     monkeypatch.setenv("SESSION_EPIC", "epics")
     monkeypatch.delenv("LEARN_UKRAINIAN_DISPATCH_TASK_ID", raising=False)
+    monkeypatch.delenv("CODEX_HOME", raising=False)
     monkeypatch.setattr(session_supervisor, "codex_cto_hook_identity", lambda payload, event: "codex-cto-" + payload["session_id"])
 
     def select(provider: str, thread: str, generation: int) -> None:
@@ -1371,3 +1412,152 @@ def test_explicit_packet_selectors_keep_their_namespace(tmp_path, monkeypatch, a
     args = th.build_parser().parse_args(["--repo-root", str(tmp_path), *argv])
     th.apply_lane_slot(args)
     assert args.agent == agent
+
+
+def test_ordinary_cas_requires_verified_incumbent_tuple_and_prepared_note_survives_superseding_note(
+    tmp_path, monkeypatch, capsys,
+):
+    """Defect classes (F-cto-incumbent-identity, F-cto-tracker-window): ordinary designation CAS
+    accepting an unverified/general-driver Claude lease on a later generation, or a newly added
+    handoff_note superseding a prepared packet's stable note binding outside cancel-cto."""
+    from lu_machinery.session_streams.hooks import lease_from_environment
+    from lu_machinery.session_supervisor.remote import RemoteEpicClient, lease_digest
+
+    gather_git = th.gather_git_state
+    _rollover_fixture(monkeypatch)
+    _home, _workspace, _cfg, acct_a, _acct_b = _render_cto_host_fixture(tmp_path, monkeypatch)
+    primary = tmp_path / "primary"
+    primary.mkdir()
+    git(primary, "init", "--template=")
+    git(primary, "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid",
+        "commit", "--allow-empty", "-m", "primary")
+    monkeypatch.setattr(th, "primary_root", lambda: primary)
+    monkeypatch.setattr(th, "shared_state_root", lambda: tmp_path)
+    monkeypatch.setattr(th, "gather_git_state", gather_git)
+    stream = th.cto_rollover_stream()
+    notes_by_id: dict[str, dict[str, object]] = {}
+    newest_note: list[dict[str, object] | None] = [None]
+    monitor: dict[str, object] = {}
+    monkeypatch.setattr(handoff_select, "read_newest_handoff_note", lambda lane: newest_note[0] if lane == "cto" else None)
+    monkeypatch.setattr(
+        handoff_select,
+        "read_handoff_note_by_id",
+        lambda lane, note_id, *, allow_superseded=False: (
+            notes_by_id.get(note_id)
+            if lane == "cto"
+            and note_id in notes_by_id
+            and notes_by_id[note_id].get("status") != "dropped"
+            and (allow_superseded or notes_by_id[note_id].get("status") != "done")
+            else None
+        ),
+    )
+    monkeypatch.setattr(RemoteEpicClient, "stream", lambda self, key, **_: {"lease": monitor} if key == stream else {})
+    monkeypatch.setenv("SESSION_SEAT", "cto")
+    monkeypatch.setenv("SESSION_EPIC", "epics")
+    monkeypatch.delenv("LEARN_UKRAINIAN_DISPATCH_TASK_ID", raising=False)
+    monkeypatch.delenv("CODEX_HOME", raising=False)
+    monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(acct_a))
+
+    def bind_lease(gen: int, thread: str, *, model: str, task_id: str, write_capsule: bool = True) -> str:
+        for key, value in {
+            "ID": stream, "SESSION_ID": f"launcher-{thread}", "LEASE_ID": f"lease-{gen}",
+            "GENERATION": str(gen), "FENCING_TOKEN": str(gen), "AGENT": "claude",
+            "INSTANCE_ID": f"instance-{gen}", "HARNESS": "claude-code",
+            "TASK_ID": task_id, "PROCESS_ID": "42",
+        }.items():
+            monkeypatch.setenv(f"SESSION_STREAM_{key}", value)
+        monkeypatch.setenv("SESSION_HANDOFF_AGENT", "claude-epics")
+        monkeypatch.setenv("LEARN_UKRAINIAN_SESSION_ID", thread)
+        digest = lease_digest(lease_from_environment())
+        monitor.update({
+            "state": "active", "lease_digest": digest, "expires_at": "2026-11-03T12:00:00Z",
+            "stream_id": stream, "generation": gen,
+            "holder": {"agent": "claude", "harness": "claude-code", "task_id": task_id, "process_id": 42},
+        })
+        if write_capsule:
+            _write_sealed_incumbent_capsule(
+                tmp_path, stream, session_id=f"launcher-{thread}", lease_id=f"lease-{gen}",
+                generation=gen, fencing_token=gen, agent="claude", harness="claude-code",
+                instance_id=f"instance-{gen}", process_id=42, task_id=task_id,
+                model=model, effort="high", account="a", claude_config_dir=str(acct_a),
+            )
+        th.write_json_atomic(tmp_path / th.default_thread_lease_path("claude-epics"), {
+            "state": "held", "owner_thread_id": thread, "agent": "claude-epics", "generation": gen,
+        })
+        return digest
+
+    # 1. Bootstrap confirmed Claude Opus CTO at gen 1.
+    gen1_digest = bind_lease(1, "c-1", model="claude-opus-5-5", task_id="launcher-claude-cto")
+    des1 = th.set_cto_designation(
+        state_root=tmp_path, provider="claude", account="a", model="claude-opus-5-5", effort="high",
+        approval_ref="op-1", source_generation=1, source_lease_digest=gen1_digest, bootstrap=True,
+    )
+
+    # 2. F-cto-incumbent-identity: general Claude epics driver (Sonnet) takes gen 2 -> ordinary CAS MUST refuse!
+    gen2_sonnet_digest = bind_lease(2, "c-sonnet-2", model="claude-sonnet-5-5", task_id="launcher-claude-driver")
+    with pytest.raises(ValueError, match="CTO_DESIGNATION_INCUMBENT_MISMATCH"):
+        th.set_cto_designation(
+            state_root=tmp_path, provider="codex", account="sub", model="gpt-6.3-astra", effort="high",
+            expected_revision=des1["revision"], approval_ref="op-2",
+            source_provider="claude", source_account="a", source_model="claude-opus-5-5", source_effort="high",
+            source_generation=2, source_lease_digest=gen2_sonnet_digest,
+        )
+
+    # Unverified gen 3 (no capsule, no live proc) also refuses ordinary CAS!
+    gen3_unverified_digest = bind_lease(
+        3, "c-unverified-3", model="claude-opus-5-5", task_id="launcher-claude-driver", write_capsule=False,
+    )
+    with pytest.raises(ValueError, match="CTO_DESIGNATION_INCUMBENT_UNVERIFIED"):
+        th.set_cto_designation(
+            state_root=tmp_path, provider="codex", account="sub", model="gpt-6.3-astra", effort="high",
+            expected_revision=des1["revision"], approval_ref="op-2",
+            source_provider="claude", source_account="a", source_model="claude-opus-5-5", source_effort="high",
+            source_generation=3, source_lease_digest=gen3_unverified_digest,
+        )
+
+    # Verified designated Claude Opus CTO at gen 4 succeeds ordinary CAS!
+    gen4_opus_digest = bind_lease(4, "c-opus-4", model="claude-opus-5-5", task_id="launcher-claude-cto")
+    des2 = th.set_cto_designation(
+        state_root=tmp_path, provider="codex", account="sub", model="gpt-6.3-astra", effort="high",
+        expected_revision=des1["revision"], approval_ref="op-2",
+        source_provider="claude", source_account="a", source_model="claude-opus-5-5", source_effort="high",
+        source_generation=4, source_lease_digest=gen4_opus_digest,
+    )
+
+    # 3. F-cto-tracker-window: prepare a directed packet bound to C-10, then simulate lu-driver-state add
+    # publishing newer C-11 and marking C-10 status="done". detect MUST keep C-10 valid, while "dropped" refuses!
+    c10: dict[str, object] = {
+        "id": "C-10", "lane": "cto", "kind": "handoff_note", "status": "open",
+        "created_utc": "2026-11-02T20:00:00Z",
+        "statement": (
+            "Handoff token: tok-10\nPredecessor thread: c-opus-4\nStream generation: 4\n"
+            f"Destination provider: codex\nDesignation revision: {des2['revision']}\n"
+            f"Target digest: {des2['tuple_digest']}\n"
+        ),
+    }
+    notes_by_id["C-10"] = c10
+    newest_note[0] = c10
+    assert th.main(["prepare", "--agent", "claude-epics", "--active-thread-id", "c-opus-4",
+                    "--cto-target", "codex", "--cto-note", "C-10"]) == 0
+    capsys.readouterr()
+
+    # Publish newer note C-11, marking C-10 status="done" (matching driver_tracker.py add behavior).
+    c10["status"] = "done"
+    c11: dict[str, object] = {
+        "id": "C-11", "lane": "cto", "kind": "handoff_note", "status": "open",
+        "created_utc": "2026-11-02T20:05:00Z", "statement": "Routine newer note\n",
+    }
+    notes_by_id["C-11"] = c11
+    newest_note[0] = c11
+    assert th.main(["detect", "--agent", "codex-epics", "--stream", stream, "--cto-target", "codex"]) == 0
+    detected = json.loads(capsys.readouterr().out)
+    assert detected["status"] == "directed" and detected["note_id"] == "C-10"
+
+    # Dropping C-10 or tampering with its content still fails closed.
+    c10["status"] = "dropped"
+    assert th.main(["detect", "--agent", "codex-epics", "--stream", stream, "--cto-target", "codex"]) == 2
+    assert json.loads(capsys.readouterr().out)["error_code"] == "CTO_ROLLOVER_NOTE_UNVERIFIED"
+    c10["status"] = "done"
+    c10["statement"] = str(c10["statement"]) + "tampered\n"
+    assert th.main(["detect", "--agent", "codex-epics", "--stream", stream, "--cto-target", "codex"]) == 2
+    assert json.loads(capsys.readouterr().out)["error_code"] == "CTO_ROLLOVER_NOTE_CHANGED"

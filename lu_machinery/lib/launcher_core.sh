@@ -1738,6 +1738,10 @@ launcher_claude_cap_guard() {
           launcher_error "Claude model selectors must use the launcher --model, not forwarded settings or fallback arguments."
           exit 2
         fi
+        if [ "$selector" != -- ] && [ "${0##*/}" = start-claude-cto.sh ] && [[ --effort == "$selector"* ]]; then
+          launcher_error 'CTO_DESIGNATION_EFFORT_MISMATCH: Claude CTO effort selectors must use the launcher --effort, not forwarded provider arguments.'
+          exit 2
+        fi
         ;;
     esac
   done
@@ -1789,6 +1793,18 @@ launcher_check_cto_inherited_overrides() {
     launcher_error 'CTO_DESIGNATION_OVERRIDE_REFUSED: inherited overrides cannot select this CTO seat.'
     exit 2
   fi
+  local arg selector
+  for arg in "${LC_FORWARD_ARGS[@]+"${LC_FORWARD_ARGS[@]}"}"; do
+    case "$arg" in
+      --*)
+        selector="${arg%%=*}"
+        if [ "$selector" != -- ] && [[ --effort == "$selector"* ]]; then
+          launcher_error 'CTO_DESIGNATION_EFFORT_MISMATCH: forwarded effort selectors are refused on the CTO route.'
+          exit 2
+        fi
+        ;;
+    esac
+  done
 }
 
 launcher_extract_claude_cto_role() {

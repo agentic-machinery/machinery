@@ -435,6 +435,34 @@ def read_newest_handoff_note(lane: str) -> dict[str, object] | None:
     return None
 
 
+def read_handoff_note_by_id(
+    lane: str,
+    note_id: str,
+    *,
+    allow_superseded: bool = False,
+) -> dict[str, object] | None:
+    """Read one exact handoff note by id through the lane's validated tracker CLI."""
+    cli = _driver_state_cli_for_lane(lane)
+    if not note_id or cli is None:
+        return None
+    note = _read_driver_state(cli, "show", "--", note_id)
+    if not isinstance(note, dict) or note.get("id") != note_id:
+        return None
+    if not allow_superseded:
+        return note if _active_lane_note(note, lane) else None
+    if (
+        note.get("lane") == lane
+        and note.get("kind") == "handoff_note"
+        and isinstance(status := note.get("status"), str)
+        and status != "dropped"
+        and isinstance(statement := note.get("statement"), str)
+        and bool(statement.strip())
+        and _note_created(note) is not None
+    ):
+        return note
+    return None
+
+
 def lane_handoff_candidates(
     repo: Path,
     epic: str,
