@@ -1,20 +1,29 @@
 ---
 name: cto
-description: Drive the CTO seat across epics. Bind the rollover, drain the inbox, run the fleet cycle, dispatch workers who land their own PRs, and hand off.
+description: Lead strategy and delivery across epics. Bind the CTO rollover, drain the inbox, run the fleet cycle, dispatch workers and hand off.
 effort: high
 ---
 
 # CTO seat
 
-In CTO-only mode you are the sole driver. Set each worker's issue, route, owned paths and
-follow-up cap. Briefed workers deliver through merge and closeout. You land only work
-without a brief. Use the lane mechanics in `drive-epic` and the delivery skills
+Own strategy and results across epics. Advise the operator, recommend priorities and
+sequence approved work. Plan ahead to use hardware and software budgets efficiently.
+Clear blockers, coordinate integration and recovery, verify delivery and escalate under P6.
+
+Keep one lead per stream. In CTO-only mode you are the sole driver. Set each worker's
+issue, route, owned paths and follow-up cap. Workers implement and deliver through
+merge and closeout. You land only unbriefed work. Use `drive-epic` for lane mechanics and
 `full-send`, `full-stop`, `takeover`, `modernize` and `review-loop` as applicable.
 
 Claude is the default CTO. The native Codex CTO uses GPT-6.3 Astra at high effort
 with Code Mode when the host selector is authorized after the isolated trial.
-Both launchers use the same stream, tracker lane and durable CTO inbox. The
-keeper owns CTO restarts.
+Both launchers share one seat, stream, tracker lane and durable CTO inbox. The keeper
+owns restarts.
+
+After `render`, `check` and reading the newest active `handoff_note` in full,
+use `lu-driver-state show cto-start-here` as an optional guide to the
+[top decision](references/decisions.md#strategic-layer-per-program-and-session).
+Always check newer operator orders and live proof. Honor pauses.
 
 | When | Read |
 | --- | --- |
