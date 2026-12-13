@@ -188,6 +188,9 @@ def scope_sandbox(root: Path, tmp_path: Path) -> dict[str, str]:
     """Copy the real helper, replacing only kernel reads with test-owned files."""
     helper = root / machinery_package() / "lib/driver_scope.sh"
     helper.parent.mkdir(parents=True, exist_ok=True)
+    resolver = root / machinery_package() / "common/user_config.py"
+    resolver.parent.mkdir(parents=True, exist_ok=True)
+    shutil.copy2(machinery_path("common/user_config.py"), resolver)
     body = (machinery_path('lib/driver_scope.sh')).read_text()
     assert body.count('"/proc/$$/cgroup"') == 1
     body = body.replace('"/proc/$$/cgroup"', '"$FAKE_CGROUP"')
@@ -1145,7 +1148,7 @@ def _direct_entry(
     )
     result = subprocess.run(
         ["bash", str(entry)],
-        env={**launcher_environment(), **env},
+        env={**launcher_environment(LU_PYTHON=sys.executable), **env},
         capture_output=True,
         text=True,
         timeout=15,
@@ -1426,3 +1429,201 @@ def test_driver_scope_caps_pytest_auto_workers(
     result = _run(launcher, env, **extra)
     assert result.returncode == 0, result.stderr
     assert f"XDIST_AUTO:{expected}" in result.stdout
+
+
+@pytest.mark.parametrize(
+    "present",
+    ["neither", "machinery", "learn-ukrainian", "both", "relative-xdg", "machinery-unsearchable", "machinery-not-a-dir",
+     "machinery-link-to-unsearchable", "machinery-symlink-loop", "machinery-dangling-link"],
+)
+def test_bash_config_file_drifts_from_the_python_user_config_rule(tmp_path: Path, present: str) -> None:
+    """Defect class: the production driver_scope_load_config loader drifts from user_config.py (#2405, R1/R2).
+
+    Tests distinct limits in ``machinery`` vs ``learn-ukrainian`` through ``driver_scope_load_config`` in every
+    case so precedence and lookup-error handling (EACCES, ENOTDIR, ELOOP) are both exercised on the production
+    entry point. ``machinery-dangling-link`` keeps real ENOENT absence through a broken directory link.
+    """
+    from lu_machinery.common import user_config
+
+    lookup_error = present in (
+        "machinery-unsearchable", "machinery-not-a-dir", "machinery-link-to-unsearchable", "machinery-symlink-loop",
+    )
+
+    if present in ("machinery-unsearchable", "machinery-link-to-unsearchable") and os.geteuid() == 0:
+        pytest.skip("root searches any directory")
+    home, xdg = tmp_path / "home", tmp_path / "xdg"
+    env = {
+        "PATH": os.defpath,
+        "HOME": str(home),
+        "LU_PYTHON": sys.executable,
+        "XDG_CONFIG_HOME": "relative" if present == "relative-xdg" else str(xdg),
+    }
+    root = home / ".config" if present == "relative-xdg" else xdg
+    payloads = {
+        "machinery": "LU_DRIVER_MEMORY_HIGH=1111111111\nLU_DRIVER_PYTEST_MAX_WORKERS=7\n",
+        "learn-ukrainian": "LU_DRIVER_MEMORY_HIGH=2222222222\nLU_DRIVER_PYTEST_MAX_WORKERS=3\n",
+    }
+    written = {
+        "neither": (),
+        "machinery": ("machinery",),
+        "learn-ukrainian": ("learn-ukrainian",),
+        "both": ("machinery", "learn-ukrainian"),
+        "relative-xdg": ("learn-ukrainian",),
+        "machinery-unsearchable": ("machinery", "learn-ukrainian"),
+        "machinery-not-a-dir": ("learn-ukrainian",),
+        "machinery-link-to-unsearchable": ("learn-ukrainian",),
+        "machinery-symlink-loop": ("learn-ukrainian",),
+        "machinery-dangling-link": ("learn-ukrainian",),
+    }[present]
+    for directory in written:
+        (root / directory).mkdir(parents=True)
+        (root / directory / "driver-scope.env").write_text(payloads[directory], encoding="utf-8")
+    if present == "machinery-not-a-dir":
+        (root / "machinery").write_text("", encoding="utf-8")
+    locked = tmp_path / "locked"
+    if present == "machinery-link-to-unsearchable":
+        (locked / "real").mkdir(parents=True)
+        (locked / "real" / "driver-scope.env").write_text(payloads["machinery"], encoding="utf-8")
+        (root / "machinery").symlink_to(locked / "real")
+    if present == "machinery-symlink-loop":
+        (root / "machinery").symlink_to(root / "machinery")
+    if present == "machinery-dangling-link":
+        (root / "machinery").symlink_to(tmp_path / "gone")
+    script = (
+        f'. {shlex.quote(str(machinery_path("lib/driver_scope.sh")))}; '
+        'driver_scope_load_config; rc=$?; '
+        'printf "RC=%s HIGH=%s WORKERS=%s\\n" "$rc" "${LU_DRIVER_MEMORY_HIGH:-unset}" "${LU_DRIVER_PYTEST_MAX_WORKERS:-unset}"'
+    )
+    if present == "machinery-unsearchable":
+        (root / "machinery").chmod(0)
+    if present == "machinery-link-to-unsearchable":
+        locked.chmod(0)
+    try:
+        loaded = subprocess.run(
+            ["bash", "--noprofile", "--norc", "-c", script],
+            env=env, capture_output=True, text=True, timeout=30, check=False,
+        )
+        python_choice = user_config.config_path("driver-scope.env", env)
+    finally:
+        if present == "machinery-unsearchable":
+            (root / "machinery").chmod(0o700)
+        if present == "machinery-link-to-unsearchable":
+            locked.chmod(0o700)
+    assert loaded.returncode == 0, loaded.stderr
+    expected_dir = "learn-ukrainian" if present in ("learn-ukrainian", "relative-xdg", "machinery-dangling-link") else "machinery"
+    assert python_choice.parent.name == expected_dir
+    if lookup_error:
+        assert "RC=6 HIGH=unset WORKERS=unset" in loaded.stdout
+        assert "DRIVER_SCOPE_REFUSED reason=config-unreadable" in loaded.stderr
+    elif present == "neither":
+        assert "RC=0 HIGH=unset WORKERS=unset" in loaded.stdout
+    elif expected_dir == "machinery":
+        assert "RC=0 HIGH=1111111111 WORKERS=7" in loaded.stdout
+    else:
+        assert "RC=0 HIGH=2222222222 WORKERS=3" in loaded.stdout
+
+
+@pytest.mark.parametrize("case", ["valid-no-trailing-newline", "kernel-eio-after-open", "fifo-non-regular", "partial-read-io-error"])
+def test_driver_scope_refuses_config_io_error_after_successful_open(tmp_path: Path, case: str) -> None:
+    """Defect class (#2405, F5): driver_scope_load_config ignores read(2) I/O errors after a successful open,
+    blocks on a FIFO, or applies partial or built-in default limits instead of refusing with config-unreadable."""
+    home, xdg = tmp_path / "home", tmp_path / "xdg"
+    cfg_dir = xdg / "machinery"
+    cfg_dir.mkdir(parents=True)
+    cfg_file = cfg_dir / "driver-scope.env"
+    env = {"PATH": os.defpath, "HOME": str(home), "LU_PYTHON": sys.executable, "XDG_CONFIG_HOME": str(xdg)}
+
+    if case == "valid-no-trailing-newline":
+        cfg_file.write_text(
+            "LU_DRIVER_MEMORY_HIGH=1073741824\nLU_DRIVER_PYTEST_MAX_WORKERS=4",
+            encoding="utf-8",
+        )
+    elif case == "kernel-eio-after-open":
+        # /proc/self/mem is a readable regular file whose open(2) succeeds and read(2) fails with EIO.
+        cfg_file.symlink_to("/proc/self/mem")
+    elif case == "fifo-non-regular":
+        os.mkfifo(cfg_file)
+    else:
+        cfg_file.write_text(
+            "LU_DRIVER_MEMORY_HIGH=1073741824\nLU_DRIVER_MEMORY_MAX=2147483648\n",
+            encoding="utf-8",
+        )
+        # Wrapper interpreter simulating a mid-read I/O failure after emitting one valid line.
+        failing_py = tmp_path / "failing-python"
+        failing_py.write_text(
+            f"#!{sys.executable}\n"
+            "import sys\n"
+            "sys.stdout.write('LU_DRIVER_MEMORY_HIGH=1073741824\\n')\n"
+            "sys.stdout.flush()\n"
+            "raise SystemExit(1)\n",
+            encoding="utf-8",
+        )
+        failing_py.chmod(0o755)
+        env["LU_PYTHON"] = str(failing_py)
+
+    script = (
+        f'. {shlex.quote(str(machinery_path("lib/driver_scope.sh")))}; '
+        'driver_scope_load_config; rc=$?; '
+        'printf "RC=%s HIGH=%s WORKERS=%s\\n" "$rc" "${LU_DRIVER_MEMORY_HIGH:-unset}" "${LU_DRIVER_PYTEST_MAX_WORKERS:-unset}"'
+    )
+    result = subprocess.run(
+        ["bash", "--noprofile", "--norc", "-c", script],
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=30,
+        check=False,
+    )
+    assert result.returncode == 0, result.stderr
+    if case == "valid-no-trailing-newline":
+        assert "RC=0 HIGH=1073741824 WORKERS=4" in result.stdout
+        assert "DRIVER_SCOPE_REFUSED" not in result.stderr
+    else:
+        assert "RC=6 HIGH=unset WORKERS=unset" in result.stdout
+        assert "DRIVER_SCOPE_REFUSED reason=config-unreadable" in result.stderr
+
+
+@pytest.mark.parametrize("case", ["valid", "trailing-slash", "trailing-dot", "relative-trailing-slash"])
+def test_driver_scope_refuses_normalized_override_enotdir_paths(tmp_path: Path, case: str) -> None:
+    """Defect class (#2405, F1): normalizing LU_DRIVER_SCOPE_CONFIG with Path() strips trailing `/` or `/.`
+    before lookup, hiding kernel ENOTDIR on a regular file override instead of refusing with config-unreadable."""
+    home, xdg = tmp_path / "home", tmp_path / "xdg"
+    cfg_file = tmp_path / "override.env"
+    cfg_file.write_text(
+        "LU_DRIVER_MEMORY_HIGH=1073741824\nLU_DRIVER_PYTEST_MAX_WORKERS=4\n",
+        encoding="utf-8",
+    )
+    override = {
+        "valid": str(cfg_file),
+        "trailing-slash": f"{cfg_file}/",
+        "trailing-dot": f"{cfg_file}/.",
+        "relative-trailing-slash": f"{cfg_file.name}/",
+    }[case]
+    env = {
+        "PATH": os.defpath,
+        "HOME": str(home),
+        "LU_PYTHON": sys.executable,
+        "XDG_CONFIG_HOME": str(xdg),
+        "LU_DRIVER_SCOPE_CONFIG": override,
+    }
+    script = (
+        f'. {shlex.quote(str(machinery_path("lib/driver_scope.sh")))}; '
+        'driver_scope_load_config; rc=$?; '
+        'printf "RC=%s HIGH=%s WORKERS=%s\\n" "$rc" "${LU_DRIVER_MEMORY_HIGH:-unset}" "${LU_DRIVER_PYTEST_MAX_WORKERS:-unset}"'
+    )
+    result = subprocess.run(
+        ["bash", "--noprofile", "--norc", "-c", script],
+        cwd=tmp_path,
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=30,
+        check=False,
+    )
+    assert result.returncode == 0, result.stderr
+    if case == "valid":
+        assert "RC=0 HIGH=1073741824 WORKERS=4" in result.stdout
+        assert "DRIVER_SCOPE_REFUSED" not in result.stderr
+    else:
+        assert "RC=6 HIGH=unset WORKERS=unset" in result.stdout
+        assert "DRIVER_SCOPE_REFUSED reason=config-unreadable" in result.stderr

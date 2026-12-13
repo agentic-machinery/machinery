@@ -4,18 +4,29 @@ Machinery reads its private per-user configuration from the `machinery` director
 config root: `$XDG_CONFIG_HOME` when it is an absolute path, else `$HOME/.config`. The old directory
 name, `learn-ukrainian`, is a read fallback for one release. The next release drops it.
 
-The Python readers share `lu_machinery/common/user_config.py`. The launcher and
-project-state reporter migrate in the companion change.
+The Python readers and the launcher's `driver-scope.env` reader share
+`lu_machinery/common/user_config.py` (invoked via `LU_PYTHON` from
+`lu_machinery/lib/driver_scope.sh`), and the project-state reporter unit clears
+any inherited `LEARN_UKRAINIAN_PYTHON` and loads `learn-ukrainian/` then
+`machinery/` with native optional systemd `EnvironmentFile=-` directives
+(merging variables across both files, with `machinery/` winning per variable).
+Sandbox masking of the `machinery/` directory in the AGY and native worker
+boundaries lands separately.
 
 ## How a file is found
 
-Each file is looked up on its own:
+Each resolver-backed file (Python readers and `driver-scope.env`) is looked up on its own:
 
 1. An override variable, where the reader has one (`LU_CLAUDE_ACCOUNTS_FILE`, `LU_AGY_ACCOUNTS_FILE`,
    `LU_OPSEC_NEEDLES_FILE` and so on), wins. No fallback applies to it.
 2. A file present in `machinery/` is read, even when the old directory holds one too.
 3. Otherwise a file present in `learn-ukrainian/` is read.
 4. Otherwise the reader gets the `machinery/` location, so a file created there is in the new directory.
+
+The project-state reporter's `machinery.env` is loaded directly by systemd with two optional
+`EnvironmentFile=-` directives (`learn-ukrainian/` first, then `machinery/`), so systemd merges
+variables from both files and assignments present only in the legacy file stay active until removed
+from both or dropped in the next release.
 
 Only "no such file" counts as absent. If the entry in `machinery/` cannot be checked (a directory
 that cannot be searched, for example) or is a broken link, the reader meets that error. It never
@@ -43,8 +54,9 @@ a private config root still sees the operator's pauses, role bans and the CTO se
 
 ## Moving a host
 
-Wait for a release with both the Python resolver and the companion sandbox, launcher and service
-changes before placing private files in `machinery/`. The CTO owns the host move.
+Wait for a release that includes both these changes and the separate sandbox
+masking of `machinery/` before placing private files in `machinery/`. The CTO
+owns the host move.
 
 Copy each file into `machinery/` as follows.
 
@@ -56,8 +68,13 @@ Copy each file into `machinery/` as follows.
    found the old copy just before the rename still reads it, so no reader falls back to built-in
    defaults or treats a policy as off during the move.
 
-A host can move file by file: each one is found wherever it is. Edit only the new copy after the move;
-the new one wins and the old one is ignored.
+A host can move file by file: each one is found wherever it is. For resolver-backed files
+(everything read through `lu_machinery/common/user_config.py`), edit only the new copy after the
+move: the new file wins as a whole and the old copy is ignored. The project-state reporter's
+`machinery.env` is an exception: systemd merges both optional `EnvironmentFile=-` directives in
+order (`learn-ukrainian/` first, then `machinery/`), so any assignment present only in the legacy
+file stays active during the fallback release. Retiring a reporter variable before the next release
+drops the legacy directive requires removing it from both copies.
 
 Do not copy `cto-seat/safe-mode.json` until the supervisor that writes it writes the new path. Once a
 new copy exists, the supervisor's updates to the old path are ignored, and the CTO seat would not see
