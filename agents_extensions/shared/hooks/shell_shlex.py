@@ -46,6 +46,24 @@ class ShellPreprocessLimit(RuntimeError):
     """A shell construct could not be parsed safely within the preprocessor's limits."""
 
 
+def single_quoted_markers_only(command: str) -> bool:
+    """Prove shell markers occur only in ordinary, line-local single quotes.
+
+    Used only when a raw marker would otherwise force refusal. Do not infer
+    quote state through escapes, comments, expansions, arithmetic or here-docs.
+    The caller still parses the original command, including nested scripts.
+    """
+    quote = ""
+    for index, char in enumerate(command):
+        if char == "\r" or (quote and char == "\n"):
+            return False
+        if quote != "'" and command.startswith(("\\", "#", "<<", "((", "`", "$'", "$(", "${", "$["), index):
+            return False
+        if char in "'\"" and (not quote or quote == char):
+            quote = "" if quote else char
+    return not quote
+
+
 def _match_continued(command: str, index: int, opener: str) -> int | None:
     """Return index after a 2-char shell opener, skipping `\\<nl>` between its chars."""
     if command[index : index + 1] != opener[0]:

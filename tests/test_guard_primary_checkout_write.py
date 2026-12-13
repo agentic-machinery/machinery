@@ -1961,6 +1961,14 @@ def test_issue_10633_plain_quoting_controls_allowed(repo: Path, command: str):
         pytest.param("tmux capture-pane -p -t infra | grep -v '^\\s*$' | tail -25", "primary", False, id="tmux-grep"),
         pytest.param("grep -v '^\\s*$' notes.txt", "primary", False, id="single-quoted-anchor"),
         pytest.param("grep -c 'end$' notes.txt", "dispatch", False, id="single-quoted-closing-quote"),
+        pytest.param("grep -E '^#.*$' notes.txt", "primary", False, id="quoted-hash-anchor"),
+        pytest.param(
+            "git status --short\ngh pr list --state merged\ngrep -E '^(#|<<|`).*$' notes.txt",
+            "primary", False, id="status-and-quoted-syntax",
+        ),
+        pytest.param("grep '^#.*$' notes.txt; echo {octal}", "dispatch", True, id="anchor-before-ansi-c"),
+        pytest.param("grep '^#.*$' notes.txt # 'comment\necho {octal}", "dispatch", True, id="comment-quote"),
+        pytest.param("grep '^#.*$' notes.txt; echo $\\\n'x'", "dispatch", True, id="anchor-before-continued-marker"),
         pytest.param("grep \"end$'\" notes.txt", "primary", False, id="double-quoted-marker"),
         pytest.param("echo \"$'\\x41'\" > notes.txt", "dispatch", False, id="double-quoted-span-write"),
         # Controls: an unquoted marker, joined or nested, is still refused.
