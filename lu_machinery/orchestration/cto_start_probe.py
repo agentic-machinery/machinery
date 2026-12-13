@@ -3,12 +3,14 @@ from __future__ import annotations
 
 import argparse
 import contextlib
+import fcntl
 import hashlib
 import json
 import math
 import os
 import re
 import signal
+import stat
 import subprocess
 import sys
 import time
@@ -23,6 +25,7 @@ from urllib.parse import urlsplit
 
 from lu_machinery.common import json_depth
 from lu_machinery.common.repo_root import machinery_path
+from lu_machinery.common.repo_root import state_root as shared_state_root
 from lu_machinery.orchestration.thread_handoff import cto_rollover_stream
 from lu_machinery.session_canary.handoff_select import cto_driver_state_cli
 from lu_machinery.session_streams.model import parse_timestamp
@@ -384,6 +387,156 @@ def _holder_matches_provider(lease: Mapping[str, Any], provider: str) -> bool:
     if holder.get("agent") != provider or holder.get("harness") != expected_harness:
         return False
     return provider != "codex" or holder.get("task_id") == "launcher-codex-cto"
+
+
+def _open_rollover_dir_readonly(state_root: Path) -> int | None:
+    """Open ``<state_root>/.agent/thread-rollovers`` strictly read-only without following symlinks."""
+    dir_flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
+    try:
+        root_fd = os.open(state_root, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
+    except OSError as exc:
+        raise ValueError("CTO_ROLLOVER_LOCK_UNAVAILABLE") from exc
+    agent_fd: int | None = None
+    try:
+        try:
+            agent_fd = os.open(".agent", dir_flags, dir_fd=root_fd)
+        except FileNotFoundError:
+            return None
+        except OSError as exc:
+            raise ValueError("CTO_ROLLOVER_LOCK_UNAVAILABLE") from exc
+        try:
+            return os.open("thread-rollovers", dir_flags, dir_fd=agent_fd)
+        except FileNotFoundError:
+            return None
+        except OSError as exc:
+            raise ValueError("CTO_ROLLOVER_LOCK_UNAVAILABLE") from exc
+    finally:
+        if agent_fd is not None:
+            os.close(agent_fd)
+        os.close(root_fd)
+
+
+def _stat_rollover_lock_readonly(state_root: Path) -> tuple[int, int] | None:
+    """Return ``(st_dev, st_ino)`` of ``.cto-rollover.lock`` if present, ``None`` if absent."""
+    rollovers_fd = _open_rollover_dir_readonly(state_root)
+    if rollovers_fd is None:
+        return None
+    try:
+        try:
+            st = os.stat(".cto-rollover.lock", dir_fd=rollovers_fd, follow_symlinks=False)
+        except FileNotFoundError:
+            return None
+        except OSError as exc:
+            raise ValueError("CTO_ROLLOVER_LOCK_UNAVAILABLE") from exc
+        if not stat.S_ISREG(st.st_mode):
+            raise ValueError("CTO_ROLLOVER_LOCK_UNAVAILABLE")
+        return (st.st_dev, st.st_ino)
+    finally:
+        os.close(rollovers_fd)
+
+
+def _open_rollover_lock_readonly(state_root: Path) -> tuple[int | None, tuple[int, int] | None]:
+    """Open existing ``.cto-rollover.lock`` read-only without symlinks; never creates files."""
+    rollovers_fd = _open_rollover_dir_readonly(state_root)
+    if rollovers_fd is None:
+        return None, None
+    try:
+        flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC | getattr(os, "O_NONBLOCK", 0)
+        try:
+            fd = os.open(".cto-rollover.lock", flags, dir_fd=rollovers_fd)
+        except FileNotFoundError:
+            return None, None
+        except OSError as exc:
+            raise ValueError("CTO_ROLLOVER_LOCK_UNAVAILABLE") from exc
+        try:
+            st = os.fstat(fd)
+            if not stat.S_ISREG(st.st_mode):
+                raise ValueError("CTO_ROLLOVER_LOCK_UNAVAILABLE")
+        except BaseException:
+            os.close(fd)
+            raise
+        return fd, (st.st_dev, st.st_ino)
+    finally:
+        os.close(rollovers_fd)
+
+
+class _RolloverReadLock:
+    """Shared read-only lock handle for ``.cto-rollover.lock`` across the probe check window."""
+
+    def __init__(self, state_root: Path, fd: int | None, identity: tuple[int, int] | None) -> None:
+        self._state_root = state_root
+        self._fd = fd
+        self._identity = identity
+
+    def verify_unchanged(self) -> str | None:
+        """Verify lock existence/inode did not change during the probe check window."""
+        try:
+            current = _stat_rollover_lock_readonly(self._state_root)
+        except ValueError:
+            return "CTO_ROLLOVER_LOCK_UNAVAILABLE"
+        if self._identity is None:
+            return None if current is None else "CTO_ROLLOVER_CONCURRENT_MUTATION"
+        return None if current == self._identity else "CTO_ROLLOVER_CONCURRENT_MUTATION"
+
+    def close(self) -> None:
+        if self._fd is not None:
+            fd = self._fd
+            self._fd = None
+            try:
+                fcntl.flock(fd, fcntl.LOCK_UN)
+            finally:
+                os.close(fd)
+
+
+def _acquire_rollover_read_lock(deadline: float) -> _RolloverReadLock:
+    """Acquire ``LOCK_SH`` on existing ``.cto-rollover.lock`` within ``deadline``; never creates it."""
+    if time.monotonic() >= deadline:
+        raise TimeoutError("cto-probe-timeout")
+    try:
+        state_root = shared_state_root().resolve()
+    except (OSError, ValueError) as exc:
+        raise ValueError("CTO_ROLLOVER_LOCK_UNAVAILABLE") from exc
+    fd, identity = _open_rollover_lock_readonly(state_root)
+    if fd is None:
+        return _RolloverReadLock(state_root, None, None)
+    try:
+        while True:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
+                break
+            except BlockingIOError:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0.0:
+                    raise TimeoutError("cto-probe-timeout") from None
+                time.sleep(min(0.02, remaining))  # nosemgrep: python.lang.best-practice.arbitrary-sleep
+            except OSError as exc:
+                raise ValueError("CTO_ROLLOVER_LOCK_UNAVAILABLE") from exc
+        if _stat_rollover_lock_readonly(state_root) != identity:
+            with contextlib.suppress(OSError):
+                fcntl.flock(fd, fcntl.LOCK_UN)
+            raise ValueError("CTO_ROLLOVER_CONCURRENT_MUTATION")
+    except BaseException:
+        os.close(fd)
+        raise
+    return _RolloverReadLock(state_root, fd, identity)
+
+
+def _designation_drifted(
+    cfg: Path,
+    policy: Mapping[str, str],
+    designation: Mapping[str, Any] | None,
+) -> bool:
+    """Return True when the on-disk designation diverged from the frozen check-window snapshot."""
+    if designation is None:
+        return False
+    try:
+        latest = read_cto_designation_file(cfg, policy=policy, check_enabled=False)
+    except (CtoDesignationRefused, OSError, ValueError):
+        return True
+    return bool(
+        latest["revision"] != designation["revision"]
+        or latest["designation_digest"] != designation["designation_digest"]
+    )
 
 
 def _parse_rollover_output(raw: str) -> tuple[str, tuple[str, int, str] | None] | None:
@@ -773,359 +926,400 @@ def probe_report(
             designation=None,
         )
 
-    # 3. Read current designation (read-only; never mutates).
-    designation: dict[str, Any] | None = None
-    designation_error: str | None = None
+    # 3. Fence the whole state-reading check window under a read-only shared lock on
+    #    the existing `.cto-rollover.lock` (never creating the lock file).
     try:
-        designation = read_cto_designation_file(cfg, policy=policy, check_enabled=False)
-    except CtoDesignationRefused as exc:
-        designation_error = exc.code
-    except Exception:
-        designation_error = "CTO_DESIGNATION_SCHEMA_INVALID"
-
-    target_provider = provider or (designation["provider"] if designation else None)
-    if target_provider not in {"claude", "codex"}:
-        adm_checks.append({
-            "code": designation_error or "CTO_DESIGNATION_MISSING",
+        rollover_lock = _acquire_rollover_read_lock(deadline)
+    except TimeoutError:
+        cap_checks.append({
+            "code": "cto-probe-timeout",
             "ok": False,
-            "detail": "CTO provider could not be resolved from designation.",
+            "detail": "Timed out waiting for CTO rollover lock.",
         })
         return _finish(
-            target_provider=None,
+            target_provider=provider,
             target_account=account,
             target_model=None,
             target_effort=None,
             root=root,
-            designation=designation,
+            designation=None,
         )
-
-    target_model = "claude-opus-5-5" if target_provider == "claude" else "gpt-6.3-astra"
-    target_effort = "high"
-    target_account = account
-    if target_account is None:
-        if designation is not None and designation["provider"] == target_provider:
-            target_account = designation["account"]
-        elif target_provider == "codex":
-            target_account = policy["CODEX_ACCOUNT"]
-        else:
-            # Never substitute account a for absent or corrupt required account data.
-            selected = _check(root, "CTO_LEGACY_ACCOUNT_INVALID", "cto_start_saved_account", str(cfg / "claude-account"), deadline=deadline)
-            if selected["ok"]:
-                try:
-                    raw_acct = _call(root, "cto_start_saved_account", str(cfg / "claude-account"), deadline=deadline)
-                    acct_val = raw_acct.stdout.strip()
-                    if raw_acct.returncode == 0 and acct_val in {"a", "b"}:
-                        target_account = acct_val
-                except (OSError, subprocess.SubprocessError):
-                    target_account = None
-
-    # Validate candidate tuple against catalog and host policy.
-    tuple_ok = False
-    if target_account is None:
+    except ValueError as exc:
         cap_checks.append({
-            "code": "CTO_DESIGNATION_ACCOUNT_INVALID",
+            "code": str(exc) or "CTO_ROLLOVER_LOCK_UNAVAILABLE",
             "ok": False,
-            "detail": "Required account selection is absent or invalid.",
+            "detail": "CTO rollover lock could not be safely acquired.",
         })
-    else:
-        try:
-            validate_cto_tuple(
-                target_provider,
-                target_account,
-                target_model,
-                target_effort,
-                policy=policy,
-                check_enabled=True,
-            )
-            tuple_ok = True
-            cap_checks.append({"code": "cto-target-tuple", "ok": True, "detail": "Candidate tuple verified."})
-        except CtoDesignationRefused as exc:
-            cap_checks.append({"code": exc.code, "ok": False, "detail": "Candidate tuple refused by catalog or policy."})
+        return _finish(
+            target_provider=provider,
+            target_account=account,
+            target_model=None,
+            target_effort=None,
+            root=root,
+            designation=None,
+        )
 
-    # 4. Unconditional role check.
     try:
-        codex_cto_role(cfg / "CTO-ROLE-PROMPT.txt", root)
-    except SupervisorError:
-        cap_checks.append({"code": "cto-role-readable", "ok": False, "detail": "CTO role prompt is missing or unsafe."})
-    else:
-        cap_checks.append({"code": "cto-role-readable", "ok": True, "detail": "Passed."})
-
-    # 5. Unconditional tracker executable & real tracker read.
-    if time.monotonic() >= deadline:
-        cap_checks.append({"code": "cto-probe-timeout", "ok": False, "detail": "Probe exceeded its 15-second budget."})
-        return _finish(
-            target_provider=target_provider,
-            target_account=target_account,
-            target_model=target_model,
-            target_effort=target_effort,
-            root=root,
-            designation=designation,
-        )
-    cap_checks.append(_check_tracker(deadline))
-
-    # 6. Unconditional Monitor health & authoritative stream schema.
-    if time.monotonic() >= deadline:
-        cap_checks.append({"code": "cto-probe-timeout", "ok": False, "detail": "Probe exceeded its 15-second budget."})
-        return _finish(
-            target_provider=target_provider,
-            target_account=target_account,
-            target_model=target_model,
-            target_effort=target_effort,
-            root=root,
-            designation=designation,
-        )
-    monitor_checks, live_lease = _check_monitor(deadline, designation)
-    cap_checks.extend(monitor_checks)
-
-    # 7. Provider-specific read-only capability checks.
-    if time.monotonic() < deadline:
-        if target_provider == "codex":
-            opt_in = _check(root, "CTO_CODEX_OPT_IN_REQUIRED", "cto_start_codex_opt_in", policy["CODEX_ENABLED"], deadline=deadline)
-            launcher_chk = _check(
-                root,
-                "CTO_CODEX_LAUNCHER_UNAVAILABLE",
-                "cto_start_codex_launcher",
-                target_account or "",
-                policy["CODEX_LAUNCHER"],
-                deadline=deadline,
-            )
-            cap_checks.extend((opt_in, launcher_chk))
-            if opt_in["ok"] and launcher_chk["ok"] and target_account and time.monotonic() < deadline:
-                cap_checks.append(_check(root, "cto-codex-native", "probe_codex", target_account, deadline=deadline))
-            if target_account and time.monotonic() < deadline:
-                cap_checks.append(_check_codex_quota(target_account, deadline))
-        else:
-            launcher = Path(policy["LAUNCHER"])
-            available = (
-                launcher.is_absolute()
-                and not launcher.is_symlink()
-                and launcher.is_file()
-                and os.access(launcher, os.X_OK)
-            )
-            cap_checks.append({"code": "claude-launcher", "ok": available, "detail": "Package launcher availability."})
-            if time.monotonic() < deadline:
-                cap_checks.append(_check(root, "claude-workspace-hooks", "probe_claude_hooks", deadline=deadline))
-            if time.monotonic() < deadline:
-                cap_checks.append(_check(root, "claude-profile", "probe_claude_profile", target_model, deadline=deadline))
-            if tuple_ok and target_account in {"a", "b"}:
-                directory = policy["ACCOUNT_" + target_account.upper()]
-                try:
-                    trust_state = claude_workspace_trust(
-                        str(root),
-                        {**os.environ, "CLAUDE_CONFIG_DIR": directory},
-                        write=False,
-                    )
-                    if trust_state == "trusted":
-                        cap_checks.append({"code": "claude-trust", "ok": True, "detail": "Workspace trusted."})
-                    else:
-                        cap_checks.append({
-                            "code": "cto-claude-workspace-untrusted",
-                            "ok": False,
-                            "detail": "Workspace is not trusted in the selected Claude config.",
-                        })
-                except ClaudeTrustRefusedError as exc:
-                    cap_checks.append({
-                        "code": f"cto-claude-trust-{exc.reason}",
-                        "ok": False,
-                        "detail": "Claude workspace trust check refused.",
-                    })
-                if time.monotonic() < deadline:
-                    cap_checks.append(
-                        _check(root, "claude-account", "cto_start_claude_auth", target_account, directory, deadline=deadline)
-                    )
-                if time.monotonic() < deadline:
-                    cap_checks.append(
-                        _check(root, "claude-weekly-usage", "probe_claude_weekly", directory, deadline=deadline)
-                    )
-
-    # 8. Admission checks: designation match + rollover gate (unconditional, even with Codex disabled).
-    if designation is None:
-        adm_checks.append({
-            "code": designation_error or "CTO_DESIGNATION_MISSING",
-            "ok": False,
-            "detail": "Approved CTO designation is missing or invalid.",
-        })
-    else:
-        des_code = "cto-designation"
-        des_ok = True
-        des_detail = "Approved designation matches target."
-        if designation["provider"] != target_provider:
-            des_code, des_ok, des_detail = "CTO_DESIGNATION_PROVIDER_MISMATCH", False, "Designation names another provider."
-        elif target_account is None or designation["account"] != target_account:
-            des_code, des_ok, des_detail = "CTO_DESIGNATION_ACCOUNT_MISMATCH", False, "Designation names another account."
-        elif designation["model"] != target_model:
-            des_code, des_ok, des_detail = "CTO_DESIGNATION_MODEL_MISMATCH", False, "Designation names another model."
-        elif designation["effort"] != target_effort:
-            des_code, des_ok, des_detail = "CTO_DESIGNATION_EFFORT_MISMATCH", False, "Designation names another effort."
-        elif expected_revision is not None and designation["revision"] != expected_revision:
-            des_code, des_ok, des_detail = "CTO_DESIGNATION_REVISION_CHANGED", False, "Designation revision changed."
-        elif expected_digest is not None and designation["designation_digest"] != expected_digest:
-            des_code, des_ok, des_detail = "CTO_DESIGNATION_DIGEST_MISMATCH", False, "Designation digest did not match."
-        adm_checks.append({"code": des_code, "ok": des_ok, "detail": des_detail})
-
-    lease_active = live_lease is not None and live_lease.get("state") == "active"
-    lease_claimable = live_lease is None or live_lease.get("state") in {"released", "closed"}
-    if lease_active:
-        if mode == "admission":
-            adm_checks.append({
-                "code": "cto-monitor-lease-active",
-                "ok": False,
-                "detail": "An active CTO incumbent holds the stream lease; start requires a released lease.",
-            })
-        elif mode == "exit":
-            adm_checks.append({
-                "code": "cto-monitor-lease-active",
-                "ok": True,
-                "detail": "Active CTO incumbent stream lease verified for exit.",
-            })
-    elif mode == "exit":
-        adm_checks.append({
-            "code": "cto-monitor-lease-inactive",
-            "ok": False,
-            "detail": "No active CTO incumbent holds the stream lease.",
-        })
-
-    exit_permitted = False
-    if time.monotonic() >= deadline:
-        adm_checks.append({"code": "cto-probe-timeout", "ok": False, "detail": "Probe exceeded its 15-second budget."})
-    else:
-        rollover_env: dict[str, str] = {}
-        if designation is not None:
-            rollover_env["CTO_DESIGNATION_REVISION"] = str(designation["revision"])
-            rollover_env["CTO_DESIGNATION_DIGEST"] = str(designation["designation_digest"])
+        # 3a. Read current designation (read-only; never mutates).
+        designation: dict[str, Any] | None = None
+        designation_error: str | None = None
         try:
-            rollover_proc = _call(
-                root, "cto_start_rollover", "--with-source", target_provider, "-B",
-                deadline=deadline, extra_env=rollover_env,
-            )
-        except subprocess.TimeoutExpired:
-            adm_checks.append({"code": "cto-probe-timeout", "ok": False, "detail": "Rollover check timed out."})
-        except (OSError, subprocess.SubprocessError):
+            designation = read_cto_designation_file(cfg, policy=policy, check_enabled=False)
+        except CtoDesignationRefused as exc:
+            designation_error = exc.code
+        except Exception:
+            designation_error = "CTO_DESIGNATION_SCHEMA_INVALID"
+
+        target_provider = provider or (designation["provider"] if designation else None)
+        if target_provider not in {"claude", "codex"}:
             adm_checks.append({
-                "code": "CTO_PROVIDER_PREFLIGHT_UNAVAILABLE",
+                "code": designation_error or "CTO_DESIGNATION_MISSING",
                 "ok": False,
-                "detail": "Rollover check could not complete.",
+                "detail": "CTO provider could not be resolved from designation.",
+            })
+            return _finish(
+                target_provider=None,
+                target_account=account,
+                target_model=None,
+                target_effort=None,
+                root=root,
+                designation=designation,
+            )
+
+        target_model = "claude-opus-5-5" if target_provider == "claude" else "gpt-6.3-astra"
+        target_effort = "high"
+        target_account = account
+        if target_account is None:
+            if designation is not None and designation["provider"] == target_provider:
+                target_account = designation["account"]
+            elif target_provider == "codex":
+                target_account = policy["CODEX_ACCOUNT"]
+            else:
+                # Never substitute account a for absent or corrupt required account data.
+                selected = _check(root, "CTO_LEGACY_ACCOUNT_INVALID", "cto_start_saved_account", str(cfg / "claude-account"), deadline=deadline)
+                if selected["ok"]:
+                    try:
+                        raw_acct = _call(root, "cto_start_saved_account", str(cfg / "claude-account"), deadline=deadline)
+                        acct_val = raw_acct.stdout.strip()
+                        if raw_acct.returncode == 0 and acct_val in {"a", "b"}:
+                            target_account = acct_val
+                    except (OSError, subprocess.SubprocessError):
+                        target_account = None
+
+        # Validate candidate tuple against catalog and host policy.
+        tuple_ok = False
+        if target_account is None:
+            cap_checks.append({
+                "code": "CTO_DESIGNATION_ACCOUNT_INVALID",
+                "ok": False,
+                "detail": "Required account selection is absent or invalid.",
             })
         else:
-            if rollover_proc.returncode == 0:
-                parsed_rollover = _parse_rollover_output(rollover_proc.stdout.strip())
-                if parsed_rollover is None:
-                    adm_checks.append({
-                        "code": "CTO_PROVIDER_PREFLIGHT_REFUSED",
-                        "ok": False,
-                        "detail": "Rollover check returned an unexpected receipt payload.",
-                    })
-                else:
-                    receipt, pkt_src = parsed_rollover
-                    drifted = False
-                    if designation is not None:
-                        try:
-                            latest = read_cto_designation_file(cfg, policy=policy, check_enabled=False)
-                            drifted = (
-                                latest["revision"] != designation["revision"]
-                                or latest["designation_digest"] != designation["designation_digest"]
-                            )
-                        except (CtoDesignationRefused, OSError, ValueError):
-                            drifted = True
-                    if drifted:
-                        adm_checks.append({
-                            "code": "CTO_DESIGNATION_REVISION_CHANGED",
+            try:
+                validate_cto_tuple(
+                    target_provider,
+                    target_account,
+                    target_model,
+                    target_effort,
+                    policy=policy,
+                    check_enabled=True,
+                )
+                tuple_ok = True
+                cap_checks.append({"code": "cto-target-tuple", "ok": True, "detail": "Candidate tuple verified."})
+            except CtoDesignationRefused as exc:
+                cap_checks.append({"code": exc.code, "ok": False, "detail": "Candidate tuple refused by catalog or policy."})
+
+        # 4. Unconditional role check.
+        try:
+            codex_cto_role(cfg / "CTO-ROLE-PROMPT.txt", root)
+        except SupervisorError:
+            cap_checks.append({"code": "cto-role-readable", "ok": False, "detail": "CTO role prompt is missing or unsafe."})
+        else:
+            cap_checks.append({"code": "cto-role-readable", "ok": True, "detail": "Passed."})
+
+        # 5. Unconditional tracker executable & real tracker read.
+        if time.monotonic() >= deadline:
+            cap_checks.append({"code": "cto-probe-timeout", "ok": False, "detail": "Probe exceeded its 15-second budget."})
+            return _finish(
+                target_provider=target_provider,
+                target_account=target_account,
+                target_model=target_model,
+                target_effort=target_effort,
+                root=root,
+                designation=designation,
+            )
+        cap_checks.append(_check_tracker(deadline))
+
+        # 6. Unconditional Monitor health & authoritative stream schema.
+        if time.monotonic() >= deadline:
+            cap_checks.append({"code": "cto-probe-timeout", "ok": False, "detail": "Probe exceeded its 15-second budget."})
+            return _finish(
+                target_provider=target_provider,
+                target_account=target_account,
+                target_model=target_model,
+                target_effort=target_effort,
+                root=root,
+                designation=designation,
+            )
+        monitor_checks, live_lease = _check_monitor(deadline, designation)
+        cap_checks.extend(monitor_checks)
+
+        # 7. Provider-specific read-only capability checks.
+        if time.monotonic() < deadline:
+            if target_provider == "codex":
+                opt_in = _check(root, "CTO_CODEX_OPT_IN_REQUIRED", "cto_start_codex_opt_in", policy["CODEX_ENABLED"], deadline=deadline)
+                launcher_chk = _check(
+                    root,
+                    "CTO_CODEX_LAUNCHER_UNAVAILABLE",
+                    "cto_start_codex_launcher",
+                    target_account or "",
+                    policy["CODEX_LAUNCHER"],
+                    deadline=deadline,
+                )
+                cap_checks.extend((opt_in, launcher_chk))
+                if opt_in["ok"] and launcher_chk["ok"] and target_account and time.monotonic() < deadline:
+                    cap_checks.append(_check(root, "cto-codex-native", "probe_codex", target_account, deadline=deadline))
+                if target_account and time.monotonic() < deadline:
+                    cap_checks.append(_check_codex_quota(target_account, deadline))
+            else:
+                launcher = Path(policy["LAUNCHER"])
+                available = (
+                    launcher.is_absolute()
+                    and not launcher.is_symlink()
+                    and launcher.is_file()
+                    and os.access(launcher, os.X_OK)
+                )
+                cap_checks.append({"code": "claude-launcher", "ok": available, "detail": "Package launcher availability."})
+                if time.monotonic() < deadline:
+                    cap_checks.append(_check(root, "claude-workspace-hooks", "probe_claude_hooks", deadline=deadline))
+                if time.monotonic() < deadline:
+                    cap_checks.append(_check(root, "claude-profile", "probe_claude_profile", target_model, deadline=deadline))
+                if tuple_ok and target_account in {"a", "b"}:
+                    directory = policy["ACCOUNT_" + target_account.upper()]
+                    try:
+                        trust_state = claude_workspace_trust(
+                            str(root),
+                            {**os.environ, "CLAUDE_CONFIG_DIR": directory},
+                            write=False,
+                        )
+                        if trust_state == "trusted":
+                            cap_checks.append({"code": "claude-trust", "ok": True, "detail": "Workspace trusted."})
+                        else:
+                            cap_checks.append({
+                                "code": "cto-claude-workspace-untrusted",
+                                "ok": False,
+                                "detail": "Workspace is not trusted in the selected Claude config.",
+                            })
+                    except ClaudeTrustRefusedError as exc:
+                        cap_checks.append({
+                            "code": f"cto-claude-trust-{exc.reason}",
                             "ok": False,
-                            "detail": "Designation changed while evaluating rollover admission.",
+                            "detail": "Claude workspace trust check refused.",
                         })
-                    elif time.monotonic() >= deadline:
+                    if time.monotonic() < deadline:
+                        cap_checks.append(
+                            _check(root, "claude-account", "cto_start_claude_auth", target_account, directory, deadline=deadline)
+                        )
+                    if time.monotonic() < deadline:
+                        cap_checks.append(
+                            _check(root, "claude-weekly-usage", "probe_claude_weekly", directory, deadline=deadline)
+                        )
+
+        # 8. Admission checks: designation match + rollover gate (unconditional, even with Codex disabled).
+        if designation is None:
+            adm_checks.append({
+                "code": designation_error or "CTO_DESIGNATION_MISSING",
+                "ok": False,
+                "detail": "Approved CTO designation is missing or invalid.",
+            })
+        else:
+            des_code = "cto-designation"
+            des_ok = True
+            des_detail = "Approved designation matches target."
+            if designation["provider"] != target_provider:
+                des_code, des_ok, des_detail = "CTO_DESIGNATION_PROVIDER_MISMATCH", False, "Designation names another provider."
+            elif target_account is None or designation["account"] != target_account:
+                des_code, des_ok, des_detail = "CTO_DESIGNATION_ACCOUNT_MISMATCH", False, "Designation names another account."
+            elif designation["model"] != target_model:
+                des_code, des_ok, des_detail = "CTO_DESIGNATION_MODEL_MISMATCH", False, "Designation names another model."
+            elif designation["effort"] != target_effort:
+                des_code, des_ok, des_detail = "CTO_DESIGNATION_EFFORT_MISMATCH", False, "Designation names another effort."
+            elif expected_revision is not None and designation["revision"] != expected_revision:
+                des_code, des_ok, des_detail = "CTO_DESIGNATION_REVISION_CHANGED", False, "Designation revision changed."
+            elif expected_digest is not None and designation["designation_digest"] != expected_digest:
+                des_code, des_ok, des_detail = "CTO_DESIGNATION_DIGEST_MISMATCH", False, "Designation digest did not match."
+            adm_checks.append({"code": des_code, "ok": des_ok, "detail": des_detail})
+
+        lease_active = live_lease is not None and live_lease.get("state") == "active"
+        lease_claimable = live_lease is None or live_lease.get("state") in {"released", "closed"}
+        emit_lease_status = True
+        exit_permitted = False
+
+        if time.monotonic() >= deadline:
+            adm_checks.append({"code": "cto-probe-timeout", "ok": False, "detail": "Probe exceeded its 15-second budget."})
+        else:
+            rollover_env: dict[str, str] = {}
+            if designation is not None:
+                rollover_env["CTO_DESIGNATION_REVISION"] = str(designation["revision"])
+                rollover_env["CTO_DESIGNATION_DIGEST"] = str(designation["designation_digest"])
+            try:
+                rollover_proc = _call(
+                    root, "cto_start_rollover", "--with-source", target_provider, "-B",
+                    deadline=deadline, extra_env=rollover_env,
+                )
+            except subprocess.TimeoutExpired:
+                adm_checks.append({"code": "cto-probe-timeout", "ok": False, "detail": "Rollover check timed out."})
+            except (OSError, subprocess.SubprocessError):
+                adm_checks.append({
+                    "code": "CTO_PROVIDER_PREFLIGHT_UNAVAILABLE",
+                    "ok": False,
+                    "detail": "Rollover check could not complete.",
+                })
+            else:
+                if rollover_proc.returncode == 0:
+                    parsed_rollover = _parse_rollover_output(rollover_proc.stdout.strip())
+                    if parsed_rollover is None:
                         adm_checks.append({
-                            "code": "cto-probe-timeout",
+                            "code": "CTO_PROVIDER_PREFLIGHT_REFUSED",
                             "ok": False,
-                            "detail": "Probe exceeded its 15-second budget.",
+                            "detail": "Rollover check returned an unexpected receipt payload.",
                         })
                     else:
-                        adm_checks.append({"code": "CTO_PROVIDER_PREFLIGHT_REFUSED", "ok": True, "detail": "Passed."})
-                        # All packet and designation filesystem reads completed above; now perform the
-                        # final authoritative Monitor read and derive the verdict strictly in memory.
-                        fresh_checks, fresh_lease = _check_monitor(deadline, designation)
-                        fresh_failed = [c for c in fresh_checks if not c["ok"]]
-                        if fresh_failed:
-                            adm_checks.extend(fresh_failed)
-                            lease_active = False
-                            lease_claimable = False
-                            exit_permitted = False
+                        receipt, pkt_src = parsed_rollover
+                        if _designation_drifted(cfg, policy, designation):
+                            adm_checks.append({
+                                "code": "CTO_DESIGNATION_REVISION_CHANGED",
+                                "ok": False,
+                                "detail": "Designation changed while evaluating rollover admission.",
+                            })
                         elif time.monotonic() >= deadline:
                             adm_checks.append({
                                 "code": "cto-probe-timeout",
                                 "ok": False,
                                 "detail": "Probe exceeded its 15-second budget.",
                             })
-                            lease_active = False
-                            lease_claimable = False
-                            exit_permitted = False
                         else:
-                            live_lease = fresh_lease
-                            fresh_active = live_lease is not None and live_lease.get("state") == "active"
-                            lease_claimable = live_lease is None or live_lease.get("state") in {"released", "closed"}
-                            if fresh_active and not lease_active and mode == "admission":
+                            adm_checks.append({"code": "CTO_PROVIDER_PREFLIGHT_REFUSED", "ok": True, "detail": "Passed."})
+                            # All rollover packet reads completed above under the shared rollover lock;
+                            # now perform the final authoritative Monitor read, verify lock and designation
+                            # invariance, enforce the deadline, and derive the verdict strictly in memory.
+                            fresh_checks, fresh_lease = _check_monitor(deadline, designation)
+                            fresh_failed = [c for c in fresh_checks if not c["ok"]]
+                            lock_err = rollover_lock.verify_unchanged()
+                            post_drifted = _designation_drifted(cfg, policy, designation)
+                            if fresh_failed:
+                                adm_checks.extend(fresh_failed)
+                                lease_active = False
+                                lease_claimable = False
+                                exit_permitted = False
+                                emit_lease_status = False
+                            elif lock_err is not None:
                                 adm_checks.append({
-                                    "code": "cto-monitor-lease-active",
+                                    "code": lock_err,
                                     "ok": False,
-                                    "detail": "An active CTO incumbent holds the stream lease; start requires a released lease.",
+                                    "detail": "Concurrent CTO rollover mutation detected during probe check window.",
                                 })
-                            elif not fresh_active and lease_active and mode == "exit":
+                                lease_active = False
+                                lease_claimable = False
+                                exit_permitted = False
+                                emit_lease_status = False
+                            elif post_drifted:
                                 adm_checks.append({
-                                    "code": "cto-monitor-lease-inactive",
+                                    "code": "CTO_DESIGNATION_REVISION_CHANGED",
                                     "ok": False,
-                                    "detail": "No active CTO incumbent holds the stream lease.",
+                                    "detail": "Designation changed before final probe verdict.",
                                 })
-                            lease_active = fresh_active
-                            if lease_active and designation is not None and live_lease is not None:
-                                if pkt_src is not None:
-                                    # Directed exit permission binds to the exact source incumbent carried
-                                    # from the bounded rollover detection (cross-provider and same-seat).
-                                    exit_permitted = (
-                                        live_lease.get("generation") == pkt_src[1]
-                                        and live_lease.get("lease_digest") == pkt_src[2]
-                                        and _holder_matches_provider(live_lease, pkt_src[0])
-                                    )
-                                elif designation["state"] == "confirmed" and receipt == "none":
-                                    # Confirmed undirected exit permission requires the designated incumbent holder
-                                    # at or above confirmed_generation (and exact digest if still on source generation).
-                                    src = designation.get("source")
-                                    src_map = src if isinstance(src, Mapping) else {}
-                                    conf_gen = designation.get("confirmed_generation")
-                                    on_source_gen = live_lease.get("generation") == src_map.get("stream_generation")
-                                    digest_ok = (not on_source_gen) or (
-                                        live_lease.get("lease_digest") == src_map.get("stream_lease_digest")
-                                    )
-                                    exit_permitted = (
-                                        isinstance(conf_gen, int)
-                                        and isinstance(live_lease.get("generation"), int)
-                                        and live_lease["generation"] >= conf_gen
-                                        and digest_ok
-                                        and _holder_matches_provider(live_lease, designation["provider"])
-                                    )
-                            if mode == "exit" and lease_active and not exit_permitted:
+                                lease_active = False
+                                lease_claimable = False
+                                exit_permitted = False
+                                emit_lease_status = False
+                            elif time.monotonic() >= deadline:
                                 adm_checks.append({
-                                    "code": "cto-exit-incumbent-mismatch",
+                                    "code": "cto-probe-timeout",
                                     "ok": False,
-                                    "detail": "Active Monitor lease does not match the authorized incumbent for exit.",
+                                    "detail": "Probe exceeded its 15-second budget.",
                                 })
-            else:
-                refused = _REFUSAL.search(rollover_proc.stderr)
+                                lease_active = False
+                                lease_claimable = False
+                                exit_permitted = False
+                                emit_lease_status = False
+                            else:
+                                live_lease = fresh_lease
+                                lease_active = live_lease is not None and live_lease.get("state") == "active"
+                                lease_claimable = live_lease is None or live_lease.get("state") in {"released", "closed"}
+                                if lease_active and designation is not None and live_lease is not None:
+                                    if pkt_src is not None:
+                                        # Directed exit permission binds to the exact source incumbent carried
+                                        # from the bounded rollover detection (cross-provider and same-seat).
+                                        exit_permitted = (
+                                            live_lease.get("generation") == pkt_src[1]
+                                            and live_lease.get("lease_digest") == pkt_src[2]
+                                            and _holder_matches_provider(live_lease, pkt_src[0])
+                                        )
+                                    elif designation["state"] == "confirmed" and receipt == "none":
+                                        # Confirmed undirected exit permission requires the designated incumbent holder
+                                        # at or above confirmed_generation (and exact digest if still on source generation).
+                                        src = designation.get("source")
+                                        src_map = src if isinstance(src, Mapping) else {}
+                                        conf_gen = designation.get("confirmed_generation")
+                                        on_source_gen = live_lease.get("generation") == src_map.get("stream_generation")
+                                        digest_ok = (not on_source_gen) or (
+                                            live_lease.get("lease_digest") == src_map.get("stream_lease_digest")
+                                        )
+                                        exit_permitted = (
+                                            isinstance(conf_gen, int)
+                                            and isinstance(live_lease.get("generation"), int)
+                                            and live_lease["generation"] >= conf_gen
+                                            and digest_ok
+                                            and _holder_matches_provider(live_lease, designation["provider"])
+                                        )
+                                if mode == "exit" and lease_active and not exit_permitted:
+                                    adm_checks.append({
+                                        "code": "cto-exit-incumbent-mismatch",
+                                        "ok": False,
+                                        "detail": "Active Monitor lease does not match the authorized incumbent for exit.",
+                                    })
+                else:
+                    refused = _REFUSAL.search(rollover_proc.stderr)
+                    adm_checks.append({
+                        "code": refused[1] if refused else "CTO_PROVIDER_PREFLIGHT_REFUSED",
+                        "ok": False,
+                        "detail": "Refused by the shared start check.",
+                    })
+
+        if emit_lease_status:
+            if lease_active:
+                if mode == "admission":
+                    adm_checks.append({
+                        "code": "cto-monitor-lease-active",
+                        "ok": False,
+                        "detail": "An active CTO incumbent holds the stream lease; start requires a released lease.",
+                    })
+                elif mode == "exit":
+                    adm_checks.append({
+                        "code": "cto-monitor-lease-active",
+                        "ok": True,
+                        "detail": "Active CTO incumbent stream lease verified for exit.",
+                    })
+            elif mode == "exit":
                 adm_checks.append({
-                    "code": refused[1] if refused else "CTO_PROVIDER_PREFLIGHT_REFUSED",
+                    "code": "cto-monitor-lease-inactive",
                     "ok": False,
-                    "detail": "Refused by the shared start check.",
+                    "detail": "No active CTO incumbent holds the stream lease.",
                 })
 
-    return _finish(
-        target_provider=target_provider,
-        target_account=target_account,
-        target_model=target_model,
-        target_effort=target_effort,
-        root=root,
-        designation=designation,
-        lease_claimable=lease_claimable,
-        exit_permitted=exit_permitted,
-    )
+        return _finish(
+            target_provider=target_provider,
+            target_account=target_account,
+            target_model=target_model,
+            target_effort=target_effort,
+            root=root,
+            designation=designation,
+            lease_claimable=lease_claimable,
+            exit_permitted=exit_permitted,
+        )
+    finally:
+        rollover_lock.close()
 
 
 def probe(provider: str, workspace: Path | None) -> list[Check]:

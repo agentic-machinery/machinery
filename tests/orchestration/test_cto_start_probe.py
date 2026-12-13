@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import ast
+import fcntl
 import hashlib
 import http.server
 import json
@@ -308,6 +309,8 @@ def _build_real_probe_fixture(
     ws.mkdir()
     state_root = tmp_path / "state"
     state_root.mkdir(mode=0o700)
+    config_dir = tmp_path / "config-dir"
+    config_dir.mkdir(mode=0o700)
     primary = tmp_path / "primary"
     subprocess.run(
         ["git", "init", "-q", "-b", "main", str(primary)],
@@ -317,6 +320,7 @@ def _build_real_probe_fixture(
     fixture_git(primary, "remote", "add", "origin", "https://github.com/agentic-machinery/machinery.git")
     layout = build_host_layout(tmp_path / "host-binding")
     layout.data["state_root"] = str(state_root)
+    layout.data["config_dir"] = str(config_dir)
     layout.data["repos"]["machinery"] = str(primary)
     layout.data["monitor_url"] = monitor_url
     layout.write()
@@ -339,6 +343,7 @@ def _build_real_probe_fixture(
     base_env = launcher_environment(tmp_path=tmp_path)
     for stale_key in (
         "FLEET_COMMS_ROOT", "LU_TASKS_DIR", "LU_GITHUB_CACHE_DIR", "LU_PRODUCT_ROOT",
+        "LU_REPOS_ROOT", "LU_CONFIG_DIR", "LU_HOST_CONTEXT",
         "LEARN_UKRAINIAN_STATE_ROOT", "LEARN_UKRAINIAN_PRIMARY_REPO_ROOT",
         "LEARN_UKRAINIAN_BATCH_STATE_DIR", "LU_HOST_CONTEXT_PATH", "LU_MONITOR_LOOPBACK",
         "DELEGATE_MONITOR_API", "LU_PYTHON", "LEARN_UKRAINIAN_PYTHON",
@@ -347,6 +352,7 @@ def _build_real_probe_fixture(
         monkeypatch.delenv(stale_key, raising=False)
     deploy_env = {
         **base_env, **layout.env,
+        "LU_CONFIG_DIR": str(config_dir),
         "LU_STATE_ROOT": str(state_root), "LU_PRIMARY_REPO_ROOT": str(primary),
         "LU_MONITOR_LOOPBACK": monitor_url, "LU_PYTHON": str(layout.python),
     }
@@ -828,12 +834,14 @@ def test_probe_bounds_hung_early_and_late_children_and_cleans_descendants(tmp_pa
             return real_call(workspace, function, *args, deadline=deadline, extra_env=extra_env)
 
         monkeypatch.setattr(probe, "_call", hung_rollover_call)
+        for extra_key in set(os.environ) - set(fx["probe_env"]):
+            monkeypatch.delenv(extra_key, raising=False)
         t1 = time.monotonic()
         late_res = probe.probe_report("claude", fx["ws"], timeout_seconds=2.5)
         elapsed_late = time.monotonic() - t1
         assert elapsed_late < 5.0, f"late timeout took {elapsed_late:.2f}s"
         assert late_res["ready"] is False and late_res["start_permitted"] is False
-        assert any(c["code"] == "cto-probe-timeout" for c in late_res["checks"])
+        assert any(c["code"] == "cto-probe-timeout" for c in late_res["checks"]), late_res["checks"]
         late_pid = int(late_pid_file.read_text(encoding="utf-8").strip())
         wait_until(
             lambda: not _pid_alive(late_pid),
@@ -1204,3 +1212,564 @@ def test_probe_exit_permission_requires_exact_authorized_incumbent_not_destinati
         same_toctou = probe.probe_report("claude", fx["ws"], account="a", mode="exit")
         assert same_toctou["exit_permitted"] is False and same_toctou["ready"] is False
         assert any(c["code"] == "cto-exit-incumbent-mismatch" and not c["ok"] for c in same_toctou["checks"])
+
+
+def test_probe_rollover_lock_readonly_absent_symlink_and_deadline_bounds(tmp_path, monkeypatch):
+    """Defect class: read-only probe creating .cto-rollover.lock, following symlinks, deadlocking on a
+    held exclusive lock, or missing concurrent lock creation/replacement across the check window."""
+    stream_id = th.cto_rollover_stream()
+    mstate = _default_monitor_state(stream_id)
+    with _probe_monitor_server(mstate) as monitor_url:
+        fx = _build_real_probe_fixture(tmp_path, monkeypatch, monitor_url=monitor_url, codex_enabled="1")
+        cfg = fx["cfg"]
+        state_root = fx["state_root"]
+        lock_dir = state_root / ".agent" / "thread-rollovers"
+        lock_path = lock_dir / ".cto-rollover.lock"
+        _write_designation(
+            cfg, stream_id=stream_id, provider="claude", account="a", model="claude-opus-5-5",
+            revision=1, state="confirmed", source_generation=1, confirmed_generation=1,
+        )
+        monkeypatch.setattr(probe, "_canonical_interpreter", lambda _p: Path(sys.executable))
+        for extra_key in set(os.environ) - set(fx["probe_env"]):
+            monkeypatch.delenv(extra_key, raising=False)
+
+        # 1. Absent lock file: probe succeeds and NEVER creates .cto-rollover.lock or .agent/thread-rollovers.
+        assert not lock_path.exists() and not (state_root / ".agent").exists()
+        res_absent = probe.probe_report("claude", fx["ws"], account="a", mode="exit")
+        assert res_absent["exit_permitted"] is True and res_absent["ready"] is True, [
+            c for c in res_absent["checks"] if not c["ok"]
+        ]
+        assert not lock_path.exists() and not (state_root / ".agent").exists()
+
+        # 2. Absent lock file + concurrent writer creates .cto-rollover.lock mid-probe -> refuses fail-closed!
+        real_check_monitor = probe._check_monitor
+        monitor_calls = [0]
+
+        def create_lock_mid_probe(deadline: float, designation):
+            monitor_calls[0] += 1
+            if monitor_calls[0] == 2:
+                lock_dir.mkdir(parents=True, exist_ok=True)
+                lock_path.write_text("", encoding="utf-8")
+            return real_check_monitor(deadline, designation)
+
+        monkeypatch.setattr(probe, "_check_monitor", create_lock_mid_probe)
+        res_appeared = probe.probe_report("claude", fx["ws"], account="a", mode="exit")
+        monkeypatch.setattr(probe, "_check_monitor", real_check_monitor)
+        assert res_appeared["exit_permitted"] is False and res_appeared["ready"] is False
+        assert any(c["code"] == "CTO_ROLLOVER_CONCURRENT_MUTATION" and not c["ok"] for c in res_appeared["checks"])
+
+        # 3. Existing lock file held LOCK_EX past deadline -> bounded refusal with cto-probe-timeout.
+        assert lock_path.is_file()
+        with lock_path.open("a+", encoding="utf-8") as excl:
+            fcntl.flock(excl.fileno(), fcntl.LOCK_EX)
+            try:
+                t0 = time.monotonic()
+                res_timeout = probe.probe_report("claude", fx["ws"], account="a", mode="exit", timeout_seconds=0.4)
+                elapsed = time.monotonic() - t0
+            finally:
+                fcntl.flock(excl.fileno(), fcntl.LOCK_UN)
+        assert elapsed < 3.0, f"lock wait exceeded deadline: {elapsed:.2f}s"
+        assert res_timeout["ready"] is False and res_timeout["exit_permitted"] is False
+        assert res_timeout["start_permitted"] is False and res_timeout["capability_ready"] is False
+        assert any(c["code"] == "cto-probe-timeout" and not c["ok"] for c in res_timeout["checks"])
+
+        # 3b. Existing lock file held LOCK_EX briefly and released before deadline -> probe acquires LOCK_SH and succeeds!
+        holder_acquired = threading.Event()
+        release_holder = threading.Event()
+
+        def brief_holder() -> None:
+            with lock_path.open("a+", encoding="utf-8") as fh:
+                fcntl.flock(fh.fileno(), fcntl.LOCK_EX)
+                holder_acquired.set()
+                try:
+                    release_holder.wait(timeout=5.0)
+                finally:
+                    fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+
+        holder_thread = threading.Thread(target=brief_holder, daemon=True)
+        holder_thread.start()
+        assert holder_acquired.wait(timeout=5.0)
+        timer = threading.Timer(0.15, release_holder.set)
+        timer.start()
+        try:
+            res_after_release = probe.probe_report("claude", fx["ws"], account="a", mode="exit", timeout_seconds=5.0)
+        finally:
+            timer.cancel()
+            release_holder.set()
+            holder_thread.join(timeout=5.0)
+        assert res_after_release["exit_permitted"] is True and res_after_release["ready"] is True, [
+            c for c in res_after_release["checks"] if not c["ok"]
+        ]
+
+        # 4. Existing lock file unlinked and replaced mid-probe -> refuses CTO_ROLLOVER_CONCURRENT_MUTATION.
+        monitor_calls[0] = 0
+
+        def replace_lock_mid_probe(deadline: float, designation):
+            monitor_calls[0] += 1
+            if monitor_calls[0] == 2:
+                lock_path.unlink()
+                lock_path.write_text("", encoding="utf-8")
+            return real_check_monitor(deadline, designation)
+
+        monkeypatch.setattr(probe, "_check_monitor", replace_lock_mid_probe)
+        res_replaced = probe.probe_report("claude", fx["ws"], account="a", mode="exit")
+        monkeypatch.setattr(probe, "_check_monitor", real_check_monitor)
+        assert res_replaced["exit_permitted"] is False and res_replaced["ready"] is False
+        assert any(c["code"] == "CTO_ROLLOVER_CONCURRENT_MUTATION" and not c["ok"] for c in res_replaced["checks"])
+
+        # 5. Symlinked .cto-rollover.lock -> refuses fail-closed with CTO_ROLLOVER_LOCK_UNAVAILABLE.
+        target_file = tmp_path / "decoy-lock"
+        target_file.write_text("", encoding="utf-8")
+        lock_path.unlink()
+        lock_path.symlink_to(target_file)
+        res_symlink = probe.probe_report("claude", fx["ws"], account="a", mode="exit")
+        assert res_symlink["ready"] is False and res_symlink["exit_permitted"] is False
+        assert any(c["code"] == "CTO_ROLLOVER_LOCK_UNAVAILABLE" and not c["ok"] for c in res_symlink["checks"])
+        lock_path.unlink()
+
+
+def test_probe_concurrent_writers_interleaved_between_first_read_and_verdict(tmp_path, monkeypatch):
+    """Defect class (F7-cancel + check-window TOCTOU): concurrent cancel-cto, advance-cto (+ confirm),
+    prepare-cto, cto-designation-set, lease renewal/replacement, and Monitor state transitions
+    interleaving between the probe's first read and final verdict."""
+    import argparse
+    import shutil
+
+    from lu_machinery.orchestration import task_identity
+    from lu_machinery.orchestration.task_family.storage import advisory_lock as task_family_advisory_lock
+
+    stream_id = th.cto_rollover_stream()
+    mstate = _default_monitor_state(stream_id)
+    with _probe_monitor_server(mstate) as monitor_url:
+        fx = _build_real_probe_fixture(tmp_path, monkeypatch, monitor_url=monitor_url, codex_enabled="1")
+        cfg = fx["cfg"]
+        state_root = fx["state_root"]
+        lock_path = state_root / ".agent" / "thread-rollovers" / ".cto-rollover.lock"
+        monkeypatch.setattr(probe, "_canonical_interpreter", lambda _p: Path(sys.executable))
+        for extra_key in set(os.environ) - set(fx["probe_env"]):
+            monkeypatch.delenv(extra_key, raising=False)
+
+        def write_directed_packet(
+            *,
+            source_provider: str,
+            target_provider: str,
+            source_gen: int,
+            source_digest: str,
+            des_record: dict[str, Any],
+            thread_id: str,
+        ) -> tuple[Path, str, str, str, int]:
+            slot = f"{source_provider}-epics"
+            harness = "codex-cli" if source_provider == "codex" else "claude-code"
+            target_slot = f"{target_provider}-epics"
+            target_harness = "codex-cli" if target_provider == "codex" else "claude-code"
+            lineage_id = f"lineage-{source_provider}-gen{source_gen}"
+            rollover_id = f"rollover-gen{source_gen}"
+            pkt_path = state_root / th.default_state_path(slot, lineage_id)
+            now_iso = "2026-12-13T00:00:00Z"
+            identity = task_identity.build_identity(
+                repository="agentic-machinery/machinery",
+                stream_epic=int(stream_id.split(":")[1]),
+                stream_epic_url=f"https://github.com/agentic-machinery/machinery/issues/{stream_id.split(':')[1]}",
+                github_issue_number=2662,
+                github_issue_url="https://github.com/agentic-machinery/machinery/issues/2662",
+                semantic_title=f"CTO handoff generation {source_gen}",
+                task_family="epics",
+                role="driver",
+                predecessor_task_id=thread_id,
+                lineage_id=lineage_id,
+                generation=source_gen + 1,
+                terminal_goal="merge",
+            )
+            transition = task_identity.new_title_transition(
+                harness=harness,
+                visible_title_value=identity["visible_title"],
+                prepared_at=now_iso,
+            )
+            pkt_paths = th.replacement_packet_paths(slot, lineage_id, source_gen + 1, rollover_id)
+            (state_root / pkt_paths["handoff_path"]).parent.mkdir(parents=True, exist_ok=True)
+            (state_root / pkt_paths["handoff_path"]).write_text("handoff\n", encoding="utf-8")
+            note_body = (
+                f"Handoff token: tok-{source_gen}\n"
+                f"Predecessor thread: {thread_id}\n"
+                f"Stream generation: {source_gen}\n"
+                f"Destination provider: {target_provider}\n"
+                f"Designation revision: {des_record['revision']}\n"
+                f"Target digest: {des_record['tuple_digest']}\n"
+            )
+            note_item = {
+                "id": f"C-{source_gen}", "lane": "cto", "kind": "handoff_note", "status": "open",
+                "statement": note_body, "created_utc": now_iso,
+            }
+            fx["tracker_notes"].write_text(json.dumps([note_item]) + "\n", encoding="utf-8")
+            fx["tracker_cli"].write_text(
+                "#!/bin/sh\n"
+                f"if [ \"$1\" = show ]; then printf '%s\\n' {shlex.quote(json.dumps(note_item))}; "
+                f"else printf '%s\\n' {shlex.quote(json.dumps([note_item]))}; fi\n",
+                encoding="utf-8",
+            )
+            fx["tracker_cli"].chmod(0o755)
+            state_doc: dict[str, Any] = {
+                "schema_version": th.SCHEMA_VERSION,
+                "agent": slot,
+                "lineage_id": lineage_id,
+                "rollover_id": rollover_id,
+                "active": {"lineage_id": lineage_id, "thread_id": thread_id, "generation": source_gen},
+                "replacement": {
+                    "lineage_id": lineage_id,
+                    "rollover_id": rollover_id,
+                    "generation": source_gen + 1,
+                    "status": "pending_start",
+                    **pkt_paths,
+                    "source_checkout": {"full_head": "0" * 40, "clean": True},
+                    "identity": identity,
+                    "title_transition": transition,
+                    "display": {"title": identity["visible_title"], "title_source": identity["migration"]["source"]},
+                    "stream": stream_id,
+                    "cto_transfer": {
+                        "stream": stream_id,
+                        "source_slot": slot,
+                        "source_harness": harness,
+                        "target_slot": target_slot,
+                        "target_harness": target_harness,
+                        "source_generation": source_gen,
+                        "source_lease_digest": source_digest,
+                        "predecessor_thread_id": thread_id,
+                        "note_id": f"C-{source_gen}",
+                        "note_sha256": th._cto_note_sha(note_item),
+                        "designation_revision": des_record["revision"],
+                        "designation_digest": des_record["designation_digest"],
+                        "target_tuple_digest": des_record["tuple_digest"],
+                        "source_tuple_digest": des_record["source"]["tuple_digest"],
+                    },
+                },
+            }
+            th.write_json_atomic(pkt_path, state_doc)
+            receipt = th._cto_transfer_receipt(state_doc, state_doc["replacement"], slot)
+            return pkt_path, receipt, lineage_id, rollover_id, source_gen + 1
+
+        des2 = _write_designation(
+            cfg, stream_id=stream_id, provider="codex", account="sub", model="gpt-6.3-astra",
+            revision=2, state="pending_transfer",
+            source_provider="claude", source_account="a", source_model="claude-opus-5-5",
+            source_generation=1, confirmed_generation=None,
+        )
+        pkt_path, _receipt2, lineage_id, rollover_id, rep_gen = write_directed_packet(
+            source_provider="claude", target_provider="codex",
+            source_gen=1, source_digest="a" * 64, des_record=des2, thread_id="claude-1",
+        )
+
+        # Helper: assert a writer acquiring .cto-rollover.lock (LOCK_EX) cannot interleave between
+        # cto_start_rollover and final _check_monitor while the probe holds LOCK_SH.
+        real_check_monitor = probe._check_monitor
+
+        def assert_writer_excluded_by_shared_lock(
+            *,
+            provider: str,
+            account: str,
+            mode: str,
+            writer_fn: Any,
+            assert_unmutated_in_window: Any,
+        ) -> dict[str, Any]:
+            lock_path.parent.mkdir(parents=True, exist_ok=True)
+            lock_path.touch()
+            writer_started = threading.Event()
+            writer_finished = threading.Event()
+            writer_errors: list[BaseException] = []
+            monitor_calls = [0]
+            window_checked = [False]
+
+            def run_writer() -> None:
+                writer_started.set()
+                try:
+                    writer_fn()
+                except BaseException as exc:  # pragma: no cover - surfaced below
+                    writer_errors.append(exc)
+                finally:
+                    writer_finished.set()
+
+            writer_thread = threading.Thread(target=run_writer, daemon=True)
+
+            def intercepted_monitor(deadline: float, designation):
+                monitor_calls[0] += 1
+                if monitor_calls[0] == 2:
+                    writer_thread.start()
+                    assert writer_started.wait(timeout=5.0)
+                    # Probe holds LOCK_SH on .cto-rollover.lock, so non-blocking LOCK_EX MUST fail
+                    # and the concurrent writer MUST NOT have mutated state inside the check window.
+                    with lock_path.open("a+", encoding="utf-8") as check_fh, pytest.raises(BlockingIOError):
+                        fcntl.flock(check_fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    assert not writer_finished.is_set()
+                    assert assert_unmutated_in_window()
+                    window_checked[0] = True
+                return real_check_monitor(deadline, designation)
+
+            monkeypatch.setattr(probe, "_check_monitor", intercepted_monitor)
+            try:
+                verdict = probe.probe_report(provider, fx["ws"], account=account, mode=mode)
+            finally:
+                monkeypatch.setattr(probe, "_check_monitor", real_check_monitor)
+            assert window_checked[0] is True, [c for c in verdict["checks"] if not c["ok"]]
+            writer_thread.join(timeout=10.0)
+            assert not writer_thread.is_alive(), "concurrent writer did not finish after probe released LOCK_SH"
+            assert not writer_errors, writer_errors
+            assert writer_finished.is_set()
+            return verdict
+
+        # 1a. Writer 1 (F7-cancel): real cancel-cto interleaved with lock present -> excluded by LOCK_SH,
+        # then completes after probe releases lock, and the follow-up probe refuses CTO_ROLLOVER_WRONG_DESTINATION.
+        cancel_rc: list[int] = []
+
+        def run_real_cancel_cto() -> None:
+            args = argparse.Namespace(
+                repo_root=None, agent="claude-epics", lineage_id=lineage_id,
+                rollover_id=rollover_id, generation=rep_gen,
+            )
+            cancel_rc.append(th.cmd_cancel_cto(args))
+
+        res_cancel_locked = assert_writer_excluded_by_shared_lock(
+            provider="codex", account="sub", mode="exit",
+            writer_fn=run_real_cancel_cto,
+            assert_unmutated_in_window=lambda: "cto_cancellation" not in th.load_state(pkt_path)["replacement"],
+        )
+        assert res_cancel_locked["exit_permitted"] is True and res_cancel_locked["ready"] is True
+        assert cancel_rc == [0]
+        assert "cto_cancellation" in th.load_state(pkt_path)["replacement"]
+        post_cancel = probe.probe_report("codex", fx["ws"], account="sub", mode="exit")
+        assert post_cancel["exit_permitted"] is False and post_cancel["ready"] is False
+        assert any(c["code"] == "CTO_ROLLOVER_WRONG_DESTINATION" and not c["ok"] for c in post_cancel["checks"])
+
+        # 1b. Writer 1 (F7-cancel) with absent lock file: real cancel-cto runs synchronously between
+        # cto_start_rollover and final _check_monitor -> creates .cto-rollover.lock -> probe refuses!
+        pkt_path, _receipt2, lineage_id, rollover_id, rep_gen = write_directed_packet(
+            source_provider="claude", target_provider="codex",
+            source_gen=1, source_digest="a" * 64, des_record=des2, thread_id="claude-1",
+        )
+        lock_path.unlink()
+        cancel_absent_calls = [0]
+
+        def cancel_in_final_monitor(deadline: float, designation):
+            cancel_absent_calls[0] += 1
+            if cancel_absent_calls[0] == 2:
+                rc = th.cmd_cancel_cto(argparse.Namespace(
+                    repo_root=None, agent="claude-epics", lineage_id=lineage_id,
+                    rollover_id=rollover_id, generation=rep_gen,
+                ))
+                assert rc == 0
+            return real_check_monitor(deadline, designation)
+
+        monkeypatch.setattr(probe, "_check_monitor", cancel_in_final_monitor)
+        res_cancel_absent = probe.probe_report("codex", fx["ws"], account="sub", mode="exit")
+        monkeypatch.setattr(probe, "_check_monitor", real_check_monitor)
+        assert res_cancel_absent["exit_permitted"] is False and res_cancel_absent["ready"] is False
+        assert any(c["code"] == "CTO_ROLLOVER_CONCURRENT_MUTATION" and not c["ok"] for c in res_cancel_absent["checks"])
+
+        # 2. Writer 2: advance-cto phase 1 (bind/resume) & phase 2 (--confirm) -> excluded by LOCK_SH.
+        pkt_path, _receipt2, lineage_id, rollover_id, rep_gen = write_directed_packet(
+            source_provider="claude", target_provider="codex",
+            source_gen=1, source_digest="a" * 64, des_record=des2, thread_id="claude-1",
+        )
+
+        def simulate_advance_phase1() -> None:
+            with task_family_advisory_lock(lock_path):
+                doc = th.load_state(pkt_path)
+                doc["replacement"]["status"] = "resumed"
+                doc["replacement"]["resumed_thread_id"] = "codex-2"
+                th.write_json_atomic(pkt_path, doc)
+
+        res_adv1 = assert_writer_excluded_by_shared_lock(
+            provider="codex", account="sub", mode="exit",
+            writer_fn=simulate_advance_phase1,
+            assert_unmutated_in_window=lambda: th.load_state(pkt_path)["replacement"]["status"] == "pending_start",
+        )
+        assert res_adv1["exit_permitted"] is True
+        assert th.load_state(pkt_path)["replacement"]["status"] == "resumed"
+
+        # Reset packet to pending_start for advance-cto --confirm (changes packet started + designation confirmed).
+        pkt_path, _receipt2, lineage_id, rollover_id, rep_gen = write_directed_packet(
+            source_provider="claude", target_provider="codex",
+            source_gen=1, source_digest="a" * 64, des_record=des2, thread_id="claude-1",
+        )
+
+        def simulate_advance_confirm() -> None:
+            with task_family_advisory_lock(lock_path):
+                doc = th.load_state(pkt_path)
+                doc["replacement"]["status"] = "started"
+                doc["replacement"]["thread_id"] = "codex-2"
+                th.write_json_atomic(pkt_path, doc)
+                _write_designation(
+                    cfg, stream_id=stream_id, provider="codex", account="sub", model="gpt-6.3-astra",
+                    revision=2, state="confirmed",
+                    source_provider="claude", source_account="a", source_model="claude-opus-5-5",
+                    source_generation=1, confirmed_generation=2,
+                )
+
+        res_adv2 = assert_writer_excluded_by_shared_lock(
+            provider="codex", account="sub", mode="exit",
+            writer_fn=simulate_advance_confirm,
+            assert_unmutated_in_window=lambda: probe.read_cto_designation_file(
+                cfg, policy=probe.cto_start_policy(fx["wrapper"]), check_enabled=False
+            )["state"] == "pending_transfer",
+        )
+        assert res_adv2["exit_permitted"] is True
+        assert probe.read_cto_designation_file(
+            cfg, policy=probe.cto_start_policy(fx["wrapper"]), check_enabled=False
+        )["state"] == "confirmed"
+
+        # 3. Writer 3: new handoff request (prepare --cto-target) during undirected confirmed probe -> excluded by LOCK_SH.
+        shutil.rmtree(state_root / ".agent" / "thread-rollovers")
+        des3 = _write_designation(
+            cfg, stream_id=stream_id, provider="claude", account="a", model="claude-opus-5-5",
+            revision=3, state="confirmed", source_generation=1, confirmed_generation=1,
+        )
+
+        def simulate_new_handoff_prepare() -> None:
+            with task_family_advisory_lock(lock_path):
+                write_directed_packet(
+                    source_provider="claude", target_provider="claude",
+                    source_gen=1, source_digest="a" * 64, des_record=des3, thread_id="claude-1",
+                )
+
+        res_prep = assert_writer_excluded_by_shared_lock(
+            provider="claude", account="a", mode="exit",
+            writer_fn=simulate_new_handoff_prepare,
+            assert_unmutated_in_window=lambda: not (state_root / ".agent" / "thread-rollovers" / "claude-epics").exists(),
+        )
+        assert res_prep["exit_permitted"] is True
+        assert (state_root / ".agent" / "thread-rollovers" / "claude-epics").exists()
+
+        # 4. Writer 4: designation change (cto-designation-set) -> excluded by LOCK_SH when locked, AND
+        # caught post-Monitor by _designation_drifted even for an unlocked write during final _check_monitor!
+        shutil.rmtree(state_root / ".agent" / "thread-rollovers")
+
+        def simulate_designation_cas() -> None:
+            with task_family_advisory_lock(lock_path):
+                _write_designation(
+                    cfg, stream_id=stream_id, provider="claude", account="b", model="claude-opus-5-5",
+                    revision=4, state="confirmed", source_generation=1, confirmed_generation=1,
+                )
+
+        res_des_locked = assert_writer_excluded_by_shared_lock(
+            provider="claude", account="a", mode="exit",
+            writer_fn=simulate_designation_cas,
+            assert_unmutated_in_window=lambda: probe.read_cto_designation_file(
+                cfg, policy=probe.cto_start_policy(fx["wrapper"]), check_enabled=False
+            )["revision"] == 3,
+        )
+        assert res_des_locked["exit_permitted"] is True
+        assert res_des_locked["designation_revision"] == 3
+
+        # Post-drift window: unlocked write to cto-designation.v1.json during final _check_monitor -> MUST refuse!
+        des_post_calls = [0]
+
+        def overwrite_des_in_final_monitor(deadline: float, designation):
+            des_post_calls[0] += 1
+            if des_post_calls[0] == 2:
+                _write_designation(
+                    cfg, stream_id=stream_id, provider="claude", account="a", model="claude-opus-5-5",
+                    revision=5, state="confirmed", source_generation=1, confirmed_generation=1,
+                )
+            return real_check_monitor(deadline, designation)
+
+        monkeypatch.setattr(probe, "_check_monitor", overwrite_des_in_final_monitor)
+        res_des_post = probe.probe_report("claude", fx["ws"], account="b", mode="exit")
+        monkeypatch.setattr(probe, "_check_monitor", real_check_monitor)
+        assert res_des_post["exit_permitted"] is False and res_des_post["ready"] is False
+        assert any(c["code"] == "CTO_DESIGNATION_REVISION_CHANGED" and not c["ok"] for c in res_des_post["checks"])
+
+        # 5. Writer 5: lease renewal (heartbeat) vs lease replacement (new generation/holder).
+        # 5a. Same-incumbent heartbeat renewal only advances expires_at -> verdict stays truthfully permitted!
+        hb_calls = [0]
+
+        def renew_lease_in_final_monitor(deadline: float, designation):
+            hb_calls[0] += 1
+            if hb_calls[0] == 2:
+                mstate["stream_response"]["lease"]["expires_at"] = (
+                    datetime.now(UTC) + timedelta(minutes=30)
+                ).isoformat().replace("+00:00", "Z")
+            return real_check_monitor(deadline, designation)
+
+        monkeypatch.setattr(probe, "_check_monitor", renew_lease_in_final_monitor)
+        res_hb = probe.probe_report("claude", fx["ws"], account="a", mode="exit")
+        monkeypatch.setattr(probe, "_check_monitor", real_check_monitor)
+        assert res_hb["exit_permitted"] is True and res_hb["ready"] is True
+
+        # 5b. Lease replacement during --mode exit (gen 1 -> gen 2 different holder) -> refuses cto-exit-incumbent-mismatch.
+        exit_rep_calls = [0]
+
+        def replace_lease_in_exit_monitor(deadline: float, designation):
+            exit_rep_calls[0] += 1
+            if exit_rep_calls[0] == 2:
+                mstate["stream_response"]["lease"].update({
+                    "state": "active", "generation": 2, "lease_digest": "c" * 64,
+                    "holder": {
+                        "agent": "codex", "harness": "codex-cli", "task_id": "launcher-codex-cto",
+                        "holder_kind": "process", "host_id": "fixture-host",
+                    },
+                })
+            return real_check_monitor(deadline, designation)
+
+        monkeypatch.setattr(probe, "_check_monitor", replace_lease_in_exit_monitor)
+        res_exit_raced = probe.probe_report("claude", fx["ws"], account="a", mode="exit")
+        monkeypatch.setattr(probe, "_check_monitor", real_check_monitor)
+        assert res_exit_raced["exit_permitted"] is False and res_exit_raced["ready"] is False
+        assert any(c["code"] == "cto-exit-incumbent-mismatch" and not c["ok"] for c in res_exit_raced["checks"])
+        mstate["stream_response"]["lease"].update({
+            "state": "active", "generation": 1, "lease_digest": "a" * 64,
+            "holder": {
+                "agent": "claude", "harness": "claude-code", "task_id": "launcher-claude-cto",
+                "holder_kind": "process", "host_id": "fixture-host",
+            },
+        })
+
+        # 5c. Lease replacement during --mode admission (released -> active gen 2) -> refuses cto-monitor-lease-active.
+        mstate["stream_response"]["session_state"] = "released"
+        mstate["stream_response"]["lease"]["state"] = "released"
+        adm_calls = [0]
+
+        def claim_lease_in_final_monitor(deadline: float, designation):
+            adm_calls[0] += 1
+            if adm_calls[0] == 2:
+                mstate["stream_response"]["session_state"] = "active"
+                mstate["stream_response"]["lease"].update({
+                    "state": "active", "generation": 2, "lease_digest": "b" * 64,
+                })
+            return real_check_monitor(deadline, designation)
+
+        monkeypatch.setattr(probe, "_check_monitor", claim_lease_in_final_monitor)
+        res_adm_raced = probe.probe_report("claude", fx["ws"], account="a", mode="admission")
+        monkeypatch.setattr(probe, "_check_monitor", real_check_monitor)
+        assert res_adm_raced["start_permitted"] is False and res_adm_raced["ready"] is False
+        assert any(c["code"] == "cto-monitor-lease-active" and not c["ok"] for c in res_adm_raced["checks"])
+
+        # 6. Writer 6: Monitor state change (403 denial mid-probe -> refused; active -> released in --mode admission
+        # produces clean checks without stale cto-monitor-lease-active failure).
+        deny_calls = [0]
+
+        def deny_in_final_monitor(deadline: float, designation):
+            deny_calls[0] += 1
+            if deny_calls[0] == 2:
+                mstate["deny_all"] = True
+            return real_check_monitor(deadline, designation)
+
+        monkeypatch.setattr(probe, "_check_monitor", deny_in_final_monitor)
+        res_denied = probe.probe_report("claude", fx["ws"], account="a", mode="exit")
+        monkeypatch.setattr(probe, "_check_monitor", real_check_monitor)
+        mstate["deny_all"] = False
+        assert res_denied["exit_permitted"] is False and res_denied["ready"] is False
+        assert any(c["code"] == "cto-monitor-denied" and not c["ok"] for c in res_denied["checks"])
+
+        # Reverse transition in --mode admission: active at Monitor #1, released by Monitor #2 -> clean ready=True!
+        rel_calls = [0]
+
+        def release_in_final_monitor(deadline: float, designation):
+            rel_calls[0] += 1
+            if rel_calls[0] == 2:
+                mstate["stream_response"]["session_state"] = "released"
+                mstate["stream_response"]["lease"]["state"] = "released"
+            return real_check_monitor(deadline, designation)
+
+        monkeypatch.setattr(probe, "_check_monitor", release_in_final_monitor)
+        res_released = probe.probe_report("claude", fx["ws"], account="a", mode="admission")
+        monkeypatch.setattr(probe, "_check_monitor", real_check_monitor)
+        assert res_released["start_permitted"] is True and res_released["ready"] is True
+        assert not any(c["code"] == "cto-monitor-lease-active" for c in res_released["checks"])
