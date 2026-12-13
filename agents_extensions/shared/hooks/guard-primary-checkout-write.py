@@ -185,10 +185,11 @@ from typing import NamedTuple, Optional
 # Don't write __pycache__ next to deployed hooks (#9108).
 sys.dont_write_bytecode = True
 try:
+    from agents_extensions.shared.hooks import shell_shlex as _shell_shlex
     from agents_extensions.shared.hooks.shell_shlex import (
         ShellPreprocessLimit,
         normalize_io_descriptors,
-        preprocess_shell_command,
+        preprocess_shell_command,  # noqa: F401 - re-exported for hook test seam (#9115)
         skippable_heredoc_delimiters,
         split_operator_run,
         strip_skippable_heredoc_bodies,
@@ -580,7 +581,10 @@ _LITERAL_SENTINELS = {"$": "", "`": "", "~": "", "=": "", "<": ""
 # The ``$`` of an unquoted ANSI-C ``$'`` opener (#10633): the span stays
 # undecoded literal text, and ``_expand_word`` marks its value unknown there.
 _ANSI_C_OPENER = "\ue007"
-_UNMASK = str.maketrans({**{v: k for k, v in _LITERAL_SENTINELS.items()}, _ANSI_C_OPENER: "$"})
+# A ``$`` inside double quotes: Bash still expands variables there without
+# word-splitting the resulting value (#2506).
+_QUOTED_DOLLAR = "\ue008"
+_UNMASK = str.maketrans({**{v: k for k, v in _LITERAL_SENTINELS.items()}, _ANSI_C_OPENER: "$", _QUOTED_DOLLAR: "$"})
 
 # Shared shell_shlex.split_operator_run separates punctuation runs before
 # this guard tracks scopes and redirections.
@@ -676,6 +680,8 @@ def _mask_quoted_literals(command: str) -> str:
             in_double = not in_double
         elif char == "$" and not in_single and not in_double and command.startswith("'", i + 1):
             char = _ANSI_C_OPENER
+        elif char == "$" and in_double:
+            char = _QUOTED_DOLLAR
         elif char in _LITERAL_SENTINELS and (in_single or (in_double and char in "~=<>&")):
             char = _LITERAL_SENTINELS[char]
         out.append(char)
@@ -772,6 +778,28 @@ def _normalize_quoted_command_substitutions(command: str, depth: int = 0) -> str
     return "".join(out)
 
 
+def _heredoc_data_substitutions(body: str) -> list[str] | None:
+    """Wrap unquoted heredoc body substitutions as data arguments to ``:``.
+
+    In Bash, a substitution inside an unquoted heredoc executes its inner body
+    (so any inner write or unresolved command is still checked), while its stdout
+    becomes document data rather than an executable command word (#2506).
+    """
+    extracted = _shell_shlex._body_substitutions(body)
+    return None if extracted is None else [f": {sub}" for sub in extracted]
+
+
+def _preprocess_write_guard_command(command: str) -> str:
+    """Preprocess ``command`` while keeping heredoc substitutions in data position."""
+    collapsed = _shell_shlex.collapse_line_continuations(command)
+    visible = strip_skippable_heredoc_bodies(
+        collapsed,
+        opener_transform=_shell_shlex.strip_shell_comments,
+        body_substitutions=_heredoc_data_substitutions,
+    )
+    return _shell_shlex._expose_backtick_bodies(_shell_shlex.strip_shell_comments(visible))
+
+
 def _tokenize(command: str) -> list[str]:
     """Quote-aware tokens with redirection/control operators kept separate.
 
@@ -788,7 +816,7 @@ def _tokenize(command: str) -> list[str]:
             _mask_quoted_literals(
                 normalize_io_descriptors(
                     _normalize_quoted_command_substitutions(
-                        _normalize_backtick_substitutions(preprocess_shell_command(command))
+                        _normalize_backtick_substitutions(_preprocess_write_guard_command(command))
                     )
                 )
             ),
@@ -822,12 +850,14 @@ def _tokenize(command: str) -> list[str]:
 # still decides every expanded path, and a resolved executable still goes through the writer checks.
 _INHERITED_VARIABLES = ("HOME", "TMPDIR", "LU_TASK_SCRATCH", "LU_PYTHON", "LEARN_UKRAINIAN_PYTHON")
 _VAR_REF_RE = re.compile(r"\$(?:([A-Za-z_][A-Za-z0-9_]*)|\{([A-Za-z_][A-Za-z0-9_]*)\})")
+# Matches ``$NAME`` / ``${NAME}`` in masked tokens, including double-quoted ``_QUOTED_DOLLAR``.
+_TOKEN_VAR_REF_RE = re.compile(rf"[\${_QUOTED_DOLLAR}](?:([A-Za-z_][A-Za-z0-9_]*)|\{{([A-Za-z_][A-Za-z0-9_]*)\}})")
 # ``NAME=``, ``NAME+=`` and ``NAME[i]=`` (group 2 subscript, group 3 ``+``).
 _ASSIGN_RE = re.compile(r"([A-Za-z_][A-Za-z0-9_]*)(\[[^\]]*\])?(\+?)=", re.DOTALL)
 # The identifier a token starts with when an operator or the end follows it.
 _LEADING_NAME_RE = re.compile(r"([A-Za-z_][A-Za-z0-9_]*)(?=$|[ \t\n=+\[\-*/%<>^|&!,:])")
 # ``${NAME=x}`` / ``${NAME:=x}`` assign as a side effect of expanding.
-_ASSIGNING_EXPANSION_RE = re.compile(r"\$\{([A-Za-z_][A-Za-z0-9_]*):?=")
+_ASSIGNING_EXPANSION_RE = re.compile(rf"[\${_QUOTED_DOLLAR}]\{{([A-Za-z_][A-Za-z0-9_]*):?=")
 _WHITESPACE_RE = re.compile(r"[ \t\n]")
 
 # Builtins whose ``NAME=value`` operands assign in the current shell.
@@ -928,11 +958,13 @@ Bindings = dict[str, Optional[str]]  # noqa: UP045 - Python 3.9 parser
 Lookup = Callable[[str], Optional[str]]  # noqa: UP045 - Python 3.9 parser
 
 
-def _expand_word(token: str, lookup: Lookup) -> ShellWord:
+def _expand_word(token: str, lookup: Lookup, quoted_lookup: Lookup | None = None) -> ShellWord:
     """Expand ``~``, ``$NAME`` and ``${NAME}`` in one masked token.
 
-    ``lookup`` returns a variable's known value or ``None``. Anything else that
-    expands — ``$(...)``, backticks, ``${NAME:-x}``, positional/special
+    ``lookup`` returns a variable's known value or ``None`` for unquoted
+    expansions; ``quoted_lookup`` (when provided) resolves double-quoted
+    expansions (``_QUOTED_DOLLAR``) without rejecting whitespace. Anything else
+    that expands — ``$(...)``, backticks, ``${NAME:-x}``, positional/special
     parameters, a name without a known value, an undecoded ANSI-C ``$'...'``
     span — stops the expansion there and marks the word unresolved at that
     offset.
@@ -958,9 +990,14 @@ def _expand_word(token: str, lookup: Lookup) -> ShellWord:
                 i = end
     while i < len(token):
         char = token[i]
-        if char in "$`" or char == _ANSI_C_OPENER:
-            match = _VAR_REF_RE.match(token, i) if char == "$" else None
-            value = lookup(match.group(1) or match.group(2)) if match else None
+        if char in ("$", _QUOTED_DOLLAR, "`", _ANSI_C_OPENER):
+            if char in ("$", _QUOTED_DOLLAR):
+                match = _TOKEN_VAR_REF_RE.match(token, i)
+                active_lookup = quoted_lookup if (char == _QUOTED_DOLLAR and quoted_lookup is not None) else lookup
+                value = active_lookup(match.group(1) or match.group(2)) if match else None
+            else:
+                match = None
+                value = None
             if match is None or value is None:
                 prefix = "".join(out).translate(_UNMASK)
                 return ShellWord(prefix + token[i:].translate(_UNMASK), len(prefix), raw, shell_redirect=shell_redirect)
@@ -1086,7 +1123,7 @@ class _Expander:
                 value if (value := self._lookup(name)) is not None and not _WHITESPACE_RE.search(value) else None
             )
         )
-        word = _expand_word(token, lookup)
+        word = _expand_word(token, lookup, quoted_lookup=self._lookup)
         if not eval_arg and word.unresolved_at is not None:
             var_match = _VAR_REF_RE.fullmatch(token)
             if var_match is not None:
@@ -1162,7 +1199,10 @@ class _Expander:
         self.uv_dir_bound = self._bound("UV_WORKING_DIR")
         # ``UV_ENV_FILE`` names a dotenv file a nested uv reads ``UV_WORKING_DIR`` from.
         self.uv_env_file_bound = self._bound("UV_ENV_FILE")
-        self.header_segment = bool(header) or (bool(self.frames) and self.frames[-1] == "case:pattern")
+        in_case_pattern = bool(self.frames) and (
+            self.frames[-1] == "case:pattern" or self.frames[-1] in self.case_pattern_parens
+        )
+        self.header_segment = bool(header) or in_case_pattern
         self.refusal = None
         if not body:
             return []
@@ -1194,7 +1234,8 @@ class _Expander:
             self._forget(_ASSIGN_RE.match(tok).group(1))
         if any(frame.startswith("paren:") for frame in self.frames):
             self._forget_leading_names(body[lead:])
-        self._command_effects(body, words, unconditional=unconditional)
+        if not self.header_segment:
+            self._command_effects(body, words, unconditional=unconditional)
         return words
 
     def _command_effects(self, body: list[str], words: list[ShellWord], *, unconditional: bool) -> None:
@@ -1257,7 +1298,7 @@ class _Expander:
                     and bool(self.frames)
                     and self.frames[-1] == "case:pattern"
                     and bool(current)
-                    and not current[-1].endswith("$")
+                    and not current[-1].endswith(("$", _QUOTED_DOLLAR))
                 )
                 if words:
                     scope = tuple(int(frame.split(":", 1)[1]) for frame in self.frames if frame.startswith("paren:"))
@@ -1447,7 +1488,7 @@ _PATH_WRAPPERS = frozenset({"env", "nice", "nohup", "stdbuf", "sudo", "time", "t
 # A pathname pattern (``*``, ``?``, ``[...]``) or a brace expansion (``{a,b}``, ``{1..3}``).
 _PATTERN_RE = re.compile(r"[*?]|\[[^\]]*\]|\{[^}]*(?:,|\.\.)[^}]*\}")
 # A raw (unexpanded) command word whose name the expansion decides.
-_DYNAMIC_NAME_RE = re.compile(r"[$`*?]|\[[^\]]*\]|\{[^}]*(?:,|\.\.)[^}]*\}")
+_DYNAMIC_NAME_RE = re.compile(rf"[\${_QUOTED_DOLLAR}`*?]|\[[^\]]*\]|\{{[^}}]*(?:,|\.\.)[^}}]*\}}")
 
 
 def _unclassifiable(word: str) -> bool:
@@ -2432,7 +2473,7 @@ def _trap_coproc_script(segment: list[str]) -> str | None:
             raise ShellPreprocessLimit("trap action cannot be read safely")
         # The action inherits future shell bindings, including HOME. Quoted
         # literal dollars/tildes are masked by the existing tokenizer.
-        if any("$" in word or "~" in word or "`" in word for word in _tokenize(str(action))):
+        if any("$" in word or _QUOTED_DOLLAR in word or "~" in word or "`" in word for word in _tokenize(str(action))):
             raise ShellPreprocessLimit("deferred trap expansion cannot be read safely")
         # Cwd is deliberately unknown when this script is walked: a trap runs
         # later, after arbitrary cwd changes. Absolute targets remain decidable.
@@ -2969,12 +3010,12 @@ def bash_write_targets(
         unknown.decision_reason = "undecidable_shell_recursion_target"
         return [unknown]
     targets: list[str] = []
+    deferred_targets: list[ShellWord] = []
     pipeline: list[str] = []
     # Track ``$(...)`` continuations per paren scope: ``$(echo tee) AGENTS.md`` keeps
-    # ``AGENTS.md`` attached to the unresolved executable, while ``rg $(echo x) $F AGENTS.md``
-    # keeps trailing words attached to the resolved command ``rg`` (#2506).
-    pending_cmd: dict[tuple[int, ...], tuple[str, str | None]] = {}
-    subst_words_seen: dict[tuple[int, ...], int] = {}
+    # ``AGENTS.md`` attached to the unresolved executable in the outer command's cwd,
+    # while ``rg $(echo x) $F AGENTS.md`` keeps trailing words attached to ``rg`` (#2506).
+    pending_cmd: dict[tuple[int, ...], tuple[str, str | None, str | None]] = {}
     for segment, effective_cwd, shell_cwd in _segments_with_cwd(command, cwd, uv_env, inherit=depth == 0):
         if segment.prev_op not in {"|", "|&"}:
             pipeline = []
@@ -2984,6 +3025,7 @@ def bash_write_targets(
             pending_cmd.pop(segment.scope, None)
 
         if pending is not None and pending[0] == "unresolved" and main_root is not None:
+            outer_cwd = pending[2]
             segment_targets = _redirect_targets(segment)
             for target in segment_targets:
                 if isinstance(target, ShellWord):
@@ -2992,7 +3034,12 @@ def bash_write_targets(
                         target.decision_reason = "undecidable_write_target_after_cd"
             tail_argv = _without_redirects(segment)
             if pending[1] is not None:
-                segment_targets.extend(_unresolved_exec_args(tail_argv, pending[1]))
+                for target in _unresolved_exec_args(tail_argv, pending[1]):
+                    if not Path(target).is_absolute() and outer_cwd is None and target.decision_reason is None:
+                        target.decision_reason = "undecidable_write_target_after_cd"
+                    elif target.base is None and target.decision_reason is None:
+                        target.base = outer_cwd
+                    segment_targets.append(target)
         else:
             segment_targets = _writer_targets(
                 segment,
@@ -3003,37 +3050,6 @@ def bash_write_targets(
                 uv_env=segment.command_uv_env,
                 skip_unresolved_exec=pending is not None and pending[0] == "resolved",
             )
-            parent_pending = pending_cmd.get(segment.scope[:-1]) if segment.scope else None
-            if (
-                parent_pending is not None
-                and parent_pending[0] == "unresolved"
-                and parent_pending[1] is not None
-                and main_root is not None
-            ):
-                # Inside ``$(...)`` in executable position (for example ``$(echo "tee AGENTS.md")``),
-                # output words after the first can word-split into arguments of the outer command (#2506).
-                inner_argv = _without_redirects(segment)
-                _, inner_idx = _command_word(inner_argv)
-                produced: list[str] = []
-                for arg in inner_argv[inner_idx + 1 :]:
-                    text = str(arg)
-                    if any(char in " \t\n" for char in text):
-                        produced.extend(
-                            ShellWord(
-                                part,
-                                0 if getattr(arg, "unresolved_at", None) is not None else None,
-                                getattr(arg, "raw", text),
-                            )
-                            for part in re.split(r"[ \t\n]+", text)
-                            if part
-                        )
-                    elif text:
-                        produced.append(arg)
-                seen = subst_words_seen.get(segment.scope, 0)
-                subst_words_seen[segment.scope] = seen + len(produced)
-                subst_args = produced[1:] if seen == 0 else produced
-                if subst_args:
-                    segment_targets.extend(_unresolved_exec_args(subst_args, parent_pending[1]))
             if (
                 pending is None
                 and main_root is not None
@@ -3044,12 +3060,21 @@ def bash_write_targets(
                 walk = _command_walk(argv)
                 exec_token = _unresolved_exec_token(argv)
                 if exec_token is not None:
-                    pending_cmd[segment.scope] = ("unresolved", exec_token)
+                    pending_cmd[segment.scope] = ("unresolved", exec_token, effective_cwd)
+                    # A command substitution in executable position produces indeterminate
+                    # runtime stdout that Bash may word-split into both the executable and
+                    # primary-checkout operands; defer behind concrete inner/trailing writes
+                    # and fail closed in the outer command's cwd (#2506).
+                    if walk.index < len(argv) and str(argv[walk.index]).endswith("$"):
+                        unknown = ShellWord(exec_token, unresolved_at=0, raw=exec_token)
+                        unknown.unresolved_executable = exec_token
+                        unknown.base = effective_cwd
+                        deferred_targets.append(unknown)
                 elif walk.index < len(argv) and (
                     (str(argv[-1]).endswith("$") and getattr(argv[-1], "unresolved_at", None) is not None)
                     or (segment and str(segment[-1]) in {"<", ">"} and getattr(segment[-1], "shell_redirect", False))
                 ):
-                    pending_cmd[segment.scope] = ("resolved", None)
+                    pending_cmd[segment.scope] = ("resolved", None, effective_cwd)
         template = _xargs_template(segment)
         xargs_unresolved = _unresolved_exec_token(template) if (template and main_root is not None) else None
         if (
@@ -3093,6 +3118,7 @@ def bash_write_targets(
             if word.base is None and word.decision_reason is None:
                 word.base = effective_cwd
             targets.append(word)
+    targets.extend(deferred_targets)
     return targets
 
 

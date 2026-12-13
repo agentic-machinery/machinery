@@ -2943,8 +2943,8 @@ def test_trap_coproc_primary_write_bypass_refused(repo: Path, command: str, expe
         pytest.param("A=$(echo 1) $UNSET AGENTS.md", "primary", "$UNSET", id="prefix-cmd-subst-before-unresolved-exec"),
         pytest.param("A=1 < <(echo 1) $UNSET AGENTS.md", "primary", "$UNSET", id="prefix-proc-subst-before-unresolved-exec"),
         pytest.param('CMD="tee <primary>/AGENTS.md"; $CMD', "dispatch", "$CMD", id="word-split-var-exec"),
-        pytest.param('$(echo "tee <primary>/AGENTS.md")', "dispatch", "$(...)", id="self-contained-cmd-subst-exec"),
-        pytest.param("$(echo tee; echo AGENTS.md)", "primary", "$(...)", id="multi-statement-cmd-subst-exec"),
+        pytest.param('$(cd /tmp; echo "tee AGENTS.md")', "primary", "$(...)", id="cmd-subst-child-cd-exec"),
+        pytest.param("$(cat /tmp/cmd)", "dispatch", "$(...)", id="cmd-subst-indeterminate-stdout-exec"),
         pytest.param("echo <primary>/AGENTS.md | xargs $UNSET", "dispatch", "$UNSET", id="xargs-unresolved-exec"),
         pytest.param("find . -exec $UNSET {} \\;", "primary", "$UNSET", id="find-exec-unresolved-exec"),
         pytest.param("case $x in a) $UNSET AGENTS.md;; esac", "primary", "$UNSET", id="case-arm-unresolved-exec"),
@@ -2982,6 +2982,18 @@ def test_issue_2506_unresolved_executable_naming_primary_path_refused(
             'env -u CLAUDE_CONFIG_DIR "$LEARN_UKRAINIAN_PYTHON" -I -m lu_machinery.dispatch status foo',
             id="behind-env-wrapper",
         ),
+        pytest.param(
+            'case "$MODE" in run) "$LU_PYTHON" -I -m pytest curriculum/tracked.md ;; esac',
+            id="case-variable-selector",
+        ),
+        pytest.param(
+            'case "$MODE" in ("$PAT") "$LU_PYTHON" -I -m pytest curriculum/tracked.md ;; esac',
+            id="case-posix-paren-variable-pattern",
+        ),
+        pytest.param(
+            'for source in a; do "$LU_PYTHON" -I -m pytest curriculum/tracked.md; done',
+            id="for-loop-var-named-source",
+        ),
     ],
 )
 def test_issue_2506_documented_interpreter_variables_allowed(repo: Path, outside_dir: Path, command: str):
@@ -2989,6 +3001,27 @@ def test_issue_2506_documented_interpreter_variables_allowed(repo: Path, outside
     fake_python = str(outside_dir / "python")
     env = {"LU_PYTHON": fake_python, "LEARN_UKRAINIAN_PYTHON": fake_python}
     result = _bash(repo, command, cwd=repo, env=env)
+    assert result.returncode == 0, result.stderr
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        pytest.param('"$LU_PYTHON" -I -m pytest curriculum/tracked.md', id="direct-quoted-spaced-path"),
+        pytest.param(
+            'PY="$LU_PYTHON"; "$PY" -c pass; "$PY" -I -m pytest curriculum/tracked.md',
+            id="aliased-quoted-spaced-path",
+        ),
+        pytest.param(
+            'env -u CLAUDE_CONFIG_DIR "$LU_PYTHON" -I -m pytest curriculum/tracked.md',
+            id="env-wrapped-quoted-spaced-path",
+        ),
+    ],
+)
+def test_issue_2506_quoted_interpreter_path_with_spaces_allowed(repo: Path, outside_dir: Path, command: str):
+    """Defect class: a double-quoted documented interpreter path containing spaces is split or refused (#2506)."""
+    spaced_python = str(outside_dir / "dir with spaces" / "python")
+    result = _bash(repo, command, cwd=repo, env={"LU_PYTHON": spaced_python})
     assert result.returncode == 0, result.stderr
 
 
@@ -3003,6 +3036,18 @@ def test_issue_2506_documented_interpreter_variables_allowed(repo: Path, outside
             {"LU_PYTHON": "/opt/venv/bin/python"},
             "$LU_PYTHON",
             id="tainted-rebound-lu-python",
+        ),
+        pytest.param(
+            "$LU_PYTHON AGENTS.md",
+            {"LU_PYTHON": "/opt/dir with spaces/python"},
+            "$LU_PYTHON",
+            id="unquoted-spaced-lu-python",
+        ),
+        pytest.param(
+            '"$LU_PYTHON" AGENTS.md',
+            {"LU_PYTHON": "/opt/dir with spaces/tee"},
+            "AGENTS.md",
+            id="quoted-spaced-writer-lu-python",
         ),
         pytest.param(
             'export LU_PYTHON=tee; bash -c \'"$LU_PYTHON" AGENTS.md\'',
@@ -3032,7 +3077,6 @@ def test_issue_2506_interpreter_variable_security_controls_fail_closed(
         pytest.param('A=1 rg $(echo foo) "$PATTERN" AGENTS.md', "primary", id="prefix-assign-resolved-cmd-subst"),
         pytest.param('diff <(echo a) "$OTHER" AGENTS.md', "primary", id="trailing-arg-after-proc-subst"),
         pytest.param('CMD="cat /tmp/safe.txt"; $CMD', "primary", id="word-split-var-exec-outside-primary"),
-        pytest.param("$(echo cat) /tmp/safe.txt", "primary", id="cmd-subst-single-word-exec-outside-primary"),
     ],
 )
 def test_issue_2506_non_primary_and_shell_syntax_controls_allowed(repo: Path, command: str, where: str):
