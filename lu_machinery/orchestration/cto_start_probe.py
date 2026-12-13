@@ -482,7 +482,7 @@ class _RolloverReadLock:
         return self._state_root
 
     @property
-    def is_locked(self) -> bool:
+    def locked(self) -> bool:
         return self._fd is not None and self._identity is not None
 
     def verify_unchanged(self) -> str | None:
@@ -1153,7 +1153,7 @@ def probe_report(
 
         # 8. Admission checks: rollover lock required for actionable start/exit, designation match,
         #    and rollover gate (unconditional, even with Codex disabled).
-        if not rollover_lock.is_locked:
+        if not rollover_lock.locked:
             adm_checks.append({
                 "code": "CTO_ROLLOVER_LOCK_ABSENT",
                 "ok": False,
