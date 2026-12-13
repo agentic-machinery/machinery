@@ -9,6 +9,25 @@ this file.
 
 ## [Unreleased]
 
+<a id="v0.1.121"></a>
+## [0.1.121] - 2026-12-13
+
+### Added
+
+- Migrate driver scope, systemd units and runbooks to machinery dir ([#2652](https://github.com/agentic-machinery/machinery/pull/2652))
+
+### Fixed
+
+- Fail closed on AI Accounts reporting symlink-loop RuntimeError (#2530) ([#2656](https://github.com/agentic-machinery/machinery/pull/2656))
+- Broker PR reviews for AGY workers ([#2663](https://github.com/agentic-machinery/machinery/pull/2663))
+- Record Codex hook trust on workspace deploy ([#2667](https://github.com/agentic-machinery/machinery/pull/2667))
+- Recover commands stopped by terminal job control ([#2671](https://github.com/agentic-machinery/machinery/pull/2671))
+- Report typed dispatch and review refusals ([#2673](https://github.com/agentic-machinery/machinery/pull/2673))
+
+### Removed
+
+- Retire Sonnet from runtime defaults, adapters, gates and canaries ([#2666](https://github.com/agentic-machinery/machinery/pull/2666))
+
 <a id="v0.1.120"></a>
 ## [0.1.120] - 2026-12-13
 
@@ -2860,7 +2879,8 @@ First release: the machinery extracted from learn-ukrainian as the installable `
 - Rollover confirms replacement bindings without a self-answered quiz. ([#65](https://github.com/learn-ukrainian/machinery/pull/65))
 - Deploy derives release identity from packaged bytes. ([#145](https://github.com/learn-ukrainian/machinery/pull/145))
 
-[Unreleased]: https://github.com/agentic-machinery/machinery/compare/v0.1.120...HEAD
+[Unreleased]: https://github.com/agentic-machinery/machinery/compare/v0.1.121...HEAD
+[0.1.121]: https://github.com/agentic-machinery/machinery/compare/v0.1.120...v0.1.121
 [0.1.120]: https://github.com/agentic-machinery/machinery/compare/v0.1.119...v0.1.120
 [0.1.119]: https://github.com/agentic-machinery/machinery/compare/v0.1.118...v0.1.119
 [0.1.118]: https://github.com/agentic-machinery/machinery/compare/v0.1.117...v0.1.118
