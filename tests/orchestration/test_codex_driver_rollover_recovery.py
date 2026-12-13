@@ -350,7 +350,13 @@ def test_directed_cto_round_trip_binds_each_provider_and_rejects_receipt_drift(t
     # Same-seat rotation after confirmation succeeds without changing revision or depending on original source gen.
     select("claude", "claude-return", 3)
     same_seat = prepare(3, "claude", "claude", "claude-return", des)
-    same_receipt = detect("claude")["cto_receipt"]
+    same_det = detect("claude")
+    same_receipt = same_det["cto_receipt"]
+    assert (same_det["source_provider"], same_det["source_generation"], same_det["source_lease_digest"]) == (
+        "claude", 3, monitor["lease_digest"],
+    )
+    from lu_machinery.orchestration import cto_start_probe as probe_mod
+    assert probe_mod._directed_packet_source(same_receipt) == ("claude", 3, monitor["lease_digest"])
     monkeypatch.setenv(th.CTO_ROLLOVER_RECEIPT_ENV, same_receipt)
     select("claude", "claude-same-next", 4)
     same_args = packet_args_for(same_seat)

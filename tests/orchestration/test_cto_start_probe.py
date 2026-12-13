@@ -918,13 +918,99 @@ def test_probe_pins_frozen_designation_and_refuses_mid_probe_drift(tmp_path, mon
 
 
 def test_probe_exit_permission_requires_exact_authorized_incumbent_not_destination(tmp_path, monkeypatch):
-    """Defect class (F7): granting exit_permitted when Monitor projects the destination's active lease
-    during a directed transfer or an unrelated active holder on a confirmed designation."""
+    """Defect classes (F7, F7-same-seat): granting exit_permitted after mid-probe lease handoff to
+    destination, or refusing a valid same-seat directed rollover after a confirmed provider switch."""
+    from lu_machinery.orchestration import task_identity
+
     stream_id = th.cto_rollover_stream()
     mstate = _default_monitor_state(stream_id)
     with _probe_monitor_server(mstate) as monitor_url:
         fx = _build_real_probe_fixture(tmp_path, monkeypatch, monitor_url=monitor_url, codex_enabled="1")
         cfg = fx["cfg"]
+        state_root = fx["state_root"]
+
+        def write_directed_packet(
+            *,
+            source_provider: str,
+            target_provider: str,
+            source_gen: int,
+            source_digest: str,
+            des_record: dict[str, Any],
+            thread_id: str,
+        ) -> str:
+            slot = f"{source_provider}-epics"
+            harness = "codex-cli" if source_provider == "codex" else "claude-code"
+            target_slot = f"{target_provider}-epics"
+            target_harness = "codex-cli" if target_provider == "codex" else "claude-code"
+            lineage_id = f"lineage-{source_provider}-gen{source_gen}"
+            rollover_id = f"rollover-gen{source_gen}"
+            pkt_path = state_root / th.default_state_path(slot, lineage_id)
+            now_iso = "2026-12-13T00:00:00Z"
+            identity = task_identity.build_identity(
+                repository="agentic-machinery/machinery",
+                stream_epic=int(stream_id.split(":")[1]),
+                stream_epic_url=f"https://github.com/agentic-machinery/machinery/issues/{stream_id.split(':')[1]}",
+                github_issue_number=2662,
+                github_issue_url="https://github.com/agentic-machinery/machinery/issues/2662",
+                semantic_title=f"CTO handoff generation {source_gen}",
+                task_family="epics",
+                role="driver",
+                predecessor_task_id=thread_id,
+                lineage_id=lineage_id,
+                generation=source_gen + 1,
+                terminal_goal="merge",
+            )
+            transition = task_identity.new_title_transition(
+                harness=harness,
+                visible_title_value=identity["visible_title"],
+                prepared_at=now_iso,
+            )
+            pkt_paths = th.replacement_packet_paths(slot, lineage_id, source_gen + 1, rollover_id)
+            (state_root / pkt_paths["handoff_path"]).parent.mkdir(parents=True, exist_ok=True)
+            (state_root / pkt_paths["handoff_path"]).write_text("handoff\n", encoding="utf-8")
+            state_doc: dict[str, Any] = {
+                "schema_version": th.SCHEMA_VERSION,
+                "agent": slot,
+                "lineage_id": lineage_id,
+                "rollover_id": rollover_id,
+                "active": {"lineage_id": lineage_id, "thread_id": thread_id, "generation": source_gen},
+                "replacement": {
+                    "lineage_id": lineage_id,
+                    "rollover_id": rollover_id,
+                    "generation": source_gen + 1,
+                    "status": "pending_start",
+                    **pkt_paths,
+                    "source_checkout": {
+                        "full_head": "0" * 40,
+                        "clean": True,
+                    },
+                    "identity": identity,
+                    "title_transition": transition,
+                    "display": {"title": identity["visible_title"], "title_source": identity["migration"]["source"]},
+                    "stream": stream_id,
+                    "cto_transfer": {
+                        "stream": stream_id,
+                        "source_slot": slot,
+                        "source_harness": harness,
+                        "target_slot": target_slot,
+                        "target_harness": target_harness,
+                        "source_generation": source_gen,
+                        "source_lease_digest": source_digest,
+                        "predecessor_thread_id": thread_id,
+                        "note_id": f"C-{source_gen}",
+                        "note_sha256": "1" * 64,
+                        "designation_revision": des_record["revision"],
+                        "designation_digest": des_record["designation_digest"],
+                        "target_tuple_digest": des_record["tuple_digest"],
+                        "source_tuple_digest": des_record["source"]["tuple_digest"],
+                    },
+                },
+            }
+            th.write_json_atomic(pkt_path, state_doc)
+            _rep, verr = th.validate_live_lease(state_doc, agent=slot, state_path=pkt_path)
+            assert verr is None, verr
+            return th._cto_transfer_receipt(state_doc, state_doc["replacement"], slot)
+
         _write_designation(
             cfg, stream_id=stream_id, provider="claude", account="a", model="claude-opus-5-5",
             revision=1, state="confirmed", source_generation=1, confirmed_generation=1,
@@ -939,42 +1025,105 @@ def test_probe_exit_permission_requires_exact_authorized_incumbent_not_destinati
         assert rc_wrong == 3 and wrong_holder["exit_permitted"] is False and wrong_holder["ready"] is False
         assert any(c["code"] == "cto-exit-incumbent-mismatch" and not c["ok"] for c in wrong_holder["checks"])
 
-        # 2. Directed pending_transfer (claude gen 1 digest a*64 -> codex):
-        _write_designation(
+        # 2. Directed pending_transfer (claude gen 1 digest a*64 -> codex) with real packet on disk:
+        des2 = _write_designation(
             cfg, stream_id=stream_id, provider="codex", account="sub", model="gpt-6.3-astra",
             revision=2, state="pending_transfer",
             source_provider="claude", source_account="a", source_model="claude-opus-5-5",
             source_generation=1, confirmed_generation=None,
         )
+        receipt2 = write_directed_packet(
+            source_provider="claude", target_provider="codex",
+            source_gen=1, source_digest="a" * 64, des_record=des2, thread_id="claude-1",
+        )
         real_call = probe._call
-        valid_receipt = "b" * 64
+        current_receipt = [receipt2]
+        on_rollover_hook: list[Any] = [None]
 
-        def directed_receipt_call(workspace, function, *args, deadline=None, extra_env=None):
+        def controlled_call(workspace, function, *args, deadline=None, extra_env=None):
             if function == "cto_start_rollover":
-                return subprocess.CompletedProcess([], 0, valid_receipt + "\n", "")
+                if on_rollover_hook[0] is not None:
+                    on_rollover_hook[0]()
+                return subprocess.CompletedProcess([], 0, current_receipt[0] + "\n", "")
             return real_call(workspace, function, *args, deadline=deadline, extra_env=extra_env)
 
-        monkeypatch.setattr(probe, "_call", directed_receipt_call)
+        monkeypatch.setattr(probe, "_call", controlled_call)
         monkeypatch.setattr(probe, "_canonical_interpreter", lambda _p: Path(sys.executable))
         for extra_key in set(os.environ) - set(fx["probe_env"]):
             monkeypatch.delenv(extra_key, raising=False)
 
-        # Destination already claimed Monitor lease at gen 2 before native bind -> exit_permitted MUST be False!
+        # 2a. F7 TOCTOU: source gen 1 active on first read, destination claims gen 2 mid-probe -> MUST refuse!
         mstate["stream_response"]["lease"].update({
-            "state": "active", "generation": 2, "lease_digest": "c" * 64,
-            "holder": {"agent": "codex", "harness": "codex-cli", "task_id": "launcher-codex-cto",
+            "state": "active", "generation": 1, "lease_digest": "a" * 64,
+            "holder": {"agent": "claude", "harness": "claude-code", "task_id": "launcher-claude-cto",
                        "holder_kind": "process", "host_id": "fixture-host"},
         })
+
+        def swap_to_destination() -> None:
+            mstate["stream_response"]["lease"].update({
+                "state": "active", "generation": 2, "lease_digest": "c" * 64,
+                "holder": {"agent": "codex", "harness": "codex-cli", "task_id": "launcher-codex-cto",
+                           "holder_kind": "process", "host_id": "fixture-host"},
+            })
+
+        on_rollover_hook[0] = swap_to_destination
+        toctou_res = probe.probe_report("codex", fx["ws"], account="sub", mode="exit")
+        assert toctou_res["exit_permitted"] is False and toctou_res["ready"] is False
+        assert any(c["code"] == "cto-exit-incumbent-mismatch" and not c["ok"] for c in toctou_res["checks"])
+        on_rollover_hook[0] = None
+
+        # 2b. Destination already active at gen 2 on first read -> refuses.
         dest_res = probe.probe_report("codex", fx["ws"], account="sub", mode="exit")
         assert dest_res["exit_permitted"] is False and dest_res["ready"] is False
         assert any(c["code"] == "cto-exit-incumbent-mismatch" and not c["ok"] for c in dest_res["checks"])
 
-        # Exact authorized source incumbent (claude, gen 1, digest a*64) -> exit_permitted is True!
+        # 2c. Exact authorized source incumbent (claude, gen 1, digest a*64) stays active -> exit_permitted=True!
         mstate["stream_response"]["lease"].update({
             "state": "active", "generation": 1, "lease_digest": "a" * 64,
             "holder": {"agent": "claude", "harness": "claude-code", "task_id": "launcher-claude-cto",
                        "holder_kind": "process", "host_id": "fixture-host"},
         })
         src_res = probe.probe_report("codex", fx["ws"], account="sub", mode="exit")
-        assert src_res["exit_permitted"] is True and src_res["start_permitted"] is False
+        assert probe._directed_packet_source(receipt2) == ("claude", 1, "a" * 64)
+        assert src_res["exit_permitted"] is True and src_res["ready"] is True and src_res["start_permitted"] is False, [
+            c for c in src_res["checks"] if not c["ok"]
+        ]
         assert not any(c["code"] == "cto-exit-incumbent-mismatch" for c in src_res["checks"])
+
+        # 3. F7-same-seat: confirmed Claude (gen 3) after Codex (gen 2) -> Claude switch, with a new
+        # same-seat directed packet recording Claude gen 3 (digest d*64) while designation.source stays Codex gen 2!
+        des3 = _write_designation(
+            cfg, stream_id=stream_id, provider="claude", account="a", model="claude-opus-5-5",
+            revision=3, state="confirmed",
+            source_provider="codex", source_account="sub", source_model="gpt-6.3-astra",
+            source_generation=2, confirmed_generation=3,
+        )
+        # Clear prior directed packet so only the new same-seat packet exists.
+        import shutil
+        shutil.rmtree(state_root / ".agent" / "thread-rollovers")
+        same_receipt = write_directed_packet(
+            source_provider="claude", target_provider="claude",
+            source_gen=3, source_digest="d" * 64, des_record=des3, thread_id="claude-3",
+        )
+        current_receipt[0] = same_receipt
+        mstate["stream_response"]["lease"].update({
+            "state": "active", "generation": 3, "lease_digest": "d" * 64,
+            "holder": {"agent": "claude", "harness": "claude-code", "task_id": "launcher-claude-cto",
+                       "holder_kind": "process", "host_id": "fixture-host"},
+        })
+        same_res = probe.probe_report("claude", fx["ws"], account="a", mode="exit")
+        assert same_res["exit_permitted"] is True and same_res["ready"] is True and same_res["start_permitted"] is False
+        assert not any(c["code"] == "cto-exit-incumbent-mismatch" for c in same_res["checks"])
+
+        # Mid-probe transition from Claude gen 3 to successor Claude gen 4 -> MUST refuse!
+        def swap_to_gen4() -> None:
+            mstate["stream_response"]["lease"].update({
+                "state": "active", "generation": 4, "lease_digest": "e" * 64,
+                "holder": {"agent": "claude", "harness": "claude-code", "task_id": "launcher-claude-cto",
+                           "holder_kind": "process", "host_id": "fixture-host"},
+            })
+
+        on_rollover_hook[0] = swap_to_gen4
+        same_toctou = probe.probe_report("claude", fx["ws"], account="a", mode="exit")
+        assert same_toctou["exit_permitted"] is False and same_toctou["ready"] is False
+        assert any(c["code"] == "cto-exit-incumbent-mismatch" and not c["ok"] for c in same_toctou["checks"])
