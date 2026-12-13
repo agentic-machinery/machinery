@@ -3941,10 +3941,12 @@ def _refuse_retired_launch_model(agent_name: str, model: str | None, tool_config
     use their default; other adapter defaults are admitted during planning.
     Target admission still runs first.
     """
-    from .agent_identity import normalize_seat
+    from lu_machinery.agent_identity import normalize_seat
+
     from .registry import AGENTS
 
     canonical_agent = agent_name if agent_name in AGENTS else (normalize_seat(agent_name) or "")
+    entry = AGENTS.get(canonical_agent)
     if canonical_agent == "muse":
         from .adapters.muse import MuseAdapter
 
@@ -3954,7 +3956,7 @@ def _refuse_retired_launch_model(agent_name: str, model: str | None, tool_config
     else:
         from .retired_seat_admission import is_kimi_seat
 
-        default_model = AGENTS.get(canonical_agent, {}).get("default_model")
+        default_model = entry.get("default_model") if entry is not None else None
         if not default_model or not is_kimi_seat(canonical_agent, model=default_model):
             return
         effective_model = default_model
@@ -3964,7 +3966,6 @@ def _refuse_retired_launch_model(agent_name: str, model: str | None, tool_config
 
     check_model = effective_model
     alias = effective_model.strip().casefold().split("[", 1)[0].strip()
-    entry = AGENTS.get(canonical_agent)
     adapter = entry["adapter"] if entry is not None else ""
     if alias in _NATIVE_CLAUDE_ALIASES and (canonical_agent == "claude" or adapter.endswith(":ClaudeAdapter")):
         resolved = _newest_claude(alias)
