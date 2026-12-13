@@ -63,6 +63,7 @@ from lu_machinery.dispatcher.types import Invocation, ParsedResult, StartRefusal
 from lu_machinery.dispatcher.watchdog import (
     TERMINAL_EXIT_GRACE_S,
     DeadlineExpired,
+    StoppedCommand,
     activity_observer,
     communicate,
     deadlines,
@@ -2477,6 +2478,14 @@ def _mark_running(record: dict, **fields: object) -> None:
         record["running_at"] = store.now()
 
 
+def _record_stopped_command(record: dict, path: Path, note: StoppedCommand) -> None:
+    from lu_machinery.telemetry.emit import emit_event
+
+    record["last_stopped_command"] = {**note, "at": store.now()}
+    store.replace(record, path, require_existing=True)
+    emit_event(note["kind"], {"task_id": record["task_id"], "run_nonce": record["run_nonce"], **note})
+
+
 def _end_lingering(child: subprocess.Popen, spec: TaskSpec) -> None:
     """End a provider that outlived its terminal result, keeping what its launcher still has to write.
 
@@ -2801,7 +2810,8 @@ def run_placed_provider(*, task_id: str, run_nonce: str, launch_number: int, wor
             hard_timeout, silence_timeout, initial_response_timeout = deadlines(record)
             try:
                 lingered = communicate(child, invocation, stdout_path, hard_timeout, silence_timeout, initial_response_timeout,
-                                       terminal_result=observer(stdout_path) if observer else None)
+                                       terminal_result=observer(stdout_path) if observer else None,
+                                       on_stopped_command=partial(_record_stopped_command, record, path))
                 if lingered:
                     _end_lingering(child, spec)
                     return 0
@@ -3587,6 +3597,7 @@ def supervise(path: Path, options: dict | None = None, hard_timeout: float | Non
                         terminal_observer(stdout_path) if terminal_observer else None, watch,
                         on_output=record_output,
                         on_first_output=persist_first_output if record.get("first_output_at") is None else None,
+                        on_stopped_command=partial(_record_stopped_command, record, path),
                         initial_last_output_at=record.get("last_output_at"),
                     )
                 finally:

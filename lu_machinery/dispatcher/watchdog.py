@@ -2,19 +2,152 @@
 
 import math
 import os
+import signal
 import subprocess
+import sys
 import time
+from collections import defaultdict
 from collections.abc import Callable
+from dataclasses import dataclass
 from datetime import UTC, datetime
+from pathlib import Path
+from typing import Literal, TypedDict
 
 from lu_machinery.agent_runtime.watchdog import WatchdogState, is_provider_event, model_activity_observer, should_kill
 from lu_machinery.common.safe_open import safe_open_below
+from lu_machinery.secret_redactor import redact_text
 
 DEFAULT_HARD_TIMEOUT_S = 7200
 DEFAULT_SILENCE_TIMEOUT_S = 3600
 DEFAULT_INITIAL_RESPONSE_TIMEOUT_S = 600
 # How long a provider may stay alive after its terminal result before the supervisor ends it.
 TERMINAL_EXIT_GRACE_S = 30
+_STOPPED_COMMAND_GRACE_S = 60
+_STOPPED_COMMAND_SCAN_S = 5
+# Linux pidfd_send_signal(2) group scope, available since Linux 6.9.
+_PIDFD_SIGNAL_PROCESS_GROUP = 1 << 2
+_TERMINAL_STOP_SIGNALS = frozenset({getattr(signal, "SIGTTIN", 0), getattr(signal, "SIGTTOU", 0)}) - {0}
+
+
+class StoppedCommand(TypedDict):
+    kind: Literal["terminal_stopped_command_killed"]
+    process_group: int
+    argv_head: str
+    stopped_seconds: float
+
+
+@dataclass(frozen=True, slots=True)
+class _ProcessStat:
+    state: bytes
+    parent: int
+    group: int
+    terminal: int
+    foreground_group: int
+    start_time: int
+    stop_signal: int
+
+    @property
+    def terminal_stopped(self) -> bool:
+        return (
+            self.state == b"T" and self.stop_signal in _TERMINAL_STOP_SIGNALS
+            and self.terminal != 0 and self.foreground_group > 0 and self.group != self.foreground_group
+        )
+
+
+def _process_stat(path: Path) -> _ProcessStat:
+    # comm can contain whitespace and closing parentheses. Linux exposes the
+    # group stop signal in field 52 of /proc/<pid>/stat when the state is T.
+    fields = path.read_bytes().rsplit(b")", 1)[1].split()
+    return _ProcessStat(
+        fields[0], int(fields[1]), int(fields[2]), int(fields[4]), int(fields[5]),
+        int(fields[19]), int(fields[49]),
+    )
+
+
+def _descends_from(process: _ProcessStat, root: int, snapshot: dict[int, _ProcessStat]) -> bool:
+    seen: set[int] = set()
+    while process.parent != root:
+        parent = snapshot.get(process.parent)
+        if parent is None or parent.start_time > process.start_time or process.parent in seen:
+            return False
+        seen.add(process.parent)
+        process = parent
+    return True
+
+
+def _argv_head(pid: int) -> str:
+    try:
+        with Path(f"/proc/{pid}/cmdline").open("rb") as stream:
+            head, separator, _ = stream.read(4096).partition(b"\0")
+    except OSError:
+        return "<unavailable>"
+    name = Path(os.fsdecode(head)).name
+    if not separator or not name.isprintable():
+        return "<unavailable>"
+    return (redact_text(name) or "<unavailable>")[:128]
+
+
+def _kill_stopped_group(group: int, members: dict[int, _ProcessStat]) -> str | None:
+    try:
+        fd = os.pidfd_open(group)
+        try:
+            argv_head = _argv_head(group)
+            # Recheck the process identities and states just before using the
+            # pinned lead PID. A reused PID or a resumed job must be left alone.
+            if any(_process_stat(Path(f"/proc/{pid}/stat")) != stat for pid, stat in members.items()):
+                return None
+            signal.pidfd_send_signal(fd, signal.SIGKILL, None, _PIDFD_SIGNAL_PROCESS_GROUP)
+            return argv_head
+        finally:
+            os.close(fd)
+    except (OSError, ValueError, IndexError):
+        return None
+
+
+def _recover_stopped_groups(
+    root: int, now: float, stopped_since: dict[frozenset[tuple[int, int]], float],
+    on_stopped_command: Callable[[StoppedCommand], None],
+) -> None:
+    snapshot: dict[int, _ProcessStat] = {}
+    groups: dict[int, dict[int, _ProcessStat]] = defaultdict(dict)
+    try:
+        for entry in Path("/proc").iterdir():
+            if not entry.name.isdecimal():
+                continue
+            pid = int(entry.name)
+            try:
+                stat = _process_stat(entry / "stat")
+            except (FileNotFoundError, ProcessLookupError):
+                continue
+            snapshot[pid] = stat
+            if stat.state not in {b"Z", b"X"}:
+                groups[stat.group][pid] = stat
+    except (OSError, ValueError, IndexError):
+        stopped_since.clear()
+        return
+
+    previous = stopped_since.copy()
+    stopped_since.clear()
+    if (provider := snapshot.get(root)) is None:
+        return
+    for group, members in groups.items():
+        leader = members.get(group)
+        if group <= 1 or group in (root, provider.group) or leader is None or not leader.terminal_stopped:
+            continue
+        if not all(stat.terminal_stopped and _descends_from(stat, root, snapshot) for stat in members.values()):
+            continue
+        key = frozenset((pid, stat.start_time) for pid, stat in members.items())
+        started = previous.get(key, now)
+        duration = now - started
+        if duration >= _STOPPED_COMMAND_GRACE_S and (argv_head := _kill_stopped_group(group, members)) is not None:
+            on_stopped_command({
+                "kind": "terminal_stopped_command_killed",
+                "process_group": group,
+                "argv_head": argv_head,
+                "stopped_seconds": round(duration, 3),
+            })
+        else:
+            stopped_since[key] = started
 
 
 class DeadlineExpired(subprocess.TimeoutExpired):
@@ -77,6 +210,7 @@ def communicate(
     *,
     on_output=None,
     on_first_output: Callable[[str], None] | None = None,
+    on_stopped_command: Callable[[StoppedCommand], None] | None = None,
     initial_last_output_at=None,
 ):
     """Wait for a file-fed child while enforcing hard, initial-response, and stdout-silence deadlines.
@@ -85,6 +219,7 @@ def communicate(
     ``stderr``, shared session files, and process-tree counters never reset silence.
     ``on_output`` receives the UTC ISO-8601 timestamp each time ``stdout_path`` grows.
     ``on_first_output`` receives the observation time of the first valid stdout event.
+    ``on_stopped_command`` receives a recovery note when a stopped provider command is killed.
 
     ``checkpoint`` runs between waits; whatever it raises ends the wait with the child still running.
     Returns True when the child was still alive ``TERMINAL_EXIT_GRACE_S`` after its terminal result, so
@@ -97,6 +232,8 @@ def communicate(
     pending_event = bytearray()
     last_output_at = initial_last_output_at
     terminal_at = None
+    next_stop_scan = started + _STOPPED_COMMAND_SCAN_S
+    stopped_since: dict[frozenset[tuple[int, int]], float] = {}
 
     def observe_stdout(now, *, exited=False):
         nonlocal stdout_size, last_output_at, event_offset, on_first_output
@@ -186,3 +323,6 @@ def communicate(
                 activity_sources="AGY conversation stream or model request" if activity is not None else None,
                 last_output_at=last_output_at,
             )
+        if terminal_at is None and on_stopped_command is not None and sys.platform == "linux" and now >= next_stop_scan:
+            next_stop_scan = now + _STOPPED_COMMAND_SCAN_S
+            _recover_stopped_groups(child.pid, now, stopped_since, on_stopped_command)
