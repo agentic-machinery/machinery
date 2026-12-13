@@ -157,7 +157,7 @@ def _normalize_native_claude_alias(agent: str, model: str, catalog: dict[str, An
     catalog ids. Admission resolves them before unknown or retired-model checks.
     """
     alias = model.strip().casefold().split("[", 1)[0].strip()
-    if agent != "claude" or alias not in _NATIVE_CLAUDE_ALIASES:
+    if agent.strip().casefold() != "claude" or alias not in _NATIVE_CLAUDE_ALIASES:
         return model
     if catalog is None:
         from lu_machinery.agent_runtime.model_pause import _newest_claude
@@ -218,15 +218,19 @@ def check_model_admission(agent: str, model: str, mode: str, options: dict, prom
     if not red_team_only and (refusal := retired_model_refusal(normalized_model, catalog)):
         raise ValueError(refusal)
     if agent == "agy":
+        from lu_machinery.agent_runtime.adapters.agy import is_retired_agy_launch_model
         from lu_machinery.dispatcher.providers.agy import _agy_model_ids, transport_model
 
         # A generic effort suffix still names a catalog model (gemini-4-argon-xhigh), but agy
         # attests only the selectors the catalog lists, so that run could never succeed.
         listed = _agy_model_ids()
-        if transport_model(model) not in listed:
+        wire_model = transport_model(model)
+        if wire_model not in listed:
             names = sorted(name for name in listed if canonical_model_id(name, catalog) == identity)
             raise ValueError(f"model {model!r} is not an AGY selector the model catalog lists for "
                              f"{identity}; listed: {', '.join(names) or 'none'}")
+        if is_retired_agy_launch_model(wire_model):
+            raise ValueError(f"model {model!r} is retired for AGY dispatch")
     # Operator 2026-11-17: an effort outside the model's catalog list is refused, never mapped.
     if refusal := effort_refusal(identity, options.get("effort"), catalog):
         raise ValueError(refusal)

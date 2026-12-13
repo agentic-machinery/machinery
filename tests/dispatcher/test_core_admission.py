@@ -1842,4 +1842,24 @@ def test_retired_native_claude_alias_is_refused_in_model_admission(monkeypatch):
         checks.check_model_admission("claude", "sonnet[1m]", "read-only", {}, b"")
 
 
+def test_dispatcher_agy_admission_and_provider_refuse_sonnet_while_admitting_opus_and_hydrogen(tmp_path):
+    """Defect class: dispatcher AGY admission or provider build admits retired Sonnet while Opus and Hydrogen stay routable."""
+    from lu_machinery.dispatcher import checks, providers
+    from lu_machinery.dispatcher.types import TaskSpec
+
+    for retired_model in ("claude-sonnet-5-5", "claude-sonnet-5-5-high"):
+        with pytest.raises(ValueError, match="retired for AGY dispatch"):
+            checks.check_model_admission("agy", retired_model, "workspace-write", {}, b"")
+        spec = TaskSpec(
+            "agy-sonnet-refused", "agy", retired_model, "high", "workspace-write",
+            tmp_path, tmp_path / "p", tmp_path / "r",
+        )
+        with pytest.raises(ValueError, match="retired for AGY dispatch"):
+            providers.load("agy").build(spec, {})
+
+    # Controls: active AGY Opus and retained Hydrogen pins remain admitted.
+    for active_model in ("claude-opus-5-5", "claude-opus-5-5-high", "gemini-4-hydrogen-medium"):
+        checks.check_model_admission("agy", active_model, "workspace-write", {}, b"")
+
+
 pytestmark = pytest.mark.usefixtures("sources_product_root")

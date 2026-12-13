@@ -1388,16 +1388,33 @@ def test_sol_defaults_and_escalations_use_high_across_catalog():
     assert len(bindings) == 7
 
 
-def test_live_claude_caller_defaults_are_active_catalog_models():
+def test_live_claude_caller_defaults_are_active_catalog_models(monkeypatch):
+    """Defect class: live Claude defaults or production fallback wrapper route to a retired model."""
     from lu_machinery.agent_runtime.adapters.acpx import CLAUDE_ACP_MODEL, CLAUDE_ACP_OPUS_MODEL
     from lu_machinery.agent_runtime.adapters.claude import ClaudeAdapter
-    from lu_machinery.ai_llm.claude_call import CLAUDE_MODEL_LADDER
+    from lu_machinery.ai_llm import claude_call
+    from lu_machinery.ai_llm.fallback import CallResult
+
+    captured: dict[str, object] = {}
+
+    def _capture_call(**kwargs):
+        captured.update(kwargs)
+        return CallResult(response_text="ok", model_used=kwargs["preferred_model"], auth_mode_used=None, elapsed_s=0.0)
+
+    monkeypatch.setattr(claude_call, "call_agent_with_fallback", _capture_call)
+    claude_call.call_claude_with_fallback("ping", task_name="default-ladder-check")
+
     catalog = load_model_catalog()
-    for model in (CLAUDE_ACP_MODEL, CLAUDE_ACP_OPUS_MODEL, ClaudeAdapter.default_model, *CLAUDE_MODEL_LADDER):
+    live_ladder = captured["fallback_models"]
+    assert isinstance(live_ladder, tuple) and live_ladder
+    for model in (CLAUDE_ACP_MODEL, CLAUDE_ACP_OPUS_MODEL, ClaudeAdapter.default_model, *live_ladder):
         assert catalog["models"][model]["lifecycle"] == "active"
     assert CLAUDE_ACP_MODEL == ClaudeAdapter.default_model == "claude-opus-5-5"
     assert CLAUDE_ACP_OPUS_MODEL == "claude-opus-5-5"
-    assert CLAUDE_MODEL_LADDER == ("claude-opus-5-5",)
+    assert captured["agent_name"] == "claude"
+    assert captured["preferred_model"] == "claude-opus-5-5"
+    assert live_ladder == ("claude-opus-5-5",)
+    assert "claude-sonnet-5-5" not in live_ladder
 
 
 def test_primary_cannot_follow_last_resort_even_if_quality_is_equal():

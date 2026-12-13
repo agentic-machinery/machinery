@@ -803,11 +803,15 @@ _AGY_GENERAL_MODEL_SLUGS: tuple[str, ...] = (
     "gemini-3.1-pro-low",
     *_AGY_GEMINI4_SLUGS,
 )
+# Retired from new AGY invocations (#2643); keep runtime identity for stream
+# parsing, substitution detection and historical records, like _AGY_CARBON_SLUGS.
+_AGY_RETIRED_CLAUDE_SLUGS = frozenset({"claude-sonnet-5-5-high"})
 _AGY_MODEL_SLUGS: tuple[str, ...] = (
     *_AGY_GENERAL_MODEL_SLUGS,
+    "claude-sonnet-5-5-high",
     "claude-opus-5-5-high",
 )
-_AGY_CLAUDE_SLUGS = frozenset({"claude-opus-5-5-high"})
+_AGY_CLAUDE_SLUGS = frozenset({"claude-sonnet-5-5-high", "claude-opus-5-5-high"})
 
 # Recognize legacy display labels for active selection or retired-model refusal.
 _AGY_MODEL_LEGACY_LABELS: tuple[str, ...] = (
@@ -877,6 +881,11 @@ def _build_agy_model_map() -> dict[str, str]:
 _AGY_MODEL_BY_NORMALIZED: dict[str, str] = _build_agy_model_map()
 
 
+def is_retired_agy_launch_model(model: str) -> bool:
+    """True when ``model`` names an AGY slug kept only for recorded identity parsing."""
+    return _AGY_MODEL_BY_NORMALIZED.get(_normalize_model(model)) in _AGY_RETIRED_CLAUDE_SLUGS
+
+
 def unknown_model_suggestion(model: str) -> str:
     """Return safe guidance for an unknown AGY model identifier."""
     if "pro" in model.casefold():
@@ -918,10 +927,7 @@ def agy_model_state(
     if agent != "agy":
         return {}
 
-    try:
-        requested = AgyAdapter.resolve_model_slug(model) if model else None
-    except ValueError:
-        requested = None
+    requested = AgyAdapter.resolve_runtime_identity_slug(model) if model else None
     if requested not in AgyAdapter.claude_model_slugs:
         return {}
     from lu_machinery.review.model_catalog import load_model_catalog
@@ -938,7 +944,7 @@ def agy_model_state(
             session = provenance.get("provider_session_id")
             observed = identity.get("actual_model")
             try:
-                observed_slug = AgyAdapter.resolve_model_slug(observed) if isinstance(observed, str) else None
+                observed_slug = AgyAdapter.resolve_runtime_identity_slug(observed) if isinstance(observed, str) else None
                 bound = identity.bound_to(task_id=task_id, run_nonce=run_nonce, requested_model=requested)
             except (TypeError, ValueError):
                 bound = False
@@ -999,6 +1005,21 @@ class AgyAdapter:
     claude_model_slugs = _AGY_CLAUDE_SLUGS
 
     @staticmethod
+    def resolve_runtime_identity_slug(model: str) -> str | None:
+        """Return the canonical AGY slug for recorded or observed stream identity.
+
+        Recognizes retired AGY Claude slugs kept for historical records and
+        substitution detection while keeping catalog-retired legacy models unknown.
+        """
+        slug = _AGY_MODEL_BY_NORMALIZED.get(_normalize_model(model))
+        if slug in _AGY_RETIRED_CLAUDE_SLUGS:
+            return slug
+        try:
+            return AgyAdapter.resolve_model_slug(model)
+        except ValueError:
+            return None
+
+    @staticmethod
     def resolve_model_slug(model: str) -> str | None:
         """Return the canonical AGY model for a known slug or legacy alias."""
         # Display labels and provider spellings must not bypass retirement.
@@ -1015,7 +1036,10 @@ class AgyAdapter:
         refusal = retired_model_refusal(canonical or model, catalog)
         if refusal:
             raise ValueError(refusal.replace(repr(canonical or model), repr(model), 1))
-        return _AGY_MODEL_BY_NORMALIZED.get(normalized)
+        slug = _AGY_MODEL_BY_NORMALIZED.get(normalized)
+        if slug in _AGY_RETIRED_CLAUDE_SLUGS:
+            return None
+        return slug
 
     @staticmethod
     def model_ids_match(left: str, right: str) -> bool:
@@ -2439,10 +2463,7 @@ def _stream_result(
                     return invalidate("agy_model_identity_missing")
                 resolved = []
                 for value in reported:
-                    try:
-                        slug = AgyAdapter.resolve_model_slug(value) if isinstance(value, str) and value.strip() else None
-                    except ValueError:
-                        slug = None
+                    slug = AgyAdapter.resolve_runtime_identity_slug(value) if isinstance(value, str) and value.strip() else None
                     resolved.append(slug)
                 # Validate the whole init before choosing either representation.
                 if len(reported) > 1 and any(

@@ -801,3 +801,30 @@ def test_argon_preserves_nested_first_mismatch_observation(tmp_path, selector, n
     assert problem == "agy_model_event_mismatch"
     assert identity == {"actual_model": observed, "actual_model_known": True,
                         "substituted": True, "source": "provider-init"}
+
+
+def test_retired_sonnet_agy_stream_keeps_identity_enforcement_while_refusing_launch(tmp_path):
+    """Defect class: retiring an AGY Claude launch pin disables stream identity enforcement on recorded plans or Opus substitution detection."""
+    assert agy.AgyAdapter.resolve_model_slug("claude-sonnet-5-5-high") is None
+    assert agy.AgyAdapter.resolve_model_slug("Claude Sonnet 5.5 (High)") is None
+
+    # Recorded Sonnet plan with missing provider-init model must still fail closed.
+    sonnet_plan, sonnet_terminal = _identity_stream_plan(tmp_path / "sonnet", "claude-sonnet-5-5-high")
+    missing_parsed = agy.AgyAdapter().parse_response(
+        stdout="\n".join(map(json.dumps, [{"event": "init"}, sonnet_terminal])),
+        stderr="", returncode=0, output_file=None, plan=sonnet_plan,
+    )
+    assert missing_parsed.ok is False
+    assert missing_parsed.stderr_excerpt == "agy_model_identity_missing"
+
+    # Active Opus plan substituted with retired Sonnet must still record the observed substitution.
+    opus_plan, opus_terminal = _identity_stream_plan(tmp_path / "opus", "claude-opus-5-5-high")
+    sub_parsed = agy.AgyAdapter().parse_response(
+        stdout="\n".join(map(json.dumps, [{"event": "init", "model": "claude-sonnet-5-5-high"}, opus_terminal])),
+        stderr="", returncode=0, output_file=None, plan=opus_plan,
+    )
+    assert sub_parsed.ok is False
+    assert sub_parsed.stderr_excerpt == "agy_model_event_mismatch"
+    assert sub_parsed.model_identity["actual_model"] == "claude-sonnet-5-5-high"
+    assert sub_parsed.model_identity["actual_model_known"] is True
+    assert sub_parsed.model_identity["substituted"] is True
