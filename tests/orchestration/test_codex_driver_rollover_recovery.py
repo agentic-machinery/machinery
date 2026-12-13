@@ -931,6 +931,134 @@ def test_cto_advance_confirm_recovers_after_partial_write(tmp_path, monkeypatch,
     assert repaired["state"] == "confirmed" and repaired["confirmed_generation"] == 2
 
 
+def test_cto_designation_bootstrap_verifies_pre_upgrade_incumbent_against_real_redacted_monitor(tmp_path, monkeypatch):
+    """Defect class (F5): upgrading a healthy pre-Card-A CTO incumbent whose Monitor status redacts
+    process_id and whose prior-release capsule lacks generation/fencing_token/model/effort."""
+    from lu_machinery.api.epics_router import _lease_payload
+    from lu_machinery.session_streams.model import HolderKind, Lease, LeaseHolder
+
+    _rollover_fixture(monkeypatch)
+    _home, _workspace, _cfg, acct_a, _acct_b = _render_cto_host_fixture(tmp_path, monkeypatch)
+    monkeypatch.setattr(th, "shared_state_root", lambda: tmp_path)
+    stream = th.cto_rollover_stream()
+    launcher_pid = os.getpid()
+    host_id = "upgrade-host"
+    lease = Lease(
+        stream_id=stream,
+        session_id="prior-session-1",
+        lease_id="prior-lease-1",
+        generation=4,
+        fencing_token=4,
+        holder=LeaseHolder(
+            agent="claude",
+            harness="claude-code",
+            instance_id="prior-instance-4",
+            process_id=launcher_pid,
+            task_id="launcher-claude-driver",
+            holder_kind=HolderKind.PROCESS,
+            host_id=host_id,
+        ),
+        heartbeat_at="2026-11-02T20:20:00Z",
+        expires_at="2026-11-03T12:00:00Z",
+        ttl_seconds=900,
+        version=1,
+    )
+    # Real Monitor public serializer omits process_id, session_id, lease_id, instance_id.
+    redacted_status = _lease_payload(
+        lease, projection_state="active", session_state="active",
+        now=datetime(2026, 11, 2, 20, 25, tzinfo=UTC), reveal_envelope=False,
+    )
+    assert "process_id" not in redacted_status["holder"]
+    monkeypatch.setattr(
+        RemoteEpicClient, "stream", lambda self, key, **_: {"lease": redacted_status} if key == stream else {}
+    )
+
+    # Write a prior-release 0644 capsule (NO generation, fencing_token, model, effort, account, claude_config_dir).
+    capsule_dir = tmp_path / ".agent" / "session-capsules" / stream.replace(":", "-")
+    capsule_dir.mkdir(parents=True, exist_ok=True)
+    prior_capsule = capsule_dir / "2026-11-02T20-20-00Z-prior.json"
+    prior_capsule.write_text(
+        json.dumps({
+            "schema_version": 1,
+            "written_at": "2026-11-02T20:20:00Z",
+            "launcher": "start-claude-cto.sh",
+            "epic": "epics",
+            "stream_id": stream,
+            "session_id": lease.session_id,
+            "lease_id": lease.lease_id,
+            "agent": "claude",
+            "harness": "claude-code",
+            "instance_id": lease.holder.instance_id,
+            "process_id": launcher_pid,
+            "task_id": lease.holder.task_id,
+        }) + "\n",
+        encoding="utf-8",
+    )
+    prior_capsule.chmod(0o644)
+
+    # Without a live provider child carrying the lease envelope, bootstrap refuses.
+    with pytest.raises(ValueError, match="CTO_DESIGNATION_INCUMBENT_UNVERIFIED"):
+        th.set_cto_designation(
+            state_root=tmp_path, provider="claude", account="a", model="claude-opus-5-5", effort="high",
+            approval_ref="op-upgrade", source_generation=4, source_lease_digest=redacted_status["lease_digest"],
+            bootstrap=True,
+        )
+
+    fake_claude = tmp_path / "claude"
+    fake_claude.write_text(f"#!{sys.executable}\nimport sys\nsys.stdin.read()\n", encoding="utf-8")
+    fake_claude.chmod(0o755)
+    child_env = {
+        "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+        "CLAUDE_CONFIG_DIR": str(acct_a),
+        "LU_MONITOR_HOST_ID": host_id,
+        "SESSION_STREAM_ID": stream,
+        "SESSION_STREAM_SESSION_ID": lease.session_id,
+        "SESSION_STREAM_LEASE_ID": lease.lease_id,
+        "SESSION_STREAM_GENERATION": str(lease.generation),
+        "SESSION_STREAM_FENCING_TOKEN": str(lease.fencing_token),
+        "SESSION_STREAM_AGENT": "claude",
+        "SESSION_STREAM_HARNESS": "claude-code",
+        "SESSION_STREAM_INSTANCE_ID": lease.holder.instance_id,
+        "SESSION_STREAM_PROCESS_ID": str(launcher_pid),
+        "SESSION_STREAM_TASK_ID": lease.holder.task_id or "",
+        "SESSION_STREAM_HOLDER_KIND": "process",
+    }
+
+    # Pre-upgrade baseline default-Sonnet child on epics lease refuses Opus bootstrap.
+    sonnet_child = subprocess.Popen(
+        [str(fake_claude), "--model", "claude-sonnet-5-5", "--effort", "high"],
+        env=child_env, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+    )
+    try:
+        with pytest.raises(ValueError, match="CTO_DESIGNATION_INCUMBENT_MISMATCH"):
+            th.set_cto_designation(
+                state_root=tmp_path, provider="claude", account="a", model="claude-opus-5-5", effort="high",
+                approval_ref="op-upgrade", source_generation=4, source_lease_digest=redacted_status["lease_digest"],
+                bootstrap=True,
+            )
+    finally:
+        if sonnet_child.stdin is not None:
+            sonnet_child.stdin.close()
+        sonnet_child.wait(timeout=5)
+
+    # Genuine pre-upgrade Opus child bound to the exact lease_digest succeeds.
+    opus_child = subprocess.Popen(
+        [str(fake_claude), "--model", "claude-opus-5-5", "--effort", "high"],
+        env=child_env, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+    )
+    try:
+        rec = th.set_cto_designation(
+            state_root=tmp_path, provider="claude", account="a", model="claude-opus-5-5", effort="high",
+            approval_ref="op-upgrade", source_generation=4, source_lease_digest=redacted_status["lease_digest"],
+            bootstrap=True,
+        )
+        assert rec["revision"] == 1 and rec["state"] == "confirmed" and rec["confirmed_generation"] == 4
+    finally:
+        if opus_child.stdin is not None:
+            opus_child.stdin.close()
+        opus_child.wait(timeout=5)
+
+
 @pytest.fixture(params=["codex-infra", "codex-devops"])
 def packet(tmp_path, monkeypatch, capsys, request):
     agent = request.param

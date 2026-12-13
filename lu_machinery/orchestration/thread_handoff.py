@@ -4889,8 +4889,6 @@ def _capsule_matches_live_lease(capsule: Mapping[str, Any], current_lease: Mappi
 
     if (
         capsule.get("stream_id") != current_lease.get("stream_id")
-        or capsule.get("generation") != current_lease.get("generation")
-        or type(capsule.get("fencing_token")) is not int
         or not isinstance(capsule.get("session_id"), str)
         or not isinstance(capsule.get("lease_id"), str)
         or not isinstance(capsule.get("agent"), str)
@@ -4899,26 +4897,106 @@ def _capsule_matches_live_lease(capsule: Mapping[str, Any], current_lease: Mappi
         or type(capsule.get("process_id")) is not int
     ):
         return False
+    generation = capsule.get("generation")
+    fencing_token = capsule.get("fencing_token")
+    if generation is None:
+        generation = current_lease.get("generation")
+    elif generation != current_lease.get("generation"):
+        return False
+    if fencing_token is None:
+        fencing_token = current_lease.get("fencing_token")
+    elif current_lease.get("fencing_token") is not None and fencing_token != current_lease.get("fencing_token"):
+        return False
+    if type(generation) is not int or type(fencing_token) is not int:
+        return False
+    raw_holder = current_lease.get("holder")
+    current_holder: Mapping[str, Any] = raw_holder if isinstance(raw_holder, Mapping) else {}
+    holder_kind = capsule.get("holder_kind") or current_holder.get("holder_kind") or "process"
+    host_id = capsule.get("host_id") if "host_id" in capsule else current_holder.get("host_id")
     envelope = {
         "stream_id": capsule["stream_id"],
         "session_id": capsule["session_id"],
         "lease_id": capsule["lease_id"],
-        "generation": capsule["generation"],
-        "fencing_token": capsule["fencing_token"],
+        "generation": generation,
+        "fencing_token": fencing_token,
         "holder": {
             "agent": capsule["agent"],
             "harness": capsule["harness"],
             "instance_id": capsule["instance_id"],
             "task_id": capsule.get("task_id"),
             "process_id": capsule["process_id"],
-            "holder_kind": capsule.get("holder_kind") or "process",
-            "host_id": capsule.get("host_id"),
+            "holder_kind": holder_kind,
+            "host_id": host_id,
         },
     }
     try:
         return bool(envelope_digest(envelope) == current_lease["lease_digest"])
     except (KeyError, TypeError, ValueError):
         return False
+
+
+def _is_provider_argv(argv: Sequence[str], provider: str) -> bool:
+    if not argv:
+        return False
+    base0 = Path(argv[0]).name.lower()
+    if base0 == provider:
+        return True
+    if len(argv) >= 2 and base0.startswith(("node", "python")):
+        return provider in Path(argv[1]).name.lower()
+    return False
+
+
+def _parse_session_lease_env_file(path: Path, *, my_uid: int) -> dict[str, str] | None:
+    try:
+        if any(parent.is_symlink() for parent in (path.parent, path.parent.parent)):
+            return None
+        info = os.lstat(path)
+    except OSError:
+        return None
+    if not stat.S_ISREG(info.st_mode) or info.st_uid != my_uid or (info.st_mode & 0o022) != 0:
+        return None
+    try:
+        raw = path.read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError):
+        return None
+    parsed: dict[str, str] = {}
+    for line in raw.splitlines():
+        text = line.strip()
+        if not text or text.startswith("#"):
+            continue
+        try:
+            tokens = shlex.split(text)
+        except ValueError:
+            continue
+        if len(tokens) == 2 and tokens[0] == "export" and "=" in tokens[1]:
+            key, val = tokens[1].split("=", 1)
+            parsed[key] = val
+    return parsed or None
+
+
+def _child_pids_for(parent_pid: int, *, my_uid: int) -> list[int]:
+    children: list[int] = []
+    proc_root = Path("/proc")
+    try:
+        entries = list(proc_root.iterdir())
+    except OSError:
+        return children
+    ppid_prefix = f"PPid:\t{parent_pid}"
+    for entry in entries:
+        if not entry.name.isdigit():
+            continue
+        pid = int(entry.name)
+        if pid == parent_pid:
+            continue
+        try:
+            if os.stat(entry).st_uid != my_uid:
+                continue
+            status_text = (entry / "status").read_text(encoding="utf-8", errors="ignore")
+        except OSError:
+            continue
+        if any(line.strip() == ppid_prefix for line in status_text.splitlines()):
+            children.append(pid)
+    return children
 
 
 def _single_cli_option(argv: Sequence[str], flags: tuple[str, ...]) -> str | None:
@@ -4988,8 +5066,10 @@ def _verify_bootstrap_incumbent_tuple(
     expected_dir = _expected_incumbent_account_dir(policy, provider, account)
     expected_harness = "codex-cli" if provider == "codex" else "claude-code"
     my_uid = os.geteuid()
+    proven_launcher_pids: list[int] = []
 
-    # Source A: sealed 0600 session capsule bound to the exact lease_digest.
+    # Source A: sealed 0600 session capsule bound to the exact lease_digest (Card A launchers),
+    # and prior-release capsules (owner-writable-only) to recover the proven launcher PID on upgrade.
     stream_safe = str(current_lease["stream_id"]).replace(":", "-").replace(" ", "-")
     agent_dir = state_root / ".agent"
     capsules_root = agent_dir / "session-capsules"
@@ -5005,7 +5085,7 @@ def _verify_bootstrap_incumbent_tuple(
                 info = os.lstat(entry)
             except OSError:
                 continue
-            if not stat.S_ISREG(info.st_mode) or info.st_uid != my_uid or (info.st_mode & 0o077) != 0:
+            if not stat.S_ISREG(info.st_mode) or info.st_uid != my_uid or (info.st_mode & 0o022) != 0:
                 continue
             try:
                 capsule = json_depth.loads(entry.read_bytes(), max_depth=64)
@@ -5017,79 +5097,117 @@ def _verify_bootstrap_incumbent_tuple(
                 capsule.get(field) is not None
                 for field in ("model", "effort", "account", "claude_config_dir", "codex_home")
             )
+            if has_tuple and (info.st_mode & 0o077) == 0:
+                if (
+                    capsule.get("agent") != provider
+                    or capsule.get("harness") != expected_harness
+                    or capsule.get("model") != model
+                    or capsule.get("effort") != effort
+                ):
+                    raise ValueError("CTO_DESIGNATION_INCUMBENT_MISMATCH")
+                if provider == "claude":
+                    if (
+                        _canonical_real_dir(capsule.get("claude_config_dir")) != expected_dir
+                        or (capsule.get("account") is not None and capsule.get("account") != account)
+                    ):
+                        raise ValueError("CTO_DESIGNATION_INCUMBENT_MISMATCH")
+                else:
+                    if (
+                        capsule.get("account") != account
+                        or _canonical_real_dir(capsule.get("codex_home")) != expected_dir
+                    ):
+                        raise ValueError("CTO_DESIGNATION_INCUMBENT_MISMATCH")
+                return
             if not has_tuple:
+                cap_pid = capsule.get("process_id")
+                if type(cap_pid) is int and cap_pid > 1 and cap_pid not in proven_launcher_pids:
+                    proven_launcher_pids.append(cap_pid)
+
+    # Also check workspace session-lease.env written by prior launchers (verified against lease_digest).
+    repo_raw = policy.get("REPO")
+    if isinstance(repo_raw, str) and repo_raw.startswith("/"):
+        receipt_env = _parse_session_lease_env_file(
+            Path(repo_raw) / ".claude" / "epics-epic" / "session-lease.env", my_uid=my_uid,
+        )
+        if receipt_env is not None:
+            raw_holder = current_lease.get("holder")
+            current_holder: Mapping[str, Any] = raw_holder if isinstance(raw_holder, Mapping) else {}
+            if "LU_MONITOR_HOST_ID" not in receipt_env and isinstance(current_holder.get("host_id"), str):
+                receipt_env = {**receipt_env, "LU_MONITOR_HOST_ID": current_holder["host_id"]}
+            try:
+                rec_lease = lease_from_environment(receipt_env)
+            except (KeyError, TypeError, ValueError):
+                rec_lease = None
+            if (
+                rec_lease is not None
+                and rec_lease.stream_id == current_lease["stream_id"]
+                and rec_lease.generation == current_lease["generation"]
+                and lease_digest(rec_lease) == current_lease["lease_digest"]
+                and type(rec_lease.holder.process_id) is int
+                and rec_lease.holder.process_id > 1
+                and rec_lease.holder.process_id not in proven_launcher_pids
+            ):
+                proven_launcher_pids.append(rec_lease.holder.process_id)
+
+    holder = current_lease.get("holder")
+    holder_pid = holder.get("process_id") if isinstance(holder, dict) else None
+    if type(holder_pid) is int and holder_pid > 1 and holder_pid not in proven_launcher_pids:
+        proven_launcher_pids.append(holder_pid)
+
+    # Source B: inspect live same-UID provider process (direct child of the proven launcher PID,
+    # or the launcher PID itself) whose own /proc/<pid>/environ proves current_lease["lease_digest"].
+    for launcher_pid in proven_launcher_pids:
+        candidate_pids = [*_child_pids_for(launcher_pid, my_uid=my_uid), launcher_pid]
+        for cand_pid in candidate_pids:
+            proc_dir = Path("/proc") / str(cand_pid)
+            try:
+                if os.stat(proc_dir).st_uid != my_uid:
+                    continue
+                raw_env = (proc_dir / "environ").read_bytes()
+                raw_cmd = (proc_dir / "cmdline").read_bytes()
+            except OSError:
+                continue
+            proc_env: dict[str, str] = {}
+            for chunk in raw_env.split(b"\x00"):
+                if b"=" in chunk:
+                    k_bytes, v_bytes = chunk.split(b"=", 1)
+                    proc_env[k_bytes.decode("utf-8", errors="surrogateescape")] = v_bytes.decode(
+                        "utf-8", errors="surrogateescape"
+                    )
+            argv = [
+                part.decode("utf-8", errors="surrogateescape")
+                for part in raw_cmd.split(b"\x00")
+                if part
+            ]
+            if not _is_provider_argv(argv, provider):
+                continue
+            try:
+                env_lease = lease_from_environment(proc_env)
+            except (KeyError, TypeError, ValueError):
                 continue
             if (
-                capsule.get("agent") != provider
-                or capsule.get("harness") != expected_harness
-                or capsule.get("model") != model
-                or capsule.get("effort") != effort
+                env_lease.stream_id != current_lease["stream_id"]
+                or env_lease.generation != current_lease["generation"]
+                or lease_digest(env_lease) != current_lease["lease_digest"]
             ):
-                raise ValueError("CTO_DESIGNATION_INCUMBENT_MISMATCH")
+                continue
             if provider == "claude":
                 if (
-                    _canonical_real_dir(capsule.get("claude_config_dir")) != expected_dir
-                    or (capsule.get("account") is not None and capsule.get("account") != account)
+                    any(proc_env.get(var) for var in _CLAUDE_BOOTSTRAP_OVERRIDE_VARS)
+                    or _canonical_real_dir(proc_env.get("CLAUDE_CONFIG_DIR")) != expected_dir
+                    or _single_cli_option(argv, ("--model", "-m")) != model
+                    or _single_cli_option(argv, ("--effort",)) != effort
                 ):
                     raise ValueError("CTO_DESIGNATION_INCUMBENT_MISMATCH")
             else:
                 if (
-                    capsule.get("account") != account
-                    or _canonical_real_dir(capsule.get("codex_home")) != expected_dir
+                    any(proc_env.get(var) for var in _CODEX_BOOTSTRAP_OVERRIDE_VARS)
+                    or _canonical_real_dir(proc_env.get("CODEX_HOME")) != expected_dir
+                    or _single_cli_option(argv, ("--model", "-m")) != model
+                    or _codex_cli_reasoning_effort(argv) != effort
                 ):
                     raise ValueError("CTO_DESIGNATION_INCUMBENT_MISMATCH")
             return
-
-    # Source B: live same-UID process inspection bound to the exact lease_digest.
-    holder = current_lease.get("holder")
-    holder_pid = holder.get("process_id") if isinstance(holder, dict) else None
-    if type(holder_pid) is int and holder_pid > 1:
-        proc_dir = Path("/proc") / str(holder_pid)
-        try:
-            proc_stat = os.stat(proc_dir)
-            if proc_stat.st_uid == my_uid:
-                raw_env = (proc_dir / "environ").read_bytes()
-                raw_cmd = (proc_dir / "cmdline").read_bytes()
-                proc_env: dict[str, str] = {}
-                for chunk in raw_env.split(b"\x00"):
-                    if b"=" in chunk:
-                        k_bytes, v_bytes = chunk.split(b"=", 1)
-                        proc_env[k_bytes.decode("utf-8", errors="surrogateescape")] = v_bytes.decode(
-                            "utf-8", errors="surrogateescape"
-                        )
-                argv = [
-                    part.decode("utf-8", errors="surrogateescape")
-                    for part in raw_cmd.split(b"\x00")
-                    if part
-                ]
-                env_lease = lease_from_environment(proc_env)
-                if (
-                    env_lease.stream_id == current_lease["stream_id"]
-                    and env_lease.generation == current_lease["generation"]
-                    and lease_digest(env_lease) == current_lease["lease_digest"]
-                ):
-                    if provider == "claude":
-                        if (
-                            any(proc_env.get(var) for var in _CLAUDE_BOOTSTRAP_OVERRIDE_VARS)
-                            or _canonical_real_dir(proc_env.get("CLAUDE_CONFIG_DIR")) != expected_dir
-                            or _single_cli_option(argv, ("--model", "-m")) != model
-                            or _single_cli_option(argv, ("--effort",)) != effort
-                        ):
-                            raise ValueError("CTO_DESIGNATION_INCUMBENT_MISMATCH")
-                    else:
-                        if (
-                            any(proc_env.get(var) for var in _CODEX_BOOTSTRAP_OVERRIDE_VARS)
-                            or _canonical_real_dir(proc_env.get("CODEX_HOME")) != expected_dir
-                            or _single_cli_option(argv, ("--model", "-m")) != model
-                            or _codex_cli_reasoning_effort(argv) != effort
-                        ):
-                            raise ValueError("CTO_DESIGNATION_INCUMBENT_MISMATCH")
-                    return
-        except ValueError as exc:
-            if str(exc) == "CTO_DESIGNATION_INCUMBENT_MISMATCH":
-                raise
-        except OSError:
-            pass
 
     raise ValueError("CTO_DESIGNATION_INCUMBENT_UNVERIFIED")
 

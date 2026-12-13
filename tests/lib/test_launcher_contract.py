@@ -118,14 +118,16 @@ def test_package_codex_cto_requires_opt_in_and_runs_only_with_the_fenced_lease(t
     codex.write_text(
         f"#!{sys.executable}\n" + r'''
 import fcntl
+import hashlib
 import json
 import os
+import re
 import subprocess
 import sys
 from pathlib import Path
 
 args = sys.argv[1:]
-workspace = Path(os.environ["LC_SESSION_ROOT"])
+workspace = Path(os.environ.get("LC_SESSION_ROOT") or os.getcwd())
 if "app-server" in args:
     config = dict(model_context_window=None, model_catalog_json=None,
                   chatgpt_base_url=os.environ.get("TEST_CHATGPT_BASE_URL", "https://chatgpt.com/backend-api/"),
@@ -136,14 +138,35 @@ if "app-server" in args:
             key, raw = args[index + 1].split("=", 1)
             config[key] = json.loads(raw)
     hooks_path = workspace / ".codex/hooks.json"
-    hooks = [
-        {"sourcePath": str(hooks_path), "eventName": event[0].lower() + event[1:],
-         "matcher": group.get("matcher"), "command": hook["command"],
-         "timeoutSec": hook["timeout"], "additionalContextLimit": hook.get("additionalContextLimit"),
-         "enabled": True, "async": False, "trustStatus": os.environ.get("TEST_HOOK_TRUST", "trusted")}
-        for event, groups in json.loads(hooks_path.read_text())["hooks"].items()
-        for group in groups for hook in group["hooks"]
-    ]
+    hooks = []
+    for event, groups in json.loads(hooks_path.read_text())["hooks"].items():
+        label = re.sub(r"(?<!^)(?=[A-Z])", "_", event).lower()
+        for group_index, group in enumerate(groups):
+            for hook_index, hook in enumerate(group["hooks"]):
+                cmd_hook = {
+                    k: v for k, v in {"async": False, **hook}.items()
+                    if v is not None and (k != "additionalContextLimit" or v != 2500)
+                }
+                identity = {**group, "event_name": label, "hooks": [cmd_hook]}
+                if identity.get("matcher") is None:
+                    identity.pop("matcher", None)
+                blob = json.dumps(identity, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode()
+                hooks.append({
+                    "key": f"{hooks_path}:{label}:{group_index}:{hook_index}",
+                    "currentHash": "sha256:" + hashlib.sha256(blob).hexdigest(),
+                    "source": "project",
+                    "isManaged": False,
+                    "handlerType": "command",
+                    "sourcePath": str(hooks_path),
+                    "eventName": event[0].lower() + event[1:],
+                    "matcher": group.get("matcher"),
+                    "command": hook["command"],
+                    "timeoutSec": hook["timeout"],
+                    "additionalContextLimit": hook.get("additionalContextLimit"),
+                    "enabled": True,
+                    "async": False,
+                    "trustStatus": os.environ.get("TEST_HOOK_TRUST", "trusted"),
+                })
     results = [
         {"codexHome": os.environ["CODEX_HOME"]},
         {"data": [{"cwd": str(workspace), "hooks": hooks, "errors": [], "warnings": []}]},

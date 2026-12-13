@@ -376,6 +376,16 @@ def _check_tracker(deadline: float) -> Check:
     return {"code": "cto-tracker-read", "ok": True, "detail": f"Tracker read ok ({len(payload)} note(s))."}
 
 
+def _holder_matches_provider(lease: Mapping[str, Any], provider: str) -> bool:
+    holder = lease.get("holder")
+    if not isinstance(holder, Mapping):
+        return False
+    expected_harness = "codex-cli" if provider == "codex" else "claude-code"
+    if holder.get("agent") != provider or holder.get("harness") != expected_harness:
+        return False
+    return provider != "codex" or holder.get("task_id") == "launcher-codex-cto"
+
+
 def _check_monitor(
     deadline: float,
     designation: Mapping[str, Any] | None,
@@ -991,15 +1001,40 @@ def probe_report(
                     })
                 else:
                     adm_checks.append({"code": "CTO_PROVIDER_PREFLIGHT_REFUSED", "ok": True, "detail": "Passed."})
-                    if (
-                        lease_active
-                        and designation is not None
-                        and (
-                            re.fullmatch(r"[0-9a-f]{64}", receipt)
-                            or (designation["state"] == "confirmed" and receipt == "none")
-                        )
-                    ):
-                        exit_permitted = True
+                    if lease_active and designation is not None and live_lease is not None:
+                        src = designation.get("source")
+                        src_map = src if isinstance(src, Mapping) else {}
+                        if re.fullmatch(r"[0-9a-f]{64}", receipt):
+                            # Directed exit permission requires the active Monitor lease to match
+                            # the exact authorized source incumbent generation, lease_digest, and holder.
+                            src_prov = src_map.get("provider")
+                            exit_permitted = (
+                                live_lease.get("generation") == src_map.get("stream_generation")
+                                and live_lease.get("lease_digest") == src_map.get("stream_lease_digest")
+                                and isinstance(src_prov, str)
+                                and _holder_matches_provider(live_lease, src_prov)
+                            )
+                        elif designation["state"] == "confirmed" and receipt == "none":
+                            # Confirmed undirected exit permission requires the designated incumbent holder
+                            # at or above confirmed_generation (and exact digest if still on source generation).
+                            conf_gen = designation.get("confirmed_generation")
+                            on_source_gen = live_lease.get("generation") == src_map.get("stream_generation")
+                            digest_ok = (not on_source_gen) or (
+                                live_lease.get("lease_digest") == src_map.get("stream_lease_digest")
+                            )
+                            exit_permitted = (
+                                isinstance(conf_gen, int)
+                                and isinstance(live_lease.get("generation"), int)
+                                and live_lease["generation"] >= conf_gen
+                                and digest_ok
+                                and _holder_matches_provider(live_lease, designation["provider"])
+                            )
+                    if mode == "exit" and lease_active and not exit_permitted:
+                        adm_checks.append({
+                            "code": "cto-exit-incumbent-mismatch",
+                            "ok": False,
+                            "detail": "Active Monitor lease does not match the authorized incumbent for exit.",
+                        })
             else:
                 refused = _REFUSAL.search(rollover_proc.stderr)
                 adm_checks.append({

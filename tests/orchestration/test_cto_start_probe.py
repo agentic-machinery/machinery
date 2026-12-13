@@ -542,6 +542,13 @@ def _default_monitor_state(stream_id: str) -> dict[str, Any]:
                 "generation": 1,
                 "lease_digest": "a" * 64,
                 "expires_at": (now + timedelta(minutes=15)).isoformat().replace("+00:00", "Z"),
+                "holder": {
+                    "agent": "claude",
+                    "harness": "claude-code",
+                    "task_id": "launcher-claude-cto",
+                    "holder_kind": "process",
+                    "host_id": "fixture-host",
+                },
             },
             "digest": {"stream_id": stream_id},
         },
@@ -908,3 +915,66 @@ def test_probe_pins_frozen_designation_and_refuses_mid_probe_drift(tmp_path, mon
         assert any(c["code"] == "CTO_DESIGNATION_REVISION_CHANGED" and not c["ok"] for c in drifted["checks"]), [
             c for c in drifted["checks"] if not c["ok"]
         ]
+
+
+def test_probe_exit_permission_requires_exact_authorized_incumbent_not_destination(tmp_path, monkeypatch):
+    """Defect class (F7): granting exit_permitted when Monitor projects the destination's active lease
+    during a directed transfer or an unrelated active holder on a confirmed designation."""
+    stream_id = th.cto_rollover_stream()
+    mstate = _default_monitor_state(stream_id)
+    with _probe_monitor_server(mstate) as monitor_url:
+        fx = _build_real_probe_fixture(tmp_path, monkeypatch, monitor_url=monitor_url, codex_enabled="1")
+        cfg = fx["cfg"]
+        _write_designation(
+            cfg, stream_id=stream_id, provider="claude", account="a", model="claude-opus-5-5",
+            revision=1, state="confirmed", source_generation=1, confirmed_generation=1,
+        )
+
+        # 1. Undirected confirmed Claude designation: wrong active holder (Codex) refuses --mode exit.
+        mstate["stream_response"]["lease"]["holder"] = {
+            "agent": "codex", "harness": "codex-cli", "task_id": "launcher-codex-cto",
+            "holder_kind": "process", "host_id": "fixture-host",
+        }
+        rc_wrong, wrong_holder = fx["run_probe"]("--provider", "claude", "--mode", "exit")
+        assert rc_wrong == 3 and wrong_holder["exit_permitted"] is False and wrong_holder["ready"] is False
+        assert any(c["code"] == "cto-exit-incumbent-mismatch" and not c["ok"] for c in wrong_holder["checks"])
+
+        # 2. Directed pending_transfer (claude gen 1 digest a*64 -> codex):
+        _write_designation(
+            cfg, stream_id=stream_id, provider="codex", account="sub", model="gpt-6.3-astra",
+            revision=2, state="pending_transfer",
+            source_provider="claude", source_account="a", source_model="claude-opus-5-5",
+            source_generation=1, confirmed_generation=None,
+        )
+        real_call = probe._call
+        valid_receipt = "b" * 64
+
+        def directed_receipt_call(workspace, function, *args, deadline=None, extra_env=None):
+            if function == "cto_start_rollover":
+                return subprocess.CompletedProcess([], 0, valid_receipt + "\n", "")
+            return real_call(workspace, function, *args, deadline=deadline, extra_env=extra_env)
+
+        monkeypatch.setattr(probe, "_call", directed_receipt_call)
+        monkeypatch.setattr(probe, "_canonical_interpreter", lambda _p: Path(sys.executable))
+        for extra_key in set(os.environ) - set(fx["probe_env"]):
+            monkeypatch.delenv(extra_key, raising=False)
+
+        # Destination already claimed Monitor lease at gen 2 before native bind -> exit_permitted MUST be False!
+        mstate["stream_response"]["lease"].update({
+            "state": "active", "generation": 2, "lease_digest": "c" * 64,
+            "holder": {"agent": "codex", "harness": "codex-cli", "task_id": "launcher-codex-cto",
+                       "holder_kind": "process", "host_id": "fixture-host"},
+        })
+        dest_res = probe.probe_report("codex", fx["ws"], account="sub", mode="exit")
+        assert dest_res["exit_permitted"] is False and dest_res["ready"] is False
+        assert any(c["code"] == "cto-exit-incumbent-mismatch" and not c["ok"] for c in dest_res["checks"])
+
+        # Exact authorized source incumbent (claude, gen 1, digest a*64) -> exit_permitted is True!
+        mstate["stream_response"]["lease"].update({
+            "state": "active", "generation": 1, "lease_digest": "a" * 64,
+            "holder": {"agent": "claude", "harness": "claude-code", "task_id": "launcher-claude-cto",
+                       "holder_kind": "process", "host_id": "fixture-host"},
+        })
+        src_res = probe.probe_report("codex", fx["ws"], account="sub", mode="exit")
+        assert src_res["exit_permitted"] is True and src_res["start_permitted"] is False
+        assert not any(c["code"] == "cto-exit-incumbent-mismatch" for c in src_res["checks"])
