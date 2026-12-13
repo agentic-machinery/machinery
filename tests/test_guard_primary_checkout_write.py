@@ -3147,3 +3147,305 @@ def test_issue_2506_unresolved_executable_agy_payload_denies_with_variable_name(
     assert decision["decision"] == "deny"
     assert "unresolved_executable_word" in decision["reason"]
     assert "$UNSET" in decision["reason"]
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        pytest.param(
+            'case a in a) : ;; "$PAT") : ;; esac; "$LU_PYTHON" -m pytest curriculum/tracked.md',
+            id="control-double-semi",
+        ),
+        pytest.param(
+            'case a in a) : ;& "$PAT") : ;; esac; "$LU_PYTHON" -m pytest curriculum/tracked.md',
+            id="fallthrough-semi-amp",
+        ),
+        pytest.param(
+            'case a in a) : ;;& "$PAT") : ;; esac; "$LU_PYTHON" -m pytest curriculum/tracked.md',
+            id="resume-double-semi-amp",
+        ),
+        pytest.param(
+            'case a in a) : ;& ("$PAT") : ;;& ("$PAT2") : ;; esac; "$LU_PYTHON" -m pytest curriculum/tracked.md',
+            id="posix-paren-after-semi-amp-and-double-semi-amp",
+        ),
+        pytest.param(
+            'case a in a);&"$PAT");;&"$PAT2") : ;; esac; "$LU_PYTHON" -m pytest curriculum/tracked.md',
+            id="adjacent-punctuation-empty-arms",
+        ),
+        pytest.param(
+            'case a in a) : ;& "$P1"|"$P2") : ;;& "$P3"|"$P4") : ;; esac; "$LU_PYTHON" -m pytest curriculum/tracked.md',
+            id="alternating-patterns-after-fallthrough-terminators",
+        ),
+        pytest.param(
+            'case a in\n  a) : ;&\n  "$PAT") : ;;&\n  "$PAT2") : ;;\nesac\n"$LU_PYTHON" -m pytest curriculum/tracked.md',
+            id="multiline-fallthrough-and-resume-terminators",
+        ),
+        pytest.param(
+            'case a in a) case b in b) : ;& "$P1") : ;;& esac ;& "$P2") : ;; esac; "$LU_PYTHON" -m pytest curriculum/tracked.md',
+            id="nested-case-with-fallthrough-terminators",
+        ),
+    ],
+)
+def test_issue_2506_case_arm_terminators_return_to_pattern_state(repo: Path, outside_dir: Path, command: str):
+    """Defect class: Bash case-arm terminators (;;, ;&, ;;&) fail to return the case frame to pattern state and invalidate $LU_PYTHON (#2506 F9)."""
+    fake_python = str(outside_dir / "python")
+    result = _bash(repo, command, cwd=repo, env={"LU_PYTHON": fake_python})
+    assert result.returncode == 0, result.stderr
+
+
+@pytest.mark.parametrize(
+    ("command", "expected_reason"),
+    [
+        pytest.param(
+            "case a in a) : ;& b) $UNSET AGENTS.md ;; esac",
+            "unresolved_executable_word",
+            id="unresolved-exec-in-body-after-semi-amp",
+        ),
+        pytest.param(
+            "case a in a) : ;;& b) $UNSET AGENTS.md ;; esac",
+            "unresolved_executable_word",
+            id="unresolved-exec-in-body-after-double-semi-amp",
+        ),
+        pytest.param(
+            'case a in a) $X ;& "$PAT") : ;; esac; "$LU_PYTHON" AGENTS.md',
+            "unresolved_executable_word",
+            id="dynamic-body-before-semi-amp-still-taints-interpreter",
+        ),
+        pytest.param(
+            'S=""; case a in a) : ;& "${S:=AGENTS.md}") echo x > "$S" ;; esac',
+            "unresolved_shell_variable",
+            id="quoted-param-assign-in-pattern-after-semi-amp-invalidates-binding",
+        ),
+    ],
+)
+def test_issue_2506_case_arm_terminators_keep_body_and_assignment_controls(
+    repo: Path, outside_dir: Path, command: str, expected_reason: str
+):
+    """Defect class: recognizing ;& / ;;& case-arm terminators skips body unresolved-executable or pattern-assignment checks (#2506 F9)."""
+    fake_python = str(outside_dir / "python")
+    result = _bash(repo, command, cwd=repo, env={"LU_PYTHON": fake_python})
+    assert result.returncode == 2, result.stderr
+    assert expected_reason in result.stderr
+
+
+@pytest.mark.parametrize(
+    ("subdir", "command_template"),
+    [
+        pytest.param("env [release]", '"$LU_PYTHON" -I -m pytest curriculum/tracked.md', id="dq-var-brackets"),
+        pytest.param("env [release]", '"${{LU_PYTHON}}" -I -m pytest curriculum/tracked.md', id="dq-braced-var-brackets"),
+        pytest.param("env*1", '"$LU_PYTHON" -I -m pytest curriculum/tracked.md', id="dq-var-asterisk"),
+        pytest.param("env?1", '"$LU_PYTHON" -I -m pytest curriculum/tracked.md', id="dq-var-question"),
+        pytest.param("env{a,b}", '"$LU_PYTHON" -I -m pytest curriculum/tracked.md', id="dq-var-brace-comma"),
+        pytest.param("env{1..3}", '"$LU_PYTHON" -I -m pytest curriculum/tracked.md', id="dq-var-brace-range"),
+        pytest.param(
+            "env [release]",
+            'PY="$LU_PYTHON"; "$PY" -c pass; "$PY" -I -m pytest curriculum/tracked.md',
+            id="aliased-multi-statement-brackets",
+        ),
+        pytest.param(
+            "env [release]",
+            'env -u CLAUDE_CONFIG_DIR "$LU_PYTHON" -I -m pytest curriculum/tracked.md',
+            id="env-wrapped-dq-var-brackets",
+        ),
+        pytest.param(
+            "env [release]",
+            'timeout --foreground -k 10 30 "$LU_PYTHON" -I -m pytest curriculum/tracked.md',
+            id="timeout-wrapped-dq-var-brackets",
+        ),
+        pytest.param(
+            "env [release]",
+            'time "$LU_PYTHON" -I -m pytest curriculum/tracked.md',
+            id="time-keyword-dq-var-brackets",
+        ),
+        pytest.param("env [release]", "'{interp}' -I -m pytest curriculum/tracked.md", id="sq-literal-brackets"),
+        pytest.param("env*?", "'{interp}' -I -m pytest curriculum/tracked.md", id="sq-literal-glob"),
+        pytest.param("env{a,b}", "'{interp}' -I -m pytest curriculum/tracked.md", id="sq-literal-brace"),
+        pytest.param("env [release]", '"{interp}" -I -m pytest curriculum/tracked.md', id="dq-literal-brackets"),
+        pytest.param("env*?", '"{interp}" -I -m pytest curriculum/tracked.md', id="dq-literal-glob"),
+        pytest.param("env{a,b}", '"{interp}" -I -m pytest curriculum/tracked.md', id="dq-literal-brace"),
+        pytest.param(
+            "env [release]",
+            '"{outside}/env \\[release\\]/python" -I -m pytest curriculum/tracked.md',
+            id="dq-backslash-brackets",
+        ),
+        pytest.param(
+            "env [release]",
+            r"{outside}/env\ \[release\]/python -I -m pytest curriculum/tracked.md",
+            id="unquoted-escaped-brackets",
+        ),
+        pytest.param(
+            "env [release]",
+            'SUB="py[1]"; "{outside}/env [release]"/"$SUB" -I -m pytest curriculum/tracked.md',
+            id="mixed-quoted-literal-and-quoted-var-brackets",
+        ),
+    ],
+)
+def test_issue_2506_quoted_executable_glob_and_brace_chars_stay_literal(
+    repo: Path, outside_dir: Path, subdir: str, command_template: str
+):
+    """Defect class: quoted or backslash-escaped glob/brace characters in an executable path are treated as active patterns and refused (#2506 F10)."""
+    interp = str(outside_dir / subdir / "python")
+    command = command_template.format(interp=interp, outside=str(outside_dir))
+    result = _bash(repo, command, cwd=repo, env={"LU_PYTHON": interp})
+    assert result.returncode == 0, result.stderr
+
+
+@pytest.mark.parametrize(
+    ("command_template", "lu_python_rel", "expected_text"),
+    [
+        pytest.param(
+            "$'{outside}/env [release]/python' AGENTS.md",
+            "env [release]/python",
+            "ansi_c_quoting",
+            id="ansi-c-quoted-brackets-refused",
+        ),
+        pytest.param(
+            "$LU_PYTHON AGENTS.md",
+            "env[release]/python",
+            "unresolved_executable_word",
+            id="unquoted-var-brackets-glob-active",
+        ),
+        pytest.param(
+            "$LU_PYTHON AGENTS.md",
+            "te?",
+            "unresolved_executable_word",
+            id="unquoted-var-question-glob-active",
+        ),
+        pytest.param(
+            "/usr/bin/te* AGENTS.md",
+            "python",
+            "unresolved_executable_word",
+            id="unquoted-literal-asterisk-exec",
+        ),
+        pytest.param(
+            "/usr/bin/te[e] AGENTS.md",
+            "python",
+            "unresolved_executable_word",
+            id="unquoted-literal-brackets-exec",
+        ),
+        pytest.param(
+            "/usr/bin/{{tee,cat}} AGENTS.md",
+            "python",
+            "unresolved_executable_word",
+            id="unquoted-literal-brace-exec",
+        ),
+        pytest.param(
+            '"{outside}/env [release]"/te? AGENTS.md',
+            "python",
+            "unresolved_executable_word",
+            id="quoted-prefix-with-unquoted-glob-suffix",
+        ),
+        pytest.param(
+            'SUB="te?"; "{outside}/env [release]"/$SUB AGENTS.md',
+            "python",
+            "unresolved_executable_word",
+            id="quoted-prefix-with-unquoted-glob-var",
+        ),
+        pytest.param(
+            '"$LU_PYTHON" AGENTS.md',
+            "env [release]/tee",
+            "AGENTS.md",
+            id="quoted-var-bracketed-writer-still-refused",
+        ),
+        pytest.param(
+            "'{outside}/env [release]/tee' AGENTS.md",
+            "python",
+            "AGENTS.md",
+            id="single-quoted-bracketed-writer-still-refused",
+        ),
+        pytest.param(
+            "env -u CLAUDE_CONFIG_DIR /usr/bin/te? AGENTS.md",
+            "python",
+            "undecidable_wrapper_option",
+            id="wrapped-unquoted-glob-still-refused",
+        ),
+    ],
+)
+def test_issue_2506_active_glob_ansi_c_and_quoted_writer_executables_stay_refused(
+    repo: Path, outside_dir: Path, command_template: str, lu_python_rel: str, expected_text: str
+):
+    """Defect class: preserving literal quoted metacharacters loosens refusal of ANSI-C quotes, unquoted globs, or quoted bracketed writers (#2506 F10)."""
+    command = command_template.format(outside=str(outside_dir))
+    env = {"LU_PYTHON": str(outside_dir / lu_python_rel)}
+    result = _bash(repo, command, cwd=repo, env=env)
+    assert result.returncode == 2, result.stderr
+    assert expected_text in result.stderr
+
+
+@pytest.mark.parametrize(
+    "command_template",
+    [
+        pytest.param('"$EDITOR" "{outside}/archive-AGENTS.md"', id="control-no-space"),
+        pytest.param('"$EDITOR" "{outside}/archive AGENTS.md"', id="dq-outside-space-primary-basename"),
+        pytest.param('"$EDITOR" \'{outside}/archive AGENTS.md\'', id="sq-outside-space-primary-basename"),
+        pytest.param('"$EDITOR" {outside}/archive\\ AGENTS.md', id="escaped-space-outside-path"),
+        pytest.param('"$EDITOR" "/tmp/dir [1]/archive AGENTS.md"', id="dq-ancestor-tmp-brackets-and-space"),
+        pytest.param('"$EDITOR" "/tmp/dir[1]/archive AGENTS.md"', id="dq-ancestor-tmp-attached-brackets-and-space"),
+        pytest.param('"$EDITOR" "{outside}/dir [1]/archive AGENTS.md"', id="dq-outside-brackets-and-space"),
+        pytest.param(
+            'F="{outside}/archive AGENTS.md"; "$EDITOR" "$F"',
+            id="dq-var-holding-outside-spaced-path",
+        ),
+        pytest.param(
+            'D="{outside}/archive"; "$EDITOR" "$D AGENTS.md"',
+            id="dq-var-prefix-plus-space-and-primary-basename",
+        ),
+        pytest.param('"$EDITOR" --file="{outside}/archive AGENTS.md"', id="long-option-eq-outside-spaced-path"),
+        pytest.param('"$EDITOR" -o"{outside}/archive AGENTS.md"', id="short-option-outside-spaced-path"),
+        pytest.param('"$EDITOR" "local_state/archive AGENTS.md"', id="dq-gitignored-relative-spaced-path"),
+        pytest.param(
+            '"$EDITOR" ".worktrees/dispatch/claude/task-1/archive AGENTS.md"',
+            id="dq-dispatch-relative-spaced-path",
+        ),
+        pytest.param(
+            '"$EDITOR" "{outside}/first AGENTS.md" "{outside}/second file.txt"',
+            id="multiple-quoted-outside-spaced-paths",
+        ),
+    ],
+)
+def test_issue_2506_quoted_outside_operands_stay_single_operand(
+    repo: Path, outside_dir: Path, command_template: str
+):
+    """Defect class: a quoted outside-checkout operand with spaces, brackets, or variables is re-split into fabricated primary path fragments (#2506 F11)."""
+    command = command_template.format(outside=str(outside_dir))
+    result = _bash(repo, command, cwd=repo)
+    assert result.returncode == 0, result.stderr
+
+
+@pytest.mark.parametrize(
+    "command_template",
+    [
+        pytest.param(
+            '"$EDITOR" "{outside}/archive AGENTS.md" AGENTS.md',
+            id="outside-spaced-path-plus-primary-arg",
+        ),
+        pytest.param(
+            '"$EDITOR" "{primary}/dir with spaces/AGENTS.md"',
+            id="primary-spaced-path-still-refused",
+        ),
+        pytest.param(
+            '"$EDITOR" "{outside}/archive {primary}/AGENTS.md"',
+            id="outside-path-with-embedded-primary-abs-path",
+        ),
+        pytest.param(
+            'D="{outside}/archive"; "$EDITOR" "$D $UNSET"',
+            id="outside-prefix-with-unresolved-var-in-quoted-arg",
+        ),
+        pytest.param(
+            'ARGS="{outside}/archive AGENTS.md"; "$EDITOR" $ARGS',
+            id="unquoted-spaced-var-arg-still-refused",
+        ),
+        pytest.param(
+            '"$UNSET" -c \'rm {parent}/mai?/AGENTS.md\'',
+            id="quoted-script-embedded-parent-glob-still-refused",
+        ),
+    ],
+)
+def test_issue_2506_quoted_operand_boundaries_keep_primary_refusals(
+    repo: Path, outside_dir: Path, command_template: str
+):
+    """Defect class: preserving quoted operand boundaries allows primary paths, embedded primary paths, or unquoted word-splitting args (#2506 F11)."""
+    command = command_template.format(outside=str(outside_dir), primary=str(repo), parent=str(repo.parent))
+    result = _bash(repo, command, cwd=repo)
+    assert result.returncode == 2, result.stderr
+    assert "unresolved_executable_word" in result.stderr

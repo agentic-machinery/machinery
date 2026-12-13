@@ -406,8 +406,10 @@ def write_tool_targets(tool_input: dict) -> list[str]:
 # target extraction — write-capable Bash
 # ---------------------------------------------------------------------------
 
+# Case-clause terminators: standard ``;;``, fallthrough ``;&``, and resume-testing ``;;&``.
+_CASE_TERMINATORS = frozenset({";;", ";&", ";;&"})
 # Control operators that separate one logical command from the next.
-_CONTROL_OPS = frozenset({"&&", "||", ";", ";;", "|", "|&", "&", "(", ")", "\n"})
+_CONTROL_OPS = frozenset({"&&", "||", ";", "|", "|&", "&", "(", ")", "\n"}) | _CASE_TERMINATORS
 
 # ``>&`` duplicates a descriptor only for a numeric operand (or closes it for
 # ``-``); otherwise it opens a file. ``<>`` opens read-write and can create.
@@ -582,9 +584,21 @@ _LITERAL_SENTINELS = {"$": "", "`": "", "~": "", "=": "", "<": ""
 # undecoded literal text, and ``_expand_word`` marks its value unknown there.
 _ANSI_C_OPENER = "\ue007"
 # A ``$`` inside double quotes: Bash still expands variables there without
-# word-splitting the resulting value (#2506).
+# word-splitting or globbing the resulting value (#2506).
 _QUOTED_DOLLAR = "\ue008"
-_UNMASK = str.maketrans({**{v: k for k, v in _LITERAL_SENTINELS.items()}, _ANSI_C_OPENER: "$", _QUOTED_DOLLAR: "$"})
+# Quote- or backslash-protected glob/brace metacharacters stay literal through
+# shlex and expansion so quoted paths with ``[...]``, ``*``, ``?``, or ``{...}``
+# are not misread as active shell patterns (#2506).
+_PATTERN_SENTINELS = {"*": "\ue009", "?": "\ue00a", "[": "\ue00b", "]": "\ue00c", "{": "\ue00d", "}": "\ue00e"}
+_MASK_PATTERN = str.maketrans(_PATTERN_SENTINELS)
+_UNMASK = str.maketrans(
+    {
+        **{v: k for k, v in _LITERAL_SENTINELS.items()},
+        **{v: k for k, v in _PATTERN_SENTINELS.items()},
+        _ANSI_C_OPENER: "$",
+        _QUOTED_DOLLAR: "$",
+    }
+)
 
 # Shared shell_shlex.split_operator_run separates punctuation runs before
 # this guard tracks scopes and redirections.
@@ -652,24 +666,42 @@ def _strip_shell_comments(command: str) -> str:
 
 
 def _mask_quoted_literals(command: str) -> str:
-    """Preserve quote- or backslash-protected expansion and redirect characters.
+    """Preserve quote- or backslash-protected expansion, redirect, and pattern characters.
 
-    Inside single quotes expansion characters are literal; inside double quotes
-    ``~`` and ``=`` are literal (``$`` and backtick still expand). Redirect
-    characters are literal inside either quote style or after a backslash.
-    An unquoted ``$'`` opener keeps its ``$`` as ``_ANSI_C_OPENER``, so the span
-    is never read as a ``$NAME`` reference to its first characters (#10633).
+    Inside single quotes expansion and pattern characters are literal; inside double
+    quotes ``~``, ``=``, and pattern characters outside ``${...}`` are literal
+    (``$`` and backtick still expand). Redirect characters are literal inside either
+    quote style or after a backslash. An unquoted ``$'`` opener keeps its ``$`` as
+    ``_ANSI_C_OPENER``, so the span is never read as a ``$NAME`` reference to its
+    first characters (#10633).
     """
     out: list[str] = []
     in_single = False
     in_double = False
+    dq_param_depth = 0
     i = 0
     while i < len(command):
         char = command[i]
         if char == "\\" and not in_single and i + 1 < len(command):
             following = command[i + 1]
-            if following in "$`<>&" or (not in_double and following in "~="):
+            if in_double:
+                if following in "$`<>&":
+                    out.append(_LITERAL_SENTINELS[following])
+                    i += 2
+                    continue
+                if following in '"\\':
+                    out.extend((char, following))
+                    i += 2
+                    continue
+                # Inside double quotes, backslash before any other character is literal;
+                # keep it and let the next iteration mask ``following`` as double-quoted.
+                out.append(char)
+                i += 1
+                continue
+            if following in "$`<>&~=":
                 out.append(_LITERAL_SENTINELS[following])
+            elif following in _PATTERN_SENTINELS:
+                out.append(_PATTERN_SENTINELS[following])
             else:
                 out.extend((char, following))
             i += 2
@@ -682,8 +714,14 @@ def _mask_quoted_literals(command: str) -> str:
             char = _ANSI_C_OPENER
         elif char == "$" and in_double:
             char = _QUOTED_DOLLAR
+        elif in_double and char == "{" and (dq_param_depth > 0 or (out and out[-1] == _QUOTED_DOLLAR)):
+            dq_param_depth += 1
+        elif in_double and dq_param_depth > 0 and char == "}":
+            dq_param_depth -= 1
         elif char in _LITERAL_SENTINELS and (in_single or (in_double and char in "~=<>&")):
             char = _LITERAL_SENTINELS[char]
+        elif char in _PATTERN_SENTINELS and (in_single or (in_double and dq_param_depth == 0)):
+            char = _PATTERN_SENTINELS[char]
         out.append(char)
         i += 1
     return "".join(out)
@@ -800,6 +838,23 @@ def _preprocess_write_guard_command(command: str) -> str:
     return _shell_shlex._expose_backtick_bodies(_shell_shlex.strip_shell_comments(visible))
 
 
+def _split_guard_operators(token: str) -> list[str]:
+    """Split an operator run, keeping Bash case terminators ``;&`` and ``;;&`` intact (#2506)."""
+    parts = split_operator_run(token)
+    if len(parts) < 2 or "&" not in parts:
+        return parts
+    merged: list[str] = []
+    i = 0
+    while i < len(parts):
+        if i + 1 < len(parts) and parts[i] in (";", ";;") and parts[i + 1] == "&":
+            merged.append(parts[i] + "&")
+            i += 2
+        else:
+            merged.append(parts[i])
+            i += 1
+    return merged
+
+
 def _tokenize(command: str) -> list[str]:
     """Quote-aware tokens with redirection/control operators kept separate.
 
@@ -830,7 +885,7 @@ def _tokenize(command: str) -> list[str]:
         # earlier `sed` invocation's `-i` flag and produce bogus write targets.
         lexer.whitespace = " \t"
         lexer.commenters = ""
-        return [part for token in lexer for part in split_operator_run(token)]
+        return [part for token in lexer for part in _split_guard_operators(token)]
     except RecursionError:
         # A nested executable form cannot be proven harmless after this limit.
         return ["tee", "$__UNDECIDABLE_SHELL_PARSE__"]
@@ -903,6 +958,8 @@ class ShellWord(str):
     shell_redirect: bool
     unresolved_executable: str | None
     split_value: str | None
+    active_pattern: bool | None
+    active_path_glob: bool | None
 
     def __new__(
         cls,
@@ -910,6 +967,9 @@ class ShellWord(str):
         unresolved_at: Optional[int] = None,  # noqa: UP045 - Python 3.9 parser
         raw: Optional[str] = None,  # noqa: UP045 - Python 3.9 parser
         shell_redirect: bool = False,
+        *,
+        active_pattern: bool | None = None,
+        active_path_glob: bool | None = None,
     ) -> ShellWord:
         word = super().__new__(cls, text)
         word.unresolved_at = unresolved_at
@@ -919,12 +979,23 @@ class ShellWord(str):
         word.shell_redirect = shell_redirect
         word.unresolved_executable = None
         word.split_value = None
+        word.active_pattern = active_pattern
+        word.active_path_glob = active_path_glob
         return word
 
     def tail(self, start: int) -> ShellWord:
         """``self[start:]`` keeping the unresolved offset (``-C<path>`` form)."""
         at = self.unresolved_at
-        return ShellWord(str(self)[start:], None if at is None else max(0, at - start), self.raw)
+        tail_text = str(self)[start:]
+        return ShellWord(
+            tail_text,
+            None if at is None else max(0, at - start),
+            self.raw,
+            active_pattern=False if self.active_pattern is False else (_PATTERN_RE.search(tail_text) is not None),
+            active_path_glob=False
+            if self.active_path_glob is False
+            else (_PATH_GLOB_RE.search(tail_text) is not None),
+        )
 
 
 class ShellSegment(list):
@@ -983,13 +1054,20 @@ def _expand_word(token: str, lookup: Lookup, quoted_lookup: Lookup | None = None
         if not user:
             home = lookup("HOME")
             if home is None:
-                return ShellWord(raw, 0, raw, shell_redirect=shell_redirect)
-            out.append(home)
+                return ShellWord(
+                    raw,
+                    0,
+                    raw,
+                    shell_redirect=shell_redirect,
+                    active_pattern=_PATTERN_RE.search(token) is not None,
+                    active_path_glob=_PATH_GLOB_RE.search(token) is not None,
+                )
+            out.append(home.translate(_MASK_PATTERN))
             i = end
         elif re.fullmatch(r"[A-Za-z0-9._-]+", user):
             home = os.path.expanduser(token[:end])
             if home != token[:end]:  # unknown user: bash keeps ~user literal
-                out.append(home)
+                out.append(home.translate(_MASK_PATTERN))
                 i = end
     while i < len(token):
         char = token[i]
@@ -1002,14 +1080,31 @@ def _expand_word(token: str, lookup: Lookup, quoted_lookup: Lookup | None = None
                 match = None
                 value = None
             if match is None or value is None:
-                prefix = "".join(out).translate(_UNMASK)
-                return ShellWord(prefix + token[i:].translate(_UNMASK), len(prefix), raw, shell_redirect=shell_redirect)
-            out.append(value)
+                masked_prefix = "".join(out)
+                prefix = masked_prefix.translate(_UNMASK)
+                masked_all = masked_prefix + token[i:]
+                return ShellWord(
+                    prefix + token[i:].translate(_UNMASK),
+                    len(prefix),
+                    raw,
+                    shell_redirect=shell_redirect,
+                    active_pattern=_PATTERN_RE.search(masked_all) is not None,
+                    active_path_glob=_PATH_GLOB_RE.search(masked_all) is not None,
+                )
+            out.append(value.translate(_MASK_PATTERN) if char == _QUOTED_DOLLAR else value)
             i = match.end()
             continue
         out.append(char)
         i += 1
-    return ShellWord("".join(out).translate(_UNMASK), None, raw, shell_redirect=shell_redirect)
+    masked = "".join(out)
+    return ShellWord(
+        masked.translate(_UNMASK),
+        None,
+        raw,
+        shell_redirect=shell_redirect,
+        active_pattern=_PATTERN_RE.search(masked) is not None,
+        active_path_glob=_PATH_GLOB_RE.search(masked) is not None,
+    )
 
 
 class _Expander:
@@ -1110,7 +1205,7 @@ class _Expander:
 
     def _forget_leading_names(self, tokens: list[str]) -> None:
         for tok in tokens:
-            match = _LEADING_NAME_RE.match(tok)
+            match = _LEADING_NAME_RE.match(tok.translate(_UNMASK))
             if match:
                 self._forget(match.group(1))
 
@@ -1155,7 +1250,7 @@ class _Expander:
                 self.frames[-1] = "case:body"
             else:
                 self.poisoned = True
-        elif op == ";;" and self.frames and self.frames[-1] == "case:body":
+        elif op in _CASE_TERMINATORS and self.frames and self.frames[-1] == "case:body":
             self.frames[-1] = "case:pattern"
 
     def _strip_reserved(self, tokens: list[str]) -> tuple[list[str], str]:
@@ -1250,7 +1345,7 @@ class _Expander:
                 expanded is not None
                 and expanded.unresolved_at is None
                 and expanded.startswith("/")
-                and _PATTERN_RE.search(expanded) is None
+                and not _has_active_pattern(expanded)
             ):
                 # A resolved absolute path runs an external binary in a child process;
                 # it cannot invoke a shell builtin or mutate parent shell variables (#2506).
@@ -1490,8 +1585,21 @@ _PATH_WRAPPERS = frozenset({"env", "nice", "nohup", "stdbuf", "sudo", "time", "t
 
 # A pathname pattern (``*``, ``?``, ``[...]``) or a brace expansion (``{a,b}``, ``{1..3}``).
 _PATTERN_RE = re.compile(r"[*?]|\[[^\]]*\]|\{[^}]*(?:,|\.\.)[^}]*\}")
+_PATH_GLOB_RE = re.compile(r"[*?\[\]{}]")
 # A raw (unexpanded) command word whose name the expansion decides.
 _DYNAMIC_NAME_RE = re.compile(rf"[\${_QUOTED_DOLLAR}`*?]|\[[^\]]*\]|\{{[^}}]*(?:,|\.\.)[^}}]*\}}")
+
+
+def _has_active_pattern(word: str) -> bool:
+    """Whether ``word`` holds unquoted glob or brace pattern syntax (#2506)."""
+    flag = getattr(word, "active_pattern", None)
+    return flag if flag is not None else _PATTERN_RE.search(str(word)) is not None
+
+
+def _has_active_path_glob(word: str) -> bool:
+    """Whether ``word`` holds unquoted path glob/brace characters (#2506)."""
+    flag = getattr(word, "active_path_glob", None)
+    return flag if flag is not None else _PATH_GLOB_RE.search(str(word)) is not None
 
 
 def _unclassifiable(word: str) -> bool:
@@ -1506,7 +1614,7 @@ def _unclassifiable(word: str) -> bool:
         getattr(word, "unresolved_at", None) is not None
         or not word
         or word == "-"
-        or _PATTERN_RE.search(word) is not None
+        or _has_active_pattern(word)
     )
 
 
@@ -2528,7 +2636,7 @@ def _unresolved_exec_token(segment: list[str]) -> str | None:
     cmd_word = segment[walk.index]
     if getattr(cmd_word, "unresolved_at", None) is not None:
         return _unresolved_token(cmd_word)
-    if _PATTERN_RE.search(str(cmd_word)) is not None:
+    if _has_active_pattern(cmd_word):
         return str(cmd_word)
     raw = cmd_word.raw if isinstance(cmd_word, ShellWord) else ""
     if not str(cmd_word) and raw and walk.index + 1 < len(segment):
@@ -2588,29 +2696,30 @@ def _unresolved_exec_args(args: list[str], exec_token: str) -> list[ShellWord]:
     for candidate in raw_candidates:
         words: list[str] = [candidate]
         cand_text = str(candidate)
+        cand_active_pattern = getattr(candidate, "active_pattern", None)
+        cand_active_glob = getattr(candidate, "active_path_glob", None)
         for match in _EMBEDDED_ABS_PATH_RE.finditer(cand_text):
+            at_start = match.start(1) == 0
             words.append(
                 ShellWord(
                     match.group(1),
                     0 if getattr(candidate, "unresolved_at", None) is not None else None,
                     getattr(candidate, "raw", cand_text),
+                    active_pattern=cand_active_pattern if at_start else None,
+                    active_path_glob=cand_active_glob if at_start else None,
                 )
-            )
-        if any(char in " \t\n" for char in cand_text):
-            words.extend(
-                ShellWord(
-                    part,
-                    0 if getattr(candidate, "unresolved_at", None) is not None else None,
-                    getattr(candidate, "raw", cand_text),
-                )
-                for part in re.split(r"[ \t\n]+", cand_text)
-                if part
             )
         for item in words:
             if not str(item) or (not options_done and str(item) == "-"):
                 continue
             word = (
-                ShellWord(str(item), item.unresolved_at, item.raw)
+                ShellWord(
+                    str(item),
+                    item.unresolved_at,
+                    item.raw,
+                    active_pattern=item.active_pattern,
+                    active_path_glob=item.active_path_glob,
+                )
                 if isinstance(item, ShellWord)
                 else ShellWord(str(item))
             )
@@ -3778,7 +3887,7 @@ def _bash_path_decision(word: str, base: str, wc, main_root: Path) -> object:
     reason = getattr(word, "decision_reason", None)
     if reason is not None:
         return _UndecidableWrite(reason, "Use a literal target and a known working directory.")
-    if re.search(r"[*?\[\]{}]", word):
+    if _has_active_path_glob(word):
         parts = Path(word).parts
         first = next(i for i, part in enumerate(parts) if re.search(r"[*?\[\]{}]", part))
         prefix = Path(*parts[:first]) if first else Path(".")
