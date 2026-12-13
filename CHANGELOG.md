@@ -9,6 +9,22 @@ this file.
 
 ## [Unreleased]
 
+<a id="v0.1.122"></a>
+## [0.1.122] - 2026-12-13
+
+### Added
+
+- Add bounded page fact checks to verify_run (#2640) ([#2674](https://github.com/agentic-machinery/machinery/pull/2674))
+
+### Fixed
+
+- Mint CTO recall from the full handoff on an empty stream ([#2679](https://github.com/agentic-machinery/machinery/pull/2679))
+- Give native Codex a 500,000-token usable window ([#2680](https://github.com/agentic-machinery/machinery/pull/2680))
+- Preserve plain CTO handoff facts after named bullets ([#2683](https://github.com/agentic-machinery/machinery/pull/2683))
+- Reject nonphysical Claude launcher paths in CTO readiness ([#2684](https://github.com/agentic-machinery/machinery/pull/2684))
+- Keep historical ledger decoding off the refresh path ([#2686](https://github.com/agentic-machinery/machinery/pull/2686))
+- Preserve age findings during verified CTO recovery (#2682) ([#2685](https://github.com/agentic-machinery/machinery/pull/2685))
+
 <a id="v0.1.121"></a>
 ## [0.1.121] - 2026-12-13
 
@@ -2879,7 +2895,8 @@ First release: the machinery extracted from learn-ukrainian as the installable `
 - Rollover confirms replacement bindings without a self-answered quiz. ([#65](https://github.com/learn-ukrainian/machinery/pull/65))
 - Deploy derives release identity from packaged bytes. ([#145](https://github.com/learn-ukrainian/machinery/pull/145))
 
-[Unreleased]: https://github.com/agentic-machinery/machinery/compare/v0.1.121...HEAD
+[Unreleased]: https://github.com/agentic-machinery/machinery/compare/v0.1.122...HEAD
+[0.1.122]: https://github.com/agentic-machinery/machinery/compare/v0.1.121...v0.1.122
 [0.1.121]: https://github.com/agentic-machinery/machinery/compare/v0.1.120...v0.1.121
 [0.1.120]: https://github.com/agentic-machinery/machinery/compare/v0.1.119...v0.1.120
 [0.1.119]: https://github.com/agentic-machinery/machinery/compare/v0.1.118...v0.1.119
