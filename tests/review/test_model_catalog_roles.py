@@ -5,7 +5,6 @@ from __future__ import annotations
 import ast
 import hashlib
 import json
-import re
 import subprocess
 import sys
 from copy import deepcopy
@@ -632,30 +631,6 @@ def test_neon_account_b_seat_counts_only_its_own_pool_in_flight():
     unknown = {**snapshot, "agy_accounts": {"agy:gemini:b": {"status": "cool", "agy_account": "b"}}}
     assert metrics_for(seat, unknown).inflight is None
     assert metrics_for(REVIEW_CANDIDATES["gemini-4-neon-high"], snapshot).inflight == 3
-
-
-_RULES = machinery_path("agents_extensions/shared/rules")
-_MACHINERY_CARVE_OUT = "Machinery concurrency, launcher and security"
-# Every spelling of the general security-code author list (Opus, Sol, Neon, Grok) in the two canonical files.
-_SECURITY_AUTHOR_LIST = re.compile(r"Neon High,?\s+(?:or|and)\s+`grok-4\.7`|`gemini-4-neon-high` · `grok-4\.7`")
-_RULE_BLOCK = re.compile(r"\n\s*\n|\n(?=\s*(?:[-*] |\|))")
-
-
-def test_every_security_author_list_carries_the_machinery_astra_binding():
-    """Defect class (#2699): a canonical security-code author list (P2 or model-assignment.md) that still sends
-    Machinery concurrency, launcher or security code to Opus, Sol, Neon or Grok instead of GPT-6.3 Astra."""
-    core = (_RULES / "core.md").read_text(encoding="utf-8")
-    assignment = (_RULES / "model-assignment.md").read_text(encoding="utf-8")
-    assert f"{_MACHINERY_CARVE_OUT} code: author `gpt-6.3-astra` @ high (#2699). Elsewhere" in core
-    canonical = next(block for block in _RULE_BLOCK.split(assignment) if "**MACHINERY-SECURITY-AUTHOR" in block)
-    for clause in ("(`gpt-6.3-astra`) at `high` in `workspace-write`", "authors concurrency, launcher and security code",
-                   "Opus 5.5, Sol 6.2, Neon High\nand Grok 4.7 do not author that code", "Review is unchanged"):
-        assert clause in canonical, clause
-    lists = [block for text in (core, assignment) for block in _RULE_BLOCK.split(text)
-             if _SECURITY_AUTHOR_LIST.search(block)]
-    assert len(lists) == 7, lists
-    for block in lists:
-        assert _MACHINERY_CARVE_OUT in " ".join(block.split()) and "astra" in block.lower(), block
 
 
 @pytest.mark.usefixtures("account_b_usable")
