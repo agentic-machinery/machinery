@@ -2943,7 +2943,6 @@ def test_trap_coproc_primary_write_bypass_refused(repo: Path, command: str, expe
         pytest.param("A=$(echo 1) $UNSET AGENTS.md", "primary", "$UNSET", id="prefix-cmd-subst-before-unresolved-exec"),
         pytest.param("A=1 < <(echo 1) $UNSET AGENTS.md", "primary", "$UNSET", id="prefix-proc-subst-before-unresolved-exec"),
         pytest.param('CMD="tee <primary>/AGENTS.md"; $CMD', "dispatch", "$CMD", id="word-split-var-exec"),
-        pytest.param('$(cd /tmp; echo "tee AGENTS.md")', "primary", "$(...)", id="cmd-subst-child-cd-exec"),
         pytest.param("$(cat /tmp/cmd)", "dispatch", "$(...)", id="cmd-subst-indeterminate-stdout-exec"),
         pytest.param("echo <primary>/AGENTS.md | xargs $UNSET", "dispatch", "$UNSET", id="xargs-unresolved-exec"),
         pytest.param("find . -exec $UNSET {} \\;", "primary", "$UNSET", id="find-exec-unresolved-exec"),
@@ -3084,6 +3083,37 @@ def test_issue_2506_non_primary_and_shell_syntax_controls_allowed(repo: Path, co
     cwd = repo if where == "primary" else repo / ".worktrees/dispatch/claude/task-1"
     result = _bash(repo, command, cwd=cwd)
     assert result.returncode == 0, result.stderr
+
+
+def test_issue_2506_cmd_subst_trailing_operand_uses_outer_cwd(repo: Path):
+    """Defect class: a trailing relative operand after an executable-position command substitution with child cd resolves in the child cwd instead of the outer cwd (#2506)."""
+    command = "$(cd /tmp; echo tee) AGENTS.md"
+    targets = hook.bash_write_targets(command, cwd=str(repo), main_root=repo)
+    assert targets
+    first = targets[0]
+    assert str(first) == "AGENTS.md"
+    assert getattr(first, "base", None) == str(repo)
+    assert getattr(first, "unresolved_executable", None) == "$(...)"
+
+    result = _bash(repo, command, cwd=repo)
+    assert result.returncode == 2, result.stderr
+    assert "unresolved_executable_word" in result.stderr
+    assert "$(...)" in result.stderr
+    assert "AGENTS.md" in result.stderr
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        pytest.param('S=""; case "${S:=AGENTS.md}" in *) echo x > "$S" ;; esac', id="quoted-param-assign-in-case"),
+        pytest.param('S=/tmp/safe; case "$((S=0))" in *) echo x > "$S" ;; esac', id="quoted-arith-assign-in-case"),
+    ],
+)
+def test_issue_2506_case_selector_quoted_assignment_invalidates_binding(repo: Path, command: str):
+    """Defect class: a double-quoted parameter or arithmetic assignment in a case selector preserves a stale safe binding (#2506)."""
+    result = _bash(repo, command, cwd=repo)
+    assert result.returncode == 2, result.stderr
+    assert "unresolved_shell_variable" in result.stderr
 
 
 def test_issue_2506_unresolved_executable_agy_payload_denies_with_variable_name(repo: Path):

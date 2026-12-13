@@ -856,8 +856,16 @@ _TOKEN_VAR_REF_RE = re.compile(rf"[\${_QUOTED_DOLLAR}](?:([A-Za-z_][A-Za-z0-9_]*
 _ASSIGN_RE = re.compile(r"([A-Za-z_][A-Za-z0-9_]*)(\[[^\]]*\])?(\+?)=", re.DOTALL)
 # The identifier a token starts with when an operator or the end follows it.
 _LEADING_NAME_RE = re.compile(r"([A-Za-z_][A-Za-z0-9_]*)(?=$|[ \t\n=+\[\-*/%<>^|&!,:])")
-# ``${NAME=x}`` / ``${NAME:=x}`` assign as a side effect of expanding.
-_ASSIGNING_EXPANSION_RE = re.compile(rf"[\${_QUOTED_DOLLAR}]\{{([A-Za-z_][A-Za-z0-9_]*):?=")
+_MASKED_EQ = _LITERAL_SENTINELS["="]
+# ``${NAME=x}`` / ``${NAME:=x}`` (including masked ``=`` inside double quotes) assign as a side effect of expanding.
+_ASSIGNING_EXPANSION_RE = re.compile(
+    rf"[\${_QUOTED_DOLLAR}]\{{([A-Za-z_][A-Za-z0-9_]*)(?:\[[^\]]*\])?:?[={_MASKED_EQ}]"
+)
+# Assignment and increment operators inside double-quoted arithmetic expansions (``"$((...))"`` / ``"$[...]"``).
+_ARITH_ASSIGN_RE = re.compile(
+    r"(?:\+\+|--)\s*([A-Za-z_][A-Za-z0-9_]*)|"
+    r"([A-Za-z_][A-Za-z0-9_]*)(?:\[[^\]]*\])?\s*(?:\+\+|--|(?:[+\-*/%&|^]|<<|>>)?=(?!=))"
+)
 _WHITESPACE_RE = re.compile(r"[ \t\n]")
 
 # Builtins whose ``NAME=value`` operands assign in the current shell.
@@ -1114,6 +1122,9 @@ class _Expander:
     def _expand(self, token: str, *, eval_arg: bool = False) -> ShellWord:
         for match in _ASSIGNING_EXPANSION_RE.finditer(token):
             self._forget(match.group(1))
+        if "$((" in token or f"{_QUOTED_DOLLAR}((" in token or "$[" in token or f"{_QUOTED_DOLLAR}[" in token:
+            for arith_match in _ARITH_ASSIGN_RE.finditer(token.translate(_UNMASK)):
+                self._forget(arith_match.group(1) or arith_match.group(2))
         # A quoted command string may contain spaces. Other uses of such a
         # binding are undecidable because unquoted expansion may word-split.
         lookup = (
