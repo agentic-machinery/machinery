@@ -870,6 +870,20 @@ def build(tree: Tree, inputs: Tree | CommitInputs | None = None, *, workspace: b
                 if not isinstance(groups_for_event, list):
                     raise Invalid("missing mandatory hook event")
                 for hook in requirement["hooks"]:
+                    if (
+                        config == native_configs["codex"]
+                        and requirement["path"] == ["hooks", "SessionEnd"]
+                        and hook["command"] == f"{NATIVE_HOOK_DECLARATION} codex-release-thread-lease"
+                    ):
+                        # Upgrade the previous release's timeout before matching the mandatory hook.
+                        for candidate, candidate_mode in _native_hook_entries(groups_for_event):
+                            timeout = candidate.get("timeout")
+                            if (
+                                candidate_mode == "codex-release-thread-lease"
+                                and type(timeout) is int
+                                and timeout == 5
+                            ):
+                                candidate["timeout"] = hook["timeout"]
                     if not any(isinstance(group, dict)
                                and {k: v for k, v in group.items() if k != "hooks"} == requirement["group"]
                                and group.get("enabled", True) is True and group.get("disabled", False) is False
