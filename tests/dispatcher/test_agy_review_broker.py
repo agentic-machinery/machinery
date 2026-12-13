@@ -172,6 +172,19 @@ def test_broker_wait_refuses_unowned_stale_or_unsealed_reply(author, monkeypatch
     assert json.loads(capsys.readouterr().out) == {"error": reason, "content_included": False}
 
 
+def test_broker_refuses_resolver_state_error_without_exposing_traceback(author, monkeypatch, capsys):
+    """Defect class: a resolver state failure escapes the host's typed refusal boundary."""
+    author.resolve.side_effect = closeout_cli.CloseoutStateError("resolver state unavailable")
+    launch = Mock(side_effect=AssertionError("a refused review reached dispatch"))
+    monkeypatch.setattr(cli, "_dispatch", launch)
+
+    assert _host_request(monkeypatch, "review-dispatch", author.request) == 3
+    output = capsys.readouterr()
+    assert json.loads(output.out) == {"error": "relay_review_resolution_unavailable", "content_included": False}
+    assert not output.err
+    launch.assert_not_called()
+
+
 @pytest.mark.usefixtures("configured_roots")
 def test_broker_dispatch_reaches_direct_budget_gate_before_launch(author, tmp_path, monkeypatch, capsys):
     """Defect class: the host path launches a review without the direct dispatcher's budget admission."""

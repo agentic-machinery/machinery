@@ -1072,21 +1072,38 @@ def _account_with_review_broker(task: str, account: str, worktree: Path | None, 
     scratch = env.get("LU_TASK_SCRATCH")
     if not scratch or not Path(scratch).is_absolute():
         raise Refused("agy_review_scratch_unbound")
-    with TemporaryDirectory(prefix="agy-review-", dir=scratch) as directory:
+    process: subprocess.Popen[bytes] | None = None
+    cancel_signal: int | None = None
+
+    def cancel(signum, _frame):
+        nonlocal cancel_signal
+        if cancel_signal is None:
+            cancel_signal = signum
+            if process is not None:
+                # Ending bwrap also ends its PID namespace. Let the launcher reap it and close the broker.
+                process.kill()
+
+    with contextlib.ExitStack() as cleanup:
+        for signum in (signal.SIGTERM, signal.SIGINT):
+            cleanup.callback(signal.signal, signum, signal.signal(signum, cancel))
+        directory = cleanup.enter_context(TemporaryDirectory(prefix="agy-review-", dir=scratch))
         path = Path(directory) / "broker.sock"
         broker = write_boundary._Broker(None, path, agy_review=(task, nonce))
-        try:
-            env[write_boundary.AGY_REVIEW_BROKER_ENV] = str(path)
-            entry = argv.index("--")
-            argv[entry:entry] = ["--ro-bind", directory, directory]
-            # The broker checks the kernel peer PID against the one launch it serves. Publish that PID before
-            # accepting any requests. The provider inherits the launcher's process group and standard streams.
-            with broker.state:
-                process = subprocess.Popen(argv, env=env, pass_fds=tuple(descriptors))  # nosemgrep: python.lang.security.audit.dangerous-subprocess-use-audit
+        cleanup.callback(broker.cleanup)
+        env[write_boundary.AGY_REVIEW_BROKER_ENV] = str(path)
+        entry = argv.index("--")
+        argv[entry:entry] = ["--ro-bind", directory, directory]
+        # Publish only this launch's PID to the broker. Keep cancellation during Popen from admitting a request.
+        with broker.state:
+            if cancel_signal is not None:
+                return 128 + cancel_signal
+            process = subprocess.Popen(argv, env=env, pass_fds=tuple(descriptors))  # nosemgrep: python.lang.security.audit.dangerous-subprocess-use-audit
+            if cancel_signal is None:
                 broker.agy_process = process
-            return process.wait()
-        finally:
-            broker.cleanup()
+            else:
+                process.kill()
+        returncode = process.wait()
+    return 128 + cancel_signal if cancel_signal is not None else returncode
 
 
 def bind_inputs(paths: list[str], *, repo_root: Path, keep_bytes: bool = False) -> list[dict]:

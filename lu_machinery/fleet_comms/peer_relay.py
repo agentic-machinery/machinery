@@ -485,9 +485,12 @@ def _resolve_local_dispatch(request: Mapping[str, Any], record: Mapping[str, Any
     from lu_machinery.dispatcher import cli
     from lu_machinery.review import closeout_cli
 
-    code, receipt = closeout_cli.resolve_placed_pr(
-        repo, repository, pr, head, _review_author(request, record), {**request, "domain": request["profile"]},
-    )
+    try:
+        code, receipt = closeout_cli.resolve_placed_pr(
+            repo, repository, pr, head, _review_author(request, record), {**request, "domain": request["profile"]},
+        )
+    except closeout_cli.CloseoutStateError:
+        raise Refused("relay_review_resolution_unavailable") from None
     selected = receipt.get("selected")
     if code or not isinstance(selected, dict) or not isinstance(invocation := selected.get("invocation"), str):
         raise Refused("relay_review_resolution_unavailable")
