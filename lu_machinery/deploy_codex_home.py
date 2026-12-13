@@ -42,8 +42,10 @@ PROFILE_ROLES = {
     "sol_red_team_high": ("gpt-6.2-sol", "high", "read-only"),
     "sol_ukrainian_content_high": ("gpt-6.2-sol", "high", "workspace-write"),
     "sol_advisor_high": ("gpt-6.2-sol", "high", "read-only"),
+    "astra_advisor_high": ("gpt-6.3-astra", "high", "read-only"),
+    "astra_coder_high": ("gpt-6.3-astra", "high", "workspace-write"),
 }
-SUPERSEDED_PROFILES = ("astra_worker_low", "astra_red_team_high", "astra_advisor_high")
+SUPERSEDED_PROFILES = ("astra_worker_low", "astra_red_team_high")
 ROOT_SETTINGS = {key: value for key, value in EXPECTED.items() if key != "agents"}
 
 
@@ -151,6 +153,8 @@ def source_assets(root: Path) -> dict[str, bytes]:
         elif not data.strip():
             raise DeployError("source AGENTS.md is empty")
         assets[path.relative_to(root).as_posix()] = data
+    if ("agents/astra_advisor_high.toml" in assets) != ("agents/astra_coder_high.toml" in assets):
+        raise DeployError("source must supply the Astra advisor and coder together")
     return assets
 
 
@@ -173,7 +177,11 @@ def atomic_write(path: Path, data: bytes, mode: int = 0o600) -> None:
 def deploy(source: Path, home: Path, *, dry_run: bool = False, check: bool = False) -> int:
     home = safe_path(home)
     assets = source_assets(safe_path(source))
-    superseded = [name for name in SUPERSEDED_PROFILES if safe_path(home / "agents" / f"{name}.toml").exists()]
+    # Only a validated replacement can take over the legacy advisor name.
+    retired: tuple[str, ...] = SUPERSEDED_PROFILES
+    if "agents/astra_advisor_high.toml" not in assets:
+        retired = (*retired, "astra_advisor_high")
+    superseded = [name for name in retired if safe_path(home / "agents" / f"{name}.toml").exists()]
     if superseded:
         for name in superseded:
             print(f"agents/{name}.toml: superseded profile remains active")

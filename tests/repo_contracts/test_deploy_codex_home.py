@@ -103,7 +103,7 @@ def test_read_only_clean_install(source):
     assert snapshot(home) == before
 
 
-@pytest.mark.parametrize("name", deployer.SUPERSEDED_PROFILES)
+@pytest.mark.parametrize("name", ["astra_worker_low", "astra_red_team_high"])
 def test_superseded_profiles_must_be_retired_before_deployment(source, name):
     home = source.parent / "home"
     agents = home / "agents"
@@ -123,6 +123,32 @@ def test_superseded_profiles_must_be_retired_before_deployment(source, name):
     old.rename(backup / old.name)
     assert deployer.deploy(source, home) == 0
     assert (backup / old.name).read_text() == "existing managed profile\n"
+
+
+def test_legacy_source_cannot_silently_leave_a_superseded_advisor_active(source):
+    home = source.parent / "home"
+    for role in ("advisor", "coder"):
+        (source / f"agents/astra_{role}_high.toml").unlink()
+    assert deployer.deploy(source, home) == 0
+    assert len(list((home / "agents").glob("*.toml"))) == 8
+    assert deployer.deploy(source, home, check=True) == 0
+
+    advisor = home / "agents/astra_advisor_high.toml"
+    advisor.write_text('model = "gpt-6.2-astra"\n')
+    before = snapshot(home)
+    assert deployer.deploy(source, home, check=True) == 1
+    with pytest.raises(deployer.DeployError, match="superseded profiles"):
+        deployer.deploy(source, home)
+    assert snapshot(home) == before
+
+
+@pytest.mark.parametrize("missing", ["astra_advisor_high", "astra_coder_high"])
+def test_incomplete_astra_pair_cannot_partially_upgrade_home(source, missing):
+    home = source.parent / "home"
+    (source / f"agents/{missing}.toml").unlink()
+    with pytest.raises(deployer.DeployError, match="advisor and coder together"):
+        deployer.deploy(source, home)
+    assert not home.exists()
 
 
 @pytest.mark.parametrize(
@@ -263,10 +289,25 @@ def test_role_matrix_cannot_be_swapped(source, name, field):
     assert not home.exists()
 
 
+def test_swapped_astra_names_cannot_overwrite_existing_home(source):
+    home = source.parent / "home"
+    assert deployer.deploy(source, home) == 0
+    before = snapshot(home)
+    advisor = source / "agents/astra_advisor_high.toml"
+    advisor.write_text(advisor.read_text().replace("astra_advisor_high", "astra_coder_high"))
+    with pytest.raises(deployer.DeployError, match="name must match"):
+        deployer.deploy(source, home)
+    assert snapshot(home) == before
+
+
 @pytest.mark.usefixtures("configured_roots")
 def test_canonical_cli_deploy_preserves_config_and_replays(tmp_path):
+    """A managed advisor upgrade must keep a private original and preserve other roles and settings."""
     home = tmp_path / "home"
-    home.mkdir()
+    (home / "agents").mkdir(parents=True)
+    advisor = home / "agents/astra_advisor_high.toml"
+    legacy = b'name = "astra_advisor_high"\nmodel = "gpt-6.2-astra"\nsandbox_mode = "read-only"\n'
+    advisor.write_bytes(legacy)
     sentinel = (
         '# sentinel comment\n[features.multi_agent_v2]\nenabled = true\n'
         'tool_namespace = "agents"\n'
@@ -275,8 +316,16 @@ def test_canonical_cli_deploy_preserves_config_and_replays(tmp_path):
     )
     (home / "config.toml").write_text(sentinel)
     cli = [sys.executable, str(Path(deployer.__file__)), "--codex-home", str(home)]
+    before = snapshot(home)
+    drift = subprocess.run([*cli, "--check"], capture_output=True, text=True, timeout=60)
+    assert drift.returncode == 1
+    assert "agents/astra_advisor_high.toml: drift" in drift.stdout
+    assert snapshot(home) == before
     result = subprocess.run(cli, capture_output=True, text=True, check=True, timeout=60)
     assert "agents/sol_advisor_high.toml: changed" in result.stdout
+    (backup,) = (home / ".deploy-backups").glob("*/agents/astra_advisor_high.toml")
+    assert backup.read_bytes() == legacy
+    assert stat.S_IMODE(backup.stat().st_mode) == 0o600
     config = tomllib.loads((home / "config.toml").read_text())
     assert config["model"] == "gpt-6.1-terra"
     assert config["model_reasoning_effort"] == "high"
@@ -289,6 +338,8 @@ def test_canonical_cli_deploy_preserves_config_and_replays(tmp_path):
     assert '# sentinel comment\n' in (home / "config.toml").read_text()
     assert '"xhigh" # nested sentinel\n' in (home / "config.toml").read_text()
     expected = {
+        "astra_advisor_high": ("gpt-6.3-astra", "high", "read-only"),
+        "astra_coder_high": ("gpt-6.3-astra", "high", "workspace-write"),
         "terra_coder_high": ("gpt-6.1-terra", "high", "workspace-write"),
         "sol_advisor_high": (CURRENT_SOL, "high", "read-only"),
         "sol_coder_high": (CURRENT_SOL, "high", "workspace-write"),
@@ -298,8 +349,10 @@ def test_canonical_cli_deploy_preserves_config_and_replays(tmp_path):
         "luna_explorer_high": ("gpt-6-luna", "high", "read-only"),
         "luna_explorer_medium": ("gpt-6-luna", "medium", "read-only"),
     }
+    assert {path.stem for path in (home / "agents").glob("*.toml")} == expected.keys()
     for name, role in expected.items():
         profile = tomllib.loads((home / f"agents/{name}.toml").read_text())
+        assert profile["name"] == name
         assert tuple(profile[k] for k in ("model", "model_reasoning_effort", "sandbox_mode")) == role
     before = snapshot(home)
     for args in (cli, [*cli, "--check"]):
