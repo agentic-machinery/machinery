@@ -145,7 +145,7 @@ def model_id(model: str) -> str | None:
     from lu_machinery.agent_runtime.model_pause import _newest_claude
     from lu_machinery.review.model_catalog import canonical_model_id
 
-    alias = model.strip().casefold().split("[", 1)[0]
+    alias = model.strip().casefold().split("[", 1)[0].strip()
     if alias in {"haiku", "opus", "sonnet", "fable"}:
         return _newest_claude(alias)
     return canonical_model_id(model)
