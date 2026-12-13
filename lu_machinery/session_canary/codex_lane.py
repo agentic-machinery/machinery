@@ -6,7 +6,6 @@ from __future__ import annotations
 import argparse
 import json
 import os
-import re
 import sys
 from datetime import UTC, datetime
 from pathlib import Path
@@ -134,9 +133,6 @@ def cmd_score(args: argparse.Namespace) -> int:
     return score_rc
 
 
-_CTO_ITEM_ID = re.compile(r"\b[A-Z]+-\d+\b")
-
-
 def _read_canary_json(path: Path) -> object:
     return json_depth.loads(path.read_text(encoding="utf-8"), max_depth=32)
 
@@ -168,10 +164,10 @@ def _verify_cto_recall(args: argparse.Namespace, stream: str) -> None:
     for key, truth in by_id.items():
         if not isinstance(key, str) or not isinstance(truth, str):
             raise ValueError("CTO_CANARY_ARTIFACT_INVALID")
-        if key.startswith("next-") and sorted(_CTO_ITEM_ID.findall(str(answers.get(key, "")))) != sorted(
-            _CTO_ITEM_ID.findall(truth)
-        ):
-            raise ValueError("CTO_CANARY_CRITICAL_ID_MISMATCH")
+        if key.startswith(("next-", "workset-", "constraint-")):
+            recalled = _gl.CTO_ITEM_ID.findall(str(answers.get(key, "")))
+            if sorted(recalled) != sorted(_gl.CTO_ITEM_ID.findall(truth)):
+                raise ValueError("CTO_CANARY_CRITICAL_ID_MISMATCH")
 
 
 def _score_cto(args: argparse.Namespace) -> int:
@@ -249,6 +245,13 @@ def cmd_bootstrap(args: argparse.Namespace) -> int:
 
 def cmd_protocol(args: argparse.Namespace) -> int:
     stream = _stream_id(args)
+    if getattr(args, "state_lane", None) == "cto":
+        print(
+            f"CTO recall on {stream}: mint 10 anchors from the active DB handoff. "
+            "Continue only with 8/10 or better, exact IDs, an unchanged note, a clear tracker and allowed hydration. "
+            "On FAIL-HANDOFF signal handback. The supervisor owns lease close."
+        )
+        return 0
     print(
         f"""## Codex lane canary
 

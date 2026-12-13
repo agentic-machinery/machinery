@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
+import sys
 from pathlib import Path
 
 import pytest
@@ -67,25 +69,50 @@ def test_score_fail_handoff_closes_exact_lease_and_exits(
 def test_cto_canary_uses_db_lane_and_stops_without_closing_lease(
     tmp_path, monkeypatch, capsys, failure, reason,
 ):
-    """Defect class: successful fuzzy recall hides wrong identity, or a failing canary releases the CTO lease."""
+    """Empty lifecycle streams starve CTO recall, or fuzzy scores hide identity and lease failures."""
     selector = codex_lane.handoff_select
+    predecessor = "claude" if failure in ("tracker", "low-recall") else "codex"
+    destination = "codex" if predecessor == "claude" else "claude"
+    actions = "1. Reconcile C-301.\n2. Read C-302.\n3. Settle C-303."
+    statement = (
+        f"{actions}\nHandoff token: keeper-test-only\nPredecessor thread: synthetic-thread\n"
+        f"Stream generation: 7\nDestination provider: {destination}\n"
+        "Mode: CTO only, two workers at a time.\n"
+        "## Active working set\n"
+        "- Project#42 awaits review on the refreshed head.\n"
+        "- The export worker has an armed wait.\n"
+        "## Constraints\n"
+        "- No release until the integration check passes.\n"
+        "Parked: none\n"
+    )
+    pinned = failure == "wrong-note-id"
     note = {
-        "id": "C-300", "created_utc": "2026-12-12T10:00:00Z", "owner": "cto",
-        "statement": "1. Reconcile C-301.\n2. Read C-302.\n3. Settle C-303.",
+        "id": "C-300", "created_utc": "2026-12-12T10:00:00Z", "owner": f"{predecessor}-cto",
+        "lane": "cto", "kind": "handoff_note", "status": "open", "statement": actions if pinned else statement,
+        "done_when": "Successor verifies the active work and resumes.",
     }
-    lanes = []
-    monkeypatch.setattr(selector, "read_newest_handoff_note", lambda lane: lanes.append(lane) or note)
+    calls = []
+
+    def driver_state(cli, *args):
+        calls.append(args)
+        if args == ("list", "--lane", "cto", "--kind", "handoff_note", "--json"):
+            return [dict(note, statement="List preview only.")]
+        if args == ("show", "--", "C-300"):
+            return note
+        assert args == ("check", "--lane", "cto", "--json")
+        return [{"flag": "STALE"}] if failure == "tracker" else []
+
     monkeypatch.setattr(selector, "launcher_stream_id", lambda epic: "epic:10453" if epic == "epics" else "")
-    monkeypatch.setattr(selector, "load_stream_entries", lambda stream, **_: [
+    monkeypatch.setattr(selector, "load_stream_entries", lambda stream, **_: [] if not pinned else [
         {"type": "binding_order", "body": f"Binding order number {index}"} for index in range(1, 5)
     ] + [{"type": "negative_constraint", "body": "Respect the operator scope."}])
-    monkeypatch.setattr(selector, "_driver_state_cli", lambda: "test-driver-state")
-    monkeypatch.setattr(selector, "_read_driver_state", lambda cli, *args: [{"flag": "STALE"}] if failure == "tracker" else [])
+    monkeypatch.setenv(selector.DRIVER_STATE_CLI_ENV, sys.executable)
+    monkeypatch.setattr(selector, "_read_driver_state", driver_state)
     monkeypatch.setattr(
         codex_lane.shared_hydration, "build_hydration_capsule_with_retry",
         lambda stream, lane: ({"execution_allowed": failure != "hydration"}, 1),
     )
-    monkeypatch.setattr(diary, "try_stream_state_note", lambda *args, **kwargs: None)
+    monkeypatch.setattr(diary, "try_stream_state_note", lambda *a, **kw: pytest.fail("CTO stream write"))
     monkeypatch.setattr(codex_lane, "_close_exact_lease", lambda *_: pytest.fail("the canary closed a CTO lease"))
     monkeypatch.delenv("SESSION_STREAM_ID", raising=False)
     monkeypatch.setenv("SESSION_STREAM_AGENT", "codex")
@@ -93,28 +120,40 @@ def test_cto_canary_uses_db_lane_and_stops_without_closing_lease(
     common = ["--epic", "epics", "--lane", "cto", "--out-dir", str(directory)]
     base = ["--repo", str(tmp_path)]
     assert codex_lane.main([*base, "mint", *common]) == 0
-    assert lanes == ["cto"]
+    assert [call[0] for call in calls] == ["list", "show"]
     assert codex_lane.main([*base, "questions", *common]) == 0
     assert json.loads((directory / "questions.json").read_text())["handoff-note-id"]
     facts = json.loads((directory / "facts.json").read_text())
     answers = {fact["id"]: fact["a"] for fact in facts}
+    meta = json.loads((directory / "mint_meta.json").read_text())
+    assert meta["handoff_sha256"] == hashlib.sha256(note["statement"].encode()).hexdigest()
+    assert len(answers) == len(set(answers.values())) == 10
+    if not pinned:
+        assert {
+            "CTO only, two workers at a time.", "Project#42 awaits review on the refreshed head.",
+            "The export worker has an armed wait.", "No release until the integration check passes.",
+        } <= set(answers.values())
     if failure == "wrong-note-id":
         answers["handoff-note-id"] = "C-301"
     elif failure == "low-recall":
-        for key in [key for key in answers if key.startswith(("bind-", "workset-"))][:3]:
+        for key in ("workset-2", "constraint-1", "constraint-2"):
             answers[key] = "wrong"
+    elif not failure:
+        answers.pop("constraint-1")
+        answers.pop("constraint-2")
     path = tmp_path / "answers.json"
     path.write_text(json.dumps(answers))
     result = codex_lane.main([*base, "score", *common, "--answers", str(path), "--model", "gpt-6.3-astra"])
     output = capsys.readouterr().out
-    assert lanes == (["cto"] if failure == "low-recall" else ["cto", "cto"])
+    assert sum(call[0] == "show" for call in calls) == (1 if failure == "low-recall" else 2)
+    assert sum(call[0] == "check" for call in calls) == int(failure in ("", "tracker", "hydration"))
     verdict = json.loads((directory / "last_verdict.json").read_text())
     if failure:
         assert result == 2 and f"FAIL-HANDOFF ({reason})" in output
         assert verdict["verdict"] == "FAIL-HANDOFF"
         assert "continue the current driver" not in output
     else:
-        assert result == 0 and "continue the current driver" in output
+        assert result == 0 and "SCORE 8/10" in output and "continue the current driver" in output
         assert verdict["verdict"] == "PASS"
 
 
