@@ -127,7 +127,7 @@ def test_cto_canary_uses_db_lane_and_stops_without_closing_lease(
         rows = [] if not failure else [_finding("STALE"), _finding("OVERDUE")]
         if failure == "tracker":
             rows.append(_finding("UNOWNED"))
-        return subprocess.CompletedProcess(command, 3 if rows else 0, json.dumps(rows).encode())
+        return subprocess.CompletedProcess(command, 3 if rows else 0, json.dumps(rows), "")
 
     task = _live_task()
 
@@ -235,14 +235,14 @@ def test_tracker_keeps_every_age_finding_on_success(tmp_path, monkeypatch, capsy
         (3, [_finding("DONE_WITHOUT_EVIDENCE"), _finding("STALE")]), (3, [_finding("UNKNOWN")]),
         (3, [{"flag": "STALE"}]), (3, [dict(_finding("STALE"), lane="other")]),
         (3, [dict(_finding("STALE"), id="")]), (3, [dict(_finding("STALE"), owner=42)]),
-        (3, [None]), (0, {}), (0, None), (3, b"["),
-        (3, b'[{"id":"C-1234","lane":"cto","owner":"example","flag":"UNOWNED","flag":"STALE"}]'),
+        (3, [None]), (0, {}), (0, None), (3, "["),
+        (3, '[{"id":"C-1234","lane":"cto","owner":"example","flag":"UNOWNED","flag":"STALE"}]'),
     ],
 )
 def test_tracker_refuses_inconsistent_exit_unknown_or_malformed_rows(monkeypatch, code, payload):
     monkeypatch.setenv("LU_DRIVER_STATE_CLI", sys.executable)
-    raw = payload if isinstance(payload, bytes) else json.dumps(payload).encode()
-    monkeypatch.setattr(subprocess, "run", lambda cmd, **kw: subprocess.CompletedProcess(cmd, code, raw))
+    raw = payload if isinstance(payload, str) else json.dumps(payload)
+    monkeypatch.setattr(subprocess, "run", lambda cmd, **kw: subprocess.CompletedProcess(cmd, code, raw, ""))
     with pytest.raises(ValueError, match="CTO_CANARY_TRACKER_UNVERIFIED"):
         codex_lane._check_cto_tracker()
 

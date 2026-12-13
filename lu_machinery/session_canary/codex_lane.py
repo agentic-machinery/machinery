@@ -8,7 +8,6 @@ import http.client
 import json
 import os
 import re
-import subprocess
 import sys
 from collections import Counter
 from datetime import UTC, datetime
@@ -177,17 +176,18 @@ def _verify_cto_recall(args: argparse.Namespace, stream: str) -> None:
 def _check_cto_tracker() -> None:
     """Only check uses exit 3 for a successful read with findings."""
     from lu_machinery.common.github_client import loads_strict_json
+    from lu_machinery.orchestration.process_identity import run_command
 
     cli = handoff_select._driver_state_cli()
     if not cli:
         raise ValueError("CTO_CANARY_TRACKER_UNVERIFIED")
     try:
-        result = subprocess.run(
-            [cli, "check", "--lane", "cto", "--json"], capture_output=True,
-            timeout=handoff_select.DRIVER_STATE_TIMEOUT_SECONDS, check=False,
+        result = run_command(
+            [cli, "check", "--lane", "cto", "--json"], cwd=Path.cwd(),
+            timeout_s=handoff_select.DRIVER_STATE_TIMEOUT_SECONDS,
         )
         rows = loads_strict_json(result.stdout, max_depth=2)
-    except (OSError, ValueError, RecursionError, subprocess.TimeoutExpired) as exc:
+    except (OSError, ValueError, RecursionError) as exc:
         raise ValueError("CTO_CANARY_TRACKER_UNVERIFIED") from exc
     if not isinstance(rows, list) or result.returncode != (3 if rows else 0):
         raise ValueError("CTO_CANARY_TRACKER_UNVERIFIED")
