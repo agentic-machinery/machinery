@@ -9,6 +9,7 @@ is preserved. Before dispatch, load the served core and task:driver rules via
 `/api/rules?scope=core&format=markdown` and `/api/rules?scope=task:driver&format=markdown`
 (offline: `_load-via-api.md`) and `model-assignment.md` from the installed shared rules.
 Use the launcher-exported `$LEARN_UKRAINIAN_PYTHON` and session scratch.
+Before relying on a provider for a start or handoff, run `"$LEARN_UKRAINIAN_PYTHON" -IB -m lu_machinery.orchestration.cto_start_probe --provider codex` (or `--provider claude`) in the configured host launch environment. The JSON verdict covers read-only startup checks. Exit 0 means ready, 3 means a check could not establish readiness, and 2 means invalid usage.
 For Codex, require the verified SessionStart banner, official native ID, trusted
 `native_codex_cto` profile and current stream lease. Stop on gate or hydration refusal.
 

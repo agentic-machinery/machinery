@@ -58,15 +58,8 @@ print(toml_basic_string("\n\n".join((sys.stdin.read(), role, pinned))))
   LC_CODEX_DEVELOPER_INSTRUCTIONS_READY=1
 }
 
-launcher_codex_cto_preflight() {
-  local account_home
-  LC_CODEX_CANONICAL_ROOT="$LC_DURABLE_HELPER_ROOT"
-  launcher_codex_assert_primary_on_main
-  export PROJECT_DIR="$LC_SESSION_ROOT"
-  # shellcheck source=scripts/lib/profile_resolver.sh
-  source "$LC_MACHINERY_DIR/lib/profile_resolver.sh"
-  if ! resolve_context_profile native_codex_cto "$LC_MODEL" cto \
-    || [ "${LEARN_UKRAINIAN_TRUSTED:-0}" != 1 ] \
+launcher_codex_cto_config() {
+  if [ "${LEARN_UKRAINIAN_TRUSTED:-0}" != 1 ] \
     || ! [[ "${LEARN_UKRAINIAN_AUTO_COMPACT_CAPACITY_TOKENS:-}" =~ ^[1-9][0-9]*$ ]]; then
     launcher_error 'CTO_CODEX_PROFILE_UNTRUSTED: a trusted native CTO context profile is required.'
     return 3
@@ -80,14 +73,10 @@ launcher_codex_cto_preflight() {
     -c 'service_tier="default"'
     --enable code_mode --enable hooks
   )
-  export CODEX_SESSION=1
-  LC_AUTH_SOURCE='codex-cli-oauth'
-  LC_DRIVER_LEASE_ENABLED=1
-  if [ "$LC_DRY_RUN" = 1 ]; then
-    launcher_codex_cto_instructions || return 3
-    printf '%s\n' 'LAUNCHER_DRY_RUN=1: would verify the selected Codex subscription and native hook trust'
-    return 0
-  fi
+}
+
+launcher_codex_cto_account_check() {
+  local account_home
   LC_CTO_CODEX_BINARY="$(type -P -- codex)" || {
     launcher_error 'CTO_CODEX_CLI_UNAVAILABLE: native Codex is required.'
     return 3
@@ -104,7 +93,28 @@ except (CodexAccountRefused, CtoCodexRefused) as exc:
     raise SystemExit(str(exc))
 ' "$LC_CTO_ACCOUNT" "$LC_SESSION_ROOT")" || return 3
   export CODEX_HOME="$account_home"
-  launcher_codex_cto_verify_native || return 3
+}
+
+launcher_codex_cto_preflight() {
+  LC_CODEX_CANONICAL_ROOT="$LC_DURABLE_HELPER_ROOT"
+  launcher_codex_assert_primary_on_main
+  export PROJECT_DIR="$LC_SESSION_ROOT"
+  # shellcheck source=scripts/lib/profile_resolver.sh
+  source "$LC_MACHINERY_DIR/lib/profile_resolver.sh"
+  if ! resolve_context_profile native_codex_cto "$LC_MODEL" cto; then
+    launcher_error 'CTO_CODEX_PROFILE_UNTRUSTED: a trusted native CTO context profile is required.'
+    return 3
+  fi
+  launcher_codex_cto_config || return 3
+  export CODEX_SESSION=1
+  LC_AUTH_SOURCE='codex-cli-oauth'
+  LC_DRIVER_LEASE_ENABLED=1
+  if [ "$LC_DRY_RUN" = 1 ]; then
+    launcher_codex_cto_instructions || return 3
+    printf '%s\n' 'LAUNCHER_DRY_RUN=1: would verify the selected Codex subscription and native hook trust'
+    return 0
+  fi
+  launcher_codex_cto_account_check && launcher_codex_cto_verify_native || return 3
   # shellcheck source=scripts/lib/session_supervisor.sh
   source "$LC_MACHINERY_DIR/lib/session_supervisor.sh"
   # shellcheck disable=SC2034 # The supervisor checks this before replay.

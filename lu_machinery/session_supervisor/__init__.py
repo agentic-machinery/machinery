@@ -78,9 +78,11 @@ class SupervisorError(ValueError):
 _CTO_CHECKOUT_TEMPLATE = "44dedafd91b354e31b9fcd8a4948518b57dc9f41cce9f34fd02e5cae36157280"
 _CTO_WORKSPACE_TEMPLATE = "e64182413ab76da9e542aac358f4bc1eb5d9e6f3d15fea325c6a64b1e403157c"
 _CTO_PROVIDER_WORKSPACE_TEMPLATE = "01cd12e8314b4ab25a71da18f3e0a3a449bc1941d0b0e010e587eab1c6c783d2"
+_CTO_START_PROBE_TEMPLATE = "27b891cefeee6f18b670c9af81d1f26834d14c211765c321b16caf4a6c4f718f"
 _CTO_PACKAGE_WRAPPER = Path(__file__).resolve().parents[1] / "start-claude-cto.sh"
 _CODEX_CTO_PACKAGE_WRAPPER = _CTO_PACKAGE_WRAPPER.with_name("start-codex-cto.sh")
 _MAX_CTO_ROLE_BYTES = 16_384
+_MAX_CTO_WRAPPER_BYTES = 65_536
 
 
 def _has_git_marker(directory: str) -> bool:
@@ -90,6 +92,72 @@ def _has_git_marker(directory: str) -> bool:
     except FileNotFoundError:
         return False
     return True
+
+
+def _parse_cto_wrapper(source: bytes) -> tuple[str, dict[str, str]]:
+    if not source.startswith(b"#!/usr/bin/env bash\n"):
+        raise ValueError("unsupported wrapper interpreter")
+    text = source.decode("utf-8")
+    # Bash uses LF for line boundaries and space/tab for indentation.
+    # Reject other whitespace and C0/C1 controls before discarding comments
+    # or normalizing policy, so executable bytes cannot disappear in a pin.
+    if re.search(r"[\x00-\x08\x0b-\x1f\x7f-\x9f]|[^\S \t\n]", text):
+        raise ValueError("unsupported wrapper separator or control")
+    normalized: list[str] = []
+    policy: dict[str, str] = {}
+    # A policy value is one literal: Bash expands an unquoted ~ after = or after any
+    # : in an assignment, where shlex keeps it, so no ~ is admitted anywhere.
+    for line in text.split("\n"):
+        line = line.strip(" \t")
+        if not line or line.startswith("#"):
+            continue
+        match = re.fullmatch(
+            r"(REPO|CFG|LAUNCHER|CODEX_LAUNCHER|CODEX_ENABLED|CODEX_ACCOUNT|SELECTOR_PROFILE|MODEL|EFFORT|KICK)=(.*)",
+            line,
+        )
+        if match:
+            key, value = match.groups()
+            lexer = shlex.shlex(value, posix=True, punctuation_chars=";&|<>()")
+            lexer.whitespace_split = True
+            lexer.commenters = ""
+            tokens = list(lexer)
+            if key in policy or len(tokens) != 1 or any(c in value for c in "~$`\\\n\0"):
+                raise ValueError("nonliteral policy")
+            policy[key] = tokens[0]
+            line = key + "=<source-policy>"
+        if line.startswith('if [ "$ACCT" = b ]; then DIR='):
+            directories = re.fullmatch(r'if \[ "\$ACCT" = b \]; then DIR=([^;]+); else DIR=([^;]+); fi', line)
+            if directories is None:
+                raise ValueError("unsupported selection")
+            for key, value in zip(("ACCOUNT_B", "ACCOUNT_A"), directories.groups(), strict=True):
+                lexer = shlex.shlex(value, posix=True, punctuation_chars=";&|<>()")
+                lexer.whitespace_split = True
+                lexer.commenters = ""
+                tokens = list(lexer)
+                if key in policy or len(tokens) != 1 or any(c in value for c in "~$`\\\n\0"):
+                    raise ValueError("nonliteral selection policy")
+                policy[key] = tokens[0]
+            line = re.sub(r"DIR=[^;]+", "DIR=<source-policy>", line)
+        normalized.append(line)
+    # This binds executable statements, quoting, order and selector grammar.
+    template = hashlib.sha256("\n".join(normalized).encode()).hexdigest()
+    return template, policy
+
+
+def cto_start_policy(wrapper: Path) -> dict[str, str]:
+    """Read the rendered provider-aware workspace policy without running the wrapper."""
+    parent = os.open(wrapper.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
+    try:
+        with os.fdopen(safe_open_below(parent, wrapper.name, os.O_RDONLY), "rb") as handle:
+            source = handle.read(_MAX_CTO_WRAPPER_BYTES + 1)
+    finally:
+        os.close(parent)
+    if len(source) > _MAX_CTO_WRAPPER_BYTES:
+        raise ValueError("workspace template exceeds its read bound")
+    template, policy = _parse_cto_wrapper(source)
+    if template not in {_CTO_PROVIDER_WORKSPACE_TEMPLATE, _CTO_START_PROBE_TEMPLATE}:
+        raise ValueError("unsupported provider-aware workspace template")
+    return policy
 
 
 def cto_wrapper_signature(wrapper: Path, root: Path, entrypoint: Path, args: list[str]) -> str:
@@ -103,53 +171,11 @@ def cto_wrapper_signature(wrapper: Path, root: Path, entrypoint: Path, args: lis
     """
     try:
         source = wrapper.read_bytes()
-        if not source.startswith(b"#!/usr/bin/env bash\n"):
-            raise ValueError("unsupported wrapper interpreter")
-        text = source.decode("utf-8")
-        # Bash uses LF for line boundaries and space/tab for indentation.
-        # Reject other whitespace and C0/C1 controls before discarding comments
-        # or normalizing policy, so executable bytes cannot disappear in a pin.
-        if re.search(r"[\x00-\x08\x0b-\x1f\x7f-\x9f]|[^\S \t\n]", text):
-            raise ValueError("unsupported wrapper separator or control")
-        normalized: list[str] = []
-        policy: dict[str, str] = {}
-        # A policy value is one literal: Bash expands an unquoted ~ after = or after any
-        # : in an assignment, where shlex keeps it, so no ~ is admitted anywhere.
-        for line in text.split("\n"):
-            line = line.strip(" \t")
-            if not line or line.startswith("#"):
-                continue
-            match = re.fullmatch(
-                r"(REPO|CFG|LAUNCHER|CODEX_LAUNCHER|CODEX_ENABLED|CODEX_ACCOUNT|SELECTOR_PROFILE|MODEL|EFFORT|KICK)=(.*)",
-                line,
-            )
-            if match:
-                key, value = match.groups()
-                lexer = shlex.shlex(value, posix=True, punctuation_chars=";&|<>()")
-                lexer.whitespace_split = True
-                lexer.commenters = ""
-                tokens = list(lexer)
-                if key in policy or len(tokens) != 1 or any(c in value for c in "~$`\\\n\0"):
-                    raise ValueError("nonliteral policy")
-                policy[key] = tokens[0]
-                line = key + "=<source-policy>"
-            if line.startswith('if [ "$ACCT" = b ]; then DIR='):
-                directories = re.fullmatch(r'if \[ "\$ACCT" = b \]; then DIR=([^;]+); else DIR=([^;]+); fi', line)
-                if directories is None:
-                    raise ValueError("unsupported selection")
-                for value in directories.groups():
-                    lexer = shlex.shlex(value, posix=True, punctuation_chars=";&|<>()")
-                    lexer.whitespace_split = True
-                    lexer.commenters = ""
-                    if len(list(lexer)) != 1 or any(c in value for c in "~$`\\\n\0"):
-                        raise ValueError("nonliteral selection policy")
-                line = re.sub(r"DIR=[^;]+", "DIR=<source-policy>", line)
-            normalized.append(line)
-        # This binds executable statements, quoting, order and selector grammar.
-        template = hashlib.sha256("\n".join(normalized).encode()).hexdigest()
+        template, policy = _parse_cto_wrapper(source)
         workspace = os.environ.get("LC_WORKSPACE_ROOT", "")
         allowed_templates = (
-            {_CTO_WORKSPACE_TEMPLATE, _CTO_PROVIDER_WORKSPACE_TEMPLATE} if workspace else {_CTO_CHECKOUT_TEMPLATE}
+            {_CTO_WORKSPACE_TEMPLATE, _CTO_PROVIDER_WORKSPACE_TEMPLATE, _CTO_START_PROBE_TEMPLATE}
+            if workspace else {_CTO_CHECKOUT_TEMPLATE}
         )
         if template not in allowed_templates:
             raise ValueError("unsupported wrapper template")
@@ -174,7 +200,7 @@ def cto_wrapper_signature(wrapper: Path, root: Path, entrypoint: Path, args: lis
                 or (not native_codex and entrypoint != _CTO_PACKAGE_WRAPPER)
             ):
                 raise ValueError("unsupported workspace intent")
-            if template == _CTO_PROVIDER_WORKSPACE_TEMPLATE:
+            if template in {_CTO_PROVIDER_WORKSPACE_TEMPLATE, _CTO_START_PROBE_TEMPLATE}:
                 from lu_machinery.agent_runtime.codex_accounts import CODEX_SUBSCRIPTION_ACCOUNTS
 
                 if (
@@ -184,7 +210,7 @@ def cto_wrapper_signature(wrapper: Path, root: Path, entrypoint: Path, args: lis
                 ):
                     raise ValueError("unsupported Codex selector policy")
             if native_codex:
-                if template != _CTO_PROVIDER_WORKSPACE_TEMPLATE or policy["CODEX_ENABLED"] != "1":
+                if template == _CTO_WORKSPACE_TEMPLATE or policy["CODEX_ENABLED"] != "1":
                     raise ValueError("Codex selector is unavailable")
                 if (
                     entrypoint.resolve(strict=True) != entrypoint or not os.access(entrypoint, os.X_OK)
