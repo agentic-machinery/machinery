@@ -26,7 +26,7 @@ import urllib.error
 import urllib.request
 import uuid
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
-from contextlib import ExitStack, closing, contextmanager
+from contextlib import ExitStack, closing, contextmanager, suppress
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
@@ -4792,9 +4792,65 @@ def _check_legacy_claude_account(cfg: Path, expected_account: str) -> None:
         raise ValueError("CTO_DESIGNATION_LEGACY_ACCOUNT_INVALID")
 
 
-def _write_cto_designation_atomic(cfg: Path, record: Mapping[str, Any], *, create_only: bool = False) -> None:
-    """Atomically write ``cto-designation.v1.json`` with mode 0600 inside symlink-free ``cfg``."""
-    from lu_machinery.common.safe_unit_install import InstallError, open_unit_dir, write_unit
+def _assert_active_cto_source_lease_in_authority(
+    connection: sqlite3.Connection,
+    *,
+    stream: str,
+    source_generation: int,
+    source_lease_digest: str,
+    expected_provider: str,
+) -> None:
+    """Verify the exact active CTO source lease inside Monitor's SQLite BEGIN IMMEDIATE fence."""
+    from lu_machinery.session_streams.model import parse_timestamp
+    from lu_machinery.session_streams.store import SessionStreamStore
+    from lu_machinery.session_supervisor.remote import lease_digest
+
+    row = connection.execute(
+        "SELECT lease.*, session.state AS session_state FROM stream_leases AS lease "
+        "JOIN sessions AS session ON session.stream_id = lease.stream_id AND session.session_id = lease.session_id "
+        "WHERE lease.stream_id = ?",
+        (stream,),
+    ).fetchone()
+    if row is None or row["state"] != "active" or row["session_state"] not in {"open", "rolling"}:
+        raise ValueError("CTO_DESIGNATION_SOURCE_LEASE_UNVERIFIED")
+    lease = SessionStreamStore._lease_from_row(row)
+    if parse_timestamp(lease.expires_at) <= utc_now():
+        raise ValueError("CTO_DESIGNATION_SOURCE_LEASE_UNVERIFIED")
+    if lease.generation != source_generation or lease_digest(lease) != source_lease_digest:
+        raise ValueError("CTO_DESIGNATION_STALE_GENERATION")
+    _assert_monitor_holder_matches_provider(
+        {
+            "holder": {
+                "agent": lease.holder.agent,
+                "harness": lease.holder.harness,
+                "task_id": lease.holder.task_id,
+            }
+        },
+        expected_provider,
+    )
+
+
+def _write_cto_designation_atomic(
+    cfg: Path,
+    record: Mapping[str, Any],
+    *,
+    create_only: bool = False,
+    source_fence: tuple[Path, str, int, str, str] | None = None,
+) -> None:
+    """Atomically write ``cto-designation.v1.json`` with mode 0600 inside symlink-free ``cfg``.
+
+    When ``source_fence`` is supplied (``state_root, stream, source_generation,
+    source_lease_digest, expected_provider``), the payload is staged and fsynced first,
+    then the final lease check and atomic ``os.replace`` execute inside Monitor's SQLite
+    ``BEGIN IMMEDIATE`` transaction so no exact-envelope Monitor release (current or
+    prior release) can commit between them.
+    """
+    from lu_machinery.common.safe_unit_install import InstallError, open_unit_dir
+    from lu_machinery.session_streams.db import (
+        DEFAULT_RELATIVE_DATABASE,
+        SessionStreamDatabase,
+        SessionStreamDatabaseError,
+    )
     from lu_machinery.session_supervisor import CTO_DESIGNATION_FILENAME
 
     try:
@@ -4803,6 +4859,8 @@ def _write_cto_designation_atomic(cfg: Path, record: Mapping[str, Any], *, creat
         raise ValueError("CTO_DESIGNATION_UNSAFE_FILE") from exc
     if dir_fd is None:
         raise ValueError("CTO_DESIGNATION_POLICY_UNVERIFIED")
+    temporary = f".{CTO_DESIGNATION_FILENAME}.{uuid.uuid4().hex[:16]}.tmp"
+    staged = False
     try:
         if create_only:
             try:
@@ -4815,10 +4873,69 @@ def _write_cto_designation_atomic(cfg: Path, record: Mapping[str, Any], *, creat
                 raise ValueError("CTO_DESIGNATION_ALREADY_EXISTS")
         payload = json.dumps(record, ensure_ascii=False, indent=2, sort_keys=True).encode("utf-8") + b"\n"
         try:
-            write_unit(dir_fd, CTO_DESIGNATION_FILENAME, payload, mode=0o600)
-        except (InstallError, OSError) as exc:
+            fd = os.open(
+                temporary,
+                os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0),
+                0o600,
+                dir_fd=dir_fd,
+            )
+            staged = True
+            with os.fdopen(fd, "wb") as handle:
+                handle.write(payload)
+                handle.flush()
+                os.fchmod(handle.fileno(), 0o600)
+                os.fsync(handle.fileno())
+        except OSError as exc:
             raise ValueError("CTO_DESIGNATION_WRITE_FAILED") from exc
+
+        if source_fence is None:
+            try:
+                os.replace(temporary, CTO_DESIGNATION_FILENAME, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
+                staged = False
+            except OSError as exc:
+                raise ValueError("CTO_DESIGNATION_WRITE_FAILED") from exc
+        else:
+            fence_state_root, stream, source_generation, source_lease_digest, expected_provider = source_fence
+            db_path = fence_state_root / DEFAULT_RELATIVE_DATABASE
+            db_parents = (
+                fence_state_root / ".agent",
+                fence_state_root / ".agent" / "session-streams",
+                fence_state_root / ".agent" / "session-streams" / "v1",
+                db_path,
+            )
+            if any(part.is_symlink() for part in db_parents) or not db_path.is_file():
+                raise ValueError("CTO_DESIGNATION_SOURCE_LEASE_UNVERIFIED")
+            try:
+                conn = SessionStreamDatabase(db_path).connect(now=utc_now())
+            except (SessionStreamDatabaseError, sqlite3.Error, OSError) as exc:
+                raise ValueError("CTO_DESIGNATION_SOURCE_LEASE_UNVERIFIED") from exc
+            try:
+                try:
+                    conn.execute("BEGIN IMMEDIATE")
+                except sqlite3.Error as exc:
+                    raise ValueError("CTO_DESIGNATION_SOURCE_LEASE_UNVERIFIED") from exc
+                _assert_active_cto_source_lease_in_authority(
+                    conn,
+                    stream=stream,
+                    source_generation=source_generation,
+                    source_lease_digest=source_lease_digest,
+                    expected_provider=expected_provider,
+                )
+                try:
+                    os.replace(temporary, CTO_DESIGNATION_FILENAME, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
+                    staged = False
+                except OSError as exc:
+                    raise ValueError("CTO_DESIGNATION_WRITE_FAILED") from exc
+            finally:
+                with suppress(sqlite3.Error):
+                    conn.execute("ROLLBACK")
+                conn.close()
+        with suppress(OSError):
+            os.fsync(dir_fd)
     finally:
+        if staged:
+            with suppress(FileNotFoundError):
+                os.unlink(temporary, dir_fd=dir_fd)
         os.close(dir_fd)
 
 
@@ -5212,39 +5329,6 @@ def _verify_bootstrap_incumbent_tuple(
     raise ValueError("CTO_DESIGNATION_INCUMBENT_UNVERIFIED")
 
 
-def _revalidate_active_cto_source_lease(
-    stream: str,
-    *,
-    source_generation: int,
-    source_lease_digest: str,
-    expected_provider: str,
-) -> None:
-    """Re-verify the exact active Monitor lease immediately before atomic designation commit."""
-    from lu_machinery.session_streams.model import parse_timestamp
-    from lu_machinery.session_supervisor.remote import RemoteEpicClient
-
-    try:
-        fresh_lease = RemoteEpicClient().stream(stream, digest_limit=0).get("lease")
-    except (OSError, RuntimeError, ValueError) as exc:
-        raise ValueError("CTO_DESIGNATION_SOURCE_LEASE_UNVERIFIED") from exc
-    if not isinstance(fresh_lease, dict) or fresh_lease.get("stream_id") != stream:
-        raise ValueError("CTO_DESIGNATION_SOURCE_LEASE_UNVERIFIED")
-    fresh_gen = fresh_lease.get("generation")
-    fresh_digest = fresh_lease.get("lease_digest")
-    fresh_state = fresh_lease.get("state")
-    if (
-        type(fresh_gen) is not int
-        or fresh_gen < 1
-        or not isinstance(fresh_digest, str)
-        or fresh_state != "active"
-        or parse_timestamp(fresh_lease["expires_at"]) <= utc_now()
-    ):
-        raise ValueError("CTO_DESIGNATION_SOURCE_LEASE_UNVERIFIED")
-    if fresh_gen != source_generation or fresh_digest != source_lease_digest:
-        raise ValueError("CTO_DESIGNATION_STALE_GENERATION")
-    _assert_monitor_holder_matches_provider(fresh_lease, expected_provider)
-
-
 def set_cto_designation(
     *,
     state_root: Path,
@@ -5388,13 +5472,12 @@ def set_cto_designation(
             }
             record["designation_digest"] = cto_designation_digest(record)
             validate_cto_designation_record(record, policy=policy, expected_stream=stream, check_enabled=True)
-            _revalidate_active_cto_source_lease(
-                stream,
-                source_generation=source_generation,
-                source_lease_digest=source_lease_digest,
-                expected_provider=target_provider,
+            _write_cto_designation_atomic(
+                cfg,
+                record,
+                create_only=True,
+                source_fence=(state_root, stream, source_generation, source_lease_digest, target_provider),
             )
-            _write_cto_designation_atomic(cfg, record, create_only=True)
             return record
 
         existing = read_cto_designation_file(cfg, policy=None, expected_stream=stream, check_enabled=False)
@@ -5463,14 +5546,15 @@ def set_cto_designation(
             }
             record["designation_digest"] = cto_designation_digest(record)
             validate_cto_designation_record(record, policy=policy, expected_stream=stream, check_enabled=True)
-            if live_state == "active":
-                _revalidate_active_cto_source_lease(
-                    stream,
-                    source_generation=source_generation,
-                    source_lease_digest=source_lease_digest,
-                    expected_provider=target_provider,
-                )
-            _write_cto_designation_atomic(cfg, record)
+            _write_cto_designation_atomic(
+                cfg,
+                record,
+                source_fence=(
+                    (state_root, stream, source_generation, source_lease_digest, target_provider)
+                    if live_state == "active"
+                    else None
+                ),
+            )
             return record
 
         # Ordinary live CAS from a confirmed seat to a different target tuple.
@@ -5542,13 +5626,11 @@ def set_cto_designation(
         }
         record["designation_digest"] = cto_designation_digest(record)
         validate_cto_designation_record(record, policy=policy, expected_stream=stream, check_enabled=True)
-        _revalidate_active_cto_source_lease(
-            stream,
-            source_generation=source_generation,
-            source_lease_digest=source_lease_digest,
-            expected_provider=existing["provider"],
+        _write_cto_designation_atomic(
+            cfg,
+            record,
+            source_fence=(state_root, stream, source_generation, source_lease_digest, existing["provider"]),
         )
-        _write_cto_designation_atomic(cfg, record)
         return record
 
 

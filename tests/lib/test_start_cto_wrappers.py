@@ -2770,3 +2770,115 @@ def test_direct_package_start_fences_lease_claim_with_cto_rollover_lock(tmp_path
         ok = subprocess.run(cmd, cwd=workspace, env=run_env, capture_output=True, text=True, check=False, timeout=30)
         assert ok.returncode == 0, f"direct package start failed:\n{ok.stdout}\n{ok.stderr}"
         assert lock_free_in_provider.read_text(encoding="utf-8").strip() == "free"
+
+
+def test_cto_superseded_wake_claim_releases_rollover_lock_and_closes_lease(tmp_path: Path) -> None:
+    """Defect class (F-cto-wake-cleanup-lock): a superseded supervisory wake returning a higher
+    Monitor generation while the CTO launcher holds .cto-rollover.lock deadlocking on lease cleanup."""
+    import fcntl
+
+    from lu_machinery.session_streams.db import SessionStreamDatabase
+    from lu_machinery.session_streams.model import LeaseHolder
+    from lu_machinery.session_streams.store import SessionStreamStore
+    from lu_machinery.session_supervisor import LaunchRole, SessionSupervisor
+    from lu_machinery.session_supervisor.remote import RemoteEpicClient
+
+    state = tmp_path / "state"
+    state.mkdir()
+    store = SessionStreamStore(SessionStreamDatabase(state / "monitor.sqlite"))
+
+    with epics_monitor_stub(store) as monitor_url:
+        # Advance EPICS_STREAM through generation 1 (claimed + closed) so the next claim gets generation 2.
+        seed_sup = SessionSupervisor(None, repo_root=tmp_path, remote=RemoteEpicClient(base=monitor_url))
+        gen1 = seed_sup.open_driver(
+            role=LaunchRole.DRIVER,
+            stream_id=EPICS_STREAM,
+            holder=LeaseHolder(
+                agent="claude",
+                harness="claude-code",
+                instance_id="intervening-gen1",
+                task_id="launcher-claude-cto",
+                process_id=os.getpid(),
+                host_id="fixture-host",
+            ),
+            lineage_id="lineage-gen1",
+            ttl_seconds=60,
+        )
+        assert gen1.generation == 1
+        assert seed_sup.close_driver(role=LaunchRole.DRIVER, lease=gen1) == "closed"
+
+        # Stage a thin lu_machinery package overlay so session_supervisor.sh resolves our fake
+        # inbox_watch.sh returning expected_generation=1 (superseded by Monitor's next generation=2).
+        fake_pkg = tmp_path / "overlay" / "lu_machinery"
+        fake_pkg.mkdir(parents=True)
+        (fake_pkg / "ai_agent_bridge").mkdir(parents=True)
+        pkg_root = machinery_path("lib/session_supervisor.sh").parents[1]
+        for child in pkg_root.iterdir():
+            if child.name == "ai_agent_bridge":
+                continue
+            (fake_pkg / child.name).symlink_to(child)
+        watcher = fake_pkg / "ai_agent_bridge" / "inbox_watch.sh"
+        watcher.write_text(
+            '#!/bin/sh\nprintf \'{"session_id":"wake-sess-1","generation":1}\\n\'\n',
+            encoding="utf-8",
+        )
+        watcher.chmod(0o755)
+
+        lock_path = state / ".agent" / "thread-rollovers" / ".cto-rollover.lock"
+        lock_path.parent.mkdir(parents=True, exist_ok=True)
+        primary = tmp_path / "primary"
+        primary.mkdir()
+        fixture_git(primary, "init")
+        fixture_git(primary, "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid",
+                    "commit", "--allow-empty", "-m", "init")
+        run_env = {
+            "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+            "HOME": str(tmp_path),
+            "LU_MONITOR_LOOPBACK": monitor_url,
+            "DELEGATE_MONITOR_API": monitor_url,
+            "SESSION_SUPERVISOR_WAKE_DELIVERY": "delivery-superseded-1",
+            "SESSION_SUPERVISOR_WAKE_STREAM": EPICS_STREAM,
+            "LC_CLAUDE_CTO_WORKSPACE": "1",
+        }
+        layout = _workspace_binding(tmp_path, state, primary, run_env)
+        site = layout.python.parent.parent / f"lib/python{sys.version_info.major}.{sys.version_info.minor}/site-packages"
+        (site / "lu_machinery").unlink()
+        (site / "lu_machinery").symlink_to(pkg_root, target_is_directory=True)
+        run_env["LU_PYTHON"] = str(layout.python)
+        run_env["LEARN_UKRAINIAN_PYTHON"] = str(layout.python)
+        code_root = pkg_root.parent
+        script = (
+            "set -euo pipefail\n"
+            f"PROJECT_CODE_ROOT={shlex.quote(str(code_root))}\n"
+            "PROJECT_PACKAGE=lu_machinery\n"
+            "SESSION_SUPERVISOR_PACKAGE=lu_machinery\n"
+            f"source {shlex.quote(str(pkg_root / 'lib' / 'project_interpreter.sh'))}\n"
+            f"source {shlex.quote(str(pkg_root / 'lib' / 'launcher_core.sh'))}\n"
+            f"source {shlex.quote(str(fake_pkg / 'lib' / 'session_supervisor.sh'))}\n"
+            f"exec {{LC_CTO_ROLLOVER_LOCK_FD}}>>{shlex.quote(str(lock_path))}\n"
+            'flock -w 5 "$LC_CTO_ROLLOVER_LOCK_FD"\n'
+            f"claim_session_supervisor_env {shlex.quote(EPICS_STREAM)} claude claude-code "
+            f"launcher-claude-cto wake-inst-1 {shlex.quote(str(primary))} start-claude-cto.sh epics\n"
+        )
+        proc = subprocess.run(
+            ["bash", "-c", script],
+            cwd=primary,
+            env=run_env,
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=15,
+        )
+        assert proc.returncode != 0, f"expected superseded wake refusal:\n{proc.stdout}\n{proc.stderr}"
+        assert "supervisory wake was superseded before the lease claim" in proc.stderr, proc.stderr
+
+        # The unexpected generation-2 lease MUST be cleanly closed in Monitor.
+        proj = store.lease_projection(EPICS_STREAM)
+        assert proj is not None
+        proj_lease, proj_state = proj
+        assert proj_lease.generation == 2 and proj_state == "released", proj
+
+        # .cto-rollover.lock MUST be free immediately after refusal.
+        with lock_path.open("a+", encoding="utf-8") as fh:
+            fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            fcntl.flock(fh.fileno(), fcntl.LOCK_UN)

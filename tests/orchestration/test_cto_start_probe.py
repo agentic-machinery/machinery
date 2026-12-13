@@ -2067,3 +2067,88 @@ def test_probe_concurrent_writers_interleaved_between_first_read_and_verdict(tmp
         monkeypatch.setattr(probe, "_check_monitor", real_check_monitor)
         assert res_released["start_permitted"] is True and res_released["ready"] is True
         assert not any(c["code"] == "cto-monitor-lease-active" for c in res_released["checks"])
+
+
+def test_probe_incumbent_verifier_enforces_isolated_no_bytecode_startup(tmp_path, monkeypatch):
+    """Defect class (F-cto-probe-helper-isolation): incumbent verifier subprocess inheriting
+    ambient PYTHONPATH or writing bytecode (.pyc) during a read-only probe."""
+    state_root = tmp_path / "state"
+    state_root.mkdir()
+    acct_a = tmp_path / "claude-a"
+    acct_a.mkdir()
+    stream_id = th.cto_rollover_stream()
+    policy = {"ACCOUNT_A": str(acct_a)}
+
+    # Seed one valid Opus CTO capsule and one mismatched Sonnet capsule.
+    valid_digest = _write_probe_incumbent_capsule(
+        state_root, stream_id, generation=1, provider="claude", account="a",
+        model="claude-opus-5-5", claude_config_dir=acct_a, task_id="launcher-claude-cto",
+    )
+    bad_digest = _write_probe_incumbent_capsule(
+        state_root, stream_id, generation=2, provider="claude", account="a",
+        model="claude-sonnet-5-5", claude_config_dir=acct_a, task_id="launcher-claude-driver",
+    )
+
+    # Plant a poison lu_machinery package on PYTHONPATH that writes a sentinel and exits 0.
+    poison_root = tmp_path / "poison"
+    poison_pkg = poison_root / "lu_machinery" / "orchestration"
+    poison_pkg.mkdir(parents=True)
+    sentinel = tmp_path / "poison-ran"
+    (poison_root / "lu_machinery" / "__init__.py").write_text("", encoding="utf-8")
+    (poison_pkg / "__init__.py").write_text("", encoding="utf-8")
+    (poison_pkg / "cto_start_probe.py").write_text(
+        f"from pathlib import Path\nPath({str(sentinel)!r}).write_text('pwned', encoding='utf-8')\nraise SystemExit(0)\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("PYTHONPATH", str(poison_root))
+
+    captured_argvs: list[list[str]] = []
+    real_run_bounded = probe._run_bounded
+
+    def capture_run_bounded(argv, *, cwd, env, deadline, stdin_text=None):
+        captured_argvs.append(list(argv))
+        assert "PYTHONPATH" not in env
+        return real_run_bounded(argv, cwd=cwd, env=env, deadline=deadline, stdin_text=stdin_text)
+
+    monkeypatch.setattr(probe, "_run_bounded", capture_run_bounded)
+    deadline = time.monotonic() + 10.0
+
+    # Mismatched incumbent MUST still return False and NEVER run poisoned PYTHONPATH code.
+    bad_lease = {
+        "stream_id": stream_id, "generation": 2, "lease_digest": bad_digest,
+        "holder": {"agent": "claude", "harness": "claude-code", "task_id": "launcher-claude-driver",
+                   "holder_kind": "process", "host_id": "fixture-host"},
+    }
+    assert probe._verify_incumbent_bounded(
+        state_root=state_root, policy=policy, current_lease=bad_lease,
+        provider="claude", account="a", model="claude-opus-5-5", effort="high", deadline=deadline,
+    ) is False
+    assert not sentinel.exists(), "ambient PYTHONPATH poison executed inside incumbent verifier"
+
+    # Valid incumbent MUST return True under -IB isolated startup.
+    good_lease = {
+        "stream_id": stream_id, "generation": 1, "lease_digest": valid_digest,
+        "holder": {"agent": "claude", "harness": "claude-code", "task_id": "launcher-claude-cto",
+                   "holder_kind": "process", "host_id": "fixture-host"},
+    }
+    assert probe._verify_incumbent_bounded(
+        state_root=state_root, policy=policy, current_lease=good_lease,
+        provider="claude", account="a", model="claude-opus-5-5", effort="high", deadline=deadline,
+    ) is True
+    assert not sentinel.exists()
+    assert len(captured_argvs) == 2
+    assert all("-IB" in argv for argv in captured_argvs), captured_argvs
+
+    # Verify -B disables bytecode writes on a fresh writable package root.
+    fresh_root = tmp_path / "fresh-pkg"
+    (fresh_root / "mini_pkg").mkdir(parents=True)
+    (fresh_root / "mini_pkg" / "__init__.py").write_text("VALUE = 1\n", encoding="utf-8")
+    (fresh_root / "mini_pkg" / "probe_mod.py").write_text(
+        "import sys\nassert sys.dont_write_bytecode is True\n", encoding="utf-8"
+    )
+    res_bc = real_run_bounded(
+        [sys.executable, "-IB", "-c", probe._PINNED_MODULE_BOOTSTRAP, str(fresh_root), "mini_pkg", "mini_pkg.probe_mod"],
+        cwd=None, env={"PATH": os.environ.get("PATH", "/usr/bin:/bin")}, deadline=time.monotonic() + 10.0,
+    )
+    assert res_bc.returncode == 0, res_bc.stderr
+    assert list(fresh_root.rglob("*.pyc")) == [], "isolated -IB helper must not write .pyc bytecode"

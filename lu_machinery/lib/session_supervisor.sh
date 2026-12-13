@@ -236,6 +236,9 @@ PY
   # Read/claim races can advance the stream between preflight and CAS. Never
   # start a provider for a generation beyond this event's one-successor budget.
   if [ -n "$expected_generation" ] && [ "${SESSION_STREAM_GENERATION:-}" != "$expected_generation" ]; then
+    if declare -F launcher_release_cto_rollover_lock >/dev/null 2>&1; then
+      launcher_release_cto_rollover_lock
+    fi
     project_python_run "$python_bin" -m "$SESSION_SUPERVISOR_PACKAGE.session_supervisor" close --role driver >/dev/null || true
     echo "Error: supervisory wake was superseded before the lease claim." >&2
     return 1

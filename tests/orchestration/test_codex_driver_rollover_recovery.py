@@ -28,6 +28,75 @@ from tests.orchestration.test_thread_handoff import sample_snapshot
 REPO = Path(__file__).resolve().parents[2]
 
 
+def _seed_monitor_db_lease(
+    state_root: Path,
+    *,
+    stream: str,
+    session_id: str,
+    lease_id: str,
+    generation: int,
+    fencing_token: int,
+    agent: str,
+    harness: str,
+    instance_id: str,
+    process_id: int,
+    task_id: str | None = None,
+    host_id: str | None = None,
+    heartbeat_at: str = "2026-11-02T20:20:00Z",
+    expires_at: str = "2026-11-03T12:00:00Z",
+    ttl_seconds: int = 900,
+) -> Path:
+    """Seed Monitor's authoritative SQLite store with one exact active stream lease."""
+    from lu_machinery.session_streams.db import DEFAULT_RELATIVE_DATABASE, SessionStreamDatabase
+
+    db_path = state_root / DEFAULT_RELATIVE_DATABASE
+    for suffix in ("", "-wal", "-shm"):
+        stale = Path(f"{db_path}{suffix}")
+        if stale.exists():
+            stale.unlink()
+    db_path.parent.mkdir(parents=True, exist_ok=True)
+    epic_num = int(stream.split(":")[1])
+    db = SessionStreamDatabase(db_path)
+    conn = db.connect()
+    try:
+        conn.execute("BEGIN IMMEDIATE")
+        conn.execute(
+            "INSERT INTO streams(stream_id, kind, epic_number, created_at) VALUES (?, 'epic', ?, ?)",
+            (stream, epic_num, heartbeat_at),
+        )
+        conn.execute(
+            "INSERT INTO sessions(session_id, stream_id, state, lineage_id, opened_at, updated_at, closed_at, state_version) "
+            "VALUES (?, ?, 'open', ?, ?, ?, NULL, 1)",
+            (session_id, stream, f"lineage-{generation}", heartbeat_at, heartbeat_at),
+        )
+        cur = conn.execute(
+            "INSERT INTO lease_events(stream_id, session_id, lease_id, generation, fencing_token, event_type, "
+            "holder_kind, holder_agent, holder_harness, holder_instance_id, holder_task_id, holder_process_id, "
+            "holder_host_id, ttl_seconds, ts, proof_json, reason) "
+            "VALUES (?, ?, ?, ?, ?, 'acquired', 'process', ?, ?, ?, ?, ?, ?, ?, ?, '{}', 'fixture seed')",
+            (
+                stream, session_id, lease_id, generation, fencing_token,
+                agent, harness, instance_id, task_id, process_id, host_id, ttl_seconds, heartbeat_at,
+            ),
+        )
+        event_id = int(cur.lastrowid)
+        conn.execute(
+            "INSERT INTO stream_leases(stream_id, session_id, lease_id, generation, fencing_token, state, "
+            "holder_kind, holder_agent, holder_harness, holder_instance_id, holder_task_id, holder_process_id, "
+            "holder_host_id, heartbeat_at, expires_at, ttl_seconds, version, last_event_id) "
+            "VALUES (?, ?, ?, ?, ?, 'active', 'process', ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?)",
+            (
+                stream, session_id, lease_id, generation, fencing_token,
+                agent, harness, instance_id, task_id, process_id, host_id,
+                heartbeat_at, expires_at, ttl_seconds, event_id,
+            ),
+        )
+        conn.execute("COMMIT")
+    finally:
+        conn.close()
+    return db_path
+
+
 def _write_sealed_incumbent_capsule(
     state_root: Path,
     stream: str,
@@ -96,6 +165,20 @@ def _write_sealed_incumbent_capsule(
             "host_id": host_id,
         },
     })
+    _seed_monitor_db_lease(
+        state_root,
+        stream=stream,
+        session_id=session_id,
+        lease_id=lease_id,
+        generation=generation,
+        fencing_token=fencing_token,
+        agent=agent,
+        harness=harness,
+        instance_id=instance_id,
+        process_id=process_id,
+        task_id=task_id,
+        host_id=host_id,
+    )
     return path, digest
 
 
@@ -1021,6 +1104,23 @@ def test_cto_designation_bootstrap_verifies_pre_upgrade_incumbent_against_real_r
     monkeypatch.setattr(
         RemoteEpicClient, "stream", lambda self, key, **_: {"lease": redacted_status} if key == stream else {}
     )
+    _seed_monitor_db_lease(
+        tmp_path,
+        stream=stream,
+        session_id=lease.session_id,
+        lease_id=lease.lease_id,
+        generation=lease.generation,
+        fencing_token=lease.fencing_token,
+        agent=lease.holder.agent,
+        harness=lease.holder.harness,
+        instance_id=lease.holder.instance_id,
+        process_id=lease.holder.process_id or launcher_pid,
+        task_id=lease.holder.task_id,
+        host_id=lease.holder.host_id,
+        heartbeat_at=lease.heartbeat_at,
+        expires_at=lease.expires_at,
+        ttl_seconds=lease.ttl_seconds,
+    )
 
     # Write a prior-release 0644 capsule (NO generation, fencing_token, model, effort, account, claude_config_dir).
     capsule_dir = tmp_path / ".agent" / "session-capsules" / stream.replace(":", "-")
@@ -1417,14 +1517,17 @@ def test_explicit_packet_selectors_keep_their_namespace(tmp_path, monkeypatch, a
 def test_ordinary_cas_requires_verified_incumbent_tuple_and_prepared_note_survives_superseding_note(
     tmp_path, monkeypatch, capsys,
 ):
-    """Defect classes (F-cto-incumbent-identity, F-cto-tracker-window, F-cto-cas-source-release):
-    ordinary designation CAS accepting an unverified/general-driver Claude lease on a later
-    generation or committing after incumbent lease release, and tracker status changes (done or
-    dropped) invalidating a prepared transfer outside locked cancel-cto."""
+    """Defect classes (F-cto-incumbent-identity, F-cto-tracker-window, F-cto-cas-source-release,
+    F-test-cto-cas-lock-order): ordinary designation CAS accepting an unverified/general-driver
+    Claude lease on a later generation or committing after a Monitor release (prior or current
+    release), and tracker status changes (done or dropped) invalidating a prepared transfer."""
+    import sqlite3
     import threading
 
+    from lu_machinery.session_streams.db import DEFAULT_RELATIVE_DATABASE, SessionStreamDatabase
     from lu_machinery.session_streams.hooks import lease_from_environment
-    from lu_machinery.session_supervisor import LaunchRole, SessionSupervisor, read_cto_designation_file
+    from lu_machinery.session_streams.store import SessionStreamStore
+    from lu_machinery.session_supervisor import read_cto_designation_file
     from lu_machinery.session_supervisor.remote import RemoteEpicClient, lease_digest
 
     gather_git = th.gather_git_state
@@ -1515,108 +1618,145 @@ def test_ordinary_cas_requires_verified_incumbent_tuple_and_prepared_note_surviv
             source_generation=3, source_lease_digest=gen3_unverified_digest,
         )
 
-    # 2b. F-cto-cas-source-release (Writer B: unlocked/remote Monitor release or expiry during capsule
-    # verification MUST refuse before atomic write, leaving designation rev 1 unchanged on disk).
+    # 2b. F-cto-cas-source-release (prior-release Monitor release after final HTTP check and during
+    # temp-file staging, BEFORE atomic rename): real SessionStreamStore.release_remote_session
+    # (the exact handler Monitor's /v1/{stream}/release calls) commits the release while the
+    # designation temp file is staged; BEGIN IMMEDIATE MUST see state='released', refuse
+    # CTO_DESIGNATION_SOURCE_LEASE_UNVERIFIED, clean up the temp file, and leave rev 1 untouched!
     gen4_opus_digest = bind_lease(4, "c-opus-4", model="claude-opus-5-5", task_id="launcher-claude-cto")
-    real_verify_tuple = th._verify_bootstrap_incumbent_tuple
-
-    def release_during_verify(*args, **kwargs):
-        real_verify_tuple(*args, **kwargs)
-        monitor["state"] = "released"
-
-    monkeypatch.setattr(th, "_verify_bootstrap_incumbent_tuple", release_during_verify)
-    with pytest.raises(ValueError, match="CTO_DESIGNATION_SOURCE_LEASE_UNVERIFIED"):
-        th.set_cto_designation(
-            state_root=tmp_path, provider="codex", account="sub", model="gpt-6.3-astra", effort="high",
-            expected_revision=des1["revision"], approval_ref="op-2",
-            source_provider="claude", source_account="a", source_model="claude-opus-5-5", source_effort="high",
-            source_generation=4, source_lease_digest=gen4_opus_digest,
-        )
-    monkeypatch.setattr(th, "_verify_bootstrap_incumbent_tuple", real_verify_tuple)
-    assert read_cto_designation_file(cfg, policy=None, check_enabled=False)["revision"] == des1["revision"]
-
-    # 2c. F-cto-cas-source-release (Writer A, reverse order): if close_driver acquires
-    # .cto-rollover.lock first and releases the incumbent, a concurrent set_cto_designation waits
-    # on the lock, observes state="released", and refuses CTO_DESIGNATION_SOURCE_LEASE_UNVERIFIED!
-    monitor["state"] = "active"
     incumbent_lease = lease_from_environment()
-    close_inside_lock = threading.Event()
-    allow_close_finish = threading.Event()
-    cas_started = threading.Event()
+    db_path = tmp_path / DEFAULT_RELATIVE_DATABASE
+    authority_store = SessionStreamStore(SessionStreamDatabase(db_path))
+    real_fsync = th.os.fsync
+    released_after_stage = [False]
 
-    class _BlockingRemote:
-        def release(self, lease):
-            close_inside_lock.set()
-            assert allow_close_finish.wait(timeout=5.0)
-            monitor["state"] = "released"
-            return {"lease": {"session_state": "closed"}}
+    def release_during_staging(fd: int) -> None:
+        real_fsync(fd)
+        if not released_after_stage[0]:
+            released_after_stage[0] = True
+            # Prior-release incumbent closes straight through Monitor's lease authority without
+            # taking .cto-rollover.lock and without updating the stale HTTP snapshot.
+            authority_store.release_remote_session(incumbent_lease)
 
-    sup_rev = SessionSupervisor(None, repo_root=primary, remote=_BlockingRemote())  # type: ignore[arg-type]
-    rev_close_thread = threading.Thread(
-        target=lambda: sup_rev.close_driver(role=LaunchRole.DRIVER, lease=incumbent_lease),
+    monkeypatch.setattr(th.os, "fsync", release_during_staging)
+    try:
+        with pytest.raises(ValueError, match="CTO_DESIGNATION_SOURCE_LEASE_UNVERIFIED"):
+            th.set_cto_designation(
+                state_root=tmp_path, provider="codex", account="sub", model="gpt-6.3-astra", effort="high",
+                expected_revision=des1["revision"], approval_ref="op-2",
+                source_provider="claude", source_account="a", source_model="claude-opus-5-5", source_effort="high",
+                source_generation=4, source_lease_digest=gen4_opus_digest,
+            )
+    finally:
+        monkeypatch.setattr(th.os, "fsync", real_fsync)
+    assert released_after_stage[0] is True
+    assert read_cto_designation_file(cfg, policy=None, check_enabled=False)["revision"] == des1["revision"]
+    assert list(cfg.glob("*.tmp")) == [], "failed fenced designation commit must unlink staged temp file"
+
+    # 2c. F-cto-cas-source-release + F-test-cto-cas-lock-order (reverse contention at lease authority):
+    # Real Monitor release holds SQLite BEGIN IMMEDIATE first; set_cto_designation observes real
+    # SQLITE_BUSY contention on BEGIN IMMEDIATE, waits until release commits, then refuses!
+    gen4_opus_digest = bind_lease(4, "c-opus-4", model="claude-opus-5-5", task_id="launcher-claude-cto")
+    incumbent_lease = lease_from_environment()
+    authority_store = SessionStreamStore(SessionStreamDatabase(db_path))
+    cas_observed_busy = threading.Event()
+    release_tx_entered = threading.Event()
+    allow_release_commit = threading.Event()
+
+    real_store_tx = authority_store._transaction
+
+    from contextlib import contextmanager as _cm
+
+    @_cm
+    def paused_release_tx(*, now=None):
+        with real_store_tx(now=now) as conn:
+            release_tx_entered.set()
+            assert allow_release_commit.wait(timeout=5.0)
+            yield conn
+
+    monkeypatch.setattr(authority_store, "_transaction", paused_release_tx)
+    rev_release_thread = threading.Thread(
+        target=lambda: authority_store.release_remote_session(incumbent_lease),
         daemon=True,
     )
-    rev_close_thread.start()
-    assert close_inside_lock.wait(timeout=5.0)
-    cas_exc: list[BaseException] = []
+    rev_release_thread.start()
+    assert release_tx_entered.wait(timeout=5.0)
 
-    def run_cas_behind_close() -> None:
-        cas_started.set()
-        try:
+    # Probe SQLite write lock contention deterministically before unblocking release commit.
+    probe_conn = sqlite3.connect(db_path, timeout=0.0, isolation_level=None)
+    try:
+        with pytest.raises(sqlite3.OperationalError):
+            probe_conn.execute("BEGIN IMMEDIATE")
+    finally:
+        probe_conn.close()
+
+    real_db_connect = SessionStreamDatabase.connect
+
+    def observe_cas_busy(self, *, read_only: bool = False, now=None):
+        if not read_only and self.path == db_path:
+            # Confirm real SQLite BEGIN IMMEDIATE contention at CAS entry, then unblock release.
+            check_conn = sqlite3.connect(self.path, timeout=0.0, isolation_level=None)
+            try:
+                check_conn.execute("BEGIN IMMEDIATE")
+            except sqlite3.OperationalError:
+                cas_observed_busy.set()
+                allow_release_commit.set()
+            else:
+                check_conn.execute("ROLLBACK")
+            finally:
+                check_conn.close()
+        return real_db_connect(self, read_only=read_only, now=now)
+
+    monkeypatch.setattr(SessionStreamDatabase, "connect", observe_cas_busy)
+    try:
+        with pytest.raises(ValueError, match="CTO_DESIGNATION_SOURCE_LEASE_UNVERIFIED"):
             th.set_cto_designation(
                 state_root=tmp_path, provider="codex", account="sub", model="gpt-6.3-astra", effort="high",
                 expected_revision=des1["revision"], approval_ref="op-2b",
                 source_provider="claude", source_account="a", source_model="claude-opus-5-5", source_effort="high",
                 source_generation=4, source_lease_digest=gen4_opus_digest,
             )
-        except BaseException as exc:
-            cas_exc.append(exc)
-
-    cas_thread = threading.Thread(target=run_cas_behind_close, daemon=True)
-    cas_thread.start()
-    assert cas_started.wait(timeout=5.0)
-    allow_close_finish.set()
-    rev_close_thread.join(timeout=5.0)
-    cas_thread.join(timeout=5.0)
-    assert len(cas_exc) == 1 and str(cas_exc[0]) == "CTO_DESIGNATION_SOURCE_LEASE_UNVERIFIED"
+    finally:
+        monkeypatch.setattr(SessionStreamDatabase, "connect", real_db_connect)
+        allow_release_commit.set()
+        rev_release_thread.join(timeout=5.0)
+    assert cas_observed_busy.is_set(), "CAS never observed real SQLite BEGIN IMMEDIATE contention from release"
     assert read_cto_designation_file(cfg, policy=None, check_enabled=False)["revision"] == des1["revision"]
 
-    # 2d. F-cto-cas-source-release (Writer A, forward order): normal incumbent close via
-    # SessionSupervisor.close_driver MUST serialize on .cto-rollover.lock so it cannot release
-    # between CAS check and atomic commit.
-    monitor["state"] = "active"
-    release_attempted = threading.Event()
-    release_finished = threading.Event()
-    release_saw_committed: list[int] = []
+    # 2d. F-cto-cas-source-release + F-test-cto-cas-lock-order (forward contention at lease authority):
+    # During atomic os.replace of cto-designation.v1.json, SQLite BEGIN IMMEDIATE MUST be held so a
+    # concurrent Monitor release_remote_session observes real SQLITE_BUSY and can only commit AFTER
+    # the new designation revision is atomically renamed into place!
+    gen4_opus_digest = bind_lease(4, "c-opus-4", model="claude-opus-5-5", task_id="launcher-claude-cto")
+    incumbent_lease = lease_from_environment()
+    authority_store_fwd = SessionStreamStore(SessionStreamDatabase(db_path))
+    real_replace = th.os.replace
+    release_saw_revision: list[int] = []
+    release_blocked_at_replace = [False]
+    release_done = threading.Event()
+    fwd_release_thread: list[threading.Thread] = []
 
-    class _FakeRemote:
-        def release(self, lease):
-            release_saw_committed.append(
-                read_cto_designation_file(cfg, policy=None, check_enabled=False)["revision"]
-            )
-            monitor["state"] = "released"
-            return {"lease": {"session_state": "closed"}}
+    def run_monitor_release() -> None:
+        authority_store_fwd.release_remote_session(incumbent_lease)
+        release_saw_revision.append(read_cto_designation_file(cfg, policy=None, check_enabled=False)["revision"])
+        release_done.set()
 
-    sup = SessionSupervisor(None, repo_root=primary, remote=_FakeRemote())  # type: ignore[arg-type]
+    def assert_sqlite_lock_held_at_replace(src, dst, *, src_dir_fd=None, dst_dir_fd=None):
+        if dst == "cto-designation.v1.json":
+            # Deterministic proof that Monitor's SQLite BEGIN IMMEDIATE lock is held right now.
+            check_conn = sqlite3.connect(db_path, timeout=0.0, isolation_level=None)
+            try:
+                with pytest.raises(sqlite3.OperationalError):
+                    check_conn.execute("BEGIN IMMEDIATE")
+                release_blocked_at_replace[0] = True
+            finally:
+                check_conn.close()
+            t = threading.Thread(target=run_monitor_release, daemon=True)
+            fwd_release_thread.append(t)
+            t.start()
+        return real_replace(src, dst, src_dir_fd=src_dir_fd, dst_dir_fd=dst_dir_fd)
 
-    def run_incumbent_close() -> None:
-        release_attempted.set()
-        assert sup.close_driver(role=LaunchRole.DRIVER, lease=incumbent_lease) == "closed"
-        release_finished.set()
-
-    close_thread = threading.Thread(target=run_incumbent_close, daemon=True)
-    verify_entered = threading.Event()
-
-    def interleave_close_during_verify(*args, **kwargs):
-        real_verify_tuple(*args, **kwargs)
-        verify_entered.set()
-        close_thread.start()
-        assert release_attempted.wait(timeout=5.0)
-        # Normal close MUST block on .cto-rollover.lock rather than racing Monitor release.
-        assert not release_finished.is_set()
-        assert monitor["state"] == "active"
-
-    monkeypatch.setattr(th, "_verify_bootstrap_incumbent_tuple", interleave_close_during_verify)
+    monkeypatch.setattr(th.os, "replace", assert_sqlite_lock_held_at_replace)
     try:
         des2 = th.set_cto_designation(
             state_root=tmp_path, provider="codex", account="sub", model="gpt-6.3-astra", effort="high",
@@ -1625,14 +1765,13 @@ def test_ordinary_cas_requires_verified_incumbent_tuple_and_prepared_note_surviv
             source_generation=4, source_lease_digest=gen4_opus_digest,
         )
     finally:
-        monkeypatch.setattr(th, "_verify_bootstrap_incumbent_tuple", real_verify_tuple)
-        if close_thread.is_alive():
-            close_thread.join(timeout=5.0)
-    assert verify_entered.is_set() and release_finished.is_set()
-    assert release_saw_committed == [des2["revision"]]
-    assert monitor["state"] == "released"
-    # Restore active monitor state for subsequent transfer prepare/detect checks.
-    monitor["state"] = "active"
+        monkeypatch.setattr(th.os, "replace", real_replace)
+        for t in fwd_release_thread:
+            t.join(timeout=5.0)
+    assert release_blocked_at_replace[0] is True and release_done.is_set()
+    assert release_saw_revision == [des2["revision"]]
+    # Restore active gen-4 lease for subsequent transfer prepare/detect checks.
+    gen4_opus_digest = bind_lease(4, "c-opus-4", model="claude-opus-5-5", task_id="launcher-claude-cto")
 
     # 3. F-cto-tracker-window: prepare a directed packet bound to C-10, then simulate both
     # lu-driver-state add (status="done") and lu-driver-state status dropped (status="dropped").

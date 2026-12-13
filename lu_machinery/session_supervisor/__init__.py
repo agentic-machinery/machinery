@@ -20,8 +20,7 @@ import stat
 import sys
 import time
 import uuid
-from collections.abc import Iterator, Mapping
-from contextlib import contextmanager
+from collections.abc import Mapping
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from enum import StrEnum
@@ -1241,42 +1240,6 @@ def worker_environment(environment: Mapping[str, str], *, include_all: bool = Fa
     return {key: REDACTION if _is_worker_env_secret_key(key) else str(value) for key, value in redacted.items()}
 
 
-@contextmanager
-def _cto_rollover_release_lock(stream_id: str, *, require_state_root: bool) -> Iterator[None]:
-    """Serialize CTO stream lease close/release with designation CAS via ``.cto-rollover.lock``.
-
-    Non-CTO streams pass through untouched. On the CTO stream, acquiring the existing
-    short exclusive rollover lock prevents normal launcher close or explicit release from
-    committing between ``set_cto_designation``'s Monitor check and atomic file write.
-    """
-    from lu_machinery.common.repo_root import configured_state_root  # lazy-ok: only on CTO release
-    from lu_machinery.orchestration.issue_stream_audit import load_registry  # lazy-ok: only on CTO release
-    from lu_machinery.orchestration.task_family.storage import (  # lazy-ok: only on CTO release
-        advisory_lock,
-    )
-
-    try:
-        cto_stream = f"epic:{load_registry()['epics'][0]}"
-    except (IndexError, KeyError, OSError, TypeError, ValueError):
-        cto_stream = ""
-    if stream_id != cto_stream:
-        yield
-        return
-    state_root = configured_state_root()
-    if state_root is None:
-        if require_state_root:
-            raise SupervisorError("CTO_ROLLOVER_LOCK_UNAVAILABLE: durable state root is unconfigured")
-        yield
-        return
-    agent_dir = state_root / ".agent"
-    rollover_dir = agent_dir / "thread-rollovers"
-    lock_path = rollover_dir / ".cto-rollover.lock"
-    if agent_dir.is_symlink() or rollover_dir.is_symlink() or lock_path.is_symlink():
-        raise SupervisorError("CTO_ROLLOVER_LOCK_UNAVAILABLE: rollover lock path must not be a symlink")
-    with advisory_lock(lock_path):
-        yield
-
-
 class SessionSupervisor:
     """Compose the session-stream store into a launcher-owned lifecycle surface."""
 
@@ -1376,11 +1339,10 @@ class SessionSupervisor:
     def close_driver(self, *, role: LaunchRole | str, lease: Lease) -> str:
         """Cleanly close only the exact driver session."""
         self._require_driver(role)
-        with _cto_rollover_release_lock(lease.stream_id, require_state_root=self.remote is not None):
-            if self.remote is not None:
-                response = self.remote.release(lease)
-                return str((response.get("lease") or {}).get("session_state", "closed"))
-            return clean_exit_hook(self._require_store(), lease).state
+        if self.remote is not None:
+            response = self.remote.release(lease)
+            return str((response.get("lease") or {}).get("session_state", "closed"))
+        return clean_exit_hook(self._require_store(), lease).state
 
     def handoff_driver(
         self,
@@ -1408,8 +1370,7 @@ class SessionSupervisor:
         if self.remote is None:
             state = self.close_driver(role=role, lease=lease)
             return {"action": "release", "state": state, "stream_id": lease.stream_id}
-        with _cto_rollover_release_lock(lease.stream_id, require_state_root=True):
-            return self.remote.release(lease)
+        return self.remote.release(lease)
 
     def force_release_driver(
         self,
@@ -1448,13 +1409,12 @@ class SessionSupervisor:
             raise SupervisorError(f"--force release cannot locate the Monitor lease store: {exc}") from exc
         if not database.path.is_file():
             raise SupervisorError("--force release runs only on the Monitor host: its lease store is absent here")
-        with _cto_rollover_release_lock(stream_id, require_state_root=True):
-            released = SessionStreamStore(database).force_release_remote_session(
-                stream_id=stream_id,
-                actor_agent=actor_agent,
-                actor_host_id=actor_host_id,
-                reason=reason.strip(),
-            )
+        released = SessionStreamStore(database).force_release_remote_session(
+            stream_id=stream_id,
+            actor_agent=actor_agent,
+            actor_host_id=actor_host_id,
+            reason=reason.strip(),
+        )
         return {
             "action": "release",
             "outcome": "force_released",

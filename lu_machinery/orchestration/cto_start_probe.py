@@ -254,6 +254,24 @@ def _run_bounded(
     )
 
 
+_PINNED_MODULE_BOOTSTRAP = (
+    "import importlib.util, os, runpy, sys\n"
+    "root, name, target = sys.argv[1:4]\n"
+    "del sys.argv[1:4]\n"
+    "pkg = os.path.join(root, name)\n"
+    "init = os.path.join(pkg, '__init__.py')\n"
+    "if not os.path.isfile(init):\n"
+    "    sys.exit(3)\n"
+    "spec = importlib.util.spec_from_file_location(name, init, submodule_search_locations=[pkg])\n"
+    "if spec is None or spec.loader is None:\n"
+    "    sys.exit(3)\n"
+    "mod = importlib.util.module_from_spec(spec)\n"
+    "sys.modules[name] = mod\n"
+    "spec.loader.exec_module(mod)\n"
+    "runpy.run_module(target, run_name='__main__', alter_sys=True)\n"
+)
+
+
 def _verify_incumbent_bounded(
     *,
     state_root: Path,
@@ -265,7 +283,7 @@ def _verify_incumbent_bounded(
     effort: str,
     deadline: float,
 ) -> bool:
-    """Run incumbent capsule and /proc verification inside a deadline-bounded child process group."""
+    """Run incumbent capsule and /proc verification inside an isolated, read-only bounded child."""
     payload = json.dumps(
         {
             "state_root": str(state_root),
@@ -279,10 +297,24 @@ def _verify_incumbent_bounded(
         separators=(",", ":"),
     )
     package_parent = Path(__file__).resolve().parents[2]
+    child_env = {
+        key: value
+        for key, value in _clean_subprocess_env(strip_cap_override=True).items()
+        if not key.startswith("PYTHON")
+    }
     result = _run_bounded(
-        [sys.executable, "-m", "lu_machinery.orchestration.cto_start_probe", "--verify-incumbent-stdin"],
-        cwd=package_parent,
-        env=_clean_subprocess_env(strip_cap_override=True),
+        [
+            sys.executable,
+            "-IB",
+            "-c",
+            _PINNED_MODULE_BOOTSTRAP,
+            str(package_parent),
+            "lu_machinery",
+            "lu_machinery.orchestration.cto_start_probe",
+            "--verify-incumbent-stdin",
+        ],
+        cwd=None,
+        env=child_env,
         deadline=deadline,
         stdin_text=payload,
     )

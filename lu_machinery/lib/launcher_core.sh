@@ -1249,14 +1249,8 @@ launcher_close_driver_lease() {
   # idempotent, so a bounded retry is safe when the first client invocation is
   # interrupted after the transaction commits but before it returns.
   [ "${LC_DRIVER_LEASE_CLOSED:-0}" = "1" ] && return 0
-  # Release any in-process CTO rollover lock FD before spawning session_supervisor
-  # close, which acquires .cto-rollover.lock for CTO stream releases.
+  # Release any in-process CTO rollover lock FD before closing the driver lease.
   launcher_release_cto_rollover_lock
-  local cto_close_state_root=""
-  if { [ "${LC_CLAUDE_CTO_WORKSPACE:-0}" = 1 ] || [ "${LC_CODEX_CTO:-0}" = 1 ]; } \
-      && [ -z "${LU_STATE_ROOT:-}" ]; then
-    cto_close_state_root="${LEARN_UKRAINIAN_STATE_ROOT:-${LC_DURABLE_HELPER_ROOT:-}}"
-  fi
 
   local attempt=0 delay=1 remaining
   local close_stderr="" close_failure_reason close_py
@@ -1269,15 +1263,8 @@ launcher_close_driver_lease() {
   while :; do
     attempt=$((attempt + 1))
     # Capture stderr per attempt for classification only — it is never echoed.
-    if close_stderr="$(
-      if [ -n "$cto_close_state_root" ]; then
-        LU_STATE_ROOT="$cto_close_state_root" project_python_run "$close_py" \
-          -m "$LC_MACHINERY_PACKAGE.session_supervisor" close --role driver 2>&1 >/dev/null
-      else
-        project_python_run "$close_py" \
-          -m "$LC_MACHINERY_PACKAGE.session_supervisor" close --role driver 2>&1 >/dev/null
-      fi
-    )"; then
+    if close_stderr="$(project_python_run "$close_py" \
+        -m "$LC_MACHINERY_PACKAGE.session_supervisor" close --role driver 2>&1 >/dev/null)"; then
       LC_DRIVER_LEASE_CLOSED=1
       return 0
     fi
