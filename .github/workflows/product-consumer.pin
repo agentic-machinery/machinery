@@ -14,7 +14,7 @@
 #
 # Pinned 2026-12-12: product PR #13894 covers the installed Codex CTO starter.
 # Product merge-group CI passed in run 48956253570.
-commit 72c6c95fb01327c660da2b2cffe157ba1fcf1fde
+commit 44d060107826ea32c746c1433d9af905d04c84cb
 # Key consumer tests: product tests that run the installed lu-machinery at
 # runtime across the seams collection only imports.
 test tests/api/test_installed_monitor_drill_routes.py

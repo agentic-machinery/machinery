@@ -9,6 +9,23 @@ this file.
 
 ## [Unreleased]
 
+<a id="v0.1.120"></a>
+## [0.1.120] - 2026-12-13
+
+### Added
+
+- Resolve per-user machinery settings with a legacy fallback ([#2645](https://github.com/agentic-machinery/machinery/pull/2645))
+- Probe provider startup readiness ([#2653](https://github.com/agentic-machinery/machinery/pull/2653))
+
+### Fixed
+
+- Report malformed shfmt output ([#2637](https://github.com/agentic-machinery/machinery/pull/2637))
+- Canonicalize Monitor cache roots at context setup ([#2638](https://github.com/agentic-machinery/machinery/pull/2638))
+- Record verified merge-group CI and cleanup ([#2644](https://github.com/agentic-machinery/machinery/pull/2644))
+- Attribute AGY terminal NOT_FOUND errors ([#2609](https://github.com/agentic-machinery/machinery/pull/2609))
+- Recover cancelled CTO handoffs ([#2650](https://github.com/agentic-machinery/machinery/pull/2650))
+- Make CTO SessionEnd compatible with native hooks ([#2651](https://github.com/agentic-machinery/machinery/pull/2651))
+
 <a id="v0.1.119"></a>
 ## [0.1.119] - 2026-12-12
 
@@ -2843,7 +2860,8 @@ First release: the machinery extracted from learn-ukrainian as the installable `
 - Rollover confirms replacement bindings without a self-answered quiz. ([#65](https://github.com/learn-ukrainian/machinery/pull/65))
 - Deploy derives release identity from packaged bytes. ([#145](https://github.com/learn-ukrainian/machinery/pull/145))
 
-[Unreleased]: https://github.com/agentic-machinery/machinery/compare/v0.1.119...HEAD
+[Unreleased]: https://github.com/agentic-machinery/machinery/compare/v0.1.120...HEAD
+[0.1.120]: https://github.com/agentic-machinery/machinery/compare/v0.1.119...v0.1.120
 [0.1.119]: https://github.com/agentic-machinery/machinery/compare/v0.1.118...v0.1.119
 [0.1.118]: https://github.com/agentic-machinery/machinery/compare/v0.1.117...v0.1.118
 [0.1.117]: https://github.com/agentic-machinery/machinery/compare/v0.1.116...v0.1.117
