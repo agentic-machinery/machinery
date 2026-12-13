@@ -356,7 +356,9 @@ def test_directed_cto_round_trip_binds_each_provider_and_rejects_receipt_drift(t
         "claude", 3, monitor["lease_digest"],
     )
     from lu_machinery.orchestration import cto_start_probe as probe_mod
-    assert probe_mod._directed_packet_source(same_receipt) == ("claude", 3, monitor["lease_digest"])
+    assert probe_mod._parse_rollover_output(
+        f"{same_receipt}\t{same_det['source_provider']}\t{same_det['source_generation']}\t{same_det['source_lease_digest']}"
+    ) == (same_receipt, ("claude", 3, monitor["lease_digest"]))
     monkeypatch.setenv(th.CTO_ROLLOVER_RECEIPT_ENV, same_receipt)
     select("claude", "claude-same-next", 4)
     same_args = packet_args_for(same_seat)

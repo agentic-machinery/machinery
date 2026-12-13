@@ -386,28 +386,22 @@ def _holder_matches_provider(lease: Mapping[str, Any], provider: str) -> bool:
     return provider != "codex" or holder.get("task_id") == "launcher-codex-cto"
 
 
-def _directed_packet_source(receipt: str) -> tuple[str, int, str] | None:
-    """Return ``(source_provider, source_generation, source_lease_digest)`` from the exact directed packet."""
-    from lu_machinery.orchestration.thread_handoff import _pending_cto_rollovers, shared_state_root
-
-    try:
-        candidates = _pending_cto_rollovers(shared_state_root().resolve(), receipt=receipt)
-    except (OSError, RuntimeError, ValueError):
+def _parse_rollover_output(raw: str) -> tuple[str, tuple[str, int, str] | None] | None:
+    """Parse ``cto_start_rollover --with-source`` output purely in memory."""
+    if raw == "none":
+        return "none", None
+    parts = raw.split("\t")
+    if len(parts) != 4:
         return None
-    if len(candidates) != 1:
+    receipt, src_provider, src_gen_raw, src_digest = parts
+    if (
+        not re.fullmatch(r"[0-9a-f]{64}", receipt)
+        or src_provider not in _VALID_PROVIDERS
+        or not re.fullmatch(r"[1-9][0-9]*", src_gen_raw)
+        or not re.fullmatch(r"[0-9a-f]{64}", src_digest)
+    ):
         return None
-    source_slot, _state, replacement, matched_receipt = candidates[0]
-    if matched_receipt != receipt:
-        return None
-    transfer = replacement.get("cto_transfer")
-    if not isinstance(transfer, Mapping):
-        return None
-    src_gen = transfer.get("source_generation")
-    src_digest = transfer.get("source_lease_digest")
-    if type(src_gen) is not int or src_gen < 1 or not isinstance(src_digest, str):
-        return None
-    src_provider = "codex" if source_slot == "codex-epics" else "claude"
-    return src_provider, src_gen, src_digest
+    return receipt, (src_provider, int(src_gen_raw), src_digest)
 
 
 def _check_monitor(
@@ -674,6 +668,14 @@ def probe_report(
         lease_claimable: bool = False,
         exit_permitted: bool = False,
     ) -> dict[str, Any]:
+        if time.monotonic() >= deadline and not any(
+            c["code"] == "cto-probe-timeout" for c in (*cap_checks, *adm_checks)
+        ):
+            (cap_checks if mode == "capability" else adm_checks).append({
+                "code": "cto-probe-timeout",
+                "ok": False,
+                "detail": "Probe exceeded its 15-second budget.",
+            })
         checks = [*cap_checks, *adm_checks]
         timed_out = any(c["code"] == "cto-probe-timeout" for c in checks)
         cap_ok = bool(cap_checks) and all(c["ok"] for c in cap_checks) and not timed_out
@@ -993,7 +995,7 @@ def probe_report(
             rollover_env["CTO_DESIGNATION_DIGEST"] = str(designation["designation_digest"])
         try:
             rollover_proc = _call(
-                root, "cto_start_rollover", target_provider, "-B",
+                root, "cto_start_rollover", "--with-source", target_provider, "-B",
                 deadline=deadline, extra_env=rollover_env,
             )
         except subprocess.TimeoutExpired:
@@ -1006,85 +1008,106 @@ def probe_report(
             })
         else:
             if rollover_proc.returncode == 0:
-                receipt = rollover_proc.stdout.strip()
-                drifted = False
-                if designation is not None:
-                    try:
-                        latest = read_cto_designation_file(cfg, policy=policy, check_enabled=False)
-                        drifted = (
-                            latest["revision"] != designation["revision"]
-                            or latest["designation_digest"] != designation["designation_digest"]
-                        )
-                    except (CtoDesignationRefused, OSError, ValueError):
-                        drifted = True
-                if drifted:
+                parsed_rollover = _parse_rollover_output(rollover_proc.stdout.strip())
+                if parsed_rollover is None:
                     adm_checks.append({
-                        "code": "CTO_DESIGNATION_REVISION_CHANGED",
+                        "code": "CTO_PROVIDER_PREFLIGHT_REFUSED",
                         "ok": False,
-                        "detail": "Designation changed while evaluating rollover admission.",
+                        "detail": "Rollover check returned an unexpected receipt payload.",
                     })
                 else:
-                    adm_checks.append({"code": "CTO_PROVIDER_PREFLIGHT_REFUSED", "ok": True, "detail": "Passed."})
-                    # Reread and revalidate the authoritative Monitor stream lease after capability
-                    # and rollover checks so start/exit verdicts never rely on a stale pre-check lease.
-                    fresh_checks, fresh_lease = _check_monitor(deadline, designation)
-                    fresh_failed = [c for c in fresh_checks if not c["ok"]]
-                    if fresh_failed:
-                        adm_checks.extend(fresh_failed)
-                        lease_active = False
-                        lease_claimable = False
-                        exit_permitted = False
+                    receipt, pkt_src = parsed_rollover
+                    drifted = False
+                    if designation is not None:
+                        try:
+                            latest = read_cto_designation_file(cfg, policy=policy, check_enabled=False)
+                            drifted = (
+                                latest["revision"] != designation["revision"]
+                                or latest["designation_digest"] != designation["designation_digest"]
+                            )
+                        except (CtoDesignationRefused, OSError, ValueError):
+                            drifted = True
+                    if drifted:
+                        adm_checks.append({
+                            "code": "CTO_DESIGNATION_REVISION_CHANGED",
+                            "ok": False,
+                            "detail": "Designation changed while evaluating rollover admission.",
+                        })
+                    elif time.monotonic() >= deadline:
+                        adm_checks.append({
+                            "code": "cto-probe-timeout",
+                            "ok": False,
+                            "detail": "Probe exceeded its 15-second budget.",
+                        })
                     else:
-                        live_lease = fresh_lease
-                        fresh_active = live_lease is not None and live_lease.get("state") == "active"
-                        lease_claimable = live_lease is None or live_lease.get("state") in {"released", "closed"}
-                        if fresh_active and not lease_active and mode == "admission":
+                        adm_checks.append({"code": "CTO_PROVIDER_PREFLIGHT_REFUSED", "ok": True, "detail": "Passed."})
+                        # All packet and designation filesystem reads completed above; now perform the
+                        # final authoritative Monitor read and derive the verdict strictly in memory.
+                        fresh_checks, fresh_lease = _check_monitor(deadline, designation)
+                        fresh_failed = [c for c in fresh_checks if not c["ok"]]
+                        if fresh_failed:
+                            adm_checks.extend(fresh_failed)
+                            lease_active = False
+                            lease_claimable = False
+                            exit_permitted = False
+                        elif time.monotonic() >= deadline:
                             adm_checks.append({
-                                "code": "cto-monitor-lease-active",
+                                "code": "cto-probe-timeout",
                                 "ok": False,
-                                "detail": "An active CTO incumbent holds the stream lease; start requires a released lease.",
+                                "detail": "Probe exceeded its 15-second budget.",
                             })
-                        elif not fresh_active and lease_active and mode == "exit":
-                            adm_checks.append({
-                                "code": "cto-monitor-lease-inactive",
-                                "ok": False,
-                                "detail": "No active CTO incumbent holds the stream lease.",
-                            })
-                        lease_active = fresh_active
-                        if lease_active and designation is not None and live_lease is not None:
-                            if re.fullmatch(r"[0-9a-f]{64}", receipt):
-                                # Directed exit permission binds to the exact source incumbent recorded
-                                # in the validated packet (covering both cross-provider and same-seat switches).
-                                pkt_src = _directed_packet_source(receipt)
-                                exit_permitted = (
-                                    pkt_src is not None
-                                    and live_lease.get("generation") == pkt_src[1]
-                                    and live_lease.get("lease_digest") == pkt_src[2]
-                                    and _holder_matches_provider(live_lease, pkt_src[0])
-                                )
-                            elif designation["state"] == "confirmed" and receipt == "none":
-                                # Confirmed undirected exit permission requires the designated incumbent holder
-                                # at or above confirmed_generation (and exact digest if still on source generation).
-                                src = designation.get("source")
-                                src_map = src if isinstance(src, Mapping) else {}
-                                conf_gen = designation.get("confirmed_generation")
-                                on_source_gen = live_lease.get("generation") == src_map.get("stream_generation")
-                                digest_ok = (not on_source_gen) or (
-                                    live_lease.get("lease_digest") == src_map.get("stream_lease_digest")
-                                )
-                                exit_permitted = (
-                                    isinstance(conf_gen, int)
-                                    and isinstance(live_lease.get("generation"), int)
-                                    and live_lease["generation"] >= conf_gen
-                                    and digest_ok
-                                    and _holder_matches_provider(live_lease, designation["provider"])
-                                )
-                        if mode == "exit" and lease_active and not exit_permitted:
-                            adm_checks.append({
-                                "code": "cto-exit-incumbent-mismatch",
-                                "ok": False,
-                                "detail": "Active Monitor lease does not match the authorized incumbent for exit.",
-                            })
+                            lease_active = False
+                            lease_claimable = False
+                            exit_permitted = False
+                        else:
+                            live_lease = fresh_lease
+                            fresh_active = live_lease is not None and live_lease.get("state") == "active"
+                            lease_claimable = live_lease is None or live_lease.get("state") in {"released", "closed"}
+                            if fresh_active and not lease_active and mode == "admission":
+                                adm_checks.append({
+                                    "code": "cto-monitor-lease-active",
+                                    "ok": False,
+                                    "detail": "An active CTO incumbent holds the stream lease; start requires a released lease.",
+                                })
+                            elif not fresh_active and lease_active and mode == "exit":
+                                adm_checks.append({
+                                    "code": "cto-monitor-lease-inactive",
+                                    "ok": False,
+                                    "detail": "No active CTO incumbent holds the stream lease.",
+                                })
+                            lease_active = fresh_active
+                            if lease_active and designation is not None and live_lease is not None:
+                                if pkt_src is not None:
+                                    # Directed exit permission binds to the exact source incumbent carried
+                                    # from the bounded rollover detection (cross-provider and same-seat).
+                                    exit_permitted = (
+                                        live_lease.get("generation") == pkt_src[1]
+                                        and live_lease.get("lease_digest") == pkt_src[2]
+                                        and _holder_matches_provider(live_lease, pkt_src[0])
+                                    )
+                                elif designation["state"] == "confirmed" and receipt == "none":
+                                    # Confirmed undirected exit permission requires the designated incumbent holder
+                                    # at or above confirmed_generation (and exact digest if still on source generation).
+                                    src = designation.get("source")
+                                    src_map = src if isinstance(src, Mapping) else {}
+                                    conf_gen = designation.get("confirmed_generation")
+                                    on_source_gen = live_lease.get("generation") == src_map.get("stream_generation")
+                                    digest_ok = (not on_source_gen) or (
+                                        live_lease.get("lease_digest") == src_map.get("stream_lease_digest")
+                                    )
+                                    exit_permitted = (
+                                        isinstance(conf_gen, int)
+                                        and isinstance(live_lease.get("generation"), int)
+                                        and live_lease["generation"] >= conf_gen
+                                        and digest_ok
+                                        and _holder_matches_provider(live_lease, designation["provider"])
+                                    )
+                            if mode == "exit" and lease_active and not exit_permitted:
+                                adm_checks.append({
+                                    "code": "cto-exit-incumbent-mismatch",
+                                    "ok": False,
+                                    "detail": "Active Monitor lease does not match the authorized incumbent for exit.",
+                                })
             else:
                 refused = _REFUSAL.search(rollover_proc.stderr)
                 adm_checks.append({

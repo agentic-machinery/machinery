@@ -35,8 +35,15 @@ cto_start_designation() {
 }
 
 cto_start_rollover() {
-  local provider=$1 start_python=${LU_PYTHON:-${LEARN_UKRAINIAN_PYTHON:-}} preflight rc=0 code
-  shift
+  local include_source=0
+  if [ "${1:-}" = "--with-source" ]; then
+    include_source=1
+    shift
+  fi
+  local provider=${1:-} start_python=${LU_PYTHON:-${LEARN_UKRAINIAN_PYTHON:-}} preflight rc=0 code
+  if [ "$#" -gt 0 ]; then
+    shift
+  fi
   [[ "$start_python" == /* ]] && [ -x "$start_python" ] \
     || { echo CTO_PROVIDER_PREFLIGHT_UNAVAILABLE >&2; return 4; }
   local -a extra=()
@@ -58,8 +65,19 @@ cto_start_rollover() {
     fi
     return 4
   fi
-  jq -er --arg provider "$provider" '
-    if .status == "directed" and (.cto_receipt | type == "string" and test("^[0-9a-f]{64}$")) then .cto_receipt
+  jq -er --arg provider "$provider" --argjson include_source "$include_source" '
+    if .status == "directed" and (.cto_receipt | type == "string" and test("^[0-9a-f]{64}$")) then
+      if $include_source == 1 then
+        if (.source_provider == "claude" or .source_provider == "codex")
+           and (.source_generation | type == "number" and floor == . and . >= 1)
+           and (.source_lease_digest | type == "string" and test("^[0-9a-f]{64}$")) then
+          [.cto_receipt, .source_provider, (.source_generation | tostring), .source_lease_digest] | join("\t")
+        else
+          error("CTO_PROVIDER_PREFLIGHT_REFUSED")
+        end
+      else
+        .cto_receipt
+      end
     elif .status == "none" or ($provider == "claude" and (.status == "pending_start" or .status == "resumed")) then "none"
     else error("CTO_PROVIDER_PREFLIGHT_REFUSED")
     end' <<< "$preflight" || { echo CTO_PROVIDER_PREFLIGHT_REFUSED >&2; return 4; }

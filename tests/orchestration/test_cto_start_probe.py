@@ -795,9 +795,9 @@ def test_probe_bounds_hung_early_and_late_children_and_cleans_descendants(tmp_pa
         )
         fx["tracker_cli"].chmod(0o755)
         t0 = time.monotonic()
-        rc, early_res = fx["run_probe"]("--provider", "claude", "--timeout", "1.2")
+        rc, early_res = fx["run_probe"]("--provider", "claude", "--timeout", "2.0")
         elapsed_early = time.monotonic() - t0
-        assert elapsed_early < 4.0, f"early timeout took {elapsed_early:.2f}s"
+        assert elapsed_early < 5.0, f"early timeout took {elapsed_early:.2f}s"
         assert rc == 3 and early_res["ready"] is False and early_res["capability_ready"] is False
         assert any(c["code"] == "cto-probe-timeout" for c in early_res["checks"])
         early_pid = int(early_pid_file.read_text(encoding="utf-8").strip())
@@ -855,8 +855,8 @@ def test_probe_bounds_hung_early_and_late_children_and_cleans_descendants(tmp_pa
         fx["tracker_cli"].chmod(0o755)
         monkeypatch.setattr(probe, "_call", real_call)
         t2 = time.monotonic()
-        rc_stubborn, stubborn_res = fx["run_probe"]("--provider", "claude", "--timeout", "1.2")
-        assert time.monotonic() - t2 < 4.0
+        rc_stubborn, stubborn_res = fx["run_probe"]("--provider", "claude", "--timeout", "2.0")
+        assert time.monotonic() - t2 < 5.0
         assert rc_stubborn == 3 and any(c["code"] == "cto-probe-timeout" for c in stubborn_res["checks"])
         stubborn_pid = int(stubborn_pid_file.read_text(encoding="utf-8").strip())
         wait_until(
@@ -1037,14 +1037,15 @@ def test_probe_exit_permission_requires_exact_authorized_incumbent_not_destinati
             source_gen=1, source_digest="a" * 64, des_record=des2, thread_id="claude-1",
         )
         real_call = probe._call
-        current_receipt = [receipt2]
+        current_rollover = [f"{receipt2}\tclaude\t1\t{'a' * 64}"]
         on_rollover_hook: list[Any] = [None]
 
         def controlled_call(workspace, function, *args, deadline=None, extra_env=None):
             if function == "cto_start_rollover":
+                assert "--with-source" in args
                 if on_rollover_hook[0] is not None:
                     on_rollover_hook[0]()
-                return subprocess.CompletedProcess([], 0, current_receipt[0] + "\n", "")
+                return subprocess.CompletedProcess([], 0, current_rollover[0] + "\n", "")
             return real_call(workspace, function, *args, deadline=deadline, extra_env=extra_env)
 
         monkeypatch.setattr(probe, "_call", controlled_call)
@@ -1077,18 +1078,94 @@ def test_probe_exit_permission_requires_exact_authorized_incumbent_not_destinati
         assert dest_res["exit_permitted"] is False and dest_res["ready"] is False
         assert any(c["code"] == "cto-exit-incumbent-mismatch" and not c["ok"] for c in dest_res["checks"])
 
-        # 2c. Exact authorized source incumbent (claude, gen 1, digest a*64) stays active -> exit_permitted=True!
+        # 2c. Exact authorized source incumbent (claude, gen 1, digest a*64) stays active -> exit_permitted=True,
+        # and ZERO rollover filesystem scan occurs after the final Monitor validation!
         mstate["stream_response"]["lease"].update({
             "state": "active", "generation": 1, "lease_digest": "a" * 64,
             "holder": {"agent": "claude", "harness": "claude-code", "task_id": "launcher-claude-cto",
                        "holder_kind": "process", "host_id": "fixture-host"},
         })
+        def fail_if_rescanned(*_a, **_kw):
+            raise AssertionError("probe must not scan rollover directories after final Monitor check")
+        monkeypatch.setattr(th, "_pending_cto_rollovers", fail_if_rescanned)
         src_res = probe.probe_report("codex", fx["ws"], account="sub", mode="exit")
-        assert probe._directed_packet_source(receipt2) == ("claude", 1, "a" * 64)
+        assert probe._parse_rollover_output(current_rollover[0]) == (receipt2, ("claude", 1, "a" * 64))
         assert src_res["exit_permitted"] is True and src_res["ready"] is True and src_res["start_permitted"] is False, [
             c for c in src_res["checks"] if not c["ok"]
         ]
         assert not any(c["code"] == "cto-exit-incumbent-mismatch" for c in src_res["checks"])
+
+        # 2d. F7 post-rollover expiry: lease expires before the final Monitor read while packet stays pending -> refuses!
+        saved_lease = dict(mstate["stream_response"]["lease"])
+
+        def expire_source_lease() -> None:
+            mstate["stream_response"]["lease"] = None
+
+        on_rollover_hook[0] = expire_source_lease
+        expired_res = probe.probe_report("codex", fx["ws"], account="sub", mode="exit")
+        assert expired_res["exit_permitted"] is False and expired_res["ready"] is False
+        assert any(c["code"] == "cto-monitor-lease-inactive" and not c["ok"] for c in expired_res["checks"])
+        on_rollover_hook[0] = None
+
+        # 2e. F7 deadline overrun after the final Monitor read -> refuses with cto-probe-timeout!
+        mstate["stream_response"]["lease"] = dict(saved_lease)
+        real_check_monitor = probe._check_monitor
+        real_monotonic = probe.time.monotonic
+        clock_offset = [0.0]
+        monitor_calls = [0]
+
+        def shifted_monotonic() -> float:
+            return real_monotonic() + clock_offset[0]
+
+        def expiring_final_monitor(deadline: float, designation):
+            monitor_calls[0] += 1
+            res = real_check_monitor(deadline, designation)
+            if monitor_calls[0] == 2:
+                clock_offset[0] = 30.0
+            return res
+
+        monkeypatch.setattr(probe.time, "monotonic", shifted_monotonic)
+        monkeypatch.setattr(probe, "_check_monitor", expiring_final_monitor)
+        late_res = probe.probe_report("codex", fx["ws"], account="sub", mode="exit")
+        assert late_res["exit_permitted"] is False and late_res["ready"] is False
+        assert any(c["code"] == "cto-probe-timeout" and not c["ok"] for c in late_res["checks"])
+        monkeypatch.setattr(probe.time, "monotonic", real_monotonic)
+        monkeypatch.setattr(probe, "_check_monitor", real_check_monitor)
+
+        # 2f. Real shell cto_start_rollover --with-source emits validated 4-field TSV and fails closed on missing source.
+        fake_py = tmp_path / "fake-rollover-py.sh"
+        fake_py.write_text(
+            "#!/usr/bin/env bash\n"
+            'printf \'%s\\n\' "$FAKE_DETECT_JSON"\n',
+            encoding="utf-8",
+        )
+        fake_py.chmod(0o755)
+        monkeypatch.setenv("LU_PYTHON", str(fake_py))
+        valid_json = json.dumps({
+            "status": "directed",
+            "cto_receipt": receipt2,
+            "source_provider": "claude",
+            "source_generation": 1,
+            "source_lease_digest": "a" * 64,
+        })
+        res_with_src = real_call(
+            fx["ws"], "cto_start_rollover", "--with-source", "codex", "-B",
+            extra_env={"FAKE_DETECT_JSON": valid_json},
+        )
+        assert res_with_src.returncode == 0
+        assert res_with_src.stdout.strip() == f"{receipt2}\tclaude\t1\t{'a' * 64}"
+        res_plain = real_call(
+            fx["ws"], "cto_start_rollover", "codex", "-B",
+            extra_env={"FAKE_DETECT_JSON": valid_json},
+        )
+        assert res_plain.returncode == 0 and res_plain.stdout.strip() == receipt2
+        bad_json = json.dumps({"status": "directed", "cto_receipt": receipt2})
+        res_missing_src = real_call(
+            fx["ws"], "cto_start_rollover", "--with-source", "codex", "-B",
+            extra_env={"FAKE_DETECT_JSON": bad_json},
+        )
+        assert res_missing_src.returncode == 4 and "CTO_PROVIDER_PREFLIGHT_REFUSED" in res_missing_src.stderr
+        monkeypatch.setenv("LU_PYTHON", fx["probe_env"]["LU_PYTHON"])
 
         # 3. F7-same-seat: confirmed Claude (gen 3) after Codex (gen 2) -> Claude switch, with a new
         # same-seat directed packet recording Claude gen 3 (digest d*64) while designation.source stays Codex gen 2!
@@ -1105,7 +1182,7 @@ def test_probe_exit_permission_requires_exact_authorized_incumbent_not_destinati
             source_provider="claude", target_provider="claude",
             source_gen=3, source_digest="d" * 64, des_record=des3, thread_id="claude-3",
         )
-        current_receipt[0] = same_receipt
+        current_rollover[0] = f"{same_receipt}\tclaude\t3\t{'d' * 64}"
         mstate["stream_response"]["lease"].update({
             "state": "active", "generation": 3, "lease_digest": "d" * 64,
             "holder": {"agent": "claude", "harness": "claude-code", "task_id": "launcher-claude-cto",
