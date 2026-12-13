@@ -5,6 +5,11 @@ Only the existing package-3 import codemod was applied before extraction.
 
 from __future__ import annotations
 
+import json
+import subprocess
+from pathlib import Path
+from urllib.parse import parse_qs, urlsplit
+
 import pytest
 
 from lu_machinery.opsec import prepublish
@@ -62,7 +67,7 @@ def bound_case():
 
 def derive(case):
     ledger, observation, pull, run, jobs = case
-    return lo.merged_run_evidence(ledger, observation, pull=pull, runs=[run], queued=True, jobs=jobs, now=NOW)
+    return lo.merged_run_evidence(ledger, observation, pull=pull, run=run, jobs=jobs, now=NOW)
 
 
 def closeout_reads(case, root):
@@ -73,7 +78,6 @@ def closeout_reads(case, root):
         assert request_root == root
         assert request.fields["repo"] == "org/repo"
         return {
-            "read-queue-status": queue_status(True),
             "read-pull": pull, "read-runs": [{"total_count": 1, "workflow_runs": [run]}],
             "read-run": run, "read-jobs": [{"total_count": len(jobs), "jobs": jobs}],
         }[request.verb]
@@ -121,22 +125,35 @@ def direct_case(bound_case, monkeypatch, tmp_path):
     observation["github"]["pr"]["checks"] = checks
     fleet_row(monkeypatch, required_workflow=[run["path"] for run in runs])
 
-    def api(root, request):
-        assert root == tmp_path and request.fields["repo"] == "org/repo"
-        number = request.fields.get("number")
-        if request.verb == "read-pull":
-            return pull
-        if request.verb == "read-queue-status":
-            assert request.fields["branch"] == "main" and number == 77
-            return mode
-        if request.verb == "read-runs":
-            assert request.fields["sha"] == HEAD
-            return [{"total_count": len(runs), "workflow_runs": runs}]
-        if request.verb == "read-run":
-            return next(row for row in runs if row["id"] == number)
-        assert request.verb == "read-jobs"
-        return [{"total_count": len(jobs[number]), "jobs": jobs[number]}]
+    def transport(argv, **kwargs):
+        assert kwargs["fresh"] and kwargs["cwd"] == tmp_path
+        endpoint = urlsplit(argv[4])
+        query = parse_qs(endpoint.query)
+        path = endpoint.path.removeprefix("repos/org/repo/")
+        if path == "graphql":
+            request = json.loads(Path(argv[6]).read_text())
+            assert "isMergeQueueEnabled" in request["query"]
+            assert request["variables"] == {"owner": "org", "name": "repo", "branch": "main", "number": 77}
+            response = mode
+        elif path == "pulls/77":
+            response = pull
+        elif path == "actions/runs":
+            assert argv[-2:] == ["--paginate", "--slurp"]
+            if query.get("event") == ["merge_group"]:
+                assert query["head_sha"] == [MERGE]
+                response = [{"total_count": 0, "workflow_runs": []}]
+            else:
+                assert query["head_sha"] == [HEAD] and "event" not in query
+                response = [{"total_count": len(runs), "workflow_runs": runs}]
+        else:
+            assert path.startswith("actions/runs/")
+            number = int(path.split("/")[2])
+            if path.endswith("/jobs"):
+                response = [{"total_count": len(jobs[number]), "jobs": jobs[number]}]
+            else:
+                response = next(row for row in runs if row["id"] == number)
+        return subprocess.CompletedProcess(argv, 0, json.dumps(response), "")
 
-    monkeypatch.setattr(mc, "_closeout_api", api)
+    monkeypatch.setattr(mc.github_client, "run", transport)
     monkeypatch.setattr(mc, "_gh_json", lambda *a, **k: [[{"number": 77, "head": {"label": f"org:{branch}"}}]])
     return ledger, observation, pull, mode["data"]["repository"]["pullRequest"], runs, jobs

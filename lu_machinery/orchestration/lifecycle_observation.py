@@ -798,7 +798,8 @@ def _verify_pr_checks(pr: Mapping[str, Any], required: list[dict[str, Any]], run
         actual = {
             (row["workflowId"], row["url"]) for row in checks
             if row.get("status") == "COMPLETED" and row.get("conclusion") == "SUCCESS"
-            and row.get("appSlug") == "github-actions" and type(row.get("workflowId")) is int
+            and row.get("appSlug") == "github-actions" and row.get("appId") == 15368
+            and type(row.get("workflowId")) is int
             and isinstance(row.get("url"), str)
         }
         if actual != expected or len(checks) != len(expected):
@@ -810,8 +811,9 @@ def merged_run_evidence(
     observation: dict[str, Any],
     *,
     pull: Mapping[str, Any],
-    runs: list[Mapping[str, Any]],
-    queued: bool,
+    run: Mapping[str, Any] | None = None,
+    pr_runs: list[Mapping[str, Any]] | None = None,
+    queue_enabled: bool | None = None,
     jobs: list[dict[str, Any]],
     now: str,
     record_delivery_evidence: bool = False,
@@ -846,9 +848,15 @@ def merged_run_evidence(
         or observed_pr.get("merge_sha") != merge
     ):
         raise ObservationRefusal("CLOSEOUT_MERGED_PR_MISMATCH")
+    queued = run is not None
+    if not queued and queue_enabled is not False:
+        raise ObservationRefusal("CLOSEOUT_QUEUE_MODE_UNKNOWN")
+    if queued and (pr_runs is not None or queue_enabled is not None):
+        raise ObservationRefusal("CLOSEOUT_MERGE_RUN_MISMATCH")
+    runs = [run] if run is not None else pr_runs
     workflows = closeout_workflows(repository, queued)
     sha = merge if queued else head
-    if len(runs) != len(workflows) or not runs:
+    if not runs or len(runs) != len(workflows):
         raise ObservationRefusal("CLOSEOUT_MERGE_RUN_MISMATCH")
     if not queued and (not isinstance(pull["head"].get("repo"), Mapping)
                        or pull["head"].get("ref") != observed_pr.get("head_branch")):
@@ -858,22 +866,25 @@ def merged_run_evidence(
     by_id = {run["id"]: run for run in runs}
     if len(by_id) != len(runs) or (not queued and len({run["workflow_id"] for run in runs}) != len(runs)):
         raise ObservationRefusal("CLOSEOUT_MERGE_RUN_MISMATCH")
-    if {job.get("run_id") for job in jobs} != by_id.keys() or len({job.get("id") for job in jobs}) != len(jobs):
+    if not jobs or len({job.get("id") for job in jobs}) != len(jobs):
         raise ObservationRefusal("CLOSEOUT_JOBS_INCOMPLETE")
     for job in jobs:
-        job_id, run_id = job.get("id"), job["run_id"]
+        job_id, run_id = job.get("id"), job.get("run_id")
         if (
-            type(job_id) is not int or job_id < 1 or type(run_id) is not int
+            type(job_id) is not int or job_id < 1 or type(run_id) is not int or run_id not in by_id
             or type(job.get("run_attempt")) is not int or job["run_attempt"] != by_id[run_id]["run_attempt"]
             or job.get("head_sha") != sha
             or not _matches_repository_url(job.get("html_url"), repository, f"actions/runs/{run_id}/job/{job_id}")
         ):
             raise ObservationRefusal("CLOSEOUT_JOB_RUN_MISMATCH")
+    job_runs = {job["id"]: by_id[job["run_id"]] for job in jobs}
+    if {row["id"] for row in job_runs.values()} != by_id.keys():
+        raise ObservationRefusal("CLOSEOUT_JOBS_INCOMPLETE")
     required_jobs = []
     for name in updated["required_checks"]:
         required = [job for job in jobs if job.get("name") == name]
         if not required or not all(
-            _execution_succeeded(job, merged_at=merged_at, not_before=by_id[job["run_id"]]["run_started_at"])
+            _execution_succeeded(job, merged_at=merged_at, not_before=job_runs[job["id"]]["run_started_at"])
             for job in required
         ):
             raise ObservationRefusal("CLOSEOUT_REQUIRED_CHECK_NOT_EXECUTED")
@@ -952,7 +963,7 @@ def merged_run_evidence(
                     or len(matching) != 1):
                 continue
             job = matching[0]
-            if not _execution_succeeded(job, merged_at=merged_at, not_before=by_id[job["run_id"]]["run_started_at"]):
+            if not _execution_succeeded(job, merged_at=merged_at, not_before=job_runs[job["id"]]["run_started_at"]):
                 continue
             steps = job.get("steps")
             if not isinstance(steps, list) or not all(isinstance(step, dict) for step in steps):
@@ -965,7 +976,7 @@ def merged_run_evidence(
                 continue
             mapped.setdefault(record["ac_id"], []).append({
                 "evidence_id": record["id"], "type": kind, "job_id": job["id"], "check": job["name"],
-                "step_names": names, "url": job["html_url"], "run_id": job["run_id"],
+                "step_names": names, "url": job["html_url"],
             })
         valid.setdefault(record["ac_id"], set()).add(kind)
 
@@ -980,11 +991,12 @@ def merged_run_evidence(
         if "ci" in required_types - valid_types:
             if executed:
                 source = executed[0]
+                source_run = job_runs[source["job_id"]]
                 updated, evidence = tl.add_evidence(
                     updated, ac_id=ac_id, evidence_type="ci", summary="Verified execution of mapped criterion steps",
                     url=source["url"], commit=head, recorded_at=now,
                     details={"step_names": source["step_names"], "source_evidence_id": source["evidence_id"],
-                             "run_id": source["run_id"], "run_attempt": by_id[source["run_id"]]["run_attempt"],
+                             "run_id": source_run["id"], "run_attempt": source_run["run_attempt"],
                              "merge_sha": merge,
                              "execution_sha256": execution_sha256},
                 )
@@ -1055,7 +1067,7 @@ def validated_merged_criteria(ledger: Mapping[str, Any], observation: Mapping[st
             raise ObservationRefusal("CLOSEOUT_RECEIPT_STALE_OR_MISMATCHED")
         _, verified = merged_run_evidence(
             ledger, deepcopy(observation), pull=execution["pull"],
-            queued=queued, runs=[execution["run"]] if queued else execution["runs"],
+            run=execution.get("run"), pr_runs=execution.get("runs"), queue_enabled=execution.get("queue_enabled"),
             jobs=execution["jobs"], now=observation["observed_at"],
         )
         fields = ("run_id", "run_attempt", "run_url") if queued else ("runs",)

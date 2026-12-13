@@ -89,14 +89,17 @@ not change the trusted publication destination used by dispatch finalization.
 
 ## Verify execution after merge
 
-Reconcile the bound ledger with the original required check names. Both
-`task_closeout reconcile` and `merge_closeout` read the merged PR and the base
-branch's queue setting. Unknown mode or conflicting PR, head or merge identity
-blocks execution proof. Never infer the branch mode from missing runs.
+Reconcile the bound ledger with the original required check names.
+Both `task_closeout reconcile` and `merge_closeout` first read the merged
+PR and look for merge-group runs on its merge SHA during its lifetime.
 
-- For a queue, use the successful `merge_group` run on the merge SHA and
-  the queue branch for this PR. Its workflow must match the registry.
-- Without a queue, use the latest `pull_request` run on the reviewed head
+- A queue candidate must prove a successful `merge_group` execution for this
+  PR on its queue branch and the single registered workflow. An incomplete
+  search or invalid candidate blocks closeout. Never retry as a direct merge.
+- An empty search alone proves nothing. With complete PR identity, closeout
+  reads the base branch's queue setting afresh. Only an explicit `false` for
+  the same merged PR and head permits direct execution proof, even for one
+  workflow. Use the latest `pull_request` run on the reviewed head
   for each registered workflow. The head branch must identify this PR
   exclusively during its lifetime. Each required check must match the
   successful job URL and workflow identity in the latest head checks.

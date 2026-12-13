@@ -1541,7 +1541,7 @@ def test_direct_closeout_preserves_author_and_checks_across_workflows(direct_cas
 @pytest.mark.parametrize("defect", [
     "unknown_mode", "moved_head", "wrong_merge", "missing_check", "superseded_green",
     "wrong_workflow", "wrong_path", "other_pr", "wrong_attempt", "group_required", "missing_job",
-    "ambiguous_branch", "newer_red", "unknown_branch", "no_flag", "conflicting_attempt",
+    "ambiguous_branch", "same_second_overlap", "newer_red", "unknown_branch", "no_flag", "conflicting_attempt", "wrong_app",
 ])
 def test_direct_closeout_refuses_unbound_or_superseded_execution(direct_case, tmp_path, monkeypatch, defect):
     ledger, observation, pull, mode, runs, jobs = direct_case
@@ -1558,6 +1558,8 @@ def test_direct_closeout_refuses_unbound_or_superseded_execution(direct_case, tm
         checks.append(dict(checks[0], startedAt=NOW, conclusion="FAILURE"))
     elif defect == "wrong_workflow":
         checks[2]["workflowId"] = 888
+    elif defect == "wrong_app":
+        checks[0]["appId"] = 42
     elif defect == "wrong_path":
         runs[1]["path"] = ".github/workflows/unrelated.yml"
     elif defect == "other_pr":
@@ -1568,6 +1570,12 @@ def test_direct_closeout_refuses_unbound_or_superseded_execution(direct_case, tm
         monkeypatch.setattr(mc, "_gh_json", lambda *a, **k: [[
             {"number": number, "head": {"label": "org:codex/42-closeout"}, "created_at": pull["created_at"]}
             for number in (77, 78)
+        ]])
+    elif defect == "same_second_overlap":
+        monkeypatch.setattr(mc, "_gh_json", lambda *a, **k: [[
+            {"number": 77, "head": {"label": "org:codex/42-closeout"}},
+            {"number": 78, "head": {"label": "org:codex/42-closeout"},
+             "created_at": "2026-07-15T12:00:00Z", "closed_at": pull["created_at"]},
         ]])
     elif defect == "unknown_branch":
         pull["base"].pop("ref")
@@ -1583,5 +1591,60 @@ def test_direct_closeout_refuses_unbound_or_superseded_execution(direct_case, tm
     else:
         jobs[121].pop()
     with pytest.raises((mc.MergeCloseoutError, mc.lifecycle_observation.ObservationRefusal), match="CLOSEOUT_"):
+        mc.collect_merged_run_evidence(tmp_path, ledger, observation, now=NOW)
+    assert "closeout_run" not in observation["github"]
+
+
+@pytest.mark.parametrize("enabled", [False, True, None, 0])
+def test_single_workflow_empty_group_search_requires_explicit_direct_mode(
+    direct_case, tmp_path, monkeypatch, enabled,
+):
+    """Missing group runs alone cannot qualify even an otherwise green PR."""
+    ledger, observation, _, mode, runs, _ = direct_case
+    ledger["required_checks"] = ["CI Gate"]
+    closeout_fixtures.fleet_row(monkeypatch, required_workflow=runs[-1]["path"])
+    mode["isMergeQueueEnabled"] = enabled
+    if enabled is False:
+        updated, report = mc.collect_merged_run_evidence(tmp_path, ledger, observation, now=NOW)
+        assert report["execution"]["queue_enabled"] is False
+        assert report["execution"]["runs"][0]["id"] == runs[-1]["id"]
+        assert mc.lifecycle_observation.validated_merged_criteria(updated, observation)["closure_ready"]
+    else:
+        reason = "CLOSEOUT_MERGE_RUN_MISSING" if enabled is True else "CLOSEOUT_QUEUE_MODE_UNKNOWN"
+        with pytest.raises(mc.MergeCloseoutError, match=reason):
+            mc.collect_merged_run_evidence(tmp_path, ledger, observation, now=NOW)
+
+
+@pytest.mark.parametrize("defect", ["failed", "wrong_workflow", "wrong_branch"])
+def test_bad_candidate_never_downgrades_to_green_direct_run(
+    direct_case, tmp_path, monkeypatch, defect,
+):
+    """A bad candidate remains blocking even if the current queue flag is false."""
+    ledger, observation, pull, _, runs, _ = direct_case
+    ledger["required_checks"] = ["CI Gate"]
+    closeout_fixtures.fleet_row(monkeypatch, required_workflow=runs[-1]["path"])
+    candidate = dict(runs[-1], id=999, event="merge_group", head_sha=pull["merge_commit_sha"],
+                     head_branch="gh-readonly-queue/main/pr-77-abcdef",
+                     html_url="https://github.com/org/repo/actions/runs/999")
+    if defect == "failed":
+        candidate["conclusion"] = "failure"
+    elif defect == "wrong_workflow":
+        candidate["path"] = runs[0]["path"]
+    else:
+        candidate["head_branch"] = "gh-readonly-queue/main/pr-78-abcdef"
+    read = mc._closeout_api
+
+    def api(root, request):
+        if request.verb == "read-runs":
+            return [{"total_count": 1, "workflow_runs": [candidate]}]
+        if request.verb == "read-run" and request.fields["number"] == 999:
+            return candidate
+        if request.verb == "read-jobs" and request.fields["number"] == 999:
+            return [{"total_count": 0, "jobs": []}]
+        return read(root, request)
+
+    monkeypatch.setattr(mc, "_closeout_api", api)
+    with pytest.raises((mc.MergeCloseoutError, mc.lifecycle_observation.ObservationRefusal),
+                       match=r"CLOSEOUT_MERGE_RUN_(MISSING|MISMATCH)"):
         mc.collect_merged_run_evidence(tmp_path, ledger, observation, now=NOW)
     assert "closeout_run" not in observation["github"]
