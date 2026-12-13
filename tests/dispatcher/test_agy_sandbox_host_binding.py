@@ -42,6 +42,63 @@ from lu_machinery.dispatcher import agy_sandbox
 from lu_machinery.fleet_comms.authority import AuthorityService
 from lu_machinery.review.isolation import _resolve_fixed_system_executable
 
+
+def test_account_writer_binds_review_broker_to_the_launched_process(tmp_path, monkeypatch, capfd):
+    """Defect class: the projected author cannot reach the host broker or uses caller-supplied launch identity."""
+    from lu_machinery.dispatcher import ownership, store, write_boundary
+    from lu_machinery.telemetry import emit
+
+    task, nonce = "account-writer", "a" * 32
+    worktree = tmp_path / "worktree"
+    worktree.mkdir()
+    tasks = tmp_path / "tasks"
+    tasks.mkdir()
+    scratch = tmp_path / "long-private-directory-for-host-broker" / "account-writer-scratch"
+    scratch.mkdir(parents=True)
+    record = {"task_id": task, "run_nonce": nonce, "agent": "agy", "mode": "workspace-write", "status": "running",
+              "agy_account": "b", "worktree_path": str(worktree), "trace_id": "b" * 32, "span_id": "c" * 16}
+    monkeypatch.setenv("LU_TASKS_DIR", str(tasks))
+    monkeypatch.setenv("LU_TASK_SCRATCH", str(scratch))
+    monkeypatch.setenv(ownership.TASK_ID_ENV, task)
+    monkeypatch.setenv(emit.TRACEPARENT_ENV, emit.traceparent(record))
+    monkeypatch.delenv(ownership.PLACED_WORKTREE_ENV, raising=False)
+    monkeypatch.setenv(write_boundary.AGY_REVIEW_BROKER_ENV, "/inherited-untrusted.sock")
+    store.record_path(task).write_text(json.dumps(record), encoding="utf-8")
+
+    def account_argv(_label, command, _env, **_):
+        return ["fake-bwrap", "--", *command], []
+
+    popen = subprocess.Popen
+
+    def bubblewrap(argv, *, env, pass_fds):
+        path = Path(env[write_boundary.AGY_REVIEW_BROKER_ENV])
+        assert path.parent.parent == scratch and path.is_socket()
+        assert argv[:5] == ["fake-bwrap", "--ro-bind", str(path.parent), str(path.parent), "--"]
+        return popen(argv[5:], env=env, pass_fds=pass_fds)
+
+    def host_step(_self, module, argv, verb, *, stdin, entry):
+        assert (module, argv, verb, entry) == (
+            "fleet_comms.peer_relay", [task, nonce, "review-wait"], "review-wait", "local_review_main",
+        )
+        assert json.loads(stdin) == {"review_task": "my-review", "review_nonce": "d" * 32}
+        return {"returncode": 0, "stdout": "host-broker-replied", "stderr": ""}
+
+    monkeypatch.setattr(agy_sandbox, "_account_argv", account_argv)
+    monkeypatch.setattr(subprocess, "Popen", bubblewrap)
+    monkeypatch.setattr(write_boundary._Broker, "_module", host_step)
+    script = (
+        "import os; from lu_machinery.dispatcher import write_boundary as wb; "
+        "payload = {'review_task': 'my-review', 'review_nonce': 'd' * 32}; "
+        "path = os.environ[wb.AGY_REVIEW_BROKER_ENV]; "
+        "assert wb.broker_call('github-read', {}, path=path)['returncode'] == 2; "
+        "print(wb.broker_call('review-wait', payload, path=path)['stdout'])"
+    )
+    assert agy_sandbox.account_main([
+        "--agy-account", "b", "--worktree", str(worktree), "--", sys.executable, "-c", script,
+    ]) == 0
+    assert capfd.readouterr().out == "host-broker-replied\n"
+    assert list(scratch.iterdir()) == []
+
 _HOST_SIBLING_FLAGS = frozenset({"--dev-bind", "--dev-bind-try", "--bind", "--bind-try", "--ro-bind", "--ro-bind-try", "--symlink"})
 
 _LAUNCH_SELECTOR = (

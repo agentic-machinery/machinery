@@ -1020,6 +1020,7 @@ def account_main(argv: list[str]) -> int:
     args = parser.parse_args(argv)
     command = args.command[1:] if args.command[:1] == ["--"] else args.command
     from lu_machinery.agent_runtime.agy_accounts import ACCOUNTS_FILE_ENV, AgyAccountRefused
+    from lu_machinery.dispatcher import ownership, write_boundary
 
     try:
         worktree = Path(args.worktree) if args.worktree else None
@@ -1033,19 +1034,59 @@ def account_main(argv: list[str]) -> int:
         return REFUSED
     # AGY gets the worker's environment without the binding location or an app-data override.
     env = {name: value for name, value in os.environ.items()
-           if name not in (ACCOUNTS_FILE_ENV, "AGY_APP_DATA_DIR", "ANTIGRAVITY_APP_DATA_DIR")}
+           if name not in (ACCOUNTS_FILE_ENV, "AGY_APP_DATA_DIR", "ANTIGRAVITY_APP_DATA_DIR",
+                           write_boundary.AGY_REVIEW_BROKER_ENV)}
     try:
+        if (task := env.get(ownership.TASK_ID_ENV)) and not env.get(ownership.PLACED_WORKTREE_ENV):
+            return _account_with_review_broker(task, args.agy_account, worktree, bwrap_argv, descriptors, env)
         for descriptor in descriptors:
             os.set_inheritable(descriptor, True)
         # bwrap_argv[0] is the fixed system bwrap (_resolve_fixed_system_executable); the rest is built above from
         # checked paths, the descriptors and the dispatcher's own AGY argv. env is the launcher's minimal child_env.
         # nosemgrep: python.lang.security.audit.dangerous-os-exec-audit, python.lang.security.audit.dangerous-os-exec-tainted-env-args
         os.execve(bwrap_argv[0], bwrap_argv, env)
-    except OSError as exc:
-        print(f"agy_account_write_refused: {type(exc).__name__}", file=sys.stderr)
-    for descriptor in descriptors:
-        os.close(descriptor)
+    except (OSError, ValueError, Refused) as exc:
+        reason = str(exc) if isinstance(exc, Refused) else type(exc).__name__
+        print(f"agy_account_write_refused: {reason}", file=sys.stderr)
+    finally:
+        for descriptor in descriptors:
+            os.close(descriptor)
     return REFUSED
+
+
+def _account_with_review_broker(task: str, account: str, worktree: Path | None, argv: list[str],
+                                descriptors: list[int], env: dict[str, str]) -> int:
+    """Keep the launcher's existing broker transport on the host while bubblewrap runs AGY."""
+    from tempfile import TemporaryDirectory
+
+    from lu_machinery.dispatcher import store, write_boundary
+    from lu_machinery.telemetry import emit
+
+    record = store.read(task, missing_ok=True)
+    if (record is None or record.get("status") not in store.ACTIVE or record.get("settling_at")
+            or record.get("agent") != "agy" or record.get("mode") != "workspace-write"
+            or record.get("agy_account") != account or record.get("placement") or worktree is None
+            or record.get("worktree_path") != str(worktree) or not isinstance(nonce := record.get("run_nonce"), str)):
+        raise Refused("agy_review_owner_unbound")
+    emit.check_traceparent(env, record)
+    scratch = env.get("LU_TASK_SCRATCH")
+    if not scratch or not Path(scratch).is_absolute():
+        raise Refused("agy_review_scratch_unbound")
+    with TemporaryDirectory(prefix="agy-review-", dir=scratch) as directory:
+        path = Path(directory) / "broker.sock"
+        broker = write_boundary._Broker(None, path, agy_review=(task, nonce))
+        try:
+            env[write_boundary.AGY_REVIEW_BROKER_ENV] = str(path)
+            entry = argv.index("--")
+            argv[entry:entry] = ["--ro-bind", directory, directory]
+            # The broker checks the kernel peer PID against the one launch it serves. Publish that PID before
+            # accepting any requests. The provider inherits the launcher's process group and standard streams.
+            with broker.state:
+                process = subprocess.Popen(argv, env=env, pass_fds=tuple(descriptors))  # nosemgrep: python.lang.security.audit.dangerous-subprocess-use-audit
+                broker.agy_process = process
+            return process.wait()
+        finally:
+            broker.cleanup()
 
 
 def bind_inputs(paths: list[str], *, repo_root: Path, keep_bytes: bool = False) -> list[dict]:

@@ -15,6 +15,8 @@ from dataclasses import replace
 
 import pytest
 
+from lu_machinery.agent_runtime import runner
+from lu_machinery.agent_runtime.adapters.base import InvocationPlan
 from lu_machinery.agent_runtime.attempt_network import (
     AttemptEgress,
     Limits,
@@ -23,16 +25,14 @@ from lu_machinery.agent_runtime.attempt_network import (
     host_addresses,
     validate_answers,
 )
+from lu_machinery.agent_runtime.result import ParseResult
 from lu_machinery.common.repo_root import machinery_path
-from tests.agent_runtime.agy_hook_helpers import bind_registration_runtime as bind_registration_runtime
-from tests.agent_runtime.agy_hook_helpers import registration_host as registration_host
-from tests.agent_runtime.product_roots import agent_runtime_roots, configured_roots  # noqa: F401
 from lu_machinery.dispatcher import cli, git, store, worker
 from lu_machinery.dispatcher.types import TaskSpec
-from lu_machinery.agent_runtime import runner
-from lu_machinery.agent_runtime.adapters.base import InvocationPlan
-from lu_machinery.agent_runtime.result import ParseResult
+from tests.agent_runtime.agy_hook_helpers import bind_registration_runtime as bind_registration_runtime
+from tests.agent_runtime.agy_hook_helpers import registration_host as registration_host
 from tests.agent_runtime.attempt_boundary_support import attempt_config, manifest_world, world  # noqa: F401
+from tests.agent_runtime.product_roots import agent_runtime_roots, configured_roots  # noqa: F401
 from tests.helpers import current_sol
 
 CURRENT_SOL = current_sol()
@@ -393,10 +393,10 @@ def test_bound_attempt_runs_only_inside_the_attempt_boundary_with_the_exact_prom
 
     from lu_machinery.agent_runtime import attempt_boundary, review_mcp, runner
     from lu_machinery.agent_runtime.attempt_network import AttemptEgress
-
     from lu_machinery.agent_runtime.errors import AgentTimeoutError, AgentUnavailableError
     from lu_machinery.dispatcher import headroom
     from lu_machinery.review.render_contract import rules_core_context
+    from lu_machinery.telemetry import emit
 
     destination_limit = 256
     args = cli.build_parser().parse_args(["dispatch", "--agent", "sol", "--model", CURRENT_SOL, *attempt,
@@ -412,6 +412,10 @@ def test_bound_attempt_runs_only_inside_the_attempt_boundary_with_the_exact_prom
                     tmp_path / "tasks" / "task.result", options=dict(review_attempt=str(tmp_path / "manifest.yaml")))
     record = store.new_record(spec, dict(key="public", github="example/public"), "codex/task", "a" * 40,
                               dict(vars(args), research_owned_path=[]), binding=binding)
+    trace = emit.mint_trace()
+    record.update(trace)
+    record["options"].update(trace)
+    monkeypatch.setenv(emit.TRACEPARENT_ENV, emit.traceparent(record))
     record["review_contract"] = dict(input_root=str(tmp_path), machinery_dependencies={"rules_core": dependency},
                                      prompt_sha256=store.digest(rendered))
     path = store.create(record, rendered)
