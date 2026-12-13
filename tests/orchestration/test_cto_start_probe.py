@@ -4,6 +4,7 @@ import json
 import re
 import shlex
 import subprocess
+from pathlib import Path
 
 import pytest
 
@@ -76,6 +77,61 @@ def test_rendered_wrapper_requires_a_physical_file_and_preserves_literal_account
     link.symlink_to(wrapper)
     with pytest.raises(OSError):
         cto_start_policy(link)
+
+
+@pytest.mark.parametrize("case", [
+    "physical", "symlink", "linked-parent", "noncanonical", "missing", "nonexecutable", "directory",
+    "os-error", "runtime-error",
+])
+def test_claude_readiness_requires_a_physical_executable_launcher(tmp_path, monkeypatch, capsys, case):
+    root = tmp_path.resolve()
+    package = root / "package"
+    package.mkdir()
+    launcher = package / "start-claude-cto.sh"
+    launcher.touch(mode=0o700)
+    configured = str(launcher)
+    if case == "symlink":
+        link = root / launcher.name
+        link.symlink_to(launcher)
+        configured = str(link)
+    elif case == "linked-parent":
+        link = root / "linked"
+        link.symlink_to(package, target_is_directory=True)
+        configured = str(link / launcher.name)
+    elif case == "noncanonical":
+        configured = f"{package}/./{launcher.name}"
+    elif case == "missing":
+        configured = str(root / "absent")
+    elif case == "nonexecutable":
+        launcher.chmod(0o600)
+    elif case == "directory":
+        configured = str(package)
+    elif case in {"os-error", "runtime-error"}:
+        resolve = Path.resolve
+
+        def fail_launcher_resolution(path, strict=False):
+            if path == launcher and strict:
+                raise OSError if case == "os-error" else RuntimeError
+            return resolve(path, strict=strict)
+
+        monkeypatch.setattr(Path, "resolve", fail_launcher_resolution)
+
+    policy = {"REPO": str(root), "CFG": str(root), "CODEX_ENABLED": "0", "LAUNCHER": configured,
+              "ACCOUNT_A": str(root / "account")}
+    monkeypatch.setattr(probe, "cto_start_policy", lambda _wrapper: policy)
+
+    def passed(_root, function, *_args):
+        return subprocess.CompletedProcess([], 0, "a\n" if function == "cto_start_saved_account" else "50\n", "")
+
+    monkeypatch.setattr(probe, "_call", passed)
+    expected = case == "physical"
+    result = probe.main(["--provider", "claude"])
+    verdict = json.loads(capsys.readouterr().out)
+    assert {check["code"]: check["ok"] for check in verdict["checks"]} == {
+        "cto-role-readable": True, "claude-launcher": expected, "claude-account": True, "claude-weekly-usage": True,
+    }
+    assert verdict["ready"] is expected
+    assert result == (0 if expected else 3)
 
 
 @pytest.mark.parametrize(("provider", "status", "code", "ok"), [

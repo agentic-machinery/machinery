@@ -142,7 +142,14 @@ def probe(provider: str, workspace: Path | None) -> list[Check]:
     checks.append(_check(root, "cto-role-readable", "cto_start_role", str(Path(policy["CFG"]) / "CTO-ROLE-PROMPT.txt")))
     if provider == "claude":
         launcher = Path(policy["LAUNCHER"])
-        available = launcher.is_absolute() and launcher.is_file() and os.access(launcher, os.X_OK)
+        try:
+            available = (
+                launcher.is_absolute() and str(launcher) == policy["LAUNCHER"]
+                and not launcher.is_symlink() and launcher.resolve(strict=True) == launcher
+                and launcher.is_file() and os.access(launcher, os.X_OK)
+            )
+        except (OSError, RuntimeError):
+            available = False
         checks.append({"code": "claude-launcher", "ok": available, "detail": "Package launcher availability."})
         try:
             selected = _call(root, "cto_start_saved_account", str(Path(policy["CFG"]) / "claude-account"))
