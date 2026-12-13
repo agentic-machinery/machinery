@@ -52,7 +52,19 @@ the probe.
   --model gpt-6.3-astra --answers "$recall_answers" --context-tokens "$observed_context_tokens"
 ```
 
-Continue with at least eight correct anchors, exact critical IDs, a clear fresh
-CTO tracker check and a Monitor-backed hydration capsule with
-`execution_allowed: true`. If any check fails or the compact count is unknown,
-stop driving and signal handback to the keeper. The supervisor closes the lease.
+Continue only after a passing score. Require at least eight correct anchors,
+exact critical IDs, the unchanged handoff, the native thread bound to the
+current launcher lease and Monitor hydration with `execution_allowed: true`.
+
+The score runs a fresh `lu-driver-state check --lane cto --json`. Exit 0
+requires an empty list. Exit 3 reports findings. Only `STALE` and `OVERDUE`
+may remain, alone or together. Keep the counts and every reported row in
+the recovery report. Follow up by item ID with `lu-driver-state show <ID>`
+and check current evidence before acting. Never clear a flag to resume.
+
+The score also checks the current dispatch inventory. Each active CTO worker
+must have a live supervisor and matching Monitor evidence for its exact task
+ID and full run nonce. An empty live set is valid only after a successful
+inventory read. Missing, malformed or contradictory evidence, any other flag,
+a failed check or an unknown compact count requires handback. Stop driving
+and signal the keeper. The supervisor closes the lease.

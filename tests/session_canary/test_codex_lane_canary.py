@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import subprocess
 import sys
 from pathlib import Path
 
@@ -60,9 +61,15 @@ def test_score_fail_handoff_closes_exact_lease_and_exits(
     ("failure", "reason"),
     [
         ("wrong-note-id", "CTO_CANARY_CRITICAL_ID_MISMATCH"),
+        ("wrong-item", "CTO_CANARY_CRITICAL_ID_MISMATCH"),
+        ("note-changed", "CTO_CANARY_NOTE_MISMATCH"),
+        ("deep-answers", "CTO_CANARY_UNVERIFIED"),
         ("low-recall", "CTO_CANARY_RECALL_FAILED"),
+        ("native-identity", "CTO_CANARY_IDENTITY_UNVERIFIED"),
         ("tracker", "CTO_CANARY_TRACKER_UNVERIFIED"),
+        ("worker", "CTO_CANARY_WORKERS_UNVERIFIED"),
         ("hydration", "CTO_CANARY_HYDRATION_BLOCKED"),
+        ("age-only", ""),
         ("", ""),
     ],
 )
@@ -70,6 +77,11 @@ def test_cto_canary_uses_db_lane_and_stops_without_closing_lease(
     tmp_path, monkeypatch, capsys, failure, reason,
 ):
     """Empty lifecycle streams starve CTO recall, or fuzzy scores hide identity and lease failures."""
+    from lu_machinery import driver_state
+    from lu_machinery.dispatcher import store
+    from lu_machinery.fleet import pr_identity
+    from lu_machinery.orchestration import thread_handoff
+
     selector = codex_lane.handoff_select
     predecessor = "claude" if failure in ("tracker", "low-recall") else "codex"
     destination = "codex" if predecessor == "claude" else "claude"
@@ -93,21 +105,51 @@ def test_cto_canary_uses_db_lane_and_stops_without_closing_lease(
     }
     calls = []
 
-    def driver_state(cli, *args):
+    def read_state(cli, *args):
         calls.append(args)
         if args == ("list", "--lane", "cto", "--kind", "handoff_note", "--json"):
             return [dict(note, statement="List preview only.")]
         if args == ("show", "--", "C-300"):
             return note
-        assert args == ("check", "--lane", "cto", "--json")
-        return [{"flag": "STALE"}] if failure == "tracker" else []
+        pytest.fail(f"unexpected driver-state call {args}")
+
+    def verify_identity(harness, thread_id):
+        assert (harness, thread_id) == ("codex-cli", "native-test-thread")
+        if failure == "native-identity":
+            raise ValueError("unbound")
+
+    run = subprocess.run
+
+    def tracker(command, **kwargs):
+        if command[1:2] != ["check"]:
+            return run(command, **kwargs)
+        assert command == [sys.executable, "check", "--lane", "cto", "--json"]
+        calls.append(command[1:])
+        rows = [] if not failure else [_finding("STALE"), _finding("OVERDUE")]
+        if failure == "tracker":
+            rows.append(_finding("UNOWNED"))
+        return subprocess.CompletedProcess(command, 3 if rows else 0, json.dumps(rows), "")
+
+    task = _live_task()
+
+    def monitor(task_id, *, run_nonce):
+        assert (task_id, run_nonce) == ("sample", "a" * 32)
+        calls.append(("worker",))
+        return {"alive": True, "task": dict(task, run_nonce="b" * 32) if failure == "worker" else task}
+
+    monkeypatch.setenv("CODEX_THREAD_ID", "native-test-thread")
+    monkeypatch.setattr(thread_handoff, "_require_cto_native_identity", verify_identity)
+    monkeypatch.setattr(subprocess, "run", tracker)
+    monkeypatch.setattr(store, "strict_task_inventory", lambda *, include_archive: [task] if failure else [])
+    monkeypatch.setattr(pr_identity, "supervisor_liveness", lambda record: True)
+    monkeypatch.setattr(driver_state, "_fetch_monitor_task", monitor)
 
     monkeypatch.setattr(selector, "launcher_stream_id", lambda epic: "epic:10453" if epic == "epics" else "")
     monkeypatch.setattr(selector, "load_stream_entries", lambda stream, **_: [] if not pinned else [
         {"type": "binding_order", "body": f"Binding order number {index}"} for index in range(1, 5)
     ] + [{"type": "negative_constraint", "body": "Respect the operator scope."}])
     monkeypatch.setenv(selector.DRIVER_STATE_CLI_ENV, sys.executable)
-    monkeypatch.setattr(selector, "_read_driver_state", driver_state)
+    monkeypatch.setattr(selector, "_read_driver_state", read_state)
     monkeypatch.setattr(
         codex_lane.shared_hydration, "build_hydration_capsule_with_retry",
         lambda stream, lane: ({"execution_allowed": failure != "hydration"}, 1),
@@ -135,26 +177,164 @@ def test_cto_canary_uses_db_lane_and_stops_without_closing_lease(
         } <= set(answers.values())
     if failure == "wrong-note-id":
         answers["handoff-note-id"] = "C-301"
+    elif failure == "wrong-item":
+        answers["next-handoff-1"] = "Reconcile C-399."
+    elif failure == "note-changed":
+        note["statement"] += "Updated after mint."
+    elif failure == "deep-answers":
+        # The general scorer accepts this depth. The CTO artifact reader refuses it.
+        answers["extra"] = json.loads("[" * 33 + "]" * 33)
     elif failure == "low-recall":
         for key in ("workset-2", "constraint-1", "constraint-2"):
             answers[key] = "wrong"
-    elif not failure:
+    elif not reason:
         answers.pop("constraint-1")
         answers.pop("constraint-2")
     path = tmp_path / "answers.json"
     path.write_text(json.dumps(answers))
     result = codex_lane.main([*base, "score", *common, "--answers", str(path), "--model", "gpt-6.3-astra"])
     output = capsys.readouterr().out
-    assert sum(call[0] == "show" for call in calls) == (1 if failure == "low-recall" else 2)
-    assert sum(call[0] == "check" for call in calls) == int(failure in ("", "tracker", "hydration"))
+    assert sum(call[0] == "show" for call in calls) == (1 if failure in ("low-recall", "deep-answers") else 2)
+    assert sum(call[0] == "check" for call in calls) == int(failure in ("", "tracker", "worker", "hydration", "age-only"))
+    assert sum(call[0] == "worker" for call in calls) == int(failure in ("worker", "hydration", "age-only"))
+    if failure in ("tracker", "worker", "hydration", "age-only"):
+        assert "OVERDUE=1, STALE=1" in output and '"id": "C-1234"' in output
     verdict = json.loads((directory / "last_verdict.json").read_text())
-    if failure:
+    if reason:
         assert result == 2 and f"FAIL-HANDOFF ({reason})" in output
         assert verdict["verdict"] == "FAIL-HANDOFF"
         assert "continue the current driver" not in output
     else:
         assert result == 0 and "SCORE 8/10" in output and "continue the current driver" in output
         assert verdict["verdict"] == "PASS"
+
+
+def _finding(flag):
+    return {"id": "C-1234", "lane": "cto", "owner": "example", "flag": flag}
+
+
+@pytest.mark.parametrize("flags", [[], ["STALE"], ["OVERDUE"], ["STALE", "OVERDUE", "STALE"]])
+def test_tracker_keeps_every_age_finding_on_success(tmp_path, monkeypatch, capsys, flags):
+    """A real exit 3 must preserve the whole worklist, including repeated flags."""
+    rows = [dict(_finding(flag), id=f"C-{1000 + i}") for i, flag in enumerate(flags)]
+    cli = tmp_path / "tracker"
+    cli.write_text(
+        f"#!{sys.executable}\nimport sys\n"
+        "assert sys.argv[1:] == ['check', '--lane', 'cto', '--json']\n"
+        f"print({json.dumps(rows)!r})\nsys.exit({3 if rows else 0})\n"
+    )
+    cli.chmod(0o700)
+    monkeypatch.setenv("LU_DRIVER_STATE_CLI", str(cli))
+    codex_lane._check_cto_tracker()
+    lines = capsys.readouterr().out.splitlines()
+    assert [json.loads(line) for line in lines[1:]] == rows
+    for flag in set(flags):
+        assert f"{flag}={flags.count(flag)}" in lines[0]
+
+
+@pytest.mark.parametrize(
+    ("code", "payload"),
+    [
+        (0, [_finding("STALE")]), (3, []), (1, []), (2, [_finding("OVERDUE")]),
+        (3, [_finding("DONE_WITHOUT_EVIDENCE"), _finding("STALE")]), (3, [_finding("UNKNOWN")]),
+        (3, [{"flag": "STALE"}]), (3, [dict(_finding("STALE"), lane="other")]),
+        (3, [dict(_finding("STALE"), id="")]), (3, [dict(_finding("STALE"), owner=42)]),
+        (3, [None]), (0, {}), (0, None), (3, "["),
+        (3, '[{"id":"C-1234","lane":"cto","owner":"example","flag":"UNOWNED","flag":"STALE"}]'),
+    ],
+)
+def test_tracker_refuses_inconsistent_exit_unknown_or_malformed_rows(monkeypatch, code, payload):
+    monkeypatch.setenv("LU_DRIVER_STATE_CLI", sys.executable)
+    raw = payload if isinstance(payload, str) else json.dumps(payload)
+    monkeypatch.setattr(subprocess, "run", lambda cmd, **kw: subprocess.CompletedProcess(cmd, code, raw, ""))
+    with pytest.raises(ValueError, match="CTO_CANARY_TRACKER_UNVERIFIED"):
+        codex_lane._check_cto_tracker()
+
+
+def test_tracker_unavailable_is_not_an_empty_worklist(monkeypatch):
+    with pytest.raises(ValueError, match="CTO_CANARY_TRACKER_UNVERIFIED"):
+        codex_lane._check_cto_tracker()
+
+    def timeout(cmd, **kwargs):
+        raise subprocess.TimeoutExpired(cmd, kwargs["timeout"])
+
+    monkeypatch.setenv("LU_DRIVER_STATE_CLI", sys.executable)
+    monkeypatch.setattr(subprocess, "run", timeout)
+    with pytest.raises(ValueError, match="CTO_CANARY_TRACKER_UNVERIFIED"):
+        codex_lane._check_cto_tracker()
+
+
+def _live_task():
+    return {
+        "schema_version": 2, "task_id": "sample", "run_nonce": "a" * 32, "initiator": "claude-cto",
+        "status": "running", "pid": 42, "process_start": "example:1",
+    }
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        "missing-store", "damaged-record", "missing-nonce", "unknown-status", "dead-supervisor", "unattributed",
+        "invalid-initiator",
+        "missing-monitor", "dead", "wrong-task", "wrong-initiator", "finished", "settling", "replaced-process",
+        "valid", "no-live",
+    ],
+)
+def test_cto_workers_cannot_disappear_or_change_identity_during_reconciliation(tmp_path, monkeypatch, case):
+    """A missing inventory, dead run or contradictory task detail cannot certify zero live workers."""
+    from lu_machinery import driver_state
+    from lu_machinery.dispatcher import store
+    from lu_machinery.fleet import pr_identity
+
+    root = tmp_path / "tasks"
+    monkeypatch.setattr(store, "tasks_dir", lambda: root)
+    if case != "missing-store":
+        root.mkdir()
+        task = _live_task()
+        if case == "missing-nonce":
+            del task["run_nonce"]
+        elif case == "unknown-status":
+            task["status"] = "unknown"
+        elif case == "unattributed":
+            del task["initiator"]
+        elif case == "invalid-initiator":
+            task["initiator"] = []
+        elif case == "no-live":
+            task["status"] = "done"
+        (root / "sample.json").write_text("{" if case == "damaged-record" else json.dumps(task))
+        (root / "other.json").write_text(json.dumps(dict(_live_task(), task_id="other", initiator="another-lane")))
+        if case in ("valid", "no-live"):
+            # Optional caller labels and reservations must not veto an otherwise verified CTO recovery.
+            child = dict(_live_task(), task_id="review", initiator=None, parent_task_id="sample")
+            hold = {
+                "schema_version": 2, "task_id": "reserved", "run_nonce": "c" * 32, "status": "spawning",
+                "pid": None, "admission_hold": {"run_nonce": "c" * 32},
+            }
+            (root / "review.json").write_text(json.dumps(child))
+            (root / "reserved.json").write_text(json.dumps(hold))
+            (root / "unlabelled.json").write_text(json.dumps(dict(_live_task(), task_id="unlabelled", initiator=None)))
+
+    calls = []
+
+    def monitor(task_id, *, run_nonce):
+        calls.append((task_id, run_nonce))
+        if case == "missing-monitor":
+            return None
+        overrides = {
+            "wrong-task": {"task_id": "sample-2"}, "wrong-initiator": {"initiator": "another-lane"},
+            "finished": {"status": "done"}, "settling": {"settling_at": "now"},
+            "replaced-process": {"process_start": "example:2"},
+        }
+        return {"alive": case != "dead", "task": _live_task() | overrides.get(case, {})}
+
+    monkeypatch.setattr(pr_identity, "supervisor_liveness", lambda record: case != "dead-supervisor")
+    monkeypatch.setattr(driver_state, "_fetch_monitor_task", monitor)
+    if case in ("valid", "no-live"):
+        codex_lane._verify_cto_workers()
+        assert calls == ([("sample", "a" * 32)] if case == "valid" else [])
+    else:
+        with pytest.raises(ValueError, match="CTO_CANARY_WORKERS_UNVERIFIED"):
+            codex_lane._verify_cto_workers()
 
 
 def test_hydrate_refuses_to_continue_when_capsule_is_blocked(
@@ -172,9 +352,14 @@ def test_hydrate_refuses_to_continue_when_capsule_is_blocked(
 
 def test_score_closes_lease_when_post_pass_hydration_blocks(monkeypatch: pytest.MonkeyPatch) -> None:
     closed: list[tuple[object, str]] = []
+
+    def close_lease(repo, epic):
+        closed.append((repo, epic))
+        return True
+
     monkeypatch.setattr(codex_lane._gl, "cmd_score", lambda args: 0)
     monkeypatch.setattr(codex_lane, "cmd_hydrate", lambda args: 2)
-    monkeypatch.setattr(codex_lane, "_close_exact_lease", lambda repo, epic: closed.append((repo, epic)) or True)
+    monkeypatch.setattr(codex_lane, "_close_exact_lease", close_lease)
 
     assert codex_lane.main(["score", "--epic", "harness", "--answers", "answers.json"]) == 2
     assert closed and closed[0][1] == "harness"
