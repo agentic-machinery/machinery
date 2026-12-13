@@ -2993,6 +2993,14 @@ def test_issue_2506_unresolved_executable_naming_primary_path_refused(
             'for source in a; do "$LU_PYTHON" -I -m pytest curriculum/tracked.md; done',
             id="for-loop-var-named-source",
         ),
+        pytest.param(
+            'attempt=1; echo "LU_PYTHON=$LU_PYTHON attempt=$((attempt+1))"; "$LU_PYTHON" -I -m pytest curriculum/tracked.md',
+            id="log-interpreter-with-bound-arithmetic-attempt",
+        ),
+        pytest.param(
+            'echo "LU_PYTHON= attempt $((attempt+1))"; "$LU_PYTHON" -I -m pytest curriculum/tracked.md',
+            id="log-interpreter-with-unset-arithmetic-attempt",
+        ),
     ],
 )
 def test_issue_2506_documented_interpreter_variables_allowed(repo: Path, outside_dir: Path, command: str):
@@ -3103,17 +3111,36 @@ def test_issue_2506_cmd_subst_trailing_operand_uses_outer_cwd(repo: Path):
 
 
 @pytest.mark.parametrize(
-    "command",
+    "command_template",
     [
         pytest.param('S=""; case "${S:=AGENTS.md}" in *) echo x > "$S" ;; esac', id="quoted-param-assign-in-case"),
-        pytest.param('S=/tmp/safe; case "$((S=0))" in *) echo x > "$S" ;; esac', id="quoted-arith-assign-in-case"),
+        pytest.param('S={outside}/safe; n="S=0"; case "$((n))" in *) echo x > "$S" ;; esac', id="indirect-quoted-arith-in-case"),
+        pytest.param('S={outside}/safe; n="S=0"; echo "$[n]"; echo x > "$S"', id="indirect-bracket-arith"),
+        pytest.param('S={outside}/safe; n="S=0"; ((n)); echo x > "$S"', id="indirect-arith-command"),
+        pytest.param('S={outside}/safe; n="S=0"; let n; echo x > "$S"', id="indirect-let-arith"),
+        pytest.param('S={outside}/safe; n="S=0"; declare -i X; X=n; echo x > "$S"', id="indirect-declare-int-attr"),
+        pytest.param('S={outside}/safe; n="S=0"; [[ 1 -eq 1 && n -eq 0 ]]; echo x > "$S"', id="indirect-double-bracket-arith"),
+        pytest.param('S={outside}/safe; n="S=0"; echo "${a[n]}"; echo x > "$S"', id="indirect-array-subscript-expansion"),
+        pytest.param('S={outside}/safe; n="S=0"; a[n]=1; echo x > "$S"', id="indirect-array-subscript-assign"),
+        pytest.param('S={outside}/safe; n="S=0"; V="a[n]"; unset "$V"; echo x > "$S"', id="indirect-unset-array-subscript"),
+        pytest.param('S={outside}/safe; n="S=0"; X=abc; echo "${X:n:1}"; echo x > "$S"', id="indirect-substring-slice"),
     ],
 )
-def test_issue_2506_case_selector_quoted_assignment_invalidates_binding(repo: Path, command: str):
-    """Defect class: a double-quoted parameter or arithmetic assignment in a case selector preserves a stale safe binding (#2506)."""
+def test_issue_2506_case_selector_quoted_assignment_invalidates_binding(
+    repo: Path, outside_dir: Path, command_template: str
+):
+    """Defect class: a quoted parameter assignment or indirect arithmetic evaluation preserves a stale safe binding (#2506)."""
+    command = command_template.replace("{outside}", str(outside_dir))
     result = _bash(repo, command, cwd=repo)
     assert result.returncode == 2, result.stderr
     assert "unresolved_shell_variable" in result.stderr
+
+
+def test_issue_2506_side_effect_free_arithmetic_preserves_safe_binding(repo: Path, outside_dir: Path):
+    """Defect class: a provably side-effect-free arithmetic expression over integer-literal bindings needlessly forgets safe path bindings (#2506)."""
+    command = f'S={outside_dir}/safe; a=1; b=2; echo "$((a+b))"; echo x > "$S"'
+    result = _bash(repo, command, cwd=repo)
+    assert result.returncode == 0, result.stderr
 
 
 def test_issue_2506_unresolved_executable_agy_payload_denies_with_variable_name(repo: Path):

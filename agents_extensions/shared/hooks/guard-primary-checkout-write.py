@@ -848,7 +848,9 @@ def _tokenize(command: str) -> list[str]:
 # Only the hook's own shell inherits them; a nested script (``sh -c``, ``eval``, ``find -exec``,
 # ``xargs``) may run under rebound values, so there they are unknown. The containment check
 # still decides every expanded path, and a resolved executable still goes through the writer checks.
-_INHERITED_VARIABLES = ("HOME", "TMPDIR", "LU_TASK_SCRATCH", "LU_PYTHON", "LEARN_UKRAINIAN_PYTHON")
+_INHERITED_PATH_VARIABLES = ("HOME", "TMPDIR", "LU_TASK_SCRATCH")
+_INHERITED_INTERPRETER_VARIABLES = ("LU_PYTHON", "LEARN_UKRAINIAN_PYTHON")
+_INHERITED_VARIABLES = (*_INHERITED_PATH_VARIABLES, *_INHERITED_INTERPRETER_VARIABLES)
 _VAR_REF_RE = re.compile(r"\$(?:([A-Za-z_][A-Za-z0-9_]*)|\{([A-Za-z_][A-Za-z0-9_]*)\})")
 # Matches ``$NAME`` / ``${NAME}`` in masked tokens, including double-quoted ``_QUOTED_DOLLAR``.
 _TOKEN_VAR_REF_RE = re.compile(rf"[\${_QUOTED_DOLLAR}](?:([A-Za-z_][A-Za-z0-9_]*)|\{{([A-Za-z_][A-Za-z0-9_]*)\}})")
@@ -861,11 +863,18 @@ _MASKED_EQ = _LITERAL_SENTINELS["="]
 _ASSIGNING_EXPANSION_RE = re.compile(
     rf"[\${_QUOTED_DOLLAR}]\{{([A-Za-z_][A-Za-z0-9_]*)(?:\[[^\]]*\])?:?[={_MASKED_EQ}]"
 )
-# Assignment and increment operators inside double-quoted arithmetic expansions (``"$((...))"`` / ``"$[...]"``).
+# Assignment / increment operators inside an extracted arithmetic expression (for explicit target checks).
 _ARITH_ASSIGN_RE = re.compile(
     r"(?:\+\+|--)\s*([A-Za-z_][A-Za-z0-9_]*)|"
     r"([A-Za-z_][A-Za-z0-9_]*)(?:\[[^\]]*\])?\s*(?:\+\+|--|(?:[+\-*/%&|^]|<<|>>)?=(?!=))"
 )
+# Any assignment operator inside an arithmetic expression (``=``, ``+=``, ``<<=``, etc.; excludes ``==``, ``!=``, ``<=``, ``>=``).
+_ARITH_MUTATION_OP_RE = re.compile(r"\+\+|--|<<=|>>=|(?<![=!<>])=(?!=)")
+# Characters permitted in a side-effect-free arithmetic expression proof (no ``$``, backticks, brackets, quotes, commas).
+_ARITH_UNSAFE_CHAR_RE = re.compile(r"[^A-Za-z0-9_ \t\n+\-*/%()&|^~<>!=?:]")
+_ARITH_IDENT_RE = re.compile(r"(?<![A-Za-z0-9_])([A-Za-z_][A-Za-z0-9_]*)")
+_INT_LITERAL_RE = re.compile(r"[+-]?[0-9]+")
+_ARITH_TEST_OPS = frozenset({"-eq", "-ne", "-lt", "-le", "-gt", "-ge"})
 _WHITESPACE_RE = re.compile(r"[ \t\n]")
 
 # Builtins whose ``NAME=value`` operands assign in the current shell.
@@ -874,8 +883,8 @@ _DECLARATION_BUILTINS = frozenset({"export", "declare", "typeset", "local", "rea
 _BINDING_DECLARATIONS = frozenset({"export", "declare", "typeset", "readonly"})
 # Commands that can reassign any variable behind the parser's back.
 _OPAQUE_ASSIGNERS = frozenset({"source", ".", "eval", "trap"})
-# Commands whose operands name the variables they overwrite.
-_CLOBBERERS = frozenset({"read", "unset", "mapfile", "readarray", "getopts", "printf", "let", "wait", "coproc"})
+# Commands whose operands name the variables they overwrite (``let`` is handled via arithmetic analysis).
+_CLOBBERERS = frozenset({"read", "unset", "mapfile", "readarray", "getopts", "printf", "wait", "coproc"})
 # Reserved words that open / close a compound command, and that only prefix one.
 _COMPOUND_OPENERS = frozenset({"if", "while", "until", "for", "select", "case", "{"})
 _COMPOUND_CLOSERS = frozenset({"fi", "done", "esac", "}"})
@@ -1017,6 +1026,119 @@ def _expand_word(token: str, lookup: Lookup, quoted_lookup: Lookup | None = None
     return ShellWord("".join(out).translate(_UNMASK), None, raw, shell_redirect=shell_redirect)
 
 
+def _extract_arith_expressions(token: str) -> tuple[list[str], bool]:
+    """Extract live arithmetic expressions inside one masked token (#2506).
+
+    Covers ``$((...))``, ``$[...]``, array subscripts ``${a[...]}``, and
+    substring slices ``${a:offset[:length]}`` (both unquoted ``$`` and
+    double-quoted ``_QUOTED_DOLLAR``). Literal text outside those constructs is
+    never scanned, avoiding false positives on log text like ``"LU_PYTHON= $((n+1))"``.
+    """
+    expressions: list[str] = []
+    indeterminate = False
+    i = 0
+    n = len(token)
+    while i < n:
+        ch = token[i]
+        if ch not in ("$", _QUOTED_DOLLAR):
+            i += 1
+            continue
+        if token.startswith("((", i + 1):
+            start = i + 3
+            depth = 2
+            j = start
+            while j < n and depth > 0:
+                if token[j] == "(":
+                    depth += 1
+                elif token[j] == ")":
+                    depth -= 1
+                j += 1
+            if depth != 0 or j < start + 2 or token[j - 2 : j] != "))":
+                indeterminate = True
+                break
+            expressions.append(token[start : j - 2].translate(_UNMASK))
+            i += 3
+            continue
+        if i + 1 < n and token[i + 1] == "[":
+            start = i + 2
+            depth = 1
+            j = start
+            while j < n and depth > 0:
+                if token[j] == "[":
+                    depth += 1
+                elif token[j] == "]":
+                    depth -= 1
+                j += 1
+            if depth != 0:
+                indeterminate = True
+                break
+            expressions.append(token[start : j - 1].translate(_UNMASK))
+            i += 2
+            continue
+        if i + 1 < n and token[i + 1] == "{":
+            start = i + 2
+            depth = 1
+            j = start
+            while j < n and depth > 0:
+                if token[j] == "{":
+                    depth += 1
+                elif token[j] == "}":
+                    depth -= 1
+                j += 1
+            if depth != 0:
+                indeterminate = True
+                break
+            body = token[start : j - 1]
+            pos = 1 if body[:1] in {"#", "!"} else 0
+            name_match = re.match(r"[A-Za-z_][A-Za-z0-9_]*", body[pos:])
+            if name_match:
+                pos += name_match.end()
+                if pos < len(body) and body[pos] == "[":
+                    sub_start = pos + 1
+                    sub_depth = 1
+                    k = sub_start
+                    while k < len(body) and sub_depth > 0:
+                        if body[k] == "[":
+                            sub_depth += 1
+                        elif body[k] == "]":
+                            sub_depth -= 1
+                        k += 1
+                    if sub_depth != 0:
+                        indeterminate = True
+                    else:
+                        sub = body[sub_start : k - 1].translate(_UNMASK)
+                        if sub not in {"@", "*"}:
+                            expressions.append(sub)
+                        pos = k
+                if (
+                    pos < len(body)
+                    and body[pos] == ":"
+                    and not body.startswith("#")
+                    and (pos + 1 >= len(body) or body[pos + 1] not in ("-", "=", _MASKED_EQ, "+", "?"))
+                ):
+                    slice_body = body[pos + 1 :]
+                    part_start = 0
+                    p_depth = 0
+                    b_depth = 0
+                    for idx, c in enumerate(slice_body):
+                        if c == "(":
+                            p_depth += 1
+                        elif c == ")" and p_depth > 0:
+                            p_depth -= 1
+                        elif c == "{":
+                            b_depth += 1
+                        elif c == "}" and b_depth > 0:
+                            b_depth -= 1
+                        elif c == ":" and p_depth == 0 and b_depth == 0:
+                            expressions.append(slice_body[part_start:idx].translate(_UNMASK))
+                            part_start = idx + 1
+                    expressions.append(slice_body[part_start:].translate(_UNMASK))
+            i += 2
+            continue
+        i += 1
+    return expressions, indeterminate
+
+
 class _Expander:
     """Walks the tokens once, tracking which variables hold a *known* value.
 
@@ -1044,12 +1166,19 @@ class _Expander:
         self.frames: list[str] = []  # "paren:N" | "compound" | "case:pattern" | "case:body"
         self.paren_serial = 0
         self.case_pattern_parens: set[str] = set()  # paren frames opened as POSIX ``case x in (pat)``
+        self.arith_frames: set[str] = set()  # paren frames opened as ``(( ... ))`` / ``$(( ... ))``
+        self.int_vars: set[str] = set()  # variables given the ``-i`` integer attribute
+        self.first_int_vars: set[str] = set()
+        self.pending_int_array_open = False  # ``a=(`` where ``a`` has the ``-i`` integer attribute
+        self.in_double_bracket = False  # inside ``[[ ... ]]`` conditional expression
         self.poisoned = False  # unbalanced scope: nothing after is unconditional
         self.ifs_changed = False  # unquoted values may split anywhere: none is known
         self.assigned: Optional[set[str]] = None  # noqa: UP045
         self.stable: Optional[set[str]] = None  # noqa: UP045
         self.opaque_seen = False  # some command could have bound any variable
         self.first_opaque = False
+        self.arith_tainted = False  # an unprovable arithmetic evaluation may have mutated any variable to an int
+        self.first_arith_tainted = False
         self.uv_dir_bound = False  # the segment being built may see a bound UV_WORKING_DIR
         self.uv_env_file_bound = False  # ... or a bound UV_ENV_FILE
         self.timed = False  # the segment being built started with a ``time`` the expander removed
@@ -1057,18 +1186,26 @@ class _Expander:
         self.refusal: Optional[str] = None  # noqa: UP045 - why that segment is undecidable
         if first is not None:
             self.first_opaque = first.opaque_seen
+            self.first_arith_tainted = first.arith_tainted
+            self.first_int_vars = set(first.int_vars)
             self.assigned = set(first.values) | first.tainted
             self.stable = {name for name, seen in first.values.items() if name not in first.tainted and len(seen) == 1}
 
     # -- variable state ------------------------------------------------------
 
-    def _lookup(self, name: str) -> Optional[str]:  # noqa: UP045
+    def _lookup(self, name: str, *, exec_position: bool = False) -> Optional[str]:  # noqa: UP045
         replayable = self.assigned is not None and (self.frames or self.poisoned)
         if replayable and name in self.assigned:
             return self.bindings.get(name) if name in (self.stable or ()) else None
         if name in self.bindings:
             return self.bindings[name]
         if self.inherit and name in _INHERITED_VARIABLES:
+            if (
+                name in _INHERITED_INTERPRETER_VARIABLES
+                and not exec_position
+                and (self.arith_tainted or (replayable and self.first_arith_tainted))
+            ):
+                return None
             value = os.environ.get(name) or None
             if value is not None and name != "HOME" and not os.path.isabs(value):
                 return None
@@ -1087,8 +1224,11 @@ class _Expander:
         replayable = self.assigned is not None and (self.frames or self.poisoned)
         return (
             self.opaque_seen
+            or self.arith_tainted
             or name in self.bindings
-            or bool(replayable and (name in (self.assigned or ()) or self.first_opaque))
+            or bool(
+                replayable and (name in (self.assigned or ()) or self.first_opaque or self.first_arith_tainted)
+            )
         )
 
     def _opaque(self) -> None:
@@ -1097,9 +1237,68 @@ class _Expander:
             self.bindings[name] = None
             self.tainted.add(name)
 
+    def _arith_opaque(self) -> None:
+        """Invalidate all path/command bindings reachable by an unprovable arithmetic evaluation (#2506).
+
+        Bash arithmetic can only assign decimal integers, never a writer command name,
+        so inherited interpreter variables stay usable in executable position unless
+        explicitly assigned, while becoming unknown for all path/assignment uses.
+        """
+        self.arith_tainted = True
+        for name in {*self.bindings, *_INHERITED_PATH_VARIABLES}:
+            self.bindings[name] = None
+            self.tainted.add(name)
+
+    def _is_arith_side_effect_free(self, expr: str) -> bool:
+        """True only when ``expr`` has no mutation operator and every referenced name holds an integer literal."""
+        if not expr.strip():
+            return True
+        if _ARITH_MUTATION_OP_RE.search(expr) or _ARITH_UNSAFE_CHAR_RE.search(expr):
+            return False
+        for ident_match in _ARITH_IDENT_RE.finditer(expr):
+            val = self._lookup(ident_match.group(1))
+            if val is None or _INT_LITERAL_RE.fullmatch(val.strip()) is None:
+                return False
+        return True
+
+    def _arith_effect(self, expr: str) -> None:
+        if self._is_arith_side_effect_free(expr):
+            return
+        for arith_match in _ARITH_ASSIGN_RE.finditer(expr):
+            target = arith_match.group(1) or arith_match.group(2)
+            if target in _INHERITED_INTERPRETER_VARIABLES:
+                self._forget(target)
+        self._arith_opaque()
+
+    def _subscript_arith_effect(
+        self, raw_tok: str, word: ShellWord | None, *, fail_on_unresolved: bool = False
+    ) -> None:
+        if word is not None and word.unresolved_at is not None:
+            if fail_on_unresolved:
+                self._arith_opaque()
+            return
+        candidates = [raw_tok.translate(_UNMASK)]
+        if word is not None:
+            candidates.append(str(word))
+        for text in candidates:
+            sub_match = re.search(r"\[(.+)\]", text)
+            if sub_match and sub_match.group(1) not in {"@", "*"}:
+                self._arith_effect(sub_match.group(1))
+                return
+
+    def _is_int_var(self, name: str) -> bool:
+        replayable = self.assigned is not None and (self.frames or self.poisoned)
+        return name in self.int_vars or (replayable and name in self.first_int_vars)
+
     def _assign(self, token: str, *, unconditional: bool) -> None:
         match = _ASSIGN_RE.match(token)
         name = match.group(1)
+        if match.group(2):
+            self._arith_effect(match.group(2)[1:-1].translate(_UNMASK))
+        if self._is_int_var(name):
+            self._arith_effect(token[match.end() :].translate(_UNMASK))
+            self._forget(name)
+            return
         if match.group(2) or match.group(3) or not unconditional or self.ifs_changed:
             self._forget(name)
             return
@@ -1119,42 +1318,50 @@ class _Expander:
             if match:
                 self._forget(match.group(1))
 
-    def _expand(self, token: str, *, eval_arg: bool = False) -> ShellWord:
+    def _expand(self, token: str, *, eval_arg: bool = False, exec_word: bool = False) -> ShellWord:
         for match in _ASSIGNING_EXPANSION_RE.finditer(token):
             self._forget(match.group(1))
-        if "$((" in token or f"{_QUOTED_DOLLAR}((" in token or "$[" in token or f"{_QUOTED_DOLLAR}[" in token:
-            for arith_match in _ARITH_ASSIGN_RE.finditer(token.translate(_UNMASK)):
-                self._forget(arith_match.group(1) or arith_match.group(2))
+        arith_exprs, arith_indeterminate = _extract_arith_expressions(token)
+        if arith_indeterminate:
+            self._arith_opaque()
+        for expr in arith_exprs:
+            self._arith_effect(expr)
         # A quoted command string may contain spaces. Other uses of such a
         # binding are undecidable because unquoted expansion may word-split.
+        raw_lookup = (lambda name: self._lookup(name, exec_position=exec_word)) if exec_word else self._lookup
         lookup = (
-            self._lookup
+            raw_lookup
             if eval_arg
             else lambda name: (
-                value if (value := self._lookup(name)) is not None and not _WHITESPACE_RE.search(value) else None
+                value if (value := raw_lookup(name)) is not None and not _WHITESPACE_RE.search(value) else None
             )
         )
-        word = _expand_word(token, lookup, quoted_lookup=self._lookup)
+        word = _expand_word(token, lookup, quoted_lookup=raw_lookup)
         if not eval_arg and word.unresolved_at is not None:
             var_match = _VAR_REF_RE.fullmatch(token)
             if var_match is not None:
-                raw_value = self._lookup(var_match.group(1) or var_match.group(2))
+                raw_value = raw_lookup(var_match.group(1) or var_match.group(2))
                 if raw_value is not None and _WHITESPACE_RE.search(raw_value):
                     word.split_value = raw_value
         return word
 
     # -- scope tracking ------------------------------------------------------
 
-    def _operator(self, op: str, *, case_pattern_paren: bool = False) -> None:
+    def _operator(self, op: str, *, case_pattern_paren: bool = False, arith_paren: bool = False) -> None:
+        if op in {";", "\n", "|", "|&", "&", ";;"}:
+            self.in_double_bracket = False
         if op == "(":
             self.paren_serial += 1
             frame = f"paren:{self.paren_serial}"
             self.frames.append(frame)
             if case_pattern_paren:
                 self.case_pattern_parens.add(frame)
+            if arith_paren:
+                self.arith_frames.add(frame)
         elif op == ")":
             if self.frames and self.frames[-1].startswith("paren:"):
                 frame = self.frames.pop()
+                self.arith_frames.discard(frame)
                 if frame in self.case_pattern_parens:
                     self.case_pattern_parens.discard(frame)
                     if self.frames and self.frames[-1] == "case:pattern":
@@ -1215,8 +1422,15 @@ class _Expander:
         )
         self.header_segment = bool(header) or in_case_pattern
         self.refusal = None
+        self.pending_int_array_open = False
         if not body:
             return []
+        in_arith = any(frame in self.arith_frames for frame in self.frames)
+        if in_arith:
+            self._arith_effect(" ".join(tok.translate(_UNMASK) for tok in body))
+        in_bracket_here = self.in_double_bracket or body[0] == "[["
+        if body[0] == "[[":
+            self.in_double_bracket = True
         unconditional = (
             not self.frames and not self.poisoned and prev_op in _STATEMENT_START and next_op in _STATEMENT_END
         )
@@ -1232,24 +1446,72 @@ class _Expander:
             for tok in body:
                 words.append(self._expand(tok))
                 self._assign(tok, unconditional=unconditional)
+            if (
+                next_op == "("
+                and (last_match := _ASSIGN_RE.match(body[-1]))
+                and not body[-1][last_match.end() :]
+                and self._is_int_var(last_match.group(1))
+            ):
+                self.pending_int_array_open = True
+            if "]]" in body:
+                self.in_double_bracket = False
             return words
 
         # Expansion sees the state from before this command's own effects.
         cmd, cmd_index = _command_word(body)
-        words = [self._expand(tok, eval_arg=cmd == "eval" and i > cmd_index) for i, tok in enumerate(body)]
+        words = [
+            self._expand(
+                tok,
+                eval_arg=cmd == "eval" and i > cmd_index,
+                exec_word=not self.header_segment and not in_bracket_here and not in_arith and i == cmd_index,
+            )
+            for i, tok in enumerate(body)
+        ]
         if self.timed:
             self.refusal = _timed_refusal(words)
         if header in ("for", "select"):
             self._forget_leading_names(body)
         for tok in body[:lead]:  # ``S=x cmd``: cmd's environment, never a binding
-            self._forget(_ASSIGN_RE.match(tok).group(1))
-        if any(frame.startswith("paren:") for frame in self.frames):
+            lead_match = _ASSIGN_RE.match(tok)
+            if lead_match:
+                if lead_match.group(2):
+                    self._arith_effect(lead_match.group(2)[1:-1].translate(_UNMASK))
+                self._forget(lead_match.group(1))
+        if not in_arith and any(frame.startswith("paren:") for frame in self.frames):
             self._forget_leading_names(body[lead:])
-        if not self.header_segment:
-            self._command_effects(body, words, unconditional=unconditional)
+        if in_bracket_here:
+            self._double_bracket_effects(body, words)
+            if "]]" in body:
+                self.in_double_bracket = False
+        elif not self.header_segment and not in_arith:
+            self._command_effects(body, words, unconditional=unconditional, next_op=next_op)
         return words
 
-    def _command_effects(self, body: list[str], words: list[ShellWord], *, unconditional: bool) -> None:
+    def _double_bracket_effects(self, body: list[str], words: list[ShellWord]) -> None:
+        """Analyze arithmetic operands inside ``[[ ... ]]`` (``-eq``/``-lt``/... and ``-v a[sub]``) (#2506)."""
+        for i, tok in enumerate(body):
+            if tok in {"-v", "-R"} and i + 1 < len(body):
+                target_word = words[i + 1] if i + 1 < len(words) else None
+                self._subscript_arith_effect(body[i + 1], target_word, fail_on_unresolved=True)
+                continue
+            if tok not in _ARITH_TEST_OPS:
+                continue
+            for operand_idx in (i - 1, i + 1):
+                if operand_idx < 0 or operand_idx >= len(words):
+                    self._arith_opaque()
+                    continue
+                op_word = words[operand_idx]
+                if op_word.unresolved_at is not None:
+                    self._arith_opaque()
+                    continue
+                op_text = str(op_word)
+                if _INT_LITERAL_RE.fullmatch(op_text.strip()) is not None:
+                    continue
+                self._arith_effect(op_text)
+
+    def _command_effects(
+        self, body: list[str], words: list[ShellWord], *, unconditional: bool, next_op: str = ""
+    ) -> None:
         cmd, idx = _command_word(body)
         args = body[idx + 1 :]
         if idx < len(body) and _DYNAMIC_NAME_RE.search(body[idx]):
@@ -1271,13 +1533,38 @@ class _Expander:
             return
         if cmd in _OPAQUE_ASSIGNERS:
             self._opaque()
+        elif cmd == "let":
+            for arg_word in words[idx + 1 :]:
+                if arg_word.unresolved_at is not None:
+                    self._arith_opaque()
+                else:
+                    self._arith_effect(str(arg_word))
         elif cmd in _DECLARATION_BUILTINS:
             if cmd != "export" and any(t.startswith("-") and "n" in t[1:] for t in args):
                 self._opaque()  # namerefs alias an arbitrary variable
                 return
+            int_attr = False
+            options_done = False
             for tok in args:
-                if _ASSIGN_RE.match(tok):
+                if not options_done and tok == "--":
+                    options_done = True
+                    continue
+                if not options_done and tok.startswith("-") and len(tok) > 1:
+                    if cmd != "export" and "i" in tok[1:]:
+                        int_attr = True
+                    continue
+                assign_match = _ASSIGN_RE.match(tok)
+                if assign_match:
+                    if int_attr:
+                        self.int_vars.add(assign_match.group(1))
                     self._assign(tok, unconditional=unconditional and cmd in _BINDING_DECLARATIONS)
+                    if (
+                        next_op == "("
+                        and tok is args[-1]
+                        and not tok[assign_match.end() :]
+                        and self._is_int_var(assign_match.group(1))
+                    ):
+                        self.pending_int_array_open = True
                     continue
                 # A computed operand (``"$N=value"``) binds the name it expands to; an unknown
                 # one may bind any name.
@@ -1286,10 +1573,27 @@ class _Expander:
                     self._opaque()
                     return
                 if word != tok and (match := _ASSIGN_RE.match(word)):
-                    self._forget(match.group(1))
+                    name = match.group(1)
+                    if match.group(2):
+                        self._arith_effect(match.group(2)[1:-1])
+                    if int_attr or self._is_int_var(name):
+                        self.int_vars.add(name)
+                        self._arith_effect(str(word)[match.end() :])
+                    self._forget(name)
                 elif cmd != "export":
+                    if int_attr and (lead_match := _LEADING_NAME_RE.match(tok)):
+                        self.int_vars.add(lead_match.group(1))
                     self._forget_leading_names([tok])
+        elif cmd in {"[", "test"}:
+            for i, tok in enumerate(args):
+                if tok in {"-v", "-R"} and i + 1 < len(args):
+                    arg_word = words[idx + 1 + i + 1] if idx + 1 + i + 1 < len(words) else None
+                    self._subscript_arith_effect(args[i + 1], arg_word, fail_on_unresolved=True)
         elif cmd in _CLOBBERERS:
+            for i, tok in enumerate(args):
+                arg_word = words[idx + 1 + i] if idx + 1 + i < len(words) else None
+                fail_unresolved = cmd == "unset" or (cmd == "printf" and i > 0 and args[i - 1] == "-v")
+                self._subscript_arith_effect(tok, arg_word, fail_on_unresolved=fail_unresolved)
             self._forget_leading_names(args)
 
     def run(self) -> list[ShellSegment]:
@@ -1327,13 +1631,25 @@ class _Expander:
                         )
                     )
                 current = []
-                self._operator(tok, case_pattern_paren=case_pattern_paren)
+                int_array_open = tok == "(" and self.pending_int_array_open
+                self.pending_int_array_open = False
+                self._operator(tok, case_pattern_paren=case_pattern_paren, arith_paren=int_array_open)
                 prev_op = tok
                 continue
             elif tok == "\n" and prev_op in _CONTINUING_OPS:
                 continue
             case_pattern_paren = tok == "(" and bool(self.frames) and self.frames[-1] == "case:pattern"
-            self._operator(tok, case_pattern_paren=case_pattern_paren)
+            arith_paren = tok == "(" and (
+                self.pending_int_array_open
+                or (
+                    prev_op == "("
+                    and bool(self.frames)
+                    and self.frames[-1].startswith("paren:")
+                    and self.frames[-1] not in self.case_pattern_parens
+                )
+            )
+            self.pending_int_array_open = False
+            self._operator(tok, case_pattern_paren=case_pattern_paren, arith_paren=arith_paren)
             prev_op = tok
         return segments
 
