@@ -1780,12 +1780,13 @@ def main(argv=None, *, initialize_process: bool = False) -> int:
     import json
     import subprocess
 
-    from lu_machinery.dispatcher import host_admission, store, worker, write_boundary
+    from lu_machinery.dispatcher import host_admission, store, worker
     from lu_machinery.fleet_comms import peer_relay
 
     try:
         placed = peer_relay.placed_review()
-        agy_broker = None if placed else (os.environ.get(write_boundary.AGY_REVIEW_BROKER_ENV) or None)
+        # A checkout CLI can load an older runtime that predates the launcher's broker constant.
+        agy_broker = None if placed else (os.environ.get("LU_AGY_REVIEW_BROKER") or None)
         if args.command == "status-or-fail":
             return _status_or_fail(args)
         if args.command == "dispatch":
@@ -1832,7 +1833,7 @@ def main(argv=None, *, initialize_process: bool = False) -> int:
                     raise ValueError("relay_review_run_nonce_required")
                 return peer_relay.print_review_call(
                     "review-wait", {"review_task": args.task_id, "review_nonce": args.run_nonce},
-                    wait_seconds=args.timeout, broker=agy_broker,
+                    wait_seconds=args.timeout, **({"broker": agy_broker} if agy_broker else {}),
                 )
             result, code = worker.wait(
                 args.task_id, args.run_nonce, args.timeout, args.poll_interval,
