@@ -1759,6 +1759,28 @@ def _evaluate_freshness(
     return "passed", "", ""
 
 
+def _expected_status_for_fact(spec: PageFactSpec, fact: FactExpectation) -> int:
+    ep_path = fact.source_endpoint.split("?", 1)[0]
+    if fact.source_endpoint in spec.expected_statuses:
+        return spec.expected_statuses[fact.source_endpoint]
+    if ep_path in spec.expected_statuses:
+        return spec.expected_statuses[ep_path]
+    return fact.expected_status
+
+
+def _expected_statuses_for_wait_endpoint(
+    spec: PageFactSpec, wait_ep: str, resp: ObservedResponse
+) -> set[int]:
+    exact_facts = [f for f in spec.facts if _matching_responses((resp,), f.source_endpoint)]
+    if exact_facts:
+        return {_expected_status_for_fact(spec, f) for f in exact_facts}
+    wait_path = wait_ep.split("?", 1)[0]
+    path_facts = [f for f in spec.facts if f.source_endpoint.split("?", 1)[0] == wait_path]
+    if path_facts:
+        return {_expected_status_for_fact(spec, f) for f in path_facts}
+    return {spec.expected_statuses.get(wait_ep, spec.expected_statuses.get(wait_path, 200))}
+
+
 def evaluate_page(spec: PageFactSpec, obs: ObservedPage) -> list[dict[str, Any]]:
     """Compare source fixture, observed browser responses, and visible DOM cells."""
 
@@ -1816,7 +1838,7 @@ def evaluate_page(spec: PageFactSpec, obs: ObservedPage) -> list[dict[str, Any]]
                 return emit(fact.row, fact.fact, "failed", "failed_refresh", "refresh did not issue expected source request")
             return emit(fact.row, fact.fact, "unobserved", "missing_source", "source endpoint was not observed")
 
-        expected_status = spec.expected_statuses.get(fact.source_endpoint, fact.expected_status)
+        expected_status = _expected_status_for_fact(spec, fact)
         if phase_label == "refresh":
             failed_refresh = [
                 r for r in ep_responses if r.status is None or r.status != expected_status or r.failed_reason
@@ -1965,7 +1987,7 @@ def evaluate_page(spec: PageFactSpec, obs: ObservedPage) -> list[dict[str, Any]]
             ep_refresh = [r for r in ep_all if r.phase == "refresh"]
             if len(ep_refresh) < spec.refresh.repeat_clicks:
                 refresh_failure_reported = True
-                failed_r = [r for r in ep_refresh if r.status is None or r.status != spec.expected_statuses.get(fact.source_endpoint, fact.expected_status) or r.failed_reason]
+                failed_r = [r for r in ep_refresh if r.status is None or r.status != _expected_status_for_fact(spec, fact) or r.failed_reason]
                 if failed_r:
                     bad = failed_r[-1]
                     detail = f"refresh returned HTTP {bad.status}" if bad.status is not None else "refresh failed"
@@ -2015,7 +2037,7 @@ def evaluate_page(spec: PageFactSpec, obs: ObservedPage) -> list[dict[str, Any]]
                     r
                     for r in ep_ref
                     if r.status is None
-                    or r.status != spec.expected_statuses.get(wait_ep, 200)
+                    or r.status not in _expected_statuses_for_wait_endpoint(spec, wait_ep, r)
                     or r.failed_reason
                 ]
                 if bad_ref:

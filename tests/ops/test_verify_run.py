@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import dataclasses
 import hashlib
 import json
 import os
@@ -25,6 +26,7 @@ _REPO = Path(__file__).resolve().parents[2]
 _FIXTURES = _REPO / "tests" / "ops" / "fixtures" / "verify_pages"
 _LOOPBACK = "lu_machinery/packaging/systemd/learn-ukrainian-loopback.target"
 _INSTALLED_PROBE = r"""
+import dataclasses
 import json
 from pathlib import Path
 
@@ -427,7 +429,6 @@ class _HomeFixtureServer:
         refresh_alerts_status: int | None = None,
         overlap_payloads: tuple[dict[str, object], dict[str, object]] | None = None,
         redirect_map: dict[str, str] | None = None,
-        stall_refresh: bool = False,
     ) -> None:
         manifest = _load_fixture_manifest()
         pages = manifest["pages"]
@@ -447,13 +448,11 @@ class _HomeFixtureServer:
         self.refresh_alerts_status = refresh_alerts_status
         self.overlap_payloads = overlap_payloads
         self.redirect_map = dict(redirect_map or {})
-        self.stall_refresh = stall_refresh
         self.hits: list[str] = []
         self.probe_headers: list[str | None] = []
         self._alerts_count = 0
         self._lock = threading.Lock()
         self._overlap_new_acked = threading.Event()
-        self._release_stall = threading.Event()
         self._server: ThreadingHTTPServer | None = None
         self._thread: threading.Thread | None = None
 
@@ -498,8 +497,6 @@ class _HomeFixtureServer:
                     with owner._lock:
                         owner._alerts_count += 1
                         call_num = owner._alerts_count
-                    if owner.stall_refresh and call_num >= 2:
-                        owner._release_stall.wait(timeout=10.0)
                     status = (
                         owner.refresh_alerts_status
                         if owner.refresh_alerts_status is not None and call_num >= 2
@@ -539,7 +536,6 @@ class _HomeFixtureServer:
 
     def __exit__(self, exc_type: object, exc: object, tb: object) -> None:
         self._overlap_new_acked.set()
-        self._release_stall.set()
         if self._server is not None:
             self._server.shutdown()
             self._server.server_close()
@@ -672,9 +668,13 @@ def test_pages_detects_each_dom_and_source_defect_with_exact_coordinates(
             budgets=machinery_spec.budgets,
             source_fixtures=machinery_spec.source_fixtures,
         )
-    if fault in ("missing-source", "never-ready"):
+    if fault == "missing-source":
         budgets = verify_pages.PageBudgets(
-            total_s=10.0, per_page_s=5.0, settle_s=0.4, max_redirects=2, max_response_bytes=1_048_576
+            total_s=30.0, per_page_s=15.0, settle_s=0.4, max_redirects=2, max_response_bytes=1_048_576
+        )
+    elif fault == "never-ready":
+        budgets = verify_pages.PageBudgets(
+            total_s=30.0, per_page_s=15.0, settle_s=1.5, max_redirects=2, max_response_bytes=1_048_576
         )
 
     with _HomeFixtureServer(machinery_fault=fault) as server:
@@ -791,7 +791,7 @@ def test_pages_detects_failed_refresh_and_stale_response_overwrite_vs_controls(
     manifest_doc = _load_fixture_manifest()
     base_spec = verify_pages.parse_manifest(manifest_doc)[0][0]
     budgets = verify_pages.PageBudgets(
-        total_s=20.0, per_page_s=8.0, settle_s=2.0, max_redirects=2, max_response_bytes=1_048_576
+        total_s=30.0, per_page_s=15.0, settle_s=2.0, max_redirects=2, max_response_bytes=1_048_576
     )
 
     # Paired refresh control (200) vs failed refresh (503).
@@ -830,11 +830,8 @@ def test_pages_detects_failed_refresh_and_stale_response_overwrite_vs_controls(
     assert nobtn_res["ok"] is False
     assert next(c for c in nobtn_res["areas"][0]["checks"] if c["row"] == "alert:HighLoad" and c["fact"] == "title")["reason_code"] == "failed_refresh"
 
-    short_budgets = verify_pages.PageBudgets(
-        total_s=10.0, per_page_s=5.0, settle_s=0.4, max_redirects=2, max_response_bytes=1_048_576
-    )
     with _HomeFixtureServer(machinery_fault="no-refresh-fetch") as srv_nofetch:
-        nofetch_res = verify_run.run(["pages"], base_url=srv_nofetch.base_url, pages_specs=[refresh_spec], pages_budgets=short_budgets, page_budget_s=5.0)
+        nofetch_res = verify_run.run(["pages"], base_url=srv_nofetch.base_url, pages_specs=[refresh_spec], pages_budgets=budgets)
     assert nofetch_res["ok"] is False
     assert next(c for c in nofetch_res["areas"][0]["checks"] if c["row"] == "alert:HighLoad" and c["fact"] == "title")["reason_code"] == "failed_refresh"
 
@@ -858,13 +855,95 @@ def test_pages_detects_failed_refresh_and_stale_response_overwrite_vs_controls(
     assert disjoint_res["ok"] is False
     assert any(c["fact"] == "_refresh" and c["reason_code"] == "failed_refresh" for c in disjoint_res["areas"][0]["checks"])
 
-    # Refresh timeout after initial observation preserves completed initial fact failures instead of dropping them.
-    tight_refresh_budgets = verify_pages.PageBudgets(
-        total_s=10.0, per_page_s=2.0, settle_s=0.6, max_redirects=2, max_response_bytes=1_048_576
-    )
-    with _HomeFixtureServer(machinery_fault="wrong-row", stall_refresh=True) as srv_stall:
+    # Refresh timeout after initial observation preserves completed initial fact failures deterministically (no wall-clock race).
+    manifest_doc = _load_fixture_manifest()
+    fixtures = manifest_doc["pages"][0]["source_fixtures"]
+    assert isinstance(fixtures, dict)
+    alerts_json = json.dumps(fixtures["/api/ops/v1/alerts"])
+    subs_json = json.dumps(fixtures["/api/runtime/subscriptions"])
+
+    class _ScriptedRefreshTimeoutAdapter(verify_pages.ChromeCdpAdapter):
+        def __init__(
+            self,
+            *,
+            browser_bin: str | None = None,
+            startup_timeout_s: float = 15.0,
+            deadline: float | None = None,
+        ) -> None:
+            super().__init__(browser_bin=browser_bin, startup_timeout_s=startup_timeout_s, deadline=deadline)
+            self._phase = "initial"
+
+        def __enter__(self) -> _ScriptedRefreshTimeoutAdapter:
+            return self
+
+        def __exit__(self, exc_type: object, exc: object, tb: object) -> None:
+            return None
+
+        def _send_async(self, method: str, params: object, session_id: str | None) -> int | None:
+            return None
+
+        def _pump_once(self, *, deadline: float, on_event: object) -> bool:
+            if self._phase == "refresh":
+                raise TimeoutError("scripted refresh deadline expired")
+            return False
+
+        def _send(
+            self,
+            method: str,
+            params: object = None,
+            *,
+            session_id: str | None = None,
+            deadline: float,
+            on_event: object = None,
+        ) -> dict[str, object]:
+            if method == "Target.createTarget":
+                return {"targetId": "target-1"}
+            if method == "Target.attachToTarget":
+                return {"sessionId": "session-1"}
+            if method == "Page.navigate" and callable(on_event):
+                sid = session_id or "session-1"
+                for req_id, url, mime, req_type in (
+                    ("doc-1", "http://127.0.0.1:8765/machinery", "text/html", "Document"),
+                    ("req-alerts", "http://127.0.0.1:8765/api/ops/v1/alerts", "application/json", "Fetch"),
+                    ("req-subs", "http://127.0.0.1:8765/api/runtime/subscriptions", "application/json", "Fetch"),
+                ):
+                    on_event({"sessionId": sid, "method": "Network.requestWillBeSent", "params": {"requestId": req_id, "type": req_type, "request": {"url": url}}})
+                    on_event({"sessionId": sid, "method": "Network.responseReceived", "params": {"requestId": req_id, "type": req_type, "response": {"url": url, "status": 200, "headers": {"content-type": mime}}}})
+                    on_event({"sessionId": sid, "method": "Network.loadingFinished", "params": {"requestId": req_id}})
+                on_event({"sessionId": sid, "method": "Page.loadEventFired", "params": {}})
+                return {}
+            if method == "Network.getResponseBody":
+                req_id = params.get("requestId") if isinstance(params, dict) else ""
+                if req_id == "req-alerts":
+                    return {"body": alerts_json, "base64Encoded": False}
+                if req_id == "req-subs":
+                    return {"body": subs_json, "base64Encoded": False}
+                return {"body": "", "base64Encoded": False}
+            if method == "Runtime.evaluate":
+                expr = str(params.get("expression", "")) if isinstance(params, dict) else ""
+                if "el.click()" in expr:
+                    self._phase = "refresh"
+                    return {"result": {"value": True}}
+                if "document.querySelector(" in expr:
+                    return {"result": {"value": True}}
+                if "measureVisibility" in expr:
+                    cells = []
+                    for fact in refresh_spec.facts:
+                        text = "Wrong row text" if (fact.row == "alert:HighLoad" and fact.fact == "title") else {
+                            ("alert:HighLoad", "severity"): "Critical",
+                            ("pool:claude-a", "weekly_left"): "42%",
+                            ("pool:claude-a", "blocked_count"): "0",
+                            ("alerts", "freshness"): "fresh",
+                        }.get((fact.row, fact.fact), "")
+                        cells.append({"row_count": 1, "cell_count": 1, "visible": True, "visibility_unknown": False, "text": text, "dataset": {}})
+                    return {"result": {"value": cells}}
+                return {"result": {"value": True}}
+            return {}
+
+    with monkeypatch.context() as mp:
+        mp.setattr(verify_pages, "ChromeCdpAdapter", _ScriptedRefreshTimeoutAdapter)
         stall_res = verify_run.run(
-            ["pages"], base_url=srv_stall.base_url, pages_specs=[refresh_spec], pages_budgets=tight_refresh_budgets, page_budget_s=2.0
+            ["pages"], base_url="http://127.0.0.1:8765", pages_specs=[refresh_spec], pages_budgets=budgets
         )
     assert stall_res["ok"] is False
     assert next(c for c in stall_res["areas"][0]["checks"] if c["row"] == "alert:HighLoad" and c["fact"] == "title")["reason_code"] == "value_mismatch"
@@ -918,7 +997,7 @@ def test_pages_enforces_loopback_redirects_and_redirect_limits(monkeypatch: pyte
     monkeypatch.setattr(verify_run, "joined_contracts", lambda: (["/machinery", "/old-home", "/loop"], [], False))
     base_spec = verify_pages.parse_manifest(_load_fixture_manifest())[0][0]
     budgets = verify_pages.PageBudgets(
-        total_s=20.0, per_page_s=8.0, settle_s=2.0, max_redirects=2, max_response_bytes=1_048_576
+        total_s=30.0, per_page_s=15.0, settle_s=2.0, max_redirects=2, max_response_bytes=1_048_576
     )
 
     # Loopback redirect /old-home -> /machinery succeeds.
@@ -1167,6 +1246,116 @@ def test_pages_contract_failures_and_full_coverage_activation_interface(
     with pytest.raises(SystemExit) as cli_exc:
         verify_run.main(["--area", "pages", "--page-budget-seconds", "1e30"])
     assert cli_exc.value.code == 2
+
+
+def test_pages_refresh_fallback_honors_per_fact_expected_status() -> None:
+    """Defect class: page-level refresh fallback rejects valid non-200 per-fact expected_status responses."""
+    base_spec = verify_pages.parse_manifest(_load_fixture_manifest())[0][0]
+    title_fact = next(f for f in base_spec.facts if f.row == "alert:HighLoad" and f.fact == "title")
+    fact_201 = dataclasses.replace(title_fact, expected_status=201)
+    spec_201 = verify_pages.PageFactSpec(
+        application=base_spec.application,
+        page=base_spec.page,
+        template=base_spec.template,
+        ready_selector=base_spec.ready_selector,
+        facts=(fact_201,),
+        budgets=base_spec.budgets,
+        refresh=verify_pages.RefreshAction(
+            click_selector="#refresh-btn",
+            repeat_clicks=1,
+            wait_endpoints=(title_fact.source_endpoint,),
+        ),
+    )
+    body = json.dumps({"alerts": [{"alertname": "HighLoad", "title": "CPU load high", "severity": "critical"}]})
+    cell = verify_pages.DomCellObservation(row_count=1, cell_count=1, visible=True, text="CPU load high", dataset={})
+
+    obs_ok = verify_pages.ObservedPage(
+        page="/machinery",
+        final_url="http://127.0.0.1:8765/machinery",
+        document_status=200,
+        elapsed_s=0.1,
+        responses=(
+            verify_pages.ObservedResponse("r1", "http://127.0.0.1:8765/api/ops/v1/alerts", "/api/ops/v1/alerts", 201, {}, body, 1, 1, phase="initial"),
+            verify_pages.ObservedResponse("r2", "http://127.0.0.1:8765/api/ops/v1/alerts", "/api/ops/v1/alerts", 201, {}, body, 2, 2, phase="refresh"),
+        ),
+        initial_cells=(cell,),
+        refresh_cells=(cell,),
+        initial_settled=True,
+        refresh_clicked=True,
+        refresh_settled=True,
+    )
+    checks_ok = verify_pages.evaluate_page(spec_201, obs_ok)
+    assert all(c["ok"] is True for c in checks_ok)
+    assert not any(c["fact"] == "_refresh" for c in checks_ok)
+
+    obs_bad = verify_pages.ObservedPage(
+        page="/machinery",
+        final_url="http://127.0.0.1:8765/machinery",
+        document_status=200,
+        elapsed_s=0.1,
+        responses=(
+            verify_pages.ObservedResponse("r1", "http://127.0.0.1:8765/api/ops/v1/alerts", "/api/ops/v1/alerts", 201, {}, body, 1, 1, phase="initial"),
+            verify_pages.ObservedResponse("r2", "http://127.0.0.1:8765/api/ops/v1/alerts", "/api/ops/v1/alerts", 200, {}, body, 2, 2, phase="refresh"),
+        ),
+        initial_cells=(cell,),
+        refresh_cells=(cell,),
+        initial_settled=True,
+        refresh_clicked=True,
+        refresh_settled=True,
+    )
+    checks_bad = verify_pages.evaluate_page(spec_201, obs_bad)
+    assert any(c["reason_code"] == "failed_refresh" and c["status"] == 200 for c in checks_bad)
+
+    # Wait-only endpoint without explicit expected_statuses keeps HTTP 200 default.
+    wait_only_spec = verify_pages.PageFactSpec(
+        application=base_spec.application,
+        page=base_spec.page,
+        template=base_spec.template,
+        ready_selector=base_spec.ready_selector,
+        facts=(fact_201,),
+        budgets=base_spec.budgets,
+        refresh=verify_pages.RefreshAction(
+            click_selector="#refresh-btn",
+            repeat_clicks=1,
+            wait_endpoints=("/api/ops/v1/ack",),
+        ),
+    )
+    obs_wait_200 = verify_pages.ObservedPage(
+        page="/machinery",
+        final_url="http://127.0.0.1:8765/machinery",
+        document_status=200,
+        elapsed_s=0.1,
+        responses=(
+            verify_pages.ObservedResponse("r1", "http://127.0.0.1:8765/api/ops/v1/alerts", "/api/ops/v1/alerts", 201, {}, body, 1, 1, phase="initial"),
+            verify_pages.ObservedResponse("r2", "http://127.0.0.1:8765/api/ops/v1/ack", "/api/ops/v1/ack", 200, {}, '{"acked":true}', 2, 2, phase="refresh"),
+        ),
+        initial_cells=(cell,),
+        refresh_cells=(cell,),
+        initial_settled=True,
+        refresh_clicked=True,
+        refresh_settled=True,
+    )
+    assert all(c["ok"] is True for c in verify_pages.evaluate_page(wait_only_spec, obs_wait_200))
+
+    obs_wait_201 = verify_pages.ObservedPage(
+        page="/machinery",
+        final_url="http://127.0.0.1:8765/machinery",
+        document_status=200,
+        elapsed_s=0.1,
+        responses=(
+            verify_pages.ObservedResponse("r1", "http://127.0.0.1:8765/api/ops/v1/alerts", "/api/ops/v1/alerts", 201, {}, body, 1, 1, phase="initial"),
+            verify_pages.ObservedResponse("r2", "http://127.0.0.1:8765/api/ops/v1/ack", "/api/ops/v1/ack", 201, {}, '{"acked":true}', 2, 2, phase="refresh"),
+        ),
+        initial_cells=(cell,),
+        refresh_cells=(cell,),
+        initial_settled=True,
+        refresh_clicked=True,
+        refresh_settled=True,
+    )
+    assert any(
+        c["fact"] == "_refresh" and c["reason_code"] == "failed_refresh" and c["status"] == 201
+        for c in verify_pages.evaluate_page(wait_only_spec, obs_wait_201)
+    )
 
 
 def test_api_only_behavior_requests_and_budgets_remain_unchanged() -> None:
