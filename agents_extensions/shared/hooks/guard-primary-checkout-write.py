@@ -856,8 +856,11 @@ _TOKEN_VAR_REF_RE = re.compile(rf"[\${_QUOTED_DOLLAR}](?:([A-Za-z_][A-Za-z0-9_]*
 _ASSIGN_RE = re.compile(r"([A-Za-z_][A-Za-z0-9_]*)(\[[^\]]*\])?(\+?)=", re.DOTALL)
 # The identifier a token starts with when an operator or the end follows it.
 _LEADING_NAME_RE = re.compile(r"([A-Za-z_][A-Za-z0-9_]*)(?=$|[ \t\n=+\[\-*/%<>^|&!,:])")
-# ``${NAME=x}`` / ``${NAME:=x}`` assign as a side effect of expanding.
-_ASSIGNING_EXPANSION_RE = re.compile(rf"[\${_QUOTED_DOLLAR}]\{{([A-Za-z_][A-Za-z0-9_]*):?=")
+_MASKED_EQ = _LITERAL_SENTINELS["="]
+# ``${NAME=x}`` / ``${NAME:=x}`` (including masked ``=`` inside double quotes) assign as a side effect of expanding.
+_ASSIGNING_EXPANSION_RE = re.compile(
+    rf"[\${_QUOTED_DOLLAR}]\{{([A-Za-z_][A-Za-z0-9_]*)(?:\[[^\]]*\])?:?[={_MASKED_EQ}]"
+)
 _WHITESPACE_RE = re.compile(r"[ \t\n]")
 
 # Builtins whose ``NAME=value`` operands assign in the current shell.

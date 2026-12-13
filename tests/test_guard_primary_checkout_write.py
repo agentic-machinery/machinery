@@ -2943,7 +2943,6 @@ def test_trap_coproc_primary_write_bypass_refused(repo: Path, command: str, expe
         pytest.param("A=$(echo 1) $UNSET AGENTS.md", "primary", "$UNSET", id="prefix-cmd-subst-before-unresolved-exec"),
         pytest.param("A=1 < <(echo 1) $UNSET AGENTS.md", "primary", "$UNSET", id="prefix-proc-subst-before-unresolved-exec"),
         pytest.param('CMD="tee <primary>/AGENTS.md"; $CMD', "dispatch", "$CMD", id="word-split-var-exec"),
-        pytest.param('$(cd /tmp; echo "tee AGENTS.md")', "primary", "$(...)", id="cmd-subst-child-cd-exec"),
         pytest.param("$(cat /tmp/cmd)", "dispatch", "$(...)", id="cmd-subst-indeterminate-stdout-exec"),
         pytest.param("echo <primary>/AGENTS.md | xargs $UNSET", "dispatch", "$UNSET", id="xargs-unresolved-exec"),
         pytest.param("find . -exec $UNSET {} \\;", "primary", "$UNSET", id="find-exec-unresolved-exec"),
@@ -2993,6 +2992,10 @@ def test_issue_2506_unresolved_executable_naming_primary_path_refused(
         pytest.param(
             'for source in a; do "$LU_PYTHON" -I -m pytest curriculum/tracked.md; done',
             id="for-loop-var-named-source",
+        ),
+        pytest.param(
+            'echo "LU_PYTHON= attempt $((attempt+1))"; "$LU_PYTHON" -I -m pytest curriculum/tracked.md',
+            id="log-interpreter-label-with-arithmetic",
         ),
     ],
 )
@@ -3083,6 +3086,51 @@ def test_issue_2506_non_primary_and_shell_syntax_controls_allowed(repo: Path, co
     """Defect class: unresolved-executable check refuses non-primary paths, case patterns, or subst continuations (#2506)."""
     cwd = repo if where == "primary" else repo / ".worktrees/dispatch/claude/task-1"
     result = _bash(repo, command, cwd=cwd)
+    assert result.returncode == 0, result.stderr
+
+
+def test_issue_2506_cmd_subst_trailing_operand_uses_outer_cwd(repo: Path):
+    """Defect class: a trailing relative operand after an executable-position command substitution with child cd resolves in the child cwd instead of the outer cwd (#2506)."""
+    command = "$(cd /tmp; echo tee) AGENTS.md"
+    targets = hook.bash_write_targets(command, cwd=str(repo), main_root=repo)
+    assert targets
+    first = targets[0]
+    assert str(first) == "AGENTS.md"
+    assert getattr(first, "base", None) == str(repo)
+    assert getattr(first, "unresolved_executable", None) == "$(...)"
+
+    result = _bash(repo, command, cwd=repo)
+    assert result.returncode == 2, result.stderr
+    assert "unresolved_executable_word" in result.stderr
+    assert "$(...)" in result.stderr
+    assert "AGENTS.md" in result.stderr
+
+
+def test_issue_2506_case_selector_quoted_assignment_invalidates_binding(repo: Path):
+    """Defect class: a double-quoted parameter assignment in a case selector preserves a stale safe binding (#2506)."""
+    result = _bash(repo, 'S=""; case "${S:=AGENTS.md}" in *) echo x > "$S" ;; esac', cwd=repo)
+    assert result.returncode == 2, result.stderr
+    assert "unresolved_shell_variable" in result.stderr
+
+
+@pytest.mark.parametrize(
+    "command_template",
+    [
+        pytest.param(
+            'S={outside}/out.txt; printf "%s\\n" "[ready]"; echo ok > "$S"',
+            id="printf-bracketed-data-without-v",
+        ),
+        pytest.param(
+            'S={outside}/out.txt; if [[ "$var" == "-eq" ]]; then :; fi; echo ok > "$S"',
+            id="double-bracket-quoted-eq-string-operand",
+        ),
+    ],
+)
+def test_issue_2506_benign_printf_and_conditional_preserve_outside_binding(
+    repo: Path, outside_dir: Path, command_template: str
+):
+    """Defect class: benign printf bracket data or quoted conditional string operands invalidate an unrelated outside-checkout path binding (#2506)."""
+    result = _bash(repo, command_template.replace("{outside}", str(outside_dir)), cwd=repo)
     assert result.returncode == 0, result.stderr
 
 
