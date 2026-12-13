@@ -519,12 +519,17 @@ def _delegate_needs_refresh(payload: dict[str, Any]) -> bool:
 
 
 def _qualify_projection_age(
-    payload: dict[str, Any], *, cache_age: float, timed_out: bool = False,
+    payload: dict[str, Any], *, cache_age: float, timed_out: bool = False, stream: str | None = None,
 ) -> dict[str, Any]:
     active, delegate_age = _delegate_observation(payload)
     expired = _delegate_observation_expired(active, delegate_age)
     if timed_out:
         payload = downgrade_expired_projection(payload, age_s=cache_age, freshness_s=CACHE_TTL_S)
+    # Age qualification deep-copies rows. Only delegate expiry can re-rank
+    # the whole board, so otherwise copy just this reader's lane. /next needs
+    # the full board for its cross-stream counts.
+    if stream is not None and not expired:
+        payload = _lane_rows(payload, stream)
     out = qualify_pr_snapshot_age(payload)
     out["cache_age_s"] = cache_age
     if delegate_age is None:
@@ -576,6 +581,8 @@ def _qualify_projection_age(
         denominator.get("class4", {}).update(delegate_active=False, delegate_tasks=False)
         if not (timed_out and cache_age > CACHE_TTL_S):
             out["attention"] = assign_attention(out.get("items") or [])
+        if stream is not None:
+            return _lane_rows(out, stream)
     return out
 
 
@@ -693,15 +700,18 @@ def _projection_lane_names(item: dict[str, Any]) -> list[str]:
     return found
 
 
-def _lane_view(payload: dict[str, Any], stream: str) -> dict[str, Any]:
-    """Copy one lane out of a cached projection without mutating the cache."""
-    if not isinstance(payload, dict):
-        return payload
+def _lane_rows(payload: dict[str, Any], stream: str) -> dict[str, Any]:
+    """Select lane rows without changing the shared projection or its ranks."""
     items = [
         item for item in payload.get("items") or [] if isinstance(item, dict) and stream in _projection_lane_names(item)
     ]
-    viewed = dict(payload)
-    viewed["items"] = items
+    ids = {item.get("work_id") for item in items}
+    attention = [row for row in payload.get("attention") or [] if isinstance(row, dict) and row.get("work_id") in ids]
+    return {**payload, "items": items, "attention": attention}
+
+
+def _cap_lane(viewed: dict[str, Any], payload: dict[str, Any]) -> dict[str, Any]:
+    """Report unassigned PRs at their original offsets before capping the lane."""
     unassigned = [
         {
             "class": "orientation_lane",
@@ -714,14 +724,10 @@ def _lane_view(payload: dict[str, Any], stream: str) -> dict[str, Any]:
         if isinstance(item, dict) and item.get("resource_kind") == "pr" and not _projection_lane_names(item)
     ]
     if unassigned:
-        denominator = dict(payload.get("denominator") or {})
+        denominator = dict(viewed.get("denominator") or {})
         denominator["streams_complete"] = False
         denominator["omissions"] = [*(denominator.get("omissions") or []), *unassigned]
         viewed["denominator"] = denominator
-    ids = {item.get("work_id") for item in items}
-    viewed["attention"] = [
-        row for row in payload.get("attention") or [] if isinstance(row, dict) and row.get("work_id") in ids
-    ]
     return cap_projection(viewed)
 
 
@@ -751,13 +757,13 @@ async def work_projection(
         if cached is not None:
             payload, age = cached
             if isinstance(payload, dict) and not _delegate_needs_refresh(payload):
-                out = _qualify_projection_age(payload, cache_age=float(age))
+                out = _qualify_projection_age(payload, cache_age=float(age), stream=stream)
                 # Refresh an aged PR observation independently of projection TTL.
                 if any(
                     (s.get("sections", {}).get("prs") or {}).get("status") == "stale" for s in out.get("sources", [])
                 ):
                     await asyncio.to_thread(_get_or_create_build_task, key, filters, ctx)
-                return JSONResponse(content=_lane_view(out, stream))
+                return JSONResponse(content=_cap_lane(out, payload))
 
     if fresh:
         cache_invalidate(CACHE_KEY)
@@ -772,8 +778,8 @@ async def work_projection(
         )
         stale = cache_get_with_age(key, float("inf"))
         if stale is not None and isinstance(stale_payload := stale[0], dict):
-            out = _qualify_projection_age(stale_payload, cache_age=float(stale[1]), timed_out=True)
-            return JSONResponse(content=_lane_view(out, stream))
+            out = _qualify_projection_age(stale_payload, cache_age=float(stale[1]), timed_out=True, stream=stream)
+            return JSONResponse(content=_cap_lane(out, stale_payload))
         # Typed degradation envelope — never a bare 500 hide of healthy sources.
         raise HTTPException(
             status_code=504,
@@ -796,8 +802,8 @@ async def work_projection(
 
     # The builder already validates JSON-native data. Avoid FastAPI walking
     # every nested value again through jsonable_encoder on this large response.
-    out = _qualify_projection_age(built_payload, cache_age=0.0)
-    return JSONResponse(content=_lane_view(out, stream))
+    out = _qualify_projection_age(built_payload, cache_age=0.0, stream=stream)
+    return JSONResponse(content=_cap_lane(out, built_payload))
 
 
 def _known_streams(ctx: MonitorContext | None = None) -> list[str] | None:

@@ -193,7 +193,6 @@ def test_projection_endpoint_with_injected_sources(monkeypatch):
     cache_invalidate("work:v1:projection")
     sections = _sections_with_canary()
     monkeypatch.setattr(normalize, "collect_public_sections", lambda **kwargs: sections)
-    monkeypatch.setattr(normalize, "load_persisted_lifecycle_ledgers", lambda repo: [])
     monkeypatch.setattr(normalize, "fetch_issue_states_batched", lambda *args, **kwargs: {})
 
     response = client.get("/api/work/v1/projection?health=AT_RISK&kind=issue&stream=infra-harness")
@@ -241,6 +240,78 @@ def test_projection_endpoint_with_injected_sources(monkeypatch):
     assert data["denominator"]["streams_complete"] is True
     assert any(item["work_id"] == _wid(6004) and item["health"] == "OFF_TRACK" for item in data["items"])
     assert data["sources"][0]["sections"]["delegate_tasks"]["reason"] == sources_public.DELEGATE_SNAPSHOT_EXPIRED
+
+
+def test_projection_overlaps_ledger_scan_with_issues_and_keeps_late_result(monkeypatch):
+    """Serial ledger reads blow the budget. A timed-out reader must not free the shared slot."""
+    import threading
+
+    from lu_machinery.work import normalize, sources_public
+
+    url = "/api/work/v1/projection?stream=infra-harness"
+    key = work_router.projection_cache_key({}, app.state.ctx)
+    ledger_started = threading.Event()
+    release = threading.Event()
+    reads = []
+    sections = _next_sections()
+
+    def read_ledgers(repo, **kwargs):
+        reads.append((repo, kwargs.get("open_numbers")))
+        ledger_started.set()
+        assert release.wait(10), "ledger was never released"
+        return []
+
+    def github(args, timeout):
+        if args[1] == "api":
+            return 0, '{"state":"closed"}', ""
+        if args[1] == "issue":
+            # The issue list cannot settle until the independent read starts.
+            if not ledger_started.wait(timeout):
+                return 124, "", "serial collection"
+            return 0, json.dumps(sections["issues"].payload), ""
+        return 0, "[]" if "merged" in args else '[{"number":42,"state":"OPEN"}]', ""
+
+    monkeypatch.setattr(normalize, "load_persisted_lifecycle_ledgers", read_ledgers)
+    monkeypatch.setattr(
+        normalize,
+        "collect_public_sections",
+        lambda **kw: sources_public.collect_public_sections(
+            **kw,
+            gh_runner=github,
+            streams_loader=lambda: sections["streams"].payload.copy(),
+            delegate_active_loader=lambda repo: {"tasks": []},
+            delegate_tasks_loader=lambda repo: {"tasks": []},
+            fleet_reviews_loader=lambda *args: {"reviews": []},
+        ),
+    )
+    release.set()
+    response = client.get(url)
+    assert response.status_code == 200, response.text
+    board = response.json()
+    assert board["cache_age_s"] == 0
+    assert board["sources"][0]["sections"]["issues"]["status"] == "ok"
+    assert any(item["work_id"] == _wid(6004) for item in board["items"])
+    assert reads == [(REPO, {42})]
+
+    cache_invalidate(work_router.CACHE_KEY)
+    ledger_started.clear()
+    release.clear()
+    try:
+        with monkeypatch.context() as caller:
+            caller.setattr(work_router, "TIMEOUT_S", 0.01)
+            first = client.get(url)
+            assert ledger_started.wait(5)
+            flight = app.state.ctx.stores.work_in_flight[key]
+            second = client.get(url)
+            assert app.state.ctx.stores.work_in_flight[key] is flight
+            for result in (first, second):
+                assert result.status_code == 504
+                assert result.json()["detail"]["error"] == "work_projection_timeout"
+    finally:
+        release.set()
+    work_router.wait_for_in_flight_build(key, ctx=app.state.ctx)
+    assert client.get(url).json()["generated_at"] == flight.result()["generated_at"]
+    assert reads == [(REPO, {42}), (REPO, {42})]
 
 
 def test_projection_rejects_private_filter_keys(monkeypatch):
@@ -430,6 +501,33 @@ def _warm_next_cache(target_lifecycle_lookup: dict[str | int, str] | None = None
 
 def _patch_known_streams(monkeypatch):
     monkeypatch.setattr(work_router, "_known_streams", lambda *_a, **_k: list(NEXT_STREAMS))
+
+
+def test_lane_reader_avoids_copying_unrelated_rows_but_preserves_global_ranks(monkeypatch):
+    """Concurrent lane readers must not each copy every historical row or re-rank the subset."""
+    from copy import deepcopy
+
+    _patch_known_streams(monkeypatch)
+    board = _warm_next_cache()
+    before = deepcopy(board)
+    copied = []
+    qualify = work_router.qualify_pr_snapshot_age
+
+    def observe(payload):
+        copied.append([item["work_id"] for item in payload["items"]])
+        return qualify(payload)
+
+    monkeypatch.setattr(work_router, "qualify_pr_snapshot_age", observe)
+    response = client.get("/api/work/v1/projection?stream=atlas-practice")
+    assert response.status_code == 200
+    data = response.json()
+    ranks = {row["work_id"]: row["attention_rank"] for row in before["attention"]}
+    assert len(copied) == 1
+    assert set(copied[0]) == {_wid(6002), _wid(6004)}
+    assert {row["work_id"] for row in data["items"]} == set(copied[0])
+    assert all(row["attention_rank"] == ranks[row["work_id"]] for row in data["attention"])
+    assert data["denominator"]["omissions"][-1]["reason"] == "pr_stream_unassigned"
+    assert board == before
 
 
 def test_next_stream_scoped_queue_and_digest(monkeypatch):
@@ -1891,7 +1989,7 @@ def test_projection_timeout_fallback_downgrades_decision_fields(monkeypatch):
             fleet_reviews_loader=lambda *args: {"reviews": [], "total": 0},
         ),
     )
-    monkeypatch.setattr(normalize, "load_persisted_lifecycle_ledgers", lambda repo: [])
+    monkeypatch.setattr(normalize, "load_persisted_lifecycle_ledgers", lambda repo, **kwargs: [])
     try:
         with monkeypatch.context() as caller:
             caller.setattr(work_router, "cache_get_with_age", aged)

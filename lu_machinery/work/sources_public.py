@@ -19,6 +19,7 @@ import threading
 import time
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor, as_completed
+from contextvars import copy_context
 from copy import deepcopy
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime, timedelta
@@ -1269,6 +1270,7 @@ def collect_public_sections(
     delegate_tasks_loader: Callable[[str], dict[str, Any]] | None = None,
     fleet_reviews_loader: Callable[[int, int, str], dict[str, Any]] | None = None,
     max_workers: int = 6,
+    on_open_prs: Callable[[SectionResult], None] | None = None,
 ) -> dict[str, SectionResult]:
     """Collect all public sections with independent typed degradation."""
     repo = admit_public_repository_id(repository_id)
@@ -1287,6 +1289,7 @@ def collect_public_sections(
 
     results: dict[str, SectionResult] = {}
     with ThreadPoolExecutor(max_workers=max_workers) as pool:
+        pr_work = None
         futures = {pool.submit(fn): names for names, fn in jobs.items()}
         for future in as_completed(futures):
             try:
@@ -1301,6 +1304,13 @@ def collect_public_sections(
             else:
                 sections = (result,) if isinstance(result, SectionResult) else result
                 results.update((section.name, section) for section in sections)
+            # Local merge evidence depends only on the open PR snapshot.
+            # Reuse a freed slot while the other sections settle. Never put
+            # ledger contents in a public section or conflate the two failures.
+            if futures[future] == ("prs",) and on_open_prs is not None and "prs" in results:
+                pr_work = pool.submit(copy_context().run, on_open_prs, results["prs"])
+        if pr_work is not None:
+            pr_work.result()
     for names in jobs:
         for name in names:
             results.setdefault(name, SectionResult(name, "unavailable", reason=f"{name}_missing"))

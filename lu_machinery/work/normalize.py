@@ -11,7 +11,12 @@ from typing import Any
 
 from lu_machinery.common import json_depth
 from lu_machinery.work import SOURCE_PUBLIC
-from lu_machinery.work.attention import _pr_check_state, apply_health_and_actions, attach_merge_evidence
+from lu_machinery.work.attention import (
+    _pr_check_state,
+    apply_health_and_actions,
+    attach_merge_evidence,
+    index_ledgers_by_pr,
+)
 from lu_machinery.work.relations import (
     annotate_cycles,
     collect_missing_blocked_by_issue_numbers,
@@ -835,15 +840,13 @@ def build_projection(
     attach_merge_evidence(items, [] if lifecycle_ledgers is None else lifecycle_ledgers)
     attention = apply_health_and_actions(items, source_ok=False)
     filtered_items = apply_filters(items, canonical_filters or None)
-    filtered_ids = {i["work_id"] for i in filtered_items}
-    attention = [row for row in attention if row["work_id"] in filtered_ids]
-    # Re-rank after filter for a dense attention list.
+    # Keep the first matching item per ID and re-rank the filtered list in
+    # one pass instead of searching the whole board for each attention row.
+    by_id = {item["work_id"]: item for item in reversed(filtered_items)}
+    attention = [row for row in attention if row["work_id"] in by_id]
     for rank, row in enumerate(attention):
         row["attention_rank"] = rank
-        for item in filtered_items:
-            if item["work_id"] == row["work_id"]:
-                item["attention_rank"] = rank
-                break
+        by_id[row["work_id"]]["attention_rank"] = rank
 
     omissions: list[dict[str, Any]] = []
     if issues_section.truncated:
@@ -1046,8 +1049,18 @@ def build_public_projection(
     # after an expensive collect (fail closed early on foreign keys).
     canonical_filters = admit_projection_filters(filters)
     gh_runner = collect_kwargs.get("gh_runner")
-    sections = collect_public_sections(repository_id=repository_id, **collect_kwargs)
     repo = admit_public_repository_id(repository_id)
+    ledgers: list[dict[str, Any]] = []
+
+    def read_ledgers(prs: SectionResult) -> None:
+        open_numbers = {
+            int(row["number"])
+            for row in (prs.payload if isinstance(prs.payload, list) else [])
+            if isinstance(row, dict) and row.get("number") is not None
+        }
+        ledgers.extend(load_persisted_lifecycle_ledgers(repo, open_numbers=open_numbers))
+
+    sections = collect_public_sections(repository_id=repo, on_open_prs=read_ledgers, **collect_kwargs)
     return build_projection(
         sections,
         repository_id=repository_id,
@@ -1055,17 +1068,26 @@ def build_public_projection(
         cache_age_s=cache_age_s,
         target_lifecycle_lookup=target_lifecycle_lookup,
         gh_runner=gh_runner,
-        lifecycle_ledgers=load_persisted_lifecycle_ledgers(repo),
+        lifecycle_ledgers=ledgers,
     )
 
 
-def load_persisted_lifecycle_ledgers(repository_id: str) -> list[dict[str, Any]]:
+# Retain only the last scan's content hashes and PR numbers. Concurrent scans
+# publish independent maps. Losing a hit costs a decode, never a stale receipt.
+_ledger_pr_numbers: dict[tuple[str, bytes], int | None] = {}
+
+
+def load_persisted_lifecycle_ledgers(
+    repository_id: str, *, open_numbers: set[int] | None = None,
+) -> list[dict[str, Any]]:
     """Read persisted lifecycle JSON for one repository.
 
     This is a local file read. It does not call the live observer, GitHub,
     ``reconcile``, or ``write_lifecycle``. Any failure yields no ledgers, and
-    merge advice then stays unknown.
+    merge advice then stays unknown. With open_numbers, historical rows need
+    only the binding for ambiguity detection. Re-read all current evidence.
     """
+    global _ledger_pr_numbers
     try:
         from lu_machinery.common.repo_root import state_root
 
@@ -1075,13 +1097,27 @@ def load_persisted_lifecycle_ledgers(repository_id: str) -> list[dict[str, Any]]
         if not directory.is_dir():
             return []
         ledgers: list[dict[str, Any]] = []
+        prior = _ledger_pr_numbers
+        bindings: dict[tuple[str, bytes], int | None] = {}
         for path in sorted(directory.glob("issue-*.json")):
             try:
-                payload = json_depth.loads(path.read_text(encoding="utf-8"), max_depth=512)
+                raw = path.read_bytes()
+                key = (repository_id, hashlib.sha256(raw).digest())
+                number = prior.get(key)
+                if open_numbers is None or key not in prior or number in open_numbers:
+                    payload = json_depth.loads(raw.decode("utf-8"), max_depth=512)
+                    if not isinstance(payload, dict):
+                        continue
+                    index = index_ledgers_by_pr([payload])
+                    number = next((pr for repo, pr in index if repo == repository_id), None)
+                    if open_numbers is None or number in open_numbers:
+                        ledgers.append(payload)
+                bindings[key] = number
+                if number is not None and open_numbers is not None and number not in open_numbers:
+                    ledgers.append({"identity": {"repository": repository_id}, "pr": {"number": number}})
             except (OSError, UnicodeError, json.JSONDecodeError):
                 continue
-            if isinstance(payload, dict):
-                ledgers.append(payload)
+        _ledger_pr_numbers = bindings
         return ledgers
     except Exception:
         return []
