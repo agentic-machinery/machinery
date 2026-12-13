@@ -922,7 +922,7 @@ class ClaudeAdapter:
     """Adapter for the provisioned native ``claude`` CLI in print mode."""
 
     name: str = "claude"
-    default_model: str = "claude-sonnet-5-5"
+    default_model: str = "claude-opus-5-5"
     # Operator 2026-08-13: headless/print defaults to high when the caller
     # omits effort; interactive start-claude.sh leaves effort to the session.
     default_effort: str = "high"

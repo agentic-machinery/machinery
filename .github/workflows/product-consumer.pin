@@ -12,9 +12,9 @@
 # advance past a required machinery adoption. The pin change's CI proves
 # collection and execution with the candidate wheel.
 #
-# Pinned 2026-12-12: product PR #13894 covers the installed Codex CTO starter.
-# Product merge-group CI passed in run 48956253570.
-commit 44d060107826ea32c746c1433d9af905d04c84cb
+# Pinned 2026-12-13: product PR #13900 updates AGY failover fixtures to launch
+# Opus (keeping Sonnet as an observed substitution) for machinery #2643 slice 2.
+commit 7beb61aee8c956ecaab0143fd3e71b94ed722494
 # Key consumer tests: product tests that run the installed lu-machinery at
 # runtime across the seams collection only imports.
 test tests/api/test_installed_monitor_drill_routes.py

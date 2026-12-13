@@ -163,7 +163,7 @@ def test_entry_refuses_anything_but_the_cto_seat_on_a_canonical_stream(task_stor
     for target, name in ((git, "create_worktree"), (worker, "start"), (host_admission, "reserve")):
         monkeypatch.setattr(target, name, lambda *_a, _name=name, **_k: pytest.fail(f"{_name} ran before refusal"))
     task_id = [] if "--task-id" in flags else ["--task-id", "turn-1"]
-    code = cli.main(["dispatch", "--agent", "claude", "--model", "claude-sonnet-5-5", *task_id,
+    code = cli.main(["dispatch", "--agent", "claude", "--model", "claude-opus-5-5", *task_id,
                      "--prompt", "drive", *flags])
     assert code == 2
     assert reason in capsys.readouterr().err
@@ -179,7 +179,7 @@ def test_entry_refuses_a_caller_inside_a_dispatched_task(task_store, cto_seat, m
 
     monkeypatch.setenv(marker, value)
     monkeypatch.setattr(worker, "start", lambda *_a, **_k: pytest.fail("spawned"))
-    assert cli.main(["dispatch", "--agent", "claude", "--model", "claude-sonnet-5-5", "--task-id", "turn-1",
+    assert cli.main(["dispatch", "--agent", "claude", "--model", "claude-opus-5-5", "--task-id", "turn-1",
                      "--prompt", "drive", "--mode", "orchestrator", "--stream", STREAM,
                      "--initiator", "claude-cto"]) == 2
     assert "only the CTO seat" in capsys.readouterr().err
@@ -202,7 +202,7 @@ def test_entry_refuses_a_turn_without_a_turn_id_its_own_tree_or_a_bounded_deadli
 
     for target, name in ((git, "create_worktree"), (worker, "start"), (host_admission, "reserve")):
         monkeypatch.setattr(target, name, lambda *_a, _name=name, **_k: pytest.fail(f"{_name} ran before refusal"))
-    assert cli.main(["dispatch", "--agent", "claude", "--model", "claude-sonnet-5-5", "--prompt", "drive", "--mode",
+    assert cli.main(["dispatch", "--agent", "claude", "--model", "claude-opus-5-5", "--prompt", "drive", "--mode",
                      "orchestrator", "--stream", STREAM, "--initiator", "claude-cto", *flags]) == 2
     assert reason in capsys.readouterr().err
 
@@ -2032,12 +2032,12 @@ def test_orchestrator_turn_exports_unique_inbox_worker_registered_slot_and_sessi
 
     monkeypatch.setenv("LEARN_UKRAINIAN_PYTHON", sys.executable)
     spec_a = TaskSpec(
-        "turn-env-1", "claude", "claude-sonnet-5-5", "high", "workspace-write",
+        "turn-env-1", "claude", "claude-opus-5-5", "high", "workspace-write",
         tmp_path, tmp_path / "p", tmp_path / "r",
         options={"orchestrator_stream": STREAM, "orchestrator_run_nonce": "nonce-aaa"},
     )
     spec_b = TaskSpec(
-        "turn-env-1", "claude", "claude-sonnet-5-5", "high", "workspace-write",
+        "turn-env-1", "claude", "claude-opus-5-5", "high", "workspace-write",
         tmp_path, tmp_path / "p", tmp_path / "r",
         options={"orchestrator_stream": STREAM, "orchestrator_run_nonce": "nonce-bbb"},
     )
@@ -2062,7 +2062,7 @@ def test_orchestrator_turn_exports_unique_inbox_worker_registered_slot_and_sessi
     # Registered overflow epic resolves via its stream area even when omitted from taxonomy epic_to_area (F6).
     overflow_stream = f"epic:{_STREAMS['epics'][-1]}"
     spec_overflow = TaskSpec(
-        "turn-overflow", "claude", "claude-sonnet-5-5", "high", "workspace-write",
+        "turn-overflow", "claude", "claude-opus-5-5", "high", "workspace-write",
         tmp_path, tmp_path / "p", tmp_path / "r",
         options={"orchestrator_stream": overflow_stream, "orchestrator_run_nonce": "nonce-overflow"},
     )
@@ -2073,7 +2073,7 @@ def test_orchestrator_turn_exports_unique_inbox_worker_registered_slot_and_sessi
     # Monitor stream retains legacy provider aliases alongside dedicated slots (F7).
     monitor_stream = f"epic:{_STREAMS['monitor'][0]}"
     for agent_name, model_name, expected_slot in (
-        ("claude", "claude-sonnet-5-5", "claude-monitor"),
+        ("claude", "claude-opus-5-5", "claude-monitor"),
         ("codex", "gpt-6.2-sol", "codex-monitor"),
         ("agy", "gemini-4-neon-high", "gemini-monitor"),
     ):
@@ -2096,7 +2096,7 @@ def test_orchestrator_turn_exports_unique_inbox_worker_registered_slot_and_sessi
         environment.child_env(spec_wrong_slot)
 
     # Ordinary worker exports none of the orchestrator identity vars.
-    plain = TaskSpec("worker-1", "claude", "claude-sonnet-5-5", "high", "workspace-write",
+    plain = TaskSpec("worker-1", "claude", "claude-opus-5-5", "high", "workspace-write",
                      tmp_path, tmp_path / "p", tmp_path / "r")
     plain_env = environment.child_env(plain)
     for var in ("LU_INBOX_WORKER", "SESSION_HANDOFF_AGENT", "SESSION_EPIC"):
@@ -2104,7 +2104,7 @@ def test_orchestrator_turn_exports_unique_inbox_worker_registered_slot_and_sessi
 
     # Unregistered stream fails closed.
     bad = TaskSpec(
-        "turn-bad", "claude", "claude-sonnet-5-5", "high", "workspace-write",
+        "turn-bad", "claude", "claude-opus-5-5", "high", "workspace-write",
         tmp_path, tmp_path / "p", tmp_path / "r",
         options={"orchestrator_stream": "epic:999999", "orchestrator_run_nonce": "nonce-bad"},  # allow-hardcoded-epic: unregistered stream refusal
     )
@@ -2400,7 +2400,7 @@ def test_turn_children_count_contradictory_never_started_reason(
         from lu_machinery.dispatcher import admission
         from lu_machinery.dispatcher.types import TaskSpec
 
-        spec = TaskSpec("c-contra", "claude", "claude-sonnet-5-5", "high", "workspace-write",
+        spec = TaskSpec("c-contra", "claude", "claude-opus-5-5", "high", "workspace-write",
                         task_store, task_store / "p", task_store / "r")
         rec_path = store.record_path("c-contra")
         for err_code in ("dispatch_isolation_failed", "dispatch_fallback_refused"):
@@ -2465,10 +2465,10 @@ def test_unreadable_cgroup_in_fallback_is_never_started(task_store, tmp_path, mo
 
     def _run_child(task_id: str) -> tuple[admission.LaunchRefused, dict, dict]:
         path = store.record_path(task_id)
-        spec = TaskSpec(task_id, "claude", "claude-sonnet-5-5", "high", "workspace-write",
+        spec = TaskSpec(task_id, "claude", "claude-opus-5-5", "high", "workspace-write",
                         tmp_path, path.with_suffix(".prompt"), path.with_suffix(".result"))
         record = dict(
-            schema_version=2, task_id=task_id, agent="claude", model="claude-sonnet-5-5",
+            schema_version=2, task_id=task_id, agent="claude", model="claude-opus-5-5",
             mode="workspace-write", status="spawning", pid=None, run_nonce=f"cn-{task_id}",
             prompt_file=str(spec.prompt_file), result_file=str(spec.final_file), **linkage,
         )
@@ -2853,7 +2853,7 @@ def test_crashed_child_does_not_block_turn_release_or_mask_handoff_receipt(
     t_running_finish = "2026-12-07T08:45:00+00:00"
     crashed_child = dict(
         schema_version=2, task_id="child-crashed-obs", agent="claude", provider="claude",
-        model="claude-sonnet-5-5", effort="high", mode="workspace-write", status="running",
+        model="claude-opus-5-5", effort="high", mode="workspace-write", status="running",
         run_nonce=crashed_nonce, parent_task_id="turn-crash-done", parent_run_nonce=parent_nonce,
         parent_stream=STREAM, started_at=t_crashed_start, finished_at=None,
         pid=_DEAD_PID, process_start="boot:dead-1", launch_mode="scope",

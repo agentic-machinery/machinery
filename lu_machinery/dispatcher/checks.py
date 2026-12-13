@@ -150,18 +150,31 @@ def check_trial_shadow(agent: str, model: str, record: dict) -> dict:
     return {"trial_label": "trial", "trial_qualified_nonce": qualified["run_nonce"]}
 
 
-def _normalize_native_claude_alias(agent: str, model: str) -> str:
+def _normalize_native_claude_alias(agent: str, model: str, catalog: dict[str, Any] | None = None) -> str:
     """The catalog id a bare Claude alias names; every other pin is unchanged.
 
     ``opus``, ``sonnet``, ``haiku`` and ``fable``, with an optional ``[1m]``, are not
-    catalog ids. Admission resolves them before an unresolved pin is unknown.
+    catalog ids. Admission resolves them before unknown or retired-model checks.
     """
-    alias = model.strip().casefold().split("[", 1)[0]
-    if agent != "claude" or alias not in _NATIVE_CLAUDE_ALIASES:
+    alias = model.strip().casefold().split("[", 1)[0].strip()
+    if agent.strip().casefold() != "claude" or alias not in _NATIVE_CLAUDE_ALIASES:
         return model
-    from lu_machinery.agent_runtime.model_pause import _newest_claude
+    if catalog is None:
+        from lu_machinery.agent_runtime.model_pause import _newest_claude
 
-    resolved = _newest_claude(alias)
+        resolved = _newest_claude(alias)
+    else:
+        models = catalog.get("models") or {}
+        prefix = f"claude-{alias}-"
+        ids = [
+            mid for mid, info in models.items()
+            if isinstance(mid, str) and mid.startswith(prefix)
+            and isinstance(info, dict) and info.get("family") == "anthropic"
+        ]
+        resolved = max(
+            ids,
+            key=lambda mid: tuple(int(part) for part in mid[len(prefix):].split("-") if part.isdigit()),
+        ) if ids else None
     if resolved is None:
         raise ValueError("cannot resolve native Claude model alias for bounded admission")
     return resolved
@@ -196,23 +209,28 @@ def check_model_admission(agent: str, model: str, mode: str, options: dict, prom
                 f"Cursor dispatch requires an exact approved wire pin ({CURSOR_AUTO_OUTSIDE_CODING_TASK_CODE})"
             )
         apply_cursor_model_pins(model, catalog)
-    identity = canonical_model_id(_normalize_native_claude_alias(agent, model), catalog)
+    normalized_model = _normalize_native_claude_alias(agent, model, catalog)
+    identity = canonical_model_id(normalized_model, catalog)
     if identity is None and not (agent == "cursor" and is_cursor_auto_selector(model)):
         raise ValueError(unknown_model_refusal(model))
     red_team_only = catalog["models"].get(identity, {}).get("red_team_only")
     # Every role refuses a retired catalog model, not only review (product #12946).
-    if not red_team_only and (refusal := retired_model_refusal(model, catalog)):
+    if not red_team_only and (refusal := retired_model_refusal(normalized_model, catalog)):
         raise ValueError(refusal)
     if agent == "agy":
+        from lu_machinery.agent_runtime.adapters.agy import is_retired_agy_launch_model
         from lu_machinery.dispatcher.providers.agy import _agy_model_ids, transport_model
 
         # A generic effort suffix still names a catalog model (gemini-4-argon-xhigh), but agy
         # attests only the selectors the catalog lists, so that run could never succeed.
         listed = _agy_model_ids()
-        if transport_model(model) not in listed:
+        wire_model = transport_model(model)
+        if wire_model not in listed:
             names = sorted(name for name in listed if canonical_model_id(name, catalog) == identity)
             raise ValueError(f"model {model!r} is not an AGY selector the model catalog lists for "
                              f"{identity}; listed: {', '.join(names) or 'none'}")
+        if is_retired_agy_launch_model(wire_model):
+            raise ValueError(f"model {model!r} is retired for AGY dispatch")
     # Operator 2026-11-17: an effort outside the model's catalog list is refused, never mapped.
     if refusal := effort_refusal(identity, options.get("effort"), catalog):
         raise ValueError(refusal)
@@ -246,7 +264,7 @@ def check_model_admission(agent: str, model: str, mode: str, options: dict, prom
     context = {key: options.get(key) for key in ("review_mode", "review_profile", "requested_role")}
     context.update(author_model=options.get("review_author_model"),
                    transport="native_codex" if agent == "codex" and model == identity else agent)
-    if refusal := retired_model_refusal(model, catalog, review_context=context):
+    if refusal := retired_model_refusal(normalized_model, catalog, review_context=context):
         raise ValueError(refusal)
     if (mode != "read-only" or options.get("language_lane") or options.get("advisory_role")
             or options.get("advisory_task") or options.get("advisory_binding")
