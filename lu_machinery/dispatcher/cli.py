@@ -134,7 +134,8 @@ def build_parser() -> argparse.ArgumentParser:
         ("agent", None, "Provider or alias, e.g. sol; Grok is grok with --model grok-4.7 (required)"),
         ("model", None, "Exact provider model, e.g. gpt-6.2-sol (required)"),
         ("task-id", None, "Unique safe task ID (default: random UUID)"),
-        ("prompt-file", None, "UTF-8 prompt path; '-' reads stdin (one source required)"),
+        ("prompt-file", None, "UTF-8 prompt path; '-' reads stdin (one source required). An AGY brokered PR review "
+         "requires a regular brief directly in the calling task's artifacts directory."),
         ("prompt", None, "Literal prompt; '-' reads stdin (one source required)"),
         ("effort", None, "Provider effort, e.g. high (default: high for Savant, otherwise provider default)"),
         ("repo", None, "fleet_repos.yaml key, e.g. machinery (required for read-only --pr; otherwise defaults to public primary)"),
@@ -1722,7 +1723,7 @@ def _initialize_process_roots() -> None:
                        if os.environ.get(name) != value})
 
 
-def _placed_review_dispatch(args) -> int:
+def _relay_review_dispatch(args, *, broker: str | None = None) -> int:
     from lu_machinery.fleet_comms import peer_relay
 
     fields = {
@@ -1742,6 +1743,23 @@ def _placed_review_dispatch(args) -> int:
             or any(value != defaults.get(key) for key, value in vars(args).items() if key not in allowed)
             or (args.prompt is None) == (args.prompt_file is None)):
         raise ValueError("relay_review_options_unsupported: an own-branch exact-head PR review is required")
+    if broker is not None:
+        import hashlib
+
+        from lu_machinery.dispatcher import ownership, store
+
+        if not args.prompt_file or args.prompt_file == "-":
+            raise ValueError("relay_review_brief_required: use --prompt-file in this task's artifacts directory")
+        task = os.environ.get(ownership.TASK_ID_ENV, "")
+        path = Path(args.prompt_file).absolute()
+        if path.parent != store.record_path(task).with_suffix(".artifacts"):
+            raise ValueError("relay_review_brief_outside_artifacts")
+        try:
+            raw = peer_relay.review_brief_bytes(task, path.name)
+        except peer_relay.Refused as exc:
+            raise ValueError(exc.code) from None
+        fields.update(brief=path.name, brief_sha256=hashlib.sha256(raw).hexdigest())
+        return peer_relay.print_review_call("review-dispatch", fields, broker=broker)
     source = args.prompt if args.prompt is not None else args.prompt_file
     if source == "-":
         raw = sys.stdin.buffer.read(peer_relay.BODY_MAX_BYTES + 1)
@@ -1766,11 +1784,14 @@ def main(argv=None, *, initialize_process: bool = False) -> int:
     from lu_machinery.fleet_comms import peer_relay
 
     try:
+        placed = peer_relay.placed_review()
+        # A checkout CLI can load an older runtime that predates the launcher's broker constant.
+        agy_broker = None if placed else (os.environ.get("LU_AGY_REVIEW_BROKER") or None)
         if args.command == "status-or-fail":
             return _status_or_fail(args)
         if args.command == "dispatch":
-            if peer_relay.placed_review() and (args.pr is not None or args.require_review_verdict):
-                return _placed_review_dispatch(args)
+            if (placed or agy_broker) and (args.pr is not None or args.require_review_verdict):
+                return _relay_review_dispatch(args, broker=agy_broker)
             if initialize_process:
                 _initialize_process_roots()
             from lu_machinery.agent_runtime.agy_accounts import pin_accounts_override
@@ -1807,12 +1828,12 @@ def main(argv=None, *, initialize_process: bool = False) -> int:
                     or not math.isfinite(args.keepalive_interval)
                     or args.timeout < 0 or args.poll_interval <= 0 or args.keepalive_interval < 0):
                 raise ValueError("timeout and keepalive interval must be finite nonnegative and poll interval finite positive")
-            if args.reply and peer_relay.placed_review():
+            if args.reply and (placed or agy_broker):
                 if not args.run_nonce:
                     raise ValueError("relay_review_run_nonce_required")
                 return peer_relay.print_review_call(
                     "review-wait", {"review_task": args.task_id, "review_nonce": args.run_nonce},
-                    wait_seconds=args.timeout,
+                    wait_seconds=args.timeout, **({"broker": agy_broker} if agy_broker else {}),
                 )
             result, code = worker.wait(
                 args.task_id, args.run_nonce, args.timeout, args.poll_interval,

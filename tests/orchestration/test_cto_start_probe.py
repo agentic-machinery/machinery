@@ -45,6 +45,10 @@ _CODEX_CODES = {
     "cto-codex-inventory-unavailable", "cto-codex-inventory-write-incomplete",
     "cto-codex-provider-endpoint-conflict", "cto-codex-workspace-untrusted",
 }
+_DEPLOY_ONLY_CODEX_CODES = {
+    "cto-codex-hook-identity-mismatch", "cto-codex-hook-trust-config-unsafe",
+    "cto-codex-hook-trust-write-failed",
+}
 _WORKSPACE_CODES = {
     "CTO_CODEX_LAUNCHER_UNAVAILABLE", "CTO_CODEX_OPT_IN_REQUIRED",
     "CTO_DESIGNATION_ACCOUNT_INVALID", "CTO_DESIGNATION_ACCOUNT_MISMATCH",
@@ -80,7 +84,7 @@ def test_census_fails_for_uncovered_start_refusal():
     }
     workspace = set(re.findall(r"\bCTO_[A-Z_]+\b", _WORKSPACE_START.read_text()))
     workspace -= _WORKSPACE_ENV_VARS
-    assert codex == _CODEX_CODES
+    assert codex == _CODEX_CODES | _DEPLOY_ONLY_CODEX_CODES
     assert workspace == _WORKSPACE_CODES | _LAUNCH_CONTEXT_ONLY
     assert 'launcher_error "Claude weekly usage is ' in machinery_path("lib/launcher_core.sh").read_text()
 

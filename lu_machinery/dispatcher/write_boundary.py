@@ -136,6 +136,8 @@ _BOUND_ROOTS = frozenset({"LEARN_UKRAINIAN_PRIMARY_REPO_ROOT", "LU_PRODUCT_ROOT"
 # Native read-only workers use the host broker for named GitHub reads and a final Fleet delivery.
 BROKER_ENV = "LU_WRITE_BOUNDARY_BROKER"
 _BROKER_VERBS = ("github-read", "fleet-publish")
+AGY_REVIEW_BROKER_ENV = "LU_AGY_REVIEW_BROKER"
+_AGY_REVIEW_VERBS = ("review-dispatch", "review-wait")
 _FLEET_CHANNEL = re.compile(r"[a-z0-9][a-z0-9._-]{0,63}")
 _MAX_FINAL_BODY = 64 << 10
 # Named reads of the worker's own repository (the publisher's fixed GET templates); no security-alert reads.
@@ -229,7 +231,7 @@ _CURSOR_SOURCES_SERVER = "sources-relay"
 # rules only from this file and rewrites it at every start through a temporary file beside it, so it is a private
 # copy in HOME's lower layer, as the Claude login's copies are: Cursor's rewrite lands in the discarded upper layer.
 _CURSOR_CLI_CONFIG_HOME = ".cursor/cli-config.json"
-_BROKER_TIMEOUTS = {"gh": 120, "fleet-publish": 30}
+_BROKER_TIMEOUTS = {"gh": 120, "fleet-publish": 30, "review-dispatch": 300, "review-wait": 120}
 # Connections the broker serves at once; further requests wait in the listen backlog.
 _BROKER_CONNECTIONS = 8
 
@@ -281,18 +283,27 @@ def broker_path() -> str | None:
     return os.environ.get(BROKER_ENV) or None
 
 
-def broker_call(verb: str, payload: dict) -> dict:
+def broker_call(verb: str, payload: dict, *, path: str | None = None) -> dict:
     """Send one request to the launcher's broker; the reply holds ``returncode``, ``stdout`` and ``stderr``."""
     import socket
 
-    path = broker_path()
-    if path is None:
+    endpoint = path or broker_path()
+    if endpoint is None:
         raise RuntimeError("not inside a write boundary")
     request = json.dumps({"verb": verb, "request_id": uuid.uuid4().hex, "payload": payload}).encode()
     if len(request) > _MAX_REQUEST:
         return {"returncode": 2, "stdout": "", "stderr": "write boundary broker: the request is too large\n"}
     with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as connection:
-        connection.connect(path)
+        # A per-task socket can sit beyond the AF_UNIX pathname limit.
+        directory, name = os.path.split(endpoint)
+        if path is not None and directory:
+            fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
+            try:
+                connection.connect(f"/proc/self/fd/{fd}/{name}")
+            finally:
+                os.close(fd)
+        else:
+            connection.connect(endpoint)
         connection.sendall(request)
         connection.shutdown(socket.SHUT_WR)
         chunks = []
@@ -1362,7 +1373,7 @@ class _BrokerRefusal(Exception):
 def _host_child_env(task_id: str) -> dict[str, str]:
     """The launcher's environment for a host step, minus the hosting CLI's session variables."""
     env = {key: value for key, value in os.environ.items()
-           if not key.startswith(("CLAUDE", "CODEX_THREAD", "LU_WRITE_BOUNDARY")) and key != "CLAUDECODE"}
+           if not key.startswith(("CLAUDE", "CODEX_THREAD", "LU_WRITE_BOUNDARY")) and key != AGY_REVIEW_BROKER_ENV}
     env["LEARN_UKRAINIAN_DISPATCH_TASK_ID"] = task_id
     return env
 
@@ -1377,11 +1388,15 @@ def _final_delivery(record: dict, task_id: str, nonce: str) -> tuple[str, str] |
 class _Broker:
     """Launch-bound requests, served only to descendants of this run's bubblewrap process."""
 
-    def __init__(self, boundary: _Boundary, path: Path, *, final_delivery: tuple[str, str] | None = None,
-                 deferred_delivery: Path | None = None):
+    agy_review: tuple[str, str] | None = None
+
+    def __init__(self, boundary: _Boundary | None, path: Path, *, final_delivery: tuple[str, str] | None = None,
+                 deferred_delivery: Path | None = None, agy_review: tuple[str, str] | None = None):
         import socket
 
         self.boundary = boundary
+        self.agy_review = agy_review
+        self.agy_process: subprocess.Popen[bytes] | None = None
         self.final_delivery = final_delivery
         self.deferred_delivery = deferred_delivery
         self.final_publish_attempted = False
@@ -1396,7 +1411,7 @@ class _Broker:
         # The repository every GitHub verb acts on, and whether it is private, frozen now (#565): a later change
         # of the primary's origin or of the registry never moves this run's authority.
         self.launch_repository: tuple[str, bool] | _BrokerRefusal = (
-            self._resolve_repository() if deferred_delivery is None
+            self._resolve_repository() if boundary is not None and deferred_delivery is None
             else _BrokerRefusal("GitHub relays are disabled for placed runs")
         )
         # A private read without --pr can bind only the open PR of this run's branch.
@@ -1410,6 +1425,12 @@ class _Broker:
         self.server.listen(4)
         self.thread = threading.Thread(target=self._serve, daemon=True)
         self.thread.start()
+
+    @property
+    def read_boundary(self) -> _Boundary:
+        if self.boundary is None:
+            raise _BrokerRefusal("the broker is bound to an AGY review")
+        return self.boundary
 
     def _serve(self) -> None:
         while not self.closed:
@@ -1439,7 +1460,8 @@ class _Broker:
         import socket
         import struct
 
-        process = self.boundary.process
+        with self.state:
+            process = self.agy_process if self.agy_review else self.read_boundary.process
         if process is None:
             return False
         pid = struct.unpack("3i", connection.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED,
@@ -1476,8 +1498,9 @@ class _Broker:
             if not isinstance(request, dict) or set(request) != {"verb", "request_id", "payload"}:
                 raise _BrokerRefusal("the request is malformed")
             raw_verb, raw_request_id, payload = request["verb"], request["request_id"], request["payload"]
-            if not isinstance(raw_verb, str) or raw_verb not in _BROKER_VERBS:
-                raise _BrokerRefusal("the verb is not one of " + ", ".join(_BROKER_VERBS))
+            verbs = _AGY_REVIEW_VERBS if self.agy_review else _BROKER_VERBS
+            if not isinstance(raw_verb, str) or raw_verb not in verbs:
+                raise _BrokerRefusal("the verb is not one of " + ", ".join(verbs))
             verb = raw_verb
             if not (isinstance(raw_request_id, str) and _REQUEST_ID.fullmatch(raw_request_id)) or not isinstance(payload, dict):
                 raise _BrokerRefusal("the request is malformed")
@@ -1487,11 +1510,13 @@ class _Broker:
                 if request_id in self.seen:
                     raise _BrokerRefusal("the request id was already used: a request runs once")
                 self.seen.add(request_id)
-            step = getattr(self, "_" + verb.replace("-", "_"))
             with self.serial:
                 if self.closed:
                     raise _BrokerRefusal("the read-only boundary is closing")
-                reply = step(payload)
+                if self.agy_review:
+                    reply = self._review(verb, payload)
+                else:
+                    reply = getattr(self, "_" + verb.replace("-", "_"))(payload)
         except _BrokerRefusal as exc:
             reply["stderr"] = f"write boundary broker refused: {exc}\n"
         except TimeoutError:
@@ -1514,7 +1539,8 @@ class _Broker:
         repository. An unknown or unresolved origin is refused.
         """
         try:
-            url = _git(self.boundary.repository, "config", "--get", "remote.origin.url", git_dir=self.boundary.common)
+            boundary = self.read_boundary
+            url = _git(boundary.repository, "config", "--get", "remote.origin.url", git_dir=boundary.common)
         except Refused:
             return _BrokerRefusal("the primary's origin is not a github.com repository")
         if not url.isascii() or not (match := _GITHUB_REMOTE.fullmatch(url.strip())):
@@ -1571,7 +1597,7 @@ class _Broker:
                                "state,headRefName,headRefOid,isCrossRepository,baseRefName"])
         if not isinstance(facts, dict):
             raise _BrokerRefusal("the PR cannot be read on GitHub")
-        branch = self.boundary.target.removeprefix("refs/heads/")
+        branch = self.read_boundary.target.removeprefix("refs/heads/")
         if facts.get("isCrossRepository") is not False or facts.get("headRefName") != branch:
             raise _BrokerRefusal("the PR's head is not this task's dispatched branch")
         if private:
@@ -1587,7 +1613,7 @@ class _Broker:
 
     def _authorized_pr(self) -> int | None:
         """The private task's one authorized PR: the launch's ``--pr``, else its bound own PR, else none yet."""
-        launch_pr = getattr(self.boundary.args, "pr", None)
+        launch_pr = getattr(self.read_boundary.args, "pr", None)
         return launch_pr if launch_pr is not None else getattr(self, "bound_pr", None)
 
     def _default_branch(self, slug: str) -> str:
@@ -1609,12 +1635,15 @@ class _Broker:
 
     def _run(self, argv: list[str], timeout_key: str, *, stdin: bytes | None = None,
              env: dict[str, str] | None = None, cwd: Path | None = None) -> dict:
-        env = {**_host_child_env(self.boundary.args.task_id), **(env or {})}
+        task_id = self.agy_review[0] if self.agy_review else self.read_boundary.args.task_id
+        env = {**_host_child_env(task_id), **(env or {})}
+        if cwd is None and not self.agy_review:
+            cwd = self.read_boundary.repository
         with self.state:  # cleanup kills every live step, so none may start once it has begun
             if self.closed:
                 raise _BrokerRefusal("the write boundary is closing")
             # A fixed argv built by this class from validated fields, never a shell.
-            child = subprocess.Popen(argv, cwd=cwd or self.boundary.repository, env=env, stdin=subprocess.PIPE,  # nosemgrep: python.lang.security.audit.dangerous-subprocess-use-audit
+            child = subprocess.Popen(argv, cwd=cwd, env=env, stdin=subprocess.PIPE,  # nosemgrep: python.lang.security.audit.dangerous-subprocess-use-audit
                                      stdout=subprocess.PIPE, stderr=subprocess.PIPE)
             self.children.add(child)
         try:
@@ -1631,11 +1660,17 @@ class _Broker:
                 "stderr": err[:_MAX_REQUEST].decode("utf-8", "replace")}
 
     def _module(self, module: str, argv: list[str], timeout_key: str, stdin: bytes | None = None,
-                cwd: Path | None = None) -> dict:
-        code = (f"import sys; sys.path.insert(0, sys.argv[1]); from {_PACKAGE}.{module} import main; "
-                "raise SystemExit(main(sys.argv[2:]))")
+                cwd: Path | None = None, *, entry: str = "main") -> dict:
+        code = (f"import sys; sys.path.insert(0, sys.argv[1]); from {_PACKAGE}.{module} import {entry}; "
+                f"raise SystemExit({entry}(sys.argv[2:]))")
         package_parent = str(machinery_path("dispatcher/write_boundary.py").parents[2])
         return self._run([sys.executable, "-I", "-c", code, package_parent, *argv], timeout_key, stdin=stdin, cwd=cwd)
+
+    def _review(self, verb: str, payload: dict) -> dict:
+        if self.agy_review is None:
+            raise _BrokerRefusal("the AGY review owner is unavailable")
+        return self._module("fleet_comms.peer_relay", [*self.agy_review, verb], verb,
+                            stdin=json.dumps(payload).encode(), entry="local_review_main")
 
     def _fleet_publish(self, payload: dict) -> dict:
         if self.final_delivery is None:
@@ -1644,7 +1679,7 @@ class _Broker:
                 "its task record binds no valid recipient other than this task (a parent task ID, when "
                 "present, takes precedence over dispatch --initiator); ask the dispatcher to correct the parent "
                 "task ID or, for a top-level dispatch, to pass a valid --initiator seat such as claude-cto, "
-                "and relaunch" if self.boundary.args.task_artifacts else
+                "and relaunch" if self.read_boundary.args.task_artifacts else
                 "it was launched without task artifacts; ask the dispatcher to relaunch it through a native "
                 "read-only route (Claude, Codex, Cursor or OpenCode, not Savant), which grants them"))
         if self.final_publish_attempted:
@@ -1652,7 +1687,7 @@ class _Broker:
         if set(payload) != {"channel", "body", "sender", "recipient"}:
             raise _BrokerRefusal("fleet-publish takes channel, body, sender and one recipient")
         recipient, key = self.final_delivery
-        task_id = self.boundary.args.task_id
+        task_id = self.read_boundary.args.task_id
         sender, target = payload["sender"], payload["recipient"]
         if not (isinstance(sender, str) and sender == task_id and isinstance(target, str) and target == recipient):
             raise _BrokerRefusal("the sender must be this task and the recipient must be its dispatcher")
@@ -1720,7 +1755,7 @@ class _Broker:
         live). Its checks are read by commit: this task's branch tip, or the authorized PR's live head. Reads by another id (a workflow run, a check
         run, another PR or issue) are refused, so no unrelated private content reaches a worker.
         """
-        launch_pr = getattr(self.boundary.args, "pr", None)
+        launch_pr = getattr(self.read_boundary.args, "pr", None)
         if name in _PRIVATE_PR_READS and number is not None and sha is None:
             if launch_pr is not None:
                 if number != launch_pr:
@@ -1730,7 +1765,7 @@ class _Broker:
             self._pull_request({"pr": number}, "OPEN", "MERGED", "CLOSED")
             return
         if name in _PRIVATE_SHA_READS and sha is not None and number is None:
-            if sha == self.boundary.current_tip():
+            if sha == self.read_boundary.current_tip():
                 return
             if (authorized := self._authorized_pr()) is not None:
                 _number, _slug, facts = self._authorized_pull_request(authorized)
@@ -2250,8 +2285,8 @@ class _Boundary:
             argv += ["--ro-bind", "/dev/null", str(path)]
         # A Savant run gets no GitHub relay at all: its tools read only the snapshot.
         if not self.args.no_github_relays or deferred_delivery is not None:
-            deferred = {"deferred_delivery": deferred_delivery} if deferred_delivery is not None else {}
-            self.broker = _Broker(self, boundary / "broker.sock", final_delivery=final_delivery, **deferred)
+            self.broker = _Broker(self, boundary / "broker.sock", final_delivery=final_delivery,
+                                  deferred_delivery=deferred_delivery)
         argv += ["--ro-bind", str(boundary), _INSIDE]
         if self.manifest is not None:
             # A write run edits its own copy of the view; only the draft taken after it exits leaves (``_draft``).

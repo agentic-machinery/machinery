@@ -60,6 +60,7 @@ tests/repo_contracts/test_store_resolver.py
 
 # PORT-1108 T1, from LU 5aba2adb.
 
+tests/agent_deploy/test_codex_hook_trust.py
 tests/agent_deploy/test_deploy_extensions.py
 tests/agent_deploy/test_release_deployer.py
 tests/agent_deploy/test_update_agent_deploy_status.py
@@ -670,6 +671,7 @@ tests/review/test_review_target_resolution.py
 tests/dispatcher/test_agy_accounts.py
 tests/dispatcher/test_agy_canary.py
 tests/dispatcher/test_agy_readonly_inputs.py
+tests/dispatcher/test_agy_review_broker.py
 tests/dispatcher/test_agy_sandbox_host_binding.py
 tests/dispatcher/test_claude_usage_record.py
 tests/dispatcher/test_codex_accounts.py

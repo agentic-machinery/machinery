@@ -33,11 +33,14 @@ from lu_machinery.agent_runtime.agy_hook_config import (
     hook_mode_for_source,
     native_hook_command,
 )
+from lu_machinery.agent_runtime.codex_accounts import CodexAccountRefused
+from lu_machinery.agent_runtime.codex_hook_probe import CtoCodexRefused, record_cto_codex_hook_trust
 from lu_machinery.common import json_depth
 from lu_machinery.common.repo_root import state_root
 from lu_machinery.common.safe_open import UnsafeEntryError, safe_open_below
 from lu_machinery.host_context import HostContextError, hook_interpreter
 from lu_machinery.lint.lint_agent_skills import _parse_frontmatter, metadata_errors
+from lu_machinery.session_supervisor import cto_start_policy
 from lu_machinery.state_paths import batch_state_rel
 
 DESCRIPTOR = "agents_extensions/deployment.v1.json"
@@ -1084,7 +1087,9 @@ def workspace_anchor(workspace: str) -> Iterator[tuple[Tree, str]]:
         os.close(fd)
 
 
-def deploy_workspace(tree: Tree, plan: Plan, workspace: str, *, check: bool, print_manifest: bool) -> int:
+def deploy_workspace(
+    tree: Tree, plan: Plan, workspace: str, *, check: bool, print_manifest: bool, require_codex_cto: bool,
+) -> int:
     with workspace_anchor(workspace) as (anchor, path):
         entry = anchor.read(path)
         ownership = decode(plan.manifest())
@@ -1112,6 +1117,22 @@ def deploy_workspace(tree: Tree, plan: Plan, workspace: str, *, check: bool, pri
             raise Drift("; ".join(problems))
         if check:
             return report_check(plan, print_manifest)
+
+        hooks = plan.files.get(".codex/hooks.json")
+        account = None
+        if hooks is not None and hooks.source == "generated:workspace-codex":
+            try:
+                policy = cto_start_policy(Path.home() / ".local/bin/lu-start-cto")
+            except FileNotFoundError:
+                pass  # The workspace can be rendered before installing the host selector.
+            except (OSError, RuntimeError, ValueError) as exc:
+                raise Invalid("workspace_codex_cto_selector_unverified") from exc
+            else:
+                if policy["REPO"] == workspace and policy["CODEX_ENABLED"] == "1":
+                    account = policy["CODEX_ACCOUNT"]
+        if require_codex_cto and account is None:
+            raise Invalid("workspace_codex_cto_selector_unverified")
+
         changed = apply(tree, plan, old, workspace=True)
         # Publish only after verifying the rendered files and locked directories.
         # This staging name is reserved per workspace under the same deployment lock.
@@ -1119,6 +1140,11 @@ def deploy_workspace(tree: Tree, plan: Plan, workspace: str, *, check: bool, pri
             anchor.unlink(anchor.staging)
         if entry != (expected, 0o600):
             anchor.replace(path, expected, 0o600)
+        if account is not None and hooks is not None:
+            try:
+                record_cto_codex_hook_trust(account, Path(workspace), hooks.blob)
+            except (CodexAccountRefused, CtoCodexRefused) as exc:
+                raise Drift(str(exc)) from exc
         print(f"deployed {len(plan.files)} outputs; {changed} changes")
         return 0
 
@@ -1139,12 +1165,13 @@ def deploy(tree: Tree, *, check: bool, print_manifest: bool = False, inputs_comm
     if require_codex_cto:
         hooks = plan.files.get(".codex/hooks.json")
         if (
-            workspace is None or not check or hooks is None or hooks.source != "generated:workspace-codex"
+            workspace is None or hooks is None or hooks.source != "generated:workspace-codex"
             or ".agents/skills/cto/SKILL.md" not in plan.files
         ):
             raise Invalid("workspace_codex_cto_unavailable: verified Codex CTO policy is required")
     if workspace is not None:
-        return deploy_workspace(tree, plan, workspace, check=check, print_manifest=print_manifest)
+        return deploy_workspace(tree, plan, workspace, check=check, print_manifest=print_manifest,
+                                require_codex_cto=require_codex_cto)
     old = old_state(tree)
     problems = preflight(tree, plan, old, check)
     if problems:
