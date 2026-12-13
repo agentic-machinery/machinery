@@ -2,7 +2,10 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
+import shlex
 import shutil
+from pathlib import Path
 
 import pytest
 
@@ -15,6 +18,118 @@ from tests.orchestration.test_task_lifecycle import NOW, _body, _ledger, _observ
 from tests.test_fleet_repos import transferred_catalog
 
 bound_case = closeout_fixtures.bound_case
+
+
+@pytest.mark.parametrize("case", ["capture", "binding_only", "wrong_branch", "no_ledger"])
+def test_delivery_recipe_preserves_only_witnessed_worktree_through_clean_settlement(
+    tmp_path, monkeypatch, capsys, case,
+):
+    """A first read after settlement loses Git proof even for a PR-bound ledger."""
+    from lu_machinery.dispatcher import git as dispatch_git
+    from lu_machinery.orchestration import task_closeout
+
+    skills = Path(__file__).resolve().parents[2] / "agents_extensions/shared/skills/full-send"
+    recipe = (skills / "references/delivery.md").read_text()
+    (commands,) = [block for block in re.findall(r"```bash\n(.*?)```", recipe, re.S) if " bind-pr " in block]
+    bind, capture = commands.replace("\\\n", " ").strip().splitlines()
+
+    repo = tmp_path / "repo"
+    git(tmp_path, "init", "-b", "main", str(repo))
+    git(repo, "config", "user.email", "tester@example.invalid")
+    git(repo, "config", "user.name", "Test User")
+    (repo / ".gitignore").write_text(".worktrees/\n")
+    git(repo, "add", ".gitignore")
+    git(repo, "commit", "-m", "base")
+    git(repo, "update-ref", "refs/remotes/origin/main", "HEAD")
+    tasks = tmp_path / "tasks"
+    tasks.mkdir()
+    monkeypatch.setenv("LU_TASKS_DIR", str(tasks))
+    monkeypatch.setenv("LU_STATE_ROOT", str(tmp_path))
+    monkeypatch.setattr(dispatch_git, "resolve_repo", lambda key: (repo, {}))
+    branch = "codex/42-closeout"
+    tree = add_worktree(repo, branch)
+    (tree / "change").write_text("implementation\n")
+    git(tree, "add", "change")
+    git(tree, "commit", "-m", "implement\n\nX-Agent: codex/42-closeout")
+    head = git(tree, "rev-parse", "HEAD")
+    record = {
+        "task_id": "42-closeout", "run_nonce": "attempt", "agent": "codex", "status": "done",
+        "mode": "workspace-write", "worktree_branch": branch, "worktree_path": str(tree),
+        "worktree_base_sha": git(repo, "rev-parse", "HEAD"),
+    }
+    (tasks / "42-closeout.json").write_text(json.dumps(record))
+    template = _ledger()
+    ledger = tl.build_lifecycle(
+        template["identity"], author_family="codex", ac_snapshot=template["ac_snapshot"],
+        required_checks=["CI Gate"], now=NOW,
+    )
+    path = tl.lifecycle_path(repo, ledger["identity"])
+    github = _observation(_body())["github"]
+    github["pr"].update(head_sha=head, head_branch="codex/other" if case == "wrong_branch" else branch)
+    monkeypatch.setattr(task_closeout.GhGitHubAdapter, "_github_observation", lambda self, ledger: github)
+    # The disposable file remote represents the same synthetic forge repository.
+    monkeypatch.setattr(mc.rw, "_pr_repository", lambda root: github["repository"])
+    values = {"$WORKTREE": str(tree), "$LEDGER": str(path), "$PR": "77", "$PR_BRANCH": github["pr"]["head_branch"]}
+
+    def run(command):
+        argv = shlex.split(command)
+        assert argv[:4] == ["$PY", "-I", "-m", "lu_machinery.orchestration.task_closeout"]
+        return task_closeout.main([values.get(arg, arg) for arg in argv[4:]])
+
+    if case == "no_ledger":
+        assert run(bind) == 2
+        assert "lifecycle ledger not found" in capsys.readouterr().err
+    else:
+        tl.write_lifecycle(path, ledger)
+        assert run(bind) == 0
+        capsys.readouterr()
+        assert tl.load_lifecycle(path)["pr"]["number"] == 77
+        if case != "binding_only":
+            assert run(capture) == 0
+            receipt = json.loads(capsys.readouterr().out)["receipt"]
+            local = receipt["observation"]["local"]
+            assert local["dispatch_worktree_used"] and local["worktree_present"]
+            assert local["worktree"] == str(tree.resolve())
+            assert local["actual_worktree_branch"] == branch
+            assert local["worktree_branch_matches"] is (case == "capture")
+            assert local["commits"][0]["sha"] == head
+            assert local["commits"][0]["x_agent_trailers"] == ["X-Agent: codex/42-closeout"]
+            assert local["changed_paths"] == ["change"]
+
+    git(repo, "merge", "--ff-only", branch)
+    remote = tmp_path / "origin.git"
+    git(tmp_path, "clone", "--bare", "--single-branch", "-b", "main", str(repo), str(remote))
+    git(repo, "remote", "add", "origin", str(remote))
+    git(repo, "fetch", "origin")
+    result = dispatch_git.settle_worktree(record, verified_merged_head=head)
+    assert result == {"worktree_disposition": "removed", "worktree_disposition_reason": "clean"}
+    assert not tree.exists() and not git(repo, "branch", "--list", branch)
+    if case == "no_ledger":
+        assert not path.exists()
+        return
+    saved = tl.load_lifecycle(path)
+    github["pr"].update(state="MERGED", merge_sha=head, merged_at=NOW)
+    after = task_closeout.GhGitHubAdapter(repo).observe(saved, now=NOW)
+    assert not any(after["local"][key] for key in ("worktree_present", "local_branch_present", "remote_branch_present"))
+    for ac, kind, url, details in (
+        ("AC-IMPL", "test", None, {}),
+        ("AC-REVIEW", "review", github["comments"][0]["url"],
+         {"author_family": "codex", "reviewer_family": "gemini", "verdict": "pass"}),
+        ("AC-MERGE", "github", github["pr"]["url"], {}),
+    ):
+        saved, _ = tl.add_evidence(
+            saved, ac_id=ac, evidence_type=kind, summary="fixture proof", url=url,
+            commit=head, details=details, recorded_at=NOW,
+        )
+    result = tl.evaluate(saved, after)
+    blockers = result["hard_blockers"]
+    if case == "capture":
+        assert saved["observation_receipts"] == [receipt]
+        assert blockers == [] and result["state"] == "MERGED"
+    else:
+        assert "implementation was not observed in a dispatch worktree" in blockers
+        assert "the claimed dispatch worktree was absent from git worktree list" in blockers
+        assert "the claimed dispatch worktree branch did not match Git authority" in blockers
 
 
 @pytest.fixture
