@@ -1760,12 +1760,7 @@ def _evaluate_freshness(
 
 
 def _expected_status_for_fact(spec: PageFactSpec, fact: FactExpectation) -> int:
-    ep_path = fact.source_endpoint.split("?", 1)[0]
-    if fact.source_endpoint in spec.expected_statuses:
-        return spec.expected_statuses[fact.source_endpoint]
-    if ep_path in spec.expected_statuses:
-        return spec.expected_statuses[ep_path]
-    return fact.expected_status
+    return spec.expected_statuses.get(fact.source_endpoint, fact.expected_status)
 
 
 def _expected_statuses_for_wait_endpoint(
@@ -1774,11 +1769,10 @@ def _expected_statuses_for_wait_endpoint(
     exact_facts = [f for f in spec.facts if _matching_responses((resp,), f.source_endpoint)]
     if exact_facts:
         return {_expected_status_for_fact(spec, f) for f in exact_facts}
-    wait_path = wait_ep.split("?", 1)[0]
-    path_facts = [f for f in spec.facts if f.source_endpoint.split("?", 1)[0] == wait_path]
-    if path_facts:
-        return {_expected_status_for_fact(spec, f) for f in path_facts}
-    return {spec.expected_statuses.get(wait_ep, spec.expected_statuses.get(wait_path, 200))}
+    _, resp_full = _url_path_and_query(resp.url)
+    if resp_full in spec.expected_statuses:
+        return {spec.expected_statuses[resp_full]}
+    return {spec.expected_statuses.get(wait_ep, 200)}
 
 
 def evaluate_page(spec: PageFactSpec, obs: ObservedPage) -> list[dict[str, Any]]:

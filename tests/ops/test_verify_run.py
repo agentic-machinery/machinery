@@ -1357,6 +1357,175 @@ def test_pages_refresh_fallback_honors_per_fact_expected_status() -> None:
     )
 
 
+def test_pages_path_only_status_override_does_not_replace_query_specific_fact() -> None:
+    """Defect class: a path-only expected_statuses override replaces a query-specific fact expected_status."""
+    base_spec = verify_pages.parse_manifest(_load_fixture_manifest())[0][0]
+    title_fact = next(f for f in base_spec.facts if f.row == "alert:HighLoad" and f.fact == "title")
+    query_fact = dataclasses.replace(
+        title_fact,
+        source_endpoint="/api/ops/v1/alerts?view=draft",
+        expected_status=201,
+    )
+    spec_path_override = verify_pages.PageFactSpec(
+        application=base_spec.application,
+        page=base_spec.page,
+        template=base_spec.template,
+        ready_selector=base_spec.ready_selector,
+        facts=(query_fact,),
+        budgets=base_spec.budgets,
+        expected_statuses={"/api/ops/v1/alerts": 200},
+        refresh=verify_pages.RefreshAction(
+            click_selector="#refresh-btn",
+            repeat_clicks=1,
+            wait_endpoints=("/api/ops/v1/alerts",),
+        ),
+    )
+    body = json.dumps({"alerts": [{"alertname": "HighLoad", "title": "CPU load high", "severity": "critical"}]})
+    cell = verify_pages.DomCellObservation(row_count=1, cell_count=1, visible=True, text="CPU load high", dataset={})
+
+    # Query-specific fact expecting 201 passes even when page expected_statuses overrides bare path to 200.
+    obs_201 = verify_pages.ObservedPage(
+        page="/machinery",
+        final_url="http://127.0.0.1:8765/machinery",
+        document_status=200,
+        elapsed_s=0.1,
+        responses=(
+            verify_pages.ObservedResponse("r1", "http://127.0.0.1:8765/api/ops/v1/alerts?view=draft", "/api/ops/v1/alerts", 201, {}, body, 1, 1, phase="initial"),
+            verify_pages.ObservedResponse("r2", "http://127.0.0.1:8765/api/ops/v1/alerts?view=draft", "/api/ops/v1/alerts", 201, {}, body, 2, 2, phase="refresh"),
+        ),
+        initial_cells=(cell,),
+        refresh_cells=(cell,),
+        initial_settled=True,
+        refresh_clicked=True,
+        refresh_settled=True,
+    )
+    checks_201 = verify_pages.evaluate_page(spec_path_override, obs_201)
+    assert all(c["ok"] is True for c in checks_201)
+    assert not any(c["fact"] == "_refresh" for c in checks_201)
+
+    # Returning the bare-path override status (200) for the query-specific fact fails refresh.
+    obs_200 = verify_pages.ObservedPage(
+        page="/machinery",
+        final_url="http://127.0.0.1:8765/machinery",
+        document_status=200,
+        elapsed_s=0.1,
+        responses=(
+            verify_pages.ObservedResponse("r1", "http://127.0.0.1:8765/api/ops/v1/alerts?view=draft", "/api/ops/v1/alerts", 201, {}, body, 1, 1, phase="initial"),
+            verify_pages.ObservedResponse("r2", "http://127.0.0.1:8765/api/ops/v1/alerts?view=draft", "/api/ops/v1/alerts", 200, {}, body, 2, 2, phase="refresh"),
+        ),
+        initial_cells=(cell,),
+        refresh_cells=(cell,),
+        initial_settled=True,
+        refresh_clicked=True,
+        refresh_settled=True,
+    )
+    checks_200 = verify_pages.evaluate_page(spec_path_override, obs_200)
+    assert any(c["reason_code"] == "failed_refresh" and c["status"] == 200 for c in checks_200)
+
+    # Another query on the same path without a matching fact still honors the path-only override (200) rather than bleeding 201.
+    obs_sibling_200 = verify_pages.ObservedPage(
+        page="/machinery",
+        final_url="http://127.0.0.1:8765/machinery",
+        document_status=200,
+        elapsed_s=0.1,
+        responses=(
+            verify_pages.ObservedResponse("r1", "http://127.0.0.1:8765/api/ops/v1/alerts?view=draft", "/api/ops/v1/alerts", 201, {}, body, 1, 1, phase="initial"),
+            verify_pages.ObservedResponse("r2", "http://127.0.0.1:8765/api/ops/v1/alerts?view=draft", "/api/ops/v1/alerts", 201, {}, body, 2, 2, phase="refresh"),
+            verify_pages.ObservedResponse("r3", "http://127.0.0.1:8765/api/ops/v1/alerts?view=live", "/api/ops/v1/alerts", 200, {}, body, 3, 3, phase="refresh"),
+        ),
+        initial_cells=(cell,),
+        refresh_cells=(cell,),
+        initial_settled=True,
+        refresh_clicked=True,
+        refresh_settled=True,
+    )
+    assert all(c["ok"] is True for c in verify_pages.evaluate_page(spec_path_override, obs_sibling_200))
+
+    obs_sibling_201 = verify_pages.ObservedPage(
+        page="/machinery",
+        final_url="http://127.0.0.1:8765/machinery",
+        document_status=200,
+        elapsed_s=0.1,
+        responses=(
+            verify_pages.ObservedResponse("r1", "http://127.0.0.1:8765/api/ops/v1/alerts?view=draft", "/api/ops/v1/alerts", 201, {}, body, 1, 1, phase="initial"),
+            verify_pages.ObservedResponse("r2", "http://127.0.0.1:8765/api/ops/v1/alerts?view=draft", "/api/ops/v1/alerts", 201, {}, body, 2, 2, phase="refresh"),
+            verify_pages.ObservedResponse("r3", "http://127.0.0.1:8765/api/ops/v1/alerts?view=live", "/api/ops/v1/alerts", 201, {}, body, 3, 3, phase="refresh"),
+        ),
+        initial_cells=(cell,),
+        refresh_cells=(cell,),
+        initial_settled=True,
+        refresh_clicked=True,
+        refresh_settled=True,
+    )
+    assert any(
+        c["fact"] == "_refresh" and c["reason_code"] == "failed_refresh" and c["status"] == 201
+        for c in verify_pages.evaluate_page(spec_path_override, obs_sibling_201)
+    )
+
+    # Exact query-specific override in expected_statuses still overrides the query-specific fact.
+    spec_exact_override = dataclasses.replace(spec_path_override, expected_statuses={"/api/ops/v1/alerts?view=draft": 202})
+    obs_202 = verify_pages.ObservedPage(
+        page="/machinery",
+        final_url="http://127.0.0.1:8765/machinery",
+        document_status=200,
+        elapsed_s=0.1,
+        responses=(
+            verify_pages.ObservedResponse("r1", "http://127.0.0.1:8765/api/ops/v1/alerts?view=draft", "/api/ops/v1/alerts", 202, {}, body, 1, 1, phase="initial"),
+            verify_pages.ObservedResponse("r2", "http://127.0.0.1:8765/api/ops/v1/alerts?view=draft", "/api/ops/v1/alerts", 202, {}, body, 2, 2, phase="refresh"),
+        ),
+        initial_cells=(cell,),
+        refresh_cells=(cell,),
+        initial_settled=True,
+        refresh_clicked=True,
+        refresh_settled=True,
+    )
+    assert all(c["ok"] is True for c in verify_pages.evaluate_page(spec_exact_override, obs_202))
+    assert any(c["reason_code"] == "unexpected_http_status" and c["status"] == 201 for c in verify_pages.evaluate_page(spec_exact_override, obs_201))
+
+    # Path-only override does not replace a query-specific wait-only endpoint's default HTTP 200.
+    spec_wait_query = verify_pages.PageFactSpec(
+        application=base_spec.application,
+        page=base_spec.page,
+        template=base_spec.template,
+        ready_selector=base_spec.ready_selector,
+        facts=(query_fact,),
+        budgets=base_spec.budgets,
+        expected_statuses={"/api/ops/v1/ack": 204},
+        refresh=verify_pages.RefreshAction(
+            click_selector="#refresh-btn",
+            repeat_clicks=1,
+            wait_endpoints=("/api/ops/v1/ack?mode=fast",),
+        ),
+    )
+    obs_wait_q200 = verify_pages.ObservedPage(
+        page="/machinery",
+        final_url="http://127.0.0.1:8765/machinery",
+        document_status=200,
+        elapsed_s=0.1,
+        responses=(
+            verify_pages.ObservedResponse("r1", "http://127.0.0.1:8765/api/ops/v1/alerts?view=draft", "/api/ops/v1/alerts", 201, {}, body, 1, 1, phase="initial"),
+            verify_pages.ObservedResponse("r2", "http://127.0.0.1:8765/api/ops/v1/ack?mode=fast", "/api/ops/v1/ack", 200, {}, '{"acked":true}', 2, 2, phase="refresh"),
+        ),
+        initial_cells=(cell,),
+        refresh_cells=(cell,),
+        initial_settled=True,
+        refresh_clicked=True,
+        refresh_settled=True,
+    )
+    assert all(c["ok"] is True for c in verify_pages.evaluate_page(spec_wait_query, obs_wait_q200))
+    obs_wait_q204 = dataclasses.replace(
+        obs_wait_q200,
+        responses=(
+            obs_wait_q200.responses[0],
+            verify_pages.ObservedResponse("r2", "http://127.0.0.1:8765/api/ops/v1/ack?mode=fast", "/api/ops/v1/ack", 204, {}, '{"acked":true}', 2, 2, phase="refresh"),
+        ),
+    )
+    assert any(
+        c["fact"] == "_refresh" and c["reason_code"] == "failed_refresh" and c["status"] == 204
+        for c in verify_pages.evaluate_page(spec_wait_query, obs_wait_q204)
+    )
+
+
 def test_api_only_behavior_requests_and_budgets_remain_unchanged() -> None:
     """Defect class: adding --area pages alters --area api requests, headers, timeouts, or receipt shape."""
     seen: list[tuple[str, str | None]] = []
