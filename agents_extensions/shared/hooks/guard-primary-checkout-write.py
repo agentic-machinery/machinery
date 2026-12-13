@@ -111,11 +111,11 @@ early return, and so is every nested command string the parser re-reads
 only for an unquoted
 ``$'``: inside single quotes every character is literal and inside double quotes
 ``'`` is literal (bash(1), QUOTING), so ``grep -v '^\\s*$'`` and ``"end$'"`` are
-plain text and allowed. Quotes are tracked only when the command holds none of
-the constructs the check does not model — a backslash-newline, ``#``, ``<<``,
+plain text and allowed. A marker inside ordinary single quotes stays literal
+even beside quoted shell punctuation. Active or ambiguous constructs — a backslash-newline, ``#``, ``<<``,
 backticks, ``$(``, ``${`` (Bash's default ``extquote`` decodes ``$'`` inside
-``"${...}"``), ``$[`` or ``((`` — and when no quote is left open; otherwise the
-marker alone decides, as before. Every command string this hook parses has
+``"${...}"``), ``$[`` or ``((`` — or an open quote keep the conservative marker
+check. Every command string this hook parses has
 passed that check first. Nothing in this module decodes ANSI-C escapes: a direct
 caller of the parser (``bash_write_targets``, ``guard-reviewer-publish.py``)
 gets each ``$'...'`` span as undecoded literal text whose value is unknown (the
@@ -184,6 +184,7 @@ try:
         ShellPreprocessLimit,
         normalize_io_descriptors,
         preprocess_shell_command,
+        single_quoted_markers_only,
         skippable_heredoc_delimiters,
         split_operator_run,
         strip_skippable_heredoc_bodies,
@@ -510,8 +511,7 @@ class _AnsiCQuotingRefused(Exception):
 # may not quote (comments, here-document bodies, arithmetic), a new quoting
 # context opens (command substitution, backticks), Bash decodes ``$'`` even
 # within double quotes (``"${x:-$'...'}"`` under the default ``extquote``), or a
-# backslash-newline joins ``$`` and ``'``. With any of them present, the marker
-# alone still decides.
+# backslash-newline joins ``$`` and ``'``. Only proven single-quoted text is inert.
 _ANSI_C_UNMODELED = ("\\\n", "#", "<<", "`", "$(", "${", "$[", "((")
 
 
@@ -525,8 +525,8 @@ def _has_ansi_c_quoting(command: str) -> bool:
     single quotes every character is literal and inside double quotes ``'`` is
     literal (bash(1), QUOTING). When the command holds none of
     ``_ANSI_C_UNMODELED``, single quotes, double quotes and backslash escapes
-    are tracked and only an unquoted marker counts; otherwise, or when a quote
-    is left open, the marker alone decides. The stack keeps the removal linear
+    are tracked and only an unquoted marker counts. Otherwise require every
+    marker to be single-quoted. The stack keeps the removal linear
     on any input.
     """
     joined: list[str] = []
@@ -538,7 +538,7 @@ def _has_ansi_c_quoting(command: str) -> bool:
     if "$'" not in command and "$'" not in "".join(joined):
         return False
     if any(construct in command for construct in _ANSI_C_UNMODELED):
-        return True
+        return not single_quoted_markers_only(command)
     quote = ""
     i = 0
     while i < len(command):

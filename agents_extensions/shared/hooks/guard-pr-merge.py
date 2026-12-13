@@ -112,6 +112,7 @@ try:
     from agents_extensions.shared.hooks.shell_shlex import (
         ShellPreprocessLimit,
         preprocess_shell_command,
+        single_quoted_markers_only,
         skippable_heredoc_delimiters,
         strip_shell_comments,
         strip_skippable_heredoc_bodies,
@@ -126,7 +127,12 @@ except Exception as exc:
     raise SystemExit(2) from exc
 
 try:
-    from agents_extensions.shared.hooks.shell_redirects import literal_lines, preprocess_branch_command, scope_events
+    from agents_extensions.shared.hooks.shell_redirects import (
+        _split_scopes,
+        literal_lines,
+        preprocess_branch_command,
+        scope_events,
+    )
 except Exception as exc:
     print(f"guard dependency unavailable: shell_redirects ({exc})", file=sys.stderr)
     raise SystemExit(2) from exc
@@ -669,7 +675,9 @@ def _publisher_args(argv: list[str], *, literal_stdin: bool = False) -> list[str
 
 def _literal_heredoc_data_reader(line: str) -> bool:
     """Prove wrapper-free commands consume stdin as literal data."""
-    if any(char in line for char in ";&()$`"):
+    # A simple parameter in a redirect operand cannot select the reader.
+    # Reject other expansions here and any parameter left in argv below.
+    if any(char in line for char in ";&()`") or re.search(r"\$(?![A-Za-z_])", line):
         return False
     if any(char in line for char in "|<>"):
         readers = scope_events(
@@ -685,11 +693,13 @@ def _literal_heredoc_data_reader(line: str) -> bool:
         return len(readers) % 2 == 1 and all(
             (kind == "separator" and argv == ["|"])
             if index % 2 else (
-                kind == "segment" and not any(char in arg for arg in argv for char in "|<>")
+                kind == "segment" and not any(char in arg for arg in argv for char in "|<>$")
                 and _literal_heredoc_data_reader(shlex.join(argv))
             )
             for index, (kind, argv) in enumerate(readers)
         )
+    if "$" in line:
+        return False
     try:
         argv = shlex.split(line)
     except ValueError:
@@ -745,7 +755,7 @@ def _without_quoted_heredoc_data(command: str, *, executable: bool = False) -> s
             raise ShellPreprocessLimit("heredoc boundaries cannot be read safely")
         return command
 
-    if "<<" not in command:
+    if "<<" not in command or single_quoted_markers_only(command):
         return command
     if "\r" in command or "$'" in command:
         return uncertain()
@@ -853,10 +863,10 @@ def _without_quoted_heredoc_data(command: str, *, executable: bool = False) -> s
         return command
     # A quoted delimiter prevents expansion by the outer shell, not execution by
     # the reader. Only proven literal data consumers at every stage make these bodies
-    # inert: interpreters, pipelines, prior function definitions and later script
-    # execution must keep the raw check's existing refusal.
+    # inert. A following data reader can inspect the brief, but a prior
+    # definition or a later script execution must retain the raw check.
     commands = [text for line in kept if (text := strip_shell_comments(line).strip())]
-    if len(commands) != 1 or not _literal_heredoc_data_reader(commands[0]):
+    if not data_only or not commands or not all(_literal_heredoc_data_reader(line) for line in commands):
         return command
     return "\n".join(kept)
 
@@ -869,7 +879,22 @@ def _unmodeled_quoting(command: str) -> bool:
     if len(command.splitlines()) > 1:
         probe = _join_line_continuations(command)
         if any(marker in probe for marker in ("$'", "$(", "${", "$[", "`")):
-            return True
+            if not single_quoted_markers_only(command):
+                return True
+            # A quoted argument can become a script if the output is piped
+            # or written and run later. Require literal consumers for that
+            # output just as for a quoted here-document.
+            if any(marker in probe for marker in ("$(", "${", "$[", "`")) and any(
+                (kind == "redirect" and ">" in raw) or (kind == "separator" and raw == "|")
+                for line in command.split("\n")
+                for kind, raw in _split_scopes(line)
+            ):
+                events = _scope_events(command, mark_redirect_unreadable=False)
+                if any(
+                    kind != "segment" or not _literal_heredoc_data_reader(shlex.join(argv))
+                    for kind, argv in events[1:]
+                ):
+                    return True
     quote = ""
     index = 0
     while index < len(command):

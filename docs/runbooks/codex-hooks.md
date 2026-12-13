@@ -312,8 +312,10 @@ exits 2 and tells the agent to create/`cd` into
   Codex CLI fires `PreToolUse` for `apply_patch` (see the empirical result
   below), so the guard can enforce that path for the CLI.
 - `Bash` — write-capable redirection (`>`, `>>`, `&>`), `tee`, and in-place
-  editors (`sed -i` / `perl -i`). Read-only preflight (`git status`, `git log`,
-  `rg`, `cat`, …) exposes no write target and is never blocked.
+  editors (`sed -i` / `perl -i`). A search such as `grep -E '^#.*$' notes`
+  can share a command with status reads. The hash and end anchor are literal
+  inside ordinary single quotes. Active ANSI-C quoting and uncertain quote
+  boundaries still trigger refusal when the guard sees the ANSI-C marker.
 - `Bash` git-mediated working-tree writes (**#5396**): `git apply` / `git am`,
   `git add`, `git stash pop|apply`, and `git checkout <ref> -- <path>` / `git checkout <ref> <path>` /
   `git mv` / `git rm` / `git restore --source=…` (#5517) when the effective worktree (payload cwd or
@@ -321,6 +323,15 @@ exits 2 and tells the agent to create/`cd` into
   apply-from-primary-shell into a worktree stays allowed. Rescue clean forms
   `git checkout -- <path>` and plain `git restore <path>` remain allowed.
   One-shot escape: `LEARN_UK_ALLOW_PRIMARY_GIT_WRITE=1`.
+
+### Quoted briefs and the merge guard
+
+Claude and Codex both check the shell command that prepares a brief. With a
+quoted here-document delimiter, Markdown in the body can go to a literal data
+reader such as `cat` and the file can then be read with `wc`. The merge guard
+still checks the other commands. It keeps the body under scrutiny when the
+reader may execute it or the delimiter is uncertain. The write guard checks
+the output path independently, including any variables in that path.
 
 ### Coverage limitations (by design)
 
