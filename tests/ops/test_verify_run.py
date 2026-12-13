@@ -26,7 +26,6 @@ _REPO = Path(__file__).resolve().parents[2]
 _FIXTURES = _REPO / "tests" / "ops" / "fixtures" / "verify_pages"
 _LOOPBACK = "lu_machinery/packaging/systemd/learn-ukrainian-loopback.target"
 _INSTALLED_PROBE = r"""
-import dataclasses
 import json
 from pathlib import Path
 

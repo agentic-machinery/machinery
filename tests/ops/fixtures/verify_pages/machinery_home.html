@@ -103,11 +103,15 @@ async function loadAlerts() {
 
 async function loadAll() {
   if (FAULT === "non-loopback-fetch") {
-    fetch("http://example.invalid/leak").catch(() => {});
+    await fetch("http://example.invalid/leak").catch(() => {});
   }
   if (FAULT === "worker-egress") {
-    const blob = new Blob(["fetch('http://example.invalid/worker-leak').catch(() => {});"], {type: "application/javascript"});
-    new Worker(URL.createObjectURL(blob));
+    const blob = new Blob(["fetch('http://example.invalid/worker-leak').catch(() => {}).finally(() => postMessage('done'));"], {type: "application/javascript"});
+    const worker = new Worker(URL.createObjectURL(blob));
+    await new Promise((resolve) => {
+      worker.onmessage = () => resolve(true);
+      worker.onerror = () => resolve(true);
+    });
   }
   if (FAULT === "nested-worker-redirect") {
     const innerCode = `fetch(${JSON.stringify(location.origin + "/nested-loop")}).catch(() => {}).finally(() => postMessage("done"));`;
