@@ -1,0 +1,51 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Learn Ukrainian — Product Home Fixture</title>
+<link rel="icon" href="data:,">
+</head>
+<body>
+<main id="main">
+  <div class="stats-row" id="stats-row"></div>
+  <p class="freshness" id="freshness" data-stale="false">Loading…</p>
+</main>
+<script>
+"use strict";
+const FAULT = window.__FAULT__ || "";
+
+async function loadOverview() {
+  const res = await fetch("/api/dashboard/overview");
+  if (!res.ok) {
+    document.body.dataset.ready = "true";
+    return;
+  }
+  const data = await res.json();
+  const tracks = Array.isArray(data.tracks) ? data.tracks : [];
+  const published = tracks.reduce((acc, t) => acc + (t.published_mdx || 0), 0);
+  const planReviewed = tracks.reduce((acc, t) => acc + (t.plan_reviewed || 0), 0);
+  let shownPlan = String(planReviewed);
+  if (FAULT === "zero-to-empty" && planReviewed === 0) {
+    shownPlan = "";
+  }
+  document.getElementById("stats-row").innerHTML = [
+    `<div class="stat" data-row="totals"><span class="value" data-fact="tracks">${tracks.length}</span><span class="label">Tracks</span></div>`,
+    `<div class="stat" data-row="totals-published"><span class="value" data-fact="published">${published}</span><span class="label">Published</span></div>`,
+    `<div class="stat" data-row="totals-plan"><span class="value" data-fact="plan_reviewed">${shownPlan}</span><span class="label">Plans reviewed</span></div>`,
+  ].join("");
+
+  const meta = data.meta || {};
+  const age = Number.isFinite(meta.age_s) ? meta.age_s : null;
+  const staleAfter = Number.isFinite(meta.stale_after_s) ? meta.stale_after_s : 60;
+  let isStale = age === null || Boolean(meta.stale) || age > staleAfter;
+  if (FAULT === "stale-boundary") isStale = !isStale;
+  const el = document.getElementById("freshness");
+  el.dataset.stale = String(isStale);
+  el.textContent = isStale ? `Stale · ${age ?? "unknown"}s old` : `Updated · ${age}s old`;
+  document.body.dataset.ready = "true";
+}
+
+loadOverview();
+</script>
+</body>
+</html>

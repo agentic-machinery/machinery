@@ -1,0 +1,149 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Machinery — Overview Fixture</title>
+<link rel="icon" href="data:,">
+<style>
+.sr-only { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0, 0, 0, 0); }
+</style>
+</head>
+<body>
+<main id="main">
+  <button type="button" id="refresh-retry">Retry</button>
+  <p id="freshness" data-stale="false">Loading…</p>
+  <section id="alerts"><div id="alerts-content"></div></section>
+  <section id="capacity"><div id="usage-content"></div></section>
+</main>
+<script>
+"use strict";
+const FAULT = window.__FAULT__ || "";
+const SEVERITY_LABEL = {critical: "Critical", warning: "Warning", info: "Info"};
+let reqSeq = 0;
+let appliedSeq = 0;
+let completedAlerts = 0;
+
+function renderAlerts(data) {
+  const items = Array.isArray(data.alerts) ? data.alerts : [];
+  const rows = [];
+  for (let i = 0; i < items.length; i++) {
+    const item = items[i];
+    let title = item.title;
+    let sev = SEVERITY_LABEL[item.severity] || item.severity;
+    if (FAULT === "wrong-row" && item.alertname === "HighLoad" && items[1]) {
+      title = items[1].title;
+    }
+    if (FAULT === "blank" && item.alertname === "HighLoad") {
+      title = "\u200b   ";
+    }
+    if (FAULT === "known-to-unknown" && item.alertname === "HighLoad") {
+      title = "unknown";
+    }
+    if (FAULT === "initial-mismatch-healed-on-refresh" && item.alertname === "HighLoad" && appliedSeq <= 1) {
+      title = "Wrong initial title";
+    }
+    const hiddenAttr = (FAULT === "hidden" && item.alertname === "HighLoad") ? ' style="display:none"' : "";
+    let titleCell = `<td data-fact="title"${hiddenAttr}>${title}</td>`;
+    if (FAULT === "ancestor-clipped" && item.alertname === "HighLoad") {
+      titleCell = `<td><div style="width:0;height:0;overflow:hidden"><span data-fact="title">${title}</span></div></td>`;
+    } else if (FAULT === "clip-path-inset" && item.alertname === "HighLoad") {
+      titleCell = `<td><div style="width:200px;height:40px;clip-path:inset(100%)"><span data-fact="title">${title}</span></div></td>`;
+    } else if (FAULT === "clip-path-polygon" && item.alertname === "HighLoad") {
+      titleCell = `<td><div style="width:200px;height:40px;clip-path:polygon(0 0, 100% 0, 100% 100%)"><span data-fact="title">${title}</span></div></td>`;
+    }
+    const rowHtml = `<tr data-row="alert:${item.alertname}">`
+      + titleCell
+      + `<td data-fact="severity">${sev}</td>`
+      + `</tr>`;
+    rows.push(rowHtml);
+    if (FAULT === "duplicate" && item.alertname === "HighLoad") {
+      rows.push(rowHtml);
+    }
+  }
+  document.getElementById("alerts-content").innerHTML = `<table><tbody>${rows.join("")}</tbody></table>`;
+
+  const meta = data.meta || {};
+  const age = Number.isFinite(meta.age_s) ? meta.age_s : null;
+  const staleAfter = Number.isFinite(meta.stale_after_s) ? meta.stale_after_s : 60;
+  let isStale = age === null || Boolean(meta.stale) || age > staleAfter;
+  if (FAULT === "stale-boundary") {
+    isStale = !isStale;
+  }
+  const el = document.getElementById("freshness");
+  el.dataset.stale = String(isStale);
+  el.textContent = isStale ? `Stale · ${age ?? "unknown"}s old` : `Updated · ${age}s old`;
+}
+
+function renderUsage(data) {
+  const pools = Array.isArray(data.pools) ? data.pools : [];
+  const rows = pools.map((p) => {
+    let blocked = String(p.blocked_count);
+    if (FAULT === "zero-to-empty" && p.blocked_count === 0) {
+      blocked = "—";
+    }
+    return `<tr data-row="pool:${p.account}">`
+      + `<td data-fact="weekly_left">${p.weekly_left_pct}%</td>`
+      + `<td data-fact="blocked_count">${blocked}</td>`
+      + `</tr>`;
+  });
+  document.getElementById("usage-content").innerHTML = `<table><tbody>${rows.join("")}</tbody></table>`;
+}
+
+async function loadAlerts() {
+  const mySeq = ++reqSeq;
+  try {
+    const res = await fetch(`/api/ops/v1/alerts?req=${mySeq}`, {cache: "no-store"});
+    if (!res.ok) return;
+    const data = await res.json();
+    if (FAULT !== "stale-overwrite" && mySeq < appliedSeq) return;
+    appliedSeq = Math.max(appliedSeq, mySeq);
+    renderAlerts(data);
+    if (mySeq === 3) {
+      await fetch("/api/ops/v1/ack?req=3", {cache: "no-store"}).then(r => r.text()).catch(() => {});
+    }
+  } finally {
+    completedAlerts += 1;
+    document.body.dataset.alertsDone = String(completedAlerts);
+  }
+}
+
+async function loadAll() {
+  if (FAULT === "non-loopback-fetch") {
+    await fetch("http://example.invalid/leak").catch(() => {});
+  }
+  if (FAULT === "worker-egress") {
+    const blob = new Blob(["fetch('http://example.invalid/worker-leak').catch(() => {}).finally(() => postMessage('done'));"], {type: "application/javascript"});
+    const worker = new Worker(URL.createObjectURL(blob));
+    await new Promise((resolve) => {
+      worker.onmessage = () => resolve(true);
+      worker.onerror = () => resolve(true);
+    });
+  }
+  if (FAULT === "nested-worker-redirect") {
+    const innerCode = `fetch(${JSON.stringify(location.origin + "/nested-loop")}).catch(() => {}).finally(() => postMessage("done"));`;
+    const outerCode = `const b = new Blob([${JSON.stringify(innerCode)}], {type: "application/javascript"}); const w = new Worker(URL.createObjectURL(b)); w.onmessage = () => postMessage("done");`;
+    const outer = new Worker(URL.createObjectURL(new Blob([outerCode], {type: "application/javascript"})));
+    await new Promise((resolve) => {
+      outer.onmessage = () => resolve(true);
+      outer.onerror = () => resolve(true);
+    });
+  }
+  await loadAlerts();
+  if (FAULT !== "missing-source") {
+    const res = await fetch("/api/runtime/subscriptions");
+    if (res.ok) renderUsage(await res.json());
+  }
+  if (FAULT !== "never-ready") {
+    document.body.dataset.ready = "true";
+  }
+}
+
+document.getElementById("refresh-retry").addEventListener("click", () => {
+  if (FAULT === "no-refresh-fetch") return;
+  loadAlerts();
+});
+
+loadAll();
+</script>
+</body>
+</html>

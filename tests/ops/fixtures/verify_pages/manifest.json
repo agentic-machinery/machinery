@@ -1,0 +1,158 @@
+{
+  "schema_version": "verify-pages-manifest.v1",
+  "budgets": {
+    "total_s": 30.0,
+    "per_page_s": 10.0,
+    "settle_s": 3.0,
+    "max_redirects": 3,
+    "max_response_bytes": 1048576
+  },
+  "coverage": {
+    "mode": "opt_in",
+    "expect_product": true,
+    "expected_product_application": "learn-ukrainian",
+    "expected_product_pages": ["/"]
+  },
+  "pages": [
+    {
+      "application": "machinery",
+      "page": "/machinery",
+      "template": "machinery_home",
+      "ready_selector": "body[data-ready='true']",
+      "source_fixtures": {
+        "/api/ops/v1/alerts": {
+          "status": "ok",
+          "meta": {"age_s": 60, "stale_after_s": 60, "stale": false},
+          "alerts": [
+            {"alertname": "HighLoad", "title": "High CPU load", "severity": "critical"},
+            {"alertname": "DiskWarn", "title": "Disk nearing limit", "severity": "warning"}
+          ]
+        },
+        "/api/runtime/subscriptions": {
+          "status": "ok",
+          "pools": [
+            {"account": "claude-a", "weekly_left_pct": 42, "blocked_count": 0}
+          ]
+        }
+      },
+      "facts": [
+        {
+          "row": "alert:HighLoad",
+          "fact": "title",
+          "source_endpoint": "/api/ops/v1/alerts",
+          "source_pointer": "alerts[alertname=HighLoad].title",
+          "row_selector": "tr[data-row='alert:HighLoad']",
+          "cell_selector": "td[data-fact='title']",
+          "value_type": "text"
+        },
+        {
+          "row": "alert:HighLoad",
+          "fact": "severity",
+          "source_endpoint": "/api/ops/v1/alerts",
+          "source_pointer": "alerts[alertname=HighLoad].severity",
+          "row_selector": "tr[data-row='alert:HighLoad']",
+          "cell_selector": "td[data-fact='severity']",
+          "value_type": "enum",
+          "enum_map": {"critical": "Critical", "warning": "Warning", "info": "Info"}
+        },
+        {
+          "row": "pool:claude-a",
+          "fact": "weekly_left",
+          "source_endpoint": "/api/runtime/subscriptions",
+          "source_pointer": "pools[account=claude-a].weekly_left_pct",
+          "row_selector": "tr[data-row='pool:claude-a']",
+          "cell_selector": "td[data-fact='weekly_left']",
+          "value_type": "integer",
+          "format_template": "{value}%"
+        },
+        {
+          "row": "pool:claude-a",
+          "fact": "blocked_count",
+          "source_endpoint": "/api/runtime/subscriptions",
+          "source_pointer": "pools[account=claude-a].blocked_count",
+          "row_selector": "tr[data-row='pool:claude-a']",
+          "cell_selector": "td[data-fact='blocked_count']",
+          "value_type": "zero_or_positive"
+        },
+        {
+          "row": "alerts",
+          "fact": "freshness",
+          "source_endpoint": "/api/ops/v1/alerts",
+          "source_pointer": "meta.age_s",
+          "row_selector": "#freshness",
+          "cell_selector": ":self",
+          "value_type": "freshness",
+          "freshness": {
+            "age_pointer": "meta.age_s",
+            "stale_after_s": 60,
+            "stale_flag_pointer": "meta.stale",
+            "stale_attr": "stale",
+            "stale_markers": ["stale"],
+            "fresh_markers": ["updated"]
+          }
+        }
+      ]
+    },
+    {
+      "application": "learn-ukrainian",
+      "page": "/",
+      "template": "product_home",
+      "ready_selector": "body[data-ready='true']",
+      "source_fixtures": {
+        "/api/dashboard/overview": {
+          "meta": {"age_s": 12, "stale_after_s": 60, "stale": false},
+          "tracks": [
+            {"id": "a1", "published_mdx": 14, "plan_reviewed": 0},
+            {"id": "a2", "published_mdx": 7, "plan_reviewed": 0}
+          ]
+        }
+      },
+      "facts": [
+        {
+          "row": "totals",
+          "fact": "tracks",
+          "source_endpoint": "/api/dashboard/overview",
+          "source_pointer": "count:tracks",
+          "row_selector": "div[data-row='totals']",
+          "cell_selector": "[data-fact='tracks']",
+          "value_type": "integer"
+        },
+        {
+          "row": "totals-published",
+          "fact": "published",
+          "source_endpoint": "/api/dashboard/overview",
+          "source_pointer": "sum:tracks.published_mdx",
+          "row_selector": "div[data-row='totals-published']",
+          "cell_selector": "[data-fact='published']",
+          "value_type": "zero_or_positive"
+        },
+        {
+          "row": "totals-plan",
+          "fact": "plan_reviewed",
+          "source_endpoint": "/api/dashboard/overview",
+          "source_pointer": "sum:tracks.plan_reviewed",
+          "row_selector": "div[data-row='totals-plan']",
+          "cell_selector": "[data-fact='plan_reviewed']",
+          "value_type": "zero_or_positive"
+        },
+        {
+          "row": "overview",
+          "fact": "freshness",
+          "source_endpoint": "/api/dashboard/overview",
+          "source_pointer": "meta.age_s",
+          "row_selector": "#freshness",
+          "cell_selector": ":self",
+          "value_type": "freshness",
+          "freshness": {
+            "age_pointer": "meta.age_s",
+            "stale_after_s": 60,
+            "stale_flag_pointer": "meta.stale",
+            "stale_attr": "stale",
+            "stale_markers": ["stale"],
+            "fresh_markers": ["updated"]
+          }
+        }
+      ]
+    }
+  ]
+}

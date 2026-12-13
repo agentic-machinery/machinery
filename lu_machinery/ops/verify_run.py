@@ -1,4 +1,4 @@
-"""One smoke command for the Monitor API, the Sources server, and pinned host units.
+"""One smoke command for the Monitor API, Sources server, pinned host units, and page facts.
 
 ``api`` GETs every ``all_page_contracts()`` URL and every parameter-free GET
 covered by an HTTP route contract. Each must answer within the bounded API
@@ -6,9 +6,11 @@ budget (default ``DEFAULT_API_BUDGET_S``) with no 5xx and valid OpenAPI shape;
 passing routes at or above ``DEFAULT_SLOW_THRESHOLD_S`` are reported as latency
 data in ``slow`` rather than failing the gate. ``sources`` checks the Sources
 server over loopback (``/health`` and one ``verify_word``) and verifies the
-active store selection. ``host`` requires every unit named by ``Requires=`` in the
-packaged ``lu_machinery/packaging/systemd/learn-ukrainian-loopback.target``
-to report ``active``.
+active store selection. ``host`` requires every unit named by ``Requires=`` in
+the packaged ``lu_machinery/packaging/systemd/learn-ukrainian-loopback.target``
+to report ``active``. ``pages`` runs an opt-in, bounded, loopback-only browser
+check that compares declared source fixtures, actual observed HTTP responses,
+and rendered visible DOM cells (see ``lu_machinery.ops.verify_pages``).
 
 The JSON document on stdout is the receipt. It records status, elapsed time,
 and a short detail. It does not record response bodies.
@@ -38,7 +40,7 @@ from lu_machinery.common.repo_root import machinery_path
 from lu_machinery.storage import generations
 
 _MACHINERY = Path(os.path.abspath(__file__)).parents[1].name
-AREAS = ("api", "sources", "host")
+AREAS = ("api", "sources", "host", "pages")
 DEFAULT_MONITOR = "http://127.0.0.1:8765"
 DEFAULT_SOURCES = "http://127.0.0.1:8766"
 DEFAULT_WORD = "мова"
@@ -619,11 +621,21 @@ def run(
     budget: float | None = None,
     api_paths: Sequence[str] | None = None,
     product_contracts: bool | None = None,
+    pages_manifest: Path | None = None,
+    pages_specs: Sequence[Any] | None = None,
+    pages_budgets: Any | None = None,
+    pages_policy: Any | None = None,
+    pages_expect_product: bool | None = None,
+    pages_enforce_full_inventory: bool | None = None,
+    pages_selected: Sequence[str] | None = None,
+    page_budget_s: float | None = None,
+    pages_total_budget_s: float | None = None,
+    pages_adapter_factory: Any | None = None,
 ) -> dict[str, Any]:
     """Run the named areas and return the receipt. The first setup error fails that area only."""
     unknown = [area for area in areas if area not in AREAS]
     if unknown or not areas:
-        raise VerifyFailure("area must be api, sources, or host")
+        raise VerifyFailure("area must be api, sources, host, or pages")
     if budget is not None:
         budget = _validate_budget(budget)
     api_budget = DEFAULT_API_BUDGET_S if budget is None else budget
@@ -661,6 +673,25 @@ def run(
                 results.append(
                     _failed_area("sources", exc.detail, base_url=sources_url)
                 )
+        elif area == "pages":
+            from lu_machinery.ops import verify_pages
+
+            results.append(
+                verify_pages.run_pages(
+                    base_url,
+                    specs=pages_specs,
+                    manifest_path=pages_manifest,
+                    budgets=pages_budgets,
+                    policy=pages_policy,
+                    expect_product=pages_expect_product,
+                    enforce_full_inventory=pages_enforce_full_inventory,
+                    selected_pages=pages_selected,
+                    page_budget_s=page_budget_s if page_budget_s is not None else budget,
+                    total_budget_s=pages_total_budget_s,
+                    adapter_factory=pages_adapter_factory,
+                    contracts_loader=joined_contracts,
+                )
+            )
         else:
             try:
                 results.append(run_host())
@@ -673,8 +704,8 @@ def _parser() -> argparse.ArgumentParser:
     return argparse.ArgumentParser(
         prog=f"{_MACHINERY}.ops.verify_run",
         description=(
-            "Check that Monitor pages and GET routes, the Sources server, or the pinned host units answer.\n"
-            "Run it before commit and before enqueue when a change touches that area. "
+            "Check that Monitor pages and GET routes, Sources, pinned host units, or visible page facts hold.\n"
+            "Run it before commit and before enqueue when a change touches that area, or opt into --area pages.\n"
             "Do not use it as a load test, and do not point it at anything but loopback."
         ),
         formatter_class=argparse.RawDescriptionHelpFormatter,
@@ -683,24 +714,28 @@ def _parser() -> argparse.ArgumentParser:
             f"  .venv/bin/python -m {_MACHINERY}.ops.verify_run --area api\n"
             f"  .venv/bin/python -m {_MACHINERY}.ops.verify_run --area sources\n"
             f"  .venv/bin/python -m {_MACHINERY}.ops.verify_run --area host --area sources\n"
+            f"  .venv/bin/python -m {_MACHINERY}.ops.verify_run --area pages --base-url http://127.0.0.1:8765\n"
             "\n"
             "Outputs:\n"
             "  A JSON receipt on stdout (schema_version verify-run.v1). "
             "--receipt also writes that same document.\n"
             "  The receipt has status, elapsed time, and a short detail. It has no response bodies.\n"
+            "  --area pages adds separate expected, checked, failed, and unobserved counts and exact page/row/fact.\n"
             "\n"
             "Exit codes:\n"
             "  0  every requested check passed.\n"
-            "  1  a check failed, timed out, or could not be set up.\n"
+            "  1  a check failed, timed out, had unobserved gaps, or could not be set up.\n"
             "  2  the arguments are wrong.\n"
             "\n"
             "Related:\n"
             "  agents_extensions/shared/skills/verify/SKILL.md maps each area to this command.\n"
             "  Page and route contracts: lu_machinery/api/route_contracts.py "
             "(all_page_contracts, all_route_contracts).\n"
+            "  Page fact verifier and coverage activation interface: lu_machinery/ops/verify_pages.py.\n"
             "  Pinned units: Requires= in lu_machinery/packaging/systemd/learn-ukrainian-loopback.target.\n"
             "  Sources: loopback /health, /mcp verify_word, and read-only store selection.\n"
-            "  LU_SOURCES_DB selects an explicit path. LU_PRODUCT_ROOT binds the default product checkout."
+            "  LU_SOURCES_DB selects an explicit path. LU_PRODUCT_ROOT binds the default product checkout. "
+            "LU_VERIFY_BROWSER_BIN selects the headless browser binary."
         ),
     )
 
@@ -713,12 +748,12 @@ def main(argv: list[str] | None = None) -> int:
         required=True,
         choices=AREAS,
         metavar="AREA",
-        help="Area to check: api, sources, or host. Repeat the flag to check more than one. Example: --area api",
+        help="Area to check: api, sources, host, or pages. Repeat the flag to check more than one. Example: --area api",
     )
     parser.add_argument(
         "--base-url",
         default=DEFAULT_MONITOR,
-        help=f"Loopback Monitor origin for --area api (default: {DEFAULT_MONITOR}). Example: http://127.0.0.1:8765",
+        help=f"Loopback Monitor origin for --area api and --area pages (default: {DEFAULT_MONITOR}). Example: http://127.0.0.1:8765",
     )
     parser.add_argument(
         "--sources-url",
@@ -742,19 +777,69 @@ def main(argv: list[str] | None = None) -> int:
         ),
     )
     parser.add_argument(
+        "--pages-manifest",
+        type=Path,
+        default=None,
+        help=(
+            "JSON manifest (verify-pages-manifest.v1) for --area pages. "
+            "Default: built-in opt-in machinery home spec. Example: tests/ops/fixtures/verify_pages/manifest.json"
+        ),
+    )
+    parser.add_argument(
+        "--page",
+        action="append",
+        default=None,
+        metavar="PATH",
+        help="Canonical page path filter for --area pages (repeatable). Default: all selected specs. Example: --page /machinery",
+    )
+    parser.add_argument(
+        "--expect-product",
+        action="store_true",
+        default=False,
+        help="For --area pages, fail closed when joined_contracts() loads no product contracts or expected product page. Default: false.",
+    )
+    parser.add_argument(
+        "--enforce-full-inventory",
+        action="store_true",
+        default=False,
+        help="For --area pages, require a registered PageFactSpec for every joined_contracts() page. Default: false.",
+    )
+    parser.add_argument(
+        "--page-budget-seconds",
+        type=float,
+        default=None,
+        help="Per-page finite timeout in seconds for --area pages. Default: manifest budget or 15s. Example: 10",
+    )
+    parser.add_argument(
+        "--pages-total-budget-seconds",
+        type=float,
+        default=None,
+        help="Total finite timeout in seconds for --area pages. Default: manifest budget or 60s. Example: 30",
+    )
+    parser.add_argument(
         "--receipt",
         type=Path,
         default=None,
         help="Also write the JSON receipt to this path. Stdout always receives it. Default: stdout only.",
     )
     args = parser.parse_args(argv)
-    if not args.word.strip() or (
-        args.budget_seconds is not None
-        and (not math.isfinite(args.budget_seconds) or args.budget_seconds <= 0)
+    for flag_name, value in (
+        ("--budget-seconds", args.budget_seconds),
+        ("--page-budget-seconds", args.page_budget_seconds),
+        ("--pages-total-budget-seconds", args.pages_total_budget_seconds),
     ):
-        parser.error(
-            "--word must be non-empty and --budget-seconds must be a finite positive number"
-        )
+        if value is not None and (not math.isfinite(value) or value <= 0):
+            parser.error(f"{flag_name} must be a finite positive number")
+    for flag_name, value in (
+        ("--page-budget-seconds", args.page_budget_seconds),
+        ("--pages-total-budget-seconds", args.pages_total_budget_seconds),
+    ):
+        if value is not None and value > 3600.0:
+            parser.error(f"{flag_name} must be <= 3600 seconds")
+    if "pages" in args.area and args.budget_seconds is not None and args.budget_seconds > 3600.0:
+        parser.error("--budget-seconds for --area pages must be <= 3600 seconds")
+    if not args.word.strip():
+        parser.error("--word must be non-empty")
     try:
         receipt = run(
             args.area,
@@ -762,6 +847,12 @@ def main(argv: list[str] | None = None) -> int:
             sources_url=args.sources_url,
             word=args.word,
             budget=args.budget_seconds,
+            pages_manifest=args.pages_manifest,
+            pages_expect_product=True if args.expect_product else None,
+            pages_enforce_full_inventory=True if args.enforce_full_inventory else None,
+            pages_selected=args.page,
+            page_budget_s=args.page_budget_seconds,
+            pages_total_budget_s=args.pages_total_budget_seconds,
         )
     except VerifyFailure as exc:
         print(f"REFUSED: {exc.detail}", file=sys.stderr)
