@@ -28,8 +28,13 @@ resume and confirmation; a missing local process never authorizes cleanup.
 ## Codex CTO recall
 
 After startup has verified its lease and confirmed any replacement, mint ten
-anchors from the current `cto` handoff note and the `epics` stream. Use the
-workspace-exported interpreter.
+anchors from the newest active `cto` DB handoff for `epics`. The stream can
+be empty. Start the note with three numbered next actions by item ID. Include
+at least four distinct facts about active work and constraints. Use concise
+labeled lines such as `Open PRs:`, `Live workers:`, `Mode:` and `Parked:`, or
+bullets under `## Active working set` and `## Constraints`. If mint reports a
+shortfall, stop and reconcile the DB handoff. Never add stream entries to
+fill the probe. Use the workspace-exported interpreter.
 
 ```bash
 "$LEARN_UKRAINIAN_PYTHON" -I -m lu_machinery.session_canary.codex_lane mint --epic epics --lane cto
@@ -37,7 +42,9 @@ workspace-exported interpreter.
 
 After native compaction, read questions and answer from recall before rereading
 the note or stream. Give exact IDs for the lane, stream, handoff note and the
-items named by recalled next actions. Write the answers JSON in session scratch.
+items and PRs named in actions, active work and constraints. Write the
+answers JSON in session scratch. A changed note ID or statement invalidates
+the probe.
 
 ```bash
 "$LEARN_UKRAINIAN_PYTHON" -I -m lu_machinery.session_canary.codex_lane questions --epic epics --lane cto

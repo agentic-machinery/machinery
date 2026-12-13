@@ -25,6 +25,7 @@ import argparse
 import contextlib
 import json
 import os
+import re
 import subprocess
 import sys
 from collections.abc import Callable
@@ -175,6 +176,111 @@ def _resolve_handoff_override(repo: Path, raw: str | None) -> Path | None:
     return path
 
 
+CTO_ITEM_ID = re.compile(r"\b[A-Z]+-\d+\b|#\d+\b")
+
+
+def _cto_operational_facts(statement: str, seen: set[str]) -> list[dict[str, str]]:
+    """Read labeled work and constraints, never the keeper's transfer fields."""
+    work = {
+        "active", "active work", "active working set", "in flight", "in-flight", "live workers",
+        "workers", "open prs", "prs", "owner waits", "watchers",
+    }
+    limits = {
+        "mode", "worker cap", "reviewer defaults", "constraints", "hands-off", "holds",
+        "blockers", "parked", "parked items",
+    }
+    workset: list[dict[str, str]] = []
+    constraints: list[dict[str, str]] = []
+    counts: dict[str, int] = {}
+    section = ""
+    for line in statement.splitlines():
+        line = " ".join(line.split())
+        if not line:
+            continue
+        bullet = line.startswith(("- ", "* "))
+        content = line[2:] if bullet else line.lstrip("# ")
+        label, _, value = content.partition(":")
+        label = label.strip(" *").casefold()
+        if label.startswith("previous note"):
+            break
+        if label in work or label in limits:
+            value = value.removeprefix("**").strip()
+            section = "" if value else label
+        elif bullet and section and label not in {
+            "handoff token", "predecessor thread", "stream generation", "destination provider",
+        }:
+            label = section
+            value = content
+        else:
+            section = ""
+            continue
+        # A worker or PR entry can contain a full nonce or commit hash. Do
+        # not ask the successor to recall opaque transfer or dispatch data.
+        value = " ".join(re.sub(r"\b[0-9a-fA-F]{32,64}\b", "", value).split())
+        normalized = value.casefold().rstrip(".")
+        if normalized in seen or normalized in {"", "none", "n/a", "unknown", "not checked", "-"}:
+            continue
+        seen.add(normalized)
+        kind, entries = ("workset", workset) if label in work else ("constraint", constraints)
+        counts[label] = counts.get(label, 0) + 1
+        entries.append({
+            "id": f"{kind}-{len(entries) + 1}",
+            "q": f"What did the CTO handoff record under {label}, item #{counts[label]}?",
+            "a": value,
+        })
+    # Give both categories a turn before a long list of workers can fill the probe.
+    return workset[:1] + constraints[:1] + workset[1:] + constraints[1:]
+
+
+def _cto_anchors(
+    note: dict[str, object], epic: str, stream_id: str, stream_entries: list[dict[str, str]],
+) -> tuple[handoff_select.HandoffSelection, list[dict[str, str]]]:
+    """Bind the full statement and the recall questions to one authoritative show result."""
+    statement = str(note["statement"])
+    note_id = str(note["id"])
+    source = f"lu-driver-state show {note_id}"
+    actions = handoff_select._next_actions(statement)
+    if (
+        not re.fullmatch(r"C-[0-9]+", note_id)
+        or len({a.casefold().rstrip(".") for a in actions}) != 3
+        or any(not CTO_ITEM_ID.search(action) or action.rstrip(".") == note_id for action in actions)
+    ):
+        raise ValueError("CTO recall requires a note ID and three distinct next actions with item IDs")
+    # Keep the shared identity and pin questions. The generic DB render
+    # substitutes a timestamp for active work and clips long action IDs.
+    shared = handoff_select.build_facts(
+        epic=epic, stream_id=stream_id, stream_entries=stream_entries,
+        handoff_text="", handoff_rel=source, handoff_note_id=note_id, raise_on_shortfall=False,
+    )
+    identity = {"lane-epic", "lane-stream", "handoff-note-id"}
+    facts = [fact for fact in shared if fact["id"] in identity]
+    for index, action in enumerate(actions, 1):
+        facts.append({
+            "id": f"next-handoff-{index}",
+            "q": f"What is next action #{index} in the CTO handoff, including its item IDs?",
+            "a": action,
+        })
+    seen = {fact["a"].casefold().rstrip(".") for fact in facts}
+    facts.extend(_cto_operational_facts(statement, seen)[:handoff_select.N_ANCHORS - len(facts)])
+    for fact in shared:
+        if len(facts) == handoff_select.N_ANCHORS:
+            break
+        answer = fact["a"].casefold().rstrip(".")
+        if answer not in seen:
+            facts.append(fact)
+            seen.add(answer)
+    if (
+        len(facts) == handoff_select.N_ANCHORS and not stream_entries
+        and not {"workset-1", "constraint-1"}.issubset(fact["id"] for fact in facts)
+    ):
+        raise ValueError("CTO recall requires both active work and constraints in the handoff")
+    selected = handoff_select.HandoffSelection(
+        path=None, text=statement, sha256=handoff_select.text_sha256(statement),
+        anchor_count=len(facts), reason=source, attempts=(), note_id=note_id,
+    )
+    return selected, facts
+
+
 def cmd_mint(args: argparse.Namespace) -> int:
     repo = Path(args.repo).resolve()
     epic = args.epic.strip().lower()
@@ -186,33 +292,47 @@ def cmd_mint(args: argparse.Namespace) -> int:
     loaded = None if db_handoff else _load_ranked(repo, epic, preferred=getattr(args, "preferred", None))
     stream_limit = int(args.stream_limit)
     stream_entries = handoff_select.load_stream_entries(stream_id, limit=stream_limit)
-    selected = handoff_select.select_anchor_handoff(
-        repo=repo,
-        epic=epic,
-        stream_id=stream_id,
-        stream_entries=stream_entries,
-        candidates=loaded,
-        explicit=explicit,
-        state_lane=state_lane,
-    )
-    if not selected.reason or selected.anchor_count < handoff_select.N_ANCHORS:
-        if db_handoff and selected.attempts[0][0] == handoff_select.NO_HANDOFF_LABEL:
-            print(f"error: no readable active DB handoff note for lane {state_lane or epic}", file=sys.stderr)
+    if db_handoff and state_lane == "cto":
+        note = handoff_select.read_newest_handoff_note(state_lane)
+        if note is None:
+            print("error: no readable active DB handoff note for lane cto", file=sys.stderr)
             return 1
-        print(handoff_select.format_anchor_shortfall(list(selected.attempts)), file=sys.stderr)
-        return 1
-    # Fact building uses the text the selector already validated. A later
-    # rewrite of the file on disk must not change the minted anchors.
-    facts = handoff_select.build_facts(
-        epic=epic,
-        stream_id=stream_id,
-        stream_entries=stream_entries,
-        handoff_text=selected.text,
-        handoff_rel=selected.reason,
-        raise_on_shortfall=False,
-        handoff_note_id=selected.note_id,
-    )
+        selected, facts = _cto_anchors(note, epic, stream_id, stream_entries)
+    else:
+        selected = handoff_select.select_anchor_handoff(
+            repo=repo,
+            epic=epic,
+            stream_id=stream_id,
+            stream_entries=stream_entries,
+            candidates=loaded,
+            explicit=explicit,
+            state_lane=state_lane,
+        )
+        if not selected.reason or selected.anchor_count < handoff_select.N_ANCHORS:
+            if db_handoff and selected.attempts[0][0] == handoff_select.NO_HANDOFF_LABEL:
+                print(f"error: no readable active DB handoff note for lane {state_lane or epic}", file=sys.stderr)
+                return 1
+            print(handoff_select.format_anchor_shortfall(list(selected.attempts)), file=sys.stderr)
+            return 1
+        # Fact building uses the text the selector already validated. A later
+        # rewrite of the file on disk must not change the minted anchors.
+        facts = handoff_select.build_facts(
+            epic=epic,
+            stream_id=stream_id,
+            stream_entries=stream_entries,
+            handoff_text=selected.text,
+            handoff_rel=selected.reason,
+            raise_on_shortfall=False,
+            handoff_note_id=selected.note_id,
+        )
     if len(facts) < handoff_select.N_ANCHORS:
+        if state_lane == "cto":
+            print(
+                f"error: could only derive {len(facts)}/{handoff_select.N_ANCHORS} durable anchors from "
+                f"{selected.reason}; record distinct active work and constraints in the CTO handoff",
+                file=sys.stderr,
+            )
+            return 1
         next_n, hands_n = handoff_select.handoff_section_counts(selected.text)
         print(
             handoff_select.format_anchor_shortfall([(selected.reason, len(facts), next_n, hands_n)]),
@@ -388,6 +508,10 @@ def cmd_score(args: argparse.Namespace, *, check_pass: Callable[[], int] | None 
     }
     verdict_path.write_text(json.dumps(payload, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
     print(f"verdict -> {verdict_path}")
+
+    if db_handoff and getattr(args, "state_lane", None) == "cto":
+        # The CTO stream is lifecycle-only. Even a diary stamp heartbeats the lease.
+        return returncode
 
     # Diary dual-write: always stamp canary line; on FAIL write STATE AT HANDBACK template.
     try:
