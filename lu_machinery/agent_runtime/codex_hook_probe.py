@@ -10,8 +10,10 @@ and can exit 2 for selected tools to test whether Codex blocks the operation.
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import os
+import re
 import selectors
 import shlex
 import shutil
@@ -21,6 +23,7 @@ import sys
 import tempfile
 import time
 from collections import Counter
+from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -69,15 +72,22 @@ def cto_codex_home(account: str, workspace: Path) -> Path:
     return home
 
 
-def _app_server_inventory(binary: str, workspace: Path, cli_config: list[str]) -> dict[int, Any]:
-    """Read effective state from the selected CLI, without making a model request."""
+def _app_server_inventory(
+    binary: str,
+    workspace: Path,
+    cli_config: list[str],
+    *,
+    env: dict[str, str] | None = None,
+    trust_edit: Callable[[dict[int, Any]], dict[str, Any] | None] | None = None,
+) -> dict[int, Any]:
+    """Read effective state and submit a trust edit only after the caller validates it."""
     executable = Path(binary)
     if not (
         executable.is_absolute() and executable.name == "codex"
         and executable.is_file() and os.access(executable, os.X_OK)
     ):
         raise CtoCodexRefused("cto-codex-executable-unverified")
-    requests = [
+    requests: list[dict[str, Any]] = [
         {"id": 0, "method": "initialize", "params": {
             "clientInfo": {"name": "machinery-cto-start", "version": "1"}, "capabilities": {"experimentalApi": True},
         }},
@@ -92,7 +102,7 @@ def _app_server_inventory(binary: str, workspace: Path, cli_config: list[str]) -
     with subprocess.Popen(  # nosemgrep: python.lang.security.audit.dangerous-subprocess-use-audit
         [executable, *cli_config, "app-server", "--strict-config"],
         cwd=workspace, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-        stderr=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL, env=env,
     ) as proc:
         try:
             assert proc.stdin is not None and proc.stdout is not None
@@ -101,6 +111,7 @@ def _app_server_inventory(binary: str, workspace: Path, cli_config: list[str]) -
             os.set_blocking(stdin_fd, False)
             if os.write(stdin_fd, request_data) != len(request_data):
                 raise CtoCodexRefused("cto-codex-inventory-write-incomplete")
+            response_count = 4
             deadline = time.monotonic() + 10
             pending = b""
             size = 0
@@ -116,12 +127,24 @@ def _app_server_inventory(binary: str, workspace: Path, cli_config: list[str]) -
                         line, pending = pending.split(b"\n", 1)
                         message = json_depth.loads(line, max_depth=64)
                         index = message.get("id")
-                        if type(index) is int and 0 <= index <= 3:
+                        if type(index) is int and 0 <= index < response_count:
                             if index in results or not isinstance(message.get("result"), dict):
                                 raise CtoCodexRefused("cto-codex-inventory-invalid")
                             results[index] = message["result"]
-                    if len(results) == 4:
-                        return results
+                    if len(results) == response_count:
+                        if trust_edit is None or response_count == 6:
+                            return results
+                        if response_count == 4:
+                            params = trust_edit(results)
+                            if params is None:
+                                return results
+                            request = {"id": 4, "method": "config/batchWrite", "params": params}
+                        else:
+                            request = {**requests[2], "id": 5}
+                        payload = json.dumps(request).encode() + b"\n"
+                        if os.write(stdin_fd, payload) != len(payload):
+                            raise CtoCodexRefused("cto-codex-inventory-write-incomplete")
+                        response_count += 1
         finally:
             proc.terminate()
             try:
@@ -132,22 +155,56 @@ def _app_server_inventory(binary: str, workspace: Path, cli_config: list[str]) -
     raise CtoCodexRefused("cto-codex-inventory-unavailable")
 
 
+def _verified_config(results: dict[int, Any], home: str, workspace: Path) -> dict[str, Any]:
+    account = results[3].get("account")
+    if (
+        results[0]["codexHome"] != home
+        or results[3].get("requiresOpenaiAuth") is not True
+        or not isinstance(account, dict)
+        or account.get("type") != "chatgpt"
+    ):
+        raise CtoCodexRefused("cto-codex-account-unverified")
+    config: dict[str, Any] = results[2]["config"]
+    if (config.get("projects") or {}).get(str(workspace), {}).get("trust_level") != "trusted":
+        raise CtoCodexRefused("cto-codex-workspace-untrusted")
+    return config
+
+
+def _workspace_inventory(
+    result: dict[str, Any], workspace: Path, hook_bytes: bytes, trust_statuses: set[str],
+) -> list[dict[str, Any]]:
+    hooks_path = workspace / ".codex/hooks.json"
+    (inventory,) = result["data"]
+    if inventory["cwd"] != str(workspace) or inventory["errors"] or inventory["warnings"]:
+        raise CtoCodexRefused("cto-codex-hook-discovery-invalid")
+    expected = Counter(
+        (event[0].lower() + event[1:], group.get("matcher"), hook["command"],
+         hook["timeout"], hook.get("additionalContextLimit"))
+        for event, groups in json_depth.loads(hook_bytes, max_depth=32)["hooks"].items()
+        for group in groups for hook in group["hooks"]
+    )
+    actual: Counter[tuple[str, str | None, str, int, int | None]] = Counter()
+    hooks = []
+    for hook in inventory["hooks"]:
+        if hook["sourcePath"] != str(hooks_path):
+            if hook["enabled"] and hook["trustStatus"] in {"trusted", "managed"}:
+                raise CtoCodexRefused("cto-codex-extra-hook")
+            continue
+        if hook["enabled"] is not True or hook["trustStatus"] not in trust_statuses or hook["async"] is not False:
+            raise CtoCodexRefused("cto-codex-hook-untrusted")
+        actual[hook["eventName"], hook["matcher"], hook["command"],
+               hook["timeoutSec"], hook["additionalContextLimit"]] += 1
+        hooks.append(hook)
+    if not expected or actual != expected:
+        raise CtoCodexRefused("cto-codex-hooks-incomplete")
+    return hooks
+
+
 def verify_cto_codex(binary: str, workspace: Path, cli_config: list[str]) -> None:
     """Check that the exact rendered policy is enabled and trusted by the CLI."""
-    hooks_path = workspace / ".codex/hooks.json"
     try:
         results = _app_server_inventory(binary, workspace, cli_config)
-        account = results[3].get("account")
-        if (
-            results[0]["codexHome"] != os.environ["CODEX_HOME"]
-            or results[3].get("requiresOpenaiAuth") is not True
-            or not isinstance(account, dict)
-            or account.get("type") != "chatgpt"
-        ):
-            raise CtoCodexRefused("cto-codex-account-unverified")
-        config = results[2]["config"]
-        if (config.get("projects") or {}).get(str(workspace), {}).get("trust_level") != "trusted":
-            raise CtoCodexRefused("cto-codex-workspace-untrusted")
+        config = _verified_config(results, os.environ["CODEX_HOME"], workspace)
         features = config["features"]
         if (
             features.get("code_mode") is not True or features.get("hooks") is not True
@@ -170,27 +227,74 @@ def verify_cto_codex(binary: str, workspace: Path, cli_config: list[str]) -> Non
                 key, raw = assignment.split("=", 1)
                 if config.get(key) != json_depth.loads(raw, max_depth=4):
                     raise CtoCodexRefused("cto-codex-config-mismatch")
-        (inventory,) = results[1]["data"]
-        if inventory["cwd"] != str(workspace) or inventory["errors"] or inventory["warnings"]:
-            raise CtoCodexRefused("cto-codex-hook-discovery-invalid")
-        expected = Counter(
-            (event[0].lower() + event[1:], group.get("matcher"), hook["command"],
-             hook["timeout"], hook.get("additionalContextLimit"))
-            for event, groups in json_depth.loads(hooks_path.read_bytes(), max_depth=32)["hooks"].items()
-            for group in groups for hook in group["hooks"]
+        _workspace_inventory(results[1], workspace, (workspace / ".codex/hooks.json").read_bytes(), {"trusted"})
+    except CtoCodexRefused:
+        raise
+    except (AttributeError, KeyError, OSError, TypeError, ValueError, subprocess.SubprocessError) as exc:
+        raise CtoCodexRefused("cto-codex-inventory-invalid") from exc
+
+
+def record_cto_codex_hook_trust(account: str, workspace: Path, hook_bytes: bytes) -> None:
+    """Record the selected CLI's current hashes for the verified workspace policy."""
+    home = cto_codex_home(account, workspace)
+    binary = shutil.which("codex")
+    if binary is None:
+        raise CtoCodexRefused("cto-codex-executable-unverified")
+    hooks_path = workspace / ".codex/hooks.json"
+    config_path = home / "config.toml"
+
+    def trust_edit(results: dict[int, Any]) -> dict[str, Any] | None:
+        _verified_config(results, str(home), workspace)
+        hooks = _workspace_inventory(results[1], workspace, hook_bytes, {"trusted", "untrusted", "modified"})
+        # Codex rust-v0.177.1 hooks/src/engine/discovery.rs::hook_hash and
+        # config/src/fingerprint.rs::version_for_toml hash sorted compact JSON
+        # of a normalized TOML declaration. Only workspace command hooks opt in.
+        expected_hashes = {}
+        for event, groups in json_depth.loads(hook_bytes, max_depth=32)["hooks"].items():
+            label = re.sub(r"(?<!^)(?=[A-Z])", "_", event).lower()
+            for group_index, group in enumerate(groups):
+                for hook_index, entry in enumerate(group["hooks"]):
+                    command_hook = {key: value for key, value in {"async": False, **entry}.items()
+                                    if value is not None and (key != "additionalContextLimit" or value != 2500)}
+                    identity = {**group, "event_name": label, "hooks": [command_hook]}
+                    if identity.get("matcher") is None:
+                        identity.pop("matcher", None)
+                    blob = json.dumps(identity, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode()
+                    expected_hashes[f"{hooks_path}:{label}:{group_index}:{hook_index}"] = (
+                        "sha256:" + hashlib.sha256(blob).hexdigest()
+                    )
+        state = {}
+        for hook in hooks:
+            key = hook["key"]
+            expected_hash = expected_hashes.pop(key, None)
+            if (
+                expected_hash is None or hook["currentHash"] != expected_hash or hook["source"] != "project"
+                or hook["isManaged"] is not False or hook["handlerType"] != "command"
+            ):
+                raise CtoCodexRefused("cto-codex-hook-identity-mismatch")
+            if hook["trustStatus"] != "trusted":
+                state[key] = {"trusted_hash": hook["currentHash"]}
+        if hooks_path.read_bytes() != hook_bytes:
+            raise CtoCodexRefused("cto-codex-hook-identity-mismatch")
+        if not state:
+            return None
+        if config_path.resolve(strict=True) != config_path or not stat.S_ISREG(config_path.lstat().st_mode):
+            raise CtoCodexRefused("cto-codex-hook-trust-config-unsafe")
+        return {
+            "filePath": str(config_path),
+            "edits": [{"keyPath": "hooks.state", "mergeStrategy": "upsert", "value": state}],
+        }
+
+    try:
+        results = _app_server_inventory(
+            binary, workspace, ["-c", 'model_provider="openai"', "--enable", "hooks"],
+            env={**os.environ, "CODEX_HOME": str(home)},
+            trust_edit=trust_edit,
         )
-        actual: Counter[tuple[str, str | None, str, int, int | None]] = Counter()
-        for hook in inventory["hooks"]:
-            if hook["sourcePath"] != str(hooks_path):
-                if hook["enabled"] and hook["trustStatus"] in {"trusted", "managed"}:
-                    raise CtoCodexRefused("cto-codex-extra-hook")
-                continue
-            if hook["enabled"] is not True or hook["trustStatus"] != "trusted" or hook["async"] is not False:
-                raise CtoCodexRefused("cto-codex-hook-untrusted")
-            actual[hook["eventName"], hook["matcher"], hook["command"],
-                   hook["timeoutSec"], hook["additionalContextLimit"]] += 1
-        if not expected or actual != expected:
-            raise CtoCodexRefused("cto-codex-hooks-incomplete")
+        if 4 in results:
+            if results[4]["status"] != "ok" or results[4]["filePath"] != str(config_path):
+                raise CtoCodexRefused("cto-codex-hook-trust-write-failed")
+            _workspace_inventory(results[5], workspace, hook_bytes, {"trusted"})
     except CtoCodexRefused:
         raise
     except (AttributeError, KeyError, OSError, TypeError, ValueError, subprocess.SubprocessError) as exc:
