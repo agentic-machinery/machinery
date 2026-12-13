@@ -592,28 +592,28 @@ class _RawToken(str):
       glob/brace/``~``/``=`` stay literal, and expansions do not cross span boundaries)
     - ``"$'"``: unquoted ANSI-C ``$'`` opener ``$`` (marks the word unresolved)
 
-    ``is_operator`` is True only for tokens split from unquoted shell operator runs,
+    ``operator`` is True only for tokens split from unquoted shell operator runs,
     so quoted punctuation never acts as an operator and no private-use sentinel
     characters ever rewrite literal input.
     """
 
     quote_state: tuple[str, ...]
-    is_operator: bool
+    operator: bool
 
     def __new__(
         cls,
         text: str,
         quote_state: tuple[str, ...] | None = None,
         *,
-        is_operator: bool = False,
+        operator: bool = False,
     ) -> _RawToken:
         tok = super().__new__(cls, text)
         tok.quote_state = (("",) * len(text)) if quote_state is None else quote_state
-        tok.is_operator = is_operator
+        tok.operator = operator
         return tok
 
     def slice_token(self, start: int, end: int | None = None) -> _RawToken:
-        return _RawToken(str(self)[start:end], self.quote_state[start:end], is_operator=False)
+        return _RawToken(str(self)[start:end], self.quote_state[start:end], operator=False)
 
 
 def _token_quote_at(token: str, index: int) -> str:
@@ -851,7 +851,7 @@ def _lex_shell_tokens(command: str) -> list[_RawToken]:
     def flush_word() -> None:
         nonlocal in_word
         if in_word:
-            tokens.append(_RawToken("".join(chars), tuple(states), is_operator=False))
+            tokens.append(_RawToken("".join(chars), tuple(states), operator=False))
             chars.clear()
             states.clear()
             in_word = False
@@ -868,7 +868,7 @@ def _lex_shell_tokens(command: str) -> list[_RawToken]:
             while i < length and command[i] in _OP_CHARS:
                 i += 1
             for op in _split_guard_operators(command[start:i]):
-                tokens.append(_RawToken(op, ("",) * len(op), is_operator=True))
+                tokens.append(_RawToken(op, ("",) * len(op), operator=True))
             continue
         in_word = True
         if char == "\\":
@@ -1102,7 +1102,7 @@ def _expand_word(token: str, lookup: Lookup, quoted_lookup: Lookup | None = None
     raw = str(token)
     is_raw = isinstance(token, _RawToken)
     qstates = token.quote_state if is_raw else ("",) * len(raw)
-    shell_redirect = (token.is_operator if is_raw else True) and raw in _REDIRECT_OPS
+    shell_redirect = (token.operator if is_raw else True) and raw in _REDIRECT_OPS
     out: list[str] = []
     pat: list[str] = []
     i = 0
@@ -1460,8 +1460,8 @@ class _Expander:
         segments: list[ShellSegment] = []
         current: list[str] = []
         prev_op = ""
-        for tok in [*self.tokens, _RawToken(";", ("",), is_operator=True)]:
-            if not ((not isinstance(tok, _RawToken) or tok.is_operator) and tok in _CONTROL_OPS):
+        for tok in [*self.tokens, _RawToken(";", ("",), operator=True)]:
+            if not ((not isinstance(tok, _RawToken) or tok.operator) and tok in _CONTROL_OPS):
                 current.append(tok)
                 continue
             if current:
@@ -3550,7 +3550,7 @@ def _is_plain_foreign_git_write(command: str) -> bool:
     the probed target or act outside it, so they keep the fail-closed decision.
     """
     tokens = _tokenize(command)
-    while tokens and tokens[-1].is_operator and tokens[-1] == "\n":
+    while tokens and tokens[-1].operator and tokens[-1] == "\n":
         tokens.pop()
     segments = _expanded_segments(command)
     if len(segments) != 1 or len(segments[0]) != len(tokens):
