@@ -538,7 +538,6 @@ def collect_merged_run_evidence(
     """Freshly validate one bound ledger against its actual merged execution."""
     repository = ledger["identity"]["repository"]
     pr_number = ledger["pr"]["number"]
-    workflow = lifecycle_observation.required_merge_workflow(repository)
     if len(repository_slugs(repository)) > 1:
         repository = resolve_payload_fleet_repo(repository).active_github
     pull = _closeout_api(repo_root, Request("read-pull", repo=repository, number=pr_number))
@@ -547,26 +546,77 @@ def collect_merged_run_evidence(
     merge_sha = pull.get("merge_commit_sha")
     if not isinstance(merge_sha, str) or not merge_sha:
         raise MergeCloseoutError("CLOSEOUT_MERGE_SHA_MISSING")
-    runs = _closeout_pages(
+    base = pull.get("base")
+    branch = base.get("ref") if isinstance(base, dict) else None
+    if not branch or not isinstance(branch, str) or merge_sha != observation["github"]["pr"].get("merge_sha"):
+        raise MergeCloseoutError("CLOSEOUT_MERGED_PR_MISMATCH")
+    # A complete merge-group candidate is affirmative queue proof. Once a
+    # candidate exists, any failure must stop here, even on a now-direct branch.
+    listing = _closeout_pages(
         repo_root, Request("read-runs", repo=repository, start=pull.get("created_at"), end=pull.get("merged_at"),
                            sha=merge_sha, paginate=True, slurp=True), "workflow_runs",
     )
-    candidates = [run for run in runs if run.get("path") == workflow and run.get("head_sha") == merge_sha]
-    if not candidates:
-        raise MergeCloseoutError("CLOSEOUT_MERGE_RUN_MISSING")
-    # Never fall back to an older green execution when the latest is red.
-    run = max(candidates, key=lambda row: row.get("id", 0))
-    run_id, attempt = run.get("id"), run.get("run_attempt")
-    if type(run_id) is not int or type(attempt) is not int or min(run_id, attempt) < 1:
-        raise MergeCloseoutError("CLOSEOUT_RUN_ID_INVALID")
-    run = _closeout_api(repo_root, Request("read-run", repo=repository, number=run_id))
-    if run.get("id") != run_id or run.get("run_attempt") != attempt:
-        raise MergeCloseoutError("CLOSEOUT_RUN_ATTEMPT_MOVED")
-    jobs = _closeout_pages(
-        repo_root, Request("read-jobs", repo=repository, number=run_id, paginate=True, slurp=True), "jobs",
-    )
+    queued = bool(listing)
+    enabled = None
+    workflows = lifecycle_observation.closeout_workflows(ledger["identity"]["repository"], queued)
+    sha = merge_sha
+    if not queued:
+        # No group is not proof of a direct merge. Require full head identity
+        # before asking GitHub about the base branch's queue setting.
+        ref, source = pull["head"].get("ref"), pull["head"].get("repo")
+        if not _github_name(ref) or not isinstance(source, dict) or not _github_name(source.get("full_name")):
+            raise MergeCloseoutError("CLOSEOUT_MERGE_RUN_MISSING")
+        status = _closeout_api(repo_root, Request("read-queue-status", repo=repository, number=pr_number, branch=branch))
+        try:
+            mode = status["data"]["repository"]["pullRequest"]
+            enabled = mode["isMergeQueueEnabled"]
+        except (KeyError, TypeError) as exc:
+            raise MergeCloseoutError("CLOSEOUT_QUEUE_MODE_UNKNOWN") from exc
+        if status.get("errors") or type(enabled) is not bool:
+            raise MergeCloseoutError("CLOSEOUT_QUEUE_MODE_UNKNOWN")
+        if enabled:
+            raise MergeCloseoutError("CLOSEOUT_MERGE_RUN_MISSING")
+        sha = pull["head"]["sha"]
+        if (mode.get("number") != pr_number or mode.get("baseRefName") != branch
+                or mode.get("state") != "MERGED" or mode.get("merged") is not True
+                or mode.get("headRefOid") != sha or mode.get("headRefName") != ref
+                or ref != observation["github"]["pr"].get("head_branch")):
+            raise MergeCloseoutError("CLOSEOUT_MERGED_PR_MISMATCH")
+        # GitHub can empty pull_requests on merge. Compare both lifetimes
+        # at the same precision and in the same timezone as the history rows.
+        from lu_machinery.telemetry import emit  # lazy-ok: keep telemetry off the import path
+
+        since, until = emit.github_ts(pull.get("created_at")), emit.github_ts(pull.get("merged_at"))
+        if (not since or not until
+                or not _branch_is_this_prs(repo_root, repository, pr_number, source["full_name"], ref, since, until)):
+            raise MergeCloseoutError("CLOSEOUT_PR_BRANCH_UNPROVEN")
+        listing = _closeout_pages(
+            repo_root, Request("read-head-runs", repo=repository, sha=sha, paginate=True, slurp=True), "workflow_runs",
+        )
+    runs, jobs = [], []
+    for path in workflows:
+        candidates = [row for row in listing if row.get("path") == path and row.get("head_sha") == sha
+                      and row.get("event") == ("merge_group" if queued else "pull_request")]
+        if not candidates:
+            raise MergeCloseoutError("CLOSEOUT_MERGE_RUN_MISSING")
+        # Never fall back to an older green execution when the latest is red.
+        latest = max(candidates, key=lambda row: row["id"])
+        run_id, attempt = latest["id"], latest.get("run_attempt")
+        if not _github_id(attempt):
+            raise MergeCloseoutError("CLOSEOUT_RUN_ID_INVALID")
+        run = _closeout_api(repo_root, Request("read-run", repo=repository, number=run_id))
+        if (run.get("id") != run_id or run.get("run_attempt") != attempt
+                or (not queued and (not _github_id(latest.get("workflow_id"))
+                                    or run.get("workflow_id") != latest["workflow_id"]))):
+            raise MergeCloseoutError("CLOSEOUT_RUN_ATTEMPT_MOVED")
+        runs.append(run)
+        jobs.extend(_closeout_pages(
+            repo_root, Request("read-jobs", repo=repository, number=run_id, paginate=True, slurp=True), "jobs",
+        ))
     return lifecycle_observation.merged_run_evidence(
-        ledger, observation, pull=pull, run=run, jobs=jobs, now=now, record_delivery_evidence=True,
+        ledger, observation, pull=pull, run=runs[0] if queued else None, pr_runs=None if queued else runs,
+        queue_enabled=enabled,
+        jobs=jobs, now=now, record_delivery_evidence=True,
     )
 
 

@@ -1471,7 +1471,7 @@ Related: task-lifecycle-closeout.md; takeover skill; #12844.
     evidence.add_argument(
         "--details",
         help=(
-            "JSON object. For merged closeout, map test rows to the exact merge-group job --url "
+            "JSON object. For merged closeout, map test rows to the exact job --url from the merge group or, without a queue, the reviewed PR head, "
             'and a nonempty "step_names" list of successful criterion steps. Closeout records verified required CI '
             "and cleanup. Review rows record model families and verdict."
         ),

@@ -5,6 +5,11 @@ Only the existing package-3 import codemod was applied before extraction.
 
 from __future__ import annotations
 
+import json
+import subprocess
+from pathlib import Path
+from urllib.parse import parse_qs, urlsplit
+
 import pytest
 
 from lu_machinery.opsec import prepublish
@@ -83,3 +88,72 @@ def closeout_reads(case, root):
 def fleet_row(monkeypatch, **row):
     """Register the case repository (org/repo) as the only fleet_repos.yaml row, with the given keys."""
     monkeypatch.setattr(prepublish, "catalog", lambda: {"case": {"github": "org/repo", "default": True, **row}})
+
+
+def queue_status(enabled):
+    return {"data": {"repository": {"pullRequest": {
+        "isMergeQueueEnabled": enabled, "number": 77, "state": "MERGED", "merged": True,
+        "headRefOid": HEAD, "headRefName": "codex/42-closeout", "baseRefName": "main",
+    }}}}
+
+
+@pytest.fixture
+def direct_case(bound_case, monkeypatch, tmp_path):
+    """Four required workflows, including one with two required jobs."""
+    from lu_machinery.orchestration import merge_closeout as mc
+
+    ledger, observation, pull, template, (job,) = bound_case
+    branch = observation["github"]["pr"]["head_branch"]
+    pull["head"].update(ref=branch, repo={"full_name": "org/repo"})
+    mode = queue_status(False)
+    runs, jobs, checks = [], {}, []
+    for i, names in enumerate([["Lint"], ["Build", "Docs"], ["Smoke"], ["CI Gate"]]):
+        number = 120 + i
+        url = f"https://github.com/org/repo/actions/runs/{number}"
+        runs.append(dict(template, id=number, head_sha=HEAD, head_branch=branch, workflow_id=700 + i,
+                         head_repository=pull["head"]["repo"], event="pull_request", pull_requests=[],
+                         path=f".github/workflows/test-{i}.yml", html_url=url))
+        jobs[number] = []
+        for name in names:
+            job_id = 452 + len(checks)
+            link = f"{url}/job/{job_id}"
+            jobs[number].append(dict(job, id=job_id, name=name, head_sha=HEAD, run_id=number, html_url=link))
+            checks.append({"name": name, "status": "COMPLETED", "conclusion": "SUCCESS", "url": link,
+                           "workflowId": 700 + i, "appSlug": "github-actions", "appId": 15368,
+                           "startedAt": job["started_at"], "completedAt": job["completed_at"]})
+    ledger["required_checks"] = [row["name"] for row in checks]
+    observation["github"]["pr"]["checks"] = checks
+    fleet_row(monkeypatch, required_workflow=[run["path"] for run in runs])
+
+    def transport(argv, **kwargs):
+        assert kwargs["fresh"] and kwargs["cwd"] == tmp_path
+        endpoint = urlsplit(argv[4])
+        query = parse_qs(endpoint.query)
+        path = endpoint.path.removeprefix("repos/org/repo/")
+        if path == "graphql":
+            request = json.loads(Path(argv[6]).read_text())
+            assert "isMergeQueueEnabled" in request["query"]
+            assert request["variables"] == {"owner": "org", "name": "repo", "branch": "main", "number": 77}
+            response = mode
+        elif path == "pulls/77":
+            response = pull
+        elif path == "actions/runs":
+            assert argv[-2:] == ["--paginate", "--slurp"]
+            if query.get("event") == ["merge_group"]:
+                assert query["head_sha"] == [MERGE]
+                response = [{"total_count": 0, "workflow_runs": []}]
+            else:
+                assert query["head_sha"] == [HEAD] and "event" not in query
+                response = [{"total_count": len(runs), "workflow_runs": runs}]
+        else:
+            assert path.startswith("actions/runs/")
+            number = int(path.split("/")[2])
+            if path.endswith("/jobs"):
+                response = [{"total_count": len(jobs[number]), "jobs": jobs[number]}]
+            else:
+                response = next(row for row in runs if row["id"] == number)
+        return subprocess.CompletedProcess(argv, 0, json.dumps(response), "")
+
+    monkeypatch.setattr(mc.github_client, "run", transport)
+    monkeypatch.setattr(mc, "_gh_json", lambda *a, **k: [[{"number": 77, "head": {"label": f"org:{branch}"}}]])
+    return ledger, observation, pull, mode["data"]["repository"]["pullRequest"], runs, jobs
