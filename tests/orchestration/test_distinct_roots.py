@@ -231,15 +231,17 @@ def _reporter_code_root() -> str:
     return probe.stdout.strip()
 
 
-def _systemd_exec_start(home: Path) -> subprocess.CompletedProcess[str]:
+def _systemd_exec_start(
+    home: Path, *, manager_env: dict[str, str] | None = None
+) -> subprocess.CompletedProcess[str]:
     """Run the unit's ExecStart the way systemd does.
 
-    Environment= and EnvironmentFile= (``-`` marks it optional), ``%h``, a ``${NAME}`` word
-    expanded to exactly one argument (empty when unset), ``$$`` as a literal ``$``, and a user
-    unit's default working directory, the home directory.
+    User-manager inherited environment, then Environment= and EnvironmentFile= (``-`` marks it
+    optional), ``%h``, a ``${NAME}`` word expanded to exactly one argument (empty when unset),
+    ``$$`` as a literal ``$``, and a user unit's default working directory, the home directory.
     """
     unit = _unit_lines()
-    env: dict[str, str] = {}
+    env: dict[str, str] = dict(manager_env or {})
     for assignment in unit["Environment"]:
         key, value = assignment.split("=", 1)
         env[key] = value
@@ -649,19 +651,40 @@ def test_linked_worktree_entry_refuses_an_unresolvable_primary(
 
 def test_reporter_unit_takes_every_root_from_the_required_settings_file(tmp_path: Path) -> None:
     """Defect class: a packaged unit that hardcodes where the product checkout or its interpreter lives,
-    adds staging machinery, or starts when no settings file supplies LEARN_UKRAINIAN_PYTHON."""
+    adds staging machinery, or starts from an inherited manager interpreter when no settings file
+    supplies LEARN_UKRAINIAN_PYTHON."""
     unit = _unit_lines()
     assert "WorkingDirectory" not in unit
     assert "RuntimeDirectory" not in unit
     assert "ExecStartPre" not in unit
-    assert unit["Environment"] == ["PATH=/usr/local/bin:/usr/bin:/bin"]
+    assert unit["Environment"] == [
+        "PATH=/usr/local/bin:/usr/bin:/bin",
+        "LEARN_UKRAINIAN_PYTHON=",
+    ]
     assert unit["EnvironmentFile"] == [
         "-%h/.config/learn-ukrainian/machinery.env",
         "-%h/.config/machinery/machinery.env",
     ]
-    # Without either settings file, ExecStart fails closed on unset LEARN_UKRAINIAN_PYTHON.
-    result = _systemd_exec_start(_systemd_home(tmp_path))
+    # Without either settings file, or with empty settings files, ExecStart fails closed even
+    # when the user manager environment carries a stale LEARN_UKRAINIAN_PYTHON value.
+    invoked = tmp_path / "inherited-invoked"
+    inherited_python = _executable(
+        tmp_path / "inherited" / "python",
+        f"#!{sys.executable}\nfrom pathlib import Path\nPath({str(invoked)!r}).write_text('ran')\n",
+    )
+    home = _systemd_home(tmp_path)
+    result = _systemd_exec_start(home, manager_env={rr.INTERPRETER_ENV: str(inherited_python)})
     assert result.returncode != 0
+    assert "is not set" in result.stderr
+    assert not invoked.exists()
+    for directory in ("learn-ukrainian", "machinery"):
+        env_file = home / ".config" / directory / "machinery.env"
+        env_file.parent.mkdir(parents=True)
+        env_file.write_text("", encoding="utf-8")
+    empty_result = _systemd_exec_start(home, manager_env={rr.INTERPRETER_ENV: str(inherited_python)})
+    assert empty_result.returncode != 0
+    assert "is not set" in empty_result.stderr
+    assert not invoked.exists()
 
 
 def test_machinery_path_refuses_absolute_traversal_and_escaping_symlink_inputs(monkeypatch, tmp_path: Path) -> None:

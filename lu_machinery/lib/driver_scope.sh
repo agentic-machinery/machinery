@@ -103,16 +103,13 @@ driver_scope_load_config() {
   }
   content="$("$python" -I -c '
 import os, runpy, stat, sys
-from pathlib import Path
 
 mod = runpy.run_path(sys.argv[1])
 override = os.environ.get("LU_DRIVER_SCOPE_CONFIG", "")
-path = Path(override) if override else mod["config_path"]("driver-scope.env")
-if not path.is_absolute():
-    path = Path(os.getcwd()) / path
-if mod["absent"](path):
+target = override or mod["config_path"]("driver-scope.env")
+if mod["absent"](target):
     raise SystemExit(10)
-fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK | os.O_CLOEXEC)
+fd = os.open(target, os.O_RDONLY | os.O_NONBLOCK | os.O_CLOEXEC)
 try:
     if not stat.S_ISREG(os.fstat(fd).st_mode):
         raise SystemExit(2)

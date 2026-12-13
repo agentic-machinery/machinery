@@ -1581,3 +1581,49 @@ def test_driver_scope_refuses_config_io_error_after_successful_open(tmp_path: Pa
     else:
         assert "RC=6 HIGH=unset WORKERS=unset" in result.stdout
         assert "DRIVER_SCOPE_REFUSED reason=config-unreadable" in result.stderr
+
+
+@pytest.mark.parametrize("case", ["valid", "trailing-slash", "trailing-dot", "relative-trailing-slash"])
+def test_driver_scope_refuses_normalized_override_enotdir_paths(tmp_path: Path, case: str) -> None:
+    """Defect class (#2405, F1): normalizing LU_DRIVER_SCOPE_CONFIG with Path() strips trailing `/` or `/.`
+    before lookup, hiding kernel ENOTDIR on a regular file override instead of refusing with config-unreadable."""
+    home, xdg = tmp_path / "home", tmp_path / "xdg"
+    cfg_file = tmp_path / "override.env"
+    cfg_file.write_text(
+        "LU_DRIVER_MEMORY_HIGH=1073741824\nLU_DRIVER_PYTEST_MAX_WORKERS=4\n",
+        encoding="utf-8",
+    )
+    override = {
+        "valid": str(cfg_file),
+        "trailing-slash": f"{cfg_file}/",
+        "trailing-dot": f"{cfg_file}/.",
+        "relative-trailing-slash": f"{cfg_file.name}/",
+    }[case]
+    env = {
+        "PATH": os.defpath,
+        "HOME": str(home),
+        "LU_PYTHON": sys.executable,
+        "XDG_CONFIG_HOME": str(xdg),
+        "LU_DRIVER_SCOPE_CONFIG": override,
+    }
+    script = (
+        f'. {shlex.quote(str(machinery_path("lib/driver_scope.sh")))}; '
+        'driver_scope_load_config; rc=$?; '
+        'printf "RC=%s HIGH=%s WORKERS=%s\\n" "$rc" "${LU_DRIVER_MEMORY_HIGH:-unset}" "${LU_DRIVER_PYTEST_MAX_WORKERS:-unset}"'
+    )
+    result = subprocess.run(
+        ["bash", "--noprofile", "--norc", "-c", script],
+        cwd=tmp_path,
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=30,
+        check=False,
+    )
+    assert result.returncode == 0, result.stderr
+    if case == "valid":
+        assert "RC=0 HIGH=1073741824 WORKERS=4" in result.stdout
+        assert "DRIVER_SCOPE_REFUSED" not in result.stderr
+    else:
+        assert "RC=6 HIGH=unset WORKERS=unset" in result.stdout
+        assert "DRIVER_SCOPE_REFUSED reason=config-unreadable" in result.stderr
