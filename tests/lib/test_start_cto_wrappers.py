@@ -2151,9 +2151,20 @@ def test_cto_designation_e2e_probe_to_launch_and_pane_drift_zero_claims(tmp_path
     with epics_monitor_stub(store) as epics_url:
         import urllib.request
 
+        allowed_paths = {
+            "/api/epics/v1": "/api/epics/v1",
+            "/api/epics/v1/health": "/api/epics/v1/health",
+            f"/api/epics/v1/{EPICS_STREAM}": f"/api/epics/v1/{EPICS_STREAM}",
+            f"/api/epics/v1/{EPICS_STREAM}/claim": f"/api/epics/v1/{EPICS_STREAM}/claim",
+            f"/api/epics/v1/{EPICS_STREAM}/heartbeat": f"/api/epics/v1/{EPICS_STREAM}/heartbeat",
+            f"/api/epics/v1/{EPICS_STREAM}/handoff": f"/api/epics/v1/{EPICS_STREAM}/handoff",
+            f"/api/epics/v1/{EPICS_STREAM}/release": f"/api/epics/v1/{EPICS_STREAM}/release",
+        }
+
         class CombinedMonitor(http.server.BaseHTTPRequestHandler):
             def _proxy(self, method: str) -> None:
-                if method == "GET" and self.path.split("?", 1)[0] == "/api/state/routing-budget":
+                route = self.path.split("?", 1)[0]
+                if method == "GET" and route == "/api/state/routing-budget":
                     body = json.dumps(routing_budget).encode("utf-8")
                     self.send_response(200)
                     self.send_header("Content-Type", "application/json")
@@ -2161,10 +2172,15 @@ def test_cto_designation_e2e_probe_to_launch_and_pane_drift_zero_claims(tmp_path
                     self.end_headers()
                     self.wfile.write(body)
                     return
+                target_path = allowed_paths.get(route)
+                if target_path is None:
+                    self.send_response(404)
+                    self.end_headers()
+                    return
                 length = int(self.headers.get("Content-Length", "0"))
                 data = self.rfile.read(length) if length else None
                 req = urllib.request.Request(
-                    f"{epics_url}{self.path}", data=data, method=method,
+                    f"{epics_url}{target_path}", data=data, method=method,
                     headers={k: v for k, v in self.headers.items() if k.lower() in {"content-type", "accept"}},
                 )
                 opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))

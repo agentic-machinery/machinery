@@ -5973,11 +5973,6 @@
       "message": "Returning Any from function declared to return \"int\""
     },
     {
-      "path": "lu_machinery/orchestration/thread_handoff.py",
-      "code": "no-redef",
-      "message": "Name \"_lock_timeout_exit\" already defined"
-    },
-    {
       "path": "lu_machinery/orchestration/worktree_artifacts.py",
       "code": "arg-type",
       "message": "Argument 1 to \"update\" of \"HASH\" has incompatible type \"str\"; expected \"Buffer\""

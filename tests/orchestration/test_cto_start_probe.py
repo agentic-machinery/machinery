@@ -34,6 +34,7 @@ from lu_machinery.session_supervisor import (
 from tests.host_context.conftest import build_host_layout
 from tests.host_context.conftest import git as fixture_git
 from tests.launcher_sandbox import launcher_environment
+from tests.wait_helpers import wait_until
 
 _WORKSPACE_START = machinery_path("lib/lu-start-cto.workspace.sh")
 _CODEX_CODES = {
@@ -748,11 +749,12 @@ def test_probe_bounds_hung_early_and_late_children_and_cleans_descendants(tmp_pa
         assert rc == 3 and early_res["ready"] is False and early_res["capability_ready"] is False
         assert any(c["code"] == "cto-probe-timeout" for c in early_res["checks"])
         early_pid = int(early_pid_file.read_text(encoding="utf-8").strip())
-        for _ in range(20):
-            if not _pid_alive(early_pid):
-                break
-            time.sleep(0.05)
-        assert not _pid_alive(early_pid), f"early grandchild {early_pid} leaked after probe timeout"
+        wait_until(
+            lambda: not _pid_alive(early_pid),
+            timeout=2.0,
+            interval=0.05,
+            message=f"early grandchild {early_pid} killed after probe timeout",
+        )
 
         # Restore fast tracker.
         fx["tracker_cli"].write_text("#!/bin/sh\nprintf '[]\\n'\n", encoding="utf-8")
@@ -781,8 +783,9 @@ def test_probe_bounds_hung_early_and_late_children_and_cleans_descendants(tmp_pa
         assert late_res["ready"] is False and late_res["start_permitted"] is False
         assert any(c["code"] == "cto-probe-timeout" for c in late_res["checks"])
         late_pid = int(late_pid_file.read_text(encoding="utf-8").strip())
-        for _ in range(20):
-            if not _pid_alive(late_pid):
-                break
-            time.sleep(0.05)
-        assert not _pid_alive(late_pid), f"late grandchild {late_pid} leaked after probe timeout"
+        wait_until(
+            lambda: not _pid_alive(late_pid),
+            timeout=2.0,
+            interval=0.05,
+            message=f"late grandchild {late_pid} killed after probe timeout",
+        )
