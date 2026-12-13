@@ -1668,9 +1668,19 @@ def test_pages_query_specific_refresh_wait_and_ready_selector_through_adapter() 
 def test_pages_invalid_format_template_returns_typed_receipt(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
-    """Defect class: an invalid manifest format_template raises KeyError/ValueError instead of returning a typed verify-run.v1 receipt."""
+    """Defect class: an invalid or oversized manifest format_template raises KeyError/ValueError/MemoryError or loses fact coordinates in the verify-run.v1 receipt."""
     monkeypatch.setattr(verify_run, "joined_contracts", lambda: (["/machinery"], [], False))
-    for idx, bad_template in enumerate(("{count}%", "{value.__class__}", "{value:bad}", "{value:{width}}")):
+    bad_templates = (
+        "{count}%",
+        "{value.__class__}",
+        "{value:bad}",
+        "{value:{width}}",
+        "{value:99999999999}",
+        "{value:.9999999999f}",
+        "x" * 300,
+        "{value}" * 9,
+    )
+    for idx, bad_template in enumerate(bad_templates):
         manifest_doc = _load_fixture_manifest()
         pages = manifest_doc["pages"]
         assert isinstance(pages, list)
@@ -1684,46 +1694,55 @@ def test_pages_invalid_format_template_returns_typed_receipt(
         res = verify_run.run(["pages"], base_url="http://127.0.0.1:8765", pages_manifest=manifest_path)
         assert res["schema_version"] == "verify-run.v1"
         assert res["ok"] is False
-        assert any(c["reason_code"] == "invalid_manifest" for c in res["areas"][0]["checks"])
+        check = res["areas"][0]["checks"][0]
+        assert check["reason_code"] == "invalid_manifest"
+        assert check["application"] == "machinery"
+        assert check["page"] == "/machinery"
+        assert check["row"] == "pool:claude-a"
+        assert check["fact"] == "weekly_left"
+        assert check["target"] == "machinery:/machinery:pool:claude-a:weekly_left"
 
-    # Runtime value-dependent format error (e.g. float with integer :d spec) also fails closed at fact coordinates.
+    # Runtime value-dependent and direct-spec oversized format errors also fail closed at fact coordinates.
     base_spec = verify_pages.parse_manifest(_load_fixture_manifest())[0][0]
     weekly_fact = next(f for f in base_spec.facts if f.row == "pool:claude-a" and f.fact == "weekly_left")
-    bad_runtime_spec = verify_pages.PageFactSpec(
-        application=base_spec.application,
-        page=base_spec.page,
-        template=base_spec.template,
-        ready_selector=base_spec.ready_selector,
-        facts=(dataclasses.replace(weekly_fact, format_template="{value:d}%"),),
-        budgets=base_spec.budgets,
-    )
-    obs_float = verify_pages.ObservedPage(
-        page="/machinery",
-        final_url="http://127.0.0.1:8765/machinery",
-        document_status=200,
-        elapsed_s=0.1,
-        responses=(
-            verify_pages.ObservedResponse(
-                "r1",
-                "http://127.0.0.1:8765/api/runtime/subscriptions",
-                "/api/runtime/subscriptions",
-                200,
-                {},
-                json.dumps({"pools": [{"account": "claude-a", "weekly_left_pct": 42.5, "blocked_count": 0}]}),
-                1,
-                1,
-                phase="initial",
+    for direct_template in ("{value:d}%", "{value:99999999999}", "{value:.9999999999f}"):
+        bad_runtime_spec = verify_pages.PageFactSpec(
+            application=base_spec.application,
+            page=base_spec.page,
+            template=base_spec.template,
+            ready_selector=base_spec.ready_selector,
+            facts=(dataclasses.replace(weekly_fact, format_template=direct_template),),
+            budgets=base_spec.budgets,
+        )
+        obs_float = verify_pages.ObservedPage(
+            page="/machinery",
+            final_url="http://127.0.0.1:8765/machinery",
+            document_status=200,
+            elapsed_s=0.1,
+            responses=(
+                verify_pages.ObservedResponse(
+                    "r1",
+                    "http://127.0.0.1:8765/api/runtime/subscriptions",
+                    "/api/runtime/subscriptions",
+                    200,
+                    {},
+                    json.dumps({"pools": [{"account": "claude-a", "weekly_left_pct": 42.5, "blocked_count": 0}]}),
+                    1,
+                    1,
+                    phase="initial",
+                ),
             ),
-        ),
-        initial_cells=(verify_pages.DomCellObservation(row_count=1, cell_count=1, visible=True, text="42.5%", dataset={}),),
-        initial_settled=True,
-    )
-    checks = verify_pages.evaluate_page(bad_runtime_spec, obs_float)
-    assert len(checks) == 1
-    assert checks[0]["outcome"] == "failed"
-    assert checks[0]["reason_code"] == "invalid_manifest"
-    assert checks[0]["row"] == "pool:claude-a"
-    assert checks[0]["fact"] == "weekly_left"
+            initial_cells=(verify_pages.DomCellObservation(row_count=1, cell_count=1, visible=True, text="42.5%", dataset={}),),
+            initial_settled=True,
+        )
+        checks = verify_pages.evaluate_page(bad_runtime_spec, obs_float)
+        assert len(checks) == 1
+        assert checks[0]["outcome"] == "failed"
+        assert checks[0]["reason_code"] == "invalid_manifest"
+        assert checks[0]["application"] == "machinery"
+        assert checks[0]["page"] == "/machinery"
+        assert checks[0]["row"] == "pool:claude-a"
+        assert checks[0]["fact"] == "weekly_left"
 
 
 def test_api_only_behavior_requests_and_budgets_remain_unchanged() -> None:

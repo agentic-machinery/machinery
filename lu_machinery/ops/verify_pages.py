@@ -56,6 +56,18 @@ _ALLOWED_VALUE_TYPES = frozenset({"text", "integer", "zero_or_positive", "enum",
 _UNKNOWN_TOKENS = frozenset({"unknown", "unavailable", "n/a", "na", "—", "-", "?", "loading...", "loading…"})
 _EMPTY_ZERO_TOKENS = frozenset({"", "—", "-", "none", "no data", "empty", "n/a", "na", "unknown", "unavailable"})
 _SEGMENT_RE = re.compile(r"^([^.\[\]]+)(?:\[([^\]]+)\])?$")
+_MAX_FORMAT_TEMPLATE_LEN = 256
+_MAX_FORMAT_WIDTH = 64
+_MAX_FORMAT_PRECISION = 32
+_MAX_FORMAT_PLACEHOLDERS = 8
+_MAX_FORMATTED_LEN = 1024
+_FORMAT_SPEC_RE = re.compile(
+    r"^(?:(?P<fill>.)?(?P<align>[<>=^]))?"
+    r"(?P<sign>[+\- ])?(?P<z>z)?(?P<alt>#)?(?P<zero>0)?"
+    r"(?P<width>[0-9]+)?(?P<grouping>[_,])?"
+    r"(?:\.(?P<precision>[0-9]+))?"
+    r"(?P<type>[bcdeEfFgGnosxX%])?$"
+)
 
 REASON_CODES = frozenset(
     {
@@ -97,10 +109,41 @@ REASON_CODES = frozenset(
 class PageVerifyError(Exception):
     """Setup or contract failure with a closed ``reason_code`` and safe ``detail``."""
 
-    def __init__(self, reason_code: str, detail: str) -> None:
+    def __init__(
+        self,
+        reason_code: str,
+        detail: str,
+        *,
+        application: str | None = None,
+        page: str | None = None,
+        row: str | None = None,
+        fact: str | None = None,
+    ) -> None:
         super().__init__(detail)
         self.reason_code = reason_code if reason_code in REASON_CODES else "invalid_manifest"
         self.detail = detail
+        self.application = application
+        self.page = page
+        self.row = row
+        self.fact = fact
+
+
+def _with_coords(
+    exc: PageVerifyError,
+    *,
+    application: str | None = None,
+    page: str | None = None,
+    row: str | None = None,
+    fact: str | None = None,
+) -> PageVerifyError:
+    return PageVerifyError(
+        exc.reason_code,
+        exc.detail,
+        application=exc.application or application,
+        page=exc.page or page,
+        row=exc.row or row,
+        fact=exc.fact or fact,
+    )
 
 
 @dataclass(frozen=True)
@@ -474,18 +517,29 @@ def _parse_refresh(raw: Any) -> RefreshAction | None:
 _FORMATTER = string.Formatter()
 
 
-def _validate_format_template_syntax(template: str) -> None:
+def _validate_format_template_syntax(template: str) -> int:
+    if len(template) > _MAX_FORMAT_TEMPLATE_LEN:
+        raise PageVerifyError("invalid_manifest", "fact.format_template exceeds maximum length")
     try:
         parsed = list(_FORMATTER.parse(template))
     except ValueError as exc:
         raise PageVerifyError("invalid_manifest", "fact.format_template has invalid format syntax") from exc
-    for _literal, field_name, format_spec, conversion in parsed:
+    placeholders = 0
+    literal_len = 0
+    estimated_fields = 0
+    for literal, field_name, format_spec, conversion in parsed:
+        literal_len += len(literal)
         if field_name is None:
             continue
+        placeholders += 1
+        if placeholders > _MAX_FORMAT_PLACEHOLDERS:
+            raise PageVerifyError("invalid_manifest", "fact.format_template has too many placeholders")
         if field_name != "value":
             raise PageVerifyError("invalid_manifest", "fact.format_template may only reference {value}")
         if conversion not in (None, "s", "r", "a"):
             raise PageVerifyError("invalid_manifest", "fact.format_template uses an unsupported conversion")
+        width_val = 0
+        prec_val = 0
         if format_spec:
             try:
                 nested = list(_FORMATTER.parse(format_spec))
@@ -493,15 +547,34 @@ def _validate_format_template_syntax(template: str) -> None:
                 raise PageVerifyError("invalid_manifest", "fact.format_template has invalid format_spec") from exc
             if any(nested_field is not None for _, nested_field, _, _ in nested):
                 raise PageVerifyError("invalid_manifest", "fact.format_template must not nest placeholders")
+            match = _FORMAT_SPEC_RE.fullmatch(format_spec)
+            if match is None:
+                raise PageVerifyError("invalid_manifest", "fact.format_template has unsupported format_spec")
+            raw_width = match.group("width")
+            raw_prec = match.group("precision")
+            if raw_width is not None:
+                width_val = int(raw_width)
+                if width_val > _MAX_FORMAT_WIDTH:
+                    raise PageVerifyError("invalid_manifest", "fact.format_template width exceeds maximum bound")
+            if raw_prec is not None:
+                prec_val = int(raw_prec)
+                if prec_val > _MAX_FORMAT_PRECISION:
+                    raise PageVerifyError("invalid_manifest", "fact.format_template precision exceeds maximum bound")
+        estimated_fields += max(width_val, prec_val + 8, 1)
+    if literal_len + estimated_fields > _MAX_FORMATTED_LEN:
+        raise PageVerifyError("invalid_manifest", "fact.format_template expansion exceeds maximum bound")
+    return placeholders
 
 
 def _validate_format_template(template: str, value_type: str) -> None:
     _validate_format_template_syntax(template)
     sample: Any = 0 if value_type in ("integer", "zero_or_positive") else "sample"
     try:
-        template.format(value=sample)
-    except (KeyError, ValueError, TypeError, IndexError, AttributeError) as exc:
+        rendered = template.format(value=sample)
+    except (KeyError, ValueError, TypeError, IndexError, AttributeError, MemoryError) as exc:
         raise PageVerifyError("invalid_manifest", "fact.format_template is invalid for fact value_type") from exc
+    if len(rendered) > _MAX_FORMATTED_LEN:
+        raise PageVerifyError("invalid_manifest", "fact.format_template expansion exceeds maximum bound")
 
 
 def parse_manifest(
@@ -530,71 +603,81 @@ def parse_manifest(
         assert isinstance(app, str) and isinstance(page, str) and isinstance(template, str) and isinstance(ready, str)
         if not page.startswith("/"):
             raise PageVerifyError("invalid_manifest", "canonical page must start with /")
-        page_budgets = _parse_budgets(entry.get("budgets"), required=False) if "budgets" in entry else None
-        raw_facts = entry.get("facts")
-        if not isinstance(raw_facts, list) or not raw_facts:
-            raise PageVerifyError("invalid_manifest", "page entry requires a non-empty facts list")
-        facts: list[FactExpectation] = []
-        for rf in raw_facts:
-            if not isinstance(rf, Mapping):
-                raise PageVerifyError("invalid_manifest", "each fact must be an object")
-            for key in ("row", "fact", "source_endpoint", "source_pointer", "row_selector", "cell_selector"):
-                if not isinstance(rf.get(key), str) or not str(rf.get(key)).strip():
-                    raise PageVerifyError("invalid_manifest", f"fact requires non-empty {key}")
-            vtype = str(rf.get("value_type", "text"))
-            if vtype not in _ALLOWED_VALUE_TYPES:
-                raise PageVerifyError("invalid_manifest", f"unsupported fact value_type {vtype}")
-            raw_enum = rf.get("enum_map", {})
-            if not isinstance(raw_enum, Mapping):
-                raise PageVerifyError("invalid_manifest", "fact.enum_map must be an object")
-            exp_status = rf.get("expected_status", 200)
-            if isinstance(exp_status, bool) or not isinstance(exp_status, int) or exp_status < 100 or exp_status > 599:
-                raise PageVerifyError("invalid_manifest", "fact.expected_status must be an HTTP status integer")
-            fmt = rf.get("format_template")
-            if fmt is not None:
-                if not isinstance(fmt, str):
-                    raise PageVerifyError("invalid_manifest", "fact.format_template must be a string")
-                _validate_format_template(fmt, vtype)
-            facts.append(
-                FactExpectation(
-                    row=str(rf["row"]),
-                    fact=str(rf["fact"]),
-                    source_endpoint=str(rf["source_endpoint"]),
-                    source_pointer=str(rf["source_pointer"]),
-                    row_selector=str(rf["row_selector"]),
-                    cell_selector=str(rf["cell_selector"]),
-                    value_type=vtype,
-                    enum_map=MappingProxyType({str(k): str(v) for k, v in raw_enum.items()}),
-                    allow_unknown=_require_bool(rf, "allow_unknown", default=False, label="fact"),
-                    freshness=_parse_freshness(rf.get("freshness")),
-                    format_template=fmt,
-                    expected_status=exp_status,
+        try:
+            page_budgets = _parse_budgets(entry.get("budgets"), required=False) if "budgets" in entry else None
+            raw_facts = entry.get("facts")
+            if not isinstance(raw_facts, list) or not raw_facts:
+                raise PageVerifyError("invalid_manifest", "page entry requires a non-empty facts list")
+            facts: list[FactExpectation] = []
+            for rf in raw_facts:
+                if not isinstance(rf, Mapping):
+                    raise PageVerifyError("invalid_manifest", "each fact must be an object")
+                raw_row = rf.get("row")
+                raw_fact = rf.get("fact")
+                row_coord = raw_row if isinstance(raw_row, str) and raw_row.strip() else None
+                fact_coord = raw_fact if isinstance(raw_fact, str) and raw_fact.strip() else None
+                try:
+                    for key in ("row", "fact", "source_endpoint", "source_pointer", "row_selector", "cell_selector"):
+                        if not isinstance(rf.get(key), str) or not str(rf.get(key)).strip():
+                            raise PageVerifyError("invalid_manifest", f"fact requires non-empty {key}")
+                    vtype = str(rf.get("value_type", "text"))
+                    if vtype not in _ALLOWED_VALUE_TYPES:
+                        raise PageVerifyError("invalid_manifest", f"unsupported fact value_type {vtype}")
+                    raw_enum = rf.get("enum_map", {})
+                    if not isinstance(raw_enum, Mapping):
+                        raise PageVerifyError("invalid_manifest", "fact.enum_map must be an object")
+                    exp_status = rf.get("expected_status", 200)
+                    if isinstance(exp_status, bool) or not isinstance(exp_status, int) or exp_status < 100 or exp_status > 599:
+                        raise PageVerifyError("invalid_manifest", "fact.expected_status must be an HTTP status integer")
+                    fmt = rf.get("format_template")
+                    if fmt is not None:
+                        if not isinstance(fmt, str):
+                            raise PageVerifyError("invalid_manifest", "fact.format_template must be a string")
+                        _validate_format_template(fmt, vtype)
+                    facts.append(
+                        FactExpectation(
+                            row=str(rf["row"]),
+                            fact=str(rf["fact"]),
+                            source_endpoint=str(rf["source_endpoint"]),
+                            source_pointer=str(rf["source_pointer"]),
+                            row_selector=str(rf["row_selector"]),
+                            cell_selector=str(rf["cell_selector"]),
+                            value_type=vtype,
+                            enum_map=MappingProxyType({str(k): str(v) for k, v in raw_enum.items()}),
+                            allow_unknown=_require_bool(rf, "allow_unknown", default=False, label="fact"),
+                            freshness=_parse_freshness(rf.get("freshness")),
+                            format_template=fmt,
+                            expected_status=exp_status,
+                        )
+                    )
+                except PageVerifyError as exc:
+                    raise _with_coords(exc, application=app, page=page, row=row_coord, fact=fact_coord) from exc
+            raw_fixtures = entry.get("source_fixtures", {})
+            if not isinstance(raw_fixtures, Mapping):
+                raise PageVerifyError("invalid_manifest", "source_fixtures must be an object")
+            raw_statuses = entry.get("expected_statuses", {})
+            if not isinstance(raw_statuses, Mapping):
+                raise PageVerifyError("invalid_manifest", "expected_statuses must be an object")
+            parsed_statuses: dict[str, int] = {}
+            for ep, code in raw_statuses.items():
+                if not isinstance(ep, str) or isinstance(code, bool) or not isinstance(code, int) or not 100 <= code <= 599:
+                    raise PageVerifyError("invalid_manifest", "expected_statuses must map endpoints to HTTP status ints")
+                parsed_statuses[ep] = code
+            specs.append(
+                PageFactSpec(
+                    application=app,
+                    page=page,
+                    template=template,
+                    ready_selector=ready,
+                    facts=tuple(facts),
+                    budgets=page_budgets,
+                    source_fixtures=MappingProxyType(dict(raw_fixtures)),
+                    expected_statuses=MappingProxyType(parsed_statuses),
+                    refresh=_parse_refresh(entry.get("refresh")),
                 )
             )
-        raw_fixtures = entry.get("source_fixtures", {})
-        if not isinstance(raw_fixtures, Mapping):
-            raise PageVerifyError("invalid_manifest", "source_fixtures must be an object")
-        raw_statuses = entry.get("expected_statuses", {})
-        if not isinstance(raw_statuses, Mapping):
-            raise PageVerifyError("invalid_manifest", "expected_statuses must be an object")
-        parsed_statuses: dict[str, int] = {}
-        for ep, code in raw_statuses.items():
-            if not isinstance(ep, str) or isinstance(code, bool) or not isinstance(code, int) or not 100 <= code <= 599:
-                raise PageVerifyError("invalid_manifest", "expected_statuses must map endpoints to HTTP status ints")
-            parsed_statuses[ep] = code
-        specs.append(
-            PageFactSpec(
-                application=app,
-                page=page,
-                template=template,
-                ready_selector=ready,
-                facts=tuple(facts),
-                budgets=page_budgets,
-                source_fixtures=MappingProxyType(dict(raw_fixtures)),
-                expected_statuses=MappingProxyType(parsed_statuses),
-                refresh=_parse_refresh(entry.get("refresh")),
-            )
-        )
+        except PageVerifyError as exc:
+            raise _with_coords(exc, application=app, page=page) from exc
     raw_cov = document.get("coverage", {})
     if not isinstance(raw_cov, Mapping):
         raise PageVerifyError("invalid_manifest", "coverage must be an object")
@@ -1747,9 +1830,29 @@ def _apply_format_template(template: str | None, value: Any) -> tuple[str | None
     if not template:
         return str(value), ""
     try:
-        _validate_format_template_syntax(template)
-        return template.format(value=value), ""
-    except (PageVerifyError, KeyError, ValueError, TypeError, IndexError, AttributeError):
+        placeholders = _validate_format_template_syntax(template)
+        if isinstance(value, bool):
+            val_len = 5
+        elif isinstance(value, int):
+            if value.bit_length() > 1024:
+                return None, "invalid_manifest"
+            val_len = max(1, value.bit_length())
+        elif isinstance(value, float):
+            if not math.isfinite(value):
+                return None, "invalid_manifest"
+            mag = int(math.log10(abs(value))) + 1 if abs(value) >= 1.0 else 1
+            val_len = max(len(str(value)), mag + _MAX_FORMAT_PRECISION + 3)
+        elif isinstance(value, str):
+            val_len = len(value)
+        else:
+            val_len = len(str(value))
+        if val_len > _MAX_FORMATTED_LEN or placeholders * val_len > _MAX_FORMATTED_LEN:
+            return None, "invalid_manifest"
+        rendered = template.format(value=value)
+        if len(rendered) > _MAX_FORMATTED_LEN:
+            return None, "invalid_manifest"
+        return rendered, ""
+    except (PageVerifyError, KeyError, ValueError, TypeError, IndexError, AttributeError, MemoryError):
         return None, "invalid_manifest"
 
 
@@ -2240,10 +2343,10 @@ def run_pages(
             )
     except PageVerifyError as exc:
         gap = _page_check(
-            application="pages",
-            page="/",
-            row="_setup",
-            fact="_contract",
+            application=exc.application or "pages",
+            page=exc.page or "/",
+            row=exc.row or "_setup",
+            fact=exc.fact or "_contract",
             outcome="unobserved" if exc.reason_code == "missing_budget" else "failed",
             status=None,
             elapsed_s=0.0,
