@@ -84,7 +84,12 @@ def test_package_codex_cto_requires_opt_in_and_runs_only_with_the_fenced_lease(t
     from lu_machinery.orchestration.issue_stream_audit import load_registry
     from lu_machinery.session_supervisor.remote import RemoteEpicClient
     from tests.lib.test_launcher_driver_scope import scope_sandbox
-    from tests.lib.test_start_cto_wrappers import _workspace_binding, _workspace_roots
+    from tests.lib.test_start_cto_wrappers import (
+        _install_host_cto_designation,
+        _workspace_binding,
+        _workspace_roots,
+        _write_cto_designation_record,
+    )
 
     workspace, state, primary = _workspace_roots(tmp_path)
     runtime = tmp_path / "installed"
@@ -92,8 +97,11 @@ def test_package_codex_cto_requires_opt_in_and_runs_only_with_the_fenced_lease(t
     scope = scope_sandbox(runtime, tmp_path)
     package = runtime / "lu_machinery"
     launcher = package / "start-codex-cto.sh"
-    role = tmp_path / "role.txt"
+    cfg = tmp_path / "cto-cfg"
+    cfg.mkdir(mode=0o700)
+    role = cfg / "CTO-ROLE-PROMPT.txt"
     role.write_text("Test CTO role marker.\n")
+    role.chmod(0o600)
     tracker = tmp_path / "tracker-fixture"
     tracker.write_text(
         "#!/bin/sh\n"
@@ -228,11 +236,20 @@ print("NATIVE_CTO_STARTED")
 
     env = launcher_environment(scope, tmp_path=tmp_path, LC_WORKSPACE_ROOT=str(workspace))
     (Path(env["HOME"]) / ".codex").mkdir(mode=0o700)
+    _install_host_cto_designation(
+        home=Path(env["HOME"]), workspace=workspace, cfg=cfg,
+        launcher=package / "start-claude-cto.sh", codex_launcher=launcher,
+        codex_enabled="1", account_a=tmp_path / "account-a",
+        provider="codex", account="sub", role_text="Test CTO role marker.\n",
+    )
     store = SessionStreamStore(SessionStreamDatabase(state / "test-monitor.sqlite"))
     with epics_monitor_stub(store) as monitor:
         env["LU_MONITOR_LOOPBACK"] = monitor
         env["DELEGATE_MONITOR_API"] = monitor
         layout = _workspace_binding(tmp_path, state, primary, env)
+        site = layout.python.parent.parent / f"lib/python{sys.version_info.major}.{sys.version_info.minor}/site-packages"
+        (site / "lu_machinery").unlink()
+        (site / "lu_machinery").symlink_to(package, target_is_directory=True)
 
         def launch(*extra: str, **overrides: str):
             return subprocess.run([str(launcher), "--account", "sub", "--role-file", str(role), *extra],
@@ -272,6 +289,25 @@ print("NATIVE_CTO_STARTED")
             supervisor.close_driver(role=LaunchRole.DRIVER, lease=claude_lease)
         refused = launch(CTO_START_EXPECTED_RECEIPT="d" * 64)
         assert refused.returncode == 1 and "CTO_ROLLOVER_RECEIPT_MISMATCH" in refused.stderr, refused
+        # Stale expected revision, substituted role file, or pending_transfer without packet refuse before claim.
+        refused = launch(CTO_START_EXPECTED_REVISION="99")
+        assert refused.returncode == 4 and "CTO_DESIGNATION_REVISION_CHANGED" in refused.stderr, refused
+        other_role = tmp_path / "other-role.txt"
+        other_role.write_text("Test CTO role marker.\n")
+        other_role.chmod(0o600)
+        refused_role = subprocess.run(
+            [str(launcher), "--account", "sub", "--role-file", str(other_role)],
+            cwd=workspace, env=env, capture_output=True, text=True, check=False, timeout=60,
+        )
+        assert refused_role.returncode == 4 and "CTO_DESIGNATION_ROLE_MISMATCH" in refused_role.stderr, refused_role
+        _write_cto_designation_record(
+            cfg, provider="codex", account="sub", revision=2, state="pending_transfer",
+            source_provider="claude", source_account="a", source_model="claude-opus-5-5",
+            confirmed_generation=None,
+        )
+        refused_pending = launch()
+        assert refused_pending.returncode == 1 and "CTO_ROLLOVER_TRANSFER_REQUIRED" in refused_pending.stderr, refused_pending
+        _write_cto_designation_record(cfg, provider="codex", account="sub", revision=1, state="confirmed")
         projection = store.lease_projection(stream_id)
         assert projection is not None and projection[0].generation == claude_lease.generation and projection[1] == "released"
         started = launch(CLAUDE_NON_INTERACTIVE="1", LEARN_UKRAINIAN_PIPELINE="1", GEMINI_SESSION="1", GROK_AGENT="1",
@@ -294,17 +330,52 @@ def test_codex_cto_inventory_refuses_a_relative_executable(tmp_path: Path, monke
         _app_server_inventory("codex", tmp_path, [])
 
 
-@pytest.mark.parametrize("role_change", ["none", "before-preflight", "before-exec", "watcher-preflight"])
+@pytest.mark.parametrize(
+    "role_change",
+    [
+        "none", "before-preflight", "before-exec", "watcher-preflight",
+        "designation-revision-changed", "designation-switched-claude", "designation-pending-transfer",
+    ],
+)
 def test_codex_cto_successor_replays_package_intent_or_refuses_role_drift(tmp_path: Path, role_change: str) -> None:
-    """Defect class: restart picks the checkout wrapper or loses its preflight role fence."""
-    workspace = tmp_path / "workspace"
-    workspace.mkdir()
-    home = tmp_path / "codex-home"
-    home.mkdir(mode=0o700)
-    role = tmp_path / "role.txt"
+    """Defect class: restart picks the checkout wrapper or loses its preflight role or designation fence."""
+    from tests.lib.test_start_cto_wrappers import (
+        _install_host_cto_designation,
+        _workspace_binding,
+        _workspace_roots,
+        _write_cto_designation_record,
+    )
+
+    workspace, state, primary = _workspace_roots(tmp_path)
+    cfg = tmp_path / "cto-cfg"
+    cfg.mkdir(mode=0o700)
+    role = cfg / "CTO-ROLE-PROMPT.txt"
     role.write_text("Exact role text.\n")
+    role.chmod(0o600)
     wrapper = machinery_path("start-codex-cto.sh")
     args = ["--account", "sub", "--role-file", str(role)]
+    env = launcher_environment(tmp_path=tmp_path, LC_WORKSPACE_ROOT=str(workspace))
+    layout = _workspace_binding(tmp_path, state, primary, env)
+    home = Path(env["HOME"])
+    codex_home = home / ".codex"
+    codex_home.mkdir(mode=0o700, exist_ok=True)
+    account_a = tmp_path / "account-a"
+    account_a.mkdir(mode=0o700)
+    _, des = _install_host_cto_designation(
+        home=home, workspace=workspace, cfg=cfg,
+        launcher=machinery_path("start-claude-cto.sh"), codex_launcher=wrapper,
+        codex_enabled="1", account_a=account_a,
+        provider="codex", account="sub", role_text="Exact role text.\n",
+    )
+    des_file = cfg / "cto-designation.v1.json"
+    rev2_codex = json.dumps(_write_cto_designation_record(cfg, provider="codex", account="sub", revision=2, state="confirmed"))
+    rev2_claude = json.dumps(_write_cto_designation_record(cfg, provider="claude", account="a", revision=2, state="confirmed"))
+    rev2_pending = json.dumps(_write_cto_designation_record(
+        cfg, provider="codex", account="sub", revision=2, state="pending_transfer",
+        source_provider="claude", source_account="a", source_model="claude-opus-5-5",
+        confirmed_generation=None,
+    ))
+    _write_cto_designation_record(cfg, provider="codex", account="sub", revision=1, state="confirmed")
     script = r'''
 set -euo pipefail
 source "$1"
@@ -317,14 +388,26 @@ LC_DRIVER_ORIGINAL_ARGS=("${@:4}")
 LC_CTO_REPLAY_SIGNATURE="$(session_supervisor_codex_cto_signature)"
 launcher_codex_cto_workspace_check() { :; }
 launcher_codex_cto_verify_native() { :; }
-if [ "$3" = watcher-preflight ]; then
-  unset LC_CODEX_CTO LC_DRIVER_ORIGINAL_ARGS
-  LC_CTO_ACCOUNT="$5"
-  LC_CTO_ROLE_FILE="$7"
-  printf 'changed\n' > "$7"
-elif [ "$3" = before-preflight ]; then
-  printf 'changed\n' > "$7"
-fi
+case "$3" in
+  watcher-preflight)
+    unset LC_CODEX_CTO LC_DRIVER_ORIGINAL_ARGS
+    LC_CTO_ACCOUNT="$5"
+    LC_CTO_ROLE_FILE="$7"
+    printf 'changed\n' > "$7"
+    ;;
+  before-preflight)
+    printf 'changed\n' > "$7"
+    ;;
+  designation-revision-changed)
+    printf '%s\n' "$TEST_REV2_CODEX" > "$TEST_DES_FILE" && chmod 600 "$TEST_DES_FILE"
+    ;;
+  designation-switched-claude)
+    printf '%s\n' "$TEST_REV2_CLAUDE" > "$TEST_DES_FILE" && chmod 600 "$TEST_DES_FILE"
+    ;;
+  designation-pending-transfer)
+    printf '%s\n' "$TEST_REV2_PENDING" > "$TEST_DES_FILE" && chmod 600 "$TEST_DES_FILE"
+    ;;
+esac
 session_supervisor_preflight_successor
 if [ "$3" = before-exec ]; then printf 'changed\n' > "$7"; fi
 LC_DRIVER_LEASE_CLOSED=1
@@ -334,8 +417,16 @@ SESSION_STREAM_GENERATION=2
 exec() { printf '%s\0' "$@"; exit 0; }
 session_supervisor_exec_successor
 '''
-    env = launcher_environment(tmp_path=tmp_path, LC_WORKSPACE_ROOT=str(workspace),
-                               LU_PYTHON=sys.executable, CODEX_HOME=str(home))
+    env.update(
+        LU_PYTHON=str(layout.python),
+        CODEX_HOME=str(codex_home),
+        CTO_DESIGNATION_REVISION=str(des["revision"]),
+        CTO_DESIGNATION_DIGEST=str(des["designation_digest"]),
+        TEST_DES_FILE=str(des_file),
+        TEST_REV2_CODEX=rev2_codex,
+        TEST_REV2_CLAUDE=rev2_claude,
+        TEST_REV2_PENDING=rev2_pending,
+    )
     result = subprocess.run(["bash", "-c", script, str(wrapper), str(machinery_path("lib/launcher_core.sh")),
                              str(machinery_path("lib/session_supervisor.sh")), role_change, *args],
                             cwd=workspace, env=env, capture_output=True, check=False, timeout=30)

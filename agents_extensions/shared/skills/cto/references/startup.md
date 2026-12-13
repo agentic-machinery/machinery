@@ -1,15 +1,26 @@
 # Startup
 
-Confirm the host launcher, selected provider and account. `lu-start-cto [a|b] [--here]`
-selects Claude by default. Once authorized on this host, `lu-start-cto --provider codex`
-selects native Codex with GPT-6.3 Astra, high effort and Code Mode. If launched another
-way, write the handoff, record a [ledger](learning.md) item and relaunch or request relaunch
-through that launcher. Refer to the host launcher in messages and handoffs so account choice
-is preserved. Before dispatch, load the served core and task:driver rules via
-`/api/rules?scope=core&format=markdown` and `/api/rules?scope=task:driver&format=markdown`
-(offline: `_load-via-api.md`) and `model-assignment.md` from the installed shared rules.
-Use the launcher-exported `$LEARN_UKRAINIAN_PYTHON` and session scratch.
-Before relying on a provider for a start or handoff, run `"$LEARN_UKRAINIAN_PYTHON" -IB -m lu_machinery.orchestration.cto_start_probe --provider codex` (or `--provider claude`) in the configured host launch environment. The JSON verdict covers read-only startup checks. Exit 0 means ready, 3 means a check could not establish readiness, and 2 means invalid usage.
+Confirm the host launcher, approved designation (`cto-designation.v1.json`), selected provider
+and account. `lu-start-cto [--here]` resolves the one operator-approved next CTO through the
+package resolver with no implicit provider default; passing `--provider claude|codex`, `a|b` or
+`--recover` asserts that designation and fails closed on mismatch. No start edits legacy
+`cto-provider` or `claude-account` files; changing the next CTO uses the operator-authorized
+`cto-designation-set` compare-and-swap writer against the current revision and live stream
+generation/lease digest. If launched another way, write the handoff, record a
+[ledger](learning.md) item and relaunch or request relaunch through `lu-start-cto`. Refer to the
+host launcher in messages and handoffs so the approved designation is preserved. Before
+dispatch, load the served core and task:driver rules via `/api/rules?scope=core&format=markdown`
+and `/api/rules?scope=task:driver&format=markdown` (offline: `_load-via-api.md`) and
+`model-assignment.md` from the installed shared rules. Use the launcher-exported
+`$LEARN_UKRAINIAN_PYTHON`, configured absolute `$LU_DRIVER_STATE_CLI` and session scratch.
+Before relying on a provider for a start or handoff, run
+`"$LEARN_UKRAINIAN_PYTHON" -IB -m lu_machinery.orchestration.cto_start_probe --provider codex`
+(or `--provider claude`, or `--mode capability --account <label>` to inspect read-only candidate
+capability without authorizing launch) in the configured host launch environment. The JSON
+verdict distinguishes `capability_ready`, `start_permitted` and `exit_permitted`, binds
+interpreter, release, workspace, target tuple and revision, and bounds execution at 15 seconds.
+Exit 0 means ready for the requested mode, 3 means a check refused readiness, and 2 means
+invalid usage.
 For Codex, require the verified SessionStart banner, official native ID, trusted
 `native_codex_cto` profile and current stream lease. Stop on gate or hydration refusal.
 

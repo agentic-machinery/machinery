@@ -28,10 +28,57 @@ from tests.orchestration.test_thread_handoff import sample_snapshot
 REPO = Path(__file__).resolve().parents[2]
 
 
+def _render_cto_host_fixture(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    codex_enabled: str = "1",
+    codex_account: str = "sub",
+) -> tuple[Path, Path, Path, Path, Path]:
+    """Create a host-bound rendered lu-start-cto wrapper, accounts, workspace and role file."""
+    home = tmp_path / "home"
+    bindir = home / ".local/bin"
+    bindir.mkdir(parents=True, exist_ok=True)
+    workspace = tmp_path / "cto-workspace"
+    cfg = tmp_path / "cto-cfg"
+    acct_a = tmp_path / "claude-a"
+    acct_b = tmp_path / "claude-b"
+    codex_home = home / ".codex"
+    for directory in (workspace, cfg, acct_a, acct_b, codex_home):
+        directory.mkdir(mode=0o700, exist_ok=True)
+    role = cfg / "CTO-ROLE-PROMPT.txt"
+    role.write_text("You are the operator-appointed CTO AND cross-epic lead.\n")
+    role.chmod(0o600)
+    profile = tmp_path / "selector.sh"
+    profile.write_text("LU_FLEET_REPO_SELECTOR_FILE=/fixture/selector.yaml\n")
+    source = machinery_path("lib/lu-start-cto.workspace.sh").read_text()
+    for key, value in {
+        "REPO": str(workspace),
+        "CFG": str(cfg),
+        "LAUNCHER": str(machinery_path("start-claude-cto.sh")),
+        "CODEX_LAUNCHER": str(machinery_path("start-codex-cto.sh")),
+        "CODEX_ENABLED": codex_enabled,
+        "CODEX_ACCOUNT": codex_account,
+        "SELECTOR_PROFILE": str(profile),
+        "MODEL": "claude-opus-5-5",
+        "EFFORT": "high",
+        "KICK": "kick",
+        "ACCOUNT_A": str(acct_a),
+        "ACCOUNT_B": str(acct_b),
+    }.items():
+        source = source.replace("@" + key + "@", shlex.quote(value))
+    wrapper = bindir / "lu-start-cto"
+    wrapper.write_text(source)
+    wrapper.chmod(0o755)
+    monkeypatch.setenv("HOME", str(home))
+    return home, workspace, cfg, acct_a, acct_b
+
+
 def test_directed_cto_round_trip_binds_each_provider_and_rejects_receipt_drift(tmp_path, monkeypatch, capsys):
-    """Defect classes: stale CTO transfers and recovery against the wrong checkout."""
+    """Defect classes: stale CTO transfers, unbound designations, lost cancel recovery and wrong checkout."""
     gather_git = th.gather_git_state
     _rollover_fixture(monkeypatch)
+    _home, workspace, cfg, acct_a, _acct_b = _render_cto_host_fixture(tmp_path, monkeypatch)
     primary, product = tmp_path / "primary", tmp_path / "product"
     for checkout in (primary, product):
         checkout.mkdir()
@@ -51,6 +98,11 @@ def test_directed_cto_round_trip_binds_each_provider_and_rejects_receipt_drift(t
     monkeypatch.setenv("SESSION_SEAT", "cto")
     monkeypatch.setenv("SESSION_EPIC", "epics")
     monkeypatch.delenv("LEARN_UKRAINIAN_DISPATCH_TASK_ID", raising=False)
+    monkeypatch.delenv("CTO_DESIGNATION_REVISION", raising=False)
+    monkeypatch.delenv("CTO_DESIGNATION_DIGEST", raising=False)
+    monkeypatch.delenv("CTO_DESIGNATION_ROLE_SHA256", raising=False)
+    monkeypatch.delenv("CLAUDE_CONFIG_DIR", raising=False)
+    monkeypatch.delenv("CODEX_HOME", raising=False)
 
     def native_identity(payload, event):
         assert event == payload["hook_event_name"] == "PreToolUse"
@@ -73,9 +125,16 @@ def test_directed_cto_round_trip_binds_each_provider_and_rejects_receipt_drift(t
             monkeypatch.setenv(f"SESSION_STREAM_{key}", value)
         monkeypatch.setenv("SESSION_HANDOFF_AGENT", slot)
         monkeypatch.setenv("LEARN_UKRAINIAN_SESSION_ID", thread)
+        if provider == "claude":
+            monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(acct_a))
+            monkeypatch.delenv("CODEX_HOME", raising=False)
+        else:
+            monkeypatch.delenv("CLAUDE_CONFIG_DIR", raising=False)
+            monkeypatch.setenv("CODEX_HOME", str(_home / ".codex"))
         monitor.update({
             "state": "active", "lease_digest": lease_digest(lease_from_environment()),
             "expires_at": "2026-11-03T12:00:00Z", "stream_id": stream, "generation": generation,
+            "holder": {"agent": provider, "harness": harness, "task_id": f"launcher-{provider}-cto"},
         })
         th.write_json_atomic(tmp_path / th.default_thread_lease_path(slot), {
             "state": "held", "owner_thread_id": thread, "agent": slot, "generation": generation,
@@ -91,12 +150,37 @@ def test_directed_cto_round_trip_binds_each_provider_and_rejects_receipt_drift(t
             *args, rc=rc,
         )
 
-    def prepare(generation, source, target, predecessor):
+    def tuple_for(provider):
+        return ("claude", "a", "claude-opus-5-5", "high") if provider == "claude" else ("codex", "sub", "gpt-6.3-astra", "high")
+
+    def cas_to(target_provider, source_provider, generation, expected_rev, *, rollback=False):
+        tp, ta, tm, te = tuple_for(target_provider)
+        sp, sa, sm, se = tuple_for(source_provider)
+        args = [
+            "cto-designation-set",
+            "--provider", tp, "--account", ta, "--model", tm, "--effort", te,
+            "--approval-ref", f"op-rev-{expected_rev + 1}",
+            "--source-generation", str(generation),
+            "--source-lease-digest", monitor["lease_digest"],
+            "--expected-revision", str(expected_rev),
+        ]
+        if rollback:
+            args.append("--rollback")
+        else:
+            args.extend(["--source-provider", sp, "--source-account", sa, "--source-model", sm, "--source-effort", se])
+        return invoke(*args)
+
+    def prepare(generation, source, target, predecessor, designation):
         select(source, predecessor, generation)
         note.update(
             id=f"C-{generation}", created_utc="2026-11-02T20:22:30Z",
-            statement=f"1. Reconcile C-201.\nHandoff token: keeper-{generation}\n"
-            f"Predecessor thread: {predecessor}\nStream generation: {generation}\nDestination provider: {target}\n",
+            statement=(
+                f"1. Reconcile C-201.\nHandoff token: keeper-{generation}\n"
+                f"Predecessor thread: {predecessor}\nStream generation: {generation}\n"
+                f"Destination provider: {target}\n"
+                f"Designation revision: {designation['revision']}\n"
+                f"Target digest: {designation['tuple_digest']}\n"
+            ),
         )
         return invoke(
             "prepare", "--agent", f"{source}-epics", "--active-thread-id", predecessor,
@@ -107,25 +191,43 @@ def test_directed_cto_round_trip_binds_each_provider_and_rejects_receipt_drift(t
         return ("--agent", prepared["agent"], "--lineage-id", prepared["lineage_id"],
                 "--rollover-id", prepared["rollover_id"])
 
+    # Bootstrap designation from active Claude incumbent (generation 1).
+    select("claude", "claude-first", 1)
+    des = invoke(
+        "cto-designation-set", "--bootstrap",
+        "--provider", "claude", "--account", "a", "--model", "claude-opus-5-5", "--effort", "high",
+        "--approval-ref", "op-bootstrap-1",
+        "--source-generation", "1", "--source-lease-digest", monitor["lease_digest"],
+    )
+    assert des["revision"] == 1 and des["state"] == "confirmed"
+
     paths = []
     for generation, source, target, predecessor, successor in (
         (1, "claude", "codex", "claude-first", "codex-next"),
         (2, "codex", "claude", "codex-next", "claude-return"),
     ):
-        prepared = prepare(generation, source, target, predecessor)
+        select(source, predecessor, generation)
+        des = cas_to(target, source, generation, des["revision"])
+        assert des["state"] == "pending_transfer"
+        # Crash in gap before prepare blocks blind cold start for the target.
+        assert detect(target, rc=2)["error_code"] == "CTO_ROLLOVER_TRANSFER_REQUIRED"
+        prepared = prepare(generation, source, target, predecessor, des)
         packet = tmp_path / prepared["state_file"]
         paths.append(packet)
         pending = packet.read_bytes()
-        assert detect(source, rc=2)["error_code"] == "CTO_ROLLOVER_WRONG_DESTINATION"
+        assert detect(source, rc=2)["error_code"] == "CTO_DESIGNATION_PROVIDER_MISMATCH"
         receipt = detect(target)["cto_receipt"]
         assert detect(target, "--current-thread-id", successor, rc=2)["error_code"] == "CTO_ROLLOVER_RECEIPT_MISMATCH"
         monkeypatch.setenv(th.CTO_ROLLOVER_RECEIPT_ENV, receipt)
+        monkeypatch.setenv("CTO_DESIGNATION_REVISION", str(des["revision"]))
+        monkeypatch.setenv("CTO_DESIGNATION_DIGEST", des["designation_digest"])
+        select(target, successor, generation + 1)
         start = SimpleNamespace(
-            detect=True, repo_root=str(tmp_path), agent=f"{target}-epics",
+            detect=True, repo_root=str(tmp_path), project_dir=str(workspace), agent=f"{target}-epics",
             session_id=successor, stream=stream, cto_target=target, task_family="",
+            observed_model=des["model"],
         )
         assert gate.phase_rollover_detect(start)["detect_status"] == "directed"
-        select(target, successor, generation + 1)
         packet_args = packet_args_for(prepared)
         advance = ("advance-cto", *packet_args, "--thread-id", successor)
         assert invoke(*advance, "--confirm", rc=2)["error_code"] == "CTO_ROLLOVER_RESUME_REQUIRED"
@@ -148,12 +250,41 @@ def test_directed_cto_round_trip_binds_each_provider_and_rejects_receipt_drift(t
         assert invoke(*cancel, rc=2)["error_code"] == "CTO_ROLLOVER_ALREADY_BOUND"
         assert invoke(*advance, "--confirm")["status"] == "started"
         assert packet.read_bytes() == confirmed
+        # Confirming promoted the designation to confirmed at the new generation.
+        des = invoke("cto-designation-show")
+        assert des["state"] == "confirmed" and des["confirmed_generation"] == generation + 1
+        monkeypatch.delenv("CTO_DESIGNATION_REVISION", raising=False)
+        monkeypatch.delenv("CTO_DESIGNATION_DIGEST", raising=False)
     assert paths[0] != paths[1]
     assert [th.load_state(path)["replacement"]["status"] for path in paths] == ["started", "started"]
 
+    # Same-seat rotation after confirmation succeeds without changing revision or depending on original source gen.
+    select("claude", "claude-return", 3)
+    same_seat = prepare(3, "claude", "claude", "claude-return", des)
+    same_receipt = detect("claude")["cto_receipt"]
+    monkeypatch.setenv(th.CTO_ROLLOVER_RECEIPT_ENV, same_receipt)
+    select("claude", "claude-same-next", 4)
+    same_args = packet_args_for(same_seat)
+    assert invoke("advance-cto", *same_args, "--thread-id", "claude-same-next")["status"] == "resumed"
+    assert invoke("advance-cto", *same_args, "--thread-id", "claude-same-next", "--confirm")["status"] == "started"
+    assert invoke("cto-designation-show")["revision"] == des["revision"]
+
+    # Both directed cancellations + lost-response reconcile without changing note + rollback CAS at higher revision.
     for generation, source, target in ((4, "claude", "codex"), (6, "codex", "claude")):
+        if des["provider"] != source:
+            select(des["provider"], f"{des['provider']}-setup-{generation}", generation - 1)
+            des = cas_to(source, des["provider"], generation - 1, des["revision"])
+            prep_setup = prepare(generation - 1, "claude", source, f"claude-setup-{generation}", des)
+            monkeypatch.setenv(th.CTO_ROLLOVER_RECEIPT_ENV, detect(source)["cto_receipt"])
+            select(source, f"{source}-before-cancel", generation)
+            s_args = packet_args_for(prep_setup)
+            assert invoke("advance-cto", *s_args, "--thread-id", f"{source}-before-cancel")["status"] == "resumed"
+            assert invoke("advance-cto", *s_args, "--thread-id", f"{source}-before-cancel", "--confirm")["status"] == "started"
+            des = invoke("cto-designation-show")
         predecessor, successor = f"{source}-before-cancel", f"{source}-after-cancel"
-        prepared = prepare(generation, source, target, predecessor)
+        select(source, predecessor, generation)
+        des = cas_to(target, source, generation, des["revision"])
+        prepared = prepare(generation, source, target, predecessor, des)
         packet = tmp_path / prepared["state_file"]
         pending = packet.read_bytes()
         replacement = th.load_state(packet)["replacement"]
@@ -188,14 +319,29 @@ def test_directed_cto_round_trip_binds_each_provider_and_rejects_receipt_drift(t
             "error_code"
         ] == "CTO_ROLLOVER_WRONG_DESTINATION"
 
+        # Reconcile a lost cancel response BEFORE designation rollback without changing the note.
+        reconciled = detect(source, "--reconcile-cancelled")
+        assert reconciled["cto_cancelled"] is True
+        assert reconciled["original_transfer_receipt"] == old_receipt
+        assert reconciled["cto_receipt"] != old_receipt
+        # Before rollback CAS, launching source is refused because designation still names target.
+        assert detect(source, rc=2)["error_code"] == "CTO_DESIGNATION_PROVIDER_MISMATCH"
+
+        # Rollback CAS requires a higher approved revision and exact source evidence.
+        des = cas_to(source, target, generation, des["revision"], rollback=True)
+        assert des["state"] == "confirmed" and des["provider"] == source
+
         detected = detect(source)
         assert detected["rollover_id"] == prepared["rollover_id"]
-        assert detected["cto_receipt"] != old_receipt
+        assert detected["cto_receipt"] == reconciled["cto_receipt"]
         monkeypatch.setenv(th.CTO_ROLLOVER_RECEIPT_ENV, detected["cto_receipt"])
+        monkeypatch.setenv("CTO_DESIGNATION_REVISION", str(des["revision"]))
+        monkeypatch.setenv("CTO_DESIGNATION_DIGEST", des["designation_digest"])
         select(source, successor, generation + 1)
         start = gate.phase_rollover_detect(SimpleNamespace(
-            detect=True, repo_root=str(tmp_path), agent=f"{source}-epics",
+            detect=True, repo_root=str(tmp_path), project_dir=str(workspace), agent=f"{source}-epics",
             session_id=successor, stream=stream, cto_target=source, task_family="",
+            observed_model=des["model"],
         ))
         assert start["detect_status"] == "directed"
         assert "bootstrap-replacement" in start["context"] and "confirm-replacement" in start["context"]
@@ -203,6 +349,292 @@ def test_directed_cto_round_trip_binds_each_provider_and_rejects_receipt_drift(t
         assert invoke("confirm-replacement", *packet_args)["status"] == "started"
         final = th.load_state(packet)["replacement"]
         assert final["thread_id"] == successor and final["cto_cancellation"] == cancelled["receipt"]
+        monkeypatch.delenv("CTO_DESIGNATION_REVISION", raising=False)
+        monkeypatch.delenv("CTO_DESIGNATION_DIGEST", raising=False)
+    assert not (cfg / "cto-provider").exists() and not (cfg / "claude-account").exists()
+
+
+def test_cto_designation_cas_security_concurrency_and_lock_discipline(tmp_path, monkeypatch):
+    """Defect classes: concurrent CAS races, symlink/mode/schema/stale-gen tampering, and start.lock inversion."""
+    import concurrent.futures
+    import fcntl
+
+    _rollover_fixture(monkeypatch)
+    _home, _workspace, cfg, _acct_a, _acct_b = _render_cto_host_fixture(tmp_path, monkeypatch)
+    monkeypatch.setattr(th, "shared_state_root", lambda: tmp_path)
+    stream = th.cto_rollover_stream()
+    lease_dig = "a" * 64
+    monitor = {
+        "state": "active",
+        "stream_id": stream,
+        "generation": 10,
+        "lease_digest": lease_dig,
+        "expires_at": "2026-11-03T12:00:00Z",
+        "holder": {"agent": "claude", "harness": "claude-code", "task_id": "launcher-claude-driver"},
+    }
+    monkeypatch.setattr(RemoteEpicClient, "stream", lambda self, key, **_: {"lease": monitor} if key == stream else {})
+
+    # Corrupt legacy claude-account blocks bootstrap (never defaults to a).
+    (cfg / "claude-account").write_text("corrupt-account\n")
+    with pytest.raises(ValueError, match="CTO_DESIGNATION_LEGACY_ACCOUNT_INVALID"):
+        th.set_cto_designation(
+            state_root=tmp_path, provider="claude", account="a", model="claude-opus-5-5", effort="high",
+            approval_ref="op-boot", source_generation=10, source_lease_digest=lease_dig, bootstrap=True,
+        )
+    (cfg / "claude-account").unlink()
+
+    # Symlink at cto-designation.v1.json refuses bootstrap.
+    target_file = tmp_path / "outside.json"
+    target_file.write_text("{}")
+    des_path = cfg / "cto-designation.v1.json"
+    des_path.symlink_to(target_file)
+    with pytest.raises(ValueError, match="CTO_DESIGNATION_UNSAFE_FILE"):
+        th.set_cto_designation(
+            state_root=tmp_path, provider="claude", account="a", model="claude-opus-5-5", effort="high",
+            approval_ref="op-boot", source_generation=10, source_lease_digest=lease_dig, bootstrap=True,
+        )
+    des_path.unlink()
+
+    # Concurrent bootstrap writers yield exactly one success.
+    def do_bootstrap(idx: int) -> str:
+        try:
+            rec = th.set_cto_designation(
+                state_root=tmp_path, provider="claude", account="a", model="claude-opus-5-5", effort="high",
+                approval_ref=f"op-boot-{idx}", source_generation=10, source_lease_digest=lease_dig, bootstrap=True,
+            )
+            return f"ok:{rec['revision']}"
+        except ValueError as exc:
+            return f"err:{exc}"
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+        outcomes = sorted(pool.map(do_bootstrap, [1, 2]))
+    assert outcomes == ["err:CTO_DESIGNATION_ALREADY_EXISTS", "ok:1"]
+    assert des_path.stat().st_mode & 0o777 == 0o600
+
+    # Live CAS MUST NOT require start.lock (incumbent holds lifetime start.lock!).
+    with open(cfg / "start.lock", "a+") as held_start_lock:
+        fcntl.flock(held_start_lock, fcntl.LOCK_EX)
+
+        # Stale generation / bad approval / uncataloged model / bad effort / duplicate change all refuse.
+        with pytest.raises(ValueError, match="CTO_DESIGNATION_STALE_GENERATION"):
+            th.set_cto_designation(
+                state_root=tmp_path, provider="codex", account="sub", model="gpt-6.3-astra", effort="high",
+                approval_ref="op-2", source_generation=9, source_lease_digest=lease_dig, expected_revision=1,
+                source_provider="claude", source_account="a", source_model="claude-opus-5-5", source_effort="high",
+            )
+        with pytest.raises(ValueError, match="CTO_DESIGNATION_MODEL_INVALID"):
+            th.set_cto_designation(
+                state_root=tmp_path, provider="claude", account="b", model="claude-sonnet-5-5", effort="high",
+                approval_ref="op-2", source_generation=10, source_lease_digest=lease_dig, expected_revision=1,
+                source_provider="claude", source_account="a", source_model="claude-opus-5-5", source_effort="high",
+            )
+        with pytest.raises(ValueError, match="CTO_DESIGNATION_EFFORT_INVALID"):
+            th.set_cto_designation(
+                state_root=tmp_path, provider="codex", account="sub", model="gpt-6.3-astra", effort="medium",
+                approval_ref="op-2", source_generation=10, source_lease_digest=lease_dig, expected_revision=1,
+                source_provider="claude", source_account="a", source_model="claude-opus-5-5", source_effort="high",
+            )
+        with pytest.raises(ValueError, match="CTO_DESIGNATION_UNCHANGED"):
+            th.set_cto_designation(
+                state_root=tmp_path, provider="claude", account="a", model="claude-opus-5-5", effort="high",
+                approval_ref="op-2", source_generation=10, source_lease_digest=lease_dig, expected_revision=1,
+                source_provider="claude", source_account="a", source_model="claude-opus-5-5", source_effort="high",
+            )
+
+        # Two concurrent CAS writers at expected_revision=1 yield exactly one success (even with start.lock held!).
+        def do_cas(idx: int) -> str:
+            try:
+                rec = th.set_cto_designation(
+                    state_root=tmp_path, provider="codex", account="sub", model="gpt-6.3-astra", effort="high",
+                    approval_ref=f"op-cas-{idx}", source_generation=10, source_lease_digest=lease_dig,
+                    expected_revision=1, source_provider="claude", source_account="a",
+                    source_model="claude-opus-5-5", source_effort="high",
+                )
+                return f"ok:{rec['revision']}"
+            except ValueError as exc:
+                return f"err:{exc}"
+
+        with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+            cas_outcomes = sorted(pool.map(do_cas, [1, 2]))
+        assert cas_outcomes == ["err:CTO_DESIGNATION_STALE_REVISION", "ok:2"]
+
+        # Second change during pending_transfer refuses.
+        with pytest.raises(ValueError, match="CTO_DESIGNATION_TRANSFER_IN_PROGRESS"):
+            th.set_cto_designation(
+                state_root=tmp_path, provider="claude", account="b", model="claude-opus-5-5", effort="high",
+                approval_ref="op-3", source_generation=10, source_lease_digest=lease_dig, expected_revision=2,
+                source_provider="codex", source_account="sub", source_model="gpt-6.3-astra", source_effort="high",
+            )
+
+        # Absent-seat rollback refuses while start.lock is held, succeeds once start.lock is released.
+        monitor["state"] = "released"
+        with pytest.raises(ValueError, match="CTO_DESIGNATION_START_IN_PROGRESS"):
+            th.set_cto_designation(
+                state_root=tmp_path, provider="claude", account="a", model="claude-opus-5-5", effort="high",
+                approval_ref="op-rb", source_generation=10, source_lease_digest=lease_dig, expected_revision=2,
+                rollback=True,
+            )
+
+    rolled = th.set_cto_designation(
+        state_root=tmp_path, provider="claude", account="a", model="claude-opus-5-5", effort="high",
+        approval_ref="op-rb", source_generation=10, source_lease_digest=lease_dig, expected_revision=2,
+        rollback=True,
+    )
+    assert rolled["revision"] == 3 and rolled["state"] == "confirmed" and rolled["rollback_of_revision"] == 2
+
+    # Insecure file mode (0o644) and malformed schema both refuse on read.
+    des_path.chmod(0o644)
+    with pytest.raises(session_supervisor.CtoDesignationRefused, match="CTO_DESIGNATION_UNSAFE_FILE"):
+        session_supervisor.resolve_cto_designation()
+    des_path.chmod(0o600)
+    des_path.write_text('{"schema_version": 1, "extra": true}\n')
+    with pytest.raises(session_supervisor.CtoDesignationRefused, match="CTO_DESIGNATION_SCHEMA_INVALID"):
+        session_supervisor.resolve_cto_designation()
+
+
+def test_cto_rollover_lock_order_and_cancel_vs_advance_interleaving(tmp_path, monkeypatch, capsys):
+    """Defect classes: missing outer .cto-rollover.lock on advance/confirm and cancel-vs-advance races."""
+    import contextlib
+
+    gather_git = th.gather_git_state
+    _rollover_fixture(monkeypatch)
+    _home, _workspace, cfg, acct_a, _acct_b = _render_cto_host_fixture(tmp_path, monkeypatch)
+    primary = tmp_path / "primary"
+    primary.mkdir()
+    git(primary, "init", "--template=")
+    git(primary, "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid",
+        "commit", "--allow-empty", "-m", "primary")
+    monkeypatch.setattr(th, "primary_root", lambda: primary)
+    monkeypatch.setattr(th, "shared_state_root", lambda: tmp_path)
+    monkeypatch.setattr(th, "gather_git_state", gather_git)
+    stream = th.cto_rollover_stream()
+    note = {}
+    monitor = {}
+    monkeypatch.setattr(handoff_select, "read_newest_handoff_note", lambda lane: note if lane == "cto" else None)
+    monkeypatch.setattr(RemoteEpicClient, "stream", lambda self, key, **_: {"lease": monitor} if key == stream else {})
+    monkeypatch.setenv("SESSION_SEAT", "cto")
+    monkeypatch.setenv("SESSION_EPIC", "epics")
+    monkeypatch.delenv("LEARN_UKRAINIAN_DISPATCH_TASK_ID", raising=False)
+    monkeypatch.setattr(session_supervisor, "codex_cto_hook_identity", lambda payload, event: "claude-cto-" + payload["session_id"])
+
+    lock_events: list[tuple[str, str]] = []
+    real_lock = th.task_family_advisory_lock
+
+    @contextlib.contextmanager
+    def recording_lock(path: Path):
+        lock_events.append(("acquire", path.name))
+        with real_lock(path):
+            yield
+        lock_events.append(("release", path.name))
+
+    monkeypatch.setattr(th, "task_family_advisory_lock", recording_lock)
+
+    def select(provider, thread, generation):
+        slot, harness = th.CTO_ROLLOVER_SLOTS[provider]
+        for key, value in {
+            "ID": stream, "SESSION_ID": f"launcher-{thread}", "LEASE_ID": f"lease-{generation}",
+            "GENERATION": str(generation), "FENCING_TOKEN": str(generation), "AGENT": provider,
+            "INSTANCE_ID": f"instance-{generation}", "HARNESS": harness,
+            "TASK_ID": f"launcher-{provider}-cto", "PROCESS_ID": "42",
+        }.items():
+            monkeypatch.setenv(f"SESSION_STREAM_{key}", value)
+        monkeypatch.setenv("SESSION_HANDOFF_AGENT", slot)
+        monkeypatch.setenv("LEARN_UKRAINIAN_SESSION_ID", thread)
+        if provider == "claude":
+            monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(acct_a))
+        else:
+            monkeypatch.delenv("CLAUDE_CONFIG_DIR", raising=False)
+        monitor.update({
+            "state": "active", "lease_digest": lease_digest(lease_from_environment()),
+            "expires_at": "2026-11-03T12:00:00Z", "stream_id": stream, "generation": generation,
+            "holder": {"agent": provider, "harness": harness, "task_id": f"launcher-{provider}-cto"},
+        })
+        th.write_json_atomic(tmp_path / th.default_thread_lease_path(slot), {
+            "state": "held", "owner_thread_id": thread, "agent": slot, "generation": generation,
+        })
+
+    def invoke(*args, rc=0):
+        assert th.main(list(args)) == rc
+        return json.loads(capsys.readouterr().out)
+
+    select("claude", "c-1", 1)
+    th.set_cto_designation(
+        state_root=tmp_path, provider="claude", account="a", model="claude-opus-5-5", effort="high",
+        approval_ref="op-1", source_generation=1, source_lease_digest=monitor["lease_digest"], bootstrap=True,
+    )
+    des = th.set_cto_designation(
+        state_root=tmp_path, provider="codex", account="sub", model="gpt-6.3-astra", effort="high",
+        approval_ref="op-2", source_generation=1, source_lease_digest=monitor["lease_digest"], expected_revision=1,
+        source_provider="claude", source_account="a", source_model="claude-opus-5-5", source_effort="high",
+    )
+    note.update(
+        id="C-1", created_utc="2026-11-02T20:22:30Z",
+        statement=(
+            f"1. Reconcile.\nHandoff token: tok-1\nPredecessor thread: c-1\nStream generation: 1\n"
+            f"Destination provider: codex\nDesignation revision: {des['revision']}\nTarget digest: {des['tuple_digest']}\n"
+        ),
+    )
+
+    # Prepare acquires outer .cto-rollover.lock BEFORE .native-intent.lock.
+    lock_events.clear()
+    prepared = invoke("prepare", "--agent", "claude-epics", "--active-thread-id", "c-1", "--cto-target", "codex", "--cto-note", "C-1")
+    assert lock_events[:2] == [("acquire", ".cto-rollover.lock"), ("acquire", ".native-intent.lock")]
+    pargs = ("--agent", prepared["agent"], "--lineage-id", prepared["lineage_id"], "--rollover-id", prepared["rollover_id"])
+    receipt = invoke("detect", "--agent", "codex-epics", "--stream", stream, "--cto-target", "codex")["cto_receipt"]
+
+    # Advance-cto resume & confirm both acquire outer .cto-rollover.lock BEFORE .native-intent.lock.
+    monkeypatch.setenv(th.CTO_ROLLOVER_RECEIPT_ENV, receipt)
+    select("codex", "x-2", 2)
+    lock_events.clear()
+    assert invoke("advance-cto", *pargs, "--thread-id", "x-2")["status"] == "resumed"
+    assert lock_events[:2] == [("acquire", ".cto-rollover.lock"), ("acquire", ".native-intent.lock")]
+
+    # Once bound, cancel-cto MUST refuse (never both bind and cancel).
+    lock_events.clear()
+    pkt_gen = th.load_state(tmp_path / prepared["state_file"])["replacement"]["generation"]
+    assert invoke("cancel-cto", *pargs, "--generation", str(pkt_gen), rc=2)["error_code"] == "CTO_ROLLOVER_ALREADY_BOUND"
+    assert lock_events[:2] == [("acquire", ".cto-rollover.lock"), ("acquire", ".native-intent.lock")]
+
+    lock_events.clear()
+    assert invoke("advance-cto", *pargs, "--thread-id", "x-2", "--confirm")["status"] == "started"
+    assert lock_events[:2] == [("acquire", ".cto-rollover.lock"), ("acquire", ".native-intent.lock")]
+
+    # Cancellation bootstrap-replacement & confirm-replacement also take outer .cto-rollover.lock BEFORE .native-intent.lock.
+    des3 = th.set_cto_designation(
+        state_root=tmp_path, provider="claude", account="a", model="claude-opus-5-5", effort="high",
+        approval_ref="op-3", source_generation=2, source_lease_digest=monitor["lease_digest"], expected_revision=2,
+        source_provider="codex", source_account="sub", source_model="gpt-6.3-astra", source_effort="high",
+    )
+    note.update(
+        id="C-2", created_utc="2026-11-02T20:23:30Z",
+        statement=(
+            f"1. Reconcile.\nHandoff token: tok-2\nPredecessor thread: x-2\nStream generation: 2\n"
+            f"Destination provider: claude\nDesignation revision: {des3['revision']}\nTarget digest: {des3['tuple_digest']}\n"
+        ),
+    )
+    prep2 = invoke("prepare", "--agent", "codex-epics", "--active-thread-id", "x-2", "--cto-target", "claude", "--cto-note", "C-2")
+    pargs2 = ("--agent", prep2["agent"], "--lineage-id", prep2["lineage_id"], "--rollover-id", prep2["rollover_id"])
+    monitor["state"] = "released"
+    lock_events.clear()
+    pkt_gen2 = th.load_state(tmp_path / prep2["state_file"])["replacement"]["generation"]
+    assert invoke("cancel-cto", *pargs2, "--generation", str(pkt_gen2))["status"] == "cancelled"
+    assert lock_events[:2] == [("acquire", ".cto-rollover.lock"), ("acquire", ".native-intent.lock")]
+
+    th.set_cto_designation(
+        state_root=tmp_path, provider="codex", account="sub", model="gpt-6.3-astra", effort="high",
+        approval_ref="op-4", source_generation=2, source_lease_digest=monitor["lease_digest"], expected_revision=3,
+        rollback=True,
+    )
+    derived = invoke("detect", "--agent", "codex-epics", "--stream", stream, "--cto-target", "codex")["cto_receipt"]
+    monkeypatch.setenv(th.CTO_ROLLOVER_RECEIPT_ENV, derived)
+    select("codex", "x-3", 3)
+    lock_events.clear()
+    assert invoke("bootstrap-replacement", *pargs2, "-t", "x-3", "-e", "SessionStart")["status"] == "resumed"
+    assert lock_events[:2] == [("acquire", ".cto-rollover.lock"), ("acquire", ".native-intent.lock")]
+    lock_events.clear()
+    assert invoke("confirm-replacement", *pargs2)["status"] == "started"
+    assert lock_events[:2] == [("acquire", ".cto-rollover.lock"), ("acquire", ".native-intent.lock")]
+    assert not (cfg / "cto-provider").exists() and not (cfg / "claude-account").exists()
 
 
 @pytest.fixture(params=["codex-infra", "codex-devops"])

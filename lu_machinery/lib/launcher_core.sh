@@ -1774,13 +1774,118 @@ launcher_claude_cap_guard() {
   fi
 }
 
+launcher_check_cto_inherited_overrides() {
+  [ "${LC_CLAUDE_CTO_WORKSPACE:-0}" = 1 ] || return 0
+  if [ -n "${ANTHROPIC_BASE_URL:-}${ANTHROPIC_AUTH_TOKEN:-}${ANTHROPIC_API_KEY:-}" ] \
+    || [ -n "${ANTHROPIC_MODEL:-}${ANTHROPIC_DEFAULT_OPUS_MODEL:-}${ANTHROPIC_DEFAULT_SONNET_MODEL:-}" ] \
+    || [ -n "${ANTHROPIC_DEFAULT_HAIKU_MODEL:-}${ANTHROPIC_DEFAULT_FABLE_MODEL:-}" ] \
+    || [ -n "${CLAUDE_CODE_SUBAGENT_MODEL:-}${CLAUDE_CODE_EFFORT_LEVEL:-}" ] \
+    || [ -n "${CLAUDE_CODE_USE_BEDROCK:-}${CLAUDE_CODE_USE_VERTEX:-}${CLAUDE_CODE_USE_FOUNDRY:-}" ] \
+    || [ -n "${CLAUDE_CODE_USE_MANTLE:-}${CLAUDE_CODE_USE_ANTHROPIC_AWS:-}" ] \
+    || [ -n "${CODEX_CANONICAL_REPO_ROOT:-}${HANDOFF_ISSUE_STREAMS_YAML:-}${SESSION_STREAM_ID:-}" ] \
+    || [ -n "${LEARN_UKRAINIAN_DISPATCH_TASK_ID:-}${LU_WRITE_BOUNDARY_BROKER:-}" ] \
+    || { [ -n "${LAUNCHER_HARNESS:-}" ] && [ "$LAUNCHER_HARNESS" != claude-code ]; } \
+    || [ "${LC_DRIVER_LEASE_ENABLED:-1}" != 1 ]; then
+    launcher_error 'CTO_DESIGNATION_OVERRIDE_REFUSED: inherited overrides cannot select this CTO seat.'
+    exit 2
+  fi
+}
+
+launcher_extract_claude_cto_role() {
+  local arg index=0 found=-1 shaped=0 separator=0 count="${#LC_FORWARD_ARGS[@]}"
+  LC_CTO_EXTRACTED_ROLE=""
+  while [ "$index" -lt "$count" ]; do
+    arg="${LC_FORWARD_ARGS[index]}"
+    case "$arg" in
+      --append-system-prompt|--append-system-prompt=*) found="$index"; shaped=$((shaped + 1)) ;;
+      --append-system-prompt-file*) shaped=$((shaped + 1)) ;;
+      --) separator=1 ;;
+    esac
+    index=$((index + 1))
+  done
+  if [ "$shaped" != 1 ] || [ "$separator" = 1 ] || [ "$found" -lt 0 ]; then
+    return 1
+  fi
+  arg="${LC_FORWARD_ARGS[found]}"
+  if [ "$arg" = --append-system-prompt ]; then
+    [ "$((found + 1))" -lt "$count" ] || return 1
+    LC_CTO_EXTRACTED_ROLE="${LC_FORWARD_ARGS[found + 1]}"
+  else
+    LC_CTO_EXTRACTED_ROLE="${arg#*=}"
+  fi
+}
+
+launcher_verify_cto_designation() {
+  if [ "${LC_CLAUDE_CTO_WORKSPACE:-0}" != 1 ] && [ "${LC_CODEX_CTO:-0}" != 1 ]; then
+    return 0
+  fi
+  local py resolved_line rc=0
+  py="$(launcher_project_python)" || exit 4
+  local -a args=(
+    -m "${LC_MACHINERY_PACKAGE}.session_supervisor"
+    resolve-cto-designation
+    --provider "$LC_PROVIDER"
+    --model "$LC_MODEL"
+    --effort "$LC_EFFORT"
+    --workspace "$LC_ROOT"
+    --entrypoint "$0"
+    --require-package-entrypoint
+    --format tsv
+  )
+  if [ -n "${CTO_START_EXPECTED_REVISION:-}" ]; then
+    args+=(--expected-revision "$CTO_START_EXPECTED_REVISION")
+  fi
+  if [ -n "${CTO_START_EXPECTED_DIGEST:-}" ]; then
+    args+=(--expected-digest "$CTO_START_EXPECTED_DIGEST")
+  fi
+  if [ -n "${CTO_START_EXPECTED_ROLE_SHA256:-}" ]; then
+    args+=(--expected-role-sha256 "$CTO_START_EXPECTED_ROLE_SHA256")
+  fi
+  if [ "${LC_CODEX_CTO:-0}" = 1 ]; then
+    args+=(--account "$LC_CTO_ACCOUNT" --role-file "$LC_CTO_ROLE_FILE")
+    resolved_line="$(project_python_run "$py" "${args[@]}")" || rc=$?
+  else
+    if [ "${LC_MODEL_CLI:-0}" != 1 ]; then
+      if [ "$LC_MODEL" = claude-opus-5-5 ]; then
+        launcher_error 'CTO_DESIGNATION_OVERRIDE_REFUSED: explicit --model is required for the package CTO launcher.'
+        exit 2
+      fi
+      launcher_error 'CTO_DESIGNATION_MODEL_MISMATCH: no fallback model is admitted for the CTO seat.'
+      exit 4
+    fi
+    if ! launcher_extract_claude_cto_role; then
+      launcher_error 'CTO_DESIGNATION_ROLE_MISMATCH: exact operator CTO role prompt is required.'
+      exit 4
+    fi
+    args+=(--claude-config-dir "${CLAUDE_CONFIG_DIR:-}" --role-text-stdin)
+    resolved_line="$(printf '%s' "$LC_CTO_EXTRACTED_ROLE" | project_python_run "$py" "${args[@]}")" || rc=$?
+    unset LC_CTO_EXTRACTED_ROLE
+  fi
+  if [ "$rc" -ne 0 ]; then
+    exit 4
+  fi
+  local _prov _acct _mod _eff rev dig tdig _state role_sha _adir
+  IFS=$'\t' read -r _prov _acct _mod _eff rev dig tdig _state role_sha _adir <<< "$resolved_line"
+  if [ -z "$rev" ] || [ -z "$dig" ] || [ -z "$tdig" ] || [ -z "$role_sha" ]; then
+    launcher_error 'CTO_DESIGNATION_POLICY_UNVERIFIED: designation resolver returned incomplete state.'
+    exit 4
+  fi
+  export CTO_DESIGNATION_REVISION="$rev"
+  export CTO_DESIGNATION_DIGEST="$dig"
+  export CTO_DESIGNATION_TUPLE_DIGEST="$tdig"
+  export CTO_DESIGNATION_ROLE_SHA256="$role_sha"
+}
+
 launcher_main() {
   LC_PROVIDER="$1"
   LC_MODE="$2"
   LC_PROVIDER_CANARY_RAN=0
   LC_CODEX_CTO=0
+  LC_CLAUDE_CTO_WORKSPACE=0
   if [ "$LC_PROVIDER:$LC_MODE:$0" = "codex:driver:$LC_MACHINERY_DIR/start-codex-cto.sh" ]; then
     LC_CODEX_CTO=1
+  elif [ "$LC_PROVIDER:$LC_MODE:${0##*/}" = "claude:driver:start-claude-cto.sh" ] && [ -n "${LC_WORKSPACE_ROOT:-}" ]; then
+    LC_CLAUDE_CTO_WORKSPACE=1
   fi
   shift 2
   # The caller's argv, without the wrapper's fixed arguments, which the
@@ -1798,6 +1903,7 @@ launcher_main() {
     # shellcheck source=scripts/lib/fleet_comms_cold_start.sh
     source "$LC_MACHINERY_DIR/lib/fleet_comms_cold_start.sh"
   fi
+  launcher_check_cto_inherited_overrides
   launcher_clear_foreign_route_state
   launcher_defaults
   if [ "$LC_CODEX_CTO" = 1 ]; then
@@ -1850,6 +1956,8 @@ launcher_main() {
   fi
   launcher_validate_mode
   launcher_validate_driver_certification
+  # Bind package CTO entrypoints to the approved designation before cap, scope or lease.
+  launcher_verify_cto_designation
   # Usage errors and certification refusals come first; then the weekly cap.
   launcher_claude_cap_guard
   # Every admitted session, driver or interactive, enters before expensive

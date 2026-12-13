@@ -1,18 +1,51 @@
-"""Report readiness of a configured CTO provider with read-only checks."""
+"""Report candidate capability and admission readiness of a CTO provider with read-only checks."""
 from __future__ import annotations
 
 import argparse
+import contextlib
+import hashlib
 import json
+import math
 import os
 import re
+import signal
 import subprocess
+import sys
+import time
+import urllib.error
+import urllib.request
+from collections.abc import Mapping
 from datetime import UTC, datetime
 from importlib.metadata import version
 from pathlib import Path
-from typing import TypedDict
+from typing import Any, TypedDict
+from urllib.parse import urlsplit
 
+from lu_machinery.common import json_depth
 from lu_machinery.common.repo_root import machinery_path
-from lu_machinery.session_supervisor import cto_start_policy
+from lu_machinery.orchestration.thread_handoff import cto_rollover_stream
+from lu_machinery.session_canary.handoff_select import cto_driver_state_cli
+from lu_machinery.session_streams.model import parse_timestamp
+from lu_machinery.session_supervisor import (
+    ClaudeTrustRefusedError,
+    CtoDesignationRefused,
+    SupervisorError,
+    _validated_policy_paths,
+    claude_workspace_trust,
+    codex_cto_role,
+    cto_start_policy,
+    cto_tuple_digest,
+    default_cto_start_wrapper,
+    read_cto_designation_file,
+    validate_cto_tuple,
+)
+from lu_machinery.session_supervisor.remote import monitor_url
+
+DEFAULT_PROBE_TIMEOUT_SECONDS = 15.0
+_MAX_PROBE_TIMEOUT_SECONDS = 15.0
+_WEEKLY_STOP_PCT = 99.0
+_ROUTING_BUDGET_MAX_AGE_SECONDS = 900.0
+_EPICS_SCHEMA = "remote-epic-lifecycle.v1"
 
 # The only scripts sourced here are the package's own function definitions.
 # The rendered workspace launcher and selector profile are executable inputs to
@@ -28,8 +61,30 @@ project_python_run() {
 }
 probe_claude_weekly() {
   export CLAUDE_CONFIG_DIR=$1
+  unset LU_CLAUDE_CAP_OVERRIDE
   launcher_claude_weekly_gate -B || return
   printf '%s\n' "$LC_CLAUDE_WEEKLY_PCT"
+}
+probe_claude_hooks() {
+  if ! "$LU_PYTHON" -IB -m lu_machinery.agent_deploy --workspace --project-root "$PWD" \
+      --check >/dev/null 2>&1; then
+    echo CTO_CLAUDE_WORKSPACE_UNVERIFIED >&2
+    return 3
+  fi
+}
+probe_claude_profile() {
+  local profile window
+  profile=$("$LU_PYTHON" -IB "$package/lib/context_profiles.py" \
+    --profile native_claude --model "$1") || { echo CTO_CLAUDE_PROFILE_UNTRUSTED >&2; return 3; }
+  if [ "$(jq -er 'if .trusted then "1" else "0" end' <<< "$profile" 2>/dev/null)" != 1 ]; then
+    echo CTO_CLAUDE_PROFILE_UNTRUSTED >&2
+    return 3
+  fi
+  window=$(jq -er '.main_context_window_tokens // 0' <<< "$profile" 2>/dev/null) || window=0
+  if ! [[ "$window" =~ ^[1-9][0-9]{5,}$ ]]; then
+    echo CTO_CLAUDE_PROFILE_UNTRUSTED >&2
+    return 3
+  fi
 }
 probe_codex() {
   source "$package/launchers/codex.sh" || return 3
@@ -50,8 +105,11 @@ probe_codex() {
 }
 "$@"
 '''
-_REFUSAL = re.compile(r"^(?:Error: |CODEX_ACCOUNT_REFUSED: )?"
-                      r"(CTO_[A-Z_]+|cto-codex-[a-z-]+|codex_account_[a-z_]+)(?=[:\s]|$)", re.MULTILINE)
+_REFUSAL = re.compile(
+    r"^(?:Error: |CODEX_ACCOUNT_REFUSED: )?"
+    r"(CTO_[A-Z_]+|cto-[a-z0-9-]+|codex_account_[a-z_]+)(?=[:\s]|$)",
+    re.MULTILINE,
+)
 
 
 class Check(TypedDict):
@@ -60,41 +118,137 @@ class Check(TypedDict):
     detail: str
 
 
-def _parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(
-        description="Check whether the selected CTO provider passes its read-only preflight.\n"
-        "Use in the configured host launch environment before a handoff or install readiness decision.",
-        formatter_class=argparse.RawDescriptionHelpFormatter,
-        epilog="""Examples:
-  .venv/bin/python -m lu_machinery.orchestration.cto_start_probe --provider claude
-  .venv/bin/python -m lu_machinery.orchestration.cto_start_probe --provider codex --workspace /work/cto
-Outputs: One JSON object on stdout. No sessions are started and no leases or files are changed.
-Readiness covers the provider's read-only gates. Transport execution, Claude trust changes and launch
-coordination (including start locks) take place only during a real start.
-Exit codes: 0 ready; 3 a check failed; 2 invalid command usage.
-Related: lu_machinery/lib/lu-start-cto.workspace.sh; machinery #2649.""",
-    )
-    parser.add_argument("--provider", choices=("claude", "codex"), required=True, help="CTO provider to check.")
-    parser.add_argument("--workspace", type=Path, help="Absolute CTO workspace path, e.g. /work/cto. "
-                        "Defaults to the configured CTO workspace.")
-    parser.add_argument("--format", choices=("json",), default="json", help="Verdict format (default: json).")
-    return parser
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req: Any, fp: Any, code: int, msg: str, headers: Any, newurl: str) -> Any:
+        raise ValueError("redirect refused")
 
 
-def _call(workspace: Path, function: str, *args: str) -> subprocess.CompletedProcess[str]:
-    env = {key: value for key, value in os.environ.items()
-           if key not in {"BASH_ENV", "ENV", "SHELLOPTS", "BASHOPTS"} and not key.startswith("BASH_FUNC_")}
-    return subprocess.run(  # nosemgrep: python.lang.security.audit.dangerous-subprocess-use-audit
-        ["timeout", "-k", "2s", "55s", "bash", "--noprofile", "--norc", "-c", _SHELL, "cto-start-probe",
-         str(machinery_path("lib/launcher_core.sh").parents[1]), function, *args],
-        cwd=workspace, env=env, stdin=subprocess.DEVNULL, capture_output=True, text=True,
-        errors="replace", timeout=60, check=False,
-    )
+def _sha256_path(path: Path | str) -> str:
+    return hashlib.sha256(str(path).encode("utf-8")).hexdigest()
 
 
-def _check(workspace: Path, code: str, function: str, *args: str) -> Check:
+def _canonical_interpreter(path: Path) -> Path:
+    """Resolve parent symlinks (e.g. .venv -> .releases/runtime/X) without collapsing venv bin/python to base CPython."""
+    if not path.is_absolute():
+        raise ValueError("interpreter path must be absolute")
+    candidate = path.parent.resolve(strict=True) / path.name
+    if not candidate.is_file() or not os.access(candidate, os.X_OK):
+        raise OSError("interpreter is not executable")
+    return candidate
+
+
+def _clean_subprocess_env(*, strip_cap_override: bool = False) -> dict[str, str]:
+    drop = {"BASH_ENV", "ENV", "SHELLOPTS", "BASHOPTS"}
+    if strip_cap_override:
+        drop.add("LU_CLAUDE_CAP_OVERRIDE")
+    return {
+        key: value
+        for key, value in os.environ.items()
+        if key not in drop and not key.startswith("BASH_FUNC_")
+    }
+
+
+def _kill_process_group(pid: int, deadline: float) -> None:
     try:
-        result = _call(workspace, function, *args)
+        os.killpg(pid, signal.SIGTERM)
+    except ProcessLookupError:
+        return
+    except OSError:
+        return
+    grace = min(0.25, max(0.05, deadline - time.monotonic()))
+    end = time.monotonic() + grace
+    while time.monotonic() < end:
+        try:
+            done_pid, _status = os.waitpid(pid, os.WNOHANG)
+            if done_pid == pid:
+                return
+        except ChildProcessError:
+            return
+        time.sleep(0.02)  # nosemgrep: python.lang.best-practice.arbitrary-sleep
+    with contextlib.suppress(ProcessLookupError, OSError):
+        os.killpg(pid, signal.SIGKILL)
+
+
+def _run_bounded(
+    argv: list[str],
+    *,
+    cwd: Path | None,
+    env: Mapping[str, str],
+    deadline: float,
+) -> subprocess.CompletedProcess[str]:
+    """Run one child in its own process group and kill all descendants before ``deadline``."""
+    remaining = deadline - time.monotonic()
+    if remaining <= 0.05:
+        raise subprocess.TimeoutExpired(argv, 0)  # nosemgrep: python.lang.security.audit.dangerous-subprocess-use-audit
+    reserve = min(0.4, remaining * 0.25)
+    wait_budget = max(0.05, remaining - reserve)
+    proc = subprocess.Popen(  # nosemgrep: python.lang.security.audit.dangerous-subprocess-use-audit
+        argv,
+        cwd=cwd,
+        env=dict(env),
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        start_new_session=True,
+    )
+    try:
+        raw_stdout, raw_stderr = proc.communicate(timeout=wait_budget)
+    except BaseException:
+        _kill_process_group(proc.pid, deadline)
+        try:
+            proc.wait(timeout=0.5)
+        except subprocess.TimeoutExpired:
+            with contextlib.suppress(OSError):
+                proc.kill()
+                proc.wait(timeout=0.5)
+        raise
+    stdout = raw_stdout.decode("utf-8", errors="replace") if raw_stdout else ""
+    stderr = raw_stderr.decode("utf-8", errors="replace") if raw_stderr else ""
+    return subprocess.CompletedProcess(  # nosemgrep: python.lang.security.audit.dangerous-subprocess-use-audit
+        argv, proc.returncode, stdout, stderr
+    )
+
+
+def _call(
+    workspace: Path,
+    function: str,
+    *args: str,
+    deadline: float | None = None,
+) -> subprocess.CompletedProcess[str]:
+    eff_deadline = time.monotonic() + DEFAULT_PROBE_TIMEOUT_SECONDS if deadline is None else deadline
+    env = _clean_subprocess_env(strip_cap_override=True)
+    return _run_bounded(
+        [
+            "bash",
+            "--noprofile",
+            "--norc",
+            "-c",
+            _SHELL,
+            "cto-start-probe",
+            str(machinery_path("lib/launcher_core.sh").parents[1]),
+            function,
+            *args,
+        ],
+        cwd=workspace,
+        env=env,
+        deadline=eff_deadline,
+    )
+
+
+def _check(
+    workspace: Path,
+    code: str,
+    function: str,
+    *args: str,
+    deadline: float | None = None,
+) -> Check:
+    try:
+        if deadline is None:
+            result = _call(workspace, function, *args)
+        else:
+            result = _call(workspace, function, *args, deadline=deadline)
+    except subprocess.TimeoutExpired:
+        return {"code": "cto-probe-timeout", "ok": False, "detail": "Check exceeded the probe timeout."}
     except (OSError, subprocess.SubprocessError):
         return {"code": code, "ok": False, "detail": "Check could not complete."}
     ok = result.returncode == 0
@@ -105,9 +259,13 @@ def _check(workspace: Path, code: str, function: str, *args: str) -> Check:
             ok = False
             detail = "Weekly usage unknown. The launcher can start with a warning."
         elif usage == "override":
-            detail = "Weekly stop bypassed by the operator override."
+            ok = False
+            detail = "Usage overrides are not permitted during a readiness probe."
         elif re.fullmatch(r"[0-9]+(?:\.[0-9]+)?", usage):
             detail = f"Weekly usage {usage}%."
+        else:
+            ok = False
+            detail = "Weekly usage output was invalid."
     elif code == "claude-weekly-usage" and result.returncode == 7:
         detail = "The Claude weekly usage stop refused launch."
     if not ok and (refused := _REFUSAL.search(result.stderr)):
@@ -115,46 +273,658 @@ def _check(workspace: Path, code: str, function: str, *args: str) -> Check:
     return {"code": code, "ok": ok, "detail": detail}
 
 
-def probe(provider: str, workspace: Path | None) -> list[Check]:
+def _http_get_json(path: str, deadline: float) -> tuple[int, dict[str, Any] | None, str | None]:
+    """Read one Monitor loopback JSON endpoint without proxies, redirects or raw URLs in errors."""
+    remaining = deadline - time.monotonic()
+    if remaining <= 0.05:
+        return 0, None, "cto-probe-timeout"
     try:
-        policy = cto_start_policy(Path.home() / ".local/bin/lu-start-cto")
-        root = Path(policy["REPO"])
-        if (not root.is_absolute() or str(root) != policy["REPO"] or root.resolve(strict=True) != root
-                or root == root.parent or not root.is_dir()
-                or any((path / ".git").exists(follow_symlinks=False) for path in (root, *root.parents))
-                or (workspace is not None and workspace != root)):
-            raise ValueError("unverified CTO workspace")
-    except (KeyError, OSError, RuntimeError, ValueError):
-        return [{"code": "cto-start-policy-unverified", "ok": False, "detail": "CTO workspace policy unavailable."}]
+        base = monitor_url()
+        parsed = urlsplit(base)
+        if parsed.scheme != "http" or parsed.hostname not in {"127.0.0.1", "localhost"}:
+            return 0, None, "cto-monitor-unhealthy"
+    except Exception:
+        return 0, None, "cto-monitor-unhealthy"
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirect())
+    req = urllib.request.Request(f"{base}{path}", headers={"Accept": "application/json"}, method="GET")
+    timeout = max(0.1, min(4.0, remaining - 0.05))
+    try:
+        with opener.open(req, timeout=timeout) as response:
+            status = int(getattr(response, "status", 200))
+            raw = response.read(2 * 1024 * 1024)
+    except urllib.error.HTTPError as exc:
+        if exc.code == 403:
+            return exc.code, None, "cto-monitor-denied"
+        return exc.code, None, "cto-monitor-unhealthy"
+    except TimeoutError:
+        return 0, None, "cto-probe-timeout"
+    except (OSError, ValueError):
+        return 0, None, "cto-monitor-unhealthy"
+    if status != 200:
+        return status, None, "cto-monitor-denied" if status == 403 else "cto-monitor-unhealthy"
+    try:
+        data = json_depth.loads(raw, max_depth=512)
+    except (ValueError, RecursionError):
+        return status, None, "cto-monitor-unhealthy"
+    if not isinstance(data, dict):
+        return status, None, "cto-monitor-unhealthy"
+    return status, data, None
 
+
+def _check_tracker(deadline: float) -> Check:
+    cli = cto_driver_state_cli()
+    if cli is None:
+        return {
+            "code": "cto-tracker-unavailable",
+            "ok": False,
+            "detail": "Configured absolute tracker executable is missing or not executable.",
+        }
+    env = _clean_subprocess_env(strip_cap_override=True)
+    try:
+        result = _run_bounded(
+            [cli, "list", "--lane", "cto", "--kind", "handoff_note", "--json"],
+            cwd=None,
+            env=env,
+            deadline=deadline,
+        )
+    except subprocess.TimeoutExpired:
+        return {"code": "cto-probe-timeout", "ok": False, "detail": "Tracker read exceeded the probe timeout."}
+    except (OSError, subprocess.SubprocessError):
+        return {"code": "cto-tracker-unreadable", "ok": False, "detail": "Tracker read failed."}
+    if result.returncode != 0:
+        return {"code": "cto-tracker-unreadable", "ok": False, "detail": "Tracker command returned a non-zero exit."}
+    try:
+        payload = json_depth.loads(result.stdout, max_depth=512)
+    except (ValueError, RecursionError):
+        return {"code": "cto-tracker-unreadable", "ok": False, "detail": "Tracker output was not valid JSON."}
+    if not isinstance(payload, list) or not all(isinstance(item, dict) for item in payload):
+        return {"code": "cto-tracker-unreadable", "ok": False, "detail": "Tracker output had an unexpected schema."}
+    return {"code": "cto-tracker-read", "ok": True, "detail": f"Tracker read ok ({len(payload)} note(s))."}
+
+
+def _check_monitor(
+    deadline: float,
+    designation: Mapping[str, Any] | None,
+) -> tuple[list[Check], dict[str, Any] | None]:
     checks: list[Check] = []
-    if provider == "codex":
-        checks.extend((
-            _check(root, "CTO_CODEX_OPT_IN_REQUIRED", "cto_start_codex_opt_in", policy["CODEX_ENABLED"]),
-            _check(root, "CTO_CODEX_LAUNCHER_UNAVAILABLE", "cto_start_codex_launcher",
-                   policy["CODEX_ACCOUNT"], policy["CODEX_LAUNCHER"]),
-        ))
-    if policy["CODEX_ENABLED"] == "1":
-        checks.append(_check(root, "CTO_PROVIDER_PREFLIGHT_REFUSED", "cto_start_rollover", provider, "-B"))
+    _status, health, err = _http_get_json("/api/epics/v1/health", deadline)
+    if err is not None or health is None:
+        checks.append({
+            "code": err or "cto-monitor-unhealthy",
+            "ok": False,
+            "detail": "Monitor health check failed.",
+        })
+        return checks, None
+    if (
+        health.get("schema") != _EPICS_SCHEMA
+        or health.get("ok") is not True
+        or health.get("store_reachable") is not True
+    ):
+        checks.append({
+            "code": "cto-monitor-unhealthy",
+            "ok": False,
+            "detail": "Monitor health response did not prove a healthy store.",
+        })
+        return checks, None
+    checks.append({"code": "cto-monitor-health", "ok": True, "detail": "Monitor health ok."})
 
-    if provider == "codex" and all(check["ok"] for check in checks[:2]):
-        checks.append(_check(root, "cto-codex-native", "probe_codex", policy["CODEX_ACCOUNT"]))
-    checks.append(_check(root, "cto-role-readable", "cto_start_role", str(Path(policy["CFG"]) / "CTO-ROLE-PROMPT.txt")))
-    if provider == "claude":
-        launcher = Path(policy["LAUNCHER"])
-        available = launcher.is_absolute() and launcher.is_file() and os.access(launcher, os.X_OK)
-        checks.append({"code": "claude-launcher", "ok": available, "detail": "Package launcher availability."})
-        try:
-            selected = _call(root, "cto_start_saved_account", str(Path(policy["CFG"]) / "claude-account"))
-            account = selected.stdout.strip()
-            if selected.returncode != 0 or account not in {"a", "b"}:
-                raise ValueError("unverified account")
-            directory = policy["ACCOUNT_" + account.upper()]
-        except (KeyError, OSError, ValueError, subprocess.SubprocessError):
-            checks.append({"code": "claude-account", "ok": False, "detail": "Account selection unavailable."})
+    try:
+        stream_id = cto_rollover_stream()
+    except Exception:
+        checks.append({
+            "code": "cto-monitor-stream-invalid",
+            "ok": False,
+            "detail": "Authoritative CTO stream could not be resolved.",
+        })
+        return checks, None
+
+    _status, stream_data, err = _http_get_json(f"/api/epics/v1/{stream_id}?limit=1", deadline)
+    if err is not None or stream_data is None:
+        checks.append({
+            "code": err or "cto-monitor-stream-invalid",
+            "ok": False,
+            "detail": "Authoritative stream read failed.",
+        })
+        return checks, None
+    digest = stream_data.get("digest")
+    if (
+        stream_data.get("schema") != _EPICS_SCHEMA
+        or stream_data.get("stream_id") != stream_id
+        or not isinstance(digest, dict)
+        or digest.get("stream_id") != stream_id
+    ):
+        checks.append({
+            "code": "cto-monitor-stream-invalid",
+            "ok": False,
+            "detail": "Monitor stream schema or stream identity did not match.",
+        })
+        return checks, None
+
+    lease = stream_data.get("lease")
+    session_state = stream_data.get("session_state")
+    if lease is not None:
+        if (
+            not isinstance(lease, dict)
+            or lease.get("stream_id") != stream_id
+            or lease.get("state") not in {"active", "released", "expired", "closed"}
+            or type(lease.get("generation")) is not int
+            or lease["generation"] < 1
+            or not isinstance(lease.get("lease_digest"), str)
+            or not re.fullmatch(r"[0-9a-f]{64}", lease["lease_digest"])
+        ):
+            checks.append({
+                "code": "cto-monitor-stream-invalid",
+                "ok": False,
+                "detail": "Monitor lease projection failed schema validation.",
+            })
+            return checks, None
+        if lease["state"] == "expired" or session_state == "expired":
+            checks.append({
+                "code": "cto-monitor-lease-stale",
+                "ok": False,
+                "detail": "Monitor reports an expired CTO stream lease.",
+            })
+            return checks, lease
+        if lease["state"] == "active":
+            try:
+                expires_at = parse_timestamp(lease["expires_at"])
+            except (KeyError, TypeError, ValueError):
+                checks.append({
+                    "code": "cto-monitor-stream-invalid",
+                    "ok": False,
+                    "detail": "Active Monitor lease is missing a valid expiry.",
+                })
+                return checks, lease
+            if expires_at <= datetime.now(UTC):
+                checks.append({
+                    "code": "cto-monitor-lease-stale",
+                    "ok": False,
+                    "detail": "Active Monitor lease is past its expiry.",
+                })
+                return checks, lease
+        if designation is not None:
+            floor = (
+                designation["source"]["stream_generation"]
+                if designation["state"] == "pending_transfer"
+                else designation["confirmed_generation"]
+            )
+            if isinstance(floor, int) and lease["generation"] < floor:
+                checks.append({
+                    "code": "cto-monitor-lease-stale",
+                    "ok": False,
+                    "detail": "Monitor lease generation is behind the approved designation.",
+                })
+                return checks, lease
+    checks.append({"code": "cto-monitor-stream", "ok": True, "detail": "Authoritative stream projection ok."})
+    return checks, lease if isinstance(lease, dict) else None
+
+
+def _check_codex_quota(account: str, deadline: float) -> Check:
+    _status, budget, err = _http_get_json("/api/state/routing-budget", deadline)
+    if err is not None or budget is None:
+        return {
+            "code": "codex-weekly-usage" if err != "cto-probe-timeout" else "cto-probe-timeout",
+            "ok": False,
+            "detail": "Codex quota telemetry is unavailable.",
+        }
+    try:
+        generated_raw = budget["generated_at"]
+        if not isinstance(generated_raw, str):
+            raise ValueError("missing generated_at")
+        generated_at = datetime.fromisoformat(generated_raw.replace("Z", "+00:00"))
+        if generated_at.tzinfo is None:
+            raise ValueError("missing timezone")
+        age_s = (datetime.now(UTC) - generated_at).total_seconds()
+        if not -60.0 <= age_s <= _ROUTING_BUDGET_MAX_AGE_SECONDS:
+            raise ValueError("stale snapshot")
+        pool_key = "codex:a" if account == "sub" else "codex:b"
+        codex_accounts = budget.get("codex_accounts")
+        row = codex_accounts.get(pool_key) if isinstance(codex_accounts, dict) else None
+        if row is None and account == "sub":
+            agents = budget.get("agents")
+            row = agents.get("codex") if isinstance(agents, dict) else None
+        if not isinstance(row, dict):
+            raise ValueError("missing codex account row")
+        if row.get("stale") is True:
+            raise ValueError("stale account row")
+        if row.get("status") in {"unknown", "unavailable", "need_login", "blocked", "expired"}:
+            raise ValueError("unusable status")
+        bar = row.get("codexbar")
+        if isinstance(bar, dict):
+            if bar.get("stale") is True or bar.get("freshness") in {
+                "stale", "stale_last_good", "unavailable", "unknown",
+            }:
+                raise ValueError("stale codexbar")
+            pct = bar.get("weekly_used_pct")
         else:
-            checks.append(_check(root, "claude-account", "cto_start_claude_auth", account, directory))
-            checks.append(_check(root, "claude-weekly-usage", "probe_claude_weekly", directory))
+            pct = row.get("weekly_used_pct")
+        if pct is None and isinstance(row.get("weekly"), dict):
+            left = row["weekly"].get("left_pct")
+            if not isinstance(left, bool) and isinstance(left, (int, float)) and 0 <= left <= 100:
+                pct = 100.0 - float(left)
+        if isinstance(pct, bool) or not isinstance(pct, (int, float)) or not math.isfinite(pct) or pct < 0:
+            raise ValueError("invalid percentage")
+        pct_val = min(float(pct), 100.0)
+    except (KeyError, TypeError, ValueError):
+        return {
+            "code": "codex-weekly-usage",
+            "ok": False,
+            "detail": "Codex weekly usage is unknown, stale or invalid.",
+        }
+    if pct_val >= _WEEKLY_STOP_PCT:
+        return {
+            "code": "codex-weekly-usage",
+            "ok": False,
+            "detail": f"Codex weekly usage stop refused launch ({pct_val:g}%).",
+        }
+    return {"code": "codex-weekly-usage", "ok": True, "detail": f"Weekly usage {pct_val:g}%."}
+
+
+def _parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        description="Check CTO candidate capability and admission readiness with read-only checks.\n"
+        "Use in the configured host launch environment before a handoff or install readiness decision.",
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog="""Examples:
+  .venv/bin/python -m lu_machinery.orchestration.cto_start_probe --provider claude
+  .venv/bin/python -m lu_machinery.orchestration.cto_start_probe --provider codex --mode capability --account sub
+Outputs: One JSON object on stdout. No sessions are started and no leases or files are changed.
+Exit codes: 0 ready; 3 a check failed; 2 invalid command usage.
+Related: lu_machinery/lib/lu-start-cto.workspace.sh; machinery #2662.""",
+    )
+    parser.add_argument(
+        "--provider",
+        choices=("claude", "codex"),
+        default=None,
+        help="CTO provider to check (defaults to the approved designation's provider).",
+    )
+    parser.add_argument(
+        "--account",
+        default=None,
+        help="Explicit candidate account label (a|b for Claude; sub|b-sub for Codex).",
+    )
+    parser.add_argument(
+        "--mode",
+        choices=("admission", "capability"),
+        default="admission",
+        help="admission (default): require approved designation and start permission; "
+        "capability: evaluate read-only candidate capability separately from start/exit permission.",
+    )
+    parser.add_argument(
+        "--workspace",
+        type=Path,
+        help="Absolute CTO workspace path, e.g. /work/cto. Defaults to the configured CTO workspace.",
+    )
+    parser.add_argument("--expected-revision", type=int, default=None, help="Require exact designation revision.")
+    parser.add_argument("--expected-digest", default=None, help="Require exact designation digest.")
+    parser.add_argument("--expected-release", default=None, help="Require exact lu-machinery release version.")
+    parser.add_argument(
+        "--expected-interpreter",
+        type=Path,
+        default=None,
+        help="Require exact physical Python interpreter path.",
+    )
+    parser.add_argument(
+        "--timeout",
+        type=float,
+        default=DEFAULT_PROBE_TIMEOUT_SECONDS,
+        help=f"Whole-probe timeout in seconds (0 < timeout <= {_MAX_PROBE_TIMEOUT_SECONDS:g}).",
+    )
+    parser.add_argument("--format", choices=("json",), default="json", help="Verdict format (default: json).")
+    return parser
+
+
+def probe_report(
+    provider: str | None,
+    workspace: Path | None,
+    *,
+    account: str | None = None,
+    mode: str = "admission",
+    expected_revision: int | None = None,
+    expected_digest: str | None = None,
+    expected_release: str | None = None,
+    expected_interpreter: Path | None = None,
+    timeout_seconds: float = DEFAULT_PROBE_TIMEOUT_SECONDS,
+    wrapper: Path | None = None,
+) -> dict[str, Any]:
+    """Run read-only candidate capability and admission checks under one monotonic deadline."""
+    deadline = time.monotonic() + min(max(timeout_seconds, 0.1), _MAX_PROBE_TIMEOUT_SECONDS)
+    release = version("lu-machinery")
+    actual_interpreter = _canonical_interpreter(Path(sys.executable))
+    cap_checks: list[Check] = []
+    adm_checks: list[Check] = []
+
+    def _finish(
+        *,
+        target_provider: str | None,
+        target_account: str | None,
+        target_model: str | None,
+        target_effort: str | None,
+        root: Path | None,
+        designation: Mapping[str, Any] | None,
+        exit_permitted: bool = False,
+    ) -> dict[str, Any]:
+        checks = [*cap_checks, *adm_checks]
+        timed_out = any(c["code"] == "cto-probe-timeout" for c in checks)
+        cap_ok = bool(cap_checks) and all(c["ok"] for c in cap_checks) and not timed_out
+        adm_ok = bool(adm_checks) and all(c["ok"] for c in adm_checks) and not timed_out
+        start_ok = cap_ok and adm_ok
+        ready = cap_ok if mode == "capability" else start_ok
+        tuple_dig = (
+            cto_tuple_digest(target_provider, target_account, target_model, target_effort)
+            if target_provider and target_account and target_model and target_effort
+            else None
+        )
+        return {
+            "schema_version": 2,
+            "mode": mode,
+            "provider": target_provider,
+            "account": target_account,
+            "model": target_model,
+            "effort": target_effort,
+            "tuple_digest": tuple_dig,
+            "designation_revision": designation["revision"] if designation else None,
+            "designation_digest": designation["designation_digest"] if designation else None,
+            "designation_state": designation["state"] if designation else None,
+            "workspace_sha256": _sha256_path(root) if root is not None else None,
+            "interpreter_sha256": _sha256_path(actual_interpreter),
+            "release": release,
+            "capability_ready": cap_ok,
+            "start_permitted": start_ok,
+            "exit_permitted": bool(start_ok and exit_permitted),
+            "ready": ready,
+            "checks": checks,
+            "checked_at": datetime.now(UTC).isoformat(),
+        }
+
+    # 1. Bind release & interpreter.
+    if expected_release is not None and expected_release != release:
+        cap_checks.append({"code": "cto-release-mismatch", "ok": False, "detail": "Installed release did not match."})
+    else:
+        cap_checks.append({"code": "cto-release", "ok": True, "detail": f"Release {release}."})
+
+    interp_ok = True
+    lu_py = os.environ.get("LU_PYTHON", "")
+    if lu_py:
+        try:
+            if _canonical_interpreter(Path(lu_py)) != actual_interpreter:
+                interp_ok = False
+        except (OSError, ValueError):
+            interp_ok = False
+    if expected_interpreter is not None:
+        try:
+            if _canonical_interpreter(expected_interpreter) != actual_interpreter:
+                interp_ok = False
+        except (OSError, ValueError):
+            interp_ok = False
+    cap_checks.append({
+        "code": "cto-interpreter" if interp_ok else "cto-interpreter-mismatch",
+        "ok": interp_ok,
+        "detail": "Interpreter binding verified." if interp_ok else "Interpreter binding did not match.",
+    })
+
+    # 2. Bind host policy & workspace.
+    try:
+        wrapper_path = default_cto_start_wrapper() if wrapper is None else wrapper
+        policy = cto_start_policy(wrapper_path)
+        root, cfg = _validated_policy_paths(policy)
+        if workspace is not None and workspace != root:
+            raise ValueError("workspace mismatch")
+    except (KeyError, OSError, RuntimeError, ValueError):
+        cap_checks.append({
+            "code": "cto-start-policy-unverified",
+            "ok": False,
+            "detail": "CTO workspace policy unavailable.",
+        })
+        return _finish(
+            target_provider=provider,
+            target_account=account,
+            target_model=None,
+            target_effort=None,
+            root=None,
+            designation=None,
+        )
+
+    # 3. Read current designation (read-only; never mutates).
+    designation: dict[str, Any] | None = None
+    designation_error: str | None = None
+    try:
+        designation = read_cto_designation_file(cfg, policy=policy, check_enabled=False)
+    except CtoDesignationRefused as exc:
+        designation_error = exc.code
+    except Exception:
+        designation_error = "CTO_DESIGNATION_SCHEMA_INVALID"
+
+    target_provider = provider or (designation["provider"] if designation else None)
+    if target_provider not in {"claude", "codex"}:
+        adm_checks.append({
+            "code": designation_error or "CTO_DESIGNATION_MISSING",
+            "ok": False,
+            "detail": "CTO provider could not be resolved from designation.",
+        })
+        return _finish(
+            target_provider=None,
+            target_account=account,
+            target_model=None,
+            target_effort=None,
+            root=root,
+            designation=designation,
+        )
+
+    target_model = "claude-opus-5-5" if target_provider == "claude" else "gpt-6.3-astra"
+    target_effort = "high"
+    target_account = account
+    if target_account is None:
+        if designation is not None and designation["provider"] == target_provider:
+            target_account = designation["account"]
+        elif target_provider == "codex":
+            target_account = policy["CODEX_ACCOUNT"]
+        else:
+            # Never substitute account a for absent or corrupt required account data.
+            selected = _check(root, "CTO_LEGACY_ACCOUNT_INVALID", "cto_start_saved_account", str(cfg / "claude-account"), deadline=deadline)
+            if selected["ok"]:
+                try:
+                    raw_acct = _call(root, "cto_start_saved_account", str(cfg / "claude-account"), deadline=deadline)
+                    acct_val = raw_acct.stdout.strip()
+                    if raw_acct.returncode == 0 and acct_val in {"a", "b"}:
+                        target_account = acct_val
+                except (OSError, subprocess.SubprocessError):
+                    target_account = None
+
+    # Validate candidate tuple against catalog and host policy.
+    tuple_ok = False
+    if target_account is None:
+        cap_checks.append({
+            "code": "CTO_DESIGNATION_ACCOUNT_INVALID",
+            "ok": False,
+            "detail": "Required account selection is absent or invalid.",
+        })
+    else:
+        try:
+            validate_cto_tuple(
+                target_provider,
+                target_account,
+                target_model,
+                target_effort,
+                policy=policy,
+                check_enabled=True,
+            )
+            tuple_ok = True
+            cap_checks.append({"code": "cto-target-tuple", "ok": True, "detail": "Candidate tuple verified."})
+        except CtoDesignationRefused as exc:
+            cap_checks.append({"code": exc.code, "ok": False, "detail": "Candidate tuple refused by catalog or policy."})
+
+    # 4. Unconditional role check.
+    try:
+        codex_cto_role(cfg / "CTO-ROLE-PROMPT.txt", root)
+    except SupervisorError:
+        cap_checks.append({"code": "cto-role-readable", "ok": False, "detail": "CTO role prompt is missing or unsafe."})
+    else:
+        cap_checks.append({"code": "cto-role-readable", "ok": True, "detail": "Passed."})
+
+    # 5. Unconditional tracker executable & real tracker read.
+    if time.monotonic() >= deadline:
+        cap_checks.append({"code": "cto-probe-timeout", "ok": False, "detail": "Probe exceeded its 15-second budget."})
+        return _finish(
+            target_provider=target_provider,
+            target_account=target_account,
+            target_model=target_model,
+            target_effort=target_effort,
+            root=root,
+            designation=designation,
+        )
+    cap_checks.append(_check_tracker(deadline))
+
+    # 6. Unconditional Monitor health & authoritative stream schema.
+    if time.monotonic() >= deadline:
+        cap_checks.append({"code": "cto-probe-timeout", "ok": False, "detail": "Probe exceeded its 15-second budget."})
+        return _finish(
+            target_provider=target_provider,
+            target_account=target_account,
+            target_model=target_model,
+            target_effort=target_effort,
+            root=root,
+            designation=designation,
+        )
+    monitor_checks, live_lease = _check_monitor(deadline, designation)
+    cap_checks.extend(monitor_checks)
+
+    # 7. Provider-specific read-only capability checks.
+    if time.monotonic() < deadline:
+        if target_provider == "codex":
+            opt_in = _check(root, "CTO_CODEX_OPT_IN_REQUIRED", "cto_start_codex_opt_in", policy["CODEX_ENABLED"], deadline=deadline)
+            launcher_chk = _check(
+                root,
+                "CTO_CODEX_LAUNCHER_UNAVAILABLE",
+                "cto_start_codex_launcher",
+                target_account or "",
+                policy["CODEX_LAUNCHER"],
+                deadline=deadline,
+            )
+            cap_checks.extend((opt_in, launcher_chk))
+            if opt_in["ok"] and launcher_chk["ok"] and target_account and time.monotonic() < deadline:
+                cap_checks.append(_check(root, "cto-codex-native", "probe_codex", target_account, deadline=deadline))
+            if target_account and time.monotonic() < deadline:
+                cap_checks.append(_check_codex_quota(target_account, deadline))
+        else:
+            launcher = Path(policy["LAUNCHER"])
+            available = (
+                launcher.is_absolute()
+                and not launcher.is_symlink()
+                and launcher.is_file()
+                and os.access(launcher, os.X_OK)
+            )
+            cap_checks.append({"code": "claude-launcher", "ok": available, "detail": "Package launcher availability."})
+            if time.monotonic() < deadline:
+                cap_checks.append(_check(root, "claude-workspace-hooks", "probe_claude_hooks", deadline=deadline))
+            if time.monotonic() < deadline:
+                cap_checks.append(_check(root, "claude-profile", "probe_claude_profile", target_model, deadline=deadline))
+            if tuple_ok and target_account in {"a", "b"}:
+                directory = policy["ACCOUNT_" + target_account.upper()]
+                try:
+                    trust_state = claude_workspace_trust(
+                        str(root),
+                        {**os.environ, "CLAUDE_CONFIG_DIR": directory},
+                        write=False,
+                    )
+                    if trust_state == "trusted":
+                        cap_checks.append({"code": "claude-trust", "ok": True, "detail": "Workspace trusted."})
+                    else:
+                        cap_checks.append({
+                            "code": "cto-claude-workspace-untrusted",
+                            "ok": False,
+                            "detail": "Workspace is not trusted in the selected Claude config.",
+                        })
+                except ClaudeTrustRefusedError as exc:
+                    cap_checks.append({
+                        "code": f"cto-claude-trust-{exc.reason}",
+                        "ok": False,
+                        "detail": "Claude workspace trust check refused.",
+                    })
+                if time.monotonic() < deadline:
+                    cap_checks.append(
+                        _check(root, "claude-account", "cto_start_claude_auth", target_account, directory, deadline=deadline)
+                    )
+                if time.monotonic() < deadline:
+                    cap_checks.append(
+                        _check(root, "claude-weekly-usage", "probe_claude_weekly", directory, deadline=deadline)
+                    )
+
+    # 8. Admission checks: designation match + rollover gate (unconditional, even with Codex disabled).
+    if designation is None:
+        adm_checks.append({
+            "code": designation_error or "CTO_DESIGNATION_MISSING",
+            "ok": False,
+            "detail": "Approved CTO designation is missing or invalid.",
+        })
+    else:
+        des_code = "cto-designation"
+        des_ok = True
+        des_detail = "Approved designation matches target."
+        if designation["provider"] != target_provider:
+            des_code, des_ok, des_detail = "CTO_DESIGNATION_PROVIDER_MISMATCH", False, "Designation names another provider."
+        elif target_account is None or designation["account"] != target_account:
+            des_code, des_ok, des_detail = "CTO_DESIGNATION_ACCOUNT_MISMATCH", False, "Designation names another account."
+        elif designation["model"] != target_model:
+            des_code, des_ok, des_detail = "CTO_DESIGNATION_MODEL_MISMATCH", False, "Designation names another model."
+        elif designation["effort"] != target_effort:
+            des_code, des_ok, des_detail = "CTO_DESIGNATION_EFFORT_MISMATCH", False, "Designation names another effort."
+        elif expected_revision is not None and designation["revision"] != expected_revision:
+            des_code, des_ok, des_detail = "CTO_DESIGNATION_REVISION_CHANGED", False, "Designation revision changed."
+        elif expected_digest is not None and designation["designation_digest"] != expected_digest:
+            des_code, des_ok, des_detail = "CTO_DESIGNATION_DIGEST_MISMATCH", False, "Designation digest did not match."
+        adm_checks.append({"code": des_code, "ok": des_ok, "detail": des_detail})
+
+    exit_permitted = False
+    if time.monotonic() >= deadline:
+        adm_checks.append({"code": "cto-probe-timeout", "ok": False, "detail": "Probe exceeded its 15-second budget."})
+    else:
+        try:
+            rollover_proc = _call(root, "cto_start_rollover", target_provider, "-B", deadline=deadline)
+        except subprocess.TimeoutExpired:
+            adm_checks.append({"code": "cto-probe-timeout", "ok": False, "detail": "Rollover check timed out."})
+        except (OSError, subprocess.SubprocessError):
+            adm_checks.append({
+                "code": "CTO_PROVIDER_PREFLIGHT_UNAVAILABLE",
+                "ok": False,
+                "detail": "Rollover check could not complete.",
+            })
+        else:
+            if rollover_proc.returncode == 0:
+                receipt = rollover_proc.stdout.strip()
+                adm_checks.append({"code": "CTO_PROVIDER_PREFLIGHT_REFUSED", "ok": True, "detail": "Passed."})
+                if (
+                    live_lease is not None
+                    and live_lease.get("state") == "active"
+                    and designation is not None
+                    and (
+                        re.fullmatch(r"[0-9a-f]{64}", receipt)
+                        or (designation["state"] == "confirmed" and receipt == "none")
+                    )
+                ):
+                    exit_permitted = True
+            else:
+                refused = _REFUSAL.search(rollover_proc.stderr)
+                adm_checks.append({
+                    "code": refused[1] if refused else "CTO_PROVIDER_PREFLIGHT_REFUSED",
+                    "ok": False,
+                    "detail": "Refused by the shared start check.",
+                })
+
+    return _finish(
+        target_provider=target_provider,
+        target_account=target_account,
+        target_model=target_model,
+        target_effort=target_effort,
+        root=root,
+        designation=designation,
+        exit_permitted=exit_permitted,
+    )
+
+
+def probe(provider: str, workspace: Path | None) -> list[Check]:
+    """Compatibility helper returning the check list for ``provider``."""
+    checks: list[Check] = probe_report(provider, workspace)["checks"]
     return checks
 
 
@@ -175,7 +945,38 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
     if args.workspace is not None and not args.workspace.is_absolute():
         parser.error("--workspace must be absolute")
-    return _report(args.provider, probe(args.provider, args.workspace))
+    if args.expected_interpreter is not None and not args.expected_interpreter.is_absolute():
+        parser.error("--expected-interpreter must be absolute")
+    if not (0 < args.timeout <= _MAX_PROBE_TIMEOUT_SECONDS):
+        parser.error(f"--timeout must be between 0 and {_MAX_PROBE_TIMEOUT_SECONDS:g} seconds")
+    if (
+        args.provider is not None
+        and args.account is None
+        and args.mode == "admission"
+        and args.expected_revision is None
+        and args.expected_digest is None
+        and args.expected_release is None
+        and args.expected_interpreter is None
+        and args.timeout == DEFAULT_PROBE_TIMEOUT_SECONDS
+        and probe is not _ORIG_PROBE
+    ):
+        return _report(args.provider, probe(args.provider, args.workspace))
+    verdict = probe_report(
+        args.provider,
+        args.workspace,
+        account=args.account,
+        mode=args.mode,
+        expected_revision=args.expected_revision,
+        expected_digest=args.expected_digest,
+        expected_release=args.expected_release,
+        expected_interpreter=args.expected_interpreter,
+        timeout_seconds=args.timeout,
+    )
+    print(json.dumps(verdict))
+    return 0 if verdict["ready"] else 3
+
+
+_ORIG_PROBE = probe
 
 
 if __name__ == "__main__":

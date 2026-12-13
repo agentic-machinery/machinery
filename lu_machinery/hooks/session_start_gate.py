@@ -375,7 +375,44 @@ def phase_rollover_detect(args: argparse.Namespace) -> dict[str, Any]:
                 "status": "stop", "detect_status": "blocked",
                 "context": "ERROR: CTO_ROLLOVER_DESTINATION_UNVERIFIED. Stop.",
             }
-        stream_args += ["--cto-target", cto_target]
+        try:
+            from lu_machinery.agent_runtime.codex_accounts import CodexAccountRefused, codex_account_home
+            from lu_machinery.session_supervisor import (
+                CtoDesignationRefused,
+                _env_positive_int,
+                resolve_cto_designation,
+            )
+
+            project_dir = getattr(args, "project_dir", "") or ""
+            observed_model = getattr(args, "observed_model", "") or ""
+            resolved = resolve_cto_designation(
+                provider=cto_target,
+                claude_config_dir=os.environ.get("CLAUDE_CONFIG_DIR") if cto_target == "claude" and os.environ.get("CLAUDE_CONFIG_DIR") else None,
+                model=observed_model or None,
+                workspace=Path(project_dir) if project_dir else None,
+                expected_revision=_env_positive_int(os.environ, "CTO_DESIGNATION_REVISION"),
+                expected_digest=os.environ.get("CTO_DESIGNATION_DIGEST") or None,
+                expected_role_sha256=os.environ.get("CTO_DESIGNATION_ROLE_SHA256") or None,
+            )
+            if (
+                cto_target == "codex"
+                and os.environ.get("CODEX_HOME")
+                and Path(os.environ["CODEX_HOME"]).resolve(strict=True)
+                != codex_account_home(resolved["account"]).resolve(strict=True)
+            ):
+                raise CtoDesignationRefused("CTO_DESIGNATION_ACCOUNT_MISMATCH")
+        except CtoDesignationRefused as exc:
+            return {"status": "stop", "detect_status": "blocked", "context": f"ERROR: {exc.code}. Stop."}
+        except (CodexAccountRefused, OSError, RuntimeError, ValueError):
+            return {
+                "status": "stop", "detect_status": "blocked",
+                "context": "ERROR: CTO_DESIGNATION_ACCOUNT_MISMATCH. Stop.",
+            }
+        stream_args += [
+            "--cto-target", cto_target,
+            "--cto-designation-revision", str(resolved["revision"]),
+            "--cto-designation-digest", str(resolved["designation_digest"]),
+        ]
         receipt = os.environ.get("CTO_LAUNCHER_ROLLOVER_RECEIPT", "")
         if receipt:
             stream_args += ["--cto-receipt", receipt]
@@ -402,7 +439,7 @@ def phase_rollover_detect(args: argparse.Namespace) -> dict[str, Any]:
     if rc != 0:
         payload = _parse_protocol_payload(out, err)
         error_code = str(payload.get("error_code") or "") if isinstance(payload, dict) else ""
-        if cto_target and error_code.startswith("CTO_ROLLOVER_"):
+        if cto_target and error_code.startswith(("CTO_ROLLOVER_", "CTO_DESIGNATION_", "CTO_CODEX_")):
             return {"status": "stop", "detect_status": "blocked", "context": f"ERROR: {error_code}. Stop."}
         if error_code == "MULTIPLE_LIVE_PENDING_ROLLOVERS":
             try:

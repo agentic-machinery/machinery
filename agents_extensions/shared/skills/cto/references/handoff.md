@@ -26,10 +26,9 @@ a host unit, arm a wake on that unit.
    uncertain write. Prepare the directed rollover through
    [thread-rollover](../../thread-rollover/references/prepare.md#native-cto-transfer)
    using that exact note ID. Keep the resulting packet receipt outside the note.
-   If the handoff names the Claude account the next seat must run on, set the CTO launcher's saved
-   default Claude account to it (see the private operations doc) before the seat restarts, so a
-   relaunch with no account argument starts on it. That setting is separate from the dispatch
-   default account; both must name the same account when the handoff moves the seat.
+   Do not edit `claude-account` or `cto-provider`: the next CTO provider, account, model and
+   effort come solely from `cto-designation.v1.json` written through the operator-authorized
+   `cto-designation-set` compare-and-swap command.
 6. List every background task and Monitor stream you started. In Claude, use
    `TaskStop` for background tasks other than the retained inbox and worker
    watchers. The keeper answers Claude's exit dialogue. In Codex, the
@@ -49,6 +48,8 @@ The `handoff_note` contains:
   - `Predecessor thread: <native SessionStart ID>`
   - `Stream generation: <SESSION_STREAM_GENERATION>`
   - `Destination provider: <claude|codex>`
+  - `Designation revision: <exact approved designation revision>`
+  - `Target digest: <exact 64-hex target tuple digest>`
 - Mode: CTO-only or lanes running, worker cap and reviewer defaults in force.
 - Disk used and free, and what was cleaned this session.
 - Every open PR touched: repository, number, head SHA, verdict at that head, CI and queue state.

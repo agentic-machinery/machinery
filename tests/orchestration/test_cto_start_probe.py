@@ -1,15 +1,39 @@
 """Fixture-only tests for start refusal coverage and the probe's public verdict."""
+from __future__ import annotations
+
 import ast
+import hashlib
+import http.server
 import json
+import os
 import re
 import shlex
 import subprocess
+import sys
+import threading
+import time
+from collections.abc import Iterator
+from contextlib import contextmanager
+from datetime import UTC, datetime, timedelta
+from pathlib import Path
+from typing import Any
 
 import pytest
 
 from lu_machinery.common.repo_root import machinery_path
 from lu_machinery.orchestration import cto_start_probe as probe
-from lu_machinery.session_supervisor import cto_start_policy
+from lu_machinery.orchestration import thread_handoff as th
+from lu_machinery.session_canary import handoff_select
+from lu_machinery.session_supervisor import (
+    CTO_DESIGNATION_FILENAME,
+    CTO_DESIGNATION_SCHEMA_VERSION,
+    cto_designation_digest,
+    cto_start_policy,
+    cto_tuple_digest,
+)
+from tests.host_context.conftest import build_host_layout
+from tests.host_context.conftest import git as fixture_git
+from tests.launcher_sandbox import launcher_environment
 
 _WORKSPACE_START = machinery_path("lib/lu-start-cto.workspace.sh")
 _CODEX_CODES = {
@@ -22,23 +46,39 @@ _CODEX_CODES = {
 }
 _WORKSPACE_CODES = {
     "CTO_CODEX_LAUNCHER_UNAVAILABLE", "CTO_CODEX_OPT_IN_REQUIRED",
+    "CTO_DESIGNATION_ACCOUNT_INVALID", "CTO_DESIGNATION_ACCOUNT_MISMATCH",
+    "CTO_DESIGNATION_MODEL_MISMATCH", "CTO_DESIGNATION_POLICY_UNVERIFIED",
+    "CTO_DESIGNATION_RESOLVER_UNAVAILABLE", "CTO_DESIGNATION_REVISION_CHANGED",
+    "CTO_LEGACY_ACCOUNT_INVALID",
     "CTO_PROVIDER_PREFLIGHT_REFUSED", "CTO_PROVIDER_PREFLIGHT_UNAVAILABLE",
 }
 _LAUNCH_CONTEXT_ONLY = {
     "CTO_PROVIDER_ARGUMENT_INVALID", "CTO_CODEX_CLAUDE_ACCOUNT_CONFLICT",
-    "CTO_PROVIDER_INTENT_INVALID", "CTO_PROVIDER_INTENT_UNAVAILABLE",
+    "CTO_DESIGNATION_OVERRIDE_REFUSED",
     "CTO_SUPERVISOR_PROVIDER_MISMATCH", "CTO_PROVIDER_PREFLIGHT_CHANGED",
+}
+_WORKSPACE_ENV_VARS = {
+    "CTO_LAUNCHER_ROLLOVER_RECEIPT",
+    "CTO_START_EXPECTED_RECEIPT",
+    "CTO_START_EXPECTED_REVISION",
+    "CTO_START_EXPECTED_DIGEST",
+    "CTO_START_EXPECTED_ROLE_SHA256",
+    "CTO_DESIGNATION_REVISION",
+    "CTO_DESIGNATION_DIGEST",
+    "CTO_DESIGNATION_TUPLE_DIGEST",
+    "CTO_DESIGNATION_ROLE_SHA256",
 }
 
 
 def test_census_fails_for_uncovered_start_refusal():
+    """Defect class: new workspace or Codex start refusal codes added without probe coverage."""
     source = ast.parse(machinery_path("agent_runtime/codex_hook_probe.py").read_text())
     codex = {
         node.args[0].value for node in ast.walk(source)
         if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id == "CtoCodexRefused"
     }
     workspace = set(re.findall(r"\bCTO_[A-Z_]+\b", _WORKSPACE_START.read_text()))
-    workspace -= {"CTO_LAUNCHER_ROLLOVER_RECEIPT", "CTO_START_EXPECTED_RECEIPT"}
+    workspace -= _WORKSPACE_ENV_VARS
     assert codex == _CODEX_CODES
     assert workspace == _WORKSPACE_CODES | _LAUNCH_CONTEXT_ONLY
     assert 'launcher_error "Claude weekly usage is ' in machinery_path("lib/launcher_core.sh").read_text()
@@ -104,12 +144,645 @@ def test_usage_error_and_ready_exit_are_distinct(tmp_path, monkeypatch, capsys):
 @pytest.mark.parametrize(("usage", "detail"), [
     ("99", "The Claude weekly usage stop refused launch."),
     ("unknown", "Weekly usage unknown. The launcher can start with a warning."),
+    ("override", "Weekly usage unknown. The launcher can start with a warning."),
+    ("not-a-number", "Weekly usage unknown. The launcher can start with a warning."),
 ])
 def test_claude_weekly_stop_or_missing_usage_prevents_ready(tmp_path, monkeypatch, usage, detail):
+    """Defect class: unknown, overridden, malformed or capped Claude usage passing readiness."""
     fake_python = tmp_path / "checkout-python"
     fake_python.write_text(f"#!/bin/bash\n [ \"$1 $2\" = '-I -B' ] || exit 4\n echo {shlex.quote(usage)}\n")
     fake_python.chmod(0o700)
     monkeypatch.setenv("LU_PYTHON", str(fake_python))
-    monkeypatch.delenv("LU_CLAUDE_CAP_OVERRIDE", raising=False)
+    monkeypatch.setenv("LU_CLAUDE_CAP_OVERRIDE", "1")
     result = probe._check(tmp_path, "claude-weekly-usage", "probe_claude_weekly", str(tmp_path))
     assert result == {"code": "claude-weekly-usage", "ok": False, "detail": detail}
+    # Even if a child bypasses shell normalization and emits raw 'override' or non-numeric text, _check refuses.
+    monkeypatch.setattr(probe, "_call", lambda *_a, **_kw: subprocess.CompletedProcess([], 0, "override\n", ""))
+    assert probe._check(tmp_path, "claude-weekly-usage", "probe_claude_weekly", str(tmp_path))["ok"] is False
+    monkeypatch.setattr(probe, "_call", lambda *_a, **_kw: subprocess.CompletedProcess([], 0, "bogus\n", ""))
+    assert probe._check(tmp_path, "claude-weekly-usage", "probe_claude_weekly", str(tmp_path))["ok"] is False
+
+
+def test_cto_driver_state_cli_requires_configured_absolute_executable_under_stripped_path(tmp_path, monkeypatch):
+    """Defect class: PATH lookup or relative tracker command resolving CTO handoff notes."""
+    tracker = tmp_path / "lu-driver-state"
+    note_item = {
+        "id": "C-99", "lane": "cto", "kind": "handoff_note", "status": "open",
+        "statement": "Handoff token: t1", "created_utc": "2026-12-13T00:00:00Z",
+    }
+    tracker.write_text(
+        "#!/bin/sh\n"
+        f"if [ \"$1\" = show ]; then printf '%s\\n' {shlex.quote(json.dumps(note_item))}; "
+        f"else printf '%s\\n' {shlex.quote(json.dumps([note_item]))}; fi\n"
+    )
+    tracker.chmod(0o755)
+
+    monkeypatch.setenv("PATH", "")
+    monkeypatch.setenv("LU_DRIVER_STATE_CLI", str(tracker))
+    assert handoff_select.cto_driver_state_cli() == str(tracker)
+    note = handoff_select.read_newest_handoff_note("cto")
+    assert note is not None and note["id"] == "C-99"
+
+    # Relative path is refused even if present on PATH.
+    monkeypatch.setenv("PATH", str(tmp_path))
+    monkeypatch.setenv("LU_DRIVER_STATE_CLI", "lu-driver-state")
+    assert handoff_select.cto_driver_state_cli() is None
+    assert handoff_select.read_newest_handoff_note("cto") is None
+
+    # Unset or non-executable fails closed.
+    monkeypatch.delenv("LU_DRIVER_STATE_CLI", raising=False)
+    assert handoff_select.cto_driver_state_cli() is None
+    tracker.chmod(0o644)
+    monkeypatch.setenv("LU_DRIVER_STATE_CLI", str(tracker))
+    assert handoff_select.cto_driver_state_cli() is None
+
+
+@contextmanager
+def _probe_monitor_server(state: dict[str, Any]) -> Iterator[str]:
+    class Handler(http.server.BaseHTTPRequestHandler):
+        def do_GET(self) -> None:
+            path = self.path.split("?", 1)[0]
+            if state.get("deny_all"):
+                self.send_response(403)
+                self.end_headers()
+                return
+            if path == "/api/epics/v1/health":
+                payload = state["health"]
+            elif path == f"/api/epics/v1/{state['stream_id']}":
+                payload = state["stream_response"]
+            elif path == "/api/state/routing-budget":
+                payload = state["routing_budget"]
+            else:
+                self.send_response(404)
+                self.end_headers()
+                return
+            body = json.dumps(payload).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, _format: str, *_args: object) -> None:
+            return
+
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        yield f"http://127.0.0.1:{server.server_address[1]}"
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=5)
+
+
+def _write_designation(
+    cfg: Path,
+    *,
+    stream_id: str,
+    provider: str,
+    account: str,
+    model: str,
+    revision: int,
+    state: str,
+    source_provider: str | None = None,
+    source_account: str | None = None,
+    source_model: str | None = None,
+    source_generation: int = 1,
+    confirmed_generation: int | None = 1,
+) -> dict[str, Any]:
+    sp = source_provider or provider
+    sa = source_account or account
+    sm = source_model or model
+    record: dict[str, Any] = {
+        "schema_version": CTO_DESIGNATION_SCHEMA_VERSION,
+        "revision": revision,
+        "stream_id": stream_id,
+        "provider": provider,
+        "account": account,
+        "model": model,
+        "effort": "high",
+        "approval_ref": f"op-fixture-{revision}",
+        "state": state,
+        "updated_at": datetime.now(UTC).isoformat().replace("+00:00", "Z"),
+        "confirmed_generation": confirmed_generation if state == "confirmed" else None,
+        "rollback_of_revision": None,
+        "source": {
+            "provider": sp,
+            "account": sa,
+            "model": sm,
+            "effort": "high",
+            "tuple_digest": cto_tuple_digest(sp, sa, sm, "high"),
+            "stream_generation": source_generation,
+            "stream_lease_digest": "a" * 64,
+        },
+        "tuple_digest": cto_tuple_digest(provider, account, model, "high"),
+    }
+    record["designation_digest"] = cto_designation_digest(record)
+    dest = cfg / CTO_DESIGNATION_FILENAME
+    dest.write_text(json.dumps(record, indent=2) + "\n", encoding="utf-8")
+    dest.chmod(0o600)
+    return record
+
+
+def _build_real_probe_fixture(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    monitor_url: str,
+    codex_enabled: str = "1",
+) -> dict[str, Any]:
+    home = tmp_path / "home"
+    home.mkdir(mode=0o700)
+    bindir = home / ".local/bin"
+    bindir.mkdir(parents=True)
+    cfg = tmp_path / "cfg"
+    cfg.mkdir(mode=0o700)
+    ws = tmp_path / "workspace"
+    ws.mkdir()
+    state_root = tmp_path / "state"
+    state_root.mkdir(mode=0o700)
+    primary = tmp_path / "primary"
+    subprocess.run(
+        ["git", "init", "-q", "-b", "main", str(primary)],
+        check=True, timeout=30,
+        env={"PATH": os.defpath, "HOME": str(tmp_path), "GIT_CONFIG_NOSYSTEM": "1"},
+    )
+    fixture_git(primary, "remote", "add", "origin", "https://github.com/agentic-machinery/machinery.git")
+    layout = build_host_layout(tmp_path / "host-binding")
+    layout.data["state_root"] = str(state_root)
+    layout.data["repos"]["machinery"] = str(primary)
+    layout.data["monitor_url"] = monitor_url
+    layout.write()
+    inventory = json.loads(machinery_path("agent_deploy/release.v1.json").read_bytes())
+    settings: dict[str, list[dict[str, Any]]] = {}
+    for requirement in inventory["required_hooks"]["claude"][".claude/settings.json"]:
+        settings.setdefault(requirement["path"][-1], []).append({**requirement["group"], "hooks": requirement["hooks"]})
+    source = ws / "agents_extensions"
+    (source / "claude").mkdir(parents=True)
+    (source / "claude/settings.json").write_text(json.dumps({"hooks": settings}), encoding="utf-8")
+    (source / "deployment.v1.json").write_text(
+        json.dumps({
+            "providers": ["claude", "codex"],
+            "codex_cto": True,
+            "sources": {"claude": {"path": "agents_extensions/claude", "required": True}},
+            "preserve": [],
+        }),
+        encoding="utf-8",
+    )
+    base_env = launcher_environment(tmp_path=tmp_path)
+    for stale_key in (
+        "FLEET_COMMS_ROOT", "LU_TASKS_DIR", "LU_GITHUB_CACHE_DIR", "LU_PRODUCT_ROOT",
+        "LEARN_UKRAINIAN_STATE_ROOT", "LEARN_UKRAINIAN_PRIMARY_REPO_ROOT",
+        "LEARN_UKRAINIAN_BATCH_STATE_DIR", "LU_HOST_CONTEXT_PATH", "LU_MONITOR_LOOPBACK",
+        "DELEGATE_MONITOR_API", "LU_PYTHON", "LEARN_UKRAINIAN_PYTHON",
+    ):
+        base_env.pop(stale_key, None)
+        monkeypatch.delenv(stale_key, raising=False)
+    deploy_env = {
+        **base_env, **layout.env,
+        "LU_STATE_ROOT": str(state_root), "LU_PRIMARY_REPO_ROOT": str(primary),
+        "LU_MONITOR_LOOPBACK": monitor_url, "LU_PYTHON": str(layout.python),
+    }
+    deployed = subprocess.run(
+        [str(layout.python), "-I", "-m", "lu_machinery.agent_deploy", "--workspace", "--project-root", str(ws)],
+        cwd=ws, env=deploy_env, capture_output=True, text=True, check=False, timeout=60,
+    )
+    assert deployed.returncode == 0, deployed.stdout + deployed.stderr
+    (cfg / "CTO-ROLE-PROMPT.txt").write_text("fixture CTO role prompt\n", encoding="utf-8")
+    (cfg / "CTO-ROLE-PROMPT.txt").chmod(0o600)
+
+    acct_a = home / ".claude"
+    acct_a.mkdir(mode=0o700)
+    (acct_a / ".credentials.json").write_text('{"token":"ok"}\n', encoding="utf-8")
+    (acct_a / ".claude.json").write_text(
+        json.dumps({"hasCompletedOnboarding": True, "projects": {str(ws): {"hasTrustDialogAccepted": True}}}),
+        encoding="utf-8",
+    )
+    acct_b = tmp_path / "claude-b"
+    acct_b.mkdir(mode=0o700)
+    (acct_b / ".credentials.json").write_text('{"token":"ok"}\n', encoding="utf-8")
+    (acct_b / ".claude.json").write_text(
+        json.dumps({"hasCompletedOnboarding": True, "projects": {str(ws): {"hasTrustDialogAccepted": True}}}),
+        encoding="utf-8",
+    )
+    bindings_file = cfg / "claude_accounts.json"
+    bindings_file.write_text(json.dumps({"schema_version": 1, "accounts": {"b": {"config_dir": str(acct_b)}}}), encoding="utf-8")
+    bindings_file.chmod(0o600)
+
+    codex_home = home / ".codex"
+    codex_home.mkdir(mode=0o700)
+    (codex_home / "auth.json").write_text('{"auth_mode":"chatgpt","tokens":{"access_token":"t"}}\n', encoding="utf-8")
+
+    # Fake claude & codex CLIs in bindir (read-only fixtures).
+    claude_logged_in = tmp_path / "claude-logged-in"
+    claude_logged_in.write_text("1", encoding="utf-8")
+    fake_claude = bindir / "claude"
+    fake_claude.write_text(
+        "#!/bin/sh\n"
+        f"if [ \"$(cat {shlex.quote(str(claude_logged_in))})\" = 1 ]; then\n"
+        "  printf '%s\\n' '{\"loggedIn\": true}'\n"
+        "  exit 0\n"
+        "fi\n"
+        "printf '%s\\n' '{\"loggedIn\": false}'\n"
+        "exit 1\n",
+        encoding="utf-8",
+    )
+    fake_claude.chmod(0o755)
+
+    codex_warning = tmp_path / "codex-warning"
+    codex_warning.write_text("", encoding="utf-8")
+    hooks_json = ws / ".codex/hooks.json"
+    fake_codex = bindir / "codex"
+    fake_codex.write_text(
+        f"#!{sys.executable}\n"
+        "import json, os, sys\n"
+        "from pathlib import Path\n"
+        f"ws = {str(ws)!r}\n"
+        f"hooks_path = Path({str(hooks_json)!r})\n"
+        f"warn_file = Path({str(codex_warning)!r})\n"
+        "args = sys.argv[1:]\n"
+        "cfg = {'features': {'code_mode': True, 'hooks': True}, 'projects': {ws: {'trust_level': 'trusted'}}, "
+        "'model_provider': 'openai', 'service_tier': 'default', 'chatgpt_base_url': 'https://chatgpt.com/backend-api/'}\n"
+        "i = 0\n"
+        "while i < len(args):\n"
+        "    if args[i] == '-c' and i + 1 < len(args):\n"
+        "        k, v = args[i + 1].split('=', 1)\n"
+        "        cfg[k] = json.loads(v)\n"
+        "        i += 2\n"
+        "        continue\n"
+        "    i += 1\n"
+        "hooks_data = json.loads(hooks_path.read_text())['hooks']\n"
+        "inv_hooks = []\n"
+        "for ev, groups in hooks_data.items():\n"
+        "    ev_name = ev[0].lower() + ev[1:]\n"
+        "    for g in groups:\n"
+        "        for h in g['hooks']:\n"
+        "            entry = {'eventName': ev_name, 'matcher': g.get('matcher'), 'sourcePath': str(hooks_path), "
+        "'enabled': True, 'trustStatus': 'trusted', 'async': False, "
+        "'command': h['command'], 'timeoutSec': h['timeout'], 'additionalContextLimit': h.get('additionalContextLimit')}\n"
+        "            inv_hooks.append(entry)\n"
+        "warn = [warn_file.read_text().strip()] if warn_file.read_text().strip() else []\n"
+        "for line in sys.stdin:\n"
+        "    msg = json.loads(line)\n"
+        "    mid = msg.get('id')\n"
+        "    if mid == 0:\n"
+        "        res = {'codexHome': os.environ.get('CODEX_HOME', '')}\n"
+        "    elif mid == 1:\n"
+        "        res = {'data': [{'cwd': ws, 'errors': [], 'warnings': warn, 'hooks': inv_hooks}]}\n"
+        "    elif mid == 2:\n"
+        "        res = {'config': cfg}\n"
+        "    elif mid == 3:\n"
+        "        res = {'requiresOpenaiAuth': True, 'account': {'type': 'chatgpt'}}\n"
+        "    else:\n"
+        "        continue\n"
+        "    print(json.dumps({'id': mid, 'result': res}), flush=True)\n",
+        encoding="utf-8",
+    )
+    fake_codex.chmod(0o755)
+
+    tracker_notes = tmp_path / "tracker-notes.json"
+    tracker_notes.write_text("[]\n", encoding="utf-8")
+    tracker_rc = tmp_path / "tracker-rc"
+    tracker_rc.write_text("0", encoding="utf-8")
+    tracker_cli = tmp_path / "lu-driver-state"
+    tracker_cli.write_text(
+        "#!/bin/sh\n"
+        f"rc=$(cat {shlex.quote(str(tracker_rc))})\n"
+        "if [ \"$rc\" != 0 ]; then exit \"$rc\"; fi\n"
+        f"cat {shlex.quote(str(tracker_notes))}\n",
+        encoding="utf-8",
+    )
+    tracker_cli.chmod(0o755)
+
+    selector = cfg / "selector.sh"
+    selector.write_text("LU_FLEET_REPO_SELECTOR_FILE=/dev/null\n", encoding="utf-8")
+    claude_launcher = machinery_path("start-claude-cto.sh").resolve(strict=True)
+    codex_launcher = machinery_path("start-codex-cto.sh").resolve(strict=True)
+    wrapper = bindir / "lu-start-cto"
+
+    def render_wrapper(enabled: str) -> None:
+        source = _WORKSPACE_START.read_text(encoding="utf-8")
+        for key, value in {
+            "REPO": str(ws),
+            "CFG": str(cfg),
+            "LAUNCHER": str(claude_launcher),
+            "CODEX_LAUNCHER": str(codex_launcher),
+            "CODEX_ENABLED": enabled,
+            "CODEX_ACCOUNT": "sub",
+            "SELECTOR_PROFILE": str(selector),
+            "MODEL": "claude-opus-5-5",
+            "EFFORT": "high",
+            "KICK": "fixture kick",
+            "ACCOUNT_A": str(acct_a),
+            "ACCOUNT_B": str(acct_b),
+        }.items():
+            source = source.replace("@" + key + "@", shlex.quote(value))
+        wrapper.write_text(source, encoding="utf-8")
+        wrapper.chmod(0o755)
+
+    render_wrapper(codex_enabled)
+
+    stream_id = th.cto_rollover_stream()
+    probe_env = {
+        **deploy_env,
+        "HOME": str(home),
+        "PATH": f"{bindir}:/usr/bin:/bin",
+        "LU_PYTHON": str(layout.python),
+        "LEARN_UKRAINIAN_PYTHON": str(layout.python),
+        "LU_DRIVER_STATE_CLI": str(tracker_cli),
+        "LU_CLAUDE_ACCOUNTS_FILE": str(bindings_file),
+    }
+    for drop_key in ("LU_CLAUDE_CAP_OVERRIDE", "CODEX_HOME", "OPENAI_API_KEY",
+                     "CODEX_API_KEY", "CODEX_ACCESS_TOKEN", "OPENAI_BASE_URL"):
+        probe_env.pop(drop_key, None)
+
+    for k, v in probe_env.items():
+        monkeypatch.setenv(k, v)
+
+    def run_probe(*args: str) -> tuple[int, dict[str, Any]]:
+        proc = subprocess.run(
+            [str(layout.python), "-I", "-m", "lu_machinery.orchestration.cto_start_probe", *args],
+            cwd=ws, env=probe_env, capture_output=True, text=True, check=False, timeout=30,
+        )
+        assert proc.stdout.strip(), f"no stdout (rc={proc.returncode}): {proc.stderr}"
+        return proc.returncode, json.loads(proc.stdout)
+
+    return {
+        "home": home, "ws": ws, "cfg": cfg, "acct_a": acct_a, "acct_b": acct_b,
+        "codex_home": codex_home, "wrapper": wrapper, "state_root": state_root,
+        "stream_id": stream_id, "layout": layout, "probe_env": probe_env, "run_probe": run_probe,
+        "claude_logged_in": claude_logged_in, "codex_warning": codex_warning,
+        "tracker_notes": tracker_notes, "tracker_rc": tracker_rc, "tracker_cli": tracker_cli,
+        "render_wrapper": render_wrapper,
+    }
+
+
+def _default_monitor_state(stream_id: str) -> dict[str, Any]:
+    now = datetime.now(UTC)
+    return {
+        "deny_all": False,
+        "stream_id": stream_id,
+        "health": {"schema": "remote-epic-lifecycle.v1", "ok": True, "store_reachable": True},
+        "stream_response": {
+            "schema": "remote-epic-lifecycle.v1",
+            "stream_id": stream_id,
+            "session_state": "active",
+            "lease": {
+                "stream_id": stream_id,
+                "state": "active",
+                "generation": 1,
+                "lease_digest": "a" * 64,
+                "expires_at": (now + timedelta(minutes=15)).isoformat().replace("+00:00", "Z"),
+            },
+            "digest": {"stream_id": stream_id},
+        },
+        "routing_budget": {
+            "generated_at": now.isoformat().replace("+00:00", "Z"),
+            "agents": {
+                "claude": {"stale": False, "codexbar": {"weekly_used_pct": 20.0, "stale": False}},
+                "codex": {"weekly_used_pct": 15.0, "stale": False, "status": "ok"},
+            },
+            "claude_accounts": {"claude:b": {"status": "ok", "stale": False, "weekly": {"left_pct": 75.0}}},
+            "codex_accounts": {"codex:a": {"weekly_used_pct": 15.0, "stale": False, "status": "ok"}},
+        },
+    }
+
+
+def test_probe_claude_and_codex_capability_vs_admission_with_real_fixtures(tmp_path, monkeypatch):
+    """Defect classes: conflated capability vs admission, unredacted paths, conditional rollover checks,
+    account-a fallback, untrusted workspace mutation, Monitor/tracker skips, quota & hook warning bypass."""
+    stream_id = th.cto_rollover_stream()
+    mstate = _default_monitor_state(stream_id)
+    with _probe_monitor_server(mstate) as monitor_url:
+        fx = _build_real_probe_fixture(tmp_path, monkeypatch, monitor_url=monitor_url, codex_enabled="1")
+        cfg = fx["cfg"]
+        ws = fx["ws"]
+        run_probe = fx["run_probe"]
+        layout = fx["layout"]
+        des = _write_designation(
+            cfg, stream_id=stream_id, provider="claude", account="a", model="claude-opus-5-5",
+            revision=1, state="confirmed",
+        )
+
+        # 1. Claude admission ready (no packet, confirmed designation, active lease).
+        layout_release = subprocess.check_output(
+            [str(layout.python), "-I", "-c", "from importlib.metadata import version; print(version('lu-machinery'))"],
+            text=True, timeout=15,
+        ).strip()
+        rc, out = run_probe(
+            "--provider", "claude", "--mode", "admission",
+            "--expected-revision", "1", "--expected-digest", des["designation_digest"],
+            "--expected-release", layout_release,
+            "--expected-interpreter", str(layout.python),
+        )
+        assert rc == 0, [c for c in out["checks"] if not c["ok"]]
+        assert out["capability_ready"] is True
+        assert out["start_permitted"] is True
+        assert out["exit_permitted"] is True
+        assert out["ready"] is True
+        assert out["workspace_sha256"] == hashlib.sha256(str(ws).encode()).hexdigest()
+        assert out["interpreter_sha256"] == hashlib.sha256(str(probe._canonical_interpreter(layout.python)).encode()).hexdigest()
+        # Redaction: raw workspace/config/monitor paths do not leak into serialized JSON.
+        raw_json = json.dumps(out)
+        assert str(ws) not in raw_json and str(cfg) not in raw_json and monitor_url not in raw_json
+
+        # 2. Codex capability ready while Claude is designated -> capability_ready=True, start_permitted=False.
+        rc, cap_codex = run_probe("--provider", "codex", "--account", "sub", "--mode", "capability")
+        assert rc == 0 and cap_codex["capability_ready"] is True, [c for c in cap_codex["checks"] if not c["ok"]]
+        assert cap_codex["start_permitted"] is False
+        assert cap_codex["exit_permitted"] is False
+        assert cap_codex["ready"] is True
+        # Same check in admission mode refuses because designation names claude.
+        rc, adm_codex = run_probe("--provider", "codex", "--account", "sub", "--mode", "admission")
+        assert rc == 3 and adm_codex["capability_ready"] is True and adm_codex["start_permitted"] is False
+        assert adm_codex["ready"] is False
+        assert any(c["code"] == "CTO_DESIGNATION_PROVIDER_MISMATCH" and not c["ok"] for c in adm_codex["checks"])
+
+        # 3. Claude with CODEX_ENABLED=0 still runs unconditional rollover, tracker & Monitor checks.
+        fx["render_wrapper"]("0")
+        rc, claude_no_codex = run_probe("--provider", "claude", "--mode", "admission")
+        assert rc == 0 and claude_no_codex["ready"] is True, [c for c in claude_no_codex["checks"] if not c["ok"]]
+        assert any(c["code"] == "CTO_PROVIDER_PREFLIGHT_REFUSED" and c["ok"] for c in claude_no_codex["checks"])
+        assert any(c["code"] == "cto-tracker-read" and c["ok"] for c in claude_no_codex["checks"])
+        assert any(c["code"] == "cto-monitor-stream" and c["ok"] for c in claude_no_codex["checks"])
+        # Disabled Codex route fails capability check.
+        rc, disabled_codex = run_probe("--provider", "codex", "--account", "sub", "--mode", "capability")
+        assert rc == 3 and disabled_codex["capability_ready"] is False
+        assert any(c["code"] == "CTO_CODEX_OPT_IN_REQUIRED" and not c["ok"] for c in disabled_codex["checks"])
+        fx["render_wrapper"]("1")
+
+        # 4. Pending transfer without packet refuses cold start (admission=False) while capability stays True.
+        _write_designation(
+            cfg, stream_id=stream_id, provider="codex", account="sub", model="gpt-6.3-astra",
+            revision=2, state="pending_transfer",
+            source_provider="claude", source_account="a", source_model="claude-opus-5-5",
+            source_generation=1, confirmed_generation=None,
+        )
+        rc, pending_cap = run_probe("--provider", "codex", "--account", "sub", "--mode", "capability")
+        assert rc == 0 and pending_cap["capability_ready"] is True and pending_cap["start_permitted"] is False
+        rc, pending_adm = run_probe("--provider", "codex", "--account", "sub", "--mode", "admission")
+        assert rc == 3 and pending_adm["ready"] is False
+        assert any(c["code"] == "CTO_ROLLOVER_TRANSFER_REQUIRED" and not c["ok"] for c in pending_adm["checks"])
+
+        # 5. Native Codex hook warning refuses.
+        fx["codex_warning"].write_text("deprecated hook syntax", encoding="utf-8")
+        rc, warn_codex = run_probe("--provider", "codex", "--account", "sub", "--mode", "capability")
+        assert rc == 3 and warn_codex["capability_ready"] is False
+        assert any(c["code"] == "cto-codex-hook-discovery-invalid" and not c["ok"] for c in warn_codex["checks"])
+        fx["codex_warning"].write_text("", encoding="utf-8")
+
+        # 6. Codex weekly quota cap (>=99%) & stale snapshot refuse.
+        mstate["routing_budget"]["codex_accounts"]["codex:a"]["weekly_used_pct"] = 99.0
+        rc, capped_codex = run_probe("--provider", "codex", "--account", "sub", "--mode", "capability")
+        assert rc == 3 and capped_codex["capability_ready"] is False
+        assert any(c["code"] == "codex-weekly-usage" and not c["ok"] for c in capped_codex["checks"])
+        mstate["routing_budget"]["codex_accounts"]["codex:a"]["weekly_used_pct"] = 15.0
+        mstate["routing_budget"]["codex_accounts"]["codex:a"]["stale"] = True
+        rc, stale_codex = run_probe("--provider", "codex", "--account", "sub", "--mode", "capability")
+        assert rc == 3 and stale_codex["capability_ready"] is False
+        assert any(c["code"] == "codex-weekly-usage" and not c["ok"] for c in stale_codex["checks"])
+        mstate["routing_budget"]["codex_accounts"]["codex:a"]["stale"] = False
+
+        # 7. Restore confirmed Claude designation and verify negative checks:
+        _write_designation(
+            cfg, stream_id=stream_id, provider="claude", account="a", model="claude-opus-5-5",
+            revision=3, state="confirmed", source_generation=1, confirmed_generation=1,
+        )
+        # Release & interpreter mismatches refuse (even another venv pointing to the same base CPython!).
+        rc, bad_rel = run_probe("--provider", "claude", "--expected-release", "0.0.0-wrong")
+        assert rc == 3 and bad_rel["ready"] is False and any(c["code"] == "cto-release-mismatch" for c in bad_rel["checks"])
+        rc, bad_interp = run_probe("--provider", "claude", "--expected-interpreter", sys.executable)
+        assert rc == 3 and bad_interp["ready"] is False and any(c["code"] == "cto-interpreter-mismatch" for c in bad_interp["checks"])
+
+        # Unreadable tracker fails closed.
+        fx["tracker_rc"].write_text("2", encoding="utf-8")
+        rc, bad_tracker = run_probe("--provider", "claude")
+        assert rc == 3 and bad_tracker["ready"] is False and any(c["code"] == "cto-tracker-unreadable" for c in bad_tracker["checks"])
+        fx["tracker_rc"].write_text("0", encoding="utf-8")
+
+        # Monitor 403 denial, wrong stream, and expired lease fail closed.
+        mstate["deny_all"] = True
+        rc, denied = run_probe("--provider", "claude")
+        assert rc == 3 and denied["ready"] is False and any(c["code"] == "cto-monitor-denied" for c in denied["checks"])
+        mstate["deny_all"] = False
+
+        orig_stream = mstate["stream_response"]["stream_id"]
+        mstate["stream_response"]["stream_id"] = "epic:99999"
+        rc, wrong_stream = run_probe("--provider", "claude")
+        assert rc == 3 and wrong_stream["ready"] is False and any(c["code"] == "cto-monitor-stream-invalid" for c in wrong_stream["checks"])
+        mstate["stream_response"]["stream_id"] = orig_stream
+
+        mstate["stream_response"]["lease"]["state"] = "expired"
+        rc, expired = run_probe("--provider", "claude")
+        assert rc == 3 and expired["ready"] is False and any(c["code"] == "cto-monitor-lease-stale" for c in expired["checks"])
+        mstate["stream_response"]["lease"]["state"] = "active"
+
+        # Untrusted Claude workspace refuses WITHOUT writing to .claude.json.
+        claude_json = fx["acct_a"] / ".claude.json"
+        untrusted_bytes = json.dumps({"hasCompletedOnboarding": True, "projects": {}}).encode("utf-8")
+        claude_json.write_bytes(untrusted_bytes)
+        rc, untrusted = run_probe("--provider", "claude")
+        assert rc == 3 and untrusted["ready"] is False
+        assert any(c["code"] == "cto-claude-workspace-untrusted" for c in untrusted["checks"])
+        assert claude_json.read_bytes() == untrusted_bytes
+        claude_json.write_text(
+            json.dumps({"hasCompletedOnboarding": True, "projects": {str(ws): {"hasTrustDialogAccepted": True}}}),
+            encoding="utf-8",
+        )
+
+        # Unusable Claude credentials fail closed.
+        fx["claude_logged_in"].write_text("0", encoding="utf-8")
+        rc, unauth = run_probe("--provider", "claude")
+        assert rc == 3 and unauth["ready"] is False and any(c["code"] == "claude-account" and not c["ok"] for c in unauth["checks"])
+        fx["claude_logged_in"].write_text("1", encoding="utf-8")
+
+        # Absent/corrupt legacy claude-account when probing Claude without matching designation never defaults to 'a'.
+        _write_designation(
+            cfg, stream_id=stream_id, provider="codex", account="sub", model="gpt-6.3-astra",
+            revision=4, state="confirmed", source_generation=1, confirmed_generation=1,
+        )
+        (cfg / "claude-account").write_text("bogus\n", encoding="utf-8")
+        rc, corrupt_legacy = run_probe("--provider", "claude", "--mode", "capability")
+        assert rc == 3 and corrupt_legacy["capability_ready"] is False
+        assert corrupt_legacy["account"] is None
+        assert any(c["code"] == "CTO_DESIGNATION_ACCOUNT_INVALID" and not c["ok"] for c in corrupt_legacy["checks"])
+
+
+def test_probe_bounds_hung_early_and_late_children_and_cleans_descendants(tmp_path, monkeypatch):
+    """Defect class: hung early or late probe child exceeding 15s budget or leaking grandchild processes."""
+    stream_id = th.cto_rollover_stream()
+    mstate = _default_monitor_state(stream_id)
+
+    def _pid_alive(pid: int) -> bool:
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            return False
+        except PermissionError:
+            return True
+        return True
+
+    with _probe_monitor_server(mstate) as monitor_url:
+        fx = _build_real_probe_fixture(tmp_path, monkeypatch, monitor_url=monitor_url, codex_enabled="1")
+        _write_designation(
+            fx["cfg"], stream_id=stream_id, provider="claude", account="a", model="claude-opus-5-5",
+            revision=1, state="confirmed",
+        )
+
+        # 1. Hung early child (tracker spawns sleeping grandchild).
+        early_pid_file = tmp_path / "early-grandchild.pid"
+        fx["tracker_cli"].write_text(
+            "#!/bin/sh\n"
+            "sleep 60 &\n"
+            f"echo $! > {shlex.quote(str(early_pid_file))}\n"
+            "wait\n",
+            encoding="utf-8",
+        )
+        fx["tracker_cli"].chmod(0o755)
+        t0 = time.monotonic()
+        rc, early_res = fx["run_probe"]("--provider", "claude", "--timeout", "1.2")
+        elapsed_early = time.monotonic() - t0
+        assert elapsed_early < 4.0, f"early timeout took {elapsed_early:.2f}s"
+        assert rc == 3 and early_res["ready"] is False and early_res["capability_ready"] is False
+        assert any(c["code"] == "cto-probe-timeout" for c in early_res["checks"])
+        early_pid = int(early_pid_file.read_text(encoding="utf-8").strip())
+        for _ in range(20):
+            if not _pid_alive(early_pid):
+                break
+            time.sleep(0.05)
+        assert not _pid_alive(early_pid), f"early grandchild {early_pid} leaked after probe timeout"
+
+        # Restore fast tracker.
+        fx["tracker_cli"].write_text("#!/bin/sh\nprintf '[]\\n'\n", encoding="utf-8")
+        fx["tracker_cli"].chmod(0o755)
+
+        # 2. Hung late child (cto_start_rollover spawns sleeping grandchild).
+        late_pid_file = tmp_path / "late-grandchild.pid"
+        real_call = probe._call
+
+        def hung_rollover_call(workspace, function, *args, deadline=None):
+            if function == "cto_start_rollover":
+                eff = time.monotonic() + 1.0 if deadline is None else deadline
+                return probe._run_bounded(
+                    ["sh", "-c", f"sleep 60 & echo $! > {shlex.quote(str(late_pid_file))}; wait"],
+                    cwd=workspace,
+                    env=probe._clean_subprocess_env(strip_cap_override=True),
+                    deadline=eff,
+                )
+            return real_call(workspace, function, *args, deadline=deadline)
+
+        monkeypatch.setattr(probe, "_call", hung_rollover_call)
+        t1 = time.monotonic()
+        late_res = probe.probe_report("claude", fx["ws"], timeout_seconds=2.5)
+        elapsed_late = time.monotonic() - t1
+        assert elapsed_late < 5.0, f"late timeout took {elapsed_late:.2f}s"
+        assert late_res["ready"] is False and late_res["start_permitted"] is False
+        assert any(c["code"] == "cto-probe-timeout" for c in late_res["checks"])
+        late_pid = int(late_pid_file.read_text(encoding="utf-8").strip())
+        for _ in range(20):
+            if not _pid_alive(late_pid):
+                break
+            time.sleep(0.05)
+        assert not _pid_alive(late_pid), f"late grandchild {late_pid} leaked after probe timeout"

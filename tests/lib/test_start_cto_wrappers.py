@@ -959,6 +959,112 @@ def _render_workspace_template(path: Path, **values: str) -> Path:
     return path
 
 
+def _write_cto_designation_record(
+    cfg: Path,
+    *,
+    provider: str = "claude",
+    account: str | None = None,
+    model: str | None = None,
+    revision: int = 1,
+    state: str = "confirmed",
+    source_provider: str | None = None,
+    source_account: str | None = None,
+    source_model: str | None = None,
+    source_generation: int = 1,
+    confirmed_generation: int | None = 1,
+    stream_id: str = EPICS_STREAM,
+) -> dict[str, object]:
+    from datetime import UTC, datetime
+
+    from lu_machinery.session_supervisor import (
+        CTO_DESIGNATION_FILENAME,
+        CTO_DESIGNATION_SCHEMA_VERSION,
+        cto_designation_digest,
+        cto_tuple_digest,
+    )
+
+    acct = account or ("a" if provider == "claude" else "sub")
+    mdl = model or ("claude-opus-5-5" if provider == "claude" else "gpt-6.3-astra")
+    sp = source_provider or provider
+    sa = source_account or acct
+    sm = source_model or mdl
+    record: dict[str, object] = {
+        "schema_version": CTO_DESIGNATION_SCHEMA_VERSION,
+        "revision": revision,
+        "stream_id": stream_id,
+        "provider": provider,
+        "account": acct,
+        "model": mdl,
+        "effort": "high",
+        "approval_ref": f"op-fixture-{revision}",
+        "state": state,
+        "updated_at": datetime.now(UTC).isoformat().replace("+00:00", "Z"),
+        "confirmed_generation": confirmed_generation if state == "confirmed" else None,
+        "rollback_of_revision": None,
+        "source": {
+            "provider": sp,
+            "account": sa,
+            "model": sm,
+            "effort": "high",
+            "tuple_digest": cto_tuple_digest(sp, sa, sm, "high"),
+            "stream_generation": source_generation,
+            "stream_lease_digest": "a" * 64,
+        },
+        "tuple_digest": cto_tuple_digest(provider, acct, mdl, "high"),
+    }
+    record["designation_digest"] = cto_designation_digest(record)
+    dest = cfg / CTO_DESIGNATION_FILENAME
+    dest.write_text(json.dumps(record, indent=2) + "\n", encoding="utf-8")
+    dest.chmod(0o600)
+    return record
+
+
+def _install_host_cto_designation(
+    *,
+    home: Path,
+    workspace: Path,
+    cfg: Path,
+    launcher: Path,
+    account_a: Path,
+    account_b: Path | None = None,
+    codex_launcher: Path | None = None,
+    codex_enabled: str = "0",
+    provider: str = "claude",
+    account: str | None = None,
+    role_text: str = "fixture CTO role\n",
+    revision: int = 1,
+    state: str = "confirmed",
+) -> tuple[Path, dict[str, object]]:
+    cfg.mkdir(mode=0o700, parents=True, exist_ok=True)
+    account_a.mkdir(mode=0o700, parents=True, exist_ok=True)
+    acct_b = account_b or (cfg.parent / "absent-account-b")
+    role_file = cfg / "CTO-ROLE-PROMPT.txt"
+    role_file.write_text(role_text, encoding="utf-8")
+    role_file.chmod(0o600)
+    selector = cfg / "selector.sh"
+    if not selector.exists():
+        selector.write_text("LU_FLEET_REPO_SELECTOR_FILE=/configured/host/selector.yaml\n", encoding="utf-8")
+    bindir = home / ".local/bin"
+    bindir.mkdir(parents=True, exist_ok=True)
+    wrapper = _render_workspace_template(
+        bindir / "lu-start-cto",
+        REPO=str(workspace),
+        CFG=str(cfg),
+        LAUNCHER=str(launcher),
+        CODEX_LAUNCHER=str(codex_launcher or machinery_path("start-codex-cto.sh")),
+        CODEX_ENABLED=codex_enabled,
+        CODEX_ACCOUNT="sub",
+        SELECTOR_PROFILE=str(selector),
+        MODEL="claude-opus-5-5",
+        EFFORT="high",
+        KICK="kick",
+        ACCOUNT_A=str(account_a),
+        ACCOUNT_B=str(acct_b),
+    )
+    record = _write_cto_designation_record(cfg, provider=provider, account=account, revision=revision, state=state)
+    return wrapper, record
+
+
 def _workspace_roots(tmp_path: Path) -> tuple[Path, Path, Path]:
     """A non-Git workspace, a non-Git state root and a real primary checkout, all outside each other."""
     workspace, state, primary = tmp_path / "cto-workspace", tmp_path / "state", tmp_path / "primary"
@@ -996,11 +1102,21 @@ def test_cto_workspace_launch_supervisor_and_driver_state_from_a_non_git_directo
     for name in ("LU_PRODUCT_ROOT", "LEARN_UKRAINIAN_PRIMARY_REPO_ROOT", "LEARN_UKRAINIAN_STATE_ROOT", "LU_PYTHON"):
         base.pop(name, None)
     layout = _workspace_binding(tmp_path, state, primary, base)
+    account = tmp_path / "account-a"
+    role_text = "fixture CTO role"
+    _install_host_cto_designation(
+        home=Path(base["HOME"]), workspace=workspace, cfg=tmp_path / "cto-cfg",
+        launcher=wrapper, account_a=account, role_text=role_text + "\n",
+    )
     env = {**base, "LC_WORKSPACE_ROOT": str(workspace), "LU_PRIMARY_REPO_ROOT": str(primary),
            "LU_STATE_ROOT": str(state), "LAUNCHER_DRY_RUN": "1",
-           "LAUNCHER_DRY_RUN_ARGV_FILE": str(argv_file), "LU_CLAUDE_CAP_OVERRIDE": "1"}
+           "LAUNCHER_DRY_RUN_ARGV_FILE": str(argv_file), "LU_CLAUDE_CAP_OVERRIDE": "1",
+           "CLAUDE_CONFIG_DIR": str(account)}
 
-    def launch(entry: Path = wrapper, cwd: Path = workspace, args: tuple[str, ...] = ("--epic", "epics", "kick"),
+    default_args = ("--epic", "epics", "--model", "claude-opus-5-5", "--effort", "high",
+                    "kick", "--", "--append-system-prompt", role_text)
+
+    def launch(entry: Path = wrapper, cwd: Path = workspace, args: tuple[str, ...] = default_args,
                **changes: str | None):
         run_env = {**env, **{k: v for k, v in changes.items() if v is not None}}
         for name in (k for k, v in changes.items() if v is None):
@@ -1099,11 +1215,26 @@ def _installed_cto_launch(tmp_path: Path):
     fake_claude.chmod(0o755)
     account = tmp_path / "account"
     account.mkdir(mode=0o700)
+    role_text = "fixture CTO role"
     env = launcher_environment(scope, tmp_path=tmp_path, LC_WORKSPACE_ROOT=str(workspace),
                                LU_PRIMARY_REPO_ROOT=str(primary), LU_STATE_ROOT=str(state),
-                               LC_DRIVER_LEASE_ENABLED="0", LU_CLAUDE_CAP_OVERRIDE="1",
-                               CLAUDE_CONFIG_DIR=str(account))
+                               LU_CLAUDE_CAP_OVERRIDE="1", CLAUDE_CONFIG_DIR=str(account))
+    _install_host_cto_designation(
+        home=Path(env["HOME"]), workspace=workspace, cfg=tmp_path / "cto-cfg",
+        launcher=wrapper, account_a=account, role_text=role_text + "\n",
+    )
+    store = SessionStreamStore(SessionStreamDatabase(state / "test-monitor.sqlite"))
+    monitor_cm = epics_monitor_stub(store)
+    monitor_url = monitor_cm.__enter__()
+    env["LU_MONITOR_LOOPBACK"] = monitor_url
+    env["DELEGATE_MONITOR_API"] = monitor_url
     layout = _workspace_binding(tmp_path, state, primary, env)
+    # Point the isolated runtime's lu_machinery at our copied installed package so package entrypoint checks match.
+    site = layout.python.parent.parent / f"lib/python{sys.version_info.major}.{sys.version_info.minor}/site-packages"
+    (site / "lu_machinery").unlink()
+    (site / "lu_machinery").symlink_to(installed / "lu_machinery", target_is_directory=True)
+    with (installed / "lu_machinery/lib/session_supervisor.sh").open("a") as out:
+        out.write("\nsession_supervisor_start_inbox_watch() { return 0; }\n")
     inventory = json.loads(machinery_path("agent_deploy/release.v1.json").read_text())
     hooks: dict = {}
     for requirement in inventory["required_hooks"]["claude"][".claude/settings.json"]:
@@ -1117,7 +1248,14 @@ def _installed_cto_launch(tmp_path: Path):
     }))
 
     def launch(*args):
-        return subprocess.run([str(wrapper), "kick", *args], cwd=workspace, env=env,
+        extra = list(args)
+        if extra and extra[0] == "--":
+            cmd = [str(wrapper), "--model", "claude-opus-5-5", "--effort", "high", "kick",
+                   "--", "--append-system-prompt", role_text, *extra[1:]]
+        else:
+            cmd = [str(wrapper), "--model", "claude-opus-5-5", "--effort", "high", "kick",
+                   *extra, "--", "--append-system-prompt", role_text]
+        return subprocess.run(cmd, cwd=workspace, env=env,
                               capture_output=True, text=True, check=False, timeout=60)
 
     def deploy() -> None:
@@ -1125,32 +1263,35 @@ def _installed_cto_launch(tmp_path: Path):
                         "--project-root", str(workspace)], cwd=workspace, env=env, check=True,
                        capture_output=True, timeout=60)
 
-    return launch, deploy, workspace, account
+    return launch, deploy, workspace, account, monitor_cm
 
 
 def test_cto_launch_refuses_drift(tmp_path: Path) -> None:
     """The installed-layout CLI must reach Claude on a clean explicit deploy and refuse persistent drift."""
-    launch, deploy, workspace, account = _installed_cto_launch(tmp_path)
-    (account / ".claude.json").write_text(json.dumps(
-        {"hasCompletedOnboarding": True, "projects": {str(workspace): {"hasTrustDialogAccepted": True}}}))
-    result = launch()
-    assert result.returncode == 1 and "missing workspace digest record" in result.stderr, result.stderr
-    assert not (workspace / ".claude").exists()
-    deploy()
-    result = launch()
-    assert result.returncode == 0, result.stdout + result.stderr
-    assert "CLAUDE_STARTED" in result.stdout
-    for flag in ("--settings", "--setting-sources", "--plugin-dir", "--plugin-url", "--mcp-config", "--add-dir"):
-        result = launch("--", flag + "=alternate")
-        assert result.returncode == 2, result.stdout + result.stderr
-        assert "CLAUDE_STARTED" not in result.stdout
+    launch, deploy, workspace, account, monitor_cm = _installed_cto_launch(tmp_path)
+    try:
+        (account / ".claude.json").write_text(json.dumps(
+            {"hasCompletedOnboarding": True, "projects": {str(workspace): {"hasTrustDialogAccepted": True}}}))
+        result = launch()
+        assert result.returncode == 1 and "missing workspace digest record" in result.stderr, result.stderr
+        assert not (workspace / ".claude").exists()
+        deploy()
+        result = launch()
+        assert result.returncode == 0, result.stdout + result.stderr
+        assert "CLAUDE_STARTED" in result.stdout
+        for flag in ("--settings", "--setting-sources", "--plugin-dir", "--plugin-url", "--mcp-config", "--add-dir"):
+            result = launch("--", flag + "=alternate")
+            assert result.returncode == 2, result.stdout + result.stderr
+            assert "CLAUDE_STARTED" not in result.stdout
 
-    deployed = workspace / ".claude/settings.json"
-    deployed.chmod(0o644)
-    result = launch()
-    assert result.returncode == 1 and "output drift: .claude/settings.json" in result.stderr, result.stderr
-    assert "CLAUDE_STARTED" not in result.stdout
-    assert deployed.stat().st_mode & 0o777 == 0o644
+        deployed = workspace / ".claude/settings.json"
+        deployed.chmod(0o644)
+        result = launch()
+        assert result.returncode == 1 and "output drift: .claude/settings.json" in result.stderr, result.stderr
+        assert "CLAUDE_STARTED" not in result.stdout
+        assert deployed.stat().st_mode & 0o777 == 0o644
+    finally:
+        monitor_cm.__exit__(None, None, None)
 
 
 def test_cto_launch_never_starts_claude_into_its_folder_trust_prompt(tmp_path: Path) -> None:
@@ -1159,46 +1300,49 @@ def test_cto_launch_never_starts_claude_into_its_folder_trust_prompt(tmp_path: P
     and an unattended CTO start never answers. The launcher starts Claude only once the workspace
     is trusted in the selected config: it keeps an existing record, writes the record the dialog
     would (every other field kept, never printed), or refuses with a typed reason first."""
-    launch, deploy, workspace, account = _installed_cto_launch(tmp_path)
-    deploy()
-    config = account / ".claude.json"
-    other = {"hasCompletedOnboarding": True, "oauthAccount": {"emailAddress": "synthetic@example.invalid"},
-             "projects": {"/elsewhere": {"allowedTools": ["Read"], "hasTrustDialogAccepted": False}}}
-    config.write_text(json.dumps(other))
-    config.chmod(0o640)
-
-    # Untrusted: the start records the trust Claude Code's dialog would, then starts Claude.
-    result = launch()
-    assert result.returncode == 0, result.stdout + result.stderr
-    assert "claude workspace trust: pre-trusted" in result.stdout and "CLAUDE_STARTED" in result.stdout
-    written = json.loads(config.read_text())
-    assert written["projects"].pop(str(workspace)) == {
-        "allowedTools": [], "mcpContextUris": [], "mcpServers": {}, "enabledMcpjsonServers": [],
-        "disabledMcpjsonServers": [], "hasTrustDialogAccepted": True,
-        "hasClaudeMdExternalIncludesApproved": False, "hasClaudeMdExternalIncludesWarningShown": False,
-    }
-    assert written == other and config.stat().st_mode & 0o777 == 0o640
-    assert sorted(path.name for path in account.iterdir()) == [".claude.json"]
-    assert "synthetic@example.invalid" not in result.stdout + result.stderr
-
-    # Trusted: the record is kept as it is and Claude starts.
-    before = config.stat()
-    result = launch()
-    assert result.returncode == 0, result.stdout + result.stderr
-    assert "claude workspace trust: trusted" in result.stdout and "CLAUDE_STARTED" in result.stdout
-    assert (config.stat().st_ino, config.stat().st_mtime_ns) == (before.st_ino, before.st_mtime_ns)
-
-    # Untrusted in a config directory it cannot write: refused with a typed reason, Claude never starts.
-    config.write_text(json.dumps(other))
-    account.chmod(0o500)
+    launch, deploy, workspace, account, monitor_cm = _installed_cto_launch(tmp_path)
     try:
+        deploy()
+        config = account / ".claude.json"
+        other = {"hasCompletedOnboarding": True, "oauthAccount": {"emailAddress": "synthetic@example.invalid"},
+                 "projects": {"/elsewhere": {"allowedTools": ["Read"], "hasTrustDialogAccepted": False}}}
+        config.write_text(json.dumps(other))
+        config.chmod(0o640)
+
+        # Untrusted: the start records the trust Claude Code's dialog would, then starts Claude.
         result = launch()
+        assert result.returncode == 0, result.stdout + result.stderr
+        assert "claude workspace trust: pre-trusted" in result.stdout and "CLAUDE_STARTED" in result.stdout
+        written = json.loads(config.read_text())
+        assert written["projects"].pop(str(workspace)) == {
+            "allowedTools": [], "mcpContextUris": [], "mcpServers": {}, "enabledMcpjsonServers": [],
+            "disabledMcpjsonServers": [], "hasTrustDialogAccepted": True,
+            "hasClaudeMdExternalIncludesApproved": False, "hasClaudeMdExternalIncludesWarningShown": False,
+        }
+        assert written == other and config.stat().st_mode & 0o777 == 0o640
+        assert sorted(path.name for path in account.iterdir()) == [".claude.json"]
+        assert "synthetic@example.invalid" not in result.stdout + result.stderr
+
+        # Trusted: the record is kept as it is and Claude starts.
+        before = config.stat()
+        result = launch()
+        assert result.returncode == 0, result.stdout + result.stderr
+        assert "claude workspace trust: trusted" in result.stdout and "CLAUDE_STARTED" in result.stdout
+        assert (config.stat().st_ino, config.stat().st_mtime_ns) == (before.st_ino, before.st_mtime_ns)
+
+        # Untrusted in a config directory it cannot write: refused with a typed reason, Claude never starts.
+        config.write_text(json.dumps(other))
+        account.chmod(0o500)
+        try:
+            result = launch()
+        finally:
+            account.chmod(0o700)
+        assert result.returncode == 1, result.stdout + result.stderr
+        assert "CLAUDE_TRUST_REFUSED [config-unwritable]" in result.stderr
+        assert "CLAUDE_STARTED" not in result.stdout
+        assert json.loads(config.read_text()) == other
     finally:
-        account.chmod(0o700)
-    assert result.returncode == 1, result.stdout + result.stderr
-    assert "CLAUDE_TRUST_REFUSED [config-unwritable]" in result.stderr
-    assert "CLAUDE_STARTED" not in result.stdout
-    assert json.loads(config.read_text()) == other
+        monitor_cm.__exit__(None, None, None)
 
 
 def test_cto_successor_signature_binds_the_launch_mode(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -1210,8 +1354,18 @@ def test_cto_successor_signature_binds_the_launch_mode(tmp_path: Path, monkeypat
 
     workspace, _state, _primary = _workspace_roots(tmp_path)
     config = tmp_path / "policy"
-    config.mkdir()
+    config.mkdir(mode=0o700)
     (config / "CTO-ROLE-PROMPT.txt").write_text("role;\n")
+    (config / "CTO-ROLE-PROMPT.txt").chmod(0o600)
+    account_a = tmp_path / "account"
+    account_a.mkdir(mode=0o700)
+    home = tmp_path / "home"
+    (home / ".codex").mkdir(parents=True, mode=0o700)
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(account_a))
+    monkeypatch.delenv("CTO_DESIGNATION_REVISION", raising=False)
+    monkeypatch.delenv("CTO_DESIGNATION_DIGEST", raising=False)
+    monkeypatch.delenv("CTO_DESIGNATION_ROLE_SHA256", raising=False)
     package_wrapper = machinery_path("start-claude-cto.sh")
     args = ["--epic", "epics", "--model", "claude-opus-5-5", "--effort", "high", "kick", "--",
             "--dangerously-skip-permissions", "--append-system-prompt", "role;"]
@@ -1226,20 +1380,38 @@ def test_cto_successor_signature_binds_the_launch_mode(tmp_path: Path, monkeypat
         return _render_workspace_template(
             tmp_path / f"lu-start-cto-{next(written)}", REPO=str(repo), CFG=str(config), LAUNCHER=str(launcher),
             SELECTOR_PROFILE=selector, MODEL="claude-opus-5-5", EFFORT="high",
-            KICK="kick", ACCOUNT_A=str(tmp_path / "account"), ACCOUNT_B=str(tmp_path / "account-b"),
+            KICK="kick", ACCOUNT_A=str(account_a), ACCOUNT_B=str(tmp_path / "account-b"),
             CODEX_ENABLED=codex_enabled)
 
     monkeypatch.chdir(workspace)
     monkeypatch.setenv("LC_WORKSPACE_ROOT", str(workspace))
-    assert len(cto_wrapper_signature(template(package_wrapper), workspace, package_wrapper, args)) == 64
+    # Missing designation fails closed.
+    with pytest.raises(SupervisorError, match="cto-wrapper-unsupported"):
+        cto_wrapper_signature(template(package_wrapper), workspace, package_wrapper, args)
+    # Confirmed Claude designation passes; pending_transfer fails closed (no destructive replay across switch).
+    _write_cto_designation_record(config, provider="claude", account="a", revision=1, state="confirmed")
+    claude_sig = cto_wrapper_signature(template(package_wrapper), workspace, package_wrapper, args)
+    assert len(claude_sig) == 64
+    _write_cto_designation_record(
+        config, provider="codex", account="sub", revision=2, state="pending_transfer",
+        source_provider="claude", source_account="a", source_model="claude-opus-5-5", confirmed_generation=None,
+    )
+    with pytest.raises(SupervisorError, match="cto-wrapper-unsupported"):
+        cto_wrapper_signature(template(package_wrapper), workspace, package_wrapper, args)
+    # Confirmed Codex designation passes Codex replay and refuses Claude replay.
+    _write_cto_designation_record(config, provider="codex", account="sub", revision=2, state="confirmed")
     codex_wrapper = machinery_path("start-codex-cto.sh")
     codex_args = ["--account", "sub", "--role-file", str(config / "CTO-ROLE-PROMPT.txt")]
     enabled_wrapper = template(package_wrapper, codex_enabled="1")
     assert len(cto_wrapper_signature(enabled_wrapper, workspace, codex_wrapper, codex_args)) == 64
     with pytest.raises(SupervisorError, match="cto-wrapper-unsupported"):
+        cto_wrapper_signature(template(package_wrapper), workspace, package_wrapper, args)
+    with pytest.raises(SupervisorError, match="cto-wrapper-unsupported"):
         cto_wrapper_signature(template(package_wrapper), workspace, codex_wrapper, codex_args)
     with pytest.raises(SupervisorError, match="cto-wrapper-unsupported"):
         cto_wrapper_signature(enabled_wrapper, workspace, codex_wrapper, [*codex_args, "--resume"])
+    # Restore confirmed Claude designation for the remaining path/mode boundary assertions.
+    _write_cto_designation_record(config, provider="claude", account="a", revision=3, state="confirmed")
     stray = workspace / "start-claude-cto.sh"
     stray.write_text("#!/usr/bin/env bash\n")
     other = tmp_path / "other"
@@ -1288,19 +1460,21 @@ def test_cto_successor_signature_binds_the_launch_mode(tmp_path: Path, monkeypat
 
 
 def _workspace_start_host(
-    tmp_path: Path, launcher_body: str, *, codex_enabled: str = "0",
+    tmp_path: Path, launcher_body: str, *, codex_enabled: str = "0", designation_provider: str | None = "claude",
 ) -> tuple[Path, dict[str, str], Path]:
     """A rendered workspace start with fake process, auth and launcher programs and a selector profile.
 
-    The launcher stand-in records its working directory, argv and environment; the real flock and
-    timeout run. The profile sets the configured selector, as the deployed one does.
+    The launcher stand-in records its working directory, argv and environment; the real flock,
+    designation resolver, rollover detector and timeout run.
     """
-    workspace, config, bindir = tmp_path / "cto-workspace", tmp_path / "cto config", tmp_path / "bin"
-    for directory in (workspace, config, bindir):
-        directory.mkdir()
+    workspace, state, primary = _workspace_roots(tmp_path)
+    config, bindir = tmp_path / "cto config", tmp_path / "bin"
+    config.mkdir(mode=0o700)
+    bindir.mkdir()
     (config / "CTO-ROLE-PROMPT.txt").write_text("operator role text\n")
+    (config / "CTO-ROLE-PROMPT.txt").chmod(0o600)
     account = tmp_path / "account a"
-    account.mkdir()
+    account.mkdir(mode=0o700)
     (account / ".credentials.json").write_text("fixture-only")
     profile = tmp_path / "lu-fleet-repo-selector.sh"
     profile.write_text("LU_FLEET_REPO_SELECTOR_FILE=/configured/host/selector.yaml\n")
@@ -1313,39 +1487,47 @@ def _workspace_start_host(
     }.items():
         (bindir / name).write_text("#!/bin/bash\n" + body + "\n")
         (bindir / name).chmod(0o755)
+    env = launcher_environment(tmp_path=tmp_path)
+    layout = _workspace_binding(tmp_path, state, primary, env)
+    profile.write_text(f"LU_FLEET_REPO_SELECTOR_FILE={layout.data['selector_file']}\n")
+    home = Path(env["HOME"])
+    (home / ".codex").mkdir(mode=0o700, exist_ok=True)
+    host_bin = home / ".local/bin"
+    host_bin.mkdir(parents=True, exist_ok=True)
     wrapper = _render_workspace_template(
-        tmp_path / "lu-start-cto", REPO=str(workspace), CFG=str(config), LAUNCHER=str(bindir / "cto-launcher"),
+        host_bin / "lu-start-cto", REPO=str(workspace), CFG=str(config), LAUNCHER=str(bindir / "cto-launcher"),
         SELECTOR_PROFILE=str(profile), MODEL="claude-opus-5-5", EFFORT="high", KICK="kick;",
         ACCOUNT_A=str(account), ACCOUNT_B=str(tmp_path / "absent-account-b"),
         CODEX_LAUNCHER=str(bindir / "codex-cto-launcher"), CODEX_ENABLED=codex_enabled)
-    env = launcher_environment(tmp_path=tmp_path)
+    if designation_provider is not None:
+        _write_cto_designation_record(config, provider=designation_provider, revision=1, state="confirmed")
+    env["LU_STATE_ROOT"] = str(state)
+    env["LU_PRIMARY_REPO_ROOT"] = str(primary)
+    env["LU_PYTHON"] = str(layout.python)
     env["PATH"] = f"{bindir}{os.pathsep}{env['PATH']}"
     return wrapper, env, config
 
 
 @pytest.mark.parametrize("enabled", ["0", "1"])
 def test_workspace_cto_recovery_pins_the_admitted_provider(tmp_path, enabled):
-    """Defect class: recovery loses the provider, opt-in, or caller's file-creation mask."""
+    """Defect class: recovery loses the approved designation, opt-in, or caller's file-creation mask, or mutates legacy files."""
     record = tmp_path / "provider-argv"
     mask = tmp_path / "launcher-mask"
     wrapper, env, config = _workspace_start_host(
         tmp_path, f'printf "%s\\n" "$@" > {shlex.quote(str(record))}\numask > {shlex.quote(str(mask))}',
-        codex_enabled=enabled,
+        codex_enabled=enabled, designation_provider=None,
     )
     tmux = tmp_path / "bin/tmux"
     tmux.write_text("#!/bin/sh\nexit 1\n")
     tmux.chmod(0o755)
-    interpreter = tmp_path / "bin/start-python"
-    interpreter.write_text("#!/bin/sh\nprintf '%s\\n' '{\"status\":\"none\"}'\n")
-    interpreter.chmod(0o755)
-    env["LU_PYTHON"] = str(interpreter)
 
     def start(*args):
         return subprocess.run(
             [str(wrapper), "--here", *args], env=env, capture_output=True, text=True, timeout=30, umask=0o027,
         )
 
-    assert "CTO_PROVIDER_INTENT_UNAVAILABLE" in start("--recover").stderr
+    assert "CTO_DESIGNATION_MISSING" in start("--recover").stderr
+    _write_cto_designation_record(config, provider="codex", account="sub", revision=1, state="confirmed")
     result = start("--provider", "codex")
     if enabled == "0":
         assert result.returncode == 4 and "CTO_CODEX_OPT_IN_REQUIRED" in result.stderr
@@ -1354,13 +1536,16 @@ def test_workspace_cto_recovery_pins_the_admitted_provider(tmp_path, enabled):
     assert result.returncode == 0, result.stderr
     expected = ["--account", "sub", "--role-file", str(config / "CTO-ROLE-PROMPT.txt")]
     assert record.read_text().splitlines() == expected
-    assert (config / "cto-provider").read_text() == "codex\n"
-    assert (config / "cto-provider").stat().st_mode & 0o777 == 0o600
+    assert not (config / "cto-provider").exists() and not (config / "claude-account").exists()
     assert mask.read_text().strip() == "0027"
     assert start("--recover").returncode == 0
     assert record.read_text().splitlines() == expected
+    # Arguments assert the designation: requesting claude while codex is designated refuses.
+    assert start("--provider", "claude").returncode == 4
+    # Switching approved designation to claude lets default start() launch Claude without writing legacy files.
+    _write_cto_designation_record(config, provider="claude", account="a", revision=2, state="confirmed")
     assert start().returncode == 0
-    assert (config / "cto-provider").read_text() == "claude\n"
+    assert not (config / "cto-provider").exists() and not (config / "claude-account").exists()
     assert mask.read_text().strip() == "0027"
 
 
@@ -1383,14 +1568,18 @@ def test_cto_workspace_start_gives_the_pane_the_callers_selector_and_roots(tmp_p
         tmp_path, f'{{ printf "%s\\0" "$PWD" "$@"; }} > {shlex.quote(str(record))}.argv\n'
                   f'{{ flock -n {shlex.quote(str(lock))} true && echo free || echo held; cat "/proc/$PPID/comm"; }}'
                   f' > {shlex.quote(str(record))}.lock\n'
-                  f'env -0 > {shlex.quote(str(record))}.env', codex_enabled="1" if provider == "codex" else "0")
-    interpreter = tmp_path / "bin/start-python"
-    interpreter.write_text("#!/bin/sh\nprintf '%s\\n' '{\"status\":\"none\"}'\n")
-    interpreter.chmod(0o755)
+                  f'env -0 > {shlex.quote(str(record))}.env',
+        codex_enabled="1" if provider == "codex" else "0",
+        designation_provider=provider,
+    )
+    interpreter = env.pop("LU_PYTHON")
+    configured_state = env["LU_STATE_ROOT"]
+    configured_selector = (tmp_path / "lu-fleet-repo-selector.sh").read_text().strip().split("=", 1)[1]
     tmux_argv = tmp_path / "tmux-argv"
     stale = ["LU_FLEET_REPO_SELECTOR_FILE=/stale/tmux/selector.yaml", "LU_STATE_ROOT=/stale/state",
              "LU_PRODUCT_ROOT=/stale/product", "LEARN_UKRAINIAN_PYTHON=/stale/python",
              "LC_WORKSPACE_ROOT=/stale/workspace", "CLAUDE_CONFIG_DIR=/stale/tmux/claude",
+             f"LU_HOST_CONTEXT={env['LU_HOST_CONTEXT']}",
              f"PATH={env['PATH']}", f"HOME={env['HOME']}"]
     # A reused server: the pane starts from the server's environment, overlaid by each -e, and
     # runs after new-session returns. Its inherited output pipes make the run below wait for it.
@@ -1404,8 +1593,8 @@ def test_cto_workspace_start_gives_the_pane_the_callers_selector_and_roots(tmp_p
         r'pane=(); for a in "$@"; do [[ $a == *"\;" ]] && a="${a%\\;};"; pane+=("$a"); done' "\n"
         '(cd / && exec env -i "${server[@]}" "${pane[@]}" </dev/null) &\n')
     (tmp_path / "bin/tmux").chmod(0o755)
-    caller = {**env, "LU_FLEET_REPO_SELECTOR_FILE": "/stale/caller/selector.yaml", "LU_STATE_ROOT": "/configured/state",
-              "LEARN_UKRAINIAN_PYTHON": str(interpreter), "CLAUDE_CONFIG_DIR": "/stale/caller/claude"}
+    caller = {**env, "LU_FLEET_REPO_SELECTOR_FILE": "/stale/caller/selector.yaml", "LU_STATE_ROOT": configured_state,
+              "LEARN_UKRAINIAN_PYTHON": interpreter, "CLAUDE_CONFIG_DIR": "/stale/caller/claude"}
     caller.pop("LU_PRODUCT_ROOT", None)
     provider_args = ["--provider", "codex"] if provider == "codex" else []
 
@@ -1414,22 +1603,27 @@ def test_cto_workspace_start_gives_the_pane_the_callers_selector_and_roots(tmp_p
     assert result.returncode == 0, result.stdout + result.stderr
     argv, pane = _recorded(record)
     assert argv[0] == str(tmp_path / "cto-workspace")
-    assert pane["LU_FLEET_REPO_SELECTOR_FILE"] == "/configured/host/selector.yaml"
-    assert pane["LU_STATE_ROOT"] == "/configured/state" and pane["LEARN_UKRAINIAN_PYTHON"] == str(interpreter)
+    assert pane["LU_FLEET_REPO_SELECTOR_FILE"] == configured_selector
+    assert pane["LU_STATE_ROOT"] == configured_state and pane["LEARN_UKRAINIAN_PYTHON"] == interpreter
     assert pane["LC_WORKSPACE_ROOT"] == str(tmp_path / "cto-workspace")
     assert "LU_PRODUCT_ROOT" not in pane and "LU_PYTHON" not in pane
+    assert pane["CTO_DESIGNATION_REVISION"] == "1"
+    assert pane["CTO_START_EXPECTED_REVISION"] == "1"
+    assert len(pane["CTO_START_EXPECTED_DIGEST"]) == 64
+    assert len(pane["CTO_START_EXPECTED_ROLE_SHA256"]) == 64
     assert b"operator role text" not in tmux_argv.read_bytes()
-    # The pane runs this start again (--pane): its checks, account save and launcher all run
+    # The pane runs this start again (--pane): its checks and launcher all run
     # under the start.lock its own flock holds, not on the detached client's earlier checks.
     session = tmux_argv.with_suffix(".session").read_bytes().split(b"\0")[:-1]
     assert record.with_suffix(".lock").read_text().split() == ["held", "flock"]
+    assert not (tmp_path / "cto config/claude-account").exists()
+    assert not (tmp_path / "cto config/cto-provider").exists()
     if provider == "claude":
         assert argv[1:] == ["--epic", "epics", "--model", "claude-opus-5-5", "--effort", "high", "kick;", "--",
                             "--dangerously-skip-permissions", "--append-system-prompt", "operator role text"]
         assert pane["CLAUDE_CONFIG_DIR"] == str(tmp_path / "account a")
         assert [arg.decode() for arg in session[-5:]] == [str(wrapper), "--provider", "claude", "a", "--pane"]
         assert (tmp_path / "calls").read_text().count("claude auth status") == 2
-        assert (tmp_path / "cto config/claude-account").read_text() == "a\n"
     else:
         assert argv[1:] == ["--account", "sub", "--role-file", str(tmp_path / "cto config/CTO-ROLE-PROMPT.txt")]
         assert "CLAUDE_CONFIG_DIR" not in pane
@@ -1443,7 +1637,7 @@ def test_cto_workspace_start_gives_the_pane_the_callers_selector_and_roots(tmp_p
                             check=False, timeout=60)
     assert result.returncode == 0, result.stdout + result.stderr
     _argv, here = _recorded(record)
-    assert here["LU_FLEET_REPO_SELECTOR_FILE"] == "/configured/host/selector.yaml"
+    assert here["LU_FLEET_REPO_SELECTOR_FILE"] == configured_selector
     assert here["LC_WORKSPACE_ROOT"] == str(tmp_path / "cto-workspace")
     if provider == "codex":
         assert "CLAUDE_CONFIG_DIR" not in here
@@ -1457,12 +1651,9 @@ def test_cto_workspace_start_holds_start_lock_and_admits_its_supervised_successo
     whose argv carries the role text, then the scoped launcher that execs the successor) the
     successor starts under the still-held lock, while its descendants' in-place starts refuse."""
     record, mark, lock = tmp_path / "launch", tmp_path / "first-run-done", tmp_path / "cto config/start.lock"
-    wrapper = tmp_path / "lu-start-cto"
     q = shlex.quote
-    # First call: the scope waiter, as start-claude-cto.sh runs it outside the scope. Its child is
-    # the scoped launcher (LU_DRIVER_SCOPE_PID is itself), which execs the successor once woken.
-    # Second call: the successor's launcher records what it sees, and what an in-place start by a
-    # descendant that inherits its environment (another process) gets.
+    wrapper, env, config = _workspace_start_host(tmp_path, "exit 99")
+    # Rewrite the fake launcher now that we know the host wrapper's exact path under $HOME/.local/bin.
     launcher = (
         f"if [ ! -e {q(str(mark))} ]; then : > {q(str(mark))}\n"
         f"  bash -c 'export LU_DRIVER_SCOPE_PID=$$ SESSION_SUPERVISOR_WAKE_DELIVERY=wake-1; exec \"$0\" --here' {q(str(wrapper))} &\n"
@@ -1472,10 +1663,12 @@ def test_cto_workspace_start_holds_start_lock_and_admits_its_supervised_successo
         f"  {q(str(wrapper))} --here >/dev/null 2>&1; echo \"descendant=$?\"\n"
         f"}} > {q(str(record))}.lock\nenv -0 > {q(str(record))}.env"
     )
-    wrapper, env, config = _workspace_start_host(tmp_path, launcher)
+    (tmp_path / "bin/cto-launcher").write_text("#!/bin/bash\n" + launcher + "\n")
+    (tmp_path / "bin/cto-launcher").chmod(0o755)
     assert lock.parent == config
     role = "You are the operator-appointed CTO AND cross-epic lead.\n"
     (config / "CTO-ROLE-PROMPT.txt").write_text(role)
+    (config / "CTO-ROLE-PROMPT.txt").chmod(0o600)
     # Real pgrep, limited to this test's processes, so a host CTO never answers for the fixture.
     tree = f"LU_TEST_CTO_TREE={tmp_path.name}"
     real_pgrep = shutil.which("pgrep", path=os.pathsep.join(
@@ -1816,3 +2009,436 @@ def test_cto_pointer_names_cto_lane_and_operator_escalation(
         assert infra_pretool["decision"] == "deny"
         assert "post to the CTO via Fleet Comms" in infra_pretool["reason"]
         assert "ask the operator" not in infra_pretool["reason"]
+
+
+def test_new_starter_preserves_legacy_pair_for_matching_old_starter(tmp_path: Path) -> None:
+    """Defect classes: new starter overwriting legacy cto-provider/claude-account or breaking rollback to an old starter."""
+    exec_rc = tmp_path / "exec-rc"
+    exec_rc.write_text("0", encoding="utf-8")
+    wrapper, env, config = _workspace_start_host(
+        tmp_path,
+        f'exit "$(cat {shlex.quote(str(exec_rc))})"',
+        codex_enabled="1",
+        designation_provider="codex",
+    )
+    (tmp_path / "bin/tmux").write_text("#!/bin/sh\nexit 1\n")
+    (tmp_path / "bin/tmux").chmod(0o755)
+
+    # Seed the verified legacy Opus rollback pair beside cto-designation.v1.json.
+    legacy_provider = config / "cto-provider"
+    legacy_account = config / "claude-account"
+    legacy_provider.write_text("claude\n", encoding="utf-8")
+    legacy_provider.chmod(0o600)
+    legacy_account.write_text("b\n", encoding="utf-8")
+    legacy_account.chmod(0o600)
+    prov_before = (legacy_provider.read_bytes(), legacy_provider.stat().st_mtime_ns)
+    acct_before = (legacy_account.read_bytes(), legacy_account.stat().st_mtime_ns)
+
+    # Succeeding Codex start leaves legacy pair completely untouched.
+    res_ok = subprocess.run([str(wrapper), "--here"], env=env, capture_output=True, text=True, timeout=30)
+    assert res_ok.returncode == 0, res_ok.stdout + res_ok.stderr
+    assert (legacy_provider.read_bytes(), legacy_provider.stat().st_mtime_ns) == prov_before
+    assert (legacy_account.read_bytes(), legacy_account.stat().st_mtime_ns) == acct_before
+
+    # Failed exec on Claude also leaves legacy pair completely untouched.
+    _write_cto_designation_record(config, provider="claude", account="a", revision=2, state="confirmed")
+    exec_rc.write_text("9", encoding="utf-8")
+    res_fail = subprocess.run([str(wrapper), "--here"], env=env, capture_output=True, text=True, timeout=30)
+    assert res_fail.returncode == 9, res_fail.stdout + res_fail.stderr
+    assert (legacy_provider.read_bytes(), legacy_provider.stat().st_mtime_ns) == prov_before
+    assert (legacy_account.read_bytes(), legacy_account.stat().st_mtime_ns) == acct_before
+
+    # A matching old starter (one-word cto-provider + claude-account reader) still consumes the untouched legacy pair.
+    acct_b = tmp_path / "account-b"
+    acct_b.mkdir(mode=0o700)
+    old_seen = tmp_path / "old-starter-seen"
+    old_starter = tmp_path / "old-lu-start-cto"
+    old_starter.write_text(
+        "#!/usr/bin/env bash\n"
+        "set -euo pipefail\n"
+        f"CFG={shlex.quote(str(config))}\n"
+        'PROVIDER=$(tr -d "[:space:]" < "$CFG/cto-provider")\n'
+        '[ "$PROVIDER" = claude ] || exit 4\n'
+        'ACCT=$(tr -d "[:space:]" < "$CFG/claude-account")\n'
+        f'if [ "$ACCT" = b ]; then DIR={shlex.quote(str(acct_b))}; else DIR={shlex.quote(str(tmp_path / "account a"))}; fi\n'
+        f'printf "%s|%s|%s\\n" "$PROVIDER" "$ACCT" "$DIR" > {shlex.quote(str(old_seen))}\n',
+        encoding="utf-8",
+    )
+    old_starter.chmod(0o755)
+    old_res = subprocess.run([str(old_starter)], env=env, capture_output=True, text=True, timeout=30)
+    assert old_res.returncode == 0, old_res.stdout + old_res.stderr
+    assert old_seen.read_text(encoding="utf-8").strip() == f"claude|b|{acct_b}"
+
+
+@pytest.mark.parametrize("provider", ["claude", "codex"])
+def test_cto_designation_e2e_probe_to_launch_and_pane_drift_zero_claims(tmp_path: Path, provider: str) -> None:
+    """Defect classes: pane-creation to admission drift claiming a lease or launching a provider,
+    unchecked entry paths, inherited overrides, stale revision or substituted role/package."""
+    import http.server
+    import threading
+    from datetime import UTC, datetime
+
+    workspace, state, primary = _workspace_roots(tmp_path)
+    installed = tmp_path / "installed"
+    copy_launcher_sources(installed)
+    scope = scope_sandbox(installed, tmp_path)
+    package = installed / "lu_machinery"
+    claude_pkg = package / "start-claude-cto.sh"
+    codex_pkg = package / "start-codex-cto.sh"
+    with (package / "launchers/codex.sh").open("a") as out:
+        out.write('\nlauncher_codex_transport_probe() { [ "$LC_EFFORT" = high ]; }\n')
+    with (package / "lib/session_supervisor.sh").open("a") as out:
+        out.write("\nsession_supervisor_start_inbox_watch() { return 0; }\n")
+
+    cfg = tmp_path / "cto-cfg"
+    cfg.mkdir(mode=0o700)
+    role_file = cfg / "CTO-ROLE-PROMPT.txt"
+    role_text = "E2E fixture CTO role prompt"
+    role_file.write_text(role_text + "\n", encoding="utf-8")
+    role_file.chmod(0o600)
+    selector = cfg / "selector.sh"
+    selector.write_text("LU_FLEET_REPO_SELECTOR_FILE=/configured/host/selector.yaml\n", encoding="utf-8")
+
+    env = launcher_environment(scope, tmp_path=tmp_path, LU_STATE_ROOT=str(state), LU_PRIMARY_REPO_ROOT=str(primary))
+    home = Path(env["HOME"])
+    acct_a = home / ".claude"
+    acct_a.mkdir(mode=0o700, parents=True, exist_ok=True)
+    (acct_a / ".credentials.json").write_text('{"token":"ok"}\n', encoding="utf-8")
+    (acct_a / ".claude.json").write_text(
+        json.dumps({"hasCompletedOnboarding": True, "projects": {str(workspace): {"hasTrustDialogAccepted": True}}}),
+        encoding="utf-8",
+    )
+    acct_b = tmp_path / "claude-b"
+    acct_b.mkdir(mode=0o700)
+    (acct_b / ".credentials.json").write_text('{"token":"ok"}\n', encoding="utf-8")
+    (acct_b / ".claude.json").write_text(
+        json.dumps({"hasCompletedOnboarding": True, "projects": {str(workspace): {"hasTrustDialogAccepted": True}}}),
+        encoding="utf-8",
+    )
+    (home / ".codex").mkdir(mode=0o700, exist_ok=True)
+    (home / ".codex/auth.json").write_text('{"auth_mode":"chatgpt","tokens":{"access_token":"t"}}\n', encoding="utf-8")
+
+    # Real SessionStreamStore + Monitor API + routing-budget on one loopback server.
+    from lu_machinery.session_supervisor import LaunchRole, SessionSupervisor
+
+    store = SessionStreamStore(SessionStreamDatabase(state / "monitor.sqlite"))
+    seed_sup = SessionSupervisor(store, repo_root=state)
+    seed_lease = seed_sup.open_driver(
+        role=LaunchRole.DRIVER,
+        stream_id=EPICS_STREAM,
+        holder=LeaseHolder(
+            agent=provider,
+            harness="claude-code" if provider == "claude" else "codex-cli",
+            instance_id="seed-prior-cto",
+            process_id=os.getpid(),
+            task_id="seed-prior-cto",
+        ),
+        lineage_id="seed-lineage",
+        ttl_seconds=900,
+    )
+    seed_sup.close_driver(role=LaunchRole.DRIVER, lease=seed_lease)
+    now_iso = datetime.now(UTC).isoformat().replace("+00:00", "Z")
+    routing_budget = {
+        "generated_at": now_iso,
+        "agents": {
+            "claude": {"stale": False, "codexbar": {"weekly_used_pct": 12.0, "stale": False}},
+            "codex": {"weekly_used_pct": 10.0, "stale": False, "status": "ok"},
+        },
+        "claude_accounts": {"claude:b": {"status": "ok", "stale": False, "weekly": {"left_pct": 80.0}}},
+        "codex_accounts": {"codex:a": {"weekly_used_pct": 10.0, "stale": False, "status": "ok"}},
+    }
+
+    with epics_monitor_stub(store) as epics_url:
+        import urllib.request
+
+        class CombinedMonitor(http.server.BaseHTTPRequestHandler):
+            def _proxy(self, method: str) -> None:
+                if method == "GET" and self.path.split("?", 1)[0] == "/api/state/routing-budget":
+                    body = json.dumps(routing_budget).encode("utf-8")
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+                    return
+                length = int(self.headers.get("Content-Length", "0"))
+                data = self.rfile.read(length) if length else None
+                req = urllib.request.Request(
+                    f"{epics_url}{self.path}", data=data, method=method,
+                    headers={k: v for k, v in self.headers.items() if k.lower() in {"content-type", "accept"}},
+                )
+                opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+                try:
+                    with opener.open(req, timeout=10) as resp:
+                        body = resp.read()
+                        self.send_response(resp.status)
+                        self.send_header("Content-Type", resp.headers.get("Content-Type", "application/json"))
+                        self.send_header("Content-Length", str(len(body)))
+                        self.end_headers()
+                        self.wfile.write(body)
+                except urllib.error.HTTPError as exc:
+                    body = exc.read()
+                    self.send_response(exc.code)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+
+            def do_GET(self) -> None:
+                self._proxy("GET")
+
+            def do_POST(self) -> None:
+                self._proxy("POST")
+
+            def log_message(self, _fmt: str, *_args: object) -> None:
+                return
+
+        srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), CombinedMonitor)
+        srv_thread = threading.Thread(target=srv.serve_forever, daemon=True)
+        srv_thread.start()
+        monitor_url = f"http://127.0.0.1:{srv.server_address[1]}"
+        try:
+            env["LU_MONITOR_LOOPBACK"] = monitor_url
+            env["DELEGATE_MONITOR_API"] = monitor_url
+            layout = _workspace_binding(tmp_path, state, primary, env)
+            selector.write_text(f"LU_FLEET_REPO_SELECTOR_FILE={layout.data['selector_file']}\n", encoding="utf-8")
+            site = layout.python.parent.parent / f"lib/python{sys.version_info.major}.{sys.version_info.minor}/site-packages"
+            (site / "lu_machinery").unlink()
+            (site / "lu_machinery").symlink_to(package, target_is_directory=True)
+
+            # Deploy workspace hooks with codex_cto enabled.
+            inventory = json.loads((package / "agent_deploy/release.v1.json").read_bytes())
+            settings: dict[str, list[dict]] = {}
+            for req in inventory["required_hooks"]["claude"][".claude/settings.json"]:
+                settings.setdefault(req["path"][-1], []).append({**req["group"], "hooks": req["hooks"]})
+            src = workspace / "agents_extensions"
+            (src / "claude").mkdir(parents=True)
+            (src / "claude/settings.json").write_text(json.dumps({"hooks": settings}), encoding="utf-8")
+            (src / "deployment.v1.json").write_text(
+                json.dumps({
+                    "providers": ["claude", "codex"], "codex_cto": True,
+                    "sources": {"claude": {"path": "agents_extensions/claude", "required": True}},
+                    "preserve": [],
+                }),
+                encoding="utf-8",
+            )
+            dep = subprocess.run(
+                [str(layout.python), "-I", "-m", "lu_machinery.agent_deploy", "--workspace", "--project-root", str(workspace)],
+                cwd=workspace, env=env, capture_output=True, text=True, check=False, timeout=60,
+            )
+            assert dep.returncode == 0, dep.stdout + dep.stderr
+            pointer = workspace / ".claude/epics-epic/DRIVER-STATE.md"
+            pointer.parent.mkdir(parents=True, exist_ok=True)
+            pointer.write_text("## Pinned Facts\nE2E CTO pointer marker.\n", encoding="utf-8")
+            (primary / ".python-version").write_text(".".join(map(str, sys.version_info[:3])) + "\n", encoding="utf-8")
+
+            # Fake tracker, fake claude & codex counting real executions, fake pgrep, fake tmux with drift hook.
+            exec_log = tmp_path / "provider-execs.log"
+            tracker_cli = tmp_path / "lu-driver-state"
+            tracker_cli.write_text("#!/bin/sh\nprintf '[]\\n'\n", encoding="utf-8")
+            tracker_cli.chmod(0o755)
+            bindir = tmp_path / "scope-bin"
+            (bindir / "pgrep").write_text("#!/bin/sh\nexit 1\n", encoding="utf-8")
+            (bindir / "pgrep").chmod(0o755)
+            (bindir / "claude").write_text(
+                "#!/bin/sh\n"
+                'if [ "${1:-}" = auth ] && [ "${2:-}" = status ]; then printf \'%s\\n\' \'{"loggedIn": true}\'; exit 0; fi\n'
+                f'printf "claude\\n" >> {shlex.quote(str(exec_log))}\n',
+                encoding="utf-8",
+            )
+            (bindir / "claude").chmod(0o755)
+            hooks_json = workspace / ".codex/hooks.json"
+            (bindir / "codex").write_text(
+                f"#!{sys.executable}\n"
+                "import json, os, sys\nfrom pathlib import Path\n"
+                f"ws = {str(workspace)!r}\nhooks_path = Path({str(hooks_json)!r})\nexec_log = Path({str(exec_log)!r})\n"
+                "args = sys.argv[1:]\n"
+                "if 'app-server' in args:\n"
+                "    cfg = {'features': {'code_mode': True, 'hooks': True}, 'projects': {ws: {'trust_level': 'trusted'}}, "
+                "'model_provider': 'openai', 'service_tier': 'default', 'chatgpt_base_url': 'https://chatgpt.com/backend-api/'}\n"
+                "    i = 0\n"
+                "    while i < len(args):\n"
+                "        if args[i] == '-c' and i + 1 < len(args):\n"
+                "            k, v = args[i + 1].split('=', 1); cfg[k] = json.loads(v); i += 2; continue\n"
+                "        i += 1\n"
+                "    hdata = json.loads(hooks_path.read_text())['hooks']\n"
+                "    inv = [{'eventName': ev[0].lower() + ev[1:], 'matcher': g.get('matcher'), 'sourcePath': str(hooks_path), "
+                "'enabled': True, 'trustStatus': 'trusted', 'async': False, 'command': h['command'], "
+                "'timeoutSec': h['timeout'], 'additionalContextLimit': h.get('additionalContextLimit')} "
+                "for ev, gs in hdata.items() for g in gs for h in g['hooks']]\n"
+                "    for line in sys.stdin:\n"
+                "        mid = json.loads(line).get('id')\n"
+                "        res = {0: {'codexHome': os.environ.get('CODEX_HOME', '')}, "
+                "1: {'data': [{'cwd': ws, 'errors': [], 'warnings': [], 'hooks': inv}]}, "
+                "2: {'config': cfg}, 3: {'requiresOpenaiAuth': True, 'account': {'type': 'chatgpt'}}}.get(mid)\n"
+                "        if res is not None: print(json.dumps({'id': mid, 'result': res}), flush=True)\n"
+                "    raise SystemExit(0)\n"
+                "with exec_log.open('a', encoding='utf-8') as f: f.write('codex\\n')\n",
+                encoding="utf-8",
+            )
+            (bindir / "codex").chmod(0o755)
+            # Fake tmux runs the drift hook at pane creation and spawns the pane asynchronously (like real tmux)
+            # so parent lu-start-cto exits and releases start.lock immediately while stdout pipe keeps wait deterministic.
+            pane_drift_hook = tmp_path / "pane-drift-hook.sh"
+            pane_stderr_file = tmp_path / "pane-stderr"
+            server_env = [
+                f"{k}={v}" for k, v in env.items()
+                if k in {"PATH", "HOME", "TMPDIR", "LU_HOST_CONTEXT"} or k.startswith("FAKE_")
+            ]
+            (bindir / "tmux").write_text(
+                "#!/bin/bash\n"
+                'if [ "${1:-}" = has-session ]; then exit 1; fi\n'
+                '[ "${1:-}" = new-session ] || exit 1\n'
+                "shift\n"
+                f"env_args=({' '.join(shlex.quote(item) for item in server_env)})\n"
+                'while [ $# -gt 0 ]; do case "$1" in -d) shift ;; -s) shift 2 ;; -e) env_args+=("$2"); shift 2 ;; *) break ;; esac; done\n'
+                r'pane=(); for a in "$@"; do [[ $a == *"\;" ]] && a="${a%\\;};"; pane+=("$a"); done' "\n"
+                f'if [ -x {shlex.quote(str(pane_drift_hook))} ]; then {shlex.quote(str(pane_drift_hook))}; fi\n'
+                f'(cd / && exec env -i "${{env_args[@]}}" "${{pane[@]}}" </dev/null 2>{shlex.quote(str(pane_stderr_file))}) &\n',
+                encoding="utf-8",
+            )
+            (bindir / "tmux").chmod(0o755)
+
+            host_bin = home / ".local/bin"
+            host_bin.mkdir(parents=True, exist_ok=True)
+            wrapper = _render_workspace_template(
+                host_bin / "lu-start-cto",
+                REPO=str(workspace), CFG=str(cfg), LAUNCHER=str(claude_pkg), CODEX_LAUNCHER=str(codex_pkg),
+                CODEX_ENABLED="1", CODEX_ACCOUNT="sub", SELECTOR_PROFILE=str(selector),
+                MODEL="claude-opus-5-5", EFFORT="high", KICK="kick",
+                ACCOUNT_A=str(acct_a), ACCOUNT_B=str(acct_b),
+            )
+            env["LU_DRIVER_STATE_CLI"] = str(tracker_cli)
+            env["LEARN_UKRAINIAN_PYTHON"] = str(layout.python)
+            env["LU_PYTHON"] = str(layout.python)
+            env.pop("LU_CLAUDE_CAP_OVERRIDE", None)
+            env.pop("CLAUDE_CONFIG_DIR", None)
+
+            des = _write_cto_designation_record(cfg, provider=provider, revision=1, state="confirmed")
+
+            def exec_count() -> int:
+                return len(exec_log.read_text(encoding="utf-8").splitlines()) if exec_log.exists() else 0
+
+            def lease_gen() -> int:
+                proj = store.lease_projection(EPICS_STREAM)
+                return proj[0].generation if proj is not None else 0
+
+            initial_gen = lease_gen()
+            assert initial_gen == 1
+
+            # 1. Start from a valid cto_start_probe --mode admission (exit 0).
+            probe_res = subprocess.run(
+                [str(layout.python), "-I", "-m", "lu_machinery.orchestration.cto_start_probe",
+                 "--provider", provider, "--mode", "admission",
+                 "--expected-revision", "1", "--expected-digest", str(des["designation_digest"])],
+                cwd=workspace, env=env, capture_output=True, text=True, check=False, timeout=30,
+            )
+            assert probe_res.returncode == 0, probe_res.stdout + probe_res.stderr
+            verdict = json.loads(probe_res.stdout)
+            assert verdict["ready"] is True and verdict["start_permitted"] is True
+            assert exec_count() == 0 and lease_gen() == initial_gen
+
+            # 2. A06 negative control 1: change ONLY designation revision between pane creation and --pane admission.
+            rev2_record = _write_cto_designation_record(cfg, provider=provider, revision=2, state="confirmed")
+            rev2_json = json.dumps(rev2_record, indent=2) + "\n"
+            _write_cto_designation_record(cfg, provider=provider, revision=1, state="confirmed")
+            pane_drift_hook.write_text(
+                "#!/bin/sh\n"
+                f"cat <<'EOF' > {shlex.quote(str(cfg / 'cto-designation.v1.json'))}\n"
+                f"{rev2_json}EOF\n"
+                f"chmod 600 {shlex.quote(str(cfg / 'cto-designation.v1.json'))}\n",
+                encoding="utf-8",
+            )
+            pane_drift_hook.chmod(0o755)
+            subprocess.run([str(wrapper)], cwd=tmp_path, env=env, capture_output=True, text=True, timeout=60)
+            pane_err = pane_stderr_file.read_text(encoding="utf-8")
+            assert "CTO_DESIGNATION_REVISION_CHANGED" in pane_err and "lu-start-cto exited with status 4" in pane_err, pane_err
+            assert exec_count() == 0 and lease_gen() == initial_gen
+
+            # 3. A06 negative control 2: change ONLY CTO-ROLE-PROMPT.txt between pane creation and --pane admission.
+            _write_cto_designation_record(cfg, provider=provider, revision=1, state="confirmed")
+            pane_drift_hook.write_text(
+                "#!/bin/sh\n"
+                f"printf 'mutated role text\\n' > {shlex.quote(str(role_file))}\n"
+                f"chmod 600 {shlex.quote(str(role_file))}\n",
+                encoding="utf-8",
+            )
+            pane_drift_hook.chmod(0o755)
+            subprocess.run([str(wrapper)], cwd=tmp_path, env=env, capture_output=True, text=True, timeout=60)
+            pane_err = pane_stderr_file.read_text(encoding="utf-8")
+            assert "CTO_DESIGNATION_ROLE_CHANGED" in pane_err and "lu-start-cto exited with status 4" in pane_err, pane_err
+            assert exec_count() == 0 and lease_gen() == initial_gen
+            pane_drift_hook.unlink()
+            role_file.write_text(role_text + "\n", encoding="utf-8")
+            role_file.chmod(0o600)
+
+            # 4. A02 negative controls: wrong provider, wrong account, inherited override, stale revision, substituted role.
+            other_prov = "codex" if provider == "claude" else "claude"
+            for bad_args, bad_env in (
+                (["--provider", other_prov, "--here"], {}),
+                (["--here"], {"LAUNCHER_MODEL": "claude-sonnet-5-5"}),
+                (["--here"], {"LAUNCHER_EFFORT": "low"}),
+                (["--here"], {"LC_DRIVER_LEASE_ENABLED": "0"}),
+                (["--here"], {"CTO_START_EXPECTED_REVISION": "99"}),
+            ):
+                bad = subprocess.run(
+                    [str(wrapper), *bad_args], cwd=tmp_path, env={**env, **bad_env},
+                    capture_output=True, text=True, check=False, timeout=30,
+                )
+                assert bad.returncode != 0, (bad_args, bad_env, bad.stdout, bad.stderr)
+            assert exec_count() == 0 and lease_gen() == initial_gen
+
+            # Direct package invocation with substituted role or wrong model refuses before lease claim.
+            if provider == "claude":
+                bad_pkg = subprocess.run(
+                    [str(claude_pkg), "--epic", "epics", "--model", "claude-sonnet-5-5", "--effort", "high",
+                     "kick", "--", "--append-system-prompt", role_text],
+                    cwd=workspace, env={**env, "LC_WORKSPACE_ROOT": str(workspace), "CLAUDE_CONFIG_DIR": str(acct_a)},
+                    capture_output=True, text=True, check=False, timeout=30,
+                )
+                assert bad_pkg.returncode != 0
+            else:
+                bad_role = tmp_path / "wrong-role.txt"
+                bad_role.write_text("other role\n", encoding="utf-8")
+                bad_pkg = subprocess.run(
+                    [str(codex_pkg), "--account", "sub", "--role-file", str(bad_role)],
+                    cwd=workspace, env={**env, "LC_WORKSPACE_ROOT": str(workspace)},
+                    capture_output=True, text=True, check=False, timeout=30,
+                )
+                assert bad_pkg.returncode != 0
+            assert exec_count() == 0 and lease_gen() == initial_gen
+
+            # 5. Positive controls: detached (--pane), --here, --recover, explicit --provider/account, direct package -> exact 1 exec each.
+            def assert_one_exec(run_cmd: list[str], run_cwd: Path, run_env: dict[str, str], *, is_pane: bool = False) -> None:
+                before_e = exec_count()
+                before_g = lease_gen()
+                r = subprocess.run(run_cmd, cwd=run_cwd, env=run_env, capture_output=True, text=True, check=False, timeout=60)
+                assert r.returncode == 0, f"{run_cmd} failed: {r.stdout}\n{r.stderr}"
+                if is_pane:
+                    pane_err = pane_stderr_file.read_text(encoding="utf-8")
+                    assert "lu-start-cto exited with status" not in pane_err, pane_err
+                assert exec_count() == before_e + 1
+                assert lease_gen() == before_g + 1
+
+            assert_one_exec([str(wrapper)], tmp_path, env, is_pane=True)
+            assert_one_exec([str(wrapper), "--here"], tmp_path, env)
+            assert_one_exec([str(wrapper), "--recover", "--here"], tmp_path, env)
+            explicit_args = ["--provider", "claude", "a", "--here"] if provider == "claude" else ["--provider", "codex", "--here"]
+            assert_one_exec([str(wrapper), *explicit_args], tmp_path, env)
+            if provider == "claude":
+                assert_one_exec(
+                    [str(claude_pkg), "--epic", "epics", "--model", "claude-opus-5-5", "--effort", "high",
+                     "kick", "--", "--append-system-prompt", role_text],
+                    workspace,
+                    {**env, "LC_WORKSPACE_ROOT": str(workspace), "CLAUDE_CONFIG_DIR": str(acct_a)},
+                )
+            else:
+                assert_one_exec(
+                    [str(codex_pkg), "--account", "sub", "--role-file", str(role_file)],
+                    workspace,
+                    {**env, "LC_WORKSPACE_ROOT": str(workspace)},
+                )
+        finally:
+            srv.shutdown()
+            srv.server_close()
+            srv_thread.join(timeout=5)

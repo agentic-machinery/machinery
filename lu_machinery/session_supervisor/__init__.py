@@ -65,6 +65,54 @@ class SupervisorError(ValueError):
     """A launch request violates the common supervisor contract."""
 
 
+class CtoDesignationRefused(SupervisorError):
+    """Typed, privacy-safe refusal for CTO designation resolution or validation."""
+
+    def __init__(self, code: str, detail: str | None = None) -> None:
+        self.code = code
+        super().__init__(f"{code}: {detail}" if detail else code)
+
+
+CTO_DESIGNATION_FILENAME = "cto-designation.v1.json"
+CTO_DESIGNATION_SCHEMA_VERSION = 1
+CTO_DESIGNATION_MAX_BYTES = 16_384
+CTO_DESIGNATION_STATES = frozenset({"confirmed", "pending_transfer"})
+CTO_DESIGNATION_PROVIDERS = frozenset({"claude", "codex"})
+CTO_DESIGNATION_CLAUDE_ACCOUNTS = frozenset({"a", "b"})
+CTO_APPROVAL_REF_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:/@# -]{0,127}$")
+_CTO_HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
+_CTO_DESIGNATION_TOP_KEYS = frozenset(
+    {
+        "schema_version",
+        "revision",
+        "stream_id",
+        "provider",
+        "account",
+        "model",
+        "effort",
+        "approval_ref",
+        "state",
+        "updated_at",
+        "confirmed_generation",
+        "rollback_of_revision",
+        "source",
+        "tuple_digest",
+        "designation_digest",
+    }
+)
+_CTO_DESIGNATION_SOURCE_KEYS = frozenset(
+    {
+        "provider",
+        "account",
+        "model",
+        "effort",
+        "tuple_digest",
+        "stream_generation",
+        "stream_lease_digest",
+    }
+)
+
+
 # The two admitted ``lu-start-cto`` templates, by the SHA-256 of their normalized
 # statements. The checkout template runs the product checkout's start-claude-cto.sh
 # from REPO, the product checkout. The workspace template is the released
@@ -79,10 +127,454 @@ _CTO_CHECKOUT_TEMPLATE = "44dedafd91b354e31b9fcd8a4948518b57dc9f41cce9f34fd02e5c
 _CTO_WORKSPACE_TEMPLATE = "e64182413ab76da9e542aac358f4bc1eb5d9e6f3d15fea325c6a64b1e403157c"
 _CTO_PROVIDER_WORKSPACE_TEMPLATE = "01cd12e8314b4ab25a71da18f3e0a3a449bc1941d0b0e010e587eab1c6c783d2"
 _CTO_START_PROBE_TEMPLATE = "27b891cefeee6f18b670c9af81d1f26834d14c211765c321b16caf4a6c4f718f"
+_CTO_DESIGNATION_WORKSPACE_TEMPLATE = "59ad60be728652adbe868cce21f3023070e57600931c7285f3f2fe16158bd242"
 _CTO_PACKAGE_WRAPPER = Path(__file__).resolve().parents[1] / "start-claude-cto.sh"
 _CODEX_CTO_PACKAGE_WRAPPER = _CTO_PACKAGE_WRAPPER.with_name("start-codex-cto.sh")
 _MAX_CTO_ROLE_BYTES = 16_384
 _MAX_CTO_WRAPPER_BYTES = 65_536
+
+
+def _cto_authoritative_stream() -> str:
+    from lu_machinery.orchestration.issue_stream_audit import load_registry
+
+    return f"epic:{load_registry()['epics'][0]}"
+
+
+def default_cto_start_wrapper(environ: Mapping[str, str] | None = None) -> Path:
+    """Host-bound path to the rendered ``lu-start-cto`` wrapper."""
+    env = os.environ if environ is None else environ
+    home = env.get("HOME", "")
+    if home and os.path.isabs(home):
+        return Path(os.path.abspath(home)) / ".local/bin/lu-start-cto"
+    return Path(os.path.abspath(Path.home())) / ".local/bin/lu-start-cto"
+
+
+def cto_tuple_digest(provider: str, account: str, model: str, effort: str) -> str:
+    """Canonical SHA-256 digest of a CTO seat tuple."""
+    return sha256_text(
+        canonical_json({"account": account, "effort": effort, "model": model, "provider": provider})
+    )
+
+
+def cto_designation_digest(record: Mapping[str, Any]) -> str:
+    """Canonical SHA-256 digest of the immutable designation identity fields."""
+    core = {
+        "schema_version": record["schema_version"],
+        "revision": record["revision"],
+        "stream_id": record["stream_id"],
+        "provider": record["provider"],
+        "account": record["account"],
+        "model": record["model"],
+        "effort": record["effort"],
+        "approval_ref": record["approval_ref"],
+        "rollback_of_revision": record["rollback_of_revision"],
+        "source": record["source"],
+        "tuple_digest": record["tuple_digest"],
+    }
+    return sha256_text(canonical_json(core))
+
+
+def validate_cto_tuple(
+    provider: object,
+    account: object,
+    model: object,
+    effort: object,
+    *,
+    policy: Mapping[str, str] | None = None,
+    check_enabled: bool = True,
+    environ: Mapping[str, str] | None = None,
+) -> tuple[str, str, str, str]:
+    """Validate one CTO provider/account/model/effort tuple against catalog and host policy."""
+    from lu_machinery.agent_runtime.codex_accounts import (
+        CODEX_SUBSCRIPTION_ACCOUNTS,
+        CodexAccountRefused,
+        codex_account_home,
+    )
+    from lu_machinery.review.model_catalog import load_model_catalog
+
+    if not isinstance(provider, str) or provider not in CTO_DESIGNATION_PROVIDERS:
+        raise CtoDesignationRefused("CTO_DESIGNATION_PROVIDER_INVALID")
+    if not isinstance(effort, str) or effort != "high":
+        raise CtoDesignationRefused("CTO_DESIGNATION_EFFORT_INVALID")
+    if not isinstance(model, str) or not model:
+        raise CtoDesignationRefused("CTO_DESIGNATION_MODEL_INVALID")
+    if not isinstance(account, str) or not account:
+        raise CtoDesignationRefused("CTO_DESIGNATION_ACCOUNT_INVALID")
+
+    try:
+        catalog = load_model_catalog()
+    except Exception as exc:
+        raise CtoDesignationRefused("CTO_DESIGNATION_CATALOG_UNAVAILABLE") from exc
+
+    if provider == "claude":
+        seat = (catalog.get("orchestrator_seats") or {}).get("claude") or {}
+        if seat.get("model_id") != "claude-opus-5-5" or seat.get("effort") != "high":
+            raise CtoDesignationRefused("CTO_DESIGNATION_CATALOG_UNAVAILABLE")
+        if model != "claude-opus-5-5":
+            raise CtoDesignationRefused("CTO_DESIGNATION_MODEL_INVALID")
+        if account not in CTO_DESIGNATION_CLAUDE_ACCOUNTS:
+            raise CtoDesignationRefused("CTO_DESIGNATION_ACCOUNT_INVALID")
+        if policy is not None:
+            if policy.get("MODEL") != "claude-opus-5-5" or policy.get("EFFORT") != "high":
+                raise CtoDesignationRefused("CTO_DESIGNATION_POLICY_UNVERIFIED")
+            account_dir = policy.get("ACCOUNT_" + account.upper(), "")
+            if not account_dir or not os.path.isabs(account_dir):
+                raise CtoDesignationRefused("CTO_DESIGNATION_ACCOUNT_DISABLED")
+            if check_enabled and not Path(account_dir).is_dir():
+                raise CtoDesignationRefused("CTO_DESIGNATION_ACCOUNT_DISABLED")
+        return provider, account, model, effort
+
+    seat = ((catalog.get("orchestrator_seats") or {}).get("codex") or {}).get("cto") or {}
+    if (
+        seat.get("transport"),
+        seat.get("context_profile"),
+        seat.get("model_id"),
+        seat.get("effort"),
+        seat.get("auto_compact_limit_scope"),
+    ) != ("native_codex", "native_codex_cto", "gpt-6.3-astra", "high", "total"):
+        raise CtoDesignationRefused("CTO_DESIGNATION_CATALOG_UNAVAILABLE")
+    if model != "gpt-6.3-astra":
+        raise CtoDesignationRefused("CTO_DESIGNATION_MODEL_INVALID")
+    if account not in CODEX_SUBSCRIPTION_ACCOUNTS:
+        raise CtoDesignationRefused("CTO_DESIGNATION_ACCOUNT_INVALID")
+    if check_enabled:
+        if policy is not None:
+            if policy.get("CODEX_ENABLED") != "1":
+                raise CtoDesignationRefused("CTO_CODEX_OPT_IN_REQUIRED")
+            if policy.get("CODEX_ACCOUNT") != account:
+                raise CtoDesignationRefused("CTO_DESIGNATION_ACCOUNT_DISABLED")
+        try:
+            codex_account_home(account, environ)
+        except CodexAccountRefused as exc:
+            raise CtoDesignationRefused("CTO_DESIGNATION_ACCOUNT_DISABLED") from exc
+    return provider, account, model, effort
+
+
+def validate_cto_designation_record(
+    raw: object,
+    *,
+    policy: Mapping[str, str] | None = None,
+    expected_stream: str | None = None,
+    check_enabled: bool = True,
+    environ: Mapping[str, str] | None = None,
+) -> dict[str, Any]:
+    """Strictly validate one ``cto-designation.v1.json`` object."""
+    if not isinstance(raw, dict) or set(raw.keys()) != _CTO_DESIGNATION_TOP_KEYS:
+        raise CtoDesignationRefused("CTO_DESIGNATION_SCHEMA_INVALID")
+    if type(raw["schema_version"]) is not int or raw["schema_version"] != CTO_DESIGNATION_SCHEMA_VERSION:
+        raise CtoDesignationRefused("CTO_DESIGNATION_SCHEMA_INVALID")
+    revision = raw["revision"]
+    if type(revision) is not int or revision < 1:
+        raise CtoDesignationRefused("CTO_DESIGNATION_SCHEMA_INVALID")
+    stream_id = raw["stream_id"]
+    target_stream = expected_stream or _cto_authoritative_stream()
+    if not isinstance(stream_id, str) or stream_id != target_stream:
+        raise CtoDesignationRefused("CTO_DESIGNATION_STREAM_MISMATCH")
+    approval_ref = raw["approval_ref"]
+    if not isinstance(approval_ref, str) or not CTO_APPROVAL_REF_RE.fullmatch(approval_ref):
+        raise CtoDesignationRefused("CTO_DESIGNATION_APPROVAL_INVALID")
+    state = raw["state"]
+    if not isinstance(state, str) or state not in CTO_DESIGNATION_STATES:
+        raise CtoDesignationRefused("CTO_DESIGNATION_SCHEMA_INVALID")
+    updated_at = raw["updated_at"]
+    if not isinstance(updated_at, str):
+        raise CtoDesignationRefused("CTO_DESIGNATION_SCHEMA_INVALID")
+    try:
+        parse_timestamp(updated_at)
+    except (TypeError, ValueError) as exc:
+        raise CtoDesignationRefused("CTO_DESIGNATION_SCHEMA_INVALID") from exc
+    confirmed_gen = raw["confirmed_generation"]
+    if state == "confirmed":
+        if type(confirmed_gen) is not int or confirmed_gen < 1:
+            raise CtoDesignationRefused("CTO_DESIGNATION_SCHEMA_INVALID")
+    elif confirmed_gen is not None:
+        raise CtoDesignationRefused("CTO_DESIGNATION_SCHEMA_INVALID")
+    rollback_of = raw["rollback_of_revision"]
+    if rollback_of is not None and (type(rollback_of) is not int or rollback_of < 1 or rollback_of >= revision):
+        raise CtoDesignationRefused("CTO_DESIGNATION_SCHEMA_INVALID")
+
+    provider, account, model, effort = validate_cto_tuple(
+        raw["provider"],
+        raw["account"],
+        raw["model"],
+        raw["effort"],
+        policy=policy,
+        check_enabled=check_enabled,
+        environ=environ,
+    )
+    expected_tuple_digest = cto_tuple_digest(provider, account, model, effort)
+    if not isinstance(raw["tuple_digest"], str) or raw["tuple_digest"] != expected_tuple_digest:
+        raise CtoDesignationRefused("CTO_DESIGNATION_DIGEST_INVALID")
+
+    source = raw["source"]
+    if not isinstance(source, dict) or set(source.keys()) != _CTO_DESIGNATION_SOURCE_KEYS:
+        raise CtoDesignationRefused("CTO_DESIGNATION_SCHEMA_INVALID")
+    s_provider, s_account, s_model, s_effort = validate_cto_tuple(
+        source["provider"],
+        source["account"],
+        source["model"],
+        source["effort"],
+        policy=None,
+        check_enabled=False,
+        environ=environ,
+    )
+    expected_source_digest = cto_tuple_digest(s_provider, s_account, s_model, s_effort)
+    if not isinstance(source["tuple_digest"], str) or source["tuple_digest"] != expected_source_digest:
+        raise CtoDesignationRefused("CTO_DESIGNATION_DIGEST_INVALID")
+    if type(source["stream_generation"]) is not int or source["stream_generation"] < 1:
+        raise CtoDesignationRefused("CTO_DESIGNATION_SCHEMA_INVALID")
+    if not isinstance(source["stream_lease_digest"], str) or not _CTO_HEX64_RE.fullmatch(
+        source["stream_lease_digest"]
+    ):
+        raise CtoDesignationRefused("CTO_DESIGNATION_SCHEMA_INVALID")
+
+    if revision == 1:
+        if (
+            state != "confirmed"
+            or rollback_of is not None
+            or expected_tuple_digest != expected_source_digest
+            or confirmed_gen != source["stream_generation"]
+        ):
+            raise CtoDesignationRefused("CTO_DESIGNATION_SCHEMA_INVALID")
+    elif state == "pending_transfer" and (
+        expected_tuple_digest == expected_source_digest or rollback_of is not None
+    ):
+        raise CtoDesignationRefused("CTO_DESIGNATION_SCHEMA_INVALID")
+
+    expected_designation_digest = cto_designation_digest(raw)
+    if not isinstance(raw["designation_digest"], str) or raw["designation_digest"] != expected_designation_digest:
+        raise CtoDesignationRefused("CTO_DESIGNATION_DIGEST_INVALID")
+    return dict(raw)
+
+
+def read_cto_designation_file(
+    cfg_dir: Path,
+    *,
+    policy: Mapping[str, str] | None = None,
+    expected_stream: str | None = None,
+    check_enabled: bool = True,
+    environ: Mapping[str, str] | None = None,
+) -> dict[str, Any]:
+    """Read and strictly validate ``<cfg_dir>/cto-designation.v1.json`` without following symlinks."""
+    from lu_machinery.common.safe_open import UnsafeEntryError
+
+    try:
+        dir_fd = open_unit_dir(cfg_dir)
+    except InstallError as exc:
+        raise CtoDesignationRefused("CTO_DESIGNATION_UNSAFE_FILE") from exc
+    if dir_fd is None:
+        raise CtoDesignationRefused("CTO_DESIGNATION_MISSING")
+    try:
+        try:
+            fd = safe_open_below(dir_fd, CTO_DESIGNATION_FILENAME, os.O_RDONLY, blocking=False)
+        except FileNotFoundError as exc:
+            raise CtoDesignationRefused("CTO_DESIGNATION_MISSING") from exc
+        except UnsafeEntryError as exc:
+            raise CtoDesignationRefused("CTO_DESIGNATION_UNSAFE_FILE") from exc
+        except OSError as exc:
+            raise CtoDesignationRefused("CTO_DESIGNATION_UNREADABLE") from exc
+        try:
+            with os.fdopen(fd, "rb") as handle:
+                info = os.fstat(handle.fileno())
+                if (
+                    not stat.S_ISREG(info.st_mode)
+                    or info.st_uid != os.geteuid()
+                    or stat.S_IMODE(info.st_mode) & 0o077
+                ):
+                    raise CtoDesignationRefused("CTO_DESIGNATION_UNSAFE_FILE")
+                raw = handle.read(CTO_DESIGNATION_MAX_BYTES + 1)
+        except CtoDesignationRefused:
+            raise
+        except OSError as exc:
+            raise CtoDesignationRefused("CTO_DESIGNATION_UNREADABLE") from exc
+    finally:
+        os.close(dir_fd)
+    if len(raw) > CTO_DESIGNATION_MAX_BYTES:
+        raise CtoDesignationRefused("CTO_DESIGNATION_SCHEMA_INVALID")
+    try:
+        parsed = json_depth.loads(raw, max_depth=16, parse_constant=_reject_json_constant)
+    except (ValueError, RecursionError) as exc:
+        raise CtoDesignationRefused("CTO_DESIGNATION_SCHEMA_INVALID") from exc
+    return validate_cto_designation_record(
+        parsed,
+        policy=policy,
+        expected_stream=expected_stream,
+        check_enabled=check_enabled,
+        environ=environ,
+    )
+
+
+def _env_positive_int(env: Mapping[str, str], key: str) -> int | None:
+    raw = env.get(key, "")
+    if not raw:
+        return None
+    if not re.fullmatch(r"[1-9][0-9]*", raw):
+        raise CtoDesignationRefused("CTO_DESIGNATION_REVISION_INVALID")
+    return int(raw)
+
+
+def _validated_policy_paths(policy: Mapping[str, str]) -> tuple[Path, Path]:
+    try:
+        repo = Path(policy["REPO"])
+        cfg = Path(policy["CFG"])
+    except KeyError as exc:
+        raise CtoDesignationRefused("CTO_DESIGNATION_POLICY_UNVERIFIED") from exc
+    try:
+        if (
+            not repo.is_absolute()
+            or str(repo) != policy["REPO"]
+            or repo.resolve(strict=True) != repo
+            or repo == repo.parent
+            or not repo.is_dir()
+            or any(_has_git_marker(str(ancestor)) for ancestor in (repo, *repo.parents))
+            or not cfg.is_absolute()
+            or str(cfg) != policy["CFG"]
+            or cfg.resolve(strict=True) != cfg
+            or not cfg.is_dir()
+            or cfg.is_relative_to(repo)
+        ):
+            raise ValueError("unverified paths")
+    except (OSError, RuntimeError, ValueError) as exc:
+        raise CtoDesignationRefused("CTO_DESIGNATION_POLICY_UNVERIFIED") from exc
+    return repo, cfg
+
+
+def resolve_cto_designation(
+    *,
+    wrapper: Path | None = None,
+    assert_wrapper: Path | None = None,
+    environ: Mapping[str, str] | None = None,
+    provider: str | None = None,
+    account: str | None = None,
+    claude_config_dir: str | None = None,
+    model: str | None = None,
+    effort: str | None = None,
+    workspace: Path | None = None,
+    entrypoint: Path | None = None,
+    require_package_entrypoint: bool = False,
+    role_file: Path | None = None,
+    role_text: str | None = None,
+    expected_revision: int | None = None,
+    expected_digest: str | None = None,
+    expected_role_sha256: str | None = None,
+    require_confirmed: bool = False,
+    check_enabled: bool = True,
+    check_role: bool = True,
+) -> dict[str, Any]:
+    """Single package resolver for the approved CTO designation and host policy."""
+    env = os.environ if environ is None else environ
+    wrapper_path = default_cto_start_wrapper(env) if wrapper is None else wrapper
+    if assert_wrapper is not None:
+        try:
+            if assert_wrapper.resolve(strict=True) != wrapper_path.resolve(strict=True):
+                raise CtoDesignationRefused("CTO_DESIGNATION_WRAPPER_MISMATCH")
+        except CtoDesignationRefused:
+            raise
+        except (OSError, RuntimeError) as exc:
+            raise CtoDesignationRefused("CTO_DESIGNATION_WRAPPER_MISMATCH") from exc
+    try:
+        policy = cto_start_policy(wrapper_path)
+    except (OSError, RuntimeError, ValueError) as exc:
+        raise CtoDesignationRefused("CTO_DESIGNATION_POLICY_UNVERIFIED") from exc
+    repo, cfg = _validated_policy_paths(policy)
+    if workspace is not None and workspace != repo:
+        raise CtoDesignationRefused("CTO_DESIGNATION_WORKSPACE_MISMATCH")
+
+    designation = read_cto_designation_file(
+        cfg,
+        policy=policy,
+        expected_stream=_cto_authoritative_stream(),
+        check_enabled=check_enabled,
+        environ=env,
+    )
+
+    role_sha = ""
+    if check_role:
+        expected_role = cfg / "CTO-ROLE-PROMPT.txt"
+        try:
+            role_value = codex_cto_role(expected_role, repo)
+        except SupervisorError as exc:
+            raise CtoDesignationRefused("CTO_DESIGNATION_ROLE_INVALID") from exc
+        role_sha = sha256_text(role_value)
+        if role_file is not None and role_file != expected_role:
+            raise CtoDesignationRefused("CTO_DESIGNATION_ROLE_MISMATCH")
+        if role_text is not None and role_text != role_value:
+            raise CtoDesignationRefused("CTO_DESIGNATION_ROLE_MISMATCH")
+        if expected_role_sha256 is not None and expected_role_sha256 != role_sha:
+            raise CtoDesignationRefused("CTO_DESIGNATION_ROLE_CHANGED")
+    elif expected_role_sha256 is not None or role_file is not None or role_text is not None:
+        raise CtoDesignationRefused("CTO_DESIGNATION_ROLE_INVALID")
+
+    if provider is not None and provider != designation["provider"]:
+        raise CtoDesignationRefused("CTO_DESIGNATION_PROVIDER_MISMATCH")
+    if account is not None and account != designation["account"]:
+        raise CtoDesignationRefused("CTO_DESIGNATION_ACCOUNT_MISMATCH")
+    if model is not None and model != designation["model"]:
+        raise CtoDesignationRefused("CTO_DESIGNATION_MODEL_MISMATCH")
+    if effort is not None and effort != designation["effort"]:
+        raise CtoDesignationRefused("CTO_DESIGNATION_EFFORT_MISMATCH")
+    if expected_revision is not None and expected_revision != designation["revision"]:
+        raise CtoDesignationRefused("CTO_DESIGNATION_REVISION_CHANGED")
+    if expected_digest is not None and expected_digest != designation["designation_digest"]:
+        raise CtoDesignationRefused("CTO_DESIGNATION_DIGEST_MISMATCH")
+    if require_confirmed and designation["state"] != "confirmed":
+        raise CtoDesignationRefused("CTO_DESIGNATION_TRANSFER_IN_PROGRESS")
+
+    if designation["provider"] == "claude":
+        account_dir = policy["ACCOUNT_" + designation["account"].upper()]
+        if claude_config_dir is not None:
+            try:
+                if (
+                    not os.path.isabs(claude_config_dir)
+                    or Path(claude_config_dir).resolve(strict=True) != Path(account_dir).resolve(strict=True)
+                ):
+                    raise CtoDesignationRefused("CTO_DESIGNATION_ACCOUNT_MISMATCH")
+            except CtoDesignationRefused:
+                raise
+            except (OSError, RuntimeError) as exc:
+                raise CtoDesignationRefused("CTO_DESIGNATION_ACCOUNT_MISMATCH") from exc
+        expected_entry = Path(policy["LAUNCHER"])
+        package_entry = _CTO_PACKAGE_WRAPPER
+    else:
+        account_dir = ""
+        if claude_config_dir:
+            raise CtoDesignationRefused("CTO_DESIGNATION_ACCOUNT_MISMATCH")
+        expected_entry = Path(policy["CODEX_LAUNCHER"])
+        package_entry = _CODEX_CTO_PACKAGE_WRAPPER
+
+    if entrypoint is not None:
+        try:
+            if (
+                not entrypoint.is_absolute()
+                or entrypoint != expected_entry
+                or entrypoint.resolve(strict=True) != expected_entry
+                or not entrypoint.is_file()
+                or not os.access(entrypoint, os.X_OK)
+                or (require_package_entrypoint and entrypoint != package_entry)
+            ):
+                raise CtoDesignationRefused("CTO_DESIGNATION_ENTRYPOINT_MISMATCH")
+        except CtoDesignationRefused:
+            raise
+        except (OSError, RuntimeError) as exc:
+            raise CtoDesignationRefused("CTO_DESIGNATION_ENTRYPOINT_MISMATCH") from exc
+
+    return {
+        **designation,
+        "role_sha256": role_sha,
+        "account_dir": account_dir,
+        "policy": {
+            "REPO": policy["REPO"],
+            "CFG": policy["CFG"],
+            "MODEL": policy["MODEL"],
+            "EFFORT": policy["EFFORT"],
+            "LAUNCHER": policy["LAUNCHER"],
+            "CODEX_LAUNCHER": policy["CODEX_LAUNCHER"],
+            "CODEX_ENABLED": policy["CODEX_ENABLED"],
+            "CODEX_ACCOUNT": policy["CODEX_ACCOUNT"],
+            "ACCOUNT_A": policy["ACCOUNT_A"],
+            "ACCOUNT_B": policy["ACCOUNT_B"],
+        },
+    }
 
 
 def _has_git_marker(directory: str) -> bool:
@@ -146,7 +638,9 @@ def _parse_cto_wrapper(source: bytes) -> tuple[str, dict[str, str]]:
 
 def cto_start_policy(wrapper: Path) -> dict[str, str]:
     """Read the rendered provider-aware workspace policy without running the wrapper."""
-    parent = os.open(wrapper.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
+    parent = open_unit_dir(wrapper.parent)
+    if parent is None:
+        raise FileNotFoundError(wrapper.parent)
     try:
         with os.fdopen(safe_open_below(parent, wrapper.name, os.O_RDONLY), "rb") as handle:
             source = handle.read(_MAX_CTO_WRAPPER_BYTES + 1)
@@ -155,7 +649,11 @@ def cto_start_policy(wrapper: Path) -> dict[str, str]:
     if len(source) > _MAX_CTO_WRAPPER_BYTES:
         raise ValueError("workspace template exceeds its read bound")
     template, policy = _parse_cto_wrapper(source)
-    if template not in {_CTO_PROVIDER_WORKSPACE_TEMPLATE, _CTO_START_PROBE_TEMPLATE}:
+    if template not in {
+        _CTO_PROVIDER_WORKSPACE_TEMPLATE,
+        _CTO_START_PROBE_TEMPLATE,
+        _CTO_DESIGNATION_WORKSPACE_TEMPLATE,
+    }:
         raise ValueError("unsupported provider-aware workspace template")
     return policy
 
@@ -163,8 +661,9 @@ def cto_start_policy(wrapper: Path) -> dict[str, str]:
 def cto_wrapper_signature(wrapper: Path, root: Path, entrypoint: Path, args: list[str]) -> str:
     """Bind the supported wrapper template and its expanded launch intent, without executing it.
 
-    Only literal source policy inputs vary. Account selection and authentication
-    remain the wrapper's responsibility; neither account store is read here.
+    Only literal source policy inputs vary. In workspace mode, the approved CTO
+    designation is resolved and pinned into the signature with ``require_confirmed=True``
+    so a pending switch, provider change, account change or revision drift refuses replay.
     The launch mode comes from the environment the launcher validated: a set
     ``LC_WORKSPACE_ROOT`` admits only the workspace template, for that workspace;
     unset, only the checkout template.
@@ -174,13 +673,20 @@ def cto_wrapper_signature(wrapper: Path, root: Path, entrypoint: Path, args: lis
         template, policy = _parse_cto_wrapper(source)
         workspace = os.environ.get("LC_WORKSPACE_ROOT", "")
         allowed_templates = (
-            {_CTO_WORKSPACE_TEMPLATE, _CTO_PROVIDER_WORKSPACE_TEMPLATE, _CTO_START_PROBE_TEMPLATE}
-            if workspace else {_CTO_CHECKOUT_TEMPLATE}
+            {
+                _CTO_WORKSPACE_TEMPLATE,
+                _CTO_PROVIDER_WORKSPACE_TEMPLATE,
+                _CTO_START_PROBE_TEMPLATE,
+                _CTO_DESIGNATION_WORKSPACE_TEMPLATE,
+            }
+            if workspace
+            else {_CTO_CHECKOUT_TEMPLATE}
         )
         if template not in allowed_templates:
             raise ValueError("unsupported wrapper template")
         repository = Path(policy["REPO"])
         config = Path(policy["CFG"])
+        designation_binding: list[Any] = []
         if workspace:
             # The successor execs LAUNCHER as written and the package wrapper finds its
             # library from that spelling, so only the canonical physical wrapper path is
@@ -200,7 +706,11 @@ def cto_wrapper_signature(wrapper: Path, root: Path, entrypoint: Path, args: lis
                 or (not native_codex and entrypoint != _CTO_PACKAGE_WRAPPER)
             ):
                 raise ValueError("unsupported workspace intent")
-            if template in {_CTO_PROVIDER_WORKSPACE_TEMPLATE, _CTO_START_PROBE_TEMPLATE}:
+            if template in {
+                _CTO_PROVIDER_WORKSPACE_TEMPLATE,
+                _CTO_START_PROBE_TEMPLATE,
+                _CTO_DESIGNATION_WORKSPACE_TEMPLATE,
+            }:
                 from lu_machinery.agent_runtime.codex_accounts import CODEX_SUBSCRIPTION_ACCOUNTS
 
                 if (
@@ -217,6 +727,29 @@ def cto_wrapper_signature(wrapper: Path, root: Path, entrypoint: Path, args: lis
                     or args != ["--account", policy["CODEX_ACCOUNT"], "--role-file", str(config / "CTO-ROLE-PROMPT.txt")]
                 ):
                     raise ValueError("unsupported captured Codex intent")
+            resolved = resolve_cto_designation(
+                wrapper=wrapper,
+                provider="codex" if native_codex else "claude",
+                account=policy["CODEX_ACCOUNT"] if native_codex else None,
+                claude_config_dir=os.environ.get("CLAUDE_CONFIG_DIR") if not native_codex else None,
+                model="gpt-6.3-astra" if native_codex else policy["MODEL"],
+                effort="high" if native_codex else policy["EFFORT"],
+                workspace=root,
+                entrypoint=entrypoint,
+                require_package_entrypoint=True,
+                role_file=config / "CTO-ROLE-PROMPT.txt",
+                expected_revision=_env_positive_int(os.environ, "CTO_DESIGNATION_REVISION"),
+                expected_digest=os.environ.get("CTO_DESIGNATION_DIGEST") or None,
+                expected_role_sha256=os.environ.get("CTO_DESIGNATION_ROLE_SHA256") or None,
+                require_confirmed=True,
+                check_enabled=True,
+            )
+            designation_binding = [
+                resolved["revision"],
+                resolved["designation_digest"],
+                resolved["tuple_digest"],
+                resolved["role_sha256"],
+            ]
             expected_entry = entrypoint
         else:
             expected_entry = (repository / "start-claude-cto.sh").resolve()
@@ -230,7 +763,9 @@ def cto_wrapper_signature(wrapper: Path, root: Path, entrypoint: Path, args: lis
             raise ValueError("unsupported repository intent")
         if workspace and expected_entry == _CODEX_CTO_PACKAGE_WRAPPER:
             role = codex_cto_role(config / "CTO-ROLE-PROMPT.txt", root)
-            return hashlib.sha256(source + b"\0" + json.dumps([args, role]).encode()).hexdigest()
+            return hashlib.sha256(
+                source + b"\0" + json.dumps([args, role, designation_binding]).encode()
+            ).hexdigest()
         # Match shell command substitution, including removal of every trailing
         # newline. Never inspect credentials or the saved account selection.
         role = (config / "CTO-ROLE-PROMPT.txt").read_bytes().rstrip(b"\n").decode()
@@ -249,8 +784,9 @@ def cto_wrapper_signature(wrapper: Path, root: Path, entrypoint: Path, args: lis
         ]
         if "\0" in role or args != expected:
             raise ValueError("unsupported captured intent")
-        return hashlib.sha256(source + b"\0" + json.dumps(expected).encode()).hexdigest()
-    except (OSError, UnicodeError, ValueError, KeyError) as exc:
+        payload = [expected, designation_binding] if workspace else expected
+        return hashlib.sha256(source + b"\0" + json.dumps(payload).encode()).hexdigest()
+    except (OSError, RuntimeError, UnicodeError, ValueError, KeyError) as exc:
         raise SupervisorError("cto-wrapper-unsupported: predecessor retained") from exc
 
 
@@ -273,8 +809,17 @@ def codex_cto_role(path: Path, workspace: Path) -> str:
         raise SupervisorError("cto-codex-role-invalid") from exc
 
 
-def codex_cto_wrapper_signature(root: Path, entrypoint: Path, args: list[str], home: Path) -> str:
-    """Fence replay to the same executable, detached workspace, account and role."""
+def codex_cto_wrapper_signature(
+    root: Path,
+    entrypoint: Path,
+    args: list[str],
+    home: Path,
+    *,
+    require_confirmed: bool = False,
+) -> str:
+    """Fence replay to the same executable, detached workspace, account, role and approved designation."""
+    from lu_machinery.agent_runtime.codex_accounts import codex_account_home
+
     try:
         if (
             entrypoint != _CODEX_CTO_PACKAGE_WRAPPER
@@ -292,8 +837,35 @@ def codex_cto_wrapper_signature(root: Path, entrypoint: Path, args: list[str], h
             or not home.is_dir()
         ):
             raise ValueError
+        resolved = resolve_cto_designation(
+            provider="codex",
+            account=args[1],
+            model="gpt-6.3-astra",
+            effort="high",
+            workspace=root,
+            entrypoint=entrypoint,
+            require_package_entrypoint=True,
+            role_file=Path(args[3]),
+            expected_revision=_env_positive_int(os.environ, "CTO_DESIGNATION_REVISION"),
+            expected_digest=os.environ.get("CTO_DESIGNATION_DIGEST") or None,
+            expected_role_sha256=os.environ.get("CTO_DESIGNATION_ROLE_SHA256") or None,
+            require_confirmed=require_confirmed,
+            check_enabled=True,
+        )
+        if codex_account_home(resolved["account"]).resolve(strict=True) != home:
+            raise ValueError
         role = codex_cto_role(Path(args[3]), root)
-        intent = json.dumps([str(root), str(home), args, role]).encode()
+        intent = json.dumps(
+            [
+                str(root),
+                str(home),
+                args,
+                role,
+                resolved["revision"],
+                resolved["designation_digest"],
+                resolved["tuple_digest"],
+            ]
+        ).encode()
         return hashlib.sha256(entrypoint.read_bytes() + b"\0" + intent).hexdigest()
     except (OSError, RuntimeError, ValueError) as exc:
         raise SupervisorError("cto-codex-wrapper-unsupported: predecessor retained") from exc
@@ -1092,6 +1664,27 @@ def build_parser() -> argparse.ArgumentParser:
     )
     trust.add_argument("--workspace", required=True, help="The workspace's physical path.")
     trust.add_argument("--check", action="store_true", help="Read only: report would-pre-trust instead of writing.")
+
+    resolve_cto = commands.add_parser(
+        "resolve-cto-designation",
+        help="Resolve and validate the host-bound approved CTO designation.",
+    )
+    resolve_cto.add_argument("--assert-wrapper", type=Path, default=None)
+    resolve_cto.add_argument("--provider", choices=("claude", "codex"), default=None)
+    resolve_cto.add_argument("--account", default=None)
+    resolve_cto.add_argument("--claude-config-dir", default=None)
+    resolve_cto.add_argument("--model", default=None)
+    resolve_cto.add_argument("--effort", default=None)
+    resolve_cto.add_argument("--workspace", type=Path, default=None)
+    resolve_cto.add_argument("--entrypoint", type=Path, default=None)
+    resolve_cto.add_argument("--require-package-entrypoint", action="store_true")
+    resolve_cto.add_argument("--role-file", type=Path, default=None)
+    resolve_cto.add_argument("--role-text-stdin", action="store_true")
+    resolve_cto.add_argument("--expected-revision", type=int, default=None)
+    resolve_cto.add_argument("--expected-digest", default=None)
+    resolve_cto.add_argument("--expected-role-sha256", default=None)
+    resolve_cto.add_argument("--require-confirmed", action="store_true")
+    resolve_cto.add_argument("--format", choices=("json", "tsv"), default="json")
     return parser
 
 
@@ -1126,6 +1719,50 @@ def main(argv: list[str] | None = None) -> int:
             print(f"session-supervisor: {exc}", file=sys.stderr)
             return 4
         print(f"claude workspace trust: {outcome}")
+        return 0
+    if args.command == "resolve-cto-designation":
+        try:
+            role_text = sys.stdin.read() if args.role_text_stdin else None
+            resolved = resolve_cto_designation(
+                assert_wrapper=args.assert_wrapper,
+                provider=args.provider,
+                account=args.account,
+                claude_config_dir=args.claude_config_dir,
+                model=args.model,
+                effort=args.effort,
+                workspace=args.workspace,
+                entrypoint=args.entrypoint,
+                require_package_entrypoint=args.require_package_entrypoint,
+                role_file=args.role_file,
+                role_text=role_text,
+                expected_revision=args.expected_revision,
+                expected_digest=args.expected_digest,
+                expected_role_sha256=args.expected_role_sha256,
+                require_confirmed=args.require_confirmed,
+            )
+        except CtoDesignationRefused as exc:
+            print(exc.code, file=sys.stderr)
+            return 4
+        if args.format == "tsv":
+            fields = (
+                resolved["provider"],
+                resolved["account"],
+                resolved["model"],
+                resolved["effort"],
+                str(resolved["revision"]),
+                resolved["designation_digest"],
+                resolved["tuple_digest"],
+                resolved["state"],
+                resolved["role_sha256"],
+                resolved["account_dir"],
+            )
+            if any(any(ch in value for ch in "\t\r\n") for value in fields):
+                print("CTO_DESIGNATION_POLICY_UNVERIFIED", file=sys.stderr)
+                return 4
+            print("\t".join(fields))
+        else:
+            public = {key: value for key, value in resolved.items() if key not in {"account_dir", "policy"}}
+            print(json.dumps(public, ensure_ascii=False, sort_keys=True))
         return 0
 
     if args.local:

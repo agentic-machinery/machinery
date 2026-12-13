@@ -369,6 +369,7 @@ session_supervisor_start_inbox_watch() {
     export LC_DRIVER_PROVIDER_COMMAND LC_DRIVER_PROVIDER_EXECUTABLE
     export LC_ROOT LC_PROVIDER LC_MODE LC_DURABLE_HELPER_ROOT
     export LC_SUPERVISORY_ENTRYPOINT="$0"
+    export CTO_DESIGNATION_REVISION CTO_DESIGNATION_DIGEST CTO_DESIGNATION_TUPLE_DIGEST CTO_DESIGNATION_ROLE_SHA256
     # Carry raw argv on a separate unlinked inode, like the wake above. JSON in
     # an environment string can exceed exec's per-string limit or reject bytes.
     # Capture failure refuses restart in preflight; it must not kill the watcher
@@ -517,22 +518,29 @@ except (supervisor.SupervisorError, UnicodeError):
 }
 
 session_supervisor_codex_cto_signature() {
+  local require_confirmed=0
+  if [ "${1:-}" = --require-confirmed ]; then
+    require_confirmed=1
+  fi
   project_python_run "$LU_PYTHON" -c '
 import sys
 from pathlib import Path
 from lu_machinery.session_supervisor import SupervisorError, codex_cto_wrapper_signature
 
 try:
-    print(codex_cto_wrapper_signature(Path(sys.argv[1]), Path(sys.argv[2]), sys.argv[4:], Path(sys.argv[3])))
+    print(codex_cto_wrapper_signature(
+        Path(sys.argv[1]), Path(sys.argv[2]), sys.argv[5:], Path(sys.argv[3]),
+        require_confirmed=(sys.argv[4] == "1"),
+    ))
 except SupervisorError:
     raise SystemExit(3)
-' "$LC_SESSION_ROOT" "$0" "$CODEX_HOME" "${LC_DRIVER_ORIGINAL_ARGS[@]}"
+' "$LC_SESSION_ROOT" "$0" "$CODEX_HOME" "$require_confirmed" "${LC_DRIVER_ORIGINAL_ARGS[@]}"
 }
 
 session_supervisor_codex_cto_match_replay() {
   local signature
   if [ -z "${LC_CTO_REPLAY_SIGNATURE:-}" ] \
-    || ! signature="$(session_supervisor_codex_cto_signature)" \
+    || ! signature="$(session_supervisor_codex_cto_signature --require-confirmed)" \
     || [ "$signature" != "$LC_CTO_REPLAY_SIGNATURE" ]; then
     printf '%s\n' 'CTO_CODEX_REPLAY_REFUSED: package launch intent changed.' >&2
     return 3
@@ -618,12 +626,18 @@ session_supervisor_exec_successor() {
     unset "$name"
   done
   # Claude CTO regenerates its source-proven argv through the selection wrapper.
-  # Omit a|b so the wrapper retains ownership of its saved-selection policy.
+  # Carry the admitted designation revision, digest and role hash so the successor fails closed on drift.
   if [ "${0##*/}" = start-claude-cto.sh ]; then
+    export CTO_START_EXPECTED_REVISION="${CTO_DESIGNATION_REVISION:-}"
+    export CTO_START_EXPECTED_DIGEST="${CTO_DESIGNATION_DIGEST:-}"
+    export CTO_START_EXPECTED_ROLE_SHA256="${CTO_DESIGNATION_ROLE_SHA256:-}"
     exec "$LC_CTO_SUCCESSOR_WRAPPER" --here
   fi
   if [ "${LC_CODEX_CTO:-0}" = 1 ]; then
     export LC_CTO_EXPECTED_REPLAY_SIGNATURE="$LC_CTO_REPLAY_SIGNATURE"
+    export CTO_START_EXPECTED_REVISION="${CTO_DESIGNATION_REVISION:-}"
+    export CTO_START_EXPECTED_DIGEST="${CTO_DESIGNATION_DIGEST:-}"
+    export CTO_START_EXPECTED_ROLE_SHA256="${CTO_DESIGNATION_ROLE_SHA256:-}"
     exec "$0" "${LC_DRIVER_ORIGINAL_ARGS[@]}"
   fi
   # Other seats replay original argv without the one-shot --force, then make

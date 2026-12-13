@@ -11,6 +11,7 @@ until the replacement thread is explicitly confirmed.
 from __future__ import annotations
 
 import argparse
+import fcntl
 import hashlib
 import importlib.util
 import json
@@ -25,7 +26,7 @@ import urllib.error
 import urllib.request
 import uuid
 from collections.abc import Callable, Iterable, Iterator, Mapping
-from contextlib import closing, contextmanager
+from contextlib import ExitStack, closing, contextmanager
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
@@ -2661,7 +2662,12 @@ def cmd_prepare(args: argparse.Namespace) -> int:
     lock_path = _rollover_mutation_lock_path(args)
     if lock_path is None:
         return _cmd_prepare_locked(args)
-    if getattr(args, "cto_target", None):
+    is_cto = bool(
+        getattr(args, "cto_target", None)
+        or getattr(args, "cto_note", None)
+        or os.environ.get("SESSION_SEAT") == "cto"
+    )
+    if is_cto:
         _, state_root = _resolve_cto_roots(args.repo_root)
         with (
             task_family_advisory_lock(state_root / ".agent" / "thread-rollovers" / ".cto-rollover.lock"),
@@ -2785,9 +2791,42 @@ def _cmd_prepare_locked(args: argparse.Namespace) -> int:
             lease = _current_cto_stream_lease(source_harness)
             if args.stream not in (None, lease.stream_id) or args.stream_epic not in (None, int(lease.stream_id.split(":")[1])):
                 raise ValueError("CTO_ROLLOVER_STREAM_MISMATCH")
+            designation = _require_cto_designation(provider=cto_target)
+            source_provider = "codex" if source_harness == "codex-cli" else "claude"
+            if designation["state"] == "pending_transfer":
+                expected_source = designation["source"]
+                if (
+                    source_provider != expected_source["provider"]
+                    or lease.generation != expected_source["stream_generation"]
+                    or lease_digest(lease) != expected_source["stream_lease_digest"]
+                ):
+                    raise ValueError("CTO_ROLLOVER_DESIGNATION_MISMATCH")
+                source_account = expected_source["account"]
+                source_tuple_digest = expected_source["tuple_digest"]
+            else:
+                if source_provider != designation["provider"] or lease.generation < designation["confirmed_generation"]:
+                    raise ValueError("CTO_ROLLOVER_DESIGNATION_MISMATCH")
+                source_account = designation["account"]
+                source_tuple_digest = designation["tuple_digest"]
+            if source_provider == "claude" and os.environ.get("CLAUDE_CONFIG_DIR"):
+                expected_dir = designation["policy"]["ACCOUNT_" + source_account.upper()]
+                if Path(os.environ["CLAUDE_CONFIG_DIR"]).resolve() != Path(expected_dir).resolve():
+                    raise ValueError("CTO_ROLLOVER_DESIGNATION_MISMATCH")
+            elif source_provider == "codex" and os.environ.get("CODEX_HOME"):
+                from lu_machinery.agent_runtime.codex_accounts import codex_account_home
+
+                if Path(os.environ["CODEX_HOME"]).resolve() != codex_account_home(source_account).resolve():
+                    raise ValueError("CTO_ROLLOVER_DESIGNATION_MISMATCH")
             _require_cto_native_identity(source_harness, active_thread_id)
             _require_cto_thread_lease(state_root, agent, active_thread_id)
-            note = _require_cto_note(cto_note, active_thread_id, lease.generation, cto_target)
+            note = _require_cto_note(
+                cto_note,
+                active_thread_id,
+                lease.generation,
+                cto_target,
+                designation["revision"],
+                designation["tuple_digest"],
+            )
             target_slot, target_harness = CTO_ROLLOVER_SLOTS[cto_target]
             directed = {
                 "source_slot": agent, "source_harness": source_harness,
@@ -2796,6 +2835,10 @@ def _cmd_prepare_locked(args: argparse.Namespace) -> int:
                 "source_lease_digest": lease_digest(lease),
                 "predecessor_thread_id": active_thread_id, "note_id": cto_note,
                 "note_sha256": _cto_note_sha(note),
+                "designation_revision": designation["revision"],
+                "designation_digest": designation["designation_digest"],
+                "target_tuple_digest": designation["tuple_digest"],
+                "source_tuple_digest": source_tuple_digest,
             }
         except (OSError, RuntimeError, ValueError) as exc:
             return _cto_refusal(exc)
@@ -3963,6 +4006,8 @@ def cmd_bootstrap_replacement(args: argparse.Namespace) -> int:
         return cmd_advance_cto(_derived_namespace(
             args, lineage_id=state["lineage_id"], thread_id=args.replacement_thread_id, confirm=False,
         ))
+    if "cto_transfer" in replacement:
+        return _cto_refusal(ValueError("CTO_ROLLOVER_REQUIRES_DIRECTED_ADVANCE"))
     identity = replacement.get("identity") or {}
     already_resumed = (
         replacement.get("status") in {"resumed", "started"}
@@ -4044,6 +4089,8 @@ def cmd_confirm_replacement(args: argparse.Namespace) -> int:
         return cmd_advance_cto(_derived_namespace(
             args, lineage_id=state["lineage_id"], thread_id=replacement_thread_id, confirm=True,
         ))
+    if "cto_transfer" in replacement:
+        return _cto_refusal(ValueError("CTO_ROLLOVER_REQUIRES_DIRECTED_ADVANCE"))
     confirm_args = _derived_namespace(
         args,
         repo_root=args.repo_root,
@@ -4631,11 +4678,458 @@ def cto_rollover_stream() -> str:
 
 
 def _cto_refusal(exc: BaseException) -> int:
-    reason = str(exc)
-    if not re.fullmatch(r"CTO_ROLLOVER_[A-Z_]+", reason):
+    from lu_machinery.session_supervisor import CtoDesignationRefused
+
+    reason = exc.code if isinstance(exc, CtoDesignationRefused) else str(exc)
+    if not re.fullmatch(r"CTO_(?:ROLLOVER|DESIGNATION|CODEX)_[A-Z_]+", reason):
         reason = "CTO_ROLLOVER_STATE_UNVERIFIED"
     print(json.dumps({"status": "blocked", "error_code": reason}))
     return 2
+
+
+def _require_cto_designation(
+    *,
+    provider: str | None = None,
+    expected_revision: int | None = None,
+    expected_digest: str | None = None,
+    require_confirmed: bool = False,
+    check_enabled: bool = True,
+) -> dict[str, Any]:
+    from lu_machinery.session_supervisor import resolve_cto_designation
+
+    return resolve_cto_designation(
+        provider=provider,
+        expected_revision=expected_revision,
+        expected_digest=expected_digest,
+        require_confirmed=require_confirmed,
+        check_enabled=check_enabled,
+    )
+
+
+def _cto_cfg_dir_from_host() -> Path | None:
+    from lu_machinery.session_supervisor import (
+        _validated_policy_paths,
+        cto_start_policy,
+        default_cto_start_wrapper,
+    )
+
+    try:
+        policy = cto_start_policy(default_cto_start_wrapper())
+        _repo, cfg = _validated_policy_paths(policy)
+        return cfg
+    except (OSError, RuntimeError, ValueError):
+        return None
+
+
+@contextmanager
+def _try_cto_start_lock(cfg: Path, refusal_code: str) -> Iterator[None]:
+    """Acquire ``CFG/start.lock`` non-blocking before ``.cto-rollover.lock`` when the seat is absent."""
+    from lu_machinery.common.safe_open import UnsafeEntryError, safe_open_below
+    from lu_machinery.common.safe_unit_install import InstallError, open_unit_dir
+
+    try:
+        dir_fd = open_unit_dir(cfg)
+    except InstallError as exc:
+        raise ValueError(refusal_code) from exc
+    if dir_fd is None:
+        raise ValueError(refusal_code)
+    fd: int | None = None
+    try:
+        try:
+            fd = safe_open_below(dir_fd, "start.lock", os.O_RDWR | os.O_CREAT, 0o600, blocking=False)
+        except (OSError, UnsafeEntryError) as exc:
+            raise ValueError(refusal_code) from exc
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError as exc:
+            raise ValueError(refusal_code) from exc
+        yield
+    finally:
+        if fd is not None:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_UN)
+            finally:
+                os.close(fd)
+        os.close(dir_fd)
+
+
+def _check_legacy_claude_account(cfg: Path, expected_account: str) -> None:
+    """Block bootstrap if legacy ``claude-account`` is a symlink, corrupt or disagrees."""
+    from lu_machinery.common.safe_open import UnsafeEntryError, safe_open_below
+    from lu_machinery.common.safe_unit_install import InstallError, open_unit_dir
+
+    try:
+        dir_fd = open_unit_dir(cfg)
+    except InstallError as exc:
+        raise ValueError("CTO_DESIGNATION_LEGACY_ACCOUNT_INVALID") from exc
+    if dir_fd is None:
+        return
+    try:
+        try:
+            fd = safe_open_below(dir_fd, "claude-account", os.O_RDONLY, blocking=False)
+        except FileNotFoundError:
+            return
+        except (OSError, UnsafeEntryError) as exc:
+            raise ValueError("CTO_DESIGNATION_LEGACY_ACCOUNT_INVALID") from exc
+        with os.fdopen(fd, "rb") as handle:
+            raw = handle.read(64)
+    finally:
+        os.close(dir_fd)
+    try:
+        value = raw.decode("ascii").strip()
+    except UnicodeDecodeError as exc:
+        raise ValueError("CTO_DESIGNATION_LEGACY_ACCOUNT_INVALID") from exc
+    if value not in {"a", "b"} or value != expected_account:
+        raise ValueError("CTO_DESIGNATION_LEGACY_ACCOUNT_INVALID")
+
+
+def _write_cto_designation_atomic(cfg: Path, record: Mapping[str, Any], *, create_only: bool = False) -> None:
+    """Atomically write ``cto-designation.v1.json`` with mode 0600 inside symlink-free ``cfg``."""
+    from lu_machinery.common.safe_unit_install import InstallError, open_unit_dir, write_unit
+    from lu_machinery.session_supervisor import CTO_DESIGNATION_FILENAME
+
+    try:
+        dir_fd = open_unit_dir(cfg)
+    except InstallError as exc:
+        raise ValueError("CTO_DESIGNATION_UNSAFE_FILE") from exc
+    if dir_fd is None:
+        raise ValueError("CTO_DESIGNATION_POLICY_UNVERIFIED")
+    try:
+        if create_only:
+            try:
+                info = os.stat(CTO_DESIGNATION_FILENAME, dir_fd=dir_fd, follow_symlinks=False)
+            except FileNotFoundError:
+                pass
+            else:
+                if not stat.S_ISREG(info.st_mode):
+                    raise ValueError("CTO_DESIGNATION_UNSAFE_FILE")
+                raise ValueError("CTO_DESIGNATION_ALREADY_EXISTS")
+        payload = json.dumps(record, ensure_ascii=False, indent=2, sort_keys=True).encode("utf-8") + b"\n"
+        try:
+            write_unit(dir_fd, CTO_DESIGNATION_FILENAME, payload, mode=0o600)
+        except (InstallError, OSError) as exc:
+            raise ValueError("CTO_DESIGNATION_WRITE_FAILED") from exc
+    finally:
+        os.close(dir_fd)
+
+
+def _assert_monitor_holder_matches_provider(lease: Mapping[str, Any], provider: str) -> None:
+    holder = lease.get("holder")
+    if not isinstance(holder, dict):
+        raise ValueError("CTO_DESIGNATION_SOURCE_LEASE_UNVERIFIED")
+    expected_harness = "codex-cli" if provider == "codex" else "claude-code"
+    if holder.get("agent") != provider or holder.get("harness") != expected_harness:
+        raise ValueError("CTO_DESIGNATION_SOURCE_LEASE_UNVERIFIED")
+    if provider == "codex" and holder.get("task_id") != "launcher-codex-cto":
+        raise ValueError("CTO_DESIGNATION_SOURCE_LEASE_UNVERIFIED")
+
+
+def set_cto_designation(
+    *,
+    state_root: Path,
+    provider: str,
+    account: str,
+    model: str,
+    effort: str,
+    approval_ref: str,
+    source_generation: int,
+    source_lease_digest: str,
+    expected_revision: int | None = None,
+    bootstrap: bool = False,
+    rollback: bool = False,
+    source_provider: str | None = None,
+    source_account: str | None = None,
+    source_model: str | None = None,
+    source_effort: str | None = None,
+    source_tuple_digest: str | None = None,
+    wrapper: Path | None = None,
+) -> dict[str, Any]:
+    """Authorized single compare-and-swap writer for private ``cto-designation.v1.json``."""
+    from lu_machinery.session_streams.model import parse_timestamp
+    from lu_machinery.session_supervisor import (
+        _CTO_HEX64_RE,
+        CTO_APPROVAL_REF_RE,
+        CTO_DESIGNATION_SCHEMA_VERSION,
+        _validated_policy_paths,
+        cto_designation_digest,
+        cto_start_policy,
+        cto_tuple_digest,
+        default_cto_start_wrapper,
+        read_cto_designation_file,
+        validate_cto_designation_record,
+        validate_cto_tuple,
+    )
+    from lu_machinery.session_supervisor.remote import RemoteEpicClient
+
+    if bootstrap and rollback:
+        raise ValueError("CTO_DESIGNATION_ARGUMENTS_INVALID")
+    if bootstrap and expected_revision not in (None, 0):
+        raise ValueError("CTO_DESIGNATION_ARGUMENTS_INVALID")
+    if not bootstrap and (type(expected_revision) is not int or expected_revision < 1):
+        raise ValueError("CTO_DESIGNATION_ARGUMENTS_INVALID")
+    if not isinstance(approval_ref, str) or not CTO_APPROVAL_REF_RE.fullmatch(approval_ref):
+        raise ValueError("CTO_DESIGNATION_APPROVAL_INVALID")
+    if type(source_generation) is not int or source_generation < 1:
+        raise ValueError("CTO_DESIGNATION_STALE_GENERATION")
+    if not isinstance(source_lease_digest, str) or not _CTO_HEX64_RE.fullmatch(source_lease_digest):
+        raise ValueError("CTO_DESIGNATION_SOURCE_LEASE_UNVERIFIED")
+
+    wrapper_path = default_cto_start_wrapper() if wrapper is None else wrapper
+    try:
+        policy = cto_start_policy(wrapper_path)
+    except (OSError, RuntimeError, ValueError) as exc:
+        raise ValueError("CTO_DESIGNATION_POLICY_UNVERIFIED") from exc
+    _repo, cfg = _validated_policy_paths(policy)
+    stream = cto_rollover_stream()
+
+    target_provider, target_account, target_model, target_effort = validate_cto_tuple(
+        provider, account, model, effort, policy=policy, check_enabled=True,
+    )
+    target_digest = cto_tuple_digest(target_provider, target_account, target_model, target_effort)
+
+    take_start_lock = False
+    if rollback:
+        try:
+            peek_lease = RemoteEpicClient().stream(stream, digest_limit=0).get("lease")
+        except (OSError, RuntimeError, ValueError) as exc:
+            raise ValueError("CTO_DESIGNATION_SOURCE_LEASE_UNVERIFIED") from exc
+        if not isinstance(peek_lease, dict):
+            raise ValueError("CTO_DESIGNATION_SOURCE_LEASE_UNVERIFIED")
+        take_start_lock = peek_lease.get("state") != "active"
+
+    lock_path = state_root / ".agent" / "thread-rollovers" / ".cto-rollover.lock"
+    with ExitStack() as stack:
+        if take_start_lock:
+            stack.enter_context(_try_cto_start_lock(cfg, "CTO_DESIGNATION_START_IN_PROGRESS"))
+        stack.enter_context(task_family_advisory_lock(lock_path))
+
+        try:
+            current_lease = RemoteEpicClient().stream(stream, digest_limit=0).get("lease")
+        except (OSError, RuntimeError, ValueError) as exc:
+            raise ValueError("CTO_DESIGNATION_SOURCE_LEASE_UNVERIFIED") from exc
+        if not isinstance(current_lease, dict) or current_lease.get("stream_id") != stream:
+            raise ValueError("CTO_DESIGNATION_SOURCE_LEASE_UNVERIFIED")
+        live_gen = current_lease.get("generation")
+        live_digest = current_lease.get("lease_digest")
+        live_state = current_lease.get("state")
+        if type(live_gen) is not int or live_gen < 1 or not isinstance(live_digest, str):
+            raise ValueError("CTO_DESIGNATION_SOURCE_LEASE_UNVERIFIED")
+
+        now_iso = isoformat_z(utc_now())
+
+        if bootstrap:
+            if _pending_cto_rollovers(state_root):
+                raise ValueError("CTO_DESIGNATION_PACKET_PENDING")
+            if live_state != "active" or parse_timestamp(current_lease["expires_at"]) <= utc_now():
+                raise ValueError("CTO_DESIGNATION_SOURCE_LEASE_UNVERIFIED")
+            if live_gen != source_generation or live_digest != source_lease_digest:
+                raise ValueError("CTO_DESIGNATION_STALE_GENERATION")
+            _assert_monitor_holder_matches_provider(current_lease, target_provider)
+            if target_provider == "claude":
+                _check_legacy_claude_account(cfg, target_account)
+            source_obj = {
+                "provider": target_provider,
+                "account": target_account,
+                "model": target_model,
+                "effort": target_effort,
+                "tuple_digest": target_digest,
+                "stream_generation": source_generation,
+                "stream_lease_digest": source_lease_digest,
+            }
+            record: dict[str, Any] = {
+                "schema_version": CTO_DESIGNATION_SCHEMA_VERSION,
+                "revision": 1,
+                "stream_id": stream,
+                "provider": target_provider,
+                "account": target_account,
+                "model": target_model,
+                "effort": target_effort,
+                "approval_ref": approval_ref,
+                "state": "confirmed",
+                "updated_at": now_iso,
+                "confirmed_generation": source_generation,
+                "rollback_of_revision": None,
+                "source": source_obj,
+                "tuple_digest": target_digest,
+            }
+            record["designation_digest"] = cto_designation_digest(record)
+            validate_cto_designation_record(record, policy=policy, expected_stream=stream, check_enabled=True)
+            _write_cto_designation_atomic(cfg, record, create_only=True)
+            return record
+
+        existing = read_cto_designation_file(cfg, policy=None, expected_stream=stream, check_enabled=False)
+        if existing["revision"] != expected_revision:
+            raise ValueError("CTO_DESIGNATION_STALE_REVISION")
+
+        if rollback:
+            if existing["state"] != "pending_transfer":
+                raise ValueError("CTO_DESIGNATION_ROLLBACK_NOT_PENDING")
+            orig_source = existing["source"]
+            if target_digest != orig_source["tuple_digest"]:
+                raise ValueError("CTO_DESIGNATION_SOURCE_MISMATCH")
+            if source_tuple_digest is not None and source_tuple_digest != orig_source["tuple_digest"]:
+                raise ValueError("CTO_DESIGNATION_SOURCE_MISMATCH")
+            if (
+                source_generation != orig_source["stream_generation"]
+                or source_lease_digest != orig_source["stream_lease_digest"]
+            ):
+                raise ValueError("CTO_DESIGNATION_STALE_GENERATION")
+            if live_gen > source_generation:
+                raise ValueError("CTO_ROLLOVER_STREAM_ADVANCED")
+            if live_gen != source_generation or live_digest != source_lease_digest:
+                raise ValueError("CTO_DESIGNATION_SOURCE_LEASE_UNVERIFIED")
+            if not take_start_lock and live_state != "active":
+                raise ValueError("CTO_DESIGNATION_STATE_CHANGED")
+            pending = _pending_cto_rollovers(state_root)
+            if live_state == "active":
+                if parse_timestamp(current_lease["expires_at"]) <= utc_now():
+                    raise ValueError("CTO_DESIGNATION_SOURCE_LEASE_UNVERIFIED")
+                _assert_monitor_holder_matches_provider(current_lease, target_provider)
+                if pending:
+                    raise ValueError("CTO_DESIGNATION_PACKET_PENDING")
+            elif live_state in {"released", "expired"}:
+                if len(pending) > 1:
+                    raise ValueError("CTO_ROLLOVER_AMBIGUOUS")
+                if len(pending) == 1:
+                    _slot, _pstate, preplacement, _pfp = pending[0]
+                    if preplacement["status"] != "pending_start" or preplacement.get("cto_destination") is not None:
+                        raise ValueError("CTO_ROLLOVER_ALREADY_BOUND")
+                    if "cto_cancellation" not in preplacement:
+                        raise ValueError("CTO_DESIGNATION_PACKET_NOT_CANCELLED")
+                    ptransfer = preplacement["cto_transfer"]
+                    if (
+                        ptransfer.get("designation_revision") != expected_revision
+                        or _cto_destination(preplacement)[0] != CTO_ROLLOVER_SLOTS[target_provider][0]
+                    ):
+                        raise ValueError("CTO_DESIGNATION_SOURCE_MISMATCH")
+            else:
+                raise ValueError("CTO_DESIGNATION_SOURCE_LEASE_UNVERIFIED")
+
+            record = {
+                "schema_version": CTO_DESIGNATION_SCHEMA_VERSION,
+                "revision": existing["revision"] + 1,
+                "stream_id": stream,
+                "provider": target_provider,
+                "account": target_account,
+                "model": target_model,
+                "effort": target_effort,
+                "approval_ref": approval_ref,
+                "state": "confirmed",
+                "updated_at": now_iso,
+                "confirmed_generation": source_generation,
+                "rollback_of_revision": existing["revision"],
+                "source": dict(orig_source),
+                "tuple_digest": target_digest,
+            }
+            record["designation_digest"] = cto_designation_digest(record)
+            validate_cto_designation_record(record, policy=policy, expected_stream=stream, check_enabled=True)
+            _write_cto_designation_atomic(cfg, record)
+            return record
+
+        # Ordinary live CAS from a confirmed seat to a different target tuple.
+        if existing["state"] != "confirmed":
+            raise ValueError("CTO_DESIGNATION_TRANSFER_IN_PROGRESS")
+        if _pending_cto_rollovers(state_root):
+            raise ValueError("CTO_DESIGNATION_PACKET_PENDING")
+        if target_digest == existing["tuple_digest"]:
+            raise ValueError("CTO_DESIGNATION_UNCHANGED")
+        for supplied, expected_val in (
+            (source_provider, existing["provider"]),
+            (source_account, existing["account"]),
+            (source_model, existing["model"]),
+            (source_effort, existing["effort"]),
+            (source_tuple_digest, existing["tuple_digest"]),
+        ):
+            if supplied is not None and supplied != expected_val:
+                raise ValueError("CTO_DESIGNATION_SOURCE_MISMATCH")
+        if (
+            source_provider is None
+            or source_account is None
+            or source_model is None
+            or source_effort is None
+        ):
+            raise ValueError("CTO_DESIGNATION_SOURCE_MISMATCH")
+        if live_state != "active" or parse_timestamp(current_lease["expires_at"]) <= utc_now():
+            raise ValueError("CTO_DESIGNATION_SOURCE_LEASE_UNVERIFIED")
+        if (
+            live_gen != source_generation
+            or live_digest != source_lease_digest
+            or live_gen < existing["confirmed_generation"]
+        ):
+            raise ValueError("CTO_DESIGNATION_STALE_GENERATION")
+        _assert_monitor_holder_matches_provider(current_lease, existing["provider"])
+
+        source_obj = {
+            "provider": existing["provider"],
+            "account": existing["account"],
+            "model": existing["model"],
+            "effort": existing["effort"],
+            "tuple_digest": existing["tuple_digest"],
+            "stream_generation": source_generation,
+            "stream_lease_digest": source_lease_digest,
+        }
+        record = {
+            "schema_version": CTO_DESIGNATION_SCHEMA_VERSION,
+            "revision": existing["revision"] + 1,
+            "stream_id": stream,
+            "provider": target_provider,
+            "account": target_account,
+            "model": target_model,
+            "effort": target_effort,
+            "approval_ref": approval_ref,
+            "state": "pending_transfer",
+            "updated_at": now_iso,
+            "confirmed_generation": None,
+            "rollback_of_revision": None,
+            "source": source_obj,
+            "tuple_digest": target_digest,
+        }
+        record["designation_digest"] = cto_designation_digest(record)
+        validate_cto_designation_record(record, policy=policy, expected_stream=stream, check_enabled=True)
+        _write_cto_designation_atomic(cfg, record)
+        return record
+
+
+def cmd_cto_designation_set(args: argparse.Namespace) -> int:
+    try:
+        _, state_root = _resolve_cto_roots(args.repo_root)
+        record = set_cto_designation(
+            state_root=state_root,
+            provider=args.provider,
+            account=args.account,
+            model=args.model,
+            effort=args.effort,
+            approval_ref=args.approval_ref,
+            source_generation=args.source_generation,
+            source_lease_digest=args.source_lease_digest,
+            expected_revision=args.expected_revision,
+            bootstrap=args.bootstrap,
+            rollback=args.rollback,
+            source_provider=args.source_provider,
+            source_account=args.source_account,
+            source_model=args.source_model,
+            source_effort=args.source_effort,
+            source_tuple_digest=args.source_tuple_digest,
+        )
+    except (KeyError, OSError, RuntimeError, TypeError, ValueError) as exc:
+        return _cto_refusal(exc)
+    print(json.dumps(record, ensure_ascii=False, sort_keys=True))
+    return 0
+
+
+def cmd_cto_designation_show(args: argparse.Namespace) -> int:
+    try:
+        resolved = _require_cto_designation(
+            provider=args.provider,
+            expected_revision=args.expected_revision,
+            expected_digest=args.expected_digest,
+            require_confirmed=args.require_confirmed,
+        )
+    except (KeyError, OSError, RuntimeError, TypeError, ValueError) as exc:
+        return _cto_refusal(exc)
+    public = {key: value for key, value in resolved.items() if key not in {"account_dir", "policy"}}
+    print(json.dumps(public, ensure_ascii=False, sort_keys=True))
+    return 0
 
 
 def _current_cto_stream_lease(harness: str) -> Lease:
@@ -4696,7 +5190,14 @@ def _require_cto_native_identity(harness: str, thread_id: str) -> None:
         raise ValueError("CTO_ROLLOVER_NATIVE_ID_UNVERIFIED") from exc
 
 
-def _require_cto_note(note_id: str, predecessor: str, generation: int, provider: str) -> dict[str, object]:
+def _require_cto_note(
+    note_id: str,
+    predecessor: str,
+    generation: int,
+    provider: str,
+    designation_revision: int,
+    target_tuple_digest: str,
+) -> dict[str, object]:
     from lu_machinery.session_canary.handoff_select import read_newest_handoff_note
 
     note = read_newest_handoff_note("cto")
@@ -4707,6 +5208,8 @@ def _require_cto_note(note_id: str, predecessor: str, generation: int, provider:
         "Predecessor thread: ": predecessor,
         "Stream generation: ": str(generation),
         "Destination provider: ": provider,
+        "Designation revision: ": str(designation_revision),
+        "Target digest: ": target_tuple_digest,
     }
     if any([line for line in lines if line.startswith(prefix)] != [prefix + value] for prefix, value in fields.items()):
         raise ValueError("CTO_ROLLOVER_NOTE_MISMATCH")
@@ -4739,6 +5242,13 @@ def _cto_transfer_receipt(state: dict[str, Any], replacement: dict[str, Any], ag
         or not re.fullmatch(r"[a-f0-9]{64}", transfer["source_lease_digest"])
         or not isinstance(transfer.get("note_id"), str) or not _CTO_NOTE_ID.fullmatch(transfer["note_id"])
         or not isinstance(transfer.get("note_sha256"), str) or not re.fullmatch(r"[a-f0-9]{64}", transfer["note_sha256"])
+        or type(transfer.get("designation_revision")) is not int or transfer["designation_revision"] < 1
+        or not isinstance(transfer.get("designation_digest"), str)
+        or not re.fullmatch(r"[a-f0-9]{64}", transfer["designation_digest"])
+        or not isinstance(transfer.get("target_tuple_digest"), str)
+        or not re.fullmatch(r"[a-f0-9]{64}", transfer["target_tuple_digest"])
+        or not isinstance(transfer.get("source_tuple_digest"), str)
+        or not re.fullmatch(r"[a-f0-9]{64}", transfer["source_tuple_digest"])
         or replacement.get("native_lifecycle") is not None
     ):
         raise ValueError("CTO_ROLLOVER_TRANSFER_INVALID")
@@ -4820,10 +5330,34 @@ def _pending_cto_rollovers(
 def _check_cto_note(transfer: dict[str, Any]) -> None:
     provider = "codex" if transfer["target_harness"] == "codex-cli" else "claude"
     note = _require_cto_note(
-        transfer["note_id"], transfer["predecessor_thread_id"], transfer["source_generation"], provider,
+        transfer["note_id"],
+        transfer["predecessor_thread_id"],
+        transfer["source_generation"],
+        provider,
+        transfer["designation_revision"],
+        transfer["target_tuple_digest"],
     )
     if _cto_note_sha(note) != transfer["note_sha256"]:
         raise ValueError("CTO_ROLLOVER_NOTE_CHANGED")
+
+
+def _assert_transfer_matches_designation(replacement: Mapping[str, Any], designation: Mapping[str, Any]) -> None:
+    transfer = replacement["cto_transfer"]
+    if "cto_cancellation" not in replacement:
+        if (
+            transfer["designation_revision"] != designation["revision"]
+            or transfer["designation_digest"] != designation["designation_digest"]
+            or transfer["target_tuple_digest"] != designation["tuple_digest"]
+        ):
+            raise ValueError("CTO_ROLLOVER_DESIGNATION_MISMATCH")
+        return
+    if designation["state"] != "confirmed" or designation["tuple_digest"] != transfer["source_tuple_digest"]:
+        raise ValueError("CTO_ROLLOVER_DESIGNATION_MISMATCH")
+    cross_tuple = transfer["source_tuple_digest"] != transfer["target_tuple_digest"]
+    if cross_tuple and designation["revision"] <= transfer["designation_revision"]:
+        raise ValueError("CTO_ROLLOVER_DESIGNATION_MISMATCH")
+    if not cross_tuple and designation["revision"] < transfer["designation_revision"]:
+        raise ValueError("CTO_ROLLOVER_DESIGNATION_MISMATCH")
 
 
 def _detect_cto_transfer(args: argparse.Namespace, state_root: Path) -> int | None:
@@ -4833,18 +5367,52 @@ def _detect_cto_transfer(args: argparse.Namespace, state_root: Path) -> int | No
         args.stream = args.stream or stream
         if args.agent != slot or args.stream != stream:
             raise ValueError("CTO_ROLLOVER_DESTINATION_UNVERIFIED")
+        reconcile_cancelled = bool(getattr(args, "reconcile_cancelled", False))
+        designation: dict[str, Any] | None = None
+        if not reconcile_cancelled:
+            exp_rev = getattr(args, "cto_designation_revision", None)
+            exp_dig = getattr(args, "cto_designation_digest", None)
+            if exp_rev is None and args.current_thread_id and os.environ.get("CTO_DESIGNATION_REVISION"):
+                raw_rev = os.environ["CTO_DESIGNATION_REVISION"]
+                if not re.fullmatch(r"[1-9][0-9]*", raw_rev):
+                    raise ValueError("CTO_DESIGNATION_REVISION_INVALID")
+                exp_rev = int(raw_rev)
+            if exp_dig is None and args.current_thread_id and os.environ.get("CTO_DESIGNATION_DIGEST"):
+                exp_dig = os.environ["CTO_DESIGNATION_DIGEST"]
+            designation = _require_cto_designation(
+                provider=args.cto_target,
+                expected_revision=exp_rev,
+                expected_digest=exp_dig,
+            )
         expected = args.cto_receipt or ""
         candidates = _pending_cto_rollovers(state_root, receipt=expected, thread_id=args.current_thread_id)
         if not candidates and not expected:
+            if reconcile_cancelled:
+                raise ValueError("CTO_ROLLOVER_PACKET_INVALID")
+            assert designation is not None
+            if designation["state"] == "pending_transfer":
+                raise ValueError("CTO_ROLLOVER_TRANSFER_REQUIRED")
             if args.cto_target == "claude" and not args.current_thread_id:
                 # The established Claude SessionStart path owns undirected packets.
-                print(json.dumps({"agent": args.agent, "status": "none"}))
+                print(
+                    json.dumps(
+                        {
+                            "agent": args.agent,
+                            "status": "none",
+                            "designation_revision": designation["revision"],
+                            "designation_digest": designation["designation_digest"],
+                            "target_tuple_digest": designation["tuple_digest"],
+                        }
+                    )
+                )
                 return 0
             return None
         if len(candidates) != 1:
             raise ValueError("CTO_ROLLOVER_AMBIGUOUS" if candidates else "CTO_ROLLOVER_RECEIPT_MISMATCH")
         source, state, replacement, receipt = candidates[0]
         transfer = replacement["cto_transfer"]
+        if reconcile_cancelled and "cto_cancellation" not in replacement:
+            raise ValueError("CTO_ROLLOVER_NOT_CANCELLED")
         if _cto_destination(replacement)[0] != slot:
             raise ValueError("CTO_ROLLOVER_WRONG_DESTINATION")
         if (expected or args.current_thread_id) and expected != receipt:
@@ -4856,17 +5424,25 @@ def _detect_cto_transfer(args: argparse.Namespace, state_root: Path) -> int | No
             raise ValueError("CTO_ROLLOVER_THREAD_MISMATCH")
         if replacement["status"] == "resumed" and not args.current_thread_id:
             raise ValueError("CTO_ROLLOVER_ALREADY_BOUND")
+        if designation is not None:
+            _assert_transfer_matches_designation(replacement, designation)
         _check_cto_note(transfer)
         require_durable_handoff(replacement, state_root)
     except (KeyError, OSError, RuntimeError, TypeError, ValueError) as exc:
         return _cto_refusal(exc)
-    payload = {
+    payload: dict[str, Any] = {
         "status": "directed", "packet_agent": source, "lineage_id": state["lineage_id"],
         "rollover_id": replacement["rollover_id"], "generation": replacement["generation"],
         "cto_receipt": receipt, "note_id": transfer["note_id"],
+        "designation_revision": designation["revision"] if designation is not None else transfer["designation_revision"],
+        "designation_digest": designation["designation_digest"] if designation is not None else transfer["designation_digest"],
+        "target_tuple_digest": designation["tuple_digest"] if designation is not None else transfer["target_tuple_digest"],
     }
     if "cto_cancellation" in replacement:
         payload["cto_cancelled"] = True
+        if reconcile_cancelled:
+            payload["original_transfer_receipt"] = replacement["cto_cancellation"]["transfer_receipt"]
+            payload["source_tuple_digest"] = transfer["source_tuple_digest"]
     print(render_cto_session_start(payload, args.current_thread_id) if args.format == "session-start" else json.dumps(payload))
     return 0
 
@@ -4895,10 +5471,21 @@ def cmd_cancel_cto(args: argparse.Namespace) -> int:
         path = repo_local_path(state_root, default_state_path(args.agent, args.lineage_id))
         if not path.is_file():
             raise ValueError("CTO_ROLLOVER_PACKET_INVALID")
-        with (
-            task_family_advisory_lock(state_root / ".agent" / "thread-rollovers" / ".cto-rollover.lock"),
-            task_family_advisory_lock(path.parent / ".native-intent.lock"),
-        ):
+        stream = cto_rollover_stream()
+        cfg = _cto_cfg_dir_from_host()
+        take_start_lock = False
+        if cfg is not None:
+            peek = RemoteEpicClient().stream(stream, digest_limit=0).get("lease")
+            if isinstance(peek, dict) and peek.get("state") != "active":
+                take_start_lock = True
+        with ExitStack() as stack:
+            if take_start_lock and cfg is not None:
+                stack.enter_context(_try_cto_start_lock(cfg, "CTO_ROLLOVER_START_IN_PROGRESS"))
+            stack.enter_context(
+                task_family_advisory_lock(state_root / ".agent" / "thread-rollovers" / ".cto-rollover.lock")
+            )
+            stack.enter_context(task_family_advisory_lock(path.parent / ".native-intent.lock"))
+
             state = load_state(path)
             replacement, error = validate_live_lease(state, agent=args.agent, state_path=path)
             if (
@@ -4917,8 +5504,10 @@ def cmd_cancel_cto(args: argparse.Namespace) -> int:
                 raise ValueError("CTO_ROLLOVER_ALREADY_CANCELLED")
             transfer = replacement["cto_transfer"]
             current = RemoteEpicClient().stream(transfer["stream"], digest_limit=0)["lease"]
-            if current["stream_id"] != transfer["stream"] or type(current["generation"]) is not int:
+            if not isinstance(current, dict) or current.get("stream_id") != transfer["stream"] or type(current.get("generation")) is not int:
                 raise ValueError("CTO_ROLLOVER_STATE_UNVERIFIED")
+            if not take_start_lock and cfg is not None and current.get("state") != "active":
+                raise ValueError("CTO_ROLLOVER_STATE_CHANGED")
             if current["generation"] > transfer["source_generation"]:
                 raise ValueError("CTO_ROLLOVER_STREAM_ADVANCED")
             if (current["generation"] != transfer["source_generation"]
@@ -4939,10 +5528,19 @@ def cmd_cancel_cto(args: argparse.Namespace) -> int:
 
 
 def cmd_advance_cto(args: argparse.Namespace) -> int:
+    from lu_machinery.session_supervisor import (
+        CTO_DESIGNATION_SCHEMA_VERSION,
+        cto_designation_digest,
+        validate_cto_designation_record,
+    )
+
     try:
         repo_root, state_root = _resolve_cto_roots(args.repo_root)
         path = repo_local_path(state_root, default_state_path(args.agent, args.lineage_id))
-        with task_family_advisory_lock(path.parent / ".native-intent.lock"):
+        with (
+            task_family_advisory_lock(state_root / ".agent" / "thread-rollovers" / ".cto-rollover.lock"),
+            task_family_advisory_lock(path.parent / ".native-intent.lock"),
+        ):
             state = load_state(path)
             replacement, error = validate_live_lease(state, agent=args.agent, state_path=path)
             if error or replacement is None or replacement.get("rollover_id") != args.rollover_id:
@@ -4953,6 +5551,19 @@ def cmd_advance_cto(args: argparse.Namespace) -> int:
             transfer = replacement["cto_transfer"]
             slot, harness = _cto_destination(replacement)
             provider = "codex" if harness == "codex-cli" else "claude"
+            exp_rev: int | None = None
+            if os.environ.get("CTO_DESIGNATION_REVISION"):
+                raw_rev = os.environ["CTO_DESIGNATION_REVISION"]
+                if not re.fullmatch(r"[1-9][0-9]*", raw_rev):
+                    raise ValueError("CTO_DESIGNATION_REVISION_INVALID")
+                exp_rev = int(raw_rev)
+            exp_dig = os.environ.get("CTO_DESIGNATION_DIGEST") or None
+            designation = _require_cto_designation(
+                provider=provider,
+                expected_revision=exp_rev,
+                expected_digest=exp_dig,
+            )
+            _assert_transfer_matches_designation(replacement, designation)
             _check_cto_note(transfer)
             require_checkout_continuity(replacement, repo_root)
             require_durable_handoff(replacement, state_root)
@@ -4988,6 +5599,31 @@ def cmd_advance_cto(args: argparse.Namespace) -> int:
                     state, new_thread_id=thread_id, new_automation_id=None, confirmed_by=provider, now=now,
                 )
                 write_rollover_state(path, state_root, state, already_locked=True)
+                if designation["state"] == "pending_transfer":
+                    confirmed_record = {
+                        "schema_version": CTO_DESIGNATION_SCHEMA_VERSION,
+                        "revision": designation["revision"],
+                        "stream_id": designation["stream_id"],
+                        "provider": designation["provider"],
+                        "account": designation["account"],
+                        "model": designation["model"],
+                        "effort": designation["effort"],
+                        "approval_ref": designation["approval_ref"],
+                        "state": "confirmed",
+                        "updated_at": isoformat_z(now),
+                        "confirmed_generation": lease.generation,
+                        "rollback_of_revision": designation["rollback_of_revision"],
+                        "source": designation["source"],
+                        "tuple_digest": designation["tuple_digest"],
+                    }
+                    confirmed_record["designation_digest"] = cto_designation_digest(confirmed_record)
+                    validate_cto_designation_record(
+                        confirmed_record,
+                        policy=designation["policy"],
+                        expected_stream=designation["stream_id"],
+                        check_enabled=True,
+                    )
+                    _write_cto_designation_atomic(Path(designation["policy"]["CFG"]), confirmed_record)
     except (KeyError, OSError, RuntimeError, TypeError, ValueError) as exc:
         return _cto_refusal(exc)
     print(json.dumps({
@@ -5299,11 +5935,6 @@ def cmd_detect(args: argparse.Namespace) -> int:
         else json.dumps(output, indent=2)
     )
     return 0
-
-
-def _lock_timeout_exit(exc: TimeoutError) -> int:
-    print(json.dumps({"error_code": "LOCK_TIMEOUT", "error": str(exc)}, indent=2))
-    return 124
 
 
 def _lock_timeout_exit(exc: TimeoutError) -> int:
@@ -5697,7 +6328,45 @@ def build_parser() -> argparse.ArgumentParser:
     detect.add_argument("--format", choices=("json", "session-start"), default="json")
     detect.add_argument("--cto-target", choices=CTO_ROLLOVER_SLOTS, help="Check directed CTO packets for this provider.")
     detect.add_argument("--cto-receipt", help="Require the exact directed receipt frozen before the launcher claim.")
+    detect.add_argument("--cto-designation-revision", type=int, default=None, help="Require exact CTO designation revision.")
+    detect.add_argument("--cto-designation-digest", default=None, help="Require exact CTO designation digest.")
+    detect.add_argument(
+        "--reconcile-cancelled",
+        action="store_true",
+        help="Read-only inspection of a cancelled CTO transfer before designation rollback completes.",
+    )
     detect.set_defaults(func=cmd_detect)
+
+    designation_set = subparsers.add_parser(
+        "cto-designation-set",
+        help="Atomically bootstrap, compare-and-swap, or roll back private cto-designation.v1.json.",
+    )
+    designation_set.add_argument("--provider", required=True, choices=CTO_ROLLOVER_SLOTS)
+    designation_set.add_argument("--account", required=True)
+    designation_set.add_argument("--model", required=True)
+    designation_set.add_argument("--effort", required=True)
+    designation_set.add_argument("--approval-ref", required=True)
+    designation_set.add_argument("--source-generation", required=True, type=int)
+    designation_set.add_argument("--source-lease-digest", required=True)
+    designation_set.add_argument("--expected-revision", type=int, default=None)
+    designation_set.add_argument("--bootstrap", action="store_true")
+    designation_set.add_argument("--rollback", action="store_true")
+    designation_set.add_argument("--source-provider", choices=CTO_ROLLOVER_SLOTS, default=None)
+    designation_set.add_argument("--source-account", default=None)
+    designation_set.add_argument("--source-model", default=None)
+    designation_set.add_argument("--source-effort", default=None)
+    designation_set.add_argument("--source-tuple-digest", default=None)
+    designation_set.set_defaults(func=cmd_cto_designation_set)
+
+    designation_show = subparsers.add_parser(
+        "cto-designation-show",
+        help="Resolve and print the current approved CTO designation through the single resolver.",
+    )
+    designation_show.add_argument("--provider", choices=CTO_ROLLOVER_SLOTS, default=None)
+    designation_show.add_argument("--expected-revision", type=int, default=None)
+    designation_show.add_argument("--expected-digest", default=None)
+    designation_show.add_argument("--require-confirmed", action="store_true")
+    designation_show.set_defaults(func=cmd_cto_designation_show)
 
     advance_cto = subparsers.add_parser("advance-cto", help="Resume or confirm the exact admitted CTO transfer.")
     advance_cto.add_argument("--agent", required=True, choices=[slot for slot, _ in CTO_ROLLOVER_SLOTS.values()])

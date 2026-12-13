@@ -2,9 +2,9 @@
 # lu-start-cto: start the CTO from its workspace through the installed native launcher.
 #
 # Usage: lu-start-cto [--provider claude|codex | --recover] [a|b] [--here]
-#   Cold starts default to Claude. The keeper uses --recover for the last admitted provider.
-#   a|b     Claude account for this start. Optional; it is also saved as the default, so
-#           automatic relaunches use it too. Omitted: the saved default in CFG/claude-account.
+#   Resolves the one approved CTO designation (cto-designation.v1.json) through the package.
+#   Explicit flags (--provider, a|b, --recover) assert the approved designation and fail closed
+#   on mismatch. No start modifies legacy cto-provider or claude-account files.
 #   --here  restart inside the current pane (a pane in session cto if that session exists);
 #           without it a new tmux session "cto" is created, whose pane runs this start again
 #           with --pane: --here that waits up to 30 s for the detached start to release the lock.
@@ -26,14 +26,38 @@ cto_start_codex_launcher() {
     || { echo CTO_CODEX_LAUNCHER_UNAVAILABLE >&2; return 4; }
 }
 
+cto_start_designation() {
+  local start_python=${LU_PYTHON:-${LEARN_UKRAINIAN_PYTHON:-}}
+  [[ "$start_python" == /* ]] && [ -x "$start_python" ] \
+    || { echo CTO_DESIGNATION_RESOLVER_UNAVAILABLE >&2; return 4; }
+  env -u SESSION_STREAM_ID timeout --foreground -k 2s 10s "$start_python" -I \
+    -m lu_machinery.session_supervisor resolve-cto-designation "$@" --format tsv
+}
+
 cto_start_rollover() {
-  local provider=$1 start_python=${LU_PYTHON:-${LEARN_UKRAINIAN_PYTHON:-}} preflight
+  local provider=$1 start_python=${LU_PYTHON:-${LEARN_UKRAINIAN_PYTHON:-}} preflight rc=0 code
   shift
   [[ "$start_python" == /* ]] && [ -x "$start_python" ] \
     || { echo CTO_PROVIDER_PREFLIGHT_UNAVAILABLE >&2; return 4; }
+  local -a extra=()
+  if [ -n "${CTO_DESIGNATION_REVISION:-}" ]; then
+    extra+=(--cto-designation-revision "$CTO_DESIGNATION_REVISION")
+  fi
+  if [ -n "${CTO_DESIGNATION_DIGEST:-}" ]; then
+    extra+=(--cto-designation-digest "$CTO_DESIGNATION_DIGEST")
+  fi
   preflight=$(env -u SESSION_STREAM_ID timeout --foreground -k 2s 10s "$start_python" -I "$@" \
     -m lu_machinery.orchestration.thread_handoff detect --agent "$provider-epics" \
-    --cto-target "$provider" --format json) || { echo CTO_PROVIDER_PREFLIGHT_REFUSED >&2; return 4; }
+    --cto-target "$provider" ${extra[@]+"${extra[@]}"} --format json) || rc=$?
+  if [ "$rc" -ne 0 ]; then
+    code=$(jq -r '.error_code // empty' <<< "$preflight" 2>/dev/null || true)
+    if [[ "$code" =~ ^CTO_[A-Z_]+$ ]]; then
+      echo "$code" >&2
+    else
+      echo CTO_PROVIDER_PREFLIGHT_REFUSED >&2
+    fi
+    return 4
+  fi
   jq -er --arg provider "$provider" '
     if .status == "directed" and (.cto_receipt | type == "string" and test("^[0-9a-f]{64}$")) then .cto_receipt
     elif .status == "none" or ($provider == "claude" and (.status == "pending_start" or .status == "resumed")) then "none"
@@ -43,8 +67,14 @@ cto_start_rollover() {
 
 cto_start_saved_account() {
   local account
-  account=$(tr -d '[:space:]' < "$1" 2>/dev/null || true)
-  if [ "$account" = b ]; then echo b; else echo a; fi
+  [ ! -L "$1" ] && [ -f "$1" ] && [ -r "$1" ] \
+    || { echo CTO_LEGACY_ACCOUNT_INVALID >&2; return 4; }
+  account=$(tr -d '[:space:]' < "$1" 2>/dev/null) \
+    || { echo CTO_LEGACY_ACCOUNT_INVALID >&2; return 4; }
+  case "$account" in
+    a|b) echo "$account" ;;
+    *) echo CTO_LEGACY_ACCOUNT_INVALID >&2; return 4 ;;
+  esac
 }
 
 cto_start_claude_auth() {
@@ -75,9 +105,7 @@ MODEL=@MODEL@
 EFFORT=@EFFORT@
 KICK=@KICK@
 ROLE=$CFG/CTO-ROLE-PROMPT.txt
-ACCT_FILE=$CFG/claude-account
 LOCK=$CFG/start.lock
-PROVIDER_FILE=$CFG/cto-provider
 # This start's own path, before any cd, for the pane that runs it again.
 SELF="$(CDPATH='' cd -P -- "$(dirname -- "$0")" && pwd -P)/${0##*/}"
 # The selector, root and interpreter settings (lu_machinery.common.repo_root) a new pane takes
@@ -88,8 +116,13 @@ PANE_ENV_VARS=(
   LU_STATE_ROOT LEARN_UKRAINIAN_STATE_ROOT
   LU_PRODUCT_ROOT
   LU_PYTHON LEARN_UKRAINIAN_PYTHON
+  LU_DRIVER_STATE_CLI
+  LU_MONITOR_LOOPBACK
   CLAUDE_CONFIG_DIR
   CTO_START_EXPECTED_RECEIPT
+  CTO_START_EXPECTED_REVISION
+  CTO_START_EXPECTED_DIGEST
+  CTO_START_EXPECTED_ROLE_SHA256
   LU_REPOS_ROOT LU_PROFILE_PATH
   LU_GITHUB_SLUG LEARN_UKRAINIAN_GITHUB_SLUG
 )
@@ -114,15 +147,30 @@ while [ "$#" -gt 0 ]; do
       [ "$RECOVER" = 0 ] || { echo CTO_PROVIDER_ARGUMENT_INVALID >&2; exit 2; }
       RECOVER=1
       ;;
-    a|b) ACCT=$1 ;;
+    a|b)
+      [ -z "$ACCT" ] || { echo CTO_PROVIDER_ARGUMENT_INVALID >&2; exit 2; }
+      ACCT=$1
+      ;;
     -h|--help) sed -n '2,13p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
     *) echo CTO_PROVIDER_ARGUMENT_INVALID >&2; exit 2 ;;
   esac
   shift
 done
 if { [ "$RECOVER" = 1 ] && [ -n "$PROVIDER" ]; } \
-  || { [ "$PANE" = 1 ] && [ -z "$PROVIDER" ]; }; then
-  echo CTO_PROVIDER_ARGUMENT_INVALID >&2
+  || { [ "$PANE" = 1 ] && [ -z "$PROVIDER" ]; } \
+  || { [ "$PROVIDER" = codex ] && [ -n "$ACCT" ]; }; then
+  if [ "$PROVIDER" = codex ] && [ -n "$ACCT" ]; then
+    echo CTO_CODEX_CLAUDE_ACCOUNT_CONFLICT >&2
+  else
+    echo CTO_PROVIDER_ARGUMENT_INVALID >&2
+  fi
+  exit 2
+fi
+if [ -n "${LAUNCHER_MODEL:-}${LAUNCHER_EFFORT:-}${LAUNCHER_HARNESS:-}${CODEX_CANONICAL_REPO_ROOT:-}" ] \
+  || [ -n "${HANDOFF_ISSUE_STREAMS_YAML:-}${SESSION_STREAM_ID:-}" ] \
+  || [ -n "${LEARN_UKRAINIAN_DISPATCH_TASK_ID:-}${LU_WRITE_BOUNDARY_BROKER:-}" ] \
+  || [ "${LC_DRIVER_LEASE_ENABLED:-1}" != 1 ]; then
+  echo CTO_DESIGNATION_OVERRIDE_REFUSED >&2
   exit 2
 fi
 
@@ -155,16 +203,45 @@ if [ "$SUCCESSOR" = 0 ]; then
   fi
 fi
 
-if [ "$RECOVER" = 1 ]; then
-  [ ! -L "$PROVIDER_FILE" ] && [ -f "$PROVIDER_FILE" ] \
-    && PROVIDER=$(< "$PROVIDER_FILE") || { echo CTO_PROVIDER_INTENT_UNAVAILABLE >&2; exit 4; }
-  case "$PROVIDER" in claude|codex) ;; *) echo CTO_PROVIDER_INTENT_INVALID >&2; exit 4 ;; esac
+RESOLVE_ARGS=(--assert-wrapper "$SELF" --workspace "$REPO")
+if [ -n "$PROVIDER" ]; then RESOLVE_ARGS+=(--provider "$PROVIDER"); fi
+if [ -n "$ACCT" ]; then RESOLVE_ARGS+=(--provider claude --account "$ACCT"); fi
+if [ "$SUCCESSOR" = 1 ]; then RESOLVE_ARGS+=(--require-confirmed); fi
+if [ "$PANE" = 1 ]; then
+  if [ -z "${CTO_START_EXPECTED_REVISION:-}" ] || [ -z "${CTO_START_EXPECTED_DIGEST:-}" ] || [ -z "${CTO_START_EXPECTED_ROLE_SHA256:-}" ]; then
+    echo CTO_DESIGNATION_REVISION_CHANGED >&2
+    exit 4
+  fi
 fi
-PROVIDER=${PROVIDER:-claude}
+if [ -n "${CTO_START_EXPECTED_REVISION:-}" ]; then
+  RESOLVE_ARGS+=(--expected-revision "$CTO_START_EXPECTED_REVISION")
+fi
+if [ -n "${CTO_START_EXPECTED_DIGEST:-}" ]; then
+  RESOLVE_ARGS+=(--expected-digest "$CTO_START_EXPECTED_DIGEST")
+fi
+if [ -n "${CTO_START_EXPECTED_ROLE_SHA256:-}" ]; then
+  RESOLVE_ARGS+=(--expected-role-sha256 "$CTO_START_EXPECTED_ROLE_SHA256")
+fi
+
+DESIGNATION_LINE=$(cto_start_designation "${RESOLVE_ARGS[@]}") || exit $?
+IFS=$'\t' read -r PROVIDER ACCT RESOLVED_MODEL RESOLVED_EFFORT \
+  DESIGNATION_REVISION DESIGNATION_DIGEST DESIGNATION_TUPLE_DIGEST \
+  DESIGNATION_STATE ROLE_SHA256 ACCOUNT_DIR <<< "$DESIGNATION_LINE"
+if [ -z "$PROVIDER" ] || [ -z "$ACCT" ] || [ -z "$DESIGNATION_REVISION" ] || [ -z "$DESIGNATION_DIGEST" ]; then
+  echo CTO_DESIGNATION_POLICY_UNVERIFIED >&2
+  exit 4
+fi
+case "$DESIGNATION_STATE" in
+  confirmed|pending_transfer) ;;
+  *) echo CTO_DESIGNATION_POLICY_UNVERIFIED >&2; exit 4 ;;
+esac
 if [ "$PROVIDER" = codex ]; then
   cto_start_codex_opt_in "$CODEX_ENABLED" || exit $?
-  [ -z "$ACCT" ] || { echo CTO_CODEX_CLAUDE_ACCOUNT_CONFLICT >&2; exit 2; }
+  [ "$ACCT" = "$CODEX_ACCOUNT" ] || { echo CTO_DESIGNATION_ACCOUNT_MISMATCH >&2; exit 4; }
   cto_start_codex_launcher "$CODEX_ACCOUNT" "$CODEX_LAUNCHER" || exit $?
+else
+  [ "$RESOLVED_MODEL" = "$MODEL" ] && [ "$RESOLVED_EFFORT" = "$EFFORT" ] \
+    || { echo CTO_DESIGNATION_MODEL_MISMATCH >&2; exit 4; }
 fi
 if [ "$SUCCESSOR" = 1 ] && [ "$PROVIDER" != claude ]; then
   # Claude's supervisor calls --here; Codex replays its own signed argv.
@@ -183,16 +260,20 @@ unset LU_FLEET_REPO_SELECTOR_FILE
 export LU_FLEET_REPO_SELECTOR_FILE
 
 unset CTO_LAUNCHER_ROLLOVER_RECEIPT
-if [ "$CODEX_ENABLED" = 1 ]; then
-  RECEIPT=$(cto_start_rollover "$PROVIDER") || exit $?
-  if [ "$PANE" = 1 ] && [ "${CTO_START_EXPECTED_RECEIPT:-}" != "$RECEIPT" ]; then
-    echo CTO_PROVIDER_PREFLIGHT_CHANGED >&2
-    exit 4
-  fi
-  export CTO_START_EXPECTED_RECEIPT="$RECEIPT"
-else
-  unset CTO_START_EXPECTED_RECEIPT CTO_LAUNCHER_ROLLOVER_RECEIPT
+export CTO_DESIGNATION_REVISION="$DESIGNATION_REVISION"
+export CTO_DESIGNATION_DIGEST="$DESIGNATION_DIGEST"
+export CTO_DESIGNATION_TUPLE_DIGEST="$DESIGNATION_TUPLE_DIGEST"
+export CTO_DESIGNATION_ROLE_SHA256="$ROLE_SHA256"
+
+RECEIPT=$(cto_start_rollover "$PROVIDER") || exit $?
+if [ "$PANE" = 1 ] && [ "${CTO_START_EXPECTED_RECEIPT:-}" != "$RECEIPT" ]; then
+  echo CTO_PROVIDER_PREFLIGHT_CHANGED >&2
+  exit 4
 fi
+export CTO_START_EXPECTED_RECEIPT="$RECEIPT"
+export CTO_START_EXPECTED_REVISION="$DESIGNATION_REVISION"
+export CTO_START_EXPECTED_DIGEST="$DESIGNATION_DIGEST"
+export CTO_START_EXPECTED_ROLE_SHA256="$ROLE_SHA256"
 
 ANCESTORS=" "
 STAT_END=") "
@@ -229,14 +310,12 @@ if tmux has-session -t =cto 2>/dev/null; then
   fi
 fi
 
-if [ "$PROVIDER" = claude ] && [ -z "$ACCT" ]; then
-  ACCT=$(cto_start_saved_account "$ACCT_FILE")
-fi
 ACCOUNT_ARGS=()
 if [ "$PROVIDER" = claude ]; then
+  case "$ACCT" in a|b) ;; *) echo CTO_DESIGNATION_ACCOUNT_INVALID >&2; exit 4 ;; esac
   if [ "$ACCT" = b ]; then DIR=@ACCOUNT_B@; else DIR=@ACCOUNT_A@; fi
+  [ "$DIR" = "$ACCOUNT_DIR" ] || { echo CTO_DESIGNATION_ACCOUNT_MISMATCH >&2; exit 4; }
   cto_start_claude_auth "$ACCT" "$DIR" || exit $?
-  printf '%s\n' "$ACCT" > "$ACCT_FILE"
   export CLAUDE_CONFIG_DIR=$DIR
   export CLAUDE_CODE_EXPERIMENTAL_CODE_MODE=1
   ACCOUNT_ARGS=("$ACCT")
@@ -245,11 +324,6 @@ else
 fi
 cd -- "$REPO"
 if [ "$HERE" = 1 ]; then
-  # The pane holding start.lock records the intent in a private mktemp file.
-  INTENT=$(mktemp "$CFG/.cto-provider.XXXXXX")
-  trap 'if [ -e "$INTENT" ]; then rm -- "$INTENT"; fi' EXIT
-  printf '%s\n' "$PROVIDER" > "$INTENT"
-  mv -T -- "$INTENT" "$PROVIDER_FILE"
   if [ "$PROVIDER" = codex ]; then
     LC_WORKSPACE_ROOT="$REPO" exec "$CODEX_LAUNCHER" --account "$CODEX_ACCOUNT" --role-file "$ROLE"
   fi
@@ -261,8 +335,8 @@ TMUX_ARGS=(new-session -d -s cto -e "LC_WORKSPACE_ROOT=")
 for var in "${PANE_ENV_VARS[@]}"; do
   TMUX_ARGS+=(-e "$var=${!var:-}")
 done
-# The pane runs this start again with this account and --pane, after clearing the settings
-# this caller left unset. Its process, session and auth checks, its account save and its
+# The pane runs this start again with this designation and --pane, after clearing the settings
+# this caller left unset. Its process, session, designation, role and auth checks and its
 # launch all run under the start.lock it takes, as any --here start's do, so whichever start
 # takes the lock first runs on its own checks. Only that start reads the role text: a new
 # tmux server can retain this client's argv, which must not look like a running CTO.

@@ -74,10 +74,37 @@ clear_codex_launcher_rollover_env() {
 
 verify_cto_start_receipt() {
   local expected="${CTO_START_EXPECTED_RECEIPT:-}"
+  local exp_rev="${CTO_START_EXPECTED_REVISION:-${CTO_DESIGNATION_REVISION:-}}"
+  local exp_dig="${CTO_START_EXPECTED_DIGEST:-${CTO_DESIGNATION_DIGEST:-}}"
+  local exp_role="${CTO_START_EXPECTED_ROLE_SHA256:-${CTO_DESIGNATION_ROLE_SHA256:-}}"
   unset CTO_START_EXPECTED_RECEIPT
+  unset CTO_START_EXPECTED_REVISION CTO_START_EXPECTED_DIGEST CTO_START_EXPECTED_ROLE_SHA256
   if [ -n "$expected" ] && [ "$expected" != "${CTO_LAUNCHER_ROLLOVER_RECEIPT:-none}" ]; then
     printf '%s\n' 'CTO_ROLLOVER_RECEIPT_MISMATCH: the admitted target changed before lease claim.' >&2
     return 1
+  fi
+  if [ -n "$exp_rev" ] || [ -n "$exp_dig" ] || [ -n "$exp_role" ]; then
+    local py
+    if [ -n "${LC_DURABLE_HELPER_ROOT:-}" ] && declare -F launcher_project_python >/dev/null; then
+      py="$(launcher_project_python 2>/dev/null)" || py=""
+    else
+      py="${LU_PYTHON:-${LEARN_UKRAINIAN_PYTHON:-}}"
+    fi
+    if [ ! -x "$py" ]; then
+      printf '%s\n' 'CTO_DESIGNATION_RESOLVER_UNAVAILABLE: cannot re-verify designation before lease claim.' >&2
+      return 1
+    fi
+    local -a verify_args=(-m "$PROJECT_PACKAGE.session_supervisor" resolve-cto-designation --format tsv)
+    if [ -n "${LC_PROVIDER:-}" ]; then verify_args+=(--provider "$LC_PROVIDER"); fi
+    if [ -n "${LC_ROOT:-}" ]; then verify_args+=(--workspace "$LC_ROOT"); fi
+    if [ -n "$exp_rev" ]; then verify_args+=(--expected-revision "$exp_rev"); fi
+    if [ -n "$exp_dig" ]; then verify_args+=(--expected-digest "$exp_dig"); fi
+    if [ -n "$exp_role" ]; then verify_args+=(--expected-role-sha256 "$exp_role"); fi
+    project_python_command "$py"
+    if ! "${PROJECT_PYTHON_COMMAND[@]}" "${verify_args[@]}" >/dev/null; then
+      printf '%s\n' 'CTO_DESIGNATION_DRIFT_BEFORE_CLAIM: the admitted designation or role changed before lease claim.' >&2
+      return 1
+    fi
   fi
 }
 
@@ -90,7 +117,15 @@ resolve_codex_pending_rollover() {
   local stream_id="${3-${SESSION_STREAM_ID:-}}"
   local cto_provider="${4:-}"
   local cto_args=()
-  if [ -n "$cto_provider" ]; then cto_args=(--cto-target "$cto_provider"); fi
+  if [ -n "$cto_provider" ]; then
+    cto_args=(--cto-target "$cto_provider")
+    if [ -n "${CTO_DESIGNATION_REVISION:-}" ]; then
+      cto_args+=(--cto-designation-revision "$CTO_DESIGNATION_REVISION")
+    fi
+    if [ -n "${CTO_DESIGNATION_DIGEST:-}" ]; then
+      cto_args+=(--cto-designation-digest "$CTO_DESIGNATION_DIGEST")
+    fi
+  fi
   # The one project interpreter (R66): never a worktree .venv; inside a launcher,
   # over the helper root it validated. Unresolved, the executable check below
   # fails open as before.

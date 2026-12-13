@@ -286,10 +286,40 @@ def _warn(message: str) -> None:
     print(f"warning: {message}", file=sys.stderr)
 
 
+def cto_driver_state_cli(environ: Mapping[str, str] | None = None) -> str | None:
+    """Validated absolute driver-state executable for CTO note reads, independent of PATH."""
+    env = os.environ if environ is None else environ
+    raw = env.get(DRIVER_STATE_CLI_ENV, "")
+    if (
+        not raw
+        or raw.strip() != raw
+        or any(ord(ch) < 32 or ord(ch) == 127 for ch in raw)
+        or not os.path.isabs(raw)
+    ):
+        return None
+    path = Path(raw)
+    try:
+        if not path.is_file() or not os.access(path, os.X_OK):
+            return None
+    except OSError:
+        return None
+    return raw
+
+
 def _driver_state_cli() -> str | None:
     """The driver-state CLI path; ``LU_DRIVER_STATE_CLI=""`` disables the lookup."""
     name = os.environ.get(DRIVER_STATE_CLI_ENV, DRIVER_STATE_CLI_DEFAULT)
-    return shutil.which(name) if name else None
+    if not name:
+        return None
+    if os.path.isabs(name):
+        return cto_driver_state_cli()
+    return shutil.which(name)
+
+
+def _driver_state_cli_for_lane(lane: str) -> str | None:
+    if lane == "cto":
+        return cto_driver_state_cli()
+    return _driver_state_cli()
 
 
 def _note_created(note: Mapping[str, object]) -> datetime | None:
@@ -337,7 +367,7 @@ def _active_lane_note(item: dict[str, object], lane: str) -> bool:
 
 def fetch_newest_handoff_note(lane: str) -> dict[str, object] | None:
     """The lane's newest active note, as listed by `lu-driver-state`."""
-    cli = _driver_state_cli()
+    cli = _driver_state_cli_for_lane(lane)
     if not cli:
         return None
     items = _read_driver_state(cli, "list", "--lane", lane, "--kind", "handoff_note", "--json")
@@ -395,7 +425,7 @@ def render_handoff_note(note: Mapping[str, object], *, lane: str) -> str:
 def read_newest_handoff_note(lane: str) -> dict[str, object] | None:
     """Read the full note selected by the lane fence, including its current status."""
     listed = fetch_newest_handoff_note(lane)
-    cli = _driver_state_cli()
+    cli = _driver_state_cli_for_lane(lane)
     if listed is None or cli is None:
         return None
     note_id = str(listed["id"])
