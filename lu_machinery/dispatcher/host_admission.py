@@ -22,6 +22,7 @@ from typing import Any, TypeGuard
 
 from lu_machinery.common.task_store_paths import tasks_dir
 from lu_machinery.dispatcher import placement, store
+from lu_machinery.dispatcher.store import RefusalReason
 from lu_machinery.orchestration import dispatch_admission as legacy
 from lu_machinery.orchestration import worktree_prep
 from lu_machinery.orchestration.dead_worker_state import (
@@ -34,10 +35,12 @@ from lu_machinery.orchestration.task_record_store import NonFiniteRecordValue, t
 
 
 class Refused(ValueError):
-    def __init__(self, message: str, code: int, *, admission_record: dict | None = None):
+    def __init__(self, message: str, code: int, *, admission_record: dict | None = None,
+                 refusal_reason: RefusalReason | None = None):
         super().__init__(message)
         self.code = code
         self.admission_record = admission_record
+        self.refusal_reason = refusal_reason
 
 
 def _write(path, record):
@@ -180,7 +183,8 @@ def evaluate(
     except legacy.AdmissionLockTimeout as exc:
         failure = "dispatch admission lock unavailable during write limit update"
         clause, record = _refusal_admission_record(None, failure=failure)
-        raise Refused(f"❌ {failure} ({clause})", 3, admission_record=record) from exc
+        raise Refused(f"❌ {failure} ({clause})", 3, admission_record=record,
+                      refusal_reason=RefusalReason.ADMISSION_LOCK) from exc
 
 
 def allows(decision, force_reason):
@@ -227,6 +231,18 @@ def _refusal_admission_record(
     }
 
 
+def _capacity_refusal_reason(decision: legacy.AdmissionDecision) -> RefusalReason | None:
+    if decision.disk_refused:
+        return RefusalReason.DISK_PRESSURE
+    if decision.release_pause_refused:
+        return RefusalReason.RELEASE_PAUSED
+    if decision.orchestrator_cap_refused:
+        return RefusalReason.TURN_CAP
+    if decision.meter_refused:
+        return RefusalReason.SUBSCRIPTION_CAPACITY
+    return None
+
+
 def report(decision, *, force_reason=None):
     """Legacy refusal/admit/override text and exits."""
     if decision.admitted:
@@ -245,6 +261,7 @@ def report(decision, *, force_reason=None):
             f"❌ {decision.refusal_line()}",
             4 if decision.disk_refused else 3,
             admission_record=decision.to_record(force_reason=force_reason),
+            refusal_reason=_capacity_refusal_reason(decision),
         )
 
 
@@ -263,7 +280,8 @@ def precheck(mode, *, force_reason=None, placed=False, orchestrator=False):
     except ValueError as exc:
         failure = f"invalid dispatch admission threshold: {exc}"
         clause, record = _refusal_admission_record(None, failure=failure)
-        raise Refused(f"❌ {failure} ({clause})", 2, admission_record=record) from exc
+        raise Refused(f"❌ {failure} ({clause})", 2, admission_record=record,
+                      refusal_reason=RefusalReason.ADMISSION_CONFIG) from exc
     if decision is not None:
         report(decision)
 
@@ -289,7 +307,9 @@ def check(mode, *, dry_run, disk_guard, force_reason=None, spec=None, orchestrat
     except ValueError as exc:
         failure = f"invalid dispatch admission threshold: {exc}"
         clause, record = _refusal_admission_record(None, failure=failure)
-        raise Refused(f"❌ {failure} ({clause})", 2, admission_record=record) from exc
+        diagnostic = exc.refusal_reason if isinstance(exc, Refused) else None
+        raise Refused(f"❌ {failure} ({clause})", 2, admission_record=record,
+                      refusal_reason=diagnostic or RefusalReason.ADMISSION_CONFIG) from exc
     report(decision, force_reason=force_reason)
     return decision
 
@@ -399,9 +419,9 @@ def _turn_holder(agent: str, task_id: str, run_nonce: str) -> dict:
             "process_id": os.getpid(), "holder_kind": "process", "host_id": None}
 
 
-def _lease_refused(reason: str) -> Refused:
+def _lease_refused(reason: str, *, diagnostic: RefusalReason = RefusalReason.TURN_LEASE_UNKNOWN) -> Refused:
     clause, record = _refusal_admission_record(None, failure=reason)
-    return Refused(f"❌ {reason} ({clause})", 3, admission_record=record)
+    return Refused(f"❌ {reason} ({clause})", 3, admission_record=record, refusal_reason=diagnostic)
 
 
 def same_typed(value, expected) -> bool:
@@ -572,7 +592,7 @@ def claim_turn(stream: str, task_id: str, run_nonce: str, *, agent: str, ttl_s: 
             note = _held_turn_lease_note(stream, lease_digest=match.group(1)) if match else None
             suffix = f"; {note}" if note else ""
             raise _lease_refused(f"orchestrator_stream_leased: {stream} has an active lease that no turn supersedes "
-                                 f"({detail:.300}){suffix}") from None
+                                 f"({detail:.300}){suffix}", diagnostic=RefusalReason.TURN_STREAM_LEASED) from None
         raise _lease_refused(f"orchestrator_lease_unknown: Monitor refused the claim without naming a turn conflict "
                              f"({exc.detail:.160}); nothing started") from None
     except Exception as exc:  # the lease authority's boundary: any failure is unknown, never "no lease"
@@ -927,7 +947,8 @@ def check_turn_child_cap(linkage: Mapping | None, *, thresholds=None) -> None:
     except (OSError, ValueError) as exc:
         failure = f"orchestrator_child_cap_unknown: {exc}"
         clause, record = _refusal_admission_record(None, failure=failure)
-        raise Refused(f"❌ {failure} ({clause})", 3, admission_record=record) from None
+        raise Refused(f"❌ {failure} ({clause})", 3, admission_record=record,
+                      refusal_reason=RefusalReason.TURN_CHILD_CAP_UNKNOWN) from None
     cap = limits.max_children_per_turn
     if count >= cap:
         failure = (
@@ -935,7 +956,8 @@ def check_turn_child_cap(linkage: Mapping | None, *, thresholds=None) -> None:
             f"({legacy.ENV_MAX_CHILDREN_PER_TURN}={cap})"
         )
         clause, record = _refusal_admission_record(None, failure=failure)
-        raise Refused(f"❌ {failure} ({clause})", 3, admission_record=record)
+        raise Refused(f"❌ {failure} ({clause})", 3, admission_record=record,
+                      refusal_reason=RefusalReason.TURN_CHILD_CAP)
 
 
 @contextlib.contextmanager
@@ -1018,15 +1040,18 @@ def reserve(task_id, mode, decision, *, agent, disk_guard, force_reason=None, sp
                         f"❌ {current.refusal_line()}",
                         4 if current.disk_refused else 3,
                         admission_record=current.to_record(force_reason=force_reason),
+                        refusal_reason=_capacity_refusal_reason(current) or RefusalReason.HOST_CAPACITY,
                     )
         except legacy.AdmissionLockTimeout as exc:
             failure = f"dispatch admission lock unavailable: {exc}; retry the dispatch"
             clause, record = _refusal_admission_record(None, failure=failure)
-            raise Refused(f"❌ {failure} ({clause})", 3, admission_record=record) from exc
+            raise Refused(f"❌ {failure} ({clause})", 3, admission_record=record,
+                          refusal_reason=RefusalReason.ADMISSION_LOCK) from exc
         except (OSError, RuntimeError) as exc:
             failure = f"could not publish the admission hold for {task_id!r}: {exc}"
             clause, record = _refusal_admission_record(locked_eval, failure=failure)
-            raise Refused(f"❌ {failure} ({clause})", 1, admission_record=record) from exc
+            raise Refused(f"❌ {failure} ({clause})", 1, admission_record=record,
+                          refusal_reason=RefusalReason.SLOT_RESERVATION) from exc
         if refusal is not None:
             raise refusal
         if (locked is not None and decision is not None

@@ -746,6 +746,7 @@ def _dispatch(args) -> int:
         store,
     )
     from lu_machinery.dispatcher.environment import probe_env
+    from lu_machinery.dispatcher.store import RefusalError, RefusalReason
     from lu_machinery.dispatcher.types import StartRefusal, TaskSpec
     from lu_machinery.dispatcher.watchdog import deadlines
     from lu_machinery.review.language_lane import is_ukrainian_review
@@ -819,7 +820,7 @@ def _dispatch(args) -> int:
         except rules_core.RulesCoreMissing as exc:
             raise ValueError(f"dispatch refused: {exc}; the rules core is required.") from None
     if args.mode == "read-only" and args.pr is not None and not args.repo:
-        with record_refusal(args, agent, StartRefusal.REVIEW_SETUP):
+        with record_refusal(args, agent, StartRefusal.REVIEW_SETUP, refusal_reason=RefusalReason.REVIEW_REPO_REQUIRED):
             keys = ", ".join(sorted(repository_registry(git._fleet_repos_path())))
             raise ValueError(f"review_repo_required: --pr requires --repo. Pass a fleet repository key ({keys}).")
     # A CTO seat in safe mode starts no new write work. Read-only diagnosis and advisory binding still run.
@@ -856,7 +857,7 @@ def _dispatch(args) -> int:
         from lu_machinery.dispatcher.agy_sandbox import bind_inputs
 
         bound_inputs = bind_inputs(args.input, repo_root=git.resolve_repo(args.repo)[0])
-    with record_refusal(args, agent, StartRefusal.BOUNDARY):
+    with record_refusal(args, agent, StartRefusal.BOUNDARY, refusal_reason=RefusalReason.READ_ONLY_BOUNDARY):
         if args.mode == "read-only" and (refusal := providers.read_only_refusal(agent)):
             raise ValueError(refusal)
     deadlines(vars(args))
@@ -946,7 +947,7 @@ def _dispatch(args) -> int:
         args.review_mode, args.pr, args.require_review_verdict, args.subject_seat,
         args.subject_family, binding,
     ))
-    with record_refusal(args, agent, StartRefusal.CAPACITY, task_id=task_id):
+    with record_refusal(args, agent, StartRefusal.CAPACITY, task_id=task_id, refusal_reason=RefusalReason.RELEASE_PAUSED):
         takeover_grant, pause_refusal = _release_pause.evaluate_dispatch_admission(
             store.tasks_dir(),
             mode=args.mode,
@@ -967,7 +968,7 @@ def _dispatch(args) -> int:
         )
         if pause_refusal is not None:
             raise host_admission.Refused(f"❌ {pause_refusal}", 3)
-    with record_refusal(args, agent, StartRefusal.CAPACITY):
+    with record_refusal(args, agent, StartRefusal.CAPACITY, refusal_reason=RefusalReason.TURN_CHILD_CAP):
         host_admission.check_turn_child_cap(linkage)
     with record_refusal(args, agent, StartRefusal.ELIGIBILITY):
         github: str = active_slug(info)[0] if info.get("alternate_github") is not None else info.get("github", "")
@@ -1036,7 +1037,7 @@ def _dispatch(args) -> int:
             if args.refuse_on_overlap:
                 raise ValueError(f"owned_path_overlap_refused: owned paths overlap live write tasks {', '.join(overlap)}")
         gate_fields.update(owned_path_overlap=overlap, owned_path_overlap_not_checked=not_checked)
-    with record_refusal(args, agent, StartRefusal.CAPACITY):
+    with record_refusal(args, agent, StartRefusal.CAPACITY, refusal_reason=RefusalReason.HOST_PREFLIGHT):
         host_admission.precheck(
             args.mode, force_reason=args.force_admission, placed=placed, orchestrator=orchestrator is not None,
         )
@@ -1067,19 +1068,22 @@ def _dispatch(args) -> int:
     if args.mode == "read-only" and args.pr is not None:
         from lu_machinery.review.record_cf_verdict import GitHubAdapter, RecordError, _pr, _pr_files_and_tier
 
-        with record_refusal(args, agent, StartRefusal.REVIEW_SETUP):
+        with record_refusal(args, agent, StartRefusal.REVIEW_SETUP, refusal_reason=RefusalReason.REVIEW_PR_UNAVAILABLE):
             if args.cwd:
-                raise ValueError("review admission: --pr cannot borrow an existing worktree (--cwd)")
+                raise RefusalError(RefusalReason.REVIEW_CWD_CONFLICT,
+                                   "review admission: --pr cannot borrow an existing worktree (--cwd)")
             try:
                 review_pr = _pr(github, args.branch or "", args.pr)
             except RecordError as exc:
                 raise ValueError(f"review admission for {github}#{args.pr}: {exc}") from None
             raw_pr_branch = review_pr.get("headRefName")
             if not isinstance(raw_pr_branch, str):
-                raise ValueError("review admission: PR head branch is unavailable")
+                raise RefusalError(RefusalReason.REVIEW_BRANCH_INVALID, "review admission: PR head branch is unavailable")
+        with record_refusal(args, agent, StartRefusal.REVIEW_SETUP, refusal_reason=RefusalReason.REVIEW_BRANCH_INVALID):
             pr_branch = validate_plain_branch_name(raw_pr_branch, repo_root=repo)
             if args.branch is not None and args.branch != pr_branch:
-                raise ValueError("review admission: --branch does not match the PR head branch")
+                raise RefusalError(RefusalReason.REVIEW_BRANCH_MISMATCH,
+                                   "review admission: --branch does not match the PR head branch")
             args.branch = pr_branch
     # Settlement can verify only an origin/<branch> base, and only when that branch
     # is not the publish branch. Refuse either case before a workspace-write task
@@ -1251,8 +1255,8 @@ def _dispatch(args) -> int:
             spec_env = child_env(spec)
         return spec_env
 
-    with record_refusal(args, agent, StartRefusal.BOUNDARY):
-        if args.mode == "read-only" and not placed:
+    if args.mode == "read-only" and not placed:
+        with record_refusal(args, agent, StartRefusal.BOUNDARY, refusal_reason=RefusalReason.READ_ONLY_BOUNDARY):
             current_env = _spec_env()
             if prefetched_claude_ro is not None and prefetched_claude_ro[0] == current_env:
                 refusal = prefetched_claude_ro[1]
@@ -1260,26 +1264,31 @@ def _dispatch(args) -> int:
                 refusal = providers.read_only_refusal(agent, current_env)
             if refusal:
                 raise ValueError(refusal)
-        if args.mode == "workspace-write" and (refusal := providers.workspace_sources_refusal(spec, _spec_env())):
-            raise ValueError(refusal)
-        if args.mode == "read-only" and not placed and not binding and agent not in {"agy", "muse"}:
+    if args.mode == "workspace-write":
+        with record_refusal(args, agent, StartRefusal.BOUNDARY, refusal_reason=RefusalReason.WORKSPACE_SOURCES_BOUNDARY):
+            if refusal := providers.workspace_sources_refusal(spec, _spec_env()):
+                raise ValueError(refusal)
+    if args.mode == "read-only" and not placed and not binding and agent not in {"agy", "muse"}:
+        with record_refusal(args, agent, StartRefusal.BOUNDARY, refusal_reason=RefusalReason.NATIVE_BOUNDARY):
             from lu_machinery.dispatcher import agy_sandbox
 
             if refusal := agy_sandbox.native_unavailable():
                 raise ValueError(f"read_only_unenforceable: {refusal}")
     # A bound attempt is admitted before anything exists: its prompt is the exact render of its manifest
     # with these ids, its tools are granted and its pins are the commit's bytes (#12114).
-    with record_refusal(args, agent, StartRefusal.REVIEW_SETUP):
-        if binding and not args.dry_run:
+    if binding and not args.dry_run:
+        with record_refusal(args, agent, StartRefusal.REVIEW_SETUP, refusal_reason=RefusalReason.REVIEW_MANIFEST):
             from lu_machinery.dispatcher import review_attempt
 
             review_contract = review_attempt.admit(args, prompt, binding, repo, sha, manifest_bytes)
-        else:
-            review_contract = None
+    else:
+        review_contract = None
+    with record_refusal(args, agent, StartRefusal.REVIEW_SETUP, refusal_reason=RefusalReason.REVIEW_TIER_UNAVAILABLE):
         low_tier = False
         if review_pr is not None:
             if review_pr.get("headRefOid") != sha or (args.pinned_head and args.pinned_head != sha):
-                raise ValueError("review admission: checkout does not match the PR head SHA")
+                raise RefusalError(RefusalReason.REVIEW_HEAD_MISMATCH,
+                                   "review admission: checkout does not match the PR head SHA")
             if args.review_mode != "red_team" and not args.trial_role and not is_ukrainian_review(vars(args)):
                 _, tier = _pr_files_and_tier(GitHubAdapter(repo), github, args.pr)
                 low_tier = tier == "low"
@@ -1287,9 +1296,12 @@ def _dispatch(args) -> int:
                     try:
                         current_pr = _pr(github, pr_branch, args.pr)
                     except RecordError as exc:
-                        raise ValueError(f"review admission for {github}#{args.pr}: {exc}") from None
+                        raise RefusalError(RefusalReason.REVIEW_PR_UNAVAILABLE,
+                                           f"review admission for {github}#{args.pr}: {exc}") from None
                     if (current_pr.get("headRefOid"), current_pr.get("headRefName")) != (sha, pr_branch):
-                        raise ValueError("review admission: PR head changed while resolving the review tier")
+                        raise RefusalError(RefusalReason.REVIEW_HEAD_MISMATCH,
+                                           "review admission: PR head changed while resolving the review tier")
+    with record_refusal(args, agent, StartRefusal.REVIEW_SETUP, refusal_reason=RefusalReason.REVIEW_INDEPENDENCE):
         if args.review_mode == "red_team":
             checks.check_review_family(args.review_author_model, args.model, review_mode=args.review_mode)
         elif not low_tier:
@@ -1303,7 +1315,8 @@ def _dispatch(args) -> int:
         admission.review_typed(vars(args))
         or any((args.risk, args.review_mode, args.language_lane, args.subject_seat, args.subject_family, args.branch))
     ):
-        with record_refusal(args, agent, StartRefusal.REVIEW_SETUP):
+        with record_refusal(args, agent, StartRefusal.REVIEW_SETUP,
+                            refusal_reason=RefusalReason.REVIEW_AUTHORSHIP_UNAVAILABLE):
             author_task_id = checks.check_branch_author_families(
                 args, repo, info, sha, args.model, low_tier,
                 manifest_bytes, binding["manifest_sha256"] if binding else None,
@@ -1319,7 +1332,7 @@ def _dispatch(args) -> int:
         raise ValueError("--owned-path on a read-only task that is not a review: a task that writes needs "
                          "--mode workspace-write; owned paths on a read-only task only name a review's subjects")
     if args.subject_seat or args.subject_family or (args.mode == "read-only" and args.owned_path):
-        with record_refusal(args, agent, StartRefusal.REVIEW_SETUP):
+        with record_refusal(args, agent, StartRefusal.REVIEW_SETUP, refusal_reason=RefusalReason.REVIEW_SUBJECT_INVALID):
             exclusion = checks.check_review_subjects(agent, args.model, args.subject_seat, args.subject_family,
                                                     args.owned_path, review=review, repository=github)
         args.subject_seat, args.subject_family = sorted(exclusion.seats), sorted(exclusion.families)
@@ -1332,7 +1345,7 @@ def _dispatch(args) -> int:
         if takeover_grant is not None
         else contextlib.nullcontext()
     )
-    with takeover_ctx, record_refusal(args, agent, StartRefusal.CAPACITY):
+    with takeover_ctx, record_refusal(args, agent, StartRefusal.CAPACITY, refusal_reason=RefusalReason.HOST_CAPACITY):
         decision = host_admission.check(
             args.mode, dry_run=args.dry_run, disk_guard=not (args.worktree is not None and (worktree / ".git").exists()),
             force_reason=force_reason,
@@ -1431,15 +1444,20 @@ def _dispatch(args) -> int:
             admission.review_typed(vars(args)) or args.risk or args.review_mode
         ) and not _seat_only_review(args):
             # Keep the budget read and worker.start's attempt publication together across concurrent reviews.
-            with record_refusal(args, agent, StartRefusal.REVIEW_SETUP):
-                if args.pr is not None:
+            if args.pr is not None:
+                with record_refusal(args, agent, StartRefusal.REVIEW_SETUP,
+                                    refusal_reason=RefusalReason.REVIEW_CI_UNVERIFIABLE):
                     checks.check_review_required_checks(github, args.pr, sha)
+            with record_refusal(args, agent, StartRefusal.REVIEW_SETUP, refusal_reason=RefusalReason.REVIEW_BUDGET_LOCK):
                 stack.enter_context(git.review_budget_lock(info["github"], tasks_root=store.tasks_dir()))
+            with record_refusal(args, agent, StartRefusal.REVIEW_SETUP,
+                                refusal_reason=RefusalReason.REVIEW_BUDGET_UNAVAILABLE):
                 checks.check_review_budget(args, info, sha)
         launch = {"record": False, "started": False}  # worker.start marks each just before that step
         # A turn's run nonce exists before its lease is claimed, which names it; the hold, record and scope keep it.
         turn = {} if orchestrator is None else {"run_nonce": turn_run_nonce, "turn_ttl_s": turn_ttl_s}
-        with record_refusal(args, agent, StartRefusal.CAPACITY, task_id=task_id):
+        with record_refusal(args, agent, StartRefusal.CAPACITY, task_id=task_id,
+                            refusal_reason=RefusalReason.SLOT_RESERVATION):
             hold = stack.enter_context(host_admission.reserve(
                 task_id, args.mode, decision, agent=agent, force_reason=force_reason,
                 spec=spec,
@@ -1447,7 +1465,8 @@ def _dispatch(args) -> int:
                 orchestrator=orchestrator, linkage=linkage, launch=launch, **turn,
                 placement_decision=placement_decision, peer_limit=peer_limit,
             ))
-        with record_refusal(args, agent, StartRefusal.CAPACITY, task_id=task_id, hold=hold):
+        with record_refusal(args, agent, StartRefusal.CAPACITY, task_id=task_id, hold=hold,
+                            refusal_reason=RefusalReason.RELEASE_PAUSED):
             if late_pause := _dispatch_admission.release_pause_refusal(store.tasks_dir()):
                 raise host_admission.Refused(f"❌ {late_pause}", 3)
         with record_refusal(args, agent, StartRefusal.SETUP, task_id=task_id, hold=hold):

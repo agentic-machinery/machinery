@@ -3226,6 +3226,7 @@ def supervise(path: Path, options: dict | None = None, hard_timeout: float | Non
     })
     child, status, returncode, error, usage, text = None, "crashed", None, None, None, None
     start_refusal = None
+    refusal_reason = None
     draft_fd: int | None = None  # a Savant write run's unnamed patch file (``_keep_savant_patch``)
     resolved_model = sources_calls = source = transport_warning = step_usage = None
     schema_rejection: str | None = None
@@ -3357,7 +3358,7 @@ def supervise(path: Path, options: dict | None = None, hard_timeout: float | Non
                 interruptible = False
                 record["provider_exited_at"] = store.now()  # the runtime has stopped the seat, however it ended
             status, error, text, sources_calls = outcome.status, outcome.error, outcome.text, outcome.sources_calls
-            start_refusal = outcome.start_refusal
+            start_refusal, refusal_reason = outcome.start_refusal, outcome.refusal_reason
             record.update(outcome.identity)
             if outcome.trace:
                 # The runtime keeps the seat's stream to itself; its redacted tool-call trace takes the stream's
@@ -3436,6 +3437,7 @@ def supervise(path: Path, options: dict | None = None, hard_timeout: float | Non
                     refusal = providers.read_only_refusal(spec.agent, invocation.env)
             if refusal:
                 status, error, start_refusal = "failed", refusal, StartRefusal.BOUNDARY
+                refusal_reason = store.RefusalReason.WORKER_READ_ONLY_BOUNDARY
                 return
         else:
             try:
@@ -3446,6 +3448,7 @@ def supervise(path: Path, options: dict | None = None, hard_timeout: float | Non
             # The launch's own environment can contain a managed policy that appeared after dispatch.
             if spec.mode == "read-only" and (refusal := providers.read_only_refusal(spec.agent, invocation.env)):
                 status, error, start_refusal = "failed", refusal, StartRefusal.BOUNDARY
+                refusal_reason = store.RefusalReason.WORKER_READ_ONLY_BOUNDARY
                 return
         if spec.agent == "codex" and spec.mode == "read-only":
             try:
@@ -3528,6 +3531,7 @@ def supervise(path: Path, options: dict | None = None, hard_timeout: float | Non
                         status, error = "failed", str(exc)
                         if child is None:
                             start_refusal = StartRefusal.BOUNDARY
+                            refusal_reason = store.RefusalReason.WORKER_FILESYSTEM_BOUNDARY
                         return
                 provider_log = None
                 observe_agy_model_request = None
@@ -3654,6 +3658,7 @@ def supervise(path: Path, options: dict | None = None, hard_timeout: float | Non
                         and not (text or usage or final_text or resolved_model)
                         and refusal.startswith("write_boundary_refused:") and not (continuations or correction_launches)):
                     start_refusal = StartRefusal.BOUNDARY
+                    refusal_reason = store.RefusalReason.WORKER_FILESYSTEM_BOUNDARY
                 return
             evidence = boundary.get("sources")
             count = evidence.get("completed") if isinstance(evidence, dict) else None
@@ -3679,6 +3684,7 @@ def supervise(path: Path, options: dict | None = None, hard_timeout: float | Non
                         and not (text or usage or final_text or resolved_model)
                         and not (continuations or correction_launches)):
                     start_refusal = StartRefusal.BOUNDARY
+                    refusal_reason = store.RefusalReason.WORKER_AGY_BOUNDARY
                 return
         if not (continuations or correction_launches):
             guard_refusal = "CLAUDE_ACCOUNT_REFUSED: claude_account_settings_changed"
@@ -3920,6 +3926,8 @@ def supervise(path: Path, options: dict | None = None, hard_timeout: float | Non
                     _settle_savant_patch(record, path, draft_fd)
                     if start_refusal is not None and record["status"] in {"failed", "rate_limited"}:
                         record["never_started_reason"] = start_refusal
+                        if refusal_reason is not None:
+                            record["refusal_reason"] = str(refusal_reason)
                     if (spec.agent == "claude" and record["usage"] is None
                             and record["status"] in {"cancelled", "timeout", "crashed"}):
                         record["usage"] = {"claude_usage_unknown_reason": "interrupted_before_usage_collection"}

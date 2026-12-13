@@ -5685,7 +5685,7 @@ def dispatch_budget_check(
         return None
     if number is None:
         roles = _budget_roles(task_root, repository, number=None, branch=branch, charged=heads)
-        raise RecordError(
+        raise ReviewBudgetExhausted(
             f"REVIEW_BUDGET_EXHAUSTED: branch {branch} has {len(heads)} charged or reserved heads and no open PR; "
             f"its budget is {budget} rounds; {roles}; budget end is never approval, escalate instead"
         )

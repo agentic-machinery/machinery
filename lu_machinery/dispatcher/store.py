@@ -13,6 +13,7 @@ import uuid
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager, nullcontext, suppress
 from datetime import UTC, datetime, timedelta
+from enum import StrEnum
 from pathlib import Path, PureWindowsPath
 from stat import S_ISDIR, S_ISREG
 from typing import Any
@@ -668,6 +669,120 @@ def archive_superseded(path: Path) -> Path:
 _MAX_REFUSAL_ERROR_CHARS = 500
 
 
+class RefusalStage(StrEnum):
+    DISPATCH_CAPACITY = "dispatch_capacity"
+    DISPATCH_BOUNDARY = "dispatch_boundary"
+    WORKER_BOUNDARY = "worker_boundary"
+    REVIEW_TARGET = "review_target"
+    REVIEW_AUTHORSHIP = "review_authorship"
+    REVIEW_ELIGIBILITY = "review_eligibility"
+    REVIEW_CI = "review_ci"
+    REVIEW_BUDGET = "review_budget"
+    REVIEW_INPUTS = "review_inputs"
+    REVIEW_SETUP = "review_setup"
+    REVIEW_LAUNCH = "review_launch"
+    REVIEW_BOUNDARY = "review_boundary"
+
+
+class RefusalReason(StrEnum):
+    """Finite operator diagnostics. Retryable means an unchanged request may work after a transient condition clears."""
+
+    stage: RefusalStage
+    retryable: bool
+    message: str
+
+    RELEASE_PAUSED = ("release_paused", RefusalStage.DISPATCH_CAPACITY, True, "Wait for the release pause to lift.")
+    TURN_CHILD_CAP = ("turn_child_cap", RefusalStage.DISPATCH_CAPACITY, True, "Wait for a live child slot to free up.")
+    TURN_CHILD_CAP_UNKNOWN = ("turn_child_cap_unknown", RefusalStage.DISPATCH_CAPACITY, False, "Restore the turn's live child count or capacity settings.")
+    TURN_CAP = ("turn_cap", RefusalStage.DISPATCH_CAPACITY, True, "Wait for a fleet orchestrator slot to free up.")
+    TURN_STREAM_LEASED = ("turn_stream_leased", RefusalStage.DISPATCH_CAPACITY, True, "Wait for the verified stream lease to settle.")
+    TURN_LEASE_UNKNOWN = ("turn_lease_unknown", RefusalStage.DISPATCH_CAPACITY, False, "Reconcile the stream lease with its authority before retrying.")
+    HOST_PREFLIGHT = ("host_preflight", RefusalStage.DISPATCH_CAPACITY, True, "Check host admission pressure before retrying.")
+    HOST_CAPACITY = ("host_capacity", RefusalStage.DISPATCH_CAPACITY, True, "Check host capacity and subscription headroom before retrying.")
+    DISK_PRESSURE = ("disk_pressure", RefusalStage.DISPATCH_CAPACITY, False, "Restore disk headroom before relaunching.")
+    SUBSCRIPTION_CAPACITY = ("subscription_capacity", RefusalStage.DISPATCH_CAPACITY, True, "Check the subscription meter and wait for headroom.")
+    ADMISSION_CONFIG = ("admission_config", RefusalStage.DISPATCH_CAPACITY, False, "Repair the dispatch admission thresholds or prerequisite settings.")
+    ADMISSION_LOCK = ("admission_lock", RefusalStage.DISPATCH_CAPACITY, True, "Check the dispatch admission lock before retrying.")
+    SLOT_RESERVATION = ("slot_reservation", RefusalStage.DISPATCH_CAPACITY, False, "Inspect the admission hold and its prerequisites.")
+
+    READ_ONLY_BOUNDARY = ("read_only_boundary", RefusalStage.DISPATCH_BOUNDARY, False, "Restore the required read-only boundary or choose an eligible route.")
+    WORKSPACE_SOURCES_BOUNDARY = ("workspace_sources_boundary", RefusalStage.DISPATCH_BOUNDARY, False, "Restore the required Sources boundary for the workspace.")
+    NATIVE_BOUNDARY = ("native_boundary", RefusalStage.DISPATCH_BOUNDARY, False, "Restore the required native filesystem boundary.")
+    WORKER_READ_ONLY_BOUNDARY = ("worker_read_only_boundary", RefusalStage.WORKER_BOUNDARY, False, "Restore the read-only boundary in the worker environment.")
+    WORKER_FILESYSTEM_BOUNDARY = ("worker_filesystem_boundary", RefusalStage.WORKER_BOUNDARY, False, "Repair the worker filesystem boundary before relaunching.")
+    WORKER_AGY_BOUNDARY = ("worker_agy_boundary", RefusalStage.WORKER_BOUNDARY, False, "Repair the AGY filesystem boundary before relaunching.")
+
+    REVIEW_REPO_REQUIRED = ("review_repo_required", RefusalStage.REVIEW_TARGET, False, "Supply the registered repository for the pull request.")
+    REVIEW_CWD_CONFLICT = ("review_cwd_conflict", RefusalStage.REVIEW_TARGET, False, "Request a fresh review checkout for this pull request.")
+    REVIEW_PR_UNAVAILABLE = ("review_pr_unavailable", RefusalStage.REVIEW_TARGET, False, "Verify the pull request target and restore forge access if needed.")
+    REVIEW_BRANCH_INVALID = ("review_branch_invalid", RefusalStage.REVIEW_TARGET, False, "Verify the pull request's head branch.")
+    REVIEW_BRANCH_MISMATCH = ("review_branch_mismatch", RefusalStage.REVIEW_TARGET, False, "Use the pull request's current head branch.")
+    REVIEW_HEAD_MISMATCH = ("review_head_mismatch", RefusalStage.REVIEW_TARGET, False, "Resolve the current pull request head and pin a fresh review.")
+    REVIEW_TIER_UNAVAILABLE = ("review_tier_unavailable", RefusalStage.REVIEW_TARGET, False, "Verify the changed files and resolve the review tier again.")
+
+    REVIEW_AUTHORSHIP_UNAVAILABLE = ("review_authorship_unavailable", RefusalStage.REVIEW_AUTHORSHIP, False, "Repair or verify author attribution for the reviewed range.")
+    REVIEW_SELF = ("review_self", RefusalStage.REVIEW_AUTHORSHIP, False, "Choose a reviewer who did not author the reviewed work.")
+    REVIEW_INDEPENDENCE = ("review_independence", RefusalStage.REVIEW_ELIGIBILITY, False, "Choose a reviewer with an eligible independent model family.")
+    REVIEW_REVIEWER_INELIGIBLE = ("review_reviewer_ineligible", RefusalStage.REVIEW_ELIGIBILITY, False, "Resolve an eligible reviewer for this scope and tier.")
+    REVIEW_OUTSIDE_REVIEW = ("review_outside_review", RefusalStage.REVIEW_ELIGIBILITY, False, "Check the status and verdict of the outside-family review.")
+    REVIEW_SUBJECT_INVALID = ("review_subject_invalid", RefusalStage.REVIEW_ELIGIBILITY, False, "Resolve the protected review subject and its exclusions.")
+    REVIEW_SUBJECT_EXCLUDED = ("review_subject_excluded", RefusalStage.REVIEW_ELIGIBILITY, False, "Choose a reviewer outside the protected subject's excluded seats and families.")
+
+    REVIEW_CI_FAILED = ("review_ci_failed", RefusalStage.REVIEW_CI, False, "Fix the failed required check or verify exact-head CI infrastructure evidence.")
+    REVIEW_CI_UNAVAILABLE = ("review_ci_unavailable", RefusalStage.REVIEW_CI, True, "Wait for required check data to become readable.")
+    REVIEW_CI_UNVERIFIABLE = ("review_ci_unverifiable", RefusalStage.REVIEW_CI, False, "Verify the pull request head and the required check rollup.")
+    REVIEW_CI_INCOHERENT = ("review_ci_incoherent", RefusalStage.REVIEW_CI, True, "Wait for pending required checks to settle and recheck the rollup.")
+    REVIEW_BUDGET_EXHAUSTED = ("review_budget_exhausted", RefusalStage.REVIEW_BUDGET, False, "Escalate the exhausted review round budget.")
+    REVIEW_BUDGET_UNAVAILABLE = ("review_budget_unavailable", RefusalStage.REVIEW_BUDGET, False, "Restore the review budget's required evidence.")
+    REVIEW_BUDGET_LOCK = ("review_budget_lock", RefusalStage.REVIEW_BUDGET, False, "Restore access to the review budget lock.")
+
+    REVIEW_ATTEMPT_OPTIONS = ("review_attempt_options", RefusalStage.REVIEW_INPUTS, False, "Correct the bound review access, account, identity or output options.")
+    REVIEW_MANIFEST = ("review_manifest", RefusalStage.REVIEW_INPUTS, False, "Verify and rebind the review manifest.")
+    REVIEW_PROMPT = ("review_prompt", RefusalStage.REVIEW_INPUTS, False, "Render the review prompt again from the bound inputs.")
+    REVIEW_PIN_MISMATCH = ("review_pin_mismatch", RefusalStage.REVIEW_INPUTS, False, "Reconcile the pinned review inputs with the checkout.")
+    REVIEW_TOOLS_REQUIRED = ("review_tools_required", RefusalStage.REVIEW_INPUTS, False, "Grant the required tools through the review contract.")
+
+    REVIEW_RULES_BINDING = ("review_rules_binding", RefusalStage.REVIEW_SETUP, False, "Restore the bound review rules and render the prompt again.")
+    REVIEW_PROMPT_CHANGED = ("review_prompt_changed", RefusalStage.REVIEW_SETUP, False, "Render and bind the review prompt again.")
+    REVIEW_TREE_CHANGED = ("review_tree_changed", RefusalStage.REVIEW_SETUP, False, "Reconcile the prepared checkout with the review manifest pins.")
+    REVIEW_TRACE_BINDING = ("review_trace_binding", RefusalStage.REVIEW_SETUP, False, "Repair the trace binding for the review attempt.")
+    REVIEW_ACCOUNT_BINDING = ("review_account_binding", RefusalStage.REVIEW_SETUP, False, "Bind an eligible account before launching the review.")
+    REVIEW_ATTEMPT_CLAIM = ("review_attempt_claim", RefusalStage.REVIEW_SETUP, False, "Verify the review attempt claim and prepare a fresh attempt if needed.")
+    REVIEW_ISOLATION_SETUP = ("review_isolation_setup", RefusalStage.REVIEW_SETUP, False, "Repair review isolation and its required inputs.")
+    REVIEW_MANIFEST_CHANGED = ("review_manifest_changed", RefusalStage.REVIEW_SETUP, False, "Rebind the review manifest and prepare a fresh attempt.")
+    REVIEW_TOOL_CONFIG = ("review_tool_config", RefusalStage.REVIEW_SETUP, False, "Repair the bound review tool configuration.")
+    REVIEW_RUNTIME_UNAVAILABLE = ("review_runtime_unavailable", RefusalStage.REVIEW_LAUNCH, False, "Restore the required review runtime or choose an eligible route.")
+    REVIEW_RULES_UNAVAILABLE = ("review_rules_unavailable", RefusalStage.REVIEW_LAUNCH, False, "Restore the review runtime's required rules.")
+    REVIEW_FILESYSTEM_BOUNDARY = ("review_filesystem_boundary", RefusalStage.REVIEW_BOUNDARY, False, "Repair the formal review filesystem boundary.")
+
+    def __new__(cls, code: str, stage: RefusalStage, retryable: bool, message: str):
+        member = str.__new__(cls, code)
+        member._value_ = code
+        member.stage = stage
+        member.retryable = retryable
+        member.message = message
+        return member
+
+    @property
+    def bucket(self) -> StartRefusal:
+        if self.stage is RefusalStage.DISPATCH_CAPACITY:
+            return StartRefusal.CAPACITY
+        if self.stage in {RefusalStage.DISPATCH_BOUNDARY, RefusalStage.WORKER_BOUNDARY, RefusalStage.REVIEW_BOUNDARY}:
+            return StartRefusal.BOUNDARY
+        return StartRefusal.REVIEW_SETUP
+
+
+REFUSAL_REASONS_BY_CODE = {reason.value: reason for reason in RefusalReason}
+
+
+class RefusalError(ValueError):
+    """The existing CLI error, with a separate safe reason for the refusal record."""
+
+    def __init__(self, reason: RefusalReason, detail: str):
+        super().__init__(detail)
+        self.refusal_reason = reason
+
+
 def _format_refusal_error(reason: StartRefusal, detail: str | None) -> str:
     """Keep the typed refusal code and a bounded single-line detail message."""
     reason_text = str(reason)
@@ -688,6 +803,7 @@ def record_admission_refusal(
     *,
     hold: dict | None = None,
     detail: str | None = None,
+    refusal_reason: RefusalReason | None = None,
     admission: dict | None = None,
     trace: dict | None = None,
 ) -> None:
@@ -709,6 +825,8 @@ def record_admission_refusal(
         review_profile=metadata.get("review_profile"), review_risk=metadata.get("risk"),
         review_author_model=metadata.get("review_author_model"),
     )
+    if refusal_reason is not None and refusal_reason.bucket == reason:
+        record["refusal_reason"] = str(refusal_reason)
     record.update(_refusal_trace(trace, hold))
     for name in ("requested_at", "review_author_span"):
         if trace is not None and name in trace:

@@ -20,7 +20,7 @@ from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from functools import partial
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from lu_machinery import host_context, state_paths
 from lu_machinery.agent_runtime.failure_codes import PROVIDER_RETRY_DEADLINE_TIMEOUT
@@ -28,6 +28,9 @@ from lu_machinery.api.occupancy_sanitize import opaque_host_id
 from lu_machinery.common import json_depth
 from lu_machinery.common.repo_root import state_root
 from lu_machinery.secret_redactor import redact_text, redact_value
+
+if TYPE_CHECKING:
+    from lu_machinery.dispatcher.store import RefusalReason
 
 SCHEMA_VERSION = 1
 UNKNOWN_HOST_ID = "unknown"
@@ -482,6 +485,7 @@ STAGE_TIMES = ("requested_at", "admitted_at", "running_at", "provider_exited_at"
 DISPATCH_START_TIMES = ("requested_at", "worktree_reserved_at", "provider_started_at", "first_output_at")
 _SETTLEMENT_TIMES = tuple(dict.fromkeys((*STAGE_TIMES, *DISPATCH_START_TIMES)))
 CLAUDE_REQUEST_FIELDS = ("vendor_cost_usd", "claude_model_usage")
+REFUSAL_FIELDS = ("refusal_reason", "refusal_stage", "refusal_retryable")
 _CLAUDE_MODEL_FIELDS = {
     "canonical_model": "canonicalModel",
     "vendor_cost_usd": "costUSD",
@@ -535,7 +539,7 @@ _SETTLEMENT_OPTIONAL = ("never_started_reason", "agent", "model", "effort", "mod
                         "pinned_head", "trace_id", "span_id", *_SETTLEMENT_TIMES, "parent_task_id", "parent_run_nonce",
                         "delivery_prs", "opened_prs", "pr_source", "requested_task_id", "delegated_children",
                         "settle_cause", "timeout_code", "codex_exec_rejection_reasons", "review_author_span_id",
-                        *CLAUDE_REQUEST_FIELDS, "invalid_fields")
+                        *CLAUDE_REQUEST_FIELDS, *REFUSAL_FIELDS, "invalid_fields")
 # Required and optional members of each event type. A required member is present and never null; an optional
 # one may be absent or null.
 _SCHEMAS: dict[str, tuple[tuple[str, ...], tuple[str, ...]]] = {
@@ -572,6 +576,17 @@ def _start_refusals() -> frozenset[str]:
     return frozenset(StartRefusal)
 
 
+def refusal_diagnostic(source: Mapping[str, Any]) -> RefusalReason | None:
+    from lu_machinery.dispatcher.store import REFUSAL_REASONS_BY_CODE  # lazy-ok: the store emits settlements
+
+    code = source.get("refusal_reason")
+    if not isinstance(code, str) or (diagnostic := REFUSAL_REASONS_BY_CODE.get(code)) is None:
+        return None
+    if source.get("never_started_reason") == diagnostic.bucket and source.get("status") in ("failed", "rate_limited"):
+        return diagnostic
+    return None
+
+
 def validate_event(event: object) -> str | None:
     """None for a well-formed v2 event, else a typed refusal: only allowlisted keys with bounded values pass."""
     if not isinstance(event, dict):
@@ -593,7 +608,14 @@ def validate_event(event: object) -> str | None:
         name in event for name in CLAUDE_REQUEST_FIELDS
     ):
         return "claude_request_wrong_agent"
+    if any(name in event for name in REFUSAL_FIELDS):
+        diagnostic = refusal_diagnostic(event)
+        if (diagnostic is None or event.get("refusal_stage") != diagnostic.stage
+                or event.get("refusal_retryable") is not diagnostic.retryable):
+            return "bad_refusal_diagnostic"
     for name, value in event.items():
+        if name in REFUSAL_FIELDS:
+            continue  # validated as one consistent diagnostic above
         check = _EVENT_FIELD_CHECKS.get((event["event_type"], name), partial(_field_ok, name))
         if not (name in optional if value is None else check(value)):
             return f"bad_{name}"  # null only for this event type's optional members
@@ -693,7 +715,7 @@ def settlement_event(record: Mapping[str, Any], *, now: datetime | None = None,
     redacted = ({"parent_task_id", "parent_run_nonce", *(("trace_id",) if inherited_linkage(record) else ())}
                 if event["visibility"] == PUBLIC else set())
     for name in _OPTIONAL_FIELDS[:-1]:
-        if name in CLAUDE_REQUEST_FIELDS:
+        if name in CLAUDE_REQUEST_FIELDS or name in REFUSAL_FIELDS:
             continue
         if name in redacted:
             event[name] = None
@@ -733,6 +755,9 @@ def settlement_event(record: Mapping[str, Any], *, now: datetime | None = None,
             event["pr_source"] = None
     if invalid:
         event["invalid_fields"] = invalid
+    if (diagnostic := refusal_diagnostic(record)) is not None:
+        event.update(refusal_reason=diagnostic.value, refusal_stage=diagnostic.stage.value,
+                     refusal_retryable=diagnostic.retryable)
     if record.get("agent") == "claude":
         event.update(_claude_request_fields(record))
     if (host_id := run_host_id(record)) is not None:
