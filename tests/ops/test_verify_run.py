@@ -8,6 +8,7 @@ import json
 import os
 import sqlite3
 import subprocess
+import sys
 import threading
 import time
 import zipfile
@@ -1668,16 +1669,29 @@ def test_pages_query_specific_refresh_wait_and_ready_selector_through_adapter() 
 def test_pages_invalid_format_template_returns_typed_receipt(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
-    """Defect class: an invalid or oversized manifest format_template raises KeyError/ValueError/MemoryError or loses fact coordinates in the verify-run.v1 receipt."""
+    """Defect class: an invalid or out-of-bounds manifest format_template, unpaired surrogate coordinate, or early page metadata error crashes receipt output or loses known coordinates."""
     monkeypatch.setattr(verify_run, "joined_contracts", lambda: (["/machinery"], [], False))
+
+    # Boundary controls right at the project's width (64) and precision (32) limits are accepted.
+    for ok_template in ("{value:64}", "{value:.32f}"):
+        ok_doc = _load_fixture_manifest()
+        ok_pages = ok_doc["pages"]
+        assert isinstance(ok_pages, list)
+        for fact_entry in ok_pages[0]["facts"]:
+            if fact_entry["fact"] == "weekly_left":
+                fact_entry["format_template"] = ok_template
+        parsed_specs, _, _ = verify_pages.parse_manifest(ok_doc)
+        assert any(f.format_template == ok_template for f in parsed_specs[0].facts)
+
+    # Just-over-boundary width (65), precision (.33f), length (257), placeholder count (9), and syntax errors fail closed.
     bad_templates = (
         "{count}%",
         "{value.__class__}",
         "{value:bad}",
         "{value:{width}}",
-        "{value:99999999999}",
-        "{value:.9999999999f}",
-        "x" * 300,
+        "{value:65}",
+        "{value:.33f}",
+        "x" * 257,
         "{value}" * 9,
     )
     for idx, bad_template in enumerate(bad_templates):
@@ -1702,19 +1716,12 @@ def test_pages_invalid_format_template_returns_typed_receipt(
         assert check["fact"] == "weekly_left"
         assert check["target"] == "machinery:/machinery:pool:claude-a:weekly_left"
 
-    # Runtime value-dependent and direct-spec oversized format errors also fail closed at fact coordinates.
+    # Direct evaluator path enforces the same width (64/65) and precision (.32f/.33f) bounds and runtime format failures.
     base_spec = verify_pages.parse_manifest(_load_fixture_manifest())[0][0]
     weekly_fact = next(f for f in base_spec.facts if f.row == "pool:claude-a" and f.fact == "weekly_left")
-    for direct_template in ("{value:d}%", "{value:99999999999}", "{value:.9999999999f}"):
-        bad_runtime_spec = verify_pages.PageFactSpec(
-            application=base_spec.application,
-            page=base_spec.page,
-            template=base_spec.template,
-            ready_selector=base_spec.ready_selector,
-            facts=(dataclasses.replace(weekly_fact, format_template=direct_template),),
-            budgets=base_spec.budgets,
-        )
-        obs_float = verify_pages.ObservedPage(
+
+    def _make_float_obs(shown_text: str) -> verify_pages.ObservedPage:
+        return verify_pages.ObservedPage(
             page="/machinery",
             final_url="http://127.0.0.1:8765/machinery",
             document_status=200,
@@ -1732,8 +1739,31 @@ def test_pages_invalid_format_template_returns_typed_receipt(
                     phase="initial",
                 ),
             ),
-            initial_cells=(verify_pages.DomCellObservation(row_count=1, cell_count=1, visible=True, text="42.5%", dataset={}),),
+            initial_cells=(verify_pages.DomCellObservation(row_count=1, cell_count=1, visible=True, text=shown_text, dataset={}),),
             initial_settled=True,
+        )
+
+    for ok_direct, expected_text in (("{value:64}", f"{42.5:64}".strip()), ("{value:.32f}", f"{42.5:.32f}")):
+        ok_direct_spec = verify_pages.PageFactSpec(
+            application=base_spec.application,
+            page=base_spec.page,
+            template=base_spec.template,
+            ready_selector=base_spec.ready_selector,
+            facts=(dataclasses.replace(weekly_fact, format_template=ok_direct),),
+            budgets=base_spec.budgets,
+        )
+        ok_checks = verify_pages.evaluate_page(ok_direct_spec, _make_float_obs(expected_text))
+        assert len(ok_checks) == 1 and ok_checks[0]["ok"] is True, ok_checks
+
+    obs_float = _make_float_obs("42.5%")
+    for direct_template in ("{value:d}%", "{value:65}", "{value:.33f}"):
+        bad_runtime_spec = verify_pages.PageFactSpec(
+            application=base_spec.application,
+            page=base_spec.page,
+            template=base_spec.template,
+            ready_selector=base_spec.ready_selector,
+            facts=(dataclasses.replace(weekly_fact, format_template=direct_template),),
+            budgets=base_spec.budgets,
         )
         checks = verify_pages.evaluate_page(bad_runtime_spec, obs_float)
         assert len(checks) == 1
@@ -1743,6 +1773,61 @@ def test_pages_invalid_format_template_returns_typed_receipt(
         assert checks[0]["page"] == "/machinery"
         assert checks[0]["row"] == "pool:claude-a"
         assert checks[0]["fact"] == "weekly_left"
+
+    # Early page metadata error preserves known application and page coordinates (F22).
+    empty_ready_doc = _load_fixture_manifest()
+    empty_ready_doc["pages"][0]["ready_selector"] = ""
+    empty_ready_path = tmp_path / "empty_ready.json"
+    empty_ready_path.write_text(json.dumps(empty_ready_doc), encoding="utf-8")
+    empty_ready_res = verify_run.run(["pages"], base_url="http://127.0.0.1:8765", pages_manifest=empty_ready_path)
+    assert empty_ready_res["ok"] is False
+    er_check = empty_ready_res["areas"][0]["checks"][0]
+    assert er_check["reason_code"] == "invalid_manifest"
+    assert er_check["application"] == "machinery"
+    assert er_check["page"] == "/machinery"
+    assert er_check["row"] == "_setup"
+    assert er_check["fact"] == "_contract"
+
+    # CLI with an escaped unpaired surrogate in a fact row falls back only for the invalid coordinate and writes valid UTF-8 JSON to stdout and --receipt (F24).
+    surrogate_doc = _load_fixture_manifest()
+    for fact_entry in surrogate_doc["pages"][0]["facts"]:
+        if fact_entry["fact"] == "weekly_left":
+            fact_entry["row"] = "bad-\ud800-row"
+            fact_entry["format_template"] = "{count}%"
+    surrogate_manifest = tmp_path / "surrogate_manifest.json"
+    surrogate_manifest.write_text(json.dumps(surrogate_doc, ensure_ascii=True), encoding="utf-8")
+    receipt_path = tmp_path / "surrogate_receipt.json"
+    proc = subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "lu_machinery.ops.verify_run",
+            "--area",
+            "pages",
+            "--pages-manifest",
+            str(surrogate_manifest),
+            "--receipt",
+            str(receipt_path),
+        ],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        env={**os.environ, "PYTHONPATH": str(_REPO), "PYTHONIOENCODING": "utf-8"},
+        timeout=30,
+        check=False,
+    )
+    assert proc.returncode == 1, proc.stderr
+    stdout_doc = json.loads(proc.stdout)
+    file_doc = json.loads(receipt_path.read_text(encoding="utf-8"))
+    assert stdout_doc == file_doc
+    assert stdout_doc["schema_version"] == "verify-run.v1"
+    assert stdout_doc["ok"] is False
+    s_check = stdout_doc["areas"][0]["checks"][0]
+    assert s_check["reason_code"] == "invalid_manifest"
+    assert s_check["application"] == "machinery"
+    assert s_check["page"] == "/machinery"
+    assert s_check["row"] == "_setup"
+    assert s_check["fact"] == "weekly_left"
 
 
 def test_api_only_behavior_requests_and_budgets_remain_unchanged() -> None:

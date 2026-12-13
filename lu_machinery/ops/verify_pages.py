@@ -106,6 +106,22 @@ REASON_CODES = frozenset(
 )
 
 
+def _is_valid_utf8(text: str) -> bool:
+    try:
+        text.encode("utf-8")
+    except UnicodeEncodeError:
+        return False
+    return True
+
+
+def _safe_coord(value: Any, *, require_slash: bool = False) -> str | None:
+    if not isinstance(value, str) or not value.strip() or not _is_valid_utf8(value):
+        return None
+    if require_slash and not value.startswith("/"):
+        return None
+    return value
+
+
 class PageVerifyError(Exception):
     """Setup or contract failure with a closed ``reason_code`` and safe ``detail``."""
 
@@ -122,10 +138,10 @@ class PageVerifyError(Exception):
         super().__init__(detail)
         self.reason_code = reason_code if reason_code in REASON_CODES else "invalid_manifest"
         self.detail = detail
-        self.application = application
-        self.page = page
-        self.row = row
-        self.fact = fact
+        self.application = _safe_coord(application)
+        self.page = _safe_coord(page, require_slash=True)
+        self.row = _safe_coord(row)
+        self.fact = _safe_coord(fact)
 
 
 def _with_coords(
@@ -139,10 +155,10 @@ def _with_coords(
     return PageVerifyError(
         exc.reason_code,
         exc.detail,
-        application=exc.application or application,
-        page=exc.page or page,
-        row=exc.row or row,
-        fact=exc.fact or fact,
+        application=exc.application or _safe_coord(application),
+        page=exc.page or _safe_coord(page, require_slash=True),
+        row=exc.row or _safe_coord(row),
+        fact=exc.fact or _safe_coord(fact),
     )
 
 
@@ -596,14 +612,16 @@ def parse_manifest(
             raise PageVerifyError("invalid_manifest", "each page entry must be an object")
         app = entry.get("application")
         page = entry.get("page")
-        template = entry.get("template")
-        ready = entry.get("ready_selector")
-        if not all(isinstance(v, str) and v.strip() for v in (app, page, template, ready)):
-            raise PageVerifyError("invalid_manifest", "page entry requires application, page, template, ready_selector")
-        assert isinstance(app, str) and isinstance(page, str) and isinstance(template, str) and isinstance(ready, str)
-        if not page.startswith("/"):
-            raise PageVerifyError("invalid_manifest", "canonical page must start with /")
+        app_coord = _safe_coord(app)
+        page_coord = _safe_coord(page, require_slash=True)
         try:
+            template = entry.get("template")
+            ready = entry.get("ready_selector")
+            if not all(isinstance(v, str) and v.strip() and _is_valid_utf8(v) for v in (app, page, template, ready)):
+                raise PageVerifyError("invalid_manifest", "page entry requires application, page, template, ready_selector")
+            assert isinstance(app, str) and isinstance(page, str) and isinstance(template, str) and isinstance(ready, str)
+            if not page.startswith("/"):
+                raise PageVerifyError("invalid_manifest", "canonical page must start with /")
             page_budgets = _parse_budgets(entry.get("budgets"), required=False) if "budgets" in entry else None
             raw_facts = entry.get("facts")
             if not isinstance(raw_facts, list) or not raw_facts:
@@ -612,17 +630,16 @@ def parse_manifest(
             for rf in raw_facts:
                 if not isinstance(rf, Mapping):
                     raise PageVerifyError("invalid_manifest", "each fact must be an object")
-                raw_row = rf.get("row")
-                raw_fact = rf.get("fact")
-                row_coord = raw_row if isinstance(raw_row, str) and raw_row.strip() else None
-                fact_coord = raw_fact if isinstance(raw_fact, str) and raw_fact.strip() else None
+                row_coord = _safe_coord(rf.get("row"))
+                fact_coord = _safe_coord(rf.get("fact"))
                 try:
                     for key in ("row", "fact", "source_endpoint", "source_pointer", "row_selector", "cell_selector"):
-                        if not isinstance(rf.get(key), str) or not str(rf.get(key)).strip():
-                            raise PageVerifyError("invalid_manifest", f"fact requires non-empty {key}")
+                        raw_val = rf.get(key)
+                        if not isinstance(raw_val, str) or not raw_val.strip() or not _is_valid_utf8(raw_val):
+                            raise PageVerifyError("invalid_manifest", f"fact requires non-empty UTF-8 {key}")
                     vtype = str(rf.get("value_type", "text"))
                     if vtype not in _ALLOWED_VALUE_TYPES:
-                        raise PageVerifyError("invalid_manifest", f"unsupported fact value_type {vtype}")
+                        raise PageVerifyError("invalid_manifest", "unsupported fact value_type")
                     raw_enum = rf.get("enum_map", {})
                     if not isinstance(raw_enum, Mapping):
                         raise PageVerifyError("invalid_manifest", "fact.enum_map must be an object")
@@ -631,8 +648,8 @@ def parse_manifest(
                         raise PageVerifyError("invalid_manifest", "fact.expected_status must be an HTTP status integer")
                     fmt = rf.get("format_template")
                     if fmt is not None:
-                        if not isinstance(fmt, str):
-                            raise PageVerifyError("invalid_manifest", "fact.format_template must be a string")
+                        if not isinstance(fmt, str) or not _is_valid_utf8(fmt):
+                            raise PageVerifyError("invalid_manifest", "fact.format_template must be a valid UTF-8 string")
                         _validate_format_template(fmt, vtype)
                     facts.append(
                         FactExpectation(
@@ -651,7 +668,7 @@ def parse_manifest(
                         )
                     )
                 except PageVerifyError as exc:
-                    raise _with_coords(exc, application=app, page=page, row=row_coord, fact=fact_coord) from exc
+                    raise _with_coords(exc, application=app_coord, page=page_coord, row=row_coord, fact=fact_coord) from exc
             raw_fixtures = entry.get("source_fixtures", {})
             if not isinstance(raw_fixtures, Mapping):
                 raise PageVerifyError("invalid_manifest", "source_fixtures must be an object")
@@ -677,7 +694,7 @@ def parse_manifest(
                 )
             )
         except PageVerifyError as exc:
-            raise _with_coords(exc, application=app, page=page) from exc
+            raise _with_coords(exc, application=app_coord, page=page_coord) from exc
     raw_cov = document.get("coverage", {})
     if not isinstance(raw_cov, Mapping):
         raise PageVerifyError("invalid_manifest", "coverage must be an object")
@@ -687,18 +704,22 @@ def parse_manifest(
     raw_exp_pages = raw_cov.get("expected_product_pages", ["/"])
     raw_sel_pages = raw_cov.get("selected_pages", [])
     raw_exempt = raw_cov.get("exempt_pages", {})
-    if not isinstance(raw_exp_pages, list) or not all(isinstance(p, str) for p in raw_exp_pages):
-        raise PageVerifyError("invalid_manifest", "coverage.expected_product_pages must be a list of strings")
-    if not isinstance(raw_sel_pages, list) or not all(isinstance(p, str) for p in raw_sel_pages):
-        raise PageVerifyError("invalid_manifest", "coverage.selected_pages must be a list of strings")
+    raw_exp_app = raw_cov.get("expected_product_application", "product")
+    if not isinstance(raw_exp_app, str) or not raw_exp_app.strip() or not _is_valid_utf8(raw_exp_app):
+        raise PageVerifyError("invalid_manifest", "coverage.expected_product_application must be a valid UTF-8 string")
+    if not isinstance(raw_exp_pages, list) or not all(isinstance(p, str) and _is_valid_utf8(p) for p in raw_exp_pages):
+        raise PageVerifyError("invalid_manifest", "coverage.expected_product_pages must be a list of UTF-8 strings")
+    if not isinstance(raw_sel_pages, list) or not all(isinstance(p, str) and _is_valid_utf8(p) for p in raw_sel_pages):
+        raise PageVerifyError("invalid_manifest", "coverage.selected_pages must be a list of UTF-8 strings")
     if not isinstance(raw_exempt, Mapping) or not all(
-        isinstance(k, str) and isinstance(v, str) for k, v in raw_exempt.items()
+        isinstance(k, str) and _is_valid_utf8(k) and isinstance(v, str) and _is_valid_utf8(v)
+        for k, v in raw_exempt.items()
     ):
-        raise PageVerifyError("invalid_manifest", "coverage.exempt_pages must map page paths to strings")
+        raise PageVerifyError("invalid_manifest", "coverage.exempt_pages must map UTF-8 page paths to UTF-8 strings")
     policy = CoveragePolicy(
         mode=mode,
         expect_product=_require_bool(raw_cov, "expect_product", default=False, label="coverage"),
-        expected_product_application=str(raw_cov.get("expected_product_application", "product")),
+        expected_product_application=raw_exp_app,
         expected_product_pages=tuple(raw_exp_pages),
         selected_pages=tuple(raw_sel_pages),
         exempt_pages=MappingProxyType(dict(raw_exempt)),
