@@ -4,9 +4,13 @@
 from __future__ import annotations
 
 import argparse
+import http.client
 import json
 import os
+import re
+import subprocess
 import sys
+from collections import Counter
 from datetime import UTC, datetime
 from pathlib import Path
 
@@ -170,19 +174,99 @@ def _verify_cto_recall(args: argparse.Namespace, stream: str) -> None:
                 raise ValueError("CTO_CANARY_CRITICAL_ID_MISMATCH")
 
 
+def _check_cto_tracker() -> None:
+    """Only check uses exit 3 for a successful read with findings."""
+    from lu_machinery.common.github_client import loads_strict_json
+
+    cli = handoff_select._driver_state_cli()
+    if not cli:
+        raise ValueError("CTO_CANARY_TRACKER_UNVERIFIED")
+    try:
+        result = subprocess.run(
+            [cli, "check", "--lane", "cto", "--json"], capture_output=True,
+            timeout=handoff_select.DRIVER_STATE_TIMEOUT_SECONDS, check=False,
+        )
+        rows = loads_strict_json(result.stdout, max_depth=2)
+    except (OSError, ValueError, RecursionError, subprocess.TimeoutExpired) as exc:
+        raise ValueError("CTO_CANARY_TRACKER_UNVERIFIED") from exc
+    if not isinstance(rows, list) or result.returncode != (3 if rows else 0):
+        raise ValueError("CTO_CANARY_TRACKER_UNVERIFIED")
+
+    counts: Counter[str] = Counter()
+    for row in rows:
+        if (
+            not isinstance(row, dict) or row.keys() != {"id", "lane", "owner", "flag"}
+            or row["lane"] != "cto" or not isinstance(row["id"], str) or not re.fullmatch(r"C-[0-9]+", row["id"])
+            or (row["owner"] is not None and not isinstance(row["owner"], str))
+            or not isinstance(row["flag"], str) or not re.fullmatch(r"[A-Z_]+", row["flag"])
+        ):
+            raise ValueError("CTO_CANARY_TRACKER_UNVERIFIED")
+        counts[row["flag"]] += 1
+    if counts:
+        print("CTO tracker findings: " + ", ".join(f"{key}={counts[key]}" for key in sorted(counts)))
+        for row in rows:
+            print(json.dumps(row, sort_keys=True))
+    if counts.keys() - {"STALE", "OVERDUE"}:
+        raise ValueError("CTO_CANARY_TRACKER_UNVERIFIED")
+
+
+def _verify_cto_workers() -> None:
+    """Reconcile the hot inventory with exact live runs, never a cached active count."""
+    from lu_machinery import cto_safe_mode, driver_state
+    from lu_machinery.dispatcher import store
+    from lu_machinery.fleet.pr_identity import supervisor_liveness
+
+    try:
+        records = store.strict_task_inventory(include_archive=False)
+        for record in records:
+            if record["status"] in store.TERMINAL:
+                continue
+            initiator = record.get("initiator")
+            if not isinstance(initiator, str) or not initiator.strip():
+                raise ValueError("unattributed active task")
+            if not cto_safe_mode.is_cto_caller({}, initiator):
+                continue
+            task_id, nonce = record["task_id"], record["run_nonce"]
+            if (
+                record["status"] not in store.ACTIVE or record.get("settling_at") is not None
+                or record.get("finished_at") is not None
+                or type(record.get("pid")) is not int or record["pid"] <= 0
+                or not isinstance(nonce, str) or not re.fullmatch(r"[0-9a-f]{32}", nonce)
+                or supervisor_liveness(record) is not True
+            ):
+                raise ValueError("invalid active CTO task")
+            live = driver_state._fetch_monitor_task(task_id, run_nonce=nonce)
+            if not isinstance(live, dict) or live.get("alive") is not True:
+                raise ValueError("CTO task liveness unverified")
+            task = live.get("task")
+            if (
+                not isinstance(task, dict) or task.get("status") not in store.ACTIVE
+                or task.get("settling_at") is not None or task.get("finished_at") is not None
+                or any(task.get(key) != record[key] for key in ("task_id", "run_nonce", "initiator", "pid", "process_start"))
+            ):
+                raise ValueError("unconfirmed CTO task")
+    except (KeyError, OSError, RuntimeError, TypeError, ValueError, http.client.HTTPException) as exc:
+        raise ValueError("CTO_CANARY_WORKERS_UNVERIFIED") from exc
+
+
 def _score_cto(args: argparse.Namespace) -> int:
     failure: Exception | None = None
 
     def check_pass() -> int:
         nonlocal failure
         try:
+            from lu_machinery.orchestration.thread_handoff import _require_cto_native_identity
+
             _verify_cto_recall(args, args.stream)
-            cli = handoff_select._driver_state_cli()
-            if cli is None or handoff_select._read_driver_state(cli, "check", "--lane", "cto", "--json") != []:
-                raise ValueError("CTO_CANARY_TRACKER_UNVERIFIED")
+            try:
+                _require_cto_native_identity(_HOLDER_HARNESS, os.environ.get("CODEX_THREAD_ID", ""))
+            except ValueError as exc:
+                raise ValueError("CTO_CANARY_IDENTITY_UNVERIFIED") from exc
+            _check_cto_tracker()
+            _verify_cto_workers()
             if cmd_hydrate(args) != 0:
                 raise ValueError("CTO_CANARY_HYDRATION_BLOCKED")
-        except (KeyError, OSError, ValueError, TypeError) as exc:
+        except (KeyError, OSError, RuntimeError, ValueError, TypeError) as exc:
             failure = exc
             return 2
         return 0
@@ -248,7 +332,8 @@ def cmd_protocol(args: argparse.Namespace) -> int:
     if getattr(args, "state_lane", None) == "cto":
         print(
             f"CTO recall on {stream}: mint 10 anchors from the active DB handoff. "
-            "Continue only with 8/10 or better, exact IDs, an unchanged note, a clear tracker and allowed hydration. "
+            "Require 8/10 or better, exact IDs, unchanged note, verified native identity and live workers, "
+            "a fresh tracker check and allowed hydration. Only STALE and OVERDUE may remain as follow-up work. "
             "On FAIL-HANDOFF signal handback. The supervisor owns lease close."
         )
         return 0
