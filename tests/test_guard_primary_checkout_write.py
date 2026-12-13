@@ -3449,3 +3449,134 @@ def test_issue_2506_quoted_operand_boundaries_keep_primary_refusals(
     result = _bash(repo, command, cwd=repo)
     assert result.returncode == 2, result.stderr
     assert "unresolved_executable_word" in result.stderr
+
+
+@pytest.mark.parametrize(
+    "command_template",
+    [
+        pytest.param('"$EDITOR" "{parent}/dir?1/archive AGENTS.md"', id="standalone-parent-question-and-space"),
+        pytest.param('"$EDITOR" --output="{parent}/dir?1/archive AGENTS.md"', id="long-opt-parent-question-and-space"),
+        pytest.param('"$EDITOR" -o "{parent}/dir?1/archive AGENTS.md"', id="separate-short-opt-parent-question-and-space"),
+        pytest.param('"$EDITOR" -o"{parent}/dir?1/archive AGENTS.md"', id="attached-short-opt-parent-question-and-space"),
+        pytest.param('"$EDITOR" -o"{parent}/dir*1/archive AGENTS.md"', id="attached-short-opt-parent-asterisk-and-space"),
+        pytest.param('"$EDITOR" -o"{parent}/dir [1]/archive AGENTS.md"', id="attached-short-opt-parent-brackets-and-space"),
+        pytest.param('"$EDITOR" -o"{parent}/dir{{a,b}}/archive AGENTS.md"', id="attached-short-opt-parent-braces-and-space"),
+        pytest.param('"$EDITOR" -ab"{parent}/dir?1/archive AGENTS.md"', id="attached-multi-short-opt-parent-question-and-space"),
+        pytest.param('"$EDITOR" -o="{parent}/dir?1/archive AGENTS.md"', id="attached-short-opt-eq-parent-question-and-space"),
+    ],
+)
+def test_issue_2506_short_option_attached_and_separate_quoted_outside_paths_allowed(
+    repo: Path, command_template: str
+):
+    """Defect class: attached or separate short-option quoted outside paths with literal metacharacters lose quote metadata and are refused (#2506 F11)."""
+    command = command_template.format(parent=str(repo.parent))
+    result = _bash(repo, command, cwd=repo)
+    assert result.returncode == 0, result.stderr
+
+
+@pytest.mark.parametrize(
+    "command_template",
+    [
+        pytest.param('"$EDITOR" -o{parent}/mai?/archive', id="attached-short-opt-unquoted-glob-matching-primary"),
+        pytest.param('"$EDITOR" -o {parent}/mai?/archive', id="separate-short-opt-unquoted-glob-matching-primary"),
+        pytest.param(
+            '"$EDITOR" -o"{parent}/dir?1/archive {primary}/AGENTS.md"',
+            id="attached-short-opt-with-embedded-primary-path",
+        ),
+        pytest.param('"$EDITOR" -ab"{primary}/AGENTS.md"', id="attached-multi-short-opt-primary-path"),
+    ],
+)
+def test_issue_2506_short_option_unquoted_glob_and_embedded_primary_stay_refused(
+    repo: Path, command_template: str
+):
+    """Defect class: preserving quote metadata on short-option paths loosens refusal of unquoted globs or primary paths (#2506 F11)."""
+    command = command_template.format(parent=str(repo.parent), primary=str(repo))
+    result = _bash(repo, command, cwd=repo)
+    assert result.returncode == 2, result.stderr
+    assert "unresolved_executable_word" in result.stderr
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        pytest.param("$SH -c 'cd ../../../.. && echo x > AGENTS.md'", id="shell-c-cd-rel-redirect"),
+        pytest.param(
+            "$SH -c 'cd .. && cd .. && cd .. && cd .. && touch AGENTS.md'",
+            id="shell-c-chained-cd-dotdot-touch",
+        ),
+        pytest.param("$SH -eu -c 'tee ../../../../AGENTS.md'", id="shell-flags-before-c-rel-tee"),
+        pytest.param("$SH -o errexit -c 'rm ../../../../AGENTS.md'", id="shell-o-opt-before-c-rel-rm"),
+        pytest.param("$SH -c -- 'tee ../../../../AGENTS.md'", id="shell-c-double-dash-rel-tee"),
+        pytest.param("$SH -c'cd ../../../.. && touch AGENTS.md'", id="shell-attached-c-script"),
+        pytest.param("$SH --command='cd ../../../.. && touch AGENTS.md'", id="shell-long-command-eq"),
+        pytest.param("$SH -c 'git -C ../../../.. add AGENTS.md'", id="shell-c-nested-git-add"),
+        pytest.param("$SH -c 'cd ../../../.. && git add AGENTS.md'", id="shell-c-cd-then-git-add"),
+        pytest.param('$SH -c \'echo x > "$TARGET"\'', id="shell-c-unresolved-nested-target"),
+        pytest.param('$SH -c "$SCRIPT"', id="shell-c-unresolved-script-var"),
+        pytest.param("$SH -c 'echo x > \"unclosed'", id="shell-c-unparseable-script-fails-closed"),
+        pytest.param('$SH -c \'eval "$X"\'', id="shell-c-undecidable-nested-eval"),
+        pytest.param("$UNSET -c 'open(\"../../../../AGENTS.md\", \"w\")'", id="non-shell-c-rel-escape"),
+        pytest.param("$UNSET -e 'open(\"../../../../AGENTS.md\", \"w\")'", id="non-shell-e-rel-escape"),
+        pytest.param(
+            "E=eval; $E 'cd .. && cd .. && cd .. && cd .. && touch AGENTS.md'",
+            id="eval-style-no-c-chained-cd-touch",
+        ),
+        pytest.param(
+            "E=eval; $E 'echo x > ../../../../AGENTS.md'",
+            id="eval-style-no-c-rel-redirect",
+        ),
+    ],
+)
+def test_issue_2506_nested_command_strings_under_unresolved_exec_refused(repo: Path, command: str):
+    """Defect class: nested command strings under an unresolved executable bypass relative-target or fail-closed shell checks from a dispatch worktree (#2506 F12)."""
+    worktree = repo / ".worktrees/dispatch/claude/task-1"
+    result = _bash(repo, command, cwd=worktree)
+    assert result.returncode == 2, result.stderr
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        pytest.param("$SH -c 'echo ok > out.txt'", id="dispatch-nested-write"),
+        pytest.param("$SH -c 'echo ok > /tmp/out.txt'", id="outside-nested-write"),
+        pytest.param("$SH -c 'cat ../task-1/README.md'", id="dispatch-relative-readonly"),
+        pytest.param("$SH -c 'cd /tmp && cat /tmp/x'", id="outside-cd-readonly"),
+    ],
+)
+def test_issue_2506_nested_command_strings_benign_dispatch_controls_allowed(repo: Path, command: str):
+    """Defect class: nested command inspection under unresolved executables refuses benign dispatch-local or outside-checkout commands (#2506 F12)."""
+    worktree = repo / ".worktrees/dispatch/claude/task-1"
+    result = _bash(repo, command, cwd=worktree)
+    assert result.returncode == 0, result.stderr
+
+
+@pytest.mark.parametrize("quote_style", ["unquoted", "single", "double", "escaped", "var"])
+def test_issue_2506_literal_pua_marker_chars_preserved_without_rewriting(repo: Path, quote_style: str):
+    """Defect class: literal characters colliding with private-use parser markers (U+E000..U+E00E) are rewritten before containment checks (#2506 F13)."""
+    parent = str(repo.parent)
+
+    def _build_cmd(path_prefix: str, token: str, suffix: str) -> tuple[str, str]:
+        expected = f"{path_prefix}{token}{suffix}"
+        if quote_style == "unquoted":
+            return f"echo x > {expected}", expected
+        if quote_style == "single":
+            return f"echo x > '{expected}'", expected
+        if quote_style == "double":
+            return f'echo x > "{expected}"', expected
+        if quote_style == "escaped":
+            escaped = "".join(f"\\{ch}" for ch in token)
+            return f"echo x > {path_prefix}{escaped}{suffix}", expected
+        return f'F="{expected}"; echo x > "$F"', expected
+
+    # Verify parser fidelity for every formerly reserved PUA codepoint individually.
+    for codepoint in range(0xE000, 0xE00F):
+        cmd, expected = _build_cmd(f"{parent}/dir", chr(codepoint), "/out.txt")
+        targets = hook.bash_write_targets(cmd, cwd=str(repo), main_root=repo)
+        assert [str(t) for t in targets] == [expected], f"U+{codepoint:04X} rewritten in {quote_style}"
+
+    # Verify end-to-end hook containment with all 15 marker characters present together.
+    all_markers = "".join(chr(cp) for cp in range(0xE000, 0xE00F))
+    cmd_out, _ = _build_cmd(f"{parent}/dir", all_markers, "/out.txt")
+    cmd_pri, _ = _build_cmd(f"{repo}/file", all_markers, ".txt")
+    assert _bash(repo, cmd_out, cwd=repo).returncode == 0
+    assert _bash(repo, cmd_pri, cwd=repo).returncode == 2

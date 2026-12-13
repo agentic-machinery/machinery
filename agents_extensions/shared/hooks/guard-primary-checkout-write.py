@@ -576,33 +576,78 @@ def _refuse_nested_ansi_c_quoting(command: str, depth: int) -> None:
         raise _AnsiCQuotingRefused
 
 
-# Preserve literal expansion characters and redirect punctuation through shlex,
-# which otherwise strips quotes before redirect tokens can be distinguished from
-# argv words. Restore each sentinel in the expanded word (#8500, #8887).
-_LITERAL_SENTINELS = {"$": "", "`": "", "~": "", "=": "", "<": "", ">": "", "&": ""}
-# The ``$`` of an unquoted ANSI-C ``$'`` opener (#10633): the span stays
-# undecoded literal text, and ``_expand_word`` marks its value unknown there.
-_ANSI_C_OPENER = "\ue007"
-# A ``$`` inside double quotes: Bash still expands variables there without
-# word-splitting or globbing the resulting value (#2506).
-_QUOTED_DOLLAR = "\ue008"
-# Quote- or backslash-protected glob/brace metacharacters stay literal through
-# shlex and expansion so quoted paths with ``[...]``, ``*``, ``?``, or ``{...}``
-# are not misread as active shell patterns (#2506).
-_PATTERN_SENTINELS = {"*": "\ue009", "?": "\ue00a", "[": "\ue00b", "]": "\ue00c", "{": "\ue00d", "}": "\ue00e"}
-_MASK_PATTERN = str.maketrans(_PATTERN_SENTINELS)
-_UNMASK = str.maketrans(
-    {
-        **{v: k for k, v in _LITERAL_SENTINELS.items()},
-        **{v: k for k, v in _PATTERN_SENTINELS.items()},
-        _ANSI_C_OPENER: "$",
-        _QUOTED_DOLLAR: "$",
-    }
-)
-
 # Shared shell_shlex.split_operator_run separates punctuation runs before
 # this guard tracks scopes and redirections.
 _MAX_SHELL_DEPTH = 8
+_OP_CHARS = frozenset("();<>|&\n")
+
+
+class _RawToken(str):
+    """Pre-expansion Bash token carrying per-character quote metadata (#2506).
+
+    ``quote_state`` has one entry per character of the token string:
+    - ``""``: unquoted
+    - ``"'"``: single-quoted or backslash-escaped literal (never expands or globs)
+    - ``'"<n>'``: inside the n-th double-quoted span (``$`` and ````` still expand;
+      glob/brace/``~``/``=`` stay literal, and expansions do not cross span boundaries)
+    - ``"$'"``: unquoted ANSI-C ``$'`` opener ``$`` (marks the word unresolved)
+
+    ``is_operator`` is True only for tokens split from unquoted shell operator runs,
+    so quoted punctuation never acts as an operator and no private-use sentinel
+    characters ever rewrite literal input.
+    """
+
+    quote_state: tuple[str, ...]
+    is_operator: bool
+
+    def __new__(
+        cls,
+        text: str,
+        quote_state: tuple[str, ...] | None = None,
+        *,
+        is_operator: bool = False,
+    ) -> _RawToken:
+        tok = super().__new__(cls, text)
+        tok.quote_state = (("",) * len(text)) if quote_state is None else quote_state
+        tok.is_operator = is_operator
+        return tok
+
+    def slice_token(self, start: int, end: int | None = None) -> _RawToken:
+        return _RawToken(str(self)[start:end], self.quote_state[start:end], is_operator=False)
+
+
+def _token_quote_at(token: str, index: int) -> str:
+    if isinstance(token, _RawToken) and 0 <= index < len(token.quote_state):
+        return token.quote_state[index]
+    return ""
+
+
+def _is_expandable_quote(q: str) -> bool:
+    return q == "" or q.startswith('"')
+
+
+def _is_assignment_token(token: str) -> re.Match[str] | None:
+    match = _ASSIGN_RE.match(token)
+    if match is None:
+        return None
+    return match if _token_quote_at(token, match.end() - 1) == "" else None
+
+
+def _raw_pattern_view(token: str) -> str:
+    """Replace quoted characters with ``'a'`` so pattern regexes see only unquoted syntax."""
+    if isinstance(token, _RawToken):
+        return "".join("a" if q else ch for ch, q in zip(token, token.quote_state, strict=True))
+    return str(token)
+
+
+def _is_dynamic_token(token: str) -> bool:
+    """Whether a pre-expansion command word contains active expansion or pattern syntax."""
+    if isinstance(token, _RawToken):
+        for ch, q in zip(token, token.quote_state, strict=True):
+            if q == "$'" or (_is_expandable_quote(q) and ch in ("$", "`")):
+                return True
+        return _PATTERN_RE.search(_raw_pattern_view(token)) is not None
+    return _DYNAMIC_NAME_RE.search(token) is not None
 
 
 def _strip_shell_comments(command: str) -> str:
@@ -660,68 +705,6 @@ def _strip_shell_comments(command: str) -> str:
                 continue
             # Bash blanks are ASCII; keep # after redirects as a filename for the guard.
             word_start = char in " \t\n;&|()"
-        out.append(char)
-        i += 1
-    return "".join(out)
-
-
-def _mask_quoted_literals(command: str) -> str:
-    """Preserve quote- or backslash-protected expansion, redirect, and pattern characters.
-
-    Inside single quotes expansion and pattern characters are literal; inside double
-    quotes ``~``, ``=``, and pattern characters outside ``${...}`` are literal
-    (``$`` and backtick still expand). Redirect characters are literal inside either
-    quote style or after a backslash. An unquoted ``$'`` opener keeps its ``$`` as
-    ``_ANSI_C_OPENER``, so the span is never read as a ``$NAME`` reference to its
-    first characters (#10633).
-    """
-    out: list[str] = []
-    in_single = False
-    in_double = False
-    dq_param_depth = 0
-    i = 0
-    while i < len(command):
-        char = command[i]
-        if char == "\\" and not in_single and i + 1 < len(command):
-            following = command[i + 1]
-            if in_double:
-                if following in "$`<>&":
-                    out.append(_LITERAL_SENTINELS[following])
-                    i += 2
-                    continue
-                if following in '"\\':
-                    out.extend((char, following))
-                    i += 2
-                    continue
-                # Inside double quotes, backslash before any other character is literal;
-                # keep it and let the next iteration mask ``following`` as double-quoted.
-                out.append(char)
-                i += 1
-                continue
-            if following in "$`<>&~=":
-                out.append(_LITERAL_SENTINELS[following])
-            elif following in _PATTERN_SENTINELS:
-                out.append(_PATTERN_SENTINELS[following])
-            else:
-                out.extend((char, following))
-            i += 2
-            continue
-        if char == "'" and not in_double:
-            in_single = not in_single
-        elif char == '"' and not in_single:
-            in_double = not in_double
-        elif char == "$" and not in_single and not in_double and command.startswith("'", i + 1):
-            char = _ANSI_C_OPENER
-        elif char == "$" and in_double:
-            char = _QUOTED_DOLLAR
-        elif in_double and char == "{" and (dq_param_depth > 0 or (out and out[-1] == _QUOTED_DOLLAR)):
-            dq_param_depth += 1
-        elif in_double and dq_param_depth > 0 and char == "}":
-            dq_param_depth -= 1
-        elif char in _LITERAL_SENTINELS and (in_single or (in_double and char in "~=<>&")):
-            char = _LITERAL_SENTINELS[char]
-        elif char in _PATTERN_SENTINELS and (in_single or (in_double and dq_param_depth == 0)):
-            char = _PATTERN_SENTINELS[char]
         out.append(char)
         i += 1
     return "".join(out)
@@ -855,42 +838,120 @@ def _split_guard_operators(token: str) -> list[str]:
     return merged
 
 
-def _tokenize(command: str) -> list[str]:
+def _lex_shell_tokens(command: str) -> list[_RawToken]:
+    """Split ``command`` into quote-aware tokens without rewriting literal characters."""
+    tokens: list[_RawToken] = []
+    chars: list[str] = []
+    states: list[str] = []
+    in_word = False
+    dq_span = 0
+    i = 0
+    length = len(command)
+
+    def flush_word() -> None:
+        nonlocal in_word
+        if in_word:
+            tokens.append(_RawToken("".join(chars), tuple(states), is_operator=False))
+            chars.clear()
+            states.clear()
+            in_word = False
+
+    while i < length:
+        char = command[i]
+        if char in " \t":
+            flush_word()
+            i += 1
+            continue
+        if char in _OP_CHARS:
+            flush_word()
+            start = i
+            while i < length and command[i] in _OP_CHARS:
+                i += 1
+            for op in _split_guard_operators(command[start:i]):
+                tokens.append(_RawToken(op, ("",) * len(op), is_operator=True))
+            continue
+        in_word = True
+        if char == "\\":
+            if i + 1 >= length:
+                raise ValueError("No escaped character")
+            chars.append(command[i + 1])
+            states.append("'")
+            i += 2
+            continue
+        if char == "'":
+            i += 1
+            while i < length and command[i] != "'":
+                chars.append(command[i])
+                states.append("'")
+                i += 1
+            if i >= length:
+                raise ValueError("No closing quotation")
+            i += 1
+            continue
+        if char == '"':
+            dq_span += 1
+            dq_tag = f'"{dq_span}'
+            i += 1
+            while i < length and command[i] != '"':
+                if command[i] == "\\":
+                    if i + 1 >= length:
+                        raise ValueError("No closing quotation")
+                    following = command[i + 1]
+                    if following in '$`"\\':
+                        chars.append(following)
+                        states.append("'")
+                        i += 2
+                        continue
+                    # In Bash, backslash before any other character inside double quotes is literal.
+                    chars.append("\\")
+                    states.append(dq_tag)
+                    i += 1
+                    continue
+                chars.append(command[i])
+                states.append(dq_tag)
+                i += 1
+            if i >= length:
+                raise ValueError("No closing quotation")
+            i += 1
+            continue
+        if char == "$" and i + 1 < length and command[i + 1] == "'":
+            end = _shell_shlex.scan_ansi_c_body(command, i + 2)
+            if end is None:
+                raise ValueError("No closing quotation")
+            body = command[i + 2 : end - 1]
+            chars.append("$")
+            states.append("$'")
+            chars.extend(body)
+            states.extend(["'"] * len(body))
+            i = end
+            continue
+        chars.append(char)
+        states.append("")
+        i += 1
+    flush_word()
+    return tokens
+
+
+def _tokenize(command: str) -> list[_RawToken]:
     """Quote-aware tokens with redirection/control operators kept separate.
 
-    ``punctuation_chars`` makes shlex split ``();<>|&`` runs into their own
-    tokens while still respecting quotes, so ``echo a>b`` yields
-    ``['echo','a','>','b']`` but ``echo "a>b"`` keeps ``a>b`` intact — the whole
-    reason this is Python and not a grep. Heredoc bodies are stripped first:
-    document text carries no write targets (#4538). Quote-protected expansion
-    characters come back masked (see ``_mask_quoted_literals``); only
-    ``_expand_word`` turns tokens into the text the guard classifies.
+    Splits unquoted ``();<>|&\\n`` runs into their own operator tokens while
+    preserving per-character quote metadata on ``_RawToken`` without rewriting
+    literal characters. Heredoc bodies are stripped first: document text carries
+    no write targets (#4538).
     """
     try:
-        lexer = shlex.shlex(
-            _mask_quoted_literals(
-                normalize_io_descriptors(
-                    _normalize_quoted_command_substitutions(
-                        _normalize_backtick_substitutions(_preprocess_write_guard_command(command))
-                    )
-                )
-            ),
-            posix=True,
-            punctuation_chars="();<>|&\n",
+        prepared = normalize_io_descriptors(
+            _normalize_quoted_command_substitutions(
+                _normalize_backtick_substitutions(_preprocess_write_guard_command(command))
+            )
         )
-        lexer.whitespace_split = True
-        # Keep newline out of whitespace so shlex returns it as a control
-        # operator. Otherwise adjacent lines collapse into one segment: a later
-        # command's option (for example `find -print`) can be mistaken for an
-        # earlier `sed` invocation's `-i` flag and produce bogus write targets.
-        lexer.whitespace = " \t"
-        lexer.commenters = ""
-        return [part for token in lexer for part in _split_guard_operators(token)]
+        return _lex_shell_tokens(prepared)
     except RecursionError:
         # A nested executable form cannot be proven harmless after this limit.
-        return ["tee", "$__UNDECIDABLE_SHELL_PARSE__"]
+        return [_RawToken("tee"), _RawToken("$__UNDECIDABLE_SHELL_PARSE__")]
     except ValueError:
-        return ["tee", "$__UNDECIDABLE_SHELL_PARSE__"]
+        return [_RawToken("tee"), _RawToken("$__UNDECIDABLE_SHELL_PARSE__")]
 
 
 # ---------------------------------------------------------------------------
@@ -905,17 +966,12 @@ def _tokenize(command: str) -> list[str]:
 # still decides every expanded path, and a resolved executable still goes through the writer checks.
 _INHERITED_VARIABLES = ("HOME", "TMPDIR", "LU_TASK_SCRATCH", "LU_PYTHON", "LEARN_UKRAINIAN_PYTHON")
 _VAR_REF_RE = re.compile(r"\$(?:([A-Za-z_][A-Za-z0-9_]*)|\{([A-Za-z_][A-Za-z0-9_]*)\})")
-# Matches ``$NAME`` / ``${NAME}`` in masked tokens, including double-quoted ``_QUOTED_DOLLAR``.
-_TOKEN_VAR_REF_RE = re.compile(rf"[\${_QUOTED_DOLLAR}](?:([A-Za-z_][A-Za-z0-9_]*)|\{{([A-Za-z_][A-Za-z0-9_]*)\}})")
 # ``NAME=``, ``NAME+=`` and ``NAME[i]=`` (group 2 subscript, group 3 ``+``).
 _ASSIGN_RE = re.compile(r"([A-Za-z_][A-Za-z0-9_]*)(\[[^\]]*\])?(\+?)=", re.DOTALL)
 # The identifier a token starts with when an operator or the end follows it.
 _LEADING_NAME_RE = re.compile(r"([A-Za-z_][A-Za-z0-9_]*)(?=$|[ \t\n=+\[\-*/%<>^|&!,:])")
-_MASKED_EQ = _LITERAL_SENTINELS["="]
-# ``${NAME=x}`` / ``${NAME:=x}`` (including masked ``=`` inside double quotes) assign as a side effect of expanding.
-_ASSIGNING_EXPANSION_RE = re.compile(
-    rf"[\${_QUOTED_DOLLAR}]\{{([A-Za-z_][A-Za-z0-9_]*)(?:\[[^\]]*\])?:?[={_MASKED_EQ}]"
-)
+# ``${NAME=x}`` / ``${NAME:=x}`` assign as a side effect of expanding (unquoted or double-quoted).
+_ASSIGNING_EXPANSION_RE = re.compile(r"\$\{([A-Za-z_][A-Za-z0-9_]*)(?:\[[^\]]*\])?:?=")
 _WHITESPACE_RE = re.compile(r"[ \t\n]")
 
 # Builtins whose ``NAME=value`` operands assign in the current shell.
@@ -1033,77 +1089,92 @@ Lookup = Callable[[str], Optional[str]]  # noqa: UP045 - Python 3.9 parser
 
 
 def _expand_word(token: str, lookup: Lookup, quoted_lookup: Lookup | None = None) -> ShellWord:
-    """Expand ``~``, ``$NAME`` and ``${NAME}`` in one masked token.
+    """Expand ``~``, ``$NAME`` and ``${NAME}`` in one quote-aware token.
 
     ``lookup`` returns a variable's known value or ``None`` for unquoted
     expansions; ``quoted_lookup`` (when provided) resolves double-quoted
-    expansions (``_QUOTED_DOLLAR``) without rejecting whitespace. Anything else
+    expansions without rejecting whitespace or activating globs. Anything else
     that expands — ``$(...)``, backticks, ``${NAME:-x}``, positional/special
     parameters, a name without a known value, an undecoded ANSI-C ``$'...'``
     span — stops the expansion there and marks the word unresolved at that
-    offset.
+    offset. Literal characters are never rewritten.
     """
-    raw = token.translate(_UNMASK)
-    shell_redirect = token in _REDIRECT_OPS
+    raw = str(token)
+    is_raw = isinstance(token, _RawToken)
+    qstates = token.quote_state if is_raw else ("",) * len(raw)
+    shell_redirect = (token.is_operator if is_raw else True) and raw in _REDIRECT_OPS
     out: list[str] = []
+    pat: list[str] = []
     i = 0
-    if token.startswith("~"):
-        end = token.find("/")
-        end = len(token) if end < 0 else end
-        user = token[1:end]
-        if not user:
-            home = lookup("HOME")
-            if home is None:
-                return ShellWord(
-                    raw,
-                    0,
-                    raw,
-                    shell_redirect=shell_redirect,
-                    active_pattern=_PATTERN_RE.search(token) is not None,
-                    active_path_glob=_PATH_GLOB_RE.search(token) is not None,
-                )
-            out.append(home.translate(_MASK_PATTERN))
-            i = end
-        elif re.fullmatch(r"[A-Za-z0-9._-]+", user):
-            home = os.path.expanduser(token[:end])
-            if home != token[:end]:  # unknown user: bash keeps ~user literal
-                out.append(home.translate(_MASK_PATTERN))
+    if raw.startswith("~") and qstates[0] == "":
+        end = raw.find("/")
+        end = len(raw) if end < 0 else end
+        if all(q == "" for q in qstates[:end]):
+            user = raw[1:end]
+            if not user:
+                home = lookup("HOME")
+                if home is None:
+                    rem_pat = "".join("a" if q else ch for ch, q in zip(raw, qstates, strict=True))
+                    return ShellWord(
+                        raw,
+                        0,
+                        raw,
+                        shell_redirect=shell_redirect,
+                        active_pattern=_PATTERN_RE.search(rem_pat) is not None,
+                        active_path_glob=_PATH_GLOB_RE.search(rem_pat) is not None,
+                    )
+                out.append(home)
+                pat.append("a" * len(home))
                 i = end
-    while i < len(token):
-        char = token[i]
-        if char in ("$", _QUOTED_DOLLAR, "`", _ANSI_C_OPENER):
-            if char in ("$", _QUOTED_DOLLAR):
-                match = _TOKEN_VAR_REF_RE.match(token, i)
-                active_lookup = quoted_lookup if (char == _QUOTED_DOLLAR and quoted_lookup is not None) else lookup
+            elif re.fullmatch(r"[A-Za-z0-9._-]+", user):
+                home = os.path.expanduser(raw[:end])
+                if home != raw[:end]:  # unknown user: bash keeps ~user literal
+                    out.append(home)
+                    pat.append("a" * len(home))
+                    i = end
+    while i < len(raw):
+        char = raw[i]
+        q = qstates[i]
+        if q == "$'" or (_is_expandable_quote(q) and char in ("$", "`")):
+            if _is_expandable_quote(q) and char == "$":
+                q_end = i + 1
+                while q_end < len(raw) and qstates[q_end] == q:
+                    q_end += 1
+                match = _VAR_REF_RE.match(raw, i, q_end)
+                active_lookup = quoted_lookup if (q.startswith('"') and quoted_lookup is not None) else lookup
                 value = active_lookup(match.group(1) or match.group(2)) if match else None
             else:
                 match = None
                 value = None
             if match is None or value is None:
-                masked_prefix = "".join(out)
-                prefix = masked_prefix.translate(_UNMASK)
-                masked_all = masked_prefix + token[i:]
+                prefix = "".join(out)
+                rem_pat = "".join(pat) + "".join(
+                    "a" if rq else rch for rch, rq in zip(raw[i:], qstates[i:], strict=True)
+                )
                 return ShellWord(
-                    prefix + token[i:].translate(_UNMASK),
+                    prefix + raw[i:],
                     len(prefix),
                     raw,
                     shell_redirect=shell_redirect,
-                    active_pattern=_PATTERN_RE.search(masked_all) is not None,
-                    active_path_glob=_PATH_GLOB_RE.search(masked_all) is not None,
+                    active_pattern=_PATTERN_RE.search(rem_pat) is not None,
+                    active_path_glob=_PATH_GLOB_RE.search(rem_pat) is not None,
                 )
-            out.append(value.translate(_MASK_PATTERN) if char == _QUOTED_DOLLAR else value)
+            out.append(value)
+            pat.append("a" * len(value) if q.startswith('"') else value)
             i = match.end()
             continue
         out.append(char)
+        pat.append("a" if q else char)
         i += 1
-    masked = "".join(out)
+    text = "".join(out)
+    pat_view = "".join(pat)
     return ShellWord(
-        masked.translate(_UNMASK),
+        text,
         None,
         raw,
         shell_redirect=shell_redirect,
-        active_pattern=_PATTERN_RE.search(masked) is not None,
-        active_path_glob=_PATH_GLOB_RE.search(masked) is not None,
+        active_pattern=_PATTERN_RE.search(pat_view) is not None,
+        active_path_glob=_PATH_GLOB_RE.search(pat_view) is not None,
     )
 
 
@@ -1188,12 +1259,15 @@ class _Expander:
             self.tainted.add(name)
 
     def _assign(self, token: str, *, unconditional: bool) -> None:
-        match = _ASSIGN_RE.match(token)
+        match = _is_assignment_token(token)
+        if match is None:
+            return
         name = match.group(1)
         if match.group(2) or match.group(3) or not unconditional or self.ifs_changed:
             self._forget(name)
             return
-        word = self._expand(token[match.end() :])
+        rhs = token.slice_token(match.end()) if isinstance(token, _RawToken) else token[match.end() :]
+        word = self._expand(rhs)
         if word.unresolved_at is not None:
             self._forget(name)
             return
@@ -1205,13 +1279,14 @@ class _Expander:
 
     def _forget_leading_names(self, tokens: list[str]) -> None:
         for tok in tokens:
-            match = _LEADING_NAME_RE.match(tok.translate(_UNMASK))
+            match = _LEADING_NAME_RE.match(tok)
             if match:
                 self._forget(match.group(1))
 
     def _expand(self, token: str, *, eval_arg: bool = False) -> ShellWord:
         for match in _ASSIGNING_EXPANSION_RE.finditer(token):
-            self._forget(match.group(1))
+            if _is_expandable_quote(_token_quote_at(token, match.start())):
+                self._forget(match.group(1))
         # A quoted command string may contain spaces. Other uses of such a
         # binding are undecidable because unquoted expansion may word-split.
         lookup = (
@@ -1224,7 +1299,9 @@ class _Expander:
         word = _expand_word(token, lookup, quoted_lookup=self._lookup)
         if not eval_arg and word.unresolved_at is not None:
             var_match = _VAR_REF_RE.fullmatch(token)
-            if var_match is not None:
+            if var_match is not None and (
+                not isinstance(token, _RawToken) or all(q == "" for q in token.quote_state)
+            ):
                 raw_value = self._lookup(var_match.group(1) or var_match.group(2))
                 if raw_value is not None and _WHITESPACE_RE.search(raw_value):
                     word.split_value = raw_value
@@ -1308,7 +1385,7 @@ class _Expander:
             not self.frames and not self.poisoned and prev_op in _STATEMENT_START and next_op in _STATEMENT_END
         )
         lead = 0
-        while lead < len(body) and _ASSIGN_RE.match(body[lead]):
+        while lead < len(body) and _is_assignment_token(body[lead]):
             lead += 1
         if lead == len(body):
             if self.timed:
@@ -1339,7 +1416,7 @@ class _Expander:
     def _command_effects(self, body: list[str], words: list[ShellWord], *, unconditional: bool) -> None:
         cmd, idx = _command_word(body)
         args = body[idx + 1 :]
-        if idx < len(body) and _DYNAMIC_NAME_RE.search(body[idx]):
+        if idx < len(body) and _is_dynamic_token(body[idx]):
             expanded = words[idx] if idx < len(words) else None
             if (
                 expanded is not None
@@ -1363,7 +1440,7 @@ class _Expander:
                 self._opaque()  # namerefs alias an arbitrary variable
                 return
             for tok in args:
-                if _ASSIGN_RE.match(tok):
+                if _is_assignment_token(tok):
                     self._assign(tok, unconditional=unconditional and cmd in _BINDING_DECLARATIONS)
                     continue
                 # A computed operand (``"$N=value"``) binds the name it expands to; an unknown
@@ -1383,8 +1460,8 @@ class _Expander:
         segments: list[ShellSegment] = []
         current: list[str] = []
         prev_op = ""
-        for tok in [*self.tokens, ";"]:
-            if tok not in _CONTROL_OPS:
+        for tok in [*self.tokens, _RawToken(";", ("",), is_operator=True)]:
+            if not ((not isinstance(tok, _RawToken) or tok.is_operator) and tok in _CONTROL_OPS):
                 current.append(tok)
                 continue
             if current:
@@ -1396,7 +1473,10 @@ class _Expander:
                     and bool(self.frames)
                     and self.frames[-1] == "case:pattern"
                     and bool(current)
-                    and not current[-1].endswith(("$", _QUOTED_DOLLAR))
+                    and not (
+                        current[-1].endswith("$")
+                        and _is_expandable_quote(_token_quote_at(current[-1], len(current[-1]) - 1))
+                    )
                 )
                 if words:
                     scope = tuple(int(frame.split(":", 1)[1]) for frame in self.frames if frame.startswith("paren:"))
@@ -1586,8 +1666,8 @@ _PATH_WRAPPERS = frozenset({"env", "nice", "nohup", "stdbuf", "sudo", "time", "t
 # A pathname pattern (``*``, ``?``, ``[...]``) or a brace expansion (``{a,b}``, ``{1..3}``).
 _PATTERN_RE = re.compile(r"[*?]|\[[^\]]*\]|\{[^}]*(?:,|\.\.)[^}]*\}")
 _PATH_GLOB_RE = re.compile(r"[*?\[\]{}]")
-# A raw (unexpanded) command word whose name the expansion decides.
-_DYNAMIC_NAME_RE = re.compile(rf"[\${_QUOTED_DOLLAR}`*?]|\[[^\]]*\]|\{{[^}}]*(?:,|\.\.)[^}}]*\}}")
+# A raw (unexpanded) command word whose name the expansion decides (fallback for plain str).
+_DYNAMIC_NAME_RE = re.compile(r"[$`*?]|\[[^\]]*\]|\{[^}]*(?:,|\.\.)[^}]*\}")
 
 
 def _has_active_pattern(word: str) -> bool:
@@ -2582,9 +2662,13 @@ def _trap_coproc_script(segment: list[str]) -> str | None:
         action = args[0]
         if getattr(action, "unresolved_at", None) is not None or action.startswith("-"):
             raise ShellPreprocessLimit("trap action cannot be read safely")
-        # The action inherits future shell bindings, including HOME. Quoted
-        # literal dollars/tildes are masked by the existing tokenizer.
-        if any("$" in word or _QUOTED_DOLLAR in word or "~" in word or "`" in word for word in _tokenize(str(action))):
+        # The action inherits future shell bindings, including HOME. Quote metadata
+        # on ``_RawToken`` distinguishes active expansions from literal characters.
+        if any(
+            q == "$'" or (_is_expandable_quote(q) and ch in "$`") or (q == "" and ch == "~")
+            for word in _tokenize(str(action))
+            for ch, q in zip(word, word.quote_state, strict=True)
+        ):
             raise ShellPreprocessLimit("deferred trap expansion cannot be read safely")
         # Cwd is deliberately unknown when this script is walked: a trap runs
         # later, after arbitrary cwd changes. Absolute targets remain decidable.
@@ -2644,9 +2728,82 @@ def _unresolved_exec_token(segment: list[str]) -> str | None:
     return None
 
 
-# Absolute paths embedded inside option values or quoted script arguments passed
-# to an unresolved executable word (#2506).
+# Absolute and parent-traversing relative paths embedded inside option values
+# or quoted script arguments passed to an unresolved executable word (#2506).
 _EMBEDDED_ABS_PATH_RE = re.compile(r"""(?:^|[\s=>"'(\[{,;:]|-[A-Za-z]+)(/[^\s"'`)\]},;]+)""")
+_EMBEDDED_REL_PATH_RE = re.compile(r"""(?:^|[\s=>"'(\[{,;:]|-[A-Za-z]+)(\.\.(?:/[^\s"'`)\]},;]*)+)""")
+_NESTED_SHELL_OPS_RE = re.compile(r"(?:&&|\|\||[;|><`\n]|\$\()")
+_NESTED_SHELL_CMD_PREFIX_RE = re.compile(
+    r"^(?:cd|pushd|git|eval|sh|bash|zsh|dash|tee|rm|mv|cp|touch|sed|perl|chmod|chown|dd|find|xargs|env|exec|command)\s"
+)
+
+
+def _nested_command_scripts(args: list[str]) -> list[str]:
+    """Arguments to an unresolved executable that may carry nested shell source (#2506)."""
+    scripts: list[str] = []
+    seen: set[int] = set()
+
+    def add(value: str) -> None:
+        if id(value) not in seen and str(value):
+            seen.add(id(value))
+            scripts.append(value)
+
+    shell_script = _shell_command_script(args)
+    if shell_script is not None:
+        add(shell_script)
+    i = 0
+    options_done = False
+    while i < len(args):
+        arg = args[i]
+        text = str(arg)
+        if not options_done and text == "--":
+            options_done = True
+            i += 1
+            continue
+        if not options_done and text.startswith("-"):
+            if text in {"--command", "--eval", "-e"} and i + 1 < len(args):
+                add(args[i + 1])
+                i += 2
+                continue
+            if text.startswith(("--command=", "--eval=")):
+                eq = text.index("=")
+                add(arg.tail(eq + 1) if isinstance(arg, ShellWord) else text[eq + 1 :])
+            elif text.startswith(("-c", "-e")) and len(text) > 2 and not text[1:].isalpha():
+                add(arg.tail(2) if isinstance(arg, ShellWord) else text[2:])
+            i += 1
+            continue
+        if not text.startswith("/") and (
+            _NESTED_SHELL_OPS_RE.search(text) is not None or _NESTED_SHELL_CMD_PREFIX_RE.match(text) is not None
+        ):
+            add(arg)
+        i += 1
+    return scripts
+
+
+def _unresolved_exec_nested_targets(
+    exec_args: list[str],
+    exec_token: str,
+    *,
+    cwd: str | None,
+    main_root: Path | None,
+    depth: int,
+    uv_env: str | None,
+) -> list[ShellWord]:
+    """Inspect nested command scripts passed to an unresolved executable (#2506)."""
+    nested_targets: list[ShellWord] = []
+    for script in _nested_command_scripts(exec_args):
+        if getattr(script, "unresolved_at", None) is not None:
+            unknown = ShellWord("dynamic shell script")
+            unknown.decision_reason = "undecidable_shell_script_target"
+            unknown.unresolved_executable = exec_token
+            nested_targets.append(unknown)
+            continue
+        for target in bash_write_targets(str(script), cwd=cwd, main_root=main_root, depth=depth + 1, uv_env=uv_env):
+            word = target if isinstance(target, ShellWord) else ShellWord(str(target))
+            if word.unresolved_executable is None:
+                word.unresolved_executable = exec_token
+            nested_targets.append(word)
+    return nested_targets
 
 
 def _unresolved_exec_args(args: list[str], exec_token: str) -> list[ShellWord]:
@@ -2681,17 +2838,21 @@ def _unresolved_exec_args(args: list[str], exec_token: str) -> list[ShellWord]:
             if getattr(arg, "unresolved_at", None) is not None:
                 raw_candidates.append(arg)
             else:
-                for match in _EMBEDDED_ABS_PATH_RE.finditer(text):
-                    raw_candidates.append(ShellWord(match.group(1), None, getattr(arg, "raw", text)))
-                rel_match = re.match(r"-[A-Za-z]+(\.{1,2}/.+)", text)
-                if rel_match:
+                attached_abs = re.match(r"-[A-Za-z0-9]+=?(/.*)", text, re.DOTALL)
+                if attached_abs:
                     raw_candidates.append(
-                        arg.tail(rel_match.start(1)) if isinstance(arg, ShellWord) else rel_match.group(1)
+                        arg.tail(attached_abs.start(1)) if isinstance(arg, ShellWord) else attached_abs.group(1)
                     )
-                if len(text) > 2:
-                    raw_candidates.append(arg.tail(2) if isinstance(arg, ShellWord) else text[2:])
-                    if len(text) > 3 and text[1:3].isalpha():
-                        raw_candidates.append(arg.tail(3) if isinstance(arg, ShellWord) else text[3:])
+                else:
+                    rel_match = re.match(r"-[A-Za-z]+(\.{1,2}/.+)", text)
+                    if rel_match:
+                        raw_candidates.append(
+                            arg.tail(rel_match.start(1)) if isinstance(arg, ShellWord) else rel_match.group(1)
+                        )
+                    if len(text) > 2:
+                        raw_candidates.append(arg.tail(2) if isinstance(arg, ShellWord) else text[2:])
+                        if len(text) > 3 and text[1:3].isalpha():
+                            raw_candidates.append(arg.tail(3) if isinstance(arg, ShellWord) else text[3:])
     out: list[ShellWord] = []
     for candidate in raw_candidates:
         words: list[str] = [candidate]
@@ -2707,6 +2868,14 @@ def _unresolved_exec_args(args: list[str], exec_token: str) -> list[ShellWord]:
                     getattr(candidate, "raw", cand_text),
                     active_pattern=cand_active_pattern if at_start else None,
                     active_path_glob=cand_active_glob if at_start else None,
+                )
+            )
+        for match in _EMBEDDED_REL_PATH_RE.finditer(cand_text):
+            words.append(
+                ShellWord(
+                    match.group(1),
+                    0 if getattr(candidate, "unresolved_at", None) is not None else None,
+                    getattr(candidate, "raw", cand_text),
                 )
             )
         for item in words:
@@ -2792,6 +2961,11 @@ def _writer_targets(
             if len(split_parts) > 1:
                 exec_args = [*split_parts[1:], *exec_args]
         targets.extend(_unresolved_exec_args(exec_args, exec_token))
+        targets.extend(
+            _unresolved_exec_nested_targets(
+                exec_args, exec_token, cwd=cwd, main_root=main_root, depth=depth, uv_env=uv_env
+            )
+        )
     elif cmd == "tar" and idx == 0 and tar_environment_fixed and _tar_lists_only(segment[1:]):
         pass  # List mode reads the archive and writes nothing; -x/-c/-r/-u/-A stay below.
     elif cmd in _LONG_TAIL_WRITERS:
@@ -3152,6 +3326,16 @@ def bash_write_targets(
                     elif target.base is None and target.decision_reason is None:
                         target.base = outer_cwd
                     segment_targets.append(target)
+                segment_targets.extend(
+                    _unresolved_exec_nested_targets(
+                        tail_argv,
+                        pending[1],
+                        cwd=outer_cwd,
+                        main_root=main_root,
+                        depth=depth,
+                        uv_env=segment.command_uv_env,
+                    )
+                )
         else:
             segment_targets = _writer_targets(
                 segment,
@@ -3366,7 +3550,7 @@ def _is_plain_foreign_git_write(command: str) -> bool:
     the probed target or act outside it, so they keep the fail-closed decision.
     """
     tokens = _tokenize(command)
-    while tokens and tokens[-1] == "\n":
+    while tokens and tokens[-1].is_operator and tokens[-1] == "\n":
         tokens.pop()
     segments = _expanded_segments(command)
     if len(segments) != 1 or len(segments[0]) != len(tokens):
@@ -3471,6 +3655,18 @@ def bash_git_write_intents(
                     str(script), cwd=effective_cwd, depth=depth + 1, git_environment=git_environment
                 ))
             continue
+        if not getattr(segment, "header_segment", False) and depth < _MAX_SHELL_DEPTH:
+            argv = _without_redirects(segment)
+            if _unresolved_exec_token(argv) is not None:
+                _, argv_idx = _command_word(argv)
+                for script in _nested_command_scripts(argv[argv_idx + 1 :]):
+                    if getattr(script, "unresolved_at", None) is None:
+                        intents.extend(
+                            bash_git_write_intents(
+                                str(script), cwd=effective_cwd, depth=depth + 1, git_environment=git_environment
+                            )
+                        )
+                continue
         if not _is_git_binary(cmd):
             continue
         c_path, git_options, rest = _git_global_prefix(segment[idx + 1 :])
