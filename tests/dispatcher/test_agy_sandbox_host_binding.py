@@ -24,11 +24,13 @@ Defect classes these tests fail on:
 
 from __future__ import annotations
 
+import contextlib
 import errno
 import hashlib
 import json
 import os
 import selectors
+import signal
 import subprocess
 import sys
 import time
@@ -41,6 +43,142 @@ from lu_machinery.common import git_credentials
 from lu_machinery.dispatcher import agy_sandbox
 from lu_machinery.fleet_comms.authority import AuthorityService
 from lu_machinery.review.isolation import _resolve_fixed_system_executable
+
+
+def test_account_writer_binds_review_broker_to_the_launched_process(tmp_path, monkeypatch, capfd):
+    """Defect class: the projected author cannot reach the host broker or uses caller-supplied launch identity."""
+    from lu_machinery.dispatcher import ownership, store, write_boundary
+    from lu_machinery.telemetry import emit
+
+    task, nonce = "account-writer", "a" * 32
+    worktree = tmp_path / "worktree"
+    worktree.mkdir()
+    tasks = tmp_path / "tasks"
+    tasks.mkdir()
+    scratch = tmp_path / "long-private-directory-for-host-broker" / "account-writer-scratch"
+    scratch.mkdir(parents=True)
+    record = {"task_id": task, "run_nonce": nonce, "agent": "agy", "mode": "workspace-write", "status": "running",
+              "agy_account": "b", "worktree_path": str(worktree), "trace_id": "b" * 32, "span_id": "c" * 16}
+    monkeypatch.setenv("LU_TASKS_DIR", str(tasks))
+    monkeypatch.setenv("LU_TASK_SCRATCH", str(scratch))
+    monkeypatch.setenv(ownership.TASK_ID_ENV, task)
+    monkeypatch.setenv(emit.TRACEPARENT_ENV, emit.traceparent(record))
+    monkeypatch.delenv(ownership.PLACED_WORKTREE_ENV, raising=False)
+    monkeypatch.setenv(write_boundary.AGY_REVIEW_BROKER_ENV, "/inherited-untrusted.sock")
+    store.record_path(task).write_text(json.dumps(record), encoding="utf-8")
+
+    def account_argv(_label, command, _env, **_):
+        return ["fake-bwrap", "--", *command], []
+
+    popen = subprocess.Popen
+
+    def bubblewrap(argv, *, env, pass_fds):
+        path = Path(env[write_boundary.AGY_REVIEW_BROKER_ENV])
+        assert path.parent.parent == scratch and path.is_socket()
+        assert argv[:5] == ["fake-bwrap", "--ro-bind", str(path.parent), str(path.parent), "--"]
+        return popen(argv[5:], env=env, pass_fds=pass_fds)
+
+    def host_step(_self, module, argv, verb, *, stdin, entry):
+        assert (module, argv, verb, entry) == (
+            "fleet_comms.peer_relay", [task, nonce, "review-wait"], "review-wait", "local_review_main",
+        )
+        assert json.loads(stdin) == {"review_task": "my-review", "review_nonce": "d" * 32}
+        return {"returncode": 0, "stdout": "host-broker-replied", "stderr": ""}
+
+    monkeypatch.setattr(agy_sandbox, "_account_argv", account_argv)
+    monkeypatch.setattr(subprocess, "Popen", bubblewrap)
+    monkeypatch.setattr(write_boundary._Broker, "_module", host_step)
+    script = (
+        "import os; from lu_machinery.dispatcher import write_boundary as wb; "
+        "payload = {'review_task': 'my-review', 'review_nonce': 'd' * 32}; "
+        "path = os.environ[wb.AGY_REVIEW_BROKER_ENV]; "
+        "assert wb.broker_call('github-read', {}, path=path)['returncode'] == 2; "
+        "print(wb.broker_call('review-wait', payload, path=path)['stdout'])"
+    )
+    assert agy_sandbox.account_main([
+        "--agy-account", "b", "--worktree", str(worktree), "--", sys.executable, "-c", script,
+    ]) == 0
+    assert capfd.readouterr().out == "host-broker-replied\n"
+    assert list(scratch.iterdir()) == []
+
+
+@pytest.mark.parametrize("signum", [signal.SIGTERM, signal.SIGINT])
+def test_account_writer_cancellation_removes_socket_and_reaps_host_step(tmp_path, monkeypatch, signum):
+    """Defect class: cancel signals leave the account writer's review socket or host step alive."""
+    from lu_machinery.dispatcher import ownership, store
+    from lu_machinery.telemetry import emit
+
+    task = "account-writer"
+    worktree, tasks, scratch = (tmp_path / name for name in ("worktree", "tasks", "scratch"))
+    for path in (worktree, tasks, scratch):
+        path.mkdir()
+    record = {"task_id": task, "run_nonce": "a" * 32, "agent": "agy", "mode": "workspace-write", "status": "running",
+              "agy_account": "b", "worktree_path": str(worktree), "trace_id": "b" * 32, "span_id": "c" * 16}
+    monkeypatch.setenv("LU_TASKS_DIR", str(tasks))
+    monkeypatch.setenv("LU_TASK_SCRATCH", str(scratch))
+    monkeypatch.setenv(ownership.TASK_ID_ENV, task)
+    monkeypatch.setenv(emit.TRACEPARENT_ENV, emit.traceparent(record))
+    monkeypatch.delenv(ownership.PLACED_WORKTREE_ENV, raising=False)
+    store.record_path(task).write_text(json.dumps(record), encoding="utf-8")
+
+    script = """
+import json
+import os
+import sys
+from pathlib import Path
+from lu_machinery import host_context
+from lu_machinery.dispatcher import agy_sandbox, write_boundary
+
+os.environ.pop(host_context.CONTEXT_ENV, None)
+host_context.DEFAULT_PATH = Path(sys.argv[1]).with_name('absent-host-binding')
+
+def fake_account_argv(_label, command, _env, **_):
+    bwrap = "import os, sys; argv = sys.argv[sys.argv.index('--') + 1:]; os.execv(argv[0], argv)"
+    return [sys.executable, '-c', bwrap, '--', *command], []
+
+def host_step(self, _module, _argv, verb, *, stdin, **_):
+    host = (
+        "import os, signal, sys; "
+        "open(sys.argv[1], 'w').write(f'{os.getpid()} {sys.argv[2]}'); signal.pause()"
+    )
+    provider_pid = str(json.loads(stdin)['provider_pid'])
+    return self._run([sys.executable, '-c', host, sys.argv[1], provider_pid], verb)
+
+agy_sandbox._account_argv = fake_account_argv
+write_boundary._Broker._module = host_step
+provider = (
+    "import os; from lu_machinery.dispatcher import write_boundary as boundary; "
+    "boundary.broker_call('review-wait', {'provider_pid': os.getpid()}, "
+    "path=os.environ[boundary.AGY_REVIEW_BROKER_ENV])"
+)
+raise SystemExit(agy_sandbox.account_main([
+    '--agy-account', 'b', '--worktree', sys.argv[2], '--', sys.executable, '-c', provider,
+]))
+"""
+    ready = tmp_path / "host-ready"
+    os.mkfifo(ready)
+    descriptor = os.open(ready, os.O_RDWR | os.O_NONBLOCK)
+    try:
+        with subprocess.Popen([sys.executable, "-c", script, str(ready), str(worktree)],
+                              start_new_session=True) as launcher:
+            try:
+                with selectors.DefaultSelector() as selector:
+                    selector.register(descriptor, selectors.EVENT_READ)
+                    assert selector.select(timeout=10), "host step never started"
+                host_pid, provider_pid = map(int, os.read(descriptor, 64).split())
+                assert any(scratch.glob("agy-review-*/broker.sock"))
+                launcher.send_signal(signum)
+                returncode = launcher.wait(timeout=10)
+                assert list(scratch.iterdir()) == []
+                for pid in (host_pid, provider_pid):
+                    with pytest.raises(ProcessLookupError):
+                        os.kill(pid, 0)
+                assert returncode == 128 + signum
+            finally:
+                with contextlib.suppress(ProcessLookupError):
+                    os.killpg(launcher.pid, signal.SIGKILL)
+    finally:
+        os.close(descriptor)
 
 _HOST_SIBLING_FLAGS = frozenset({"--dev-bind", "--dev-bind-try", "--bind", "--bind-try", "--ro-bind", "--ro-bind-try", "--symlink"})
 
