@@ -2784,7 +2784,8 @@ def test_cto_superseded_wake_claim_releases_rollover_lock_and_closes_lease(tmp_p
     from lu_machinery.session_supervisor.remote import RemoteEpicClient
 
     state = tmp_path / "state"
-    state.mkdir()
+    state.mkdir(mode=0o700)
+    state.chmod(0o700)
     store = SessionStreamStore(SessionStreamDatabase(state / "monitor.sqlite"))
 
     with epics_monitor_stub(store) as monitor_url:
