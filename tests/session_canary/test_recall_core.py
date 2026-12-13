@@ -88,6 +88,81 @@ def test_build_facts_fails_when_insufficient(tmp_path: Path) -> None:
         )
 
 
+_CTO_ACTIONS = "1. Read C-11.\n2. Reconcile C-12.\n3. Settle C-13.\n"
+
+
+@pytest.mark.parametrize(
+    "lists",
+    [
+        "## Active work\n- Review pending\n- Import running\n## Constraints\n* No publish\n* Keep the hold",
+        "- Open PRs: Review pending\n- Workers: Import running\n* Mode: No publish\n* Holds: Keep the hold",
+        "## Active work\n- **Open PRs:** Review pending\n- Import running\n"
+        "## Constraints\n* Mode: No publish\n* Keep the hold",
+    ],
+    ids=["plain", "labeled", "mixed"],
+)
+def test_cto_mint_preserves_plain_siblings_and_their_category(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, lists: str,
+) -> None:
+    statement = _CTO_ACTIONS + lists + "\nPrevious note, preserved in full:\nMode: Obsolete"
+    monkeypatch.setattr(handoff_select, "read_newest_handoff_note", lambda lane: {"id": "C-10", "statement": statement})
+    monkeypatch.setattr(handoff_select, "load_stream_entries", lambda *a, **kw: [])
+    args = argparse.Namespace(
+        repo=tmp_path, epic="epics", stream="epic:456", stream_limit=40,
+        state_lane="cto", db_handoff=True, out_dir=tmp_path,
+    )
+    assert gl.cmd_mint(args) == 0
+    anchors = json.loads((tmp_path / "probe.json").read_text())["anchors"]
+    answers = {fact["id"]: fact["a"] for fact in anchors}
+    assert len(anchors) == len(answers) == len(set(answers.values())) == 10
+    assert [answers["workset-1"], answers["workset-2"]] == ["Review pending", "Import running"]
+    assert [answers["constraint-1"], answers["constraint-2"]] == ["No publish", "Keep the hold"]
+    meta = json.loads((tmp_path / "mint_meta.json").read_text())
+    assert meta["handoff_sha256"] == handoff_select.text_sha256(statement)
+
+
+def test_cto_shortfall_excludes_duplicates_transfer_fields_and_unrelated_sections() -> None:
+    statement = _CTO_ACTIONS + """## Active working set
+- Workers: Export running.
+- Open PRs: EXPORT RUNNING
+- Import pending
+- Handoff token: synthetic
+- Transfer detail
+## Constraints
+* Holds: No release
+* Predecessor thread: synthetic
+* Transfer detail
+## Active work
+- Stream generation: 42
+## Constraints
+* Destination provider: synthetic
+## Active work
+- Workers: Export running
+## Other
+- Unrelated
+Mode: none
+- Stray detail
+Previous\u00a0note, preserved in full:
+Workers: Old worker
+"""
+    note: dict[str, object] = {"id": "C-10", "statement": statement}
+    selected, facts = gl._cto_anchors(note, "epics", "epic:456", [])
+    assert selected.anchor_count == 9
+    assert {f["a"] for f in facts[6:]} == {"Export running.", "Import pending", "No release"}
+    _, filled = gl._cto_anchors(note, "epics", "epic:456", [
+        {"type": "binding_order", "body": "Import pending."},
+        {"type": "binding_order", "body": "Check the queue"},
+    ])
+    assert filled[:-1] == facts
+    assert (filled[-1]["id"], filled[-1]["a"]) == ("bind-2", "Check the queue")
+
+
+def test_cto_cannot_borrow_missing_actions_from_a_previous_note() -> None:
+    statement = "## Active work\n- Import\n- Export\n## Constraints\n- Hold\n- Wait\n## Previous note\n" + _CTO_ACTIONS
+    with pytest.raises(ValueError, match="three distinct next actions"):
+        gl._cto_anchors({"id": "C-10", "statement": statement}, "epics", "epic:456", [])
+
+
 def test_mint_score_roundtrip_pass_and_fail(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     # Avoid depending on live session DB
     monkeypatch.setattr(diary, "try_stream_state_note", lambda *a, **k: None)

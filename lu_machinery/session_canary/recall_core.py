@@ -201,11 +201,13 @@ def _cto_operational_facts(statement: str, seen: set[str]) -> list[dict[str, str
         content = line[2:] if bullet else line.lstrip("# ")
         label, _, value = content.partition(":")
         label = label.strip(" *").casefold()
-        if label.startswith("previous note"):
-            break
         if label in work or label in limits:
             value = value.removeprefix("**").strip()
-            section = "" if value else label
+            # A named bullet labels only itself. Its siblings still belong to the heading.
+            if not value:
+                section = label
+            elif not bullet:
+                section = ""
         elif bullet and section and label not in {
             "handoff token", "predecessor thread", "stream generation", "destination provider",
         }:
@@ -239,7 +241,14 @@ def _cto_anchors(
     statement = str(note["statement"])
     note_id = str(note["id"])
     source = f"lu-driver-state show {note_id}"
-    actions = handoff_select._next_actions(statement)
+    # Select both actions and operational facts from the current note, but bind the full statement.
+    current_lines = []
+    for line in statement.splitlines():
+        if re.match(r"[#*\s-]*previous\s+note", line, re.I):
+            break
+        current_lines.append(line)
+    current = "\n".join(current_lines)
+    actions = handoff_select._next_actions(current)
     if (
         not re.fullmatch(r"C-[0-9]+", note_id)
         or len({a.casefold().rstrip(".") for a in actions}) != 3
@@ -261,7 +270,7 @@ def _cto_anchors(
             "a": action,
         })
     seen = {fact["a"].casefold().rstrip(".") for fact in facts}
-    facts.extend(_cto_operational_facts(statement, seen)[:handoff_select.N_ANCHORS - len(facts)])
+    facts.extend(_cto_operational_facts(current, seen)[:handoff_select.N_ANCHORS - len(facts)])
     for fact in shared:
         if len(facts) == handoff_select.N_ANCHORS:
             break
