@@ -1417,15 +1417,19 @@ def test_explicit_packet_selectors_keep_their_namespace(tmp_path, monkeypatch, a
 def test_ordinary_cas_requires_verified_incumbent_tuple_and_prepared_note_survives_superseding_note(
     tmp_path, monkeypatch, capsys,
 ):
-    """Defect classes (F-cto-incumbent-identity, F-cto-tracker-window): ordinary designation CAS
-    accepting an unverified/general-driver Claude lease on a later generation, or a newly added
-    handoff_note superseding a prepared packet's stable note binding outside cancel-cto."""
+    """Defect classes (F-cto-incumbent-identity, F-cto-tracker-window, F-cto-cas-source-release):
+    ordinary designation CAS accepting an unverified/general-driver Claude lease on a later
+    generation or committing after incumbent lease release, and tracker status changes (done or
+    dropped) invalidating a prepared transfer outside locked cancel-cto."""
+    import threading
+
     from lu_machinery.session_streams.hooks import lease_from_environment
+    from lu_machinery.session_supervisor import LaunchRole, SessionSupervisor, read_cto_designation_file
     from lu_machinery.session_supervisor.remote import RemoteEpicClient, lease_digest
 
     gather_git = th.gather_git_state
     _rollover_fixture(monkeypatch)
-    _home, _workspace, _cfg, acct_a, _acct_b = _render_cto_host_fixture(tmp_path, monkeypatch)
+    _home, _workspace, cfg, acct_a, _acct_b = _render_cto_host_fixture(tmp_path, monkeypatch)
     primary = tmp_path / "primary"
     primary.mkdir()
     git(primary, "init", "--template=")
@@ -1433,24 +1437,20 @@ def test_ordinary_cas_requires_verified_incumbent_tuple_and_prepared_note_surviv
         "commit", "--allow-empty", "-m", "primary")
     monkeypatch.setattr(th, "primary_root", lambda: primary)
     monkeypatch.setattr(th, "shared_state_root", lambda: tmp_path)
+    monkeypatch.setenv("LU_STATE_ROOT", str(tmp_path))
     monkeypatch.setattr(th, "gather_git_state", gather_git)
     stream = th.cto_rollover_stream()
     notes_by_id: dict[str, dict[str, object]] = {}
     newest_note: list[dict[str, object] | None] = [None]
     monitor: dict[str, object] = {}
-    monkeypatch.setattr(handoff_select, "read_newest_handoff_note", lambda lane: newest_note[0] if lane == "cto" else None)
+    # Exercise real handoff_select.read_handoff_note_by_id (only stubbing the tracker CLI read).
+    monkeypatch.setattr(handoff_select, "_driver_state_cli_for_lane", lambda lane: Path("/fake/lu-driver-state") if lane == "cto" else None)
     monkeypatch.setattr(
         handoff_select,
-        "read_handoff_note_by_id",
-        lambda lane, note_id, *, allow_superseded=False: (
-            notes_by_id.get(note_id)
-            if lane == "cto"
-            and note_id in notes_by_id
-            and notes_by_id[note_id].get("status") != "dropped"
-            and (allow_superseded or notes_by_id[note_id].get("status") != "done")
-            else None
-        ),
+        "_read_driver_state",
+        lambda cli, *argv: notes_by_id.get(argv[-1]) if argv and argv[0] == "show" else None,
     )
+    monkeypatch.setattr(handoff_select, "read_newest_handoff_note", lambda lane: newest_note[0] if lane == "cto" else None)
     monkeypatch.setattr(RemoteEpicClient, "stream", lambda self, key, **_: {"lease": monitor} if key == stream else {})
     monkeypatch.setenv("SESSION_SEAT", "cto")
     monkeypatch.setenv("SESSION_EPIC", "epics")
@@ -1515,17 +1515,129 @@ def test_ordinary_cas_requires_verified_incumbent_tuple_and_prepared_note_surviv
             source_generation=3, source_lease_digest=gen3_unverified_digest,
         )
 
-    # Verified designated Claude Opus CTO at gen 4 succeeds ordinary CAS!
+    # 2b. F-cto-cas-source-release (Writer B: unlocked/remote Monitor release or expiry during capsule
+    # verification MUST refuse before atomic write, leaving designation rev 1 unchanged on disk).
     gen4_opus_digest = bind_lease(4, "c-opus-4", model="claude-opus-5-5", task_id="launcher-claude-cto")
-    des2 = th.set_cto_designation(
-        state_root=tmp_path, provider="codex", account="sub", model="gpt-6.3-astra", effort="high",
-        expected_revision=des1["revision"], approval_ref="op-2",
-        source_provider="claude", source_account="a", source_model="claude-opus-5-5", source_effort="high",
-        source_generation=4, source_lease_digest=gen4_opus_digest,
-    )
+    real_verify_tuple = th._verify_bootstrap_incumbent_tuple
 
-    # 3. F-cto-tracker-window: prepare a directed packet bound to C-10, then simulate lu-driver-state add
-    # publishing newer C-11 and marking C-10 status="done". detect MUST keep C-10 valid, while "dropped" refuses!
+    def release_during_verify(*args, **kwargs):
+        real_verify_tuple(*args, **kwargs)
+        monitor["state"] = "released"
+
+    monkeypatch.setattr(th, "_verify_bootstrap_incumbent_tuple", release_during_verify)
+    with pytest.raises(ValueError, match="CTO_DESIGNATION_SOURCE_LEASE_UNVERIFIED"):
+        th.set_cto_designation(
+            state_root=tmp_path, provider="codex", account="sub", model="gpt-6.3-astra", effort="high",
+            expected_revision=des1["revision"], approval_ref="op-2",
+            source_provider="claude", source_account="a", source_model="claude-opus-5-5", source_effort="high",
+            source_generation=4, source_lease_digest=gen4_opus_digest,
+        )
+    monkeypatch.setattr(th, "_verify_bootstrap_incumbent_tuple", real_verify_tuple)
+    assert read_cto_designation_file(cfg, policy=None, check_enabled=False)["revision"] == des1["revision"]
+
+    # 2c. F-cto-cas-source-release (Writer A, reverse order): if close_driver acquires
+    # .cto-rollover.lock first and releases the incumbent, a concurrent set_cto_designation waits
+    # on the lock, observes state="released", and refuses CTO_DESIGNATION_SOURCE_LEASE_UNVERIFIED!
+    monitor["state"] = "active"
+    incumbent_lease = lease_from_environment()
+    close_inside_lock = threading.Event()
+    allow_close_finish = threading.Event()
+    cas_started = threading.Event()
+
+    class _BlockingRemote:
+        def release(self, lease):
+            close_inside_lock.set()
+            assert allow_close_finish.wait(timeout=5.0)
+            monitor["state"] = "released"
+            return {"lease": {"session_state": "closed"}}
+
+    sup_rev = SessionSupervisor(None, repo_root=primary, remote=_BlockingRemote())  # type: ignore[arg-type]
+    rev_close_thread = threading.Thread(
+        target=lambda: sup_rev.close_driver(role=LaunchRole.DRIVER, lease=incumbent_lease),
+        daemon=True,
+    )
+    rev_close_thread.start()
+    assert close_inside_lock.wait(timeout=5.0)
+    cas_exc: list[BaseException] = []
+
+    def run_cas_behind_close() -> None:
+        cas_started.set()
+        try:
+            th.set_cto_designation(
+                state_root=tmp_path, provider="codex", account="sub", model="gpt-6.3-astra", effort="high",
+                expected_revision=des1["revision"], approval_ref="op-2b",
+                source_provider="claude", source_account="a", source_model="claude-opus-5-5", source_effort="high",
+                source_generation=4, source_lease_digest=gen4_opus_digest,
+            )
+        except BaseException as exc:
+            cas_exc.append(exc)
+
+    cas_thread = threading.Thread(target=run_cas_behind_close, daemon=True)
+    cas_thread.start()
+    assert cas_started.wait(timeout=5.0)
+    allow_close_finish.set()
+    rev_close_thread.join(timeout=5.0)
+    cas_thread.join(timeout=5.0)
+    assert len(cas_exc) == 1 and str(cas_exc[0]) == "CTO_DESIGNATION_SOURCE_LEASE_UNVERIFIED"
+    assert read_cto_designation_file(cfg, policy=None, check_enabled=False)["revision"] == des1["revision"]
+
+    # 2d. F-cto-cas-source-release (Writer A, forward order): normal incumbent close via
+    # SessionSupervisor.close_driver MUST serialize on .cto-rollover.lock so it cannot release
+    # between CAS check and atomic commit.
+    monitor["state"] = "active"
+    release_attempted = threading.Event()
+    release_finished = threading.Event()
+    release_saw_committed: list[int] = []
+
+    class _FakeRemote:
+        def release(self, lease):
+            release_saw_committed.append(
+                read_cto_designation_file(cfg, policy=None, check_enabled=False)["revision"]
+            )
+            monitor["state"] = "released"
+            return {"lease": {"session_state": "closed"}}
+
+    sup = SessionSupervisor(None, repo_root=primary, remote=_FakeRemote())  # type: ignore[arg-type]
+
+    def run_incumbent_close() -> None:
+        release_attempted.set()
+        assert sup.close_driver(role=LaunchRole.DRIVER, lease=incumbent_lease) == "closed"
+        release_finished.set()
+
+    close_thread = threading.Thread(target=run_incumbent_close, daemon=True)
+    verify_entered = threading.Event()
+
+    def interleave_close_during_verify(*args, **kwargs):
+        real_verify_tuple(*args, **kwargs)
+        verify_entered.set()
+        close_thread.start()
+        assert release_attempted.wait(timeout=5.0)
+        # Normal close MUST block on .cto-rollover.lock rather than racing Monitor release.
+        assert not release_finished.is_set()
+        assert monitor["state"] == "active"
+
+    monkeypatch.setattr(th, "_verify_bootstrap_incumbent_tuple", interleave_close_during_verify)
+    try:
+        des2 = th.set_cto_designation(
+            state_root=tmp_path, provider="codex", account="sub", model="gpt-6.3-astra", effort="high",
+            expected_revision=des1["revision"], approval_ref="op-2",
+            source_provider="claude", source_account="a", source_model="claude-opus-5-5", source_effort="high",
+            source_generation=4, source_lease_digest=gen4_opus_digest,
+        )
+    finally:
+        monkeypatch.setattr(th, "_verify_bootstrap_incumbent_tuple", real_verify_tuple)
+        if close_thread.is_alive():
+            close_thread.join(timeout=5.0)
+    assert verify_entered.is_set() and release_finished.is_set()
+    assert release_saw_committed == [des2["revision"]]
+    assert monitor["state"] == "released"
+    # Restore active monitor state for subsequent transfer prepare/detect checks.
+    monitor["state"] = "active"
+
+    # 3. F-cto-tracker-window: prepare a directed packet bound to C-10, then simulate both
+    # lu-driver-state add (status="done") and lu-driver-state status dropped (status="dropped").
+    # After prepare, tracker status changes MUST NOT invalidate detect or advance-cto; locked
+    # cancel-cto is the sole withdrawal operation, while content tampering still refuses.
     c10: dict[str, object] = {
         "id": "C-10", "lane": "cto", "kind": "handoff_note", "status": "open",
         "created_utc": "2026-11-02T20:00:00Z",
@@ -1553,11 +1665,14 @@ def test_ordinary_cas_requires_verified_incumbent_tuple_and_prepared_note_surviv
     detected = json.loads(capsys.readouterr().out)
     assert detected["status"] == "directed" and detected["note_id"] == "C-10"
 
-    # Dropping C-10 or tampering with its content still fails closed.
+    # Marking C-10 status="dropped" after prepare MUST NOT invalidate detect or bind/confirm.
     c10["status"] = "dropped"
-    assert th.main(["detect", "--agent", "codex-epics", "--stream", stream, "--cto-target", "codex"]) == 2
-    assert json.loads(capsys.readouterr().out)["error_code"] == "CTO_ROLLOVER_NOTE_UNVERIFIED"
-    c10["status"] = "done"
+    assert th.main(["detect", "--agent", "codex-epics", "--stream", stream, "--cto-target", "codex"]) == 0
+    detected_dropped = json.loads(capsys.readouterr().out)
+    assert detected_dropped["status"] == "directed" and detected_dropped["note_id"] == "C-10"
+    assert detected_dropped["cto_receipt"] == detected["cto_receipt"]
+
+    # Tampering with C-10 statement content still fails closed (hash mismatch).
     c10["statement"] = str(c10["statement"]) + "tampered\n"
     assert th.main(["detect", "--agent", "codex-epics", "--stream", stream, "--cto-target", "codex"]) == 2
     assert json.loads(capsys.readouterr().out)["error_code"] == "CTO_ROLLOVER_NOTE_CHANGED"

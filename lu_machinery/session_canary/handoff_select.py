@@ -441,7 +441,13 @@ def read_handoff_note_by_id(
     *,
     allow_superseded: bool = False,
 ) -> dict[str, object] | None:
-    """Read one exact handoff note by id through the lane's validated tracker CLI."""
+    """Read one exact handoff note by id through the lane's validated tracker CLI.
+
+    When ``allow_superseded`` is True (post-prepare verification of an already-bound
+    CTO transfer), any tracker status is accepted because prepared transfers bind to
+    ``(note_id, created_utc, statement)`` via ``note_sha256`` and locked ``cancel-cto``
+    under ``.cto-rollover.lock`` is the sole withdrawal operation.
+    """
     cli = _driver_state_cli_for_lane(lane)
     if not note_id or cli is None:
         return None
@@ -454,7 +460,7 @@ def read_handoff_note_by_id(
         note.get("lane") == lane
         and note.get("kind") == "handoff_note"
         and isinstance(status := note.get("status"), str)
-        and status != "dropped"
+        and bool(status)
         and isinstance(statement := note.get("statement"), str)
         and bool(statement.strip())
         and _note_created(note) is not None

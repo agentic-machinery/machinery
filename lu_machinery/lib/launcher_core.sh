@@ -1237,11 +1237,28 @@ launcher_classify_close_failure() {
   esac
 }
 
+launcher_release_cto_rollover_lock() {
+  if [ -n "${LC_CTO_ROLLOVER_LOCK_FD:-}" ]; then
+    exec {LC_CTO_ROLLOVER_LOCK_FD}>&- || true
+    LC_CTO_ROLLOVER_LOCK_FD=""
+  fi
+}
+
 launcher_close_driver_lease() {
   # Close only the exact exported, fenced lease. The store operation is
   # idempotent, so a bounded retry is safe when the first client invocation is
   # interrupted after the transaction commits but before it returns.
   [ "${LC_DRIVER_LEASE_CLOSED:-0}" = "1" ] && return 0
+  # Release any in-process CTO rollover lock FD before spawning session_supervisor
+  # close, which acquires .cto-rollover.lock for CTO stream releases.
+  launcher_release_cto_rollover_lock
+  if { [ "${LC_CLAUDE_CTO_WORKSPACE:-0}" = 1 ] || [ "${LC_CODEX_CTO:-0}" = 1 ]; } \
+      && [ -z "${LU_STATE_ROOT:-}" ]; then
+    local cto_close_state_root="${LEARN_UKRAINIAN_STATE_ROOT:-${LC_DURABLE_HELPER_ROOT:-}}"
+    if [ -n "$cto_close_state_root" ]; then
+      export LU_STATE_ROOT="$cto_close_state_root"
+    fi
+  fi
 
   local attempt=0 delay=1 remaining
   local close_stderr="" close_failure_reason close_py
@@ -2040,7 +2057,8 @@ launcher_main() {
   fi
 
   if [ "$LC_MODE" = "driver" ] && [ "$LC_GOVERNOR" = "0" ]; then
-    local canary_rc=0 cto_rollover_lock_fd=""
+    local canary_rc=0
+    LC_CTO_ROLLOVER_LOCK_FD=""
     launcher_prepare_driver_identity
     if [ "$LC_DRY_RUN" != "1" ] && { [ "$LC_CLAUDE_CTO_WORKSPACE" = 1 ] || [ "$LC_CODEX_CTO" = 1 ]; }; then
       # Fence final receipt/designation verification and Monitor lease claim under
@@ -2053,12 +2071,12 @@ launcher_main() {
         launcher_error 'CTO_ROLLOVER_LOCK_UNAVAILABLE: cannot open CTO rollover lock before lease claim.'
         exit 1
       fi
-      if ! exec {cto_rollover_lock_fd}>>"$cto_lock_path"; then
+      if ! exec {LC_CTO_ROLLOVER_LOCK_FD}>>"$cto_lock_path"; then
         launcher_error 'CTO_ROLLOVER_LOCK_UNAVAILABLE: cannot open CTO rollover lock before lease claim.'
         exit 1
       fi
-      if ! flock -w 30 "$cto_rollover_lock_fd"; then
-        exec {cto_rollover_lock_fd}>&-
+      if ! flock -w 30 "$LC_CTO_ROLLOVER_LOCK_FD"; then
+        launcher_release_cto_rollover_lock
         launcher_error 'CTO_ROLLOVER_LOCK_TIMEOUT: timed out waiting for CTO rollover lock before lease claim.'
         exit 1
       fi
@@ -2071,10 +2089,7 @@ launcher_main() {
       launcher_adapter_prelease || exit 1
     fi
     if [ "${LC_DRIVER_LEASE_ENABLED:-1}" != "1" ]; then
-      if [ -n "$cto_rollover_lock_fd" ]; then
-        exec {cto_rollover_lock_fd}>&-
-        cto_rollover_lock_fd=""
-      fi
+      launcher_release_cto_rollover_lock
       if [ "$LC_CODEX_CTO" = 1 ]; then
         launcher_error 'CTO_CODEX_LEASE_REQUIRED: refusing an unleased CTO session.'
         exit 3
@@ -2085,10 +2100,7 @@ launcher_main() {
     fi
     launcher_inject_driver_agent --check-only || exit 2
     launcher_claim_driver_lease || exit 1
-    if [ -n "$cto_rollover_lock_fd" ]; then
-      exec {cto_rollover_lock_fd}>&-
-      cto_rollover_lock_fd=""
-    fi
+    launcher_release_cto_rollover_lock
     launcher_adapter_canary || canary_rc=$?
     if [ "$canary_rc" -ne 0 ]; then
       launcher_close_failed_driver_lease

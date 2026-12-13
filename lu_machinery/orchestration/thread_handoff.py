@@ -5212,6 +5212,39 @@ def _verify_bootstrap_incumbent_tuple(
     raise ValueError("CTO_DESIGNATION_INCUMBENT_UNVERIFIED")
 
 
+def _revalidate_active_cto_source_lease(
+    stream: str,
+    *,
+    source_generation: int,
+    source_lease_digest: str,
+    expected_provider: str,
+) -> None:
+    """Re-verify the exact active Monitor lease immediately before atomic designation commit."""
+    from lu_machinery.session_streams.model import parse_timestamp
+    from lu_machinery.session_supervisor.remote import RemoteEpicClient
+
+    try:
+        fresh_lease = RemoteEpicClient().stream(stream, digest_limit=0).get("lease")
+    except (OSError, RuntimeError, ValueError) as exc:
+        raise ValueError("CTO_DESIGNATION_SOURCE_LEASE_UNVERIFIED") from exc
+    if not isinstance(fresh_lease, dict) or fresh_lease.get("stream_id") != stream:
+        raise ValueError("CTO_DESIGNATION_SOURCE_LEASE_UNVERIFIED")
+    fresh_gen = fresh_lease.get("generation")
+    fresh_digest = fresh_lease.get("lease_digest")
+    fresh_state = fresh_lease.get("state")
+    if (
+        type(fresh_gen) is not int
+        or fresh_gen < 1
+        or not isinstance(fresh_digest, str)
+        or fresh_state != "active"
+        or parse_timestamp(fresh_lease["expires_at"]) <= utc_now()
+    ):
+        raise ValueError("CTO_DESIGNATION_SOURCE_LEASE_UNVERIFIED")
+    if fresh_gen != source_generation or fresh_digest != source_lease_digest:
+        raise ValueError("CTO_DESIGNATION_STALE_GENERATION")
+    _assert_monitor_holder_matches_provider(fresh_lease, expected_provider)
+
+
 def set_cto_designation(
     *,
     state_root: Path,
@@ -5355,6 +5388,12 @@ def set_cto_designation(
             }
             record["designation_digest"] = cto_designation_digest(record)
             validate_cto_designation_record(record, policy=policy, expected_stream=stream, check_enabled=True)
+            _revalidate_active_cto_source_lease(
+                stream,
+                source_generation=source_generation,
+                source_lease_digest=source_lease_digest,
+                expected_provider=target_provider,
+            )
             _write_cto_designation_atomic(cfg, record, create_only=True)
             return record
 
@@ -5424,6 +5463,13 @@ def set_cto_designation(
             }
             record["designation_digest"] = cto_designation_digest(record)
             validate_cto_designation_record(record, policy=policy, expected_stream=stream, check_enabled=True)
+            if live_state == "active":
+                _revalidate_active_cto_source_lease(
+                    stream,
+                    source_generation=source_generation,
+                    source_lease_digest=source_lease_digest,
+                    expected_provider=target_provider,
+                )
             _write_cto_designation_atomic(cfg, record)
             return record
 
@@ -5496,6 +5542,12 @@ def set_cto_designation(
         }
         record["designation_digest"] = cto_designation_digest(record)
         validate_cto_designation_record(record, policy=policy, expected_stream=stream, check_enabled=True)
+        _revalidate_active_cto_source_lease(
+            stream,
+            source_generation=source_generation,
+            source_lease_digest=source_lease_digest,
+            expected_provider=existing["provider"],
+        )
         _write_cto_designation_atomic(cfg, record)
         return record
 

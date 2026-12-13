@@ -1404,30 +1404,42 @@ def test_probe_rollover_lock_readonly_absent_symlink_and_deadline_bounds(tmp_pat
         assert res_timeout["start_permitted"] is False and res_timeout["capability_ready"] is False
         assert any(c["code"] == "cto-probe-timeout" and not c["ok"] for c in res_timeout["checks"])
 
-        # 3b. Existing lock file held LOCK_EX briefly and released before deadline -> probe acquires LOCK_SH and succeeds!
+        # 3b. Existing lock file held LOCK_EX briefly and released on first observed BlockingIOError
+        # -> probe retries, acquires LOCK_SH and succeeds deterministically (F-test-rollover-lock-timer).
         holder_acquired = threading.Event()
         release_holder = threading.Event()
+        contended = threading.Event()
+        real_flock = probe.fcntl.flock
 
         def brief_holder() -> None:
             with lock_path.open("a+", encoding="utf-8") as fh:
-                fcntl.flock(fh.fileno(), fcntl.LOCK_EX)
+                real_flock(fh.fileno(), fcntl.LOCK_EX)
                 holder_acquired.set()
                 try:
                     release_holder.wait(timeout=5.0)
                 finally:
-                    fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+                    real_flock(fh.fileno(), fcntl.LOCK_UN)
+
+        def observe_contention_flock(fd: int, op: int) -> None:
+            try:
+                real_flock(fd, op)
+            except BlockingIOError:
+                if (op & fcntl.LOCK_SH) and not contended.is_set():
+                    contended.set()
+                    release_holder.set()
+                raise
 
         holder_thread = threading.Thread(target=brief_holder, daemon=True)
         holder_thread.start()
         assert holder_acquired.wait(timeout=5.0)
-        timer = threading.Timer(0.15, release_holder.set)
-        timer.start()
+        monkeypatch.setattr(probe.fcntl, "flock", observe_contention_flock)
         try:
             res_after_release = probe.probe_report("claude", fx["ws"], account="a", mode="exit", timeout_seconds=5.0)
         finally:
-            timer.cancel()
+            monkeypatch.setattr(probe.fcntl, "flock", real_flock)
             release_holder.set()
             holder_thread.join(timeout=5.0)
+        assert contended.is_set(), "probe never observed BlockingIOError contention on LOCK_SH"
         assert res_after_release["exit_permitted"] is True and res_after_release["ready"] is True, [
             c for c in res_after_release["checks"] if not c["ok"]
         ]
@@ -1695,8 +1707,10 @@ def test_probe_concurrent_writers_interleaved_between_first_read_and_verdict(tmp
         assert res_cancel_absent["exit_permitted"] is False and res_cancel_absent["ready"] is False
         assert any(c["code"] == "CTO_ROLLOVER_LOCK_ABSENT" and not c["ok"] for c in res_cancel_absent["checks"])
 
-        # 1c. F-cto-tracker-window: publishing a newer CTO handoff_note (which marks prepared C-1 status="done")
-        # keeps the prepared directed transfer valid in cto_start_probe, while status="dropped" refuses!
+        # 1c. F-cto-tracker-window: after prepare, tracker status changes (both "done" from a newer
+        # handoff_note and "dropped" from lu-driver-state status) MUST NOT invalidate the prepared
+        # transfer in cto_start_probe (locked cancel-cto is the sole withdrawal), while statement
+        # tampering still fails closed via note_sha256.
         pkt_path, _receipt2, lineage_id, rollover_id, rep_gen = write_directed_packet(
             source_provider="claude", target_provider="codex",
             source_gen=1, source_digest=gen1_digest, des_record=des2, thread_id="claude-1",
@@ -1729,8 +1743,28 @@ def test_probe_concurrent_writers_interleaved_between_first_read_and_verdict(tmp
         )
         fx["tracker_cli"].chmod(0o755)
         res_dropped_note = probe.probe_report("codex", fx["ws"], account="sub", mode="exit")
-        assert res_dropped_note["exit_permitted"] is False and res_dropped_note["ready"] is False
-        assert any(c["code"] == "CTO_ROLLOVER_NOTE_UNVERIFIED" and not c["ok"] for c in res_dropped_note["checks"])
+        assert res_dropped_note["exit_permitted"] is True and res_dropped_note["ready"] is True, [
+            c for c in res_dropped_note["checks"] if not c["ok"]
+        ]
+        note_c1_tampered = {**note_c1, "status": "done", "statement": str(note_c1["statement"]) + "tampered\n"}
+        fx["tracker_cli"].write_text(
+            "#!/bin/sh\n"
+            f"if [ \"$1\" = show ]; then printf '%s\\n' {shlex.quote(json.dumps(note_c1_tampered))}; "
+            f"else printf '%s\\n' {shlex.quote(json.dumps([note_c99, note_c1_tampered]))}; fi\n",
+            encoding="utf-8",
+        )
+        fx["tracker_cli"].chmod(0o755)
+        res_tampered_note = probe.probe_report("codex", fx["ws"], account="sub", mode="exit")
+        assert res_tampered_note["exit_permitted"] is False and res_tampered_note["ready"] is False
+        assert any(c["code"] == "CTO_ROLLOVER_NOTE_CHANGED" and not c["ok"] for c in res_tampered_note["checks"])
+        # Restore valid note_c1_done for subsequent writer tests.
+        fx["tracker_cli"].write_text(
+            "#!/bin/sh\n"
+            f"if [ \"$1\" = show ]; then printf '%s\\n' {shlex.quote(json.dumps(note_c1_done))}; "
+            f"else printf '%s\\n' {shlex.quote(json.dumps([note_c99, note_c1_done]))}; fi\n",
+            encoding="utf-8",
+        )
+        fx["tracker_cli"].chmod(0o755)
 
         # 2. Writer 2: advance-cto phase 1 (bind/resume) & phase 2 (--confirm) -> excluded by LOCK_SH.
         pkt_path, _receipt2, lineage_id, rollover_id, rep_gen = write_directed_packet(
@@ -1836,7 +1870,7 @@ def test_probe_concurrent_writers_interleaved_between_first_read_and_verdict(tmp
         final_monitor_done = [False]
         real_read_des = probe.read_cto_designation_file
         real_stat_lock = probe._stat_rollover_lock_readonly
-        real_verify_inc = probe._verify_bootstrap_incumbent_tuple
+        real_verify_inc = probe._verify_incumbent_bounded
         mon_seq = [0]
 
         def track_final_monitor(deadline: float, designation):
@@ -1856,14 +1890,14 @@ def test_probe_concurrent_writers_interleaved_between_first_read_and_verdict(tmp
             lambda *a, **kw: (io_after_final_monitor.append("lock") if final_monitor_done[0] else None) or real_stat_lock(*a, **kw),
         )
         monkeypatch.setattr(
-            probe, "_verify_bootstrap_incumbent_tuple",
+            probe, "_verify_incumbent_bounded",
             lambda *a, **kw: (io_after_final_monitor.append("inc") if final_monitor_done[0] else None) or real_verify_inc(*a, **kw),
         )
         res_last_io = probe.probe_report("claude", fx["ws"], account="a", mode="exit")
         monkeypatch.setattr(probe, "_check_monitor", real_check_monitor)
         monkeypatch.setattr(probe, "read_cto_designation_file", real_read_des)
         monkeypatch.setattr(probe, "_stat_rollover_lock_readonly", real_stat_lock)
-        monkeypatch.setattr(probe, "_verify_bootstrap_incumbent_tuple", real_verify_inc)
+        monkeypatch.setattr(probe, "_verify_incumbent_bounded", real_verify_inc)
         assert res_last_io["exit_permitted"] is True and final_monitor_done[0] is True
         assert io_after_final_monitor == [], f"local I/O happened after final Monitor GET: {io_after_final_monitor}"
 
@@ -1895,6 +1929,39 @@ def test_probe_concurrent_writers_interleaved_between_first_read_and_verdict(tmp
         assert res_opus_gen3["exit_permitted"] is True and res_opus_gen3["ready"] is True, [
             c for c in res_opus_gen3["checks"] if not c["ok"]
         ]
+
+        # 4c. F-cto-probe-incumbent-deadline: incumbent evidence verification MUST run through
+        # _run_bounded under the remaining probe deadline so a hanging scan is killed in time,
+        # returns cto-probe-timeout, and releases LOCK_SH promptly.
+        real_run_bounded = probe._run_bounded
+        incumbent_subproc_seen = [False]
+
+        def hang_incumbent_subproc(argv, *, cwd, env, deadline, stdin_text=None):
+            if "--verify-incumbent-stdin" in argv:
+                incumbent_subproc_seen[0] = True
+                return real_run_bounded(
+                    [sys.executable, "-c", "import signal; signal.pause()"],
+                    cwd=cwd,
+                    env=env,
+                    deadline=deadline,
+                )
+            return real_run_bounded(argv, cwd=cwd, env=env, deadline=deadline, stdin_text=stdin_text)
+
+        monkeypatch.setattr(probe, "_run_bounded", hang_incumbent_subproc)
+        t_inc_start = time.monotonic()
+        try:
+            res_inc_timeout = probe.probe_report("claude", fx["ws"], account="a", mode="exit", timeout_seconds=6.0)
+        finally:
+            monkeypatch.setattr(probe, "_run_bounded", real_run_bounded)
+        inc_elapsed = time.monotonic() - t_inc_start
+        assert incumbent_subproc_seen[0] is True, "incumbent verification did not execute via _run_bounded"
+        assert inc_elapsed < 7.5, f"hanging incumbent scan exceeded deadline: {inc_elapsed:.2f}s"
+        assert res_inc_timeout["exit_permitted"] is False and res_inc_timeout["ready"] is False
+        assert any(c["code"] == "cto-probe-timeout" and not c["ok"] for c in res_inc_timeout["checks"])
+        # Shared lock MUST be released immediately after timeout.
+        with lock_path.open("a+", encoding="utf-8") as post_to_fh:
+            fcntl.flock(post_to_fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            fcntl.flock(post_to_fh.fileno(), fcntl.LOCK_UN)
 
         # Restore gen 1 active lease for Writer 5 & 6 checks.
         mstate["stream_response"]["lease"].update({

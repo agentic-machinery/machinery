@@ -218,6 +218,7 @@ def _run_bounded(
     cwd: Path | None,
     env: Mapping[str, str],
     deadline: float,
+    stdin_text: str | None = None,
 ) -> subprocess.CompletedProcess[str]:
     """Run one child in its own process group and kill all descendants before ``deadline``."""
     remaining = deadline - time.monotonic()
@@ -229,13 +230,14 @@ def _run_bounded(
         argv,
         cwd=cwd,
         env=dict(env),
-        stdin=subprocess.DEVNULL,
+        stdin=subprocess.PIPE if stdin_text is not None else subprocess.DEVNULL,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
         start_new_session=True,
     )
+    stdin_bytes = stdin_text.encode("utf-8") if stdin_text is not None else None
     try:
-        raw_stdout, raw_stderr = proc.communicate(timeout=wait_budget)
+        raw_stdout, raw_stderr = proc.communicate(input=stdin_bytes, timeout=wait_budget)
     except BaseException:
         _kill_process_group(proc.pid, deadline)
         try:
@@ -250,6 +252,81 @@ def _run_bounded(
     return subprocess.CompletedProcess(  # nosemgrep: python.lang.security.audit.dangerous-subprocess-use-audit
         argv, proc.returncode, stdout, stderr
     )
+
+
+def _verify_incumbent_bounded(
+    *,
+    state_root: Path,
+    policy: Mapping[str, str],
+    current_lease: Mapping[str, Any],
+    provider: str,
+    account: str,
+    model: str,
+    effort: str,
+    deadline: float,
+) -> bool:
+    """Run incumbent capsule and /proc verification inside a deadline-bounded child process group."""
+    payload = json.dumps(
+        {
+            "state_root": str(state_root),
+            "policy": dict(policy),
+            "current_lease": dict(current_lease),
+            "provider": provider,
+            "account": account,
+            "model": model,
+            "effort": effort,
+        },
+        separators=(",", ":"),
+    )
+    package_parent = Path(__file__).resolve().parents[2]
+    result = _run_bounded(
+        [sys.executable, "-m", "lu_machinery.orchestration.cto_start_probe", "--verify-incumbent-stdin"],
+        cwd=package_parent,
+        env=_clean_subprocess_env(strip_cap_override=True),
+        deadline=deadline,
+        stdin_text=payload,
+    )
+    return result.returncode == 0
+
+
+def _run_verify_incumbent_stdin() -> int:
+    """Internal read-only subprocess entrypoint for deadline-bounded incumbent verification."""
+    try:
+        raw = sys.stdin.read(65537)
+        if not raw or len(raw) > 65536:
+            return 3
+        payload = json_depth.loads(raw, max_depth=32)
+        if not isinstance(payload, dict):
+            return 3
+        state_root_raw = payload.get("state_root")
+        policy = payload.get("policy")
+        current_lease = payload.get("current_lease")
+        provider = payload.get("provider")
+        account = payload.get("account")
+        model = payload.get("model")
+        effort = payload.get("effort")
+        if (
+            not isinstance(state_root_raw, str)
+            or not isinstance(policy, dict)
+            or not isinstance(current_lease, dict)
+            or not isinstance(provider, str)
+            or not isinstance(account, str)
+            or not isinstance(model, str)
+            or not isinstance(effort, str)
+        ):
+            return 3
+        _verify_bootstrap_incumbent_tuple(
+            state_root=Path(state_root_raw),
+            policy=policy,
+            current_lease=current_lease,
+            provider=provider,
+            account=account,
+            model=model,
+            effort=effort,
+        )
+    except (KeyError, OSError, RecursionError, TypeError, ValueError):
+        return 3
+    return 0
 
 
 def _call(
@@ -804,6 +881,7 @@ Related: lu_machinery/lib/lu-start-cto.workspace.sh; machinery #2662.""",
         help=f"Whole-probe timeout in seconds (0 < timeout <= {_MAX_PROBE_TIMEOUT_SECONDS:g}).",
     )
     parser.add_argument("--format", choices=("json",), default="json", help="Verdict format (default: json).")
+    parser.add_argument("--verify-incumbent-stdin", action="store_true", help=argparse.SUPPRESS)
     return parser
 
 
@@ -1240,10 +1318,12 @@ def probe_report(
                             })
                         else:
                             adm_checks.append({"code": "CTO_PROVIDER_PREFLIGHT_REFUSED", "ok": True, "detail": "Passed."})
-                            # Verify live CTO incumbent tuple evidence BEFORE the final Monitor read so that
-                            # _check_monitor below is the very last I/O operation before emitting the verdict
-                            # while LOCK_SH remains held. Monitor's atomic claim/release is the authoritative
-                            # action-time lease fence.
+                            # Verify live CTO incumbent tuple evidence BEFORE the final Monitor read through
+                            # the bounded subprocess helper so slow capsule or /proc reads cannot exceed the
+                            # probe deadline or hold LOCK_SH past budget, and _check_monitor below stays the
+                            # very last I/O operation before emitting the verdict while LOCK_SH remains held.
+                            # Monitor's atomic claim/release is the authoritative action-time lease fence.
+                            incumbent_timed_out = False
                             verified_undirected_lease: tuple[int, str] | None = None
                             if (
                                 pkt_src is None
@@ -1256,7 +1336,7 @@ def probe_report(
                                 and isinstance(live_lease.get("lease_digest"), str)
                             ):
                                 try:
-                                    _verify_bootstrap_incumbent_tuple(
+                                    verified_ok = _verify_incumbent_bounded(
                                         state_root=rollover_lock.state_root,
                                         policy=policy,
                                         current_lease=live_lease,
@@ -1264,25 +1344,20 @@ def probe_report(
                                         account=designation["account"],
                                         model=designation["model"],
                                         effort=designation["effort"],
+                                        deadline=deadline,
                                     )
-                                except (OSError, ValueError):
-                                    verified_undirected_lease = None
-                                else:
+                                except subprocess.TimeoutExpired:
+                                    incumbent_timed_out = True
+                                    verified_ok = False
+                                except (OSError, subprocess.SubprocessError, ValueError):
+                                    verified_ok = False
+                                if verified_ok:
                                     verified_undirected_lease = (
                                         int(live_lease["generation"]),
                                         str(live_lease["lease_digest"]),
                                     )
 
-                            # Final authoritative Monitor read (last I/O before in-memory verdict + stdout flush).
-                            fresh_checks, fresh_lease = _check_monitor(deadline, designation)
-                            fresh_failed = [c for c in fresh_checks if not c["ok"]]
-                            if fresh_failed:
-                                adm_checks.extend(fresh_failed)
-                                lease_active = False
-                                lease_claimable = False
-                                exit_permitted = False
-                                emit_lease_status = False
-                            elif time.monotonic() >= deadline:
+                            if incumbent_timed_out:
                                 adm_checks.append({
                                     "code": "cto-probe-timeout",
                                     "ok": False,
@@ -1293,44 +1368,64 @@ def probe_report(
                                 exit_permitted = False
                                 emit_lease_status = False
                             else:
-                                live_lease = fresh_lease
-                                lease_active = live_lease is not None and live_lease.get("state") == "active"
-                                lease_claimable = live_lease is None or live_lease.get("state") in {"released", "closed"}
-                                if lease_active and designation is not None and live_lease is not None:
-                                    if pkt_src is not None:
-                                        # Directed exit permission binds to the exact source incumbent carried
-                                        # from the bounded rollover detection (cross-provider and same-seat).
-                                        exit_permitted = (
-                                            live_lease.get("generation") == pkt_src[1]
-                                            and live_lease.get("lease_digest") == pkt_src[2]
-                                            and _holder_matches_provider(live_lease, pkt_src[0])
-                                        )
-                                    elif designation["state"] == "confirmed" and receipt == "none":
-                                        # Confirmed undirected exit permission requires the exact lease-bound
-                                        # CTO tuple verified above at or above confirmed_generation.
-                                        src = designation.get("source")
-                                        src_map = src if isinstance(src, Mapping) else {}
-                                        conf_gen = designation.get("confirmed_generation")
-                                        on_source_gen = live_lease.get("generation") == src_map.get("stream_generation")
-                                        digest_ok = (not on_source_gen) or (
-                                            live_lease.get("lease_digest") == src_map.get("stream_lease_digest")
-                                        )
-                                        exit_permitted = (
-                                            verified_undirected_lease is not None
-                                            and live_lease.get("generation") == verified_undirected_lease[0]
-                                            and live_lease.get("lease_digest") == verified_undirected_lease[1]
-                                            and isinstance(conf_gen, int)
-                                            and isinstance(live_lease.get("generation"), int)
-                                            and live_lease["generation"] >= conf_gen
-                                            and digest_ok
-                                            and _holder_matches_provider(live_lease, designation["provider"])
-                                        )
-                                if mode == "exit" and lease_active and not exit_permitted:
+                                # Final authoritative Monitor read (last I/O before in-memory verdict + stdout flush).
+                                fresh_checks, fresh_lease = _check_monitor(deadline, designation)
+                                fresh_failed = [c for c in fresh_checks if not c["ok"]]
+                                if fresh_failed:
+                                    adm_checks.extend(fresh_failed)
+                                    lease_active = False
+                                    lease_claimable = False
+                                    exit_permitted = False
+                                    emit_lease_status = False
+                                elif time.monotonic() >= deadline:
                                     adm_checks.append({
-                                        "code": "cto-exit-incumbent-mismatch",
+                                        "code": "cto-probe-timeout",
                                         "ok": False,
-                                        "detail": "Active Monitor lease does not match the authorized incumbent for exit.",
+                                        "detail": "Probe exceeded its 15-second budget.",
                                     })
+                                    lease_active = False
+                                    lease_claimable = False
+                                    exit_permitted = False
+                                    emit_lease_status = False
+                                else:
+                                    live_lease = fresh_lease
+                                    lease_active = live_lease is not None and live_lease.get("state") == "active"
+                                    lease_claimable = live_lease is None or live_lease.get("state") in {"released", "closed"}
+                                    if lease_active and designation is not None and live_lease is not None:
+                                        if pkt_src is not None:
+                                            # Directed exit permission binds to the exact source incumbent carried
+                                            # from the bounded rollover detection (cross-provider and same-seat).
+                                            exit_permitted = (
+                                                live_lease.get("generation") == pkt_src[1]
+                                                and live_lease.get("lease_digest") == pkt_src[2]
+                                                and _holder_matches_provider(live_lease, pkt_src[0])
+                                            )
+                                        elif designation["state"] == "confirmed" and receipt == "none":
+                                            # Confirmed undirected exit permission requires the exact lease-bound
+                                            # CTO tuple verified above at or above confirmed_generation.
+                                            src = designation.get("source")
+                                            src_map = src if isinstance(src, Mapping) else {}
+                                            conf_gen = designation.get("confirmed_generation")
+                                            on_source_gen = live_lease.get("generation") == src_map.get("stream_generation")
+                                            digest_ok = (not on_source_gen) or (
+                                                live_lease.get("lease_digest") == src_map.get("stream_lease_digest")
+                                            )
+                                            exit_permitted = (
+                                                verified_undirected_lease is not None
+                                                and live_lease.get("generation") == verified_undirected_lease[0]
+                                                and live_lease.get("lease_digest") == verified_undirected_lease[1]
+                                                and isinstance(conf_gen, int)
+                                                and isinstance(live_lease.get("generation"), int)
+                                                and live_lease["generation"] >= conf_gen
+                                                and digest_ok
+                                                and _holder_matches_provider(live_lease, designation["provider"])
+                                            )
+                                    if mode == "exit" and lease_active and not exit_permitted:
+                                        adm_checks.append({
+                                            "code": "cto-exit-incumbent-mismatch",
+                                            "ok": False,
+                                            "detail": "Active Monitor lease does not match the authorized incumbent for exit.",
+                                        })
                 else:
                     refused = _REFUSAL.search(rollover_proc.stderr)
                     adm_checks.append({
@@ -1395,6 +1490,8 @@ def _report(provider: str, checks: list[Check]) -> int:
 def main(argv: list[str] | None = None) -> int:
     parser = _parser()
     args = parser.parse_args(argv)
+    if args.verify_incumbent_stdin:
+        return _run_verify_incumbent_stdin()
     if args.workspace is not None and not args.workspace.is_absolute():
         parser.error("--workspace must be absolute")
     if args.expected_interpreter is not None and not args.expected_interpreter.is_absolute():
