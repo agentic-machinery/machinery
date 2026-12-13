@@ -28,6 +28,77 @@ from tests.orchestration.test_thread_handoff import sample_snapshot
 REPO = Path(__file__).resolve().parents[2]
 
 
+def _write_sealed_incumbent_capsule(
+    state_root: Path,
+    stream: str,
+    *,
+    session_id: str,
+    lease_id: str,
+    generation: int,
+    fencing_token: int,
+    agent: str,
+    harness: str,
+    instance_id: str,
+    process_id: int,
+    task_id: str | None,
+    model: str | None,
+    effort: str | None,
+    account: str | None = None,
+    claude_config_dir: str | None = None,
+    codex_home: str | None = None,
+    host_id: str | None = None,
+    mode: int = 0o600,
+) -> tuple[Path, str]:
+    from lu_machinery.session_supervisor.remote import envelope_digest
+
+    stream_safe = stream.replace(":", "-").replace(" ", "-")
+    capsule_dir = state_root / ".agent" / "session-capsules" / stream_safe
+    capsule_dir.mkdir(parents=True, exist_ok=True)
+    capsule = {
+        "schema_version": 1,
+        "written_at": "2026-11-02T20:20:00Z",
+        "launcher": f"start-{agent}-cto.sh",
+        "epic": "epics",
+        "stream_id": stream,
+        "session_id": session_id,
+        "lease_id": lease_id,
+        "generation": generation,
+        "fencing_token": fencing_token,
+        "agent": agent,
+        "harness": harness,
+        "instance_id": instance_id,
+        "process_id": process_id,
+        "host_id": host_id,
+        "holder_kind": "process",
+        "task_id": task_id,
+        "model": model,
+        "effort": effort,
+        "account": account,
+        "claude_config_dir": claude_config_dir,
+        "codex_home": codex_home,
+    }
+    path = capsule_dir / f"2026-11-02T20-20-{generation:02d}Z-{process_id}.json"
+    path.write_text(json.dumps(capsule, indent=2) + "\n", encoding="utf-8")
+    path.chmod(mode)
+    digest = envelope_digest({
+        "stream_id": stream,
+        "session_id": session_id,
+        "lease_id": lease_id,
+        "generation": generation,
+        "fencing_token": fencing_token,
+        "holder": {
+            "agent": agent,
+            "harness": harness,
+            "instance_id": instance_id,
+            "task_id": task_id,
+            "process_id": process_id,
+            "holder_kind": "process",
+            "host_id": host_id,
+        },
+    })
+    return path, digest
+
+
 def _render_cto_host_fixture(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -134,8 +205,26 @@ def test_directed_cto_round_trip_binds_each_provider_and_rejects_receipt_drift(t
         monitor.update({
             "state": "active", "lease_digest": lease_digest(lease_from_environment()),
             "expires_at": "2026-11-03T12:00:00Z", "stream_id": stream, "generation": generation,
-            "holder": {"agent": provider, "harness": harness, "task_id": f"launcher-{provider}-cto"},
+            "holder": {"agent": provider, "harness": harness, "task_id": f"launcher-{provider}-cto", "process_id": 42},
         })
+        _write_sealed_incumbent_capsule(
+            tmp_path,
+            stream,
+            session_id=f"launcher-{thread}",
+            lease_id=f"lease-{generation}",
+            generation=generation,
+            fencing_token=generation,
+            agent=provider,
+            harness=harness,
+            instance_id=f"instance-{generation}",
+            process_id=42,
+            task_id=f"launcher-{provider}-cto",
+            model="claude-opus-5-5" if provider == "claude" else "gpt-6.3-astra",
+            effort="high",
+            account="a" if provider == "claude" else "sub",
+            claude_config_dir=str(acct_a) if provider == "claude" else None,
+            codex_home=str(_home / ".codex") if provider == "codex" else None,
+        )
         th.write_json_atomic(tmp_path / th.default_thread_lease_path(slot), {
             "state": "held", "owner_thread_id": thread, "agent": slot, "generation": generation,
         })
@@ -354,25 +443,102 @@ def test_directed_cto_round_trip_binds_each_provider_and_rejects_receipt_drift(t
     assert not (cfg / "cto-provider").exists() and not (cfg / "claude-account").exists()
 
 
-def test_cto_designation_cas_security_concurrency_and_lock_discipline(tmp_path, monkeypatch):
-    """Defect classes: concurrent CAS races, symlink/mode/schema/stale-gen tampering, and start.lock inversion."""
+def test_cto_designation_cas_security_concurrency_and_lock_discipline(tmp_path, monkeypatch, capsys):
+    """Defect classes: concurrent CAS races, unverified/mismatched bootstrap incumbent tuple,
+    divergent --repo-root lock bypass, symlink/mode/schema/stale-gen tampering, and start.lock inversion."""
     import concurrent.futures
     import fcntl
 
     _rollover_fixture(monkeypatch)
-    _home, _workspace, cfg, _acct_a, _acct_b = _render_cto_host_fixture(tmp_path, monkeypatch)
+    _home, _workspace, cfg, acct_a, acct_b = _render_cto_host_fixture(tmp_path, monkeypatch)
     monkeypatch.setattr(th, "shared_state_root", lambda: tmp_path)
     stream = th.cto_rollover_stream()
-    lease_dig = "a" * 64
+    capsule_path, lease_dig = _write_sealed_incumbent_capsule(
+        tmp_path,
+        stream,
+        session_id="launcher-boot",
+        lease_id="lease-10",
+        generation=10,
+        fencing_token=10,
+        agent="claude",
+        harness="claude-code",
+        instance_id="instance-10",
+        process_id=999999,
+        task_id="launcher-claude-driver",
+        model="claude-opus-5-5",
+        effort="high",
+        claude_config_dir=str(acct_a),
+    )
     monitor = {
         "state": "active",
         "stream_id": stream,
         "generation": 10,
         "lease_digest": lease_dig,
         "expires_at": "2026-11-03T12:00:00Z",
-        "holder": {"agent": "claude", "harness": "claude-code", "task_id": "launcher-claude-driver"},
+        "holder": {"agent": "claude", "harness": "claude-code", "task_id": "launcher-claude-driver", "process_id": 999999},
     }
     monkeypatch.setattr(RemoteEpicClient, "stream", lambda self, key, **_: {"lease": monitor} if key == stream else {})
+
+    # F3: divergent --repo-root or state_root cannot lock a separate .cto-rollover.lock for the shared host designation.
+    divergent = tmp_path / "other-checkout"
+    divergent.mkdir()
+    with pytest.raises(ValueError, match="CTO_DESIGNATION_STATE_ROOT_MISMATCH"):
+        th.set_cto_designation(
+            state_root=divergent, provider="claude", account="a", model="claude-opus-5-5", effort="high",
+            approval_ref="op-boot", source_generation=10, source_lease_digest=lease_dig, bootstrap=True,
+        )
+    assert th.main([
+        "--repo-root", str(divergent), "cto-designation-set", "--bootstrap",
+        "--provider", "claude", "--account", "a", "--model", "claude-opus-5-5", "--effort", "high",
+        "--approval-ref", "op-boot", "--source-generation", "10", "--source-lease-digest", lease_dig,
+    ]) == 2
+    assert json.loads(capsys.readouterr().out)["error_code"] == "CTO_DESIGNATION_STATE_ROOT_MISMATCH"
+    assert th.main([
+        "--repo-root", str(divergent), "cancel-cto",
+        "--agent", "claude-epics", "--lineage-id", "lineage-x", "--rollover-id", "rollover-x", "--generation", "1",
+    ]) == 2
+    assert json.loads(capsys.readouterr().out)["error_code"] == "CTO_DESIGNATION_STATE_ROOT_MISMATCH"
+
+    # F5: bootstrap refuses missing, world-readable, wrong-model (Sonnet), or wrong-account runtime evidence.
+    saved_capsule = capsule_path.read_bytes()
+    capsule_path.unlink()
+    with pytest.raises(ValueError, match="CTO_DESIGNATION_INCUMBENT_UNVERIFIED"):
+        th.set_cto_designation(
+            state_root=tmp_path, provider="claude", account="a", model="claude-opus-5-5", effort="high",
+            approval_ref="op-boot", source_generation=10, source_lease_digest=lease_dig, bootstrap=True,
+        )
+    capsule_path.write_bytes(saved_capsule)
+    capsule_path.chmod(0o644)
+    with pytest.raises(ValueError, match="CTO_DESIGNATION_INCUMBENT_UNVERIFIED"):
+        th.set_cto_designation(
+            state_root=tmp_path, provider="claude", account="a", model="claude-opus-5-5", effort="high",
+            approval_ref="op-boot", source_generation=10, source_lease_digest=lease_dig, bootstrap=True,
+        )
+    # Default-Sonnet incumbent on the same epics lease refuses Opus bootstrap.
+    _write_sealed_incumbent_capsule(
+        tmp_path, stream, session_id="launcher-boot", lease_id="lease-10", generation=10, fencing_token=10,
+        agent="claude", harness="claude-code", instance_id="instance-10", process_id=999999,
+        task_id="launcher-claude-driver", model="claude-sonnet-5-5", effort="high", claude_config_dir=str(acct_a),
+    )
+    with pytest.raises(ValueError, match="CTO_DESIGNATION_INCUMBENT_MISMATCH"):
+        th.set_cto_designation(
+            state_root=tmp_path, provider="claude", account="a", model="claude-opus-5-5", effort="high",
+            approval_ref="op-boot", source_generation=10, source_lease_digest=lease_dig, bootstrap=True,
+        )
+    # Wrong Claude account directory refuses bootstrap for account a.
+    _write_sealed_incumbent_capsule(
+        tmp_path, stream, session_id="launcher-boot", lease_id="lease-10", generation=10, fencing_token=10,
+        agent="claude", harness="claude-code", instance_id="instance-10", process_id=999999,
+        task_id="launcher-claude-driver", model="claude-opus-5-5", effort="high", claude_config_dir=str(acct_b),
+    )
+    with pytest.raises(ValueError, match="CTO_DESIGNATION_INCUMBENT_MISMATCH"):
+        th.set_cto_designation(
+            state_root=tmp_path, provider="claude", account="a", model="claude-opus-5-5", effort="high",
+            approval_ref="op-boot", source_generation=10, source_lease_digest=lease_dig, bootstrap=True,
+        )
+    # Restore valid Opus + account a sealed 0600 capsule.
+    capsule_path.write_bytes(saved_capsule)
+    capsule_path.chmod(0o600)
 
     # Corrupt legacy claude-account blocks bootstrap (never defaults to a).
     (cfg / "claude-account").write_text("corrupt-account\n")
@@ -547,8 +713,26 @@ def test_cto_rollover_lock_order_and_cancel_vs_advance_interleaving(tmp_path, mo
         monitor.update({
             "state": "active", "lease_digest": lease_digest(lease_from_environment()),
             "expires_at": "2026-11-03T12:00:00Z", "stream_id": stream, "generation": generation,
-            "holder": {"agent": provider, "harness": harness, "task_id": f"launcher-{provider}-cto"},
+            "holder": {"agent": provider, "harness": harness, "task_id": f"launcher-{provider}-cto", "process_id": 42},
         })
+        _write_sealed_incumbent_capsule(
+            tmp_path,
+            stream,
+            session_id=f"launcher-{thread}",
+            lease_id=f"lease-{generation}",
+            generation=generation,
+            fencing_token=generation,
+            agent=provider,
+            harness=harness,
+            instance_id=f"instance-{generation}",
+            process_id=42,
+            task_id=f"launcher-{provider}-cto",
+            model="claude-opus-5-5" if provider == "claude" else "gpt-6.3-astra",
+            effort="high",
+            account="a" if provider == "claude" else "sub",
+            claude_config_dir=str(acct_a) if provider == "claude" else None,
+            codex_home=str(_home / ".codex") if provider == "codex" else None,
+        )
         th.write_json_atomic(tmp_path / th.default_thread_lease_path(slot), {
             "state": "held", "owner_thread_id": thread, "agent": slot, "generation": generation,
         })
@@ -635,6 +819,116 @@ def test_cto_rollover_lock_order_and_cancel_vs_advance_interleaving(tmp_path, mo
     assert invoke("confirm-replacement", *pargs2)["status"] == "started"
     assert lock_events[:2] == [("acquire", ".cto-rollover.lock"), ("acquire", ".native-intent.lock")]
     assert not (cfg / "cto-provider").exists() and not (cfg / "claude-account").exists()
+
+
+def test_cto_advance_confirm_recovers_after_partial_write(tmp_path, monkeypatch, capsys):
+    """Defect class: interrupted advance-cto --confirm leaving packet started while designation stays pending_transfer."""
+    gather_git = th.gather_git_state
+    _rollover_fixture(monkeypatch)
+    _home, _workspace, cfg, acct_a, _acct_b = _render_cto_host_fixture(tmp_path, monkeypatch)
+    primary = tmp_path / "primary"
+    primary.mkdir()
+    git(primary, "init", "--template=")
+    git(primary, "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid",
+        "commit", "--allow-empty", "-m", "primary")
+    monkeypatch.setattr(th, "primary_root", lambda: primary)
+    monkeypatch.setattr(th, "shared_state_root", lambda: tmp_path)
+    monkeypatch.setattr(th, "gather_git_state", gather_git)
+    stream = th.cto_rollover_stream()
+    note: dict[str, object] = {}
+    monitor: dict[str, object] = {}
+    monkeypatch.setattr(handoff_select, "read_newest_handoff_note", lambda lane: note if lane == "cto" else None)
+    monkeypatch.setattr(RemoteEpicClient, "stream", lambda self, key, **_: {"lease": monitor} if key == stream else {})
+    monkeypatch.setenv("SESSION_SEAT", "cto")
+    monkeypatch.setenv("SESSION_EPIC", "epics")
+    monkeypatch.delenv("LEARN_UKRAINIAN_DISPATCH_TASK_ID", raising=False)
+    monkeypatch.setattr(session_supervisor, "codex_cto_hook_identity", lambda payload, event: "codex-cto-" + payload["session_id"])
+
+    def select(provider: str, thread: str, generation: int) -> None:
+        slot, harness = th.CTO_ROLLOVER_SLOTS[provider]
+        for key, value in {
+            "ID": stream, "SESSION_ID": f"launcher-{thread}", "LEASE_ID": f"lease-{generation}",
+            "GENERATION": str(generation), "FENCING_TOKEN": str(generation), "AGENT": provider,
+            "INSTANCE_ID": f"instance-{generation}", "HARNESS": harness,
+            "TASK_ID": f"launcher-{provider}-cto", "PROCESS_ID": "42",
+        }.items():
+            monkeypatch.setenv(f"SESSION_STREAM_{key}", value)
+        monkeypatch.setenv("SESSION_HANDOFF_AGENT", slot)
+        monkeypatch.setenv("LEARN_UKRAINIAN_SESSION_ID", thread)
+        if provider == "claude":
+            monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(acct_a))
+            monkeypatch.delenv("CODEX_HOME", raising=False)
+        else:
+            monkeypatch.delenv("CLAUDE_CONFIG_DIR", raising=False)
+            monkeypatch.setenv("CODEX_HOME", str(_home / ".codex"))
+        monitor.update({
+            "state": "active", "lease_digest": lease_digest(lease_from_environment()),
+            "expires_at": "2026-11-03T12:00:00Z", "stream_id": stream, "generation": generation,
+            "holder": {"agent": provider, "harness": harness, "task_id": f"launcher-{provider}-cto", "process_id": 42},
+        })
+        _write_sealed_incumbent_capsule(
+            tmp_path, stream, session_id=f"launcher-{thread}", lease_id=f"lease-{generation}",
+            generation=generation, fencing_token=generation, agent=provider, harness=harness,
+            instance_id=f"instance-{generation}", process_id=42, task_id=f"launcher-{provider}-cto",
+            model="claude-opus-5-5" if provider == "claude" else "gpt-6.3-astra", effort="high",
+            account="a" if provider == "claude" else "sub",
+            claude_config_dir=str(acct_a) if provider == "claude" else None,
+            codex_home=str(_home / ".codex") if provider == "codex" else None,
+        )
+        th.write_json_atomic(tmp_path / th.default_thread_lease_path(slot), {
+            "state": "held", "owner_thread_id": thread, "agent": slot, "generation": generation,
+        })
+
+    def invoke(*args: str, rc: int = 0) -> dict[str, object]:
+        assert th.main(list(args)) == rc
+        return json.loads(capsys.readouterr().out)
+
+    select("claude", "c-1", 1)
+    th.set_cto_designation(
+        state_root=tmp_path, provider="claude", account="a", model="claude-opus-5-5", effort="high",
+        approval_ref="op-1", source_generation=1, source_lease_digest=monitor["lease_digest"], bootstrap=True,
+    )
+    des = th.set_cto_designation(
+        state_root=tmp_path, provider="codex", account="sub", model="gpt-6.3-astra", effort="high",
+        approval_ref="op-2", source_generation=1, source_lease_digest=monitor["lease_digest"], expected_revision=1,
+        source_provider="claude", source_account="a", source_model="claude-opus-5-5", source_effort="high",
+    )
+    note.update(
+        id="C-10", created_utc="2026-11-02T20:22:30Z",
+        statement=(
+            f"1. Reconcile.\nHandoff token: tok-10\nPredecessor thread: c-1\nStream generation: 1\n"
+            f"Destination provider: codex\nDesignation revision: {des['revision']}\nTarget digest: {des['tuple_digest']}\n"
+        ),
+    )
+    prepared = invoke("prepare", "--agent", "claude-epics", "--active-thread-id", "c-1", "--cto-target", "codex", "--cto-note", "C-10")
+    pargs = ("--agent", prepared["agent"], "--lineage-id", prepared["lineage_id"], "--rollover-id", prepared["rollover_id"])
+    receipt = invoke("detect", "--agent", "codex-epics", "--stream", stream, "--cto-target", "codex")["cto_receipt"]
+    monkeypatch.setenv(th.CTO_ROLLOVER_RECEIPT_ENV, receipt)
+    monkeypatch.setenv("CTO_DESIGNATION_REVISION", str(des["revision"]))
+    monkeypatch.setenv("CTO_DESIGNATION_DIGEST", des["designation_digest"])
+    select("codex", "x-2", 2)
+    assert invoke("advance-cto", *pargs, "--thread-id", "x-2")["status"] == "resumed"
+
+    # Interrupt after writing the terminal started packet but before updating cto-designation.v1.json.
+    real_write = th._write_cto_designation_atomic
+    with monkeypatch.context() as patch:
+        patch.setattr(th, "_write_cto_designation_atomic", lambda *_a, **_kw: (_ for _ in ()).throw(ValueError("CTO_DESIGNATION_WRITE_FAILED")))
+        assert invoke("advance-cto", *pargs, "--thread-id", "x-2", "--confirm", rc=2)["error_code"] == "CTO_DESIGNATION_WRITE_FAILED"
+    assert th.load_state(tmp_path / prepared["state_file"])["replacement"]["status"] == "started"
+    assert json.loads((cfg / "cto-designation.v1.json").read_text())["state"] == "pending_transfer"
+
+    # Non-confirm call cannot mask unfinished confirmation; wrong destination cannot repair it.
+    assert invoke("advance-cto", *pargs, "--thread-id", "x-2", rc=2)["error_code"] == "CTO_ROLLOVER_CONFIRM_REQUIRED"
+    select("codex", "x-2", 3)
+    assert invoke("advance-cto", *pargs, "--thread-id", "x-2", "--confirm", rc=2)["error_code"] == "CTO_ROLLOVER_DESTINATION_CHANGED"
+    assert json.loads((cfg / "cto-designation.v1.json").read_text())["state"] == "pending_transfer"
+
+    # Exact destination retry repairs cto-designation.v1.json to confirmed with confirmed_generation == 2.
+    select("codex", "x-2", 2)
+    monkeypatch.setattr(th, "_write_cto_designation_atomic", real_write)
+    assert invoke("advance-cto", *pargs, "--thread-id", "x-2", "--confirm")["status"] == "started"
+    repaired = json.loads((cfg / "cto-designation.v1.json").read_text())
+    assert repaired["state"] == "confirmed" and repaired["confirmed_generation"] == 2
 
 
 @pytest.fixture(params=["codex-infra", "codex-devops"])

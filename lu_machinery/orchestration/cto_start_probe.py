@@ -137,8 +137,22 @@ def _canonical_interpreter(path: Path) -> Path:
     return candidate
 
 
+_VALID_PROVIDERS = frozenset({"claude", "codex"})
+_VALID_ACCOUNT_LABELS = frozenset({"a", "b", "sub", "b-sub"})
+_AMBIENT_CTO_ENV_VARS = frozenset({
+    "CTO_DESIGNATION_REVISION",
+    "CTO_DESIGNATION_DIGEST",
+    "CTO_DESIGNATION_TUPLE_DIGEST",
+    "CTO_DESIGNATION_ROLE_SHA256",
+    "CTO_START_EXPECTED_REVISION",
+    "CTO_START_EXPECTED_DIGEST",
+    "CTO_START_EXPECTED_ROLE_SHA256",
+    "CTO_START_EXPECTED_RECEIPT",
+})
+
+
 def _clean_subprocess_env(*, strip_cap_override: bool = False) -> dict[str, str]:
-    drop = {"BASH_ENV", "ENV", "SHELLOPTS", "BASHOPTS"}
+    drop = {"BASH_ENV", "ENV", "SHELLOPTS", "BASHOPTS", *_AMBIENT_CTO_ENV_VARS}
     if strip_cap_override:
         drop.add("LU_CLAUDE_CAP_OVERRIDE")
     return {
@@ -148,25 +162,42 @@ def _clean_subprocess_env(*, strip_cap_override: bool = False) -> dict[str, str]
     }
 
 
+def _pgroup_alive(pgid: int) -> bool:
+    try:
+        os.killpg(pgid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except OSError:
+        return False
+    return True
+
+
 def _kill_process_group(pid: int, deadline: float) -> None:
     try:
         os.killpg(pid, signal.SIGTERM)
-    except ProcessLookupError:
-        return
-    except OSError:
+    except (ProcessLookupError, OSError):
         return
     grace = min(0.25, max(0.05, deadline - time.monotonic()))
     end = time.monotonic() + grace
+    leader_reaped = False
     while time.monotonic() < end:
-        try:
-            done_pid, _status = os.waitpid(pid, os.WNOHANG)
-            if done_pid == pid:
-                return
-        except ChildProcessError:
+        if not leader_reaped:
+            try:
+                done_pid, _status = os.waitpid(pid, os.WNOHANG)
+                if done_pid == pid:
+                    leader_reaped = True
+            except ChildProcessError:
+                leader_reaped = True
+        if not _pgroup_alive(pid):
             return
         time.sleep(0.02)  # nosemgrep: python.lang.best-practice.arbitrary-sleep
     with contextlib.suppress(ProcessLookupError, OSError):
         os.killpg(pid, signal.SIGKILL)
+    if not leader_reaped:
+        with contextlib.suppress(ChildProcessError, OSError):
+            os.waitpid(pid, os.WNOHANG)
 
 
 def _run_bounded(
@@ -214,9 +245,12 @@ def _call(
     function: str,
     *args: str,
     deadline: float | None = None,
+    extra_env: Mapping[str, str] | None = None,
 ) -> subprocess.CompletedProcess[str]:
     eff_deadline = time.monotonic() + DEFAULT_PROBE_TIMEOUT_SECONDS if deadline is None else deadline
     env = _clean_subprocess_env(strip_cap_override=True)
+    if extra_env:
+        env.update(extra_env)
     return _run_bounded(
         [
             "bash",
@@ -545,9 +579,10 @@ Related: lu_machinery/lib/lu-start-cto.workspace.sh; machinery #2662.""",
     )
     parser.add_argument(
         "--mode",
-        choices=("admission", "capability"),
+        choices=("admission", "exit", "capability"),
         default="admission",
-        help="admission (default): require approved designation and start permission; "
+        help="admission (default): require approved designation, claimable stream lease, and start permission; "
+        "exit: verify live incumbent exit permission; "
         "capability: evaluate read-only candidate capability separately from start/exit permission.",
     )
     parser.add_argument(
@@ -602,24 +637,41 @@ def probe_report(
         target_effort: str | None,
         root: Path | None,
         designation: Mapping[str, Any] | None,
+        lease_claimable: bool = False,
         exit_permitted: bool = False,
     ) -> dict[str, Any]:
         checks = [*cap_checks, *adm_checks]
         timed_out = any(c["code"] == "cto-probe-timeout" for c in checks)
         cap_ok = bool(cap_checks) and all(c["ok"] for c in cap_checks) and not timed_out
-        adm_ok = bool(adm_checks) and all(c["ok"] for c in adm_checks) and not timed_out
-        start_ok = cap_ok and adm_ok
-        ready = cap_ok if mode == "capability" else start_ok
+        adm_base_ok = (
+            bool(adm_checks)
+            and all(
+                c["ok"]
+                for c in adm_checks
+                if c["code"] not in {"cto-monitor-lease-active", "cto-monitor-lease-inactive"}
+            )
+            and not timed_out
+        )
+        start_ok = cap_ok and adm_base_ok and lease_claimable
+        exit_ok = cap_ok and adm_base_ok and exit_permitted
+        if mode == "capability":
+            ready = cap_ok
+        elif mode == "exit":
+            ready = exit_ok
+        else:
+            ready = start_ok
+        safe_provider = target_provider if target_provider in _VALID_PROVIDERS else None
+        safe_account = target_account if target_account in _VALID_ACCOUNT_LABELS else None
         tuple_dig = (
-            cto_tuple_digest(target_provider, target_account, target_model, target_effort)
-            if target_provider and target_account and target_model and target_effort
+            cto_tuple_digest(safe_provider, safe_account, target_model, target_effort)
+            if safe_provider and safe_account and target_model and target_effort
             else None
         )
         return {
             "schema_version": 2,
             "mode": mode,
-            "provider": target_provider,
-            "account": target_account,
+            "provider": safe_provider,
+            "account": safe_account,
             "model": target_model,
             "effort": target_effort,
             "tuple_digest": tuple_dig,
@@ -631,7 +683,7 @@ def probe_report(
             "release": release,
             "capability_ready": cap_ok,
             "start_permitted": start_ok,
-            "exit_permitted": bool(start_ok and exit_permitted),
+            "exit_permitted": exit_ok,
             "ready": ready,
             "checks": checks,
             "checked_at": datetime.now(UTC).isoformat(),
@@ -875,12 +927,41 @@ def probe_report(
             des_code, des_ok, des_detail = "CTO_DESIGNATION_DIGEST_MISMATCH", False, "Designation digest did not match."
         adm_checks.append({"code": des_code, "ok": des_ok, "detail": des_detail})
 
+    lease_active = live_lease is not None and live_lease.get("state") == "active"
+    lease_claimable = live_lease is None or live_lease.get("state") in {"released", "closed"}
+    if lease_active:
+        if mode == "admission":
+            adm_checks.append({
+                "code": "cto-monitor-lease-active",
+                "ok": False,
+                "detail": "An active CTO incumbent holds the stream lease; start requires a released lease.",
+            })
+        elif mode == "exit":
+            adm_checks.append({
+                "code": "cto-monitor-lease-active",
+                "ok": True,
+                "detail": "Active CTO incumbent stream lease verified for exit.",
+            })
+    elif mode == "exit":
+        adm_checks.append({
+            "code": "cto-monitor-lease-inactive",
+            "ok": False,
+            "detail": "No active CTO incumbent holds the stream lease.",
+        })
+
     exit_permitted = False
     if time.monotonic() >= deadline:
         adm_checks.append({"code": "cto-probe-timeout", "ok": False, "detail": "Probe exceeded its 15-second budget."})
     else:
+        rollover_env: dict[str, str] = {}
+        if designation is not None:
+            rollover_env["CTO_DESIGNATION_REVISION"] = str(designation["revision"])
+            rollover_env["CTO_DESIGNATION_DIGEST"] = str(designation["designation_digest"])
         try:
-            rollover_proc = _call(root, "cto_start_rollover", target_provider, "-B", deadline=deadline)
+            rollover_proc = _call(
+                root, "cto_start_rollover", target_provider, "-B",
+                deadline=deadline, extra_env=rollover_env,
+            )
         except subprocess.TimeoutExpired:
             adm_checks.append({"code": "cto-probe-timeout", "ok": False, "detail": "Rollover check timed out."})
         except (OSError, subprocess.SubprocessError):
@@ -892,17 +973,33 @@ def probe_report(
         else:
             if rollover_proc.returncode == 0:
                 receipt = rollover_proc.stdout.strip()
-                adm_checks.append({"code": "CTO_PROVIDER_PREFLIGHT_REFUSED", "ok": True, "detail": "Passed."})
-                if (
-                    live_lease is not None
-                    and live_lease.get("state") == "active"
-                    and designation is not None
-                    and (
-                        re.fullmatch(r"[0-9a-f]{64}", receipt)
-                        or (designation["state"] == "confirmed" and receipt == "none")
-                    )
-                ):
-                    exit_permitted = True
+                drifted = False
+                if designation is not None:
+                    try:
+                        latest = read_cto_designation_file(cfg, policy=policy, check_enabled=False)
+                        drifted = (
+                            latest["revision"] != designation["revision"]
+                            or latest["designation_digest"] != designation["designation_digest"]
+                        )
+                    except (CtoDesignationRefused, OSError, ValueError):
+                        drifted = True
+                if drifted:
+                    adm_checks.append({
+                        "code": "CTO_DESIGNATION_REVISION_CHANGED",
+                        "ok": False,
+                        "detail": "Designation changed while evaluating rollover admission.",
+                    })
+                else:
+                    adm_checks.append({"code": "CTO_PROVIDER_PREFLIGHT_REFUSED", "ok": True, "detail": "Passed."})
+                    if (
+                        lease_active
+                        and designation is not None
+                        and (
+                            re.fullmatch(r"[0-9a-f]{64}", receipt)
+                            or (designation["state"] == "confirmed" and receipt == "none")
+                        )
+                    ):
+                        exit_permitted = True
             else:
                 refused = _REFUSAL.search(rollover_proc.stderr)
                 adm_checks.append({
@@ -918,6 +1015,7 @@ def probe_report(
         target_effort=target_effort,
         root=root,
         designation=designation,
+        lease_claimable=lease_claimable,
         exit_permitted=exit_permitted,
     )
 

@@ -25,7 +25,7 @@ import sys
 import urllib.error
 import urllib.request
 import uuid
-from collections.abc import Callable, Iterable, Iterator, Mapping
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from contextlib import ExitStack, closing, contextmanager
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -108,9 +108,13 @@ def resolve_roots(repo_root_arg: Path | None) -> tuple[Path, Path]:
 
 
 def _resolve_cto_roots(repo_root_arg: Path | None) -> tuple[Path, Path]:
+    canonical_state = shared_state_root().resolve()
     if repo_root_arg is not None:
-        return resolve_roots(repo_root_arg)
-    return primary_root().resolve(), shared_state_root()
+        repo_root, state_root = resolve_roots(repo_root_arg)
+        if state_root.resolve() != canonical_state:
+            raise ValueError("CTO_DESIGNATION_STATE_ROOT_MISMATCH")
+        return repo_root, canonical_state
+    return primary_root().resolve(), canonical_state
 
 
 def normalize_agent_name(value: str | None) -> str:
@@ -2668,7 +2672,10 @@ def cmd_prepare(args: argparse.Namespace) -> int:
         or os.environ.get("SESSION_SEAT") == "cto"
     )
     if is_cto:
-        _, state_root = _resolve_cto_roots(args.repo_root)
+        try:
+            _, state_root = _resolve_cto_roots(args.repo_root)
+        except ValueError as exc:
+            return _cto_refusal(exc)
         with (
             task_family_advisory_lock(state_root / ".agent" / "thread-rollovers" / ".cto-rollover.lock"),
             task_family_advisory_lock(lock_path),
@@ -2683,6 +2690,8 @@ def _cmd_prepare_locked(args: argparse.Namespace) -> int:
         roots = _resolve_cto_roots if getattr(args, "cto_target", None) else resolve_roots
         repo_root, state_root = roots(args.repo_root)
     except ValueError as exc:
+        if getattr(args, "cto_target", None):
+            return _cto_refusal(exc)
         print(json.dumps({"error": str(exc)}, indent=2))
         return 2
     now = utc_now()
@@ -4824,6 +4833,267 @@ def _assert_monitor_holder_matches_provider(lease: Mapping[str, Any], provider: 
         raise ValueError("CTO_DESIGNATION_SOURCE_LEASE_UNVERIFIED")
 
 
+_CLAUDE_BOOTSTRAP_OVERRIDE_VARS = frozenset({
+    "ANTHROPIC_BASE_URL",
+    "ANTHROPIC_AUTH_TOKEN",
+    "ANTHROPIC_API_KEY",
+    "ANTHROPIC_MODEL",
+    "ANTHROPIC_DEFAULT_OPUS_MODEL",
+    "ANTHROPIC_DEFAULT_SONNET_MODEL",
+    "ANTHROPIC_DEFAULT_HAIKU_MODEL",
+    "ANTHROPIC_DEFAULT_FABLE_MODEL",
+    "CLAUDE_CODE_SUBAGENT_MODEL",
+    "CLAUDE_CODE_EFFORT_LEVEL",
+    "CLAUDE_CODE_USE_BEDROCK",
+    "CLAUDE_CODE_USE_VERTEX",
+    "CLAUDE_CODE_USE_FOUNDRY",
+    "CLAUDE_CODE_USE_MANTLE",
+    "CLAUDE_CODE_USE_ANTHROPIC_AWS",
+})
+_CODEX_BOOTSTRAP_OVERRIDE_VARS = frozenset({
+    "OPENAI_API_KEY",
+    "CODEX_API_KEY",
+    "CODEX_ACCESS_TOKEN",
+    "OPENAI_BASE_URL",
+})
+
+
+def _canonical_real_dir(raw: Any) -> Path | None:
+    if not isinstance(raw, str) or not raw.startswith("/"):
+        return None
+    try:
+        resolved = Path(raw).resolve(strict=True)
+    except OSError:
+        return None
+    return resolved if resolved.is_dir() else None
+
+
+def _expected_incumbent_account_dir(policy: Mapping[str, str], provider: str, account: str) -> Path:
+    from lu_machinery.agent_runtime.codex_accounts import CodexAccountRefused, codex_account_home
+
+    try:
+        if provider == "claude":
+            key = f"ACCOUNT_{account.upper()}"
+            resolved = Path(policy[key]).resolve(strict=True)
+        else:
+            resolved = codex_account_home(account).resolve(strict=True)
+    except (KeyError, OSError, ValueError, CodexAccountRefused) as exc:
+        raise ValueError("CTO_DESIGNATION_INCUMBENT_UNVERIFIED") from exc
+    if not resolved.is_dir():
+        raise ValueError("CTO_DESIGNATION_INCUMBENT_UNVERIFIED")
+    return resolved
+
+
+def _capsule_matches_live_lease(capsule: Mapping[str, Any], current_lease: Mapping[str, Any]) -> bool:
+    from lu_machinery.session_supervisor.remote import envelope_digest
+
+    if (
+        capsule.get("stream_id") != current_lease.get("stream_id")
+        or capsule.get("generation") != current_lease.get("generation")
+        or type(capsule.get("fencing_token")) is not int
+        or not isinstance(capsule.get("session_id"), str)
+        or not isinstance(capsule.get("lease_id"), str)
+        or not isinstance(capsule.get("agent"), str)
+        or not isinstance(capsule.get("harness"), str)
+        or not isinstance(capsule.get("instance_id"), str)
+        or type(capsule.get("process_id")) is not int
+    ):
+        return False
+    envelope = {
+        "stream_id": capsule["stream_id"],
+        "session_id": capsule["session_id"],
+        "lease_id": capsule["lease_id"],
+        "generation": capsule["generation"],
+        "fencing_token": capsule["fencing_token"],
+        "holder": {
+            "agent": capsule["agent"],
+            "harness": capsule["harness"],
+            "instance_id": capsule["instance_id"],
+            "task_id": capsule.get("task_id"),
+            "process_id": capsule["process_id"],
+            "holder_kind": capsule.get("holder_kind") or "process",
+            "host_id": capsule.get("host_id"),
+        },
+    }
+    try:
+        return bool(envelope_digest(envelope) == current_lease["lease_digest"])
+    except (KeyError, TypeError, ValueError):
+        return False
+
+
+def _single_cli_option(argv: Sequence[str], flags: tuple[str, ...]) -> str | None:
+    values: list[str] = []
+    idx = 1
+    while idx < len(argv):
+        arg = argv[idx]
+        if arg == "--":
+            break
+        matched = False
+        for flag in flags:
+            if arg == flag and idx + 1 < len(argv):
+                values.append(argv[idx + 1])
+                idx += 2
+                matched = True
+                break
+            prefix = f"{flag}="
+            if arg.startswith(prefix):
+                values.append(arg[len(prefix):])
+                idx += 1
+                matched = True
+                break
+        if not matched:
+            idx += 1
+    return values[0] if len(values) == 1 else None
+
+
+def _codex_cli_reasoning_effort(argv: Sequence[str]) -> str | None:
+    values: list[str] = []
+    idx = 1
+    while idx < len(argv):
+        arg = argv[idx]
+        if arg == "--":
+            break
+        raw_opt: str | None = None
+        if arg in {"-c", "--config"} and idx + 1 < len(argv):
+            raw_opt = argv[idx + 1]
+            idx += 2
+        elif arg.startswith("--config="):
+            raw_opt = arg[len("--config="):]
+            idx += 1
+        else:
+            idx += 1
+            continue
+        if raw_opt and raw_opt.startswith("model_reasoning_effort="):
+            val = raw_opt[len("model_reasoning_effort="):].strip()
+            if len(val) >= 2 and val[0] == val[-1] and val[0] in {'"', "'"}:
+                val = val[1:-1]
+            values.append(val)
+    return values[0] if len(values) == 1 else None
+
+
+def _verify_bootstrap_incumbent_tuple(
+    *,
+    state_root: Path,
+    policy: Mapping[str, str],
+    current_lease: Mapping[str, Any],
+    provider: str,
+    account: str,
+    model: str,
+    effort: str,
+) -> None:
+    """Verify live incumbent (provider, account, model, effort) bound to lease generation and digest."""
+    from lu_machinery.session_streams.hooks import lease_from_environment
+    from lu_machinery.session_supervisor.remote import lease_digest
+
+    expected_dir = _expected_incumbent_account_dir(policy, provider, account)
+    expected_harness = "codex-cli" if provider == "codex" else "claude-code"
+    my_uid = os.geteuid()
+
+    # Source A: sealed 0600 session capsule bound to the exact lease_digest.
+    stream_safe = str(current_lease["stream_id"]).replace(":", "-").replace(" ", "-")
+    agent_dir = state_root / ".agent"
+    capsules_root = agent_dir / "session-capsules"
+    capsule_dir = capsules_root / stream_safe
+    if (
+        capsule_dir.is_dir()
+        and not agent_dir.is_symlink()
+        and not capsules_root.is_symlink()
+        and not capsule_dir.is_symlink()
+    ):
+        for entry in sorted(capsule_dir.glob("*.json"), reverse=True):
+            try:
+                info = os.lstat(entry)
+            except OSError:
+                continue
+            if not stat.S_ISREG(info.st_mode) or info.st_uid != my_uid or (info.st_mode & 0o077) != 0:
+                continue
+            try:
+                capsule = json_depth.loads(entry.read_bytes(), max_depth=64)
+            except (OSError, ValueError, RecursionError):
+                continue
+            if not isinstance(capsule, dict) or not _capsule_matches_live_lease(capsule, current_lease):
+                continue
+            has_tuple = any(
+                capsule.get(field) is not None
+                for field in ("model", "effort", "account", "claude_config_dir", "codex_home")
+            )
+            if not has_tuple:
+                continue
+            if (
+                capsule.get("agent") != provider
+                or capsule.get("harness") != expected_harness
+                or capsule.get("model") != model
+                or capsule.get("effort") != effort
+            ):
+                raise ValueError("CTO_DESIGNATION_INCUMBENT_MISMATCH")
+            if provider == "claude":
+                if (
+                    _canonical_real_dir(capsule.get("claude_config_dir")) != expected_dir
+                    or (capsule.get("account") is not None and capsule.get("account") != account)
+                ):
+                    raise ValueError("CTO_DESIGNATION_INCUMBENT_MISMATCH")
+            else:
+                if (
+                    capsule.get("account") != account
+                    or _canonical_real_dir(capsule.get("codex_home")) != expected_dir
+                ):
+                    raise ValueError("CTO_DESIGNATION_INCUMBENT_MISMATCH")
+            return
+
+    # Source B: live same-UID process inspection bound to the exact lease_digest.
+    holder = current_lease.get("holder")
+    holder_pid = holder.get("process_id") if isinstance(holder, dict) else None
+    if type(holder_pid) is int and holder_pid > 1:
+        proc_dir = Path("/proc") / str(holder_pid)
+        try:
+            proc_stat = os.stat(proc_dir)
+            if proc_stat.st_uid == my_uid:
+                raw_env = (proc_dir / "environ").read_bytes()
+                raw_cmd = (proc_dir / "cmdline").read_bytes()
+                proc_env: dict[str, str] = {}
+                for chunk in raw_env.split(b"\x00"):
+                    if b"=" in chunk:
+                        k_bytes, v_bytes = chunk.split(b"=", 1)
+                        proc_env[k_bytes.decode("utf-8", errors="surrogateescape")] = v_bytes.decode(
+                            "utf-8", errors="surrogateescape"
+                        )
+                argv = [
+                    part.decode("utf-8", errors="surrogateescape")
+                    for part in raw_cmd.split(b"\x00")
+                    if part
+                ]
+                env_lease = lease_from_environment(proc_env)
+                if (
+                    env_lease.stream_id == current_lease["stream_id"]
+                    and env_lease.generation == current_lease["generation"]
+                    and lease_digest(env_lease) == current_lease["lease_digest"]
+                ):
+                    if provider == "claude":
+                        if (
+                            any(proc_env.get(var) for var in _CLAUDE_BOOTSTRAP_OVERRIDE_VARS)
+                            or _canonical_real_dir(proc_env.get("CLAUDE_CONFIG_DIR")) != expected_dir
+                            or _single_cli_option(argv, ("--model", "-m")) != model
+                            or _single_cli_option(argv, ("--effort",)) != effort
+                        ):
+                            raise ValueError("CTO_DESIGNATION_INCUMBENT_MISMATCH")
+                    else:
+                        if (
+                            any(proc_env.get(var) for var in _CODEX_BOOTSTRAP_OVERRIDE_VARS)
+                            or _canonical_real_dir(proc_env.get("CODEX_HOME")) != expected_dir
+                            or _single_cli_option(argv, ("--model", "-m")) != model
+                            or _codex_cli_reasoning_effort(argv) != effort
+                        ):
+                            raise ValueError("CTO_DESIGNATION_INCUMBENT_MISMATCH")
+                    return
+        except ValueError as exc:
+            if str(exc) == "CTO_DESIGNATION_INCUMBENT_MISMATCH":
+                raise
+        except OSError:
+            pass
+
+    raise ValueError("CTO_DESIGNATION_INCUMBENT_UNVERIFIED")
+
+
 def set_cto_designation(
     *,
     state_root: Path,
@@ -4873,6 +5143,10 @@ def set_cto_designation(
         raise ValueError("CTO_DESIGNATION_STALE_GENERATION")
     if not isinstance(source_lease_digest, str) or not _CTO_HEX64_RE.fullmatch(source_lease_digest):
         raise ValueError("CTO_DESIGNATION_SOURCE_LEASE_UNVERIFIED")
+    canonical_state = shared_state_root().resolve()
+    if state_root.resolve() != canonical_state:
+        raise ValueError("CTO_DESIGNATION_STATE_ROOT_MISMATCH")
+    state_root = canonical_state
 
     wrapper_path = default_cto_start_wrapper() if wrapper is None else wrapper
     try:
@@ -4927,6 +5201,15 @@ def set_cto_designation(
             _assert_monitor_holder_matches_provider(current_lease, target_provider)
             if target_provider == "claude":
                 _check_legacy_claude_account(cfg, target_account)
+            _verify_bootstrap_incumbent_tuple(
+                state_root=state_root,
+                policy=policy,
+                current_lease=current_lease,
+                provider=target_provider,
+                account=target_account,
+                model=target_model,
+                effort=target_effort,
+            )
             source_obj = {
                 "provider": target_provider,
                 "account": target_account,
@@ -5581,6 +5864,10 @@ def cmd_advance_cto(args: argparse.Namespace) -> int:
             }
             if replacement["status"] != "pending_start" and replacement.get("cto_destination") != destination:
                 raise ValueError("CTO_ROLLOVER_DESTINATION_CHANGED")
+            if replacement["status"] == "resumed" and replacement.get("resumed_thread_id") != thread_id:
+                raise ValueError("CTO_ROLLOVER_DESTINATION_CHANGED")
+            if replacement["status"] == "started" and replacement.get("thread_id") != thread_id:
+                raise ValueError("CTO_ROLLOVER_DESTINATION_CHANGED")
             now = utc_now()
             if replacement["status"] == "pending_start":
                 if args.confirm:
@@ -5594,11 +5881,14 @@ def cmd_advance_cto(args: argparse.Namespace) -> int:
                 state["replacement"] = replacement
                 state = resume_state(state, rollover_id=args.rollover_id, replacement_thread_id=thread_id, now=now)
                 write_rollover_state(path, state_root, state, already_locked=True)
-            elif args.confirm and replacement["status"] == "resumed":
-                state = confirm_started(
-                    state, new_thread_id=thread_id, new_automation_id=None, confirmed_by=provider, now=now,
-                )
-                write_rollover_state(path, state_root, state, already_locked=True)
+            elif not args.confirm and replacement["status"] == "started" and designation["state"] == "pending_transfer":
+                raise ValueError("CTO_ROLLOVER_CONFIRM_REQUIRED")
+            elif args.confirm and replacement["status"] in {"resumed", "started"}:
+                if replacement["status"] == "resumed":
+                    state = confirm_started(
+                        state, new_thread_id=thread_id, new_automation_id=None, confirmed_by=provider, now=now,
+                    )
+                    write_rollover_state(path, state_root, state, already_locked=True)
                 if designation["state"] == "pending_transfer":
                     confirmed_record = {
                         "schema_version": CTO_DESIGNATION_SCHEMA_VERSION,
@@ -5640,6 +5930,8 @@ def cmd_detect(args: argparse.Namespace) -> int:
         roots = _resolve_cto_roots if getattr(args, "cto_target", None) else resolve_roots
         _, state_root = roots(args.repo_root)
     except ValueError as exc:
+        if getattr(args, "cto_target", None):
+            return _cto_refusal(exc)
         print(json.dumps({"error": str(exc)}, indent=2))
         return 2
     if getattr(args, "cto_target", None):

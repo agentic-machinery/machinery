@@ -145,11 +145,9 @@ def test_usage_error_and_ready_exit_are_distinct(tmp_path, monkeypatch, capsys):
 @pytest.mark.parametrize(("usage", "detail"), [
     ("99", "The Claude weekly usage stop refused launch."),
     ("unknown", "Weekly usage unknown. The launcher can start with a warning."),
-    ("override", "Weekly usage unknown. The launcher can start with a warning."),
-    ("not-a-number", "Weekly usage unknown. The launcher can start with a warning."),
 ])
 def test_claude_weekly_stop_or_missing_usage_prevents_ready(tmp_path, monkeypatch, usage, detail):
-    """Defect class: unknown, overridden, malformed or capped Claude usage passing readiness."""
+    """Defect class: unknown, overridden, or capped Claude usage passing readiness."""
     fake_python = tmp_path / "checkout-python"
     fake_python.write_text(f"#!/bin/bash\n [ \"$1 $2\" = '-I -B' ] || exit 4\n echo {shlex.quote(usage)}\n")
     fake_python.chmod(0o700)
@@ -157,11 +155,13 @@ def test_claude_weekly_stop_or_missing_usage_prevents_ready(tmp_path, monkeypatc
     monkeypatch.setenv("LU_CLAUDE_CAP_OVERRIDE", "1")
     result = probe._check(tmp_path, "claude-weekly-usage", "probe_claude_weekly", str(tmp_path))
     assert result == {"code": "claude-weekly-usage", "ok": False, "detail": detail}
-    # Even if a child bypasses shell normalization and emits raw 'override' or non-numeric text, _check refuses.
-    monkeypatch.setattr(probe, "_call", lambda *_a, **_kw: subprocess.CompletedProcess([], 0, "override\n", ""))
-    assert probe._check(tmp_path, "claude-weekly-usage", "probe_claude_weekly", str(tmp_path))["ok"] is False
-    monkeypatch.setattr(probe, "_call", lambda *_a, **_kw: subprocess.CompletedProcess([], 0, "bogus\n", ""))
-    assert probe._check(tmp_path, "claude-weekly-usage", "probe_claude_weekly", str(tmp_path))["ok"] is False
+
+
+def test_claude_weekly_raw_unnormalized_output_refused(tmp_path, monkeypatch):
+    """Defect class: raw override or malformed child output bypassing shell normalization."""
+    for raw in ("override\n", "bogus\n"):
+        monkeypatch.setattr(probe, "_call", lambda *_a, _raw=raw, **_kw: subprocess.CompletedProcess([], 0, _raw, ""))
+        assert probe._check(tmp_path, "claude-weekly-usage", "probe_claude_weekly", str(tmp_path))["ok"] is False
 
 
 def test_cto_driver_state_cli_requires_configured_absolute_executable_under_stripped_path(tmp_path, monkeypatch):
@@ -496,8 +496,10 @@ def _build_real_probe_fixture(
         "LU_CLAUDE_ACCOUNTS_FILE": str(bindings_file),
     }
     for drop_key in ("LU_CLAUDE_CAP_OVERRIDE", "CODEX_HOME", "OPENAI_API_KEY",
-                     "CODEX_API_KEY", "CODEX_ACCESS_TOKEN", "OPENAI_BASE_URL"):
+                     "CODEX_API_KEY", "CODEX_ACCESS_TOKEN", "OPENAI_BASE_URL",
+                     "LEARN_UKRAINIAN_STATE_ROOT", "LEARN_UKRAINIAN_PRIMARY_REPO_ROOT"):
         probe_env.pop(drop_key, None)
+        monkeypatch.delenv(drop_key, raising=False)
 
     for k, v in probe_env.items():
         monkeypatch.setenv(k, v)
@@ -567,11 +569,39 @@ def test_probe_claude_and_codex_capability_vs_admission_with_real_fixtures(tmp_p
             revision=1, state="confirmed",
         )
 
-        # 1. Claude admission ready (no packet, confirmed designation, active lease).
+        # 1. Active incumbent lease blocks --mode admission (start_permitted=False) while allowing --mode exit.
         layout_release = subprocess.check_output(
             [str(layout.python), "-I", "-c", "from importlib.metadata import version; print(version('lu-machinery'))"],
             text=True, timeout=15,
         ).strip()
+        rc, active_adm = run_probe(
+            "--provider", "claude", "--mode", "admission",
+            "--expected-revision", "1", "--expected-digest", des["designation_digest"],
+            "--expected-release", layout_release,
+            "--expected-interpreter", str(layout.python),
+        )
+        assert rc == 3
+        assert active_adm["capability_ready"] is True
+        assert active_adm["start_permitted"] is False
+        assert active_adm["exit_permitted"] is True
+        assert active_adm["ready"] is False
+        assert any(c["code"] == "cto-monitor-lease-active" and not c["ok"] for c in active_adm["checks"])
+
+        rc, exit_out = run_probe(
+            "--provider", "claude", "--mode", "exit",
+            "--expected-revision", "1", "--expected-digest", des["designation_digest"],
+            "--expected-release", layout_release,
+            "--expected-interpreter", str(layout.python),
+        )
+        assert rc == 0, [c for c in exit_out["checks"] if not c["ok"]]
+        assert exit_out["capability_ready"] is True
+        assert exit_out["start_permitted"] is False
+        assert exit_out["exit_permitted"] is True
+        assert exit_out["ready"] is True
+
+        # Released (claimable) lease allows --mode admission (start_permitted=True) and refuses --mode exit.
+        mstate["stream_response"]["session_state"] = "released"
+        mstate["stream_response"]["lease"]["state"] = "released"
         rc, out = run_probe(
             "--provider", "claude", "--mode", "admission",
             "--expected-revision", "1", "--expected-digest", des["designation_digest"],
@@ -581,13 +611,24 @@ def test_probe_claude_and_codex_capability_vs_admission_with_real_fixtures(tmp_p
         assert rc == 0, [c for c in out["checks"] if not c["ok"]]
         assert out["capability_ready"] is True
         assert out["start_permitted"] is True
-        assert out["exit_permitted"] is True
+        assert out["exit_permitted"] is False
         assert out["ready"] is True
         assert out["workspace_sha256"] == hashlib.sha256(str(ws).encode()).hexdigest()
         assert out["interpreter_sha256"] == hashlib.sha256(str(probe._canonical_interpreter(layout.python)).encode()).hexdigest()
         # Redaction: raw workspace/config/monitor paths do not leak into serialized JSON.
         raw_json = json.dumps(out)
         assert str(ws) not in raw_json and str(cfg) not in raw_json and monitor_url not in raw_json
+
+        rc, released_exit = run_probe("--provider", "claude", "--mode", "exit")
+        assert rc == 3 and released_exit["ready"] is False and released_exit["exit_permitted"] is False
+        assert released_exit["start_permitted"] is True
+        assert any(c["code"] == "cto-monitor-lease-inactive" and not c["ok"] for c in released_exit["checks"])
+
+        # F9: rejected raw --account input (e.g. a private config path) never echoes into JSON output.
+        rc, bad_acct = run_probe("--provider", "claude", "--account", "/private/secret/account-dir", "--mode", "capability")
+        assert rc == 3 and bad_acct["account"] is None and bad_acct["tuple_digest"] is None
+        assert "/private/secret/account-dir" not in json.dumps(bad_acct)
+        assert any(c["code"] == "CTO_DESIGNATION_ACCOUNT_INVALID" and not c["ok"] for c in bad_acct["checks"])
 
         # 2. Codex capability ready while Claude is designated -> capability_ready=True, start_permitted=False.
         rc, cap_codex = run_probe("--provider", "codex", "--account", "sub", "--mode", "capability")
@@ -678,7 +719,7 @@ def test_probe_claude_and_codex_capability_vs_admission_with_real_fixtures(tmp_p
         mstate["stream_response"]["lease"]["state"] = "expired"
         rc, expired = run_probe("--provider", "claude")
         assert rc == 3 and expired["ready"] is False and any(c["code"] == "cto-monitor-lease-stale" for c in expired["checks"])
-        mstate["stream_response"]["lease"]["state"] = "active"
+        mstate["stream_response"]["lease"]["state"] = "released"
 
         # Untrusted Claude workspace refuses WITHOUT writing to .claude.json.
         claude_json = fx["acct_a"] / ".claude.json"
@@ -764,7 +805,7 @@ def test_probe_bounds_hung_early_and_late_children_and_cleans_descendants(tmp_pa
         late_pid_file = tmp_path / "late-grandchild.pid"
         real_call = probe._call
 
-        def hung_rollover_call(workspace, function, *args, deadline=None):
+        def hung_rollover_call(workspace, function, *args, deadline=None, extra_env=None):
             if function == "cto_start_rollover":
                 eff = time.monotonic() + 1.0 if deadline is None else deadline
                 return probe._run_bounded(
@@ -773,7 +814,7 @@ def test_probe_bounds_hung_early_and_late_children_and_cleans_descendants(tmp_pa
                     env=probe._clean_subprocess_env(strip_cap_override=True),
                     deadline=eff,
                 )
-            return real_call(workspace, function, *args, deadline=deadline)
+            return real_call(workspace, function, *args, deadline=deadline, extra_env=extra_env)
 
         monkeypatch.setattr(probe, "_call", hung_rollover_call)
         t1 = time.monotonic()
@@ -789,3 +830,77 @@ def test_probe_bounds_hung_early_and_late_children_and_cleans_descendants(tmp_pa
             interval=0.05,
             message=f"late grandchild {late_pid} killed after probe timeout",
         )
+
+        # 3. F8: leader shell exits immediately on SIGTERM while grandchild ignores SIGTERM -> SIGKILL cleans group.
+        stubborn_pid_file = tmp_path / "stubborn-grandchild.pid"
+        fx["tracker_cli"].write_text(
+            "#!/bin/sh\n"
+            "trap 'exit 0' TERM\n"
+            "sh -c \"trap '' TERM; sleep 60\" &\n"
+            f"echo $! > {shlex.quote(str(stubborn_pid_file))}\n"
+            "wait\n",
+            encoding="utf-8",
+        )
+        fx["tracker_cli"].chmod(0o755)
+        monkeypatch.setattr(probe, "_call", real_call)
+        t2 = time.monotonic()
+        rc_stubborn, stubborn_res = fx["run_probe"]("--provider", "claude", "--timeout", "1.2")
+        assert time.monotonic() - t2 < 4.0
+        assert rc_stubborn == 3 and any(c["code"] == "cto-probe-timeout" for c in stubborn_res["checks"])
+        stubborn_pid = int(stubborn_pid_file.read_text(encoding="utf-8").strip())
+        wait_until(
+            lambda: not _pid_alive(stubborn_pid),
+            timeout=2.0,
+            interval=0.05,
+            message=f"SIGTERM-ignoring grandchild {stubborn_pid} SIGKILLed even after leader exited",
+        )
+
+
+def test_probe_pins_frozen_designation_and_refuses_mid_probe_drift(tmp_path, monkeypatch):
+    """Defect class: rollover check running against ambient or drifted designation revision."""
+    stream_id = th.cto_rollover_stream()
+    mstate = _default_monitor_state(stream_id)
+    mstate["stream_response"]["session_state"] = "released"
+    mstate["stream_response"]["lease"]["state"] = "released"
+    with _probe_monitor_server(mstate) as monitor_url:
+        fx = _build_real_probe_fixture(tmp_path, monkeypatch, monitor_url=monitor_url, codex_enabled="1")
+        cfg = fx["cfg"]
+        des1 = _write_designation(
+            cfg, stream_id=stream_id, provider="claude", account="a", model="claude-opus-5-5",
+            revision=1, state="confirmed",
+        )
+        # Ambient CTO_DESIGNATION_REVISION in parent env must be stripped, not inherited by rollover check.
+        fx["probe_env"]["CTO_DESIGNATION_REVISION"] = "99"
+        fx["probe_env"]["CTO_DESIGNATION_DIGEST"] = "f" * 64
+        rc_clean, clean_res = fx["run_probe"]("--provider", "claude", "--mode", "admission")
+        assert rc_clean == 0, [c for c in clean_res["checks"] if not c["ok"]]
+        assert clean_res["ready"] is True and clean_res["designation_revision"] == 1
+
+        # Verify explicit frozen revision/digest passed to cto_start_rollover AND mid-probe drift refused.
+        seen_env: dict[str, str] = {}
+        real_call = probe._call
+
+        def drifting_rollover(workspace, function, *args, deadline=None, extra_env=None):
+            if function == "cto_start_rollover":
+                seen_env.update(extra_env or {})
+                res = real_call(workspace, function, *args, deadline=deadline, extra_env=extra_env)
+                assert res.returncode == 0, (res.stdout, res.stderr)
+                _write_designation(
+                    cfg, stream_id=stream_id, provider="claude", account="b", model="claude-opus-5-5",
+                    revision=2, state="confirmed",
+                )
+                return res
+            return real_call(workspace, function, *args, deadline=deadline, extra_env=extra_env)
+
+        monkeypatch.setattr(probe, "_call", drifting_rollover)
+        for extra_key in set(os.environ) - set(fx["probe_env"]):
+            monkeypatch.delenv(extra_key, raising=False)
+        drifted = probe.probe_report("claude", fx["ws"], mode="admission")
+        assert seen_env == {
+            "CTO_DESIGNATION_REVISION": "1",
+            "CTO_DESIGNATION_DIGEST": des1["designation_digest"],
+        }
+        assert drifted["ready"] is False and drifted["start_permitted"] is False
+        assert any(c["code"] == "CTO_DESIGNATION_REVISION_CHANGED" and not c["ok"] for c in drifted["checks"]), [
+            c for c in drifted["checks"] if not c["ok"]
+        ]

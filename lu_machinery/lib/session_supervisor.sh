@@ -260,14 +260,52 @@ PY
   capsule_name="${capsule_name// /-}"
   local capsule_path="$capsule_dir/$capsule_name"
 
-  local task_id_json
+  local task_id_json generation_json fencing_token_json
+  local model_json effort_json account_json claude_config_dir_json codex_home_json
   if [ -n "${SESSION_STREAM_TASK_ID:-}" ]; then
     task_id_json="\"$(_shell_json_string "$SESSION_STREAM_TASK_ID")\""
   else
     task_id_json="null"
   fi
+  if [[ "${SESSION_STREAM_GENERATION:-}" =~ ^[0-9]+$ ]]; then
+    generation_json="$SESSION_STREAM_GENERATION"
+  else
+    generation_json="null"
+  fi
+  if [[ "${SESSION_STREAM_FENCING_TOKEN:-}" =~ ^[0-9]+$ ]]; then
+    fencing_token_json="$SESSION_STREAM_FENCING_TOKEN"
+  else
+    fencing_token_json="null"
+  fi
+  if [ -n "${LC_MODEL:-}" ]; then
+    model_json="\"$(_shell_json_string "$LC_MODEL")\""
+  else
+    model_json="null"
+  fi
+  if [ -n "${LC_EFFORT:-}" ]; then
+    effort_json="\"$(_shell_json_string "$LC_EFFORT")\""
+  else
+    effort_json="null"
+  fi
+  if [ -n "${LC_CTO_ACCOUNT:-}" ]; then
+    account_json="\"$(_shell_json_string "$LC_CTO_ACCOUNT")\""
+  else
+    account_json="null"
+  fi
+  if [ -n "${CLAUDE_CONFIG_DIR:-}" ]; then
+    claude_config_dir_json="\"$(_shell_json_string "$CLAUDE_CONFIG_DIR")\""
+  else
+    claude_config_dir_json="null"
+  fi
+  if [ -n "${CODEX_HOME:-}" ]; then
+    codex_home_json="\"$(_shell_json_string "$CODEX_HOME")\""
+  else
+    codex_home_json="null"
+  fi
 
-  cat > "$capsule_path" <<EOF
+  (
+    umask 077
+    cat > "$capsule_path" <<EOF
 {
   "schema_version": 1,
   "written_at": "$(_iso_timestamp)",
@@ -276,13 +314,23 @@ PY
   "stream_id": "$(_shell_json_string "$SESSION_STREAM_ID")",
   "session_id": "$(_shell_json_string "$SESSION_STREAM_SESSION_ID")",
   "lease_id": "$(_shell_json_string "$SESSION_STREAM_LEASE_ID")",
+  "generation": $generation_json,
+  "fencing_token": $fencing_token_json,
   "agent": "$(_shell_json_string "$SESSION_STREAM_AGENT")",
   "harness": "$(_shell_json_string "$SESSION_STREAM_HARNESS")",
   "instance_id": "$(_shell_json_string "$SESSION_STREAM_INSTANCE_ID")",
   "process_id": ${SESSION_STREAM_PROCESS_ID},
-  "task_id": $task_id_json
+  "host_id": "$(_shell_json_string "$host_id")",
+  "holder_kind": "process",
+  "task_id": $task_id_json,
+  "model": $model_json,
+  "effort": $effort_json,
+  "account": $account_json,
+  "claude_config_dir": $claude_config_dir_json,
+  "codex_home": $codex_home_json
 }
 EOF
+  )
 
   # FAIL-HANDOFF lanes close the *exact* launcher-owned lease later by reading
   # this receipt. Keep it derived from the export payload above so the running
@@ -626,14 +674,22 @@ session_supervisor_exec_successor() {
     unset "$name"
   done
   # Claude CTO regenerates its source-proven argv through the selection wrapper.
-  # Carry the admitted designation revision, digest and role hash so the successor fails closed on drift.
+  # Clear launcher control defaults injected by start-claude-cto.sh (including
+  # nested function-scoped assignments) while carrying the admitted designation
+  # revision, digest and role hash so the successor fails closed on drift.
   if [ "${0##*/}" = start-claude-cto.sh ]; then
+    for name in LAUNCHER_MODEL LAUNCHER_EFFORT LAUNCHER_HARNESS; do
+      while [ -n "${!name+x}" ]; do unset "$name"; done
+    done
     export CTO_START_EXPECTED_REVISION="${CTO_DESIGNATION_REVISION:-}"
     export CTO_START_EXPECTED_DIGEST="${CTO_DESIGNATION_DIGEST:-}"
     export CTO_START_EXPECTED_ROLE_SHA256="${CTO_DESIGNATION_ROLE_SHA256:-}"
     exec "$LC_CTO_SUCCESSOR_WRAPPER" --here
   fi
   if [ "${LC_CODEX_CTO:-0}" = 1 ]; then
+    for name in LAUNCHER_MODEL LAUNCHER_EFFORT LAUNCHER_HARNESS; do
+      while [ -n "${!name+x}" ]; do unset "$name"; done
+    done
     export LC_CTO_EXPECTED_REPLAY_SIGNATURE="$LC_CTO_REPLAY_SIGNATURE"
     export CTO_START_EXPECTED_REVISION="${CTO_DESIGNATION_REVISION:-}"
     export CTO_START_EXPECTED_DIGEST="${CTO_DESIGNATION_DIGEST:-}"

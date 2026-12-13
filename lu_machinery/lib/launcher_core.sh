@@ -2024,8 +2024,29 @@ launcher_main() {
   fi
 
   if [ "$LC_MODE" = "driver" ] && [ "$LC_GOVERNOR" = "0" ]; then
-    local canary_rc=0
+    local canary_rc=0 cto_rollover_lock_fd=""
     launcher_prepare_driver_identity
+    if [ "$LC_DRY_RUN" != "1" ] && { [ "$LC_CLAUDE_CTO_WORKSPACE" = 1 ] || [ "$LC_CODEX_CTO" = 1 ]; }; then
+      # Fence final receipt/designation verification and Monitor lease claim under
+      # the same short lock used by cancel-cto and designation mutations (strict
+      # order: optional start.lock -> .cto-rollover.lock), then release before provider exec.
+      local cto_lock_root="${LU_STATE_ROOT:-${LEARN_UKRAINIAN_STATE_ROOT:-$LC_DURABLE_HELPER_ROOT}}"
+      local cto_lock_dir="$cto_lock_root/.agent/thread-rollovers"
+      local cto_lock_path="$cto_lock_dir/.cto-rollover.lock"
+      if ! mkdir -p "$cto_lock_dir" || [ -L "$cto_lock_path" ]; then
+        launcher_error 'CTO_ROLLOVER_LOCK_UNAVAILABLE: cannot open CTO rollover lock before lease claim.'
+        exit 1
+      fi
+      if ! exec {cto_rollover_lock_fd}>>"$cto_lock_path"; then
+        launcher_error 'CTO_ROLLOVER_LOCK_UNAVAILABLE: cannot open CTO rollover lock before lease claim.'
+        exit 1
+      fi
+      if ! flock -w 30 "$cto_rollover_lock_fd"; then
+        exec {cto_rollover_lock_fd}>&-
+        launcher_error 'CTO_ROLLOVER_LOCK_TIMEOUT: timed out waiting for CTO rollover lock before lease claim.'
+        exit 1
+      fi
+    fi
     if declare -F launcher_adapter_prelease >/dev/null 2>&1; then
       # Continuity refusal (rollover ambiguity / already-resumed packet) is the
       # legacy public exit 1 — NOT 5, which is reserved for transport
@@ -2034,6 +2055,10 @@ launcher_main() {
       launcher_adapter_prelease || exit 1
     fi
     if [ "${LC_DRIVER_LEASE_ENABLED:-1}" != "1" ]; then
+      if [ -n "$cto_rollover_lock_fd" ]; then
+        exec {cto_rollover_lock_fd}>&-
+        cto_rollover_lock_fd=""
+      fi
       if [ "$LC_CODEX_CTO" = 1 ]; then
         launcher_error 'CTO_CODEX_LEASE_REQUIRED: refusing an unleased CTO session.'
         exit 3
@@ -2044,6 +2069,10 @@ launcher_main() {
     fi
     launcher_inject_driver_agent --check-only || exit 2
     launcher_claim_driver_lease || exit 1
+    if [ -n "$cto_rollover_lock_fd" ]; then
+      exec {cto_rollover_lock_fd}>&-
+      cto_rollover_lock_fd=""
+    fi
     launcher_adapter_canary || canary_rc=$?
     if [ "$canary_rc" -ne 0 ]; then
       launcher_close_failed_driver_lease

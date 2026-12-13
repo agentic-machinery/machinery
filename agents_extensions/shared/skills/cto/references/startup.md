@@ -15,7 +15,8 @@ and `/api/rules?scope=task:driver&format=markdown` (offline: `_load-via-api.md`)
 `$LEARN_UKRAINIAN_PYTHON`, configured absolute `$LU_DRIVER_STATE_CLI` and session scratch.
 Before relying on a provider for a start or handoff, run
 `"$LEARN_UKRAINIAN_PYTHON" -IB -m lu_machinery.orchestration.cto_start_probe --provider codex`
-(or `--provider claude`, or `--mode capability --account <label>` to inspect read-only candidate
+(default `--mode admission` for a released/claimable start, `--mode exit` to verify live incumbent
+exit permission, or `--mode capability --account <label>` to inspect read-only candidate
 capability without authorizing launch) in the configured host launch environment. The JSON
 verdict distinguishes `capability_ready`, `start_permitted` and `exit_permitted`, binds
 interpreter, release, workspace, target tuple and revision, and bounds execution at 15 seconds.
