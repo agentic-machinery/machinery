@@ -22,6 +22,7 @@ from lu_machinery.ai_agent_bridge.routing_guard import (
 from lu_machinery.common import git_credentials, json_depth, profile
 from lu_machinery.common.repo_root import machinery_path
 from lu_machinery.dispatcher import git, store
+from lu_machinery.dispatcher.store import RefusalError, RefusalReason
 from lu_machinery.dispatcher.types import TaskSpec
 from lu_machinery.review.model_catalog import (
     CURSOR_APPROVED_WIRE_PINS,
@@ -458,7 +459,7 @@ def check_review_family(author_model: str | None, reviewer_model: str, *, review
     families = _model_families()
     author, reviewer = families.get(author_model), families.get(reviewer_model)
     if not author or not reviewer or author == reviewer:
-        raise ValueError("review independence requires two known, different model families")
+        raise RefusalError(RefusalReason.REVIEW_INDEPENDENCE, "review independence requires two known, different model families")
 
 
 _LESSON_SLUG_CHARS = frozenset("abcdefghijklmnopqrstuvwxyz0123456789")
@@ -504,15 +505,15 @@ def _bound_lesson_writer(
     try:
         raw_manifest = manifest_bytes if manifest_bytes is not None else Path(manifest_arg).read_bytes()
     except OSError as exc:
-        raise ValueError(f"review independence: bound attempt manifest unreadable ({exc})") from None
+        raise RefusalError(RefusalReason.REVIEW_MANIFEST, f"review independence: bound attempt manifest unreadable ({exc})") from None
     if manifest_sha256 is not None and store.digest(raw_manifest) != manifest_sha256:
-        raise ValueError("review independence: attempt_manifest_hash_mismatch: the manifest changed after admission")
+        raise RefusalError(RefusalReason.REVIEW_MANIFEST, "review independence: attempt_manifest_hash_mismatch: the manifest changed after admission")
     try:
         manifest = yaml.safe_load(raw_manifest)
     except yaml.YAMLError as exc:
-        raise ValueError(f"review independence: bound attempt manifest unreadable ({exc})") from None
+        raise RefusalError(RefusalReason.REVIEW_MANIFEST, f"review independence: bound attempt manifest unreadable ({exc})") from None
     if not isinstance(manifest, dict):
-        raise ValueError("review independence: bound attempt manifest is not a mapping")
+        raise RefusalError(RefusalReason.REVIEW_MANIFEST, "review independence: bound attempt manifest is not a mapping")
     if manifest.get("kind") != "lesson":
         return None
     level, slug, lesson = manifest.get("level"), manifest.get("slug"), manifest.get("lesson")
@@ -521,17 +522,18 @@ def _bound_lesson_writer(
         or not isinstance(slug, str) or not _is_lesson_slug(slug)
         or type(lesson) is not int or lesson < 1
     ):
-        raise ValueError("review independence: bound lesson manifest names no valid level, slug or lesson")
+        raise RefusalError(RefusalReason.REVIEW_MANIFEST, "review independence: bound lesson manifest names no valid level, slug or lesson")
     inputs = manifest.get("inputs")
     lesson_entry = inputs.get("lesson") if isinstance(inputs, dict) else None
     lesson_path = lesson_entry.get("path") if isinstance(lesson_entry, dict) else None
     if not isinstance(lesson_path, str):
-        raise ValueError("review independence: bound lesson manifest names no inputs.lesson.path")
+        raise RefusalError(RefusalReason.REVIEW_MANIFEST, "review independence: bound lesson manifest names no inputs.lesson.path")
     if _is_canary_lesson_path(lesson_path, level, slug, lesson):
         return None
     canonical_lesson_path = f"site/src/content/docs/{level}/{slug}/{lesson}.mdx"
     if lesson_path != canonical_lesson_path:
-        raise ValueError(
+        raise RefusalError(
+            RefusalReason.REVIEW_MANIFEST,
             f"review independence: bound lesson manifest lesson path {lesson_path!r} is not canonical or canary"
         )
     rel = f"curriculum/l2-uk-en/evidence/{level}/_state/{slug}/lesson-{lesson}.writer.yaml"
@@ -541,21 +543,21 @@ def _bound_lesson_writer(
             isolate=True, strip=False,
         )
     except (OSError, subprocess.SubprocessError) as exc:
-        raise ValueError(f"review independence: bound lesson writer record unavailable ({exc})") from None
+        raise RefusalError(RefusalReason.REVIEW_AUTHORSHIP_UNAVAILABLE, f"review independence: bound lesson writer record unavailable ({exc})") from None
     entries = [entry for entry in listing.split("\0") if entry]
     if len(entries) != 1 or "\t" not in entries[0]:
-        raise ValueError(f"review independence: bound lesson writer record {rel} is missing at {head_sha}")
+        raise RefusalError(RefusalReason.REVIEW_AUTHORSHIP_UNAVAILABLE, f"review independence: bound lesson writer record {rel} is missing at {head_sha}")
     header, entry_path = entries[0].split("\t", 1)
     parts = header.split()
     if len(parts) != 3 or entry_path != rel or parts[1] != "blob" or parts[0] not in ("100644", "100755"):
-        raise ValueError(f"review independence: bound lesson writer record {rel} is not a regular file at {head_sha}")
+        raise RefusalError(RefusalReason.REVIEW_AUTHORSHIP_UNAVAILABLE, f"review independence: bound lesson writer record {rel} is not a regular file at {head_sha}")
     try:
         raw = git._git(repo, "--no-replace-objects", "cat-file", "blob", parts[2], isolate=True, strip=False)
         meta = yaml.safe_load(raw)
     except (OSError, subprocess.SubprocessError, yaml.YAMLError) as exc:
-        raise ValueError(f"review independence: bound lesson writer record {rel} is unreadable ({exc})") from None
+        raise RefusalError(RefusalReason.REVIEW_AUTHORSHIP_UNAVAILABLE, f"review independence: bound lesson writer record {rel} is unreadable ({exc})") from None
     if not isinstance(meta, dict):
-        raise ValueError(f"review independence: bound lesson writer record {rel} is not a mapping")
+        raise RefusalError(RefusalReason.REVIEW_AUTHORSHIP_UNAVAILABLE, f"review independence: bound lesson writer record {rel} is not a mapping")
     from lu_machinery.review import second_seat
 
     writer = None
@@ -569,7 +571,8 @@ def _bound_lesson_writer(
         except second_seat.IdentityError:
             continue
     if writer is None:
-        raise ValueError(
+        raise RefusalError(
+            RefusalReason.REVIEW_AUTHORSHIP_UNAVAILABLE,
             f"review independence: lesson-{lesson}.writer.yaml names no writer model or seat that resolves to a family"
         )
     task_id = meta.get("task_id")
@@ -599,7 +602,7 @@ def _refuse_catalog_author_exclusion(args, facts, reviewer_model: str) -> None:
     refusals = [catalog_author_exclusion(candidate, inputs, inputs.author_families)
                 for candidate in _review_candidates(task, reviewer_model)]
     if refusals and all(refusals):
-        raise ValueError(f"review admission: reviewer not qualified for this branch: {refusals[0]}")
+        raise RefusalError(RefusalReason.REVIEW_REVIEWER_INELIGIBLE, f"review admission: reviewer not qualified for this branch: {refusals[0]}")
 
 
 def check_branch_author_families(
@@ -663,9 +666,10 @@ def check_branch_author_families(
         if writer_task_id:
             reviewer_ids = review_task_id_comparison_keys(args.task_id or "", agent=resolved_agent)
             if reviewer_ids & review_task_id_comparison_keys(writer_task_id):
-                raise ValueError("SELF_REVIEW_DETECTED: reviewer task equals the lesson writer task")
+                raise RefusalError(RefusalReason.REVIEW_SELF, "SELF_REVIEW_DETECTED: reviewer task equals the lesson writer task")
         if not reviewer or reviewer == writer_family:
-            raise ValueError(
+            raise RefusalError(
+                RefusalReason.REVIEW_INDEPENDENCE,
                 f"review independence: reviewer family {reviewer or 'unknown'} is not outside the lesson writer's "
                 f"family {[writer_family]}; choose a reviewer from another family"
             )
@@ -687,9 +691,9 @@ def check_branch_author_families(
         refuse_excluded_only_range(facts, repo_root=repo, exclude_sha=tip)
         require_resolved_branch_authors(facts)
     except (RecordError, OSError, subprocess.SubprocessError) as exc:
-        raise ValueError(f"review independence: branch author families unavailable ({exc})") from None
+        raise RefusalError(RefusalReason.REVIEW_AUTHORSHIP_UNAVAILABLE, f"review independence: branch author families unavailable ({exc})") from None
     if not facts.existing_families:
-        raise ValueError("review independence: the reviewed range has no attributed author commits")
+        raise RefusalError(RefusalReason.REVIEW_AUTHORSHIP_UNAVAILABLE, "review independence: the reviewed range has no attributed author commits")
     contributions = [commit for commit in facts.commits if commit.family is not None]
     head_contributions = [commit for commit in contributions if commit.sha == head_sha]
     author_ids = {commit.task_store_id for commit in (head_contributions or contributions)}
@@ -698,18 +702,18 @@ def check_branch_author_families(
     protected = is_security_sensitive_change(facts.changed_paths)
     if low_tier:
         if protected:
-            raise ValueError("review admission: Low tier conflicts with security-sensitive changes")
+            raise RefusalError(RefusalReason.REVIEW_REVIEWER_INELIGIBLE, "review admission: Low tier conflicts with security-sensitive changes")
         if any(c.family and c.source != VERIFIED_APP_BOT and not (c.task_id or c.record_task_id) for c in facts.commits):
-            raise ValueError("AUTHOR_IDENTITY_UNRESOLVED: Low-tier review needs attributed author task identities")
+            raise RefusalError(RefusalReason.REVIEW_AUTHORSHIP_UNAVAILABLE, "AUTHOR_IDENTITY_UNRESOLVED: Low-tier review needs attributed author task identities")
         reviewer_ids = review_task_id_comparison_keys(args.task_id or "", agent=args.agent)
         if any(reviewer_ids & review_task_id_comparison_keys(task) for task in facts.author_task_ids):
-            raise ValueError("SELF_REVIEW_DETECTED: reviewer task equals a branch author task")
+            raise RefusalError(RefusalReason.REVIEW_SELF, "SELF_REVIEW_DETECTED: reviewer task equals a branch author task")
     if (args.branch or args.pr) and not args.trial_role and (protected or low_tier):
         from lu_machinery.dispatcher.cli import ALIASES
         from lu_machinery.review.record_cf_verdict import _require_qualified_reviewer
 
         if not reviewer:
-            raise ValueError("review admission: reviewer family is unknown")
+            raise RefusalError(RefusalReason.REVIEW_REVIEWER_INELIGIBLE, "review admission: reviewer family is unknown")
         task = {**vars(args), "agent": ALIASES.get(args.agent, args.agent), "review_risk": args.risk}
         mode = "red_team" if red_team else "cross_family"
         try:
@@ -717,7 +721,7 @@ def check_branch_author_families(
                 facts, task=task, model=reviewer_model, family=reviewer, review_mode=mode, low_tier=low_tier,
             )
         except RecordError as exc:
-            raise ValueError(f"review admission: {exc}") from None
+            raise RefusalError(RefusalReason.REVIEW_REVIEWER_INELIGIBLE, f"review admission: {exc}") from None
     if (args.branch or args.pr) and not args.trial_role:
         _refuse_catalog_author_exclusion(args, facts, reviewer_model)
     if red_team:
@@ -732,7 +736,7 @@ def check_branch_author_families(
 
             reviewer_ids = review_task_id_comparison_keys(args.task_id or "", agent=args.agent)
             if any(reviewer_ids & review_task_id_comparison_keys(task) for task in facts.author_task_ids):
-                raise ValueError("SELF_REVIEW_DETECTED: reviewer task equals a branch author task")
+                raise RefusalError(RefusalReason.REVIEW_SELF, "SELF_REVIEW_DETECTED: reviewer task equals a branch author task")
             inputs = facts.resolver_inputs(
                 risk=args.risk, review_profile=args.review_profile, author_model=args.review_author_model,
                 routing_snapshot=credit_lane.read_routing_budget(),
@@ -743,13 +747,13 @@ def check_branch_author_families(
             inputs = replace(inputs, language_lane=args.language_lane, owned_paths=(*inputs.owned_paths, *args.owned_path))
             resolution = resolve_reviewer(inputs, review_mode="red_team")
             if resolution.selected is None or resolution.selected.concrete_model != canonical_model_id(reviewer_model):
-                raise ValueError("RED_TEAM_REFUSED: temporary reviewer is ineligible or an eligible outside-family reviewer takes precedence")
+                raise RefusalError(RefusalReason.REVIEW_REVIEWER_INELIGIBLE, "RED_TEAM_REFUSED: temporary reviewer is ineligible or an eligible outside-family reviewer takes precedence")
             try:
                 active, _ = git_credentials.active_slug(repository)
                 require_no_outside_rejection(GitHubAdapter(repo).comments(active, args.pr), head_sha)
                 require_no_outside_review_in_flight(store.tasks_dir(), repository["github"], head_sha)
             except RecordError as exc:
-                raise ValueError(str(exc)) from None
+                raise RefusalError(RefusalReason.REVIEW_OUTSIDE_REVIEW, str(exc)) from None
         return author_task_id
     if low_tier:
         return author_task_id
@@ -759,12 +763,13 @@ def check_branch_author_families(
             if reviewer in facts.excluded_families or not facts.shared_commit:
                 scope = facts.reviewer_scope(reviewer)
         except RecordError as exc:
-            raise ValueError(f"review independence: {exc}") from None
+            raise RefusalError(RefusalReason.REVIEW_INDEPENDENCE, f"review independence: {exc}") from None
         reviewer_ids = review_task_id_comparison_keys(args.task_id or "", agent=args.agent)
         if any(reviewer_ids & review_task_id_comparison_keys(task) for task in scope.author_task_ids):
-            raise ValueError("SELF_REVIEW_DETECTED: reviewer task equals a branch author task")
+            raise RefusalError(RefusalReason.REVIEW_SELF, "SELF_REVIEW_DETECTED: reviewer task equals a branch author task")
     if not reviewer or reviewer in scope.excluded_families:
-        raise ValueError(
+        raise RefusalError(
+            RefusalReason.REVIEW_INDEPENDENCE,
             f"review independence: reviewer family {reviewer or 'unknown'} is not outside the branch's author "
             f"families {sorted(facts.excluded_families)}; choose a reviewer from another family"
         )
@@ -952,7 +957,8 @@ def check_review_required_checks(repository: str, number: int, head_sha: str) ->
             "--json", "headRefOid,statusCheckRollup",
         ])
     except (RecordError, OSError, subprocess.SubprocessError) as exc:
-        raise ValueError(
+        raise RefusalError(
+            RefusalReason.REVIEW_CI_UNAVAILABLE,
             f"REVIEW_REQUIRED_CHECK_UNVERIFIABLE: could not read checks for {repository}#{number}: {exc}"
         ) from None
 
@@ -981,7 +987,8 @@ def check_review_required_checks(repository: str, number: int, head_sha: str) ->
         on_failing_row=failing_rows.append,
     )
     if judged is None:
-        raise ValueError(
+        raise RefusalError(
+            RefusalReason.REVIEW_CI_UNVERIFIABLE,
             f"REVIEW_REQUIRED_CHECK_UNVERIFIABLE: check state for {repository}#{number} "
             f"at {head_sha[:12]} is missing, malformed, or head moved"
         )
@@ -991,7 +998,8 @@ def check_review_required_checks(repository: str, number: int, head_sha: str) ->
         try:
             proofs = _infrastructure_failure_proofs(repository, number, head_sha, failing_rows, get_json)
         except PublishBlocked as exc:
-            raise ValueError(
+            raise RefusalError(
+                RefusalReason.REVIEW_CI_FAILED,
                 f"REVIEW_REQUIRED_CHECK_FAILED: {repository}#{number} head {head_sha[:12]} "
                 f"has failed required checks: {names}; not proven CI infrastructure ({exc}); "
                 "fix the failure and push a new head before review"
@@ -1009,20 +1017,22 @@ def check_review_required_checks(repository: str, number: int, head_sha: str) ->
             f"(IN_PROGRESS with SUCCESS and completedAt): {names}"
         )
         if pending:
-            raise ValueError(f"REVIEW_REQUIRED_CHECK_UNVERIFIABLE: {detail}; other checks still running")
+            raise RefusalError(RefusalReason.REVIEW_CI_INCOHERENT, f"REVIEW_REQUIRED_CHECK_UNVERIFIABLE: {detail}; other checks still running")
         print(f"dispatcher: REVIEW_CHECK_INCOHERENT: {detail}; admitting review only", file=sys.stderr)
 
 
 def check_review_budget(args, repository: dict, head_sha: str) -> None:
     """Refuse a review dispatch past its PR's review round budget, recorded verdicts or not (#12098)."""
     from lu_machinery.orchestration.integration_sweep import SweepError
-    from lu_machinery.review.record_cf_verdict import RecordError, dispatch_budget_check
+    from lu_machinery.review.record_cf_verdict import RecordError, ReviewBudgetExhausted, dispatch_budget_check
 
     try:
         dispatch_budget_check(repository["github"], number=args.pr, branch=args.branch, head=head_sha,
                               task_root=store.tasks_dir())
+    except ReviewBudgetExhausted as exc:
+        raise RefusalError(RefusalReason.REVIEW_BUDGET_EXHAUSTED, f"review dispatch refused: {exc}") from None
     except (RecordError, SweepError, OSError, subprocess.SubprocessError) as exc:
-        raise ValueError(f"review dispatch refused: {exc}") from None
+        raise RefusalError(RefusalReason.REVIEW_BUDGET_UNAVAILABLE, f"review dispatch refused: {exc}") from None
 
 
 def check_review_subjects(agent, model, seats, families, owned_paths, *, review=False, repository=None):
@@ -1037,11 +1047,11 @@ def check_review_subjects(agent, model, seats, families, owned_paths, *, review=
     if review:
         for path in owned_paths:
             if classify_owned_path(path, repository=repository).kind == "ambiguous":
-                raise ValueError(f"ambiguous review subject path: {path}")
+                raise RefusalError(RefusalReason.REVIEW_SUBJECT_INVALID, f"ambiguous review subject path: {path}")
     exclusion = prepare_subject_exclusion(subject_seats=frozenset(seats), subject_families=frozenset(families),
                                           owned_paths=tuple(owned_paths), repository=repository)
     if exclusion.fail_closed_reason:
-        raise ValueError(exclusion.fail_closed_reason)
+        raise RefusalError(RefusalReason.REVIEW_SUBJECT_INVALID, exclusion.fail_closed_reason)
     if not exclusion.seats and not exclusion.families:
         return exclusion
     models = {model}
@@ -1058,13 +1068,13 @@ def check_review_subjects(agent, model, seats, families, owned_paths, *, review=
     for effective_model in models:
         family = model_families.get(effective_model)
         if not family:
-            raise ValueError("subject exclusion requires a known effective reviewer model family")
+            raise RefusalError(RefusalReason.REVIEW_SUBJECT_INVALID, "subject exclusion requires a known effective reviewer model family")
         candidate = SimpleNamespace(name=agent, family=family, concrete_model=effective_model,
                                     route=agent, transport=agent)
         reason = subject_exclusion_reason(candidate, seats=exclusion.seats, families=exclusion.families,
                                           evidence=exclusion.evidence)
         if reason:
-            raise ValueError(reason)
+            raise RefusalError(RefusalReason.REVIEW_SUBJECT_EXCLUDED, reason)
     return exclusion
 
 

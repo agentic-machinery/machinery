@@ -413,6 +413,9 @@ def _entry(event: Mapping[str, Any]) -> dict[str, Any]:
     if (reason := _unknown_reason(event)) is not None:
         entry["unknown_reason"] = reason
     if event["event_type"] == emit.SETTLEMENT_EVENT:
+        if (diagnostic := emit.refusal_diagnostic(event)) is not None:
+            entry.update({name: event[name] for name in emit.REFUSAL_FIELDS})
+            entry["refusal_message"] = diagnostic.message
         if event.get("agent") == "claude":
             entry.update({name: event.get(name) for name in emit.CLAUDE_REQUEST_FIELDS})
             primary = [row for row in event.get("claude_model_usage") or () if row["main_thread"]]

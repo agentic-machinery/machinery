@@ -133,6 +133,28 @@ SELF_ASSERTED = [
 ]
 
 
+@pytest.mark.parametrize(("peer", "repo"), [("203.0.113.9", "pub"), ("127.0.0.1", "priv")])
+def test_refusal_diagnostics_reach_the_http_trace_in_both_scopes(app: FastAPI, peer: str, repo: str) -> None:
+    """Defect class: the HTTP projection loses refusal metadata or exposes raw diagnostics."""
+    diagnostic = {
+        "task_id": "refused-review-fixture", "run_nonce": "a" * 32, "agent": "codex",
+        "status": "failed", "repo": repo, "never_started_reason": "review_setup_refusal",
+        "refusal_reason": "review_budget_exhausted", "error": "private prompt at /home/fixture/input",
+    }
+    batch_state = app.state.ctx.roots.batch_state_dir
+    assert emit_mod.emit_settlement(diagnostic, batch_state) == "written"
+    with _client(app, peer=peer) as client:
+        response = client.get("/api/telemetry/v1/trace/refused-review-fixture")
+    assert response.status_code == 200
+    [entry] = response.json()["result"]["timeline"]
+    assert entry["failure_code"] == "review_setup_refusal"
+    assert entry["refusal_reason"] == "review_budget_exhausted"
+    assert entry["refusal_stage"] == "review_budget"
+    assert entry["refusal_retryable"] is False
+    assert entry["refusal_message"] == "Escalate the exhausted review round budget."
+    assert "private prompt" not in response.text and "/home/fixture/input" not in response.text
+
+
 @pytest.mark.parametrize("headers", SELF_ASSERTED)
 def test_self_asserted_headers_and_params_never_widen_a_public_caller(app: FastAPI, headers: dict) -> None:
     """Defect class: a remote caller unlocks private telemetry with a header, parameter or bearer it writes."""

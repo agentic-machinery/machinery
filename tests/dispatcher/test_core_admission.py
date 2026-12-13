@@ -33,6 +33,15 @@ def _admission_refusal(task_id):
     return refusal
 
 
+def _assert_capacity_diagnostic(record, reason, retryable):
+    from lu_machinery.telemetry.emit import settlement_event
+
+    event = settlement_event(record, repos={})
+    assert (event["refusal_reason"], event["refusal_stage"], event["refusal_retryable"]) == (
+        reason, "dispatch_capacity", retryable,
+    )
+
+
 
 
 @pytest.mark.parametrize(
@@ -724,7 +733,15 @@ def test_pre_start_checks_do_not_reserve_a_worker(tmp_path, monkeypatch, gate, c
     args = ["dispatch", "--agent", "codex", "--codex-account", "b", "--model", CURRENT_SOL, "--mode", "read-only",
             "--task-id", "adm-worker", "--prompt", "Fixture prompt"]
     assert cli.main(args) == rc
-    _assert_pre_start_refusal(_admission_refusal("adm-worker"), cause)
+    refused = _admission_refusal("adm-worker")
+    _assert_pre_start_refusal(refused, cause)
+    if gate == "boundary":
+        from lu_machinery.telemetry.emit import settlement_event
+
+        event = settlement_event(refused, repos={})
+        assert (event["refusal_reason"], event["refusal_stage"], event["refusal_retryable"]) == (
+            "native_boundary", "dispatch_boundary", False,
+        )
     assert store.read("adm-worker", missing_ok=True) is None
     assert not (tmp_path / "planned").exists()
     # A later invocation with the same id can reach reservation when its original gate clears.
@@ -801,6 +818,7 @@ def test_locked_recheck_refuses_a_dispatch_that_lost_the_race(admission_dispatch
     assert not admission_dispatch.spawned
     refused_record = _admission_refusal("adm-worker")
     _assert_pre_start_refusal(refused_record, "admission_capacity")
+    _assert_capacity_diagnostic(refused_record, "host_capacity", True)
     assert refused_record["admission"]["meter"] == "codex:a"
     assert refused_record["admission"]["meter_effective_cap"] == 2
     assert refused_record["admission"]["meter_telemetry"] == "unavailable:unreachable"
@@ -832,6 +850,7 @@ def test_locked_recheck_refuses_a_dispatch_that_lost_the_race(admission_dispatch
     assert "subscription_meter_defer=cap" in err
     degraded_refusal = _admission_refusal("adm-degraded")
     _assert_pre_start_refusal(degraded_refusal, "admission_capacity")
+    _assert_capacity_diagnostic(degraded_refusal, "subscription_capacity", True)
     assert degraded_refusal["admission"]["meter_telemetry"] == "unavailable:http_403"
     assert degraded_refusal["admission"]["meter_effective_cap"] == 2
     assert degraded_refusal["admission"]["meter_defer"] == "cap"
@@ -1060,6 +1079,7 @@ site_deps.provision = _provision
 def test_creation_exception_settles_hold_and_preserves_worktree_attribution(admission_dispatch, monkeypatch, mode, stage):
     """An unwound creation must keep its attribution when any tree survives (#490)."""
     from pathlib import Path
+
     from lu_machinery.orchestration import worktree_claims
 
     tree = admission_dispatch.box.repo / ".worktrees/dispatch/codex/adm-worker"
@@ -1083,9 +1103,9 @@ def test_creation_exception_settles_hold_and_preserves_worktree_attribution(admi
     original_git = git._git
     def fault_git(where, *args, **kwargs):
         result = original_git(where, *args, **kwargs)
-        if (stage == "add" and args[:2] == ("worktree", "add")
-                or stage == "sparse" and args[:1] == ("sparse-checkout",)
-                or stage == "reset" and args[:1] == ("reset",)):
+        if ((stage == "add" and args[:2] == ("worktree", "add"))
+                or (stage == "sparse" and args[:1] == ("sparse-checkout",))
+                or (stage == "reset" and args[:1] == ("reset",))):
             stop()
         return result
     monkeypatch.setattr(git, "_git", fault_git)
@@ -1113,6 +1133,7 @@ def test_creation_exception_settles_hold_and_preserves_worktree_attribution(admi
 def test_creation_hold_requires_proven_absence_to_release(admission_dispatch, monkeypatch, state):
     """A false exists() from a dangling link or failed stat must not discard attribution (#490)."""
     from pathlib import Path
+
     from lu_machinery.dispatcher import host_admission
 
     tree = admission_dispatch.box.repo / "reserved"
@@ -1238,6 +1259,7 @@ def test_live_forced_dispatch_on_a_full_disk_stops_at_the_first_gate(admission_d
     assert "--force-admission cannot override a full disk" in capsys.readouterr().err
     assert not admission_dispatch.spawned
     _assert_pre_start_refusal(_admission_refusal("adm-worker"), "admission_capacity")
+    _assert_capacity_diagnostic(_admission_refusal("adm-worker"), "disk_pressure", False)
     assert not (admission_dispatch.box.repo / ".worktrees").exists()
 
 
@@ -1251,6 +1273,7 @@ def test_locked_recheck_holds_a_disk_refusal_against_a_force_reason(admission_di
     assert "disk 90.0% used" in err and "--force-admission cannot override a full disk" in err
     assert not admission_dispatch.spawned
     _assert_pre_start_refusal(_admission_refusal("adm-worker"), "admission_capacity")
+    _assert_capacity_diagnostic(_admission_refusal("adm-worker"), "disk_pressure", False)
 
 
 def test_force_admission_skips_the_early_refusal(admission_dispatch, monkeypatch, capsys):
@@ -1265,6 +1288,7 @@ def test_force_admission_skips_the_early_refusal(admission_dispatch, monkeypatch
     assert "meter telemetry=not checked, effective cap=none" in early_err
     early_refusal = _admission_refusal("adm-early")
     _assert_pre_start_refusal(early_refusal, "admission_capacity")
+    _assert_capacity_diagnostic(early_refusal, "host_preflight", True)
     assert early_refusal["admission"]["meter_telemetry"] == "not checked"
     assert early_refusal["admission"]["meter_effective_cap"] is None
 
@@ -1284,6 +1308,7 @@ def test_early_refusal_reports_an_invalid_threshold_as_an_invalid_request(admiss
     assert "meter telemetry=not checked, effective cap=none" in err
     assert not admission_dispatch.spawned
     invalid_refusal = _admission_refusal("adm-worker")
+    _assert_capacity_diagnostic(invalid_refusal, "admission_config", False)
     assert invalid_refusal["admission"]["meter_telemetry"] == "not checked"
     assert invalid_refusal["admission"]["meter_effective_cap"] is None
     assert invalid_refusal["admission"]["forced"] is False
@@ -1300,6 +1325,7 @@ def test_early_refusal_reports_an_invalid_threshold_as_an_invalid_request(admiss
     assert "dispatch admission lock unavailable" in lock_err
     assert "meter telemetry=not checked, effective cap=none" in lock_err
     lock_refusal = _admission_refusal("adm-lock-timeout")
+    _assert_capacity_diagnostic(lock_refusal, "admission_lock", True)
     assert lock_refusal["admission"]["meter_telemetry"] == "not checked"
     assert lock_refusal["admission"]["meter_effective_cap"] is None
     assert lock_refusal["admission"]["forced"] is False
