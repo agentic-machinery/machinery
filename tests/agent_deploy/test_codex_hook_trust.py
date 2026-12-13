@@ -11,7 +11,7 @@ import pytest
 
 from lu_machinery.agent_deploy import plan
 from lu_machinery.agent_deploy.__main__ import main
-from lu_machinery.agent_runtime.codex_hook_probe import CtoCodexRefused, verify_cto_codex
+from lu_machinery.agent_runtime.codex_hook_probe import CtoCodexRefused, cto_codex_args, verify_cto_codex
 from lu_machinery.common.repo_root import machinery_path
 
 _APP_SERVER = r'''
@@ -87,6 +87,10 @@ for line in sys.stdin:
             "model_provider": "openai", "service_tier": "default",
             "chatgpt_base_url": "https://chatgpt.com/backend-api/",
         }}
+        for flag, value in zip(sys.argv[1:-2:2], sys.argv[2:-2:2], strict=True):
+            if flag == "-c":
+                key, raw = value.split("=", 1)
+                result["config"][key] = json.loads(raw)
     elif method == "account/read":
         result = {"account": {"type": "chatgpt"}, "requiresOpenaiAuth": True}
     elif method == "config/batchWrite":
@@ -180,7 +184,7 @@ def test_plain_install_refresh_retrusts_a_changed_release_hook(workspace_deploy,
     with monkeypatch.context() as launcher:
         launcher.setenv("CODEX_HOME", str(home))
         with pytest.raises(CtoCodexRefused, match="cto-codex-hook-untrusted"):
-            verify_cto_codex(str(binary), workspace, [])
+            verify_cto_codex(str(binary), workspace, cto_codex_args())
     select(True)
     assert deploy() == 0
     initial = json.loads(state_path.read_text())
@@ -195,7 +199,7 @@ def test_plain_install_refresh_retrusts_a_changed_release_hook(workspace_deploy,
     assert json.loads(last_batch.read_text()) == {key: updated[key]}
     with monkeypatch.context() as launcher:
         launcher.setenv("CODEX_HOME", str(home))
-        verify_cto_codex(str(binary), workspace, [])
+        verify_cto_codex(str(binary), workspace, cto_codex_args())
     last_batch.unlink()
     assert deploy("--check", "--require-codex-cto") == 0
     assert deploy("--require-codex-cto") == 0

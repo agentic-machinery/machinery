@@ -26,6 +26,34 @@ For logs, start with the stage and typed errors (see [Cycle telemetry](#cycle-te
 then read matching lines with `rg -n` or ranges with `sed -n`. A bounded preview cannot
 establish that a record is absent. Use the complete body and fence for authority deliveries.
 
+## Check the native Codex CTO window
+
+Only the native CTO route uses this budget. The [startup probe](startup.md) checks
+the selected CLI's effective configuration before launch. Expect `gpt-6.3-astra` at
+high effort, `model_context_window=526316`, `model_auto_compact_token_limit=450000`
+and scope `total`. Codex caps the requested window at the model maximum, then
+[truncates the usable fraction](https://github.com/openai/codex/blob/rust-v0.177.4/codex-rs/protocol/src/openai_models.rs#L580-L600).
+At 95%, `526316 * 95 // 100 = 500000`. Keep the profile's nominal model identity
+separate. Native automatic compaction stays on.
+
+After the next authorized start, verify the live readout independently. Use only
+the rollout file bound to this session's verified native thread ID. In its latest
+`event_msg` with `payload.type == "token_count"` and non-null `payload.info`,
+require **`payload.info.model_context_window == 500000`**. A missing measurement
+is unknown. A reading of 258400 is consistent with the 272000 default. On drift
+or `cto-codex-config-conflict` / `cto-codex-config-mismatch`, stop and report
+the readout, CLI version and probe refusal. Check the installed launcher and the
+selected model's maximum and usable percentage. Never compensate with a personal
+config edit, a different account or extra launch flags.
+
+If a native hook blocks a diagnostic, read the refusal first. For an authorized
+scratch write, spell out the absolute destination inside the session's private
+scratch directory in the command. Avoid ambiguous redirects and relative paths.
+Project only the required fields, for example the window from the event above
+or `{ready,checks:[.checks[]|{code,ok}]}` from the startup probe. Keep raw
+rollouts and account data private. If the scoped command is still refused,
+report the block with its reason and leave the hook enabled.
+
 ## Which Monitor read answers which question
 
 Read fleet state from the Monitor; run `gh` by hand only for what no row below covers (one PR's
