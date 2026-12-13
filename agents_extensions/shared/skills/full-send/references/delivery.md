@@ -39,6 +39,7 @@ handoff:
   base: {ref: main, merge_base: "<sha>"}
   head: {ref: "<branch>", observed: "<sha>"}
   worktree: "<dispatch worktree>"
+  lifecycle: {state_file: "<ledger locator>", ac_hash: "<snapshot hash>", receipt: "<observation id and head when captured>"}
   scope:
     outcome: "<user-visible outcome>"
     open_prs: [] # List open PRs for the same issue (empty after checking for them).
@@ -63,6 +64,16 @@ handoff:
 The acceptance ids, typed evidence and behaviour proof live in the lifecycle ledger
 (`workflow.md` § Mandatory task workflow, steps 3 to 5); the record names them, it does not
 replace them.
+
+For issue work, take the ledger locator from the brief. If directed to initialize a fresh
+task, run `task_closeout init` with the exact native thread ID and supplied identity and
+policy before implementation. Use the absolute `state_file` returned by initialization or
+`task_closeout locate --identity-file` for the supplied identity. A relative locator is
+relative to durable state, never the worktree. Verify the repository, issue, task identity,
+stream, author family, required checks and AC snapshot hash against the brief. Report a
+missing expected ledger or conflicting binding to the driver. Never infer one from a
+branch or overwrite an existing ledger. Omit the lifecycle field for unrelated tasks
+without a ledger.
 
 `task_closeout init --reuse` refuses a changed effective AC snapshot or policy
 with `AC_SNAPSHOT_MISMATCH` and exit 2. For wrongly frozen required evidence
@@ -105,6 +116,31 @@ Otherwise the CTO uses the existing
 [remaining-scope transfer](../../../contracts/task-lifecycle-closeout.md#remaining-scope)
 to a linked issue with a fresh ledger and names it in the replacement brief. If that transfer
 is unavailable, record the lifecycle blocker in the hand-off and wait for the CTO.
+
+## Capture the worktree
+
+After each push with an open PR, run these commands from the original author worktree.
+Set `WORKTREE` to its absolute path and `LEDGER` to the verified state file above.
+Read `PR_BRANCH` and the head from `gh pr view "$PR" --repo "$REPO" --json headRefName,headRefOid,state`.
+Check the PR, repository, branch and head against the hand-off, `git branch --show-current`
+and `git rev-parse HEAD`. A takeover with a different local branch needs its existing
+dispatch mapping to the PR branch. Stop on disagreement or command failure.
+Binding the same PR again is safe. Reconcile even if the PR was already bound.
+
+```bash
+"$PY" -I -m lu_machinery.orchestration.task_closeout --repo-root "$WORKTREE" bind-pr \
+  --state-file "$LEDGER" --pr "$PR"
+"$PY" -I -m lu_machinery.orchestration.task_closeout --repo-root "$WORKTREE" reconcile \
+  --state-file "$LEDGER" --branch "$PR_BRANCH" --worktree "$WORKTREE"
+```
+
+Inspect `receipt.observation` even on exit 0. Check `github.pr` for the open PR number,
+branch and exact pushed SHA. In `local`, verify the worktree path and actual branch,
+`dispatch_worktree_used`, `worktree_present` and `worktree_branch_matches` all true, and
+the head in `commits` with the task's attribution. Check changed paths and read all
+blockers. Report missing or contradictory proof to the driver. Carry `receipt.id` and
+the SHA forward privately. Review and CI can still be pending. Record typed criterion
+evidence separately and recheck the head at the gate.
 
 ## Proof
 

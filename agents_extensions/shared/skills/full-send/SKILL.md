@@ -71,6 +71,8 @@ procedure in [delivery](references/delivery.md#release-pause) to settle within 1
    A refusal means another task may still own it, so stop ([pr-watch](references/pr-watch.md#owner-changes)).
    For an authorized successor PR, reconcile inherited findings before opening the PR.
    Include their dispositions and evidence in round 1.
+   For issue work, verify the [lifecycle hand-off](references/delivery.md#hand-off-record)
+   before implementation. Dispatch v2 does not supply a lifecycle file.
 2. **Make the smallest change that achieves the outcome**, in a dispatch worktree on a branch,
    never on `main`. Implementation and fixes go to the authoring lane: a worker makes them
    itself, a driver dispatches them (rules core P1). Fix the case that happened, not every case
@@ -115,6 +117,10 @@ procedure in [delivery](references/delivery.md#release-pause) to settle within 1
    "$PY" -m lu_machinery.publish pr-create --title "$TITLE" --body-file "$BODY" \
      --base main --head "$BRANCH"
    ```
+
+   For a lifecycle ledger, [capture the worktree](references/delivery.md#capture-the-worktree)
+   on this pushed head now, while the PR is open and before review, enqueue or hand-off.
+   Repeat on every new head. The dispatcher removes the clean worktree at settlement.
 
    Do not wait for the `CI Gate`: start step 5 right away on that immutable head, and let CI
    run in parallel (`gh pr checks "$PR"`; see [pr-watch](references/pr-watch.md)). Pending CI is
@@ -250,7 +256,9 @@ procedure in [delivery](references/delivery.md#release-pause) to settle within 1
 11. **Dispose of the linked issues.** The worker reports the evidence it has on the merged
     SHA before it exits. The driver or custodian closes each named issue as completed once
     it has the step-10 receipt and the remaining acceptance evidence. For a bound ledger,
-    run `task_closeout reconcile` against the ledger. Test and CI evidence for merged closeout
+    reconcile again with `task_closeout reconcile` and check the step 4 receipt against the
+    merged PR head. A clean settlement cannot supply a missing implementation observation.
+    Test and CI evidence for merged closeout
     uses the exact merge-group job URL, the PR head, and successful criterion step names in
     `add-evidence --details '{"step_names":["<step name>"]}'`. Read `merge_closeout --json`
     for the criterion receipt and its next command. Use `task_closeout mutate sync-acs` for

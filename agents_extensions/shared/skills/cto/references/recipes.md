@@ -317,6 +317,13 @@ guarded remover.
 ## Dispatch helpers
 
 - Before dispatching an issue, read its latest comments for holds and decisions, not only the body.
+- For an issue with a lifecycle ledger, put its canonical locator, repository, issue, identity
+  and frozen AC hash in the author brief. Dispatch v2 does not forward the ledger. If the
+  worker must initialize it with its own fresh thread ID, supply the remaining identity
+  fields, AC policy, author family and required checks. Ask for the
+  [worktree observation](../../full-send/references/delivery.md#capture-the-worktree)
+  receipt ID and head in the hand-off. Check them against the ledger before relying on
+  post-settlement reconciliation.
 - In each brief for a reviewed change, state the reader-facing outcome. Check the issue's linked
   and referencing PRs. List the open PRs for the same issue, or record that a successful lookup
   found none. Explain how the brief relates to any overlapping work.

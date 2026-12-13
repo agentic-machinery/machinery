@@ -1,4 +1,27 @@
-# Recover preserved historical task evidence
+# Keep implementation evidence through dispatch settlement
+
+Follow the [delivery recipe](../../agents_extensions/shared/skills/full-send/references/delivery.md#capture-the-worktree)
+while the author worktree is registered. The author needs the ledger locator in the
+brief because dispatch v2 does not forward the ledger. Ordinary settlement can remove
+a clean worktree before `merge_closeout` runs. The cleanup receipt proves which
+worktrees and branches remain. It cannot establish earlier Git registration.
+
+| What the driver finds | Next action |
+| --- | --- |
+| No lifecycle expected | Leave ordinary delivery and cleanup unchanged. |
+| An expected ledger is absent | Verify the supplied identity and locator with the author. Report the missing ledger. Never substitute another task. |
+| Ledger exists with no PR binding | Verify the delivery PR and bind it. Binding alone records no local observation. |
+| PR already bound, no matching local observation | Capture while the original checkout and head are live. After removal, check the original records below. |
+| Observation retained | Compare the original task, branch, revision and worktree with the delivery and check cleanup separately. Reconcile again against current authority. |
+
+For #2682 (PR #2685) and #2693 (PR #2695), the CTO verified delivery and clean
+settlement. Both issue ledgers have typed evidence but lack the original Git observation.
+Neither dispatch supplied a lifecycle carrier, preserved inventory or reap proof.
+The CTO owns both unresolved cases. Without the original association and preserved
+evidence, the implementation worktree, registration and branch match remain unproved.
+Do not reconstruct a checkout or issue a replacement historical receipt.
+
+## Recover preserved historical task evidence
 
 Use `lu_machinery.orchestration.task_closeout recover-local` after a merged task's
 dispatch worktree has been removed. Recovery appends a local observation to the
@@ -24,10 +47,12 @@ with the JSON output of the existing applied common `merge_closeout` command.
 The record's exact path and digest must appear in the original task/run's
 byte-verified preservation inventory. It must report success, no errors, a
 merged PR with the exact branch and head, and removal of both branch refs.
-Its matched worktrees must include the original task worktree, and its reaper
-results must include a successful `removed` or `preserved_then_removed` row for
-that exact worktree and branch. Empty or foreign-worktree results cannot prove
-cleanup. All reaper rows must report successful removal without errors.
+Current closeout removes nothing and must report an empty `matched_worktrees`
+list with no `reap_results` field. For older records with `reap_results`, the
+matched worktrees must include the original worktree and a successful `removed`
+or `preserved_then_removed` row must name that worktree and branch. All reaper
+rows must report successful removal without errors. Neither format replaces
+the original task association, verified inventory or push evidence.
 The recovery append function reads that PR from the ledger's repository on
 GitHub and binds its number, URL, head, branch and merge SHA. A caller-supplied
 PR object cannot replace that read; acquisition failure refuses recovery.
