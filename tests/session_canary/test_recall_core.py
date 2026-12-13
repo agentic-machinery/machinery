@@ -5,12 +5,13 @@ from __future__ import annotations
 import argparse
 import json
 import subprocess
+import sys
 from pathlib import Path
 
 import pytest
 
 from lu_machinery.common.repo_root import machinery_path
-from lu_machinery.session_canary import diary, handoff_select
+from lu_machinery.session_canary import codex_lane, diary, handoff_select
 from lu_machinery.session_canary import recall_core as gl
 
 _REPO = Path(__file__).resolve().parents[2]
@@ -89,6 +90,106 @@ def test_build_facts_fails_when_insufficient(tmp_path: Path) -> None:
 
 
 _CTO_ACTIONS = "1. Read C-11.\n2. Reconcile C-12.\n3. Settle C-13.\n"
+
+
+@pytest.mark.parametrize("populated", [False, True], ids=["empty", "populated"])
+@pytest.mark.parametrize("shape", ["structured", "mixed", "insufficient"])
+def test_cto_tracker_fields_cannot_displace_work_or_hide_a_shortfall(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+    populated: bool, shape: str,
+) -> None:
+    note = {
+        "id": "C-10", "lane": "cto", "kind": "handoff_note", "status": "open",
+        "created_utc": "2026-01-02T03:04:05Z", "statement": _CTO_ACTIONS,
+        "done_when": "Successor resumes", "source_ref": "C-90",
+    }
+    # The CTO consumes show.statement. Only copied tracker rows inside it are candidates.
+    tracker = handoff_select.render_handoff_note(note, lane="cto").split("## Active working set\n")[1]
+    transfer = "- Handoff token: synthetic\n- Stream generation: 7\n"
+    first = "Review #42 pending"
+    second = "Recheck export on 2026-01-04 at 13:15 UTC"
+    if shape == "structured":
+        body = f"{tracker}{transfer}Open PRs: {first}\nWorkers: {second}\nMode: No publish\nHolds: Keep the hold"
+    elif shape == "mixed":
+        body = (
+            f"## Active working set\n{tracker}- **Open PRs:** {first}\n- {second}\n"
+            f"## Constraints\n* **Done when:** Resumed\n* Mode: No publish\n* Keep the hold\n{transfer}"
+        )
+    else:
+        body = f"## Active work\n{tracker}{transfer}## Constraints\n- No publish"
+    statement = _CTO_ACTIONS + body + "\nPrevious note:\nWorkers: obsolete"
+    note["statement"] = statement
+    stream = [
+        {"type": "binding_order", "body": "Retain the rollback plan"},
+        {"type": "state", "body": "Created UTC: 2026-01-02T03:04:05Z"},
+        {"type": "decision", "body": "Done when: Successor resumes"},
+    ] if populated else []
+
+    def read_state(cli: str, *args: str) -> object:
+        if args == ("list", "--lane", "cto", "--kind", "handoff_note", "--json"):
+            return [dict(note, statement="Preview only")]
+        assert args == ("show", "--", "C-10")
+        return note
+
+    monkeypatch.setenv(handoff_select.DRIVER_STATE_CLI_ENV, sys.executable)
+    monkeypatch.setenv("SESSION_STREAM_ID", "epic:456")
+    monkeypatch.setattr(handoff_select, "launcher_stream_id", lambda epic: "epic:456")
+    monkeypatch.setattr(handoff_select, "_read_driver_state", read_state)
+    monkeypatch.setattr(handoff_select, "load_stream_entries", lambda *a, **kw: stream)
+    rc = codex_lane.main(["--repo", str(tmp_path), "mint", "--epic", "epics", "--lane", "cto",
+                          "--out-dir", str(tmp_path)])
+    expected = {
+        "lane-stream": "epic:456", "lane-epic": "epics", "handoff-note-id": "C-10",
+        "next-handoff-1": "Read C-11.", "next-handoff-2": "Reconcile C-12.", "next-handoff-3": "Settle C-13.",
+        "constraint-1": "No publish",
+    }
+    if shape == "insufficient":
+        if populated:
+            expected["bind-1"] = "Retain the rollback plan"
+        assert rc == 1 and f"{len(expected)}/10" in capsys.readouterr().err
+        assert not (tmp_path / "probe.json").exists()
+        _, facts = gl._cto_anchors(dict(note), "epics", "epic:456", stream)
+    else:
+        expected.update({"workset-1": first, "workset-2": second, "constraint-2": "Keep the hold"})
+        assert rc == 0
+        facts = json.loads((tmp_path / "probe.json").read_text())["anchors"]
+        meta = json.loads((tmp_path / "mint_meta.json").read_text())
+        assert meta["handoff_sha256"] == handoff_select.text_sha256(statement)
+        assert meta["handoff_source"] == "lu-driver-state show C-10"
+        assert json.loads((tmp_path / "questions.json").read_text()) == {f["id"]: f["q"] for f in facts}
+    assert len(facts) == len(expected)
+    assert {f["id"]: f["a"] for f in facts} == expected
+
+
+def test_cto_metadata_cannot_supply_an_action_or_disable_empty_stream_checks() -> None:
+    note: dict[str, object] = {"id": "C-10", "statement": _CTO_ACTIONS.replace("Read C-11.", "Answers order: C-11")}
+    with pytest.raises(ValueError, match="three distinct next actions"):
+        gl._cto_anchors(note, "epics", "epic:456", [])
+    note["statement"] = _CTO_ACTIONS + "## Active work\n- Review\n- Import\n- Export\n- Testing"
+    with pytest.raises(ValueError, match="both active work and constraints"):
+        gl._cto_anchors(note, "epics", "epic:456", [{"type": "state", "body": "Handoff token: synthetic"}])
+
+
+def test_cto_filters_tracker_values_without_losing_dated_work_or_renumbering_pins() -> None:
+    statement = _CTO_ACTIONS + """## Active work
+- Workers: created_utc: 2026-03-04T12:00:00Z
+- Created 2026-03-04T12:00:00Z
+- Created #42 on 2026-03-04, awaiting review
+## Constraints
+- No release before 2026-03-05
+- Holds: `source_ref`: C-99
+"""
+    _, facts = gl._cto_anchors({"id": "C-10", "statement": statement}, "epics", "epic:456", [
+        {"type": "binding_order", "body": "Done when: Successor resumes"},
+        {"type": "binding_order", "body": "Keep the queue paused"},
+        {"type": "negative_constraint", "body": "No changes to #43"},
+    ])
+    assert {f["id"]: f["a"] for f in facts[6:]} == {
+        "workset-1": "Created #42 on 2026-03-04, awaiting review",
+        "constraint-1": "No release before 2026-03-05",
+        "bind-2": "Keep the queue paused",
+        "neg-1": "No changes to #43",
+    }
 
 
 @pytest.mark.parametrize(
