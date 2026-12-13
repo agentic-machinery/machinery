@@ -318,6 +318,47 @@ def test_launcher_targets_canonical_main_without_creating_worktree(tmp_path: Pat
     assert "Context profile:" not in result.stdout
 
 
+@pytest.mark.parametrize("capacity", ["450000", "", "449999"])
+def test_native_cto_exec_pins_usable_window_and_refuses_profile_drift(tmp_path: Path, capacity: str) -> None:
+    """A nominal model window or a different compaction limit must never reach native CTO exec."""
+    script = r'''
+set -eu
+source "$1"
+source "$2"
+LC_CTO_ACCOUNT=sub
+LC_CODEX_CTO=1
+LC_HARNESS=codex
+LC_SESSION_ROOT=$PWD
+LC_CODEX_DEVELOPER_INSTRUCTIONS_READY=1
+LC_DRY_RUN=0
+LC_FORWARD_ARGS=()
+launcher_error() { echo "$1" >&2; }
+launcher_exec_command() { printf '%s\0' "$@"; }
+launcher_codex_cto_route
+LEARN_UKRAINIAN_TRUSTED=1
+LEARN_UKRAINIAN_AUTO_COMPACT_CAPACITY_TOKENS=$3
+launcher_codex_cto_config
+launcher_adapter_exec
+'''
+    result = _run(
+        ["bash", "-c", script, "cto-test", str(machinery_path("lib/project_interpreter.sh")),
+         str(machinery_path("launchers/codex.sh")), capacity],
+        tmp_path, env=launcher_environment(tmp_path=tmp_path, LU_PYTHON=sys.executable),
+    )
+    if capacity != "450000":
+        assert result.returncode == 3 and "CTO_CODEX_PROFILE_UNTRUSTED" in result.stderr
+        assert not result.stdout
+        return
+    assert result.returncode == 0, result.stderr
+    argv = result.stdout.split("\0")[:-1]
+    assert argv[:3] == ["codex", "--strict-config", "--no-daemon"]
+    assert argv[argv.index("--model") + 1] == "gpt-6.3-astra"
+    assert [arg for arg in argv if arg.startswith(("model_context_window=", "model_auto_compact_"))] == [
+        "model_context_window=526316", "model_auto_compact_token_limit=450000",
+        'model_auto_compact_token_limit_scope="total"',
+    ]
+
+
 def test_launcher_binds_epic_and_strips_private_flag(tmp_path: Path) -> None:
     values, forwarded, _, _, _ = _launch(
         tmp_path,

@@ -8,7 +8,7 @@ from lu_machinery.agent_runtime import codex_hook_probe as probe
 from lu_machinery.review import model_catalog
 
 
-@pytest.fixture(autouse=True, params=["test-probe-sol", "test-probe-next"])
+@pytest.fixture(params=["test-probe-sol", "test-probe-next"])
 def probe_catalog(request, monkeypatch):
     model = request.param
     catalog = {
@@ -34,7 +34,7 @@ def test_probe_pins_sol_low(tmp_path, explicit, probe_catalog, monkeypatch):
 
 
 @pytest.mark.parametrize("model", ["test-retired", "test-unknown", ""])
-def test_probe_rejects_explicit_old_pin_before_process(tmp_path, model):
+def test_probe_rejects_explicit_old_pin_before_process(tmp_path, model, probe_catalog):
     with (
         patch.object(probe, "_run") as run,
         pytest.raises(model_catalog.ModelCatalogError, match="codex_model_not_approved"),
@@ -55,3 +55,57 @@ def test_probe_rejects_environment_old_pin(monkeypatch, probe_catalog, source):
     with pytest.raises(SystemExit) as exc:
         probe.parse_args()
     assert exc.value.code == 2
+
+
+@pytest.mark.parametrize("assignment", [
+    None, "model_context_window=1050000",
+    "model_auto_compact_token_limit=450001", 'model_auto_compact_token_limit_scope="body_after_prefix"',
+    'model="test-probe-sol"', 'model_reasoning_effort="medium"',
+])
+def test_cto_rejects_missing_or_substituted_launch_policy_before_inventory(tmp_path, assignment):
+    args = probe.cto_codex_args()
+    key = assignment.split("=", 1)[0] if assignment else "model_context_window"
+    index = next(i for i, arg in enumerate(args) if arg.startswith(key + "="))
+    if assignment is None:
+        del args[index - 1:index + 1]
+    else:
+        args[index] = assignment
+    with (
+        patch.object(probe, "_app_server_inventory") as inventory,
+        pytest.raises(probe.CtoCodexRefused, match="cto-codex-config-conflict"),
+    ):
+        probe.verify_cto_codex("codex", tmp_path, args)
+    inventory.assert_not_called()
+
+
+@pytest.mark.parametrize(("key", "value"), [
+    ("model_context_window", None), ("model_context_window", 500000), ("model_context_window", 526316.0),
+    ("model_auto_compact_token_limit", None), ("model_auto_compact_token_limit", 449999),
+    ("model_auto_compact_token_limit_scope", None), ("model_auto_compact_token_limit_scope", "body_after_prefix"),
+    ("model", "test-probe-sol"), ("model_catalog_json", "other.json"),
+    ("model_post_turn_compact_threshold_percent", 50),
+])
+def test_cto_rejects_ignored_or_changed_effective_settings(tmp_path, monkeypatch, key, value):
+    home = str(tmp_path / "home")
+    monkeypatch.setenv("CODEX_HOME", home)
+    config = {
+        **probe.CTO_CODEX_SETTINGS,
+        "projects": {str(tmp_path): {"trust_level": "trusted"}},
+        "features": {"hooks": True, "code_mode": True},
+        "chatgpt_base_url": "https://chatgpt.com/backend-api/",
+    }
+    if value is None:
+        del config[key]
+    else:
+        config[key] = value
+    inventory = {
+        0: {"codexHome": home},
+        2: {"config": config},
+        3: {"account": {"type": "chatgpt"}, "requiresOpenaiAuth": True},
+    }
+    refusal = "conflict" if key in {"model_catalog_json", "model_post_turn_compact_threshold_percent"} else "mismatch"
+    with (
+        patch.object(probe, "_app_server_inventory", return_value=inventory),
+        pytest.raises(probe.CtoCodexRefused, match=f"cto-codex-config-{refusal}"),
+    ):
+        probe.verify_cto_codex("codex", tmp_path, probe.cto_codex_args())

@@ -45,6 +45,26 @@ from lu_machinery.review.model_catalog import (
 DEFAULT_TIMEOUT_SECONDS = 180
 TEMP_PARENT = Path("/private/tmp") if Path("/private/tmp").is_dir() else Path(tempfile.gettempdir())
 
+# Codex ModelInfo::usable_context_window truncates after reserving 5%.
+# This is the native CTO launch policy, separate from nominal model identity.
+CTO_CODEX_SETTINGS = {
+    "model": "gpt-6.3-astra",
+    "model_reasoning_effort": "high",
+    "model_context_window": 526_316,  # 526316 * 95 // 100 == 500000
+    "model_auto_compact_token_limit": 450_000,
+    "model_auto_compact_token_limit_scope": "total",
+    "model_provider": "openai",
+    "service_tier": "default",
+}
+
+
+def cto_codex_args() -> list[str]:
+    """The same closed set of settings goes to preflight and native execution."""
+    args: list[str] = []
+    for key, value in CTO_CODEX_SETTINGS.items():
+        args.extend(("-c", f"{key}={json.dumps(value)}"))
+    return [*args, "--enable", "code_mode", "--enable", "hooks"]
+
 
 class CtoCodexRefused(ValueError):
     """A Codex CTO preflight failure that is safe to show to the operator."""
@@ -202,16 +222,16 @@ def _workspace_inventory(
 
 def verify_cto_codex(binary: str, workspace: Path, cli_config: list[str]) -> None:
     """Check that the exact rendered policy is enabled and trusted by the CLI."""
+    if cli_config != cto_codex_args():
+        raise CtoCodexRefused("cto-codex-config-conflict")
     try:
         results = _app_server_inventory(binary, workspace, cli_config)
         config = _verified_config(results, os.environ["CODEX_HOME"], workspace)
         features = config["features"]
         if (
             features.get("code_mode") is not True or features.get("hooks") is not True
-            or config.get("model_context_window") is not None
             or config.get("model_catalog_json") is not None
-            or config.get("model_provider") != "openai"
-            or config.get("service_tier") != "default"
+            or config.get("model_post_turn_compact_threshold_percent") not in (None, 0)
         ):
             raise CtoCodexRefused("cto-codex-config-conflict")
         if (
@@ -222,11 +242,10 @@ def verify_cto_codex(binary: str, workspace: Path, cli_config: list[str]) -> Non
             raise CtoCodexRefused("cto-codex-provider-endpoint-conflict")
         # These CLI settings must take effect exactly as passed, including on an
         # installed CLI that silently ignores an unrecognized -c key.
-        for flag, assignment in zip(cli_config[::2], cli_config[1::2], strict=True):
-            if flag == "-c":
-                key, raw = assignment.split("=", 1)
-                if config.get(key) != json_depth.loads(raw, max_depth=4):
-                    raise CtoCodexRefused("cto-codex-config-mismatch")
+        for key, expected in CTO_CODEX_SETTINGS.items():
+            actual = config.get(key)
+            if type(actual) is not type(expected) or actual != expected:
+                raise CtoCodexRefused("cto-codex-config-mismatch")
         _workspace_inventory(results[1], workspace, (workspace / ".codex/hooks.json").read_bytes(), {"trusted"})
     except CtoCodexRefused:
         raise

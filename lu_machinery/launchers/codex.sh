@@ -11,25 +11,31 @@ launcher_codex_cto_workspace_check() {
 }
 
 launcher_codex_cto_route() {
-  local route
+  local route config_args
   route="$(project_python_run "$LU_PYTHON" -c '
 import sys
 
 from lu_machinery.agent_runtime.codex_accounts import CODEX_SUBSCRIPTION_ACCOUNTS, resolve_codex_account_label
+from lu_machinery.agent_runtime.codex_hook_probe import CTO_CODEX_SETTINGS, cto_codex_args
 from lu_machinery.review.model_catalog import load_model_catalog
 
 if resolve_codex_account_label(sys.argv[1]) not in CODEX_SUBSCRIPTION_ACCOUNTS:
     raise SystemExit(2)
 route = load_model_catalog()["orchestrator_seats"]["codex"]["cto"]
+settings = CTO_CODEX_SETTINGS
 if (route["transport"], route["context_profile"], route["model_id"], route["effort"],
-        route["auto_compact_limit_scope"]) != ("native_codex", "native_codex_cto", "gpt-6.3-astra", "high", "total"):
+        route["auto_compact_limit_scope"], route["planning_limit_tokens"]) != (
+        "native_codex", "native_codex_cto", settings["model"], settings["model_reasoning_effort"],
+        settings["model_auto_compact_token_limit_scope"], 500_000):
     raise SystemExit(2)
-print(route["model_id"], route["effort"], route["auto_compact_limit_scope"])
+print(route["model_id"], route["effort"], settings["model_auto_compact_token_limit"], *cto_codex_args())
 ' "$LC_CTO_ACCOUNT" 2>/dev/null)" || {
     launcher_error 'CTO_CODEX_ROUTE_UNCERTIFIED: this release requires the native Astra route on an explicit subscription account.'
     return 4
   }
-  read -r LC_MODEL LC_EFFORT LC_CTO_COMPACT_SCOPE <<< "$route"
+  # Only the fixed, whitespace-free settings above. Preserve literal TOML quotes.
+  read -r LC_MODEL LC_EFFORT LC_CTO_COMPACT_LIMIT config_args <<< "$route"
+  read -r -a LC_CODEX_CTO_CONFIG <<< "$config_args"
 }
 
 launcher_codex_cto_instructions() {
@@ -60,19 +66,11 @@ print(toml_basic_string("\n\n".join((sys.stdin.read(), role, pinned))))
 
 launcher_codex_cto_config() {
   if [ "${LEARN_UKRAINIAN_TRUSTED:-0}" != 1 ] \
-    || ! [[ "${LEARN_UKRAINIAN_AUTO_COMPACT_CAPACITY_TOKENS:-}" =~ ^[1-9][0-9]*$ ]]; then
+    || [ -z "${LC_CTO_COMPACT_LIMIT:-}" ] \
+    || [ "${LEARN_UKRAINIAN_AUTO_COMPACT_CAPACITY_TOKENS:-}" != "$LC_CTO_COMPACT_LIMIT" ]; then
     launcher_error 'CTO_CODEX_PROFILE_UNTRUSTED: a trusted native CTO context profile is required.'
     return 3
   fi
-  LC_CODEX_CTO_CONFIG=(
-    -c "model=\"$LC_MODEL\""
-    -c "model_reasoning_effort=\"$LC_EFFORT\""
-    -c "model_auto_compact_token_limit=$LEARN_UKRAINIAN_AUTO_COMPACT_CAPACITY_TOKENS"
-    -c "model_auto_compact_token_limit_scope=\"$LC_CTO_COMPACT_SCOPE\""
-    -c 'model_provider="openai"'
-    -c 'service_tier="default"'
-    --enable code_mode --enable hooks
-  )
 }
 
 launcher_codex_cto_account_check() {
