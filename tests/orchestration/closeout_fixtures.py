@@ -62,7 +62,7 @@ def bound_case():
 
 def derive(case):
     ledger, observation, pull, run, jobs = case
-    return lo.merged_run_evidence(ledger, observation, pull=pull, run=run, jobs=jobs, now=NOW)
+    return lo.merged_run_evidence(ledger, observation, pull=pull, runs=[run], queued=True, jobs=jobs, now=NOW)
 
 
 def closeout_reads(case, root):
@@ -73,6 +73,7 @@ def closeout_reads(case, root):
         assert request_root == root
         assert request.fields["repo"] == "org/repo"
         return {
+            "read-queue-status": queue_status(True),
             "read-pull": pull, "read-runs": [{"total_count": 1, "workflow_runs": [run]}],
             "read-run": run, "read-jobs": [{"total_count": len(jobs), "jobs": jobs}],
         }[request.verb]
@@ -83,3 +84,59 @@ def closeout_reads(case, root):
 def fleet_row(monkeypatch, **row):
     """Register the case repository (org/repo) as the only fleet_repos.yaml row, with the given keys."""
     monkeypatch.setattr(prepublish, "catalog", lambda: {"case": {"github": "org/repo", "default": True, **row}})
+
+
+def queue_status(enabled):
+    return {"data": {"repository": {"pullRequest": {
+        "isMergeQueueEnabled": enabled, "number": 77, "state": "MERGED", "merged": True,
+        "headRefOid": HEAD, "headRefName": "codex/42-closeout", "baseRefName": "main",
+    }}}}
+
+
+@pytest.fixture
+def direct_case(bound_case, monkeypatch, tmp_path):
+    """Four required workflows, including one with two required jobs."""
+    from lu_machinery.orchestration import merge_closeout as mc
+
+    ledger, observation, pull, template, (job,) = bound_case
+    branch = observation["github"]["pr"]["head_branch"]
+    pull["head"].update(ref=branch, repo={"full_name": "org/repo"})
+    mode = queue_status(False)
+    runs, jobs, checks = [], {}, []
+    for i, names in enumerate([["Lint"], ["Build", "Docs"], ["Smoke"], ["CI Gate"]]):
+        number = 120 + i
+        url = f"https://github.com/org/repo/actions/runs/{number}"
+        runs.append(dict(template, id=number, head_sha=HEAD, head_branch=branch, workflow_id=700 + i,
+                         head_repository=pull["head"]["repo"], event="pull_request", pull_requests=[],
+                         path=f".github/workflows/test-{i}.yml", html_url=url))
+        jobs[number] = []
+        for name in names:
+            job_id = 452 + len(checks)
+            link = f"{url}/job/{job_id}"
+            jobs[number].append(dict(job, id=job_id, name=name, head_sha=HEAD, run_id=number, html_url=link))
+            checks.append({"name": name, "status": "COMPLETED", "conclusion": "SUCCESS", "url": link,
+                           "workflowId": 700 + i, "appSlug": "github-actions", "appId": 15368,
+                           "startedAt": job["started_at"], "completedAt": job["completed_at"]})
+    ledger["required_checks"] = [row["name"] for row in checks]
+    observation["github"]["pr"]["checks"] = checks
+    fleet_row(monkeypatch, required_workflow=[run["path"] for run in runs])
+
+    def api(root, request):
+        assert root == tmp_path and request.fields["repo"] == "org/repo"
+        number = request.fields.get("number")
+        if request.verb == "read-pull":
+            return pull
+        if request.verb == "read-queue-status":
+            assert request.fields["branch"] == "main" and number == 77
+            return mode
+        if request.verb == "read-runs":
+            assert request.fields["sha"] == HEAD
+            return [{"total_count": len(runs), "workflow_runs": runs}]
+        if request.verb == "read-run":
+            return next(row for row in runs if row["id"] == number)
+        assert request.verb == "read-jobs"
+        return [{"total_count": len(jobs[number]), "jobs": jobs[number]}]
+
+    monkeypatch.setattr(mc, "_closeout_api", api)
+    monkeypatch.setattr(mc, "_gh_json", lambda *a, **k: [[{"number": 77, "head": {"label": f"org:{branch}"}}]])
+    return ledger, observation, pull, mode["data"]["repository"]["pullRequest"], runs, jobs

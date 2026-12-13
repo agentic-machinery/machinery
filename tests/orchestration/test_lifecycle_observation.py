@@ -866,3 +866,37 @@ def test_merged_run_evidence_binds_either_baked_slug_of_the_ledger_repository(
         ):
             with pytest.raises(lo.ObservationRefusal, match="RECOVERY_CHILD_PR_MISMATCH"):
                 lo.recover(repo, **recover_kwargs, child_pr={**first_pr, "url": bad_url})
+
+
+direct_case = closeout_fixtures.direct_case
+
+
+@pytest.mark.parametrize("defect", ["mode", "event", "workflow", "job", "check", "review", "cleanup", "step"])
+def test_direct_replay_cannot_replace_delivery_or_execution_proof(direct_case, tmp_path, defect):
+    """A recomputed digest and copied green flags cannot prove an invalid direct merge."""
+    ledger, observation, *_ = direct_case
+    updated, report = mc.collect_merged_run_evidence(tmp_path, ledger, observation, now=NOW)
+    assert report["closure_ready"]
+    execution = report["execution"]
+    if defect == "mode":
+        execution["queue_enabled"] = True
+    elif defect == "event":
+        execution["runs"][1]["event"] = "push"
+    elif defect == "workflow":
+        execution["runs"][2]["path"] = execution["runs"][0]["path"]
+    elif defect == "job":
+        execution["jobs"][0]["head_sha"] = report["merge_sha"]
+    elif defect == "check":
+        observation["github"]["pr"]["checks"][0]["status"] = "PENDING"
+    elif defect == "review":
+        observation["github"]["comments"] = []
+    elif defect == "cleanup":
+        observation["local"]["worktree_present"] = True
+    else:
+        execution["jobs"][-1]["steps"][0]["conclusion"] = "skipped"
+    report["execution_sha256"] = tl.digest(execution)
+    if defect in {"review", "cleanup", "step"}:
+        assert not lo.validated_merged_criteria(updated, observation)["closure_ready"]
+    else:
+        with pytest.raises(lo.ObservationRefusal, match="CLOSEOUT_"):
+            lo.validated_merged_criteria(updated, observation)

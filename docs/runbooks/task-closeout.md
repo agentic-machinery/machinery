@@ -86,3 +86,26 @@ Do not wrap an older artifact in a fabricated review receipt or re-review an
 unchanged approved head to change its format. Missing facts remain blockers.
 This adapter does not amend author families or acceptance snapshots and does
 not change the trusted publication destination used by dispatch finalization.
+
+## Verify execution after merge
+
+Reconcile the bound ledger with the original required check names. Both
+`task_closeout reconcile` and `merge_closeout` read the merged PR and the base
+branch's queue setting. Unknown mode or conflicting PR, head or merge identity
+blocks execution proof. Never infer the branch mode from missing runs.
+
+- For a queue, use the successful `merge_group` run on the merge SHA and
+  the queue branch for this PR. Its workflow must match the registry.
+- Without a queue, use the latest `pull_request` run on the reviewed head
+  for each registered workflow. The head branch must identify this PR
+  exclusively during its lifetime. Each required check must match the
+  successful job URL and workflow identity in the latest head checks.
+  The receipt lists the runs under `execution.runs`. The merge SHA identifies
+  the landed commit and stays separate from the tested head.
+
+For each criterion requiring test evidence, use `task_closeout add-evidence`
+with the PR head, the exact job URL from `execution.jobs` and
+`details.step_names` naming the successful steps. Reconcile again. Inspect
+`criteria`, `blockers` and `cleanup_residual` before following the reported
+next action. Independent review, the original worktree observation and
+cleanup still apply in both modes. The enqueue mutation remains queue-only.

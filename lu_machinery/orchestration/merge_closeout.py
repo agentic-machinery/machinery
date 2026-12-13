@@ -538,7 +538,6 @@ def collect_merged_run_evidence(
     """Freshly validate one bound ledger against its actual merged execution."""
     repository = ledger["identity"]["repository"]
     pr_number = ledger["pr"]["number"]
-    workflow = lifecycle_observation.required_merge_workflow(repository)
     if len(repository_slugs(repository)) > 1:
         repository = resolve_payload_fleet_repo(repository).active_github
     pull = _closeout_api(repo_root, Request("read-pull", repo=repository, number=pr_number))
@@ -547,26 +546,61 @@ def collect_merged_run_evidence(
     merge_sha = pull.get("merge_commit_sha")
     if not isinstance(merge_sha, str) or not merge_sha:
         raise MergeCloseoutError("CLOSEOUT_MERGE_SHA_MISSING")
-    runs = _closeout_pages(
+    base = pull.get("base")
+    branch = base.get("ref") if isinstance(base, dict) else None
+    if not branch or not isinstance(branch, str):
+        raise MergeCloseoutError("CLOSEOUT_MERGED_PR_MISMATCH")
+    status = _closeout_api(repo_root, Request("read-queue-status", repo=repository, number=pr_number, branch=branch))
+    try:
+        mode = status["data"]["repository"]["pullRequest"]
+        queued = mode["isMergeQueueEnabled"]
+    except (KeyError, TypeError) as exc:
+        raise MergeCloseoutError("CLOSEOUT_QUEUE_MODE_UNKNOWN") from exc
+    if status.get("errors") or type(queued) is not bool:
+        raise MergeCloseoutError("CLOSEOUT_QUEUE_MODE_UNKNOWN")
+    head = pull["head"]["sha"]
+    if (mode.get("number") != pr_number or mode.get("baseRefName") != branch
+            or mode.get("state") != "MERGED" or mode.get("merged") is not True
+            or mode.get("headRefOid") != head or mode.get("headRefName") != observation["github"]["pr"].get("head_branch")
+            or merge_sha != observation["github"]["pr"].get("merge_sha")):
+        raise MergeCloseoutError("CLOSEOUT_MERGED_PR_MISMATCH")
+    workflows = lifecycle_observation.closeout_workflows(ledger["identity"]["repository"], queued)
+    if not queued:
+        # GitHub can empty pull_requests on merge. Require the same exclusive
+        # branch history used for CI attempt attribution, even in that case.
+        ref, source = pull["head"].get("ref"), pull["head"].get("repo")
+        if (not _github_name(ref) or ref != mode.get("headRefName") or not isinstance(source, dict)
+                or not _github_name(source.get("full_name"))
+                or not isinstance(pull.get("created_at"), str) or not isinstance(pull.get("merged_at"), str)
+                or not _branch_is_this_prs(repo_root, repository, pr_number, source["full_name"], ref,
+                                           pull["created_at"], pull["merged_at"])):
+            raise MergeCloseoutError("CLOSEOUT_PR_BRANCH_UNPROVEN")
+    sha = merge_sha if queued else head
+    listing = _closeout_pages(
         repo_root, Request("read-runs", repo=repository, start=pull.get("created_at"), end=pull.get("merged_at"),
-                           sha=merge_sha, paginate=True, slurp=True), "workflow_runs",
+                           sha=sha, paginate=True, slurp=True), "workflow_runs",
     )
-    candidates = [run for run in runs if run.get("path") == workflow and run.get("head_sha") == merge_sha]
-    if not candidates:
-        raise MergeCloseoutError("CLOSEOUT_MERGE_RUN_MISSING")
-    # Never fall back to an older green execution when the latest is red.
-    run = max(candidates, key=lambda row: row.get("id", 0))
-    run_id, attempt = run.get("id"), run.get("run_attempt")
-    if type(run_id) is not int or type(attempt) is not int or min(run_id, attempt) < 1:
-        raise MergeCloseoutError("CLOSEOUT_RUN_ID_INVALID")
-    run = _closeout_api(repo_root, Request("read-run", repo=repository, number=run_id))
-    if run.get("id") != run_id or run.get("run_attempt") != attempt:
-        raise MergeCloseoutError("CLOSEOUT_RUN_ATTEMPT_MOVED")
-    jobs = _closeout_pages(
-        repo_root, Request("read-jobs", repo=repository, number=run_id, paginate=True, slurp=True), "jobs",
-    )
+    runs, jobs = [], []
+    for path in workflows:
+        candidates = [row for row in listing if row.get("path") == path and row.get("head_sha") == sha
+                      and (queued or row.get("event") == "pull_request")]
+        if not candidates:
+            raise MergeCloseoutError("CLOSEOUT_MERGE_RUN_MISSING")
+        # Never fall back to an older green execution when the latest is red.
+        latest = max(candidates, key=lambda row: row["id"])
+        run_id, attempt = latest["id"], latest.get("run_attempt")
+        if not _github_id(attempt):
+            raise MergeCloseoutError("CLOSEOUT_RUN_ID_INVALID")
+        run = _closeout_api(repo_root, Request("read-run", repo=repository, number=run_id))
+        if (run.get("id") != run_id or run.get("run_attempt") != attempt or run.get("path") != path
+                or (not queued and run.get("workflow_id") != latest.get("workflow_id"))):
+            raise MergeCloseoutError("CLOSEOUT_RUN_ATTEMPT_MOVED")
+        runs.append(run)
+        jobs.extend(_closeout_pages(
+            repo_root, Request("read-jobs", repo=repository, number=run_id, paginate=True, slurp=True), "jobs",
+        ))
     return lifecycle_observation.merged_run_evidence(
-        ledger, observation, pull=pull, run=run, jobs=jobs, now=now, record_delivery_evidence=True,
+        ledger, observation, pull=pull, runs=runs, queued=queued, jobs=jobs, now=now, record_delivery_evidence=True,
     )
 
 
