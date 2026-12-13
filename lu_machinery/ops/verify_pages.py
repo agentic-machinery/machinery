@@ -24,6 +24,7 @@ import select
 import shutil
 import signal
 import socket
+import string
 import struct
 import subprocess
 import tempfile
@@ -203,6 +204,7 @@ class RefreshAction:
     click_selector: str
     repeat_clicks: int = 1
     wait_endpoints: tuple[str, ...] = ()
+    ready_selector: str = ""
 
 
 def _empty_map() -> Mapping[str, Any]:
@@ -454,9 +456,52 @@ def _parse_refresh(raw: Any) -> RefreshAction | None:
     if isinstance(repeat, bool) or not isinstance(repeat, int) or repeat < 1 or repeat > 5:
         raise PageVerifyError("invalid_manifest", "refresh.repeat_clicks must be an integer between 1 and 5")
     raw_wait = raw.get("wait_endpoints", [])
-    if not isinstance(raw_wait, list) or not all(isinstance(ep, str) for ep in raw_wait):
-        raise PageVerifyError("invalid_manifest", "refresh.wait_endpoints must be a list of strings")
-    return RefreshAction(click_selector=selector, repeat_clicks=repeat, wait_endpoints=tuple(raw_wait))
+    if not isinstance(raw_wait, list) or not all(isinstance(ep, str) and ep.strip() for ep in raw_wait):
+        raise PageVerifyError("invalid_manifest", "refresh.wait_endpoints must be a list of non-empty strings")
+    raw_ready = raw.get("ready_selector", "")
+    if raw_ready is None:
+        raw_ready = ""
+    if not isinstance(raw_ready, str) or (raw_ready and not raw_ready.strip()):
+        raise PageVerifyError("invalid_manifest", "refresh.ready_selector must be a string")
+    return RefreshAction(
+        click_selector=selector,
+        repeat_clicks=repeat,
+        wait_endpoints=tuple(raw_wait),
+        ready_selector=raw_ready,
+    )
+
+
+_FORMATTER = string.Formatter()
+
+
+def _validate_format_template_syntax(template: str) -> None:
+    try:
+        parsed = list(_FORMATTER.parse(template))
+    except ValueError as exc:
+        raise PageVerifyError("invalid_manifest", "fact.format_template has invalid format syntax") from exc
+    for _literal, field_name, format_spec, conversion in parsed:
+        if field_name is None:
+            continue
+        if field_name != "value":
+            raise PageVerifyError("invalid_manifest", "fact.format_template may only reference {value}")
+        if conversion not in (None, "s", "r", "a"):
+            raise PageVerifyError("invalid_manifest", "fact.format_template uses an unsupported conversion")
+        if format_spec:
+            try:
+                nested = list(_FORMATTER.parse(format_spec))
+            except ValueError as exc:
+                raise PageVerifyError("invalid_manifest", "fact.format_template has invalid format_spec") from exc
+            if any(nested_field is not None for _, nested_field, _, _ in nested):
+                raise PageVerifyError("invalid_manifest", "fact.format_template must not nest placeholders")
+
+
+def _validate_format_template(template: str, value_type: str) -> None:
+    _validate_format_template_syntax(template)
+    sample: Any = 0 if value_type in ("integer", "zero_or_positive") else "sample"
+    try:
+        template.format(value=sample)
+    except (KeyError, ValueError, TypeError, IndexError, AttributeError) as exc:
+        raise PageVerifyError("invalid_manifest", "fact.format_template is invalid for fact value_type") from exc
 
 
 def parse_manifest(
@@ -506,8 +551,10 @@ def parse_manifest(
             if isinstance(exp_status, bool) or not isinstance(exp_status, int) or exp_status < 100 or exp_status > 599:
                 raise PageVerifyError("invalid_manifest", "fact.expected_status must be an HTTP status integer")
             fmt = rf.get("format_template")
-            if fmt is not None and not isinstance(fmt, str):
-                raise PageVerifyError("invalid_manifest", "fact.format_template must be a string")
+            if fmt is not None:
+                if not isinstance(fmt, str):
+                    raise PageVerifyError("invalid_manifest", "fact.format_template must be a string")
+                _validate_format_template(fmt, vtype)
             facts.append(
                 FactExpectation(
                     row=str(rf["row"]),
@@ -1454,7 +1501,7 @@ class ChromeCdpAdapter:
                 )
             return tuple(out)
 
-        def wait_settled(*, settle_deadline: float, required_paths: set[str]) -> bool:
+        def wait_settled(*, settle_deadline: float, required_endpoints: set[str]) -> bool:
             ready_expr = f"Boolean(document.querySelector({json.dumps(spec.ready_selector)}))"
             while time.monotonic() < settle_deadline:
                 if blocked or nav_failed:
@@ -1463,9 +1510,9 @@ class ChromeCdpAdapter:
                 if load_fired and document_status is not None and document_status >= 400 and not in_flight:
                     return True
                 if load_fired and not in_flight:
-                    observed_paths = {r.path for r in responses_by_id.values()}
+                    observed_list = list(responses_by_id.values())
                     if (
-                        (required_paths.issubset(observed_paths) or not required_paths)
+                        all(_matching_responses(observed_list, ep) for ep in required_endpoints)
                         and eval_js(ready_expr, eval_deadline=settle_deadline)
                     ):
                         return True
@@ -1524,9 +1571,9 @@ class ChromeCdpAdapter:
                 on_event=handle_event,
             )
 
-            required_paths = {f.source_endpoint.split("?", 1)[0] for f in spec.facts}
+            required_endpoints = {f.source_endpoint for f in spec.facts}
             initial_settle_deadline = min(page_deadline, time.monotonic() + budgets.settle_s)
-            initial_settled = wait_settled(settle_deadline=initial_settle_deadline, required_paths=required_paths)
+            initial_settled = wait_settled(settle_deadline=initial_settle_deadline, required_endpoints=required_endpoints)
             if blocked:
                 return ObservedPage(
                     page=spec.page,
@@ -1568,7 +1615,12 @@ class ChromeCdpAdapter:
                     )
                     refresh_clicked = bool(eval_js(click_expr, eval_deadline=page_deadline))
                     if refresh_clicked:
-                        wait_eps = set(spec.refresh.wait_endpoints) or required_paths
+                        wait_eps = set(spec.refresh.wait_endpoints) or required_endpoints
+                        refresh_ready_expr = (
+                            f"Boolean(document.querySelector({json.dumps(spec.refresh.ready_selector)}))"
+                            if spec.refresh.ready_selector
+                            else None
+                        )
                         refresh_deadline = min(page_deadline, time.monotonic() + budgets.settle_s)
                         refresh_settled = False
                         while time.monotonic() < refresh_deadline:
@@ -1576,8 +1628,12 @@ class ChromeCdpAdapter:
                                 break
                             harvest_finished(harvest_deadline=refresh_deadline)
                             post = [r for r in responses_by_id.values() if r.phase == "refresh"]
-                            done_counts = {ep: sum(1 for r in post if r.path == ep) for ep in wait_eps}
-                            if not in_flight and all(c >= spec.refresh.repeat_clicks for c in done_counts.values()):
+                            done_counts = {ep: len(_matching_responses(post, ep)) for ep in wait_eps}
+                            if (
+                                not in_flight
+                                and all(c >= spec.refresh.repeat_clicks for c in done_counts.values())
+                                and (refresh_ready_expr is None or eval_js(refresh_ready_expr, eval_deadline=refresh_deadline))
+                            ):
                                 refresh_settled = True
                                 break
                             self._pump_once(
@@ -1687,6 +1743,16 @@ def _looks_unknown(shown: str, dataset: Mapping[str, str]) -> bool:
     return low in _UNKNOWN_TOKENS or low.startswith("unknown") or low.startswith("unavailable")
 
 
+def _apply_format_template(template: str | None, value: Any) -> tuple[str | None, str]:
+    if not template:
+        return str(value), ""
+    try:
+        _validate_format_template_syntax(template)
+        return template.format(value=value), ""
+    except (PageVerifyError, KeyError, ValueError, TypeError, IndexError, AttributeError):
+        return None, "invalid_manifest"
+
+
 def _format_expected(fact: FactExpectation, value: Any) -> tuple[str | None, str]:
     """Return ``(expected_text, error_code)`` for a non-freshness fact value."""
     if fact.value_type == "enum":
@@ -1699,12 +1765,24 @@ def _format_expected(fact: FactExpectation, value: Any) -> tuple[str | None, str
         if fval is None:
             return None, "missing_source"
         numeric: int | float = int(value) if isinstance(value, int) or fval.is_integer() else fval
-        rendered = fact.format_template.format(value=numeric) if fact.format_template else str(numeric)
+        rendered, err = _apply_format_template(fact.format_template, numeric)
+        if err or rendered is None:
+            return None, err or "invalid_manifest"
         return _visible_text(rendered), ""
     if value is None:
         return "", ""
-    rendered = fact.format_template.format(value=value) if fact.format_template else str(value)
+    rendered, err = _apply_format_template(fact.format_template, value)
+    if err or rendered is None:
+        return None, err or "invalid_manifest"
     return _visible_text(rendered), ""
+
+
+def _endpoints_overlap(endpoint_a: str, endpoint_b: str) -> bool:
+    return (
+        endpoint_a == endpoint_b
+        or ("?" not in endpoint_b and endpoint_a.split("?", 1)[0] == endpoint_b)
+        or ("?" not in endpoint_a and endpoint_b.split("?", 1)[0] == endpoint_a)
+    )
 
 
 def _matching_responses(responses: Sequence[ObservedResponse], endpoint: str) -> list[ObservedResponse]:
@@ -1884,8 +1962,18 @@ def evaluate_page(spec: PageFactSpec, obs: ObservedPage) -> list[dict[str, Any]]
                 return emit(fact.row, fact.fact, "unobserved", "missing_source", "source pointer not found in observed response", newest.status)
             expected_text, fmt_err = _format_expected(fact, obs_val)
             if fmt_err:
-                outcome_err: Literal["failed", "unobserved"] = "failed" if fmt_err == "unmapped_enum" else "unobserved"
-                detail_err = "source enum value is unmapped" if fmt_err == "unmapped_enum" else "source value missing"
+                outcome_err: Literal["failed", "unobserved"] = (
+                    "failed" if fmt_err in ("unmapped_enum", "invalid_manifest") else "unobserved"
+                )
+                detail_err = (
+                    "source enum value is unmapped"
+                    if fmt_err == "unmapped_enum"
+                    else (
+                        "fact format_template could not format observed value"
+                        if fmt_err == "invalid_manifest"
+                        else "source value missing"
+                    )
+                )
                 return emit(fact.row, fact.fact, outcome_err, fmt_err, detail_err, newest.status)
             fval = _finite_float(obs_val)
             is_zero = fact.value_type in ("integer", "zero_or_positive") and fval is not None and fval == 0
@@ -1945,7 +2033,7 @@ def evaluate_page(spec: PageFactSpec, obs: ObservedPage) -> list[dict[str, Any]]
         return emit(fact.row, fact.fact, "failed", reason, detail, newest.status)
 
     refresh_wait_eps = (
-        set(spec.refresh.wait_endpoints) or {f.source_endpoint.split("?", 1)[0] for f in spec.facts}
+        set(spec.refresh.wait_endpoints) or {f.source_endpoint for f in spec.facts}
         if spec.refresh is not None
         else set()
     )
@@ -1967,9 +2055,8 @@ def evaluate_page(spec: PageFactSpec, obs: ObservedPage) -> list[dict[str, Any]]
             checks.append(initial_result)
             continue
 
-        ep_path = fact.source_endpoint.split("?", 1)[0]
         ref_dom = obs.refresh_cells[index] if obs.refresh_cells is not None and index < len(obs.refresh_cells) else None
-        if ep_path in refresh_wait_eps:
+        if any(_endpoints_overlap(fact.source_endpoint, ep) for ep in refresh_wait_eps):
             if not obs.refresh_clicked:
                 refresh_failure_reported = True
                 checks.append(emit(fact.row, fact.fact, "failed", "failed_refresh", "refresh control was not found"))

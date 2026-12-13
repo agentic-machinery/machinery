@@ -9,6 +9,7 @@ import os
 import sqlite3
 import subprocess
 import threading
+import time
 import zipfile
 from contextlib import closing
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -801,7 +802,12 @@ def test_pages_detects_failed_refresh_and_stale_response_overwrite_vs_controls(
         ready_selector=base_spec.ready_selector,
         facts=base_spec.facts,
         budgets=budgets,
-        refresh=verify_pages.RefreshAction(click_selector="#refresh-retry", repeat_clicks=1, wait_endpoints=("/api/ops/v1/alerts",)),
+        refresh=verify_pages.RefreshAction(
+            click_selector="#refresh-retry",
+            repeat_clicks=1,
+            wait_endpoints=("/api/ops/v1/alerts",),
+            ready_selector="body[data-alerts-done='2']",
+        ),
     )
     with _HomeFixtureServer(refresh_alerts_status=200) as ok_srv:
         ok_res = verify_run.run(["pages"], base_url=ok_srv.base_url, pages_specs=[refresh_spec], pages_budgets=budgets)
@@ -956,7 +962,12 @@ def test_pages_detects_failed_refresh_and_stale_response_overwrite_vs_controls(
         ready_selector=base_spec.ready_selector,
         facts=base_spec.facts,
         budgets=budgets,
-        refresh=verify_pages.RefreshAction(click_selector="#refresh-retry", repeat_clicks=2, wait_endpoints=("/api/ops/v1/alerts",)),
+        refresh=verify_pages.RefreshAction(
+            click_selector="#refresh-retry",
+            repeat_clicks=2,
+            wait_endpoints=("/api/ops/v1/alerts",),
+            ready_selector="body[data-alerts-done='3']",
+        ),
     )
     old_doc = {
         "status": "ok",
@@ -1524,6 +1535,195 @@ def test_pages_path_only_status_override_does_not_replace_query_specific_fact() 
         c["fact"] == "_refresh" and c["reason_code"] == "failed_refresh" and c["status"] == 204
         for c in verify_pages.evaluate_page(spec_wait_query, obs_wait_q204)
     )
+
+
+def test_pages_query_specific_refresh_wait_and_ready_selector_through_adapter() -> None:
+    """Defect class: query-qualified refresh wait_endpoints fail to settle in ChromeCdpAdapter or omit refreshed fact comparison, or refresh measures DOM before refresh.ready_selector appears."""
+    base_spec = verify_pages.parse_manifest(_load_fixture_manifest())[0][0]
+    title_fact = next(f for f in base_spec.facts if f.row == "alert:HighLoad" and f.fact == "title")
+    query_fact = dataclasses.replace(title_fact, source_endpoint="/api/ops/v1/alerts?req=1", expected_status=200)
+    bare_fact = dataclasses.replace(title_fact, row="alert:BareRef", source_endpoint="/api/ops/v1/alerts", expected_status=200)
+    other_query_fact = dataclasses.replace(title_fact, row="alert:OtherQuery", source_endpoint="/api/ops/v1/alerts?view=other", expected_status=200)
+    budgets = verify_pages.PageBudgets(total_s=10.0, per_page_s=5.0, settle_s=2.0, max_redirects=2, max_response_bytes=1_048_576)
+
+    init_body = json.dumps({"alerts": [{"alertname": "HighLoad", "title": "Initial title", "severity": "critical"}]})
+    other_body = json.dumps({"alerts": [{"alertname": "HighLoad", "title": "Other title", "severity": "critical"}]})
+    ref_body = json.dumps({"alerts": [{"alertname": "HighLoad", "title": "Refreshed title", "severity": "critical"}]})
+
+    spec = verify_pages.PageFactSpec(
+        application=base_spec.application,
+        page=base_spec.page,
+        template=base_spec.template,
+        ready_selector=base_spec.ready_selector,
+        facts=(query_fact, bare_fact, other_query_fact),
+        budgets=budgets,
+        refresh=verify_pages.RefreshAction(
+            click_selector="#refresh-retry",
+            repeat_clicks=1,
+            wait_endpoints=("/api/ops/v1/alerts?req=2",),
+            ready_selector="body[data-alerts-done='2']",
+        ),
+    )
+
+    class _ScriptedQueryRefreshAdapter(verify_pages.ChromeCdpAdapter):
+        def __init__(self, *, emit_refreshed_dom: bool, delay_ready_turns: int = 1) -> None:
+            super().__init__()
+            self._emit_refreshed_dom = emit_refreshed_dom
+            self._delay_ready_turns = delay_ready_turns
+            self._phase = "initial"
+            self._refresh_ready_polls = 0
+            self._emitted_refresh = False
+
+        def _send_async(self, method: str, params: object, session_id: str | None) -> int | None:
+            return None
+
+        def _pump_once(self, *, deadline: float, on_event: object) -> bool:
+            if self._phase == "refresh" and not self._emitted_refresh and callable(on_event):
+                self._emitted_refresh = True
+                url = "http://127.0.0.1:8765/api/ops/v1/alerts?req=2"
+                on_event({"sessionId": "session-1", "method": "Network.requestWillBeSent", "params": {"requestId": "req-ref", "type": "Fetch", "request": {"url": url}}})
+                on_event({"sessionId": "session-1", "method": "Network.responseReceived", "params": {"requestId": "req-ref", "type": "Fetch", "response": {"url": url, "status": 200, "headers": {"content-type": "application/json"}}}})
+                on_event({"sessionId": "session-1", "method": "Network.loadingFinished", "params": {"requestId": "req-ref"}})
+                return True
+            return False
+
+        def _send(
+            self,
+            method: str,
+            params: object = None,
+            *,
+            session_id: str | None = None,
+            deadline: float,
+            on_event: object = None,
+        ) -> dict[str, object]:
+            if method == "Target.createTarget":
+                return {"targetId": "target-1"}
+            if method == "Target.attachToTarget":
+                return {"sessionId": "session-1"}
+            if method == "Page.navigate" and callable(on_event):
+                for req_id, url, mime, req_type in (
+                    ("doc-1", "http://127.0.0.1:8765/machinery", "text/html", "Document"),
+                    ("req-1", "http://127.0.0.1:8765/api/ops/v1/alerts?req=1", "application/json", "Fetch"),
+                    ("req-other", "http://127.0.0.1:8765/api/ops/v1/alerts?view=other", "application/json", "Fetch"),
+                ):
+                    on_event({"sessionId": "session-1", "method": "Network.requestWillBeSent", "params": {"requestId": req_id, "type": req_type, "request": {"url": url}}})
+                    on_event({"sessionId": "session-1", "method": "Network.responseReceived", "params": {"requestId": req_id, "type": req_type, "response": {"url": url, "status": 200, "headers": {"content-type": mime}}}})
+                    on_event({"sessionId": "session-1", "method": "Network.loadingFinished", "params": {"requestId": req_id}})
+                on_event({"sessionId": "session-1", "method": "Page.loadEventFired", "params": {}})
+                return {}
+            if method == "Network.getResponseBody":
+                req_id = params.get("requestId") if isinstance(params, dict) else ""
+                bodies = {"req-1": init_body, "req-other": other_body, "req-ref": ref_body}
+                return {"body": bodies.get(str(req_id), ""), "base64Encoded": False}
+            if method == "Runtime.evaluate":
+                expr = str(params.get("expression", "")) if isinstance(params, dict) else ""
+                if "el.click()" in expr:
+                    self._phase = "refresh"
+                    return {"result": {"value": True}}
+                if "data-alerts-done='2'" in expr:
+                    self._refresh_ready_polls += 1
+                    return {"result": {"value": self._refresh_ready_polls > self._delay_ready_turns}}
+                if "document.querySelector(" in expr:
+                    return {"result": {"value": True}}
+                if "measureVisibility" in expr:
+                    if self._phase == "initial":
+                        texts = ("Initial title", "Other title", "Other title")
+                    else:
+                        # Only reflect refreshed DOM once refresh_ready_selector has been waited for.
+                        ref_text = (
+                            "Refreshed title"
+                            if (self._emit_refreshed_dom and self._refresh_ready_polls > self._delay_ready_turns)
+                            else "Stale unrefreshed title"
+                        )
+                        texts = ("Initial title", ref_text, "Other title")
+                    return {
+                        "result": {
+                            "value": [
+                                {"row_count": 1, "cell_count": 1, "visible": True, "visibility_unknown": False, "text": txt, "dataset": {}}
+                                for txt in texts
+                            ]
+                        }
+                    }
+                return {"result": {"value": True}}
+            return {}
+
+    deadline = time.monotonic() + 5.0
+    ok_adapter = _ScriptedQueryRefreshAdapter(emit_refreshed_dom=True, delay_ready_turns=2)
+    ok_obs = ok_adapter.observe_page("http://127.0.0.1:8765", spec, budgets=budgets, deadline=deadline)
+    assert ok_obs.refresh_settled is True
+    assert ok_adapter._refresh_ready_polls == 3
+    ok_checks = verify_pages.evaluate_page(spec, ok_obs)
+    assert all(c["ok"] is True for c in ok_checks), ok_checks
+
+    bad_adapter = _ScriptedQueryRefreshAdapter(emit_refreshed_dom=False, delay_ready_turns=1)
+    bad_obs = bad_adapter.observe_page("http://127.0.0.1:8765", spec, budgets=budgets, deadline=deadline)
+    assert bad_obs.refresh_settled is True
+    bad_checks = verify_pages.evaluate_page(spec, bad_obs)
+    bare_check = next(c for c in bad_checks if c["row"] == "alert:BareRef")
+    assert bare_check["ok"] is False and bare_check["reason_code"] == "value_mismatch"
+    # Unrelated query-specific facts stay passing instead of falsely failing refresh.
+    assert next(c for c in bad_checks if c["row"] == "alert:OtherQuery")["ok"] is True
+
+
+def test_pages_invalid_format_template_returns_typed_receipt(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """Defect class: an invalid manifest format_template raises KeyError/ValueError instead of returning a typed verify-run.v1 receipt."""
+    monkeypatch.setattr(verify_run, "joined_contracts", lambda: (["/machinery"], [], False))
+    for idx, bad_template in enumerate(("{count}%", "{value.__class__}", "{value:bad}", "{value:{width}}")):
+        manifest_doc = _load_fixture_manifest()
+        pages = manifest_doc["pages"]
+        assert isinstance(pages, list)
+        facts = pages[0]["facts"]
+        assert isinstance(facts, list)
+        for fact_entry in facts:
+            if fact_entry["fact"] == "weekly_left":
+                fact_entry["format_template"] = bad_template
+        manifest_path = tmp_path / f"bad_fmt_{idx}.json"
+        manifest_path.write_text(json.dumps(manifest_doc), encoding="utf-8")
+        res = verify_run.run(["pages"], base_url="http://127.0.0.1:8765", pages_manifest=manifest_path)
+        assert res["schema_version"] == "verify-run.v1"
+        assert res["ok"] is False
+        assert any(c["reason_code"] == "invalid_manifest" for c in res["areas"][0]["checks"])
+
+    # Runtime value-dependent format error (e.g. float with integer :d spec) also fails closed at fact coordinates.
+    base_spec = verify_pages.parse_manifest(_load_fixture_manifest())[0][0]
+    weekly_fact = next(f for f in base_spec.facts if f.row == "pool:claude-a" and f.fact == "weekly_left")
+    bad_runtime_spec = verify_pages.PageFactSpec(
+        application=base_spec.application,
+        page=base_spec.page,
+        template=base_spec.template,
+        ready_selector=base_spec.ready_selector,
+        facts=(dataclasses.replace(weekly_fact, format_template="{value:d}%"),),
+        budgets=base_spec.budgets,
+    )
+    obs_float = verify_pages.ObservedPage(
+        page="/machinery",
+        final_url="http://127.0.0.1:8765/machinery",
+        document_status=200,
+        elapsed_s=0.1,
+        responses=(
+            verify_pages.ObservedResponse(
+                "r1",
+                "http://127.0.0.1:8765/api/runtime/subscriptions",
+                "/api/runtime/subscriptions",
+                200,
+                {},
+                json.dumps({"pools": [{"account": "claude-a", "weekly_left_pct": 42.5, "blocked_count": 0}]}),
+                1,
+                1,
+                phase="initial",
+            ),
+        ),
+        initial_cells=(verify_pages.DomCellObservation(row_count=1, cell_count=1, visible=True, text="42.5%", dataset={}),),
+        initial_settled=True,
+    )
+    checks = verify_pages.evaluate_page(bad_runtime_spec, obs_float)
+    assert len(checks) == 1
+    assert checks[0]["outcome"] == "failed"
+    assert checks[0]["reason_code"] == "invalid_manifest"
+    assert checks[0]["row"] == "pool:claude-a"
+    assert checks[0]["fact"] == "weekly_left"
 
 
 def test_api_only_behavior_requests_and_budgets_remain_unchanged() -> None:

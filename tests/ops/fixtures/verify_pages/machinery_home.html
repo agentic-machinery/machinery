@@ -21,6 +21,7 @@ const FAULT = window.__FAULT__ || "";
 const SEVERITY_LABEL = {critical: "Critical", warning: "Warning", info: "Info"};
 let reqSeq = 0;
 let appliedSeq = 0;
+let completedAlerts = 0;
 
 function renderAlerts(data) {
   const items = Array.isArray(data.alerts) ? data.alerts : [];
@@ -90,14 +91,19 @@ function renderUsage(data) {
 
 async function loadAlerts() {
   const mySeq = ++reqSeq;
-  const res = await fetch(`/api/ops/v1/alerts?req=${mySeq}`, {cache: "no-store"});
-  if (!res.ok) return;
-  const data = await res.json();
-  if (FAULT !== "stale-overwrite" && mySeq < appliedSeq) return;
-  appliedSeq = Math.max(appliedSeq, mySeq);
-  renderAlerts(data);
-  if (mySeq === 3) {
-    fetch("/api/ops/v1/ack?req=3", {cache: "no-store"}).then(r => r.text()).catch(() => {});
+  try {
+    const res = await fetch(`/api/ops/v1/alerts?req=${mySeq}`, {cache: "no-store"});
+    if (!res.ok) return;
+    const data = await res.json();
+    if (FAULT !== "stale-overwrite" && mySeq < appliedSeq) return;
+    appliedSeq = Math.max(appliedSeq, mySeq);
+    renderAlerts(data);
+    if (mySeq === 3) {
+      await fetch("/api/ops/v1/ack?req=3", {cache: "no-store"}).then(r => r.text()).catch(() => {});
+    }
+  } finally {
+    completedAlerts += 1;
+    document.body.dataset.alertsDone = String(completedAlerts);
   }
 }
 
