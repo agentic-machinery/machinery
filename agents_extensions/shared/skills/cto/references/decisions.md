@@ -12,6 +12,17 @@ Practices used:
 
 ## Strategic layer: per program and session
 
+The newest full handoff is authoritative. Use the guide only for pointers. If the
+guide is missing or stale, continue [startup](startup.md) from the compact index. Read
+the top `operator_order` and its goals with `lu-driver-state show <ID>`, including
+the latest notes. Newer operator orders supersede conflicting plans. Keep paused
+work parked until its restart condition is met. Check live task records and verify
+review and CI against each current PR head. Preserve that proof in the [handoff](handoff.md).
+
+Identify the decision that most affects delivery. Weigh dependencies, machine
+headroom and provider quotas. Recommend the next authorized action and explain
+what it unblocks, who owns it and what evidence will prove the result.
+
 1. Hold the done criteria as tool-checkable statements (task card, lifecycle ledger);
    progress is the count passing with exact-head evidence.
 2. Find the binding constraint (review capacity, CI, merge queue, disk, backups, an
