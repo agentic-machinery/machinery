@@ -193,10 +193,7 @@ def _observe_agy_identity(
     if not events or identity.get("source") != "provider-init" or not cli_sha256 or cli_version == "unknown":
         return None
     observed = identity.get("actual_model")
-    try:
-        observed_slug = AgyAdapter.resolve_model_slug(observed) if isinstance(observed, str) else None
-    except ValueError:
-        observed_slug = None
+    observed_slug = AgyAdapter.resolve_runtime_identity_slug(observed) if isinstance(observed, str) else None
     from lu_machinery.review.model_catalog import load_model_catalog
 
     family = next((
@@ -3944,26 +3941,41 @@ def _refuse_retired_launch_model(agent_name: str, model: str | None, tool_config
     use their default; other adapter defaults are admitted during planning.
     Target admission still runs first.
     """
-    if agent_name == "muse":
+    from lu_machinery.agent_identity import normalize_seat
+
+    from .registry import AGENTS
+
+    canonical_agent = agent_name if agent_name in AGENTS else (normalize_seat(agent_name) or "")
+    entry = AGENTS.get(canonical_agent)
+    if canonical_agent == "muse":
         from .adapters.muse import MuseAdapter
 
         effective_model = model or MuseAdapter.default_model
     elif str(model or "").strip():
         effective_model = str(model).strip()
     else:
-        from .registry import AGENTS
         from .retired_seat_admission import is_kimi_seat
 
-        default_model = AGENTS.get(agent_name, {}).get("default_model")
-        if not default_model or not is_kimi_seat(agent_name, model=default_model):
+        default_model = entry.get("default_model") if entry is not None else None
+        if not default_model or not is_kimi_seat(canonical_agent, model=default_model):
             return
         effective_model = default_model
     from lu_machinery.review.model_catalog import retired_model_refusal
 
-    refusal = retired_model_refusal(effective_model)
+    from .model_pause import _NATIVE_CLAUDE_ALIASES, _newest_claude
+
+    check_model = effective_model
+    alias = effective_model.strip().casefold().split("[", 1)[0].strip()
+    adapter = entry["adapter"] if entry is not None else ""
+    if alias in _NATIVE_CLAUDE_ALIASES and (canonical_agent == "claude" or adapter.endswith(":ClaudeAdapter")):
+        resolved = _newest_claude(alias)
+        if resolved is None:
+            raise ValueError(f"Agent {agent_name!r}: cannot resolve native Claude model alias {effective_model!r}")
+        check_model = resolved
+    refusal = retired_model_refusal(check_model)
     if refusal:
         raise ValueError(f"Agent {agent_name!r}: {refusal}")
-    if agent_name == "muse":
+    if canonical_agent == "muse":
         from .adapters.muse import require_muse_execution_model
 
         require_muse_execution_model(effective_model)

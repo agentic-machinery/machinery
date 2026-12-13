@@ -554,11 +554,6 @@
     },
     {
       "path": "lu_machinery/agent_runtime/runner.py",
-      "code": "call-overload",
-      "message": "No overload variant of \"get\" of \"dict\" matches argument type \"str\""
-    },
-    {
-      "path": "lu_machinery/agent_runtime/runner.py",
       "code": "no-any-return",
       "message": "Returning Any from function declared to return \"AgyRuntimeIdentity | None\""
     },

@@ -33,6 +33,15 @@ def _admission_refusal(task_id):
     return refusal
 
 
+def _assert_capacity_diagnostic(record, reason, retryable):
+    from lu_machinery.telemetry.emit import settlement_event
+
+    event = settlement_event(record, repos={})
+    assert (event["refusal_reason"], event["refusal_stage"], event["refusal_retryable"]) == (
+        reason, "dispatch_capacity", retryable,
+    )
+
+
 
 
 @pytest.mark.parametrize(
@@ -160,12 +169,12 @@ def test_check_plan_keeps_subscription_plan_headroom(tmp_path, monkeypatch, used
 @pytest.mark.parametrize(
     ("model", "mode", "options", "advised"),
     [
-        ("claude-sonnet-5-5", "workspace-write", {}, True),
+        ("claude-sonnet-5-5", "workspace-write", {}, False),
         ("claude-sonnet-5-5", "read-only", {}, False),
         ("claude-opus-5-5", "workspace-write", {}, False),
         ("claude-haiku-5-5", "workspace-write", {}, False),
         ("claude-haiku-5-5", "workspace-write", {"advisor": "opus"}, True),
-        ("sonnet[1m]", "workspace-write", {}, True),
+        ("sonnet[1m]", "workspace-write", {}, False),
         ("haiku", "workspace-write", {}, False),
         ("haiku", "workspace-write", {"advisor": "opus"}, True),
     ],
@@ -179,7 +188,7 @@ def test_claude_advisor_is_attached_only_to_the_approved_runs(tmp_path, model, m
         assert ("--advisor" in invocation.argv) is advised
         if advised:
             assert invocation.argv[invocation.argv.index("--advisor") + 1] == "opus"
-            assert invocation.argv[invocation.argv.index("--model") + 1].startswith(("claude-sonnet-5-5", "claude-haiku-5-5"))
+            assert invocation.argv[invocation.argv.index("--model") + 1].startswith("claude-haiku-5-5")
             assert "CLAUDE_CODE_DISABLE_ADVISOR_TOOL" not in invocation.env
             assert "DISABLE_TELEMETRY" not in invocation.env
         else:
@@ -724,7 +733,15 @@ def test_pre_start_checks_do_not_reserve_a_worker(tmp_path, monkeypatch, gate, c
     args = ["dispatch", "--agent", "codex", "--codex-account", "b", "--model", CURRENT_SOL, "--mode", "read-only",
             "--task-id", "adm-worker", "--prompt", "Fixture prompt"]
     assert cli.main(args) == rc
-    _assert_pre_start_refusal(_admission_refusal("adm-worker"), cause)
+    refused = _admission_refusal("adm-worker")
+    _assert_pre_start_refusal(refused, cause)
+    if gate == "boundary":
+        from lu_machinery.telemetry.emit import settlement_event
+
+        event = settlement_event(refused, repos={})
+        assert (event["refusal_reason"], event["refusal_stage"], event["refusal_retryable"]) == (
+            "native_boundary", "dispatch_boundary", False,
+        )
     assert store.read("adm-worker", missing_ok=True) is None
     assert not (tmp_path / "planned").exists()
     # A later invocation with the same id can reach reservation when its original gate clears.
@@ -801,6 +818,7 @@ def test_locked_recheck_refuses_a_dispatch_that_lost_the_race(admission_dispatch
     assert not admission_dispatch.spawned
     refused_record = _admission_refusal("adm-worker")
     _assert_pre_start_refusal(refused_record, "admission_capacity")
+    _assert_capacity_diagnostic(refused_record, "host_capacity", True)
     assert refused_record["admission"]["meter"] == "codex:a"
     assert refused_record["admission"]["meter_effective_cap"] == 2
     assert refused_record["admission"]["meter_telemetry"] == "unavailable:unreachable"
@@ -832,6 +850,7 @@ def test_locked_recheck_refuses_a_dispatch_that_lost_the_race(admission_dispatch
     assert "subscription_meter_defer=cap" in err
     degraded_refusal = _admission_refusal("adm-degraded")
     _assert_pre_start_refusal(degraded_refusal, "admission_capacity")
+    _assert_capacity_diagnostic(degraded_refusal, "subscription_capacity", True)
     assert degraded_refusal["admission"]["meter_telemetry"] == "unavailable:http_403"
     assert degraded_refusal["admission"]["meter_effective_cap"] == 2
     assert degraded_refusal["admission"]["meter_defer"] == "cap"
@@ -1060,6 +1079,7 @@ site_deps.provision = _provision
 def test_creation_exception_settles_hold_and_preserves_worktree_attribution(admission_dispatch, monkeypatch, mode, stage):
     """An unwound creation must keep its attribution when any tree survives (#490)."""
     from pathlib import Path
+
     from lu_machinery.orchestration import worktree_claims
 
     tree = admission_dispatch.box.repo / ".worktrees/dispatch/codex/adm-worker"
@@ -1083,9 +1103,9 @@ def test_creation_exception_settles_hold_and_preserves_worktree_attribution(admi
     original_git = git._git
     def fault_git(where, *args, **kwargs):
         result = original_git(where, *args, **kwargs)
-        if (stage == "add" and args[:2] == ("worktree", "add")
-                or stage == "sparse" and args[:1] == ("sparse-checkout",)
-                or stage == "reset" and args[:1] == ("reset",)):
+        if ((stage == "add" and args[:2] == ("worktree", "add"))
+                or (stage == "sparse" and args[:1] == ("sparse-checkout",))
+                or (stage == "reset" and args[:1] == ("reset",))):
             stop()
         return result
     monkeypatch.setattr(git, "_git", fault_git)
@@ -1113,6 +1133,7 @@ def test_creation_exception_settles_hold_and_preserves_worktree_attribution(admi
 def test_creation_hold_requires_proven_absence_to_release(admission_dispatch, monkeypatch, state):
     """A false exists() from a dangling link or failed stat must not discard attribution (#490)."""
     from pathlib import Path
+
     from lu_machinery.dispatcher import host_admission
 
     tree = admission_dispatch.box.repo / "reserved"
@@ -1238,6 +1259,7 @@ def test_live_forced_dispatch_on_a_full_disk_stops_at_the_first_gate(admission_d
     assert "--force-admission cannot override a full disk" in capsys.readouterr().err
     assert not admission_dispatch.spawned
     _assert_pre_start_refusal(_admission_refusal("adm-worker"), "admission_capacity")
+    _assert_capacity_diagnostic(_admission_refusal("adm-worker"), "disk_pressure", False)
     assert not (admission_dispatch.box.repo / ".worktrees").exists()
 
 
@@ -1251,6 +1273,7 @@ def test_locked_recheck_holds_a_disk_refusal_against_a_force_reason(admission_di
     assert "disk 90.0% used" in err and "--force-admission cannot override a full disk" in err
     assert not admission_dispatch.spawned
     _assert_pre_start_refusal(_admission_refusal("adm-worker"), "admission_capacity")
+    _assert_capacity_diagnostic(_admission_refusal("adm-worker"), "disk_pressure", False)
 
 
 def test_force_admission_skips_the_early_refusal(admission_dispatch, monkeypatch, capsys):
@@ -1265,6 +1288,7 @@ def test_force_admission_skips_the_early_refusal(admission_dispatch, monkeypatch
     assert "meter telemetry=not checked, effective cap=none" in early_err
     early_refusal = _admission_refusal("adm-early")
     _assert_pre_start_refusal(early_refusal, "admission_capacity")
+    _assert_capacity_diagnostic(early_refusal, "host_preflight", True)
     assert early_refusal["admission"]["meter_telemetry"] == "not checked"
     assert early_refusal["admission"]["meter_effective_cap"] is None
 
@@ -1284,6 +1308,7 @@ def test_early_refusal_reports_an_invalid_threshold_as_an_invalid_request(admiss
     assert "meter telemetry=not checked, effective cap=none" in err
     assert not admission_dispatch.spawned
     invalid_refusal = _admission_refusal("adm-worker")
+    _assert_capacity_diagnostic(invalid_refusal, "admission_config", False)
     assert invalid_refusal["admission"]["meter_telemetry"] == "not checked"
     assert invalid_refusal["admission"]["meter_effective_cap"] is None
     assert invalid_refusal["admission"]["forced"] is False
@@ -1300,6 +1325,7 @@ def test_early_refusal_reports_an_invalid_threshold_as_an_invalid_request(admiss
     assert "dispatch admission lock unavailable" in lock_err
     assert "meter telemetry=not checked, effective cap=none" in lock_err
     lock_refusal = _admission_refusal("adm-lock-timeout")
+    _assert_capacity_diagnostic(lock_refusal, "admission_lock", True)
     assert lock_refusal["admission"]["meter_telemetry"] == "not checked"
     assert lock_refusal["admission"]["meter_effective_cap"] is None
     assert lock_refusal["admission"]["forced"] is False
@@ -1803,6 +1829,56 @@ def test_provider_setup_refusal_records_typed_code_and_falls_back_safely(tmp_pat
     prelaunch = run_supervise("prelaunch-typed-os", tmp_path)
     _assert_pre_start_refusal(prelaunch, "setup_refusal")
     assert prelaunch["error"] == "provider_setup_refused: exec_policy_refused (_TypedOSError)"
+
+
+def test_retired_native_claude_alias_is_refused_in_model_admission(monkeypatch):
+    """Defect class: native Claude alias bypasses retired_model_refusal in dispatcher checks.check_model_admission."""
+    from copy import deepcopy
+
+    from lu_machinery.dispatcher import checks
+    from lu_machinery.dispatcher.providers import claude as claude_provider
+    from lu_machinery.review import model_catalog
+
+    assert claude_provider.model_id(" sonnet [1m] ") == "claude-sonnet-5-5"
+    assert claude_provider.model_id(" haiku [1m] ") == "claude-haiku-5-5"
+
+    retired_catalog = deepcopy(model_catalog.load_model_catalog())
+    retired_catalog["models"]["claude-sonnet-5-5"]["lifecycle"] = "retired"
+    retired_catalog["models"]["claude-sonnet-5-5"]["replaced_by"] = "claude-opus-5-5"
+    monkeypatch.setattr(checks, "load_model_catalog", lambda: retired_catalog)
+
+    for alias in ("sonnet", "sonnet[1m]", "SONNET", " sonnet [1m] "):
+        with pytest.raises(ValueError, match="retired in the model catalog"):
+            checks.check_model_admission("claude", alias, "read-only", {}, b"")
+    # Control: an active native Claude alias remains admitted.
+    checks.check_model_admission("claude", "opus", "read-only", {}, b"")
+
+    # Also verify the red_team_only branch normalizes native aliases before retired_model_refusal.
+    rt_catalog = deepcopy(model_catalog.load_model_catalog())
+    rt_catalog["models"]["claude-sonnet-5-5"]["red_team_only"] = {
+        "expires_at": "2099-01-01T00:00:00Z",
+        "review_mode": "red_team",
+        "review_profile": "code",
+        "transport": "native_claude",
+        "author_model": "gpt-6.2-sol",
+        "role": "red_team_review",
+    }
+    monkeypatch.setattr(checks, "load_model_catalog", lambda: rt_catalog)
+    with pytest.raises(ValueError, match="restricted to red-team code review"):
+        checks.check_model_admission("claude", "sonnet[1m]", "read-only", {}, b"")
+
+
+def test_dispatcher_agy_admission_refuses_sonnet_while_admitting_opus_and_hydrogen():
+    """Defect class: dispatcher AGY admission admits retired Sonnet while Opus and Hydrogen stay routable."""
+    from lu_machinery.dispatcher import checks
+
+    for retired_model in ("claude-sonnet-5-5", "claude-sonnet-5-5-high"):
+        with pytest.raises(ValueError, match="retired for AGY dispatch"):
+            checks.check_model_admission("agy", retired_model, "workspace-write", {}, b"")
+
+    # Controls: active AGY Opus and retained Hydrogen pins remain admitted.
+    for active_model in ("claude-opus-5-5", "claude-opus-5-5-high", "gemini-4-hydrogen-medium"):
+        checks.check_model_admission("agy", active_model, "workspace-write", {}, b"")
 
 
 pytestmark = pytest.mark.usefixtures("sources_product_root")

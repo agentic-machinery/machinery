@@ -32,6 +32,7 @@ import yaml
 
 from lu_machinery.common import json_depth
 from lu_machinery.dispatcher import store
+from lu_machinery.dispatcher.store import RefusalError, RefusalReason
 from lu_machinery.dispatcher.types import StartRefusal
 
 
@@ -44,31 +45,41 @@ def admit(
     manifest_bytes: bytes | None = None,
 ) -> dict:
     """Refuse a bound launch whose prompt, tools or pinned inputs do not match; return its review contract."""
-    from lu_machinery.agent_runtime.review_mcp import check_review_contract, check_review_tool_requirements
+    from lu_machinery.agent_runtime.review_mcp import (
+        ReviewToolRequirementsRefused,
+        check_review_contract,
+        check_review_tool_requirements,
+    )
     from lu_machinery.orchestration.worktree_claims import required_review_input_root
     from lu_machinery.review.product_hooks import attempt_hooks
     from lu_machinery.review.render_contract import ReviewContractError
 
     access = args.review_access or "isolated"
     if access == "full" and not args.full_checkout:
-        raise ValueError("review_attempt_full_checkout_required: full review access needs --full-checkout")
+        raise RefusalError(RefusalReason.REVIEW_ATTEMPT_OPTIONS,
+                           "review_attempt_full_checkout_required: full review access needs --full-checkout")
     if args.output_schema is not None:
-        raise ValueError("attempt_output_schema_unsupported: a bound attempt returns its review document")
+        raise RefusalError(RefusalReason.REVIEW_ATTEMPT_OPTIONS,
+                           "attempt_output_schema_unsupported: a bound attempt returns its review document")
     from lu_machinery.agent_runtime.codex_accounts import CODEX_SUBSCRIPTION_ACCOUNTS
 
     if args.codex_account not in (None, *CODEX_SUBSCRIPTION_ACCOUNTS):
         # The runtime boundary stages the named subscription account's own login (_route); an API-billed route
         # has no per-attempt spending cap, so it is refused, never substituted.
-        raise ValueError(f"review_attempt_account_unsupported: codex account {args.codex_account!r}")
+        raise RefusalError(RefusalReason.REVIEW_ATTEMPT_OPTIONS,
+                           f"review_attempt_account_unsupported: codex account {args.codex_account!r}")
     if args.prompt_file in (None, "-"):
-        raise ValueError("review_attempt_prompt_file_required: a bound attempt's prompt is a rendered --prompt-file")
+        raise RefusalError(RefusalReason.REVIEW_PROMPT,
+                           "review_attempt_prompt_file_required: a bound attempt's prompt is a rendered --prompt-file")
     try:
         raw_manifest = manifest_bytes if manifest_bytes is not None else Path(args.review_attempt).read_bytes()
     except OSError as exc:
-        raise ValueError(f"attempt_manifest_hash_mismatch: could not read manifest ({exc})") from None
+        raise RefusalError(RefusalReason.REVIEW_MANIFEST,
+                           f"attempt_manifest_hash_mismatch: could not read manifest ({exc})") from None
     expected_sha = binding.get("manifest_sha256")
     if expected_sha is not None and store.digest(raw_manifest) != expected_sha:
-        raise ValueError("attempt_manifest_hash_mismatch: the manifest changed after admission")
+        raise RefusalError(RefusalReason.REVIEW_MANIFEST,
+                           "attempt_manifest_hash_mismatch: the manifest changed after admission")
     text = prompt.decode("utf-8")
     ids = dict(review_id=binding["review_id"], attempt_id=binding["attempt_id"])
     with tempfile.TemporaryDirectory(prefix="lu-review-manifest-") as snapshot_dir:
@@ -90,20 +101,24 @@ def admit(
                 **ids,
             )
         except ReviewContractError as exc:
-            raise ValueError(str(exc)) from None
+            raise RefusalError(RefusalReason.REVIEW_PROMPT, str(exc)) from None
     if not checked.passed:
-        raise ValueError("prompt_render_invalid: " + "; ".join(checked.errors))
+        raise RefusalError(RefusalReason.REVIEW_PROMPT, "prompt_render_invalid: " + "; ".join(checked.errors))
     try:
         manifest = yaml.safe_load(raw_manifest)
     except yaml.YAMLError as exc:
-        raise ValueError(f"attempt_manifest_invalid: {exc}") from None
+        raise RefusalError(RefusalReason.REVIEW_MANIFEST, f"attempt_manifest_invalid: {exc}") from None
     if not isinstance(manifest, dict):
-        raise ValueError("attempt_manifest_invalid: manifest must be a YAML mapping")
+        raise RefusalError(RefusalReason.REVIEW_MANIFEST, "attempt_manifest_invalid: manifest must be a YAML mapping")
     if manifest.get("kind") == "lexical" and (
         args.review_profile != "ukrainian" or not args.review_author_model or args.effort != "high"
     ):
-        raise ValueError("lexical_review_identity_required: use Ukrainian profile, author model and high effort")
-    check_review_tool_requirements(text, access)
+        raise RefusalError(RefusalReason.REVIEW_ATTEMPT_OPTIONS,
+                           "lexical_review_identity_required: use Ukrainian profile, author model and high effort")
+    try:
+        check_review_tool_requirements(text, access)
+    except ReviewToolRequirementsRefused as exc:
+        raise RefusalError(RefusalReason.REVIEW_TOOLS_REQUIRED, str(exc)) from exc
     _check_pins_at_commit(repo, sha, manifest)
     return contract
 
@@ -119,7 +134,8 @@ def _check_pins_at_commit(repo: Path, sha: str, manifest_source: Path | dict[str
             capture_output=True, timeout=60, check=False,
         )
         if shown.returncode or hashlib.sha256(shown.stdout).hexdigest() != entry["sha256"]:
-            raise ValueError(f"full_review_tree_mismatch: {entry['path']} at {sha} is not the manifest's pinned input")
+            raise RefusalError(RefusalReason.REVIEW_PIN_MISMATCH,
+                               f"full_review_tree_mismatch: {entry['path']} at {sha} is not the manifest's pinned input")
 
 
 @dataclass
@@ -131,6 +147,7 @@ class Outcome:
     identity: dict
     trace: list = field(default_factory=list)
     start_refusal: StartRefusal | None = None
+    refusal_reason: RefusalReason | None = None
 
 
 def run(spec: Any, record: dict, prompt: str, deadlines: tuple[float, int, int]) -> Outcome:
@@ -169,28 +186,37 @@ def run(spec: Any, record: dict, prompt: str, deadlines: tuple[float, int, int])
         record.setdefault("claims_unsupported", 0)
         record.setdefault("unknown_items", 0)
         record.setdefault("dropped_claims", [])
+    refusal_reason = RefusalReason.REVIEW_RULES_BINDING
     try:
         from lu_machinery.review.render_contract import check_rules_dependency
 
         contract = record.get("review_contract") or {}
         check_rules_dependency((contract.get("machinery_dependencies") or {}).get("rules_core"), prompt)
+        refusal_reason = RefusalReason.REVIEW_PROMPT_CHANGED
         if hashlib.sha256(prompt.encode("utf-8")).hexdigest() != contract.get("prompt_sha256"):
             raise ValueError("review_render_record_stale: prompt changed after admission; re-render")
+        refusal_reason = RefusalReason.REVIEW_TREE_CHANGED
         if access == "full":
             verify_full_review_tree(manifest, workspace)
+        refusal_reason = RefusalReason.REVIEW_TRACE_BINDING
         if (refusal := _trace_context_refusal(record, spec.options)) is not None:
             raise ValueError(refusal)  # before the claim, like the account below: the attempt id stays unspent
+        refusal_reason = RefusalReason.REVIEW_ACCOUNT_BINDING
         _bind_codex_account(spec)  # before the claim, so a refused account leaves the attempt id unspent
         _bind_agy_account(spec)
+        refusal_reason = RefusalReason.REVIEW_ATTEMPT_CLAIM
         store.check_review_attempt(binding, claim=True, owner=record["task_id"])
+        refusal_reason = RefusalReason.REVIEW_ISOLATION_SETUP
         plan = prepare_review_attempt(
             binding["review_id"], binding["attempt_id"], manifest, spec.agent,
             receipts_root=store.receipts_root(), review_contract=record.get("review_contract"),
             review_access=access, checkout_root=workspace, claimed=True,
             agy_account=spec.agy_account if spec.agent == "agy" else None,
         )
+        refusal_reason = RefusalReason.REVIEW_MANIFEST_CHANGED
         if plan.manifest_sha256 != binding["manifest_sha256"]:
             raise ValueError("attempt_manifest_hash_mismatch: the manifest changed after admission")
+        refusal_reason = RefusalReason.REVIEW_TOOL_CONFIG
         tool_config = review_attempt_tool_config(
             plan, manifest_path=manifest, input_root=record["review_contract"]["input_root"], cwd=workspace,
             task_id=record["task_id"], model=spec.model, effort=spec.effort, review_access=access,
@@ -199,7 +225,7 @@ def run(spec: Any, record: dict, prompt: str, deadlines: tuple[float, int, int])
         )
     except (OSError, ValueError, ReviewIsolationError) as exc:
         return Outcome("failed", f"review_attempt_refused: {exc}"[:500], None, None, unknown,
-                       start_refusal=StartRefusal.REVIEW_SETUP)
+                       start_refusal=StartRefusal.REVIEW_SETUP, refusal_reason=refusal_reason)
     hard, silence, initial = deadlines
     egress_evidence: dict = {}
     try:
@@ -228,12 +254,17 @@ def run(spec: Any, record: dict, prompt: str, deadlines: tuple[float, int, int])
     except (AgentUnavailableError, RulesCoreDeliveryError, RulesCoreMissingError) as exc:
         # The runner can retry AGY after a provider fault even for a bound attempt.
         telemetry = getattr(exc, "agy_telemetry", None)
-        reason: StartRefusal | None = StartRefusal.BOUNDARY if str(exc).startswith("formal attempt filesystem boundary refused:") else (
-            StartRefusal.REVIEW_SETUP)
+        diagnostic: RefusalReason | None
         if spec.agent == "agy" and (not isinstance(telemetry, AgyTelemetry) or telemetry.attempts):
-            reason = None
+            diagnostic = None
+        elif str(exc).startswith("formal attempt filesystem boundary refused:"):
+            diagnostic = RefusalReason.REVIEW_FILESYSTEM_BOUNDARY
+        elif isinstance(exc, (RulesCoreDeliveryError, RulesCoreMissingError)):
+            diagnostic = RefusalReason.REVIEW_RULES_UNAVAILABLE
+        else:
+            diagnostic = RefusalReason.REVIEW_RUNTIME_UNAVAILABLE
         return Outcome("failed", str(exc)[:500], None, _ledger_count(ledger, plan.ledger_path), unknown,
-                       start_refusal=reason)
+                       start_refusal=diagnostic.bucket if diagnostic else None, refusal_reason=diagnostic)
     except AgentRuntimeError as exc:
         return Outcome("failed", str(exc)[:500], None, _ledger_count(ledger, plan.ledger_path), unknown)
     finally:

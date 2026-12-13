@@ -4788,8 +4788,8 @@ def test_precision_reports_denominator_and_excludes_unlabelled_findings(tmp_path
     for case in cases:
         brief = planted_defects.review_brief(case)
         assert case.id in brief and case.slug not in brief and case.title not in brief and "planted_defects" not in brief
-    assert planted_defects.main(["--seat", "sonnet", "--task-family", "security", "--dry-run"]) == 2
-    assert planted_defects.main(["--seat", "sonnet", "--task-family", "code", "--dry-run"]) == 0
+    assert planted_defects.main(["--seat", "claude-sonnet-5-5", "--task-family", "security", "--dry-run"]) == 2
+    assert planted_defects.main(["--seat", "sonnet", "--task-family", "code", "--dry-run"]) == 2
     capsys.readouterr()
     assert planted_defects.main(["--seat", "sol", "--review-repo", "machinery", "--dry-run"]) == 2
     assert planted_defects.main(["--seat", "sol", "--python", str(tmp_path / "missing-python"), "--dry-run"]) == 2

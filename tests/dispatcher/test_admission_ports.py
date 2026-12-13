@@ -538,7 +538,7 @@ def test_headroom_stop_refuses_matching_models_only(headroom_box, capsys, monkey
     assert "MODEL_HEADROOM: claude-sonnet-5-5" in capsys.readouterr().err
     assert headroom_box.dispatch(agent="codex", model=CURRENT_SOL) == 0
     # A Claude model on another route is outside the native plan cap.
-    for model in ("claude-opus-5-5-high", "claude-sonnet-5-5-high"):
+    for model in ("claude-opus-5-5-high",):
         assert headroom_box.dispatch(agent="agy", model=model) == 0
         for review in (False, True):
             headroom.check_plan("agy", model, {}, review=review)
@@ -553,7 +553,7 @@ def test_headroom_stop_refuses_matching_models_only(headroom_box, capsys, monkey
     assert headroom_box.dispatch(agent="agy", model="claude-opus-5-5-high") == 2
     assert "MODEL_HEADROOM: claude-opus-5-5-high" in capsys.readouterr().err
     headroom_box.meter(agy_weekly=10.0, agy_five_hour=100.0)
-    assert headroom_box.dispatch(agent="agy", model="claude-sonnet-5-5-high") == 2
+    assert headroom_box.dispatch(agent="agy", model="claude-opus-5-5-high") == 2
     headroom_box.meter(agy_weekly=10.0, agy_stale=True)
     assert headroom_box.dispatch(agent="agy", model="claude-opus-5-5-high") == 2
     assert "MODEL_HEADROOM_USAGE_UNKNOWN" in capsys.readouterr().err

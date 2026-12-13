@@ -151,6 +151,7 @@ tests/agent_runtime/test_runner_tool_calls.py
 tests/agent_runtime/test_runtime_rules_core_delivery.py
 tests/agent_runtime/test_sibling_provider_signals.py
 tests/agent_runtime/test_stdin_tempfile_spawn.py
+tests/agent_runtime/test_stopped_descendants.py
 tests/agent_runtime/test_target_admission.py
 tests/agent_runtime/test_trace_capture_no_contamination.py
 tests/agent_runtime/test_usage_headroom_corrupt.py
@@ -624,6 +625,7 @@ tests/storage_callers/test_write_contract.py
 tests/storage_callers/test_writer_lock.py
 tests/telemetry/test_cost_report.py
 tests/telemetry/test_process_report.py
+tests/telemetry/test_refusal_reasons.py
 tests/telemetry/test_telemetry_emit.py
 tests/telemetry/test_telemetry_events_v2.py
 tests/telemetry/test_telemetry_query.py

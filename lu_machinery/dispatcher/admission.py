@@ -19,7 +19,7 @@ from lu_machinery.orchestration.task_record_store import REVIEW_TASK_FLAG_FIELDS
 
 @contextlib.contextmanager
 def record_refusal(args, agent: str, reason: StartRefusal, *, task_id: str | None = None, hold: dict | None = None,
-                   trace: dict | None = None):
+                   trace: dict | None = None, refusal_reason: store.RefusalReason | None = None):
     """Keep an operational admission refusal while preserving the CLI error and its exit code.
 
     ``trace`` is the dispatch's trace identity; the refusal record carries it (TRACETEL-1128 Slice 3).
@@ -29,6 +29,7 @@ def record_refusal(args, agent: str, reason: StartRefusal, *, task_id: str | Non
     except (OSError, ValueError, subprocess.SubprocessError) as refusal_exc:
         if agent in providers.PROVIDERS and not (args.dry_run or args.print_advisory_binding):
             admission_record = getattr(refusal_exc, "admission_record", None)
+            diagnostic = getattr(refusal_exc, "refusal_reason", None)
             try:
                 store.record_admission_refusal(
                     task_id or args.task_id,
@@ -37,6 +38,7 @@ def record_refusal(args, agent: str, reason: StartRefusal, *, task_id: str | Non
                     reason,
                     hold=hold,
                     detail=str(refusal_exc),
+                    refusal_reason=diagnostic if isinstance(diagnostic, store.RefusalReason) else refusal_reason,
                     admission=admission_record if isinstance(admission_record, dict) else None,
                     trace=trace,
                 )

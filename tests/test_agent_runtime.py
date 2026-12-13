@@ -3420,7 +3420,7 @@ def test_agy_usage_carries_bounded_optional_model_identity(tmp_path, entrypoint,
     assert "substitution" not in record
 
 
-@pytest.mark.parametrize("model", ["claude-sonnet-5-5-high", "claude-opus-5-5-high"])
+@pytest.mark.parametrize("model", ["claude-opus-5-5-high"])
 @pytest.mark.parametrize("exit_kind", ["complete", "cancel", "exception"])
 def test_agy_claude_public_runtime_preserves_provider_init_custody(
     tmp_path, monkeypatch, write_guard_repo, model, exit_kind,
@@ -3516,7 +3516,7 @@ def test_agy_init_custody_survives_cleanup_exception(tmp_path, monkeypatch):
     assert runner._AGY_OBSERVED_IDENTITY.get() is None
 
 
-@pytest.mark.parametrize("model", ["claude-sonnet-5-5-high", "claude-opus-5-5-high"])
+@pytest.mark.parametrize("model", ["claude-opus-5-5-high"])
 @pytest.mark.parametrize("binding", ["none", "task-only", "nonce-only", "bound"])
 def test_agy_direct_runtime_requires_real_context_for_every_projection(tmp_path, monkeypatch, model, binding):
     """Each AGY identity projection must require its own real observation context."""
@@ -3550,7 +3550,7 @@ def test_agy_observer_revocation_clears_prior_context(tmp_path):
     assert runner._AGY_OBSERVED_IDENTITY.get() is None
 
 
-@pytest.mark.parametrize("pin", ["claude-sonnet-5-5-high", "claude-opus-5-5-high"])
+@pytest.mark.parametrize("pin", ["claude-opus-5-5-high"])
 @pytest.mark.parametrize("case,known", [("exact", True), ("terminal-session", False)])
 def test_agy_watchdog_cleanup_failure_retains_only_valid_observation(tmp_path, monkeypatch, pin, case, known):
     """Watchdog cleanup failure must not elevate an invalid identity observation."""
@@ -3571,7 +3571,7 @@ def test_agy_watchdog_cleanup_failure_retains_only_valid_observation(tmp_path, m
     assert runner._AGY_OBSERVED_IDENTITY.get() is None
 
 
-@pytest.mark.parametrize("pin", ["claude-sonnet-5-5-high", "claude-opus-5-5-high"])
+@pytest.mark.parametrize("pin", ["claude-opus-5-5-high"])
 def test_agy_second_invocation_exception_cannot_reuse_prior_identity(tmp_path, monkeypatch, pin):
     """A failed second invocation must not inherit identity evidence from the first."""
     from lu_machinery.agent_runtime import runner
@@ -4056,3 +4056,32 @@ def test_pr_create_milestone_patch_confirmation_not_found_and_rate_limit(tmp_pat
 
     with pytest.raises(github_client.GitHubRateLimited):
         pub.resolve_repo_milestone("unit/public", "v0.11.0", runner=rate_limited_runner, cwd=tmp_path)
+
+
+def test_retired_native_claude_alias_is_refused_before_launch(monkeypatch):
+    """Defect class: native Claude alias bypasses retired_model_refusal in runner._refuse_retired_launch_model."""
+    from copy import deepcopy
+
+    from lu_machinery.agent_runtime import runner
+    from lu_machinery.review import model_catalog
+
+    retired_catalog = deepcopy(model_catalog.load_model_catalog())
+    retired_catalog["models"]["claude-sonnet-5-5"]["lifecycle"] = "retired"
+    retired_catalog["models"]["claude-sonnet-5-5"]["replaced_by"] = "claude-opus-5-5"
+    monkeypatch.setattr(model_catalog, "load_model_catalog", lambda *a, **k: retired_catalog)
+
+    for agent_name in ("claude", "claude-infra", " CLAUDE ", "Claude-Infra"):
+        for alias in ("sonnet", "sonnet[1m]", "SONNET", " sonnet [1m] "):
+            with pytest.raises(ValueError, match="retired in the model catalog"):
+                runner._refuse_retired_launch_model(agent_name, alias, None)
+    # Control: an active native Claude alias stays admitted.
+    runner._refuse_retired_launch_model("claude", "opus", None)
+
+    # Unresolvable alias fails closed when no family entry exists in the catalog.
+    empty_sonnet = deepcopy(retired_catalog)
+    empty_sonnet["models"] = {
+        mid: spec for mid, spec in empty_sonnet["models"].items() if not mid.startswith("claude-sonnet-")
+    }
+    monkeypatch.setattr(model_catalog, "load_model_catalog", lambda *a, **k: empty_sonnet)
+    with pytest.raises(ValueError, match="cannot resolve native Claude model alias"):
+        runner._refuse_retired_launch_model("claude", "sonnet", None)

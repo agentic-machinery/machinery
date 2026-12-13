@@ -152,6 +152,12 @@ def test_bound_attempt_cannot_spend_an_exhausted_branch_pr_budget(attempt, tmp_p
     [refusal] = [json.loads(after[name]) for name in after.keys() - before.keys() if name.endswith(".json")]
     assert after.keys() - before.keys() == {f"{refusal['task_id']}.json", f"{refusal['task_id']}.json.lock"}
     assert (refusal["status"], refusal["never_started_reason"], refusal["pid"]) == ("failed", "review_setup_refusal", None)
+    from lu_machinery.telemetry.emit import settlement_event
+
+    event = settlement_event(refusal, repos={})
+    assert (event["refusal_reason"], event["refusal_stage"], event["refusal_retryable"]) == (
+        "review_budget_exhausted", "review_budget", False,
+    )
 
     budget.reset_mock()
     assert invoke(attempt, "--pinned-head", "a" * 40, "--review-profile", "infra") == 0
@@ -807,6 +813,92 @@ def test_bound_attempt_admits_only_subscription_codex_accounts(label, agy_label,
     expected = "review_attempt_prompt_file_required" if admitted else "review_attempt_account_unsupported"
     with pytest.raises(ValueError, match=expected):
         review_attempt.admit(args, b"", {}, None, "a" * 40)
+
+
+@pytest.mark.parametrize(("site", "reason", "stage", "bucket"), [
+    ("rules-binding", "review_rules_binding", "review_setup", "review_setup_refusal"),
+    ("prompt", "review_prompt_changed", "review_setup", "review_setup_refusal"),
+    ("checkout", "review_tree_changed", "review_setup", "review_setup_refusal"),
+    ("trace-binding", "review_trace_binding", "review_setup", "review_setup_refusal"),
+    ("account", "review_account_binding", "review_setup", "review_setup_refusal"),
+    ("claim", "review_attempt_claim", "review_setup", "review_setup_refusal"),
+    ("isolation", "review_isolation_setup", "review_setup", "review_setup_refusal"),
+    ("manifest", "review_manifest_changed", "review_setup", "review_setup_refusal"),
+    ("tools", "review_tool_config", "review_setup", "review_setup_refusal"),
+    ("runtime", "review_runtime_unavailable", "review_launch", "review_setup_refusal"),
+    ("runtime-rules", "review_rules_unavailable", "review_launch", "review_setup_refusal"),
+    ("runtime-boundary", "review_filesystem_boundary", "review_boundary", "boundary_refusal"),
+])
+def test_bound_review_refusal_survives_worker_settlement(attempt, tmp_path, monkeypatch, site, reason, stage, bucket):
+    """Defect class: the bound review knows which prerequisite refused but exports only its overall setup bucket."""
+    from lu_machinery.agent_runtime import attempt_boundary, review_mcp, runner
+    from lu_machinery.agent_runtime.errors import AgentUnavailableError, RulesCoreMissingError
+    from lu_machinery.dispatcher import headroom, review_attempt
+    from lu_machinery.review import render_contract
+    from lu_machinery.telemetry import emit
+
+    _ledger_hook(monkeypatch)
+    monkeypatch.delenv(emit.TRACEPARENT_ENV, raising=False)
+    workspace = tmp_path / "checkout"
+    workspace.mkdir()
+    tasks = tmp_path / "tasks"
+    prompt_file = tmp_path / "input.txt"
+    prompt = b"Rendered test prompt"
+    prompt_file.write_bytes(prompt)
+    manifest = tmp_path / "manifest.yaml"
+    binding = {"review_id": "review", "attempt_id": "attempt", "manifest_sha256": store.digest(manifest.read_bytes())}
+    spec = TaskSpec("task", "codex", CURRENT_SOL, "high", "read-only", workspace, prompt_file, tasks / "task.result",
+                    options={"review_attempt": str(manifest)})
+    record = store.new_record(spec, {"key": "public", "github": "example/public"}, "main", "a" * 40,
+                              {"research_owned_path": [], "review_access": "full"}, binding=binding)
+    record["prompt_file"] = str(tasks / "task.prompt")
+    record["review_contract"] = {"input_root": str(tmp_path), "prompt_sha256": store.digest(prompt)}
+    if site == "prompt":
+        record["review_contract"]["prompt_sha256"] = "b" * 64
+    path = store.create(record, prompt)
+
+    monkeypatch.setattr(headroom, "check_plan", Mock())
+    monkeypatch.setattr(headroom, "check_runtime", Mock())
+    monkeypatch.setattr(worker, "_allowance", Mock(return_value=None))
+    monkeypatch.setattr(worker, "_reap_settled", Mock())
+    monkeypatch.setattr(git, "pin_settlement_registry", Mock())
+    monkeypatch.setattr(git, "snapshot_delivery", Mock(return_value={}))
+    monkeypatch.setattr(render_contract, "check_rules_dependency", Mock())
+    monkeypatch.setattr(attempt_boundary, "verify_full_review_tree", Mock())
+    monkeypatch.setattr(review_attempt, "_bind_codex_account", Mock())
+    monkeypatch.setattr(store, "check_review_attempt", Mock())
+    monkeypatch.setattr(review_mcp, "prepare_review_attempt", Mock(return_value=SimpleNamespace(
+        ledger_path=tmp_path / "unused.jsonl", manifest_sha256=binding["manifest_sha256"],
+    )))
+    monkeypatch.setattr(review_mcp, "review_attempt_tool_config", Mock(return_value={}))
+    monkeypatch.setattr(review_attempt, "_route", Mock(return_value={}))
+    invoke = Mock(side_effect=AssertionError("setup refusal launched a provider"))
+    monkeypatch.setattr(runner, "invoke", invoke)
+    failures = {
+        "rules-binding": (render_contract.check_rules_dependency, ValueError("invalid rules dependency")),
+        "checkout": (attempt_boundary.verify_full_review_tree, ValueError("moved checkout")),
+        "account": (review_attempt._bind_codex_account, ValueError("invalid account")),
+        "claim": (store.check_review_attempt, ValueError("spent attempt")),
+        "isolation": (review_mcp.prepare_review_attempt, OSError("isolation setup unavailable")),
+        "tools": (review_mcp.review_attempt_tool_config, ValueError("missing tool config")),
+        "runtime": (invoke, AgentUnavailableError("runtime unavailable")),
+        "runtime-rules": (invoke, RulesCoreMissingError("rules unavailable")),
+        "runtime-boundary": (invoke, AgentUnavailableError("formal attempt filesystem boundary refused: test fixture")),
+    }
+    if site in failures:
+        gate, failure = failures[site]
+        gate.side_effect = failure
+    elif site == "trace-binding":
+        monkeypatch.setattr(review_attempt, "_trace_context_refusal", lambda *_a: "invalid trace")
+    elif site == "manifest":
+        review_mcp.prepare_review_attempt.return_value.manifest_sha256 = "b" * 64
+
+    worker.supervise(path, {}, 10)
+    settled = store.read("task")
+    event = emit.settlement_event(settled, repos={})
+    assert (event["status"], event["never_started_reason"]) == ("failed", bucket), settled["error"]
+    assert (event["refusal_reason"], event["refusal_stage"], event["refusal_retryable"]) == (reason, stage, False)
+    assert invoke.call_count == int(site.startswith("runtime"))
 
 
 def test_unknown_codex_account_refuses_a_bound_attempt_before_it_is_spent(attempt, tmp_path, monkeypatch, capsys):
