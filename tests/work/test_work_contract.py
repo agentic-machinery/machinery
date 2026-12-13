@@ -1697,6 +1697,64 @@ def _empty_sections_9741(**overrides) -> dict:
     return sections
 
 
+def test_refresh_reuses_only_unchanged_historical_bindings(monkeypatch, tmp_path):
+    """Reparsing every ledger stalls refresh. A cached binding must never grant stale merge advice."""
+    import os
+
+    from lu_machinery.orchestration.task_lifecycle import issue_lifecycle_path
+    from lu_machinery.work import normalize
+
+    monkeypatch.setenv("LU_STATE_ROOT", str(tmp_path))
+    monkeypatch.setattr(normalize, "_ledger_pr_numbers", {})
+    current = issue_lifecycle_path(tmp_path, REPO, 42)
+    current.parent.mkdir(parents=True)
+    receipt = _ci_passed_ledger(datetime.now(UTC).isoformat())
+    current.write_text(json.dumps(receipt), encoding="utf-8")
+    other = current.with_name("issue-43.json")
+    history = {"identity": {"repository": REPO}, "pr": {"number": 88}}
+    other.write_text(json.dumps(history), encoding="utf-8")
+    original = other.stat()
+    decoded = []
+    loads = normalize.json_depth.loads
+
+    def observe(text, **kwargs):
+        result = loads(text, **kwargs)
+        if isinstance(result, dict) and "pr" in result and "identity" in result:
+            decoded.append(result["pr"]["number"])
+        return result
+
+    monkeypatch.setattr(normalize.json_depth, "loads", observe)
+
+    def evidence():
+        ledgers = normalize.load_persisted_lifecycle_ledgers(REPO, open_numbers={77})
+        projection = build_projection(
+            _empty_sections_9741(
+                prs=SectionResult("prs", "ok", payload=[_pr_raw_9741()], count=1),
+                prs_merged=SectionResult("prs_merged", "ok", payload=[{"number": 88, "mergedAt": _FIXED_9741}]),
+            ),
+            lifecycle_ledgers=ledgers,
+        )
+        return [row["projections"]["verification"]["merge_evidence"]["reason"] for row in projection["items"]]
+
+    assert evidence() == ["ci_passed_current_head", "pr_terminal_historical"]
+    assert decoded == [77, 88]
+    decoded.clear()
+    assert evidence() == ["ci_passed_current_head", "pr_terminal_historical"]
+    assert decoded == [77]
+
+    # Same size and mtime, new binding. Duplicate evidence suppresses advice,
+    # even when both files are byte-for-byte identical on a later refresh.
+    history["pr"]["number"] = 77
+    other.write_text(json.dumps(history), encoding="utf-8")
+    os.utime(other, ns=(original.st_atime_ns, original.st_mtime_ns))
+    assert evidence()[0] == "ledger_ambiguous"
+    other.write_bytes(current.read_bytes())
+    assert evidence()[0] == "ledger_ambiguous"
+    other.write_text("{", encoding="utf-8")
+    current.write_text("{}", encoding="utf-8")
+    assert evidence()[0] == "no_ledger"
+
+
 def test_state_current_head_merge_advice_requires_receipt():
     """Positive merge advice needs a fresh same-head CI_PASSED receipt. BLOCKED is allowed."""
     from datetime import UTC, datetime
