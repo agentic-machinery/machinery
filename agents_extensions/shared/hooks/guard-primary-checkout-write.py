@@ -869,6 +869,7 @@ class ShellWord(str):
     decision_reason: str | None
     shell_redirect: bool
     unresolved_executable: str | None
+    split_value: str | None
 
     def __new__(
         cls,
@@ -884,6 +885,7 @@ class ShellWord(str):
         word.decision_reason = None
         word.shell_redirect = shell_redirect
         word.unresolved_executable = None
+        word.split_value = None
         return word
 
     def tail(self, start: int) -> ShellWord:
@@ -1084,7 +1086,14 @@ class _Expander:
                 value if (value := self._lookup(name)) is not None and not _WHITESPACE_RE.search(value) else None
             )
         )
-        return _expand_word(token, lookup)
+        word = _expand_word(token, lookup)
+        if not eval_arg and word.unresolved_at is not None:
+            var_match = _VAR_REF_RE.fullmatch(token)
+            if var_match is not None:
+                raw_value = self._lookup(var_match.group(1) or var_match.group(2))
+                if raw_value is not None and _WHITESPACE_RE.search(raw_value):
+                    word.split_value = raw_value
+        return word
 
     # -- scope tracking ------------------------------------------------------
 
@@ -2477,9 +2486,15 @@ def _unresolved_exec_token(segment: list[str]) -> str | None:
         return _unresolved_token(cmd_word)
     if _PATTERN_RE.search(str(cmd_word)) is not None:
         return str(cmd_word)
-    if not str(cmd_word) and getattr(cmd_word, "raw", "") and walk.index + 1 < len(segment):
-        return getattr(cmd_word, "raw", "")
+    raw = cmd_word.raw if isinstance(cmd_word, ShellWord) else ""
+    if not str(cmd_word) and raw and walk.index + 1 < len(segment):
+        return raw
     return None
+
+
+# Absolute paths embedded inside option values or quoted script arguments passed
+# to an unresolved executable word (#2506).
+_EMBEDDED_ABS_PATH_RE = re.compile(r"""(?:^|[\s=>"'(\[{,;:]|-[A-Za-z]+)(/[^\s"'`)\]},;]+)""")
 
 
 def _unresolved_exec_args(args: list[str], exec_token: str) -> list[ShellWord]:
@@ -2514,14 +2529,14 @@ def _unresolved_exec_args(args: list[str], exec_token: str) -> list[ShellWord]:
             if getattr(arg, "unresolved_at", None) is not None:
                 raw_candidates.append(arg)
             else:
-                for match in re.finditer(r"(?:^|[ \t\n]|=|>|-[A-Za-z]+)(/[^ \t\n]+)", text):
+                for match in _EMBEDDED_ABS_PATH_RE.finditer(text):
                     raw_candidates.append(ShellWord(match.group(1), None, getattr(arg, "raw", text)))
                 rel_match = re.match(r"-[A-Za-z]+(\.{1,2}/.+)", text)
                 if rel_match:
                     raw_candidates.append(
                         arg.tail(rel_match.start(1)) if isinstance(arg, ShellWord) else rel_match.group(1)
                     )
-                if len(text) > 2 and ("/" in text or "." in text):
+                if len(text) > 2:
                     raw_candidates.append(arg.tail(2) if isinstance(arg, ShellWord) else text[2:])
                     if len(text) > 3 and text[1:3].isalpha():
                         raw_candidates.append(arg.tail(3) if isinstance(arg, ShellWord) else text[3:])
@@ -2529,7 +2544,7 @@ def _unresolved_exec_args(args: list[str], exec_token: str) -> list[ShellWord]:
     for candidate in raw_candidates:
         words: list[str] = [candidate]
         cand_text = str(candidate)
-        for match in re.finditer(r"(?:^|[ \t\n]|=|>|-[A-Za-z]+)(/[^ \t\n]+)", cand_text):
+        for match in _EMBEDDED_ABS_PATH_RE.finditer(cand_text):
             words.append(
                 ShellWord(
                     match.group(1),
@@ -2617,7 +2632,13 @@ def _writer_targets(
         else _unresolved_exec_token(segment)
     )
     if exec_token is not None:
-        targets.extend(_unresolved_exec_args(segment[idx + 1 :], exec_token))
+        exec_args: list[str] = list(segment[idx + 1 :])
+        split_value = getattr(segment[idx], "split_value", None) if idx < len(segment) else None
+        if split_value:
+            split_parts = split_value.split()
+            if len(split_parts) > 1:
+                exec_args = [*split_parts[1:], *exec_args]
+        targets.extend(_unresolved_exec_args(exec_args, exec_token))
     elif cmd == "tar" and idx == 0 and tar_environment_fixed and _tar_lists_only(segment[1:]):
         pass  # List mode reads the archive and writes nothing; -x/-c/-r/-u/-A stay below.
     elif cmd in _LONG_TAIL_WRITERS:
@@ -2953,6 +2974,7 @@ def bash_write_targets(
     # ``AGENTS.md`` attached to the unresolved executable, while ``rg $(echo x) $F AGENTS.md``
     # keeps trailing words attached to the resolved command ``rg`` (#2506).
     pending_cmd: dict[tuple[int, ...], tuple[str, str | None]] = {}
+    subst_words_seen: dict[tuple[int, ...], int] = {}
     for segment, effective_cwd, shell_cwd in _segments_with_cwd(command, cwd, uv_env, inherit=depth == 0):
         if segment.prev_op not in {"|", "|&"}:
             pipeline = []
@@ -2981,6 +3003,37 @@ def bash_write_targets(
                 uv_env=segment.command_uv_env,
                 skip_unresolved_exec=pending is not None and pending[0] == "resolved",
             )
+            parent_pending = pending_cmd.get(segment.scope[:-1]) if segment.scope else None
+            if (
+                parent_pending is not None
+                and parent_pending[0] == "unresolved"
+                and parent_pending[1] is not None
+                and main_root is not None
+            ):
+                # Inside ``$(...)`` in executable position (for example ``$(echo "tee AGENTS.md")``),
+                # output words after the first can word-split into arguments of the outer command (#2506).
+                inner_argv = _without_redirects(segment)
+                _, inner_idx = _command_word(inner_argv)
+                produced: list[str] = []
+                for arg in inner_argv[inner_idx + 1 :]:
+                    text = str(arg)
+                    if any(char in " \t\n" for char in text):
+                        produced.extend(
+                            ShellWord(
+                                part,
+                                0 if getattr(arg, "unresolved_at", None) is not None else None,
+                                getattr(arg, "raw", text),
+                            )
+                            for part in re.split(r"[ \t\n]+", text)
+                            if part
+                        )
+                    elif text:
+                        produced.append(arg)
+                seen = subst_words_seen.get(segment.scope, 0)
+                subst_words_seen[segment.scope] = seen + len(produced)
+                subst_args = produced[1:] if seen == 0 else produced
+                if subst_args:
+                    segment_targets.extend(_unresolved_exec_args(subst_args, parent_pending[1]))
             if (
                 pending is None
                 and main_root is not None
@@ -2988,10 +3041,11 @@ def bash_write_targets(
                 and not getattr(segment, "header_segment", False)
             ):
                 argv = _without_redirects(segment)
+                walk = _command_walk(argv)
                 exec_token = _unresolved_exec_token(argv)
                 if exec_token is not None:
                     pending_cmd[segment.scope] = ("unresolved", exec_token)
-                elif argv and (
+                elif walk.index < len(argv) and (
                     (str(argv[-1]).endswith("$") and getattr(argv[-1], "unresolved_at", None) is not None)
                     or (segment and str(segment[-1]) in {"<", ">"} and getattr(segment[-1], "shell_redirect", False))
                 ):
