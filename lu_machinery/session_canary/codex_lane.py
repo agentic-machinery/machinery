@@ -215,15 +215,20 @@ def _verify_cto_workers() -> None:
     from lu_machinery import cto_safe_mode, driver_state
     from lu_machinery.dispatcher import store
     from lu_machinery.fleet.pr_identity import supervisor_liveness
+    from lu_machinery.orchestration.dispatch_admission import is_admission_hold_record
 
     try:
         records = store.strict_task_inventory(include_archive=False)
         for record in records:
             if record["status"] in store.TERMINAL:
                 continue
-            initiator = record.get("initiator")
-            if not isinstance(initiator, str) or not initiator.strip():
-                raise ValueError("unattributed active task")
+            # A reservation precedes the worker record. Full records carry a
+            # nullable initiator; a worker's own reviews belong to that parent.
+            if record["status"] == "spawning" and is_admission_hold_record(record):
+                continue
+            initiator = record["initiator"]
+            if initiator is not None and (not isinstance(initiator, str) or not initiator.strip()):
+                raise ValueError("invalid task initiator")
             if not cto_safe_mode.is_cto_caller({}, initiator):
                 continue
             task_id, nonce = record["task_id"], record["run_nonce"]
@@ -277,7 +282,7 @@ def _score_cto(args: argparse.Namespace) -> int:
         args.stream = _stream_id(args)
         if _gl.cmd_score(args, check_pass=check_pass) != 0:
             raise failure or ValueError("CTO_CANARY_RECALL_FAILED")
-    except (KeyError, OSError, ValueError, TypeError) as exc:
+    except (KeyError, OSError, RuntimeError, ValueError, TypeError) as exc:
         reason = str(exc) if isinstance(exc, ValueError) and str(exc).startswith("CTO_CANARY_") else "CTO_CANARY_UNVERIFIED"
         print(f"ACTION: FAIL-HANDOFF ({reason}). Stop driving and signal handback; the supervisor owns lease close.")
         return 2

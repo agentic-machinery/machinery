@@ -63,6 +63,7 @@ def test_score_fail_handoff_closes_exact_lease_and_exits(
         ("wrong-note-id", "CTO_CANARY_CRITICAL_ID_MISMATCH"),
         ("wrong-item", "CTO_CANARY_CRITICAL_ID_MISMATCH"),
         ("note-changed", "CTO_CANARY_NOTE_MISMATCH"),
+        ("deep-answers", "CTO_CANARY_UNVERIFIED"),
         ("low-recall", "CTO_CANARY_RECALL_FAILED"),
         ("native-identity", "CTO_CANARY_IDENTITY_UNVERIFIED"),
         ("tracker", "CTO_CANARY_TRACKER_UNVERIFIED"),
@@ -180,6 +181,9 @@ def test_cto_canary_uses_db_lane_and_stops_without_closing_lease(
         answers["next-handoff-1"] = "Reconcile C-399."
     elif failure == "note-changed":
         note["statement"] += "Updated after mint."
+    elif failure == "deep-answers":
+        # The general scorer accepts this depth. The CTO artifact reader refuses it.
+        answers["extra"] = json.loads("[" * 33 + "]" * 33)
     elif failure == "low-recall":
         for key in ("workset-2", "constraint-1", "constraint-2"):
             answers[key] = "wrong"
@@ -190,7 +194,7 @@ def test_cto_canary_uses_db_lane_and_stops_without_closing_lease(
     path.write_text(json.dumps(answers))
     result = codex_lane.main([*base, "score", *common, "--answers", str(path), "--model", "gpt-6.3-astra"])
     output = capsys.readouterr().out
-    assert sum(call[0] == "show" for call in calls) == (1 if failure == "low-recall" else 2)
+    assert sum(call[0] == "show" for call in calls) == (1 if failure in ("low-recall", "deep-answers") else 2)
     assert sum(call[0] == "check" for call in calls) == int(failure in ("", "tracker", "worker", "hydration", "age-only"))
     assert sum(call[0] == "worker" for call in calls) == int(failure in ("worker", "hydration", "age-only"))
     if failure in ("tracker", "worker", "hydration", "age-only"):
@@ -271,6 +275,7 @@ def _live_task():
     "case",
     [
         "missing-store", "damaged-record", "missing-nonce", "unknown-status", "dead-supervisor", "unattributed",
+        "invalid-initiator",
         "missing-monitor", "dead", "wrong-task", "wrong-initiator", "finished", "settling", "replaced-process",
         "valid", "no-live",
     ],
@@ -292,10 +297,22 @@ def test_cto_workers_cannot_disappear_or_change_identity_during_reconciliation(t
             task["status"] = "unknown"
         elif case == "unattributed":
             del task["initiator"]
+        elif case == "invalid-initiator":
+            task["initiator"] = []
         elif case == "no-live":
             task["status"] = "done"
         (root / "sample.json").write_text("{" if case == "damaged-record" else json.dumps(task))
         (root / "other.json").write_text(json.dumps(dict(_live_task(), task_id="other", initiator="another-lane")))
+        if case in ("valid", "no-live"):
+            # Optional caller labels and reservations must not veto an otherwise verified CTO recovery.
+            child = dict(_live_task(), task_id="review", initiator=None, parent_task_id="sample")
+            hold = {
+                "schema_version": 2, "task_id": "reserved", "run_nonce": "c" * 32, "status": "spawning",
+                "pid": None, "admission_hold": {"run_nonce": "c" * 32},
+            }
+            (root / "review.json").write_text(json.dumps(child))
+            (root / "reserved.json").write_text(json.dumps(hold))
+            (root / "unlabelled.json").write_text(json.dumps(dict(_live_task(), task_id="unlabelled", initiator=None)))
 
     calls = []
 
