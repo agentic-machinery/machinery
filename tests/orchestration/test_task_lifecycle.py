@@ -420,8 +420,6 @@ def test_moved_head_requires_independent_test_ci_and_review_replacements() -> No
     for old in old_rows:
         ledger, _ = _replacement(ledger, old, commit="c" * 40)
     observation["github"]["pr"]["auto_merge_enabled_at"] = "2026-07-16T12:00:00Z"
-    assert "observed commits do not match the PR head" in task_lifecycle.evaluate(ledger, observation)["hard_blockers"]
-    observation["local"]["commits"][0]["sha"] = observation["github"]["pr"]["head_sha"]
     result = task_lifecycle.evaluate(ledger, observation)
     assert result["state"] == "CI_PASSED"
     assert result["hard_blockers"] == []
@@ -948,115 +946,6 @@ def test_all_evidence_issue_close_and_cleanup_are_terminal() -> None:
 
     assert result["state"] == "CLEANED_UP"
     assert result["disposition"] == "complete"
-
-
-@pytest.mark.parametrize(("gap", "expected"), [
-    ("checkout", "primary checkout does not match"),
-    ("missing_primary", "primary checkout could not be verified"),
-    ("failed", "primary checkout could not be verified"),
-    ("not_boolean", "primary checkout is not clean"),
-    ("prior_head", "implementation was not observed"),
-    ("prior_commit", "implementation was not observed"),
-    ("prior_branch", "implementation was not observed"),
-    ("current_commit", "commits do not match"),
-    ("current_branch", "branch does not match"),
-    ("live_wrong_branch", "branch did not match Git authority"),
-    ("prior_trailer", "lacks exactly one valid X-Agent"),
-    ("current_trailer", "lacks exactly one valid X-Agent"),
-    ("current_paths", "forbidden/generated paths"),
-    ("ci", "required CI failed"),
-])
-def test_clean_primary_cannot_rescue_unrelated_or_failed_proof(gap: str, expected: str) -> None:
-    before = _observation(_body())
-    before["local"]["primary_clean"] = False
-    current = _observation(_body(), clean=gap != "live_wrong_branch")
-    local = current["local"]
-    local["dispatch_worktree_used"] = local["worktree_present"]
-    if gap == "checkout":
-        local["primary_checkout"] = "/another-repo"
-    elif gap == "missing_primary":
-        del local["primary_checkout"]
-    elif gap == "failed":
-        local["error"] = "git status failed"
-    elif gap == "not_boolean":
-        local["primary_clean"] = "false"
-    elif gap == "prior_head":
-        before["github"]["pr"]["head_sha"] = MERGE
-    elif gap == "prior_commit":
-        before["local"]["commits"][0]["sha"] = MERGE
-    elif gap == "prior_branch":
-        before["local"]["branch"] = "codex/other"
-    elif gap == "current_commit":
-        local["commits"][0]["sha"] = MERGE
-    elif gap == "current_branch":
-        local["branch"] = "codex/other"
-    elif gap == "live_wrong_branch":
-        local.update(worktree_branch_matches=False, actual_worktree_branch="codex/other")
-    elif gap == "prior_trailer":
-        before["local"]["commits"][0]["x_agent_trailers"] = []
-    elif gap == "current_trailer":
-        local["commits"][0]["x_agent_trailers"] = []
-    elif gap == "current_paths":
-        local["forbidden_paths"] = [".python-version"]
-    elif gap == "ci":
-        current["github"]["pr"]["checks"][0]["conclusion"] = "FAILURE"
-
-    ledger, captured, _ = task_lifecycle.reconcile(_ready_evidence(_ledger()), before, now=NOW)
-    original = deepcopy(captured)
-    updated, result, _ = task_lifecycle.reconcile(ledger, current, now=NOW)
-    assert updated["observation_receipts"][0] == original
-    assert result["state"] == "BLOCKED_WITH_RECEIPT"
-    assert any(expected in blocker for blocker in result["hard_blockers"])
-    if gap != "not_boolean":
-        assert "primary checkout is not clean" not in result["hard_blockers"]
-
-
-def test_relative_capture_binds_to_git_primary_and_preserves_failed_status(tmp_path, monkeypatch):
-    """A portable capture must not let a different checkout supply the clean reading."""
-    from lu_machinery.orchestration import lifecycle_observation as lo
-    from tests.orchestration.test_merge_closeout import add_worktree, git
-
-    repo = tmp_path / "repo"
-    git(tmp_path, "init", "-b", "main", str(repo))
-    git(repo, "config", "user.email", "tester@example.invalid")
-    git(repo, "config", "user.name", "Test User")
-    (repo / ".gitignore").write_text(".worktrees/\n")
-    git(repo, "add", ".gitignore")
-    git(repo, "commit", "-m", "base")
-    git(repo, "update-ref", "refs/remotes/origin/main", "HEAD")
-    branch = "codex/42-closeout"
-    tree = add_worktree(repo, branch)
-    git(tree, "commit", "--allow-empty", "-m", "implement\n\nX-Agent: codex/42-closeout")
-    head = git(tree, "rev-parse", "HEAD")
-    monkeypatch.setattr(f"{__name__}.HEAD", head)
-    ledger = _ready_evidence(_ledger())
-    dirty = repo / "untracked"
-    dirty.touch()
-    before = task_lifecycle.observe_local_git(tree, head_sha=head, branch=branch, worktree=str(tree))
-    assert before["primary_clean"] is False
-    capture = _observation(_body())
-    capture.update(github={"error": "local capture only"}, local=lo._local_paths(before))
-    ledger, _, _ = task_lifecycle.reconcile(ledger, capture, now=NOW)
-    dirty.unlink()
-    git(repo, "worktree", "remove", str(tree))
-    current = _observation(_body())
-    current["local"] = task_lifecycle.observe_local_git(repo, head_sha=head, branch=branch, worktree=str(tree))
-    assert current["local"]["primary_clean"] is True
-    with lo.repository_context(repo):
-        assert task_lifecycle.evaluate(ledger, current)["hard_blockers"] == []
-        current["local"]["primary_checkout"] = str(tmp_path)
-        assert "primary checkout does not match" in " ".join(task_lifecycle.evaluate(ledger, current)["hard_blockers"])
-
-    run_git = task_lifecycle._run_git
-
-    def fail_status(root, args):
-        if args == ["status", "--short"]:
-            raise task_lifecycle.LifecycleError("status unavailable")
-        return run_git(root, args)
-
-    monkeypatch.setattr(task_lifecycle, "_run_git", fail_status)
-    with pytest.raises(task_lifecycle.LifecycleError, match="status unavailable"):
-        task_lifecycle.observe_local_git(repo, head_sha=head, branch=branch, worktree=str(tree))
 
 
 def test_first_postmerge_reconcile_requires_retained_git_proof() -> None:

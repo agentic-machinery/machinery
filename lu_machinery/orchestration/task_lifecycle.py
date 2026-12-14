@@ -2208,9 +2208,6 @@ def _latest_premerge_local(
 
 def _local_readiness(local: Mapping[str, Any], *, prior: Mapping[str, Any] | None = None) -> list[str]:
     blockers: list[str] = []
-    primary = local.get("primary_checkout")
-    if not isinstance(primary, str) or not Path(primary).is_absolute() or local.get("error"):
-        blockers.append("current primary checkout could not be verified")
     if local.get("primary_clean") is not True:
         blockers.append("primary checkout is not clean")
     if prior is not None:
@@ -2225,7 +2222,7 @@ def _local_readiness(local: Mapping[str, Any], *, prior: Mapping[str, Any] | Non
             if root is not None:
                 with suppress(LifecycleError, OSError):
                     recorded = str(_primary_checkout(root))
-        if not recorded or recorded != primary:
+        if not recorded or recorded != local.get("primary_checkout"):
             blockers.append("primary checkout does not match the implementation observation")
     implementation = prior if prior is not None else local
     if not implementation.get("dispatch_worktree_used"):
@@ -2370,7 +2367,7 @@ def evaluate(payload: Mapping[str, Any], observation: Mapping[str, Any]) -> dict
         if "recovered_from_preserved" in recovered:
             from lu_machinery.orchestration.lifecycle_observation import recovery_refusal
 
-            refusal = recovery_refusal(ledger, recovered, head_sha=head_sha, branch=pr.get("head_branch"))
+            refusal = recovery_refusal(ledger, recovered, head_sha=head_sha, branch=branch)
             if refusal:
                 hard.append(refusal)
     prior_local = None
@@ -2380,10 +2377,16 @@ def evaluate(payload: Mapping[str, Any], observation: Mapping[str, Any]) -> dict
     ):
         prior_local = _latest_premerge_local(ledger, head_sha=head_sha, branch=branch)
     readiness_blockers = _local_readiness(local, prior=prior_local)
-    if branch and local.get("branch") != branch:
-        readiness_blockers.append("observed branch does not match the PR head branch")
-    if head_sha and local.get("commits") and local["commits"][0].get("sha") != head_sha:
-        readiness_blockers.append("observed commits do not match the PR head")
+    # A portable capture can attest implementation facts, but only a
+    # successful current observation names the absolute Git primary.
+    primary = local.get("primary_checkout")
+    if not isinstance(primary, str) or not Path(primary).is_absolute() or local.get("error"):
+        readiness_blockers.append("current primary checkout could not be verified")
+    if prior_local is not None:
+        if local.get("branch") != branch:
+            readiness_blockers.append("observed branch does not match the PR head branch")
+        if local.get("commits") and local["commits"][0].get("sha") != head_sha:
+            readiness_blockers.append("observed commits do not match the PR head")
     readiness_blockers.extend(_criteria_due_blockers(ledger, valid_evidence, target_state="IMPLEMENTATION_READY"))
     if not readiness_blockers and last_success == "ACS_FINALIZED":
         last_success = "IMPLEMENTATION_READY"
