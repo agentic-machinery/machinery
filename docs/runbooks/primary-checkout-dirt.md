@@ -6,6 +6,25 @@ guard `guard-primary-checkout-write.py` blocks the writes it can read in a
 shell command, but not what a launched script does: a script that `cd`s into
 the primary checkout and then redirects to a relative path writes there unseen.
 
+## Check status without writing
+
+Run `git --no-optional-locks status --porcelain=v1 --untracked-files=all`.
+On success, empty stdout means Git reported no changes. The command lists
+individual untracked files and skips the optional index refresh. See
+[git status](https://git-scm.com/docs/git-status#_background_refresh).
+
+If you need a Boolean in awk, parenthesize the comparison. For example,
+`awk '{print (index($0, "?") > 0)}'` prints `1` for a line containing `?`
+and `0` otherwise. Without those parentheses, `print index($0, "?") > 0`
+redirects the result to a file named `0` in awk's working directory.
+The same ambiguity applies to `printf`. Quoting the program for the shell
+still leaves awk to interpret `>`.
+
+The source guard checks inline `print` and `printf` output to bare decimal
+integers (`>` and `>>`) against the command's effective working directory.
+It does not evaluate arbitrary destination expressions or load `-f` scripts.
+Check the installed hook separately before relying on this protection.
+
 ## The audit hook
 
 `agents_extensions/shared/hooks/audit-primary-checkout-dirt.py` wraps every
@@ -37,6 +56,10 @@ Each record names its writer and the kind of checkout:
 
 What it does not do:
 
+- The audit chooses roots before the call. If the command changes into a
+  different checkout outside that set, the audit has no before/after pair
+  for it. A `cd` within a sampled checkout stays covered. A synthetic replay
+  can explain a numeric file but cannot establish who wrote an existing one.
 - It blocks nothing. The call has already run, and a failing snapshot never
   stalls a session. An internal error after the call exits 1, which the
   harness shows as a hook error. When the pre-call snapshot is missing, a

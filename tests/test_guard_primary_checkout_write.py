@@ -617,6 +617,59 @@ def test_read_only_bash_allowed(repo: Path):
         assert result.returncode == 0, f"{command!r}: {result.stderr}"
 
 
+@pytest.mark.parametrize("tool", ["Bash", "Shell"])
+@pytest.mark.parametrize(
+    "command, target",
+    [
+        ("""awk '{print length($0), index($0, "?") > 0}'""", "0"),
+        (r"""printf '?? sample\n' | awk '{printf "%d\n", index($0,"?")>4}'""", "4"),
+        ("""cd PRIMARY && env awk -F : -v n=2 'BEGIN {print (n+1) >> 12}'""", "12"),
+        ("""awk 'BEGIN {print "ok"; printf("%s", "x") > 3}'""", "3"),
+        ("""gawk -e 'BEGIN { print 1 }' -e 'END {print NR > 5}'""", "5"),
+        ("""mawk -- 'BEGIN {print 1>00 # count\n}'""", "0"),
+        ("""awk '{print (index($0, "?") > 0)}'""", None),
+        (r"""awk '{printf "%d\n", (length($0)>2)}'""", None),
+        ("""awk 'length($0)>0 {print $0} END {if (NR>0) print NR}'""", None),
+        ("""awk '/print x > 0/ {print "printf x > 1"} # print x > 2'""", None),
+        ("""awk '{print /x > 0; y/}'""", None),
+        ("""awk -f rules.awk '{print x > 0}'""", None),
+        ("""printf '%s' 'awk {print x > 0}'""", None),
+        ("""awk -v label='{print x > 0}' '{print label}' 'print x > 0'""", None),
+        ("""cd SCRATCH && awk 'BEGIN {print 1 > 0}'""", None),
+        ("""awk '{print $0}' > SCRATCH/report""", None),
+        ("git --no-optional-locks status --porcelain=v1 --untracked-files=all", None),
+    ],
+)
+def test_awk_numeric_output_uses_command_cwd_and_ignores_read_only_text(
+    repo: Path, outside_dir: Path, tool: str, command: str, target: str | None,
+):
+    """Only an inline awk output statement can turn these comparisons into writes."""
+    cwd = outside_dir if "cd PRIMARY" in command else repo
+    command = command.replace("PRIMARY", shlex.quote(str(repo))).replace("SCRATCH", shlex.quote(str(outside_dir)))
+    payload = {"tool_name": tool, "cwd": str(cwd), "tool_input": {"cwd": str(cwd), "command": command}}
+    result = _run(repo, payload)
+    if target is None:
+        assert result.returncode == 0, result.stderr
+    else:
+        assert result.returncode == 2, result.stderr
+        assert f"'{target}'" in result.stderr
+        assert 'print (index($0, "?") > 0)' in result.stderr
+
+
+@pytest.mark.parametrize("statement", ["print", r'printf "%d\n",'])
+@pytest.mark.parametrize("comparison", [False, True])
+def test_awk_comparison_parentheses_change_real_file_effects(outside_dir: Path, statement: str, comparison: bool):
+    """Keep the inferred filename and the suggested read consistent with actual awk."""
+    expression = 'index($0, "?") > 0'
+    program = "{ " + statement + " " + (f"({expression})" if comparison else expression) + " }"
+    argv = ["awk", program]
+    assert not list(outside_dir.iterdir())
+    run = subprocess.run(argv, cwd=outside_dir, input="?? example\n", capture_output=True, text=True, check=True, timeout=5)
+    files = {path.name: path.read_text() for path in outside_dir.iterdir()}
+    assert (run.stdout, files) == (("1\n", {}) if comparison else ("", {"0": "1\n"}))
+    assert hook.bash_write_targets(shlex.join(argv)) == list(files)
+
+
 @pytest.mark.parametrize(
     "command",
     [
