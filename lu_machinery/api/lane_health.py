@@ -30,7 +30,7 @@ from lu_machinery.dispatcher import pool_selector, store
 from lu_machinery.dispatcher.types import ClaudeProviderRefusal
 from lu_machinery.fleet.claude_account_lane import account_from_record
 from lu_machinery.orchestration.dispatch_admission import iter_terminal_status_records, subscription_meter
-from lu_machinery.orchestration.task_record_store import ARCHIVE_DIR_NAME, iter_task_record_stats
+from lu_machinery.orchestration.task_record_store import ARCHIVE_DIR_NAME, iter_task_record_stats, locate_task_record
 from lu_machinery.review.language_lane import is_ukrainian_review
 from lu_machinery.review.model_catalog import resolve_catalog_model_id
 from lu_machinery.secret_redactor import redact_text
@@ -211,10 +211,12 @@ def _credit_failure(record: dict[str, Any], path: Path) -> bool:
     if any(pool_selector.pool_exhausted(value) for key in ("error", "provider_terminal_error", "stderr_excerpt")
            if isinstance(value := record.get(key), str)):
         return True
-    # A generic terminal error can hide a credit refusal. Only consult provider
-    # error events in the same store, never a different run reusing the task ID.
-    return (path.parent == store.tasks_dir() and path.stem == record.get("task_id")
-            and pool_selector._provider_exhausted(record))
+    # Archiving moves the record but leaves its provider log in place. A new
+    # hot record for the same ID takes precedence over the archived one.
+    root = store.tasks_dir()
+    if path.stem != record.get("task_id") or path.parent not in (root, root / ARCHIVE_DIR_NAME):
+        return False
+    return locate_task_record(root, path.stem) == path and pool_selector._provider_exhausted(record)
 
 
 def exhausted_claude_accounts(root: Path, now: datetime) -> set[str]:

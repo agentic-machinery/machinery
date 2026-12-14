@@ -806,6 +806,17 @@ def test_generic_terminal_error_uses_only_own_provider_events(monkeypatch, tmp_p
     stream.write_text(json.dumps({**event, "is_error": True}))
     assert scan_lane_health(tmp_path).health_for("claude:szb")["reason"] == "credit_exhausted"
 
+    archive = tmp_path / "archive"
+    archive.mkdir()
+    (tmp_path / "review-2.json").rename(archive / "review-2.json")
+    assert scan_lane_health(tmp_path).health_for("claude:szb")["reason"] == "credit_exhausted"
+
+    # A new run under that ID takes ownership of the provider log.
+    _settle_claude_review(tmp_path, 2, claude_account="kk", require_review_verdict=False, error="claude: exited with status 1")
+    health = scan_lane_health(tmp_path)
+    assert health.health_for("claude:kk")["reason"] == "credit_exhausted"
+    assert health.health_for("claude:szb")["healthy"] is True
+
 
 @pytest.mark.parametrize("code", ["billing_error", "rate_limit_error", "overloaded_error"])
 def test_pre_model_provider_refusal_is_invisible_to_review_streak(monkeypatch, tmp_path, code):
