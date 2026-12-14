@@ -1878,3 +1878,64 @@ def test_api_only_behavior_requests_and_budgets_remain_unchanged() -> None:
     assert area["failed"] == []
     assert area["product_contracts"] is False
 
+
+
+def test_zz_diag_browser_startup_phases_on_runner(monkeypatch: pytest.MonkeyPatch) -> None:
+    """TEMPORARY diagnostic for #2734 (removed before review): hosted Chrome startup phase timings."""
+    import socket as _socket
+
+    rows: list[dict[str, object]] = []
+    stderr_kinds: dict[str, int] = {}
+    orig_read = verify_pages.ChromeCdpAdapter._read_devtools_url
+    orig_conn = _socket.create_connection
+    marks: dict[str, float] = {}
+
+    def timed_read(self: verify_pages.ChromeCdpAdapter, deadline: float) -> str:
+        url = orig_read(self, deadline)
+        marks["devtools_line"] = time.monotonic()
+        return url
+
+    def timed_conn(*args: object, **kwargs: object) -> _socket.socket:
+        sock = orig_conn(*args, **kwargs)  # type: ignore[arg-type]
+        marks["tcp_connected"] = time.monotonic()
+        return sock
+
+    def collect(stream: object) -> None:
+        for raw in stream:  # type: ignore[attr-defined]
+            text = raw.decode("utf-8", "replace")
+            head = text.split("]", 1)[0].split(":") if text.startswith("[") and "]" in text else []
+            key = ":".join(head[3:])[:80] if len(head) > 4 else text.strip()[:60]
+            stderr_kinds[key] = stderr_kinds.get(key, 0) + 1
+
+    monkeypatch.setattr(verify_pages.ChromeCdpAdapter, "_read_devtools_url", timed_read)
+    monkeypatch.setattr(verify_pages.socket, "create_connection", timed_conn)
+    monkeypatch.setattr(verify_pages, "_drain_stream", collect)
+    product = ""
+    for variant in ("as_is", "nodbus") * 5:
+        marks.clear()
+        if variant == "nodbus":
+            monkeypatch.setenv("DBUS_SESSION_BUS_ADDRESS", "disabled:")
+            monkeypatch.setenv("DBUS_SYSTEM_BUS_ADDRESS", "disabled:")
+        else:
+            monkeypatch.delenv("DBUS_SESSION_BUS_ADDRESS", raising=False)
+            monkeypatch.delenv("DBUS_SYSTEM_BUS_ADDRESS", raising=False)
+        t0 = time.monotonic()
+        try:
+            with verify_pages.ChromeCdpAdapter(deadline=t0 + 60.0) as browser:
+                t_enter = time.monotonic()
+                version = browser._send("Browser.getVersion", {}, deadline=t_enter + 30.0)
+                product = str(version.get("product", ""))[:40] if isinstance(version, dict) else product
+                t_cmd = time.monotonic()
+            rows.append(
+                {
+                    "v": variant,
+                    "devtools": round(marks.get("devtools_line", t0) - t0, 3),
+                    "tcp": round(marks.get("tcp_connected", t0) - t0, 3),
+                    "ws": round(t_enter - t0, 3),
+                    "cmd": round(t_cmd - t_enter, 3),
+                    "load1": round(os.getloadavg()[0], 2),
+                }
+            )
+        except verify_pages.PageVerifyError as exc:
+            rows.append({"v": variant, "error": exc.reason_code, "detail": exc.detail, "at": round(time.monotonic() - t0, 3)})
+    pytest.skip("DIAG2734 " + json.dumps({"cpus": os.cpu_count(), "product": product, "rows": rows, "stderr": stderr_kinds}, sort_keys=True))
