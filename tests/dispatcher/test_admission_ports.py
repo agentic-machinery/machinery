@@ -13,17 +13,12 @@ from types import SimpleNamespace
 
 import pytest
 
-from tests.agent_runtime.product_roots import agent_runtime_roots, configured_roots  # noqa: F401
-
-
-
-
-
 from lu_machinery.dispatcher import admission, cli, git, host_admission, providers, store, worker
 from lu_machinery.dispatcher.environment import child_env
 from lu_machinery.dispatcher.types import Invocation, ParsedResult, TaskSpec
 from lu_machinery.lib import rules_core
 from tests.agent_runtime.attempt_boundary_support import CLAUDE_AMBIENT_AUTH, _private_json
+from tests.agent_runtime.product_roots import agent_runtime_roots, configured_roots  # noqa: F401
 from tests.agent_runtime.test_claude_account_worker import _calls, _run, accounts  # noqa: F401  (fixture)
 from tests.helpers import current_sol
 
@@ -172,6 +167,23 @@ def api_key_accounts(accounts, tmp_path):  # noqa: F811
     return accounts
 
 
+def test_exhausted_api_account_is_refused_before_worktree(tmp_path, monkeypatch, capsys):
+    """A pinned exhausted key must fail at admission, before repository setup or launch."""
+    tasks = _refuse_side_effects(monkeypatch, tmp_path)
+    tasks.mkdir(exist_ok=True)
+    (tasks / "spent.json").write_text(json.dumps({
+        "task_id": "spent", "schema_version": 2, "agent": "claude", "claude_account": "kk",
+        "status": "failed", "started_at": datetime.now(UTC).isoformat(), "duration_s": 1,
+        "returncode": 1, "error": "Credit balance is too low",
+    }))
+    assert cli.main(["dispatch", "--agent", "claude", "--claude-account", "kk",
+                     "--model", "claude-opus-5-5", "--worktree", "--prompt", "test"]) == 2
+    assert "credit_exhausted" in capsys.readouterr().err
+    [refused] = [json.loads(p.read_text()) for p in tasks.glob("*.json") if p.stem != "spent"]
+    assert refused["never_started_reason"] == "account_check"
+    assert refused["refusal_reason"] == "credit_exhausted"
+
+
 @pytest.mark.parametrize("mode", ["workspace-write", "read-only"])
 @pytest.mark.parametrize("label", ["kk", "szb"])
 def test_api_key_label_runs_on_its_bound_key_helper(api_key_accounts, monkeypatch, label, mode):
@@ -270,7 +282,7 @@ def test_api_key_label_read_only_policy_check_admits_a_helper_directory(api_key_
 # ----------------------------------------------------------------- rules core
 
 
-def test_delegate_dispatch_without_the_core_refuses(tmp_path, monkeypatch, missing_core, capsys):  # noqa: F811
+def test_delegate_dispatch_without_the_core_refuses(tmp_path, monkeypatch, missing_core, capsys):
     """Ported from tests/test_rules_core_loading.py::test_delegate_dispatch_without_the_core_refuses."""
     tasks = _refuse_side_effects(monkeypatch, tmp_path)
 
@@ -286,7 +298,7 @@ def test_delegate_dispatch_without_the_core_refuses(tmp_path, monkeypatch, missi
 
 
 def test_delegate_content_seat_without_the_addendum_refuses(
-    tmp_path, monkeypatch, core_without_addendum, capsys  # noqa: F811
+    tmp_path, monkeypatch, core_without_addendum, capsys
 ):
     """Ported from tests/test_rules_core_loading.py::test_delegate_content_seat_without_the_addendum_refuses."""
     monkeypatch.setenv(rules_core.SEAT_ENV, "content")

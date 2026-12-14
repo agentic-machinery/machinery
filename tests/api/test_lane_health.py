@@ -18,6 +18,7 @@ from lu_machinery.api.lane_health import (
     sanitize_error_excerpt,
     scan_lane_health,
 )
+from lu_machinery.dispatcher import pool_selector
 from lu_machinery.fleet.claude_account_lane import (
     CLAUDE_FORMAL_REVIEW_HEALTH,
     AccountRequired,
@@ -728,22 +729,82 @@ def _settle_claude_review(tmp_path, ago, **overrides):
     (tmp_path / f"review-{ago}.json").write_text(json.dumps(task), encoding="utf-8")
 
 
-def _claude_review_result(monkeypatch, tmp_path, account):
+def _claude_budget(monkeypatch, tmp_path):
     budget_path = _configure_test_budgets(monkeypatch, tmp_path, [])
     monkeypatch.setattr(state_router, "claude_account_routing_fields", dict)
     budget = state_router.compute_routing_budget(
         datetime.now(UTC), budget_config_path=budget_path, tasks_dir=tmp_path,
         project_root=tmp_path, curriculum_root=tmp_path, batch_state_dir=tmp_path,
     )
+    return state_router._public_routing_budget(budget)
+
+
+def _claude_review_result(monkeypatch, tmp_path, account):
     return evaluate_candidate(
         review_candidates()["claude-opus-5-5"],
         ResolverInputs(
             author_model="gpt-6.2-sol", risk="critical", review_profile="infra",
-            routing_snapshot=state_router._public_routing_budget(budget),
+            routing_snapshot=_claude_budget(monkeypatch, tmp_path),
             claude_account=account_from_record({"claude_account": account}, agent="claude"),
             structural=True,
         ),
     )
+
+
+def test_exhausted_key_cannot_poison_shared_spawn_health_or_other_reviewers(monkeypatch, tmp_path):
+    """Credit failure is local to the API account, even after the coding window rolls over."""
+    monkeypatch.setattr(pool_selector, "config_path", lambda: tmp_path / "no-policy")
+    for ago in (3, 2):
+        _settle_claude_review(tmp_path, ago, require_review_verdict=False, error="Credit balance is too low")
+    _settle_claude_review(tmp_path, 1, claude_account="kk", status="done", returncode=0)
+    budget = _claude_budget(monkeypatch, tmp_path)
+    assert budget["agents"]["claude"]["health"]["healthy"] is True
+    own = bind_snapshot(budget, account=account_from_record({"claude_account": "szb"}, agent="claude"))
+    assert own["agents"]["claude"]["health"]["reason"] == "credit_exhausted"
+    assert _claude_review_result(monkeypatch, tmp_path, "kk").status == "eligible"
+    assert _claude_review_result(monkeypatch, tmp_path, "szb").status == "excluded"
+    later = datetime.now(UTC) + timedelta(days=1)
+    assert scan_lane_health(tmp_path, now=later).health_for("claude:szb")["healthy"] is False
+    _settle_claude_review(tmp_path, 0, status="done", returncode=0)
+    assert scan_lane_health(tmp_path, now=later).health_for("claude:szb")["healthy"] is True
+
+
+@pytest.mark.parametrize(("label", "balance", "ago", "healthy"), [
+    ("szb", 1, 1, True), ("kk", 1, 1, False), ("szb", 0, 1, False), ("szb", 1, 4, False),
+])
+def test_only_newer_positive_account_credit_reading_restores_health(monkeypatch, tmp_path, label, balance, ago, healthy):
+    """A stale, empty or foreign reading must never clear a refusal."""
+    now = datetime.now(UTC)
+    _settle_claude_review(tmp_path, 3, require_review_verdict=False, error="Credit balance is too low")
+    pool = pool_selector.Pool("test", "claude", "api", "test", ("balance",), account=label,
+                              last_operator_reading=balance, operator_reading_confirmed=True,
+                              last_operator_reading_at=(now - timedelta(minutes=ago)).isoformat())
+    monkeypatch.setattr(pool_selector, "read_policy", lambda: pool_selector.Policy("test", (pool,)))
+    assert scan_lane_health(tmp_path, now=now).health_for("claude:szb")["healthy"] is healthy
+
+
+def test_credit_refusals_cannot_reset_an_unrelated_spawn_streak(monkeypatch, tmp_path):
+    """An account-local refusal neither adds to nor masks shared failures."""
+    monkeypatch.setattr(pool_selector, "config_path", lambda: tmp_path / "no-policy")
+    for ago in (3, 1):
+        _settle_claude_review(tmp_path, ago, require_review_verdict=False, error="ordinary startup failure")
+    _settle_claude_review(tmp_path, 2, require_review_verdict=False, error="Credit balance is too low")
+    assert scan_lane_health(tmp_path).health_for("claude")["consecutive_failures"] == 2
+
+
+def test_generic_terminal_error_uses_only_own_provider_events(monkeypatch, tmp_path):
+    """A generic failure can hide an exhausted key, but normal conversation cannot exhaust it."""
+    monkeypatch.setattr(pool_selector, "config_path", lambda: tmp_path / "no-policy")
+    monkeypatch.setenv("LU_TASKS_DIR", str(tmp_path))
+    _settle_claude_review(tmp_path, 2, require_review_verdict=False, error="claude: terminal result unsuccessful")
+    logs = tmp_path / "logs"
+    logs.mkdir()
+    stream = logs / "review-2.stdout.log"
+    event = {"type": "result", "result": "Credit balance is too low", "is_error": False}
+    stream.write_text(json.dumps(event))
+    assert scan_lane_health(tmp_path).health_for("claude:szb")["healthy"] is True
+    stream.write_text(json.dumps({**event, "is_error": True}))
+    assert scan_lane_health(tmp_path).health_for("claude:szb")["reason"] == "credit_exhausted"
 
 
 @pytest.mark.parametrize("code", ["billing_error", "rate_limit_error", "overloaded_error"])

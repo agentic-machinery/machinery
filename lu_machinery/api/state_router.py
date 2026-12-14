@@ -1340,6 +1340,14 @@ def _compute_dispatch_routing_budget(
         logging.getLogger("state_router").debug("Failed to compute lane health: %s", exc)
         health_records = LaneHealthScan(observed=False, error=f"lane health scan failed: {type(exc).__name__}")
 
+    claude_review_health: dict[str, dict[str, Any]] = {}
+    if isinstance(health_records, LaneHealthScan):
+        for label in CLAUDE_ACCOUNT_LABELS:
+            pool = f"claude:{label}"
+            fields = {**health_records.formal_review_pools.get(pool, {}), **health_records.records.get(pool, {})}
+            if fields:
+                claude_review_health[pool] = fields
+
     in_flight_by_pool: dict[str, int] = {}
     count_in_flight = _in_flight_by_agent if ctx is None else partial(_in_flight_by_agent, ctx=ctx)
     in_flight_by_agent = count_in_flight(
@@ -1450,6 +1458,7 @@ def _compute_dispatch_routing_budget(
         return {
             "generated_at": _isoformat_z(current_time),
             "agents": agents,
+            **({CLAUDE_FORMAL_REVIEW_HEALTH: claude_review_health} if claude_review_health else {}),
             "reset_reserve": load_reset_reserve(now=current_time),
             **({"subscriptions": pool_pace.get("subscriptions")} if include_subscriptions else {}),
             "pools": _pool_view(pool_pace, pool_flight, now=current_time),
@@ -2207,12 +2216,6 @@ def _compute_dispatch_routing_budget(
         ),
     )
 
-    formal_review_pools = health_records.formal_review_pools if isinstance(health_records, LaneHealthScan) else {}
-    claude_review_health = {
-        pool: formal_review_pools[pool]
-        for label in CLAUDE_ACCOUNT_LABELS
-        if (pool := f"claude:{label}") in formal_review_pools
-    }
     return {
         "generated_at": _isoformat_z(current_time),
         "agents": agents,
@@ -3418,7 +3421,8 @@ def _public_routing_budget(
                 panel_values.mapping(review_health[pool]),
                 numbers=("formal_review_consecutive_failures",),
                 flags=("formal_review_healthy",),
-            )
+            ) | ({"healthy": False, "reason": "credit_exhausted"}
+                 if panel_values.mapping(review_health[pool]).get("reason") == "credit_exhausted" else {})
             for label in CLAUDE_ACCOUNT_LABELS
             if (pool := f"claude:{label}") in review_health
         }
