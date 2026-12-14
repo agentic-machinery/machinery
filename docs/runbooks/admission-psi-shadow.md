@@ -196,9 +196,8 @@ and adjusts warm, measured scopes using their recent non-cache memory:
   the last `DISPATCH_WORKER_MEM_RESERVE_WINDOW_DAYS` (7) days books
   `max(ceil(p95 x DISPATCH_WORKER_MEM_DECAY_MARGIN), DISPATCH_WORKER_MEM_DECAY_FLOOR_GIB)`
   of those peaks (nearest-rank percentile `DISPATCH_WORKER_MEM_RESERVE_PERCENTILE`, 95) as
-  its initial reserve when that is below its matrix entry. A measured reserve only lowers a
-  booking: raising one could make a bursting writer count as decayed and shrink the shared
-  test-burst pool. Fewer runs, and an absent, unreadable, symlinked, malformed or
+  its initial reserve, including when that exceeds the matrix entry. Fewer runs, and
+  an absent, unreadable, symlinked, malformed or
   more-than-a-day-ahead state file, keep the matrix entry (fail closed). Each admission
   decision reads the state once and uses that snapshot for every reserve it books. The admission record names the incoming reserve's basis in
   `worker_mem_reserve_basis` (`configured`, or `measured p95 of N runs in 7 d`), and a
@@ -233,11 +232,18 @@ and adjusts warm, measured scopes using their recent non-cache memory:
     writing. Corrupt state uses full class reserves for that decision and is rebuilt
     from current samples by the next writer. An unsafe or unreadable file and a state
     timestamp ahead of the clock also use full class reserves.
-- **Shared test-burst pool (`DISPATCH_TEST_SLOT_MEM_GIB`, default `0.5`):** The test
-  bursts that decayed write workers gave up are booked once, as
-  `min(max(test slots x DISPATCH_TEST_SLOT_MEM_GIB - burst already measured, 0), pending
-  reserve given up)`. The burst already measured is each decayed write worker's non-cache use
-  above its decayed reserve; it is in the pool's measured use, so committed memory does not
+- **Shared test-burst pool (`DISPATCH_TEST_SLOT_MEM_GIB`, fallback `0.5`):** While a writer
+  holds test slots, divide its positive non-cache growth above its last steady peak by
+  the number of slots it holds, rounding up to bytes. Skip missing steady peaks and
+  ambiguous or invalid holds. The class peak file keeps the highest such value per run
+  under `test-slot`. With at least 20 sampled runs in seven days, use the same p95,
+  1.25 margin and 0.25 GiB floor as classes, rounded up to hundredths of a GiB.
+  Thin or unreadable history keeps the configured per-slot fallback.
+  The pool books `min(max(test slots x per-slot reserve - burst already measured, 0),
+  pending reserve given up)`. Only writers whose steady reserve is below both their
+  configured and initial reserves count their excess use toward the burst already measured.
+  Raising a class reserve therefore cannot give a writer a new deduction from the pool.
+  The excess is in the pool's measured use, so committed memory does not
   drop when slots are taken before memory grows. The pending reserve given up is each decayed
   write worker's un-decayed pending reserve minus its decayed one, so the model never books
   more than the un-decayed booking. Basis (2026-12-06): a governed pytest run of
@@ -297,5 +303,5 @@ from that snapshot and write-mode burst budgets:
 | `agy:workspace-write`, `gemini:workspace-write`, `cursor:workspace-write`, `grok:workspace-write`, `opencode:workspace-write` (and `:danger`) | 2 (`agy`) | 0.28 / 0.47 / 0.47 (steady) | 0.46 | 2.00 | Covers local lint/test bursts |
 | `claude:workspace-write`, `codex:workspace-write` (and `:danger`) | 6 (`claude`), 5 (`codex`) | `claude` 0.20–0.50; `codex` 0.12–0.17 (steady) | 0.43 / 0.13 | 2.50 | Matches fallback reserve for pytest/build bursts |
 
-An operator override of a class through `DISPATCH_WORKER_MEM_RESERVE_MATRIX_GIB` is the
-ceiling for that class: a measured reserve can only book less.
+An operator override through `DISPATCH_WORKER_MEM_RESERVE_MATRIX_GIB` sets the class
+fallback and the threshold for deducting measured bursts.

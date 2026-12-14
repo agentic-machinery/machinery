@@ -43,14 +43,15 @@ fills the same memory pool.
   (orchestrator turns and admission holds included), the part of its effective
   reserve it does not use yet, plus one shared test-burst pool. Initial reserves
   come from the configurable ``(provider, mode)`` matrix
-  (:data:`ENV_WORKER_MEM_RESERVE_MATRIX_GIB`), lowered to a class's measured
+  (:data:`ENV_WORKER_MEM_RESERVE_MATRIX_GIB`), adjusted to a class's measured
   worker peaks (:func:`measured_class_reserves`: the p95 of the last 7 days'
   runs times the decay margin, once a class has 20 runs; #2311). Write-capable classes
   (``workspace-write``, ``danger``) decay only while the host test-slot pool
   attributes their test bursts: samples taken while they hold test slots stay
   out of their recent peak, and the bursts they gave up are booked once, as
-  ``min(slots * DISPATCH_TEST_SLOT_MEM_GIB - burst already measured, reserve given
-  up)``. Once a
+  ``min(max(slots * per-slot reserve - burst already measured, 0), reserve given
+  up)``. Per-slot peaks use the same calibration, falling back to
+  :data:`ENV_TEST_SLOT_MEM_GIB` until enough runs have been sampled. Once a
   scoped worker of a known class has run at least :data:`ENV_WORKER_MEM_WARMUP_S`
   seconds since ``provider_started_at`` with readable non-cache cgroup memory,
   its reserve decays toward ``max(recent_nonreclaimable_peak * margin, floor)``
@@ -273,6 +274,7 @@ POOL_HWM_LOCK_NAME = "dispatch-admission-hwm.lock"
 # Measured class reserves (#2311): each worker run's highest sampled non-cache memory, per reserve class and day,
 # written by the same sampler under the same lock. No .json suffix.
 CLASS_PEAKS_STATE_NAME = "dispatch-admission-class-peaks.state"
+_TEST_SLOT_PEAK = "test-slot"  # Disjoint from every provider:mode matrix key.
 _CLASS_PEAKS_DAY_S = 86400
 _CLASS_PEAKS_DIGEST_RE = re.compile(r"[0-9a-f]{16}")
 _POOL_HWM_BUCKET = "latest_bucket"
@@ -407,6 +409,8 @@ class Thresholds:
     class_peak_min_samples: int = config.DISPATCH_WORKER_MEM_RESERVE_MIN_SAMPLES
     disk_alert_interval_s: float = DISK_ALERT_INTERVAL_S
     disk_alert_retry_s: float = DISK_ALERT_RETRY_S
+    # A measured raise must not make a previously non-decaying writer subtract from the burst pool.
+    burst_credit_ceilings: tuple[tuple[str, int], ...] = ()
     _max_live_orchestrators_ceiling: int = field(
         default=config.DISPATCH_MAX_LIVE_ORCHESTRATORS, repr=False, compare=False
     )
@@ -1625,9 +1629,10 @@ def _class_peak_day(now: datetime) -> int:
 
 
 def _parse_class_peak_key(key: str) -> tuple[int, str, str] | None:
-    """``(day, reserve_class, run digest)`` of one ``<day>/<provider>:<mode>/<run digest>`` entry, or ``None``."""
+    """Day, worker class or test slot, and run digest of one peak entry, or ``None``."""
     parts = key.split("/")
-    if (len(parts) != 3 or not parts[0].isdigit() or not _RESERVE_KEY_RE.fullmatch(parts[1])
+    if (len(parts) != 3 or not parts[0].isdigit()
+            or (parts[1] != _TEST_SLOT_PEAK and not _RESERVE_KEY_RE.fullmatch(parts[1]))
             or not _CLASS_PEAKS_DIGEST_RE.fullmatch(parts[2])):
         return None
     return int(parts[0]), parts[1], parts[2]
@@ -1670,6 +1675,7 @@ def _record_class_peaks(
         kept = sorted(
             (parsed, key, value) for key, value in (existing or {}).items()
             if (parsed := _parse_class_peak_key(key)) is not None and oldest <= parsed[0] <= newest
+            and (parsed[1] != _TEST_SLOT_PEAK or value > 0)
         )
         # One run, one entry anywhere in the window: its earliest day and its highest peak.
         updated: dict[str, int] = {}
@@ -1697,8 +1703,8 @@ def measured_class_reserves(
     A class with at least ``limits.class_peak_min_samples`` recorded runs in the last
     ``limits.class_peak_window_days`` days books
     ``max(ceil(pNN * worker_mem_decay_margin), worker_mem_decay_floor_gib)`` of their peaks (nearest-rank
-    percentile ``limits.class_peak_percentile``), never more than its configured matrix reserve: a
-    measured reserve only lowers a booking. Every other class, and every class when the state is absent,
+    percentile ``limits.class_peak_percentile``). Apply the same rule to positive per-slot burst peaks.
+    Every other class, and every class when the state is absent,
     unreadable, malformed or more than a day ahead of the clock, keeps its configured matrix reserve (fail closed).
     Resolve it once per admission decision and pass the result to every reserve consumer of that decision.
     """
@@ -1716,15 +1722,17 @@ def measured_class_reserves(
     peaks: dict[str, list[int]] = {}
     for key, value in existing.items():
         parsed = _parse_class_peak_key(key)
-        if parsed is None:
+        if parsed is None or (parsed[1] == _TEST_SLOT_PEAK and value == 0):
             _logger.warning("dispatch admission: class peak state malformed; using configured class reserves")
             return limits, {}
         if parsed[0] > newest:
             _logger.warning("dispatch admission: class peak state is ahead of the clock; using configured reserves")
             return limits, {}
-        if parsed[0] >= oldest and parsed[1] in matrix:
+        if parsed[0] >= oldest and (parsed[1] in matrix or parsed[1] == _TEST_SLOT_PEAK):
             peaks.setdefault(parsed[1], []).append(value)
     derived = dict(matrix)
+    slot_gib = limits.test_slot_mem_gib
+    ceilings = {}
     basis: dict[str, str] = {}
     for reserve_class, values in peaks.items():
         if len(values) < min_samples:
@@ -1733,13 +1741,19 @@ def measured_class_reserves(
         peak = ordered[max(math.ceil(percentile / 100 * len(ordered)), 1) - 1]
         reserve = max(math.ceil(peak * limits.worker_mem_decay_margin), int(limits.worker_mem_decay_floor_gib * _GIB))
         measured = math.ceil(reserve * 100 / _GIB) / 100
-        if measured >= matrix[reserve_class]:
+        if reserve_class == _TEST_SLOT_PEAK:
+            slot_gib = measured
             continue
+        if measured > matrix[reserve_class] and _reserve_class_write(reserve_class):
+            ceilings[reserve_class] = int(matrix[reserve_class] * _GIB)
         derived[reserve_class] = measured
         basis[reserve_class] = f"measured p{percentile:g} of {len(ordered)} runs in {window} d"
-    if not basis:
+    if not basis and slot_gib == limits.test_slot_mem_gib:
         return limits, {}
-    return replace(limits, worker_mem_reserve_matrix_gib=tuple(sorted(derived.items()))), basis
+    return replace(
+        limits, worker_mem_reserve_matrix_gib=tuple(sorted(derived.items())),
+        test_slot_mem_gib=slot_gib, burst_credit_ceilings=tuple(sorted(ceilings.items())),
+    ), basis
 
 
 def worker_nonreclaimable_bytes(state: Mapping[str, Any], pool_dir: Path) -> int | None:
@@ -1930,10 +1944,21 @@ def summarize_pool_pending(
         peak_window_s=limits.worker_mem_peak_window_s,
     )
     if record_hwm and tasks_dir is not None:
-        _record_class_peaks(tasks_dir, {
-            key: (classes[idx], sample) for idx, sample in measured_by_index.items()
-            if classes[idx] != "default" and (key := _worker_hwm_key(worker_list[idx])) is not None
-        }, now=clock, window_days=limits.class_peak_window_days)
+        samples = {}
+        for idx, sample in measured_by_index.items():
+            state = worker_list[idx]
+            key = _worker_hwm_key(state)
+            if classes[idx] == "default" or key is None:
+                continue
+            samples[key] = (classes[idx], sample)
+            steady = (hwm_by_key or {}).get(key)
+            if not in_burst[idx] or slots is None or steady is None or sample <= steady:
+                continue
+            # Use only an unambiguous hold. Idle tickets and missing baselines are not zero-byte tests.
+            counts = [h.get("slots") for h in slots.holders if h.get("task_id") == state["task_id"]]
+            if len(counts) == 1 and type(count := counts[0]) is int and 0 < count <= (slots.pool_size or 0):
+                samples[f"slot/{key}"] = (_TEST_SLOT_PEAK, (sample - steady + count - 1) // count)
+        _record_class_peaks(tasks_dir, samples, now=clock, window_days=limits.class_peak_window_days)
     entries = tuple(
         account_live_worker(
             state,
@@ -1952,9 +1977,11 @@ def summarize_pool_pending(
     burst_pool = 0
     if burst_accounting and slots is not None and slots.pool_size is not None:
         released = sum(entry.burst_released_bytes for entry in decayed_writes)
+        ceilings = dict(limits.burst_credit_ceilings)
         bursting = sum(
             max((entry.measured_nonreclaimable_bytes or 0) - entry.effective_reserve_bytes, 0)
             for entry in decayed_writes
+            if entry.effective_reserve_bytes < ceilings.get(entry.reserve_class, entry.initial_reserve_bytes)
         )
         budget = int(slots.pool_size * limits.test_slot_mem_gib * _GIB)
         burst_pool = min(max(budget - bursting, 0), released)
@@ -4317,14 +4344,17 @@ def evaluate(
     if not orchestrator and limits.write_scaler is not None:
         if update_write_limit and record_shadow and not (pause_failure or hold_failure):
             pressure = admission_shadow.read_pressure(PROC_ROOT)
+        # Preserve the scaler's configured headroom and account for larger measured cold starts.
+        scaler_limits = max((limits, pool_limits), key=max_write_class_reserve_gib)
         cap, receipt = _effective_write_limit(
-            tasks_dir / WRITE_SCALER_STATE_NAME, decision, pressure=pressure, sampled_at=sample_clock.timestamp(),
+            tasks_dir / WRITE_SCALER_STATE_NAME, replace(decision, thresholds=scaler_limits),
+            pressure=pressure, sampled_at=sample_clock.timestamp(),
             started_at=sampling_started,
         )
         limits = replace(limits, max_live_write_workers=cap)
         memory = outcome.pool.memory
         warning = (
-            write_cap_feasibility_warning(limits, memory.limit)
+            write_cap_feasibility_warning(replace(scaler_limits, max_live_write_workers=cap), memory.limit)
             if outcome.admission_limit_bytes is not None and memory is not None and memory.limit is not None else None
         )
         if warning is not None:

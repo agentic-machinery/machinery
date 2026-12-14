@@ -76,8 +76,8 @@ DISPATCH_WORKER_MEM_RESERVE_MATRIX_GIB: dict[str, float]
 # least DISPATCH_WORKER_MEM_RESERVE_MIN_SAMPLES runs in the last
 # DISPATCH_WORKER_MEM_RESERVE_WINDOW_DAYS days books
 # max(ceil(pNN * DISPATCH_WORKER_MEM_DECAY_MARGIN), DISPATCH_WORKER_MEM_DECAY_FLOOR_GIB)
-# of those peaks (nearest-rank percentile DISPATCH_WORKER_MEM_RESERVE_PERCENTILE) when that
-# is below its matrix entry above; a measured reserve never raises a booking. Fewer runs, or
+# of those peaks (nearest-rank percentile DISPATCH_WORKER_MEM_RESERVE_PERCENTILE), even
+# above its matrix entry. Fewer runs, or
 # an absent, unreadable or malformed state file, keep the matrix entry.
 DISPATCH_WORKER_MEM_RESERVE_PERCENTILE: float
 DISPATCH_WORKER_MEM_RESERVE_WINDOW_DAYS: int
@@ -104,8 +104,8 @@ DISPATCH_WORKER_MEM_DECAY_FLOOR_GIB: float
 # their decayed reserves (already in the pool's measured use), and never more than the
 # pending reserve their decay gave up. Basis (2026-12-06): a governed pytest run of the
 # admission and release-cut tests raised its worker scope's non-cache memory by 275 MiB at
-# -n 2 and 462 MiB at -n 4 (0.12-0.14 GiB per slot, controller included); 0.5 GiB leaves
-# about 3.6x for heavier suites.
+# -n 2 and 462 MiB at -n 4 (0.12-0.14 GiB per slot, controller included). The 0.5 GiB
+# fallback applies until enough per-slot peaks are available for the same calibration as classes.
 DISPATCH_TEST_SLOT_MEM_GIB: float
 # Read-only headroom (admission-reserve-fix): a write-capable dispatch (write worker or
 # orchestrator turn) is refused once committed memory plus its reserve would exceed lu.slice
