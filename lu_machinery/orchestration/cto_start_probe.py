@@ -112,6 +112,9 @@ def _check(workspace: Path, code: str, function: str, *args: str) -> Check:
         detail = "The Claude weekly usage stop refused launch."
     if not ok and (refused := _REFUSAL.search(result.stderr)):
         code = refused[1]
+        if function == "cto_start_rollover" and code == "CTO_ROLLOVER_WRONG_DESTINATION":
+            destination = "Codex" if args[0] == "claude" else "Claude"
+            detail = f"A CTO handoff to {destination} is pending. Complete that designated handoff first."
     return {"code": code, "ok": ok, "detail": detail}
 
 

@@ -11,6 +11,7 @@ import pytest
 from lu_machinery.common.repo_root import machinery_path
 from lu_machinery.orchestration import cto_start_probe as probe
 from lu_machinery.session_supervisor import cto_start_policy
+from tests.lib.test_start_cto_wrappers import _workspace_start_host
 
 _WORKSPACE_START = machinery_path("lib/lu-start-cto.workspace.sh")
 _CODEX_CODES = {
@@ -28,6 +29,7 @@ _DEPLOY_ONLY_CODEX_CODES = {
 _WORKSPACE_CODES = {
     "CTO_CODEX_LAUNCHER_UNAVAILABLE", "CTO_CODEX_OPT_IN_REQUIRED",
     "CTO_PROVIDER_PREFLIGHT_REFUSED", "CTO_PROVIDER_PREFLIGHT_UNAVAILABLE",
+    "CTO_ROLLOVER_WRONG_DESTINATION",
 }
 _LAUNCH_CONTEXT_ONLY = {
     "CTO_PROVIDER_ARGUMENT_INVALID", "CTO_CODEX_CLAUDE_ACCOUNT_CONFLICT",
@@ -77,6 +79,90 @@ def test_rendered_wrapper_requires_a_physical_file_and_preserves_literal_account
     link.symlink_to(wrapper)
     with pytest.raises(OSError):
         cto_start_policy(link)
+    wrapper.write_text(source.replace("return 4", "return 0", 1))
+    with pytest.raises(ValueError, match="unsupported provider-aware workspace template"):
+        cto_start_policy(wrapper)
+
+
+_WRONG = '{"status": "blocked", "error_code": "CTO_ROLLOVER_WRONG_DESTINATION"}'
+_RECEIPT = "a" * 64
+
+
+@pytest.mark.parametrize(("provider", "destination"), [("claude", "Codex"), ("codex", "Claude")])
+@pytest.mark.parametrize(("payload", "status", "case"), [
+    (_WRONG, 2, "wrong"),
+    (json.dumps({"status": "directed", "cto_receipt": _RECEIPT}), 0, "matching"),
+    ('{"status":"blocked","error_code":"CTO_PRIVATE"}', 2, "unknown"),
+    (_WRONG + " private", 2, "malformed"),
+    (_WRONG + _WRONG, 2, "multiple"),
+    (_WRONG.replace("{", '{"status":"none",'), 2, "duplicate"),
+    (_WRONG, 1, "failed"),
+    (_WRONG, 0, "inconsistent"),
+    ('"private"', 0, "invalid-success"),
+])
+def test_directed_handoff_diagnostics_do_not_leak_or_change_admission(
+    tmp_path, monkeypatch, capsys, provider, destination, payload, status, case,
+):
+    wrapper, env, config = _workspace_start_host(
+        tmp_path, 'printf "%s" "$CTO_START_EXPECTED_RECEIPT" > "$HOME/launched"', codex_enabled="1",
+    )
+    saved = config / "claude-account"
+    saved.write_text("a\n")
+    initial = {path.name: path.read_bytes() for path in config.iterdir()}
+    home = Path(env["HOME"])
+    installed = home / ".local/bin/lu-start-cto"
+    installed.parent.mkdir(parents=True)
+    wrapper.rename(installed)
+    fake = tmp_path / "bin/detector"
+    fake.write_text(
+        "#!/bin/bash\n"
+        'echo "CTO_PRIVATE: private" >&2\n'
+        f"printf '%s\\n' {shlex.quote(payload)}\nexit {status}\n"
+    )
+    fake.chmod(0o700)
+    tmux = tmp_path / "bin/tmux"
+    tmux.write_text("#!/bin/sh\nexit 1\n")
+    tmux.chmod(0o700)
+    env["LU_PYTHON"] = str(fake)
+    for key in ("HOME", "PATH", "LU_PYTHON"):
+        monkeypatch.setenv(key, env[key])
+
+    call = probe._call
+
+    def isolated_call(root, function, *args):
+        if function in {"probe_codex", "probe_claude_weekly"}:
+            return subprocess.CompletedProcess([], 0, "50\n", "")
+        return call(root, function, *args)
+
+    monkeypatch.setattr(probe, "_call", isolated_call)
+    matching = case == "matching"
+    detail = f"A CTO handoff to {destination} is pending. Complete that designated handoff first."
+    refusal = "CTO_PROVIDER_PREFLIGHT_REFUSED"
+    wrong = "CTO_ROLLOVER_WRONG_DESTINATION"
+    assert probe.main(["--provider", provider]) == (0 if matching else 3)
+    output = capsys.readouterr()
+    assert output.err == "" and "private" not in output.out and _RECEIPT not in output.out
+    verdict = json.loads(output.out)
+    assert verdict["ready"] is matching
+    assert [check for check in verdict["checks"] if check["code"] in {refusal, wrong}] == [{
+        "code": wrong if case == "wrong" else refusal, "ok": matching,
+        "detail": detail if case == "wrong" else "Passed." if matching else "Refused by the shared start check.",
+    }]
+    assert {path.name: path.read_bytes() for path in config.iterdir()} == initial
+    assert not (home / "launched").exists()
+
+    result = subprocess.run([str(installed), "--provider", provider, "--here"], env=env,
+                            capture_output=True, text=True, timeout=20)
+    assert result.stdout == ""
+    if matching:
+        assert (result.returncode, result.stderr) == (0, "")
+        assert (home / "launched").read_text() == _RECEIPT
+        assert (config / "cto-provider").read_text().strip() == provider
+    else:
+        assert result.returncode == 4
+        assert result.stderr == (f"{wrong}: {detail}\n" if case == "wrong" else "") + refusal + "\n"
+        assert not (home / "launched").exists()
+        assert {path.name: path.read_bytes() for path in config.iterdir()} == {**initial, "start.lock": b""}
 
 
 @pytest.mark.parametrize("case", [
