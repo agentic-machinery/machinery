@@ -147,6 +147,45 @@ jq -ecs 'select(length == 1) | .[0] |
 
 ## Inbox scope and worker questions
 
+### Drain ordinary deliveries
+
+Use your [session worker ID](startup.md#4-identity-and-inbox) for the entire drain.
+For each inbox you own, substitute its exact recipient below. Use a fresh private
+scratch file for each receipt. Check the command's exit before reading the file.
+
+```bash
+/absolute/bound/python -I -m lu_machinery.fleet_comms deliveries receive \
+  --recipient claude-cto --worker-id "$LU_INBOX_WORKER" > '<absolute private scratch path>/received.json'
+```
+
+On exit 0, `delivery: null` means nothing is claimable now. Otherwise require
+`content_included: true` and read **all** of `delivery.body` with its sender, kind,
+message ID, delivery ID and fence. For long bodies, extract the exact text without
+an extra newline and read consecutive sections through the end. Never act on a preview.
+
+```bash
+jq -ej '.delivery.body | select(type == "string")' '<absolute private scratch path>/received.json' > '<absolute private scratch path>/body.txt'
+```
+
+Compare `sha256sum` of that file with `delivery.content_sha256`. Reconcile any earlier
+effect by message ID before acting. Apply the authorized instruction and record its
+outcome, including any required [relay confirmation](#publish-orders). Acknowledge
+only that applied delivery, at least 15 seconds after claim, with the same worker ID
+and its current `delivery.fence_token`.
+
+```bash
+/absolute/bound/python -I -m lu_machinery.fleet_comms deliveries ack '<delivery-id>' \
+  --worker-id "$LU_INBOX_WORKER" --fence-token '<fence-token>'
+```
+
+Require exit 0, the matching delivery ID and `state: acknowledged`. Repeat receive
+until null. On lost output, receive again and reconcile before repeating an effect.
+Leave unread, refused, blocked or uncertain work unacknowledged. Record the ID,
+owner and next action and resolve the hold before retrying that inbox. A current
+lease can replay the same item. Never acknowledge a batch or reuse a stale fence.
+
+### Inbox ownership
+
 Once per session use `"$LEARN_UKRAINIAN_PYTHON" -I -m lu_machinery.fleet_comms backlog`
 to locate and drain legacy `claude-cto-<id>` recipients with your session worker ID. Report
 them as producer defects. The durable recipient is `claude-cto`; the authority refuses
@@ -284,10 +323,14 @@ retain the draft with the guard enabled.
 `$LU_INBOX_WORKER` is the sender (your consumer identity), never a recipient; the CTO's own
 recipient is `claude-cto`.
 
-Wait at least 15 seconds after claiming a delivery before acknowledging it, then read the `ack.sh` output.
-Acknowledge only the delivery ids whose bodies you read in this step; never pass the whole claim list to ack.sh.
-
-Preserve required message references per `docs/runbooks/driver-seat-cli-move.md` § 5.
+For each relay, use only `channel publish` above. Verify the destination is a registered
+slot or a live worker's bare task ID with a drain. Preserve the full original body,
+kind, deadline and message references per `docs/runbooks/driver-seat-cli-move.md` § 5.
+Require exit 0 and a JSON receipt with a nonempty `message_id` and `delivery_ids`.
+Record the returned message ID alongside the original. A grep match or successful
+publish alone cannot prove application by the recipient. If the receipt is lost,
+retry the identical publication with the same key and confirm the same message ID
+before acknowledging the source delivery.
 
 Clear system temp only through `lu_machinery.hygiene.tmp_sweep` (or a reviewed change to it), never
 with an ad-hoc deleter: a one-off script that removed `/tmp/tmux-1000` left the context guard

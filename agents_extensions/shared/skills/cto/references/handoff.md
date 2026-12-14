@@ -41,9 +41,12 @@ a host unit, verify its wake. Preserve the active goal and every hold through th
    `TaskStop` for background tasks other than the retained inbox and worker
    watchers. The keeper answers Claude's exit dialogue. In Codex, the
    supervisor shuts down its watchers and the native process. The successor
-   drains durable deliveries and re-arms waits. Delegate workers keep running.
-7. Write the durable brief (core.md P7), drain the inbox one last time and
-   reconcile any late changes in their durable records. Then emit
+   [drains durable deliveries](recipes.md#drain-ordinary-deliveries) with its own
+   worker ID and restarts [deliveries wait](cycle.md) to catch mail queued during
+   transfer. Delegate workers keep running.
+7. Write the durable brief (core.md P7), run the same final drain and reconcile
+   late changes. Record unapplied IDs, their owners and next actions, plus confirmed
+   relay message IDs. Leave unapplied deliveries unacknowledged. Then emit
    `HANDOFF-DONE <exact keeper token>` and stop work. The keeper checks the
    committed note's freshness, token, native thread and generation before exit.
    Completion needs the successor's verified startup, lease and reconciled work.

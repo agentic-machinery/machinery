@@ -50,14 +50,14 @@ failure. After Codex confirmation, mint the [CTO recall canary](../../thread-rol
 
 ## 4. Identity and inbox
 
-Drain `cto`, `epics` and the durable recipient `claude-cto`. Reconcile both provider
-slots during a transfer. For every registered inbox or tracker invocation set
-`LU_INBOX_WORKER=claude-cto-<own native SessionStart ID>` and use that identity
-as consumer `--worker-id` or tracker actor. Publish lane orders through
-Fleet Comms to their registered slot. Claim, read, reconcile, apply or refuse, record and
-ack each delivery with its fence, even if no work launches. Use
-`docs/runbooks/driver-seat-cli-move.md` § 5. The launcher's watcher owns supervisory
-requests (`docs/runbooks/session-supervisor.md`).
+Set `LU_INBOX_WORKER=claude-cto-<own native SessionStart ID>` for every registered
+inbox or tracker invocation. Use it as consumer `--worker-id` or tracker actor.
+Reconcile the `cto` and `epics` channels and both provider slots during a transfer.
+[Drain ordinary deliveries](recipes.md#drain-ordinary-deliveries) for `claude-cto`
+and each slot you own. Run `fleet_comms deliveries receive`, read the full body,
+apply and record the outcome, then use fenced `deliveries ack` only for applied IDs.
+[Publish and confirm](recipes.md#publish-orders) each lane order or relay by message ID.
+The launcher's watcher owns supervisory requests (`docs/runbooks/session-supervisor.md`).
 
 Use the [inbox recipe](recipes.md#inbox-scope-and-worker-questions) for the epics slot,
 legacy recipients, owner replies and worker questions.
