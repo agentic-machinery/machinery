@@ -188,8 +188,15 @@ def _optional_host_id(row: Mapping[str, Any]) -> str | None:
     return value
 
 
-def _read(source: Path, *, override: bool) -> Any:
-    return _decode(_read_bytes(source, override=override))
+def _read(source: Path, env: Mapping[str, str], *, override: bool) -> Any:
+    content = _read_bytes(source, override=override)
+    # Scratch remains writable after admission. Each reader must verify the bytes it decodes.
+    if (
+        override and env.get(_CODEX_CONTEXT) == str(source)
+        and hashlib.sha256(content).hexdigest() != env.get(_CODEX_DIGEST)
+    ):
+        raise HostContextError("untrusted_context", "Codex hook binding changed since admission")
+    return _decode(content)
 
 
 def _read_bytes(source: Path, *, override: bool) -> bytes:
@@ -239,7 +246,7 @@ def load_host_id() -> str | None:
     """Read the emitter identity without consulting state paths or legacy assertions."""
     source, override = _binding_source(os.environ)
     try:
-        raw = _read(source, override=override)
+        raw = _read(source, os.environ, override=override)
     except HostContextError as exc:
         if exc.code == "missing_context" and not override:
             return None
@@ -277,7 +284,7 @@ def load_config_dir(*, env: Mapping[str, str] | None = None) -> tuple[Path | Non
     if not override and _is_masked_devnull(source):
         return None, False
     try:
-        raw = _read(source, override=override)
+        raw = _read(source, environ, override=override)
     except HostContextError as exc:
         if exc.code == "missing_context" and not override:
             return None, False
@@ -594,7 +601,7 @@ def load_host_context(
         raise HostContextError("invalid_role", "role must be all or state")
     env = os.environ if env is None else env
     source, override = _binding_source(env)
-    raw = _read(source, override=override)
+    raw = _read(source, env, override=override)
     if isinstance(raw, dict) and raw.get("schema") == _SANDBOX_STATE_SCHEMA:
         if role != "state":
             raise HostContextError("invalid_role", "a sandbox context requires an explicit state role binding")
@@ -629,7 +636,7 @@ def project_codex_hook_context(env: dict[str, str]) -> None:
     """Pin a write worker's hook runtime before launch, leaving its shell's host binding alone."""
     source, override = _binding_source(env)
     try:
-        raw = _read(source, override=override)
+        raw = _read(source, env, override=override)
     except HostContextError as exc:
         if exc.code == "missing_context" and not override:
             return  # Unbound development checkout.
@@ -664,14 +671,13 @@ def codex_hook_environment() -> dict[str, str] | None:
     if _CODEX_CONTEXT not in env and _CODEX_DIGEST not in env:
         return None
     source, override = _binding_source(env)
-    live, _ = _load_binding(_read(source, override=override), env, running_python=Path(sys.executable))
-    path = _path(env.pop(_CODEX_CONTEXT, None), _CODEX_CONTEXT)
+    path = _path(env.get(_CODEX_CONTEXT), _CODEX_CONTEXT)
     if path.parent != _path(env.get("LU_TASK_SCRATCH"), "LU_TASK_SCRATCH"):
         raise HostContextError("untrusted_context", "Codex hook binding is outside task scratch")
-    content = _read_bytes(path, override=True)
-    if hashlib.sha256(content).hexdigest() != env.pop(_CODEX_DIGEST, None):
-        raise HostContextError("untrusted_context", "Codex hook binding changed since admission")
-    pinned = _parse(_decode(content))
+    if source == path:
+        return None  # Already re-entered. Keep the path and digest for downstream readers.
+    live, _ = _load_binding(_read(source, env, override=override), env, running_python=Path(sys.executable))
+    pinned = _parse(_read(path, env, override=True))
     if replace(pinned, runtime=live.runtime) != live:
         raise HostContextError("interpreter_binding_mismatch", "Codex hook host binding changed since admission")
     python = str(pinned.runtime.python)
@@ -765,7 +771,7 @@ def load_hook_context(
     """
     env = os.environ
     source, override = _binding_source(env)
-    raw = _read(source, override=override)
+    raw = _read(source, env, override=override)
     running = Path(sys.executable)
     context, registry = _load_binding(raw, env, running_python=None if launcher else running)
     if launcher and running not in {context.runtime.python, *(p.python for p in context.products.values())}:

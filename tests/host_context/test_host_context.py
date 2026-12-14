@@ -2,6 +2,7 @@ import json
 import os
 import shutil
 import subprocess
+import sys
 from pathlib import Path
 
 import pytest
@@ -143,7 +144,7 @@ def test_interpreter_version_mismatch_refused(host_layout):
 
 
 @pytest.mark.usefixtures("configured_roots")
-def test_codex_worker_hooks_do_not_mix_releases_during_pointer_switch(host_layout, tmp_path):
+def test_codex_worker_hooks_do_not_mix_releases_during_pointer_switch(host_layout, tmp_path, monkeypatch):
     """A binding update before the venv switch must not strand an admitted worker or admit a mixed pair."""
     old = host_layout.python.parent.parent
     new = tmp_path / "next"
@@ -208,9 +209,24 @@ def test_codex_worker_hooks_do_not_mix_releases_during_pointer_switch(host_layou
     assert changed.returncode == 2 and "[interpreter_binding_mismatch]" in changed.stderr
     host_layout.data["monitor_url"] = original
     host_layout.write()
-    Path(before["LU_CODEX_HOOK_CONTEXT"]).write_bytes(host_layout.file.read_bytes())
+    # A replacement after the first verification must also be refused by later readers.
+    with monkeypatch.context() as patch:
+        patch.setattr(os, "environ", before)
+        patch.setattr(sys, "executable", str(python))
+        child = host_context.codex_hook_environment()
+    projection = Path(child["LU_HOST_CONTEXT"])
+    data = json.loads(projection.read_bytes())
+    data["monitor_url"] = "http://127.0.0.1:9"
+    projection.write_text(json.dumps(data))
     tampered = hook(before, "printf safe")
     assert tampered.returncode == 2 and "[untrusted_context]" in tampered.stderr
+    shell = subprocess.run(
+        [child["LU_PYTHON"], "-I", "-B", "-m", "lu_machinery.host_context", "shell"],
+        cwd=consumer, env=child, capture_output=True, text=True, timeout=30, check=False,
+    )
+    assert shell.returncode == 2 and "[untrusted_context]" in shell.stderr and not shell.stdout
+    with pytest.raises(host_context.HostContextError, match="changed since admission"):
+        host_context.load_config_dir(env=child)
 
 
 def test_legacy_env_disagreeing_with_file_refused(host_layout, tmp_path, monkeypatch):
