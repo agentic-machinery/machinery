@@ -33,7 +33,35 @@ C0/C1 controls before removing blank or comment lines, including CRLF source.
 The launcher rechecks the bound signature before successor exec;
 source drift or a subsequent wrapper refusal fails without direct-launch
 fallback. A native Codex CTO same-provider successor replays signed package
-launcher arguments. Cross-provider transfers use the CTO keeper.
+launcher arguments. Directed transfers, including same-provider handoffs, use
+the CTO keeper.
+
+### Directed CTO handoff
+
+The keeper sends one `supervisory-wake.v1` request with action `cto-handoff`,
+the current stream and generation, and a 64-character lowercase hexadecimal
+`cto_receipt`. The offline wake planner skips this action. The live watcher
+records consumption under its delivery fence. Consumption alone proves intent.
+
+Before stopping its direct child, the launcher checks the pending transfer,
+current note, thread and stream leases, and the digest-bound keeper's
+`cto-handoff-verify` result for this delivery, receipt and provider PID. The
+keeper must explicitly accept. An idle attached terminal is eligible. A draft,
+active command, human input, pause or missing evidence must hold the switch.
+On a `CTO_ROLLOVER_*` hold, inspect the current request and keeper decision.
+Never infer permission from elapsed time or send a generic restart to recover.
+If the delivery fence or deadline has 30 seconds or less remaining after
+verification, `CTO_ROLLOVER_CLOSE_WINDOW` retains the provider. This reserves
+time for normal termination, Monitor close and acknowledgment. Only a fresh
+verification under a sufficient Fleet window can proceed. A prolonged Monitor
+outage can still prevent closure, so check both the lease and acknowledgment.
+
+The launcher reaps the child, closes its exact lease and acknowledges
+`predecessor-closed`. It never replays the launcher for this action, even if
+acknowledgment fails. Only the keeper starts the selected successor. Verify
+the new lease and confirmed destination separately, targeting 60 seconds
+from acceptance with a maximum of 120 seconds. Check the original inbox
+delivery, task and run identity, and owner wait across the switch.
 
 A CTO started from its non-Git workspace uses the released template
 `lu_machinery/lib/lu-start-cto.workspace.sh`. The host renders it by replacing

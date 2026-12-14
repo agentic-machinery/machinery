@@ -14,13 +14,14 @@ from types import SimpleNamespace
 import pytest
 
 from lu_machinery import session_supervisor
-from lu_machinery.common.repo_root import machinery_path
+from lu_machinery.common.repo_root import machinery_path, machinery_root
 from lu_machinery.hooks import session_start_gate as gate
 from lu_machinery.orchestration import process_identity
 from lu_machinery.orchestration import thread_handoff as th
 from lu_machinery.session_canary import handoff_select
 from lu_machinery.session_streams.hooks import lease_from_environment
 from lu_machinery.session_supervisor.remote import RemoteEpicClient, lease_digest
+from tests.epics_monitor_stub import isolated_monitor_state as isolated_monitor_state
 from tests.host_context.conftest import git
 from tests.launcher_sandbox import launcher_environment
 from tests.orchestration.test_thread_handoff import sample_snapshot
@@ -509,3 +510,270 @@ def test_explicit_packet_selectors_keep_their_namespace(tmp_path, monkeypatch, a
     args = th.build_parser().parse_args(["--repo-root", str(tmp_path), *argv])
     th.apply_lane_slot(args)
     assert args.agent == agent
+
+
+@pytest.fixture
+def cto_predecessor(tmp_path, monkeypatch, capsys, isolated_monitor_state):
+    """Run a real watcher and launcher with a disposable Fleet, Monitor, checkout and idle TTY.
+
+    The caller supplies the producer and, for joint drills, its isolated verifier.
+    The fixture never verifies for it, initiates handoff exit or starts a successor.
+    """
+    import contextlib
+    import hashlib
+    import pty
+    import shutil
+    import signal
+
+    from lu_machinery.fleet_comms.authority import AuthorityService
+    from lu_machinery.host_context import load_host_context
+    from lu_machinery.session_streams.db import SessionStreamDatabase
+    from lu_machinery.session_streams.store import SessionStreamStore
+    from tests.epics_monitor_stub import epics_monitor_stub
+    from tests.host_context.conftest import build_host_layout
+    from tests.wait_helpers import wait_for_line
+
+    def invoke(*args):
+        rc = th.main(list(args))
+        output = capsys.readouterr()
+        assert rc == 0, output
+        return json.loads(output.out)
+
+    layout = build_host_layout(tmp_path)
+    # Fleet writes require a physical install. Replace the fixture's source link
+    # inside its disposable runtime only, preserving the release identity check.
+    package, = (layout.python.parents[1] / "lib").glob("python*/site-packages/lu_machinery")
+    assert package.is_symlink() and package.resolve() == machinery_root().resolve()
+    package.unlink()
+    shutil.copytree(machinery_root(), package, ignore=shutil.ignore_patterns("__pycache__", "*.pyc"))
+    root = Path(layout.data["state_root"])
+    primary = Path(layout.data["repos"]["machinery"])
+    git(primary, "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid",
+        "commit", "--allow-empty", "-m", "primary")
+    stream = th.cto_rollover_stream()
+    thread = "01234567-1234-1234-1234-123456789abc"
+    capsule = root / ".agent/session-capsules" / stream.replace(":", "-") / "session.json"
+    capsule.parent.mkdir(mode=0o700, parents=True)
+    note = root / "note"
+    cli = root / "driver-state"
+    cli.write_text(
+        "#!/bin/sh\ncase $1 in\n"
+        f"list) echo '['; cat {shlex.quote(str(note))}; echo ']' ;;\n"
+        f"show) cat {shlex.quote(str(note))} ;;\n*) exit 2 ;;\nesac\n"
+    )
+    cli.chmod(0o700)
+    sessions = SessionStreamStore(SessionStreamDatabase(root / "streams.sqlite3"))
+    with contextlib.ExitStack() as stack:
+        base = stack.enter_context(epics_monitor_stub(sessions))
+        layout.data["monitor_url"] = base
+        remote = RemoteEpicClient(base=base)
+        fleet = root / "batch_state" / "fleet-comms" / "v1"
+        service = stack.enter_context(AuthorityService(root=fleet))
+        master, slave = pty.openpty()
+        stack.callback(os.close, master)
+        stack.callback(os.close, slave)
+
+        def start(source, target, *, verifier=None):
+            slot, harness = th.CTO_ROLLOVER_SLOTS[source]
+            if verifier is not None:
+                assert verifier.resolve().is_relative_to(tmp_path.resolve())
+                layout.data["private_tools"]["cto-handoff-verify"] = {
+                    "path": str(verifier), "sha256": hashlib.sha256(verifier.read_bytes()).hexdigest(),
+                }
+            layout.write()
+            note.write_text(json.dumps(dict(
+                id="C-123", created_utc="2026-11-02T20:22:30Z", lane="cto", kind="handoff_note", status="active",
+                statement=f"Handoff token: keeper-123\nPredecessor thread: {thread}\nStream generation: 1\n"
+                f"Destination provider: {target}\n",
+            )))
+            env = launcher_environment(
+                layout.env, tmp_path=tmp_path, LU_PYTHON=str(layout.python), LU_STATE_ROOT=str(root),
+                LU_PRIMARY_REPO_ROOT=str(primary), LU_PRODUCT_ROOT=layout.data["repos"]["public"],
+                FLEET_COMMS_ROOT=str(fleet), LU_DRIVER_STATE_CLI=str(cli), LU_MONITOR_LOOPBACK=base,
+                DELEGATE_MONITOR_API=base, LU_MONITOR_HOST_ID="fixture-host",
+                SESSION_EPIC="epics", SESSION_SEAT="cto", LC_SESSION_ROOT=str(primary),
+                LEARN_UKRAINIAN_SESSION_ID=thread, SESSION_HANDOFF_AGENT=slot,
+                SESSION_SUPERVISOR_CAPSULE_PATH=str(capsule), SESSION_STREAM_ID=stream,
+                SESSION_STREAM_SESSION_ID="fixture", SESSION_STREAM_LEASE_ID="lease-1",
+                SESSION_STREAM_GENERATION="1", SESSION_STREAM_FENCING_TOKEN="1", SESSION_STREAM_AGENT=source,
+                SESSION_STREAM_HARNESS=harness, SESSION_STREAM_INSTANCE_ID="instance-1",
+                SESSION_STREAM_TASK_ID=f"launcher-{source}-cto",
+            )
+            for name in ("LU_TASKS_DIR", "LU_GITHUB_CACHE_DIR"):
+                del env[name]
+            if source == "codex":
+                env["CODEX_SESSION"] = "1"
+            load_host_context(env=env)
+            monkeypatch.setattr(th, "gather_snapshot", lambda root, _url: {**sample_snapshot(root), "git": th.gather_git_state(root)})
+            monkeypatch.setattr(th, "primary_root", lambda: primary)
+            monkeypatch.setattr(th, "shared_state_root", lambda: root)
+            for name in ("LEARN_UKRAINIAN_DISPATCH_TASK_ID", "LU_WRITE_BOUNDARY_BROKER"):
+                monkeypatch.delenv(name, raising=False)
+            for name, value in env.items():
+                if name.startswith("SESSION_") or name in {
+                    "LC_SESSION_ROOT", "LU_MONITOR_LOOPBACK", "LU_DRIVER_STATE_CLI", "LU_MONITOR_HOST_ID",
+                    "CODEX_SESSION", "LU_STATE_ROOT", "LEARN_UKRAINIAN_SESSION_ID",
+                }:
+                    monkeypatch.setenv(name, value)
+            child = root / "provider.py"
+            child.write_text(
+                "import os, signal, sys\nfrom pathlib import Path\n"
+                "assert sys.stdin.isatty()\n"
+                "def stopped(*_):\n    Path('stopped').touch()\n    sys.exit(0)\n"
+                "signal.signal(signal.SIGTERM, stopped)\n"
+                "Path('child').write_text(str(os.getpid()) + '\\n')\nsignal.pause()\n"
+            )
+            script = f"""
+set -euo pipefail
+source {shlex.quote(str(package / "lib/launcher_core.sh"))}
+source {shlex.quote(str(package / "lib/session_supervisor.sh"))}
+LC_ROOT=$PWD LC_MODE=driver LC_DRY_RUN=0 LC_PROVIDER={source} LC_CODEX_CTO={int(source == "codex")} LC_DRIVER_LEASE_CLAIMED=1
+LC_DRIVER_ORIGINAL_ARGS=(--here)
+export SESSION_STREAM_PROCESS_ID=$$
+launcher_exec_command "$1" "$2"
+"""
+            proc = subprocess.Popen(
+                ["bash", "-c", script, f"start-{source}-cto.sh", sys.executable, str(child)],
+                cwd=root, env=env, stdin=slave, start_new_session=True,
+                text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            )
+
+            def cleanup():
+                if proc.poll() is None:
+                    with contextlib.suppress(ProcessLookupError):
+                        os.killpg(proc.pid, signal.SIGKILL)
+                proc.communicate(timeout=5)
+
+            stack.callback(cleanup)
+            env["SESSION_STREAM_PROCESS_ID"] = str(proc.pid)
+            monkeypatch.setenv("SESSION_STREAM_PROCESS_ID", str(proc.pid))
+            capsule.write_text(json.dumps(dict(
+                launcher=f"start-{source}-cto.sh", session_id="fixture", lease_id="lease-1",
+                process_id=proc.pid, native_session_id=thread,
+            )))
+            expected = lease_from_environment()
+            lease, _ = remote.claim(stream_id=stream, holder=expected.holder, lineage_id="fixture",
+                                    session_id=expected.session_id, lease_id=expected.lease_id)
+            assert lease_digest(lease) == lease_digest(expected)
+            th.write_json_atomic(root / th.default_thread_lease_path(slot), {
+                "state": "held", "owner_thread_id": thread, "agent": slot, "generation": 1,
+            })
+            prepared = invoke("prepare", "--agent", slot, "--active-thread-id", thread,
+                              "--cto-target", target, "--cto-note", "C-123")
+            receipt = invoke("detect", "--agent", f"{target}-epics", "--stream", stream,
+                             "--cto-target", target)["cto_receipt"]
+            def check_launcher():
+                assert proc.poll() is None, proc.communicate(timeout=5)
+                return False
+
+            pid = int(wait_for_line(root / "child", timeout=10, stop_if=check_launcher))
+            assert proc.poll() is None, proc.communicate(timeout=5)
+            return SimpleNamespace(
+                proc=proc, provider_pid=pid, tty=master, root=root, service=service, lease=lease, remote=remote, env=env,
+                prepared=prepared, receipt=receipt, invoke=invoke, capsule=capsule, thread=thread, note=note,
+            )
+
+        yield start
+
+
+@pytest.mark.parametrize("source,target", [("codex", "claude"), ("claude", "codex")])
+def test_invalid_directed_receipt_cannot_stop_an_attached_provider(cto_predecessor, source, target, tmp_path):
+    """A malformed request must leave the exact predecessor live and ordinary mail untouched."""
+    from tests.wait_helpers import wait_until
+
+    verifier = tmp_path / "must-not-run"
+    verifier.write_text("#!/bin/sh\ntouch " + shlex.quote(str(tmp_path / "queried")) + "\nexit 1\n")
+    verifier.chmod(0o700)
+    case = cto_predecessor(source, target, verifier=verifier)
+    stream = case.lease.stream_id
+    service = case.service
+    inbox, = service.publish_message(
+        sender="fixture", recipients=("claude-cto",), body="HANDOFF-DONE keeper-123",
+        correlation_id="ordinary", idempotency_key="ordinary",
+    ).delivery_ids
+    pending = service.get_delivery(inbox)
+    event = dict(
+        sender="cto-keeper", recipient=f"supervisor:{stream}", correlation_id="fixture", idempotency_key="fixture",
+        body=json.dumps(dict(schema="supervisory-wake.v1", action="cto-handoff", generation=1,
+                             stream_id=stream, cto_receipt=case.receipt[:-1])),
+    )
+    did, = service.enqueue_supervisory_request(**event).delivery_ids
+    assert service.enqueue_supervisory_request(**event).delivery_ids == (did,)
+
+    def refused():
+        assert case.proc.poll() is None, case.proc.communicate(timeout=5)
+        return service.supervisory_delivery_status(did) == "refused"
+
+    wait_until(refused, timeout=30, message="malformed receipt refusal")
+    assert not (tmp_path / "queried").exists()
+    assert service.get_delivery(inbox) == pending
+    current = case.remote.stream(stream)["lease"]
+    assert current["state"] == "active" and current["lease_digest"] == lease_digest(case.lease)
+    assert not (case.root / "stopped").exists()
+    assert th.load_state(case.root / case.prepared["state_file"])["replacement"]["status"] == "pending_start"
+
+
+@pytest.mark.parametrize("source,target", [
+    ("codex", "claude"), ("claude", "codex"), ("codex", "codex"), ("claude", "claude"),
+])
+def test_directed_exit_reaps_without_generic_replay(cto_predecessor, source, target, tmp_path):
+    """Ready and held-then-accepted exits must acknowledge without replay, even on the same provider."""
+    from lu_machinery.ai_agent_bridge._inbox_watch import supervisory_launch_plan
+
+    verifier = tmp_path / "verifier"
+    verifier.write_text(
+        f"#!{sys.executable}\nimport sys, json\nfrom pathlib import Path\n"
+        "verb, d, delivery, r, receipt, p, pid = sys.argv[1:]\n"
+        "assert (verb, d, r, p) == ('cto-handoff-verify', '--delivery-id', '--cto-receipt', '--provider-pid')\n"
+        "assert pid == Path('child').read_text().strip()\n"
+        f"if {source == target} and not Path('held').exists():\n"
+        "    Path('held').write_text(delivery)\n    sys.exit(3)\n"
+        "print(json.dumps(dict(accepted=True, delivery_id=delivery, cto_receipt=receipt, provider_pid=int(pid))))\n"
+    )
+    verifier.chmod(0o700)
+    case = cto_predecessor(source, target, verifier=verifier)
+    stream = case.lease.stream_id
+    did, = case.service.enqueue_supervisory_request(
+        sender="cto-keeper", recipient=f"supervisor:{stream}", correlation_id="fixture", idempotency_key="fixture",
+        body=json.dumps(dict(schema="supervisory-wake.v1", action="cto-handoff", generation=1,
+                             stream_id=stream, cto_receipt=case.receipt)),
+    ).delivery_ids
+    assert supervisory_launch_plan(case.service, None, did, stream) is None
+    stdout, stderr = case.proc.communicate(timeout=55)
+    assert case.proc.returncode == 0, (stdout, stderr)
+    if source == target:
+        assert (case.root / "held").read_text() == did
+        assert "CTO_ROLLOVER_VERIFIER_REFUSED" in stderr
+    assert (case.root / "stopped").exists()
+    assert case.remote.stream(stream)["lease"]["state"] == "released"
+    assert case.service.supervisory_delivery_status(did) == "acted_on"
+    assert th.load_state(case.root / case.prepared["state_file"])["replacement"]["status"] == "pending_start"
+
+
+def test_delayed_acceptance_cannot_outlive_the_handoff_note(cto_predecessor, tmp_path):
+    """A note changed while the verifier was running must hold even with an exact positive reply."""
+    import selectors
+
+    verifier = tmp_path / "changing-note"
+    verifier.write_text(
+        f"#!{sys.executable}\nimport json, sys\nfrom pathlib import Path\n"
+        "note = Path('note')\nrecord = json.loads(note.read_text())\n"
+        "record['statement'] += 'Changed during verification\\n'\nnote.write_text(json.dumps(record))\n"
+        "print(json.dumps(dict(accepted=True, delivery_id=sys.argv[3], cto_receipt=sys.argv[5],"
+        " provider_pid=int(sys.argv[7]))))\n"
+    )
+    verifier.chmod(0o700)
+    case = cto_predecessor("codex", "codex", verifier=verifier)
+    stream = case.lease.stream_id
+    did, = case.service.enqueue_supervisory_request(
+        sender="cto-keeper", recipient=f"supervisor:{stream}", correlation_id="delay", idempotency_key="delay",
+        body=json.dumps(dict(schema="supervisory-wake.v1", action="cto-handoff", generation=1,
+                             stream_id=stream, cto_receipt=case.receipt)),
+    ).delivery_ids
+    with selectors.DefaultSelector() as selector:
+        selector.register(case.proc.stderr, selectors.EVENT_READ)
+        assert selector.select(timeout=35), "launcher never reported a hold"
+        assert "CTO_ROLLOVER_NOTE_CHANGED" in case.proc.stderr.readline()
+    assert case.proc.poll() is None and not (case.root / "stopped").exists()
+    assert case.service.supervisory_delivery_status(did) == "live_driver_consumed"
+    assert case.remote.stream(stream)["lease"]["state"] == "active"

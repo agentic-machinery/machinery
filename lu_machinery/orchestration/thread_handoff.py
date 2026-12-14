@@ -4826,6 +4826,33 @@ def _check_cto_note(transfer: dict[str, Any]) -> None:
         raise ValueError("CTO_ROLLOVER_NOTE_CHANGED")
 
 
+def require_cto_predecessor(lease: Lease, receipt: str) -> None:
+    """Only an unbound, current transfer from this launcher may reach the keeper."""
+    repo_root, state_root = _resolve_cto_roots(None)
+    candidates = _pending_cto_rollovers(state_root)
+    if len(candidates) != 1:
+        raise ValueError("CTO_ROLLOVER_AMBIGUOUS" if candidates else "CTO_ROLLOVER_NOT_PENDING")
+    source, _, replacement, fingerprint = candidates[0]
+    transfer = replacement["cto_transfer"]
+    if fingerprint != receipt:
+        raise ValueError("CTO_ROLLOVER_RECEIPT_MISMATCH")
+    if (
+        replacement["status"] != "pending_start" or "cto_cancellation" in replacement
+        or any(replacement.get(key) is not None for key in ("thread_id", "resumed_thread_id", "cto_destination"))
+        or replacement["identity"]["replacement_task_id"] is not None
+        or CTO_ROLLOVER_SLOTS.get(lease.holder.agent) != (source, lease.holder.harness)
+        or transfer["source_generation"] != lease.generation
+        or transfer["source_lease_digest"] != lease_digest(lease)
+    ):
+        raise ValueError("CTO_ROLLOVER_SOURCE_INVALID")
+    _check_cto_note(transfer)
+    require_checkout_continuity(replacement, repo_root)
+    require_durable_handoff(replacement, state_root)
+    _require_cto_thread_lease(state_root, source, transfer["predecessor_thread_id"])
+    if _current_cto_stream_lease(lease.holder.harness) != lease:
+        raise ValueError("CTO_ROLLOVER_SOURCE_LEASE_CHANGED")
+
+
 def _detect_cto_transfer(args: argparse.Namespace, state_root: Path) -> int | None:
     try:
         slot, _ = CTO_ROLLOVER_SLOTS[args.cto_target]

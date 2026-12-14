@@ -1420,9 +1420,17 @@ launcher_exec_command() {
         if [ "$wake_rc" -eq 0 ] && ! session_supervisor_preflight_successor; then
           # A refused successor must leave the provider and lease alive. Resume
           # inbox supervision so a later wake can retry after the CLI is fixed.
+          local LC_CTO_HANDOFF_HELD=0
+          if [[ "$LC_SUPERVISORY_DELIVERY" == cto-handoff:* ]]; then
+            LC_CTO_HANDOFF_HELD=1
+          fi
           LC_SUPERVISORY_DELIVERY=""
           session_supervisor_stop_inbox_watch
-          if session_supervisor_start_inbox_watch; then
+          if LC_CTO_HANDOFF_HELD="$LC_CTO_HANDOFF_HELD" session_supervisor_start_inbox_watch; then
+            continue
+          fi
+          if [ "$LC_CTO_HANDOFF_HELD" = 1 ]; then
+            echo "Error: CTO_ROLLOVER_WATCH_UNAVAILABLE, predecessor retained." >&2
             continue
           fi
           wake_rc=1
@@ -1475,6 +1483,11 @@ launcher_exec_command() {
     return "$close_rc"
   fi
   if [ "$close_rc" -eq 0 ] && [ -n "${LC_SUPERVISORY_DELIVERY:-}" ]; then
+    if [[ "$LC_SUPERVISORY_DELIVERY" == cto-handoff:* ]]; then
+      # Only the keeper may launch this destination, even if acknowledgment fails.
+      session_supervisor_cto_handoff closed
+      return $?
+    fi
     session_supervisor_exec_successor
     return 1
   fi

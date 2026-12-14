@@ -182,3 +182,101 @@ def test_monitor_server_failure_is_retryable_without_remote_diagnostics(http_err
     with pytest.raises(RemoteUnavailableError) as error:
         RemoteEpicClient(opener=opener).health()
     assert str(error.value) == "Monitor API temporarily unavailable (503)"
+
+
+@pytest.mark.parametrize("damage", [
+    "missing", "declined", "receipt", "delivery", "pid", "float", "duplicate", "malformed", "timeout", "failure",
+])
+def test_keeper_must_attest_exact_current_handoff(damage, monkeypatch, tmp_path):
+    """False, ambiguous, stale and late replies never release the predecessor."""
+    import json
+    import subprocess
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+
+    from lu_machinery import host_context
+
+    request = _inbox_watch.SupervisoryRequest("delivery-a", "epic:1", "cto-handoff", 1, "a" * 64)
+    reply = dict(accepted=True, delivery_id=request.delivery_id, cto_receipt=request.cto_receipt, provider_pid=23)
+    reply.update({
+        "declined": {"accepted": 1}, "receipt": {"cto_receipt": "b" * 64}, "delivery": {"delivery_id": "other"},
+        "pid": {"provider_pid": 25}, "float": {"provider_pid": 23.0},
+    }.get(damage, {}))
+    output = json.dumps(reply)
+    if damage == "duplicate":
+        output = '{"accepted":false,' + output[1:]
+    if damage == "malformed":
+        output = "[]"
+    context = Mock(spec=host_context.HostContext)
+    context.private_tools = {} if damage == "missing" else {
+        "cto-handoff-verify": SimpleNamespace(path=tmp_path / "verifier"),
+    }
+    monkeypatch.setattr(host_context, "load_host_context", lambda: context)
+    run = Mock(return_value=subprocess.CompletedProcess([], int(damage == "failure"), stdout=output.encode()))
+    if damage == "timeout":
+        run.side_effect = subprocess.TimeoutExpired("verifier", 10)
+    monkeypatch.setattr(subprocess, "run", run)
+    with pytest.raises(ValueError):
+        _inbox_watch.verify_keeper_acceptance(request, 23)
+    assert run.call_count == int(damage != "missing")
+
+
+@pytest.mark.parametrize("short_window", ["claim", "deadline"])
+def test_held_handoff_cannot_spend_the_close_window(short_window, monkeypatch, tmp_path, capsys):
+    """Late acceptance must not stop a provider whose fenced close can no longer be acknowledged."""
+    import json
+    import os
+    from datetime import UTC, datetime, timedelta
+    from types import SimpleNamespace
+
+    from lu_machinery.fleet_comms import authority
+    from lu_machinery.orchestration import thread_handoff
+    from lu_machinery.session_streams import hooks
+
+    stream = thread_handoff.cto_rollover_stream()
+    lease = SimpleNamespace(stream_id=stream, generation=1, session_id="source",
+                            holder=SimpleNamespace(process_id=os.getppid()))
+    monkeypatch.setattr(hooks, "lease_from_environment", lambda: lease)
+    monkeypatch.setattr(thread_handoff, "require_cto_predecessor", lambda *_: None)
+    root = tmp_path / "fleet"
+    authority_service = authority.AuthorityService
+    with authority.AuthorityService(root=root) as service:
+        monkeypatch.setattr(authority, "AuthorityService", lambda: authority_service(store=service.store))
+        recipient, worker = f"supervisor:{stream}", "supervisor:source"
+        now = datetime.now(UTC).replace(microsecond=0)
+        deadline = (now + timedelta(seconds=70 if short_window == "deadline" else 180)).isoformat()
+        did, = service.enqueue_supervisory_request(
+            sender="cto-keeper", recipient=recipient, correlation_id="held", idempotency_key="held",
+            body=json.dumps(dict(schema="supervisory-wake.v1", action="cto-handoff", generation=1,
+                                 stream_id=stream, cto_receipt="a" * 64)), deadline_at=deadline,
+        ).delivery_ids
+        held = service.claim_next_delivery(recipient, worker, lease_seconds=60 if short_window == "claim" else 180,
+                                           now=now.isoformat())
+        service.record_supervisory_consumption(did, worker_id=worker, fence_token=held.fence_token,
+                                               driver_generation="source", now=now.isoformat())
+        wake = f"cto-handoff:{did}:{held.fence_token}"
+        with patch.object(_inbox_watch, "verify_keeper_acceptance", side_effect=[ValueError("hold"), None]), \
+                patch.object(_inbox_watch, "datetime") as clock:
+            clock.now.return_value = now
+            assert _inbox_watch.launcher_cto_handoff("verify", wake, str(os.getpid())) == 3
+            capsys.readouterr()
+            clock.now.return_value = now + timedelta(seconds=50)
+            assert _inbox_watch.launcher_cto_handoff("verify", wake, str(os.getpid())) == 3
+            assert "CTO_ROLLOVER_CLOSE_WINDOW" in capsys.readouterr().err
+        assert service.supervisory_delivery_status(did) == "live_driver_consumed"
+
+
+def test_directed_authority_failure_keeps_original_action_without_rereading_queue(capsys):
+    """Lost authority after a directed read must not fall through to stop on watcher failure."""
+    from unittest.mock import Mock
+
+    service, supervisor, lease = Mock(), Mock(), Mock()
+    request = _inbox_watch.SupervisoryRequest("delivery-a", "epic:1", "cto-handoff", 1, "a" * 64)
+    supervisor.build_capsule.side_effect = KeyError("unreadable evidence")
+    with (
+        patch.object(_inbox_watch, "pending_supervisory_delivery", side_effect=[Mock(), OSError("queue lost")]),
+        patch.object(_inbox_watch, "read_supervisory_request", return_value=request),
+    ):
+        assert _inbox_watch.consume_supervisory_event(service, supervisor, lease) is None
+    assert "CTO_ROLLOVER_AUTHORITY_UNVERIFIED" in capsys.readouterr().err
+    service.claim_next_delivery.assert_not_called()
