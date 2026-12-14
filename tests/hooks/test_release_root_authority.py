@@ -6,11 +6,15 @@ import json
 import os
 import shlex
 import shutil
+import socket
 import sqlite3
 import subprocess
 import sys
 from contextlib import closing
+from dataclasses import replace
+from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
+from threading import Event, Thread
 
 import pytest
 
@@ -643,6 +647,120 @@ def _run_code_hook(hooks, product, tmp_path, name, binding_env):
         assert release_log.exists(), (
             f"the release was never imported: rc={result.returncode} {result.stderr}"
         )
+
+
+@pytest.mark.parametrize(("mode", "event"), [
+    ("pre-tool-use", "PreToolUse"), ("user-prompt-submit", "UserPromptSubmit"),
+])
+def test_codex_cto_outage_cannot_mask_fencing_or_reuse_past_success(release, product, binding, tmp_path, mode, event):
+    """Transport failure, stale authority and recovery must be distinguished on each fresh hook invocation."""
+    from lu_machinery.fleet_comms.authority import AuthorityService
+    from lu_machinery.orchestration.issue_stream_audit import load_registry
+    from lu_machinery.session_streams.hooks import lease_from_environment
+    from lu_machinery.session_supervisor.remote import lease_digest
+
+    stream = f"epic:{load_registry()['epics'][0]}"
+    native = "01234567-1234-1234-1234-123456789abc"
+    state = Path(binding.data["state_root"])
+    capsule = state / ".agent/session-capsules" / stream.replace(":", "-") / "session.json"
+    capsule.parent.mkdir(mode=0o700, parents=True)
+    original = json.dumps({
+        "launcher": "start-codex-cto.sh", "native_session_id": native, "process_id": 1,
+        "lease_id": "fixture-lease", "session_id": "fixture-session",
+    })
+    capsule.write_text(original)
+    env = dict(
+        binding.env, PATH=os.environ["PATH"], HOME=str(tmp_path), LC_SESSION_ROOT=str(product),
+        CODEX_SESSION="1", SESSION_SEAT="cto", SESSION_EPIC="epics", SESSION_SUPERVISOR_CAPSULE_PATH=str(capsule),
+        SESSION_STREAM_ID=stream, SESSION_STREAM_AGENT="codex", SESSION_STREAM_HARNESS="codex-cli",
+        SESSION_STREAM_INSTANCE_ID="fixture-instance", SESSION_STREAM_TASK_ID="launcher-codex-cto",
+        SESSION_STREAM_SESSION_ID="fixture-session", SESSION_STREAM_LEASE_ID="fixture-lease",
+        SESSION_STREAM_GENERATION="1", SESSION_STREAM_FENCING_TOKEN="1", SESSION_STREAM_PROCESS_ID="1",
+    )
+    lease = lease_from_environment(env)
+    current = {
+        "stream_id": stream, "state": "active", "lease_digest": lease_digest(lease),
+        "expires_at": "2099-12-31T12:00:00Z",
+    }
+    stale = {**current, "lease_digest": lease_digest(replace(lease, generation=2))}
+    requests = []
+    unblock = Event()
+
+    class Monitor(BaseHTTPRequestHandler):
+        def parse_request(self):
+            if not super().parse_request():
+                return False
+            requests.append((self.command, self.path))
+            return True
+
+        def do_GET(self):
+            if status == "timeout":
+                unblock.wait(12)  # Hold the reply until the real hook deadline ends the client.
+                return
+            self.send_response(status)
+            self.end_headers()
+            self.wfile.write(response)
+
+    with (
+        HTTPServer(("127.0.0.1", 0), Monitor) as server,
+        socket.socket() as offline,
+        AuthorityService(root=state / "batch_state/fleet-comms/v1"),
+    ):
+        offline.bind(("127.0.0.1", 0))  # Reserve a port without listening.
+        thread = Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            other_native = "01234567-1234-1234-1234-123456789abd"
+            for session, status, body, expected, code in (
+                (native, 200, {"lease": current}, None, None),
+                ("invalid", 200, {}, "operator", "cto-codex-hook-identity-invalid"),
+                (other_native, 200, {"lease": current}, "operator", "cto-codex-native-id-unbound"),
+                (native, 200, {"lease": stale}, "operator", "cto-codex-hook-lease-unverified"),
+                (native, 403, {"detail": "private-detail"}, "operator", "cto-codex-hook-lease-unverified"),
+                (native, 504, {}, "temporarily unavailable", "cto-codex-hook-monitor-unavailable"),
+                (native, 409, {"detail": "LEASE LOST"}, "operator", "cto-codex-hook-lease-unverified"),
+                (native, "offline", {}, "temporarily unavailable", "cto-codex-hook-monitor-unavailable"),
+                (native, 200, {}, "operator", "cto-codex-hook-lease-unverified"),
+                (native, "timeout", {}, "timed out", None),
+                (native, 200, {"lease": current}, None, None),
+            ):
+                response = json.dumps(body).encode()
+                port = offline.getsockname()[1] if status == "offline" else server.server_port
+                url = f"http://127.0.0.1:{port}"
+                binding.data["monitor_url"] = url
+                binding.write()
+                payload = {
+                    "session_id": session, "hook_event_name": event,
+                    "model": "gpt-6.3-astra", "cwd": str(product), "tool_name": "Read", "prompt": "status",
+                }
+                requests.clear()
+                result = subprocess.run(
+                    ["bash", str(release / "lu_machinery/agent_runtime/codex_hook_entry.sh"), mode],
+                    cwd=product, env={**env, "LU_MONITOR_LOOPBACK": url}, input=json.dumps(payload),
+                    capture_output=True, text=True, timeout=9, check=False,
+                )
+                if status == "timeout":
+                    unblock.set()
+                reads = [] if session == "invalid" or status == "offline" else [("GET", f"/api/epics/v1/{stream}?limit=1")]
+                assert requests == reads, (status, result.stderr)
+                assert capsule.read_text() == original
+                assert result.stdout == ""
+                if expected is None:
+                    assert result.returncode == 0, result.stderr
+                    continue
+                assert result.returncode == 2 and "CTO_CODEX_HOOK_REFUSED" in result.stderr
+                assert expected in result.stderr, (status, result.stderr)
+                if code:
+                    assert result.stderr.splitlines()[0] == code
+                if expected != "operator":
+                    assert "fresh check" in result.stderr
+                for private in (native, other_native, lease.lease_id, lease.session_id, current["lease_digest"],
+                                stale["lease_digest"], "private-detail", url, str(tmp_path)):
+                    assert private not in result.stderr
+        finally:
+            unblock.set()
+            server.shutdown()
+            thread.join(timeout=5)
 
 
 @pytest.mark.parametrize("checkout", ["primary", "linked-worktree"])
