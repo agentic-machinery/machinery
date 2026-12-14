@@ -28,6 +28,17 @@ def test_monitor_roots_rejects_project_root_symlink_loop(tmp_path: Path) -> None
         replace(roots, project_root=loop)
 
 
+def test_monitor_roots_rejects_tasks_dir_symlink_loop(tmp_path: Path) -> None:
+    """A looping tasks directory must fail closed, not resolve silently on Python 3.13+."""
+    roots = fixture_context(tmp_path).roots
+    batch_state = tmp_path / "looping-batch-state"
+    batch_state.mkdir()
+    (batch_state / "tasks").symlink_to("tasks")
+
+    with pytest.raises(RuntimeError, match="Symlink loop"):
+        replace(roots, batch_state_dir=batch_state)
+
+
 def test_ttl_key_uses_project_root_canonicalized_at_context_setup(tmp_path: Path) -> None:
     """Resolving the root again makes a live context's cache key change when its alias disappears."""
     project = tmp_path / "project"
