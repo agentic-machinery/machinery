@@ -33,12 +33,25 @@ cto_start_rollover() {
     || { echo CTO_PROVIDER_PREFLIGHT_UNAVAILABLE >&2; return 4; }
   preflight=$(env -u SESSION_STREAM_ID timeout --foreground -k 2s 10s "$start_python" -I "$@" \
     -m lu_machinery.orchestration.thread_handoff detect --agent "$provider-epics" \
-    --cto-target "$provider" --format json) || { echo CTO_PROVIDER_PREFLIGHT_REFUSED >&2; return 4; }
+    --cto-target "$provider" --format json 2>/dev/null) || {
+    # Only detect's blocked exit and exact two-field response identify a pending handoff.
+    # Stream the fields so duplicate keys cannot overwrite a conflicting status.
+    if [ "$?" = 2 ] && jq --stream -es '
+      length == 3 and (.[0:2] | sort) == [
+        [["error_code"], "CTO_ROLLOVER_WRONG_DESTINATION"], [["status"], "blocked"]
+      ]' <<< "$preflight" >/dev/null 2>&1; then
+      local destination=Claude
+      if [ "$provider" = claude ]; then destination=Codex; fi
+      printf 'CTO_ROLLOVER_WRONG_DESTINATION: A CTO handoff to %s is pending. Complete that designated handoff first.\n' "$destination" >&2
+    fi
+    echo CTO_PROVIDER_PREFLIGHT_REFUSED >&2
+    return 4
+  }
   jq -er --arg provider "$provider" '
     if .status == "directed" and (.cto_receipt | type == "string" and test("^[0-9a-f]{64}$")) then .cto_receipt
     elif .status == "none" or ($provider == "claude" and (.status == "pending_start" or .status == "resumed")) then "none"
     else error("CTO_PROVIDER_PREFLIGHT_REFUSED")
-    end' <<< "$preflight" || { echo CTO_PROVIDER_PREFLIGHT_REFUSED >&2; return 4; }
+    end' <<< "$preflight" 2>/dev/null || { echo CTO_PROVIDER_PREFLIGHT_REFUSED >&2; return 4; }
 }
 
 cto_start_saved_account() {

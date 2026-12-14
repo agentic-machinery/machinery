@@ -79,6 +79,7 @@ _CTO_CHECKOUT_TEMPLATE = "44dedafd91b354e31b9fcd8a4948518b57dc9f41cce9f34fd02e5c
 _CTO_WORKSPACE_TEMPLATE = "e64182413ab76da9e542aac358f4bc1eb5d9e6f3d15fea325c6a64b1e403157c"
 _CTO_PROVIDER_WORKSPACE_TEMPLATE = "01cd12e8314b4ab25a71da18f3e0a3a449bc1941d0b0e010e587eab1c6c783d2"
 _CTO_START_PROBE_TEMPLATE = "27b891cefeee6f18b670c9af81d1f26834d14c211765c321b16caf4a6c4f718f"
+_CTO_HANDOFF_REASON_TEMPLATE = "b7cb9a007c424ff5b10f7bfa76b200ada6eff192389fd885910512eeb6f48db8"
 _CTO_PACKAGE_WRAPPER = Path(__file__).resolve().parents[1] / "start-claude-cto.sh"
 _CODEX_CTO_PACKAGE_WRAPPER = _CTO_PACKAGE_WRAPPER.with_name("start-codex-cto.sh")
 _MAX_CTO_ROLE_BYTES = 16_384
@@ -155,7 +156,7 @@ def cto_start_policy(wrapper: Path) -> dict[str, str]:
     if len(source) > _MAX_CTO_WRAPPER_BYTES:
         raise ValueError("workspace template exceeds its read bound")
     template, policy = _parse_cto_wrapper(source)
-    if template not in {_CTO_PROVIDER_WORKSPACE_TEMPLATE, _CTO_START_PROBE_TEMPLATE}:
+    if template not in {_CTO_PROVIDER_WORKSPACE_TEMPLATE, _CTO_START_PROBE_TEMPLATE, _CTO_HANDOFF_REASON_TEMPLATE}:
         raise ValueError("unsupported provider-aware workspace template")
     return policy
 
@@ -174,7 +175,8 @@ def cto_wrapper_signature(wrapper: Path, root: Path, entrypoint: Path, args: lis
         template, policy = _parse_cto_wrapper(source)
         workspace = os.environ.get("LC_WORKSPACE_ROOT", "")
         allowed_templates = (
-            {_CTO_WORKSPACE_TEMPLATE, _CTO_PROVIDER_WORKSPACE_TEMPLATE, _CTO_START_PROBE_TEMPLATE}
+            {_CTO_WORKSPACE_TEMPLATE, _CTO_PROVIDER_WORKSPACE_TEMPLATE, _CTO_START_PROBE_TEMPLATE,
+             _CTO_HANDOFF_REASON_TEMPLATE}
             if workspace else {_CTO_CHECKOUT_TEMPLATE}
         )
         if template not in allowed_templates:
@@ -200,7 +202,7 @@ def cto_wrapper_signature(wrapper: Path, root: Path, entrypoint: Path, args: lis
                 or (not native_codex and entrypoint != _CTO_PACKAGE_WRAPPER)
             ):
                 raise ValueError("unsupported workspace intent")
-            if template in {_CTO_PROVIDER_WORKSPACE_TEMPLATE, _CTO_START_PROBE_TEMPLATE}:
+            if template in {_CTO_PROVIDER_WORKSPACE_TEMPLATE, _CTO_START_PROBE_TEMPLATE, _CTO_HANDOFF_REASON_TEMPLATE}:
                 from lu_machinery.agent_runtime.codex_accounts import CODEX_SUBSCRIPTION_ACCOUNTS
 
                 if (
