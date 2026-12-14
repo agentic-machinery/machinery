@@ -175,6 +175,45 @@ def _observation(
     }
 
 
+@pytest.mark.parametrize("pr_state", ["OPEN", "MERGED"])
+@pytest.mark.parametrize("reaped", [False, True])
+@pytest.mark.parametrize("prior_clean", [False, True])
+@pytest.mark.parametrize("current_clean", [False, True, None])
+def test_reconcile_uses_current_primary_after_author_capture(
+    tmp_path, capsys, pr_state, reaped, prior_clean, current_clean,
+):
+    """A retained author receipt must neither hide new dirt nor preserve old dirt."""
+    path, _ = _ledger(tmp_path, merged=pr_state == "MERGED")
+    source = tmp_path / "observation.json"
+
+    def reconcile(observation):
+        source.write_text(json.dumps(observation))
+        assert task_closeout.main([
+            "reconcile", "--state-file", str(path), "--observation-file", str(source), "--now", NOW,
+        ]) == 0
+        return json.loads(capsys.readouterr().out)["receipt"]
+
+    before = _observation()
+    before["local"]["primary_clean"] = prior_clean
+    captured = reconcile(before)
+    current = _observation(pr_state=pr_state)
+    if reaped:
+        current["local"].update(
+            dispatch_worktree_used=False, worktree_present=False, worktree_branch_matches=False,
+            actual_worktree_branch=None, local_branch_present=False, remote_branch_present=False, commits=[],
+        )
+    if current_clean is None:
+        del current["local"]["primary_clean"]
+    else:
+        current["local"]["primary_clean"] = current_clean
+    result = reconcile(current)
+    ready = "MERGED" if pr_state == "MERGED" else "CI_PASSED"
+    assert result["state"] == (ready if current_clean else "BLOCKED_WITH_RECEIPT")
+    assert result["hard_blockers"] == ([] if current_clean else ["primary checkout is not clean"])
+    assert result["observation"]["local"] == current["local"]
+    assert task_lifecycle.load_lifecycle(path)["observation_receipts"][0] == captured
+
+
 class FakeAdapter:
     def __init__(self, observation: dict) -> None:
         self.observation = deepcopy(observation)
