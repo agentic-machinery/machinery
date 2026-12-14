@@ -102,7 +102,11 @@ case "$MODE" in
 
   user-prompt-submit)
     recipient=codex
-    if [ "${SESSION_SEAT:-}" = cto ] && [ "${CODEX_SESSION:-0}" = 1 ]; then recipient=claude-cto; fi
+    if [ "${SESSION_SEAT:-}" = cto ] && [ "${CODEX_SESSION:-0}" = 1 ]; then
+      recipient=claude-cto
+      # CTO prompts must stay silent. Keep the inbox check's status and stderr.
+      exec >/dev/null
+    fi
     printf '%s' "$PAYLOAD" \
       | CLAUDE_PROJECT_DIR="$CANONICAL_ROOT" \
         LEARN_UK_HOOK_RECIPIENT="$recipient" \
