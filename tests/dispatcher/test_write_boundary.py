@@ -1005,6 +1005,44 @@ def broker(primary, tmp_path, monkeypatch):
     return instance
 
 
+def test_read_only_question_spends_final_or_receives_another_tasks_reply(broker, monkeypatch, capsys):
+    from lu_machinery.fleet_comms.cli import main
+
+    broker.final_delivery = ("dispatch-owner", "dispatch-final:wb-test:run")
+    broker.final_publish_attempted = broker.question_publish_attempted = False
+    broker.deferred_delivery = broker.reply_lease = None
+    broker.records, broker.seen, broker._peer_inside = [], set(), lambda _: True
+    monkeypatch.setenv(write_boundary.BROKER_ENV, "test")
+    monkeypatch.setattr(write_boundary, "project_interpreter", lambda: Path(sys.executable))
+
+    def relay(verb, payload):
+        conn = _BrokerTestConnection({"verb": verb, "request_id": uuid.uuid4().hex, "payload": payload})
+        broker._handle(conn)
+        return conn.reply
+
+    def host(argv, key, *, stdin=None):
+        broker.steps.append(argv[4:])
+        delivery = {"delivery_id": "d1", "fence_token": 7, "sender": "dispatch-owner-session",
+                    "recipient": "wb-test", "body": "answer"}
+        return {"returncode": 0, "stdout": json.dumps({"delivery": delivery}) if "receive" in argv else "", "stderr": ""}
+
+    monkeypatch.setattr(write_boundary, "broker_call", relay)
+    broker._run = host
+    publish = ["--sender", "wb-test", "--recipient", "dispatch-owner", "--idempotency-key"]
+    ask = ["channel", "publish", "cto", "question: inputs?", *publish]
+    assert main([*ask, "ask-wb-test-1"]) == 0
+    assert main([*ask, "ask-wb-test-2"]) == 3
+    assert main(["deliveries", "receive", "--recipient", "other", "--worker-id", "other"]) == 3
+    assert main(["deliveries", "receive", "--recipient", "wb-test", "--worker-id", "wb-test"]) == 0
+    assert json.loads(capsys.readouterr().out)["delivery"]["body"] == "answer"
+    ack = ["deliveries", "ack", "d1", "--worker-id", "wb-test", "--fence-token"]
+    assert main([*ack, "6"]) == 3 and main([*ack, "7"]) == 0
+    final = ["channel", "publish", "cto", "result", *publish, "final"]
+    assert main(final) == 0 and main(final) == 3
+    assert [step[-1] for step in broker.steps] == [
+        "dispatch-question:wb-test:run", "--worker-id=wb-test", "--fence-token=7", "dispatch-final:wb-test:run"]
+
+
 def _refused(call) -> str:
     with pytest.raises(write_boundary._BrokerRefusal) as refusal:
         call()

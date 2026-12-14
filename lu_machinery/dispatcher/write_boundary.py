@@ -8,7 +8,7 @@ Git metadata and public checkouts are read-only mounts. HOME and temporary runti
 private. Declared outputs, the selected provider's refreshable login and the host test pool's
 ticket directories and lock files are writable.
 GitHub credentials are masked and direct GitHub egress is refused. The host broker admits
-named GitHub reads with launch-bound scope and one final Fleet delivery to the dispatcher.
+named GitHub reads with launch-bound scope, one optional Fleet question and one final result to the dispatcher.
 
 Every containment probe must pass before the provider starts. Setup or canary failure refuses
 the run; nothing falls back to an uncontained launch. The receipt records the read-only proof.
@@ -133,9 +133,9 @@ _HOST_ROOTS = frozenset({"XDG_CONFIG_HOME", "XDG_STATE_HOME", "XDG_CACHE_HOME", 
 # matching one is not repeated. The provider keeps its own.
 _BOUND_ROOTS = frozenset({"LEARN_UKRAINIAN_PRIMARY_REPO_ROOT", "LU_PRODUCT_ROOT"})
 
-# Native read-only workers use the host broker for named GitHub reads and a final Fleet delivery.
+# Native read-only workers use the host broker for named GitHub reads and their Fleet exchange.
 BROKER_ENV = "LU_WRITE_BOUNDARY_BROKER"
-_BROKER_VERBS = ("github-read", "fleet-publish")
+_BROKER_VERBS = ("github-read", "fleet-publish", "fleet-deliveries")
 AGY_REVIEW_BROKER_ENV = "LU_AGY_REVIEW_BROKER"
 _AGY_REVIEW_VERBS = ("review-dispatch", "review-wait")
 _FLEET_CHANNEL = re.compile(r"[a-z0-9][a-z0-9._-]{0,63}")
@@ -231,7 +231,7 @@ _CURSOR_SOURCES_SERVER = "sources-relay"
 # rules only from this file and rewrites it at every start through a temporary file beside it, so it is a private
 # copy in HOME's lower layer, as the Claude login's copies are: Cursor's rewrite lands in the discarded upper layer.
 _CURSOR_CLI_CONFIG_HOME = ".cursor/cli-config.json"
-_BROKER_TIMEOUTS = {"gh": 120, "fleet-publish": 30, "review-dispatch": 300, "review-wait": 120}
+_BROKER_TIMEOUTS = {"gh": 120, "fleet-publish": 30, "fleet-deliveries": 30, "review-dispatch": 300, "review-wait": 120}
 # Connections the broker serves at once; further requests wait in the listen backlog.
 _BROKER_CONNECTIONS = 8
 
@@ -1399,7 +1399,9 @@ class _Broker:
         self.agy_process: subprocess.Popen[bytes] | None = None
         self.final_delivery = final_delivery
         self.deferred_delivery = deferred_delivery
+        self.question_publish_attempted = False
         self.final_publish_attempted = False
+        self.reply_lease: tuple[str, int] | None = None
         self.records: list[dict] = []
         self.seen: set[str] = set()
         self.children: set[subprocess.Popen[bytes]] = set()
@@ -1672,6 +1674,35 @@ class _Broker:
         return self._module("fleet_comms.peer_relay", [*self.agy_review, verb], verb,
                             stdin=json.dumps(payload).encode(), entry="local_review_main")
 
+    def _fleet_deliveries(self, payload: dict) -> dict:
+        """Bind the inbox to the launch, and only ack a lease returned to this worker."""
+        from lu_machinery.fleet_comms import peer_relay
+
+        if self.final_delivery is None or self.deferred_delivery is not None or self.final_publish_attempted:
+            raise _BrokerRefusal("this launch has no active Fleet reply target")
+        task = self.read_boundary.args.task_id
+        if payload.get("task") != task or payload.get("verb") not in ("receive", "ack"):
+            raise _BrokerRefusal("only receive and ack for this task are allowed")
+        try:
+            request = peer_relay.parse_request(json.dumps(payload))
+        except peer_relay.Refused as exc:
+            raise _BrokerRefusal(exc.code) from exc
+        if request["verb"] == "ack" and self.reply_lease != (request["delivery_id"], request["fence_token"]):
+            raise _BrokerRefusal("ack must match the reply and fence received by this task")
+        argv = [str(project_interpreter()), "-I", "-m", "lu_machinery.fleet_comms", *peer_relay._command(request)]
+        reply = self._run(argv, "fleet-deliveries")
+        if reply["returncode"] != 0:
+            raise _BrokerRefusal("Fleet delivery operation did not return success")
+        if request["verb"] == "receive":
+            delivery = json_depth.loads(reply["stdout"], max_depth=512)["delivery"]
+            if delivery is not None:
+                # The dispatcher may reply under its session name. The inbox, not the sender
+                # label, determines who may read and acknowledge this delivery.
+                if delivery["recipient"] != task:
+                    raise _BrokerRefusal("the delivery is not addressed to this task")
+                self.reply_lease = (delivery["delivery_id"], delivery["fence_token"])
+        return reply
+
     def _fleet_publish(self, payload: dict) -> dict:
         if self.final_delivery is None:
             # Say why and how to recover (#551); each text covers every case _final_delivery or the launcher leaves.
@@ -1700,9 +1731,18 @@ class _Broker:
             encoded = b""
         if not 0 < len(encoded) <= _MAX_FINAL_BODY:
             raise _BrokerRefusal(f"body must be non-empty UTF-8 text of at most {_MAX_FINAL_BODY} bytes")
-        # The broker serializes requests, so even a host failure consumes this launch's one attempt.
-        # Fleet's run key also prevents another publication from a format-correction launch.
-        self.final_publish_attempted = True
+        # Reserve full-send's literal question prefix. Consume each attempt before host I/O, under
+        # the broker's serial lock. Separate run keys also cover format-correction launches.
+        question = encoded.lstrip().startswith(b"question:")
+        if question:
+            if self.deferred_delivery is not None:
+                raise _BrokerRefusal("a deferred Fleet delivery can only carry a final result")
+            if self.question_publish_attempted:
+                raise _BrokerRefusal("the Fleet question has already been attempted")
+            self.question_publish_attempted = True
+            key = key.replace("dispatch-final:", "dispatch-question:", 1)
+        else:
+            self.final_publish_attempted = True
         if (deferred := getattr(self, "deferred_delivery", None)) is not None:
             _write_private(deferred, json.dumps({
                 "key": key, "channel": channel, "sender": task_id, "recipient": recipient, "body": body,
@@ -1714,7 +1754,7 @@ class _Broker:
         reply = self._run(argv, "fleet-publish", stdin=encoded)
         if reply["returncode"] != 0:
             return {"returncode": reply["returncode"], "stdout": "",
-                    "stderr": "Fleet final publication did not return success\n"}
+                    "stderr": f"Fleet {'question' if question else 'final'} publication did not return success\n"}
         return reply
 
     def _github_read(self, payload: dict) -> dict:
@@ -3101,7 +3141,7 @@ def call_main(argv: list[str]) -> int:
     """``call <verb>``: send one broker request from inside a write boundary; the payload is JSON on stdin."""
     parser = argparse.ArgumentParser(
         prog="python -m lu_machinery.dispatcher.write_boundary call",
-        description="Send a named GitHub read or final Fleet publication to the read-only boundary's host broker.\n"
+        description="Send a named GitHub read or task-bound Fleet request to the read-only boundary's host broker.\n"
                     "The payload is one JSON object on stdin; docs/runbooks/write-worker-boundary.md lists each verb's "
                     "fields.",
         epilog="Example:\n  echo '{\"name\": \"pull\", \"number\": 123}' | python -m lu_machinery.dispatcher.write_boundary call github-read\n"
