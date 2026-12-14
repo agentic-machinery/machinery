@@ -111,6 +111,7 @@ sys.dont_write_bytecode = True
 try:
     from agents_extensions.shared.hooks.shell_shlex import (
         ShellPreprocessLimit,
+        _body_substitutions,
         preprocess_shell_command,
         single_quoted_markers_only,
         skippable_heredoc_delimiters,
@@ -764,6 +765,7 @@ def _without_quoted_heredoc_data(command: str, *, executable: bool = False) -> s
     body_free: list[str] = []
     bodies: list[str] = []
     data_only = True
+    incidental = True
     prefix_data_only = True
     quote = ""
     joined = False  # this line continues the previous one (`cat <\` + `<<'EOF'` is `<<<`)
@@ -803,8 +805,9 @@ def _without_quoted_heredoc_data(command: str, *, executable: bool = False) -> s
             or (not executable and not all(quoted for _, _, quoted in delimiters))
         ):
             return uncertain()
-        reader_is_data = prefix_data_only and _literal_heredoc_data_reader(opener)
-        for delimiter, strip_tabs, _ in delimiters:
+        literal_reader = _literal_heredoc_data_reader(opener)
+        reader_is_data = prefix_data_only and literal_reader
+        for delimiter, strip_tabs, quoted in delimiters:
             start = index
             while index < len(lines) and (lines[index].lstrip("\t") if strip_tabs else lines[index]) != delimiter:
                 index += 1
@@ -813,11 +816,19 @@ def _without_quoted_heredoc_data(command: str, *, executable: bool = False) -> s
             body = "\n".join(lines[start:index])
             bodies.append(body)
             data_only = data_only and reader_is_data
+            # The bootstrap probe also finds gh in "through" and pr in
+            # "proof". Only discount prose at a quoted data reader, never
+            # an interpreter, a possible invocation or constructed words.
+            incidental = incidental and quoted and literal_reader and not any(char in body for char in "\\$`'\"")
             # Preserve an empty, closed heredoc in the executable view. Without
             # its closer, shared preprocessing could swallow later commands.
             body_free.append(lines[index])
             index += 1
         prefix_data_only = reader_is_data
+    if incidental and bodies:
+        prose = re.sub(r"(?<!\S)[a-z]+gh[a-z]*\b", " ", "\n".join(bodies))
+        if not _merge_candidate("\n".join(body_free) + "\n" + prose):
+            return "\n".join(body_free if executable else kept)
     if executable and bodies and any(_merge_candidate(body) for body in bodies):
         # Only the data-reader proof for every pipeline stage can dismiss a body.
         # A shell stdin script uses the same nested-command walk as bash -c.
@@ -971,7 +982,27 @@ def _may_merge(command: str, depth: int = 0) -> bool:
         _unmodeled_quoting(literal_view)
         or _unmodeled_quoting(preprocess_shell_command(literal_view))
     ):
-        raise ShellPreprocessLimit("shell quoting cannot be read safely")
+        # A complete substitution assigned on its own line (e.g. a
+        # timestamp) does not change the quoting of a separate data reader.
+        # Keep the original command for the ordinary operation walk below.
+        if _merge_candidate(literal_view) and not _literal_reads_only(literal_view):
+            raise ShellPreprocessLimit("shell quoting cannot be read safely")
+        assigned = False
+        for line in literal_view.split("\n"):
+            if not line.strip() or _plain_pr_read(line) or _literal_heredoc_data_reader(line):
+                continue
+            value = line.partition("=")[2]
+            if (
+                not _is_env_assignment(line)
+                or not value.startswith("$(")
+                or _body_substitutions(value) != [value]
+                or not re.fullmatch(r"[A-Za-z0-9_./%+ :-]+", value[2:-1])
+                or _merge_candidate(value)
+            ):
+                raise ShellPreprocessLimit("shell quoting cannot be read safely")
+            assigned = True
+        if not assigned:
+            raise ShellPreprocessLimit("shell quoting cannot be read safely")
     if _literal_reads_only(command):
         return False
     events = _scope_events(command, mark_redirect_unreadable=False)

@@ -184,6 +184,67 @@ def test_multiline_jq_fields_do_not_fabricate_an_unreadable_merge(monkeypatch, c
     assert guard.main() == 0
 
 
+_ISSUE_DRAFT = (
+    "## Outcome\nPublish through the normal queue.\n"
+    "## Scope\nKeep proof for the issue.\n"
+    "## Verify\nCheck the receipt after review.\n"
+    "## Terminal goal\nmerge"
+)
+_DRAFT_COMMAND = f"cat > issue.md <<'END'\n{_ISSUE_DRAFT}\nEND"
+_MESSAGE_COMMAND = (
+    "cat > msg.txt <<'END'\nReview the proof through test_merge_closeout.py.\nEND\n"
+    "stamp=$(date -u)\ncat msg.txt | wc -c"
+)
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        _MESSAGE_COMMAND,
+        _MESSAGE_COMMAND.replace("test_merge_closeout", "test_closeout"),
+        "draft=issue.md\n" + _DRAFT_COMMAND,
+        "draft=issue.md\n" + _DRAFT_COMMAND.replace("merge", "finish"),
+        "report() { printf '%s' ok; }\n" + _DRAFT_COMMAND,
+        "report() { printf '%s' ok; }\n" + _DRAFT_COMMAND.replace("merge", "finish"),
+        "draft=issue.md\ncat > issue.md <<'END'\nGoal\nmerge\nEND",
+        "draft=issue.md\ncat > issue.md <<'END'\nGoal\nfinish\nEND",
+        _DRAFT_COMMAND,
+        "stamp=$(date -u)\ngh pr view 5 --json state,mergeStateStatus",
+    ],
+)
+def test_compound_literal_data_does_not_invent_a_landing(monkeypatch, command):
+    """#2700: substrings in prose, filenames and metadata combine into a false merge."""
+    monkeypatch.setattr(guard, "_pr_snapshot", lambda *a, **kw: pytest.fail("data reached PR lookup"))
+    monkeypatch.setattr(sys, "stdin", io.StringIO(json.dumps({"tool_input": {"command": command}})))
+    assert guard.main() == 0
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "gh pr merge 5",
+        "draft=issue.md\ncat <<'END' | sh\ngh pr merge 5\nEND",
+        "draft=issue.md\ncat <<'END'\ngh pr merge 5\nWRONG",
+        _MESSAGE_COMMAND + "\ngh pr merge 5",
+        _DRAFT_COMMAND + "\n" + _PUBLISHER_MERGE + " --number 5",
+        "python - <<'END'\nprint('through guard-pr-merge.py')\nEND",
+        "stamp=$(gh pr merge 5)\ngh pr view 5 --json mergeStateStatus",
+        "stamp=$(date -u\ngh pr view 5 --json mergeStateStatus",
+        "stamp=$(date -u\n" + _DRAFT_COMMAND,
+        "stamp=${broken\n" + _DRAFT_COMMAND,
+        "stamp=$(eval \"$cmd\")\ngh pr view 5 --json mergeStateStatus",
+        "draft=issue.md\ncat <<'END'\nUse gh pr merge 5\nEND",
+        "draft=issue.md\ncat <<'END'\n" + _PUBLISHER_MERGE + " --number 5\nEND",
+        "function cat { bash; }\ncat <<'END'\ngh pr merge 5\nEND",
+    ],
+)
+def test_compound_data_cannot_hide_executable_or_uncertain_input(monkeypatch, command):
+    """#2700: real actions, interpreter stdin and ambiguous boundaries still fail closed."""
+    monkeypatch.setattr(guard, "_pr_snapshot", lambda *a, **kw: pytest.fail("unapproved action reached lookup"))
+    monkeypatch.setattr(sys, "stdin", io.StringIO(json.dumps({"tool_input": {"command": command}})))
+    assert guard.main() == 2
+
+
 @pytest.mark.parametrize(
     "shape",
     [
