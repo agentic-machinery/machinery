@@ -22,7 +22,7 @@ import sys
 import tempfile
 import unicodedata
 from collections.abc import Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from types import MappingProxyType
 from typing import Any
@@ -36,6 +36,8 @@ SCHEMA = "machinery.host.v1"
 _SANDBOX_STATE_SCHEMA = "machinery.sandbox-state.v1"
 DEFAULT_PATH = Path("/etc/machinery/host.v1.json")
 CONTEXT_ENV = "LU_HOST_CONTEXT"
+_CODEX_CONTEXT = "LU_CODEX_HOOK_CONTEXT"
+_CODEX_DIGEST = "LU_CODEX_HOOK_CONTEXT_SHA256"
 REGISTRY_PATH = Path(__file__).with_name("config") / "fleet_repos.yaml"
 _MAX_BYTES = 64 * 1024
 _KEY = re.compile(r"[a-zA-Z0-9][a-zA-Z0-9_-]*")
@@ -621,6 +623,61 @@ def hook_interpreter() -> Path:
     if isinstance(context, SandboxStateContext):
         raise HostContextError("invalid_role", "hook registration requires a full host binding")
     return context.runtime.python
+
+
+def project_codex_hook_context(env: dict[str, str]) -> None:
+    """Pin a write worker's hook runtime before launch, leaving its shell's host binding alone."""
+    source, override = _binding_source(env)
+    try:
+        raw = _read(source, override=override)
+    except HostContextError as exc:
+        if exc.code == "missing_context" and not override:
+            return  # Unbound development checkout.
+        raise
+    context, _ = _load_binding(raw, env)
+    _check_state(context.state_root)
+    python = context.runtime.python
+    # Resolve the switchable venv directory, never bin/python's link to the base interpreter.
+    try:
+        pinned = python.parent.resolve(strict=True) / python.name
+    except OSError:
+        raise HostContextError("invalid_interpreter", "cannot resolve the bound runtime directory") from None
+    _check_python(pinned, context.runtime.lu_machinery)
+    if pinned == python:
+        return
+    raw["runtime"]["python"] = str(pinned)
+    content = json.dumps(raw, ensure_ascii=False, separators=(",", ":")).encode()
+    if len(content) > _MAX_BYTES:
+        raise HostContextError("invalid_schema", "projected host context exceeds 64 KiB")
+    scratch = _path(env.get("LU_TASK_SCRATCH"), "LU_TASK_SCRATCH")
+    with tempfile.NamedTemporaryFile(dir=scratch, prefix=".codex-hook-", suffix=".json", delete=False) as binding:
+        binding.write(content)
+    env[_CODEX_CONTEXT] = binding.name
+    env[_CODEX_DIGEST] = hashlib.sha256(content).hexdigest()
+
+
+def codex_hook_environment() -> dict[str, str] | None:
+    """Check the deployed entry and the admission snapshot before switching to the pinned release."""
+    env = os.environ.copy()
+    if env.get("LEARN_UKRAINIAN_DISPATCH_AGENT") != "codex" or not env.get("LEARN_UKRAINIAN_DISPATCH_TASK_ID"):
+        return None
+    if _CODEX_CONTEXT not in env and _CODEX_DIGEST not in env:
+        return None
+    source, override = _binding_source(env)
+    live, _ = _load_binding(_read(source, override=override), env, running_python=Path(sys.executable))
+    path = _path(env.pop(_CODEX_CONTEXT, None), _CODEX_CONTEXT)
+    if path.parent != _path(env.get("LU_TASK_SCRATCH"), "LU_TASK_SCRATCH"):
+        raise HostContextError("untrusted_context", "Codex hook binding is outside task scratch")
+    content = _read_bytes(path, override=True)
+    if hashlib.sha256(content).hexdigest() != env.pop(_CODEX_DIGEST, None):
+        raise HostContextError("untrusted_context", "Codex hook binding changed since admission")
+    pinned = _parse(_decode(content))
+    if replace(pinned, runtime=live.runtime) != live:
+        raise HostContextError("interpreter_binding_mismatch", "Codex hook host binding changed since admission")
+    python = str(pinned.runtime.python)
+    env[CONTEXT_ENV] = str(path)
+    env.update(LU_PYTHON=python, LEARN_UKRAINIAN_PYTHON=python)
+    return env
 
 
 def project_sandbox_state(

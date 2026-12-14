@@ -50,6 +50,7 @@ from lu_machinery.common.safe_open import safe_open_below
 from lu_machinery.host_context import (
     HostContextError,
     SandboxStateContext,
+    codex_hook_environment,
     hook_environment,
     hook_interpreter,
     load_hook_context,
@@ -180,6 +181,14 @@ def run_native_hook(mode: str) -> int:
     if mode not in NATIVE_HOOK_MODES:
         return _refuse_hook("", "unsupported_hook_mode", "hook mode is not registered")
     try:
+        if mode.startswith("codex-") and (pinned := codex_hook_environment()) is not None:
+            # Re-enter once on the admitted release, including its policy and shell resources.
+            python = pinned["LU_PYTHON"]
+            try:
+                os.execve(python, [python, "-I", "-B", "-m", "lu_machinery.agent_runtime.agy_hook_config",
+                                   "--run-hook", mode], pinned)
+            except OSError:
+                return _refuse_hook(mode, "hook_exec_failed", "admitted interpreter could not run the hook")
         if mode == GUARD_MODE:
             state = load_host_context(role="state")
             if isinstance(state, SandboxStateContext):
