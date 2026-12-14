@@ -2486,6 +2486,22 @@ def _record_stopped_command(record: dict, path: Path, note: StoppedCommand) -> N
     emit_event(note["kind"], {"task_id": record["task_id"], "run_nonce": record["run_nonce"], **note})
 
 
+def _record_provider_findings(record: dict, parsed: ParsedResult) -> None:
+    """Keep the provider's Codex process rejection reasons and its MCP client failures on the record.
+
+    Each distinct MCP failure is also one telemetry event naming the server, phase and task (#2466).
+    """
+    from lu_machinery.telemetry.emit import emit_event
+
+    if reasons := getattr(parsed, "exec_rejection_reasons", ()):
+        record["codex_exec_rejection_reasons"] = list(reasons)
+    if failures := parsed.mcp_failures:
+        record["mcp_failures"] = [dict(failure) for failure in failures]
+        for failure in failures:
+            emit_event("mcp_client_failure", {"task_id": record["task_id"], "run_nonce": record.get("run_nonce"),
+                                              "agent": record.get("agent"), **failure})
+
+
 def _end_lingering(child: subprocess.Popen, spec: TaskSpec) -> None:
     """End a provider that outlived its terminal result, keeping what its launcher still has to write.
 
@@ -3021,8 +3037,7 @@ def _settle_placed_provider(run: placement.PlacementRun, spec: TaskSpec, record:
     parse_options = {"output_schema": schema} if spec.agent in {"claude", "codex"} and schema is not None else {}
     parsed = provider.parse(output.decode(errors="replace"), errors.decode(errors="replace"), code,
                             final.decode(errors="replace") if final is not None else None, **parse_options)
-    if spec.agent == "codex" and (reasons := getattr(parsed, "exec_rejection_reasons", ())):
-        record["codex_exec_rejection_reasons"] = list(reasons)
+    _record_provider_findings(record, parsed)
     if source := getattr(provider, "MODEL_SOURCE", None):
         record.update(_stream_attestation(source, parsed.resolved_model))
     record["usage"] = parsed.usage
@@ -3623,8 +3638,7 @@ def supervise(path: Path, options: dict | None = None, hard_timeout: float | Non
             if observe_agy_model_request is not None:
                 parse_options["observe_model_request"] = observe_agy_model_request
             parsed = provider.parse(stdout, stderr, exit_code, final_text, **parse_options)
-            if spec.agent == "codex" and (reasons := getattr(parsed, "exec_rejection_reasons", ())):
-                record["codex_exec_rejection_reasons"] = list(reasons)
+            _record_provider_findings(record, parsed)
             text, usage, step_usage, sources_calls = (
                 parsed.text, parsed.usage, parsed.step_usage, parsed.sources_mcp_call_count,
             )

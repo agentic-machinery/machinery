@@ -15,7 +15,7 @@ from lu_machinery.common.jsonl import jsonl_lines
 from lu_machinery.common.repo_root import product_root
 from lu_machinery.dispatcher.providers import is_ukrainian_content_task
 from lu_machinery.dispatcher.providers.stream_json import SOURCES_SERVER, one_model
-from lu_machinery.dispatcher.types import ClaudeProviderRefusal, Invocation, ParsedResult, TaskSpec
+from lu_machinery.dispatcher.types import ClaudeProviderRefusal, Invocation, ParsedResult, TaskSpec, mcp_failure_counts
 from lu_machinery.dispatcher.write_boundary import PLACEMENT_HOST_CONTEXT_ENV, sources_command
 from lu_machinery.lib import rules_core
 
@@ -35,6 +35,7 @@ from lu_machinery.lib import rules_core
 # once ``managed_policy`` finds no managed source. --restricted also skips CLAUDE.md, so the rules
 # core that ``require_core`` checks is appended to the system prompt instead.
 _READ_TOOLSET = "Read,Grep,Glob,Bash,WebFetch,WebSearch"
+_MCP_SERVER_NAME = re.compile(r"[\w.-]{1,64}")
 _READ_TOOLS = "Read,Grep,Glob,LS,WebFetch,WebSearch,Bash"
 # Every run, read-only or workspace-write, gets the Sources MCP server explicitly, never from an MCP file of
 # the task's worktree, whose change could turn it into a command: a read-only run, inside the boundary, names
@@ -340,6 +341,7 @@ def parse(
     final: list[tuple[object, list[str]]] = []  # (message id, text blocks) of each message after the last tool call
     # Runtime evidence for Ukrainian reviews: Sources tool calls whose result came back without error.
     sources_calls, completed = set(), set()
+    mcp_failures: list[tuple[str, str, str]] = []
     for line in jsonl_lines(stdout):
         if not line.strip():
             continue
@@ -364,6 +366,16 @@ def parse(
             overloaded = event.get("is_error") is True and event.get("api_error_status") == 529
         elif event.get("type") == "error":
             error = "claude: terminal error"
+        elif event.get("type") == "system" and event.get("subtype") == "init":
+            # The CLI reports each MCP server's start status; a failed server is an MCP start failure (#2466).
+            servers = event.get("mcp_servers")
+            for server in servers if isinstance(servers, list) else ():
+                if isinstance(server, dict) and server.get("status") == "failed":
+                    name = server.get("name")
+                    if isinstance(name, str) and _MCP_SERVER_NAME.fullmatch(name):
+                        mcp_failures.append((name, "initialize", "line"))
+                    else:
+                        mcp_failures.append(("unknown", "initialize", "unnamed"))
         elif event.get("type") in ("stream_event", "tool_progress"):
             saw_model_activity = True
         elif event.get("type") in ("assistant", "user"):
@@ -394,7 +406,8 @@ def parse(
         text = "".join("".join(parts) for _, parts in final)
     usage = _accounting_usage(result, trustworthy=stream_clean and terminals == 1)
     if overloaded and stream_clean and terminals == 1 and error == "claude: terminal result unsuccessful" and isinstance(result.get("result"), str):
-        return ParsedResult(None, usage, f"claude: {result['result']}", rate_limited=True)
+        return ParsedResult(None, usage, f"claude: {result['result']}", rate_limited=True,
+                            mcp_failures=mcp_failure_counts(mcp_failures))
     # A schema-bound run returns the receipt on structured_output. The result
     # string can be empty or a preamble; neither one is the receipt.
     if output_schema is not None and not stream_clean:
@@ -434,7 +447,7 @@ def parse(
     return ParsedResult(
         text, usage, error or (None if text else "claude: missing final text"),
         resolved_model=resolved_model, sources_mcp_call_count=len(sources_calls & completed),
-        provider_terminal_error_code=error_code,
+        provider_terminal_error_code=error_code, mcp_failures=mcp_failure_counts(mcp_failures),
     )
 
 

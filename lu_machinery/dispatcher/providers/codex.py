@@ -25,7 +25,7 @@ from lu_machinery.common import json_depth
 from lu_machinery.common.jsonl import jsonl_lines
 from lu_machinery.dispatcher.providers import is_ukrainian_content_task, load_product_sources_server
 from lu_machinery.dispatcher.providers.stream_json import SOURCES_SERVER
-from lu_machinery.dispatcher.types import Invocation, ParsedResult, TaskSpec
+from lu_machinery.dispatcher.types import Invocation, ParsedResult, TaskSpec, mcp_failure_counts
 
 _LOG = logging.getLogger(__name__)
 
@@ -76,9 +76,55 @@ _STDERR_CAUSE_PATTERNS = {
 }
 
 
+# MCP client failures in Codex's own stderr log lines (#2466). Only the startup notice names its server; an rmcp
+# transport failure or a tool-router startup failure names none. The phase is the MCP step that failed.
+_CODEX_LOG_PREFIX = r"^(?:\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d+)?Z\s+)?"
+_MCP_STARTUP_UNAVAILABLE = re.compile(
+    _CODEX_LOG_PREFIX + r'WARN\s+codex_mcp_startup: MCP server unavailable server_name="(?P<server>[\w.-]{1,64})"'
+)
+_MCP_TRANSPORT_CLOSED = re.compile(_CODEX_LOG_PREFIX + r"ERROR\s+rmcp::transport::worker: worker quit with fatal: ")
+_MCP_ROUTER_STARTUP = re.compile(
+    _CODEX_LOG_PREFIX + r"ERROR\s+codex_core::tools::router: error=(?P<phase>[a-z][a-z/_-]{0,63}) failed: "
+    r"failed to get client: MCP startup failed"
+)
+
+
 @dataclass(frozen=True)
 class CodexParsedResult(ParsedResult):
     exec_rejection_reasons: tuple[str, ...] = ()
+
+
+def mcp_failure(line: str) -> tuple[str, str, str] | None:
+    """Return ``(server, phase, attribution)`` for a Codex MCP client start or transport failure line.
+
+    A dispatched Codex run configures exactly one MCP server, Sources (``build`` and the write boundary's
+    task-local ``codex_home_config``), so a failure line that names no server is that server's; the attribution
+    says which rule named it, ``line`` or ``sole_configured_server``. ``mcp_failures`` withdraws the second rule
+    for a run whose log names another server.
+    """
+    if match := _MCP_STARTUP_UNAVAILABLE.match(line):
+        return match["server"], "initialize", "line"
+    if _MCP_TRANSPORT_CLOSED.match(line):
+        return SOURCES_SERVER, "transport", "sole_configured_server"
+    if match := _MCP_ROUTER_STARTUP.match(line):
+        return SOURCES_SERVER, match["phase"], "sole_configured_server"
+    return None
+
+
+def mcp_failures(stderr: str) -> list[tuple[str, str, str]]:
+    """Every MCP failure in a Codex stderr log, each ``(server, phase, attribution)`` as ``mcp_failure`` reads it.
+
+    When the log names a server other than Sources, Sources was not the run's only server (a workspace-write run
+    also loads its account's ``config.toml``), so a failure that names no server is recorded as ``unknown`` and
+    ``unnamed`` rather than credited to Sources.
+    """
+    failures = [failure for line in jsonl_lines(stderr) if (failure := mcp_failure(line.strip())) is not None]
+    if any(attribution == "line" and server != SOURCES_SERVER for server, _, attribution in failures):
+        return [
+            ("unknown", phase, "unnamed") if attribution == "sole_configured_server" else (server, phase, attribution)
+            for server, phase, attribution in failures
+        ]
+    return failures
 
 
 def exec_rejection_reason(line: str) -> str | None:
@@ -580,7 +626,11 @@ def parse(
         text = "\n\n".join(replies)
     sanitized = stderr.strip()
     exec_reasons = tuple(sorted({reason for line in jsonl_lines(sanitized) if (reason := exec_rejection_reason(line))}))
-    result = partial(CodexParsedResult, exec_rejection_reasons=exec_reasons) if exec_reasons else ParsedResult
+    failures = mcp_failure_counts(mcp_failures(sanitized))
+    result = (
+        partial(CodexParsedResult, exec_rejection_reasons=exec_reasons, mcp_failures=failures)
+        if exec_reasons else partial(ParsedResult, mcp_failures=failures)
+    )
     if capacity is not None and stream_clean:
         return result(text, usage, f"codex: {capacity}", rate_limited=True)
     if returncode:

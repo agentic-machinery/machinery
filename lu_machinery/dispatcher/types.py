@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from collections import Counter
+from collections.abc import Iterable
 from dataclasses import dataclass, field
 from enum import StrEnum
 from pathlib import Path
@@ -67,6 +69,15 @@ class Invocation:
         object.__setattr__(self, "env", RedactedEnv(self.env))
 
 
+def mcp_failure_counts(failures: Iterable[tuple[str, str, str]]) -> tuple[dict[str, str | int], ...]:
+    """Count ``(server, phase, attribution)`` MCP failures into ``ParsedResult.mcp_failures`` entries."""
+    counts = Counter(failures)
+    return tuple(
+        {"server": server, "phase": phase, "attribution": attribution, "count": count}
+        for (server, phase, attribution), count in sorted(counts.items())
+    )
+
+
 @dataclass(frozen=True)
 class ParsedResult:
     text: str | None
@@ -79,3 +90,5 @@ class ParsedResult:
     start_refusal: StartRefusal | None = None
     step_usage: tuple[dict, ...] | None = None  # per-request token counts when a provider emits step events
     provider_terminal_error_code: ClaudeProviderRefusal | None = None
+    # MCP client start or transport failures: one entry per server, phase and attribution, with its count (#2466).
+    mcp_failures: tuple[dict[str, str | int], ...] = ()
