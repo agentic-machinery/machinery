@@ -85,6 +85,67 @@ def test_live_supervisory_retries_outages_until_prepared(capsys):
     assert "secret" not in captured.err
 
 
+@pytest.mark.parametrize("action", ["cto-handoff", "wake", "restart"])
+def test_monitor_outages_back_off_once_per_episode_before_and_after_claim(action, monkeypatch, capsys):
+    """A directed hold must not swallow a Monitor outage or signal an unverified event."""
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+
+    from lu_machinery.session_supervisor.remote import RemoteUnavailableError, RemoteUnreachableError
+
+    monkeypatch.delenv("LC_CTO_HANDOFF_HELD", raising=False)
+    lease = SimpleNamespace(stream_id="epic:1", session_id="source", generation=1)
+    receipt = "a" * 64 if action == "cto-handoff" else ""
+    request = _inbox_watch.SupervisoryRequest("event", lease.stream_id, action, 1, receipt)
+    queued = SimpleNamespace(delivery_id="event", state="queued")
+    held = SimpleNamespace(delivery_id="event", state="running", fence_token=7,
+                           lease_owner="supervisor:source", lease_expires_at="9999-01-01T00:00:00Z")
+    service, supervisor = Mock(), Mock()
+    supervisor.remote._lease_payload.return_value = {"generation": 1}
+    # First recovery finds no claim. The next outage starts at the recheck
+    # after consumption, then the same fenced delivery succeeds on recovery.
+    service.claim_next_delivery.side_effect = [None, SimpleNamespace(delivery=held)]
+    supervisor.build_capsule.side_effect = [
+        *(RemoteUnreachableError("private") for _ in range(6)), None,
+        None, RemoteUnavailableError("private"), RemoteUnreachableError("private"),
+        None, None, None,
+    ]
+    with (
+        patch("lu_machinery.session_streams.hooks.lease_from_environment", return_value=lease),
+        patch("lu_machinery.fleet_comms.authority.AuthorityService") as authority,
+        patch("lu_machinery.session_supervisor.SessionSupervisor", return_value=supervisor),
+        patch.object(_inbox_watch, "preflight_supervisory_successor", return_value=True),
+        patch.object(_inbox_watch, "pending_supervisory_delivery", side_effect=[queued] * 8 + [held] * 2),
+        patch.object(_inbox_watch, "read_supervisory_request", return_value=request),
+        patch.object(_inbox_watch.time, "sleep") as sleep,
+    ):
+        authority.return_value.__enter__.return_value = service
+        if action == "wake":
+            # Acknowledging a wake keeps the watcher polling until the input ends.
+            with pytest.raises(StopIteration):
+                _inbox_watch.run_live_supervisory_watcher(interval_seconds=30)
+            service.act_on_supervisory_delivery.assert_called_once_with(
+                "event", acknowledgment=b"already-live", worker_id="supervisor:source", fence_token=7, now=None,
+            )
+        else:
+            assert _inbox_watch.run_live_supervisory_watcher(interval_seconds=30) == 75
+            service.act_on_supervisory_delivery.assert_not_called()
+    assert [call.args[0] for call in sleep.call_args_list] == [30, 60, 120, 240, 300, 300, 30, 30, 60] + (
+        [30] if action == "wake" else []
+    )
+    assert service.claim_next_delivery.call_count == 2
+    assert service.record_supervisory_consumption.call_count == 2
+    service.refuse_supervisory_delivery.assert_not_called()
+    assert supervisor.handoff_driver.call_count == int(action == "restart")
+    captured = capsys.readouterr()
+    assert captured.out == {"cto-handoff": "cto-handoff:event:7\n", "wake": "", "restart": "event\n"}[action]
+    notices = captured.err.splitlines()
+    assert len(notices) == 4
+    assert all("unreachable" in line for line in notices[::2])
+    assert all("recovered" in line for line in notices[1::2])
+    assert "private" not in captured.err
+
+
 def test_empty_local_queue_does_not_call_monitor():
     service = type("Service", (), {
         "record_supervisory_consumption": lambda *args, **kwargs: None,
