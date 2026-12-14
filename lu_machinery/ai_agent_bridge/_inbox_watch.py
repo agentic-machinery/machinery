@@ -212,6 +212,8 @@ def consume_supervisory_event(
     is alive. It never closes a lease or creates a process. The launcher alone
     stops/reaps its provider and releases the exact envelope before a successor.
     """
+    from lu_machinery.session_supervisor.remote import RemoteUnavailableError
+
     require_supervisory_api(service)
     if supervisor.remote is None:
         raise ValueError("supervisory consumption requires remote Monitor authority")
@@ -292,6 +294,9 @@ def consume_supervisory_event(
             supervisor.build_capsule(role="driver", stream_id=lease.stream_id, lease=lease)
             return request
         return None
+    except RemoteUnavailableError:
+        # The live watcher holds the provider and tracks one outage across ticks.
+        raise
     except Exception:
         if pending_request is None or pending_request.action != "cto-handoff":
             raise
