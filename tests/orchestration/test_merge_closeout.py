@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import subprocess
 from copy import deepcopy
 from pathlib import Path
@@ -1752,7 +1753,8 @@ def test_filtered_direct_closeout_keeps_target_out_of_execution(filtered_case, t
 @pytest.mark.parametrize("defect", [
     "missing_required", "missing_target", "wrong_event", "wrong_branch", "wrong_head", "stale", "failed",
     "wrong_app", "wrong_suite", "wrong_url", "wrong_producer", "missing_check", "wrong_status", "later_red",
-    "inside_missing", "conditional_failed", "unknown_files", "incomplete_files", "drift", "unsupported",
+    "inside_missing", "conditional_failed", "conditional_failed_drift", "conditional_foreign_pr_drift",
+    "unknown_files", "incomplete_files", "drift", "unsupported",
     "unbound_app", "extra_ledger_check", "short_ledger", "contradictory_ids", "missing_rest",
 ])
 def test_direct_status_or_filter_uncertainty_blocks_closeout(filtered_case, tmp_path, defect):
@@ -1804,6 +1806,14 @@ def test_direct_status_or_filter_uncertainty_blocks_closeout(filtered_case, tmp_
     elif defect == "conditional_failed":
         _add_filtered_run(runs, jobs)
         runs[-1]["conclusion"] = "failure"
+    elif defect == "conditional_failed_drift":
+        _add_filtered_run(runs, jobs)
+        runs[-1]["conclusion"] = "failure"
+        source["drift"] = True
+    elif defect == "conditional_foreign_pr_drift":
+        _add_filtered_run(runs, jobs)
+        runs[-1]["pull_requests"] = [{"number": 999}]
+        source["drift"] = True
     elif defect == "unknown_files":
         pr.pop("files")
     elif defect == "incomplete_files":
@@ -1812,9 +1822,25 @@ def test_direct_status_or_filter_uncertainty_blocks_closeout(filtered_case, tmp_
         source["drift"] = True
     else:
         source["yaml"] = "on: {pull_request: {paths: ['!docs/**']}}"
-    with pytest.raises((mc.MergeCloseoutError, mc.lifecycle_observation.ObservationRefusal), match="CLOSEOUT_"):
+    # A drifted filter must not be consulted when a conditional run is recorded:
+    # the exact run refusal proves verification happened instead of Git proof.
+    expected = {"conditional_failed_drift": r"^CLOSEOUT_MERGE_RUN_MISMATCH$",
+                "conditional_foreign_pr_drift": r"^CLOSEOUT_PR_RUN_MISMATCH$"}.get(defect, "CLOSEOUT_")
+    with pytest.raises((mc.MergeCloseoutError, mc.lifecycle_observation.ObservationRefusal), match=expected):
         mc.collect_merged_run_evidence(tmp_path, ledger, observation, now=NOW)
     assert "closeout_run" not in observation["github"]
+
+
+def test_green_conditional_run_is_accepted_without_filter_proof(filtered_case, tmp_path):
+    """Defect class: a changed or unreadable filter must not refuse a conditional run that executed green."""
+    ledger, observation, runs, jobs, _, source, paths = filtered_case
+    observation["github"]["pr"]["files"] = paths[:] = ["src/nested/file"]
+    _add_filtered_run(runs, jobs)
+    source.update(drift=True, yaml="{")
+    updated, report = mc.collect_merged_run_evidence(tmp_path, ledger, observation, now=NOW)
+    assert report["closure_ready"], report
+    assert ".github/workflows/filtered.yml" in {row["path"] for row in report["execution"]["runs"]}
+    assert mc.lifecycle_observation.validated_merged_criteria(updated, observation)["closure_ready"]
 
 
 def test_target_job_cannot_supply_criterion_test_even_with_exact_steps(filtered_case, tmp_path):
@@ -1874,4 +1900,44 @@ def test_pinned_workflow_ignores_checkout_and_rejects_landing_drift(tmp_path):
         git(repo, "commit", "-am", "Change filter in landing")
         pull["merge_commit_sha"] = git(repo, "rev-parse", "HEAD")
         with pytest.raises(mc.lifecycle_observation.ObservationRefusal, match="CLOSEOUT_CONDITIONAL_PATHS_UNKNOWN"):
+            mc.lifecycle_observation._conditional_applies(pull, {"files": ["notes.md"]}, workflow)
+
+
+def test_missing_local_revision_has_its_own_actionable_refusal(tmp_path):
+    """Defect class: an unfetched revision must not masquerade as an unreadable filter."""
+    repo = tmp_path / "repo"
+    git(tmp_path, "init", "-q", "--initial-branch=main", str(repo))
+    git(repo, "config", "user.email", "tester@example.com")
+    git(repo, "config", "user.name", "Test User")
+    workflow = ".github/workflows/filtered.yml"
+    (repo / workflow).parent.mkdir(parents=True)
+    (repo / workflow).write_text("on:\n  pull_request:\n    paths: ['src/**']\n")
+    git(repo, "add", workflow)
+    git(repo, "commit", "-m", "Define filter")
+    base = git(repo, "rev-parse", "HEAD")
+    (repo / "notes.md").write_text("change")
+    git(repo, "add", "notes.md")
+    git(repo, "commit", "-m", "Change outside filter")
+    head = git(repo, "rev-parse", "HEAD")
+    unfetched = "0123456789abcdef" * 2 + "01234567"
+    pull = {"number": 77, "base": {"sha": unfetched, "ref": "main"}, "head": {"sha": head},
+            "merge_commit_sha": head, "changed_files": 1}
+    refusal = mc.lifecycle_observation.ObservationRefusal
+    with mc.lifecycle_observation.repository_context(repo):
+        with pytest.raises(refusal, match=(
+            rf"^CLOSEOUT_CONDITIONAL_REVISION_MISSING: {unfetched}; run git fetch --no-tags origin main "
+            r"refs/pull/77/head in the closeout checkout, then rerun closeout$"
+        )):
+            mc.lifecycle_observation._conditional_applies(pull, {"files": ["notes.md"]}, workflow)
+        # A valid branch name with shell metacharacters stays one quoted argument.
+        pull["base"]["ref"] = "release/(v1)"
+        with pytest.raises(refusal, match=re.escape("origin 'release/(v1)' refs/pull/77/head in")):
+            mc.lifecycle_observation._conditional_applies(pull, {"files": ["notes.md"]}, workflow)
+        pull["base"].update(sha=base, ref="main")
+        assert not mc.lifecycle_observation._conditional_applies(pull, {"files": ["notes.md"]}, workflow)
+        git(repo, "rm", "-q", workflow)
+        git(repo, "commit", "-m", "Remove filter in landing")
+        pull["merge_commit_sha"] = git(repo, "rev-parse", "HEAD")
+        # Every revision exists, so an absent workflow keeps the filter code.
+        with pytest.raises(refusal, match=r"^CLOSEOUT_CONDITIONAL_PATHS_UNKNOWN$"):
             mc.lifecycle_observation._conditional_applies(pull, {"files": ["notes.md"]}, workflow)

@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import hashlib
 import re
+import shlex
 from collections.abc import Mapping
 from contextlib import contextmanager
 from contextvars import ContextVar
@@ -756,9 +757,22 @@ def _conditional_applies(pull: Mapping[str, Any], pr: Mapping[str, Any], workflo
             or not isinstance(files, list) or not all(isinstance(p, str) and p for p in files)
             or type(changed) is not int or not 0 < changed <= len(files)):
         raise ObservationRefusal("CLOSEOUT_CONDITIONAL_PATHS_UNKNOWN")
+    # The PR base can advance. Also compare the fork point and the actual landing parent.
+    parent = merged + "^1"
+    missing = []
+    for revision in (base, head, merged, parent):
+        try:
+            tl._run_git(root, ["rev-parse", "--verify", "--quiet", f"{revision}^{{commit}}"])
+        except tl.LifecycleError:
+            missing.append(revision)
+        except OSError:
+            raise ObservationRefusal("CLOSEOUT_CONDITIONAL_PATHS_UNKNOWN") from None
+    if missing:
+        raise ObservationRefusal(
+            f"CLOSEOUT_CONDITIONAL_REVISION_MISSING: {' '.join(missing)}; run git fetch --no-tags origin "
+            f"{shlex.quote(pull['base']['ref'])} refs/pull/{pull['number']}/head in the closeout checkout, then rerun closeout"
+        )
     try:
-        # The PR base can advance. Also compare the fork point and the actual landing parent.
-        parent = merged + "^1"
         fork = tl._run_git(root, ["merge-base", "--all", parent, head])
         if not re.fullmatch(r"[0-9a-f]{40}", fork):
             raise ValueError
@@ -950,12 +964,12 @@ def merged_run_evidence(
     workflows, producers, conditional = closeout_workflows(repository, queued)
     if bool(producers) != (check_runs is not None):
         raise ObservationRefusal("CLOSEOUT_PR_CHECK_MISMATCH")
-    if conditional:
-        applies = _conditional_applies(pull, observed_pr, conditional)
-        if not any(row.get("path") == conditional for row in runs or []):
-            if applies:
-                raise ObservationRefusal(f"CLOSEOUT_MERGE_RUN_MISSING: pull_request {conditional}")
-            del workflows[conditional]
+    # A recorded conditional run is verified below like every other run, so its
+    # filter needs no Git proof. Only a missing run must prove non-applicability.
+    if conditional and not any(row.get("path") == conditional for row in runs or []):
+        if _conditional_applies(pull, observed_pr, conditional):
+            raise ObservationRefusal(f"CLOSEOUT_MERGE_RUN_MISSING: pull_request {conditional}")
+        del workflows[conditional]
     sha = merge if queued else head
     if not runs or len(runs) != len(workflows):
         raise ObservationRefusal("CLOSEOUT_MERGE_RUN_MISMATCH")
