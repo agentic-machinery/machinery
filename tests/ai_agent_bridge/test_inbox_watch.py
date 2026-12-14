@@ -182,3 +182,40 @@ def test_monitor_server_failure_is_retryable_without_remote_diagnostics(http_err
     with pytest.raises(RemoteUnavailableError) as error:
         RemoteEpicClient(opener=opener).health()
     assert str(error.value) == "Monitor API temporarily unavailable (503)"
+
+
+@pytest.mark.parametrize("damage", [
+    "missing", "declined", "receipt", "delivery", "pid", "float", "duplicate", "malformed", "timeout", "failure",
+])
+def test_keeper_must_attest_exact_current_handoff(damage, monkeypatch, tmp_path):
+    """False, ambiguous, stale and late replies never release the predecessor."""
+    import json
+    import subprocess
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+
+    from lu_machinery import host_context
+
+    request = _inbox_watch.SupervisoryRequest("delivery-a", "epic:1", "cto-handoff", 1, "a" * 64)
+    reply = dict(accepted=True, delivery_id=request.delivery_id, cto_receipt=request.cto_receipt, provider_pid=23)
+    reply.update({
+        "declined": {"accepted": 1}, "receipt": {"cto_receipt": "b" * 64}, "delivery": {"delivery_id": "other"},
+        "pid": {"provider_pid": 25}, "float": {"provider_pid": 23.0},
+    }.get(damage, {}))
+    output = json.dumps(reply)
+    if damage == "duplicate":
+        output = '{"accepted":false,' + output[1:]
+    if damage == "malformed":
+        output = "[]"
+    context = Mock(spec=host_context.HostContext)
+    context.private_tools = {} if damage == "missing" else {
+        "cto-handoff-verify": SimpleNamespace(path=tmp_path / "verifier"),
+    }
+    monkeypatch.setattr(host_context, "load_host_context", lambda: context)
+    run = Mock(return_value=subprocess.CompletedProcess([], int(damage == "failure"), stdout=output.encode()))
+    if damage == "timeout":
+        run.side_effect = subprocess.TimeoutExpired("verifier", 10)
+    monkeypatch.setattr(subprocess, "run", run)
+    with pytest.raises(ValueError):
+        _inbox_watch.verify_keeper_acceptance(request, 23)
+    assert run.call_count == int(damage != "missing")

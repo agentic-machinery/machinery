@@ -545,7 +545,26 @@ session_supervisor_codex_cto_verify_replay() {
     && launcher_codex_cto_verify_native
 }
 
+session_supervisor_cto_handoff() {
+  local py
+  [ "${SESSION_SEAT:-}" = cto ] && [ "${LC_MODE:-}" = driver ] || return 3
+  case "${0##*/}:$LC_PROVIDER" in
+    start-claude-cto.sh:claude|start-codex-cto.sh:codex) ;;
+    *) return 3 ;;
+  esac
+  py="$(launcher_project_python 2>/dev/null)" || return 3
+  project_python_run "$py" -c '
+import sys
+from lu_machinery.ai_agent_bridge._inbox_watch import launcher_cto_handoff
+sys.exit(launcher_cto_handoff(*sys.argv[1:]))
+' "$1" "$LC_SUPERVISORY_DELIVERY" "${LC_DRIVER_CHILD_PID:-}"
+}
+
 session_supervisor_preflight_successor() {
+  if [[ "${LC_SUPERVISORY_DELIVERY:-}" == cto-handoff:* ]]; then
+    session_supervisor_cto_handoff verify
+    return $?
+  fi
   if [ "${0##*/}" = start-claude-cto.sh ]; then
     LC_CTO_SUCCESSOR_WRAPPER="$HOME/.local/bin/lu-start-cto"
     LC_CTO_SUCCESSOR_SIGNATURE=""
