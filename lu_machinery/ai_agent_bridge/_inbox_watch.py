@@ -23,7 +23,7 @@ import sys
 import time
 from collections.abc import Callable
 from dataclasses import dataclass, replace
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -58,6 +58,9 @@ SUPERVISORY_RESTART_EXIT = 75
 SUPERVISORY_TRANSIENT_EXIT = 76
 SUPERVISORY_DELIVERY_SECONDS = 60
 _CTO_VERIFY_SECONDS = 10
+# Normal shutdown needs the 10s TERM grace, a Monitor close and time to reap
+# and start the acknowledgment process. A held retry can reuse an aging fence.
+_CTO_CLOSE_WINDOW = timedelta(seconds=30)
 
 
 @dataclass(frozen=True)
@@ -217,16 +220,17 @@ def consume_supervisory_event(
     delivery = pending_supervisory_delivery(service, lease.stream_id)
     if delivery is None:
         return MONITOR_NOT_CONTACTED
-    # Fence the live lease before claiming. Idle polls never reach this call.
-    supervisor.build_capsule(role="driver", stream_id=lease.stream_id, lease=lease)
-    if restart_preflight is not None:
-        try:
-            pending_request = read_supervisory_request(service, delivery.delivery_id, lease.stream_id)
-        except (ValueError, TypeError):
-            # Invalid events still follow the fenced refusal path below.
-            pending_request = None
+    # Remember the original action before touching Monitor or consuming the
+    # delivery. A second queue lookup after an error may fail or see a new head.
+    try:
+        pending_request = read_supervisory_request(service, delivery.delivery_id, lease.stream_id)
+    except (ValueError, TypeError):
+        pending_request = None  # Invalid events still follow the fenced refusal path.
+    try:
+        supervisor.build_capsule(role="driver", stream_id=lease.stream_id, lease=lease)
         if (
-            pending_request is not None
+            restart_preflight is not None
+            and pending_request is not None
             and pending_request.action == "restart"
             and pending_request.generation == lease.generation
             and not restart_preflight()
@@ -235,59 +239,65 @@ def consume_supervisory_event(
             # unavailable. This also protects a replay after launcher preflight
             # loses a race with the CLI disappearing after preparation.
             return None
-    now_value = now or datetime.now(UTC).isoformat()
-    if delivery.state == "running":
-        expires = datetime.fromisoformat(delivery.lease_expires_at.replace("Z", "+00:00"))
-        if expires > datetime.fromisoformat(now_value.replace("Z", "+00:00")):
-            if delivery.lease_owner != worker_id:
+        now_value = now or datetime.now(UTC).isoformat()
+        if delivery.state == "running":
+            expires = datetime.fromisoformat(delivery.lease_expires_at.replace("Z", "+00:00"))
+            if expires > datetime.fromisoformat(now_value.replace("Z", "+00:00")):
+                if delivery.lease_owner != worker_id:
+                    return None
+            else:
+                delivery = None
+        if delivery is None or delivery.state == "queued":
+            claimed = service.claim_next_delivery(
+                supervisory_recipient(lease.stream_id), worker_id,
+                lease_seconds=SUPERVISORY_DELIVERY_SECONDS, max_attempts=3, now=now,
+            )
+            if claimed is None:
                 return None
-        else:
-            delivery = None
-    if delivery is None or delivery.state == "queued":
-        claimed = service.claim_next_delivery(
-            supervisory_recipient(lease.stream_id), worker_id,
-            lease_seconds=SUPERVISORY_DELIVERY_SECONDS, max_attempts=3, now=now,
+            delivery = claimed.delivery
+        args: _DeliveryFence = {"worker_id": worker_id, "fence_token": delivery.fence_token, "now": now}
+        generation_identity = hashlib.sha256(json.dumps(
+            supervisor.remote._lease_payload(lease), sort_keys=True,
+        ).encode()).hexdigest()
+        service.record_supervisory_consumption(
+            delivery.delivery_id, driver_generation=generation_identity, **args,
         )
-        if claimed is None:
-            return None
-        delivery = claimed.delivery
-    args: _DeliveryFence = {"worker_id": worker_id, "fence_token": delivery.fence_token, "now": now}
-    generation_identity = hashlib.sha256(json.dumps(
-        supervisor.remote._lease_payload(lease), sort_keys=True,
-    ).encode()).hexdigest()
-    service.record_supervisory_consumption(
-        delivery.delivery_id, driver_generation=generation_identity, **args,
-    )
-    # Consumption is intent. Reconcile authority again before preparing any exit.
-    supervisor.build_capsule(role="driver", stream_id=lease.stream_id, lease=lease)
-    try:
-        request = read_supervisory_request(service, delivery.delivery_id, lease.stream_id)
-    except (ValueError, TypeError):
-        service.refuse_supervisory_delivery(delivery.delivery_id, result=b"invalid-event", **args)
-        return None
-    if request.generation > lease.generation:
-        service.refuse_supervisory_delivery(delivery.delivery_id, result=b"future-generation", **args)
-    elif request.generation < lease.generation:
-        if (request.action != "cto-handoff" and lease.session_id == request.successor_session_id
-                and lease.generation == request.generation + 1):
-            service.act_on_supervisory_delivery(delivery.delivery_id, acknowledgment=b"successor-live", **args)
-        else:
-            service.refuse_supervisory_delivery(delivery.delivery_id, result=b"superseded-generation", **args)
-    elif request.action == "cto-handoff":
-        return replace(request, fence_token=delivery.fence_token)
-    elif request.action == "wake":
-        service.act_on_supervisory_delivery(delivery.delivery_id, acknowledgment=b"already-live", **args)
-    else:
-        supervisor.handoff_driver(
-            role="driver", lease=lease, entry_type="state",
-            body=request.prepared_body,
-            idempotency_key="supervisory-restart-" + hashlib.sha256(
-                f"{delivery.delivery_id}:{lease.generation}".encode(),
-            ).hexdigest()[:32],
-        )
+        # Consumption is intent. Reconcile authority again before preparing any exit.
         supervisor.build_capsule(role="driver", stream_id=lease.stream_id, lease=lease)
-        return request
-    return None
+        try:
+            request = read_supervisory_request(service, delivery.delivery_id, lease.stream_id)
+        except (ValueError, TypeError):
+            service.refuse_supervisory_delivery(delivery.delivery_id, result=b"invalid-event", **args)
+            return None
+        if request.generation > lease.generation:
+            service.refuse_supervisory_delivery(delivery.delivery_id, result=b"future-generation", **args)
+        elif request.generation < lease.generation:
+            if (request.action != "cto-handoff" and lease.session_id == request.successor_session_id
+                    and lease.generation == request.generation + 1):
+                service.act_on_supervisory_delivery(delivery.delivery_id, acknowledgment=b"successor-live", **args)
+            else:
+                service.refuse_supervisory_delivery(delivery.delivery_id, result=b"superseded-generation", **args)
+        elif request.action == "cto-handoff":
+            return replace(request, fence_token=delivery.fence_token)
+        elif request.action == "wake":
+            service.act_on_supervisory_delivery(delivery.delivery_id, acknowledgment=b"already-live", **args)
+        else:
+            supervisor.handoff_driver(
+                role="driver", lease=lease, entry_type="state",
+                body=request.prepared_body,
+                idempotency_key="supervisory-restart-" + hashlib.sha256(
+                    f"{delivery.delivery_id}:{lease.generation}".encode(),
+                ).hexdigest()[:32],
+            )
+            supervisor.build_capsule(role="driver", stream_id=lease.stream_id, lease=lease)
+            return request
+        return None
+    except Exception:
+        if pending_request is None or pending_request.action != "cto-handoff":
+            raise
+        # The launcher's ordinary watcher-failure path would stop the child.
+        print("inbox watcher: CTO_ROLLOVER_AUTHORITY_UNVERIFIED", file=sys.stderr, flush=True)
+        return None
 
 
 def wake_driver_once(
@@ -391,9 +401,13 @@ def launcher_cto_handoff(phase: str, wake: str, child: str) -> int:
             # A delayed reply cannot authorize a different child, transfer, lease or delivery.
             require_cto_predecessor(lease, request.cto_receipt)
             service.read_delivery_body(delivery_id, worker_id=worker, fence_token=int(fence))
-            deadline = service.get_delivery(delivery_id).deadline_at
-            if deadline is not None and parse_timestamp(deadline) <= datetime.now(UTC):
-                raise ValueError("CTO_ROLLOVER_DELIVERY_EXPIRED")
+            delivery = service.get_delivery(delivery_id)
+            close_by = datetime.now(UTC) + _CTO_CLOSE_WINDOW
+            if (
+                not delivery.lease_expires_at or parse_timestamp(delivery.lease_expires_at) <= close_by
+                or (delivery.deadline_at is not None and parse_timestamp(delivery.deadline_at) <= close_by)
+            ):
+                raise ValueError("CTO_ROLLOVER_CLOSE_WINDOW")
             if not provider.is_running() or provider.status() == psutil.STATUS_ZOMBIE or provider.ppid() != os.getppid():
                 raise ValueError("CTO_ROLLOVER_PROVIDER_MISMATCH")
             if time.monotonic() - started >= _CTO_VERIFY_SECONDS:
@@ -484,16 +498,6 @@ def run_live_supervisory_watcher(*, interval_seconds: float = DEFAULT_POLL_INTER
                     outage = True
                 delay = backoff
                 backoff = min(backoff * 2, _MONITOR_BACKOFF_MAX_SECONDS)
-                continue
-            except (RuntimeError, ValueError, sqlite3.Error, OSError):
-                # The ordinary watcher error path stops its provider. Never turn
-                # lost evidence for a directed handoff into permission to exit.
-                pending = pending_supervisory_delivery(service, lease.stream_id)
-                if pending is None or read_supervisory_request(
-                    service, pending.delivery_id, lease.stream_id,
-                ).action != "cto-handoff":
-                    raise
-                print("inbox watcher: CTO_ROLLOVER_AUTHORITY_UNVERIFIED", file=sys.stderr, flush=True)
                 continue
             if request is MONITOR_NOT_CONTACTED:
                 # Idle. Monitor was not called, so this is not a recovery.

@@ -50,6 +50,11 @@ keeper must explicitly accept. An idle attached terminal is eligible. A draft,
 active command, human input, pause or missing evidence must hold the switch.
 On a `CTO_ROLLOVER_*` hold, inspect the current request and keeper decision.
 Never infer permission from elapsed time or send a generic restart to recover.
+If the delivery fence or deadline has 30 seconds or less remaining after
+verification, `CTO_ROLLOVER_CLOSE_WINDOW` retains the provider. This reserves
+time for normal termination, Monitor close and acknowledgment. Only a fresh
+verification under a sufficient Fleet window can proceed. A prolonged Monitor
+outage can still prevent closure, so check both the lease and acknowledgment.
 
 The launcher reaps the child, closes its exact lease and acknowledges
 `predecessor-closed`. It never replays the launcher for this action, even if

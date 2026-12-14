@@ -713,9 +713,11 @@ def test_invalid_directed_receipt_cannot_stop_an_attached_provider(cto_predecess
     assert th.load_state(case.root / case.prepared["state_file"])["replacement"]["status"] == "pending_start"
 
 
-@pytest.mark.parametrize("source,target", [("codex", "claude"), ("claude", "codex")])
+@pytest.mark.parametrize("source,target", [
+    ("codex", "claude"), ("claude", "codex"), ("codex", "codex"), ("claude", "claude"),
+])
 def test_directed_exit_reaps_without_generic_replay(cto_predecessor, source, target, tmp_path):
-    """Consumer contract only. A test verifier cannot prove keeper selection or successor startup."""
+    """Ready and held-then-accepted exits must acknowledge without replay, even on the same provider."""
     from lu_machinery.ai_agent_bridge._inbox_watch import supervisory_launch_plan
 
     verifier = tmp_path / "verifier"
@@ -724,6 +726,8 @@ def test_directed_exit_reaps_without_generic_replay(cto_predecessor, source, tar
         "verb, d, delivery, r, receipt, p, pid = sys.argv[1:]\n"
         "assert (verb, d, r, p) == ('cto-handoff-verify', '--delivery-id', '--cto-receipt', '--provider-pid')\n"
         "assert pid == Path('child').read_text().strip()\n"
+        f"if {source == target} and not Path('held').exists():\n"
+        "    Path('held').write_text(delivery)\n    sys.exit(3)\n"
         "print(json.dumps(dict(accepted=True, delivery_id=delivery, cto_receipt=receipt, provider_pid=int(pid))))\n"
     )
     verifier.chmod(0o700)
@@ -735,8 +739,11 @@ def test_directed_exit_reaps_without_generic_replay(cto_predecessor, source, tar
                              stream_id=stream, cto_receipt=case.receipt)),
     ).delivery_ids
     assert supervisory_launch_plan(case.service, None, did, stream) is None
-    stdout, stderr = case.proc.communicate(timeout=35)
+    stdout, stderr = case.proc.communicate(timeout=55)
     assert case.proc.returncode == 0, (stdout, stderr)
+    if source == target:
+        assert (case.root / "held").read_text() == did
+        assert "CTO_ROLLOVER_VERIFIER_REFUSED" in stderr
     assert (case.root / "stopped").exists()
     assert case.remote.stream(stream)["lease"]["state"] == "released"
     assert case.service.supervisory_delivery_status(did) == "acted_on"
