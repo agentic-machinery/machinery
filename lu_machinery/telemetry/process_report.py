@@ -48,7 +48,6 @@ WEEK = timedelta(days=7)
 WEEKS = ("this_week", "last_week")
 TELEMETRY = "telemetry"
 MODEL_STATS = "model_stats"
-TRUSTED_ONLY = "trusted_scope_only"
 WORKER_STATUSES = ("done", "no_deliverable", "failed", "timeout", "rate_limited", "cancelled", "crashed")
 _MICROSECOND = timedelta(microseconds=1)
 _Window = tuple[datetime, datetime]
@@ -457,7 +456,7 @@ def build(read: query._Read, *, until: str | None = None, junit: Path | None = N
     matched = ({"this_week": (matched_from + WEEK, end), "last_week": (matched_from, end - WEEK)}
                if matched_from < end - WEEK else None)
     trusted = read.caller is query.TRUSTED_CALLER and read.host_id is None
-    withheld_reason = TRUSTED_ONLY if read.caller is query.PUBLIC_CALLER else "server_scope_unavailable"
+    withheld_reason = "trusted_scope_only" if read.caller is query.PUBLIC_CALLER else "server_scope_unavailable"
     log_missing = not any(emit.events_root(read.batch_state).joinpath(scope).is_dir() for scope in read.caller.scopes)
     junit_dir = junit if junit is not None else query.junit_root(read.batch_state)
     read_rows = rows or (lambda: _model_stats_rows(read.batch_state))
