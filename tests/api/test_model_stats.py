@@ -6486,3 +6486,115 @@ def test_refresh_outcomes_logged_counted_and_unwedged_on_thread_start_failure(tm
         with stats._refreshing_lock:
             stats._flights.pop(public_key, None)
             stats._refresh_counts.pop(public_key, None)
+
+
+def test_collection_and_refresh_keep_stat_validated_catalog_cache_and_reload_on_edit(tmp_path, monkeypatch):
+    """Defect class: per-collection or refresh_readings() cache reset calling load_model_catalog.cache_clear()
+    on unchanged catalog files, forcing concurrent readers to re-parse model_catalog.yaml under startup
+    contention, or failing to revalidate on disk edits and errors."""
+    from lu_machinery.config_layer import loader as config_loader
+    from lu_machinery.review import model_catalog
+
+    override_dir = tmp_path / "config_overrides"
+    override_dir.mkdir(mode=0o700)
+    monkeypatch.setenv("LU_CONFIG_DIR", str(override_dir))
+
+    batch_state, tasks = _state(tmp_path)
+    _record(
+        tasks, "cache-w-1", repo="public", model="cache-live-override-model",
+        resolved_model="cache-live-override-model", resolved_model_known=True, duration_s=90,
+    )
+    rows.backfill(tasks, batch_state)
+
+    # Prime the process-wide stat-validated catalog cache as Monitor startup does.
+    assert model_catalog.load_model_catalog() is not None
+
+    cache_clears = 0
+    orig_clear = rows.load_model_catalog.cache_clear
+
+    def counted_clear() -> None:
+        nonlocal cache_clears
+        cache_clears += 1
+        orig_clear()
+
+    catalog_parses = 0
+    orig_load_config = config_loader.load_config
+
+    def counted_load_config(name: str, *args, **kwargs):
+        nonlocal catalog_parses
+        if name == "model_catalog.yaml":
+            catalog_parses += 1
+        return orig_load_config(name, *args, **kwargs)
+
+    cache_key_calls = 0
+    orig_cache_key = config_loader.config_cache_key
+
+    def counted_cache_key(*args, **kwargs):
+        nonlocal cache_key_calls
+        cache_key_calls += 1
+        return orig_cache_key(*args, **kwargs)
+
+    monkeypatch.setattr(rows.load_model_catalog, "cache_clear", counted_clear)
+    monkeypatch.setattr(config_loader, "load_config", counted_load_config)
+    monkeypatch.setattr(config_loader, "config_cache_key", counted_cache_key)
+    monkeypatch.setattr(rows, "config_cache_key", counted_cache_key)
+    try:
+        # Both full and public collections plus refresh_readings() must not clear or re-parse an unchanged catalog.
+        before = stats.collect(batch_state, tmp_path, NOW, landing=stats.Landing(), public_only=False)
+        stats.collect(batch_state, tmp_path, NOW, landing=stats.Landing(), public_only=True)
+        rows.refresh_readings()
+        assert cache_clears == 0, f"per-collection/refresh cache reset called cache_clear() {cache_clears} times"
+        assert catalog_parses == 0, f"unchanged model_catalog.yaml was re-parsed {catalog_parses} times"
+        before_models = {m["model"]: m["identity"] for m in before["windows"]["7d"]["models"]}
+        assert before_models["cache-live-override-model"] == "not_in_catalog"
+
+        # Cold unpinned retired_subscription_model misses must reuse the epoch's validated reading (1 stat check per
+        # subsequent model, not 2) and never trigger a catalog re-parse.
+        assert rows.retired_subscription_model("claude-opus-5-5") is False
+        cache_key_calls = 0
+        assert rows.retired_subscription_model("gpt-6.2-sol") is False
+        assert rows.retired_subscription_model("gemini-4-neon-high") is False
+        assert cache_key_calls == 2, f"unpinned retired_subscription_model re-statted {cache_key_calls} times for 2 misses"
+        assert catalog_parses == 0
+
+        # Editing model_catalog.yaml on disk must still invalidate and reload immediately without cache_clear().
+        override = override_dir / "model_catalog.yaml"
+        override.write_text(
+            (
+                "models:\n"
+                "  cache-live-override-model:\n"
+                "    family: openai\n"
+                "    tier: frontier_practical\n"
+                "    lifecycle: active\n"
+                "    roles: [implementation]\n"
+                "    transports: [native_codex]\n"
+                "    strengths: [canary]\n"
+                "    weaknesses: [canary]\n"
+                "    notes: live reload proof model\n"
+                "    sources: ['https://example.com/canary']\n"
+                "  kimi-code/k3:\n"
+                "    aliases:\n"
+                "      - cache-retired-alias\n"
+            ),
+            encoding="utf-8",
+        )
+        override.chmod(0o600)
+        after = stats.collect(batch_state, tmp_path, NOW, landing=stats.Landing(), public_only=False)
+        after_models = {m["model"]: m["identity"] for m in after["windows"]["7d"]["models"]}
+        assert after_models["cache-live-override-model"] == "catalog"
+        assert rows.retired_subscription_model("cache-retired-alias") is True
+        assert catalog_parses == 1
+        assert cache_clears == 0
+
+        # A broken override fails closed for that collection and recovers cleanly once removed.
+        override.write_text("models: [\n", encoding="utf-8")
+        broken = stats.collect(batch_state, tmp_path, NOW, landing=stats.Landing(), public_only=False)
+        assert broken["windows"]["7d"]["idle_catalog_models"] is None
+        override.unlink()
+        recovered = stats.collect(batch_state, tmp_path, NOW, landing=stats.Landing(), public_only=False)
+        assert recovered["windows"]["7d"]["idle_catalog_models"] is not None
+        recovered_models = {m["model"]: m["identity"] for m in recovered["windows"]["7d"]["models"]}
+        assert recovered_models["cache-live-override-model"] == "not_in_catalog"
+        assert rows.retired_subscription_model("cache-retired-alias") is False
+    finally:
+        rows.refresh_readings()
