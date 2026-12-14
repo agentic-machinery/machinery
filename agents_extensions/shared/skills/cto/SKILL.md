@@ -43,7 +43,8 @@ Use the [compact tool recipes](references/recipes.md#keep-tool-results-small) by
 Find the relevant heading with `rg -n '^## '` and read that section.
 Verify every reported fact this turn with a command, file line, run ID or SHA. Label a gap
 `NOT CHECKED` with the command that would settle it. Verify a limitation before relying on
-it. Use `date -u` in the same command that uses the timestamp.
+it. Get fresh timestamps with `date -u`. For a message or issue body, follow the
+[literal draft procedure](references/recipes.md#publish-orders).
 
 Follow core P6 and operator-expectations item 12 for approval. Continue independent
 approved work while an operator-only decision waits. Verify the restriction, record a
