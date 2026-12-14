@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 from dataclasses import replace
+from datetime import UTC, datetime, timedelta
 
 import pytest
 
@@ -594,7 +595,7 @@ def test_resolve_reviewer_headroom_stop_reads_the_default_claude_account(
         assert "MODEL_HEADROOM" in opus["reason"]
 
 
-def _claude_author_cli(tmp_path, capsys, data):
+def _claude_author_cli(tmp_path, capsys, data, *, risk="critical", profile="code"):
     path = tmp_path / "snapshot.json"
     path.write_text(json.dumps(data))
     code = closeout_cli.main(
@@ -605,7 +606,9 @@ def _claude_author_cli(tmp_path, capsys, data):
             "--author-model",
             "claude-opus-5-5",
             "--risk",
-            "critical",
+            risk,
+            "--review-profile",
+            profile,
             "--owned-path",
             "ordinary.py",
             "--language-lane",
@@ -614,6 +617,67 @@ def _claude_author_cli(tmp_path, capsys, data):
         ]
     )
     return code, json.loads(capsys.readouterr().out)
+
+
+@pytest.mark.parametrize("risk", ["critical", "high", "medium", "low"])
+def test_stale_routing_withdrawal_reports_retry_instead_of_silent_exclusion(tmp_path, capsys, monkeypatch, risk):
+    from lu_machinery.api import state_router
+
+    now = datetime(2026, 12, 14, 15, 40, tzinfo=UTC)
+
+    class FixedClock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return now.astimezone(tz)
+
+    monkeypatch.setattr("lu_machinery.review.reviewer_resolver.datetime", FixedClock)
+    monkeypatch.setattr(state_router, "ROUTING_BUDGET_TTL_S", 37)
+    monkeypatch.setattr("lu_machinery.review.reviewer_resolver._agy_account_usable", lambda _: True)
+    row = {"status": "unknown", "health": {"healthy": True}, "eligible": False, "remaining_pct": 80}
+    data = {
+        "diagnostics": {"stale": True, "data_age_s": 901, "stale_threshold_s": 900},
+        "agents": {"codex": row, "agy": row, "gemini": row, "grok": {"status": "unhealthy"}},
+        "codex_accounts": {"codex:a": row, "codex:b": row},
+        "agy_accounts": {"agy:gemini:b": row},
+    }
+    code, result = _claude_author_cli(tmp_path, capsys, data, risk=risk, profile="infra")
+    assert code == 1 and result["selected"] is None
+    assert result["reason_code"] == "REVIEW_ROUTING_STALE"
+    detail = result["fail_closed_reason"]
+    assert "retryable=true" in detail and "data_age_s=901" in detail and "stale_threshold_s=900" in detail
+    attempt = datetime.fromisoformat(detail.split("next_refresh_attempt_at=")[1].split()[0])
+    assert attempt == now + timedelta(seconds=37)
+    sol = [seat for seat in result["trace"] if seat["concrete_model"] == CURRENT_SOL]
+    assert len(sol) == 2
+    for seat in sol:
+        assert seat["name"] in detail and "stale" in seat["reason"]
+    assert "claude-opus-5-5" not in detail
+    assert json.loads((tmp_path / "state.json").read_text())["resolved_reviewer"] == result
+
+
+@pytest.mark.parametrize("stale", [False, True])
+def test_stale_probe_without_allowance_is_retryable_but_fresh_route_denial_is_not(stale):
+    data = snapshot(eligible=False, freshness="stale_last_good" if stale else "fresh", age_s=5)
+    data["agents"]["claude"].pop("remaining_pct")
+    data["agents"]["claude"].pop("codexbar")
+    result = resolve_reviewer(inputs(data), recent_review_counts={})
+    assert result.selected is None
+    assert result.reason_code == ("REVIEW_ROUTING_STALE" if stale else None)
+
+
+@pytest.mark.parametrize("block", [{"login_state": "NEED_LOGIN"}, {"health": {"healthy": False}},
+                                   {"runtime": {"headroom_blocked": True}}, {"scheduler": {"capacity_exhausted": True}}])
+def test_stale_snapshot_does_not_make_an_operational_block_retryable(block):
+    result = resolve_reviewer(inputs(snapshot(stale=True, eligible=False, **block)), recent_review_counts={})
+    assert result.selected is None and result.reason_code is None
+
+
+def test_unrelated_stale_seat_does_not_mask_a_same_family_pin():
+    request = replace(inputs(snapshot(stale=True, eligible=False)), pinned_candidate="openai_frontier",
+                      pressure_override_reason="exercise the family gate")
+    result = resolve_reviewer(request, recent_review_counts={})
+    assert result.selected is None and result.reason_code is None
+    assert "failed a hard eligibility gate" in result.fail_closed_reason
 
 
 def test_unresolved_default_account_removes_only_claude_seats(tmp_path, capsys, monkeypatch):

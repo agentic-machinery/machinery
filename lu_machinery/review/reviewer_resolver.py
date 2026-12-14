@@ -55,6 +55,7 @@ from lu_machinery.review.app_bot_authorship import VERIFIED_APP_BOT
 from lu_machinery.review.capacity import (
     ALLOWANCE_EXHAUSTED,
     ALLOWANCE_EXHAUSTION_REASONS,
+    STALE_ROUTE,
     ReviewCapacity,
     review_capacity,
     review_capacity_action,
@@ -101,6 +102,7 @@ _CODE_INFRA_REVIEW_CLASSES = frozenset(
     f"{profile}/{risk}" for profile in VALID_REVIEW_PROFILES for risk in (*VALID_RISKS, "unknown")
 )
 _BROWSER_UNAVAILABLE = "REVIEW_BROWSER_UNAVAILABLE"
+_ROUTING_STALE = "REVIEW_ROUTING_STALE"
 
 
 def _reject_duplicate_members(pairs: list[tuple[str, object]]) -> dict[str, object]:
@@ -1301,8 +1303,9 @@ class ReviewerResolution:
     def reason_code(self) -> str | None:
         # Typed refusals use a prefix in the existing receipt field. Ordinary
         # resolutions keep the same serialized fields as historical receipts.
-        if self.fail_closed_reason and self.fail_closed_reason.startswith(f"{_BROWSER_UNAVAILABLE}:"):
-            return _BROWSER_UNAVAILABLE
+        for code in (_BROWSER_UNAVAILABLE, _ROUTING_STALE):
+            if self.fail_closed_reason and self.fail_closed_reason.startswith(f"{code}:"):
+                return code
         return None
 
     @property
@@ -1329,14 +1332,35 @@ _DUAL_FAMILY_QUORUM_RULE = (
 )
 
 
-def _browser_requirement_refusal(
-    resolution: ReviewerResolution, required: frozenset[str],
-) -> ReviewerResolution:
-    if "browser" not in required:
-        return resolution
-    detail = f"{_BROWSER_UNAVAILABLE}: no eligible review plan satisfies the required browser capability"
-    if resolution.fail_closed_reason:
-        detail = f"{detail}; {resolution.fail_closed_reason}"
+def _plan_refusal(resolution: ReviewerResolution, inputs: ResolverInputs) -> ReviewerResolution:
+    """Explain a failed selection without treating unrelated capacity readings as its cause."""
+    detail = resolution.fail_closed_reason
+    stale = [
+        row.name for row in resolution.trace
+        if row.reason == STALE_ROUTE and row.health != "unhealthy"
+        and (not inputs.pinned_candidate or row.name == inputs.pinned_candidate)
+    ]
+    if stale:
+        from lu_machinery.api.state_router import ROUTING_BUDGET_TTL_S
+
+        # Monitor refreshes asynchronously. A new read after one cache TTL can
+        # trigger another attempt, but cannot guarantee a fresh observation.
+        attempt = datetime.now(UTC) + timedelta(seconds=ROUTING_BUDGET_TTL_S)
+        fields = [f"stale_routes={','.join(stale)}"]
+        diagnostics = (inputs.routing_snapshot or {}).get("diagnostics")
+        if isinstance(diagnostics, Mapping):
+            fields.append(f"snapshot_freshness={credit_lane.snapshot_freshness(diagnostics)[0]}")
+            for key in ("data_age_s", "stale_threshold_s"):
+                value = diagnostics.get(key)
+                if type(value) is int or (isinstance(value, float) and math.isfinite(value)):
+                    fields.append(f"{key}={value}")
+        fields.append(f"next_refresh_attempt_at={attempt.isoformat()}")
+        if detail:
+            fields.append(detail)
+        detail = f"{_ROUTING_STALE}: retryable=true " + " ".join(fields)
+    if "browser" in inputs.required_capabilities:
+        browser = f"{_BROWSER_UNAVAILABLE}: no eligible review plan satisfies the required browser capability"
+        detail = f"{browser}; {detail}" if detail else browser
     return replace(resolution, fail_closed_reason=detail)
 
 
@@ -2588,7 +2612,7 @@ def resolve_reviewer(
                 resolved_risk=risk,
                 fail_closed_reason=quorum_failure,
             )
-            return _browser_requirement_refusal(resolution, inputs.required_capabilities)
+            return _plan_refusal(resolution, inputs)
         quorum_results: list[CandidateResult] = []
         for _, seat_result, _ in (first, second):
             promoted = replace(seat_result, status="selected")
@@ -2643,7 +2667,7 @@ def resolve_reviewer(
                 resolved_risk=risk,
                 fail_closed_reason=f"explicit reviewer pin {inputs.pinned_candidate!r} failed a hard eligibility gate",
             )
-            return _browser_requirement_refusal(resolution, inputs.required_capabilities)
+            return _plan_refusal(resolution, inputs)
         candidate, best, selected_rung_index = pinned[0]
         selected = best
     elif eligible_by_fit_and_tier:
@@ -2770,5 +2794,5 @@ def resolve_reviewer(
         fail_closed_reason=failure,
     )
     if selected is None:
-        return _browser_requirement_refusal(resolution, inputs.required_capabilities)
+        return _plan_refusal(resolution, inputs)
     return resolution
