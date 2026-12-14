@@ -1022,12 +1022,21 @@ Related: {_MACHINERY}/agy_hooks/driver_state_inject.sh; #10201, #10297.
     sub.add_parser("agy-pretool-hook", help="AGY PreToolUse hook: deny ask_question for drivers.")
     sub.add_parser("claude-hook", help="Claude Code SessionStart/UserPromptSubmit hook: additionalContext JSON.")
     sub.add_parser("claude-stop-hook", help="Claude Code Stop hook: block when the turn ends against policy.")
-    p_codex = sub.add_parser("codex-cto-identity", help="Check the official Codex CTO hook identity from stdin.")
-    p_codex.add_argument("event", choices=("SessionStart", "PreToolUse", "UserPromptSubmit"))
+    p_codex = sub.add_parser(
+        "codex-cto-identity",
+        help="Check the official Codex CTO hook identity from stdin.",
+        description="Verify a native CTO hook payload against the current launcher lease. Only exit 0 permits work.",
+        epilog=f"Example: .venv/bin/python {entry} codex-cto-identity PreToolUse < hook-payload.json\n"
+        "Outputs: verified inbox worker on success. Exit codes: 0 verified, 75 Monitor temporarily unavailable, "
+        "2 unverified. Related: codex_hook_entry.sh (#2737).",
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+    )
+    p_codex.add_argument("event", choices=("SessionStart", "PreToolUse", "UserPromptSubmit"), help="Expected hook event.")
     p_codex.add_argument("--bind", action="store_true", help="Bind a validated startup event to its current lease.")
     args = parser.parse_args(argv)
     if args.cmd == "codex-cto-identity":
         from lu_machinery.session_supervisor import SupervisorError, codex_cto_hook_identity
+        from lu_machinery.session_supervisor.remote import RemoteUnavailableError
 
         payload = sys.stdin.read(1_048_577)
         if len(payload) > 1_048_576:
@@ -1038,6 +1047,9 @@ Related: {_MACHINERY}/agy_hooks/driver_state_inject.sh; #10201, #10297.
             print(codex_cto_hook_identity(_payload(payload), args.event, bind=args.bind))
             return 0
         except SupervisorError as exc:
+            if isinstance(exc.__cause__, RemoteUnavailableError):
+                print("cto-codex-hook-monitor-unavailable", file=sys.stderr)
+                return os.EX_TEMPFAIL
             print(str(exc), file=sys.stderr)
             return 2
         except (MachineryConfigError, OSError, ValueError):
