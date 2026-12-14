@@ -725,28 +725,47 @@ def _refuse_unreadable_recipient(args: argparse.Namespace) -> int | None:
     return EXIT_ERROR
 
 
+def _through_broker(verb: str, payload: dict[str, Any]) -> int:
+    from lu_machinery.dispatcher.write_boundary import broker_call
+
+    try:
+        reply = broker_call(verb, payload)
+    except OSError as exc:
+        raise FleetCommsCliError("the Fleet relay is unavailable") from exc
+    sys.stdout.write(reply["stdout"])
+    sys.stderr.write(reply["stderr"])
+    return EXIT_OK if reply["returncode"] == 0 else EXIT_ERROR
+
+
 def cmd_deliveries(args: argparse.Namespace) -> int:
     """Expose fenced delivery operations; read and receive return bodies to the lease holder."""
     from lu_machinery.control_plane.storage import ControlPlaneError
     from lu_machinery.fleet_comms.artifacts import ArtifactStoreError
     from lu_machinery.fleet_comms.authority import AuthorityService, AuthorityServiceError
 
+    broker = os.environ.get("LU_WRITE_BOUNDARY_BROKER")
+    if broker and (args.root is not None or args.deliveries_command not in {"receive", "ack"}):
+        raise FleetCommsCliError("read-only workers may only receive and ack their own deliveries without --root")
     if args.deliveries_command == "pending":
         from lu_machinery.fleet_comms.authority import pending_delivery_snapshot
 
         payload = pending_delivery_snapshot(args.recipient, root=_authority_root(args), limit=args.limit)
         sys.stdout.write(_json_dump(payload))
         return EXIT_OK if payload["probe"] == "ok" else EXIT_ERROR
-    if args.deliveries_command in {"receive", "ack"} and (alias := _peer_relay(args)) is not None:
+    if args.deliveries_command in {"receive", "ack"} and ((alias := _peer_relay(args)) is not None or broker):
         if args.deliveries_command == "receive":
             if args.recipient != args.worker_id or (args.lease_seconds, args.max_attempts) != (300, 3):
-                raise FleetCommsCliError("a placed worker receives as its task id (--recipient and --worker-id "
+                raise FleetCommsCliError("a relayed worker receives as its task id (--recipient and --worker-id "
                                          "match), with the default lease and attempts")
-            return peer_relay.forward(alias, {"verb": "receive", "task": args.recipient})
-        if args.acknowledgment_artifact_id is not None:
-            raise FleetCommsCliError("a placed worker's relayed ack takes no --acknowledgment-artifact-id")
-        return peer_relay.forward(alias, {"verb": "ack", "task": args.worker_id, "delivery_id": args.delivery_id,
-                                          "fence_token": args.fence_token})
+            request = {"verb": "receive", "task": args.recipient}
+        else:
+            if args.acknowledgment_artifact_id is not None:
+                raise FleetCommsCliError("a relayed ack takes no --acknowledgment-artifact-id")
+            request = {"verb": "ack", "task": args.worker_id, "delivery_id": args.delivery_id,
+                       "fence_token": args.fence_token}
+        if alias is not None and not broker:
+            return peer_relay.forward(alias, request)
+        return _through_broker("fleet-deliveries", request)
     if args.deliveries_command in {"claim", "receive"}:
         _refuse_kimi_recipients((args.recipient,))
         refused = _refuse_unreadable_recipient(args)
@@ -1046,23 +1065,14 @@ def cmd_channel_publish(args: argparse.Namespace) -> int:
     _refuse_kimi_recipients(args.recipient)
     body = _body_argument(args.body)
     if os.environ.get("LU_WRITE_BOUNDARY_BROKER"):
-        from lu_machinery.dispatcher.write_boundary import broker_call
-
         if (args.kind != "message" or len(args.recipient) != 1
                 or any(value is not None for value in (
                     args.conversation_id, args.in_reply_to, args.correlation_id, args.deadline_at, args.root,
                 ))):
-            raise FleetCommsCliError("a read-only worker can publish one plain final message to its dispatcher")
-        try:
-            reply = broker_call("fleet-publish", {
-                "channel": args.name, "body": body, "sender": args.sender,
-                "recipient": args.recipient[0],
-            })
-        except OSError as exc:
-            raise FleetCommsCliError("the final Fleet delivery relay is unavailable") from exc
-        sys.stdout.write(reply["stdout"])
-        sys.stderr.write(reply["stderr"])
-        return EXIT_OK if reply["returncode"] == 0 else EXIT_ERROR
+            raise FleetCommsCliError("a read-only worker may send its dispatcher one question and one final result")
+        return _through_broker("fleet-publish", {
+            "channel": args.name, "body": body, "sender": args.sender, "recipient": args.recipient[0],
+        })
     if (alias := _peer_relay(args)) is not None:
         if args.deadline_at is not None:
             raise FleetCommsCliError("a placed worker's relayed message takes no --deadline-at")
@@ -1676,7 +1686,8 @@ def build_parser() -> argparse.ArgumentParser:
         "publish", help="Append an immutable message and create fan-out deliveries"
     )
     channel_publish.add_argument("name")
-    channel_publish.add_argument("body", help="Message text or '-' for stdin")
+    channel_publish.add_argument("body", help="Message text or '-' for stdin. Native read-only workers may prefix "
+                                 "one question with 'question:' before sending their single final result.")
     channel_publish.add_argument("--sender", required=True)
     channel_publish.add_argument("--source", default="operator")
     channel_publish.add_argument("--recipient", action="append", default=[])
