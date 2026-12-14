@@ -213,6 +213,38 @@ def _fetch_json_fail_open(url: str, *, timeout_seconds: float = 2.0) -> dict[str
 _STALE_ACTIVE_AGE_S = 3600.0
 
 
+def _work_next_availability(work_next: dict[str, Any]) -> str | None:
+    """Return the existing coverage reason for an incomplete lane observation."""
+    from lu_machinery.work import SOURCE_PUBLIC
+
+    if not work_next.get("available"):
+        return work_next.get("reason") or "work_next_unavailable"
+    payload = work_next.get("payload")
+    if not isinstance(payload, dict):
+        return "work_next_payload_missing"
+    sections = next(
+        (source.get("sections") for source in payload.get("sources") or []
+         if isinstance(source, dict) and source.get("source_id") == SOURCE_PUBLIC),
+        None,
+    )
+    denominator = payload.get("denominator")
+    denominator = denominator if isinstance(denominator, dict) else {}
+    reasons = []
+    for name in ("issues", "streams"):
+        section = sections.get(name) if isinstance(sections, dict) else None
+        section = section if isinstance(section, dict) else {}
+        status = section.get("status")
+        if status == "ok" and (name == "issues" or denominator.get("streams_complete") is True):
+            continue
+        reason = section.get("reason") or next(
+            (row["reason"] for row in denominator.get("omissions") or []
+             if isinstance(row, dict) and row.get("class") == name and row.get("reason")),
+            ("incomplete" if status == "ok" else status) or "missing",
+        )
+        reasons.append(f"{name}:{reason}")
+    return ", ".join(reasons) or None
+
+
 def fleet_progress_payload(
     *,
     repo_root: Path | None = None,
@@ -255,6 +287,7 @@ def fleet_progress_payload(
         delegate_failed = _fetch_json_fail_open(f"{base}/api/delegate/tasks?{failed_query}")
 
     work_payload = work_next.get("payload") if work_next.get("available") else {}
+    work_reason = _work_next_availability(work_next)
     queue = list((work_payload or {}).get("queue") or []) if isinstance(work_payload, dict) else []
     blockers = []
     if isinstance(work_payload, dict):
@@ -310,6 +343,8 @@ def fleet_progress_payload(
         exceptions.append({"kind": "idle_settle_dishonest", "count": dishonest})
     if invalid:
         exceptions.append({"kind": "idle_settle_invalid_disposition", "count": invalid})
+    if work_reason is not None:
+        exceptions.append({"kind": "work_next_unavailable", "reason": work_reason})
     for item in queue:
         if not isinstance(item, dict):
             continue
@@ -349,8 +384,8 @@ def fleet_progress_payload(
             ),
         },
         "work_next": {
-            "available": bool(work_next.get("available")),
-            "reason": work_next.get("reason"),
+            "available": work_reason is None,
+            "reason": work_reason,
             "stream": stream,
             "queue_len": len(queue),
             "top_blockers": [

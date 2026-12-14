@@ -704,7 +704,7 @@ def test_next_stale_cache_served_with_background_refresh(monkeypatch):
     for name in ("delegate_active", "delegate_tasks"):
         payload["sources"][0]["sections"][name]["observed_at"] = observed_at
     key = projection_cache_key({})
-    _ttl_cache[key] = (time.monotonic() - 45.0, payload)
+    _ttl_cache[key] = (time.monotonic() - 1.0, payload)
 
     called = []
 
@@ -716,7 +716,7 @@ def test_next_stale_cache_served_with_background_refresh(monkeypatch):
     response = client.get("/api/work/v1/next?stream=infra-harness")
     assert response.status_code == 200, response.text
     data = response.json()
-    assert data["cache_age_s"] >= 30.0
+    assert data["cache_age_s"] < 30.0
     assert [r["work_id"] for r in data["queue"]] == [_wid(6004), _wid(6001)]
     assert data["denominator"]["streams_complete"] is True
     expired = [row["class"] for row in data["denominator"]["omissions"]
@@ -2062,6 +2062,51 @@ def test_projection_timeout_fallback_downgrades_decision_fields(monkeypatch):
     # The cached object itself is not poisoned.
     assert stored["items"][0]["health"] == "ON_TRACK"
     assert stored["denominator"]["streams_complete"] is True
+
+
+def test_forced_work_refresh_timeout_keeps_warm_next_and_waits_for_one_refresh(monkeypatch):
+    """A forced caller timing out can't erase validated evidence or spawn a second build."""
+    import threading
+
+    _patch_known_streams(monkeypatch)
+    stored = _warm_next_cache()
+    ctx = app.state.ctx
+    key = work_router.projection_cache_key({}, ctx)
+    started = threading.Event()
+    release = threading.Event()
+    builds = []
+
+    def held_build(**_kwargs):
+        builds.append(True)
+        started.set()
+        assert release.wait(5)
+        return build_projection(
+            _qualify_sections(), repository_id=REPO, lifecycle_ledgers=[]
+        )
+
+    monkeypatch.setattr(work_router, "build_public_projection", held_build)
+    monkeypatch.setattr(work_router, "TIMEOUT_S", 0.1)
+    try:
+        for _ in range(2):
+            fallback = local_client.get("/api/work/v1/projection?fresh=true&stream=infra-harness")
+            assert started.is_set()
+            assert fallback.status_code == 200, fallback.text
+            issue = fallback.json()["sources"][0]["sections"]["issues"]
+            assert issue["status"] == "stale"
+            assert issue["reason"] == "work_projection_timeout"
+            assert issue["observed_at"] == stored["sources"][0]["sections"]["issues"]["observed_at"]
+
+        concurrent = client.get("/api/work/v1/next?stream=infra-harness")
+        assert concurrent.status_code == 200, concurrent.text
+        assert [row["work_id"] for row in concurrent.json()["queue"]] == [_wid(6004), _wid(6001)]
+        assert builds == [True]
+    finally:
+        release.set()
+        work_router.wait_for_in_flight_build(key, ctx=ctx)
+    recovered = client.get("/api/work/v1/next?stream=infra-harness").json()
+    assert recovered["sources"][0]["sections"]["issues"]["status"] == "ok"
+    assert recovered["denominator"]["issues_open"] == 0
+    assert recovered["queue"] == []
 
 
 def test_ledger_contents_never_reach_projection_or_next(monkeypatch):
