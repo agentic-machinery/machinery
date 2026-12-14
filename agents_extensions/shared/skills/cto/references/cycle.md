@@ -3,6 +3,32 @@
 Run while work is in flight and before routing, budgeting or reporting. Cite fresh evidence
 for each line. Use the [compact tool recipes](recipes.md#keep-tool-results-small).
 
+## Turn continuity
+
+| Situation | Claude Code | Codex |
+| --- | --- | --- |
+| Status request with unfinished work | Give a short text update before the next tool call, then take that action in the same turn. | Reply in `commentary`, then take the next action in the same turn. |
+| A question arrives during a wait | Keep verified native watchers armed. Read submitted input when the harness delivers it or when a bounded wait returns. Answer with a text update and continue. | Yield or return from a bounded foreground wait, read submitted steering or drain Fleet, answer in `commentary` and continue. Keep launcher-supervised watchers armed. A background shell session ID only identifies a command. |
+| Inbox empty, work still due | Check the tracker, worker receipts and PR state. Do the next action. When waiting is the only action, use a bounded wait or a native notification path verified in this session. | Check the same sources and do the next action. If waiting is the only action, stay in the turn with a bounded wait that returns control, then reconcile again. Use an idle wake only when the installed keeper path has been verified. |
+| Context running low | Read the current context budget and prepare an early [keeper handoff](handoff.md). Verify Claude startup and continuity in the successor. | Read the current context budget and prepare the same early handoff. Verify native Codex binding and mint its recall canary. |
+
+Track the objective and the running command separately. Preserve the active goal and
+never clear it. A goal, a pending worker or an empty inbox says nothing about whether
+the harness will run another turn. For a wake, verify the installed mechanism, the
+target native session and generation, and evidence that it actually returned model
+control or started a new turn. In Claude this can be a delivered native task or Monitor
+notification. In Codex use the launcher-supervised keeper path with a verified idle wake.
+A timer, a queued delivery or an armed watcher alone only proves scheduling. Give
+control back when work has reached its terminal condition, an intentional stop applies,
+or the only remaining work is event-driven and its wake path is verified. For an
+unverified wake, use a bounded in-turn wait and recheck due work and the durable inbox.
+
+Honor an explicit pause, shutdown, handoff order or failed safety gate. Record the
+objective, holds and condition for resuming. Protect unsent drafts, pending human input
+and active commands from injected wake or exit input. Leave restarts to the keeper.
+
+## Cycle steps
+
 0. **Monitoring.** Read firing alerts and CTO scorecard metrics (`ALERTS{alertstate="firing"}`
    and `lu_cto_*`, endpoints in private operations). `lu_cto_source_ok == 0` needs action.
    Use manual reads for uncovered metrics and file monitoring gaps. Read AI Accounts
@@ -16,9 +42,8 @@ for each line. Use the [compact tool recipes](recipes.md#keep-tool-results-small
 1. **Inbox.** Follow [startup](startup.md#4-identity-and-inbox) at cycle start, before dispatch,
    after workers settle and before handoff. Arm a wake when the `claude-cto` pending count goes
    above zero (`fleet_comms deliveries pending --recipient claude-cto`) as well as settle
-   wakes. In Codex, use the keeper's verified idle wake via launcher-supervised
-   watchers. Defer while the seat is busy, paused or drafting. Check delivery
-   consumption and re-arm the wake. A worker question waits at most one cycle. Use the
+   wakes. Apply [turn continuity](#turn-continuity) before relying on a wake. Check
+   delivery consumption and re-arm the wake. A worker question waits at most one cycle. Use the
    [inbox recipe](recipes.md#inbox-scope-and-worker-questions) to check prior orders before
    answering and inspect dead letters and failures.
 2. **Usage.** Read every catalog pool, including unused ones. Use the scorecard or the manual
