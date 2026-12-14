@@ -218,7 +218,9 @@ def test_missing_sources_are_unknown_and_public_callers_never_read_the_ledgers(
 
     public = _report(batch_state, query.PUBLIC_CALLER, rows=refuse, first_pass=refuse)
     for metric_id in ("first_pass_approval_rate", "worker_done_rate"):
-        assert _metric(public, metric_id)["this_week"]["reason"] == process_report.TRUSTED_ONLY
+        assert _metric(public, metric_id)["this_week"]["reason"] == "trusted_scope_only"
+    assert (public["result"]["anomaly"]["reason"], public["result"]["anomaly"]["pools"]["reason"]) == (
+        "trusted_scope_only", "trusted_scope_only")
 
 
 def test_coverage_lost_to_retention_is_never_a_regression(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -304,7 +306,7 @@ def test_monitor_route_serves_the_report_without_private_ledgers_to_public_calle
     assert response.status_code == 200 and response.headers["cache-control"] == "no-store"
     body = response.json()
     assert body["caller_scope"] == "public" and body["query"] == "process-report"
-    assert _metric(body, "first_pass_approval_rate")["this_week"]["reason"] == process_report.TRUSTED_ONLY
+    assert _metric(body, "first_pass_approval_rate")["this_week"]["reason"] == "trusted_scope_only"
     assert client.get("/api/telemetry/v1/process-report?until=not-a-time").status_code == 422
 
 
