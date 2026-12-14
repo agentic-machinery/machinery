@@ -1778,7 +1778,9 @@ class _AwkOutput(ShellWord):
 # ``print (index(...) > 0)`` the closing parenthesis belongs to the comparison.
 # A slash at an operand boundary starts a regexp (which can contain '#').
 # After a value, division must leave the following output operator visible.
-_AWK_REGEXP = re.compile(r'/(?:\\.|[^/\\\n\[]|\[(?:\\.|[^\]\\\n])*\])*/')
+# A ] immediately after [ or [^ is a member. Never backtrack into treating it
+# as the closing bracket, which could expose a slash or brace inside the class.
+_AWK_REGEXP = re.compile(r'/(?:\\.|[^/\\\n\[]|\[(?:\^?\]|(?!\^?\]))(?:\\.|[^\]\\\n])*\])*/')
 _AWK_TOKEN = re.compile(
     r'"(?:\\.|[^"\\])*"|#[^\n]*'
     r'|(?P<print>\bprintf?\b)|(?P<end>[;{}\n])'

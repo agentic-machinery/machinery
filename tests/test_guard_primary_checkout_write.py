@@ -653,6 +653,9 @@ _AWK_SLASH_CASES = [
     ("mawk 'function switch(a){return a} {x = switch(1); case = 4; print case / 2 > 9; print NR / 2}'", "9"),
     ("mawk 'function switch(a){return a} {switch(1)\n{y=1}; case = 4; print case / 2 > 7; print NR / 2}'", "7"),
     ("mawk 'function switch(a){return a} switch(1) {case = 4; print case / 2 > 6; print NR / 2}'", "6"),
+    # A leading literal ] keeps the slash and brace in the class, outside the action.
+    ("mawk 'function switch(a){return a} /[]/{]/ {v=1} switch(1) {case=12; print case / 3 > 6; y=NR / 2}'", "6"),
+    ("mawk 'function switch(a){return a} /[^]/{]/ {v=1} switch(1) {case=12; print case / 3 > 6; y=NR / 2}'", "6"),
     ("gawk '{switch ($0) {case /^#/: print NR; break}}'", None),
     ("gawk '{switch ($0) {case /^#/: print NR > 3; break}}'", "3"),
     ("gawk '{switch ($0)\n{case /^#/: print NR > 3}}'", "3"),
