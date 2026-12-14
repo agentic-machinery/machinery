@@ -609,10 +609,13 @@ def parse(
         text = "\n\n".join(replies)
     sanitized = stderr.strip()
     exec_reasons = tuple(sorted({reason for line in jsonl_lines(sanitized) if (reason := exec_rejection_reason(line))}))
-    result = partial(CodexParsedResult, exec_rejection_reasons=exec_reasons) if exec_reasons else ParsedResult
-    result = partial(result, mcp_failures=mcp_failure_counts(
+    mcp_failures = mcp_failure_counts(
         failure for line in jsonl_lines(sanitized) if (failure := mcp_failure(line.strip())) is not None
-    ))
+    )
+    result = (
+        partial(CodexParsedResult, exec_rejection_reasons=exec_reasons, mcp_failures=mcp_failures)
+        if exec_reasons else partial(ParsedResult, mcp_failures=mcp_failures)
+    )
     if capacity is not None and stream_clean:
         return result(text, usage, f"codex: {capacity}", rate_limited=True)
     if returncode:

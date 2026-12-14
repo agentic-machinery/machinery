@@ -372,8 +372,10 @@ def parse(
             for server in servers if isinstance(servers, list) else ():
                 if isinstance(server, dict) and server.get("status") == "failed":
                     name = server.get("name")
-                    named = isinstance(name, str) and _MCP_SERVER_NAME.fullmatch(name) is not None
-                    mcp_failures.append((name, "initialize", "line") if named else ("unknown", "initialize", "unnamed"))
+                    if isinstance(name, str) and _MCP_SERVER_NAME.fullmatch(name):
+                        mcp_failures.append((name, "initialize", "line"))
+                    else:
+                        mcp_failures.append(("unknown", "initialize", "unnamed"))
         elif event.get("type") in ("stream_event", "tool_progress"):
             saw_model_activity = True
         elif event.get("type") in ("assistant", "user"):
