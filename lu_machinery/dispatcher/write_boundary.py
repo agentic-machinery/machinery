@@ -525,7 +525,17 @@ def launcher(spec, invocation, task_file: Path, draft_fd: int | None = None, *,
              placement_launch: int | None = None, placement_networks: tuple[str, ...] = (),
              placement_state: Path | None = None) -> list[str]:
     """The argv that runs ``invocation.argv`` inside the write boundary."""
-    found = shutil.which(invocation.argv[0], path=invocation.env.get("PATH")) if invocation.argv else None
+    command = invocation.argv
+    placed_agy = placement_launch is not None and spec.agent == "agy"
+    if placed_agy:
+        # AGY builds a local sandbox unconditionally. Only here, inside the peer's own launcher,
+        # replace that exact wrapper with the placed boundary. Never return an uncontained invocation.
+        prefix = agy_sandbox.launcher(spec, [])
+        if command[:len(prefix) + 1] != [*prefix, "agy"]:
+            raise ValueError("placement_agy_launcher_invalid")
+        command = command[len(prefix):]
+        command[command.index("--log-file") + 1] = str(spec.final_file.with_suffix(".log"))
+    found = shutil.which(command[0], path=invocation.env.get("PATH")) if command else None
     if not found:
         raise ValueError(f"write_boundary_refused: the {spec.agent} executable was not found")
     argv = [
@@ -558,7 +568,7 @@ def launcher(spec, invocation, task_file: Path, draft_fd: int | None = None, *,
         # Only the selected account's validated key file enters the read-only view (read-only bind), never
         # ~/.local/share/opencode/auth.json or another account's key file.
         argv += ["--openai-api-key", "--credential", str(opencode.openai_api_key_file(spec.provider))]
-    elif not savant:
+    elif not savant and not placed_agy:
         for path in credential_files(spec.agent, invocation.env):
             argv += ["--credential", str(path)]
     if spec.agent == "claude":
@@ -623,7 +633,7 @@ def launcher(spec, invocation, task_file: Path, draft_fd: int | None = None, *,
         Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config") / "gh")
     for name in sorted(host):
         argv += ["--host-env", f"{name}={host[name]}"]
-    return [*argv, "--", str(Path(found).absolute()), *invocation.argv[1:]]
+    return [*argv, "--", str(Path(found).absolute()), *command[1:]]
 
 
 def verify(task_file: Path, task_id: str, mode: str = "read-only") -> tuple[dict, str | None]:
@@ -2217,6 +2227,10 @@ class _Boundary:
         probes = self._probes(repository, common, sockets, outputs, tmp, nonce, snapshot_only,
                               lambda path: not _hidden(path, masks, restores))
         probes += self._view_probes(home, data, masks, restores, private, credentials, own, nonce)
+        agy_home = None
+        if state_dir is not None and record.get("agent") == "agy":
+            agy_home = tmp / "home"
+            self._placed_agy(record, agy_home, probes)
         if state_dir is not None:
             probes.append({"op": "stat", "path": str(state_dir / "task.json"), "expect_any": ["ENOENT"]})
         if opencode:
@@ -2256,9 +2270,22 @@ class _Boundary:
         if cursor_config is not None:
             (lower / _CURSOR_CLI_CONFIG_HOME).parent.mkdir(mode=0o700, parents=True)
             _write_private(lower / _CURSOR_CLI_CONFIG_HOME, cursor_config, 0o600)
+        root_mounts = ["--ro-bind", "/", "/"]
+        if agy_home is not None and self.receipt["inputs"]:
+            # A read-only bind of / cannot acquire a new /agy-inputs mount point. Use bubblewrap's
+            # empty root, preserving top-level aliases and the same read-only directory mounts.
+            root_mounts = ["--ro-bind", str(self.base / "agy-inputs"), agy_sandbox.INPUT_MOUNT]
+            for entry in sorted(Path("/").iterdir()):
+                if str(entry) in ("/dev", "/proc", agy_sandbox.INPUT_MOUNT):
+                    continue
+                if entry.is_symlink():
+                    root_mounts += ["--symlink", os.readlink(entry), str(entry)]
+                elif entry.is_dir():
+                    root_mounts += ["--ro-bind", str(entry), str(entry)]
+            root_mounts += ["--dir", "/dev", "--dir", "/proc", "--remount-ro", "/"]
         argv = [
             str(bwrap), "--unshare-all", "--unshare-user", "--disable-userns", "--die-with-parent", "--new-session",
-            "--ro-bind", "/", "/", "--dev", "/dev", "--proc", "/proc",
+            *root_mounts, "--dev", "/dev", "--proc", "/proc",
             *(arg for masked in (*_MASKED_ROOTS, *data) for arg in ("--tmpfs", str(masked))),
             "--overlay-src", str(lower), "--overlay", str(layers["home-upper"]), str(layers["home-work"]), str(home),
         ]
@@ -2418,6 +2445,12 @@ class _Boundary:
         env.update(TMPDIR=str(runtime), LU_SCRATCH_ROOT=str(runtime / "scratch"), XDG_RUNTIME_DIR=str(runtime / "run"),
                    LU_TASK_SCRATCH=str(runtime / "task"), GIT_TERMINAL_PROMPT="0", NODE_USE_ENV_PROXY="1", **{BROKER_ENV: _BROKER_INSIDE})
         env["PATH"] = str(boundary / "bin") + os.pathsep + env.get("PATH", os.defpath)
+        if agy_home is not None:
+            from lu_machinery.agent_runtime import agy_accounts
+
+            env["HOME"] = str(agy_home)
+            for name in (*agy_accounts.AMBIENT_AUTH_ENV, agy_accounts.ACCOUNTS_FILE_ENV, "XDG_CONFIG_HOME", "FLEET_COMMS_ROOT"):
+                env.pop(name, None)
         if codex_home is not None:
             env["CODEX_HOME"] = str(codex_home)
         if not snapshot_only:
@@ -2537,6 +2570,36 @@ class _Boundary:
             os.close(pidfd)
             raise Refused("the sandbox's init is not bubblewrap's child")
         return pidfd
+
+    def _placed_agy(self, record: dict, home: Path, probes: list[dict]) -> None:
+        """As in the local AGY sandbox, only a private login copy and verified input copies reach AGY."""
+        from lu_machinery.agent_runtime import agy_accounts
+        from lu_machinery.agent_runtime.review_mcp import _real_agy_token
+
+        account = record.get("agy_account")
+        if account not in agy_accounts.AGY_ACCOUNT_LABELS or self.args.credential:
+            raise Refused("placement_agy_account_invalid")
+        try:
+            token = (_real_agy_token().read_bytes() if account == agy_accounts.DEFAULT_AGY_ACCOUNT
+                     else agy_accounts.read_agy_account_login(account))
+        except (OSError, ValueError) as exc:
+            raise Refused("placement_agy_login_unavailable") from exc
+        if not token:
+            raise Refused("placement_agy_login_unavailable")
+        login = home.joinpath(*agy_accounts.LOGIN_PARTS)
+        login.parent.mkdir(mode=0o700, parents=True)
+        _write_private(login, token)
+        probes.append({"op": "stat", "path": str(login), "expect_any": ["OK"]})
+        items = json_depth.loads(record["options"].get("inputs", "[]"), max_depth=64)
+        confirmed = agy_sandbox.confirm_inputs(items, repo_root=self.repository)
+        self.receipt.update(agy_account=account, inputs=agy_sandbox._input_proof(confirmed))
+        if confirmed:
+            directory = self.base / "agy-inputs"
+            directory.mkdir(mode=0o700)
+            for item in confirmed:
+                _write_private(directory / str(item["index"]), item["data"])
+                probes.extend([{"op": "stat", "path": item["mount"], "expect_any": ["OK"]},
+                               {"op": "write_open", "path": item["mount"], "expect_any": ["EROFS"]}])
 
     def _claude_login(self, home: Path, repository: Path) -> tuple[tuple[Path, Path] | None, list[Path]]:
         """The selected Claude login's projection, wherever it lives: a private directory bound at its resolved
