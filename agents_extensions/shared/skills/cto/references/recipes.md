@@ -121,7 +121,8 @@ for owner promises. Search all saved decision and note bodies for commitments to
 
 Read firing alerts at `/api/ops/v1/alerts`; even an `UnrecognizedAlert` needs an owner.
 Save `lu-driver-state owner-wait list --json` and project `.items[] | {id,lane,what}`.
-Verify every candidate live and close satisfied waits. Find each promise's delivery or give
+Check every candidate live (command, file or API read) and close satisfied waits. Before
+claiming an item is missing, list all candidates in its source. Find each promise's delivery or give
 it an owner and date. Before asking the owner, inspect the subject's tracker histories,
 related journal entries and owner replies (Jean and Fleet Comms). Record an existing answer
 with `lu-driver-state owner-wait answer <ID> --answer '<paraphrase>'`. Take any authorized
@@ -304,6 +305,7 @@ diff; follow `docs/runbooks/ci-gate.md` for the one evidenced recovery attempt.
 
 ## Host changes
 
+- The private infrastructure-as-code roles (for example `loopback_services`) render every host setting from their defaults, templates and inventory. Before explaining or changing host behaviour, read the role's value; ship any live edit with the matching role change, and re-read the live value after each role apply.
 - Stop or skip the machinery release-cut timer before applying `loopback_services`, because the role starts the timer and it fires immediately.
 - After swapping a venv's Python, restart every running unit that uses that venv and confirm no process still runs the old interpreter.
 
