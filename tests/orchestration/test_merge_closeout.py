@@ -1654,9 +1654,10 @@ def test_direct_registry_preserves_conditional_repair_and_separates_status_produ
     """A missing producer or lost repair workflow must not silently narrow the gate."""
     import yaml
 
-    root = Path(__file__).resolve().parents[2]
-    fixture = yaml.safe_load((root / "tests/review/fixtures/fleet_repo_workflows.yaml").read_text())
-    rows = yaml.safe_load((root / "lu_machinery/config/fleet_repos.yaml").read_text())["repos"]
+    from lu_machinery.opsec import prepublish
+
+    fixture = yaml.safe_load((Path(__file__).resolve().parents[1] / "review/fixtures/fleet_repo_workflows.yaml").read_text())
+    rows = prepublish._packaged_catalog()
     assert {key: row["direct_checks"] for key, row in rows.items() if "direct_checks" in row} == fixture["direct_checks"]
     for key, rules in fixture["direct_checks"].items():
         assert set(rows[key]["required_workflow"]) == set(rules["pull_request"].values()) | {rules["conditional"]}
