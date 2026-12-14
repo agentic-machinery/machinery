@@ -558,7 +558,7 @@ def collect_merged_run_evidence(
     )
     queued = bool(listing)
     enabled = None
-    workflows = lifecycle_observation.closeout_workflows(ledger["identity"]["repository"], queued)
+    workflows, producers, conditional = lifecycle_observation.closeout_workflows(ledger["identity"]["repository"], queued)
     sha = merge_sha
     if not queued:
         # No group is not proof of a direct merge. Require full head identity
@@ -594,11 +594,16 @@ def collect_merged_run_evidence(
             repo_root, Request("read-head-runs", repo=repository, sha=sha, paginate=True, slurp=True), "workflow_runs",
         )
     runs, jobs = [], []
-    for path in workflows:
+    for path, event in workflows.items():
         candidates = [row for row in listing if row.get("path") == path and row.get("head_sha") == sha
-                      and row.get("event") == ("merge_group" if queued else "pull_request")]
+                      and row.get("event") == event]
         if not candidates:
-            raise MergeCloseoutError("CLOSEOUT_MERGE_RUN_MISSING")
+            if path == conditional:
+                # The verifier still requires affirmative Git proof of non-applicability.
+                continue
+            if queued:
+                raise MergeCloseoutError("CLOSEOUT_MERGE_RUN_MISSING")
+            raise MergeCloseoutError(f"CLOSEOUT_MERGE_RUN_MISSING: {event} {path}")
         # Never fall back to an older green execution when the latest is red.
         latest = max(candidates, key=lambda row: row["id"])
         run_id, attempt = latest["id"], latest.get("run_attempt")
@@ -613,11 +618,29 @@ def collect_merged_run_evidence(
         jobs.extend(_closeout_pages(
             repo_root, Request("read-jobs", repo=repository, number=run_id, paginate=True, slurp=True), "jobs",
         ))
-    return lifecycle_observation.merged_run_evidence(
-        ledger, observation, pull=pull, run=runs[0] if queued else None, pr_runs=None if queued else runs,
-        queue_enabled=enabled,
-        jobs=jobs, now=now, record_delivery_evidence=True,
-    )
+    check_runs = None
+    if producers:
+        # A gh PR rollup may omit both app and workflow IDs. Bind through
+        # the check suite on the exact head, never through a display name.
+        check_runs = []
+        for row in _closeout_pages(
+            repo_root, Request("read-checks", repo=repository, sha=sha, paginate=True, slurp=True), "check_runs",
+        ):
+            if row.get("name") not in producers and row.get("name") not in ledger["required_checks"]:
+                continue
+            app, suite = row.get("app"), row.get("check_suite")
+            if not isinstance(app, dict) or not isinstance(suite, dict):
+                raise MergeCloseoutError("CLOSEOUT_PR_CHECK_MISMATCH")
+            check_runs.append({
+                **{key: row.get(key) for key in ("id", "name", "head_sha", "details_url", "status", "conclusion")},
+                "app_id": app.get("id"), "app_slug": app.get("slug"), "suite_id": suite.get("id"),
+            })
+    with lifecycle_observation.repository_context(repo_root):
+        return lifecycle_observation.merged_run_evidence(
+            ledger, observation, pull=pull, run=runs[0] if queued else None, pr_runs=None if queued else runs,
+            queue_enabled=enabled, check_runs=check_runs,
+            jobs=jobs, now=now, record_delivery_evidence=True,
+        )
 
 
 def collect_criterion_receipts(

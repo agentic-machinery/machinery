@@ -25,6 +25,9 @@
 # workflow: merge closeout binds the single merge-group run of it. tests/review/fixtures/
 # fleet_repo_workflows.yaml records each repository's gates as read from GitHub, and
 # tests/test_record_cf_verdict.py refuses a row (the ci.yml default included) that names others.
+# A row with `direct_checks` retains conditional PR workflows here for repair rounds.
+# Its event maps bind effective required statuses to producers for direct closeout.
+# Only a proven path exclusion can account for an absent conditional run.
 #
 # `security_alerts` (optional, boolean, default true) controls whether
 # `lu_machinery.security scan` watches GitHub code-scanning, Dependabot and
@@ -117,12 +120,23 @@ repos:
     transport: https
     role: private-infra
     verdict_recorder: true
-    # No GitHub-required check and no ci.yml: every workflow that runs on its pull requests gates.
+    # Keep all four PR workflows eligible for repair evidence, including conditional failures.
     required_workflow:
       - .github/workflows/private-boundary.yml
       - .github/workflows/security-scan.yml
       - .github/workflows/fleet-security-caller.yml
       - .github/workflows/hramatka-cd.yml
+    # Effective branch rules. Target-event jobs attest status only. The conditional
+    # workflow's paths come from the unchanged Git blob, never a copied filter.
+    direct_checks:
+      pull_request:
+        boundary-and-python: .github/workflows/private-boundary.yml
+        SAST (Semgrep CE): .github/workflows/security-scan.yml
+        Dependency audit (pip-audit): .github/workflows/security-scan.yml
+        Fleet security / Fleet security gate: .github/workflows/fleet-security-caller.yml
+      pull_request_target:
+        validate: .github/workflows/pr-lifecycle.yml
+      conditional: .github/workflows/hramatka-cd.yml
   hramatka:
     github: learn-ukrainian/hramatka
     local_name: hramatka

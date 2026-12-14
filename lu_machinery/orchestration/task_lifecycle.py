@@ -2172,13 +2172,25 @@ def _latest_premerge_local(
     ledger: Mapping[str, Any], *, head_sha: str | None = None, branch: str | None = None,
 ) -> Mapping[str, Any] | None:
     for receipt in reversed(ledger["observation_receipts"]):
-        local = (receipt.get("observation") or {}).get("local")
+        observation = receipt.get("observation") or {}
+        local = observation.get("local")
         if not isinstance(local, dict):
             continue
         if "recovered_from_preserved" in local:
             from lu_machinery.orchestration.lifecycle_observation import recovery_refusal
 
             if recovery_refusal(ledger, local, head_sha=head_sha, branch=branch):
+                continue
+        else:
+            # Local-only captures have no PR object. Git log starts at the
+            # observed head. Preserved recoveries use their own ancestry proof.
+            captured_pr = (observation.get("github") or {}).get("pr") or {}
+            if branch and (local.get("branch") != branch or captured_pr.get("head_branch", branch) != branch):
+                continue
+            if head_sha and (
+                not local.get("commits") or local["commits"][0].get("sha") != head_sha
+                or captured_pr.get("head_sha", head_sha) != head_sha
+            ):
                 continue
         authorized = bool(local.get("worktree_branch_matches")) or _publish_branch_authorizes(local)
         if (
@@ -2194,25 +2206,42 @@ def _latest_premerge_local(
     return None
 
 
-def _local_readiness(local: Mapping[str, Any]) -> list[str]:
+def _local_readiness(local: Mapping[str, Any], *, prior: Mapping[str, Any] | None = None) -> list[str]:
     blockers: list[str] = []
-    if not local.get("primary_clean"):
+    if local.get("primary_clean") is not True:
         blockers.append("primary checkout is not clean")
-    if not local.get("dispatch_worktree_used"):
+    if prior is not None:
+        recorded = prior.get("primary_checkout")
+        if recorded == ".":
+            # Host-independent captures are relative to the Git checkout,
+            # never the shared state directory or an arbitrary current path.
+            from lu_machinery.orchestration.lifecycle_observation import _REPOSITORY_ROOT
+
+            root = _REPOSITORY_ROOT.get()
+            recorded = None
+            if root is not None:
+                with suppress(LifecycleError, OSError):
+                    recorded = str(_primary_checkout(root))
+        if not recorded or recorded != local.get("primary_checkout"):
+            blockers.append("primary checkout does not match the implementation observation")
+    implementation = prior if prior is not None else local
+    if not implementation.get("dispatch_worktree_used"):
         blockers.append("implementation was not observed in a dispatch worktree")
-    if not local.get("worktree_present"):
+    if not implementation.get("worktree_present"):
         blockers.append("the claimed dispatch worktree was absent from git worktree list")
-    if not local.get("worktree_branch_matches"):
+    if not implementation.get("worktree_branch_matches"):
         blockers.append("the claimed dispatch worktree branch did not match Git authority")
-    commits = local.get("commits") or []
+    commits = implementation.get("commits") or []
     if not commits:
         blockers.append("no task commits were available for X-Agent validation")
+    if prior is not None and local.get("commits"):
+        commits = [*commits, *local["commits"]]
     for commit in commits:
         trailers = commit.get("x_agent_trailers") or []
         if (
             not trailers
-            and local.get("branch")
-            and commit.get("subject") == f"Merge branch 'main' into {local['branch']}"
+            and implementation.get("branch")
+            and commit.get("subject") == f"Merge branch 'main' into {implementation['branch']}"
             and len(commit.get("parents") or []) == 2
             and commit.get("second_parent_on_main") is True
             and commit.get("verified_publisher_merge") is True
@@ -2220,7 +2249,9 @@ def _local_readiness(local: Mapping[str, Any]) -> list[str]:
             continue
         if len(trailers) != 1 or not str(trailers[0]).split(":", 1)[-1].strip():
             blockers.append(f"commit {commit.get('sha', 'unknown')} lacks exactly one valid X-Agent trailer")
-    forbidden = local.get("forbidden_paths") or []
+    forbidden = implementation.get("forbidden_paths") or []
+    if prior is not None and local.get("forbidden_paths"):
+        forbidden = [*forbidden, *local["forbidden_paths"]]
     if forbidden:
         blockers.append(f"forbidden/generated paths changed: {', '.join(forbidden)}")
     return blockers
@@ -2330,21 +2361,32 @@ def evaluate(payload: Mapping[str, Any], observation: Mapping[str, Any]) -> dict
     valid_evidence_ids = evidence_status["valid_evidence_ids"]
     hard.extend(evidence_status["invalid_evidence"])
 
-    readiness_local = local
-    prior_local = _latest_premerge_local(ledger, head_sha=head_sha, branch=pr.get("head_branch"))
+    branch = pr.get("head_branch")
     for receipt in ledger["observation_receipts"]:
         recovered = (receipt.get("observation") or {}).get("local") or {}
         if "recovered_from_preserved" in recovered:
             from lu_machinery.orchestration.lifecycle_observation import recovery_refusal
 
-            refusal = recovery_refusal(ledger, recovered, head_sha=head_sha, branch=pr.get("head_branch"))
+            refusal = recovery_refusal(ledger, recovered, head_sha=head_sha, branch=branch)
             if refusal:
                 hard.append(refusal)
-    if prior_local is not None and (
-        not local.get("commits") or not local.get("worktree_present") or not local.get("worktree_branch_matches")
+    prior_local = None
+    if head_sha and branch and (
+        not local.get("worktree_present") or local.get("worktree") == local.get("primary_checkout")
+        or (not local.get("commits") and local.get("worktree_branch_matches"))
     ):
-        readiness_local = prior_local
-    readiness_blockers = _local_readiness(readiness_local)
+        prior_local = _latest_premerge_local(ledger, head_sha=head_sha, branch=branch)
+    readiness_blockers = _local_readiness(local, prior=prior_local)
+    # A portable capture can attest implementation facts, but only a
+    # successful current observation names the absolute Git primary.
+    primary = local.get("primary_checkout")
+    if not isinstance(primary, str) or not Path(primary).is_absolute() or local.get("error"):
+        readiness_blockers.append("current primary checkout could not be verified")
+    if prior_local is not None:
+        if local.get("branch") != branch:
+            readiness_blockers.append("observed branch does not match the PR head branch")
+        if local.get("commits") and local["commits"][0].get("sha") != head_sha:
+            readiness_blockers.append("observed commits do not match the PR head")
     readiness_blockers.extend(_criteria_due_blockers(ledger, valid_evidence, target_state="IMPLEMENTATION_READY"))
     if not readiness_blockers and last_success == "ACS_FINALIZED":
         last_success = "IMPLEMENTATION_READY"

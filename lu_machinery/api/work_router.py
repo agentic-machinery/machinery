@@ -23,7 +23,6 @@ from lu_machinery.api.state_helpers import (
     Demand,
     cache_get,
     cache_get_with_age,
-    cache_invalidate,
     cache_set,
     ctx_cache_scope,
 )
@@ -33,7 +32,12 @@ from lu_machinery.orchestration.launcher_aliases import load_launcher_aliases
 from lu_machinery.orientation_packet import cap_projection
 from lu_machinery.work import SOURCE_PUBLIC
 from lu_machinery.work.attention import assign_attention, derive_health, derive_safe_next_action, is_actionable
-from lu_machinery.work.normalize import build_public_projection, downgrade_expired_projection, qualify_pr_snapshot_age
+from lu_machinery.work.normalize import (
+    build_public_projection,
+    downgrade_expired_projection,
+    qualify_issue_snapshot_age,
+    qualify_pr_snapshot_age,
+)
 from lu_machinery.work.schema import (
     SchemaValidationError,
     admit_projection_filters,
@@ -518,8 +522,23 @@ def _delegate_needs_refresh(payload: dict[str, Any]) -> bool:
     )
 
 
+def _issues_need_refresh(payload: dict[str, Any], age: float) -> bool:
+    for source in payload.get("sources", []):
+        if source.get("source_id") == SOURCE_PUBLIC:
+            issues = (source.get("sections") or {}).get("issues") or {}
+            if issues.get("status") in {"ok", "truncated"}:
+                observed_at = issues.get("observed_at")
+                if observed_at:
+                    return work_observation_age(observed_at) >= WORK_PROJECTION_FRESHNESS_S
+            # Retry a failed enumeration at the existing half-TTL refresh
+            # interval. Frequent readers share the projection's single flight.
+            return age >= CACHE_TTL_S / 2
+    return False
+
+
 def _qualify_projection_age(
-    payload: dict[str, Any], *, cache_age: float, timed_out: bool = False, stream: str | None = None,
+    payload: dict[str, Any], *,
+    cache_age: float, timed_out: bool = False, fresh: bool = False, stream: str | None = None,
 ) -> dict[str, Any]:
     active, delegate_age = _delegate_observation(payload)
     expired = _delegate_observation_expired(active, delegate_age)
@@ -531,6 +550,7 @@ def _qualify_projection_age(
     if stream is not None and not expired:
         payload = _lane_rows(payload, stream)
     out = qualify_pr_snapshot_age(payload)
+    qualify_issue_snapshot_age(out, cache_age=cache_age, refresh_timed_out=fresh and timed_out)
     out["cache_age_s"] = cache_age
     if delegate_age is None:
         return out
@@ -612,7 +632,10 @@ async def refresh_projection_cache_periodically(ctx: MonitorContext) -> None:
         try:
             await asyncio.to_thread(fetch_delegate_inventory, public_repository_id(), wait=False)
             cached = cache_get_with_age(key, CACHE_TTL_S)
-            if cached is not None and isinstance(payload := cached[0], dict) and not _delegate_needs_refresh(payload):
+            if (
+                cached is not None and isinstance(payload := cached[0], dict)
+                and not (_delegate_needs_refresh(payload) or _issues_need_refresh(payload, cached[1]))
+            ):
                 continue
             # Stop waiting at the caller bound. The shield leaves the build
             # running, and the next tick joins that same handle.
@@ -739,7 +762,7 @@ async def work_projection(
 ) -> JSONResponse:
     """Normalized public attention list for one lane, inside the orientation byte bound.
 
-    ``?fresh=true`` drops the warm cache and rebuilds the projection, so only a
+    ``?fresh=true`` bypasses the warm cache and rebuilds the projection, so only a
     caller the shared local guard accepts may ask for it; any other caller gets
     that guard's 403.
     """
@@ -758,15 +781,12 @@ async def work_projection(
             payload, age = cached
             if isinstance(payload, dict) and not _delegate_needs_refresh(payload):
                 out = _qualify_projection_age(payload, cache_age=float(age), stream=stream)
-                # Refresh an aged PR observation independently of projection TTL.
-                if any(
+                # Refresh GitHub observations independently of projection TTL.
+                if _issues_need_refresh(payload, age) or any(
                     (s.get("sections", {}).get("prs") or {}).get("status") == "stale" for s in out.get("sources", [])
                 ):
                     await asyncio.to_thread(_get_or_create_build_task, key, filters, ctx)
                 return JSONResponse(content=_cap_lane(out, payload))
-
-    if fresh:
-        cache_invalidate(CACHE_KEY)
 
     handle = await asyncio.to_thread(_get_or_create_build_task, key, filters, ctx)
     try:
@@ -778,7 +798,9 @@ async def work_projection(
         )
         stale = cache_get_with_age(key, float("inf"))
         if stale is not None and isinstance(stale_payload := stale[0], dict):
-            out = _qualify_projection_age(stale_payload, cache_age=float(stale[1]), timed_out=True, stream=stream)
+            out = _qualify_projection_age(
+                stale_payload, cache_age=float(stale[1]), timed_out=True, fresh=fresh, stream=stream,
+            )
             return JSONResponse(content=_cap_lane(out, stale_payload))
         # Typed degradation envelope — never a bare 500 hide of healthy sources.
         raise HTTPException(
@@ -827,6 +849,8 @@ def _unscoped_unknown_digest(items: list[dict[str, Any]], stream: str) -> dict[s
     still names the requested stream is counted here when it is not actionable,
     so ``source_ok: false`` cannot drop it. Rows already on the pick list stay
     there and are not counted twice.
+    An unavailable enumeration has no row count here. See the issue section
+    in ``sources`` and ``denominator.omissions`` for its coverage.
     """
     reason_counts: dict[str, int] = {}
     count = 0
@@ -988,11 +1012,11 @@ def work_next(
             },
             headers={"Retry-After": str(int(NEXT_RETRY_AFTER_S))},
         )
-    if age >= CACHE_TTL_S or _delegate_needs_refresh(payload):
-        _get_or_create_build_task(key, {}, ctx)
-
+    needs_refresh = age >= CACHE_TTL_S or _delegate_needs_refresh(payload) or _issues_need_refresh(payload, age)
     payload = _qualify_projection_age(payload, cache_age=float(age))
-    if any((s.get("sections", {}).get("prs") or {}).get("status") == "stale" for s in payload.get("sources", [])):
+    if needs_refresh or any(
+        (s.get("sections", {}).get("prs") or {}).get("status") == "stale" for s in payload.get("sources", [])
+    ):
         _get_or_create_build_task(key, {}, ctx)
     items = [i for i in payload.get("items") or [] if isinstance(i, dict)]
     actionable = [i for i in items if is_actionable(i)]

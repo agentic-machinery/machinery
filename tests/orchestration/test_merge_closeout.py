@@ -1648,3 +1648,230 @@ def test_bad_candidate_never_downgrades_to_green_direct_run(
                        match=r"CLOSEOUT_MERGE_RUN_(MISSING|MISMATCH)"):
         mc.collect_merged_run_evidence(tmp_path, ledger, observation, now=NOW)
     assert "closeout_run" not in observation["github"]
+
+
+def test_direct_registry_preserves_conditional_repair_and_separates_status_producers():
+    """A missing producer or lost repair workflow must not silently narrow the gate."""
+    import yaml
+
+    from lu_machinery.opsec import prepublish
+
+    fixture = yaml.safe_load((Path(__file__).resolve().parents[1] / "review/fixtures/fleet_repo_workflows.yaml").read_text())
+    rows = prepublish._packaged_catalog()
+    assert {key: row["direct_checks"] for key, row in rows.items() if "direct_checks" in row} == fixture["direct_checks"]
+    for key, rules in fixture["direct_checks"].items():
+        assert set(rows[key]["required_workflow"]) == set(rules["pull_request"].values()) | {rules["conditional"]}
+        assert set(rows[key]["required_workflow"]) == set(fixture["repos"][key]["pull_request"])
+        assert set(rules["pull_request_target"].values()).isdisjoint(rows[key]["required_workflow"])
+
+
+@pytest.fixture
+def filtered_case(direct_case, tmp_path, monkeypatch):
+    ledger, observation, pull, _, runs, jobs = direct_case
+    pr = observation["github"]["pr"]
+    pr["files"] = ["notes.md"]
+    pull["base"]["sha"] = "c" * 40
+    pull["changed_files"] = 1
+    conditional = ".github/workflows/filtered.yml"
+    runs[2]["event"] = "pull_request_target"
+    producers = {job["name"]: run["path"] for run in runs for job in jobs[run["id"]]}
+    rules = {"pull_request_target": {"Smoke": producers.pop("Smoke")}, "conditional": conditional, "pull_request": producers}
+    closeout_fixtures.fleet_row(monkeypatch, required_workflow=[runs[i]["path"] for i in (0, 1, 3)] + [conditional],
+                                direct_checks=rules)
+    # Model the gh rollup without numeric IDs. The independent check-run response
+    # supplies the app and suite that a copied details URL cannot prove.
+    rest = []
+    for run in runs:
+        run["check_suite_id"] = 800 + run["id"]
+        run["name"] = f"Workflow {run['id']}"
+        for job in jobs[run["id"]]:
+            rest.append({"id": job["id"], "name": job["name"], "head_sha": run["head_sha"],
+                         "app": {"id": 15368, "slug": "github-actions"}, "check_suite": {"id": run["check_suite_id"]},
+                         "details_url": job["html_url"], "status": "completed", "conclusion": "success"})
+            check = next(c for c in pr["checks"] if c["url"] == job["html_url"])
+            for key in ("workflowId", "appSlug", "appId"):
+                check.pop(key)
+            check["workflowName"] = run["name"]
+    original = mc._closeout_api
+
+    def api(root, request):
+        if request.verb == "read-checks":
+            assert request.fields["sha"] == pull["head"]["sha"]
+            return [{"total_count": len(rest), "check_runs": rest}]
+        return original(root, request)
+
+    monkeypatch.setattr(mc, "_closeout_api", api)
+    source = {"yaml": "on:\n  pull_request:\n    paths: ['src/**', 'one.txt', 'two.txt', 'three.txt']\n"}
+    paths = ["notes.md"]
+
+    def pinned_git(root, args):
+        if args[0] == "merge-base":
+            return "c" * 40
+        if args[0] == "rev-parse":
+            return "\n".join(("d" if not source.get("drift") or arg.startswith("a") else "e") * 40
+                             for arg in args[1:] if ":" in arg)
+        if args[0] == "cat-file":
+            return source["yaml"]
+        if args[0] == "diff":
+            return "\0".join(paths) + "\0"
+        raise AssertionError(args)
+
+    monkeypatch.setattr(tl, "_run_git", pinned_git)
+    return ledger, observation, runs, jobs, rest, source, paths
+
+
+def _add_filtered_run(runs, jobs):
+    url = "https://github.com/org/repo/actions/runs/124"
+    runs.append(dict(runs[0], id=124, workflow_id=704, path=".github/workflows/filtered.yml", html_url=url))
+    jobs[124] = [dict(jobs[120][0], id=457, run_id=124, name="Conditional", html_url=url + "/job/457")]
+
+
+@pytest.mark.parametrize("filename", ["notes.md", "src/nested/file", "two.txt"])
+def test_filtered_direct_closeout_keeps_target_out_of_execution(filtered_case, tmp_path, filename, monkeypatch):
+    """A green target status and absent out-of-scope run must not hide valid PR execution."""
+    from lu_machinery.orchestration import task_closeout
+
+    ledger, observation, runs, jobs, _, _, paths = filtered_case
+    observation["github"]["pr"]["files"] = paths[:] = [filename]
+    if filename != "notes.md":
+        _add_filtered_run(runs, jobs)
+    path = tl.issue_lifecycle_path(tmp_path, "org/repo", 42)
+    tl.write_lifecycle(path, ledger)
+    monkeypatch.setattr(tl, "canonical_state_root", lambda _: tmp_path)
+    monkeypatch.setattr(task_closeout.GhGitHubAdapter, "observe", lambda *a, **k: deepcopy(observation))
+    pr = mc.PullRequestInfo(77, "MERGED", "codex/42-closeout", runs[0]["head_sha"])
+    report, = mc.collect_criterion_receipts(tmp_path, pr, repo="org/repo")
+    assert report["closure_ready"], report
+    assert {row["job_id"] for row in report["criteria"][0]["executed"]} == {456}
+    updated = tl.load_lifecycle(path)
+    saved = updated["observation_receipts"][-1]["observation"]
+    assert saved["github"]["pr"] == observation["github"]["pr"]
+    assert mc.lifecycle_observation.validated_merged_criteria(updated, saved)["closure_ready"]
+
+
+@pytest.mark.parametrize("defect", [
+    "missing_required", "missing_target", "wrong_event", "wrong_branch", "wrong_head", "stale", "failed",
+    "wrong_app", "wrong_suite", "wrong_url", "wrong_producer", "missing_check", "wrong_status", "later_red",
+    "inside_missing", "conditional_failed", "unknown_files", "incomplete_files", "drift", "unsupported",
+    "unbound_app", "extra_ledger_check", "short_ledger", "contradictory_ids", "missing_rest",
+])
+def test_direct_status_or_filter_uncertainty_blocks_closeout(filtered_case, tmp_path, defect):
+    """Neither incomplete execution nor uncertain applicability can prove a direct landing."""
+    ledger, observation, runs, jobs, rest, source, paths = filtered_case
+    pr = observation["github"]["pr"]
+    if defect == "missing_required":
+        runs.pop(0)
+    elif defect == "missing_target":
+        runs.pop(2)
+    elif defect == "wrong_event":
+        runs[2]["event"] = "pull_request"
+    elif defect == "wrong_branch":
+        runs[2]["head_branch"] = "other"
+    elif defect == "wrong_head":
+        runs[2]["head_sha"] = "f" * 40
+    elif defect == "stale":
+        runs[2]["created_at"] = "2026-07-14T09:00:00Z"
+    elif defect == "failed":
+        jobs[122][0]["conclusion"] = "failure"
+    elif defect == "wrong_app":
+        rest[3]["app"]["id"] = 1
+    elif defect == "unbound_app":
+        rest[3].pop("app")
+    elif defect == "missing_rest":
+        rest.pop(3)
+    elif defect == "extra_ledger_check":
+        ledger["required_checks"].append("Other")
+    elif defect == "short_ledger":
+        ledger["required_checks"].remove("Smoke")
+        jobs[122][0]["conclusion"] = "skipped"
+    elif defect == "contradictory_ids":
+        pr["checks"][3]["workflowId"] = 17
+    elif defect == "wrong_suite":
+        rest[3]["check_suite"]["id"] = 1
+    elif defect == "wrong_url":
+        pr["checks"][3]["url"] = pr["checks"][0]["url"]
+    elif defect == "wrong_producer":
+        runs[0]["path"], runs[1]["path"] = runs[1]["path"], runs[0]["path"]
+    elif defect == "missing_check":
+        pr["checks"].pop(3)
+    elif defect == "wrong_status":
+        pr["checks"][3]["conclusion"] = "SKIPPED"
+    elif defect == "later_red":
+        runs.append(dict(runs[2], id=999, conclusion="failure", html_url="https://github.com/org/repo/actions/runs/999"))
+        jobs[999] = []
+    elif defect == "inside_missing":
+        pr["files"] = paths[:] = ["src/changed"]
+    elif defect == "conditional_failed":
+        _add_filtered_run(runs, jobs)
+        runs[-1]["conclusion"] = "failure"
+    elif defect == "unknown_files":
+        pr.pop("files")
+    elif defect == "incomplete_files":
+        paths.append("src/hidden")
+    elif defect == "drift":
+        source["drift"] = True
+    else:
+        source["yaml"] = "on: {pull_request: {paths: ['!docs/**']}}"
+    with pytest.raises((mc.MergeCloseoutError, mc.lifecycle_observation.ObservationRefusal), match="CLOSEOUT_"):
+        mc.collect_merged_run_evidence(tmp_path, ledger, observation, now=NOW)
+    assert "closeout_run" not in observation["github"]
+
+
+def test_target_job_cannot_supply_criterion_test_even_with_exact_steps(filtered_case, tmp_path):
+    """A lifecycle job with the same successful step cannot prove execution on PR code."""
+    ledger, observation, _, jobs, *_ = filtered_case
+    jobs[123][0]["steps"] = []
+    ledger = closeout_fixtures.evidence(ledger, "test", url=jobs[122][0]["html_url"],
+                                       details={"step_names": ["Run criterion tests"]})
+    updated, report = mc.collect_merged_run_evidence(tmp_path, ledger, observation, now=NOW)
+    assert not report["closure_ready"]
+    assert report["criteria"][0]["executed"] == []
+    assert "test" in mc.lifecycle_observation.validated_merged_criteria(updated, observation)["criteria"][0]["missing"]
+
+
+@pytest.mark.parametrize("defect", ["target", "proof", "wrong_suite", "paths", "incomplete", "target_removed"])
+def test_direct_replay_rechecks_target_and_path_proof(filtered_case, tmp_path, defect):
+    """A rehashed receipt cannot change target identity, Git applicability or required evidence."""
+    ledger, observation, *_ = filtered_case
+    updated, report = mc.collect_merged_run_evidence(tmp_path, ledger, observation, now=NOW)
+    assert report["closure_ready"]
+    execution = report["execution"]
+    if defect == "target":
+        execution["runs"][-1]["event"] = "pull_request"
+    elif defect == "proof":
+        execution.pop("check_runs")
+    elif defect == "wrong_suite":
+        execution["check_runs"][3]["suite_id"] = 1
+    elif defect == "paths":
+        observation["github"]["pr"]["files"] = ["src/changed"]
+    elif defect == "incomplete":
+        execution["pull"]["base"].pop("sha")
+    else:
+        execution["runs"].pop()
+    report["execution_sha256"] = tl.digest(execution)
+    with pytest.raises(mc.lifecycle_observation.ObservationRefusal, match="CLOSEOUT_"):
+        mc.lifecycle_observation.validated_merged_criteria(updated, observation)
+
+
+def test_pinned_workflow_ignores_checkout_and_rejects_landing_drift(tmp_path):
+    """Only equal committed trigger blobs and the exact Git diff can prove exclusion."""
+    repo = init_repo(tmp_path)
+    workflow = ".github/workflows/filtered.yml"
+    path = repo / workflow
+    path.parent.mkdir(parents=True)
+    path.write_text("on:\n  pull_request:\n    paths: ['src/**', 'one.txt']\n")
+    git(repo, "add", workflow)
+    git(repo, "commit", "-m", "Define filter")
+    base = git(repo, "rev-parse", "HEAD")
+    (repo / "notes.md").write_text("change")
+    git(repo, "add", "notes.md")
+    git(repo, "commit", "-m", "Change outside filter")
+    head = git(repo, "rev-parse", "HEAD")
+    pull = {"base": {"sha": base, "ref": "main"}, "head": {"sha": head}, "merge_commit_sha": head, "changed_files": 1}
+    path.write_text("on: {pull_request: {paths: ['notes.md']}}")
+    with mc.lifecycle_observation.repository_context(repo):
+        assert not mc.lifecycle_observation._conditional_applies(pull, {"files": ["notes.md"]}, workflow)
+        git(repo, "commit", "-am", "Change filter in landing")
+        pull["merge_commit_sha"] = git(repo, "rev-parse", "HEAD")
+        with pytest.raises(mc.lifecycle_observation.ObservationRefusal, match="CLOSEOUT_CONDITIONAL_PATHS_UNKNOWN"):
+            mc.lifecycle_observation._conditional_applies(pull, {"files": ["notes.md"]}, workflow)
