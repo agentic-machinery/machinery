@@ -9,6 +9,25 @@ this file.
 
 ## [Unreleased]
 
+<a id="v0.1.123"></a>
+## [0.1.123] - 2026-12-14
+
+### Added
+
+- Support portable Astra advice and difficult coding profiles ([#2709](https://github.com/agentic-machinery/machinery/pull/2709))
+
+### Changed
+
+- Surface strategy and the live decision at startup ([#2691](https://github.com/agentic-machinery/machinery/pull/2691))
+- Capture the author worktree before dispatch settlement ([#2697](https://github.com/agentic-machinery/machinery/pull/2697))
+- Route Machinery concurrency, launcher and security authoring to Astra ([#2703](https://github.com/agentic-machinery/machinery/pull/2703))
+
+### Fixed
+
+- Recognize quoted searches and text-only briefs ([#2692](https://github.com/agentic-machinery/machinery/pull/2692))
+- Keep tracker fields out of CTO recall questions ([#2695](https://github.com/agentic-machinery/machinery/pull/2695))
+- Verify required PR workflows on branches without a queue ([#2702](https://github.com/agentic-machinery/machinery/pull/2702))
+
 <a id="v0.1.122"></a>
 ## [0.1.122] - 2026-12-13
 
@@ -2895,7 +2914,8 @@ First release: the machinery extracted from learn-ukrainian as the installable `
 - Rollover confirms replacement bindings without a self-answered quiz. ([#65](https://github.com/learn-ukrainian/machinery/pull/65))
 - Deploy derives release identity from packaged bytes. ([#145](https://github.com/learn-ukrainian/machinery/pull/145))
 
-[Unreleased]: https://github.com/agentic-machinery/machinery/compare/v0.1.122...HEAD
+[Unreleased]: https://github.com/agentic-machinery/machinery/compare/v0.1.123...HEAD
+[0.1.123]: https://github.com/agentic-machinery/machinery/compare/v0.1.122...v0.1.123
 [0.1.122]: https://github.com/agentic-machinery/machinery/compare/v0.1.121...v0.1.122
 [0.1.121]: https://github.com/agentic-machinery/machinery/compare/v0.1.120...v0.1.121
 [0.1.120]: https://github.com/agentic-machinery/machinery/compare/v0.1.119...v0.1.120
