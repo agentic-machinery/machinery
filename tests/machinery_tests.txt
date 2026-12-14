@@ -779,6 +779,8 @@ tests/host_context/__init__.py
 tests/host_context/conftest.py
 tests/property/conftest.py
 tests/fixtures/product_tree/agents_extensions/codex-home/AGENTS.md
+tests/fixtures/product_tree/agents_extensions/codex-home/agents/astra_advisor_high.toml
+tests/fixtures/product_tree/agents_extensions/codex-home/agents/astra_coder_high.toml
 tests/fixtures/product_tree/agents_extensions/codex-home/agents/luna_coder_high.toml
 tests/fixtures/product_tree/agents_extensions/codex-home/agents/luna_explorer_high.toml
 tests/fixtures/product_tree/agents_extensions/codex-home/agents/luna_explorer_medium.toml
