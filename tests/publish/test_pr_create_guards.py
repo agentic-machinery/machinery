@@ -1,9 +1,4 @@
-"""Defect-class tests for publisher pr-create and pr-edit issue-link and duplicate guards.
-
-No existing file under tests/publish/ covers pr-create/pr-edit guards (the others cover
-pr-merge, repo-admin verbs, and workflow-dispatch), so the three granted refusal-family
-tests live here.
-"""
+"""Defect-class tests for publisher PR and issue creation, editing and close guards."""
 
 from __future__ import annotations
 
@@ -17,6 +12,7 @@ import pytest
 
 from lu_machinery.common import github_client
 from lu_machinery.opsec import prepublish as gate
+from lu_machinery.orchestration import issue_stream_audit
 from lu_machinery.publish import github as pub
 from tests.helpers import product_tree
 from tests.opsec_fixtures import CATALOG
@@ -33,6 +29,159 @@ _TEST_CATALOG = {
     },
 }
 configured_roots = product_tree.configured_roots
+
+
+@pytest.mark.usefixtures("configured_roots")
+@pytest.mark.parametrize(
+    ("repo", "expected"),
+    [
+        ("unit/public", "PARENT_AMBIGUOUS"),
+        ("unit/tracker", "unit/tracker#18"),
+        ("unit/sibling", "unit/public#90"),
+        ("other/repo", "PARENT_REFUSED"),
+        ("unit/private", "PARENT_REFUSED"),
+    ],
+)
+def test_issue_create_wrong_stream_parent(
+    repo: str, expected: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys,
+) -> None:
+    """Defect class: a missing explicit parent links a task card to the wrong stream or no stream."""
+    registry = tmp_path / "issue_streams.yaml"
+    registry.write_text(
+        "streams:\n  epics: {epics: [99]}\n  sibling: {epics: [90]}\n"
+        "repos:\n  tracker:\n    streams:\n      epics: {epics: [18, 19, 20]}\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(issue_stream_audit, "REGISTRY_PATH", registry)
+    monkeypatch.setattr(gate, "catalog", lambda: {
+        **_TEST_CATALOG,
+        "tracker": {"github": "unit/tracker", "local_name": "tracker", "role": "public-labs"},
+        "sibling": {"github": "unit/sibling", "local_name": "sibling", "role": "public-labs"},
+    })
+    monkeypatch.setattr(gate, "check_texts", lambda *_a, **_kw: None)
+    issues = {
+        (owner_repo, number): {
+            "number": number,
+            "state": state,
+            "node_id": f"NODE_{number}",
+            "html_url": f"https://github.com/{owner_repo}/issues/{number}",
+            "sub_issues_summary": {"total": total},
+        }
+        for owner_repo, number, state, total in [
+            ("unit/tracker", 20, "closed", 3),
+            ("unit/tracker", 19, "open", 100),
+            ("unit/tracker", 18, "open", 99),
+            ("unit/public", 90, "open", 2),
+        ]
+    }
+    runner, sent = _make_runner(issues=issues)
+    args = [
+        "issue-create", "--repo", repo, "--title", "Track work",
+        "--body", "## Outcome\n\nDeliver the outcome.\n\n- [ ] **AC-01** — Verify it.",
+    ]
+    status = pub.main([*args, "--dry-run"], runner=runner)
+    captured = capsys.readouterr()
+    if expected.startswith("PARENT_"):
+        assert status == 2
+        assert expected in captured.err
+        assert not sent
+    else:
+        assert status == 0
+        assert expected in captured.out
+        assert sent and all(argv[:4] == ["gh", "api", "--method", "GET"] for argv in sent)
+    if repo == "unit/tracker":
+        sent.clear()
+        issues[(repo, 21)] = {
+            "number": 21, "state": "open", "node_id": "CHILD_21",
+            "html_url": f"https://github.com/{repo}/issues/21",
+        }
+        created = []
+        links = []
+
+        def create_and_link(argv, **kwargs):
+            if argv[:3] == ["gh", "issue", "create"]:
+                assert argv[3:5] == ["--repo", repo]
+                created.append(repo)
+                return subprocess.CompletedProcess(argv, 0, f"https://github.com/{repo}/issues/21\n", "")
+            if argv[:5] == ["gh", "api", "--method", "POST", "graphql"]:
+                payload = json.loads(Path(argv[argv.index("--input") + 1]).read_text())
+                links.append(payload["variables"])
+                return subprocess.CompletedProcess(argv, 0, '{"data":{"addSubIssue":{"issue":{"number":18}}}}', "")
+            return runner(argv, **kwargs)
+
+        assert pub.main(args, runner=create_and_link) == 0
+        assert created == [repo]
+        assert links == [{"p": "NODE_18", "c": "CHILD_21"}]
+
+        # A newer open root with unknown capacity blocks before any older root is tried.
+        del issues[(repo, 19)]["sub_issues_summary"]
+        sent.clear()
+        created.clear()
+        links.clear()
+        assert pub.main(args, runner=create_and_link) == 2
+        assert "PARENT_UNVERIFIABLE" in capsys.readouterr().err
+        assert [urlsplit(argv[4]).path for argv in sent] == [f"repos/{repo}/issues/20", f"repos/{repo}/issues/19"]
+        assert not created and not links
+
+
+@pytest.mark.parametrize("criteria", [
+    "",
+    "\n## Acceptance criteria\n\nThe operation works.",
+    "\n```markdown\n- [ ] **AC-01** — Example only.\n```",
+])
+def test_issue_create_refuses_task_card_without_stable_criteria(criteria: str, tmp_path: Path) -> None:
+    """Defect class: outcome-shaped task cards publish with absent or prose-only criteria."""
+    runner, sent = _make_runner()
+    with pytest.raises(gate.PublishBlocked, match="ACCEPTANCE_CRITERIA_REFUSED"):
+        pub.publish(
+            "issue-create", repo="unit/public", title="Track work", parent=42,
+            body="## Outcome\n\nDeliver the outcome.\n" + criteria, cwd=tmp_path, runner=runner,
+        )
+    assert not sent
+
+
+@pytest.mark.usefixtures("configured_roots")
+@pytest.mark.parametrize(
+    ("reason", "body", "refused"),
+    [
+        ("completed", "- [ ] **AC-01** — Check it.", True),
+        (None, "- [ ] AC-01: Check it.", True),
+        ("completed", "## Acceptance criteria\n\n- [ ] Check the output.", True),
+        ("completed", "- [x] **AC-01** — Check it.\n\n## Notes\n\n- [ ] Later.", False),
+        ("completed", "```markdown\n- [ ] **AC-01** — Example only.\n```", False),
+        ("not planned", "- [ ] **AC-01** — Check it.", False),
+    ],
+)
+def test_issue_close_refuses_unchecked_criteria_only_for_completed(
+    reason: str | None, body: str, refused: bool, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Defect class: completed closes bypass open criteria, or duplicate dispositions lose their comment."""
+    monkeypatch.setattr(gate, "check_texts", lambda *_a, **_kw: None)
+    document = {"number": 42, "state": "open", "body": body}
+    reads, sent = _make_runner(issues={("unit/public", 42): document})
+
+    def runner(argv, **kwargs):
+        if argv[:3] == ["gh", "issue", "close"]:
+            sent.append(argv)
+            return subprocess.CompletedProcess(argv, 0, "", "")
+        return reads(argv, **kwargs)
+
+    fields = {"reason": reason} if reason is not None else {}
+    args = {
+        "repo": "unit/public", "number": 42, "comment": "Duplicate of #43",
+        "cwd": tmp_path, "runner": runner, **fields,
+    }
+    if refused:
+        with pytest.raises(gate.PublishBlocked, match="ISSUE_CLOSE_OPEN_CRITERIA"):
+            pub.publish("issue-close", **args)
+        assert len(sent) == 1
+        assert sent[0][:4] == ["gh", "api", "--method", "GET"]
+    else:
+        assert pub.publish("issue-close", **args).returncode == 0
+        assert sent[-1][:4] == ["gh", "issue", "close", "42"]
+        assert "--comment=Duplicate of #43" in sent[-1]
+        assert f"--reason={reason}" in sent[-1]
+        assert len(sent) == (1 if reason == "not planned" else 2)
 
 
 @pytest.fixture(autouse=True)
