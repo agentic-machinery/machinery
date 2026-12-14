@@ -9,6 +9,35 @@ this file.
 
 ## [Unreleased]
 
+<a id="v0.1.124"></a>
+## [0.1.124] - 2026-12-14
+
+### Changed
+
+- Include Astra profiles in the support inventory (#2710) ([#2711](https://github.com/agentic-machinery/machinery/pull/2711))
+- Keep active turns working through status replies ([#2713](https://github.com/agentic-machinery/machinery/pull/2713))
+- Make routine diagnostics work in both harnesses ([#2720](https://github.com/agentic-machinery/machinery/pull/2720))
+- Document the silent CTO prompt hook and read-only Fleet replies ([#2751](https://github.com/agentic-machinery/machinery/pull/2751))
+
+### Fixed
+
+- Explain a pending handoff to the other provider ([#2718](https://github.com/agentic-machinery/machinery/pull/2718))
+- Distinguish quoted message text from landing commands (#2700) ([#2717](https://github.com/agentic-machinery/machinery/pull/2717))
+- Reject unusable diagnostic replies ([#2723](https://github.com/agentic-machinery/machinery/pull/2723))
+- Close directed CTO handoffs without replay (#2688) ([#2719](https://github.com/agentic-machinery/machinery/pull/2719))
+- Prevent accidental numeric awk output in primary checkouts ([#2726](https://github.com/agentic-machinery/machinery/pull/2726))
+- Use current primary cleanliness with retained author proof ([#2727](https://github.com/agentic-machinery/machinery/pull/2727))
+- Distinguish unavailable issue evidence from an empty queue ([#2728](https://github.com/agentic-machinery/machinery/pull/2728))
+- Verify direct checks separately from PR execution ([#2736](https://github.com/agentic-machinery/machinery/pull/2736))
+- Keep real fixture page checks reliable under bounded browser startup (#2734) ([#2738](https://github.com/agentic-machinery/machinery/pull/2738))
+- Retain Monitor backoff during directed handoffs ([#2730](https://github.com/agentic-machinery/machinery/pull/2730))
+- Audit all registered protected checkouts from the standalone workspace ([#2731](https://github.com/agentic-machinery/machinery/pull/2731))
+- Distinguish temporary CTO Monitor outages from unverified authority ([#2740](https://github.com/agentic-machinery/machinery/pull/2740))
+- Accept green conditional runs and name missing revisions ([#2742](https://github.com/agentic-machinery/machinery/pull/2742))
+- Keep Codex CTO prompts silent across inbox states ([#2744](https://github.com/agentic-machinery/machinery/pull/2744))
+- Explain when to retry stale reviewer routing ([#2747](https://github.com/agentic-machinery/machinery/pull/2747))
+- Preserve read-only results across coordinator questions ([#2749](https://github.com/agentic-machinery/machinery/pull/2749))
+
 <a id="v0.1.123"></a>
 ## [0.1.123] - 2026-12-14
 
@@ -2914,7 +2943,8 @@ First release: the machinery extracted from learn-ukrainian as the installable `
 - Rollover confirms replacement bindings without a self-answered quiz. ([#65](https://github.com/learn-ukrainian/machinery/pull/65))
 - Deploy derives release identity from packaged bytes. ([#145](https://github.com/learn-ukrainian/machinery/pull/145))
 
-[Unreleased]: https://github.com/agentic-machinery/machinery/compare/v0.1.123...HEAD
+[Unreleased]: https://github.com/agentic-machinery/machinery/compare/v0.1.124...HEAD
+[0.1.124]: https://github.com/agentic-machinery/machinery/compare/v0.1.123...v0.1.124
 [0.1.123]: https://github.com/agentic-machinery/machinery/compare/v0.1.122...v0.1.123
 [0.1.122]: https://github.com/agentic-machinery/machinery/compare/v0.1.121...v0.1.122
 [0.1.121]: https://github.com/agentic-machinery/machinery/compare/v0.1.120...v0.1.121
