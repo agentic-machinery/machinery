@@ -613,6 +613,204 @@ def test_pages_cli_passes_both_fixture_homes_with_valid_zero_and_safe_diagnostic
     assert prod_zero["reason_code"] == "zero_to_empty"
 
 
+# Fake browsers for the startup phases. Each ignores Chrome's flags; the adapter
+# kills its process group on exit, which ends the blocking select().
+_FAKE_BROWSER_SCRIPTS = {
+    # Never announces DevTools: the launch/announcement phase outlives the budget.
+    "silent": "import select\nselect.select([], [], [])\n",
+    # Announces DevTools, accepts the WebSocket, never answers the upgrade: the
+    # handshake phase outlives its deadline (the hosted failure in #2734).
+    "mute_handshake": (
+        "import select, socket, sys\n"
+        "srv = socket.create_server(('127.0.0.1', 0))\n"
+        "port = srv.getsockname()[1]\n"
+        "sys.stderr.write(f'\\nDevTools listening on ws://127.0.0.1:{port}/devtools/browser/fake\\n')\n"
+        "sys.stderr.flush()\n"
+        "conn, _ = srv.accept()\n"
+        "select.select([], [], [])\n"
+    ),
+    # Announces DevTools, then drops the WebSocket before the upgrade answer.
+    "dropped_handshake": (
+        "import select, socket, sys\n"
+        "srv = socket.create_server(('127.0.0.1', 0))\n"
+        "port = srv.getsockname()[1]\n"
+        "sys.stderr.write(f'\\nDevTools listening on ws://127.0.0.1:{port}/devtools/browser/fake\\n')\n"
+        "sys.stderr.flush()\n"
+        "conn, _ = srv.accept()\n"
+        "conn.recv(65536)\n"
+        "conn.close()\n"
+        "select.select([], [], [])\n"
+    ),
+    # Exits before announcing DevTools: no browser is available.
+    "exits": "raise SystemExit(0)\n",
+    # Completes the WebSocket upgrade, then stops reading: DevTools writes back up.
+    "stalled_reader": (
+        "import base64, hashlib, select, socket, sys\n"
+        "srv = socket.socket()\n"
+        "srv.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 4096)\n"
+        "srv.bind(('127.0.0.1', 0))\n"
+        "srv.listen(1)\n"
+        "port = srv.getsockname()[1]\n"
+        "sys.stderr.write(f'\\nDevTools listening on ws://127.0.0.1:{port}/devtools/browser/fake\\n')\n"
+        "sys.stderr.flush()\n"
+        "conn, _ = srv.accept()\n"
+        "head = b''\n"
+        "while b'\\r\\n\\r\\n' not in head:\n"
+        "    head += conn.recv(4096)\n"
+        "key = next(line.split(b':', 1)[1].strip() for line in head.split(b'\\r\\n')"
+        " if line.lower().startswith(b'sec-websocket-key:'))\n"
+        "accept = base64.b64encode(hashlib.sha1(key + b'258EAFA5-E914-47DA-95CA-C5AB0DC85B11').digest())\n"
+        "conn.sendall(b'HTTP/1.1 101 Switching Protocols\\r\\nUpgrade: websocket\\r\\n'"
+        " b'Connection: Upgrade\\r\\nSec-WebSocket-Accept: ' + accept + b'\\r\\n\\r\\n')\n"
+        "select.select([], [], [])\n"
+    ),
+}
+
+
+def _fake_browser(tmp_path: Path, mode: str) -> Path:
+    path = tmp_path / f"fake-browser-{mode}"
+    path.write_text(f"#!{sys.executable} -I\n{_FAKE_BROWSER_SCRIPTS[mode]}", encoding="utf-8")
+    path.chmod(0o755)
+    return path
+
+
+@pytest.mark.parametrize(
+    ("mode", "total_s", "reason_code", "detail_word", "min_elapsed_s"),
+    [
+        ("silent", 1.0, "browser_startup_timeout", "announcement", 0.99),
+        ("mute_handshake", 30.0, "browser_startup_timeout", "handshake", 0.49),
+        ("dropped_handshake", 30.0, "browser_error", "DevTools connection", 0.0),
+        ("exits", 30.0, "browser_unavailable", "exited", 0.0),
+    ],
+)
+def test_pages_browser_startup_failures_are_typed_unobserved_and_never_pass(
+    mode: str,
+    total_s: float,
+    reason_code: str,
+    detail_word: str,
+    min_elapsed_s: float,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Defect class: a browser that is slow, mute, dropped or absent at startup passes, crashes the run, or is reported as page-budget exhaustion."""
+    monkeypatch.setattr(verify_run, "joined_contracts", lambda: (["/machinery", "/"], [], True))
+    monkeypatch.setenv(verify_pages.BROWSER_BIN_ENV, str(_fake_browser(tmp_path, mode)))
+    if mode == "mute_handshake":
+        # Start the handshake clock only once the announcement arrived, so a slow
+        # child interpreter cannot move the expiry into the announcement phase.
+        real_ws = verify_pages._LoopbackWebSocket
+
+        class _HalfSecondHandshake(real_ws):  # type: ignore[valid-type,misc]
+            def __init__(self, ws_url: str, *, deadline: float) -> None:
+                super().__init__(ws_url, deadline=min(deadline, time.monotonic() + 0.5))
+
+        monkeypatch.setattr(verify_pages, "_LoopbackWebSocket", _HalfSecondHandshake)
+    with _HomeFixtureServer() as server:
+        started = time.monotonic()
+        code = verify_run.main(
+            [
+                "--area",
+                "pages",
+                "--base-url",
+                server.base_url,
+                "--pages-manifest",
+                str(_FIXTURES / "manifest.json"),
+                "--pages-total-budget-seconds",
+                str(total_s),
+            ]
+        )
+        took_s = time.monotonic() - started
+        assert server.hits == []
+
+    receipt = json.loads(capsys.readouterr().out)
+    assert code == 1
+    assert receipt["ok"] is False
+    area = receipt["areas"][0]
+    assert area["counts"] == {"expected": 9, "checked": 0, "failed": 0, "unobserved": 9}
+    assert area["pages"] == []
+    for check in area["checks"]:
+        assert check["outcome"] == "unobserved"
+        assert check["reason_code"] == reason_code
+        assert detail_word in check["detail"]
+        assert check["elapsed_s"] >= min_elapsed_s
+    # Bounded: the run ends within its declared total budget plus teardown grace.
+    assert took_s < total_s + 5.0
+
+
+def test_pages_browser_startup_is_bounded_by_the_declared_total_budget_only(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """Defect class: an undeclared startup constant shorter than the total budget fails slow but healthy browser startups."""
+    monkeypatch.setattr(verify_run, "joined_contracts", lambda: (["/machinery", "/"], [], True))
+    monkeypatch.setenv(verify_pages.BROWSER_BIN_ENV, str(_fake_browser(tmp_path, "exits")))
+    seen: list[float] = []
+    real_read = verify_pages.ChromeCdpAdapter._read_devtools_url
+
+    def recording_read(self: verify_pages.ChromeCdpAdapter, deadline: float) -> str:
+        seen.append(deadline - time.monotonic())
+        return real_read(self, deadline)
+
+    monkeypatch.setattr(verify_pages.ChromeCdpAdapter, "_read_devtools_url", recording_read)
+    receipt = verify_run.run(
+        ["pages"],
+        base_url="http://127.0.0.1:8765",
+        pages_manifest=_FIXTURES / "manifest.json",
+        pages_total_budget_s=600.0,
+    )
+    assert receipt["ok"] is False
+    assert len(seen) == 1
+    # Startup may use what remains of the 600 s run budget, not a hidden shorter cap.
+    assert 590.0 < seen[0] <= 600.0
+
+
+def test_pages_devtools_write_to_a_browser_that_stopped_reading_ends_at_the_phase_deadline(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """Defect class: a DevTools write blocks past the caller's page or total deadline when the browser stops reading."""
+    monkeypatch.setenv(verify_pages.BROWSER_BIN_ENV, str(_fake_browser(tmp_path, "stalled_reader")))
+    with verify_pages.ChromeCdpAdapter(deadline=time.monotonic() + 60.0) as browser:
+        started = time.monotonic()
+        with pytest.raises(TimeoutError):
+            # 4 MiB is several times what a stalled loopback reader absorbs.
+            browser._send("Runtime.evaluate", {"expression": "x" * 4_194_304}, deadline=started + 0.5)
+        took_s = time.monotonic() - started
+    # The write ends near its 0.5 s deadline, not at the 60 s connection-time socket timeout.
+    assert took_s < 10.0
+
+
+@pytest.mark.parametrize("lost_with", [EOFError("DevTools socket closed"), BrokenPipeError(32, "Broken pipe")])
+def test_pages_devtools_loss_during_page_observation_is_typed_unobserved(
+    lost_with: BaseException, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Defect class: a browser connection lost after startup crashes the run instead of leaving every page unobserved."""
+    monkeypatch.setattr(verify_run, "joined_contracts", lambda: (["/machinery", "/"], [], True))
+
+    class _LostConnectionAdapter(verify_pages.ChromeCdpAdapter):
+        def __enter__(self) -> _LostConnectionAdapter:
+            return self
+
+        def __exit__(self, exc_type: object, exc: object, tb: object) -> None:
+            return None
+
+        def _send(self, method: str, params: object = None, **kwargs: object) -> dict[str, object]:
+            raise lost_with
+
+    receipt = verify_run.run(
+        ["pages"],
+        base_url="http://127.0.0.1:8765",
+        pages_manifest=_FIXTURES / "manifest.json",
+        pages_adapter_factory=lambda: _LostConnectionAdapter(deadline=time.monotonic() + 30.0),
+    )
+    assert receipt["ok"] is False
+    area = receipt["areas"][0]
+    assert area["counts"] == {"expected": 9, "checked": 0, "failed": 0, "unobserved": 9}
+    assert {p["page"] for p in area["pages"]} == {"/machinery", "/"}
+    assert {(c["reason_code"], c["detail"]) for c in area["checks"]} == {
+        ("browser_error", "DevTools connection lost during page observation")
+    }
+
+
 @pytest.mark.parametrize(
     ("fault", "expected_reason", "expected_row", "expected_fact", "expect_unobserved"),
     [
@@ -869,14 +1067,8 @@ def test_pages_detects_failed_refresh_and_stale_response_overwrite_vs_controls(
     subs_json = json.dumps(fixtures["/api/runtime/subscriptions"])
 
     class _ScriptedRefreshTimeoutAdapter(verify_pages.ChromeCdpAdapter):
-        def __init__(
-            self,
-            *,
-            browser_bin: str | None = None,
-            startup_timeout_s: float = 15.0,
-            deadline: float | None = None,
-        ) -> None:
-            super().__init__(browser_bin=browser_bin, startup_timeout_s=startup_timeout_s, deadline=deadline)
+        def __init__(self, *, deadline: float, browser_bin: str | None = None) -> None:
+            super().__init__(deadline=deadline, browser_bin=browser_bin)
             self._phase = "initial"
 
         def __enter__(self) -> _ScriptedRefreshTimeoutAdapter:
@@ -885,7 +1077,7 @@ def test_pages_detects_failed_refresh_and_stale_response_overwrite_vs_controls(
         def __exit__(self, exc_type: object, exc: object, tb: object) -> None:
             return None
 
-        def _send_async(self, method: str, params: object, session_id: str | None) -> int | None:
+        def _send_async(self, method: str, params: object, session_id: str | None, *, deadline: float) -> int | None:
             return None
 
         def _pump_once(self, *, deadline: float, on_event: object) -> bool:
@@ -1220,7 +1412,10 @@ def test_pages_contract_failures_and_full_coverage_activation_interface(
     assert tiny_budget_res["ok"] is False
     assert tiny_budget_res["areas"][0]["budgets"]["per_page_s"] == 0.001
     assert tiny_budget_res["areas"][0]["budgets"]["total_s"] == 0.001
-    assert any(c["reason_code"] in ("budget_exceeded", "page_timeout") for c in tiny_budget_res["areas"][0]["checks"])
+    assert any(
+        c["reason_code"] in ("budget_exceeded", "browser_startup_timeout", "page_timeout")
+        for c in tiny_budget_res["areas"][0]["checks"]
+    )
 
     # 8. Malformed JSON booleans ("false" string), out-of-float-range integers, and over-digit JSON fail closed.
     bad_bool_doc = json.loads(json.dumps(manifest_doc))
@@ -1568,14 +1763,14 @@ def test_pages_query_specific_refresh_wait_and_ready_selector_through_adapter() 
 
     class _ScriptedQueryRefreshAdapter(verify_pages.ChromeCdpAdapter):
         def __init__(self, *, emit_refreshed_dom: bool, delay_ready_turns: int = 1) -> None:
-            super().__init__()
+            super().__init__(deadline=time.monotonic() + budgets.total_s)
             self._emit_refreshed_dom = emit_refreshed_dom
             self._delay_ready_turns = delay_ready_turns
             self._phase = "initial"
             self._refresh_ready_polls = 0
             self._emitted_refresh = False
 
-        def _send_async(self, method: str, params: object, session_id: str | None) -> int | None:
+        def _send_async(self, method: str, params: object, session_id: str | None, *, deadline: float) -> int | None:
             return None
 
         def _pump_once(self, *, deadline: float, on_event: object) -> bool:
@@ -1877,4 +2072,3 @@ def test_api_only_behavior_requests_and_budgets_remain_unchanged() -> None:
     assert area["passed"] == 2
     assert area["failed"] == []
     assert area["product_contracts"] is False
-

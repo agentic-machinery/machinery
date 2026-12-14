@@ -87,6 +87,7 @@ REASON_CODES = frozenset(
         "redirect_limit_exceeded",
         "browser_unavailable",
         "browser_error",
+        "browser_startup_timeout",
         "budget_exceeded",
         "page_timeout",
         "missing_row",
@@ -846,7 +847,7 @@ class _LoopbackWebSocket:
         self._max_bytes = max_message_bytes
         remaining = min(deadline - time.monotonic(), MAX_BUDGET_S)
         if remaining <= 0:
-            raise PageVerifyError("budget_exceeded", "total budget exhausted before DevTools connect")
+            raise TimeoutError("deadline expired before DevTools connect")
         self._sock = socket.create_connection(("127.0.0.1", ws_port), timeout=remaining)
         self._buf = bytearray()
         key = base64.b64encode(os.urandom(16)).decode("ascii")
@@ -907,7 +908,7 @@ class _LoopbackWebSocket:
                 raise PageVerifyError("browser_error", "DevTools handshake header too large")
             self._fill(deadline)
 
-    def _send_frame(self, opcode: int, payload: bytes) -> None:
+    def _send_frame(self, opcode: int, payload: bytes, *, deadline: float) -> None:
         mask = os.urandom(4)
         masked = bytes(b ^ mask[i & 3] for i, b in enumerate(payload))
         length = len(payload)
@@ -920,10 +921,15 @@ class _LoopbackWebSocket:
             frame.extend([0x80 | 127, *struct.pack("!Q", length)])
         frame.extend(mask)
         frame.extend(masked)
+        # A browser that stops reading must not hold a write past the caller's phase deadline.
+        remaining = min(deadline - time.monotonic(), MAX_BUDGET_S)
+        if remaining <= 0:
+            raise TimeoutError("deadline expired before DevTools write")
+        self._sock.settimeout(remaining)
         self._sock.sendall(frame)
 
-    def send_text(self, text: str) -> None:
-        self._send_frame(0x1, text.encode("utf-8"))
+    def send_text(self, text: str, *, deadline: float) -> None:
+        self._send_frame(0x1, text.encode("utf-8"), deadline=deadline)
 
     def recv_text(self, *, deadline: float) -> str:
         fragments: list[bytes] = []
@@ -945,7 +951,7 @@ class _LoopbackWebSocket:
             if masked:
                 payload = bytes(b ^ mask[i & 3] for i, b in enumerate(payload))
             if opcode == 0x9:
-                self._send_frame(0xA, payload)
+                self._send_frame(0xA, payload, deadline=deadline)
                 continue
             if opcode == 0xA:
                 continue
@@ -1128,20 +1134,15 @@ class ChromeCdpAdapter:
     Enforces loopback-only traffic across all targets/workers via Chrome's
     host-resolver rules, blackhole proxy for non-loopback destinations, scrubbed
     proxy environment, and CDP ``Fetch.enable`` + ``Target.setAutoAttach``.
-    Startup is bounded by the run's total deadline; process teardown uses a
-    bounded ``_TEARDOWN_GRACE_S`` SIGTERM/SIGKILL grace window.
+    Startup (launch, DevTools announcement, WebSocket handshake) is bounded only
+    by the run's total ``deadline``, the one declared limit for the whole run;
+    expiry there is ``browser_startup_timeout``. Process teardown uses a bounded
+    ``_TEARDOWN_GRACE_S`` SIGTERM/SIGKILL grace window.
     """
 
-    def __init__(
-        self,
-        *,
-        browser_bin: str | None = None,
-        startup_timeout_s: float = 15.0,
-        deadline: float | None = None,
-    ) -> None:
+    def __init__(self, *, deadline: float, browser_bin: str | None = None) -> None:
         self._browser_bin = browser_bin or _find_browser_binary()
-        self._startup_timeout_s = startup_timeout_s
-        self._startup_deadline = deadline
+        self._deadline = deadline
         self._tmp: tempfile.TemporaryDirectory[str] | None = None
         self._proc: subprocess.Popen[bytes] | None = None
         self._ws: _LoopbackWebSocket | None = None
@@ -1151,11 +1152,8 @@ class ChromeCdpAdapter:
     def __enter__(self) -> ChromeCdpAdapter:
         if not self._browser_bin:
             raise PageVerifyError("browser_unavailable", "headless browser binary not found")
-        now = time.monotonic()
-        deadline = now + self._startup_timeout_s
-        if self._startup_deadline is not None:
-            deadline = min(deadline, self._startup_deadline)
-        if deadline <= now:
+        deadline = self._deadline
+        if deadline <= time.monotonic():
             raise PageVerifyError("budget_exceeded", "total budget exhausted before browser startup")
         tmp_base = "/tmp" if Path("/tmp").is_dir() and len(tempfile.gettempdir()) > 40 else None
         self._tmp = tempfile.TemporaryDirectory(dir=tmp_base, prefix="lu_vp_")
@@ -1207,7 +1205,12 @@ class ChromeCdpAdapter:
             self._ws = _LoopbackWebSocket(ws_url, deadline=deadline)
         except TimeoutError as exc:
             self.__exit__(None, None, None)
-            raise PageVerifyError("budget_exceeded", "total budget exhausted during browser startup") from exc
+            raise PageVerifyError(
+                "browser_startup_timeout", "total budget expired during the browser DevTools handshake"
+            ) from exc
+        except (OSError, EOFError) as exc:
+            self.__exit__(None, None, None)
+            raise PageVerifyError("browser_error", "DevTools connection failed during browser startup") from exc
         except Exception:
             self.__exit__(None, None, None)
             raise
@@ -1237,7 +1240,9 @@ class ChromeCdpAdapter:
                 return match.group(1).decode("ascii")
         self.__exit__(None, None, None)
         if timed_out:
-            raise PageVerifyError("budget_exceeded", "total budget exhausted waiting for browser DevTools")
+            raise PageVerifyError(
+                "browser_startup_timeout", "total budget expired waiting for the browser DevTools announcement"
+            )
         raise PageVerifyError("browser_unavailable", "sandboxed headless browser exited before exposing DevTools")
 
     def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
@@ -1276,7 +1281,7 @@ class ChromeCdpAdapter:
             payload["params"] = dict(params)
         if session_id is not None:
             payload["sessionId"] = session_id
-        self._ws.send_text(json.dumps(payload))
+        self._ws.send_text(json.dumps(payload), deadline=deadline)
         while True:
             raw = self._ws.recv_text(deadline=deadline)
             try:
@@ -1380,7 +1385,7 @@ class ChromeCdpAdapter:
                         waiting.discard(resp_id)
                         if not waiting:
                             pending_child_init.pop(sid, None)
-                            self._send_async("Runtime.runIfWaitingForDebugger", {}, sid)
+                            self._send_async("Runtime.runIfWaitingForDebugger", {}, sid, deadline=page_deadline)
                 return
             msg_sid = msg.get("sessionId")
             method = msg.get("method")
@@ -1393,11 +1398,13 @@ class ChromeCdpAdapter:
                         "Target.setAutoAttach",
                         {"autoAttach": True, "waitForDebuggerOnStart": True, "flatten": True},
                         child_sid,
+                        deadline=page_deadline,
                     )
                     fetch_cmd_id = self._send_async(
                         "Fetch.enable",
                         {"patterns": [{"urlPattern": "*", "requestStage": "Request"}]},
                         child_sid,
+                        deadline=page_deadline,
                     )
                     init_ids = {cid for cid in (auto_cmd_id, fetch_cmd_id) if cid is not None}
                     if init_ids:
@@ -1405,7 +1412,9 @@ class ChromeCdpAdapter:
                         for cid in init_ids:
                             child_init_cmds[cid] = child_sid
                     else:
-                        self._send_async("Runtime.runIfWaitingForDebugger", {}, child_sid)
+                        self._send_async(
+                            "Runtime.runIfWaitingForDebugger", {}, child_sid, deadline=page_deadline
+                        )
                 return
             if method == "Fetch.requestPaused":
                 if msg_sid != session_id and msg_sid not in child_sessions:
@@ -1432,16 +1441,26 @@ class ChromeCdpAdapter:
                 if not _is_allowed_browser_url(url):
                     reason = "non_loopback_redirect" if is_redirect else "non_loopback_navigation"
                     blocked.append(BlockedRequest(reason_code=reason, is_redirect=is_redirect))
-                    self._send_async("Fetch.failRequest", {"requestId": fetch_id, "errorReason": "BlockedByClient"}, active_sid)
+                    self._send_async(
+                        "Fetch.failRequest",
+                        {"requestId": fetch_id, "errorReason": "BlockedByClient"},
+                        active_sid,
+                        deadline=page_deadline,
+                    )
                     return
                 if is_redirect:
                     redirect_counts[chain_key] = redirect_counts.get(chain_key, 0) + 1
                     total_redirects += 1
                     if redirect_counts[chain_key] > budgets.max_redirects:
                         blocked.append(BlockedRequest(reason_code="redirect_limit_exceeded", is_redirect=True))
-                        self._send_async("Fetch.failRequest", {"requestId": fetch_id, "errorReason": "TooManyRedirects"}, active_sid)
+                        self._send_async(
+                            "Fetch.failRequest",
+                            {"requestId": fetch_id, "errorReason": "TooManyRedirects"},
+                            active_sid,
+                            deadline=page_deadline,
+                        )
                         return
-                self._send_async("Fetch.continueRequest", {"requestId": fetch_id}, active_sid)
+                self._send_async("Fetch.continueRequest", {"requestId": fetch_id}, active_sid, deadline=page_deadline)
                 return
             if session_id is not None and msg_sid != session_id:
                 return
@@ -1785,6 +1804,19 @@ class ChromeCdpAdapter:
                 error_code="page_timeout",
                 error_detail="page exceeded budget",
             )
+        except (OSError, EOFError):
+            return ObservedPage(
+                page=spec.page,
+                final_url=final_url,
+                document_status=document_status,
+                elapsed_s=time.monotonic() - started,
+                responses=ordered_responses(),
+                initial_cells=(),
+                blocked_requests=tuple(blocked),
+                redirect_count=total_redirects,
+                error_code="browser_error",
+                error_detail="DevTools connection lost during page observation",
+            )
         finally:
             if target_id is not None and self._ws is not None:
                 close_deadline = min(deadline, time.monotonic() + _TEARDOWN_GRACE_S)
@@ -1792,7 +1824,9 @@ class ChromeCdpAdapter:
                     with contextlib.suppress(Exception):
                         self._send("Target.closeTarget", {"targetId": target_id}, deadline=close_deadline)
 
-    def _send_async(self, method: str, params: Mapping[str, Any], session_id: str | None) -> int | None:
+    def _send_async(
+        self, method: str, params: Mapping[str, Any], session_id: str | None, *, deadline: float
+    ) -> int | None:
         if self._ws is None:
             return None
         self._next_id += 1
@@ -1800,7 +1834,7 @@ class ChromeCdpAdapter:
         payload: dict[str, Any] = {"id": call_id, "method": method, "params": dict(params)}
         if session_id is not None:
             payload["sessionId"] = session_id
-        self._ws.send_text(json.dumps(payload))
+        self._ws.send_text(json.dumps(payload), deadline=deadline)
         return call_id
 
 
@@ -2571,6 +2605,7 @@ def run_pages(
                         }
                     )
         except PageVerifyError as exc:
+            failed_after_s = time.monotonic() - run_started
             for spec in valid_specs:
                 if any(s["page"] == spec.page and s["application"] == spec.application for s in pages_summary):
                     continue
@@ -2583,7 +2618,7 @@ def run_pages(
                             fact=fact.fact,
                             outcome="unobserved",
                             status=None,
-                            elapsed_s=0.0,
+                            elapsed_s=failed_after_s,
                             reason_code=exc.reason_code,
                             detail=exc.detail,
                         )

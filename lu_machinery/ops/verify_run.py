@@ -814,7 +814,10 @@ def main(argv: list[str] | None = None) -> int:
         "--pages-total-budget-seconds",
         type=float,
         default=None,
-        help="Total finite timeout in seconds for --area pages. Default: manifest budget or 60s. Example: 30",
+        help=(
+            "Total finite timeout in seconds for --area pages, browser startup included. "
+            "Default: manifest budget or 60s. Example: 30"
+        ),
     )
     parser.add_argument(
         "--receipt",
