@@ -1,11 +1,18 @@
 # Handoff
 
-The keeper owns CTO restarts. On its handoff prompt, finish the current step,
-reconcile the tracker and prepare the requested destination. Codex uses native
-compaction and the [recall canary](../../thread-rollover/references/health.md#codex-cto-recall).
-Signal handback on canary failure and hold for the keeper's request. Keep the
-inbox and worker watchers armed through exit. Before ending a turn that started
-a host unit, arm a wake on that unit.
+The keeper alone owns CTO restarts. Check remaining context against the current
+native compaction boundary early. In Claude, use the live context readout and
+the keeper's current policy. In Codex, use the [effective window and live usage](recipes.md#check-the-native-codex-cto-window)
+for this native thread. Leave automatic compaction enabled as a fallback. When
+the margin is thinning, reconcile the tracker and arrange an early handoff through
+the existing keeper path while there is room to verify it. Use a request authenticated
+for this session and generation. If the installed path cannot prove that request or
+the exit transition, record the hold and reconcile with the keeper. A compaction count
+or `HANDOFF-DONE` text alone supplies no transition authority.
+
+On the keeper's verified request, finish the current step and prepare its destination.
+Keep inbox and worker watchers armed through exit. Before ending a turn that started
+a host unit, verify its wake. Preserve the active goal and every hold through the transfer.
 
 1. Run a last [cycle](cycle.md) so every number is current. Check that every pool has queued work
    that will outlast the expected gap to the next session. Apply the cycle's queue step to any shortfall.
@@ -39,6 +46,13 @@ a host unit, arm a wake on that unit.
    reconcile any late changes in their durable records. Then emit
    `HANDOFF-DONE <exact keeper token>` and stop work. The keeper checks the
    committed note's freshness, token, native thread and generation before exit.
+   Completion needs the successor's verified startup, lease and reconciled work.
+   In Claude check SessionStart hydration. In Codex check the native successor ID
+   and directed resume confirmation, then mint the
+   [recall canary](../../thread-rollover/references/health.md#codex-cto-recall).
+   If automatic compaction runs, follow Claude's PostCompact gate or Codex's recall
+   scoring procedure before resuming. On canary failure, signal handback and hold
+   for the keeper's request.
 
 The `handoff_note` contains:
 

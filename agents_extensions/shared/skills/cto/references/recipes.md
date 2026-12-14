@@ -28,19 +28,17 @@ establish that a record is absent. Use the complete body and fence for authority
 
 ## Check the native Codex CTO window
 
-Only the native CTO route uses this budget. The [startup probe](startup.md) checks
-the selected CLI's effective configuration before launch. Expect `gpt-6.3-astra` at
-high effort, `model_context_window=526316`, `model_auto_compact_token_limit=450000`
-and scope `total`. Codex caps the requested window at the model maximum, then
-[truncates the usable fraction](https://github.com/openai/codex/blob/rust-v0.177.4/codex-rs/protocol/src/openai_models.rs#L580-L600).
-At 95%, `526316 * 95 // 100 = 500000`. Keep the profile's nominal model identity
-separate. Native automatic compaction stays on.
+The [startup probe](startup.md) checks the selected CLI's effective configuration
+before launch. Read the current profile, effective window, automatic compaction
+limit and accounting scope from that launch's evidence. Keep native automatic
+compaction enabled.
 
 After the next authorized start, verify the live readout independently. Use only
 the rollout file bound to this session's verified native thread ID. In its latest
 `event_msg` with `payload.type == "token_count"` and non-null `payload.info`,
-require **`payload.info.model_context_window == 500000`**. A missing measurement
-is unknown. A reading of 258400 is consistent with the 272000 default. On drift
+compare `payload.info.model_context_window` with the effective window for that
+launch and use its usage measurement for the configured accounting scope to
+estimate the remaining compaction margin. A missing measurement is unknown. On drift
 or `cto-codex-config-conflict` / `cto-codex-config-mismatch`, stop and report
 the readout, CLI version and probe refusal. Check the installed launcher and the
 selected model's maximum and usable percentage. Never compensate with a personal
@@ -138,11 +136,10 @@ The private operations doc names the host units and logs. Verify a clean tick, i
 and every running lane pane. Fix a failed or empty tick before nudging lanes. For a keeper
 alert, inspect the pane's process tree and confirm it can restart via the launcher child.
 After a keeper config edit, verify one tick before nudging. The keeper sends
-the CTO a tokened handoff request. For Codex CTO, use the keeper's compact count
-for the exact current native thread. One request starts at four compactions.
-The keeper alerts at seven and holds before eight or whenever the count is
-unknown. A new native thread resets the count. The context guard and boot
-relaunch leave CTO restarts to the keeper.
+the CTO a tokened handoff request. Read the installed keeper's current policy and
+receipt for the exact native session and generation. Treat counts as diagnostics
+and prepare before the native limit. The context guard and boot relaunch leave
+CTO restarts to the keeper.
 
 ## Queue and ownership
 
@@ -207,22 +204,34 @@ typed reason. Carry it until a clean run with evidence.
 
 ## Publish orders
 
-Write every message body with a quoted heredoc `<<'EOF'`. For new orders, put `@UTC@`
-in the body and use this scratch helper, with the prescribed interpreter and registered slot:
+Use the same file-based preparation in Claude and Codex. For a new order, get
+its timestamp with `date -u +%Y-%m-%dT%H:%M:%SZ`. In a separate tool call, write
+the body as literal text in private session scratch using a file tool or a
+standalone quoted heredoc. Substitute an absolute scratch path before running the
+example. Read back the file and review public text for private details before
+any publish call.
 
 ```bash
-cat > "$TMPDIR/order.txt" <<'EOF'
-@UTC@ <order body>
+cat > '<absolute private scratch path>/order.txt' <<'EOF'
+<verified UTC time> Review the closeout receipt when it is available.
 EOF
-publish_order() {
-  local body="$1" recipient="$2" idempotency_key="$3"
-  shift 3
-  sed "s/@UTC@/$(date -u +%Y-%m-%dT%H:%M:%SZ)/g" "$body" |
-    "$PROJECT_PYTHON" -I -m lu_machinery.fleet_comms channel publish cto - \
-      --sender "$LU_INBOX_WORKER" --source cto --recipient "$recipient" \
-      --idempotency-key "$idempotency_key" "$@"
-}
-publish_order "$TMPDIR/order.txt" "<registered-slot>" "<unique-order-key>"
+```
+
+In a new tool call, invoke the existing helper directly with the literal bound
+interpreter path. Pass the file on standard input for Fleet, or use `--body-file`
+for an authorized issue creation or edit. Keep functions, compound shell prefixes,
+substitution and pipelines out of the invocation. If refused, read the reason and
+retain the draft with the guard enabled.
+
+```bash
+/absolute/bound/python -I -m lu_machinery.fleet_comms channel publish cto - \
+  --sender "$LU_INBOX_WORKER" --source cto --recipient '<registered-slot>' \
+  --idempotency-key '<unique-order-key>' < '<absolute private scratch path>/order.txt'
+```
+
+```bash
+/absolute/bound/python -m lu_machinery.publish issue-create --repo '<owner/repo>' \
+  --parent '<epic-number>' --title '<public title>' --body-file '<absolute private scratch path>/issue.md'
 ```
 
 `$LU_INBOX_WORKER` is the sender (your consumer identity), never a recipient; the CTO's own

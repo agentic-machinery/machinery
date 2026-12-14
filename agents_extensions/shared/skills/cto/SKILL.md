@@ -25,6 +25,10 @@ use `lu-driver-state show cto-start-here` as an optional guide to the
 [top decision](references/decisions.md#strategic-layer-per-program-and-session).
 Always check newer operator orders and live proof. Honor pauses.
 
+A native final answer ends the model turn. During live work, send status through the
+harness's intermediate reply and continue in the same turn. Before waiting, giving
+control back or approaching the context limit, follow [Turn continuity](references/cycle.md#turn-continuity).
+
 | When | Read |
 | --- | --- |
 | Start or resume | [Startup](references/startup.md), then the first [cycle](references/cycle.md) |
@@ -33,7 +37,7 @@ Always check newer operator orders and live proof. Honor pauses.
 | Changing priority, sequence, routing or approach | [Decisions](references/decisions.md) |
 | Publishing a proposal for designated approval | [Decision report](../drive-epic/references/decision-report.md) |
 | Mistake or operator correction | [Learning](references/learning.md) |
-| Near the keeper threshold, at its handoff prompt or at session end | [Handoff](references/handoff.md) |
+| Before native compaction, on a verified keeper request or at session end | [Handoff](references/handoff.md) |
 
 Use the [compact tool recipes](references/recipes.md#keep-tool-results-small) by default.
 Find the relevant heading with `rg -n '^## '` and read that section.
