@@ -15,6 +15,7 @@ import zipfile
 from contextlib import closing
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from typing import Any
 from urllib.parse import parse_qs, urlsplit
 
 import pytest
@@ -809,6 +810,161 @@ def test_pages_devtools_loss_during_page_observation_is_typed_unobserved(
     assert {(c["reason_code"], c["detail"]) for c in area["checks"]} == {
         ("browser_error", "DevTools connection lost during page observation")
     }
+
+
+# CDP Network.ErrorReason: the only errorReason values Chrome accepts in Fetch.failRequest.
+_CDP_ERROR_REASONS = frozenset(
+    {
+        "Failed", "Aborted", "TimedOut", "AccessDenied", "ConnectionClosed", "ConnectionReset", "ConnectionRefused",
+        "ConnectionAborted", "ConnectionFailed", "NameNotResolved", "InternetDisconnected", "AddressUnreachable",
+        "BlockedByClient", "BlockedByResponse",
+    }
+)
+
+
+class _ChildTargetDevTools:
+    """Scripted DevTools socket: navigation spawns one child target whose setup command ``reject`` is refused.
+
+    Like Chrome, it refuses ``Fetch.enable`` on a dedicated ``worker`` target and an unknown
+    ``Fetch.failRequest`` errorReason. ``redirects`` replays that many redirects of one page request.
+    """
+
+    def __init__(self, *, target_type: str = "iframe", reject: str | None = None, redirects: int = 0) -> None:
+        self.target_type = target_type
+        self.reject = reject
+        self.redirects = redirects
+        self.sent: list[dict[str, Any]] = []
+        self.refused: list[str] = []
+        self._replies: list[dict[str, Any]] = []
+        self._no_frame = threading.Event()
+
+    def send_text(self, text: str, *, deadline: float) -> None:
+        msg = json.loads(text)
+        self.sent.append(msg)
+        method, params = msg["method"], msg.get("params") or {}
+        result: dict[str, Any] = {}
+        if method == "Target.createTarget":
+            result = {"targetId": "page-target"}
+        elif method == "Target.attachToTarget":
+            result = {"sessionId": "page-session"}
+        elif method == "Runtime.evaluate":
+            facts = params["expression"].count('"row_selector"')
+            result = {"result": {"value": [{} for _ in range(facts)] if facts else True}}
+        on_child = msg.get("sessionId") == "child-session"
+        if (
+            (on_child and method == self.reject)
+            or (on_child and method == "Fetch.enable" and self.target_type == "worker")
+            or (method == "Fetch.failRequest" and params.get("errorReason") not in _CDP_ERROR_REASONS)
+        ):
+            self.refused.append(method)
+            self._replies.append({"id": msg["id"], "error": {"code": -32000, "message": "refused"}})
+        else:
+            self._replies.append({"id": msg["id"], "result": result})
+        if method == "Page.navigate":
+            self._replies.append(
+                {
+                    "method": "Target.attachedToTarget",
+                    "sessionId": "page-session",
+                    "params": {
+                        "sessionId": "child-session",
+                        "targetInfo": {"type": self.target_type},
+                        "waitingForDebugger": True,
+                    },
+                }
+            )
+            for hop in range(self.redirects + 1):
+                self._replies.append(
+                    {
+                        "method": "Fetch.requestPaused",
+                        "sessionId": "page-session",
+                        "params": {
+                            "requestId": f"fetch-{hop}",
+                            "networkId": "net-1",
+                            "request": {"url": "http://127.0.0.1:8765/loop"},
+                        },
+                    }
+                )
+
+    def recv_text(self, *, deadline: float) -> str:
+        if self._replies:
+            return json.dumps(self._replies.pop(0))
+        # Like an idle DevTools socket: no frame arrives before the caller's deadline.
+        self._no_frame.wait(max(0.0, deadline - time.monotonic()))
+        raise TimeoutError
+
+    def close(self) -> None:
+        return None
+
+
+def _run_scripted_page(devtools: _ChildTargetDevTools, monkeypatch: pytest.MonkeyPatch) -> dict[str, Any]:
+    monkeypatch.setattr(verify_run, "joined_contracts", lambda: (["/machinery"], [], False))
+    spec = verify_pages.parse_manifest(_load_fixture_manifest())[0][0]
+    budgets = verify_pages.PageBudgets(
+        total_s=30.0, per_page_s=15.0, settle_s=0.3, max_redirects=2, max_response_bytes=1_048_576
+    )
+
+    class _ScriptedAdapter(verify_pages.ChromeCdpAdapter):
+        def __enter__(self) -> _ScriptedAdapter:
+            self._ws = devtools  # type: ignore[assignment]
+            return self
+
+        def __exit__(self, exc_type: object, exc: object, tb: object) -> None:
+            return None
+
+    return verify_run.run(
+        ["pages"],
+        base_url="http://127.0.0.1:8765",
+        pages_specs=[spec],
+        pages_budgets=budgets,
+        pages_adapter_factory=lambda: _ScriptedAdapter(deadline=time.monotonic() + 30.0, browser_bin="unused"),
+    )
+
+
+@pytest.mark.parametrize(
+    ("target_type", "reject", "setup"),
+    [
+        ("iframe", "Target.setAutoAttach", ["Target.setAutoAttach", "Fetch.enable"]),
+        ("iframe", "Fetch.enable", ["Target.setAutoAttach", "Fetch.enable"]),
+        ("iframe", None, ["Target.setAutoAttach", "Fetch.enable"]),
+        ("worker", "Target.setAutoAttach", ["Target.setAutoAttach"]),
+        ("worker", None, ["Target.setAutoAttach"]),
+    ],
+)
+def test_pages_rejected_child_target_setup_fails_the_page_and_never_resumes_the_child(
+    target_type: str, reject: str | None, setup: list[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Defect class: an error reply to a child target's setup command is treated like success, so the child resumes without its controls."""
+    devtools = _ChildTargetDevTools(target_type=target_type, reject=reject)
+    receipt = _run_scripted_page(devtools, monkeypatch)
+    child_methods = [m["method"] for m in devtools.sent if m.get("sessionId") == "child-session"]
+    checks = receipt["areas"][0]["checks"]
+    assert checks
+    if reject is None:
+        # Control: every setup command succeeds, so the child resumes and no child failure is reported.
+        # A dedicated worker gets no Fetch.enable: Chrome has no Fetch domain there.
+        assert child_methods == [*setup, "Runtime.runIfWaitingForDebugger"]
+        assert devtools.refused == []
+        assert not any("child target" in c["detail"] for c in checks)
+        return
+    assert child_methods == setup
+    assert receipt["ok"] is False
+    assert {(c["outcome"], c["reason_code"], c["detail"]) for c in checks} == {
+        ("unobserved", "browser_error", f"CDP {reject} failed on a child target")
+    }
+
+
+def test_pages_redirect_cap_fails_the_request_with_an_error_reason_chrome_accepts(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Defect class: the redirect cap sends an errorReason outside CDP Network.ErrorReason, so Chrome refuses to fail the request."""
+    devtools = _ChildTargetDevTools(redirects=3)
+    receipt = _run_scripted_page(devtools, monkeypatch)
+    failed = [m["params"]["errorReason"] for m in devtools.sent if m["method"] == "Fetch.failRequest"]
+    assert len(failed) == 1
+    assert devtools.refused == []
+    assert receipt["ok"] is False
+    nav = next(c for c in receipt["areas"][0]["checks"] if c["fact"] == "_navigation")
+    assert (nav["outcome"], nav["reason_code"]) == ("failed", "redirect_limit_exceeded")
 
 
 @pytest.mark.parametrize(

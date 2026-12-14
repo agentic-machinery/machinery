@@ -1351,7 +1351,8 @@ class ChromeCdpAdapter:
         session_id: str | None = None
         child_sessions: set[str] = set()
         pending_child_init: dict[str, set[int]] = {}
-        child_init_cmds: dict[int, str] = {}
+        child_init_cmds: dict[int, tuple[str, str]] = {}
+        child_setup_error = ""
         blocked: list[BlockedRequest] = []
         seen_network_ids: set[str] = set()
         redirect_roots: dict[str, str] = {}
@@ -1375,11 +1376,16 @@ class ChromeCdpAdapter:
 
         def handle_event(msg: dict[str, Any]) -> None:
             nonlocal total_redirects, start_seq, arrival_seq, load_fired, nav_failed
-            nonlocal document_request_id, document_status, final_url
+            nonlocal document_request_id, document_status, final_url, child_setup_error
             if "method" not in msg:
                 resp_id = msg.get("id")
                 if isinstance(resp_id, int) and resp_id in child_init_cmds:
-                    sid = child_init_cmds.pop(resp_id)
+                    sid, init_method = child_init_cmds.pop(resp_id)
+                    if "error" in msg:
+                        # The child's controls are not installed: never resume it.
+                        pending_child_init.pop(sid, None)
+                        child_setup_error = child_setup_error or f"CDP {init_method} failed on a child target"
+                        return
                     waiting = pending_child_init.get(sid)
                     if waiting is not None:
                         waiting.discard(resp_id)
@@ -1394,27 +1400,17 @@ class ChromeCdpAdapter:
                 child_sid = params.get("sessionId")
                 if isinstance(child_sid, str) and child_sid and child_sid != session_id and child_sid not in child_sessions:
                     child_sessions.add(child_sid)
-                    auto_cmd_id = self._send_async(
-                        "Target.setAutoAttach",
-                        {"autoAttach": True, "waitForDebuggerOnStart": True, "flatten": True},
-                        child_sid,
-                        deadline=page_deadline,
-                    )
-                    fetch_cmd_id = self._send_async(
-                        "Fetch.enable",
-                        {"patterns": [{"urlPattern": "*", "requestStage": "Request"}]},
-                        child_sid,
-                        deadline=page_deadline,
-                    )
-                    init_ids = {cid for cid in (auto_cmd_id, fetch_cmd_id) if cid is not None}
-                    if init_ids:
-                        pending_child_init[child_sid] = init_ids
-                        for cid in init_ids:
-                            child_init_cmds[cid] = child_sid
-                    else:
-                        self._send_async(
-                            "Runtime.runIfWaitingForDebugger", {}, child_sid, deadline=page_deadline
-                        )
+                    setup: list[tuple[str, dict[str, Any]]] = [
+                        ("Target.setAutoAttach", {"autoAttach": True, "waitForDebuggerOnStart": True, "flatten": True})
+                    ]
+                    # Chrome has no Fetch domain on a dedicated worker; its requests pause in the parent's Fetch.
+                    if (params.get("targetInfo") or {}).get("type") != "worker":
+                        setup.append(("Fetch.enable", {"patterns": [{"urlPattern": "*", "requestStage": "Request"}]}))
+                    for name, cmd_params in setup:
+                        cid = self._send_async(name, cmd_params, child_sid, deadline=page_deadline)
+                        if cid is not None:
+                            pending_child_init.setdefault(child_sid, set()).add(cid)
+                            child_init_cmds[cid] = (child_sid, name)
                 return
             if method == "Fetch.requestPaused":
                 if msg_sid != session_id and msg_sid not in child_sessions:
@@ -1455,7 +1451,7 @@ class ChromeCdpAdapter:
                         blocked.append(BlockedRequest(reason_code="redirect_limit_exceeded", is_redirect=True))
                         self._send_async(
                             "Fetch.failRequest",
-                            {"requestId": fetch_id, "errorReason": "TooManyRedirects"},
+                            {"requestId": fetch_id, "errorReason": "BlockedByClient"},
                             active_sid,
                             deadline=page_deadline,
                         )
@@ -1627,7 +1623,7 @@ class ChromeCdpAdapter:
         def wait_settled(*, settle_deadline: float, required_endpoints: set[str]) -> bool:
             ready_expr = f"Boolean(document.querySelector({json.dumps(spec.ready_selector)}))"
             while time.monotonic() < settle_deadline:
-                if blocked or nav_failed:
+                if blocked or nav_failed or child_setup_error:
                     return True
                 harvest_finished(harvest_deadline=settle_deadline)
                 if load_fired and document_status is not None and document_status >= 400 and not in_flight:
@@ -1709,11 +1705,11 @@ class ChromeCdpAdapter:
                     redirect_count=total_redirects,
                     initial_settled=initial_settled,
                 )
-            if nav_failed and document_status is None:
+            if child_setup_error or (nav_failed and document_status is None):
                 return ObservedPage(
                     page=spec.page,
                     final_url=final_url,
-                    document_status=None,
+                    document_status=document_status,
                     elapsed_s=time.monotonic() - started,
                     responses=ordered_responses(),
                     initial_cells=(),
@@ -1721,7 +1717,7 @@ class ChromeCdpAdapter:
                     redirect_count=total_redirects,
                     initial_settled=initial_settled,
                     error_code="browser_error",
-                    error_detail="page navigation failed",
+                    error_detail=child_setup_error or "page navigation failed",
                 )
             initial_cells = measure_facts(measure_deadline=page_deadline)
 
@@ -1747,7 +1743,7 @@ class ChromeCdpAdapter:
                         refresh_deadline = min(page_deadline, time.monotonic() + budgets.settle_s)
                         refresh_settled = False
                         while time.monotonic() < refresh_deadline:
-                            if blocked:
+                            if blocked or child_setup_error:
                                 break
                             harvest_finished(harvest_deadline=refresh_deadline)
                             post = [r for r in responses_by_id.values() if r.phase == "refresh"]
@@ -1790,6 +1786,8 @@ class ChromeCdpAdapter:
                 refresh_clicked=refresh_clicked,
                 refresh_settled=refresh_settled,
                 refresh_error=refresh_error,
+                error_code="browser_error" if child_setup_error else "",
+                error_detail=child_setup_error,
             )
         except TimeoutError:
             return ObservedPage(
