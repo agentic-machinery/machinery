@@ -5,22 +5,30 @@ file only points there and adds what the CTO seat learned on top.
 
 ## Keep tool results small
 
-Set `$scratch` to the session scratch directory. Save large replies there before they
-reach Bash, REPL or Poll output.
-Read selected fields or a bounded preview. Keep the whole reply for follow-up, and verify
-the command's exit code before trusting any projection. For asynchronous commands, redirect
-at launch so Poll returns a verdict, a count or a path. Keep commands and generated files
-small in the tool arguments too. Reuse a scratch script for a repeated query.
+In Claude and Codex, substitute the launcher-bound executable path from
+`LEARN_UKRAINIAN_PYTHON` for `/absolute/bound/python` and your existing private session
+scratch directory for each scratch placeholder. Fill in the other arguments with
+literal values before submitting the command. Run the direct capture in its own tool
+call and check its exit status. Only after exit 0, run the separate `jq` projection.
+If the capture fails or the projection rejects non-JSON, missing fields or unusable
+data, report unknown with the failed step and exit status. Keep the raw reply private.
+
+### Scoped dispatch status
 
 ```bash
-"$LEARN_UKRAINIAN_PYTHON" -I -m lu_machinery.dispatch status "$task" \
-    --run-nonce "$nonce" > "$scratch/task-status.json" &&
-  jq -c '{task_id,run_nonce,status,head_sha,delivery_merge_sha,worktree_disposition}' "$scratch/task-status.json"
+/absolute/bound/python -I -m lu_machinery.dispatch status '<task ID>' \
+  --run-nonce '<run nonce>' > '<absolute private scratch path>/task-status.json'
+```
+
+```bash
+jq -ecs 'select(length == 1) | .[0] | select(all(.task_id,.run_nonce,.status; type == "string" and length > 0)) |
+  {task_id,run_nonce,status,head_sha,delivery_merge_sha,worktree_disposition}' '<absolute private scratch path>/task-status.json'
 ```
 
 For a predecessor task without a known nonce, omit `--run-nonce` on discovery and
-record the full nonce for later reads. Select `error`, receipt fields or nested provenance
-from the saved JSON on demand. A command failure or a missing required field is unknown.
+record the full nonce for later reads. Verify the returned task ID and nonce before
+using its state. Select `error`, receipt fields or nested provenance from the saved
+JSON on demand.
 For long ID lists, count all matching rows and extract the fields for each candidate.
 For logs, start with the stage and typed errors (see [Cycle telemetry](#cycle-telemetry)),
 then read matching lines with `rg -n` or ranges with `sed -n`. A bounded preview cannot
@@ -44,13 +52,25 @@ the readout, CLI version and probe refusal. Check the installed launcher and the
 selected model's maximum and usable percentage. Never compensate with a personal
 config edit, a different account or extra launch flags.
 
-If a native hook blocks a diagnostic, read the refusal first. For an authorized
-scratch write, spell out the absolute destination inside the session's private
-scratch directory in the command. Avoid ambiguous redirects and relative paths.
-Project only the required fields, for example the window from the event above
-or `{ready,checks:[.checks[]|{code,ok}]}` from the startup probe. Keep raw
-rollouts and account data private. If the scoped command is still refused,
-report the block with its reason and leave the hook enabled.
+### Provider readiness
+
+Use the [startup probe](startup.md) for the provider you intend to start. Substitute
+`codex` or `claude` for the provider argument.
+
+```bash
+/absolute/bound/python -IB -m lu_machinery.orchestration.cto_start_probe \
+  --provider '<codex-or-claude>' > '<absolute private scratch path>/provider-readiness.json'
+```
+
+```bash
+jq -ecs 'select(length == 1) | .[0] |
+  select(.ready == true and (.checks | type == "array" and length > 0) and all(.checks[]; (.code | type == "string") and .ok == true)) |
+  {ready,checks:[.checks[] | {code,ok}]}' '<absolute private scratch path>/provider-readiness.json'
+```
+
+Exit 3 means readiness is unknown. Exit 2 means invalid usage. Keep probe details,
+raw rollouts and account data private. If a native hook refuses a command, read the
+reason, check the literal paths and report any remaining refusal with the hook enabled.
 
 ## Which Monitor read answers which question
 
@@ -76,11 +96,18 @@ Save every page from `/api/journal?since=24h&limit=100`, then repeat for
 `type=decision&since=7d&limit=100` and `type=note&since=7d&limit=100`. Follow
 `next_offset` with `offset=<next_offset>` until it is null. The journal accepts `24h`,
 `7d`, `30d`, `all` or an RFC3339 instant ending in `Z`, a limit of 1–100, and a
-`project=<key>` from `projects`. For example:
+`project=<key>` from `projects`. Use a fresh literal scratch filename for each page.
 
 ```bash
-curl -fsS 'http://127.0.0.1:8765/api/journal?since=24h&limit=100' > "$scratch/journal-page.json" &&
-  jq -c '{availability,total,next_offset}, (.entries[] | {id,type,project,headline: .headline[:160]})' "$scratch/journal-page.json"
+curl -fsS 'http://127.0.0.1:8765/api/journal?since=24h&limit=100' > '<absolute private scratch path>/journal-page.json'
+```
+
+```bash
+jq -ecs 'select(length == 1) | .[0] |
+  select(.availability == "available" and (.status // "ok") == "ok" and .heartbeat != false) |
+  select((.total | type == "number") and (.entries | type == "array")) |
+  select(has("next_offset") and (.next_offset == null or (.next_offset | type == "number"))) |
+  {availability,total,next_offset,entries:[.entries[] | {id,type,project}]}' '<absolute private scratch path>/journal-page.json'
 ```
 
 Treat failed reads, `availability` other than `available`, `status` other than `ok` or
@@ -97,6 +124,20 @@ with `lu-driver-state owner-wait answer <ID> --answer '<paraphrase>'`. Take any 
 action that resolves the wait. If a decision remains, put options needing no owner action
 first. Reuse the stable subject key with `owner-wait add --subject`
 (for example `machinery#12/merge-grant`) and use any existing open ask the command names.
+
+## Read-only PR metadata
+
+Read the exact PR branch and head before preparing the brief in a separate tool call.
+
+```bash
+gh pr view '<PR number>' --repo '<owner/repo>' --json headRefName,headRefOid > '<absolute private scratch path>/pr-head.json'
+```
+
+```bash
+jq -ecs 'select(length == 1) | .[0] |
+  select((.headRefName | type == "string" and length > 0) and (.headRefOid | type == "string" and test("^[0-9a-f]{40}$"))) |
+  {headRefName,headRefOid}' '<absolute private scratch path>/pr-head.json'
+```
 
 ## Inbox scope and worker questions
 
@@ -338,7 +379,7 @@ guarded remover.
   found none. Explain how the brief relates to any overlapping work.
 - Read the provider's full docs (`llms-full.txt` or equivalent) before the first paid call and put its request and response rules in the brief.
 - Binding facts and rulings for a worker go in its brief or in a successor task, unless they answer a question it asked; a message to a live worker is only such an answer, because workers may never read other mid-task messages.
-- Get a PR's branch with `gh pr view <PR> --json headRefName` in the same script that writes the brief.
+- Use the [read-only PR metadata](#read-only-pr-metadata) before writing a PR brief.
 - Before dispatching an author onto an existing branch or PR, work out at the change's risk the full review plan the
   branch will need once the new author's family has committed to it, including both seats of a mixed-family pair, and
   pick an author only when every seat of that plan is eligible. A resolver preview that only adds the new author's
