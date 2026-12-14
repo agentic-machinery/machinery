@@ -1778,14 +1778,75 @@ class _AwkOutput(ShellWord):
 # ``print (index(...) > 0)`` the closing parenthesis belongs to the comparison.
 # A slash at an operand boundary starts a regexp (which can contain '#').
 # After a value, division must leave the following output operator visible.
-_AWK_OUTPUT = re.compile(
+# A leading ] (also after negation) and the ] in a POSIX named class are
+# members of the bracket expression. Consume them once, so backtracking
+# cannot expose a slash or brace inside the expression.
+_AWK_REGEXP = re.compile(
+    r'/(?:\\.|[^/\\\n\[]|\[(?:\^?\])?+'
+    r'(?:\\.|\[:(?:alnum|alpha|blank|cntrl|digit|graph|lower|print|punct|space|upper|xdigit):\]|[^\]\\\n])*+'
+    r'\])*+/'
+)
+_AWK_TOKEN = re.compile(
     r'"(?:\\.|[^"\\])*"|#[^\n]*'
-    r'|(?:^|(?<=[~,(=!&|{};?:<>*%^\[$])|(?<=\bprint)|(?<![+-])[+-])[ \t]*'
-    r'/(?:\\.|[^/\\\n\[]|\[(?:\\.|[^\]\\\n])*\])*/'  # A slash inside [/#] is literal.
     r'|(?P<print>\bprintf?\b)|(?P<end>[;{}\n])'
-    r'|>>?[ \t]*(?P<number>[0-9]+)[ \t]*(?=[;}\n#]|$)',
+    r'|>>?[ \t]*(?P<number>[0-9]+)[ \t]*(?=[;}\n#]|$)'
+    r'|[ \t]+|\w+|\+\+|--|&&|\|\||.',
     re.MULTILINE,
 )
+# Empty previous token at statement starts and after a control header.
+_AWK_BEFORE_OPERAND = {
+    "", *"~,(=!&|?:<>*%^[$+-", "&&", "||", "print", "printf", "return", "else", "do", "exit",
+}
+
+
+def _scan_awk(program: str, *, gawk_case: bool) -> tuple[list[str], bool, bool]:
+    """Collect integer destinations and distinguish switch headers from possible calls."""
+    targets: list[str] = []
+    headers: list[str] = []
+    previous = ""
+    pos = depth = 0
+    printing = saw_switch = gawk_only = False
+    while pos < len(program):
+        if previous in _AWK_BEFORE_OPERAND or (gawk_case and previous == "case"):
+            # Only an operand can start a typed regexp. An @ inside /a@/ is data.
+            regexp = _AWK_REGEXP.match(program, pos + int(program.startswith("@/", pos)))
+            if regexp:
+                pos, previous = regexp.end(), "/"
+                continue
+
+        token = _AWK_TOKEN.match(program, pos)
+        assert token is not None  # The final alternative consumes any other character.
+        pos = token.end()
+        text = token.group()
+        if text[0] in " \t#":
+            continue
+        if text == "\n" and previous in {",", "&&", "||"}:
+            continue
+        if token.lastgroup == "print":
+            printing = True
+        elif token.lastgroup == "end":
+            printing = False
+            # Only gawk accepts a same-line switch (...) { inside an action.
+            if text == "{" and previous == "switch)":
+                gawk_only = True
+            depth += (text == "{") - (text == "}")
+            previous = ""
+            continue
+        elif printing and token.lastgroup == "number":
+            targets.append(_AwkOutput(token["number"].lstrip("0") or "0"))
+
+        if text == "(":
+            if previous == "switch":
+                saw_switch = True
+            headers.append(previous if depth else "")
+        elif text == ")" and headers:
+            header = headers.pop()
+            if header in {"if", "while", "for"}:
+                text = ""
+            elif header == "switch":
+                text = "switch)"
+        previous = text
+    return targets, saw_switch, gawk_only
 
 
 def _awk_numeric_targets(args: list[str]) -> list[str]:
@@ -1813,14 +1874,15 @@ def _awk_numeric_targets(args: list[str]) -> list[str]:
 
     targets: list[str] = []
     for program in programs:
-        printing = False
-        for token in _AWK_OUTPUT.finditer(program.replace("\\\n", "")):
-            if token.lastgroup == "print":
-                printing = True
-            elif token.lastgroup == "end":
-                printing = False
-            elif printing and token.lastgroup == "number":
-                targets.append(_AwkOutput(token["number"].lstrip("0") or "0"))
+        program = program.replace("\\\n", "")
+        ordinary, saw_switch, gawk_only = _scan_awk(program, gawk_case=False)
+        if not saw_switch:
+            targets.extend(ordinary)
+            continue
+        gawk, _, _ = _scan_awk(program, gawk_case=True)
+        # A top-level pattern or a newline before the brace can also be a
+        # function call named switch. Protect destinations from either reading.
+        targets.extend(gawk if gawk_only else sorted(set(ordinary) | set(gawk)))
     return targets
 
 

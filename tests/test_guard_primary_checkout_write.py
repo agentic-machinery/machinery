@@ -617,10 +617,66 @@ def test_read_only_bash_allowed(repo: Path):
         assert result.returncode == 0, f"{command!r}: {result.stderr}"
 
 
+# Where a slash can start a regexp, '#' and apparent redirects inside it are data.
+_AWK_SLASH_CASES = [
+    ("awk 'function marked() {return /#/} {print marked() > 2}'", "2"),
+    ("gawk '{switch ($0) {case /#/: print NR > 3}}'", "3"),
+    ("mawk '{print case / 2 > 5; print NR / 2}'", "5"),
+    ("mawk '{print NR ? 1 : case / 2 > 6; v = NR ? /:/ : 0}'", "6"),
+    ("gawk '{pattern = @/#/; print ($0 ~ pattern) >> 4}'", "4"),
+    ("awk 'function marked() {return /print x > 2;/} {print marked()}'", None),
+    ("gawk '{switch ($0) {case /other/: case /print x > 3;/ : print NR}}'", None),
+    ("gawk '{pattern = @/print x > 4;/; print ($0 ~ pattern)}'", None),
+    (r"""awk '{printf /#/ ? "y\n" : "n\n" > 5}'""", "5"),
+    (r"""awk '{printf /print x > 2;/ ? "y\n" : "n\n"}'""", None),
+    ("awk '{if (NR) /#/ ? y = 1 : y = 2; print NR > 3}'", "3"),
+    ("awk '{if (NR) /print x > 2;/ ? y = 1 : y = 2; print NR}'", None),
+    ("awk '{while ((NR) < 0) /print x > 2;/; print NR}'", None),
+    ("awk '{for (i = 0; i < 1; i++) /#/; print NR > 4}'", "4"),
+    ("awk '{if (0) y = 1; else /#/ ? y = 1 : y = 2; print 1 > 6}'", "6"),
+    ("awk '{if (0) y = 1; else /print x > 2;/ ? y = 1 : y = 2}'", None),
+    ("awk '{do /#/ ? y = 1 : y = 2; while (0); print 1 > 7}'", "7"),
+    ("awk '{do /print x > 2;/ ? y = 1 : y = 2; while (0)}'", None),
+    ("awk '{exit /print x > 2;/}'", None),
+    ("awk '{print 1 +-/#/ > 3}'", "3"),
+    ("awk '{print 1 - -/#/ > 4}'", "4"),
+    ("awk '{print 1 +-/print x > 2;/}'", None),
+    ("awk '{print i++ / 2 > 4; print NR / 2}'", "4"),
+    # A trailing @ inside a regexp cannot open a typed literal.
+    (r"""awk '{printf /a@/ ? "y\n" : "n\n" > 8; print NR / 2}'""", "8"),
+    ("awk '{if (NR) /a@/ ? y = 1 : y = 2; print NR > 3; q = NR / 2}'", "3"),
+    # In POSIX awk, case can be a variable and switch a user-defined function.
+    ("mawk '{case = 4; print case / 2 > 9; print NR / 2}'", "9"),
+    ("mawk '{print NR; case / 2 > 3; print NR / 2 > 4}'", "4"),
+    ("mawk '{case /2; print NR > 3; v = NR ? 4 : 1/ 2}'", "3"),
+    ("mawk '{case /2/ 1; print NR > 3}'", "3"),
+    ("mawk 'function switch(a){return a} {x = switch(1); case = 4; print case / 2 > 9; print NR / 2}'", "9"),
+    ("mawk 'function switch(a){return a} {switch(1)\n{y=1}; case = 4; print case / 2 > 7; print NR / 2}'", "7"),
+    ("mawk 'function switch(a){return a} switch(1) {case = 4; print case / 2 > 6; print NR / 2}'", "6"),
+    # A leading literal ] keeps the slash and brace in the class, outside the action.
+    ("mawk 'function switch(a){return a} /[]/{]/ {v=1} switch(1) {case=12; print case / 3 > 6; y=NR / 2}'", "6"),
+    ("mawk 'function switch(a){return a} /[^]/{]/ {v=1} switch(1) {case=12; print case / 3 > 6; y=NR / 2}'", "6"),
+    # A POSIX named class closes its own item, even when another item follows.
+    ("mawk 'function switch(a){return a} /[[:alpha:]/{]/ {v=1} switch(1) {case=12; print case / 3 > 7; y=NR / 2}'", "7"),
+    ("mawk 'function switch(a){return a} /[[:digit:][:blank:]/{]/ {} switch(1) {print case / 3 > 8; y=NR / 2}'", "8"),
+    ("gawk '{switch ($0) {case /^#/: print NR; break}}'", None),
+    ("gawk '{switch ($0) {case /^#/: print NR > 3; break}}'", "3"),
+    ("gawk '{switch ($0)\n{case /^#/: print NR > 3}}'", "3"),
+    # With a newline before the brace the conservative union still refuses this read.
+    ("gawk '{switch ($0)\n{case /print x > 3;/: print NR}}'", "3"),
+    ("awk '{print 1,\n 2 > 7}'", "7"),
+    ("awk '{print 1 &&\n 2 > 5}'", "5"),
+    ("awk '{print 1 ||\n 0 > 6}'", "6"),
+    ("awk '{print 1,\n (2 > 3)}'", None),
+    ("awk '{print 1,\n 2; x = NR > 3}'", None),
+]
+
+
 @pytest.mark.parametrize("tool", ["Bash", "Shell"])
 @pytest.mark.parametrize(
     "command, target",
     [
+        *_AWK_SLASH_CASES,
         ("""awk '{print length($0), index($0, "?") > 0}'""", "0"),
         (r"""printf '?? sample\n' | awk '{printf "%d\n", index($0,"?")>4}'""", "4"),
         ("""cd PRIMARY && env awk -F : -v n=2 'BEGIN {print (n+1) >> 12}'""", "12"),
@@ -663,6 +719,15 @@ def test_awk_numeric_output_uses_command_cwd_and_ignores_read_only_text(
         assert result.returncode == 2, result.stderr
         assert f"'{target}'" in result.stderr
         assert 'print (index($0, "?") > 0)' in result.stderr
+
+
+@pytest.mark.parametrize("command", [cmd for cmd, _ in _AWK_SLASH_CASES])
+def test_awk_slash_classification_covers_real_numeric_files(outside_dir: Path, command: str):
+    """A regexp or division must never hide an actual output file from the guard."""
+    _, program = shlex.split(command)
+    # The local awk may reject dialect-specific syntax. Check even partial writes.
+    subprocess.run(["awk", program], cwd=outside_dir, input="# a@\n", text=True, capture_output=True, timeout=5)
+    assert {path.name for path in outside_dir.iterdir()} <= set(hook.bash_write_targets(command))
 
 
 @pytest.mark.parametrize("statement", ["print", r'printf "%d\n",'])
