@@ -8,6 +8,7 @@ from math import isfinite
 
 from lu_machinery.fleet import credit_lane
 
+STALE_ROUTE = "route unavailable on stale routing data"
 ALLOWANCE_EXHAUSTED = "Review allowance exhausted (0% remaining)"
 CODEX_ALLOWANCE_EXHAUSTED = "Codex subscription allowance exhausted (0% remaining)"
 CODEX_SCHEDULER_EXHAUSTED = "Codex subscription allowance exhausted (0% scheduler quota remaining)"
@@ -93,7 +94,7 @@ def review_capacity(
     runtime = record.get("runtime")
     scheduler = record.get("scheduler")
     hard_reason = None
-    if record.get("eligible") is False:
+    if record.get("eligible") is False and freshness != credit_lane.STALE:
         hard_reason = "ineligible route"
     elif credit_lane.cto_reserve_held(record):
         hard_reason = "Claude pool at its CTO seat reserve: workers and reviewers may not spend it"
@@ -105,6 +106,10 @@ def review_capacity(
         hard_reason = "runtime headroom blocked"
     elif isinstance(scheduler, Mapping) and scheduler.get("capacity_exhausted"):
         hard_reason = "credential bucket has no unreserved concurrency slot"
+    elif record.get("eligible") is False:
+        # Monitor withdraws authorization on expiry, even for a healthy seat.
+        # Keep the denial binding, including when there is no allowance reading.
+        hard_reason = STALE_ROUTE
     elif freshness == credit_lane.FRESH:
         hard_reason = _allowance_exhaustion_reason(
             record, remaining, max_age_s, codex_subscription=codex_subscription,
