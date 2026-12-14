@@ -51,6 +51,11 @@ TRACK_COMPLETION_CONFIG_PATH = Path("agents_extensions/shared/skills/track-compl
 LEARNER_BUNDLE_FILES = ("module.md", "activities.yaml", "vocabulary.yaml", "resources.yaml")
 DEFAULT_GIT_TIMEOUT_SECONDS = 30.0
 
+# Legacy compatibility constant retained while product main's
+# tests/orchestration/test_curriculum_lifecycle_pilot.py asserts
+# ``{row["scenario"] for row in matrix["rows"]} == pilot.REQUIRED_SCENARIOS``
+# during release_cut's affected-product-tests gate. Not enforced by
+# _validate_matrix_semantics; remove once the product updates that test.
 REQUIRED_SCENARIOS = frozenset(
     {
         "built-folk-m01",
@@ -127,6 +132,8 @@ FIXTURE_ENTRIES: dict[str, dict[str, str]] = {
         "next_action": "resume",
     },
 }
+
+REQUIRED_FIXTURE_SCENARIOS = frozenset(FIXTURE_ENTRIES)
 
 
 class PilotError(RuntimeError):
@@ -299,33 +306,16 @@ def _validate_matrix_semantics(matrix: Mapping[str, Any], repo_root: Path) -> No
     row_ids = [str(row["id"]) for row in rows]
     if len(row_ids) != len(set(row_ids)):
         raise PilotError("pilot row ids must be unique")
-    scenarios = {str(row["scenario"]) for row in rows}
-    missing = sorted(REQUIRED_SCENARIOS - scenarios)
-    unknown = sorted(scenarios - REQUIRED_SCENARIOS)
-    if missing or unknown:
-        raise PilotError(f"pilot scenario coverage mismatch; missing={missing}, unknown={unknown}")
-
-    wave = sorted(
-        (
-            int(row["wave"]["position"]),
-            str(row["selector"]),
-        )
-        for row in rows
-        if row.get("wave")
-    )
-    expected_wave = [
-        (1, "folk/narodna-kultura-yak-systema"),
-        (2, "folk/kalendarna-obriadovist-zvychai"),
-        (3, "folk/koliadky-shchedrivky"),
-    ]
-    if wave != expected_wave:
-        raise PilotError("FOLK pilot wave must be exactly M01-M03 in manifest order")
 
     for raw in matrix["identity_paths"]:
         path = Path(str(raw))
         if _is_generated_artifact_path(path):
             raise PilotError(f"generated artifact cannot be a pilot identity input: {raw}")
         _identity_file(repo_root, str(raw))
+
+    fixture_scenarios: set[str] = set()
+    waves: dict[str, list[tuple[int, str, str, tuple[str, ...]]]] = {}
+    active_manifest: dict[str, Any] | None = None
 
     for row in rows:
         transitions = row["transitions"]
@@ -335,18 +325,34 @@ def _validate_matrix_semantics(matrix: Mapping[str, Any], repo_root: Path) -> No
         if not _resume_evidence_exists(repo_root, str(row["resume_evidence"])):
             raise PilotError(f"pilot row {row['id']} references missing resume evidence")
         if row["kind"] == "fixture":
-            if row["scenario"] not in FIXTURE_ENTRIES:
-                raise PilotError(f"pilot fixture has no deterministic implementation: {row['scenario']}")
+            scenario = str(row["scenario"])
+            if scenario not in FIXTURE_ENTRIES:
+                raise PilotError(f"pilot fixture has no deterministic implementation: {scenario}")
+            if row.get("wave"):
+                raise PilotError(f"pilot wave {row['wave']['id']} may contain repository rows only: {row['id']}")
+            fixture_scenarios.add(scenario)
             continue
+        if str(row["scenario"]) in FIXTURE_ENTRIES:
+            raise PilotError(f"non-fixture pilot row cannot reuse fixture scenario: {row['id']}")
         track, slug = str(row["selector"]).split("/", 1)
-        active_manifest = curriculum_readiness.load_active_manifest(repo_root)
-        resolved_track = readiness_gates().resolve_manifest_module_track(track, slug, active_manifest["tracks"])
+        if active_manifest is None:
+            active_manifest = curriculum_readiness.load_active_manifest(repo_root)
+        resolved_track = str(
+            readiness_gates().resolve_manifest_module_track(track, slug, active_manifest["tracks"])
+        )
         manifest, modules = curriculum_readiness.manifest_track(active_manifest, resolved_track)
         if slug not in modules:
             raise PilotError(f"pilot target is not active in curriculum manifest: {row['selector']}")
         family = "core" if manifest["type"] == "core" else "seminar"
         if row["family"] != family:
             raise PilotError(f"pilot row family contradicts manifest: {row['id']}")
+        if row.get("wave"):
+            if row["kind"] != "repository":
+                raise PilotError(f"pilot wave {row['wave']['id']} may contain repository rows only: {row['id']}")
+            wave_info = row["wave"]
+            waves.setdefault(str(wave_info["id"]), []).append(
+                (int(wave_info["position"]), resolved_track, slug, modules)
+            )
         if row["kind"] == "historical":
             provenance = row["provenance"]
             if provenance["outcome"] != row["expected"]["disposition"]:
@@ -364,6 +370,23 @@ def _validate_matrix_semantics(matrix: Mapping[str, Any], repo_root: Path) -> No
             )
             if f"(#{provenance['pull_request']})" not in message or f"/{provenance['issue']}-" not in message:
                 raise PilotError(f"historical merge does not bind configured issue/PR: {row['id']}")
+
+    missing_fixtures = sorted(REQUIRED_FIXTURE_SCENARIOS - fixture_scenarios)
+    if missing_fixtures:
+        raise PilotError(f"pilot fixture scenario coverage mismatch; missing={missing_fixtures}")
+
+    for wave_id, entries in waves.items():
+        positions = [position for position, _, _, _ in entries]
+        if sorted(positions) != list(range(1, len(entries) + 1)):
+            raise PilotError(f"pilot wave {wave_id} positions must be contiguous 1..{len(entries)}")
+        tracks = {wave_track for _, wave_track, _, _ in entries}
+        if len(tracks) != 1:
+            raise PilotError(f"pilot wave {wave_id} must stay within one manifest track")
+        ordered = sorted(entries, key=lambda item: item[0])
+        wave_modules = ordered[0][3]
+        indices = [wave_modules.index(wave_slug) for _, _, wave_slug, _ in ordered]
+        if any(prior >= current for prior, current in pairwise(indices)):
+            raise PilotError(f"pilot wave {wave_id} must follow manifest order without duplicates")
 
 
 def load_matrix(*, repo_root: Path | None = None, matrix_path: Path = DEFAULT_MATRIX_PATH) -> dict[str, Any]:

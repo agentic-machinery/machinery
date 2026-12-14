@@ -774,6 +774,8 @@ tests/drill/test_clean_machine_kit.py
 tests/security/test_alerts.py
 # Retro decisions ledger v2 and its validator (machinery#2309).
 tests/test_retro_ledger.py
+# Track-agnostic curriculum-lifecycle pilot validator (machinery#2781).
+tests/orchestration/test_curriculum_lifecycle_pilot.py
 # [support]
 tests/host_context/__init__.py
 tests/host_context/conftest.py
