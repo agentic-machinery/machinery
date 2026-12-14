@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import hashlib
 import re
+import shlex
 from collections.abc import Mapping
 from contextlib import contextmanager
 from contextvars import ContextVar
@@ -769,7 +770,7 @@ def _conditional_applies(pull: Mapping[str, Any], pr: Mapping[str, Any], workflo
     if missing:
         raise ObservationRefusal(
             f"CLOSEOUT_CONDITIONAL_REVISION_MISSING: {' '.join(missing)}; run git fetch --no-tags origin "
-            f"{pull['base']['ref']} refs/pull/{pull['number']}/head in the closeout checkout, then rerun closeout"
+            f"{shlex.quote(pull['base']['ref'])} refs/pull/{pull['number']}/head in the closeout checkout, then rerun closeout"
         )
     try:
         fork = tl._run_git(root, ["merge-base", "--all", parent, head])

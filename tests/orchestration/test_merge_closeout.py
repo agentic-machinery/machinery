@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import subprocess
 from copy import deepcopy
 from pathlib import Path
@@ -1821,7 +1822,11 @@ def test_direct_status_or_filter_uncertainty_blocks_closeout(filtered_case, tmp_
         source["drift"] = True
     else:
         source["yaml"] = "on: {pull_request: {paths: ['!docs/**']}}"
-    with pytest.raises((mc.MergeCloseoutError, mc.lifecycle_observation.ObservationRefusal), match="CLOSEOUT_"):
+    # A drifted filter must not be consulted when a conditional run is recorded:
+    # the exact run refusal proves verification happened instead of Git proof.
+    expected = {"conditional_failed_drift": r"^CLOSEOUT_MERGE_RUN_MISMATCH$",
+                "conditional_foreign_pr_drift": r"^CLOSEOUT_PR_RUN_MISMATCH$"}.get(defect, "CLOSEOUT_")
+    with pytest.raises((mc.MergeCloseoutError, mc.lifecycle_observation.ObservationRefusal), match=expected):
         mc.collect_merged_run_evidence(tmp_path, ledger, observation, now=NOW)
     assert "closeout_run" not in observation["github"]
 
@@ -1924,7 +1929,11 @@ def test_missing_local_revision_has_its_own_actionable_refusal(tmp_path):
             r"refs/pull/77/head in the closeout checkout, then rerun closeout$"
         )):
             mc.lifecycle_observation._conditional_applies(pull, {"files": ["notes.md"]}, workflow)
-        pull["base"]["sha"] = base
+        # A valid branch name with shell metacharacters stays one quoted argument.
+        pull["base"]["ref"] = "release/(v1)"
+        with pytest.raises(refusal, match=re.escape("origin 'release/(v1)' refs/pull/77/head in")):
+            mc.lifecycle_observation._conditional_applies(pull, {"files": ["notes.md"]}, workflow)
+        pull["base"].update(sha=base, ref="main")
         assert not mc.lifecycle_observation._conditional_applies(pull, {"files": ["notes.md"]}, workflow)
         git(repo, "rm", "-q", workflow)
         git(repo, "commit", "-m", "Remove filter in landing")
