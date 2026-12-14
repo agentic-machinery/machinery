@@ -710,17 +710,19 @@ def test_codex_cto_outage_cannot_mask_fencing_or_reuse_past_success(release, pro
         thread = Thread(target=server.serve_forever, daemon=True)
         thread.start()
         try:
-            for status, body, expected in (
-                (200, {"lease": current}, None),
-                ("bad-id", {}, "operator"),
-                (200, {"lease": stale}, "operator"),
-                (403, {"detail": "private-detail"}, "operator"),
-                (504, {}, "temporarily unavailable"),
-                (409, {"detail": "LEASE LOST"}, "operator"),
-                ("offline", {}, "temporarily unavailable"),
-                (200, {}, "operator"),
-                ("timeout", {}, "timed out"),
-                (200, {"lease": current}, None),
+            other_native = "01234567-1234-1234-1234-123456789abd"
+            for session, status, body, expected, code in (
+                (native, 200, {"lease": current}, None, None),
+                ("invalid", 200, {}, "operator", "cto-codex-hook-identity-invalid"),
+                (other_native, 200, {"lease": current}, "operator", "cto-codex-native-id-unbound"),
+                (native, 200, {"lease": stale}, "operator", "cto-codex-hook-lease-unverified"),
+                (native, 403, {"detail": "private-detail"}, "operator", "cto-codex-hook-lease-unverified"),
+                (native, 504, {}, "temporarily unavailable", "cto-codex-hook-monitor-unavailable"),
+                (native, 409, {"detail": "LEASE LOST"}, "operator", "cto-codex-hook-lease-unverified"),
+                (native, "offline", {}, "temporarily unavailable", "cto-codex-hook-monitor-unavailable"),
+                (native, 200, {}, "operator", "cto-codex-hook-lease-unverified"),
+                (native, "timeout", {}, "timed out", None),
+                (native, 200, {"lease": current}, None, None),
             ):
                 response = json.dumps(body).encode()
                 port = offline.getsockname()[1] if status == "offline" else server.server_port
@@ -728,7 +730,7 @@ def test_codex_cto_outage_cannot_mask_fencing_or_reuse_past_success(release, pro
                 binding.data["monitor_url"] = url
                 binding.write()
                 payload = {
-                    "session_id": "invalid" if status == "bad-id" else native, "hook_event_name": event,
+                    "session_id": session, "hook_event_name": event,
                     "model": "gpt-6.3-astra", "cwd": str(product), "tool_name": "Read", "prompt": "status",
                 }
                 requests.clear()
@@ -739,7 +741,7 @@ def test_codex_cto_outage_cannot_mask_fencing_or_reuse_past_success(release, pro
                 )
                 if status == "timeout":
                     unblock.set()
-                reads = [] if status in ("bad-id", "offline") else [("GET", f"/api/epics/v1/{stream}?limit=1")]
+                reads = [] if session == "invalid" or status == "offline" else [("GET", f"/api/epics/v1/{stream}?limit=1")]
                 assert requests == reads, (status, result.stderr)
                 assert capsule.read_text() == original
                 assert result.stdout == ""
@@ -748,9 +750,11 @@ def test_codex_cto_outage_cannot_mask_fencing_or_reuse_past_success(release, pro
                     continue
                 assert result.returncode == 2 and "CTO_CODEX_HOOK_REFUSED" in result.stderr
                 assert expected in result.stderr, (status, result.stderr)
+                if code:
+                    assert result.stderr.splitlines()[0] == code
                 if expected != "operator":
                     assert "fresh check" in result.stderr
-                for private in (native, lease.lease_id, lease.session_id, current["lease_digest"],
+                for private in (native, other_native, lease.lease_id, lease.session_id, current["lease_digest"],
                                 stale["lease_digest"], "private-detail", url, str(tmp_path)):
                     assert private not in result.stderr
         finally:

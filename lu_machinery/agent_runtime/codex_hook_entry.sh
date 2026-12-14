@@ -35,7 +35,7 @@ if [ "${SESSION_SEAT:-}" = cto ] && [ "${CODEX_SESSION:-0}" = 1 ]; then
   if [ -n "$cto_event" ]; then
     project_python_command "$PYTHON_BIN" || exit 2
     LU_INBOX_WORKER=$(printf '%s' "$PAYLOAD" | timeout 4 "${PROJECT_PYTHON_COMMAND[@]}" \
-      -m lu_machinery.driver_state codex-cto-identity "$cto_event" 2>/dev/null) || {
+      -m lu_machinery.driver_state codex-cto-identity "$cto_event") || {
       case $? in
         75) reason='Monitor temporarily unavailable. After recovery, submit a new prompt in this task for a fresh check.' ;;
         124) reason='Identity check timed out. Wait, then submit a new prompt in this task for a fresh check.' ;;
