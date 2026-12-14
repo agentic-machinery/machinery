@@ -88,6 +88,28 @@ CATEGORY_CASES = [
     ("You've hit your usage limit. Try again later.", "rate_limited", "rate_limited"),
     ("Quota exceeded. Check your plan and billing details.", "rate_limited", "rate_limited"),
     ("Your workspace is out of credits. Add credits to continue.", "rate_limited", "rate_limited"),
+    # #2477: the API Credits benefit refusal is a billing refusal, never provider_error. The
+    # verified provider wording ends at "subscrip"; at status 400 the CLI renders the wrapped
+    # websocket error payload itself (codex-api api_bridge InvalidRequest).
+    (
+        "This organization cannot be used for Codex usage because it is enrolled in the monthly API Credits benefit",
+        "rate_limited",
+        "rate_limited",
+    ),
+    (
+        '{"type":"error","error":{"message":"This organization cannot be used for Codex usage because it is '
+        "enrolled in the monthly API Credits benefit with ChatGPT subscrip",
+        "rate_limited",
+        "rate_limited",
+    ),
+    # Sibling billing refusals rendered by codex-cli 0.177.4 (protocol/src/error.rs).
+    ("Your API organization has reached its spend limit.", "rate_limited", "rate_limited"),
+    ("Your API key has reached its spend limit.", "rate_limited", "rate_limited"),
+    (
+        "To use Codex with your ChatGPT plan, upgrade to Plus: https://chatgpt.com/explore/plus.",
+        "rate_limited",
+        "rate_limited",
+    ),
     (
         "exceeded retry limit, last status: 429 Too Many Requests, request id: req_1",
         "rate_limited",
@@ -130,6 +152,12 @@ CATEGORY_CASES = [
         None,
     ),
     ("unexpected status 400 Bad Request: This request was flagged for cyber policy.", "provider_error", None),
+    (
+        "stream disconnected before completion: This organization cannot be used for Codex usage because it "
+        "is enrolled in the monthly API Credits benefit",
+        "provider_error",
+        None,
+    ),
     ("", "provider_error", None),
 ]
 
