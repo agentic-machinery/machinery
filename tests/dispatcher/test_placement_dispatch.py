@@ -22,6 +22,7 @@ from lu_machinery.orchestration import dispatch_admission
 from lu_machinery.review import review_lineage
 from lu_machinery.telemetry import reader
 from tests.dispatcher.conftest import CURRENT_SOL, run_git
+from tests.dispatcher.test_agy_accounts import account_b as account_b
 from tests.helpers.product_tree import configured_roots  # noqa: F401
 from tests.host_context.conftest import build_host_layout
 
@@ -207,6 +208,7 @@ def world(tmp_path, monkeypatch, capsys, hermetic_monitor):
     monkeypatch.setattr(worker, "_trace_refusal", lambda *a: None)
     monkeypatch.setattr(worker, "_allowance", lambda *a: {})
     monkeypatch.setattr(worker, "_reap_settled", lambda *a, **k: None)
+    build = worker.runtime_context.build
     monkeypatch.setattr(worker.runtime_context, "build", lambda *a, **k: Invocation(["local-provider"], b"", {}, None))
     hands = Hands(tmp_path)
     supervisor = SupervisorInput()
@@ -259,7 +261,7 @@ def world(tmp_path, monkeypatch, capsys, hermetic_monitor):
 
     return SimpleNamespace(tasks=tasks, hands=hands, enable=enable, dispatch=dispatch, supervise=supervise,
                            index=index, messages=messages, metadata=metadata, repo=repo,
-                           default_config=default_config, bind_state=bind_state)
+                           default_config=default_config, bind_state=bind_state, build=build)
 
 
 @pytest.mark.parametrize("source", ["binding", "state-root", "override"])
@@ -836,3 +838,187 @@ def test_orchestrator_turn_is_never_placed_on_a_peer(world, monkeypatch):
                                   task="turn-placed")
     assert code == 2 and "placement_class_unsupported" in output.err, output.err
     assert not world.hands.hello_calls and not world.hands.audit
+
+
+@pytest.mark.parametrize("account", ["a", "b"])
+@pytest.mark.parametrize("mode", ["read-only", "workspace-write"])
+def test_agy_peer_preserves_account_and_delivers(world, account_b, tmp_path, monkeypatch, mode, account):
+    """Defect class: Neon is unplaceable, double sandboxed, or runs with the wrong login or missing inputs."""
+    from lu_machinery.agent_runtime import agy_accounts
+
+    remote = tmp_path / "remote.git"
+    run_git(tmp_path, "clone", "-q", "--bare", str(world.repo), str(remote))
+    run_git(world.repo, "remote", "set-url", "origin", str(remote))
+    run_git(world.repo, "fetch", "-q", "origin")
+    world.metadata.update(github=str(remote), transport="file")
+    world.hands.origin = str(remote)
+    monkeypatch.setattr(worker.agy_sandbox, "public_repository", lambda slug: slug == str(remote))
+    monkeypatch.setattr(git, "_require_public_push", lambda *_: None)  # disposable local bare repository
+    monkeypatch.setattr(worker.scratch.environment, "TASK_SCRATCH_BASE", tmp_path / "var-tmp")
+    monkeypatch.setattr(worker.scratch.environment, "TASK_SCRATCH_PATH_MAX", 4096)
+    (tmp_path / "var-tmp").mkdir()
+    login = account_b.parent.joinpath(*agy_accounts.LOGIN_PARTS)
+    login.parent.mkdir(parents=True)
+    login.write_bytes(b"fixture-login-a")
+    login.chmod(0o600)
+    tools = tmp_path / "agent_runtime" / "shims"
+    tools.mkdir(parents=True)
+    (tools / "git").write_text(f'#!/bin/sh\nexec {shlex.quote(shutil.which("git"))} "$@"\n')
+    (tools / "git").chmod(0o700)
+    # The fake CLI runs under the real launchers and checks the account and workspace it sees.
+    provider = tools / "agy"
+    provider.write_text(f"""#!/bin/sh
+set -eu
+test "$(cat "$HOME/.gemini/antigravity-cli/antigravity-oauth-token")" = fixture-login-{account}
+grep -q 'Review this public checkout'
+if [ "{mode}" = read-only ]; then
+    test "$(cat /agy-inputs/0)" = first
+    test "$(cat /agy-inputs/1)" = second
+    if echo changed > /agy-inputs/0; then exit 1; fi
+    if touch forbidden; then exit 1; fi
+else
+    echo committed > example.py
+    git add example.py
+    git -c user.name=Peer -c user.email=peer@example.invalid commit -qm "Fixture
+
+X-Agent: agy/{TASK}"
+fi
+echo '{{"event":"init","model":"gemini-4-neon-high"}}'
+echo '{{"event":"result","result":{{"status":"SUCCESS","response":"Placed response."}}}}'
+""")
+    provider.chmod(0o700)
+
+    def launch(h, n):
+        run = world.hands.runs[h]
+        blobs = {name: bytes(item[2]) for name, item in run.puts.items()}
+        assert str(tmp_path).encode() not in blobs["spec"]
+        assert all(b"fixture-login-" not in data for data in blobs.values())
+        peer = tmp_path / "peer"
+        checkout, out = peer / "checkout", peer / "out"
+        out.mkdir(parents=True)
+        run_git(world.repo, "worktree", "add", "-b", "peer", str(checkout), "HEAD")
+        with monkeypatch.context() as unit:
+            if host_context.CONTEXT_ENV in os.environ:
+                unit.setenv(host_context.CONTEXT_ENV, os.environ[host_context.CONTEXT_ENV])
+            unit.setenv("PATH", f"{tools}{os.pathsep}{os.environ['PATH']}")
+            unit.setenv("LU_SCRATCH_ROOT", str(tmp_path / "scratch"))
+            unit.setenv(peer_relay.RELAY_ENV, "fixture")
+            unit.setenv(worker.ownership.TASK_ID_ENV, TASK)
+            unit.setenv("LU_RUNTIME_TMP_BASE_ROOT", str(peer))
+            unit.setenv(write_boundary.PLACEMENT_HOST_CONTEXT_ENV, "")
+            unit.setattr(worker.runtime_context, "build", world.build)
+            unit.setattr(worker.os, "umask", lambda _: 0o077)
+            code = worker.run_placed_provider(task_id=TASK, run_nonce=run.nonce, launch_number=n,
+                                              worktree=checkout, run_dir=out, peer_state=peer, blobs=blobs)
+        if code != 0:
+            pytest.fail((out / "stderr").read_text())
+        return placement.FakeProvider({p.name: p.read_bytes() for p in out.iterdir() if p.is_file()})
+
+    world.hands.provider = launch
+    if mode == "read-only":
+        world.bind_state()
+    world.enable((f"agy:{mode}",))
+    extra = ["--owned-path", "example.py"]
+    if mode == "read-only":
+        extra = []
+        for name in ("first", "second"):
+            (tmp_path / name).write_text(name)
+            extra.extend(("--input", str(tmp_path / name)))
+    code, output = world.dispatch("--agent", "agy", "--model", "gemini-4-neon-high", "--agy-account", account,
+                                  "--server", PEER, "--mode", mode, "--base", "origin/main", *extra)
+    assert code == 0, output.err
+    record = world.supervise()
+    assert (record["server"], record["status"], record["agy_account"]) == (PEER, "done", account), record["error"]
+    assert Path(record["result_file"]).read_text() == "Placed response."
+    if mode == "read-only":
+        assert record["write_boundary"]["agy_account"] == account
+        assert record["write_boundary"]["canary_passed"] is True
+        print("placed test_slots", record["write_boundary"]["test_slots"])
+        assert [item["mount"] for item in record["write_boundary"]["inputs"]] == ["/agy-inputs/0", "/agy-inputs/1"]
+    else:
+        assert run_git(remote, "show", f'{record["worktree_branch"]}:example.py') == "committed"
+
+
+def test_agy_placement_rejects_changed_or_misaddressed_inputs(world, tmp_path, account_b):
+    """Defect class: modified files, foreign mounts or account selectors survive transfer."""
+    world.enable(("agy:read-only",))
+    source = tmp_path / "packet"
+    source.write_bytes(b"fixture")
+    code, output = world.dispatch("--agent", "agy", "--model", "gemini-4-neon-high", "--agy-account", "b",
+                                  "--server", PEER, "--input", str(source))
+    assert code == 0, output.err
+    record = store.read(TASK)
+    spec = worker._spec(record, {})
+    blobs = placement.launch_blobs(spec, record)
+    request = json.loads(blobs["spec"])
+    (proof,) = request["agy_inputs"]
+    for change in ({"agy_account": None}, {"agy_account": "unknown"}, {"agent": "codex"},
+                   {"mode": "workspace-write"}, {"agy_inputs": [{**proof, "mount": "/tmp/elsewhere"}]},
+                   {"agy_inputs": [proof] * (worker.agy_sandbox.MAX_INPUTS + 1)},
+                   {"options": {**request["options"], "inputs": spec.options["inputs"]}},
+                   {"options": {**request["options"], "data_class": "private-code"}}):
+        with pytest.raises(placement.PlacementError, match="placement_request_invalid"):
+            placement.validate_request({**blobs, "spec": json.dumps({**request, **change}).encode()},
+                                       TASK, record["run_nonce"])
+    for changed in ({**blobs, "agy-input-0": b"changed"}, {**blobs, "extra": b"x"},
+                    {name: data for name, data in blobs.items() if name != "agy-input-0"}):
+        with pytest.raises(placement.PlacementError, match="placement_request_invalid"):
+            placement.validate_request(changed, TASK, record["run_nonce"])
+    source.write_bytes(b"changed")
+    settled = world.supervise()
+    assert (settled["status"], settled["error"]) == ("failed", "placement_agy_inputs_invalid")
+    assert not world.hands.provider_execs
+
+
+@pytest.mark.parametrize("case", ["wrong-account", "wrong-inputs", "wrong-model", "schema", "valid"])
+def test_agy_placement_requires_matching_receipt_model_and_structured_result(world, account_b, case):
+    """Defect class: the peer reply bypasses AGY account, input, model or structured review checks."""
+    def launch(h, n):
+        run = world.hands.runs[h]
+        receipt = {"schema": 1, "task_id": TASK, "mode": "read-only", "status": "ran", "canary": {"passed": True},
+                   "import": {"status": "unchanged"}, "launch_id": f"{TASK}:{run.nonce}:{n}",
+                   "agy_account": "a" if case == "wrong-account" else "b", "inputs": [{}] if case == "wrong-inputs" else []}
+        model = "claude-opus-5-5-high" if case == "wrong-model" else "gemini-4-neon-high"
+        payload = {"schema_version": "code-review-findings.v1"}
+        if case != "schema":
+            payload.update(overall={"correctness": "correct", "confidence": 0.9, "explanation": "Approved.",
+                                    "review_complete": True}, findings=[])
+        result = {"status": "SUCCESS", "response": "ignore this text", "structured_output": payload}
+        stream = json.dumps({"event": "init", "model": model}) + "\n" + json.dumps({"event": "result", "result": result})
+        return placement.FakeProvider({"stdout": stream.encode(), "stderr": b"", "receipt": json.dumps(receipt).encode()})
+
+    world.hands.provider = launch
+    world.enable(("agy:read-only",))
+    code, output = world.dispatch("--agent", "agy", "--model", "gemini-4-neon-high", "--agy-account", "b",
+                                  "--server", PEER, "--require-review-verdict", "--review-profile", "infra")
+    assert code == 0, output.err
+    record = world.supervise()
+    if case == "valid":
+        assert record["status"] == "done", record["error"]
+        assert json.loads(Path(record["result_file"]).read_text())["overall"]["review_complete"] is True
+    else:
+        assert record["status"] == "failed"
+        assert not Path(record["result_file"]).exists()
+        if case in {"wrong-account", "wrong-inputs"}:
+            assert record["error"] == "placement_import_refused:receipt"
+        else:
+            assert record["error"] == "review_structured_reply_invalid"
+            expected = "agy_model_identity_unverified" if case == "wrong-model" else "does not match schema"
+            assert expected in record["schema_rejection_detail"]
+
+
+def test_agy_peer_refuses_unavailable_login_and_does_not_substitute_the_default(account_b, tmp_path):
+    """Defect class: a missing peer binding falls back to another login or a writable host credential."""
+    from lu_machinery.agent_runtime import agy_accounts
+
+    boundary = write_boundary._Boundary(SimpleNamespace(worktree=tmp_path, scratch=tmp_path, mode="read-only",
+                                                       credential=[]), {})
+    account_b.joinpath(*agy_accounts.LOGIN_PARTS).unlink()
+    login = account_b.parent.joinpath(*agy_accounts.LOGIN_PARTS)
+    login.parent.mkdir(parents=True)
+    login.write_bytes(b"fixture-login-a")
+    with pytest.raises(write_boundary.Refused, match="placement_agy_login_unavailable"):
+        boundary._placed_agy({"agy_account": "b"}, tmp_path / "private", [])
+    with pytest.raises(write_boundary.Refused, match="placement_agy_account_invalid"):
+        boundary._placed_agy({}, tmp_path / "private", [])
+    assert not (tmp_path / "private").exists()

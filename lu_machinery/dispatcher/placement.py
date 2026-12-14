@@ -41,9 +41,10 @@ from pathlib import Path
 from subprocess import TimeoutExpired
 from typing import Any, Protocol
 
+from lu_machinery.agent_runtime import agy_accounts
 from lu_machinery.common import json_depth
 from lu_machinery.common.repo_root import MachineryConfigError, configured_state_root
-from lu_machinery.dispatcher import write_boundary
+from lu_machinery.dispatcher import agy_sandbox, write_boundary
 from lu_machinery.dispatcher.store import TERMINAL, _record_artifact_directory
 from lu_machinery.orchestration.task_record_store import task_state_lock
 
@@ -65,10 +66,10 @@ SETTINGS_ENV = "LU_PLACEMENT_SETTINGS"
 _SETTINGS_MAX_BYTES = 64 * 1024
 _PRIVATE_V4_NETWORKS = tuple(ipaddress.IPv4Network(cidr) for cidr in ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16"))
 _PRIVATE_V6_NETWORK = ipaddress.IPv6Network("fc00::/7")
-PLACED_AGENTS = frozenset({"claude", "codex", "cursor", "grok", "opencode"})
+PLACED_AGENTS = frozenset({"agy", "claude", "codex", "cursor", "grok", "opencode"})
 # Agents whose workspace-write run may be placed: the peer runs them as main runs a write worker, in a checkout of
 # the start head, and main lands their commits (``worker._land_placed_commits``).
-PLACED_WRITE_AGENTS = frozenset({"claude", "codex"})
+PLACED_WRITE_AGENTS = frozenset({"agy", "claude", "codex"})
 PLACED_MODES = ("read-only", "workspace-write")
 PLACED_OPTIONS = frozenset({"data_class", "max_budget_usd", "max_tokens", "pr", "require_review_verdict", "review_profile",
                             "review_mode", "review_author_model", "risk", "placement_github_networks"})
@@ -763,7 +764,24 @@ def launch_blobs(spec, record: Mapping[str, Any]) -> dict[str, bytes]:
     except write_boundary.Refused:
         raise PlacementError("placement_github_networks_unavailable") from None
     request.update(version=1, recipient=target[0] if target else None, options=options)
-    blobs = {"spec": json.dumps(request, allow_nan=False).encode(), "prompt": spec.prompt_file.read_bytes()}
+    blobs = {"prompt": spec.prompt_file.read_bytes()}
+    if spec.agent == "agy":
+        from lu_machinery.dispatcher import git
+
+        # Pin main's choice even for a single-account dispatch. Never transmit a binding, login or source path.
+        request["agy_account"] = agy_accounts.resolve_agy_account_label(spec.agy_account)
+        items = []
+        if "inputs" in spec.options:
+            try:
+                bound = agy_sandbox._inputs_from_spec(spec)
+                if not bound or spec.mode != "read-only":
+                    raise ValueError("invalid input binding")
+                items = agy_sandbox.confirm_inputs(bound, repo_root=git.resolve_repo(record["repo"])[0])
+            except (agy_sandbox.Refused, ValueError) as exc:
+                raise PlacementError("placement_agy_inputs_invalid") from exc
+        request["agy_inputs"] = agy_sandbox._input_proof(items)
+        blobs.update({f"agy-input-{item['index']}": item["data"] for item in items})
+    blobs["spec"] = json.dumps(request, allow_nan=False).encode()
     if schema := spec.options.get("output_schema_path"):
         data = Path(schema).read_bytes()
         if _sha256(data) != spec.options.get("output_schema_sha256"):
@@ -774,11 +792,29 @@ def launch_blobs(spec, record: Mapping[str, Any]) -> dict[str, bytes]:
 
 def validate_request(blobs: Mapping[str, bytes], task_id: str, nonce: str) -> dict:
     _check_identity(task_id, nonce)
-    if set(blobs) not in ({"spec", "prompt"}, {"spec", "prompt", "output-schema"}):
-        raise PlacementError("placement_request_invalid", "unexpected input blobs")
+    if not {"spec", "prompt"} <= blobs.keys():
+        raise PlacementError("placement_request_invalid", "missing input blobs")
     request = _load_json(blobs["spec"], "request_invalid")
     required = {"version", "task_id", "run_nonce", "mode", "agent", "model", "effort", "provider", "claude_account",
                 "codex_account", "recipient", "options", "hard_timeout", "silence_timeout", "initial_response_timeout"}
+    extra = set(blobs) - {"spec", "prompt", "output-schema"}
+    if isinstance(request, dict) and request.get("agent") == "agy":
+        required.update(("agy_account", "agy_inputs"))
+        proof = request.get("agy_inputs")
+        if (request.get("agy_account") not in agy_accounts.AGY_ACCOUNT_LABELS
+                or not isinstance(proof, list) or len(proof) > agy_sandbox.MAX_INPUTS
+                or (proof and request.get("mode") != "read-only")):
+            raise PlacementError("placement_request_invalid", "invalid AGY account or inputs")
+        for index, item in enumerate(proof):
+            name = f"agy-input-{index}"
+            data = blobs.get(name)
+            if (data is None or len(data) > agy_sandbox.MAX_INPUT_BYTES or not isinstance(item, dict)
+                    or type(item.get("bytes")) is not int
+                    or item != {"bytes": len(data), "mount": f"{agy_sandbox.INPUT_MOUNT}/{index}", "sha256": _sha256(data)}):
+                raise PlacementError("placement_request_invalid", "invalid AGY input")
+            extra.remove(name)
+    if extra:
+        raise PlacementError("placement_request_invalid", "unexpected input blobs")
     if (not isinstance(request, dict) or set(request) != required
             or type(request["version"]) is not int or request["version"] != 1
             or request["task_id"] != task_id or request["run_nonce"] != nonce or request["mode"] not in PLACED_MODES
@@ -980,7 +1016,17 @@ class PlacementRun:
         if server == MAIN or hands.server != server:
             raise PlacementError("placement_server_invalid", repr(server))
         target = write_boundary._final_delivery(dict(task_record), task_id, nonce)
+        agy = {}
+        if task_record.get("agent") == "agy" and mode == "read-only":
+            options = task_record.get("options")
+            raw = options.get("inputs", "[]") if isinstance(options, dict) else "[]"
+            try:
+                agy = {"agy_account": agy_accounts.resolve_agy_account_label(task_record.get("agy_account")),
+                       "inputs": agy_sandbox._input_proof(json_depth.loads(raw, max_depth=64))}
+            except (KeyError, TypeError, ValueError) as exc:
+                raise PlacementError("placement_agy_binding_invalid") from exc
         _write_json(path, {
+            **agy,
             "task_id": task_id, "nonce": nonce, "server": server, "h": run_hash(task_id, nonce), "mode": mode,
             "sender": task_id, "recipient": target[0] if target else None, "status": "running", "error": None,
             "prepared": None, "launches": {}, "client_cancel_nonce": None, "committed": False, "commit": None,
@@ -1517,6 +1563,11 @@ class PlacementRun:
             # The boundary's refusal goes into the record, as a local run records it (worker's verify step), so a
             # placed failure says why. The staging that holds the receipt is removed when the run settles (#2325).
             raise PlacementImportRefused(f"receipt: {_record_text(refusal)}")
+        if "agy_account" in record:
+            for key in ("agy_account", "inputs"):
+                if bound.get(key) != record[key]:
+                    raise PlacementImportRefused("receipt", f"AGY {key} mismatch")
+                boundary[key] = record[key]
         os.replace(receipt_path, staged / RECEIPT_BLOB)
         return boundary
 

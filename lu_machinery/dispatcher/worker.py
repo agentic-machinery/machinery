@@ -2756,7 +2756,7 @@ def _admit_invocation(spec: TaskSpec, invocation: Invocation, record: dict) -> I
 
 def run_placed_provider(*, task_id: str, run_nonce: str, launch_number: int, worktree: Path, run_dir: Path,
                         peer_state: Path, blobs: Mapping[str, bytes]) -> int:
-    """Peer unit entry point. Build the ordinary read-only launch from data, with a deferred broker."""
+    """Peer unit entry point. Build the provider launch from the verified upload."""
     from lu_machinery.dispatcher import checks, output_schema
 
     request = placement.validate_request(blobs, task_id, run_nonce)
@@ -2772,6 +2772,21 @@ def run_placed_provider(*, task_id: str, run_nonce: str, launch_number: int, wor
     os.environ["LU_RUNTIME_TMP_BASE_ROOT"] = str(state_dir)
     options = request.pop("options")
     github_networks = tuple(options.pop("placement_github_networks").split())
+    if request["agent"] == "agy":
+        from lu_machinery.agent_runtime import agy_accounts
+
+        if any(os.environ.get(key) for key in agy_accounts.AMBIENT_AUTH_ENV):
+            raise placement.PlacementError("agy_account_ambient_conflict")
+        if request["agy_account"] == agy_accounts.DEFAULT_AGY_ACCOUNT and agy_accounts.default_state_projected():
+            raise placement.PlacementError("agy_account_projected_state")
+        # Reconstruct the ordinary AGY input records using only launch-private peer paths.
+        inputs = []
+        for index, item in enumerate(request.pop("agy_inputs")):
+            name = f"agy-input-{index}"
+            agy_sandbox._write_private(state_dir / name, blobs[name])
+            inputs.append({**item, "path": str(state_dir / name), "index": index})
+        if inputs:
+            options["inputs"] = json.dumps(inputs)
     if "output-schema" in blobs:
         schema = blobs["output-schema"]
         if options.get("require_review_verdict") == "True":
@@ -3034,7 +3049,7 @@ def _settle_placed_provider(run: placement.PlacementRun, spec: TaskSpec, record:
     code = child.returncode
     assert code is not None
     provider = providers.load(spec.agent)
-    parse_options = {"output_schema": schema} if spec.agent in {"claude", "codex"} and schema is not None else {}
+    parse_options = {"output_schema": schema} if spec.agent in {"agy", "claude", "codex"} and schema is not None else {}
     parsed = provider.parse(output.decode(errors="replace"), errors.decode(errors="replace"), code,
                             final.decode(errors="replace") if final is not None else None, **parse_options)
     _record_provider_findings(record, parsed)
@@ -3051,6 +3066,11 @@ def _settle_placed_provider(run: placement.PlacementRun, spec: TaskSpec, record:
         return
     text = parsed.text
     if code != 0 or parsed.error:
+        if (spec.agent == "agy" and record.get("require_review_verdict") is True
+                and (rejection := getattr(parsed, "schema_rejection", None))):
+            record["schema_rejection_detail"] = rejection
+            run.fail("review_structured_reply_invalid")
+            return
         if code >= 0 and not parsed.incomplete and parsed.provider_terminal_error_code is not None:
             record["provider_terminal_error_code"] = parsed.provider_terminal_error_code
         run.abandon("crashed" if code < 0 else "failed", parsed.error or "provider exited unsuccessfully")
@@ -3058,7 +3078,7 @@ def _settle_placed_provider(run: placement.PlacementRun, spec: TaskSpec, record:
     if not text or not text.strip():
         run.abandon("no_deliverable", "provider returned no successful final response")
         return
-    if schema is not None:
+    if schema is not None and spec.agent != "agy":  # AGY validates structured_output in its parser.
         from lu_machinery.agent_runtime.adapters._output_schema import (
             has_submitted_payload,
             json_value,
@@ -3076,7 +3096,7 @@ def _settle_placed_provider(run: placement.PlacementRun, spec: TaskSpec, record:
             run.fail(error)
             return
         text = result.response
-    refusal = provider.identity_failure(spec.model, parsed.resolved_model) if spec.agent == "claude" else None
+    refusal = provider.identity_failure(spec.model, parsed.resolved_model) if spec.agent in {"agy", "claude"} else None
     if refusal := refusal or _receipt_failure(record, text):
         if schema is not None and record.get("require_review_verdict") is True:
             record["schema_rejection_detail"] = refusal
@@ -3871,7 +3891,7 @@ def supervise(path: Path, options: dict | None = None, hard_timeout: float | Non
             # A killed launcher leaves its scratch; residue is recorded, never raised.
             if placed_server is None and _in_boundary(spec) and (residue := write_boundary.discard(spec.task_id)):
                 record["write_boundary_cleanup"] = residue
-            if spec.agent == "agy" and spec.mode == "read-only":
+            if placed_server is None and spec.agent == "agy" and spec.mode == "read-only":
                 # A bound attempt already counted its Sources bodies and replaced the stream with
                 # that trace. The stream merger only understands step updates, so running it here
                 # would replace the attempt's counts with zeros.
