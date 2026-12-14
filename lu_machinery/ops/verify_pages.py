@@ -908,7 +908,7 @@ class _LoopbackWebSocket:
                 raise PageVerifyError("browser_error", "DevTools handshake header too large")
             self._fill(deadline)
 
-    def _send_frame(self, opcode: int, payload: bytes) -> None:
+    def _send_frame(self, opcode: int, payload: bytes, *, deadline: float) -> None:
         mask = os.urandom(4)
         masked = bytes(b ^ mask[i & 3] for i, b in enumerate(payload))
         length = len(payload)
@@ -921,10 +921,15 @@ class _LoopbackWebSocket:
             frame.extend([0x80 | 127, *struct.pack("!Q", length)])
         frame.extend(mask)
         frame.extend(masked)
+        # A browser that stops reading must not hold a write past the caller's phase deadline.
+        remaining = min(deadline - time.monotonic(), MAX_BUDGET_S)
+        if remaining <= 0:
+            raise TimeoutError("deadline expired before DevTools write")
+        self._sock.settimeout(remaining)
         self._sock.sendall(frame)
 
-    def send_text(self, text: str) -> None:
-        self._send_frame(0x1, text.encode("utf-8"))
+    def send_text(self, text: str, *, deadline: float) -> None:
+        self._send_frame(0x1, text.encode("utf-8"), deadline=deadline)
 
     def recv_text(self, *, deadline: float) -> str:
         fragments: list[bytes] = []
@@ -946,7 +951,7 @@ class _LoopbackWebSocket:
             if masked:
                 payload = bytes(b ^ mask[i & 3] for i, b in enumerate(payload))
             if opcode == 0x9:
-                self._send_frame(0xA, payload)
+                self._send_frame(0xA, payload, deadline=deadline)
                 continue
             if opcode == 0xA:
                 continue
@@ -1276,7 +1281,7 @@ class ChromeCdpAdapter:
             payload["params"] = dict(params)
         if session_id is not None:
             payload["sessionId"] = session_id
-        self._ws.send_text(json.dumps(payload))
+        self._ws.send_text(json.dumps(payload), deadline=deadline)
         while True:
             raw = self._ws.recv_text(deadline=deadline)
             try:
@@ -1380,7 +1385,7 @@ class ChromeCdpAdapter:
                         waiting.discard(resp_id)
                         if not waiting:
                             pending_child_init.pop(sid, None)
-                            self._send_async("Runtime.runIfWaitingForDebugger", {}, sid)
+                            self._send_async("Runtime.runIfWaitingForDebugger", {}, sid, deadline=page_deadline)
                 return
             msg_sid = msg.get("sessionId")
             method = msg.get("method")
@@ -1393,11 +1398,13 @@ class ChromeCdpAdapter:
                         "Target.setAutoAttach",
                         {"autoAttach": True, "waitForDebuggerOnStart": True, "flatten": True},
                         child_sid,
+                        deadline=page_deadline,
                     )
                     fetch_cmd_id = self._send_async(
                         "Fetch.enable",
                         {"patterns": [{"urlPattern": "*", "requestStage": "Request"}]},
                         child_sid,
+                        deadline=page_deadline,
                     )
                     init_ids = {cid for cid in (auto_cmd_id, fetch_cmd_id) if cid is not None}
                     if init_ids:
@@ -1405,7 +1412,9 @@ class ChromeCdpAdapter:
                         for cid in init_ids:
                             child_init_cmds[cid] = child_sid
                     else:
-                        self._send_async("Runtime.runIfWaitingForDebugger", {}, child_sid)
+                        self._send_async(
+                            "Runtime.runIfWaitingForDebugger", {}, child_sid, deadline=page_deadline
+                        )
                 return
             if method == "Fetch.requestPaused":
                 if msg_sid != session_id and msg_sid not in child_sessions:
@@ -1432,16 +1441,26 @@ class ChromeCdpAdapter:
                 if not _is_allowed_browser_url(url):
                     reason = "non_loopback_redirect" if is_redirect else "non_loopback_navigation"
                     blocked.append(BlockedRequest(reason_code=reason, is_redirect=is_redirect))
-                    self._send_async("Fetch.failRequest", {"requestId": fetch_id, "errorReason": "BlockedByClient"}, active_sid)
+                    self._send_async(
+                        "Fetch.failRequest",
+                        {"requestId": fetch_id, "errorReason": "BlockedByClient"},
+                        active_sid,
+                        deadline=page_deadline,
+                    )
                     return
                 if is_redirect:
                     redirect_counts[chain_key] = redirect_counts.get(chain_key, 0) + 1
                     total_redirects += 1
                     if redirect_counts[chain_key] > budgets.max_redirects:
                         blocked.append(BlockedRequest(reason_code="redirect_limit_exceeded", is_redirect=True))
-                        self._send_async("Fetch.failRequest", {"requestId": fetch_id, "errorReason": "TooManyRedirects"}, active_sid)
+                        self._send_async(
+                            "Fetch.failRequest",
+                            {"requestId": fetch_id, "errorReason": "TooManyRedirects"},
+                            active_sid,
+                            deadline=page_deadline,
+                        )
                         return
-                self._send_async("Fetch.continueRequest", {"requestId": fetch_id}, active_sid)
+                self._send_async("Fetch.continueRequest", {"requestId": fetch_id}, active_sid, deadline=page_deadline)
                 return
             if session_id is not None and msg_sid != session_id:
                 return
@@ -1805,7 +1824,9 @@ class ChromeCdpAdapter:
                     with contextlib.suppress(Exception):
                         self._send("Target.closeTarget", {"targetId": target_id}, deadline=close_deadline)
 
-    def _send_async(self, method: str, params: Mapping[str, Any], session_id: str | None) -> int | None:
+    def _send_async(
+        self, method: str, params: Mapping[str, Any], session_id: str | None, *, deadline: float
+    ) -> int | None:
         if self._ws is None:
             return None
         self._next_id += 1
@@ -1813,7 +1834,7 @@ class ChromeCdpAdapter:
         payload: dict[str, Any] = {"id": call_id, "method": method, "params": dict(params)}
         if session_id is not None:
             payload["sessionId"] = session_id
-        self._ws.send_text(json.dumps(payload))
+        self._ws.send_text(json.dumps(payload), deadline=deadline)
         return call_id
 
 

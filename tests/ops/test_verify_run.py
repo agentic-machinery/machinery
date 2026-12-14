@@ -619,7 +619,7 @@ _FAKE_BROWSER_SCRIPTS = {
     # Never announces DevTools: the launch/announcement phase outlives the budget.
     "silent": "import select\nselect.select([], [], [])\n",
     # Announces DevTools, accepts the WebSocket, never answers the upgrade: the
-    # handshake phase outlives the budget (the hosted failure in #2734).
+    # handshake phase outlives its deadline (the hosted failure in #2734).
     "mute_handshake": (
         "import select, socket, sys\n"
         "srv = socket.create_server(('127.0.0.1', 0))\n"
@@ -643,6 +643,27 @@ _FAKE_BROWSER_SCRIPTS = {
     ),
     # Exits before announcing DevTools: no browser is available.
     "exits": "raise SystemExit(0)\n",
+    # Completes the WebSocket upgrade, then stops reading: DevTools writes back up.
+    "stalled_reader": (
+        "import base64, hashlib, select, socket, sys\n"
+        "srv = socket.socket()\n"
+        "srv.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 4096)\n"
+        "srv.bind(('127.0.0.1', 0))\n"
+        "srv.listen(1)\n"
+        "port = srv.getsockname()[1]\n"
+        "sys.stderr.write(f'\\nDevTools listening on ws://127.0.0.1:{port}/devtools/browser/fake\\n')\n"
+        "sys.stderr.flush()\n"
+        "conn, _ = srv.accept()\n"
+        "head = b''\n"
+        "while b'\\r\\n\\r\\n' not in head:\n"
+        "    head += conn.recv(4096)\n"
+        "key = next(line.split(b':', 1)[1].strip() for line in head.split(b'\\r\\n')"
+        " if line.lower().startswith(b'sec-websocket-key:'))\n"
+        "accept = base64.b64encode(hashlib.sha1(key + b'258EAFA5-E914-47DA-95CA-C5AB0DC85B11').digest())\n"
+        "conn.sendall(b'HTTP/1.1 101 Switching Protocols\\r\\nUpgrade: websocket\\r\\n'"
+        " b'Connection: Upgrade\\r\\nSec-WebSocket-Accept: ' + accept + b'\\r\\n\\r\\n')\n"
+        "select.select([], [], [])\n"
+    ),
 }
 
 
@@ -657,7 +678,7 @@ def _fake_browser(tmp_path: Path, mode: str) -> Path:
     ("mode", "total_s", "reason_code", "detail_word", "min_elapsed_s"),
     [
         ("silent", 1.0, "browser_startup_timeout", "announcement", 0.99),
-        ("mute_handshake", 1.0, "browser_startup_timeout", "handshake", 0.99),
+        ("mute_handshake", 30.0, "browser_startup_timeout", "handshake", 0.49),
         ("dropped_handshake", 30.0, "browser_error", "DevTools connection", 0.0),
         ("exits", 30.0, "browser_unavailable", "exited", 0.0),
     ],
@@ -675,6 +696,16 @@ def test_pages_browser_startup_failures_are_typed_unobserved_and_never_pass(
     """Defect class: a browser that is slow, mute, dropped or absent at startup passes, crashes the run, or is reported as page-budget exhaustion."""
     monkeypatch.setattr(verify_run, "joined_contracts", lambda: (["/machinery", "/"], [], True))
     monkeypatch.setenv(verify_pages.BROWSER_BIN_ENV, str(_fake_browser(tmp_path, mode)))
+    if mode == "mute_handshake":
+        # Start the handshake clock only once the announcement arrived, so a slow
+        # child interpreter cannot move the expiry into the announcement phase.
+        real_ws = verify_pages._LoopbackWebSocket
+
+        class _HalfSecondHandshake(real_ws):  # type: ignore[valid-type,misc]
+            def __init__(self, ws_url: str, *, deadline: float) -> None:
+                super().__init__(ws_url, deadline=min(deadline, time.monotonic() + 0.5))
+
+        monkeypatch.setattr(verify_pages, "_LoopbackWebSocket", _HalfSecondHandshake)
     with _HomeFixtureServer() as server:
         started = time.monotonic()
         code = verify_run.main(
@@ -731,6 +762,21 @@ def test_pages_browser_startup_is_bounded_by_the_declared_total_budget_only(
     assert len(seen) == 1
     # Startup may use what remains of the 600 s run budget, not a hidden shorter cap.
     assert 590.0 < seen[0] <= 600.0
+
+
+def test_pages_devtools_write_to_a_browser_that_stopped_reading_ends_at_the_phase_deadline(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """Defect class: a DevTools write blocks past the caller's page or total deadline when the browser stops reading."""
+    monkeypatch.setenv(verify_pages.BROWSER_BIN_ENV, str(_fake_browser(tmp_path, "stalled_reader")))
+    with verify_pages.ChromeCdpAdapter(deadline=time.monotonic() + 60.0) as browser:
+        started = time.monotonic()
+        with pytest.raises(TimeoutError):
+            # 4 MiB is several times what a stalled loopback reader absorbs.
+            browser._send("Runtime.evaluate", {"expression": "x" * 4_194_304}, deadline=started + 0.5)
+        took_s = time.monotonic() - started
+    # The write ends near its 0.5 s deadline, not at the 60 s connection-time socket timeout.
+    assert took_s < 10.0
 
 
 @pytest.mark.parametrize("lost_with", [EOFError("DevTools socket closed"), BrokenPipeError(32, "Broken pipe")])
@@ -1031,7 +1077,7 @@ def test_pages_detects_failed_refresh_and_stale_response_overwrite_vs_controls(
         def __exit__(self, exc_type: object, exc: object, tb: object) -> None:
             return None
 
-        def _send_async(self, method: str, params: object, session_id: str | None) -> int | None:
+        def _send_async(self, method: str, params: object, session_id: str | None, *, deadline: float) -> int | None:
             return None
 
         def _pump_once(self, *, deadline: float, on_event: object) -> bool:
@@ -1724,7 +1770,7 @@ def test_pages_query_specific_refresh_wait_and_ready_selector_through_adapter() 
             self._refresh_ready_polls = 0
             self._emitted_refresh = False
 
-        def _send_async(self, method: str, params: object, session_id: str | None) -> int | None:
+        def _send_async(self, method: str, params: object, session_id: str | None, *, deadline: float) -> int | None:
             return None
 
         def _pump_once(self, *, deadline: float, on_event: object) -> bool:
