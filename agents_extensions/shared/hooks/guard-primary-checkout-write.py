@@ -1778,14 +1778,14 @@ class _AwkOutput(ShellWord):
 # ``print (index(...) > 0)`` the closing parenthesis belongs to the comparison.
 # A slash at an operand boundary or directly after gawk's @ starts a regexp
 # (which can contain '#' or text that looks like an output statement).
-# Require the label's colon for case: in other awk dialects case can be a
-# variable, and division must leave the output operator visible.
+# Match consecutive case labels together. A ternary colon cannot start a
+# label: case may instead be a variable followed by division.
+_AWK_REGEXP = r'/(?:\\.|[^/\\\n\[]|\[(?:\\.|[^\]\\\n])*\])*/'  # A slash inside [/#] is literal.
 _AWK_OUTPUT = re.compile(
     r'"(?:\\.|[^"\\])*"|#[^\n]*'
+    rf'|(?<=[;{{}}\n])(?:[ \t]*case[ \t]*{_AWK_REGEXP}[ \t]*:)+'
     r'|(?:@|(?:^|(?<=[~,(=!&|{};?:<>*%^\[$])|(?<![+-])[+-]'
-    r'|(?<=\bprint)|(?<=\breturn)|(?<=[;{}:\n])[ \t]*(?P<label>case))[ \t]*)'
-    r'/(?:\\.|[^/\\\n\[]|\[(?:\\.|[^\]\\\n])*\])*/'  # A slash inside [/#] is literal.
-    r'(?(label)(?=[ \t]*:))'
+    rf'|(?<=\bprint)|(?<=\breturn))[ \t]*){_AWK_REGEXP}'
     r'|(?P<print>\bprintf?\b)|(?P<end>[;{}\n])'
     r'|>>?[ \t]*(?P<number>[0-9]+)[ \t]*(?=[;}\n#]|$)',
     re.MULTILINE,

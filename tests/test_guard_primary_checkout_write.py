@@ -635,6 +635,7 @@ def test_read_only_bash_allowed(repo: Path):
         ("""awk 'function marked() {return /#/} {print marked() > 2}'""", "2"),
         ("""gawk '{switch ($0) {case /#/: print NR > 3}}'""", "3"),
         ("""mawk '{print case / 2 > 5; print NR / 2}'""", "5"),
+        ("""mawk '{print NR ? 1 : case / 2 > 6; v = NR ? /:/ : 0}'""", "6"),
         ("""gawk '{pattern = @/#/; print ($0 ~ pattern) >> 4}'""", "4"),
         ("""gawk -i helpers.awk -l ordchr '{print 1 > 4}'""", "4"),
         ("""gawk --include helpers.awk --load ordchr 'BEGIN {print 2>1}'""", "1"),
