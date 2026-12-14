@@ -32,6 +32,7 @@ Covered write surfaces
   removed ``mv`` / ``rsync --remove-source-files`` sources, direct filesystem
   mutators (``rm``, ``unlink``, ``rmdir``, ``truncate``, ``shred``, ``chmod``,
   ``chown``, ``touch``), and in-place editors (``sed -i`` / ``perl -i``).
+  Inline awk ``print`` and ``printf`` can also redirect to an integer filename.
   Quote-aware tokenization keeps a
   ``>`` inside a quoted string (e.g. a commit message) from reading as a
   redirect. Literal ``cd``/``pushd`` change the base of following relative
@@ -1769,6 +1770,60 @@ def _timed_refusal(words: list[str]) -> str | None:
     return cmd if cmd in _SHELL_STATE_BUILTINS else None
 
 
+class _AwkOutput(ShellWord):
+    """Keep the comparison hint attached to the target through the ordinary cwd walk."""
+
+
+# Only a complete integer destination at a statement boundary counts. In
+# ``print (index(...) > 0)`` the closing parenthesis belongs to the comparison.
+# A slash at an operand boundary starts a regexp (which can contain '#').
+# After a value, division must leave the following output operator visible.
+_AWK_OUTPUT = re.compile(
+    r'"(?:\\.|[^"\\])*"|#[^\n]*'
+    r'|(?:^|(?<=[~,(=!&|{};?:<>*%^\[$])|(?<=\bprint)|(?<![+-])[+-])[ \t]*'
+    r'/(?:\\.|[^/\\\n\[]|\[(?:\\.|[^\]\\\n])*\])*/'  # A slash inside [/#] is literal.
+    r'|(?P<print>\bprintf?\b)|(?P<end>[;{}\n])'
+    r'|>>?[ \t]*(?P<number>[0-9]+)[ \t]*(?=[;}\n#]|$)',
+    re.MULTILINE,
+)
+
+
+def _awk_numeric_targets(args: list[str]) -> list[str]:
+    """Inspect inline programs only. Option values and input filenames are data."""
+    programs = []
+    words = iter(args)
+    external = False
+    for arg in words:
+        if arg in {"-F", "-v", "-W", "-i", "-l", "--field-separator", "--assign", "--include", "--load"}:
+            next(words, None)
+        elif arg.startswith(("-E", "--exec=")) or arg == "--exec":
+            break  # gawk reads a script file and ends option processing.
+        elif arg in {"-e", "--source"}:
+            programs.append(next(words, ""))
+        elif arg.startswith(("-e", "--source=")):
+            programs.append(arg[2:] if arg.startswith("-e") else arg.partition("=")[2])
+        elif arg.startswith(("-f", "--file=")) or arg == "--file":
+            external = True
+            if arg in {"-f", "--file"}:
+                next(words, None)
+        elif arg == "--" or not arg.startswith("-"):
+            if not external and not programs:
+                programs.append(next(words, "") if arg == "--" else arg)
+            break
+
+    targets: list[str] = []
+    for program in programs:
+        printing = False
+        for token in _AWK_OUTPUT.finditer(program.replace("\\\n", "")):
+            if token.lastgroup == "print":
+                printing = True
+            elif token.lastgroup == "end":
+                printing = False
+            elif printing and token.lastgroup == "number":
+                targets.append(_AwkOutput(token["number"].lstrip("0") or "0"))
+    return targets
+
+
 def _inplace_edit_targets(segment: list[str], cmd_index: int) -> list[str]:
     """File operands of an in-place ``sed -i`` / ``perl -i`` invocation.
 
@@ -2461,6 +2516,8 @@ def _writer_targets(
             targets.extend(
                 ShellWord(Path(str(arg).split("?", 1)[0]).name) for arg in segment[idx + 1 :] if "://" in arg
             )
+    elif cmd in {"awk", "gawk", "mawk", "nawk"}:
+        targets.extend(_awk_numeric_targets(segment[idx + 1 :]))
     elif cmd in ("sed", "perl"):
         targets.extend(_inplace_edit_targets(segment, idx))
     elif cmd in _INPLACE_FIXERS:
@@ -3880,6 +3937,12 @@ def _main(payload: dict | None) -> int:
 
     for raw, decision in decisions:
         if not decision.allowed:
+            if isinstance(raw, _AwkOutput):
+                sys.stderr.write(
+                    f"BLOCKED by guard-primary-checkout-write: awk redirects output to '{raw}' "
+                    f"[{decision.reason}]. For a comparison, use `print (index($0, \"?\") > 0)`.\n"
+                )
+                return 2
             if isinstance(decision, (_UnresolvedWrite, _UndecidableWrite)):
                 sys.stderr.write(
                     f"BLOCKED by guard-primary-checkout-write: cannot resolve the write target "

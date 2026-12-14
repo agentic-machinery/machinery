@@ -34,6 +34,7 @@ from lu_machinery.work.schema import admit_projection_filters
 from lu_machinery.work.sources_public import (
     GH_ENUM_LIMIT,
     PR_SNAPSHOT_FRESHNESS_S,
+    WORK_PROJECTION_FRESHNESS_S,
     SectionResult,
     admit_public_repository_id,
     allowlist_stream_names,
@@ -44,6 +45,7 @@ from lu_machinery.work.sources_public import (
     private_source_envelope,
     public_source_envelope,
     registry_stream_names,
+    work_observation_age,
 )
 
 
@@ -727,19 +729,21 @@ def build_projection(
     task_rows, _task_total, _task_truncated = filter_public_delegate_tasks(raw_task_rows, repository_id=repo)
     review_rows = list((reviews_section.payload or {}).get("reviews") or [])
 
-    items: list[dict[str, Any]] = []
+    issues_current = issues_section.status in {"ok", "truncated"}
+    issue_items: list[dict[str, Any]] = []
     if isinstance(issues_section.payload, list):
         for raw in issues_section.payload:
             if isinstance(raw, dict) and raw.get("number") is not None:
-                items.append(
+                issue_items.append(
                     _build_issue_item(
                         raw,
                         repository_id=repo,
                         stream_idx=stream_idx,
-                        tasks=task_rows,
+                        tasks=task_rows if issues_current else [],
                         section_times=sections,
                     )
                 )
+    items = issue_items if issues_current else []
     open_pr_numbers: set[int] = set()
     pr_items: dict[int, dict[str, Any]] = {}
     if isinstance(prs_section.payload, list):
@@ -817,6 +821,10 @@ def build_projection(
             runner=gh_runner,
         )
     resolve_live_blockers(items, target_lifecycle_by_id=resolved_lifecycles)
+    if not issues_current:
+        # Historical issues stay visible without prompting dependency reads
+        # or absorbing independently observed delegate tasks.
+        items.extend(issue_items)
 
     # Each row is qualified by its own section. A healthy PR section must not
     # make an unavailable issue look current, and a down GitHub must not erase
@@ -824,7 +832,7 @@ def build_projection(
     for item in items:
         kind = item.get("resource_kind")
         if kind == "issue":
-            row_ok = _section_source_ok(issues_section)
+            row_ok = issues_current
         elif kind == "pr":
             section = history_section if item.get("flags", {}).get("pr_history") else prs_section
             row_ok = _section_source_ok(section) and item.get("flags", {}).get("source_ok") is not False
@@ -853,12 +861,12 @@ def build_projection(
         omissions.append({"class": "issues", "reason": "enumeration_cap", "count": GH_ENUM_LIMIT})
     if prs_section.truncated:
         omissions.append({"class": "prs", "reason": "enumeration_cap", "count": GH_ENUM_LIMIT})
-    if issues_section.status in {"unavailable", "timeout", "degraded"}:
+    if issues_section.status not in {"ok", "truncated"}:
         omissions.append(
             {
                 "class": "issues",
                 "reason": issues_section.reason or issues_section.status,
-                "count": 0,
+                "count": issues_section.count,
             }
         )
     if prs_section.status in {"unavailable", "timeout", "degraded", "stale"}:
@@ -962,6 +970,53 @@ def build_projection(
     if canonical_filters:
         payload["filters_applied"] = canonical_filters
     return payload
+
+
+def qualify_issue_snapshot_age(
+    payload: dict[str, Any], *, cache_age: float, refresh_timed_out: bool = False,
+) -> None:
+    """Re-age issue evidence in a reader's copy before it derives the pick list."""
+    for source in payload.get("sources") or []:
+        if source.get("source_id") != SOURCE_PUBLIC:
+            continue
+        section = (source.get("sections") or {}).get("issues")
+        if section is None:
+            continue
+        observed_at = section.get("observed_at")
+        age = max(cache_age, work_observation_age(observed_at)) if observed_at else None
+        section["age_s"] = age
+        if age is not None and (freshness := source.get("freshness")) is not None:
+            freshness["age_s"] = max(freshness.get("age_s") or 0.0, age)
+        if section["status"] in {"ok", "truncated"} and (
+            age is None or age >= WORK_PROJECTION_FRESHNESS_S or refresh_timed_out
+        ):
+            section.update(
+                status="stale",
+                reason="work_projection_timeout" if refresh_timed_out else "gh_issue_snapshot_stale",
+            )
+            if source.get("status") in {"ok", "truncated"}:
+                source["status"] = "stale"
+            payload["denominator"]["omissions"].append(
+                {"class": "issues", "reason": section["reason"], "count": section["count"]}
+            )
+        stale = section["status"] == "stale"
+        action = {"code": "INSPECT_UNKNOWN", "reason_codes": ["issues_stale"], "state": "unknown"}
+        downgraded = set()
+        for item in payload.get("items") or []:
+            if item.get("resource_kind") != "issue":
+                continue
+            for authority in item.get("authority") or []:
+                if authority.get("domain") == "github":
+                    authority["age_s"] = age
+                    if stale:
+                        authority["stale"] = True
+            if stale and item["flags"].get("source_ok"):
+                item["flags"].update(source_ok=False, attention=False)
+                item.update(health="UNKNOWN", safe_next_action=action)
+                downgraded.add(item["work_id"])
+        for row in payload.get("attention") or []:
+            if row["work_id"] in downgraded:
+                row.update(health="UNKNOWN", safe_next_action=action)
 
 
 def qualify_pr_snapshot_age(payload: dict[str, Any]) -> dict[str, Any]:

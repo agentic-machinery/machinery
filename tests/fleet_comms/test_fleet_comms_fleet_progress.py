@@ -34,6 +34,10 @@ def test_fleet_progress_payload_surfaces_idle_and_work_exceptions(tmp_path: Path
     work_next = {
         "available": True,
         "payload": {
+            "sources": [
+                {"source_id": "public-monitor", "sections": {"issues": {"status": "ok"}, "streams": {"status": "ok"}}}
+            ],
+            "denominator": {"streams_complete": True, "omissions": []},
             "queue": [
                 {
                     "remote_id": "7898",
@@ -133,4 +137,6 @@ def test_fleet_progress_fail_open_when_monitor_down(tmp_path: Path) -> None:
     assert payload["work_next"]["available"] is False
     assert payload["delegate"]["active_available"] is False
     assert payload["delegate"]["failed_available"] is False
-    assert payload["exception_count"] == 0
+    assert payload["work_next"]["reason"] == "URLError"
+    assert payload["exceptions"] == [{"kind": "work_next_unavailable", "reason": "URLError"}]
+    assert payload["exception_count"] == 1

@@ -769,6 +769,176 @@ def test_work_projection_endpoint_contract(make_cache, monkeypatch):
     assert pull["health"] != "ON_TRACK"
 
 
+@pytest.mark.parametrize(
+    ("mode", "status", "reason", "issue_count", "queue_count", "request_count"),
+    [
+        ("complete", "ok", None, 2, 1, 2),
+        ("empty", "ok", None, 0, 0, 1),
+        ("timeout", "timeout", "gh_issue_list_timeout", 0, 0, 1),
+        ("error", "unavailable", "github_http_error", 0, 0, 1),
+        ("truncated", "truncated", "enumeration_cap", 1, 1, 1),
+        ("streams_down", "ok", "membership_source_unavailable", 2, 0, 2),
+        ("retry", "ok", None, 2, 1, 3),
+    ],
+)
+def test_work_issue_coverage_distinguishes_empty_from_missing_evidence(
+    mode, status, reason, issue_count, queue_count, request_count, make_cache, monkeypatch, tmp_path
+):
+    """Conditional REST through both HTTP readers, including warm page-two failure and recovery."""
+    from lu_machinery.api import work_router
+    from lu_machinery.fleet_comms.cli import fleet_progress_payload
+    from lu_machinery.work import normalize, sources_public
+
+    start = datetime.now(UTC)
+    elapsed = 0.0
+    monkeypatch.setattr(sources_public, "_utc_now", lambda: start + timedelta(seconds=elapsed))
+    monkeypatch.setattr(state_helpers, "_ttl_clock", lambda: elapsed)
+    first = f"repos/{REPO}/issues?state=open&per_page=100&sort=created&direction=desc"
+    second = f"https://api.github.com/repos/{REPO}/issues?page=2"
+    blocker = f"repos/{REPO}/issues/201"
+    phase = mode
+    calls = []
+
+    def transport(path, headers, timeout):
+        assert path in {first, second, blocker}, path
+        assert 0 < timeout <= sources_public.SECTION_TIMEOUT_S
+        incoming_etag = headers.get("If-None-Match")
+        calls.append((path, incoming_etag))
+        if phase == "timeout" or (phase == "page_two_timeout" and path == second):
+            raise subprocess.TimeoutExpired("fixture", timeout)
+        if phase == "error":
+            return 502, {}, b"{}"
+        if incoming_etag:
+            return 304, {}, b""
+        if path == blocker:
+            assert mode == "retry"
+            return 200, {"etag": '"blocker-201"'}, b'{"number":201,"state":"closed"}'
+        number = 101 if path == first else 102
+        issue = {
+            "number": number,
+            "title": f"Issue {number}",
+            "state": "open",
+            "html_url": f"https://github.com/{REPO}/issues/{number}",
+            "created_at": "2026-08-01T00:00:00Z",
+            "updated_at": "2026-08-01T00:00:00Z",
+        }
+        if mode == "retry" and path == first:
+            issue["body"] = "Blocked by #201"
+        response_headers = {"etag": f'"issue-{number}"'}
+        if path == first and phase != "empty":
+            response_headers["link"] = f"<{second}>; rel=next"
+        return 200, response_headers, json.dumps([] if phase == "empty" else [issue]).encode()
+
+    cache = make_cache(transport)
+    monkeypatch.setattr(github_rest, "shared_cache", lambda: cache)
+    if mode == "truncated":
+        monkeypatch.setattr(github_rest, "_MAX_PAGES", 1)
+
+    monkeypatch.setattr(work_router, "_known_streams", lambda *_args, **_kwargs: ["epics"])
+    monkeypatch.setattr(
+        normalize, "load_persisted_lifecycle_ledgers", lambda *_args, **_kwargs: []
+    )
+    monkeypatch.setattr(sources_public, "fetch_open_prs", lambda *_args, **_kwargs: SectionResult("prs", "ok", []))
+    monkeypatch.setattr(
+        sources_public, "fetch_merged_prs", lambda *_args, **_kwargs: SectionResult("prs_merged", "ok", [])
+    )
+    monkeypatch.setattr(
+        sources_public, "fetch_streams_projection",
+        lambda loader=None: SectionResult("streams", "unavailable", reason="membership_source_unavailable")
+        if mode == "streams_down"
+        else SectionResult(
+            "streams", "ok", {
+                "streams": {"epics": [10]},
+                "open_stream_membership": {"101": ["epics"], "102": ["epics"]},
+                "pending_native_link": [101],
+            },
+        ),
+    )
+    monkeypatch.setattr(
+        sources_public, "fetch_delegate_inventory",
+        lambda *_args, **_kwargs: (
+            SectionResult("delegate_active", "ok", {"tasks": []}),
+            SectionResult("delegate_tasks", "ok", {"tasks": []}),
+        ),
+    )
+    monkeypatch.setattr(
+        sources_public, "fetch_fleet_reviews", lambda **_kwargs: SectionResult("fleet_reviews", "ok", {"reviews": []})
+    )
+    cache_invalidate("work:v1:")
+    http = local_client._get()
+    ctx = http.app.state.ctx
+    key = work_router.projection_cache_key({}, ctx)
+
+    def read(route, *, fresh=False):
+        response = http.get(f"/api/work/v1/{route}?stream=epics" + ("&fresh=true" if fresh else ""))
+        assert response.status_code == 200, response.text
+        assert response.headers["x-content-type-options"] == "nosniff"
+        return response.json()
+
+    def progress(body):
+        return fleet_progress_payload(
+            repo_root=tmp_path, idle_events=[], work_next={"available": True, "payload": body},
+            delegate_active={"available": True}, delegate_failed={"available": True},
+        )
+
+    try:
+        board = read("projection", fresh=True)
+        if mode == "retry":
+            assert calls == [(first, None), (second, None), (blocker, None)]
+            observed_at = board["sources"][0]["sections"]["issues"]["observed_at"]
+            calls.clear()
+            elapsed = 35.0
+            phase = "page_two_timeout"
+            expired = read("next")
+            assert expired["queue"] == []
+            assert expired["sources"][0]["sections"]["issues"]["status"] == "stale"
+            work_router.wait_for_in_flight_build(key, ctx=ctx)
+            failed = read("next")
+            section = failed["sources"][0]["sections"]["issues"]
+            assert section == {
+                "status": "stale", "count": 2, "observed_at": observed_at,
+                "age_s": 35.0, "reason": "gh_issue_list_timeout",
+            }
+            assert [row for row in failed["denominator"]["omissions"] if row["class"] == "issues"] == [
+                {"class": "issues", "count": 2, "reason": "gh_issue_list_timeout"}
+            ]
+            assert all(item["health"] == "UNKNOWN" for item in read("projection")["items"])
+            assert failed["queue"] == []
+            assert failed["digest"]["unscoped_unknown"]["count"] == 2
+            assert progress(failed)["work_next"]["available"] is False
+            assert calls == [(first, '"issue-101"'), (second, '"issue-102"')]
+            phase = "complete"
+            calls.clear()
+            elapsed += work_router.CACHE_TTL_S / 2 - 1
+            assert read("next")["queue"] == []
+            assert calls == []
+            elapsed += 1
+            read("next")
+            work_router.wait_for_in_flight_build(key, ctx=ctx)
+            assert calls == [(first, '"issue-101"'), (second, '"issue-102"'), (blocker, '"blocker-201"')]
+            board = read("projection")
+            assert board["sources"][0]["sections"]["issues"]["observed_at"] != observed_at
+
+        assert board["denominator"]["issues_open"] == issue_count
+        body = read("next")
+        assert body["sources"][0]["sections"]["issues"]["status"] == status
+        if mode in {"timeout", "error"}:
+            assert body["sources"][0]["sections"]["issues"]["observed_at"] is None
+        assert len(body["queue"]) == queue_count, (body, board["items"])
+        summary = progress(body)
+        assert summary["work_next"]["available"] is (reason is None)
+        assert summary["work_next"]["queue_len"] == queue_count
+        if reason is None:
+            assert summary["work_next"]["reason"] is None
+        else:
+            assert reason in summary["work_next"]["reason"]
+            assert summary["exception_count"] > 0
+        assert len(calls) == request_count
+    finally:
+        work_router.wait_for_in_flight_build(key, ctx=ctx)
+        cache_invalidate("work:v1:")
+
+
 def test_one_approval_is_not_approved_and_fails_closed():
     """REST cannot see the required approval count, so one approval stays unknown."""
     reviews = [{"user": {"login": "reviewer"}, "state": "APPROVED", "commit_id": SHA}]

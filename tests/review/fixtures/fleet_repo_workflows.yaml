@@ -2,13 +2,24 @@
 # contents, rules and branch-protection APIs on 2026-11-24, for
 # tests/test_record_cf_verdict.py::test_every_registered_row_requires_exactly_its_repository_merge_gates.
 #   merge_queue:  the branch has a GitHub merge queue (merge closeout then binds one merge-group run).
-#   checks:       the workflow files whose jobs produce the branch's GitHub-required status checks;
-#                 empty where GitHub requires none.
+#   checks:       workflows gating repair rounds. Empty selects every PR workflow,
+#                 including conditional ones. Separate direct rules below record status producers.
 #   pull_request: the workflow files whose `on:` includes pull_request or merge_group, the only
 #                 events repair_round accepts as CI evidence.
 # Re-record a repository when its workflows or required checks change, or when one is registered.
 version: 1
 observed: "2026-11-24"
+# Effective main branch rules verified 2026-12-14. The lifecycle event is outside repair CI.
+direct_checks:
+  infra-private:
+    pull_request:
+      boundary-and-python: .github/workflows/private-boundary.yml
+      SAST (Semgrep CE): .github/workflows/security-scan.yml
+      Dependency audit (pip-audit): .github/workflows/security-scan.yml
+      Fleet security / Fleet security gate: .github/workflows/fleet-security-caller.yml
+    pull_request_target:
+      validate: .github/workflows/pr-lifecycle.yml
+    conditional: .github/workflows/hramatka-cd.yml
 repos:
   public:
     merge_queue: true
