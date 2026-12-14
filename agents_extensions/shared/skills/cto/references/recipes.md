@@ -139,7 +139,8 @@ gh pr view '<PR number>' --repo '<owner/repo>' --json headRefName,headRefOid > '
 
 ```bash
 jq -ecs 'select(length == 1) | .[0] |
-  select((.headRefName | type == "string" and length > 0) and (.headRefOid | type == "string" and test("^[0-9a-f]{40}$"))) |
+  select(.headRefName | type == "string" and length > 0) |
+  select(.headRefOid | type == "string" and length == 40 and test("^[0-9a-f]{40}$")) |
   {headRefName,headRefOid}' '<absolute private scratch path>/pr-head.json'
 ```
 

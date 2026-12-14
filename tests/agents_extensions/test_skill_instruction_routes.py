@@ -105,6 +105,9 @@ EMPTY_JOURNAL = {**JOURNAL_PAGE, "total": 0, "next_offset": None, "entries": []}
         pytest.param("pr-head.json", {**PR_HEAD, "private": "omit"}, PR_HEAD, id="pr-head-usable"),
         pytest.param("pr-head.json", {"headRefName": PR_HEAD["headRefName"]}, None, id="pr-head-missing-oid"),
         pytest.param("pr-head.json", {**PR_HEAD, "headRefOid": "a" * 39}, None, id="pr-head-malformed-oid"),
+        pytest.param("pr-head.json", {
+            **PR_HEAD, "headRefOid": PR_HEAD["headRefOid"] + "\n",
+        }, None, id="pr-head-oid-with-trailing-newline"),
         pytest.param("journal-page.json", {
             **JOURNAL_PAGE, "entries": [{**JOURNAL_ENTRY, "body": "omit"}],
         }, JOURNAL_PAGE, id="journal-usable-with-next-page"),
