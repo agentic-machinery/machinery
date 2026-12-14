@@ -131,6 +131,16 @@ the entry, outside that block.
 script retains `claude` as its default for Claude settings. A Codex session now
 queries Codex-addressed messages rather than silently reporting Claude's inbox.
 
+The native Codex CTO session (`SESSION_SEAT=cto` and `CODEX_SESSION=1`) is the
+exception. Its prompt first passes `driver_state codex-cto-identity`, or the hook
+refuses it with `CTO_CODEX_HOOK_REFUSED` and exit 2. The inbox hook then checks
+recipient `claude-cto` as that verified worker with its stdout discarded, so a
+CTO prompt gets no inbox output whether the inbox is empty, has pending mail or
+cannot be read; the check's exit status and stderr still reach Codex. The CTO
+reads mail only by draining its inbox explicitly (`fleet_comms deliveries
+pending`, `receive` and fenced `ack` for `claude-cto`), at the points the `cto`
+skill names in `references/startup.md` § 4 and `references/cycle.md` step 1.
+
 The repository deploy manages project-local `.codex/hooks.json`; it does not
 edit the separate user-level `~/.codex/hooks.json`.
 
@@ -167,7 +177,8 @@ hook stores only the sorted pending message-ID list under ignored
 pending IDs are shown once per session; a new pending ID is shown again. It
 does not store message text, claim, or acknowledge broker messages. If a hook
 cannot establish a session identity or write this local state, it fails open
-and reports the notice rather than suppressing it.
+and reports the notice rather than suppressing it. On the CTO path above the
+same state is kept, but every notice is discarded.
 
 Codex Desktop is different: a recorded Desktop test showed hook commands and
 their UI labels run, but hook `additionalContext` was not delivered to the

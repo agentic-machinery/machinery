@@ -121,10 +121,20 @@ it goes when the boundary exits. The dispatcher's settlement scratch
 
 Use `fleet_comms channel publish` with the task ID as `--sender` and exactly one `--recipient`.
 The dispatcher binds that recipient from the parent task ID or, for a top-level dispatch, from
-`dispatch --initiator`. A valid plain message of up to 64 KiB of UTF-8 text gets one host publication
-attempt per launch. Subsequent requests are refused at the broker. Fleet uses a key bound to the run
-across format corrections, regardless of the CLI caller's `--idempotency-key`. The host publishes through
-the installed Fleet CLI while the Fleet store remains masked.
+`dispatch --initiator`. A launch may send that recipient one question and then one final result, each a
+valid plain message of up to 64 KiB of UTF-8 text with one host publication attempt. A body that
+starts with `question:` (after leading whitespace) is the question; any other body is the final result.
+The broker refuses a second question, any publication after the final result, and a question from a
+placed run, whose deferred delivery carries only the final result. Fleet uses `dispatch-question:` and
+`dispatch-final:` keys bound to the run across format corrections, regardless of the CLI caller's
+`--idempotency-key`. The host publishes through the installed Fleet CLI while the Fleet store remains masked.
+
+Until the final result is attempted, the worker reads the reply with `fleet_comms deliveries receive`
+(`--recipient` and `--worker-id` both its task ID, default lease and attempts) and acknowledges it with
+`deliveries ack` and the delivery ID and fence token that `receive` returned. The broker relays both as
+`fleet-deliveries` for this task's inbox only. It refuses a delivery addressed to another task, an ack of
+any other delivery or fence, and both verbs on a placed run. Inside the boundary the Fleet CLI refuses
+`--root` and every other `deliveries` command.
 
 The owning write worker records the finished review through `record_cf_verdict.py`. The reviewer supplies its structured result and cannot publish a verdict or act for a child task.
 
@@ -350,7 +360,7 @@ These apply to the read-only review dispatches the boundary still contains.
 
 No protected executor holds a GitHub principal whose credential write workers cannot read: a write
 worker runs as the dispatching user with that user's `gh` login (above), and the broker relays only
-`github-read` and `fleet-publish`. The publisher's `repo-create` and `repo-transfer` verbs
+`github-read`, `fleet-publish` and `fleet-deliveries`. The publisher's `repo-create` and `repo-transfer` verbs
 (decision GH-ADMIN-VERBS-1124) therefore run only from an operator-run script. They refuse a process
 carrying `LEARN_UKRAINIAN_DISPATCH_TASK_ID` or `LU_WRITE_BOUNDARY_BROKER`, refuse every caller
 credential override (`GH_TOKEN`, `GITHUB_TOKEN`, `GH_ENTERPRISE_TOKEN`, `GITHUB_ENTERPRISE_TOKEN`,
