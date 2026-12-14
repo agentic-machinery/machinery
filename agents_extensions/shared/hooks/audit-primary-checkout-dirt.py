@@ -8,8 +8,8 @@ closes that observation gap for every shell call. The payload's
 ``hook_event_name`` selects the phase:
 
 * PreToolUse snapshots ``git status`` of each protected primary checkout that
-  owns the payload cwd or the project directory (for a project directory outside
-  every checkout, the configured primary and the product's primary).
+  owns the payload cwd or project directory. A standalone CTO workspace
+  also covers the registered primaries, with or without a project directory.
 * PostToolUse (and Claude's PostToolUseFailure, where Claude routes a non-zero
   exit) compares again. Paths dirty now but not before are recorded with the
   command, session and tool-use ids and the writing dispatch task outside the
@@ -29,7 +29,6 @@ Threat model and cost: ``scripts/guardrails/primary_dirt_audit.py``.
 
 from __future__ import annotations
 
-import contextlib
 import os
 import shlex
 import sys
@@ -52,35 +51,34 @@ _CLEANUP_MODULE = "lu_machinery.hygiene.primary_dirt_cleanup"
 PHASES = {"PreToolUse": "pre", "PostToolUse": "post", "PostToolUseFailure": "post"}
 
 
-def _audit_roots(project_dir: str) -> list[str]:
-    """The directories, besides the tool's cwd, whose protected primary checkouts this call audits.
-
-    A project directory inside a Git checkout is itself the candidate, and an unset one is
-    the product's primary checkout (unchanged since #11253). A project directory outside
-    every checkout (the CTO workspace) owns no primary, so the configured primary checkout
-    and, when the product is a checkout, its primary stand in for it: a session there must
-    not leave the checkouts it can reach unaudited. Raises when no candidate resolves.
-    """
-    from lu_machinery.common.repo_root import configure_native_hook_roots, configured_primary_root, product_root
+def _audit_roots(cwd: str, project_dir: str):
+    """Select protected candidates and their configured identities from the same binding."""
     from lu_machinery.guardrails.worktree_containment import NotAGitRepositoryError, resolve_main_root
+    from lu_machinery.host_context import hook_environment, load_hook_context
 
-    # The direct hook boundary: missing roots come from the working directory by the
-    # shared shell rule, whichever harness started this hook.
-    configure_native_hook_roots(Path.cwd())
-    if project_dir:
+    invocation = Path.cwd()
+    context, checkout = load_hook_context(invocation)
+    os.environ.update(hook_environment(context))
+    primary = context.repos["machinery"]
+    product = context.repos[context.products[context.default_product].repo]
+    candidates: list[Path] = []
+    for directory in dict.fromkeys((cwd, project_dir or product)):
         try:
-            resolve_main_root(project_dir)
+            candidates.append(resolve_main_root(directory))
         except NotAGitRepositoryError:
-            primary = configured_primary_root()
-            if primary is None:
-                raise
-            roots = [str(primary)]
-            # Without a product checkout the hook rule names the workspace itself.
-            with contextlib.suppress(NotAGitRepositoryError):
-                roots.append(str(resolve_main_root(product_root())))
-            return roots
-    product = str(resolve_main_root(product_root()))
-    return [project_dir or product]
+            if directory == project_dir:
+                candidates.extend((primary, product))
+        except (OSError, RuntimeError, ValueError):
+            # A bad tool directory must not suppress the other candidates.
+            continue
+
+    # Only the standalone workspace fans out. Ordinary checkout and worktree
+    # calls retain their cwd/project scope, including unrelated clones.
+    standalone = checkout is None and invocation.is_relative_to(context.cto.workspace)
+    if standalone:
+        candidates.extend(context.repos.values())
+
+    return list(dict.fromkeys(candidates)), context
 
 
 def _load_audit():
@@ -180,7 +178,7 @@ def main() -> int:
 
     cwd = _payload_cwd(payload)
     try:
-        candidates = [cwd, *_audit_roots(os.environ.get("CLAUDE_PROJECT_DIR", ""))]
+        candidates, context = _audit_roots(cwd, os.environ.get("CLAUDE_PROJECT_DIR", ""))
     except Exception as exc:
         sys.stderr.write(f"BLOCKED: audit product root unavailable: {exc}\n")
         return 2
@@ -190,7 +188,9 @@ def main() -> int:
             audit = _load_audit()
             state = audit.state_dir()
             audit.collect_stale_snapshots(state)
-            audit.take_snapshot(state, session_id, tool_use_id, candidates)
+            snapshot = audit.take_snapshot(state, session_id, tool_use_id, candidates, context=context)
+            for reason in snapshot["errors"].values():
+                sys.stderr.write(f"audit-primary-checkout-dirt: checkout not audited: {reason}\n")
         except Exception:
             return 0
         return 0
@@ -207,6 +207,7 @@ def main() -> int:
             hook_event=str(payload.get("hook_event_name") or ""),
             tool_name=tool_name,
             candidates=candidates,
+            context=context,
         )
     except Exception as exc:
         sys.stderr.write(f"audit-primary-checkout-dirt: this call was not audited: {type(exc).__name__}: {exc}\n")
