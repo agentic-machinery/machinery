@@ -51,17 +51,16 @@ _CLEANUP_MODULE = "lu_machinery.hygiene.primary_dirt_cleanup"
 PHASES = {"PreToolUse": "pre", "PostToolUse": "post", "PostToolUseFailure": "post"}
 
 
-def _audit_roots(cwd: str, project_dir: str) -> tuple[list[Path], frozenset[Path]]:
+def _audit_roots(cwd: str, project_dir: str):
     """Select protected candidates and their configured identities from the same binding."""
     from lu_machinery.guardrails.worktree_containment import NotAGitRepositoryError, resolve_main_root
-    from lu_machinery.host_context import HostContextError, hook_environment, load_hook_context
+    from lu_machinery.host_context import hook_environment, load_hook_context
 
     invocation = Path.cwd()
     context, checkout = load_hook_context(invocation)
     os.environ.update(hook_environment(context))
     primary = context.repos["machinery"]
     product = context.repos[context.products[context.default_product].repo]
-    configured = {primary, product}
     candidates: list[Path] = []
     for directory in dict.fromkeys((cwd, project_dir or product)):
         try:
@@ -69,6 +68,9 @@ def _audit_roots(cwd: str, project_dir: str) -> tuple[list[Path], frozenset[Path
         except NotAGitRepositoryError:
             if directory == project_dir:
                 candidates.extend((primary, product))
+        except (OSError, RuntimeError, ValueError):
+            # A bad tool directory must not suppress the other candidates.
+            continue
 
     # Only the standalone workspace fans out. Ordinary checkout and worktree
     # calls retain their cwd/project scope, including unrelated clones.
@@ -76,21 +78,7 @@ def _audit_roots(cwd: str, project_dir: str) -> tuple[list[Path], frozenset[Path
     if standalone:
         candidates.extend(context.repos.values())
 
-    # The hook role validates only machinery and the default product on entry.
-    # Require the same origin and primary-layout checks for each additional root.
-    for root in context.repos.values():
-        if root in configured or root not in candidates:
-            continue
-        try:
-            _, identity = load_hook_context(root, require_checkout=True)
-            if identity != (root, root):
-                raise HostContextError("repo_not_primary", "registered path must be its own primary")
-        except HostContextError as exc:
-            sys.stderr.write(f"audit-primary-checkout-dirt: registered checkout not audited: {exc.code}\n")
-            candidates = [candidate for candidate in candidates if candidate != root]
-        else:
-            configured.add(root)
-    return list(dict.fromkeys(candidates)), frozenset(configured)
+    return list(dict.fromkeys(candidates)), context
 
 
 def _load_audit():
@@ -190,7 +178,7 @@ def main() -> int:
 
     cwd = _payload_cwd(payload)
     try:
-        candidates, configured = _audit_roots(cwd, os.environ.get("CLAUDE_PROJECT_DIR", ""))
+        candidates, context = _audit_roots(cwd, os.environ.get("CLAUDE_PROJECT_DIR", ""))
     except Exception as exc:
         sys.stderr.write(f"BLOCKED: audit product root unavailable: {exc}\n")
         return 2
@@ -200,7 +188,9 @@ def main() -> int:
             audit = _load_audit()
             state = audit.state_dir()
             audit.collect_stale_snapshots(state)
-            audit.take_snapshot(state, session_id, tool_use_id, candidates)
+            snapshot = audit.take_snapshot(state, session_id, tool_use_id, candidates, context=context)
+            for reason in snapshot["errors"].values():
+                sys.stderr.write(f"audit-primary-checkout-dirt: checkout not audited: {reason}\n")
         except Exception:
             return 0
         return 0
@@ -217,7 +207,7 @@ def main() -> int:
             hook_event=str(payload.get("hook_event_name") or ""),
             tool_name=tool_name,
             candidates=candidates,
-            configured=configured,
+            context=context,
         )
     except Exception as exc:
         sys.stderr.write(f"audit-primary-checkout-dirt: this call was not audited: {type(exc).__name__}: {exc}\n")

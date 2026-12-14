@@ -105,7 +105,7 @@ def _native(layout, provider, event, *, cwd=None, session="fixture", invocation=
         "LEARN_UKRAINIAN_DISPATCH_TASK_ID": "fixture-task", "LEARN_UKRAINIAN_DISPATCH_AGENT": provider,
     }
     if provider == "claude":
-        env["CLAUDE_PROJECT_DIR"] = str(workspace)
+        env["CLAUDE_PROJECT_DIR"] = str(invocation or workspace)
         mode = "claude-audit-hook"
     else:
         mode = "codex-pre-tool-use" if event == "PreToolUse" else "codex-post-tool-use"
@@ -194,7 +194,7 @@ def test_invalidated_registration_does_not_attribute_foreign_dirt_or_mask_valid_
         (root / "new").write_text("fixture")
     post = _native(inventory, "claude", "PostToolUse")
     assert post.returncode == 2 and "repo_origin_mismatch" in post.stderr
-    assert "no longer an audited candidate" in post.stderr
+    assert str(extra) in post.stderr
     assert [record["primary_root"] for _, record in audit.iter_records(state)] == [str(product)]
 
 
@@ -219,3 +219,35 @@ def test_missing_configuration_and_invalid_dispatch_identity_remain_unknown(tmp_
     assert record["configured_primary"] is None
     assert record["task_id"] is record["agent"] is None
     assert record["x_agent"] == ""
+
+
+@pytest.mark.parametrize("dirty", [False, True])
+def test_changed_shell_cwd_does_not_drop_the_original_checkout(inventory, tmp_path, dirty):
+    project = Path(inventory.data["repos"]["public"])
+    original = Path(inventory.data["repos"]["kube-dojo"])
+    pre = _native(inventory, "claude", "PreToolUse", cwd=original, invocation=project)
+    assert pre.returncode == 0, pre.stderr
+    if dirty:
+        (original / "before-cd").write_text("fixture")
+    post = _native(inventory, "claude", "PostToolUse", cwd=tmp_path, invocation=project)
+    assert post.returncode == (2 if dirty else 0), post.stderr
+    records = [record for _, record in audit.iter_records(audit.state_dir(inventory.env))]
+    assert [record["primary_root"] for record in records] == ([str(original)] if dirty else [])
+    if dirty:
+        assert records[0]["configured_primary"] is True
+
+
+@pytest.mark.parametrize("invalid", ["loop", "nul"])
+def test_unresolvable_tool_directory_cannot_suppress_registered_observations(inventory, tmp_path, invalid):
+    cwd = tmp_path / "loop"
+    if invalid == "loop":
+        cwd.symlink_to(cwd)
+    else:
+        cwd = "bad\0path"
+    pre = _native(inventory, "claude", "PreToolUse", cwd=cwd)
+    assert pre.returncode == 0, pre.stderr
+    extra = Path(inventory.data["repos"]["kube-dojo"])
+    (extra / "new").write_text("fixture")
+    post = _native(inventory, "claude", "PostToolUseFailure", cwd=cwd)
+    assert post.returncode == 2, post.stderr
+    assert [record["primary_root"] for _, record in audit.iter_records(audit.state_dir(inventory.env))] == [str(extra)]

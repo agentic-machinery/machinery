@@ -54,6 +54,7 @@ from collections.abc import Iterable, Mapping
 from datetime import UTC, datetime
 from pathlib import Path
 
+from lu_machinery import host_context
 from lu_machinery.common import json_depth
 from lu_machinery.common.git_context import sanitized_git_env
 from lu_machinery.common.repo_root import configured_state_root
@@ -235,8 +236,18 @@ def protected_primary_roots(candidates: Iterable[str | Path | None]) -> list[Pat
     return roots
 
 
-def configured_primary_roots(env: Mapping[str, str]) -> frozenset[Path] | None:
-    """Main roots of the configured primary and the product checkout, or None when unknown.
+def configured_primary_roots(
+    env: Mapping[str, str],
+    *,
+    context: host_context.HostContext | None = None,
+    candidates: Iterable[str | Path | None] = (),
+    errors: dict[str, str] | None = None,
+) -> frozenset[Path] | None:
+    """Validated registered roots for this observation, or legacy environment roots.
+
+    A native hook has already validated machinery and the default product.
+    Check only additional candidates against the same packaged identities.
+    Direct callers without a binding use the primary and product settings.
 
     A product that is not a Git checkout adds nothing. Any other failure to read
     the configuration returns None, so a caller never calls a root unconfigured
@@ -244,7 +255,27 @@ def configured_primary_roots(env: Mapping[str, str]) -> frozenset[Path] | None:
     """
     from lu_machinery.common.repo_root import configured_primary_root, product_root
 
-    roots: set[Path] = set()
+    if context is not None:
+        from lu_machinery.common.git_credentials import canonical_origins, repository_registry
+
+        roots = {context.repos["machinery"], context.repos[context.products[context.default_product].repo]}
+        selected = {Path(path) for path in candidates if path} - roots
+        registry = repository_registry(host_context.REGISTRY_PATH)
+        for key, root in context.repos.items():
+            if root not in selected:
+                continue
+            row = registry[key]
+            origins = canonical_origins({"github": row["github"], "transport": row.get("transport", "ssh")})
+            try:
+                host_context._check_repo(root, origins)
+            except host_context.HostContextError as exc:
+                if errors is not None:
+                    errors[str(root)] = exc.code
+            else:
+                roots.add(root)
+        return frozenset(roots)
+
+    roots = set()
     try:
         primary = configured_primary_root(env)
         if primary is not None:
@@ -363,10 +394,17 @@ def fingerprint(root: Path, relpath: str) -> dict[str, object] | None:
 # ---------------------------------------------------------------------------
 
 
-def take_snapshot(state: Path, session_id: str, tool_use_id: str, candidates: Iterable[str | Path | None]) -> dict:
+def take_snapshot(
+    state: Path, session_id: str, tool_use_id: str, candidates: Iterable[str | Path | None],
+    *, context: host_context.HostContext | None = None,
+) -> dict:
     """Record the dirty entries of every protected primary root before a shell call."""
     roots: dict[str, dict[str, str]] = {}
     errors: dict[str, str] = {}
+    if context is not None:
+        candidates = list(candidates)
+        configured_primary_roots(os.environ, context=context, candidates=candidates, errors=errors)
+        candidates = [root for root in candidates if str(root) not in errors]
     for root in protected_primary_roots(candidates):
         try:
             roots[str(root)] = status_entries(root)
@@ -431,7 +469,7 @@ def finish_call(
     tool_name: str,
     candidates: Iterable[str | Path | None],
     environ: Mapping[str, str] | None = None,
-    configured: frozenset[Path] | None = None,
+    context: host_context.HostContext | None = None,
 ) -> dict:
     """Compare against the pre-call snapshot and write one record per dirtied root.
 
@@ -448,7 +486,15 @@ def finish_call(
     records: list[dict] = result["records"]  # type: ignore[assignment]
 
     if snapshot is None:
-        for root in protected_primary_roots(candidates):
+        candidates = list(candidates)
+    # The shell can change cwd. Revalidate the snapshot's registered roots,
+    # never intersect them with the post-call directory selection.
+    configured = configured_primary_roots(
+        env, context=context, candidates=candidates if snapshot is None else snapshot["roots"], errors=unaudited,
+    )
+
+    if snapshot is None:
+        for root in protected_primary_roots(c for c in candidates if str(c) not in unaudited):
             try:
                 dirty = status_entries(root)
             except AuditError as exc:
@@ -467,12 +513,9 @@ def finish_call(
     task_id, agent = dispatch_writer(env)
     # The X-Agent trailer the dispatcher asks its workers to write is <agent>/<task id>.
     x_agent = f"{agent}/{task_id}" if task_id and agent else env.get("LU_X_AGENT_TRAILER", "")
-    current_roots = set(candidates) if configured is not None else None
-    configured_read = configured is not None
     for root_text, before in snapshot["roots"].items():
         root = Path(root_text)
-        if current_roots is not None and root not in current_roots:
-            unaudited[root_text] = "pre-call checkout is no longer an audited candidate"
+        if root_text in unaudited:
             continue
         try:
             after = status_entries(root)
@@ -507,8 +550,6 @@ def finish_call(
                     "fingerprint": fingerprint(root, relpath) if with_fingerprint else None,
                 }
             )
-        if not configured_read:
-            configured, configured_read = configured_primary_roots(env), True
         record = {
             "schema": SCHEMA,
             "record_id": f"{datetime.now(UTC).strftime('%Y%m%dT%H%M%S%fZ')}-{secrets.token_hex(4)}",
