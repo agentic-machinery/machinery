@@ -44,6 +44,13 @@ _PROVIDER_MESSAGE_PATTERNS: dict[str, tuple[str, ...]] = {
         r"Quota exceeded\. Check your plan and billing details\.",
         r"Your workspace is out of credits\.",
         r"You hit your spend cap\b",
+        # Billing refusal for an organization on the API Credits benefit (#2477). At status 400
+        # codex-cli 0.177.4 renders the wrapped websocket error payload itself as the message.
+        r'(?:\{"type":"error","error":\{"message":")?This organization cannot be used for Codex usage '
+        r"because it is enrolled in the monthly API Credits benefit\b",
+        # Sibling billing refusals in codex-cli 0.177.4 (protocol/src/error.rs).
+        r"Your API (?:key|project|organization) has reached its spend limit\.",
+        r"To use Codex with your ChatGPT plan, upgrade to Plus\b",
         r"rate limit exceeded: ",
         r"exceeded retry limit, last status: 429\b",
         r"unexpected status 429\b",
