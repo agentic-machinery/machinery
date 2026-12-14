@@ -28,7 +28,7 @@ BRANCH_AUTHOR_FAMILIES = checks.check_branch_author_families
 
 
 @pytest.fixture
-def dispatch(tmp_path, monkeypatch):
+def dispatch(tmp_path, monkeypatch, hermetic_monitor):
     monkeypatch.setenv("LU_TASKS_DIR", str(tmp_path / "tasks"))
     (tmp_path / ".git").mkdir()
     monkeypatch.setattr(git, "resolve_repo", lambda _: (tmp_path, dict(key="public", github="example/public")))
@@ -522,6 +522,39 @@ def test_mixed_family_head_requires_pair_only_when_separable(dispatch, monkeypat
     head = run("rev-parse", "HEAD")
     record = dispatch(*review, agent="cursor", model="grok-4.7-high")
     assert record["pinned_head"] == head
+
+
+def test_medium_pr_refuses_unqualified_agy_account_before_launch(dispatch, monkeypatch, capsys):
+    """A formal review must not borrow another account's qualification for the same model."""
+    from dataclasses import replace
+
+    head, base = "a" * 40, "b" * 40
+    path = "lu_machinery/common/example.py"
+    rows = [{"filename": path, "status": "modified"}]
+    assert cf.classify_pr_files(rows, repository="example/public") == "medium"
+    monkeypatch.setattr(cf.GitHubAdapter, "pr_file_rows", lambda *_: rows)
+    monkeypatch.setattr(cf, "_pr", lambda *_: dict(headRefName="review/target", headRefOid=head, state="OPEN"))
+    monkeypatch.setattr(cf, "_run_json", lambda *_a, **_k: dict(headRefOid=head, statusCheckRollup=[]))
+    facts = cf.BranchReviewFacts(
+        repository="example/public", base_tip_sha=base, head_sha=head, merge_base_sha=base,
+        commits=(cf.CommitAttribution(head, "openai", "trailer", task_id="author"),),
+        existing_families=frozenset({"openai"}), incoming_writer=None, incoming_family=None,
+        changed_paths=(path,), owned_paths=(), subject_seats=frozenset(), subject_families=frozenset(),
+        subject_evidence=(),
+    )
+    monkeypatch.setattr(cf, "default_branch_review_base", lambda *_: (base, base))
+    monkeypatch.setattr(cf, "collect_branch_review_facts", lambda **_: facts)
+    monkeypatch.setattr(checks, "check_branch_author_families", BRANCH_AUTHOR_FAMILIES)
+    model = "gemini-4-neon-high"
+    # Keep account a ineligible even after the temporary catalog pause ends.
+    seat = cf.REVIEW_CANDIDATES[model]
+    monkeypatch.setitem(cf.REVIEW_CANDIDATES, model, replace(seat, review_profiles=frozenset({"ukrainian"})))
+    dispatch("--mode", "read-only", "--repo", "public", "--pr", "42", "--risk", "medium",
+             "--review-profile", "code", "--require-review-verdict", "--agy-account", "a",
+             agent="agy", model=model, expected=2, refusal="review_setup_refusal")
+    assert "review profile exclusion" in capsys.readouterr().err
+    [record] = store.list_tasks()
+    assert record["refusal_reason"] == "review_reviewer_ineligible"
 
 
 def test_catalog_author_exclusion_binds_at_medium_tier_dispatch(dispatch, monkeypatch, tmp_path, capsys):

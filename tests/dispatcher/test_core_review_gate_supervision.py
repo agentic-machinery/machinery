@@ -17,17 +17,15 @@ from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock
+
 import pytest
 import yaml
+
 from lu_machinery.dispatcher import environment, scratch, store, worker
 from lu_machinery.dispatcher.types import TaskSpec
 from lu_machinery.dispatcher.write_boundary import verify as verify_write_boundary
 from tests.dispatcher.conftest import SOURCE, await_file, run_git
 from tests.helpers.product_tree import configured_roots  # noqa: F401
-
-
-
-
 
 _SCHEMA_REJECTED = "review_structured_reply_invalid"
 
@@ -81,7 +79,23 @@ def test_schemaless_reviewer_missing_verdict_gets_one_correction_turn(sandbox, s
     """
     catalog_path = sandbox.repo / "lu_machinery/config/model_catalog.yaml"
     catalog = yaml.safe_load(catalog_path.read_text())
-    catalog["models"]["muse-wonder-full-1.0"].update(lifecycle="active", transports=["native_muse"])
+    model = "muse-wonder-full-1.0"
+    catalog["models"][model].update(lifecycle="active", transports=["native_muse"],
+                                     routing_wire_ids={"native_muse": model})
+    catalog["seats"]["stub_reviewer"] = {
+        "model_id": model, "bindings": ["legacy_review_candidate"], "priority": 100,
+        "decision_reference": "schemaless correction fixture",
+        "routes": {"native": {
+            "legacy_name": model, "route": "muse", "transport": "native_muse", "effort": "high",
+            "invocation": ".venv/bin/python -m lu_machinery.dispatch dispatch --agent muse "
+                          "--model {wire_id} --effort high --contributor-mode off",
+            "review_profiles": ["code"], "capabilities": ["code_review"],
+        }},
+    }
+    catalog["review_candidates"][model] = {
+        "role": "legacy_reviewers", "seat": "stub_reviewer", "route_name": "native", "field": "candidate",
+    }
+    catalog["review_scheduler"]["endpoints"]["muse"]["models"] = [model]
     catalog_path.write_text(yaml.safe_dump(catalog, sort_keys=False))
     findings = (
         '{"schema_version":"code-review-findings.v1",'
@@ -158,7 +172,7 @@ case "$prompt" in
     run_git(sandbox.repo, "branch", "review-source", head)
     run_git(sandbox.repo, "push", "origin", "review-source")
     dispatched = sandbox.cli(
-        "dispatch", "--agent", "muse", "--model", "muse-wonder-full-1.0",
+        "dispatch", "--agent", "muse", "--model", model,
         "--prompt", "Review the change", "--mode", "read-only",
         "--branch", "review-source", "--require-review-verdict", "--review-profile", "code",
         "--review-author-model", "claude-opus-5-5",
@@ -1399,7 +1413,14 @@ def test_stop_never_signals_a_marked_non_descendant_that_appears_mid_stop():
     """Defect (#12520, review F1): the sweep takes the task's marker for ownership, so an unrelated client that
     inherits it, and appears after an earlier ownership scan, must still be left alone."""
     from lu_machinery.orchestration import worker_leftovers
-    from tests.orchestration.worker_leftovers_fakes import FAKE_PID_BASE, TASK_ID, FakeProc, FakeProcs, scope_of, stop_kwargs
+    from tests.orchestration.worker_leftovers_fakes import (
+        FAKE_PID_BASE,
+        TASK_ID,
+        FakeProc,
+        FakeProcs,
+        scope_of,
+        stop_kwargs,
+    )
 
     class LateClient(FakeProcs):
         def pids(self):
