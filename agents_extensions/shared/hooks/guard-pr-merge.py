@@ -826,7 +826,7 @@ def _without_quoted_heredoc_data(command: str, *, executable: bool = False) -> s
             index += 1
         prefix_data_only = reader_is_data
     if incidental and bodies:
-        prose = re.sub(r"(?<!\S)[a-z]+gh[a-z]*\b", " ", "\n".join(bodies))
+        prose = re.sub(r"(?<!\S)[A-Za-z][a-z]*gh[a-z]*\b", " ", "\n".join(bodies))
         if not _merge_candidate("\n".join(body_free) + "\n" + prose):
             return "\n".join(body_free if executable else kept)
     if executable and bodies and any(_merge_candidate(body) for body in bodies):

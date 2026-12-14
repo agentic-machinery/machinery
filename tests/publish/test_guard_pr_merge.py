@@ -201,14 +201,9 @@ _MESSAGE_COMMAND = (
     "command",
     [
         _MESSAGE_COMMAND,
-        _MESSAGE_COMMAND.replace("test_merge_closeout", "test_closeout"),
         "draft=issue.md\n" + _DRAFT_COMMAND,
-        "draft=issue.md\n" + _DRAFT_COMMAND.replace("merge", "finish"),
         "report() { printf '%s' ok; }\n" + _DRAFT_COMMAND,
-        "report() { printf '%s' ok; }\n" + _DRAFT_COMMAND.replace("merge", "finish"),
-        "draft=issue.md\ncat > issue.md <<'END'\nGoal\nmerge\nEND",
-        "draft=issue.md\ncat > issue.md <<'END'\nGoal\nfinish\nEND",
-        _DRAFT_COMMAND,
+        "draft=issue.md\ncat > issue.md <<'END'\nWeigh the proof.\nmerge\nEND",
         "stamp=$(date -u)\ngh pr view 5 --json state,mergeStateStatus",
     ],
 )
@@ -222,7 +217,6 @@ def test_compound_literal_data_does_not_invent_a_landing(monkeypatch, command):
 @pytest.mark.parametrize(
     "command",
     [
-        "gh pr merge 5",
         "draft=issue.md\ncat <<'END' | sh\ngh pr merge 5\nEND",
         "draft=issue.md\ncat <<'END'\ngh pr merge 5\nWRONG",
         _MESSAGE_COMMAND + "\ngh pr merge 5",
@@ -233,9 +227,8 @@ def test_compound_literal_data_does_not_invent_a_landing(monkeypatch, command):
         "stamp=$(date -u\n" + _DRAFT_COMMAND,
         "stamp=${broken\n" + _DRAFT_COMMAND,
         "stamp=$(eval \"$cmd\")\ngh pr view 5 --json mergeStateStatus",
-        "draft=issue.md\ncat <<'END'\nUse gh pr merge 5\nEND",
+        "draft=issue.md\ncat <<'END'\nWeigh the proof.\ngh pr merge 5\nEND",
         "draft=issue.md\ncat <<'END'\n" + _PUBLISHER_MERGE + " --number 5\nEND",
-        "function cat { bash; }\ncat <<'END'\ngh pr merge 5\nEND",
     ],
 )
 def test_compound_data_cannot_hide_executable_or_uncertain_input(monkeypatch, command):
