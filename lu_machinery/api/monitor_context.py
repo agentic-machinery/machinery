@@ -81,7 +81,7 @@ class MonitorRoots:
             "resolved_project_root",
             str(resolve_path(self.project_root)),
         )
-        object.__setattr__(self, "resolved_tasks_dir", (self.batch_state_dir / "tasks").resolve())
+        object.__setattr__(self, "resolved_tasks_dir", resolve_path(self.batch_state_dir / "tasks"))
 
 
 @dataclass(frozen=True)
