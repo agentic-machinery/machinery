@@ -708,7 +708,7 @@ def check_branch_author_families(
         reviewer_ids = review_task_id_comparison_keys(args.task_id or "", agent=args.agent)
         if any(reviewer_ids & review_task_id_comparison_keys(task) for task in facts.author_task_ids):
             raise RefusalError(RefusalReason.REVIEW_SELF, "SELF_REVIEW_DETECTED: reviewer task equals a branch author task")
-    if (args.branch or args.pr) and not args.trial_role and (protected or low_tier):
+    if (args.branch or args.pr) and not args.trial_role and (protected or low_tier or args.require_review_verdict):
         from lu_machinery.dispatcher.cli import ALIASES
         from lu_machinery.review.record_cf_verdict import _require_qualified_reviewer
 
