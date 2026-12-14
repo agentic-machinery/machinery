@@ -99,7 +99,8 @@ def mcp_failure(line: str) -> tuple[str, str, str] | None:
 
     A dispatched Codex run configures exactly one MCP server, Sources (``build`` and the write boundary's
     task-local ``codex_home_config``), so a failure line that names no server is that server's; the attribution
-    says which rule named it, ``line`` or ``sole_configured_server``.
+    says which rule named it, ``line`` or ``sole_configured_server``. ``mcp_failures`` withdraws the second rule
+    for a run whose log names another server.
     """
     if match := _MCP_STARTUP_UNAVAILABLE.match(line):
         return match["server"], "initialize", "line"
@@ -108,6 +109,22 @@ def mcp_failure(line: str) -> tuple[str, str, str] | None:
     if match := _MCP_ROUTER_STARTUP.match(line):
         return SOURCES_SERVER, match["phase"], "sole_configured_server"
     return None
+
+
+def mcp_failures(stderr: str) -> list[tuple[str, str, str]]:
+    """Every MCP failure in a Codex stderr log, each ``(server, phase, attribution)`` as ``mcp_failure`` reads it.
+
+    When the log names a server other than Sources, Sources was not the run's only server (a workspace-write run
+    also loads its account's ``config.toml``), so a failure that names no server is recorded as ``unknown`` and
+    ``unnamed`` rather than credited to Sources.
+    """
+    failures = [failure for line in jsonl_lines(stderr) if (failure := mcp_failure(line.strip())) is not None]
+    if any(attribution == "line" and server != SOURCES_SERVER for server, _, attribution in failures):
+        return [
+            ("unknown", phase, "unnamed") if attribution == "sole_configured_server" else (server, phase, attribution)
+            for server, phase, attribution in failures
+        ]
+    return failures
 
 
 def exec_rejection_reason(line: str) -> str | None:
@@ -609,12 +626,10 @@ def parse(
         text = "\n\n".join(replies)
     sanitized = stderr.strip()
     exec_reasons = tuple(sorted({reason for line in jsonl_lines(sanitized) if (reason := exec_rejection_reason(line))}))
-    mcp_failures = mcp_failure_counts(
-        failure for line in jsonl_lines(sanitized) if (failure := mcp_failure(line.strip())) is not None
-    )
+    failures = mcp_failure_counts(mcp_failures(sanitized))
     result = (
-        partial(CodexParsedResult, exec_rejection_reasons=exec_reasons, mcp_failures=mcp_failures)
-        if exec_reasons else partial(ParsedResult, mcp_failures=mcp_failures)
+        partial(CodexParsedResult, exec_rejection_reasons=exec_reasons, mcp_failures=failures)
+        if exec_reasons else partial(ParsedResult, mcp_failures=failures)
     )
     if capacity is not None and stream_clean:
         return result(text, usage, f"codex: {capacity}", rate_limited=True)

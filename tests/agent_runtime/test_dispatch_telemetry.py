@@ -802,37 +802,46 @@ _CODEX_MCP_ROUTER = (
     "MCP startup failed: handshaking with MCP server failed: connection closed: initialize response"
 )
 _CODEX_MCP_STARTUP = (
-    '2026-12-09T10:30:09.142243Z  WARN codex_mcp_startup: MCP server unavailable server_name="wikipedia" '
+    '2026-12-09T10:30:09.142243Z  WARN codex_mcp_startup: MCP server unavailable server_name="{server}" '
     'reason="startup still pending; omitted from this turn"'
 )
 
 
 def test_codex_stderr_mcp_failures_name_server_and_phase() -> None:
-    """Defect class: a Codex MCP start or transport failure parsed without its server or phase (#2466).
+    """Defect classes: a Codex MCP start or transport failure parsed without its server or phase, and an
+    unnamed failure credited to Sources when the run's own log names another MCP server (#2466).
 
     Only Codex's own log lines count: the same words inside another line or on stdout are not a failure.
     """
     from lu_machinery.dispatcher.providers import codex
 
-    stderr = "\n".join([
+    lines = [
         _CODEX_MCP_TRANSPORT,
         _CODEX_MCP_TRANSPORT.replace("18:50:15", "18:51:15"),
         _CODEX_MCP_ROUTER.format(phase="resources/templates/list"),
         _CODEX_MCP_ROUTER.format(phase="resources/list"),
-        _CODEX_MCP_STARTUP,
+        _CODEX_MCP_STARTUP.format(server="sources"),
         "tool output: " + _CODEX_MCP_TRANSPORT,
         "2026-12-09T18:50:15Z ERROR codex_core::tools::router: error=apply_patch verification failed",
-    ])
-    parsed = codex.parse('{"type":"turn.completed"}\n', stderr, 0, "done")
+    ]
+    parsed = codex.parse('{"type":"turn.completed"}\n', "\n".join(lines), 0, "done")
 
     assert parsed.mcp_failures == (
+        {"server": "sources", "phase": "initialize", "attribution": "line", "count": 1},
         {"server": "sources", "phase": "resources/list", "attribution": "sole_configured_server", "count": 1},
         {"server": "sources", "phase": "resources/templates/list", "attribution": "sole_configured_server",
          "count": 1},
         {"server": "sources", "phase": "transport", "attribution": "sole_configured_server", "count": 2},
+    )
+    other_server = "\n".join([*lines, _CODEX_MCP_STARTUP.format(server="wikipedia")])
+    assert codex.parse('{"type":"turn.completed"}\n', other_server, 0, "done").mcp_failures == (
+        {"server": "sources", "phase": "initialize", "attribution": "line", "count": 1},
+        {"server": "unknown", "phase": "resources/list", "attribution": "unnamed", "count": 1},
+        {"server": "unknown", "phase": "resources/templates/list", "attribution": "unnamed", "count": 1},
+        {"server": "unknown", "phase": "transport", "attribution": "unnamed", "count": 2},
         {"server": "wikipedia", "phase": "initialize", "attribution": "line", "count": 1},
     )
-    assert codex.parse(stderr, "", 0, "done").mcp_failures == ()
+    assert codex.parse("\n".join(lines), "", 0, "done").mcp_failures == ()
 
 
 def test_claude_init_failed_mcp_server_is_named_failure() -> None:
@@ -871,7 +880,7 @@ def test_mcp_failure_settles_one_named_telemetry_event_each(tmp_path: Path, monk
     monkeypatch.setenv("LU_TELEMETRY_EVENTS_DIR", str(tmp_path))
     stderr = "\n".join([
         _CODEX_MCP_TRANSPORT,
-        _CODEX_MCP_STARTUP,
+        _CODEX_MCP_STARTUP.format(server="sources"),
         'CreateProcess { message: "Rejected(\\"Failed to create unified exec process: fixture (os error 7)\\")" }',
     ])
     parsed = codex.parse('{"type":"turn.completed"}\n', stderr, 0, "done")
@@ -881,8 +890,8 @@ def test_mcp_failure_settles_one_named_telemetry_event_each(tmp_path: Path, monk
 
     assert record["codex_exec_rejection_reasons"] == ["exec_launch_failed_os_error_7"]
     assert record["mcp_failures"] == [
+        {"server": "sources", "phase": "initialize", "attribution": "line", "count": 1},
         {"server": "sources", "phase": "transport", "attribution": "sole_configured_server", "count": 1},
-        {"server": "wikipedia", "phase": "initialize", "attribution": "line", "count": 1},
     ]
     events = [json.loads(line) for path in sorted(tmp_path.glob("*.jsonl")) for line in path.read_text().splitlines()]
     assert [
@@ -890,8 +899,8 @@ def test_mcp_failure_settles_one_named_telemetry_event_each(tmp_path: Path, monk
          event["count"])
         for event in events
     ] == [
+        ("mcp_client_failure", "fixture-task", "fixture-nonce", "codex", "sources", "initialize", 1),
         ("mcp_client_failure", "fixture-task", "fixture-nonce", "codex", "sources", "transport", 1),
-        ("mcp_client_failure", "fixture-task", "fixture-nonce", "codex", "wikipedia", "initialize", 1),
     ]
 
     clean: dict[str, Any] = {"task_id": "clean-task", "run_nonce": "n", "agent": "codex"}
