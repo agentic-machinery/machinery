@@ -165,6 +165,7 @@ def claude_account(agent: str, explicit: str | None) -> dict:
     from lu_machinery.agent_runtime.attempt_boundary import (
         CLAUDE_ACCOUNT_KEY,
         CLAUDE_ACCOUNT_SOURCE_KEY,
+        CLAUDE_API_KEY_ACCOUNT_LABELS,
         DEFAULT_CLAUDE_ACCOUNT,
         ClaudeAccountRefused,
         resolve_claude_account_label,
@@ -181,6 +182,13 @@ def claude_account(agent: str, explicit: str | None) -> dict:
         # ``claude_account_lane.resolve_route_account(explicit, strict=True)`` without a recorded
         # label (v2 has no --force-new re-run): flag, default-account file, built-in default.
         label, source = resolve_dispatch_claude_account(explicit)
+        if label in CLAUDE_API_KEY_ACCOUNT_LABELS:
+            from datetime import UTC, datetime
+
+            from lu_machinery.api.lane_health import exhausted_claude_accounts
+
+            if label in exhausted_claude_accounts(store.tasks_dir(), datetime.now(UTC)):
+                raise store.RefusalError(store.RefusalReason.CREDIT_EXHAUSTED, "CLAUDE_ACCOUNT_REFUSED: credit_exhausted")
         binding = verify_claude_account(label)
     except ClaudeAccountRefused as exc:
         raise ValueError(f"CLAUDE_ACCOUNT_REFUSED: {exc.code}") from None

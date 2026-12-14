@@ -8,7 +8,8 @@ regardless of duration. Two failures by default make a lane unavailable for
 reviewer selection. A done review, including a successful contract canary run,
 clears the streak. Pre-launch refusals, Ukrainian verdicts, timeouts,
 cancellations, and non-review tasks leave the streak unchanged. Each Claude
-account and AGY Gemini pool keeps its own formal-review streak.
+account and AGY Gemini pool keeps its own formal-review streak. Claude API
+credit exhaustion belongs to the key until positive recovery evidence arrives.
 """
 
 import logging
@@ -22,13 +23,14 @@ from typing import Any
 
 from lu_machinery.agent_identity import normalize_seat, seat_read_aliases
 from lu_machinery.agent_runtime.agy_accounts import AGY_ACCOUNT_POOLS, DEFAULT_AGY_ACCOUNT, agy_account_of_record
-from lu_machinery.agent_runtime.attempt_boundary import DEFAULT_CLAUDE_ACCOUNT
+from lu_machinery.agent_runtime.attempt_boundary import CLAUDE_API_KEY_ACCOUNT_LABELS, DEFAULT_CLAUDE_ACCOUNT
 from lu_machinery.api.lane_health_redaction import REDACTION_PLACEHOLDER_RE, redact_lane_health_diagnostics
 from lu_machinery.common.task_store_paths import read_cached_task_record
+from lu_machinery.dispatcher import pool_selector, store
 from lu_machinery.dispatcher.types import ClaudeProviderRefusal
 from lu_machinery.fleet.claude_account_lane import account_from_record
-from lu_machinery.orchestration.dispatch_admission import subscription_meter
-from lu_machinery.orchestration.task_record_store import ARCHIVE_DIR_NAME, iter_task_record_stats
+from lu_machinery.orchestration.dispatch_admission import iter_terminal_status_records, subscription_meter
+from lu_machinery.orchestration.task_record_store import ARCHIVE_DIR_NAME, iter_task_record_stats, locate_task_record
 from lu_machinery.review.language_lane import is_ukrainian_review
 from lu_machinery.review.model_catalog import resolve_catalog_model_id
 from lu_machinery.secret_redactor import redact_text
@@ -202,6 +204,68 @@ def _claude_pre_model_refusal(record: dict[str, Any]) -> bool:
     )
 
 
+def _credit_failure(record: dict[str, Any], path: Path) -> bool:
+    if (record.get("agent") != "claude" or record.get("claude_account") not in CLAUDE_API_KEY_ACCOUNT_LABELS
+            or record.get("never_started_reason") or record.get("status") not in ("failed", "rate_limited")):
+        return False
+    if any(pool_selector.pool_exhausted(value) for key in ("error", "provider_terminal_error", "stderr_excerpt")
+           if isinstance(value := record.get(key), str)):
+        return True
+    # Archiving moves the record but leaves its provider log in place. A new
+    # hot record for the same ID takes precedence over the archived one.
+    root = store.tasks_dir()
+    if path.stem != record.get("task_id") or path.parent not in (root, root / ARCHIVE_DIR_NAME):
+        return False
+    return locate_task_record(root, path.stem) == path and pool_selector._provider_exhausted(record)
+
+
+def exhausted_claude_accounts(root: Path, now: datetime) -> set[str]:
+    """Keep billing evidence beyond the spawn window using the existing terminal index."""
+    failed: dict[str, datetime] = {}
+    for path, record in iter_terminal_status_records(
+        root, statuses=frozenset({"failed", "rate_limited"}), include_archive=True,
+        match_metadata=lambda _, agent, provider, label, *_rest: agent == "claude" and label in CLAUDE_API_KEY_ACCOUNT_LABELS,
+    ):
+        at = pool_selector.timestamp(record.get("finished_at") or record.get("started_at"))
+        if at and at <= now and _credit_failure(record, path):
+            label = record["claude_account"]
+            failed[label] = max(failed.get(label, at), at)
+    if not failed:
+        return set()
+
+    # An estimate of spend is not a balance reading. Only the matching pool's
+    # confirmed positive reading can clear a refusal without a successful run.
+    try:
+        pools = pool_selector.read_policy().pools
+    except (OSError, KeyError, TypeError, ValueError):
+        pools = ()
+    for pool in pools:
+        if pool.kind == "api" and pool.agent == "claude" and pool.account is not None and pool.account in failed:
+            at = pool_selector.timestamp(pool.last_operator_reading_at)
+            if (pool.operator_reading_confirmed and (pool.last_operator_reading or 0) > 0 and at
+                    and failed[pool.account] < at <= now):
+                del failed[pool.account]
+
+    for path, stat in iter_task_record_stats(root, include_archive=True):
+        if not failed:
+            break
+        if stat and stat.st_mtime < min(failed.values()).timestamp():
+            continue
+        try:
+            task = read_cached_task_record(path, tasks_dir=root, retain=False)
+        except (OSError, ValueError):
+            continue
+        if (not task or task.get("agent") != "claude" or task.get("status") != "done"
+                or task.get("never_started_reason") or task.get("provider_terminal_failure")
+                or type(task.get("returncode")) is not int or task["returncode"] != 0):
+            continue
+        label = task.get("claude_account")
+        at = pool_selector.timestamp(task.get("finished_at") or task.get("started_at"))
+        if isinstance(label, str) and label in failed and at and failed[label] < at <= now:
+            del failed[label]
+    return set(failed)
+
+
 def _formal_review_streak(tasks: list[dict[str, Any]], *, agy_gemini_only: bool = False) -> int | None:
     """Consecutive failed formal reviews, newest first."""
     failures = 0
@@ -302,6 +366,8 @@ def scan_lane_health(
             if directory == tasks_path or directory.exists():
                 with os.scandir(directory):
                     pass
+        for exhausted_label in exhausted_claude_accounts(tasks_path, now):
+            health_data[f"claude:{exhausted_label}"] = {"healthy": False, "reason": "credit_exhausted"}
         for entry, listed in iter_task_record_stats(tasks_path, include_archive=True):
 
             try:
@@ -334,6 +400,10 @@ def scan_lane_health(
 
                 agent_norm = normalize_agent_name(agent)
                 if not agent_norm:
+                    continue
+                if _credit_failure(record, entry) or (
+                    agent_norm == "claude" and record.get("refusal_reason") == "credit_exhausted"
+                ):
                     continue
 
                 # Save parsed datetime to avoid parsing it again during sorting

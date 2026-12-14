@@ -670,6 +670,7 @@ _MAX_REFUSAL_ERROR_CHARS = 500
 
 
 class RefusalStage(StrEnum):
+    DISPATCH_ACCOUNT = "dispatch_account"
     DISPATCH_CAPACITY = "dispatch_capacity"
     DISPATCH_BOUNDARY = "dispatch_boundary"
     WORKER_BOUNDARY = "worker_boundary"
@@ -691,6 +692,7 @@ class RefusalReason(StrEnum):
     retryable: bool
     message: str
 
+    CREDIT_EXHAUSTED = ("credit_exhausted", RefusalStage.DISPATCH_ACCOUNT, False, "Restore credit on the selected account.")
     RELEASE_PAUSED = ("release_paused", RefusalStage.DISPATCH_CAPACITY, True, "Wait for the release pause to lift.")
     TURN_CHILD_CAP = ("turn_child_cap", RefusalStage.DISPATCH_CAPACITY, True, "Wait for a live child slot to free up.")
     TURN_CHILD_CAP_UNKNOWN = ("turn_child_cap_unknown", RefusalStage.DISPATCH_CAPACITY, False, "Restore the turn's live child count or capacity settings.")
@@ -765,6 +767,8 @@ class RefusalReason(StrEnum):
 
     @property
     def bucket(self) -> StartRefusal:
+        if self.stage is RefusalStage.DISPATCH_ACCOUNT:
+            return StartRefusal.ACCOUNT
         if self.stage is RefusalStage.DISPATCH_CAPACITY:
             return StartRefusal.CAPACITY
         if self.stage in {RefusalStage.DISPATCH_BOUNDARY, RefusalStage.WORKER_BOUNDARY, RefusalStage.REVIEW_BOUNDARY}:

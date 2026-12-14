@@ -780,6 +780,8 @@ def select_account(payload: Mapping[str, Any], *, account: ClaudeAccount) -> tup
                 **(shared if isinstance(shared, Mapping) else {}),
                 **{key: review_health[key] for key in FORMAL_REVIEW_HEALTH_FIELDS if key in review_health},
             }
+            if review_health.get("reason") == "credit_exhausted":
+                view["health"].update(healthy=False, reason="credit_exhausted", last_error="credit_exhausted")
         evidence = {
             "label": account.label,
             "meter": f"claude_accounts.{row_key}",
