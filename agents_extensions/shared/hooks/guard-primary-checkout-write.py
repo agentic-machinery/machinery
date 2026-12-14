@@ -1776,11 +1776,13 @@ class _AwkOutput(ShellWord):
 
 # Only a complete integer destination at a statement boundary counts. In
 # ``print (index(...) > 0)`` the closing parenthesis belongs to the comparison.
-# A slash at an operand boundary starts a regexp (which can contain '#').
+# A slash at an operand boundary or directly after gawk's @ starts a regexp
+# (which can contain '#' or text that looks like an output statement).
 # After a value, division must leave the following output operator visible.
 _AWK_OUTPUT = re.compile(
     r'"(?:\\.|[^"\\])*"|#[^\n]*'
-    r'|(?:^|(?<=[~,(=!&|{};?:<>*%^\[$])|(?<=\bprint)|(?<![+-])[+-])[ \t]*'
+    r'|(?:@|(?:^|(?<=[~,(=!&|{};?:<>*%^\[$])|(?<![+-])[+-]'
+    r'|(?<=\bprint)|(?<=\breturn)|(?<=\bcase))[ \t]*)'
     r'/(?:\\.|[^/\\\n\[]|\[(?:\\.|[^\]\\\n])*\])*/'  # A slash inside [/#] is literal.
     r'|(?P<print>\bprintf?\b)|(?P<end>[;{}\n])'
     r'|>>?[ \t]*(?P<number>[0-9]+)[ \t]*(?=[;}\n#]|$)',
