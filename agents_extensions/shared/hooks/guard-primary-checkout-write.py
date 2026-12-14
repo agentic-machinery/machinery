@@ -1778,12 +1778,14 @@ class _AwkOutput(ShellWord):
 # ``print (index(...) > 0)`` the closing parenthesis belongs to the comparison.
 # A slash at an operand boundary or directly after gawk's @ starts a regexp
 # (which can contain '#' or text that looks like an output statement).
-# After a value, division must leave the following output operator visible.
+# Require the label's colon for case: in other awk dialects case can be a
+# variable, and division must leave the output operator visible.
 _AWK_OUTPUT = re.compile(
     r'"(?:\\.|[^"\\])*"|#[^\n]*'
     r'|(?:@|(?:^|(?<=[~,(=!&|{};?:<>*%^\[$])|(?<![+-])[+-]'
-    r'|(?<=\bprint)|(?<=\breturn)|(?<=\bcase))[ \t]*)'
+    r'|(?<=\bprint)|(?<=\breturn)|(?<=[;{}:\n])[ \t]*(?P<label>case))[ \t]*)'
     r'/(?:\\.|[^/\\\n\[]|\[(?:\\.|[^\]\\\n])*\])*/'  # A slash inside [/#] is literal.
+    r'(?(label)(?=[ \t]*:))'
     r'|(?P<print>\bprintf?\b)|(?P<end>[;{}\n])'
     r'|>>?[ \t]*(?P<number>[0-9]+)[ \t]*(?=[;}\n#]|$)',
     re.MULTILINE,
