@@ -1776,9 +1776,12 @@ class _AwkOutput(ShellWord):
 
 # Only a complete integer destination at a statement boundary counts. In
 # ``print (index(...) > 0)`` the closing parenthesis belongs to the comparison.
-# Consume strings, comments and regexp literals before looking for statements.
+# A slash at an operand boundary starts a regexp (which can contain '#').
+# After a value, division must leave the following output operator visible.
 _AWK_OUTPUT = re.compile(
-    r'"(?:\\.|[^"\\])*"|#[^\n]*|(?:^|[~,(=]|(?<=\bprint))[ \t]*/(?:\\.|[^/\\\n])*/'
+    r'"(?:\\.|[^"\\])*"|#[^\n]*'
+    r'|(?:^|(?<=[~,(=!&|{};?:<>*%^\[$])|(?<=\bprint)|(?<![+-])[+-])[ \t]*'
+    r'/(?:\\.|[^/\\\n\[]|\[(?:\\.|[^\]\\\n])*\])*/'  # A slash inside [/#] is literal.
     r'|(?P<print>\bprintf?\b)|(?P<end>[;{}\n])'
     r'|>>?[ \t]*(?P<number>[0-9]+)[ \t]*(?=[;}\n#]|$)',
     re.MULTILINE,
@@ -1791,8 +1794,10 @@ def _awk_numeric_targets(args: list[str]) -> list[str]:
     words = iter(args)
     external = False
     for arg in words:
-        if arg in {"-F", "-v", "-W", "--field-separator", "--assign"}:
+        if arg in {"-F", "-v", "-W", "-i", "-l", "--field-separator", "--assign", "--include", "--load"}:
             next(words, None)
+        elif arg.startswith(("-E", "--exec=")) or arg == "--exec":
+            break  # gawk reads a script file and ends option processing.
         elif arg in {"-e", "--source"}:
             programs.append(next(words, ""))
         elif arg.startswith(("-e", "--source=")):
