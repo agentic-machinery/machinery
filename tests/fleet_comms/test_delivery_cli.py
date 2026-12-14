@@ -5,14 +5,17 @@ from __future__ import annotations
 import hashlib
 import io
 import json
-import os
 import subprocess
 import sys
+from pathlib import Path
 
 import pytest
 
+from lu_machinery import state_paths
+from lu_machinery.fleet_comms import cli
 from lu_machinery.fleet_comms.authority import AuthorityService, AuthorityServiceError
 from lu_machinery.fleet_comms.cli import EXIT_ERROR, EXIT_NOT_FOUND, EXIT_OK, main
+from tests.host_context.conftest import host_layout as host_layout
 
 pytestmark = pytest.mark.usefixtures("placeholder_seats_registered")
 SUPERVISORY_INBOX = "supervisor:epic:9999"
@@ -74,6 +77,59 @@ def invoke(capsys, *args, expected=EXIT_OK):
     payload = json.loads(output.out)
     assert payload["content_included"] is False
     return payload
+
+
+def test_lost_wake_on_restart_with_already_queued_delivery(plane, capsys, monkeypatch):
+    message = publish(plane)
+    monkeypatch.setattr(cli, "sleep", lambda _: pytest.fail("wait slept past queued mail"))
+    result = invoke(capsys, "wait", "--recipient", "codex", "--timeout", "60")
+    assert result["result"] == "pending"
+    assert result["ids"] == [message.message_id]
+    assert result["count"] == 1
+    assert invoke(capsys, "status", message.delivery_ids[0])["state"] == "queued"
+
+
+def test_lost_wake_when_mail_arrives_during_wait(plane, capsys, monkeypatch):
+    with AuthorityService(root=plane):
+        pass
+    published = []
+
+    def deliver(seconds):
+        assert 0 < seconds <= 1 and not published
+        published.append(publish(plane))
+
+    monkeypatch.setattr(cli, "sleep", deliver)
+    result = invoke(capsys, "wait", "--recipient", "codex", "--timeout", "60")
+    assert result["result"] == "pending"
+    assert result["ids"] == [published[0].message_id]
+
+
+def test_lost_wake_timeout_ignores_other_inboxes_and_bounds_final_sleep(plane, capsys, monkeypatch):
+    publish(plane, recipient="other")
+    ticks = iter([0.0, 0.0, 1.0, 1.25])
+    sleeps = []
+    monkeypatch.setattr(cli, "monotonic", lambda: next(ticks))
+    monkeypatch.setattr(cli, "sleep", sleeps.append)
+    result = invoke(capsys, "wait", "--recipient", "codex", "--timeout", "1.25")
+    assert result["result"] == "timeout"
+    assert result["count"] == 0
+    assert sleeps == [1.0, 0.25]
+
+
+def test_lost_wake_unavailable_store_cannot_look_like_timeout(plane, capsys):
+    result = invoke(capsys, "wait", "--recipient", "codex", "--timeout", "0", expected=EXIT_ERROR)
+    assert result["result"] == "unknown"
+    assert result["reason"] == "pending_delivery_store_unavailable"
+    assert result["count"] is None
+    assert not plane.exists()
+
+
+@pytest.mark.parametrize("timeout", ["-1", "nan", "inf"])
+def test_invalid_timeout_cannot_leave_wait_unbounded(plane, capsys, timeout):
+    with pytest.raises(SystemExit) as exc:
+        main(["deliveries", "wait", "--recipient", "codex", "--timeout", timeout])
+    assert exc.value.code == cli.EXIT_USAGE
+    assert "finite and non-negative" in capsys.readouterr().err
 
 
 def claim(capsys, *, worker="seat-1", recipient="codex", expected=EXIT_OK):
@@ -336,7 +392,7 @@ def test_delivery_storage_error_does_not_leak_path(tmp_path, capsys):
     assert "private-path-sentinel" not in json.dumps(result)
 
 
-@pytest.mark.parametrize("operation", [None, "claim", "status", "consume", "ack"])
+@pytest.mark.parametrize("operation", [None, "wait", "claim", "status", "consume", "ack"])
 def test_delivery_cli_help(operation):
     args = [sys.executable, "-m", "lu_machinery.fleet_comms", "deliveries"]
     if operation:
@@ -351,11 +407,19 @@ def test_delivery_cli_help(operation):
     assert result.stderr == ""
 
 
-def test_delivery_cli_subprocess_claim_ack_and_usage(plane):
+def test_delivery_cli_subprocess_claim_ack_and_usage(plane, host_layout):
+    """A child reading its host's default inbox instead of --root loses the fixture's wake."""
     # The child runs the real roster, where only a registered name (not a placeholder seat) is claimable.
     message = publish(plane, recipient="claude-cto")
     command = [sys.executable, "-m", "lu_machinery.fleet_comms", "deliveries"]
-    env = {**os.environ, "FLEET_COMMS_ROOT": str(plane.parent / "wrong-root")}
+    alternate = state_paths.fleet_comms_dir(Path(host_layout.data["state_root"]))
+    env = {**host_layout.env, "FLEET_COMMS_ROOT": str(alternate)}
+    result = subprocess.run(
+        [*command, "wait", "--recipient", "claude-cto", "--timeout", "0", "--root", str(plane)],
+        env=env, capture_output=True, text=True, check=False, timeout=30,
+    )
+    assert result.returncode == EXIT_OK
+    assert json.loads(result.stdout)["ids"] == [message.message_id]
     result = subprocess.run(
         [*command, "claim", "--recipient", "claude-cto", "--worker-id", "seat-1", "--root", str(plane)],
         env=env, capture_output=True, text=True, check=False, timeout=30,
@@ -371,7 +435,7 @@ def test_delivery_cli_subprocess_claim_ack_and_usage(plane):
     assert json.loads(result.stdout)["state"] == "acknowledged"
     for operation, args in (("claim", []), ("ack", [message.delivery_ids[0]]),
                             ("consume", fenced("consume", delivery)[1:])):
-        result = subprocess.run([*command, operation, *args], capture_output=True, text=True, check=False, timeout=30)
+        result = subprocess.run([*command, operation, *args], env=env, capture_output=True, text=True, check=False, timeout=30)
         assert result.returncode == 2
         assert "required" in result.stderr
 

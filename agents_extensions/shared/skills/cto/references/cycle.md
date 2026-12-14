@@ -40,10 +40,20 @@ and active commands from injected wake or exit input. Leave restarts to the keep
    ([PR body](../../full-send/references/pr-body.md#agent-facing-capabilities)), order the
    owning lane to add it.
 1. **Inbox.** Follow [startup](startup.md#4-identity-and-inbox) at cycle start, before dispatch,
-   after workers settle and before handoff. Arm a wake when the `claude-cto` pending count goes
-   above zero (`fleet_comms deliveries pending --recipient claude-cto`) as well as settle
-   wakes. Apply [turn continuity](#turn-continuity) before relying on a wake. Check
-   delivery consumption and re-arm the wake. A worker question waits at most one cycle. Use the
+   after workers settle and before handoff. Keep worker settle wakes armed. Once drained,
+   use a bounded wait up to the next due timer (60 seconds here).
+
+   ```bash
+   "$LEARN_UKRAINIAN_PYTHON" -I -m lu_machinery.fleet_comms deliveries wait --recipient claude-cto --timeout 60
+   ```
+
+   On `result: pending`, [drain](recipes.md#drain-ordinary-deliveries) immediately.
+   On `result: timeout`, run due work and check the inbox again. Re-arm after each cycle.
+   The wait checks durable state on every start and includes running deliveries.
+   If nothing can be claimed despite pending mail, reconcile the lease or hold before
+   re-arming to avoid a spin. On nonzero exit or unknown output, report the reason
+   and restore the probe before relying on it. Follow [turn continuity](#turn-continuity)
+   for the wake path. A worker question waits at most one cycle. Use the
    [inbox recipe](recipes.md#inbox-scope-and-worker-questions) to check prior orders before
    answering and inspect dead letters and failures.
 2. **Usage.** Read every catalog pool, including unused ones. Use the scorecard or the manual

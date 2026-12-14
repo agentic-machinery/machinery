@@ -128,9 +128,10 @@ def test_plane_status_cli_root_flag(tmp_path: Path, monkeypatch: pytest.MonkeyPa
         for action in required:
             if action.option_strings:
                 argv.append(action.option_strings[0])
-            argv.append("1" if action.type is int else "fixture")
+            argv.append("1" if action.type is int or action.dest == "timeout" else "fixture")
         entrypoints.append((argv, parser.get_default("func").__name__))
-    assert len(entrypoints) == 31
+    assert len(entrypoints) == 32
+    assert any(argv[:2] == ["deliveries", "wait"] for argv, _ in entrypoints)
     for argv, handler_name in entrypoints:
         handler = Mock(side_effect=AssertionError("unsafe root reached command handler"))
         with monkeypatch.context() as guard:

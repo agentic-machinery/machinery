@@ -23,6 +23,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import os
 import re
 import shlex
@@ -32,6 +33,7 @@ from collections.abc import Iterator
 from contextlib import contextmanager
 from dataclasses import asdict
 from pathlib import Path
+from time import monotonic, sleep
 from typing import Any
 
 if __package__ in (None, ""):  # run as a file: put the repository root on sys.path
@@ -737,6 +739,30 @@ def _through_broker(verb: str, payload: dict[str, Any]) -> int:
     return EXIT_OK if reply["returncode"] == 0 else EXIT_ERROR
 
 
+def _wait_timeout(value: str) -> float:
+    seconds = float(value)
+    if not math.isfinite(seconds) or seconds < 0:
+        raise argparse.ArgumentTypeError("timeout must be finite and non-negative")
+    return seconds
+
+
+def _wait_for_delivery(recipient: str, root: Path | None, timeout: float) -> dict[str, Any]:
+    """Check durable state even at startup and on the final deadline probe."""
+    from lu_machinery.fleet_comms.authority import pending_delivery_snapshot
+
+    deadline = monotonic() + timeout
+    while True:
+        snapshot = pending_delivery_snapshot(recipient, root=root)
+        if snapshot["probe"] != "ok":
+            return {**snapshot, "result": "unknown"}
+        if snapshot["count"]:
+            return {**snapshot, "result": "pending"}
+        remaining = deadline - monotonic()
+        if remaining <= 0:
+            return {**snapshot, "result": "timeout"}
+        sleep(min(1.0, remaining))
+
+
 def cmd_deliveries(args: argparse.Namespace) -> int:
     """Expose fenced delivery operations; read and receive return bodies to the lease holder."""
     from lu_machinery.control_plane.storage import ControlPlaneError
@@ -746,6 +772,10 @@ def cmd_deliveries(args: argparse.Namespace) -> int:
     broker = os.environ.get("LU_WRITE_BOUNDARY_BROKER")
     if broker and (args.root is not None or args.deliveries_command not in {"receive", "ack"}):
         raise FleetCommsCliError("read-only workers may only receive and ack their own deliveries without --root")
+    if args.deliveries_command == "wait":
+        payload = _wait_for_delivery(args.recipient, _authority_root(args), args.timeout)
+        sys.stdout.write(_json_dump(payload))
+        return EXIT_OK if payload["probe"] == "ok" else EXIT_ERROR
     if args.deliveries_command == "pending":
         from lu_machinery.fleet_comms.authority import pending_delivery_snapshot
 
@@ -854,7 +884,7 @@ def cmd_deliveries(args: argparse.Namespace) -> int:
 
 def _add_deliveries_parser(sub: Any) -> None:
     description = (
-        "Claim, receive, inspect, read, consume, and acknowledge durable authority deliveries.\n"
+        "Wait for, claim, receive, inspect, read, consume, and acknowledge durable authority deliveries.\n"
         "Use for seat delivery processing; legacy inbox/wake receipts are not authority proof."
     )
     epilog = (
@@ -887,7 +917,7 @@ def _add_deliveries_parser(sub: Any) -> None:
         "  then expires the old rows left as expired_by_cleanup, which recent-failure windows do not\n"
         "  count. Rows stay, and an unread body stays ineligible for retention deletion. Each batch\n"
         "  sends one summary notification. Claims also expire deliveries to a settled task.\n"
-        "  These commands open the authority store, initializing/migrating it if necessary.\n"
+        "  Pending and wait are read-only. Other commands can initialize or migrate the store.\n"
         "  Inside a write boundary only receive and ack run, through the launcher's broker, for the\n"
         "  task's own deliveries (recipient and worker id are the task id).\n"
         "Exit codes: 0 = success, including an empty claim or receive,\n"
@@ -895,7 +925,7 @@ def _add_deliveries_parser(sub: Any) -> None:
         "  2 = usage error, 3 = operation refused or storage error. Claim and receive refuse with 3\n"
         "  any recipient deliveries pending classifies as not drained (recipient_not_registered or\n"
         "  recipient_settled) without opening the store or claiming, reclaiming or expiring rows.\n"
-        f"Related: {_PACKAGE}.authority.AuthorityService; channels publish; plane-status."
+        f"Related: {_PACKAGE}.authority.AuthorityService; channel publish; plane-status."
     )
     deliveries = sub.add_parser(
         "deliveries", help="Process fenced authority deliveries (read/receive include bodies)",
@@ -912,6 +942,25 @@ def _add_deliveries_parser(sub: Any) -> None:
     pending.add_argument("--recipient", required=True, help="Exact recipient identity")
     pending.add_argument("--limit", type=int, default=5, help="Maximum IDs to return (1-500, default: 5)")
     pending.set_defaults(func=cmd_deliveries)
+    wait = operations.add_parser(
+        "wait", help="Wait for pending mail or a timeout without claiming deliveries",
+        description=(
+            "Check the durable inbox immediately, then once per second until mail is pending or time runs out.\n"
+            "Use after draining or on restart. Use receive to read a body."
+        ),
+        epilog=(
+            "Examples:\n"
+            f"  <project python> -I -m {_PACKAGE} deliveries wait --recipient claude-cto --timeout 60\n"
+            "Outputs: read-only JSON with result, pending count and up to five message IDs.\n"
+            "Exit codes: 0 pending or timeout, 2 usage error, 3 unknown with reason or operation refused.\n"
+            "Related: deliveries pending, deliveries receive."
+        ),
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+    )
+    wait.add_argument("--root", help="Absolute authority directory (default: configured Fleet store)")
+    wait.add_argument("--recipient", required=True, help="Exact recipient identity, e.g. claude-cto")
+    wait.add_argument("--timeout", type=_wait_timeout, required=True, help="Seconds to wait, e.g. 60 (0 probes once)")
+    wait.set_defaults(func=cmd_deliveries)
     for name, summary in (
         ("claim", "Lease the next eligible delivery for a recipient"),
         ("receive", "Claim and read a reply, recovering your existing lease if present"),
