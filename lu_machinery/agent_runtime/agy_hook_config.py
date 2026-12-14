@@ -185,6 +185,9 @@ def run_native_hook(mode: str) -> int:
             # Re-enter once on the admitted release, including its policy and shell resources.
             python = pinned["LU_PYTHON"]
             try:
+                # The dispatcher checked this absolute interpreter at admission. Its digest-bound
+                # projection is verified above. Only a registered mode varies in the isolated argv.
+                # nosemgrep: python.lang.security.audit.dangerous-os-exec-audit
                 os.execve(python, [python, "-I", "-B", "-m", "lu_machinery.agent_runtime.agy_hook_config",
                                    "--run-hook", mode], pinned)
             except OSError:
