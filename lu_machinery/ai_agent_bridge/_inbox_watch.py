@@ -333,9 +333,11 @@ def verify_keeper_acceptance(request: SupervisoryRequest, provider_pid: int) -> 
     if not isinstance(context, HostContext) or verb not in context.private_tools:
         raise ValueError("CTO_ROLLOVER_VERIFIER_UNAVAILABLE")
     try:
+        # Pin the executable independently of argv. No Fleet value selects a program.
         result = subprocess.run(
-            [str(context.private_tools[verb].path), verb, "--delivery-id", request.delivery_id,
+            ["cto-handoff-verify", verb, "--delivery-id", request.delivery_id,
              "--cto-receipt", request.cto_receipt, "--provider-pid", str(provider_pid)],
+            executable=context.private_tools[verb].path,
             stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
             timeout=_CTO_VERIFY_SECONDS, check=False,
         )
@@ -460,11 +462,13 @@ def run_live_supervisory_watcher(*, interval_seconds: float = DEFAULT_POLL_INTER
     supervisor = SessionSupervisor(None, repo_root=product_root(), remote=RemoteEpicClient())
     with AuthorityService() as service:
         require_supervisory_api(service)
-        delay = interval_seconds
+        delay = interval_seconds if os.environ.get("LC_CTO_HANDOFF_HELD") == "1" else 0.0
+        backoff = interval_seconds
         outage = False
-        if os.environ.get("LC_CTO_HANDOFF_HELD") == "1":
-            time.sleep(interval_seconds)
         while True:
+            if delay:
+                time.sleep(delay)
+            delay = interval_seconds
             try:
                 request = consume_supervisory_event(
                     service, supervisor, lease, restart_preflight=preflight_supervisory_successor,
@@ -478,8 +482,8 @@ def run_live_supervisory_watcher(*, interval_seconds: float = DEFAULT_POLL_INTER
                         flush=True,
                     )
                     outage = True
-                time.sleep(delay)
-                delay = min(delay * 2, _MONITOR_BACKOFF_MAX_SECONDS)
+                delay = backoff
+                backoff = min(backoff * 2, _MONITOR_BACKOFF_MAX_SECONDS)
                 continue
             except (RuntimeError, ValueError, sqlite3.Error, OSError):
                 # The ordinary watcher error path stops its provider. Never turn
@@ -490,23 +494,20 @@ def run_live_supervisory_watcher(*, interval_seconds: float = DEFAULT_POLL_INTER
                 ).action != "cto-handoff":
                     raise
                 print("inbox watcher: CTO_ROLLOVER_AUTHORITY_UNVERIFIED", file=sys.stderr, flush=True)
-                time.sleep(interval_seconds)
                 continue
             if request is MONITOR_NOT_CONTACTED:
                 # Idle. Monitor was not called, so this is not a recovery.
-                time.sleep(interval_seconds)
                 continue
             if outage:
                 print("inbox watcher: Monitor API recovered", file=sys.stderr, flush=True)
                 outage = False
-            delay = interval_seconds
+            backoff = interval_seconds
             if isinstance(request, SupervisoryRequest):
                 if request.action == "cto-handoff":
                     print(f"cto-handoff:{request.delivery_id}:{request.fence_token}", flush=True)
                 else:
                     print(request.delivery_id, flush=True)
                 return SUPERVISORY_RESTART_EXIT
-            time.sleep(interval_seconds)
 
 
 def run_supervisory_wake_watcher(agent: str, provider: str, epic: str, *, interval_seconds: float, once: bool) -> int:

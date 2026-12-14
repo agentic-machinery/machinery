@@ -741,3 +741,32 @@ def test_directed_exit_reaps_without_generic_replay(cto_predecessor, source, tar
     assert case.remote.stream(stream)["lease"]["state"] == "released"
     assert case.service.supervisory_delivery_status(did) == "acted_on"
     assert th.load_state(case.root / case.prepared["state_file"])["replacement"]["status"] == "pending_start"
+
+
+def test_delayed_acceptance_cannot_outlive_the_handoff_note(cto_predecessor, tmp_path):
+    """A note changed while the verifier was running must hold even with an exact positive reply."""
+    import selectors
+
+    verifier = tmp_path / "changing-note"
+    verifier.write_text(
+        f"#!{sys.executable}\nimport json, sys\nfrom pathlib import Path\n"
+        "note = Path('note')\nrecord = json.loads(note.read_text())\n"
+        "record['statement'] += 'Changed during verification\\n'\nnote.write_text(json.dumps(record))\n"
+        "print(json.dumps(dict(accepted=True, delivery_id=sys.argv[3], cto_receipt=sys.argv[5],"
+        " provider_pid=int(sys.argv[7]))))\n"
+    )
+    verifier.chmod(0o700)
+    case = cto_predecessor("codex", "codex", verifier=verifier)
+    stream = case.lease.stream_id
+    did, = case.service.enqueue_supervisory_request(
+        sender="cto-keeper", recipient=f"supervisor:{stream}", correlation_id="delay", idempotency_key="delay",
+        body=json.dumps(dict(schema="supervisory-wake.v1", action="cto-handoff", generation=1,
+                             stream_id=stream, cto_receipt=case.receipt)),
+    ).delivery_ids
+    with selectors.DefaultSelector() as selector:
+        selector.register(case.proc.stderr, selectors.EVENT_READ)
+        assert selector.select(timeout=35), "launcher never reported a hold"
+        assert "CTO_ROLLOVER_NOTE_CHANGED" in case.proc.stderr.readline()
+    assert case.proc.poll() is None and not (case.root / "stopped").exists()
+    assert case.service.supervisory_delivery_status(did) == "live_driver_consumed"
+    assert case.remote.stream(stream)["lease"]["state"] == "active"
