@@ -24,7 +24,7 @@ from lu_machinery.orchestration import task_lifecycle as tl
 from lu_machinery.orchestration.fleet_repos import FleetRepoError, repository_slugs
 from lu_machinery.orchestration.task_record_store import ARCHIVE_DIR_NAME, task_record_path
 from lu_machinery.orchestration.worktree_claims import RELEASED_TASK_STATUSES
-from lu_machinery.review.repair_round import RepairRefused, required_workflows
+from lu_machinery.review.repair_round import WORKFLOW_PATH, RepairRefused, _registry_entry, required_workflows
 
 
 class ObservationRefusal(tl.LifecycleError):
@@ -741,28 +741,96 @@ def _execution_succeeded(
         return False
 
 
-def closeout_workflows(repository: str, queued: bool) -> tuple[str, ...]:
-    """Only queue closeout requires a single merge-group workflow."""
+def _conditional_applies(pull: Mapping[str, Any], pr: Mapping[str, Any], workflow: str) -> bool:
+    """Prove the PR paths and the unchanged trigger from immutable Git objects, including on replay."""
+    import yaml
+
+    from lu_machinery.orchestration.preparation_evidence import UniqueKeyLoader
+
+    root = _REPOSITORY_ROOT.get() or Path.cwd()
+    head, base, merged = pull["head"]["sha"], pull["base"].get("sha"), pull["merge_commit_sha"]
+    files = pr.get("files")
+    # A rename contributes both old and new paths to the observation.
+    changed = pull.get("changed_files")
+    if (not isinstance(base, str) or not re.fullmatch(r"[0-9a-f]{40}", base)
+            or not isinstance(files, list) or not all(isinstance(p, str) and p for p in files)
+            or type(changed) is not int or not 0 < changed <= len(files)):
+        raise ObservationRefusal("CLOSEOUT_CONDITIONAL_PATHS_UNKNOWN")
+    try:
+        # The PR base can advance. Also compare the fork point and the actual landing parent.
+        parent = merged + "^1"
+        fork = tl._run_git(root, ["merge-base", "--all", parent, head])
+        if not re.fullmatch(r"[0-9a-f]{40}", fork):
+            raise ValueError
+        revisions = (fork, base, head, parent, merged)
+        blobs = tl._run_git(root, ["rev-parse", *(f"{rev}:{workflow}" for rev in revisions)]).splitlines()
+        if len(blobs) != len(revisions) or len(set(blobs)) != 1 or not re.fullmatch(r"[0-9a-f]{40}", blobs[0]):
+            raise ValueError
+        paths = tl._run_git(root, ["diff", "--no-renames", "--name-only", "-z", fork, head, "--"])
+        if not paths.endswith("\0") or set(paths[:-1].split("\0")) != set(files):
+            raise ValueError
+        text = tl._run_git(root, ["cat-file", "blob", blobs[0]])
+        data = yaml.load(text, Loader=UniqueKeyLoader)
+        # SafeLoader resolves an unquoted YAML 1.1 'on' as True.
+        if ("on" in data) == (True in data):
+            raise ValueError
+        trigger = data["on" if "on" in data else True]["pull_request"]
+        if set(trigger) - {"paths", "branches"} or ("branches" in trigger and trigger["branches"] != [pull["base"]["ref"]]):
+            raise ValueError
+        patterns = trigger["paths"]
+        if not isinstance(patterns, list) or not patterns:
+            raise ValueError
+        for pattern in patterns:
+            if (not isinstance(pattern, str) or not re.fullmatch(r"[\w.-]+(?:/[\w.-]+)*(?:/\*\*)?", pattern)
+                    or any(part in {".", ".."} for part in pattern.split("/"))):
+                raise ValueError
+    except (OSError, KeyError, TypeError, ValueError, RecursionError, yaml.YAMLError, tl.LifecycleError):
+        raise ObservationRefusal("CLOSEOUT_CONDITIONAL_PATHS_UNKNOWN") from None
+    return any(path.startswith(pattern[:-2]) if pattern.endswith("/**") else path == pattern
+               for pattern in patterns for path in files)
+
+
+def closeout_workflows(repository: str, queued: bool) -> tuple[dict[str, str], dict[str, str], str | None]:
+    """Return workflow events, required status producers and any path-filtered PR workflow."""
     if type(queued) is not bool:
         raise ObservationRefusal("CLOSEOUT_QUEUE_MODE_UNKNOWN")
     try:
         workflows = required_workflows(repository)
+        entry = None if queued else _registry_entry(repository)
     except RepairRefused as exc:
         raise ObservationRefusal("CLOSEOUT_REQUIRED_WORKFLOW_UNKNOWN") from exc
     if queued and len(workflows) != 1:
         raise ObservationRefusal("CLOSEOUT_REQUIRED_WORKFLOWS_UNSUPPORTED")
-    return workflows
+    events = dict.fromkeys(workflows, "merge_group" if queued else "pull_request")
+    if not entry or "direct_checks" not in entry[1]:
+        return events, {}, None
+    rules = entry[1]["direct_checks"]
+    try:
+        code, target, conditional = rules["pull_request"], rules["pull_request_target"], rules["conditional"]
+        if (set(rules) != {"pull_request", "pull_request_target", "conditional"}
+                or not isinstance(code, dict) or not code or not isinstance(target, dict) or not target
+                or code.keys() & target.keys() or conditional not in events or conditional in code.values()
+                or set(code.values()) | {conditional} != set(events)
+                or any(not isinstance(name, str) or not name.strip() for name in (*code, *target))
+                or any(not isinstance(path, str) or not WORKFLOW_PATH.fullmatch(path) or path in events
+                       for path in target.values())):
+            raise ValueError
+    except (TypeError, KeyError, ValueError):
+        raise ObservationRefusal("CLOSEOUT_REQUIRED_WORKFLOW_UNKNOWN") from None
+    events.update(dict.fromkeys(target.values(), "pull_request_target"))
+    return events, code | target, conditional
 
 
 def _verify_run(run: Mapping[str, Any], pull: Mapping[str, Any], *, repository: str, workflow: str,
-                queued: bool, sha: str) -> None:
+                event: str, sha: str) -> None:
+    queued = event == "merge_group"
     base_ref, pr_number, merged_at = pull["base"]["ref"], pull["number"], pull["merged_at"]
     run_id, attempt = run.get("id"), run.get("run_attempt")
     if (
         type(run_id) is not int or type(attempt) is not int or min(run_id, attempt) < 1
         or not isinstance(run.get("repository"), Mapping)
         or not _same_repository_slug(run["repository"].get("full_name"), repository)
-        or run.get("event") != ("merge_group" if queued else "pull_request") or run.get("head_sha") != sha
+        or run.get("event") != event or run.get("head_sha") != sha
         or not _matches_repository_url(run.get("html_url"), repository, f"actions/runs/{run_id}")
         or run.get("path") != workflow
         or (queued and not re.fullmatch(
@@ -789,9 +857,33 @@ def _verify_run(run: Mapping[str, Any], pull: Mapping[str, Any], *, repository: 
             raise ObservationRefusal("CLOSEOUT_PR_RUN_MISMATCH")
 
 
-def _verify_pr_checks(pr: Mapping[str, Any], required: list[dict[str, Any]], runs: dict[int, Mapping[str, Any]]) -> None:
+def _verify_pr_checks(pr: Mapping[str, Any], required: list[dict[str, Any]], runs: dict[int, Mapping[str, Any]],
+                      check_runs: list[dict[str, Any]] | None) -> None:
     """Match both ways so neither a stale green job nor a namesake from another workflow can count."""
-    named, _ = group_collapsed_by_name(pr["checks"])
+    named, _ = group_collapsed_by_name([dict(item) for item in pr["checks"]])
+    if check_runs is not None:
+        # The PR projection can lack IDs. Require an independent exact job and
+        # suite binding before filling those gaps, and reject any contradiction.
+        if (len(check_runs) != len(required)
+                or {row.get("id") for row in check_runs} != {job["id"] for job in required}):
+            raise ObservationRefusal("CLOSEOUT_PR_CHECK_MISMATCH")
+        for job in required:
+            run = runs[job["run_id"]]
+            row = next(item for item in check_runs if item["id"] == job["id"])
+            matches = [c for c in named.get(job["name"], []) if c.get("url") == job["html_url"]]
+            if (len(matches) != 1 or row.get("head_sha") != pr["head_sha"] or row.get("name") != job["name"]
+                    or row.get("details_url") != job["html_url"] or row.get("status") != "completed"
+                    or row.get("conclusion") != "success" or type(row.get("id")) is not int
+                    or type(row.get("app_id")) is not int or row["app_id"] != 15368 or row.get("app_slug") != "github-actions"
+                    or type(run.get("check_suite_id")) is not int or run["check_suite_id"] < 1
+                    or type(row.get("suite_id")) is not int or row["suite_id"] != run["check_suite_id"]):
+                raise ObservationRefusal(f"CLOSEOUT_PR_CHECK_MISMATCH: {job['name']}")
+            match = matches[0]
+            identity = {"workflowId": run["workflow_id"], "appSlug": "github-actions", "appId": 15368}
+            if (any(key in match and match[key] != value for key, value in identity.items())
+                    or ("workflowName" in match and match["workflowName"] != run.get("name"))):
+                raise ObservationRefusal(f"CLOSEOUT_PR_CHECK_MISMATCH: {job['name']}")
+            match.update(identity)
     for name in {job["name"] for job in required}:
         checks = named.get(name, [])
         expected = {(runs[job["run_id"]]["workflow_id"], job["html_url"]) for job in required if job["name"] == name}
@@ -813,6 +905,7 @@ def merged_run_evidence(
     pull: Mapping[str, Any],
     run: Mapping[str, Any] | None = None,
     pr_runs: list[Mapping[str, Any]] | None = None,
+    check_runs: list[dict[str, Any]] | None = None,
     queue_enabled: bool | None = None,
     jobs: list[dict[str, Any]],
     now: str,
@@ -854,7 +947,15 @@ def merged_run_evidence(
     if queued and (pr_runs is not None or queue_enabled is not None):
         raise ObservationRefusal("CLOSEOUT_MERGE_RUN_MISMATCH")
     runs = [run] if run is not None else pr_runs
-    workflows = closeout_workflows(repository, queued)
+    workflows, producers, conditional = closeout_workflows(repository, queued)
+    if bool(producers) != (check_runs is not None):
+        raise ObservationRefusal("CLOSEOUT_PR_CHECK_MISMATCH")
+    if conditional:
+        applies = _conditional_applies(pull, observed_pr, conditional)
+        if not any(row.get("path") == conditional for row in runs or []):
+            if applies:
+                raise ObservationRefusal(f"CLOSEOUT_MERGE_RUN_MISSING: pull_request {conditional}")
+            del workflows[conditional]
     sha = merge if queued else head
     if not runs or len(runs) != len(workflows):
         raise ObservationRefusal("CLOSEOUT_MERGE_RUN_MISMATCH")
@@ -862,7 +963,7 @@ def merged_run_evidence(
                        or pull["head"].get("ref") != observed_pr.get("head_branch")):
         raise ObservationRefusal("CLOSEOUT_MERGED_PR_MISMATCH")
     for run, workflow in zip(runs, workflows, strict=True):
-        _verify_run(run, pull, repository=repository, workflow=workflow, queued=queued, sha=sha)
+        _verify_run(run, pull, repository=repository, workflow=workflow, event=workflows[workflow], sha=sha)
     by_id = {run["id"]: run for run in runs}
     if len(by_id) != len(runs) or (not queued and len({run["workflow_id"] for run in runs}) != len(runs)):
         raise ObservationRefusal("CLOSEOUT_MERGE_RUN_MISMATCH")
@@ -881,16 +982,19 @@ def merged_run_evidence(
     if {row["id"] for row in job_runs.values()} != by_id.keys():
         raise ObservationRefusal("CLOSEOUT_JOBS_INCOMPLETE")
     required_jobs = []
-    for name in updated["required_checks"]:
+    for name in dict.fromkeys([*updated["required_checks"], *producers]):
         required = [job for job in jobs if job.get("name") == name]
+        if name in producers and (len(required) != 1 or job_runs[required[0]["id"]]["path"] != producers[name]):
+            raise ObservationRefusal(f"CLOSEOUT_REQUIRED_CHECK_NOT_EXECUTED: {name}")
         if not required or not all(
             _execution_succeeded(job, merged_at=merged_at, not_before=job_runs[job["id"]]["run_started_at"])
             for job in required
         ):
-            raise ObservationRefusal("CLOSEOUT_REQUIRED_CHECK_NOT_EXECUTED")
+            detail = f": {name}" if producers else ""
+            raise ObservationRefusal(f"CLOSEOUT_REQUIRED_CHECK_NOT_EXECUTED{detail}")
         required_jobs.extend(required)
     if not queued:
-        _verify_pr_checks(observed_pr, required_jobs, by_id)
+        _verify_pr_checks(observed_pr, required_jobs, by_id, check_runs)
     run_refs = [{"run_id": row["id"], "run_attempt": row["run_attempt"], "run_url": row["html_url"]} for row in runs]
     run_details = run_refs[0] if queued else {"runs": run_refs}
     ci_url = runs[0]["html_url"] if queued else pull["html_url"]
@@ -915,7 +1019,9 @@ def merged_run_evidence(
         for snapshot, row in zip(snapshots, runs, strict=True):
             snapshot.update(workflow_id=row["workflow_id"], head_repository={"full_name": row["head_repository"]["full_name"]},
                             pull_requests=[{"number": ref["number"]} for ref in row["pull_requests"]])
-    execution = {
+            if producers:
+                snapshot.update(check_suite_id=row.get("check_suite_id"), name=row.get("name"))
+    execution: dict[str, Any] = {
         "pull": {
             **{key: pull.get(key) for key in (
                 "number", "html_url", "state", "merged", "merge_commit_sha", "merged_at", "created_at",
@@ -928,6 +1034,10 @@ def merged_run_evidence(
             "started_at", "completed_at", "steps",
         )} for job in jobs],
     }
+    if producers:
+        execution["pull"]["base"]["sha"] = pull["base"]["sha"]
+        execution["pull"]["changed_files"] = pull["changed_files"]
+        execution["check_runs"] = check_runs
     execution_sha256 = tl.digest(execution)
     github = observation["github"]
     if queued:
@@ -956,7 +1066,7 @@ def merged_run_evidence(
             names = record["details"].get("step_names")
             # Evidence recorded before a transfer names the other baked slug of the same job URL.
             matching = [
-                job for job in jobs
+                job for job in jobs if job_runs[job["id"]]["event"] != "pull_request_target"
                 if _matches_repository_url(record["url"], repository, f"actions/runs/{job['run_id']}/job/{job['id']}")
             ]
             if (not isinstance(names, list) or not names or not all(isinstance(name, str) and name for name in names)
@@ -1068,7 +1178,7 @@ def validated_merged_criteria(ledger: Mapping[str, Any], observation: Mapping[st
         _, verified = merged_run_evidence(
             ledger, deepcopy(observation), pull=execution["pull"],
             run=execution.get("run"), pr_runs=execution.get("runs"), queue_enabled=execution.get("queue_enabled"),
-            jobs=execution["jobs"], now=observation["observed_at"],
+            jobs=execution["jobs"], check_runs=execution.get("check_runs"), now=observation["observed_at"],
         )
         fields = ("run_id", "run_attempt", "run_url") if queued else ("runs",)
         for key in ("repository", "issue", "pr", "head_sha", "merge_sha", *fields):
