@@ -6,6 +6,7 @@ import importlib.metadata
 import json
 import re
 import subprocess
+from datetime import UTC, datetime
 
 import pytest
 from fastapi.testclient import TestClient
@@ -14,6 +15,7 @@ from lu_machinery.api import work_router
 from lu_machinery.api.main import app
 from lu_machinery.common.repo_root import machinery_path
 from lu_machinery.orchestration import fleet_repos
+from lu_machinery.work import sources_public
 
 
 def _node(script: str) -> None:
@@ -36,14 +38,23 @@ def _page_script(page: str, *, until: str = "\nrunner.start();") -> str:
 
 @pytest.mark.parametrize("source_status", ["ok", "degraded", "unavailable"])
 def test_next_empty_queue_preserves_source_completeness(monkeypatch, source_status):
+    now = datetime(2026, 9, 4, tzinfo=UTC)
+    monkeypatch.setattr(sources_public, "_utc_now", lambda: now)
+    complete = source_status == "ok"
+    issue_section = {
+        "status": "ok" if complete else "timeout",
+        "count": 0,
+        "observed_at": now.isoformat() if complete else None,
+        "age_s": 0.0 if complete else None,
+    }
     source = {
         "source_id": "public-monitor",
         "status": source_status,
-        "sections": {"issues": {"status": "ok" if source_status == "ok" else "timeout", "count": 0}},
+        "sections": {"issues": issue_section},
     }
     denominator = {
         "issues_open": 0,
-        "omissions": [] if source_status == "ok" else [{"class": "issues", "reason": "timeout"}],
+        "omissions": [] if complete else [{"class": "issues", "reason": "timeout", "count": 0}],
     }
     payload = {
         "items": [],
@@ -56,7 +67,9 @@ def test_next_empty_queue_preserves_source_completeness(monkeypatch, source_stat
     response = TestClient(app).get("/api/work/v1/next?stream=infra-harness")
     assert response.status_code == 200
     assert response.json()["queue"] == []
-    assert response.json()["sources"] == [source]
+    served_issues = {**issue_section, "age_s": 1.0 if complete else None}
+    assert response.json()["sources"] == [{**source, "sections": {"issues": served_issues}}]
+    assert issue_section["age_s"] == (0.0 if complete else None)
     assert response.json()["denominator"] == denominator
 
 

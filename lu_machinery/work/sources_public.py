@@ -279,31 +279,51 @@ def _run_gh(args: list[str], timeout_s: float = SECTION_TIMEOUT_S) -> tuple[int,
 
 
 def _fetch_open_issues_rest(repo: str, limit: int) -> SectionResult:
-    """Conditional REST issue list. Errors are not cached as a successful section."""
+    """Conditional REST issue list with the age of its oldest page evidence."""
+    started_at = _utc_now()
     try:
         payload = github_rest.list_open_issues(repo, limit=limit, timeout=SECTION_TIMEOUT_S)
     except github_rest.GitHubRestTimeout:
-        return SectionResult("issues", "timeout", reason="gh_issue_list_timeout")
+        return SectionResult("issues", "timeout", reason="gh_issue_list_timeout", age_s=None, observed_at=None)
     except github_rest.GitHubRestError as exc:
-        return SectionResult("issues", "unavailable", reason=str(exc)[:200])
+        return SectionResult("issues", "unavailable", reason=str(exc)[:200], age_s=None, observed_at=None)
     if not isinstance(payload, list):
-        return SectionResult("issues", "degraded", reason="gh_issue_list_not_list")
+        return SectionResult("issues", "degraded", reason="gh_issue_list_not_list", age_s=None, observed_at=None)
     truncated = bool(getattr(payload, "truncated", False))
+    stale = bool(getattr(payload, "stale", False))
+    finished_at = _utc_now()
+    observed_at = min(started_at, finished_at - timedelta(seconds=getattr(payload, "age_seconds", 0)))
     return SectionResult(
         "issues",
-        "stale"
-        if getattr(payload, "stale", False) or any(row.get("stale") for row in payload if isinstance(row, dict))
-        else "truncated"
-        if truncated
-        else "ok",
-        age_s=max(
-            getattr(payload, "age_seconds", 0),
-            max((row.get("age_seconds", 0) for row in payload if isinstance(row, dict)), default=0),
-        ),
+        "stale" if stale else "truncated" if truncated else "ok",
+        reason="gh_issue_snapshot_stale" if stale else None,
+        observed_at=observed_at.isoformat(),
+        age_s=(finished_at - observed_at).total_seconds(),
         payload=payload,
         count=len(payload),
         truncated=truncated,
     )
+
+
+def _refresh_issue_snapshot(repo: str) -> SectionResult:
+    """Share in-flight work across filtered projections and keep last settled rows on failure."""
+    from lu_machinery.api.state_helpers import cache_get, cache_get_or_compute
+
+    # Like the PR snapshot, this is public GitHub evidence for the admitted
+    # repository. It contains no local projection or lane data.
+    key = f"work:v1:issue-snapshot:{repo}"
+
+    def refresh() -> SectionResult:
+        previous = cast(SectionResult | None, cache_get(key, float("inf")))
+        current = _fetch_open_issues_rest(repo, GH_ENUM_LIMIT)
+        if current.status in {"ok", "truncated"} or previous is None or previous.observed_at is None:
+            return current
+        return replace(
+            previous, status="stale", reason=current.reason,
+            age_s=work_observation_age(previous.observed_at),
+        )
+
+    return cache_get_or_compute(key, 0.0, refresh, force=True)
 
 
 class _PRSnapshot:
@@ -541,19 +561,21 @@ def fetch_open_issues(
         SECTION_TIMEOUT_S,
     )
     if code == 124:
-        return SectionResult("issues", "timeout", reason="gh_issue_list_timeout")
+        return SectionResult("issues", "timeout", reason="gh_issue_list_timeout", age_s=None, observed_at=None)
     if code != 0:
         return SectionResult(
             "issues",
             "unavailable",
             reason=(stderr.strip() or "gh_issue_list_failed")[:200],
+            age_s=None,
+            observed_at=None,
         )
     try:
         payload = json_depth.loads(stdout or "[]", max_depth=512)
     except json.JSONDecodeError as exc:
-        return SectionResult("issues", "degraded", reason=f"invalid_gh_json:{exc}")
+        return SectionResult("issues", "degraded", reason=f"invalid_gh_json:{exc}", age_s=None, observed_at=None)
     if not isinstance(payload, list):
-        return SectionResult("issues", "degraded", reason="gh_issue_list_not_list")
+        return SectionResult("issues", "degraded", reason="gh_issue_list_not_list", age_s=None, observed_at=None)
     truncated = len(payload) >= limit
     return SectionResult(
         "issues",
@@ -1275,7 +1297,9 @@ def collect_public_sections(
     """Collect all public sections with independent typed degradation."""
     repo = admit_public_repository_id(repository_id)
     jobs: dict[tuple[str, ...], Callable[[], SectionResult | tuple[SectionResult, SectionResult]]] = {
-        ("issues",): lambda: fetch_open_issues(repo, runner=gh_runner),
+        ("issues",): lambda: (
+            _refresh_issue_snapshot(repo) if gh_runner is None else fetch_open_issues(repo, runner=gh_runner)
+        ),
         ("prs",): lambda: fetch_open_prs(repo, runner=gh_runner),
         ("prs_merged",): lambda: fetch_merged_prs(repo, runner=gh_runner),
         ("streams",): lambda: fetch_streams_projection(loader=streams_loader),
@@ -1296,11 +1320,12 @@ def collect_public_sections(
                 result = future.result()
             except Exception as exc:
                 for name in futures[future]:
-                    results[name] = SectionResult(
+                    failed = SectionResult(
                         name,
                         "timeout" if "timeout" in type(exc).__name__.lower() else "unavailable",
                         reason=f"{name}_collect_error:{type(exc).__name__}",
                     )
+                    results[name] = replace(failed, age_s=None, observed_at=None) if name == "issues" else failed
             else:
                 sections = (result,) if isinstance(result, SectionResult) else result
                 results.update((section.name, section) for section in sections)
