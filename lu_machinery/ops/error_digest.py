@@ -67,6 +67,7 @@ _IPV6 = re.compile(r"(?<![\w:])(?:\[[0-9a-fA-F:.]+(?:%[\w.-]+)?\](?::\d+)?"
 _PATH = re.compile(r"""(?<![\w/])(?:~[\w\ue000-\ue009.-]*)?/[^\s<>"'`]+""")
 _NUMBER = re.compile(r"(?<!\w)[+-]?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?")
 _REASON = re.compile(r"[A-Za-z][A-Za-z0-9_-]{0,63}")
+_MCP_PHASE = re.compile(r"[a-z][a-z/_-]{0,63}")
 _SLOW_REQUEST_LOG = " [WARNING] lu_machinery.api.resilience: slow_api_request "
 _SLOW_REQUEST_FIELDS = ("method=", "path=", "status=", "duration_ms=", "planned_wait_ms=", "source=")
 _ROUTE_TEMPLATE = re.compile(r"/(?!/)(?:[A-Za-z0-9._~/-]|\{[A-Za-z_]\w*(?::[A-Za-z_]\w*)?\})*", re.ASCII)
@@ -294,13 +295,14 @@ class Digest:
         self.workers: dict[tuple[str, str], Counter[str]] = {}
         self.withheld = 0
 
-    def add(self, source: str, group: tuple[str, ...], severity: str, message: str, *, literal: bool = False) -> None:
+    def add(self, source: str, group: tuple[str, ...], severity: str, message: str, *, literal: bool = False,
+            count: int = 1) -> None:
         template = message
         if not literal:
             template = normalise(message, self.task_ids, self.agent_names)
         template, withheld = _safe_text(template)
         self.withheld += int(withheld)
-        self.kinds[source, group, severity, template] += 1
+        self.kinds[source, group, severity, template] += count
 
     def collect_journal(self, start: datetime, end: datetime, deadline: float) -> int:
         first, stop = _micros(start), _micros(end)
@@ -406,6 +408,20 @@ class Digest:
                 reason = reason if _REASON.fullmatch(reason) else "untyped"
                 counts["error"] += 1
                 self.add("task", group, "error", f"task/{status}/{reason}", literal=True)
+            failures = record.get("mcp_failures", [])
+            for failure in failures if isinstance(failures, list) else [None]:
+                server, phase, number = (
+                    failure.get(key) if isinstance(failure, dict) else None for key in ("server", "phase", "count")
+                )
+                if not (isinstance(server, str) and server and isinstance(phase, str) and _MCP_PHASE.fullmatch(phase)
+                        and type(number) is int and number > 0):
+                    counts["error"] += 1
+                    self.add("digest", group, "error", "digest/unreadable-record/invalid-mcp-failure", literal=True)
+                    continue
+                severity = "warning" if status == "done" else "error"
+                counts[severity] += number
+                # The server name is the group, so each MCP server's failures get one owner and one count.
+                self.add("mcp", (_safe_text(server)[0],), severity, f"mcp/{phase}", literal=True, count=number)
             try:
                 for _ in provider_error_events(record):
                     severity = "warning" if status == "done" else "error"

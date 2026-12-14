@@ -635,3 +635,45 @@ def test_published_rows_preserve_boundaries_between_scanned_fields(journal, dest
     assert "egress: refused (opsec_scan)" in parts[1]
     assert "new application failure" in _journal_body(parts)
     assert list(destinations("fleet").values()) == [proposal]
+
+
+def test_mcp_failures_group_by_server_name_not_anonymous_transport(journal):
+    """Defect class: an MCP client failure counted without its server name has no owner (#2466).
+
+    Kinds must be grouped by the recorded server name, one count per server and phase; a malformed
+    entry is reported as unreadable rather than counted under a guessed server.
+    """
+    journal()
+    start, end = digest._window(digest.date.fromisoformat(_DAY))
+    finished = "2025-02-01T12:00:00Z"
+
+    def record(task_id, status, failures):
+        return {"task_id": task_id, "agent": "codex", "model": "fixture-model", "status": status,
+                "finished_at": finished, "mcp_failures": failures}
+
+    def failure(server, phase, count=1):
+        return {"server": server, "phase": phase, "attribution": "sole_configured_server", "count": count}
+
+    records = [
+        record("mcp-a", "failed", [failure("sources", "transport", 2), failure("sources", "resources/list")]),
+        record("mcp-b", "done", [failure("sources", "transport"), failure("wikipedia", "initialize")]),
+        record("mcp-c", "failed", [failure("sources", "transport")]),
+        record("mcp-d", "done", [{"phase": "transport", "count": 1}, failure("sources", "Bad Phase"),
+                                 failure("sources", "transport", 0), failure("sources", "transport", True)]),
+        record("mcp-e", "done", "sources"),
+    ]
+    report = digest.Digest(records)
+    assert report.collect_tasks(records, start, end) == 5
+    kinds = {(kind["source"], tuple(kind["group"]), kind["severity"], kind["template"]): kind["count"]
+             for kind in report.report(digest.date.fromisoformat(_DAY), 0, 5)["kinds"]}
+    unreadable = ("digest", ("codex", "fixture-model"), "error", "digest/unreadable-record/invalid-mcp-failure")
+    assert kinds == {
+        ("mcp", ("sources",), "error", "mcp/transport"): 3,
+        ("mcp", ("sources",), "error", "mcp/resources/list"): 1,
+        ("mcp", ("sources",), "warning", "mcp/transport"): 1,
+        ("mcp", ("wikipedia",), "warning", "mcp/initialize"): 1,
+        ("task", ("codex", "fixture-model"), "error", "task/failed/untyped"): 2,
+        unreadable: 5,
+    }
+    workers = report.report(digest.date.fromisoformat(_DAY), 0, 5)["tasks"]["workers"]
+    assert workers == [{"agent": "codex", "model": "fixture-model", "error": 11, "warning": 2}]

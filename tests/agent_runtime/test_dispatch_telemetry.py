@@ -2,23 +2,32 @@
 
 from __future__ import annotations
 
+import json
 import logging
+import time
 from pathlib import Path
+from typing import Any
 from unittest.mock import MagicMock, patch
+
 import pytest
+
+from lu_machinery.agent_runtime import tool_config as release_tool_config
+from lu_machinery.agent_runtime import tool_config as tool_config_mod
+from lu_machinery.agent_runtime import tool_config as wiki_tool_config_mod
 from lu_machinery.agent_runtime.adapters.base import InvocationPlan
 from lu_machinery.agent_runtime.result import ParseResult
-from lu_machinery.agent_runtime.runner import invoke
-from lu_machinery.agent_runtime.telemetry import _reset_version_cache_for_tests, resolve_dispatch_start_telemetry, resolve_invocation_telemetry
-import json
-import time
-from typing import Any
-from lu_machinery.agent_runtime import tool_config as release_tool_config
-from lu_machinery.agent_runtime import tool_config as wiki_tool_config_mod
-from lu_machinery.agent_runtime import tool_config as tool_config_mod
-from lu_machinery.agent_runtime.runner import _McpRuntimeObserver
-from tests.helpers.codex_exec_stream import command as command, item_started as item_started, jsonl as jsonl, mcp_call as mcp_call
+from lu_machinery.agent_runtime.runner import _McpRuntimeObserver, invoke
+from lu_machinery.agent_runtime.telemetry import (
+    _reset_version_cache_for_tests,
+    resolve_dispatch_start_telemetry,
+    resolve_invocation_telemetry,
+)
+from tests.helpers.codex_exec_stream import command as command
+from tests.helpers.codex_exec_stream import item_started as item_started
+from tests.helpers.codex_exec_stream import jsonl as jsonl
+from tests.helpers.codex_exec_stream import mcp_call as mcp_call
 from tests.helpers.product_tree import configured_roots as configured_roots
+
 
 @pytest.fixture(autouse=True)
 def _isolate_version_cache():
@@ -780,3 +789,111 @@ def test_mcp_runtime_observer_ignores_forged_mcp_text_on_stdout() -> None:
     observer.finalize()
 
     assert events == []
+
+
+# Codex's own stderr lines for MCP client failures, as dispatched workers logged them (#2466).
+_CODEX_MCP_TRANSPORT = (
+    "2026-12-09T18:50:15.123456Z ERROR rmcp::transport::worker: worker quit with fatal: Transport channel closed, "
+    'when Client(HttpRequest(HttpRequest("http/request failed: error sending request for url '
+    '(http://127.0.0.1:8766/mcp)")))'
+)
+_CODEX_MCP_ROUTER = (
+    "2026-12-09T16:19:19.910111Z ERROR codex_core::tools::router: error={phase} failed: failed to get client: "
+    "MCP startup failed: handshaking with MCP server failed: connection closed: initialize response"
+)
+_CODEX_MCP_STARTUP = (
+    '2026-12-09T10:30:09.142243Z  WARN codex_mcp_startup: MCP server unavailable server_name="wikipedia" '
+    'reason="startup still pending; omitted from this turn"'
+)
+
+
+def test_codex_stderr_mcp_failures_name_server_and_phase() -> None:
+    """Defect class: a Codex MCP start or transport failure parsed without its server or phase (#2466).
+
+    Only Codex's own log lines count: the same words inside another line or on stdout are not a failure.
+    """
+    from lu_machinery.dispatcher.providers import codex
+
+    stderr = "\n".join([
+        _CODEX_MCP_TRANSPORT,
+        _CODEX_MCP_TRANSPORT.replace("18:50:15", "18:51:15"),
+        _CODEX_MCP_ROUTER.format(phase="resources/templates/list"),
+        _CODEX_MCP_ROUTER.format(phase="resources/list"),
+        _CODEX_MCP_STARTUP,
+        "tool output: " + _CODEX_MCP_TRANSPORT,
+        "2026-12-09T18:50:15Z ERROR codex_core::tools::router: error=apply_patch verification failed",
+    ])
+    parsed = codex.parse('{"type":"turn.completed"}\n', stderr, 0, "done")
+
+    assert parsed.mcp_failures == (
+        {"server": "sources", "phase": "resources/list", "attribution": "sole_configured_server", "count": 1},
+        {"server": "sources", "phase": "resources/templates/list", "attribution": "sole_configured_server",
+         "count": 1},
+        {"server": "sources", "phase": "transport", "attribution": "sole_configured_server", "count": 2},
+        {"server": "wikipedia", "phase": "initialize", "attribution": "line", "count": 1},
+    )
+    assert codex.parse(stderr, "", 0, "done").mcp_failures == ()
+
+
+def test_claude_init_failed_mcp_server_is_named_failure() -> None:
+    """Defect class: a Claude worker's failed MCP server start left out of the parsed result (#2466).
+
+    Only ``failed`` counts; a failed entry without a usable name stays visible as ``unknown``/``unnamed``.
+    """
+    from lu_machinery.dispatcher.providers import claude
+
+    init = {"type": "system", "subtype": "init", "mcp_servers": [
+        {"name": "sources", "status": "failed", "source": "dynamic"},
+        {"name": "wikipedia", "status": "connected"},
+        {"name": "dictionary", "status": "pending"},
+        {"name": "bad name\n", "status": "failed"},
+        {"status": "failed"},
+    ]}
+    result = {"type": "result", "subtype": "success", "is_error": False, "result": "done"}
+    stdout = "\n".join(json.dumps(event) for event in (init, result))
+
+    assert claude.parse(stdout, "", 0, None).mcp_failures == (
+        {"server": "sources", "phase": "initialize", "attribution": "line", "count": 1},
+        {"server": "unknown", "phase": "initialize", "attribution": "unnamed", "count": 2},
+    )
+    overloaded = {**result, "is_error": True, "subtype": "error", "api_error_status": 529, "result": "Overloaded"}
+    rate_limited = claude.parse("\n".join(json.dumps(event) for event in (init, overloaded)), "", 0, None)
+    assert rate_limited.rate_limited and rate_limited.mcp_failures[0]["server"] == "sources"
+    assert claude.parse(json.dumps(result), "", 0, None).mcp_failures == ()
+
+
+def test_mcp_failure_settles_one_named_telemetry_event_each(tmp_path: Path, monkeypatch) -> None:
+    """Defect class: a settled task's MCP failure reaches telemetry without server, phase or task id (#2466)."""
+    from lu_machinery.dispatcher import worker
+    from lu_machinery.dispatcher.providers import codex
+
+    monkeypatch.delenv("LU_TELEMETRY_DISABLED", raising=False)
+    monkeypatch.setenv("LU_TELEMETRY_EVENTS_DIR", str(tmp_path))
+    stderr = "\n".join([
+        _CODEX_MCP_TRANSPORT,
+        _CODEX_MCP_STARTUP,
+        'CreateProcess { message: "Rejected(\\"Failed to create unified exec process: fixture (os error 7)\\")" }',
+    ])
+    parsed = codex.parse('{"type":"turn.completed"}\n', stderr, 0, "done")
+    record: dict[str, Any] = {"task_id": "fixture-task", "run_nonce": "fixture-nonce", "agent": "codex"}
+
+    worker._record_provider_findings(record, parsed)
+
+    assert record["codex_exec_rejection_reasons"] == ["exec_launch_failed_os_error_7"]
+    assert record["mcp_failures"] == [
+        {"server": "sources", "phase": "transport", "attribution": "sole_configured_server", "count": 1},
+        {"server": "wikipedia", "phase": "initialize", "attribution": "line", "count": 1},
+    ]
+    events = [json.loads(line) for path in sorted(tmp_path.glob("*.jsonl")) for line in path.read_text().splitlines()]
+    assert [
+        (event["event_type"], event["task_id"], event["run_nonce"], event["agent"], event["server"], event["phase"],
+         event["count"])
+        for event in events
+    ] == [
+        ("mcp_client_failure", "fixture-task", "fixture-nonce", "codex", "sources", "transport", 1),
+        ("mcp_client_failure", "fixture-task", "fixture-nonce", "codex", "wikipedia", "initialize", 1),
+    ]
+
+    clean: dict[str, Any] = {"task_id": "clean-task", "run_nonce": "n", "agent": "codex"}
+    worker._record_provider_findings(clean, codex.parse('{"type":"turn.completed"}\n', "", 0, "done"))
+    assert clean == {"task_id": "clean-task", "run_nonce": "n", "agent": "codex"}
