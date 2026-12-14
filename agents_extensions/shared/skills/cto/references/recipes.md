@@ -64,7 +64,8 @@ Use the [startup probe](startup.md) for the provider you intend to start. Substi
 
 ```bash
 jq -ecs 'select(length == 1) | .[0] |
-  select(.ready == true and (.checks | type == "array" and length > 0) and all(.checks[]; (.code | type == "string") and .ok == true)) |
+  select(.ready == true and (.checks | type == "array" and length > 0)) |
+  select(all(.checks[]; (.code | type == "string" and length > 0) and .ok == true)) |
   {ready,checks:[.checks[] | {code,ok}]}' '<absolute private scratch path>/provider-readiness.json'
 ```
 
@@ -104,14 +105,17 @@ curl -fsS 'http://127.0.0.1:8765/api/journal?since=24h&limit=100' > '<absolute p
 
 ```bash
 jq -ecs 'select(length == 1) | .[0] |
-  select(.availability == "available" and (.status // "ok") == "ok" and .heartbeat != false) |
-  select((.total | type == "number") and (.entries | type == "array")) |
-  select(has("next_offset") and (.next_offset == null or (.next_offset | type == "number"))) |
+  select(.availability == "available") |
+  select(((has("status") | not) or .status == "ok") and ((has("heartbeat") | not) or .heartbeat == true)) |
+  def nonnegative_integer: type == "number" and . >= 0 and . == floor;
+  select((.total | nonnegative_integer) and (.entries | type == "array")) |
+  select(has("next_offset") and (.next_offset == null or (.next_offset | nonnegative_integer))) |
+  select(all(.entries[]; (.id | nonnegative_integer and . > 0) and all(.type,.project; type == "string" and length > 0))) |
   {availability,total,next_offset,entries:[.entries[] | {id,type,project}]}' '<absolute private scratch path>/journal-page.json'
 ```
 
-Treat failed reads, `availability` other than `available`, `status` other than `ok` or
-`heartbeat: false` as unknown. Read the bodies of incidents, daily digests and candidates
+Treat failed reads and `availability` other than `available` as unknown. When present,
+`status` must be `ok` and `heartbeat` must be `true`. Read the bodies of incidents, daily digests and candidates
 for owner promises. Search all saved decision and note bodies for commitments to the owner
 (for example “next”, “for owner review”, or “decisions I need from you”) and open those entries.
 
