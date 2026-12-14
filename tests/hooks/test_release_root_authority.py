@@ -653,7 +653,7 @@ def _run_code_hook(hooks, product, tmp_path, name, binding_env):
     ("pre-tool-use", "PreToolUse"), ("user-prompt-submit", "UserPromptSubmit"),
 ])
 def test_codex_cto_outage_cannot_mask_fencing_or_reuse_past_success(release, product, binding, tmp_path, mode, event):
-    """Transport failure, stale authority and recovery must be distinguished on each fresh hook invocation."""
+    """Distinguish outages from stale authority without leaking inbox status into successful prompts."""
     from lu_machinery.fleet_comms.authority import AuthorityService
     from lu_machinery.orchestration.issue_stream_audit import load_registry
     from lu_machinery.session_streams.hooks import lease_from_environment
@@ -701,11 +701,7 @@ def test_codex_cto_outage_cannot_mask_fencing_or_reuse_past_success(release, pro
             self.end_headers()
             self.wfile.write(response)
 
-    with (
-        HTTPServer(("127.0.0.1", 0), Monitor) as server,
-        socket.socket() as offline,
-        AuthorityService(root=state / "batch_state/fleet-comms/v1"),
-    ):
+    with HTTPServer(("127.0.0.1", 0), Monitor) as server, socket.socket() as offline:
         offline.bind(("127.0.0.1", 0))  # Reserve a port without listening.
         thread = Thread(target=server.serve_forever, daemon=True)
         thread.start()
@@ -741,6 +737,10 @@ def test_codex_cto_outage_cannot_mask_fencing_or_reuse_past_success(release, pro
                 )
                 if status == "timeout":
                     unblock.set()
+                    # The first valid prompt had no inbox store. Recovery has unread mail.
+                    if mode == "user-prompt-submit":
+                        with AuthorityService(root=state / "batch_state/fleet-comms/v1") as inbox:
+                            inbox.publish_message(sender="codex", body="fixture", recipients=("claude-cto",))
                 reads = [] if session == "invalid" or status == "offline" else [("GET", f"/api/epics/v1/{stream}?limit=1")]
                 assert requests == reads, (status, result.stderr)
                 assert capsule.read_text() == original
