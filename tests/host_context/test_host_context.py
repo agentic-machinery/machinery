@@ -1,9 +1,18 @@
 import json
+import os
+import shutil
+import subprocess
+import sys
 from pathlib import Path
 
 import pytest
 
 from lu_machinery import host_context
+from lu_machinery.agent_runtime.agy_hook_config import native_hook_command
+from lu_machinery.dispatcher import runtime_context
+from lu_machinery.dispatcher.types import TaskSpec
+from tests.helpers import current_sol
+from tests.helpers.product_tree import configured_roots as configured_roots
 from tests.host_context.conftest import git
 
 
@@ -132,6 +141,92 @@ def test_interpreter_version_mismatch_refused(host_layout):
     host_layout.data["runtime"]["lu_machinery"] = "99.2.0"
     host_layout.write()
     assert_refused(host_layout.check(), "interpreter_version_mismatch")
+
+
+@pytest.mark.usefixtures("configured_roots")
+def test_codex_worker_hooks_do_not_mix_releases_during_pointer_switch(host_layout, tmp_path, monkeypatch):
+    """A binding update before the venv switch must not strand an admitted worker or admit a mixed pair."""
+    old = host_layout.python.parent.parent
+    new = tmp_path / "next"
+    shutil.copytree(old, new, symlinks=True)
+    (metadata,) = new.glob("lib/*/site-packages/lu_machinery-*.dist-info")
+    metadata.joinpath("METADATA").write_text("Name: lu-machinery\nVersion: 99.2.0\n")
+    metadata.rename(metadata.with_name("lu_machinery-99.2.0.dist-info"))
+    pointer = tmp_path / ".venv"
+    pointer.symlink_to(old)
+    python = pointer / "bin/python"
+    host_layout.data["runtime"]["python"] = str(python)
+    host_layout.data["products"]["public"]["python"] = str(python)
+    host_layout.write()
+    consumer = Path(host_layout.data["repos"]["public"])
+    command = native_hook_command("codex-pre-tool-use", python=python)
+
+    def admit(name):
+        scratch = tmp_path / name
+        scratch.mkdir(mode=0o700)
+        prompt = scratch / "prompt"
+        prompt.write_text("Test the worker hook.")
+        spec = TaskSpec(name, "codex", current_sol(), "high", "workspace-write", consumer, prompt, scratch / "final")
+        env = {
+            **host_layout.env, "HOME": str(tmp_path), "PATH": os.defpath, "TMPDIR": str(scratch),
+            "LU_TASK_SCRATCH": str(scratch), "LU_PYTHON": str(python), "LEARN_UKRAINIAN_PYTHON": str(python),
+            "LEARN_UKRAINIAN_DISPATCH_TASK_ID": name, "LEARN_UKRAINIAN_DISPATCH_AGENT": "codex",
+        }
+        return runtime_context.build(spec, env).env
+
+    def hook(worker, shell):
+        payload = {"tool_name": "Bash", "tool_input": {"command": shell}, "cwd": str(consumer),
+                   "hook_event_name": "PreToolUse", "session_id": "roll"}
+        return subprocess.run(
+            ["/bin/sh", "-c", command], input=json.dumps(payload), env=worker, cwd=consumer,
+            capture_output=True, text=True, timeout=30, check=False,
+        )
+
+    before = admit("before")
+    host_layout.data["runtime"].update(lu_machinery="99.2.0", wheel_sha256="b" * 64)
+    host_layout.write()
+    during = hook(before, "printf safe")
+    assert during.returncode == 0 and not during.stdout, during.stderr
+    with pytest.raises(host_context.HostContextError) as error:
+        admit("during")
+    assert error.value.code == "interpreter_version_mismatch"
+
+    replacement = tmp_path / "replacement"
+    replacement.symlink_to(new)
+    replacement.replace(pointer)
+    for worker, release in ((before, old), (admit("after"), new)):
+        assert worker["LU_PYTHON"] == str(python) and worker["LU_HOST_CONTEXT"] == str(host_layout.file)
+        allowed = hook(worker, "printf safe")
+        assert allowed.returncode == 0 and not allowed.stdout, allowed.stderr
+        denied = hook(worker, "python3 -c 1")
+        assert denied.returncode == 2 and f"{release}/bin/python -c 1" in denied.stderr, denied.stderr
+
+    # Neither a changed host nor a modified private copy may redirect an admitted hook.
+    original = host_layout.data["monitor_url"]
+    host_layout.data["monitor_url"] = "http://127.0.0.1:9"
+    host_layout.write()
+    changed = hook(before, "printf safe")
+    assert changed.returncode == 2 and "[interpreter_binding_mismatch]" in changed.stderr
+    host_layout.data["monitor_url"] = original
+    host_layout.write()
+    # A replacement after the first verification must also be refused by later readers.
+    with monkeypatch.context() as patch:
+        patch.setattr(os, "environ", before)
+        patch.setattr(sys, "executable", str(python))
+        child = host_context.codex_hook_environment()
+    projection = Path(child["LU_HOST_CONTEXT"])
+    data = json.loads(projection.read_bytes())
+    data["monitor_url"] = "http://127.0.0.1:9"
+    projection.write_text(json.dumps(data))
+    tampered = hook(before, "printf safe")
+    assert tampered.returncode == 2 and "[untrusted_context]" in tampered.stderr
+    shell = subprocess.run(
+        [child["LU_PYTHON"], "-I", "-B", "-m", "lu_machinery.host_context", "shell"],
+        cwd=consumer, env=child, capture_output=True, text=True, timeout=30, check=False,
+    )
+    assert shell.returncode == 2 and "[untrusted_context]" in shell.stderr and not shell.stdout
+    with pytest.raises(host_context.HostContextError, match="changed since admission"):
+        host_context.load_config_dir(env=child)
 
 
 def test_legacy_env_disagreeing_with_file_refused(host_layout, tmp_path, monkeypatch):
