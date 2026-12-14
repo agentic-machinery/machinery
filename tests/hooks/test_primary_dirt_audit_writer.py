@@ -6,11 +6,18 @@ Each test is named for the defect class it catches.
 from __future__ import annotations
 
 import importlib.util
+import json
 import os
 import subprocess
 from pathlib import Path
 
+import pytest
+
+from lu_machinery.agent_runtime.agy_hook_config import native_hook_command
 from lu_machinery.guardrails import primary_dirt_audit as audit
+from lu_machinery.hygiene import primary_dirt_cleanup as cleanup
+from tests.host_context.conftest import git
+from tests.host_context.conftest import host_layout as host_layout
 
 _HOOK = Path(__file__).resolve().parents[2] / "agents_extensions/shared/hooks/audit-primary-checkout-dirt.py"
 
@@ -79,3 +86,136 @@ def test_non_configured_main_branch_checkout_is_reported_as_the_protected_primar
     primary_report = hook._report([primary_record], "session")
     assert f"in the protected primary checkout {primary} " in primary_report, primary_report
     assert primary_record.get("configured_primary") is True
+
+
+@pytest.fixture
+def inventory(host_layout, tmp_path):
+    extra = _checkout(tmp_path / "separate")
+    git(extra, "remote", "add", "origin", "https://github.com/kube-dojo/kube-dojo.github.io.git")
+    host_layout.data["repos"]["kube-dojo"] = str(extra)
+    host_layout.write()
+    return host_layout
+
+
+def _native(layout, provider, event, *, cwd=None, session="fixture", invocation=None):
+    workspace = Path(layout.data["cto"]["workspace"])
+    env = {
+        **layout.env, "HOME": str(workspace), "PATH": os.defpath, "TMPDIR": str(workspace),
+        "GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_NOSYSTEM": "1",
+        "LEARN_UKRAINIAN_DISPATCH_TASK_ID": "fixture-task", "LEARN_UKRAINIAN_DISPATCH_AGENT": provider,
+    }
+    if provider == "claude":
+        env["CLAUDE_PROJECT_DIR"] = str(workspace)
+        mode = "claude-audit-hook"
+    else:
+        mode = "codex-pre-tool-use" if event == "PreToolUse" else "codex-post-tool-use"
+    payload = {
+        "tool_name": "Bash", "tool_input": {"command": "true", "workdir": str(cwd or workspace)},
+        "cwd": str(workspace), "hook_event_name": event, "session_id": session, "tool_use_id": "call",
+    }
+    return subprocess.run(
+        ["/bin/sh", "-c", native_hook_command(mode, python=layout.python)],
+        input=json.dumps(payload), cwd=invocation or workspace, env=env,
+        capture_output=True, text=True, timeout=60, check=False,
+    )
+
+
+@pytest.mark.parametrize("provider", ["claude", "codex"])
+def test_standalone_adapter_misses_registered_checkout_or_mislabels_its_writer(inventory, provider):
+    roots = set(inventory.data["repos"].values())
+    state = audit.state_dir(inventory.env)
+    for root in roots:
+        (Path(root) / "existing").write_text("already dirty")
+    pre = _native(inventory, provider, "PreToolUse")
+    assert pre.returncode == 0, pre.stderr
+    snapshot = json.loads(audit.snapshot_path(state, "fixture", "call").read_text())
+    for root in roots:
+        (Path(root) / "new").write_text("fixture")
+    post = _native(inventory, provider, "PostToolUse")
+    assert post.returncode == 2, post.stderr
+    records = [record for _, record in audit.iter_records(state)]
+    assert {record["primary_root"] for record in records} == roots == set(snapshot["roots"])
+    assert len(records) == len(roots)
+    for record in records:
+        assert record["configured_primary"] is True
+        assert (record["session_id"], record["tool_use_id"]) == ("fixture", "call")
+        assert (record["task_id"], record["agent"], record["x_agent"]) == (
+            "fixture-task", provider, f"{provider}/fixture-task",
+        )
+        assert [entry["path"] for entry in record["entries"]] == ["new"]
+
+
+def test_overlapping_calls_and_missing_snapshot_cannot_claim_exclusive_ownership(inventory):
+    root = Path(inventory.data["repos"]["kube-dojo"])
+    state = audit.state_dir(inventory.env)
+    for provider in ("claude", "codex"):
+        pre = _native(inventory, provider, "PreToolUse", cwd=root, session=provider)
+        assert pre.returncode == 0, pre.stderr
+    (root / "shared").write_text("fixture")
+    for provider, event in (("claude", "PostToolUseFailure"), ("codex", "PostToolUse")):
+        post = _native(inventory, provider, event, cwd=root, session=provider)
+        assert post.returncode == 2, post.stderr
+        assert post.stderr.count("PRIMARY CHECKOUT DIRTIED") == 1
+    for provider in ("claude", "codex"):
+        code, result = cleanup.run(state, provider, [], apply=False)
+        assert code == cleanup.EXIT_REFUSED
+        assert [row["outcome"] for row in result["results"]] == ["refused:claimed_by_other_session"]
+
+    missing = _native(inventory, "codex", "PostToolUse", session="missing")
+    # The native command maps any nonzero audit exit to 2.
+    assert missing.returncode == 2 and "pre-call snapshot missing" in missing.stderr
+    code, result = cleanup.run(state, "missing", [], apply=False)
+    assert code == cleanup.EXIT_NO_RECORD and result["error"] == "no_attribution_record"
+    assert (root / "shared").read_text() == "fixture"
+
+
+def test_ordinary_clone_neither_inherits_workspace_coverage_nor_becomes_configured(inventory, tmp_path):
+    clone = _checkout(tmp_path / "clone")
+    state = audit.state_dir(inventory.env)
+    pre = _native(inventory, "codex", "PreToolUse", cwd=clone, invocation=clone)
+    assert pre.returncode == 0, pre.stderr
+    snapshot = json.loads(audit.snapshot_path(state, "fixture", "call").read_text())
+    assert set(snapshot["roots"]) == {str(clone), inventory.data["repos"]["public"]}
+    (clone / "new").write_text("fixture")
+    post = _native(inventory, "codex", "PostToolUse", cwd=clone, invocation=clone)
+    assert post.returncode == 2 and "MAIN-BRANCH CHECKOUT DIRTIED" in post.stderr
+    (_, record), = audit.iter_records(state)
+    assert record["primary_root"] == str(clone) and record["configured_primary"] is False
+
+
+def test_invalidated_registration_does_not_attribute_foreign_dirt_or_mask_valid_root(inventory):
+    extra = Path(inventory.data["repos"]["kube-dojo"])
+    product = Path(inventory.data["repos"]["public"])
+    state = audit.state_dir(inventory.env)
+    pre = _native(inventory, "claude", "PreToolUse")
+    assert pre.returncode == 0, pre.stderr
+    git(extra, "remote", "set-url", "origin", "https://example.invalid/unrelated.git")
+    for root in (extra, product):
+        (root / "new").write_text("fixture")
+    post = _native(inventory, "claude", "PostToolUse")
+    assert post.returncode == 2 and "repo_origin_mismatch" in post.stderr
+    assert "no longer an audited candidate" in post.stderr
+    assert [record["primary_root"] for _, record in audit.iter_records(state)] == [str(product)]
+
+
+def test_worktree_binding_is_not_a_separate_primary_and_unprotected_branches_are_skipped(inventory, tmp_path):
+    extra = Path(inventory.data["repos"]["kube-dojo"])
+    linked = tmp_path / "linked"
+    git(extra, "worktree", "add", "--detach", str(linked))
+    inventory.data["repos"]["hramatka"] = str(linked)
+    inventory.write()
+    git(extra, "switch", "-c", "topic")
+    pre = _native(inventory, "claude", "PreToolUse", cwd=linked)
+    assert pre.returncode == 0 and "repo_not_primary" in pre.stderr
+    snapshot = json.loads(audit.snapshot_path(audit.state_dir(inventory.env), "fixture", "call").read_text())
+    assert set(snapshot["roots"]) == {inventory.data["repos"][key] for key in ("public", "machinery")}
+
+
+def test_missing_configuration_and_invalid_dispatch_identity_remain_unknown(tmp_path):
+    root = _checkout(tmp_path / "primary")
+    record = _attribute(tmp_path / "state", root, {
+        "LU_PRODUCT_ROOT": "relative", audit.DISPATCH_TASK_ENV: "../task", audit.DISPATCH_AGENT_ENV: "?",
+    })
+    assert record["configured_primary"] is None
+    assert record["task_id"] is record["agent"] is None
+    assert record["x_agent"] == ""

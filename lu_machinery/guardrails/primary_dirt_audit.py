@@ -18,16 +18,19 @@ content changed after the record was written.
 
 Each record names the writer: the dispatch task and agent the dispatcher bound
 to the session, when it runs as a dispatch worker. It also says whether the
-dirtied checkout is a configured primary checkout (the configured primary or
-the product's) or another checkout on a protected branch, such as a worker's
-scratch clone.
+dirtied checkout belongs to the validated host inventory or is a separate
+checkout on a protected branch, such as a worker's scratch clone. From the
+standalone CTO workspace both native adapters audit all registered protected
+primaries, even when the tool runs elsewhere. Other sessions audit the tool
+cwd and project (default product if omitted, machinery and product for a
+non-Git project). Linked worktrees resolve to their own primary.
 
 Threat model: this is a safety net for honest-agent mistakes plus attribution.
 A malicious process running as the same user can bypass or falsify it (edit
 the state directory, write between snapshots, or skip the hooks entirely).
 
-Cost: two ``git status --porcelain=v1 -z --untracked-files=all`` runs per shell
-call, with ``GIT_OPTIONAL_LOCKS=0`` so the probe never rewrites the index. When
+Cost: two ``git status --porcelain=v1 -z --untracked-files=all`` runs per protected
+root per shell call, with ``GIT_OPTIONAL_LOCKS=0`` so the probe never rewrites the index. When
 the second run shows new paths, a confirmation run follows once any concurrent
 Git operation in the primary releases its lock (waiting at most
 :data:`SETTLE_TIMEOUT_S`) and replaces it, so a fast-forward by another process
@@ -428,11 +431,14 @@ def finish_call(
     tool_name: str,
     candidates: Iterable[str | Path | None],
     environ: Mapping[str, str] | None = None,
+    configured: frozenset[Path] | None = None,
 ) -> dict:
     """Compare against the pre-call snapshot and write one record per dirtied root.
 
     Returns ``{"records": [...], "unaudited": {root: reason}}``. A record is
-    written only for a root that gained at least one dirty path.
+    written only for a root that gained at least one dirty path. Native hooks
+    pass their validated inventory and resolved candidates. Direct callers
+    without a binding retain the environment-based classification.
     """
     env = os.environ if environ is None else environ
     path = snapshot_path(state, session_id, tool_use_id)
@@ -461,10 +467,13 @@ def finish_call(
     task_id, agent = dispatch_writer(env)
     # The X-Agent trailer the dispatcher asks its workers to write is <agent>/<task id>.
     x_agent = f"{agent}/{task_id}" if task_id and agent else env.get("LU_X_AGENT_TRAILER", "")
-    configured: frozenset[Path] | None = None
-    configured_read = False
+    current_roots = set(candidates) if configured is not None else None
+    configured_read = configured is not None
     for root_text, before in snapshot["roots"].items():
         root = Path(root_text)
+        if current_roots is not None and root not in current_roots:
+            unaudited[root_text] = "pre-call checkout is no longer an audited candidate"
+            continue
         try:
             after = status_entries(root)
         except AuditError as exc:
@@ -514,8 +523,7 @@ def finish_call(
             "command_truncated": truncated,
             "cwd": cwd,
             "primary_root": root_text,
-            # False: a protected-branch checkout that is neither the configured primary nor
-            # the product's (a scratch clone, for example). None: the configuration is unreadable.
+            # False: a separate checkout. None: the configuration is unreadable.
             "configured_primary": None if configured is None else root in configured,
             "snapshot_taken_at": snapshot.get("created_at"),
             "created_at": utc_now(),
