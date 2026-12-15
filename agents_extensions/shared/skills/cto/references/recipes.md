@@ -288,31 +288,50 @@ typed reason. Carry it until a clean run with evidence.
   that the successor carries every change that is not a version pin; a newer release number
   alone does not make a PR a successor.
 
-## Publish orders
+## Render a CTO draft
 
-Use the same file-based preparation in Claude and Codex. For a new order, get
-its timestamp with `date -u +%Y-%m-%dT%H:%M:%SZ`. In a separate tool call, write
-the body as literal text in private session scratch using a file tool or a
-standalone quoted heredoc. Substitute an absolute scratch path before running the
-example. Read back the file and review public text for private details before
-any publish call.
+Use the bound machinery interpreter to render the template immediately before
+an owner message or handoff. Write the free prose in your own words and put
+changing facts in slots. Use `--help` for the slot names and selectors. A selector
+locates the reading, and the live reader supplies the displayed value. For a
+Codex context slot, pass `--codex-rollout` with the exact path from this session's
+verified native binding. For a Claude context slot, use this session's verified
+SessionStart ID and its fresh status-line measurement.
 
 ```bash
-cat > '<absolute private scratch path>/order.txt' <<'EOF'
-<verified UTC time> Review the closeout receipt when it is available.
+/absolute/bound/python -I -m lu_machinery.control_plane.cto_report \
+  > '<absolute private scratch path>/cto-render.json' <<'EOF'
+I checked at {{utc}}. Please review the closeout receipt when it is available.
 EOF
 ```
 
-In a new tool call, invoke the existing helper directly with the literal bound
-interpreter path. Pass the file on standard input for Fleet, or use `--body-file`
-for an authorized issue creation or edit. Keep functions, compound shell prefixes,
-substitution and pipelines out of the invocation. If refused, read the reason and
-retain the draft with the guard enabled.
+Check the renderer's exit status. On exit 3, read the typed reason from
+`cto-render.json`, resolve the reading at its source and render again before
+calling the sender or writer. After exit 0, extract the plain body in a separate
+tool call. Check that this extraction also exits 0.
+
+```bash
+jq -ej 'select(.status == "rendered") | .body | strings' \
+  '<absolute private scratch path>/cto-render.json' > '<absolute private scratch path>/cto-body.txt'
+```
+
+Read back the body before sending. Keep the JSON `evidence` block in private
+session scratch. It records the value and exact command for each slot. Give the
+existing owner sender only `cto-body.txt` or its exact text. If sending was
+delayed, render again before reviewing and sending.
+
+## Publish orders
+
+For an order with live claims, use the [rendered body](#render-a-cto-draft).
+Write a prose-only order as literal text in private scratch. Review public text
+for private details before publishing. Pass only the body on standard input
+for Fleet or with `--body-file` for an authorized issue write. Use the existing
+helper directly with the literal bound interpreter path.
 
 ```bash
 /absolute/bound/python -I -m lu_machinery.fleet_comms channel publish cto - \
   --sender "$LU_INBOX_WORKER" --source cto --recipient '<registered-slot>' \
-  --idempotency-key '<unique-order-key>' < '<absolute private scratch path>/order.txt'
+  --idempotency-key '<unique-order-key>' < '<absolute private scratch path>/cto-body.txt'
 ```
 
 ```bash

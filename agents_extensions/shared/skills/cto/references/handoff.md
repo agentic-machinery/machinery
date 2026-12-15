@@ -16,7 +16,7 @@ a host unit, verify its wake. Preserve the active goal and every hold through th
 
 1. Run a last [cycle](cycle.md) so every number is current. Check that every pool has queued work
    that will outlast the expected gap to the next session. Apply the cycle's queue step to any shortfall.
-2. Timestamp with `date -u +%Y-%m-%dT%H:%MZ`; never type a time.
+2. Put `{{utc}}` and the other live readings in the handoff template.
 3. Update the mistakes ledger ([learning](learning.md)): new entries, status changes and
    recurrence counts.
 4. Reconcile `lu-driver-state render --lane cto` and `lu-driver-state check --lane cto`.
@@ -26,10 +26,13 @@ a host unit, verify its wake. Preserve the active goal and every hold through th
    Reconcile the open owner waits against tracker history and the owner's replies as described
    in [startup](startup.md#2a-read-the-journal-firing-alerts-and-owner-promises). Record each
    answer on its original ask with `owner-wait answer`, then rerun the render and open list.
-5. Add one fresh `handoff_note` after the keeper's request with
-   `lu-driver-state add --lane cto --kind handoff_note`, a unique request alias,
-   an owner and a done condition. Include the details below and read back the
-   full committed item with `show`. Look up the alias before retrying an
+5. After the keeper's request, [render the handoff](recipes.md#render-a-cto-draft)
+   from the template with the details below. Use the rendered plain body as
+   the entire `--statement` for `lu-driver-state add --lane cto --kind handoff_note`.
+   Require a successful render and body extraction before calling the writer.
+   Keep the evidence block in private scratch. Supply a unique request alias,
+   an owner and a done condition. Read back the full committed item with
+   `show`. Look up the alias before retrying an
    uncertain write. Prepare the directed rollover through
    [thread-rollover](../../thread-rollover/references/prepare.md#native-cto-transfer)
    using that exact note ID. Keep the resulting packet receipt outside the note.
@@ -79,13 +82,17 @@ The `handoff_note` contains:
 - Startup: record the keeper's launcher intent and scratch helper path.
 - Watcher IDs and what each watched, so the next session can re-arm them.
 
-Copy each worker's `run_nonce` whole: `dispatch.py wait --run-nonce` compares it exactly, so a
-shortened nonce waits forever.
+Use a task ID and its exact nonce as the selectors for the `task_id`,
+`task_nonce` and `task_status` slots. The renderer verifies both against the
+dispatch status before writing the full nonce for the successor.
 
 Keep `.claude/epics-epic/DRIVER-STATE.md` under 4 KB (`wc -c`). Its only content is pinned
 provider facts needed in every model call and instructions to run
 `lu-driver-state render --lane cto` and `lu-driver-state check --lane cto` first.
 Do not write a markdown handoff block or duplicate tracker state there.
 
-Every line is tool-backed or says NOT CHECKED with its command. Public briefs follow
-core.md P8; private detail stays in the driver-state database or the private infra repository.
+The keeper's verified request supplies its token, generation and destination
+provider for the required envelope lines. Render state, time, context, PR heads
+and dispatch identities through the reading slots. If a slot is refused, resolve
+the reading before writing the note. Public briefs follow core.md P8. Keep
+private detail in the driver-state database or the private infra repository.

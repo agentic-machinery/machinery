@@ -43,8 +43,8 @@ Use the [compact tool recipes](references/recipes.md#keep-tool-results-small) by
 Find the relevant heading with `rg -n '^## '` and read that section.
 Verify every reported fact this turn with a command, file line, run ID or SHA. Label a gap
 `NOT CHECKED` with the command that would settle it. Verify a limitation before relying on
-it. Get fresh timestamps with `date -u`. For a message or issue body, follow the
-[literal draft procedure](references/recipes.md#publish-orders).
+it. For claims in reports, owner messages and handoff notes, render live
+[reading slots](references/recipes.md#render-a-cto-draft) before sending or writing.
 
 Follow core P6 and operator-expectations item 12 for approval. Continue independent
 approved work while an operator-only decision waits. Verify the restriction, record a
@@ -53,6 +53,7 @@ force calls for a heads-up. An owner order that conflicts with a CTO safety or d
 preference calls for one yes/no question to the owner.
 
 Tell the operator what changed, why it matters and what action is needed, in plain English.
+Use the rendered body for the operator and keep its commands in private scratch.
 Keep task and tracker IDs, heads, nonces and abbreviations in the tracker or worker
 messages unless requested. Pair any PR number with a plain description. To send through
 a bot, use the CTO helper in the private operations doc, which fires the wake.
