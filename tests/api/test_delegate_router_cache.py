@@ -452,3 +452,154 @@ def test_directory_only_scan_computes_generation_in_one_pass_without_copying_per
     assert gen2 != generation
     assert gen2 == [state_router._tasks_content_token(tasks_dir)]
     assert set(delegate_router._DIRECTORY_TASK_STATE_CACHE.get(str(tasks_dir), {})) == {str(live_path)}
+
+
+def test_recent_finished_tasks_skips_formatting_discarded_history_and_attaches_project(tmp_path, monkeypatch):
+    """Defect class: scanning and OPSEC-formatting all historical task rows stalls /api/delegate/recent renewal."""
+    monkeypatch.setattr(delegate_router, "_TASK_STATE_CACHE", {})
+    monkeypatch.setattr(delegate_router, "_DIRECTORY_TASK_STATE_CACHE", {})
+    monkeypatch.setattr(delegate_router, "_LAST_TASKS_DIR_STR", "")
+    ctx = fixture_context(tmp_path)
+    tasks_dir = ctx.roots.batch_state_dir / "tasks"
+    tasks_dir.mkdir(parents=True)
+    for i in range(15):
+        (tasks_dir / f"done-{i:02d}.json").write_text(json.dumps({
+            "schema_version": 2,
+            "task_id": f"done-{i:02d}",
+            "agent": "codex",
+            "status": "done",
+            "repository": "machinery",
+            "finished_at": f"2026-12-15T10:{i:02d}:00Z",
+            "updated_at": f"2026-12-15T10:{i:02d}:00Z",
+            "error": "boom" if i < 10 else None,
+        }))
+    for i in range(4):
+        (tasks_dir / f"attn-{i:02d}.json").write_text(json.dumps({
+            "schema_version": 2,
+            "task_id": f"attn-{i:02d}",
+            "agent": "codex",
+            "status": "needs_finalize",
+            "repository": "machinery",
+            "started_at": f"2026-12-15T11:{i:02d}:00Z",
+            "updated_at": f"2026-12-15T11:{i:02d}:00Z",
+            "push_state": "unpushed",
+            "commits_ahead": 1,
+            "error": "needs finalize",
+        }))
+
+    # Warm the task cache once (simulating steady-state periodic refresh over 20k historical files).
+    delegate_router.recent_finished_tasks(limit=3, ctx=ctx)
+
+    formatted_ids: list[str] = []
+    real_obs = delegate_router._task_observations
+
+    def counting_obs(data, *args, **kwargs):
+        formatted_ids.append(str(data.get("task_id")))
+        return real_obs(data, *args, **kwargs)
+
+    monkeypatch.setattr(delegate_router, "_task_observations", counting_obs)
+    result = delegate_router.recent_finished_tasks(limit=3, ctx=ctx)
+    assert result["total"] == 15
+    assert [row["task_id"] for row in result["tasks"]] == ["done-14", "done-13", "done-12"]
+    assert result["needs_attention"]["total"] == 4
+    assert [row["task_id"] for row in result["needs_attention"]["tasks"]] == ["attn-03", "attn-02", "attn-01"]
+    # Warm periodic refresh must format only the top-limit finished/attention rows, never discarded archive rows.
+    assert len(formatted_ids) <= 6
+
+    # HTTP /api/delegate/recent attaches project display names and publishes the 120s freshness bound.
+    app = FastAPI()
+    app.state.ctx = ctx
+    app.include_router(delegate_router.router, prefix="/api/delegate")
+    with TestClient(app) as client:
+        resp = client.get("/api/delegate/recent")
+        assert resp.status_code == 200
+        assert float(resp.headers["X-Snapshot-Stale-After-S"]) == 120.0
+        payload = resp.json()
+        assert payload["total"] == 15
+        assert payload["needs_attention"]["total"] == 4
+        assert all(row["project"] == "machinery" for row in payload["tasks"])
+        assert all(row["repo"] is None for row in payload["tasks"])
+        wait_s = delegate_router.recent_snapshot(ctx).dormant_wait_s
+        assert wait_s is None or wait_s >= 2.0
+
+
+def test_recent_endpoint_withholds_private_and_hidden_repository_local_names(tmp_path, monkeypatch):
+    """Defect class (F1 OPSEC): /api/delegate/recent leaks registered local names of private or hidden repos."""
+    from lu_machinery.api import config as api_config
+
+    monkeypatch.setattr(delegate_router, "_TASK_STATE_CACHE", {})
+    monkeypatch.setattr(delegate_router, "_DIRECTORY_TASK_STATE_CACHE", {})
+    monkeypatch.setattr(delegate_router, "_LAST_TASKS_DIR_STR", "")
+    ctx = fixture_context(tmp_path)
+    tasks_dir = ctx.roots.batch_state_dir / "tasks"
+    tasks_dir.mkdir(parents=True)
+    for task_id, repo_slug in (
+        ("priv-done", "private-vault-repo"),
+        ("hidden-done", "hidden-public-repo"),
+        ("priv-attn", "private-vault-repo"),
+    ):
+        is_attn = task_id.endswith("attn")
+        (tasks_dir / f"{task_id}.json").write_text(json.dumps({
+            "schema_version": 2,
+            "task_id": task_id,
+            "agent": "codex",
+            "status": "needs_finalize" if is_attn else "done",
+            "repository": repo_slug,
+            "started_at": "2026-12-15T10:00:00Z",
+            "finished_at": None if is_attn else "2026-12-15T10:05:00Z",
+            "updated_at": "2026-12-15T10:05:00Z",
+        }))
+
+    fake_catalog = {
+        "priv": delegate_router.FleetRepo(
+            key="priv",
+            github="org/private-vault-repo",
+            local_name="private-vault-repo",
+            role="private",
+            default=False,
+            security_alerts=False,
+            repository_id="org/private-vault-repo",
+            visibility="private",
+        ),
+        "hid": delegate_router.FleetRepo(
+            key="hid",
+            github="org/hidden-public-repo",
+            local_name="hidden-public-repo",
+            role="public",
+            default=False,
+            security_alerts=False,
+            repository_id="org/hidden-public-repo",
+            visibility="public",
+        ),
+    }
+    monkeypatch.setattr(delegate_router, "_fleet_catalog", lambda: fake_catalog)
+    monkeypatch.setattr(
+        api_config,
+        "monitor_projects",
+        lambda: api_config.MonitorProjects(
+            named={},
+            hidden=frozenset({"hid"}),
+            hidden_slugs=frozenset({"org/hidden-public-repo"}),
+            active_slugs=frozenset(),
+            aggregate_keys={},
+            reason=None,
+        ),
+    )
+
+    app = FastAPI()
+    app.state.ctx = ctx
+    app.include_router(delegate_router.router, prefix="/api/delegate")
+    with TestClient(app) as client:
+        resp = client.get("/api/delegate/recent")
+        assert resp.status_code == 200
+        assert "private-vault-repo" not in resp.text
+        assert "hidden-public-repo" not in resp.text
+        payload = resp.json()
+        by_id = {row["task_id"]: row for row in payload["tasks"]}
+        assert by_id["priv-done"]["repo"] is None
+        assert by_id["priv-done"]["project"] == "Private project"
+        assert by_id["hidden-done"]["repo"] is None
+        assert by_id["hidden-done"]["project"] is None
+        attn_by_id = {row["task_id"]: row for row in payload["needs_attention"]["tasks"]}
+        assert attn_by_id["priv-attn"]["repo"] is None
+        assert attn_by_id["priv-attn"]["project"] == "Private project"

@@ -71,7 +71,7 @@ from lu_machinery.guardrails.worktree_containment import (
 )
 from lu_machinery.lib.readonly_sqlite import SQLiteConnection, is_sqlite_connection, open_readonly
 from lu_machinery.orchestration.launcher_aliases import load_launcher_bindings
-from lu_machinery.session_streams.inventory import stream_anchor_id
+from lu_machinery.session_streams.inventory import load_stream_epic_inventory, stream_anchor_id
 from lu_machinery.session_streams.model import STREAM_ID_RE, parse_timestamp
 
 from . import fleet_workers_collect, panel_values
@@ -103,6 +103,10 @@ router = APIRouter(tags=["fleet"])
 # a read gets the last projection with its true age and an older one queues
 # one refresh. Each projection reads the whole plane or task store.
 FACADE_TTL_S = 15.0
+# Per-request live Fleet/Comms panels (seats, deliveries) report age 0.0 on read;
+# a 60 s display bound spans two 30 s page cycles so a healthy live source never
+# flashes red STALE between polls while a stopped source still turns stale in 1 min.
+PANEL_FRESHNESS_BOUND_S = 60.0
 logger = logging.getLogger(__name__)
 
 DEFAULT_PAGE_SIZE = 50
@@ -119,6 +123,7 @@ _DELIVERY_WINDOW_BY = frozenset({"created", "event", "dead_letter"})
 _DELIVERY_KINDS = frozenset({
     "message", "request", "system", "supervisory-request", "delivery-error", "discussion",
     "discussion-root", "discussion-result", "ownership_requeue",
+    "note", "status", "decision", "report", "question", "reply", "handoff", "task",
 })
 
 _BATCH_HEALTH = frozenset({"complete", "healthy", "stalled", "dead", "unknown"})
@@ -1377,8 +1382,51 @@ def _panel_datetime(value: object) -> datetime | None:
         return None
 
 
+def _epic_stream_names(state_root: Path) -> dict[int, str]:
+    try:
+        return {rec.epic_number: rec.stream_name for rec in load_stream_epic_inventory(state_root)}
+    except (OSError, ValueError, RuntimeError):
+        return {}
+
+
+def resolve_safe_comms_actor(
+    raw: object,
+    *,
+    seat_ids: dict[str, str],
+    tasks_dir: Path | None,
+    stream_names: dict[int, str],
+    task_cache: dict[str, bool],
+    allow_session_cto: bool = False,
+    public_recipients: frozenset[str] | None = None,
+) -> str:
+    """Resolve a sender or recipient to a registered seat, stream supervisor, or verified task id."""
+    if not isinstance(raw, str) or not raw:
+        return "other"
+    if allow_session_cto and is_session_cto_recipient(raw):
+        return "cto"
+    if public_recipients is not None and raw in public_recipients:
+        return raw
+    if raw in seat_ids:
+        return seat_ids[raw]
+    if raw.startswith("supervisor:epic:"):
+        tail = raw.removeprefix("supervisor:epic:")
+        if tail.isascii() and tail.isdigit():
+            stream_name = stream_names.get(int(tail))
+            if stream_name:
+                return f"supervisor:{stream_name}"
+    ref = panel_values.task_reference(raw)
+    if ref is not None and tasks_dir is not None:
+        exists = task_cache.get(ref)
+        if exists is None:
+            exists = (tasks_dir / f"{ref}.json").is_file() or (tasks_dir / "archive" / f"{ref}.json").is_file()
+            task_cache[ref] = exists
+        if exists:
+            return ref
+    return "other"
+
+
 def _fleet_panel(payload: dict[str, Any], *, unavailable: bool) -> JSONResponse:
-    headers = panel_values.snapshot_headers(None if unavailable else 0.0, FACADE_TTL_S)
+    headers = panel_values.snapshot_headers(None if unavailable else 0.0, PANEL_FRESHNESS_BOUND_S)
     return JSONResponse(payload, headers=headers)
 
 
@@ -1471,7 +1519,16 @@ def fleet_seats(ctx: MonitorContext = Depends(get_ctx)) -> JSONResponse:
     )
 
 
-def _delivery_item(row: sqlite3.Row, seat_ids: dict[str, str], now: datetime) -> dict[str, Any]:
+def _delivery_item(
+    row: sqlite3.Row,
+    seat_ids: dict[str, str],
+    now: datetime,
+    *,
+    tasks_dir: Path | None = None,
+    stream_names: dict[int, str] | None = None,
+    task_cache: dict[str, bool] | None = None,
+    reconcile_recipient: bool = False,
+) -> dict[str, Any]:
     message_id = row["message_id"]
     sender = row["sender"]
     created = _panel_datetime(row["created_at"])
@@ -1483,10 +1540,31 @@ def _delivery_item(row: sqlite3.Row, seat_ids: dict[str, str], now: datetime) ->
         if isinstance(raw_reason, str) and raw_reason.strip()
         else None
     )
+    streams = stream_names or {}
+    cache = task_cache if task_cache is not None else {}
+    safe_sender = resolve_safe_comms_actor(
+        sender,
+        seat_ids=seat_ids,
+        tasks_dir=tasks_dir,
+        stream_names=streams,
+        task_cache=cache,
+        allow_session_cto=True,
+    )
+    safe_recipient = (
+        seat_ids.get(row["recipient"], "other")
+        if reconcile_recipient
+        else resolve_safe_comms_actor(
+            row["recipient"],
+            seat_ids=seat_ids,
+            tasks_dir=tasks_dir,
+            stream_names=streams,
+            task_cache=cache,
+        )
+    )
     return {
         "message_id": message_id if isinstance(message_id, str) and AUTHORITY_MESSAGE_ID_RE.fullmatch(message_id) else None,
-        "sender": "cto" if is_session_cto_recipient(sender) else seat_ids.get(sender, "other"),
-        "recipient": seat_ids.get(row["recipient"], "other"),
+        "sender": safe_sender,
+        "recipient": safe_recipient,
         "kind": panel_values.choice(row["kind"], _DELIVERY_KINDS, "other"),
         "state": panel_values.choice(row["state"], _DELIVERY_STATES, "other"),
         "attempt_count": panel_values.number(row["attempt_count"]),
@@ -1665,7 +1743,21 @@ def fleet_deliveries(
                         count = connection.execute(
                             f"SELECT COUNT(*) FROM authority_deliveries AS d{dl_join}" + where_sql, params,
                         ).fetchone()[0]
-                        items = [_delivery_item(row, seat_ids, now) for row in rows]
+                        tasks_dir = ctx.roots.batch_state_dir / "tasks"
+                        stream_names = _epic_stream_names(ctx.roots.state_root)
+                        task_cache: dict[str, bool] = {}
+                        items = [
+                            _delivery_item(
+                                row,
+                                seat_ids,
+                                now,
+                                tasks_dir=tasks_dir,
+                                stream_names=stream_names,
+                                task_cache=task_cache,
+                                reconcile_recipient=reconcile_mode,
+                            )
+                            for row in rows
+                        ]
                         total = count
         except PlaneRootAnchorError:
             availability = "plane_root_unavailable"

@@ -14,7 +14,7 @@
   <div class="header-top">
     <div class="title">
       <h1>Fleet</h1>
-      <p class="purpose">Task records awaiting a keep/close decision, Fleet Comms failures, seats with queued mail, live workers, recently finished dispatches, and ACP discussions.</p>
+      <p class="purpose">Who is working now and on what, recently finished work, and folded cleanup decisions, Comms counters, seats, and ACP discussions.</p>
     </div>
     <div class="header-utils">
       <nav class="sites" id="machinery-sites" aria-label="Sites"></nav>
@@ -31,13 +31,23 @@
   </div>
 </header>
 <main id="main" tabindex="-1">
-  <!-- Shared section order: needs a decision, blocked or broken, at risk, moving, done and history. -->
-  <section class="wide" id="decisions">
+  <!-- Workers first, then recently finished; cleanup decisions, Comms counters and seats fold unless they need action. -->
+  <section class="wide stacked" id="fleet">
+    <h2>Agents at work <span class="age" id="workers-age">Loading…</span></h2>
+    <p id="workers-status" class="visually-hidden" aria-live="polite" aria-atomic="true"></p>
+    <div id="workers-content">Loading…</div>
+  </section>
+  <section class="wide stacked" id="finished">
+    <h2>Recently finished <span class="age" id="recent-age">Loading…</span></h2>
+    <p id="recent-status" class="visually-hidden" aria-live="polite" aria-atomic="true"></p>
+    <div id="recent-content">Loading…</div>
+  </section>
+  <section class="wide stacked" id="decisions">
     <h2>Needs a keep/close decision <span class="age" id="decisions-age">Loading…</span></h2>
     <p id="decisions-status" class="visually-hidden" aria-live="polite" aria-atomic="true"></p>
     <div id="decisions-content">Loading…</div>
   </section>
-  <section class="wide" id="comms">
+  <section class="wide stacked" id="comms">
     <h2>Fleet Comms <span class="age" id="comms-age">Loading…</span></h2>
     <p id="comms-status" class="visually-hidden" aria-live="polite" aria-atomic="true"></p>
     <div id="comms-content">Loading…</div>
@@ -46,16 +56,6 @@
     <h2>Seats <span class="age" id="seats-age">Loading…</span></h2>
     <p id="seats-status" class="visually-hidden" aria-live="polite" aria-atomic="true"></p>
     <div id="seats-content">Loading…</div>
-  </section>
-  <section class="wide" id="fleet">
-    <h2>Agent fleet <span class="age" id="workers-age">Loading…</span></h2>
-    <p id="workers-status" class="visually-hidden" aria-live="polite" aria-atomic="true"></p>
-    <div id="workers-content">Loading…</div>
-  </section>
-  <section class="wide" id="finished">
-    <h2>Recently finished <span class="age" id="recent-age">Loading…</span></h2>
-    <p id="recent-status" class="visually-hidden" aria-live="polite" aria-atomic="true"></p>
-    <div id="recent-content">Loading…</div>
   </section>
   <div class="wide">
     <p class="muted">Token use, avoidable waste, and model quality live on <a href="/model-stats#token-use">Model statistics →</a></p>
@@ -114,25 +114,45 @@ function ownPr(task, index) {
   return id ? index.find(pr => pr.task_reference === id) || null : null;
 }
 
+const ROLE_WORDS = {
+  author: "Writing code", implementer: "Writing code", reviewer: "Reviewing",
+  driver: "Leading stream", orchestrator: "Leading stream", recon: "Researching",
+  researcher: "Researching", quality: "Checking quality",
+};
+const WORKER_KIND_WORDS = {driver: "Live driver session", observer: "Observing", job: "Running job", service: "Background service"};
+
+function shortTitle(value, max = 48) {
+  const trimmed = typeof value === "string" ? value.trim() : "";
+  return trimmed.length > max ? `${trimmed.slice(0, max - 1)}…` : trimmed;
+}
+
 function taskPrCell(task, index) {
   let open = ownPr(task, index);
   // A recorded delivery PR is authoritative; a different open PR never replaces it.
   if (open && task.delivery_pr && task.delivery_pr !== `#${open.number}`) open = null;
   if (open) {
     const [label, cls] = ciLabel(open.ci);
-    return td(`${prLink(open.repo, open)} <span class="${cls}">${escapeHtml(label)}</span>`
+    const title = shortTitle(open.title);
+    return td(`${prLink(open.repo, open)}${title ? ` <span class="muted">${escapeHtml(title)}</span>` : ""} <span class="${cls}">${escapeHtml(label)}</span>`
       + (open.queue ? ` <span class="ok">queued ${escapeHtml(open.queue.position ?? "")}</span>` : ""));
   }
   return text(task.delivery_pr || null, task.delivery_pr ? "" : "muted");
 }
 
 function doing(task) {
-  const review = /-review-(\d+)-r(\d+)$/.exec(task.task_id || "");
-  const role = review ? `reviewing PR ${review[1]}, round ${review[2]}` : task.research_role || task.status;
-  const progress = typeof task.commits_ahead === "number" ? `${task.commits_ahead} commits ahead` : null;
-  const touched = task.updated_at ? `record updated ${relative(task.updated_at)}` : null;
-  return [role, progress, task.push_state && task.push_state !== "unknown" ? task.push_state : null, touched]
-    .filter(Boolean).join(" · ");
+  const id = String(task.task_id || "");
+  const review = /-review-(\d+)-r(\d+)$/.exec(id);
+  const cfReview = !review ? /-r(\d+)$/.exec(id) : null;
+  const role = review
+    ? `Reviewing PR #${review[1]}, round ${review[2]}`
+    : (cfReview && task.research_role === "reviewer")
+      ? `Reviewing, round ${cfReview[1]}`
+      : ROLE_WORDS[task.research_role] || (task.status === "spawning" ? "Starting task" : "Running task");
+  const commits = typeof task.commits_ahead === "number" && task.commits_ahead > 0
+    ? `${task.commits_ahead} ${task.commits_ahead === 1 ? "commit" : "commits"} ahead` : null;
+  const push = task.push_state === "pushed" ? "pushed" : task.push_state === "unpushed" ? "unpushed" : null;
+  const touched = task.updated_at ? `updated ${relative(task.updated_at)}` : null;
+  return [role, commits, push, touched].filter(Boolean).join(" · ");
 }
 
 function workerSnapshotState(reading, now = Date.now()) {
@@ -148,12 +168,23 @@ function observedAgents(host) {
     && (worker.state === "live" || worker.state === "starting"));
 }
 
+function projectOf(task) {
+  return task && typeof task.project === "string" && task.project ? task.project : null;
+}
+
 function renderWorkers(fleet, active, snapshotState, prs = currentPrs()) {
   if (!Array.isArray(fleet?.hosts)) return unknown("server observations unavailable");
   const taskDetails = new Map((Array.isArray(active?.tasks) ? active.tasks : []).map(task => [task.task_id, task]));
   const index = prIndex(prs);
   const summaries = [];
   const rows = [];
+  const missingServers = [];
+  const observerServers = [];
+  let freshReporters = 0;
+  let freshLiveTotal = 0;
+  let freshLiveDispatched = 0;
+  let freshLiveDrivers = 0;
+  let freshLiveOther = 0;
   const unmapped = Array.isArray(fleet.unmapped_workers) ? fleet.unmapped_workers : [];
   for (const host of [...fleet.hosts, {host_id: "unattributed", workers: unmapped}]) {
     const server = host.host_id === "unattributed" ? "Unknown" : host.host_id;
@@ -165,38 +196,84 @@ function renderWorkers(fleet, active, snapshotState, prs = currentPrs()) {
       const observerOnly = reported && host.reason === "observer_only";
       const countKnown = freshness === "fresh" && reported
         && Array.isArray(host.workers) && !Object.keys(host.unattributed_burn || {}).length;
-      let count = countKnown ? workers.filter(worker => worker.state === "live").length : "Unknown";
+      const liveHere = workers.filter(worker => worker.state === "live").length;
+      let count = countKnown ? liveHere : "Unknown";
       let label = reported && freshness === "fresh" ? "Fresh" : reported && freshness === "stale" ? "Stale" : "Unknown";
       const unreported = host.workers_status === "unreported";
+      let tone = "";
       if (observerOnly && observedFreshness === "unknown") {
         count = "—";
         label = "Observer only";
+        observerServers.push(server);
       } else if (unreported) {
         const reason = host.reason === "worker_report_missing" ? "Worker report missing" : host.reason;
         label = `${reason || "Worker report unavailable"} (Infra)`;
+        tone = "warn";
+        missingServers.push(server);
+      } else if (freshness === "stale") {
+        tone = "bad";
       } else if (freshness === "unknown") {
         label = (observerOnly ? null : host.reason) || "Worker freshness unavailable";
+        tone = "warn";
+      } else if (countKnown) {
+        freshReporters += 1;
+        freshLiveTotal += liveHere;
+        freshLiveDispatched += workers.filter(w => w.state === "live" && w.source === "delegate").length;
+        freshLiveDrivers += workers.filter(w => w.state === "live" && w.source !== "delegate" && w.kind === "driver").length;
+        freshLiveOther += workers.filter(w => w.state === "live" && w.source !== "delegate" && w.kind !== "driver").length;
       }
-      summaries.push([text(server), text(count, "num"), text(label, unreported ? "warn" : "")]);
+      summaries.push([text(server), text(count, "num"), text(label, tone)]);
     }
     for (const worker of workers) {
       // Only local dispatch rows can join the local task details endpoint.
       const task = worker.source === "delegate" ? taskDetails.get(worker.id) : null;
-      const doingNow = task ? doing(task) : `${worker.kind} · ${worker.state}`;
+      const doingNow = task ? doing(task) : (WORKER_KIND_WORDS[worker.kind] || `${worker.kind} · ${worker.state}`);
       rows.push([
         text(worker.task_id || worker.epic || worker.id),
+        text(doingNow),
+        text(projectOf(task)),
         text(displayAgent(worker.agent)),
-        text(server),
         text(task && modelOf(task)),
         text(task && account(task)),
         text(span(worker.age_s), worker.age_s > 3 * 3600 ? "num bad" : worker.age_s > 2 * 3600 ? "num warn" : "num"),
-        text(doingNow),
+        text(server),
         taskPrCell(task || (worker.source === "delegate" ? {task_id: worker.id} : {}), index),
       ]);
     }
   }
-  return table(["Server", "Live agents", "Freshness"], summaries, true)
-    + table(["Task or seat", "Agent", "Server", "Model", "Account", "Running", "Doing", "PR"], rows, true);
+  const leadParts = [];
+  if (snapshotState !== "fresh") {
+    leadParts.push(`<p class="warn">Worker snapshot is ${escapeHtml(snapshotState === "stale" ? "stale" : "freshness unknown")}; verified totals wait for a fresh reading.</p>`);
+  } else {
+    const noun = freshLiveTotal === 1 ? "agent" : "agents";
+    const srvNoun = freshReporters === 1 ? "reporting server" : "reporting servers";
+    const splitParts = [];
+    if (freshLiveDispatched > 0) splitParts.push(`${freshLiveDispatched} dispatched`);
+    if (freshLiveDrivers > 0) splitParts.push(`${freshLiveDrivers} ${freshLiveDrivers === 1 ? "driver" : "drivers"}`);
+    if (freshLiveOther > 0) splitParts.push(`${freshLiveOther} other`);
+    const split = splitParts.length > 1 ? ` (${splitParts.join(", ")})` : "";
+    const base = freshLiveTotal === 0 && freshReporters > 0
+      ? (missingServers.length
+        ? `0 agents on ${freshReporters} ${srvNoun} (total unknown while a report is missing).`
+        : `No agents working right now across ${freshReporters} ${srvNoun}.`)
+      : freshReporters > 0
+        ? `${freshLiveTotal} ${noun} working now${split} across ${freshReporters} ${srvNoun}.`
+        : "No reporting server has a fresh worker count yet.";
+    const obsNote = observerServers.length ? ` Observer only: ${observerServers.join(", ")}.` : "";
+    leadParts.push(`<p>${escapeHtml(base + obsNote)}</p>`);
+  }
+  if (missingServers.length) {
+    leadParts.push(`<p class="warn">Missing worker report on ${escapeHtml(missingServers.join(", "))} — Infrastructure role to check reporter. Excluded from active totals (never counted as zero).</p>`);
+  }
+  const workersBody = rows.length
+    ? table(["Task or seat", "Doing", "Project", "Agent", "Model", "Account", "Running", "Server", "PR"], rows, true)
+    : (snapshotState === "fresh" && freshReporters > 0 && missingServers.length === 0)
+      ? '<p class="muted">No agents working right now.</p>'
+      : '<p class="muted">Working agent count is unknown until all reporting servers answer cleanly.</p>';
+  return leadParts.join("")
+    + workersBody
+    + '<h3>Server reporting</h3>'
+    + table(["Server", "Live agents", "Freshness"], summaries, true);
 }
 
 const OUTCOME_CLASS = {
@@ -204,16 +281,22 @@ const OUTCOME_CLASS = {
   no_deliverable: "warn", cancelled: "muted", rate_limited: "warn",
 };
 
+const OUTCOME_LABEL = {
+  done: "Done", failed: "Failed", crashed: "Crashed", timeout: "Timed out",
+  no_deliverable: "No deliverable", cancelled: "Cancelled", rate_limited: "Rate limited",
+};
+
 function renderRecent(list) {
   const tasks = (Array.isArray(list.tasks) ? list.tasks : []).filter(task => !ACTIVE.has(task.status));
-  return table(["Task", "Model", "Outcome", "Finished", "Took", "PR"], tasks.map(task => [
+  return table(["Task", "Project", "Model", "Outcome", "Finished", "Took", "PR"], tasks.map(task => [
     text(task.task_id),
+    text(projectOf(task)),
     text(modelOf(task) || displayAgent(task.agent)),
-    text(task.status, OUTCOME_CLASS[task.status] || "bad"),
+    text(OUTCOME_LABEL[task.status] || task.status, OUTCOME_CLASS[task.status] || "bad"),
     text(task.finished_at ? relative(task.finished_at) : null, "num"),
     text(span(task.duration_s), "num"),
     text(task.delivery_pr || null, task.delivery_pr ? "" : "muted"),
-  ]));
+  ]), true);
 }
 
 // A missing or malformed count is unknown, never "nothing to decide".
@@ -221,11 +304,14 @@ function renderDecisions(list) {
   const attention = list.needs_attention;
   const total = attention?.total;
   if (!Number.isInteger(total) || total < 0) return unknown("keep/close decision count unavailable");
-  if (total === 0) return '<p class="muted">No task records need a keep/close decision.</p>';
+  if (total === 0) {
+    return collapsed("decisions", "No task records need a keep/close decision.",
+      '<p class="muted">No task records need a keep/close decision.</p>');
+  }
   const pending = Array.isArray(attention.tasks) ? attention.tasks : [];
   return `<p class="warn">${escapeHtml(total)} unfinished task records need a keep/close decision. Showing up to ${pending.length}.</p>`
-    + table(["Task", "Model", "State"], pending.map(task => [text(task.task_id),
-      text(modelOf(task) || displayAgent(task.agent)), text(task.status, "bad")]));
+    + table(["Task", "Project", "Model", "State"], pending.map(task => [text(task.task_id),
+      text(projectOf(task)), text(modelOf(task) || displayAgent(task.agent)), text(task.status, "bad")]), true);
 }
 
 // One line when a section has nothing to act on; the same data stays one click away.
@@ -260,10 +346,15 @@ function renderComms(metrics) {
       rows.push([text(`  ${recipient}`), text(""), text(dayVal, dayVal === "?" ? "num muted" : "num"), text(weekVal, weekVal === "?" ? "num muted" : "num"), text("")]);
     }
   }
-  const full = table(["Measure", "Current", "24 h", "7 d", "Lifetime"], rows);
+  const full = table(["Measure", "Current", "24 h", "7 d", "Lifetime"], rows, true);
   const healthy = reachable === true
     && FAILURE_KINDS.every(([key]) => ["24h", "7d"].every(span => windows[span]?.[key]?.total === 0));
-  return healthy ? collapsed("comms", "Reachable. No dead letters or failures in the last 7 days.", full) : full;
+  if (healthy) return collapsed("comms", "Reachable. No dead letters or failures in the last 7 days.", full);
+  const dl7 = windows["7d"]?.dead_letters?.total;
+  const fd7 = windows["7d"]?.failed_deliveries?.total;
+  const fj7 = windows["7d"]?.failed_jobs?.total;
+  const lead = `<p class="warn">Unresolved in last 7 d: ${escapeHtml(dl7 ?? "?")} dead letters · ${escapeHtml(fd7 ?? "?")} failed deliveries · ${escapeHtml(fj7 ?? "?")} failed jobs (counted separately). <a href="/comms">Open Comms →</a></p>`;
+  return lead + full;
 }
 
 const SEATS_URL = "/api/fleet/seats";
@@ -392,20 +483,28 @@ function renderSeats(payload) {
 
 function renderChips(latest) {
   const out = [];
+  if (latest.workers) {
+    const fresh = workerSnapshotState(latestWorkerInputs?.reading) === "fresh";
+    const hosts = Array.isArray(latest.workers.hosts) ? latest.workers.hosts : [];
+    const missing = hosts.filter(host => host.workers_status === "unreported").length;
+    const live = hosts.filter(host => (host.worker_freshness ?? host.freshness) === "fresh"
+      && host.workers_status === "reported" && !Object.keys(host.unattributed_burn || {}).length)
+      .flatMap(observedAgents).filter(worker => worker.state === "live").length;
+    if (!fresh) {
+      out.push(chip("#fleet", "?", "observed live agents", "warn"));
+    } else if (missing > 0) {
+      out.push(chip("#fleet", `${live}+`, `live agents (${missing} server missing)`, "warn"));
+    } else {
+      out.push(chip("#fleet", live, live === 1 ? "live agent" : "live agents"));
+    }
+  }
   if (latest.comms) {
     const dead = latest.comms.failure_windows?.["24h"]?.dead_letters?.total;
     out.push(chip("#comms", dead ?? "?", "dead letters / 24 h", dead ? "warn" : ""));
   }
   if (latest.seats) {
     const waiting = waitingSeats(latest.seats);
-    out.push(chip("#seats", waiting === null ? "?" : waiting, "seats waiting", waiting === null || waiting > 0 ? "warn" : ""));
-  }
-  if (latest.workers) {
-    const fresh = workerSnapshotState(latestWorkerInputs?.reading) === "fresh";
-    const hosts = Array.isArray(latest.workers.hosts) ? latest.workers.hosts : [];
-    const live = hosts.filter(host => (host.worker_freshness ?? host.freshness) === "fresh")
-      .flatMap(observedAgents).filter(worker => worker.state === "live").length;
-    out.push(chip("#fleet", fresh ? live : "?", "observed live agents"));
+    out.push(chip("#seats", waiting === null ? "?" : waiting, waiting === 1 ? "seat waiting" : "seats waiting", waiting === null || waiting > 0 ? "warn" : ""));
   }
   return out.join("");
 }
@@ -469,46 +568,33 @@ const runner = createPanelRunner({
 const DISCUSSIONS_LIST_URL = "/api/fleet/acp/conversations";
 const ACP_TRANSCRIPT_PREFIX = "/api/runtime/acp/conversations";
 const DISCUSSION_STATE_TONE = {
-  ok: "ok",
-  body_expired: "warn",
-  withheld: "warn",
-  oversized_or_partial: "warn",
-  missing_or_corrupt: "bad",
-  backend_unavailable: "bad",
+  ok: "ok", body_expired: "warn", withheld: "warn",
+  oversized_or_partial: "warn", missing_or_corrupt: "bad", backend_unavailable: "bad",
 };
 const DISCUSSION_STATE_LABEL = {
-  ok: "ok",
-  body_expired: "Body expired",
-  withheld: "Withheld",
-  oversized_or_partial: "Oversized or partial",
-  missing_or_corrupt: "Missing or corrupt",
+  ok: "ok", body_expired: "Body expired", withheld: "Withheld",
+  oversized_or_partial: "Oversized or partial", missing_or_corrupt: "Missing or corrupt",
   backend_unavailable: "Backend unavailable",
 };
 
-let discussionsListSeq = 0;
-let transcriptRequestSeq = 0;
-let selectedConversationId = null;
-let activeTranscriptController = null;
+let discussionsListSeq = 0, transcriptRequestSeq = 0, selectedConversationId = null, activeTranscriptController = null;
 
-function discussionEl(tag, className = "", textValue = null) {
+function discussionEl(tag, className = "", textValue = null, children = []) {
   const node = document.createElement(tag);
   if (className) node.className = className;
   if (textValue !== null && textValue !== undefined) node.textContent = String(textValue);
+  for (const child of children) node.appendChild(child);
   return node;
 }
 
 function discussionStatus(message) {
-  const status = typeof document === "object" && document && typeof document.getElementById === "function"
-    ? document.getElementById("discussions-status") : null;
+  const status = typeof document === "object" && document?.getElementById ? document.getElementById("discussions-status") : null;
   if (status) status.textContent = message;
 }
 
 function setNodeChildren(container, nodes) {
   if (!container) return;
-  if (typeof container.replaceChildren === "function") {
-    container.replaceChildren(...nodes);
-    return;
-  }
+  if (typeof container.replaceChildren === "function") { container.replaceChildren(...nodes); return; }
   while (container.firstChild) container.removeChild(container.firstChild);
   for (const node of nodes) container.appendChild(node);
 }
@@ -520,159 +606,89 @@ function discussionTranscriptUrl(conversationId) {
 function renderDiscussionsListDom(payload) {
   const container = document.getElementById("discussions-list");
   if (!container) return;
-  if (!payload || typeof payload !== "object" || Array.isArray(payload)) {
-    setNodeChildren(container, [discussionEl("p", "error", "Discussions list unavailable.")]);
-    return;
-  }
-  if (payload.availability !== "available" && payload.availability !== "empty") {
+  if (!payload || typeof payload !== "object" || Array.isArray(payload)
+    || (payload.availability !== "available" && payload.availability !== "empty")) {
     setNodeChildren(container, [discussionEl("p", "error", "Discussions list unavailable.")]);
     return;
   }
   const rows = Array.isArray(payload.conversations) ? payload.conversations : [];
-  if (!rows.length) {
-    setNodeChildren(container, [discussionEl("p", "muted", "No ACP discussions recorded.")]);
-    return;
-  }
-  const tbl = discussionEl("table");
-  const thead = discussionEl("thead");
-  const headRow = discussionEl("tr");
-  for (const label of ["Discussion", "Participants", "State", "Rounds", "Updated"]) {
-    headRow.appendChild(discussionEl("th", "", label));
-  }
-  thead.appendChild(headRow);
-  tbl.appendChild(thead);
-
+  if (!rows.length) { setNodeChildren(container, [discussionEl("p", "muted", "No ACP discussions recorded.")]); return; }
+  const headRow = discussionEl("tr", "", null, ["Discussion", "Participants", "State", "Rounds", "Updated"].map(l => discussionEl("th", "", l)));
   const tbody = discussionEl("tbody");
   for (const row of rows) {
     if (!row || typeof row !== "object" || typeof row.conversation_id !== "string" || !row.conversation_id) continue;
-    const tr = discussionEl("tr");
-
-    const idTd = discussionEl("td");
     const openBtn = discussionEl("button", "retry", row.conversation_id);
     openBtn.type = "button";
     openBtn.dataset.discussionId = row.conversation_id;
     openBtn.setAttribute("aria-label", `Open transcript ${row.conversation_id}`);
-    idTd.appendChild(openBtn);
-    tr.appendChild(idTd);
-
-    const participants = Array.isArray(row.participants)
-      ? row.participants.filter(item => typeof item === "string" && item).join(", ") : "";
-    tr.appendChild(discussionEl("td", "", participants || "—"));
-
+    const participants = Array.isArray(row.participants) ? row.participants.filter(i => typeof i === "string" && i).join(", ") : "";
     const stateText = typeof row.current_state === "string" && row.current_state
       ? row.current_state : (typeof row.classification === "string" ? row.classification : "unknown");
-    tr.appendChild(discussionEl("td", "", stateText));
-
     const completed = typeof row.rounds_completed === "number" ? row.rounds_completed : "?";
     const requested = typeof row.rounds_requested === "number" ? row.rounds_requested : "?";
-    tr.appendChild(discussionEl("td", "num", `${completed}/${requested}`));
-
     const updated = typeof row.updated_at === "string" && row.updated_at ? utc(row.updated_at) : "—";
-    tr.appendChild(discussionEl("td", "num", updated));
-
-    tbody.appendChild(tr);
+    tbody.appendChild(discussionEl("tr", "", null, [
+      discussionEl("td", "", null, [openBtn]),
+      discussionEl("td", "", participants || "—"),
+      discussionEl("td", "", stateText),
+      discussionEl("td", "num", `${completed}/${requested}`),
+      discussionEl("td", "num", updated),
+    ]));
   }
-  tbl.appendChild(tbody);
-  setNodeChildren(container, [tbl]);
+  setNodeChildren(container, [discussionEl("table", "", null, [discussionEl("thead", "", null, [headRow]), tbody])]);
 }
 
 function formatStateSummary(state, label, reason) {
   const base = DISCUSSION_STATE_LABEL[state] || (typeof label === "string" && label ? label : String(state || "unknown"));
-  if (typeof reason === "string" && reason && reason !== state) {
-    return `${base} (${reason.replaceAll("_", " ")})`;
-  }
-  return base;
+  return typeof reason === "string" && reason && reason !== state ? `${base} (${reason.replaceAll("_", " ")})` : base;
 }
 
 function renderTranscriptDom(conversationId, payload, httpStatus = 200) {
   const container = document.getElementById("discussions-transcript");
   if (!container) return;
-  const nodes = [];
-
-  const heading = discussionEl("h3", "", `Transcript: ${conversationId}`);
-  nodes.push(heading);
-
+  const nodes = [discussionEl("h3", "", `Transcript: ${conversationId}`)];
   if (httpStatus === 403) {
     const reason = typeof payload?.reason === "string" ? payload.reason : "forbidden";
-    nodes.push(discussionEl("p", "error", `Transcript access refused (${reason.replaceAll("_", " ")}).`));
-    setNodeChildren(container, nodes);
+    setNodeChildren(container, [...nodes, discussionEl("p", "error", `Transcript access refused (${reason.replaceAll("_", " ")}).`)]);
     return;
   }
-  if (httpStatus === 404) {
-    nodes.push(discussionEl("p", "muted", "Discussion not found."));
-    setNodeChildren(container, nodes);
-    return;
-  }
+  if (httpStatus === 404) { setNodeChildren(container, [...nodes, discussionEl("p", "muted", "Discussion not found.")]); return; }
   if (httpStatus === 503 || payload?.state === "backend_unavailable") {
     const reason = typeof payload?.reason === "string" ? payload.reason : "store_unavailable";
-    nodes.push(discussionEl("p", "error", formatStateSummary("backend_unavailable", payload?.label, reason)));
-    setNodeChildren(container, nodes);
+    setNodeChildren(container, [...nodes, discussionEl("p", "error", formatStateSummary("backend_unavailable", payload?.label, reason))]);
     return;
   }
   if (!payload || typeof payload !== "object" || !Array.isArray(payload.messages)) {
-    nodes.push(discussionEl("p", "error", "Transcript response could not be read."));
-    setNodeChildren(container, nodes);
+    setNodeChildren(container, [...nodes, discussionEl("p", "error", "Transcript response could not be read.")]);
     return;
   }
-
   const topState = typeof payload.state === "string" ? payload.state : "unknown";
-  const summaryTone = DISCUSSION_STATE_TONE[topState] || "muted";
-  const summaryBar = discussionEl("div", "journal-meta");
-  summaryBar.appendChild(
-    discussionEl("span", `journal-tag ${summaryTone}`, formatStateSummary(topState, payload.label, payload.reason))
-  );
-  if (payload.truncated === true) {
-    summaryBar.appendChild(discussionEl("span", "journal-tag warn", "Truncated at row limit"));
-  }
+  const summaryBar = discussionEl("div", "journal-meta", null, [
+    discussionEl("span", `journal-tag ${DISCUSSION_STATE_TONE[topState] || "muted"}`, formatStateSummary(topState, payload.label, payload.reason)),
+    ...(payload.truncated === true ? [discussionEl("span", "journal-tag warn", "Truncated at row limit")] : []),
+  ]);
   nodes.push(summaryBar);
-
-  if (!payload.messages.length) {
-    nodes.push(discussionEl("p", "muted", "No transcript turns available."));
-    setNodeChildren(container, nodes);
-    return;
-  }
-
+  if (!payload.messages.length) { setNodeChildren(container, [...nodes, discussionEl("p", "muted", "No transcript turns available.")]); return; }
   const list = discussionEl("div", "journal-list");
   for (const turn of payload.messages) {
     if (!turn || typeof turn !== "object") continue;
-    const article = discussionEl("article", "journal-entry");
-    const meta = discussionEl("div", "journal-meta");
-
-    const ordinal = typeof turn.ordinal === "number" ? `#${turn.ordinal}` : "#?";
-    meta.appendChild(discussionEl("span", "journal-tag muted", ordinal));
-
     const sender = typeof turn.sender === "string" && turn.sender ? turn.sender : "unknown";
     const recipient = typeof turn.recipient === "string" && turn.recipient ? turn.recipient : "unknown";
-    meta.appendChild(discussionEl("span", "journal-author", `${sender} → ${recipient}`));
-
-    if (typeof turn.kind === "string" && turn.kind) {
-      meta.appendChild(discussionEl("span", "journal-tag", turn.kind));
-    }
-    if (typeof turn.round === "number" && Number.isInteger(turn.round)) {
-      meta.appendChild(discussionEl("span", "journal-tag muted", `round ${turn.round}`));
-    }
-    if (typeof turn.created_at === "string" && turn.created_at) {
-      meta.appendChild(discussionEl("time", "journal-time", utc(turn.created_at)));
-    }
-
     const turnState = typeof turn.state === "string" ? turn.state : "unknown";
-    const turnTone = DISCUSSION_STATE_TONE[turnState] || "muted";
-    meta.appendChild(
-      discussionEl("span", `journal-tag ${turnTone}`, formatStateSummary(turnState, turn.label, turn.reason))
-    );
-    article.appendChild(meta);
-
-    if (turnState === "ok" && typeof turn.body === "string") {
-      article.appendChild(discussionEl("p", "journal-body", turn.body));
-    } else {
-      article.appendChild(
-        discussionEl("p", "muted", `${formatStateSummary(turnState, turn.label, turn.reason)} — body omitted.`)
-      );
-    }
-    list.appendChild(article);
+    const meta = discussionEl("div", "journal-meta", null, [
+      discussionEl("span", "journal-tag muted", typeof turn.ordinal === "number" ? `#${turn.ordinal}` : "#?"),
+      discussionEl("span", "journal-author", `${sender} → ${recipient}`),
+      ...(typeof turn.kind === "string" && turn.kind ? [discussionEl("span", "journal-tag", turn.kind)] : []),
+      ...(typeof turn.round === "number" && Number.isInteger(turn.round) ? [discussionEl("span", "journal-tag muted", `round ${turn.round}`)] : []),
+      ...(typeof turn.created_at === "string" && turn.created_at ? [discussionEl("time", "journal-time", utc(turn.created_at))] : []),
+      discussionEl("span", `journal-tag ${DISCUSSION_STATE_TONE[turnState] || "muted"}`, formatStateSummary(turnState, turn.label, turn.reason)),
+    ]);
+    const body = turnState === "ok" && typeof turn.body === "string"
+      ? discussionEl("p", "journal-body", turn.body)
+      : discussionEl("p", "muted", `${formatStateSummary(turnState, turn.label, turn.reason)} — body omitted.`);
+    list.appendChild(discussionEl("article", "journal-entry", null, [meta, body]));
   }
-  nodes.push(list);
-  setNodeChildren(container, nodes);
+  setNodeChildren(container, [...nodes, list]);
 }
 
 async function loadDiscussionsList() {
@@ -680,18 +696,15 @@ async function loadDiscussionsList() {
   discussionStatus("Loading discussions…");
   const container = document.getElementById("discussions-list");
   try {
-    const response = await fetch(DISCUSSIONS_LIST_URL, {
-      cache: "no-store",
-      headers: {Accept: "application/json"},
-    });
+    const response = await fetch(DISCUSSIONS_LIST_URL, {cache: "no-store", headers: {Accept: "application/json"}});
     if (seq !== discussionsListSeq) return;
     if (!response.ok) {
       discussionStatus(`Discussions unavailable (HTTP ${response.status}).`);
       setNodeChildren(container, [discussionEl("p", "error", `Discussions unavailable (HTTP ${response.status}).`)]);
       return;
     }
-    let payload;
-    try { payload = JSON.parse(await response.text()); } catch { payload = null; }
+    let payload = null;
+    try { payload = JSON.parse(await response.text()); } catch {}
     if (seq !== discussionsListSeq) return;
     renderDiscussionsListDom(payload);
     const count = Array.isArray(payload?.conversations) ? payload.conversations.length : 0;
@@ -707,36 +720,24 @@ async function openDiscussion(conversationId) {
   if (typeof conversationId !== "string" || !conversationId) return;
   selectedConversationId = conversationId;
   const seq = ++transcriptRequestSeq;
-  if (activeTranscriptController && typeof activeTranscriptController.abort === "function") {
-    activeTranscriptController.abort();
-  }
+  activeTranscriptController?.abort?.();
   const controller = typeof AbortController === "function" ? new AbortController() : null;
   activeTranscriptController = controller;
-
   const container = document.getElementById("discussions-transcript");
-  setNodeChildren(container, [
-    discussionEl("h3", "", `Transcript: ${conversationId}`),
-    discussionEl("p", "muted", "Loading transcript…"),
-  ]);
+  setNodeChildren(container, [discussionEl("h3", "", `Transcript: ${conversationId}`), discussionEl("p", "muted", "Loading transcript…")]);
   discussionStatus(`Loading transcript ${conversationId}…`);
-
   try {
-    const options = {cache: "no-store", headers: {Accept: "application/json"}};
-    if (controller) options.signal = controller.signal;
+    const options = {cache: "no-store", headers: {Accept: "application/json"}, ...(controller ? {signal: controller.signal} : {})};
     const response = await fetch(discussionTranscriptUrl(conversationId), options);
     if (seq !== transcriptRequestSeq || conversationId !== selectedConversationId) return;
     let payload = null;
-    try { payload = JSON.parse(await response.text()); } catch { payload = null; }
+    try { payload = JSON.parse(await response.text()); } catch {}
     if (seq !== transcriptRequestSeq || conversationId !== selectedConversationId) return;
     renderTranscriptDom(conversationId, payload, response.status);
     discussionStatus(`Transcript ${conversationId} loaded.`);
   } catch (error) {
-    if (error && error.name === "AbortError") return;
-    if (seq !== transcriptRequestSeq || conversationId !== selectedConversationId) return;
-    setNodeChildren(container, [
-      discussionEl("h3", "", `Transcript: ${conversationId}`),
-      discussionEl("p", "error", "Transcript could not load."),
-    ]);
+    if (error?.name === "AbortError" || seq !== transcriptRequestSeq || conversationId !== selectedConversationId) return;
+    setNodeChildren(container, [discussionEl("h3", "", `Transcript: ${conversationId}`), discussionEl("p", "error", "Transcript could not load.")]);
     discussionStatus(`Transcript ${conversationId} could not load.`);
   } finally {
     if (activeTranscriptController === controller) activeTranscriptController = null;
@@ -744,36 +745,19 @@ async function openDiscussion(conversationId) {
 }
 
 function bindDiscussionsPanel() {
-  if (typeof document !== "object" || !document || typeof document.getElementById !== "function"
-    || typeof document.createElement !== "function") return;
+  if (typeof document !== "object" || !document?.getElementById || !document?.createElement) return;
   const disclosure = document.getElementById("discussions-disclosure");
-  if (!disclosure || !disclosure.dataset || typeof disclosure.addEventListener !== "function"
-    || disclosure.dataset.bound) return;
+  if (!disclosure?.dataset || typeof disclosure.addEventListener !== "function" || disclosure.dataset.bound) return;
   disclosure.dataset.bound = "1";
   let loadedOnce = false;
-  disclosure.addEventListener("toggle", () => {
-    if (disclosure.open && !loadedOnce) {
-      loadedOnce = true;
-      loadDiscussionsList();
-    }
-  });
+  disclosure.addEventListener("toggle", () => { if (disclosure.open && !loadedOnce) { loadedOnce = true; loadDiscussionsList(); } });
   const refreshBtn = document.getElementById("discussions-refresh");
-  if (refreshBtn && typeof refreshBtn.addEventListener === "function") {
-    refreshBtn.addEventListener("click", () => {
-      loadedOnce = true;
-      loadDiscussionsList();
-    });
-  }
+  refreshBtn?.addEventListener?.("click", () => { loadedOnce = true; loadDiscussionsList(); });
   const listBox = document.getElementById("discussions-list");
-  if (listBox && typeof listBox.addEventListener === "function") {
-    listBox.addEventListener("click", event => {
-      const target = event.target;
-      const button = typeof target?.closest === "function" ? target.closest("button[data-discussion-id]") : null;
-      if (button && button.dataset && button.dataset.discussionId) {
-        openDiscussion(button.dataset.discussionId);
-      }
-    });
-  }
+  listBox?.addEventListener?.("click", event => {
+    const button = event.target?.closest?.("button[data-discussion-id]");
+    if (button?.dataset?.discussionId) openDiscussion(button.dataset.discussionId);
+  });
 }
 
 bindDiscussionsPanel();

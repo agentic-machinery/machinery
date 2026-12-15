@@ -412,6 +412,8 @@ def test_machinery_split_pages_contracts_shared_assets_and_scoped_reads():
             "/api/runtime/acp/conversations",
         },
         "comms.html": {
+            "/api/comms/v1/metrics",
+            "/api/comms/v1/dead-letters",
             "/api/fleet/seats",
             "/api/fleet/deliveries",
             "/api/fleet/messages",
@@ -829,7 +831,7 @@ assert.match(M.prChips(unknownTotalPrs).join(''), /<b>1<\/b> open PR, 1 queued \
       const raceApi = new Function('Machinery', commsBody + '\nrunner.start();\nreturn {navigateFilters};')(M);
       await new Promise(resolve => setImmediate(resolve));
       assert.deepEqual(deliveryFetches, ['/api/fleet/deliveries?limit=25']);
-      assert.deepEqual(countFetches, ['dead_lettered&since=7d', 'failed&since=7d', 'queued&since=all', 'running&since=all']
+      assert.deepEqual(countFetches, ['queued&since=all', 'running&since=all']
         .map(query => `/api/fleet/deliveries?limit=1&state=${query}`));
       // Change filter while initial deliveries GET is still pending.
       raceApi.navigateFilters('?state=dead_lettered');

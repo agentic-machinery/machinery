@@ -126,6 +126,12 @@ Query parameters:
 Each item carries `dead_letter_id`, `dead_lettered_at`, `cause`, `is_cleanup`,
 `recipient`, `seat`, `state`, `subject_kind`, `delivery_id`, `message_id`,
 `job_id` and `job_kind`, with `content_included: false` and `read_only: true`.
+For display, `recipient` resolves registered public recipients, registered
+stream supervisors (`supervisor:<stream>` from `issue_streams.yaml`) and
+verified dispatched tasks (present in the task store), falling back to `other`;
+`seat` always stays the canonical configured seat key (or `other`) so `by_seat`
+reconciliation stays exact. Per-request responses emit snapshot freshness
+headers with a 60-second display bound (`COMMS_DEAD_LETTERS_STALE_AFTER_S`).
 Unavailable rosters (checked before validating `seat`, so a saved seat filter
 during a partial or full roster outage returns `roster_unavailable` rather than
 `422 unknown_seat` or a partial total), missing databases/tables or collector

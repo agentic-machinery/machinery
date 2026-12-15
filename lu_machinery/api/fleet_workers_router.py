@@ -15,12 +15,14 @@ from lu_machinery.api.fleet_workers_collect import WORKERS_SCHEMA
 from lu_machinery.api.fleet_workers_collect import workers_payload as workers_payload
 from lu_machinery.api.monitor_context import MonitorContext, get_ctx
 from lu_machinery.api.project_state_router import get_cached_local_document
-from lu_machinery.api.state_helpers import SWR_DORMANT_READ_WAIT_S, PeriodicSnapshot
+from lu_machinery.api.state_helpers import PeriodicSnapshot
 
 # Each refresh stats every hot task record; 2 s made this informational panel
 # a standing share of the Monitor's background CPU while it was open (#1965).
+# Local project-state cache holds up to ~20-45 s and the browser polls every 30 s,
+# so 90 s prevents false STALE between refreshes while flagging a stopped source in 1.5 min.
 WORKERS_SNAPSHOT_REFRESH_S = 5.0
-WORKERS_SNAPSHOT_STALE_AFTER_S = 30.0
+WORKERS_SNAPSHOT_STALE_AFTER_S = 90.0
 
 
 def _collect_snapshots(ctx: MonitorContext) -> dict[str | None, dict[str, Any]]:
@@ -50,11 +52,7 @@ def _collect_snapshots(ctx: MonitorContext) -> dict[str | None, dict[str, Any]]:
 def workers_snapshot(ctx: MonitorContext) -> PeriodicSnapshot[dict[str | None, dict[str, Any]]]:
     snapshot: PeriodicSnapshot[dict[str | None, dict[str, Any]]] = ctx.runtime.get_or_create_derived(
         "fleet-workers-snapshot",
-        lambda: PeriodicSnapshot(
-            lambda: _collect_snapshots(ctx), WORKERS_SNAPSHOT_REFRESH_S,
-            # An informational panel: a read stays inside its 1 s budget.
-            dormant_wait_s=SWR_DORMANT_READ_WAIT_S,
-        ),
+        lambda: PeriodicSnapshot(lambda: _collect_snapshots(ctx), WORKERS_SNAPSHOT_REFRESH_S),
     )
     return snapshot
 
