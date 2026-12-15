@@ -9,31 +9,16 @@
 <link rel="stylesheet" href="/machinery.css">
 <style>
   :root {
-    --bg: #f8f7f1; --card: #fffefa; --fg: #152f2b; --muted: #506461;
-    --line: #d8d5c9; --link: #006754; --ok: #006754; --soft: #dceee6;
-    --warn: #963c0b; --warn-fill: #fce7d1;
-    --unknown: #634a86; --unknown-fill: #efeaf7;
-    --focus: #a31566;
     --series-0: #005f9e; --series-1: #a64700; --series-2: #007754; --series-3: #963f78;
     --series-4: #695100; --series-5: #515965; --series-6: #6442a0; --series-7: #a53239;
   }
   @media (prefers-color-scheme: dark) {
     :root:not([data-theme="light"]) {
-      --bg: #101d20; --card: #18292c; --fg: #f2f4eb; --muted: #b3c9c8;
-      --line: #2b4145; --link: #82e1c4; --ok: #82e1c4; --soft: #1d443e;
-      --warn: #ffc18b; --warn-fill: #493025;
-      --unknown: #dbc5ff; --unknown-fill: #39314c;
-      --focus: #ffe663;
       --series-0: #72b4f2; --series-1: #ffa761; --series-2: #54d4a7; --series-3: #ed9fcd;
       --series-4: #e7cd65; --series-5: #aab2be; --series-6: #bcabff; --series-7: #ff8a89;
     }
   }
   :root[data-theme="dark"] {
-    --bg: #101d20; --card: #18292c; --fg: #f2f4eb; --muted: #b3c9c8;
-    --line: #2b4145; --link: #82e1c4; --ok: #82e1c4; --soft: #1d443e;
-    --warn: #ffc18b; --warn-fill: #493025;
-    --unknown: #dbc5ff; --unknown-fill: #39314c;
-    --focus: #ffe663;
     --series-0: #72b4f2; --series-1: #ffa761; --series-2: #54d4a7; --series-3: #ed9fcd;
     --series-4: #e7cd65; --series-5: #aab2be; --series-6: #bcabff; --series-7: #ff8a89;
   }
@@ -1525,15 +1510,25 @@ const workCategoryLabel = (cat) => WORK_CATEGORY_LABELS[cat] || String(cat || "o
 function hasApproval(r) {
   return typeof r.approved_eventually === "number" ? r.approved_eventually > 0 : typeof r.first_round_approved === "number" && r.first_round_approved > 0;
 }
+function reviewPrecisionChoice(r) {
+  if (r.real_precision != null && (r.real_n || 0) >= lowBelow()) {
+    return {kind: "real", value: r.real_precision, n: r.real_n};
+  }
+  if (r.file_precision != null && (r.file_n || 0) >= lowBelow()) {
+    return {kind: "file", value: r.file_precision, n: r.file_n};
+  }
+  if (r.real_precision != null) return {kind: "real", value: r.real_precision, n: r.real_n};
+  if (r.file_precision != null) return {kind: "file", value: r.file_precision, n: r.file_n};
+  return null;
+}
 function reviewPrecisionOf(r) {
-  if (r.real_precision != null && (r.real_n || 0) >= lowBelow()) return r.real_precision;
-  if (r.file_precision != null && (r.file_n || 0) >= lowBelow()) return r.file_precision;
-  return r.real_precision != null ? r.real_precision : (r.file_precision ?? null);
+  return reviewPrecisionChoice(r)?.value ?? null;
 }
 function reviewPrecisionText(r) {
-  if (r.real_precision != null) return `${pc(r.real_precision)} real finding precision (${num(r.real_n)} labelled)`;
-  if (r.file_precision != null) return `${pc(r.file_precision)} file-change precision (${num(r.file_n)} settled)`;
-  return "no settled blocking-finding precision yet";
+  const chosen = reviewPrecisionChoice(r);
+  if (!chosen) return "no settled blocking-finding precision yet";
+  if (chosen.kind === "real") return `${pc(chosen.value)} real finding precision (${num(chosen.n)} labelled)`;
+  return `${pc(chosen.value)} file-change precision (${num(chosen.n)} settled)`;
 }
 function qualitySelection(allRows, keep, qualifies) {
   const all = Array.isArray(allRows) ? allRows : [];
@@ -1619,9 +1614,10 @@ function renderQualityReview(data) {
     const readable = r.readable_rate !== null ? share(r.readable_rate, r.reviews) : "—";
     const serious = r.p0_p2_per_review !== null ? num(r.p0_p2_per_review, 2) : "—";
     const approve = r.approve_rate !== null ? `${share(r.approve_rate, r.approve_n)} <span class="muted">(${num(r.approve_n)})</span>` : "—";
+    const topPrecKind = top ? reviewPrecisionChoice(r)?.kind : null;
     return `<tr class="${top ? "best" : ""}"><td>${named(r)}${top ? ' <strong class="good">★ Top reviewer</strong>' : ""}</td>`
-      + cell(realPrec, top && r.real_precision !== null ? "good" : "")
-      + cell(filePrec, top && r.real_precision === null && r.file_precision !== null ? "good" : "")
+      + cell(realPrec, topPrecKind === "real" ? "good" : "")
+      + cell(filePrec, topPrecKind === "file" ? "good" : "")
       + cell(readable)
       + cell(serious)
       + cell(approve)

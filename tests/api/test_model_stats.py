@@ -6924,6 +6924,23 @@ assert.doesNotMatch(api.renderQualityReview(revNone), /Top reviewer/);
 pick("gpt-6.2-sol");
 assert.match(api.qualityReviewAnswer(revNone), /no catalog reviewer qualifies to lead review accuracy/);
 assert.doesNotMatch(api.renderQualityReview(revNone), /Top reviewer/);
+// Reviews (#2598 B2): low-sample 0% of 2 labelled must not override 95% of 40 file changes that ranked the leader.
+const revFallback = {charts: {quality_leaders: {reviews: [
+  {model: "gemini-4-neon", identity: "catalog", efforts: ["high"], reviews: 40, readable_rate: 0.95, real_precision: 0, real_n: 2, file_precision: 0.95, file_n: 40, approve_rate: 0.7, approve_n: 38, p0_p2_per_review: 0.5, low_sample: false},
+  {model: "claude-opus-5-5", identity: "catalog", efforts: ["high"], reviews: 25, readable_rate: 0.9, real_precision: 0.6, real_n: 10, file_precision: 0.7, file_n: 20, approve_rate: 0.5, approve_n: 22, p0_p2_per_review: 1.0, low_sample: false},
+]}}};
+pick("");
+const fallbackAnswer = api.qualityReviewAnswer(revFallback);
+assert.match(fallbackAnswer, /^gemini-4-neon leads review accuracy with 95% file-change precision \(40 settled\)/);
+assert.doesNotMatch(fallbackAnswer, /0% real finding precision/);
+const fallbackTable = api.renderQualityReview(revFallback);
+assert.match(fallbackTable, /Top reviewer/);
+// The file-change precision cell (95% (40)) is highlighted good, not the low-sample 0% (2) real-precision cell.
+assert.match(fallbackTable, /<td class="num\s*">0%<span class="low">Low sample<\/span> <span class="muted">\(2\)<\/span><\/td><td class="num good">95%/);
+pick("claude-opus-5-5");
+const fallbackOther = api.qualityReviewAnswer(revFallback);
+assert.match(fallbackOther, /gemini-4-neon leads all models with 95% file-change precision \(40 settled\)/);
+assert.doesNotMatch(fallbackOther, /\b0% real finding precision/);
 
 // 3. Content: two catalog models at 12 reviewed content PRs (80% vs 17%).
 const contentData = {charts: {quality_leaders: {content: [
