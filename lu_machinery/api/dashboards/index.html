@@ -15,7 +15,7 @@
     <div class="title">
       <h1>Machinery</h1>
       <span class="muted" id="machinery-version" data-version="__MACHINERY_VERSION__" data-repository="__MACHINERY_REPOSITORY__"></span>
-      <p class="purpose">What needs attention now: firing alerts, unspent subscription headroom, projects, disk use by category, agents working now, and merge queue status.</p>
+      <p class="purpose">What needs attention now: firing alerts, coordinators, unspent subscription headroom, projects, disk use by category, agents working now, and merge queue status.</p>
     </div>
     <div class="header-utils">
       <nav class="sites" id="machinery-sites" aria-label="Sites"></nav>
@@ -37,6 +37,11 @@
     <h2>Alerts firing <span class="age" id="alerts-age"></span></h2>
     <p id="alerts-status" class="visually-hidden" aria-live="polite" aria-atomic="true"></p>
     <div id="alerts-content">Loading…</div>
+  </section>
+  <section class="wide stacked" id="coordinators">
+    <h2>Coordinators <span class="age" id="coordinators-age"></span></h2>
+    <p id="coordinators-status" class="visually-hidden" aria-live="polite" aria-atomic="true"></p>
+    <div id="coordinators-content">Loading…</div>
   </section>
   <section class="wide stacked" id="capacity">
     <h2>Capacity summary <span class="age" id="usage-age"></span> <a class="more" href="/ai-accounts">AI accounts →</a> <a class="more" href="/subscriptions">Full subscriptions →</a></h2>
@@ -295,6 +300,47 @@ function renderWorkingNow(active) {
     ];
   });
   return table(["Agent", "Model", "Account / pool", "Age"], rows, true);
+}
+
+const COORDINATOR_STATE = {running: "Running", waiting: "Waiting", finished: "Finished", missing: "Missing"};
+const COORDINATOR_REPORT = {none: "No report yet", overdue: "Report overdue", not_applicable: "No report required"};
+
+function coordinatorLink(item, kind, fallback) {
+  if (!item) return escapeHtml(fallback);
+  const label = escapeHtml(item.name || fallback);
+  const path = /^https:\/\/github\.com\/[\w.-]+\/[\w.-]+\/(issues|pull)\/[1-9]\d*$/;
+  const match = typeof item.url === "string" && item.url.match(path);
+  return match && match[1] === kind ? `<a href="${escapeHtml(item.url)}">${label}</a>` : label;
+}
+
+function renderCoordinators(view) {
+  if (!Array.isArray(view?.coordinators)) return unknown("coordinator data unavailable");
+  const first = row => row.attention === true ? 0 : 1;
+  const rows = [...view.coordinators].sort((a, b) => first(a) - first(b)).map(row => {
+    const state = COORDINATOR_STATE[row.state] || "Unknown";
+    const report = COORDINATOR_REPORT[row.report_state]
+      || (toDate(row.last_report_at) ? utc(row.last_report_at) : "Unknown");
+    const milestone = coordinatorLink(row.milestone, "issues", "Milestone unknown");
+    const prs = Array.isArray(row.pull_requests) ? row.pull_requests.map(pr => coordinatorLink(pr, "pull", "Pull request")) : null;
+    const workers = Array.isArray(row.workers)
+      ? row.workers.map(worker => `${displayAgent(worker.agent) || "Unknown agent"} (${worker.state})`).join(", ") || "None"
+      : "Unknown";
+    const context = typeof row.context_percent === "number" && Number.isFinite(row.context_percent)
+      ? `${row.context_percent.toFixed(1)}%` : "Unknown";
+    const reportTime = row.report_state === "overdue" && toDate(row.last_report_at)
+      ? ` (${utc(row.last_report_at)})` : "";
+    return [
+      td(`<strong>${escapeHtml(row.name || "Unknown")}</strong><br>${escapeHtml(row.coordinator || "Unknown")} · ${escapeHtml(row.model || "Unknown")}`),
+      td(`<strong>${escapeHtml(state)}</strong><br>${escapeHtml(report + reportTime)}`, row.attention === true ? "bad" : ""),
+      td(`${milestone}<br>${escapeHtml(row.task || "Task unknown")}<br>Blocker: ${escapeHtml(row.blocker ?? "Unknown")}`
+         + (row.landed ? `<br>Landed: ${escapeHtml(row.landed)}` : "")
+         + (row.need ? `<br>Needs: ${escapeHtml(row.need)}` : "")),
+      td(`Workers: ${escapeHtml(workers)}<br>Context: ${escapeHtml(context)}<br>Open PRs: ${prs ? prs.join(", ") || "None" : "Unknown"}`),
+    ];
+  });
+  const notice = view.registry_available !== true ? '<p class="warn">Coordinator roster unavailable.</p>'
+    : view.reporting_policy_available !== true ? '<p class="warn">Reporting policy unavailable.</p>' : "";
+  return notice + table(["Coordinator", "Status and last report", "Current work", "Workers and links"], rows, true);
 }
 
 function renderQueueSummary(prs, prState = null, ageS = null) {
@@ -739,6 +785,7 @@ function renderChips(latest) {
 
 const PANELS = [
   {id: "alerts", label: "Alerts", urls: ["/api/ops/v1/alerts"], render: renderAlerts},
+  {id: "coordinators", label: "Coordinators", urls: ["/api/session-streams/v1/coordinators"], render: renderCoordinators},
   {
     id: "usage",
     label: "Capacity summary",

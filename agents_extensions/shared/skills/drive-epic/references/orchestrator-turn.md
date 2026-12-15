@@ -40,6 +40,21 @@ never starts another turn.
   the previous settles. That one is an operating rule; the code does not enforce it.
 - At most 4 child tasks per turn (`DISPATCH_MAX_CHILDREN_PER_TURN`, ceiling 4).
 
+## Report current work
+
+Publish an ordinary Fleet Comms message to `claude-cto` from your exact dispatch task ID with
+`--kind status`. Use one JSON object as the body.
+
+```json
+{"schema":"coordinator-report.v1","landed":"The API change merged.","moving":"Waiting on CI.","stuck":"","need":""}
+```
+
+Each value is one short plain-English sentence or an empty string. Begin `moving` with `Waiting`
+when the turn is waiting. Write text safe to show in Monitor and omit paths, URLs, credentials,
+private references and control-plane details. The latest valid report for the current turn supplies
+the work, blocker and report time in Overview. The expected streams and allowed reporting silence
+are in `lu_machinery/config/coordinator_reporting.yaml`.
+
 ## What a turn may and may not do
 
 - May: dispatch workers (each owns its chain, rules core P1) and write one `lu-driver-state`

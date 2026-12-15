@@ -385,6 +385,7 @@ def test_machinery_split_pages_contracts_shared_assets_and_scoped_reads():
     expected_apis = {
         "index.html": {
             "/api/ops/v1/alerts",
+            "/api/session-streams/v1/coordinators",
             "/api/ops/v1/disk",
             "/api/runtime/subscriptions",
             "/api/runtime/logins",
@@ -1271,6 +1272,48 @@ assert.match(M.prChips(partial, '/pull-requests', 'fresh', 125).join(''), /cover
 """
     ran = subprocess.run(
         ["node", "-e", node_script, str(dashboards / "machinery.js")],
+        check=False,
+        capture_output=True,
+        text=True,
+        timeout=15,
+    )
+    assert ran.returncode == 0, ran.stderr
+
+
+def test_overview_coordinators_put_attention_first_and_escape_status_text():
+    """Defect class: the Overview hides missing seats, or coordinator text or links inject HTML."""
+    import subprocess
+
+    from lu_machinery.common.repo_root import machinery_path
+
+    dashboards = machinery_path("api/dashboards")
+    script = r"""
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const M = require(process.argv[1]);
+const page = fs.readFileSync(process.argv[2], 'utf8');
+assert.match(page, /id="coordinators-content"/);
+assert.match(page, /id: "coordinators".*\/api\/session-streams\/v1\/coordinators/);
+const inline = page.split('<script>')[1].split('</script>')[0];
+const functions = inline.slice(0, inline.indexOf('\nconst PANELS = ['));
+const render = new Function('Machinery', functions + '\nreturn renderCoordinators;')(M);
+const markup = render({registry_available: true, coordinators: [
+  {name: 'Active stream', state: 'running', task: '<img src=x>', workers: [{agent: 'codex', state: 'running'}],
+   milestone: {name: 'Launch', url: 'https://github.com/example/project/issues/1'}},
+  {name: 'Completed stream', state: 'finished', pull_requests: [{name: 'PR #8', url: 'javascript:alert(1)'}]},
+  {name: 'Missing stream', state: 'missing', attention: true, report_state: 'none'},
+]});
+assert.ok(markup.indexOf('Missing stream') < markup.indexOf('Active stream'));
+assert.match(markup, /class="bad".*Missing/);
+assert.match(markup, /Finished/);
+assert.match(markup, /No report yet/);
+assert.match(markup, /&lt;img src=x&gt;/);
+assert.match(markup, /href="https:\/\/github\.com\/example\/project\/issues\/1"/);
+assert.doesNotMatch(markup, /<img|javascript:/);
+assert.match(render({registry_available: false, coordinators: []}), /roster unavailable/);
+"""
+    ran = subprocess.run(
+        ["node", "-e", script, str(dashboards / "machinery.js"), str(dashboards / "index.html")],
         check=False,
         capture_output=True,
         text=True,

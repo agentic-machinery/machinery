@@ -124,6 +124,29 @@ def _validate_contract_canary_accounts(data: Any, file_path: Path) -> None:
             _fail(file_path, route, f"must be one of {', '.join(labels)}")
 
 
+def _validate_coordinator_reporting(data: Any, file_path: Path) -> None:
+    root = _require_dict(data, file_path, "<root>")
+    keys = frozenset({"schema_version", "streams"})
+    _check_keys(root, file_path, "", required=keys, allowed=keys)
+    if root["schema_version"] != "coordinator-reporting.v1":
+        _fail(file_path, "schema_version", "must be 'coordinator-reporting.v1'")
+    required = frozenset({"epic", "name", "milestone"})
+    seen: set[int] = set()
+    for index, value in enumerate(_require_list(root["streams"], file_path, "streams")):
+        path = f"streams[{index}]"
+        row = _require_dict(value, file_path, path)
+        _check_keys(row, file_path, path, required=required, allowed=required | {"silence_minutes"})
+        epic = _require_int(row["epic"], file_path, f"{path}.epic", min_val=1)
+        if epic in seen:
+            _fail(file_path, f"{path}.epic", "duplicate stream epic")
+        seen.add(epic)
+        for field in ("name", "milestone"):
+            label = _require_str(row[field], file_path, f"{path}.{field}")
+            if len(label) > 160 or not label.isprintable():
+                _fail(file_path, f"{path}.{field}", "must be at most 160 printable characters")
+        _require_int(row.get("silence_minutes", 60), file_path, f"{path}.silence_minutes", min_val=1, max_val=1440)
+
+
 def _validate_pool_pace(data: Any, file_path: Path) -> None:
     root = _require_dict(data, file_path, "<root>")
     _check_keys(
@@ -1205,6 +1228,7 @@ _BUILTIN_SCHEMAS: dict[str, ValidatorFn] = {
     "code_owners.yaml": _validate_code_owners,
     "context_profiles.yaml": _validate_context_profiles,
     "contract_canary_accounts.yaml": _validate_contract_canary_accounts,
+    "coordinator_reporting.yaml": _validate_coordinator_reporting,
     "credit_lanes.yaml": _validate_credit_lanes,
     "driver_lanes.json": _validate_driver_lanes,
     "fleet_communications.yaml": _validate_fleet_communications,
