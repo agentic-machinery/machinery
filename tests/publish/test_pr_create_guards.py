@@ -77,7 +77,7 @@ def test_issue_create_wrong_stream_parent(
     runner, sent = _make_runner(issues=issues)
     args = [
         "issue-create", "--repo", repo, "--title", "Track work",
-        "--body", "## Outcome\n\nDeliver the outcome.\n\n- [ ] **AC-01** — Verify it.",
+        "--body", "## Outcome\n\nDeliver the outcome.\u2028Keep it verified.\n\n- [ ] **AC-01** — Verify it.",
     ]
     status = pub.main([*args, "--dry-run"], runner=runner)
     captured = capsys.readouterr()
@@ -124,18 +124,25 @@ def test_issue_create_wrong_stream_parent(
         assert not created and not links
 
 
-@pytest.mark.parametrize("criteria", [
-    "",
-    "\n## Acceptance criteria\n\nThe operation works.",
-    "\n```markdown\n- [ ] **AC-01** — Example only.\n```",
+@pytest.mark.parametrize(("prefix", "criteria"), [
+    ("", ""),
+    ("", "\n## Acceptance criteria\n\nThe operation works."),
+    ("", "\n```markdown\n- [ ] **AC-01** — Example only.\n```"),
+    ("## Notes\n\nThe icon uses <svg></svg>.\n\n", ""),
+    ("> " * 24 + "Nested context.\n\n", ""),
+    (
+        "## Notes\n\nCopied context\u2028with\u2028line\u2028separators.\n\n",
+        "\n```markdown\n- [ ] **AC-01** — Example only.\n```\n\n- Ordinary bullet.",
+    ),
+    ("", "\n- Ordinary bullet.\u2028- [ ] **AC-01** — Text on the same Markdown line."),
 ])
-def test_issue_create_refuses_task_card_without_stable_criteria(criteria: str, tmp_path: Path) -> None:
+def test_issue_create_refuses_task_card_without_stable_criteria(prefix: str, criteria: str, tmp_path: Path) -> None:
     """Defect class: outcome-shaped task cards publish with absent or prose-only criteria."""
     runner, sent = _make_runner()
     with pytest.raises(gate.PublishBlocked, match="ACCEPTANCE_CRITERIA_REFUSED"):
         pub.publish(
             "issue-create", repo="unit/public", title="Track work", parent=42,
-            body="## Outcome\n\nDeliver the outcome.\n" + criteria, cwd=tmp_path, runner=runner,
+            body=prefix + "## Outcome\n\nDeliver the outcome.\n" + criteria, cwd=tmp_path, runner=runner,
         )
     assert not sent
 
@@ -147,6 +154,10 @@ def test_issue_create_refuses_task_card_without_stable_criteria(criteria: str, t
         ("completed", "- [ ] **AC-01** — Check it.", True),
         (None, "- [ ] AC-01: Check it.", True),
         ("completed", "## Acceptance criteria\n\n- [ ] Check the output.", True),
+        ("completed", "## Notes\n\nThe icon uses <svg></svg>.\n\n## Acceptance criteria\n\n- [ ] Verify it.", True),
+        ("completed", "## Outcome\n\nCopied\u2028text.\n\n- [ ] **AC-01** — Still open.", True),
+        ("completed", "## Acceptance criteria\n\n### Verification\n\n- [ ] Verify it.", True),
+        ("completed", "## Acceptance criteria\n\n### Verification\n\n- [x] Verified.\n\n## Notes\n\n- [ ] Later.", False),
         ("completed", "- [x] **AC-01** — Check it.\n\n## Notes\n\n- [ ] Later.", False),
         ("completed", "```markdown\n- [ ] **AC-01** — Example only.\n```", False),
         ("not planned", "- [ ] **AC-01** — Check it.", False),

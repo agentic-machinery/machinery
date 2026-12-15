@@ -29,7 +29,7 @@ import yaml
 
 from lu_machinery import cto_safe_mode
 from lu_machinery.ci.pr_issue_link import ISSUE_LINK_RE as _ISSUE_LINK_RE
-from lu_machinery.ci.pr_issue_link import _markdown_parser, _prose_blocks, classify_compare_files, has_inline_card
+from lu_machinery.ci.pr_issue_link import _markdown_parser, classify_compare_files, has_inline_card
 from lu_machinery.ci.pr_issue_link import markdown_prose as _markdown_prose
 from lu_machinery.common import github_client, json_depth
 from lu_machinery.common.repo_root import PRODUCT_ROOT_ENV, product_root
@@ -1303,26 +1303,51 @@ def _prepare_recovery(verb, fields, dest, cwd, environment, runner):
     return path, number, head, action, evidence, rerun_mode, require_current_head
 
 
-def _issue_criteria(body, *, required=False):
-    """Use the task lifecycle's stable-ID grammar for issue admission and close."""
+def _issue_criteria(body, *, require_for_outcome=False):
+    """Read stable-ID criteria and find open legacy checkboxes in criteria sections."""
     from lu_machinery.orchestration import task_lifecycle
 
-    # Keep source line numbers while excluding checklist examples inside code and HTML blocks.
-    list_lines = {
-        token.map[0] for token in _markdown_parser().parse(body) if token.type == "list_item_open" and token.map
-    }
-    checklist = "\n".join(line if index in list_lines else "" for index, line in enumerate(body.splitlines()))
+    parser = _markdown_parser()
+    tokens = parser.parse(body)
+    if any(token.level >= parser.options["maxNesting"] - 1 for token in tokens):
+        raise gate.PublishBlocked("ACCEPTANCE_CRITERIA_REFUSED: issue body exceeds the Markdown nesting limit.")
+
+    # Token maps use CommonMark line endings. Preserve their line numbers in lifecycle diagnostics.
+    lines = re.split(r"\r\n?|\n", body)
+    checklist = [""] * len(lines)
+    outcome = False
+    open_legacy = False
+    criteria_level = None
+    for index, token in enumerate(tokens):
+        if token.type == "heading_open" and token.level == 0:
+            heading = "".join(
+                child.content if child.type == "text" else "\0"
+                for child in tokens[index + 1].children or () if not child.nesting
+            ).strip().casefold()
+            level = int(token.tag[1])
+            outcome |= level == 2 and heading == "outcome"
+            if criteria_level is not None and level <= criteria_level:
+                criteria_level = None
+            if heading == "acceptance criteria" and criteria_level is None:
+                criteria_level = level
+        elif token.type == "list_item_open" and token.map:
+            line_number = token.map[0]
+            # The lifecycle also splits on Unicode separators. Only the fragment at the actual list marker counts.
+            checklist[line_number] = lines[line_number].splitlines()[0]
+            if criteria_level is not None and tokens[index + 1].type == "paragraph_open":
+                item = tokens[index + 2]
+                open_legacy |= item.type == "inline" and bool(re.match(r"^\[[ \t]\][ \t]+", item.content))
     try:
-        return task_lifecycle.parse_issue_acceptance_criteria(checklist)
+        return task_lifecycle.parse_issue_acceptance_criteria("\n".join(checklist)), open_legacy
     except task_lifecycle.MalformedAcceptanceCriterion as exc:
         raise gate.PublishBlocked(
             f"ACCEPTANCE_CRITERIA_REFUSED: line {exc.line_number}: the task lifecycle rejects it ({exc}; "
             "use `- [ ] **AC-01** — text`)."
         ) from None
     except task_lifecycle.LifecycleError as exc:
-        if required or str(exc) != task_lifecycle.NO_ACCEPTANCE_CRITERIA:
+        if (require_for_outcome and outcome) or str(exc) != task_lifecycle.NO_ACCEPTANCE_CRITERIA:
             raise gate.PublishBlocked(f"ACCEPTANCE_CRITERIA_REFUSED: {exc}") from None
-        return []
+        return [], open_legacy
 
 
 def _require_completed_issue_criteria(read_runner, dest, number, cwd, environment, *, injected):
@@ -1337,20 +1362,15 @@ def _require_completed_issue_criteria(read_runner, dest, number, cwd, environmen
     ):
         raise gate.PublishBlocked(f"ISSUE_CLOSE_UNVERIFIABLE: issue #{number} body is unreadable; nothing was closed.")
 
-    body = document["body"] or ""
-    unchecked = [item["id"] for item in _issue_criteria(body) if not item["checked"]]
+    criteria, open_legacy = _issue_criteria(document["body"] or "")
+    unchecked = [item["id"] for item in criteria if not item["checked"]]
     if unchecked:
         raise gate.PublishBlocked(
             f"ISSUE_CLOSE_OPEN_CRITERIA: issue #{number} still has unchecked criteria ({', '.join(unchecked)})."
         )
 
-    # Older issues can have checkboxes without stable IDs. Scope those to their criteria section.
-    in_criteria = False
-    for heading, prose in _prose_blocks(body):
-        if heading:
-            in_criteria = prose.strip().casefold() == "acceptance criteria"
-        elif in_criteria and re.match(r"^\[[ \t]\][ \t]+", prose):
-            raise gate.PublishBlocked(f"ISSUE_CLOSE_OPEN_CRITERIA: issue #{number} still has unchecked criteria.")
+    if open_legacy:
+        raise gate.PublishBlocked(f"ISSUE_CLOSE_OPEN_CRITERIA: issue #{number} still has unchecked criteria.")
 
 
 def _issue_node(read_runner, gh_repo, number, cwd, environment, *, allowed_slugs=None):
@@ -6311,11 +6331,7 @@ def publish(
                 except UnicodeError:
                     raise gate.PublishBlocked("OPSEC: publisher text is not UTF-8.") from None
         if verb in {"issue-create", "issue-edit"} and "body" in fields:
-            body = fields["body"]
-            card = verb == "issue-create" and any(
-                heading == "h2" and prose.strip().casefold() == "outcome" for heading, prose in _prose_blocks(body)
-            )
-            _issue_criteria(body, required=card)
+            _issue_criteria(fields["body"], require_for_outcome=verb == "issue-create")
         _refuse_verdict_markers(verb, fields)
         thread_active_repo = None
         thread_actor = None
