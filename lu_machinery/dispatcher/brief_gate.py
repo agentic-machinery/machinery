@@ -18,6 +18,7 @@ from lu_machinery.dispatcher import git, placement
 from lu_machinery.guardrails.delegate_ownership import owned_path_matcher, path_is_owned, sanitize_for_display
 from lu_machinery.review.model_catalog import REVIEW_SELECTION_PROFILES, VALID_RISKS
 from lu_machinery.review.security_paths import is_security_sensitive_change
+from lu_machinery.state_paths import TASKS_PARTS
 
 if TYPE_CHECKING:
     from argparse import Namespace
@@ -28,6 +29,7 @@ _HEADER = re.compile(
 )
 _FULL = re.compile(r"(?im)^[ \t]*/?full[- ](?:send|stop)\b")
 _INPUT = re.compile(r"""(?<![^\s`'"(,;:])(?P<root>[^\s`'"[\](){},;:]*\.inputs)(?P<path>/[^\s`'"\])},;:]*)?(?=$|[\s`'"\])},;:.])""")
+_TEST_MANIFEST = "tests/machinery_tests.txt"
 _REGISTRIES = ("MANIFEST.in", "lu_machinery/agent_deploy/release.v1.json")
 
 
@@ -89,7 +91,7 @@ def _readable(root: Path, relative: str) -> bool:
 
 def _inputs(result: Result, args: Namespace, record_path: Path, mounts: frozenset[str]) -> None:
     root = record_path.with_suffix(".inputs")
-    allowed = {root.name, f"batch_state/tasks/{root.name}", str(root), f"$LU_TASKS_DIR/{root.name}"}
+    allowed = {root.name, str(PurePosixPath(*TASKS_PARTS, root.name)), str(root), f"$LU_TASKS_DIR/{root.name}"}
     if args.mode == "read-only":
         # Host-only files are not visible through a read-only worker's mounts.
         in_inputs = False
@@ -257,7 +259,7 @@ def check_scope(result: Result, args: Namespace, repo: Path, sha: str) -> None:
         if source.suffix == ".py" and source.parts[0] != "tests":
             base = source.relative_to("lu_machinery") if source.parts[0] == "lu_machinery" else source
             companions.add(f"tests/{base.with_name('test_' + base.name)}")
-    probes = paths | companions | set(_REGISTRIES)
+    probes = paths | companions | set(_REGISTRIES) | {_TEST_MANIFEST}
     probes.update(str(parent) for item in paths for parent in PurePosixPath(item).parents if parent.parts)
     try:
         rows = git._verification_git(repo, "--literal-pathspecs", "ls-tree", "-zt", "--full-tree", sha,
@@ -275,7 +277,12 @@ def check_scope(result: Result, args: Namespace, repo: Path, sha: str) -> None:
         elif path in modes and path in new:
             result.refuse("brief_path_invalid", f"New path already exists at start: {path}")
     required = companions.intersection(modes)
-    if any(path.startswith("agents_extensions/shared/") for path in new | deleted | (owned - modes.keys())):
+    changed_names = new | deleted | (owned - modes.keys())
+    if _TEST_MANIFEST in modes and any(
+        path.startswith("tests/") and PurePosixPath(path).match("test_*.py") for path in changed_names
+    ):
+        required.add(_TEST_MANIFEST)
+    if any(path.startswith("agents_extensions/shared/") for path in changed_names):
         required.update(set(_REGISTRIES).intersection(modes))
     for target in sorted(required):
         if not path_is_owned(target, list(owned)):

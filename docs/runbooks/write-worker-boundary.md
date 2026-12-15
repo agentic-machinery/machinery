@@ -24,7 +24,7 @@ On success the plan shows the start commit, account choice and `brief_gate.appen
 Neither result starts a worker or creates a task. Remove the flag to launch the same request.
 
 Use a separate line for each field. For example, a write with `--task-id example`,
-`--agent codex` and ownership of both files might say
+`--agent codex` and ownership of both files and the test manifest might say
 
 ```text
 Card: #42
@@ -37,8 +37,8 @@ Test path: tests/test_reader.py
 * Give every file or directory as a literal repository-relative `--owned-path`. Declare
   additions with `New path` and removals with `Delete path`. A rename takes both. The
   dispatcher checks the planned Git tree, including symlinks and submodules. Include
-  matching tests, generated outputs and the packaging and release registries for shared
-  resources. A declaration never grants ownership.
+  matching tests, generated outputs, the test manifest for test additions or removals,
+  and the packaging and release registries for shared resources. A declaration never grants ownership.
 * Use `Full-send`, `Full-stop`, a `Delivery` field or a publish branch. Continuing a PR
   requires its branch. For read-only file requests specify inline delivery in the reply
   or a task artifact destination. Stage inputs in the receiving task's `.inputs`

@@ -34,7 +34,7 @@ def tree(tmp_path):
     tmp_path = tmp_path / "repo"
     tmp_path.mkdir()
     run_git(tmp_path, "init", "-q", "-b", "main")
-    for item in ("MANIFEST.in", "lu_machinery/agent_deploy/release.v1.json",
+    for item in ("MANIFEST.in", "tests/machinery_tests.txt", "lu_machinery/agent_deploy/release.v1.json",
                  "agents_extensions/shared/rules/existing.md", "src/parser.py", "tests/src/test_parser.py"):
         file = tmp_path / item
         file.parent.mkdir(parents=True, exist_ok=True)
@@ -276,3 +276,13 @@ def test_explicit_input_requires_the_workers_mount_not_the_host_source(tmp_path)
         report = brief_gate.inspect(args, f"Input: {path}", "agy", tmp_path / "adm-worker.json",
                                     mounts=frozenset({"/agy-inputs/0"}))
         assert ("brief_input_unreadable" in dict(report.refusals)) == (path != "/agy-inputs/0")
+
+
+@pytest.mark.parametrize("operation,name", [("New", "test_added"), ("Delete", "test_parser")])
+def test_unregistered_test_change_would_stop_collection_before_any_shard_runs(tree, operation, name):
+    path = f"tests/src/{name}.py"
+    text = BRIEF + f"{operation} path: {path}"
+    assert evaluate(tree, text, path) == [
+        ("brief_scope_incomplete", "missing --owned-path tests/machinery_tests.txt")
+    ]
+    assert evaluate(tree, text, path, "tests/machinery_tests.txt") == []
