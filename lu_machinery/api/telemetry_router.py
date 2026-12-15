@@ -22,18 +22,15 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager, closing
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
-from functools import cache
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 from urllib.parse import urlsplit
 
-import yaml
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from lu_machinery.common import json_depth
-from lu_machinery.common.repo_root import machinery_path
 from lu_machinery.common.safe_open import safe_open_below
 from lu_machinery.lib.readonly_sqlite import SQLiteConnection
 from lu_machinery.telemetry import emit as telemetry_emit
@@ -428,781 +425,228 @@ def stored_public_failures(ctx: MonitorContext) -> dict[str, Any] | None:
 # --- Monitor health projection on /api/telemetry/v1/errors?view=monitor (#2594) --------------------------------------
 
 _TASK_META_MAX_BYTES = 256 * 1024
-
-_STAGE_PLAIN: dict[str, str] = {
-    "admission": "Start check",
-    "run": "Run",
-    "review": "Review",
-    "ci": "Automated checks (CI)",
-    "merge_group": "Merge queue",
-    "landing": "Merge",
-}
-
-_REFUSAL_PLAIN: dict[str, str] = {
-    "admission_capacity": "No free worker slot on the host",
-    "route_eligibility": "Selected model route was not eligible",
-    "review_setup_refusal": "Review prerequisites were not met",
-    "account_check": "Account quota or sign-in check refused start",
-    "headroom": "Not enough account headroom left",
-    "boundary_refusal": "Workspace or path safety check refused start",
-    "reason_unknown": "Refusal reason unknown (unreadable)",
-}
-
-_UNKNOWN_REASON_PLAIN: dict[str, str] = {
-    "settlement_cause_not_recorded": "Run finished without a recorded cause",
-    "ci_attempt_not_bound": "CI result could not be bound to an exact attempt",
-    "ci_conclusion_unavailable": "CI result had no readable conclusion",
-    "ci_binding_reason_not_recorded": "CI result could not be bound to this change",
-    "legacy_ci_binding_stale_head": "CI ran on a different revision than the recorded head",
-    "legacy_ci_binding_ambiguous": "CI run matched more than one change",
-    "legacy_ci_binding_missing": "CI run was missing its change link",
-    "merge_group_failure_not_attributed_to_selected_pr": "Merge queue failed without attributing a single change",
-}
-
-_RECOVERY_PLAIN: dict[str, str] = {
-    "later_attempt_succeeded": "A later attempt of this task succeeded",
+_STAGE_PLAIN = {"admission": "Start check", "run": "Run", "review": "Review", "ci": "Automated checks (CI)",
+                "merge_group": "Merge queue", "landing": "Merge"}
+_RECOVERY_PLAIN = {
+    "later_attempt_succeeded": "A later attempt succeeded",
     "later_review_recorded": "A later review verdict was recorded on this revision",
-    "later_ci_passed_same_head": "A later automated check passed on the same revision",
+    "later_ci_passed_same_head": "A later check passed on the same revision",
     "pr_merged": "The change merged later",
 }
-
-_STREAM_LABELS: dict[str, str] = {
-    "epics": "CTO",
-    "infra-harness": "Infrastructure lane",
-    "devops": "DevOps lane",
-    "monitor": "Monitor lane",
-    "curriculum-upgrade": "Curriculum lane",
-    "core-quality": "Core quality lane",
-    "kube-dojo": "KubeDojo lane",
-    "docs-knowledge": "Docs lane",
-    "atlas-practice": "Atlas & Practice lane",
-    "practice": "Practice lane",
-    "corpus-channels": "Corpus lane",
-    "open-model-data": "Open-model data lane",
-    "seminars-folk": "Folk seminars lane",
-    "seminars-bio": "Bio seminars lane",
-    "seminars-cross": "Cross-seminar lane",
-    "hramatka": "Hramatka lane",
-    "ukrainian-llm-eval": "Evaluation lane",
+# Single table from typed code to (symptom, cause_plain, next_check); unlisted codes show "Cause unknown".
+_CODE_COPY: dict[str, tuple[str, str, str]] = {
+    "admission_capacity": ("Not started when requested", "No free worker slot on the host", "Check host slot room before retrying."),
+    "route_eligibility": ("Not started when requested", "Selected model route was not eligible", "Check route eligibility before retrying."),
+    "review_setup_refusal": ("Not started when requested", "Review prerequisites were not met", "Check review prerequisites before retrying."),
+    "account_check": ("Not started when requested", "Account quota or sign-in check refused start", "Check account status before retrying."),
+    "headroom": ("Not started when requested", "Not enough account headroom left", "Wait for headroom to recover before retrying."),
+    "boundary_refusal": ("Not started when requested", "Workspace or path safety check refused start", "Check owned paths before retrying."),
+    "stdout_silence_timeout": ("Timed out with no output", "No output before the silence limit", "Open the attempt timeline to see where it stalled."),
+    "process_deadline_timeout": ("Timed out before finishing", "Exceeded the hard time limit", "Open the attempt timeline to see where it spent time."),
+    "initial_response_timeout": ("Timed out waiting for first response", "No initial response from the agent", "Check provider health and open the attempt timeline."),
+    "orchestrator_handoff": ("Coordinator ended its turn before delivering", "Coordinator handed off before delivering", "Check whether the successor continued this work."),
+    "rate_limited": ("Stopped by provider rate limit", "Provider rate limit reached", "Wait for account headroom to reset."),
+    "cancelled": ("Cancelled before finishing", "Cancelled on purpose", "Not counted as a failure."),
+    "settlement_cause_not_recorded": ("Run finished without a recorded cause", "Measuring or reporting fault", "Open the timeline to inspect missing fields."),
+    "ci_attempt_not_bound": ("CI result could not be bound to an exact attempt", "Measuring or reporting fault", "Open the timeline to inspect CI binding."),
+    "ci_conclusion_unavailable": ("CI result had no readable conclusion", "Measuring or reporting fault", "Open the timeline to inspect CI binding."),
+    "ci_binding_reason_not_recorded": ("CI result could not be bound to this change", "Measuring or reporting fault", "Open the timeline to inspect CI binding."),
 }
-
-_WORK_KIND_BY_FAMILY: dict[str, str] = {
-    "monitor": "Monitor update",
-    "infrastructure": "Infrastructure change",
-    "cto-handoff": "Coordinator handoff change",
-    "curriculum": "Course content work",
-    "fresh-build-lesson-review": "Course lesson review",
-    "fresh-build-plan-review": "Course plan review",
-    "folk-seminar-research": "Seminar research",
-    "readonly_recon": "Read-only investigation",
-    "design": "Design review",
-}
-
-_WORK_KIND_BY_ROLE: dict[str, str] = {
-    "reviewer": "Independent review",
-    "review": "Independent review",
-    "curriculum-build": "Course content build",
-    "writer": "Content writing",
-    "seminar-research": "Seminar research",
-    "plan-audit": "Plan audit",
-    "researcher": "Read-only investigation",
-    "driver": "Stream coordination turn",
-    "test": "Test verification",
-    "author": "Code or content change",
-    "developer": "Code change",
-    "implementation": "Code change",
-}
-
 _MONITOR_PROJECTS = api_config.monitor_projects
 _CACHED_TOKEN_SNAPSHOT = model_stats_router.cached_snapshot
 _STORED_ALERTS = ops_router.stored_alerts
 
 
-@cache
-def _stream_epic_owners() -> dict[int, str]:
-    """Map registered epic numbers in ``issue_streams.yaml`` to safe lane owner labels."""
-    try:
-        raw = yaml.safe_load(machinery_path("config/issue_streams.yaml").read_text(encoding="utf-8"))
-    except (OSError, yaml.YAMLError, RuntimeError):
-        return {}
-    if not isinstance(raw, dict):
-        return {}
-    mapping: dict[int, str] = {}
-
-    def _collect(streams_obj: object) -> None:
-        if not isinstance(streams_obj, dict):
-            return
-        for stream_key, cfg in streams_obj.items():
-            if not isinstance(stream_key, str) or not isinstance(cfg, dict):
-                continue
-            label = _STREAM_LABELS.get(stream_key, f"{stream_key.replace('-', ' ').capitalize()} lane")
-            for epic in cfg.get("epics") or ():
-                if type(epic) is int:
-                    mapping[epic] = label
-
-    _collect(raw.get("streams"))
-    repos_obj = raw.get("repos")
-    if isinstance(repos_obj, dict):
-        for repo_cfg in repos_obj.values():
-            if isinstance(repo_cfg, dict):
-                _collect(repo_cfg.get("streams"))
-    return mapping
-
-
-def _read_task_owner_meta(batch_state: Path, task_id: str | None, caller: telemetry_query.Caller) -> dict[str, str | None]:
-    """Read bounded, safe ownership metadata from ``batch_state/tasks/<task_id>.json`` for trusted callers only."""
+def _read_task_owner(batch_state: Path, task_id: str | None, expected_repo: str | None,
+                     caller: telemetry_query.Caller) -> str | None:
+    """Read recorded ``parent_stream`` or ``initiator`` from the task record for trusted callers; no inference."""
     if caller is not telemetry_query.TRUSTED_CALLER or not task_id or not telemetry_emit._TASK_ID.match(task_id):
-        return {}
-    tasks_dir = batch_state / "tasks"
+        return None
     try:
-        dir_fd = os.open(tasks_dir, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
+        dir_fd = os.open(batch_state / "tasks", os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
     except OSError:
-        return {}
+        return None
     try:
-        try:
-            fd = safe_open_below(dir_fd, f"{task_id}.json", os.O_RDONLY)
-        except OSError:
-            return {}
-        with os.fdopen(fd, "rb") as stream:
+        with os.fdopen(safe_open_below(dir_fd, f"{task_id}.json", os.O_RDONLY), "rb") as stream:
             raw = stream.read(_TASK_META_MAX_BYTES + 1)
+    except OSError:
+        return None
     finally:
         os.close(dir_fd)
-    if len(raw) > _TASK_META_MAX_BYTES:
-        return {}
     try:
-        record = json_depth.loads(raw, max_depth=32)
+        rec = json_depth.loads(raw, max_depth=32) if len(raw) <= _TASK_META_MAX_BYTES else None
     except (ValueError, RecursionError):
-        return {}
-    if not isinstance(record, dict):
-        return {}
-    out: dict[str, str | None] = {}
-    for key in ("initiator", "parent_stream", "parent_task_id", "research_role", "research_task_family", "mode", "repo"):
-        val = record.get(key)
-        out[key] = val.strip() if isinstance(val, str) and val.strip() and len(val.strip()) <= 128 else None
-    return out
+        return None
+    if not isinstance(rec, dict) or (expected_repo and isinstance(rec.get("repo"), str) and rec["repo"] and rec["repo"] != expected_repo):
+        return None
+    for key in ("parent_stream", "initiator"):
+        if isinstance(val := rec.get(key), str) and (cleaned := val.strip()) and len(cleaned) <= 128 and not any(ord(c) < 32 for c in cleaned):
+            return cleaned
+    return None
 
 
-def _owner_from_task_meta(meta: dict[str, str | None]) -> tuple[str | None, str]:
-    """Resolve who looks at a task strictly from recorded coordinator or lane fields."""
-    parent_stream = meta.get("parent_stream")
-    if parent_stream and parent_stream.startswith("epic:"):
-        num_str = parent_stream[5:]
-        if num_str.isdigit():
-            lane = _stream_epic_owners().get(int(num_str))
-            if lane:
-                return lane, "task_record_stream"
-            return f"Stream coordinator ({parent_stream})", "task_record_stream"
-    initiator = meta.get("initiator")
-    if initiator:
-        low = initiator.lower()
-        if low in {"claude-cto", "cto", "codex-cto"}:
-            return "CTO", "task_record_initiator"
-        if low in {"claude-core", "core"} or low.startswith("core-"):
-            return "Core lane", "task_record_initiator"
-        if low in {"infra", "claude-infra"} or low.startswith("infra-"):
-            return "Infrastructure lane", "task_record_initiator"
-        if low.startswith("turn-cto-"):
-            if "-mon" in low:
-                return "Monitor coordinator", "task_record_initiator"
-            if "-mach" in low:
-                return "Machinery coordinator", "task_record_initiator"
-            if "-core" in low:
-                return "Core coordinator", "task_record_initiator"
-            if "-kd" in low:
-                return "KubeDojo coordinator", "task_record_initiator"
-            return "Dispatched coordinator", "task_record_initiator"
-        return "Recorded dispatcher", "task_record_initiator"
-    if meta.get("parent_task_id"):
-        return "Dispatching coordinator", "task_record_parent"
-    return None, "not_recorded"
+def _proj(name: str, status: str, *, key: str | None = None, accent: str | None = None, note: str | None = None) -> dict[str, Any]:
+    return {"name": name, "key": key, "accent": accent, "status": status, "note": note}
 
 
-def _project_attribution(
-    repo: str | None,
-    visibility: str,
-    ticket: object,
-    mp: api_config.MonitorProjects,
-) -> dict[str, Any]:
-    """Attribute a work item to a configured project only on exact verified match; never guess."""
+def _project_attribution(repo: str | None, visibility: str, ticket: object, mp: api_config.MonitorProjects) -> dict[str, Any]:
     if mp.reason is not None:
-        return {
-            "name": "Project unknown",
-            "key": None,
-            "accent": None,
-            "status": "configuration_error",
-            "note": "Project configuration error",
-        }
+        return _proj("Project unknown", "configuration_error", note="Project configuration error")
     if repo is None:
-        return {
-            "name": "Project unknown",
-            "key": None,
-            "accent": None,
-            "status": "unknown",
-            "note": "No repository recorded",
-        }
+        return _proj("Project unknown", "unknown", note="No repository recorded")
     if repo in mp.hidden:
-        return {
-            "name": "Details withheld",
-            "key": None,
-            "accent": None,
-            "status": "withheld",
-            "note": None,
-        }
+        return _proj("Details withheld", "withheld")
     if visibility == telemetry_emit.PRIVATE:
-        priv_key = mp.aggregate_keys.get(repo)
-        label = "Private infrastructure" if priv_key == "infra-private" else "Private project"
-        return {"name": label, "key": None, "accent": None, "status": "private", "note": None}
-
+        return _proj("Private infrastructure" if mp.aggregate_keys.get(repo) == "infra-private" else "Private project", "private")
     active_slug = mp.active_slugs.get(repo)
-    if isinstance(ticket, str) and "#" in ticket and active_slug is not None:
-        ticket_slug = ticket.partition("#")[0].strip().lower()
-        if ticket_slug and ticket_slug != active_slug:
-            return {
-                "name": "Project mismatch",
-                "key": None,
-                "accent": None,
-                "status": "mismatch",
-                "note": "Recorded repository and issue link disagree",
-            }
-    named = mp.named.get(repo)
-    if named is not None and active_slug is not None:
-        return {
-            "name": named.name,
-            "key": named.key,
-            "accent": named.accent,
-            "status": "named",
-            "note": None,
-        }
+    if isinstance(ticket, str) and "#" in ticket and active_slug is not None and ticket.partition("#")[0].strip().lower() != active_slug:
+        return _proj("Project mismatch", "mismatch", note="Repository and issue link disagree")
+    if (named := mp.named.get(repo)) is not None and active_slug is not None:
+        return _proj(named.name, "named", key=named.key, accent=named.accent)
     if repo == "machinery" and active_slug is not None:
-        return {
-            "name": "Machinery",
-            "key": "machinery",
-            "accent": None,
-            "status": "public_other",
-            "note": None,
-        }
+        return _proj("Machinery", "public_other", key="machinery")
     if active_slug is not None:
-        return {
-            "name": "Other public project",
-            "key": None,
-            "accent": None,
-            "status": "public_other",
-            "note": None,
-        }
-    return {
-        "name": "Project unknown",
-        "key": None,
-        "accent": None,
-        "status": "unknown",
-        "note": "Repository is not in the active public catalog",
-    }
+        return _proj("Other public project", "public_other")
+    return _proj("Project unknown", "unknown", note="Repository not in active catalog")
 
 
-def _safe_work_summary(
-    item: dict[str, Any],
-    project: dict[str, Any],
-    meta: dict[str, str | None],
-) -> str:
-    """Plain-English summary of what was being done, without private details or raw identifiers."""
-    stage = item.get("stage")
-    mode = item.get("mode") or meta.get("mode")
-    if project["status"] in {"private", "withheld"}:
-        if stage == "ci":
-            return "Private automated checks (details withheld)"
-        if stage == "merge_group":
-            return "Private merge-queue check (details withheld)"
-        if mode == "read-only":
-            return "Private review or read-only check (details withheld)"
+def _work_label(item: dict[str, Any], project: dict[str, Any]) -> str:
+    if item.get("visibility") == telemetry_emit.PRIVATE or project["status"] in {"private", "withheld"}:
         return "Private work item (details withheld)"
     if project["status"] == "mismatch":
-        return "Work item with mismatched repository and issue metadata"
-
-    family = meta.get("research_task_family")
-    role = meta.get("research_role")
-    if stage == "ci":
-        base = "Automated checks"
-    elif stage == "merge_group":
-        base = "Merge queue check"
-    elif mode == "read-only" and role not in _WORK_KIND_BY_ROLE:
-        base = "Independent review or read-only check"
-    elif family and family in _WORK_KIND_BY_FAMILY:
-        base = _WORK_KIND_BY_FAMILY[family]
-    elif role and role in _WORK_KIND_BY_ROLE:
-        base = _WORK_KIND_BY_ROLE[role]
-    elif mode == "workspace-write":
-        base = "Code or content change"
-    else:
-        base = "Recorded task"
-
-    refs: list[str] = []
-    pr = item.get("pr")
-    if type(pr) is int:
-        refs.append(f"PR #{pr}")
-    ticket = item.get("ticket")
-    if isinstance(ticket, str) and "#" in ticket:
-        issue_num = ticket.rsplit("#", 1)[1]
-        if issue_num.isdigit():
-            refs.append(f"issue #{issue_num}")
-    return f"{base} ({', '.join(refs)})" if refs else base
+        return "Attribution mismatch"
+    refs = ([f"PR #{item['pr']}"] if type(item.get("pr")) is int else [])
+    if isinstance(ticket := item.get("ticket"), str) and "#" in ticket and ticket.rsplit("#", 1)[1].isdigit():
+        refs.append(f"issue #{ticket.rsplit('#', 1)[1]}")
+    return ", ".join(refs) if refs else "Recorded task"
 
 
-def _ci_exact_attempt_cause(batch_state: Path, item: dict[str, Any]) -> tuple[str, bool]:
-    """Read exact-attempt CI failure receipt or staged JUnit presence without guessing across attempts."""
-    drill = item.get("drill") or {}
-    repo, run_id, run_attempt = drill.get("repo"), drill.get("run_id"), drill.get("run_attempt")
-    if not isinstance(repo, str) or type(run_id) is not int or type(run_attempt) is not int or run_attempt < 1:
-        return "Cause unknown (CI attempt not bound)", False
-    junit = telemetry_query.junit_root(batch_state)
-    parts = (repo, str(run_id), str(run_attempt))
-    try:
-        attempt_dir = telemetry_query._attempt_directory(junit, parts)
-    except telemetry_query.Unavailable:
-        return "Cause unknown (test evidence unreadable)", False
-    if attempt_dir is not None:
-        receipt = telemetry_query._ci_failure_receipt(attempt_dir)
-        if receipt is not None:
-            kind = receipt["kind"]
-            if kind == "infrastructure":
-                return "Confirmed CI infrastructure failure", True
-            if kind.startswith("check: "):
-                return f"Named check failed: {kind[7:]}", True
-        try:
-            files = telemetry_query._junit_files(junit, parts, telemetry_query.DEFAULT_SETTINGS)
-        except telemetry_query.Unavailable:
-            files = None
-        if files:
-            return "Failing test recorded for this exact attempt", True
-    return "Cause unknown (no test report staged for this attempt)", False
-
-
-def _symptom_cause_next(
-    batch_state: Path,
-    item: dict[str, Any],
-    *,
-    is_refused: bool = False,
-    is_cancelled: bool = False,
-    is_unknown: bool = False,
-) -> tuple[str, str, bool, str]:
-    """Return ``(symptom, cause_plain, cause_known, next_check)`` in plain words."""
-    stage = item.get("stage")
-    if is_refused:
-        reason = str(item.get("latest_reason") or "reason_unknown")
-        cause = _REFUSAL_PLAIN.get(reason, "Start check refused the task")
-        cause_known = reason in _REFUSAL_PLAIN and reason != "reason_unknown"
-        if item.get("started_later"):
-            return (
-                "Not started when requested; started on a later try",
-                cause,
-                cause_known,
-                "No action needed; the task started later.",
-            )
-        return (
-            "Not started when requested",
-            cause,
-            cause_known,
-            "Check host slot room or route eligibility before retrying.",
-        )
-
+def _describe_item(item: dict[str, Any], *, is_refused: bool, is_cancelled: bool,
+                   is_unknown: bool) -> tuple[str, str, bool, str]:
     if is_cancelled:
-        if stage == "ci":
-            return (
-                "Automated checks were cancelled",
-                "Cancelled on purpose",
-                True,
-                "Not counted as a failure; verify a newer revision ran if needed.",
-            )
-        return (
-            "Task was cancelled before finishing",
-            "Cancelled on purpose",
-            True,
-            "Not counted as a failure.",
-        )
-
-    if is_unknown:
-        reason_key = str(item.get("unknown_reason") or "")
-        symptom = _UNKNOWN_REASON_PLAIN.get(reason_key, "Outcome could not be classified from telemetry")
-        return (
-            symptom,
-            "Measuring or reporting fault (outcome unknown)",
-            False,
-            "Open the timeline to inspect missing telemetry fields.",
-        )
-
-    if stage == "ci":
-        conclusion = item.get("conclusion")
-        failed_jobs = item.get("failed_jobs")
-        jobs_note = (
-            f" ({failed_jobs} failing job{'s' if failed_jobs != 1 else ''})"
-            if type(failed_jobs) is int and failed_jobs > 0
-            else ""
-        )
-        if conclusion == "timed_out":
-            return (
-                f"Automated checks timed out{jobs_note}",
-                "Checks exceeded their time limit",
-                True,
-                "Open the drill-down to inspect the timed-out attempt.",
-            )
-        if conclusion == "startup_failure":
-            return (
-                "Automated checks failed to start",
-                "Workflow startup failed before tests ran",
-                True,
-                "Open the drill-down to check workflow setup.",
-            )
-        if conclusion == "action_required":
-            return (
-                "Automated checks paused for approval",
-                "Workflow run requires approval before running",
-                True,
-                "Check workflow approval state for this change.",
-            )
-        if conclusion == "stale":
-            return (
-                "Automated checks went stale",
-                "Check run expired before completing",
-                True,
-                "Check whether a newer revision superseded this attempt.",
-            )
-        cause, known = _ci_exact_attempt_cause(batch_state, item)
-        return (
-            f"Automated checks failed{jobs_note}",
-            cause,
-            known,
-            "Inspect failing tests for this exact attempt in the drill-down.",
-        )
-
-    if stage == "merge_group":
-        if item.get("blamed_pr") is None:
-            return (
-                "Merge queue checks failed",
-                "Cause unknown (no single change attributed)",
-                False,
-                "Inspect the merge-queue attempt in the drill-down.",
-            )
-        return (
-            "Merge queue checks failed for this change",
-            "Attributed to this change in the merge queue",
-            True,
-            "Inspect the failing tests for this merge-queue attempt.",
-        )
-
-    # stage == "run"
-    status = item.get("status")
-    settle_cause = item.get("settle_cause")
-    timeout_code = item.get("timeout_code")
-    if status == "no_deliverable":
-        if settle_cause == "no_commits_or_unknown":
-            return (
-                "Finished without producing a change",
-                "Cause unknown (no commits recorded)",
-                False,
-                "Open the attempt timeline to see where work stopped before committing.",
-            )
-        if settle_cause == "worktree_dirty_or_unknown":
-            return (
-                "Finished without delivering; uncommitted files left in workspace",
-                "Cause unknown (uncommitted workspace files left behind)",
-                False,
-                "Open the attempt timeline to check what was left uncommitted.",
-            )
-        if settle_cause == "orchestrator_handoff":
-            return (
-                "Coordinator ended its turn before delivering",
-                "Coordinator handed off before delivering",
-                True,
-                "Check whether the successor coordinator continued this work.",
-            )
-        return (
-            "Finished without producing a change",
-            "Cause unknown",
-            False,
-            "Open the attempt timeline to inspect why no change was delivered.",
-        )
-    if status == "timeout":
-        if timeout_code == "stdout_silence_timeout":
-            return (
-                "Timed out with no output",
-                "No output from the agent before the silence limit",
-                True,
-                "Open the attempt timeline to see which stage stalled.",
-            )
-        if timeout_code == "process_deadline_timeout":
-            return (
-                "Timed out before finishing",
-                "Exceeded the hard time limit",
-                True,
-                "Open the attempt timeline and consider splitting the task if it ran long.",
-            )
-        if timeout_code == "initial_response_timeout":
-            return (
-                "Timed out waiting for first response",
-                "No initial response from the agent",
-                True,
-                "Check provider health and open the attempt timeline.",
-            )
-        return (
-            "Timed out before finishing",
-            "Cause unknown (timeout type not recorded)",
-            False,
-            "Open the attempt timeline to see which stage stalled.",
-        )
-    if status == "rate_limited":
-        return (
-            "Stopped by provider rate limit",
-            "Provider rate limit reached",
-            True,
-            "Wait for account headroom to reset, then check whether a follow-up started.",
-        )
-    if status == "crashed":
-        return (
-            "Stopped unexpectedly",
-            "Cause unknown",
-            False,
-            "Open the attempt timeline to check exit details and logs.",
-        )
-    return (
-        "Run ended with an error",
-        "Cause unknown",
-        False,
-        "Open the attempt timeline to check exit details and logs.",
+        return "Cancelled before finishing", "Cancelled on purpose", True, "Not counted as a failure."
+    code = (
+        str(item.get("latest_reason") or "") if is_refused
+        else str(item.get("unknown_reason") or "") if is_unknown
+        else str(item.get("timeout_code") or item.get("settle_cause") or item.get("status") or item.get("conclusion") or "")
     )
+    if code in _CODE_COPY:
+        symptom, cause, next_check = _CODE_COPY[code]
+        if is_refused and item.get("started_later"):
+            return "Not started when requested; started later", cause, True, "No action needed; the task started later."
+        return symptom, cause, not is_unknown, next_check
+    if is_refused:
+        return ("Not started when requested; started later" if item.get("started_later") else "Not started when requested",
+                "Cause unknown", False, "Check host capacity or route eligibility before retrying.")
+    if is_unknown:
+        return "Outcome could not be classified", "Cause unknown (measuring fault)", False, "Open the timeline to inspect missing fields."
+    if item.get("stage") == "ci":
+        jobs = item.get("failed_jobs")
+        suffix = f" ({jobs} failing job{'s' if jobs != 1 else ''})" if type(jobs) is int and jobs > 0 else ""
+        return f"Automated checks failed{suffix}", "Cause unknown", False, "Inspect failing tests for this exact attempt in the drill-down."
+    if item.get("stage") == "merge_group":
+        return "Merge queue checks failed", "Cause unknown", False, "Open the merge-queue attempt in the drill-down."
+    symptom = {"no_deliverable": "Finished without producing a change", "timeout": "Timed out before finishing",
+               "crashed": "Stopped unexpectedly"}.get(str(item.get("status") or ""), "Run ended with an error")
+    return symptom, "Cause unknown", False, "Open the attempt timeline to check details."
 
 
 def _reporting_alerts_reading(ctx: MonitorContext) -> dict[str, Any]:
-    """Read cached firing alerts without starting a new network fetch; never guess 'no alerts' when stale/missing."""
     stored = _STORED_ALERTS(ctx)
-    if stored is None:
-        return {
-            "status": "unknown",
-            "reason": "alerts_unavailable",
-            "observed_at": None,
-            "stale_after_s": ops_router.ALERTS_STALE_AFTER_S,
-            "heartbeat": None,
-            "alerts": [],
-            "source": "alertmanager:v2",
-            "causal_link_to_work_failures": False,
-        }
-    observed_at = stored.get("observed_at")
-    if stored.get("status") != "ok":
-        return {
-            "status": "unknown",
-            "reason": stored.get("reason_code") or "alerts_unavailable",
-            "observed_at": observed_at,
-            "stale_after_s": ops_router.ALERTS_STALE_AFTER_S,
-            "heartbeat": stored.get("heartbeat"),
-            "alerts": [],
-            "source": "alertmanager:v2",
-            "causal_link_to_work_failures": False,
-        }
-    age_s = panel_values.observation_age_s(observed_at)
-    is_stale = age_s is None or age_s > ops_router.ALERTS_STALE_AFTER_S
-    rows = []
-    for alert in stored.get("alerts") or ():
-        if not isinstance(alert, dict):
-            continue
-        name = str(alert.get("alertname") or "UnrecognizedAlert")
-        rows.append({
-            **alert,
-            "owner": ops_router.alert_owner_role(name),
-        })
-    return {
-        "status": "stale" if is_stale else "ok",
-        "reason": "alerts_stale" if is_stale else None,
-        "observed_at": observed_at,
-        "stale_after_s": ops_router.ALERTS_STALE_AFTER_S,
-        "heartbeat": stored.get("heartbeat"),
-        "alerts": rows,
-        "source": "alertmanager:v2",
-        "causal_link_to_work_failures": False,
-    }
+    base = {"observed_at": stored.get("observed_at") if isinstance(stored, dict) else None,
+            "stale_after_s": ops_router.ALERTS_STALE_AFTER_S, "source": "alertmanager:v2",
+            "causal_link_to_work_failures": False}
+    if not isinstance(stored, dict) or stored.get("status") != "ok":
+        reason = stored.get("reason_code") if isinstance(stored, dict) else None
+        return {**base, "status": "unknown", "reason": reason or "alerts_unavailable", "heartbeat": None, "alerts": []}
+    age_s = panel_values.observation_age_s(stored.get("observed_at"))
+    stale = age_s is None or age_s > ops_router.ALERTS_STALE_AFTER_S
+    rows = [{**row, "owner": ops_router.alert_owner_role(str(row.get("alertname") or ""))}
+            for row in stored.get("alerts") or () if isinstance(row, dict)]
+    return {**base, "status": "stale" if stale else "ok", "reason": "alerts_stale" if stale else None,
+            "heartbeat": stored.get("heartbeat"), "alerts": rows}
 
 
-def _token_freshness_reading(
-    ctx: MonitorContext,
-    caller: telemetry_query.Caller,
-    alerts_reading: dict[str, Any],
-) -> dict[str, Any]:
-    """Check cached token snapshot age and ``TokenDataStale`` alert; absence of an alert never proves freshness."""
-    token_copy = ops_router.alert_copy("TokenDataStale") or {
-        "alertname": "TokenDataStale",
-        "title": "Token usage readings are stale",
+def _token_freshness_reading(ctx: MonitorContext, caller: telemetry_query.Caller,
+                             alerts: dict[str, Any]) -> dict[str, Any]:
+    copy = ops_router.alert_copy("TokenDataStale") or {
+        "alertname": "TokenDataStale", "title": "Token usage readings are stale",
         "meaning": "Token usage data has not been updated in time.",
-        "next_step": "The infrastructure lane checks the usage collector and restores reporting.",
-        "owner": "Infrastructure lane",
+        "next_step": "The infrastructure lane checks the usage collector and restores reporting.", "owner": "Infrastructure lane",
     }
     bound_s = model_stats_router.FRESHNESS_BOUND_SECONDS
-    alerts_ok = alerts_reading.get("status") == "ok"
-    alert_firing: bool | None = (
-        any(row.get("alertname") == "TokenDataStale" for row in alerts_reading.get("alerts") or ())
-        if alerts_ok
-        else None
-    )
+    alert_firing = (any(r.get("alertname") == "TokenDataStale" for r in alerts.get("alerts") or ())
+                    if alerts.get("status") == "ok" else None)
+    base = {"stale_after_s": bound_s, "source": "model_stats:token_snapshot", "alert_firing": alert_firing,
+            "absence_is_not_fresh": True, "alert_copy": copy}
     stored = _CACHED_TOKEN_SNAPSHOT(ctx, public_only=(caller is telemetry_query.PUBLIC_CALLER), schedule_refresh=False)
     if stored is None:
-        state = "stale" if alert_firing is True else "unknown"
-        reason = "token_data_stale_alert" if alert_firing is True else "snapshot_not_recorded"
-        return {
-            "state": state,
-            "reason": reason,
-            "cost_state": "unknown",
-            "observed_at": None,
-            "age_s": None,
-            "stale_after_s": bound_s,
-            "source": "model_stats:token_snapshot",
-            "alert_firing": alert_firing,
-            "absence_is_not_fresh": True,
-            "alert_copy": token_copy,
-        }
-    _snapshot, age_s = stored
-    observed_at = _isoformat_z(datetime.now(UTC) - timedelta(seconds=max(0.0, float(age_s))))
-    fresh_reason: str | None
-    if age_s > bound_s or alert_firing is True:
-        state = "stale"
-        fresh_reason = "snapshot_stale" if age_s > bound_s else "token_data_stale_alert"
-        cost_state = "unknown"
-    else:
-        state = "fresh"
-        fresh_reason = None
-        cost_state = "available"
-    return {
-        "state": state,
-        "reason": fresh_reason,
-        "cost_state": cost_state,
-        "observed_at": observed_at,
-        "age_s": round(float(age_s), 1),
-        "stale_after_s": bound_s,
-        "source": "model_stats:token_snapshot",
-        "alert_firing": alert_firing,
-        "absence_is_not_fresh": True,
-        "alert_copy": token_copy,
-    }
+        return {**base, "state": "stale" if alert_firing is True else "unknown", "cost_state": "unknown",
+                "reason": "token_data_stale_alert" if alert_firing is True else "snapshot_not_recorded",
+                "observed_at": None, "age_s": None}
+    _, age_s = stored
+    is_stale = age_s > bound_s or alert_firing is True
+    reason: str | None = ("snapshot_stale" if age_s > bound_s else "token_data_stale_alert") if is_stale else None
+    return {**base, "state": "stale" if is_stale else "fresh", "reason": reason,
+            "cost_state": "unknown" if is_stale else "available",
+            "observed_at": _isoformat_z(datetime.now(UTC) - timedelta(seconds=max(0.0, float(age_s)))),
+            "age_s": round(float(age_s), 1)}
 
 
-def _enrich_monitor_errors(
-    read: telemetry_query._Read,
-    ctx: MonitorContext,
-    body: dict[str, Any],
-    *,
-    since: str | None,
-    hours: int | None,
-) -> dict[str, Any]:
-    """Attach the plain-English Monitor health projection to ``errors`` without altering existing keys."""
-    result = body["result"]
-    wh = result["work_health"]
-    mp = _MONITOR_PROJECTS()
-    batch_state = ctx.roots.batch_state_dir
-    task_meta_cache: dict[str, dict[str, str | None]] = {}
+def _enrich_monitor_errors(read: telemetry_query._Read, ctx: MonitorContext, body: dict[str, Any],
+                           *, since: str | None, hours: int | None) -> dict[str, Any]:
+    result, wh, mp = body["result"], body["result"]["work_health"], _MONITOR_PROJECTS()
+    owner_cache: dict[tuple[str, str | None], str | None] = {}
 
-    def _meta_for(task_id: str | None) -> dict[str, str | None]:
-        if not task_id:
-            return {}
-        if task_id not in task_meta_cache:
-            task_meta_cache[task_id] = _read_task_owner_meta(batch_state, task_id, read.caller)
-        return task_meta_cache[task_id]
+    def _owner_for(tid: str | None, repo: str | None) -> str | None:
+        if not tid:
+            return None
+        return owner_cache.setdefault((tid, repo), _read_task_owner(ctx.roots.batch_state_dir, tid, repo, read.caller))
 
-    def _shape_row(
-        item: dict[str, Any],
-        *,
-        is_refused: bool = False,
-        is_cancelled: bool = False,
-        is_unknown: bool = False,
-    ) -> dict[str, Any]:
-        drill = item.get("drill") or {}
-        meta = dict(_meta_for(drill.get("task_id")))
-        req_id = drill.get("requested_task_id") or item.get("logical_task_id")
-        if req_id and req_id != drill.get("task_id"):
-            fallback_meta = _meta_for(req_id)
-            if not fallback_meta.get("repo") or not item.get("repo") or fallback_meta["repo"] == item["repo"]:
-                for key, value in fallback_meta.items():
-                    if key != "repo" and not meta.get(key) and value:
-                        meta[key] = value
+    def _shape(item: dict[str, Any], *, is_refused: bool = False, is_cancelled: bool = False,
+               is_unknown: bool = False) -> dict[str, Any]:
         project = _project_attribution(item.get("repo"), item.get("visibility", "public"), item.get("ticket"), mp)
-        owner, owner_source = _owner_from_task_meta(meta)
-        symptom, cause_plain, cause_known, next_check = _symptom_cause_next(
-            batch_state,
-            item,
-            is_refused=is_refused,
-            is_cancelled=is_cancelled,
-            is_unknown=is_unknown,
-        )
-        shaped: dict[str, Any] = {
-            "ts": item["ts"],
-            "first_ts": item.get("first_ts", item["ts"]),
-            "project": project,
-            "work_summary": _safe_work_summary(item, project, meta),
-            "stage": item.get("stage", "admission" if is_refused else "run"),
-            "stage_label": _STAGE_PLAIN.get(item.get("stage", "admission" if is_refused else "run"), "Run"),
-            "symptom": symptom,
-            "cause_plain": cause_plain,
-            "cause_known": cause_known,
-            "owner": owner,
-            "owner_source": owner_source,
-            "next_check": next_check,
-            "visibility": item.get("visibility", "public"),
-            "host_id": item.get("host_id"),
-            "drill": drill,
+        drill = {} if project["status"] == "withheld" else (item.get("drill") or {})
+        owner = None if project["status"] == "withheld" else (
+            _owner_for(drill.get("task_id"), item.get("repo"))
+            or _owner_for(drill.get("requested_task_id") or item.get("logical_task_id"), item.get("repo")))
+        symptom, cause_plain, cause_known, next_check = _describe_item(
+            item, is_refused=is_refused, is_cancelled=is_cancelled, is_unknown=is_unknown)
+        stage = item.get("stage", "admission" if is_refused else "run")
+        row: dict[str, Any] = {
+            "ts": item["ts"], "project": project, "work_summary": _work_label(item, project),
+            "stage": stage, "stage_label": _STAGE_PLAIN.get(stage, "Run"), "symptom": symptom,
+            "cause_plain": cause_plain, "cause_known": cause_known, "owner": owner, "next_check": next_check,
+            "visibility": item.get("visibility", "public"), "host_id": item.get("host_id"), "drill": drill,
         }
         if is_refused:
-            shaped["tries"] = item["tries"]
-            shaped["started_later"] = item["started_later"]
-            shaped["started_later_at"] = item.get("started_later_at")
-            shaped["reasons_plain"] = [
-                {"label": _REFUSAL_PLAIN.get(code, "Start check refused the task"), "count": count}
-                for code, count in sorted((item.get("reasons") or {}).items(), key=lambda kv: (-kv[1], kv[0]))
-            ]
+            row.update(tries=item["tries"], started_later=item["started_later"], started_later_at=item.get("started_later_at"),
+                       reasons_plain=[{"label": _CODE_COPY.get(c, ("", "Cause unknown", ""))[1], "count": n}
+                                      for c, n in sorted((item.get("reasons") or {}).items(), key=lambda kv: (-kv[1], kv[0]))])
         else:
-            shaped["attempts"] = item.get("attempts", 1)
-            shaped["recovered"] = bool(item.get("recovered"))
-            if shaped["recovered"]:
-                rec_kind = str(item.get("recovery_kind") or "")
-                shaped["recovery_plain"] = _RECOVERY_PLAIN.get(rec_kind, "A later attempt succeeded")
-                shaped["recovered_at"] = item.get("recovered_at")
-                shaped["next_check"] = "No action needed; a later attempt succeeded."
-        return shaped
+            row.update(attempts=item.get("attempts", 1), recovered=bool(item.get("recovered")))
+            if row["recovered"]:
+                row.update(recovery_plain=_RECOVERY_PLAIN.get(str(item.get("recovery_kind") or ""), "A later attempt succeeded"),
+                           recovered_at=item.get("recovered_at"), next_check="No action needed; a later attempt succeeded.")
+        return row
 
     stage_doc = telemetry_query.stage_aggregate(read, since=since, hours=hours)
-    stage_res = stage_doc["result"]
-    stage_timing = {
-        "delivered_tasks": stage_res["delivered_tasks"],
-        "complete_splits": stage_res["complete_splits"],
-        "unknown_splits": stage_res["unknown_splits"],
-        "stages": stage_res["stages"],
-        "overlap": stage_res["overlap"],
-        "outside_execution": stage_res["outside_execution"],
-        "slowest_stage_counts": stage_res["slowest_stage_counts"],
-        "legacy_unclassified_runs": stage_res["legacy_unclassified_runs"],
-        "denominator_complete": stage_res["denominator_complete"],
-        "landed_prs": stage_res["landed_prs"],
-        "unmatched_landed_prs": stage_res["unmatched_landed_prs"],
-        "freshness": stage_doc["freshness"],
-        "window": stage_doc["window"],
-        "provenance": stage_doc["provenance"],
-        "considered": stage_doc["denominators"]["events_considered"],
-    }
-
-    alerts_reading = _reporting_alerts_reading(ctx)
-    token_freshness = _token_freshness_reading(ctx, read.caller, alerts_reading)
-
+    alerts = _reporting_alerts_reading(ctx)
     result["monitor"] = {
-        "projects": mp.catalog(),
-        "accounting": result["accounting"],
-        "failed_work_total": wh["failed_work_total"],
-        "failed_work": [_shape_row(item) for item in wh["failed_work"]],
-        "recovered_work_total": wh["recovered_work_total"],
-        "recovered_work": [_shape_row(item) for item in wh["recovered_work"]],
-        "refused_tasks_total": wh["refused_tasks_total"],
-        "refused_tries_total": wh["refused_tries_total"],
+        "projects": mp.catalog(), "accounting": result["accounting"],
+        "failed_work_total": wh["failed_work_total"], "failed_work": [_shape(i) for i in wh["failed_work"]],
+        "recovered_work_total": wh["recovered_work_total"], "recovered_work": [_shape(i) for i in wh["recovered_work"]],
+        "refused_tasks_total": wh["refused_tasks_total"], "refused_tries_total": wh["refused_tries_total"],
         "refused_started_later_total": wh["refused_started_later_total"],
-        "refused_starts": [_shape_row(item, is_refused=True) for item in wh["refused_starts"]],
+        "refused_starts": [_shape(i, is_refused=True) for i in wh["refused_starts"]],
         "cancelled_work_total": wh["cancelled_work_total"],
-        "cancelled_work": [_shape_row(item, is_cancelled=True) for item in wh["cancelled_work"]],
+        "cancelled_work": [_shape(i, is_cancelled=True) for i in wh["cancelled_work"]],
         "unknown_outcomes_total": wh["unknown_outcomes_total"],
-        "unknown_outcomes": [_shape_row(item, is_unknown=True) for item in wh["unknown_outcomes"]],
-        "missing_traces": wh["missing_traces"],
-        "token_freshness": token_freshness,
-        "reporting_alerts": alerts_reading,
-        "stage_timing": stage_timing,
+        "unknown_outcomes": [_shape(i, is_unknown=True) for i in wh["unknown_outcomes"]],
+        "missing_traces": wh["missing_traces"], "token_freshness": _token_freshness_reading(ctx, read.caller, alerts),
+        "reporting_alerts": alerts,
+        "stage_timing": {**stage_doc["result"], "freshness": stage_doc["freshness"],
+                         "provenance": stage_doc["provenance"], "considered": stage_doc["denominators"]["events_considered"]},
     }
     return body
 
@@ -1214,19 +658,12 @@ async def telemetry_v1_errors(request: Request, hours: int | None = Query(None),
                               ctx: MonitorContext = Depends(get_ctx)) -> JSONResponse:
     """Failures in a window by stage and typed code, with optional pre-truncation stage/code filtering."""
     if view is not None and view != "monitor":
-        return JSONResponse(
-            status_code=422,
-            content={"detail": "invalid_query", "message": "Invalid telemetry view parameter"},
-            headers=_NO_STORE,
-        )
+        return JSONResponse(status_code=422, content={"detail": "invalid_query",
+                            "message": "Invalid telemetry view parameter"}, headers=_NO_STORE)
 
     def _run(read: telemetry_query._Read) -> dict[str, Any]:
-        body = telemetry_query.errors(
-            read, since=since, hours=hours, stage=stage, failure_code=failure_code,
-        )
-        if view == "monitor":
-            return _enrich_monitor_errors(read, ctx, body, since=since, hours=hours)
-        return body
+        body = telemetry_query.errors(read, since=since, hours=hours, stage=stage, failure_code=failure_code)
+        return _enrich_monitor_errors(read, ctx, body, since=since, hours=hours) if view == "monitor" else body
 
     return await _answer(request, ctx, _run, host_id=host_id)
 

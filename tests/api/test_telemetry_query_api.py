@@ -2118,12 +2118,12 @@ def test_monitor_errors_view_separates_work_failures_token_staleness_project_mis
         assert mon_u["token_freshness"]["cost_state"] == "unknown"
         by_tid = {row["drill"]["task_id"]: row for row in mon_u["failed_work"]}
         assert by_tid["mon-failed-pub"]["project"]["name"] == "Public Course"
-        assert by_tid["mon-failed-pub"]["owner"] == "Infrastructure lane"
+        assert by_tid["mon-failed-pub"]["owner"] == "epic:11254"
         assert by_tid["mon-mismatch"]["project"]["status"] == "mismatch"
         assert by_tid["mon-mismatch"]["project"]["name"] == "Project mismatch"
         assert by_tid["mon-priv-fail"]["project"]["name"] == "Private project"
         assert "details withheld" in by_tid["mon-priv-fail"]["work_summary"].lower()
-        assert by_tid["mon-priv-fail"]["owner"] == "CTO"
+        assert by_tid["mon-priv-fail"]["owner"] == "claude-cto"
 
         # Case B: Stale token snapshot (age 900s > 420s) + unrelated DiskCensusIncomplete alert -> stale + unknown cost + TokenDataStale owner.
         monkeypatch.setattr(telemetry_router, "_CACHED_TOKEN_SNAPSHOT", lambda _ctx, **_kw: ({"metrics": {}}, 900.0))
@@ -2180,6 +2180,7 @@ assert.doesNotMatch(firstViewText, /no_commits_or_unknown/);
 assert.doesNotMatch(firstViewText, /1a1a1a1a/);
 assert.match(firstView, /3 pieces of work failed/);
 assert.match(firstView, /Public Course/);
+assert.match(firstView, /epic:11254/);
 assert.match(firstView, /Infrastructure lane/);
 assert.match(firstView, /Project mismatch/);
 assert.match(firstView, /Work not started \(refused before running\)/);

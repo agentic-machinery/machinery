@@ -1215,20 +1215,15 @@ def test_errors_accounting_separates_work_failures_refused_recovered_cancelled_a
     assert wh["missing_traces"]["missing"] == 8  # only 2 of the 10 started runs carried trace_id
 
 
-def test_stage_aggregate_exposes_overlap_and_outside_execution_without_double_counting(spans_state: Path) -> None:
-    """Defect class: concurrent CI and review spans are double-counted, or overlap and outside-execution
-    durations are omitted or coerced to zero when timestamps are missing."""
-    # Run 1: full run stage times; execution [0..60] min (3600s); review [10..20] (600s) overlaps CI [15..25] (600s) by 300s.
+def test_stage_aggregate_does_not_double_count_overlapping_review_and_ci(spans_state: Path) -> None:
+    """Defect class: concurrent CI and review spans are double-counted in stage_aggregate."""
+    # Execution [0..60] min (3600s); review [10..20] (600s) overlaps CI [15..25] (600s) by 300s -> CI non-overlap = 300s.
     fixtures._append(
         spans_state,
         emit_mod.settlement_event({
             "task_id": "author-overlap", "run_nonce": "ov-1", "repo": "priv", "status": "done",
             "mode": "workspace-write", "delivery_prs": [7], "span_id": "a" * 16,
-            "requested_at": (_T0 - timedelta(seconds=15)).isoformat(timespec="microseconds"),
-            "admitted_at": (_T0 - timedelta(seconds=10)).isoformat(timespec="microseconds"),
-            "running_at": _at(0),
-            "provider_exited_at": _at(60),
-            "finished_at": (_T0 + timedelta(minutes=60, seconds=5)).isoformat(timespec="microseconds"),
+            "running_at": _at(0), "provider_exited_at": _at(60), "finished_at": _at(60),
         }, now=_T0 + timedelta(minutes=61), repos=REPOS),
         _T0 + timedelta(minutes=61),
     )
@@ -1243,29 +1238,9 @@ def test_stage_aggregate_exposes_overlap_and_outside_execution_without_double_co
     )
     _landing(spans_state, pr=7, stays=(), attempts=((_HEAD_A, 1, 1, 15, 25),))
 
-    # Run 2: delivered with missing requested_at -> outside_execution_s must be None (unknown, never 0).
-    fixtures._append(
-        spans_state,
-        emit_mod.settlement_event({
-            "task_id": "author-no-req", "run_nonce": "ov-2", "repo": "priv", "status": "done",
-            "mode": "workspace-write", "delivery_prs": [8], "span_id": "b" * 16,
-            "running_at": _at(70), "provider_exited_at": _at(100),
-            "finished_at": (_T0 + timedelta(minutes=100, seconds=4)).isoformat(timespec="microseconds"),
-        }, now=_T0 + timedelta(minutes=101), repos=REPOS),
-        _T0 + timedelta(minutes=101),
-    )
-    _landing(spans_state, pr=8, stays=(), attempts=((_HEAD_A, 2, 1, 80, 90),))
-
     read = query.open_read(spans_state, query.TRUSTED_CALLER, repos=REPOS)
     sa = query.stage_aggregate(read, settings=query.QuerySettings(stage_window_hours=4))["result"]
-    assert sa["delivered_tasks"] == 2 and sa["complete_splits"] == 2 and sa["unknown_splits"] == 0
-    by_task = {row["task_id"]: row for row in sa["tasks"]}
-    ov = by_task["author-overlap"]
+    assert sa["delivered_tasks"] == 1 and sa["complete_splits"] == 1
+    ov = sa["tasks"][0]
     assert ov["stage_seconds"] == {"queue": 0.0, "review": 600.0, "ci": 300.0, "authoring_other": 2700.0}
-    assert ov["overlap_s"] == 300.0
-    assert ov["outside_execution_s"] == 20.0  # 5s admission + 10s setup + 5s closeout
-    no_req = by_task["author-no-req"]
-    assert no_req["overlap_s"] == 0.0
-    assert no_req["outside_execution_s"] is None
-    assert sa["overlap"] == {"known": 2, "unknown": 0, "p50_s": 0.0, "p95_s": 300.0}
-    assert sa["outside_execution"] == {"known": 1, "unknown": 1, "p50_s": 20.0, "p95_s": 20.0}
+    assert sum(ov["stage_seconds"].values()) == 3600.0

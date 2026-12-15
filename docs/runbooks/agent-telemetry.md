@@ -167,10 +167,8 @@ How to read the answers:
 - **stage-aggregate**: delivered tasks in the window (default `QuerySettings.stage_window_hours`, 168).
   Direct delivery counts at settlement. Delivery joined through an opener receipt counts once the opener
   has settled and the PR has merged. Each task counts once, by its delivering runs. `complete_splits` counts
-  tasks whose every delivering run split completely (`unknown_splits` counts incomplete tasks); per stage,
-  `known`/`unknown` counts and nearest-rank `p50_s`/`p95_s` over known tasks. `overlap` reports the concurrent
-  stage overlap (such as parallel review and CI) avoided from double-counting, and `outside_execution` reports
-  admission, setup and closeout time not covered by execution stages (null when any timestamp is missing).
+  tasks whose every delivering run split
+  completely; per stage, `known`/`unknown` counts and nearest-rank `p50_s`/`p95_s` over known tasks.
   `landed_prs` counts the retained GitHub-backed landing receipts by merge time. `unmatched_landed_prs`
   counts receipts with no verified task delivery or unique opener, with details in the bounded
   `unmatched_landings` list. The task denominator flag `denominator_complete` is false while the window has
@@ -306,7 +304,7 @@ The Monitor page at `/telemetry` (`lu_machinery/api/dashboards/telemetry.html`) 
 - Leads with **Work health & failures** (`GET /api/telemetry/v1/errors?view=monitor`): started work that did not deliver, one line per piece of work in plain English (project, safe work summary, failed stage, observed symptom, known cause or `Cause unknown`, recorded owner or `Owner not recorded`, next check, and exact-attempt drill-down). Recovered work moves down; work cancelled on purpose is not counted as a failure.
 - Keeps **Work not started (refused before running)** apart, counted once per logical task with try count and whether it started later.
 - Keeps **Faults in measuring and reporting** apart: token & cost data freshness (reusing `TokenDataStale` copy and responsible role, marking cost unknown when stale or missing, and never reading the absence of an alert as proof of freshness), missing traces, log completeness, unclassified outcomes, and unrelated reporting/infrastructure alerts. Ages keep advancing while the tab stays open.
-- Shows **Time per stage for delivered work** (from `stage-aggregate`): queue, writing & other execution, review, non-overlapping CI, concurrent overlap avoided, and outside-execution overhead, with complete/unknown task denominators.
+- Shows **Time per stage for delivered work** (from `stage-aggregate`): queue, writing & uncovered execution (`authoring_other`), review, and non-overlapping CI, with complete/incomplete task denominators and explicit non-double-counting of concurrent review and CI.
 - Keeps run IDs, nonces, raw codes, and stage/code filters inside the **Attempt drill-down** and collapsed technical breakdown.
 - Lists recent visible tasks inside a collapsible section and fetches the next page when you select **Load more tasks**. Search and filters apply to the pages you have loaded. You can also open any visible `task_id` via `?task_id=<id>`.
 - The **Project** and **Server** selectors filter the health view (and **Server** filters the API queries). Trace links can connect events emitted on different servers. `unknown` is a separate choice for records with no attributed server.

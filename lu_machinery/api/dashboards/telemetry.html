@@ -8,495 +8,139 @@
 <script src="/machinery.js"></script>
 <link rel="stylesheet" href="/machinery.css">
 <style>
-  :root {
-    --bg: #f8f7f1;
-    --card: #fffefa;
-    --fg: #152f2b;
-    --muted: #506461;
-    --line: #d6d3c7;
-    --link: #006754;
-    --ok: #006754;
-    --ok-fill: #dceee6;
-    --warn: #963c0b;
-    --bad: #963c0b;
-    --attn-fill: #fce7d1;
-    --unk: #634a86;
-    --unk-fill: #efeaf7;
-    --focus: #a31566;
-    --soft: #dceee6;
+  :root, :root[data-theme="light"] {
+    --bg: #f8f7f1; --card: #fffefa; --fg: #152f2b; --muted: #506461; --line: #d6d3c7;
+    --link: #006754; --ok: #006754; --ok-fill: #dceee6; --soft: #dceee6;
+    --warn: #963c0b; --bad: #963c0b; --attn-fill: #fce7d1;
+    --unk: #634a86; --unk-fill: #efeaf7; --focus: #a31566;
   }
-
-  :root[data-theme="light"] {
-    --bg: #f8f7f1;
-    --card: #fffefa;
-    --fg: #152f2b;
-    --muted: #506461;
-    --line: #d6d3c7;
-    --link: #006754;
-    --ok: #006754;
-    --ok-fill: #dceee6;
-    --warn: #963c0b;
-    --bad: #963c0b;
-    --attn-fill: #fce7d1;
-    --unk: #634a86;
-    --unk-fill: #efeaf7;
-    --focus: #a31566;
-    --soft: #dceee6;
-  }
-
   @media (prefers-color-scheme: dark) {
     :root:not([data-theme="light"]) {
-      --bg: #101d20;
-      --card: #18292c;
-      --fg: #f2f4eb;
-      --muted: #b3c9c8;
-      --line: #2b4146;
-      --link: #82e1c4;
-      --ok: #82e1c4;
-      --ok-fill: #1d443e;
-      --warn: #ffc18b;
-      --bad: #ffc18b;
-      --attn-fill: #493025;
-      --unk: #dbc5ff;
-      --unk-fill: #39314c;
-      --focus: #ffe663;
-      --soft: #1d443e;
+      --bg: #101d20; --card: #18292c; --fg: #f2f4eb; --muted: #b3c9c8; --line: #2b4146;
+      --link: #82e1c4; --ok: #82e1c4; --ok-fill: #1d443e; --soft: #1d443e;
+      --warn: #ffc18b; --bad: #ffc18b; --attn-fill: #493025;
+      --unk: #dbc5ff; --unk-fill: #39314c; --focus: #ffe663;
     }
   }
-
   :root[data-theme="dark"] {
-    --bg: #101d20;
-    --card: #18292c;
-    --fg: #f2f4eb;
-    --muted: #b3c9c8;
-    --line: #2b4146;
-    --link: #82e1c4;
-    --ok: #82e1c4;
-    --ok-fill: #1d443e;
-    --warn: #ffc18b;
-    --bad: #ffc18b;
-    --attn-fill: #493025;
-    --unk: #dbc5ff;
-    --unk-fill: #39314c;
-    --focus: #ffe663;
-    --soft: #1d443e;
+    --bg: #101d20; --card: #18292c; --fg: #f2f4eb; --muted: #b3c9c8; --line: #2b4146;
+    --link: #82e1c4; --ok: #82e1c4; --ok-fill: #1d443e; --soft: #1d443e;
+    --warn: #ffc18b; --bad: #ffc18b; --attn-fill: #493025;
+    --unk: #dbc5ff; --unk-fill: #39314c; --focus: #ffe663;
   }
-
-  :is(a, button, input, select, summary):focus-visible {
-    outline: 2px solid var(--focus);
-    outline-offset: 2px;
-  }
-
-  main {
-    width: min(100%, 1140px);
-    margin-inline: auto;
-    padding: 14px clamp(12px, 3vw, 24px) 28px;
-  }
-
+  :is(a, button, input, select, summary):focus-visible { outline: 2px solid var(--focus); outline-offset: 2px; }
+  main { width: min(100%, 1140px); margin-inline: auto; padding: 14px clamp(12px, 3vw, 24px) 28px; }
   .controls { display: flex; flex-wrap: wrap; gap: 10px 14px; align-items: end; margin: 6px 0 10px; }
   .controls label { display: flex; flex-direction: column; gap: 3px; font-size: 12px; color: var(--muted); min-width: 0; max-width: 100%; }
-  .controls input[type="text"],
-  .controls input[type="search"],
-  .controls select {
-    font: inherit;
-    font-size: 13px;
-    color: var(--fg);
-    background: var(--bg);
-    border: 1px solid var(--line);
-    border-radius: 6px;
-    padding: 5px 8px;
-    min-width: 9rem;
-    max-width: 100%;
+  .controls input[type="text"], .controls input[type="search"], .controls select {
+    font: inherit; font-size: 13px; color: var(--fg); background: var(--bg);
+    border: 1px solid var(--line); border-radius: 6px; padding: 5px 8px; min-width: 9rem; max-width: 100%;
   }
   .controls input[type="text"].task-input { min-width: min(100%, 16rem); }
   .controls input[type="text"].sha-input { min-width: min(100%, 18rem); font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 12px; }
   .btn-row { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }
-  button.primary {
-    font: inherit;
-    font-size: 12px;
-    font-weight: 600;
-    color: var(--bg);
-    background: var(--link);
-    border: 1px solid var(--link);
-    border-radius: 6px;
-    padding: 5px 12px;
-    cursor: pointer;
-  }
+  button.primary { font: inherit; font-size: 12px; font-weight: 600; color: var(--bg); background: var(--link); border: 1px solid var(--link); border-radius: 6px; padding: 5px 12px; cursor: pointer; }
   button.primary:hover { opacity: 0.9; }
-  button.link-btn {
-    font: inherit;
-    color: var(--link);
-    background: none;
-    border: 0;
-    padding: 0;
-    cursor: pointer;
-    text-align: left;
-    text-decoration: underline;
-    overflow-wrap: anywhere;
-  }
+  button.link-btn { font: inherit; color: var(--link); background: none; border: 0; padding: 0; cursor: pointer; text-align: left; text-decoration: underline; overflow-wrap: anywhere; }
   button.link-btn:hover { opacity: 0.82; }
-
-  /* Morning Edition double-ruled health lead */
-  .health-lead {
-    border-block: 4px double var(--fg);
-    padding: 12px 0;
-    margin: 4px 0 14px;
-  }
-  .health-headline {
-    margin: 0 0 6px;
-    font: 500 clamp(1.25rem, 2.5vw, 1.75rem)/1.22 Georgia, serif;
-    color: var(--fg);
-    overflow-wrap: anywhere;
-  }
-  .health-sub {
-    margin: 0;
-    font-size: 13px;
-    color: var(--muted);
-    overflow-wrap: anywhere;
-  }
-  .lead-links {
-    display: flex;
-    flex-wrap: wrap;
-    gap: 6px 14px;
-    margin: 8px 0 0;
-    font-size: 13px;
-    font-weight: 500;
-  }
-
-  .kpi-strip {
-    display: grid;
-    grid-template-columns: repeat(auto-fit, minmax(min(100%, 190px), 1fr));
-    gap: 10px;
-    margin: 10px 0 14px;
-  }
-  .kpi-card {
-    border: 1px solid var(--line);
-    border-left: 4px solid var(--line);
-    border-radius: 8px;
-    padding: 9px 12px;
-    background: var(--bg);
-    min-width: 0;
-  }
-  .kpi-card.bad { border-left-color: var(--bad); background: var(--attn-fill); }
-  .kpi-card.warn { border-left-color: var(--warn); background: var(--attn-fill); }
+  .health-lead { border-block: 4px double var(--fg); padding: 12px 0; margin: 4px 0 14px; }
+  .health-headline { margin: 0 0 6px; font: 500 clamp(1.25rem, 2.5vw, 1.75rem)/1.22 Georgia, serif; color: var(--fg); overflow-wrap: anywhere; }
+  .health-sub { margin: 0; font-size: 13px; color: var(--muted); overflow-wrap: anywhere; }
+  .lead-links { display: flex; flex-wrap: wrap; gap: 6px 14px; margin: 8px 0 0; font-size: 13px; font-weight: 500; }
+  .kpi-strip { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 190px), 1fr)); gap: 10px; margin: 10px 0 14px; }
+  .kpi-card { border: 1px solid var(--line); border-left: 4px solid var(--line); border-radius: 8px; padding: 9px 12px; background: var(--bg); min-width: 0; }
+  .kpi-card.bad, .kpi-card.warn { border-left-color: var(--warn); background: var(--attn-fill); }
   .kpi-card.unk { border-left-color: var(--unk); background: var(--unk-fill); }
   .kpi-card.ok { border-left-color: var(--ok); background: var(--ok-fill); }
   .kpi-label { font-size: 12px; color: var(--muted); font-weight: 600; }
   .kpi-val { font-size: 22px; font-weight: 700; font-variant-numeric: tabular-nums; line-height: 1.25; margin: 2px 0; color: var(--fg); }
   .kpi-sub { font-size: 12px; color: var(--muted); overflow-wrap: anywhere; }
-
-  .health-group {
-    margin: 16px 0 0;
-    padding-top: 12px;
-    border-top: 1px solid var(--line);
-  }
+  .health-group { margin: 16px 0 0; padding-top: 12px; border-top: 1px solid var(--line); }
   .health-group:first-of-type { margin-top: 8px; padding-top: 0; border-top: 0; }
-  .health-group-head {
-    display: flex;
-    flex-wrap: wrap;
-    justify-content: space-between;
-    align-items: baseline;
-    gap: 6px 12px;
-    margin: 0 0 8px;
-  }
-  .health-group-head h3 {
-    margin: 0;
-    font-size: 15px;
-    color: var(--fg);
-  }
-
-  .work-list {
-    list-style: none;
-    margin: 0;
-    padding: 0;
-    display: grid;
-    gap: 8px;
-  }
-  .work-row {
-    border: 1px solid var(--line);
-    border-left: 4px solid var(--line);
-    border-radius: 8px;
-    padding: 10px 12px;
-    background: var(--bg);
-    display: grid;
-    gap: 5px;
-    min-width: 0;
-    overflow-wrap: anywhere;
-  }
+  .health-group-head { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: baseline; gap: 6px 12px; margin: 0 0 8px; }
+  .health-group-head h3 { margin: 0; font-size: 15px; color: var(--fg); }
+  .work-list { list-style: none; margin: 0; padding: 0; display: grid; gap: 8px; }
+  .work-row { border: 1px solid var(--line); border-left: 4px solid var(--line); border-radius: 8px; padding: 10px 12px; background: var(--bg); display: grid; gap: 5px; min-width: 0; overflow-wrap: anywhere; }
   .work-row.attn { border-left-color: var(--warn); }
   .work-row.unk { border-left-color: var(--unk); }
   .work-row.ok { border-left-color: var(--ok); }
   .work-row.muted-row { opacity: 0.9; }
-  .work-row-top {
-    display: flex;
-    flex-wrap: wrap;
-    justify-content: space-between;
-    align-items: baseline;
-    gap: 4px 10px;
-  }
-  .work-title-wrap {
-    display: flex;
-    flex-wrap: wrap;
-    align-items: baseline;
-    gap: 6px 8px;
-    min-width: 0;
-  }
-  .work-project {
-    font-size: 12px;
-    font-weight: 700;
-    color: var(--fg);
-    padding-left: 7px;
-    border-left: 3px solid var(--muted);
-  }
-  .work-summary {
-    font-weight: 600;
-    color: var(--fg);
-  }
-  .work-time {
-    font-size: 12px;
-    color: var(--muted);
-    font-variant-numeric: tabular-nums;
-  }
-  .work-facts {
-    display: flex;
-    flex-wrap: wrap;
-    gap: 4px 16px;
-    font-size: 13px;
-    color: var(--fg);
-  }
-  .work-fact-label {
-    color: var(--muted);
-    font-size: 12px;
-    margin-right: 4px;
-  }
-  .work-row-foot {
-    display: flex;
-    flex-wrap: wrap;
-    justify-content: space-between;
-    align-items: center;
-    gap: 6px 12px;
-    font-size: 12px;
-    color: var(--muted);
-    padding-top: 4px;
-    border-top: 1px dashed var(--line);
-  }
-
-  .fault-grid {
-    display: grid;
-    grid-template-columns: repeat(auto-fit, minmax(min(100%, 300px), 1fr));
-    gap: 10px;
-    margin: 8px 0 12px;
-  }
-  .fault-card {
-    border: 1px solid var(--line);
-    border-left: 4px solid var(--unk);
-    border-radius: 8px;
-    padding: 10px 12px;
-    background: var(--bg);
-    min-width: 0;
-    overflow-wrap: anywhere;
-  }
+  .work-row-top { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: baseline; gap: 4px 10px; }
+  .work-title-wrap { display: flex; flex-wrap: wrap; align-items: baseline; gap: 6px 8px; min-width: 0; }
+  .work-project { font-size: 12px; font-weight: 700; color: var(--fg); padding-left: 7px; border-left: 3px solid var(--muted); }
+  .work-summary { font-weight: 600; color: var(--fg); }
+  .work-time { font-size: 12px; color: var(--muted); font-variant-numeric: tabular-nums; }
+  .work-facts { display: flex; flex-wrap: wrap; gap: 4px 16px; font-size: 13px; color: var(--fg); }
+  .work-fact-label { color: var(--muted); font-size: 12px; margin-right: 4px; }
+  .work-row-foot { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 6px 12px; font-size: 12px; color: var(--muted); padding-top: 4px; border-top: 1px dashed var(--line); }
+  .fault-grid, .summary-grid, .server-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 300px), 1fr)); gap: 10px; margin: 8px 0 12px; }
+  .fault-card, .summary-card, .server-card { border: 1px solid var(--line); border-radius: 8px; padding: 10px 12px; background: var(--bg); min-width: 0; overflow-wrap: anywhere; }
+  .fault-card { border-left: 4px solid var(--unk); }
   .fault-card.ok { border-left-color: var(--ok); }
   .fault-card.warn { border-left-color: var(--warn); }
   .fault-card h4 { margin: 0 0 6px; font-size: 14px; color: var(--fg); display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }
   .fault-card p { margin: 4px 0; font-size: 13px; }
-
-  .stage-grid {
-    display: grid;
-    grid-template-columns: repeat(auto-fit, minmax(min(100%, 175px), 1fr));
-    gap: 8px;
-    margin: 8px 0 10px;
-  }
-  .stage-tile {
-    border: 1px solid var(--line);
-    border-radius: 8px;
-    padding: 8px 10px;
-    background: var(--bg);
-    min-width: 0;
-  }
+  .stage-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 190px), 1fr)); gap: 8px; margin: 8px 0 10px; }
+  .stage-tile { border: 1px solid var(--line); border-radius: 8px; padding: 8px 10px; background: var(--bg); min-width: 0; }
   .stage-tile-name { font-size: 12px; color: var(--muted); font-weight: 600; }
   .stage-tile-val { font-size: 18px; font-weight: 700; font-variant-numeric: tabular-nums; margin: 2px 0; color: var(--fg); }
   .stage-tile-sub { font-size: 12px; color: var(--muted); overflow-wrap: anywhere; }
-
-  .pipeline {
-    display: grid;
-    grid-template-columns: repeat(6, minmax(0, 1fr));
-    gap: 8px 18px;
-    margin: 10px 0 12px;
-  }
-  .pstage {
-    position: relative;
-    border: 1px solid var(--line);
-    border-radius: 8px;
-    padding: 7px 10px;
-    background: var(--bg);
-    min-width: 0;
-  }
-  .pstage + .pstage::before {
-    content: "→";
-    position: absolute;
-    left: -16px;
-    top: 50%;
-    transform: translateY(-50%);
-    color: var(--muted);
-    font-size: 15px;
-  }
+  .pipeline { display: grid; grid-template-columns: repeat(6, minmax(0, 1fr)); gap: 8px 18px; margin: 10px 0 12px; }
+  .pstage { position: relative; border: 1px solid var(--line); border-radius: 8px; padding: 7px 10px; background: var(--bg); min-width: 0; }
+  .pstage + .pstage::before { content: "→"; position: absolute; left: -16px; top: 50%; transform: translateY(-50%); color: var(--muted); font-size: 15px; }
   .pstage.ok { border-color: var(--ok); }
   .pstage.bad { border-color: var(--bad); }
   .pstage.warn { border-color: var(--warn); }
   .pstage.idle { border-style: dashed; background: transparent; }
   .pstage .stage-name { font-size: 12px; color: var(--muted); }
   .pstage .stage-state { font-size: 15px; font-weight: 600; margin-top: 2px; }
-
-  .badge {
-    display: inline-block;
-    border: 1px solid var(--line);
-    border-radius: 999px;
-    padding: 1px 8px;
-    font-size: 12px;
-    font-weight: 600;
-    line-height: 1.45;
-    white-space: nowrap;
-  }
+  .badge { display: inline-block; border: 1px solid var(--line); border-radius: 999px; padding: 1px 8px; font-size: 12px; font-weight: 600; line-height: 1.45; white-space: nowrap; }
   .badge.ok { border-color: var(--ok); color: var(--ok); background: var(--ok-fill); }
-  .badge.bad { border-color: var(--bad); color: var(--bad); background: var(--attn-fill); }
-  .badge.warn { border-color: var(--warn); color: var(--warn); background: var(--attn-fill); }
+  .badge.bad, .badge.warn { border-color: var(--warn); color: var(--warn); background: var(--attn-fill); }
   .badge.unk { border-color: var(--unk); color: var(--unk); background: var(--unk-fill); }
   .badge.info { border-color: var(--link); color: var(--link); background: var(--soft); }
   .badge.muted { color: var(--muted); }
-
   .meta-strip { display: flex; flex-wrap: wrap; gap: 6px 12px; align-items: center; margin: 4px 0 8px; font-size: 13px; }
-  .links-box {
-    border: 1px solid var(--line);
-    border-radius: 8px;
-    padding: 10px 12px;
-    background: var(--bg);
-    margin: 10px 0;
-  }
-  .links-box h3 { margin: 0 0 6px; }
+  .links-box { border: 1px solid var(--line); border-radius: 8px; padding: 10px 12px; background: var(--bg); margin: 10px 0; }
+  .links-box h3, .summary-card h3 { margin: 0 0 6px; }
   .links-row { display: flex; flex-wrap: wrap; gap: 8px 14px; align-items: center; margin: 6px 0; }
   .links-row a { font-weight: 500; }
   .query-list { display: grid; gap: 6px; margin: 6px 0 0; }
   .query-item { font-size: 12px; }
-  .query-item code {
-    display: inline-block;
-    background: var(--card);
-    border: 1px solid var(--line);
-    border-radius: 4px;
-    padding: 2px 6px;
-    font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
-    overflow-wrap: anywhere;
-  }
-  .summary-grid {
-    display: grid;
-    grid-template-columns: repeat(auto-fit, minmax(min(100%, 300px), 1fr));
-    gap: 10px;
-    margin: 8px 0 12px;
-  }
-  .summary-card {
-    border: 1px solid var(--line);
-    border-radius: 8px;
-    padding: 8px 10px;
-    background: var(--bg);
-    min-width: 0;
-  }
-  .summary-card h3 { margin: 0 0 6px; }
+  .query-item code { display: inline-block; background: var(--card); border: 1px solid var(--line); border-radius: 4px; padding: 2px 6px; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; overflow-wrap: anywhere; }
   .kv-list { list-style: none; margin: 0; padding: 0; display: grid; gap: 3px; font-size: 13px; }
   .kv-list li { display: flex; justify-content: space-between; gap: 8px; }
   .kv-list .val { font-variant-numeric: tabular-nums; font-weight: 600; }
   .mono { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 12px; overflow-wrap: anywhere; }
   .subpanel { margin-top: 12px; padding-top: 10px; border-top: 1px solid var(--line); }
   .callout { border-left: 4px solid var(--line); padding: 6px 10px; margin: 8px 0; font-size: 13px; background: var(--bg); border-radius: 0 6px 6px 0; overflow-wrap: anywhere; }
-  .callout.warn { border-color: var(--warn); background: var(--attn-fill); }
-  .callout.bad { border-color: var(--bad); background: var(--attn-fill); }
+  .callout.warn, .callout.bad { border-color: var(--warn); background: var(--attn-fill); }
   .callout.unk { border-color: var(--unk); background: var(--unk-fill); }
   .callout.ok { border-color: var(--ok); background: var(--ok-fill); }
   .source-meta { font-size: 12px; color: var(--muted); margin: 0 0 8px; overflow-wrap: anywhere; }
-  .kv-list button.kv-btn {
-    display: flex;
-    flex-direction: column;
-    gap: 3px;
-    width: 100%;
-    font: inherit;
-    color: inherit;
-    background: transparent;
-    border: 1px solid transparent;
-    border-radius: 5px;
-    padding: 3px 5px;
-    margin: 0 -5px;
-    cursor: pointer;
-    text-align: left;
-  }
+  .kv-list button.kv-btn { display: flex; flex-direction: column; gap: 3px; width: 100%; font: inherit; color: inherit; background: transparent; border: 1px solid transparent; border-radius: 5px; padding: 3px 5px; margin: 0 -5px; cursor: pointer; text-align: left; }
   .kv-list button.kv-btn:hover { background: var(--soft); border-color: var(--line); }
   .kv-list button.kv-btn.active { background: var(--soft); border-color: var(--link); }
   .kv-btn-row { display: flex; justify-content: space-between; gap: 8px; width: 100%; }
   .kv-bar { display: block; height: 4px; width: 100%; background: var(--line); border-radius: 2px; overflow: hidden; }
   .kv-bar > span { display: block; height: 100%; background: var(--bad); border-radius: 2px; }
   .filter-bar { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; margin: 6px 0 8px; font-size: 13px; }
-  .server-grid {
-    display: grid;
-    grid-template-columns: repeat(auto-fit, minmax(min(100%, 300px), 1fr));
-    gap: 10px;
-    margin: 8px 0 12px;
-  }
-  .server-card {
-    border: 1px solid var(--line);
-    border-radius: 8px;
-    padding: 10px 12px;
-    background: var(--bg);
-    min-width: 0;
-  }
   .server-head { display: flex; justify-content: space-between; align-items: center; gap: 8px; margin-bottom: 8px; }
   .server-head h3 { margin: 0; font-size: 15px; color: var(--fg); }
   .meter-row { display: grid; gap: 3px; margin: 7px 0; font-size: 13px; }
   .meter-top { display: flex; justify-content: space-between; gap: 8px; flex-wrap: wrap; }
   .meter-bar { display: block; height: 6px; width: 100%; background: var(--line); border-radius: 3px; overflow: hidden; }
   .meter-bar > span { display: block; height: 100%; background: var(--ok); border-radius: 3px; }
-  .meter-bar > span.warn { background: var(--warn); }
-  .meter-bar > span.bad { background: var(--bad); }
+  .meter-bar > span.warn, .meter-bar > span.bad { background: var(--warn); }
   .controls-bar { padding-bottom: 10px; }
   .controls-bar .controls { margin: 0; }
-  .server-workload {
-    margin-top: 8px;
-    padding-top: 7px;
-    border-top: 1px dashed var(--line);
-    display: flex;
-    flex-wrap: wrap;
-    justify-content: space-between;
-    align-items: center;
-    gap: 6px;
-    font-size: 12px;
-  }
+  .server-workload { margin-top: 8px; padding-top: 7px; border-top: 1px dashed var(--line); display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 6px; font-size: 12px; }
   tr.attempt-highlight { background: var(--soft); }
-  .fold-section summary {
-    font-weight: 600;
-    color: var(--link);
-    padding: 4px 0;
-    list-style-position: inside;
-  }
-  .table-scroll {
-    overflow-x: auto;
-    max-width: 100%;
-  }
-  @media (max-width: 960px) {
-    .pipeline {
-      grid-template-columns: repeat(6, minmax(115px, 1fr));
-      gap: 8px 16px;
-      overflow-x: auto;
-      padding-bottom: 4px;
-    }
-  }
-  @media (max-width: 790px) {
-    .controls label { flex: 1 1 100%; }
-    .controls input[type="text"],
-    .controls input[type="search"],
-    .controls select { width: 100%; min-width: 0; }
-  }
-  @media (max-width: 370px) {
-    .work-row-top { flex-direction: column; align-items: flex-start; }
-    .work-time { display: block; width: 100%; }
-    .health-group-head { flex-direction: column; align-items: flex-start; }
-  }
+  .fold-section summary { font-weight: 600; color: var(--link); padding: 4px 0; list-style-position: inside; }
+  .table-scroll { overflow-x: auto; max-width: 100%; }
+  @media (max-width: 960px) { .pipeline { grid-template-columns: repeat(6, minmax(115px, 1fr)); gap: 8px 16px; overflow-x: auto; padding-bottom: 4px; } }
+  @media (max-width: 790px) { .controls label { flex: 1 1 100%; } .controls input[type="text"], .controls input[type="search"], .controls select { width: 100%; min-width: 0; } }
+  @media (max-width: 370px) { .work-row-top, .health-group-head { flex-direction: column; align-items: flex-start; } .work-time { display: block; width: 100%; } }
 </style>
 </head>
 <body>
@@ -1499,258 +1143,137 @@ function failureCodeOf(item) {
 
 // ---- Morning Edition health view helpers (A–F) ----
 
+const DEFAULT_TOKEN_COPY = {
+  title: "Token usage readings are stale",
+  meaning: "Token usage data has not been updated in time.",
+  next_step: "The infrastructure lane checks the usage collector and restores reporting.",
+  owner: "Infrastructure lane",
+};
+
 function liveTokenState(tf, nowMs = Date.now()) {
   if (!tf || typeof tf !== "object") {
-    return {
-      state: "unknown",
-      costState: "unknown",
-      ageS: null,
-      boundS: null,
-      observedAt: null,
-      reason: "token_freshness_unavailable",
-      copy: {
-        title: "Token usage readings are stale",
-        meaning: "Token usage data has not been updated in time.",
-        next_step: "The infrastructure lane checks the usage collector and restores reporting.",
-        owner: "Infrastructure lane",
-      },
-    };
+    return {state: "unknown", costState: "unknown", ageS: null, boundS: 420, observedAt: null, reason: "token_freshness_unavailable", copy: DEFAULT_TOKEN_COPY};
   }
   const boundS = typeof tf.stale_after_s === "number" && Number.isFinite(tf.stale_after_s) ? tf.stale_after_s : 420;
-  const copy = tf.alert_copy || {
-    title: "Token usage readings are stale",
-    meaning: "Token usage data has not been updated in time.",
-    next_step: "The infrastructure lane checks the usage collector and restores reporting.",
-    owner: "Infrastructure lane",
-  };
   const dt = toDate(tf.observed_at);
-  const liveAgeS = dt ? Math.max(0, (nowMs - dt.getTime()) / 1000) : (typeof tf.age_s === "number" ? tf.age_s : null);
-  let effState = tf.state || "unknown";
+  const ageS = dt ? Math.max(0, (nowMs - dt.getTime()) / 1000) : (typeof tf.age_s === "number" ? tf.age_s : null);
+  let stateVal = tf.state || "unknown";
   let reason = tf.reason || null;
-  if (tf.alert_firing === true) {
-    effState = "stale";
-    reason = "token_data_stale_alert";
-  } else if (liveAgeS === null) {
-    effState = effState === "stale" ? "stale" : "unknown";
-    reason = reason || "snapshot_not_recorded";
-  } else if (liveAgeS > boundS) {
-    effState = "stale";
-    reason = "snapshot_stale";
-  }
-  const costState = effState === "fresh" ? "available" : "unknown";
-  return {state: effState, costState, ageS: liveAgeS, boundS, observedAt: tf.observed_at || null, reason, copy};
+  if (tf.alert_firing === true) { stateVal = "stale"; reason = "token_data_stale_alert"; }
+  else if (ageS === null) { stateVal = stateVal === "stale" ? "stale" : "unknown"; reason = reason || "snapshot_not_recorded"; }
+  else if (ageS > boundS) { stateVal = "stale"; reason = "snapshot_stale"; }
+  return {state: stateVal, costState: stateVal === "fresh" ? "available" : "unknown", ageS, boundS, observedAt: tf.observed_at || null, reason, copy: tf.alert_copy || DEFAULT_TOKEN_COPY};
 }
 
 function liveAlertsState(al, nowMs = Date.now()) {
-  if (!al || typeof al !== "object") {
-    return {status: "unknown", reason: "alerts_unavailable", ageS: null, boundS: 60, observedAt: null, alerts: []};
-  }
+  if (!al || typeof al !== "object") return {status: "unknown", reason: "alerts_unavailable", ageS: null, boundS: 60, observedAt: null, alerts: []};
   const boundS = typeof al.stale_after_s === "number" && Number.isFinite(al.stale_after_s) ? al.stale_after_s : 60;
   const dt = toDate(al.observed_at);
   const ageS = dt ? Math.max(0, (nowMs - dt.getTime()) / 1000) : null;
   let status = al.status || "unknown";
   let reason = al.reason || null;
-  if (status === "ok" && (ageS === null || ageS > boundS)) {
-    status = "stale";
-    reason = "alerts_stale";
-  }
-  const alerts = Array.isArray(al.alerts) ? al.alerts : [];
-  return {status, reason, ageS, boundS, observedAt: al.observed_at || null, alerts};
+  if (status === "ok" && (ageS === null || ageS > boundS)) { status = "stale"; reason = "alerts_stale"; }
+  return {status, reason, ageS, boundS, observedAt: al.observed_at || null, alerts: Array.isArray(al.alerts) ? al.alerts : []};
 }
 
 function projectKeyForRow(row) {
-  const proj = row?.project;
-  if (!proj || typeof proj !== "object") return "__unknown";
-  if (proj.key) return proj.key;
-  if (proj.status === "private") return "__private";
-  if (proj.status === "withheld") return "__withheld";
-  return "__unknown";
+  const p = row?.project;
+  if (!p || typeof p !== "object") return "__unknown";
+  return p.key || (p.status === "private" ? "__private" : p.status === "withheld" ? "__withheld" : "__unknown");
 }
 
-function matchesProjectFilter(row, projectFilter) {
-  if (!projectFilter) return true;
-  return projectKeyForRow(row) === projectFilter;
-}
+function matchesProjectFilter(row, projectFilter) { return !projectFilter || projectKeyForRow(row) === projectFilter; }
 
 function renderDrillButton(row, label = "Open attempt timeline") {
-  const drill = row?.drill || {};
-  if (drill.task_id) {
-    const nonceAttr = drill.run_nonce ? ` data-select-nonce="${escapeHtml(drill.run_nonce)}"` : "";
-    return `<button type="button" class="retry" data-select-task="${escapeHtml(drill.task_id)}"${nonceAttr}>${escapeHtml(label)}</button>`;
+  const d = row?.drill || {};
+  if (d.task_id) {
+    const nonce = d.run_nonce ? ` data-select-nonce="${escapeHtml(d.run_nonce)}"` : "";
+    return `<button type="button" class="retry" data-select-task="${escapeHtml(d.task_id)}"${nonce}>${escapeHtml(label)}</button>`;
   }
-  if ((drill.event_type === "ci.result" || drill.event_type === "merge_group.result") && drill.repo && drill.run_id != null && validPositiveInt(drill.run_attempt)) {
-    return `<button type="button" class="retry" data-inspect-tests data-repo="${escapeHtml(drill.repo)}" data-run-id="${escapeHtml(drill.run_id)}" data-run-attempt="${escapeHtml(drill.run_attempt)}">Inspect failing tests</button>`;
+  if ((d.event_type === "ci.result" || d.event_type === "merge_group.result") && d.repo && d.run_id != null && validPositiveInt(d.run_attempt)) {
+    return `<button type="button" class="retry" data-inspect-tests data-repo="${escapeHtml(d.repo)}" data-run-id="${escapeHtml(d.run_id)}" data-run-attempt="${escapeHtml(d.run_attempt)}">Inspect failing tests</button>`;
   }
   return '<span class="muted">No direct task link recorded</span>';
 }
 
 function renderProjectLabel(project) {
-  const name = project?.name || "Project unknown";
-  const accent = typeof project?.accent === "string" && HEX_ACCENT_RE.test(project.accent) ? project.accent : null;
-  const style = accent ? ` style="border-left-color:${escapeHtml(accent)}"` : "";
+  const accent = typeof project?.accent === "string" && HEX_ACCENT_RE.test(project.accent) ? ` style="border-left-color:${escapeHtml(project.accent)}"` : "";
   const note = project?.note ? ` <span class="badge unk">${escapeHtml(project.note)}</span>` : "";
-  return `<span class="work-project"${style}>${escapeHtml(name)}</span>${note}`;
+  return `<span class="work-project"${accent}>${escapeHtml(project?.name || "Project unknown")}</span>${note}`;
 }
 
 function renderWorkRow(row, options = {}, nowMs = Date.now()) {
-  const {variant = "failed"} = options;
+  const variant = options.variant || "failed";
   const tone = variant === "failed" ? "attn" : variant === "recovered" ? "ok" : variant === "unknown" ? "unk" : "muted-row";
-  const statusBadge = variant === "failed"
-    ? `<span class="badge bad">${escapeHtml(row.stage_label || "Run")} failed</span>`
-    : variant === "recovered"
-      ? '<span class="badge ok">Recovered</span>'
-      : variant === "cancelled"
-        ? '<span class="badge muted">Cancelled on purpose</span>'
-        : '<span class="badge unk">Outcome unknown</span>';
-  const attemptsBadge = typeof row.attempts === "number" && row.attempts > 1
-    ? `<span class="badge muted">${escapeHtml(row.attempts)} attempts</span>`
-    : "";
-  const ownerText = row.owner ? row.owner : "Owner not recorded";
-  const causeClass = row.cause_known ? "" : "muted";
-  const recoveryLine = variant === "recovered" && row.recovery_plain
-    ? `<div><span class="work-fact-label">Recovery:</span><span class="ok">${escapeHtml(row.recovery_plain)}</span>${row.recovered_at ? ` (${liveTimeHtml(row.recovered_at, nowMs)})` : ""}</div>`
-    : "";
-  return `<li class="work-row ${tone}">`
-    + `<div class="work-row-top">`
-    + `<div class="work-title-wrap">${renderProjectLabel(row.project)}<span class="work-summary">${escapeHtml(row.work_summary || "Recorded work item")}</span>${statusBadge}${attemptsBadge}</div>`
-    + `<span class="work-time">${liveTimeHtml(row.ts, nowMs)}</span>`
-    + `</div>`
-    + `<div class="work-facts">`
-    + `<div><span class="work-fact-label">Seen:</span><span>${escapeHtml(row.symptom || "Outcome unavailable")}</span></div>`
-    + `<div><span class="work-fact-label">Cause:</span><span class="${causeClass}">${escapeHtml(row.cause_plain || "Cause unknown")}</span></div>`
-    + `<div><span class="work-fact-label">Who looks at it:</span><span>${escapeHtml(ownerText)}</span></div>`
-    + recoveryLine
-    + `</div>`
-    + `<div class="work-row-foot">`
-    + `<span><b>Next check:</b> ${escapeHtml(row.next_check || "Open the attempt timeline.")}</span>`
-    + renderDrillButton(row)
-    + `</div>`
-    + `</li>`;
+  const badge = variant === "failed" ? `<span class="badge bad">${escapeHtml(row.stage_label || "Run")} failed</span>`
+    : variant === "recovered" ? '<span class="badge ok">Recovered</span>'
+    : variant === "cancelled" ? '<span class="badge muted">Cancelled on purpose</span>'
+    : '<span class="badge unk">Outcome unknown</span>';
+  const attempts = typeof row.attempts === "number" && row.attempts > 1 ? `<span class="badge muted">${escapeHtml(row.attempts)} attempts</span>` : "";
+  const recovery = variant === "recovered" && row.recovery_plain
+    ? `<div><span class="work-fact-label">Recovery:</span><span class="ok">${escapeHtml(row.recovery_plain)}</span>${row.recovered_at ? ` (${liveTimeHtml(row.recovered_at, nowMs)})` : ""}</div>` : "";
+  return `<li class="work-row ${tone}"><div class="work-row-top"><div class="work-title-wrap">${renderProjectLabel(row.project)}<span class="work-summary">${escapeHtml(row.work_summary || "Recorded work item")}</span>${badge}${attempts}</div><span class="work-time">${liveTimeHtml(row.ts, nowMs)}</span></div>`
+    + `<div class="work-facts"><div><span class="work-fact-label">Seen:</span><span>${escapeHtml(row.symptom || "Outcome unavailable")}</span></div>`
+    + `<div><span class="work-fact-label">Cause:</span><span class="${row.cause_known ? "" : "muted"}">${escapeHtml(row.cause_plain || "Cause unknown")}</span></div>`
+    + `<div><span class="work-fact-label">Who looks at it:</span><span>${escapeHtml(row.owner || "Owner not recorded")}</span></div>${recovery}</div>`
+    + `<div class="work-row-foot"><span><b>Next check:</b> ${escapeHtml(row.next_check || "Open the attempt timeline.")}</span>${renderDrillButton(row)}</div></li>`;
 }
 
 function renderRefusedRow(row, nowMs = Date.now()) {
-  const startedBadge = row.started_later
-    ? '<span class="badge ok">Started later</span>'
-    : '<span class="badge warn">Not started</span>';
-  const triesBadge = `<span class="badge muted">${escapeHtml(row.tries)} ${row.tries === 1 ? "try" : "tries"}</span>`;
-  const reasonsSummary = Array.isArray(row.reasons_plain) && row.reasons_plain.length
+  const started = row.started_later ? '<span class="badge ok">Started later</span>' : '<span class="badge warn">Not started</span>';
+  const tries = `<span class="badge muted">${escapeHtml(row.tries)} ${row.tries === 1 ? "try" : "tries"}</span>`;
+  const reasons = Array.isArray(row.reasons_plain) && row.reasons_plain.length
     ? row.reasons_plain.map(r => (r.count > 1 ? `${r.label} (${r.count})` : r.label)).join("; ")
     : (row.cause_plain || "Start check refused the task");
-  const ownerText = row.owner ? row.owner : "Owner not recorded";
-  return `<li class="work-row ${row.started_later ? "muted-row" : "attn"}">`
-    + `<div class="work-row-top">`
-    + `<div class="work-title-wrap">${renderProjectLabel(row.project)}<span class="work-summary">${escapeHtml(row.work_summary || "Recorded task")}</span>${startedBadge}${triesBadge}</div>`
-    + `<span class="work-time">${liveTimeHtml(row.ts, nowMs)}</span>`
-    + `</div>`
-    + `<div class="work-facts">`
-    + `<div><span class="work-fact-label">Why not started:</span><span>${escapeHtml(reasonsSummary)}</span></div>`
-    + `<div><span class="work-fact-label">Who looks at it:</span><span>${escapeHtml(ownerText)}</span></div>`
+  return `<li class="work-row ${row.started_later ? "muted-row" : "attn"}"><div class="work-row-top"><div class="work-title-wrap">${renderProjectLabel(row.project)}<span class="work-summary">${escapeHtml(row.work_summary || "Recorded task")}</span>${started}${tries}</div><span class="work-time">${liveTimeHtml(row.ts, nowMs)}</span></div>`
+    + `<div class="work-facts"><div><span class="work-fact-label">Why not started:</span><span>${escapeHtml(reasons)}</span></div>`
+    + `<div><span class="work-fact-label">Who looks at it:</span><span>${escapeHtml(row.owner || "Owner not recorded")}</span></div>`
     + (row.started_later && row.started_later_at ? `<div><span class="work-fact-label">Started later:</span><span>${liveTimeHtml(row.started_later_at, nowMs)}</span></div>` : "")
-    + `</div>`
-    + `<div class="work-row-foot">`
-    + `<span><b>Next check:</b> ${escapeHtml(row.next_check || "Check host room before retrying.")}</span>`
-    + renderDrillButton(row, "Open timeline")
-    + `</div>`
-    + `</li>`;
+    + `</div><div class="work-row-foot"><span><b>Next check:</b> ${escapeHtml(row.next_check || "Check host room before retrying.")}</span>${renderDrillButton(row, "Open timeline")}</div></li>`;
 }
 
 function renderReportingFaultsSection(mon, errorsDoc, nowMs = Date.now()) {
   const token = liveTokenState(mon.token_freshness, nowMs);
   const alerts = liveAlertsState(mon.reporting_alerts, nowMs);
-  const missingTraces = mon.missing_traces || {};
-  const unknownRows = (Array.isArray(mon.unknown_outcomes) ? mon.unknown_outcomes : [])
-    .filter(r => matchesProjectFilter(r, state.projectFilter));
+  const mt = mon.missing_traces || {};
+  const unknownRows = (Array.isArray(mon.unknown_outcomes) ? mon.unknown_outcomes : []).filter(r => matchesProjectFilter(r, state.projectFilter));
   const logIncomplete = errorsDoc?.denominators?.log_complete === false;
 
-  // Token & cost freshness card (C: never infer freshness from absence of alert!)
-  const tokenBadge = token.state === "fresh"
-    ? '<span class="badge ok">Fresh</span>'
+  const tokenBadge = token.state === "fresh" ? '<span class="badge ok">Fresh</span>' : token.state === "stale" ? '<span class="badge warn">Stale</span>' : '<span class="badge unk">Unknown</span>';
+  const tokenAge = token.observedAt
+    ? `Source: model_stats:token_snapshot · Observed ${liveTimeHtml(token.observedAt, nowMs)} (bound ${Math.round(token.boundS / 60)}m)`
+    : `Source: model_stats:token_snapshot · Observation time unknown (bound ${Math.round(token.boundS / 60)}m)`;
+  const tokenBody = token.state === "fresh"
+    ? '<p>Token readings are fresh; cost figures are available.</p><p class="muted">Verified from snapshot age, not from the absence of an alert.</p>'
     : token.state === "stale"
-      ? '<span class="badge warn">Stale</span>'
-      : '<span class="badge unk">Unknown</span>';
-  const tokenAgeLine = token.observedAt
-    ? `Source: model_stats:token_snapshot · Observed ${liveTimeHtml(token.observedAt, nowMs)} (freshness bound ${Math.round(token.boundS / 60)}m)`
-    : `Source: model_stats:token_snapshot · Observation time unknown (freshness bound ${Math.round(token.boundS / 60)}m)`;
-  let tokenBody;
-  if (token.state === "fresh") {
-    tokenBody = `<p>Token readings are fresh; cost figures are available.</p>`
-      + `<p class="muted">Verified from snapshot age, not from the absence of an alert.</p>`;
-  } else if (token.state === "stale") {
-    tokenBody = `<p><b>${escapeHtml(token.copy.title)}</b> — ${escapeHtml(token.copy.meaning)}</p>`
-      + `<p><b>Cost:</b> unknown (token data is stale).</p>`
-      + `<p><b>Who looks at it:</b> ${escapeHtml(token.copy.owner || "Infrastructure lane")}. ${escapeHtml(token.copy.next_step || "")}</p>`;
-  } else {
-    tokenBody = `<p><b>Cost:</b> unknown — token snapshot age is not recorded.</p>`
-      + `<p>The absence of an alert is never read as proof that data is fresh.</p>`
-      + `<p><b>Who looks at it:</b> ${escapeHtml(token.copy.owner || "Infrastructure lane")}. ${escapeHtml(token.copy.next_step || "")}</p>`;
-  }
-  const tokenCard = `<div class="fault-card ${token.state === "fresh" ? "ok" : token.state === "stale" ? "warn" : ""}" data-token-state="${escapeHtml(token.state)}">`
-    + `<h4>Token &amp; cost reporting ${tokenBadge}</h4>`
-    + `<p class="source-meta">${tokenAgeLine}</p>`
-    + tokenBody
-    + `</div>`;
+      ? `<p><b>${escapeHtml(token.copy.title)}</b> — ${escapeHtml(token.copy.meaning)}</p><p><b>Cost:</b> unknown (token data is stale).</p><p><b>Who looks at it:</b> ${escapeHtml(token.copy.owner || "Infrastructure lane")}. ${escapeHtml(token.copy.next_step || "")}</p>`
+      : `<p><b>Cost:</b> unknown — token snapshot age is not recorded.</p><p>The absence of an alert is never read as proof that data is fresh.</p><p><b>Who looks at it:</b> ${escapeHtml(token.copy.owner || "Infrastructure lane")}. ${escapeHtml(token.copy.next_step || "")}</p>`;
+  const tokenCard = `<div class="fault-card ${token.state === "fresh" ? "ok" : token.state === "stale" ? "warn" : ""}" data-token-state="${escapeHtml(token.state)}"><h4>Token &amp; cost reporting ${tokenBadge}</h4><p class="source-meta">${tokenAge}</p>${tokenBody}</div>`;
 
-  // Trace & telemetry completeness card
-  const mCount = typeof missingTraces.missing === "number" ? missingTraces.missing : null;
-  const tRuns = typeof missingTraces.total_started_runs === "number" ? missingTraces.total_started_runs : null;
+  const mCount = typeof mt.missing === "number" ? mt.missing : null;
+  const tRuns = typeof mt.total_started_runs === "number" ? mt.total_started_runs : null;
   const uTotal = typeof mon.unknown_outcomes_total === "number" ? mon.unknown_outcomes_total : unknownRows.length;
   const traceTone = logIncomplete ? "warn" : (uTotal > 0 || (mCount !== null && mCount > 0)) ? "" : "ok";
-  const traceBadge = logIncomplete
-    ? '<span class="badge warn">Log incomplete</span>'
-    : (uTotal > 0 || (mCount !== null && mCount > 0))
-      ? '<span class="badge unk">Gaps recorded</span>'
-      : '<span class="badge ok">Complete</span>';
-  const traceCard = `<div class="fault-card ${traceTone}">`
-    + `<h4>Telemetry log &amp; trace coverage ${traceBadge}</h4>`
+  const traceBadge = logIncomplete ? '<span class="badge warn">Log incomplete</span>' : (uTotal > 0 || (mCount !== null && mCount > 0)) ? '<span class="badge unk">Gaps recorded</span>' : '<span class="badge ok">Complete</span>';
+  const traceCard = `<div class="fault-card ${traceTone}"><h4>Telemetry log &amp; trace coverage ${traceBadge}</h4>`
     + `<p><b>Missing traces:</b> ${mCount !== null && tRuns !== null ? `${escapeHtml(mCount.toLocaleString())} of ${escapeHtml(tRuns.toLocaleString())} started runs have no trace ID recorded.` : "Unknown."}</p>`
     + `<p><b>Unclassified outcomes:</b> ${escapeHtml(String(uTotal))} event${uTotal === 1 ? "" : "s"} could not be classified.</p>`
     + (logIncomplete ? '<p class="warn">The event log dropped records in this window; counts are observed only.</p>' : "")
-    + `<p class="muted">Measuring faults stay separate from failed work.</p>`
-    + `</div>`;
+    + '<p class="muted">Measuring faults stay separate from failed work.</p></div>';
 
-  // Unrelated infrastructure, disk & reporting alerts card
   const alertTone = alerts.status === "ok" ? (alerts.alerts.length ? "warn" : "ok") : "";
   const alertBadge = alerts.status === "ok"
     ? (alerts.alerts.length ? `<span class="badge warn">${escapeHtml(alerts.alerts.length)} active</span>` : '<span class="badge ok">None firing</span>')
     : `<span class="badge unk">${escapeHtml(alerts.status === "stale" ? "Stale" : "Unknown")}</span>`;
-  const alertsAgeLine = alerts.observedAt
-    ? `Source: alertmanager:v2 · Checked ${liveTimeHtml(alerts.observedAt, nowMs)} (bound ${Math.round(alerts.boundS)}s)`
-    : "Source: alertmanager:v2 · Observation time unknown";
-  let alertsBody;
-  if (alerts.status !== "ok") {
-    alertsBody = `<p>Active alerts are <b>unknown</b> (${escapeHtml(String(alerts.reason || "unavailable").replaceAll("_", " "))}). Never read as no alerts firing.</p>`;
-  } else if (!alerts.alerts.length) {
-    alertsBody = '<p>No unrelated reporting or infrastructure alerts are firing.</p>';
-  } else {
-    alertsBody = `<ul class="work-list">${alerts.alerts.map(a =>
-      `<li class="work-row muted-row">`
-      + `<div class="work-row-top"><div class="work-title-wrap"><span class="work-summary">${escapeHtml(a.title || "Unrecognized alert")}</span>`
-      + (a.subject ? `<span class="badge info">${escapeHtml(a.subject)}</span>` : "")
-      + `<span class="badge ${a.severity === "critical" ? "bad" : a.severity === "warning" ? "warn" : "muted"}">${escapeHtml(a.severity || "unknown")}</span></div>`
-      + `<span class="work-time">${a.starts_at ? `Since ${liveTimeHtml(a.starts_at, nowMs)}` : "Start time unknown"}</span></div>`
-      + `<div class="work-facts"><div><span>${escapeHtml(a.meaning || "No public description recorded.")}</span></div>`
-      + `<div><span class="work-fact-label">Who looks at it:</span><span>${escapeHtml(a.owner || "Owner not recorded")}</span></div></div>`
-      + `<div class="work-row-foot"><span><b>Next check:</b> ${escapeHtml(a.next_step || "Check alert status.")}</span></div>`
-      + `</li>`,
-    ).join("")}</ul>`;
-  }
-  const alertsBlock = `<div class="fault-card ${alertTone}" data-alerts-state="${escapeHtml(alerts.status)}">`
-    + `<h4>Unrelated reporting &amp; infrastructure alerts ${alertBadge}</h4>`
-    + `<p class="source-meta">${alertsAgeLine} · Concurrent alerts do not establish cause of work failures.</p>`
-    + alertsBody
-    + `</div>`;
+  const alertsAge = alerts.observedAt ? `Source: alertmanager:v2 · Checked ${liveTimeHtml(alerts.observedAt, nowMs)} (bound ${Math.round(alerts.boundS)}s)` : "Source: alertmanager:v2 · Observation time unknown";
+  const alertsBody = alerts.status !== "ok"
+    ? `<p>Active alerts are <b>unknown</b> (${escapeHtml(String(alerts.reason || "unavailable").replaceAll("_", " "))}). Never read as no alerts firing.</p>`
+    : !alerts.alerts.length ? "<p>No unrelated reporting or infrastructure alerts are firing.</p>"
+    : `<ul class="work-list">${alerts.alerts.map(a => `<li class="work-row muted-row"><div class="work-row-top"><div class="work-title-wrap"><span class="work-summary">${escapeHtml(a.title || "Unrecognized alert")}</span>${a.subject ? `<span class="badge info">${escapeHtml(a.subject)}</span>` : ""}<span class="badge ${a.severity === "critical" ? "bad" : a.severity === "warning" ? "warn" : "muted"}">${escapeHtml(a.severity || "unknown")}</span></div><span class="work-time">${a.starts_at ? `Since ${liveTimeHtml(a.starts_at, nowMs)}` : "Start time unknown"}</span></div><div class="work-facts"><div><span>${escapeHtml(a.meaning || "No public description recorded.")}</span></div><div><span class="work-fact-label">Who looks at it:</span><span>${escapeHtml(a.owner || "Owner not recorded")}</span></div></div><div class="work-row-foot"><span><b>Next check:</b> ${escapeHtml(a.next_step || "Check alert status.")}</span></div></li>`).join("")}</ul>`;
+  const alertsBlock = `<div class="fault-card ${alertTone}" data-alerts-state="${escapeHtml(alerts.status)}"><h4>Unrelated reporting &amp; infrastructure alerts ${alertBadge}</h4><p class="source-meta">${alertsAge} · Concurrent alerts do not establish cause of work failures.</p>${alertsBody}</div>`;
+  const unknownHtml = unknownRows.length ? `<details class="fold-section" data-details-key="unknown-outcomes" open><summary>Unclassified outcomes (${escapeHtml(unknownRows.length)})</summary><ul class="work-list">${unknownRows.map(r => renderWorkRow(r, {variant: "unknown"}, nowMs)).join("")}</ul></details>` : "";
 
-  const unknownListHtml = unknownRows.length
-    ? `<details class="fold-section" data-details-key="unknown-outcomes" open><summary>Unclassified outcomes (${escapeHtml(unknownRows.length)})</summary>`
-      + `<ul class="work-list">${unknownRows.map(row => renderWorkRow(row, {variant: "unknown"}, nowMs)).join("")}</ul></details>`
-    : "";
-
-  return `<div class="health-group" id="reporting-faults">`
-    + `<div class="health-group-head"><h3>Faults in measuring and reporting</h3><span class="muted">Kept separate from failed work</span></div>`
-    + `<div class="fault-grid">${tokenCard}${traceCard}</div>`
-    + alertsBlock
-    + unknownListHtml
-    + `</div>`;
+  return `<div class="health-group" id="reporting-faults"><div class="health-group-head"><h3>Faults in measuring and reporting</h3><span class="muted">Kept separate from failed work</span></div><div class="fault-grid">${tokenCard}${traceCard}</div>${alertsBlock}${unknownHtml}</div>`;
 }
 
 function renderStageTimingSection(st, nowMs = Date.now()) {
@@ -1759,439 +1282,171 @@ function renderStageTimingSection(st, nowMs = Date.now()) {
   }
   const delivered = typeof st.delivered_tasks === "number" ? st.delivered_tasks : null;
   const complete = typeof st.complete_splits === "number" ? st.complete_splits : null;
-  const unknownSplits = typeof st.unknown_splits === "number"
-    ? st.unknown_splits
-    : (delivered !== null && complete !== null ? delivered - complete : null);
+  const unknownSplits = delivered !== null && complete !== null ? delivered - complete : null;
   const landed = typeof st.landed_prs === "number" ? st.landed_prs : null;
   const unmatched = typeof st.unmatched_landed_prs === "number" ? st.unmatched_landed_prs : null;
   const legacy = typeof st.legacy_unclassified_runs === "number" ? st.legacy_unclassified_runs : 0;
-
-  const src = formatSourceList([st]);
   const latestTs = datasetLatestTs(st);
-  const metaParts = [`Source: ${src}`];
-  if (typeof st.considered === "number") metaParts.push(`Settlements considered: ${st.considered.toLocaleString()}`);
+  const metaParts = [`Source: ${formatSourceList([st])}`];
+  if (typeof st.considered === "number") metaParts.push(`Events considered: ${st.considered.toLocaleString()}`);
   metaParts.push(latestTs ? `Latest event: ${utc(latestTs)} (${ageFromTimestamp(latestTs, nowMs) || ""})` : "Event age unknown");
   const metaHtml = `<p class="source-meta">${escapeHtml(metaParts.join(" · "))}</p>`;
-
   if (delivered === 0) {
-    return `<div class="health-group" id="stage-timing">`
-      + `<div class="health-group-head"><h3>Time per stage for delivered work</h3><span class="badge muted">0 delivered tasks</span></div>`
-      + metaHtml
-      + `<p class="muted">No delivered tasks in this window (0 complete stage splits; ${escapeHtml(landed ?? "unknown")} landed PRs${unmatched ? `, ${escapeHtml(unmatched)} unmatched` : ""}).</p>`
-      + `</div>`;
+    return `<div class="health-group" id="stage-timing"><div class="health-group-head"><h3>Time per stage for delivered work</h3><span class="badge muted">0 delivered tasks</span></div>${metaHtml}<p class="muted">No delivered tasks in this window (0 complete stage splits; ${escapeHtml(landed ?? "unknown")} landed PRs${unmatched ? `, ${escapeHtml(unmatched)} unmatched` : ""}).</p></div>`;
   }
-
   const tiles = [
     {label: "Queue", block: st.stages?.queue, hint: "Merge-queue wait inside execution"},
-    {label: "Writing & other execution", block: st.stages?.authoring_other, hint: "Time not spent in queue, review or CI"},
+    {label: "Writing & uncovered execution", block: st.stages?.authoring_other, hint: "Time no named stage (queue, review, CI) covers"},
     {label: "Review", block: st.stages?.review, hint: "Independent review rounds"},
-    {label: "CI (non-overlapping)", block: st.stages?.ci, hint: "CI time after excluding review/queue overlap"},
-    {label: "Concurrent overlap avoided", block: st.overlap, hint: "Review and CI running together, counted once"},
-    {label: "Outside execution", block: st.outside_execution, hint: "Admission, setup and closeout not covered by execution"},
-  ];
-  const tileHtml = tiles.map(item => {
-    const b = item.block || {};
-    const p50 = formatDurationShort(b.p50_s);
-    const p95 = formatDurationShort(b.p95_s);
-    const denomNote = typeof b.known === "number"
-      ? `n=${b.known}${b.unknown ? ` · ${b.unknown} unknown` : ""}`
-      : "denominator unknown";
-    return `<div class="stage-tile">`
-      + `<div class="stage-tile-name">${escapeHtml(item.label)}</div>`
-      + `<div class="stage-tile-val">${escapeHtml(p50)} <small class="muted" style="font-size:12px;font-weight:400">median</small></div>`
-      + `<div class="stage-tile-sub">p95 ${escapeHtml(p95)} · ${escapeHtml(denomNote)}</div>`
-      + `<div class="stage-tile-sub">${escapeHtml(item.hint)}</div>`
-      + `</div>`;
+    {label: "CI (non-overlapping)", block: st.stages?.ci, hint: "CI after removing overlap with review or queue"},
+  ].map(({label, block, hint}) => {
+    const b = block || {};
+    const denom = typeof b.known === "number" ? `n=${b.known}${b.unknown ? ` · ${b.unknown} unknown` : ""}` : "denominator unknown";
+    return `<div class="stage-tile"><div class="stage-tile-name">${escapeHtml(label)}</div><div class="stage-tile-val">${escapeHtml(formatDurationShort(b.p50_s))} <small class="muted" style="font-size:12px;font-weight:400">median</small></div><div class="stage-tile-sub">p95 ${escapeHtml(formatDurationShort(b.p95_s))} · ${escapeHtml(denom)}</div><div class="stage-tile-sub">${escapeHtml(hint)}</div></div>`;
   }).join("");
-
   const denomParts = [];
-  if (complete !== null && delivered !== null) {
-    denomParts.push(`Based on ${complete.toLocaleString()} of ${delivered.toLocaleString()} delivered tasks with complete stage splits`);
-  }
+  if (complete !== null && delivered !== null) denomParts.push(`Based on ${complete.toLocaleString()} of ${delivered.toLocaleString()} delivered tasks with complete stage splits`);
   if (unknownSplits && unknownSplits > 0) denomParts.push(`${unknownSplits.toLocaleString()} tasks have incomplete or unknown spans`);
   if (landed !== null) denomParts.push(`${landed.toLocaleString()} landed PRs${unmatched ? ` (${unmatched.toLocaleString()} unmatched)` : ""}`);
   if (legacy > 0) denomParts.push(`${legacy.toLocaleString()} legacy unclassified runs`);
-
-  return `<div class="health-group" id="stage-timing">`
-    + `<div class="health-group-head"><h3>Time per stage for delivered work</h3><span class="badge info">${escapeHtml(complete ?? "unknown")} of ${escapeHtml(delivered ?? "unknown")} complete</span></div>`
-    + metaHtml
-    + `<p class="muted">${escapeHtml(denomParts.join(" · "))}. Concurrent review and CI are never counted twice.</p>`
-    + `<div class="stage-grid">${tileHtml}</div>`
-    + `</div>`;
+  return `<div class="health-group" id="stage-timing"><div class="health-group-head"><h3>Time per stage for delivered work</h3><span class="badge info">${escapeHtml(complete ?? "unknown")} of ${escapeHtml(delivered ?? "unknown")} complete</span></div>${metaHtml}<p class="muted">${escapeHtml(denomParts.join(" · "))}. Concurrent review and CI are not counted twice.</p><div class="stage-grid">${tiles}</div></div>`;
 }
 
 function renderRawBreakdownDetails(errorsDoc, capacityDoc, capacityError, filter = {}) {
   const errRes = errorsDoc.result;
   const capRes = capacityDoc?.result || null;
-  const serverFilter = errRes.filter && typeof errRes.filter === "object" ? errRes.filter : null;
+  const sf = errRes.filter && typeof errRes.filter === "object" ? errRes.filter : null;
   const filterError = filter.error !== undefined ? filter.error : state.errorsFilterError;
-  const filterStage = filter.stage !== undefined
-    ? filter.stage
-    : (serverFilter ? (serverFilter.stage || "") : (state.failureStage || ""));
-  const filterCode = filter.code !== undefined
-    ? filter.code
-    : (serverFilter ? (serverFilter.failure_code || "") : (state.failureCode || ""));
+  const filterStage = filter.stage !== undefined ? filter.stage : (sf ? (sf.stage || "") : (state.failureStage || ""));
+  const filterCode = filter.code !== undefined ? filter.code : (sf ? (sf.failure_code || "") : (state.failureCode || ""));
   const coverage = errorsWindowCoverage(errorsDoc);
-  const coverageMissing = coverage.missing;
   const totalFailures = totalFailureCount(errRes);
-  const delegatedVal = typeof errRes.delegated === "number" && Number.isFinite(errRes.delegated) ? errRes.delegated : null;
+  const emptyText = coverage.missing ? "Unknown (telemetry log incomplete, no events in window)." : (coverage.partial ? "None observed (telemetry log incomplete)." : "None in window.");
 
-  let capCard;
   const capMeta = capacityDoc ? renderSourceMeta(capacityDoc) : "";
-  if (capacityError) {
-    capCard = `<div class="summary-card"><h3>Admission &amp; constraints</h3><p class="warn">${escapeHtml(describeApiError(capacityError, "Capacity"))}</p></div>`;
-  } else if (!capRes || capRes.state === "unknown") {
-    capCard = `<div class="summary-card"><h3>Admission &amp; constraints</h3>${capMeta}<p class="muted">Unknown (no settlements observed in this window).</p></div>`;
-  } else {
-    const capItems = {
-      settlements: capRes.settlements,
-      admitted: capRes.admitted,
-      constraint_recorded: capRes.constraint_recorded,
-      unknown: capRes.unknown,
-    };
-    const constraintLines = Object.entries(capRes.constraints || {})
-      .sort((a, b) => Number(b[1]) - Number(a[1]))
-      .map(([k, v]) => `<li><span class="bad">${escapeHtml(k)}</span><span class="val bad">${escapeHtml(v)}</span></li>`)
-      .join("");
-    capCard = `<div class="summary-card"><h3>Admission &amp; constraints</h3>${capMeta}<ul class="kv-list">`
-      + Object.entries(capItems).map(([k, v]) => `<li><span>${escapeHtml(k)}</span><span class="val">${escapeHtml(v ?? "unknown")}</span></li>`).join("")
-      + constraintLines
-      + `</ul></div>`;
+  let capCard;
+  if (capacityError) capCard = `<div class="summary-card"><h3>Admission &amp; constraints</h3><p class="warn">${escapeHtml(describeApiError(capacityError, "Capacity"))}</p></div>`;
+  else if (!capRes || capRes.state === "unknown") capCard = `<div class="summary-card"><h3>Admission &amp; constraints</h3>${capMeta}<p class="muted">Unknown (no settlements observed in this window).</p></div>`;
+  else {
+    const items = [["settlements", capRes.settlements], ["admitted", capRes.admitted], ["constraint_recorded", capRes.constraint_recorded], ["unknown", capRes.unknown]];
+    const cons = Object.entries(capRes.constraints || {}).sort((a, b) => Number(b[1]) - Number(a[1])).map(([k, v]) => `<li><span class="bad">${escapeHtml(k)}</span><span class="val bad">${escapeHtml(v)}</span></li>`).join("");
+    capCard = `<div class="summary-card"><h3>Admission &amp; constraints</h3>${capMeta}<ul class="kv-list">${items.map(([k, v]) => `<li><span>${escapeHtml(k)}</span><span class="val">${escapeHtml(v ?? "unknown")}</span></li>`).join("")}${cons}</ul></div>`;
   }
 
-  const unknownCombined = (() => {
-    const stages = errRes.unknown_by_stage;
-    const reasons = errRes.unknown_by_reason;
-    if (stages == null && reasons == null) return null;
-    const merged = {};
-    for (const [k, v] of Object.entries(stages || {})) merged[`stage: ${STAGE_LABELS[k] || k}`] = v;
-    for (const [k, v] of Object.entries(reasons || {})) merged[`reason: ${k}`] = v;
-    return merged;
-  })();
-
-  const reviewAndDelegated = (() => {
-    if (coverageMissing) return null;
-    const merged = {};
-    if (errRes.review_outcomes && typeof errRes.review_outcomes === "object") {
-      for (const [k, v] of Object.entries(errRes.review_outcomes)) {
-        merged[k] = typeof v === "number" ? formatWindowCount(v, coverage) : v;
-      }
-    }
-    merged.delegated = delegatedVal === null ? "unknown" : formatWindowCount(delegatedVal, coverage);
-    return merged;
-  })();
-
+  const unknownCombined = (errRes.unknown_by_stage == null && errRes.unknown_by_reason == null) ? null : {
+    ...Object.fromEntries(Object.entries(errRes.unknown_by_stage || {}).map(([k, v]) => [`stage: ${STAGE_LABELS[k] || k}`, v])),
+    ...Object.fromEntries(Object.entries(errRes.unknown_by_reason || {}).map(([k, v]) => [`reason: ${k}`, v])),
+  };
+  const delVal = typeof errRes.delegated === "number" && Number.isFinite(errRes.delegated) ? errRes.delegated : null;
+  const reviewAndDelegated = coverage.missing ? null : {
+    ...Object.fromEntries(Object.entries(errRes.review_outcomes || {}).map(([k, v]) => [k, typeof v === "number" ? formatWindowCount(v, coverage) : v])),
+    delegated: delVal === null ? "unknown" : formatWindowCount(delVal, coverage),
+  };
   const cards = `<div class="summary-grid">`
-    + renderFilterableKvCard("Where: failures by stage (click to filter)", errRes.failures_by_stage, {
-      emptyText: coverageMissing
-        ? "Unknown (telemetry log incomplete, no events in window)."
-        : (coverage.partial ? "None observed (telemetry log incomplete)." : "No failures in window."),
-      attr: "data-filter-failure-stage",
-      active: filterStage,
-      labelFor: k => STAGE_LABELS[k] || k,
-    })
-    + renderFilterableKvCard("Why: failures by code (click to filter)", errRes.failures_by_code, {
-      emptyText: coverageMissing
-        ? "Unknown (telemetry log incomplete, no events in window)."
-        : (coverage.partial ? "None observed (telemetry log incomplete)." : "No failure codes in window."),
-      attr: "data-filter-failure-code",
-      active: filterCode,
-      maxItems: 10,
-    })
+    + renderFilterableKvCard("Where: failures by stage (click to filter)", errRes.failures_by_stage, {emptyText, attr: "data-filter-failure-stage", active: filterStage, labelFor: k => STAGE_LABELS[k] || k})
+    + renderFilterableKvCard("Why: failures by code (click to filter)", errRes.failures_by_code, {emptyText, attr: "data-filter-failure-code", active: filterCode, maxItems: 10})
     + capCard
-    + renderKvCard(
-      "Unknown outcomes (stage & reason)",
-      unknownCombined,
-      coverageMissing
-        ? "Unknown (telemetry log incomplete, no events in window)."
-        : (coverage.partial ? "None observed (telemetry log incomplete)." : "No unknown outcomes."),
-    )
+    + renderKvCard("Unknown outcomes (stage & reason)", unknownCombined, emptyText)
     + renderKvCard("Review outcomes & delegated", reviewAndDelegated, "No review outcomes.")
     + renderKvCard("Settlements by server", capRes?.settlements_by_host, "No settlements in window.")
     + `</div>`;
 
   const failures = Array.isArray(errRes.failures) ? errRes.failures : [];
   const hasFilter = Boolean(filterStage || filterCode);
-  const serverFiltered = Boolean(
-    hasFilter
-    && serverFilter
-    && (serverFilter.stage || "") === filterStage
-    && (serverFilter.failure_code || "") === filterCode,
-  );
-  const visibleFailures = serverFiltered
-    ? failures
-    : failures.filter(item => {
-      if (filterStage && item.stage !== filterStage) return false;
-      if (filterCode) {
-        const code = failureCodeOf(item);
-        if (code !== filterCode) return false;
-      }
-      return true;
-    });
-  const countTotal = serverFiltered && typeof errRes.failures_total === "number"
-    ? errRes.failures_total
-    : (totalFailures ?? failures.length);
-  const truncatedNote = countTotal > visibleFailures.length && (!hasFilter || serverFiltered)
-    ? `<div class="callout warn">Showing newest ${escapeHtml(visibleFailures.length)} of ${escapeHtml(countTotal)} ${serverFiltered ? "matching " : ""}failures in this window; older failures are omitted.</div>`
-    : "";
-  const filterSummary = serverFiltered
-    ? `${visibleFailures.length} of ${countTotal} matching failure${countTotal === 1 ? "" : "s"} in window`
-    : `${visibleFailures.length} of ${failures.length} loaded failure${failures.length === 1 ? "" : "s"} match`;
-  const filterBar = hasFilter
-    ? `<div class="filter-bar"><span class="badge info">Filtered by ${escapeHtml(filterStage ? `stage: ${STAGE_LABELS[filterStage] || filterStage}` : `code: ${filterCode}`)}</span>`
-      + `<span class="muted">${escapeHtml(filterSummary)}</span>`
-      + `<button type="button" class="retry" data-clear-failure-filter>Clear filter</button></div>`
-    : "";
-  const reqStage = state.requestedFailureStage || "";
-  const reqCode = state.requestedFailureCode || "";
-  const reqLabel = reqStage
-    ? `stage: ${STAGE_LABELS[reqStage] || reqStage}`
-    : reqCode ? `code: ${reqCode}` : "all failures";
-  const filterErrorBanner = filterError
-    ? `<div class="callout warn">Could not load ${escapeHtml(reqLabel)}: ${escapeHtml(describeApiError(filterError, "Failure filter"))} Showing previously loaded failures.`
-      + ` <button type="button" class="retry" data-retry-failure-filter>Retry filter</button>`
-      + `${hasFilter ? "" : ' <button type="button" class="retry" data-clear-failure-filter>Clear filter</button>'}</div>`
-    : "";
-  const headingCount = serverFiltered ? countTotal : (totalFailures ?? failures.length);
-  const headingCountText = formatWindowCount(headingCount, coverage);
-  const heading = countTotal > visibleFailures.length && (!hasFilter || serverFiltered)
-    ? `Recent ${serverFiltered ? "matching " : ""}failures (showing newest ${visibleFailures.length} of ${headingCountText})`
-    : `Recent ${serverFiltered ? "matching " : ""}failures (${headingCountText})`;
-  const rows = visibleFailures.map(item => {
-    const taskCell = item.task_id
-      ? td(`<button type="button" class="link-btn mono" data-select-task="${escapeHtml(item.task_id)}"${item.run_nonce ? ` data-select-nonce="${escapeHtml(item.run_nonce)}"` : ""}>${escapeHtml(item.task_id)}</button>`)
-      : text(null, "muted");
-    return [
-      text(utc(item.ts)),
-      text(item.host_id || "unknown"),
-      text(STAGE_LABELS[item.stage] || item.stage),
-      td(`<span class="mono">${escapeHtml(item.event_type)}</span>`),
-      taskCell,
-      td(renderEntryDetails(item)),
-    ];
-  });
-
-  const keepOpen = Boolean(hasFilter || filterError);
-  return `<div class="health-group">`
-    + `<details class="fold-section" data-details-key="raw-breakdown"${keepOpen ? " open" : ""}>`
-    + `<summary>Technical event breakdown, raw codes &amp; filters (drill-down)</summary>`
-    + cards
-    + `<h3>${escapeHtml(heading)}</h3>`
-    + truncatedNote
-    + filterBar
-    + filterErrorBanner
-    + `<div class="table-scroll">${table(["Time (UTC)", "Server", "Stage", "Event", "Task", "Details"], rows, true)}</div>`
-    + `</details></div>`;
+  const serverFiltered = Boolean(hasFilter && sf && (sf.stage || "") === filterStage && (sf.failure_code || "") === filterCode);
+  const visible = serverFiltered ? failures : failures.filter(it => (!filterStage || it.stage === filterStage) && (!filterCode || failureCodeOf(it) === filterCode));
+  const countTotal = serverFiltered && typeof errRes.failures_total === "number" ? errRes.failures_total : (totalFailures ?? failures.length);
+  const trunc = countTotal > visible.length && (!hasFilter || serverFiltered) ? `<div class="callout warn">Showing newest ${escapeHtml(visible.length)} of ${escapeHtml(countTotal)} ${serverFiltered ? "matching " : ""}failures in this window; older failures are omitted.</div>` : "";
+  const fSummary = serverFiltered ? `${visible.length} of ${countTotal} matching failure${countTotal === 1 ? "" : "s"} in window` : `${visible.length} of ${failures.length} loaded failure${failures.length === 1 ? "" : "s"} match`;
+  const filterBar = hasFilter ? `<div class="filter-bar"><span class="badge info">Filtered by ${escapeHtml(filterStage ? `stage: ${STAGE_LABELS[filterStage] || filterStage}` : `code: ${filterCode}`)}</span><span class="muted">${escapeHtml(fSummary)}</span><button type="button" class="retry" data-clear-failure-filter>Clear filter</button></div>` : "";
+  const reqLabel = state.requestedFailureStage ? `stage: ${STAGE_LABELS[state.requestedFailureStage] || state.requestedFailureStage}` : state.requestedFailureCode ? `code: ${state.requestedFailureCode}` : "all failures";
+  const filterErr = filterError ? `<div class="callout warn">Could not load ${escapeHtml(reqLabel)}: ${escapeHtml(describeApiError(filterError, "Failure filter"))} Showing previously loaded failures. <button type="button" class="retry" data-retry-failure-filter>Retry filter</button>${hasFilter ? "" : ' <button type="button" class="retry" data-clear-failure-filter>Clear filter</button>'}</div>` : "";
+  const headingCount = formatWindowCount(serverFiltered ? countTotal : (totalFailures ?? failures.length), coverage);
+  const heading = countTotal > visible.length && (!hasFilter || serverFiltered) ? `Recent ${serverFiltered ? "matching " : ""}failures (showing newest ${visible.length} of ${headingCount})` : `Recent ${serverFiltered ? "matching " : ""}failures (${headingCount})`;
+  const rows = visible.map(it => [
+    text(utc(it.ts)), text(it.host_id || "unknown"), text(STAGE_LABELS[it.stage] || it.stage),
+    td(`<span class="mono">${escapeHtml(it.event_type)}</span>`),
+    it.task_id ? td(`<button type="button" class="link-btn mono" data-select-task="${escapeHtml(it.task_id)}"${it.run_nonce ? ` data-select-nonce="${escapeHtml(it.run_nonce)}"` : ""}>${escapeHtml(it.task_id)}</button>`) : text(null, "muted"),
+    td(renderEntryDetails(it)),
+  ]);
+  return `<div class="health-group"><details class="fold-section" data-details-key="raw-breakdown"${hasFilter || filterError ? " open" : ""}><summary>Technical event breakdown, raw codes &amp; filters (drill-down)</summary>${cards}<h3>${escapeHtml(heading)}</h3>${trunc}${filterBar}${filterErr}<div class="table-scroll">${table(["Time (UTC)", "Server", "Stage", "Event", "Task", "Details"], rows, true)}</div></details></div>`;
 }
 
 function renderErrors(errorsDoc, errorsError, capacityDoc, capacityError, filter = {}, nowMs = Date.now()) {
-  if (errorsError) {
-    return `<div class="callout bad">${escapeHtml(describeApiError(errorsError, "Work health"))}</div>`;
-  }
+  if (errorsError) return `<div class="callout bad">${escapeHtml(describeApiError(errorsError, "Work health"))}</div>`;
   if (!errorsDoc || !errorsDoc.result) return '<p class="muted">Loading…</p>';
   const errRes = errorsDoc.result;
   const mon = errRes.monitor && typeof errRes.monitor === "object" ? errRes.monitor : null;
-  const coverage = errorsWindowCoverage(errorsDoc);
-  const coverageMissing = coverage.missing;
+  const cov = errorsWindowCoverage(errorsDoc);
 
-  // Fallback for callers/tests passing a raw legacy errorsDoc without view=monitor projection.
   if (!mon) {
-    const totalFailures = totalFailureCount(errRes);
-    const unknownTotal = sumNumericValues(errRes.unknown_by_stage);
-    const failCardTone = (totalFailures === null || coverageMissing)
-      ? "warn"
-      : totalFailures > 0 ? "bad" : (coverage.partial ? "warn" : "ok");
-    const unknownCardTone = (unknownTotal === null || coverageMissing || coverage.partial || unknownTotal > 0) ? "warn" : "ok";
-    const failCardSub = coverageMissing
-      ? "Telemetry coverage unknown (no events in window, log incomplete)"
-      : (totalFailures === 0 ? (coverage.partial ? "Observed only — telemetry log incomplete" : "No failures observed") : "Raw failure events");
-    const unknownCardSub = coverageMissing
-      ? "Telemetry coverage unknown (no events in window, log incomplete)"
-      : (unknownTotal === 0 ? (coverage.partial ? "Observed only — telemetry log incomplete" : "All outcomes classified") : "Unclassified outcomes");
-    const kpi = `<div class="kpi-strip">`
-      + `<div class="kpi-card ${failCardTone}"><div class="kpi-label">Failures in window</div><div class="kpi-val">${escapeHtml(formatWindowCount(totalFailures, coverage))}</div><div class="kpi-sub">${escapeHtml(failCardSub)}</div></div>`
-      + `<div class="kpi-card ${unknownCardTone}"><div class="kpi-label">Unknown outcomes</div><div class="kpi-val">${escapeHtml(formatWindowCount(unknownTotal, coverage))}</div><div class="kpi-sub">${escapeHtml(unknownCardSub)}</div></div>`
-      + `</div>`;
-    return renderSourceMeta(errorsDoc, [], nowMs, "Failures")
-      + renderLogCompletenessNote(errorsDoc)
-      + kpi
+    const tf = totalFailureCount(errRes), ut = sumNumericValues(errRes.unknown_by_stage);
+    const fTone = (tf === null || cov.missing) ? "warn" : tf > 0 ? "bad" : (cov.partial ? "warn" : "ok");
+    const uTone = (ut === null || cov.missing || cov.partial || ut > 0) ? "warn" : "ok";
+    const sub = (val, zeroText, nonZeroText) => cov.missing ? "Telemetry coverage unknown (no events in window, log incomplete)" : (val === 0 ? (cov.partial ? "Observed only — telemetry log incomplete" : zeroText) : nonZeroText);
+    return renderSourceMeta(errorsDoc, [], nowMs, "Failures") + renderLogCompletenessNote(errorsDoc)
+      + `<div class="kpi-strip"><div class="kpi-card ${fTone}"><div class="kpi-label">Failures in window</div><div class="kpi-val">${escapeHtml(formatWindowCount(tf, cov))}</div><div class="kpi-sub">${escapeHtml(sub(tf, "No failures observed", "Raw failure events"))}</div></div>`
+      + `<div class="kpi-card ${uTone}"><div class="kpi-label">Unknown outcomes</div><div class="kpi-val">${escapeHtml(formatWindowCount(ut, cov))}</div><div class="kpi-sub">${escapeHtml(sub(ut, "All outcomes classified", "Unclassified outcomes"))}</div></div></div>`
       + renderRawBreakdownDetails(errorsDoc, capacityDoc, capacityError, filter);
   }
 
-  const projFilter = state.projectFilter || "";
-  const allFailed = Array.isArray(mon.failed_work) ? mon.failed_work : [];
-  const allRecovered = Array.isArray(mon.recovered_work) ? mon.recovered_work : [];
-  const allRefused = Array.isArray(mon.refused_starts) ? mon.refused_starts : [];
-  const allCancelled = Array.isArray(mon.cancelled_work) ? mon.cancelled_work : [];
+  const pf = state.projectFilter || "";
+  const pick = arr => (Array.isArray(arr) ? arr : []).filter(r => matchesProjectFilter(r, pf));
+  const failedRows = pick(mon.failed_work), recoveredRows = pick(mon.recovered_work);
+  const refusedRows = pick(mon.refused_starts), cancelledRows = pick(mon.cancelled_work);
+  const failedCount = pf ? failedRows.length : (mon.failed_work_total ?? failedRows.length);
+  const recoveredCount = pf ? recoveredRows.length : (mon.recovered_work_total ?? recoveredRows.length);
+  const refusedTasks = pf ? refusedRows.length : (mon.refused_tasks_total ?? refusedRows.length);
+  const refusedTries = pf ? refusedRows.reduce((a, r) => a + (r.tries || 0), 0) : (mon.refused_tries_total ?? 0);
+  const refusedStarted = pf ? refusedRows.filter(r => r.started_later).length : (mon.refused_started_later_total ?? 0);
+  const cancelledCount = pf ? cancelledRows.length : (mon.cancelled_work_total ?? cancelledRows.length);
 
-  const failedRows = allFailed.filter(r => matchesProjectFilter(r, projFilter));
-  const recoveredRows = allRecovered.filter(r => matchesProjectFilter(r, projFilter));
-  const refusedRows = allRefused.filter(r => matchesProjectFilter(r, projFilter));
-  const cancelledRows = allCancelled.filter(r => matchesProjectFilter(r, projFilter));
+  const token = liveTokenState(mon.token_freshness, nowMs), alerts = liveAlertsState(mon.reporting_alerts, nowMs);
+  const uCount = mon.unknown_outcomes_total ?? 0, mTraces = mon.missing_traces?.missing ?? 0;
+  const faultSignals = Number(uCount > 0) + Number(mTraces > 0) + Number(token.state !== "fresh") + Number(cov.incomplete) + Number(alerts.status !== "ok" || alerts.alerts.length > 0);
 
-  const failedCount = projFilter ? failedRows.length : (mon.failed_work_total ?? failedRows.length);
-  const recoveredCount = projFilter ? recoveredRows.length : (mon.recovered_work_total ?? recoveredRows.length);
-  const refusedTasksCount = projFilter ? refusedRows.length : (mon.refused_tasks_total ?? refusedRows.length);
-  const refusedTriesCount = projFilter
-    ? refusedRows.reduce((acc, r) => acc + (r.tries || 0), 0)
-    : (mon.refused_tries_total ?? refusedRows.reduce((acc, r) => acc + (r.tries || 0), 0));
-  const refusedStartedCount = projFilter
-    ? refusedRows.filter(r => r.started_later).length
-    : (mon.refused_started_later_total ?? refusedRows.filter(r => r.started_later).length);
-  const cancelledCount = projFilter ? cancelledRows.length : (mon.cancelled_work_total ?? cancelledRows.length);
-
-  const token = liveTokenState(mon.token_freshness, nowMs);
-  const alerts = liveAlertsState(mon.reporting_alerts, nowMs);
-  const unknownOutcomesCount = mon.unknown_outcomes_total ?? 0;
-  const missingTracesCount = mon.missing_traces?.missing ?? 0;
-  const reportingFaultSignals = (unknownOutcomesCount > 0 ? 1 : 0)
-    + (missingTracesCount > 0 ? 1 : 0)
-    + (token.state !== "fresh" ? 1 : 0)
-    + (coverage.incomplete ? 1 : 0)
-    + (alerts.status !== "ok" || alerts.alerts.length > 0 ? 1 : 0);
-
-  const windowText = formatWindowLabel(state.hours);
-  let headline;
-  if (coverageMissing) {
-    headline = `Work failure count is unknown for the last ${windowText} (telemetry log incomplete).`;
-  } else if (failedCount === 0) {
-    headline = coverage.partial
-      ? `No started work failures observed in the last ${windowText} (log incomplete).`
-      : `No started work failed in the last ${windowText}.`;
-  } else {
-    headline = `${failedCount.toLocaleString()} ${failedCount === 1 ? "piece" : "pieces"} of work failed in the last ${windowText}${coverage.partial ? " (observed)" : ""}.`;
-  }
-
+  const winText = formatWindowLabel(state.hours);
+  const headline = cov.missing ? `Work failure count is unknown for the last ${winText} (telemetry log incomplete).`
+    : failedCount === 0 ? (cov.partial ? `No started work failures observed in the last ${winText} (log incomplete).` : `No started work failed in the last ${winText}.`)
+    : `${failedCount.toLocaleString()} ${failedCount === 1 ? "piece" : "pieces"} of work failed in the last ${winText}${cov.partial ? " (observed)" : ""}.`;
   const subParts = [];
   if (recoveredCount > 0) subParts.push(`${recoveredCount.toLocaleString()} recovered on a later attempt`);
-  if (refusedTasksCount > 0) {
-    subParts.push(`${refusedTasksCount.toLocaleString()} ${refusedTasksCount === 1 ? "task" : "tasks"} not started (${refusedTriesCount.toLocaleString()} tries, ${refusedStartedCount.toLocaleString()} started later)`);
-  }
+  if (refusedTasks > 0) subParts.push(`${refusedTasks.toLocaleString()} ${refusedTasks === 1 ? "task" : "tasks"} not started (${refusedTries.toLocaleString()} tries, ${refusedStarted.toLocaleString()} started later)`);
   if (cancelledCount > 0) subParts.push(`${cancelledCount.toLocaleString()} cancelled on purpose`);
-  if (unknownOutcomesCount > 0) subParts.push(`${unknownOutcomesCount.toLocaleString()} unclassified outcome${unknownOutcomesCount === 1 ? "" : "s"}`);
+  if (uCount > 0) subParts.push(`${uCount.toLocaleString()} unclassified outcome${uCount === 1 ? "" : "s"}`);
   if (token.state !== "fresh") subParts.push(`token cost reporting ${token.state}`);
-  const subLine = subParts.length ? subParts.join(" · ") + "." : "Refused starts, cancellations, and reporting faults are tracked apart below.";
 
-  const projConfigWarn = mon.projects?.status === "configuration_error"
-    ? `<div class="callout unk">Project configuration error (${escapeHtml(mon.projects.reason || "invalid")}); project attribution is unknown until fixed.</div>`
-    : "";
+  const projWarn = mon.projects?.status === "configuration_error" ? `<div class="callout unk">Project configuration error (${escapeHtml(mon.projects.reason || "invalid")}); project attribution is unknown until fixed.</div>` : "";
+  const lead = `<div class="health-lead"><p class="health-headline">${escapeHtml(headline)}</p><p class="health-sub">${escapeHtml(subParts.length ? subParts.join(" · ") + "." : "Refused starts, cancellations, and reporting faults are tracked apart below.")}</p>`
+    + `<nav class="lead-links" aria-label="Health sections"><a href="#failed-work">Failed work (${escapeHtml(formatWindowCount(failedCount, cov))})</a><a href="#refused-starts">Work not started (${escapeHtml(formatWindowCount(refusedTasks, cov))})</a><a href="#reporting-faults">Reporting faults</a><a href="#stage-timing">Time per stage</a></nav></div>`;
 
-  const leadLinks = `<nav class="lead-links" aria-label="Health sections">`
-    + `<a href="#failed-work">Failed work (${escapeHtml(formatWindowCount(failedCount, coverage))})</a>`
-    + `<a href="#refused-starts">Work not started (${escapeHtml(formatWindowCount(refusedTasksCount, coverage))})</a>`
-    + `<a href="#reporting-faults">Reporting faults</a>`
-    + `<a href="#stage-timing">Time per stage</a>`
-    + `</nav>`;
+  const deliv = mon.stage_timing?.delivered_tasks, splits = mon.stage_timing?.complete_splits;
+  const alertSub = alerts.status !== "ok" ? `alerts ${alerts.status}` : (alerts.alerts.length ? `${alerts.alerts.length} unrelated alert${alerts.alerts.length === 1 ? "" : "s"}` : "0 alerts");
+  const kpi = `<div class="kpi-strip">`
+    + `<div class="kpi-card ${cov.missing ? "unk" : failedCount > 0 ? "bad" : (cov.partial ? "warn" : "ok")}"><div class="kpi-label">Failed work</div><div class="kpi-val">${escapeHtml(formatWindowCount(failedCount, cov))}</div><div class="kpi-sub">${escapeHtml(cov.missing ? "Coverage unknown" : (recoveredCount ? `${recoveredCount} more recovered later` : "Started and did not deliver"))}</div></div>`
+    + `<div class="kpi-card ${cov.missing ? "unk" : (refusedTasks - refusedStarted) > 0 ? "warn" : "ok"}"><div class="kpi-label">Work not started</div><div class="kpi-val">${escapeHtml(formatWindowCount(refusedTasks, cov))}</div><div class="kpi-sub">${escapeHtml(cov.missing ? "Coverage unknown" : `${refusedTries} tries · ${refusedStarted} started later`)}</div></div>`
+    + `<div class="kpi-card ${(token.state === "stale" || cov.incomplete) ? "warn" : faultSignals > 0 ? "unk" : "ok"}"><div class="kpi-label">Reporting faults</div><div class="kpi-val">${escapeHtml(token.state === "fresh" ? String(uCount) : `${uCount} + token ${token.state}`)}</div><div class="kpi-sub">${escapeHtml(`${mTraces} missing traces · ${alertSub} · cost ${token.costState}`)}</div></div>`
+    + `<div class="kpi-card ${typeof deliv === "number" ? "ok" : "unk"}"><div class="kpi-label">Delivered work</div><div class="kpi-val">${escapeHtml(typeof deliv === "number" ? deliv.toLocaleString() : "unknown")}</div><div class="kpi-sub">${escapeHtml(typeof splits === "number" && typeof deliv === "number" ? `${splits} of ${deliv} stage splits complete` : "Stage split unknown")}</div></div></div>`;
 
-  const leadHtml = `<div class="health-lead">`
-    + `<p class="health-headline">${escapeHtml(headline)}</p>`
-    + `<p class="health-sub">${escapeHtml(subLine)}</p>`
-    + leadLinks
-    + `</div>`;
+  const failedBody = failedRows.length
+    ? `${!pf && failedCount > failedRows.length ? `<div class="callout warn">Showing newest ${escapeHtml(failedRows.length)} of ${escapeHtml(failedCount)} failed work items.</div>` : ""}<ul class="work-list">${failedRows.map(r => renderWorkRow(r, {variant: "failed"}, nowMs)).join("")}</ul>`
+    : `<p class="${cov.missing ? "warn" : "ok"}">${escapeHtml(cov.missing ? "Failed work is unknown because the telemetry log is incomplete." : "No active failed work in this selection.")}</p>`;
+  const recoveredHtml = recoveredRows.length ? `<details class="fold-section" data-details-key="recovered-work"><summary>Recovered on a later attempt (${escapeHtml(recoveredRows.length)})</summary><ul class="work-list">${recoveredRows.map(r => renderWorkRow(r, {variant: "recovered"}, nowMs)).join("")}</ul></details>` : "";
+  const cancelledHtml = cancelledRows.length ? `<details class="fold-section" data-details-key="cancelled-work"><summary>Cancelled on purpose (${escapeHtml(cancelledRows.length)}) — not counted as failures</summary><ul class="work-list">${cancelledRows.map(r => renderWorkRow(r, {variant: "cancelled"}, nowMs)).join("")}</ul></details>` : "";
+  const failedSection = `<div class="health-group" id="failed-work"><div class="health-group-head"><h3>Failed work</h3><span class="muted">One line per piece of work that started and did not deliver</span></div>${failedBody}${recoveredHtml}${cancelledHtml}</div>`;
 
-  const deliveredTasks = mon.stage_timing?.delivered_tasks;
-  const completeSplits = mon.stage_timing?.complete_splits;
-  const failTone = coverageMissing ? "unk" : failedCount > 0 ? "bad" : (coverage.partial ? "warn" : "ok");
-  const refTone = coverageMissing ? "unk" : (refusedTasksCount - refusedStartedCount) > 0 ? "warn" : "ok";
-  const faultTone = (token.state === "stale" || coverage.incomplete) ? "warn" : reportingFaultSignals > 0 ? "unk" : "ok";
-  const delivTone = typeof deliveredTasks === "number" ? "ok" : "unk";
-  const alertSub = alerts.status !== "ok"
-    ? `alerts ${alerts.status}`
-    : (alerts.alerts.length ? `${alerts.alerts.length} unrelated alert${alerts.alerts.length === 1 ? "" : "s"}` : "0 alerts");
+  const notStarted = refusedRows.filter(r => !r.started_later), startedLater = refusedRows.filter(r => r.started_later);
+  const refusedBody = !refusedRows.length
+    ? `<p class="muted">${escapeHtml(cov.missing ? "Refused starts are unknown because the telemetry log is incomplete." : "No tasks were refused before starting in this selection.")}</p>`
+    : (notStarted.length ? `<ul class="work-list">${notStarted.map(r => renderRefusedRow(r, nowMs)).join("")}</ul>` : '<p class="ok">Every refused task started on a later try.</p>')
+      + (startedLater.length ? `<details class="fold-section" data-details-key="refused-started-later"><summary>Tasks that started on a later try (${escapeHtml(startedLater.length)})</summary><ul class="work-list">${startedLater.map(r => renderRefusedRow(r, nowMs)).join("")}</ul></details>` : "");
+  const refusedSection = `<div class="health-group" id="refused-starts"><div class="health-group-head"><h3>Work not started (refused before running)</h3><span class="muted">${escapeHtml(`${refusedTasks} ${refusedTasks === 1 ? "task" : "tasks"} · ${refusedTries} tries · ${refusedStarted} started later`)}</span></div>${refusedBody}</div>`;
 
-  const kpiStrip = `<div class="kpi-strip">`
-    + `<div class="kpi-card ${failTone}">`
-    + `<div class="kpi-label">Failed work</div>`
-    + `<div class="kpi-val">${escapeHtml(formatWindowCount(failedCount, coverage))}</div>`
-    + `<div class="kpi-sub">${escapeHtml(coverageMissing ? "Coverage unknown" : (recoveredCount ? `${recoveredCount} more recovered later` : "Started and did not deliver"))}</div>`
-    + `</div>`
-    + `<div class="kpi-card ${refTone}">`
-    + `<div class="kpi-label">Work not started</div>`
-    + `<div class="kpi-val">${escapeHtml(formatWindowCount(refusedTasksCount, coverage))}</div>`
-    + `<div class="kpi-sub">${escapeHtml(coverageMissing ? "Coverage unknown" : `${refusedTriesCount} tries · ${refusedStartedCount} started later`)}</div>`
-    + `</div>`
-    + `<div class="kpi-card ${faultTone}">`
-    + `<div class="kpi-label">Reporting faults</div>`
-    + `<div class="kpi-val">${escapeHtml(token.state === "fresh" ? String(unknownOutcomesCount) : `${unknownOutcomesCount} + token ${token.state}`)}</div>`
-    + `<div class="kpi-sub">${escapeHtml(`${missingTracesCount} missing traces · ${alertSub} · cost ${token.costState}`)}</div>`
-    + `</div>`
-    + `<div class="kpi-card ${delivTone}">`
-    + `<div class="kpi-label">Delivered work</div>`
-    + `<div class="kpi-val">${escapeHtml(typeof deliveredTasks === "number" ? deliveredTasks.toLocaleString() : "unknown")}</div>`
-    + `<div class="kpi-sub">${escapeHtml(typeof completeSplits === "number" && typeof deliveredTasks === "number" ? `${completeSplits} of ${deliveredTasks} stage splits complete` : "Stage split unknown")}</div>`
-    + `</div>`
-    + `</div>`;
+  const acc = mon.accounting || errRes.accounting || null, b = acc?.by_bucket || {};
+  const accLine = acc ? `<p class="source-meta">Window accounting (${escapeHtml(acc.events_total)} events): ${escapeHtml(acc.normal_or_delivered_events)} normal/delivered + ${escapeHtml(acc.non_ok_events_total)} non-ok (${escapeHtml(b.failed_work ?? 0)} failed work + ${escapeHtml(b.recovered ?? 0)} recovered + ${escapeHtml(b.refused ?? 0)} refused + ${escapeHtml(b.cancelled ?? 0)} cancelled + ${escapeHtml(b.reporting_faults ?? 0)} unknown outcomes; ${escapeHtml(acc.unaccounted ?? 0)} unaccounted).</p>` : "";
 
-  // A. Failed work first
-  const failedTruncNote = !projFilter && failedCount > failedRows.length
-    ? `<div class="callout warn">Showing newest ${escapeHtml(failedRows.length)} of ${escapeHtml(failedCount)} failed work items.</div>`
-    : "";
-  const failedListHtml = failedRows.length
-    ? `${failedTruncNote}<ul class="work-list">${failedRows.map(row => renderWorkRow(row, {variant: "failed"}, nowMs)).join("")}</ul>`
-    : `<p class="${coverageMissing ? "warn" : "ok"}">${escapeHtml(coverageMissing ? "Failed work is unknown because the telemetry log is incomplete." : "No active failed work in this selection.")}</p>`;
-
-  const recoveredHtml = recoveredRows.length
-    ? `<details class="fold-section" data-details-key="recovered-work"><summary>Recovered on a later attempt (${escapeHtml(recoveredRows.length)})</summary>`
-      + `<ul class="work-list">${recoveredRows.map(row => renderWorkRow(row, {variant: "recovered"}, nowMs)).join("")}</ul></details>`
-    : "";
-
-  const cancelledHtml = cancelledRows.length
-    ? `<details class="fold-section" data-details-key="cancelled-work"><summary>Cancelled on purpose (${escapeHtml(cancelledRows.length)}) — not counted as failures</summary>`
-      + `<ul class="work-list">${cancelledRows.map(row => renderWorkRow(row, {variant: "cancelled"}, nowMs)).join("")}</ul></details>`
-    : "";
-
-  const failedSection = `<div class="health-group" id="failed-work">`
-    + `<div class="health-group-head"><h3>Failed work</h3><span class="muted">One line per piece of work that started and did not deliver</span></div>`
-    + failedListHtml
-    + recoveredHtml
-    + cancelledHtml
-    + `</div>`;
-
-  // B. Refused starts apart
-  const notYetStarted = refusedRows.filter(r => !r.started_later);
-  const startedLater = refusedRows.filter(r => r.started_later);
-  let refusedBody;
-  if (!refusedRows.length) {
-    refusedBody = `<p class="muted">${escapeHtml(coverageMissing ? "Refused starts are unknown because the telemetry log is incomplete." : "No tasks were refused before starting in this selection.")}</p>`;
-  } else {
-    const waitingHtml = notYetStarted.length
-      ? `<ul class="work-list">${notYetStarted.map(row => renderRefusedRow(row, nowMs)).join("")}</ul>`
-      : '<p class="ok">Every refused task started on a later try.</p>';
-    const laterHtml = startedLater.length
-      ? `<details class="fold-section" data-details-key="refused-started-later"><summary>Tasks that started on a later try (${escapeHtml(startedLater.length)})</summary>`
-        + `<ul class="work-list">${startedLater.map(row => renderRefusedRow(row, nowMs)).join("")}</ul></details>`
-      : "";
-    refusedBody = waitingHtml + laterHtml;
-  }
-  const refusedSection = `<div class="health-group" id="refused-starts">`
-    + `<div class="health-group-head"><h3>Work not started (refused before running)</h3>`
-    + `<span class="muted">${escapeHtml(`${refusedTasksCount} ${refusedTasksCount === 1 ? "task" : "tasks"} · ${refusedTriesCount} tries · ${refusedStartedCount} started later`)}</span></div>`
-    + refusedBody
-    + `</div>`;
-
-  // C. Reporting faults apart
-  const reportingSection = renderReportingFaultsSection(mon, errorsDoc, nowMs);
-
-  // E. Time per stage for delivered work
-  const stageSection = renderStageTimingSection(mon.stage_timing, nowMs);
-
-  // Event accounting line (proves every event in the window is accounted for)
-  const acc = mon.accounting || errRes.accounting || null;
-  const b = acc?.by_bucket || {};
-  const accountingLine = acc
-    ? `<p class="source-meta">Window accounting (${escapeHtml(acc.events_total)} events): ${escapeHtml(acc.normal_or_delivered_events)} normal/delivered + ${escapeHtml(acc.non_ok_events_total)} non-ok (${escapeHtml(b.failed_work ?? 0)} failed work + ${escapeHtml(b.recovered ?? 0)} recovered + ${escapeHtml(b.refused ?? 0)} refused + ${escapeHtml(b.cancelled ?? 0)} cancelled + ${escapeHtml(b.reporting_faults ?? 0)} unknown outcomes; ${escapeHtml(acc.unaccounted ?? 0)} unaccounted).</p>`
-    : "";
-
-  return renderSourceMeta(errorsDoc, [], nowMs, "Failures")
-    + renderLogCompletenessNote(errorsDoc)
-    + projConfigWarn
-    + leadHtml
-    + kpiStrip
-    + failedSection
-    + refusedSection
-    + reportingSection
-    + stageSection
-    + accountingLine
+  return renderSourceMeta(errorsDoc, [], nowMs, "Failures") + renderLogCompletenessNote(errorsDoc) + projWarn + lead + kpi
+    + failedSection + refusedSection + renderReportingFaultsSection(mon, errorsDoc, nowMs) + renderStageTimingSection(mon.stage_timing, nowMs) + accLine
     + renderRawBreakdownDetails(errorsDoc, capacityDoc, capacityError, filter);
 }
 
@@ -2514,211 +1769,103 @@ function renderProcessReport(doc, err, observability = null) {
 function renderChips(nowMs = Date.now()) {
   const chips = [];
   const scope = state.tasksDoc?.caller_scope || state.errorsDoc?.caller_scope || state.traceDoc?.caller_scope || null;
-  if (scope) {
-    chips.push(chip("#picker", scope, "scope", scope === "trusted" ? "info" : ""));
-  }
+  if (scope) chips.push(chip("#picker", scope, "scope", scope === "trusted" ? "info" : ""));
   const mon = state.errorsDoc?.result?.monitor || null;
   const errCov = errorsWindowCoverage(state.errorsDoc);
   if (mon) {
-    const failedWork = mon.failed_work_total;
-    if (errCov.missing) {
-      chips.push(chip("#failed-work", "unknown", "failed work", "warn"));
-    } else if (typeof failedWork === "number") {
-      chips.push(chip("#failed-work", formatWindowCount(failedWork, errCov), "failed work", failedWork ? "bad" : (errCov.partial ? "warn" : "")));
-    }
-    const refusedTasks = mon.refused_tasks_total;
-    if (typeof refusedTasks === "number" && !errCov.missing) {
-      chips.push(chip("#refused-starts", formatWindowCount(refusedTasks, errCov), "not started", refusedTasks ? "warn" : ""));
-    }
+    if (errCov.missing) chips.push(chip("#failed-work", "unknown", "failed work", "warn"));
+    else if (typeof mon.failed_work_total === "number") chips.push(chip("#failed-work", formatWindowCount(mon.failed_work_total, errCov), "failed work", mon.failed_work_total ? "bad" : (errCov.partial ? "warn" : "")));
+    if (typeof mon.refused_tasks_total === "number" && !errCov.missing) chips.push(chip("#refused-starts", formatWindowCount(mon.refused_tasks_total, errCov), "not started", mon.refused_tasks_total ? "warn" : ""));
     const token = liveTokenState(mon.token_freshness, nowMs);
-    if (token.state !== "fresh") {
-      chips.push(chip("#reporting-faults", token.state, "token data", "warn"));
-    }
+    if (token.state !== "fresh") chips.push(chip("#reporting-faults", token.state, "token data", "warn"));
   } else {
     const totalTasks = state.tasksDoc?.result?.total_tasks;
-    if (typeof totalTasks === "number") {
-      chips.push(chip("#tasks", totalTasks, `task${totalTasks === 1 ? "" : "s"}`));
-    }
-    const totalFailures = totalFailureCount(state.errorsDoc?.result);
-    if (errCov.missing) {
-      chips.push(chip("#errors", "unknown", "failures", "warn"));
-    } else if (typeof totalFailures === "number") {
-      chips.push(chip(
-        "#errors",
-        formatWindowCount(totalFailures, errCov),
-        `failure${totalFailures === 1 ? "" : "s"}`,
-        totalFailures ? "bad" : (errCov.partial ? "warn" : ""),
-      ));
-    }
+    if (typeof totalTasks === "number") chips.push(chip("#tasks", totalTasks, `task${totalTasks === 1 ? "" : "s"}`));
+    const tf = totalFailureCount(state.errorsDoc?.result);
+    if (errCov.missing) chips.push(chip("#errors", "unknown", "failures", "warn"));
+    else if (typeof tf === "number") chips.push(chip("#errors", formatWindowCount(tf, errCov), `failure${tf === 1 ? "" : "s"}`, tf ? "bad" : (errCov.partial ? "warn" : "")));
     const capRes = state.capacityDoc?.result;
-    if (capRes) {
-      if (capRes.state === "unknown") {
-        chips.push(chip("#errors", "unknown", "constraints", "warn"));
-      } else if (typeof capRes.constraint_recorded === "number") {
-        chips.push(chip("#errors", capRes.constraint_recorded, "refusals", capRes.constraint_recorded ? "warn" : ""));
-      }
-    }
+    if (capRes?.state === "unknown") chips.push(chip("#errors", "unknown", "constraints", "warn"));
+    else if (typeof capRes?.constraint_recorded === "number") chips.push(chip("#errors", capRes.constraint_recorded, "refusals", capRes.constraint_recorded ? "warn" : ""));
   }
-  const incomplete = [state.tasksDoc, state.errorsDoc, state.traceDoc].some(d => d?.denominators?.log_complete === false);
-  if (incomplete) {
+  if ([state.tasksDoc, state.errorsDoc, state.traceDoc].some(d => d?.denominators?.log_complete === false)) {
     chips.push(chip("#reporting-faults", "!", "log incomplete", "warn"));
   }
   return chips.join("");
 }
 
-// ---- Serialized fetch queue (respects server QUERY_CONCURRENCY=2) ----
-
 let requestChain = Promise.resolve();
-let windowController = null;
-let errorsFilterController = null;
-let traceController = null;
-let testsController = null;
-let deployController = null;
-let processController = null;
-let ageTickerId = null;
+let windowController = null, errorsFilterController = null, traceController = null, testsController = null, deployController = null, processController = null, ageTickerId = null;
 
-function enqueueTelemetry(taskFn) {
-  const next = requestChain.then(taskFn, taskFn);
-  requestChain = next.catch(() => {});
-  return next;
-}
-
+function enqueueTelemetry(taskFn) { const next = requestChain.then(taskFn, taskFn); requestChain = next.catch(() => {}); return next; }
+function abortError() { return Object.assign(new Error("aborted"), {name: "AbortError"}); }
 function delayAbortable(ms, signal) {
   return new Promise((resolve, reject) => {
-    if (signal?.aborted) {
-      reject(Object.assign(new Error("aborted"), {name: "AbortError"}));
-      return;
-    }
-    const timer = setTimeout(() => {
-      if (signal) signal.removeEventListener("abort", onAbort);
-      resolve();
-    }, ms);
-    const onAbort = () => {
-      clearTimeout(timer);
-      reject(Object.assign(new Error("aborted"), {name: "AbortError"}));
-    };
-    if (signal) signal.addEventListener("abort", onAbort, {once: true});
+    if (signal?.aborted) { reject(abortError()); return; }
+    const onAbort = () => { clearTimeout(timer); reject(abortError()); };
+    const timer = setTimeout(() => { signal?.removeEventListener("abort", onAbort); resolve(); }, ms);
+    signal?.addEventListener("abort", onAbort, {once: true});
   });
-}
-
-function abortError() {
-  return Object.assign(new Error("aborted"), {name: "AbortError"});
 }
 
 function fetchTelemetry(url, signal, timeoutMs = API_TIMEOUT_MS) {
   return enqueueTelemetry(async () => {
     for (let attempt = 0; attempt <= BUSY_RETRY_LIMIT; attempt += 1) {
       if (signal?.aborted) throw abortError();
-      const attemptController = new AbortController();
+      const ac = new AbortController();
       let timedOut = false;
-      const onParentAbort = () => attemptController.abort();
-      if (signal) signal.addEventListener("abort", onParentAbort, {once: true});
-      const timer = setTimeout(() => {
-        timedOut = true;
-        attemptController.abort();
-      }, timeoutMs);
-      let response;
-      let rawText;
+      const onParentAbort = () => ac.abort();
+      signal?.addEventListener("abort", onParentAbort, {once: true});
+      const timer = setTimeout(() => { timedOut = true; ac.abort(); }, timeoutMs);
+      let response, rawText;
       try {
-        response = await fetch(url, {
-          signal: attemptController.signal,
-          cache: "no-store",
-          headers: {Accept: "application/json"},
-        });
+        response = await fetch(url, {signal: ac.signal, cache: "no-store", headers: {Accept: "application/json"}});
         rawText = await response.text();
       } catch (err) {
         if (signal?.aborted) throw abortError();
-        if (timedOut) {
-          throw Object.assign(new Error("Request timed out"), {status: 0, detail: "timeout"});
-        }
+        if (timedOut) throw Object.assign(new Error("Request timed out"), {status: 0, detail: "timeout"});
         throw err;
       } finally {
         clearTimeout(timer);
-        if (signal) signal.removeEventListener("abort", onParentAbort);
+        signal?.removeEventListener("abort", onParentAbort);
       }
       if (signal?.aborted) throw abortError();
       let body = null;
-      if (rawText) {
-        try { body = JSON.parse(rawText); } catch { body = null; }
-      }
+      if (rawText) { try { body = JSON.parse(rawText); } catch { body = null; } }
       if (response.ok) {
-        if (!body || typeof body !== "object" || Array.isArray(body)) {
-          throw Object.assign(new Error("Invalid JSON payload"), {status: response.status});
-        }
+        if (!body || typeof body !== "object" || Array.isArray(body)) throw Object.assign(new Error("Invalid JSON payload"), {status: response.status});
         return body;
       }
       if (response.status === 503 && body?.detail === "telemetry_busy" && attempt < BUSY_RETRY_LIMIT) {
-        const retryAfter = Number(response.headers?.get?.("Retry-After") || "1");
-        const waitMs = Math.min(2000, Math.max(500, (Number.isFinite(retryAfter) ? retryAfter : 1) * 1000));
-        await delayAbortable(waitMs, signal);
+        const ra = Number(response.headers?.get?.("Retry-After") || "1");
+        await delayAbortable(Math.min(2000, Math.max(500, (Number.isFinite(ra) ? ra : 1) * 1000)), signal);
         continue;
       }
-      throw Object.assign(new Error(body?.detail || `HTTP ${response.status}`), {
-        status: response.status,
-        detail: body?.detail || null,
-        reason: body?.reason || null,
-      });
+      throw Object.assign(new Error(body?.detail || `HTTP ${response.status}`), {status: response.status, detail: body?.detail || null, reason: body?.reason || null});
     }
     throw Object.assign(new Error("telemetry_busy"), {status: 503, detail: "telemetry_busy"});
   });
 }
 
-function setStatusText(message) {
-  const el = document.getElementById("telemetry-status");
-  if (el) el.textContent = message;
-}
-
-function snapshotOpenDetails(container) {
-  const open = new Set();
-  if (!container || typeof container.querySelectorAll !== "function") return open;
-  for (const el of container.querySelectorAll("details[data-details-key]")) {
-    if (el.open) open.add(el.dataset.detailsKey);
-  }
-  return open;
-}
-
-function restoreOpenDetails(container, openKeys) {
-  if (!container || !openKeys?.size || typeof container.querySelectorAll !== "function") return;
-  for (const el of container.querySelectorAll("details[data-details-key]")) {
-    if (openKeys.has(el.dataset.detailsKey)) el.open = true;
-  }
-}
+function setStatusText(message) { const el = document.getElementById("telemetry-status"); if (el) el.textContent = message; }
+function snapshotOpenDetails(el) { return new Set(el?.querySelectorAll ? [...el.querySelectorAll("details[data-details-key]")].filter(d => d.open).map(d => d.dataset.detailsKey) : []); }
+function restoreOpenDetails(el, open) { if (el?.querySelectorAll && open?.size) for (const d of el.querySelectorAll("details[data-details-key]")) if (open.has(d.dataset.detailsKey)) d.open = true; }
 
 function syncProjectOptions() {
   const select = document.getElementById("telemetry-project");
   if (!select) return;
   const mon = state.errorsDoc?.result?.monitor;
-  const opts = [["", "All projects"]];
-  const seen = new Set([""]);
-  for (const p of Array.isArray(mon?.projects?.projects) ? mon.projects.projects : []) {
-    if (p?.key && !seen.has(p.key)) {
-      seen.add(p.key);
-      opts.push([p.key, p.name || p.key]);
-    }
+  const opts = [["", "All projects"]], seen = new Set([""]);
+  const add = (k, label) => { if (k && !seen.has(k)) { seen.add(k); opts.push([k, label]); } };
+  for (const p of Array.isArray(mon?.projects?.projects) ? mon.projects.projects : []) add(p?.key, p?.name || p?.key);
+  for (const row of [...(mon?.failed_work || []), ...(mon?.recovered_work || []), ...(mon?.refused_starts || []), ...(mon?.cancelled_work || []), ...(mon?.unknown_outcomes || [])]) {
+    const k = projectKeyForRow(row);
+    add(k, k === "__private" ? "Private" : k === "__withheld" ? "Details withheld" : k === "__unknown" ? "Project unknown" : (row.project?.name || k));
   }
-  const allItems = [
-    ...(mon?.failed_work || []),
-    ...(mon?.recovered_work || []),
-    ...(mon?.refused_starts || []),
-    ...(mon?.cancelled_work || []),
-    ...(mon?.unknown_outcomes || []),
-  ];
-  for (const row of allItems) {
-    const key = projectKeyForRow(row);
-    if (!seen.has(key)) {
-      seen.add(key);
-      const label = key === "__private" ? "Private" : key === "__withheld" ? "Details withheld" : key === "__unknown" ? "Project unknown" : (row.project?.name || key);
-      opts.push([key, label]);
-    }
-  }
-  if (state.projectFilter && !seen.has(state.projectFilter)) {
-    opts.push([state.projectFilter, state.projectFilter]);
-  }
+  if (state.projectFilter) add(state.projectFilter, state.projectFilter);
   const sig = opts.map(([v, l]) => `${v}:${l}`).join("|");
   if (select.dataset?.optSig !== sig) {
-    if (typeof select.replaceChildren === "function") {
-      select.replaceChildren(...opts.map(([v, l]) => new Option(l, v)));
-    }
+    if (typeof select.replaceChildren === "function") select.replaceChildren(...opts.map(([v, l]) => new Option(l, v)));
     if (select.dataset) select.dataset.optSig = sig;
   }
   select.value = state.projectFilter;
@@ -2726,625 +1873,340 @@ function syncProjectOptions() {
 
 function updateLiveAges(nowMs = Date.now()) {
   if (typeof document !== "object" || !document) return;
-  const errorsAgeEl = document.getElementById("errors-age");
-  if (errorsAgeEl) {
-    errorsAgeEl.textContent = state.errorsError ? "Unavailable" : sectionAgeLabel(state.errorsDoc, "Loading…", nowMs);
-  }
-  const serversAgeEl = document.getElementById("servers-age");
-  if (serversAgeEl) {
-    const srvList = Array.isArray(state.serversDoc?.result?.servers) ? state.serversDoc.result.servers : [];
-    const latestSrvTs = srvList.map(s => s?.observed_at).filter(Boolean).sort().pop() || null;
-    const srvAgeText = latestSrvTs ? ageFromTimestamp(latestSrvTs, nowMs) : null;
-    serversAgeEl.textContent = state.serversError
-      ? "Unavailable"
-      : !state.serversDoc
-        ? "Loading…"
-        : state.serversDoc.availability !== "ok"
-          ? "Metrics unknown"
-          : latestSrvTs
-            ? `Scraped ${utc(latestSrvTs)}${srvAgeText ? ` (${srvAgeText})` : ""}`
-            : "Scrape age unknown";
-  }
-  const traceAgeEl = document.getElementById("telemetry-age");
-  if (traceAgeEl) {
-    traceAgeEl.textContent = !state.taskId
-      ? "Select a line above"
-      : state.traceError ? "Unavailable" : sectionAgeLabel(state.traceDoc, "Loading…", nowMs);
-  }
-  const tasksAgeEl = document.getElementById("tasks-age");
-  if (tasksAgeEl) {
-    tasksAgeEl.textContent = state.tasksError ? "Unavailable" : sectionAgeLabel(state.tasksDoc, "Loading…", nowMs);
-  }
+  const setTxt = (id, val) => { const el = document.getElementById(id); if (el) el.textContent = val; };
+  setTxt("errors-age", state.errorsError ? "Unavailable" : sectionAgeLabel(state.errorsDoc, "Loading…", nowMs));
+  const srvList = Array.isArray(state.serversDoc?.result?.servers) ? state.serversDoc.result.servers : [];
+  const latestSrvTs = srvList.map(s => s?.observed_at).filter(Boolean).sort().pop() || null;
+  setTxt("servers-age", state.serversError ? "Unavailable" : !state.serversDoc ? "Loading…" : state.serversDoc.availability !== "ok" ? "Metrics unknown" : latestSrvTs ? `Scraped ${utc(latestSrvTs)}${ageFromTimestamp(latestSrvTs, nowMs) ? ` (${ageFromTimestamp(latestSrvTs, nowMs)})` : ""}` : "Scrape age unknown");
+  setTxt("telemetry-age", !state.taskId ? "Select a line above" : state.traceError ? "Unavailable" : sectionAgeLabel(state.traceDoc, "Loading…", nowMs));
+  setTxt("tasks-age", state.tasksError ? "Unavailable" : sectionAgeLabel(state.tasksDoc, "Loading…", nowMs));
   if (typeof document.querySelectorAll === "function") {
     for (const el of document.querySelectorAll("time[data-live-age]")) {
       const ts = el.dataset.liveAge;
       if (!ts) continue;
       const age = ageFromTimestamp(ts, nowMs);
-      const nextText = `${utc(ts)}${age ? ` (${age})` : ""}`;
-      if (el.textContent !== nextText) el.textContent = nextText;
+      const next = `${utc(ts)}${age ? ` (${age})` : ""}`;
+      if (el.textContent !== next) el.textContent = next;
     }
   }
-  // If token freshness or alerts crossed their staleness bound while the tab stayed open, repaint #errors & chips.
   const mon = state.errorsDoc?.result?.monitor;
   if (mon && typeof document.querySelector === "function") {
-    const tokenCard = document.querySelector("[data-token-state]");
-    const alertsCard = document.querySelector("[data-alerts-state]");
-    const liveToken = liveTokenState(mon.token_freshness, nowMs);
-    const liveAlerts = liveAlertsState(mon.reporting_alerts, nowMs);
-    if ((tokenCard && tokenCard.dataset.tokenState !== liveToken.state)
-      || (alertsCard && alertsCard.dataset.alertsState !== liveAlerts.status)) {
+    const tc = document.querySelector("[data-token-state]"), ac = document.querySelector("[data-alerts-state]");
+    if ((tc && tc.dataset.tokenState !== liveTokenState(mon.token_freshness, nowMs).state)
+      || (ac && ac.dataset.alertsState !== liveAlertsState(mon.reporting_alerts, nowMs).status)) {
       paintAll(nowMs);
     }
   }
 }
 
 function paintAll(nowMs = Date.now()) {
-  const traceEl = document.getElementById("trace-content");
-  if (traceEl) traceEl.innerHTML = renderTrace(state.traceDoc, state.traceError);
-
-  const tasksEl = document.getElementById("tasks-content");
+  const setHtml = (id, html, keepDetails = false) => {
+    const el = document.getElementById(id);
+    if (!el) return;
+    const open = keepDetails ? snapshotOpenDetails(el) : null;
+    el.innerHTML = html;
+    if (open) restoreOpenDetails(el, open);
+  };
   if (state.tasksDoc) syncServerOptions();
   if (state.errorsDoc) syncProjectOptions();
-  const searchEl = document.getElementById("task-search");
-  const filterEl = document.getElementById("task-filter");
-  if (tasksEl) {
-    tasksEl.innerHTML = renderTasks(state.tasksDoc, state.tasksError, {
-      search: searchEl?.value || "",
-      mode: filterEl?.value || "all",
-    });
-  }
-
-  const errorsEl = document.getElementById("errors-content");
-  if (errorsEl) {
-    const openDetails = snapshotOpenDetails(errorsEl);
-    errorsEl.innerHTML = renderErrors(state.errorsDoc, state.errorsError, state.capacityDoc, state.capacityError, {}, nowMs);
-    restoreOpenDetails(errorsEl, openDetails);
-  }
-
-  const serversEl = document.getElementById("servers-content");
-  if (serversEl) {
-    const openDetails = snapshotOpenDetails(serversEl);
-    serversEl.innerHTML = renderServers(state.serversDoc, state.serversError, state.tasksDoc, state.capacityDoc, state.errorsDoc, nowMs);
-    restoreOpenDetails(serversEl, openDetails);
-  }
-
-  const deployEl = document.getElementById("deploy-content");
-  if (deployEl) deployEl.innerHTML = renderDeployCheck(state.deployDoc, state.deployError);
-
-  const processEl = document.getElementById("process-content");
-  if (processEl) {
-    processEl.innerHTML = renderProcessReport(state.processDoc, state.processError, state.tasksDoc?.result?.observability ?? null);
-  }
-
-  const chipsEl = document.getElementById("chips");
-  if (chipsEl) chipsEl.innerHTML = renderChips(nowMs);
-
+  setHtml("trace-content", renderTrace(state.traceDoc, state.traceError));
+  setHtml("tasks-content", renderTasks(state.tasksDoc, state.tasksError, {search: document.getElementById("task-search")?.value || "", mode: document.getElementById("task-filter")?.value || "all"}));
+  setHtml("errors-content", renderErrors(state.errorsDoc, state.errorsError, state.capacityDoc, state.capacityError, {}, nowMs), true);
+  setHtml("servers-content", renderServers(state.serversDoc, state.serversError, state.tasksDoc, state.capacityDoc, state.errorsDoc, nowMs), true);
+  setHtml("deploy-content", renderDeployCheck(state.deployDoc, state.deployError));
+  setHtml("process-content", renderProcessReport(state.processDoc, state.processError, state.tasksDoc?.result?.observability ?? null));
+  setHtml("chips", renderChips(nowMs));
   updateLiveAges(nowMs);
   const refreshEl = document.getElementById("last-refresh");
-  if (refreshEl && state.lastRefreshAt) {
-    refreshEl.textContent = `Updated ${clockUtc(state.lastRefreshAt)}`;
-  }
+  if (refreshEl && state.lastRefreshAt) refreshEl.textContent = `Updated ${clockUtc(state.lastRefreshAt)}`;
 }
 
 async function loadMoreTasks() {
-  const current = state.tasksDoc?.result;
-  if (!current || current.next_offset == null || state.tasksLoadingMore || !windowController) return;
+  const cur = state.tasksDoc?.result;
+  if (!cur || cur.next_offset == null || state.tasksLoadingMore || !windowController) return;
   const {signal} = windowController;
-  state.tasksLoadingMore = true;
-  state.tasksPageError = null;
-  paintAll();
+  state.tasksLoadingMore = true; state.tasksPageError = null; paintAll();
   try {
-    const url = serverFilteredUrl(API_TASKS, {hours: state.hours, offset: current.next_offset, until: current.page_until});
-    const page = await fetchTelemetry(url, signal);
+    const page = await fetchTelemetry(serverFilteredUrl(API_TASKS, {hours: state.hours, offset: cur.next_offset, until: cur.page_until}), signal);
     if (signal.aborted) return;
-    const tasks = [...current.tasks, ...page.result.tasks];
+    const tasks = [...cur.tasks, ...page.result.tasks];
     state.tasksDoc = {...page, result: {...page.result, tasks, tasks_truncated: tasks.length < page.result.total_tasks}};
   } catch (err) {
     if (err?.name !== "AbortError" && !signal.aborted) state.tasksPageError = err;
   } finally {
-    if (!signal.aborted) {
-      state.tasksLoadingMore = false;
-      paintAll();
-    }
+    if (!signal.aborted) { state.tasksLoadingMore = false; paintAll(); }
   }
 }
 
 async function loadFilteredErrors(nextStage = state.requestedFailureStage, nextCode = state.requestedFailureCode) {
-  if (errorsFilterController) errorsFilterController.abort();
+  errorsFilterController?.abort();
   errorsFilterController = new AbortController();
   const {signal} = errorsFilterController;
-  const reqStage = nextStage || "";
-  const reqCode = nextCode || "";
-  state.requestedFailureStage = reqStage;
-  state.requestedFailureCode = reqCode;
+  const reqStage = nextStage || "", reqCode = nextCode || "";
+  state.requestedFailureStage = reqStage; state.requestedFailureCode = reqCode;
   const params = {hours: state.hours, view: "monitor"};
   if (reqStage) params.stage = reqStage;
   if (reqCode) params.failure_code = reqCode;
-  state.errorsFilterLoading = true;
-  state.errorsFilterError = null;
-  paintAll();
+  state.errorsFilterLoading = true; state.errorsFilterError = null; paintAll();
   try {
     const doc = await fetchTelemetry(serverFilteredUrl(API_ERRORS, params), signal);
     if (signal.aborted) return;
-    state.errorsDoc = doc;
-    state.failureStage = reqStage;
-    state.failureCode = reqCode;
-    state.errorsError = null;
-    state.errorsFilterError = null;
+    state.errorsDoc = doc; state.failureStage = reqStage; state.failureCode = reqCode;
+    state.errorsError = null; state.errorsFilterError = null;
   } catch (err) {
     if (err?.name === "AbortError" || signal.aborted) return;
-    if (state.errorsDoc) {
-      state.errorsFilterError = err;
-    } else {
-      state.errorsError = err;
-    }
+    if (state.errorsDoc) state.errorsFilterError = err; else state.errorsError = err;
   } finally {
-    if (!signal.aborted) {
-      state.errorsFilterLoading = false;
-      state.lastRefreshAt = Date.now();
-      paintAll();
-    }
+    if (!signal.aborted) { state.errorsFilterLoading = false; state.lastRefreshAt = Date.now(); paintAll(); }
   }
 }
 
 async function loadWindow() {
-  if (windowController) windowController.abort();
-  if (errorsFilterController) errorsFilterController.abort();
+  windowController?.abort(); errorsFilterController?.abort();
   windowController = new AbortController();
-  const {signal} = windowController;
-  const hours = state.hours;
-  state.tasksLoadingMore = false;
-  state.tasksPageError = null;
-  state.errorsFilterError = null;
-  state.errorsFilterLoading = false;
-  state.failureStage = "";
-  state.failureCode = "";
-  state.requestedFailureStage = "";
-  state.requestedFailureCode = "";
-  state.tasksDoc = null;
-  state.errorsDoc = null;
-  state.capacityDoc = null;
-  state.serversDoc = null;
+  const {signal} = windowController, hours = state.hours;
+  Object.assign(state, {tasksLoadingMore: false, tasksPageError: null, errorsFilterError: null, errorsFilterLoading: false,
+    failureStage: "", failureCode: "", requestedFailureStage: "", requestedFailureCode: "",
+    tasksDoc: null, errorsDoc: null, capacityDoc: null, serversDoc: null});
   setStatusText(`Loading telemetry for the last ${hours} hours.`);
-
-  try {
-    state.errorsDoc = await fetchTelemetry(serverFilteredUrl(API_ERRORS, {hours, view: "monitor"}), signal);
-    if (signal.aborted) return;
-    state.errorsError = null;
-  } catch (err) {
-    if (err?.name === "AbortError" || signal.aborted) return;
-    state.errorsDoc = null;
-    state.errorsError = err;
-  }
-  state.lastRefreshAt = Date.now();
-  paintAll();
-
-  try {
-    state.capacityDoc = await fetchTelemetry(serverFilteredUrl(API_CAPACITY, {hours}), signal);
-    if (signal.aborted) return;
-    state.capacityError = null;
-  } catch (err) {
-    if (err?.name === "AbortError" || signal.aborted) return;
-    state.capacityDoc = null;
-    state.capacityError = err;
-  }
-  try {
-    state.serversDoc = await fetchTelemetry(API_SERVERS, signal);
-    if (signal.aborted) return;
-    state.serversError = null;
-  } catch (err) {
-    if (err?.name === "AbortError" || signal.aborted) return;
-    state.serversDoc = null;
-    state.serversError = err;
-  }
-  state.lastRefreshAt = Date.now();
-  paintAll();
-
-  try {
-    state.tasksDoc = await fetchTelemetry(serverFilteredUrl(API_TASKS, {hours}), signal);
-    if (signal.aborted) return;
-    state.tasksError = null;
-  } catch (err) {
-    if (err?.name === "AbortError" || signal.aborted) return;
-    state.tasksDoc = null;
-    state.tasksError = err;
-  }
-  state.lastRefreshAt = Date.now();
-  paintAll();
+  const loadOne = async (url, docKey, errKey) => {
+    try {
+      const doc = await fetchTelemetry(url, signal);
+      if (signal.aborted) return false;
+      state[docKey] = doc; state[errKey] = null; return true;
+    } catch (err) {
+      if (err?.name === "AbortError" || signal.aborted) return false;
+      state[docKey] = null; state[errKey] = err; return true;
+    }
+  };
+  if (!await loadOne(serverFilteredUrl(API_ERRORS, {hours, view: "monitor"}), "errorsDoc", "errorsError")) return;
+  state.lastRefreshAt = Date.now(); paintAll();
+  if (!await loadOne(serverFilteredUrl(API_CAPACITY, {hours}), "capacityDoc", "capacityError")) return;
+  if (!await loadOne(API_SERVERS, "serversDoc", "serversError")) return;
+  state.lastRefreshAt = Date.now(); paintAll();
+  if (!await loadOne(serverFilteredUrl(API_TASKS, {hours}), "tasksDoc", "tasksError")) return;
+  state.lastRefreshAt = Date.now(); paintAll();
   setStatusText(`Telemetry loaded for the last ${hours} hours.`);
 }
 
 async function loadSelectedTask(taskId, highlightNonce = state.highlightNonce) {
-  if (traceController) traceController.abort();
-  if (testsController) testsController.abort();
-  state.taskId = taskId;
-  state.highlightNonce = highlightNonce || "";
-  state.traceDoc = null;
-  state.traceError = null;
-  state.taskCapacityDoc = null;
-  state.taskCapacityError = null;
-  state.triggersDoc = null;
-  state.triggersError = null;
-  state.testsDoc = null;
-  state.testsError = null;
-  state.testsTarget = null;
+  traceController?.abort(); testsController?.abort();
+  Object.assign(state, {taskId, highlightNonce: highlightNonce || "", traceDoc: null, traceError: null,
+    taskCapacityDoc: null, taskCapacityError: null, triggersDoc: null, triggersError: null, testsDoc: null, testsError: null, testsTarget: null});
   paintAll();
-
   if (!taskId) return;
   traceController = new AbortController();
   const {signal} = traceController;
   setStatusText(`Loading trace for ${taskId}.`);
-
   try {
     state.traceDoc = await fetchTelemetry(serverFilteredUrl(`${API_TRACE}/${encodeURIComponent(taskId)}`), signal);
     if (signal.aborted) return;
     state.traceError = null;
   } catch (err) {
     if (err?.name === "AbortError" || signal.aborted) return;
-    state.traceDoc = null;
-    state.traceError = err;
-    state.lastRefreshAt = Date.now();
-    paintAll();
+    state.traceDoc = null; state.traceError = err; state.lastRefreshAt = Date.now(); paintAll();
     setStatusText(err.status === 404 ? `Task ${taskId} not found.` : `Failed to load task ${taskId}.`);
     return;
   }
-  state.lastRefreshAt = Date.now();
-  paintAll();
-
-  const timeline = Array.isArray(state.traceDoc?.result?.timeline) ? state.traceDoc.result.timeline : [];
-  const lastRepoEntry = state.traceDoc?.result?.prs?.[0]
-    || [...timeline].reverse().find(item => item.repo && validPositiveInt(item.pr));
+  state.lastRefreshAt = Date.now(); paintAll();
+  const tl = Array.isArray(state.traceDoc?.result?.timeline) ? state.traceDoc.result.timeline : [];
+  const lastPr = state.traceDoc?.result?.prs?.[0] || [...tl].reverse().find(i => i.repo && validPositiveInt(i.pr));
   try {
     state.taskCapacityDoc = await fetchTelemetry(serverFilteredUrl(API_CAPACITY, {task_id: taskId}), signal);
     if (signal.aborted) return;
     state.taskCapacityError = null;
   } catch (err) {
     if (err?.name === "AbortError" || signal.aborted) return;
-    state.taskCapacityDoc = null;
-    state.taskCapacityError = err;
+    state.taskCapacityDoc = null; state.taskCapacityError = err;
   }
-  if (lastRepoEntry && !state.hostId) {
+  if (lastPr && !state.hostId) {
     try {
-      const qs = new URLSearchParams({repo: lastRepoEntry.repo, pr: String(lastRepoEntry.number ?? lastRepoEntry.pr)}).toString();
+      const qs = new URLSearchParams({repo: lastPr.repo, pr: String(lastPr.number ?? lastPr.pr)}).toString();
       state.triggersDoc = await fetchTelemetry(`${API_TRIGGERS}?${qs}`, signal);
       if (signal.aborted) return;
       state.triggersError = null;
     } catch (err) {
       if (err?.name === "AbortError" || signal.aborted) return;
-      state.triggersDoc = null;
-      state.triggersError = err;
+      state.triggersDoc = null; state.triggersError = err;
     }
   }
-  state.lastRefreshAt = Date.now();
-  paintAll();
+  state.lastRefreshAt = Date.now(); paintAll();
   setStatusText(`Loaded trace for ${taskId}.`);
 }
 
 async function inspectTests(repo, runId, runAttempt) {
   if (!validPositiveInt(runAttempt)) return;
-  if (testsController) testsController.abort();
-  testsController = new AbortController();
+  testsController?.abort(); testsController = new AbortController();
   const {signal} = testsController;
-  state.testsTarget = {repo, runId, runAttempt: String(runAttempt)};
-  state.testsDoc = null;
-  state.testsError = null;
-  paintAll();
+  state.testsTarget = {repo, runId, runAttempt: String(runAttempt)}; state.testsDoc = null; state.testsError = null; paintAll();
   document.getElementById("picker")?.scrollIntoView?.({behavior: "smooth", block: "start"});
-  const params = new URLSearchParams({repo, run_id: String(runId), run_attempt: String(runAttempt)});
   try {
-    state.testsDoc = await fetchTelemetry(`${API_TESTS}?${params.toString()}`, signal);
+    state.testsDoc = await fetchTelemetry(`${API_TESTS}?${new URLSearchParams({repo, run_id: String(runId), run_attempt: String(runAttempt)})}`, signal);
     if (signal.aborted) return;
     state.testsError = null;
   } catch (err) {
     if (err?.name === "AbortError" || signal.aborted) return;
-    state.testsDoc = null;
-    state.testsError = err;
+    state.testsDoc = null; state.testsError = err;
   }
   paintAll();
 }
 
 async function runDeployCheck(deployedAt, expectedSha) {
-  if (deployController) deployController.abort();
-  deployController = new AbortController();
-  const {signal} = deployController;
-  const ageEl = document.getElementById("deploy-age");
+  deployController?.abort(); deployController = new AbortController();
+  const {signal} = deployController, ageEl = document.getElementById("deploy-age");
   if (ageEl) ageEl.textContent = "Checking…";
   const params = new URLSearchParams({deployed_at: deployedAt});
   if (expectedSha) params.set("expected_sha", expectedSha);
   try {
-    state.deployDoc = await fetchTelemetry(`${API_DEPLOY_CHECK}?${params.toString()}`, signal);
+    state.deployDoc = await fetchTelemetry(`${API_DEPLOY_CHECK}?${params}`, signal);
     if (signal.aborted) return;
-    state.deployError = null;
-    if (ageEl) ageEl.textContent = `Checked ${clockUtc()}`;
+    state.deployError = null; if (ageEl) ageEl.textContent = `Checked ${clockUtc()}`;
   } catch (err) {
     if (err?.name === "AbortError" || signal.aborted) return;
-    state.deployDoc = null;
-    state.deployError = err;
-    if (ageEl) ageEl.textContent = "Check failed";
+    state.deployDoc = null; state.deployError = err; if (ageEl) ageEl.textContent = "Check failed";
   }
   paintAll();
 }
 
 function readUrlState() {
-  const params = new URLSearchParams(typeof location === "object" && location ? location.search : "");
-  return {
-    hours: parseHours(params.get("hours")),
-    taskId: (params.get("task_id") || "").trim(),
-    hostId: params.get("host_id") || "",
-    projectFilter: params.get("project") || "",
-    highlightNonce: (params.get("nonce") || "").trim(),
-  };
+  const p = new URLSearchParams(typeof location === "object" && location ? location.search : "");
+  return {hours: parseHours(p.get("hours")), taskId: (p.get("task_id") || "").trim(), hostId: p.get("host_id") || "", projectFilter: p.get("project") || "", highlightNonce: (p.get("nonce") || "").trim()};
 }
 
 function serverFilteredUrl(path, values = {}) {
-  const params = new URLSearchParams(values);
-  if (state.hostId) params.set("host_id", state.hostId);
-  return params.size ? `${path}?${params}` : path;
+  const p = new URLSearchParams(values);
+  if (state.hostId) p.set("host_id", state.hostId);
+  return p.size ? `${path}?${p}` : path;
 }
 
 function syncServerOptions() {
   const select = document.getElementById("telemetry-host");
   if (!select) return;
-  const ids = [...new Set(["unknown", ...(state.tasksDoc?.result?.host_ids || []), state.hostId])].filter(Boolean).sort();
-  const values = ["", ...ids];
-  if (Array.from(select.options, option => option.value).join() !== values.join()) {
-    select.replaceChildren(...values.map(id => new Option(id || "All servers", id)));
-  }
+  const values = ["", ...[...new Set(["unknown", ...(state.tasksDoc?.result?.host_ids || []), state.hostId])].filter(Boolean).sort()];
+  if (Array.from(select.options, o => o.value).join() !== values.join()) select.replaceChildren(...values.map(id => new Option(id || "All servers", id)));
   select.value = state.hostId;
 }
 
 function syncFormInputs() {
-  const hoursEl = document.getElementById("window-hours");
-  if (hoursEl) hoursEl.value = String(state.hours);
-  const taskEl = document.getElementById("task-id-input");
-  if (taskEl) taskEl.value = state.taskId;
-  syncServerOptions();
-  syncProjectOptions();
+  const hoursEl = document.getElementById("window-hours"); if (hoursEl) hoursEl.value = String(state.hours);
+  const taskEl = document.getElementById("task-id-input"); if (taskEl) taskEl.value = state.taskId;
+  syncServerOptions(); syncProjectOptions();
 }
 
 function applySelection({hours, taskId, hostId, projectFilter = state.projectFilter, highlightNonce = ""}) {
-  const hostChanged = hostId !== state.hostId;
-  const windowChanged = hours !== state.hours || hostChanged;
+  const hostChanged = hostId !== state.hostId, windowChanged = hours !== state.hours || hostChanged;
   const taskChanged = taskId !== state.taskId || hostChanged || highlightNonce !== state.highlightNonce;
-  state.hours = hours;
-  state.taskId = taskId;
-  state.highlightNonce = highlightNonce || "";
-  state.hostId = hostId;
-  state.projectFilter = projectFilter || "";
+  Object.assign(state, {hours, taskId, highlightNonce: highlightNonce || "", hostId, projectFilter: projectFilter || ""});
   syncFormInputs();
   if (windowChanged) loadWindow();
   if (taskChanged || !windowChanged) loadSelectedTask(taskId, highlightNonce);
-  if (hostChanged && processController) {
-    state.processDoc = null;
-    state.processError = null;
-    loadProcessReport();
-  }
+  if (hostChanged && processController) { state.processDoc = null; state.processError = null; loadProcessReport(); }
 }
 
 function navigateTo(hours, taskId, hostId = state.hostId, options = {}) {
   const projectFilter = options.projectFilter !== undefined ? options.projectFilter : state.projectFilter;
   const highlightNonce = options.highlightNonce !== undefined ? options.highlightNonce : "";
-  const params = new URLSearchParams();
-  if (hours !== DEFAULT_HOURS) params.set("hours", String(hours));
-  if (taskId) params.set("task_id", taskId);
-  if (highlightNonce) params.set("nonce", highlightNonce);
-  if (hostId) params.set("host_id", hostId);
-  if (projectFilter) params.set("project", projectFilter);
-  const qs = params.toString();
-  const path = (typeof location === "object" && location && location.pathname) ? location.pathname : "/telemetry";
-  const target = qs ? `${path}?${qs}` : path;
-  if (typeof history === "object" && history && typeof history.pushState === "function") {
-    history.pushState(null, "", target);
-  }
+  const p = new URLSearchParams();
+  if (hours !== DEFAULT_HOURS) p.set("hours", String(hours));
+  if (taskId) p.set("task_id", taskId);
+  if (highlightNonce) p.set("nonce", highlightNonce);
+  if (hostId) p.set("host_id", hostId);
+  if (projectFilter) p.set("project", projectFilter);
+  const qs = p.toString(), path = (typeof location === "object" && location?.pathname) ? location.pathname : "/telemetry";
+  if (typeof history === "object" && typeof history?.pushState === "function") history.pushState(null, "", qs ? `${path}?${qs}` : path);
   applySelection({hours, taskId, hostId, projectFilter, highlightNonce});
 }
 
 async function loadProcessReport() {
-  if (processController) processController.abort();
-  processController = new AbortController();
-  const {signal} = processController;
-  const ageEl = document.getElementById("process-age");
+  processController?.abort(); processController = new AbortController();
+  const {signal} = processController, ageEl = document.getElementById("process-age");
   if (ageEl) ageEl.textContent = "Building…";
   try {
     state.processDoc = await fetchTelemetry(serverFilteredUrl(API_PROCESS_REPORT), signal, PROCESS_TIMEOUT_MS);
     if (signal.aborted) return;
-    state.processError = null;
-    if (ageEl) ageEl.textContent = `Built ${clockUtc()}`;
+    state.processError = null; if (ageEl) ageEl.textContent = `Built ${clockUtc()}`;
   } catch (err) {
     if (err?.name === "AbortError" || signal.aborted) return;
-    state.processDoc = null;
-    state.processError = err;
-    if (ageEl) ageEl.textContent = "Build failed";
+    state.processDoc = null; state.processError = err; if (ageEl) ageEl.textContent = "Build failed";
   }
   paintAll();
 }
 
 function bindTelemetryPage() {
   if (typeof document !== "object" || !document) return;
-
-  const initial = readUrlState();
-  state.hours = initial.hours;
-  state.taskId = initial.taskId;
-  state.highlightNonce = initial.highlightNonce;
-  state.hostId = initial.hostId;
-  state.projectFilter = initial.projectFilter;
+  Object.assign(state, readUrlState());
   syncFormInputs();
+  const bindOnce = (id, ev, fn) => { const el = document.getElementById(id); if (el && !el.dataset.bound) { el.dataset.bound = "1"; el.addEventListener(ev, fn); } return el; };
 
-  const form = document.getElementById("trace-form");
-  if (form && !form.dataset.bound) {
-    form.dataset.bound = "1";
-    form.addEventListener("submit", event => {
-      event.preventDefault();
-      const hours = parseHours(document.getElementById("window-hours")?.value);
-      const taskId = String(document.getElementById("task-id-input")?.value || "").trim();
-      const hostId = document.getElementById("telemetry-host")?.value || "";
-      const projectFilter = document.getElementById("telemetry-project")?.value || "";
-      navigateTo(hours, taskId, hostId, {projectFilter});
-    });
-    const hoursEl = document.getElementById("window-hours");
-    if (hoursEl) {
-      hoursEl.addEventListener("change", () => {
-        const hours = parseHours(hoursEl.value);
-        const taskId = String(document.getElementById("task-id-input")?.value || "").trim();
-        navigateTo(hours, taskId);
-      });
-    }
-    const serverEl = document.getElementById("telemetry-host");
-    if (serverEl) serverEl.addEventListener("change", () => navigateTo(state.hours, state.taskId, serverEl.value));
-    const projectEl = document.getElementById("telemetry-project");
-    if (projectEl) {
-      projectEl.addEventListener("change", () => {
-        state.projectFilter = projectEl.value || "";
-        const params = new URLSearchParams(location.search);
-        if (state.projectFilter) params.set("project", state.projectFilter);
-        else params.delete("project");
-        const qs = params.toString();
-        if (typeof history === "object" && history && typeof history.replaceState === "function") {
-          history.replaceState(null, "", qs ? `${location.pathname}?${qs}` : location.pathname);
-        }
-        paintAll();
-      });
-    }
-  }
-
-  const clearBtn = document.getElementById("clear-task");
-  if (clearBtn && !clearBtn.dataset.bound) {
-    clearBtn.dataset.bound = "1";
-    clearBtn.addEventListener("click", () => {
-      navigateTo(state.hours, "", state.hostId, {highlightNonce: ""});
-    });
-  }
-
-  const refreshBtn = document.getElementById("refresh-retry");
-  if (refreshBtn && !refreshBtn.dataset.bound) {
-    refreshBtn.dataset.bound = "1";
-    refreshBtn.addEventListener("click", () => {
-      loadWindow();
-      if (state.taskId) loadSelectedTask(state.taskId, state.highlightNonce);
-    });
-  }
-
-  const searchEl = document.getElementById("task-search");
-  const filterEl = document.getElementById("task-filter");
+  bindOnce("trace-form", "submit", e => {
+    e.preventDefault();
+    navigateTo(parseHours(document.getElementById("window-hours")?.value), String(document.getElementById("task-id-input")?.value || "").trim(), document.getElementById("telemetry-host")?.value || "", {projectFilter: document.getElementById("telemetry-project")?.value || ""});
+  });
+  document.getElementById("window-hours")?.addEventListener("change", e => navigateTo(parseHours(e.target.value), String(document.getElementById("task-id-input")?.value || "").trim()));
+  document.getElementById("telemetry-host")?.addEventListener("change", e => navigateTo(state.hours, state.taskId, e.target.value));
+  document.getElementById("telemetry-project")?.addEventListener("change", e => {
+    state.projectFilter = e.target.value || "";
+    const p = new URLSearchParams(location.search);
+    if (state.projectFilter) p.set("project", state.projectFilter); else p.delete("project");
+    if (typeof history?.replaceState === "function") history.replaceState(null, "", p.size ? `${location.pathname}?${p}` : location.pathname);
+    paintAll();
+  });
+  bindOnce("clear-task", "click", () => navigateTo(state.hours, "", state.hostId, {highlightNonce: ""}));
+  bindOnce("refresh-retry", "click", () => { loadWindow(); if (state.taskId) loadSelectedTask(state.taskId, state.highlightNonce); });
   const repaintTasks = () => {
-    const tasksEl = document.getElementById("tasks-content");
-    if (tasksEl) {
-      tasksEl.innerHTML = renderTasks(state.tasksDoc, state.tasksError, {
-        search: searchEl?.value || "",
-        mode: filterEl?.value || "all",
-      });
-    }
+    const el = document.getElementById("tasks-content");
+    if (el) el.innerHTML = renderTasks(state.tasksDoc, state.tasksError, {search: document.getElementById("task-search")?.value || "", mode: document.getElementById("task-filter")?.value || "all"});
   };
-  if (searchEl) searchEl.addEventListener("input", repaintTasks);
-  if (filterEl) filterEl.addEventListener("change", repaintTasks);
-
-  const processBtn = document.getElementById("process-load");
-  if (processBtn && !processBtn.dataset.bound) {
-    processBtn.dataset.bound = "1";
-    processBtn.addEventListener("click", () => loadProcessReport());
-  }
-
-  const deployForm = document.getElementById("deploy-form");
-  if (deployForm && !deployForm.dataset.bound) {
-    deployForm.dataset.bound = "1";
-    deployForm.addEventListener("submit", event => {
-      event.preventDefault();
-      const at = String(document.getElementById("deploy-at-input")?.value || "").trim();
-      const sha = String(document.getElementById("deploy-sha-input")?.value || "").trim();
-      if (at) runDeployCheck(at, sha || null);
-    });
-  }
+  document.getElementById("task-search")?.addEventListener("input", repaintTasks);
+  document.getElementById("task-filter")?.addEventListener("change", repaintTasks);
+  bindOnce("process-load", "click", () => loadProcessReport());
+  bindOnce("deploy-form", "submit", e => {
+    e.preventDefault();
+    const at = String(document.getElementById("deploy-at-input")?.value || "").trim();
+    if (at) runDeployCheck(at, String(document.getElementById("deploy-sha-input")?.value || "").trim() || null);
+  });
 
   if (!document._telemetryDelegationBound) {
     document._telemetryDelegationBound = true;
     document.addEventListener("click", event => {
-      const target = event.target;
-      if (typeof target?.closest !== "function") return;
-      if (target.closest("button[data-load-tasks]")) {
-        loadMoreTasks();
+      const t = event.target;
+      if (typeof t?.closest !== "function") return;
+      if (t.closest("button[data-load-tasks]")) { loadMoreTasks(); return; }
+      const stageBtn = t.closest("button[data-filter-failure-stage]");
+      if (stageBtn) { const v = stageBtn.dataset.filterFailureStage || ""; loadFilteredErrors(state.failureStage === v ? "" : v, ""); return; }
+      const codeBtn = t.closest("button[data-filter-failure-code]");
+      if (codeBtn) { const v = codeBtn.dataset.filterFailureCode || ""; loadFilteredErrors("", state.failureCode === v ? "" : v); return; }
+      if (t.closest("button[data-clear-failure-filter]")) {
+        state.requestedFailureStage = ""; state.requestedFailureCode = ""; state.errorsFilterError = null;
+        const af = state.errorsDoc?.result?.filter;
+        if (state.errorsDoc && !af?.stage && !af?.failure_code) { errorsFilterController?.abort(); state.failureStage = ""; state.failureCode = ""; state.errorsFilterLoading = false; paintAll(); }
+        else loadFilteredErrors("", "");
         return;
       }
-      const stageBtn = target.closest("button[data-filter-failure-stage]");
-      if (stageBtn) {
-        const picked = stageBtn.dataset.filterFailureStage || "";
-        const nextStage = state.failureStage === picked ? "" : picked;
-        loadFilteredErrors(nextStage, "");
-        return;
-      }
-      const codeBtn = target.closest("button[data-filter-failure-code]");
-      if (codeBtn) {
-        const picked = codeBtn.dataset.filterFailureCode || "";
-        const nextCode = state.failureCode === picked ? "" : picked;
-        loadFilteredErrors("", nextCode);
-        return;
-      }
-      if (target.closest("button[data-clear-failure-filter]")) {
-        state.requestedFailureStage = "";
-        state.requestedFailureCode = "";
-        state.errorsFilterError = null;
-        const activeFilter = state.errorsDoc?.result?.filter;
-        if (state.errorsDoc && !activeFilter?.stage && !activeFilter?.failure_code) {
-          if (errorsFilterController) errorsFilterController.abort();
-          state.failureStage = "";
-          state.failureCode = "";
-          state.errorsFilterLoading = false;
-          paintAll();
-        } else {
-          loadFilteredErrors("", "");
-        }
-        return;
-      }
-      if (target.closest("button[data-retry-failure-filter]")) {
-        loadFilteredErrors(state.requestedFailureStage, state.requestedFailureCode);
-        return;
-      }
-      const hostBtn = target.closest("button[data-filter-host]");
-      if (hostBtn) {
-        navigateTo(state.hours, state.taskId, hostBtn.dataset.filterHost || "");
-        return;
-      }
-      const taskBtn = target.closest("button[data-select-task]");
-      if (taskBtn) {
-        const picked = taskBtn.dataset.selectTask || "";
-        const nonce = taskBtn.dataset.selectNonce || "";
-        navigateTo(state.hours, picked, state.hostId, {highlightNonce: nonce});
-        document.getElementById("picker")?.scrollIntoView?.({behavior: "smooth", block: "start"});
-        return;
-      }
-      if (target.closest("button[data-retry-trace]")) {
-        if (state.taskId) loadSelectedTask(state.taskId, state.highlightNonce);
-        return;
-      }
-      const testBtn = target.closest("button[data-inspect-tests]");
-      if (testBtn) {
-        inspectTests(testBtn.dataset.repo || "", testBtn.dataset.runId || "", testBtn.dataset.runAttempt || null);
-        return;
-      }
-      const presetBtn = target.closest("button[data-deploy-preset]");
+      if (t.closest("button[data-retry-failure-filter]")) { loadFilteredErrors(state.requestedFailureStage, state.requestedFailureCode); return; }
+      const hostBtn = t.closest("button[data-filter-host]");
+      if (hostBtn) { navigateTo(state.hours, state.taskId, hostBtn.dataset.filterHost || ""); return; }
+      const taskBtn = t.closest("button[data-select-task]");
+      if (taskBtn) { navigateTo(state.hours, taskBtn.dataset.selectTask || "", state.hostId, {highlightNonce: taskBtn.dataset.selectNonce || ""}); document.getElementById("picker")?.scrollIntoView?.({behavior: "smooth", block: "start"}); return; }
+      if (t.closest("button[data-retry-trace]")) { if (state.taskId) loadSelectedTask(state.taskId, state.highlightNonce); return; }
+      const testBtn = t.closest("button[data-inspect-tests]");
+      if (testBtn) { inspectTests(testBtn.dataset.repo || "", testBtn.dataset.runId || "", testBtn.dataset.runAttempt || null); return; }
+      const presetBtn = t.closest("button[data-deploy-preset]");
       if (presetBtn) {
         const hrs = Number(presetBtn.dataset.deployPreset || "2");
         if (Number.isFinite(hrs) && hrs > 0) {
           const iso = new Date(Date.now() - hrs * 3600 * 1000).toISOString().replace(/\.\d{3}Z$/, "+00:00");
-          const input = document.getElementById("deploy-at-input");
-          if (input) input.value = iso;
-          const sha = String(document.getElementById("deploy-sha-input")?.value || "").trim();
-          runDeployCheck(iso, sha || null);
+          const inp = document.getElementById("deploy-at-input"); if (inp) inp.value = iso;
+          runDeployCheck(iso, String(document.getElementById("deploy-sha-input")?.value || "").trim() || null);
         }
       }
     });
   }
 
-  if (typeof window === "object" && window && typeof window.addEventListener === "function") {
-    window.addEventListener("popstate", () => applySelection(readUrlState()));
-  }
-
-  if (ageTickerId === null && typeof setInterval === "function") {
-    ageTickerId = setInterval(() => updateLiveAges(), LIVE_AGE_TICK_MS);
-  }
-
+  if (typeof window === "object" && typeof window?.addEventListener === "function") window.addEventListener("popstate", () => applySelection(readUrlState()));
+  if (ageTickerId === null && typeof setInterval === "function") ageTickerId = setInterval(() => updateLiveAges(), LIVE_AGE_TICK_MS);
   loadWindow();
-  if (state.taskId) loadSelectedTask(state.taskId, state.highlightNonce);
-  else paintAll();
+  if (state.taskId) loadSelectedTask(state.taskId, state.highlightNonce); else paintAll();
 }
 
 bindTelemetryPage();
