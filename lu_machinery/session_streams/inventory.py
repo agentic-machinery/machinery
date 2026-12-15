@@ -112,8 +112,10 @@ class InventoryScan:
 
 
 def _load_streams_doc(path: Path) -> dict[str, Any]:
+    from lu_machinery.config_layer.loader import read_runtime_yaml
+
     try:
-        raw = yaml.safe_load(path.read_text(encoding="utf-8"))
+        raw = read_runtime_yaml(path)
     except yaml.YAMLError as exc:
         raise ValueError("issue-stream registry could not be parsed") from exc
     if not isinstance(raw, dict):
@@ -194,7 +196,9 @@ def resolve_streams_yaml(repo_root: Path, streams_yaml: Path | None = None) -> P
 def streams_yaml_sha256(repo_root: Path, *, streams_yaml: Path | None = None) -> str:
     """Content hash of the authoritative stream manifest."""
     path = resolve_streams_yaml(repo_root, streams_yaml)
-    return hashlib.sha256(path.read_bytes()).hexdigest()
+    from lu_machinery.config_layer.loader import runtime_config_bytes
+
+    return hashlib.sha256(runtime_config_bytes(path)).hexdigest()
 
 
 def load_stream_epic_inventory(

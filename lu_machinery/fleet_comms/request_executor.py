@@ -109,7 +109,7 @@ class RequestExecutor:
             )
         self.store = store or ArtifactStore(root=root)
         self._owns_store = store is None
-        self.registry = registry or load_endpoint_registry()
+        self._registry = registry
         self.default_ttl_seconds = default_ttl_seconds
         self._conn = self.store.connection
         if self._owns_store:
@@ -143,6 +143,10 @@ class RequestExecutor:
 
     def __exit__(self, *exc: object) -> None:
         self.close()
+
+    @property
+    def registry(self) -> EndpointRegistry:
+        return self._registry if self._registry is not None else load_endpoint_registry()
 
     def create_request(
         self,

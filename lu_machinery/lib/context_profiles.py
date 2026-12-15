@@ -12,8 +12,17 @@ from typing import Any
 
 import yaml
 
-# The shell resolver runs this file by path, outside the package, so it finds the
-# machinery package from its own location, as ``common.repo_root.machinery_root`` does.
+# Direct script callers need this tree's loader, even if an older distribution
+# is installed. Bind only the package, as in project_interpreter.sh.
+if __name__ == "__main__" and not __package__:
+    import importlib.util
+
+    spec = importlib.util.spec_from_file_location("lu_machinery", Path(__file__).resolve().parents[1] / "__init__.py")
+    if spec is None or spec.loader is None:
+        sys.exit("cannot locate the machinery package")
+    sys.modules[spec.name] = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(sys.modules[spec.name])
+
 CONFIG_PATH = Path(__file__).resolve().parents[1] / "config" / "context_profiles.yaml"
 REGISTRY_VERSION = 1
 # ``continuation``: the agent prepares a rollover and starts the harness's
@@ -64,7 +73,7 @@ def validate_profile(profile: dict[str, Any], *, key: str | None = None) -> list
     ):
         errors.append("required_seat can only scope a native Codex profile to the CTO seat")
 
-    if profile["transport"] not in {
+    if not isinstance(profile["transport"], str) or profile["transport"] not in {
         "claudex",
         "glmcc",
         "native",
@@ -101,7 +110,7 @@ def validate_profile(profile: dict[str, Any], *, key: str | None = None) -> list
         errors.append("auto_compact_capacity_tokens must be positive when present")
 
     cold_start_profile = profile["cold_start_profile"]
-    if cold_start_profile not in {"compact", "full"}:
+    if not isinstance(cold_start_profile, str) or cold_start_profile not in {"compact", "full"}:
         errors.append("cold_start_profile must be compact or full")
 
     warnings = profile["rollover_warning_percentages"]
@@ -142,10 +151,16 @@ def validate_profile(profile: dict[str, Any], *, key: str | None = None) -> list
 
 def load_registry(config_path: Path = CONFIG_PATH) -> dict[str, Any]:
     """Load the versioned registry and fail loudly on malformed configuration."""
+    from lu_machinery.config_layer.loader import read_runtime_yaml
+
     try:
-        data = yaml.safe_load(config_path.read_text(encoding="utf-8"))
+        data = read_runtime_yaml(config_path)
     except (OSError, UnicodeDecodeError, yaml.YAMLError) as exc:
         raise ContextProfileError(f"cannot load context-profile registry {config_path}: {exc}") from exc
+    return validate_registry(data)
+
+
+def validate_registry(data: Any) -> dict[str, Any]:
     if not isinstance(data, dict):
         raise ContextProfileError("context-profile registry must be a mapping")
     if data.get("version") != REGISTRY_VERSION:

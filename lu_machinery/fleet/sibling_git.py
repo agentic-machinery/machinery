@@ -129,8 +129,10 @@ class Repository:
 
 def _registry_transport(key: str, *, registry_path: Path | None = None) -> str:
     resolved_path = _registry_path() if registry_path is None else registry_path
+    from lu_machinery.config_layer.loader import read_runtime_yaml
+
     try:
-        document = yaml.safe_load(resolved_path.read_text(encoding="utf-8"))
+        document = read_runtime_yaml(resolved_path)
         transport = document["repos"].get(key, {}).get("transport", "ssh")
     except (OSError, yaml.YAMLError, KeyError, TypeError, AttributeError) as exc:
         raise Refusal("cannot inspect registered transport") from exc

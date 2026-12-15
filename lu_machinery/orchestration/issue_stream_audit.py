@@ -679,8 +679,13 @@ _UniqueSafeLoader.add_constructor(yaml.resolver.BaseResolver.DEFAULT_MAPPING_TAG
 
 
 def _load_registry_doc(path: Path) -> dict:
+    from lu_machinery.config_layer.loader import is_packaged_config, read_runtime_yaml
+
     try:
-        doc = yaml.load(path.read_text(encoding="utf-8"), Loader=_UniqueSafeLoader)
+        if is_packaged_config(path):
+            doc = read_runtime_yaml(path)
+        else:
+            doc = yaml.load(path.read_text(encoding="utf-8"), Loader=_UniqueSafeLoader)
     except yaml.YAMLError as exc:
         raise ValueError(f"issue_streams.yaml is invalid YAML: {exc}") from None
     if not isinstance(doc, dict):

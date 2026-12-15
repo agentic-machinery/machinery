@@ -887,9 +887,8 @@ def endpoint_refusal(
             return f"opencode_endpoint_config_conflict: {selected}: {conflict}"
         return gemini_credit_refusal(selected)
 
-    import yaml
-
     from lu_machinery.api import subscription_usage as usage
+    from lu_machinery.config_layer.loader import read_runtime_yaml
 
     module = usage._private_usage()
     if module is None:
@@ -904,7 +903,7 @@ def endpoint_refusal(
             return f"opencode_endpoint_config_conflict: openrouter: the checkout carries OpenCode config {', '.join(project)}"
         if conflict := _config_conflict(_resolved_config(env or {})):
             return f"opencode_endpoint_config_conflict: openrouter: {conflict}"
-    floor = float((yaml.safe_load(_BUDGETS.read_text(encoding="utf-8")) or {})[selected]["dispatch_floor_usd"])
+    floor = float(read_runtime_yaml(_BUDGETS)[selected]["dispatch_floor_usd"])
     remaining = _remaining_usd(selected, "")
     if not isinstance(remaining, (int, float)) or isinstance(remaining, bool) or not math.isfinite(remaining):
         return f"opencode_endpoint_balance_unknown: {selected} balance could not be read"

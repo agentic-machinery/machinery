@@ -10,6 +10,7 @@ from pathlib import Path
 from typing import Any
 
 from lu_machinery.config_layer.loader import (
+    NON_LIVE_CONFIGS,
     PACKAGED_SOURCE,
     ConfigLayerError,
     ConfigOverrideError,
@@ -33,23 +34,35 @@ def _cmd_list(args: argparse.Namespace) -> int:
     names = list_packaged_configs()
     rows: list[dict[str, Any]] = []
     for name in names:
-        has_override = override_dir is not None and (override_dir / name).is_file()
+        reason = NON_LIVE_CONFIGS.get(name)
+        path = None
+        try:
+            path = load_config(name, override_dir=args.override_dir).override_path
+            status = "not_live_settable" if reason else ("override" if path else PACKAGED_SOURCE)
+        except (ConfigLayerError, OSError) as exc:
+            status = "refused"
+            reason = str(exc)
         rows.append({
             "name": name,
-            "has_override": has_override,
-            "override_path": str(override_dir / name) if has_override and override_dir is not None else None,
+            "has_override": path is not None,
+            "override_path": str(path) if path else None,
+            "status": status,
+            "reason": reason,
         })
+    result = int(any(row["status"] == "refused" for row in rows))
     if args.json:
         print(json.dumps({
             "override_dir": str(override_dir) if override_dir is not None else None,
             "configs": rows,
         }, indent=2))
-        return 0
+        return result
     print(f"override_dir: {override_dir if override_dir is not None else '<none>'}")
     for row in rows:
-        marker = f"override ({row['override_path']})" if row["has_override"] else PACKAGED_SOURCE
+        marker = row["status"]
+        if detail := row["reason"] or row["override_path"]:
+            marker += f" ({detail})"
         print(f"  {row['name']:36s} {marker}")
-    return 0
+    return result
 
 
 def _cmd_show(args: argparse.Namespace) -> int:

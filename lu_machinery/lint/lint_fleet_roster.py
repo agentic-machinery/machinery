@@ -69,7 +69,9 @@ class LintIssue:
 
 
 def _load_yaml(path: Path) -> dict[str, Any]:
-    data = yaml.safe_load(path.read_text(encoding="utf-8"))
+    from lu_machinery.config_layer.loader import read_runtime_yaml
+
+    data = read_runtime_yaml(path)
     if not isinstance(data, dict):
         raise ValueError(f"{path}: root must be a mapping")
     return data

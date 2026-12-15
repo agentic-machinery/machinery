@@ -412,6 +412,9 @@ def load_cli_specs(path: Path | None = None) -> tuple[CliSpec, ...]:
             raw_bytes = handle.read(_MAX_CONFIG_BYTES + 1)
     except OSError as exc:
         raise CliHealthConfigError("cli health config file could not be read") from exc
+    from lu_machinery.config_layer.loader import runtime_config_bytes
+
+    raw_bytes = runtime_config_bytes(config_path, raw_bytes)
     if len(raw_bytes) > _MAX_CONFIG_BYTES:
         raise CliHealthConfigError("cli health config file exceeds size limit")
     try:

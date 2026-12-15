@@ -60,6 +60,7 @@ from prometheus_client.core import GaugeMetricFamily
 from lu_machinery.agent_runtime.agy_accounts import agy_accounts_configured
 from lu_machinery.common import json_depth
 from lu_machinery.common.task_store_paths import tasks_dir as default_tasks_dir
+from lu_machinery.config_layer.loader import ConfigLayerError, read_runtime_yaml
 from lu_machinery.fleet import credit_lane
 from lu_machinery.fleet.prepaid_status import CREDIT_POOL_ACCOUNTS, api_credit_cycle_spends
 
@@ -972,6 +973,10 @@ def is_credit_pool_id(value: object) -> bool:
 class PaceConfigError(ValueError):
     """The pace file is missing, unreadable or invalid. The message is a fixed code."""
 
+    def __init__(self, code: str, *, field: str = "<root>") -> None:
+        super().__init__(code)
+        self.field = field
+
 
 def _config_route(raw: Any) -> dict[str, str] | None:
     if raw is None:
@@ -1045,9 +1050,14 @@ def _headroom_thresholds(raw: Any) -> dict[str, float] | None:
 def read_pace_config(path: Path | None = None) -> dict[str, Any]:
     """The validated pace file; :class:`PaceConfigError` for anything unreadable or invalid."""
     try:
-        data = yaml.safe_load((path or PACE_CONFIG_PATH).read_text(encoding="utf-8"))
-    except (OSError, UnicodeDecodeError, yaml.YAMLError):
+        data = read_runtime_yaml(path or PACE_CONFIG_PATH)
+    except (OSError, ConfigLayerError, UnicodeDecodeError, yaml.YAMLError):
         raise PaceConfigError("pace_config_unreadable") from None
+    return parse_pace_config(data)
+
+
+def parse_pace_config(data: Any) -> dict[str, Any]:
+    """Validate pool decisions before an edited document becomes the last good version."""
     if (not isinstance(data, dict) or data.get("schema_version") != PACE_CONFIG_SCHEMA
             or data.keys() - {"schema_version", "subscription_pools", "credit_pools", "unspent_headroom"}):
         raise PaceConfigError("pace_config_invalid")
@@ -1056,14 +1066,25 @@ def read_pace_config(path: Path | None = None) -> dict[str, Any]:
     credits_raw = {} if data.get("credit_pools") is None else data["credit_pools"]
     if not isinstance(subscriptions_raw, dict) or not isinstance(credits_raw, dict):
         raise PaceConfigError("pace_config_invalid")
-    credit_pools = {pool: _credit_model(pool, raw) for pool, raw in credits_raw.items()}
+    credit_pools = {}
+    for pool, raw in credits_raw.items():
+        try:
+            credit_pools[pool] = _credit_model(pool, raw)
+        except PaceConfigError as exc:
+            raise PaceConfigError("pace_config_invalid", field=f"credit_pools.{pool}") from exc
     # One route's runs pay one token-estimate pool: a second pool on it would count the same spend twice.
     estimated = [(model["route"]["agent"], model["route"]["account"]) for model in credit_pools.values()
                  if model["reading"] == "dispatch_token_estimate"]
     if len(estimated) != len(set(estimated)):
-        raise PaceConfigError("pace_config_invalid")
+        raise PaceConfigError("pace_config_invalid", field="credit_pools")
+    subscription_pools = {}
+    for pool, raw in subscriptions_raw.items():
+        try:
+            subscription_pools[pool] = _subscription_model(pool, raw)
+        except PaceConfigError as exc:
+            raise PaceConfigError("pace_config_invalid", field=f"subscription_pools.{pool}") from exc
     return {
-        "subscription_pools": {pool: _subscription_model(pool, raw) for pool, raw in subscriptions_raw.items()},
+        "subscription_pools": subscription_pools,
         "credit_pools": credit_pools,
         # A bad display threshold withholds the warning without changing any routing model.
         "unspent_headroom": _headroom_thresholds(data.get("unspent_headroom")),

@@ -82,10 +82,24 @@ class MonitorProjects:
 
 
 @cache
+def _monitor_identities(path: Path) -> tuple[dict[str, fleet_repos.FleetRepo], dict[str, str]]:
+    """Keep the registry and selector restart boundary separate from display settings."""
+    repos = fleet_repos.load_fleet_repos(path)
+    active = {}
+    for key, repo in repos.items():
+        if repo.authorized_visibility != "public":
+            continue
+        try:
+            active[key] = fleet_repos.resolve_active_fleet_repo(key, repos=repos).active_github.lower()
+        except fleet_repos.FleetRepoError:
+            continue
+    return repos, active
+
+
 def _monitor_projects(path: Path) -> MonitorProjects:
     try:
         declared = fleet_repos.monitor_declarations(path)
-        repos = fleet_repos.load_fleet_repos(path)
+        repos, active = _monitor_identities(path)
     except (ValueError, OSError, RuntimeError):
         return MonitorProjects({}, frozenset(), frozenset(), {}, {}, "monitor_registry_unavailable")
     named: dict[str, fleet_repos.MonitorProject] = {}
@@ -112,28 +126,20 @@ def _monitor_projects(path: Path) -> MonitorProjects:
         named.clear()
         hidden.update(declared)
 
-    active = {}
-    for key, repo in repos.items():
-        if key in hidden or repo.authorized_visibility != "public":
-            continue
-        try:
-            active[key] = fleet_repos.resolve_active_fleet_repo(key, repos=repos).active_github.lower()
-        except fleet_repos.FleetRepoError:
-            continue
     aggregate_keys = {key: ("infra-private" if key == "infra-private" else f"private-{index + 1}")
                       for index, key in enumerate(repos)}
     return MonitorProjects(
         dict(sorted(named.items(), key=lambda item: item[1].order)),
         frozenset(hidden),
         frozenset(slug.lower() for key in hidden for slug in repos[key].slugs),
-        active,
+        {key: slug for key, slug in active.items() if key not in hidden},
         aggregate_keys,
         reason,
     )
 
 
 def monitor_projects() -> MonitorProjects:
-    """Read the active profile's registry with the existing restart boundary."""
+    """Read live presentation settings over the active profile's pinned repositories."""
     try:
         path = fleet_repos.default_config_path()
     except MachineryConfigError:

@@ -23,6 +23,13 @@
 
 _HANDOFF_IDENTITY_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 
+# Bound launches use the same validated readers as the Work API. The
+# standalone selector utilities also run before a runtime has been bound,
+# from an unpacked tree or with an explicit fixture registry.
+_launcher_has_runtime() {
+  [ -n "${LU_PYTHON:-}${LU_CONFIG_DIR:-}${LU_HOST_CONTEXT:-}${LC_DURABLE_HELPER_ROOT:-}" ]
+}
+
 # Read the same compatibility map used by /api/work/v1/next. Print
 # "<stream-key><TAB><lane>" and return 0 on a hit; return 1 for a selector that
 # is not in the map (callers fall through to registry-key resolution); return 2
@@ -30,6 +37,22 @@ _HANDOFF_IDENTITY_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 # silently resolving a compatibility alias like `atlas` as a raw registry key.
 _launcher_compat_alias() {
   local selector="${1:-}"
+  if _launcher_has_runtime; then
+    local binding
+    binding="$(_handoff_python -c '
+import sys
+from lu_machinery.orchestration.launcher_aliases import load_launcher_bindings
+try:
+    binding = load_launcher_bindings().get(sys.argv[1])
+except (OSError, ValueError):
+    sys.exit(2)
+if binding:
+    print(*binding, sep="\t")
+' "$selector")" || return 2
+    [ -n "$binding" ] || return 1
+    printf '%s\n' "$binding"
+    return 0
+  fi
   local aliases="$_HANDOFF_IDENTITY_DIR/../config/launcher_stream_aliases.tsv"
   [ -f "$aliases" ] || return 2
   awk -F '\t' -v wanted="$selector" '
@@ -59,6 +82,17 @@ _launcher_stream_anchor_epic() {
   case "$key" in
     ''|*[!A-Za-z0-9._-]*) return 1 ;;
   esac
+  if [ -z "${HANDOFF_ISSUE_STREAMS_YAML:-}" ] && _launcher_has_runtime; then
+    _handoff_python -c '
+import sys
+from lu_machinery.orchestration.issue_stream_audit import load_registry
+epics = load_registry().get(sys.argv[1])
+if not epics:
+    sys.exit(1)
+print(epics[0], end="")
+' "$key" || return 1
+    return 0
+  fi
   [ -f "$registry" ] || return 1
   epic="$(
     awk -v key="$key" '
@@ -117,6 +151,13 @@ _launcher_stream_anchor_epic() {
 # registry's two-space stream keys and their first numeric epic.
 _launcher_registry_stream_keys() {
   local registry="${HANDOFF_ISSUE_STREAMS_YAML:-$_HANDOFF_IDENTITY_DIR/../config/issue_streams.yaml}"
+  if [ -z "${HANDOFF_ISSUE_STREAMS_YAML:-}" ] && _launcher_has_runtime; then
+    _handoff_python -c '
+from lu_machinery.orchestration.issue_stream_audit import load_registry
+print(*load_registry(), sep="\n")
+' || return 1
+    return 0
+  fi
   [ -f "$registry" ] || return 1
   awk '
     $0 ~ /^streams:[[:space:]]*(#.*)?$/ { in_streams = 1; next }
@@ -232,6 +273,10 @@ launcher_session_epic() {
 # check could not run); returns 2 when no interpreter is available so callers
 # fail closed.
 _handoff_slot_registry() {
+  _handoff_python -m lu_machinery.orchestration.handoff_slot_registry "$@"
+}
+
+_handoff_python() {
   local repo_root="$_HANDOFF_IDENTITY_DIR/../.."
   local py=""
   [ -f "$_HANDOFF_IDENTITY_DIR/project_interpreter.sh" ] || return 2
@@ -246,7 +291,7 @@ _handoff_slot_registry() {
   [ -n "$py" ] && [ -x "$py" ] || return 2
   # The shared module bootstrap (#100 R64, R68) runs this tree's package with -I:
   # neither the caller's PYTHONPATH nor its cwd is on the import path.
-  project_python_run "$py" -m "$PROJECT_PACKAGE.orchestration.handoff_slot_registry" "$@"
+  project_python_run "$py" "$@"
 }
 
 # launcher_require_registered_slot "<provider>" "<selector>"
