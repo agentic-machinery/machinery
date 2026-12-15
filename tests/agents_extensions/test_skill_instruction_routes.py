@@ -1,5 +1,6 @@
 """Reachability checks for task-scoped instruction and fragile mode routing."""
 import json
+import os
 import re
 import shlex
 import subprocess
@@ -94,6 +95,38 @@ def test_documented_cto_transfer_commands_parse_with_real_cli(
     }[module]()
     arguments = parser.parse_args([CTO_TRANSFER_VALUES.get(word, word) for word in words])
     assert operation in {getattr(arguments, "command", None), getattr(arguments, "deliveries_command", None)}
+
+
+def _cto_transfer_instructions() -> list[str]:
+    """Return the instructions that follow the documented `cto-transfer` read, in reading order."""
+    text = (SKILLS / "cto/references/handoff.md").read_text(encoding="utf-8")
+    after_read = text.split("deliveries cto-transfer", 1)[1]
+    return [" ".join(line.split()) for line in re.findall(r"^- (.*(?:\n  .*)*)", after_read, re.MULTILINE)]
+
+
+@pytest.mark.parametrize("consumed", ["true", "false"])
+def test_cto_holds_are_read_first_in_either_consumed_state(consumed: str) -> None:
+    """Defect class (#2813): a consumed record ends the turn before its populated holds list is read."""
+    other = {"true": "false", "false": "true"}[consumed]
+    applicable = [line for line in _cto_transfer_instructions() if not line.startswith(f"`consumed: {other}`")]
+    assert "`holds`" in applicable[0]
+
+
+def test_cto_refusal_code_is_documented_under_the_tag_the_supervisor_writes(tmp_path: Path) -> None:
+    """Defect class (#2813): the procedure sends the reader to a journal tag that holds no refusal code."""
+    tag, = re.findall(r"`journalctl -t ([\w-]+)`", " ".join(_cto_transfer_instructions()))
+    logger = tmp_path / "logger"
+    logger.write_text('#!/bin/sh\nprintf "%s\\n" "$*" > "$JOURNAL"\n', encoding="utf-8")
+    logger.chmod(0o755)
+    journal = tmp_path / "journal"
+    subprocess.run(
+        ["bash", "-c", 'source "$1"; session_supervisor_cto_stop_refused CTO_ROLLOVER_WAKE_EXPIRED', "bash",
+         str(machinery_path("lib/session_supervisor.sh"))],
+        env={**os.environ, "PATH": f"{tmp_path}:{os.environ['PATH']}", "JOURNAL": str(journal),
+             "LC_SUPERVISORY_DELIVERY": ""},
+        stdin=subprocess.DEVNULL, capture_output=True, timeout=10, check=True,
+    )
+    assert journal.read_text(encoding="utf-8") == f"-t {tag} CTO_ROLLOVER_WAKE_EXPIRED\n"
 
 
 def test_documented_kinds_for_held_work_are_listed_by_the_startup_render() -> None:
