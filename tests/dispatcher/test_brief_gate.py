@@ -268,3 +268,11 @@ def test_wrong_publish_pr_head_refused_before_any_worker_start(admission_dispatc
                                        "--owned-path", SOURCE) == 2
     assert "brief_delivery_missing" in capsys.readouterr().err
     assert not admission_dispatch.spawned and not list(admission_dispatch.tasks.glob("*.json"))
+
+
+def test_explicit_input_requires_the_workers_mount_not_the_host_source(tmp_path):
+    args, _ = inspect(tmp_path, "Read", "--input", "/outside/input", mode="read-only")
+    for path in ("/outside/input", "/agy-inputs/1", "/agy-inputs/0", "/outside/bad.inputs.bak"):
+        report = brief_gate.inspect(args, f"Input: {path}", "agy", tmp_path / "adm-worker.json",
+                                    mounts=frozenset({"/agy-inputs/0"}))
+        assert ("brief_input_unreadable" in dict(report.refusals)) == (path != "/agy-inputs/0")

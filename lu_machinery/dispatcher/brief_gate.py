@@ -87,7 +87,7 @@ def _readable(root: Path, relative: str) -> bool:
         return False
 
 
-def _inputs(result: Result, args: Namespace, record_path: Path) -> None:
+def _inputs(result: Result, args: Namespace, record_path: Path, mounts: frozenset[str]) -> None:
     root = record_path.with_suffix(".inputs")
     allowed = {root.name, f"batch_state/tasks/{root.name}", str(root), f"$LU_TASKS_DIR/{root.name}"}
     if args.mode == "read-only":
@@ -99,7 +99,9 @@ def _inputs(result: Result, args: Namespace, record_path: Path) -> None:
             if in_inputs or re.match(r"^\s*[-*]?\s*inputs?:", line, re.I):
                 for token in line.split():
                     source = token.strip("()`'\",").removesuffix(".")
-                    if source.startswith(("/", "~/", "$HOME/")) and ".inputs" not in source and source not in args.input:
+                    if source.startswith(("/", "~/", "$HOME/")) and source not in mounts:
+                        if _INPUT.fullmatch(source):
+                            continue  # Validated against this task below.
                         result.refuse("brief_input_unreadable", "stage host inputs under this task's .inputs directory")
     for ref in _INPUT.finditer(result.prompt):
         # A bare filename with this suffix can also be a checksum manifest.
@@ -165,7 +167,8 @@ def _review_words(result: Result, args: Namespace) -> None:
                 result.refuse("brief_review_profile_invalid", "use infra for protected tooling")
 
 
-def inspect(args: Namespace, brief: str, agent: str, record_path: Path) -> Result:
+def inspect(args: Namespace, brief: str, agent: str, record_path: Path, *,
+            mounts: frozenset[str] = frozenset()) -> Result:
     result = Result(brief)
     fields: dict[str, list[str]] = {}
     for key, value in _HEADER.findall(brief):
@@ -188,7 +191,7 @@ def inspect(args: Namespace, brief: str, agent: str, record_path: Path) -> Resul
         result.refuse("brief_identity_mismatch", "X-Agent and Task-ID must match the dispatch agent and task id")
     if getattr(args, "conflicting_account", False):
         result.refuse("brief_account_refused", "conflicting account flags")
-    _inputs(result, args, record_path)
+    _inputs(result, args, record_path, mounts)
     _review_words(result, args)
     if args.mode == "read-only" and not any(fields.get("delivery", [])):
         if "delivery" in fields:

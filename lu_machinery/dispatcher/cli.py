@@ -923,7 +923,7 @@ def _dispatch(args) -> int:
     task_id = args.task_id or uuid.uuid4().hex
     path = store.record_path(task_id)
     args.owned_path = list(dict.fromkeys(args.owned_path))
-    report = brief_gate.inspect(args, brief, agent, path)
+    report = brief_gate.inspect(args, brief, agent, path, mounts=frozenset(item["mount"] for item in bound_inputs))
     # A structured write needs the same immutable tree for admission and launch.
     # Resolve it once, before operational checks can mask defects or publish a refusal record.
     planned_write = None
