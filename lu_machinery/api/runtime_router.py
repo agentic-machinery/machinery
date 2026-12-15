@@ -735,7 +735,6 @@ _ROUTING_ROLES = frozenset({
     "writer", "architect", "operations", "critic", "research", "researcher", "planner", "orchestrator", "author",
     "driver",
 })
-_ORIG_SCAN_RECORD_CANDIDATES = dispatch_admission.scan_record_candidates
 _ROUTING_ACTIVE = dispatch_admission.ACTIVE_STATUSES
 # A recorded worker identity, as dispatch writes it: the boot id and the process start time in clock ticks.
 _ROUTING_PROCESS_START = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}:[0-9]+", re.ASCII)
@@ -1173,10 +1172,7 @@ def _routing_listing(tasks_dir: Path) -> tuple[list[Path], str | None]:
 
 
 def _routing_store_fault(tasks_dir: Path) -> str | None:
-    """Fast per-request readability probe for the task store; falls back to ``_routing_listing`` if patched."""
-    if dispatch_admission.scan_record_candidates is not _ORIG_SCAN_RECORD_CANDIDATES:
-        _, fault = _routing_listing(tasks_dir)
-        return fault
+    """Fast per-request readability probe for the task store."""
     try:
         with os.scandir(tasks_dir) as entries:
             next(entries, None)

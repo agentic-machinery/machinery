@@ -413,10 +413,10 @@ def _pool_routing(pool_state: Mapping[str, Any] | None) -> dict[str, Any]:
     status, reason = pool_state.get("status"), pool_state.get("pace_reason")
     if status == "near_cap":
         return {"state": "held", "reason": str(reason) if isinstance(reason, str) else "near_cap", "source": "pool_status"}
-    if status == "cool" and pool_state.get("spend_allowed") is True:
-        return {"state": "admitting", "reason": None, "source": "pool_status"}
-    why = pool_state.get("target_reason") if status == "cool" else reason
-    return {"state": "unknown", "reason": str(why) if isinstance(why, str) else "no_routing_reading", "source": "pool_status"}
+    if status == "cool":
+        plan_note = pool_state.get("target_reason") if pool_state.get("spend_allowed") is not True else None
+        return {"state": "admitting", "reason": str(plan_note) if isinstance(plan_note, str) else None, "source": "pool_status"}
+    return {"state": "unknown", "reason": str(reason) if isinstance(reason, str) else "no_routing_reading", "source": "pool_status"}
 
 
 def _credit_routing(
@@ -483,10 +483,14 @@ def _weekly_limit(
         item["left_pct"] = round(max(0.0, 100.0 - used), 1)
     if fresh_ok and resets_at is not None:
         item["comes_back_at"], item["resets_in_s"] = panel_values.isoformat_z(resets_at), round((resets_at - now).total_seconds())
+    pace = panel_values.mapping(row.get("pace"))
+    if (
+        used is not None and used >= subscriptions._EXHAUSTED_USED_PCT
+        and pace.get("lasts_to_reset") is not True and read_dt is not None
+        and weekly.get("reset_passed") is not True and (resets_at is None or resets_at > now)
+    ):
+        return _set_runs_out(item, read_dt, resets_at, now, exhausted=True)
     if uh["status"] == "runs_out":
-        pace = panel_values.mapping(row.get("pace"))
-        if used is not None and used >= subscriptions._EXHAUSTED_USED_PCT and pace.get("lasts_to_reset") is not True and read_dt:
-            return _set_runs_out(item, read_dt, resets_at, now, exhausted=True)
         runs_out_dt = subscriptions._moment(pace.get("runs_out_at") or (pool_state or {}).get("runs_out_at"))
         if runs_out_dt is not None and resets_at is not None and runs_out_dt < resets_at:
             return _set_runs_out(item, runs_out_dt, resets_at, now)
@@ -505,14 +509,18 @@ def _session_limit(
     name: str, pool: str, row: Mapping[str, Any], pool_state: Mapping[str, Any] | None, now: datetime,
 ) -> dict[str, Any] | None:
     session, reading = panel_values.mapping(row.get("session")), panel_values.mapping(row.get("reading"))
-    if reading.get("status") != "fresh" or session.get("status") == "none":
+    if not session or session.get("status") == "none":
         return None
     if session.get("status") == "unknown" and (session.get("reason") or session.get("reason_code")) == "not_reported":
         return None
     read_dt = subscriptions._moment(reading.get("read_at"))
     age_s = max(0.0, (now - read_dt).total_seconds()) if read_dt is not None else None
     item = _limit_base(f"{pool}:session", pool, name, "session", "5-hour", unit="pct", comes_back_kind="reset",
-                       reading_at=read_dt, age_s=age_s, source="provider", routing=_pool_routing(pool_state))
+                       reading_at=read_dt, age_s=age_s, source="provider" if read_dt else "unknown",
+                       routing=_pool_routing(pool_state))
+    if reading.get("status") != "fresh":
+        item["reason"] = "stale_reading" if reading.get("status") == "stale" else str(reading.get("reason") or reading.get("status") or "no_reading")
+        return item
     used = subscriptions._window_used_pct(session) if session.get("status") == "ok" else None
     resets_at = subscriptions._moment(session.get("resets_at"))
     if used is None:
@@ -531,7 +539,7 @@ def _session_limit(
         return item
     win_mins = panel_values.number(session.get("window_minutes"))
     pace = compute_usage_pace(used, resets_at.isoformat(), window_minutes=int(win_mins) if win_mins else 300, now=read_dt)
-    if pace is None or not pace_is_visible(pace):
+    if pace is None or not pace_is_visible(pace, kind="session"):
         item["reason"] = "no_pace" if pace is None else "too_early_in_window"
         return item
     if pace.get("will_last_to_reset") is False:

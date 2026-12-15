@@ -205,6 +205,7 @@ def test_missing_task_store_is_unknown_not_an_empty_day(tmp_path, monkeypatch):
             raise PermissionError("listing refused")
 
         monkeypatch.setattr(runtime_router.dispatch_admission, "scan_record_candidates", listing_fault)
+        monkeypatch.setattr(runtime_router.os, "scandir", listing_fault)
         unlistable = runtime_router.routing_decisions(_ctx(tmp_path / "batch_state"))
         assert unlistable["status"] == "unknown"
         assert unlistable["reason"] == "task_records_unreadable"
@@ -249,56 +250,64 @@ def test_private_ticket_never_projected_in_routing_row(tmp_path, monkeypatch):
 
 def test_routing_keeps_last_good_reading_while_refresh_runs_within_90s_bound(tmp_path, monkeypatch):
     """Defect class: a slow refresh scan blanks Routing to pending while a <=90s reading exists, or serves >90s as fresh."""
+    import asyncio
     from threading import Event
 
     from lu_machinery.api import state_helpers
 
-    tasks = tmp_path / "batch_state" / "tasks"
-    _write_record(tasks, "good-task", _write_task("good-task", started=_NOW - timedelta(minutes=5)))
-    ctx = _ctx(tmp_path / "batch_state")
-    cache_invalidate()
-    api = FastAPI()
-    api.include_router(runtime_router.router, prefix="/api/runtime")
-    api.dependency_overrides[runtime_router.get_ctx] = lambda: ctx
-
-    entered, release = Event(), Event()
     real_scan = runtime_router.routing_decisions
+    active_entered = Event()
+    release = Event()
 
     def slow_scan(scan_ctx):
-        entered.set()
-        release.wait(2.0)
+        active_entered.set()
+        release.wait(5.0)
         return real_scan(scan_ctx)
 
-    key = f"runtime-routing-decisions{state_helpers.ctx_cache_scope(ctx)}"
-    recent_reading = real_scan(ctx)
-    recent_reading["as_of"] = _iso(datetime.now(UTC) - timedelta(seconds=45))
-    state_helpers.cache_set(key, recent_reading)
-    # Age the cache entry past ROUTING_TTL_S + DEMAND_WINDOW_S so cache_read_swr enters the dormant wait.
-    with state_helpers._ttl_cache_lock:
-        ts, val = state_helpers._ttl_cache[key]
-        state_helpers._ttl_cache[key] = (ts - 200.0, val)
+    async def timeout_after_scan_starts(awaitable, _timeout):
+        # Deterministic boundary: wait until slow_scan enters (proving _routing_store_fault finished
+        # and store_ok is True) instead of racing a wall-clock timeout.
+        assert await asyncio.to_thread(active_entered.wait, 5.0)
+        raise TimeoutError
 
+    def run_case(name: str, age_seconds: int) -> dict:
+        nonlocal active_entered, release
+        cache_invalidate()
+        base = tmp_path / name
+        _write_record(base / "tasks", "good-task", _write_task("good-task", started=_NOW - timedelta(minutes=5)))
+        ctx = _ctx(base)
+        key = f"runtime-routing-decisions{state_helpers.ctx_cache_scope(ctx)}"
+        seeded = real_scan(ctx)
+        seeded["as_of"] = _iso(datetime.now(UTC) - timedelta(seconds=age_seconds))
+        state_helpers.cache_set(key, seeded)
+        with state_helpers._ttl_cache_lock:
+            ts, val = state_helpers._ttl_cache[key]
+            state_helpers._ttl_cache[key] = (ts - 200.0, val)
+        active_entered, release = Event(), Event()
+        api = FastAPI()
+        api.include_router(runtime_router.router, prefix="/api/runtime")
+        api.dependency_overrides[runtime_router.get_ctx] = lambda: ctx
+        try:
+            with TestClient(api) as client:
+                resp = client.get("/api/runtime/routing")
+                assert resp.status_code == 200
+                return {"recent": resp.json()["recent"], "seeded_as_of": seeded["as_of"]}
+        finally:
+            release.set()
+
+    cache_invalidate()
     monkeypatch.setattr(runtime_router, "routing_decisions", slow_scan)
-    monkeypatch.setattr(runtime_router, "ROUTING_WAIT_S", 0.05)
+    monkeypatch.setattr(runtime_router.asyncio, "wait_for", timeout_after_scan_starts)
     try:
-        with TestClient(api) as client:
-            resp = client.get("/api/runtime/routing")
-            assert resp.status_code == 200
-            body = resp.json()["recent"]
-            assert body["status"] == "ok"
-            assert body["total"] == 1
-            assert 44.0 <= body["age_s"] <= 90.0
+        fresh = run_case("within-bound", 45)["recent"]
+        assert fresh["status"] == "ok"
+        assert fresh["total"] == 1
+        assert 44.0 <= fresh["age_s"] <= 90.0
 
-            # Once the stored reading is older than 90s, a slow refresh answers pending with no counts.
-            expired_reading = {**recent_reading, "as_of": _iso(datetime.now(UTC) - timedelta(seconds=105))}
-            state_helpers.cache_set(key, expired_reading)
-            with state_helpers._ttl_cache_lock:
-                ts, val = state_helpers._ttl_cache[key]
-                state_helpers._ttl_cache[key] = (ts - 200.0, val)
-            expired_resp = client.get("/api/runtime/routing").json()["recent"]
-            assert expired_resp["status"] == "pending"
-            assert "counts" not in expired_resp
-            assert expired_resp["as_of"] == expired_reading["as_of"]
+        expired = run_case("past-bound", 105)
+        assert expired["recent"]["status"] == "pending"
+        assert "counts" not in expired["recent"]
+        assert expired["recent"]["as_of"] == expired["seeded_as_of"]
     finally:
         release.set()
         cache_invalidate()

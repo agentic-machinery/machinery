@@ -69,7 +69,7 @@ const limitName = item => ({
 
 function routingSummary(routing) {
   const s = routing?.state, why = plainReason(routing?.reason);
-  if (s === "admitting") return {text: "Routing: admitting work now", cls: "ok"};
+  if (s === "admitting") return {text: why ? `Routing: admitting work now (${why})` : "Routing: admitting work now", cls: "ok"};
   if (s === "pinned_only") return {text: "Routing: pinned work only", cls: "muted"};
   if (s === "not_routed") return {text: "Routing: not used for dispatches", cls: "muted"};
   if (s === "held") return {text: `Routing: held${why ? ` (${why})` : ""}`, cls: "bad"};
@@ -98,7 +98,10 @@ function renderLimitRow(item, receivedAt) {
       const back = comesBack(item, false);
       if (back) parts.push(escapeHtml(back));
     } else {
-      parts.push(`<strong class="warn">Runs out ${escapeHtml(item.runs_out_at ? `${utc(item.runs_out_at)} (${relative(item.runs_out_at)})` : `before ${noun}`)}</strong>`);
+      const past = item.runs_out_at && toDate(item.runs_out_at) <= Date.now();
+      parts.push(past
+        ? `<strong class="bad">Projected to have run out at ${escapeHtml(utc(item.runs_out_at))}; awaiting next reading</strong>`
+        : `<strong class="warn">Runs out ${escapeHtml(item.runs_out_at ? `${utc(item.runs_out_at)} (${relative(item.runs_out_at)})` : `before ${noun}`)}</strong>`);
       const shortBits = [
         item.shortfall_amount > 0 ? `${formatAmount(item.shortfall_amount, item.unit)} short` : null,
         item.shortfall_s > 0 ? `${span(item.shortfall_s)} before ${noun}` : null,
@@ -138,7 +141,9 @@ function limitsHeadline(limits) {
   if (runsOut.length) {
     const first = runsOut[0], {account, kind} = limitName(first);
     const ex = runsOut.filter(i => i.exhausted).length, proj = runsOut.length - ex;
+    const past = !first.exhausted && first.runs_out_at && toDate(first.runs_out_at) <= Date.now();
     const timing = first.exhausted ? `${account} (${kind}) is used up now`
+      : past ? `${account} (${kind}) was projected to have run out at ${utc(first.runs_out_at)}; awaiting next reading`
       : `${account} (${kind}) runs out first ${first.runs_out_at ? relative(first.runs_out_at) : "before reset"}`;
     const route = first.routing?.state === "admitting" ? " (routing still admits work)"
       : first.routing?.state === "held" ? " (routing is held)" : "";

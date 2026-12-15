@@ -644,3 +644,39 @@ def test_ai_accounts_serves_fresh_subscriptions_and_excludes_ended_when_task_cac
     limit_ids = [item["id"] for group in ("runs_out", "unspent", "fine", "unknown") for item in data["limits"][group]]
     assert "claude:a:weekly" in [item["id"] for item in data["limits"]["runs_out"]]
     assert not any("grok" in item_id for item_id in limit_ids)
+
+
+def test_limit_edge_cases_session_threshold_exhaustion_without_pace_stale_session_and_cool_plan():
+    """Defect class: premature 5-hour forecast, exhausted weekly without pace hidden as unknown, stale 5-hour dropped, or cool pool shown unknown."""
+    now = datetime(2030, 1, 1, 9, 0, tzinfo=UTC)
+    read_at = now.isoformat()
+    # F2: 5-hour window 5 min in (1.7% elapsed < 3% session threshold) with 4% used stays unknown (too_early_in_window).
+    early_sess = ai_accounts._session_limit(
+        "AGY Gemini", "agy:gemini",
+        {"reading": {"status": "fresh", "read_at": read_at},
+         "session": {"status": "ok", "used_pct": 4.0, "left_pct": 96.0, "window_minutes": 300,
+                     "resets_at": (now + timedelta(minutes=295)).isoformat()}},
+        {"status": "cool", "spend_allowed": True}, now,
+    )
+    assert early_sess is not None and early_sess["category"] == "unknown" and early_sess["reason"] == "too_early_in_window"
+
+    # F3 + F4: 100% used weekly without pace is exhausted now; cool pool with plan_invalid is still admitting with note.
+    exhausted_no_pace = ai_accounts._weekly_limit(
+        "Claude a", "claude:a",
+        {"reading": {"status": "fresh", "read_at": read_at},
+         "weekly": {"status": "ok", "used_pct": 100.0, "left_pct": 0.0, "resets_at": (now + timedelta(days=5)).isoformat()},
+         "pace": {"status": "unknown", "reason": "no_pace"}},
+        {"status": "cool", "spend_allowed": False, "target_reason": "plan_invalid"},
+        {"material_leftover_pct": 10.0, "urgent_reset_hours": 72.0}, now,
+    )
+    assert exhausted_no_pace["category"] == "runs_out" and exhausted_no_pace["exhausted"] is True
+    assert exhausted_no_pace["routing"] == {"state": "admitting", "reason": "plan_invalid", "source": "pool_status"}
+
+    # F6: stale reading with a 5-hour window keeps the 5-hour line named as unknown/stale_reading.
+    stale_sess = ai_accounts._session_limit(
+        "AGY Gemini", "agy:gemini",
+        {"reading": {"status": "stale", "read_at": (now - timedelta(minutes=20)).isoformat()},
+         "session": {"status": "ok", "used_pct": 10.0, "left_pct": 90.0}},
+        {"status": "unknown"}, now,
+    )
+    assert stale_sess is not None and stale_sess["category"] == "unknown" and stale_sess["reason"] == "stale_reading"
