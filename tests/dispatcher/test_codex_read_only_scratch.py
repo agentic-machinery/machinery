@@ -996,6 +996,8 @@ def _installed_review_schema_fixture(tmp_path: Path):
             "LU_STATE_ROOT": str(state),
             "LU_PRODUCT_ROOT": str(primary),
             "LU_DISPATCH_ISOLATION": "fallback",
+            "PYTEST_CURRENT_TEST": os.environ["PYTEST_CURRENT_TEST"],
+            "LU_TEST_DISPATCH_HEALTHY_HOST": os.environ["LU_TEST_DISPATCH_HEALTHY_HOST"],
             "GIT_CONFIG_GLOBAL": os.devnull,
             "GIT_CONFIG_SYSTEM": os.devnull,
             "GIT_CONFIG_NOSYSTEM": "1",
