@@ -786,16 +786,21 @@ def _head_task_ids(pr: Mapping[str, Any]) -> list[str]:
     ]
 
 
+class _UnreadableHead(Finding):
+    """A partial scan must not certify a successful tick for queue-exit."""
+
+
 def _with_head_commits(
     open_prs: Mapping[str, list[dict[str, Any]]],
     records: list[dict[str, Any]],
     repos: Mapping[str, Any],
     live: Callable[[Mapping[str, Any] | None], bool | None] = liveness,
-) -> dict[str, list[dict[str, Any]]]:
+) -> tuple[dict[str, list[dict[str, Any]]], dict[str, Finding]]:
     """``open_prs`` with the head commit attached, but only where the branch has no live owner.
 
     The head trailer can only matter for a PR the branch check would report, so every other
-    PR costs no extra read. A failed read raises ``OwnershipError``: never a false alert.
+    PR costs no extra read. A failed read makes only that PR unknown. A rate limit
+    still stops the whole scan so the keeper respects the shared reset time.
     """
     from lu_machinery.fleet import pr_owner_check as check
 
@@ -805,15 +810,24 @@ def _with_head_commits(
         if (repo_slug := ascii_repo_slug(row.repo, strip=False)) is not None
     }
     result: dict[str, list[dict[str, Any]]] = {}
+    failures: dict[str, Finding] = {}
     for slug, prs in open_prs.items():
         norm_slug = ascii_repo_slug(slug, strip=False)
-        result[slug] = [
-            _with_head_commit(slug, pr)
-            if norm_slug is not None and (norm_slug, int(pr["number"])) in pending
-            else pr
-            for pr in prs
-        ]
-    return result
+        result[slug] = []
+        for pr in prs:
+            number = int(pr["number"])
+            if norm_slug is not None and (norm_slug, number) in pending:
+                try:
+                    pr = _with_head_commit(slug, pr)
+                except (OwnershipError, OSError, subprocess.SubprocessError, UnicodeError) as exc:
+                    key = pr_key(slug, number)
+                    failures[key] = _UnreadableHead(
+                        slug, number, pr["headRefName"], f"cannot read head commit ({type(exc).__name__})",
+                        unknown=True, head=pr.get("headRefOid"), pr_state="OPEN",
+                    )
+                    continue
+            result[slug].append(pr)
+    return result, failures
 
 
 def _with_head_commit(slug: str, pr: dict[str, Any]) -> dict[str, Any]:
@@ -930,19 +944,53 @@ def _annotate_findings(
     return annotated
 
 
+def _owner_records(
+    open_prs: Mapping[str, list[dict[str, Any]]], repos: Mapping[str, Any], handoffs: Mapping[tuple[str, int], str],
+) -> list[dict[str, Any]]:
+    """Keep possible live owners, named successors and the last task per open branch.
+
+    Head trailers can name an active task on any branch. Other past runs only
+    contribute the latest branch owner to pr_owner_check.evaluate's diagnosis.
+    """
+    from lu_machinery.dispatcher import store
+    from lu_machinery.fleet.pr_identity import ACTIVE_TASK_STATUSES, RecordRepositoryRefusal, record_repository
+
+    branches = {pr["headRefName"] for prs in open_prs.values() for pr in prs if not pr.get("isCrossRepository")}
+    named = set(handoffs.values())
+    latest: dict[tuple[str, str], tuple[dict[str, Any], bool]] = {}
+
+    def candidate(record: dict[str, Any]) -> bool:
+        if record.get("status") in ACTIVE_TASK_STATUSES:
+            named.add(record["task_id"])
+        keep = record["task_id"] in named
+        branch = record.get("worktree_branch")
+        if isinstance(branch, str) and branch in branches:
+            try:
+                key = (record_repository(record, repos).casefold(), branch)
+            except RecordRepositoryRefusal:
+                return keep  # unbound active tasks still make ownership unknown
+            previous = latest.get(key)
+            if previous is None or (record.get("started_at") or "") > (previous[0].get("started_at") or ""):
+                latest[key] = record, keep
+        return keep
+
+    candidates = store.list_tasks(strict=True, match_record=candidate)
+    # max() takes the first equal timestamp, including when an older run ties an active one.
+    return [record for record, kept in latest.values() if not kept] + candidates
+
+
 def _observe(handoffs: Mapping[tuple[str, int], str]) -> tuple[set[str], dict[str, Finding]]:
     """Every open PR key and its finding across the registered fleet repositories."""
-    from lu_machinery.dispatcher import store
     from lu_machinery.fleet import pr_owner_check as check
     from lu_machinery.orchestration.fleet_repos import load_fleet_repos
 
     repos = load_fleet_repos()
-    records = store.list_tasks(strict=True)
     open_prs = check.fetch_fleet_open_prs(repos)
-    open_prs = _with_head_commits(open_prs, records, repos)
-    rows = _annotate_findings(findings(open_prs, records, repos, handoffs), open_prs)
     keys = {pr_key(slug, int(pr["number"])) for slug, prs in open_prs.items() for pr in prs}
-    return keys, {pr_key(f.repo, f.number): f for f in rows}
+    records = _owner_records(open_prs, repos, handoffs)
+    observed, failures = _with_head_commits(open_prs, records, repos)
+    rows = _annotate_findings(findings(observed, records, repos, handoffs), open_prs)
+    return keys, {pr_key(f.repo, f.number): f for f in rows} | failures
 
 
 def _default_service() -> Any:
@@ -1024,6 +1072,7 @@ def _tick(now, path, observe, service_factory) -> tuple[list[str], bool]:
                 _save(path, data)  # keep the backoff if delivery is interrupted
             errors = _deliver_outbox(data, service_factory)
             return [f"pr ownership: {reason}; raised alerts unchanged", *errors], failed or bool(errors)
+        unreadable = {key: row.reason for key, row in findings.items() if isinstance(row, _UnreadableHead)}
         findings = {
             key: finding for key, finding in findings.items()
             if not decision_custody(data["handoffs"].get(key))
@@ -1035,6 +1084,8 @@ def _tick(now, path, observe, service_factory) -> tuple[list[str], bool]:
         _reconcile_seated_outbox(outbox, set(seated))
         outbox.extend(outbox_entries(notices))
         data["last_tick"] = {"at": tick_at.isoformat(), "ok": not outbox}
+        if unreadable:
+            data["last_tick"].update(ok=False, error="OwnershipError")
         if outbox:
             _save(path, data)  # preserve the scan time and payloads before delivery
         errors = _deliver_outbox(data, service_factory)
@@ -1046,9 +1097,10 @@ def _tick(now, path, observe, service_factory) -> tuple[list[str], bool]:
             f"undelivered={len(outbox)}"
         ]
         lines += [f"pr ownership alert outstanding: {key}" for key in outstanding]
-        lines += [f"pr ownership unknown: {key}" for key in unknown]
+        lines += [f"pr ownership unknown: {key}" for key in unknown if key not in unreadable]
+        lines += [f"pr ownership unknown: {key}: {unreadable[key]}" for key in sorted(unreadable)]
         lines += errors
-        return lines, bool(errors)
+        return lines, bool(errors or unreadable)
 
 
 def _gh_pr(

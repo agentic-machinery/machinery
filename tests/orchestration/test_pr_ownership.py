@@ -2,6 +2,7 @@
 
 import json
 import subprocess
+import weakref
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
@@ -117,6 +118,81 @@ def find(prs, records, handoffs=None, live=is_live):
     return own.findings({REPO: prs}, records, FLEET, handoffs or {}, live)
 
 
+def test_ownership_scan_does_not_retain_closed_or_repeated_branch_history(tmp_path, monkeypatch):
+    """Even on a repeatedly used open branch, keep the last owner without retaining every payload."""
+    from lu_machinery.dispatcher import store
+    from lu_machinery.orchestration import fleet_repos
+
+    class Record(dict):
+        pass
+
+    retained = weakref.WeakValueDictionary()
+    peak = 0
+    parse = store.parse_task_record
+
+    def track(path, raw):
+        nonlocal peak
+        record = Record(parse(path, raw))
+        retained[path.name] = record
+        peak = max(peak, len(retained))
+        return record
+
+    monkeypatch.setattr(store, "tasks_dir", lambda: tmp_path)
+    monkeypatch.setattr(store, "parse_task_record", track)
+    monkeypatch.setattr(fleet_repos, "load_fleet_repos", lambda *_: FLEET)
+    prs = [{"number": 42, "headRefName": "codex/x"}, {"number": 43, "headRefName": "new", "headRefOid": HEAD},
+           {"number": 44, "headRefName": "another"}]
+    monkeypatch.setattr(pr_owner_check, "fetch_fleet_open_prs", lambda _: {REPO: prs})
+    monkeypatch.setattr(own.github_client, "run", lambda *a, **k: SimpleNamespace(
+        returncode=0, stdout=json.dumps({"message": "fix\n\nX-Agent: codex/worker"}),
+    ))
+    for i in range(100):
+        record = task(f"old-{i:02}", "codex/x" if i % 2 else f"closed-{i}", "done")
+        record["started_at"] = at(100 - i).isoformat()
+        (tmp_path / f"old-{i:02}.json").write_text(json.dumps(record))
+    (tmp_path / "worker.json").write_text(json.dumps(task("worker", "other")))
+    (tmp_path / "succ.json").write_text(json.dumps(task("succ", "elsewhere", "failed")))
+    keys, rows = own._observe({(REPO, 44): "succ"})
+    assert keys == {KEY, own.pr_key(REPO, 43), own.pr_key(REPO, 44)}
+    assert rows[KEY].last_task == "old-01" and not rows[KEY].unknown
+    assert rows[own.pr_key(REPO, 43)].unknown  # trailer names a worker without observable liveness
+    assert rows[own.pr_key(REPO, 44)].last_task == "succ"
+    assert peak <= 5  # three candidates plus the previous and current parser records
+
+    (tmp_path / "unrelated.json").write_text("{")
+    with pytest.raises(ValueError, match="unreadable task record"):
+        own._observe({})
+
+
+def test_unreadable_head_is_unknown_without_losing_other_pr_observations(tmp_path, monkeypatch):
+    from lu_machinery.dispatcher import store
+    from lu_machinery.orchestration import fleet_repos
+
+    monkeypatch.setattr(store, "tasks_dir", lambda: tmp_path / "tasks")
+    monkeypatch.setattr(fleet_repos, "load_fleet_repos", lambda *_: FLEET)
+    prs = [{"number": 42, "headRefName": "bad", "headRefOid": HEAD},
+           {"number": 44, "headRefName": "timeout", "headRefOid": "c" * 40},
+           {"number": 43, "headRefName": "good", "headRefOid": "b" * 40}]
+    monkeypatch.setattr(pr_owner_check, "fetch_fleet_open_prs", lambda _: {REPO: prs})
+
+    def read_head(args, **kwargs):
+        if args[-1].endswith(HEAD):
+            return SimpleNamespace(returncode=1, stderr="private upstream detail")
+        if args[-1].endswith("c" * 40):
+            raise subprocess.TimeoutExpired(args, 60)
+        return SimpleNamespace(returncode=0, stdout=json.dumps({"message": "no trailer"}))
+
+    monkeypatch.setattr(own.github_client, "run", read_head)
+    path = tmp_path / "state.json"
+    lines, failed = own.keeper_tick(now=at(0), path=path, service_factory=fleet(tmp_path))
+    state = own.load(path)
+    assert set(state["episodes"]) == {own.pr_key(REPO, 43)}
+    assert any(KEY in line and "head commit" in line for line in lines)
+    assert any(own.pr_key(REPO, 44) in line and "TimeoutExpired" in line for line in lines)
+    assert "private upstream detail" not in str(lines)
+    assert failed and not state["last_tick"]["ok"]  # incomplete observation cannot enable queue-exit
+
+
 def test_accepted_successor_owns_from_another_branch_while_live():
     prs = [{"number": 42, "headRefName": "codex/x", "isCrossRepository": False}]
     successor = {**task("succ", "claude/queue"), "repository": MACHINERY, "repository_id": MACHINERY, "repo": "machinery"}
@@ -171,7 +247,8 @@ def test_running_task_on_another_branch_is_not_ownerless_when_the_head_names_it(
             )
 
         monkeypatch.setattr(own.github_client, "run", read_head)
-        open_prs = own._with_head_commits(open_prs, [worker], repos, is_live)
+        open_prs, failures = own._with_head_commits(open_prs, [worker], repos, is_live)
+        assert not failures
         assert own.findings(open_prs, [worker], repos, {}, is_live) == []
 
 
