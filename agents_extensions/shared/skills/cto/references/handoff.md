@@ -113,10 +113,12 @@ a turn starts anyway, read the transfer and change nothing else:
 "$LEARN_UKRAINIAN_PYTHON" -I -m lu_machinery.fleet_comms deliveries cto-transfer --cto-receipt "$cto_receipt"
 ```
 
+- An entry in `holds`, whether `consumed` is true or false: a named check failed and this session keeps
+  running. The supervisor tries again by itself. Report the hold to the infra lane once, with the
+  delivery ID and the stages in `holds`. For a `preflight` or `shutdown` stage, the host journal has the
+  typed refusal code (`journalctl -t lu-driver`). Then go on to the line below that fits.
 - `consumed: true`: the supervisor has accepted the record and it cannot be withdrawn. End the turn.
-- `consumed: false` with an entry in `holds`: a named check failed and this session keeps running. The
-  supervisor tries again by itself. Report the hold to the infra lane once, with the delivery ID and
-  the stages in `holds`, and end the turn.
+- `consumed: false`: end the turn, unless the next line applies.
 - If this session must go back to work before the record is consumed, for example on an owner order,
   [cancel the transfer](../../thread-rollover/references/prepare.md#cancel-the-transfer). Claim mail
   again only after the cancellation succeeds.
