@@ -1303,18 +1303,20 @@ def _prepare_recovery(verb, fields, dest, cwd, environment, runner):
     return path, number, head, action, evidence, rerun_mode, require_current_head
 
 
-# Headings that open a criteria section, as issues across the fleet spell them
-# ("Acceptance criteria", "Scope and acceptance criteria", "Definition of Done (DoD)").
-_CRITERIA_HEADING_RE = re.compile(r"\b(?:acceptance|definition of done)\b", re.IGNORECASE)
-_TASK_BOX_RE = re.compile(r"\[(?P<mark>[ xX])\](?:\s+(?P<text>.*)|\Z)")
+# Headings that open a criteria section, as issues across the fleet spell them: "Acceptance (epic)",
+# "Scope and acceptance criteria", "Definition of Done (DoD)", "Done when". "After acceptance" opens none.
+_CRITERIA_HEADING_RE = re.compile(r"^(?:acceptance|dod|done when)\b|\bacceptance criteria\b|\bdefinition of done\b")
+# GitHub's own task-item rule (cmark-gfm ext_scanners.re, tasklist), matched from the start of the item's line.
+_TASK_ITEM_RE = re.compile(r"[ \t\v\f]*(?:[-+*]|[0-9]+[.)])[ \t\v\f]+\[(?P<mark>[ xX])\][ \t\v\f]+(?P<text>.*)")
 
 
 def _rendered_checklist(body):
-    """Read an issue body as GitHub renders it, from the Markdown tokens and never from source lines.
+    """Read an issue body as GitHub renders it: the Markdown parser finds the headings and list items.
 
     Returns whether it has a top-level ``## Outcome`` section, and ``(stable ID or None, text, checked)``
     for every criterion checkbox: one in a criteria section (its subsections included), or one anywhere
-    that the task lifecycle's grammar reads, or rejects, as an acceptance criterion.
+    that the task lifecycle's grammar reads, or rejects, as an acceptance criterion. When a body marks no
+    checkbox that way, its checkboxes are the only completion record it has, so each one counts.
     """
     from lu_machinery.orchestration import task_lifecycle
 
@@ -1325,27 +1327,25 @@ def _rendered_checklist(body):
             "ACCEPTANCE_CRITERIA_REFUSED: the issue body nests deeper than the Markdown parser reads, "
             "so its criteria cannot be verified."
         )
-    outcome, section_level, criteria = False, None, []
+    lines = re.split(r"\r\n?|\n", body)  # The parser's own line endings, which token.map counts.
+    outcome, section_level, boxes = False, None, []
     for index, token in enumerate(tokens):
         if token.type == "heading_open" and token.level == 0:
             title = "".join(
                 " " if child.type == "softbreak" else child.content
                 for child in tokens[index + 1].children or () if child.type not in {"html_inline", "image"}
             )
+            title = " ".join(title.split()).casefold().rstrip(" :")
             level = int(token.tag[1])
-            outcome = outcome or (level == 2 and title.strip().casefold() == "outcome")
+            outcome = outcome or (level == 2 and title == "outcome")
             if section_level is None or level <= section_level:
                 section_level = level if _CRITERIA_HEADING_RE.search(title) else None
-        elif token.type == "list_item_open" and tokens[index + 2].type == "inline":
-            box = _TASK_BOX_RE.match(tokens[index + 2].content)
-            if box is None:
-                continue
-            text = box["text"] or ""
-            line = f"- [{box['mark']}] {text}"
+        elif token.type == "list_item_open" and (box := _TASK_ITEM_RE.match(lines[token.map[0]])):
+            line = f"- [{box['mark']}] {box['text']}"
             stable = task_lifecycle._match_ac_checkbox_line(line)
-            if stable or section_level is not None or task_lifecycle._AC_LIKE_CHECKBOX_RE.match(line):
-                criteria.append((stable["id"] if stable else None, text, box["mark"] != " "))
-    return outcome, criteria
+            marked = stable or section_level is not None or task_lifecycle._AC_LIKE_CHECKBOX_RE.match(line)
+            boxes.append((bool(marked), (stable["id"] if stable else None, box["text"].strip(), box["mark"] != " ")))
+    return outcome, [box for marked, box in boxes if marked] or [box for _, box in boxes]
 
 
 def _refuse_unreadable_criteria(body, *, creating=False):
@@ -1391,7 +1391,7 @@ def _require_completed_issue_criteria(read_runner, dest, number, cwd, environmen
         raise gate.PublishBlocked(f"ISSUE_CLOSE_UNVERIFIABLE: issue #{number} body is unreadable; nothing was closed.")
 
     _, criteria = _rendered_checklist(document["body"] or "")
-    unchecked = [ac_id or text[:60] for ac_id, text, checked in criteria if not checked]
+    unchecked = [ac_id or text[:60] or "unnamed" for ac_id, text, checked in criteria if not checked]
     if unchecked:
         raise gate.PublishBlocked(
             f"ISSUE_CLOSE_OPEN_CRITERIA: issue #{number} still has unchecked criteria ({', '.join(unchecked)}); "
