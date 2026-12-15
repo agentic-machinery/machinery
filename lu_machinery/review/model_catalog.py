@@ -814,6 +814,7 @@ def validate_catalog(data: Any) -> dict[str, Any]:
     if set(risk_floor) != VALID_RISKS:
         raise ModelCatalogError(f"policy.risk_quality_floor must define exactly {sorted(VALID_RISKS)}")
     for risk, tier in risk_floor.items():
+        _require_string(tier, f"policy.risk_quality_floor.{risk}")
         if tier not in tiers:
             raise ModelCatalogError(f"policy.risk_quality_floor.{risk} references unknown tier {tier!r}")
 
@@ -1044,6 +1045,7 @@ def validate_catalog(data: Any) -> dict[str, Any]:
             rung_ranks: set[tuple[bool, int]] = set()
             rung_models: set[str] = set()
             for candidate_name in rung:
+                _require_string(candidate_name, f"review_ladders.{risk}")
                 if candidate_name not in candidates:
                     raise ModelCatalogError(f"review_ladders.{risk} references unknown candidate {candidate_name!r}")
                 if candidate_name in seen:

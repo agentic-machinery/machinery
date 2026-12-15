@@ -724,6 +724,13 @@ def test_operating_reader_reloads_and_retains_last_valid_override(
     ("name", "valid", "invalid", "field"),
     [
         ("model_catalog.yaml", "refresh_after_days: 19", "reviewed_on: 2026-11-31", "reviewed_on"),
+        ("model_catalog.yaml", "refresh_after_days: 19", "reviewed_on: [2026-11-31]", "line:1"),
+        ("model_catalog.yaml", "refresh_after_days: 19",
+         "review_ladders: {medium: [[{rol: legacy_reviewers, seat: google_bounded, field: legacy_label}]]}",
+         "review_ladders.medium"),
+        ("model_catalog.yaml", "refresh_after_days: 19", "review_ladders: {medium: [[[nested]]]}", "review_ladders.medium"),
+        ("model_catalog.yaml", "refresh_after_days: 19",
+         "policy: {risk_quality_floor: {high: [frontier]}}", "policy.risk_quality_floor.high"),
         ("agent_budgets.yaml", "deepseek: {warm_usd: 39}", "claude: {agentic_pool: {starts_on: 2026-06-31}}",
          "starts_on"),
         ("agent_budgets.yaml", "deepseek: {warm_usd: 39}", "deepseek: {warm_usd: !!int invalid}", "warm_usd"),

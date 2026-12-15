@@ -129,6 +129,17 @@ def _get_strict_yaml_loader() -> type[Any]:
     class _StrictSafeLoader(yaml.SafeLoader):
         """YAML SafeLoader that refuses duplicate mapping keys."""
 
+        def construct_sequence(self, node: yaml.SequenceNode, deep: bool = False) -> list[Any]:
+            # SafeLoader defers sequence items until after the enclosing
+            # mapping returns, so a scalar failure needs its own location.
+            try:
+                items: list[Any] = super().construct_sequence(node, deep=deep)
+                return items
+            except _YAML_SCALAR_ERRORS as exc:
+                raise yaml.constructor.ConstructorError(
+                    "while constructing a sequence", node.start_mark, str(exc), node.start_mark,
+                ) from None
+
     def _construct_unique_mapping(
         loader: yaml.SafeLoader,
         node: yaml.MappingNode,
