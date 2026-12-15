@@ -132,9 +132,11 @@ nav.pages a[aria-current="page"] {
 nav.pages a:focus-visible,
 nav.sites a:focus-visible,
 button:focus-visible,
+input:focus-visible,
 select:focus-visible,
 a:focus-visible,
-summary:focus-visible {
+summary:focus-visible,
+[tabindex]:focus-visible {
   outline: 2px solid var(--focus);
   outline-offset: 2px;
 }
@@ -1371,4 +1373,27 @@ body[data-monitor-home] .owner-waits-home .owner-waits-lead h3 { font-size: clam
   body[data-monitor-home] .owner-waits p { margin: 2px 0; font-size: 13px; }
   .brief-row { font-size: 13px; padding: 2px 0; }
   .brief-fold > details > summary { min-height: 44px; }
+}
+
+@media (forced-colors: active) {
+  :is(a, button, input, select, summary, [tabindex]):focus-visible {
+    outline: 2px solid Highlight;
+    outline-offset: 2px;
+  }
+  nav.pages a[aria-current="page"],
+  .theme-options button[aria-pressed="true"] {
+    border: 2px solid Highlight;
+  }
+  .bar > span,
+  .activity-bar {
+    forced-color-adjust: none;
+    background: Highlight;
+  }
+  .activity-bar.is-zero {
+    background: GrayText;
+  }
+  .activity-bar.is-unknown {
+    background: Canvas;
+    border: 1px dashed CanvasText;
+  }
 }

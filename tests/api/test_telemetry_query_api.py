@@ -2416,3 +2416,37 @@ def test_telemetry_titles_from_stored_planning_milestones_and_prs_withhold_priva
         assert by_tid["t-priv-iss"]["work_link"] is None
         withheld = [r for r in rows if r["project"]["status"] == "withheld"]
         assert len(withheld) == 1 and withheld[0]["work_link"] is None
+
+
+def test_approved_palette_lives_once_in_machinery_css_not_in_single_pages():
+    """Defect class (#2598 B): individual dashboards duplicate or drift from the approved light/dark colour
+    table in machinery.css, or telemetry.html references removed local token aliases (--attn-fill, --unk)."""
+    import re
+
+    from lu_machinery.common.repo_root import machinery_path
+
+    dashboards = machinery_path("api/dashboards")
+    shared_css = (dashboards / "machinery.css").read_text(encoding="utf-8")
+    for token in (
+        "#f8f7f1", "#fffefa", "#152f2b", "#506461", "#006754", "#dceee6",
+        "#963c0b", "#fce7d1", "#634a86", "#efeaf7", "#a31566",
+        "#101d20", "#18292c", "#f2f4eb", "#b3c9c8", "#82e1c4", "#1d443e",
+        "#ffc18b", "#493025", "#dbc5ff", "#39314c", "#ffe663",
+    ):
+        assert token in shared_css, f"approved colour {token} missing from machinery.css"
+
+    palette_decls = re.compile(
+        r"--(?:bg|card|fg|muted|line|ok|ok-fill|warn|warn-fill|bad|unknown|unknown-fill|link|soft|focus|attn-fill|unk|unk-fill)\s*:"
+    )
+    html_pages = sorted(dashboards.glob("*.html"))
+    assert len(html_pages) == 13
+    for page in html_pages:
+        body = page.read_text(encoding="utf-8")
+        assert '<link rel="stylesheet" href="/machinery.css">' in body, page.name
+        assert not palette_decls.search(body), f"{page.name} still duplicates shared palette tokens"
+
+    telemetry_html = (dashboards / "telemetry.html").read_text(encoding="utf-8")
+    for alias in (r"--attn-fill\b", r"--unk\b", r"--unk-fill\b"):
+        assert not re.search(alias, telemetry_html), f"telemetry.html still references removed alias {alias}"
+    for shared_token in ("var(--warn-fill)", "var(--unknown)", "var(--unknown-fill)"):
+        assert shared_token in telemetry_html, f"telemetry.html missing shared token {shared_token}"

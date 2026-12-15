@@ -790,8 +790,9 @@ def _brief_delivered(ctx: Any, readers: Any, monitor: Any, confirmed: frozenset[
                                   "number": None, "title": _clean_text(e.get("headline"), readers, max_len=110) or e["type"], "url": "/journal", "at": at})
     items.sort(key=lambda i: i.get("at") or "", reverse=True)
     sources = {"milestones_history": h_meta, "journal": j_meta}
-    comb = {**h_meta, "source": "milestones_history,journal"} if h_meta["state"] == "fresh" and j_meta["state"] == "unknown" and total_24h > 0 else _combine_brief(sources)
+    comb = _combine_brief(sources)
     return {**comb, "sources": sources, "total_24h": total_24h + journal_count if covered_repos > 0 else None,
+            "journal_24h_total": journal_count if j_meta["state"] == "fresh" else None,
             "private_24h_total": private_24h, "unreadable_repositories": unreadable, "items": items[:20], "more_url": "/projects"}
 
 
@@ -926,6 +927,7 @@ def build_brief(ctx: Any, *, now: datetime | None = None, request: Any = None) -
                  for lbl, src, url in (("Owner waits", needs, "#owner-waits"), ("Coordinators", coord_meta, "/machinery#coordinators"),
                                        ("Pull requests", pr_meta, "/pull-requests"), ("Planning", plan_meta, "/projects"), ("Limits", limits, "/subscriptions"),
                                        ("Delivered history", _map(delivered.get("sources")).get("milestones_history") or delivered, "/projects"),
+                                       ("Journal", _map(delivered.get("sources")).get("journal") or delivered, "/journal"),
                                        ("Alerts", alerts, "/machinery#alerts"), ("Telemetry", failures, "/telemetry")) if src.get("state") != "fresh"]
     untrusted.extend({"label": f"{r} repository", "source": "repository", "state": "unknown", "reason": "unreadable", "url": "/projects"}
                      for r in dict.fromkeys([*pr_unread, *(delivered.get("unreadable_repositories") or [])]))
