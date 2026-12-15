@@ -503,7 +503,8 @@ class _StatValidatedCatalogReading:
 
     def _resolve_for_pin(self, *, fresh: bool) -> tuple[int | None, dict[str, Any] | None]:
         if fresh:
-            load_model_catalog.cache_clear()
+            # load_model_catalog() stat-validates via config_cache_key and never caches errors,
+            # so a collection revalidates on disk edits without clearing the process-wide cache.
             try:
                 reading: dict[str, Any] | None = load_model_catalog()
             except Exception:  # no catalog: models are stored as recorded
@@ -622,6 +623,16 @@ class _StatValidatedCatalogReading:
                 self._epoch += 1
         return reading
 
+    def reading_for_epoch(self, epoch: int) -> dict[str, Any] | None:
+        """Return the catalog reading already validated for ``epoch``, loading once if unpopulated."""
+        pinned = self._pinned()
+        if pinned is not None:
+            return pinned[1]
+        with self._lock:
+            if self._has_value and self._epoch == epoch:
+                return self._value
+        return self()
+
     def cache_clear(self) -> None:
         with self._lock:
             self._has_value = False
@@ -662,17 +673,25 @@ def current_catalog_model_ids(catalog: Mapping[str, Any] | None) -> frozenset[st
 
 @lru_cache(maxsize=256)
 def _retired_subscription_model_for(epoch: int, value: str) -> bool:
-    del epoch
-    return bool(_RETIRED_SUBSCRIPTION_MODEL.search(value) or _RETIRED_SUBSCRIPTION_MODEL.search(model_id(value)))
+    if _RETIRED_SUBSCRIPTION_MODEL.search(value):
+        return True
+    catalog = (
+        model_catalog_reading.reading_for_epoch(epoch)
+        if isinstance(model_catalog_reading, _StatValidatedCatalogReading)
+        else model_catalog_reading()
+    )
+    return bool(_RETIRED_SUBSCRIPTION_MODEL.search(_model_id_with_catalog(value, catalog)))
 
 
 class _RetiredSubscriptionModelCache:
     """Epoch-validated cache for ``retired_subscription_model`` preserving ``cache_clear()``."""
 
     def __call__(self, value: str) -> bool:
+        if _RETIRED_SUBSCRIPTION_MODEL.search(value):
+            return True
         epoch = catalog_reading_epoch()
         if epoch is None:
-            return bool(_RETIRED_SUBSCRIPTION_MODEL.search(value) or _RETIRED_SUBSCRIPTION_MODEL.search(model_id(value)))
+            return bool(_RETIRED_SUBSCRIPTION_MODEL.search(model_id(value)))
         return _retired_subscription_model_for(epoch, value)
 
     def cache_clear(self) -> None:
@@ -687,6 +706,18 @@ def _spelling(raw: object) -> str:
     return raw.split("[", 1)[0].strip() if isinstance(raw, str) else ""
 
 
+def _model_id_with_catalog(raw: object, catalog: dict[str, Any] | None) -> str:
+    spelling = _spelling(raw)
+    if not spelling:
+        return "unknown"
+    displayed = canonical_cursor_model(spelling)
+    if displayed:
+        spelling = displayed
+    if catalog is not None and (matched := canonical_model_id(spelling, catalog)):
+        return model_label(matched)
+    return model_label(spelling)
+
+
 def model_id(raw: object) -> str:
     """The catalog id a spelling names, else the spelling itself; never a family or a guessed version.
 
@@ -695,16 +726,7 @@ def model_id(raw: object) -> str:
     the raw spelling: a harness prefix (``deepseek-direct/deepseek-v4-flash``) or a catalog id that itself
     contains a slash (``kimi-code/k3-256k``) used to die in the label grammar and be stored as ``unknown``.
     """
-    spelling = _spelling(raw)
-    if not spelling:
-        return "unknown"
-    displayed = canonical_cursor_model(spelling)
-    if displayed:
-        spelling = displayed
-    catalog = model_catalog_reading()
-    if catalog is not None and (matched := canonical_model_id(spelling, catalog)):
-        return model_label(matched)
-    return model_label(spelling)
+    return _model_id_with_catalog(raw, model_catalog_reading())
 
 
 def concrete_model(record: Mapping[str, Any]) -> str:
@@ -894,8 +916,7 @@ def _visibility_registry() -> Mapping[str, FleetRepo] | None:
         return None
 
 
-def _compute_public_data_classes() -> frozenset[str]:
-    catalog = model_catalog_reading()
+def _public_data_classes_from(catalog: Mapping[str, Any] | None) -> frozenset[str]:
     models = catalog.get("models") if isinstance(catalog, Mapping) else None
     if not isinstance(models, Mapping):
         return frozenset()
@@ -910,10 +931,18 @@ def _compute_public_data_classes() -> frozenset[str]:
     return frozenset(admitted)
 
 
+def _compute_public_data_classes() -> frozenset[str]:
+    return _public_data_classes_from(model_catalog_reading())
+
+
 @lru_cache(maxsize=8)
 def _public_data_classes_for(epoch: int) -> frozenset[str]:
-    del epoch
-    return _compute_public_data_classes()
+    catalog = (
+        model_catalog_reading.reading_for_epoch(epoch)
+        if isinstance(model_catalog_reading, _StatValidatedCatalogReading)
+        else model_catalog_reading()
+    )
+    return _public_data_classes_from(catalog)
 
 
 class _PublicDataClassesCache:
@@ -2243,14 +2272,15 @@ def refresh_fleet_readings() -> None:
 
 
 def refresh_readings() -> None:
-    """Forget every catalog reading this module, the model catalog loader and the fleet registry keep, so their next
-    use reads the files.
+    """Forget every catalog reading this module and the fleet registry keep, so their next use revalidates.
 
+    ``load_model_catalog`` keeps its own stat-validated cache (invalidated automatically when
+    ``model_catalog.yaml`` or its runtime override changes on disk, and never caching errors), so
+    clearing it here would force unrelated request paths to re-parse the catalog under contention.
     A collection calls ``refresh_fleet_readings`` and pins a fresh model-catalog reading via
     ``pinned_catalog_reading(fresh=True)`` so a failed or valid reading is never reused across
     collections and concurrent collections never clobber each other.
     """
-    load_model_catalog.cache_clear()
     model_catalog_reading.cache_clear()
     retired_subscription_model.cache_clear()
     _public_data_classes.cache_clear()
