@@ -501,6 +501,15 @@ class Decision:
         return asdict(self)
 
 
+def is_local_task(record: Mapping[str, object]) -> bool:
+    """Only a consistent main decision or a local run without placement may use the local broker."""
+    if "placement" not in record:
+        # Placement off records main. Older local records have neither field.
+        return record.get("server", MAIN) == MAIN
+    decision = record["placement"]
+    return isinstance(decision, dict) and decision.get("server") == MAIN and record.get("server") == MAIN
+
+
 def place(
     settings: PlacementSettings,
     *,
