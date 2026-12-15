@@ -70,7 +70,20 @@ WRITERS: dict[str, Writer] = {
     f"{_AUTH}::AuthorityService.claim_job": Writer(SKIP, "named job; refused when Kimi, then the generic reclaim"),
     f"{_AUTH}::AuthorityService._requeue_terminal_job": Writer(SKIP, "retry/redrive by id; a Kimi job is refused"),
     f"{_AUTH}::AuthorityService._reclaim_expired_jobs_tx": Writer(SKIP, "deadline expiry and stale-lease requeue"),
-    f"{_AUTH}::AuthorityService.claim_next_delivery": Writer(SKIP, "admitted recipient; Kimi-model request passed over"),
+    f"{_AUTH}::AuthorityService._claim_delivery_tx": Writer(
+        HELPER,
+        "claim and insert an attempt for the selected delivery",
+        {
+            f"{_AUTH}::AuthorityService.claim_next_delivery": SKIP,
+            f"{_AUTH}::AuthorityService._take_over_cto_tx": KEYED,
+        },
+    ),
+    f"{_AUTH}::AuthorityService._interrupt_delivery_tx": Writer(
+        KEYED, "reclaim the exact retired consumer or supervisor delivery and its fenced attempt"
+    ),
+    f"{_AUTH}::AuthorityService._cancel_cto_ready": Writer(
+        KEYED, "cancel only the delivery bound to the verified transfer receipt"
+    ),
     f"{_AUTH}::AuthorityService._reclaim_expired_deliveries_tx": Writer(SKIP, "delivery expiry and requeue"),
     f"{_AUTH}::AuthorityService.expire_unreadable": Writer(
         RETIRE, "#594 hygiene: expires unread rows to unregistered names, retired Kimi rows included"
@@ -79,7 +92,7 @@ WRITERS: dict[str, Writer] = {
         SKIP, "backfill a null deadline on old undelivered rows; stored Kimi deliveries are left"
     ),
     f"{_AUTH}::AuthorityService.finish_job": Writer(KEYED, "the fenced lease holder terminalizes its own job"),
-    f"{_AUTH}::AuthorityService.finish_delivery": Writer(KEYED, "the fenced lease holder terminalizes its delivery"),
+    f"{_AUTH}::AuthorityService._complete_delivery_tx": Writer(KEYED, "terminalize one fenced delivery and attempt"),
     f"{_AUTH}::AuthorityService.enqueue_discussion": Writer(ADMITTED, "participants admitted before any insert"),
     f"{_AUTH}::AuthorityService._publish_message_tx": Writer(
         ADMITTED, "admitted targets or subscribers; a historical import records terminal history rows"
@@ -111,7 +124,7 @@ WRITERS: dict[str, Writer] = {
         HELPER,
         "delivery dead letter",
         {
-            f"{_AUTH}::AuthorityService.finish_delivery": KEYED,
+            f"{_AUTH}::AuthorityService._complete_delivery_tx": KEYED,
             f"{_AUTH}::AuthorityService._reclaim_expired_deliveries_tx": SKIP,
             f"{_AUTH}::AuthorityService.expire_unreadable": RETIRE,
         },
@@ -120,9 +133,9 @@ WRITERS: dict[str, Writer] = {
         HELPER,
         "wake receipt",
         {
-            f"{_AUTH}::AuthorityService.claim_next_delivery": SKIP,
-            f"{_AUTH}::AuthorityService.record_supervisory_consumption": KEYED,
-            f"{_AUTH}::AuthorityService.finish_delivery": KEYED,
+            f"{_AUTH}::AuthorityService._claim_delivery_tx": HELPER,
+            f"{_AUTH}::AuthorityService._record_consumption_tx": KEYED,
+            f"{_AUTH}::AuthorityService._complete_delivery_tx": KEYED,
             f"{_AUTH}::AuthorityService.record_wake_receipt": KEYED,
             f"{_AUTH}::AuthorityService._publish_message_tx": ADMITTED,
         },

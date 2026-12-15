@@ -13,6 +13,7 @@ from lu_machinery import agent_identity
 from lu_machinery.ai_agent_bridge import _inbox_watch
 from tests.ai_agent_bridge.conftest import bridge_wake_dir  # noqa: F401
 from tests.helpers.product_tree import configured_roots  # noqa: F401
+from tests.orchestration.test_codex_driver_rollover_recovery import ready_packet as ready_packet
 
 pytestmark = pytest.mark.usefixtures("configured_roots", "bridge_wake_dir")
 
@@ -101,6 +102,9 @@ def test_monitor_outages_back_off_once_per_episode_before_and_after_claim(action
     held = SimpleNamespace(delivery_id="event", state="running", fence_token=7,
                            lease_owner="supervisor:source", lease_expires_at="9999-01-01T00:00:00Z")
     service, supervisor = Mock(), Mock()
+    service.cto_binding.return_value = None
+    monkeypatch.setattr("lu_machinery.fleet_comms.authority.cto_transfer_projection", lambda *_: None)
+    monkeypatch.setattr("lu_machinery.orchestration.thread_handoff.cto_protocol_enabled", lambda: False)
     supervisor.remote._lease_payload.return_value = {"generation": 1}
     # First recovery finds no claim. The next outage starts at the recheck
     # after consumption, then the same fenced delivery succeeds on recovery.
@@ -299,6 +303,7 @@ def test_held_handoff_cannot_spend_the_close_window(short_window, monkeypatch, t
                             holder=SimpleNamespace(process_id=os.getppid()))
     monkeypatch.setattr(hooks, "lease_from_environment", lambda: lease)
     monkeypatch.setattr(thread_handoff, "require_cto_predecessor", lambda *_: None)
+    monkeypatch.setattr(thread_handoff, "cto_protocol_enabled", lambda: False)
     root = tmp_path / "fleet"
     authority_service = authority.AuthorityService
     with authority.AuthorityService(root=root) as service:
@@ -341,3 +346,186 @@ def test_directed_authority_failure_keeps_original_action_without_rereading_queu
         assert _inbox_watch.consume_supervisory_event(service, supervisor, lease) is None
     assert "CTO_ROLLOVER_AUTHORITY_UNVERIFIED" in capsys.readouterr().err
     service.claim_next_delivery.assert_not_called()
+
+
+def _unbound_cto(c):
+    import json
+
+    return c.service.enqueue_supervisory_request(
+        sender="claude-cto-before", recipient=f"supervisor:{c.stream}", correlation_id="legacy",
+        idempotency_key=f"cto-handoff:{c.stream}:7:{c.receipt}",
+        body=json.dumps(dict(schema="supervisory-wake.v1", action="cto-handoff", generation=7,
+                             stream_id=c.stream, cto_receipt=c.receipt)),
+    ).delivery_ids[0]
+
+
+@pytest.mark.parametrize("action", ["cto-handoff", "restart"])
+def test_prepared_or_forged_delivery_cannot_authorize_exit(ready_packet, monkeypatch, action):
+    """Neither an exact envelope nor preparation substitutes for validated publication and preflight."""
+    from lu_machinery.fleet_comms.authority import AuthorityServiceError
+    from lu_machinery.orchestration import thread_handoff as th
+
+    c = ready_packet
+    assert c.consume() is _inbox_watch.MONITOR_NOT_CONTACTED
+    assert c.invoke(*c.detect, rc=2)["error_code"] == "CTO_ROLLOVER_DELIVERY_UNVERIFIED"
+    if action == "restart":
+        import json
+        from datetime import timedelta
+
+        from lu_machinery.fleet_comms import authority
+
+        generic, = c.service.enqueue_supervisory_request(
+            sender="fixture", recipient=f"supervisor:{c.stream}", correlation_id="ordinary", idempotency_key="ordinary",
+            body=json.dumps(dict(schema="supervisory-wake.v1", action=action, generation=7, stream_id=c.stream)),
+        ).delivery_ids
+        monkeypatch.setattr(authority, "_utc_now", lambda: th.utc_now() - timedelta(seconds=5))
+        did = c.invoke(*c.ready)["delivery_id"]
+        assert _inbox_watch.supervisory_launch_plan(c.service, c.remote, generic, c.stream) is None
+        assert c.consume(restart_preflight=lambda: False) is None
+        assert c.service.get_delivery(generic).state == "failed"
+        assert c.service.supervisory_delivery_status(generic) == "refused"
+        assert c.consume().delivery_id == did
+        return
+    for field in ("correlation_id", "idempotency_key"):
+        kw = dict(correlation_id="copy", idempotency_key="copy")
+        kw[field] = f"cto-ready-v1:{c.stream}:7:{c.receipt}"
+        with pytest.raises(AuthorityServiceError, match="RESERVED_KEY"):
+            c.service.enqueue_supervisory_request(
+                sender="claude-cto-before", recipient=f"supervisor:{c.stream}", body="{}", **kw,
+            )
+    fake = _unbound_cto(c)
+    assert c.consume() is None
+    assert c.service.supervisory_delivery_status(fake) == "refused"
+    assert _inbox_watch.supervisory_launch_plan(c.service, c.remote, fake, c.stream) is None
+    did = c.invoke(*c.ready)["delivery_id"]
+    assert c.invoke(*c.detect)["cto_receipt"] == c.receipt
+    assert c.invoke(*c.detect, "--cto-receipt", c.receipt, "--current-thread-id", "successor",
+                    rc=2)["error_code"] == "CTO_ROLLOVER_DELIVERY_UNVERIFIED"
+    assert c.consume(preflight=None) is None
+    assert c.consume(preflight=lambda *_: False) is None
+    assert c.service.get_delivery(did).attempt_count == 0
+
+    def lose_capability(*_):
+        monkeypatch.setattr(th, "cto_protocol_enabled", lambda: False)
+        return True
+
+    assert c.consume(preflight=lose_capability) is None
+    assert not c.service.cto_consumed(did)
+
+
+@pytest.mark.parametrize("stranded", [True, False])
+def test_old_key_unbound_delivery_cannot_block_ready(ready_packet, monkeypatch, stranded):
+    """An old-key collision must advance via fenced refusal, never adoption."""
+    from datetime import timedelta
+
+    from lu_machinery.fleet_comms import authority
+    from lu_machinery.orchestration import thread_handoff as th
+
+    c = ready_packet
+    fake = _unbound_cto(c)
+    if stranded:
+        held = c.service.claim_next_delivery(f"supervisor:{c.stream}", "supervisor:other")
+        assert held.delivery.delivery_id == fake
+    monkeypatch.setattr(authority, "_utc_now", lambda: th.utc_now() - timedelta(seconds=5))
+    did = c.invoke(*c.ready)["delivery_id"]
+    assert did != fake and c.consume() is None
+    assert c.service.get_delivery(fake).state == "failed"
+    if stranded:
+        assert c.service.get_delivery(fake).fence_token > held.fence_token
+    assert c.service.get_delivery(did).state == "queued"
+    assert c.consume().delivery_id == did
+
+
+@pytest.mark.parametrize("confirmed", [False, True])
+def test_g_plus_one_takes_over_unexpired_delivery(ready_packet, monkeypatch, confirmed):
+    """Only the live successor can ack, even after its next note superseded the confirmed one."""
+    from lu_machinery.fleet_comms.authority import AuthorityServiceError
+    from lu_machinery.orchestration import thread_handoff as th
+
+    c = ready_packet
+    did = c.invoke(*c.ready)["delivery_id"]
+    event = c.consume()
+    assert c.service.get_delivery(did).lease_owner == "supervisor:predecessor"
+    args = dict(worker_id="supervisor:predecessor", fence_token=event.fence_token)
+    for operation in (c.service.act_on_supervisory_delivery, c.service.refuse_supervisory_delivery):
+        with pytest.raises(AuthorityServiceError, match="DIRECTED_REQUIRED"):
+            operation(did, **args)
+    successor = c.select("codex", "successor", 8, event.successor_session_id)
+    if confirmed:
+        monkeypatch.setenv(th.CTO_ROLLOVER_RECEIPT_ENV, c.receipt)
+        assert c.invoke(*c.advance)["status"] == "resumed"
+        assert c.invoke(*c.advance, "--confirm")["status"] == "started"
+        request = c.invoke("deliveries", "cto-request", "--generation", "8", "--predecessor", "successor",
+                           "--destination", "claude", "--reason", "next")
+        c.note.update(id="C-78", statement=f"Request id: {request['request_id']}\nPredecessor thread: successor\n"
+                      "Stream generation: 8\nDestination provider: claude\n")
+        prepare = ["prepare", "--agent", "codex-epics", "--active-thread-id", "successor",
+                   "--cto-target", "claude", "--cto-note", "C-78"]
+        assert c.invoke(*prepare, rc=2)["error_code"] == "CTO_ROLLOVER_ALREADY_PENDING"
+    assert c.consume(successor) is None
+    terminal = c.service.get_delivery(did)
+    assert terminal.state == "acknowledged" and terminal.fence_token > event.fence_token
+    assert c.consume(successor) is _inbox_watch.MONITOR_NOT_CONTACTED
+    assert c.service.cto_consumed(did)
+    assert [r[0] for r in c.service.store.connection.execute(
+        "SELECT state FROM authority_delivery_attempts WHERE delivery_id=? ORDER BY fence_token", (did,),
+    )] == ["reclaimed", "acknowledged"]
+    with pytest.raises(AuthorityServiceError):
+        c.service.acknowledge_delivery(did, **args)
+    if confirmed:
+        assert c.invoke(*prepare)["request_id"] == request["request_id"]
+
+
+@pytest.mark.parametrize("proof", ["confirmed", "pending", "wrong-session", "wrong-thread"])
+def test_g_plus_two_reconciles_or_skips_unacked_handoff(ready_packet, monkeypatch, proof):
+    """Later generations can reconcile an exact started packet or hold it without wedging subsequent mail."""
+    import json
+
+    from lu_machinery.orchestration import thread_handoff as th
+    from lu_machinery.session_supervisor.remote import RemoteEpicClient, RemoteUnreachableError
+
+    def offline(*args, **kwargs):
+        raise RemoteUnreachableError("connection failure")
+
+    c = ready_packet
+    did = c.invoke(*c.ready)["delivery_id"]
+    if proof == "confirmed":
+        with monkeypatch.context() as patch:
+            patch.setattr(RemoteEpicClient, "stream", offline)
+            with pytest.raises(RemoteUnreachableError):
+                c.consume()
+        assert c.invoke("deliveries", "cto-transfer")["transfer"]["holds"] == []
+    event = c.consume()
+    confirmed = proof == "confirmed"
+    if proof != "pending":
+        c.select("codex", "successor", 8, event.successor_session_id)
+        monkeypatch.setenv(th.CTO_ROLLOVER_RECEIPT_ENV, c.receipt)
+        assert c.invoke(*c.advance)["status"] == "resumed"
+        assert c.invoke(*c.advance, "--confirm")["status"] == "started"
+        if not confirmed:
+            packet = th.load_state(c.path)
+            key = "session_id" if proof == "wrong-session" else "thread_id"
+            packet["replacement"]["cto_destination"][key] = "someone-else"
+            th.write_json_atomic(c.path, packet)
+    later = c.select("claude", "later", 9, "later-session")
+    if confirmed:
+        with monkeypatch.context() as patch:
+            patch.setattr(RemoteEpicClient, "stream", offline)
+            with pytest.raises(RemoteUnreachableError):
+                c.consume(later)
+        assert _inbox_watch.pending_supervisory_delivery(c.service, c.stream).delivery_id == did
+    assert c.consume(later) is None
+    view = c.invoke("deliveries", "cto-transfer", "--cto-receipt", c.receipt)["transfer"]
+    assert view["delivery_id"] == did
+    assert view["excluded"] is not confirmed
+    assert view["state"] == ("acknowledged" if confirmed else "running")
+    assert view["consumed"]
+    c.service.reclaim_expired_deliveries(recipient=f"supervisor:{c.stream}", now=th.utc_now().isoformat())
+    assert c.service.claim_next_delivery(f"supervisor:{c.stream}", "other") is None
+    wake, = c.service.enqueue_supervisory_request(
+        sender="fixture", recipient=f"supervisor:{c.stream}", correlation_id="wake", idempotency_key="wake",
+        body=json.dumps(dict(schema="supervisory-wake.v1", action="wake", generation=9, stream_id=c.stream)),
+    ).delivery_ids
+    assert _inbox_watch.pending_supervisory_delivery(c.service, c.stream).delivery_id == wake
+    assert c.consume(later) is None
+    assert c.service.get_delivery(wake).state == "acknowledged"

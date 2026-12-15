@@ -4054,11 +4054,6 @@
     },
     {
       "path": "lu_machinery/fleet_comms/authority.py",
-      "code": "exit-return",
-      "message": "\"bool\" is invalid as return type for \"__exit__\" that always returns False"
-    },
-    {
-      "path": "lu_machinery/fleet_comms/authority.py",
       "code": "no-any-return",
       "message": "Returning Any from function declared to return \"Row\""
     },
@@ -4081,71 +4076,6 @@
       "path": "lu_machinery/fleet_comms/authority.py",
       "code": "no-any-return",
       "message": "Returning Any from function declared to return \"Row\""
-    },
-    {
-      "path": "lu_machinery/fleet_comms/authority.py",
-      "code": "return",
-      "message": "Missing return statement"
-    },
-    {
-      "path": "lu_machinery/fleet_comms/authority.py",
-      "code": "return",
-      "message": "Missing return statement"
-    },
-    {
-      "path": "lu_machinery/fleet_comms/authority.py",
-      "code": "return",
-      "message": "Missing return statement"
-    },
-    {
-      "path": "lu_machinery/fleet_comms/authority.py",
-      "code": "return",
-      "message": "Missing return statement"
-    },
-    {
-      "path": "lu_machinery/fleet_comms/authority.py",
-      "code": "return",
-      "message": "Missing return statement"
-    },
-    {
-      "path": "lu_machinery/fleet_comms/authority.py",
-      "code": "return",
-      "message": "Missing return statement"
-    },
-    {
-      "path": "lu_machinery/fleet_comms/authority.py",
-      "code": "return",
-      "message": "Missing return statement"
-    },
-    {
-      "path": "lu_machinery/fleet_comms/authority.py",
-      "code": "return",
-      "message": "Missing return statement"
-    },
-    {
-      "path": "lu_machinery/fleet_comms/authority.py",
-      "code": "return",
-      "message": "Missing return statement"
-    },
-    {
-      "path": "lu_machinery/fleet_comms/authority.py",
-      "code": "return",
-      "message": "Missing return statement"
-    },
-    {
-      "path": "lu_machinery/fleet_comms/authority.py",
-      "code": "return",
-      "message": "Missing return statement"
-    },
-    {
-      "path": "lu_machinery/fleet_comms/authority.py",
-      "code": "return",
-      "message": "Missing return statement"
-    },
-    {
-      "path": "lu_machinery/fleet_comms/authority.py",
-      "code": "return",
-      "message": "Missing return statement"
     },
     {
       "path": "lu_machinery/fleet_comms/bottleneck_alerts.py",

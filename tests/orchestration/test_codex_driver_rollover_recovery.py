@@ -31,6 +31,12 @@ REPO = Path(__file__).resolve().parents[2]
 
 def test_directed_cto_round_trip_binds_each_provider_and_rejects_receipt_drift(tmp_path, monkeypatch, capsys):
     """Defect classes: stale CTO transfers and recovery against the wrong checkout."""
+    from lu_machinery import host_context
+    from tests.host_context.conftest import build_host_layout
+
+    layout = build_host_layout(tmp_path / "host")
+    load = host_context.load_host_context
+    monkeypatch.setattr(host_context, "load_host_context", lambda *, role="all", **kw: load(role=role, env=kw.get("env", layout.env)))
     gather_git = th.gather_git_state
     _rollover_fixture(monkeypatch)
     primary, product = tmp_path / "primary", tmp_path / "product"
@@ -540,6 +546,10 @@ def cto_predecessor(tmp_path, monkeypatch, capsys, isolated_monitor_state):
         return json.loads(output.out)
 
     layout = build_host_layout(tmp_path)
+    from lu_machinery import host_context
+
+    load = host_context.load_host_context
+    monkeypatch.setattr(host_context, "load_host_context", lambda *, role="all", **kw: load(role=role, env=kw.get("env", layout.env)))
     # Fleet writes require a physical install. Replace the fixture's source link
     # inside its disposable runtime only, preserving the release identity check.
     package, = (layout.python.parents[1] / "lib").glob("python*/site-packages/lu_machinery")
@@ -777,3 +787,288 @@ def test_delayed_acceptance_cannot_outlive_the_handoff_note(cto_predecessor, tmp
     assert case.proc.poll() is None and not (case.root / "stopped").exists()
     assert case.service.supervisory_delivery_status(did) == "live_driver_consumed"
     assert case.remote.stream(stream)["lease"]["state"] == "active"
+
+
+@pytest.fixture
+def ready_packet(tmp_path, monkeypatch, capsys):
+    """Use actual packet locks, a proven Claude owner, a Fleet store and a controlled Monitor clock."""
+    from lu_machinery.ai_agent_bridge import _inbox_watch as watch
+    from lu_machinery.fleet_comms import authority, cli
+    from tests.orchestration.test_thread_handoff import _v2_lease
+
+    gather_git = th.gather_git_state
+    _rollover_fixture(monkeypatch)
+    primary = tmp_path / "primary"
+    primary.mkdir()
+    git(primary, "init", "--template=")
+    git(primary, "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid",
+        "commit", "--allow-empty", "-m", "source")
+    stream = th.cto_rollover_stream()
+    monitor, note = {}, {}
+    monkeypatch.setattr(th, "primary_root", lambda: primary)
+    monkeypatch.setattr(th, "shared_state_root", lambda: tmp_path)
+    monkeypatch.setattr(th, "gather_git_state", gather_git)
+    monkeypatch.setattr(th, "cto_protocol_enabled", lambda: True)
+    scope = "lu-driver-claude-epics-05592eda-1b2c-4d3e-8f4a-5b6c7d8e9f01.scope"
+    cgroup = tmp_path / "cgroup"
+    cgroup.write_text(f"0::/fixture/lu.slice/lu-driver.slice/{scope}/tools\n")
+    monkeypatch.setattr(authority, "_SELF_CGROUP", cgroup)
+    monkeypatch.setattr(authority, "_utc_now", lambda: th.utc_now() - timedelta(minutes=1))
+    monkeypatch.setattr(handoff_select, "read_newest_handoff_note", lambda lane: note if lane == "cto" else None)
+    monkeypatch.setattr(RemoteEpicClient, "stream", lambda self, key, **kw: {"lease": monitor} if key == stream else {})
+    monkeypatch.setattr(session_supervisor, "codex_cto_hook_identity", lambda payload, event: "claude-cto-successor")
+    monkeypatch.setattr(th, "_default_machine_id", lambda: "machine-a")
+    monkeypatch.setattr(th, "_derive_owner_liveness_fields", lambda pid: {
+        "owner_pid": 4242, "owner_pid_started_at": 1000.0, "owner_machine_id": "machine-a",
+    })
+    monkeypatch.setenv("FLEET_COMMS_ROOT", str(tmp_path / "plane"))
+    monkeypatch.setenv("SESSION_SEAT", "cto")
+    monkeypatch.setenv("SESSION_EPIC", "epics")
+    monkeypatch.delenv("LEARN_UKRAINIAN_DISPATCH_TASK_ID", raising=False)
+    monkeypatch.delenv("LU_WRITE_BOUNDARY_BROKER", raising=False)
+
+    def select(provider, thread, generation, session_id):
+        slot, harness = th.CTO_ROLLOVER_SLOTS[provider]
+        for name, value in {
+            "ID": stream, "SESSION_ID": session_id, "LEASE_ID": f"lease-{generation}",
+            "GENERATION": str(generation), "FENCING_TOKEN": str(generation), "AGENT": provider,
+            "INSTANCE_ID": f"instance-{generation}", "HARNESS": harness,
+            "TASK_ID": f"launcher-{provider}-cto", "PROCESS_ID": "42",
+        }.items():
+            monkeypatch.setenv(f"SESSION_STREAM_{name}", value)
+        monkeypatch.setenv("LEARN_UKRAINIAN_SESSION_ID", thread)
+        monkeypatch.setenv("SESSION_HANDOFF_AGENT", slot)
+        lease = lease_from_environment()
+        monitor.update(stream_id=stream, generation=generation, lease_digest=lease_digest(lease),
+                       expires_at="2026-11-03T12:00:00Z", state="active", session_state="open",
+                       holder=dict(agent=provider, harness=harness))
+        th.write_json_atomic(tmp_path / th.default_thread_lease_path(slot), {
+            **_v2_lease(owner_thread_id=thread, generation=3, agent=slot), "state": "held",
+        })
+        return lease
+
+    def invoke(*args, rc=0):
+        result = cli.main(list(args)) if args[0] == "deliveries" else th.main(list(args))
+        output = capsys.readouterr()
+        assert result == rc, output
+        return json.loads(output.out)
+
+    source = select("claude", "before", 7, "predecessor")
+    request = invoke("deliveries", "cto-request", "--generation", "7", "--predecessor", "before",
+                     "--destination", "codex", "--reason", "explicit")
+    note.update(id="C-77", created_utc="2026-11-02T20:22:30Z",
+                statement=f"Request id: {request['request_id']}\nPredecessor thread: before\n"
+                          "Stream generation: 7\nDestination provider: codex\n")
+    prepared = invoke("prepare", "--agent", "claude-epics", "--active-thread-id", "before",
+                      "--cto-target", "codex", "--cto-note", "C-77")
+    held = th.load_state(tmp_path / th.default_thread_lease_path("claude-epics"))
+    assert held["state"] == "held" and th._same_owner_identity_confirmed(held, 42, require_proof=True)
+    identity = ["--agent", prepared["agent"], "--lineage-id", prepared["lineage_id"],
+                "--rollover-id", prepared["rollover_id"]]
+    selectors = [*identity, "--generation", str(prepared["generation"])]
+    receipt = prepared["cto_receipt"]
+    ready = ["ready-cto", *selectors, "--request-id", request["request_id"], "--cto-receipt", receipt]
+    event = watch.SupervisoryRequest("", stream, "cto-handoff", 7, receipt)
+    supervisor = SimpleNamespace(remote=RemoteEpicClient(), build_capsule=lambda **kw: None)
+
+    def consume(lease=source, preflight=lambda destination, fingerprint: (destination, fingerprint) == ("codex", receipt),
+                restart_preflight=None):
+        return watch.consume_supervisory_event(service, supervisor, lease, directed_preflight=preflight,
+                                                restart_preflight=restart_preflight)
+
+    with authority.AuthorityService() as service:
+        yield SimpleNamespace(
+            invoke=invoke, service=service, ready=ready, receipt=receipt, cancel=["cancel-cto", *selectors],
+            path=tmp_path / prepared["state_file"], monitor=monitor, source=source, note=note, stream=stream,
+            select=select, consume=consume, event=event, remote=supervisor.remote, cgroup=cgroup, scope=scope,
+            advance=["advance-cto", *identity, "--thread-id", "successor"],
+            detect=["detect", "--agent", "codex-epics", "--cto-target", "codex", "--stream", stream],
+        )
+
+
+def test_ready_binds_only_the_publishing_seats_own_driver_scope(ready_packet, monkeypatch):
+    """A missing, ambiguous or foreign process scope cannot be supplied by the environment or a retry."""
+    c = ready_packet
+    valid = c.cgroup.read_text()
+    monkeypatch.setenv("LU_DRIVER_SCOPE_UNIT", c.scope)
+    c.cgroup.unlink()
+    assert c.invoke(*c.ready, rc=2)["error_code"] == "CTO_ROLLOVER_SCOPE_UNVERIFIED"
+    for bad in ("", "0::/\n", valid * 2, valid.replace("/tools", "/extra.scope"),
+                valid.replace("lu-driver.slice", "other.slice"), valid.replace("claude", "codex"),
+                valid.replace("epics", "devops"), valid.replace("05592eda", "fake")):
+        c.cgroup.write_text(bad)
+        assert c.invoke(*c.ready, rc=2)["error_code"] == "CTO_ROLLOVER_SCOPE_UNVERIFIED"
+    assert c.invoke("deliveries", "cto-transfer")["transfer"] is None
+    c.cgroup.write_text(valid)
+    monkeypatch.setenv("LU_DRIVER_SCOPE_UNIT", "wrong.scope")
+    did = c.invoke(*c.ready)["delivery_id"]
+    c.cgroup.write_text(valid.replace("05592eda", "ffffffff"))
+    assert c.invoke(*c.ready, rc=2)["error_code"] == "CTO_ROLLOVER_SCOPE_UNVERIFIED"
+    c.cgroup.unlink()
+    view = c.invoke("deliveries", "cto-transfer", "--cto-receipt", c.receipt)["transfer"]
+    assert view["source_scope_unit"] == c.scope and view["delivery_id"] == did
+    assert c.consume().delivery_id == did
+
+
+@pytest.mark.parametrize("scenario", ["interrupted", "concurrent", "cancel-prepared"])
+def test_ready_retry_and_cancel_are_serialized(ready_packet, monkeypatch, capsys, scenario):
+    """Lost commit replies and interrupted cancellation must converge on one original delivery."""
+    from concurrent.futures import ThreadPoolExecutor
+
+    from lu_machinery.fleet_comms.authority import AuthorityService
+
+    c = ready_packet
+    if scenario == "cancel-prepared":
+        assert c.invoke(*c.cancel)["status"] == "cancelled"
+        c.invoke(*c.ready, rc=2)
+        assert c.invoke("deliveries", "cto-transfer")["transfer"] is None
+        return
+    original = AuthorityService._publish_cto_ready
+
+    def lost_reply(service, ready):
+        original(service, ready)
+        raise OSError("lost response")
+
+    if scenario == "concurrent":
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            assert list(pool.map(th.main, (c.ready, c.ready))) == [0, 0]
+        capsys.readouterr()
+    else:
+        with monkeypatch.context() as patch:
+            patch.setattr(AuthorityService, "_publish_cto_ready", lost_reply)
+            c.invoke(*c.ready, rc=2)
+    projected = c.invoke("deliveries", "cto-transfer")["transfer"]
+    assert c.invoke(*c.ready)["delivery_id"] == projected["delivery_id"]
+    assert c.invoke(*c.ready)["delivery_id"] == projected["delivery_id"]
+    assert len(c.service.store.connection.execute(
+        "SELECT * FROM comms_messages WHERE kind='supervisory-request'"
+    ).fetchall()) == 1
+    write = th.write_json_atomic
+
+    def interrupted(path, state):
+        write(path, state)
+        raise OSError("lost packet response")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(th, "write_json_atomic", interrupted)
+        c.invoke(*c.cancel, rc=2)
+    source_detect = ["detect", "--agent", "claude-epics", "--cto-target", "claude", "--stream", c.stream]
+    assert c.invoke(*source_detect, rc=2)["error_code"] == "CTO_ROLLOVER_CANCELLATION_INCOMPLETE"
+    assert c.consume() is None
+    assert not c.service.cto_consumed(projected["delivery_id"])
+    cancelled = c.invoke(*c.cancel)
+    assert cancelled == c.invoke(*c.cancel)
+    assert c.invoke(*source_detect)["cto_cancelled"] is True
+    assert c.invoke("deliveries", "cto-transfer")["transfer"] is None
+    assert c.service.get_delivery(projected["delivery_id"]).state == "failed"
+    c.invoke(*c.ready, rc=2)
+
+
+@pytest.mark.parametrize("change", ["request", "duplicate", "token", "digest", "lease", "destination",
+                                     "stale", "generation", "monitor-generation", "thread-lease", "identity", "capability"])
+def test_ready_rejects_stale_request_note_lease_or_destination(ready_packet, change, monkeypatch):
+    """Every component of the immutable binding is revalidated at publication."""
+    c = ready_packet
+    command = c.ready.copy()
+    if change == "request":
+        command.extend(["--request-id", "message_" + "e" * 32])
+    elif change == "duplicate":
+        c.note["statement"] += c.note["statement"]
+    elif change == "token":
+        c.note["statement"] += "Handoff token: keeper\n"
+    elif change == "digest":
+        c.note["statement"] += "change"
+    elif change == "lease":
+        c.monitor.update(lease_digest="e" * 64)
+    elif change == "destination":
+        packet = th.load_state(c.path)
+        packet["replacement"]["cto_transfer"].update(target_slot="claude-epics", target_harness="claude-code")
+        th.write_json_atomic(c.path, packet)
+    elif change == "stale":
+        monkeypatch.setattr(th, "utc_now", lambda: datetime(2026, 11, 12, tzinfo=UTC))
+        c.monitor.update(expires_at="2026-11-13T00:00:00Z")
+    elif change == "generation":
+        command.extend(["--generation", "7"])
+    elif change == "monitor-generation":
+        c.monitor.update(generation=8)
+    elif change == "thread-lease":
+        th.write_json_atomic(th.shared_state_root() / th.default_thread_lease_path("claude-epics"),
+                             dict(agent="claude-epics", owner_thread_id="before", generation=4, state="held"))
+    elif change == "identity":
+        monkeypatch.setenv("LEARN_UKRAINIAN_SESSION_ID", "other")
+    else:
+        monkeypatch.setattr(th, "cto_protocol_enabled", lambda: False)
+    assert c.invoke(*command, rc=2)["error_code"].startswith("CTO_ROLLOVER_")
+    assert c.invoke("deliveries", "cto-transfer")["transfer"] is None
+
+
+@pytest.mark.parametrize("cancel_first", [True, False])
+def test_cancel_before_consumption_races_acceptance_safely(ready_packet, cancel_first):
+    """Cancel during preflight restores ordinary claims. Consumption wins the opposite race."""
+    from lu_machinery.fleet_comms.authority import AuthorityStaleLeaseError
+
+    c = ready_packet
+    did = c.invoke(*c.ready)["delivery_id"]
+    worker = "claude-cto-before"
+    with pytest.raises(AuthorityStaleLeaseError):
+        c.service.claim_next_delivery("claude-cto", worker)
+    if cancel_first:
+        def cancel_during_preflight(*_):
+            assert c.invoke(*c.cancel)["status"] == "cancelled"
+            return True
+
+        assert c.consume(preflight=cancel_during_preflight) is None
+        assert not c.service.cto_consumed(did)
+        assert c.service.claim_next_delivery("claude-cto", worker).delivery.lease_owner == worker
+    else:
+        assert c.consume().delivery_id == did
+        assert c.invoke(*c.cancel, rc=2)["error_code"] == "CTO_ROLLOVER_READY_IRREVOCABLE"
+        with pytest.raises(AuthorityStaleLeaseError):
+            c.service.claim_next_delivery("claude-cto", worker)
+
+
+def test_natural_exit_requires_the_exact_released_and_closed_source(ready_packet):
+    """A missing close, expired holder or different source may not stand in for predecessor consumption."""
+    from lu_machinery.ai_agent_bridge import _inbox_watch as watch
+
+    c = ready_packet
+    did = c.invoke(*c.ready)["delivery_id"]
+    command = ["deliveries", "cto-natural-exit", did, "--cto-receipt", c.receipt]
+    for state, session in (("active", "open"), ("expired", "closed"), ("released", "rolling")):
+        c.monitor.update(state=state, session_state=session)
+        c.invoke(*command, rc=3)
+    c.monitor.update(state="released", session_state="closed", lease_digest="e" * 64)
+    c.invoke(*command, rc=3)
+    c.monitor.update(lease_digest=lease_digest(c.source))
+    assert watch.supervisory_launch_plan(c.service, c.remote, did, c.stream) is None
+    assert c.invoke(*command)["status"] == "closed-source-verified"
+    assert c.invoke(*command)["status"] == "closed-source-verified"
+    projection = c.invoke("deliveries", "cto-transfer", "--cto-receipt", c.receipt)["transfer"]
+    assert projection["natural_exit"] and projection["consumed"] and projection["fence_token"] == 1
+    assert watch.supervisory_launch_plan(c.service, c.remote, did, c.stream).delivery_id == did
+    assert not watch.wake_driver_once(c.service, c.remote, stream_id=c.stream, epic="epics", launcher=Path("unused"),
+                                      run=lambda *a, **k: pytest.fail("generic restart"))
+    assert c.invoke(*c.cancel, rc=2)["error_code"] == "CTO_ROLLOVER_READY_IRREVOCABLE"
+
+
+def test_directed_generation_is_exact(ready_packet, monkeypatch):
+    """G, G+2, another launcher session or the wrong provider cannot bind or confirm G+1."""
+    c = ready_packet
+    did = c.invoke(*c.ready)["delivery_id"]
+    event = c.consume()
+    session = event.successor_session_id
+    monkeypatch.setenv(th.CTO_ROLLOVER_RECEIPT_ENV, c.receipt)
+    for provider, generation, session_id in (("codex", 7, session), ("codex", 9, session),
+                                             ("codex", 8, "wrong"), ("claude", 8, session)):
+        wrong = c.select(provider, "successor", generation, session_id)
+        c.invoke(*c.advance, rc=2)
+        if generation == 8:
+            assert c.consume(wrong) is None
+            assert c.service.get_delivery(did).state == "running"
+    c.select("codex", "successor", 8, session)
+    assert c.invoke(*c.advance)["status"] == "resumed"
+    c.select("codex", "successor", 9, session)
+    c.invoke(*c.advance, "--confirm", rc=2)
+    c.select("codex", "successor", 8, session)
+    assert c.invoke(*c.advance, "--confirm")["status"] == "started"
+    assert c.invoke(*c.cancel, rc=2)["error_code"] == "CTO_ROLLOVER_READY_IRREVOCABLE"

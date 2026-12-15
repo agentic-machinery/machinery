@@ -763,6 +763,29 @@ def _wait_for_delivery(recipient: str, root: Path | None, timeout: float) -> dic
         sleep(min(1.0, remaining))
 
 
+def _cto_delivery(args: argparse.Namespace) -> dict[str, Any]:
+    from contextlib import closing
+
+    from lu_machinery.fleet_comms.authority import AuthorityService, cto_transfer_projection
+    from lu_machinery.orchestration.thread_handoff import cto_closed_source, cto_rollover_stream, publish_cto_request
+    from lu_machinery.session_supervisor.remote import RemoteEpicClient
+
+    if args.deliveries_command == "cto-transfer":
+        if args.cto_receipt is not None and not re.fullmatch("[a-f0-9]{64}", args.cto_receipt):
+            raise ValueError("CTO_ROLLOVER_RECEIPT_MISMATCH")
+        with closing(_open_plane_db_ro(default_plane_root())) as conn:
+            return {"transfer": cto_transfer_projection(conn, cto_rollover_stream(), receipt=args.cto_receipt)}
+    with AuthorityService() as service:
+        if args.deliveries_command == "cto-request":
+            return publish_cto_request(
+                service, predecessor=args.predecessor, destination=args.destination, generation=args.generation,
+                reason=args.reason,
+            )
+        if not cto_closed_source(service, RemoteEpicClient(), args.delivery_id, args.cto_receipt, record=True):
+            raise ValueError("CTO_ROLLOVER_CLOSED_SOURCE_UNVERIFIED")
+        return {"delivery_id": args.delivery_id, "status": "closed-source-verified"}
+
+
 def cmd_deliveries(args: argparse.Namespace) -> int:
     """Expose fenced delivery operations; read and receive return bodies to the lease holder."""
     from lu_machinery.control_plane.storage import ControlPlaneError
@@ -772,6 +795,15 @@ def cmd_deliveries(args: argparse.Namespace) -> int:
     broker = os.environ.get("LU_WRITE_BOUNDARY_BROKER")
     if broker and (args.root is not None or args.deliveries_command not in {"receive", "ack"}):
         raise FleetCommsCliError("read-only workers may only receive and ack their own deliveries without --root")
+    if args.deliveries_command in {"cto-request", "cto-transfer", "cto-natural-exit"}:
+        try:
+            result = _cto_delivery(args)
+        except (AttributeError, IndexError, KeyError, OSError, RuntimeError, TypeError, ValueError, sqlite3.Error) as exc:
+            code = str(exc) if re.fullmatch(r"CTO_ROLLOVER_[A-Z_]+", str(exc)) else "CTO_ROLLOVER_STATE_UNVERIFIED"
+            sys.stdout.write(_json_dump({"error": code, "content_included": False}))
+            return EXIT_ERROR
+        sys.stdout.write(_json_dump({**result, "content_included": False}))
+        return EXIT_OK
     if args.deliveries_command == "wait":
         payload = _wait_for_delivery(args.recipient, _authority_root(args), args.timeout)
         sys.stdout.write(_json_dump(payload))
@@ -817,6 +849,11 @@ def cmd_deliveries(args: argparse.Namespace) -> int:
                     body_artifact_id=lease.body_artifact_id,
                     content_sha256=lease.content_sha256,
                 )
+                if lease.delivery.recipient == "claude-cto":
+                    effect = service.cto_effect(lease.delivery.delivery_id, worker_id=args.worker_id,
+                                                fence_token=lease.fence_token)
+                    if effect is not None:
+                        payload["effect_sha256"] = effect
                 if args.deliveries_command == "receive":
                     body = service.read_delivery_body(
                         lease.delivery.delivery_id, worker_id=args.worker_id,
@@ -828,6 +865,10 @@ def cmd_deliveries(args: argparse.Namespace) -> int:
                         "delivery": payload, "content_included": True,
                     }))
                     return EXIT_OK
+            elif args.deliveries_command == "effect":
+                payload = {"delivery_id": args.delivery_id, "effect_sha256": service.cto_effect(
+                    args.delivery_id, worker_id=args.worker_id, fence_token=args.fence_token, digest=args.sha256,
+                )}
             elif args.deliveries_command == "consume":
                 payload = service.record_supervisory_consumption(
                     args.delivery_id, worker_id=args.worker_id,
@@ -838,10 +879,13 @@ def cmd_deliveries(args: argparse.Namespace) -> int:
                     args.delivery_id, worker_id=args.worker_id, fence_token=args.fence_token,
                 )
                 delivery = service.get_delivery(args.delivery_id)
+                effect = service.cto_effect(delivery.delivery_id, worker_id=args.worker_id,
+                                            fence_token=args.fence_token) if delivery.recipient == "claude-cto" else None
                 sys.stdout.write(_json_dump({
                     "delivery_id": delivery.delivery_id,
                     "message_id": delivery.message_id,
                     "body": body,
+                    **({"effect_sha256": effect} if effect is not None else {}),
                     "content_included": True,
                 }))
                 return EXIT_OK
@@ -905,6 +949,8 @@ def _add_deliveries_parser(sub: Any) -> None:
         "  (claim: delivery_id is present; receive: delivery is not null).\n"
         "  Read prints the body of a delivery you hold a current lease on; it refuses a stale lease.\n"
         "  Claim leases one delivery and reclaims expired leases (defaults: 300 seconds, 3 attempts).\n"
+        "  For ordinary CTO mail, reconcile effect_sha256 on receive before repeating work. Record the\n"
+        "  verified outcome with effect DELIVERY --worker-id ID --fence-token N --sha256 DIGEST before ack.\n"
         "  Consume records supervisory intent before any side effect. On replay/reconciliation,\n"
         "  inspect the external outcome before repeating an action. Ack records its verified outcome;\n"
         "  supervisory requests require consumption for the current fence. Status reads metadata.\n"
@@ -933,6 +979,34 @@ def _add_deliveries_parser(sub: Any) -> None:
         formatter_class=argparse.RawDescriptionHelpFormatter,
     )
     operations = deliveries.add_subparsers(dest="deliveries_command", required=True)
+    for name, summary in (
+        ("cto-request", "Publish a typed request for the current CTO thread and generation"),
+        ("cto-transfer", "Read the outstanding transfer or look up an exact receipt without writing"),
+        ("cto-natural-exit", "Record a proven natural predecessor exit after Monitor closes its exact lease"),
+    ):
+        operation = operations.add_parser(
+            name, help=summary, description=f"{summary}. Use only on the configured CTO host.",
+            epilog=(
+                f"Examples:\n  <project python> -I -m {_PACKAGE} deliveries cto-request "
+                "--predecessor THREAD --generation 1 --destination claude --reason routine\n"
+                f"  <project python> -I -m {_PACKAGE} deliveries cto-transfer --cto-receipt SHA256\n"
+                f"  <project python> -I -m {_PACKAGE} deliveries cto-natural-exit DELIVERY --cto-receipt SHA256\n"
+                "Outputs: JSON request ID, read-only transfer metadata, or a fenced close receipt.\n"
+                "Exit codes: 0 success, 2 usage error, 3 refused. Related: thread_handoff ready-cto."
+            ),
+            formatter_class=argparse.RawDescriptionHelpFormatter,
+        )
+        if name == "cto-request":
+            operation.add_argument("--predecessor", required=True, help="Native thread ID from SessionStart.")
+            operation.add_argument("--generation", required=True, type=int, help="Active source stream generation.")
+            operation.add_argument("--destination", required=True, choices=["claude", "codex"], help="Target provider.")
+            operation.add_argument("--reason", required=True, help="Bounded reason, e.g. routine or explicit.")
+        else:
+            if name == "cto-natural-exit":
+                operation.add_argument("delivery_id", help="Original ready delivery ID from cto-transfer.")
+            operation.add_argument("--cto-receipt", required=name == "cto-natural-exit",
+                                   help="64-character receipt. Omit on cto-transfer for the outstanding record.")
+        operation.set_defaults(func=cmd_deliveries, root=None)
     pending = operations.add_parser(
         "pending", help="Read body-free pending counts and IDs without writes or claims",
         description="Read the Fleet inbox without opening the retired broker or initializing storage.",
@@ -966,6 +1040,7 @@ def _add_deliveries_parser(sub: Any) -> None:
         ("receive", "Claim and read a reply, recovering your existing lease if present"),
         ("status", "Read one delivery's current metadata"),
         ("read", "Read the body of a delivery you hold a lease on"),
+        ("effect", "Bind an ordinary CTO outcome digest to its delivery before acknowledgment"),
         ("consume", "Record supervisory consumption before acting"),
         ("ack", "Acknowledge a delivery after verifying its outcome"),
     ):
@@ -973,10 +1048,14 @@ def _add_deliveries_parser(sub: Any) -> None:
             name, help=summary, description=f"{summary}.\n{description}", epilog=epilog,
             formatter_class=argparse.RawDescriptionHelpFormatter,
         )
-        operation.add_argument(
-            "--root", default=None,
-            help="Authority storage directory (default: FLEET_COMMS_ROOT or shared plane root; e.g. /tmp/test-plane)",
-        )
+        if name == "effect":
+            # Like the other CTO operations, bind only to the configured Fleet store.
+            operation.set_defaults(root=None)
+        else:
+            operation.add_argument(
+                "--root", default=None,
+                help="Authority storage directory (default: FLEET_COMMS_ROOT or shared plane root; e.g. /tmp/test-plane)",
+            )
         if name in {"claim", "receive"}:
             operation.add_argument(
                 "--recipient", required=True,
@@ -988,8 +1067,10 @@ def _add_deliveries_parser(sub: Any) -> None:
             operation.add_argument("delivery_id", help="Exact delivery_id returned by claim")
         if name != "status":
             operation.add_argument("--worker-id", required=True, help="Lease owner identity; reuse the claim value, e.g. seat-1")
-        if name in {"read", "consume", "ack"}:
+        if name in {"read", "consume", "ack", "effect"}:
             operation.add_argument("--fence-token", type=int, required=True, help="Positive fence_token returned by the current claim, e.g. 1")
+        if name == "effect":
+            operation.add_argument("--sha256", required=True, help="SHA-256 of the verified durable outcome.")
         if name == "consume":
             operation.add_argument("--driver-generation", required=True, help="Driver generation consuming the request, e.g. gen-1")
         if name == "ack":

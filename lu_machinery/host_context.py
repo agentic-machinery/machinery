@@ -85,6 +85,8 @@ class CTO:
     workspace: Path
     starter: Path
     config_dir: Path
+    handoff_protocol: str | None = None
+    lane_pause_file: Path | None = None
 
 
 @dataclass(frozen=True)
@@ -328,7 +330,9 @@ def _parse(raw: Any) -> HostContext:
     for key, value in _object(data["private_tools"], "private_tools").items():
         row = _object(value, "private tool", "path sha256")
         tools[key] = PrivateTool(_path(row["path"], "private tool path"), _digest(row["sha256"], "private tool sha256"))
-    cto = _object(data["cto"], "cto", "workspace starter config_dir")
+    cto = _object(data["cto"], "cto", "workspace starter config_dir", optional="handoff_protocol lane_pause_file")
+    if "handoff_protocol" in cto and cto["handoff_protocol"] != "fleet-ready-v1":
+        raise HostContextError("invalid_schema", "unsupported cto.handoff_protocol")
     return HostContext(
         state_root=_path(data["state_root"], "state_root"),
         runtime=Runtime(
@@ -340,7 +344,13 @@ def _parse(raw: Any) -> HostContext:
         products=MappingProxyType(products),
         default_product=default,
         private_tools=MappingProxyType(tools),
-        cto=CTO(*(_path(cto[key], f"cto.{key}") for key in ("workspace", "starter", "config_dir"))),
+        cto=CTO(
+            workspace=_path(cto["workspace"], "cto.workspace"),
+            starter=_path(cto["starter"], "cto.starter"),
+            config_dir=_path(cto["config_dir"], "cto.config_dir"),
+            handoff_protocol=cto.get("handoff_protocol"),
+            lane_pause_file=_path(cto["lane_pause_file"], "cto.lane_pause_file") if "lane_pause_file" in cto else None,
+        ),
         selector_file=_path(data["selector_file"], "selector_file"),
         monitor_url=_monitor_url(data["monitor_url"]),
         host=_text(data["host"], "host") if "host" in data else None,
