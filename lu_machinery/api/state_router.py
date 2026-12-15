@@ -1030,6 +1030,7 @@ def _apply_pool_pace(records: Mapping[str, Any], pool_pace: Mapping[str, Any], w
 def _pool_view(
     pool_pace: Mapping[str, Any], in_flight_by_pool: Mapping[str, int | None] | None,
     *, now: datetime | None = None, codex_accounts: Mapping[str, Any] | None = None,
+    headroom_elapsed_s: float = 0,
 ) -> dict[str, Any]:
     """Every subscription pool's verdict, actual use against target pace, resets and in-flight count.
 
@@ -1044,6 +1045,9 @@ def _pool_view(
     behind, None when the deficit, the burn or the in-flight count is unknown or zero).
     """
     snapshot = panel_values.mapping(pool_pace.get("subscriptions"))
+    headroom_thresholds = subscriptions._headroom_thresholds(
+        panel_values.mapping(snapshot.get("_pace_config")).get("unspent_headroom"),
+    )
     current_time = now or datetime.now(UTC)
     rows = {
         row.get("account"): row
@@ -1068,6 +1072,9 @@ def _pool_view(
             )
         pools[pool] = {
             **(panel_values.mapping(verdicts.get(pool)) or {"status": "unknown", "pace_reason": "no_account_row"}),
+            "unspent_headroom": subscriptions.unspent_headroom(
+                row, headroom_thresholds, now=current_time, elapsed_s=headroom_elapsed_s,
+            ),
             "used_pct": weekly.get("used_pct") if fresh and weekly.get("status") == "ok" else None,
             "session": {
                 "used_pct": session.get("used_pct") if fresh and session.get("status") == "ok" else None,
@@ -3001,7 +3008,7 @@ def _age_pool_view(served: dict[str, Any], age_s: float) -> float | None:
     flight = {pool: panel_values.mapping(row).get("in_flight") for pool, row in pools.items()}
     served["pools"] = _pool_view(
         {"pools": verdicts, "subscriptions": aged}, flight, now=now or datetime.now(UTC),
-        codex_accounts=panel_values.mapping(served.get("codex_accounts")),
+        codex_accounts=panel_values.mapping(served.get("codex_accounts")), headroom_elapsed_s=age_s,
     )
     for section in ("agents", "codex_accounts"):
         records = served.get(section)
@@ -3035,6 +3042,7 @@ def _withdrawn_pools(pools: Mapping[str, Any]) -> dict[str, Any]:
     return {
         pool: {**panel_values.mapping(row), "status": "unknown", "stale": True, "target_verdict": "unknown",
                "spend_allowed": False, "used_pct": None, "required_burn_pct_per_hour": None,
+               "unspent_headroom": subscriptions._headroom("unknown", "stale"),
                "projected_left_at_target_pct": None, "burn_pct_per_hour": None}
         for pool, row in pools.items()
     }
@@ -3399,6 +3407,13 @@ def _public_routing_budget(
             out[key] = _public_routing_budget(row[key], _depth=_depth + 1, _model_name=model_name)
         elif key in row and key in panel_values.AGENTS | {"codex:a", "codex:b"}:
             out[key] = panel_values.number(row[key])
+    if "unspent_headroom" in row:
+        headroom = panel_values.mapping(row["unspent_headroom"])
+        out["unspent_headroom"] = {
+            **panel_values.scalars(headroom, numbers=("projected_left_pct", "resets_in_s")),
+            "status": panel_values.choice(headroom.get("status"), subscriptions.HEADROOM_STATUSES, "unknown"),
+            "reason": panel_values.choice(headroom.get("reason"), subscriptions.HEADROOM_REASONS),
+        }
     if "reset_credits" in row:
         reset_credits = panel_values.mapping(row["reset_credits"])
         out["reset_credits"] = {
@@ -3440,7 +3455,8 @@ def _public_routing_budget(
     if subscription_age_s is not None:
         snapshot = row.get("subscriptions")
         out["subscriptions"] = (
-            _public_subscriptions(subscriptions.age_snapshot(snapshot, subscription_age_s))
+            _public_subscriptions(subscriptions.age_snapshot(snapshot, subscription_age_s),
+                                  routing_pools=panel_values.mapping(out.get("pools")))
             if isinstance(snapshot, dict) else None
         )
     if "covered_by" in row:

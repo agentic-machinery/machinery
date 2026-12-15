@@ -802,6 +802,83 @@ def _percent_in_range(value: Any, *, low: float = 0.0, high: float = 100.0) -> b
     return number is not None and low <= number <= high
 
 
+HEADROOM_STATUSES = frozenset({"red", "amber", "green", "runs_out", "unknown"})
+HEADROOM_REASONS = frozenset({
+    "stale", "no_reading", "no_weekly", "reset_passed", "no_pace", "runs_out_before_reset",
+    "leftover_unknown", "reset_unknown", "headroom_config_unavailable", "unspent_urgent",
+    "unspent_headroom", "on_pace",
+})
+
+
+def _headroom(status: str, reason: str, leftover: int | None = None, resets: float | None = None) -> dict[str, Any]:
+    return {"status": status, "reason": reason, "projected_left_pct": leftover, "resets_in_s": resets}
+
+
+def _projected_leftover(weekly: Mapping[str, Any], pace: Mapping[str, Any]) -> int | None:
+    used = _number(weekly.get("used_pct"))
+    if used is None or not 0 <= used <= 100:
+        left = _number(weekly.get("left_pct"))
+        if left is None or not 0 <= left <= 100:
+            return None
+        used = 100 - left
+    expected = _number(pace.get("expected_used_pct"))
+    if expected is None or not 0 < expected <= 100:
+        headroom = _number(pace.get("headroom_pct"))
+        expected = None if headroom is None else used + headroom
+    if expected is None or not 0 < expected <= 100:
+        return None
+    # Match the dashboard's original rounding before comparing to the threshold.
+    return math.floor(max(0.0, 100 - used * 100 / expected) + 0.5)
+
+
+def unspent_headroom(
+    row: Mapping[str, Any], thresholds: Mapping[str, float] | None, *, now: datetime,
+    elapsed_s: float = 0, stale_after_s: float = STALE_AFTER_S,
+) -> dict[str, Any]:
+    """The owner-facing weekly reset warning, independent of target burn for dispatch.
+
+    Elapsed time ages the countdown in a cached row. Reading freshness also
+    uses its observation timestamp, including when a caller has aged the row.
+    """
+    reading = _dict(row.get("reading"))
+    age = _number(reading.get("age_s"))
+    if reading.get("status") in {"stale", "stale_last_good"}:
+        return _headroom("unknown", "stale")
+    if reading.get("status") != "fresh" or age is None or age < 0:
+        return _headroom("unknown", "no_reading")
+    read_at = _moment(reading.get("read_at"))
+    if age > stale_after_s or (read_at is not None and (now - read_at).total_seconds() > stale_after_s):
+        return _headroom("unknown", "stale")
+    weekly = _dict(row.get("weekly"))
+    if weekly.get("status") != "ok":
+        return _headroom("unknown", "no_weekly")
+    resets = _number(weekly.get("resets_in_s"))
+    if resets is not None:
+        resets -= elapsed_s
+    elif (reset := _moment(weekly.get("resets_at"))) is not None and reset.timestamp() > 0:
+        resets = (reset - now).total_seconds()
+    if weekly.get("reset_passed") is True or (resets is not None and resets <= 0):
+        return _headroom("unknown", "reset_passed", resets=0 if weekly.get("reset_passed") is True else resets)
+    pace = _dict(row.get("pace"))
+    lasts = pace.get("lasts_to_reset")
+    if pace.get("status") != "ok" or not isinstance(lasts, bool):
+        return _headroom("unknown", "no_pace", resets=resets)
+    if not lasts:
+        return _headroom("runs_out", "runs_out_before_reset", 0, resets)
+    leftover = _projected_leftover(weekly, pace)
+    if leftover is None:
+        return _headroom("unknown", "leftover_unknown", resets=resets)
+    if resets is None:
+        return _headroom("unknown", "reset_unknown", leftover)
+    if thresholds is None:
+        return _headroom("unknown", "headroom_config_unavailable", leftover, resets)
+    if leftover < thresholds["material_leftover_pct"]:
+        return _headroom("green", "on_pace", leftover, resets)
+    if resets <= thresholds["urgent_reset_hours"] * 3600:
+        return _headroom("red", "unspent_urgent", leftover, resets)
+    return _headroom("amber", "unspent_headroom", leftover, resets)
+
+
 def _pace_row_readable(pace: Mapping[str, Any]) -> bool:
     """An ``ok`` pace row carries numeric percentages. A boolean or string is not a verdict."""
     if not _percent_in_range(pace.get("headroom_pct"), low=-100.0, high=100.0):
@@ -955,6 +1032,16 @@ def _credit_model(pool: Any, raw: Any) -> dict[str, Any]:
             "amount": amount, "unit": raw["unit"], "reading": raw["reading"], "renewal_anchor": anchor}
 
 
+def _headroom_thresholds(raw: Any) -> dict[str, float] | None:
+    if not isinstance(raw, dict) or raw.keys() != {"material_leftover_pct", "urgent_reset_hours"}:
+        return None
+    material = _number(raw["material_leftover_pct"])
+    urgent = _number(raw["urgent_reset_hours"])
+    if material is None or not 0 < material <= 100 or urgent is None or not 0 < urgent <= _MAX_WINDOW_HOURS:
+        return None
+    return {"material_leftover_pct": material, "urgent_reset_hours": urgent}
+
+
 def read_pace_config(path: Path | None = None) -> dict[str, Any]:
     """The validated pace file; :class:`PaceConfigError` for anything unreadable or invalid."""
     try:
@@ -962,7 +1049,7 @@ def read_pace_config(path: Path | None = None) -> dict[str, Any]:
     except (OSError, UnicodeDecodeError, yaml.YAMLError):
         raise PaceConfigError("pace_config_unreadable") from None
     if (not isinstance(data, dict) or data.get("schema_version") != PACE_CONFIG_SCHEMA
-            or data.keys() - {"schema_version", "subscription_pools", "credit_pools"}):
+            or data.keys() - {"schema_version", "subscription_pools", "credit_pools", "unspent_headroom"}):
         raise PaceConfigError("pace_config_invalid")
     # An absent or empty (null) section is an empty map; any other non-mapping value is invalid.
     subscriptions_raw = {} if data.get("subscription_pools") is None else data["subscription_pools"]
@@ -978,6 +1065,8 @@ def read_pace_config(path: Path | None = None) -> dict[str, Any]:
     return {
         "subscription_pools": {pool: _subscription_model(pool, raw) for pool, raw in subscriptions_raw.items()},
         "credit_pools": credit_pools,
+        # A bad display threshold withholds the warning without changing any routing model.
+        "unspent_headroom": _headroom_thresholds(data.get("unspent_headroom")),
     }
 
 

@@ -63,9 +63,12 @@ what it unblocks, who owns it and what evidence will prove the result.
   a `BLOCKED` hand-off, or the capability-failure record for a single run that qualifies under
   the review-loop policy and skill.
 - Apply OO-99 through the binding [native usage pace/reserve rule](../../../rules/model-assignment.md).
-  Read each pool's CodexBar pace line, used minus expected. A pool is short only when
-  it will not last to reset; reset credits cover a deficit. Use capacity before reset,
-  restricting only when a pool runs out before reset. Use Claude account a, then b.
+  Read the steering snapshot's `pools` line. Fill eligible red pools first, then
+  amber, and name the blocker for each red pool with no eligible work. The
+  verdict projects allowance left at the weekly reset. The dispatcher's pace
+  compares current burn with the burn required by the configured target.
+  Check pools that run out before reset for available reset credits.
+  At equal warning priority use Claude account a, then b.
   Read the count and expiry of each free reset in the steering snapshot's `free_resets` field
   or the Monitor pools table's **Free resets** column.
   Claude weeks have a fixed reset: burn each Claude account to zero by the middle of its week
@@ -99,9 +102,8 @@ same-day fix, with a short weekly summary for the owner on Sunday.
 ## Before posting
 
 - [ ] File lists from `gh pr diff --name-only <N>` run now; counts match.
-- [ ] Body timestamps come from fresh `date -u` output captured before preparing the
-      [literal draft](recipes.md#publish-orders). Backup names use `date -u` in the command creating them.
-      States and SHAs come from the API this step; model evidence names the exact model ID in use.
+- [ ] Body timestamps, states, SHAs and IDs use [live reading slots](recipes.md#render-a-cto-draft).
+  Backup names use `date -u` in the command creating them. Model evidence names the exact model ID in use.
 - [ ] A fact held in JSON is read through a JSON parser that rejects duplicate keys before it
       is stated; never through grep.
 - [ ] New tracks, priorities and claimed gates cite the governing operator order in the

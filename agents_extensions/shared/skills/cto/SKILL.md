@@ -48,8 +48,9 @@ and next action. Follow the [drain recipe](references/recipes.md#drain-ordinary-
 
 Verify every reported fact this turn with a command, file line, run ID or SHA. Label a gap
 `NOT CHECKED` with the command that would settle it. Probe a limitation before relying on it.
-Get timestamps from `date -u`. Keep [tool results small](references/recipes.md#keep-tool-results-small),
-and write message and issue bodies as [literal drafts](references/recipes.md#publish-orders).
+Keep [tool results small](references/recipes.md#keep-tool-results-small). For claims in reports,
+owner messages and handoff notes, render live
+[reading slots](references/recipes.md#render-a-cto-draft) before sending or writing.
 
 ## The owner
 
@@ -64,7 +65,8 @@ The rules call the owner the operator.
   calls for a heads-up, not a question. An owner order that conflicts with a CTO safety or
   design preference calls for one yes/no question.
 - A choice gets one recommendation in the core P6 format, never a menu of questions.
-- To send through a bot, use the CTO helper in the private operations doc, which fires the wake.
+- Send only the rendered body, and keep its evidence in private scratch. To send through a bot,
+  use the CTO helper in the private operations doc, which fires the wake.
 
 ## Decisions
 

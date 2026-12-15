@@ -379,7 +379,7 @@ controller may use any enabled participant from the fixed registry.
 dispatches: Codex 26, grok-atlas 25, Claude 22, and the remaining **22** from
 Gemini 11, OpenCode 6, GLM 4, and AGY 1. The same-day direct-runtime sample
 had Grok 1. This dated evidence justified the second pilot. These are
-not permanent routing weights and do not override current CodexBar headroom.
+not permanent routing weights and do not override current Monitor pool verdicts.
 
 **Exact contract (#6027, #6043, #6078, #6130, #6158, #6249):**
 

@@ -188,6 +188,7 @@ def test_home_hides_stale_subscription_quota_and_api_balances():
 const row = {account: 'Codex a', reading: {status: 'fresh', age_s: 60, read_at: '2026-11-12T00:00:00Z'},
   weekly: {status: 'ok', left_pct: 70, resets_at: '2099-01-02T03:04:00Z'},
   pace: {status: 'ok', state: 'reserve', headroom_pct: 18, lasts_to_reset: true},
+  unspent_headroom: {status: 'amber', projected_left_pct: 38, resets_in_s: 4 * 86400},
   session: {status: 'ok', left_pct: 61, resets_at: '2099-01-02T03:04:00Z'},
   extra_windows: [{label: 'Extra', status: 'ok', left_pct: 84}], breakdown: [{label: 'Used', value: '91 units'}],
   credits: {status: 'ok', balance: 37.2}, plan: {name: 'Fixture plan'},
@@ -198,9 +199,9 @@ const render = (reading, reset_credits = {status: 'stale', reason_code: 'reset_o
 assert.match(render(row.reading), /70%/);
 assert.match(render(row.reading, {status: 'ok', available_count: 1, expires_at: ['2099-02-04T00:00:00Z']}),
   /1 · expires 2099-02-04T00:00:00Z/);
-const chips = reading => renderChips({usage: {stale_after_s: 900,
-  providers: [{accounts: [{...row, reading}]}]}});
-assert.match(chips(row.reading), /<b>1<\/b> pool unspent headroom/);
+const chips = (reading, headroom) => renderChips({usage: {stale_after_s: 900,
+  providers: [{accounts: [{...row, reading, unspent_headroom: headroom}]}]}});
+assert.match(chips(row.reading, row.unspent_headroom), /<b>1<\/b> pool unspent headroom/);
 for (const reading of [{...row.reading, age_s: 1800}, {...row.reading, status: 'stale'},
     {...row.reading, status: 'unknown'}, {...row.reading, age_s: null}]) {
   const html = render(reading);
@@ -208,8 +209,8 @@ for (const reading of [{...row.reading, age_s: 1800}, {...row.reading, status: '
   assert.doesNotMatch(html, /2099-02-03|2099-02-04/);
   assert.doesNotMatch(html, /70%|61%|84%|91 units|37\.2|2099-01-02|18 pp|lasts to reset|unspent headroom/);
   assert.match(html, /plan · renewal unknown/);
-  assert.match(chips(reading), /<b>0<\/b> pools unspent headroom \(1 unknown\)/);
-  assert.doesNotMatch(chips(reading), /chip bad/);
+  assert.match(chips(reading, {status: 'unknown'}), /<b>0<\/b> pools unspent headroom \(1 unknown\)/);
+  assert.doesNotMatch(chips(reading, {status: 'unknown'}), /chip bad/);
 }
 const noReader = renderUsage({stale_after_s: 900, providers: [{provider: 'agy', label: 'AGY', accounts: [row]}], sources: {}},
   null, {state: 'ok', accounts: [{account: 'Claude a', logged_in: true}]});
@@ -541,14 +542,14 @@ def test_at_risk_chip_counts_fresh_run_outs_and_names_unknowns():
         + r"""
 const runsOut = {reading: {status: 'fresh', age_s: 30, read_at: '2026-11-13T00:00:00Z'},
   weekly: {status: 'ok', used_pct: 80, left_pct: 20, resets_in_s: 2 * 86400},
-  pace: {status: 'ok', expected_used_pct: 70, lasts_to_reset: false}};
+  unspent_headroom: {status: 'runs_out'}};
 const redHeadroom = {reading: {status: 'fresh', age_s: 30, read_at: '2026-11-13T00:00:00Z'},
   weekly: {status: 'ok', used_pct: 50, left_pct: 50, resets_in_s: 2 * 86400},
-  pace: {status: 'ok', expected_used_pct: 70, lasts_to_reset: true}};
+  unspent_headroom: {status: 'red'}};
 const unread = {reading: {status: 'unknown', age_s: null, reason_code: 'provider_error'}, pace: {status: 'unknown'}};
 const onPace = {reading: {status: 'fresh', age_s: 30, read_at: '2026-11-13T00:00:00Z'},
   weekly: {status: 'ok', used_pct: 66, left_pct: 34, resets_in_s: 2 * 86400},
-  pace: {status: 'ok', expected_used_pct: 70, lasts_to_reset: true}};
+  unspent_headroom: {status: 'green'}};
 const chipOf = (...accounts) => renderChips({usage: {stale_after_s: 900, providers: [{accounts}]}});
 const mixed = chipOf(runsOut, runsOut, unread);
 assert.match(mixed, /<b>0<\/b> pools unspent headroom \(1 unknown\)/);
@@ -557,7 +558,7 @@ assert.match(mixed, /class="chip warn"/);
 assert.doesNotMatch(mixed, /class="chip bad"/);
 assert.doesNotMatch(mixed, /\?/);
 const urgent = chipOf(redHeadroom, runsOut);
-assert.match(urgent, /class="chip bad"[^>]*><b>1<\/b> pool unspent headroom \(≤ 3d to reset\)/);
+assert.match(urgent, /class="chip bad"[^>]*><b>1<\/b> pool unspent headroom \(1 urgent\)/);
 assert.match(urgent, /class="chip warn"[^>]*><b>1<\/b> account runs out before reset/);
 const none = chipOf(onPace, unread);
 assert.match(none, /<b>0<\/b> pools unspent headroom \(1 unknown\)/);
@@ -594,24 +595,27 @@ const subs = {
   providers: [{
     provider: 'test',
     accounts: [
-      // RED: projected leftover = round(100 - 45*100/50) = 10% (>= 10%) and resets in exactly 3 days (<= 3d)
+      // The served color and projection take precedence over the underlying meter fields.
       {account: 'Pool Red', reading: fresh,
-        weekly: {status: 'ok', used_pct: 45, left_pct: 55, resets_in_s: 3 * 86400},
+        unspent_headroom: {status: 'red', projected_left_pct: 10, resets_in_s: 3 * 86400},
+        weekly: {status: 'ok', used_pct: 49, left_pct: 51, resets_in_s: 3 * 86400},
         pace: {status: 'ok', expected_used_pct: 50, lasts_to_reset: true}},
-      // AMBER: projected leftover = 10% (>= 10%) and resets in 3d + 1s (> 3d)
       {account: 'Pool Amber', reading: fresh,
+        unspent_headroom: {status: 'amber', projected_left_pct: 10, resets_in_s: 3 * 86400 + 1},
         weekly: {status: 'ok', used_pct: 45, left_pct: 55, resets_in_s: 3 * 86400 + 1},
         pace: {status: 'ok', expected_used_pct: 50, lasts_to_reset: true}},
-      // GREEN: projected leftover = round(100 - 45.5*100/50) = 9% (< 10%) and lasts to reset
       {account: 'Pool Green', reading: fresh,
+        unspent_headroom: {status: 'green', projected_left_pct: 9, resets_in_s: 86400},
         weekly: {status: 'ok', used_pct: 45.5, left_pct: 54.5, resets_in_s: 1 * 86400},
         pace: {status: 'ok', expected_used_pct: 50, lasts_to_reset: true}},
       // RUNS OUT: lasts_to_reset=false -> AMBER text only (no red, no headroom pill)
       {account: 'Pool RunsOut', reading: fresh,
+        unspent_headroom: {status: 'runs_out'},
         weekly: {status: 'ok', used_pct: 83, left_pct: 17, resets_in_s: 1 * 86400},
         pace: {status: 'ok', expected_used_pct: 70, lasts_to_reset: false, runs_out_at: '2030-01-10T12:00:00Z'}},
       // UNKNOWN (stale): never green
       {account: 'Pool Stale', reading: stale,
+        unspent_headroom: {status: 'unknown'},
         weekly: {status: 'ok', used_pct: 49, left_pct: 51, resets_in_s: 2 * 86400},
         pace: {status: 'ok', expected_used_pct: 50, lasts_to_reset: true}},
       // UNKNOWN (missing reading / too early in window): never green
@@ -619,6 +623,7 @@ const subs = {
         weekly: {status: 'unknown'}, pace: {status: 'unknown'}},
       // UNKNOWN (passed reset): never green
       {account: 'Pool Passed', reading: fresh,
+        unspent_headroom: {status: 'unknown'},
         weekly: {status: 'ok', used_pct: 49, left_pct: 51, resets_in_s: -60, reset_passed: true},
         pace: {status: 'ok', expected_used_pct: 50, lasts_to_reset: true}},
     ],
@@ -627,9 +632,8 @@ const subs = {
 const logins = {state: 'ok', accounts: []};
 const capHtml = renderCapacitySummary(subs, logins, now);
 assert.equal(/deficit/i.test(capHtml), false, 'overview must not use deficit wording');
-assert.match(capHtml, /≥ 10% projected left at reset/);
-assert.match(capHtml, /1<\/b> unspent headroom \(≤ 3d\)/);
-assert.match(capHtml, /1<\/b> unspent headroom \(&gt; 3d\)/);
+assert.match(capHtml, /<span class="bad"><b>1<\/b> urgent unspent headroom<\/span>/);
+assert.match(capHtml, /<span class="warn"><b>1<\/b> unspent headroom<\/span>/);
 assert.match(capHtml, /1<\/b> on pace to spend/);
 assert.match(capHtml, /<span class="warn"><b>1<\/b> run out before reset<\/span>/);
 assert.match(capHtml, /3<\/b> unknown \/ stale/);
@@ -1668,6 +1672,8 @@ const mixedBudget = {
     // F2: fresh Codex b with active bound drain plan yielding behind_target despite weekly run-out projection.
     'codex:b': {
       status: 'cool', stale: false, pace_reason: 'behind_target', used_pct: 36, target_used_pct: 31.4, in_flight: 2,
+      unspent_headroom: {status: 'runs_out'},
+      burn_pct_per_hour: 0.3, required_burn_pct_per_hour: 0.6,
       target_reason: 'plan',
       reset_credits: {status: 'ok', available_count: 1, expires_at: ['2030-01-09T00:00:00Z']},
     },
@@ -1692,6 +1698,7 @@ assert.ok(freshCodexB, 'expected Codex b row');
 assert.match(freshCodexB, /target 31% used/);
 assert.match(freshCodexB, /runs out 2030-01-03 12:00Z/);
 assert.match(freshCodexB, /behind target/);
+assert.match(freshCodexB, /current 0\.30 pp\/h · required 0\.60 pp\/h/);
 assert.match(freshCodexB, /2030-01-09T00:00:00Z/);
 
 // Burn Plan fallback (when subscriptions snapshot is unavailable) also withholds individually stale pool's in-flight and expiry.
@@ -1703,3 +1710,21 @@ assert.match(fallbackCodexA, /hidden \(stale reading\)/);
 assert.doesNotMatch(fallbackCodexA, /2030-01-02T12:00:00Z/);
 """
     )
+
+
+def test_ai_accounts_withholds_warning_when_weekly_quota_is_withheld():
+    """Defect class: AI Accounts warns about expiring allowance for an ended account whose quota is withheld."""
+    _node(_DOM + _machinery_js_prelude()
+          + _page_script("ai-accounts.html", until="\nasync function load")
+          + r"""
+const warning = {status: 'red', projected_left_pct: 35, resets_in_s: 7200};
+const weekly = {window: 'Weekly', quota_left_pct: {value: 42, source: 'provider', age_s: 30}};
+render({credit_pools: [], subscriptions: [
+  {account: 'Ended account', unspent_headroom: warning,
+    windows: [{...weekly, quota_left_pct: {value: null, source: 'unknown', age_s: null}}]},
+  {account: 'Current account', unspent_headroom: warning, windows: [weekly]},
+]});
+const rows = [...quotas.innerHTML.matchAll(/<tr\b[^>]*>([\s\S]*?)<\/tr>/g)].map(match => match[1]);
+assert.doesNotMatch(rows.find(row => row.includes('Ended account')), /headroom-pill/);
+assert.match(rows.find(row => row.includes('Current account')), /headroom-pill">RED<\/span>35%/);
+""")

@@ -34,6 +34,7 @@ from lu_machinery.api import (
     orient_steering,
     planning,
     state_helpers,
+    subscriptions,
     telemetry_router,
 )
 from lu_machinery.api.monitor_context import fixture_context
@@ -139,6 +140,82 @@ def test_steering_freshness_coverage_and_ready_now_gaps(tmp_path, monkeypatch, c
         read_stored=lambda wake=True: (claims, 0.0), read=lambda: (claims, 0.0)))
     assert planning._workers(ctx, {}, cache_only=True) is None
     assert planning._workers(ctx, {}) is None
+
+
+def test_steering_lists_unspent_warnings_first_with_their_pool_worker_count(tmp_path, monkeypatch):
+    """Defect class: warnings are buried in catalog order or live work is counted against the wrong account."""
+    ctx = fixture_context(tmp_path)
+    reset = 3 * 86400
+
+    def account(name, used, seconds, *, status="fresh"):
+        return {
+            "account": name, "reading": {"status": status, "age_s": 0},
+            "weekly": {"status": "ok", "used_pct": used, "resets_in_s": seconds},
+            "pace": {"status": "ok", "lasts_to_reset": True, "expected_used_pct": 50},
+        }
+
+    accounts = [account("Claude a", 40, reset + 3600), account("Claude b", 49, reset - 3600),
+                account("Codex a", 35, reset - 3600), account("Codex b", 35, reset, status="stale"),
+                account("AGY Gemini", 35, reset - 3601)]
+    monkeypatch.setattr(subscriptions, "subscriptions_snapshot", lambda **_: {"providers": [{"accounts": accounts}]})
+    monkeypatch.setattr(subscriptions, "agy_accounts_configured", lambda: False)
+    monkeypatch.setattr(model_stats_router, "stored_planning", lambda *_args, **_kw: {"issues": _issues()})
+    active = {"live_by_server": {"local": 3}, "tasks": [
+        {"agent": "codex", "codex_account": "sub"}, {"agent": "claude", "claude_account": "a"},
+        {"agent": "agy", "agy_account": "a", "model": "gemini-4-neon-high"},
+    ]}
+    monkeypatch.setattr(delegate_router, "active_snapshot", lambda *_: SimpleNamespace(
+        read_stored=lambda **_: (active, 0.1)))
+
+    packet = orient_steering.build_packet(ctx, now=_NOW)
+    rows = packet["sections"]["pools"]["pools"]
+    assert [row["pool"] for row in rows][:3] == ["agy:gemini", "codex:a", "claude:a"]
+    assert set(row["pool"] for row in rows) == set(subscriptions.active_pool_ids().values())
+    assert [(row["unspent_headroom"]["status"], row["live_workers"]) for row in rows[:3]] == [
+        ("red", 1), ("red", 1), ("amber", 1),
+    ]
+    assert next(row for row in rows if row["pool"] == "codex:b")["unspent_headroom"]["status"] == "unknown"
+    text = orient_steering.render_steering_text(packet, profile="cto", max_bytes=3000)
+    pools = text.splitlines()[2]
+    assert "codex:a=red(30% projected, 71h to reset, workers=1)" in pools
+    assert pools.index("codex:a=red") < pools.index("claude:a=amber")
+
+    active["live_by_server"] = None
+    packet = orient_steering.build_packet(ctx, now=_NOW)
+    assert packet["sections"]["pools"]["pools"][0]["live_workers"] is None
+
+
+def test_driver_digest_keeps_all_pool_warnings_at_fleet_size():
+    """Defect class: the pool line exhausts the driver SessionStart budget and hides the entire snapshot."""
+    pool_ids = ["agy:gemini:b", "claude:a", "codex:a", "claude:b", "codex:b",
+                "agy:gemini", "agy:claude_gpt", "agy:claude_gpt:b", "grok"]
+    colors = ["red", "red", "amber", "amber", "amber", "green", "runs_out", "runs_out", "unknown"]
+    pool_rows = [
+        {"pool": pool, "unspent_headroom": {"status": color, "projected_left_pct": 35},
+         "reset_hours": 70, "live_workers": n, "left_pct": 48.5,
+         "free_resets": {"count": 1, "expires_at": [_z(_NOW)]}}
+        for n, (pool, color) in enumerate(zip(pool_ids, colors, strict=True))
+    ]
+    repo_names = ["integration", "documentation", "teacher-tools", "lesson-engine", "placement",
+                  "usage-reports", "release-verification", "workspace-automation"]
+    packet = _packet(
+        pools={"state": "fresh", "observed_at": _z(_NOW), "pools": pool_rows},
+        pull_requests={"state": "fresh", "observed_at": _z(_NOW), "repositories": [
+            {"key": name, "open": 1, "ci_failing": 0, "queued": 0, "blocked": 0} for name in repo_names
+        ]},
+        planning={"state": "fresh", "observed_at": _z(_NOW), "blockers_total": 1, "private_blockers": 0,
+                  "blockers": [{"ref": "own/pub#1", "total": 2}], "ready_now": orient_steering.ready_now_state(_issues())},
+        workers={"state": "fresh", "observed_at": _z(_NOW), "live": 14, "servers": {"main": {"live": 14}}},
+    )
+    budget = orient_steering.SEAT_BYTES["driver"] - 2  # SessionStart reserves the line separator.
+    rendered = orient_steering.render_steering_text(packet, profile="driver", max_bytes=budget)
+    assert len(rendered.encode()) <= budget
+    pool_line = next(line for line in rendered.splitlines() if line.startswith("pools "))
+    assert all(f"{pool}={color}(35%/70h/{n})" in pool_line
+               for n, (pool, color) in enumerate(zip(pool_ids, colors, strict=True)))
+    assert pool_line.index("claude:a=red") < pool_line.index("codex:a=amber")
+    assert "own/pub#1 blocks 2" in rendered
+    assert all(f"{name} open=1" in rendered for name in repo_names)
 
 
 def _hook_functions(*names: str) -> str:

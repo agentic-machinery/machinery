@@ -508,7 +508,7 @@ def _resolve_local_dispatch(request: Mapping[str, Any], record: Mapping[str, Any
 
 def local_review_main(argv: Sequence[str]) -> int:
     """Run one request from the launch-bound local AGY broker in its own host process."""
-    from lu_machinery.dispatcher import ownership, store
+    from lu_machinery.dispatcher import ownership, placement, store
     from lu_machinery.telemetry import emit
 
     task, nonce, verb = argv
@@ -529,7 +529,7 @@ def local_review_main(argv: Sequence[str]) -> int:
             record = store.read(task, nonce)
             if (record is None or record.get("status") not in store.ACTIVE or record.get("settling_at")
                     or record.get("agent") != "agy" or record.get("mode") != "workspace-write"
-                    or record.get("placement")):
+                    or not placement.is_local_task(record)):
                 raise Refused("relay_review_parent_mismatch")
             emit.check_traceparent(os.environ, record)
             return _review_operation(request, record, "", local_brief=local_brief)

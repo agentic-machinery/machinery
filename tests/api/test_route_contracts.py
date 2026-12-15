@@ -484,6 +484,7 @@ const unknownForecastSubs = {
       reading: {status: 'fresh', age_s: 30, read_at: '2030-01-01T00:00:00Z'},
       weekly: {status: 'ok', left_pct: 65, resets_at: '2030-01-05T00:00:00Z'},
       pace: {status: 'ok', state: 'on_pace', lasts_to_reset: null},
+      unspent_headroom: {status: 'unknown'},
       plan: {status: 'ok'},
     }],
   }],
@@ -504,6 +505,7 @@ const knownForecastSubs = {
       ...unknownForecastSubs.providers[0].accounts[0],
       weekly: {status: 'ok', used_pct: 64, left_pct: 36, resets_at: '2030-01-05T00:00:00Z', resets_in_s: 2 * 86400},
       pace: {status: 'ok', state: 'on_pace', expected_used_pct: 66, lasts_to_reset: true},
+      unspent_headroom: {status: 'green', projected_left_pct: 3, resets_in_s: 2 * 86400},
     }],
   }],
 };

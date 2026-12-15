@@ -378,6 +378,7 @@ tests/context_canary/test_context_canary.py
 tests/control_plane/test_authority_health.py
 tests/control_plane/test_authority_health_postgres.py
 tests/control_plane/test_component_interlock.py
+tests/control_plane/test_cto_report.py
 tests/control_plane/test_storage.py
 tests/control_plane/test_storage_contract.py
 tests/curriculum/test_claude_account_route_key.py

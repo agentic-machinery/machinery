@@ -1059,13 +1059,13 @@ def _account_with_review_broker(task: str, account: str, worktree: Path | None, 
     """Keep the launcher's existing broker transport on the host while bubblewrap runs AGY."""
     from tempfile import TemporaryDirectory
 
-    from lu_machinery.dispatcher import store, write_boundary
+    from lu_machinery.dispatcher import placement, store, write_boundary
     from lu_machinery.telemetry import emit
 
     record = store.read(task, missing_ok=True)
     if (record is None or record.get("status") not in store.ACTIVE or record.get("settling_at")
             or record.get("agent") != "agy" or record.get("mode") != "workspace-write"
-            or record.get("agy_account") != account or record.get("placement") or worktree is None
+            or record.get("agy_account") != account or not placement.is_local_task(record) or worktree is None
             or record.get("worktree_path") != str(worktree) or not isinstance(nonce := record.get("run_nonce"), str)):
         raise Refused("agy_review_owner_unbound")
     emit.check_traceparent(env, record)

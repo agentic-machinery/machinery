@@ -67,9 +67,8 @@
 <script>
 "use strict";
 const {
-  HEADROOM_MATERIAL_PCT, HEADROOM_URGENT_DAYS,
   escapeHtml, toDate, utc, span, plainAge, ageSpan, table, td, text, unknown, chip,
-  readingState, windowLeft, resetsInSeconds, headroomCell, displayAgent, poolDisplayLabel, taskAccountPool, readingCell, signInCell,
+  readingState, windowLeft, resetsInSeconds, formatHeadroomCell, displayAgent, poolDisplayLabel, taskAccountPool, readingCell, signInCell,
   liveAccounts, summarizeSubscriptions, subscriptionChips,
   ciLabel, reviewLabel, prLink, projectDisplayName, projectAnchorId,
   monitorCatalogNotice, projectAccent,
@@ -239,7 +238,7 @@ function resetSummaryCell(weekly, now = Date.now()) {
 }
 
 function renderCapacitySummary(subs, logins, now = Date.now()) {
-  const summary = summarizeSubscriptions(subs, logins, now);
+  const summary = summarizeSubscriptions(subs, logins);
   const staleAfter = subs?.stale_after_s;
   const accounts = liveAccounts(subs);
   // One calm line only for a settled empty reading: a readable list and every sign-in answered and signed in.
@@ -249,8 +248,8 @@ function renderCapacitySummary(subs, logins, now = Date.now()) {
   }
   const stats = [
     `<span><b>${summary.total}</b> active pools</span>`,
-    summary.redCount ? `<span class="bad"><b>${summary.redCount}</b> unspent headroom (≤ ${HEADROOM_URGENT_DAYS}d)</span>` : "",
-    summary.amberCount ? `<span class="warn"><b>${summary.amberCount}</b> unspent headroom (&gt; ${HEADROOM_URGENT_DAYS}d)</span>` : "",
+    summary.redCount ? `<span class="bad"><b>${summary.redCount}</b> urgent unspent headroom</span>` : "",
+    summary.amberCount ? `<span class="warn"><b>${summary.amberCount}</b> unspent headroom</span>` : "",
     summary.greenCount ? `<span class="ok"><b>${summary.greenCount}</b> on pace to spend</span>` : "",
     summary.runsOut ? `<span class="warn"><b>${summary.runsOut}</b> run out before reset</span>` : "",
     summary.unknownCount ? `<span class="warn"><b>${summary.unknownCount}</b> unknown / stale</span>` : "",
@@ -261,7 +260,7 @@ function renderCapacitySummary(subs, logins, now = Date.now()) {
     const usage = fresh ? row : {};
     return [
       text(poolDisplayLabel(row.account)),
-      headroomCell(row, staleAfter, now),
+      formatHeadroomCell(row.unspent_headroom, row.pace, now),
       windowLeft(usage.weekly || {}),
       resetSummaryCell(usage.weekly || {}, now),
       signInCell(row.account, logins),
@@ -269,9 +268,7 @@ function renderCapacitySummary(subs, logins, now = Date.now()) {
     ];
   });
   const notes = [
-    `Unspent headroom threshold: ≥ ${HEADROOM_MATERIAL_PCT}% projected left at reset `
-      + `(red ≤ ${HEADROOM_URGENT_DAYS} days to reset, amber > ${HEADROOM_URGENT_DAYS} days; `
-      + "on pace to spend is green; runs out before reset is amber warning only).",
+    "Unspent headroom projects allowance left at the weekly reset. Red means reset is near, amber means more time remains, and green means on pace to spend. A run-out warning means current use would exhaust the allowance before reset.",
   ];
   if (logins === null || logins === undefined) notes.push("Sign-in state unknown: the sign-in reader did not answer.");
   else if (logins.state === "pending") notes.push("Sign-in state is refreshing…");

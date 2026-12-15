@@ -453,14 +453,15 @@ def test_routing_budget_reports_drain_plan_reset_jitter(monkeypatch, tmp_path, t
     deadline = now + timedelta(days=1)
     accounts = [
         {"account": account, "reading": {"status": "fresh", "read_at": now.isoformat(), "age_s": 0},
-         "weekly": {"status": "ok", "used_pct": 40.0, "resets_at": reset.isoformat(), "window_minutes": 10080}}
+         "weekly": {"status": "ok", "used_pct": 40.0, "resets_at": reset.isoformat(), "window_minutes": 10080},
+         "pace": {"status": "ok", "lasts_to_reset": True, "expected_used_pct": 57.1, "headroom_pct": 17.1}}
         for account in ("Claude a", "Claude b")
     ]
     snapshot = {
         "generated_at": now.isoformat(),
         "stale_after_s": 900,
         "sources": {"usage_cache": {"status": "ok"}},
-        "providers": [{"accounts": accounts}],
+        "providers": [{"provider": "claude", "accounts": accounts}],
     }
     monkeypatch.setattr(state_router.subscriptions, "subscriptions_snapshot", lambda **_kwargs: snapshot)
     path = tmp_path / "drain.json"
@@ -475,10 +476,11 @@ def test_routing_budget_reports_drain_plan_reset_jitter(monkeypatch, tmp_path, t
     else:
         monkeypatch.setenv("CTO_DRAIN_RESET_TOLERANCE_S", tolerance)
 
-    response = _routing_client(tmp_path).get("/api/state/routing-budget")
+    response = _routing_client(tmp_path).get("/api/state/routing-budget?include_subscriptions=true")
 
     assert response.status_code == 200
-    pools = response.json()["pools"]
+    payload = response.json()
+    pools = payload["pools"]
     expected_target = (deadline if reason == "plan" else reset).isoformat().replace("+00:00", "Z")
     for pool, offset in (("claude:a", 1), ("claude:b", -1)):
         row = pools[pool]
@@ -489,6 +491,12 @@ def test_routing_budget_reports_drain_plan_reset_jitter(monkeypatch, tmp_path, t
         assert row["conserve"] is (reason == "plan")
         assert row["spend_allowed"] is False
         assert row["cto_reserve_pct"] == 15
+        assert row["unspent_headroom"]["status"] == "red"
+        assert row["unspent_headroom"]["projected_left_pct"] == 30
+    served_accounts = payload["subscriptions"]["providers"][0]["accounts"]
+    assert [row["unspent_headroom"] for row in served_accounts] == [
+        pools["claude:a"]["unspent_headroom"], pools["claude:b"]["unspent_headroom"],
+    ]
 
 
 def test_refresh_due_snapshot_within_source_age_threshold_stays_fresh():

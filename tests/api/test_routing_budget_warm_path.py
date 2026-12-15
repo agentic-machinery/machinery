@@ -549,3 +549,92 @@ def test_handler_timeout_error_before_the_deadline_is_a_500_not_a_504(monkeypatc
         assert resilience.get_resilience_snapshot()["timeout_count"] == timeouts_before
 
     asyncio.run(scenario())
+
+
+def test_restored_routing_budget_first_read_does_not_reparse_catalog_after_stats_collection(monkeypatch, tmp_path):
+    """Defect class: per-collection catalog cache reset in model_stats_rows clearing load_model_catalog()
+    during startup so the first restored GET /api/state/routing-budget request re-parses model_catalog.yaml
+    on the request path."""
+    from lu_machinery.api import model_stats_rows
+    from lu_machinery.config_layer import loader as config_loader
+    from lu_machinery.review import model_catalog
+
+    override_dir = tmp_path / "config_overrides"
+    override_dir.mkdir(mode=0o700)
+    monkeypatch.setenv("LU_CONFIG_DIR", str(override_dir))
+
+    # Prime the catalog cache as Monitor import does before startup warmers run.
+    assert model_catalog.load_model_catalog() is not None
+
+    start = datetime.now(UTC)
+    generated_at = start - timedelta(seconds=60)
+    release = threading.Event()
+    refreshing = threading.Event()
+
+    def compute(**kwargs):
+        if refreshing.is_set():
+            assert release.wait(5), "the test did not release the startup refresh"
+        kwargs["task_generation"].append(state_router._tasks_content_token(kwargs["tasks_dir"]))
+        return {
+            "transport": kwargs["transport"],
+            "generated_at": state_router._isoformat_z(start if refreshing.is_set() else generated_at),
+            "agents": {
+                "codex": {
+                    "status": "cool",
+                    "eligible": True,
+                    "allowed_models": ["gpt-6.2-sol", "kimi-code/k3"],
+                },
+                "claude": {
+                    "status": "cool",
+                    "eligible": True,
+                    "allowed_models": ["claude-opus-5-5", "claude-sonnet-5-5"],
+                },
+            },
+            "recommendation": {"primary_agent_for_code": "codex"},
+            "diagnostics": {"data_age_s": 0, "stale": False, "stale_threshold_s": 900},
+        }
+
+    async def scenario():
+        url = "/api/state/routing-budget"
+        initial_app = _app(monkeypatch, tmp_path, compute)
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=initial_app), base_url="http://test") as client:
+            assert (await client.get(url)).status_code == 200
+
+        state_helpers.cache_invalidate()
+        refreshing.set()
+        app = _app(monkeypatch, tmp_path, compute)
+        warmup = state_router.schedule_state_scan_warmup(app.state.ctx)
+
+        catalog_parses = 0
+        orig_load_config = config_loader.load_config
+
+        def counted_load_config(name: str, *args, **kwargs):
+            nonlocal catalog_parses
+            if name == "model_catalog.yaml":
+                catalog_parses += 1
+            return orig_load_config(name, *args, **kwargs)
+
+        monkeypatch.setattr(config_loader, "load_config", counted_load_config)
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
+            try:
+                await asyncio.wait_for(state_router.wait_for_routing_budget_startup(app.state.ctx), timeout=2)
+                # Simulate both startup statistics collectors running before the first routing-budget request.
+                with model_stats_rows.pinned_catalog_reading(fresh=True):
+                    assert model_stats_rows.model_catalog_reading() is not None
+                model_stats_rows.refresh_readings()
+
+                response = await asyncio.wait_for(client.get(url), timeout=2)
+                assert response.status_code == 200, response.text
+                assert response.headers["X-Snapshot-Restored"] == "true"
+                assert response.headers["X-Snapshot-State"] == "fresh"
+                body = response.json()
+                assert body["generated_at"] == state_router._isoformat_z(generated_at)
+                assert body["agents"]["codex"]["allowed_models"] == ["gpt-6.2-sol"]
+                assert body["agents"]["claude"]["allowed_models"] == ["claude-opus-5-5", "claude-sonnet-5-5"]
+                assert catalog_parses == 0, f"first restored request re-parsed model_catalog.yaml {catalog_parses} times"
+            finally:
+                release.set()
+                await asyncio.to_thread(warmup.join, 5)
+                model_stats_rows.refresh_readings()
+
+    asyncio.run(scenario())

@@ -42,7 +42,7 @@
 </main>
 <script>
 "use strict";
-const {RETRY_LIMIT, escapeHtml, fetchJson, plainAge, table, td, text, utc} = Machinery;
+const {RETRY_LIMIT, escapeHtml, fetchJson, formatHeadroomCell, plainAge, table, td, text, utc} = Machinery;
 const refresh = document.getElementById("refresh-accounts");
 const status = document.getElementById("accounts-status");
 const credits = document.getElementById("credits");
@@ -80,11 +80,15 @@ function render(data) {
       figureCell(row.left, money), figureCell(row.expires_at, dateLabel, expiryNote),
     ];
   }), true);
-  quotas.innerHTML = table(["Account", "Window", "Quota left", "Resets"],
-    data.subscriptions.flatMap(row => row.windows.map(window => [
-      text(row.account), text(window.window), figureCell(window.quota_left_pct, value => numbers.format(value) + "%"),
-      figureCell(window.resets_at, dateLabel),
-    ])), true);
+  quotas.innerHTML = table(["Account", "Window", "Quota left", "Resets", "Unspent at reset"],
+    data.subscriptions.flatMap(row => row.windows.map(window => {
+      const warning = window.quota_left_pct?.value == null ? null : row.unspent_headroom;
+      return [
+        text(row.account), text(window.window), figureCell(window.quota_left_pct, value => numbers.format(value) + "%"),
+        figureCell(window.resets_at, dateLabel),
+        window.window === "Weekly" ? formatHeadroomCell(warning) : text("—", "muted"),
+      ];
+    })), true);
   const projects = data.credit_pools.filter(row => row.project_usage_24h);
   usagePanel.hidden = projects.length === 0;
   usage.innerHTML = usagePanel.hidden ? "" : table(["Account", "Requests", "Input tokens"], projects.map(row => [

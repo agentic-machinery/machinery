@@ -40,13 +40,16 @@ import pytest
 
 from lu_machinery import config_layer, host_context
 from lu_machinery.common import git_credentials
-from lu_machinery.dispatcher import agy_sandbox
+from lu_machinery.dispatcher import agy_sandbox, placement
 from lu_machinery.fleet_comms.authority import AuthorityService
 from lu_machinery.review.isolation import _resolve_fixed_system_executable
 
 
-def test_account_writer_binds_review_broker_to_the_launched_process(tmp_path, monkeypatch, capfd):
-    """Defect class: the projected author cannot reach the host broker or uses caller-supplied launch identity."""
+@pytest.mark.parametrize(("server", "owned_paths"), [
+    (placement.MAIN, []), (placement.MAIN, ["src/example.py"]), (None, ["src/example.py"]),
+])
+def test_account_writer_binds_review_broker_to_the_launched_process(tmp_path, monkeypatch, capfd, server, owned_paths):
+    """A local placement decision must not block the bound author's broker, with or without owned paths."""
     from lu_machinery.dispatcher import ownership, store, write_boundary
     from lu_machinery.telemetry import emit
 
@@ -57,8 +60,13 @@ def test_account_writer_binds_review_broker_to_the_launched_process(tmp_path, mo
     tasks.mkdir()
     scratch = tmp_path / "long-private-directory-for-host-broker" / "account-writer-scratch"
     scratch.mkdir(parents=True)
+    decision = placement.place(
+        placement.PlacementSettings(enabled=True), task_class=placement.ClassReserve("agy:workspace-write", 1, 1),
+        snapshots=dict, open_charges=lambda _: 0, quarantined=lambda _: False, now=0, server=server,
+    )
     record = {"task_id": task, "run_nonce": nonce, "agent": "agy", "mode": "workspace-write", "status": "running",
-              "agy_account": "b", "worktree_path": str(worktree), "trace_id": "b" * 32, "span_id": "c" * 16}
+              "agy_account": "b", "worktree_path": str(worktree), "trace_id": "b" * 32, "span_id": "c" * 16,
+              "server": decision.server, "placement": decision.to_record(), "owned_paths": owned_paths}
     monkeypatch.setenv("LU_TASKS_DIR", str(tasks))
     monkeypatch.setenv("LU_TASK_SCRATCH", str(scratch))
     monkeypatch.setenv(ownership.TASK_ID_ENV, task)
@@ -100,6 +108,26 @@ def test_account_writer_binds_review_broker_to_the_launched_process(tmp_path, mo
     ]) == 0
     assert capfd.readouterr().out == "host-broker-replied\n"
     assert list(scratch.iterdir()) == []
+
+
+@pytest.mark.parametrize("changes", [
+    {"server": "peer", "placement": {"server": "peer"}},
+    {"placement": {"server": "peer"}}, {"server": "peer"}, {"placement": {}}, {"placement": "main"},
+    {"placement": None}, {"server": None},
+    {"agy_account": "a"}, {"worktree_path": "different"}, {"settling_at": "now"},
+])
+def test_account_writer_refuses_nonlocal_or_unbound_owner(tmp_path, monkeypatch, changes):
+    """A local broker must never start on a peer, inconsistent placement or mismatched author binding."""
+    from lu_machinery.dispatcher import store
+
+    task = "account-writer"
+    record = {"task_id": task, "run_nonce": "a" * 32, "agent": "agy", "mode": "workspace-write", "status": "running",
+              "agy_account": "b", "worktree_path": str(tmp_path), "server": placement.MAIN,
+              "placement": placement.Decision(placement.MAIN, "--server").to_record()}
+    monkeypatch.setenv("LU_TASKS_DIR", str(tmp_path))
+    store.record_path(task).write_text(json.dumps(record | changes), encoding="utf-8")
+    with pytest.raises(agy_sandbox.Refused, match="agy_review_owner_unbound"):
+        agy_sandbox._account_with_review_broker(task, "b", tmp_path, [], [], {})
 
 
 @pytest.mark.parametrize("signum", [signal.SIGTERM, signal.SIGINT])

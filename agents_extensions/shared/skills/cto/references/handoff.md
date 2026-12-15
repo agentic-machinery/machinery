@@ -13,7 +13,7 @@ transfer. Workers keep running.
 
 1. Run a last [cycle](cycle.md) so every number is current. Check that every pool has queued work
    that will outlast the expected gap to the next session. Apply the cycle's queue step to any shortfall.
-2. Timestamp with `date -u +%Y-%m-%dT%H:%MZ`; never type a time.
+2. Put `{{utc}}` and the other live readings in the handoff template.
 3. Update the mistakes ledger ([learning](learning.md)): new entries, status changes and
    recurrence counts.
 4. Reconcile `lu-driver-state render --lane cto` and `lu-driver-state check --lane cto`.
@@ -27,10 +27,12 @@ transfer. Workers keep running.
    default Claude account to it (see the private operations doc) before the seat restarts. That
    setting is separate from the dispatch default account; both must name the same account when the
    handoff moves the seat.
-6. Add exactly one fresh `handoff_note` after the request with
-   `lu-driver-state add --lane cto --kind handoff_note`, a unique request alias, an owner and a done
-   condition. Read back the full committed item with `show`. Look up the alias before retrying an
-   uncertain write.
+6. After the request, [render the handoff](recipes.md#render-a-cto-draft) from a template with the
+   details below. Require a successful render and body extraction, and keep the evidence block in
+   private scratch. Add exactly one fresh note with `lu-driver-state add --lane cto --kind
+   handoff_note`, the rendered plain body as the entire `--statement`, a unique request alias, an
+   owner and a done condition. Read back the full committed item with `show`. Look up the alias
+   before retrying an uncertain write.
 7. Prepare the directed rollover through
    [thread-rollover](../../thread-rollover/references/prepare.md#native-cto-transfer) with that exact
    note ID and only the arguments shown there. Verify the packet receipt and keep it outside the
@@ -68,12 +70,20 @@ your session.
   owner waits. Use the render's `Owner answers` section and the
   [owner-wait projection](recipes.md#journal-and-owner-promises).
 
-Keep those four labels, with at least four distinct facts across them, at least one about active work
-and one under `Mode:` or `Parked:`. A Codex successor builds its recall check from them.
+Give `Open PRs:`, `Live workers:`, `Mode:` and `Parked:` at least four distinct facts between them,
+with at least one about active work and one under `Mode:` or `Parked:`. A Codex successor builds its
+recall check from those labels.
+
+Use a task ID and its exact nonce as the selectors for the `task_id`,
+`task_nonce` and `task_status` slots. The renderer verifies both against the
+dispatch status before writing the full nonce for the successor.
 
 Keep `.claude/epics-epic/DRIVER-STATE.md` under 4 KB (`wc -c`): only the pinned provider facts needed
 in every model call and the instruction to run `render` and `check` first. Never put a handoff block
 or tracker state there.
 
-Every line is tool-backed or says NOT CHECKED with its command. Public text follows core.md P8;
-private detail stays in the driver-state database or the private infra repository.
+The keeper's verified request supplies its token, generation and destination
+provider for the required envelope lines. Render state, time, context, PR heads
+and dispatch identities through the reading slots. If a slot is refused, resolve
+the reading before writing the note. Public briefs follow core.md P8. Keep
+private detail in the driver-state database or the private infra repository.
