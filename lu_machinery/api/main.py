@@ -143,6 +143,7 @@ from .snapshot_store import (
     resolve_collector_launch_mode,
     resolve_snapshot_mode,
     snapshot_db_path,
+    visibility_is_current,
 )
 from .state_helpers import Demand, PeriodicSnapshot, cache_get, cache_invalidate, cache_set, ctx_cache_scope
 from .state_router import router as state_router
@@ -2373,6 +2374,10 @@ class PrometheusMetricsMiddleware:
         names = parse_qs(query.decode("utf-8")).get("name[]") if query else None
         live_body = generate_latest(live_reg.restricted_registry(names) if names else live_reg)
         stored = get_snapshot_reader(self._context).read_snapshot(METRICS_LOCAL_KEY if local else METRICS_PUBLIC_KEY)
+        if stored is not None and not local:
+            stored_age = max(0.0, time.time() - stored.collected_at)
+            if not visibility_is_current(stored, stored_age):
+                stored = None
         if stored is not None:
             stored_body = _filter_prometheus_text(stored.body, names) if names else stored.body
             body = stored_body + live_body

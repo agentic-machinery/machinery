@@ -20,7 +20,6 @@ import os
 import stat
 import tempfile
 import threading
-import time
 from collections import OrderedDict
 from collections.abc import Callable, Mapping
 from concurrent.futures import Future
@@ -89,8 +88,6 @@ _ORIG_CODEX_API_CREDIT_ESTIMATE = codex_api_credit_estimate
 _ORIG_GEMINI_API_CREDIT_ESTIMATES = gemini_api_credit_estimates
 _ORIG_ITER_TASK_RECORD_STATS = prepaid_status.iter_task_record_stats
 _CREDIT_ESTIMATE_CACHE_TTL_S = 120.0
-_credit_estimate_lock = threading.Lock()
-_credit_estimate_cache: dict[tuple[str, str], tuple[float, tuple[int, int], Any]] = {}
 
 
 def _credit_tasks_stamp(tasks_dir: Path) -> tuple[int, int]:
@@ -116,20 +113,17 @@ def _cached_credit_estimate(
     fn: Callable[..., Any],
     orig: Callable[..., Any],
 ) -> Any:
-    """Cache full-archive API credit estimates for 60 s unless monkeypatched by tests."""
+    """Cache full-archive API credit estimates for 120 s via ``state_helpers`` (cleared on ``cache_invalidate``)."""
     if fn is not orig or prepaid_status.iter_task_record_stats is not _ORIG_ITER_TASK_RECORD_STATS:
         return fn(tasks_dir, now=now)
-    key = (kind, os.fspath(tasks_dir))
     stamp = _credit_tasks_stamp(tasks_dir)
-    mono = time.monotonic()
-    with _credit_estimate_lock:
-        cached = _credit_estimate_cache.get(key)
-        if cached is not None and cached[1] == stamp and (mono - cached[0]) < _CREDIT_ESTIMATE_CACHE_TTL_S:
-            return copy.deepcopy(cached[2])
-    result = fn(tasks_dir, now=now)
-    with _credit_estimate_lock:
-        _credit_estimate_cache[key] = (time.monotonic(), stamp, copy.deepcopy(result))
-    return result
+    cache_key = f"credit-estimate:{kind}:{os.fspath(tasks_dir)}:{stamp[0]}:{stamp[1]}"
+    result = state_helpers.cache_get_or_compute(
+        cache_key,
+        _CREDIT_ESTIMATE_CACHE_TTL_S,
+        lambda: fn(tasks_dir, now=now),
+    )
+    return copy.deepcopy(result)
 from .claude_account_usage import ROW_REASON_CODES, revalidated_routing_budget_fields
 from .claude_account_usage import routing_budget_fields as claude_account_routing_fields
 from .codexbar_usage import (

@@ -6,7 +6,7 @@ import copy
 from contextlib import asynccontextmanager
 from typing import Any
 
-from fastapi import APIRouter, Depends, Query
+from fastapi import APIRouter, Depends, HTTPException, Query
 from fastapi.responses import JSONResponse
 
 from lu_machinery.api import delegate_router, panel_values
@@ -15,6 +15,7 @@ from lu_machinery.api.fleet_workers_collect import WORKERS_SCHEMA
 from lu_machinery.api.fleet_workers_collect import workers_payload as workers_payload
 from lu_machinery.api.monitor_context import MonitorContext, get_ctx
 from lu_machinery.api.project_state_router import get_cached_local_document
+from lu_machinery.api.snapshot_store import is_snapshot_serve_mode
 from lu_machinery.api.state_helpers import PeriodicSnapshot
 
 # Each refresh stats every hot task record; 2 s made this informational panel
@@ -74,7 +75,14 @@ def get_workers(
     host_id: str | None = Query(default=None),
     ctx: MonitorContext = Depends(get_ctx),
 ) -> JSONResponse:
-    snapshots, age = workers_snapshot(ctx).read()
+    snap = workers_snapshot(ctx)
+    try:
+        snapshots, age = snap.read()
+    except HTTPException as exc:
+        if exc.status_code != 503 or not is_snapshot_serve_mode(ctx):
+            raise
+        snap.refresh()
+        snapshots, age = snap.read()
     payload = copy.deepcopy(snapshots.get(host_id, snapshots[""]))
     return JSONResponse(
         content=payload,

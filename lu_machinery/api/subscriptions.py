@@ -49,7 +49,6 @@ import re
 import stat
 import sys
 import threading
-import time
 from collections.abc import Callable, Mapping
 from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
@@ -59,6 +58,7 @@ import yaml
 from prometheus_client.core import GaugeMetricFamily
 
 from lu_machinery.agent_runtime.agy_accounts import agy_accounts_configured
+from lu_machinery.api import state_helpers
 from lu_machinery.common import json_depth
 from lu_machinery.common.task_store_paths import tasks_dir as default_tasks_dir
 from lu_machinery.config_layer.loader import ConfigLayerError, read_runtime_yaml
@@ -68,8 +68,6 @@ from lu_machinery.fleet.prepaid_status import CREDIT_POOL_ACCOUNTS, api_credit_c
 _ORIG_API_CREDIT_CYCLE_SPENDS = api_credit_cycle_spends
 _ORIG_ITER_TASK_RECORD_STATS = prepaid_status.iter_task_record_stats
 _CREDIT_SPEND_CACHE_TTL_S = 120.0
-_credit_spend_cache_lock = threading.Lock()
-_credit_spend_cache: dict[tuple[str, tuple[tuple[tuple[str, str], date], ...]], tuple[float, tuple[int, int], dict[tuple[str, str], tuple[float, bool]]]] = {}
 
 
 def _tasks_dir_stamp(tasks_dir: Path) -> tuple[int, int]:
@@ -100,23 +98,21 @@ def _cached_api_credit_cycle_spends(
     *,
     now: datetime,
 ) -> dict[tuple[str, str], tuple[float, bool]]:
-    """Cache full-archive credit spend scans for 60 s when the unpatched reader runs."""
+    """Cache full-archive credit spend scans for 120 s via ``state_helpers`` (cleared on ``cache_invalidate``)."""
     if (
         api_credit_cycle_spends is not _ORIG_API_CREDIT_CYCLE_SPENDS
         or prepaid_status.iter_task_record_stats is not _ORIG_ITER_TASK_RECORD_STATS
     ):
         return api_credit_cycle_spends(tasks_dir, starts, now=now)
-    cache_key = (os.fspath(tasks_dir), tuple(sorted(starts.items())))
     stamp = _tasks_dir_stamp(tasks_dir)
-    mono = time.monotonic()
-    with _credit_spend_cache_lock:
-        cached = _credit_spend_cache.get(cache_key)
-        if cached is not None and cached[1] == stamp and (mono - cached[0]) < _CREDIT_SPEND_CACHE_TTL_S:
-            return dict(cached[2])
-    result = api_credit_cycle_spends(tasks_dir, starts, now=now)
-    with _credit_spend_cache_lock:
-        _credit_spend_cache[cache_key] = (time.monotonic(), stamp, dict(result))
-    return result
+    starts_part = ",".join(f"{p}:{a}:{d.isoformat()}" for (p, a), d in sorted(starts.items()))
+    cache_key = f"credit-cycle-spends:{os.fspath(tasks_dir)}:{stamp[0]}:{stamp[1]}:{starts_part}"
+    result = state_helpers.cache_get_or_compute(
+        cache_key,
+        _CREDIT_SPEND_CACHE_TTL_S,
+        lambda: api_credit_cycle_spends(tasks_dir, starts, now=now),
+    )
+    return dict(result)
 
 from . import account_logins
 from .subscription_usage import (

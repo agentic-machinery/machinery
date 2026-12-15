@@ -49,6 +49,7 @@ from .opsec_sanitize import sanitize_text
 from .project_state_router import BodyTooLargeError, read_json_body_bounded
 from .repository_authority import _release_identity
 from .runtime_router import local_body_read_access_refusal, local_body_read_refusal_response
+from .snapshot_store import is_snapshot_serve_mode
 from .state_helpers import (
     SWR_DORMANT_READ_WAIT_S,
     PeriodicSnapshot,
@@ -829,6 +830,17 @@ async def telemetry_v1_capacity(request: Request, task_id: str | None = Query(No
                                                                        hours=hours), host_id=host_id)
 
 
+def _read_process_report_snapshot(ctx: MonitorContext) -> tuple[_ProcessReportSnapshot, float]:
+    snap = _process_report_snapshot(ctx)
+    try:
+        return snap.read()
+    except HTTPException as exc:
+        if exc.status_code != 503 or not is_snapshot_serve_mode(ctx):
+            raise
+        snap.refresh()
+        return snap.read()
+
+
 @router.get("/v1/process-report")
 async def telemetry_v1_process_report(request: Request, until: str | None = Query(None),
                                       host_id: str | None = Query(None),
@@ -837,12 +849,12 @@ async def telemetry_v1_process_report(request: Request, until: str | None = Quer
     shares and the top bottleneck. Trusted default reads use the last complete report."""
     if until is None and host_id is None and _caller(request) is telemetry_query.TRUSTED_CALLER:
         # On the event loop, read() wakes a dormant refresh without waiting for it.
-        snapshot, age = _process_report_snapshot(ctx).read()
+        snapshot, age = _read_process_report_snapshot(ctx)
         document = snapshot.report
         freshness = {**document["freshness"], "report_stale": age >= _PROCESS_REPORT_REFRESH_S}
         return JSONResponse(content={**document, "freshness": freshness}, headers=_NO_STORE)
     return await _answer(request, ctx, lambda read: process_report.build(
-        read, until=until, model_stats=lambda: _process_report_snapshot(ctx).read()[0].model_stats), host_id=host_id)
+        read, until=until, model_stats=lambda: _read_process_report_snapshot(ctx)[0].model_stats), host_id=host_id)
 
 
 # --- /api/telemetry/v1/tasks & host-configured observability links (TEL-UI-1128) ------------------------------------

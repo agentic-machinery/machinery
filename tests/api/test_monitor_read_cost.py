@@ -12,21 +12,25 @@ import os
 import subprocess
 import time
 from datetime import UTC, date, datetime
+from decimal import Decimal
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
 from fastapi.testclient import TestClient
 
-from lu_machinery.api import state_router, subscriptions
+from lu_machinery.api import state_helpers, state_router, subscriptions
 from lu_machinery.api.main import create_app
 from lu_machinery.api.monitor_context import fixture_context
 from lu_machinery.api.snapshot_store import (
     SNAPSHOT_SPECS,
     SnapshotStoreWriter,
+    compute_registry_visibility_digest,
     snapshot_db_path,
 )
 from lu_machinery.common import task_store_paths
+from lu_machinery.fleet import prepaid_status
 from lu_machinery.orchestration import task_record_store
 
 _PAGE_READ_URLS: tuple[str, ...] = (
@@ -86,6 +90,7 @@ def test_page_reads_perform_zero_scans_or_subprocesses_in_snapshot_mode(
     ctx = fixture_context(tmp_path)
     writer = SnapshotStoreWriter(snapshot_db_path(ctx))
     now = time.time()
+    vis_digest = compute_registry_visibility_digest()
     for spec in SNAPSHOT_SPECS:
         body = json.dumps({"status": "ok", "key": spec.key, "total": 0, "tasks": []}).encode("utf-8")
         writer.write_snapshot(
@@ -96,6 +101,7 @@ def test_page_reads_perform_zero_scans_or_subprocesses_in_snapshot_mode(
             collected_at=now,
             stale_after_s=spec.stale_after_s,
             headers={"Cache-Control": "no-store"},
+            visibility_digest=vis_digest if spec.visibility_gated else None,
         )
     writer.close()
 
@@ -192,8 +198,12 @@ def test_credit_spend_cache_avoids_repeated_full_archive_scans(
         return orig_scandir(*args, **kwargs)
 
     monkeypatch.setattr(os, "scandir", counting_scandir)
-    subscriptions._credit_spend_cache.clear()
-    state_router._credit_estimate_cache.clear()
+    monkeypatch.setattr(
+        prepaid_status,
+        "load_codex_account_binding",
+        lambda *, environ=None: SimpleNamespace(budget_usd=Decimal("10")),
+    )
+    state_helpers.cache_invalidate()
 
     starts = {("claude", "api"): date(2026, 12, 1)}
     for _ in range(3):

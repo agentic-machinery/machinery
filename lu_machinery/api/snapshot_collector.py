@@ -32,6 +32,7 @@ from pathlib import Path
 from typing import Any
 
 import psutil
+from fastapi import Response
 from prometheus_client import CollectorRegistry, generate_latest
 from prometheus_client.exposition import CONTENT_TYPE_PLAIN_0_0_4
 from starlette.types import ASGIApp, Message
@@ -69,8 +70,10 @@ from lu_machinery.api.snapshot_store import (
     SNAPSHOT_SCHEMA_VERSION,
     SNAPSHOT_SPECS,
     SnapshotSpec,
+    SnapshotStoreReader,
     SnapshotStoreWriteError,
     SnapshotStoreWriter,
+    compute_registry_visibility_digest,
     load_pushed_presence,
     load_pushed_reports,
     parse_observed_at_epoch,
@@ -83,6 +86,7 @@ from lu_machinery.api.state_helpers import (
     reports_failure,
 )
 from lu_machinery.common import json_depth
+from lu_machinery.orchestration.fleet_repos import FleetRepoError, load_fleet_repos
 
 logger = logging.getLogger(__name__)
 
@@ -90,6 +94,11 @@ _DEFAULT_CONCURRENCY = 2
 _HEARTBEAT_INTERVAL_S = 10.0
 _METRICS_INTERVAL_S = 60.0
 _METRICS_TIMEOUT_S = 45.0
+_HOST_LOAD_INTERVAL_S = 30.0
+_HOST_LOAD_TIMEOUT_S = 10.0
+_REPO_LEFTOVERS_INTERVAL_S = git_hygiene_router.LEFTOVERS_TTL_S / 2.0
+_REPO_LEFTOVERS_TIMEOUT_S = 45.0
+_STALE_HEARTBEAT_S = 180.0
 _CHECKPOINT_EVERY_CYCLES = 10
 _EMBEDDED_BACKOFF_S: tuple[float, ...] = (1.0, 2.0, 5.0, 15.0, 30.0)
 
@@ -222,6 +231,9 @@ class SnapshotCollector:
         app: ASGIApp | None = None,
         include_metrics: bool = True,
         job_runner: Callable[[SnapshotSpec], Awaitable[tuple[int, dict[str, str], bytes]]] | None = None,
+        prep_timeout_override_s: float | None = None,
+        metrics_timeout_s: float = _METRICS_TIMEOUT_S,
+        heartbeat_interval_s: float = _HEARTBEAT_INTERVAL_S,
     ) -> None:
         self.ctx = ctx
         self.db_path = db_path if db_path is not None else snapshot_db_path(ctx)
@@ -231,9 +243,15 @@ class SnapshotCollector:
         self.include_metrics = include_metrics
         self._app = app
         self._job_runner = job_runner
+        self._prep_timeout_override_s = prep_timeout_override_s
+        self._metrics_timeout_s = metrics_timeout_s
+        self._heartbeat_interval_s = heartbeat_interval_s
         self._next_due: dict[str, float] = {spec.key: 0.0 for spec in self.specs}
         self._next_metrics_due: float = 0.0
+        self._next_host_load_due: float = 0.0
+        self._next_repo_leftovers_due: float = 0.0
         self._in_flight: set[str] = set()
+        self._bg_tasks: set[asyncio.Task[Any]] = set()
         self._started_at = time.time()
         self._cycle_count = 0
         self._last_write_error: str | None = None
@@ -266,103 +284,237 @@ class SnapshotCollector:
             )
         return self._app
 
-    def _prep_wave(self, wave: int, keys: set[str]) -> None:
-        """Refresh prerequisite in-process snapshots once ahead of consumers in ``wave``."""
+    def _prep_jobs_for_wave(self, wave: int, keys: set[str]) -> list[tuple[str, Callable[[], Any], float]]:
+        """Return bounded ``(job_key, sync_callable, timeout_s)`` prep steps for ``wave``."""
         if self._job_runner is not None:
-            return
+            return []
+        jobs: list[tuple[str, Callable[[], Any], float]] = []
         if wave == 0:
             self._ensure_app()
             load_pushed_reports(self.ctx, self.ctx.stores.report_store, report_cls=StoredReport)
             load_pushed_presence(self.ctx, self.ctx.stores.presence_store, presence_cls=ObserverPresence)
             if any(k.startswith("delegate:active") for k in keys):
-                with suppress(Exception):
-                    delegate_router.active_snapshot(self.ctx).refresh()
+                jobs.append(("prep:delegate:active", lambda: delegate_router.active_snapshot(self.ctx).refresh(), 20.0))
             if "fleet:workers" in keys:
-                with suppress(Exception):
-                    fleet_workers_router.workers_snapshot(self.ctx).refresh()
+                jobs.append(("prep:fleet:workers", lambda: fleet_workers_router.workers_snapshot(self.ctx).refresh(), 20.0))
         elif wave == 1:
             load_pushed_reports(self.ctx, self.ctx.stores.report_store, report_cls=StoredReport)
             if "delegate:recent" in keys:
-                with suppress(Exception):
-                    delegate_router.recent_snapshot(self.ctx).refresh()
+                jobs.append(("prep:delegate:recent", lambda: delegate_router.recent_snapshot(self.ctx).refresh(), 30.0))
             if "ai-accounts:v1" in keys:
-                with suppress(Exception):
-                    cache_get_or_compute(
+                jobs.append((
+                    "prep:ai-accounts",
+                    lambda: cache_get_or_compute(
                         ctx_scoped_ttl_key(self.ctx, ai_accounts._SCHEMA),
                         ai_accounts._LOCAL_TTL_S,
                         partial(ai_accounts._read_local, self.ctx),
                         force=True,
-                    )
+                    ),
+                    30.0,
+                ))
             if "runtime:routing" in keys:
-                with suppress(Exception):
-                    cache_get_or_compute(
+                jobs.append((
+                    "prep:runtime:routing",
+                    lambda: cache_get_or_compute(
                         f"runtime-routing-decisions{ctx_cache_scope(self.ctx)}",
                         runtime_router.ROUTING_TTL_S,
                         partial(runtime_router.routing_decisions, self.ctx),
                         force=True,
-                    )
+                    ),
+                    30.0,
+                ))
             if any(k in {"routing-budget:dispatch", "routing-budget:dispatch:subs"} for k in keys):
-                with suppress(Exception), state_router.suppress_on_demand_refresh():
-                    cache_get_or_compute(
-                        state_router._ctx_cache_key(self.ctx, "routing-budget", "dispatch", 0),
-                        state_router.ROUTING_BUDGET_TTL_S,
-                        state_router._routing_budget_compute(self.ctx, "dispatch", False),
-                        force=True,
-                    )
+                def _warm_rb_dispatch() -> None:
+                    with state_router.suppress_on_demand_refresh():
+                        cache_get_or_compute(
+                            state_router._ctx_cache_key(self.ctx, "routing-budget", "dispatch", 0),
+                            state_router.ROUTING_BUDGET_TTL_S,
+                            state_router._routing_budget_compute(self.ctx, "dispatch", False),
+                            force=True,
+                        )
+
+                jobs.append(("prep:routing-budget:dispatch", _warm_rb_dispatch, 45.0))
             if "routing-budget:acp" in keys:
-                with suppress(Exception), state_router.suppress_on_demand_refresh():
-                    cache_get_or_compute(
-                        state_router._ctx_cache_key(self.ctx, "routing-budget", "acp", 0),
-                        state_router.ROUTING_BUDGET_TTL_S,
-                        state_router._routing_budget_compute(self.ctx, "acp", False),
-                        force=True,
-                    )
+                def _warm_rb_acp() -> None:
+                    with state_router.suppress_on_demand_refresh():
+                        cache_get_or_compute(
+                            state_router._ctx_cache_key(self.ctx, "routing-budget", "acp", 0),
+                            state_router.ROUTING_BUDGET_TTL_S,
+                            state_router._routing_budget_compute(self.ctx, "acp", False),
+                            force=True,
+                        )
+
+                jobs.append(("prep:routing-budget:acp", _warm_rb_acp, 45.0))
         elif wave == 2:
             if any(k.startswith("telemetry:process-report") for k in keys):
-                with suppress(Exception):
-                    telemetry_router._process_report_snapshot(self.ctx).refresh()
+                jobs.append((
+                    "prep:process-report",
+                    lambda: telemetry_router._process_report_snapshot(self.ctx).refresh(),
+                    45.0,
+                ))
             if any(k.startswith("model-stats:") and not k.startswith("model-stats:planning") for k in keys):
-                with suppress(Exception):
-                    cache_get_or_compute(
+                jobs.append((
+                    "prep:model-stats",
+                    lambda: cache_get_or_compute(
                         model_stats_router._cache_key(self.ctx),
                         model_stats_router.REFRESH_SECONDS,
                         model_stats_router._compute(self.ctx),
                         force=True,
-                    )
+                    ),
+                    90.0,
+                ))
             if any(k.startswith("model-stats:planning") for k in keys):
-                with suppress(Exception):
-                    planning.warm_planning(self.ctx)
+                jobs.append(("prep:planning", lambda: planning.warm_planning(self.ctx), 30.0))
             if any(k.startswith("milestones:") for k in keys):
-                with suppress(Exception):
-                    cache_get_or_compute(
+                jobs.append((
+                    "prep:milestones",
+                    lambda: cache_get_or_compute(
                         ctx_scoped_ttl_key(self.ctx, "milestones"),
                         milestones_router.REFRESH_SECONDS,
                         lambda: milestones_router.collect_milestones(
                             confirmed=milestones_router._confirmed(self.ctx),
                         ),
                         force=True,
-                    )
-                with suppress(Exception):
-                    cache_get_or_compute(
+                    ),
+                    30.0,
+                ))
+                jobs.append((
+                    "prep:milestones-history",
+                    lambda: cache_get_or_compute(
                         ctx_scoped_ttl_key(self.ctx, "milestones_history"),
                         milestones_router.HISTORY_REFRESH_SECONDS,
                         lambda: milestones_router.collect_history(
                             confirmed=milestones_router._confirmed(self.ctx),
                         ),
                         force=True,
-                    )
+                    ),
+                    30.0,
+                ))
             if any(k.startswith("git:pull-requests") for k in keys):
-                with suppress(Exception):
-                    git_hygiene_router.warm_pull_requests(self.ctx)
+                jobs.append(("prep:pull-requests", lambda: git_hygiene_router.warm_pull_requests(self.ctx), 30.0))
         elif wave == 3:
-            for warmer in (
-                ops_router.warm_alerts,
-                journal_router.warm_owner_waits,
-                telemetry_router.warm_public_failures,
-                comms_router.warm_panel_metrics,
-            ):
-                with suppress(Exception):
-                    warmer(self.ctx)
+            jobs.extend([
+                ("prep:alerts", lambda: ops_router.warm_alerts(self.ctx), 20.0),
+                ("prep:owner-waits", lambda: journal_router.warm_owner_waits(self.ctx), 20.0),
+                ("prep:public-failures", lambda: telemetry_router.warm_public_failures(self.ctx), 30.0),
+                ("prep:comms-metrics", lambda: comms_router.warm_panel_metrics(self.ctx), 20.0),
+            ])
+        return jobs
+
+    async def _run_bounded_sync_job(self, job_key: str, fn: Callable[[], Any], timeout_s: float) -> bool:
+        """Run one blocking prep/maintenance callable with its own timeout and in-flight guard."""
+        if job_key in self._in_flight:
+            return False
+        effective_timeout = (
+            self._prep_timeout_override_s if self._prep_timeout_override_s is not None else timeout_s
+        )
+        self._in_flight.add(job_key)
+        started_epoch = time.time()
+        started_mono = time.perf_counter()
+        task = asyncio.create_task(asyncio.to_thread(fn))
+        try:
+            await asyncio.wait_for(asyncio.shield(task), timeout=effective_timeout)
+            duration_ms = (time.perf_counter() - started_mono) * 1000.0
+            self._record_status_safe(
+                key=job_key, attempt_at=started_epoch, state="ok",
+                duration_ms=duration_ms, succeeded=True,
+            )
+            self._in_flight.discard(job_key)
+            return True
+        except TimeoutError:
+            duration_ms = (time.perf_counter() - started_mono) * 1000.0
+            logger.warning("snapshot collector prep timed out: key=%s timeout_s=%.1f", job_key, effective_timeout)
+
+            def _on_detached_done(done: asyncio.Task[Any], _key: str = job_key) -> None:
+                self._finish_detached(_key, done)
+
+            task.add_done_callback(_on_detached_done)
+            self._record_status_safe(
+                key=job_key, attempt_at=started_epoch, state="timeout",
+                duration_ms=duration_ms, error=f"timeout_after_{effective_timeout:.1f}s", succeeded=False,
+            )
+            return False
+        except Exception as exc:
+            duration_ms = (time.perf_counter() - started_mono) * 1000.0
+            logger.warning("snapshot collector prep failed: key=%s error=%s", job_key, type(exc).__name__)
+            self._record_status_safe(
+                key=job_key, attempt_at=started_epoch, state="error",
+                duration_ms=duration_ms, error=type(exc).__name__, succeeded=False,
+            )
+            self._in_flight.discard(job_key)
+            return False
+
+    async def _run_prep_wave(self, wave: int, keys: set[str]) -> None:
+        jobs = self._prep_jobs_for_wave(wave, keys)
+        if not jobs:
+            return
+        await asyncio.gather(*(self._run_bounded_sync_job(k, fn, t) for k, fn, t in jobs))
+
+    async def _run_host_load_sample(self) -> bool:
+        """Record one host-load sample on behalf of the snapshot-mode serving process."""
+        if self._job_runner is not None:
+            return False
+        from lu_machinery.api.main import _sample_host_load  # noqa: PLC0415  # break main <-> collector cycle
+
+        return await self._run_bounded_sync_job(
+            "maint:host-load", lambda: _sample_host_load(self.ctx), _HOST_LOAD_TIMEOUT_S,
+        )
+
+    async def _run_repo_leftovers_refresh(self) -> bool:
+        """Populate per-repo leftovers reports read by ``FleetGitCollector`` for ``/metrics``."""
+        if self._job_runner is not None:
+            return False
+        job_key = "maint:repo-leftovers"
+        if job_key in self._in_flight:
+            return False
+        effective_timeout = (
+            self._prep_timeout_override_s
+            if self._prep_timeout_override_s is not None
+            else _REPO_LEFTOVERS_TIMEOUT_S
+        )
+        self._in_flight.add(job_key)
+        started_epoch = time.time()
+        started_mono = time.perf_counter()
+
+        async def _refresh_all() -> None:
+            try:
+                registry = await asyncio.to_thread(load_fleet_repos)
+            except FleetRepoError:
+                registry = {}
+            for key in registry:
+                await git_hygiene_router._repo_leftovers_swr(ctx=self.ctx, repo=key, _swr_response=Response())
+
+        task = asyncio.create_task(_refresh_all())
+        try:
+            await asyncio.wait_for(asyncio.shield(task), timeout=effective_timeout)
+            duration_ms = (time.perf_counter() - started_mono) * 1000.0
+            self._record_status_safe(
+                key=job_key, attempt_at=started_epoch, state="ok",
+                duration_ms=duration_ms, succeeded=True,
+            )
+            self._in_flight.discard(job_key)
+            return True
+        except TimeoutError:
+            duration_ms = (time.perf_counter() - started_mono) * 1000.0
+            logger.warning("snapshot collector repo-leftovers timed out: timeout_s=%.1f", effective_timeout)
+
+            def _on_detached_done(done: asyncio.Task[Any], _key: str = job_key) -> None:
+                self._finish_detached(_key, done)
+
+            task.add_done_callback(_on_detached_done)
+            self._record_status_safe(
+                key=job_key, attempt_at=started_epoch, state="timeout",
+                duration_ms=duration_ms, error=f"timeout_after_{effective_timeout:.1f}s", succeeded=False,
+            )
+            return False
+        except Exception as exc:
+            duration_ms = (time.perf_counter() - started_mono) * 1000.0
+            self._record_status_safe(
+                key=job_key, attempt_at=started_epoch, state="error",
+                duration_ms=duration_ms, error=type(exc).__name__, succeeded=False,
+            )
+            self._in_flight.discard(job_key)
+            return False
 
     async def _execute_spec(self, spec: SnapshotSpec) -> tuple[int, dict[str, str], bytes]:
         if self._job_runner is not None:
@@ -416,6 +568,7 @@ class SnapshotCollector:
 
             observed_at = parse_observed_at_epoch(parsed)
             content_type = _header_ci(headers, "content-type") or "application/json"
+            vis_digest = compute_registry_visibility_digest() if spec.visibility_gated else None
             self.writer.write_snapshot(
                 key=spec.key,
                 status_code=status_code,
@@ -428,6 +581,7 @@ class SnapshotCollector:
                 headers=headers,
                 collect_ms=duration_ms,
                 schema_version=SNAPSHOT_SCHEMA_VERSION,
+                visibility_digest=vis_digest,
             )
             self._last_write_error = None
             self._record_status_safe(
@@ -470,12 +624,27 @@ class SnapshotCollector:
         self._in_flight.add(METRICS_PUBLIC_KEY)
         started_epoch = time.time()
         started_mono = time.perf_counter()
+        task = asyncio.create_task(asyncio.to_thread(_collect_prometheus_metrics, self.ctx))
         try:
-            public_body, local_body = await asyncio.wait_for(
-                asyncio.to_thread(_collect_prometheus_metrics, self.ctx),
-                timeout=_METRICS_TIMEOUT_S,
-            )
+            try:
+                public_body, local_body = await asyncio.wait_for(
+                    asyncio.shield(task),
+                    timeout=self._metrics_timeout_s,
+                )
+            except TimeoutError:
+                duration_ms = (time.perf_counter() - started_mono) * 1000.0
+                # Keep METRICS_PUBLIC_KEY in-flight until the worker thread finishes so timed-out cycles never pile up.
+                def _on_detached_metrics(done: asyncio.Task[Any]) -> None:
+                    self._finish_detached(METRICS_PUBLIC_KEY, done)
+
+                task.add_done_callback(_on_detached_metrics)
+                self._record_status_safe(
+                    key=METRICS_PUBLIC_KEY, attempt_at=started_epoch, state="timeout",
+                    duration_ms=duration_ms, error="metrics_timeout", succeeded=False,
+                )
+                return False
             duration_ms = (time.perf_counter() - started_mono) * 1000.0
+            vis_digest = compute_registry_visibility_digest()
             for key, body in ((METRICS_PUBLIC_KEY, public_body), (METRICS_LOCAL_KEY, local_body)):
                 self.writer.write_snapshot(
                     key=key,
@@ -487,22 +656,18 @@ class SnapshotCollector:
                     unavailable=False,
                     headers={"Cache-Control": "no-store"},
                     collect_ms=duration_ms,
+                    visibility_digest=vis_digest if key == METRICS_PUBLIC_KEY else None,
                 )
             self._last_write_error = None
             self._record_status_safe(
                 key=METRICS_PUBLIC_KEY, attempt_at=started_epoch, state="ok",
                 duration_ms=duration_ms, succeeded=True,
             )
+            self._in_flight.discard(METRICS_PUBLIC_KEY)
             return True
-        except TimeoutError:
-            duration_ms = (time.perf_counter() - started_mono) * 1000.0
-            self._record_status_safe(
-                key=METRICS_PUBLIC_KEY, attempt_at=started_epoch, state="timeout",
-                duration_ms=duration_ms, error="metrics_timeout", succeeded=False,
-            )
-            return False
         except SnapshotStoreWriteError as exc:
             self._last_write_error = str(exc)
+            self._in_flight.discard(METRICS_PUBLIC_KEY)
             return False
         except Exception as exc:
             duration_ms = (time.perf_counter() - started_mono) * 1000.0
@@ -510,9 +675,8 @@ class SnapshotCollector:
                 key=METRICS_PUBLIC_KEY, attempt_at=started_epoch, state="error",
                 duration_ms=duration_ms, error=type(exc).__name__, succeeded=False,
             )
-            return False
-        finally:
             self._in_flight.discard(METRICS_PUBLIC_KEY)
+            return False
 
     def _emit_heartbeat(self, *, force: bool = False) -> None:
         now = time.time()
@@ -535,9 +699,25 @@ class SnapshotCollector:
         except (OSError, SnapshotStoreWriteError) as exc:
             self._last_write_error = str(exc)
 
+    async def _heartbeat_loop(self, stop_event: asyncio.Event | None) -> None:
+        """Write periodic heartbeats independently of any running prep/collect task."""
+        while stop_event is None or not stop_event.is_set():
+            self._emit_heartbeat(force=True)
+            if stop_event is not None:
+                with suppress(TimeoutError):
+                    await asyncio.wait_for(stop_event.wait(), timeout=self._heartbeat_interval_s)
+            else:
+                await asyncio.sleep(self._heartbeat_interval_s)
+
+    def _spawn_bg(self, coro: Awaitable[Any]) -> None:
+        task: asyncio.Task[Any] = asyncio.create_task(coro)  # type: ignore[arg-type]
+        self._bg_tasks.add(task)
+        task.add_done_callback(self._bg_tasks.discard)
+
     async def run_once(self) -> dict[str, bool]:
-        """Run one full ordered pass across waves 0 -> 1 -> 2 and metrics."""
+        """Run one full ordered pass across waves 0 -> 1 -> 2 -> 3, maintenance, and metrics."""
         self.writer.open()
+        self._emit_heartbeat(force=True)
         results: dict[str, bool] = {}
         sem = asyncio.Semaphore(self.concurrency)
 
@@ -549,8 +729,13 @@ class SnapshotCollector:
             wave_specs = [s for s in self.specs if s.wave == wave]
             if not wave_specs:
                 continue
-            await asyncio.to_thread(self._prep_wave, wave, {s.key for s in wave_specs})
+            await self._run_prep_wave(wave, {s.key for s in wave_specs})
             await asyncio.gather(*(_guarded(spec) for spec in wave_specs))
+        if self._job_runner is None:
+            await asyncio.gather(
+                self._run_host_load_sample(),
+                self._run_repo_leftovers_refresh(),
+            )
         if self.include_metrics:
             results[METRICS_PUBLIC_KEY] = await self.collect_metrics()
         self._cycle_count += 1
@@ -562,6 +747,7 @@ class SnapshotCollector:
         """Run the collector loop continuously until ``stop_event`` is set."""
         self.writer.open()
         self._emit_heartbeat(force=True)
+        hb_task = asyncio.create_task(self._heartbeat_loop(stop_event), name="snapshot-collector-heartbeat")
         started_periodic = False
         if self._job_runner is None:
             with suppress(Exception):
@@ -574,40 +760,59 @@ class SnapshotCollector:
             for spec in self.specs:
                 self._next_due[spec.key] = now + spec.interval_s
             self._next_metrics_due = now + _METRICS_INTERVAL_S
+            self._next_host_load_due = now + _HOST_LOAD_INTERVAL_S
+            self._next_repo_leftovers_due = now + _REPO_LEFTOVERS_INTERVAL_S
 
             sem = asyncio.Semaphore(self.concurrency)
+            wave_in_flight: set[int] = set()
+
+            async def _run_wave_batch(wave: int, batch: list[SnapshotSpec]) -> None:
+                try:
+                    await self._run_prep_wave(wave, {s.key for s in batch})
+
+                    async def _run_due(spec: SnapshotSpec) -> None:
+                        async with sem:
+                            await self.collect_one(spec)
+                            self._next_due[spec.key] = time.monotonic() + spec.interval_s
+
+                    await asyncio.gather(*(_run_due(spec) for spec in batch))
+                    self._cycle_count += 1
+                    if self._cycle_count % _CHECKPOINT_EVERY_CYCLES == 0:
+                        self.writer.checkpoint()
+                finally:
+                    wave_in_flight.discard(wave)
+
             while stop_event is None or not stop_event.is_set():
                 now = time.monotonic()
                 due_specs = [
                     spec for spec in self.specs
-                    if self._next_due.get(spec.key, 0.0) <= now and spec.key not in self._in_flight
+                    if self._next_due.get(spec.key, 0.0) <= now
+                    and spec.key not in self._in_flight
+                    and spec.wave not in wave_in_flight
                 ]
-                due_specs.sort(key=lambda s: (s.wave, self._next_due.get(s.key, 0.0)))
-
-                async def _run_due(spec: SnapshotSpec) -> None:
-                    async with sem:
-                        await self.collect_one(spec)
-                        self._next_due[spec.key] = time.monotonic() + spec.interval_s
-
                 if due_specs:
-                    due_waves = sorted({spec.wave for spec in due_specs})
-                    for wave in due_waves:
+                    for wave in sorted({spec.wave for spec in due_specs}):
                         batch = [spec for spec in due_specs if spec.wave == wave]
-                        await asyncio.to_thread(self._prep_wave, wave, {spec.key for spec in batch})
-                        await asyncio.gather(*(_run_due(spec) for spec in batch))
-                if self.include_metrics and self._next_metrics_due <= time.monotonic():
-                    await self.collect_metrics()
-                    self._next_metrics_due = time.monotonic() + _METRICS_INTERVAL_S
-
-                self._cycle_count += 1
-                self._emit_heartbeat()
-                if self._cycle_count % _CHECKPOINT_EVERY_CYCLES == 0:
-                    self.writer.checkpoint()
+                        for spec in batch:
+                            self._next_due[spec.key] = now + spec.interval_s
+                        wave_in_flight.add(wave)
+                        self._spawn_bg(_run_wave_batch(wave, batch))
+                if self._job_runner is None and self._next_host_load_due <= now:
+                    self._next_host_load_due = now + _HOST_LOAD_INTERVAL_S
+                    self._spawn_bg(self._run_host_load_sample())
+                if self._job_runner is None and self._next_repo_leftovers_due <= now:
+                    self._next_repo_leftovers_due = now + _REPO_LEFTOVERS_INTERVAL_S
+                    self._spawn_bg(self._run_repo_leftovers_refresh())
+                if self.include_metrics and self._next_metrics_due <= now and METRICS_PUBLIC_KEY not in self._in_flight:
+                    self._next_metrics_due = now + _METRICS_INTERVAL_S
+                    self._spawn_bg(self.collect_metrics())
 
                 # Sleep until the earliest due job (bounded to 1 s so shutdown stays snappy).
                 next_times = [t for k, t in self._next_due.items() if k not in self._in_flight]
                 if self.include_metrics:
                     next_times.append(self._next_metrics_due)
+                if self._job_runner is None:
+                    next_times.extend((self._next_host_load_due, self._next_repo_leftovers_due))
                 wait_s = min(1.0, max(0.05, min(next_times) - time.monotonic())) if next_times else 1.0
                 if stop_event is not None:
                     with suppress(TimeoutError):
@@ -615,6 +820,13 @@ class SnapshotCollector:
                 else:
                     await asyncio.sleep(wait_s)
         finally:
+            hb_task.cancel()
+            with suppress(asyncio.CancelledError):
+                await hb_task
+            for bg in list(self._bg_tasks):
+                bg.cancel()
+            if self._bg_tasks:
+                await asyncio.gather(*list(self._bg_tasks), return_exceptions=True)
             if started_periodic:
                 with suppress(Exception):
                     codexbar_usage.stop_periodic_refresh()
@@ -626,9 +838,19 @@ class SnapshotCollector:
 class CollectorSubprocess:
     """Supervises one out-of-process collector child owned by the Monitor lifespan."""
 
-    def __init__(self, ctx: MonitorContext, *, db_path: Path | None = None) -> None:
+    def __init__(
+        self,
+        ctx: MonitorContext,
+        *,
+        db_path: Path | None = None,
+        stale_heartbeat_s: float = _STALE_HEARTBEAT_S,
+        poll_interval_s: float = 2.0,
+    ) -> None:
         self.ctx = ctx
         self.db_path = db_path if db_path is not None else snapshot_db_path(ctx)
+        self._stale_heartbeat_s = stale_heartbeat_s
+        self._poll_interval_s = poll_interval_s
+        self._reader = SnapshotStoreReader(self.db_path)
         self._proc: subprocess.Popen[bytes] | None = None
         self._task: asyncio.Task[None] | None = None
         self._stop = asyncio.Event()
@@ -681,8 +903,29 @@ class CollectorSubprocess:
                         attempt = 0
                     self._restarts += 1
                     break
+                uptime = time.monotonic() - started
+                if uptime > self._stale_heartbeat_s:
+                    hb = self._reader.read_heartbeat()
+                    hb_age = (time.time() - hb.heartbeat_at) if (hb is not None and hb.pid == proc.pid) else uptime
+                    if hb_age > self._stale_heartbeat_s:
+                        logger.warning(
+                            "snapshot collector heartbeat stale (age_s=%.1f > %.1f); restarting child",
+                            hb_age,
+                            self._stale_heartbeat_s,
+                        )
+                        with suppress(OSError):
+                            proc.terminate()
+                        try:
+                            await asyncio.to_thread(proc.wait, 5.0)
+                        except subprocess.TimeoutExpired:
+                            with suppress(OSError):
+                                proc.kill()
+                            with suppress(OSError, subprocess.TimeoutExpired):
+                                await asyncio.to_thread(proc.wait, 2.0)
+                        self._restarts += 1
+                        break
                 with suppress(TimeoutError):
-                    await asyncio.wait_for(self._stop.wait(), timeout=2.0)
+                    await asyncio.wait_for(self._stop.wait(), timeout=self._poll_interval_s)
 
             if self._stop.is_set():
                 break
@@ -714,6 +957,7 @@ class CollectorSubprocess:
                 await self._task
             self._task = None
         self._proc = None
+        self._reader.close()
 
 
 async def _run_cli(args: argparse.Namespace) -> int:

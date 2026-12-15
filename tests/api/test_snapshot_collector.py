@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import sys
+import threading
 import time
 from pathlib import Path
 from typing import Any
@@ -12,7 +13,17 @@ from typing import Any
 import pytest
 from fastapi.testclient import TestClient
 
-from lu_machinery.api import delegate_router, fleet_workers_router, telemetry_router
+from lu_machinery.api import (
+    delegate_router,
+    fleet_workers_router,
+    git_hygiene_router,
+    planning,
+    snapshot_collector,
+    telemetry_router,
+)
+from lu_machinery.api import (
+    main as api_main,
+)
 from lu_machinery.api.main import create_app
 from lu_machinery.api.monitor_context import fixture_context
 from lu_machinery.api.snapshot_collector import CollectorSubprocess, SnapshotCollector
@@ -23,6 +34,7 @@ from lu_machinery.api.snapshot_store import (
     SnapshotSpec,
     SnapshotStoreReader,
     SnapshotStoreWriter,
+    compute_registry_visibility_digest,
     snapshot_db_path,
 )
 
@@ -169,6 +181,7 @@ def test_local_only_and_caller_scoped_privacy_guards_enforced_in_snapshot_mode(t
         body=json.dumps({"coordinators": [{"name": "CTO", "task": None}]}).encode("utf-8"),
         collected_at=now,
         stale_after_s=60.0,
+        visibility_digest=compute_registry_visibility_digest(),
     )
     writer.close()
 
@@ -265,12 +278,12 @@ def test_hung_and_crashing_collector_jobs_isolated_and_preserve_last_good(tmp_pa
     finally:
         reader.close()
 
-    # Hung job's previous snapshot ages honestly into "stale".
+    # Over-age visibility-gated releases fails closed (503, no leaked titles), while non-gated stale rows report stale.
     app = create_app(ctx, snapshot_mode="snapshot", collector_mode="external")
     with TestClient(app, base_url="http://127.0.0.1:8765", client=("127.0.0.1", 50000)) as client:
         resp = client.get("/api/releases/v1")
-        assert resp.status_code == 200
-        assert resp.headers["X-Snapshot-State"] == "stale"
+        assert resp.status_code == 503
+        assert resp.headers["X-Snapshot-State"] == "unavailable"
 
 
 def test_metrics_snapshot_mode_merges_live_http_and_process_with_stored_families(tmp_path: Path) -> None:
@@ -284,6 +297,7 @@ def test_metrics_snapshot_mode_merges_live_http_and_process_with_stored_families
         body=b"# HELP lu_demo_public_total Demo public counter.\n# TYPE lu_demo_public_total counter\nlu_demo_public_total 42.0\n",
         collected_at=time.time(),
         stale_after_s=60.0,
+        visibility_digest=compute_registry_visibility_digest(),
     )
     writer.write_snapshot(
         key=METRICS_LOCAL_KEY,
@@ -385,3 +399,126 @@ def test_embedded_collector_subprocess_restarts_after_crash(
     assert len(spawns) >= 2
     assert restarts >= 1
     assert telemetry_router._process_report_snapshot is not None
+
+
+def test_hung_prep_step_does_not_block_other_specs_or_heartbeat(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Defect class: hung collector prep step blocking other specs, waves, and heartbeat emission."""
+    ctx = fixture_context(tmp_path)
+    db = snapshot_db_path(ctx)
+    release_prep = threading.Event()
+    prep_entered = threading.Event()
+
+    def blocked_planning(_ctx: Any) -> None:
+        prep_entered.set()
+        release_prep.wait(timeout=5.0)
+
+    monkeypatch.setattr(planning, "warm_planning", blocked_planning)
+    monkeypatch.setattr(api_main, "_sample_host_load", lambda _ctx: None)
+    monkeypatch.setattr(snapshot_collector, "load_fleet_repos", lambda: {})
+
+    selected = (
+        SNAPSHOT_SPECS_BY_KEY["worktrees"],
+        SNAPSHOT_SPECS_BY_KEY["model-stats:planning"],
+        SNAPSHOT_SPECS_BY_KEY["releases:v1:p1"],
+    )
+    collector = SnapshotCollector(
+        ctx, db_path=db, specs=selected, concurrency=2,
+        include_metrics=False, prep_timeout_override_s=0.1,
+    )
+    try:
+        asyncio.run(collector.run_once())
+    finally:
+        release_prep.set()
+        collector.close()
+
+    assert prep_entered.is_set()
+    reader = SnapshotStoreReader(db)
+    try:
+        assert reader.read_snapshot("worktrees") is not None
+        assert reader.read_snapshot("releases:v1:p1") is not None
+        assert reader.read_heartbeat() is not None
+        statuses = {s.key: s for s in reader.read_statuses()}
+        assert statuses["prep:planning"].state == "timeout"
+    finally:
+        reader.close()
+
+
+def test_metrics_timeout_keeps_in_flight_guard_without_thread_pileup(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Defect class: repeated collect_metrics timeouts leaking duplicate worker threads."""
+    ctx = fixture_context(tmp_path)
+    db = snapshot_db_path(ctx)
+    release = threading.Event()
+    calls = 0
+
+    def slow_metrics(_ctx: Any) -> tuple[bytes, bytes]:
+        nonlocal calls
+        calls += 1
+        release.wait(timeout=5.0)
+        return b"", b""
+
+    monkeypatch.setattr(snapshot_collector, "_collect_prometheus_metrics", slow_metrics)
+    collector = SnapshotCollector(
+        ctx, db_path=db, specs=(), include_metrics=True, metrics_timeout_s=0.05,
+    )
+
+    async def _run() -> list[bool]:
+        collector.writer.open()
+        outcomes = [await collector.collect_metrics() for _ in range(5)]
+        release.set()
+        return outcomes
+
+    try:
+        outcomes = asyncio.run(_run())
+    finally:
+        release.set()
+        collector.close()
+
+    assert outcomes == [False, False, False, False, False]
+    assert calls == 1
+
+
+def test_collector_runs_host_load_sampling_and_repo_leftovers_refresh(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Defect class: snapshot mode silently dropping host-load sampling and fleet git leftovers metrics."""
+    ctx = fixture_context(tmp_path)
+    db = snapshot_db_path(ctx)
+    host_load_calls: list[Any] = []
+    leftovers_repos: list[str] = []
+
+    monkeypatch.setattr(api_main, "_sample_host_load", lambda c: host_load_calls.append(c))
+    monkeypatch.setattr(snapshot_collector, "load_fleet_repos", lambda: {"machinery": object()})
+
+    async def fake_leftovers(*, ctx: Any, repo: str, _swr_response: Any) -> None:
+        leftovers_repos.append(repo)
+
+    monkeypatch.setattr(git_hygiene_router, "_repo_leftovers_swr", fake_leftovers)
+
+    collector = SnapshotCollector(
+        ctx, db_path=db, specs=(SNAPSHOT_SPECS_BY_KEY["worktrees"],),
+        concurrency=1, include_metrics=False,
+    )
+    try:
+        asyncio.run(collector.run_once())
+    finally:
+        collector.close()
+
+    assert len(host_load_calls) == 1
+    assert leftovers_repos == ["machinery"]
+
+
+def test_filtered_fallthrough_queries_succeed_in_snapshot_mode(tmp_path: Path) -> None:
+    """Defect class: non-allowlisted filtered queries hitting disabled PeriodicSnapshots and returning permanent 503."""
+    ctx = fixture_context(tmp_path)
+    app = create_app(ctx, snapshot_mode="snapshot", collector_mode="external")
+    with TestClient(app, base_url="http://127.0.0.1:8765", client=("127.0.0.1", 50000)) as client:
+        r_workers = client.get("/api/fleet/workers/v1?host_id=host-teacher")
+        assert r_workers.status_code == 200
+        r_proc = client.get("/api/telemetry/v1/process-report?until=2026-12-14T00:00:00Z")
+        assert r_proc.status_code == 200
+        r_active = client.get("/api/delegate/active?view=other")
+        assert r_active.status_code == 200
