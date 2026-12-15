@@ -852,15 +852,23 @@ def _outcome(by_head: Mapping[str, list[_Review]]) -> dict[str, Any] | None:
     }
 
 
-def _prs(rows: Iterable[_Row], *, of_record: bool = False) -> list[dict[str, Any]]:
+def _prs(
+    rows: Iterable[_Row],
+    *,
+    of_record: bool = False,
+    include_published_pr: bool = False,
+) -> list[dict[str, Any]]:
     """One outcome per reviewed PR. Rounds are the distinct pinned heads, ordered by their first review's start; the
     first round is the earliest review of the earliest head, and its reviewer and review class are the ones the
     matrix splits by.
 
-    By default the cohort is the PR's parsed replies (an unparsed reply is no round). With ``of_record`` it is the
-    PR's published reviews alone: each counts by the verdict the recorder published, an unparsed one with unknown
-    findings, and the authors, rounds and first review (``first_at``, which places the PR in a window) are theirs.
-    ``key`` (repository, PR) says which PR an outcome is, so the two cohorts can be compared; it is never served.
+    By default the cohort is the PR's parsed replies that name an explicit PR (an unparsed reply is no round). With
+    ``include_published_pr`` (used by the code-quality headline so it agrees with the reviewer-author scorecard,
+    #2527), a parsed branch-only review whose publication ledger entry resolves its PR joins that same PR identity.
+    With ``of_record`` it is the PR's published reviews alone: each counts by the verdict the recorder published, an
+    unparsed one with unknown findings, and the authors, rounds and first review (``first_at``, which places the PR
+    in a window) are theirs. ``key`` (repository, PR) says which PR an outcome is, so cohorts can be compared; it is
+    never served.
     """
     prs: dict[tuple[str, str], dict[str, Any]] = defaultdict(lambda: {"authors": set(), "heads": defaultdict(list)})
     never = datetime.max.replace(tzinfo=UTC)
@@ -873,14 +881,22 @@ def _prs(rows: Iterable[_Row], *, of_record: bool = False) -> list[dict[str, Any
             if row.published is None or row.review_author is None:
                 continue
             key, author, verdict = (repo, str(row.published_pr)), row.review_author, _OF_RECORD[row.published]
+            seen_at = row.started or never
+        elif include_published_pr:
+            pr_key = _scorecard_pr_key(row)
+            if pr_key is None or row.review_author is None or row.review[0] == "unparsed":
+                continue
+            key, author, verdict = (pr_key[0], str(pr_key[1])), row.review_author, row.review[0]
+            seen_at = row.started or row.moment or never
         else:
             if row.author is None or row.review[0] == "unparsed":
                 continue
             key, author, verdict = (repo, str(row.raw.get("pr"))), row.author, row.review[0]
+            seen_at = row.started or never
         entry = prs[key]
         entry["authors"].add(author)
         entry["heads"][row.raw.get("pinned_head") or row.task_id].append(
-            (row.started or never, row.task_id, verdict, row.review[1], row.model, row.task_class, row.moment, row.effort))
+            (seen_at, row.task_id, verdict, row.review[1], row.model, row.task_class, row.moment, row.effort))
     return [{"author": "+".join(sorted(entry["authors"])), "key": key, **outcome}
             for key, entry in prs.items()
             if not any(retired_subscription_model(author) for author in entry["authors"])
@@ -2273,10 +2289,12 @@ def _quality_leaders(
     rework: Sequence[Mapping[str, Any]] | None = None,
     author_name: Callable[[str], str] = str,
     history: Sequence[_Row] | None = None,
+    content_authors: Sequence[Mapping[str, Any]] = (),
 ) -> dict[str, list[dict[str, Any]]]:
-    """Quality-first leaderboards for writing code, giving reviews, and producing content (#2516)."""
+    """Quality-first leaderboards for writing code, giving reviews, and producing content (#2516, #2597)."""
     rework_by_model = {item["model"]: item for item in (rework or ())}
     author_by_model = {item["model"]: item for item in authors}
+    content_author_by_model = {item["model"]: item for item in content_authors}
 
     code_rows_by_model: dict[str, list[_Row]] = defaultdict(list)
     content_write_by_model: dict[str, list[_Row]] = defaultdict(list)
@@ -2394,11 +2412,12 @@ def _quality_leaders(
 
     review_models.sort(key=_review_quality_key)
 
-    # 3. Content quality (content writing delivery & completion + content review & verification).
+    # 3. Content quality (recorded content PR acceptance separated from delivery completion/merges and checks).
     content_models: list[dict[str, Any]] = []
-    for model_name in sorted(set(content_write_by_model) | set(content_rev_by_model)):
+    for model_name in sorted(set(content_write_by_model) | set(content_rev_by_model) | set(content_author_by_model)):
         w_rows = content_write_by_model.get(model_name, [])
         r_rows = content_rev_by_model.get(model_name, [])
+        c_author = content_author_by_model.get(model_name)
         w_tasks = len(w_rows)
         w_done = sum(1 for r in w_rows if r.status == "done")
         w_landed = sum(1 for r in w_rows if r.landed)
@@ -2407,11 +2426,26 @@ def _quality_leaders(
         r_verdict_rows = [r for r in r_rows if r.review is not None and r.review[0] in VERDICTS[:3]]
         r_verdicts = len(r_verdict_rows)
         r_approved = sum(1 for r in r_verdict_rows if r.review is not None and r.review[0] == "correct")
+        accepted_prs = int(c_author["prs"]) if c_author else 0
+        c_first_round = c_author["first_round_approved"]["value"] if c_author else None
+        c_first_ci = (
+            _wilson(round(c_first_round * accepted_prs), accepted_prs)
+            if (c_first_round is not None and accepted_prs > 0)
+            else None
+        )
+        c_eventually = c_author["approved_eventually"]["value"] if c_author else None
+        c_rounds_per_pr = c_author["rounds_per_pr"]["value"] if c_author else None
         efforts = sorted({r.effort for r in (*w_rows, *r_rows) if r.effort != UNKNOWN_EFFORT})
         content_models.append({
             "model": model_name,
             "identity": identity(model_name),
             "efforts": efforts,
+            "accepted_prs": accepted_prs,
+            "first_round_approved": c_first_round,
+            "first_round_ci": c_first_ci,
+            "approved_eventually": c_eventually,
+            "rounds_per_pr": c_rounds_per_pr,
+            "acceptance_low_sample": accepted_prs < LOW_SAMPLE,
             "writing_tasks": w_tasks,
             "writing_done": w_done,
             "writing_done_rate": round(w_done / w_tasks, 3) if w_tasks else None,
@@ -2425,6 +2459,11 @@ def _quality_leaders(
         })
     content_models.sort(key=lambda item: (
         item["identity"] != "catalog",
+        item["accepted_prs"] < LOW_SAMPLE,
+        item["accepted_prs"] == 0,
+        -(item["first_round_approved"] if item["first_round_approved"] is not None else -1.0),
+        -(item["approved_eventually"] if item["approved_eventually"] is not None else -1.0),
+        item["rounds_per_pr"] if item["rounds_per_pr"] is not None else math.inf,
         item["low_sample"],
         -(item["writing_done_rate"] if item["writing_done_rate"] is not None else -1.0),
         -(item["writing_tasks"] + item["review_tasks"]),
@@ -2444,6 +2483,7 @@ def summarize(rows: Iterable[_Row], fine: _Fine | None = None,
               touched: Mapping[_HeadPair, frozenset[str]] | None = None,
               accuracy_rows: list[_Row] | None = None, reviewer_name: Callable[[str], str] = str,
               record_prs: list[dict[str, Any]] | None = None,
+              headline_prs: list[dict[str, Any]] | None = None,
               label_outcomes: list[dict[str, Any]] | None = None,
               rework: Sequence[Mapping[str, Any]] | None = None,
               code_rework: Sequence[Mapping[str, Any]] | None = None,
@@ -2451,19 +2491,22 @@ def summarize(rows: Iterable[_Row], fine: _Fine | None = None,
     """Every figure of one window's rows. ``touched`` is ``scan_touched`` over these rows' head pairs. Reviewer
     accuracy settles findings on ``accuracy_rows`` (default: these rows), whose reviewer ids must be the recorded
     ones, and groups them under ``reviewer_name``. ``record_prs`` is the window's published cohort
-    (``_prs(of_record=True)``; default: these rows'). ``label_outcomes`` is the window's per-reviewer outcome-label
-    counts (default: none)."""
+    (``_prs(of_record=True)``; default: these rows'). ``headline_prs`` is the code-quality headline cohort
+    (``_prs(include_published_pr=True)``; default: these rows'). ``label_outcomes`` is the window's per-reviewer
+    outcome-label counts (default: none)."""
     selected = list(rows)
     fine = _fine(selected) if fine is None else fine
     prs = _prs(selected) if prs is None else prs
     record_prs = _prs(selected, of_record=True) if record_prs is None else record_prs
+    headline_prs = _prs(selected, include_published_pr=True) if headline_prs is None else headline_prs
     models = _models(fine)
     _stamp_allowance(models, selected)
     catalog_model_ids = current_catalog_model_ids(model_catalog_reading())
     used = {model for model, *_ in fine}
     known = [row for row in selected if row.effort != UNKNOWN_EFFORT]
     authors = _authors(prs)
-    code_authors = _authors([pr for pr in prs if _is_code_pr_class(pr.get("class"))])
+    code_authors = _authors([pr for pr in headline_prs if _is_code_pr_class(pr.get("class"))])
+    content_authors = _authors([pr for pr in record_prs if _is_ukrainian_pr_class(pr.get("class"))])
     reviewer_accuracy = {
         "findings": _finding_outcomes(selected if accuracy_rows is None else accuracy_rows,
                                       touched or {}, reviewer_name),
@@ -2480,6 +2523,7 @@ def summarize(rows: Iterable[_Row], fine: _Fine | None = None,
         rework if code_rework is None else code_rework,
         author_name,
         history=selected if history is None else history,
+        content_authors=content_authors,
     )
     return {
         "models": models, "authors": authors, "author_risks": _author_risks(record_prs, prs),
@@ -2695,6 +2739,7 @@ def _collect_pinned(batch_state_dir: Path, primary_root: Path, now: datetime | N
         and _is_ukrainian_pr_class(row.task_class)
     )
     all_prs, all_record_prs = _prs(rows), _prs(rows, of_record=True)
+    all_headline_prs = _prs(rows, include_published_pr=True)
     if landing is None:
         delivery_numbers = {(row.raw.get("repo") or "public", delivery["merge_sha"]): str(delivery["pr"])
                             for row in rows if row.role == "write" and (delivery := row.raw.get("landing"))}
@@ -2735,6 +2780,7 @@ def _collect_pinned(batch_state_dir: Path, primary_root: Path, now: datetime | N
         # a window that starts mid-PR never takes a later round for the first one.
         fine, prs = _fine(selected), [pr for pr in all_prs if since <= pr["first_at"]]
         record_prs = [pr for pr in all_record_prs if since <= pr["first_at"]]
+        headline_prs = [pr for pr in all_headline_prs if since <= pr["first_at"]]
         window = {"name": name, "since": since.isoformat(), "until": until.isoformat(), "days": days,
                   "cohort": "finished_at, else started_at, in [since, until)"}
         merged_prs = sum(since <= at for at in merge_times) if complete_landing else None
@@ -2746,20 +2792,22 @@ def _collect_pinned(batch_state_dir: Path, primary_root: Path, now: datetime | N
         code_rework = _post_merge_rework(code_merge_outcomes, rework_since)
         windows[name] = {"window": window, **summarize(
             selected, fine, prs, history=rows, touched=touched, record_prs=record_prs,
+            headline_prs=headline_prs,
             label_outcomes=_label_outcomes(outcomes, since=rework_since, until=until),
             rework=rework, code_rework=code_rework),
                          "token_use": token_use,
                          "post_merge_rework_proxy": rework}
         # Bound each member of the author id after deriving PR outcomes: a joint author stays joint, never a known model.
-        page_prs, page_record_prs = (
+        page_prs, page_record_prs, page_headline_prs = (
             [{**pr, "author": _page_author(pr["author"]), "reviewer": _page_model(pr["reviewer"]),
               "class": _page_class(pr["class"])} for pr in cohort]
-            for cohort in (prs, record_prs))
+            for cohort in (prs, record_prs, headline_prs))
         page_selected = [row for row in page_rows if since <= row.moment]
         page_rework = _post_merge_rework(merge_outcomes, rework_since, _page_author)
         page_code_rework = _post_merge_rework(code_merge_outcomes, rework_since, _page_author)
         page_summary = summarize(
-            page_selected, prs=page_prs, record_prs=page_record_prs, history=page_rows,
+            page_selected, prs=page_prs, record_prs=page_record_prs, headline_prs=page_headline_prs,
+            history=page_rows,
             touched=touched, accuracy_rows=selected, reviewer_name=_page_model,
             label_outcomes=_label_outcomes(outcomes, since=rework_since, until=until, name=_page_model),
             rework=page_rework, code_rework=page_code_rework, author_name=_page_author)

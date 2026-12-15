@@ -9,37 +9,56 @@
 <link rel="stylesheet" href="/machinery.css">
 <style>
   :root {
+    --bg: #f8f7f1; --card: #fffefa; --fg: #152f2b; --muted: #506461;
+    --line: #d8d5c9; --link: #006754; --ok: #006754; --soft: #dceee6;
+    --warn: #963c0b; --warn-fill: #fce7d1;
+    --unknown: #634a86; --unknown-fill: #efeaf7;
+    --focus: #a31566;
     --series-0: #005f9e; --series-1: #a64700; --series-2: #007754; --series-3: #963f78;
     --series-4: #695100; --series-5: #515965; --series-6: #6442a0; --series-7: #a53239;
   }
   @media (prefers-color-scheme: dark) {
     :root:not([data-theme="light"]) {
+      --bg: #101d20; --card: #18292c; --fg: #f2f4eb; --muted: #b3c9c8;
+      --line: #2b4145; --link: #82e1c4; --ok: #82e1c4; --soft: #1d443e;
+      --warn: #ffc18b; --warn-fill: #493025;
+      --unknown: #dbc5ff; --unknown-fill: #39314c;
+      --focus: #ffe663;
       --series-0: #72b4f2; --series-1: #ffa761; --series-2: #54d4a7; --series-3: #ed9fcd;
       --series-4: #e7cd65; --series-5: #aab2be; --series-6: #bcabff; --series-7: #ff8a89;
     }
   }
   :root[data-theme="dark"] {
+    --bg: #101d20; --card: #18292c; --fg: #f2f4eb; --muted: #b3c9c8;
+    --line: #2b4145; --link: #82e1c4; --ok: #82e1c4; --soft: #1d443e;
+    --warn: #ffc18b; --warn-fill: #493025;
+    --unknown: #dbc5ff; --unknown-fill: #39314c;
+    --focus: #ffe663;
     --series-0: #72b4f2; --series-1: #ffa761; --series-2: #54d4a7; --series-3: #ed9fcd;
     --series-4: #e7cd65; --series-5: #aab2be; --series-6: #bcabff; --series-7: #ff8a89;
   }
+  :is(a, button, select, summary, .table-scroll):focus-visible { outline: 2px solid var(--focus); outline-offset: 2px; }
   select { max-width: 100%; font: inherit; font-size: 13px; color: var(--fg); background: var(--card); border: 1px solid var(--line); border-radius: 6px; padding: 2px 6px; }
-  .filters { margin-left: auto; display: flex; flex-wrap: wrap; gap: 8px 12px; align-items: center; font-size: 13px; }
+  .filters { margin-left: auto; display: flex; flex-wrap: wrap; gap: 8px 12px; align-items: center; font-size: 13px; max-width: 100%; }
+  .filters label { display: inline-flex; flex-wrap: wrap; align-items: center; gap: 4px; max-width: 100%; }
   .controls { display: flex; flex-wrap: wrap; gap: 6px 12px; align-items: center; margin: 4px 0 8px; font-size: 13px; }
-  main { grid-template-columns: minmax(0, 1fr); }
+  main { width: min(100%, 1140px); margin-inline: auto; grid-template-columns: minmax(0, 1fr); }
   @media (min-width: 1024px) {
     main { grid-template-columns: repeat(2, minmax(0, 1fr)); }
-    section.wide { grid-column: 1 / -1; }
+    section.wide, details.wide { grid-column: 1 / -1; }
+    details.collapse-part > .collapse-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   }
-  section { overflow-x: visible; }
+  section { overflow-x: visible; min-width: 0; }
+  #summary { border-top: 3px double var(--fg); border-bottom: 3px double var(--fg); }
   @media (min-width: 641px) {
-    section[id], h2.part { scroll-margin-top: var(--sticky-offset, 96px); }
+    section[id], details[id], h2.part { scroll-margin-top: var(--sticky-offset, 96px); }
   }
   @media (max-width: 640px) {
     header { position: static; }
   }
   @media (max-width: 599px) {
-    header, main { padding-inline: 12px; }
-    section { padding-inline: 10px; }
+    header, main { padding-inline: 10px; }
+    section, details.collapse-part { padding-inline: 10px; }
     .filters { margin-left: 0; }
   }
   h2 { display: block; }
@@ -47,15 +66,15 @@
   section > h3:first-child { margin: 0 0 4px; font-size: 15px; color: var(--fg); }
   h3 .meta { font-weight: normal; font-size: 12px; color: var(--muted); margin-left: 8px; }
   h4 { margin: 12px 0 4px; font-size: 13px; color: var(--muted); font-weight: 600; }
-  .answer { margin: 2px 0 6px; font-size: 14px; font-weight: 600; }
-  .answers { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 300px), 1fr)); gap: 8px; margin: 8px 0; }
-  .answers div { background: var(--soft); border-radius: 6px; padding: 8px 10px; }
-  .answers dt { font-size: 13px; font-weight: 600; }
-  .answers dd { margin: 4px 0 0; font-size: 14px; }
+  .answer { margin: 2px 0 6px; font-size: 14px; font-weight: 600; overflow-wrap: anywhere; }
+  .answers { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 240px), 1fr)); gap: 10px; margin: 10px 0; }
+  .answers div { background: var(--soft); border: 1px solid var(--line); border-radius: 6px; padding: 10px 12px; min-width: 0; overflow-wrap: anywhere; }
+  .answers dt { font-size: 13px; font-weight: 700; }
+  .answers dd { margin: 4px 0 0; font-size: 14px; line-height: 1.45; }
   svg .label { font-size: 11px; paint-order: stroke; stroke: var(--card); stroke-width: 3px; stroke-linejoin: round; }
   svg .axis-title { fill: var(--muted); }
-  .table-scroll { overflow-x: auto; }
-  .table-scroll:focus-visible { outline: 2px solid var(--link); outline-offset: -2px; }
+  .table-scroll { overflow-x: auto; max-width: 100%; }
+  .table-scroll:focus-visible { outline: 2px solid var(--focus); outline-offset: -2px; }
   .scroll-hint { margin: 4px 0; }
   table { border-collapse: separate; border-spacing: 0; width: 100%; }
   th, td { text-align: left; padding: 5px 8px; border-bottom: 1px solid var(--line); }
@@ -70,9 +89,14 @@
   tr.group th { background: var(--soft); color: var(--fg); }
   tr.total td, tr.best td { font-weight: 600; }
   tr.best td, tr.best > :first-child { background: var(--soft); }
-  .note { font-size: 13px; color: var(--muted); }
-  .low { display: inline-block; color: var(--warn); border: 1px solid currentColor; border-radius: 4px;
-         font-size: 11px; padding: 0 4px; margin-left: 4px; white-space: nowrap; }
+  .note { font-size: 13px; color: var(--muted); overflow-wrap: anywhere; }
+  .note.warn, .warn { color: var(--warn); }
+  .good { color: var(--ok); }
+  .error { color: var(--bad); font-weight: 600; }
+  .low { display: inline-block; color: var(--warn); background: var(--warn-fill); border: 1px solid currentColor; border-radius: 4px;
+         font-size: 11px; font-weight: 600; padding: 0 5px; margin-left: 4px; white-space: nowrap; }
+  .missing { display: inline-block; color: var(--unknown); background: var(--unknown-fill); border: 1px solid currentColor; border-radius: 4px;
+             font-size: 11px; font-weight: 600; padding: 0 5px; white-space: nowrap; }
   .banner { padding: 10px 12px; background: var(--soft); border-radius: 8px; overflow-wrap: anywhere; }
   .banner p { margin: 4px 0 0; }
   .coverage { display: flex; flex-wrap: wrap; gap: 4px 20px; margin: 8px 0 0; }
@@ -88,11 +112,11 @@
     .token-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   }
   .alerts { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 6px; }
-  .alert { border: 1px solid var(--bad); color: var(--bad); border-radius: 6px; padding: 4px 8px; font-size: 13px; }
-  .jump-links { display: flex; flex-wrap: wrap; gap: 4px 12px; margin: 8px 0 0; font-size: 13px; }
+  .alert { border: 1px solid var(--bad); color: var(--bad); border-radius: 6px; padding: 4px 8px; font-size: 13px; max-width: 100%; overflow-wrap: anywhere; }
+  .jump-links { display: flex; flex-wrap: wrap; gap: 6px 12px; margin: 10px 0 0; font-size: 13px; }
   details { margin-block: 8px; }
   details summary { cursor: pointer; color: var(--link); font-size: 13px; }
-  svg.chart { display: block; max-width: 100%; }
+  svg.chart { display: block; max-width: 100%; height: auto; }
   svg text { fill: var(--fg); font-size: 12px; }
   svg .grid { stroke: var(--line); stroke-width: 1; }
   .legend { display: flex; flex-wrap: wrap; gap: 8px 14px; font-size: 12px; color: var(--muted); margin-top: 6px; }
@@ -113,9 +137,34 @@
   .work-label { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 0 12px; font-size: 13px; }
   .work-track { height: 10px; margin-top: 3px; background: var(--line); border-radius: 3px; overflow: hidden; }
   .work-fill { height: 100%; background: var(--work-color, var(--series-0)); }
-  details.collapse-part { grid-column: 1 / -1; margin-block: 10px; }
-  details.collapse-part > summary { font-size: 15px; font-weight: 600; padding: 6px 0; }
-  details.collapse-part > .collapse-grid { display: grid; grid-template-columns: minmax(0, 1fr); gap: 14px; margin-top: 8px; }
+  details.collapse-part {
+    grid-column: 1 / -1;
+    margin-block: 0;
+    background: var(--card);
+    border: 1px solid var(--line);
+    border-radius: 8px;
+    padding: 10px 14px;
+    min-width: 0;
+  }
+  details.collapse-part > summary {
+    font-size: 15px;
+    font-weight: 600;
+    color: var(--fg);
+    padding: 2px 0;
+  }
+  details.collapse-part > summary .part-meta {
+    display: inline-block;
+    margin-left: 8px;
+    font-size: 13px;
+    font-weight: 400;
+    color: var(--muted);
+  }
+  details.collapse-part > .collapse-grid {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr);
+    gap: 14px;
+    margin-top: 10px;
+  }
   td.sample { white-space: normal; word-break: break-word; max-width: 48rem; font: 12px/1.35 ui-monospace, monospace; }
 </style>
 </head>
@@ -146,7 +195,7 @@
 <main id="main" tabindex="-1">
   <section class="wide" id="summary" aria-labelledby="summary-title">
     <h2 id="summary-title">At a glance</h2>
-    <p class="note" id="age">Loading…</p>
+    <p class="note" id="age" aria-live="polite">Loading…</p>
     <dl class="answers">
       <div><dt><a href="#quality-code">Writing good code</a></dt><dd id="glance-code">Loading…</dd></div>
       <div><dt><a href="#quality-review">Giving good reviews</a></dt><dd id="glance-review">Loading…</dd></div>
@@ -170,114 +219,134 @@
     </nav>
   </section>
 
-  <h2 class="part" id="part-quality">Quality first: writing code, giving reviews, and producing content</h2>
-  <section class="wide" id="quality-code"><h3>Which models write the highest-quality code? <span class="meta" id="quality-code-meta"></span></h3>
-    <p class="answer" id="quality-code-answer">Loading…</p>
-    <p class="note">Ranked by first-round PR approval, lower 7-day post-merge rework, and merge rate across code and infra writing tasks (read-only recon and refusals excluded). Check reviewed PR counts and 95% ranges before comparing models.</p>
-    <div id="quality-code-body">Loading…</div></section>
-  <section class="wide" id="quality-review"><h3>Which models give the most accurate reviews? <span class="meta" id="quality-review-meta"></span></h3>
-    <p class="answer" id="quality-review-answer">Loading…</p>
-    <p class="note">Ranked by blocking-finding precision (author-labelled real rate, then file-change precision) and readable-verdict rate, not review volume. Review count is shown last as sample context.</p>
-    <div id="quality-review-body">Loading…</div></section>
-  <section class="wide" id="quality-refusals"><h3>How often does each reviewer request changes by author and round? <span class="meta" id="quality-refusals-meta"></span></h3>
-    <p class="answer" id="quality-refusals-answer">Loading…</p>
-    <p class="note">Shows approve vs changes requested per reviewer and author pair, split by round 1 and round 2+, plus the share of blocking findings that carried a suggested fix when recorded (unknown stays unknown, never 0).</p>
-    <div id="quality-refusals-body">Loading…</div></section>
-  <section class="wide" id="quality-content"><h3>Which models produce and verify the best content? <span class="meta" id="quality-content-meta"></span></h3>
-    <p class="answer" id="quality-content-answer">Loading…</p>
-    <p class="note">Covers curriculum and lab content writing alongside Ukrainian and source-verification content reviews. Compare completion, merges, and readable review verdicts with sample sizes in mind.</p>
-    <div id="quality-content-body">Loading…</div></section>
-
-  <h2 class="part" id="part-work-categories">What work did the fleet actually do?</h2>
-  <section class="wide" id="work-mix"><h3>How are settled tasks distributed across work categories? <span class="meta" id="work-mix-meta"></span></h3>
-    <p class="answer" id="work-mix-answer">Loading…</p>
-    <p class="note">Every settled task is grouped by what the work actually was (code writing, infra, content writing, reviews, docs, recon/triage, or design/advisory), with pre-start admission refusals separated from executed work. Deliverable write categories show merged share; reviews show approval share; read-only categories show completion.</p>
-    <div id="work-mix-body">Loading…</div></section>
-
-  <h2 class="part" id="part-choose">Trends, speed, rework, and job classes</h2>
-  <section class="wide" id="rework-section"><h3>How often does a merged PR need a fix within a week?</h3>
-    <p class="answer" id="rework-answer">Loading…</p>
-    <p class="note">Share of each author model's merges that a later fix or revert named within seven days in the same repository. The selected window applies to the end of those seven days. Merges need a full week of local history to count. A named fix is a sign of rework, not proof of a defect.</p>
-    <div id="rework">Loading…</div></section>
-  <section id="frontier-section"><h3><span id="frontier-title">Which models get first-round approval for the least time?</span> <span class="meta" id="chart-meta"></span></h3>
-    <p class="answer" id="frontier-answer">Loading…</p>
-    <p class="note">Each point compares first-round approval with recorded hours per merged task (or merged share when filtered to one job class). Look toward the upper left for higher approval or merged share at lower cost or time, and use the vertical ranges to judge uncertainty.</p>
-    <div class="controls">
-      <label>Job class <select id="pareto-class"><option value="all">All classes (PR approval)</option></select></label>
-      <label id="pareto-x-wrap">Horizontal axis <select id="pareto-x">
-        <option value="hours">Hours per merge (cost)</option>
-        <option value="speed">Median write minutes (speed)</option>
-      </select></label>
+  <details class="wide collapse-part" id="part-quality">
+    <summary>Quality scorecard <span class="part-meta" id="part-quality-meta">Writing code, giving reviews, reviewer rounds, and content acceptance</span></summary>
+    <div class="collapse-grid">
+      <section class="wide" id="quality-code"><h3>Which models write the highest-quality code? <span class="meta" id="quality-code-meta"></span></h3>
+        <p class="answer" id="quality-code-answer">Loading…</p>
+        <p class="note">Ranked by first-round PR approval, lower 7-day post-merge rework, and merge rate across code and infra writing tasks (read-only recon and refusals excluded). Check reviewed PR counts and 95% ranges before comparing models.</p>
+        <div id="quality-code-body">Loading…</div></section>
+      <section class="wide" id="quality-review"><h3>Which models give the most accurate reviews? <span class="meta" id="quality-review-meta"></span></h3>
+        <p class="answer" id="quality-review-answer">Loading…</p>
+        <p class="note">Ranked by blocking-finding precision (author-labelled real rate, then file-change precision) and readable-verdict rate, not review volume. Review count is shown last as sample context.</p>
+        <div id="quality-review-body">Loading…</div></section>
+      <section class="wide" id="quality-refusals"><h3>How often does each reviewer request changes by author and round? <span class="meta" id="quality-refusals-meta"></span></h3>
+        <p class="answer" id="quality-refusals-answer">Loading…</p>
+        <p class="note">Shows approve vs changes requested per reviewer and author pair, split by round 1 and round 2+, plus the share of blocking findings that carried a suggested fix when recorded (unknown stays unknown, never 0).</p>
+        <div id="quality-refusals-body">Loading…</div></section>
+      <section class="wide" id="quality-content"><h3>Which models produce and verify the best content? <span class="meta" id="quality-content-meta"></span></h3>
+        <p class="answer" id="quality-content-answer">Loading…</p>
+        <p class="note">Ranks catalog models on recorded content PR acceptance (published verdicts of record) across curriculum and lab content writing alongside Ukrainian and source-verification content reviews. Finished and merged counts show delivery, not quality; models without recorded acceptance are labelled with their task count.</p>
+        <div id="quality-content-body">Loading…</div></section>
     </div>
-    <div id="chart">Loading…</div>
-    <div class="note" id="recommend">Loading…</div></section>
-  <section id="trends-section"><h3>Is each model getting better or worse week by week?</h3>
-    <p class="answer" id="trends-answer">Loading…</p>
-    <p class="note">Higher points mean a larger share of that UTC week's write tasks merged (or reviewed PRs approved first round), among the busiest models with at least 10 tasks in the window. Use full weeks with enough tasks to compare changes over time.</p>
-    <div class="controls">
-      <label>Measure <select id="trends-metric">
-        <option value="landed">Merged share (write tasks)</option>
-        <option value="approval">First-round approval (PRs)</option>
-      </select></label>
+  </details>
+
+  <details class="wide collapse-part" id="part-work-categories">
+    <summary>Work categories <span class="part-meta" id="part-work-categories-meta">Settled tasks grouped by work type</span></summary>
+    <div class="collapse-grid">
+      <section class="wide" id="work-mix"><h3>How are settled tasks distributed across work categories? <span class="meta" id="work-mix-meta"></span></h3>
+        <p class="answer" id="work-mix-answer">Loading…</p>
+        <p class="note">Every settled task is grouped by what the work actually was (code writing, infra, content writing, reviews, docs, recon/triage, or design/advisory), with pre-start admission refusals separated from executed work. Deliverable write categories show merged share; reviews show approval share; read-only categories show completion.</p>
+        <div id="work-mix-body">Loading…</div></section>
     </div>
-    <div id="trends">Loading…</div></section>
-  <section id="durations-section"><h3>How long does a write task take with each model?</h3>
-    <p class="answer" id="boxes-answer">Loading…</p>
-    <p class="note">The box spans the middle half of timed writes, the line inside marks the median, and the whisker ends at the time that 90% finished within. Shorter times are better for comparable work that merges.</p>
-    <div id="boxes">Loading…</div></section>
-  <section id="ukrainian-section"><h3>Which models merge Ukrainian-language work?</h3>
-    <p class="answer" id="ukrainian-answer">Loading…</p>
-    <p class="note">These Ukrainian task classes report merged writes and how often reviewers approved. Prefer a higher merged share on comparable writes with enough tasks, and use review approval to understand reviewer behavior.</p>
-    <div id="ukrainian">Loading…</div></section>
-  <section class="wide" id="jobs"><h3>Which model merges the most work in each job class? <span class="meta" id="jobs-meta"></span></h3>
-    <p class="answer" id="jobs-answer">Loading…</p>
-    <p class="note">Compare merged share within each job class and check the range and hours per merge. A star marks the highest positive share among models with at least 10 tasks in that class, including ties.</p>
-    <div id="jobs-body">Loading…</div></section>
+  </details>
 
-  <h2 class="part" id="part-review">How strict and accurate are reviewers?</h2>
-  <section class="wide" id="accuracy-section"><h3>How often does a reviewer's blocking finding change the code, and how often do authors judge it real? <span class="meta" id="accuracy-meta"></span></h3>
-    <p class="answer" id="accuracy-answer">Loading…</p>
-    <p class="note">Each blocking (P0–P1) finding counts as fixed when the author changed its file before the same reviewer approved, and as dismissed when that reviewer approved with the file unchanged. Higher precision means the cited files changed for more of a reviewer's blocking findings, which shows a change, not that the finding was right (a merge from main can change a file too); the author labels below judge whether a finding was real. Check the settled count and range before comparing reviewers. Only verdicts the recorder published count: a blocking reply with no recorded publication is of unknown publication and is left out. The author labels follow the table.</p>
-    <div id="accuracy">Loading…</div></section>
-  <section id="strictness-section"><h3>Which reviewers approve most, and how many serious findings do they raise?</h3>
-    <p class="answer" id="strictness-answer">Loading…</p>
-    <p class="note">Higher points approve more often, and points farther right report more serious (P0–P2) findings per review that has a findings count. Compare similar assignments and read the ranges before calling a reviewer strict or lenient.</p>
-    <div id="strictness">Loading…</div></section>
-  <section id="levels-section"><h3>Does a higher reviewer effort level give better reviews?</h3>
-    <p class="answer" id="levels-answer">Loading…</p>
-    <p class="note">Compare recorded reviewer effort levels by readable results, first-round approval, runtime and usage linked to merges. Look for more readable results and lower time or allowance cost on similar work with enough observations.</p>
-    <label>Reviewer model <select id="level-model"></select></label>
-    <div id="levels">Loading…</div></section>
-  <section class="wide" id="matrix-section"><h3>How often does each reviewer approve each author's PRs first time? <span class="meta" id="matrix-meta"></span></h3>
-    <p class="answer" id="matrix-answer">Loading…</p>
-    <p class="note">Each cell shows the share of an author's PRs that the named reviewer approved first time. Read down one reviewer column in a single class for higher first-round approval, and check the count before comparing.</p>
-    <label>Review class <select id="matrix-class"><option value="all">all classes</option></select></label>
-    <div id="matrix">Loading…</div></section>
+  <details class="wide collapse-part" id="part-choose">
+    <summary>Trends, speed, rework, and job classes <span class="part-meta" id="part-choose-meta">7-day rework, frontier, weekly trends, durations, Ukrainian, and job classes</span></summary>
+    <div class="collapse-grid">
+      <section class="wide" id="rework-section"><h3>How often does a merged PR need a fix within a week?</h3>
+        <p class="answer" id="rework-answer">Loading…</p>
+        <p class="note">Share of each author model's merges that a later fix or revert named within seven days in the same repository. The selected window applies to the end of those seven days. Merges need a full week of local history to count. A named fix is a sign of rework, not proof of a defect.</p>
+        <div id="rework">Loading…</div></section>
+      <section id="frontier-section"><h3><span id="frontier-title">Which models get first-round approval for the least time?</span> <span class="meta" id="chart-meta"></span></h3>
+        <p class="answer" id="frontier-answer">Loading…</p>
+        <p class="note">Each point compares first-round approval with recorded hours per merged task (or merged share when filtered to one job class). Look toward the upper left for higher approval or merged share at lower cost or time, and use the vertical ranges to judge uncertainty.</p>
+        <div class="controls">
+          <label>Job class <select id="pareto-class"><option value="all">All classes (PR approval)</option></select></label>
+          <label id="pareto-x-wrap">Horizontal axis <select id="pareto-x">
+            <option value="hours">Hours per merge (cost)</option>
+            <option value="speed">Median write minutes (speed)</option>
+          </select></label>
+        </div>
+        <div id="chart">Loading…</div>
+        <div class="note" id="recommend">Loading…</div></section>
+      <section id="trends-section"><h3>Is each model getting better or worse week by week?</h3>
+        <p class="answer" id="trends-answer">Loading…</p>
+        <p class="note">Higher points mean a larger share of that UTC week's write tasks merged (or reviewed PRs approved first round), among the busiest models with at least 10 tasks in the window. Use full weeks with enough tasks to compare changes over time.</p>
+        <div class="controls">
+          <label>Measure <select id="trends-metric">
+            <option value="landed">Merged share (write tasks)</option>
+            <option value="approval">First-round approval (PRs)</option>
+          </select></label>
+        </div>
+        <div id="trends">Loading…</div></section>
+      <section id="durations-section"><h3>How long does a write task take with each model?</h3>
+        <p class="answer" id="boxes-answer">Loading…</p>
+        <p class="note">The box spans the middle half of timed writes, the line inside marks the median, and the whisker ends at the time that 90% finished within. Shorter times are better for comparable work that merges.</p>
+        <div id="boxes">Loading…</div></section>
+      <section id="ukrainian-section"><h3>Which models merge Ukrainian-language work?</h3>
+        <p class="answer" id="ukrainian-answer">Loading…</p>
+        <p class="note">These Ukrainian task classes report merged writes and how often reviewers approved. Prefer a higher merged share on comparable writes with enough tasks, and use review approval to understand reviewer behavior.</p>
+        <div id="ukrainian">Loading…</div></section>
+      <section class="wide" id="jobs"><h3>Which model merges the most work in each job class? <span class="meta" id="jobs-meta"></span></h3>
+        <p class="answer" id="jobs-answer">Loading…</p>
+        <p class="note">Compare merged share within each job class and check the range and hours per merge. A star marks the highest positive share among models with at least 10 tasks in that class, including ties.</p>
+        <div id="jobs-body">Loading…</div></section>
+    </div>
+  </details>
 
-  <h2 class="part" id="part-work">Where do the tokens and task endings go?</h2>
-  <section class="wide" id="token-use"><h3>Where do the tokens go, and how many are wasted? <span class="meta" id="tokens-window"></span></h3>
-    <p class="answer" id="tokens-answer">Loading…</p>
-    <div id="tokens-body">Loading…</div>
-    <details><summary>How providers report tokens</summary>
-      <p class="note">Codex fresh input is input minus cache reads. Claude, Cursor and OpenCode add cache writes to fresh input. Gemini reports fresh input directly. Cached input counts cache reads. Add the separate thinking or reasoning counter to output for Gemini, Cursor and OpenCode. Codex and Claude output already include it.</p>
-      <p class="note">Rates divide recorded tokens for work that settled in the window by PRs observed merging in the same window. Rates need readable local origin/main history for every registered repository. Cache hit is cached input divided by fresh plus cached input. Token volume does not measure price.</p>
-    </details>
-  </section>
-  <section id="failures-section"><h3>How do each model's write tasks end?</h3>
-    <p class="answer" id="failures-answer">Loading…</p>
-    <p class="note">Bar length shows how many write tasks settled for each model, and the coloured segments show how they ended. A larger Done share means fewer runs ended in other states; the full write table shows the share that merged.</p>
-    <div id="failures">Loading…</div></section>
-  <section id="delivery-section"><h3>Why did write tasks end with nothing to deliver?</h3>
-    <p class="answer" id="delivery-answer">Loading…</p>
-    <p class="note">Counts use the cause recorded at dispatch settlement. Missing causes count under No commits or unknown.</p>
-    <div id="delivery-causes">Loading…</div></section>
-  <section id="never-section"><h3>Why did some dispatches never start?</h3>
-    <p class="answer" id="never-answer">Loading…</p>
-    <p class="note">These counts group dispatches refused before execution by cause and role. Fewer refusals generally mean fewer dispatches lost before work starts.</p>
-    <div id="never-started">Loading…</div></section>
+  <details class="wide collapse-part" id="part-review">
+    <summary>Reviewer accuracy, strictness, and matrix <span class="part-meta" id="part-review-meta">Blocking precision, author labels, strictness, effort levels, and first-round matrix</span></summary>
+    <div class="collapse-grid">
+      <section class="wide" id="accuracy-section"><h3>How often does a reviewer's blocking finding change the code, and how often do authors judge it real? <span class="meta" id="accuracy-meta"></span></h3>
+        <p class="answer" id="accuracy-answer">Loading…</p>
+        <p class="note">Each blocking (P0–P1) finding counts as fixed when the author changed its file before the same reviewer approved, and as dismissed when that reviewer approved with the file unchanged. Higher precision means the cited files changed for more of a reviewer's blocking findings, which shows a change, not that the finding was right (a merge from main can change a file too); the author labels below judge whether a finding was real. Check the settled count and range before comparing reviewers. Only verdicts the recorder published count: a blocking reply with no recorded publication is of unknown publication and is left out. The author labels follow the table.</p>
+        <div id="accuracy">Loading…</div></section>
+      <section id="strictness-section"><h3>Which reviewers approve most, and how many serious findings do they raise?</h3>
+        <p class="answer" id="strictness-answer">Loading…</p>
+        <p class="note">Higher points approve more often, and points farther right report more serious (P0–P2) findings per review that has a findings count. Compare similar assignments and read the ranges before calling a reviewer strict or lenient.</p>
+        <div id="strictness">Loading…</div></section>
+      <section id="levels-section"><h3>Does a higher reviewer effort level give better reviews?</h3>
+        <p class="answer" id="levels-answer">Loading…</p>
+        <p class="note">Compare recorded reviewer effort levels by readable results, first-round approval, runtime and usage linked to merges. Look for more readable results and lower time or allowance cost on similar work with enough observations.</p>
+        <label>Reviewer model <select id="level-model"></select></label>
+        <div id="levels">Loading…</div></section>
+      <section class="wide" id="matrix-section"><h3>How often does each reviewer approve each author's PRs first time? <span class="meta" id="matrix-meta"></span></h3>
+        <p class="answer" id="matrix-answer">Loading…</p>
+        <p class="note">Each cell shows the share of an author's PRs that the named reviewer approved first time. Read down one reviewer column in a single class for higher first-round approval, and check the count before comparing.</p>
+        <label>Review class <select id="matrix-class"><option value="all">all classes</option></select></label>
+        <div id="matrix">Loading…</div></section>
+    </div>
+  </details>
+
+  <details class="wide collapse-part" id="part-work">
+    <summary>Tokens, task endings, and refusals <span class="part-meta" id="part-work-meta">Token use, write endings, delivery causes, and pre-start refusals</span></summary>
+    <div class="collapse-grid">
+      <section class="wide" id="token-use"><h3>Where do the tokens go, and how many are wasted? <span class="meta" id="tokens-window"></span></h3>
+        <p class="answer" id="tokens-answer">Loading…</p>
+        <div id="tokens-body">Loading…</div>
+        <details><summary>How providers report tokens</summary>
+          <p class="note">Codex fresh input is input minus cache reads. Claude, Cursor and OpenCode add cache writes to fresh input. Gemini reports fresh input directly. Cached input counts cache reads. Add the separate thinking or reasoning counter to output for Gemini, Cursor and OpenCode. Codex and Claude output already include it.</p>
+          <p class="note">Rates divide recorded tokens for work that settled in the window by PRs observed merging in the same window. Rates need readable local origin/main history for every registered repository. Cache hit is cached input divided by fresh plus cached input. Token volume does not measure price.</p>
+        </details>
+      </section>
+      <section id="failures-section"><h3>How do each model's write tasks end?</h3>
+        <p class="answer" id="failures-answer">Loading…</p>
+        <p class="note">Bar length shows how many write tasks settled for each model, and the coloured segments show how they ended. A larger Done share means fewer runs ended in other states; the full write table shows the share that merged.</p>
+        <div id="failures">Loading…</div></section>
+      <section id="delivery-section"><h3>Why did write tasks end with nothing to deliver?</h3>
+        <p class="answer" id="delivery-answer">Loading…</p>
+        <p class="note">Counts use the cause recorded at dispatch settlement. Missing causes count under No commits or unknown.</p>
+        <div id="delivery-causes">Loading…</div></section>
+      <section id="never-section"><h3>Why did some dispatches never start?</h3>
+        <p class="answer" id="never-answer">Loading…</p>
+        <p class="note">These counts group dispatches refused before execution by cause and role. Fewer refusals generally mean fewer dispatches lost before work starts.</p>
+        <div id="never-started">Loading…</div></section>
+    </div>
+  </details>
 
   <details class="wide collapse-part" id="part-tables">
-    <summary>Full raw tables (write tasks, review tasks, author PRs, risk &amp; diff size, pool allowance)</summary>
+    <summary>Full raw tables <span class="part-meta" id="part-tables-meta">Write tasks, review tasks, author PRs, risk &amp; diff size, and pool allowance</span></summary>
     <div class="collapse-grid">
       <section class="wide" id="write-section"><h3>What happened to every write task, by model and effort? <span class="meta" id="write-meta"></span></h3>
         <p class="answer" id="write-answer">Loading…</p>
@@ -421,7 +490,9 @@ function renderTokenUse(data, label) {
       : '<p class="muted">Cache hit ratio by model is unknown.</p>') + '</div></div>';
 }
 function tokensAnswer(data) {
-  if (!data || !Number.isFinite(data.tokens)) return "Token use is unknown for this window.";
+  if (!data) return "Token use is unknown for this window.";
+  if (data.tasks === 0) return "No settled runs recorded token use in this window.";
+  if (!Number.isFinite(data.tokens)) return "Token use is unknown for this window.";
   const [topKind, top] = Object.entries(data.by_work || {}).filter(([, group]) => Number.isFinite(group?.tokens))
     .sort(([, a], [, b]) => b.tokens - a.tokens)[0] || [];
   const largest = top && data.tokens ? `; ${(TOKEN_WORK[topKind] || topKind).toLowerCase()} used the most (${tokenPercent(top.tokens / data.tokens)})` : "";
@@ -462,6 +533,29 @@ function writeRow(r, kind) {
     + `${cell(hoursOf(r))}${cell(mins(r.wall_seconds.median) + timedOf(r))}${cell(mins(r.wall_seconds.p90))}</tr>`;
 }
 const UNPARSED_REASONS = ["missing_result", "too_big", "bad_format", "bad_fields"];
+const UNPARSED_REASON_LABELS = {
+  missing_result: "Missing result",
+  too_big: "Too big",
+  bad_format: "Bad format",
+  bad_fields: "Bad fields",
+  not_done: "Did not finish",
+  unknown: "Unknown",
+};
+const unparsedReasonLabel = (reason) => UNPARSED_REASON_LABELS[reason] || String(reason || "unknown").replaceAll("_", " ");
+const START_REFUSAL_LABELS = {
+  account: "Account refused",
+  admission_capacity: "Admission capacity",
+  boundary: "Sandbox boundary",
+  eligibility: "Model eligibility",
+  headroom: "Headroom limit",
+  model_unavailable: "Model unavailable",
+  placement: "Placement unavailable",
+  review_setup: "Review setup",
+  review_setup_refusal: "Review setup",
+  setup: "Launch setup",
+  unknown: "Unknown cause",
+};
+const startRefusalLabel = (cause) => START_REFUSAL_LABELS[cause] || String(cause || "unknown").replaceAll("_", " ");
 function reasonCell(count, sample) {
   const title = sample !== undefined && sample !== null ? ` title="${esc(sample)}"` : "";
   return `<td class="num"${title}>${num(count || 0)}</td>`;
@@ -502,12 +596,12 @@ function neverStartedAnswer(models) {
   const causes = [...neverStartedCauses(models)].map(([cause, c]) => [cause, c.write + c.review]).sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]));
   const total = causes.reduce((sum, [, count]) => sum + count, 0);
   if (!total) return "No dispatch was refused before it started in this selection.";
-  return `${plural(total, "dispatch", "dispatches")} ${total === 1 ? "was" : "were"} refused before ${total === 1 ? "it" : "they"} started; the most common cause was ${esc(causes[0][0].replaceAll("_", " "))} (${num(causes[0][1])}).`;
+  return `${plural(total, "dispatch", "dispatches")} ${total === 1 ? "was" : "were"} refused before ${total === 1 ? "it" : "they"} started; the most common cause was ${esc(startRefusalLabel(causes[0][0]).toLowerCase())} (${num(causes[0][1])}).`;
 }
 function neverStarted(models) {
   const causes = neverStartedCauses(models);
   const rows = [...causes].sort(([a], [b]) => a.localeCompare(b)).map(([cause, counts]) =>
-    `<tr><td>${esc(cause.replaceAll("_", " "))}</td>${cell(counts.write, counts.write ? "warn" : "")}${cell(counts.review, counts.review ? "warn" : "")}</tr>`);
+    `<tr><td>${esc(startRefusalLabel(cause))}</td>${cell(counts.write, counts.write ? "warn" : "")}${cell(counts.review, counts.review ? "warn" : "")}</tr>`);
   return rows.length ? table(["Cause", "Write tasks", "Reviews"], rows) : "<p>No recorded pre-start refusals.</p>";
 }
 function unparsedSamples(reviews) {
@@ -517,7 +611,7 @@ function unparsedSamples(reviews) {
     const levels = current.samples.get(m.model)?.unparsed_sample_efforts || {};
     for (const reason of UNPARSED_REASONS) {
       if (samples[reason] !== undefined && samples[reason] !== null) {
-        items.push(`<tr><td><b>${esc(m.model)}</b></td><td>${esc(levels[reason] || "unknown")}</td><td>${esc(reason)}</td>${cell(num(u[reason] || 0))}<td class="sample">${esc(samples[reason])}</td></tr>`);
+        items.push(`<tr><td><b>${esc(m.model)}</b></td><td>${esc(levels[reason] || "unknown")}</td><td>${esc(unparsedReasonLabel(reason))}</td>${cell(num(u[reason] || 0))}<td class="sample">${esc(samples[reason])}</td></tr>`);
       }
     }
   }
@@ -639,7 +733,7 @@ function placeLabels(labels, right, {color = () => "var(--fg)", minY = 12, maxY 
 function svgChart(width, height, label, body) {
   return `<svg class="chart" width="${width}" height="${height}" viewBox="0 0 ${width} ${height}" role="img" aria-label="${label}">${body}</svg>`;
 }
-function chartWidth(id) { return Math.max(260, Math.min(1000, $(id).clientWidth || 320)); }
+function chartWidth(id) { return Math.max(240, Math.min(1000, $(id).clientWidth || 320)); }
 function niceScale(maximum, width) {
   const ideal = (maximum || 1) / (width < 400 ? 4 : 6);
   const exponent = Math.floor(Math.log10(ideal)), base = 10 ** exponent;
@@ -1536,40 +1630,79 @@ function qualityRefusalsAnswer(data) {
   return `${esc(top.reviewer)} reviewing ${esc(top.author)} requested changes most often: ${pc(top.refusal_rate)} across ${plural(top.rounds, "round")} (${num(top.approved)} approved, ${num(top.changes_requested)} changes requested)${fixTxt}.`;
 }
 
+function contentAcceptedPrs(r) {
+  return typeof r.accepted_prs === "number" && r.accepted_prs > 0 ? r.accepted_prs : 0;
+}
 function renderQualityContent(data) {
-  const rows = (data.charts?.quality_leaders?.content || []).filter((r) => keepModel(r.model));
+  const rows = (data.charts?.quality_leaders?.content || []).filter((r) => keepAuthor(r.model));
   const catalogRows = rows.filter((r) => r.identity === "catalog");
   const shown = catalogRows.length ? catalogRows : rows;
+  const totalAccPrs = shown.reduce((s, r) => s + contentAcceptedPrs(r), 0);
   const totalW = shown.reduce((s, r) => s + (r.writing_tasks || 0), 0);
   const totalR = shown.reduce((s, r) => s + (r.review_tasks || 0), 0);
-  $("quality-content-meta").textContent = `${num(totalW)} content writes · ${num(totalR)} content reviews & checks`;
+  $("quality-content-meta").textContent = `${num(totalAccPrs)} reviewed content PRs · ${num(totalW)} content writes (delivery) · ${num(totalR)} content checks`;
   if (!shown.length) return '<p class="muted">No content writing or content review activity in this selection.</p>';
-  const body = shown.map((r, idx) => {
-    const top = idx === 0 && !r.low_sample && r.writing_tasks > 0;
+  const eligibleLeader = shown.find((r) => r.identity === "catalog" && contentAcceptedPrs(r) >= lowBelow() && r.first_round_approved !== null);
+  const body = shown.map((r) => {
+    const accPrs = contentAcceptedPrs(r);
+    const top = eligibleLeader === r;
+    const rowTasks = (r.writing_tasks || 0) + (r.review_tasks || 0);
+    const noAccLabel = r.writing_tasks ? plural(r.writing_tasks, "write task") : plural(rowTasks, "task");
+    const accCount = accPrs
+      ? nOf({n: accPrs, low_sample: accPrs < lowBelow()})
+      : `<span class="missing">No acceptance recorded</span><br><span class="muted">(${noAccLabel})</span>`;
+    const accFirst = accPrs && r.first_round_approved !== null
+      ? `${share(r.first_round_approved, accPrs)} <span class="muted">(${ciText(r.first_round_ci)})</span>`
+      : '<span class="muted">Unknown</span>';
+    const accEv = accPrs && r.approved_eventually !== null
+      ? share(r.approved_eventually, accPrs)
+      : '<span class="muted">Unknown</span>';
     const wDone = r.writing_tasks ? `${share(r.writing_done_rate, r.writing_tasks)} <span class="muted">(${num(r.writing_done)}/${num(r.writing_tasks)})</span>` : "—";
     const wLand = r.writing_tasks ? `${num(r.writing_landed)} <span class="muted">(${pc(r.writing_landed_rate || 0)})</span>` : "—";
-    const rDone = r.review_tasks ? `${num(r.review_done)} / ${num(r.review_tasks)}` : "—";
-    const rApp = r.review_results ? `${share(r.review_approve_rate, r.review_results)} <span class="muted">(${num(r.review_results)})</span>` : "—";
+    const rDone = r.review_tasks
+      ? `${num(r.review_done)} / ${num(r.review_tasks)}${r.review_results ? ` · ${share(r.review_approve_rate, r.review_results)} approve (${num(r.review_results)})` : ""}`
+      : "—";
     return `<tr class="${top ? "best" : ""}"><td>${named(r)}${top ? ' <strong class="good">★ Top content</strong>' : ""}</td>`
-      + cell(wDone, top ? "good" : "")
+      + cell(accCount)
+      + cell(accFirst, top ? "good" : "")
+      + cell(accEv)
+      + cell(wDone)
       + cell(wLand)
-      + cell(rDone)
-      + cell(rApp) + "</tr>";
+      + cell(rDone) + "</tr>";
   });
-  return table(["Model", "Content writes completed", "Content writes merged", "Content checks completed", "Content review approve %"], body);
+  return table([
+    "Model", "Content PRs reviewed", "First-round acceptance (range)", "Approved eventually",
+    "Writes finished (delivery)", "Writes merged (delivery)", "Content checks",
+  ], body);
 }
 function qualityContentAnswer(data) {
-  const rows = (data.charts?.quality_leaders?.content || []).filter((r) => keepModel(r.model));
-  const eligible = rows.filter((r) => r.identity === "catalog" && !r.low_sample);
-  if (!eligible.length) return `No catalog model has ${lowBelow()} or more content tasks in this selection yet.`;
-  const top = eligible[0];
-  const writePart = top.writing_tasks
-    ? `${pc(top.writing_done_rate || 0)} completed across ${plural(top.writing_tasks, "content write")} (${num(top.writing_landed)} merged)`
+  const rows = (data.charts?.quality_leaders?.content || []).filter((r) => keepAuthor(r.model));
+  const totalW = rows.reduce((s, r) => s + (r.writing_tasks || 0), 0);
+  const totalDone = rows.reduce((s, r) => s + (r.writing_done || 0), 0);
+  const totalLanded = rows.reduce((s, r) => s + (r.writing_landed || 0), 0);
+  const totalR = rows.reduce((s, r) => s + (r.review_tasks || 0), 0);
+  const totalAccPrs = rows.reduce((s, r) => s + contentAcceptedPrs(r), 0);
+  if (!rows.length) return "No content writing or content review activity in this selection.";
+  const eligible = rows.filter((r) => r.identity === "catalog" && contentAcceptedPrs(r) >= lowBelow() && r.first_round_approved !== null);
+  if (eligible.length) {
+    const top = eligible[0];
+    const ev = top.approved_eventually !== null ? `, ${pc(top.approved_eventually)} approved eventually` : "";
+    const deliv = top.writing_tasks
+      ? `; delivery: ${num(top.writing_done)}/${num(top.writing_tasks)} writes finished (${num(top.writing_landed)} merged)`
+      : "";
+    const unaccTasks = rows.filter((r) => contentAcceptedPrs(r) === 0).reduce((s, r) => s + (r.writing_tasks || 0), 0);
+    const unaccNote = unaccTasks ? `; no acceptance recorded for ${plural(unaccTasks, "content write")}` : "";
+    return `${esc(top.model)} leads content acceptance at ${pc(top.first_round_approved)} first-round approval (${plural(top.accepted_prs, "reviewed content PR")}${ev})${deliv}${unaccNote}.`;
+  }
+  const delivPart = totalW
+    ? ` Delivery only: ${num(totalDone)} of ${plural(totalW, "content write")} finished (${num(totalLanded)} merged)`
     : "";
-  const revPart = top.review_tasks
-    ? `${plural(top.review_tasks, "content review/check")}${top.review_results ? ` (${pc(top.review_approve_rate || 0)} approve)` : ""}`
-    : "";
-  return `${esc(top.model)} leads content work: ${[writePart, revPart].filter(Boolean).join("; ")}.`;
+  const checksPart = totalR ? `${delivPart ? ", plus " : " Delivery only: "}${plural(totalR, "content check")}` : "";
+  const tail = `${delivPart}${checksPart}${delivPart || checksPart ? "." : ""}`;
+  if (!totalAccPrs) {
+    return `No content acceptance was recorded across ${plural(totalW, "content write")} and ${plural(totalR, "content check")}, so no model is called best at content.${tail}`;
+  }
+  return `No catalog model has ${lowBelow()} or more reviewed content PRs yet (${plural(totalAccPrs, "reviewed content PR")} across ${plural(totalW, "content write")} and ${plural(totalR, "content check")}, low sample), so no model is called best at content.${tail}`;
 }
 
 function renderWorkMix(data) {
@@ -1664,9 +1797,71 @@ function retireDisplayedAge() {
 }
 function paintModelAge(records, label, reading) {
   const snapshotAge = Machinery.panelAgeSeconds(reading);
+  const bound = typeof Machinery.panelBoundSeconds === "function" ? Machinery.panelBoundSeconds(reading) : null;
   const age = Machinery.plainAge(snapshotAge);
-  const collected = age === null ? "Snapshot age unknown." : `The snapshot is ${age}.`;
-  $("age").textContent = `${num(records)} settled tasks across all models in ${label}. ${collected}`;
+  const stale = snapshotAge !== null && bound !== null && snapshotAge > bound;
+  const boundText = bound !== null ? ` (stale; older than ${Math.round(bound / 60)} min)` : "";
+  const collected = age === null ? "Snapshot age unknown." : `The snapshot is ${age}${stale ? boundText : ""}.`;
+  const el = $("age");
+  el.textContent = `${num(records)} settled tasks across all models in ${label}. ${collected}`;
+  if (el.classList && typeof el.classList.toggle === "function") el.classList.toggle("warn", stale);
+}
+function setUnavailableState(message, shortReason) {
+  current = null;
+  const ageEl = $("age");
+  ageEl.innerHTML = `<span class="error">${esc(message)}</span>`;
+  if (ageEl.classList && typeof ageEl.classList.toggle === "function") ageEl.classList.toggle("warn", false);
+  for (const id of ["glance-code", "glance-review", "glance-content", "glance-work"]) {
+    const el = $(id);
+    if (el) el.innerHTML = `<span class="missing">Unknown (${esc(shortReason)}).</span>`;
+  }
+}
+function updatePartSummaries(data) {
+  const setMeta = (id, text) => { const el = $(id); if (el) el.textContent = text; };
+  const ql = data.charts?.quality_leaders || {};
+  const codePrs = (ql.code_writing || []).reduce((s, r) => s + (r.prs || 0), 0);
+  const revCount = (ql.reviews || []).reduce((s, r) => s + (r.reviews || 0), 0);
+  const accPrs = (ql.content || []).reduce((s, r) => s + contentAcceptedPrs(r), 0);
+  setMeta("part-quality-meta", `${num(codePrs)} code PRs · ${num(revCount)} reviews · ${num(accPrs)} reviewed content PRs`);
+  const wc = data.charts?.work_categories;
+  if (wc && Number.isFinite(wc.total_tasks)) {
+    const otherPct = typeof wc.other_share === "number" ? `${num(wc.other_share * 100, 1)}% Other` : "Other unknown";
+    setMeta("part-work-categories-meta", `${num(wc.total_tasks)} tasks · ${otherPct}`);
+  }
+  const tu = data.token_use;
+  if (tu && Number.isFinite(tu.tokens)) {
+    setMeta("part-work-meta", `${compact(tu.tokens)} tokens · write endings, delivery causes, and refusals`);
+  }
+}
+function openTargetForHash(rawHash, scroll = true) {
+  const id = String(rawHash || "").replace(/^#/, "");
+  if (!id) return false;
+  let target = null;
+  try { target = $(decodeURIComponent(id)); } catch { target = $(id); }
+  if (!target) return false;
+  let opened = false;
+  if (target.tagName === "DETAILS" && !target.open) {
+    target.open = true;
+    opened = true;
+  }
+  let parent = target.parentElement && typeof target.parentElement.closest === "function"
+    ? target.parentElement.closest("details")
+    : null;
+  while (parent) {
+    if (!parent.open) {
+      parent.open = true;
+      opened = true;
+    }
+    parent = parent.parentElement && typeof parent.parentElement.closest === "function"
+      ? parent.parentElement.closest("details")
+      : null;
+  }
+  if (opened && current) renderCharts();
+  updateTableScroll();
+  if (scroll && typeof target.scrollIntoView === "function") {
+    target.scrollIntoView({block: "start"});
+  }
+  return true;
 }
 function render() {
   if (!current) return;
@@ -1750,6 +1945,7 @@ function render() {
     : data.idle_catalog_models.length
     ? `Catalog models with no task in this window: ${data.idle_catalog_models.join(", ")}.`
     : "";
+  updatePartSummaries(data);
   updateTableScroll();
 }
 function sampleStamp(window) {
@@ -1785,8 +1981,26 @@ async function load() {
     const response = await fetch(`/api/fleet/model-stats?window=${encodeURIComponent(name)}&view=page`, {cache: "no-store"});
     const receivedAt = Date.now();
     const receivedMono = Machinery.snapshotClockStamp();
-    data = await response.json();
-    if (!response.ok) throw new Error(`HTTP ${response.status}`);
+    if (response.status === 401 || response.status === 403) {
+      if (generation !== loadGeneration) return;
+      retireDisplayedAge();
+      setUnavailableState(`Refused (HTTP ${response.status}): access to model statistics was denied.`, "reading refused");
+      return;
+    }
+    if (!response.ok) {
+      if (generation !== loadGeneration) return;
+      retireDisplayedAge();
+      setUnavailableState(`Unavailable (HTTP ${response.status}): model statistics could not be loaded.`, `HTTP ${response.status}`);
+      return;
+    }
+    try {
+      data = await response.json();
+    } catch {
+      if (generation !== loadGeneration) return;
+      retireDisplayedAge();
+      setUnavailableState("Malformed response: model statistics returned unreadable JSON.", "malformed response");
+      return;
+    }
     snapshotReading = {
       ageHeader: response.headers.get("X-Snapshot-Age-S"),
       boundHeader: response.headers.get("X-Snapshot-Stale-After-S"),
@@ -1797,14 +2011,24 @@ async function load() {
   } catch (err) {
     if (generation !== loadGeneration) return;
     retireDisplayedAge();
-    $("age").innerHTML = `<span class="error">unavailable: ${esc(err.message)}</span>`;
+    setUnavailableState(`Unavailable: ${err.message}`, "source unavailable");
     return;
   }
   if (generation !== loadGeneration) return;
+  if (!data || typeof data !== "object") {
+    retireDisplayedAge();
+    setUnavailableState("Malformed response: model statistics returned an empty payload.", "malformed response");
+    return;
+  }
   if (data.status === "pending") {
     retireDisplayedAge();
     $("age").textContent = `Collecting… retrying in ${retry} s`;
     setTimeout(load, retry * 1000);
+    return;
+  }
+  if (data.status !== "ok" || !data.window || typeof data.window.since !== "string" || !Array.isArray(data.models)) {
+    retireDisplayedAge();
+    setUnavailableState("Malformed response: model statistics payload is incomplete.", "malformed response");
     return;
   }
   const since = data.window.since.slice(0, 16).replace("T", " ");
@@ -1833,6 +2057,7 @@ async function load() {
   if ([...levelModel.options].some((option) => option.value === previousModel)) levelModel.value = previousModel;
   render();
   renderLevels();
+  if (typeof location === "object" && location && location.hash) openTargetForHash(location.hash, true);
   const samples = await samplesPromise;
   if (generation !== loadGeneration || current === null) return;
   const pageWindow = sampleStamp(data.window);
@@ -1867,7 +2092,23 @@ window.addEventListener("resize", () => {
   if (current) renderCharts();
   updateTableScroll();
 });
-document.addEventListener("toggle", updateTableScroll, true);
+window.addEventListener("hashchange", () => {
+  openTargetForHash(location.hash, true);
+});
+document.addEventListener("click", (event) => {
+  const link = event.target?.closest?.('a[href^="#"]');
+  if (!link) return;
+  const hash = link.getAttribute("href");
+  if (hash && hash.length > 1) openTargetForHash(hash, true);
+});
+document.addEventListener("toggle", (event) => {
+  const el = event.target;
+  if (el?.tagName === "DETAILS" && el.open && current && el.querySelector?.("#chart, #trends, #strictness, #boxes")) {
+    renderCharts();
+  }
+  updateTableScroll();
+}, true);
+if (location.hash) openTargetForHash(location.hash, false);
 load();
 </script>
 </body>
