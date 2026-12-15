@@ -168,6 +168,7 @@ def _readers() -> Any:
         session_streams_router,
         state_helpers,
         state_router,
+        subscription_usage,
         subscriptions,
         telemetry_router,
     )
@@ -176,7 +177,7 @@ def _readers() -> Any:
                            journal=journal_router, milestones=milestones_router, model_stats=model_stats_router,
                            ops=ops_router, opsec=opsec_sanitize, planning=planning,
                            session_streams=session_streams_router, state_helpers=state_helpers, state=state_router,
-                           subscriptions=subscriptions, telemetry=telemetry_router)
+                           sub_usage=subscription_usage, subscriptions=subscriptions, telemetry=telemetry_router)
 
 
 def _free_resets(account: Mapping[str, Any]) -> dict[str, Any]:
@@ -580,7 +581,14 @@ def _brief_prs_and_repos(
     empty_repos: dict[str, Any] = {"repositories": [], "unattributed_workers": None, "main_ci_problem": False}
     if stored is None:
         return _brief_src("pull_requests", None, bound, now, reason="pull_requests_pending"), [], 0, empty_repos, []
-    payload = prs._with_live_workers(stored[0], prs._live_workers(ctx, cache_only=True))
+    # Read live_by_repository strictly cache-only (wake=False); git_hygiene_router._live_workers wakes a dormant writer.
+    active_reading = readers.delegate.active_snapshot(ctx).read_stored(wake=False)
+    live_workers: dict[str, int] | None = None
+    if active_reading is not None and active_reading[1] <= prs.LIVE_WORKERS_MAX_AGE_S:
+        raw_counts = active_reading[0].get("live_by_repository") if isinstance(active_reading[0], dict) else None
+        if isinstance(raw_counts, dict):
+            live_workers = {k: v for k, v in raw_counts.items() if isinstance(k, str) and type(v) is int}
+    payload = prs._with_live_workers(stored[0], live_workers)
     if payload.get("status") != "ok":
         return _brief_src("pull_requests", payload.get("observed_at"), bound, now, reason=f"pull_requests_{_token(payload.get('reason')) or 'unknown'}"), [], 0, empty_repos, []
     items: list[dict[str, Any]] = []
@@ -706,7 +714,9 @@ def _brief_running_out(ctx: Any, readers: Any, now: datetime) -> dict[str, Any]:
                              left=ai._figure(None if lb else ai._nonnegative(data.get("balance")), "estimate", local["observed_at"]),
                              expiry=ai._figure(data.get("target_at"), "estimate", local["observed_at"]))
             credit_rows.append({**row, "spent_lower_bound": True} if lb else row)
-    credit_rows.extend(ai._other_credits(ai.get_api_accounts_snapshot()))
+    # Cache-only prepaid API snapshots: get_api_accounts_snapshot() can call trigger_api_account_background_refresh().
+    api_snaps = {p: readers.sub_usage._api_account_snapshot(p) for p in readers.sub_usage.API_ACCOUNT_PROVIDERS}
+    credit_rows.extend(ai._other_credits(api_snaps))
     limits = ai.build_limits(account_rows=rows, active_pools=subs.active_pool_ids(),
                              pool_states=subs.pool_statuses(snapshot, config=config, now=now, readings=subs.READINGS),
                              credit_rows=credit_rows, credit_statuses=credit_statuses, credit_models=credit_models,

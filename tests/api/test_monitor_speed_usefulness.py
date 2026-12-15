@@ -276,7 +276,7 @@ assert.ok(information, 'information block');
 assert.match(information, /Pool allowance is back: Grok\+Cursor/);
 assert.doesNotMatch(problems, /Pool allowance is back/);
 assert.match(renderAlerts({status: 'ok', heartbeat: true, alerts: []}), /Nothing firing\./);
-assert.match(problems, /<details class="brief-subfold" data-subfold-key="alerts-more"><summary>and 3 more<\/summary>/);
+assert.match(problems, /<details class="brief-subfold" data-subfold-key="alerts-more" data-rendered-state="0"><summary>and 3 more<\/summary>/);
 assert.equal(renderChips({machinery: {alerts: {firing: 0, critical: 0}}}), '');
 assert.match(renderChips({machinery: {alerts: {firing: 1, critical: 1}}}), /class="chip bad"[^>]*><b>1<\/b> alert firing/);
 assert.match(renderAlerts({status: 'ok', heartbeat: true, alerts: [
@@ -941,7 +941,8 @@ globalThis.fetch = async (url) => {
     assert.equal(target.innerHTML, beforeFocus);
     document.activeElement = null;
 
-    // F4: async toggle after programmatic auto-open does not lock manualFoldState, so recovery re-folds.
+    // F4: async toggle after programmatic auto-open does not lock manualFoldState, so recovery re-folds,
+    // and manual close of a problem stays closed until recovery.
     const alDisc = document.getElementById('alerts-disclosure');
     manualFoldState.clear();
     alDisc.open = false;
@@ -951,25 +952,65 @@ globalThis.fetch = async (url) => {
     assert.equal(manualFoldState.has('alerts'), false);
     syncFoldDisclosure('alerts', false);
     assert.equal(alDisc.open, false);
+    // Manual close during active problem stays closed until recovery, then auto-opens on a new problem.
+    syncFoldDisclosure('alerts', true);
+    alDisc.open = false;
+    recordFoldDisclosureToggle({target: alDisc});
+    syncFoldDisclosure('alerts', true);
+    assert.equal(alDisc.open, false);
+    syncFoldDisclosure('alerts', false);
+    syncFoldDisclosure('alerts', true);
+    assert.equal(alDisc.open, true);
 
-    // F3: failed refresh after a good one clears chips, marks all 4 age badges Unknown, clears repo-status,
-    // and applies pending error to a focused box once focus leaves.
+    // F3: failed 503 refresh after a good brief keeps the last good reading so the 1-second clock keeps ageing
+    // badges, chips, repo-status, and sections to stale while showing the refresh error beside it.
     const origFetch = globalThis.fetch;
     try {
+      const populatedBrief = {
+        ...briefPayload,
+        blocked: {...briefPayload.blocked, total: 3},
+        delivered: {...briefPayload.delivered, total_24h: 4},
+        repo_status: {source: 'pull_requests', state: 'fresh', age_s: 10, bound_s: 210, main_ci_problem: false,
+          repositories: [{name: 'machinery', status: 'ok', open: 1, queued: 0, ci_red: 0, main_ci: 'success', live_workers: 2}]},
+      };
+      globalThis.fetch = async () => ({ok: true, status: 200, headers: {get: () => null}, text: async () => JSON.stringify(populatedBrief)});
+      await refreshBrief();
+      briefReading = {...briefReading, receivedAt: fixedNow, receivedMono: undefined, _heldElapsedS: 0};
+      assert.match(document.getElementById('chips').innerHTML, /<b>3<\/b> blocked/);
+      assert.match(document.getElementById('repo-status-content').innerHTML, /class="ok">green</);
+
       globalThis.fetch = async () => ({ok: false, status: 503, headers: {get: () => null}, text: async () => '{}'});
+      await refreshBrief();
+      assert.match(document.getElementById('last-refresh').textContent, /^Couldn't refresh,/);
+      assert.equal(document.getElementById('refresh-retry').hidden, false);
+      assert.match(document.getElementById('brief-machinery-content').innerHTML, /Refresh failed at/);
+
+      // Advancing clock +2 hours ages every badge, chip, and repo-status cell to stale while keeping refresh error pinned.
+      paintBrief(fixedNow + 7200000);
+      assert.match(document.getElementById('last-refresh').textContent, /^Couldn't refresh,/);
+      for (const ageId of ['brief-blocked-age', 'brief-limits-age', 'brief-delivered-age', 'repo-status-age']) {
+        assert.match(document.getElementById(ageId).textContent, /^Stale/);
+        assert.equal(document.getElementById(ageId).className, 'age bad');
+      }
+      assert.match(document.getElementById('chips').innerHTML, /blocked \(stale\)/);
+      assert.match(document.getElementById('chips').innerHTML, /delivered \(24h, stale\)/);
+      assert.match(document.getElementById('repo-status-content').innerHTML, /green \(stale\)/);
+      assert.doesNotMatch(document.getElementById('repo-status-content').innerHTML, /class="ok">green</);
+
+      // A 403 refusal clears chips, marks badges Unavailable, and applies pending error to a focused box once focus leaves.
+      globalThis.fetch = async () => ({ok: false, status: 403, headers: {get: () => null}, text: async () => '{}'});
+      const beforeRefuse = target.innerHTML;
       document.activeElement = focusedChild;
       await refreshBrief();
       assert.equal(document.getElementById('chips').innerHTML, '');
       for (const ageId of ['brief-blocked-age', 'brief-limits-age', 'brief-delivered-age', 'repo-status-age']) {
-        assert.equal(document.getElementById(ageId).textContent, 'Unknown');
-        assert.equal(document.getElementById(ageId).className, 'age bad');
+        assert.equal(document.getElementById(ageId).textContent, 'Unavailable');
+        assert.equal(document.getElementById(ageId).className, 'age');
       }
-      assert.match(document.getElementById('repo-status-content').innerHTML, /couldn(?:&#39;|')t load/i);
-      // Focused delivered box kept its old content while focused, then flips to error on next tick once focus leaves.
-      assert.equal(target.innerHTML, beforeFocus);
+      assert.equal(target.innerHTML, beforeRefuse);
       document.activeElement = null;
-      paintBrief(fixedNow + 71000);
-      assert.match(target.innerHTML, /couldn(?:&#39;|')t load/i);
+      paintBrief(fixedNow + 7201000);
+      assert.match(target.innerHTML, /isn't available in this view/);
     } finally {
       globalThis.fetch = origFetch;
     }

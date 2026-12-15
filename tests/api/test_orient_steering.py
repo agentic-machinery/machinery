@@ -682,7 +682,7 @@ def test_steering_cache_only_nonblocking_wake_restart_and_search_cap(tmp_path, m
     monkeypatch.setattr(milestones_router, "schedule_cache_refresh", lambda key, *_a, **_k: scheduled.append(key))
     planning.warm_planning(ctx)
     milestones_router.warm_milestones(ctx)
-    assert len(scheduled) == 3 and any(":milestones" in key for key in scheduled)
+    assert len(scheduled) == 4 and any(key.endswith(":milestones") for key in scheduled) and any(key.endswith(":milestones_history") for key in scheduled)
     assert {planning.warm_planning, milestones_router.warm_milestones, ops_router.warm_alerts,
             journal_router.warm_owner_waits, telemetry_router.warm_public_failures} <= set(api_main._STEERING_WARM_STEPS)
 
@@ -722,37 +722,33 @@ def test_steering_cache_only_nonblocking_wake_restart_and_search_cap(tmp_path, m
 
 def test_monitor_brief_contract_local_guard_no_collection_and_unchanged_steering(tmp_path, monkeypatch, clean_caches):
     """Defect class: /api/monitor/brief/v1 bypasses the local guard, caches responses, gets shadowed by static files,
-    starts a collection or provider call, drops healthy sections when one reader fails, or mutates steering output."""
-    from lu_machinery.api import ai_accounts, session_streams_router
+    starts a collection, background refresh, or provider call from any reader, drops healthy sections when one reader
+    fails, or mutates steering output."""
+    from lu_machinery.api import ai_accounts, session_streams_router, subscription_usage
 
     ctx = fixture_context(tmp_path)
     app = api_main.create_app(ctx)
 
     def never(*_a, **_k):
-        raise AssertionError("brief read started a collection or external call")
+        raise AssertionError("brief read started a collection, background refresh, or external call")
+
+    def strict_provider_usage(provider: str, *, kick_refresh: bool = True, **_kwargs):
+        assert kick_refresh is False, f"brief woke provider usage refresh for {provider}"
+        return None
 
     for module, name in ((planning, "schedule_cache_refresh"), (milestones_router, "schedule_cache_refresh"),
                          (git_hygiene_router, "schedule_cache_refresh"), (model_stats_router, "_refresh_off_loop"),
-                         (git_hygiene_router, "compute_pull_requests"), (planning, "collect_issues"),
-                         (ai_accounts, "_read_report"), (journal_router, "owner_waits_reading")):
+                         (git_hygiene_router, "compute_pull_requests"), (git_hygiene_router, "_live_workers"),
+                         (planning, "collect_issues"), (ai_accounts, "_read_report"),
+                         (journal_router, "owner_waits_reading"),
+                         (subscription_usage, "trigger_api_account_background_refresh"),
+                         (subscription_usage, "get_api_accounts_snapshot")):
         monkeypatch.setattr(module, name, never)
+    monkeypatch.setattr(subscription_usage, "get_provider_usage_data", strict_provider_usage)
 
-    monkeypatch.setattr(journal_router, "stored_owner_waits", lambda _ctx: {
-        "response_schema_version": "owner_waits.v1", "availability": "available", "observed_at": _z(_NOW),
-        "as_of": _z(_NOW - timedelta(seconds=10)), "total": 0, "items": [],
-    })
-    monkeypatch.setattr(ops_router, "stored_alerts", lambda _ctx: {
-        "status": "ok", "observed_at": _z(_NOW - timedelta(seconds=5)), "heartbeat": True, "alerts": [],
-    })
-    monkeypatch.setattr(telemetry_router, "stored_public_failures", lambda _ctx: {
-        "status": "ok", "observed_at": _z(_NOW - timedelta(seconds=15)),
-        "work_health": {"failed_work_total": 0, "recovered_work_total": 1, "refused_tasks_total": 12, "unknown_outcomes_total": 0},
-        "log_complete": True,
-    })
-    # One broken reader (coordinators raises) must never hide healthy sections.
+    # Leave every stored reader unpatched on empty caches so any accidental schedule_refresh=True or
+    # background refresh trigger hits the raising guards above. Only coordinators raises to prove isolation.
     monkeypatch.setattr(session_streams_router, "coordinator_status", lambda *_a, **_k: (_ for _ in ()).throw(RuntimeError("boom")))
-    # Do NOT stub stored_pull_requests, stored_planning, or stored_milestones: leave their caches empty so
-    # any accidental schedule_refresh=True call hits the raising `never` guards above.
 
     # Non-loopback caller is refused with 403 and no-store.
     remote = TestClient(app, base_url="http://127.0.0.1:8765", client=("192.0.2.9", 50000))
@@ -776,10 +772,9 @@ def test_monitor_brief_contract_local_guard_no_collection_and_unchanged_steering
     assert brief["blocked"]["sources"]["coordinators"]["state"] == "unknown"
     assert "reader_failed:RuntimeError" in brief["blocked"]["sources"]["coordinators"]["reason"]
     assert brief["delivered"]["state"] == "unknown"
-    assert brief["machinery"]["alerts"]["firing"] == 0
-    # Refused starts (admission: 12) and recovered work (1) are excluded from failed_work.
-    assert brief["machinery"]["failures"]["failed_work"] == 0
-    assert brief["machinery"]["failures"]["refused_starts"] == 12
+    assert brief["needs_answer"]["state"] == "unknown"
+    assert brief["machinery"]["alerts"]["state"] == "unknown"
+    assert brief["machinery"]["failures"]["state"] == "unknown"
 
 
 def test_monitor_brief_private_counts_only_no_wait_duplication_and_zero_decision_lead(tmp_path, monkeypatch, clean_caches):

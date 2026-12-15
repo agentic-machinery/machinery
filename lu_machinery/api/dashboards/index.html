@@ -309,13 +309,14 @@ function renderBriefDelivered(section, reading = null, now = Date.now()) {
   return staleNote + unreadNote + countHead + `<ul class="brief-list">${rows}</ul>` + sectionMetaFooter(section, st, more);
 }
 
-function renderBriefMachinery(mach, reading = null, now = Date.now(), brief = null) {
+function renderBriefMachinery(mach, reading = null, now = Date.now(), brief = null, refreshErr = null) {
   if (!mach || typeof mach !== "object") return '<span class="brief-machinery-title">Machinery:</span> <span class="warn">status unknown</span>';
   const elapsed = briefElapsedSeconds(reading, now);
   const al = sourceFreshness(mach.alerts, elapsed);
   const fa = sourceFreshness(mach.failures, elapsed);
   const dk = mach.disk && mach.disk.reason !== "disk_not_cached" ? sourceFreshness(mach.disk, elapsed) : null;
   const problems = [];
+  if (refreshErr) problems.push(`<span class="bad">Refresh failed at ${escapeHtml(refreshErr.at)}: ${escapeHtml(refreshErr.sentence)}</span>`);
   if (al.state !== "fresh") problems.push(`<a class="warn" href="#alerts">Alerts ${escapeHtml(al.state)}</a>`);
   else if (mach.alerts.firing > 0) problems.push(`<a class="${mach.alerts.critical ? "bad" : "warn"}" href="#alerts">${mach.alerts.firing} alert${mach.alerts.firing === 1 ? "" : "s"} firing</a>`);
   else if (mach.alerts.heartbeat !== true) problems.push('<a class="bad" href="#alerts">Alert heartbeat missing</a>');
@@ -433,7 +434,8 @@ const MAX_FOLD_ALERTS = 5;
 const manualSubfoldState = new Map();
 
 function subfoldOpenAttr(key) {
-  return manualSubfoldState.get(key) === true ? " open" : "";
+  const open = manualSubfoldState.get(key) === true;
+  return ` data-rendered-state="${open ? "1" : "0"}"${open ? " open" : ""}`;
 }
 
 function renderAlerts(alerts) {
@@ -554,17 +556,33 @@ function renderDisk(disk) {
   return blocks.join("") + (disk.unreported_servers ? `<p class="warn">${disk.unreported_servers} more server(s) run no disk census: unknown.</p>` : "");
 }
 
-function renderChips(brief) {
+function renderChips(brief, reading = null, now = Date.now()) {
   if (!brief) return "";
   const out = [];
   const blk = brief.blocked?.total;
-  if (typeof blk === "number") out.push(chip("#brief-blocked", blk, "blocked", blk ? "warn" : ""));
+  const blkSt = reading ? briefSectionState(brief.blocked, reading, now).state : (brief.blocked?.state || "fresh");
+  if (typeof blk === "number" && blkSt !== "unknown") {
+    const stale = blkSt === "stale";
+    out.push(chip("#brief-blocked", blk, stale ? "blocked (stale)" : "blocked", stale || blk ? "warn" : ""));
+  }
   const ro = brief.running_out?.runs_out_count;
-  if (typeof ro === "number" && ro > 0) out.push(chip("#brief-limits", ro, ro === 1 ? "limit runs out" : "limits run out", "warn"));
+  const limSt = reading ? briefSectionState(brief.running_out, reading, now).state : (brief.running_out?.state || "fresh");
+  if (typeof ro === "number" && ro > 0 && limSt !== "unknown") {
+    const stale = limSt === "stale";
+    out.push(chip("#brief-limits", ro, `${ro === 1 ? "limit runs out" : "limits run out"}${stale ? " (stale)" : ""}`, "warn"));
+  }
   const del = brief.delivered?.total_24h;
-  if (typeof del === "number") out.push(chip("#brief-delivered", del, "delivered (24h)"));
+  const delSt = reading ? briefSectionState(brief.delivered, reading, now).state : (brief.delivered?.state || "fresh");
+  if (typeof del === "number" && delSt !== "unknown") {
+    const stale = delSt === "stale";
+    out.push(chip("#brief-delivered", del, stale ? "delivered (24h, stale)" : "delivered (24h)", stale ? "warn" : ""));
+  }
   const af = brief.machinery?.alerts?.firing;
-  if (typeof af === "number" && af > 0) out.push(chip("#alerts", af, af === 1 ? "alert firing" : "alerts firing", brief.machinery.alerts.critical ? "bad" : "warn"));
+  const alSt = reading ? sourceFreshness(brief.machinery?.alerts, briefElapsedSeconds(reading, now)).state : (brief.machinery?.alerts?.state || "fresh");
+  if (typeof af === "number" && af > 0 && alSt !== "unknown") {
+    const stale = alSt === "stale";
+    out.push(chip("#alerts", af, `${af === 1 ? "alert firing" : "alerts firing"}${stale ? " (stale)" : ""}`, !stale && brief.machinery.alerts.critical ? "bad" : "warn"));
+  }
   return out.join("");
 }
 
@@ -577,6 +595,7 @@ const FOLD_PANELS = {
 };
 const manualFoldState = new Map();
 let briefReading = null;
+let briefRefreshError = null;
 let pendingErrorHtml = null;
 let briefBusy = false;
 const lastRenderedHtml = new Map();
@@ -625,6 +644,9 @@ function recordFoldDisclosureToggle(event) {
   const details = event?.target;
   const subKey = details?.dataset?.subfoldKey;
   if (subKey) {
+    const expectedSub = details.dataset.renderedState === "1";
+    if (Boolean(details.open) === expectedSub) return;
+    details.dataset.renderedState = details.open ? "1" : "0";
     manualSubfoldState.set(subKey, Boolean(details.open));
     return;
   }
@@ -739,10 +761,16 @@ function paintBrief(now = Date.now(), forceRender = false) {
     briefSectionState(brief.blocked, briefReading, now).state,
     briefSectionState(brief.running_out, briefReading, now).state,
     briefSectionState(brief.delivered, briefReading, now).state,
+    briefRefreshError ? briefRefreshError.at : "",
   ].join("|");
   if (forceRender || lastSectionStates.get("brief-machinery") !== machSig || !lastRenderedHtml.has("brief-machinery-content")) {
     lastSectionStates.set("brief-machinery", machSig);
-    setHtmlStable("brief-machinery-content", renderBriefMachinery(brief.machinery, briefReading, now, brief));
+    setHtmlStable("brief-machinery-content", renderBriefMachinery(brief.machinery, briefReading, now, brief, briefRefreshError));
+  }
+  const chipsEl = document.getElementById("chips");
+  if (chipsEl) {
+    const nextChips = renderChips(brief, briefReading, now);
+    if (chipsEl.innerHTML !== nextChips) chipsEl.innerHTML = nextChips;
   }
   const repoState = sourceFreshness(brief.repo_status, elapsed);
   const repoAgeEl = document.getElementById("repo-status-age");
@@ -756,7 +784,11 @@ function paintBrief(now = Date.now(), forceRender = false) {
     setHtmlStable("repo-status-content", renderRepoStatus(brief.repo_status, briefReading, now));
   }
   const statusEl = document.getElementById("last-refresh");
-  if (statusEl && brief.generated_at) {
+  if (statusEl && briefRefreshError) {
+    const next = `Couldn't refresh, ${briefRefreshError.at}`;
+    if (statusEl.textContent !== next) statusEl.textContent = next;
+    statusEl.className = "bad";
+  } else if (statusEl && brief.generated_at) {
     const ageTxt = elapsed !== null ? (elapsed < 60 ? `${Math.floor(elapsed)} s ago` : plainAge(elapsed)) : "age unknown";
     const next = `Brief ${utc(brief.generated_at)} (${ageTxt})`;
     if (statusEl.textContent !== next) statusEl.textContent = next;
@@ -772,6 +804,7 @@ async function refreshBrief() {
     const reading = await fetchJson(BRIEF_URL);
     const brief = reading.data;
     if (brief?.schema_version !== "monitor-brief.v1") throw new Error(`${BRIEF_URL}: Invalid JSON shape`);
+    briefRefreshError = null;
     pendingErrorHtml = null;
     briefReading = reading;
     feedOwnerWaits(brief, reading);
@@ -779,20 +812,24 @@ async function refreshBrief() {
     for (const [id, lbl] of [["brief-blocked-status", "Blocked"], ["brief-limits-status", "Running out"], ["brief-delivered-status", "Delivered"]]) {
       announceOnce(id, `${lbl} loaded.`);
     }
-    const chipsEl = document.getElementById("chips");
-    if (chipsEl) {
-      const nextChips = renderChips(brief);
-      if (chipsEl.innerHTML !== nextChips) chipsEl.innerHTML = nextChips;
-    }
     if (retryBtn) retryBtn.hidden = true;
     syncFoldDisclosure("alerts", brief.machinery?.alerts?.problem === true);
     syncFoldDisclosure("coordinators", brief.blocked?.sources?.coordinators?.problem === true);
     syncFoldDisclosure("disk", brief.machinery?.disk?.problem === true);
     syncFoldDisclosure("repo-status", brief.repo_status?.main_ci_problem === true);
   } catch (error) {
-    briefReading = null;
     if (typeof updateOwnerWaitsError === "function") updateOwnerWaitsError(error);
     const refused = isRefusal(error);
+    if (!refused && briefReading?.data) {
+      // Keep the last good reading so the 1-second clock keeps ageing every figure, badge, chip, and table to stale,
+      // while surfacing the refresh failure beside it in the header and machinery strip.
+      briefRefreshError = {sentence: failureSentence(error), at: clockUtc()};
+      paintBrief(Date.now(), true);
+      if (retryBtn) retryBtn.hidden = false;
+      return;
+    }
+    briefReading = null;
+    briefRefreshError = null;
     const msg = refused ? '<p class="muted">This brief isn\'t available in this view.</p>'
       : `<p class="error">${escapeHtml(failureSentence(error))}</p><details><summary>Technical detail</summary><pre class="muted">${escapeHtml(error.message || String(error))}</pre></details>`;
     pendingErrorHtml = msg;
