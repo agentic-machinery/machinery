@@ -3085,8 +3085,11 @@ def _subscription_section(raw: object) -> dict[str, Any]:
     return out
 
 
-def _public_subscriptions(raw: object) -> dict[str, Any]:
+def _public_subscriptions(raw: object, *, routing_pools: Mapping[str, Any] | None = None) -> dict[str, Any]:
     snapshot = panel_values.mapping(raw)
+    now = subscriptions._moment(snapshot.get("generated_at")) or datetime.now(UTC)
+    thresholds = ((subscriptions.pace_config_or_none() or {}).get("unspent_headroom")
+                  if routing_pools is None else None)
     providers = []
     identities = {provider: (label, {account: key for account, key, *_ in accounts})
                   for provider, label, accounts in subscriptions.PROVIDERS}
@@ -3105,6 +3108,11 @@ def _public_subscriptions(raw: object) -> dict[str, Any]:
                    "source": panel_values.choice(account.get("source"), {"usage_cache", "monitor"})}
             for section in ("reading", "weekly", "session", "pace", "credits", "banked_resets", "plan"):
                 row[section] = _subscription_section(account.get(section))
+            if routing_pools is None:
+                row["unspent_headroom"] = subscriptions.unspent_headroom(account, thresholds, now=now)
+            else:
+                pool = panel_values.mapping(routing_pools.get(subscriptions.POOL_IDS[name]))
+                row["unspent_headroom"] = pool.get("unspent_headroom")
             row["extra_windows"] = [_subscription_section(window)
                                     for window in panel_values.rows(account.get("extra_windows"), 20)]
             # Percent breakdown labels have their own closed vocabulary in the reader.

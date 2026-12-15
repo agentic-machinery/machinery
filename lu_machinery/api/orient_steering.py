@@ -20,6 +20,7 @@ from __future__ import annotations
 import argparse
 import http.client
 import json
+import math
 import os
 import re
 import sys
@@ -53,6 +54,7 @@ _ALERT = re.compile(r"[A-Z][A-Za-z0-9]{0,63}", re.ASCII)
 _STAMP = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(?:\.[0-9]{1,6})?Z", re.ASCII)
 _STATES = frozenset({"fresh", "stale", "unknown"})
 _FREE_RESET_REASONS = frozenset({"no_meter_inventory", "stale_meter_reading", "meter_reading_unavailable"})
+_HEADROOM_PRIORITY = {"red": 0, "amber": 1, "green": 2, "runs_out": 2, "unknown": 2}
 # Planning coverage keys that are not per-issue states. Every other key counts as a readiness gap
 # unless it is a settled state below, so a state added later is a gap by default.
 _COVERAGE_TOTALS = frozenset({"repositories_read", "repositories_total", "open_issues", "private_open_issues"})
@@ -158,13 +160,14 @@ def _readers() -> Any:
         model_stats_router,
         ops_router,
         planning,
+        state_router,
         subscriptions,
         telemetry_router,
     )
 
     return SimpleNamespace(delegate=delegate_router, prs=git_hygiene_router, journal=journal_router,
                            milestones=milestones_router, model_stats=model_stats_router, ops=ops_router,
-                           planning=planning, subscriptions=subscriptions, telemetry=telemetry_router)
+                           planning=planning, state=state_router, subscriptions=subscriptions, telemetry=telemetry_router)
 
 
 def _free_resets(account: Mapping[str, Any]) -> dict[str, Any]:
@@ -179,9 +182,7 @@ def _free_resets(account: Mapping[str, Any]) -> dict[str, Any]:
     return {"count": None, "expires_at": [], "reason": reason}
 
 
-def _planning_section(ctx: Any, now: datetime) -> tuple[dict[str, Any], dict[str, Any]]:
-    readers = _readers()
-    payload = readers.model_stats.stored_planning(ctx, cache_only=True)
+def _planning_section(readers: Any, payload: Mapping[str, Any], now: datetime) -> dict[str, Any]:
     issues = _map(payload.get("issues"))
     status = issues.get("status")
     blockers = []
@@ -194,25 +195,58 @@ def _planning_section(ctx: Any, now: datetime) -> tuple[dict[str, Any], dict[str
             continue
         blockers.append({"ref": ref, "total": _count(row.get("total")), "direct": _count(row.get("direct"))})
     reason = None if status in {"ok", "partial", "stale"} else f"planning_{_token(status) or 'unknown'}"
-    section = _section(issues.get("observed_at"), readers.planning.ISSUE_STALE_S, now, reason=reason,
-                       status=_token(status) or "unknown", blockers=blockers[:10], blockers_total=len(blockers),
-                       private_blockers=private_blockers, ready_now=ready_now_state(issues))
+    return _section(issues.get("observed_at"), readers.planning.ISSUE_STALE_S, now, reason=reason,
+                    status=_token(status) or "unknown", blockers=blockers[:10], blockers_total=len(blockers),
+                    private_blockers=private_blockers, ready_now=ready_now_state(issues))
+
+
+def _pool_worker_counts(ctx: Any, readers: Any) -> dict[str, int] | None:
+    reading = readers.delegate.active_snapshot(ctx).read_stored(wake=False)
+    if reading is None:
+        return None
+    active, age = reading
+    if age > readers.prs.LIVE_WORKERS_MAX_AGE_S or not isinstance(active.get("live_by_server"), dict):
+        return None
+    counts: dict[str, int] = {}
+    for task in active["tasks"]:
+        agent = readers.state.normalize_seat(task.get("agent"))
+        if agent and (pool := readers.state._in_flight_pool_key(agent, task, None)):
+            counts[pool] = counts.get(pool, 0) + 1
+    return counts
+
+
+def _pools_section(ctx: Any, readers: Any, payload: Mapping[str, Any], now: datetime) -> dict[str, Any]:
     capacity = {row["pool"]: row for row in payload.get("capacity") or []
                 if isinstance(row, Mapping) and _token(row.get("pool"))}
     snapshot = readers.subscriptions.subscriptions_snapshot(now=now)
+    config = readers.subscriptions.pace_config_or_none()
+    thresholds = (config or {}).get("unspent_headroom")
+    workers = _pool_worker_counts(ctx, readers)
+    accounts = {row["account"]: row for provider in snapshot["providers"] for row in provider["accounts"]}
     pools = []
-    for provider in snapshot["providers"]:
-        for account in provider["accounts"]:
-            pool = readers.subscriptions.POOL_IDS[account["account"]]
-            row = capacity.get(pool, {})
-            pools.append({"pool": pool, "left_pct": _pct(row.get("remaining_pct")), "reset_at": _stamp(row.get("reset_at")),
-                          "burn": _pct(row.get("burn_pct_per_hour")), "sustainable": _pct(row.get("sustainable_pct_per_hour")),
-                          "free_resets": _free_resets(account)})
+    for name, pool in readers.subscriptions.active_pool_ids().items():
+        account = accounts.get(name, {})
+        row = capacity.get(pool, {})
+        headroom = readers.subscriptions.unspent_headroom(account, thresholds, now=now)
+        seconds = headroom["resets_in_s"]
+        pools.append({"pool": pool, "left_pct": _pct(row.get("remaining_pct")), "reset_at": _stamp(row.get("reset_at")),
+                      "burn": _pct(row.get("burn_pct_per_hour")), "sustainable": _pct(row.get("sustainable_pct_per_hour")),
+                      "unspent_headroom": headroom, "reset_hours": math.ceil(seconds / 3600) if seconds is not None and seconds > 0 else None,
+                      "live_workers": None if workers is None else workers.get(pool, 0),
+                      "free_resets": _free_resets(account)})
+    pools.sort(key=lambda row: (_HEADROOM_PRIORITY[row["unspent_headroom"]["status"]],
+                                row["unspent_headroom"]["resets_in_s"] if row["reset_hours"] is not None else math.inf))
     # The forecast keeps only meter readings within METER_STALE_S, so a reading here is within that bound.
-    has_readings = any(row["left_pct"] is not None or row["free_resets"]["count"] is not None for row in pools)
-    pool_section = {"state": "fresh" if has_readings else "unknown", "reason": None if has_readings else "no_pool_reading",
-                    "observed_at": None, "bound_s": int(readers.planning.METER_STALE_S), "pools": pools}
-    return section, pool_section
+    has_readings = any(row["unspent_headroom"]["status"] != "unknown" or row["left_pct"] is not None
+                       or row["free_resets"]["count"] is not None for row in pools)
+    return {"state": "fresh" if has_readings else "unknown", "reason": None if has_readings else "no_pool_reading",
+            "observed_at": None, "bound_s": int(readers.planning.METER_STALE_S), "pools": pools}
+
+
+def _planning_and_pools(ctx: Any, now: datetime) -> tuple[dict[str, Any], dict[str, Any]]:
+    readers = _readers()
+    payload = readers.model_stats.stored_planning(ctx, cache_only=True)
+    return _planning_section(readers, payload, now), _pools_section(ctx, readers, payload, now)
 
 
 def _milestones_section(ctx: Any, now: datetime) -> dict[str, Any]:
@@ -384,7 +418,7 @@ def build_packet(ctx: Any, *, now: datetime | None = None) -> dict[str, Any]:
                 sections[name] = {"state": "unknown", "reason": f"{name}_reader_failed:{type(exc).__name__}"[:64],
                                   "observed_at": None}
 
-    run(("planning", "pools"), lambda: _planning_section(ctx, now))
+    run(("planning", "pools"), lambda: _planning_and_pools(ctx, now))
     run(("milestones",), lambda: _milestones_section(ctx, now))
     run(("pull_requests",), lambda: _pull_requests_section(ctx, now))
     run(("workers",), lambda: _workers_section(ctx, now))
@@ -457,6 +491,29 @@ def _free_resets_text(row: Mapping[str, Any]) -> str:
     return f"{count}({','.join(expiries)})" if expiries else str(count)
 
 
+def _pool_text(row: Mapping[str, Any], *, detail: int, include_free_resets: bool) -> str:
+    warning = _map(row.get("unspent_headroom"))
+    status = _token(warning.get("status"))
+    left = _pct(row.get("left_pct"))
+    if status in _HEADROOM_PRIORITY:
+        projected = _count(warning.get("projected_left_pct"))
+        projected_text = str(projected) if projected is not None and projected <= 100 else "?"
+        text = (f"{row['pool']}={status}({projected_text}% projected,"
+                f" {_n(row.get('reset_hours'))}h to reset, workers={_n(row.get('live_workers'))})")
+        if detail and left is not None:
+            text += f" left={left}%"
+    else:
+        text = f"{row['pool']}={left if left is not None else '?'}%"
+    if detail:
+        if _stamp(row.get("reset_at")):
+            text += f" reset={row['reset_at'][:16]}Z"
+        if (burn := _pct(row.get("burn"))) is not None:
+            text += f" burn={burn}/h"
+    if include_free_resets:
+        text += f" free_resets={_free_resets_text(row)}"
+    return text
+
+
 def _lines(packet: Mapping[str, Any], *, detail: int, profile: str, include_free_resets: bool = True) -> list[str]:
     """Text lines at a detail level: 2 full, 1 short lists, 0 the compact digest (top entry of each list)."""
     sections = _map(packet.get("sections"))
@@ -471,6 +528,15 @@ def _lines(packet: Mapping[str, Any], *, detail: int, profile: str, include_free
     unknown = [name for name in packet.get("unknown") or [] if _token(name)]
     lines = [f"MONITOR SNAPSHOT as_of={_stamp(packet.get('as_of')) or '?'} seat={profile} ({POINTER})",
              f"stale=[{','.join(stale)}] unknown=[{','.join(unknown)}]"]
+
+    pools = get("pools")
+    pool_rows = [row for row in pools.get("pools") or [] if isinstance(row, Mapping) and _token(row.get("pool"))]
+    if not include_free_resets:
+        pool_rows = [row for row in pool_rows if _pct(row.get("left_pct")) is not None or row.get("unspent_headroom")]
+        if not pool_rows:
+            pools = {"state": "unknown", "reason": "no_pool_reading"}
+    pool_text = "; ".join(_pool_text(row, detail=detail, include_free_resets=include_free_resets) for row in pool_rows)
+    lines.append(f"pools [{_state(pools)}]: {pool_text or 'none read'}")
 
     planning = get("planning")
     blockers = [row for row in planning.get("blockers") or [] if isinstance(row, Mapping) and _ref(row.get("ref"))]
@@ -525,24 +591,6 @@ def _lines(packet: Mapping[str, Any], *, detail: int, profile: str, include_free
                      + (f" {row['subject']}" if _token(row.get("subject")) else "") for row in firing[:keep])
     lines.append(f"alerts [{_state(alerts)}]: firing={_n(alerts.get('firing'))}"
                  f" heartbeat={'ok' if alerts.get('heartbeat') is True else 'missing'}{': ' + text if text else ''}")
-
-    pools = get("pools")
-    rows = [row for row in pools.get("pools") or [] if isinstance(row, Mapping) and _token(row.get("pool"))]
-    if not include_free_resets:
-        rows = [row for row in rows if _pct(row.get("left_pct")) is not None]
-        if not rows:
-            pools = {"state": "unknown", "reason": "no_pool_reading"}
-    if detail:
-        text = "; ".join(f"{row['pool']} left={row.get('left_pct') if _pct(row.get('left_pct')) is not None else '?'}%"
-                         + (f" reset={row['reset_at'][:16]}Z" if _stamp(row.get("reset_at")) else "")
-                         + (f" burn={_pct(row.get('burn'))}/h" if _pct(row.get("burn")) is not None else "")
-                         + (f" free_resets={_free_resets_text(row)}" if include_free_resets else "")
-                         for row in rows)
-    else:
-        text = " ".join(f"{row['pool']}={row.get('left_pct') if _pct(row.get('left_pct')) is not None else '?'}%"
-                        + (f" free_resets={_free_resets_text(row)}" if include_free_resets else "")
-                        for row in rows)
-    lines.append(f"pools [{_state(pools)}]: {text or 'none read'}")
 
     telemetry = get("telemetry")
     stages = _map(telemetry.get("by_stage"))

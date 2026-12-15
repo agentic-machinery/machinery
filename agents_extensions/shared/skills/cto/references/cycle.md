@@ -56,11 +56,12 @@ and active commands from injected wake or exit input. Leave restarts to the keep
    for the wake path. A worker question waits at most one cycle. Use the
    [inbox recipe](recipes.md#inbox-scope-and-worker-questions) to check prior orders before
    answering and inspect dead letters and failures.
-2. **Usage.** Read every catalog pool, including unused ones. Use the scorecard or the manual
-   meter and log missing coverage. Grok and Cursor share a meter. Count series by pool
-   (`count by (pool) (lu_cto_pool_left_percent)`) and keep readings in scratch. Read each
-   CodexBar pace line (used minus expected, whether it lasts to reset). Shift ready work
-   to eligible reserve on a [pace deficit](decisions.md#tactical-layer-per-cycle).
+2. **Usage.** Read the steering snapshot's `pools` line first. It shows the Monitor's
+   unspent-allowance verdict, projected percent left, hours to weekly reset and live
+   workers. Fill eligible red pools first, then amber. Name the reason when a red
+   pool has no eligible ready work. Use the scorecard to check coverage across all
+   pools, including unused ones, and record gaps. Grok and Cursor share a meter.
+   The routing budget's target-burn comparison guides dispatcher account choice.
    Read 12-hour Opus task-hours per lane and flag low runway or unauthorized use.
    For a credential refusal, check whether only the access token expired. Follow the
    private refresh procedure when the refresh token is usable.
@@ -86,7 +87,7 @@ and active commands from injected wake or exit input. Leave restarts to the keep
    and lane requests awaiting CTO grants or approval. Dispatch an unblocked owner request
    this turn. Give each hold a reason and expiry, recheck every cycle, and lift it when due.
    Start an idle-system drain once its gate PR can land. Until then, fill slots.
-   Rank pools by percent left divided by hours to reset or drain. Fill the most urgent
+   Follow the steering snapshot's red-first, amber-next order. Fill the most urgent
    eligible pool with ready work from the top order's critical path. If serial, free
    that path before starting other work. Before going quiet, queue long work on every
    pool on the same terms. Name blockers and report caps that idle a pool as defects.

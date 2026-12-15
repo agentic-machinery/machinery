@@ -47,8 +47,9 @@ def monitor(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     def account(name: str) -> dict[str, Any]:
         return {
             "account": name, "plan": plan,
-            "reading": {"status": "fresh", "read_at": read_at},
+            "reading": {"status": "fresh", "read_at": read_at, "age_s": 121},
             "weekly": {"status": "ok", "left_pct": 35.5, "resets_at": reset},
+            "pace": {"status": "ok", "lasts_to_reset": True, "expected_used_pct": 75},
         }
 
     accounts = [account(name) for name in subscriptions.POOL_IDS]
@@ -133,6 +134,9 @@ def test_account_route_keeps_unreadable_figures_unknown(monitor):
     assert rows["claude:b"]["windows"][0]["quota_left_pct"] == _UNKNOWN
     assert rows["claude:b"]["windows"][0]["resets_at"] == _UNKNOWN
     assert rows["codex:b"]["windows"][0]["quota_left_pct"] == _UNKNOWN
+    assert rows["claude:a"]["unspent_headroom"]["status"] == "red"
+    assert rows["claude:a"]["unspent_headroom"]["projected_left_pct"] == 14
+    assert rows["claude:b"]["unspent_headroom"]["status"] == "unknown"
 
     credits = _credit_rows(client)
     assert set(credits) == {

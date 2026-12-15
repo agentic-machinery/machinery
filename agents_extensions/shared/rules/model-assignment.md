@@ -591,20 +591,15 @@ Brief shape: `workflow.md` § Dispatch brief unit.
 
 **Writer routing refinement (user-confirmed 2026-07-07):** general content writing runs on **Codex Astra 6.3 at `high` (#2630) + AGY** (agy = the standout A1-A2 immersion teaching voice per the 2026-07-04 bakeoff — do not forget it exists); the Claude window is SAVED for judgment work (architecture, adversarial review, hard bugs — codex is the primary coder, not Claude). The **V7 PIPELINE writer seat is separate**: it stays `claude-tools` because that seat is in-harness TOOL-CALLING fit, not prose (codex-tools emitted `tool_calls=0`); after any Claude-model rotation, spot-check ONE module before the next batch.
 
-**Native usage pace/reserve (width truth source):** run
-`python -m lu_machinery.fleet.usage show` or `python -m lu_machinery.fleet.usage json`.
-The default reads the same warm Monitor `/api/state/routing-budget` snapshot;
-`refresh` or `--fresh` performs blocking native probes. Inspect `source`,
-per-row `freshness` and `age_s`; unavailable data is unknown capacity.
-Subscription rows expose `remaining_pct` and compatibility `codexbar` metadata
-(`pace_summary`, `weekly_pace_delta_pct`, `will_last_to_reset`) where observed,
-and each allotment window line is followed by a `pace:` line (used-vs-expected
-delta and whether the window will last to reset) when the window is
-computable. Read pace per lane before widening fan-out: a deficit is visible
-pace, projected to run out before reset, and more than 2 points ahead of pace
-(near_cap ≥ 90% unchanged) — shed that lane to one with reserve; negative delta
-means headroom. `capacity_pick` renders
-the same reading in its `pace` and `will_last` columns. The AGY lane's quota
+**Native usage pace/reserve (width truth source):** read the steering
+snapshot's `pools` line or the Monitor's `/api/state/routing-budget` pool rows.
+Allocate eligible ready work to red unspent-allowance pools first, then amber.
+Name the blocker for any red pool with no eligible work. Unknown readings
+give no capacity evidence. The target-burn fields in the routing budget
+compare current burn with the rate required for the dispatcher's configured
+target. Check remaining allowance, reserve and account eligibility before
+widening. A pool that will run out before reset calls for a reserve or reset
+credit check. The AGY lane's quota
 is the Gemini subscription row: `PROVIDER_TO_LANE` keys the probe under
 `gemini` (`agy` CLI `/usage`, never Google quota APIs) and
 `RETIRED_AGENT_ALIASES` routes `gemini` dispatch to `agy`; `capacity_pick`
@@ -872,7 +867,7 @@ df -h /; du -sh "$repo_root/.worktrees"
 | **codex** Sol (1–4 drivers) | Sol for driving, everyday coding and review; Astra for complex or accountable code and content; Terra for scoped `multi_agent_v2` children; explicit Luna read-only recon/classification and workspace-write bounded implementation under a driver brief; other bounded work under a Sol envelope; Opus / GPT-6.3 Astra for advice | **throttle the depleted account when near_cap / paused unless its verified operator reset reserve applies**; new Sol work uses b-sub first, then an admitted sub; shed implementation to another admitted lane; code/infra review goes to the resolver's pick |
 
 **Throttle (do not feed more mechanical work):** any lane at/ahead of pace, thin reserve, or
-timed-paused (e.g. Codex near_cap until return-at). **Widen:** `farBehind` + meaningful reserve +
+timed-paused (e.g. Codex near_cap until return-at). **Widen:** red or amber unspent allowance + meaningful reserve +
 free disk. **Never convert a timed pause into permanent neglect of that seat.**
 
 #### Transport map — native first; OpenRouter is not a bus
@@ -888,14 +883,11 @@ no multi-GB shielded `lu-review-*` trees — formal CF is direct `ask-*` only).
 
 ### Worker priority ladder — first pick per work type (user standing order 2026-07-11: stop re-deriving this)
 
-Route by FIT, then shed from HOT lanes — fanout WIDTH is decided by native **pace + reserve**
-(`.venv/bin/python -m lu_machinery.fleet.usage json`; for Codex read each
-`codex_accounts["codex:a"|"codex:b"].codexbar` separately, otherwise read
-`agents[lane].codexbar.{pace_summary,weekly_pace_delta_pct,will_last_to_reset}`),
-and it is TWO-SIDED (operator 2026-07-26):
+Route by fit, then shed from hot lanes. Check the Monitor's unspent-allowance
+verdict and each account's reserve before widening fan-out.
 
 - **Lower bound — no idle paid capacity:** a lane sitting at `in_flight=0` while work queues behind
-  another lane is waste. Pace stage `farBehind` with meaningful reserve → WIDEN into that lane.
+  another lane is waste. Widen into eligible red pools with reserve first, then amber.
   Headroom says you MAY use an idle lane, not that you should manufacture work for it.
 - **Upper bound — DISK, and disk wins every conflict:** every dispatch costs a git worktree
   (hundreds of MB each). Concurrency is capped by worktree disk space regardless of how much
