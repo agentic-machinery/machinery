@@ -570,6 +570,12 @@ if [ '{widen_wait_window}' = True ]; then
   while [ ! -f {shlex.quote(str(wait_window))} ]; do sleep 0.01; done
 fi
 if [ '{scenario}' = normal_exit ]; then exec sleep 30; fi
+if [ '{scenario}' = cto_watcher_failure ]; then
+  if [ ! -e {shlex.quote(str(root / "lost"))} ]; then touch {shlex.quote(str(root / "lost"))}; exit 2; fi
+  kill -0 "$(cat {shlex.quote(str(provider_pid))})" || exit 98
+  touch {shlex.quote(str(root / "rearmed"))}
+  exec sleep 30
+fi
 if [ '{scenario}' = watcher_ignores_term ]; then trap '' TERM; exec sleep 30; fi
 printf 'delivery-test\\n'
 kill -USR1 "$PPID"
@@ -586,6 +592,11 @@ def stop(*args):
     raise SystemExit(0)
 signal.signal(signal.SIGTERM, stop)
 Path({str(provider_pid)!r}).write_text(str(os.getpid()))
+if {scenario!r} == "cto_watcher_failure":
+    while not (log.parent / "rearmed").exists():
+        time.sleep(0.01)
+    with log.open("a") as f: f.write("rearmed\\n")
+    stop()
 if {scenario!r} in ("normal_exit", "watcher_ignores_term"):
     time.sleep(0.1)
     stop()
@@ -805,3 +816,12 @@ printf 'CAPSULE=%s\\n' "$SESSION_SUPERVISOR_CAPSULE_PATH"
     no_runtime = {key: value for key, value in env.items() if key != "LU_PYTHON"}
     refused = run({**no_runtime, "LU_PRIMARY_REPO_ROOT": host_layout.data["repos"]["machinery"]})
     assert refused.returncode == 1 and "[missing_interpreter_binding]" in refused.stderr, refused
+
+def test_cto_watcher_death_rearms_before_the_provider_exits(tmp_path: Path) -> None:
+    """A watcher crash cannot stop a live CTO or close its lease before supervision resumes."""
+    result, events, _ = _run_launcher_wake_scenario(
+        tmp_path, "cto_watcher_failure", extra_env={"SESSION_SEAT": "cto"}, timeout=12,
+    )
+    assert result.returncode == 0, result.stderr
+    assert "CTO_ROLLOVER_WATCH_UNAVAILABLE" in result.stderr
+    assert events == ["rearmed", "stopped", "close"]

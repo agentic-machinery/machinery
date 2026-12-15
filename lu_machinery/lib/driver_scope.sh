@@ -301,6 +301,28 @@ driver_scope_wait_child() {
   wait "$pid" && DS_CHILD_RC=0 || DS_CHILD_RC=$?
 }
 
+driver_scope_collect() {
+  # Grace is for surviving descendants. End it as soon as the manager
+  # proves the scope inactive, bounding even a stalled manager query.
+  local unit=$1 state
+  state="$(timeout --signal=KILL 1s systemctl --user show "$unit" -p ActiveState --value 2>/dev/null)" || state=unknown
+  if [ "$state" != inactive ]; then
+    timeout --signal=KILL 1s systemctl --user kill --kill-whom=all --signal=TERM "$unit" 2>/dev/null || true
+    if ! timeout --signal=KILL 2s bash -c '
+      while [ "$(systemctl --user show "$1" -p ActiveState --value 2>/dev/null)" != inactive ]; do
+        sleep 0.1
+      done' scope-grace "$unit" 2>/dev/null; then
+      timeout --signal=KILL 1s systemctl --user kill --kill-whom=all --signal=KILL "$unit" 2>/dev/null || true
+      timeout --signal=KILL 1s systemctl --user stop "$unit" 2>/dev/null || true
+    fi
+    state="$(timeout --signal=KILL 1s systemctl --user show "$unit" -p ActiveState --value 2>/dev/null)" || state=unknown
+  fi
+  if [ "$state" != inactive ]; then
+    (printf 'DRIVER_SCOPE_CLEANUP_FAILED unit=%s state=%s\n' "$unit" "$state" >&2) || true
+    return 6
+  fi
+}
+
 launcher_enter_driver_scope() {
   local label
   case "$LC_MODE" in driver|interactive) ;; *) driver_scope_refuse invalid-mode; return 6 ;; esac
@@ -375,20 +397,10 @@ launcher_enter_driver_scope() {
   # the empty scope. Keep this short grace here, not in unit properties:
   # external stops of a live agent must retain time for fenced lease cleanup.
   # Every manager client is bounded; cleanup never replaces the child's status.
-  local scope_state
-  scope_state="$(timeout --signal=KILL 1s systemctl --user show "$unit" -p ActiveState --value 2>/dev/null)" || scope_state=unknown
-  if [ "$scope_state" != inactive ]; then
-    timeout --signal=KILL 1s systemctl --user kill --kill-whom=all --signal=TERM "$unit" 2>/dev/null || true
-    sleep 2
-    timeout --signal=KILL 1s systemctl --user kill --kill-whom=all --signal=KILL "$unit" 2>/dev/null || true
-    timeout --signal=KILL 1s systemctl --user stop "$unit" 2>/dev/null || true
-    scope_state="$(timeout --signal=KILL 1s systemctl --user show "$unit" -p ActiveState --value 2>/dev/null)" || scope_state=unknown
-    if [ "$scope_state" != inactive ]; then
-      (printf 'DRIVER_SCOPE_CLEANUP_FAILED unit=%s state=%s\n' "$unit" "$scope_state" >&2) || true
-    fi
-  fi
-  local verified=""
+  local clean=1 verified="" directed=""
+  driver_scope_collect "$unit" || clean=0
   IFS= read -r verified <&218 || true
+  IFS= read -r directed <&218 || true
   exec 218<&-
   # The entry helper already reported a typed configuration/verification
   # refusal. Preserve it; only failure to start an entry is scope-start-failed.
@@ -420,7 +432,21 @@ launcher_enter_driver_scope() {
   # A closed stderr reader must not SIGPIPE the waiting launcher before the
   # journal write or replace the child's status. Isolate the write's signal.
   (printf '%s\n' "$exit_line" >&2) || true
-  logger -t lu-driver "$exit_line" 2>/dev/null || true
+  timeout --signal=KILL 1s logger -t lu-driver "$exit_line" 2>/dev/null || true
+  if [ -n "$directed" ] && [ "$rc" = 0 ] && [ "$verified" = verified ]; then
+    case "$DS_ENTRY_PATH" in
+      "$DS_PACKAGE"/start-claude-cto.sh|"$DS_PACKAGE"/start-codex-cto.sh) ;;
+      *) exit 6 ;;
+    esac
+    [ "$clean" = 1 ] && [ "${#relay_signals[@]}" = 0 ] || exit 6
+    # Stay the child of the same flock. The delivery is a lookup key only.
+    project_python_command "$LU_PYTHON" || exit 6
+    exec "${PROJECT_PYTHON_COMMAND[@]}" -c '
+import sys
+from lu_machinery.orchestration.cto_start_probe import launch_directed
+launch_directed(sys.argv[1], sys.argv[2])
+' "$directed" "$unit"
+  fi
   exit "$rc"
 }
 
@@ -447,7 +473,10 @@ if [ "${1:-}" = --entry ] && [ "${BASH_SOURCE[0]}" = "$0" ]; then
   fi
   if [ "$entry" != - ]; then
     printf 'verified\n' >&"$entry"
-    exec 219>&-
+    case "$1" in
+      "${DS_LIB_DIR%/*}"/start-claude-cto.sh|"${DS_LIB_DIR%/*}"/start-codex-cto.sh) ;;
+      *) exec 219>&- ;;
+    esac
   fi
   exec bash "$@"
 fi

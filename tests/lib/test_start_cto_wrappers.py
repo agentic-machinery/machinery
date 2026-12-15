@@ -1816,3 +1816,55 @@ def test_cto_pointer_names_cto_lane_and_operator_escalation(
         assert infra_pretool["decision"] == "deny"
         assert "post to the CTO via Fleet Comms" in infra_pretool["reason"]
         assert "ask the operator" not in infra_pretool["reason"]
+
+
+def test_directed_recovery_never_uses_stored_intent_on_lock_contention_or_missing_runtime(tmp_path):
+    """Malformed or busy recovery cannot start a second provider or fall back to ordinary recovery."""
+    import fcntl
+
+    wrapper, env, config = _workspace_start_host(tmp_path, "exit 97", codex_enabled="0")
+    env.pop("LU_PYTHON", None)
+    delivery = "authority-delivery_" + "a" * 32
+
+    def start(identifier):
+        return subprocess.run(
+            [str(wrapper), "--recover-directed", identifier], env=env, capture_output=True, text=True, timeout=5,
+        )
+
+    assert start("bad").returncode == 2
+    with (config / "start.lock").open("a") as holder:
+        fcntl.flock(holder, fcntl.LOCK_EX)
+        assert start(delivery).returncode == 3
+    refusal = start(delivery)
+    assert refusal.returncode == 4 and "CTO_PROVIDER_PREFLIGHT_UNAVAILABLE" in refusal.stderr
+    assert not (config / "cto-provider").exists()
+
+
+def test_directed_claude_start_detects_receipt_drift_even_without_codex_opt_in(tmp_path):
+    """A changed receipt must defeat the saved intent before any account or provider write."""
+    wrapper, env, config = _workspace_start_host(tmp_path, "exit 97", codex_enabled="0")
+    interpreter = tmp_path / "bin/start-python"
+    interpreter.write_text(
+        "#!/bin/bash\n"
+        "if [[ $2 = -c ]]; then exit 0; fi\n"
+        "printf '%s\\n' '" + json.dumps({"status": "directed", "cto_receipt": "a" * 64}) + "'\n"
+    )
+    interpreter.chmod(0o755)
+    env.update(LU_PYTHON=str(interpreter), LU_DIRECTED_SIGNATURE="c" * 64, CTO_START_EXPECTED_RECEIPT="b" * 64,
+               LU_FLEET_REPO_SELECTOR_FILE="/configured/host/selector.yaml")
+    result = subprocess.run(
+        [str(wrapper), "--provider", "claude", "--here"], env=env, capture_output=True, text=True, timeout=5,
+    )
+    assert result.returncode == 4 and "CTO_PROVIDER_PREFLIGHT_CHANGED" in result.stderr
+    assert not (config / "cto-provider").exists() and not (config / "claude-account").exists()
+
+
+def test_cto_prompt_does_not_rearm_wakes_after_ready(tmp_path):
+    """A CTO inheriting ordinary driver instructions would start worker waits after publication."""
+    log = tmp_path / "launch"
+    result = run_launcher("start-claude-cto.sh", "--epic", "epics", "--model", "claude-opus-5-5", "KICK",
+                          env={"LAUNCHER_DRY_RUN_ARGV_FILE": str(log)})
+    assert result.returncode == 0, result.stderr
+    prompt = log.read_bytes().decode().removesuffix("\0").split("\0")[-1]
+    assert "cto/references/handoff.md" in prompt and "one short handoff_note" in prompt
+    assert "ready-cto command as your final action" in prompt and "a wake-up armed" not in prompt

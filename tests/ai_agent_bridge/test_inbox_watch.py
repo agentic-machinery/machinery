@@ -131,19 +131,26 @@ def test_monitor_outages_back_off_once_per_episode_before_and_after_claim(action
             service.act_on_supervisory_delivery.assert_called_once_with(
                 "event", acknowledgment=b"already-live", worker_id="supervisor:source", fence_token=7, now=None,
             )
+        elif action == "cto-handoff":
+            # A legacy, unbound handoff cannot cause a shutdown after recovery.
+            with pytest.raises(StopIteration):
+                _inbox_watch.run_live_supervisory_watcher(interval_seconds=30)
+            service.act_on_supervisory_delivery.assert_not_called()
         else:
             assert _inbox_watch.run_live_supervisory_watcher(interval_seconds=30) == 75
             service.act_on_supervisory_delivery.assert_not_called()
     assert [call.args[0] for call in sleep.call_args_list] == [30, 60, 120, 240, 300, 300, 30, 30, 60] + (
-        [30] if action == "wake" else []
+        [30] if action != "restart" else []
     )
     assert service.claim_next_delivery.call_count == 2
     assert service.record_supervisory_consumption.call_count == 2
     service.refuse_supervisory_delivery.assert_not_called()
     assert supervisor.handoff_driver.call_count == int(action == "restart")
     captured = capsys.readouterr()
-    assert captured.out == {"cto-handoff": "cto-handoff:event:7\n", "wake": "", "restart": "event\n"}[action]
+    assert captured.out == {"cto-handoff": "", "wake": "", "restart": "event\n"}[action]
     notices = captured.err.splitlines()
+    if action == "cto-handoff":
+        assert "CTO_ROLLOVER_BINDING_MISMATCH" in notices.pop()
     assert len(notices) == 4
     assert all("unreachable" in line for line in notices[::2])
     assert all("recovered" in line for line in notices[1::2])
@@ -249,87 +256,114 @@ def test_monitor_server_failure_is_retryable_without_remote_diagnostics(http_err
     assert str(error.value) == "Monitor API temporarily unavailable (503)"
 
 
-@pytest.mark.parametrize("damage", [
-    "missing", "declined", "receipt", "delivery", "pid", "float", "duplicate", "malformed", "timeout", "failure",
-])
-def test_keeper_must_attest_exact_current_handoff(damage, monkeypatch, tmp_path):
-    """False, ambiguous, stale and late replies never release the predecessor."""
-    import json
-    import subprocess
+@pytest.mark.parametrize("policy", ["missing", "expired", "full", "cleanup", "bad", "duplicate", "link", "naive"])
+def test_directed_pause_cannot_be_bypassed_by_cleanup_or_bad_input(policy, tmp_path):
     from types import SimpleNamespace
-    from unittest.mock import Mock
 
-    from lu_machinery import host_context
+    from lu_machinery.orchestration.cto_start_probe import require_unpaused
 
-    request = _inbox_watch.SupervisoryRequest("delivery-a", "epic:1", "cto-handoff", 1, "a" * 64)
-    reply = dict(accepted=True, delivery_id=request.delivery_id, cto_receipt=request.cto_receipt, provider_pid=23)
-    reply.update({
-        "declined": {"accepted": 1}, "receipt": {"cto_receipt": "b" * 64}, "delivery": {"delivery_id": "other"},
-        "pid": {"provider_pid": 25}, "float": {"provider_pid": 23.0},
-    }.get(damage, {}))
-    output = json.dumps(reply)
-    if damage == "duplicate":
-        output = '{"accepted":false,' + output[1:]
-    if damage == "malformed":
-        output = "[]"
-    context = Mock(spec=host_context.HostContext)
-    context.private_tools = {} if damage == "missing" else {
-        "cto-handoff-verify": SimpleNamespace(path=tmp_path / "verifier"),
-    }
-    monkeypatch.setattr(host_context, "load_host_context", lambda: context)
-    run = Mock(return_value=subprocess.CompletedProcess([], int(damage == "failure"), stdout=output.encode()))
-    if damage == "timeout":
-        run.side_effect = subprocess.TimeoutExpired("verifier", 10)
-    monkeypatch.setattr(subprocess, "run", run)
-    with pytest.raises(ValueError):
-        _inbox_watch.verify_keeper_acceptance(request, 23)
-    assert run.call_count == int(damage != "missing")
+    path = tmp_path / "policy"
+    context = SimpleNamespace(cto=SimpleNamespace(lane_pause_file=path))
+    future = "2099-01-01T00:00:00+00:00"
+    data = {"until": future, "cleanup_until_handoff": policy == "cleanup", "handoff_done": False}
+    if policy == "expired":
+        data["until"] = "2001-01-01T00:00:00Z"
+    if policy == "naive":
+        data["until"] = future[:-6]
+    if policy == "link":
+        path.symlink_to(tmp_path / "absent")
+    elif policy != "missing":
+        import json
+
+        path.write_text({"duplicate": '{"lanes": {}, "lanes": {}}', "bad": "[]"}.get(
+            policy, json.dumps({"lanes": {"cto": data}}),
+        ))
+    if policy in ("missing", "expired"):
+        require_unpaused(context)
+    else:
+        with pytest.raises(ValueError, match="CTO_ROLLOVER_PAUSE"):
+            require_unpaused(context)
 
 
-@pytest.mark.parametrize("short_window", ["claim", "deadline"])
-def test_held_handoff_cannot_spend_the_close_window(short_window, monkeypatch, tmp_path, capsys):
-    """Late acceptance must not stop a provider whose fenced close can no longer be acknowledged."""
-    import json
+@pytest.mark.parametrize("damage", ["claim", "deadline", "signature", "child", "pause", "none"])
+def test_held_handoff_cannot_spend_the_close_window(damage, ready_packet, monkeypatch, capsys):
+    """Late or changed admission never authorizes TERM. Even successful verification cannot acknowledge."""
     import os
+    from dataclasses import replace
     from datetime import UTC, datetime, timedelta
     from types import SimpleNamespace
 
     from lu_machinery.fleet_comms import authority
-    from lu_machinery.orchestration import thread_handoff
+    from lu_machinery.orchestration import cto_start_probe, thread_handoff
     from lu_machinery.session_streams import hooks
 
-    stream = thread_handoff.cto_rollover_stream()
-    lease = SimpleNamespace(stream_id=stream, generation=1, session_id="source",
-                            holder=SimpleNamespace(process_id=os.getppid()))
+    c = ready_packet
+    did = c.invoke(*c.ready)["delivery_id"]
+    event = c.consume()
+    lease = replace(c.source, holder=replace(c.source.holder, process_id=os.getppid()))
     monkeypatch.setattr(hooks, "lease_from_environment", lambda: lease)
     monkeypatch.setattr(thread_handoff, "require_cto_predecessor", lambda *_: None)
-    monkeypatch.setattr(thread_handoff, "cto_protocol_enabled", lambda: False)
-    root = tmp_path / "fleet"
-    authority_service = authority.AuthorityService
-    with authority.AuthorityService(root=root) as service:
-        monkeypatch.setattr(authority, "AuthorityService", lambda: authority_service(store=service.store))
-        recipient, worker = f"supervisor:{stream}", "supervisor:source"
-        now = datetime.now(UTC).replace(microsecond=0)
-        deadline = (now + timedelta(seconds=70 if short_window == "deadline" else 180)).isoformat()
-        did, = service.enqueue_supervisory_request(
-            sender="cto-keeper", recipient=recipient, correlation_id="held", idempotency_key="held",
-            body=json.dumps(dict(schema="supervisory-wake.v1", action="cto-handoff", generation=1,
-                                 stream_id=stream, cto_receipt="a" * 64)), deadline_at=deadline,
-        ).delivery_ids
-        held = service.claim_next_delivery(recipient, worker, lease_seconds=60 if short_window == "claim" else 180,
-                                           now=now.isoformat())
-        service.record_supervisory_consumption(did, worker_id=worker, fence_token=held.fence_token,
-                                               driver_generation="source", now=now.isoformat())
-        wake = f"cto-handoff:{did}:{held.fence_token}"
-        with patch.object(_inbox_watch, "verify_keeper_acceptance", side_effect=[ValueError("hold"), None]), \
-                patch.object(_inbox_watch, "datetime") as clock:
-            clock.now.return_value = now
-            assert _inbox_watch.launcher_cto_handoff("verify", wake, str(os.getpid())) == 3
-            capsys.readouterr()
-            clock.now.return_value = now + timedelta(seconds=50)
-            assert _inbox_watch.launcher_cto_handoff("verify", wake, str(os.getpid())) == 3
-            assert "CTO_ROLLOVER_CLOSE_WINDOW" in capsys.readouterr().err
-        assert service.supervisory_delivery_status(did) == "live_driver_consumed"
+
+    monkeypatch.setenv("LU_DRIVER_SCOPE_UNIT", c.scope)
+
+    def start(*args):
+        if damage == "pause":
+            raise ValueError("CTO_ROLLOVER_PAUSED")
+        return SimpleNamespace(source_scope_unit=c.scope, signature="changed" if damage == "signature" else "original")
+
+    monkeypatch.setattr(cto_start_probe, "directed_start", start)
+    original = authority.AuthorityService.get_delivery
+
+    def get_delivery(self, *args, **kwargs):
+        delivery = original(self, *args, **kwargs)
+        now = datetime.now(UTC)
+        expires = (now + timedelta(seconds=10 if damage == "claim" else 60)).isoformat()
+        deadline = (now + timedelta(seconds=10)).isoformat() if damage == "deadline" else None
+        return replace(delivery, lease_expires_at=expires, deadline_at=deadline)
+
+    monkeypatch.setattr(authority.AuthorityService, "get_delivery", get_delivery)
+    wake = f"cto-handoff:{did}:{event.fence_token}:original"
+    child = str(os.getppid() if damage == "child" else os.getpid())
+    assert _inbox_watch.launcher_cto_handoff("verify", wake, child) == (0 if damage == "none" else 3)
+    if damage in ("claim", "deadline"):
+        assert "CTO_ROLLOVER_CLOSE_WINDOW" in capsys.readouterr().err
+    assert c.service.supervisory_delivery_status(did) == "live_driver_consumed"
+
+
+def test_cto_watcher_immediate_first_read_bounded_holds_and_no_attempt_during_transport(monkeypatch, ready_packet):
+    """A slow refused preflight cannot spend a delivery attempt, spin or generate repeated alerts."""
+    from unittest.mock import Mock
+
+    from lu_machinery.orchestration import cto_start_probe
+    from lu_machinery.session_streams import hooks
+
+    c = ready_packet
+    did = c.invoke(*c.ready)["delivery_id"]
+    monkeypatch.setattr(hooks, "lease_from_environment", lambda: c.source)
+    monkeypatch.setattr("lu_machinery.session_supervisor.SessionSupervisor",
+                        lambda *a, **kw: Mock(remote=c.remote))
+    waits = []
+    start = Mock(signature="approved")
+    monkeypatch.setattr(_inbox_watch, "launcher_cto_handoff", Mock(return_value=0))
+
+    def transport():
+        assert c.service.get_delivery(did).state == "queued"
+        if len(waits) < 6:
+            raise ValueError("CTO_ROLLOVER_PREFLIGHT_REFUSED")
+
+    start.preflight.side_effect = transport
+    monkeypatch.setattr(cto_start_probe, "directed_start", lambda *_: start)
+    def sleep(delay):
+        assert len(waits) < 7, "preflight was never admitted"
+        waits.append(delay)
+
+    monkeypatch.setattr(_inbox_watch.time, "sleep", sleep)
+    assert _inbox_watch.run_live_supervisory_watcher() == 75
+    assert waits == [1, 2, 4, 8, 15, 15]
+    assert c.service.store.connection.execute(
+        "SELECT count(*) FROM authority_idempotency WHERE namespace=?", (f"cto-hold:{did}",),
+    ).fetchone()[0] == 1
+    assert c.service.get_delivery(did).fence_token == 1
 
 
 def test_directed_authority_failure_keeps_original_action_without_rereading_queue(capsys):
@@ -529,3 +563,55 @@ def test_g_plus_two_reconciles_or_skips_unacked_handoff(ready_packet, monkeypatc
     assert _inbox_watch.pending_supervisory_delivery(c.service, c.stream).delivery_id == wake
     assert c.consume(later) is None
     assert c.service.get_delivery(wake).state == "acknowledged"
+
+
+@pytest.mark.parametrize("session", ["surviving", "gone"])
+def test_waiter_loss_requires_exact_close_and_collection_before_fresh_terminal(ready_packet, monkeypatch, session):
+    """No interactive inspection or retry can spend a second generation after a lost waiter."""
+    import subprocess
+    from types import SimpleNamespace
+
+    from lu_machinery.orchestration import cto_start_probe as probe
+
+    c = ready_packet
+    did = c.invoke(*c.ready)["delivery_id"]
+    start = SimpleNamespace(argv=("/starter", "--provider", "codex", "--here"),
+                            env={"LU_DIRECTED_SIGNATURE": "sig", "TMUX_PANE": "%19"})
+    commands = []
+    state = "active"
+
+    def resolve(provider, receipt, *, parent_only):
+        assert parent_only and (provider, receipt) == ("codex", c.receipt)
+        return start
+
+    def execute(args, **kw):
+        if args[0] == "systemctl":
+            assert args[:4] == ["systemctl", "--user", "show", c.scope]
+            output = f"Id={c.scope}\nLoadState=loaded\nActiveState={state}\n"
+            return subprocess.CompletedProcess(args, 0, stdout=output)
+        assert args[0] == "tmux" and args[1] in ("has-session", "new-session", "new-window")
+        commands.append(args)
+        return subprocess.CompletedProcess(args, int(args[1] == "has-session" and session == "gone"))
+
+    monkeypatch.setattr(probe, "directed_start", resolve)
+    monkeypatch.setattr(probe, "subprocess", SimpleNamespace(
+        run=execute, DEVNULL=subprocess.DEVNULL, SubprocessError=subprocess.SubprocessError,
+    ))
+    for status in ("active", "expired"):
+        c.monitor.update(state=status, session_state="open")
+        assert probe.recover_directed_cli(did) == 4
+    assert not c.service.cto_consumed(did)
+    c.monitor.update(state="released", session_state="closed")
+    with pytest.raises(ValueError, match="SCOPE_UNVERIFIED"):
+        probe.recover_directed(did)
+    assert not commands
+    state = "inactive"
+    assert probe.recover_directed_cli(did) == 0
+    assert len(commands) == 2
+    assert commands[1][1] == ("new-window" if session == "surviving" else "new-session")
+    assert commands[1][-7:] == ["/usr/bin/env", "-i", "LU_DIRECTED_SIGNATURE=sig",
+                                "/starter", "--provider", "codex", "--pane"]
+    c.monitor.update(generation=8, state="active", session_state="open")
+    with pytest.raises(ValueError):
+        probe.recover_directed(did)
+    assert len(commands) == 2

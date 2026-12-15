@@ -136,7 +136,7 @@ claim_session_supervisor_env() {
     supervisor_args+=("--task-id" "$task_id")
   fi
 
-  local expected_generation=""
+  local expected_generation="" expected_session=""
   if [ -n "${SESSION_SUPERVISOR_WAKE_DELIVERY:-}" ]; then
     if [ "${SESSION_SUPERVISOR_WAKE_STREAM:-}" != "$stream" ]; then
       echo "Error: supervisory event stream does not match this launcher." >&2
@@ -147,7 +147,8 @@ claim_session_supervisor_env() {
     launch_plan="$("$watcher" "$agent" --launch-plan "$SESSION_SUPERVISOR_WAKE_DELIVERY" --stream "$stream")" || return 1
     launch_identity="$("$python_bin" -I -c 'import json,sys; p=json.loads(sys.argv[1]); print(p["session_id"]); print(p["generation"])' "$launch_plan")" || return 1
     expected_generation="${launch_identity##*$'\n'}"
-    supervisor_args+=("--session-id" "${launch_identity%%$'\n'*}")
+    expected_session="${launch_identity%%$'\n'*}"
+    supervisor_args+=("--session-id" "$expected_session")
   fi
 
   if ! project_python_run "$python_bin" "${supervisor_args[@]}" > "$supervisor_tmp" 2>&1; then
@@ -235,7 +236,8 @@ PY
 
   # Read/claim races can advance the stream between preflight and CAS. Never
   # start a provider for a generation beyond this event's one-successor budget.
-  if [ -n "$expected_generation" ] && [ "${SESSION_STREAM_GENERATION:-}" != "$expected_generation" ]; then
+  if [ -n "$expected_generation" ] && { [ "${SESSION_STREAM_GENERATION:-}" != "$expected_generation" ] \
+      || [ "${SESSION_STREAM_SESSION_ID:-}" != "$expected_session" ]; }; then
     project_python_run "$python_bin" -m "$SESSION_SUPERVISOR_PACKAGE.session_supervisor" close --role driver >/dev/null || true
     echo "Error: supervisory wake was superseded before the lease claim." >&2
     return 1
@@ -366,7 +368,7 @@ session_supervisor_start_inbox_watch() {
     trap - EXIT INT TERM HUP USR1
     # The watcher checks the same harness CLI before claiming a restart. These
     # values come from the initial provider argv, never from the wake body.
-    export LC_DRIVER_PROVIDER_COMMAND LC_DRIVER_PROVIDER_EXECUTABLE
+    export LC_DRIVER_PROVIDER_COMMAND LC_DRIVER_PROVIDER_EXECUTABLE LC_DRIVER_CHILD_PID
     export LC_ROOT LC_PROVIDER LC_MODE LC_DURABLE_HELPER_ROOT
     export LC_SUPERVISORY_ENTRYPOINT="$0"
     # Carry raw argv on a separate unlinked inode, like the wake above. JSON in
@@ -374,7 +376,7 @@ session_supervisor_start_inbox_watch() {
     # Capture failure refuses restart in preflight; it must not kill the watcher
     # and cause the launcher to stop a live provider.
     unset LC_SUPERVISORY_ORIGINAL_ARGS_FD
-    exec 214>&- 215<&-
+    exec 214>&- 215<&- 219>&-
     if [ "${LC_CODEX_CTO:-0}" = 1 ]; then
       # The Codex wrapper has only a subscription label and role filename.
       # Replay verification runs before the watcher spends the wake attempt.
@@ -463,7 +465,11 @@ session_supervisor_read_wake() {
   fi
   if [ "$watcher_rc" -ne 75 ]; then
     LC_SUPERVISORY_FAILURE_REASON="watcher-failed"
-    echo "Error: supervisory inbox watcher failed; stopping this driver closed." >&2
+    if [ "${SESSION_SEAT:-}" = cto ]; then
+      echo "Error: CTO_ROLLOVER_WATCH_UNAVAILABLE, predecessor retained." >&2
+    else
+      echo "Error: supervisory inbox watcher failed; stopping this driver closed." >&2
+    fi
     return 1
   fi
   if ! { IFS= read -r LC_SUPERVISORY_DELIVERY <&216; } 2>/dev/null \
@@ -546,23 +552,26 @@ session_supervisor_codex_cto_verify_replay() {
 }
 
 session_supervisor_cto_handoff() {
-  local py
+  # Only the verified, freshly exited child watcher has the write end.
+  # It checked the envelope, pause, lock and provider before signaling.
+  local stamp child now
   [ "${SESSION_SEAT:-}" = cto ] && [ "${LC_MODE:-}" = driver ] || return 3
   case "${0##*/}:$LC_PROVIDER" in
     start-claude-cto.sh:claude|start-codex-cto.sh:codex) ;;
     *) return 3 ;;
   esac
-  py="$(launcher_project_python 2>/dev/null)" || return 3
-  project_python_run "$py" -c '
-import sys
-from lu_machinery.ai_agent_bridge._inbox_watch import launcher_cto_handoff
-sys.exit(launcher_cto_handoff(*sys.argv[1:]))
-' "$1" "$LC_SUPERVISORY_DELIVERY" "${LC_DRIVER_CHILD_PID:-}"
+  [[ "$LC_SUPERVISORY_DELIVERY" =~ ^(cto-handoff:authority-delivery_[a-f0-9]{32}:[1-9][0-9]*:[a-f0-9]{64}):([0-9]+):([0-9]{19})$ ]] || return 3
+  child=${BASH_REMATCH[2]} stamp=${BASH_REMATCH[3]}
+  LC_SUPERVISORY_DELIVERY=${BASH_REMATCH[1]}
+  [ "$child" = "$LC_DRIVER_CHILD_PID" ] && kill -0 "$child" 2>/dev/null || return 3
+  [ -e "/proc/$$/fd/219" ] || return 3
+  now="$(date +%s%N)" || return 3
+  (( now >= stamp && now - stamp < 1000000000 )) || return 3
 }
 
 session_supervisor_preflight_successor() {
   if [[ "${LC_SUPERVISORY_DELIVERY:-}" == cto-handoff:* ]]; then
-    session_supervisor_cto_handoff verify
+    session_supervisor_cto_handoff
     return $?
   fi
   if [ "${0##*/}" = start-claude-cto.sh ]; then

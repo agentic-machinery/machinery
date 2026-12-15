@@ -522,8 +522,7 @@ def test_explicit_packet_selectors_keep_their_namespace(tmp_path, monkeypatch, a
 def cto_predecessor(tmp_path, monkeypatch, capsys, isolated_monitor_state):
     """Run a real watcher and launcher with a disposable Fleet, Monitor, checkout and idle TTY.
 
-    The caller supplies the producer and, for joint drills, its isolated verifier.
-    The fixture never verifies for it, initiates handoff exit or starts a successor.
+    Directed launches use the real supervisor and a disposable scope manager.
     """
     import contextlib
     import hashlib
@@ -584,6 +583,9 @@ def cto_predecessor(tmp_path, monkeypatch, capsys, isolated_monitor_state):
         stack.callback(os.close, slave)
 
         def start(source, target, *, verifier=None):
+            from tests.lib.test_launcher_driver_scope import directed_scope_fixture
+
+            directed = verifier is None
             slot, harness = th.CTO_ROLLOVER_SLOTS[source]
             if verifier is not None:
                 assert verifier.resolve().is_relative_to(tmp_path.resolve())
@@ -642,8 +644,19 @@ LC_DRIVER_ORIGINAL_ARGS=(--here)
 export SESSION_STREAM_PROCESS_ID=$$
 launcher_exec_command "$1" "$2"
 """
+            command = ["bash", "-c", script, f"start-{source}-cto.sh", sys.executable, str(child)]
+            if directed:
+                command = directed_scope_fixture(tmp_path, package, layout, root, source, target, env, cli)
+                # prepare and ready run in this source process. Share the fixture
+                # store it already opened. Only the installed subprocesses may
+                # open the plane under the simulated host's state root.
+                monkeypatch.setattr("lu_machinery.fleet_comms.authority.AuthorityService",
+                                    lambda: AuthorityService(store=service.store))
+                child.write_text(child.read_text().replace("import os,", "import time, os,").replace(
+                    "Path('stopped').touch()", "Path('stopped').write_text(str(time.time_ns()))",
+                ))
             proc = subprocess.Popen(
-                ["bash", "-c", script, f"start-{source}-cto.sh", sys.executable, str(child)],
+                command,
                 cwd=root, env=env, stdin=slave, start_new_session=True,
                 text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
             )
@@ -655,11 +668,16 @@ launcher_exec_command "$1" "$2"
                 proc.communicate(timeout=5)
 
             stack.callback(cleanup)
-            env["SESSION_STREAM_PROCESS_ID"] = str(proc.pid)
-            monkeypatch.setenv("SESSION_STREAM_PROCESS_ID", str(proc.pid))
+            def check_launcher():
+                assert proc.poll() is None, proc.communicate(timeout=5)
+                return False
+
+            launcher = int(wait_for_line(root / "launcher", timeout=10, stop_if=check_launcher)) if directed else proc.pid
+            env["SESSION_STREAM_PROCESS_ID"] = str(launcher)
+            monkeypatch.setenv("SESSION_STREAM_PROCESS_ID", str(launcher))
             capsule.write_text(json.dumps(dict(
                 launcher=f"start-{source}-cto.sh", session_id="fixture", lease_id="lease-1",
-                process_id=proc.pid, native_session_id=thread,
+                process_id=launcher, native_session_id=thread,
             )))
             expected = lease_from_environment()
             lease, _ = remote.claim(stream_id=stream, holder=expected.holder, lineage_id="fixture",
@@ -668,19 +686,32 @@ launcher_exec_command "$1" "$2"
             th.write_json_atomic(root / th.default_thread_lease_path(slot), {
                 "state": "held", "owner_thread_id": thread, "agent": slot, "generation": 1,
             })
+            if directed:
+                from lu_machinery.fleet_comms import authority
+
+                # Requests precede the final note. The authority stores whole seconds.
+                with monkeypatch.context() as earlier:
+                    earlier.setattr(authority, "_utc_now", lambda: th.utc_now() - timedelta(seconds=2))
+                    req = th.publish_cto_request(service, predecessor=thread, destination=target,
+                                                 generation=1, reason="explicit")
+                record = json.loads(note.read_text())
+                record["created_utc"] = th.utc_now().isoformat()
+                record["statement"] = record["statement"].replace("Handoff token: keeper-123",
+                                                                  f"Request id: {req['request_id']}")
+                note.write_text(json.dumps(record))
             prepared = invoke("prepare", "--agent", slot, "--active-thread-id", thread,
                               "--cto-target", target, "--cto-note", "C-123")
-            receipt = invoke("detect", "--agent", f"{target}-epics", "--stream", stream,
-                             "--cto-target", target)["cto_receipt"]
-            def check_launcher():
-                assert proc.poll() is None, proc.communicate(timeout=5)
-                return False
-
+            receipt = prepared["cto_receipt"] if directed else invoke(
+                "detect", "--agent", f"{target}-epics", "--stream", stream, "--cto-target", target,
+            )["cto_receipt"]
+            ready = ["ready-cto", "--agent", slot, "--lineage-id", prepared["lineage_id"],
+                     "--rollover-id", prepared["rollover_id"], "--generation", str(prepared["generation"]),
+                     "--cto-receipt", receipt, "--request-id", req["request_id"]] if directed else []
             pid = int(wait_for_line(root / "child", timeout=10, stop_if=check_launcher))
             assert proc.poll() is None, proc.communicate(timeout=5)
             return SimpleNamespace(
                 proc=proc, provider_pid=pid, tty=master, root=root, service=service, lease=lease, remote=remote, env=env,
-                prepared=prepared, receipt=receipt, invoke=invoke, capsule=capsule, thread=thread, note=note,
+                prepared=prepared, receipt=receipt, invoke=invoke, capsule=capsule, thread=thread, note=note, ready=ready,
             )
 
         yield start
@@ -726,67 +757,85 @@ def test_invalid_directed_receipt_cannot_stop_an_attached_provider(cto_predecess
 @pytest.mark.parametrize("source,target", [
     ("codex", "claude"), ("claude", "codex"), ("codex", "codex"), ("claude", "claude"),
 ])
-def test_directed_exit_reaps_without_generic_replay(cto_predecessor, source, target, tmp_path):
-    """Ready and held-then-accepted exits must acknowledge without replay, even on the same provider."""
-    from lu_machinery.ai_agent_bridge._inbox_watch import supervisory_launch_plan
+def test_directed_exit_reaps_without_generic_replay(cto_predecessor, source, target, tmp_path, monkeypatch, capsys):
+    """No pane reads, lock gap, leaked route, premature ack, duplicate or wrong-generation launch."""
+    import signal
+    import time
+    from itertools import pairwise
 
-    verifier = tmp_path / "verifier"
-    verifier.write_text(
-        f"#!{sys.executable}\nimport sys, json\nfrom pathlib import Path\n"
-        "verb, d, delivery, r, receipt, p, pid = sys.argv[1:]\n"
-        "assert (verb, d, r, p) == ('cto-handoff-verify', '--delivery-id', '--cto-receipt', '--provider-pid')\n"
-        "assert pid == Path('child').read_text().strip()\n"
-        f"if {source == target} and not Path('held').exists():\n"
-        "    Path('held').write_text(delivery)\n    sys.exit(3)\n"
-        "print(json.dumps(dict(accepted=True, delivery_id=delivery, cto_receipt=receipt, provider_pid=int(pid))))\n"
-    )
-    verifier.chmod(0o700)
-    case = cto_predecessor(source, target, verifier=verifier)
-    stream = case.lease.stream_id
-    did, = case.service.enqueue_supervisory_request(
-        sender="cto-keeper", recipient=f"supervisor:{stream}", correlation_id="fixture", idempotency_key="fixture",
-        body=json.dumps(dict(schema="supervisory-wake.v1", action="cto-handoff", generation=1,
-                             stream_id=stream, cto_receipt=case.receipt)),
-    ).delivery_ids
-    assert supervisory_launch_plan(case.service, None, did, stream) is None
-    stdout, stderr = case.proc.communicate(timeout=55)
-    assert case.proc.returncode == 0, (stdout, stderr)
-    if source == target:
-        assert (case.root / "held").read_text() == did
-        assert "CTO_ROLLOVER_VERIFIER_REFUSED" in stderr
-    assert (case.root / "stopped").exists()
-    assert case.remote.stream(stream)["lease"]["state"] == "released"
+    from tests.wait_helpers import wait_for_line, wait_until
+
+    case = cto_predecessor(source, target)
+    unit = (tmp_path / "cgroup").read_text().strip().split("/")[-1]
+    assert unit.startswith(f"lu-driver-{source}-epics-")
+    # The disposable manager controls this fixture's cgroup projection.
+    monkeypatch.setattr("lu_machinery.fleet_comms.authority._SELF_CGROUP", tmp_path / "cgroup")
+    committed = []
+    publish = type(case.service)._publish_cto_ready
+
+    def timed_publish(service, ready):
+        result = publish(service, ready)
+        committed.append(time.time_ns())
+        return result
+
+    # The durable transaction is the starting line, independent of how
+    # long it took the caller to validate/prep the publication.
+    monkeypatch.setattr(type(case.service), "_publish_cto_ready", timed_publish)
+    before_command = time.time_ns()
+    did = case.invoke(*case.ready)["delivery_id"]
+    started, = committed
+    assert case.invoke(*case.ready)["delivery_id"] == did
+
+    def acknowledged():
+        assert case.proc.poll() is None, case.proc.communicate(timeout=5)
+        return case.service.get_delivery(did).state == "acknowledged"
+
+    try:
+        wait_until(acknowledged, timeout=30, message="live successor acknowledgment")
+    except (TimeoutError, AssertionError):
+        from lu_machinery.fleet_comms.authority import cto_transfer_projection
+
+        print(cto_transfer_projection(case.service.store.connection, case.lease.stream_id))
+        print((case.root / "times").read_text())
+        if case.proc.poll() is None:
+            os.killpg(case.proc.pid, signal.SIGKILL)
+            print(case.proc.communicate(timeout=5))
+        raise
+    pid = int(wait_for_line(case.root / "successor", timeout=10))
     assert case.service.supervisory_delivery_status(did) == "acted_on"
-    assert th.load_state(case.root / case.prepared["state_file"])["replacement"]["status"] == "pending_start"
+    lease = case.remote.stream(case.lease.stream_id)["lease"]
+    assert (lease["state"], lease["generation"], lease["holder"]["agent"]) == ("active", 2, target)
+    times = [line.split() for line in (case.root / "times").read_text().splitlines()]
+    assert [row[0] for row in times] == ["scope", "admission", "collected", "scope", "claim", "working"]
+    assert times[0][2] == times[2][2] == unit
+    assert times[3][2].startswith(f"lu-driver-{target}-epics-") and times[3][2] != unit
+    assert times[1][2] == times[5][2] == target and times[4][2] == "2"
+    assert not (case.root / "forbidden").exists()
+    term = int((case.root / "stopped").read_text())
+    stamps = [started, int(times[1][1]), term, *(int(row[1]) for row in times[2:])]
+    with capsys.disabled():
+        print("CTO_TIMES_MS", source, target, [round((b - a) / 1e6, 2) for a, b in pairwise(stamps)],
+              "publication", round((started - before_command) / 1e6, 2))
+    assert sorted(stamps) == stamps and (term - started) < 5_000_000_000
+    os.kill(pid, signal.SIGTERM)
+    case.proc.communicate(timeout=10)
+    assert case.remote.stream(case.lease.stream_id)["lease"]["state"] == "released"
 
 
-def test_delayed_acceptance_cannot_outlive_the_handoff_note(cto_predecessor, tmp_path):
-    """A note changed while the verifier was running must hold even with an exact positive reply."""
-    import selectors
+def test_delayed_acceptance_cannot_outlive_the_handoff_note(ready_packet):
+    """Changing the note during transport must leave the predecessor and every attempt intact."""
+    case = ready_packet
+    did = case.invoke(*case.ready)["delivery_id"]
 
-    verifier = tmp_path / "changing-note"
-    verifier.write_text(
-        f"#!{sys.executable}\nimport json, sys\nfrom pathlib import Path\n"
-        "note = Path('note')\nrecord = json.loads(note.read_text())\n"
-        "record['statement'] += 'Changed during verification\\n'\nnote.write_text(json.dumps(record))\n"
-        "print(json.dumps(dict(accepted=True, delivery_id=sys.argv[3], cto_receipt=sys.argv[5],"
-        " provider_pid=int(sys.argv[7]))))\n"
-    )
-    verifier.chmod(0o700)
-    case = cto_predecessor("codex", "codex", verifier=verifier)
-    stream = case.lease.stream_id
-    did, = case.service.enqueue_supervisory_request(
-        sender="cto-keeper", recipient=f"supervisor:{stream}", correlation_id="delay", idempotency_key="delay",
-        body=json.dumps(dict(schema="supervisory-wake.v1", action="cto-handoff", generation=1,
-                             stream_id=stream, cto_receipt=case.receipt)),
-    ).delivery_ids
-    with selectors.DefaultSelector() as selector:
-        selector.register(case.proc.stderr, selectors.EVENT_READ)
-        assert selector.select(timeout=35), "launcher never reported a hold"
-        assert "CTO_ROLLOVER_NOTE_CHANGED" in case.proc.stderr.readline()
-    assert case.proc.poll() is None and not (case.root / "stopped").exists()
-    assert case.service.supervisory_delivery_status(did) == "live_driver_consumed"
-    assert case.remote.stream(stream)["lease"]["state"] == "active"
+    def changed(*_):
+        assert case.service.get_delivery(did).attempt_count == 0
+        case.note["statement"] += "Changed during transport\\n"
+        return True
+
+    assert case.consume(preflight=changed) is None
+    assert case.service.get_delivery(did).attempt_count == 0
+    assert not case.service.cto_consumed(did)
+    assert case.monitor["state"] == "active"
 
 
 @pytest.fixture
