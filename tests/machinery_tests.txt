@@ -269,6 +269,7 @@ tests/api/test_model_stats.py
 tests/api/test_monitor_api_telemetry.py
 tests/api/test_monitor_client_failover.py
 tests/api/test_monitor_ctx_store_isolation.py
+tests/api/test_monitor_read_cost.py
 tests/api/test_monitor_speed_usefulness.py
 tests/api/test_notebook_presence.py
 tests/api/test_observer_presence.py
@@ -306,6 +307,8 @@ tests/api/test_runtime_source_provenance.py
 tests/api/test_session_router_path_safety.py
 tests/api/test_session_streams_api.py
 tests/api/test_slow_request_logging.py
+tests/api/test_snapshot_collector.py
+tests/api/test_snapshot_store.py
 tests/api/test_state_roots.py
 tests/api/test_telemetry_query_api.py
 tests/api/test_test_slots_route.py

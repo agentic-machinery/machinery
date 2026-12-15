@@ -290,7 +290,7 @@ class SnapshotStoreWriter:
             conn.execute("PRAGMA journal_mode=WAL")
             conn.execute("PRAGMA synchronous=NORMAL")
             conn.execute("PRAGMA wal_autocheckpoint=100")
-            conn.execute(f"PRAGMA busy_timeout={_WRITE_BUSY_TIMEOUT_MS}")
+            conn.execute("PRAGMA busy_timeout=5000")
             conn.executescript(_DDL)
         except (OSError, sqlite3.Error) as exc:
             raise SnapshotStoreWriteError(f"snapshot_store_open_failed:{type(exc).__name__}") from exc
@@ -497,7 +497,7 @@ class SnapshotStoreReader:
             uri = self.db_path.resolve().as_uri() + "?mode=ro"
             conn = sqlite3.connect(uri, uri=True, timeout=_READ_BUSY_TIMEOUT_MS / 1000.0)
             conn.execute("PRAGMA query_only=ON")
-            conn.execute(f"PRAGMA busy_timeout={_READ_BUSY_TIMEOUT_MS}")
+            conn.execute("PRAGMA busy_timeout=2000")
         except (OSError, sqlite3.Error):
             return None
         self._local.entry = (identity, conn)
@@ -552,9 +552,12 @@ class SnapshotStoreReader:
         if row is None:
             return None
         try:
-            headers = json.loads(row[10]) if row[10] else {}
-            if not isinstance(headers, dict):
-                headers = {}
+            raw_headers = json.loads(row[10]) if row[10] else {}
+            headers = (
+                {k: v for k, v in raw_headers.items() if isinstance(k, str) and isinstance(v, str)}
+                if isinstance(raw_headers, dict)
+                else {}
+            )
         except ValueError:
             headers = {}
         return SnapshotRecord(
@@ -1426,6 +1429,14 @@ def _withdraw_stale_routing_budget(payload: dict[str, Any]) -> dict[str, Any]:
     return payload
 
 
+def _load_json_dict(body: bytes) -> dict[str, Any] | None:
+    try:
+        parsed = json.loads(body)
+    except ValueError:
+        return None
+    return parsed if isinstance(parsed, dict) else None
+
+
 def _apply_dynamic_aging(
     spec: SnapshotSpec,
     record: SnapshotRecord,
@@ -1435,8 +1446,8 @@ def _apply_dynamic_aging(
     """Return ``(body, etag, force_stale)`` after any contract-required aging."""
     slice_limit = options.get("slice_tasks_limit")
     if isinstance(slice_limit, int) and slice_limit < 500:
-        data = json.loads(record.body)
-        if isinstance(data, dict) and isinstance(data.get("tasks"), list):
+        data = _load_json_dict(record.body)
+        if data is not None and isinstance(data.get("tasks"), list):
             sliced = {"total": data.get("total"), "tasks": data["tasks"][:slice_limit]}
             body = json.dumps(sliced, separators=(",", ":")).encode("utf-8")
             return body, compute_etag(body), False
@@ -1447,9 +1458,9 @@ def _apply_dynamic_aging(
     if spec.aging_kind == "routing_budget":
         if age_s <= ROUTING_BUDGET_MAX_AGE_S:
             return record.body, record.etag, False
-        data = json.loads(record.body)
-        if isinstance(data, dict):
-            diag = dict(data.get("diagnostics") or {})
+        data = _load_json_dict(record.body)
+        if data is not None:
+            diag = dict(data["diagnostics"]) if isinstance(data.get("diagnostics"), dict) else {}
             diag["data_age_s"] = round(age_s, 1)
             diag["stale"] = True
             data["diagnostics"] = diag
@@ -1461,8 +1472,8 @@ def _apply_dynamic_aging(
     if spec.aging_kind == "runtime_routing":
         if age_s <= _ROUTING_STALE_AFTER_S:
             return record.body, record.etag, False
-        data = json.loads(record.body)
-        if isinstance(data, dict) and isinstance(data.get("recent"), dict):
+        data = _load_json_dict(record.body)
+        if data is not None and isinstance(data.get("recent"), dict):
             recent = dict(data["recent"])
             recent["age_s"] = round(age_s, 3)
             data["recent"] = recent
@@ -1473,8 +1484,8 @@ def _apply_dynamic_aging(
     if spec.aging_kind == "process_report":
         if age_s < _PROCESS_REPORT_REFRESH_S:
             return record.body, record.etag, False
-        data = json.loads(record.body)
-        if isinstance(data, dict) and isinstance(data.get("freshness"), dict):
+        data = _load_json_dict(record.body)
+        if data is not None and isinstance(data.get("freshness"), dict):
             freshness = dict(data["freshness"])
             freshness["report_stale"] = True
             data["freshness"] = freshness
@@ -1485,8 +1496,8 @@ def _apply_dynamic_aging(
     if spec.aging_kind == "milestones":
         if age_s <= spec.stale_after_s:
             return record.body, record.etag, False
-        data = json.loads(record.body)
-        if isinstance(data, dict):
+        data = _load_json_dict(record.body)
+        if data is not None:
             data["age_seconds"] = round(age_s, 1)
             data["stale"] = True
             body = json.dumps(data, separators=(",", ":")).encode("utf-8")
@@ -1496,8 +1507,8 @@ def _apply_dynamic_aging(
     if spec.aging_kind == "model_stats":
         if age_s <= spec.stale_after_s:
             return record.body, record.etag, False
-        data = json.loads(record.body)
-        if isinstance(data, dict) and "age_seconds" in data:
+        data = _load_json_dict(record.body)
+        if data is not None and "age_seconds" in data:
             data["age_seconds"] = round(age_s, 1)
             body = json.dumps(data, separators=(",", ":")).encode("utf-8")
             return body, compute_etag(body), True

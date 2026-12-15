@@ -221,10 +221,12 @@ def test_hung_and_crashing_collector_jobs_isolated_and_preserve_last_good(tmp_pa
     seed_writer.close()
 
     unblock = asyncio.Event()
+    detached_finished = asyncio.Event()
 
     async def runner(spec: SnapshotSpec) -> tuple[int, dict[str, str], bytes]:
         if spec.key == "releases:v1:p1":
             await unblock.wait()
+            detached_finished.set()
         if spec.key == "fleet:seats":
             raise RuntimeError("boom_in_collector")
         return 200, {"content-type": "application/json"}, b'{"count":7,"worktrees":[]}'
@@ -237,7 +239,7 @@ def test_hung_and_crashing_collector_jobs_isolated_and_preserve_last_good(tmp_pa
         try:
             res = await collector.run_once()
             unblock.set()
-            await asyncio.sleep(0.02)
+            await asyncio.wait_for(detached_finished.wait(), timeout=2.0)
             return res
         finally:
             collector.close()
@@ -353,6 +355,7 @@ def test_embedded_collector_subprocess_restarts_after_crash(
     """Defect class: crashed embedded collector child leaving snapshots permanently stale without respawn."""
     ctx = fixture_context(tmp_path)
     spawns: list[int] = []
+    respawned: asyncio.Event | None = None
 
     def fake_spawn(self: CollectorSubprocess) -> Any:
         import subprocess
@@ -360,18 +363,20 @@ def test_embedded_collector_subprocess_restarts_after_crash(
         spawns.append(len(spawns) + 1)
         if len(spawns) == 1:
             return subprocess.Popen([sys.executable, "-c", "raise SystemExit(1)"])
+        if respawned is not None:
+            respawned.set()
         return subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"])
 
     monkeypatch.setattr(CollectorSubprocess, "_spawn", fake_spawn)
     monkeypatch.setattr("lu_machinery.api.snapshot_collector._EMBEDDED_BACKOFF_S", (0.05,))
 
     async def _exercise() -> int:
+        nonlocal respawned
+        respawned = asyncio.Event()
         sup = CollectorSubprocess(ctx)
         await sup.start()
         try:
-            deadline = time.monotonic() + 5.0
-            while len(spawns) < 2 and time.monotonic() < deadline:
-                await asyncio.sleep(0.05)
+            await asyncio.wait_for(respawned.wait(), timeout=5.0)
             return sup.restarts
         finally:
             await sup.stop()

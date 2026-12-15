@@ -176,7 +176,10 @@ def _is_response_unavailable(status_code: int, headers: dict[str, str], body: by
 
 def _collect_prometheus_metrics(ctx: MonitorContext) -> tuple[bytes, bytes]:
     """Run the heavy Prometheus collectors once and return ``(public_body, local_body)``."""
-    from lu_machinery.api.main import PublicTelemetryCollector, _CollectedMetrics  # noqa: PLC0415  # break main <-> collector cycle
+    from lu_machinery.api.main import (  # noqa: PLC0415  # break main <-> collector cycle
+        PublicTelemetryCollector,
+        _CollectedMetrics,
+    )
 
     fleet_git = FleetGitCollector(ctx)
     local_fleet_git = FleetGitCollector(ctx, scope="all")
