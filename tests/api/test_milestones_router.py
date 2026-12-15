@@ -1402,17 +1402,24 @@ def test_warm_milestones_refreshes_hourly_history_and_respects_hourly_guard(tmp_
     state_helpers.cache_invalidate()
 
 
-def test_history_limits_finish_twelve_page_repo_and_isolate_slow_repo(monkeypatch) -> None:
-    """Defect class (#2526 / #2598 B3): a busy 12+ page repository hits the old 20s/20-page history cap,
-    makes extra page reads, or a slow repository timing out holds up sibling repositories or current goals."""
+def test_history_limits_finish_busy_repo_and_isolate_slow_repo(monkeypatch) -> None:
+    """Defect class (#2526 / #2598 B3): a busy 24-page repository taking 2.5s/page (60s total) hits the old
+    20s/20-page history cap or 5s page timeout, makes extra page reads, or a slow repository timing out holds
+    up sibling repositories or current goals."""
+    import threading
     from datetime import UTC, datetime
-
-    assert milestones.HISTORY_MAX_PAGES >= 30
-    assert milestones.HISTORY_REPOSITORY_TIMEOUT_SECONDS >= 60.0
-    assert milestones.HISTORY_PAGE_TIMEOUT_SECONDS >= 10.0
 
     now = datetime(2030, 6, 15, 12, 0, tzinfo=UTC)
     monkeypatch.setattr(milestones, "_utc_now", lambda: now)
+    local_clock = threading.local()
+
+    def fake_monotonic() -> float:
+        if not hasattr(local_clock, "t"):
+            local_clock.t = 1000.0
+        return local_clock.t
+
+    monkeypatch.setattr(milestones.time, "monotonic", fake_monotonic)
+
     repos = {
         "machinery": FleetRepo("machinery", "fixture/machinery", "machinery", "public-sibling"),
         "slow-repo": FleetRepo("slow-repo", "fixture/slow-repo", "slow-repo", "public-sibling"),
@@ -1420,6 +1427,7 @@ def test_history_limits_finish_twelve_page_repo_and_isolate_slow_repo(monkeypatc
     }
     confirmed = frozenset((k, f"fixture/{k}") for k in repos)
     seen_timeouts: dict[str, list[float]] = {"machinery": [], "slow-repo": [], "small-repo": []}
+    total_machinery_pages = 24
 
     class PagedCache:
         def get_json(self, path, *, timeout):
@@ -1429,15 +1437,19 @@ def test_history_limits_finish_twelve_page_repo_and_isolate_slow_repo(monkeypatc
                 rows = [{"number": 1, "state": "open", "title": f"Goal {key}", "open_issues": 2, "closed_issues": 3}] if "/milestones?" in path else []
                 return RestResult(200, rows, None, None, False)
             if key == "slow-repo":
-                raise GitHubRestTimeout(timeout)
+                # Simulate exceeding the per-repository history deadline on page 1 so _read_pages itself times out.
+                local_clock.t = fake_monotonic() + 200.0
+                return RestResult(200, [], None, "repos/fixture/slow-repo/issues?state=closed&page=2", False)
             if key == "small-repo":
+                local_clock.t = fake_monotonic() + 1.0
                 return RestResult(200, [
                     {"number": 10, "state": "closed", "title": "Small PR", "closed_at": "2030-06-15T10:00:00Z",
                      "pull_request": {"merged_at": "2030-06-15T10:00:00Z"}},
                 ], None, None, False)
-            # machinery: 12 pages of closed PRs, no extra reads after page 12.
+            # machinery: 24 pages at 2.5s/page (60s total > old 20s deadline and > old 20-page cap), no extra reads.
+            local_clock.t = fake_monotonic() + 2.5
             page = int(path.split("&page=")[-1]) if "&page=" in path else 1
-            next_link = f"repos/fixture/machinery/issues?state=closed&page={page + 1}" if page < 12 else None
+            next_link = f"repos/fixture/machinery/issues?state=closed&page={page + 1}" if page < total_machinery_pages else None
             row = {
                 "number": 1000 + page, "state": "closed", "title": f"Machinery PR {page}",
                 "closed_at": "2030-06-15T11:00:00Z" if page == 1 else "2030-06-10T11:00:00Z",
@@ -1452,10 +1464,12 @@ def test_history_limits_finish_twelve_page_repo_and_isolate_slow_repo(monkeypatc
     by_key = {row["key"]: row for row in hist["repositories"]}
     assert by_key["machinery"]["status"] == "ok"
     assert by_key["machinery"]["covered"] is True
-    assert by_key["machinery"]["rest_reads"] == 12
+    assert by_key["machinery"]["rest_reads"] == total_machinery_pages
     assert by_key["machinery"]["landed_24h_total"] == 1
-    assert len(seen_timeouts["machinery"]) == 12
-    assert all(t <= milestones.HISTORY_PAGE_TIMEOUT_SECONDS for t in seen_timeouts["machinery"])
+    assert len(seen_timeouts["machinery"]) == total_machinery_pages
+    # Proves history page timeout is wired through to get_json (not falling back to the 5.0s default).
+    assert seen_timeouts["machinery"][0] == milestones.HISTORY_PAGE_TIMEOUT_SECONDS
+    assert seen_timeouts["machinery"][0] > 5.0
 
     assert by_key["small-repo"]["status"] == "ok"
     assert by_key["small-repo"]["covered"] is True

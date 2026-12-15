@@ -1161,7 +1161,7 @@ const trimmed = script.split("\nstartBrief();")[0];
 
 const elems = new Map();
 const getEl = (id) => {
-  if (!elems.has(id)) elems.set(id, {id, textContent: "", innerHTML: "", className: "", hidden: false, dataset: {}});
+  if (!elems.has(id)) elems.set(id, {id, textContent: "", innerHTML: "", className: "", hidden: false, dataset: {}, addEventListener: () => {}});
   return elems.get(id);
 };
 globalThis.document = {getElementById: getEl, querySelector: () => null, addEventListener: () => {}};
@@ -1197,26 +1197,32 @@ const baseBrief = {
   repo_status: {source: "pull_requests", state: "fresh", age_s: 5, bound_s: 210, repositories: [], unattributed_workers: 0, main_ci_problem: false},
 };
 
-let journalMode = "ok";
+const intervals = [];
+globalThis.setInterval = (fn, ms) => { intervals.push({fn, ms}); return intervals.length; };
+let currentBrief = baseBrief;
 const journalCalls = [];
 let resolveJournal = null;
 globalThis.fetch = (url) => {
   const s = String(url);
   if (s === "/api/monitor/brief/v1") {
-    return Promise.resolve({ok: true, status: 200, text: async () => JSON.stringify(baseBrief), headers: {get: () => null}});
+    return Promise.resolve({ok: true, status: 200, text: async () => JSON.stringify(currentBrief), headers: {get: () => null}});
   }
-  if (s === "/api/journal?since=24h&view=monitor") {
+  if (s === "/api/journal?since=24h&limit=100&view=monitor") {
     journalCalls.push(nowMs);
     return new Promise((resolve) => { resolveJournal = resolve; });
   }
   throw new Error("unexpected fetch: " + s);
 };
 
-const api = new Function("Machinery", trimmed + "\nreturn {refreshBrief, paintBrief, renderBriefDelivered};")(M);
+const api = new Function("Machinery", trimmed + "\nreturn {startBrief, refreshBrief, paintBrief, renderBriefDelivered};")(M);
 
 (async () => {
-  // 1. First paint completes before the 24h Journal response arrives.
-  await api.refreshBrief();
+  // 1. startBrief registers the 30s brief loop and the 1s paint+expiry tick; first paint completes before Journal resolves.
+  api.startBrief();
+  await new Promise((r) => setImmediate(r));
+  await new Promise((r) => setImmediate(r));
+  const tick1s = intervals.find((entry) => entry.ms === 1000)?.fn;
+  assert.ok(tick1s, "expected existing 1s paint interval");
   assert.equal(journalCalls.length, 1);
   assert.match(getEl("brief-delivered-content").innerHTML, /Fresh PR/);
 
@@ -1227,6 +1233,8 @@ const api = new Function("Machinery", trimmed + "\nreturn {refreshBrief, paintBr
     text: async () => JSON.stringify({
       availability: "available",
       observed_at: "2026-12-15T12:00:00Z",
+      next_offset: null,
+      coverage_partial: false,
       projects: [{key: "lu", label: "Learn Ukrainian", private: false}],
       entries: [
         {id: 1, type: "decision", project: "lu", headline: "Shipped Morning Edition", occurred_at: "2026-12-15T11:30:00Z"},
@@ -1249,10 +1257,59 @@ const api = new Function("Machinery", trimmed + "\nreturn {refreshBrief, paintBr
   await api.refreshBrief();
   assert.equal(journalCalls.length, 1);
 
-  // 4. After the 60s bound, refresh triggers one new read; a 403 refusal says Journal entries are unknown.
-  nowMs += 35000;
+  // 4. F2 defect class: brief arrives at t=59s reporting Journal still fresh (age_s=59 < 60), so refreshBrief
+  //    does not fetch; 2s later the 1s tick ages Journal past 60s and triggers renewal immediately (not 30s later).
+  nowMs += 29000; // total elapsed: 59s
+  currentBrief = {
+    ...baseBrief,
+    delivered: {
+      ...baseBrief.delivered,
+      state: "fresh",
+      reason: null,
+      sources: {
+        milestones_history: baseBrief.delivered.sources.milestones_history,
+        journal: {source: "journal", state: "fresh", age_s: 59, bound_s: 60, reason: null},
+      },
+    },
+    machinery: {...baseBrief.machinery, ok: true, untrusted_readings: []},
+  };
   await api.refreshBrief();
+  assert.equal(journalCalls.length, 1);
+  nowMs += 2000; // total elapsed: 61s (aged past 60s bound)
+  tick1s();
+  assert.equal(journalCalls.length, 2, "1s tick must renew aged Journal without waiting for 30s brief tick");
+  // F4 defect class: truncated Journal page (next_offset != null) marks Journal and Delivered partial, never fresh.
+  resolveJournal({
+    ok: true, status: 200,
+    headers: {get: (k) => ({ "X-Snapshot-Age-S": "0", "X-Snapshot-Stale-After-S": "60", "X-Snapshot-State": "fresh" }[k] ?? null)},
+    text: async () => JSON.stringify({
+      availability: "available",
+      observed_at: "2026-12-15T12:01:01Z",
+      next_offset: 100,
+      coverage_partial: false,
+      projects: [{key: "lu", label: "Learn Ukrainian", private: false}],
+      entries: [
+        {id: 3, type: "applied", project: "lu", headline: "Applied busy-day item", occurred_at: "2026-12-15T12:00:30Z"},
+      ],
+    }),
+  });
+  await new Promise((r) => setImmediate(r));
+  const partialHtml = getEl("brief-delivered-content").innerHTML;
+  assert.match(partialHtml, /Applied busy-day item/);
+  assert.match(partialHtml, /Journal list is truncated/);
+  assert.match(partialHtml, /brief-tag warn">partial/);
+  assert.doesNotMatch(partialHtml, /brief-tag ok">fresh/);
+  assert.match(getEl("brief-machinery-content").innerHTML, /Journal \(partial\)/);
+  // Throttle stays bounded: ticking again within 60s does not refetch.
+  nowMs += 10000;
+  tick1s();
   assert.equal(journalCalls.length, 2);
+
+  // 5. After the 60s bound, refresh triggers one new read; a 403 refusal says Journal entries are unknown.
+  currentBrief = baseBrief;
+  nowMs += 55000;
+  await api.refreshBrief();
+  assert.equal(journalCalls.length, 3);
   resolveJournal({ok: false, status: 403, headers: {get: () => null}, text: async () => "{}"});
   await new Promise((r) => setImmediate(r));
   const refusedHtml = getEl("brief-delivered-content").innerHTML;
@@ -1260,10 +1317,10 @@ const api = new Function("Machinery", trimmed + "\nreturn {refreshBrief, paintBr
   assert.doesNotMatch(refusedHtml, /brief-tag ok">fresh/);
   assert.match(getEl("brief-machinery-content").innerHTML, /Journal \(unknown\)/);
 
-  // 5. After another 60s, a 503 failure also says Journal entries are unknown.
+  // 6. After another 60s, a 503 failure also says Journal entries are unknown.
   nowMs += 65000;
   await api.refreshBrief();
-  assert.equal(journalCalls.length, 3);
+  assert.equal(journalCalls.length, 4);
   resolveJournal({ok: false, status: 503, headers: {get: () => null}, text: async () => "{}"});
   await new Promise((r) => setImmediate(r));
   const failedHtml = getEl("brief-delivered-content").innerHTML;

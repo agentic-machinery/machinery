@@ -96,7 +96,7 @@ const {
 } = Machinery;
 
 const BRIEF_URL = "/api/monitor/brief/v1";
-const JOURNAL_24H_URL = "/api/journal?since=24h&view=monitor";
+const JOURNAL_24H_URL = "/api/journal?since=24h&limit=100&view=monitor";
 const DEFAULT_JOURNAL_BOUND_S = 60;
 const MAX_BRIEF_ITEMS = 5;
 const BRIEF_NUM = new Intl.NumberFormat("en-US", {maximumFractionDigits: 2});
@@ -282,13 +282,20 @@ function mergeDeliveredWithJournal(section, reading = null, now = Date.now(), jo
   if (jReading?.data?.availability === "available" && Array.isArray(jReading.data.entries)) {
     const jFresh = panelFreshness(jReading, now);
     const jBound = jFresh.bound ?? sources.journal?.bound_s ?? DEFAULT_JOURNAL_BOUND_S;
+    const jTruncated = jReading.data.next_offset != null || jReading.data.coverage_partial === true;
+    const jBaseState = jFresh.state === "unavailable" ? "unknown"
+      : (jFresh.state === "fresh" && jTruncated ? "partial" : jFresh.state);
+    const jReason = jBaseState === "fresh" ? null
+      : (jBaseState === "partial"
+        ? (jReading.data.next_offset != null ? "journal_truncated" : "journal_partial")
+        : `journal_${jFresh.state}`);
     const jSrc = {
       source: "journal",
       observed_at: jReading.data.observed_at || null,
       age_s: jFresh.age,
       bound_s: jBound,
-      state: jFresh.state === "unavailable" ? "unknown" : jFresh.state,
-      reason: jFresh.state === "fresh" ? null : `journal_${jFresh.state}`,
+      state: jBaseState,
+      reason: jReason,
       _clientAged: true,
     };
     sources.journal = jSrc;
@@ -301,7 +308,7 @@ function mergeDeliveredWithJournal(section, reading = null, now = Date.now(), jo
     const cutMs = toDate(jReading.data.observed_at)?.getTime() ?? now;
     const cutoffMs = cutMs - 86400000;
     const jItems = [];
-    if (jSrc.state === "fresh" || jSrc.state === "stale") {
+    if (jSrc.state === "fresh" || jSrc.state === "partial" || jSrc.state === "stale") {
       for (const entry of jReading.data.entries) {
         if (!entry || (entry.type !== "decision" && entry.type !== "applied")) continue;
         const occurred = toDate(entry.occurred_at);
@@ -365,6 +372,10 @@ function renderBriefDelivered(section, reading = null, now = Date.now(), journal
     journalNote = `<p class="warn">Journal entries are unknown (${escapeHtml(why)}).</p>`;
   } else if (jEval && jEval.state === "stale") {
     journalNote = '<p class="warn">Journal entries are stale — recent decisions may be missing.</p>';
+  } else if (jEval && jEval.state === "partial") {
+    journalNote = jEval.reason === "journal_truncated"
+      ? '<p class="warn">Journal list is truncated (newest 100 entries) — older 24h decisions may be omitted.</p>'
+      : '<p class="warn">Journal coverage is partial — some 24h decisions may be omitted.</p>';
   }
   if (st.state === "unknown") {
     return unreadNote + journalNote
@@ -726,27 +737,30 @@ function journalBoundSeconds(brief) {
   return typeof fromBrief === "number" && Number.isFinite(fromBrief) && fromBrief > 0 ? fromBrief : DEFAULT_JOURNAL_BOUND_S;
 }
 
-async function refreshJournal24h(brief) {
+async function refreshJournal24h(brief, reading = briefReading, now = Date.now()) {
   const jSrc = brief?.delivered?.sources?.journal;
-  if (!jSrc || jSrc.state === "fresh") {
+  if (!jSrc) {
     journalReading = null;
     journalError = null;
     return;
   }
+  const merged = mergeDeliveredWithJournal(brief.delivered, reading, now, currentJournalState());
+  const displayedJ = merged?.sources?.journal || jSrc;
+  const displayedEval = sourceFreshness(displayedJ, displayedJ._clientAged ? 0 : briefElapsedSeconds(reading, now));
+  if (displayedEval.state === "fresh" || displayedEval.state === "partial") return;
   if (journalBusy) return;
-  const now = Date.now();
   const boundMs = journalBoundSeconds(brief) * 1000;
   if (journalLastAttemptAt !== null && (now - journalLastAttemptAt) < boundMs) return;
   journalBusy = true;
   journalLastAttemptAt = now;
   try {
-    const reading = await fetchJson(JOURNAL_24H_URL);
-    if (reading.data?.availability === "available" && Array.isArray(reading.data?.entries)) {
-      journalReading = reading;
+    const jRead = await fetchJson(JOURNAL_24H_URL);
+    if (jRead.data?.availability === "available" && Array.isArray(jRead.data?.entries)) {
+      journalReading = jRead;
       journalError = null;
     } else {
       journalReading = null;
-      journalError = {refused: false, reason: reading.data?.availability || "journal_unavailable"};
+      journalError = {refused: false, reason: jRead.data?.availability || "journal_unavailable"};
     }
   } catch (error) {
     journalReading = null;
@@ -969,8 +983,13 @@ async function refreshBrief() {
     pendingErrorHtml = null;
     briefReading = reading;
     if (brief.delivered?.sources?.journal?.state === "fresh") {
-      journalReading = null;
-      journalError = null;
+      const briefJAge = typeof brief.delivered.sources.journal.age_s === "number" ? brief.delivered.sources.journal.age_s : Infinity;
+      const clientJFresh = journalReading ? panelFreshness(journalReading, Date.now()) : null;
+      const clientJAge = clientJFresh && clientJFresh.state === "fresh" && typeof clientJFresh.age === "number" ? clientJFresh.age : Infinity;
+      if (briefJAge <= clientJAge) {
+        journalReading = null;
+        journalError = null;
+      }
     }
     feedOwnerWaits(brief, reading);
     paintBrief(Date.now(), true);
@@ -984,7 +1003,7 @@ async function refreshBrief() {
     syncFoldDisclosure("repo-status", brief.repo_status?.main_ci_problem === true);
     // After first paint, populate the 24h Journal via the existing authorized read,
     // throttled to at most once per Journal freshness bound (no extra timer loop).
-    void refreshJournal24h(brief);
+    void refreshJournal24h(brief, reading, Date.now());
   } catch (error) {
     if (typeof updateOwnerWaitsError === "function") updateOwnerWaitsError(error);
     const refused = isRefusal(error);
@@ -1059,6 +1078,7 @@ function startBrief() {
   setInterval(() => {
     const now = Date.now();
     paintBrief(now);
+    if (briefReading?.data) void refreshJournal24h(briefReading.data, briefReading, now);
     for (const key of Object.keys(FOLD_PANELS)) paintFoldAge(key, now);
   }, 1000);
 }

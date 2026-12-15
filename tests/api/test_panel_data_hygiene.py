@@ -495,8 +495,8 @@ def test_monitor_brief_sanitizes_hostile_strings_and_hides_hidden_projects(panel
 
 
 def test_panel_runner_preserves_focus_and_open_details_through_refresh():
-    """Defect class (#2598 C): periodic panel refresh replaces innerHTML and drops keyboard focus or collapses
-    an open disclosure."""
+    """Defect class (#2598 C / F3 / F5): periodic panel refresh drops keyboard focus, expands all disclosures
+    sharing a summary label or jumps focus to the first match, or sticks on an externally overwritten view."""
     import subprocess
 
     from lu_machinery.common.repo_root import machinery_path
@@ -509,30 +509,49 @@ let focusedNode = null;
 function makePanelContainer() {
   const container = {
     _html: "",
-    _nodes: [],
+    _links: [],
+    _summaries: [],
     _details: [],
     set innerHTML(val) {
       this._html = val;
-      this._nodes = [];
+      this._links = [];
+      this._summaries = [];
       this._details = [];
       for (const m of val.matchAll(/<a href="([^"]+)">([^<]+)<\/a>/g)) {
         const node = {
           tagName: "A",
           textContent: m[2],
+          parentElement: this,
           getAttribute: (k) => (k === "href" ? m[1] : null),
           focus() { focusedNode = this; },
         };
-        this._nodes.push(node);
+        this._links.push(node);
       }
-      for (const m of val.matchAll(/<details id="([^"]+)"><summary>([^<]+)<\/summary>/g)) {
-        const d = { id: m[1], open: false, querySelector: () => ({ textContent: m[2] }) };
+      for (const m of val.matchAll(/(?:<li data-delivery-key="([^"]+)">)?<details(?: id="([^"]+)")?><summary>([^<]+)<\/summary>/g)) {
+        const rowEl = m[1] ? {
+          tagName: "LI",
+          parentElement: this,
+          getAttribute: (k) => (k === "data-delivery-key" ? m[1] : null),
+        } : this;
+        const d = { id: m[2] || "", open: false, parentElement: rowEl, _rowKey: m[1] || "" };
+        const sum = {
+          tagName: "SUMMARY",
+          textContent: m[3],
+          parentElement: d,
+          _rowKey: m[1] || "",
+          getAttribute: () => null,
+          focus() { focusedNode = this; },
+        };
+        d.querySelector = (sel) => (sel === "summary" ? sum : null);
         this._details.push(d);
+        this._summaries.push(sum);
       }
     },
     get innerHTML() { return this._html; },
-    contains(el) { return this._nodes.includes(el); },
+    contains(el) { return this._links.includes(el) || this._summaries.includes(el); },
     querySelectorAll(sel) {
-      if (sel === "a") return this._nodes;
+      if (sel === "a") return this._links;
+      if (sel === "summary") return this._summaries;
       if (sel === "details") return this._details;
       return [];
     },
@@ -553,13 +572,14 @@ globalThis.document = {
   },
 };
 
+let renderHtml = (d) => `<details id="d1"><summary>More</summary><a href="/target">${d.label}</a></details>`;
 let tick = 1;
 const runner = M.createPanelRunner({
   panels: [{
     id: "demo",
     label: "Demo",
     urls: ["/api/demo"],
-    render: (d) => `<details id="d1"><summary>More</summary><a href="/target">${d.label}</a></details>`,
+    render: (d) => renderHtml(d),
   }],
   fetchJson: async () => ({
     data: { label: `Row v${tick}` },
@@ -573,7 +593,7 @@ const runner = M.createPanelRunner({
 
 (async () => {
   await runner.refreshAll();
-  const initialLink = content._nodes[0];
+  const initialLink = content._links[0];
   initialLink.focus();
   content._details[0].open = true;
 
@@ -586,9 +606,48 @@ const runner = M.createPanelRunner({
   tick = 2;
   await runner.refreshAll();
   assert.notEqual(focusedNode, initialLink);
-  assert.equal(focusedNode, content._nodes[0]);
+  assert.equal(focusedNode, content._links[0]);
   assert.equal(focusedNode.textContent, "Row v2");
   assert.equal(content._details[0].open, true);
+
+  // F5 defect class: external direct innerHTML overwrite (e.g. expired onTick) invalidates the skip marker
+  // so a subsequent refresh producing the earlier fresh HTML still repaints instead of leaving Expired on screen.
+  content.innerHTML = `<a href="/expired">Expired</a>`;
+  content._links[0].focus();
+  await runner.refreshAll(); // tick is still 2 -> same nextHtml as before external overwrite
+  assert.match(content.innerHTML, /Row v2/);
+  assert.doesNotMatch(content.innerHTML, /Expired/);
+
+  // F3a defect class (Comms pattern): repeated "Delivery details" rows with data-delivery-key and no id;
+  // opening row c and focusing its summary must NOT open rows a/b or move focus to row d when row d is prepended.
+  let rows = ["a", "b", "c"];
+  renderHtml = (d) => rows.map((k) => `<li data-delivery-key="${k}"><details><summary>Delivery details</summary>${d.label}:${k}</details></li>`).join("");
+  tick = 3;
+  await runner.refreshAll();
+  content._details[2].open = true;
+  content._summaries[2].focus();
+  assert.equal(focusedNode._rowKey, "c");
+
+  rows = ["d", "a", "b", "c"];
+  tick = 4;
+  await runner.refreshAll();
+  assert.deepEqual(content._details.map((d) => [d._rowKey, d.open]), [
+    ["d", false], ["a", false], ["b", false], ["c", true],
+  ]);
+  assert.equal(focusedNode, content._summaries[3]);
+  assert.equal(focusedNode._rowKey, "c");
+
+  // F3b defect class: repeated identical <summary> without ids or row keys disambiguates by occurrence index.
+  renderHtml = (d) => [0, 1, 2].map((i) => `<details><summary>Delivery details</summary>${d.label}:${i}</details>`).join("");
+  tick = 5;
+  await runner.refreshAll();
+  content._details[2].open = true;
+  content._summaries[2].focus();
+
+  tick = 6;
+  await runner.refreshAll();
+  assert.deepEqual(content._details.map((d) => d.open), [false, false, true]);
+  assert.equal(focusedNode, content._summaries[2]);
 })().catch((e) => { console.error(e); process.exitCode = 1; });
 """
     subprocess.run(["node", "-e", node_code, str(machinery_path("api/dashboards/machinery.js"))], check=True, timeout=15)
