@@ -901,7 +901,7 @@ def test_shell_and_python_resolve_the_same_live_stream(tmp_path: Path) -> None:
     env.pop("HANDOFF_ISSUE_STREAMS_YAML", None)
     result = subprocess.run(
         ["bash", "-c", 'source "$1" && launcher_selector_resolve fixture', "launcher", str(script)],
-        env=env, text=True, capture_output=True, check=False,
+        env=env, text=True, capture_output=True, check=False, timeout=30,
     )
     assert result.returncode == 0, result.stderr
     assert result.stdout == "fixture-lane\tepic:987654321\n"
