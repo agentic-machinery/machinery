@@ -143,8 +143,9 @@ def test_pause_waits_without_starting_or_restarting_then_missing_account_refuses
 def test_no_usage_for_ten_minutes_forces_only_one_restart_then_recovers(seat, monkeypatch):
     monkeypatch.setattr(svc, "launch", lambda *_: "%1")
     monkeypatch.setattr(svc, "_scopes", lambda: [])
-    panes = iter(["cto %1 0", "cto %1 0", None, None, "cto %1 0", "cto %1 0", None])
-    monkeypatch.setattr(svc, "_pane", lambda: next(panes))
+    live = {"cto %1 0"}
+    panes = iter([live, live, set(), set(), live, live, set()])
+    monkeypatch.setattr(svc, "_panes", lambda: next(panes))
     clock = iter([0, 599, 600, 700])
     observed = []
     monkeypatch.setattr(svc, "time", SimpleNamespace(
@@ -166,7 +167,7 @@ def test_crashed_launcher_exact_claim_and_usage_with_monitor_recovery(
     """A different invocation, unrelated usage or a replaced lease must never prove recovery or permit release."""
     store = SessionStreamStore(SessionStreamDatabase(tmp_path / "streams.sqlite3"))
     monkeypatch.setattr(svc, "_scopes", lambda: [])
-    monkeypatch.setattr(svc, "_pane", lambda: None)
+    monkeypatch.setattr(svc, "_panes", set)
     with epics_monitor_stub(store) as url:
         ctx = replace(seat, monitor_url=url)
         stream = f"epic:{svc.load_registry()['epics'][0]}"
@@ -225,8 +226,9 @@ def test_crashed_launcher_exact_claim_and_usage_with_monitor_recovery(
         assert svc.back(ctx, provider, start) == session
         svc._report(ctx, "back", provider=provider, session=session)
         with monkeypatch.context() as patch:
-            patch.setattr(svc, "_call", lambda *args: subprocess.CompletedProcess(args, 0, "a" * 32))
-            patch.setattr(svc, "_pane", lambda: "cto %1 0")
+            patch.setattr(svc, "_call", lambda *args: subprocess.CompletedProcess(
+                args, 0, "ActiveState=active\nInvocationID=" + "a" * 32))
+            patch.setattr(svc, "_panes", lambda: {"cto %2 1", "cto %1 0"})
             assert svc.status(ctx)["session"] == session
         monkeypatch.setenv("INVOCATION_ID", "b" * 32)
         assert svc.back(ctx, provider, start) is None
@@ -243,8 +245,9 @@ def test_crashed_launcher_exact_claim_and_usage_with_monitor_recovery(
         next_lease, _ = client.claim(stream_id=stream, holder=holder, lineage_id="next")
         svc.clear(ctx)
         assert store.lease_projection(stream) == (next_lease, "active")
-        monkeypatch.setattr(svc, "_call", lambda *args: subprocess.CompletedProcess(args, 0, "a" * 32))
-        monkeypatch.setattr(svc, "_pane", lambda: "cto %1 0")
+        monkeypatch.setattr(svc, "_call", lambda *args: subprocess.CompletedProcess(
+            args, 0, "ActiveState=active\nInvocationID=" + "a" * 32))
+        monkeypatch.setattr(svc, "_panes", lambda: {"cto %2 1", "cto %1 0"})
         assert svc.status(ctx)["state"] == "down"
 
 
@@ -301,7 +304,7 @@ signal.pause()
             svc.clear(seat)
             assert agent.wait(timeout=10) == 0
             assert int(agent.stdout.readline()) == -signal.SIGTERM
-            assert svc._pane() is None and not alive.exists()
+            assert not svc._panes() and not alive.exists()
             assert worker.poll() is None
             assert "--kill-whom=all --signal=TERM " + scope in (tmp_path / "calls").read_text()
         finally:
@@ -365,3 +368,36 @@ def test_unobservable_terminal_or_scope_does_not_authorize_release(seat, monkeyp
     monkeypatch.setattr(svc, "receipt", lambda _: pytest.fail("uncertain predecessor"))
     assert svc.main(["clear"]) == 3
     assert svc._status(seat)["reason"] == ("CTO_TERMINAL_UNKNOWN" if tool == "tmux" else "CTO_SCOPES_UNKNOWN")
+
+
+@pytest.mark.parametrize("state", ["inactive", "failed", "deactivating", "activating"])
+def test_retained_invocation_does_not_make_an_inactive_unit_live(seat, monkeypatch, state):
+    def show(*args):
+        return subprocess.CompletedProcess(args, 0, f"InvocationID={'a' * 32}\nActiveState={state}\n"
+                                           if "ActiveState" in args else "a" * 32)
+    monkeypatch.setattr(svc, "_call", show)
+    for cached in ("starting", "paused", "back"):
+        svc._report(seat, cached)
+        result = svc.status(seat)
+        assert result["state"] == "down" and result["reason"] == "CTO_SERVICE_INACTIVE"
+
+
+def test_reordered_panes_do_not_kill_the_live_launcher(seat, monkeypatch):
+    layouts = iter(["cto %2 1\ncto %1 0\n", "cto %3 0\ncto %1 0\n", "cto %3 0\n"])
+    monkeypatch.setattr(svc, "_call", lambda *args: subprocess.CompletedProcess(args, 0, next(layouts)))
+    monkeypatch.setattr(svc, "launch", lambda *_: "%1")
+    monkeypatch.setattr(svc, "back", lambda *_: "live-1234")
+    observed = []
+    monkeypatch.setattr(svc.time, "sleep", lambda _: observed.append(svc._status(seat)["state"]))
+    assert svc.main(["run"]) == 3
+    assert observed == ["back", "back"]
+    assert svc._status(seat)["reason"] == "CTO_TERMINAL_EXITED"
+
+
+def test_missing_tmux_executable_cannot_prove_quiescence(seat, monkeypatch, tmp_path):
+    monkeypatch.setenv("PATH", str(tmp_path))
+    monkeypatch.setattr(svc, "_call", _REAL_CALL)
+    monkeypatch.setattr(svc, "_scopes", lambda: [])
+    monkeypatch.setattr(svc, "receipt", lambda _: pytest.fail("unknown terminal state"))
+    assert svc.main(["clear"]) == 3
+    assert svc._status(seat)["reason"] == "CTO_TERMINAL_UNKNOWN"

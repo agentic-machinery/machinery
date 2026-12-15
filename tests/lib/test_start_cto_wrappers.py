@@ -252,7 +252,9 @@ launcher_load_rules_core() { printf 'REENTRY:%s|%s|%s|%s\\n' "${0##*/}" "$LC_EPI
 
 @pytest.mark.parametrize("name", WRAPPERS)
 @pytest.mark.parametrize("override", [{"LU_CTO_INVOCATION": ""}, {"LU_CTO_INVOCATION": "9" * 32}, {"FAKE_CTO_PANE": "0"},
-                                      {"FAKE_PANE_RC": "1"}, {"FAKE_INVOCATION_RC": "1"}])
+                                      {"FAKE_PANE_RC": "1"}, {"FAKE_INVOCATION_RC": "1"},
+                                      {"FAKE_CTO_STATE": "failed"}, {"FAKE_CTO_STATE": "activating"},
+                                      {"FAKE_STALL": "pane"}, {"FAKE_STALL": "invocation"}, {"FAKE_STALL": "active"}])
 def test_old_invocation_or_outside_pane_cannot_launch_cto(tmp_path, name, override):
     root, env = _runtime_checkout(tmp_path)
     result = run_launcher(name, root=root, dry_run=False, env={**env, **override})

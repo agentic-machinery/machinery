@@ -339,9 +339,11 @@ launcher_enter_driver_scope() {
   if [ "$LC_MODE" = driver ] && { [ "$label" = epics ] || [[ "$DS_ENTRY_PATH" == *-cto.sh ]]; }; then
     local invocation pane_parent
     if [[ "$DS_ENTRY_PATH" != *-cto.sh || "$label" != epics || ! "${LU_CTO_INVOCATION:-}" =~ ^[0-9a-f]{32}$ ]] \
-        || ! invocation="$(systemctl --user show lu-cto.service -p InvocationID --value)" || [ "$invocation" != "$LU_CTO_INVOCATION" ] \
+        || ! invocation="$(timeout --signal=KILL 2s systemctl --user show lu-cto.service -p InvocationID --value)" \
+        || [ "$invocation" != "$LU_CTO_INVOCATION" ] \
+        || ! timeout --signal=KILL 2s systemctl --user is-active --quiet lu-cto.service >/dev/null \
         || { [ "${LU_DRIVER_SCOPE_PID:-}" != "$$" ] && {
-          ! pane_parent="$(tmux display-message -p -t '=cto:' '#{pane_pid}')" || [ "$pane_parent" != "$PPID" ]
+          ! pane_parent="$(timeout --signal=KILL 2s tmux display-message -p -t '=cto:' '#{pane_pid}')" || [ "$pane_parent" != "$PPID" ]
         }; }; then
       driver_scope_refuse cto-service-required
       return 6

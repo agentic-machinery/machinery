@@ -94,17 +94,14 @@ def _call(*args: str) -> CommandResult:
     return run_command(list(args), cwd=PACKAGE, timeout_s=30)
 
 
-def _pane() -> str | None:
+def _panes() -> set[str]:
     result = _call("tmux", "list-panes", "-a", "-F", "#{session_name} #{pane_id} #{pane_dead}")
     if result.returncode:
         # Distinguish an absent server from an inaccessible or wedged one.
-        if "no server running" in result.stderr or "No such file or directory" in result.stderr:
-            return None
+        if result.returncode == 1 and ("no server running" in result.stderr or "No such file or directory" in result.stderr):
+            return set()
         raise Refused("CTO_TERMINAL_UNKNOWN")
-    for line in result.stdout.splitlines():
-        if re.fullmatch(r"cto %\d+ [01]", line):
-            return line
-    return None
+    return {line for line in result.stdout.splitlines() if re.fullmatch(r"cto %\d+ [01]", line)}
 
 
 def _scopes() -> list[str]:
@@ -159,12 +156,12 @@ def _held(client: RemoteEpicClient, lease: Lease) -> bool:
 
 
 def clear(ctx: HostContext) -> None:
-    if _pane():
+    if _panes():
         _call("tmux", "kill-session", "-t", "=cto")
     for unit in _scopes():
         _call("bash", "-c", 'source "$1" && driver_scope_collect "$2"', "collect",
               str(PACKAGE / "lib/driver_scope.sh"), unit)
-    if _pane() or _scopes():
+    if _panes() or _scopes():
         raise Refused("CTO_PREDECESSOR_ALIVE")
     saved = receipt(ctx)
     if saved:
@@ -353,7 +350,7 @@ def run(ctx: HostContext) -> None:
     pane = launch(ctx, provider, account)
     deadline = time.monotonic() + START_SECONDS
     session = None
-    while _pane() == f"cto {pane} 0":
+    while f"cto {pane} 0" in _panes():
         remaining = float(PROBE_SECONDS)
         if not session:
             try:
@@ -383,13 +380,15 @@ def status(ctx: HostContext) -> dict[str, Any]:
     if data["state"] == "down":
         return data
     try:
-        invocation = _call("systemctl", "--user", "show", UNIT, "-p", "InvocationID", "--value")
-        if invocation.returncode or not re.fullmatch(r"[a-f0-9]{32}", invocation.stdout.strip()):
+        unit = _call("systemctl", "--user", "show", UNIT, "-p", "InvocationID", "-p", "ActiveState")
+        fields = dict(line.split("=", 1) for line in unit.stdout.splitlines())
+        invocation = fields.get("InvocationID", "")
+        if unit.returncode or fields.get("ActiveState") != "active" or not re.fullmatch(r"[a-f0-9]{32}", invocation):
             raise Refused("CTO_SERVICE_INACTIVE")
         if data["state"] == "back":
             saved = receipt(ctx)
-            if (not saved or saved[1].get("LU_CTO_INVOCATION") != invocation.stdout.strip()
-                    or not (_pane() or "").endswith(" 0")
+            if (not saved or saved[1].get("LU_CTO_INVOCATION") != invocation
+                    or not any(pane.endswith(" 0") for pane in _panes())
                     or not _held(RemoteEpicClient(base=ctx.monitor_url), saved[0])):
                 raise Refused("CTO_SESSION_LOST")
     except (OSError, KeyError, TypeError, ValueError, RuntimeError, subprocess.SubprocessError) as exc:

@@ -217,13 +217,26 @@ exec "$@"
 """)
     exe.chmod(0o755)
     exe = bindir / "tmux"
-    exe.write_text('#!/bin/bash\n[ "$1" = display-message ] && echo "$FAKE_CTO_PANE"\nexit "${FAKE_PANE_RC:-0}"\n')
+    exe.write_text("""#!/bin/bash
+[ "${FAKE_STALL:-}" != pane ] || sleep 10
+[ "$1" = display-message ] && echo "$FAKE_CTO_PANE"
+exit "${FAKE_PANE_RC:-0}"
+""")
     exe.chmod(0o755)
     exe = bindir / "systemctl"
     exe.write_text("""#!/usr/bin/env bash
 printf 'systemctl %s\\n' "$*" >> "${FAKE_MANAGER_CALLS:-/dev/null}"
 [ "${FAKE_BUS_FAIL:-0}" = 0 ] || exit 1
-if [ "$3" = lu-cto.service ]; then echo 1234567890abcdef1234567890abcdef; exit "${FAKE_INVOCATION_RC:-0}"; fi
+if [ "$*" = "--user is-active --quiet lu-cto.service" ]; then
+  [ "${FAKE_STALL:-}" != active ] || sleep 10
+  [ "${FAKE_CTO_STATE:-active}" = active ] || exit 3
+  exit 0
+fi
+if [ "$*" = "--user show lu-cto.service -p InvocationID --value" ]; then
+  [ "${FAKE_STALL:-}" != invocation ] || sleep 10
+  echo 1234567890abcdef1234567890abcdef
+  exit "${FAKE_INVOCATION_RC:-0}"
+fi
 if [[ "$*" == *--value* ]]; then
   if [ -n "${FAKE_SCOPE_STATE:-}" ]; then /bin/cat "$FAKE_SCOPE_STATE"; else printf 'inactive\\n'; fi
   exit 0
