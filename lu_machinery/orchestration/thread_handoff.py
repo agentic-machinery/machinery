@@ -28,7 +28,7 @@ from collections.abc import Callable, Iterable, Iterator, Mapping
 from contextlib import closing, contextmanager
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 # Direct file-path callers need this checkout on the import path before installation.
 # This selects code only; product and shared-state roots remain explicitly configured.
@@ -53,6 +53,11 @@ from lu_machinery.orchestration.task_family import rollover_registry as task_fam
 from lu_machinery.orchestration.task_family.storage import advisory_lock as task_family_advisory_lock
 from lu_machinery.session_streams.model import Lease
 from lu_machinery.session_supervisor.remote import lease_digest
+
+if TYPE_CHECKING:
+    from lu_machinery.ai_agent_bridge._inbox_watch import SupervisoryRequest
+    from lu_machinery.fleet_comms.authority import AuthorityService, CTOReady, CTORequest
+    from lu_machinery.session_supervisor.remote import RemoteEpicClient
 
 SCHEMA_VERSION = 2
 DEFAULT_MONITOR_BASE_URL = "http://127.0.0.1:8765"
@@ -2786,7 +2791,7 @@ def _cmd_prepare_locked(args: argparse.Namespace) -> int:
             if args.stream not in (None, lease.stream_id) or args.stream_epic not in (None, int(lease.stream_id.split(":")[1])):
                 raise ValueError("CTO_ROLLOVER_STREAM_MISMATCH")
             _require_cto_native_identity(source_harness, active_thread_id)
-            _require_cto_thread_lease(state_root, agent, active_thread_id)
+            thread_generation = _require_cto_thread_lease(state_root, agent, active_thread_id)
             note = _require_cto_note(cto_note, active_thread_id, lease.generation, cto_target)
             target_slot, target_harness = CTO_ROLLOVER_SLOTS[cto_target]
             directed = {
@@ -2797,7 +2802,13 @@ def _cmd_prepare_locked(args: argparse.Namespace) -> int:
                 "predecessor_thread_id": active_thread_id, "note_id": cto_note,
                 "note_sha256": _cto_note_sha(note),
             }
-        except (OSError, RuntimeError, ValueError) as exc:
+            if "request_id" in note:
+                from lu_machinery.fleet_comms.authority import AuthorityService
+
+                directed.update(request_id=note["request_id"], thread_generation=thread_generation)
+                with AuthorityService() as service:
+                    _require_request_note(service, directed, note)
+        except (OSError, RuntimeError, ValueError, sqlite3.Error) as exc:
             return _cto_refusal(exc)
     try:
         prepared_state = prepare_state(
@@ -3052,7 +3063,8 @@ def _cmd_prepare_locked(args: argparse.Namespace) -> int:
         )
         return 2
 
-    if agent == "claude" or agent.startswith("claude-"):
+    # Fleet readiness still needs the exact held thread at publication and acceptance.
+    if (agent == "claude" or agent.startswith("claude-")) and not (directed and "request_id" in directed):
         # The packet is sealed and every fallible prepare step (including the
         # Claudex rollover request above) has already succeeded: only now is
         # it safe for this predecessor's terminal mutating action to
@@ -3116,6 +3128,9 @@ def _cmd_prepare_locked(args: argparse.Namespace) -> int:
             }
         ),
     }
+    if directed and "request_id" in directed:
+        output.update(cto_receipt=_cto_transfer_receipt(prepared_state, replacement, agent),
+                      generation=replacement["generation"], request_id=directed["request_id"])
     if claudex_request is not None:
         output["claudex_rollover_request"] = claudex_request
     print(json.dumps(output, indent=2))
@@ -4660,6 +4675,7 @@ def _current_cto_stream_lease(harness: str) -> Lease:
         if (
             current["state"] != "active"
             or current["stream_id"] != lease.stream_id
+            or type(current["generation"]) is not int or current["generation"] != lease.generation
             or current["lease_digest"] != lease_digest(lease)
             or parse_timestamp(current["expires_at"]) <= utc_now()
         ):
@@ -4696,6 +4712,233 @@ def _require_cto_native_identity(harness: str, thread_id: str) -> None:
         raise ValueError("CTO_ROLLOVER_NATIVE_ID_UNVERIFIED") from exc
 
 
+def cto_protocol_enabled() -> bool:
+    from lu_machinery.host_context import HostContext, HostContextError, load_host_context
+
+    try:
+        context = load_host_context(role="all")
+    except HostContextError as exc:
+        raise ValueError("CTO_ROLLOVER_PROTOCOL_UNAVAILABLE") from exc
+    if not isinstance(context, HostContext):
+        raise ValueError("CTO_ROLLOVER_PROTOCOL_UNAVAILABLE")
+    return context.cto.handoff_protocol == "fleet-ready-v1"
+
+
+def require_cto_protocol() -> None:
+    if not cto_protocol_enabled():
+        raise ValueError("CTO_ROLLOVER_PROTOCOL_UNAVAILABLE")
+
+
+def _cto_request(transfer: Mapping[str, Any]) -> CTORequest:
+    from lu_machinery.fleet_comms.authority import CTORequest
+
+    return CTORequest(
+        transfer["stream"], transfer["source_generation"], transfer["source_lease_digest"],
+        transfer["predecessor_thread_id"], _cto_provider(transfer["source_harness"]),
+        _cto_provider(transfer["target_harness"]),
+    )
+
+
+def _cto_provider(harness: str) -> str:
+    return next(provider for provider, (_, h) in CTO_ROLLOVER_SLOTS.items() if h == harness)
+
+
+def publish_cto_request(service: AuthorityService, *, predecessor: str, destination: str,
+                        generation: int, reason: str) -> dict[str, Any]:
+    """Resolve the current source from Monitor, never from a requested destination."""
+    from lu_machinery.fleet_comms.authority import CTORequest
+    from lu_machinery.session_streams.model import parse_timestamp
+    from lu_machinery.session_supervisor.remote import RemoteEpicClient
+
+    require_cto_protocol()
+    stream = cto_rollover_stream()
+    current = RemoteEpicClient().stream(stream, digest_limit=1)["lease"]
+    source = current["holder"]["agent"]
+    slot, harness = CTO_ROLLOVER_SLOTS[source]
+    if (
+        current["stream_id"] != stream or current["state"] != "active"
+        or type(current["generation"]) is not int or current["generation"] != generation
+        or parse_timestamp(current["expires_at"]) <= utc_now() or current["holder"]["harness"] != harness
+    ):
+        raise ValueError("CTO_ROLLOVER_STREAM_LEASE_UNVERIFIED")
+    _require_cto_thread_lease(shared_state_root(), slot, predecessor)
+    request = CTORequest(stream, generation, current["lease_digest"], predecessor, source, destination)
+    message = service.publish_cto_request(request, reason=reason)
+    return {"request_id": message.message_id, "created_at": message.created_at, "destination": destination}
+
+
+def _require_request_note(service: AuthorityService, transfer: dict[str, Any], note: dict[str, object]) -> None:
+    request = service.require_cto_request(_cto_request(transfer), transfer["request_id"])
+    written = parse_iso_datetime(str(note["created_utc"]))
+    created = parse_iso_datetime(request.created_at)
+    if written is None or created is None or not created < written <= utc_now():
+        raise ValueError("CTO_ROLLOVER_NOTE_STALE")
+
+
+@contextmanager
+def _locked_cto_packet(
+    receipt: str, *, include_started: bool = False,
+) -> Iterator[tuple[dict[str, Any], CTOReady]]:
+    """Serialize Fleet transitions with prepare/cancel and re-read after taking the lineage lock."""
+    from lu_machinery.fleet_comms.authority import CTOReady
+
+    _, root = _resolve_cto_roots(None)
+    with task_family_advisory_lock(root / ".agent" / "thread-rollovers" / ".cto-rollover.lock"):
+        candidates = _pending_cto_rollovers(root, receipt=receipt, include_started=include_started)
+        if len(candidates) != 1:
+            raise ValueError("CTO_ROLLOVER_AMBIGUOUS" if candidates else "CTO_ROLLOVER_NOT_PENDING")
+        slot, state, _, _ = candidates[0]
+        path = repo_local_path(root, default_state_path(slot, state["lineage_id"]))
+        with task_family_advisory_lock(path.parent / ".native-intent.lock"):
+            state = load_state(path)
+            packet, error = validate_live_lease(state, agent=slot, state_path=path)
+            if error or packet is None or "cto_cancellation" in packet or _cto_transfer_receipt(state, packet, slot) != receipt:
+                raise ValueError("CTO_ROLLOVER_RECEIPT_MISMATCH")
+            transfer = packet["cto_transfer"]
+            if "request_id" not in transfer:
+                raise ValueError("CTO_ROLLOVER_REQUEST_MISMATCH")
+            require_cto_protocol()
+            yield packet, CTOReady(_cto_request(transfer), transfer["request_id"], receipt)
+
+
+def cmd_ready_cto(args: argparse.Namespace) -> int:
+    from lu_machinery.fleet_comms.authority import AuthorityService
+
+    try:
+        require_cto_protocol()
+        if args.repo_root is not None:
+            raise ValueError("CTO_ROLLOVER_SOURCE_INVALID")
+        with _locked_cto_packet(args.cto_receipt) as (packet, ready), AuthorityService() as service:
+            transfer = packet["cto_transfer"]
+            if (
+                transfer["source_slot"] != args.agent or packet["lineage_id"] != args.lineage_id
+                or packet["rollover_id"] != args.rollover_id or packet["generation"] != args.generation
+                or ready.request_id != args.request_id
+            ):
+                raise ValueError("CTO_ROLLOVER_PACKET_INVALID")
+            _require_cto_native_identity(transfer["source_harness"], ready.request.predecessor)
+            lease = _current_cto_stream_lease(transfer["source_harness"])
+            require_cto_predecessor(lease, ready.receipt)
+            did = service.cto_ready_id(ready)
+            if did is None:
+                _require_request_note(service, transfer, _check_cto_note(transfer))
+                did = service._publish_cto_ready(ready)
+        print(json.dumps({"status": "ready", "delivery_id": did, "request_id": ready.request_id,
+                          "cto_receipt": ready.receipt}))
+        return 0
+    except (AttributeError, IndexError, KeyError, OSError, RuntimeError, TypeError, ValueError, sqlite3.Error) as exc:
+        return _cto_refusal(exc)
+
+
+def _require_cto_bound(
+    service: AuthorityService, ready: CTOReady, did: str, packet: dict[str, Any], *, check_note: bool = True,
+) -> None:
+    if service.cto_ready_id(ready) != did or service.get_delivery(did).state not in {"queued", "running"}:
+        raise ValueError("CTO_ROLLOVER_BINDING_MISMATCH")
+    service.require_cto_request(ready.request, ready.request_id, fresh=False)
+    if check_note:
+        _check_cto_note(packet["cto_transfer"])
+        repo, root = _resolve_cto_roots(None)
+        require_checkout_continuity(packet, repo)
+        require_durable_handoff(packet, root)
+
+
+def cto_closed_source(
+    service: AuthorityService, remote: RemoteEpicClient, did: str, receipt: str, *, record: bool = False,
+) -> bool:
+    """Check the exact closed envelope. Only explicit natural-exit reconciliation writes evidence."""
+    from lu_machinery.ai_agent_bridge._inbox_watch import SUPERVISORY_DELIVERY_SECONDS
+
+    with _locked_cto_packet(receipt) as (packet, ready):
+        _require_cto_bound(service, ready, did, packet)
+        request = ready.request
+        if packet["status"] != "pending_start" or any(
+            packet.get(key) is not None for key in ("thread_id", "resumed_thread_id", "cto_destination")
+        ) or packet["identity"]["replacement_task_id"] is not None:
+            raise ValueError("CTO_ROLLOVER_ALREADY_BOUND")
+        current = remote.stream(request.stream, digest_limit=1)["lease"]
+        if (
+            current["stream_id"] != request.stream or current["state"] != "released"
+            or current["session_state"] != "closed" or type(current["generation"]) is not int
+            or current["generation"] != request.generation or current["lease_digest"] != request.lease_digest
+        ):
+            return False
+        if service.cto_consumed(did):
+            return True
+        if not record:
+            return False
+        service._consume_cto_ready(
+            ready, did, worker="supervisor:natural-exit", generation_digest=request.lease_digest,
+            lease_seconds=SUPERVISORY_DELIVERY_SECONDS, now=None, outcome="natural-exit",
+        )
+        return True
+
+
+def consume_cto_ready(
+    service: AuthorityService, lease: Lease, event: SupervisoryRequest, *, now: str | None,
+    preflight: Callable[[str, str], bool] | None,
+) -> int | None:
+    """Only G may return a shutdown fence. G+1 takes over, later generations only reconcile."""
+    from lu_machinery.ai_agent_bridge._inbox_watch import SUPERVISORY_DELIVERY_SECONDS
+
+    did = event.delivery_id
+    bound = service.cto_binding(did)
+    if bound is None or bound.receipt != event.cto_receipt:
+        raise ValueError("CTO_ROLLOVER_BINDING_MISMATCH")
+    request = bound.request
+    delta = lease.generation - request.generation
+    if delta == 0:
+        require_cto_protocol()
+        require_cto_predecessor(lease, event.cto_receipt)
+        if preflight is None or preflight(request.destination, event.cto_receipt) is not True:
+            service.hold_cto_ready(did, "preflight")
+            return None
+    with _locked_cto_packet(event.cto_receipt, include_started=delta > 0) as (packet, ready):
+        _require_cto_bound(service, ready, did, packet, check_note=delta <= 1)
+        if ready != bound or lease.stream_id != request.stream or event.generation != request.generation:
+            raise ValueError("CTO_ROLLOVER_BINDING_MISMATCH")
+        worker = f"supervisor:{lease.session_id}"
+        digest = lease_digest(lease)
+        if delta == 0:
+            require_cto_predecessor(lease, ready.receipt)
+            return service._consume_cto_ready(
+                ready, did, worker=worker, generation_digest=digest, lease_seconds=SUPERVISORY_DELIVERY_SECONDS,
+                now=now, outcome="accept",
+            ).fence_token
+        if delta < 1 or _current_cto_stream_lease(lease.holder.harness) != lease:
+            raise ValueError("CTO_ROLLOVER_SOURCE_LEASE_CHANGED")
+        destination = packet.get("cto_destination") or {}
+        if delta == 1:
+            if (
+                lease.session_id != event.successor_session_id or lease.holder.agent != request.destination
+                or lease.holder.harness != packet["cto_transfer"]["target_harness"]
+                or (packet["status"] != "pending_start" and (
+                    destination["stream_lease_digest"] != digest or destination["session_id"] != lease.session_id
+                    or destination["provider"] != request.destination or destination["stream_generation"] != lease.generation
+                ))
+            ):
+                raise ValueError("CTO_ROLLOVER_DESTINATION_CHANGED")
+        else:
+            if (
+                packet["status"] != "started" or destination["stream_generation"] != request.generation + 1
+                or packet["identity"]["lifecycle_state"] != "confirmed"
+                or packet["identity"]["replacement_task_id"] != packet["thread_id"]
+                or packet["resumed_thread_id"] != packet["thread_id"]
+                or parse_iso_datetime(packet["confirmed_at"]) is None
+                or destination["session_id"] != event.successor_session_id
+                or destination["thread_id"] != packet["thread_id"]
+                or destination["provider"] != request.destination
+                or not re.fullmatch("[a-f0-9]{64}", destination["stream_lease_digest"])
+            ):
+                raise ValueError("CTO_ROLLOVER_SUCCESSOR_UNVERIFIED")
+            digest = destination["stream_lease_digest"]
+        service._consume_cto_ready(
+            ready, did, worker=worker, generation_digest=digest, lease_seconds=SUPERVISORY_DELIVERY_SECONDS,
+            now=now, outcome="successor" if delta == 1 else "reconciled",
+        )
+        return None
+
+
 def _require_cto_note(note_id: str, predecessor: str, generation: int, provider: str) -> dict[str, object]:
     from lu_machinery.session_canary.handoff_select import read_newest_handoff_note
 
@@ -4708,10 +4951,25 @@ def _require_cto_note(note_id: str, predecessor: str, generation: int, provider:
         "Stream generation: ": str(generation),
         "Destination provider: ": provider,
     }
-    if any([line for line in lines if line.startswith(prefix)] != [prefix + value] for prefix, value in fields.items()):
+    def headers(prefix: str) -> list[str]:
+        return [line for line in lines if line.lstrip().casefold().startswith(prefix.rstrip().casefold())]
+
+    if any(headers(prefix) != [prefix + value] for prefix, value in fields.items()):
         raise ValueError("CTO_ROLLOVER_NOTE_MISMATCH")
-    tokens = [line.removeprefix("Handoff token: ") for line in lines if line.startswith("Handoff token: ")]
-    if len(tokens) != 1 or not re.fullmatch(r"[a-zA-Z0-9._-]{1,128}", tokens[0]):
+    requests = headers("Request id: ")
+    tokens = headers("Handoff token: ")
+    if cto_protocol_enabled():
+        from lu_machinery.fleet_comms.authority import AUTHORITY_MESSAGE_ID_RE
+
+        if len(requests) != 1 or tokens or not requests[0].startswith("Request id: "):
+            raise ValueError("CTO_ROLLOVER_NOTE_MISMATCH")
+        request_id = requests[0].removeprefix("Request id: ")
+        if not AUTHORITY_MESSAGE_ID_RE.fullmatch(request_id):
+            raise ValueError("CTO_ROLLOVER_REQUEST_INVALID")
+        return {**note, "request_id": request_id}
+    if requests:
+        raise ValueError("CTO_ROLLOVER_PROTOCOL_UNAVAILABLE")
+    if len(tokens) != 1 or not re.fullmatch(r"Handoff token: [a-zA-Z0-9._-]{1,128}", tokens[0]):
         raise ValueError("CTO_ROLLOVER_NOTE_MISMATCH")
     return note
 
@@ -4723,6 +4981,8 @@ def _cto_note_sha(note: Mapping[str, object]) -> str:
 
 
 def _cto_transfer_receipt(state: dict[str, Any], replacement: dict[str, Any], agent: str) -> str:
+    from lu_machinery.fleet_comms.authority import AUTHORITY_MESSAGE_ID_RE
+
     transfer = replacement.get("cto_transfer")
     if not isinstance(transfer, dict):
         raise ValueError("CTO_ROLLOVER_TRANSFER_INVALID")
@@ -4739,6 +4999,10 @@ def _cto_transfer_receipt(state: dict[str, Any], replacement: dict[str, Any], ag
         or not re.fullmatch(r"[a-f0-9]{64}", transfer["source_lease_digest"])
         or not isinstance(transfer.get("note_id"), str) or not _CTO_NOTE_ID.fullmatch(transfer["note_id"])
         or not isinstance(transfer.get("note_sha256"), str) or not re.fullmatch(r"[a-f0-9]{64}", transfer["note_sha256"])
+        or ("request_id" in transfer and (
+            not isinstance(transfer["request_id"], str) or not AUTHORITY_MESSAGE_ID_RE.fullmatch(transfer["request_id"])
+            or type(transfer.get("thread_generation")) is not int or transfer["thread_generation"] < 1
+        ))
         or replacement.get("native_lifecycle") is not None
     ):
         raise ValueError("CTO_ROLLOVER_TRANSFER_INVALID")
@@ -4777,7 +5041,7 @@ def _cto_destination(replacement: dict[str, Any]) -> tuple[str, str]:
 
 
 def _pending_cto_rollovers(
-    state_root: Path, *, receipt: str = "", thread_id: str = "",
+    state_root: Path, *, receipt: str = "", thread_id: str = "", include_started: bool = False,
 ) -> list[tuple[str, dict[str, Any], dict[str, Any], str]]:
     candidates = []
     for slot, _ in CTO_ROLLOVER_SLOTS.values():
@@ -4796,14 +5060,16 @@ def _pending_cto_rollovers(
             raw = state.get("replacement")
             if not isinstance(raw, dict) or "cto_transfer" not in raw:
                 continue
-            if raw.get("status") == "started" and (not receipt or not thread_id or raw.get("thread_id") != thread_id):
+            if raw.get("status") == "started" and not include_started and (not receipt or not thread_id or raw.get("thread_id") != thread_id):
                 continue
             replacement, error = validate_live_lease(state, agent=slot, state_path=path)
             if error or replacement is None:
                 raise ValueError("CTO_ROLLOVER_PACKET_INVALID")
             fingerprint = _cto_transfer_receipt(state, replacement, slot)
+            if include_started and receipt != fingerprint:
+                continue
             if replacement["status"] in {"pending_start", "resumed"} or (
-                receipt and receipt == fingerprint and thread_id and replacement.get("thread_id") == thread_id
+                receipt and receipt == fingerprint and (include_started or (thread_id and replacement.get("thread_id") == thread_id))
             ):
                 ids = {"agent": slot, "lineage_id": state["lineage_id"], "rollover_id": replacement["rollover_id"]}
                 registry_path = task_family_rollover_registry.record_path(state_root, **ids)
@@ -4817,13 +5083,14 @@ def _pending_cto_rollovers(
     return candidates
 
 
-def _check_cto_note(transfer: dict[str, Any]) -> None:
+def _check_cto_note(transfer: dict[str, Any]) -> dict[str, object]:
     provider = "codex" if transfer["target_harness"] == "codex-cli" else "claude"
     note = _require_cto_note(
         transfer["note_id"], transfer["predecessor_thread_id"], transfer["source_generation"], provider,
     )
-    if _cto_note_sha(note) != transfer["note_sha256"]:
+    if _cto_note_sha(note) != transfer["note_sha256"] or note.get("request_id") != transfer.get("request_id"):
         raise ValueError("CTO_ROLLOVER_NOTE_CHANGED")
+    return note
 
 
 def require_cto_predecessor(lease: Lease, receipt: str) -> None:
@@ -4848,7 +5115,9 @@ def require_cto_predecessor(lease: Lease, receipt: str) -> None:
     _check_cto_note(transfer)
     require_checkout_continuity(replacement, repo_root)
     require_durable_handoff(replacement, state_root)
-    _require_cto_thread_lease(state_root, source, transfer["predecessor_thread_id"])
+    generation = _require_cto_thread_lease(state_root, source, transfer["predecessor_thread_id"])
+    if "request_id" in transfer and generation != transfer["thread_generation"]:
+        raise ValueError("CTO_ROLLOVER_THREAD_LEASE_UNVERIFIED")
     if _current_cto_stream_lease(lease.holder.harness) != lease:
         raise ValueError("CTO_ROLLOVER_SOURCE_LEASE_CHANGED")
 
@@ -4885,13 +5154,28 @@ def _detect_cto_transfer(args: argparse.Namespace, state_root: Path) -> int | No
             raise ValueError("CTO_ROLLOVER_ALREADY_BOUND")
         _check_cto_note(transfer)
         require_durable_handoff(replacement, state_root)
-    except (KeyError, OSError, RuntimeError, TypeError, ValueError) as exc:
+        if "request_id" in transfer:
+            from lu_machinery.fleet_comms.authority import AuthorityService, CTOReady
+
+            cancelled = replacement.get("cto_cancellation")
+            original = cancelled["transfer_receipt"] if cancelled else receipt
+            ready = CTOReady(_cto_request(transfer), transfer["request_id"], original)
+            with AuthorityService() as service:
+                did = service.cto_ready_id(ready)
+                if cancelled:
+                    if did and service._marker("cto-cancelled", did) != original:
+                        raise ValueError("CTO_ROLLOVER_CANCELLATION_INCOMPLETE")
+                elif not did or (args.current_thread_id and not service.cto_consumed(did)):
+                    raise ValueError("CTO_ROLLOVER_DELIVERY_UNVERIFIED")
+    except (KeyError, OSError, RuntimeError, TypeError, ValueError, sqlite3.Error) as exc:
         return _cto_refusal(exc)
     payload = {
         "status": "directed", "packet_agent": source, "lineage_id": state["lineage_id"],
         "rollover_id": replacement["rollover_id"], "generation": replacement["generation"],
         "cto_receipt": receipt, "note_id": transfer["note_id"],
     }
+    if "request_id" in transfer:
+        payload["request_id"] = transfer["request_id"]
     if "cto_cancellation" in replacement:
         payload["cto_cancelled"] = True
     print(render_cto_session_start(payload, args.current_thread_id) if args.format == "session-start" else json.dumps(payload))
@@ -4915,6 +5199,7 @@ def render_cto_session_start(payload: Mapping[str, Any], thread_id: str) -> str:
 
 
 def cmd_cancel_cto(args: argparse.Namespace) -> int:
+    from lu_machinery.fleet_comms.authority import AuthorityService, CTOReady
     from lu_machinery.session_supervisor.remote import RemoteEpicClient
 
     try:
@@ -4935,14 +5220,26 @@ def cmd_cancel_cto(args: argparse.Namespace) -> int:
                 raise ValueError("CTO_ROLLOVER_PACKET_INVALID")
             if "cto_transfer" not in replacement:
                 raise ValueError("CTO_ROLLOVER_TRANSFER_INVALID")
+            receipt = _cto_transfer_receipt(state, replacement, args.agent)
+            transfer = replacement["cto_transfer"]
+            prior = replacement.get("cto_cancellation")
+            if "request_id" in transfer:
+                if state_root != shared_state_root():
+                    raise ValueError("CTO_ROLLOVER_SOURCE_INVALID")
+                original = prior["transfer_receipt"] if prior else receipt
+                ready = CTOReady(_cto_request(transfer), transfer["request_id"], original)
+                with AuthorityService() as service:
+                    did = service.cto_ready_id(ready)
+                    if did and service.cto_consumed(did):
+                        raise ValueError("CTO_ROLLOVER_READY_IRREVOCABLE")
             if replacement["status"] != "pending_start" or any(
                 replacement.get(key) is not None for key in ("thread_id", "resumed_thread_id", "cto_destination")
             ) or replacement["identity"]["replacement_task_id"] is not None:
                 raise ValueError("CTO_ROLLOVER_ALREADY_BOUND")
-            receipt = _cto_transfer_receipt(state, replacement, args.agent)
-            if "cto_cancellation" in replacement:
-                raise ValueError("CTO_ROLLOVER_ALREADY_CANCELLED")
-            transfer = replacement["cto_transfer"]
+            if prior is not None:
+                if "request_id" not in transfer:
+                    raise ValueError("CTO_ROLLOVER_ALREADY_CANCELLED")
+                receipt = prior["transfer_receipt"]
             current = RemoteEpicClient().stream(transfer["stream"], digest_limit=0)["lease"]
             if current["stream_id"] != transfer["stream"] or type(current["generation"]) is not int:
                 raise ValueError("CTO_ROLLOVER_STATE_UNVERIFIED")
@@ -4952,11 +5249,16 @@ def cmd_cancel_cto(args: argparse.Namespace) -> int:
                     or current["lease_digest"] != transfer["source_lease_digest"]
                     or current["state"] not in {"active", "released", "expired"}):
                 raise ValueError("CTO_ROLLOVER_STATE_UNVERIFIED")
-            cancellation = {"cancelled_at": isoformat_z(utc_now()), "transfer_receipt": receipt}
+            cancellation = prior or {"cancelled_at": isoformat_z(utc_now()), "transfer_receipt": receipt}
             replacement["cto_cancellation"] = cancellation
             state["replacement"] = replacement
-            write_json_atomic(path, state)
-    except (KeyError, OSError, RuntimeError, TypeError, ValueError) as exc:
+            if "request_id" in transfer:
+                with AuthorityService() as service:
+                    service.require_cto_request(ready.request, ready.request_id, fresh=False)
+                    service._cancel_cto_ready(ready, lambda: write_json_atomic(path, state))
+            else:
+                write_json_atomic(path, state)
+    except (KeyError, OSError, RuntimeError, TypeError, ValueError, sqlite3.Error) as exc:
         return _cto_refusal(exc)
     print(json.dumps({
         "status": "cancelled", "agent": args.agent, "lineage_id": args.lineage_id,
@@ -4984,8 +5286,25 @@ def cmd_advance_cto(args: argparse.Namespace) -> int:
             require_checkout_continuity(replacement, repo_root)
             require_durable_handoff(replacement, state_root)
             lease = _current_cto_stream_lease(harness)
-            if lease.generation <= transfer["source_generation"]:
+            if lease.generation != transfer["source_generation"] + 1:
+                if replacement["status"] != "pending_start":
+                    raise ValueError("CTO_ROLLOVER_DESTINATION_CHANGED")
                 raise ValueError("CTO_ROLLOVER_STALE_GENERATION")
+            if "request_id" in transfer and "cto_cancellation" not in replacement:
+                from lu_machinery.ai_agent_bridge._inbox_watch import SupervisoryRequest
+
+                if state_root != shared_state_root():
+                    raise ValueError("CTO_ROLLOVER_SOURCE_INVALID")
+                from lu_machinery.fleet_comms.authority import AuthorityService, CTOReady
+
+                ready = CTOReady(_cto_request(transfer), transfer["request_id"], receipt)
+                with AuthorityService() as service:
+                    did = service.cto_ready_id(ready)
+                    if not did or not service.cto_consumed(did):
+                        raise ValueError("CTO_ROLLOVER_DELIVERY_UNVERIFIED")
+                    event = SupervisoryRequest(did, lease.stream_id, "cto-handoff", transfer["source_generation"], receipt)
+                    if lease.session_id != event.successor_session_id:
+                        raise ValueError("CTO_ROLLOVER_DESTINATION_CHANGED")
             thread_id = args.thread_id
             if transfer["predecessor_thread_id"] == thread_id:
                 raise ValueError("CTO_ROLLOVER_THREAD_MISMATCH")
@@ -4995,6 +5314,8 @@ def cmd_advance_cto(args: argparse.Namespace) -> int:
                 "thread_id": thread_id, "thread_generation": thread_generation,
                 "stream_generation": lease.generation, "stream_lease_id": lease.lease_id,
             }
+            if "request_id" in transfer:
+                destination.update(session_id=lease.session_id, stream_lease_digest=lease_digest(lease), provider=provider)
             if replacement["status"] != "pending_start" and replacement.get("cto_destination") != destination:
                 raise ValueError("CTO_ROLLOVER_DESTINATION_CHANGED")
             now = utc_now()
@@ -5015,7 +5336,7 @@ def cmd_advance_cto(args: argparse.Namespace) -> int:
                     state, new_thread_id=thread_id, new_automation_id=None, confirmed_by=provider, now=now,
                 )
                 write_rollover_state(path, state_root, state, already_locked=True)
-    except (KeyError, OSError, RuntimeError, TypeError, ValueError) as exc:
+    except (KeyError, OSError, RuntimeError, TypeError, ValueError, sqlite3.Error) as exc:
         return _cto_refusal(exc)
     print(json.dumps({
         "status": state["replacement"]["status"], "rollover_id": args.rollover_id,
@@ -5725,6 +6046,27 @@ def build_parser() -> argparse.ArgumentParser:
     detect.add_argument("--cto-target", choices=CTO_ROLLOVER_SLOTS, help="Check directed CTO packets for this provider.")
     detect.add_argument("--cto-receipt", help="Require the exact directed receipt frozen before the launcher claim.")
     detect.set_defaults(func=cmd_detect)
+
+    ready = subparsers.add_parser(
+        "ready-cto", help="Commit the prepared CTO transfer after the final drain.",
+        description="Publish one durable restart request as the outgoing CTO's last action. Retry only the same packet.",
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog=(
+            "Example:\n  .venv/bin/python -I -m lu_machinery.orchestration.thread_handoff ready-cto "
+            "--agent claude-epics --lineage-id lineage-a1 --rollover-id rollover-b2 --generation 1 "
+            "--request-id MESSAGE --cto-receipt SHA256\n"
+            "Outputs: Fleet delivery ID, request ID and receipt. Retires the exact ordinary consumer.\n"
+            "Exit codes: 0 committed, 2 refused. Related: prepare, detect, cancel-cto."
+        ),
+    )
+    ready.add_argument("--agent", required=True, choices=[slot for slot, _ in CTO_ROLLOVER_SLOTS.values()],
+                       help="Outgoing CTO slot from prepare.")
+    ready.add_argument("--lineage-id", required=True, type=argparse_lineage_id, help="Prepared packet lineage ID.")
+    ready.add_argument("--rollover-id", required=True, type=argparse_rollover_id, help="Prepared rollover ID.")
+    ready.add_argument("--generation", required=True, type=int, help="Packet generation from prepare.")
+    ready.add_argument("--request-id", required=True, help="Fleet request message ID from the newest active note.")
+    ready.add_argument("--cto-receipt", required=True, help="Exact 64-character receipt from prepare.")
+    ready.set_defaults(func=cmd_ready_cto)
 
     advance_cto = subparsers.add_parser("advance-cto", help="Resume or confirm the exact admitted CTO transfer.")
     advance_cto.add_argument("--agent", required=True, choices=[slot for slot, _ in CTO_ROLLOVER_SLOTS.values()])

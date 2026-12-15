@@ -19,8 +19,8 @@ import logging
 import os
 import re
 import sqlite3
-from collections.abc import Iterable, Mapping, Sequence
-from dataclasses import dataclass
+from collections.abc import Callable, Iterable, Mapping, Sequence
+from dataclasses import asdict, dataclass
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any, ClassVar, Literal
@@ -210,7 +210,10 @@ _TASK_ID_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,127}")
 # The supervisory wake watcher's inbox (``ai_agent_bridge._inbox_watch.supervisory_recipient``).
 _SUPERVISORY_RECIPIENT_RE = re.compile(r"supervisor:epic:[1-9][0-9]*")
 _SUPERVISORY_REQUEST_KIND = "supervisory-request"
-_SUPERVISORY_CLAIM_PREDICATE = "(? OR m.kind <> ?)"
+_SUPERVISORY_INBOX_PREDICATE = "(? OR m.kind <> ?)"
+_SUPERVISORY_CLAIM_PREDICATE = _SUPERVISORY_INBOX_PREDICATE + """ AND NOT EXISTS (
+    SELECT 1 FROM authority_idempotency i
+    WHERE i.namespace IN ('cto-bound', 'cto-excluded') AND i.idempotency_key = d.delivery_id)"""
 RecipientStanding = Literal["registered", "live_task", "settled_task", "not_registered", "unknown"]
 _ROSTER_CACHE: dict[tuple[object, ...], tuple[frozenset[str], bool]] = {}
 # Dispatch v2 terminal statuses; only these prove a task has settled. Any other
@@ -527,6 +530,58 @@ class AuthorityRecipientRefused(AuthorityServiceError):
 
 
 @dataclass(frozen=True, slots=True)
+class CTORequest:
+    """Immutable source identity. A reason is attribution, not a second request."""
+
+    stream: str
+    generation: int
+    lease_digest: str
+    predecessor: str
+    source: str
+    destination: str
+
+    def __post_init__(self) -> None:
+        if (
+            not re.fullmatch(r"epic:[1-9][0-9]*", self.stream)
+            or type(self.generation) is not int or self.generation < 1
+            or not re.fullmatch("[a-f0-9]{64}", self.lease_digest)
+            or not re.fullmatch(r"[a-zA-Z0-9._-]{1,128}", self.predecessor)
+            or self.source not in {"claude", "codex"} or self.destination not in {"claude", "codex"}
+        ):
+            raise AuthorityServiceError("CTO_ROLLOVER_REQUEST_INVALID")
+
+    @property
+    def key(self) -> str:
+        return _sha256_json([self.lease_digest, self.predecessor])
+
+    @property
+    def consumer(self) -> str:
+        return f"{DURABLE_CTO_RECIPIENT}-{self.predecessor}"
+
+
+@dataclass(frozen=True, slots=True)
+class CTOReady:
+    request: CTORequest
+    request_id: str
+    receipt: str
+
+    def __post_init__(self) -> None:
+        if not AUTHORITY_MESSAGE_ID_RE.fullmatch(self.request_id) or not re.fullmatch("[a-f0-9]{64}", self.receipt):
+            raise AuthorityServiceError("CTO_ROLLOVER_TRANSFER_INVALID")
+
+    @property
+    def key(self) -> str:
+        return f"cto-ready-v1:{self.request.stream}:{self.request.generation}:{self.receipt}"
+
+    @property
+    def body(self) -> str:
+        return _canonical_json({
+            "schema": "supervisory-wake.v1", "action": "cto-handoff", "stream_id": self.request.stream,
+            "generation": self.request.generation, "cto_receipt": self.receipt,
+        })
+
+
+@dataclass(frozen=True, slots=True)
 class AuthorityChannel:
     channel_id: str
     name: str
@@ -672,7 +727,7 @@ def pending_delivery_snapshot(recipient: str, *, root: Path | None = None, limit
                 AND (d.deadline_at IS NULL OR d.deadline_at > ?)
                 AND NOT EXISTS (SELECT 1 FROM authority_idempotency i
                     WHERE i.namespace = 'supervisory-consumption:' || d.delivery_id)
-                AND """ + _SUPERVISORY_CLAIM_PREDICATE
+                AND """ + _SUPERVISORY_INBOX_PREDICATE
             params = (recipient, _iso(), bool(_SUPERVISORY_RECIPIENT_RE.fullmatch(recipient)), _SUPERVISORY_REQUEST_KIND)
             count = conn.execute(
                 f"SELECT COUNT(*) FROM authority_deliveries d JOIN comms_messages m USING (message_id) WHERE {where}", params,
@@ -690,6 +745,50 @@ def pending_delivery_snapshot(recipient: str, *, root: Path | None = None, limit
     except Exception:
         # Paths, SQL and message content never leave this read boundary.
         return {**unknown, "reason": "pending_delivery_store_unavailable"}
+
+
+def cto_transfer_projection(
+    conn: SQLiteConnection, stream: str, *, receipt: str | None = None,
+) -> dict[str, Any] | None:
+    """One read snapshot for the keeper. A held or excluded transfer still prevents ordinary recovery."""
+    rows = conn.execute(
+        """SELECT d.delivery_id, d.state, d.fence_token, m.provenance_json, b.subject_id AS ready_key,
+                  r.payload_sha256, r.subject_id, x.subject_id AS exclusion, c.subject_id AS closed,
+                  (SELECT group_concat(idempotency_key) FROM authority_idempotency
+                   WHERE namespace = 'cto-hold:' || d.delivery_id) AS holds,
+                  (SELECT subject_id FROM authority_idempotency WHERE namespace = 'supervisory-consumption:' ||
+                   d.delivery_id ORDER BY CAST(idempotency_key AS INTEGER) LIMIT 1) AS consumed
+           FROM authority_deliveries d JOIN authority_message_metadata m USING(message_id)
+           JOIN authority_idempotency b ON b.namespace = 'cto-bound' AND b.idempotency_key = d.delivery_id
+           LEFT JOIN authority_idempotency r ON r.namespace = 'cto-ready' AND r.idempotency_key = b.subject_id
+           LEFT JOIN authority_idempotency x ON x.namespace = 'cto-excluded' AND x.idempotency_key = d.delivery_id
+           LEFT JOIN authority_idempotency c ON c.namespace = 'cto-closed' AND c.idempotency_key = d.delivery_id
+           WHERE d.recipient = ? AND ((? IS NULL AND d.state IN ('queued','running'))
+             OR (? IS NOT NULL AND b.subject_id LIKE ?))""",
+        (f"supervisor:{stream}", receipt, receipt, f"%:{receipt}"),
+    ).fetchall()
+    if not rows:
+        return None
+    if len(rows) != 1:
+        raise AuthorityServiceError("CTO_ROLLOVER_AMBIGUOUS")
+    row = rows[0]
+    data = loads_strict_json(row["provenance_json"], max_depth=8)
+    ready = CTOReady(CTORequest(**data["request"]), data["request_id"], data["receipt"])
+    if (
+        ready.request.stream != stream or row["ready_key"] != ready.key
+        or (receipt is not None and ready.receipt != receipt) or row["subject_id"] != row["delivery_id"]
+        or row["payload_sha256"] != _sha256_json(asdict(ready))
+        or row["consumed"] not in (None, ready.request.lease_digest)
+    ):
+        raise AuthorityServiceError("CTO_ROLLOVER_BINDING_MISMATCH")
+    return {
+        "delivery_id": row["delivery_id"], "state": row["state"], "fence_token": row["fence_token"],
+        "request_id": ready.request_id, "cto_receipt": ready.receipt, "stream": stream,
+        "generation": ready.request.generation, "destination": ready.request.destination,
+        "source_lease_digest": ready.request.lease_digest, "consumed": row["consumed"] is not None,
+        "natural_exit": row["closed"] is not None, "excluded": row["exclusion"] is not None,
+        "holds": row["holds"].split(",") if row["holds"] else [],
+    }
 
 
 class AuthorityService:
@@ -1032,6 +1131,252 @@ class AuthorityService:
                 created_at=created_at,
                 idempotency_key=message_key,
             )
+
+    def publish_cto_request(self, request: CTORequest, *, reason: str) -> AuthorityMessage:
+        """Publish once per source lease and thread, refusing a competing destination."""
+        reason = _nonempty(reason, field="reason")
+        body = _canonical_json({"schema": "cto-handoff-request.v1", **asdict(request), "reason": reason})
+        if len(body.encode()) > 1024:
+            raise AuthorityServiceError("CTO_ROLLOVER_REQUEST_INVALID")
+        with self._write_transaction():
+            digest = _sha256_json(asdict(request))
+            try:
+                existing = self._check_idempotency_tx("cto-request", request.key, digest)
+            except AuthorityServiceError as exc:
+                raise AuthorityServiceError("CTO_ROLLOVER_REQUEST_CONFLICT") from exc
+            if existing:
+                return self.get_message(existing)
+            message = self._publish_message_tx(
+                sender="cto-handoff", channel=None, targets=_admit_recipients((DURABLE_CTO_RECIPIENT,), mode=BRIDGE_MODE),
+                body=body, kind="cto-handoff-request", idempotency_key=new_id("cto-request"),
+            )
+            self._insert_idempotency_tx("cto-request", request.key, digest, message.message_id)
+            return message
+
+    def require_cto_request(self, request: CTORequest, message_id: str, *, fresh: bool = True) -> AuthorityMessage:
+        """The typed publication binds the immutable message, even after body retention."""
+        mid = self._check_idempotency_tx("cto-request", request.key, _sha256_json(asdict(request)))
+        if mid != message_id:
+            raise AuthorityServiceError("CTO_ROLLOVER_REQUEST_MISMATCH")
+        message = self.get_message(mid)
+        delivery = self.get_delivery(message.delivery_ids[0])
+        if (
+            message.kind != "cto-handoff-request" or delivery.recipient != DURABLE_CTO_RECIPIENT
+            or (fresh and (delivery.state not in {"queued", "running", "acknowledged"}
+                           or not delivery.deadline_at or delivery.deadline_at <= _iso()))
+        ):
+            raise AuthorityServiceError("CTO_ROLLOVER_REQUEST_STALE")
+        return message
+
+    def _marker(self, namespace: str, key: str) -> str | None:
+        row = self._conn.execute(
+            "SELECT subject_id FROM authority_idempotency WHERE namespace = ? AND idempotency_key = ?",
+            (namespace, key),
+        ).fetchone()
+        return str(row[0]) if row else None
+
+    def cto_ready_id(self, ready: CTOReady) -> str | None:
+        did = self._check_idempotency_tx("cto-ready", ready.key, _sha256_json(asdict(ready)))
+        if did and self.cto_binding(did) != ready:
+            raise AuthorityServiceError("CTO_ROLLOVER_BINDING_MISMATCH")
+        return did
+
+    def cto_binding(self, delivery_id: str) -> CTOReady | None:
+        """Check both directions. An envelope, sender or key alone is never authority."""
+        key = self._marker("cto-bound", delivery_id)
+        if key is None:
+            return None
+        row = self._require_supervisory_delivery_tx(delivery_id)
+        message = self.get_message(row["message_id"])
+        data = message.provenance
+        ready = CTOReady(CTORequest(**data["request"]), data["request_id"], data["receipt"])
+        if (
+            ready.key != key or message.correlation_id != key or message.sender != ready.request.consumer
+            or message.content_sha256 != _sha256_bytes(ready.body.encode())
+            or row["recipient"] != f"supervisor:{ready.request.stream}"
+            or self._check_idempotency_tx("cto-ready", key, _sha256_json(asdict(ready))) != delivery_id
+        ):
+            raise AuthorityServiceError("CTO_ROLLOVER_BINDING_MISMATCH")
+        return ready
+
+    def _publish_cto_ready(self, ready: CTOReady) -> str:
+        """Called under both packet locks after native, note and live lease validation."""
+        with self._write_transaction():
+            did = self.cto_ready_id(ready)
+            if did:
+                if self._marker("cto-cancelled", did):
+                    raise AuthorityServiceError("CTO_ROLLOVER_ALREADY_CANCELLED")
+                return did
+            request = ready.request
+            self.require_cto_request(request, ready.request_id)
+            if self._marker("message", ready.key) or self._marker("message:reclassified-request", ready.key):
+                raise AuthorityServiceError("CTO_ROLLOVER_UNBOUND_DELIVERY")
+            message = self._publish_message_tx(
+                sender=request.consumer, channel=None, body=ready.body, kind=_SUPERVISORY_REQUEST_KIND, cto_ready=ready,
+                targets=_admit_recipients((f"supervisor:{request.stream}",), mode=BRIDGE_MODE),
+                provenance=asdict(ready), correlation_id=ready.key, idempotency_key=ready.key,
+            )
+            did, = message.delivery_ids
+            digest = _sha256_json(asdict(ready))
+            self._insert_idempotency_tx("cto-ready", ready.key, digest, did)
+            self._insert_idempotency_tx("cto-bound", did, digest, ready.key)
+            self._insert_idempotency_tx("cto-retired", request.consumer, digest, did)
+            interrupted = self._conn.execute(
+                """SELECT * FROM authority_deliveries
+                   WHERE recipient = ? AND state = 'running' AND lease_owner = ?""",
+                (DURABLE_CTO_RECIPIENT, request.consumer),
+            ).fetchall()
+            for row in interrupted:
+                self._interrupt_delivery_tx(row, _iso(), refund=True)
+            return did
+
+    def _interrupt_delivery_tx(self, row: sqlite3.Row, now: str, *, refund: bool = False) -> None:
+        self._conn.execute(
+            """UPDATE authority_delivery_attempts SET state = 'reclaimed', finished_at = ?
+               WHERE delivery_id = ? AND fence_token = ? AND finished_at IS NULL""",
+            (now, row["delivery_id"], row["fence_token"]),
+        )
+        self._conn.execute(
+            """UPDATE authority_deliveries SET state = 'queued', lease_owner = NULL, lease_expires_at = NULL,
+                   fence_token = fence_token + 1, attempt_count = attempt_count - ?, updated_at = ?
+               WHERE delivery_id = ?""", (refund, now, row["delivery_id"]),
+        )
+
+    def _require_consumer(self, recipient: str, worker: str) -> None:
+        if recipient == DURABLE_CTO_RECIPIENT and self._marker("cto-retired", worker):
+            raise AuthorityStaleLeaseError("CTO_ROLLOVER_CONSUMER_RETIRED")
+
+    def _take_over_cto_tx(
+        self, row: sqlite3.Row, worker: str, generation_digest: str, lease_seconds: int, timestamp: str,
+    ) -> AuthorityDeliveryLease:
+        """End any outstanding attempt and bind consumption to the replacement fence."""
+        did = str(row["delivery_id"])
+        if row["state"] == "running":
+            self._interrupt_delivery_tx(row, timestamp)
+            row = self._require_delivery_tx(did)
+        until = _iso(_parse_iso(timestamp, field="now") + timedelta(seconds=lease_seconds))
+        lease = self._claim_delivery_tx(row, row["recipient"], worker, timestamp, until)
+        self._record_consumption_tx(did, worker, lease.fence_token, generation_digest, timestamp)
+        return lease
+
+    def _refuse_unbound_cto(
+        self, did: str, *, worker: str, generation_digest: str, lease_seconds: int, now: str | None,
+    ) -> None:
+        """Fence even a stranded legacy claim, without touching the validated delivery."""
+        with self._write_transaction():
+            row = self._require_supervisory_delivery_tx(did)
+            if self._marker("cto-bound", did) or row["state"] in _DELIVERY_TERMINAL:
+                return
+            timestamp = self._now_string(now)
+            lease = self._take_over_cto_tx(row, worker, generation_digest, lease_seconds, timestamp)
+            artifact, digest = self._result_artifact_tx(
+                result=b"unbound-cto-handoff", result_artifact_id=None, producer="authority-delivery-result",
+            )
+            self._complete_delivery_tx(did, lease.fence_token, timestamp, "failed", artifact, digest)
+
+    def cto_effect(self, did: str, *, worker_id: str, fence_token: int, digest: str | None = None) -> str | None:
+        """Recover the verified ordinary outcome by delivery ID before replay on a fresh fence."""
+        with self._write_transaction():
+            row = self._require_delivery_tx(did)
+            if row["recipient"] != DURABLE_CTO_RECIPIENT:
+                raise AuthorityServiceError("cto_delivery_required")
+            self._require_consumer(row["recipient"], worker_id)
+            self._assert_current_delivery_lease(row, worker_id, fence_token, _iso())
+            if digest is None:
+                return self._marker("cto-effect", did)
+            if not re.fullmatch("[0-9a-f]{64}", digest):
+                raise AuthorityServiceError("invalid_effect_digest")
+            if self._check_idempotency_tx("cto-effect", did, digest) is None:
+                self._insert_idempotency_tx("cto-effect", did, digest, digest)
+            return digest
+
+    def cto_consumed(self, did: str) -> bool:
+        ready = self.cto_binding(did)
+        if ready is None:
+            raise AuthorityServiceError("CTO_ROLLOVER_UNBOUND_DELIVERY")
+        return self._conn.execute(
+            "SELECT 1 FROM authority_idempotency WHERE namespace = ? AND subject_id = ? LIMIT 1",
+            (f"supervisory-consumption:{did}", ready.request.lease_digest),
+        ).fetchone() is not None
+
+    def _cancel_cto_ready(self, ready: CTOReady, write_packet: Callable[[], None]) -> None:
+        """Packet first. Interrupted cancellation is replayed with the original receipt."""
+        with self._write_transaction():
+            did = self.cto_ready_id(ready)
+            if did is None:
+                write_packet()
+                return
+            if self.cto_consumed(did):
+                raise AuthorityServiceError("CTO_ROLLOVER_READY_IRREVOCABLE")
+            if self._marker("cto-cancelled", did):
+                return
+            row = self._require_delivery_tx(did)
+            if row["state"] != "queued" or self._marker("cto-retired", ready.request.consumer) != did:
+                raise AuthorityServiceError("CTO_ROLLOVER_STATE_UNVERIFIED")
+            write_packet()
+            self._insert_idempotency_tx("cto-cancelled", did, _sha256_json(asdict(ready)), ready.receipt)
+            self._conn.execute(
+                """DELETE FROM authority_idempotency
+                   WHERE namespace = 'cto-retired' AND idempotency_key = ? AND subject_id = ?""",
+                (ready.request.consumer, did),
+            )
+            self._conn.execute(
+                """UPDATE authority_deliveries SET state = 'failed', fence_token = fence_token + 1,
+                   updated_at = ?, completed_at = ?, terminal_sha256 = ? WHERE delivery_id = ?""",
+                (_iso(), _iso(), _sha256_bytes(b"cancelled"), did),
+            )
+
+    def hold_cto_ready(self, did: str, stage: str, *, exclude: bool = False) -> None:
+        """One durable alert per stage. An unresolved later generation must not block other mail."""
+        with self._write_transaction():
+            ready = self.cto_binding(did)
+            if ready is None or self.get_delivery(did).state in _DELIVERY_TERMINAL:
+                return
+            if exclude and not self._marker("cto-excluded", did):
+                self._insert_idempotency_tx("cto-excluded", did, _sha256_json(stage), stage)
+            if self._marker(f"cto-hold:{did}", stage) is None:
+                self._insert_idempotency_tx(f"cto-hold:{did}", stage, _sha256_json(stage), ready.receipt)
+                self._publish_message_tx(
+                    sender="cto-supervisor", channel=None, kind="cto-handoff-hold",
+                    body=_canonical_json({"delivery_id": did, "receipt": ready.receipt, "stage": stage}),
+                    targets=_admit_recipients((DURABLE_CTO_RECIPIENT,), mode=BRIDGE_MODE),
+                    idempotency_key=new_id("cto-alert"),
+                )
+
+    def _consume_cto_ready(
+        self, ready: CTOReady, did: str, *, worker: str, generation_digest: str,
+        lease_seconds: int, now: str | None, outcome: Literal["accept", "natural-exit", "successor", "reconciled"],
+    ) -> AuthorityDelivery:
+        """Claim only the validated ID. Replace G's fence and ack G+1 in the same commit."""
+        with self._write_transaction():
+            if self.cto_ready_id(ready) != did or self._marker("cto-cancelled", did):
+                raise AuthorityServiceError("CTO_ROLLOVER_BINDING_MISMATCH")
+            row = self._require_supervisory_delivery_tx(did)
+            if row["state"] not in {"running", "queued"} or self._marker("cto-excluded", did):
+                raise AuthorityServiceError("CTO_ROLLOVER_DELIVERY_UNVERIFIED")
+            source = ready.request.lease_digest
+            if outcome in {"successor", "reconciled"}:
+                if generation_digest == source or not self.cto_consumed(did):
+                    raise AuthorityServiceError("CTO_ROLLOVER_SOURCE_INVALID")
+            elif generation_digest != source:
+                raise AuthorityServiceError("CTO_ROLLOVER_SOURCE_LEASE_CHANGED")
+            timestamp = self._now_string(now)
+            if (
+                row["state"] == "running" and outcome == "accept"
+                and row["lease_owner"] == worker and row["lease_expires_at"] > timestamp
+            ):
+                self._assert_current_delivery_lease(row, worker, row["fence_token"], timestamp)
+                if self.cto_consumed(did):
+                    return self.get_delivery(did)
+            lease = self._take_over_cto_tx(row, worker, generation_digest, lease_seconds, timestamp)
+            if outcome == "natural-exit":
+                self._insert_idempotency_tx("cto-closed", did, _sha256_json(asdict(ready)), source)
+            if outcome in {"successor", "reconciled"}:
+                artifact, digest = self._result_artifact_tx(
+                    result=outcome.encode(), result_artifact_id=None, producer="authority-delivery-result",
+                )
+                return self._complete_delivery_tx(did, lease.fence_token, timestamp, "acknowledged", artifact, digest)
+            return lease.delivery
 
     def enqueue_supervisory_request(
         self,
@@ -1581,6 +1926,7 @@ class AuthorityService:
         lease_seconds: int = 300,
         max_attempts: int = 3,
         resume_owned: bool = False,
+        expected_delivery_id: str | None = None,
         now: str | None = None,
     ) -> AuthorityDeliveryLease | None:
         """Claim one recipient delivery; a stale worker cannot later acknowledge it.
@@ -1604,6 +1950,7 @@ class AuthorityService:
         now_value = self._now_string(now)
         lease_until = _iso(_parse_iso(now_value, field="now") + timedelta(seconds=lease_seconds))
         with self._write_transaction():
+            self._require_consumer(recipient_name, worker)
             self._reclaim_expired_deliveries_tx(
                 now_value, stale_leases=(recipient_name, max_attempts),
             )
@@ -1633,48 +1980,61 @@ class AuthorityService:
                 (recipient_name, max_attempts, now_value, supervisory_inbox, _SUPERVISORY_REQUEST_KIND),
             )
             row = next((item for item in candidates if not self._stored_kimi_delivery(item)), None)
-            if row is None:
+            if row is None or (expected_delivery_id is not None and row["delivery_id"] != expected_delivery_id):
                 return None
-            token = int(row["fence_token"]) + 1
-            cursor = self._conn.execute(
-                """UPDATE authority_deliveries
-                   SET state = 'running', lease_owner = ?, lease_expires_at = ?,
-                       fence_token = ?, attempt_count = attempt_count + 1, updated_at = ?
-                   WHERE delivery_id = ? AND state = 'queued' AND fence_token = ?""",
-                (worker, lease_until, token, now_value, str(row["delivery_id"]), int(row["fence_token"])),
-            )
-            if cursor.rowcount != 1:
-                raise AuthorityStaleLeaseError("delivery_claim_raced")
-            self._conn.execute(
-                """INSERT INTO authority_delivery_attempts(
-                    attempt_id, delivery_id, fence_token, state, started_at
-                ) VALUES (?, ?, ?, 'running', ?)""",
-                (new_id("authority-delivery-attempt"), str(row["delivery_id"]), token, now_value),
-            )
-            self._record_wake_receipt_tx(
-                str(row["delivery_id"]), recipient_name, token, state="received", now=now_value
-            )
-            claimed = self._conn.execute(
-                """SELECT d.*, m.body_artifact_id, m.content_sha256
-                   FROM authority_deliveries d
-                   JOIN comms_messages m ON m.message_id = d.message_id
-                   WHERE d.delivery_id = ?""",
-                (str(row["delivery_id"]),),
-            ).fetchone()
-            if claimed is None or claimed["body_artifact_id"] is None:
-                raise AuthorityServiceError("delivery_message_missing")
-            return AuthorityDeliveryLease(
-                delivery=self._delivery_from_row(claimed),
-                body_artifact_id=str(claimed["body_artifact_id"]),
-                content_sha256=str(claimed["content_sha256"]),
-            )
+            return self._claim_delivery_tx(row, recipient_name, worker, now_value, lease_until)
+
+    def _claim_delivery_tx(
+        self, row: sqlite3.Row, recipient_name: str, worker: str, now_value: str, lease_until: str,
+    ) -> AuthorityDeliveryLease:
+        token = int(row["fence_token"]) + 1
+        cursor = self._conn.execute(
+            """UPDATE authority_deliveries
+               SET state = 'running', lease_owner = ?, lease_expires_at = ?,
+                   fence_token = ?, attempt_count = attempt_count + 1, updated_at = ?
+               WHERE delivery_id = ? AND state = 'queued' AND fence_token = ?""",
+            (worker, lease_until, token, now_value, str(row["delivery_id"]), int(row["fence_token"])),
+        )
+        if cursor.rowcount != 1:
+            raise AuthorityStaleLeaseError("delivery_claim_raced")
+        self._conn.execute(
+            """INSERT INTO authority_delivery_attempts(
+                attempt_id, delivery_id, fence_token, state, started_at
+            ) VALUES (?, ?, ?, 'running', ?)""",
+            (new_id("authority-delivery-attempt"), str(row["delivery_id"]), token, now_value),
+        )
+        self._record_wake_receipt_tx(
+            str(row["delivery_id"]), recipient_name, token, state="received", now=now_value
+        )
+        claimed = self._conn.execute(
+            """SELECT d.*, m.body_artifact_id, m.content_sha256
+               FROM authority_deliveries d
+               JOIN comms_messages m ON m.message_id = d.message_id
+               WHERE d.delivery_id = ?""",
+            (str(row["delivery_id"]),),
+        ).fetchone()
+        if claimed is None or claimed["body_artifact_id"] is None:
+            raise AuthorityServiceError("delivery_message_missing")
+        return AuthorityDeliveryLease(
+            delivery=self._delivery_from_row(claimed),
+            body_artifact_id=str(claimed["body_artifact_id"]),
+            content_sha256=str(claimed["content_sha256"]),
+        )
 
     def read_delivery_body(self, delivery_id: str, *, worker_id: str, fence_token: int) -> str:
         """Read only under a current lease; report unreadable coordinator replies to both parties."""
         row = self._require_delivery_tx(delivery_id)
-        self._assert_current_delivery_lease(row, worker_id, fence_token, _iso())
         try:
+            if row["recipient"] == DURABLE_CTO_RECIPIENT:
+                with self._write_transaction():
+                    row = self._require_delivery_tx(delivery_id)
+                    self._require_consumer(row["recipient"], worker_id)
+                    self._assert_current_delivery_lease(row, worker_id, fence_token, _iso())
+                    return self.read_message_body(str(row["message_id"]))
+            self._assert_current_delivery_lease(row, worker_id, fence_token, _iso())
             return self.read_message_body(str(row["message_id"]))
+        except AuthorityStaleLeaseError:
+            raise
         except (AuthorityServiceError, ArtifactStoreError, OSError) as exc:
             with self._write_transaction():
                 reported = self._notify_coordinator_reply_failure_tx(
@@ -1703,31 +2063,38 @@ class AuthorityService:
         worker = _nonempty(worker_id, field="worker_id")
         generation = _nonempty(driver_generation, field="driver_generation")
         now_value = self._now_string(now)
+        with self._write_transaction():
+            if self._marker("cto-bound", did):
+                raise AuthorityServiceError("CTO_ROLLOVER_DIRECTED_REQUIRED")
+            return self._record_consumption_tx(did, worker, fence_token, generation, now_value)
+
+    def _record_consumption_tx(
+        self, did: str, worker: str, fence_token: int, generation: str, now_value: str,
+    ) -> dict[str, Any]:
         namespace = f"supervisory-consumption:{did}"
         digest = _sha256_json({"driver_generation": generation})
-        with self._write_transaction():
-            row = self._require_supervisory_delivery_tx(did)
-            self._assert_current_delivery_lease(row, worker, fence_token, now_value)
-            existing = self._check_idempotency_tx(namespace, str(fence_token), digest)
-            previous = self._conn.execute(
-                """SELECT subject_id FROM authority_idempotency
-                   WHERE namespace = ? AND CAST(idempotency_key AS INTEGER) < ?
-                   ORDER BY CAST(idempotency_key AS INTEGER) ASC LIMIT 1""",
-                (namespace, fence_token),
-            ).fetchone()
-            if existing is None:
-                self._insert_idempotency_tx(namespace, str(fence_token), digest, generation)
-            self._record_wake_receipt_tx(
-                did, str(row["recipient"]), fence_token, state="consumed", now=now_value
-            )
-            return {
-                "delivery_id": did,
-                "fence_token": fence_token,
-                "driver_generation": generation,
-                "replay": existing is not None,
-                "reconciliation": previous is not None,
-                "reconciled_generation": str(previous["subject_id"]) if previous else None,
-            }
+        row = self._require_supervisory_delivery_tx(did)
+        self._assert_current_delivery_lease(row, worker, fence_token, now_value)
+        existing = self._check_idempotency_tx(namespace, str(fence_token), digest)
+        previous = self._conn.execute(
+            """SELECT subject_id FROM authority_idempotency
+               WHERE namespace = ? AND CAST(idempotency_key AS INTEGER) < ?
+               ORDER BY CAST(idempotency_key AS INTEGER) ASC LIMIT 1""",
+            (namespace, fence_token),
+        ).fetchone()
+        if existing is None:
+            self._insert_idempotency_tx(namespace, str(fence_token), digest, generation)
+        self._record_wake_receipt_tx(
+            did, str(row["recipient"]), fence_token, state="consumed", now=now_value
+        )
+        return {
+            "delivery_id": did,
+            "fence_token": fence_token,
+            "driver_generation": generation,
+            "replay": existing is not None,
+            "reconciliation": previous is not None,
+            "reconciled_generation": str(previous["subject_id"]) if previous else None,
+        }
 
     def act_on_supervisory_delivery(
         self,
@@ -1835,6 +2202,9 @@ class AuthorityService:
         now_value = self._now_string(now)
         with self._write_transaction():
             row = self._require_delivery_tx(did)
+            self._require_consumer(row["recipient"], worker)
+            if self._marker("cto-bound", did):
+                raise AuthorityServiceError("CTO_ROLLOVER_DIRECTED_REQUIRED")
             artifact, terminal_sha = self._result_artifact_tx(
                 result=result,
                 result_artifact_id=result_artifact_id,
@@ -1863,33 +2233,39 @@ class AuthorityService:
                 ).fetchone()
                 if consumed is None:
                     raise AuthorityServiceError("supervisory_consumption_required")
-            self._conn.execute(
-                """UPDATE authority_deliveries
-                   SET state = ?, acknowledgment_artifact_id = ?, terminal_sha256 = ?,
-                       lease_owner = NULL, lease_expires_at = NULL,
-                       updated_at = ?, completed_at = ?
-                   WHERE delivery_id = ?""",
-                (state, artifact.artifact_id if artifact else None, terminal_sha, now_value, now_value, did),
-            )
-            self._conn.execute(
-                """UPDATE authority_delivery_attempts
-                   SET state = ?, finished_at = ?, outcome_sha256 = ?, artifact_id = ?
-                   WHERE delivery_id = ? AND fence_token = ?""",
-                (
-                    state,
-                    now_value,
-                    terminal_sha,
-                    artifact.artifact_id if artifact else None,
-                    did,
-                    fence_token,
-                ),
-            )
-            self._record_wake_receipt_tx(
-                did, str(row["recipient"]), fence_token, state="consumed", now=now_value
-            )
-            if state == "failed":
-                self._dead_letter_delivery_tx(did, reason_code="worker_failed")
-            return self.get_delivery(did)
+            return self._complete_delivery_tx(did, fence_token, now_value, state, artifact, terminal_sha)
+
+    def _complete_delivery_tx(
+        self, did: str, fence_token: int, now_value: str, state: str, artifact: ArtifactRecord | None, terminal_sha: str,
+    ) -> AuthorityDelivery:
+        row = self._require_delivery_tx(did)
+        self._conn.execute(
+            """UPDATE authority_deliveries
+               SET state = ?, acknowledgment_artifact_id = ?, terminal_sha256 = ?,
+                   lease_owner = NULL, lease_expires_at = NULL,
+                   updated_at = ?, completed_at = ?
+               WHERE delivery_id = ?""",
+            (state, artifact.artifact_id if artifact else None, terminal_sha, now_value, now_value, did),
+        )
+        self._conn.execute(
+            """UPDATE authority_delivery_attempts
+               SET state = ?, finished_at = ?, outcome_sha256 = ?, artifact_id = ?
+               WHERE delivery_id = ? AND fence_token = ?""",
+            (
+                state,
+                now_value,
+                terminal_sha,
+                artifact.artifact_id if artifact else None,
+                did,
+                fence_token,
+            ),
+        )
+        self._record_wake_receipt_tx(
+            did, str(row["recipient"]), fence_token, state="consumed", now=now_value
+        )
+        if state == "failed":
+            self._dead_letter_delivery_tx(did, reason_code="worker_failed")
+        return self.get_delivery(did)
 
     def reclaim_expired_deliveries(
         self,
@@ -1957,7 +2333,9 @@ class AuthorityService:
         rows = self._conn.execute(
             """SELECT delivery_id, recipient, message_id FROM authority_deliveries
                WHERE state IN ('queued', 'running') AND created_at <= ?
-                 AND (deadline_at IS NULL OR deadline_at <= ?)""",
+                 AND (deadline_at IS NULL OR deadline_at <= ?)
+                 AND NOT EXISTS (SELECT 1 FROM authority_idempotency i WHERE i.namespace = 'cto-bound'
+                                 AND i.idempotency_key = authority_deliveries.delivery_id)""",
             (cutoff, now_value),
         ).fetchall()
         return [row for row in rows if not self._stored_kimi_delivery(row)]
@@ -2246,6 +2624,7 @@ class AuthorityService:
         emit_wakes: bool = True,
         imported_delivery_state: str | None = None,
         deliver: bool = True,
+        cto_ready: CTOReady | None = None,
     ) -> AuthorityMessage:
         """Write one immutable message and its deliveries.
 
@@ -2265,6 +2644,8 @@ class AuthorityService:
         sender_name = _nonempty(sender, field="sender")
         kind_name = _nonempty(kind, field="kind")
         key = _nonempty(idempotency_key, field="idempotency_key")
+        if cto_ready is None and (key.startswith("cto-ready-v1:") or (correlation_id or "").startswith("cto-ready-v1:")):
+            raise AuthorityServiceError("CTO_ROLLOVER_RESERVED_KEY")
         live_delivery = deliver and imported_source is None and imported_delivery_state is None
         channel_row = self._require_channel_tx(channel) if channel is not None else None
         subscriber_fanout = imported_recipients is None and targets is None and channel_row is not None
@@ -2285,7 +2666,7 @@ class AuthorityService:
         # A live publish that omits one still expires after 7 days. Imports keep
         # a null deadline so a historical replay is not expired on the next claim.
         stored_deadline = deadline
-        if stored_deadline is None and imported_source is None and imported_delivery_state is None:
+        if stored_deadline is None and cto_ready is None and imported_source is None and imported_delivery_state is None:
             stored_deadline = _iso(_parse_iso(creation, field="created_at") + timedelta(days=7))
         body_bytes = body.encode("utf-8")
         body_sha = _sha256_bytes(body_bytes)
@@ -2754,7 +3135,7 @@ class AuthorityService:
             if self._stored_kimi_delivery(row):
                 continue
             delivery_id = str(row["delivery_id"])
-            terminal = int(row["attempt_count"]) >= max_attempts
+            terminal = int(row["attempt_count"]) >= max_attempts and not self._marker("cto-bound", delivery_id)
             next_state = "dead_lettered" if terminal else "queued"
             self._conn.execute(
                 """UPDATE authority_deliveries
@@ -3479,7 +3860,7 @@ class AuthorityService:
         def __enter__(self) -> None:
             self.service._conn.execute("BEGIN IMMEDIATE")
 
-        def __exit__(self, exc_type: Any, exc: Any, traceback: Any) -> bool:
+        def __exit__(self, exc_type: Any, exc: Any, traceback: Any) -> Literal[False]:
             if exc_type is None:
                 try:
                     self.service._conn.commit()

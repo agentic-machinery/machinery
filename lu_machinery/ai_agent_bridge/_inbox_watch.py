@@ -141,6 +141,9 @@ def read_supervisory_request(service: AuthorityService, delivery_id: str, stream
             or payload["generation"] == 0 or stream_id != cto_rollover_stream()
         ):
             raise ValueError("invalid directed CTO handoff")
+        binding = service.cto_binding(delivery_id)
+        if binding and (binding.receipt != receipt or binding.request.generation != payload["generation"]):
+            raise ValueError("CTO_ROLLOVER_BINDING_MISMATCH")
     return SupervisoryRequest(delivery_id, stream_id, payload["action"], payload["generation"], receipt)
 
 
@@ -149,6 +152,8 @@ def pending_supervisory_delivery(service: AuthorityService, stream_id: str) -> A
     row = service.store.connection.execute(
         """SELECT delivery_id FROM authority_deliveries
            WHERE recipient = ? AND state IN ('queued', 'running')
+             AND NOT EXISTS (SELECT 1 FROM authority_idempotency i WHERE i.namespace = 'cto-excluded'
+                             AND i.idempotency_key = authority_deliveries.delivery_id)
            ORDER BY created_at ASC, delivery_id ASC LIMIT 1""",
         (supervisory_recipient(stream_id),),
     ).fetchone()
@@ -166,11 +171,20 @@ def supervisory_launch_plan(
     even after the original successor has already exited.
     """
     require_supervisory_api(service)
-    request = read_supervisory_request(service, delivery_id, stream_id)
-    if request.action == "cto-handoff":
-        return None  # The keeper alone may start a directed successor, even after a crash.
+    from lu_machinery.fleet_comms.authority import cto_transfer_projection
+
     delivery = service.get_delivery(delivery_id)
     if delivery.state not in {"queued", "running"}:
+        return None
+    request = read_supervisory_request(service, delivery_id, stream_id)
+    transfer = cto_transfer_projection(service.store.connection, stream_id)
+    if request.action == "cto-handoff":
+        from lu_machinery.orchestration.thread_handoff import cto_closed_source
+
+        if transfer is None or transfer["delivery_id"] != delivery_id or transfer["excluded"]:
+            return None
+        return request if cto_closed_source(service, remote, delivery_id, request.cto_receipt) else None
+    if transfer is not None:
         return None
     projection = remote.stream(stream_id)
     current = projection.get("lease")
@@ -205,6 +219,7 @@ MONITOR_NOT_CONTACTED = MonitorNotContacted()
 def consume_supervisory_event(
     service: AuthorityService, supervisor: SessionSupervisor, lease: Lease, *, now: str | None = None,
     restart_preflight: Callable[[], bool] | None = None,
+    directed_preflight: Callable[[str, str], bool] | None = None,
 ) -> SupervisoryRequest | MonitorNotContacted | None:
     """Consume under the live envelope; prepare restart or reconcile its successor.
 
@@ -212,6 +227,7 @@ def consume_supervisory_event(
     is alive. It never closes a lease or creates a process. The launcher alone
     stops/reaps its provider and releases the exact envelope before a successor.
     """
+    from lu_machinery.fleet_comms.authority import cto_transfer_projection
     from lu_machinery.session_supervisor.remote import RemoteUnavailableError
 
     require_supervisory_api(service)
@@ -224,18 +240,48 @@ def consume_supervisory_event(
         return MONITOR_NOT_CONTACTED
     # Remember the original action before touching Monitor or consuming the
     # delivery. A second queue lookup after an error may fail or see a new head.
+    expected_id = delivery.delivery_id
+    pending_request = None
+    directed = False
     try:
-        pending_request = read_supervisory_request(service, delivery.delivery_id, lease.stream_id)
-    except (ValueError, TypeError):
-        pending_request = None  # Invalid events still follow the fenced refusal path.
-    try:
+        try:
+            pending_request = read_supervisory_request(service, expected_id, lease.stream_id)
+        except Exception as exc:
+            directed = service._marker("cto-bound", expected_id) is not None
+            if directed or not isinstance(exc, (ValueError, TypeError)):
+                raise
+            # Invalid, unbound events still follow the fenced refusal path.
         supervisor.build_capsule(role="driver", stream_id=lease.stream_id, lease=lease)
+        if pending_request is not None and pending_request.action == "cto-handoff":
+            from lu_machinery.orchestration.thread_handoff import consume_cto_ready, cto_protocol_enabled
+            from lu_machinery.session_supervisor.remote import lease_digest
+
+            if service.cto_binding(expected_id) is not None:
+                try:
+                    fence = consume_cto_ready(
+                        service, lease, pending_request, now=now, preflight=directed_preflight,
+                    )
+                except RemoteUnavailableError:
+                    raise
+                except Exception:
+                    later = lease.generation > pending_request.generation + 1
+                    service.hold_cto_ready(delivery.delivery_id, "reconciliation" if later else "validation", exclude=later)
+                    raise
+                return replace(pending_request, fence_token=fence) if fence else None
+            # Only a host on the old protocol can send an unbound event to the legacy verifier.
+            if cto_protocol_enabled() or cto_transfer_projection(service.store.connection, lease.stream_id):
+                service._refuse_unbound_cto(
+                    expected_id, worker=worker_id, generation_digest=lease_digest(lease),
+                    lease_seconds=SUPERVISORY_DELIVERY_SECONDS, now=now,
+                )
+                return None
         if (
             restart_preflight is not None
             and pending_request is not None
             and pending_request.action == "restart"
             and pending_request.generation == lease.generation
             and not restart_preflight()
+            and (directed_preflight is None or cto_transfer_projection(service.store.connection, lease.stream_id) is None)
         ):
             # Do not claim/reclaim, consume, or prepare while the successor is
             # unavailable. This also protects a replay after launcher preflight
@@ -252,7 +298,7 @@ def consume_supervisory_event(
         if delivery is None or delivery.state == "queued":
             claimed = service.claim_next_delivery(
                 supervisory_recipient(lease.stream_id), worker_id,
-                lease_seconds=SUPERVISORY_DELIVERY_SECONDS, max_attempts=3, now=now,
+                lease_seconds=SUPERVISORY_DELIVERY_SECONDS, max_attempts=3, now=now, expected_delivery_id=expected_id,
             )
             if claimed is None:
                 return None
@@ -271,7 +317,9 @@ def consume_supervisory_event(
         except (ValueError, TypeError):
             service.refuse_supervisory_delivery(delivery.delivery_id, result=b"invalid-event", **args)
             return None
-        if request.generation > lease.generation:
+        if request.action == "restart" and cto_transfer_projection(service.store.connection, lease.stream_id):
+            service.refuse_supervisory_delivery(delivery.delivery_id, result=b"directed-recovery-required", **args)
+        elif request.generation > lease.generation:
             service.refuse_supervisory_delivery(delivery.delivery_id, result=b"future-generation", **args)
         elif request.generation < lease.generation:
             if (request.action != "cto-handoff" and lease.session_id == request.successor_session_id
@@ -298,7 +346,7 @@ def consume_supervisory_event(
         # The live watcher holds the provider and tracks one outage across ticks.
         raise
     except Exception:
-        if pending_request is None or pending_request.action != "cto-handoff":
+        if not directed and (pending_request is None or pending_request.action != "cto-handoff"):
             raise
         # The launcher's ordinary watcher-failure path would stop the child.
         print("inbox watcher: CTO_ROLLOVER_AUTHORITY_UNVERIFIED", file=sys.stderr, flush=True)
@@ -310,6 +358,10 @@ def wake_driver_once(
 ) -> bool:
     """Launch a fenced offline supervisor event for this stream, if one is ready."""
     require_supervisory_api(service)
+    from lu_machinery.fleet_comms.authority import cto_transfer_projection
+
+    if cto_transfer_projection(service.store.connection, stream_id) is not None:
+        return False
     # Old-generation events remain unacknowledged until a live driver reconciles
     # them. They must not hide a newer actionable wake while the driver is offline.
     rows = service.store.connection.execute(
@@ -321,9 +373,9 @@ def wake_driver_once(
     plan = None
     for row in rows:
         plan = supervisory_launch_plan(service, remote, str(row["delivery_id"]), stream_id)
-        if plan is not None:
+        if plan is not None and plan.action != "cto-handoff":
             break
-    if plan is None:
+    if plan is None or plan.action == "cto-handoff":
         return False
     environment = {key: value for key, value in os.environ.items() if not key.startswith("SESSION_STREAM_")}
     environment["SESSION_SUPERVISOR_WAKE_DELIVERY"] = plan.delivery_id
