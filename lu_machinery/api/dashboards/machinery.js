@@ -1059,123 +1059,6 @@
 
   const DEFAULT_OPTIONAL = new Set(["/api/git/pull-requests", "/api/state/routing-budget", "/api/runtime/logins"]);
 
-  const ROW_KEY_ATTRS = ["data-delivery-key", "data-delivery-id", "data-thread-id", "data-disk-key", "data-fold-key"];
-  const FOCUS_KEY_ATTRS = ["data-retry-panel", "data-delivery-key", "data-delivery-id", "data-open-message", "data-thread-id", "data-outcome", "href", "name", "aria-label"];
-
-  function nearestRowKey(el, container) {
-    let cur = el;
-    while (cur && cur !== container) {
-      if (typeof cur.getAttribute === "function") {
-        for (const attr of ROW_KEY_ATTRS) {
-          const val = cur.getAttribute(attr);
-          if (val) return `${attr}=${val}`;
-        }
-      }
-      cur = cur.parentElement || null;
-    }
-    return "";
-  }
-
-  function detailsKeyList(container) {
-    if (!container || typeof container.querySelectorAll !== "function") return [];
-    const nodes = Array.from(container.querySelectorAll("details"));
-    const counts = new Map();
-    return nodes.map((node, index) => {
-      if (node.id) return {node, key: `id:${node.id}`};
-      const rowKey = nearestRowKey(node, container);
-      const sum = node.querySelector?.("summary")?.textContent?.trim() || "";
-      const base = rowKey
-        ? `row:${rowKey}|sum:${sum}`
-        : (sum ? `sum:${sum}` : `idx:${index}`);
-      const seen = counts.get(base) || 0;
-      counts.set(base, seen + 1);
-      return {node, key: `${base}#${seen}`};
-    });
-  }
-
-  function focusDescriptor(el, container) {
-    if (!el || typeof el !== "object") return null;
-    if (typeof el.id === "string" && el.id) return {by: "id", value: el.id};
-    const tag = typeof el.tagName === "string" ? el.tagName.toLowerCase() : "";
-    if (!tag) return null;
-    const rowKey = nearestRowKey(el, container);
-    const getAttr = typeof el.getAttribute === "function" ? name => el.getAttribute(name) : () => null;
-    for (const attr of FOCUS_KEY_ATTRS) {
-      const value = getAttr(attr);
-      if (value) return {by: "attr", tag, rowKey, attr, value};
-    }
-    const label = typeof el.textContent === "string" ? el.textContent.trim() : "";
-    return label ? {by: "text", tag, rowKey, label} : null;
-  }
-
-  function sameFocusDescriptor(a, b) {
-    if (!a || !b || a.by !== b.by) return false;
-    if (a.by === "id") return a.value === b.value;
-    if (a.tag !== b.tag || a.rowKey !== b.rowKey) return false;
-    if (a.by === "attr") return a.attr === b.attr && a.value === b.value;
-    if (a.by === "text") return a.label === b.label;
-    return false;
-  }
-
-  function focusKey(el, container) {
-    const desc = focusDescriptor(el, container);
-    if (!desc) return null;
-    if (desc.by === "id" || !container || typeof container.querySelectorAll !== "function") return {...desc, nth: 0};
-    const nodes = Array.from(container.querySelectorAll(desc.tag));
-    let nth = 0;
-    for (const node of nodes) {
-      if (node === el) return {...desc, nth};
-      if (sameFocusDescriptor(focusDescriptor(node, container), desc)) nth += 1;
-    }
-    return {...desc, nth: 0};
-  }
-
-  function restoreFocus(container, key) {
-    if (!key || !container) return;
-    let target = null;
-    if (key.by === "id" && typeof document.getElementById === "function") {
-      const found = document.getElementById(key.value);
-      if (found && (typeof container.contains !== "function" || container.contains(found))) target = found;
-    } else if (typeof container.querySelectorAll === "function") {
-      const nodes = Array.from(container.querySelectorAll(key.tag));
-      let seen = 0;
-      for (const node of nodes) {
-        if (sameFocusDescriptor(focusDescriptor(node, container), key)) {
-          if (seen === (key.nth || 0)) { target = node; break; }
-          seen += 1;
-        }
-      }
-    }
-    if (target && typeof target.focus === "function") {
-      try { target.focus({preventScroll: true}); } catch { target.focus(); }
-    }
-  }
-
-  function replaceHtmlPreservingFocus(container, nextHtml) {
-    if (!container) return;
-    const active = typeof document === "object" && document ? document.activeElement : null;
-    const hasFocus = Boolean(active && typeof container.contains === "function" && container.contains(active));
-    if (
-      hasFocus
-      && container._machineryLastHtml === nextHtml
-      && container._machineryRenderedHtml === container.innerHTML
-    ) return;
-    const key = hasFocus ? focusKey(active, container) : null;
-    const prevDetails = detailsKeyList(container);
-    const openDetails = prevDetails.some(item => item.node.open)
-      ? new Set(prevDetails.filter(item => item.node.open).map(item => item.key))
-      : null;
-    container.innerHTML = nextHtml;
-    container._machineryLastHtml = nextHtml;
-    container._machineryRenderedHtml = container.innerHTML;
-    if (openDetails) {
-      for (const item of detailsKeyList(container)) {
-        if (openDetails.has(item.key)) item.node.open = true;
-      }
-    }
-    if (key) restoreFocus(container, key);
-  }
-
   function createPanelRunner(options) {
     const panels = Array.isArray(options?.panels) ? options.panels : [];
     const optionalUrls = options?.optionalUrls || DEFAULT_OPTIONAL;
@@ -1232,7 +1115,7 @@
     function updateChips() {
       if (!renderChips) return;
       const box = document.getElementById("chips");
-      if (box) replaceHtmlPreservingFocus(box, renderChips(latest));
+      if (box) box.innerHTML = renderChips(latest);
     }
 
     async function loadPanelWithBatch(panel, batch = null) {
@@ -1249,7 +1132,7 @@
         panel.readings = readings;
         const renderNow = Date.now();
         const renderArgs = panel.withReadings ? [...data, readings, renderNow] : data;
-        if (content) replaceHtmlPreservingFocus(content, panel.render(...renderArgs));
+        if (content) content.innerHTML = panel.render(...renderArgs);
         latest[panel.id] = data[0];
         if (typeof panel.onData === "function") panel.onData(data, latest, readings, renderNow);
         if (onAfterLoad) onAfterLoad(panel, data, latest);
@@ -1270,8 +1153,8 @@
       } catch (error) {
         const refused = isRefusal(error);
         if (content) {
-          replaceHtmlPreservingFocus(content, refused && !panel.retryOnRefusal ? panelUnavailable()
-            : (typeof panel.renderError === "function" ? panel.renderError(error) : null) ?? panelError(panel, error));
+          content.innerHTML = refused && !panel.retryOnRefusal ? panelUnavailable()
+            : (typeof panel.renderError === "function" ? panel.renderError(error) : null) ?? panelError(panel, error);
         }
         const ageLine = panelAgeLine(null, !refused, panel.attemptedAt, panel.sourceLabels);
         panel.readings = null;

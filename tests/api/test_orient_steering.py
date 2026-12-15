@@ -1326,6 +1326,96 @@ const api = new Function("Machinery", trimmed + "\nreturn {startBrief, refreshBr
   const failedHtml = getEl("brief-delivered-content").innerHTML;
   assert.match(failedHtml, /Journal entries are unknown/);
   assert.doesNotMatch(failedHtml, /brief-tag ok">fresh/);
+
+  // 7. Controlled-clock multi-cycle check (F2): across 200s on a healthy host with 30s brief ticks (200ms latency)
+  //    and a 60s server Journal cache, Delivered never stays stale for more than a single request renewal (<= 1 tick)
+  //    and Journal reads remain throttled to at most once per 60s bound.
+  const simStart = nowMs + 70000;
+  nowMs = simStart;
+  let serverJournalAt = null;
+  let simJournalFetches = 0;
+  let queue = [];
+  globalThis.fetch = (url) => {
+    const s = String(url);
+    if (s === "/api/monitor/brief/v1") {
+      return new Promise((resolve) => {
+        queue.push({
+          at: nowMs + 200,
+          run: () => {
+            const jAge = serverJournalAt === null ? null : (nowMs - serverJournalAt) / 1000;
+            const jFresh = jAge !== null && jAge <= 60;
+            const jState = jAge === null ? "unknown" : (jFresh ? "fresh" : "stale");
+            resolve({
+              ok: true, status: 200, headers: {get: () => null},
+              text: async () => JSON.stringify({
+                ...baseBrief,
+                generated_at: new Date(nowMs).toISOString(),
+                delivered: {
+                  ...baseBrief.delivered,
+                  state: jFresh ? "fresh" : (jState === "stale" ? "stale" : "partial"),
+                  reason: jFresh ? null : (jState === "stale" ? "journal_stale" : "journal_not_cached"),
+                  sources: {
+                    milestones_history: {source: "milestones_history", state: "fresh", age_s: 10, bound_s: 5400, reason: null},
+                    journal: {source: "journal", state: jState, age_s: jAge, bound_s: 60, reason: jFresh ? null : "journal_stale"},
+                  },
+                },
+                machinery: {
+                  ...baseBrief.machinery,
+                  ok: jFresh,
+                  untrusted_readings: jFresh ? [] : [{label: "Journal", source: "journal", state: jState, reason: "journal_stale", url: "/journal"}],
+                },
+              }),
+            });
+          },
+        });
+      });
+    }
+    if (s === "/api/journal?since=24h&limit=100&view=monitor") {
+      simJournalFetches += 1;
+      return new Promise((resolve) => {
+        queue.push({
+          at: nowMs + 150,
+          run: () => {
+            serverJournalAt = nowMs;
+            resolve({
+              ok: true, status: 200,
+              headers: {get: (k) => ({"X-Snapshot-Age-S": "0", "X-Snapshot-Stale-After-S": "60", "X-Snapshot-State": "fresh"}[k] ?? null)},
+              text: async () => JSON.stringify({availability: "available", observed_at: new Date(nowMs).toISOString(), next_offset: null, coverage_partial: false, projects: [], entries: []}),
+            });
+          },
+        });
+      });
+    }
+    throw new Error("unexpected fetch in sim: " + s);
+  };
+  const tick30s = intervals.find((entry) => entry.ms === 30000)?.fn;
+  assert.ok(tick30s, "expected existing 30s brief interval");
+  tick30s();
+  let consecutiveStaleTicks = 0;
+  let maxConsecutiveStaleTicks = 0;
+  for (let ms = 0; ms <= 200000; ms += 50) {
+    nowMs = simStart + ms;
+    const due = queue.filter((item) => item.at <= nowMs);
+    queue = queue.filter((item) => item.at > nowMs);
+    for (const item of due) item.run();
+    await new Promise((r) => setImmediate(r));
+    await new Promise((r) => setImmediate(r));
+    if (ms > 0 && ms % 30000 === 0) tick30s();
+    if (ms > 0 && ms % 1000 === 0) {
+      tick1s();
+      if (ms >= 2000) {
+        if (/Stale/.test(getEl("brief-delivered-age").textContent)) {
+          consecutiveStaleTicks += 1;
+          if (consecutiveStaleTicks > maxConsecutiveStaleTicks) maxConsecutiveStaleTicks = consecutiveStaleTicks;
+        } else {
+          consecutiveStaleTicks = 0;
+        }
+      }
+    }
+    await new Promise((r) => setImmediate(r));
+  }
+  assert.ok(maxConsecutiveStaleTicks <= 1, `Delivered stayed stale for ${maxConsecutiveStaleTicks} consecutive 1s ticks`);
+  assert.ok(simJournalFetches >= 3 && simJournalFetches <= 4, `expected 3-4 throttled journal reads over 200s, got ${simJournalFetches}`);
 })().catch((e) => { console.error(e); process.exitCode = 1; });
 """
     subprocess.run(["node", "-e", node_code, str(dashboards)], check=True, timeout=15)
