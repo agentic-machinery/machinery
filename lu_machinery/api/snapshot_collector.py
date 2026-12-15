@@ -19,7 +19,6 @@ from __future__ import annotations
 
 import argparse
 import asyncio
-import json
 import logging
 import os
 import signal
@@ -83,6 +82,7 @@ from lu_machinery.api.state_helpers import (
     ctx_scoped_ttl_key,
     reports_failure,
 )
+from lu_machinery.common import json_depth
 
 logger = logging.getLogger(__name__)
 
@@ -157,8 +157,8 @@ def _is_response_unavailable(status_code: int, headers: dict[str, str], body: by
     content_type = (_header_ci(headers, "content-type") or "").lower()
     if "json" in content_type and body:
         try:
-            parsed = json.loads(body)
-        except ValueError:
+            parsed = json_depth.loads(body, max_depth=512)
+        except (ValueError, RecursionError):
             return True, None
     if status_code >= 500 or status_code == 403:
         return True, parsed

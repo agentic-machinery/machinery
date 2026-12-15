@@ -552,13 +552,13 @@ class SnapshotStoreReader:
         if row is None:
             return None
         try:
-            raw_headers = json.loads(row[10]) if row[10] else {}
+            raw_headers = json_depth.loads(row[10], max_depth=16) if row[10] else {}
             headers = (
                 {k: v for k, v in raw_headers.items() if isinstance(k, str) and isinstance(v, str)}
                 if isinstance(raw_headers, dict)
                 else {}
             )
-        except ValueError:
+        except (ValueError, RecursionError):
             headers = {}
         return SnapshotRecord(
             key=str(row[0]),
@@ -682,8 +682,8 @@ def load_pushed_reports(
         return
     path = snapshot_dir(ctx) / PUSHED_REPORTS_FILE
     try:
-        raw = json.loads(path.read_bytes().decode("utf-8"))
-    except (OSError, ValueError):
+        raw = json_depth.loads(path.read_bytes().decode("utf-8"), max_depth=64)
+    except (OSError, ValueError, RecursionError):
         return
     if not isinstance(raw, dict) or not isinstance(raw.get("rows"), list):
         return
@@ -757,8 +757,8 @@ def load_pushed_presence(
         return
     path = snapshot_dir(ctx) / PUSHED_PRESENCE_FILE
     try:
-        raw = json.loads(path.read_bytes().decode("utf-8"))
-    except (OSError, ValueError):
+        raw = json_depth.loads(path.read_bytes().decode("utf-8"), max_depth=64)
+    except (OSError, ValueError, RecursionError):
         return
     if not isinstance(raw, dict) or not isinstance(raw.get("rows"), list):
         return
@@ -1431,8 +1431,8 @@ def _withdraw_stale_routing_budget(payload: dict[str, Any]) -> dict[str, Any]:
 
 def _load_json_dict(body: bytes) -> dict[str, Any] | None:
     try:
-        parsed = json.loads(body)
-    except ValueError:
+        parsed = json_depth.loads(body, max_depth=512)
+    except (ValueError, RecursionError):
         return None
     return parsed if isinstance(parsed, dict) else None
 
