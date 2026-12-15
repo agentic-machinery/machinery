@@ -278,12 +278,12 @@ def test_driver_prompt_uses_monitor_and_github_without_ranked_pick_list(provider
     """Cold-start guidance can outlive a retired reader on either native harness."""
     prompt = subprocess.run(
         ["bash", "-ec", """
-            source lu_machinery/lib/launcher_core.sh
+            source "$2"
             LC_EPIC=fixture LC_PROVIDER="$1" LC_DRY_RUN=1 FLEET_COMMS_PLANE_MODE=authority
             LC_FORWARD_ARGS=(--agent fixture)
             launcher_bind_drive_epic
             printf '%s' "$LC_DRIVER_PROMPT"
-        """, "bash", provider],
+        """, "bash", provider, str(machinery_path("lib/launcher_core.sh"))],
         cwd=ROOT, env={"PATH": os.environ["PATH"]}, capture_output=True, text=True, timeout=10, check=True,
     ).stdout
     assert "Monitor" in prompt and "GitHub" in prompt and "project" in prompt.lower()
@@ -298,11 +298,11 @@ def test_orientation_sources_do_not_direct_agents_to_a_retired_queue():
         SKILLS / "drive-epic/SKILL.md",
         SKILLS / "drive-epic/references/orient.md",
         SKILLS / "drive-epic/references/queue-and-capacity.md",
-        ROOT / "agents_extensions/shared/rules/core.md",
-        ROOT / "agents_extensions/shared/hooks/session-setup.sh",
+        machinery_path("agents_extensions/shared/rules/core.md"),
+        machinery_path("agents_extensions/shared/hooks/session-setup.sh"),
         ROOT / "docs/runbooks/agent-seat-onboarding.md",
-        ROOT / "lu_machinery/lib/handoff_identity.sh",
-        ROOT / "lu_machinery/session_canary/shared_hydration.py",
+        machinery_path("lib/handoff_identity.sh"),
+        machinery_path("session_canary/shared_hydration.py"),
     ]
     retired = re.compile(r"/api/work/|Work API|Work projection|/next\b|\bnext`? (?:list|queue)\b", re.I)
     assert not {p.name: m.group() for p in sources if (m := retired.search(" ".join(p.read_text().split())))}
