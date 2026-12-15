@@ -136,11 +136,12 @@ const fs = require("node:fs");
 const machinery = require("./machinery.js");
 const html = fs.readFileSync("fleet.html", "utf8");
 const script = html.split('<script src="/machinery.js"></script>')[1].split("<script>")[1].split("\\nconst runner =")[0];
-const api = new Function("Machinery", script + "\\nreturn {renderWorkers, renderDecisions, renderComms, renderChips, setLatest: v => { latestWorkerInputs = v; }};")(machinery);
+const api = new Function("Machinery", script + "\\nreturn {renderWorkers, renderRecent, renderDecisions, renderComms, renderChips, setLatest: v => { latestWorkerInputs = v; }};")(machinery);
 const fleet = {
   hosts: [
     {host_id: "host-a", worker_freshness: "fresh", workers_status: "reported", workers: [
       {id: "task-review-42-r1", agent: "codex", source: "delegate", state: "live", age_s: 90},
+      {id: "obs-seat", agent: "codex", kind: "observer", source: "observer", state: "live", age_s: 30},
     ]},
     {host_id: "host-b", freshness: "unknown", workers_status: "unreported", reason: "worker_report_missing", workers: []},
   ],
@@ -151,6 +152,8 @@ const active = {tasks: [{
   commits_ahead: 2, push_state: "pushed",
 }]};
 const workersHtml = api.renderWorkers(fleet, active, "fresh");
+const missingOnlyHtml = api.renderWorkers({hosts: [{host_id: "host-b", freshness: "unknown", workers_status: "unreported", reason: "worker_report_missing", workers: []}]}, null, "fresh");
+const hiddenRecentHtml = api.renderRecent({tasks: [{task_id: "t-hidden", status: "done", project: null, repo: "hidden-secret-repo", agent: "codex"}]});
 const decisionsEmpty = api.renderDecisions({needs_attention: {total: 0, tasks: []}});
 const decisionsUnknown = api.renderDecisions({needs_attention: {total: null}});
 const commsHealthy = api.renderComms({
@@ -161,9 +164,9 @@ const commsHealthy = api.renderComms({
   },
   failure_lifetime: {dead_letters: 0, failed_deliveries: 0, failed_jobs: 0},
 });
-api.setLatest({fleet, active, reading: {ageHeader: "10", boundHeader: "60", state: "fresh", receivedAt: Date.now()}, state: "fresh"});
+api.setLatest({fleet, active, reading: {ageHeader: "10", boundHeader: "90", state: "fresh", receivedAt: Date.now()}, state: "fresh"});
 const chips = api.renderChips({workers: fleet});
-process.stdout.write(JSON.stringify({workersHtml, decisionsEmpty, decisionsUnknown, commsHealthy, chips}));
+process.stdout.write(JSON.stringify({workersHtml, missingOnlyHtml, hiddenRecentHtml, decisionsEmpty, decisionsUnknown, commsHealthy, chips}));
 """],
         cwd=machinery_path("api/dashboards"),
         check=True, capture_output=True, text=True, timeout=10,
@@ -171,16 +174,22 @@ process.stdout.write(JSON.stringify({workersHtml, decisionsEmpty, decisionsUnkno
     data = json.loads(out)
     assert "Reviewing PR #42, round 1 · 2 commits ahead · pushed" in data["workersHtml"]
     assert '<td data-label="Project">Learn Ukrainian</td>' in data["workersHtml"]
-    assert "1 agent working now across 1 reporting server." in data["workersHtml"]
+    # F6: observer counts as "other", never as "driver".
+    assert "2 agents working now (1 dispatched, 1 other) across 1 reporting server." in data["workersHtml"]
     assert "Missing worker report on host-b — Infrastructure role to check reporter" in data["workersHtml"]
+    # F4: missing-only host never claims "No agents working right now."
+    assert "No agents working right now" not in data["missingOnlyHtml"]
+    assert "Working agent count is unknown" in data["missingOnlyHtml"]
+    # F1: hidden project (project: null) never falls back to task.repo.
+    assert "hidden-secret-repo" not in data["hiddenRecentHtml"]
     assert "<details>" in data["decisionsEmpty"]
     assert "unavailable" in data["decisionsUnknown"].lower()
     assert "<details>" in data["commsHealthy"]
-    assert "1+" in data["chips"] and "1 server missing" in data["chips"]
+    assert "2+" in data["chips"] and "1 server missing" in data["chips"]
 
 
 def test_comms_unresolved_first_separates_jobs_windows_cleanup_and_unregistered_senders() -> None:
-    """Defect class: Comms merges delivery/job failures, double-counts 24h in 7d, repeats 'other', or drops event_set_changed."""
+    """Defect class (F2/F3/F5): Comms merges delivery/job failures, double-counts 24h in 7d, repeats 'other', or drops in-flight window switch / drift reload."""
     html_text = (machinery_path("api/dashboards/comms.html")).read_text(encoding="utf-8")
     assert html_text.index('id="broken"') < html_text.index('id="waiting"') < html_text.index('id="deliveries"')
 
@@ -190,30 +199,41 @@ const fs = require("node:fs");
 const machinery = require("./machinery.js");
 const html = fs.readFileSync("comms.html", "utf8");
 const script = html.split('<script src="/machinery.js"></script>')[1].split("<script>")[1].split("\\nconst runner =")[0];
-const api = new Function("Machinery", script + "\\nreturn {renderUnresolved, renderDeliveries, setSeats: s => { knownSeatSet = new Set(s); }};")(machinery);
+const api = new Function("Machinery", script + "\\nreturn {renderUnresolved, renderDeliveries, renderChips, setSeats: s => { knownSeatSet = new Set(s); }, setUnresolved: (d, j) => { latestUnresolvedDeliveries = d; latestUnresolvedJobs = j; }};")(machinery);
 api.setSeats(["cto"]);
 const metrics = {
   store: {reachable: true},
   failure_windows: {
-    "24h": {dead_letters: {total: 1}, failed_deliveries: {total: 1}, failed_jobs: {total: 2}},
-    "7d": {dead_letters: {total: 4}, failed_deliveries: {total: 3}, failed_jobs: {total: 5}},
+    "24h": {dead_letters: {total: 3}, failed_deliveries: {total: 1}, failed_jobs: {total: 2}},
+    "7d": {dead_letters: {total: 9}, failed_deliveries: {total: 3}, failed_jobs: {total: 5}},
   },
   coverage: {complete: true},
 };
-const dl = {
+const dlDeliveries = {
   availability: "available", total: 4, limit: 25, offset: 0, next_offset: null,
   event_set_version: "dead_letters:v1:abc", observed_at: "2026-12-15T12:00:00Z",
+  filters: {since: "7d", subject_kind: "delivery"},
   coverage: {complete: true},
   excluded_cleanup: {total: 3, by_reason: {recipient_settled: 2, expired_by_cleanup: 1}},
   dead_letters: [
     {subject_kind: "delivery", message_id: "msg_1", recipient: "supervisor:monitor", seat: "other", cause: "attempts_exhausted", dead_lettered_at: "2026-12-15T11:50:00Z"},
+  ],
+};
+const dlJobs = {
+  availability: "available", total: 2, limit: 25, offset: 0, next_offset: null,
+  filters: {since: "7d", subject_kind: "job"},
+  coverage: {complete: true},
+  excluded_cleanup: {total: 0, by_reason: {recipient_settled: 0, expired_by_cleanup: 0}},
+  dead_letters: [
     {subject_kind: "job", job_id: "job_1", job_kind: "formal_review", recipient: "other", seat: "other", cause: "job_expired", dead_lettered_at: "2026-12-15T11:40:00Z"},
   ],
 };
-const unresolvedHtml = api.renderUnresolved(metrics, dl);
-const driftHtml = api.renderUnresolved(metrics, {availability: "available", coverage: {complete: false, reason: "event_set_changed"}});
-const zeroHtml = api.renderUnresolved(metrics, {availability: "available", total: 0, limit: 25, offset: 0, dead_letters: [], excluded_cleanup: {total: 0, by_reason: {recipient_settled: 0, expired_by_cleanup: 0}}});
-const missingHtml = api.renderUnresolved({db_missing: true}, dl);
+const unresolvedHtml = api.renderUnresolved(metrics, dlDeliveries, dlJobs);
+api.setUnresolved(dlDeliveries, dlJobs);
+const chipsHtml = api.renderChips({broken: metrics});
+const driftHtml = api.renderUnresolved(metrics, {availability: "available", coverage: {complete: false, reason: "event_set_changed"}}, dlJobs);
+const zeroHtml = api.renderUnresolved(metrics, {availability: "available", total: 0, limit: 25, offset: 0, filters: {since: "7d"}, dead_letters: [], excluded_cleanup: {total: 0, by_reason: {recipient_settled: 0, expired_by_cleanup: 0}}}, {availability: "available", total: 0, limit: 25, offset: 0, filters: {since: "7d"}, dead_letters: []});
+const missingHtml = api.renderUnresolved({db_missing: true}, dlDeliveries, dlJobs);
 const deliveriesHtml = api.renderDeliveries({
   availability: "available", driver_roster: "available", external_roster: "available",
   filters: {seat: null, state: null, since: "7d"}, total: 3, limit: 25, offset: 0, next_offset: null,
@@ -223,14 +243,17 @@ const deliveriesHtml = api.renderDeliveries({
     {message_id: "m3", sender: "turn-cto-mon1", recipient: "cto", kind: "note", state: "acknowledged", attempt_count: 1, created_at: "2026-12-15T11:03:00Z", completed_at: "2026-12-15T11:04:00Z", waited_s: 1},
   ],
 });
-process.stdout.write(JSON.stringify({unresolvedHtml, driftHtml, zeroHtml, missingHtml, deliveriesHtml}));
+process.stdout.write(JSON.stringify({unresolvedHtml, chipsHtml, driftHtml, zeroHtml, missingHtml, deliveriesHtml}));
 """],
         cwd=machinery_path("api/dashboards"),
         check=True, capture_output=True, text=True, timeout=10,
     ).stdout
     data = json.loads(out)
-    # Unresolved panel: separate deliveries vs jobs, non-double-counted 24h + earlier in 7d, cleanup apart, safe names.
-    assert "1 in 24 h · 3 earlier in 7 d (4 total in 7 d)" in data["unresolvedHtml"]
+    # F3: Deliveries (4) and jobs (2) stay strictly separate — never combined as 6 or 9.
+    assert "Unresolved deliveries (7d):</b> 4" in data["unresolvedHtml"]
+    assert "Unresolved jobs (7d, separate):</b> 2" in data["unresolvedHtml"]
+    assert "unresolved deliveries / 7d" in data["chipsHtml"] and ">4<" in data["chipsHtml"]
+    assert "unresolved jobs / 7d" in data["chipsHtml"] and ">2<" in data["chipsHtml"]
     assert "1 in 24 h · 2 earlier in 7 d (3 total in 7 d)" in data["unresolvedHtml"]
     assert "2 in 24 h · 3 earlier in 7 d (5 total in 7 d)" in data["unresolvedHtml"]
     assert "monitor supervisor" in data["unresolvedHtml"]
@@ -238,7 +261,7 @@ process.stdout.write(JSON.stringify({unresolvedHtml, driftHtml, zeroHtml, missin
     assert "Infra / Fleet Comms (check job worker)" in data["unresolvedHtml"]
     assert "3 excluded cleanup in 7d" in data["unresolvedHtml"]
     assert "Reload page 1" in data["driftHtml"]
-    assert "No unresolved dead-lettered deliveries or jobs" in data["zeroHtml"]
+    assert "No unresolved dead-lettered deliveries" in data["zeroHtml"]
     assert "unavailable" in data["missingHtml"].lower()
     # Delivery list: unregistered sender stated ONCE, never "other" on every line, safe task & stream labels, known kinds.
     assert "Unregistered sender on 2 deliveries below." in data["deliveriesHtml"]
@@ -246,3 +269,85 @@ process.stdout.write(JSON.stringify({unresolvedHtml, driftHtml, zeroHtml, missin
     assert "Task turn-cto-mon1 → cto" in data["deliveriesHtml"]
     assert "→ monitor supervisor" in data["deliveriesHtml"]
     assert "Other message" not in data["deliveriesHtml"]
+
+    # F2 & F5: Switching window while in flight rejects stale payload and reloads once settled; event_set_changed auto-reloads page 1.
+    race_out = subprocess.run(
+        ["node", "-e", """
+const fs = require("node:fs");
+const machinery = require("./machinery.js");
+const html = fs.readFileSync("comms.html", "utf8");
+const script = html.split('<script src="/machinery.js"></script>')[1].split("<script>")[1].split("\\nrunner.start();")[0];
+const els = new Map();
+const getEl = id => {
+  if (!els.has(id)) els.set(id, {id, innerHTML: "", textContent: "", hidden: false, className: "", classList: {toggle() {}}, dataset: {}, querySelector: () => null, querySelectorAll: () => []});
+  return els.get(id);
+};
+globalThis.document = {
+  getElementById: getEl,
+  querySelector: () => null,
+  querySelectorAll: () => [],
+  addEventListener: () => {},
+  createElement: tag => ({tag, className: "", textContent: "", dataset: {}, appendChild() {}, setAttribute() {}}),
+  _commsBound: true,
+};
+globalThis.window = {innerWidth: 1200, scrollY: 0, addEventListener: () => {}};
+globalThis.location = {pathname: "/comms", search: "", hash: ""};
+globalThis.setInterval = () => 1;
+const fetched = [];
+const held = [];
+const respOf = body => ({ok: true, status: 200, headers: {get: () => null}, text: async () => JSON.stringify(body)});
+let mode = "hold_7d";
+globalThis.fetch = url => {
+  const u = String(url);
+  fetched.push(u);
+  if (mode === "hold_7d" && u.startsWith("/api/comms/v1/")) {
+    return new Promise(resolve => held.push({u, resolve}));
+  }
+  if (u === "/api/comms/v1/metrics") {
+    return Promise.resolve(respOf({store: {reachable: true}, failure_windows: {"24h": {failed_deliveries: {total: 0}, failed_jobs: {total: 0}}, "7d": {failed_deliveries: {total: 0}, failed_jobs: {total: 0}}}}));
+  }
+  if (u.startsWith("/api/comms/v1/dead-letters")) {
+    const params = new URLSearchParams(u.split("?")[1] || "");
+    const since = params.get("since") || "7d";
+    const offset = Number(params.get("offset") || "0");
+    if (mode === "drift" && offset > 0) {
+      return Promise.resolve(respOf({availability: "available", filters: {since}, offset, coverage: {complete: false, reason: "event_set_changed"}, dead_letters: []}));
+    }
+    return Promise.resolve(respOf({availability: "available", total: 1, limit: 25, offset, filters: {since}, coverage: {complete: true}, excluded_cleanup: {total: since === "7d" ? 53 : 2, by_reason: {recipient_settled: 2, expired_by_cleanup: 0}}, dead_letters: [{subject_kind: "delivery", message_id: "m1", recipient: "cto", seat: "cto", cause: "attempts_exhausted", dead_lettered_at: "2026-12-15T11:00:00Z"}]}));
+  }
+  return Promise.resolve(respOf({availability: "available", driver_roster: "available", external_roster: "available", seats: [], total: 0, deliveries: [], filters: {seat: null, state: null, since: "7d"}}));
+};
+const api = new Function("Machinery", script + "\\nreturn {runner, reloadUnresolved};")(machinery);
+(async () => {
+  api.runner.retryPanel("broken");
+  // Switch to 24h while initial 7d fetch is in flight.
+  api.reloadUnresolved({since: "24h", offset: 0});
+  mode = "live";
+  // Resolve the stale 7d responses.
+  for (const h of held.splice(0)) {
+    if (h.u === "/api/comms/v1/metrics") h.resolve(respOf({store: {reachable: true}, failure_windows: {"24h": {failed_deliveries: {total: 0}, failed_jobs: {total: 0}}, "7d": {failed_deliveries: {total: 0}, failed_jobs: {total: 0}}}}));
+    else h.resolve(respOf({availability: "available", total: 5, limit: 25, offset: 0, filters: {since: "7d"}, coverage: {complete: true}, excluded_cleanup: {total: 53, by_reason: {recipient_settled: 53, expired_by_cleanup: 0}}, dead_letters: []}));
+  }
+  await new Promise(r => setTimeout(r, 30));
+  const afterSwitchHtml = getEl("broken-content").innerHTML;
+  const fetchedAfterSwitch = [...fetched];
+  // Trigger page-2 drift -> must auto-reload page 1.
+  mode = "drift";
+  api.reloadUnresolved({offset: 25});
+  await new Promise(r => setTimeout(r, 40));
+  const afterDriftHtml = getEl("broken-content").innerHTML;
+  process.stdout.write(JSON.stringify({afterSwitchHtml, fetchedAfterSwitch, allFetched: fetched, afterDriftHtml}));
+})();
+"""],
+        cwd=machinery_path("api/dashboards"),
+        check=True, capture_output=True, text=True, timeout=10,
+    ).stdout
+    race = json.loads(race_out)
+    assert "53 excluded cleanup in 24h" not in race["afterSwitchHtml"]
+    assert "2 excluded cleanup in 24h" in race["afterSwitchHtml"]
+    assert any("since=24h" in u for u in race["fetchedAfterSwitch"])
+    # F5: after offset=25 returned event_set_changed, a follow-up page-1 (no offset=25) request fired automatically.
+    dl_urls = [u for u in race["allFetched"] if u.startswith("/api/comms/v1/dead-letters?since=24h&subject_kind=delivery")]
+    assert any("offset=25" in u for u in dl_urls)
+    assert "offset=25" not in dl_urls[-1]
+    assert "Showing 1–1 of 1 unresolved deliveries" in race["afterDriftHtml"]

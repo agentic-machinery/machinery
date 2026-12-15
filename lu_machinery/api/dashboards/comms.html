@@ -243,6 +243,8 @@ let applyingFilters = false, lastKnownSeats = null, knownSeatSet = new Set(), lo
 let activeDeliveriesUrl = null, activeDeliveriesController = null, deliveriesReloadPending = false, deliveriesReloadScheduled = false;
 let lastLoadedSearch = typeof location === "object" && typeof location?.search === "string" ? location.search : "";
 let unresolvedState = {since: "7d", offset: 0, until: null, version: null, driftNotice: false};
+let unresolvedReloadPending = false, unresolvedReloadScheduled = false;
+let latestUnresolvedDeliveries = null, latestUnresolvedJobs = null;
 
 function formatActor(value, {seat = null, fallback = "Unregistered"} = {}) {
   if (typeof value === "string" && value.startsWith("supervisor:")) {
@@ -257,14 +259,42 @@ function formatActor(value, {seat = null, fallback = "Unregistered"} = {}) {
   return value;
 }
 
-function deadLettersUrl() {
-  const params = new URLSearchParams({since: unresolvedState.since, limit: String(DEFAULT_LIMIT)});
-  if (unresolvedState.offset > 0) {
+function deadLettersUrl(subjectKind = "delivery") {
+  const params = new URLSearchParams({since: unresolvedState.since, subject_kind: subjectKind, limit: String(DEFAULT_LIMIT)});
+  if (subjectKind === "delivery" && unresolvedState.offset > 0) {
     params.set("offset", String(unresolvedState.offset));
     if (unresolvedState.until) params.set("until", unresolvedState.until);
     if (unresolvedState.version) params.set("event_set_version", unresolvedState.version);
   }
   return `${DEAD_LETTERS_URL}?${params.toString()}`;
+}
+
+function unresolvedUrls() {
+  return [METRICS_URL, deadLettersUrl("delivery"), deadLettersUrl("job")];
+}
+
+function deadLetterMatchesState(dl, checkOffset = true) {
+  if (!dl || dl.availability !== "available") return true;
+  if (dl.coverage?.reason === "event_set_changed") return true;
+  const fSince = dl.filters?.since;
+  if (typeof fSince === "string" && fSince !== unresolvedState.since) return false;
+  if (checkOffset && Number.isInteger(dl.offset) && dl.offset !== unresolvedState.offset) return false;
+  return true;
+}
+
+function flushPendingUnresolvedReload() {
+  unresolvedReloadScheduled = false;
+  if (!unresolvedReloadPending) return;
+  unresolvedReloadPending = false;
+  UNRESOLVED_PANEL.urls = unresolvedUrls();
+  runner.retryPanel("broken");
+}
+
+function schedulePendingUnresolvedReload() {
+  if (!unresolvedReloadPending || unresolvedReloadScheduled) return;
+  unresolvedReloadScheduled = true;
+  if (typeof setTimeout === "function") setTimeout(flushPendingUnresolvedReload, 0);
+  else Promise.resolve().then(flushPendingUnresolvedReload);
 }
 
 function causeLabel(cause) {
@@ -294,8 +324,25 @@ function windowBreakdownText(dayTotal, weekTotal) {
   return `${d ?? "?"} in 24 h · ${w ?? "?"} in 7 d`;
 }
 
-function renderUnresolved(metrics, dl) {
+function renderDeadLetterTable(rows) {
+  return table(["To whom", "Kind", "Since", "Why it failed", "Who acts next", "Message"], rows.map(item => {
+    const toWhom = formatActor(item.recipient, {seat: item.seat, fallback: "Unregistered recipient"});
+    const kind = item.subject_kind === "job"
+      ? (JOB_KIND_LABELS[item.job_kind] || "Job")
+      : item.subject_kind === "delivery" ? "Delivery" : "Unknown kind";
+    const since = item.dead_lettered_at
+      ? `${relative(item.dead_lettered_at)} · ${formatUtc(item.dead_lettered_at)}` : "Unknown time";
+    const msgCell = item.message_id
+      ? td(`<button type="button" class="retry comms-action-btn" data-open-message="${escapeHtml(item.message_id)}">Read</button>`)
+      : text(null, "muted");
+    return [text(toWhom), text(kind, item.subject_kind === "job" ? "warn" : ""), text(since),
+      text(causeLabel(item.cause), "bad"), text(nextActorForDeadLetter(item)), msgCell];
+  }), true);
+}
+
+function renderUnresolved(metrics, dl, dlJobs = null) {
   const win = unresolvedState.since;
+  const winLabel = win === "24h" ? "24 hours" : "7 days";
   const winBar = '<div class="comms-window-bar" role="group" aria-label="Unresolved window">'
     + `<button type="button" class="retry comms-action-btn" data-dl-since="24h" aria-pressed="${win === "24h"}">Last 24 hours</button>`
     + `<button type="button" class="retry comms-action-btn" data-dl-since="7d" aria-pressed="${win === "7d"}">Last 7 days</button>`
@@ -305,23 +352,29 @@ function renderUnresolved(metrics, dl) {
     const reason = dl && typeof dl.availability === "string" ? (AVAILABILITY_REASONS[dl.availability] || dl.availability) : "Dead-letter list unavailable.";
     return winBar + `<p class="error">${escapeHtml(reason)} (Owner: fleet-comms)</p>`;
   }
+  if (!deadLetterMatchesState(dl, true) || (dlJobs && !deadLetterMatchesState(dlJobs, false))) {
+    unresolvedReloadPending = true;
+    return winBar + '<p class="muted">Loading unresolved deliveries…</p>';
+  }
   if (dl.coverage?.reason === "event_set_changed") {
     return winBar + '<p class="warn">The unresolved event set changed while paging. '
       + '<button type="button" class="retry comms-action-btn" data-dl-reset>Reload page 1</button></p>';
   }
   const fw = metrics.failure_windows || {};
   const d24 = fw["24h"] || {}, d7 = fw["7d"] || {};
-  const dl24 = d24.dead_letters?.total, dl7 = d7.dead_letters?.total;
   const fd24 = d24.failed_deliveries?.total, fd7 = d7.failed_deliveries?.total;
   const fj24 = d24.failed_jobs?.total, fj7 = d7.failed_jobs?.total;
   const dlTotal = Number.isInteger(dl.total) ? dl.total : null;
+  const jobTotal = dlJobs && dlJobs.availability === "available" && Number.isInteger(dlJobs.total) ? dlJobs.total : null;
   const rows = Array.isArray(dl.dead_letters) ? dl.dead_letters : [];
+  const jobRows = dlJobs && dlJobs.availability === "available" && Array.isArray(dlJobs.dead_letters) ? dlJobs.dead_letters : [];
   const summaryHtml = '<div class="summary-stats">'
-    + `<span><b>Unresolved dead letters:</b> ${escapeHtml(windowBreakdownText(dl24, dl7))}</span>`
+    + `<span><b>Unresolved deliveries (${escapeHtml(win)}):</b> ${escapeHtml(dlTotal ?? "unknown")}</span>`
+    + `<span><b>Unresolved jobs (${escapeHtml(win)}, separate):</b> ${escapeHtml(jobTotal ?? "unknown")}</span>`
     + `<span><b>Failed deliveries:</b> ${escapeHtml(windowBreakdownText(fd24, fd7))}</span>`
     + `<span><b>Failed jobs (separate):</b> ${escapeHtml(windowBreakdownText(fj24, fj7))}</span>`
     + "</div>"
-    + '<p class="muted">Failed deliveries and failed jobs are counted separately. Each 7-day total includes the last 24 hours (no event is counted twice).</p>';
+    + '<p class="muted">Deliveries and jobs are counted separately (never added together). Each 7-day total includes the last 24 hours (no event is counted twice).</p>';
 
   const notices = [];
   if (unresolvedState.driftNotice) {
@@ -336,40 +389,28 @@ function renderUnresolved(metrics, dl) {
 
   let listHtml;
   if (dlTotal === null) {
-    listHtml = unknown("unresolved dead-letter total unavailable");
+    listHtml = unknown("unresolved delivery total unavailable");
   } else if (dlTotal === 0) {
-    listHtml = `<p class="ok">No unresolved dead-lettered deliveries or jobs in the last ${win === "24h" ? "24 hours" : "7 days"}.</p>`;
+    listHtml = `<p class="ok">No unresolved dead-lettered deliveries in the last ${winLabel}.</p>`;
   } else {
-    const tableRows = rows.map(item => {
-      const toWhom = formatActor(item.recipient, {seat: item.seat, fallback: "Unregistered recipient"});
-      const kind = item.subject_kind === "job"
-        ? (JOB_KIND_LABELS[item.job_kind] || "Job")
-        : item.subject_kind === "delivery" ? "Delivery" : "Unknown kind";
-      const since = item.dead_lettered_at
-        ? `${relative(item.dead_lettered_at)} · ${formatUtc(item.dead_lettered_at)}` : "Unknown time";
-      const msgCell = item.message_id
-        ? td(`<button type="button" class="retry comms-action-btn" data-open-message="${escapeHtml(item.message_id)}">Read</button>`)
-        : text(null, "muted");
-      return [
-        text(toWhom),
-        text(kind, item.subject_kind === "job" ? "warn" : ""),
-        text(since),
-        text(causeLabel(item.cause), "bad"),
-        text(nextActorForDeadLetter(item)),
-        msgCell,
-      ];
-    });
     const offset = Number.isInteger(dl.offset) && dl.offset >= 0 ? dl.offset : 0;
     const limit = Number.isInteger(dl.limit) && dl.limit > 0 ? dl.limit : DEFAULT_LIMIT;
     const end = offset + rows.length;
     const pagerParts = [
-      rows.length ? `<span>Showing ${offset + 1}–${end} of ${dlTotal} unresolved${dl.event_set_version ? " (event set pinned)" : ""}</span>` : "",
+      rows.length ? `<span>Showing ${offset + 1}–${end} of ${dlTotal} unresolved deliveries${dl.event_set_version ? " (event set pinned)" : ""}</span>` : "",
       offset > 0 ? `<button type="button" class="retry comms-action-btn" data-dl-offset="${Math.max(0, offset - limit)}">Previous</button>` : "",
       Number.isInteger(dl.next_offset) && dl.next_offset > offset
         ? `<button type="button" class="retry comms-action-btn" data-dl-offset="${dl.next_offset}">Next</button>` : "",
     ].filter(Boolean);
     const pager = pagerParts.length ? `<nav class="pager" aria-label="Unresolved pages">${pagerParts.join(" ")}</nav>` : "";
-    listHtml = table(["To whom", "Kind", "Since", "Why it failed", "Who acts next", "Message"], tableRows, true) + pager;
+    listHtml = renderDeadLetterTable(rows) + pager;
+  }
+
+  let jobsHtml = "";
+  if (dlJobs && dlJobs.availability !== "available") {
+    jobsHtml = `<h3>Unresolved dead-lettered jobs (separate)</h3>${unknown("unresolved job list unavailable")}`;
+  } else if (jobTotal !== null && jobTotal > 0) {
+    jobsHtml = `<h3>Unresolved dead-lettered jobs (${escapeHtml(jobTotal)} in ${escapeHtml(win)}, separate)</h3>${renderDeadLetterTable(jobRows)}`;
   }
 
   const cleanup = dl.excluded_cleanup || {};
@@ -382,7 +423,7 @@ function renderUnresolved(metrics, dl) {
     + '<p><a class="comms-pager-link" data-page-link href="/comms?state=acknowledged&since=7d">View handled (acknowledged)</a> '
     + '<a class="comms-pager-link" data-page-link href="/comms?state=expired&since=7d">View expired</a></p></details>';
 
-  return winBar + summaryHtml + notices.join("") + listHtml + dispositions;
+  return winBar + summaryHtml + notices.join("") + listHtml + jobsHtml + dispositions;
 }
 
 function setChoice(id, value) {
@@ -718,8 +759,12 @@ function renderChips(latest) {
   const out = [];
   if (latest.broken) {
     const win = unresolvedState.since;
-    const total = latest.broken.failure_windows?.[win]?.dead_letters?.total;
-    out.push(chip("#broken", total ?? "?", `unresolved dead letters / ${win}`, total === undefined || total === null || total > 0 ? "warn" : ""));
+    const dTotal = latestUnresolvedDeliveries && Number.isInteger(latestUnresolvedDeliveries.total) ? latestUnresolvedDeliveries.total : null;
+    out.push(chip("#broken", dTotal ?? "?", `unresolved deliveries / ${win}`, dTotal === null || dTotal > 0 ? "warn" : ""));
+    const jTotal = latestUnresolvedJobs && Number.isInteger(latestUnresolvedJobs.total) ? latestUnresolvedJobs.total : null;
+    if (jTotal === null || jTotal > 0) {
+      out.push(chip("#broken", jTotal ?? "?", `unresolved jobs / ${win}`, "warn"));
+    }
   }
   const queued = latest.waiting && deliveryCount(latest.waiting, COUNT_SECTIONS[0].specs[0]);
   if (latest.waiting) {
@@ -1066,22 +1111,34 @@ const DELIVERIES_PANEL = {
 const UNRESOLVED_PANEL = {
   id: "broken",
   label: "Unresolved deliveries",
-  urls: [METRICS_URL, deadLettersUrl()],
-  sourceLabels: ["Failure windows", "Unresolved dead letters"],
+  urls: unresolvedUrls(),
+  sourceLabels: ["Failure windows", "Unresolved deliveries", "Unresolved jobs"],
   render: renderUnresolved,
-  onData: ([, dl]) => {
-    if (!dl || dl.availability !== "available") return;
-    if (dl.coverage?.reason === "event_set_changed") {
+  onData: ([, dl, dlJobs]) => {
+    if (dl?.availability === "available" && dl.coverage?.reason === "event_set_changed") {
       unresolvedState = {...unresolvedState, offset: 0, until: null, version: null, driftNotice: true};
-      UNRESOLVED_PANEL.urls = [METRICS_URL, deadLettersUrl()];
-      runner.retryPanel("broken");
+      UNRESOLVED_PANEL.urls = unresolvedUrls();
+      unresolvedReloadPending = true;
+      schedulePendingUnresolvedReload();
       return;
     }
-    if (unresolvedState.offset === 0) {
+    if (!deadLetterMatchesState(dl, true) || (dlJobs && !deadLetterMatchesState(dlJobs, false))) {
+      unresolvedReloadPending = true;
+      schedulePendingUnresolvedReload();
+      return;
+    }
+    unresolvedReloadPending = false;
+    latestUnresolvedDeliveries = dl?.availability === "available" ? dl : null;
+    latestUnresolvedJobs = dlJobs?.availability === "available" ? dlJobs : null;
+    if (dl?.availability === "available" && unresolvedState.offset === 0) {
       unresolvedState.until = dl.observed_at || dl.window?.until || null;
       unresolvedState.version = dl.event_set_version || null;
       unresolvedState.driftNotice = false;
     }
+  },
+  onError: () => {
+    latestUnresolvedDeliveries = latestUnresolvedJobs = null;
+    schedulePendingUnresolvedReload();
   },
 };
 
@@ -1091,7 +1148,9 @@ function reloadUnresolved(next) {
     unresolvedState.until = null;
     unresolvedState.version = null;
   }
-  UNRESOLVED_PANEL.urls = [METRICS_URL, deadLettersUrl()];
+  latestUnresolvedDeliveries = latestUnresolvedJobs = null;
+  UNRESOLVED_PANEL.urls = unresolvedUrls();
+  unresolvedReloadPending = true;
   runner.retryPanel("broken");
 }
 

@@ -169,7 +169,7 @@ function observedAgents(host) {
 }
 
 function projectOf(task) {
-  return task && (task.project || task.repo) ? (task.project || task.repo) : null;
+  return task && typeof task.project === "string" && task.project ? task.project : null;
 }
 
 function renderWorkers(fleet, active, snapshotState, prs = currentPrs()) {
@@ -184,6 +184,7 @@ function renderWorkers(fleet, active, snapshotState, prs = currentPrs()) {
   let freshLiveTotal = 0;
   let freshLiveDispatched = 0;
   let freshLiveDrivers = 0;
+  let freshLiveOther = 0;
   const unmapped = Array.isArray(fleet.unmapped_workers) ? fleet.unmapped_workers : [];
   for (const host of [...fleet.hosts, {host_id: "unattributed", workers: unmapped}]) {
     const server = host.host_id === "unattributed" ? "Unknown" : host.host_id;
@@ -218,7 +219,8 @@ function renderWorkers(fleet, active, snapshotState, prs = currentPrs()) {
         freshReporters += 1;
         freshLiveTotal += liveHere;
         freshLiveDispatched += workers.filter(w => w.state === "live" && w.source === "delegate").length;
-        freshLiveDrivers += workers.filter(w => w.state === "live" && w.source !== "delegate").length;
+        freshLiveDrivers += workers.filter(w => w.state === "live" && w.source !== "delegate" && w.kind === "driver").length;
+        freshLiveOther += workers.filter(w => w.state === "live" && w.source !== "delegate" && w.kind !== "driver").length;
       }
       summaries.push([text(server), text(count, "num"), text(label, tone)]);
     }
@@ -245,10 +247,15 @@ function renderWorkers(fleet, active, snapshotState, prs = currentPrs()) {
   } else {
     const noun = freshLiveTotal === 1 ? "agent" : "agents";
     const srvNoun = freshReporters === 1 ? "reporting server" : "reporting servers";
-    const split = freshLiveDrivers > 0 && freshLiveDispatched > 0
-      ? ` (${freshLiveDispatched} dispatched, ${freshLiveDrivers} ${freshLiveDrivers === 1 ? "driver" : "drivers"})` : "";
+    const splitParts = [];
+    if (freshLiveDispatched > 0) splitParts.push(`${freshLiveDispatched} dispatched`);
+    if (freshLiveDrivers > 0) splitParts.push(`${freshLiveDrivers} ${freshLiveDrivers === 1 ? "driver" : "drivers"}`);
+    if (freshLiveOther > 0) splitParts.push(`${freshLiveOther} other`);
+    const split = splitParts.length > 1 ? ` (${splitParts.join(", ")})` : "";
     const base = freshLiveTotal === 0 && freshReporters > 0
-      ? `No agents working right now across ${freshReporters} ${srvNoun}.`
+      ? (missingServers.length
+        ? `0 agents on ${freshReporters} ${srvNoun} (total unknown while a report is missing).`
+        : `No agents working right now across ${freshReporters} ${srvNoun}.`)
       : freshReporters > 0
         ? `${freshLiveTotal} ${noun} working now${split} across ${freshReporters} ${srvNoun}.`
         : "No reporting server has a fresh worker count yet.";
@@ -260,7 +267,9 @@ function renderWorkers(fleet, active, snapshotState, prs = currentPrs()) {
   }
   const workersBody = rows.length
     ? table(["Task or seat", "Doing", "Project", "Agent", "Model", "Account", "Running", "Server", "PR"], rows, true)
-    : '<p class="muted">No agents working right now.</p>';
+    : (snapshotState === "fresh" && freshReporters > 0 && missingServers.length === 0)
+      ? '<p class="muted">No agents working right now.</p>'
+      : '<p class="muted">Working agent count is unknown until all reporting servers answer cleanly.</p>';
   return leadParts.join("")
     + workersBody
     + '<h3>Server reporting</h3>'

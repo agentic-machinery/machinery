@@ -1128,15 +1128,30 @@ def get_delegate_task_detail(
     }, False
 
 
+def _allowed_project_labels(
+    catalog: Callable[[], dict[str, FleetRepo]],
+    projects: config.MonitorProjects,
+) -> frozenset[str]:
+    return frozenset(
+        label
+        for repo in catalog().values()
+        if (label := _project_display_name(repo.local_name, catalog, projects)) is not None
+    )
+
+
 def _recent_public_row(
     match: _TaskMatch,
     claimed_repo: str | None,
     catalog: Callable[[], dict[str, FleetRepo]],
+    projects: config.MonitorProjects,
 ) -> dict[str, Any]:
     row = _public_task_metadata(_task_summary_row(*match))
+    # Keep private/hidden repository local names out of /api/delegate/recent;
+    # emit only the safe Monitor project display label (or None when hidden/unknown).
     repo_name = _registered_repo_name(claimed_repo, catalog)
-    if repo_name is not None:
-        row["repo"] = repo_name
+    project_name = _project_display_name(repo_name, catalog, projects)
+    if project_name is not None:
+        row["project"] = project_name
     return row
 
 
@@ -1147,6 +1162,7 @@ def recent_finished_tasks(*, ctx: MonitorContext | None = None, limit: int = REC
     raw_matches: list[tuple[_TaskMatch, str | None]] = []
     _delegate_task_rows(None, ctx=ctx, raw_matches=raw_matches)
     catalog = cache(_fleet_catalog)
+    projects = config.monitor_projects()
     epoch_min = datetime.min.replace(tzinfo=UTC)
     finished = [item for item in raw_matches if item[0][1] in RELEASED_TASK_STATUSES]
     top_finished = heapq.nlargest(
@@ -1166,10 +1182,10 @@ def recent_finished_tasks(*, ctx: MonitorContext | None = None, limit: int = REC
     )
     return {
         "total": len(finished),
-        "tasks": [_recent_public_row(match, claimed, catalog) for match, claimed in top_finished],
+        "tasks": [_recent_public_row(match, claimed, catalog, projects) for match, claimed in top_finished],
         "needs_attention": {
             "total": len(attention),
-            "tasks": [_recent_public_row(match, claimed, catalog) for match, claimed in top_attention],
+            "tasks": [_recent_public_row(match, claimed, catalog, projects) for match, claimed in top_attention],
         },
     }
 
@@ -1275,6 +1291,15 @@ def _panel_task(
         account = CODEX_ACCOUNT_ALIASES.get(account, account)
     repo_name = _registered_repo_name(row.get("repo"), catalog)
     resolved_projects = projects if projects is not None else config.monitor_projects()
+    if repo_name is not None:
+        project_name = _project_display_name(repo_name, catalog, resolved_projects)
+    else:
+        raw_project = row.get("project")
+        project_name = (
+            raw_project
+            if isinstance(raw_project, str) and raw_project in _allowed_project_labels(catalog, resolved_projects)
+            else None
+        )
     out.update({
         "task_id": panel_values.task_reference(row.get("task_id")),
         "agent": panel_values.choice(row.get("agent"), panel_values.AGENTS, "unknown"),
@@ -1289,7 +1314,7 @@ def _panel_task(
             "implementer", "reviewer", "quality", "researcher", "orchestrator", "author", "driver", "recon",
         }),
         "repo": repo_name,
-        "project": _project_display_name(repo_name, catalog, resolved_projects),
+        "project": project_name,
         "reason_code": "task_failed" if row.get("error") else None,
     })
     pr = row.get("delivery_pr")
