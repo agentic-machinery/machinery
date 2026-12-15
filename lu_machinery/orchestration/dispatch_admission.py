@@ -7,9 +7,8 @@ dispatch`` and ``scripts.fleet.capacity_pick`` both call :func:`evaluate`, so
 the admission line an operator reads is the decision dispatch makes.
 
 A write-capable dispatch (``workspace-write``, ``danger``) is admitted only when
-every check passes. A dispatch of any other mode (read-only) gets only the
-release pause and the shared pool check (#2107): a burst of read-only workers
-fills the same memory pool.
+every check passes. Local read-only workers share the CPU limit (#2771) and
+memory pool (#2107), along with release and applicable meter holds.
 
 * **Live write workers below the cap.** A worker is live when its record says
   ``spawning``/``running``, its mode is write-capable and its pid is alive. A
@@ -112,10 +111,10 @@ fills the same memory pool.
   An inactive or missing slice omits that clause. The floor and the caps
   above do not change.
 
-Without ``/proc`` (macOS) memory and CPU are ``unknown`` and only the cap is
-enforced; the admission line says so. Thresholds default to the constants in
-``scripts/config.py`` and are overridden by the environment variable of the
-same name.
+Without ``/proc`` (macOS) memory and CPU are ``unknown``. Write admission skips
+unknown host readings. Local read-only work defers until load can be measured.
+Both use ``max_load_per_cpu`` from admission_limits.json, overridable with
+:data:`ENV_MAX_LOAD_PER_CPU`.
 
 The check alone is a snapshot, so dispatch runs it again under
 :func:`admission_lock` and publishes an admission hold before releasing the
@@ -450,6 +449,11 @@ class Thresholds:
         return {key: float(value) for key, value in self.worker_mem_reserve_matrix_gib}
 
 
+class LoadDefer(StrEnum):
+    ABOVE_LIMIT = "above_limit"
+    UNAVAILABLE = "unavailable"
+
+
 class MeterDefer(StrEnum):
     CAP = "cap"
     CADENCE = "cadence"
@@ -621,6 +625,7 @@ class AdmissionDecision:
     # The incoming worker's reserve basis: measured class peaks (#2311); ``None`` means the configured matrix.
     pool_reserve_basis: str | None = None
     write_scaler: dict[str, Any] | None = None
+    load_defer: LoadDefer | None = None
 
     @property
     def live_write_workers(self) -> int:
@@ -680,9 +685,14 @@ class AdmissionDecision:
         """Measured value against threshold for every check, in one clause list."""
         if self.release_pause_refused and (self.thresholds is None or self.probe is None):
             return "; ".join(self.failures) or "release pause active"
-        if self.thresholds is None or self.probe is None:
-            # A non-write mode is checked against the shared pool only (#2107).
-            parts = [f"mode {self.mode}: shared pool check only, live workers {len(self.live_worker_ids)} of every mode"]
+        if self.thresholds is None or self.probe is None or self.mode not in WRITE_CAPABLE_MODES:
+            parts = [f"mode {self.mode}: live workers {len(self.live_worker_ids)} of every mode"]
+            if self.probe is not None and self.thresholds is not None:
+                load = self.probe.load_per_cpu
+                parts.append(
+                    f"load {load:.2f} per CPU (limit {self.thresholds.max_load_per_cpu:g})"
+                    if load is not None else "load per CPU unavailable"
+                )
             if self.pool is not None:
                 parts.append(self.pool.clause())
             if (commitment := self.pool_commitment_clause()) is not None:
@@ -763,6 +773,8 @@ class AdmissionDecision:
                 f"dispatch admission deferred for a {self.mode} worker: {details}. "
                 "Retry when the subscription meter has room. --force-admission cannot override meter limits."
             )
+        if self.load_defer is not None:
+            return f"dispatch admission deferred for a {self.mode} worker: {details}."
         if self.orchestrator_cap_refused:
             return (
                 f"dispatch admission refused for a {self.mode} worker: {details}. "
@@ -822,11 +834,14 @@ class AdmissionDecision:
             "orchestrator_cap_refused": self.orchestrator_cap_refused,
             "release_pause_refused": self.release_pause_refused,
             "mem_available_gib": round(mem, 2) if mem is not None else None,
-            "min_mem_available_gib": limits.min_mem_available_gib if limits else None,
+            "min_mem_available_gib": (
+                limits.min_mem_available_gib if limits and self.mode in WRITE_CAPABLE_MODES else None
+            ),
             "load1": probe.load1 if probe else None,
             "cpu_count": probe.cpu_count if probe else None,
             "load_per_cpu": round(load, 3) if load is not None else None,
             "max_load_per_cpu": limits.max_load_per_cpu if limits else None,
+            "load_defer": str(self.load_defer) if self.load_defer is not None else None,
             # /proc/stat counters are cumulative; compare two records' deltas
             # to calculate steal share over their interval.
             "cpu_steal_ticks": probe.cpu_steal_ticks if probe else None,
@@ -3655,6 +3670,26 @@ def scan_task_records(
     )
 
 
+def _read_only_load(limits: Thresholds) -> tuple[HostProbe, LoadDefer | None, str]:
+    """Use the write load limit without imposing the write memory floor on readers."""
+    probe = probe_host()
+    load = probe.load_per_cpu
+    if load is None or not math.isfinite(load) or load < 0 or (probe.cpu_count or 0) <= 0:
+        # A non-finite sample would also prevent persisting the refusal as JSON.
+        probe = replace(probe, load1=None)
+        reason = LoadDefer.UNAVAILABLE
+        detail = "load per CPU unavailable (need a valid 1-minute load and CPU count)"
+    elif load > limits.max_load_per_cpu:
+        reason = LoadDefer.ABOVE_LIMIT
+        detail = f"load {load:g} per CPU exceeds the limit of {limits.max_load_per_cpu:g}"
+    else:
+        return probe, None, ""
+    return probe, reason, (
+        f"load_defer={reason}: {detail}. Retry when 1-minute load per CPU is at or below "
+        f"{limits.max_load_per_cpu:g} ({ENV_MAX_LOAD_PER_CPU})"
+    )
+
+
 def host_failures(probe: HostProbe, limits: Thresholds) -> list[str]:
     """The memory-floor and load-limit failures for ``probe``; an unknown value never fails."""
     failures: list[str] = []
@@ -4176,10 +4211,9 @@ def evaluate(
     admits an orchestrator turn, which takes no write slot: the host and per-meter
     write-worker caps do not apply to it, while every host, pool, test-slot, disk
     and meter budget, rate-limit and cadence check still does (DRIVERS-1122).
-    A non-write mode (read-only) gets only the release pause, the release hold, the
-    shared pool check (#2107) and, on a ``READ_ONLY_CONSERVE_METERS`` meter, its pool's drain-plan
-    closure (``conserve``, #2439);
-    its decision carries no host probe. Every mode is held by an
+    A local non-write mode (read-only) also needs a measurable load within the CPU
+    limit (#2771), shared pool headroom (#2107) and, on a ``READ_ONLY_CONSERVE_METERS``
+    meter, an open drain plan (#2439). Every mode is held by an
     active release hold (:func:`release_hold_refusal`, #2132) unless its process names the
     hold's nonce in ``LU_RELEASE_HOLD_NONCE``.
     ``update_write_limit=True`` samples the configured scaler for local write workers.
@@ -4233,6 +4267,9 @@ def evaluate(
     # One reserve snapshot per decision (#2311): every pool consumer below reads the same measured reserves.
     pool_limits, reserve_basis = measured_class_reserves(limits, tasks_dir, now=clock)
     if not writer:
+        probe, load_defer, load_failure = _read_only_load(limits)
+        if load_defer is not None:
+            failures.append(load_failure)
         meter_check = _read_only_meter_check(
             meter, meter_budget, meter_budget_error, clock, limits, scan, agent=agent,
         )
@@ -4256,6 +4293,8 @@ def evaluate(
             mode=mode,
             admitted=not failures,
             thresholds=limits,
+            probe=probe,
+            load_defer=load_defer,
             live_task_ids=scan.live_task_ids,
             dead_task_ids=tuple(task_id for task_id, _path, _state in dead_ids),
             swept_task_ids=tuple(swept_ids),
@@ -4432,8 +4471,8 @@ def read_only_routes_admission(
     """``(refusal, status)``: whether read-only workers of ``agents`` can all be admitted together now.
 
     Report-only (admission-reserve-fix, release-cut preflight): it neither sweeps, records HWM state nor writes
-    anything. A release pause or an active release hold refuses, as the routes' own admission would; so does a
-    shared pool that cannot fit every route's read-only reserve at once. A skipped or unmeasured pool refuses
+    anything. A release pause, active release hold or load deferral refuses, as the routes' own admission would.
+    So does a shared pool that cannot fit every route's read-only reserve at once. A skipped or unmeasured pool refuses
     nothing (``status`` says why) and the routes' own admission still decides.
     """
     limits = thresholds or load_thresholds()
@@ -4443,6 +4482,9 @@ def read_only_routes_admission(
         return pause, "release pause active"
     if (hold := release_hold_refusal(tasks_dir, limits, now=clock.timestamp(), holder_nonce=None)) is not None:
         return hold, "release hold active"
+    _, load_defer, load_failure = _read_only_load(limits)
+    if load_defer is not None:
+        return load_failure, load_failure
     limits, _basis = measured_class_reserves(limits, tasks_dir, now=clock)
     reserves = [worker_reserve_for("read-only", agent, limits) for agent in agent_list]
     total = sum(gib for _class, gib in reserves)

@@ -1,4 +1,4 @@
-"""Host admission for write-capable dispatches (#8645 part A).
+"""Host admission for local dispatches (#8645, #2771).
 
 Every record lives under tmp_path; memory and load come from a monkeypatched
 probe, never from allocating memory or generating load.
@@ -1213,6 +1213,7 @@ def test_low_mem_available_is_refused(tmp_path, probe):
     assert not decision.admitted
     [failure] = decision.failures
     assert failure == ("MemAvailable 2.5 GiB is below the floor of 3.5 GiB (DISPATCH_MIN_MEM_AVAILABLE_GIB=3.5)")
+    assert decision.to_record()["min_mem_available_gib"] == _LIMITS.min_mem_available_gib
 
 
 def test_high_load_per_cpu_is_refused(tmp_path, probe):
@@ -1250,12 +1251,45 @@ def test_every_failed_check_is_named_in_one_refusal_line(tmp_path, probe):
         assert name in line
 
 
-def test_read_only_mode_skips_host_checks(tmp_path, monkeypatch):
-    monkeypatch.setattr(adm, "probe_host", lambda *_a, **_k: pytest.fail("read-only must not probe the host"))
+@pytest.mark.parametrize("mode", ["read-only", "research"])
+def test_read_only_admission_ignores_load(tmp_path, probe, mode):
+    """Every local non-write mode must defer above the configured limit, even with pool headroom."""
+    tasks = tmp_path / "tasks"
+    limits = replace(_LIMITS, max_live_write_workers=0)
+    probe["probe"] = adm.HostProbe(mem_available_bytes=1, load1=14.0, cpu_count=8, proc_available=True)
+    busy = adm.evaluate(mode, tasks, thresholds=limits)
+    assert not busy.admitted
+    assert busy.to_record()["load_defer"] == "above_limit"
+    # Monitor compares the two memory fields to attribute a refusal, even for an override.
+    assert busy.to_record()["min_mem_available_gib"] is None
+    assert busy.to_record(force_reason="override")["min_mem_available_gib"] is None
+    assert "load 1.75 per CPU" in busy.refusal_line()
+    assert "Retry" in busy.refusal_line() and "1.5" in busy.refusal_line()
+    assert "MemAvailable" not in busy.refusal_line()
+    refusal, _ = adm.read_only_routes_admission(tasks, ["codex", "claude"], thresholds=limits)
+    assert refusal and "load 1.75 per CPU" in refusal
 
-    decision = adm.evaluate("read-only", tmp_path / "tasks", thresholds=_LIMITS)
+    # Neither the write cap nor its memory floor holds a reader when load recovers.
+    for load1 in (12.0, 10.0):
+        probe["probe"] = replace(probe["probe"], load1=load1)
+        allowed = adm.evaluate(mode, tasks, thresholds=limits)
+        assert allowed.admitted and allowed.to_record()["load_defer"] is None
+        assert allowed.to_record()["min_mem_available_gib"] is None
+        assert allowed.to_record()["load_per_cpu"] == load1 / 8
+        assert "live write workers" not in allowed.summary() and "MemAvailable" not in allowed.summary()
 
-    assert decision.admitted and decision.probe is None
+
+@pytest.mark.parametrize(("load1", "cpus"), [(None, 8), (1.0, None), (1.0, 0), (math.nan, 8), (math.inf, 8), (-1.0, 8)])
+def test_read_only_admission_fails_closed_on_unavailable_load(tmp_path, probe, load1, cpus):
+    """An unreadable sample or missing denominator must not admit readers or break the refusal record."""
+    probe["probe"] = replace(_healthy_probe(), load1=load1, cpu_count=cpus)
+    decision = adm.evaluate("read-only", tmp_path, thresholds=_LIMITS)
+    assert not decision.admitted
+    assert "load per CPU unavailable" in decision.refusal_line()
+    assert "Retry" in decision.refusal_line()
+    record = decision.to_record()
+    assert record["load_defer"] == "unavailable" and record["load_per_cpu"] is None
+    json.dumps(record, allow_nan=False)
 
 
 def test_without_proc_memory_and_cpu_are_unknown_and_only_the_cap_applies(tmp_path, monkeypatch):

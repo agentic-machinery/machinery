@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import re
 import shutil
 import subprocess
@@ -85,6 +86,8 @@ def test_installed_dispatch_from_linked_product_worktree_stays_installed(tmp_pat
         "TMPDIR": str(tmp_path),
         "LANG": "C.UTF-8",
         "PYTHONVERBOSE": "1",
+        "PYTEST_CURRENT_TEST": os.environ["PYTEST_CURRENT_TEST"],
+        "LU_TEST_DISPATCH_HEALTHY_HOST": os.environ["LU_TEST_DISPATCH_HEALTHY_HOST"],
         "LEARN_UKRAINIAN_PYTHON": str(python),
         "LEARN_UKRAINIAN_PRIMARY_REPO_ROOT": str(primary),
         "LU_STATE_ROOT": str(tmp_path),
