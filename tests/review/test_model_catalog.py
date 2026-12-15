@@ -1314,11 +1314,7 @@ def assert_frozen_surfaces(actual, *, surfaces):
             # #2608: the native read-only boundary exposes the installed browser package.
             for candidate in ("openai_frontier", "openai_frontier_b", "claude-opus-5-5", "claude-sonnet-5-5"):
                 expected["review_candidates"][candidate]["capabilities"].append("browser")
-            # #2356 (operator 2026-12-09): Neon reviews only Ukrainian until the Gemini pool reset
-            # (2026-12-12T21:51Z); the restore removes this overlay with the catalog line.
-            expected["review_candidates"]["gemini-4-neon-high"]["review_profiles"] = ["ukrainian"]
-            # #2356 AC-04: the pause covers AGY account a only; Neon reviews code and infra on a second seat pinned
-            # to AGY account b, beside the account a seat in every ladder's first rung.
+            # #2356 AC-04 adds a second pinned code and infra reviewer to each first rung.
             expected["review_candidates"]["gemini-4-neon-high-b"] = {
                 "review_profiles": ["code", "infra"], "capabilities": ["code_review"], "route": "agy",
                 "transport": "agy", "model_id": "gemini-4-neon",

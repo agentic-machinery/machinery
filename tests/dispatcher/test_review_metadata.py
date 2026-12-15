@@ -17,7 +17,7 @@ from lu_machinery.review import record_cf_verdict as cf
 from lu_machinery.review.subject_seat import classify_owned_path
 from tests.helpers import current_sol
 from tests.helpers.product_tree import configured_roots  # noqa: F401
-from tests.review.conftest import neon_code_review_on  # noqa: F401  (Neon's code/infra review outside the #2356 pause)
+from tests.review.conftest import neon_code_review_on  # noqa: F401  (single-seat rotation for frozen receipts)
 
 CURRENT_SOL = current_sol()
 
@@ -557,7 +557,7 @@ def test_medium_pr_refuses_unqualified_agy_account_before_launch(dispatch, monke
     monkeypatch.setattr(cf, "collect_branch_review_facts", lambda **_: facts)
     monkeypatch.setattr(checks, "check_branch_author_families", BRANCH_AUTHOR_FAMILIES)
     model = "gemini-4-neon-high"
-    # Keep account a ineligible even after the temporary catalog pause ends.
+    # Make the default route ineligible independently of the shipped profile set.
     seat = cf.REVIEW_CANDIDATES[model]
     monkeypatch.setitem(cf.REVIEW_CANDIDATES, model, replace(seat, review_profiles=frozenset({"ukrainian"})))
     dispatch("--mode", "read-only", "--repo", "public", "--pr", "42", "--risk", "medium",

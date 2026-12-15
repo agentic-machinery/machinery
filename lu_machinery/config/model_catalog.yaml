@@ -1777,11 +1777,7 @@ seats:
     routes:
       native:
         legacy_name: gemini-4-neon-high
-        # #2356 (operator 2026-12-09): code and infra review paused to keep the Gemini pool for Neon-only
-        # coding; Ukrainian review and authoring are unchanged. Restore [code, infra, ukrainian] after the
-        # Gemini pool reset at 2026-12-12T21:51Z. The AGY endpoint switch stays on: it also carries
-        # Neon's Ukrainian review and the AGY Opus/Sonnet fallbacks.
-        review_profiles: [ukrainian]
+        review_profiles: [code, infra, ukrainian]
         capabilities: [code_review]
         health_keys: [agy, gemini]
         route: agy
@@ -1790,10 +1786,8 @@ seats:
         invocation: .venv/bin/python -m lu_machinery.dispatch dispatch --agent agy --model {wire_id} --effort high
       native_b:
         legacy_name: gemini-4-neon-high-b
-        # #2356 AC-04 (claude-cto 2026-12-10): the pause above protects AGY account a's Gemini pool only. Account b
-        # has its own pool, so this route reviews code and infra pinned to it: the invocation names
-        # --agy-account b and the resolver reads that account's own agy:gemini:b row for capacity and health,
-        # never account a's meter or its flat agy/gemini health aliases (so no health_keys here).
+        # The pinned route uses its own capacity and health. Do not inherit the
+        # default route's health aliases.
         review_profiles: [code, infra]
         capabilities: [code_review]
         route: agy

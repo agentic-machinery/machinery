@@ -53,11 +53,9 @@ def _replace_review_candidate(monkeypatch: pytest.MonkeyPatch, seat) -> None:
 
 @pytest.fixture
 def neon_code_review_on(monkeypatch: pytest.MonkeyPatch) -> None:
-    """The resolver with Neon's one pre-#2356 review seat: account a's code and infra profiles, no account b seat.
+    """Keep the original single-seat rotation and frozen receipts independent of live routing.
 
-    The catalog pauses account a's code and infra review until the Gemini pool reset (2026-12-12T21:51Z) and adds a
-    second Neon seat pinned to AGY account b for code and infra (#2356 AC-04). Both are pinned back here, so the
-    frozen receipts and the four-peer rotation tests keep their meaning while the pause is on and after it is lifted.
+    Give the unpinned seat both review profiles and remove the second seat from every ladder.
     """
     from dataclasses import replace
 
