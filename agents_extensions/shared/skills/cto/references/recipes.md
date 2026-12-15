@@ -50,7 +50,9 @@ diff or checks, an issue's comments). Every route is on the loopback Monitor
 | Firing alerts | `/api/ops/v1/alerts` |
 | Failures by stage and code | `/api/telemetry/v1/errors?hours=6` |
 | Lane activity | `/api/journal?since=24h&limit=100` |
-| A stream's pick list | `/api/work/v1/next?stream=<stream>` |
+| Stream membership and pending links | `/api/issues/streams`, checked against native GitHub issue parents and linked PRs |
+| Project goals and blockers | `/projects` |
+| Dispatch and idle-settle exceptions | `"$LEARN_UKRAINIAN_PYTHON" -I -m lu_machinery.fleet_comms fleet progress` |
 
 ## Journal and owner promises
 

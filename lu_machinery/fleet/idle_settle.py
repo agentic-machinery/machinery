@@ -24,6 +24,7 @@ import argparse
 import json
 import math
 import os
+import stat
 import sys
 import uuid
 from dataclasses import asdict, dataclass, field
@@ -35,7 +36,6 @@ if __package__ in (None, ""):  # run as a file: put the repository root on sys.p
     sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 from lu_machinery import state_paths
 from lu_machinery.common import json_depth
-from lu_machinery.common.jsonl import jsonl_lines
 from lu_machinery.common.repo_root import state_root
 from lu_machinery.fleet import credit_lane
 
@@ -704,24 +704,40 @@ def format_reminder(decision: SettleDecision, snapshot: EligibilitySnapshot) -> 
 
 
 def load_events(path: Path) -> list[dict[str, Any]]:
-    if not path.is_file():
-        return []
-    events: list[dict[str, Any]] = []
+    return load_events_with_reason(path)[0]
+
+
+def load_events_with_reason(path: Path) -> tuple[list[dict[str, Any]], str | None]:
+    """Keep readable events, distinguishing an empty log from incomplete evidence."""
     try:
-        raw = path.read_text(encoding="utf-8")
+        if not stat.S_ISREG(path.stat().st_mode):
+            return [], "unreadable"
+        raw = path.read_bytes()
+    except FileNotFoundError:
+        return [], "missing"
     except OSError:
-        return []
-    for line in jsonl_lines(raw):
-        text = line.strip()
-        if not text:
+        return [], "unreadable"
+    events: list[dict[str, Any]] = []
+    reason = None
+    for line in raw.split(b"\n"):
+        if not line.strip():
             continue
         try:
-            payload = json_depth.loads(text, max_depth=512)
-        except json.JSONDecodeError:
+            payload = json_depth.loads(line.decode("utf-8"), max_depth=512)
+            if not isinstance(payload, dict):
+                reason = "malformed"
+                continue
+            seconds = payload.get("opportunity_seconds_since_prev", 0)
+            if isinstance(seconds, bool) or not math.isfinite(float(seconds)):
+                reason = "malformed"
+                continue
+        except (ValueError, TypeError, RecursionError, OverflowError):
+            reason = "malformed"
             continue
-        if isinstance(payload, dict):
-            events.append(payload)
-    return events
+        if not isinstance(payload.get("outcome"), str) or not payload["outcome"]:
+            reason = "malformed"
+        events.append(payload)
+    return events, reason
 
 
 def events_since(events: list[dict[str, Any]], since: datetime | None) -> list[dict[str, Any]]:

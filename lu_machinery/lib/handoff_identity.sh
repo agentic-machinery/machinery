@@ -23,14 +23,14 @@
 
 _HANDOFF_IDENTITY_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 
-# Bound launches use the same validated readers as the Work API. The
+# Bound launches use the validated stream registry and alias readers. The
 # standalone selector utilities also run before a runtime has been bound,
 # from an unpacked tree or with an explicit fixture registry.
 _launcher_has_runtime() {
   [ -n "${LU_PYTHON:-}${LU_CONFIG_DIR:-}${LU_HOST_CONTEXT:-}${LC_DURABLE_HELPER_ROOT:-}" ]
 }
 
-# Read the same compatibility map used by /api/work/v1/next. Print
+# Read the launcher stream alias map. Print
 # "<stream-key><TAB><lane>" and return 0 on a hit; return 1 for a selector that
 # is not in the map (callers fall through to registry-key resolution); return 2
 # when the map is missing or malformed so callers fail closed instead of

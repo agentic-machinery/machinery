@@ -1623,7 +1623,7 @@ launcher_bind_drive_epic() {
   # The CTO seat holds the epics lease, but its state lane is cto and its entry
   # point is the cto skill, not drive-epic (#12496).
   local state_lane="$LC_EPIC" entry_skill=drive-epic
-  local work_clause=' Consult the Work API projection (http://127.0.0.1:8765/api/work/v1/projection) for orientation and treat grok-bot QA-observer issues as a queue input — the skill covers both.'
+  local work_clause=' Check stream membership, Monitor projects and milestones, and GitHub issues and PRs. Include grok-bot QA-observer issues as a queue input.'
   if [ "${0##*/}" = start-claude-cto.sh ] || [ "${LC_CODEX_CTO:-0}" = 1 ]; then
     state_lane=cto entry_skill=cto work_clause=''
   fi
