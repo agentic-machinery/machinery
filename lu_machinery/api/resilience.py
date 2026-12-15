@@ -27,6 +27,7 @@ logger = logging.getLogger(__name__)
 
 DEFAULT_REQUEST_TIMEOUT_S = 10.0
 DEFAULT_MAX_CONCURRENCY = 16
+SNAPSHOT_DEFAULT_MAX_CONCURRENCY = 64
 DEFAULT_SLOW_REQUEST_MS = 500.0
 DEFAULT_SLOW_SQL_MS = 500.0
 _MAX_EVENTS = 50
@@ -56,8 +57,8 @@ def request_timeout_s() -> float:
     return max(0.1, _env_float("API_REQUEST_TIMEOUT_S", DEFAULT_REQUEST_TIMEOUT_S))
 
 
-def max_concurrency() -> int:
-    return max(1, _env_int("API_MAX_CONCURRENCY", DEFAULT_MAX_CONCURRENCY))
+def max_concurrency(*, default: int = DEFAULT_MAX_CONCURRENCY) -> int:
+    return max(1, _env_int("API_MAX_CONCURRENCY", default))
 
 
 def slow_request_ms() -> float:
@@ -294,7 +295,12 @@ async def resilience_middleware(request: Request, call_next):
     """Bound request concurrency and convert wedged handlers into 504s."""
     if request.method == "GET" and request.url.path in _LIMITER_EXEMPT_PATHS:
         return await call_next(request)
-    limit = max_concurrency()
+    default_limit = (
+        SNAPSHOT_DEFAULT_MAX_CONCURRENCY
+        if getattr(request.app.state, "snapshot_mode", "legacy") == "snapshot"
+        else DEFAULT_MAX_CONCURRENCY
+    )
+    limit = max_concurrency(default=default_limit)
     if not _limiter.try_acquire(limit):
         return JSONResponse(
             status_code=503,

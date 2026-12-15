@@ -1,0 +1,493 @@
+"""Tests for the SQLite WAL Monitor snapshot store, dynamic aging, load, and failure modes."""
+
+from __future__ import annotations
+
+import concurrent.futures
+import json
+import sqlite3
+import threading
+import time
+from datetime import UTC, datetime, timedelta
+from pathlib import Path
+from typing import Any
+
+import pytest
+from fastapi.testclient import TestClient
+
+from lu_machinery.api import snapshot_store
+from lu_machinery.api.main import create_app
+from lu_machinery.api.monitor_context import fixture_context
+from lu_machinery.api.observer_presence import ObserverPresence
+from lu_machinery.api.project_state_store import StoredReport
+from lu_machinery.api.snapshot_store import (
+    ROUTING_BUDGET_MAX_AGE_S,
+    SNAPSHOT_COLLECTOR_ENV,
+    SNAPSHOT_MODE_ENV,
+    SNAPSHOT_SCHEMA_VERSION,
+    SNAPSHOT_SPECS_BY_KEY,
+    SnapshotStoreReader,
+    SnapshotStoreWriteError,
+    SnapshotStoreWriter,
+    load_pushed_presence,
+    load_pushed_reports,
+    mirror_pushed_presence,
+    mirror_pushed_reports,
+    resolve_collector_launch_mode,
+    resolve_snapshot_mode,
+    snapshot_db_path,
+)
+
+
+def _snapshot_client(ctx: Any) -> TestClient:
+    app = create_app(ctx, snapshot_mode="snapshot", collector_mode="external")
+    return TestClient(app, base_url="http://127.0.0.1:8765", client=("127.0.0.1", 50000))
+
+
+def test_mode_resolution_fails_closed_on_invalid_values(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Defect class: silent fallback on invalid mode or collector configuration."""
+    ctx = fixture_context(tmp_path)
+    monkeypatch.delenv(SNAPSHOT_MODE_ENV, raising=False)
+    monkeypatch.delenv(SNAPSHOT_COLLECTOR_ENV, raising=False)
+    assert resolve_snapshot_mode(ctx) == "legacy"
+
+    monkeypatch.setenv(SNAPSHOT_MODE_ENV, "invalid-mode")
+    with pytest.raises(ValueError, match=SNAPSHOT_MODE_ENV):
+        resolve_snapshot_mode(ctx)
+
+    monkeypatch.setenv(SNAPSHOT_MODE_ENV, "snapshot")
+    assert resolve_snapshot_mode(ctx) == "snapshot"
+
+    monkeypatch.setenv(SNAPSHOT_COLLECTOR_ENV, "off")
+    with pytest.raises(ValueError, match=SNAPSHOT_COLLECTOR_ENV):
+        resolve_collector_launch_mode("snapshot")
+
+    monkeypatch.setenv(SNAPSHOT_COLLECTOR_ENV, "bogus")
+    with pytest.raises(ValueError, match=SNAPSHOT_COLLECTOR_ENV):
+        resolve_collector_launch_mode("snapshot")
+
+
+def test_empty_store_answers_immediately_with_honest_unavailable(tmp_path: Path) -> None:
+    """Defect class: empty snapshot store hanging or fabricating fresh/zero readings."""
+    ctx = fixture_context(tmp_path)
+    with _snapshot_client(ctx) as client:
+        for path, expected_detail in (
+            ("/api/state/routing-budget", "routing budget warming"),
+            ("/api/ai-accounts/v1", "AI account figures warming"),
+            ("/api/releases/v1", "snapshot not ready"),
+            ("/api/worktrees", "snapshot not ready"),
+            ("/api/fleet/seats", "snapshot not ready"),
+        ):
+            resp = client.get(path)
+            assert resp.status_code == 503, path
+            assert resp.headers["X-Snapshot-Age-S"] == "unknown"
+            assert resp.headers["X-Snapshot-State"] == "unavailable"
+            assert resp.headers["Retry-After"] == "2"
+            assert resp.headers["Cache-Control"] == "no-store"
+            assert resp.json()["detail"] == expected_detail
+
+
+def test_wal_round_trip_etag_304_gzip_and_true_age(tmp_path: Path) -> None:
+    """Defect class: losing true observation age, ETag revalidation, or gzip compression."""
+    ctx = fixture_context(tmp_path)
+    db = snapshot_db_path(ctx)
+    writer = SnapshotStoreWriter(db)
+    payload = {"availability": "ok", "releases": [{"version": f"0.1.{i}", "pad": "x" * 60} for i in range(40)]}
+    raw = json.dumps(payload).encode("utf-8")
+    collected_at = time.time() - 42.0
+    observed_at = time.time() - 100.0
+    etag = writer.write_snapshot(
+        key="releases:v1:p1",
+        status_code=200,
+        content_type="application/json",
+        body=raw,
+        collected_at=collected_at,
+        observed_at=observed_at,
+        stale_after_s=300.0,
+        headers={"Cache-Control": "no-store"},
+    )
+    writer.close()
+
+    with _snapshot_client(ctx) as client:
+        resp = client.get("/api/releases/v1")
+        assert resp.status_code == 200
+        assert resp.json() == payload
+        assert resp.headers["ETag"] == etag
+        assert resp.headers["X-Snapshot-State"] == "fresh"
+        assert resp.headers["X-Snapshot-Source"] == "store"
+        # True age uses the older observed_at (~100s), never hiding upstream age.
+        assert float(resp.headers["X-Snapshot-Age-S"]) >= 99.0
+
+        # Conditional GET returns 304 Not Modified with zero body.
+        not_mod = client.get("/api/releases/v1", headers={"If-None-Match": etag})
+        assert not_mod.status_code == 304
+        assert not_mod.content == b""
+        assert not_mod.headers["ETag"] == etag
+
+        # Identity encoding stays compatible with route-wide OPSEC sanitization even when client sends Accept-Encoding: gzip.
+        gz_resp = client.get("/api/releases/v1", headers={"Accept-Encoding": "gzip"})
+        assert gz_resp.status_code == 200
+        assert gz_resp.json() == payload
+
+
+def test_stale_and_unavailable_never_shown_as_fresh(tmp_path: Path) -> None:
+    """Defect class: stale or unavailable snapshot misreported as fresh."""
+    ctx = fixture_context(tmp_path)
+    writer = SnapshotStoreWriter(snapshot_db_path(ctx))
+    writer.write_snapshot(
+        key="worktrees",
+        status_code=200,
+        content_type="application/json",
+        body=json.dumps({"count": 1, "worktrees": []}).encode("utf-8"),
+        collected_at=time.time() - 500.0,
+        stale_after_s=120.0,
+    )
+    writer.write_snapshot(
+        key="fleet:seats",
+        status_code=200,
+        content_type="application/json",
+        body=json.dumps({"availability": "db_unavailable", "seats": []}).encode("utf-8"),
+        collected_at=time.time(),
+        stale_after_s=90.0,
+        unavailable=True,
+    )
+    writer.close()
+
+    with _snapshot_client(ctx) as client:
+        stale_resp = client.get("/api/worktrees")
+        assert stale_resp.status_code == 200
+        assert stale_resp.headers["X-Snapshot-State"] == "stale"
+        assert float(stale_resp.headers["X-Snapshot-Age-S"]) >= 499.0
+
+        unavail_resp = client.get("/api/fleet/seats")
+        assert unavail_resp.status_code == 200
+        assert unavail_resp.headers["X-Snapshot-State"] == "unavailable"
+        assert unavail_resp.headers["X-Snapshot-Age-S"] == "unknown"
+
+
+def test_schema_version_mismatch_treated_as_miss(tmp_path: Path) -> None:
+    """Defect class: serving an incompatible snapshot schema after a release upgrade."""
+    ctx = fixture_context(tmp_path)
+    writer = SnapshotStoreWriter(snapshot_db_path(ctx))
+    writer.write_snapshot(
+        key="worktrees",
+        status_code=200,
+        content_type="application/json",
+        body=b'{"legacy":true}',
+        collected_at=time.time(),
+        stale_after_s=120.0,
+        schema_version=SNAPSHOT_SCHEMA_VERSION + 99,
+    )
+    writer.close()
+
+    with _snapshot_client(ctx) as client:
+        resp = client.get("/api/worktrees")
+        assert resp.status_code == 503
+        assert resp.headers["X-Snapshot-State"] == "unavailable"
+
+
+def test_dynamic_aging_withdraws_stale_routing_budget_authorization(tmp_path: Path) -> None:
+    """Defect class: stale routing-budget snapshot continuing to authorize dispatch lanes."""
+    ctx = fixture_context(tmp_path)
+    writer = SnapshotStoreWriter(snapshot_db_path(ctx))
+    budget = {
+        "diagnostics": {"data_age_s": 5.0, "stale": False, "stale_threshold_s": ROUTING_BUDGET_MAX_AGE_S},
+        "recommendation": {"primary_agent_for_code": "codex", "warnings": []},
+        "agents": {"codex": {"eligible": True, "status": "cool", "health": {"eligible": True}}},
+        "ranked_by_headroom": ["codex"],
+        "pools": {"codex:a": {"status": "cool", "stale": False, "spend_allowed": True}},
+        "preferred_claude_account": "a",
+        "preferred_claude_account_reason": "balance",
+    }
+    writer.write_snapshot(
+        key="routing-budget:dispatch",
+        status_code=200,
+        content_type="application/json",
+        body=json.dumps(budget).encode("utf-8"),
+        collected_at=time.time() - (ROUTING_BUDGET_MAX_AGE_S + 60.0),
+        stale_after_s=ROUTING_BUDGET_MAX_AGE_S,
+    )
+    writer.close()
+
+    with _snapshot_client(ctx) as client:
+        resp = client.get("/api/state/routing-budget")
+        assert resp.status_code == 200
+        assert resp.headers["X-Snapshot-State"] == "stale"
+        data = resp.json()
+        assert data["diagnostics"]["stale"] is True
+        assert data["diagnostics"]["data_age_s"] >= ROUTING_BUDGET_MAX_AGE_S
+        assert data["recommendation"]["primary_agent_for_code"] is None
+        assert data["agents"]["codex"]["eligible"] is False
+        assert data["agents"]["codex"]["status"] == "unknown"
+        assert data["ranked_by_headroom"] == []
+        assert data["pools"]["codex:a"]["spend_allowed"] is False
+        assert data["pools"]["codex:a"]["stale"] is True
+        assert data["preferred_claude_account"] is None
+        assert data["preferred_claude_account_reason"] == "budget_stale"
+
+
+def test_delegate_tasks_slices_from_persisted_500_page(tmp_path: Path) -> None:
+    """Defect class: custom limit on /api/delegate/tasks bypassing snapshot store or returning wrong count."""
+    ctx = fixture_context(tmp_path)
+    writer = SnapshotStoreWriter(snapshot_db_path(ctx))
+    tasks = [{"task_id": f"task-{i}", "status": "done"} for i in range(10)]
+    writer.write_snapshot(
+        key="delegate:tasks:all:500",
+        status_code=200,
+        content_type="application/json",
+        body=json.dumps({"total": 10, "tasks": tasks}).encode("utf-8"),
+        collected_at=time.time(),
+        stale_after_s=120.0,
+    )
+    writer.close()
+
+    with _snapshot_client(ctx) as client:
+        resp = client.get("/api/delegate/tasks?status=all&limit=3")
+        assert resp.status_code == 200
+        assert resp.headers["X-Snapshot-Source"] == "store"
+        body = resp.json()
+        assert body["total"] == 10
+        assert len(body["tasks"]) == 3
+        assert [t["task_id"] for t in body["tasks"]] == ["task-0", "task-1", "task-2"]
+
+
+def test_restart_serves_persisted_snapshot_immediately(tmp_path: Path) -> None:
+    """Defect class: restart losing snapshots and blocking or returning 503 on first read."""
+    ctx1 = fixture_context(tmp_path)
+    writer = SnapshotStoreWriter(snapshot_db_path(ctx1))
+    writer.write_snapshot(
+        key="releases:v1:p1",
+        status_code=200,
+        content_type="application/json",
+        body=json.dumps({"availability": "ok", "releases": [{"version": "0.1.128"}]}).encode("utf-8"),
+        collected_at=time.time() - 35.0,
+        stale_after_s=300.0,
+    )
+    writer.close()
+
+    with _snapshot_client(ctx1) as client1:
+        assert client1.get("/api/releases/v1").status_code == 200
+
+    # Simulate a full process restart with a brand-new context and app, no collector running.
+    ctx2 = fixture_context(tmp_path)
+    with _snapshot_client(ctx2) as client2:
+        t0 = time.perf_counter()
+        resp = client2.get("/api/releases/v1")
+        elapsed_ms = (time.perf_counter() - t0) * 1000.0
+        assert resp.status_code == 200
+        assert resp.json()["releases"][0]["version"] == "0.1.128"
+        assert float(resp.headers["X-Snapshot-Age-S"]) >= 34.0
+        assert elapsed_ms < 150.0
+
+
+def test_fifty_concurrent_readers_while_writer_updates(tmp_path: Path) -> None:
+    """Defect class: SQLite WAL contention or lock errors under 50 concurrent readers + active writer."""
+    db = tmp_path / "monitor-snapshots" / "snapshots.sqlite3"
+    writer = SnapshotStoreWriter(db)
+    writer.write_snapshot(
+        key="worktrees",
+        status_code=200,
+        content_type="application/json",
+        body=json.dumps({"count": 0, "worktrees": []}).encode("utf-8"),
+        collected_at=time.time(),
+        stale_after_s=120.0,
+    )
+
+    stop = threading.Event()
+    write_errors: list[Exception] = []
+
+    def writer_loop() -> None:
+        seq = 1
+        while not stop.is_set() and seq <= 40:
+            try:
+                writer.write_snapshot(
+                    key="worktrees",
+                    status_code=200,
+                    content_type="application/json",
+                    body=json.dumps({"count": seq, "worktrees": []}).encode("utf-8"),
+                    collected_at=time.time(),
+                    stale_after_s=120.0,
+                )
+                seq += 1
+            except Exception as exc:
+                write_errors.append(exc)
+                break
+
+    reader = SnapshotStoreReader(db)
+    writer_thread = threading.Thread(target=writer_loop, daemon=True)
+    writer_thread.start()
+
+    def one_reader(_idx: int) -> tuple[int, float]:
+        # First read opens this thread's cached read-only handle; measure steady-state read under load.
+        assert reader.read_snapshot("worktrees") is not None
+        t0 = time.perf_counter()
+        rec = reader.read_snapshot("worktrees")
+        dt_ms = (time.perf_counter() - t0) * 1000.0
+        assert rec is not None
+        parsed = json.loads(rec.body)
+        assert isinstance(parsed["count"], int)
+        return parsed["count"], dt_ms
+
+    try:
+        with concurrent.futures.ThreadPoolExecutor(max_workers=50) as pool:
+            futs = [pool.submit(one_reader, i) for i in range(250)]
+            results = [f.result(timeout=10.0) for f in futs]
+    finally:
+        stop.set()
+        writer_thread.join(timeout=5.0)
+        reader.close()
+        writer.close()
+
+    assert not write_errors
+    latencies = sorted(dt for _, dt in results)
+    p95 = latencies[int(0.95 * len(latencies))]
+    assert p95 < 50.0, f"p95 read latency too high under 50 readers: {p95:.2f} ms"
+
+
+def test_full_disk_preserves_existing_snapshot_and_raises_typed_error(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Defect class: full disk (ENOSPC / sqlite3.OperationalError) corrupting committed snapshots."""
+    db = tmp_path / "monitor-snapshots" / "snapshots.sqlite3"
+    writer = SnapshotStoreWriter(db)
+    writer.write_snapshot(
+        key="worktrees",
+        status_code=200,
+        content_type="application/json",
+        body=b'{"count":2,"worktrees":[]}',
+        collected_at=time.time(),
+        stale_after_s=120.0,
+    )
+
+    class _FullDiskConn:
+        def execute(self, sql: str, params: Any = ()) -> Any:
+            if sql.strip().upper().startswith("INSERT"):
+                raise sqlite3.OperationalError("database or disk is full")
+            return None
+
+        def close(self) -> None:
+            pass
+
+    real_conn = writer._conn
+    monkeypatch.setattr(writer, "_conn", _FullDiskConn())
+    with pytest.raises(SnapshotStoreWriteError, match="snapshot_write_failed"):
+        writer.write_snapshot(
+            key="worktrees",
+            status_code=200,
+            content_type="application/json",
+            body=b'{"count":99,"worktrees":[]}',
+            collected_at=time.time(),
+            stale_after_s=120.0,
+        )
+    monkeypatch.setattr(writer, "_conn", real_conn)
+    writer.close()
+
+    # The previously committed snapshot remains intact and readable.
+    reader = SnapshotStoreReader(db)
+    try:
+        rec = reader.read_snapshot("worktrees")
+        assert rec is not None
+        assert json.loads(rec.body) == {"count": 2, "worktrees": []}
+    finally:
+        reader.close()
+
+
+def test_pushed_reports_and_presence_sidecar_round_trip(tmp_path: Path) -> None:
+    """Defect class: remote host reports or observer heartbeats lost across server/collector process split."""
+    ctx = fixture_context(tmp_path)
+    snapshot_store.mark_context_snapshot_mode(ctx, "snapshot")
+    now_mono = time.monotonic()
+    now_utc = datetime.now(UTC)
+    reports: dict[str, StoredReport] = {
+        "host-b": StoredReport(
+            host_id="host-b",
+            document={"host_id": "host-b", "workers": []},
+            received_at_mono=now_mono - 5.0,
+            expires_at_mono=now_mono + 600.0,
+            collected_at=now_utc,
+            workers_status="reported",
+        ),
+        "expired-host": StoredReport(
+            host_id="expired-host",
+            document={"host_id": "expired-host"},
+            received_at_mono=now_mono - 900.0,
+            expires_at_mono=now_mono - 10.0,
+            collected_at=now_utc - timedelta(minutes=20),
+            workers_status="unreported",
+        ),
+    }
+    mirror_pushed_reports(ctx, reports)
+    loaded_reports: dict[str, StoredReport] = {}
+    load_pushed_reports(ctx, loaded_reports, report_cls=StoredReport)
+    assert list(loaded_reports) == ["host-b"]
+    assert loaded_reports["host-b"].workers_status == "reported"
+
+    presence: dict[tuple[str, str, str], ObserverPresence] = {
+        ("mac-operator", "cursor", "i1"): ObserverPresence(
+            agent="cursor",
+            kind="observer",
+            task_id="t1",
+            epic="e1",
+            status="working",
+            summary="ok",
+            host_id="mac-operator",
+            instance_id="i1",
+            ctx_tokens=100,
+            window_tokens=1000,
+            updated_at=now_utc.isoformat(),
+            updated_at_mono=now_mono - 3.0,
+            expires_at_mono=now_mono + 600.0,
+        )
+    }
+    mirror_pushed_presence(ctx, presence)
+    loaded_presence: dict[tuple[str, str, str], ObserverPresence] = {}
+    load_pushed_presence(ctx, loaded_presence, presence_cls=ObserverPresence)
+    assert ("mac-operator", "cursor", "i1") in loaded_presence
+    assert loaded_presence[("mac-operator", "cursor", "i1")].agent == "cursor"
+    assert len(SNAPSHOT_SPECS_BY_KEY) > 30
+
+
+def test_snapshot_writer_rejects_malformed_json_payloads(tmp_path: Path) -> None:
+    """Defect class: corrupt or non-JSON bytes persisted as application/json into snapshot store."""
+    db = tmp_path / "monitor-snapshots" / "snapshots.sqlite3"
+    writer = SnapshotStoreWriter(db)
+    try:
+        with pytest.raises(SnapshotStoreWriteError, match="invalid_snapshot_json"):
+            writer.write_snapshot(
+                key="worktrees",
+                status_code=200,
+                content_type="application/json",
+                body=b"{not valid json",
+                collected_at=time.time(),
+                stale_after_s=120.0,
+            )
+    finally:
+        writer.close()
+
+
+def test_opsec_sanitizer_still_redacts_tampered_snapshot_store_rows(tmp_path: Path) -> None:
+    """Defect class: pre-validated snapshot fast path bypassing OPSEC redaction on leaked host paths."""
+    ctx = fixture_context(tmp_path)
+    db = snapshot_db_path(ctx)
+    writer = SnapshotStoreWriter(db)
+    for key, payload in (
+        ("worktrees", b'{"leaked":"/home/ops/secret/key"}'),
+        ("epics:v1", b'{"escaped":"\\u002fhome/ops/secret"}'),
+        ("ops:alerts", b'{"encoded":"/api/fixture?path=%2F%68ome%2Ffixture%2Fx&view=1"}'),
+    ):
+        writer.write_snapshot(
+            key=key,
+            status_code=200,
+            content_type="application/json",
+            body=payload,
+            collected_at=time.time(),
+            stale_after_s=120.0,
+        )
+    writer.close()
+
+    app = create_app(ctx, snapshot_mode="snapshot", collector_mode="external")
+    with TestClient(app, base_url="http://127.0.0.1:8765", client=("127.0.0.1", 50000)) as client:
+        for url in ("/api/worktrees", "/api/epics/v1", "/api/ops/v1/alerts"):
+            r = client.get(url)
+            assert r.status_code == 200, url
+            assert "/home/ops" not in r.text, url
+            assert "[redacted-path]" in r.text, url

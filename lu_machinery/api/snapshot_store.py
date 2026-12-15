@@ -1,0 +1,1671 @@
+"""SQLite WAL snapshot store and read-only HTTP serving for the Monitor API.
+
+One collector process writes pre-rendered HTTP responses (body bytes, ETag,
+collection timestamp and freshness metadata) into a single SQLite WAL store
+under ``<batch_state_dir>/monitor-snapshots/snapshots.sqlite3``.
+
+The serving process opens the store strictly read-only (``mode=ro``,
+``PRAGMA query_only=ON``), serves pre-rendered bytes in O(1) without scanning task
+records, SQLite stores, Git worktrees or GitHub, and computes true wall-clock age on
+every response. A stale, missing or refused reading always reports its true state and
+age; it is never presented as fresh, zero or green.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import logging
+import os
+import sqlite3
+import stat
+import sys
+import threading
+import time
+from collections.abc import Callable, Mapping
+from contextlib import suppress
+from dataclasses import dataclass
+from datetime import UTC, datetime
+from pathlib import Path
+from typing import Any, Literal
+from urllib.parse import parse_qsl, urlencode
+
+from fastapi import Request, Response
+from fastapi.responses import JSONResponse
+from starlette.types import ASGIApp, Receive, Scope, Send
+
+from lu_machinery.api import panel_values
+from lu_machinery.api.monitor_context import MonitorContext
+from lu_machinery.common import json_depth
+
+logger = logging.getLogger(__name__)
+
+ROUTING_BUDGET_MAX_AGE_S = 900.0
+
+SNAPSHOT_MODE_ENV = "LU_MONITOR_SNAPSHOT_MODE"
+SNAPSHOT_COLLECTOR_ENV = "LU_MONITOR_SNAPSHOT_COLLECTOR"
+SNAPSHOT_DB_ENV = "LU_MONITOR_SNAPSHOT_DB"
+
+SnapshotMode = Literal["snapshot", "legacy"]
+CollectorLaunchMode = Literal["embedded", "external", "off"]
+ScopeKind = Literal["public", "local_only", "caller_scoped"]
+
+VALID_SNAPSHOT_MODES: frozenset[str] = frozenset({"snapshot", "legacy"})
+VALID_COLLECTOR_MODES: frozenset[str] = frozenset({"embedded", "external", "off"})
+
+STORE_DIR_NAME = "monitor-snapshots"
+STORE_DB_NAME = "snapshots.sqlite3"
+PUSHED_REPORTS_FILE = "pushed-reports.json"
+PUSHED_PRESENCE_FILE = "pushed-presence.json"
+
+SNAPSHOT_SCHEMA_VERSION = 1
+_READ_BUSY_TIMEOUT_MS = 50
+_WRITE_BUSY_TIMEOUT_MS = 2000
+_PROCESS_REPORT_REFRESH_S = 120.0
+_ROUTING_STALE_AFTER_S = 90.0
+_MODEL_STATS_WINDOWS: tuple[str, ...] = ("24h", "7d", "30d", "90d", "all")
+
+_DDL = """
+CREATE TABLE IF NOT EXISTS snapshots (
+    key TEXT PRIMARY KEY,
+    schema_version INTEGER NOT NULL,
+    status_code INTEGER NOT NULL,
+    content_type TEXT NOT NULL,
+    body BLOB NOT NULL,
+    etag TEXT NOT NULL,
+    collected_at REAL NOT NULL,
+    observed_at REAL,
+    stale_after_s REAL NOT NULL,
+    unavailable INTEGER NOT NULL DEFAULT 0,
+    headers_json TEXT NOT NULL DEFAULT '{}',
+    payload_bytes INTEGER NOT NULL DEFAULT 0,
+    collect_ms REAL NOT NULL DEFAULT 0.0
+);
+
+CREATE TABLE IF NOT EXISTS collector_status (
+    key TEXT PRIMARY KEY,
+    last_attempt_at REAL NOT NULL,
+    last_success_at REAL,
+    last_error TEXT,
+    last_duration_ms REAL,
+    consecutive_failures INTEGER NOT NULL DEFAULT 0,
+    state TEXT NOT NULL DEFAULT 'idle'
+);
+
+CREATE TABLE IF NOT EXISTS collector_heartbeat (
+    id INTEGER PRIMARY KEY CHECK (id = 1),
+    pid INTEGER NOT NULL,
+    started_at REAL NOT NULL,
+    heartbeat_at REAL NOT NULL,
+    cycle_count INTEGER NOT NULL DEFAULT 0,
+    rss_bytes INTEGER NOT NULL DEFAULT 0,
+    cpu_seconds REAL NOT NULL DEFAULT 0.0,
+    last_write_error TEXT
+);
+"""
+
+
+class SnapshotStoreWriteError(RuntimeError):
+    """Typed refusal when the snapshot store cannot be written (for example ENOSPC)."""
+
+
+def _under_pytest() -> bool:
+    return "pytest" in sys.modules or os.environ.get("PYTEST_CURRENT_TEST") is not None
+
+
+def resolve_snapshot_mode(
+    ctx: MonitorContext,
+    *,
+    explicit: SnapshotMode | None = None,
+) -> SnapshotMode:
+    """Resolve the serving mode fail-closed.
+
+    ``explicit`` or ``LU_MONITOR_SNAPSHOT_MODE`` wins and rejects invalid values.
+    Unset defaults to ``snapshot`` for production contexts outside pytest, and
+    ``legacy`` for fixture contexts and unit tests unless explicitly enabled.
+    """
+    if explicit is not None:
+        if explicit not in VALID_SNAPSHOT_MODES:
+            raise ValueError(f"invalid snapshot mode: {explicit!r}")
+        return explicit
+    raw = os.environ.get(SNAPSHOT_MODE_ENV)
+    if raw is not None and raw.strip() != "":
+        normalized = raw.strip().lower()
+        if normalized not in VALID_SNAPSHOT_MODES:
+            raise ValueError(f"invalid {SNAPSHOT_MODE_ENV}: {raw!r}; expected one of {sorted(VALID_SNAPSHOT_MODES)}")
+        return normalized  # type: ignore[return-value]
+    if ctx.root is not None or _under_pytest():
+        return "legacy"
+    return "snapshot"
+
+
+def resolve_collector_launch_mode(
+    mode: SnapshotMode,
+    *,
+    explicit: CollectorLaunchMode | None = None,
+) -> CollectorLaunchMode:
+    """Resolve how the snapshot collector runs, failing closed on invalid settings."""
+    if explicit is not None:
+        chosen = explicit
+    else:
+        raw = os.environ.get(SNAPSHOT_COLLECTOR_ENV)
+        if raw is not None and raw.strip() != "":
+            chosen_raw = raw.strip().lower()
+            if chosen_raw not in VALID_COLLECTOR_MODES:
+                raise ValueError(
+                    f"invalid {SNAPSHOT_COLLECTOR_ENV}: {raw!r}; expected one of {sorted(VALID_COLLECTOR_MODES)}"
+                )
+            chosen = chosen_raw  # type: ignore[assignment]
+        elif mode == "legacy":
+            chosen = "off"
+        elif _under_pytest():
+            chosen = "external"
+        else:
+            chosen = "embedded"
+    if chosen not in VALID_COLLECTOR_MODES:
+        raise ValueError(f"invalid collector launch mode: {chosen!r}")
+    if mode == "snapshot" and chosen == "off":
+        raise ValueError(f"{SNAPSHOT_COLLECTOR_ENV}='off' is not valid when {SNAPSHOT_MODE_ENV}='snapshot'")
+    return chosen
+
+
+def is_snapshot_serve_mode(ctx: MonitorContext) -> bool:
+    """Whether ``ctx`` is bound to snapshot serving mode."""
+    return getattr(ctx.runtime, "_snapshot_mode", None) == "snapshot"
+
+
+def mark_context_snapshot_mode(ctx: MonitorContext, mode: SnapshotMode) -> None:
+    """Record the resolved serving mode on ``ctx.runtime`` for router lifespans."""
+    ctx.runtime._snapshot_mode = mode  # type: ignore[attr-defined]
+
+
+def snapshot_dir(ctx: MonitorContext) -> Path:
+    """Directory holding the SQLite WAL snapshot store for ``ctx``."""
+    override = os.environ.get(SNAPSHOT_DB_ENV)
+    if override and ctx.root is None:
+        return Path(override).expanduser().parent
+    return ctx.roots.batch_state_dir / STORE_DIR_NAME
+
+
+def snapshot_db_path(ctx: MonitorContext) -> Path:
+    """Path to the SQLite WAL snapshot database for ``ctx``."""
+    override = os.environ.get(SNAPSHOT_DB_ENV)
+    if override and ctx.root is None:
+        return Path(override).expanduser()
+    return snapshot_dir(ctx) / STORE_DB_NAME
+
+
+def _ensure_real_dir(directory: Path) -> Path:
+    """Create ``directory`` if missing and refuse any symlink component."""
+    directory.mkdir(parents=True, exist_ok=True)
+    info = os.lstat(directory)
+    if not stat.S_ISDIR(info.st_mode):
+        raise SnapshotStoreWriteError("snapshot_dir_not_directory")
+    return directory
+
+
+def _is_regular_or_missing(path: Path) -> bool:
+    try:
+        info = os.lstat(path)
+    except FileNotFoundError:
+        return True
+    return stat.S_ISREG(info.st_mode)
+
+
+@dataclass(frozen=True)
+class SnapshotRecord:
+    """One persisted pre-rendered HTTP snapshot."""
+
+    key: str
+    schema_version: int
+    status_code: int
+    content_type: str
+    body: bytes
+    etag: str
+    collected_at: float
+    observed_at: float | None
+    stale_after_s: float
+    unavailable: bool
+    headers: Mapping[str, str]
+    payload_bytes: int
+    collect_ms: float
+
+
+@dataclass(frozen=True)
+class CollectorHeartbeat:
+    """Latest liveness and resource reading written by the collector process."""
+
+    pid: int
+    started_at: float
+    heartbeat_at: float
+    cycle_count: int
+    rss_bytes: int
+    cpu_seconds: float
+    last_write_error: str | None
+
+
+@dataclass(frozen=True)
+class CollectorJobStatus:
+    """Latest execution state of one collector job."""
+
+    key: str
+    last_attempt_at: float
+    last_success_at: float | None
+    last_error: str | None
+    last_duration_ms: float | None
+    consecutive_failures: int
+    state: str
+
+
+def compute_etag(body: bytes) -> str:
+    """Strong ETag derived from exact UTF-8 response bytes."""
+    return f'"{hashlib.sha256(body).hexdigest()[:16]}"'
+
+
+class SnapshotStoreWriter:
+    """Single-writer handle for ``snapshots.sqlite3`` (WAL mode)."""
+
+    def __init__(self, db_path: Path) -> None:
+        self.db_path = db_path
+        self._lock = threading.Lock()
+        self._conn: sqlite3.Connection | None = None
+
+    def open(self) -> None:
+        with self._lock:
+            self._ensure_open()
+
+    def _ensure_open(self) -> sqlite3.Connection:
+        if self._conn is not None:
+            return self._conn
+        _ensure_real_dir(self.db_path.parent)
+        if not _is_regular_or_missing(self.db_path):
+            raise SnapshotStoreWriteError("snapshot_db_not_regular")
+        try:
+            conn = sqlite3.connect(
+                str(self.db_path),
+                timeout=_WRITE_BUSY_TIMEOUT_MS / 1000.0,
+                isolation_level=None,
+                check_same_thread=False,
+            )
+            conn.execute("PRAGMA journal_mode=WAL")
+            conn.execute("PRAGMA synchronous=NORMAL")
+            conn.execute("PRAGMA wal_autocheckpoint=100")
+            conn.execute(f"PRAGMA busy_timeout={_WRITE_BUSY_TIMEOUT_MS}")
+            conn.executescript(_DDL)
+        except (OSError, sqlite3.Error) as exc:
+            raise SnapshotStoreWriteError(f"snapshot_store_open_failed:{type(exc).__name__}") from exc
+        self._conn = conn
+        return conn
+
+    def close(self) -> None:
+        with self._lock:
+            if self._conn is not None:
+                try:
+                    self._conn.close()
+                finally:
+                    self._conn = None
+
+    def write_snapshot(
+        self,
+        *,
+        key: str,
+        status_code: int,
+        content_type: str,
+        body: bytes,
+        collected_at: float,
+        stale_after_s: float,
+        observed_at: float | None = None,
+        unavailable: bool = False,
+        headers: Mapping[str, str] | None = None,
+        collect_ms: float = 0.0,
+        schema_version: int = SNAPSHOT_SCHEMA_VERSION,
+    ) -> str:
+        """Atomically store one pre-rendered snapshot and return its ETag."""
+        etag = compute_etag(body)
+        if body and (content_type == "application/json" or content_type.endswith("+json")):
+            try:
+                json_depth.loads(body, max_depth=512)
+            except (ValueError, RecursionError) as exc:
+                raise SnapshotStoreWriteError("invalid_snapshot_json") from exc
+        headers_json = json.dumps(dict(headers or {}), separators=(",", ":"), sort_keys=True)
+        with self._lock:
+            conn = self._ensure_open()
+            try:
+                conn.execute("BEGIN IMMEDIATE")
+                conn.execute(
+                    """
+                    INSERT OR REPLACE INTO snapshots (
+                        key, schema_version, status_code, content_type, body,
+                        etag, collected_at, observed_at, stale_after_s, unavailable,
+                        headers_json, payload_bytes, collect_ms
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        key,
+                        schema_version,
+                        int(status_code),
+                        content_type,
+                        sqlite3.Binary(body),
+                        etag,
+                        float(collected_at),
+                        float(observed_at) if observed_at is not None else None,
+                        float(stale_after_s),
+                        1 if unavailable else 0,
+                        headers_json,
+                        len(body),
+                        float(collect_ms),
+                    ),
+                )
+                conn.execute("COMMIT")
+            except (OSError, sqlite3.Error) as exc:
+                with suppress(sqlite3.Error):
+                    conn.execute("ROLLBACK")
+                raise SnapshotStoreWriteError(f"snapshot_write_failed:{type(exc).__name__}") from exc
+        return etag
+
+    def has_good_snapshot(self, key: str, *, schema_version: int = SNAPSHOT_SCHEMA_VERSION) -> bool:
+        """True when ``key`` already holds a non-unavailable snapshot of the current schema."""
+        with self._lock:
+            conn = self._ensure_open()
+            row = conn.execute(
+                "SELECT unavailable FROM snapshots WHERE key = ? AND schema_version = ?",
+                (key, schema_version),
+            ).fetchone()
+            return row is not None and int(row[0]) == 0
+
+    def record_job_status(
+        self,
+        *,
+        key: str,
+        attempt_at: float,
+        state: str,
+        duration_ms: float | None = None,
+        error: str | None = None,
+        succeeded: bool = False,
+    ) -> None:
+        """Record per-job attempt/error metadata without touching stored snapshot bytes."""
+        with self._lock:
+            conn = self._ensure_open()
+            try:
+                conn.execute("BEGIN IMMEDIATE")
+                prev = conn.execute(
+                    "SELECT last_success_at, consecutive_failures FROM collector_status WHERE key = ?",
+                    (key,),
+                ).fetchone()
+                prev_success = float(prev[0]) if prev and prev[0] is not None else None
+                prev_failures = int(prev[1]) if prev else 0
+                last_success = attempt_at if succeeded else prev_success
+                failures = 0 if succeeded else prev_failures + 1
+                conn.execute(
+                    """
+                    INSERT OR REPLACE INTO collector_status (
+                        key, last_attempt_at, last_success_at, last_error,
+                        last_duration_ms, consecutive_failures, state
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        key,
+                        float(attempt_at),
+                        last_success,
+                        None if succeeded else (error[:240] if error else "unknown_error"),
+                        float(duration_ms) if duration_ms is not None else None,
+                        failures,
+                        state,
+                    ),
+                )
+                conn.execute("COMMIT")
+            except (OSError, sqlite3.Error) as exc:
+                with suppress(sqlite3.Error):
+                    conn.execute("ROLLBACK")
+                raise SnapshotStoreWriteError(f"collector_status_write_failed:{type(exc).__name__}") from exc
+
+    def write_heartbeat(
+        self,
+        *,
+        pid: int,
+        started_at: float,
+        heartbeat_at: float,
+        cycle_count: int,
+        rss_bytes: int,
+        cpu_seconds: float,
+        last_write_error: str | None = None,
+    ) -> None:
+        with self._lock:
+            conn = self._ensure_open()
+            try:
+                conn.execute("BEGIN IMMEDIATE")
+                conn.execute(
+                    """
+                    INSERT OR REPLACE INTO collector_heartbeat (
+                        id, pid, started_at, heartbeat_at, cycle_count,
+                        rss_bytes, cpu_seconds, last_write_error
+                    ) VALUES (1, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        int(pid),
+                        float(started_at),
+                        float(heartbeat_at),
+                        int(cycle_count),
+                        int(rss_bytes),
+                        float(cpu_seconds),
+                        last_write_error[:240] if last_write_error else None,
+                    ),
+                )
+                conn.execute("COMMIT")
+            except (OSError, sqlite3.Error) as exc:
+                with suppress(sqlite3.Error):
+                    conn.execute("ROLLBACK")
+                raise SnapshotStoreWriteError(f"heartbeat_write_failed:{type(exc).__name__}") from exc
+
+    def checkpoint(self) -> None:
+        """Keep the WAL bounded without blocking readers."""
+        with self._lock:
+            if self._conn is None:
+                return
+            with suppress(sqlite3.Error):
+                self._conn.execute("PRAGMA wal_checkpoint(PASSIVE)")
+
+
+class SnapshotStoreReader:
+    """Strictly read-only SQLite WAL reader with per-thread connection reuse.
+
+    Never creates or writes the database. Reconnects cleanly when the underlying
+    file inode changes (for example after an empty-store startup or rotation).
+    """
+
+    def __init__(self, db_path: Path) -> None:
+        self.db_path = db_path
+        self._local = threading.local()
+        self._all_conns_lock = threading.Lock()
+        self._all_conns: list[sqlite3.Connection] = []
+
+    def _connection(self) -> sqlite3.Connection | None:
+        try:
+            info = os.stat(self.db_path)
+        except OSError:
+            self._close_thread_conn()
+            return None
+        if not stat.S_ISREG(info.st_mode):
+            self._close_thread_conn()
+            return None
+        identity = (info.st_dev, info.st_ino)
+        cached: tuple[tuple[int, int], sqlite3.Connection] | None = getattr(self._local, "entry", None)
+        if cached is not None and cached[0] == identity:
+            return cached[1]
+        self._close_thread_conn()
+        try:
+            uri = self.db_path.resolve().as_uri() + "?mode=ro"
+            conn = sqlite3.connect(uri, uri=True, timeout=_READ_BUSY_TIMEOUT_MS / 1000.0)
+            conn.execute("PRAGMA query_only=ON")
+            conn.execute(f"PRAGMA busy_timeout={_READ_BUSY_TIMEOUT_MS}")
+        except (OSError, sqlite3.Error):
+            return None
+        self._local.entry = (identity, conn)
+        with self._all_conns_lock:
+            self._all_conns.append(conn)
+        return conn
+
+    def _close_thread_conn(self) -> None:
+        cached = getattr(self._local, "entry", None)
+        if cached is None:
+            return
+        self._local.entry = None
+        conn = cached[1]
+        with self._all_conns_lock:
+            if conn in self._all_conns:
+                self._all_conns.remove(conn)
+        with suppress(sqlite3.Error):
+            conn.close()
+
+    def close(self) -> None:
+        self._close_thread_conn()
+        with self._all_conns_lock:
+            conns = list(self._all_conns)
+            self._all_conns.clear()
+        for conn in conns:
+            with suppress(sqlite3.Error):
+                conn.close()
+
+    def read_snapshot(
+        self,
+        key: str,
+        *,
+        schema_version: int = SNAPSHOT_SCHEMA_VERSION,
+    ) -> SnapshotRecord | None:
+        conn = self._connection()
+        if conn is None:
+            return None
+        try:
+            row = conn.execute(
+                """
+                SELECT key, schema_version, status_code, content_type, body,
+                       etag, collected_at, observed_at, stale_after_s, unavailable,
+                       headers_json, payload_bytes, collect_ms
+                FROM snapshots
+                WHERE key = ? AND schema_version = ?
+                """,
+                (key, schema_version),
+            ).fetchone()
+        except sqlite3.Error:
+            self._close_thread_conn()
+            return None
+        if row is None:
+            return None
+        try:
+            headers = json.loads(row[10]) if row[10] else {}
+            if not isinstance(headers, dict):
+                headers = {}
+        except ValueError:
+            headers = {}
+        return SnapshotRecord(
+            key=str(row[0]),
+            schema_version=int(row[1]),
+            status_code=int(row[2]),
+            content_type=str(row[3]),
+            body=bytes(row[4]),
+            etag=str(row[5]),
+            collected_at=float(row[6]),
+            observed_at=float(row[7]) if row[7] is not None else None,
+            stale_after_s=float(row[8]),
+            unavailable=bool(row[9]),
+            headers={str(k): str(v) for k, v in headers.items()},
+            payload_bytes=int(row[11]),
+            collect_ms=float(row[12]),
+        )
+
+    def read_heartbeat(self) -> CollectorHeartbeat | None:
+        conn = self._connection()
+        if conn is None:
+            return None
+        try:
+            row = conn.execute(
+                """
+                SELECT pid, started_at, heartbeat_at, cycle_count,
+                       rss_bytes, cpu_seconds, last_write_error
+                FROM collector_heartbeat
+                WHERE id = 1
+                """
+            ).fetchone()
+        except sqlite3.Error:
+            self._close_thread_conn()
+            return None
+        if row is None:
+            return None
+        return CollectorHeartbeat(
+            pid=int(row[0]),
+            started_at=float(row[1]),
+            heartbeat_at=float(row[2]),
+            cycle_count=int(row[3]),
+            rss_bytes=int(row[4]),
+            cpu_seconds=float(row[5]),
+            last_write_error=str(row[6]) if row[6] is not None else None,
+        )
+
+    def read_statuses(self) -> list[CollectorJobStatus]:
+        conn = self._connection()
+        if conn is None:
+            return []
+        try:
+            rows = conn.execute(
+                """
+                SELECT key, last_attempt_at, last_success_at, last_error,
+                       last_duration_ms, consecutive_failures, state
+                FROM collector_status
+                ORDER BY key
+                """
+            ).fetchall()
+        except sqlite3.Error:
+            self._close_thread_conn()
+            return []
+        return [
+            CollectorJobStatus(
+                key=str(row[0]),
+                last_attempt_at=float(row[1]),
+                last_success_at=float(row[2]) if row[2] is not None else None,
+                last_error=str(row[3]) if row[3] is not None else None,
+                last_duration_ms=float(row[4]) if row[4] is not None else None,
+                consecutive_failures=int(row[5]),
+                state=str(row[6]),
+            )
+            for row in rows
+        ]
+
+
+# --- Pushed in-memory store sidecars (one writer = serving POST, reader = collector) ----------
+
+
+def _atomic_write_json(path: Path, payload: object) -> None:
+    try:
+        _ensure_real_dir(path.parent)
+        tmp = path.with_suffix(f".tmp.{os.getpid()}.{threading.get_ident()}")
+        encoded = json.dumps(payload, separators=(",", ":")).encode("utf-8")
+        with open(tmp, "wb") as stream:
+            stream.write(encoded)
+        os.replace(tmp, path)
+    except (OSError, SnapshotStoreWriteError) as exc:
+        logger.warning("snapshot sidecar write skipped: %s", type(exc).__name__)
+
+
+def mirror_pushed_reports(ctx: MonitorContext, store: Mapping[str, Any] | None) -> None:
+    """Persist live pushed host reports for the collector process when in snapshot mode."""
+    if store is None or not is_snapshot_serve_mode(ctx):
+        return
+    now_mono = time.monotonic()
+    now_epoch = time.time()
+    rows: list[dict[str, Any]] = []
+    for row in list(store.values()):
+        remaining = row.expires_at_mono - now_mono
+        if remaining <= 0:
+            continue
+        rows.append({
+            "host_id": row.host_id,
+            "document": row.document,
+            "received_at_epoch": now_epoch - max(0.0, now_mono - row.received_at_mono),
+            "expires_at_epoch": now_epoch + remaining,
+            "collected_at": row.collected_at.isoformat(),
+            "workers_status": row.workers_status,
+        })
+    _atomic_write_json(snapshot_dir(ctx) / PUSHED_REPORTS_FILE, {"rows": rows})
+
+
+def load_pushed_reports(
+    ctx: MonitorContext,
+    store: dict[str, Any] | None,
+    *,
+    report_cls: Callable[..., Any],
+) -> None:
+    """Load non-expired pushed host reports mirrored by the serving process."""
+    if store is None:
+        return
+    path = snapshot_dir(ctx) / PUSHED_REPORTS_FILE
+    try:
+        raw = json.loads(path.read_bytes().decode("utf-8"))
+    except (OSError, ValueError):
+        return
+    if not isinstance(raw, dict) or not isinstance(raw.get("rows"), list):
+        return
+    now_mono = time.monotonic()
+    now_epoch = time.time()
+    fresh: dict[str, Any] = {}
+    for item in raw["rows"]:
+        if not isinstance(item, dict):
+            continue
+        try:
+            expires_epoch = float(item["expires_at_epoch"])
+            if expires_epoch <= now_epoch:
+                continue
+            received_epoch = float(item["received_at_epoch"])
+            collected_at = datetime.fromisoformat(str(item["collected_at"]))
+            host_id = str(item["host_id"])
+            document = item["document"]
+            if not isinstance(document, dict):
+                continue
+            fresh[host_id] = report_cls(
+                host_id=host_id,
+                document=document,
+                received_at_mono=now_mono - max(0.0, now_epoch - received_epoch),
+                expires_at_mono=now_mono + (expires_epoch - now_epoch),
+                collected_at=collected_at,
+                workers_status=str(item.get("workers_status") or "unreported"),
+            )
+        except (KeyError, TypeError, ValueError):
+            continue
+    store.clear()
+    store.update(fresh)
+
+
+def mirror_pushed_presence(ctx: MonitorContext, store: Mapping[tuple[str, str, str], Any] | None) -> None:
+    """Persist live pushed observer heartbeats for the collector process when in snapshot mode."""
+    if store is None or not is_snapshot_serve_mode(ctx):
+        return
+    now_mono = time.monotonic()
+    now_epoch = time.time()
+    rows: list[dict[str, Any]] = []
+    for row in list(store.values()):
+        remaining = row.expires_at_mono - now_mono
+        if remaining <= 0:
+            continue
+        rows.append({
+            "agent": row.agent,
+            "kind": row.kind,
+            "task_id": row.task_id,
+            "epic": row.epic,
+            "status": row.status,
+            "summary": row.summary,
+            "host_id": row.host_id,
+            "instance_id": row.instance_id,
+            "ctx_tokens": row.ctx_tokens,
+            "window_tokens": row.window_tokens,
+            "updated_at": row.updated_at,
+            "updated_at_epoch": now_epoch - max(0.0, now_mono - row.updated_at_mono),
+            "expires_at_epoch": now_epoch + remaining,
+        })
+    _atomic_write_json(snapshot_dir(ctx) / PUSHED_PRESENCE_FILE, {"rows": rows})
+
+
+def load_pushed_presence(
+    ctx: MonitorContext,
+    store: dict[tuple[str, str, str], Any] | None,
+    *,
+    presence_cls: Callable[..., Any],
+) -> None:
+    """Load non-expired observer heartbeats mirrored by the serving process."""
+    if store is None:
+        return
+    path = snapshot_dir(ctx) / PUSHED_PRESENCE_FILE
+    try:
+        raw = json.loads(path.read_bytes().decode("utf-8"))
+    except (OSError, ValueError):
+        return
+    if not isinstance(raw, dict) or not isinstance(raw.get("rows"), list):
+        return
+    now_mono = time.monotonic()
+    now_epoch = time.time()
+    fresh: dict[tuple[str, str, str], Any] = {}
+    for item in raw["rows"]:
+        if not isinstance(item, dict):
+            continue
+        try:
+            expires_epoch = float(item["expires_at_epoch"])
+            if expires_epoch <= now_epoch:
+                continue
+            updated_epoch = float(item["updated_at_epoch"])
+            row = presence_cls(
+                agent=str(item["agent"]),
+                kind=str(item["kind"]),
+                task_id=item.get("task_id"),
+                epic=item.get("epic"),
+                status=str(item["status"]),
+                summary=item.get("summary"),
+                host_id=str(item["host_id"]),
+                instance_id=item.get("instance_id"),
+                ctx_tokens=item.get("ctx_tokens"),
+                window_tokens=item.get("window_tokens"),
+                updated_at=str(item["updated_at"]),
+                updated_at_mono=now_mono - max(0.0, now_epoch - updated_epoch),
+                expires_at_mono=now_mono + (expires_epoch - now_epoch),
+            )
+            fresh[(row.host_id, row.agent, row.instance_id or "")] = row
+        except (KeyError, TypeError, ValueError):
+            continue
+    store.clear()
+    store.update(fresh)
+
+
+# --- Declarative route snapshot registry -------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class SnapshotSpec:
+    """Declarative contract shared by collector and read-only server."""
+
+    key: str
+    path: str
+    query: str = ""
+    scope: ScopeKind = "public"
+    interval_s: float = 30.0
+    stale_after_s: float = 120.0
+    timeout_s: float = 20.0
+    warming_detail: str = "snapshot not ready"
+    # Optional key of a lightweight dynamic aging hook applied on read.
+    aging_kind: str | None = None
+    # Collector wave: 0 = core fast readings, 1 = medium/DB, 2 = slow/GitHub/composite.
+    wave: int = 1
+
+    @property
+    def request_target(self) -> str:
+        return f"{self.path}?{self.query}" if self.query else self.path
+
+
+def _build_snapshot_specs() -> tuple[SnapshotSpec, ...]:
+    specs: list[SnapshotSpec] = [
+        # Wave 0: fast core local readings (seconds to warm, highest caller frequency)
+        SnapshotSpec("ops:alerts", "/api/ops/v1/alerts", interval_s=30.0, stale_after_s=120.0, wave=0),
+        SnapshotSpec("ops:disk", "/api/ops/v1/disk", interval_s=90.0, stale_after_s=300.0, wave=0),
+        SnapshotSpec("comms:metrics", "/api/comms/v1/metrics", interval_s=45.0, stale_after_s=150.0, wave=0),
+        SnapshotSpec("fleet:seats", "/api/fleet/seats", interval_s=45.0, stale_after_s=150.0, wave=0),
+        SnapshotSpec("fleet:deliveries", "/api/fleet/deliveries", interval_s=45.0, stale_after_s=150.0, wave=0),
+        SnapshotSpec(
+            "fleet:deliveries:25", "/api/fleet/deliveries", query="limit=25",
+            interval_s=45.0, stale_after_s=150.0, wave=0,
+        ),
+        SnapshotSpec(
+            "fleet:deliveries:queued", "/api/fleet/deliveries", query="limit=1&state=queued&since=all",
+            interval_s=45.0, stale_after_s=150.0, wave=0,
+        ),
+        SnapshotSpec(
+            "fleet:deliveries:running", "/api/fleet/deliveries", query="limit=1&state=running&since=all",
+            interval_s=45.0, stale_after_s=150.0, wave=0,
+        ),
+        SnapshotSpec("comms:dead-letters", "/api/comms/v1/dead-letters", interval_s=60.0, stale_after_s=180.0, wave=0),
+        SnapshotSpec(
+            "comms:dead-letters:delivery:25", "/api/comms/v1/dead-letters",
+            query="since=7d&subject_kind=delivery&limit=25",
+            interval_s=60.0, stale_after_s=180.0, wave=0,
+        ),
+        SnapshotSpec(
+            "comms:dead-letters:job:25", "/api/comms/v1/dead-letters",
+            query="since=7d&subject_kind=job&limit=25",
+            interval_s=60.0, stale_after_s=180.0, wave=0,
+        ),
+        SnapshotSpec("epics:v1", "/api/epics/v1", interval_s=60.0, stale_after_s=180.0, wave=0),
+        SnapshotSpec("runtime:logins", "/api/runtime/logins", interval_s=90.0, stale_after_s=600.0, wave=0),
+        SnapshotSpec("runtime:agents", "/api/runtime/agents", interval_s=90.0, stale_after_s=300.0, wave=0),
+        SnapshotSpec(
+            "owner-waits:default", "/api/state/owner-waits/v1", scope="local_only",
+            interval_s=45.0, stale_after_s=150.0, wave=0,
+        ),
+        SnapshotSpec(
+            "owner-waits:monitor", "/api/state/owner-waits/v1", query="view=monitor", scope="local_only",
+            interval_s=45.0, stale_after_s=150.0, wave=0,
+        ),
+        SnapshotSpec(
+            "cto:retros", "/api/cto/retros", scope="local_only",
+            interval_s=120.0, stale_after_s=360.0, wave=0,
+        ),
+        SnapshotSpec(
+            "journal:monitor:24h:100", "/api/journal", query="since=24h&limit=100&view=monitor", scope="local_only",
+            interval_s=45.0, stale_after_s=150.0, wave=0,
+        ),
+        SnapshotSpec(
+            "journal:monitor", "/api/journal", query="view=monitor", scope="local_only",
+            interval_s=45.0, stale_after_s=150.0, wave=0,
+        ),
+        SnapshotSpec(
+            "journal:default", "/api/journal", scope="local_only",
+            interval_s=45.0, stale_after_s=150.0, wave=0,
+        ),
+        SnapshotSpec("delegate:active", "/api/delegate/active", interval_s=30.0, stale_after_s=90.0, wave=0),
+        SnapshotSpec(
+            "delegate:active:monitor", "/api/delegate/active", query="view=monitor",
+            interval_s=30.0, stale_after_s=90.0, wave=0,
+        ),
+        SnapshotSpec("fleet:workers", "/api/fleet/workers/v1", interval_s=30.0, stale_after_s=90.0, wave=0),
+        SnapshotSpec(
+            "coordinators:trusted", "/api/session-streams/v1/coordinators", scope="caller_scoped",
+            interval_s=45.0, stale_after_s=150.0, wave=0,
+        ),
+        SnapshotSpec(
+            "coordinators:public", "/api/session-streams/v1/coordinators", scope="caller_scoped",
+            interval_s=45.0, stale_after_s=150.0, wave=0,
+        ),
+        # Wave 1: task-store, routing-budget, worktrees, telemetry, ACP
+        SnapshotSpec(
+            "routing-budget:dispatch", "/api/state/routing-budget",
+            interval_s=60.0, stale_after_s=ROUTING_BUDGET_MAX_AGE_S, timeout_s=45.0,
+            warming_detail="routing budget warming", aging_kind="routing_budget", wave=1,
+        ),
+        SnapshotSpec(
+            "routing-budget:dispatch:subs", "/api/state/routing-budget", query="include_subscriptions=true",
+            interval_s=60.0, stale_after_s=ROUTING_BUDGET_MAX_AGE_S, timeout_s=45.0,
+            warming_detail="routing budget warming", aging_kind="routing_budget", wave=1,
+        ),
+        SnapshotSpec(
+            "routing-budget:acp", "/api/state/routing-budget", query="transport=acp",
+            interval_s=120.0, stale_after_s=ROUTING_BUDGET_MAX_AGE_S, timeout_s=45.0,
+            warming_detail="routing budget warming", aging_kind="routing_budget", wave=1,
+        ),
+        SnapshotSpec(
+            "ai-accounts:v1", "/api/ai-accounts/v1",
+            interval_s=60.0, stale_after_s=900.0, timeout_s=30.0,
+            warming_detail="AI account figures warming", wave=1,
+        ),
+        SnapshotSpec("delegate:recent", "/api/delegate/recent", interval_s=60.0, stale_after_s=180.0, timeout_s=30.0, wave=1),
+        SnapshotSpec(
+            "delegate:tasks:all:500", "/api/delegate/tasks", query="status=all&limit=500",
+            interval_s=60.0, stale_after_s=180.0, timeout_s=30.0, wave=1,
+        ),
+        SnapshotSpec(
+            "fleet:acp:conversations", "/api/fleet/acp/conversations",
+            interval_s=60.0, stale_after_s=180.0, timeout_s=30.0, wave=1,
+        ),
+        SnapshotSpec(
+            "runtime:routing", "/api/runtime/routing",
+            interval_s=60.0, stale_after_s=_ROUTING_STALE_AFTER_S, timeout_s=30.0,
+            aging_kind="runtime_routing", wave=1,
+        ),
+        SnapshotSpec("worktrees", "/api/worktrees", interval_s=120.0, stale_after_s=300.0, timeout_s=30.0, wave=1),
+        SnapshotSpec(
+            "telemetry:tasks:trusted", "/api/telemetry/v1/tasks", scope="caller_scoped",
+            interval_s=120.0, stale_after_s=360.0, timeout_s=30.0, wave=1,
+        ),
+        SnapshotSpec(
+            "telemetry:tasks:public", "/api/telemetry/v1/tasks", scope="caller_scoped",
+            interval_s=120.0, stale_after_s=360.0, timeout_s=30.0, wave=1,
+        ),
+        SnapshotSpec(
+            "telemetry:errors:trusted", "/api/telemetry/v1/errors", scope="caller_scoped",
+            interval_s=120.0, stale_after_s=360.0, timeout_s=30.0, wave=1,
+        ),
+        SnapshotSpec(
+            "telemetry:errors:public", "/api/telemetry/v1/errors", scope="caller_scoped",
+            interval_s=120.0, stale_after_s=360.0, timeout_s=30.0, wave=1,
+        ),
+        SnapshotSpec(
+            "telemetry:errors:monitor:trusted", "/api/telemetry/v1/errors", query="view=monitor", scope="caller_scoped",
+            interval_s=120.0, stale_after_s=360.0, timeout_s=30.0, wave=1,
+        ),
+        SnapshotSpec(
+            "telemetry:errors:monitor:public", "/api/telemetry/v1/errors", query="view=monitor", scope="caller_scoped",
+            interval_s=120.0, stale_after_s=360.0, timeout_s=30.0, wave=1,
+        ),
+        SnapshotSpec(
+            "telemetry:capacity:trusted", "/api/telemetry/v1/capacity", scope="caller_scoped",
+            interval_s=120.0, stale_after_s=360.0, timeout_s=30.0, wave=1,
+        ),
+        SnapshotSpec(
+            "telemetry:capacity:public", "/api/telemetry/v1/capacity", scope="caller_scoped",
+            interval_s=120.0, stale_after_s=360.0, timeout_s=30.0, wave=1,
+        ),
+        SnapshotSpec(
+            "telemetry:servers:trusted", "/api/telemetry/v1/servers", scope="caller_scoped",
+            interval_s=120.0, stale_after_s=360.0, timeout_s=20.0, wave=1,
+        ),
+        SnapshotSpec(
+            "telemetry:servers:public", "/api/telemetry/v1/servers", scope="caller_scoped",
+            interval_s=120.0, stale_after_s=360.0, timeout_s=20.0, wave=1,
+        ),
+        SnapshotSpec(
+            "telemetry:process-report:trusted", "/api/telemetry/v1/process-report", scope="caller_scoped",
+            interval_s=120.0, stale_after_s=300.0, timeout_s=45.0,
+            aging_kind="process_report", wave=2,
+        ),
+        SnapshotSpec(
+            "telemetry:process-report:public", "/api/telemetry/v1/process-report", scope="caller_scoped",
+            interval_s=120.0, stale_after_s=300.0, timeout_s=45.0, wave=2,
+        ),
+        # Wave 2: GitHub-backed, model-stats, and composite views (built after wave 0/1 warm caches)
+        SnapshotSpec("releases:v1:p1", "/api/releases/v1", interval_s=120.0, stale_after_s=360.0, timeout_s=30.0, wave=2),
+        SnapshotSpec("git:pull-requests", "/api/git/pull-requests", interval_s=120.0, stale_after_s=360.0, timeout_s=30.0, wave=2),
+        SnapshotSpec(
+            "git:pull-requests:monitor", "/api/git/pull-requests", query="view=monitor",
+            interval_s=120.0, stale_after_s=360.0, timeout_s=30.0, wave=2,
+        ),
+        SnapshotSpec(
+            "milestones:default", "/api/milestones",
+            interval_s=120.0, stale_after_s=360.0, timeout_s=30.0, aging_kind="milestones", wave=2,
+        ),
+        SnapshotSpec(
+            "milestones:monitor", "/api/milestones", query="view=monitor",
+            interval_s=120.0, stale_after_s=360.0, timeout_s=30.0, aging_kind="milestones", wave=2,
+        ),
+        SnapshotSpec(
+            "model-stats:planning", "/api/fleet/model-stats/planning",
+            interval_s=180.0, stale_after_s=480.0, timeout_s=30.0, wave=2,
+        ),
+        SnapshotSpec(
+            "model-stats:planning:monitor", "/api/fleet/model-stats/planning", query="view=monitor",
+            interval_s=180.0, stale_after_s=480.0, timeout_s=30.0, wave=2,
+        ),
+        SnapshotSpec(
+            "monitor:brief:v1", "/api/monitor/brief/v1", scope="local_only",
+            interval_s=60.0, stale_after_s=180.0, timeout_s=30.0, wave=3,
+        ),
+        SnapshotSpec(
+            "orient:steering", "/api/orient", query="lean=true&view=steering&cache_only=true", scope="local_only",
+            interval_s=60.0, stale_after_s=180.0, timeout_s=15.0, wave=3,
+        ),
+    ]
+    for window in _MODEL_STATS_WINDOWS:
+        for view in ("page", "full", "samples"):
+            specs.append(
+                SnapshotSpec(
+                    f"model-stats:{window}:{view}",
+                    "/api/fleet/model-stats",
+                    query=f"window={window}&view={view}",
+                    interval_s=300.0,
+                    stale_after_s=900.0,
+                    timeout_s=90.0,
+                    aging_kind="model_stats",
+                    wave=2,
+                )
+            )
+    return tuple(specs)
+
+
+SNAPSHOT_SPECS: tuple[SnapshotSpec, ...] = _build_snapshot_specs()
+SNAPSHOT_SPECS_BY_KEY: Mapping[str, SnapshotSpec] = {spec.key: spec for spec in SNAPSHOT_SPECS}
+SNAPSHOTTED_PATHS: frozenset[str] = frozenset(spec.path for spec in SNAPSHOT_SPECS)
+
+# Prometheus heavy-collector exposition snapshots (merged with live in-process HTTP + process metrics).
+METRICS_PUBLIC_KEY = "metrics:public"
+METRICS_LOCAL_KEY = "metrics:local"
+METRICS_SNAPSHOT_STALE_AFTER_S = 180.0
+
+
+def _normalized_query(request: Request) -> dict[str, list[str]]:
+    grouped: dict[str, list[str]] = {}
+    for key, value in parse_qsl(request.url.query, keep_blank_values=True):
+        grouped.setdefault(key, []).append(value)
+    return grouped
+
+
+def _single_param(params: Mapping[str, list[str]], name: str, default: str | None = None) -> tuple[bool, str | None]:
+    values = params.get(name)
+    if not values:
+        return True, default
+    if len(values) > 1:
+        return False, None
+    return True, values[0]
+
+
+def _bool_param(raw: str | None, default: bool) -> tuple[bool, bool]:
+    if raw is None:
+        return True, default
+    low = raw.strip().lower()
+    if low in {"1", "true", "yes", "on"}:
+        return True, True
+    if low in {"0", "false", "no", "off"}:
+        return True, False
+    return False, default
+
+
+def resolve_request_snapshot(
+    request: Request,
+    *,
+    is_trusted: bool = True,
+) -> tuple[SnapshotSpec, dict[str, Any]] | None:
+    """Map an incoming GET request to its ``SnapshotSpec`` and extra serving options, or ``None``."""
+    path = request.url.path
+    if path not in SNAPSHOTTED_PATHS:
+        return None
+    params = _normalized_query(request)
+    trust_suffix = "trusted" if is_trusted else "public"
+
+    # Routes with zero query parameters on their snapshotted variant
+    if path in {
+        "/api/ops/v1/alerts",
+        "/api/ops/v1/disk",
+        "/api/fleet/seats",
+        "/api/epics/v1",
+        "/api/runtime/logins",
+        "/api/runtime/agents",
+        "/api/cto/retros",
+        "/api/delegate/recent",
+        "/api/ai-accounts/v1",
+        "/api/runtime/routing",
+        "/api/worktrees",
+        "/api/monitor/brief/v1",
+    }:
+        if params:
+            return None
+        key_map = {
+            "/api/ops/v1/alerts": "ops:alerts",
+            "/api/ops/v1/disk": "ops:disk",
+            "/api/fleet/seats": "fleet:seats",
+            "/api/epics/v1": "epics:v1",
+            "/api/runtime/logins": "runtime:logins",
+            "/api/runtime/agents": "runtime:agents",
+            "/api/cto/retros": "cto:retros",
+            "/api/delegate/recent": "delegate:recent",
+            "/api/ai-accounts/v1": "ai-accounts:v1",
+            "/api/runtime/routing": "runtime:routing",
+            "/api/worktrees": "worktrees",
+            "/api/monitor/brief/v1": "monitor:brief:v1",
+        }
+        return SNAPSHOT_SPECS_BY_KEY[key_map[path]], {}
+
+    if path == "/api/session-streams/v1/coordinators":
+        return None if params else (SNAPSHOT_SPECS_BY_KEY[f"coordinators:{trust_suffix}"], {})
+
+    if path == "/api/comms/v1/metrics":
+        if set(params) - {"include_agent_success"}:
+            return None
+        ok, raw = _single_param(params, "include_agent_success")
+        ok_b, flag = _bool_param(raw, False)
+        return (SNAPSHOT_SPECS_BY_KEY["comms:metrics"], {}) if ok and ok_b and not flag else None
+
+    if path == "/api/fleet/workers/v1":
+        if set(params) - {"host_id"}:
+            return None
+        ok, host = _single_param(params, "host_id")
+        return (SNAPSHOT_SPECS_BY_KEY["fleet:workers"], {}) if ok and host is None else None
+
+    if path == "/api/fleet/acp/conversations":
+        if set(params) - {"limit"}:
+            return None
+        ok, lim = _single_param(params, "limit", "50")
+        return (SNAPSHOT_SPECS_BY_KEY["fleet:acp:conversations"], {}) if ok and lim == "50" else None
+
+    if path == "/api/releases/v1":
+        if set(params) - {"page"}:
+            return None
+        ok, page = _single_param(params, "page", "1")
+        return (SNAPSHOT_SPECS_BY_KEY["releases:v1:p1"], {}) if ok and page == "1" else None
+
+    if path == "/api/delegate/active":
+        if set(params) - {"view"}:
+            return None
+        ok, view = _single_param(params, "view")
+        if not ok:
+            return None
+        if view is None:
+            return SNAPSHOT_SPECS_BY_KEY["delegate:active"], {}
+        if view == "monitor":
+            return SNAPSHOT_SPECS_BY_KEY["delegate:active:monitor"], {}
+        return None
+
+    if path == "/api/delegate/tasks":
+        if set(params) - {"status", "limit"}:
+            return None
+        ok_s, status = _single_param(params, "status", "all")
+        ok_l, lim_raw = _single_param(params, "limit", "50")
+        if not (ok_s and ok_l and status == "all" and lim_raw is not None):
+            return None
+        try:
+            limit = int(lim_raw)
+        except ValueError:
+            return None
+        if not 1 <= limit <= 500:
+            return None
+        return SNAPSHOT_SPECS_BY_KEY["delegate:tasks:all:500"], {"slice_tasks_limit": limit}
+
+    if path == "/api/comms/v1/dead-letters":
+        allowed = {"since", "limit", "offset", "include_cleanup", "subject_kind"}
+        if set(params) - allowed:
+            return None
+        ok_si, since = _single_param(params, "since", "7d")
+        ok_li, lim = _single_param(params, "limit", "50")
+        ok_of, off = _single_param(params, "offset", "0")
+        ok_cl, cl_raw = _single_param(params, "include_cleanup")
+        ok_cl_b, cl = _bool_param(cl_raw, False)
+        ok_sk, sk = _single_param(params, "subject_kind")
+        if not (ok_si and ok_li and ok_of and ok_cl and ok_cl_b and ok_sk and since == "7d" and off == "0" and not cl):
+            return None
+        if sk is None and lim == "50":
+            return SNAPSHOT_SPECS_BY_KEY["comms:dead-letters"], {}
+        if sk == "delivery" and lim == "25":
+            return SNAPSHOT_SPECS_BY_KEY["comms:dead-letters:delivery:25"], {}
+        if sk == "job" and lim == "25":
+            return SNAPSHOT_SPECS_BY_KEY["comms:dead-letters:job:25"], {}
+        return None
+
+    if path == "/api/fleet/deliveries":
+        allowed = {"since", "window_by", "limit", "offset", "state"}
+        if set(params) - allowed:
+            return None
+        ok_si, since = _single_param(params, "since", "7d")
+        ok_wb, wb = _single_param(params, "window_by", "created")
+        ok_li, lim = _single_param(params, "limit", "50")
+        ok_of, off = _single_param(params, "offset", "0")
+        ok_st, state = _single_param(params, "state")
+        if not (ok_si and ok_wb and ok_li and ok_of and ok_st and wb == "created" and off == "0"):
+            return None
+        if state is None and since == "7d" and lim == "50":
+            return SNAPSHOT_SPECS_BY_KEY["fleet:deliveries"], {}
+        if state is None and since == "7d" and lim == "25":
+            return SNAPSHOT_SPECS_BY_KEY["fleet:deliveries:25"], {}
+        if state == "queued" and since == "all" and lim == "1":
+            return SNAPSHOT_SPECS_BY_KEY["fleet:deliveries:queued"], {}
+        if state == "running" and since == "all" and lim == "1":
+            return SNAPSHOT_SPECS_BY_KEY["fleet:deliveries:running"], {}
+        return None
+
+    if path == "/api/state/owner-waits/v1":
+        if set(params) - {"view"}:
+            return None
+        ok, view = _single_param(params, "view")
+        if not ok:
+            return None
+        if view is None:
+            return SNAPSHOT_SPECS_BY_KEY["owner-waits:default"], {}
+        if view == "monitor":
+            return SNAPSHOT_SPECS_BY_KEY["owner-waits:monitor"], {}
+        return None
+
+    if path == "/api/journal":
+        if not params:
+            return SNAPSHOT_SPECS_BY_KEY["journal:default"], {}
+        if set(params) == {"view"}:
+            ok_v, view = _single_param(params, "view")
+            if ok_v and view == "monitor":
+                return SNAPSHOT_SPECS_BY_KEY["journal:monitor"], {}
+        if set(params) == {"since", "limit", "view"}:
+            ok_s, since = _single_param(params, "since")
+            ok_l, lim = _single_param(params, "limit")
+            ok_v, view = _single_param(params, "view")
+            if ok_s and ok_l and ok_v and since == "24h" and lim == "100" and view == "monitor":
+                return SNAPSHOT_SPECS_BY_KEY["journal:monitor:24h:100"], {}
+        return None
+
+    if path == "/api/git/pull-requests":
+        if set(params) - {"view"}:
+            return None
+        ok, view = _single_param(params, "view")
+        if not ok:
+            return None
+        if view is None:
+            return SNAPSHOT_SPECS_BY_KEY["git:pull-requests"], {}
+        if view == "monitor":
+            return SNAPSHOT_SPECS_BY_KEY["git:pull-requests:monitor"], {}
+        return None
+
+    if path == "/api/milestones":
+        if set(params) - {"view"}:
+            return None
+        ok, view = _single_param(params, "view")
+        if not ok:
+            return None
+        if view is None:
+            return SNAPSHOT_SPECS_BY_KEY["milestones:default"], {}
+        if view == "monitor":
+            return SNAPSHOT_SPECS_BY_KEY["milestones:monitor"], {}
+        return None
+
+    if path == "/api/fleet/model-stats/planning":
+        if set(params) - {"view"}:
+            return None
+        ok, view = _single_param(params, "view")
+        if not ok:
+            return None
+        if view is None:
+            return SNAPSHOT_SPECS_BY_KEY["model-stats:planning"], {}
+        if view == "monitor":
+            return SNAPSHOT_SPECS_BY_KEY["model-stats:planning:monitor"], {}
+        return None
+
+    if path == "/api/fleet/model-stats":
+        if set(params) - {"window", "view"}:
+            return None
+        ok_w, window = _single_param(params, "window", "7d")
+        ok_v, view = _single_param(params, "view", "full")
+        if ok_w and ok_v and window in _MODEL_STATS_WINDOWS and view in {"page", "full", "samples"}:
+            return SNAPSHOT_SPECS_BY_KEY[f"model-stats:{window}:{view}"], {}
+        return None
+
+    if path == "/api/state/routing-budget":
+        if set(params) - {"fresh_codexbar", "transport", "include_subscriptions"}:
+            return None
+        ok_f, f_raw = _single_param(params, "fresh_codexbar")
+        ok_fb, fresh = _bool_param(f_raw, False)
+        ok_t, transport = _single_param(params, "transport", "dispatch")
+        ok_s, s_raw = _single_param(params, "include_subscriptions")
+        ok_sb, inc_subs = _bool_param(s_raw, False)
+        if not (ok_f and ok_fb and ok_t and ok_s and ok_sb) or fresh:
+            return None
+        if transport == "dispatch":
+            key = "routing-budget:dispatch:subs" if inc_subs else "routing-budget:dispatch"
+            return SNAPSHOT_SPECS_BY_KEY[key], {}
+        if transport == "acp" and not inc_subs:
+            return SNAPSHOT_SPECS_BY_KEY["routing-budget:acp"], {}
+        return None
+
+    if path in {
+        "/api/telemetry/v1/tasks",
+        "/api/telemetry/v1/capacity",
+        "/api/telemetry/v1/servers",
+        "/api/telemetry/v1/process-report",
+    }:
+        if path in {"/api/telemetry/v1/tasks", "/api/telemetry/v1/capacity"}:
+            if set(params) - {"hours"}:
+                return None
+            ok_h, hours = _single_param(params, "hours", "24")
+            if not (ok_h and hours == "24"):
+                return None
+        elif params:
+            return None
+        base_map = {
+            "/api/telemetry/v1/tasks": "telemetry:tasks",
+            "/api/telemetry/v1/capacity": "telemetry:capacity",
+            "/api/telemetry/v1/servers": "telemetry:servers",
+            "/api/telemetry/v1/process-report": "telemetry:process-report",
+        }
+        return SNAPSHOT_SPECS_BY_KEY[f"{base_map[path]}:{trust_suffix}"], {}
+
+    if path == "/api/telemetry/v1/errors":
+        if set(params) - {"view", "hours"}:
+            return None
+        ok_h, hours = _single_param(params, "hours", "24")
+        ok_v, view = _single_param(params, "view")
+        if not (ok_h and ok_v and hours == "24"):
+            return None
+        if view is None:
+            return SNAPSHOT_SPECS_BY_KEY[f"telemetry:errors:{trust_suffix}"], {}
+        if view == "monitor":
+            return SNAPSHOT_SPECS_BY_KEY[f"telemetry:errors:monitor:{trust_suffix}"], {}
+        return None
+
+    if path == "/api/orient":
+        if set(params) == {"lean", "view", "cache_only"}:
+            ok_l, l_raw = _single_param(params, "lean")
+            ok_lb, lean = _bool_param(l_raw, False)
+            ok_v, view = _single_param(params, "view")
+            ok_c, c_raw = _single_param(params, "cache_only")
+            ok_cb, cache_only = _bool_param(c_raw, False)
+            if ok_l and ok_lb and lean and ok_v and view == "steering" and ok_c and ok_cb and cache_only:
+                return SNAPSHOT_SPECS_BY_KEY["orient:steering"], {}
+        return None
+
+    return None
+
+
+# --- Dynamic aging & HTTP response construction ------------------------------------------------
+
+
+def _true_age_s(record: SnapshotRecord, now: float) -> float:
+    anchor = record.collected_at
+    if record.observed_at is not None:
+        anchor = min(anchor, record.observed_at)
+    return max(0.0, now - anchor)
+
+
+def _etag_matches(request: Request, etag: str) -> bool:
+    inm = request.headers.get("if-none-match")
+    if not inm:
+        return False
+    for token in inm.split(","):
+        cleaned = token.strip()
+        if cleaned == "*" or cleaned == etag or cleaned.removeprefix("W/") == etag:
+            return True
+    return False
+
+
+def _withdraw_stale_routing_budget(payload: dict[str, Any]) -> dict[str, Any]:
+    """Fail closed on a routing-budget snapshot older than ``ROUTING_BUDGET_MAX_AGE_S``.
+
+    Mirrors ``state_router._withdraw_routing_authorization`` without importing
+    the state router so ``snapshot_store`` stays an acyclic leaf module.
+    """
+    recommendation = payload.get("recommendation")
+    if isinstance(recommendation, dict):
+        recommendation = dict(recommendation)
+        recommendation["primary_agent_for_code"] = None
+        warnings = list(recommendation.get("warnings") or [])
+        note = "snapshot older than the stale threshold; recommendation withdrawn"
+        if note not in warnings:
+            warnings.append(note)
+        recommendation["warnings"] = warnings
+        recommendation["rationale"] = "Snapshot is past the stale threshold and cannot authorize a lane."
+        payload["recommendation"] = recommendation
+    agents = payload.get("agents")
+    if isinstance(agents, dict):
+        rewritten: dict[str, Any] = {}
+        for lane, info in agents.items():
+            if not isinstance(info, dict):
+                rewritten[str(lane)] = info
+                continue
+            updated = dict(info)
+            if "eligible" in updated:
+                updated["eligible"] = False
+            if "status" in updated:
+                updated["status"] = "unknown"
+            health = updated.get("health")
+            if isinstance(health, dict) and "eligible" in health:
+                health = dict(health)
+                health["eligible"] = False
+                updated["health"] = health
+            rewritten[str(lane)] = updated
+        payload["agents"] = rewritten
+    if isinstance(payload.get("ranked_by_headroom"), list):
+        payload["ranked_by_headroom"] = []
+    if isinstance(payload.get("pools"), dict):
+        payload["pools"] = {
+            pool: {
+                **panel_values.mapping(row),
+                "status": "unknown",
+                "stale": True,
+                "target_verdict": "unknown",
+                "spend_allowed": False,
+                "used_pct": None,
+                "required_burn_pct_per_hour": None,
+                "unspent_headroom": {
+                    "status": "unknown",
+                    "reason": "stale",
+                    "projected_left_pct": None,
+                    "resets_in_s": None,
+                },
+                "projected_left_at_target_pct": None,
+                "burn_pct_per_hour": None,
+            }
+            for pool, row in payload["pools"].items()
+        }
+    if payload.get("preferred_claude_account") is not None:
+        payload["preferred_claude_account"] = None
+    if "preferred_claude_account_reason" in payload:
+        payload["preferred_claude_account_reason"] = "budget_stale"
+    return payload
+
+
+def _apply_dynamic_aging(
+    spec: SnapshotSpec,
+    record: SnapshotRecord,
+    age_s: float,
+    options: Mapping[str, Any],
+) -> tuple[bytes, str, bool]:
+    """Return ``(body, etag, force_stale)`` after any contract-required aging."""
+    slice_limit = options.get("slice_tasks_limit")
+    if isinstance(slice_limit, int) and slice_limit < 500:
+        data = json.loads(record.body)
+        if isinstance(data, dict) and isinstance(data.get("tasks"), list):
+            sliced = {"total": data.get("total"), "tasks": data["tasks"][:slice_limit]}
+            body = json.dumps(sliced, separators=(",", ":")).encode("utf-8")
+            return body, compute_etag(body), False
+
+    if spec.aging_kind is None:
+        return record.body, record.etag, False
+
+    if spec.aging_kind == "routing_budget":
+        if age_s <= ROUTING_BUDGET_MAX_AGE_S:
+            return record.body, record.etag, False
+        data = json.loads(record.body)
+        if isinstance(data, dict):
+            diag = dict(data.get("diagnostics") or {})
+            diag["data_age_s"] = round(age_s, 1)
+            diag["stale"] = True
+            data["diagnostics"] = diag
+            data = _withdraw_stale_routing_budget(data)
+            body = json.dumps(data, separators=(",", ":")).encode("utf-8")
+            return body, compute_etag(body), True
+        return record.body, record.etag, True
+
+    if spec.aging_kind == "runtime_routing":
+        if age_s <= _ROUTING_STALE_AFTER_S:
+            return record.body, record.etag, False
+        data = json.loads(record.body)
+        if isinstance(data, dict) and isinstance(data.get("recent"), dict):
+            recent = dict(data["recent"])
+            recent["age_s"] = round(age_s, 3)
+            data["recent"] = recent
+            body = json.dumps(data, separators=(",", ":")).encode("utf-8")
+            return body, compute_etag(body), True
+        return record.body, record.etag, True
+
+    if spec.aging_kind == "process_report":
+        if age_s < _PROCESS_REPORT_REFRESH_S:
+            return record.body, record.etag, False
+        data = json.loads(record.body)
+        if isinstance(data, dict) and isinstance(data.get("freshness"), dict):
+            freshness = dict(data["freshness"])
+            freshness["report_stale"] = True
+            data["freshness"] = freshness
+            body = json.dumps(data, separators=(",", ":")).encode("utf-8")
+            return body, compute_etag(body), True
+        return record.body, record.etag, True
+
+    if spec.aging_kind == "milestones":
+        if age_s <= spec.stale_after_s:
+            return record.body, record.etag, False
+        data = json.loads(record.body)
+        if isinstance(data, dict):
+            data["age_seconds"] = round(age_s, 1)
+            data["stale"] = True
+            body = json.dumps(data, separators=(",", ":")).encode("utf-8")
+            return body, compute_etag(body), True
+        return record.body, record.etag, True
+
+    if spec.aging_kind == "model_stats":
+        if age_s <= spec.stale_after_s:
+            return record.body, record.etag, False
+        data = json.loads(record.body)
+        if isinstance(data, dict) and "age_seconds" in data:
+            data["age_seconds"] = round(age_s, 1)
+            body = json.dumps(data, separators=(",", ":")).encode("utf-8")
+            return body, compute_etag(body), True
+        return record.body, record.etag, True
+
+    return record.body, record.etag, False
+
+
+def build_warming_response(spec: SnapshotSpec) -> JSONResponse:
+    """Immediate fail-closed response when the store has no snapshot for ``spec`` yet."""
+    if spec.warming_detail in {"routing budget warming", "AI account figures warming"}:
+        content: dict[str, Any] = {"detail": spec.warming_detail}
+    else:
+        content = {
+            "detail": spec.warming_detail,
+            "status": "unavailable",
+            "availability": "unavailable",
+            "reason": "snapshot_not_ready",
+        }
+    return JSONResponse(
+        status_code=503,
+        content=content,
+        headers={
+            **panel_values.snapshot_headers(None, spec.stale_after_s, unavailable=True),
+            "Retry-After": "2",
+            "X-Snapshot-Source": "store-empty",
+        },
+    )
+
+
+def build_snapshot_response(
+    request: Request,
+    spec: SnapshotSpec,
+    record: SnapshotRecord,
+    *,
+    options: Mapping[str, Any] | None = None,
+    now: float | None = None,
+) -> Response:
+    """Build the HTTP response from a persisted ``SnapshotRecord`` with true wall-clock age."""
+    current = time.time() if now is None else now
+    age_s = _true_age_s(record, current)
+    body, etag, force_stale = _apply_dynamic_aging(spec, record, age_s, options or {})
+    freshness = panel_values.snapshot_headers(
+        None if record.unavailable else age_s,
+        record.stale_after_s,
+        unavailable=record.unavailable,
+        stale=force_stale or (not record.unavailable and age_s > record.stale_after_s),
+    )
+    headers: dict[str, str] = {}
+    for k, v in record.headers.items():
+        lk = k.lower()
+        if lk in {
+            "content-length",
+            "content-encoding",
+            "content-type",
+            "etag",
+            "x-snapshot-age-s",
+            "x-snapshot-stale-after-s",
+            "x-snapshot-state",
+            "x-request-duration-ms",
+        }:
+            continue
+        headers[k] = v
+    headers.update(freshness)
+    headers["ETag"] = etag
+    headers["X-Snapshot-Source"] = "store"
+
+    if record.status_code == 200 and not record.unavailable and _etag_matches(request, etag):
+        return Response(status_code=304, headers=headers)
+
+    return Response(
+        content=body,
+        status_code=record.status_code,
+        media_type=record.content_type,
+        headers=headers,
+    )
+
+
+def get_snapshot_reader(ctx: MonitorContext) -> SnapshotStoreReader:
+    """Context-scoped read-only snapshot store reader (closed automatically on app exit)."""
+    reader: SnapshotStoreReader = ctx.runtime.get_or_create_resource(
+        "monitor-snapshot-reader",
+        lambda: SnapshotStoreReader(snapshot_db_path(ctx)),
+    )
+    return reader
+
+
+@dataclass(frozen=True)
+class _SnapshotRouteLabel:
+    """Minimal route stand-in so ``resilience.route_template`` records the exact path label."""
+
+    path: str
+
+
+class SnapshotServeMiddleware:
+    """Innermost ASGI middleware serving snapshotted GET routes from the SQLite WAL store.
+
+    Runs inside ``MonitorResponseHeadersMiddleware``, ``PrometheusMetricsMiddleware``,
+    ``opsec_path_sanitizer_middleware``, ``resilience_middleware``,
+    ``MonitorBrowserRequestMiddleware`` and ``MonitorRequestBodyLimitMiddleware`` so
+    every security, OPSEC, resilience and Prometheus contract stays identical.
+    Non-snapshotted methods, paths or query variants fall straight through to FastAPI.
+    Never mutates shared module-level routers, so snapshot and legacy apps can coexist
+    in one process.
+    """
+
+    def __init__(
+        self,
+        app: ASGIApp,
+        *,
+        ctx: MonitorContext,
+        local_access_refusal: Callable[[Request], str | None],
+        local_refusal_response: Callable[[Request], JSONResponse | None],
+    ) -> None:
+        self.app = app
+        self._ctx = ctx
+        self._local_access_refusal = local_access_refusal
+        self._local_refusal_response = local_refusal_response
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if scope.get("type") != "http" or scope.get("method") != "GET":
+            await self.app(scope, receive, send)
+            return
+        if scope.get("path") not in SNAPSHOTTED_PATHS:
+            await self.app(scope, receive, send)
+            return
+        request = Request(scope, receive=receive)
+        is_trusted = self._local_access_refusal(request) is None
+        matched = resolve_request_snapshot(request, is_trusted=is_trusted)
+        if matched is None:
+            await self.app(scope, receive, send)
+            return
+        spec, options = matched
+        scope["route"] = _SnapshotRouteLabel(spec.path)
+        if spec.scope == "local_only":
+            refusal = self._local_refusal_response(request)
+            if refusal is not None:
+                await refusal(scope, receive, send)
+                return
+        reader = get_snapshot_reader(self._ctx)
+        record = reader.read_snapshot(spec.key)
+        response: Response
+        if record is None:
+            response = build_warming_response(spec)
+        else:
+            if record.content_type == "application/json" or record.content_type.endswith("+json"):
+                request.state.snapshot_json_prevalidated = True
+            response = build_snapshot_response(request, spec, record, options=options)
+        await response(scope, receive, send)
+
+
+def parse_observed_at_epoch(payload: object) -> float | None:
+    """Extract the oldest valid observation timestamp from a JSON payload when present."""
+    if not isinstance(payload, Mapping):
+        return None
+    for field_name in ("observed_at", "as_of", "computed_at", "generated_at"):
+        raw = payload.get(field_name)
+        parsed = panel_values.parse_iso_datetime(raw) if isinstance(raw, str) else None
+        if parsed is not None:
+            return parsed.astimezone(UTC).timestamp()
+    recent = payload.get("recent")
+    if isinstance(recent, Mapping):
+        raw = recent.get("as_of")
+        parsed = panel_values.parse_iso_datetime(raw) if isinstance(raw, str) else None
+        if parsed is not None:
+            return parsed.astimezone(UTC).timestamp()
+    return None
+
+
+def encode_query(params: Mapping[str, str]) -> str:
+    return urlencode(sorted(params.items()))

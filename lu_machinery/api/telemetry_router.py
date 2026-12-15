@@ -87,7 +87,7 @@ def _process_report_snapshot(ctx: MonitorContext) -> PeriodicSnapshot[_ProcessRe
 @asynccontextmanager
 async def _telemetry_lifespan(app):
     ctx = getattr(app.state, "ctx", None)
-    if ctx is None:
+    if ctx is None or getattr(app.state, "disable_background_loops", False) or getattr(app.state, "snapshot_mode", "legacy") == "snapshot":
         yield
         return
     async with _process_report_snapshot(ctx).lifespan():

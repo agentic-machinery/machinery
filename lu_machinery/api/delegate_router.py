@@ -65,6 +65,9 @@ def recent_snapshot(ctx: MonitorContext) -> PeriodicSnapshot[dict[str, Any]]:
 
 @asynccontextmanager
 async def _active_lifespan(app):
+    if getattr(app.state, "disable_background_loops", False) or getattr(app.state, "snapshot_mode", "legacy") == "snapshot":
+        yield
+        return
     async with active_snapshot(app.state.ctx).lifespan(), recent_snapshot(app.state.ctx).lifespan():
         yield
 
