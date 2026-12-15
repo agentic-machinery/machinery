@@ -5,6 +5,7 @@ import io
 import json
 import os
 import subprocess
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -12,7 +13,7 @@ import pytest
 from lu_machinery.dispatcher import cli, git, ownership, worker
 from lu_machinery.fleet_comms import peer_relay
 from lu_machinery.orchestration import fleet_repos, pr_ownership
-from lu_machinery.review import record_cf_verdict
+from lu_machinery.review import closeout_cli, record_cf_verdict
 
 TASK = "placed-writer"
 NONCE = "a" * 32
@@ -23,6 +24,7 @@ REPO = "example/machinery"
 
 @pytest.fixture
 def authority(tmp_path, monkeypatch):
+    monkeypatch.delenv(ownership.PLACED_WORKTREE_ENV, raising=False)
     monkeypatch.setenv("LU_TASKS_DIR", str(tmp_path))
     (tmp_path / f"{TASK}.json").write_text(json.dumps({
         "task_id": TASK, "run_nonce": NONCE, "status": "running", "mode": "workspace-write",
@@ -33,6 +35,55 @@ def authority(tmp_path, monkeypatch):
     monkeypatch.setattr(pr_ownership, "_gh_pr", lambda repo, number, **_: dict(pr))
     monkeypatch.setattr(fleet_repos, "resolve_active_fleet_repo", lambda key: SimpleNamespace(active_github=REPO))
     return pr
+
+
+@pytest.mark.parametrize("repo", ["public", "machinery"])
+@pytest.mark.parametrize("verb", ["review-budget", "review-resolve"])
+def test_review_relay_finds_bound_checkout_without_shell_roots(authority, tmp_path, monkeypatch, capsys, repo, verb):
+    """A forced command can read the task store but lacks both default and sibling checkout settings."""
+    from tests.conftest import HOST_BINDING_ENV_VARS
+    from tests.host_context.conftest import build_host_layout, installed_hook_env
+
+    layout = build_host_layout(tmp_path / "host")
+    settings = installed_hook_env(layout)
+    tasks = Path(settings["LU_TASKS_DIR"])
+    tasks.mkdir(parents=True)
+    record = json.loads((tmp_path / f"{TASK}.json").read_text())
+    record["repo"] = repo
+    (tasks / f"{TASK}.json").write_text(json.dumps(record))
+    for name in (*HOST_BINDING_ENV_VARS, "LU_REPOS_ROOT"):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv("LU_HOST_CONTEXT", str(layout.file))
+    monkeypatch.setattr(os, "environ", os.environ.copy())  # the one-shot relay projects roots into its process
+    monkeypatch.chdir(tmp_path)
+
+    def budget(repository, number, *, head):
+        assert (repository, number, head) == (REPO, 17, HEAD)
+        assert Path.cwd() == Path(layout.data["repos"][repo])
+        return {"admitted": True}
+
+    def moved_target(mode, root, *, pr_number, expected_head_sha):
+        assert (mode, root, pr_number, expected_head_sha) == ("pr", Path(layout.data["repos"][repo]), 17, HEAD)
+        return SimpleNamespace(head_sha="c" * 40)
+
+    monkeypatch.setattr(record_cf_verdict, "budget_check", budget)
+    monkeypatch.setattr(closeout_cli, "resolve_review_target", moved_target)
+    request = {"verb": verb, "task": TASK, "nonce": NONCE, "repo": REPO, "pr": 17, "head": HEAD}
+    code = peer_relay.serve("test-peer", json.dumps(request), io.BytesIO())
+    result = json.loads(capsys.readouterr().out)
+    if verb == "review-budget":
+        assert code == 0 and result == {"admitted": True}
+    else:
+        assert code == 1 and result["reason_code"] == "relay_review_head_moved"
+
+
+@pytest.mark.parametrize("verb", ["review-budget", "review-resolve"])
+def test_review_relay_never_opens_another_repository(authority, monkeypatch, capsys, verb):
+    """A caller-supplied repository must not select a checkout outside the parent task."""
+    monkeypatch.setattr(git, "resolve_repo", lambda key: pytest.fail("foreign checkout accessed"))
+    request = {"verb": verb, "task": TASK, "nonce": NONCE, "repo": "other/repo", "pr": 17, "head": HEAD}
+    assert peer_relay.serve("test-peer", json.dumps(request), io.BytesIO()) == 3
+    assert json.loads(capsys.readouterr().out)["error"] == "relay_review_cross_repository"
 
 
 @pytest.mark.parametrize(("changes", "code"), [

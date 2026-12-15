@@ -15,8 +15,8 @@ from types import SimpleNamespace
 import pytest
 
 from lu_machinery import host_context
-from lu_machinery.dispatcher import cli, git, hands_serve, placement, store, worker, write_boundary
-from lu_machinery.dispatcher.types import Invocation
+from lu_machinery.dispatcher import cli, environment, git, hands_serve, placement, store, worker, write_boundary
+from lu_machinery.dispatcher.types import Invocation, TaskSpec
 from lu_machinery.fleet_comms import peer_relay
 from lu_machinery.orchestration import dispatch_admission
 from lu_machinery.review import review_lineage
@@ -195,6 +195,7 @@ def world(tmp_path, monkeypatch, capsys, hermetic_monitor):
     monkeypatch.setenv("LU_STATE_ROOT", str(state))
     monkeypatch.setenv("LU_TASKS_DIR", str(tasks))
     monkeypatch.delenv("TRACEPARENT", raising=False)
+    monkeypatch.delenv(worker.ownership.PLACED_WORKTREE_ENV, raising=False)
     monkeypatch.delenv("LU_PLACEMENT_SETTINGS", raising=False)
     metadata = {"key": "machinery", "github": REPO, "role": "public-code"}
     monkeypatch.setattr(git, "resolve_repo", lambda _key=None: (repo, metadata))
@@ -226,14 +227,14 @@ def world(tmp_path, monkeypatch, capsys, hermetic_monitor):
     default_config = state / "placement.json"
     override_config = tmp_path / "override.json"
 
-    def enable(classes=("codex:read-only",), *, use_default=False):
+    def enable(classes=("codex:read-only",), *, use_default=False, weight="manual_only"):
         config = default_config if use_default else override_config
         config.write_text(json.dumps({
             "settings": {"enabled": True, "import_free_floor_bytes": 1, "retry_interval_s": 0.02},
             "protocol_version": 1, "wheel_sha256": WHEEL,
             "bind_address": "10.20.30.1", "private_network_subnet_cidr": "10.20.30.0/24",
             "servers": {PEER: {"address": "10.20.30.2", "host_key_alias": "fixture", "identity_file": str(tmp_path / "key"),
-                               "known_hosts_file": str(tmp_path / "known_hosts"), "weight": "manual_only", "worker_limit": 1,
+                               "known_hosts_file": str(tmp_path / "known_hosts"), "weight": weight, "worker_limit": 1,
                                "classes": list(classes), "runner_reserve_bytes": 16}},
             "classes": {name: {"memory_bytes": 64, "cpu": 1} for name in classes},
         }))
@@ -249,10 +250,10 @@ def world(tmp_path, monkeypatch, capsys, hermetic_monitor):
                 monkeypatch.delenv(name, raising=False)
         monkeypatch.setenv(host_context.CONTEXT_ENV, str(binding))
 
-    def dispatch(*args, task=TASK):
+    def dispatch(*args, task=TASK, initialize_process=False):
         code = cli.main(["dispatch", "--agent", "codex", "--model", MODEL, "--mode", "read-only", "--repo", "machinery",
                          "--base", "HEAD", "--prompt", "Review this public checkout.", "--task-id", task,
-                         "--initiator", "claude-cto", *args])
+                         "--initiator", "claude-cto", *args], initialize_process=initialize_process)
         return code, capsys.readouterr()
 
     def supervise(task=TASK):
@@ -262,6 +263,142 @@ def world(tmp_path, monkeypatch, capsys, hermetic_monitor):
     return SimpleNamespace(tasks=tasks, hands=hands, enable=enable, dispatch=dispatch, supervise=supervise,
                            index=index, messages=messages, metadata=metadata, repo=repo,
                            default_config=default_config, bind_state=bind_state, build=build)
+
+
+@pytest.fixture
+def local_origin(world, tmp_path, monkeypatch):
+    remote = tmp_path / "remote.git"
+    run_git(tmp_path, "clone", "-q", "--bare", str(world.repo), str(remote))
+    run_git(world.repo, "remote", "set-url", "origin", str(remote))
+    run_git(world.repo, "fetch", "-q", "origin")
+    world.metadata.update(github=str(remote), transport="file")
+    world.hands.origin = str(remote)
+    monkeypatch.setattr(worker.agy_sandbox, "public_repository", lambda slug: slug == str(remote))
+    return remote
+
+
+@pytest.mark.parametrize("caller", ["cto", "coordinator", "worker-review", "ready-queue"])
+def test_automatic_dispatch_does_not_lose_host_override(world, monkeypatch, caller):
+    """Dropping the host override silently sends children to main when the default is absent."""
+    override = world.enable(weight="normal")
+    args = ["--dry-run"]
+    if caller in {"coordinator", "worker-review"}:
+        options = {}
+        if caller == "coordinator":
+            options = {"orchestrator_stream": "epic:9", "orchestrator_run_nonce": "abcdef12"}
+            monkeypatch.setattr(environment, "orchestrator_identity",
+                                lambda *_a, **_kw: SimpleNamespace(slot="test-slot", session_epic="test"))
+        else:
+            from lu_machinery.review import record_cf_verdict
+
+            head = run_git(world.repo, "rev-parse", "HEAD")
+            monkeypatch.setattr(record_cf_verdict, "_pr", lambda *_: {"headRefName": "topic", "headRefOid": head})
+            monkeypatch.setattr(record_cf_verdict, "_pr_files_and_tier", lambda *_: ([], "high"))
+            monkeypatch.setattr(git, "review_branch_start", lambda *_a, **_kw: head)
+            monkeypatch.setattr(cli.checks, "check_branch_author_families", lambda *_: None)
+            args.extend(["--pr", "42", "--branch", "topic", "--pinned-head", head])
+        parent = TaskSpec("parent", "codex", MODEL, "high", "workspace-write", world.repo,
+                          world.tasks / "parent.prompt", world.tasks / "parent.result", options=options)
+        env = worker._provider_env(parent)
+        assert env.get(placement.SETTINGS_ENV) == str(override)
+        monkeypatch.setattr(os, "environ", env)
+    elif caller == "ready-queue":
+        args.extend(["--initiator", "ready-queue", "--worktree"])
+    code, output = world.dispatch(*args, initialize_process=caller == "ready-queue")
+    assert code == 0, output.err
+    assert json.loads(output.out)["server"] == PEER
+
+
+def test_worker_empty_placement_override_cannot_enable_default(world, monkeypatch):
+    """An explicitly disabled parent must not re-enable the configured default in a worker."""
+    world.enable(weight="normal", use_default=True)
+    monkeypatch.setenv(placement.SETTINGS_ENV, "")
+    spec = TaskSpec("parent", "codex", MODEL, "high", "workspace-write", world.repo,
+                    world.tasks / "parent.prompt", world.tasks / "parent.result")
+    assert worker._provider_env(spec).get(placement.SETTINGS_ENV) == ""
+
+
+@pytest.mark.parametrize("explicit", [False, True])
+def test_busy_main_cannot_veto_idle_peer_write(world, local_origin, monkeypatch, explicit):
+    """The local load and memory precheck must not veto an admitted peer at plan or reservation."""
+    world.enable(("codex:workspace-write",), weight="normal")
+    monkeypatch.setattr(dispatch_admission, "probe_host", lambda: dispatch_admission.HostProbe(
+        mem_available_bytes=1, load1=1000, cpu_count=1, proc_available=True))
+    args = ("--mode", "workspace-write", "--base", "origin/main")
+    code, output = world.dispatch(*args, "--server", "main", "--dry-run")
+    assert code == 3 and "MemAvailable" in output.err and "1-minute load" in output.err, output.err
+    target = ("--server", PEER) if explicit else ()
+    code, output = world.dispatch(*args, *target, "--dry-run")
+    assert code == 0, output.err
+    assert json.loads(output.out)["server"] == PEER
+    code, output = world.dispatch(*args, *target)
+    assert code == 0, output.err
+    assert store.read(TASK)["server"] == PEER and world.index.count(PEER) == 1
+
+
+@pytest.mark.parametrize("resource", ["available_memory_bytes", "available_cpu"])
+def test_peer_shortfall_cannot_be_covered_by_idle_main(world, monkeypatch, resource):
+    """A peer below its class reserve is never selected, even by an explicit request."""
+    world.enable(weight="normal")
+    hello = world.hands.hello()
+    monkeypatch.setattr(world.hands, "hello", lambda: {**hello, resource: 0})
+    code, output = world.dispatch("--dry-run")
+    assert code == 0, output.err
+    assert json.loads(output.out)["placement"]["refused"] == {PEER: "does_not_fit"}
+    code, output = world.dispatch("--server", PEER, "--dry-run")
+    assert code == 2 and "does_not_fit" in output.err
+
+
+@pytest.mark.parametrize("case", ["branch", "pr", "inputs", "write-inputs", "symlink", "not-directory"])
+def test_main_only_dependencies_never_reach_a_peer(world, local_origin, case):
+    """Automatic placement strands takeovers or staged files. A forced peer must explain the dependency."""
+    world.enable(("codex:read-only", "codex:workspace-write"), weight="normal")
+    args = ["--dry-run"]
+    if case in {"branch", "pr", "write-inputs"}:
+        args.extend(["--mode", "workspace-write", "--base", "origin/main"])
+    if case in {"branch", "pr"}:
+        run_git(local_origin, "branch", "topic", "main")
+        args.extend(["--branch", "topic"] if case == "branch" else ["--pr", "42"])
+        reason = "ownership"
+    else:
+        inputs = world.tasks / f"{TASK}.inputs"
+        if case == "symlink":
+            inputs.symlink_to(world.tasks / "missing")
+        elif case == "not-directory":
+            inputs.touch()
+        else:
+            inputs.mkdir()
+            (inputs / ".hidden").write_text("staged")
+        reason = ".inputs"
+    code, output = world.dispatch(*args)
+    assert code == 0, output.err
+    assert json.loads(output.out)["server"] == "main"
+    code, output = world.dispatch(*args, "--server", PEER)
+    assert code == 2 and "placement_requires_main" in output.err and reason in output.err, output.err
+    assert not world.hands.hello_calls and store.read(TASK, missing_ok=True) is None
+
+
+def test_empty_input_directory_does_not_strand_eligible_work(world):
+    """Creating the staging directory without staging files must not disable placement."""
+    world.enable(weight="normal")
+    (world.tasks / f"{TASK}.inputs").mkdir()
+    code, output = world.dispatch("--dry-run")
+    assert code == 0 and json.loads(output.out)["server"] == PEER, output.err
+
+
+def test_input_scan_failure_cannot_mean_empty(world, monkeypatch):
+    """A directory may open successfully but fail when its contents are enumerated."""
+    inputs = world.tasks / f"{TASK}.inputs"
+    inputs.mkdir()
+    scan = os.scandir
+
+    def fail_inputs(path):
+        if isinstance(path, int) and os.path.samefile(path, inputs):
+            raise PermissionError
+        return scan(path)
+
+    monkeypatch.setattr(os, "scandir", fail_inputs)
+    assert "cannot verify" in placement.main_only_reason(store.record_path(TASK), takeover=False)
 
 
 @pytest.mark.parametrize("source", ["binding", "state-root", "override"])
@@ -567,17 +704,12 @@ def test_placed_push_hook_uses_runtime_when_checkout_contains_an_old_checker(tmp
                                   "branch_deleted", "outside_owned_paths", "reverted_outside_owned_paths",
                                   "pushed_then_deleted", "supervisor_dies_landing", "worker_pushed", "worker_merged",
                                   "opsec_refused", "artifact_directory_refused"])
-def test_placed_write_run_lands_its_peer_commits_only_on_its_own_branch(world, tmp_path, monkeypatch, case):
+def test_placed_write_run_lands_its_peer_commits_only_on_its_own_branch(world, local_origin, tmp_path, monkeypatch, case):
     """Defect class: a placed workspace-write run had no path to deliver; its commits on the peer must reach the
     task branch through main's landing (one fast-forward and one gated push, inside the run's commit claim, under
     the run's current grants), and never overwrite or recreate other work. A worker that published its tip itself
     (its branch, or its merged pull request after the branch was deleted) gets no second push from main."""
-    remote = tmp_path / "remote.git"
-    run_git(tmp_path, "clone", "-q", "--bare", str(world.repo), str(remote))
-    run_git(world.repo, "remote", "set-url", "origin", str(remote))
-    run_git(world.repo, "fetch", "-q", "origin")
-    world.metadata.update(github=str(remote), transport="file")
-    world.hands.origin = str(remote)
+    remote = local_origin
     # The peer's write launch rebinds the host context and product (``worker._placed_write_start``): pin both, so
     # this test reads no host binding and restores whatever the process had.
     from lu_machinery.common.repo_root import PRODUCT_ROOT_ENV
@@ -588,7 +720,6 @@ def test_placed_write_run_lands_its_peer_commits_only_on_its_own_branch(world, t
             monkeypatch.setenv(name, os.environ[name])
         else:
             monkeypatch.delenv(name, raising=False)
-    monkeypatch.setattr(worker.agy_sandbox, "public_repository", lambda slug: slug == str(remote))
     monkeypatch.setattr(worker.scratch.environment, "TASK_SCRATCH_BASE", tmp_path / "var-tmp")
     monkeypatch.setattr(worker.scratch.environment, "TASK_SCRATCH_PATH_MAX", 4096)  # the test base is longer
     (tmp_path / "var-tmp").mkdir()
@@ -676,14 +807,15 @@ def test_placed_write_run_lands_its_peer_commits_only_on_its_own_branch(world, t
     monkeypatch.setattr(worker, "communicate", running)
     world.enable(("codex:workspace-write",))
     owned = "docs/" if case == "outside_owned_paths" else "placed.txt"
-    pr_branch = ()
-    if case == "branch_deleted":  # a dispatched PR branch: the landing leases the head the remote held at dispatch
+    if case == "branch_deleted":
         run_git(remote, "branch", "pr-head", "main")
-        pr_branch = ("--branch", "pr-head")
     code, output = world.dispatch("--server", PEER, "--mode", "workspace-write", "--base", "origin/main",
-                                  "--owned-path", owned, *pr_branch)
+                                  "--owned-path", owned)
     assert code == 0, output.err
     dispatched = store.read(TASK)
+    if case == "branch_deleted":  # Recovery must still protect a takeover admitted before the placement restriction.
+        dispatched["publish_branch"] = "pr-head"
+        store.replace(dispatched, require_existing=True)
     branch, start = dispatched.get("publish_branch") or dispatched["worktree_branch"], dispatched["worktree_start_sha"]
     if case == "branch_deleted":  # cleanup deleted the PR branch meanwhile: main never recreates it
         run_git(remote, "branch", "-D", "pr-head")
