@@ -543,17 +543,16 @@ const UNPARSED_REASON_LABELS = {
 };
 const unparsedReasonLabel = (reason) => UNPARSED_REASON_LABELS[reason] || String(reason || "unknown").replaceAll("_", " ");
 const START_REFUSAL_LABELS = {
-  account: "Account refused",
+  account_check: "Account refused",
   admission_capacity: "Admission capacity",
-  boundary: "Sandbox boundary",
-  eligibility: "Model eligibility",
+  boundary_refusal: "Sandbox boundary",
   headroom: "Headroom limit",
   model_unavailable: "Model unavailable",
-  placement: "Placement unavailable",
-  review_setup: "Review setup",
   review_setup_refusal: "Review setup",
-  setup: "Launch setup",
+  route_eligibility: "Model eligibility",
+  setup_refusal: "Launch setup",
   unknown: "Unknown cause",
+  worker_placement: "Placement unavailable",
 };
 const startRefusalLabel = (cause) => START_REFUSAL_LABELS[cause] || String(cause || "unknown").replaceAll("_", " ");
 function reasonCell(count, sample) {
@@ -1386,7 +1385,8 @@ function levelsAnswer(selected) {
   return `First-round approval for ${esc(selected.model)} by effort level: ${andList(levels.map(said))}.`;
 }
 function renderLevels() {
-  const data = current && current.data;
+  if (!current) return;
+  const data = current.data;
   const selected = data && (data.review_levels || []).find((entry) => entry.model === $("level-model").value);
   if (!selected) { $("levels").textContent = ""; setAnswer("levels-answer", "No review tasks in this window."); return; }
   setAnswer("levels-answer", levelsAnswer(selected));
@@ -1522,14 +1522,55 @@ const WORK_GROUP_COLORS = {
 };
 const workCategoryLabel = (cat) => WORK_CATEGORY_LABELS[cat] || String(cat || "other").replaceAll("_", " ");
 
+function hasApproval(r) {
+  return typeof r.approved_eventually === "number" ? r.approved_eventually > 0 : typeof r.first_round_approved === "number" && r.first_round_approved > 0;
+}
+function reviewPrecisionOf(r) {
+  if (r.real_precision != null && (r.real_n || 0) >= lowBelow()) return r.real_precision;
+  if (r.file_precision != null && (r.file_n || 0) >= lowBelow()) return r.file_precision;
+  return r.real_precision != null ? r.real_precision : (r.file_precision ?? null);
+}
+function reviewPrecisionText(r) {
+  if (r.real_precision != null) return `${pc(r.real_precision)} real finding precision (${num(r.real_n)} labelled)`;
+  if (r.file_precision != null) return `${pc(r.file_precision)} file-change precision (${num(r.file_n)} settled)`;
+  return "no settled blocking-finding precision yet";
+}
+function qualitySelection(allRows, keep, qualifies) {
+  const all = Array.isArray(allRows) ? allRows : [];
+  const leader = all.find((r) => r.identity === "catalog" && qualifies(r)) || null;
+  const rows = all.filter((r) => keep(r.model));
+  const filter = picked();
+  const selected = filter ? (rows.find((r) => r.model === filter) || rows[0] || null) : null;
+  const selectedIsLeader = Boolean(leader && rows.includes(leader) && (!filter || leader.model === filter));
+  return {all, rows, leader, filter, selected, selectedIsLeader};
+}
+function qualityLeaderAnswer(allRows, keep, qualifies, cfg) {
+  const sel = qualitySelection(allRows, keep, qualifies);
+  const {leader, filter, selected} = sel;
+  if (!sel.rows.length) {
+    if (!filter) return cfg.empty;
+    return `No ${cfg.activity} for ${esc(filter)} in this window${leader ? ` (${esc(leader.model)} leads all models ${cfg.leadRef(leader)})` : ""}.`;
+  }
+  if (sel.selectedIsLeader) return cfg.leader(leader, sel);
+  if (filter && selected) {
+    const vs = leader ? `${esc(leader.model)} leads all models ${cfg.leadRef(leader)}` : `no catalog ${cfg.noun} qualifies to lead ${cfg.domain} in this window`;
+    return `${cfg.own(selected, sel)}; ${vs}.`;
+  }
+  return cfg.none(sel);
+}
+const codeQualifies = (r) => typeof r.prs === "number" && r.prs >= lowBelow() && r.first_round_approved != null && hasApproval(r);
+const reviewQualifies = (r) => !r.low_sample && typeof reviewPrecisionOf(r) === "number" && reviewPrecisionOf(r) > 0;
+const contentReviewedPrs = (r) => typeof r.reviewed_prs === "number" && r.reviewed_prs > 0 ? r.reviewed_prs : 0;
+const contentQualifies = (r) => contentReviewedPrs(r) >= lowBelow() && r.first_round_approved != null && hasApproval(r);
+
 function renderQualityCode(data) {
-  const rows = (data.charts?.quality_leaders?.code_writing || []).filter((r) => keepAuthor(r.model));
+  const {rows, leader} = qualitySelection(data.charts?.quality_leaders?.code_writing, keepAuthor, codeQualifies);
   const catalogRows = rows.filter((r) => r.identity === "catalog");
   const shown = catalogRows.length ? catalogRows : rows;
   $("quality-code-meta").textContent = `${num(shown.reduce((s, r) => s + (r.prs || 0), 0))} reviewed PRs · ${num(shown.reduce((s, r) => s + (r.code_tasks || 0), 0))} code/infra tasks`;
   if (!shown.length) return '<p class="muted">No code or infra writing activity in this selection.</p>';
-  const body = shown.map((r, idx) => {
-    const top = idx === 0 && !r.low_sample && r.prs >= lowBelow() && r.first_round_approved !== null;
+  const body = shown.map((r) => {
+    const top = leader === r;
     const approval = r.first_round_approved !== null
       ? `${share(r.first_round_approved, r.prs)} <span class="muted">(${ciText(r.first_round_ci)})</span>`
       : "—";
@@ -1547,23 +1588,30 @@ function renderQualityCode(data) {
   return table(["Model", "Reviewed PRs", "First-round approval (range)", "Rounds / PR", "7-day rework", "Code/infra merged", "Hours / merge"], body);
 }
 function qualityCodeAnswer(data) {
-  const rows = (data.charts?.quality_leaders?.code_writing || []).filter((r) => keepAuthor(r.model));
-  const eligible = rows.filter((r) => r.identity === "catalog" && r.prs >= lowBelow() && r.first_round_approved !== null);
-  if (!eligible.length) return `No catalog model has ${lowBelow()} or more reviewed PRs in this selection yet.`;
-  const top = eligible[0];
-  const rw = top.rework_rate !== null ? `, ${pc(top.rework_rate)} 7-day rework (${num(top.rework_merges)} merges)` : "";
-  const merged = top.code_landed_rate !== null ? `, and ${pc(top.code_landed_rate)} merged across ${plural(top.code_tasks, "code/infra task")}` : "";
-  return `${esc(top.model)} leads code quality at ${pc(top.first_round_approved)} first-round PR approval (${num(top.prs)} PRs)${rw}${merged}.`;
+  const details = (m) => (m.rework_rate != null ? `, ${pc(m.rework_rate)} 7-day rework (${num(m.rework_merges)} merges)` : "")
+    + (m.code_landed_rate != null ? `, and ${pc(m.code_landed_rate)} merged across ${plural(m.code_tasks, "code/infra task")}` : "");
+  return qualityLeaderAnswer(data.charts?.quality_leaders?.code_writing, keepAuthor, codeQualifies, {
+    activity: "code or infra writing activity", domain: "code quality", noun: "model",
+    empty: `No catalog model has ${lowBelow()} or more reviewed PRs in this selection yet.`,
+    leadRef: (l) => `at ${pc(l.first_round_approved)} (${num(l.prs)} PRs)`,
+    leader: (top) => `${esc(top.model)} leads code quality at ${pc(top.first_round_approved)} first-round PR approval (${num(top.prs)} PRs)${details(top)}.`,
+    own: (m) => m.prs > 0 && m.first_round_approved != null
+      ? `${esc(m.model)} has ${pc(m.first_round_approved)} first-round PR approval (${plural(m.prs, "reviewed PR")}${m.prs < lowBelow() ? ", low sample" : ""})${details(m)}`
+      : `${esc(m.model)} has no reviewed code PRs yet${m.code_landed_rate != null ? ` (${pc(m.code_landed_rate)} merged across ${plural(m.code_tasks, "code/infra task")})` : ""}`,
+    none: ({all}) => all.some((r) => r.identity === "catalog" && r.prs >= lowBelow() && r.first_round_approved != null)
+      ? `No catalog model has an approved code PR among models with ${lowBelow()} or more reviewed PRs, so no model is called best at code.`
+      : `No catalog model has ${lowBelow()} or more reviewed PRs in this selection yet.`,
+  });
 }
 
 function renderQualityReview(data) {
-  const rows = (data.charts?.quality_leaders?.reviews || []).filter((r) => keepModel(r.model));
+  const {rows, leader} = qualitySelection(data.charts?.quality_leaders?.reviews, keepModel, reviewQualifies);
   const catalogRows = rows.filter((r) => r.identity === "catalog");
   const shown = catalogRows.length ? catalogRows : rows;
   $("quality-review-meta").textContent = `${num(shown.reduce((s, r) => s + (r.reviews || 0), 0))} reviews across ${num(shown.length)} models`;
   if (!shown.length) return '<p class="muted">No review activity in this selection.</p>';
-  const body = shown.map((r, idx) => {
-    const top = idx === 0 && !r.low_sample && (r.real_precision !== null || r.file_precision !== null);
+  const body = shown.map((r) => {
+    const top = leader === r;
     const realPrec = r.real_precision !== null
       ? `${share(r.real_precision, r.real_n)} <span class="muted">(${num(r.real_n)})</span>` : "—";
     const filePrec = r.file_precision !== null
@@ -1582,17 +1630,17 @@ function renderQualityReview(data) {
   return table(["Reviewer", "Real finding precision", "File-change precision", "Readable verdicts %", "Serious (P0–P2) / review", "Approve %", "Reviews (volume)"], body);
 }
 function qualityReviewAnswer(data) {
-  const rows = (data.charts?.quality_leaders?.reviews || []).filter((r) => keepModel(r.model));
-  const eligible = rows.filter((r) => r.identity === "catalog" && !r.low_sample);
-  if (!eligible.length) return `No catalog reviewer has ${lowBelow()} or more readable verdicts in this selection yet.`;
-  const top = eligible[0];
-  const prec = top.real_precision !== null
-    ? `${pc(top.real_precision)} real finding precision (${num(top.real_n)} labelled)`
-    : top.file_precision !== null
-      ? `${pc(top.file_precision)} file-change precision (${num(top.file_n)} settled)`
-      : "no settled blocking-finding precision yet";
-  const readable = top.readable_rate !== null ? `, ${pc(top.readable_rate)} readable verdicts` : "";
-  return `${esc(top.model)} leads review accuracy with ${prec}${readable} (${plural(top.reviews, "review")}).`;
+  const readableOf = (m) => m.readable_rate != null ? `, ${pc(m.readable_rate)} readable verdicts` : "";
+  return qualityLeaderAnswer(data.charts?.quality_leaders?.reviews, keepModel, reviewQualifies, {
+    activity: "review activity", domain: "review accuracy", noun: "reviewer",
+    empty: `No catalog reviewer has ${lowBelow()} or more readable verdicts in this selection yet.`,
+    leadRef: (l) => `with ${reviewPrecisionText(l)}`,
+    leader: (top) => `${esc(top.model)} leads review accuracy with ${reviewPrecisionText(top)}${readableOf(top)} (${plural(top.reviews, "review")}).`,
+    own: (m) => `${esc(m.model)} has ${reviewPrecisionText(m)}${readableOf(m)} (${plural(m.reviews, "review")}${m.low_sample ? ", low sample" : ""})`,
+    none: ({all}) => all.some((r) => r.identity === "catalog" && !r.low_sample)
+      ? `No catalog reviewer with ${lowBelow()} or more readable verdicts has positive settled blocking-finding precision yet, so no model is called best at reviews.`
+      : `No catalog reviewer has ${lowBelow()} or more readable verdicts in this selection yet.`,
+  });
 }
 
 function renderQualityRefusals(data) {
@@ -1630,32 +1678,28 @@ function qualityRefusalsAnswer(data) {
   return `${esc(top.reviewer)} reviewing ${esc(top.author)} requested changes most often: ${pc(top.refusal_rate)} across ${plural(top.rounds, "round")} (${num(top.approved)} approved, ${num(top.changes_requested)} changes requested)${fixTxt}.`;
 }
 
-function contentAcceptedPrs(r) {
-  return typeof r.accepted_prs === "number" && r.accepted_prs > 0 ? r.accepted_prs : 0;
-}
 function renderQualityContent(data) {
-  const rows = (data.charts?.quality_leaders?.content || []).filter((r) => keepAuthor(r.model));
+  const {rows, leader} = qualitySelection(data.charts?.quality_leaders?.content, keepAuthor, contentQualifies);
   const catalogRows = rows.filter((r) => r.identity === "catalog");
   const shown = catalogRows.length ? catalogRows : rows;
-  const totalAccPrs = shown.reduce((s, r) => s + contentAcceptedPrs(r), 0);
+  const totalRevPrs = shown.reduce((s, r) => s + contentReviewedPrs(r), 0);
   const totalW = shown.reduce((s, r) => s + (r.writing_tasks || 0), 0);
   const totalR = shown.reduce((s, r) => s + (r.review_tasks || 0), 0);
-  $("quality-content-meta").textContent = `${num(totalAccPrs)} reviewed content PRs · ${num(totalW)} content writes (delivery) · ${num(totalR)} content checks`;
+  $("quality-content-meta").textContent = `${num(totalRevPrs)} reviewed content PRs · ${num(totalW)} content writes (delivery) · ${num(totalR)} content checks`;
   if (!shown.length) return '<p class="muted">No content writing or content review activity in this selection.</p>';
-  const eligibleLeader = shown.find((r) => r.identity === "catalog" && contentAcceptedPrs(r) >= lowBelow() && r.first_round_approved !== null);
   const body = shown.map((r) => {
-    const accPrs = contentAcceptedPrs(r);
-    const top = eligibleLeader === r;
+    const revPrs = contentReviewedPrs(r);
+    const top = leader === r;
     const rowTasks = (r.writing_tasks || 0) + (r.review_tasks || 0);
     const noAccLabel = r.writing_tasks ? plural(r.writing_tasks, "write task") : plural(rowTasks, "task");
-    const accCount = accPrs
-      ? nOf({n: accPrs, low_sample: accPrs < lowBelow()})
+    const accCount = revPrs
+      ? nOf({n: revPrs, low_sample: revPrs < lowBelow()})
       : `<span class="missing">No acceptance recorded</span><br><span class="muted">(${noAccLabel})</span>`;
-    const accFirst = accPrs && r.first_round_approved !== null
-      ? `${share(r.first_round_approved, accPrs)} <span class="muted">(${ciText(r.first_round_ci)})</span>`
+    const accFirst = revPrs && r.first_round_approved !== null
+      ? `${share(r.first_round_approved, revPrs)} <span class="muted">(${ciText(r.first_round_ci)})</span>`
       : '<span class="muted">Unknown</span>';
-    const accEv = accPrs && r.approved_eventually !== null
-      ? share(r.approved_eventually, accPrs)
+    const accEv = revPrs && r.approved_eventually !== null
+      ? share(r.approved_eventually, revPrs)
       : '<span class="muted">Unknown</span>';
     const wDone = r.writing_tasks ? `${share(r.writing_done_rate, r.writing_tasks)} <span class="muted">(${num(r.writing_done)}/${num(r.writing_tasks)})</span>` : "—";
     const wLand = r.writing_tasks ? `${num(r.writing_landed)} <span class="muted">(${pc(r.writing_landed_rate || 0)})</span>` : "—";
@@ -1676,33 +1720,40 @@ function renderQualityContent(data) {
   ], body);
 }
 function qualityContentAnswer(data) {
-  const rows = (data.charts?.quality_leaders?.content || []).filter((r) => keepAuthor(r.model));
-  const totalW = rows.reduce((s, r) => s + (r.writing_tasks || 0), 0);
-  const totalDone = rows.reduce((s, r) => s + (r.writing_done || 0), 0);
-  const totalLanded = rows.reduce((s, r) => s + (r.writing_landed || 0), 0);
-  const totalR = rows.reduce((s, r) => s + (r.review_tasks || 0), 0);
-  const totalAccPrs = rows.reduce((s, r) => s + contentAcceptedPrs(r), 0);
-  if (!rows.length) return "No content writing or content review activity in this selection.";
-  const eligible = rows.filter((r) => r.identity === "catalog" && contentAcceptedPrs(r) >= lowBelow() && r.first_round_approved !== null);
-  if (eligible.length) {
-    const top = eligible[0];
-    const ev = top.approved_eventually !== null ? `, ${pc(top.approved_eventually)} approved eventually` : "";
-    const deliv = top.writing_tasks
-      ? `; delivery: ${num(top.writing_done)}/${num(top.writing_tasks)} writes finished (${num(top.writing_landed)} merged)`
-      : "";
-    const unaccTasks = rows.filter((r) => contentAcceptedPrs(r) === 0).reduce((s, r) => s + (r.writing_tasks || 0), 0);
-    const unaccNote = unaccTasks ? `; no acceptance recorded for ${plural(unaccTasks, "content write")}` : "";
-    return `${esc(top.model)} leads content acceptance at ${pc(top.first_round_approved)} first-round approval (${plural(top.accepted_prs, "reviewed content PR")}${ev})${deliv}${unaccNote}.`;
-  }
-  const delivPart = totalW
-    ? ` Delivery only: ${num(totalDone)} of ${plural(totalW, "content write")} finished (${num(totalLanded)} merged)`
-    : "";
-  const checksPart = totalR ? `${delivPart ? ", plus " : " Delivery only: "}${plural(totalR, "content check")}` : "";
-  const tail = `${delivPart}${checksPart}${delivPart || checksPart ? "." : ""}`;
-  if (!totalAccPrs) {
-    return `No content acceptance was recorded across ${plural(totalW, "content write")} and ${plural(totalR, "content check")}, so no model is called best at content.${tail}`;
-  }
-  return `No catalog model has ${lowBelow()} or more reviewed content PRs yet (${plural(totalAccPrs, "reviewed content PR")} across ${plural(totalW, "content write")} and ${plural(totalR, "content check")}, low sample), so no model is called best at content.${tail}`;
+  const delivOf = (m) => m.writing_tasks ? `; delivery: ${num(m.writing_done)}/${num(m.writing_tasks)} writes finished (${num(m.writing_landed)} merged)` : "";
+  return qualityLeaderAnswer(data.charts?.quality_leaders?.content, keepAuthor, contentQualifies, {
+    activity: "content writing or content review activity", domain: "content acceptance", noun: "model",
+    empty: "No content writing or content review activity in this selection.",
+    leadRef: (l) => `at ${pc(l.first_round_approved)} (${plural(contentReviewedPrs(l), "reviewed content PR")})`,
+    leader: (top, {rows}) => {
+      const ev = top.approved_eventually != null ? `, ${pc(top.approved_eventually)} approved eventually` : "";
+      const unaccTasks = rows.filter((r) => contentReviewedPrs(r) === 0).reduce((s, r) => s + (r.writing_tasks || 0), 0);
+      return `${esc(top.model)} leads content acceptance at ${pc(top.first_round_approved)} first-round approval (${plural(contentReviewedPrs(top), "reviewed content PR")}${ev})${delivOf(top)}${unaccTasks ? `; no acceptance recorded for ${plural(unaccTasks, "content write")}` : ""}.`;
+    },
+    own: (m) => {
+      const revPrs = contentReviewedPrs(m);
+      if (revPrs > 0 && m.first_round_approved != null) {
+        const ev = m.approved_eventually != null ? `, ${pc(m.approved_eventually)} approved eventually` : "";
+        return `${esc(m.model)} has ${pc(m.first_round_approved)} first-round content approval (${plural(revPrs, "reviewed content PR")}${revPrs < lowBelow() ? ", low sample" : ""}${ev})${delivOf(m)}`;
+      }
+      return `${esc(m.model)} has no recorded content acceptance across ${plural(m.writing_tasks || 0, "content write")} and ${plural(m.review_tasks || 0, "content check")}${delivOf(m)}`;
+    },
+    none: ({rows}) => {
+      const totalW = rows.reduce((s, r) => s + (r.writing_tasks || 0), 0);
+      const totalDone = rows.reduce((s, r) => s + (r.writing_done || 0), 0);
+      const totalLanded = rows.reduce((s, r) => s + (r.writing_landed || 0), 0);
+      const totalR = rows.reduce((s, r) => s + (r.review_tasks || 0), 0);
+      const totalRevPrs = rows.reduce((s, r) => s + contentReviewedPrs(r), 0);
+      const delivPart = totalW ? ` Delivery only: ${num(totalDone)} of ${plural(totalW, "content write")} finished (${num(totalLanded)} merged)` : "";
+      const checksPart = totalR ? `${delivPart ? ", plus " : " Delivery only: "}${plural(totalR, "content check")}` : "";
+      const tail = `${delivPart}${checksPart}${delivPart || checksPart ? "." : ""}`;
+      if (!totalRevPrs) return `No content acceptance was recorded across ${plural(totalW, "content write")} and ${plural(totalR, "content check")}, so no model is called best at content.${tail}`;
+      if (rows.some((r) => r.identity === "catalog" && contentReviewedPrs(r) >= lowBelow() && r.first_round_approved != null)) {
+        return `No catalog model has an approved content PR among models with ${lowBelow()} or more reviewed content PRs (${plural(totalRevPrs, "reviewed content PR")}), so no model is called best at content.${tail}`;
+      }
+      return `No catalog model has ${lowBelow()} or more reviewed content PRs yet (${plural(totalRevPrs, "reviewed content PR")} across ${plural(totalW, "content write")} and ${plural(totalR, "content check")}, low sample), so no model is called best at content.${tail}`;
+    },
+  });
 }
 
 function renderWorkMix(data) {
@@ -1784,11 +1835,40 @@ function renderGlance(data) {
 let current = null;
 let loadGeneration = 0;
 let snapshotClock = null;
+let pendingTimer = null;
 let displayedEpoch = 0;
+const PERIOD_ANSWER_IDS = [
+  "glance-code", "glance-review", "glance-content", "glance-work",
+  "quality-code-answer", "quality-review-answer", "quality-refusals-answer", "quality-content-answer",
+  "work-mix-answer", "rework-answer", "frontier-answer", "trends-answer", "boxes-answer", "ukrainian-answer",
+  "jobs-answer", "accuracy-answer", "strictness-answer", "levels-answer", "matrix-answer",
+  "tokens-answer", "failures-answer", "delivery-answer", "never-answer",
+  "write-answer", "review-answer", "author-answer", "risk-answer", "allowance-answer", "about-answer", "idle",
+];
+const PERIOD_BODY_IDS = [
+  "quality-code-body", "quality-review-body", "quality-refusals-body", "quality-content-body", "work-mix-body",
+  "rework", "chart", "recommend", "trends", "boxes", "ukrainian", "jobs-body",
+  "accuracy", "strictness", "levels", "matrix",
+  "tokens-body", "failures", "delivery-causes", "never-started",
+  "write", "review", "author", "risk", "allowance", "coverage", "limits",
+];
+const PERIOD_META_IDS = [
+  "part-quality-meta", "part-work-categories-meta", "part-work-meta",
+  "quality-code-meta", "quality-review-meta", "quality-refusals-meta", "quality-content-meta", "work-mix-meta",
+  "chart-meta", "jobs-meta", "accuracy-meta", "matrix-meta", "tokens-window",
+  "write-meta", "reviews-meta", "author-meta", "risk-meta",
+];
+const PERIOD_CLEAR_IDS = ["waste", "unparsed-samples"];
 function stopSnapshotClock() {
   if (snapshotClock !== null) {
     clearInterval(snapshotClock);
     snapshotClock = null;
+  }
+}
+function stopPendingTimer() {
+  if (pendingTimer !== null) {
+    clearTimeout(pendingTimer);
+    pendingTimer = null;
   }
 }
 function retireDisplayedAge() {
@@ -1806,31 +1886,39 @@ function paintModelAge(records, label, reading) {
   el.textContent = `${num(records)} settled tasks across all models in ${label}. ${collected}`;
   if (el.classList && typeof el.classList.toggle === "function") el.classList.toggle("warn", stale);
 }
-function setUnavailableState(message, shortReason) {
+function setUnavailableState(message, shortReason, isError = true) {
   current = null;
   const ageEl = $("age");
-  ageEl.innerHTML = `<span class="error">${esc(message)}</span>`;
-  if (ageEl.classList && typeof ageEl.classList.toggle === "function") ageEl.classList.toggle("warn", false);
-  for (const id of ["glance-code", "glance-review", "glance-content", "glance-work"]) {
-    const el = $(id);
-    if (el) el.innerHTML = `<span class="missing">Unknown (${esc(shortReason)}).</span>`;
+  if (ageEl) {
+    ageEl.innerHTML = isError ? `<span class="error">${esc(message)}</span>` : esc(message);
+    if (ageEl.classList && typeof ageEl.classList.toggle === "function") ageEl.classList.toggle("warn", false);
   }
+  const badge = `<span class="missing">Unknown (${esc(shortReason)}).</span>`;
+  for (const [ids, html] of [[PERIOD_ANSWER_IDS, badge], [PERIOD_BODY_IDS, `<p class="muted">${badge}</p>`], [PERIOD_CLEAR_IDS, ""]]) {
+    for (const id of ids) { const el = $(id); if (el) el.innerHTML = html; }
+  }
+  for (const id of PERIOD_META_IDS) { const el = $(id); if (el) el.textContent = `Unknown (${shortReason})`; }
+  if ($("waste-note")) $("waste-note").hidden = true;
 }
 function updatePartSummaries(data) {
   const setMeta = (id, text) => { const el = $(id); if (el) el.textContent = text; };
   const ql = data.charts?.quality_leaders || {};
   const codePrs = (ql.code_writing || []).reduce((s, r) => s + (r.prs || 0), 0);
   const revCount = (ql.reviews || []).reduce((s, r) => s + (r.reviews || 0), 0);
-  const accPrs = (ql.content || []).reduce((s, r) => s + contentAcceptedPrs(r), 0);
-  setMeta("part-quality-meta", `${num(codePrs)} code PRs · ${num(revCount)} reviews · ${num(accPrs)} reviewed content PRs`);
+  const revContentPrs = (ql.content || []).reduce((s, r) => s + contentReviewedPrs(r), 0);
+  setMeta("part-quality-meta", `${num(codePrs)} code PRs · ${num(revCount)} reviews · ${num(revContentPrs)} reviewed content PRs`);
   const wc = data.charts?.work_categories;
   if (wc && Number.isFinite(wc.total_tasks)) {
     const otherPct = typeof wc.other_share === "number" ? `${num(wc.other_share * 100, 1)}% Other` : "Other unknown";
     setMeta("part-work-categories-meta", `${num(wc.total_tasks)} tasks · ${otherPct}`);
+  } else {
+    setMeta("part-work-categories-meta", "Work categories unknown");
   }
   const tu = data.token_use;
   if (tu && Number.isFinite(tu.tokens)) {
     setMeta("part-work-meta", `${compact(tu.tokens)} tokens · write endings, delivery causes, and refusals`);
+  } else {
+    setMeta("part-work-meta", "Tokens unknown · write endings, delivery causes, and refusals");
   }
 }
 function openTargetForHash(rawHash, scroll = true) {
@@ -1973,6 +2061,7 @@ async function loadSamples(name) {
   }
 }
 async function load() {
+  stopPendingTimer();
   const generation = ++loadGeneration;
   const name = $("window").value;
   const samplesPromise = loadSamples(name);
@@ -2022,8 +2111,8 @@ async function load() {
   }
   if (data.status === "pending") {
     retireDisplayedAge();
-    $("age").textContent = `Collecting… retrying in ${retry} s`;
-    setTimeout(load, retry * 1000);
+    setUnavailableState(`Collecting… retrying in ${retry} s`, "collecting", false);
+    pendingTimer = setTimeout(load, retry * 1000);
     return;
   }
   if (data.status !== "ok" || !data.window || typeof data.window.since !== "string" || !Array.isArray(data.models)) {

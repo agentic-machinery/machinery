@@ -233,8 +233,10 @@ The page opens with **At a glance** — the snapshot count and age plus the four
 review accuracy, content acceptance, and work distribution). Detailed sections and tables stay folded until opened;
 following any in-page anchor or direct link (such as `/model-stats#token-use` or `/model-stats#quality-content`)
 opens its section automatically. Content ranks a catalog model as best only on recorded acceptance evidence
-(published content/Ukrainian PR review verdicts, at least 10 PRs); finished and merged counts are shown as delivery
-and missing acceptance is stated explicitly with the task count it applies to.
+(published content/Ukrainian PR review verdicts, `charts.quality_leaders.content[].reviewed_prs` at least 10 PRs with
+at least one approval); finished and merged counts are shown as delivery and missing acceptance is stated explicitly
+with the task count it applies to. Code, review, and content leaders are selected over all rows in the window and keep
+their rank when filtering by model.
 
 Use the window summary to check how old the snapshot is and how many repositories it could read.
 The landing counts are exclusive. A task confirmed by both a commit trailer and a recorded merge

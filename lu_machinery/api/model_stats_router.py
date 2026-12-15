@@ -2327,6 +2327,7 @@ def _quality_leaders(
         first_ci = _wilson(
             round(first_round * prs_n), prs_n,
         ) if (first_round is not None and prs_n > 0) else None
+        approved_eventually = author["approved_eventually"]["value"] if author else None
         rounds_per_pr = author["rounds_per_pr"]["value"] if author else None
         rw = rework_by_model.get(model_name)
         rw_rate = rw["rate"]["value"] if rw and rw.get("rate") else None
@@ -2339,6 +2340,7 @@ def _quality_leaders(
             "prs": prs_n,
             "first_round_approved": first_round,
             "first_round_ci": first_ci,
+            "approved_eventually": approved_eventually,
             "rounds_per_pr": rounds_per_pr,
             "rework_rate": rw_rate,
             "rework_merges": rw_n,
@@ -2352,6 +2354,7 @@ def _quality_leaders(
         item["identity"] != "catalog",
         item["prs"] < LOW_SAMPLE,
         -(item["first_round_approved"] if item["first_round_approved"] is not None else -1.0),
+        -(item["approved_eventually"] if item["approved_eventually"] is not None else -1.0),
         item["rework_rate"] if item["rework_rate"] is not None else 1.0,
         -(item["code_landed_rate"] if item["code_landed_rate"] is not None else -1.0),
         -item["prs"],
@@ -2426,11 +2429,11 @@ def _quality_leaders(
         r_verdict_rows = [r for r in r_rows if r.review is not None and r.review[0] in VERDICTS[:3]]
         r_verdicts = len(r_verdict_rows)
         r_approved = sum(1 for r in r_verdict_rows if r.review is not None and r.review[0] == "correct")
-        accepted_prs = int(c_author["prs"]) if c_author else 0
+        reviewed_prs = int(c_author["prs"]) if c_author else 0
         c_first_round = c_author["first_round_approved"]["value"] if c_author else None
         c_first_ci = (
-            _wilson(round(c_first_round * accepted_prs), accepted_prs)
-            if (c_first_round is not None and accepted_prs > 0)
+            _wilson(round(c_first_round * reviewed_prs), reviewed_prs)
+            if (c_first_round is not None and reviewed_prs > 0)
             else None
         )
         c_eventually = c_author["approved_eventually"]["value"] if c_author else None
@@ -2440,12 +2443,12 @@ def _quality_leaders(
             "model": model_name,
             "identity": identity(model_name),
             "efforts": efforts,
-            "accepted_prs": accepted_prs,
+            "reviewed_prs": reviewed_prs,
             "first_round_approved": c_first_round,
             "first_round_ci": c_first_ci,
             "approved_eventually": c_eventually,
             "rounds_per_pr": c_rounds_per_pr,
-            "acceptance_low_sample": accepted_prs < LOW_SAMPLE,
+            "acceptance_low_sample": reviewed_prs < LOW_SAMPLE,
             "writing_tasks": w_tasks,
             "writing_done": w_done,
             "writing_done_rate": round(w_done / w_tasks, 3) if w_tasks else None,
@@ -2459,8 +2462,8 @@ def _quality_leaders(
         })
     content_models.sort(key=lambda item: (
         item["identity"] != "catalog",
-        item["accepted_prs"] < LOW_SAMPLE,
-        item["accepted_prs"] == 0,
+        item["reviewed_prs"] < LOW_SAMPLE,
+        item["reviewed_prs"] == 0,
         -(item["first_round_approved"] if item["first_round_approved"] is not None else -1.0),
         -(item["approved_eventually"] if item["approved_eventually"] is not None else -1.0),
         item["rounds_per_pr"] if item["rounds_per_pr"] is not None else math.inf,

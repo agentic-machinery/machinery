@@ -6694,11 +6694,13 @@ def test_content_quality_ranks_only_on_recorded_acceptance_and_labels_missing_ev
         by_model = {r["model"]: r for r in content}
         # Model with >= 10 recorded content PR acceptances ranks ahead of delivery-only model.
         assert content[0]["model"] == "gemini-4-neon", (view, content)
-        assert by_model["gemini-4-neon"]["accepted_prs"] == 10, view
+        assert by_model["gemini-4-neon"]["reviewed_prs"] == 10, view
+        assert "accepted_prs" not in by_model["gemini-4-neon"], view
         assert by_model["gemini-4-neon"]["first_round_approved"] == 0.8, view
         assert by_model["gemini-4-neon"]["approved_eventually"] == 1.0, view
         assert by_model["gemini-4-neon"]["acceptance_low_sample"] is False, view
-        assert by_model["claude-opus-5-5"]["accepted_prs"] == 0, view
+        assert by_model["claude-opus-5-5"]["reviewed_prs"] == 0, view
+        assert "accepted_prs" not in by_model["claude-opus-5-5"], view
         assert by_model["claude-opus-5-5"]["acceptance_low_sample"] is True, view
         assert by_model["claude-opus-5-5"]["writing_landed"] == 15, view
 
@@ -6720,7 +6722,7 @@ const Machinery = {panelAgeSeconds: () => 0, panelBoundSeconds: () => 420, plain
 const api = new Function("Machinery", trimmed + "\ncurrent = {data: {low_sample_below: 10}};\nreturn {renderQualityContent, qualityContentAnswer};")(Machinery);
 
 const zeroPayload = {charts: {quality_leaders: {content: [
-  {model: "claude-opus-5-5", identity: "catalog", efforts: ["high"], accepted_prs: 0, first_round_approved: null, first_round_ci: null, approved_eventually: null, writing_tasks: 15, writing_done: 14, writing_done_rate: 0.933, writing_landed: 12, writing_landed_rate: 0.8, review_tasks: 3, review_done: 3, review_results: 0, review_approve_rate: null, low_sample: false},
+  {model: "claude-opus-5-5", identity: "catalog", efforts: ["high"], reviewed_prs: 0, first_round_approved: null, first_round_ci: null, approved_eventually: null, writing_tasks: 15, writing_done: 14, writing_done_rate: 0.933, writing_landed: 12, writing_landed_rate: 0.8, review_tasks: 3, review_done: 3, review_results: 0, review_approve_rate: null, low_sample: false},
 ]}}};
 const zeroAns = api.qualityContentAnswer(zeroPayload);
 const zeroTbl = api.renderQualityContent(zeroPayload);
@@ -6730,7 +6732,7 @@ assert.doesNotMatch(zeroTbl, /Top content/);
 assert.match(zeroTbl, /No acceptance recorded.*15 write tasks/);
 
 const lowPayload = {charts: {quality_leaders: {content: [
-  {model: "gpt-6.2-sol", identity: "catalog", efforts: ["high"], accepted_prs: 2, first_round_approved: 0.5, first_round_ci: [0.095, 0.905], approved_eventually: 1.0, writing_tasks: 12, writing_done: 10, writing_done_rate: 0.833, writing_landed: 9, writing_landed_rate: 0.75, review_tasks: 0, review_done: 0, review_results: 0, review_approve_rate: null, low_sample: false},
+  {model: "gpt-6.2-sol", identity: "catalog", efforts: ["high"], reviewed_prs: 2, first_round_approved: 0.5, first_round_ci: [0.095, 0.905], approved_eventually: 1.0, writing_tasks: 12, writing_done: 10, writing_done_rate: 0.833, writing_landed: 9, writing_landed_rate: 0.75, review_tasks: 0, review_done: 0, review_results: 0, review_approve_rate: null, low_sample: false},
 ]}}};
 const lowAns = api.qualityContentAnswer(lowPayload);
 const lowTbl = api.renderQualityContent(lowPayload);
@@ -6739,8 +6741,8 @@ assert.doesNotMatch(lowTbl, /Top content/);
 assert.match(lowTbl, /Low sample/);
 
 const qualPayload = {charts: {quality_leaders: {content: [
-  {model: "gemini-4-neon", identity: "catalog", efforts: ["high"], accepted_prs: 10, first_round_approved: 0.8, first_round_ci: [0.49, 0.943], approved_eventually: 1.0, writing_tasks: 2, writing_done: 2, writing_done_rate: 1.0, writing_landed: 2, writing_landed_rate: 1.0, review_tasks: 0, review_done: 0, review_results: 0, review_approve_rate: null, low_sample: true},
-  {model: "claude-opus-5-5", identity: "catalog", efforts: ["high"], accepted_prs: 0, first_round_approved: null, first_round_ci: null, approved_eventually: null, writing_tasks: 15, writing_done: 15, writing_done_rate: 1.0, writing_landed: 15, writing_landed_rate: 1.0, review_tasks: 0, review_done: 0, review_results: 0, review_approve_rate: null, low_sample: false},
+  {model: "gemini-4-neon", identity: "catalog", efforts: ["high"], reviewed_prs: 10, first_round_approved: 0.8, first_round_ci: [0.49, 0.943], approved_eventually: 1.0, writing_tasks: 2, writing_done: 2, writing_done_rate: 1.0, writing_landed: 2, writing_landed_rate: 1.0, review_tasks: 0, review_done: 0, review_results: 0, review_approve_rate: null, low_sample: true},
+  {model: "claude-opus-5-5", identity: "catalog", efforts: ["high"], reviewed_prs: 0, first_round_approved: null, first_round_ci: null, approved_eventually: null, writing_tasks: 15, writing_done: 15, writing_done_rate: 1.0, writing_landed: 15, writing_landed_rate: 1.0, review_tasks: 0, review_done: 0, review_results: 0, review_approve_rate: null, low_sample: false},
 ]}}};
 const qualAns = api.qualityContentAnswer(qualPayload);
 const qualTbl = api.renderQualityContent(qualPayload);
@@ -6850,3 +6852,270 @@ assert.match(api.neverStartedAnswer(refusedModels), /admission capacity \(4\)/);
 })().catch((err) => { console.error(err); process.exitCode = 1; });
 """
     subprocess.run(["node", "-e", node_code], cwd=machinery_path("api/dashboards"), check=True, timeout=15)
+
+
+def test_quality_leader_selection_across_code_reviews_and_content():
+    """Defect class (#2597 F1): crowning a filtered non-leading model or a 0%-approved / zero-precision model as
+    leader in code, review, or content quality scorecards."""
+    node_code = r"""
+const assert = require("node:assert/strict");
+const fs = require("node:fs");
+const html = fs.readFileSync("model-stats.html", "utf8");
+const script = html.split('<script src="/machinery.js"></script>')[1].split("<script>")[1].split("</script>")[0];
+const trimmed = script.split('\n$("window").addEventListener')[0];
+const elems = new Map();
+const getEl = (id) => {
+  if (!elems.has(id)) elems.set(id, {id, textContent: "", innerHTML: "", value: "", hidden: false, options: [], classList: {toggle(){}}});
+  return elems.get(id);
+};
+globalThis.document = {getElementById: getEl, querySelectorAll: () => []};
+const Machinery = {panelAgeSeconds: () => 0, panelBoundSeconds: () => 420, plainAge: () => "< 1 min old", snapshotClockStamp: () => 0};
+const api = new Function("Machinery", trimmed + "\ncurrent = {data: {low_sample_below: 10}};\nreturn {renderQualityCode, qualityCodeAnswer, renderQualityReview, qualityReviewAnswer, renderQualityContent, qualityContentAnswer};")(Machinery);
+const pick = (m) => { getEl("model").value = m; };
+
+// 1. Code: two catalog models (12 PRs each, 80% vs 17%).
+const codeData = {charts: {quality_leaders: {code_writing: [
+  {model: "gpt-6.2-sol", identity: "catalog", efforts: ["high"], prs: 12, first_round_approved: 0.8, first_round_ci: [0.5, 0.95], approved_eventually: 1.0, rounds_per_pr: 1.2, rework_rate: 0.05, rework_merges: 10, code_tasks: 12, code_landed: 11, code_landed_rate: 0.917, hours_per_merge: 0.5, low_sample: false},
+  {model: "claude-opus-5-5", identity: "catalog", efforts: ["high"], prs: 12, first_round_approved: 0.17, first_round_ci: [0.04, 0.45], approved_eventually: 0.5, rounds_per_pr: 2.1, rework_rate: 0.1, rework_merges: 10, code_tasks: 12, code_landed: 8, code_landed_rate: 0.667, hours_per_merge: 1.2, low_sample: false},
+]}}};
+pick("gpt-6.2-sol");
+assert.match(api.qualityCodeAnswer(codeData), /^gpt-6\.2-sol leads code quality at 80%/);
+assert.match(api.renderQualityCode(codeData), /Top code/);
+pick("claude-opus-5-5");
+const codeOther = api.qualityCodeAnswer(codeData);
+assert.match(codeOther, /^claude-opus-5-5 has 17% first-round PR approval \(12 reviewed PRs\)/);
+assert.doesNotMatch(codeOther, /claude-opus-5-5 leads/);
+assert.match(codeOther, /gpt-6\.2-sol leads all models at 80%/);
+assert.doesNotMatch(api.renderQualityCode(codeData), /Top code/);
+// Code: no model qualifies (12 PRs, 0% approved eventually).
+const codeZero = {charts: {quality_leaders: {code_writing: [
+  {model: "claude-opus-5-5", identity: "catalog", efforts: ["high"], prs: 12, first_round_approved: 0, first_round_ci: [0, 0.25], approved_eventually: 0, rounds_per_pr: 2.0, rework_rate: null, rework_merges: 0, code_tasks: 12, code_landed: 0, code_landed_rate: 0, hours_per_merge: null, low_sample: false},
+]}}};
+pick("");
+assert.match(api.qualityCodeAnswer(codeZero), /No catalog model has an approved code PR/);
+assert.doesNotMatch(api.qualityCodeAnswer(codeZero), /leads/);
+assert.doesNotMatch(api.renderQualityCode(codeZero), /Top code/);
+pick("claude-opus-5-5");
+assert.match(api.qualityCodeAnswer(codeZero), /no catalog model qualifies to lead code quality/);
+assert.doesNotMatch(api.renderQualityCode(codeZero), /Top code/);
+
+// 2. Reviews: two catalog reviewers (100% vs 60% real precision).
+const revData = {charts: {quality_leaders: {reviews: [
+  {model: "gemini-4-neon", identity: "catalog", efforts: ["high"], reviews: 20, readable_rate: 0.95, real_precision: 1.0, real_n: 15, file_precision: 0.9, file_n: 15, approve_rate: 0.7, approve_n: 19, p0_p2_per_review: 0.4, low_sample: false},
+  {model: "claude-opus-5-5", identity: "catalog", efforts: ["high"], reviews: 25, readable_rate: 0.9, real_precision: 0.6, real_n: 15, file_precision: 0.7, file_n: 15, approve_rate: 0.5, approve_n: 22, p0_p2_per_review: 1.1, low_sample: false},
+]}}};
+pick("gemini-4-neon");
+assert.match(api.qualityReviewAnswer(revData), /^gemini-4-neon leads review accuracy with 100% real finding precision/);
+assert.match(api.renderQualityReview(revData), /Top reviewer/);
+pick("claude-opus-5-5");
+const revOther = api.qualityReviewAnswer(revData);
+assert.match(revOther, /^claude-opus-5-5 has 60% real finding precision \(15 labelled\)/);
+assert.doesNotMatch(revOther, /claude-opus-5-5 leads/);
+assert.match(revOther, /gemini-4-neon leads all models with 100% real finding precision/);
+assert.doesNotMatch(api.renderQualityReview(revData), /Top reviewer/);
+// Reviews: no reviewer qualifies (null precision or 0% precision).
+const revNone = {charts: {quality_leaders: {reviews: [
+  {model: "claude-opus-5-5", identity: "catalog", efforts: ["high"], reviews: 20, readable_rate: 0.9, real_precision: 0, real_n: 10, file_precision: 0, file_n: 10, approve_rate: 0.5, approve_n: 18, p0_p2_per_review: 1.0, low_sample: false},
+  {model: "gpt-6.2-sol", identity: "catalog", efforts: ["high"], reviews: 20, readable_rate: 0.9, real_precision: null, real_n: 0, file_precision: null, file_n: 0, approve_rate: 1.0, approve_n: 18, p0_p2_per_review: 0, low_sample: false},
+]}}};
+pick("");
+assert.match(api.qualityReviewAnswer(revNone), /positive settled blocking-finding precision yet, so no model is called best/);
+assert.doesNotMatch(api.renderQualityReview(revNone), /Top reviewer/);
+pick("gpt-6.2-sol");
+assert.match(api.qualityReviewAnswer(revNone), /no catalog reviewer qualifies to lead review accuracy/);
+assert.doesNotMatch(api.renderQualityReview(revNone), /Top reviewer/);
+
+// 3. Content: two catalog models at 12 reviewed content PRs (80% vs 17%).
+const contentData = {charts: {quality_leaders: {content: [
+  {model: "gemini-4-neon", identity: "catalog", efforts: ["high"], reviewed_prs: 12, first_round_approved: 0.8, first_round_ci: [0.5, 0.95], approved_eventually: 1.0, writing_tasks: 12, writing_done: 12, writing_done_rate: 1.0, writing_landed: 12, writing_landed_rate: 1.0, review_tasks: 0, review_done: 0, review_results: 0, review_approve_rate: null, low_sample: false},
+  {model: "gpt-6.2-sol", identity: "catalog", efforts: ["high"], reviewed_prs: 12, first_round_approved: 0.17, first_round_ci: [0.04, 0.45], approved_eventually: 0.5, writing_tasks: 12, writing_done: 10, writing_done_rate: 0.833, writing_landed: 8, writing_landed_rate: 0.667, review_tasks: 0, review_done: 0, review_results: 0, review_approve_rate: null, low_sample: false},
+]}}};
+pick("gemini-4-neon");
+assert.match(api.qualityContentAnswer(contentData), /^gemini-4-neon leads content acceptance at 80% first-round approval \(12 reviewed content PRs/);
+assert.match(api.renderQualityContent(contentData), /Top content/);
+pick("gpt-6.2-sol");
+const contentOther = api.qualityContentAnswer(contentData);
+assert.match(contentOther, /^gpt-6\.2-sol has 17% first-round content approval \(12 reviewed content PRs, 50% approved eventually\)/);
+assert.doesNotMatch(contentOther, /gpt-6\.2-sol leads/);
+assert.match(contentOther, /gemini-4-neon leads all models at 80% \(12 reviewed content PRs\)/);
+assert.doesNotMatch(api.renderQualityContent(contentData), /Top content/);
+// Content: 12 reviewed PRs with 0% eventually approved cannot lead.
+const contentZero = {charts: {quality_leaders: {content: [
+  {model: "gpt-6.2-sol", identity: "catalog", efforts: ["high"], reviewed_prs: 12, first_round_approved: 0, first_round_ci: [0, 0.25], approved_eventually: 0, writing_tasks: 12, writing_done: 10, writing_done_rate: 0.833, writing_landed: 0, writing_landed_rate: 0, review_tasks: 0, review_done: 0, review_results: 0, review_approve_rate: null, low_sample: false},
+]}}};
+pick("");
+assert.match(api.qualityContentAnswer(contentZero), /No catalog model has an approved content PR/);
+assert.doesNotMatch(api.qualityContentAnswer(contentZero), /leads/);
+assert.doesNotMatch(api.renderQualityContent(contentZero), /Top content/);
+pick("gpt-6.2-sol");
+assert.match(api.qualityContentAnswer(contentZero), /no catalog model qualifies to lead content acceptance/);
+assert.doesNotMatch(api.renderQualityContent(contentZero), /Top content/);
+"""
+    subprocess.run(["node", "-e", node_code], cwd=machinery_path("api/dashboards"), check=True, timeout=15)
+
+
+def test_model_stats_period_failure_and_missing_tokens_clear_every_period_figure():
+    """Defect class (#2597 F2): keeping stale previous-period figures or Loading placeholders in detail groups,
+    drawer titles, or section answers when loading a period fails or returns missing token/work counts."""
+    node_code = r"""
+const assert = require("node:assert/strict");
+const fs = require("node:fs");
+const html = fs.readFileSync("model-stats.html", "utf8");
+const bodyHtml = html.split("<script>")[0];
+const loadingIds = [...bodyHtml.matchAll(/id="([^"]+)"[^>]*>Loading…/g)].map((m) => m[1]);
+assert.ok(loadingIds.length >= 40, `expected >= 40 Loading elements, got ${loadingIds.length}`);
+
+const script = html.split('<script src="/machinery.js"></script>')[1].split("<script>")[1].split("</script>")[0];
+const trimmed = script.split('\n$("window").addEventListener')[0];
+const elems = new Map();
+function makeEl(id) {
+  const classes = new Set();
+  const el = {
+    id, textContent: loadingIds.includes(id) ? "Loading…" : "", innerHTML: loadingIds.includes(id) ? "Loading…" : "",
+    value: id === "window" ? "7d" : id === "pareto-class" || id === "matrix-class" || id === "risk-size" ? "all" : id === "pareto-x" ? "hours" : id === "trends-metric" ? "landed" : "",
+    hidden: false, options: [], childElementCount: 0, clientWidth: 600,
+    classList: {toggle(name, force) { if (force) classes.add(name); else classes.delete(name); }},
+    querySelector() { return null; },
+  };
+  elems.set(id, el);
+  return el;
+}
+const getEl = (id) => elems.has(id) ? elems.get(id) : makeEl(id);
+globalThis.document = {getElementById: getEl, querySelectorAll: () => []};
+const Machinery = {panelAgeSeconds: () => 30, panelBoundSeconds: () => 420, plainAge: () => "< 1 min old", snapshotClockStamp: () => 0};
+const api = new Function("Machinery", trimmed + "\nreturn {load, renderLevels, retireDisplayedAge, stopPendingTimer, PERIOD_ANSWER_IDS, PERIOD_BODY_IDS, PERIOD_META_IDS};")(Machinery);
+
+// Every HTML Loading… element (other than #age) must be managed by setUnavailableState.
+const managed = new Set(["age", ...api.PERIOD_ANSWER_IDS, ...api.PERIOD_BODY_IDS, ...api.PERIOD_META_IDS]);
+for (const id of loadingIds) assert.ok(managed.has(id), `Loading element #${id} missing from unavailable list`);
+
+function okPayload(withTokens = true) {
+  return {
+    status: "ok", low_sample_below: 10, records: 42,
+    window: {name: getEl("window").value, since: "2026-12-08T00:00:00+00:00", until: "2026-12-15T00:00:00+00:00"},
+    models: [{model: "gpt-6.2-sol", identity: "catalog", role: "write", efforts: ["high"], tasks: 12, low_sample: false, status: {done: 11, no_deliverable: 0, failed: 1, timeout: 0, crashed: 0, rate_limited: 0, cancelled: 0, never_started: 0, other: 0}, not_done: {value: 0.083, n: 12}, no_deliverable: {value: 0, n: 12}, landed: 10, landed_rate: {value: 0.833, n: 12}, wall_seconds: {median: 120, p90: 300, n: 12}, wall_hours_observed: {value: 0.5, untimed_tasks: 0}}],
+    authors: [{model: "gpt-6.2-sol", identity: "catalog", review_efforts: ["high"], prs: 12, low_sample: false, rounds_per_pr: {value: 1.2, n: 12}, approved_eventually: {value: 1.0, n: 12}, first_round_approved: {value: 0.8, n: 12}, after_blocked_first_round: {blocked: 2, approved_on_new_head: {value: 1, n: 2}, approved_on_same_head: {value: 0, n: 2}, not_approved: {value: 0, n: 2}}, blocking_per_pr: {value: 0.2, n: 12}, p0_p2_per_pr: {value: 0.5, n: 12}}],
+    author_risks: [], first_round_matrix: [], reviewer_accuracy: {findings: [], labels: [], planted_defect_recall: {value: null, missing_input: "none"}},
+    review_levels: [{model: "gpt-6.2-sol", levels: [{effort: "high", tasks: 12, results: 12, first_round_approved: {value: 0.8, n: 12}, median_seconds: 60, wall_minutes_per_landed: {value: 1.5, n: 10}, allowance_per_landed: []}]}],
+    allowance: [], post_merge_rework_proxy: [], idle_catalog_models: ["claude-haiku-5-5"],
+    landed_by: {trailer: 2, delivery: 1, both: 7},
+    coverage: {landing: {repositories: {read: 2}}},
+    token_use: withTokens ? {tokens: 40000000000, per_merged_pr: 1000000, tasks: 42, reported_tasks: 40, merged_prs: 10, totals: {fresh_input: 1000, cached_input: 2000, output: 3000}, by_work: {implementation: {tokens: 40000000000, per_merged_pr: 1000000}}, waste: {failed_or_empty: {tokens: 100, share: 0.01}, capped_and_replaced: {tokens: 0, share: 0}, supplemental_review: {tokens: 0, share: 0}}, top_tasks: [], cache_by_model: []} : null,
+    charts: {
+      quality_leaders: {
+        code_writing: [{model: "gpt-6.2-sol", identity: "catalog", efforts: ["high"], prs: 12, first_round_approved: 0.8, first_round_ci: [0.5, 0.95], approved_eventually: 1.0, rounds_per_pr: 1.2, rework_rate: 0.05, rework_merges: 10, code_tasks: 12, code_landed: 10, code_landed_rate: 0.833, hours_per_merge: 0.5, low_sample: false}],
+        reviews: [], content: [], reviewer_refusals: [],
+      },
+      work_categories: withTokens ? {total_tasks: 42, other_tasks: 0, other_share: 0, refused_tasks: 0, categories: [{category: "code_writing", group: "code", tasks: 42, share: 1.0, deliverable: true, done: 40, landed: 35, landed_rate: 0.833, tokens: 40000000000, models: []}]} : null,
+      waste: [{model: "gpt-6.2-sol", efforts: ["high"], landed: 1, tasks: 10, rate: 0.1, ci: [0.01, 0.4]}],
+      limits: {precision: "Limit note."},
+    },
+  };
+}
+
+(async () => {
+  // 1. First failure from initial Loading… state turns every period element to Unknown (HTTP 503).
+  globalThis.fetch = async () => ({ok: false, status: 503, headers: {get: () => null}, json: async () => ({})});
+  await api.load();
+  for (const id of [...api.PERIOD_ANSWER_IDS, ...api.PERIOD_BODY_IDS]) {
+    assert.match(getEl(id).innerHTML, /Unknown \(HTTP 503\)/, `first failure missed #${id}`);
+    assert.doesNotMatch(getEl(id).innerHTML, /Loading/, `#${id} stayed on Loading`);
+  }
+  for (const id of api.PERIOD_META_IDS) {
+    assert.equal(getEl(id).textContent, "Unknown (HTTP 503)", `first failure missed meta #${id}`);
+  }
+
+  // 2. Good load populates every section and drawer title.
+  globalThis.fetch = async (url) => String(url).includes("view=samples")
+    ? {ok: false, status: 404, headers: {get: () => null}, json: async () => ({})}
+    : {ok: true, status: 200, headers: {get: () => null}, json: async () => okPayload(true)};
+  await api.load();
+  assert.match(getEl("part-work-meta").textContent, /^40B tokens/);
+  assert.match(getEl("part-quality-meta").textContent, /^12 code PRs/);
+  assert.match(getEl("quality-code-answer").innerHTML, /gpt-6\.2-sol leads code quality/);
+  assert.match(getEl("tokens-answer").innerHTML, /40B tokens/);
+  assert.notEqual(getEl("waste").innerHTML, "");
+
+  // 3. Switch period to 30d and fail: EVERY period element turns to Unknown (HTTP 503); no 7d data remains.
+  getEl("window").value = "30d";
+  globalThis.fetch = async () => ({ok: false, status: 503, headers: {get: () => null}, json: async () => ({})});
+  await api.load();
+  for (const id of [...api.PERIOD_ANSWER_IDS, ...api.PERIOD_BODY_IDS]) {
+    assert.match(getEl(id).innerHTML, /Unknown \(HTTP 503\)/, `period failure left stale content in #${id}`);
+    assert.doesNotMatch(getEl(id).innerHTML, /40B|gpt-6\.2-sol|7d from/, `stale 7d data leaked in #${id}`);
+  }
+  for (const id of api.PERIOD_META_IDS) {
+    assert.equal(getEl(id).textContent, "Unknown (HTTP 503)", `period failure left stale meta in #${id}`);
+  }
+  assert.equal(getEl("waste").innerHTML, "");
+  assert.equal(getEl("waste-note").hidden, true);
+  // Changing level-model while unavailable must not clobber Unknown state.
+  api.renderLevels();
+  assert.match(getEl("levels-answer").innerHTML, /Unknown \(HTTP 503\)/);
+
+  // 4. Next good load WITHOUT token_use or work_categories recovers all sections and clears stale drawer counts.
+  getEl("window").value = "7d";
+  globalThis.fetch = async (url) => String(url).includes("view=samples")
+    ? {ok: false, status: 404, headers: {get: () => null}, json: async () => ({})}
+    : {ok: true, status: 200, headers: {get: () => null}, json: async () => okPayload(false)};
+  await api.load();
+  assert.match(getEl("quality-code-answer").innerHTML, /gpt-6\.2-sol leads code quality/);
+  assert.match(getEl("part-work-meta").textContent, /^Tokens unknown/);
+  assert.doesNotMatch(getEl("part-work-meta").textContent, /40B/);
+  assert.equal(getEl("part-work-categories-meta").textContent, "Work categories unknown");
+
+  // 5. Pending collection clears previous-period figures too.
+  getEl("window").value = "30d";
+  globalThis.fetch = async () => ({ok: true, status: 202, headers: {get: () => "5"}, json: async () => ({status: "pending"})});
+  await api.load();
+  assert.match(getEl("quality-code-answer").innerHTML, /Unknown \(collecting\)/);
+  assert.equal(getEl("part-quality-meta").textContent, "Unknown (collecting)");
+})().catch((err) => { console.error(err); process.exitCode = 1; }).finally(() => { api.retireDisplayedAge(); api.stopPendingTimer(); });
+"""
+    subprocess.run(["node", "-e", node_code], cwd=machinery_path("api/dashboards"), check=True, timeout=15)
+
+
+def test_start_refusal_labels_match_server_enum():
+    """Defect class (#2597 F4): START_REFUSAL_LABELS keys in model-stats.html drifting from StartRefusal values
+    emitted by the server, leaving raw snake_case refusal codes visible to readers."""
+    from lu_machinery.dispatcher.types import StartRefusal
+
+    expected = {cause.value for cause in StartRefusal} | {"unknown"}
+    node_code = r"""
+const fs = require("node:fs");
+const html = fs.readFileSync("model-stats.html", "utf8");
+const script = html.split('<script src="/machinery.js"></script>')[1].split("<script>")[1].split("</script>")[0];
+const trimmed = script.split('\n$("window").addEventListener')[0];
+const elems = new Map();
+const getEl = (id) => {
+  if (!elems.has(id)) elems.set(id, {id, textContent: "", innerHTML: "", value: "", hidden: false, options: [], classList: {toggle(){}}});
+  return elems.get(id);
+};
+globalThis.document = {getElementById: getEl, querySelectorAll: () => []};
+const Machinery = {panelAgeSeconds: () => 0, panelBoundSeconds: () => 420, plainAge: () => "< 1 min old", snapshotClockStamp: () => 0};
+const api = new Function("Machinery", trimmed + "\nreturn {START_REFUSAL_LABELS, startRefusalLabel, neverStarted, neverStartedAnswer};")(Machinery);
+const labels = api.START_REFUSAL_LABELS;
+const rendered = {};
+for (const code of Object.keys(labels)) {
+  const models = [{model: "gpt-6.2-sol", role: "write", never_started_reasons: {[code]: 2}}];
+  rendered[code] = {label: api.startRefusalLabel(code), table: api.neverStarted(models), answer: api.neverStartedAnswer(models)};
+}
+console.log(JSON.stringify({labels, rendered}));
+"""
+    proc = subprocess.run(
+        ["node", "-e", node_code], cwd=machinery_path("api/dashboards"),
+        check=True, capture_output=True, text=True, timeout=15,
+    )
+    payload = json.loads(proc.stdout)
+    labels = payload["labels"]
+    assert set(labels.keys()) == expected
+    for code in expected:
+        label = labels[code]
+        assert isinstance(label, str) and label.strip(), code
+        assert "_" not in label, (code, label)
+        entry = payload["rendered"][code]
+        assert label in entry["table"], (code, entry["table"])
+        assert label.lower() in entry["answer"], (code, entry["answer"])
+        if "_" in code:
+            assert code not in entry["table"], (code, entry["table"])
+            assert code not in entry["answer"], (code, entry["answer"])
