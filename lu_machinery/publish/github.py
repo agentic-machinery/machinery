@@ -29,7 +29,7 @@ import yaml
 
 from lu_machinery import cto_safe_mode
 from lu_machinery.ci.pr_issue_link import ISSUE_LINK_RE as _ISSUE_LINK_RE
-from lu_machinery.ci.pr_issue_link import classify_compare_files, has_inline_card
+from lu_machinery.ci.pr_issue_link import _markdown_parser, classify_compare_files, has_inline_card
 from lu_machinery.ci.pr_issue_link import markdown_prose as _markdown_prose
 from lu_machinery.common import github_client, json_depth
 from lu_machinery.common.repo_root import PRODUCT_ROOT_ENV, product_root
@@ -46,6 +46,7 @@ from lu_machinery.publish import recovery
 _MACHINERY = Path(os.path.abspath(__file__)).parents[1].name
 _FLEET_REPOS = f"{_MACHINERY}/config/fleet_repos.yaml"
 _RECORDER = f"{_MACHINERY}/review/record_cf_verdict.py"
+_GITHUB_SUB_ISSUE_LIMIT = 100
 # This publisher's import name, as ``python -m`` runs it (never __package__).
 _PUBLISHER = f"{_MACHINERY}.publish"
 
@@ -66,7 +67,7 @@ MERGE_QUEUE_INT_BOUNDS = {
 SCHEMAS = {
     "issue-create": (
         {"title", "body"},
-        {**COMMON, **TEXT, "labels": "texts", "milestone": "text", "parent": "number", "epic": "bool"},
+        {**COMMON, **TEXT, "labels": "texts", "milestone": "text", "parent": "number", "epic": "bool", "dry_run": "bool"},
     ),
     "issue-edit": ({"number"}, {**COMMON, **EDIT, "number": "number", "remove_milestone": "bool"}),
     "issue-comment": ({"number", "body"}, {**COMMON, "number": "number", "body": "text", "body_file": "file"}),
@@ -1302,16 +1303,50 @@ def _prepare_recovery(verb, fields, dest, cwd, environment, runner):
     return path, number, head, action, evidence, rerun_mode, require_current_head
 
 
-def _refuse_unreadable_criteria(body):
+# The cmark-gfm tasklist scanner requires whitespace after the marker. Markdown
+# tokens establish that this is a real list item, including in nested containers.
+_TASK_ITEM = re.compile(
+    r"(?>[ \t]*(?:>|(?:[-+*]|[0-9]+[.)])[ \t]+))*"
+    r"[ \t]*(?:[-+*]|[0-9]+[.)])[ \t\v\f]+\[([ xX])\][ \t\v\f]+(.*)"
+)
+
+
+def _rendered_checklist(body: str) -> tuple[bool, list[tuple[str, str]]]:
+    """Return the presence of a top-level Outcome section and visible checkbox markers and text."""
+    parser = _markdown_parser()
+    tokens = parser.parse(body)
+    if any(token.level >= parser.options["maxNesting"] - 1 for token in tokens):
+        raise gate.PublishBlocked("ISSUE_CHECKLIST_UNVERIFIABLE: the issue body nests deeper than the Markdown parser reads.")
+    lines = re.split(r"\r\n?|\n", body)  # Match Markdown's line endings and token source maps.
+    outcome = False
+    boxes = []
+    for index, token in enumerate(tokens):
+        if token.type == "heading_open" and token.level == 0 and token.tag == "h2":
+            title = "".join(
+                " " if child.type == "softbreak" else child.content
+                for child in tokens[index + 1].children or () if child.type not in {"html_inline", "image"}
+            )
+            outcome |= " ".join(title.split()).casefold().rstrip(" :") == "outcome"
+        if (
+            token.type == "list_item_open" and token.map
+            and tokens[index + 1].type not in {"code_block", "blockquote_open", "bullet_list_open", "ordered_list_open"}
+            and (box := _TASK_ITEM.fullmatch(lines[token.map[0]]))
+        ):
+            boxes.append((box[1], box[2].strip()))
+    return outcome, boxes
+
+
+def _refuse_unreadable_criteria(body, *, creating=False):
     """Refuse an issue body whose acceptance criteria the task lifecycle would reject.
 
     The lifecycle's own parser decides, so a body that publishes here also initializes
-    there. A body with no criteria is not a task card and passes.
+    there. At creation, an Outcome section also requires a visible stable criterion.
     """
     from lu_machinery.orchestration import task_lifecycle
 
+    readable = set()
     try:
-        task_lifecycle.parse_issue_acceptance_criteria(body)
+        readable = {item["id"] for item in task_lifecycle.parse_issue_acceptance_criteria(body)}
     except task_lifecycle.MalformedAcceptanceCriterion as exc:
         raise gate.PublishBlocked(
             f"ACCEPTANCE_CRITERIA_REFUSED: line {exc.line_number}: the task lifecycle rejects it ({exc}; "
@@ -1320,12 +1355,38 @@ def _refuse_unreadable_criteria(body):
     except task_lifecycle.LifecycleError as exc:
         if str(exc) != task_lifecycle.NO_ACCEPTANCE_CRITERIA:
             raise gate.PublishBlocked(f"ACCEPTANCE_CRITERIA_REFUSED: {exc}") from None
+    if creating:
+        outcome, boxes = _rendered_checklist(body)
+        if outcome and not any(
+            (criterion := task_lifecycle._match_ac_checkbox_line(f"- [{mark}] {text}"))
+            and criterion["id"] in readable for mark, text in boxes
+        ):
+            raise gate.PublishBlocked(
+                "ACCEPTANCE_CRITERIA_REFUSED: an issue with an `## Outcome` section needs a visible "
+                "stable criterion (use `- [ ] **AC-01** — text`). Nothing was created."
+            )
+
+
+def _require_checked_issue(read_runner, dest, number, cwd, environment, *, injected):
+    host, gh_repo = dest.split("/", 1)
+    issue, _ = _fetch_issue_document(
+        read_runner, host, gh_repo, number, cwd, environment, injected=injected,
+        error_prefix="ISSUE_CLOSE_UNVERIFIABLE", action_tail="nothing was closed",
+    )
+    if issue is None or "pull_request" in issue or "body" not in issue or not isinstance(issue["body"], (str, type(None))):
+        raise gate.PublishBlocked(f"ISSUE_CLOSE_UNVERIFIABLE: issue #{number} body is unreadable; nothing was closed.")
+    _, boxes = _rendered_checklist(issue["body"] or "")
+    unchecked = [repr(text or "(empty checkbox)") for mark, text in boxes if mark == " "]
+    if unchecked:
+        raise gate.PublishBlocked(
+            f"ISSUE_CLOSE_OPEN_CHECKBOXES: issue #{number} has open checkboxes: {', '.join(unchecked)}. "
+            "Tick a box if it is true, move the work to a named issue, remove a stale box with a reason, "
+            "or close as not planned. Nothing was closed."
+        )
 
 
 def _issue_node(read_runner, gh_repo, number, cwd, environment, *, allowed_slugs=None):
     """Return the node id of an open issue matching *gh_repo* and *number*, or None."""
-    from urllib.parse import urlsplit
-
     expected_slug = _github_slug_or_none(gh_repo)
     if expected_slug is None or type(number) is not int or number < 1:
         return None
@@ -1339,9 +1400,15 @@ def _issue_node(read_runner, gh_repo, number, cwd, environment, *, allowed_slugs
         document = json_depth.loads(result.stdout, max_depth=512)
     except ValueError:
         return None
-    if not isinstance(document, dict):
+    if not isinstance(document, dict) or document.get("state") != "open":
         return None
-    if document.get("state") != "open" or "pull_request" in document:
+    return _issue_node_from_document(document, expected_slug, number, allowed_slugs=allowed_slugs)
+
+
+def _issue_node_from_document(document, expected_slug, number, *, allowed_slugs=None):
+    from urllib.parse import urlsplit
+
+    if "pull_request" in document:
         return None
     doc_number = document.get("number")
     if type(doc_number) is not int or doc_number != number:
@@ -1547,8 +1614,8 @@ def _owns_stream_registry(active, *, default_key=None):
     return has_registry
 
 
-def _parent_epic_node(read_runner, active, repos, parent, cwd, environment):
-    """Return the repository and node ID of the registered open parent before issue creation."""
+def _parent_epic_node(read_runner, active, repos, parent, cwd, environment, *, injected):
+    """Return the parent repository, number and node ID, or None when no root is registered."""
     from lu_machinery.orchestration import fleet_repos, issue_stream_audit
 
     default_key = fleet_repos.default_repo_key(repos)
@@ -1564,6 +1631,8 @@ def _parent_epic_node(read_runner, active, repos, parent, cwd, environment):
                 item.repo.role.startswith("public-") and item.repo.visibility in (None, "public")
                 for item in (active, target)
             ):
+                if parent is None:
+                    return None
                 raise gate.PublishBlocked(
                     "PARENT_REFUSED: cross-repository parents require two public repositories with the same "
                     "GitHub owner. Use a registered open stream epic in the target repository once it has one. "
@@ -1579,24 +1648,43 @@ def _parent_epic_node(read_runner, active, repos, parent, cwd, environment):
     except (OSError, ValueError) as exc:
         raise gate.PublishBlocked(f"REGISTRY_REFUSED: issue_streams.yaml is unreadable ({exc}); nothing was created.") from None
     requirement = f"--parent <number> of a registered, open stream epic in {target.active_github}"
-    if parent is None:
-        raise gate.PublishBlocked(f"PARENT_REQUIRED: issue-create requires {requirement}. Nothing was created.")
-    epics = {number for numbers in registry.values() for number in numbers}
-    node = (
-        _issue_node(
-            read_runner,
-            target.active_github,
-            parent,
-            cwd,
-            environment,
-            allowed_slugs=target.repo.slugs,
+    if parent is not None:
+        node = None
+        if any(parent in numbers for numbers in registry.values()):
+            node = _issue_node(
+                read_runner, target.active_github, parent, cwd, environment, allowed_slugs=target.repo.slugs,
+            )
+        if node is None:
+            raise gate.PublishBlocked(f"PARENT_REFUSED: use {requirement}. Nothing was created.")
+        return target.active_github, parent, node
+
+    if target is not active:
+        candidates = registry.get(active.repo.key)
+        if not candidates:
+            return None
+    elif len(registry) > 1:
+        raise gate.PublishBlocked(f"PARENT_AMBIGUOUS: choose {requirement}. Nothing was created.")
+    else:
+        candidates = next(iter(registry.values()), [])
+    for number in sorted(candidates, reverse=True):
+        issue, _ = _fetch_issue_document(
+            read_runner, "github.com", target.active_github, number, cwd, environment, injected=injected,
+            error_prefix="PARENT_UNVERIFIABLE", action_tail="nothing was created",
         )
-        if parent in epics
-        else None
-    )
-    if node is None:
-        raise gate.PublishBlocked(f"PARENT_REFUSED: use {requirement}. Nothing was created.")
-    return target.active_github, node
+        label = f"{target.active_github}#{number}"
+        if issue is None or issue.get("state") not in ("open", "closed") or not (
+            node := _issue_node_from_document(issue, target.active_github, number, allowed_slugs=target.repo.slugs)
+        ):
+            raise gate.PublishBlocked(f"PARENT_UNVERIFIABLE: {label} is unreadable. Nothing was created.")
+        if issue["state"] == "closed":
+            continue
+        summary = issue.get("sub_issues_summary")
+        count = summary.get("total") if isinstance(summary, dict) else None
+        if type(count) is not int or count < 0:
+            raise gate.PublishBlocked(f"PARENT_UNVERIFIABLE: {label} has an unreadable sub-issue count. Nothing was created.")
+        if count < _GITHUB_SUB_ISSUE_LIMIT:
+            return target.active_github, number, node
+    raise gate.PublishBlocked(f"PARENT_UNAVAILABLE: no registered open root has space in {target.active_github}.")
 
 
 def _created_resource_number(created, *, kind):
@@ -6233,7 +6321,7 @@ def publish(
                 except UnicodeError:
                     raise gate.PublishBlocked("OPSEC: publisher text is not UTF-8.") from None
         if verb in {"issue-create", "issue-edit"} and "body" in fields:
-            _refuse_unreadable_criteria(fields["body"])
+            _refuse_unreadable_criteria(fields["body"], creating=verb == "issue-create")
         _refuse_verdict_markers(verb, fields)
         thread_active_repo = None
         thread_actor = None
@@ -6270,9 +6358,15 @@ def publish(
                         "EPIC_REFUSED: --epic requires a title in the form '[EPIC][stream-key] Title'; "
                         "nothing was created."
                     )
-            elif owns_registry or "parent" in fields:
+            else:
+                if "parent" not in fields and fields["title"].startswith("[EPIC]["):
+                    raise gate.PublishBlocked(
+                        "PARENT_REQUIRED: issue-create requires --parent for an ordinary issue "
+                        "or --epic for a stream root. Nothing was created."
+                    )
                 parent_epic = _parent_epic_node(
                     readiness_runner, active, repos, fields.get("parent"), cwd, environment,
+                    injected=runner is not None,
                 )
 
         def queue_probe(pr_number=None):
@@ -6443,6 +6537,17 @@ def publish(
             raise
         except Exception:
             raise gate.PublishBlocked("OPSEC: checker unavailable; write refused.") from None
+        if verb == "issue-create":
+            if parent_epic is None and not fields.get("epic"):
+                print(f"PARENT_UNREGISTERED: {gh_repo} has no registered root. Add a stream entry to issue_streams.yaml.", file=sys.stderr)
+            if fields.get("dry_run"):
+                parent = f"{parent_epic[0]}#{parent_epic[1]}" if parent_epic else None
+                return github_client._result_process(
+                    ["github", verb], github_client.Result(value={"repository": gh_repo, "parent": parent}),
+                    {}, {"capture_output": capture_output, "text": text, "stdout": stdout, "stderr": stderr, "check": check},
+                )
+        if verb == "issue-close" and fields.get("reason", "completed") == "completed":
+            _require_checked_issue(readiness_runner, dest, fields["number"], cwd, environment, injected=runner is not None)
         pr_milestone = None
         if verb == "pr-create":
             tier = _pr_create_tier(
@@ -6851,9 +6956,9 @@ def publish(
             stderr=stderr,
         )
         if parent_epic is not None and result.returncode == 0:
-            parent_repo, parent_node = parent_epic
+            parent_repo, parent_number, parent_node = parent_epic
             _link_created_issue(
-                str(result.stdout or ""), f"{parent_repo}#{fields['parent']}", parent_node, gh_repo,
+                str(result.stdout or ""), f"{parent_repo}#{parent_number}", parent_node, gh_repo,
                 readiness_runner, runner,
                 cwd, environment,
             )
@@ -6924,7 +7029,8 @@ def _parse_args(argv):
         if verb == "issue-create":
             sub.description = (
                 "Create an issue in a registered repository.\n"
-                "Link ordinary issues with --parent. "
+                "Link ordinary issues with --parent or infer an unambiguous registered stream. "
+                "A body with an Outcome section requires stable acceptance criteria. "
                 "Use --epic to create an approved stream root."
             )
             sub.formatter_class = argparse.RawDescriptionHelpFormatter
@@ -6932,7 +7038,8 @@ def _parse_args(argv):
                 "Example for the CTO seat:\n"
                 f"  .venv/bin/python -m {_PUBLISHER} issue-create --epic --repo unit/public "
                 "--title '[EPIC][my-stream] Coordination' --body-file epic.md\n"
-                "Outputs: the issue URL. Add the new root to the stream registry with the same delivery.\n"
+                "Outputs: the issue URL, or the repository and parent as JSON on --dry-run. "
+                "A missing stream registration prints a notice and allows ordinary issue creation.\n"
                 "Exit codes: 0 success; 1 GitHub failure; 2 invalid input, publishing refusal or transport error.\n"
                 "If LINK_FAILED appears, the ordinary issue already exists and needs a parent link.\n"
                 "Related: workflow.md, Work intake."
@@ -7343,8 +7450,12 @@ def _parse_args(argv):
                 kwargs["help"] = (
                     "Open registered epic number, such as 123. Use a local epic when the repository has roots. "
                     "Otherwise use a default-repository epic when both repositories are public and share a GitHub owner. "
-                    "Required for ordinary issues in repositories that declare a registry section."
+                    "When omitted, choose the newest open root with space in the single eligible stream."
                 )
+            if verb == "issue-create" and key == "dry_run":
+                kwargs["help"] = "Report the selected parent without creating or linking an issue. Default: create the issue."
+            if verb == "issue-close" and key == "reason":
+                kwargs["help"] = "Close as completed (default) or not planned. Completed requires all open checkboxes resolved."
             if verb == "pr-create" and key == "milestone":
                 kwargs["help"] = (
                     "Open repository milestone title or number (e.g. 'v0.11.0 - CI and GitHub budget reliability' or '13'); "

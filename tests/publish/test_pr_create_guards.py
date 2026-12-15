@@ -1,9 +1,4 @@
-"""Defect-class tests for publisher pr-create and pr-edit issue-link and duplicate guards.
-
-No existing file under tests/publish/ covers pr-create/pr-edit guards (the others cover
-pr-merge, repo-admin verbs, and workflow-dispatch), so the three granted refusal-family
-tests live here.
-"""
+"""Defect-class tests for publisher PR and issue creation, editing and close guards."""
 
 from __future__ import annotations
 
@@ -17,6 +12,7 @@ import pytest
 
 from lu_machinery.common import github_client
 from lu_machinery.opsec import prepublish as gate
+from lu_machinery.orchestration import issue_stream_audit, task_closeout, task_lifecycle
 from lu_machinery.publish import github as pub
 from tests.helpers import product_tree
 from tests.opsec_fixtures import CATALOG
@@ -112,6 +108,131 @@ def _make_runner(
         raise AssertionError(f"unexpected argv: {argv!r}")
 
     return runner, sent
+
+
+@pytest.mark.usefixtures("configured_roots", "synthetic_opsec")
+def test_issue_create_wrong_stream_parent(tmp_path, monkeypatch, capsys):
+    """The publisher must link to the newest open root with capacity in the right stream."""
+    registry = tmp_path / "issue_streams.yaml"
+    registry.write_text(
+        "streams:\n  epics: {epics: [99]}\n  sibling: {epics: [90]}\n"
+        "repos:\n  tracker:\n    streams:\n      epics: {epics: [18, 19, 20]}\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(issue_stream_audit, "REGISTRY_PATH", registry)
+    monkeypatch.setattr(gate, "catalog", lambda: {
+        **_TEST_CATALOG,
+        "tracker": {"github": "unit/tracker", "role": "public-labs"},
+        "sibling": {"github": "unit/sibling", "role": "public-labs"},
+    })
+    issues = {
+        (repo, number): {
+            "number": number, "state": state, "node_id": f"NODE_{number}",
+            "html_url": f"https://github.com/{repo}/issues/{number}", "sub_issues_summary": {"total": total},
+        }
+        for repo, number, state, total in [
+            ("unit/tracker", 20, "closed", 3), ("unit/tracker", 19, "open", 100),
+            ("unit/tracker", 18, "open", 99), ("unit/public", 90, "open", 2),
+            ("unit/tracker", 21, "open", 0),
+        ]
+    }
+    reads, sent = _make_runner(issues=issues)
+    links = []
+
+    def runner(argv, **kwargs):
+        if argv[:3] == ["gh", "issue", "create"]:
+            sent.append(argv)
+            return subprocess.CompletedProcess(argv, 0, "https://github.com/unit/tracker/issues/21\n", "")
+        if argv[:5] == ["gh", "api", "--method", "POST", "graphql"]:
+            links.append(json.loads(Path(argv[argv.index("--input") + 1]).read_text())["variables"])
+            return subprocess.CompletedProcess(argv, 0, '{"data":{"addSubIssue":{"issue":{"number":18}}}}', "")
+        return reads(argv, **kwargs)
+
+    args = ["issue-create", "--title", "Track work", "--body", "## Outcome\n\n- [ ] **AC-01** — Verify it."]
+    for repo, parent in [("unit/tracker", "unit/tracker#18"), ("unit/sibling", "unit/public#90"), ("other/repo", None)]:
+        sent.clear()
+        assert pub.main([*args, "--repo", repo, "--dry-run"], runner=runner) == 0
+        result = capsys.readouterr()
+        assert json.loads(result.out) == {"repository": repo, "parent": parent}
+        assert result.err.count("Add a stream entry to issue_streams.yaml") == (parent is None)
+        assert all(argv[1:4] == ["api", "--method", "GET"] for argv in sent)
+    assert pub.main([*args, "--repo", "unit/public", "--dry-run"], runner=runner) == 2
+    assert "PARENT_AMBIGUOUS" in capsys.readouterr().err
+    assert pub.main([*args, "--repo", "unit/tracker"], runner=runner) == 0
+    assert links == [{"p": "NODE_18", "c": "NODE_21"}]
+    del issues[("unit/tracker", 19)]["sub_issues_summary"]
+    sent.clear()
+    assert pub.main([*args, "--repo", "unit/tracker"], runner=runner) == 2
+    assert "PARENT_UNVERIFIABLE" in capsys.readouterr().err
+    assert [urlsplit(argv[4]).path for argv in sent] == ["repos/unit/tracker/issues/20", "repos/unit/tracker/issues/19"]
+
+
+@pytest.mark.parametrize("criteria", [
+    "", "\n## Acceptance criteria\n\nProse only.", "\n```markdown\n- [ ] **AC-01** — Example.\n```",
+    "\n- A bullet.\u2028- [ ] **AC-01** — Same Markdown line.",
+])
+def test_issue_create_refuses_cards_without_visible_stable_criteria(criteria, tmp_path):
+    runner, sent = _make_runner()
+    with pytest.raises(gate.PublishBlocked, match="ACCEPTANCE_CRITERIA_REFUSED"):
+        pub.publish("issue-create", repo="unit/public", title="Track work", parent=42,
+                    body="## Outcome\n\nDeliver the outcome.\n" + criteria, cwd=tmp_path, runner=runner)
+    assert not sent
+
+
+@pytest.mark.usefixtures("synthetic_opsec")
+def test_issue_close_refuses_unreadable_checklist_instead_of_assuming_all_boxes_checked(tmp_path):
+    for fields, error in [({}, "ISSUE_CLOSE_UNVERIFIABLE"),
+                          ({"body": "> " * 24 + "- [ ] Too deeply nested."}, "ISSUE_CHECKLIST_UNVERIFIABLE")]:
+        runner, sent = _make_runner(issues={("unit/public", 42): {"number": 42, "state": "open", **fields}})
+        with pytest.raises(gate.PublishBlocked, match=error):
+            pub.publish("issue-close", repo="unit/public", number=42, cwd=tmp_path, runner=runner)
+        assert len(sent) == 1 and sent[0][1:4] == ["api", "--method", "GET"]
+
+
+@pytest.mark.usefixtures("configured_roots", "synthetic_opsec")
+@pytest.mark.parametrize("outside", ["## After final acceptance\n\n- Context\n  - [ ] Follow up.",
+                                    "## Release criteria\n\n> 1. [ ] Follow up.", ""])
+def test_issue_close_lifecycle_sync_cannot_skip_boxes_outside_criteria(outside, tmp_path, monkeypatch):
+    """Sync must tick evidenced criteria, and the same close guard must still see other open boxes."""
+    body = ("## Operational acceptance\n\n- [ ] **AC-01** — Verify it.\n\n"
+            "```markdown\n- [ ] Fenced example.\n```\n\n-     [ ] Indented example.\n- [ ]\n\n" + outside)
+    document = {"number": 42, "state": "open", "body": body}
+    reads, sent = _make_runner(issues={("unit/public", 42): document})
+
+    def runner(argv, **kwargs):
+        if argv[:3] == ["gh", "issue", "edit"]:
+            document["body"] = Path(argv[argv.index("--body-file") + 1]).read_text()
+        elif argv[:3] == ["gh", "issue", "close"]:
+            document["state"] = "closed"
+        else:
+            return reads(argv, **kwargs)
+        sent.append(argv)
+        return subprocess.CompletedProcess(argv, 0, "", "")
+
+    monkeypatch.setattr(task_closeout, "request_run", lambda request, **kwargs: pub.request_run(request, runner=runner, **kwargs))
+    adapter = task_closeout.GhGitHubAdapter(tmp_path)
+    with pytest.raises(gate.PublishBlocked, match=r"ISSUE_CLOSE_OPEN_CHECKBOXES.*AC-01"):
+        pub.publish("issue-close", repo="unit/public", number=42, runner=runner)
+
+    criterion = {"id": "AC-01", "applicable": True, "required_evidence": ["test"]}
+    monkeypatch.setattr(task_lifecycle, "evaluate", lambda *_: {"valid_evidence": {"AC-01": ["test"]}})
+    updated, checked = task_closeout.evidenced_issue_body(
+        {"ac_snapshot": {"criteria": [criterion]}}, {"github": {"issue": document, "pr": {"state": "OPEN"}}},
+    )
+    adapter.update_issue_body("unit/public", 42, updated)
+    assert checked == ["AC-01"]
+    assert "- [x] **AC-01**" in document["body"]
+    if outside:
+        with pytest.raises(task_lifecycle.LifecycleError, match=r"ISSUE_CLOSE_OPEN_CHECKBOXES.*Follow up") as refused:
+            adapter.close_issue("unit/public", 42)
+        assert all(text in str(refused.value) for text in ("Tick a box", "named issue", "with a reason", "not planned"))
+        assert document["state"] == "open"
+        pub.publish("issue-close", repo="unit/public", number=42, reason="not planned", comment="Duplicate of #43", runner=runner)
+        assert "--comment=Duplicate of #43" in sent[-1] and "--reason=not planned" in sent[-1]
+    else:
+        adapter.close_issue("unit/public", 42)
+        assert "--reason=completed" in sent[-1]
+    assert document["state"] == "closed"
 
 
 @pytest.mark.usefixtures("configured_roots")

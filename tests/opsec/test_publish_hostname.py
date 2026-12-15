@@ -874,7 +874,7 @@ def test_a02_issue_create_policy_and_parent_both_selector_states_and_same_issue_
         monkeypatch.setattr(git_credentials, "_is_readonly_mount", lambda _fd: True)
         monkeypatch.setenv(fleet_repos.SELECTOR_ENV, str(sel_file))
 
-        # A declared, empty section permits CTO --epic and still requires --parent on ordinary issues.
+        # A declared, empty section permits CTO --epic and warns on unparented ordinary issues.
         empty_streams = tmp_path / "issue_streams_empty.yaml"
         empty_streams.write_text(
             "schema_version: 1\n"
@@ -901,13 +901,12 @@ def test_a02_issue_create_policy_and_parent_both_selector_states_and_same_issue_
         assert pub.main(
             ["issue-create", "--repo", active_slug, "--title", "Task", "--body", "Body"],
             runner=send_bootstrap,
-        ) == 2
-        diagnostic = capsys.readouterr().err
-        assert "PARENT_" in diagnostic
-        if active_slug.split("/", 1)[0] == public_slug.split("/", 1)[0]:
-            assert "PARENT_REQUIRED" in diagnostic
-            assert public_slug in diagnostic
-        assert writes == []
+        ) == 0
+        assert capsys.readouterr().err.splitlines() == [
+            f"PARENT_UNREGISTERED: {active_slug} has no registered root. Add a stream entry to issue_streams.yaml."
+        ]
+        assert [argv[:3] for argv in writes] == [["gh", "issue", "create"]]
+        writes.clear()
 
         assert (
             pub.main(
@@ -1067,8 +1066,8 @@ def test_a02_issue_create_policy_and_parent_both_selector_states_and_same_issue_
 
         repos = pub._catalog_fleet_repos()
         active = pub._fleet_catalog_row(active_slug, repos=repos)
-        assert pub._parent_epic_node(transfer_window_read, active, repos, 10, tmp_path, None) == (
-            active_slug, "M_ROOT_10_ALT",
+        assert pub._parent_epic_node(transfer_window_read, active, repos, 10, tmp_path, None, injected=True) == (
+            active_slug, 10, "M_ROOT_10_ALT",
         )
 
         def foreign_repo_read(argv, **_kwargs):
@@ -1088,7 +1087,7 @@ def test_a02_issue_create_policy_and_parent_both_selector_states_and_same_issue_
             )
 
         with pytest.raises(gate.PublishBlocked, match="PARENT_REFUSED"):
-            pub._parent_epic_node(foreign_repo_read, active, repos, 10, tmp_path, None)
+            pub._parent_epic_node(foreign_repo_read, active, repos, 10, tmp_path, None, injected=True)
         assert (
             pub.main(
                 ["issue-create", "--repo", public_slug, "--parent", "20", "--title", "Task", "--body", "Body"],
