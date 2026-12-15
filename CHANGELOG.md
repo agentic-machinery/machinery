@@ -9,6 +9,38 @@ this file.
 
 ## [Unreleased]
 
+<a id="v0.1.125"></a>
+## [0.1.125] - 2026-12-15
+
+### Added
+
+- Wait on durable inbox state and confirm CTO delivery outcomes ([#2783](https://github.com/agentic-machinery/machinery/pull/2783))
+- Render reports from fresh authoritative reads ([#2789](https://github.com/agentic-machinery/machinery/pull/2789))
+- Lead planning with unspent pool warnings ([#2793](https://github.com/agentic-machinery/machinery/pull/2793))
+
+### Changed
+
+- Restore live owner-wait checks and add the host IaC rule ([#2761](https://github.com/agentic-machinery/machinery/pull/2761))
+- Split the CTO skill into a shared core and one file per harness ([#2794](https://github.com/agentic-machinery/machinery/pull/2794))
+
+### Fixed
+
+- Fail closed on a looping Monitor tasks directory ([#2753](https://github.com/agentic-machinery/machinery/pull/2753))
+- Size shared test memory and worker reserves from peaks ([#2754](https://github.com/agentic-machinery/machinery/pull/2754))
+- Distinguish awk regexp operands from division ([#2752](https://github.com/agentic-machinery/machinery/pull/2752))
+- Fail the page when a child-target setup command is rejected ([#2757](https://github.com/agentic-machinery/machinery/pull/2757))
+- Classify the API Credits benefit refusal as rate_limited ([#2758](https://github.com/agentic-machinery/machinery/pull/2758))
+- Qualify formal reviewers at every tier ([#2755](https://github.com/agentic-machinery/machinery/pull/2755))
+- Name the failing MCP server and phase for worker MCP failures ([#2759](https://github.com/agentic-machinery/machinery/pull/2759))
+- Drop the secret-named constant behind code scanning alert 76 ([#2760](https://github.com/agentic-machinery/machinery/pull/2760))
+- Isolate exhausted Claude API accounts before launch ([#2762](https://github.com/agentic-machinery/machinery/pull/2762))
+- Pin write worker hooks to the admitted release ([#2763](https://github.com/agentic-machinery/machinery/pull/2763))
+- Stop requiring real FOLK modules in curriculum-lifecycle pilot validator ([#2784](https://github.com/agentic-machinery/machinery/pull/2784))
+- Run AGY read-only and write workers on peers ([#2785](https://github.com/agentic-machinery/machinery/pull/2785))
+- Let local account B writes launch and request review ([#2790](https://github.com/agentic-machinery/machinery/pull/2790))
+- Keep stat-validated model catalog cache across stats collections ([#2791](https://github.com/agentic-machinery/machinery/pull/2791))
+- Defer read-only workers when host load exceeds the CPU limit ([#2788](https://github.com/agentic-machinery/machinery/pull/2788))
+
 <a id="v0.1.124"></a>
 ## [0.1.124] - 2026-12-14
 
@@ -2943,7 +2975,8 @@ First release: the machinery extracted from learn-ukrainian as the installable `
 - Rollover confirms replacement bindings without a self-answered quiz. ([#65](https://github.com/learn-ukrainian/machinery/pull/65))
 - Deploy derives release identity from packaged bytes. ([#145](https://github.com/learn-ukrainian/machinery/pull/145))
 
-[Unreleased]: https://github.com/agentic-machinery/machinery/compare/v0.1.124...HEAD
+[Unreleased]: https://github.com/agentic-machinery/machinery/compare/v0.1.125...HEAD
+[0.1.125]: https://github.com/agentic-machinery/machinery/compare/v0.1.124...v0.1.125
 [0.1.124]: https://github.com/agentic-machinery/machinery/compare/v0.1.123...v0.1.124
 [0.1.123]: https://github.com/agentic-machinery/machinery/compare/v0.1.122...v0.1.123
 [0.1.122]: https://github.com/agentic-machinery/machinery/compare/v0.1.121...v0.1.122

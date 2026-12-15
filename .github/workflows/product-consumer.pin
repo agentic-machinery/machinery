@@ -14,7 +14,7 @@
 #
 # Pinned 2026-12-13: product PR #13900 updates AGY failover fixtures to launch
 # Opus (keeping Sonnet as an observed substitution) for machinery #2643 slice 2.
-commit e92c80fd4ad7a8c2a74949136a7c2392b6606d9e
+commit 646e5234db27ea90253c2ea4d964743827bd2a72
 # Key consumer tests: product tests that run the installed lu-machinery at
 # runtime across the seams collection only imports.
 test tests/api/test_installed_monitor_drill_routes.py
