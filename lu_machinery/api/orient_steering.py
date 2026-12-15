@@ -533,10 +533,12 @@ def _brief_needs_answer(ctx: Any, readers: Any, monitor: Any, confirmed: frozens
 def _brief_coordinators(ctx: Any, readers: Any, now: datetime, request: Any, wait_whats: set[str]) -> tuple[dict[str, Any], list[dict[str, Any]], bool]:
     from starlette.requests import Request  # noqa: PLC0415 - server reader only
 
+    from lu_machinery.common import json_depth  # noqa: PLC0415 - server reader only
+
     req = request or Request({"type": "http", "method": "GET", "path": "/api/monitor/brief/v1", "scheme": "http",
                               "headers": [(b"host", b"127.0.0.1:8765")], "client": ("127.0.0.1", 50000), "server": ("127.0.0.1", 8765)})
     resp = readers.session_streams.coordinator_status(req, ctx)
-    data, bound = json.loads(bytes(resp.body)), int(readers.session_streams._COORDINATOR_STALE_AFTER_S)
+    data, bound = json_depth.loads(bytes(resp.body), max_depth=64), int(readers.session_streams._COORDINATOR_STALE_AFTER_S)
     raw_age = resp.headers.get("x-snapshot-age-s")
     age = float(raw_age) if raw_age and raw_age.replace(".", "", 1).isdigit() else None
     if data.get("registry_available") is not True or data.get("reporting_policy_available") is not True or resp.headers.get("x-snapshot-state") == "unavailable":

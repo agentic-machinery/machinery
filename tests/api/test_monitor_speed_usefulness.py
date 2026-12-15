@@ -572,12 +572,10 @@ def test_overview_headroom_colours_and_working_now_panel():
         assert "deficit" not in body.lower(), filename
 
     overview_script = _page_script("index.html", until="\nconst FOLD_PANELS = {")
-    fleet_script = _page_script("fleet.html", until="\nconst PANELS = [")
     _node(
         _DOM
         + _machinery_js_prelude()
-        + "(() => {\n" + overview_script + "\nglobalThis.renderBriefLimits = renderBriefLimits;\n})();\n"
-        + "(() => {\n" + fleet_script + "\nglobalThis.renderWorkers = renderWorkers;\n})();\n"
+        + "(() => {\n" + overview_script + "\nglobalThis.renderBriefLimits = renderBriefLimits; globalThis.renderBriefMachinery = renderBriefMachinery;\n})();\n"
         + r"""
 const now = Date.parse('2030-01-10T00:00:00Z');
 const limitsHtml = renderBriefLimits({
@@ -601,10 +599,27 @@ assert.match(limitsHtml, /Pool Unknown \(Weekly\): <span class="brief-who">unkno
 assert.doesNotMatch(limitsHtml, /Pool Sixth/);
 assert.match(limitsHtml, /and 1 more · 1 unknown/);
 
-// Working now lives on Fleet: empty and populated states stay accurate.
-assert.match(renderWorkers({hosts: [{host_id: 'main', freshness: 'fresh', workers: []}]}, {tasks: []}, 'fresh', {repositories: []}), /None\./);
-assert.match(renderWorkers({hosts: [{host_id: 'main', freshness: 'fresh', workers: [{worker_id: 't1', agent: 'codex', state: 'live', age_s: 120, represented_by_dispatch: false}]}]},
-  {tasks: []}, 'fresh', {repositories: []}), /<td data-label="Agent">codex<\/td>.*2m/);
+// Machinery one-line summary: healthy vs trouble links.
+const healthyMach = renderBriefMachinery({
+  ok: true,
+  alerts: {state: 'fresh', age_s: 5, bound_s: 60, firing: 0, critical: 0, heartbeat: true},
+  failures: {state: 'fresh', age_s: 5, bound_s: 180, failed_work: 0, reporting_faults: 0, log_complete: true, window_hours: 24},
+  disk: {state: 'unknown', reason: 'disk_not_cached'},
+  untrusted_readings: [],
+});
+assert.match(healthyMach, /healthy — 0 alerts, 0 failed work \(24h\), all readings fresh\./);
+const troubleMach = renderBriefMachinery({
+  ok: false,
+  alerts: {state: 'fresh', age_s: 5, bound_s: 60, firing: 2, critical: 1, heartbeat: true},
+  failures: {state: 'fresh', age_s: 5, bound_s: 180, failed_work: 5, reporting_faults: 1, log_complete: true, window_hours: 24},
+  disk: {state: 'fresh', age_s: 5, bound_s: 120, problem: true, summary: '1 over limit'},
+  untrusted_readings: [{label: 'Delivered history', state: 'stale', url: '/projects'}],
+});
+assert.match(troubleMach, /2 alerts firing/);
+assert.match(troubleMach, /5 work failures \(24h\)/);
+assert.match(troubleMach, /1 reporting fault/);
+assert.match(troubleMach, /Disk: 1 over limit/);
+assert.match(troubleMach, /Delivered history \(stale\)/);
 """
     )
 
