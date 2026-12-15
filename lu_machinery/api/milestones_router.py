@@ -35,8 +35,13 @@ FRESHNESS_BOUND_SECONDS = 420.0
 HISTORY_DAYS = 14
 HISTORY_REFRESH_SECONDS = 3600.0
 HISTORY_FRESHNESS_BOUND_SECONDS = 5400.0
-HISTORY_REPOSITORY_TIMEOUT_SECONDS = 20.0
-HISTORY_MAX_PAGES = 20
+# Measured on agentic-machinery/machinery (2026-12-15): 12 pages / 1,130 closed items took 15.75 s
+# uncontended (~1.3 s/page; >20 s under contention). Allow 30 pages (2.5x headroom) and 90 s per
+# repository on the hourly background thread so busy repos finish without holding up current goals
+# or other repositories.
+HISTORY_REPOSITORY_TIMEOUT_SECONDS = 90.0
+HISTORY_PAGE_TIMEOUT_SECONDS = 15.0
+HISTORY_MAX_PAGES = 30
 LANDED_RECENTLY_LIMIT = 3
 LANDED_RECENTLY_MAX = 20
 LANDED_24H_WINDOW = timedelta(hours=24)
@@ -128,6 +133,7 @@ def _read_pages(
     stats: dict[str, int],
     max_pages: int = MAX_PAGES,
     timeout_seconds: float = REPOSITORY_TIMEOUT_SECONDS,
+    page_timeout_seconds: float = 5.0,
 ) -> tuple[list[dict[str, Any]], bool]:
     """Walk conditional collection pages; hitting the ceiling is explicit partial data."""
     rows = []
@@ -137,7 +143,7 @@ def _read_pages(
         if remaining <= 0:
             raise GitHubRestTimeout(timeout_seconds)
         stats["rest_reads"] += 1
-        result = cache.get_json(path, timeout=min(5.0, remaining))
+        result = cache.get_json(path, timeout=min(page_timeout_seconds, remaining))
         if result.status == 404:
             raise GitHubRestError("milestone source not found", status=404)
         if result.stale:
@@ -296,6 +302,7 @@ def _history_repository(
             stats=entry,
             max_pages=HISTORY_MAX_PAGES,
             timeout_seconds=HISTORY_REPOSITORY_TIMEOUT_SECONDS,
+            page_timeout_seconds=HISTORY_PAGE_TIMEOUT_SECONDS,
         )
     except GitHubRestRateLimited:
         return {**entry, "reason": GitHubRestRateLimited.code}

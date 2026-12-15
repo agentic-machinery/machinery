@@ -91,11 +91,13 @@
 "use strict";
 const {
   escapeHtml, safeHttpUrl, toDate, utc, span, plainAge, relative, ageSpan, table, td, text, unknown, chip,
-  clockUtc, displayAgent, poolDisplayLabel, ciLabel, fetchJson, snapshotClockStamp, panelFreshness,
+  clockUtc, displayAgent, poolDisplayLabel, ciLabel, fetchJson, snapshotClockStamp, panelFreshness, panelBoundSeconds,
   plainHeadingAge, isRefusal, failureSentence, updateOwnerWaitsFromBrief, updateOwnerWaitsError,
 } = Machinery;
 
 const BRIEF_URL = "/api/monitor/brief/v1";
+const JOURNAL_24H_URL = "/api/journal?since=24h&view=monitor";
+const DEFAULT_JOURNAL_BOUND_S = 60;
 const MAX_BRIEF_ITEMS = 5;
 const BRIEF_NUM = new Intl.NumberFormat("en-US", {maximumFractionDigits: 2});
 const LIMIT_REASONS = {
@@ -152,8 +154,8 @@ function sourceFreshness(section, elapsedS) {
 function briefSectionState(section, reading, now = Date.now()) {
   const elapsedS = briefElapsedSeconds(reading, now);
   const subs = section?.sources && typeof section.sources === "object" ? Object.values(section.sources) : null;
-  if (!subs || !subs.length) return sourceFreshness(section, elapsedS);
-  const evaluated = subs.map(s => sourceFreshness(s, elapsedS));
+  if (!subs || !subs.length) return sourceFreshness(section, section?._clientAged ? 0 : elapsedS);
+  const evaluated = subs.map(s => sourceFreshness(s, s?._clientAged ? 0 : elapsedS));
   const timed = evaluated.filter(e => e.ageS !== null && e.boundS !== null);
   const firstExpiry = timed.length ? timed.reduce((a, b) => (a.boundS - a.ageS) <= (b.boundS - b.ageS) ? a : b) : evaluated[0];
   if (evaluated.every(e => e.state === "unknown")) return {state: "unknown", ageS: null, boundS: firstExpiry?.boundS ?? null, reason: section.reason || evaluated[0].reason};
@@ -162,10 +164,6 @@ function briefSectionState(section, reading, now = Date.now()) {
     return {state: "stale", ageS: st.ageS, boundS: st.boundS, reason: st.reason};
   }
   if (section.state === "fresh" && evaluated.every(e => e.state === "fresh")) return {state: "fresh", ageS: firstExpiry?.ageS ?? null, boundS: firstExpiry?.boundS ?? null, reason: null};
-  if (section.state === "fresh" && evaluated.some(e => e.state === "unknown")) {
-    // Primary source is fresh while an optional secondary (e.g. uncached journal) is unknown.
-    return sourceFreshness(section, elapsedS);
-  }
   if (evaluated.some(e => e.state === "unknown" || e.state === "partial")) {
     const p = evaluated.find(e => e.state === "unknown" || e.state === "partial");
     return {state: "partial", ageS: firstExpiry?.ageS ?? null, boundS: firstExpiry?.boundS ?? null, reason: section.reason || p.reason};
@@ -272,24 +270,122 @@ function renderBriefLimits(section, reading = null, now = Date.now()) {
   return staleNote + `<ul class="brief-list">${rows}</ul>` + sectionMetaFooter(section, st, more);
 }
 
-function renderBriefDelivered(section, reading = null, now = Date.now()) {
-  const st = briefSectionState(section, reading, now);
-  const unreadable = Array.isArray(section?.unreadable_repositories) ? section.unreadable_repositories : [];
+function mergeDeliveredWithJournal(section, reading = null, now = Date.now(), journalState = null) {
+  if (!section || typeof section !== "object" || !journalState) return section;
+  const sources = section.sources && typeof section.sources === "object" ? {...section.sources} : {};
+  const baseItems = Array.isArray(section.items) ? section.items : [];
+  const prItems = baseItems.filter(item => item?.source !== "journal");
+  const briefJournalCount = typeof section.journal_24h_total === "number"
+    ? section.journal_24h_total
+    : baseItems.filter(item => item?.source === "journal").length;
+  const jReading = journalState.reading;
+  if (jReading?.data?.availability === "available" && Array.isArray(jReading.data.entries)) {
+    const jFresh = panelFreshness(jReading, now);
+    const jBound = jFresh.bound ?? sources.journal?.bound_s ?? DEFAULT_JOURNAL_BOUND_S;
+    const jSrc = {
+      source: "journal",
+      observed_at: jReading.data.observed_at || null,
+      age_s: jFresh.age,
+      bound_s: jBound,
+      state: jFresh.state === "unavailable" ? "unknown" : jFresh.state,
+      reason: jFresh.state === "fresh" ? null : `journal_${jFresh.state}`,
+      _clientAged: true,
+    };
+    sources.journal = jSrc;
+    const projectLabels = new Map();
+    for (const proj of Array.isArray(jReading.data.projects) ? jReading.data.projects : []) {
+      if (proj && typeof proj.key === "string" && proj.private !== true) {
+        projectLabels.set(proj.key, proj.label || proj.key);
+      }
+    }
+    const cutMs = toDate(jReading.data.observed_at)?.getTime() ?? now;
+    const cutoffMs = cutMs - 86400000;
+    const jItems = [];
+    if (jSrc.state === "fresh" || jSrc.state === "stale") {
+      for (const entry of jReading.data.entries) {
+        if (!entry || (entry.type !== "decision" && entry.type !== "applied")) continue;
+        const occurred = toDate(entry.occurred_at);
+        if (!occurred || occurred.getTime() < cutoffMs) continue;
+        if (!projectLabels.has(entry.project)) continue;
+        jItems.push({
+          kind: entry.type,
+          source: "journal",
+          project: projectLabels.get(entry.project),
+          project_key: entry.project,
+          number: null,
+          title: entry.headline || entry.type,
+          url: "/journal",
+          at: entry.occurred_at,
+        });
+      }
+    }
+    const items = [...prItems, ...jItems].sort((a, b) => String(b.at || "").localeCompare(String(a.at || ""))).slice(0, 20);
+    const total24h = typeof section.total_24h === "number"
+      ? Math.max(0, section.total_24h - briefJournalCount) + jItems.length
+      : null;
+    const merged = {...section, sources, items, total_24h: total24h, journal_24h_total: jItems.length};
+    const st = briefSectionState(merged, reading, now);
+    return {...merged, state: st.state, reason: st.reason};
+  }
+  if (journalState.error) {
+    sources.journal = {
+      source: "journal",
+      observed_at: null,
+      age_s: null,
+      bound_s: sources.journal?.bound_s ?? DEFAULT_JOURNAL_BOUND_S,
+      state: "unknown",
+      reason: journalState.error.refused ? "journal_refused" : (journalState.error.reason || "journal_unavailable"),
+      _clientAged: true,
+    };
+    const total24h = typeof section.total_24h === "number"
+      ? Math.max(0, section.total_24h - briefJournalCount)
+      : null;
+    const merged = {...section, sources, items: prItems, total_24h: total24h, journal_24h_total: null};
+    const st = briefSectionState(merged, reading, now);
+    return {...merged, state: st.state, reason: st.reason};
+  }
+  return section;
+}
+
+function renderBriefDelivered(section, reading = null, now = Date.now(), journalState = null) {
+  const merged = mergeDeliveredWithJournal(section, reading, now, journalState);
+  const st = briefSectionState(merged, reading, now);
+  const unreadable = Array.isArray(merged?.unreadable_repositories) ? merged.unreadable_repositories : [];
   const unreadNote = unreadable.length
     ? `<p class="warn">Could not read: ${escapeHtml(unreadable.join(", "))}.</p>` : "";
-  if (st.state === "unknown") return unreadNote + `<p class="muted">Unknown: ${escapeHtml(plainReason(st.reason) || "history unavailable")}.</p>` + sectionMetaFooter(section, st);
-  const items = Array.isArray(section?.items) ? section.items : [];
-  const total24h = typeof section?.total_24h === "number" ? section.total_24h : null;
-  const priv24h = typeof section?.private_24h_total === "number" ? section.private_24h_total : 0;
-  const staleNote = st.state === "stale" ? '<p class="warn">Stale reading — recent merges may be missing.</p>' : "";
+  const jSrc = merged?.sources?.journal || null;
+  const jEval = jSrc ? sourceFreshness(jSrc, jSrc._clientAged ? 0 : briefElapsedSeconds(reading, now)) : null;
+  let journalNote = "";
+  if (journalState?.loading && (!jEval || jEval.state === "unknown")) {
+    journalNote = '<p class="muted">Reading 24h Journal entries…</p>';
+  } else if (jEval && jEval.state === "unknown") {
+    const why = journalState?.error?.refused || jEval.reason === "journal_refused"
+      ? "not available in this view"
+      : (plainReason(jEval.reason) || "could not read journal");
+    journalNote = `<p class="warn">Journal entries are unknown (${escapeHtml(why)}).</p>`;
+  } else if (jEval && jEval.state === "stale") {
+    journalNote = '<p class="warn">Journal entries are stale — recent decisions may be missing.</p>';
+  }
+  if (st.state === "unknown") {
+    return unreadNote + journalNote
+      + `<p class="muted">Unknown: ${escapeHtml(plainReason(st.reason) || "history unavailable")}.</p>`
+      + sectionMetaFooter(merged, st);
+  }
+  const items = Array.isArray(merged?.items) ? merged.items : [];
+  const total24h = typeof merged?.total_24h === "number" ? merged.total_24h : null;
+  const priv24h = typeof merged?.private_24h_total === "number" ? merged.private_24h_total : 0;
+  const histSrc = merged?.sources?.milestones_history || null;
+  const histEval = histSrc ? sourceFreshness(histSrc, briefElapsedSeconds(reading, now)) : st;
+  const staleNote = histEval.state === "stale" ? '<p class="warn">Stale reading — recent merges may be missing.</p>' : "";
+  const hasJournalItems = items.some(item => item?.source === "journal");
   const countHead = total24h !== null
-    ? `<p class="brief-meta"><strong>${total24h}</strong> delivered in last 24h${priv24h ? ` (${priv24h} private)` : ""}${unreadable.length ? " (partial)" : ""}</p>` : "";
+    ? `<p class="brief-meta"><strong>${total24h}</strong> delivered in last 24h${priv24h ? ` (${priv24h} private)` : ""}${unreadable.length || st.state === "partial" ? " (partial)" : ""}</p>` : "";
   if (!items.length) {
     const empty = st.state === "fresh" && total24h === 0 && !unreadable.length
       ? '<p class="muted">Nothing delivered in the last 24 hours.</p>'
       : priv24h > 0 ? `<p class="muted">${priv24h} private change${priv24h === 1 ? "" : "s"} delivered in the last 24 hours.</p>`
-      : '<p class="muted">No public changes delivered in readable repositories in the last 24 hours.</p>';
-    return staleNote + unreadNote + countHead + empty + sectionMetaFooter(section, st);
+      : '<p class="muted">No public changes delivered in readable sources in the last 24 hours.</p>';
+    return staleNote + unreadNote + journalNote + countHead + empty + sectionMetaFooter(merged, st);
   }
   const shown = items.slice(0, MAX_BRIEF_ITEMS);
   const rows = shown.map(item => {
@@ -300,16 +396,21 @@ function renderBriefDelivered(section, reading = null, now = Date.now()) {
   }).join("");
   const knownTotal = total24h !== null ? total24h : items.length;
   const publicRemaining = Math.max(0, (knownTotal - priv24h) - shown.length);
-  const moreHref = escapeHtml(safeHref(section.more_url) || "/projects");
-  const more = publicRemaining > 0
-    ? `<a class="brief-more" href="${moreHref}">and ${publicRemaining} more${priv24h ? ` (+${priv24h} private)` : ""} →</a>`
-    : priv24h > 0
-      ? `<a class="brief-more" href="${moreHref}">${priv24h} private (counts only) →</a>`
-      : "";
-  return staleNote + unreadNote + countHead + `<ul class="brief-list">${rows}</ul>` + sectionMetaFooter(section, st, more);
+  const moreHref = escapeHtml(safeHref(merged.more_url) || "/projects");
+  const moreLinks = [];
+  if (publicRemaining > 0) {
+    moreLinks.push(`<a class="brief-more" href="${moreHref}">and ${publicRemaining} more${priv24h ? ` (+${priv24h} private)` : ""} →</a>`);
+  } else if (priv24h > 0) {
+    moreLinks.push(`<a class="brief-more" href="${moreHref}">${priv24h} private (counts only) →</a>`);
+  }
+  if (hasJournalItems) {
+    moreLinks.push('<a class="brief-more" href="/journal">Journal →</a>');
+  }
+  return staleNote + unreadNote + journalNote + countHead + `<ul class="brief-list">${rows}</ul>`
+    + sectionMetaFooter(merged, st, moreLinks.join(" · "));
 }
 
-function renderBriefMachinery(mach, reading = null, now = Date.now(), brief = null, refreshErr = null) {
+function renderBriefMachinery(mach, reading = null, now = Date.now(), brief = null, refreshErr = null, journalState = null) {
   if (!mach || typeof mach !== "object") return '<span class="brief-machinery-title">Machinery:</span> <span class="warn">status unknown</span>';
   const elapsed = briefElapsedSeconds(reading, now);
   const al = sourceFreshness(mach.alerts, elapsed);
@@ -329,14 +430,20 @@ function renderBriefMachinery(mach, reading = null, now = Date.now(), brief = nu
   if (dk && (dk.state !== "fresh" || mach.disk.problem)) {
     problems.push(`<a class="warn" href="#disk">Disk: ${escapeHtml(mach.disk.summary || dk.state)}</a>`);
   }
-  const untrusted = Array.isArray(mach.untrusted_readings) ? mach.untrusted_readings.map(u => ({...u})) : [];
+  const mergedDelivered = brief?.delivered ? mergeDeliveredWithJournal(brief.delivered, reading, now, journalState) : null;
+  const jMergedSrc = mergedDelivered?.sources?.journal || null;
+  const jMergedFresh = jMergedSrc && sourceFreshness(jMergedSrc, jMergedSrc._clientAged ? 0 : elapsed).state === "fresh";
+  const untrusted = Array.isArray(mach.untrusted_readings)
+    ? mach.untrusted_readings.filter(u => !(u.label === "Journal" && jMergedFresh)).map(u => ({...u}))
+    : [];
   if (brief) {
     const seen = new Set(untrusted.map(u => u.label));
     for (const [label, sec, url] of [
       ["Owner waits", brief.needs_answer, "#owner-waits"],
       ["Blocked", brief.blocked, "/projects"],
       ["Limits", brief.running_out, "/subscriptions"],
-      ["Delivered history", brief.delivered?.sources?.milestones_history || brief.delivered, "/projects"],
+      ["Delivered history", mergedDelivered?.sources?.milestones_history || mergedDelivered, "/projects"],
+      ...(jMergedSrc ? [["Journal", jMergedSrc, "/journal"]] : []),
     ]) {
       const st = briefSectionState(sec, reading, now);
       if (st.state !== "fresh" && !seen.has(label)) {
@@ -353,7 +460,7 @@ function renderBriefMachinery(mach, reading = null, now = Date.now(), brief = nu
     const extra = untrusted.length > 3 ? ` +${untrusted.length - 3} more` : "";
     problems.push(`<span class="warn">Untrusted readings: ${first}${escapeHtml(extra)}</span>`);
   }
-  if (!problems.length && mach.ok === true) {
+  if (!problems.length && (mach.ok === true || (jMergedFresh && !untrusted.length && al.state === "fresh" && mach.alerts?.firing === 0 && mach.alerts?.heartbeat === true && fa.state === "fresh" && mach.failures?.failed_work === 0 && !(mach.failures?.reporting_faults > 0) && mach.failures?.log_complete === true && mach.disk?.problem !== true))) {
     return '<span class="brief-machinery-title">Machinery:</span> <span class="ok">healthy — 0 alerts, 0 failed work (24h), all readings fresh.</span> '
       + '<a href="#alerts">Alerts</a> · <a href="/telemetry">Telemetry</a> · <a href="#disk">Disk</a>';
   }
@@ -556,7 +663,7 @@ function renderDisk(disk) {
   return blocks.join("") + (disk.unreported_servers ? `<p class="warn">${disk.unreported_servers} more server(s) run no disk census: unknown.</p>` : "");
 }
 
-function renderChips(brief, reading = null, now = Date.now()) {
+function renderChips(brief, reading = null, now = Date.now(), journalState = null) {
   if (!brief) return "";
   const out = [];
   const blk = brief.blocked?.total;
@@ -571,8 +678,9 @@ function renderChips(brief, reading = null, now = Date.now()) {
     const stale = limSt === "stale";
     out.push(chip("#brief-limits", ro, `${ro === 1 ? "limit runs out" : "limits run out"}${stale ? " (stale)" : ""}`, "warn"));
   }
-  const del = brief.delivered?.total_24h;
-  const delSt = reading ? briefSectionState(brief.delivered, reading, now).state : (brief.delivered?.state || "fresh");
+  const delivered = mergeDeliveredWithJournal(brief.delivered, reading, now, journalState);
+  const del = delivered?.total_24h;
+  const delSt = reading ? briefSectionState(delivered, reading, now).state : (delivered?.state || "fresh");
   if (typeof del === "number" && delSt !== "unknown") {
     const stale = delSt === "stale";
     out.push(chip("#brief-delivered", del, stale ? "delivered (24h, stale)" : "delivered (24h)", stale ? "warn" : ""));
@@ -598,9 +706,51 @@ let briefReading = null;
 let briefRefreshError = null;
 let pendingErrorHtml = null;
 let briefBusy = false;
+let journalReading = null;
+let journalError = null;
+let journalBusy = false;
+let journalLastAttemptAt = null;
 const lastRenderedHtml = new Map();
 const lastSectionStates = new Map();
 const lastAnnounced = new Map();
+
+function currentJournalState() {
+  if (!journalReading && !journalError && !journalBusy) return null;
+  return {reading: journalReading, error: journalError, loading: journalBusy};
+}
+
+function journalBoundSeconds(brief) {
+  const fromHeader = journalReading ? panelBoundSeconds(journalReading) : null;
+  if (fromHeader !== null) return fromHeader;
+  const fromBrief = brief?.delivered?.sources?.journal?.bound_s;
+  return typeof fromBrief === "number" && Number.isFinite(fromBrief) && fromBrief > 0 ? fromBrief : DEFAULT_JOURNAL_BOUND_S;
+}
+
+async function refreshJournal24h(brief) {
+  if (journalBusy) return;
+  const now = Date.now();
+  const boundMs = journalBoundSeconds(brief) * 1000;
+  if (journalLastAttemptAt !== null && (now - journalLastAttemptAt) < boundMs) return;
+  journalBusy = true;
+  journalLastAttemptAt = now;
+  try {
+    const reading = await fetchJson(JOURNAL_24H_URL);
+    if (reading.data?.availability === "available" && Array.isArray(reading.data?.entries)) {
+      journalReading = reading;
+      journalError = null;
+    } else {
+      journalReading = null;
+      journalError = {refused: false, reason: reading.data?.availability || "journal_unavailable"};
+    }
+  } catch (error) {
+    journalReading = null;
+    const refused = isRefusal(error);
+    journalError = {refused, reason: refused ? "journal_refused" : "journal_unavailable"};
+  } finally {
+    journalBusy = false;
+    paintBrief(Date.now(), true);
+  }
+}
 
 function announceOnce(id, message) {
   if (lastAnnounced.get(id) === message) return;
@@ -726,12 +876,14 @@ function paintBrief(now = Date.now(), forceRender = false) {
     return;
   }
   const brief = briefReading.data;
+  const jState = currentJournalState();
+  const deliveredData = mergeDeliveredWithJournal(brief.delivered, briefReading, now, jState);
   const sections = [
-    ["brief-blocked", brief.blocked, renderBriefBlocked],
-    ["brief-limits", brief.running_out, renderBriefLimits],
-    ["brief-delivered", brief.delivered, renderBriefDelivered],
+    ["brief-blocked", brief.blocked, renderBriefBlocked, null],
+    ["brief-limits", brief.running_out, renderBriefLimits, null],
+    ["brief-delivered", deliveredData, renderBriefDelivered, jState],
   ];
-  for (const [id, data, renderFn] of sections) {
+  for (const [id, data, renderFn, extra] of sections) {
     const st = briefSectionState(data, briefReading, now);
     const badge = ageBadgeText(st);
     const ageEl = document.getElementById(`${id}-age`);
@@ -742,7 +894,7 @@ function paintBrief(now = Date.now(), forceRender = false) {
     const prevState = lastSectionStates.get(id);
     if (forceRender || prevState !== st.state || !lastRenderedHtml.has(`${id}-content`)) {
       lastSectionStates.set(id, st.state);
-      setHtmlStable(`${id}-content`, renderFn(data, briefReading, now));
+      setHtmlStable(`${id}-content`, extra ? renderFn(brief.delivered, briefReading, now, extra) : renderFn(data, briefReading, now));
     } else {
       const spanEl = document.querySelector?.(`#${id}-content [data-brief-age]`);
       if (spanEl) {
@@ -759,16 +911,16 @@ function paintBrief(now = Date.now(), forceRender = false) {
     briefSectionState(brief.needs_answer, briefReading, now).state,
     briefSectionState(brief.blocked, briefReading, now).state,
     briefSectionState(brief.running_out, briefReading, now).state,
-    briefSectionState(brief.delivered, briefReading, now).state,
+    briefSectionState(deliveredData, briefReading, now).state,
     briefRefreshError ? briefRefreshError.at : "",
   ].join("|");
   if (forceRender || lastSectionStates.get("brief-machinery") !== machSig || !lastRenderedHtml.has("brief-machinery-content")) {
     lastSectionStates.set("brief-machinery", machSig);
-    setHtmlStable("brief-machinery-content", renderBriefMachinery(brief.machinery, briefReading, now, brief, briefRefreshError));
+    setHtmlStable("brief-machinery-content", renderBriefMachinery(brief.machinery, briefReading, now, brief, briefRefreshError, jState));
   }
   const chipsEl = document.getElementById("chips");
   if (chipsEl) {
-    const nextChips = renderChips(brief, briefReading, now);
+    const nextChips = renderChips(brief, briefReading, now, jState);
     if (chipsEl.innerHTML !== nextChips) chipsEl.innerHTML = nextChips;
   }
   const repoState = sourceFreshness(brief.repo_status, elapsed);
@@ -816,6 +968,9 @@ async function refreshBrief() {
     syncFoldDisclosure("coordinators", brief.blocked?.sources?.coordinators?.problem === true);
     syncFoldDisclosure("disk", brief.machinery?.disk?.problem === true);
     syncFoldDisclosure("repo-status", brief.repo_status?.main_ci_problem === true);
+    // After first paint, populate the 24h Journal via the existing authorized read,
+    // throttled to at most once per Journal freshness bound (no extra timer loop).
+    void refreshJournal24h(brief);
   } catch (error) {
     if (typeof updateOwnerWaitsError === "function") updateOwnerWaitsError(error);
     const refused = isRefusal(error);

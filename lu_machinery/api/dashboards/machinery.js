@@ -1059,6 +1059,68 @@
 
   const DEFAULT_OPTIONAL = new Set(["/api/git/pull-requests", "/api/state/routing-budget", "/api/runtime/logins"]);
 
+  function focusKey(el) {
+    if (!el || typeof el !== "object") return null;
+    if (typeof el.id === "string" && el.id) return {by: "id", value: el.id};
+    const tag = typeof el.tagName === "string" ? el.tagName.toLowerCase() : "";
+    if (!tag) return null;
+    const getAttr = typeof el.getAttribute === "function" ? name => el.getAttribute(name) : () => null;
+    for (const attr of ["data-retry-panel", "data-delivery-id", "data-thread-id", "data-outcome", "href", "name", "aria-label"]) {
+      const value = getAttr(attr);
+      if (value) return {by: "attr", tag, attr, value};
+    }
+    const label = typeof el.textContent === "string" ? el.textContent.trim() : "";
+    return label ? {by: "text", tag, label} : null;
+  }
+
+  function restoreFocus(container, key) {
+    if (!key || !container) return;
+    let target = null;
+    if (key.by === "id" && typeof document.getElementById === "function") {
+      const found = document.getElementById(key.value);
+      if (found && (typeof container.contains !== "function" || container.contains(found))) target = found;
+    } else if (typeof container.querySelectorAll === "function") {
+      const nodes = Array.from(container.querySelectorAll(key.tag));
+      if (key.by === "attr") {
+        target = nodes.find(node => typeof node.getAttribute === "function" && node.getAttribute(key.attr) === key.value) || null;
+      } else if (key.by === "text") {
+        target = nodes.find(node => typeof node.textContent === "string" && node.textContent.trim() === key.label) || null;
+      }
+    }
+    if (target && typeof target.focus === "function") {
+      try { target.focus({preventScroll: true}); } catch { target.focus(); }
+    }
+  }
+
+  function replaceHtmlPreservingFocus(container, nextHtml) {
+    if (!container) return;
+    const active = typeof document === "object" && document ? document.activeElement : null;
+    const hasFocus = Boolean(active && typeof container.contains === "function" && container.contains(active));
+    if (hasFocus && container._machineryLastHtml === nextHtml) return;
+    const key = hasFocus ? focusKey(active) : null;
+    let openDetails = null;
+    if (typeof container.querySelectorAll === "function") {
+      const existing = Array.from(container.querySelectorAll("details"));
+      if (existing.some(node => node.open)) {
+        openDetails = new Set(existing.filter(node => node.open).map((node, index) => {
+          if (node.id) return `id:${node.id}`;
+          const sum = node.querySelector?.("summary")?.textContent?.trim();
+          return sum ? `sum:${sum}` : `idx:${index}`;
+        }));
+      }
+    }
+    container.innerHTML = nextHtml;
+    container._machineryLastHtml = nextHtml;
+    if (openDetails && typeof container.querySelectorAll === "function") {
+      Array.from(container.querySelectorAll("details")).forEach((node, index) => {
+        const sum = node.querySelector?.("summary")?.textContent?.trim();
+        const k = node.id ? `id:${node.id}` : (sum ? `sum:${sum}` : `idx:${index}`);
+        if (openDetails.has(k)) node.open = true;
+      });
+    }
+    if (key) restoreFocus(container, key);
+  }
+
   function createPanelRunner(options) {
     const panels = Array.isArray(options?.panels) ? options.panels : [];
     const optionalUrls = options?.optionalUrls || DEFAULT_OPTIONAL;
@@ -1115,7 +1177,7 @@
     function updateChips() {
       if (!renderChips) return;
       const box = document.getElementById("chips");
-      if (box) box.innerHTML = renderChips(latest);
+      if (box) replaceHtmlPreservingFocus(box, renderChips(latest));
     }
 
     async function loadPanelWithBatch(panel, batch = null) {
@@ -1132,7 +1194,7 @@
         panel.readings = readings;
         const renderNow = Date.now();
         const renderArgs = panel.withReadings ? [...data, readings, renderNow] : data;
-        if (content) content.innerHTML = panel.render(...renderArgs);
+        if (content) replaceHtmlPreservingFocus(content, panel.render(...renderArgs));
         latest[panel.id] = data[0];
         if (typeof panel.onData === "function") panel.onData(data, latest, readings, renderNow);
         if (onAfterLoad) onAfterLoad(panel, data, latest);
@@ -1153,8 +1215,8 @@
       } catch (error) {
         const refused = isRefusal(error);
         if (content) {
-          content.innerHTML = refused && !panel.retryOnRefusal ? panelUnavailable()
-            : (typeof panel.renderError === "function" ? panel.renderError(error) : null) ?? panelError(panel, error);
+          replaceHtmlPreservingFocus(content, refused && !panel.retryOnRefusal ? panelUnavailable()
+            : (typeof panel.renderError === "function" ? panel.renderError(error) : null) ?? panelError(panel, error));
         }
         const ageLine = panelAgeLine(null, !refused, panel.attemptedAt, panel.sourceLabels);
         panel.readings = null;

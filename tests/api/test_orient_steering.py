@@ -1102,3 +1102,173 @@ def test_monitor_brief_blocked_priority_sentence_cut_and_telemetry_work_health(t
     assert brief["machinery"]["failures"]["state"] == "unknown"
     assert brief["machinery"]["failures"]["failed_work"] is None
     assert brief["machinery"]["failures"]["reason"] == "telemetry_work_health_unavailable"
+
+
+def test_monitor_brief_delivered_never_masks_uncached_journal_and_home_fetches_24h_journal(tmp_path, monkeypatch, clean_caches):
+    """Defect class (#2592 B4): brief reports Delivered as fresh while journal is uncached/unknown, or home
+    page omits 24h journal entries, omits the /journal link, polls faster than the journal bound, or fails to
+    say Journal entries are unknown on failure/refusal."""
+    import subprocess
+
+    from lu_machinery.api import config as api_config
+    from lu_machinery.common.repo_root import machinery_path
+    from lu_machinery.orchestration import fleet_repos
+
+    ctx = fixture_context(tmp_path)
+    recent = _z(_NOW - timedelta(seconds=15))
+    inside_24h = _z(_NOW - timedelta(hours=2))
+    monitor = api_config.MonitorProjects(
+        named={"public": fleet_repos.MonitorProject("lu", "Learn Ukrainian", "#e7ac32", ("milestones", "journal"), 10)},
+        hidden=frozenset(),
+        hidden_slugs=frozenset(),
+        active_slugs={"public": "learn-ukrainian/learn-ukrainian.github.io"},
+        aggregate_keys={"public": "public"},
+    )
+    monkeypatch.setattr(api_config, "monitor_projects", lambda: monitor)
+    monkeypatch.setattr(git_hygiene_router, "confirmed_public_by_key", lambda _ctx: frozenset({
+        ("public", "learn-ukrainian/learn-ukrainian.github.io"),
+    }))
+    monkeypatch.setattr(milestones_router, "stored_milestones", lambda *_a, **_k: {
+        "status": "ok", "observed_at": recent, "repositories": [],
+        "history": {"status": "ok", "observed_at": recent, "stale": False, "repositories": [
+            {"key": "public", "name": "Learn Ukrainian", "private": False, "status": "ok", "covered": True, "landed_24h_total": 1,
+             "landed_recently": [
+                 {"number": 501, "title": "Fresh PR", "url": "https://github.com/learn-ukrainian/learn-ukrainian.github.io/pull/501", "merged_at": inside_24h},
+             ]},
+        ]},
+    })
+    with journal_router._JOURNAL_HTTP_CACHE_LOCK:
+        journal_router._JOURNAL_HTTP_CACHE.clear()
+
+    brief = orient_steering.build_brief(ctx, now=_NOW)
+    assert brief["delivered"]["sources"]["milestones_history"]["state"] == "fresh"
+    assert brief["delivered"]["sources"]["journal"]["state"] == "unknown"
+    assert brief["delivered"]["state"] == "partial"
+    assert brief["delivered"]["reason"] == "journal_not_cached"
+    assert any(u["label"] == "Journal" and u["state"] == "unknown" for u in brief["machinery"]["untrusted_readings"])
+
+    dashboards = machinery_path("api/dashboards")
+    node_code = r"""
+const assert = require("node:assert/strict");
+const fs = require("node:fs");
+const path = require("node:path");
+const M = require(path.join(process.argv[1], "machinery.js"));
+const html = fs.readFileSync(path.join(process.argv[1], "index.html"), "utf8");
+const marker = '<script src="/machinery.js"></script>';
+const after = html.slice(html.indexOf(marker) + marker.length);
+const script = after.slice(after.indexOf("<script>") + "<script>".length, after.indexOf("</script>"));
+const trimmed = script.split("\nstartBrief();")[0];
+
+const elems = new Map();
+const getEl = (id) => {
+  if (!elems.has(id)) elems.set(id, {id, textContent: "", innerHTML: "", className: "", hidden: false, dataset: {}});
+  return elems.get(id);
+};
+globalThis.document = {getElementById: getEl, querySelector: () => null, addEventListener: () => {}};
+globalThis.window = {addEventListener: () => {}};
+let nowMs = Date.parse("2026-12-15T12:00:00Z");
+Date.now = () => nowMs;
+globalThis.performance = {now: () => nowMs - Date.parse("2026-12-15T12:00:00Z")};
+
+const baseBrief = {
+  schema_version: "monitor-brief.v1",
+  generated_at: "2026-12-15T12:00:00Z",
+  lead: {kind: "quiet", headline: "Nothing needs you.", reason: null, target: null},
+  projects: [],
+  needs_answer: {source: "owner_waits", state: "fresh", age_s: 5, bound_s: 60, total: 0, items: [], owner_waits: {availability: "available", as_of: "2026-12-15T11:59:55Z", total: 0, items: []}},
+  blocked: {source: "coordinators", state: "fresh", age_s: 5, bound_s: 60, sources: {coordinators: {state: "fresh", age_s: 5, bound_s: 60, problem: false}}, items: [], total: 0, private_count: 0, more_url: "/projects"},
+  running_out: {source: "ai_accounts", state: "fresh", age_s: 5, bound_s: 900, items: [], total: 0, runs_out_count: 0, unspent_count: 0, fine_count: 1, unknown_count: 0, more_url: "/subscriptions"},
+  delivered: {
+    source: "milestones_history,journal", state: "partial", reason: "journal_not_cached", age_s: 10, bound_s: 5400,
+    sources: {
+      milestones_history: {source: "milestones_history", state: "fresh", age_s: 10, bound_s: 5400, reason: null},
+      journal: {source: "journal", state: "unknown", age_s: null, bound_s: 60, reason: "journal_not_cached"},
+    },
+    items: [{kind: "pr", source: "milestones_history", project: "Learn Ukrainian", number: 501, title: "Fresh PR", url: "https://github.com/learn-ukrainian/learn-ukrainian.github.io/pull/501", at: "2026-12-15T10:00:00Z"}],
+    total_24h: 1, journal_24h_total: null, private_24h_total: 0, unreadable_repositories: [], more_url: "/projects",
+  },
+  machinery: {
+    source: "alerts,telemetry", state: "fresh", age_s: 5, bound_s: 60, ok: false,
+    alerts: {source: "alerts", state: "fresh", age_s: 5, bound_s: 60, firing: 0, critical: 0, heartbeat: true, problem: false},
+    failures: {source: "telemetry", state: "fresh", age_s: 5, bound_s: 180, failed_work: 0, reporting_faults: 0, log_complete: true, window_hours: 24},
+    disk: {source: "disk", state: "unknown", reason: "disk_not_cached", problem: null},
+    untrusted_readings: [{label: "Journal", source: "journal", state: "unknown", reason: "journal_not_cached", url: "/journal"}],
+  },
+  repo_status: {source: "pull_requests", state: "fresh", age_s: 5, bound_s: 210, repositories: [], unattributed_workers: 0, main_ci_problem: false},
+};
+
+let journalMode = "ok";
+const journalCalls = [];
+let resolveJournal = null;
+globalThis.fetch = (url) => {
+  const s = String(url);
+  if (s === "/api/monitor/brief/v1") {
+    return Promise.resolve({ok: true, status: 200, text: async () => JSON.stringify(baseBrief), headers: {get: () => null}});
+  }
+  if (s === "/api/journal?since=24h&view=monitor") {
+    journalCalls.push(nowMs);
+    return new Promise((resolve) => { resolveJournal = resolve; });
+  }
+  throw new Error("unexpected fetch: " + s);
+};
+
+const api = new Function("Machinery", trimmed + "\nreturn {refreshBrief, paintBrief, renderBriefDelivered};")(M);
+
+(async () => {
+  // 1. First paint completes before the 24h Journal response arrives.
+  await api.refreshBrief();
+  assert.equal(journalCalls.length, 1);
+  assert.match(getEl("brief-delivered-content").innerHTML, /Fresh PR/);
+
+  // 2. Journal returns 24h decision -> Delivered shows it, links to /journal, and clears Journal untrusted note.
+  resolveJournal({
+    ok: true, status: 200,
+    headers: {get: (k) => ({ "X-Snapshot-Age-S": "2", "X-Snapshot-Stale-After-S": "60", "X-Snapshot-State": "fresh" }[k] ?? null)},
+    text: async () => JSON.stringify({
+      availability: "available",
+      observed_at: "2026-12-15T12:00:00Z",
+      projects: [{key: "lu", label: "Learn Ukrainian", private: false}],
+      entries: [
+        {id: 1, type: "decision", project: "lu", headline: "Shipped Morning Edition", occurred_at: "2026-12-15T11:30:00Z"},
+        {id: 2, type: "incident", project: "lu", headline: "Ignored incident", occurred_at: "2026-12-15T11:45:00Z"},
+      ],
+    }),
+  });
+  await new Promise((r) => setImmediate(r));
+  const okHtml = getEl("brief-delivered-content").innerHTML;
+  assert.match(okHtml, /Shipped Morning Edition/);
+  assert.doesNotMatch(okHtml, /Ignored incident/);
+  assert.match(okHtml, /href="\/journal"/);
+  assert.match(okHtml, /Journal →/);
+  assert.match(okHtml, /<strong>2<\/strong> delivered in last 24h/);
+  assert.match(okHtml, /brief-tag ok">fresh/);
+  assert.doesNotMatch(getEl("brief-machinery-content").innerHTML, /Journal \(unknown\)/);
+
+  // 3. Refreshing within the 60s Journal bound does NOT re-fetch /api/journal.
+  nowMs += 30000;
+  await api.refreshBrief();
+  assert.equal(journalCalls.length, 1);
+
+  // 4. After the 60s bound, refresh triggers one new read; a 403 refusal says Journal entries are unknown.
+  nowMs += 35000;
+  await api.refreshBrief();
+  assert.equal(journalCalls.length, 2);
+  resolveJournal({ok: false, status: 403, headers: {get: () => null}, text: async () => "{}"});
+  await new Promise((r) => setImmediate(r));
+  const refusedHtml = getEl("brief-delivered-content").innerHTML;
+  assert.match(refusedHtml, /Journal entries are unknown \(not available in this view\)/);
+  assert.doesNotMatch(refusedHtml, /brief-tag ok">fresh/);
+  assert.match(getEl("brief-machinery-content").innerHTML, /Journal \(unknown\)/);
+
+  // 5. After another 60s, a 503 failure also says Journal entries are unknown.
+  nowMs += 65000;
+  await api.refreshBrief();
+  assert.equal(journalCalls.length, 3);
+  resolveJournal({ok: false, status: 503, headers: {get: () => null}, text: async () => "{}"});
+  await new Promise((r) => setImmediate(r));
+  const failedHtml = getEl("brief-delivered-content").innerHTML;
+  assert.match(failedHtml, /Journal entries are unknown/);
+  assert.doesNotMatch(failedHtml, /brief-tag ok">fresh/);
+})().catch((e) => { console.error(e); process.exitCode = 1; });
+"""
+    subprocess.run(["node", "-e", node_code, str(dashboards)], check=True, timeout=15)
