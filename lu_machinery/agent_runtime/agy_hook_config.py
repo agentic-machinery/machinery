@@ -12,7 +12,7 @@ session that has no launcher environment):
   can write (#100). The invocation checkout is only checked for valid metadata.
 - When the binding cannot be validated, a hook refuses in its event's native
   shape and runs nothing that needs a root: guards and PreToolUse deny,
-  PreInvocation denies, Claude SessionStart and UserPromptSubmit stop.
+  PreInvocation reports a diagnostic via injectSteps, Claude SessionStart and UserPromptSubmit stop.
 - Stop hooks are the exception: a refusal that keeps the turn going (AGY
   ``continue``, Claude ``block``, a Codex Stop exit 2) is a continuation nothing
   can satisfy, so it re-enters Stop forever (#2191). Only a driver session, with
@@ -50,11 +50,11 @@ from lu_machinery.common.safe_open import safe_open_below
 from lu_machinery.host_context import (
     HostContextError,
     SandboxStateContext,
-    codex_hook_environment,
     hook_environment,
     hook_interpreter,
     load_hook_context,
     load_host_context,
+    reenter_worker_hook,
 )
 
 GUARD_NAME = "shell-secret-print-guard"
@@ -124,7 +124,10 @@ def driver_session_active() -> bool:
     return all(os.environ.get(name) for name in DRIVER_SESSION_ENV)
 
 
-def _hook_refusal(mode: str, diagnostic: str, *, driver_session: bool = True) -> dict[str, str | bool] | None:
+def _hook_refusal(mode: str, diagnostic: str, *, driver_session: bool = True) -> dict[str, object] | None:
+    if mode in {"agy-hook", "agy-pending-orders"}:
+        # PreInvocation accepts injected messages, not a PreToolUse decision.
+        return {"injectSteps": [{"ephemeralMessage": diagnostic}]}
     if not driver_session and mode in _STOP_RELEASES:
         key, decision = _STOP_RELEASES[mode]
         return {key: diagnostic} if decision is None else {"decision": decision, key: diagnostic}
@@ -181,17 +184,7 @@ def run_native_hook(mode: str) -> int:
     if mode not in NATIVE_HOOK_MODES:
         return _refuse_hook("", "unsupported_hook_mode", "hook mode is not registered")
     try:
-        if mode.startswith("codex-") and (pinned := codex_hook_environment()) is not None:
-            # Re-enter once on the admitted release, including its policy and shell resources.
-            python = pinned["LU_PYTHON"]
-            try:
-                # The dispatcher checked this absolute interpreter at admission. Its digest-bound
-                # projection is verified above. Only a registered mode varies in the isolated argv.
-                # nosemgrep: python.lang.security.audit.dangerous-os-exec-audit
-                os.execve(python, [python, "-I", "-B", "-m", "lu_machinery.agent_runtime.agy_hook_config",
-                                   "--run-hook", mode], pinned)
-            except OSError:
-                return _refuse_hook(mode, "hook_exec_failed", "admitted interpreter could not run the hook")
+        reenter_worker_hook(mode=mode)
         if mode == GUARD_MODE:
             state = load_host_context(role="state")
             if isinstance(state, SandboxStateContext):

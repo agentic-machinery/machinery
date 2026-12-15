@@ -12,7 +12,7 @@ from lu_machinery.common.safe_open import safe_open_below
 from lu_machinery.common.task_store_paths import tasks_dir
 from lu_machinery.dispatcher import providers
 from lu_machinery.dispatcher.types import Invocation, TaskSpec
-from lu_machinery.host_context import project_codex_hook_context
+from lu_machinery.host_context import project_worker_hook_context
 from lu_machinery.lib import rules_core
 from lu_machinery.lint.lint_agent_skills import _frontmatter
 from lu_machinery.review.language_lane import is_ukrainian_review
@@ -340,10 +340,12 @@ def build(
             argv += ["--append-system-prompt-file", path]
     elif spec.agent == "codex":
         argv = _inject_codex_developer_instructions(argv, core)
-        if spec.mode == "workspace-write" and not dry_run:
-            project_codex_hook_context(invocation.env)
     else:
         body = core.encode("utf-8") + b"\n\n" + body
+    # Local and placed writes share this launch boundary. Read-only providers have
+    # their own restricted settings or mounted runtime and state-only binding.
+    if spec.agent in {"agy", "claude", "codex"} and spec.mode == "workspace-write" and not dry_run:
+        project_worker_hook_context(invocation.env)
     stdin: bytes | None = body
     if spec.agent == "agy":
         message = json_depth.loads(invocation.stdin or b"", max_depth=512)

@@ -4,8 +4,8 @@
 # The product, shared-state anchor and interpreter come from the one hook rule,
 # project_host_context (lib/project_interpreter.sh), before any directory
 # change or Python start; never from this script's location. Without that
-# context the hook answers in its mode's native refusal shape: other AGY
-# entries deny and Claude SessionStart/UserPromptSubmit stops. A Stop refusal
+# context AGY PreInvocation reports the failure via injectSteps, tool guards
+# deny and Claude SessionStart/UserPromptSubmit stops. A Stop refusal
 # keeps the turn going (AGY continue, Claude block) only in a driver session;
 # any other session ends the turn with the diagnostic, since a continuation
 # nothing can satisfy re-enters Stop forever (#2191; the contract is in
@@ -31,7 +31,8 @@ case "$mode" in
     else
       refusal='{"decision":"allow","reason":"'"$reason"'"}'
     fi ;;
-  agy-*) refusal='{"decision":"deny","reason":"'"$reason"'"}' ;;
+  agy-hook) refusal='{"injectSteps":[{"ephemeralMessage":"'"$reason"'"}]}' ;;
+  agy-pretool-hook) refusal='{"decision":"deny","reason":"'"$reason"'"}' ;;
   claude-stop-hook)
     if driver_session; then
       refusal='{"decision":"block","reason":"'"$reason"'"}'

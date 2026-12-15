@@ -1,3 +1,4 @@
+import hashlib
 import json
 import os
 import shutil
@@ -9,8 +10,10 @@ import pytest
 
 from lu_machinery import host_context
 from lu_machinery.agent_runtime.agy_hook_config import native_hook_command
-from lu_machinery.dispatcher import runtime_context
+from lu_machinery.dispatcher import agy_sandbox, runtime_context
+from lu_machinery.dispatcher import worker as dispatcher_worker
 from lu_machinery.dispatcher.types import TaskSpec
+from lu_machinery.fleet_comms import peer_relay
 from tests.helpers import current_sol
 from tests.helpers.product_tree import configured_roots as configured_roots
 from tests.host_context.conftest import git
@@ -144,82 +147,169 @@ def test_interpreter_version_mismatch_refused(host_layout):
 
 
 @pytest.mark.usefixtures("configured_roots")
-def test_codex_worker_hooks_do_not_mix_releases_during_pointer_switch(host_layout, tmp_path, monkeypatch):
-    """A binding update before the venv switch must not strand an admitted worker or admit a mixed pair."""
-    old = host_layout.python.parent.parent
-    new = tmp_path / "next"
+@pytest.mark.parametrize("pointer_first", [False, True], ids=["binding-first", "pointer-first"])
+@pytest.mark.parametrize(("agent", "projected"), [("agy", True), ("agy", False), ("claude", False), ("codex", False)])
+def test_worker_hooks_do_not_mix_releases_during_pointer_switch(
+    host_layout, tmp_path, monkeypatch, agent, projected, pointer_first,
+):
+    """Catch both a transient split and a permanently frozen AGY binding after a pointer switch."""
+    releases = tmp_path / "releases"
+    releases.mkdir()
+    suffix = "-py123456abcdef" if pointer_first else "-123456789"
+    old = releases / ("99.1.0-aaaaaaaaaaaa" + suffix)
+    host_layout.python.parent.parent.rename(old)
+    new = releases / "99.2.0-bbbbbbbbbbbb"
     shutil.copytree(old, new, symlinks=True)
     (metadata,) = new.glob("lib/*/site-packages/lu_machinery-*.dist-info")
     metadata.joinpath("METADATA").write_text("Name: lu-machinery\nVersion: 99.2.0\n")
     metadata.rename(metadata.with_name("lu_machinery-99.2.0.dist-info"))
+    trace = tmp_path / "interpreters"
+    for release in (old, new):
+        # Observe which interpreter actually reaches the native hook after re-entry.
+        (site,) = release.glob("lib/*/site-packages")
+        (site / "observe.pth").write_text(
+            f"import sys; '--run-hook' in sys.orig_argv and print(sys.executable, file=open({str(trace)!r}, 'a'))\n"
+        )
     pointer = tmp_path / ".venv"
     pointer.symlink_to(old)
     python = pointer / "bin/python"
     host_layout.data["runtime"]["python"] = str(python)
     host_layout.data["products"]["public"]["python"] = str(python)
+    # The projected account mounts only the binding's own directory.
+    config = tmp_path / "host-config"
+    config.mkdir()
+    host_layout.file = config / "host.json"
+    host_layout.env["LU_HOST_CONTEXT"] = str(host_layout.file)
     host_layout.write()
+    shims = tmp_path / "agent_runtime/shims"
+    shims.mkdir(parents=True)
+    (shims / "git").write_text("#!/bin/sh\nexit 1\n")
+    (shims / "git").chmod(0o700)
+    monkeypatch.setenv(peer_relay.RELAY_ENV, "fixture")
     consumer = Path(host_layout.data["repos"]["public"])
-    command = native_hook_command("codex-pre-tool-use", python=python)
+    mode = {"agy": "agy-secret-print", "claude": "claude-guard-secret-print", "codex": "codex-pre-tool-use"}[agent]
 
     def admit(name):
         scratch = tmp_path / name
         scratch.mkdir(mode=0o700)
         prompt = scratch / "prompt"
         prompt.write_text("Test the worker hook.")
-        spec = TaskSpec(name, "codex", current_sol(), "high", "workspace-write", consumer, prompt, scratch / "final")
+        model = {"agy": "gemini-4-neon-high", "claude": "claude-opus-5-5", "codex": current_sol()}[agent]
+        spec = TaskSpec(name, agent, model, "high", "workspace-write", consumer, prompt, scratch / "final",
+                        agy_account="b" if projected else None)
         env = {
             **host_layout.env, "HOME": str(tmp_path), "PATH": os.defpath, "TMPDIR": str(scratch),
             "LU_TASK_SCRATCH": str(scratch), "LU_PYTHON": str(python), "LEARN_UKRAINIAN_PYTHON": str(python),
-            "LEARN_UKRAINIAN_DISPATCH_TASK_ID": name, "LEARN_UKRAINIAN_DISPATCH_AGENT": "codex",
+            "LEARN_UKRAINIAN_DISPATCH_TASK_ID": name, "LEARN_UKRAINIAN_DISPATCH_AGENT": agent,
         }
-        return runtime_context.build(spec, env).env
+        invocation = runtime_context.build(spec, env)
+        if pointer_first:
+            # Exercise the placed write hand-off with the peer's own admitted release.
+            invocation.env["PATH"] = str(shims) + os.pathsep + os.defpath
+            invocation = dispatcher_worker._placed_write_invocation(invocation, consumer)
+        worker = invocation.env
+        assert worker["LU_PYTHON"] == str(python) and worker["LU_HOST_CONTEXT"] == str(host_layout.file)
+        if projected:
+            # Account launch mounts the admitted bytes read-only, while the venv link remains live.
+            assert "--agy-account" in invocation.argv
+            frozen = scratch / "frozen-host"
+            mounts, descriptors = agy_sandbox._host_projections(worker)
+            try:
+                index = mounts.index(str(host_layout.file))
+                assert mounts[index - 2] == "--ro-bind-data"
+                frozen.write_bytes(os.pread(int(mounts[index - 1]), 65536, 0))
+            finally:
+                for descriptor in descriptors:
+                    os.close(descriptor)
+            worker["LU_HOST_CONTEXT"] = str(frozen)
+        return worker
 
-    def hook(worker, shell):
+    def hook(worker, shell, event=mode):
         payload = {"tool_name": "Bash", "tool_input": {"command": shell}, "cwd": str(consumer),
                    "hook_event_name": "PreToolUse", "session_id": "roll"}
+        if agent == "agy":
+            payload = {"toolCall": {"name": "run_command", "args": {"CommandLine": shell}}}
         return subprocess.run(
-            ["/bin/sh", "-c", command], input=json.dumps(payload), env=worker, cwd=consumer,
-            capture_output=True, text=True, timeout=30, check=False,
+            ["/bin/sh", "-c", native_hook_command(event, python=python)], input=json.dumps(payload),
+            env=worker, cwd=consumer, capture_output=True, text=True, timeout=30, check=False,
         )
 
+    def allowed(worker, release):
+        shell = "printf hook-ready"
+        result = hook(worker, shell)
+        assert result.returncode == 0 and not result.stderr, result.stderr
+        if agent == "agy":
+            assert json.loads(result.stdout) == {"decision": "allow"}
+        else:
+            assert not result.stdout
+        assert trace.read_text().splitlines()[-1] == str(release / "bin/python")
+        assert subprocess.check_output(["/bin/sh", "-c", shell], cwd=consumer, env=worker) == b"hook-ready"
+
+    def switch_pointer():
+        replacement = tmp_path / "replacement"
+        replacement.symlink_to(new)
+        replacement.replace(pointer)
+
+    def switch_binding():
+        host_layout.data["runtime"].update(lu_machinery="99.2.0", wheel_sha256="b" * 64)
+        host_layout.write()
+
     before = admit("before")
-    host_layout.data["runtime"].update(lu_machinery="99.2.0", wheel_sha256="b" * 64)
-    host_layout.write()
-    during = hook(before, "printf safe")
-    assert during.returncode == 0 and not during.stdout, during.stderr
+    first, second = (switch_pointer, switch_binding) if pointer_first else (switch_binding, switch_pointer)
+    first()
+    allowed(before, old)
     with pytest.raises(host_context.HostContextError) as error:
         admit("during")
     assert error.value.code == "interpreter_version_mismatch"
+    second()
+    after = admit("after")
+    for worker, release in ((before, old), (after, new)):
+        allowed(worker, release)
+        # Git's bootstrap has no preceding native re-entry and must keep the same checks.
+        git_hook = subprocess.run(
+            [python, "-I", "-B", "-m", "lu_machinery.host_context", "shell", "--require-checkout"],
+            cwd=consumer, env=worker, capture_output=True, text=True, timeout=30, check=False,
+        )
+        assert git_hook.returncode == 0, git_hook.stderr
+        for key in ("LU_PYTHON", "LEARN_UKRAINIAN_PYTHON"):
+            assert f"export {key}={release}/bin/python\n" in git_hook.stdout
+        assert f'export LU_HOST_CONTEXT={worker["LU_CODEX_HOOK_CONTEXT"]}\n' in git_hook.stdout
+        if agent == "codex":
+            denied = hook(worker, "python3 -c 1")
+            assert denied.returncode == 2 and f"{release}/bin/python -c 1" in denied.stderr, denied.stderr
+        if agent == "agy":
+            for event in ("agy-hook", "agy-pending-orders"):
+                result = hook(worker, "", event)
+                assert result.returncode == 0 and not result.stderr, result.stderr
+                assert "HOOK-BOOTSTRAP-FAILED" not in result.stdout and "decision" not in json.loads(result.stdout)
+                assert trace.read_text().splitlines()[-1] == str(release / "bin/python")
 
-    replacement = tmp_path / "replacement"
-    replacement.symlink_to(new)
-    replacement.replace(pointer)
-    for worker, release in ((before, old), (admit("after"), new)):
-        assert worker["LU_PYTHON"] == str(python) and worker["LU_HOST_CONTEXT"] == str(host_layout.file)
-        allowed = hook(worker, "printf safe")
-        assert allowed.returncode == 0 and not allowed.stdout, allowed.stderr
-        denied = hook(worker, "python3 -c 1")
-        assert denied.returncode == 2 and f"{release}/bin/python -c 1" in denied.stderr, denied.stderr
+    def refused(worker, code):
+        result = hook(worker, "printf safe")
+        assert f"[{code}]" in result.stderr, result.stderr
+        if agent == "agy":
+            assert result.returncode == 0 and json.loads(result.stdout)["decision"] == "deny"
+        else:
+            assert result.returncode == 2 and not result.stdout
 
-    # Neither a changed host nor a modified private copy may redirect an admitted hook.
-    original = host_layout.data["monitor_url"]
-    host_layout.data["monitor_url"] = "http://127.0.0.1:9"
-    host_layout.write()
-    changed = hook(before, "printf safe")
-    assert changed.returncode == 2 and "[interpreter_binding_mismatch]" in changed.stderr
-    host_layout.data["monitor_url"] = original
-    host_layout.write()
-    # A replacement after the first verification must also be refused by later readers.
+    source = Path(before["LU_HOST_CONTEXT"])
+    original = source.read_bytes()
+    source.write_text(json.dumps({**json.loads(original), "monitor_url": "http://127.0.0.1:9"}))
+    refused(before, "interpreter_binding_mismatch")
+    source.write_bytes(original)
+    refused({**before, "LU_PYTHON": "python"}, "legacy_conflict")
+    refused({**before, "LU_TASK_SCRATCH": str(tmp_path)}, "untrusted_context")
+    refused({**before, "LEARN_UKRAINIAN_DISPATCH_TASK_ID": ""}, "untrusted_context")
+    refused({**before, "LU_HOST_CONTEXT": before["LU_CODEX_HOOK_CONTEXT"]}, "untrusted_context")
+    # A replacement after initial verification must also be refused by later readers.
     with monkeypatch.context() as patch:
         patch.setattr(os, "environ", before)
         patch.setattr(sys, "executable", str(python))
-        child = host_context.codex_hook_environment()
+        child = host_context.worker_hook_environment()
     projection = Path(child["LU_HOST_CONTEXT"])
-    data = json.loads(projection.read_bytes())
-    data["monitor_url"] = "http://127.0.0.1:9"
-    projection.write_text(json.dumps(data))
-    tampered = hook(before, "printf safe")
-    assert tampered.returncode == 2 and "[untrusted_context]" in tampered.stderr
+    admitted = projection.read_bytes()
+    projection.write_text(json.dumps({**json.loads(admitted), "monitor_url": "http://127.0.0.1:9"}))
+    refused(before, "untrusted_context")
     shell = subprocess.run(
         [child["LU_PYTHON"], "-I", "-B", "-m", "lu_machinery.host_context", "shell"],
         cwd=consumer, env=child, capture_output=True, text=True, timeout=30, check=False,
@@ -227,6 +317,23 @@ def test_codex_worker_hooks_do_not_mix_releases_during_pointer_switch(host_layou
     assert shell.returncode == 2 and "[untrusted_context]" in shell.stderr and not shell.stdout
     with pytest.raises(host_context.HostContextError, match="changed since admission"):
         host_context.load_config_dir(env=child)
+    # A rewritten digest is not authority to execute a checkout or unpublished interpreter.
+    for fake in (consumer / ".venv", releases / ".staging-next"):
+        planted = fake / "bin/python"
+        planted.parent.mkdir(parents=True)
+        planted.write_text("#!/bin/sh\ntouch unexpected-run\n")
+        planted.chmod(0o700)
+        forged = json.loads(admitted)
+        forged["runtime"]["python"] = str(planted)
+        projection.write_text(json.dumps(forged))
+        digest = hashlib.sha256(projection.read_bytes()).hexdigest()
+        refused({**before, "LU_CODEX_HOOK_CONTEXT_SHA256": digest}, "untrusted_context")
+        assert not (consumer / "unexpected-run").exists()
+    projection.write_bytes(admitted)
+    (old / "bin/python").unlink()
+    refused(before, "hook_exec_failed")
+    old.rename(tmp_path / "removed")
+    refused(before, "invalid_interpreter")
 
 
 def test_legacy_env_disagreeing_with_file_refused(host_layout, tmp_path, monkeypatch):

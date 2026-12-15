@@ -146,7 +146,7 @@ def main(argv: list[str] | None = None) -> int:
                 configure_native_hook_roots(Path.cwd())
             except (OSError, ValueError):
                 sys.stderr.write(HOOK_BOOTSTRAP_DIAGNOSTIC + "\n")
-                result = {"decision": "deny", "reason": HOOK_BOOTSTRAP_REASON}
+                result = {"injectSteps": [{"ephemeralMessage": HOOK_BOOTSTRAP_REASON}]}
             else:
                 result = hook(stdin_text, recipient)
         else:
