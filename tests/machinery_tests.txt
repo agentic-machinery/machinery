@@ -502,6 +502,7 @@ tests/ops/test_clear_stale_git_lock.py
 tests/ops/test_context_cost_report.py
 tests/ops/test_context_guard.py
 tests/ops/test_context_guard_anchors.py
+tests/ops/test_cto_service.py
 tests/ops/test_driver_lanes.py
 tests/ops/test_error_digest.py
 tests/ops/test_host_stack_drift.py

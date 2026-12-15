@@ -4,6 +4,7 @@ import os
 import re
 import shlex
 import subprocess
+import sys
 from pathlib import Path
 
 import pytest
@@ -54,79 +55,42 @@ def _documented_command(relative: str, marker: str) -> tuple[str, list[str]]:
     return words[module], words[module + 1:]
 
 
-CTO_TRANSFER_VALUES = {
-    "$SESSION_HANDOFF_AGENT": "claude-epics", "$packet_agent": "claude-epics", "$source_slot": "claude-epics",
-    "$destination_provider": "codex", "$generation": "1", "$handoff_note_id": "C-77",
-    "$lineage_id": "lineage-test", "$rollover_id": "rollover-test", "$cto_receipt": "a" * 64,
-    "<fence-token>": "1", "<outcome digest>": "b" * 64,
-}
+@pytest.mark.parametrize("operation", ["effect", "ack"])
+def test_documented_cto_delivery_commands_parse_with_real_cli(operation):
+    """Ordinary mail must still support the documented fence and effect arguments."""
+    from lu_machinery.fleet_comms import cli
+
+    module, words = _documented_command("cto/references/recipes.md", f"deliveries {operation}")
+    assert module == "lu_machinery.fleet_comms"
+    values = {"<fence-token>": "1", "<outcome digest>": "b" * 64}
+    args = cli.build_parser().parse_args([values.get(word, word) for word in words])
+    assert args.deliveries_command == operation
 
 
-@pytest.mark.parametrize(
-    ("relative", "marker", "operation", "step_one"),
-    [
-        ("thread-rollover/references/prepare.md", "--cto-target", "prepare", False),
-        ("thread-rollover/references/prepare.md", "ready-cto", "ready-cto", True),
-        ("thread-rollover/references/prepare.md", "cancel-cto", "cancel-cto", False),
-        ("thread-rollover/references/resume.md", "advance-cto", "advance-cto", False),
-        ("cto/references/handoff.md", "cto-transfer", "cto-transfer", True),
-        ("cto/references/recipes.md", "deliveries effect", "effect", True),
-        ("cto/references/recipes.md", "deliveries ack", "ack", False),
-    ],
-)
-def test_documented_cto_transfer_commands_parse_with_real_cli(
-    relative: str, marker: str, operation: str, step_one: bool,
-) -> None:
-    """Catch a CTO handoff step whose documented flags the real command refuses at the last action."""
-    from lu_machinery.fleet_comms import authority, cli
-    from lu_machinery.orchestration import thread_handoff
+def test_startup_inventory_includes_unlisted_and_settled_cto_runs_across_prefixes():
+    """Execute the published recovery recipe without a note, historical prefix or access to live records."""
+    text = (SKILLS / "cto/references/startup.md").read_text()
+    recipe, = re.findall(r"<<'PYTHON'\n(.*?)\nPYTHON", text, re.DOTALL)
+    fixture = """
+from lu_machinery.dispatcher import store
 
-    # Any one of these proves #2802 is in the tree, so renaming a single command fails instead of skipping.
-    ready_record = (
-        hasattr(thread_handoff, "cmd_ready_cto") or hasattr(cli, "_cto_delivery")
-        or hasattr(authority.AuthorityService, "cto_effect")
-    )
-    if step_one and not ready_record:
-        pytest.skip("the ready-record commands land with #2802")
-    module, words = _documented_command(relative, marker)
-    parser = {
-        "lu_machinery.fleet_comms": cli.build_parser,
-        "lu_machinery.orchestration.thread_handoff": thread_handoff.build_parser,
-    }[module]()
-    arguments = parser.parse_args([CTO_TRANSFER_VALUES.get(word, word) for word in words])
-    assert operation in {getattr(arguments, "command", None), getattr(arguments, "deliveries_command", None)}
+def inventory(*, include_archive):
+    assert not include_archive
+    return [
+        dict(task_id="before", status="running", initiator="claude-cto", run_nonce="a"),
+        dict(task_id="other", status="done", initiator="claude-cto-first", run_nonce="b"),
+        dict(task_id="cto-older", status="failed", initiator=None, run_nonce="c"),
+        dict(task_id="starting", status="spawning"),
+        dict(task_id="lane", status="running", initiator="devops", run_nonce="d"),
+    ]
 
-
-def _cto_transfer_instructions() -> list[str]:
-    """Return the instructions that follow the documented `cto-transfer` read, in reading order."""
-    text = (SKILLS / "cto/references/handoff.md").read_text(encoding="utf-8")
-    after_read = text.split("deliveries cto-transfer", 1)[1]
-    return [" ".join(line.split()) for line in re.findall(r"^- (.*(?:\n  .*)*)", after_read, re.MULTILINE)]
-
-
-@pytest.mark.parametrize("consumed", ["true", "false"])
-def test_cto_holds_are_read_first_in_either_consumed_state(consumed: str) -> None:
-    """Defect class (#2813): a consumed record ends the turn before its populated holds list is read."""
-    other = {"true": "false", "false": "true"}[consumed]
-    applicable = [line for line in _cto_transfer_instructions() if not line.startswith(f"`consumed: {other}`")]
-    assert "`holds`" in applicable[0]
-
-
-def test_cto_refusal_code_is_documented_under_the_tag_the_supervisor_writes(tmp_path: Path) -> None:
-    """Defect class (#2813): the procedure sends the reader to a journal tag that holds no refusal code."""
-    tag, = re.findall(r"`journalctl -t ([\w-]+)`", " ".join(_cto_transfer_instructions()))
-    logger = tmp_path / "logger"
-    logger.write_text('#!/bin/sh\nprintf "%s\\n" "$*" > "$JOURNAL"\n', encoding="utf-8")
-    logger.chmod(0o755)
-    journal = tmp_path / "journal"
-    subprocess.run(
-        ["bash", "-c", 'source "$1"; session_supervisor_cto_stop_refused CTO_ROLLOVER_WAKE_EXPIRED', "bash",
-         str(machinery_path("lib/session_supervisor.sh"))],
-        env={**os.environ, "PATH": f"{tmp_path}:{os.environ['PATH']}", "JOURNAL": str(journal),
-             "LC_SUPERVISORY_DELIVERY": ""},
-        stdin=subprocess.DEVNULL, capture_output=True, timeout=10, check=True,
-    )
-    assert journal.read_text(encoding="utf-8") == f"-t {tag} CTO_ROLLOVER_WAKE_EXPIRED\n"
+store.strict_task_inventory = inventory
+"""
+    result = subprocess.run([sys.executable, "-c", fixture + recipe], cwd=ROOT, timeout=15,
+                            check=True, text=True, capture_output=True)
+    assert result.stdout.splitlines() == [
+        "before running a None", "other done b None", "cto-older failed c None", "starting spawning None None",
+    ]
 
 
 def test_documented_kinds_for_held_work_are_listed_by_the_startup_render() -> None:
@@ -138,15 +102,13 @@ def test_documented_kinds_for_held_work_are_listed_by_the_startup_render() -> No
         assert startup_items([{"kind": kind, "id": "item-1", "statement": "held"}]), kind
 
 
-def test_cto_note_template_gives_the_successor_its_transfer_fields_and_recall_anchors() -> None:
-    """Catch a note template that loses a transfer line or a label the successor's checks read."""
+def test_cto_note_template_keeps_the_successor_recall_anchors() -> None:
+    """Catch a note template that loses a label the successor's checks read."""
     from lu_machinery.session_canary.recall_core import _cto_anchors
 
     template, = re.findall(
         r"```text\n(.*?)\n```", (SKILLS / "cto/references/handoff.md").read_text(encoding="utf-8"), re.DOTALL,
     )
-    for prefix in ("Request id: ", "Predecessor thread: ", "Stream generation: ", "Destination provider: "):
-        assert sum(line.startswith(prefix) for line in template.splitlines()) == 1
     workers = [(f"cto-test-{index}", f"{index:032x}") for index in range(10)]
     worker_line, = [line for line in template.splitlines() if line.startswith("- <task ID> <full run nonce>")]
     note = template.replace(worker_line, "\n".join(

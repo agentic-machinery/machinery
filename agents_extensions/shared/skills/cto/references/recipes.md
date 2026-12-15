@@ -169,7 +169,7 @@ lease can replay the same item. Never acknowledge a batch or reuse a stale fence
 The durable recipient is `claude-cto`; the authority refuses publication to per-session names.
 
 Inspect both `claude-epics` and `codex-epics` (see `area_assignments.yaml`,
-`epics.slots`) during a provider transfer.
+`epics.slots`) on every start.
 Check the epics lease at `/api/session-streams/v1/status/{stream_id}`
 (`docs/runbooks/session-streams-monitor-api.md`). Drain that slot as an ordinary consumer
 only while no other epics driver holds the lease. Return the drain to that driver when
@@ -199,7 +199,7 @@ The private operations doc names the host units and logs. Verify a clean tick, i
 and every running lane pane. Fix a failed or empty tick before nudging lanes. For a keeper
 alert, inspect the pane's process tree and confirm it can restart via the launcher child.
 After a keeper config edit, verify one tick before nudging. The keeper publishes the
-CTO's handoff request to `claude-cto`, bound to the exact native session and generation.
+CTO's context request as ordinary mail to `claude-cto`. Only the user service starts the CTO.
 Treat counts as diagnostics and prepare before the native limit. The context guard and
 boot relaunch never restart the CTO.
 

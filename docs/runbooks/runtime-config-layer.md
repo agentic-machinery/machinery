@@ -39,7 +39,7 @@ Monitor reads `agent_budgets.yaml` and `pool_pace.yaml` on each budget or pace c
 
 Monitor reloads project names and visibility on each read while keeping the selected repositories pinned. Model Stats reports the current catalog as unavailable when a catalog edit fails validation. Operating decisions continue using the last validated catalog.
 
-In `driver_lanes.json`, `cto_note_max_chars` sets the CTO handoff note limit in Unicode characters. The packaged default is 4,000. Use a positive integer. Check the effective limit with `.venv/bin/python -m lu_machinery.orchestration.thread_handoff prepare --help`. A longer note is refused before a packet is created. Move background and parked work to an issue.
+In `driver_lanes.json`, `cto_note_max_chars` sets the CTO handoff note limit in Unicode characters. The packaged default is 4,000. Use a positive integer. The tracker checks this setting on `lu-driver-state add --lane cto --kind handoff_note` before replacing a note. Refusing a note never prevents a service restart. Move background and parked work to an issue.
 
 `list` distinguishes packaged values, effective overrides, settings with no live reader and refused files. Inspect a refusal with `check` or `show`. These commands always diagnose the current file on disk. They never report an invalid edit as active.
 

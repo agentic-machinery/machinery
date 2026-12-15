@@ -115,19 +115,17 @@ launcher_codex_cto_preflight() {
   launcher_codex_cto_account_check && launcher_codex_cto_verify_native || return 3
   # shellcheck source=scripts/lib/session_supervisor.sh
   source "$LC_MACHINERY_DIR/lib/session_supervisor.sh"
-  # shellcheck disable=SC2034 # The supervisor checks this before replay.
-  LC_CTO_REPLAY_SIGNATURE="$(session_supervisor_codex_cto_signature)" || {
-    launcher_error 'CTO_CODEX_REPLAY_UNVERIFIED: the package launch intent could not be captured.'
+  local LC_CTO_LAUNCH_SIGNATURE
+  LC_CTO_LAUNCH_SIGNATURE="$(session_supervisor_codex_cto_signature)" || {
+    launcher_error 'CTO_CODEX_LAUNCH_UNVERIFIED: the package launch intent could not be captured.'
     return 3
   }
   launcher_codex_cto_instructions || return 3
   local current_signature
-  if ! current_signature="$(session_supervisor_codex_cto_signature)" || [ "$current_signature" != "$LC_CTO_REPLAY_SIGNATURE" ] \
-    || { [ -n "${LC_CTO_EXPECTED_REPLAY_SIGNATURE:-}" ] && [ "$current_signature" != "$LC_CTO_EXPECTED_REPLAY_SIGNATURE" ]; }; then
-    launcher_error 'CTO_CODEX_REPLAY_UNVERIFIED: the role or package launch intent changed.'
+  if ! current_signature="$(session_supervisor_codex_cto_signature)" || [ "$current_signature" != "$LC_CTO_LAUNCH_SIGNATURE" ]; then
+    launcher_error 'CTO_CODEX_LAUNCH_UNVERIFIED: the role or package launch intent changed.'
     return 3
   fi
-  unset LC_CTO_EXPECTED_REPLAY_SIGNATURE
   launcher_codex_transport_probe
 }
 
@@ -316,6 +314,7 @@ launcher_adapter_prelease() {
   if [ "$LC_HARNESS" != codex ] || [ "${LC_DRIVER_LEASE_ENABLED:-1}" != 1 ]; then
     return 0
   fi
+  if [ "${LC_CODEX_CTO:-0}" = 1 ]; then return 0; fi
   # The lease (which exports SESSION_STREAM_ID) is claimed after this check,
   # so pass the launcher's stream explicitly. Without it, every packet under
   # the bare `codex` namespace was skipped and the lane cold-started (#12567).
@@ -323,11 +322,6 @@ launcher_adapter_prelease() {
   stream="$(launcher_selector_stream "$LC_EPIC")" || return 1
   # shellcheck source=scripts/lib/thread_rollover_link.sh
   source "$LC_MACHINERY_DIR/lib/thread_rollover_link.sh"
-  if [ "${LC_CODEX_CTO:-0}" = 1 ]; then
-    resolve_codex_pending_rollover "$LU_STATE_ROOT" "$SESSION_HANDOFF_AGENT" "$stream" codex \
-      && verify_cto_start_receipt
-    return $?
-  fi
   if [ "$LC_DRY_RUN" = 1 ]; then
     # detect is read-only; a dry run reports the packet it would bind.
     resolve_codex_pending_rollover "$LC_CODEX_CANONICAL_ROOT" "$SESSION_HANDOFF_AGENT" "$stream" \
@@ -337,7 +331,7 @@ launcher_adapter_prelease() {
   resolve_codex_pending_rollover "$LC_CODEX_CANONICAL_ROOT" "$SESSION_HANDOFF_AGENT" "$stream"
 }
 launcher_adapter_canary() {
-  # CTO mints from its DB note after native SessionStart and transfer confirmation.
+  # CTO mints from its DB note after native SessionStart.
   if [ "${LC_CODEX_CTO:-0}" = 1 ]; then return 0; fi
   local py stream
   py="$(launcher_project_python)" || exit 3

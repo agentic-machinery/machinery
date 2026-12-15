@@ -764,36 +764,3 @@ def test_exhausted_unacknowledged_reply_notifies_once_without_recursive_alerts(p
             notice_message = service.get_message(notices[bodies.index(notice)]["message_id"])
             assert notice_message.in_reply_to == missed.message_id
             assert {service.get_delivery(d).recipient for d in notice_message.delivery_ids} == notified
-
-
-def test_cto_request_fences_source_and_rejects_competing_destination(plane, monkeypatch, capsys, tmp_path):
-    """A stale thread or conflicting destination must not mint another request."""
-    from lu_machinery.orchestration import thread_handoff as th
-    from lu_machinery.session_supervisor.remote import RemoteEpicClient
-
-    stream = th.cto_rollover_stream()
-    current = dict(stream_id=stream, state="active", generation=5, holder=dict(agent="claude", harness="claude-code"),
-                   lease_digest="1" * 64, expires_at="2099-12-01T00:00:00Z")
-    monkeypatch.setattr(RemoteEpicClient, "stream", lambda self, key, **kw: {"lease": current})
-    monkeypatch.setattr(th, "cto_protocol_enabled", lambda: True)
-    monkeypatch.setattr(th, "shared_state_root", lambda: tmp_path)
-    th.write_json_atomic(tmp_path / th.default_thread_lease_path("claude-epics"),
-                         dict(agent="claude-epics", state="held", generation=2, owner_thread_id="source"))
-    command = ["deliveries", "cto-request", "--generation", "5", "--predecessor", "source",
-               "--destination", "codex", "--reason", "explicit"]
-    assert main(command) == 0
-    request = json.loads(capsys.readouterr().out)
-    assert main([*command, "--reason", "automatic"]) == 0
-    assert json.loads(capsys.readouterr().out) == request
-    for option, value in [("--generation", "4"), ("--predecessor", "other"), ("--destination", "claude"),
-                          ("--reason", "x" * 1025)]:
-        assert main([*command, option, value]) == EXIT_ERROR
-        error = json.loads(capsys.readouterr().out)["error"]
-        assert error
-        if option == "--destination":
-            assert error == "CTO_ROLLOVER_REQUEST_CONFLICT"
-    with AuthorityService(root=plane) as service:
-        message = service.get_message(request["request_id"])
-        assert (message.kind, message.recipient) == ("cto-handoff-request", "claude-cto")
-        assert json.loads(service.read_message_body(message.message_id))["destination"] == "codex"
-        assert service.store.connection.execute("SELECT COUNT(*) FROM authority_deliveries").fetchone()[0] == 1

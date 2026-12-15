@@ -69,37 +69,15 @@ clear_codex_launcher_rollover_env() {
   unset CODEX_LAUNCHER_ROLLOVER_AGENT
   unset CODEX_LAUNCHER_ROLLOVER_LINEAGE_ID
   unset CODEX_LAUNCHER_ROLLOVER_ID
-  unset CTO_LAUNCHER_ROLLOVER_RECEIPT
 }
 
-verify_cto_start_receipt() {
-  local expected="${CTO_START_EXPECTED_RECEIPT:-}"
-  unset CTO_START_EXPECTED_RECEIPT
-  if [ -n "$expected" ] && [ "$expected" != "${CTO_LAUNCHER_ROLLOVER_RECEIPT:-none}" ]; then
-    printf '%s\n' 'CTO_ROLLOVER_RECEIPT_MISMATCH: the admitted target changed before lease claim.' >&2
-    return 1
-  fi
-  if [ -n "${LU_DIRECTED_SIGNATURE:-}" ]; then
-    [[ "$expected" =~ ^[0-9a-f]{64}$ ]] || return 1
-    project_python_run "$LU_PYTHON" -c '
-import sys
-from lu_machinery.orchestration.cto_start_probe import verify_directed_claim
-verify_directed_claim(*sys.argv[1:])
-' "$LC_PROVIDER" "$expected" || return 1
-    unset LU_DIRECTED_SIGNATURE
-  fi
-}
-
-# resolve_codex_pending_rollover <project-dir> <handoff-agent> [<stream-id> [<cto-provider>]]
+# resolve_codex_pending_rollover <project-dir> <handoff-agent> [<stream-id>]
 # The stream defaults to SESSION_STREAM_ID. The launcher's pre-lease call runs
 # before the lease exports that variable, so it passes the stream explicitly.
 resolve_codex_pending_rollover() {
   local project_dir="$1"
   local handoff_agent="$2"
   local stream_id="${3-${SESSION_STREAM_ID:-}}"
-  local cto_provider="${4:-}"
-  local cto_args=()
-  if [ -n "$cto_provider" ]; then cto_args=(--cto-target "$cto_provider"); fi
   # The one project interpreter (R66): never a worktree .venv; inside a launcher,
   # over the helper root it validated. Unresolved, the executable check below
   # fails open as before.
@@ -146,8 +124,7 @@ resolve_codex_pending_rollover() {
   detect_output="$(
     ${runner[@]+"${runner[@]}"} "${PROJECT_PYTHON_COMMAND[@]}" \
       -m "$PROJECT_PACKAGE.orchestration.thread_handoff" --repo-root "$project_dir" \
-      detect --agent "$handoff_agent" --stream "$stream_id" --format json \
-      ${cto_args[@]+"${cto_args[@]}"} 2>&1
+      detect --agent "$handoff_agent" --stream "$stream_id" --format json 2>&1
   )" || detect_rc=$?
   if [ "$detect_rc" -ne 0 ]; then
     printf 'Error: Codex rollover preflight refused launch for %s.\n' "$handoff_agent" >&2
@@ -166,8 +143,6 @@ import re
 import sys
 
 payload = json.load(sys.stdin)
-if sys.argv[1] and payload.get("registry_errors"):
-    raise SystemExit("CTO_ROLLOVER_REGISTRY_UNVERIFIED")
 # Packets detect left alone are reported on a second line; nothing deletes them.
 reasons = {
     "skipped_stale": "older than the lane handoff",
@@ -187,7 +162,7 @@ if status == "none":
     print("none")
     print(leftovers)
     raise SystemExit(0)
-if status not in {"pending_start", "resumed", "directed"}:
+if status not in {"pending_start", "resumed"}:
     raise SystemExit(f"unexpected rollover status: {status!r}")
 
 fields = {
@@ -205,15 +180,6 @@ if not re.fullmatch(r"lineage-[a-z0-9][a-z0-9-]{0,63}", fields["lineage_id"]):
     raise SystemExit("invalid lineage_id in rollover preflight")
 if not re.fullmatch(r"rollover-[a-z0-9][a-z0-9-]{0,63}", fields["rollover_id"]):
     raise SystemExit("invalid rollover_id in rollover preflight")
-
-if status == "directed":
-    receipt = payload.get("cto_receipt")
-    if not isinstance(receipt, str) or not re.fullmatch(r"[a-f0-9]{64}", receipt):
-        raise SystemExit("invalid CTO rollover receipt")
-    bound = "request_id" in payload and not payload.get("cto_cancelled")
-    print("\t".join((status, fields["packet_agent"], fields["lineage_id"], fields["rollover_id"], "false", receipt,
-                     "bound" if bound else "legacy")))
-    raise SystemExit(0)
 
 transition = payload.get("title_transition")
 identity = payload.get("identity")
@@ -245,7 +211,7 @@ print(
     )
 )
 print(leftovers)
-' "$cto_provider"
+'
   )"; then
     printf 'Error: Codex rollover preflight returned malformed state.\n' >&2
     printf '%s\n' "$detect_output" >&2
@@ -264,22 +230,6 @@ print(leftovers)
     printf 'Rollover preflight: no pending packet for %s; starting a fresh task.\n' \
       "$handoff_agent"
     return 0
-  fi
-  if [ "$status" = "directed" ] && [ -n "$cto_provider" ]; then
-    if [ "$replacement_task_id" = bound ] && [ -z "${LU_DIRECTED_SIGNATURE:-}" ]; then
-      echo CTO_ROLLOVER_DIRECTED_START_REQUIRED >&2
-      return 1
-    fi
-    export CTO_LAUNCHER_ROLLOVER_RECEIPT="$title_state"
-    return 0
-  fi
-  if [ "$cto_provider" = claude ] && { [ "$status" = pending_start ] || [ "$status" = resumed ]; }; then
-    # Leave existing undirected Claude packets to its established SessionStart path.
-    return 0
-  fi
-  if [ -n "$cto_provider" ]; then
-    printf '%s\n' 'CTO_ROLLOVER_UNDIRECTED_PACKET' >&2
-    return 1
   fi
   if [ "$status" = "resumed" ]; then
     printf 'Error: rollover %s is already resumed; refusing to reuse it for a new Codex task.\n' \

@@ -1,5 +1,7 @@
 ## Rollover
 
+The CTO uses the [service handoff procedure](../../cto/references/handoff.md) instead.
+
 Prepare only from the active task; this reserves every packet path and keeps
 cleanup false. New callers supply the one stream epic, scoped issue when
 applicable, semantic title, family, role, terminal goal, and actual harness.
@@ -130,54 +132,3 @@ legacy intent `superseded_before_native_create`, and updates the lease last. It
 is idempotent for the same exact successor and refuses ambiguous, partial, or
 already-authorized native state. After success, begin again at `native-action
 --action create`; the repair command itself performs no native mutation.
-## Native CTO transfer
-
-Follow the [CTO handoff procedure](../../cto/references/handoff.md). Commit the fresh `cto` handoff
-note for the exact request and read back its full content. The note binds the request ID, native
-predecessor thread, stream generation and admitted target provider. If the target is missing or
-changed, hold and ask for a corrected request. Always give both `--cto-target` and `--cto-note`.
-
-```bash
-"$LEARN_UKRAINIAN_PYTHON" -I -m lu_machinery.orchestration.thread_handoff prepare \
-  --agent "$SESSION_HANDOFF_AGENT" --active-thread-id "$native_session_id" \
-  --cto-target "$destination_provider" --cto-note "$handoff_note_id"
-```
-
-Keep the printed JSON. `ready-cto` takes its `agent`, `lineage_id`, `rollover_id`, `generation`,
-`request_id` and `cto_receipt` from it. That `generation` belongs to the packet, not to the stream.
-A prepared packet alone authorizes nothing. `CTO_ROLLOVER_PROTOCOL_UNAVAILABLE` means this host has
-not enabled the ready record: report it to the infra lane and keep working.
-
-### Commit the transfer
-
-Run this as the outgoing session's last action, after the final inbox drain:
-
-```bash
-"$LEARN_UKRAINIAN_PYTHON" -I -m lu_machinery.orchestration.thread_handoff ready-cto \
-  --agent "$packet_agent" --lineage-id "$lineage_id" --rollover-id "$rollover_id" \
-  --generation "$generation" --request-id "$request_id" --cto-receipt "$cto_receipt"
-```
-
-Exit 0 with `status: ready` commits the transfer. It retires this session's inbox identity and puts
-its unacknowledged deliveries back in the queue. If the output was lost, run the identical command
-again: it returns the same `delivery_id`. Exit 2 prints an `error_code` and commits nothing. Correct
-what it names and run it again. If you cannot, report the code to the infra lane and keep working.
-
-### Cancel the transfer
-
-Until the supervisor consumes the record, cancel with the same packet values, or with those from a
-directed `detect`:
-
-```bash
-"$LEARN_UKRAINIAN_PYTHON" -I -m lu_machinery.orchestration.thread_handoff cancel-cto \
-  --agent "$packet_agent" --lineage-id "$lineage_id" --rollover-id "$rollover_id" --generation "$generation"
-```
-
-Exit 0 lets this session claim ordinary mail again. `CTO_ROLLOVER_READY_IRREVOCABLE` means the
-supervisor has already accepted the record.
-
-Cancel only when this session must go back to work or the destination never starts. The cancelled
-packet stays pending, so a second `prepare` from this session is refused with
-`CTO_ROLLOVER_ALREADY_PENDING`. The next launch on the source provider clears it: its SessionStart card
-gives the `bootstrap-replacement` and `confirm-replacement` commands for the same rollover. Tell the
-infra lane that the seat needs that launch.

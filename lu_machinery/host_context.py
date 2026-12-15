@@ -85,7 +85,6 @@ class CTO:
     workspace: Path
     starter: Path
     config_dir: Path
-    handoff_protocol: str | None = None
     lane_pause_file: Path | None = None
 
 
@@ -333,8 +332,6 @@ def _parse(raw: Any) -> HostContext:
         row = _object(value, "private tool", "path sha256")
         tools[key] = PrivateTool(_path(row["path"], "private tool path"), _digest(row["sha256"], "private tool sha256"))
     cto = _object(data["cto"], "cto", "workspace starter config_dir")
-    if "handoff_protocol" in cto and cto["handoff_protocol"] != "fleet-ready-v1":
-        raise HostContextError("invalid_schema", "unsupported cto.handoff_protocol")
     return HostContext(
         state_root=_path(data["state_root"], "state_root"),
         runtime=Runtime(
@@ -350,7 +347,6 @@ def _parse(raw: Any) -> HostContext:
             workspace=_path(cto["workspace"], "cto.workspace"),
             starter=_path(cto["starter"], "cto.starter"),
             config_dir=_path(cto["config_dir"], "cto.config_dir"),
-            handoff_protocol=cto.get("handoff_protocol"),
             lane_pause_file=_path(cto["lane_pause_file"], "cto.lane_pause_file") if "lane_pause_file" in cto else None,
         ),
         selector_file=_path(data["selector_file"], "selector_file"),

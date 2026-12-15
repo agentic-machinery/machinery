@@ -110,15 +110,6 @@ the note, and confirm the lease and live workers before you dispatch or merge an
 
 ## Hand over
 
-Start when the handoff request arrives in the inbox and names this thread and generation. Your
-background inbox wait wakes you for it. Follow [Handoff](handoff.md), with these Claude steps:
-
-1. For a Claude successor, set the account as Handoff step 5 says.
-2. After the packet is prepared and the final drain is done, stop every background task and
-   Monitor, including the inbox and worker waits. Nothing is lost: mail is stored, workers keep
-   running, and the successor's inbox wait checks stored mail first.
-3. Run `ready-cto` in the foreground as your last tool call. When it prints `status: ready`, end the
-   turn. Do not exit or restart yourself: the supervisor stops this session, whatever is on the screen
-   or in the input box.
-
-If a turn starts after that, follow [If you get another turn](handoff.md#if-you-get-another-turn).
+Follow [Handoff](handoff.md) for a planned restart. After the last inbox drain,
+stop the local inbox and worker waits. Leave the dispatched workers running.
+Run `lu-start-cto --restart` in the foreground as your last tool call and end the turn.

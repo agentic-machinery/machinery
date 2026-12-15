@@ -58,6 +58,7 @@ def plans(registry: Registry, repo_root: Path, local: dict) -> list[tuple[Lane, 
     """Each lane in relaunch order with its launch plan, or the reason its local entry was refused."""
     out: list[tuple[Lane, LaunchPlan | LaneConfigError]] = []
     for lane in relaunch_order(registry):
+        # The existing registry marks the service-managed CTO as external.
         if lane.restart_owner == "keeper":
             continue
         try:

@@ -80,7 +80,7 @@ def _install_claude_usage_fixture(root: Path) -> None:
 
 
 def test_package_codex_cto_requires_opt_in_and_runs_only_with_the_fenced_lease(tmp_path: Path) -> None:
-    """Defect classes: unguarded CTO startup, receipt drift, and compact context that bypasses recall."""
+    """Defect classes: unguarded CTO startup, stale handoff interference, and compact context that bypasses recall."""
     from lu_machinery.orchestration.issue_stream_audit import load_registry
     from lu_machinery.session_supervisor.remote import RemoteEpicClient
     from tests.lib.test_launcher_driver_scope import scope_sandbox
@@ -212,8 +212,6 @@ print("NATIVE_CTO_STARTED")
     # checks, scope re-entry, rendering and hook commands remain real.
     with (package / "launchers/codex.sh").open("a") as out:
         out.write('\nlauncher_codex_transport_probe() { [ "$LC_EFFORT" = high ]; }\n')
-    with (package / "lib/session_supervisor.sh").open("a") as out:
-        out.write("\nsession_supervisor_start_inbox_watch() { return 0; }\n")
     inventory = json.loads((package / "agent_deploy/release.v1.json").read_bytes())
     settings: dict[str, list[dict]] = {}
     for requirement in inventory["required_hooks"]["claude"][".claude/settings.json"]:
@@ -270,13 +268,16 @@ print("NATIVE_CTO_STARTED")
             assert store.lease_projection(stream_id) == (claude_lease, "active")
         finally:
             supervisor.close_driver(role=LaunchRole.DRIVER, lease=claude_lease)
-        refused = launch(CTO_START_EXPECTED_RECEIPT="d" * 64)
-        assert refused.returncode == 1 and "CTO_ROLLOVER_RECEIPT_MISMATCH" in refused.stderr, refused
         projection = store.lease_projection(stream_id)
         assert projection is not None and projection[0].generation == claude_lease.generation and projection[1] == "released"
+        # A previous release left a pending packet. No new thread lease is needed.
+        packet = state / ".agent/thread-rollovers/codex-epics/lineage-old/lease.json"
+        packet.parent.mkdir(parents=True)
+        packet.write_text('{"replacement":{"status":"pending_start"}}')
         started = launch(CLAUDE_NON_INTERACTIVE="1", LEARN_UKRAINIAN_PIPELINE="1", GEMINI_SESSION="1", GROK_AGENT="1",
                          SESSION_BOUNDED_RUNNER="unused", CLAUDE_PROFILE_RESOLVER_SH="unused",
                          CLAUDE_HANDOFF_IDENTITY_SH="unused")
+        assert not (state / ".agent/codex-epics-thread-lease.json").exists()
         assert started.returncode == 0 and "NATIVE_CTO_STARTED" in started.stdout, started.stdout + started.stderr
         projection = store.lease_projection(stream_id)
         assert projection is not None and projection[1] == "released"
@@ -292,59 +293,6 @@ def test_codex_cto_inventory_refuses_a_relative_executable(tmp_path: Path, monke
     monkeypatch.setenv("PATH", str(tmp_path))
     with pytest.raises(CtoCodexRefused, match="cto-codex-executable-unverified"):
         _app_server_inventory("codex", tmp_path, [])
-
-
-@pytest.mark.parametrize("role_change", ["none", "before-preflight", "before-exec", "watcher-preflight"])
-def test_codex_cto_successor_replays_package_intent_or_refuses_role_drift(tmp_path: Path, role_change: str) -> None:
-    """Defect class: restart picks the checkout wrapper or loses its preflight role fence."""
-    workspace = tmp_path / "workspace"
-    workspace.mkdir()
-    home = tmp_path / "codex-home"
-    home.mkdir(mode=0o700)
-    role = tmp_path / "role.txt"
-    role.write_text("Exact role text.\n")
-    wrapper = machinery_path("start-codex-cto.sh")
-    args = ["--account", "sub", "--role-file", str(role)]
-    script = r'''
-set -euo pipefail
-source "$1"
-source "$2"
-LC_CODEX_CTO=1
-LC_SESSION_ROOT="$PWD"
-LC_DRIVER_PROVIDER_COMMAND=codex
-LC_DRIVER_PROVIDER_EXECUTABLE="$LU_PYTHON"
-LC_DRIVER_ORIGINAL_ARGS=("${@:4}")
-LC_CTO_REPLAY_SIGNATURE="$(session_supervisor_codex_cto_signature)"
-launcher_codex_cto_workspace_check() { :; }
-launcher_codex_cto_verify_native() { :; }
-if [ "$3" = watcher-preflight ]; then
-  unset LC_CODEX_CTO LC_DRIVER_ORIGINAL_ARGS
-  LC_CTO_ACCOUNT="$5"
-  LC_CTO_ROLE_FILE="$7"
-  printf 'changed\n' > "$7"
-elif [ "$3" = before-preflight ]; then
-  printf 'changed\n' > "$7"
-fi
-session_supervisor_preflight_successor
-if [ "$3" = before-exec ]; then printf 'changed\n' > "$7"; fi
-LC_DRIVER_LEASE_CLOSED=1
-LC_SUPERVISORY_DELIVERY=fixture-delivery
-SESSION_STREAM_ID=epic:1
-SESSION_STREAM_GENERATION=2
-exec() { printf '%s\0' "$@"; exit 0; }
-session_supervisor_exec_successor
-'''
-    env = launcher_environment(tmp_path=tmp_path, LC_WORKSPACE_ROOT=str(workspace),
-                               LU_PYTHON=sys.executable, CODEX_HOME=str(home))
-    result = subprocess.run(["bash", "-c", script, str(wrapper), str(machinery_path("lib/launcher_core.sh")),
-                             str(machinery_path("lib/session_supervisor.sh")), role_change, *args],
-                            cwd=workspace, env=env, capture_output=True, check=False, timeout=30)
-    if role_change == "none":
-        assert result.returncode == 0, result.stderr
-        assert result.stdout.split(b"\0")[:-1] == [os.fsencode(wrapper), *map(os.fsencode, args)]
-    else:
-        assert result.returncode == 3 and b"CTO_CODEX_REPLAY_REFUSED" in result.stderr, result.stderr
-        assert not result.stdout
 
 
 def _run_launcher_process(

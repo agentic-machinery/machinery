@@ -81,6 +81,13 @@ another route. Arguments a wrapper adds itself (the CTO lane,
 the bio agent) are kept out of the replayed arguments, so the replayed wrapper
 adds them exactly once.
 
+For the epics seat, only the CTO service can start the wrapper. The wrapper
+checks the current service invocation and the parent pane. The service
+starts tmux under a separate scope so the shared terminal server can outlive
+the CTO. At shutdown it collects the exact CTO session and both providers'
+epics driver scopes, including tools. Dispatched workers have separate scopes
+under `lu-dispatch.slice`. A surviving driver scope prevents a new start.
+
 The entry helper verifies the unit against the launcher's validated mode; the
 replayed wrapper verifies it again against its own mode, provider and label.
 Typed refusals: `entrypoint-not-allowlisted` (a copy, alias or other script
