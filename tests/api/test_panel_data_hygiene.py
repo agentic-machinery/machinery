@@ -492,3 +492,103 @@ def test_monitor_brief_sanitizes_hostile_strings_and_hides_hidden_projects(panel
     assert "evil.example" not in dumped
     assert brief["blocked"]["items"][0]["url"] == "/pull-requests"
     assert brief["delivered"]["items"][0]["url"] == "/projects"
+
+
+def test_panel_runner_preserves_focus_and_open_details_through_refresh():
+    """Defect class (#2598 C): periodic panel refresh replaces innerHTML and drops keyboard focus or collapses
+    an open disclosure."""
+    import subprocess
+
+    from lu_machinery.common.repo_root import machinery_path
+
+    node_code = r"""
+const assert = require("node:assert/strict");
+const M = require(process.argv[1]);
+
+let focusedNode = null;
+function makePanelContainer() {
+  const container = {
+    _html: "",
+    _nodes: [],
+    _details: [],
+    set innerHTML(val) {
+      this._html = val;
+      this._nodes = [];
+      this._details = [];
+      for (const m of val.matchAll(/<a href="([^"]+)">([^<]+)<\/a>/g)) {
+        const node = {
+          tagName: "A",
+          textContent: m[2],
+          getAttribute: (k) => (k === "href" ? m[1] : null),
+          focus() { focusedNode = this; },
+        };
+        this._nodes.push(node);
+      }
+      for (const m of val.matchAll(/<details id="([^"]+)"><summary>([^<]+)<\/summary>/g)) {
+        const d = { id: m[1], open: false, querySelector: () => ({ textContent: m[2] }) };
+        this._details.push(d);
+      }
+    },
+    get innerHTML() { return this._html; },
+    contains(el) { return this._nodes.includes(el); },
+    querySelectorAll(sel) {
+      if (sel === "a") return this._nodes;
+      if (sel === "details") return this._details;
+      return [];
+    },
+  };
+  return container;
+}
+
+const content = makePanelContainer();
+const ageEl = { textContent: "", className: "" };
+const statusEl = { textContent: "" };
+globalThis.document = {
+  get activeElement() { return focusedNode; },
+  getElementById(id) {
+    if (id === "demo-content") return content;
+    if (id === "demo-age") return ageEl;
+    if (id === "demo-status") return statusEl;
+    return null;
+  },
+};
+
+let tick = 1;
+const runner = M.createPanelRunner({
+  panels: [{
+    id: "demo",
+    label: "Demo",
+    urls: ["/api/demo"],
+    render: (d) => `<details id="d1"><summary>More</summary><a href="/target">${d.label}</a></details>`,
+  }],
+  fetchJson: async () => ({
+    data: { label: `Row v${tick}` },
+    ageHeader: "1",
+    boundHeader: "60",
+    state: "fresh",
+    receivedAt: Date.now(),
+    url: "/api/demo",
+  }),
+});
+
+(async () => {
+  await runner.refreshAll();
+  const initialLink = content._nodes[0];
+  initialLink.focus();
+  content._details[0].open = true;
+
+  // Same-HTML refresh skips DOM replacement entirely, keeping the exact node focused.
+  await runner.refreshAll();
+  assert.equal(focusedNode, initialLink);
+  assert.equal(content._details[0].open, true);
+
+  // Changed-HTML refresh replaces DOM, restores open <details>, and re-focuses the matching link.
+  tick = 2;
+  await runner.refreshAll();
+  assert.notEqual(focusedNode, initialLink);
+  assert.equal(focusedNode, content._nodes[0]);
+  assert.equal(focusedNode.textContent, "Row v2");
+  assert.equal(content._details[0].open, true);
+})().catch((e) => { console.error(e); process.exitCode = 1; });
+"""
+    subprocess.run(["node", "-e", node_code, str(machinery_path("api/dashboards/machinery.js"))], check=True, timeout=15)

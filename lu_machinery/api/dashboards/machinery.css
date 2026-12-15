@@ -90,8 +90,26 @@ header h1 { margin: 0; font-size: 18px; }
 nav.pages {
   display: flex;
   flex-wrap: wrap;
+  gap: 4px 10px;
+  align-items: center;
+}
+
+.nav-row {
+  display: flex;
+  flex-wrap: wrap;
   gap: 4px;
   align-items: center;
+}
+
+.nav-group {
+  border-inline-start: 1px solid var(--line);
+  padding-inline-start: 8px;
+}
+
+nav.pages a.in-group {
+  border-color: var(--line);
+  color: var(--link);
+  font-weight: 600;
 }
 
 nav.pages a {
@@ -1288,13 +1306,28 @@ progress.goal-progress.is-stale::-moz-progress-bar {
 }
 
 @media (max-width: 640px) {
-  header { position: static; padding: 6px 10px; gap: 4px; }
-  /* Touch targets: header buttons are 44 px tall at the small breakpoint. */
+  header { position: static; padding: 4px 10px; gap: 3px; }
+  header .purpose { display: none; }
+  .header-top { gap: 2px 8px; justify-content: space-between; }
+  .header-nav { gap: 3px 8px; }
+  .title { flex: 1 1 auto; gap: 0 6px; }
+  header h1 { font-size: 16px; line-height: 1.2; }
+  #machinery-version { font-size: 11px; }
+  /* Touch targets inside main stay 44 px tall; compact header controls meet WCAG 2.2 AA (24 px). */
   button.retry { min-height: 44px; min-width: 44px; padding: 6px 14px; }
-  .theme-options button { min-height: 44px; min-width: 44px; }
+  header button.retry { min-height: 24px; min-width: 24px; padding: 1px 7px; font-size: 11px; }
+  .theme-options { padding: 1px; }
+  .theme-options button { min-height: 24px; min-width: 24px; padding: 1px 6px; font-size: 11px; }
+  nav.pages { flex-direction: column; align-items: flex-start; gap: 2px; width: 100%; }
+  .nav-row { gap: 3px; }
+  .nav-group { border-inline-start: 0; padding-inline-start: 0; }
+  nav.pages a { padding: 2px 6px; font-size: 12px; line-height: 1.25; }
+  header .chips { display: none; }
   main { padding: 8px 10px; gap: 8px; }
   section { padding: 8px 10px; }
   .header-utils, .chips { margin-left: 0; }
+  .header-utils { gap: 3px 6px; align-items: center; }
+  .header-utils .refresh { font-size: 11px; gap: 4px; }
   /* One line per row; each table scrolls sideways inside its card instead of the page growing tall. */
   th, td { white-space: nowrap; }
   td br { display: none; }
