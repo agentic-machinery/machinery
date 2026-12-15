@@ -1202,6 +1202,18 @@ function renderProjectLabel(project) {
   return `<span class="work-project"${accent}>${escapeHtml(project?.name || "Project unknown")}</span>${note}`;
 }
 
+function renderWorkTitle(row) {
+  const sum = escapeHtml(row.work_summary || "Recorded task");
+  const link = row.work_link;
+  const safeUrl = typeof link?.url === "string" && /^https:\/\/github\.com\/[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+\/(?:issues|pull)\/\d+$/.test(link.url) ? link.url : null;
+  if (!safeUrl) return `<span class="work-summary">${sum}</span>`;
+  const lbl = escapeHtml(link.label || sum);
+  const a = `<a href="${escapeHtml(safeUrl)}" target="_blank" rel="noopener">${lbl}</a>`;
+  return row.work_summary && row.work_summary !== link.label && row.work_summary !== `issue ${link.label}`
+    ? `<span class="work-summary">${sum}</span> ${a}`
+    : `<span class="work-summary">${a}</span>`;
+}
+
 function renderWorkRow(row, options = {}, nowMs = Date.now()) {
   const variant = options.variant || "failed";
   const tone = variant === "failed" ? "attn" : variant === "recovered" ? "ok" : variant === "unknown" ? "unk" : "muted-row";
@@ -1212,11 +1224,12 @@ function renderWorkRow(row, options = {}, nowMs = Date.now()) {
   const attempts = typeof row.attempts === "number" && row.attempts > 1 ? `<span class="badge muted">${escapeHtml(row.attempts)} attempts</span>` : "";
   const recovery = variant === "recovered" && row.recovery_plain
     ? `<div><span class="work-fact-label">Recovery:</span><span class="ok">${escapeHtml(row.recovery_plain)}</span>${row.recovered_at ? ` (${liveTimeHtml(row.recovered_at, nowMs)})` : ""}</div>` : "";
-  return `<li class="work-row ${tone}"><div class="work-row-top"><div class="work-title-wrap">${renderProjectLabel(row.project)}<span class="work-summary">${escapeHtml(row.work_summary || "Recorded work item")}</span>${badge}${attempts}</div><span class="work-time">${liveTimeHtml(row.ts, nowMs)}</span></div>`
+  const nextHtml = row.next_check ? `<span><b>Next check:</b> ${escapeHtml(row.next_check)}</span>` : "<span></span>";
+  return `<li class="work-row ${tone}"><div class="work-row-top"><div class="work-title-wrap">${renderProjectLabel(row.project)}${renderWorkTitle(row)}${badge}${attempts}</div><span class="work-time">${liveTimeHtml(row.ts, nowMs)}</span></div>`
     + `<div class="work-facts"><div><span class="work-fact-label">Seen:</span><span>${escapeHtml(row.symptom || "Outcome unavailable")}</span></div>`
     + `<div><span class="work-fact-label">Cause:</span><span class="${row.cause_known ? "" : "muted"}">${escapeHtml(row.cause_plain || "Cause unknown")}</span></div>`
     + `<div><span class="work-fact-label">Who looks at it:</span><span>${escapeHtml(row.owner || "Owner not recorded")}</span></div>${recovery}</div>`
-    + `<div class="work-row-foot"><span><b>Next check:</b> ${escapeHtml(row.next_check || "Open the attempt timeline.")}</span>${renderDrillButton(row)}</div></li>`;
+    + `<div class="work-row-foot">${nextHtml}${renderDrillButton(row)}</div></li>`;
 }
 
 function renderRefusedRow(row, nowMs = Date.now()) {
@@ -1225,11 +1238,12 @@ function renderRefusedRow(row, nowMs = Date.now()) {
   const reasons = Array.isArray(row.reasons_plain) && row.reasons_plain.length
     ? row.reasons_plain.map(r => (r.count > 1 ? `${r.label} (${r.count})` : r.label)).join("; ")
     : (row.cause_plain || "Start check refused the task");
-  return `<li class="work-row ${row.started_later ? "muted-row" : "attn"}"><div class="work-row-top"><div class="work-title-wrap">${renderProjectLabel(row.project)}<span class="work-summary">${escapeHtml(row.work_summary || "Recorded task")}</span>${started}${tries}</div><span class="work-time">${liveTimeHtml(row.ts, nowMs)}</span></div>`
+  const nextHtml = row.next_check ? `<span><b>Next check:</b> ${escapeHtml(row.next_check)}</span>` : "<span></span>";
+  return `<li class="work-row ${row.started_later ? "muted-row" : "attn"}"><div class="work-row-top"><div class="work-title-wrap">${renderProjectLabel(row.project)}${renderWorkTitle(row)}${started}${tries}</div><span class="work-time">${liveTimeHtml(row.ts, nowMs)}</span></div>`
     + `<div class="work-facts"><div><span class="work-fact-label">Why not started:</span><span>${escapeHtml(reasons)}</span></div>`
     + `<div><span class="work-fact-label">Who looks at it:</span><span>${escapeHtml(row.owner || "Owner not recorded")}</span></div>`
     + (row.started_later && row.started_later_at ? `<div><span class="work-fact-label">Started later:</span><span>${liveTimeHtml(row.started_later_at, nowMs)}</span></div>` : "")
-    + `</div><div class="work-row-foot"><span><b>Next check:</b> ${escapeHtml(row.next_check || "Check host room before retrying.")}</span>${renderDrillButton(row, "Open timeline")}</div></li>`;
+    + `</div><div class="work-row-foot">${nextHtml}${renderDrillButton(row, "Open timeline")}</div></li>`;
 }
 
 function renderReportingFaultsSection(mon, errorsDoc, nowMs = Date.now()) {

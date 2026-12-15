@@ -32,14 +32,16 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from lu_machinery.common import json_depth
 from lu_machinery.common.safe_open import safe_open_below
+from lu_machinery.config_layer import load_config_data
 from lu_machinery.lib.readonly_sqlite import SQLiteConnection
+from lu_machinery.orchestration.issue_stream_audit import load_registry
 from lu_machinery.telemetry import emit as telemetry_emit
 from lu_machinery.telemetry import process_report
 from lu_machinery.telemetry import query as telemetry_query
 from lu_machinery.telemetry import reader as telemetry_reader
 
 from . import config as api_config
-from . import model_stats_router, ops_router, panel_values
+from . import git_hygiene_router, model_stats_router, ops_router, panel_values, planning
 from .fleet_workers_collect import _placement_servers, _publishable_placement_id
 from .monitor_context import MonitorContext, get_ctx, resolve_context
 from .ops_router import _prometheus_vector as _default_prometheus_vector
@@ -433,28 +435,90 @@ _RECOVERY_PLAIN = {
     "later_ci_passed_same_head": "A later check passed on the same revision",
     "pr_merged": "The change merged later",
 }
-# Single table from typed code to (symptom, cause_plain, next_check); unlisted codes show "Cause unknown".
-_CODE_COPY: dict[str, tuple[str, str, str]] = {
+# Single table from typed code to (symptom, cause_plain, next_check); None next_check omits boilerplate repeating the button.
+_CODE_COPY: dict[str, tuple[str, str, str | None]] = {
     "admission_capacity": ("Not started when requested", "No free worker slot on the host", "Check host slot room before retrying."),
     "route_eligibility": ("Not started when requested", "Selected model route was not eligible", "Check route eligibility before retrying."),
     "review_setup_refusal": ("Not started when requested", "Review prerequisites were not met", "Check review prerequisites before retrying."),
     "account_check": ("Not started when requested", "Account quota or sign-in check refused start", "Check account status before retrying."),
     "headroom": ("Not started when requested", "Not enough account headroom left", "Wait for headroom to recover before retrying."),
     "boundary_refusal": ("Not started when requested", "Workspace or path safety check refused start", "Check owned paths before retrying."),
-    "stdout_silence_timeout": ("Timed out with no output", "No output before the silence limit", "Open the attempt timeline to see where it stalled."),
-    "process_deadline_timeout": ("Timed out before finishing", "Exceeded the hard time limit", "Open the attempt timeline to see where it spent time."),
-    "initial_response_timeout": ("Timed out waiting for first response", "No initial response from the agent", "Check provider health and open the attempt timeline."),
+    "stdout_silence_timeout": ("Timed out with no output", "No output before the silence limit", None),
+    "process_deadline_timeout": ("Timed out before finishing", "Exceeded the hard time limit", None),
+    "initial_response_timeout": ("Timed out waiting for first response", "No initial response from the agent", "Check provider health."),
     "orchestrator_handoff": ("Coordinator ended its turn before delivering", "Coordinator handed off before delivering", "Check whether the successor continued this work."),
     "rate_limited": ("Stopped by provider rate limit", "Provider rate limit reached", "Wait for account headroom to reset."),
     "cancelled": ("Cancelled before finishing", "Cancelled on purpose", "Not counted as a failure."),
-    "settlement_cause_not_recorded": ("Run finished without a recorded cause", "Measuring or reporting fault", "Open the timeline to inspect missing fields."),
-    "ci_attempt_not_bound": ("CI result could not be bound to an exact attempt", "Measuring or reporting fault", "Open the timeline to inspect CI binding."),
-    "ci_conclusion_unavailable": ("CI result had no readable conclusion", "Measuring or reporting fault", "Open the timeline to inspect CI binding."),
-    "ci_binding_reason_not_recorded": ("CI result could not be bound to this change", "Measuring or reporting fault", "Open the timeline to inspect CI binding."),
+    "settlement_cause_not_recorded": ("Run finished without a recorded cause", "Measuring or reporting fault", "Inspect missing telemetry fields."),
+    "ci_attempt_not_bound": ("CI result could not be bound to an exact attempt", "Measuring or reporting fault", "Inspect CI binding fields."),
+    "ci_conclusion_unavailable": ("CI result had no readable conclusion", "Measuring or reporting fault", "Inspect CI binding fields."),
+    "ci_binding_reason_not_recorded": ("CI result could not be bound to this change", "Measuring or reporting fault", "Inspect CI binding fields."),
 }
 _MONITOR_PROJECTS = api_config.monitor_projects
 _CACHED_TOKEN_SNAPSHOT = model_stats_router.cached_snapshot
 _STORED_ALERTS = ops_router.stored_alerts
+_STORED_PULL_REQUESTS = git_hygiene_router.stored_pull_requests
+
+
+def _stream_names() -> dict[str, str]:
+    """Read stream display names from the stream registry and coordinator_reporting.yaml (no hardcoded names)."""
+    names: dict[str, str] = {}
+    try:
+        for repo in ("public", "machinery"):
+            for name, epics in load_registry(repo=repo).items():
+                label = ("Machinery epics" if repo == "machinery" else "Curriculum epics") if name == "epics" else f"{name.replace('-', ' ').capitalize()} coordinator"
+                for epic in epics:
+                    names[f"epic:{epic}"] = label
+    except (OSError, KeyError, TypeError, ValueError, RuntimeError):
+        pass
+    try:
+        for row in load_config_data("coordinator_reporting.yaml").get("streams") or ():
+            if isinstance(row, dict) and type(row.get("epic")) is int and isinstance(n := row.get("name"), str) and n.strip():
+                names[f"epic:{row['epic']}"] = f"{n.strip()} coordinator"
+    except (OSError, KeyError, TypeError, ValueError, RuntimeError):
+        pass
+    return names
+
+
+def _format_owner(raw: str | None, stream_names: dict[str, str]) -> str | None:
+    if not raw:
+        return None
+    if raw == "claude-cto":
+        return "CTO"
+    if raw in stream_names:
+        return stream_names[raw]
+    if raw.startswith("epic:") and raw[5:].isdigit():
+        return f"stream {raw[5:]}"
+    return raw
+
+
+def _stored_titles(ctx: MonitorContext, mp: api_config.MonitorProjects) -> tuple[dict[tuple[str, int], str], dict[tuple[str, int], tuple[str, str | None]]]:
+    """Read public issue and PR titles from already-stored Monitor caches; never makes a GitHub call."""
+    issues: dict[tuple[str, int], str] = {}
+    prs: dict[tuple[str, int], tuple[str, str | None]] = {}
+    try:
+        confirmed = git_hygiene_router.confirmed_public_by_key(ctx)
+        stored_iss = planning._cached(ctx, "issues", planning.ISSUE_REFRESH_S, planning.collect_issues, schedule=False)
+        if stored_iss is not None and isinstance(snap := stored_iss[0], planning.IssueSnapshot):
+            snap = planning._served_public(snap, confirmed)
+            for (slug, num), card in snap.issues.items():
+                if slug in snap.public and slug not in mp.hidden_slugs and isinstance(card.title, str) and card.title.strip():
+                    issues[(slug.lower(), num)] = card.title.strip()
+    except (OSError, KeyError, TypeError, ValueError, RuntimeError, AttributeError):
+        pass
+    try:
+        stored_pr = _STORED_PULL_REQUESTS(ctx, schedule_refresh=False)
+        if stored_pr is not None and isinstance(stored_pr[0], dict):
+            for rrow in stored_pr[0].get("repositories") or ():
+                if not isinstance(rrow, dict) or rrow.get("private") or rrow.get("key") in mp.hidden:
+                    continue
+                for pr in rrow.get("pull_requests") or ():
+                    if isinstance(pr, dict) and type(pr.get("number")) is int and isinstance(t := pr.get("title"), str) and t.strip():
+                        u = pr.get("url") if isinstance(pr.get("url"), str) and pr["url"].startswith("https://github.com/") else None
+                        prs[(str(rrow.get("key")), pr["number"])] = (t.strip(), u)
+    except (OSError, KeyError, TypeError, ValueError, RuntimeError, AttributeError):
+        pass
+    return issues, prs
 
 
 def _read_task_owner(batch_state: Path, task_id: str | None, expected_repo: str | None,
@@ -510,19 +574,29 @@ def _project_attribution(repo: str | None, visibility: str, ticket: object, mp: 
     return _proj("Project unknown", "unknown", note="Repository not in active catalog")
 
 
-def _work_label(item: dict[str, Any], project: dict[str, Any]) -> str:
+def _work_label(item: dict[str, Any], project: dict[str, Any], drill: dict[str, Any], mp: api_config.MonitorProjects,
+                issue_titles: dict[tuple[str, int], str], pr_titles: dict[tuple[str, int], tuple[str, str | None]],
+                ) -> tuple[str, dict[str, str] | None]:
     if item.get("visibility") == telemetry_emit.PRIVATE or project["status"] in {"private", "withheld"}:
-        return "Private work item (details withheld)"
+        return "Private work item (details withheld)", None
     if project["status"] == "mismatch":
-        return "Attribution mismatch"
-    refs = ([f"PR #{item['pr']}"] if type(item.get("pr")) is int else [])
-    if isinstance(ticket := item.get("ticket"), str) and "#" in ticket and ticket.rsplit("#", 1)[1].isdigit():
-        refs.append(f"issue #{ticket.rsplit('#', 1)[1]}")
-    return ", ".join(refs) if refs else "Recorded task"
+        return "Attribution mismatch", None
+    repo = item.get("repo") if isinstance(item.get("repo"), str) else None
+    slug = mp.active_slugs.get(repo) if repo else None
+    if type(pr := item.get("pr")) is int and repo and slug:
+        title, url = pr_titles.get((repo, pr), (None, None))
+        return title or f"PR #{pr}", {"label": f"PR #{pr}", "url": url or f"https://github.com/{slug}/pull/{pr}"}
+    if isinstance(ticket := item.get("ticket"), str) and "#" in ticket and ticket.rsplit("#", 1)[1].isdigit() and slug:
+        num = int(ticket.rsplit("#", 1)[1])
+        title = issue_titles.get((slug.lower(), num))
+        return title or f"issue #{num}", {"label": f"#{num}", "url": f"https://github.com/{slug}/issues/{num}"}
+    if repo == "machinery" and slug and (ref := drill.get("task_id") or item.get("logical_task_id")):
+        return str(ref), None
+    return "Recorded task", None
 
 
 def _describe_item(item: dict[str, Any], *, is_refused: bool, is_cancelled: bool,
-                   is_unknown: bool) -> tuple[str, str, bool, str]:
+                   is_unknown: bool) -> tuple[str, str, bool, str | None]:
     if is_cancelled:
         return "Cancelled before finishing", "Cancelled on purpose", True, "Not counted as a failure."
     code = (
@@ -539,16 +613,16 @@ def _describe_item(item: dict[str, Any], *, is_refused: bool, is_cancelled: bool
         return ("Not started when requested; started later" if item.get("started_later") else "Not started when requested",
                 "Cause unknown", False, "Check host capacity or route eligibility before retrying.")
     if is_unknown:
-        return "Outcome could not be classified", "Cause unknown (measuring fault)", False, "Open the timeline to inspect missing fields."
+        return "Outcome could not be classified", "Cause unknown (measuring fault)", False, "Inspect missing telemetry fields."
     if item.get("stage") == "ci":
         jobs = item.get("failed_jobs")
         suffix = f" ({jobs} failing job{'s' if jobs != 1 else ''})" if type(jobs) is int and jobs > 0 else ""
-        return f"Automated checks failed{suffix}", "Cause unknown", False, "Inspect failing tests for this exact attempt in the drill-down."
+        return f"Automated checks failed{suffix}", "Cause unknown", False, "Inspect failing tests for this exact attempt."
     if item.get("stage") == "merge_group":
-        return "Merge queue checks failed", "Cause unknown", False, "Open the merge-queue attempt in the drill-down."
+        return "Merge queue checks failed", "Cause unknown", False, "Inspect merge-queue checks for this attempt."
     symptom = {"no_deliverable": "Finished without producing a change", "timeout": "Timed out before finishing",
                "crashed": "Stopped unexpectedly"}.get(str(item.get("status") or ""), "Run ended with an error")
-    return symptom, "Cause unknown", False, "Open the attempt timeline to check details."
+    return symptom, "Cause unknown", False, None
 
 
 def _reporting_alerts_reading(ctx: MonitorContext) -> dict[str, Any]:
@@ -596,12 +670,14 @@ def _token_freshness_reading(ctx: MonitorContext, caller: telemetry_query.Caller
 def _enrich_monitor_errors(read: telemetry_query._Read, ctx: MonitorContext, body: dict[str, Any],
                            *, since: str | None, hours: int | None) -> dict[str, Any]:
     result, wh, mp = body["result"], body["result"]["work_health"], _MONITOR_PROJECTS()
+    stream_names = _stream_names()
+    issue_titles, pr_titles = _stored_titles(ctx, mp)
     owner_cache: dict[tuple[str, str | None], str | None] = {}
 
     def _owner_for(tid: str | None, repo: str | None) -> str | None:
         if not tid:
             return None
-        return owner_cache.setdefault((tid, repo), _read_task_owner(ctx.roots.batch_state_dir, tid, repo, read.caller))
+        return owner_cache.setdefault((tid, repo), _format_owner(_read_task_owner(ctx.roots.batch_state_dir, tid, repo, read.caller), stream_names))
 
     def _shape(item: dict[str, Any], *, is_refused: bool = False, is_cancelled: bool = False,
                is_unknown: bool = False) -> dict[str, Any]:
@@ -610,11 +686,12 @@ def _enrich_monitor_errors(read: telemetry_query._Read, ctx: MonitorContext, bod
         owner = None if project["status"] == "withheld" else (
             _owner_for(drill.get("task_id"), item.get("repo"))
             or _owner_for(drill.get("requested_task_id") or item.get("logical_task_id"), item.get("repo")))
+        work_summary, work_link = _work_label(item, project, drill, mp, issue_titles, pr_titles)
         symptom, cause_plain, cause_known, next_check = _describe_item(
             item, is_refused=is_refused, is_cancelled=is_cancelled, is_unknown=is_unknown)
         stage = item.get("stage", "admission" if is_refused else "run")
         row: dict[str, Any] = {
-            "ts": item["ts"], "project": project, "work_summary": _work_label(item, project),
+            "ts": item["ts"], "project": project, "work_summary": work_summary, "work_link": work_link,
             "stage": stage, "stage_label": _STAGE_PLAIN.get(stage, "Run"), "symptom": symptom,
             "cause_plain": cause_plain, "cause_known": cause_known, "owner": owner, "next_check": next_check,
             "visibility": item.get("visibility", "public"), "host_id": item.get("host_id"), "drill": drill,
