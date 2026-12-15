@@ -517,7 +517,11 @@ def run_live_supervisory_watcher(*, interval_seconds: float = DEFAULT_POLL_INTER
             start.preflight()
             signature = start.signature
             return True
-        except (OSError, RuntimeError, ValueError, KeyError, subprocess.SubprocessError):
+        except (OSError, RuntimeError, ValueError, KeyError, subprocess.SubprocessError) as exc:
+            code = str(exc)
+            if not re.fullmatch(r"CTO_[A-Z_]+|cto-codex-[a-z-]+|codex_account_[a-z_]+", code):
+                code = "CTO_ROLLOVER_PREFLIGHT_REFUSED"
+            print(f"inbox watcher: {code} during preflight", file=sys.stderr, flush=True)
             return False
 
     with AuthorityService() as service:

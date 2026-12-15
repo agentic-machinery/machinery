@@ -1383,6 +1383,12 @@ launcher_exec_command() {
     exec "${LC_CHILD_ENV_COMMAND[@]}" "$@"
   ) 0<&0 &
   LC_DRIVER_CHILD_PID=$!
+  if [ "${SESSION_SEAT:-}" = cto ]; then
+    # The provider already owns its terminal. Keep launcher, heartbeat and
+    # watcher diagnostics off it until collection. No wake or waiter FD may
+    # survive in the journal reader.
+    exec 212>&2 2> >(session_supervisor_cto_watch_log 212>&- 219>&- >/dev/null 2>&1)
+  fi
   launcher_driver_renew_loop "$LC_DRIVER_CHILD_PID"
   local watch_retry=0 watch_backoff=1
   if ! session_supervisor_start_inbox_watch; then
@@ -1487,6 +1493,7 @@ launcher_exec_command() {
   LC_DRIVER_CHILD_PID=""
   session_supervisor_stop_inbox_watch
   launcher_stop_driver_renew
+  if [ "${SESSION_SEAT:-}" = cto ]; then exec 2>&212 212>&-; fi
   launcher_close_driver_lease || close_rc=$?
   trap - EXIT INT TERM HUP
 

@@ -310,10 +310,12 @@ class DirectedStart:
         result = subprocess.run(
             ["timeout", "-k", "2s", "180s", *self.argv],
             env={**self.env, "LU_CTO_ADMISSION_ONLY": "1"}, cwd=self.workspace,
-            stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+            stdin=subprocess.DEVNULL, capture_output=True,
             timeout=185, check=False,
         )
         if result.returncode or result.stdout.splitlines()[-1:] != [b"directed-admission-ok"]:
+            if refused := _REFUSAL.search(result.stderr.decode(errors="replace")):
+                raise ValueError(refused[1])
             raise ValueError("CTO_ROLLOVER_PREFLIGHT_REFUSED")
 
 

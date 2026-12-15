@@ -28,7 +28,7 @@ def _clean_environ() -> dict[str, str]:
     return launcher_environment()
 
 
-@pytest.mark.parametrize("fault", ["fresh", "stale", "future", "pid", "descriptor", "wrapper", "malformed"])
+@pytest.mark.parametrize("fault", ["fresh", "stale", "future", "pid", "descriptor", "wrapper", "malformed", "clock"])
 def test_directed_stop_rejects_stale_or_mismatched_watcher_proof(tmp_path: Path, fault: str) -> None:
     """A watcher result must still belong to this live child, wrapper and scope at TERM."""
     script = r"""
@@ -47,6 +47,7 @@ case "$3" in
     future) stamp=$((stamp + 2000000000)) ;;
     pid) child=$$ ;;
     malformed) stamp=invalid ;;
+    clock) date() { return 1; } ;;
     wrapper) LC_PROVIDER=codex ;;
 esac
 printf -v wake 'cto-handoff:authority-delivery_%032d:1:%064d' 1 2
@@ -54,12 +55,26 @@ LC_SUPERVISORY_DELIVERY=$wake:$child:$stamp
 session_supervisor_preflight_successor || exit "$?"
 [[ "$LC_SUPERVISORY_DELIVERY" == "$wake" ]] || exit 12
 """
+    journal = tmp_path / "journal"
+    _write_executable(tmp_path / "logger", '#!/bin/sh\necho "$*" >> "$JOURNAL"\n')
+    env = _clean_environ()
     result = subprocess.run(
         ["bash", "-c", script, "start-claude-cto.sh", str(machinery_path("lib/session_supervisor.sh")),
          str(tmp_path / "scope"), fault],
-        capture_output=True, text=True, timeout=10, env=_clean_environ(), check=False,
+        capture_output=True, text=True, timeout=10,
+        env={**env, "JOURNAL": str(journal), "PATH": f"{tmp_path}:{env['PATH']}"}, check=False,
     )
     assert result.returncode == (0 if fault == "fresh" else 3), result.stderr
+    assert result.stdout == result.stderr == ""
+    if fault == "fresh":
+        assert not journal.exists()
+    else:
+        reason = {"stale": "WAKE_EXPIRED", "future": "WAKE_EXPIRED", "pid": "PROVIDER_MISMATCH",
+                  "clock": "CLOCK_UNAVAILABLE", "descriptor": "WAITER_MISSING", "wrapper": "LAUNCHER_MISMATCH",
+                  "malformed": "WAKE_MALFORMED"}
+        assert journal.read_text().splitlines() == [
+            f"-t lu-driver CTO_ROLLOVER_{reason[fault]} delivery_id=authority-delivery_{1:032d} fence=1"
+        ]
 
 
 def _write_executable(path: Path, body: str) -> None:
@@ -605,7 +620,12 @@ if [ '{widen_wait_window}' = True ]; then
 fi
 if [ '{scenario}' = normal_exit ]; then exec sleep 30; fi
 if [ '{scenario}' = cto_watcher_failure ]; then
-  if [ ! -e {shlex.quote(str(root / "lost"))} ]; then touch {shlex.quote(str(root / "lost"))}; exit 2; fi
+  if [ ! -e {shlex.quote(str(root / "lost"))} ]; then
+    echo 'inbox watcher: CTO_ROLLOVER_CLOSE_WINDOW during verify' >&2
+    echo 'untrusted private diagnostics' >&2
+    touch {shlex.quote(str(root / "lost"))}
+    exit 2
+  fi
   kill -0 "$(cat {shlex.quote(str(provider_pid))})" || exit 98
   touch {shlex.quote(str(root / "rearmed"))}
   exec sleep 30
@@ -862,9 +882,15 @@ printf 'CAPSULE=%s\\n' "$SESSION_SUPERVISOR_CAPSULE_PATH"
 
 def test_cto_watcher_death_rearms_before_the_provider_exits(tmp_path: Path) -> None:
     """A watcher crash cannot stop a live CTO or close its lease before supervision resumes."""
+    journal = tmp_path / "journal"
+    _write_executable(tmp_path / "logger", '#!/bin/sh\necho "$*" >> "$JOURNAL"\n')
     result, events, _ = _run_launcher_wake_scenario(
-        tmp_path, "cto_watcher_failure", extra_env={"SESSION_SEAT": "cto"}, timeout=12,
+        tmp_path, "cto_watcher_failure", timeout=12,
+        extra_env={"SESSION_SEAT": "cto", "JOURNAL": str(journal), "PATH": f"{tmp_path}:{_clean_environ()['PATH']}"},
     )
     assert result.returncode == 0, result.stderr
-    assert "CTO_ROLLOVER_WATCH_UNAVAILABLE" in result.stderr
+    assert result.stdout == result.stderr == ""
+    assert sorted(journal.read_text().splitlines()) == [
+        "-t lu-driver CTO_ROLLOVER_CLOSE_WINDOW", "-t lu-driver CTO_ROLLOVER_WATCH_UNAVAILABLE",
+    ]
     assert events == ["rearmed", "stopped", "close"]

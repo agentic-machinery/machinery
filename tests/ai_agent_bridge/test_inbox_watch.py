@@ -369,6 +369,69 @@ def test_cto_watcher_immediate_first_read_bounded_holds_and_no_attempt_during_tr
     assert c.service.get_delivery(did).fence_token == 1
 
 
+def test_second_launcher_refusal_keeps_one_alert_and_binding_beyond_three_fences(ready_packet, tmp_path, monkeypatch):
+    """Rejected stop proofs must leave the provider alive and the original consumed transfer recoverable."""
+    import os
+    import subprocess
+    import sys
+    from datetime import timedelta
+
+    from lu_machinery.common.repo_root import machinery_path
+    from lu_machinery.fleet_comms import authority
+
+    c = ready_packet
+    clock = authority._utc_now()
+    monkeypatch.setattr(authority, "_utc_now", lambda: clock)
+    did = c.invoke(*c.ready)["delivery_id"]
+    binding = c.service.cto_binding(did)
+    journal = tmp_path / "journal"
+    logger = tmp_path / "logger"
+    logger.write_text('#!/bin/sh\necho "$*" >> "$JOURNAL"\n')
+    logger.chmod(0o755)
+    # Keep the subprocess on the same isolated plane as the fixture.
+    interpreter = tmp_path / "fixture-python"
+    interpreter.write_text(r"""#!/usr/bin/env bash
+set -eu
+[[ $6 == -c ]]
+prefix="from pathlib import Path; from lu_machinery import host_context; host_context.DEFAULT_PATH = Path('absent-host.v1.json'); "
+exec "$FIXTURE_PYTHON" "${@:1:6}" "$prefix$7" "${@:8}"
+""")
+    interpreter.chmod(0o755)
+    script = r"""
+set -eu
+source "$1"
+LC_MODE=driver LC_PROVIDER=claude LC_DRIVER_CHILD_PID=$$
+exec 219>/dev/null
+LC_SUPERVISORY_DELIVERY=$2:$$:1000000000000000000
+session_supervisor_preflight_successor && exit 91
+[[ $? == 3 ]] && kill -0 "$LC_DRIVER_CHILD_PID"
+"""
+    expected = []
+    for fence in range(1, 5):
+        event = c.consume()
+        assert event.fence_token == fence
+        wake = f"cto-handoff:{did}:{fence}:{'a' * 64}"
+        result = subprocess.run(
+            ["bash", "-c", script, "start-claude-cto.sh", str(machinery_path("lib/session_supervisor.sh")), wake],
+            env={**os.environ, "PATH": f"{tmp_path}:{os.environ['PATH']}", "JOURNAL": str(journal),
+                 "LU_PYTHON": str(interpreter), "FIXTURE_PYTHON": sys.executable},
+            cwd=tmp_path, check=False, capture_output=True, timeout=15,
+        )
+        assert result.returncode == 0 and result.stdout == result.stderr == b"", result
+        expected.append(f"-t lu-driver CTO_ROLLOVER_WAKE_EXPIRED delivery_id={did} fence={fence}")
+        assert journal.read_text().splitlines() == expected
+        snapshot = c.invoke("deliveries", "cto-transfer")["transfer"]
+        assert snapshot["holds"] == ["shutdown"] and snapshot["consumed"] and snapshot["delivery_id"] == did
+        assert c.service.cto_binding(did) == binding
+        clock += timedelta(seconds=61)
+        c.service.reclaim_expired_deliveries(recipient=f"supervisor:{c.stream}")
+        assert c.service.get_delivery(did).state == "queued"
+    assert c.service.store.connection.execute(
+        "SELECT count(*) FROM comms_messages WHERE kind='cto-handoff-hold'"
+    ).fetchone()[0] == 1
+    assert c.consume().delivery_id == did
+
+
 def test_directed_authority_failure_keeps_original_action_without_rereading_queue(capsys):
     """Lost authority after a directed read must not fall through to stop on watcher failure."""
     from unittest.mock import Mock
