@@ -577,6 +577,7 @@ const FOLD_PANELS = {
 };
 const manualFoldState = new Map();
 let briefReading = null;
+let pendingErrorHtml = null;
 let briefBusy = false;
 const lastRenderedHtml = new Map();
 const lastSectionStates = new Map();
@@ -609,14 +610,33 @@ function setHtmlStable(id, html) {
 function syncFoldDisclosure(key, hasProblem) {
   const details = document.getElementById(`${key}-disclosure`);
   if (!details) return;
+  if (!hasProblem && manualFoldState.get(key) === false) manualFoldState.delete(key);
   const hashTarget = typeof location === "object" && location.hash === `#${key}`;
   const desired = hashTarget ? true : (manualFoldState.has(key) ? manualFoldState.get(key) : Boolean(hasProblem));
-  if (Boolean(details.open) !== desired) {
-    if (details.dataset) details.dataset.programmatic = "1";
-    details.open = desired;
-    if (details.dataset) delete details.dataset.programmatic;
+  if (details.dataset) {
+    details.dataset.hasProblem = hasProblem ? "1" : "0";
+    details.dataset.renderedState = desired ? "1" : "0";
   }
+  if (Boolean(details.open) !== desired) details.open = desired;
   if (desired && Object.hasOwn(FOLD_PANELS, key)) loadFoldPanel(key);
+}
+
+function recordFoldDisclosureToggle(event) {
+  const details = event?.target;
+  const subKey = details?.dataset?.subfoldKey;
+  if (subKey) {
+    manualSubfoldState.set(subKey, Boolean(details.open));
+    return;
+  }
+  const key = details?.dataset?.foldKey;
+  if (!key) return;
+  const expected = details.dataset.renderedState === "1";
+  if (Boolean(details.open) === expected) return;
+  details.dataset.renderedState = details.open ? "1" : "0";
+  if (details.open) manualFoldState.set(key, true);
+  else if (details.dataset.hasProblem === "1") manualFoldState.set(key, false);
+  else manualFoldState.delete(key);
+  if (details.open && Object.hasOwn(FOLD_PANELS, key) && !FOLD_PANELS[key].loaded) loadFoldPanel(key);
 }
 
 async function loadFoldPanel(key) {
@@ -672,8 +692,18 @@ function feedOwnerWaits(brief, reading) {
   updateOwnerWaitsFromBrief(synthetic, brief.lead || null);
 }
 
+const BRIEF_CONTENT_IDS = [
+  "brief-blocked-content", "brief-limits-content", "brief-delivered-content",
+  "brief-machinery-content", "repo-status-content",
+];
+
 function paintBrief(now = Date.now(), forceRender = false) {
-  if (!briefReading?.data) return;
+  if (!briefReading?.data) {
+    if (pendingErrorHtml !== null) {
+      for (const id of BRIEF_CONTENT_IDS) setHtmlStable(id, pendingErrorHtml);
+    }
+    return;
+  }
   const brief = briefReading.data;
   const sections = [
     ["brief-blocked", brief.blocked, renderBriefBlocked],
@@ -714,9 +744,15 @@ function paintBrief(now = Date.now(), forceRender = false) {
     lastSectionStates.set("brief-machinery", machSig);
     setHtmlStable("brief-machinery-content", renderBriefMachinery(brief.machinery, briefReading, now, brief));
   }
-  const repoState = sourceFreshness(brief.repo_status, elapsed).state;
-  if (forceRender || lastSectionStates.get("repo-status") !== repoState || !lastRenderedHtml.has("repo-status-content")) {
-    lastSectionStates.set("repo-status", repoState);
+  const repoState = sourceFreshness(brief.repo_status, elapsed);
+  const repoAgeEl = document.getElementById("repo-status-age");
+  if (repoAgeEl) {
+    const rb = ageBadgeText(repoState);
+    if (repoAgeEl.textContent !== rb.text) repoAgeEl.textContent = rb.text;
+    repoAgeEl.className = rb.cls;
+  }
+  if (forceRender || lastSectionStates.get("repo-status") !== repoState.state || !lastRenderedHtml.has("repo-status-content")) {
+    lastSectionStates.set("repo-status", repoState.state);
     setHtmlStable("repo-status-content", renderRepoStatus(brief.repo_status, briefReading, now));
   }
   const statusEl = document.getElementById("last-refresh");
@@ -736,6 +772,7 @@ async function refreshBrief() {
     const reading = await fetchJson(BRIEF_URL);
     const brief = reading.data;
     if (brief?.schema_version !== "monitor-brief.v1") throw new Error(`${BRIEF_URL}: Invalid JSON shape`);
+    pendingErrorHtml = null;
     briefReading = reading;
     feedOwnerWaits(brief, reading);
     paintBrief(Date.now(), true);
@@ -758,9 +795,17 @@ async function refreshBrief() {
     const refused = isRefusal(error);
     const msg = refused ? '<p class="muted">This brief isn\'t available in this view.</p>'
       : `<p class="error">${escapeHtml(failureSentence(error))}</p><details><summary>Technical detail</summary><pre class="muted">${escapeHtml(error.message || String(error))}</pre></details>`;
-    for (const id of ["brief-blocked-content", "brief-limits-content", "brief-delivered-content", "brief-machinery-content"]) {
-      setHtmlStable(id, msg);
+    pendingErrorHtml = msg;
+    for (const id of BRIEF_CONTENT_IDS) setHtmlStable(id, msg);
+    for (const ageId of ["brief-blocked-age", "brief-limits-age", "brief-delivered-age", "repo-status-age"]) {
+      const ageEl = document.getElementById(ageId);
+      if (ageEl) {
+        ageEl.textContent = refused ? "Unavailable" : "Unknown";
+        ageEl.className = refused ? "age" : "age bad";
+      }
     }
+    const chipsEl = document.getElementById("chips");
+    if (chipsEl) chipsEl.innerHTML = "";
     for (const [id, lbl] of [["brief-blocked-status", "Blocked"], ["brief-limits-status", "Running out"], ["brief-delivered-status", "Delivered"]]) {
       announceOnce(id, refused ? `${lbl} isn't available in this view.` : `${lbl} couldn't load.`);
     }
@@ -790,16 +835,7 @@ function startBrief() {
   if (typeof document === "object" && document && typeof document.addEventListener === "function") {
     document.addEventListener("toggle", event => {
       recordDiskDisclosureToggle(event);
-      const details = event?.target;
-      const subKey = details?.dataset?.subfoldKey;
-      if (subKey) {
-        manualSubfoldState.set(subKey, Boolean(details.open));
-        return;
-      }
-      const key = details?.dataset?.foldKey;
-      if (!key || details.dataset.programmatic === "1") return;
-      manualFoldState.set(key, Boolean(details.open));
-      if (details.open && Object.hasOwn(FOLD_PANELS, key) && !FOLD_PANELS[key].loaded) loadFoldPanel(key);
+      recordFoldDisclosureToggle(event);
     }, true);
     document.addEventListener("click", event => {
       const link = event.target?.closest?.('a[href^="#"]');

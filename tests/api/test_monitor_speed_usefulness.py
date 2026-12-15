@@ -941,6 +941,39 @@ globalThis.fetch = async (url) => {
     assert.equal(target.innerHTML, beforeFocus);
     document.activeElement = null;
 
+    // F4: async toggle after programmatic auto-open does not lock manualFoldState, so recovery re-folds.
+    const alDisc = document.getElementById('alerts-disclosure');
+    manualFoldState.clear();
+    alDisc.open = false;
+    syncFoldDisclosure('alerts', true);
+    assert.equal(alDisc.open, true);
+    recordFoldDisclosureToggle({target: alDisc}); // simulates browser's async toggle event
+    assert.equal(manualFoldState.has('alerts'), false);
+    syncFoldDisclosure('alerts', false);
+    assert.equal(alDisc.open, false);
+
+    // F3: failed refresh after a good one clears chips, marks all 4 age badges Unknown, clears repo-status,
+    // and applies pending error to a focused box once focus leaves.
+    const origFetch = globalThis.fetch;
+    try {
+      globalThis.fetch = async () => ({ok: false, status: 503, headers: {get: () => null}, text: async () => '{}'});
+      document.activeElement = focusedChild;
+      await refreshBrief();
+      assert.equal(document.getElementById('chips').innerHTML, '');
+      for (const ageId of ['brief-blocked-age', 'brief-limits-age', 'brief-delivered-age', 'repo-status-age']) {
+        assert.equal(document.getElementById(ageId).textContent, 'Unknown');
+        assert.equal(document.getElementById(ageId).className, 'age bad');
+      }
+      assert.match(document.getElementById('repo-status-content').innerHTML, /couldn(?:&#39;|')t load/i);
+      // Focused delivered box kept its old content while focused, then flips to error on next tick once focus leaves.
+      assert.equal(target.innerHTML, beforeFocus);
+      document.activeElement = null;
+      paintBrief(fixedNow + 71000);
+      assert.match(target.innerHTML, /couldn(?:&#39;|')t load/i);
+    } finally {
+      globalThis.fetch = origFetch;
+    }
+
     // Failure (503) and all-refused (403) attempt timestamps stay pinned to attemptedAt across 1-second ticks.
     document.getElementById('theme-toggle').dataset = {};
     const savedSetInterval = globalThis.setInterval;

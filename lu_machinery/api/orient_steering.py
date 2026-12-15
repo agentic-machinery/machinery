@@ -646,7 +646,7 @@ def _brief_planning_blockers(ctx: Any, readers: Any, monitor: Any, now: datetime
     slug_to_name = {slug.lower(): (monitor.named[k].name if k in monitor.named else k) for k, slug in monitor.active_slugs.items()}
     hidden = {monitor.active_slugs[k].lower() for k in monitor.hidden if k in monitor.active_slugs}
     issue_titles: dict[str, str] = {}
-    ms_raw = readers.milestones.stored_milestones(ctx)
+    ms_raw = readers.milestones.stored_milestones(ctx, schedule_refresh=False)
     for r in (ms_raw.get("repositories") if isinstance(ms_raw, Mapping) else None) or []:
         if not isinstance(r, Mapping) or r.get("private") is not False or _token(r.get("key")) in monitor.hidden:
             continue

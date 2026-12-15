@@ -723,8 +723,6 @@ def test_steering_cache_only_nonblocking_wake_restart_and_search_cap(tmp_path, m
 def test_monitor_brief_contract_local_guard_no_collection_and_unchanged_steering(tmp_path, monkeypatch, clean_caches):
     """Defect class: /api/monitor/brief/v1 bypasses the local guard, caches responses, gets shadowed by static files,
     starts a collection or provider call, drops healthy sections when one reader fails, or mutates steering output."""
-    from fastapi.responses import JSONResponse
-
     from lu_machinery.api import ai_accounts, session_streams_router
 
     ctx = fixture_context(tmp_path)
@@ -753,16 +751,8 @@ def test_monitor_brief_contract_local_guard_no_collection_and_unchanged_steering
     })
     # One broken reader (coordinators raises) must never hide healthy sections.
     monkeypatch.setattr(session_streams_router, "coordinator_status", lambda *_a, **_k: (_ for _ in ()).throw(RuntimeError("boom")))
-    monkeypatch.setattr(git_hygiene_router, "stored_pull_requests", lambda _ctx, **_: ({
-        "status": "ok", "observed_at": _z(_NOW - timedelta(seconds=20)), "repositories": [],
-    }, 20.0))
-    monkeypatch.setattr(model_stats_router, "stored_planning", lambda *_a, **_k: {
-        "issues": {"status": "ok", "observed_at": _z(_NOW - timedelta(seconds=20)), "blockers": [], "ready_now": [], "workers": "ok", "coverage": {}},
-    })
-    monkeypatch.setattr(milestones_router, "stored_milestones", lambda *_a, **_k: {
-        "status": "ok", "observed_at": _z(_NOW), "repositories": [],
-        "history": {"status": "ok", "observed_at": _z(_NOW - timedelta(seconds=30)), "stale": False, "repositories": []},
-    })
+    # Do NOT stub stored_pull_requests, stored_planning, or stored_milestones: leave their caches empty so
+    # any accidental schedule_refresh=True call hits the raising `never` guards above.
 
     # Non-loopback caller is refused with 403 and no-store.
     remote = TestClient(app, base_url="http://127.0.0.1:8765", client=("192.0.2.9", 50000))
@@ -785,11 +775,11 @@ def test_monitor_brief_contract_local_guard_no_collection_and_unchanged_steering
         assert {"source", "observed_at", "age_s", "bound_s", "state", "reason"} <= set(sec)
     assert brief["blocked"]["sources"]["coordinators"]["state"] == "unknown"
     assert "reader_failed:RuntimeError" in brief["blocked"]["sources"]["coordinators"]["reason"]
+    assert brief["delivered"]["state"] == "unknown"
     assert brief["machinery"]["alerts"]["firing"] == 0
-    # Refused starts (admission: 12) and run:cancelled (1) are excluded from failed_work.
+    # Refused starts (admission: 12) and recovered work (1) are excluded from failed_work.
     assert brief["machinery"]["failures"]["failed_work"] == 0
     assert brief["machinery"]["failures"]["refused_starts"] == 12
-    assert isinstance(JSONResponse, type)
 
 
 def test_monitor_brief_private_counts_only_no_wait_duplication_and_zero_decision_lead(tmp_path, monkeypatch, clean_caches):
