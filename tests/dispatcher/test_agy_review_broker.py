@@ -9,7 +9,7 @@ from unittest.mock import Mock
 
 import pytest
 
-from lu_machinery.dispatcher import checks, cli, git, ownership, providers, store, worker, write_boundary
+from lu_machinery.dispatcher import checks, cli, git, ownership, placement, providers, store, worker, write_boundary
 from lu_machinery.fleet_comms import peer_relay
 from lu_machinery.orchestration import fleet_repos, pr_ownership
 from lu_machinery.review import closeout_cli, record_cf_verdict
@@ -80,8 +80,12 @@ def _seal_child(author, **changes):
     (author.tasks / f"{CHILD}.result").write_bytes(RESULT)
 
 
-def test_dispatch_and_wait_use_same_worker_identity_and_seal(author, monkeypatch, capsys):
+@pytest.mark.parametrize("decision", [None, placement.Decision(placement.MAIN, "--server")])
+def test_dispatch_and_wait_use_same_worker_identity_and_seal(author, monkeypatch, capsys, decision):
     """Defect class: the projected CLI falls back to nested dispatch or loses the exact parent run binding."""
+    if decision is not None:
+        author.record.update(server=decision.server, placement=decision.to_record())
+        store.record_path(TASK).write_text(json.dumps(author.record), encoding="utf-8")
     monkeypatch.setenv(write_boundary.AGY_REVIEW_BROKER_ENV, "/broker.sock")
     monkeypatch.setattr(cli, "_initialize_process_roots", lambda: None)
 
@@ -120,6 +124,21 @@ def test_dispatch_and_wait_use_same_worker_identity_and_seal(author, monkeypatch
     records = [json.loads(row) for row in (author.brief.parent / "peer-review.jsonl").read_text().splitlines()]
     assert [row["verb"] for row in records] == ["review-dispatch", "review-resolved", "review-wait"]
     assert records[1]["resolver"] == author.resolution and records[1]["brief_sha256"] == author.request["brief_sha256"]
+
+
+@pytest.mark.parametrize("fields", [
+    {"server": "peer", "placement": {"server": "peer"}}, {"server": "peer"},
+    {"server": placement.MAIN, "placement": {"server": "peer"}},
+    {"server": placement.MAIN, "placement": {}}, {"placement": {"server": placement.MAIN}},
+])
+def test_local_review_rejects_nonlocal_or_inconsistent_parent(author, monkeypatch, capsys, fields):
+    """The host must recheck the parent's locality before dispatching a review."""
+    store.record_path(TASK).write_text(json.dumps(author.record | fields), encoding="utf-8")
+    launch = Mock(side_effect=AssertionError("a refused review reached dispatch"))
+    monkeypatch.setattr(cli, "_dispatch", launch)
+    assert _host_request(monkeypatch, "review-dispatch", author.request) == 3
+    assert json.loads(capsys.readouterr().out)["error"] == "relay_review_parent_mismatch"
+    launch.assert_not_called()
 
 
 @pytest.mark.parametrize(("defect", "reason"), [
