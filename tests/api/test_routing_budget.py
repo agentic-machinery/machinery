@@ -9,11 +9,14 @@ from pathlib import Path
 from unittest.mock import AsyncMock
 
 import pytest
+import yaml
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
 from lu_machinery.api import state_router, subscriptions
 from lu_machinery.api.monitor_context import fixture_context
+from lu_machinery.config_layer.loader import ConfigOverrideError
+from lu_machinery.config_layer.schemas import validate_config
 from lu_machinery.fleet import capacity_pick, credit_lane
 from lu_machinery.telemetry import cost_report
 from tests.helpers import current_sol
@@ -1508,10 +1511,56 @@ def test_token_estimate_reading_requires_a_usd_amount_a_known_route_and_a_midnig
             subscriptions._credit_model("codex:a:api_credit", {**good, **bad})
 
 
+@pytest.mark.parametrize(("used", "seconds", "lasts", "elapsed", "expected"), [
+    (45.25, 72 * 3600, True, 0, ("red", 10, "unspent_urgent")),
+    (45.2, 72 * 3600 + 1, True, 0, ("amber", 10, "unspent_headroom")),
+    (45.2, 72 * 3600 + 1, True, 1, ("red", 10, "unspent_urgent")),
+    (45.3, 72 * 3600, True, 0, ("green", 9, "on_pace")),
+    (55, 60, False, 0, ("runs_out", 0, "runs_out_before_reset")),
+    (45, 59, True, 60, ("unknown", None, "reset_passed")),
+    (45, None, True, 0, ("unknown", 10, "reset_unknown")),
+    (45, 60, None, 0, ("unknown", None, "no_pace")),
+    (None, 60, True, 0, ("unknown", None, "leftover_unknown")),
+])
+def test_unspent_headroom_uses_display_rounding_and_current_reset(used, seconds, lasts, elapsed, expected):
+    """Defect class: warning drift at the rounding or urgency boundary, or a stale reset shown as green."""
+    now = datetime.now(UTC)
+    row = {
+        "reading": {"status": "fresh", "age_s": 0, "read_at": now.isoformat()},
+        "weekly": {"status": "ok", "used_pct": used, "resets_in_s": seconds},
+        "pace": {"status": "ok", "expected_used_pct": 50, "lasts_to_reset": lasts},
+    }
+    thresholds = subscriptions.read_pace_config()["unspent_headroom"]
+    warning = subscriptions.unspent_headroom(row, thresholds, now=now + timedelta(seconds=elapsed), elapsed_s=elapsed)
+    assert (warning["status"], warning["projected_left_pct"], warning["reason"]) == expected
+
+
+def test_unspent_headroom_withdraws_stale_and_unconfigured_warnings(tmp_path):
+    """Defect class: stale allowance or invalid warning thresholds publish actionable colors or alter dispatch targets."""
+    now = datetime.now(UTC)
+    row = {
+        "reading": {"status": "fresh", "age_s": 900, "read_at": (now - timedelta(seconds=900)).isoformat()},
+        "weekly": {"status": "ok", "used_pct": 49, "resets_in_s": 3600},
+        "pace": {"status": "ok", "expected_used_pct": 50, "lasts_to_reset": True},
+    }
+    config = subscriptions.read_pace_config()
+    thresholds = config["unspent_headroom"]
+    assert subscriptions.unspent_headroom(row, thresholds, now=now)["status"] == "green"
+    assert subscriptions.unspent_headroom(row, thresholds, now=now + timedelta(seconds=1))["reason"] == "stale"
+    assert subscriptions.unspent_headroom({**row, "reading": {}}, thresholds, now=now)["reason"] == "no_reading"
+    assert subscriptions.unspent_headroom({**row, "weekly": {}}, thresholds, now=now)["reason"] == "no_weekly"
+    path = tmp_path / "pool_pace.yaml"
+    path.write_text(subscriptions.PACE_CONFIG_PATH.read_text(encoding="utf-8").replace(
+        "material_leftover_pct: 10", "material_leftover_pct: false"), encoding="utf-8")
+    invalid_warning = subscriptions.read_pace_config(path)
+    assert invalid_warning == {**config, "unspent_headroom": None}
+    assert subscriptions.unspent_headroom(row, None, now=now)["reason"] == "headroom_config_unavailable"
+    with pytest.raises(ConfigOverrideError, match=r"unspent_headroom\.material_leftover_pct"):
+        validate_config(path.name, yaml.safe_load(path.read_text(encoding="utf-8")), path)
+
+
 def test_two_token_estimate_pools_on_one_route_are_refused(tmp_path):
     """Defect class: two pools reading the same route's runs would each count the same spend."""
-    import yaml
-
     data = yaml.safe_load(subscriptions.PACE_CONFIG_PATH.read_text(encoding="utf-8"))
     data["credit_pools"]["codex:b:api_credit"].update(
         use="dispatch", route={"agent": "codex", "account": "api"}, reading="dispatch_token_estimate")

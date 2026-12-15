@@ -131,10 +131,19 @@ def _validate_pool_pace(data: Any, file_path: Path) -> None:
         file_path,
         "",
         required=frozenset({"schema_version", "subscription_pools", "credit_pools"}),
-        allowed=frozenset({"schema_version", "subscription_pools", "credit_pools"}),
+        allowed=frozenset({"schema_version", "subscription_pools", "credit_pools", "unspent_headroom"}),
     )
     if root["schema_version"] != "pool-pace.v1":
         _fail(file_path, "schema_version", f"must be 'pool-pace.v1', got {root['schema_version']!r}")
+    if "unspent_headroom" in root:
+        prefix = "unspent_headroom"
+        thresholds = _require_dict(root[prefix], file_path, prefix)
+        keys = frozenset({"material_leftover_pct", "urgent_reset_hours"})
+        _check_keys(thresholds, file_path, prefix, required=keys, allowed=keys)
+        _require_number(thresholds["material_leftover_pct"], file_path, f"{prefix}.material_leftover_pct",
+                        exclusive_min=0, max_val=100)
+        _require_number(thresholds["urgent_reset_hours"], file_path, f"{prefix}.urgent_reset_hours",
+                        exclusive_min=0, max_val=24 * 31)
     sub_pools = _require_dict(root["subscription_pools"], file_path, "subscription_pools")
     for pool_id, entry in sub_pools.items():
         prefix = f"subscription_pools.{pool_id}"

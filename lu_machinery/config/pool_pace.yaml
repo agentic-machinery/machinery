@@ -9,9 +9,16 @@
 # behind pace. A fresh meter reading always outranks this file: reset times come from the
 # reading, never from here.
 #
-# If this file cannot be read or validated, every pool keeps its meter reset as the target (the
+# If the pace models cannot be read or validated, every pool keeps its meter reset as the target (the
 # pace shown before this file existed) and reports no route.
 schema_version: pool-pace.v1
+
+# Dashboard and planning warning for weekly allowance projected to expire unspent.
+# These thresholds do not control the dispatcher's target-burn comparison below.
+# Invalid thresholds withhold the unspent warning.
+unspent_headroom:
+  material_leftover_pct: 10
+  urgent_reset_hours: 72
 
 # Weekly subscription windows, keyed by routing pool id (subscriptions.POOL_IDS).
 #   route            the dispatch that draws on the pool: agent and account label.

@@ -94,6 +94,7 @@ def _window(window: dict[str, Any], read_at: object, label: str, now: datetime) 
 
 def _subscription_rows(
     account_rows: dict[str, dict[str, Any]], active_pools: dict[str, str], now: datetime,
+    thresholds: dict[str, float] | None, elapsed_s: float,
 ) -> list[dict[str, Any]]:
     result = []
     for name, pool in active_pools.items():
@@ -109,7 +110,8 @@ def _subscription_rows(
             label = panel_values.choice(window.get("label"), _WINDOW_LABELS)
             if label:
                 windows.append(_window(window, read_at, label, now))
-        result.append({"id": pool, "account": name, "windows": windows})
+        result.append({"id": pool, "account": name, "windows": windows,
+                       "unspent_headroom": subscriptions.unspent_headroom(row, thresholds, now=now, elapsed_s=elapsed_s)})
     return result
 
 
@@ -440,6 +442,7 @@ def _read_local(ctx: MonitorContext) -> dict[str, Any]:
         "observed_at": panel_values.isoformat_z(now),
         "accounts": {row["account"]: row for provider in snapshot["providers"] for row in provider["accounts"]},
         "active_pools": subscriptions.active_pool_ids(),
+        "unspent_headroom_thresholds": (config or {}).get("unspent_headroom"),
         "credit_models": config["credit_pools"] if config is not None else {},
         "credits": subscriptions.credit_pool_statuses(snapshot, config, now=now, tasks=tasks),
         "gemini": gemini_api_credit_estimates(tasks, now=now),
@@ -501,6 +504,8 @@ async def ai_accounts(ctx: MonitorContext = Depends(get_ctx)) -> JSONResponse:
         "schema_version": _SCHEMA,
         "generated_at": panel_values.isoformat_z(now),
         "pool_configuration_readable": local["pool_configuration_readable"],
-        "subscriptions": _subscription_rows(rows, local["active_pools"], now),
+        "subscriptions": _subscription_rows(
+            rows, local["active_pools"], now, local["unspent_headroom_thresholds"], cached[1],
+        ),
         "credit_pools": [*credits, *_other_credits(local["api"])],
     }, headers={"Cache-Control": "no-store"})

@@ -442,7 +442,7 @@ ROUTE_CONTRACTS: tuple[RouteContract, ...] = (
         "/api/runtime/subscriptions",
         "exact",
         "http",
-        "Every subscription account's weekly usage, pace (headroom or deficit, run-out time), 5-hour and scoped windows, credits, banked resets and plan renewal or end, one row per account grouped by provider. Also lists non-retired catalog model IDs.",
+        "Every subscription account's weekly usage, unspent headroom verdict at reset, pace, 5-hour and scoped windows, credits, banked resets and plan renewal or end, one row per account grouped by provider. Also lists non-retired catalog model IDs.",
         "The Monitor's validated per-account Claude snapshots, the host usage cache (Codex, AGY, Grok+Cursor), the operator's plan-facts file and the fleet model catalog.",
         "Generated per request from those caches and files only, never a provider call; each account carries its read time and is stale after 15 minutes; missing usage is typed unknown and an unreadable catalog is null.",
         ("index.html", "agents", "operators"),
@@ -454,7 +454,7 @@ ROUTE_CONTRACTS: tuple[RouteContract, ...] = (
         "/api/ai-accounts/v1",
         "exact",
         "http",
-        "Subscription quota, reset times and prepaid API credit figures by account, with a source and age per figure.",
+        "Subscription quota, reset times, the unspent headroom verdict and prepaid API credit figures by account, with a source and age per figure.",
         "Monitor subscription and prepaid readers, dispatch spend estimates, and optional provider reports.",
         "Local figures refresh on demand. Provider reports are briefly cached and carry their observation age. "
         "Unreadable figures are null with source unknown.",
@@ -519,6 +519,7 @@ ROUTE_CONTRACTS: tuple[RouteContract, ...] = (
         "exact",
         "http",
         "Per-agent soft-cap burn, routing recommendation, and Cursor Auto and API windows. "
+        "Pool rows carry the unspent headroom verdict at weekly reset alongside the dispatcher's required and current burn. "
         "The Subscriptions page requests the per-account snapshot with ?include_subscriptions=true.",
         f"{_rel('config', 'agent_budgets.yaml')}, cost records, delegate in-flight state, process-local CodexBar, and the usage and plan-facts inputs shared with /api/runtime/subscriptions.",
         "15-second routing cache with background refresh of expired snapshots. On restart the default dispatch route can serve the saved snapshot at its original age while the first build runs, marked by X-Snapshot-Restored. Directory-entry changes request an immediate refresh. Checks for in-place task changes and lane error text run at most once per 5 seconds per snapshot while polled. Age, state and the 900-second source bound are exposed in snapshot headers. Subscription usage has its own background scheduler. HTTP ?fresh_codexbar=true starts a refresh and returns cache/LKG without waiting for a probe.",
@@ -591,7 +592,8 @@ ROUTE_CONTRACTS: tuple[RouteContract, ...] = (
         "/api/orient",
         "exact",
         "http",
-        "One-shot agent and dashboard orientation snapshot.",
+        "One-shot agent and dashboard orientation snapshot. The lean steering view shows red pools first, then amber, "
+        "with projected allowance left at weekly reset, hours to reset and live workers per pool.",
         "Git, GitHub issues, pipeline state, runtime files, delegate state, broker, rollover registry, wiki, governance, health, and session hints.",
         "Per-section TTLs in main.py; ?fresh=true invalidates orient cache entries and needs a caller the shared local guard accepts.",
         ("orient.html", "index.html", "agents"),
