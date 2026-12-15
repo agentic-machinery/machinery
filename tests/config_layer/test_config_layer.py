@@ -16,6 +16,7 @@ from types import SimpleNamespace
 import pytest
 
 from lu_machinery import config_layer
+from lu_machinery.common.repo_root import machinery_path, machinery_root
 from lu_machinery.config_layer import (
     CONFIG_DIR_ENV,
     PACKAGED_SOURCE,
@@ -815,7 +816,8 @@ def test_no_new_raw_packaged_reads() -> None:
 
     names = set(_BUILTIN_SCHEMAS)
     assert names == set(list_packaged_configs())
-    root = Path(__file__).resolve().parents[2] / "lu_machinery"
+    root = machinery_root()
+    assert (root / "config_layer/loader.py").is_file(), "missing production tree for bypass census"
     # Count individual sinks. A second unmediated read of the same input is a regression.
     allowed = Counter({
         ("config.py", "admission_limits.json"): 1,  # import defaults only, #2798
@@ -859,8 +861,13 @@ def test_shell_and_python_resolve_the_same_live_stream(tmp_path: Path) -> None:
     directory = _make_override_dir(tmp_path)
     _write_override(directory, "launcher_stream_aliases.tsv", "fixture\tfixture-stream\tfixture-lane\n")
     _write_override(directory, "issue_streams.yaml", "streams: {fixture-stream: {epics: [987654321]}}")
-    script = Path(__file__).resolve().parents[2] / "lu_machinery/lib/handoff_identity.sh"
-    env = {**os.environ, CONFIG_DIR_ENV: str(directory), "LU_PYTHON": sys.executable}
+    script = machinery_path("lib/handoff_identity.sh")
+    env = {
+        **os.environ,
+        CONFIG_DIR_ENV: str(directory),
+        "LU_PYTHON": sys.executable,
+        "LEARN_UKRAINIAN_PYTHON": sys.executable,
+    }
     env.pop("HANDOFF_ISSUE_STREAMS_YAML", None)
     result = subprocess.run(
         ["bash", "-c", 'source "$1" && launcher_selector_resolve fixture', "launcher", str(script)],
