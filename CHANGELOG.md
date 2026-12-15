@@ -9,6 +9,24 @@ this file.
 
 ## [Unreleased]
 
+<a id="v0.1.126"></a>
+## [0.1.126] - 2026-12-15
+
+### Added
+
+- Show coordinator work and health on Overview ([#2806](https://github.com/agentic-machinery/machinery/pull/2806))
+
+### Changed
+
+- [hold] feat(orchestration): bind CTO readiness to one durable Fleet delivery ([#2802](https://github.com/agentic-machinery/machinery/pull/2802))
+- [hold] feat(launcher): start the next CTO generation after supervised close ([#2807](https://github.com/agentic-machinery/machinery/pull/2807))
+- [hold] docs(cto): end both CTO handoffs with the ready command ([#2808](https://github.com/agentic-machinery/machinery/pull/2808))
+- Report a shutdown hold after the record is consumed ([#2815](https://github.com/agentic-machinery/machinery/pull/2815))
+
+### Fixed
+
+- Route new issues and guard completed closes ([#2809](https://github.com/agentic-machinery/machinery/pull/2809))
+
 <a id="v0.1.125"></a>
 ## [0.1.125] - 2026-12-15
 
@@ -2975,7 +2993,8 @@ First release: the machinery extracted from learn-ukrainian as the installable `
 - Rollover confirms replacement bindings without a self-answered quiz. ([#65](https://github.com/learn-ukrainian/machinery/pull/65))
 - Deploy derives release identity from packaged bytes. ([#145](https://github.com/learn-ukrainian/machinery/pull/145))
 
-[Unreleased]: https://github.com/agentic-machinery/machinery/compare/v0.1.125...HEAD
+[Unreleased]: https://github.com/agentic-machinery/machinery/compare/v0.1.126...HEAD
+[0.1.126]: https://github.com/agentic-machinery/machinery/compare/v0.1.125...v0.1.126
 [0.1.125]: https://github.com/agentic-machinery/machinery/compare/v0.1.124...v0.1.125
 [0.1.124]: https://github.com/agentic-machinery/machinery/compare/v0.1.123...v0.1.124
 [0.1.123]: https://github.com/agentic-machinery/machinery/compare/v0.1.122...v0.1.123
