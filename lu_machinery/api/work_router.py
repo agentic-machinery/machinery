@@ -895,7 +895,9 @@ def _resolve_stream_alias(stream: str, known: list[str]) -> tuple[str | None, st
         launcher_alias = load_launcher_aliases().get(stream)
     except (OSError, ValueError) as exc:
         log.warning("Could not load launcher_stream_aliases.tsv: %s", exc)
-        return None, f"launcher_stream_aliases.tsv load failed ({type(exc).__name__})"
+        # Keep the public parse-error category independent of row diagnostics.
+        category = "ValueError" if isinstance(exc, ValueError) else type(exc).__name__
+        return None, f"launcher_stream_aliases.tsv load failed ({category})"
     if launcher_alias is not None:
         return (launcher_alias if launcher_alias in known else None), None
     if stream.startswith("infra."):

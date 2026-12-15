@@ -763,10 +763,21 @@ def is_packaged_config(path: Path) -> bool:
     return path.parent == machinery_path("config")
 
 
-def read_runtime_yaml(path: Path) -> Any:
+def read_runtime_yaml(path: Path, *, owner_section: str | None = None) -> Any:
     """Read a packaged operating setting, or the caller's independent YAML document."""
     if is_packaged_config(path):
-        return copy.deepcopy(_runtime_resolution(path, path.read_bytes()).data)
+        base = path.read_bytes()
+        try:
+            return copy.deepcopy(_runtime_resolution(path, base).data)
+        except ConfigOverrideError as exc:
+            # A documentation package can ship just an owner index. Only
+            # that consumer accepts a single-section base. An override must
+            # always validate as a complete operating registry.
+            if owner_section is not None and exc.file_path == str(path):
+                index = _parse_structured(base, path)
+                if isinstance(index, dict) and index.keys() == {owner_section}:
+                    return index
+            raise
     import yaml
 
     return yaml.safe_load(path.read_text(encoding="utf-8"))

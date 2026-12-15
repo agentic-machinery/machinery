@@ -440,7 +440,7 @@ def owner_keys(repo: Path) -> set[str]:
             path = profile.config_path(name, default=machinery_path(relative))
             from lu_machinery.config_layer.loader import read_runtime_yaml
 
-            data = read_runtime_yaml(path)
+            data = read_runtime_yaml(path, owner_section=section)
         except (OSError, ValueError, yaml.YAMLError) as exc:
             raise CatalogueLoadError('owner_registry_unreadable', f'cannot load {name} ({type(exc).__name__})') from None
         rows = data.get(section) if isinstance(data, dict) else None
