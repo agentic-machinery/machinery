@@ -22,7 +22,7 @@ normal, cheap way to wait. The only turn that ends without one is the handover.
    of every tracker command, and write the identity out as `--worker-id` and `--sender`: the
    shell expands `"$LU_INBOX_WORKER"` before a prefix on the same command takes effect.
 2. Your predecessor's background waits ended with its session. Start one for the inbox and one
-   for each live worker, using the task ID and full nonce in the note.
+   for each live worker, with the task IDs and full nonces that Startup section 5 restores.
 3. Take the first next action. Startup is finished when that action is under way, not when you
    have summarised the state.
 

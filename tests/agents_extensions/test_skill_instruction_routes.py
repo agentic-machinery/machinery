@@ -76,10 +76,15 @@ def test_documented_cto_transfer_commands_parse_with_real_cli(
     relative: str, marker: str, operation: str, step_one: bool,
 ) -> None:
     """Catch a CTO handoff step whose documented flags the real command refuses at the last action."""
-    from lu_machinery.fleet_comms import cli
+    from lu_machinery.fleet_comms import authority, cli
     from lu_machinery.orchestration import thread_handoff
 
-    if step_one and not hasattr(thread_handoff, "cmd_ready_cto"):
+    # Any one of these proves #2802 is in the tree, so renaming a single command fails instead of skipping.
+    ready_record = (
+        hasattr(thread_handoff, "cmd_ready_cto") or hasattr(cli, "_cto_delivery")
+        or hasattr(authority.AuthorityService, "cto_effect")
+    )
+    if step_one and not ready_record:
         pytest.skip("the ready-record commands land with #2802")
     module, words = _documented_command(relative, marker)
     parser = {

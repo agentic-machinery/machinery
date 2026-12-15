@@ -9,9 +9,15 @@ successor can start. No step waits for an idle period, a quiet screen or an empt
 everything else before you run it.
 
 Start on a `cto-handoff-request` delivery in the `claude-cto` inbox that names this thread and
-generation, and respect its destination. `prepare` checks it against the Fleet record. A compaction
-count, a context warning or a message that only mentions a handoff is no request. If the request is
-refused, record the typed reason, report it to the infra lane once and keep working.
+generation, and respect its destination. Record its message ID and destination on a tracker item and
+[acknowledge it](recipes.md#drain-ordinary-deliveries) before step 1: while you hold its lease,
+`receive` returns it again and hides the mail behind it. `prepare` checks the request against the Fleet
+record and accepts an acknowledged one.
+
+A compaction count, a context warning or a message that only mentions a handoff is no request. If a
+request names another thread or generation, or `prepare` refuses it, record the reason on the tracker
+item, report it to the infra lane once and keep working. Acknowledge that request too. Recording the
+refusal is its outcome.
 
 Finish the current step and start nothing new. Keep the active goal and every hold through the
 transfer. Workers keep running.

@@ -74,12 +74,12 @@ The note is an index, so restore the work from its sources before your first dis
 2. List the predecessor's tasks in `LU_TASKS_DIR` by the exact task prefix under the note's `Mode:`.
    If the variable is unset, use `<state root>/batch_state/tasks`, where the state root is
    `LU_STATE_ROOT`, else `LEARN_UKRAINIAN_PRIMARY_REPO_ROOT`. For a task the note lacks, or whose
-   nonce is refused, read the full nonce from [its record](recipes.md#scoped-dispatch-status). Task
-   records outrank the note.
+   nonce is refused, [read its status without a nonce](recipes.md#scoped-dispatch-status) to get the
+   full one. Task records outrank the note.
 3. Start a wait for every live worker with its full run nonce, the way your harness file says. That
    includes a live task the note lacks. Handle a task that has already settled as a finished worker.
-   Record each refused nonce, missing record or unlisted task on its tracker item, and find out why
-   before you dispatch that work again.
+   Record each refused nonce, missing record or unlisted task on its tracker item, adding one if it has
+   none, and find out why before you dispatch that work again.
 4. Open the issue behind each next action and each `Parked:` line, and read the latest notes on the top
    operator order.
 

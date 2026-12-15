@@ -24,17 +24,11 @@ jq -ecs 'select(length == 1) | .[0] | select(all(.task_id,.run_nonce,.status; ty
   {task_id,run_nonce,status,head_sha,delivery_merge_sha,worktree_disposition}' '<absolute private scratch path>/task-status.json'
 ```
 
-A refused nonce reads `status: stale_run_nonce` with a null `run_nonce` in the saved file, and the
-projection rejects it. `status` returns a nonce only when you supply the right one. For a predecessor task whose nonce you do
-not know, read it from the task's own record in the tasks directory, then use it for every
-later read and wait. Verify the returned task ID and nonce before using its state.
-
-```bash
-jq -er 'select(.run_nonce | type == "string" and length > 0) | [.task_id,.run_nonce,.status] | @tsv' \
-  '<tasks directory>/<task ID>.json'
-```
-Select `error`, receipt fields or nested provenance from the saved
-JSON on demand.
+For a predecessor task without a known nonce, omit `--run-nonce` on discovery and
+record the full nonce for later reads. Do the same when the capture exits 2 with
+`run nonce mismatch`: the file is empty and the task has run again under another nonce.
+Verify the returned task ID and nonce before using its state. Select `error`, receipt
+fields or nested provenance from the saved JSON on demand.
 For long ID lists, count all matching rows and extract the fields for each candidate.
 For logs, start with the stage and typed errors (see [Cycle telemetry](#cycle-telemetry)),
 then read matching lines with `rg -n` or ranges with `sed -n`. A bounded preview cannot
@@ -139,10 +133,13 @@ effect by message ID before acting. A `delivery.effect_sha256` means an earlier 
 already recorded an outcome for this delivery, so verify that outcome instead of repeating
 the work. Otherwise apply the authorized instruction and record its outcome, including any
 required [relay confirmation](#publish-orders). An instruction you must hold counts as
-applied once its issue records it with an owner and a next action.
+applied once its issue records it with an owner and a next action and an open tracker item
+links that issue. The successor finds held work through `render`, not by searching issues.
 
-Save the recorded outcome's text in private scratch and bind its `sha256sum` to the delivery.
-If you stop before the acknowledgment, your successor sees it.
+For a `claude-cto` delivery without an `effect_sha256`, save the recorded outcome's text in
+private scratch and bind its `sha256sum` to the delivery. If you stop before the
+acknowledgment, your successor sees it. Skip this command for every other inbox, which
+refuses it, and for a delivery that already carries a digest.
 
 ```bash
 /absolute/bound/python -I -m lu_machinery.fleet_comms deliveries effect '<delivery-id>' \

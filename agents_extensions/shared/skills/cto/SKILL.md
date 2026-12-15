@@ -43,7 +43,7 @@ draft, a pending human input or a running command.
 
 Read each delivery in full, apply it, record the outcome, then acknowledge that one delivery.
 An instruction you must hold counts as applied once its issue records it with an owner and a next
-action. Leave anything unread, refused or uncertain unacknowledged, and record its ID, owner and
+action and an open tracker item links that issue. Leave anything unread, refused or uncertain unacknowledged, and record its ID, owner and
 next action. Follow the [drain recipe](references/recipes.md#drain-ordinary-deliveries).
 
 ## Evidence
