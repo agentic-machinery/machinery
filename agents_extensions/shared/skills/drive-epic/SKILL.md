@@ -63,8 +63,9 @@ Record every order, in-flight task (with its full run nonce), blocker, decision 
 as a lane tracker item (`lu-driver-state add|note|evidence|status`; never delete items; done
 needs evidence, dropped needs an operator reference): [handoff](references/handoff.md).
 
-1. **§0 Orient.** Run the cold-start board, lean orient, Work API projection, stream `next` list and
-   plane status commands in [orient](references/orient.md); read your lane with `lu-driver-state render --lane <lane>` and
+1. **§0 Orient.** Run the cold-start board, lean orient and Fleet plane status commands in
+   [orient](references/orient.md). Check stream membership, Monitor projects and milestones,
+   and GitHub issues and PRs. Read your lane with `lu-driver-state render --lane <lane>` and
    `lu-driver-state check --lane <lane>` (a launcher-provisioned wrapper, not part of the
    release). The launcher holds your lease; never claim it. The lean orient call is
    `curl -sS "http://127.0.0.1:8765/api/orient?lean=true"`. A Claude driver's SessionStart (and

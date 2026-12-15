@@ -40,7 +40,7 @@ caps or live modes.
 
 Use the assigned stream and launcher contract for every seat. Fleet-comms is
 the durable coordination authority; this runbook teaches entry and ownership,
-and `drive-epic` teaches the driver loop. Neither a Work projection nor a local
+and `drive-epic` teaches the driver loop. Neither a Monitor view nor a local
 handoff creates a competing authority.
 
 - **Entry and execution:** an epic driver uses the supported
@@ -62,33 +62,16 @@ handoff creates a competing authority.
   reconciliation, and it is never grounds for an automatic primary-checkout
   update or for borrowing another session's identity.
 - **Orient:** read rules, `plane-status`, and the assigned stream's continuity.
-  Query the public Work surfaces through the configured Monitor endpoint:
-  `GET /api/work/v1/projection?stream=<your-stream>` (normalized attention list, denominator,
-  `cache_age_s`), `GET /api/work/v1/next?stream=<your-stream>` (stream-scoped
-  pick list), `GET /api/work/v1/capabilities` (schema digest, budgets,
-  private-source seam), and `GET /api/work/v1/health` (cheap liveness only —
-  not a substitute for the projection's own health/attention fields). GitHub
-  Issues and PRs remain the source of truth; Work is a queue input alongside
-  canonical stream and GitHub state, never a replacement for either. Inspect
-  `health`, `attention_rank`, and `safe_next_action`; `UNKNOWN` means
-  missing/stale authority, with `INSPECT_UNKNOWN`, not permission to execute.
-  A cold next-queue cache returns `503 building` with `retry_after_s`; a
-  cache older than `max_stale_s` returns `503 stale`; an unknown stream
-  returns `400` with `valid_streams`. Do not invent an empty queue or another
-  stream to bypass these responses. The projection's denominator (capped-1000
-  open issues/PRs, the streams response, and class-4 summaries) sets
-  `truncated=true` when a cap is hit; treat a truncated, stale, or `UNKNOWN`
-  Work signal as reduced coverage, not as proof no work exists — consult
-  GitHub Issues/PRs directly for anything Work reports that way. A sibling
-  private Work adapter exists for the browser-local dual-source projection
-  (`docs/monitor-api/work.md`): it answers its own loopback-only
-  `GET /v1/health` and `GET /v1/projection` for that browser client, the
-  public server never fetches or proxies it, and it is not reachable or
-  configurable from an agent seat. The public capability seam reporting
-  `available: false` / `reason_if_unavailable: not_configured` is that
-  privacy seam holding by design, not evidence the private adapter is down —
-  do not read `not_configured` as an outage, and do not try to reach, guess,
-  or configure a private endpoint from this seat.
+  Run the cold-start board, lean orient and Fleet progress as described in
+  [drive-epic](../../agents_extensions/shared/skills/drive-epic/references/orient.md).
+  Use the configured Monitor endpoint for stream membership (`GET /api/issues/streams`),
+  projects (`/projects`), milestones (`GET /api/milestones`) and
+  PR status (`GET /api/git/pull-requests`). Check native GitHub issue parents,
+  dependencies, PR heads and checks, plus Fleet dispatch and review records.
+  Missing, stale or truncated sources leave coverage unknown. Never infer an
+  empty queue, switch streams or authorize work on that basis.
+  `GET /api/health` checks Monitor liveness only. Leave private browser sources
+  to their clients. Do not probe or configure private endpoints from an agent seat.
 - **Live delivery:** the live driver reads and applies its own inbox with
   `.venv/bin/python -I -m lu_machinery.fleet_comms deliveries receive --recipient <slot> --worker-id <slot>`,
   then runs `.venv/bin/python -I -m lu_machinery.fleet_comms deliveries ack <delivery-id> --worker-id <slot> --fence-token <n>`.

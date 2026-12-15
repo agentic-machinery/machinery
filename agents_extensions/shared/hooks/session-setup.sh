@@ -1523,7 +1523,7 @@ if [ "$_SS_CODEX_CTO" = 1 ]; then
   CONTEXT="CODEX CTO STARTUP VERIFIED
 Native SessionStart ID $SESSION_ID. Profile native_codex_cto. Lease $SESSION_STREAM_ID generation $SESSION_STREAM_GENERATION.
 Fleet recipient claude-cto. Set LU_INBOX_WORKER=$CTO_INBOX_WORKER for each registered inbox or tracker invocation.
-Load .agents/skills/cto/SKILL.md. Run lu-driver-state render --lane cto, check --lane cto and show the newest handoff_note by ID. Read the CTO board, Work projection, next list and Fleet plane as directed there."
+Load .agents/skills/cto/SKILL.md. Run lu-driver-state render --lane cto, check --lane cto and show the newest handoff_note by ID. Read the CTO board and Fleet plane. Check stream membership, Monitor projects and milestones, and GitHub issues and PRs as directed there."
   if [ "$GATE_DETECT_STATUS" = directed ]; then
     CONTEXT="$GATE_DETECT_CONTEXT
 $CONTEXT"

@@ -10,9 +10,9 @@ choosing work, and apply it over older conflicting stop text. An operator pause 
 operator release; a newer unrelated directive is not one. Record superseded instructions and
 unresolved conflicts.
 
-Sources of next work: your stream's tail and handoff, the epic's open issues, the build and review
-queue, the Work API projection's ranked attention list, and
-`GET /api/work/v1/next?stream=<your-stream>`. Step 0 of any dispatch:
+Check the stream tail and handoff, the epic's open GitHub issues, the build and review
+queue, and Monitor's project, milestone and PR views in [orient](orient.md).
+Step 0 of any dispatch:
 `gh pr list --state all --search "<issue-nr>"`, because an open issue is not an unfixed one. If
 nothing fits a free lane, record the §2c `no_ready_work` disposition and leave it idle; never
 manufacture busywork.
@@ -30,7 +30,8 @@ evidence in private operational evidence.
 
 Every cycle advances the epic's open issue set:
 
-1. **Inventory** the epic's open issues (plus Work API `/next`); quote the count.
+1. **Inventory** the epic's open issues by native stream membership and check linked PRs.
+   Quote the count and flag stale or incomplete coverage as unknown.
 2. **Disposition each one**: **in_flight** (task id and head), **dispatch now** (ROUTING_CARD,
    the capacity pick, explicit model) or a **named hold** with one §2c code.
 3. An open epic issue with no disposition is a driver failure. While review or CI runs on unit
@@ -71,8 +72,8 @@ critical path, then utilization. A later item never overrides an earlier one.
    no_ready_work`. Silence is not a disposition; `dependency_blocked` names a real blocker.
 3. **Pipeline with a depth limit.** While review or CI runs on unit N, author N+1 only up to the
    WIP and resource cap; unit N regains priority the moment feedback returns.
-4. **Ready-work forecast.** An unfinished epic needs a current forecast; an empty ready queue or
-   an empty stream `/next` is a driver defect unless the epic is done or a disposition applies.
+4. **Ready-work forecast.** An unfinished epic needs a current forecast; an empty ready queue
+   is a driver defect unless the epic is done or a disposition applies.
    Report banked follow-ups to the CTO through Fleet Comms.
 5. **Anti-gaming.** No placeholder agents, artificial splitting, premature PRs or speculative
    work without an integration path. Disk wins every conflict (`df` and `du` of `.worktrees`
