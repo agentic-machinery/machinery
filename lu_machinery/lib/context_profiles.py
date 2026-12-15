@@ -73,7 +73,7 @@ def validate_profile(profile: dict[str, Any], *, key: str | None = None) -> list
     ):
         errors.append("required_seat can only scope a native Codex profile to the CTO seat")
 
-    if profile["transport"] not in {
+    if not isinstance(profile["transport"], str) or profile["transport"] not in {
         "claudex",
         "glmcc",
         "native",
@@ -110,7 +110,7 @@ def validate_profile(profile: dict[str, Any], *, key: str | None = None) -> list
         errors.append("auto_compact_capacity_tokens must be positive when present")
 
     cold_start_profile = profile["cold_start_profile"]
-    if cold_start_profile not in {"compact", "full"}:
+    if not isinstance(cold_start_profile, str) or cold_start_profile not in {"compact", "full"}:
         errors.append("cold_start_profile must be compact or full")
 
     warnings = profile["rollover_warning_percentages"]

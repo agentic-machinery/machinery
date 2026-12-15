@@ -448,6 +448,22 @@ def _validate_review_parameters(data: Any, file_path: Path) -> None:
 
 
 def _validate_routing_defaults(data: Any, file_path: Path) -> None:
+    from lu_machinery.fleet import routing_policy
+
+    known_lanes = routing_policy.SUBSCRIPTION_LANES | routing_policy.API_KEY_LANES
+
+    def lane(value: Any, key: str) -> str:
+        name = _require_str(value, file_path, key)
+        if name not in known_lanes:
+            _fail(file_path, key, f"unknown routing lane {name!r}")
+        return name
+
+    def lane_order(value: Any, key: str) -> list[str]:
+        order = _require_list(value, file_path, key)
+        if not order:
+            _fail(file_path, key, "must have at least one lane")
+        return [lane(item, f"{key}[{i}]") for i, item in enumerate(order)]
+
     root = _require_dict(data, file_path, "<root>")
     _check_keys(
         root,
@@ -459,14 +475,34 @@ def _validate_routing_defaults(data: Any, file_path: Path) -> None:
     _require_int(root["schema_version"], file_path, "schema_version", min_val=1)
     _require_bool(root["apply_orchestrator_defaults"], file_path, "apply_orchestrator_defaults")
     roles = _require_dict(root["roles"], file_path, "roles")
+    _check_keys(roles, file_path, "roles", required=frozenset({"worker", "orchestrator"}))
     for role_name, entry in roles.items():
         row = _require_dict(entry, file_path, f"roles.{role_name}")
-        lanes = _require_list(row.get("lanes"), file_path, f"roles.{role_name}.lanes")
-        for idx, lane in enumerate(lanes):
-            _require_str(lane, file_path, f"roles.{role_name}.lanes[{idx}]")
-    _require_list(root["pairs"], file_path, "pairs")
-    _require_dict(root["handoff"], file_path, "handoff")
-    _require_dict(root["job_types"], file_path, "job_types")
+        lane_order(row.get("lanes"), f"roles.{role_name}.lanes")
+    pair_ids: set[str] = set()
+    for idx, item in enumerate(_require_list(root["pairs"], file_path, "pairs")):
+        key = f"pairs[{idx}]"
+        row = _require_dict(item, file_path, key)
+        pair_id = _require_str(row.get("id"), file_path, f"{key}.id")
+        if pair_id in pair_ids:
+            _fail(file_path, f"{key}.id", "duplicate routing pair")
+        pair_ids.add(pair_id)
+        for seat in ("executor", "adviser"):
+            lane(row.get(seat), f"{key}.{seat}")
+    handoff = _require_dict(root["handoff"], file_path, "handoff")
+    for kind in ("default", "language"):
+        order = lane_order(handoff.get(kind), f"handoff.{kind}")
+        if kind == "language" and not routing_policy.LANGUAGE_LANES.intersection(order):
+            _fail(file_path, "handoff.language", "no eligible language successor")
+    jobs = _require_dict(root["job_types"], file_path, "job_types")
+    _check_keys(jobs, file_path, "job_types", required=frozenset({"implement", "orchestrate"}))
+    for job, item in jobs.items():
+        key = f"job_types.{job}"
+        row = _require_dict(item, file_path, key)
+        if _require_str(row.get("role"), file_path, f"{key}.role") not in roles:
+            _fail(file_path, f"{key}.role", "unknown routing role")
+        if row.get("pair") is not None and _require_str(row["pair"], file_path, f"{key}.pair") not in pair_ids:
+            _fail(file_path, f"{key}.pair", "unknown routing pair")
 
 
 def _validate_agent_budgets(data: Any, file_path: Path) -> None:
@@ -1339,6 +1375,7 @@ def validate_override_authority(name: str, base: Any, merged: Any, path: Path) -
 
         if merged["repos"].keys() != base["repos"].keys():
             _fail(path, "repos", "repository membership is pinned to the installed allowlist")
+        monitor_keys: set[str] = set()
         for index, (key, row) in enumerate(merged["repos"].items()):
             original = base["repos"][key]
             for field in (row.keys() | original.keys()) - {"monitor"}:
@@ -1346,9 +1383,13 @@ def validate_override_authority(name: str, base: Any, merged: Any, path: Path) -
                     _fail(path, f"repos.{key}.{field}", "only Monitor presentation is live-settable")
             if "monitor" in row:
                 try:
-                    parse_monitor_project(row["monitor"], index)
+                    project = parse_monitor_project(row["monitor"], index)
                 except MonitorProjectError as exc:
                     _fail(path, f"repos.{key}.monitor", str(exc))
+                if project is not None:
+                    if project.key in monitor_keys:
+                        _fail(path, f"repos.{key}.monitor.key", "duplicate_monitor_key")
+                    monitor_keys.add(project.key)
     elif name == "fleet_communications.yaml":
         if merged.get("formal_review_eligibility_source") != base.get("formal_review_eligibility_source"):
             _fail(path, "formal_review_eligibility_source", "review eligibility comes from the model catalog")

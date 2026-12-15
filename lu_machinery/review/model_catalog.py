@@ -1102,24 +1102,23 @@ def resolve_role(
 
 
 _CATALOG_CACHE_LOCK = threading.Lock()
-_CATALOG_CACHE_KEY: tuple[Any, ...] | None = None
-_CATALOG_CACHE_VALUE: dict[str, Any] | None = None
+# Keep a single stat-validated entry per reading mode. A runtime fallback
+# must never make a failed current-catalog inspection look successful.
+_CATALOG_CACHE: dict[bool, tuple[tuple[Any, ...], dict[str, Any]]] = {}
 
 
 def _clear_catalog_cache() -> None:
-    global _CATALOG_CACHE_KEY, _CATALOG_CACHE_VALUE
     with _CATALOG_CACHE_LOCK:
-        _CATALOG_CACHE_KEY = None
-        _CATALOG_CACHE_VALUE = None
+        _CATALOG_CACHE.clear()
 
 
-def _load_model_catalog_uncached(path: Path = CATALOG_PATH) -> dict[str, Any]:
+def _load_model_catalog_uncached(path: Path = CATALOG_PATH, *, require_current: bool = False) -> dict[str, Any]:
     """Load and validate ``model_catalog.yaml`` through ``config_layer`` when reading the packaged path."""
-    global _CATALOG_CACHE_KEY, _CATALOG_CACHE_VALUE
     if path == CATALOG_PATH:
         try:
             from lu_machinery.config_layer.loader import (
                 config_cache_key,
+                load_config,
                 load_runtime_config,
             )
         except ModuleNotFoundError:
@@ -1128,13 +1127,20 @@ def _load_model_catalog_uncached(path: Path = CATALOG_PATH) -> dict[str, Any]:
         else:
             cache_key = config_cache_key("model_catalog.yaml", base_path=path)
             with _CATALOG_CACHE_LOCK:
-                if cache_key == _CATALOG_CACHE_KEY and _CATALOG_CACHE_VALUE is not None:
-                    return _CATALOG_CACHE_VALUE
-            resolution = load_runtime_config("model_catalog.yaml")
+                cached = _CATALOG_CACHE.get(require_current)
+                if cached is not None and cache_key == cached[0]:
+                    return cached[1]
+            resolution = (
+                load_config("model_catalog.yaml", base_path=path) if require_current
+                else load_runtime_config("model_catalog.yaml")
+            )
             validated = validate_catalog(resolution.data)
             with _CATALOG_CACHE_LOCK:
-                _CATALOG_CACHE_KEY = cache_key
-                _CATALOG_CACHE_VALUE = validated
+                _CATALOG_CACHE[require_current] = (cache_key, validated)
+                # Monitor startup warms the operating reader before statistics
+                # collection. Reuse a successful parse, never a retained value.
+                if not require_current and not resolution.retained:
+                    _CATALOG_CACHE[True] = (cache_key, validated)
             return validated
     try:
         raw = yaml.safe_load(path.read_text(encoding="utf-8"))
@@ -1155,16 +1161,20 @@ class _ModelCatalogLoader:
 
     __wrapped__ = staticmethod(_load_model_catalog_uncached)
 
+    def __init__(self, *, require_current: bool = False) -> None:
+        self.require_current = require_current
+
     def __call__(self, path: Path | None = None) -> dict[str, Any]:
         if path is None:
-            return _load_model_catalog_uncached()
-        return _load_model_catalog_uncached(path)
+            return _load_model_catalog_uncached(require_current=self.require_current)
+        return _load_model_catalog_uncached(path, require_current=self.require_current)
 
     def cache_clear(self) -> None:
         _clear_catalog_cache()
 
 
 load_model_catalog = _ModelCatalogLoader()
+load_current_model_catalog = _ModelCatalogLoader(require_current=True)
 
 
 def model_aliases(catalog: dict[str, Any] | None = None) -> dict[str, str]:

@@ -595,7 +595,7 @@ def test_write_boundary_mounts_explicit_override_dir_read_only_with_erofs_canary
 def _operating_readers():
     """Exercise the values consumed by each decision, including warm in-process caches."""
     from lu_machinery.agent_runtime import failover, target_admission
-    from lu_machinery.api import state_router, subscriptions
+    from lu_machinery.api import config, state_router, subscriptions
     from lu_machinery.api.session_streams_router import _expected_coordinators
     from lu_machinery.ci.stack_currency_report import load_pin_rows
     from lu_machinery.config_layer import packaged_config_path
@@ -607,7 +607,6 @@ def _operating_readers():
     from lu_machinery.orchestration import (
         dispatch_admission,
         driver_agent_type,
-        fleet_repos,
         fleet_taxonomy,
         issue_stream_audit,
         launcher_aliases,
@@ -647,7 +646,7 @@ def _operating_readers():
         "credit_lanes.yaml": lambda: credit_lane.load_policy().credit_max_age_s,
         "driver_lanes.json": lambda: driver_lanes.load_registry().settings["claude_handoff_pct"],
         "fleet_communications.yaml": message_plane._configured_default_plane_mode,
-        "fleet_repos.yaml": lambda: fleet_repos.monitor_declarations(fleet_repos.default_config_path())["public"]["name"],
+        "fleet_repos.yaml": lambda: config.monitor_projects().named["public"].name,
         "fleet_taxonomy.yaml": lambda: fleet_taxonomy.load_fleet_taxonomy().areas["infra"].aliases,
         "issue_streams.yaml": lambda: issue_stream_audit.load_registry().get("fixture"),
         "launcher_stream_aliases.tsv": lambda: launcher_aliases.load_launcher_aliases().get("fixture"),
@@ -719,6 +718,106 @@ def test_operating_reader_reloads_and_retains_last_valid_override(
     assert name in caplog.text and field in caplog.text
     path.unlink()
     assert read() == baseline
+
+
+@pytest.mark.parametrize(
+    ("name", "valid", "invalid", "field"),
+    [
+        ("model_catalog.yaml", "refresh_after_days: 19", "reviewed_on: 2026-11-31", "reviewed_on"),
+        ("agent_budgets.yaml", "deepseek: {warm_usd: 39}", "claude: {agentic_pool: {starts_on: 2026-06-31}}",
+         "starts_on"),
+        ("agent_budgets.yaml", "deepseek: {warm_usd: 39}", "deepseek: {warm_usd: !!int invalid}", "warm_usd"),
+        ("context_profiles.yaml", "profiles: {native_codex: {cold_start_budget_tokens: 20000}}",
+         "profiles: {native_codex: {transport: []}}", "transport"),
+    ],
+)
+def test_bad_yaml_scalars_and_profile_types_cannot_crash_cli_or_warm_readers(
+    tmp_path, monkeypatch, capsys, name, valid, invalid, field,
+) -> None:
+    directory = _make_override_dir(tmp_path)
+    monkeypatch.setenv(CONFIG_DIR_ENV, str(directory))
+    read = _operating_readers()[name]
+    original = read()
+    path = _write_override(directory, name, valid)
+    accepted = read()
+    assert accepted != original
+    path.write_text(invalid)
+    assert read() == accepted
+    for args in (["check"], ["list"], ["show", name]):
+        assert cli.main(args) != 0
+        out, err = capsys.readouterr()
+        assert name in out + err and field in out + err
+
+
+@pytest.mark.parametrize(
+    ("invalid", "field"),
+    [
+        ("handoff: {default: codex}", "handoff.default"),
+        ("handoff: {default: 1}", "handoff.default"),
+        ("handoff: {default: []}", "handoff.default"),
+        ("handoff: {language: [grok]}", "handoff.language"),
+        ("handoff: {default: [codxe]}", "handoff.default[0]"),
+        ("pairs: [invalid]", "pairs[0]"),
+        ("job_types: {orchestrate: {pair: grok-with-cluade}}", "job_types.orchestrate.pair"),
+        ("job_types: {implement: {role: missing}}", "job_types.implement.role"),
+    ],
+)
+def test_unusable_routing_must_not_replace_the_last_working_successor(tmp_path, monkeypatch, invalid, field) -> None:
+    from lu_machinery.fleet import routing_policy
+
+    directory = _make_override_dir(tmp_path)
+    monkeypatch.setenv(CONFIG_DIR_ENV, str(directory))
+    path = _write_override(directory, "routing_defaults.yaml", "handoff: {default: [codex, claude]}")
+    accepted = routing_policy.resolve_job("orchestrate")
+    assert accepted["handoff"] == ["codex", "claude"]
+    path.write_text(invalid)
+    with pytest.raises(ConfigOverrideError) as error:
+        load_config(path.name)
+    assert error.value.key_path == field
+    assert routing_policy.resolve_job("orchestrate") == accepted
+
+
+def test_monitor_recovers_from_cold_errors_and_never_reuses_stale_visibility(tmp_path, monkeypatch) -> None:
+    from lu_machinery.api.config import monitor_projects
+
+    directory = _make_override_dir(tmp_path)
+    monkeypatch.setenv(CONFIG_DIR_ENV, str(directory))
+    path = _write_override(directory, "fleet_repos.yaml", "repos: []")
+    assert monitor_projects().reason == "monitor_registry_unavailable"
+    path.write_text("repos: {public: {monitor: {name: Fixture}}}")
+    accepted = monitor_projects()
+    assert accepted.named["public"].name == "Fixture"
+    duplicate = accepted.named["kube-dojo"].key
+    path.write_text(json.dumps({"repos": {"public": {"monitor": {"key": duplicate}}}}))
+    with pytest.raises(ConfigOverrideError, match="duplicate_monitor_key"):
+        load_config(path.name)
+    assert monitor_projects() == accepted
+    path.write_text("repos: {public: {monitor: {visible: false}}}")
+    hidden = monitor_projects()
+    assert "public" in hidden.hidden and "public" not in hidden.named
+    assert "public" not in hidden.active_slugs
+    path.unlink()
+    restored = monitor_projects()
+    assert "public" in restored.named and restored.active_slugs == accepted.active_slugs
+
+
+def test_current_catalog_statistics_never_report_a_retained_operating_snapshot_as_fresh(tmp_path, monkeypatch) -> None:
+    from lu_machinery.api import model_stats_rows
+    from lu_machinery.review.model_catalog import load_model_catalog
+
+    directory = _make_override_dir(tmp_path)
+    monkeypatch.setenv(CONFIG_DIR_ENV, str(directory))
+    path = _write_override(directory, "model_catalog.yaml", "refresh_after_days: 19")
+    assert load_model_catalog()["refresh_after_days"] == 19
+    assert model_stats_rows.model_catalog_reading()["refresh_after_days"] == 19
+    path.write_text("reviewed_on: 2026-11-31")
+    assert load_model_catalog()["refresh_after_days"] == 19
+    with model_stats_rows.pinned_catalog_reading(fresh=True):
+        assert model_stats_rows.model_catalog_reading() is None
+    assert load_model_catalog()["refresh_after_days"] == 19
+    path.write_text("refresh_after_days: 17")
+    assert model_stats_rows.model_catalog_reading()["refresh_after_days"] == 17
+    assert load_model_catalog()["refresh_after_days"] == 17
 
 
 def test_reader_inventory_has_no_unclassified_or_double_counted_settings() -> None:

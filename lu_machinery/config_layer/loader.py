@@ -28,7 +28,7 @@ import threading
 import unicodedata
 from collections.abc import Callable, Iterator, Mapping
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from types import MappingProxyType
 from typing import Any
@@ -110,9 +110,13 @@ class ConfigResolution:
     data: Any
     sources: Mapping[str, str]
     merge_mode: str
+    retained: bool = False
 
 
 _STRICT_YAML_LOADER: type[Any] | None = None
+# PyYAML's SafeConstructor also raises native exceptions for malformed scalars
+# (e.g. impossible dates, empty tagged integers and unknown tagged booleans).
+_YAML_SCALAR_ERRORS = (ValueError, OverflowError, LookupError, AttributeError)
 
 
 def _get_strict_yaml_loader() -> type[Any]:
@@ -141,7 +145,13 @@ def _get_strict_yaml_loader() -> type[Any]:
                     f"duplicate key {key!r}",
                     key_node.start_mark,
                 )
-            result[key] = loader.construct_object(value_node, deep=deep)
+            try:
+                result[key] = loader.construct_object(value_node, deep=deep)
+            except _YAML_SCALAR_ERRORS as exc:
+                raise yaml.constructor.ConstructorError(
+                    "while constructing a mapping", node.start_mark,
+                    f"invalid YAML value for {key!r}: {exc}", value_node.start_mark,
+                ) from None
         return result
 
     _StrictSafeLoader.add_constructor(
@@ -443,7 +453,7 @@ def _parse_structured(raw: bytes, path: Path) -> Any:
 
         try:
             data = yaml.load(text, Loader=_get_strict_yaml_loader())  # nosec B506 — SafeLoader subclass
-        except (yaml.YAMLError, TypeError, RecursionError) as exc:
+        except (yaml.YAMLError, TypeError, RecursionError, *_YAML_SCALAR_ERRORS) as exc:
             mark = getattr(exc, "problem_mark", None)
             where = f"line:{mark.line + 1}" if mark is not None else "<root>"
             raise ConfigOverrideError(path, where, f"invalid YAML: {exc}") from None
@@ -720,7 +730,7 @@ def _runtime_resolution(
             logging.getLogger(__name__).error("Rejected %s [%s]", name, exc.key_path)
             if prior is None:
                 raise
-            return prior.resolution
+            return replace(prior.resolution, retained=True)
         _RUNTIME[name] = _RuntimeSnapshot(authority, raw, result)
         return result
 
@@ -729,9 +739,7 @@ def load_runtime_config(name: str, *, env: Mapping[str, str] | None = None) -> C
     """Return an independent copy of the last validated decision input, with provenance."""
     path = packaged_config_path(name)
     result = _runtime_resolution(path, path.read_bytes(), env=env)
-    return ConfigResolution(
-        result.name, path, result.override_path, copy.deepcopy(result.data), result.sources, result.merge_mode,
-    )
+    return replace(result, data=copy.deepcopy(result.data))
 
 
 def clear_runtime_cache(name: str) -> None:
