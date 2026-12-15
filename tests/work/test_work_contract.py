@@ -1,20 +1,9 @@
-"""Contract tests for retained lu_machinery.work modules: repository identity, fleet reviews, and packaged schema."""
+"""Contract tests for retained lu_machinery.work.sources_public: repository identity and fleet reviews."""
 
 from __future__ import annotations
 
-import hashlib
-
 import pytest
 
-from lu_machinery.work.schema import (
-    SCHEMA_VERSION,
-    SchemaValidationError,
-    load_schema,
-    parse_saved_view_params,
-    schema_digest_sha256,
-    schema_path,
-    validate_projection,
-)
 from lu_machinery.work.sources_public import (
     DEFAULT_PUBLIC_REPOSITORY,
     SectionResult,
@@ -29,7 +18,7 @@ REPO = DEFAULT_PUBLIC_REPOSITORY
 
 
 def test_public_repository_identity_ignores_env_override(monkeypatch):
-    """Defect class: WORK_PUBLIC_REPOSITORY env poison repoints repository identity, schema admission, or fleet reviews."""
+    """Defect class: WORK_PUBLIC_REPOSITORY env poison repoints repository identity or fleet reviews."""
     foreign = "evil-org/private-infra-must-not-project"
     monkeypatch.setenv("WORK_PUBLIC_REPOSITORY", foreign)
 
@@ -38,11 +27,6 @@ def test_public_repository_identity_ignores_env_override(monkeypatch):
     assert admit_public_repository_id(REPO) == REPO
     with pytest.raises(ValueError, match="public repository_id must be exactly"):
         admit_public_repository_id(foreign)
-
-    ok = parse_saved_view_params({"repository_id": REPO})
-    assert ok["repository_id"] == [REPO]
-    with pytest.raises(SchemaValidationError, match="invalid repository_id"):
-        parse_saved_view_params({"repository_id": foreign})
 
     def fleet_loader(limit: int, offset: int, repository: str) -> dict:
         rows = [
@@ -159,12 +143,3 @@ def test_fetch_fleet_reviews_production_default_loader():
     assert isinstance(section.payload, dict)
     assert "reviews" in section.payload
     assert all(r["repository"] == REPO for r in section.payload["reviews"])
-
-
-def test_packaged_work_schema_loads_and_validates():
-    """Defect class: removing Work API routes breaks packaged schema hashing or projection schema validation."""
-    digest = hashlib.sha256(schema_path().read_bytes()).hexdigest()
-    assert schema_digest_sha256() == digest
-    assert load_schema()["$id"].endswith("/work_projection.v1.json")
-    with pytest.raises(SchemaValidationError, match="missing required fields"):
-        validate_projection({"schema_version": SCHEMA_VERSION})

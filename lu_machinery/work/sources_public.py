@@ -3,7 +3,6 @@
 Kept after the Work API route removal (#2824) for:
 - canonical public repository identity in ``delegate_router`` and ``dispatch_settle``
 - the isolated wheel review smoke (``fetch_fleet_reviews``, ``public_repository_id``)
-- repository admission in ``lu_machinery.work.schema``
 """
 
 from __future__ import annotations
@@ -43,8 +42,7 @@ def admit_public_repository_id(repository_id: str | None = None) -> str:
 
     Returns the sole public repository when *repository_id* is omitted or
     exactly matches. Raises ``ValueError`` for any other value so callers cannot
-    silently repoint fleet-review filters or schema admission at a private
-    repository.
+    silently repoint fleet-review filters at a private repository.
     """
     allowed = public_repository_id()
     if repository_id is None or repository_id == "":

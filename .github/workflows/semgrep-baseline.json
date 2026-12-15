@@ -1840,11 +1840,6 @@
    "sha256": "f81ef0425784486b1cf331632b2d9c44e61fe925768e9e213b7e0bf477865d3e"
   },
   {
-   "path": "lu_machinery/work/sources_public.py",
-   "rule": "python.lang.security.audit.dangerous-subprocess-use-audit",
-   "sha256": "b19a9a117cdaae9babe79e4df9903876f3174c23029defcb9b329ea2287d44a3"
-  },
-  {
    "path": "lu_machinery/agent_runtime/grok_hook_bridge.py",
    "rule": "python.lang.security.audit.dangerous-subprocess-use-tainted-env-args",
    "sha256": "5a6e537c2ba28ef19cad9f47cbb139af0bc071b53c3969479e06ff8868284e33"
