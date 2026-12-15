@@ -81,11 +81,14 @@ function render(data) {
     ];
   }), true);
   quotas.innerHTML = table(["Account", "Window", "Quota left", "Resets", "Unspent at reset"],
-    data.subscriptions.flatMap(row => row.windows.map(window => [
-      text(row.account), text(window.window), figureCell(window.quota_left_pct, value => numbers.format(value) + "%"),
-      figureCell(window.resets_at, dateLabel),
-      window.window === "Weekly" ? formatHeadroomCell(row.unspent_headroom) : text("—", "muted"),
-    ])), true);
+    data.subscriptions.flatMap(row => row.windows.map(window => {
+      const warning = window.quota_left_pct?.value == null ? null : row.unspent_headroom;
+      return [
+        text(row.account), text(window.window), figureCell(window.quota_left_pct, value => numbers.format(value) + "%"),
+        figureCell(window.resets_at, dateLabel),
+        window.window === "Weekly" ? formatHeadroomCell(warning) : text("—", "muted"),
+      ];
+    })), true);
   const projects = data.credit_pools.filter(row => row.project_usage_24h);
   usagePanel.hidden = projects.length === 0;
   usage.innerHTML = usagePanel.hidden ? "" : table(["Account", "Requests", "Input tokens"], projects.map(row => [

@@ -1710,3 +1710,21 @@ assert.match(fallbackCodexA, /hidden \(stale reading\)/);
 assert.doesNotMatch(fallbackCodexA, /2030-01-02T12:00:00Z/);
 """
     )
+
+
+def test_ai_accounts_withholds_warning_when_weekly_quota_is_withheld():
+    """Defect class: AI Accounts warns about expiring allowance for an ended account whose quota is withheld."""
+    _node(_DOM + _machinery_js_prelude()
+          + _page_script("ai-accounts.html", until="\nasync function load")
+          + r"""
+const warning = {status: 'red', projected_left_pct: 35, resets_in_s: 7200};
+const weekly = {window: 'Weekly', quota_left_pct: {value: 42, source: 'provider', age_s: 30}};
+render({credit_pools: [], subscriptions: [
+  {account: 'Ended account', unspent_headroom: warning,
+    windows: [{...weekly, quota_left_pct: {value: null, source: 'unknown', age_s: null}}]},
+  {account: 'Current account', unspent_headroom: warning, windows: [weekly]},
+]});
+const rows = [...quotas.innerHTML.matchAll(/<tr\b[^>]*>([\s\S]*?)<\/tr>/g)].map(match => match[1]);
+assert.doesNotMatch(rows.find(row => row.includes('Ended account')), /headroom-pill/);
+assert.match(rows.find(row => row.includes('Current account')), /headroom-pill">RED<\/span>35%/);
+""")

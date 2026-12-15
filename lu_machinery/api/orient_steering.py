@@ -498,8 +498,11 @@ def _pool_text(row: Mapping[str, Any], *, detail: int, include_free_resets: bool
     if status in _HEADROOM_PRIORITY:
         projected = _count(warning.get("projected_left_pct"))
         projected_text = str(projected) if projected is not None and projected <= 100 else "?"
-        text = (f"{row['pool']}={status}({projected_text}% projected,"
-                f" {_n(row.get('reset_hours'))}h to reset, workers={_n(row.get('live_workers'))})")
+        hours, workers = _n(row.get("reset_hours")), _n(row.get("live_workers"))
+        if detail:
+            text = f"{row['pool']}={status}({projected_text}% projected, {hours}h to reset, workers={workers})"
+        else:
+            text = f"{row['pool']}={status}({projected_text}%/{hours}h/{workers})"
         if detail and left is not None:
             text += f" left={left}%"
     else:
@@ -536,7 +539,10 @@ def _lines(packet: Mapping[str, Any], *, detail: int, profile: str, include_free
         if not pool_rows:
             pools = {"state": "unknown", "reason": "no_pool_reading"}
     pool_text = "; ".join(_pool_text(row, detail=detail, include_free_resets=include_free_resets) for row in pool_rows)
-    lines.append(f"pools [{_state(pools)}]: {pool_text or 'none read'}")
+    fields = " (% projected / reset / live workers)" if not detail and any(
+        row.get("unspent_headroom") for row in pool_rows
+    ) else ""
+    lines.append(f"pools [{_state(pools)}]{fields}: {pool_text or 'none read'}")
 
     planning = get("planning")
     blockers = [row for row in planning.get("blockers") or [] if isinstance(row, Mapping) and _ref(row.get("ref"))]

@@ -185,6 +185,39 @@ def test_steering_lists_unspent_warnings_first_with_their_pool_worker_count(tmp_
     assert packet["sections"]["pools"]["pools"][0]["live_workers"] is None
 
 
+def test_driver_digest_keeps_all_pool_warnings_at_fleet_size():
+    """Defect class: the pool line exhausts the driver SessionStart budget and hides the entire snapshot."""
+    pool_ids = ["agy:gemini:b", "claude:a", "codex:a", "claude:b", "codex:b",
+                "agy:gemini", "agy:claude_gpt", "agy:claude_gpt:b", "grok"]
+    colors = ["red", "red", "amber", "amber", "amber", "green", "runs_out", "runs_out", "unknown"]
+    pool_rows = [
+        {"pool": pool, "unspent_headroom": {"status": color, "projected_left_pct": 35},
+         "reset_hours": 70, "live_workers": n, "left_pct": 48.5,
+         "free_resets": {"count": 1, "expires_at": [_z(_NOW)]}}
+        for n, (pool, color) in enumerate(zip(pool_ids, colors, strict=True))
+    ]
+    repo_names = ["integration", "documentation", "teacher-tools", "lesson-engine", "placement",
+                  "usage-reports", "release-verification", "workspace-automation"]
+    packet = _packet(
+        pools={"state": "fresh", "observed_at": _z(_NOW), "pools": pool_rows},
+        pull_requests={"state": "fresh", "observed_at": _z(_NOW), "repositories": [
+            {"key": name, "open": 1, "ci_failing": 0, "queued": 0, "blocked": 0} for name in repo_names
+        ]},
+        planning={"state": "fresh", "observed_at": _z(_NOW), "blockers_total": 1, "private_blockers": 0,
+                  "blockers": [{"ref": "own/pub#1", "total": 2}], "ready_now": orient_steering.ready_now_state(_issues())},
+        workers={"state": "fresh", "observed_at": _z(_NOW), "live": 14, "servers": {"main": {"live": 14}}},
+    )
+    budget = orient_steering.SEAT_BYTES["driver"] - 2  # SessionStart reserves the line separator.
+    rendered = orient_steering.render_steering_text(packet, profile="driver", max_bytes=budget)
+    assert len(rendered.encode()) <= budget
+    pool_line = next(line for line in rendered.splitlines() if line.startswith("pools "))
+    assert all(f"{pool}={color}(35%/70h/{n})" in pool_line
+               for n, (pool, color) in enumerate(zip(pool_ids, colors, strict=True)))
+    assert pool_line.index("claude:a=red") < pool_line.index("codex:a=amber")
+    assert "own/pub#1 blocks 2" in rendered
+    assert all(f"{name} open=1" in rendered for name in repo_names)
+
+
 def _hook_functions(*names: str) -> str:
     """The named functions from the real hook, for a direct bash run with fakes."""
     source = _HOOK.read_text()
