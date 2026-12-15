@@ -68,8 +68,7 @@ if [ $((TOKENS * 100)) -lt $((LAST_TOKENS * 60)) ]; then
   exit 0
 fi
 if [ "${SESSION_SEAT:-}" = cto ]; then
-  # Only the keeper restarts the CTO seat, on its own request. context-monitor.sh
-  # already said so at each tier; a reminder to stop or hand off would be wrong.
+  # The CTO follows the service handover procedure on a keeper request.
   exit 0
 fi
 LANE_NAME=$(context_driver_lane_name "$PROJECT_DIR")

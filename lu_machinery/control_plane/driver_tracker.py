@@ -216,6 +216,15 @@ def add(conn: psycopg.Connection[DictRow], **values: Any) -> str:
     for task_id in task_ids:
         validate_task_id(task_id)
     handoff = values.get("kind") == "handoff_note"
+    if handoff and values["lane"] == "cto":
+        from lu_machinery.config_layer import load_config_data
+
+        limit = load_config_data("driver_lanes.json")["cto_note_max_chars"]
+        if len(values["statement"]) > limit:
+            raise ValueError(
+                f"CTO handoff notes allow {limit} characters. Move background and parked work "
+                "to an issue. Keep issue links, live task IDs with full run nonces and the next three actions."
+            )
     if handoff:
         # Lock before inserting so concurrent adds also serialize on an empty lane.
         conn.execute(

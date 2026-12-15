@@ -4,10 +4,9 @@ Your harness file ([Claude](claude.md) or [Codex](codex.md)) gives the steps tha
 
 ## 1. Launcher and rules
 
-`lu-start-cto [a|b] [--here]` selects Claude by default. `lu-start-cto --provider codex` selects
-native Codex once this host authorizes it. If you were started another way, write the handoff, record
-a [ledger](learning.md) item and ask for a restart through that launcher. Name the launcher in
-messages and handoffs, so that the account choice is kept.
+The user service runs the installed CTO launcher. Verify your native session
+and the launcher-owned epics lease. Stop and report an unverified claim.
+`lu-start-cto --restart` asks the service to restart using its saved selection.
 
 The launcher puts the rules core in your system prompt. Before dispatch, also read the driver rules
 at `/api/rules?scope=task:driver&format=markdown` and `model-assignment.md`. Offline, use
@@ -22,7 +21,7 @@ could not establish readiness, and 2 means invalid usage.
 
 Run `lu-driver-state render --lane cto`, then `lu-driver-state check --lane cto`. The database holds
 mutable state; `.claude/epics-epic/DRIVER-STATE.md` holds only pinned provider facts. The render shows
-the newest active `handoff_note`, recent owner answers and open items. Read the full note, and any
+the newest active `handoff_note`, recent owner answers and open items. Read the full note if present, and any
 item you act on, with `show <ID>`. `render --lane cto --all` gives every open item, and
 `list --lane cto --kind <kind> --json` a complete group. Select fields in scratch first.
 
@@ -46,36 +45,44 @@ and undelivered promises. Search open issues and live work for each uncovered ro
 Add to a match or make a tracker item with owner and done condition, plus an issue for code.
 The first cycle report states the three reads.
 
-## 3. Resume exactly the named rollover
+## 3. Recover the work even after a crash
 
-Resume only the lineage and rollover named by SessionStart. For a directed CTO transfer, use
-[native CTO resume and confirmation](../../thread-rollover/references/resume.md#native-cto-resume-and-confirmation):
-run the card's `advance-cto` command, do section 5's reconciliation, then repeat the command with
-`--confirm` and require `status: started`. A cancelled transfer has its own commands on the card. For
-an undirected Claude packet, use the standard resume procedure in the same skill. Never select a
-packet yourself, and stop on a confirmation failure.
+A note may be old or missing. Inventory every live and just-settled CTO task
+from the hot task store, across all sessions. Capture this output in private
+scratch and check the command succeeded before dispatch. Include reservations
+that have no initiator yet and reconcile their ownership before acting.
+
+```bash
+"$LU_PYTHON" -I - <<'PYTHON'
+from lu_machinery import cto_safe_mode
+from lu_machinery.dispatcher import store
+
+for task in store.strict_task_inventory(include_archive=False):
+    key = task["task_id"]
+    owner = task.get("initiator")
+    if cto_safe_mode.is_cto_caller({}, owner) or key.startswith("cto-") or not owner:
+        print(key, task["status"], task.get("run_nonce"), task.get("finished_at"))
+PYTHON
+```
 
 ## 4. Identity and inbox
 
 Your consumer identity is `claude-cto-<own native SessionStart ID>` on both harnesses. Use it as
-`LU_INBOX_WORKER`, as consumer `--worker-id` and as tracker actor. During a transfer, reconcile the
+`LU_INBOX_WORKER`, as consumer `--worker-id` and as tracker actor. Reconcile the
 `cto` and `epics` channels and both provider slots. [Drain](recipes.md#drain-ordinary-deliveries)
 `claude-cto` and each slot you own, and [publish and confirm](recipes.md#publish-orders) each lane
-order or relay by message ID. The launcher's watcher owns supervisory requests
-(`docs/runbooks/session-supervisor.md`). The
+order or relay by message ID. The
 [inbox recipe](recipes.md#inbox-scope-and-worker-questions) covers the epics slot and worker questions.
 
 ## 5. Reconcile and start the cycle
 
-The note is an index, so restore the work from its sources before your first dispatch:
+Restore the work from its sources before your first dispatch.
 
-1. For each `Live workers:` line, read the task's
-   [compact status](recipes.md#keep-tool-results-small) with the full run nonce from the note.
-2. List the predecessor's tasks in `LU_TASKS_DIR` by the exact task prefix under the note's `Mode:`.
-   If the variable is unset, use `<state root>/batch_state/tasks`, where the state root is
-   `LU_STATE_ROOT`, else `LEARN_UKRAINIAN_PRIMARY_REPO_ROOT`. For a task the note lacks, or whose
-   nonce is refused, [read its status without a nonce](recipes.md#scoped-dispatch-status) to get the
-   full one. Task records outrank the note.
+1. For each task in the inventory and each `Live workers:` line, read the
+   [compact status](recipes.md#keep-tool-results-small) with the full run nonce.
+   Reconcile finished work with tracker history, PRs and existing receipts.
+2. If a nonce is absent or refused, [read status without a nonce](recipes.md#scoped-dispatch-status)
+   to get the full current one. Task records outrank the note.
 3. Start a wait for every live worker with its full run nonce, the way your harness file says. That
    includes a live task the note lacks. Handle a task that has already settled as a finished worker.
    Record each refused nonce, missing record or unlisted task on its tracker item, adding one if it has

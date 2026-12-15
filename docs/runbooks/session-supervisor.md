@@ -20,85 +20,41 @@ The Claude rule and the configured thresholds are unchanged.
 
 ## Launcher contract
 
-Claude CTO supervisory successors enter the existing `lu-start-cto --here`
-wrapper and use its saved selection. Before stopping the predecessor, the
-launcher requires an executable wrapper and statically verifies its supported
-source template, configured repository, model, effort, kick prompt, expanded
-role prompt and complete captured argument vector. This comparison reads source
-policy inputs, never account stores, and does not execute the wrapper. Unknown
-or custom intent refuses with `cto-wrapper-unsupported`, retaining the provider
-and lease. The supported source grammar is UTF-8 with LF line boundaries and
-ASCII spaces or tabs around statements. Admission rejects other whitespace and
-C0/C1 controls before removing blank or comment lines, including CRLF source.
-The launcher rechecks the bound signature before successor exec;
-source drift or a subsequent wrapper refusal fails without direct-launch
-fallback. A native Codex CTO same-provider successor replays signed package
-launcher arguments. Directed transfers, including same-provider handoffs, use
-the CTO keeper.
+### CTO service
 
-### Directed CTO handoff
+The user unit `lu-cto.service` starts at boot. It runs `clear` before start and
+after stop, runs `run` in the foreground and retries after 30 seconds without a
+start limit. The keeper sends context requests by ordinary mail. After 30 minutes
+without an answer it can ask the service for one restart. It never types into a pane.
 
-The keeper sends one `supervisory-wake.v1` request with action `cto-handoff`,
-the current stream and generation, and a 64-character lowercase hexadecimal
-`cto_receipt`. The offline wake planner skips this action. The live watcher
-records consumption under its delivery fence. Consumption alone proves intent.
+For a planned handover follow the CTO skill. Write a short note and finish with
+`lu-start-cto --restart`. A crash needs no note or manual intervention. Check
+the new session with the release interpreter.
 
-Before stopping its direct child, the launcher checks the pending transfer,
-current note, thread and stream leases, and the digest-bound keeper's
-`cto-handoff-verify` result for this delivery, receipt and provider PID. The
-keeper must explicitly accept. An idle attached terminal is eligible. A draft,
-active command, human input, pause or missing evidence must hold the switch.
-On a `CTO_ROLLOVER_*` hold, inspect the current request and keeper decision.
-Never infer permission from elapsed time or send a generic restart to recover.
-If the delivery fence or deadline has 30 seconds or less remaining after
-verification, `CTO_ROLLOVER_CLOSE_WINDOW` retains the provider. This reserves
-time for normal termination, Monitor close and acknowledgment. Only a fresh
-verification under a sufficient Fleet window can proceed. A prolonged Monitor
-outage can still prevent closure, so check both the lease and acknowledgment.
+```bash
+"$LU_PYTHON" -I -m lu_machinery.ops.cto_service status
+```
 
-The launcher reaps the child, closes its exact lease and acknowledges
-`predecessor-closed`. It never replays the launcher for this action, even if
-acknowledgment fails. Only the keeper starts the selected successor. Verify
-the new lease and confirmed destination separately, targeting 60 seconds
-from acceptance with a maximum of 120 seconds. Check the original inbox
-delivery, task and run identity, and owner wait across the switch.
+- `paused` waits for the configured pause to expire or disappear.
+- `starting` waits for the launcher's exact Monitor claim and the new native
+  session's model usage. A ten-minute timeout triggers one forced restart.
+  A second slow start stays alive for investigation. Check the alert and
+  `journalctl -t lu-cto` for the reason and launcher exit code.
+- `back` identifies the native session that proved recovery. Verify its
+  inventory of live and just-settled work and its inbox reconciliation separately.
+- `down` records a stop or refusal. Check the last reason. A surviving CTO
+  driver scope blocks release. After collection, only the matching launcher
+  receipt can close the claim. An unavailable Monitor needs a retry.
 
-A CTO started from its non-Git workspace uses the released template
-`lu_machinery/lib/lu-start-cto.workspace.sh`. The host renders it by replacing
-each `@`-delimited name with one quoted literal. Admission pins its normalized
-statements; `SELECTOR_PROFILE` is a per-host policy value, like `REPO` and
-`CFG`, and must be absolute. The provider-aware template adds
-`CODEX_LAUNCHER`, `CODEX_ENABLED` and `CODEX_ACCOUNT`. The Codex opt-in is
-disabled until the isolated round-trip trial passes and deployment is
-authorized. Cold starts default to Claude. The keeper uses `--recover` to
-reuse `CFG/cto-provider` under the same lock. Missing or invalid intent holds
-recovery. No policy value may contain `~`, which Bash
-expands after a colon in an assignment. The template sources that deployed profile for
-`LU_FLEET_REPO_SELECTOR_FILE`. It then holds `CFG/start.lock` from before the
-process, session and bounded `claude auth status` checks through launch. A
-`--here` run keeps the lock for its life in a `flock -o` parent, so
-descendants cannot pin it. The in-place supervisory successor is the
-predecessor's scoped launcher. It carries `SESSION_SUPERVISOR_WAKE_DELIVERY`,
-and its `LU_DRIVER_SCOPE_PID` is its own process. It takes no new lock. Its own
-ancestors, the scope waiter and any flock still holding the lock, do not count
-as another running CTO. Any other CTO process still refuses it. A new tmux
-session gets the selector, root and interpreter settings from the caller and
-clears any the caller left unset, so a reused tmux server's stale values never
-reach the pane. The pane runs the start again with the pinned provider, any Claude account and
-`--pane`, a `--here` start that waits up to 30 seconds for the detached start to
-release `start.lock`. Its process, session and auth checks, its account save
-and its launch all run under the lock it then holds for its launcher's life.
-Whichever start takes the lock first runs on its own checks. Only that start
-reads the role text.
+Render `lu_machinery/lib/lu-start-cto.workspace.sh` with one quoted literal per
+placeholder. The service verifies this policy before launch. The wrapper only
+requests a nonblocking restart, including for legacy `--here` and `--recover`.
+An authorized selection such as `lu-start-cto claude b` or `lu-start-cto codex`
+saves the choice. Codex requires explicit provisioning. A missing provider
+defaults to Claude with a warning. A missing or unreadable Claude account
+refuses the start. Never switch accounts automatically.
 
-The inbox watcher receives the launcher's entrypoint and helper metadata through
-its inherited environment. Exact captured Claude CTO arguments travel as raw
-NUL-delimited bytes through an inherited descriptor on an unlinked file, avoiding
-environment-string size limits and encoding failures at watcher startup. It passes
-those arguments over stdin to the same preflight before claiming, consuming or
-preparing a restart. Missing, unreadable or malformed CTO capture refuses the
-restart. Unsupported intent leaves the delivery and live predecessor available
-for reconciliation.
+### Other driver sessions
 
 Launch a driver with an exact numeric stream and an explicit role. The command
 returns a JSON capsule in the required order: identity, pending rollover slot,

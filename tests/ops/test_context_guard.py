@@ -250,8 +250,8 @@ def test_missing_session_is_logged_and_skipped(tmp_path: Path) -> None:
 
 
 @pytest.mark.parametrize("provider", ["claude", "codex"])
-def test_context_guard_never_touches_keeper_owned_cto(tmp_path: Path, provider: str) -> None:
-    """Defect class: the legacy three-compact guard races the CTO keeper."""
+def test_context_guard_never_touches_service_owned_cto(tmp_path: Path, provider: str) -> None:
+    """Defect class: the legacy three-compact guard races the CTO service."""
     h = Harness(tmp_path, cto=FakePane(agent=provider))
     h.guard.registry = load_registry()
     h.state["cto"] = {"phase": "handoff", "compactions": 8}
@@ -1160,7 +1160,7 @@ def test_tick_main_writes_state_and_log(tmp_path: Path, monkeypatch: pytest.Monk
     monkeypatch.setenv("LU_DRIVER_LANES_LOCAL", str(tmp_path / "absent.json"))
     assert cg.main(["tick", "--state-dir", str(tmp_path / "s")]) == 0
     assert (tmp_path / "s" / "state.json").is_file()
-    assert "cto: restart owned by keeper" in (tmp_path / "s" / "guard.log").read_text(encoding="utf-8")
+    assert "cto: restart owned by service" in (tmp_path / "s" / "guard.log").read_text(encoding="utf-8")
 
 
 # ---- Fleet Comms adapters ----------------------------------------------------------

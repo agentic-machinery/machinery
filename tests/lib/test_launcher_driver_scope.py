@@ -216,10 +216,14 @@ fi
 exec "$@"
 """)
     exe.chmod(0o755)
+    exe = bindir / "tmux"
+    exe.write_text('#!/bin/bash\n[ "$1" = display-message ] && echo "$FAKE_CTO_PANE"\nexit "${FAKE_PANE_RC:-0}"\n')
+    exe.chmod(0o755)
     exe = bindir / "systemctl"
     exe.write_text("""#!/usr/bin/env bash
 printf 'systemctl %s\\n' "$*" >> "${FAKE_MANAGER_CALLS:-/dev/null}"
 [ "${FAKE_BUS_FAIL:-0}" = 0 ] || exit 1
+if [ "$3" = lu-cto.service ]; then echo 1234567890abcdef1234567890abcdef; exit "${FAKE_INVOCATION_RC:-0}"; fi
 if [[ "$*" == *--value* ]]; then
   if [ -n "${FAKE_SCOPE_STATE:-}" ]; then /bin/cat "$FAKE_SCOPE_STATE"; else printf 'inactive\\n'; fi
   exit 0
@@ -269,6 +273,8 @@ exit "${FAKE_LOGGER_RC:-0}"
     guard = manager_guard(tmp_path / "manager-guard-bin")
     return {
         "PATH": f"{bindir}:{guard}:{os.defpath}",
+        "LU_CTO_INVOCATION": "1234567890abcdef" * 2,
+        "FAKE_CTO_PANE": str(os.getpid()),
         "FAKE_CGROUP": str(cgroup),
         "FAKE_STARTS": str(tmp_path / "scope-starts"),
         "FAKE_MANAGER_CALLS": str(tmp_path / "manager-calls"),
@@ -296,6 +302,9 @@ def install_scope_sandbox(root: Path) -> None:
         exports = "\n".join(
             f'export PATH={shlex.quote(fakes)}:{shlex.quote(guard)}:"$PATH"'
             if key == "PATH"
+            # Preserve explicit empty or stale service identities in negative tests.
+            else f'export {key}="${{{key}-{value}}}"'
+            if key in {"LU_CTO_INVOCATION", "FAKE_CTO_PANE"}
             # A caller's own contact record (run_launcher) takes precedence.
             else f'export {key}="${{{key}:-{value}}}"'
             if key == "LU_TEST_REAL_MANAGER_CONTACT"
@@ -1627,111 +1636,3 @@ def test_driver_scope_refuses_normalized_override_enotdir_paths(tmp_path: Path, 
     else:
         assert "RC=6 HIGH=unset WORKERS=unset" in result.stdout
         assert "DRIVER_SCOPE_REFUSED reason=config-unreadable" in result.stderr
-
-
-def directed_scope_fixture(tmp_path, package, layout, root, source, target, env, cli):
-    """Use the real scope waiter, signed starter, watcher, Fleet and Monitor with fake provider programs."""
-    from tests.lib.test_start_cto_wrappers import _render_workspace_template
-
-    cfg = tmp_path / "cfg"
-    cfg.mkdir()
-    (cfg / "CTO-ROLE-PROMPT.txt").write_text("fixture role\n")
-    (cfg / ".credentials.json").write_text("fixture")
-    profile = cfg / "profile"
-    profile.write_text("export LU_FLEET_REPO_SELECTOR_FILE=" + shlex.quote(layout.data["selector_file"]) + "\n")
-    starter = cfg / "lu-start-cto"
-    layout.data["cto"].update(starter=str(starter), workspace=str(root), config_dir=str(cfg),
-                              handoff_protocol="fleet-ready-v1", lane_pause_file=str(cfg / "pause.json"))
-    layout.write()
-    _render_workspace_template(
-        starter, REPO=str(root), CFG=str(cfg), LAUNCHER=str(package / "start-claude-cto.sh"),
-        CODEX_LAUNCHER=str(package / "start-codex-cto.sh"), CODEX_ENABLED=str(int(target == "codex")),
-        SELECTOR_PROFILE=str(profile), MODEL="claude-opus-5-5", EFFORT="high", KICK="resume",
-        ACCOUNT_A=str(cfg), ACCOUNT_B=str(cfg / "unused"),
-    )
-    sandbox = scope_sandbox(package.parent, tmp_path)
-    bindir = tmp_path / "scope-bin"
-    (bindir / "lu-driver-state").symlink_to(cli)
-    env.update(PATH=sandbox["PATH"], LC_WORKSPACE_ROOT=str(root), LAUNCHER_STALE="reject", CLAUDE_STALE="reject",
-               CODEX_STALE="reject", SESSION_STALE="reject", LEARN_UKRAINIAN_STALE="reject")
-    # Keep the fake manager independent of the supervisor's environment. A
-    # fresh destination must not inherit test or provider overrides.
-    manager_env = "".join(f"export {k}={shlex.quote(v)}\n" for k, v in sandbox.items() if k.startswith("FAKE_"))
-    for name in ("systemd-run", "systemctl", "logger"):
-        path = bindir / name
-        script = path.read_text().split("\n", 1)[1]
-        if name == "systemctl":
-            script = """
-if [[ "$*" == *LoadState*ActiveState* ]]; then
-  printf 'Id=%s\\nActiveState=inactive\\nLoadState=loaded\\n' "$3"; exit 0
-fi
-if [[ "$*" == *--value* ]]; then
-  printf 'collected %s %s\\n' "$(date +%s%N)" "$3" >> "$PWD/times"
-fi
-""" + script
-        path.write_text("#!/bin/bash\n" + manager_env + script)
-    for name in ("tmux", "pgrep", "claude", "codex"):
-        binary = bindir / name
-        binary.write_text("""#!/bin/bash
-case "${0##*/}:$*" in
-  'claude:auth status') echo '{"loggedIn": true}' ;;
-  *) touch forbidden; exit 97 ;;
-esac
-""")
-        binary.chmod(0o755)
-    for provider in ("codex", "claude"):
-        wrapper = package / f"start-{provider}-cto.sh"
-        wrapper.write_text("""#!/bin/bash
-set -euo pipefail
-export FAKE_CGROUP="$PWD/../cgroup"
-package=${0%/*}
-source "$package/lib/launcher_core.sh"
-source "$package/lib/session_supervisor.sh"
-source "$package/lib/driver_scope.sh"
-LC_MODE=driver LC_DRY_RUN=0 LC_EPIC=epics LC_ROOT=$PWD
-LC_PROVIDER=""" + provider + """
-LC_CODEX_CTO=0
-if [ "$LC_PROVIDER" = codex ]; then LC_CODEX_CTO=1; fi
-LC_DRIVER_ORIGINAL_ARGS=("$@")
-LC_SCOPE_ORIGINAL_ARGS=("$@")
-if [ "${1:-}" != fixture-source ]; then
-  [[ -z "${LAUNCHER_STALE:-}${CLAUDE_STALE:-}${CODEX_STALE:-}${SESSION_STALE:-}${LEARN_UKRAINIAN_STALE:-}" ]]
-  if flock -n "$PWD/../cfg/start.lock" true; then exit 90; fi
-  if [ "${LU_CTO_ADMISSION_ONLY:-}" = 1 ]; then
-    printf 'admission %s %s\\n' "$(date +%s%N)" "$LC_PROVIDER" >> times
-    [ ! -e refuse ] || exit 4
-    echo directed-admission-ok
-    exit 0
-  fi
-fi
-launcher_enter_driver_scope
-export SESSION_EPIC=epics SESSION_SEAT=cto SESSION_HANDOFF_AGENT=$LC_PROVIDER-epics
-printf 'scope %s %s\\n' "$(date +%s%N)" "$LU_DRIVER_SCOPE_UNIT" >> times
-if [ "${1:-}" = fixture-source ]; then
-  export SESSION_STREAM_PROCESS_ID=$$
-  printf '%s\\n' "$$" > launcher
-  LC_DRIVER_LEASE_CLAIMED=1
-  launcher_exec_command "$LU_PYTHON" "$PWD/provider.py"
-else
-  source "$package/lib/thread_rollover_link.sh"
-  stream=$(launcher_selector_stream epics)
-  resolve_codex_pending_rollover "$LU_STATE_ROOT" "$SESSION_HANDOFF_AGENT" "$stream" "$LC_PROVIDER"
-  verify_cto_start_receipt
-  harness=claude-code
-  if [ "$LC_PROVIDER" = codex ]; then harness=codex-cli; fi
-  claim_session_supervisor_env "$stream" "$LC_PROVIDER" "$harness" "launcher-$LC_PROVIDER-cto" \
-    "fixture-$$" "$PWD" "${0##*/}" epics
-  printf 'claim %s %s\\n' "$(date +%s%N)" "$SESSION_STREAM_GENERATION" >> times
-  LC_DRIVER_LEASE_CLAIMED=1
-  launcher_exec_command "$LU_PYTHON" "$PWD/successor.py"
-fi
-""")
-        wrapper.chmod(0o755)
-    (root / "successor.py").write_text(
-        "import os, signal, time\nfrom pathlib import Path\n"
-        "with open('times','a') as log: print('working',time.time_ns(),os.environ['SESSION_STREAM_AGENT'],file=log)\n"
-        "Path('successor').write_text(str(os.getpid())+'\\n')\nsignal.pause()\n"
-    )
-    mode = ["-n"] if source == "claude" else ["-w", "30"]
-    return ["flock", *mode, "-E", "3", "-o", str(cfg / "start.lock"), str(package / f"start-{source}-cto.sh"),
-            "fixture-source"]

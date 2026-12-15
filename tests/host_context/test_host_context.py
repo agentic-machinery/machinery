@@ -286,33 +286,13 @@ def test_optional_config_dir_validation_and_sandbox_projection(host_layout, tmp_
     assert_refused(host_layout.check("--role", "state"), "config_dir_in_git")
 
 
-def test_capability_absent_refuses_ready(host_layout, tmp_path, monkeypatch, capsys):
-    """Missing, projected or invalid bindings cannot activate the new protocol."""
-    from lu_machinery.orchestration import thread_handoff as th
-
+def test_pause_file_validation_survives_obsolete_host_fields(host_layout, tmp_path):
     original = host_context.load_host_context
     env = host_layout.env.copy()
-    monkeypatch.setattr(host_context, "load_host_context", lambda *, role, **kw: original(role=role, env=kw.get("env", env)))
-    ready = ["ready-cto", "--agent", "claude-epics", "--lineage-id", "lineage-a",
-             "--rollover-id", "rollover-b", "--generation", "1", "--request-id", "message_" + "b" * 32,
-             "--cto-receipt", "c" * 64]
-
-    def refused():
-        assert th.main(ready) == 2
-        assert json.loads(capsys.readouterr().out)["error_code"] == "CTO_ROLLOVER_PROTOCOL_UNAVAILABLE"
-
-    assert original(env=env).cto.handoff_protocol is None
-    refused()
-    for value in (True, 1, None, {}, "", "fleet-ready-v2"):
-        host_layout.data["cto"]["handoff_protocol"] = value
-        host_layout.write()
-        with pytest.raises(host_context.HostContextError) as err:
-            original(env=env)
-        assert err.value.code == "invalid_schema"
-        refused()
-    host_layout.data["cto"]["handoff_protocol"] = "fleet-ready-v1"
+    original_cto = original(env=env).cto
+    host_layout.data["cto"]["handoff_protocol"] = "unused"
     host_layout.write()
-    th.require_cto_protocol()
+    assert original(env=env).cto == original_cto
     assert original(env=env).cto.lane_pause_file is None
     for value in (True, 1, None, {}, "", "relative", "/a/../b", "/a//b", "/a\nb"):
         host_layout.data["cto"]["lane_pause_file"] = value
@@ -325,10 +305,6 @@ def test_capability_absent_refuses_ready(host_layout, tmp_path, monkeypatch, cap
     host_layout.write()
     assert not missing.exists()
     assert original(env=env).cto.lane_pause_file == missing
-    th.require_cto_protocol()
-    projection = host_context.project_sandbox_state(tmp_path, env=env)
-    env = {host_context.CONTEXT_ENV: str(projection.path)}
-    refused()
 
 
 def test_additive_host_fields_do_not_break_old_readers_or_enable_capabilities(host_layout):

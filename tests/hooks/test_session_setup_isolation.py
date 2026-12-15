@@ -306,11 +306,6 @@ _LIB_SITES = {
         f"source {_LIB}/session_supervisor.sh && "
         'claim_session_supervisor_env epic:1 claude claude-code probe-task claude-probe "$1" start-probe.sh infra'
     ),
-    "session_supervisor_wrapper_signature": (
-        f"{_LAUNCHER}source {_LIB}/session_supervisor.sh && "
-        'LC_CTO_SUCCESSOR_WRAPPER="$1/wrapper" LC_DRIVER_ORIGINAL_ARGS=(--epic infra) && '
-        "session_supervisor_cto_wrapper_signature"
-    ),
     "session_supervisor_publish": (
         f'source {_LIB}/session_supervisor.sh && LC_DURABLE_HELPER_ROOT="$1" SESSION_HANDOFF_AGENT=claude-infra && '
         "session_supervisor_publish_start_failure epic:1 1 watcher-failed"

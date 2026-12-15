@@ -1,0 +1,367 @@
+"""Run the CTO service against isolated terminals, user manager and Monitor."""
+from __future__ import annotations
+
+import json
+import os
+import shlex
+import shutil
+import signal
+import subprocess
+import sys
+from dataclasses import replace
+from datetime import UTC, datetime, timedelta
+from types import SimpleNamespace
+
+import pytest
+
+from lu_machinery.host_context import CTO, HostContext, Product, Runtime
+from lu_machinery.lib.session_record import update_session
+from lu_machinery.ops import cto_service as svc
+from lu_machinery.session_streams.db import SessionStreamDatabase
+from lu_machinery.session_streams.model import LeaseHolder
+from lu_machinery.session_streams.store import SessionStreamStore
+from tests.epics_monitor_stub import epics_monitor_stub
+from tests.epics_monitor_stub import isolated_monitor_state as isolated_monitor_state
+
+
+@pytest.fixture
+def seat(tmp_path, monkeypatch):
+    cfg = tmp_path / "cfg"
+    cfg.mkdir()
+    (cfg / "claude-account").write_text("a\n")
+    cto = CTO(tmp_path / "seat", cfg / "starter", cfg, lane_pause_file=cfg / "pause")
+    cto.workspace.mkdir()
+    runtime = Runtime(tmp_path / "python", "1.2.3", "0" * 64)
+    ctx = HostContext(tmp_path, runtime, {"machinery": tmp_path}, {"test": Product("machinery", runtime.python)},
+                      "test", {}, cto, tmp_path / "selector", "http://127.0.0.1:1")
+    monkeypatch.setattr(svc, "load_host_context", lambda **kw: ctx)
+    monkeypatch.setattr(svc, "_in_unit", lambda: True)
+    monkeypatch.setenv("INVOCATION_ID", "a" * 32)
+    monkeypatch.setattr(svc, "_call", lambda *args: pytest.fail(f"unexpected call to {args[0]}"))
+    return ctx
+
+
+def executable(path, body):
+    path.write_text("#!/bin/bash\nset -eu\n" + body)
+    path.chmod(0o700)
+
+
+@pytest.mark.parametrize("provider", svc.PROVIDERS)
+def test_empty_server_gets_own_scope_and_no_trailing_shell(seat, monkeypatch, tmp_path, provider):
+    """The detached server survives service stop. A stale packet, process or server env cannot veto the launch."""
+    cfg = seat.cto.config_dir
+    package = tmp_path / "package"
+    (package / "lib").mkdir(parents=True)
+    source = svc.PACKAGE / "lib/lu-start-cto.workspace.sh"
+    shutil.copy(source, package / "lib" / source.name)
+    monkeypatch.setattr(svc, "PACKAGE", package)
+    launcher = package / f"start-{provider}-cto.sh"
+    executable(launcher, '''[[ -z "${SESSION_STREAM_ID:-}" && "$PWD" = "$LC_WORKSPACE_ROOT" ]]
+[[ "$LU_FLEET_REPO_SELECTOR_FILE" = verified && -n "$LU_CTO_INVOCATION" ]]
+printf '%s\\n' "$@" > "$CFG/args"
+exit 7
+''')
+    executable(tmp_path / "pgrep", 'touch "$CFG/scanned"')
+    executable(tmp_path / "logger", 'echo "$*" > "$CFG/journal"')
+    executable(tmp_path / "claude", """echo '{"loggedIn": true}'""")
+    (cfg / ".credentials.json").write_text("{}")
+    (cfg / "CTO-ROLE-PROMPT.txt").write_text("fixture role")
+    seat.selector_file.write_text("export LU_FLEET_REPO_SELECTOR_FILE=verified")
+    monkeypatch.setenv("PATH", f"{tmp_path}:{os.defpath}")
+    monkeypatch.setenv("SESSION_STREAM_ID", "old")
+    settings = dict(REPO=seat.cto.workspace, CFG=cfg, LAUNCHER=launcher, CODEX_LAUNCHER=launcher, CODEX_ENABLED=1,
+                    CODEX_ACCOUNT="sub", ACCOUNT_A=cfg, ACCOUNT_B=cfg, SELECTOR_PROFILE=seat.selector_file,
+                    MODEL="model", EFFORT="high", KICK="start")
+    template = source.read_text()
+    for key, value in settings.items():
+        template = template.replace(f"@{key}@", shlex.quote(str(value)))
+    seat.cto.starter.write_text(template)
+    (cfg / "cto-provider").write_text(provider)
+    (cfg / "cto-status.json").write_text('{"state":"back"}')
+    calls = []
+
+    def manager(*args):
+        calls.append(args[0])
+        if args[0] == "tmux":
+            assert args[1] == "list-panes"
+            return subprocess.CompletedProcess(args, 1, "", "no server running")
+        assert args[:3] == ("systemd-run", "--user", "--scope")
+        assert args[args.index("--") + 1:][:2] == ("tmux", "new-session")
+        pane = subprocess.run(args[args.index("env"):], capture_output=True, timeout=10)
+        assert pane.returncode == 7, pane.stderr
+        return subprocess.CompletedProcess(args, 0, "%1\n", "")
+
+    monkeypatch.setattr(svc, "_call", manager)
+    monkeypatch.setattr(svc, "_scopes", lambda: [])
+    assert svc.main(["clear"]) == 0
+    assert svc.main(["run"]) == 3
+    assert calls[-2:] == ["systemd-run", "tmux"]
+    assert not (cfg / "scanned").exists()
+    assert "exit=7" in (cfg / "journal").read_text()
+    assert (cfg / "args").read_text().splitlines()[-1] == (
+        "fixture role" if provider == "claude" else str(cfg / "CTO-ROLE-PROMPT.txt"))
+    assert svc._status(seat)["reason"] == ("CTO_CLAUDE_USAGE_REFUSED" if provider == "claude" else "CTO_LAUNCHER_EXITED")
+
+
+def test_restart_is_nonblocking_and_invalid_choice_preserves_settings(seat, monkeypatch):
+    cfg = seat.cto.config_dir
+    calls = []
+    monkeypatch.setattr(svc, "_call", lambda *a: calls.append(a) or subprocess.CompletedProcess(a, 0))
+    assert svc.main(["restart", "--provider", "claude", "--account", "b"]) == 0
+    assert calls == [("systemctl", "--user", "restart", "--no-block", svc.UNIT)]
+    assert svc.main(["restart", "--provider", "codex", "--account", "a"]) == 3
+    assert len(calls) == 1
+    assert (cfg / "cto-provider").read_text() == "claude\n"
+    assert (cfg / "claude-account").read_text() == "b\n"
+
+
+@pytest.mark.parametrize("verb", ["run", "clear"])
+def test_direct_unit_verbs_refuse_outside_manager(seat, monkeypatch, verb):
+    monkeypatch.setattr(svc, "_in_unit", lambda: False)
+    assert svc.main([verb]) == 3
+    assert not (seat.cto.config_dir / "cto-status.json").exists()
+
+
+def test_pause_waits_without_starting_or_restarting_then_missing_account_refuses(seat, monkeypatch, capsys):
+    pause = seat.cto.lane_pause_file
+    pause.write_text(json.dumps({"lanes": {"cto": {"until": (datetime.now(UTC) + timedelta(seconds=4)).isoformat()}}}))
+    (seat.cto.config_dir / "claude-account").unlink()
+
+    def resume(seconds):
+        assert 0 < seconds <= 4 and svc._status(seat)["state"] == "paused"
+        pause.unlink()
+
+    monkeypatch.setattr(svc.time, "sleep", resume)
+    assert svc.main(["run"]) == 3
+    assert "CTO_PROVIDER_MISSING" in capsys.readouterr().err
+    assert svc.main(["status"]) == 0
+    data = json.loads(capsys.readouterr().out)
+    assert set(data) == {"state", "since", "session", "provider", "release", "reason"}
+    assert data["state"] == "down" and data["reason"] == "CTO_ACCOUNT_INVALID"
+
+
+def test_no_usage_for_ten_minutes_forces_only_one_restart_then_recovers(seat, monkeypatch):
+    monkeypatch.setattr(svc, "launch", lambda *_: "%1")
+    monkeypatch.setattr(svc, "_scopes", lambda: [])
+    panes = iter(["cto %1 0", "cto %1 0", None, None, "cto %1 0", "cto %1 0", None])
+    monkeypatch.setattr(svc, "_pane", lambda: next(panes))
+    clock = iter([0, 599, 600, 700])
+    observed = []
+    monkeypatch.setattr(svc, "time", SimpleNamespace(
+        monotonic=lambda: next(clock), sleep=lambda delay: observed.append((svc._status(seat)["state"], delay))
+    ))
+    probes = iter([None, None, None, "new-native-id"])
+    monkeypatch.setattr(svc, "back", lambda *_: next(probes))
+    assert svc.main(["run"]) == 3 and svc._status(seat)["reason"] == "CTO_START_TIMEOUT"
+    assert svc.main(["clear"]) == 0
+    assert svc.main(["run"]) == 3
+    assert observed == [("starting", 1), ("starting", svc.PROBE_SECONDS), ("back", svc.PROBE_SECONDS)]
+    assert svc._status(seat)["reason"] == "CTO_TERMINAL_EXITED"
+
+
+@pytest.mark.parametrize("provider", svc.PROVIDERS)
+def test_crashed_launcher_exact_claim_and_usage_with_monitor_recovery(
+    seat, tmp_path, monkeypatch, isolated_monitor_state, provider
+):
+    """A different invocation, unrelated usage or a replaced lease must never prove recovery or permit release."""
+    store = SessionStreamStore(SessionStreamDatabase(tmp_path / "streams.sqlite3"))
+    monkeypatch.setattr(svc, "_scopes", lambda: [])
+    monkeypatch.setattr(svc, "_pane", lambda: None)
+    with epics_monitor_stub(store) as url:
+        ctx = replace(seat, monitor_url=url)
+        stream = f"epic:{svc.load_registry()['epics'][0]}"
+        harness = "claude-code" if provider == "claude" else "codex-cli"
+        holder = LeaseHolder(provider, harness, "fixture", os.getpid(), host_id="fixture-host")
+        client = svc.RemoteEpicClient(base=url)
+        lease, _ = client.claim(stream_id=stream, holder=holder, lineage_id="prior")
+        path = ctx.cto.workspace / ".claude/epics-epic/session-lease.env"
+        path.parent.mkdir(parents=True)
+        capsule = tmp_path / ".agent/session-capsules" / stream.replace(":", "-") / "seat.json"
+        capsule.parent.mkdir(parents=True)
+        env = dict(ID=stream, SESSION_ID=lease.session_id, LEASE_ID=lease.lease_id, GENERATION=lease.generation,
+                   FENCING_TOKEN=lease.fencing_token, AGENT=provider, HARNESS=harness, INSTANCE_ID="fixture",
+                   PROCESS_ID=os.getpid())
+        path.write_text("".join(f"export SESSION_STREAM_{k}={v}\n" for k, v in env.items())
+                        + f"export SESSION_SUPERVISOR_CAPSULE_PATH={shlex.quote(str(capsule))}\n"
+                        + f"export LU_MONITOR_HOST_ID=fixture-host\nexport LU_CTO_INVOCATION={'a' * 32}\n")
+        session = "native-test-1234"
+        capsule.write_text(json.dumps(dict(session_id=lease.session_id, lease_id=lease.lease_id,
+                                           launcher=f"start-{provider}-cto.sh", process_id=os.getpid())))
+        start = datetime.now(UTC)
+        transcript = tmp_path / (("rollout-2026-01-01T00-00-00-" if provider == "codex" else "") + session + ".jsonl")
+        if provider == "claude":
+            from lu_machinery.hooks.session_start_gate import phase_session_record
+
+            with monkeypatch.context() as patch:
+                for key, value in svc.receipt(ctx)[1].items():
+                    patch.setenv(key, value)
+                patch.setenv("LU_STATE_ROOT", str(tmp_path))
+                patch.setenv("SESSION_SEAT", "cto")
+                patch.delenv("LEARN_UKRAINIAN_DISPATCH_TASK_ID", raising=False)
+                patch.setenv("CLAUDE_ENV_FILE", str(tmp_path / "claude.env"))
+                result = phase_session_record(SimpleNamespace(
+                    record_session_id=session, repo_root=str(tmp_path), transcript_path=str(transcript),
+                    source="startup", observed_model=None, agent_type=None, profile_id=None,
+                ))
+                assert result["status"] == "ok", result
+        else:
+            from lu_machinery.agent_runtime import codex_hook_probe
+            from lu_machinery.session_supervisor import bind_cto_capsule
+
+            monkeypatch.setenv("LU_STATE_ROOT", str(tmp_path))
+            monkeypatch.setenv("SESSION_SUPERVISOR_CAPSULE_PATH", str(capsule))
+            bind_cto_capsule(lease, session, "start-codex-cto.sh", bind=True)
+            monkeypatch.setattr(svc, "cto_start_policy", lambda starter: {"CODEX_ACCOUNT": "a"})
+            monkeypatch.setattr(codex_hook_probe, "cto_codex_home", lambda account, workspace: tmp_path)
+            transcript = tmp_path / "sessions/2026/01/01" / transcript.name
+            transcript.parent.mkdir(parents=True)
+            update_session(session, source="startup", state_root=tmp_path)
+        transcript.write_text('{}\n')
+        assert svc.back(ctx, provider, start) is None
+        transcript.write_text(json.dumps(
+            {"type": "assistant", "message": {"usage": {"input_tokens": 40}}} if provider == "claude" else
+            {"type": "event_msg", "payload": {"type": "token_count", "info": {"total_token_usage": {"input_tokens": 40}}}}
+        ) + "\n")
+        assert svc.back(ctx, provider, start) == session
+        svc._report(ctx, "back", provider=provider, session=session)
+        with monkeypatch.context() as patch:
+            patch.setattr(svc, "_call", lambda *args: subprocess.CompletedProcess(args, 0, "a" * 32))
+            patch.setattr(svc, "_pane", lambda: "cto %1 0")
+            assert svc.status(ctx)["session"] == session
+        monkeypatch.setenv("INVOCATION_ID", "b" * 32)
+        assert svc.back(ctx, provider, start) is None
+        with monkeypatch.context() as patch:
+            def unavailable(*a, **kw):
+                raise svc.RemoteSupervisorError("offline")
+            patch.setattr(svc.RemoteEpicClient, "stream", unavailable)
+            with pytest.raises(svc.RemoteSupervisorError):
+                svc.clear(ctx)
+        assert store.lease_projection(stream) == (lease, "active")
+        svc.clear(ctx)
+        assert store.lease_projection(stream) == (replace(lease, version=lease.version + 1), "released")
+        svc.clear(ctx)
+        next_lease, _ = client.claim(stream_id=stream, holder=holder, lineage_id="next")
+        svc.clear(ctx)
+        assert store.lease_projection(stream) == (next_lease, "active")
+        monkeypatch.setattr(svc, "_call", lambda *args: subprocess.CompletedProcess(args, 0, "a" * 32))
+        monkeypatch.setattr(svc, "_pane", lambda: "cto %1 0")
+        assert svc.status(ctx)["state"] == "down"
+
+
+def test_scope_collection_stops_launcher_and_tool_but_leaves_separate_worker(seat, monkeypatch, tmp_path):
+    """Run the actual Bash collector against disposable process groups. No host manager or tmux session."""
+    scope = "lu-driver-claude-epics-deadbeef.scope"
+    alive = tmp_path / "active"
+    alive.touch()
+    (tmp_path / "pane").touch()
+    executable(tmp_path / "tmux", '''
+case "$1" in
+  list-panes) if [[ -f "$TEST_DIR/pane" ]]; then echo "cto %1 0"; fi; echo "ctother %2 0" ;;
+  kill-session) [[ "$*" = "kill-session -t =cto" ]]; unlink "$TEST_DIR/pane" ;;
+  *) exit 44 ;;
+esac
+''')
+    executable(tmp_path / "systemctl", '''
+echo "$*" >> "$TEST_DIR/calls"
+[[ "$1" = --user ]]
+case "$2" in
+  list-units)
+    [[ "$*" = *'lu-driver-claude-epics-*.scope lu-driver-codex-epics-*.scope' ]]
+    if [[ -f "$TEST_DIR/active" ]]; then echo "$TEST_UNIT loaded active running test"; fi ;;
+  show) [[ "$3" = "$TEST_UNIT" ]]; if [[ -f "$TEST_DIR/active" ]]; then echo active; else echo inactive; fi ;;
+  kill)
+    [[ "$*" = "--user kill --kill-whom=all --signal=TERM $TEST_UNIT" ]]
+    kill -TERM -- "-$TEST_PID"
+    unlink "$TEST_DIR/active" ;;
+  *) exit 40 ;;
+esac
+''')
+    child = "import time; time.sleep(60)"
+    driver = """
+import signal, subprocess, sys
+tool = subprocess.Popen([sys.executable, "-c", sys.argv[1]])
+def close(*args):
+    print(tool.wait(timeout=5), flush=True)
+    sys.exit(0)
+signal.signal(signal.SIGTERM, close)
+print(tool.pid, flush=True)
+signal.pause()
+"""
+    with subprocess.Popen([sys.executable, "-c", driver, child], stdout=subprocess.PIPE, text=True,
+                          start_new_session=True) as agent, subprocess.Popen(
+        [sys.executable, "-c", child], start_new_session=True
+    ) as worker:
+        try:
+            assert int(agent.stdout.readline()) > 1
+            monkeypatch.setenv("PATH", f"{tmp_path}:{os.defpath}")
+            monkeypatch.setenv("TEST_DIR", str(tmp_path))
+            monkeypatch.setenv("TEST_UNIT", scope)
+            monkeypatch.setenv("TEST_PID", str(agent.pid))
+            monkeypatch.setattr(svc, "_call", _REAL_CALL)
+            svc.clear(seat)
+            assert agent.wait(timeout=10) == 0
+            assert int(agent.stdout.readline()) == -signal.SIGTERM
+            assert svc._pane() is None and not alive.exists()
+            assert worker.poll() is None
+            assert "--kill-whom=all --signal=TERM " + scope in (tmp_path / "calls").read_text()
+        finally:
+            if agent.poll() is None:
+                os.killpg(agent.pid, signal.SIGKILL)
+            worker.terminate()
+
+
+_REAL_CALL = svc._call
+
+
+def test_surviving_scope_blocks_release_and_start(seat, monkeypatch):
+    commands = []
+    def manager(*args):
+        commands.append(args[0])
+        output = "lu-driver-codex-epics-def.scope loaded active running driver" if args[0] == "systemctl" else ""
+        return subprocess.CompletedProcess(args, 0, output, "")
+
+    monkeypatch.setattr(svc, "_call", manager)
+    monkeypatch.setattr(svc, "receipt", lambda _: pytest.fail("still running"))
+    assert svc.main(["clear"]) == 3
+    assert "bash" in commands and svc._status(seat)["reason"] == "CTO_PREDECESSOR_ALIVE"
+
+
+@pytest.mark.parametrize(("argv", "expected"), [
+    (["--restart"], []), (["--recover", "--here"], []), (["--provider", "codex"], ["--provider", "codex"]),
+    (["claude", "b"], ["--provider", "claude", "--account", "b"]),
+])
+def test_rendered_wrapper_only_asks_service_even_for_legacy_callers(tmp_path, argv, expected):
+    stub = tmp_path / "runtime"
+    executable(stub, '''printf '%s\\n' "$@"''')
+    wrapper = svc.PACKAGE / "lib/lu-start-cto.workspace.sh"
+    result = subprocess.run(["bash", wrapper, *argv], env={"LU_PYTHON": str(stub), "PATH": os.defpath},
+                            text=True, capture_output=True, check=True, timeout=5)
+    assert result.stdout.splitlines() == ["-I", "-m", "lu_machinery.ops.cto_service", "restart", *expected]
+
+
+@pytest.mark.parametrize("kind", ["provider", "unreadable", "invalid", "link", "fifo"])
+def test_bad_settings_never_fall_back_to_another_account(seat, kind):
+    cfg = seat.cto.config_dir
+    path = cfg / "claude-account"
+    path.unlink()
+    if kind == "provider":
+        (cfg / "cto-provider").write_text("typo")
+    elif kind == "unreadable":
+        path.write_bytes(b"\xff")
+    elif kind == "invalid":
+        path.write_text("a\nb")
+    elif kind == "link":
+        (cfg / "other").write_text("a")
+        path.symlink_to("other")
+    else:
+        os.mkfifo(path)
+    assert svc.main(["run"]) == 3
+    assert svc._status(seat)["reason"] == ("CTO_PROVIDER_INVALID" if kind == "provider" else "CTO_ACCOUNT_INVALID")
+
+
+@pytest.mark.parametrize("tool", ["tmux", "systemctl"])
+def test_unobservable_terminal_or_scope_does_not_authorize_release(seat, monkeypatch, tool):
+    monkeypatch.setattr(svc, "_call", lambda *a: subprocess.CompletedProcess(a, int(a[0] == tool), "", "unavailable"))
+    monkeypatch.setattr(svc, "receipt", lambda _: pytest.fail("uncertain predecessor"))
+    assert svc.main(["clear"]) == 3
+    assert svc._status(seat)["reason"] == ("CTO_TERMINAL_UNKNOWN" if tool == "tmux" else "CTO_SCOPES_UNKNOWN")

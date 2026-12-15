@@ -22,10 +22,12 @@ refused for that lane only: it is logged and the lane is not started. ``env``
 adds environment variables to the lane's tmux session. Values never appear in
 printed plans. ``cwd`` (with a ``wrapper`` only, since the generic launcher is a
 checkout-relative path) starts the lane's pane in that absolute existing
-directory instead of the checkout. The keeper starts the pane before invoking
-the wrapper, so the CTO workspace wrapper uses ``--here``::
+directory instead of the checkout. For example::
 
-    {"lanes": {"cto": {"wrapper": ["<lu-start-cto path>", "--here"], "cwd": "<workspace directory>"}}}
+    {"lanes": {"kube-dojo": {"wrapper": ["lane-wrapper", "--here"], "cwd": "<workspace directory>"}}}
+
+The CTO keeps the existing ``keeper`` registry value so the lane tools leave
+it alone. Its user service owns startup and recovery.
 """
 
 from __future__ import annotations

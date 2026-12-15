@@ -334,6 +334,19 @@ launcher_enter_driver_scope() {
   label="$DS_ENTRY_LABEL"
   [ "$LC_MODE" = interactive ] || label="$LC_EPIC"
   [[ "$label" =~ ^[A-Za-z0-9_.:-]+$ ]] || { driver_scope_refuse invalid-lane; return 6; }
+  # tmux can move the pane into its own scope. Check the user manager's
+  # current invocation and the waiting pane parent before entering our scope.
+  if [ "$LC_MODE" = driver ] && { [ "$label" = epics ] || [[ "$DS_ENTRY_PATH" == *-cto.sh ]]; }; then
+    local invocation pane_parent
+    if [[ "$DS_ENTRY_PATH" != *-cto.sh || "$label" != epics || ! "${LU_CTO_INVOCATION:-}" =~ ^[0-9a-f]{32}$ ]] \
+        || ! invocation="$(systemctl --user show lu-cto.service -p InvocationID --value)" || [ "$invocation" != "$LU_CTO_INVOCATION" ] \
+        || { [ "${LU_DRIVER_SCOPE_PID:-}" != "$$" ] && {
+          ! pane_parent="$(tmux display-message -p -t '=cto:' '#{pane_pid}')" || [ "$pane_parent" != "$PPID" ]
+        }; }; then
+      driver_scope_refuse cto-service-required
+      return 6
+    fi
+  fi
   driver_scope_config || return 6
   # Same-PID re-entry only. A child launcher inherits the environment but gets
   # another scope. No environment variable alone is evidence of containment.
@@ -397,10 +410,9 @@ launcher_enter_driver_scope() {
   # the empty scope. Keep this short grace here, not in unit properties:
   # external stops of a live agent must retain time for fenced lease cleanup.
   # Every manager client is bounded; cleanup never replaces the child's status.
-  local clean=1 verified="" directed=""
-  driver_scope_collect "$unit" || clean=0
+  local verified=""
+  driver_scope_collect "$unit" || true
   IFS= read -r verified <&218 || true
-  IFS= read -r directed <&218 || true
   exec 218<&-
   # The entry helper already reported a typed configuration/verification
   # refusal. Preserve it; only failure to start an entry is scope-start-failed.
@@ -433,20 +445,6 @@ launcher_enter_driver_scope() {
   # journal write or replace the child's status. Isolate the write's signal.
   (printf '%s\n' "$exit_line" >&2) || true
   timeout --signal=KILL 1s logger -t lu-driver "$exit_line" 2>/dev/null || true
-  if [ -n "$directed" ] && [ "$rc" = 0 ] && [ "$verified" = verified ]; then
-    case "$DS_ENTRY_PATH" in
-      "$DS_PACKAGE"/start-claude-cto.sh|"$DS_PACKAGE"/start-codex-cto.sh) ;;
-      *) exit 6 ;;
-    esac
-    [ "$clean" = 1 ] && [ "${#relay_signals[@]}" = 0 ] || exit 6
-    # Stay the child of the same flock. The delivery is a lookup key only.
-    project_python_command "$LU_PYTHON" || exit 6
-    exec "${PROJECT_PYTHON_COMMAND[@]}" -c '
-import sys
-from lu_machinery.orchestration.cto_start_probe import launch_directed
-launch_directed(sys.argv[1], sys.argv[2])
-' "$directed" "$unit"
-  fi
   exit "$rc"
 }
 
@@ -473,10 +471,7 @@ if [ "${1:-}" = --entry ] && [ "${BASH_SOURCE[0]}" = "$0" ]; then
   fi
   if [ "$entry" != - ]; then
     printf 'verified\n' >&"$entry"
-    case "$1" in
-      "${DS_LIB_DIR%/*}"/start-claude-cto.sh|"${DS_LIB_DIR%/*}"/start-codex-cto.sh) ;;
-      *) exec 219>&- ;;
-    esac
+    exec 219>&-
   fi
   exec bash "$@"
 fi
